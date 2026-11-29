@@ -70,8 +70,10 @@ export function builtInRecipe(program: string): ImageRecipe | undefined {
 	return agent
 		? {
 			name: agent.name,
-			install: [["npm", "install", "-g", ...agent.image].map(shellWord).join(" ")],
-			programs: [program],
+			install: agent.imageInstall
+				? [...agent.imageInstall]
+				: [["npm", "install", "-g", ...agent.image].map(shellWord).join(" ")],
+			programs: [...new Set([program, ...agent.imagePrograms ?? []])],
 		}
 		: undefined;
 }
@@ -191,7 +193,7 @@ export function buildScript(recipe: ImageRecipe, user: GuestUser, uuid: string):
 		'export GIT_EXEC_PATH="$A/sys/usr/lib/git-core"',
 		// Node carries Mozilla's roots; git, curl and the agent's own tools read them from this file.
 		`node -e 'require("fs").writeFileSync(process.argv[1], require("tls").rootCertificates.join("\\n") + "\\n")' "$A/ca-certificates.crt"`,
-		'export SSL_CERT_FILE="$A/ca-certificates.crt" GIT_SSL_CAINFO="$A/ca-certificates.crt"',
+		'export SSL_CERT_FILE="$A/ca-certificates.crt" GIT_SSL_CAINFO="$A/ca-certificates.crt" CURL_CA_BUNDLE="$A/ca-certificates.crt"',
 		`export npm_config_prefix="$A" npm_config_cache="$B/npm-cache" HOME="$B/home"`,
 		'mkdir -p "$HOME"',
 		...recipe.install,

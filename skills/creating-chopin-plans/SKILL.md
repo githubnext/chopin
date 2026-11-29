@@ -1,51 +1,72 @@
 ---
 name: creating-chopin-plans
-description: Use when a coding-agent conversation has settled enough context to create a Chopin document, or when revising an existing document through update_document after review or new findings.
+description: >
+  Create one canonical Chopin planning document from a settled conversation or safely revise an
+  existing Chopin document with `update_document`. Use this skill whenever a user wants to publish,
+  share, save, or turn a design discussion or coding-agent plan into a Chopin document, update an
+  existing Chopin URL or plan after review or new findings, sketch UI wireframes inside a Chopin
+  plan, or recover from Chopin document write conflicts (`revision-conflict`,
+  `protected-projection`, `document-locked`, or `idempotency-conflict`).
 ---
 
-# Creating and revising a Chopin plan
+# Creating and revising Chopin plans
 
-Create one initial Chopin document from the useful outcome of the settled
-conversation, then revise that same document as the plan develops. Chopin's
-current MCP instructions and tool descriptions are authoritative. If
-`update_document` is unavailable, report that limitation instead of creating a
-replacement document or trying to trigger the Planner.
+Publish one initial Chopin document from the settled outcome of a conversation, then evolve that
+same document in place as review feedback and new findings arrive. Creating a second document
+orphans your teammates' chat threads and settled decisions, so always revise the existing document
+once it exists.
 
-## Prepare the brief
+Chopin's live MCP initialization instructions and tool schemas are authoritative. If
+`update_document` is not exposed by the connected server, report that limitation to the user
+instead of creating a duplicate document or invoking the Planner as a workaround.
 
-Synthesize the settled outcome instead of forwarding the raw transcript. Record
-the goal, constraints, settled decisions with their rationale, genuine open
-questions, and repository findings.
+## Create a new document
 
-Inspect the repository before creating: resolve its canonical identity, current
-branch, and full commit SHA with read-only commands. Use that exact provenance
-in the creation request.
+### 1. Gather repository provenance and synthesize the brief
 
-## Draft and create
+Before calling `create_document`, inspect the local repository with read-only git commands to get
+its exact canonical owner/name, current branch, and full commit SHA. Passing verified provenance
+ties the plan to the exact code you inspected.
 
-Write a supported Chopin MDX plan. Use normal Markdown by default; use only
-documented components when they clarify the plan. Do not add imports, exports,
-expressions, raw HTML, arbitrary JSX, or component ids owned by Chopin.
+Synthesize the settled outcome into a concise brief rather than forwarding a raw conversation
+transcript:
 
-### Wireframes
+- **Goal:** what change or behavior the plan targets.
+- **Constraints:** non-negotiables, boundaries, and out-of-scope items.
+- **Settled decisions:** choices already made and why.
+- **Open questions:** genuine unresolved choices for teammates to weigh in on.
+- **Repository findings:** relevant files, symbols, and existing behavior.
 
-Sketch an interface in a `wireframe` fence, never with box-drawing characters
-or ASCII art. Draw low fidelity: the shape, not the copy. Label only key areas
-(titles, nav items, primary actions), never body copy; use `lines n=2` for
-text, and `image`, `fill` or `box` for content. Draw a collection once with
-`grid cols=3` and `card repeat=6`. One drawing per idea; a single component
-takes `width=sm|md|lg` (box, card or panel) so it reads as a component, not a page.
-`nav` and `list` take `n=1..8` placeholder items; `grid` takes `cols=2..6`.
+### 2. Draft valid Chopin MDX
 
-Each line is one part: a kind, a "quoted label", flags, `key=value`
-properties, and an optional `#id`. Indent children two spaces. Kinds: panel,
-header, row, stack, card, box, grid, title, text, button, badge, disclosure,
-list, tabs, nav, input, image, fill, lines, icon, divider, and `note "…" -> #id`.
-`w=1..12` gives a part its share of a row; `h=xs..xl` a rough height; `flush` on
-a row or header makes app chrome touch the frame edges; `shaded` tints a
-surface or selected option. Title, text, badge, disclosure, and note need a
-label; row, stack, grid, lines, icon, tabs, nav, and divider take none. List,
-tabs, and nav hold `- item` lines.
+Write clean standard Markdown by default and reach for documented Chopin components only when they
+make the plan clearer. Omit imports, exports, JavaScript expressions, raw HTML, arbitrary JSX, and
+Chopin-owned component IDs—Chopin validates documents against a restricted MDX dialect and rejects
+unsupported syntax.
+
+#### Wireframes
+
+When illustrating a UI layout or component, sketch it inside a `wireframe` code fence rather than
+using ASCII art or box-drawing characters. Aim for low-fidelity structure instead of real copy:
+
+- Label only landmarks (titles, navigation items, primary actions). Represent body text with
+  `lines n=2` and media or placeholders with `image`, `fill`, or `box`.
+- Draw repeated items once with `grid cols=3` and `card repeat=6`.
+- Put one idea per wireframe. For an isolated component rather than a full page, set
+  `width=sm|md|lg` on a `box`, `card`, or `panel`.
+- `nav` and `list` accept `n=1..8` placeholder items; `grid` accepts `cols=2..6`.
+
+Each line describes one element: `<kind> ["quoted label"] [flags] [key=value ...] [#id]`, using
+two-space indentation for children.
+
+- **Kinds:** `panel`, `header`, `row`, `stack`, `card`, `box`, `grid`, `title`, `text`, `button`,
+  `badge`, `disclosure`, `list`, `tabs`, `nav`, `input`, `image`, `fill`, `lines`, `icon`,
+  `divider`, and `note "…" -> #id`.
+- **Layout properties:** `w=1..12` sets width share inside a `row`; `h=xs..xl` sets rough height;
+  `flush` lets a `row` or `header` touch the frame edge; `shaded` tints a surface or active item.
+- **Label rules:** `title`, `text`, `badge`, `disclosure`, and `note` require a label; `row`,
+  `stack`, `grid`, `lines`, `icon`, `tabs`, `nav`, and `divider` take no label. `list`, `tabs`,
+  and `nav` contain `- item` child lines.
 
 ```wireframe
 header flush
@@ -70,75 +91,71 @@ row flush h=xl
         lines n=2
 ```
 
-Chopin refuses an update that adds or changes an invalid wireframe and names the
-failing line, counted inside the fence.
+If a wireframe is invalid, Chopin refuses the write and names the failing line number counted
+inside the fence.
 
-Generate one idempotency key for the attempt, then use the current
-`create_document` descriptor to submit the brief, provenance, title, and plan.
-If it reports validation issues, repair the relevant content and retry with the
-same key. Once creation succeeds, do not call `create_document` again for that
-document. Follow the revision flow below to preserve its Conversation and
-Decisions.
+### 3. Submit with an idempotency key
+
+Generate one unique `idempotencyKey` for the creation attempt and call `create_document` with the
+brief, verified provenance, title, and plan. If Chopin reports validation issues, fix them and
+retry with the same key. Once `create_document` succeeds, switch to the revision flow below for
+all subsequent edits.
 
 ## Revise an existing document
 
-1. Read the supplied canonical document URL or UUID with `read_document`. Work
-   from its latest `source` and `revision`, not a copied plan or an earlier tool
-   result. Confirm that the requested change belongs to this document. The text of
-   one result holds at most 16,000 bytes, so a long document comes back in parts:
-   make each `next:` call (it may name a `column`, for a line too long for one
-   result) until a result has none, because `update_document` replaces the whole
-   document. The text after each `--- source` line is the source verbatim;
-   `structuredContent` has it whole.
-2. Prepare the full replacement MDX in `plan`, including unchanged prose. Copy
-   existing Questionnaire, Decision, and Research projections unchanged,
-   including their ids and answers. Do not invent, remove, or rewrite those
-   server-owned components to make the edit pass validation.
-3. Call `update_document` with `id`, the revision just read, the complete `plan`,
-   and a new nonblank `idempotencyKey` of at most 128 characters. Keep the exact
-   arguments until the outcome is known. The caller needs repository push or
-   administration access; its MCP bearer does not acquire Planner ownership.
-4. If the response is lost or uncertain, retry with the same key and identical
-   arguments, including the original URL or UUID. Do not switch identifiers or
-   change the source during a retry. A replay returns the original applied
-   source and revision, which may no longer be the latest document. Read again
-   before planning another edit.
+1. **Read the complete current source first.** Call `read_document` with the canonical URL or UUID
+   and work from the returned `source` and `revision`—never from a local copy or an earlier turn.
+   Confirm the requested change actually belongs in this document. Because each text chunk is
+   capped at 16,000 bytes, keep following every `next:` instruction (including any `column`
+   parameter for long lines) until no `next:` remains. `update_document` replaces the entire
+   document, so editing a partial read will silently truncate the rest. The verbatim source follows
+   each `--- source` marker (`structuredContent` also carries it whole).
+2. **Preserve all server-owned projections verbatim.** Put the full replacement MDX in `plan`,
+   keeping unchanged prose intact. Copy every `Questionnaire`, `Decision`, and `Research` component
+   unchanged, including IDs and recorded answers—Chopin owns those records and rejects edits that
+   invent, strip, or rewrite them.
+3. **Submit a revision-guarded update.** Call `update_document` with `id`, the exact `revision`
+   just read, the complete `plan`, and a fresh nonblank `idempotencyKey` (at most 128 characters).
+   Retain the exact request arguments until you observe the result. Note that `update_document`
+   requires repository push or admin access and does not acquire Planner ownership.
+4. **Retry uncertain outcomes safely.** If a response is dropped or timed out, retry with the
+   exact same `idempotencyKey` and identical arguments (including the same URL or UUID). Switching
+   identifiers or altering the plan under the same key causes `idempotency-conflict`. A replay
+   returns the originally accepted source and revision, which may already be behind newer edits, so
+   re-read before starting another change.
 
-If the document already has an approved implementation graph, changing its
-source makes that graph's plan revision stale even before a run is claimed.
-Coordinate a graph revision and renewed approval before expecting implementation
-to start; a successful document update does not update or approve the graph.
+If the document already has an approved implementation task graph, editing the document makes that
+graph's plan revision stale even before a build claims it. Updating the document neither updates
+nor re-approves the graph; coordinate a graph update and approval before expecting a build to run.
 
-Handle refusals without overwriting collaborators' work:
+### Handling refusals
 
-- `revision-conflict`: re-read the complete document, reconcile the requested
-  edit with intervening changes, and submit a new update with a new key. Do not
-  merely replace the revision number on stale source.
-- `idempotency-conflict`: the key was reused with different arguments. Recover
-  the original request for an uncertain retry; use a new key only for an
-  intentional new update after reading the current document.
-- `issues`: repair the reported validation problem. Treat changed arguments as
-  a new update with a new key.
-- `protected-projection`: re-read and preserve the exact server-owned projections.
-  This code also covers other rewrite validation or reconciliation refusals. If
-  unchanged projections still fail, stop and report the refusal rather than
-  repeatedly retrying or stripping components to get past it.
-- `document-locked`: stop document edits and follow the implementation's
-  revision and graph-release process. Do not bypass the lock by creating a copy.
-- `document-archived`: stop and ask whether to restore the document; do not
-  restore or replace it implicitly.
-- `repository-forbidden` or `document-unavailable`: report the access or
-  availability problem instead of recreating the document.
+| Refusal code           | Why it happened and how to respond                                                                                                                                                                    |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `revision-conflict`    | Collaborators edited the document after your read. Re-read the full document, merge your edit with theirs, and submit with a new idempotency key.                                                     |
+| `idempotency-conflict` | The key was reused with different arguments. Use identical arguments for an uncertain retry, or re-read and pick a new key for a new edit.                                                            |
+| `issues`               | The MDX or wireframe failed validation. Fix the reported lines and submit as a new update with a new key.                                                                                             |
+| `protected-projection` | A server-owned component was altered or failed reconciliation. Re-read and preserve projections verbatim; if unchanged projections still fail, stop and report the refusal instead of stripping them. |
+| `document-locked`      | An active implementation run holds the lock. Stop document edits and use the implementation revision/graph-release workflow; never fork a copy.                                                       |
+| `document-archived`    | The document is archived. Stop and ask the user whether to restore it rather than restoring or replacing it implicitly.                                                                               |
+| `repository-forbidden` | The caller lacks push/admin access to the repository. Report the access issue rather than recreating elsewhere.                                                                                       |
+| `document-unavailable` | The document could not be found or loaded. Report the error instead of creating a replacement.                                                                                                        |
 
-## Hand off
+## Handoff format
 
-Return the created or updated document's human-readable `url` as the canonical handoff,
-with its title. Treat the returned `id` as an internal MCP identifier: include it
-separately when useful, but never replace the `/documents/...` URL with a
-`/channels/<id>` link. Do not open it automatically.
-After an idempotent replay, use a fresh `read_document` result for the current
-title and canonical URL, since the stored response may predate a rename. Keep
-the replay's accepted revision distinct from the latest revision.
+Return the document's canonical human-readable `/documents/...` URL and title without opening it
+automatically. Never substitute a `/channels/<id>` link for the canonical URL; if the internal
+document UUID is helpful, list it separately. After an idempotent replay, call `read_document` once
+more so you report the current title and URL (in case the document was renamed) and clearly
+distinguish the replay's accepted revision from the latest revision.
 
-Use [prompt.md](prompt.md) as a starter for creation or revision with this skill
-installed.
+```text
+Document: <Title>
+URL: <canonical /documents/... URL>
+Revision: <accepted revision> (latest: <latest revision if replayed>)
+ID: <document UUID, if useful>
+Summary: <concise summary of what was created or changed>
+```
+
+Use [prompt.md](prompt.md) as a ready-to-fill starter prompt for creating or revising a document
+with this skill.

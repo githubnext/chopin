@@ -62,7 +62,7 @@ export function connectArguments(
 export function agentCommand(agent: CodingAgent, shell: SetupShell): string {
 	let { command, afterward } = agent.signIn;
 	return [
-		...agent.install.map(install => words(install, shell)),
+		...agent.install.map(step => Array.isArray(step) ? words(step, shell) : step[shell]),
 		words(command, shell) + (afterward ? ` # ${afterward}` : ""),
 	].join("\n");
 }

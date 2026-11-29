@@ -14,6 +14,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+	buildScript,
+	builtInRecipe,
 	ensureImages,
 	type ImageBuilder,
 	imageKey,
@@ -458,5 +460,21 @@ describe("launches that ask for an image while it is made", () => {
 		expect(attempts).toBe(1);
 		await store.image("my-planner");
 		expect(attempts).toBe(2);
+	});
+});
+
+describe("builtInRecipe and buildScript for curl-installed Atomic", () => {
+	test("atomic-acp installs the native Atomic binary via curl and links it relatively alongside atomic-acp", () => {
+		let recipe = builtInRecipe("atomic-acp");
+		expect(recipe).toBeDefined();
+		expect(recipe!.programs).toEqual(["atomic-acp", "atomic"]);
+		expect(recipe!.install[0]).toContain("bastani-inc/atomic/main/install.sh");
+		expect(recipe!.install[0]).toContain("--ref 0.10.22");
+		expect(recipe!.install[1]).toBe(
+			'ln -sfn ../atomic/current/atomic "$npm_config_prefix/bin/atomic"',
+		);
+		expect(recipe!.install[2]).toBe("npm install -g @bastani/atomic-acp@0.0.20");
+		let script = buildScript(recipe!, USER, LAYER);
+		expect(script).toContain('CURL_CA_BUNDLE="$A/ca-certificates.crt"');
 	});
 });

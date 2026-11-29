@@ -1,49 +1,64 @@
 # Agent work progression
 
+When Chopin's Planner works on a request in Chat, the interface shows a live status line describing what the agent is currently doing. This design replaces opaque tool names with plain activity phases driven strictly by real events, while keeping individual tool calls available to inspect on demand.
+
 ## Goal
 
-Make Chopin's active work readable as a changing sequence, while keeping actual tool calls available on demand and collapsed by default. The sequence must describe real events rather than invent reasoning text or timed progress.
+Show Chopin's active work as a clear, live sequence of phases, while keeping the list of tool calls collapsed by default and openable whenever someone wants details. Every displayed phase must come from real events rather than fabricated reasoning text or fake timers.
 
 ## Reference review
 
-The [Kobra Reasoning Steps demo](https://kobra.systems/components/reasoning-steps) was inspected in the browser across its source, reasoning, collapsed, and expanded states. It uses one stable 20 px animated lattice beside a short stage title. The title changes with a brief fade, blur, and vertical move; source pills then give way to a height-limited reasoning region. Completion reduces the sequence to a compact button that reopens the detail region. Its seven-second sequence is scripted from fixed stages and paragraphs, so its timing cannot be copied as a truthful representation of a hosted Chopin turn.
+We inspected the [Kobra Reasoning Steps demo](https://kobra.systems/components/reasoning-steps) in a browser across its source, reasoning, collapsed, and expanded states. It uses a steady 20 px animated indicator beside a short stage title that transitions with a brief fade, blur, and vertical shift, then collapses into a compact button once finished. Because its seven-second demo is scripted from fixed stages and paragraphs, its timing cannot be copied for a live Chopin turn.
 
 ## Approaches considered
 
-| Approach                                               | Benefit                                                          | Cost                                                                                             |
-| ------------------------------------------------------ | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| Use the existing chat events for a derived progression | Small, reviewable client change; stages remain tied to real work | Older entries remain grouped by message rather than an exact persistent turn timeline            |
-| Add durable turn IDs and a server-side timeline        | Exact grouping across messages and reconnections                 | Cross-package schema and persistence work for a visual improvement                               |
-| Animate the existing tool label and count              | Fastest                                                          | Keeps the current opaque, technical wording and does not make tool calls inspectable during work |
+| Approach                                        | Benefit                                                        | Cost                                                                                     |
+| ----------------------------------------------- | -------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| Derive phases from existing chat events         | Small, reviewable client change; stages stay tied to real work | Older entries group by message rather than by a separate persistent turn timeline        |
+| Add durable turn IDs and a server-side timeline | Exact grouping across messages and reconnections               | Requires schema and storage changes across packages just for a visual update             |
+| Animate the existing tool label and count       | Fastest to build                                               | Keeps technical tool names visible and does not let people inspect calls while work runs |
 
-Use the existing events. Add a protocol turn identity only if a later workflow needs an exact cross-message history. The client already receives each tool's name, status, arguments, result, and duration; the server redacts reference content and caps displayed results.
+We chose to derive phases from the existing chat events. Add a dedicated turn ID only if a later feature needs exact cross-message turn history. The client already receives each tool's name, status, arguments, result, and duration, with reference content redacted and displayed results capped by the server.
 
 ## Progression and copy
 
-The active work row keeps one stable position beneath Chopin's author line. A small pen scribble, writing itself and wiping away, indicates activity. Its headline changes only when the real event-derived phase changes:
+The active status row stays in one fixed spot beneath Chopin's author line. While work runs, a small animated pen scribble writes and wipes itself next to a headline that updates only when the underlying activity changes:
 
-1. A turn without tool or response events: **Getting oriented**.
-2. A read/list/search tool is running: **Gathering context**.
-3. An `ask` tool is running: **Waiting for an answer**.
-4. An edit/create/anchor tool is running: **Making changes**.
-5. Another tool is running: **Working through the request**.
-6. A response is streaming: **Writing a response**.
-7. Tools have finished but the turn has not: **Reviewing the next step**.
+1. Turn started, no tool or text events yet: **Getting oriented**
+2. A read, list, or search tool is running: **Gathering context**
+3. An `ask` tool is running: **Waiting for an answer**
+4. An edit, create, or anchor tool is running: **Making changes**
+5. Any other tool is running: **Working through the request**
+6. Reply text is streaming: **Writing a response**
+7. Tools finished, waiting for the next step or final reply: **Reviewing the next step**
 
-Do not auto-advance through phases, show a percentage, or show generated reasoning paragraphs. A small secondary count may state how many actions finished. When the tool-bearing message is complete, the active headline contracts to a one-line disclosure such as **4 actions**. Label the sum of reported tool durations as **tool time**, not as the duration of the entire thought or turn. If there are no tool calls, do not leave an empty work disclosure.
+Rules for status copy:
+
+- Never advance phases on a timer, show a fake percentage, or invent reasoning text.
+- A small secondary count may show how many actions have finished.
+- Once a message with tool calls finishes, collapse the active headline into a one-line toggle such as **4 actions**.
+- Label the sum of reported tool durations as **tool time**, not the total turn duration.
+- If a reply makes no tool calls, show no empty work toggle.
 
 ## Tool inspection
 
-The tool list is collapsed initially both during and after work. The summary is a button with an expanded state, visible focus, and a stable controlled region. Opening it shows a compact, capped list with a readable name, Running/Done/Failed or Interrupted status, and measured duration when present. Each call has its own disclosure for available **Input** and **Result** text. Preserve line breaks, wrap long strings, and bound scrolling. Do not render tool data as HTML. Redacted results remain redacted. An old `running` activity without an active turn reads **Interrupted** rather than animating forever. A person's explicit expand/collapse choice remains intact as live events arrive.
+The tool list starts collapsed both during and after a turn. The summary row is an accessible button with visible focus and a stable expandable panel:
+
+- Expanding it shows a compact, scrollable list (at most 192 px tall) with each call's readable name, status (`Running`, `Done`, `Failed`, or `Interrupted`), and measured duration when available.
+- Each tool row has its own toggle to inspect **Input** and **Result** text.
+- Output preserves line breaks, wraps long strings, never renders tool data as HTML, and keeps redacted results redacted.
+- Any stale `Running` entry left behind without an active turn displays as **Interrupted** instead of animating forever.
+- Live updates preserve the user's open or closed choice rather than forcing the list to collapse or expand.
 
 ## Motion and layout
 
-- The scribble draws and wipes over 2.4 s while active, and a running tool line shows it in place of its glyph. It stops immediately when the turn ends; reduced motion shows the finished stroke.
-- A new phase label enters with opacity and a small vertical shift over about 180 ms. No shimmer runs across text continuously.
-- The disclosure uses the existing motion contract; its detail region is at most 192 px tall and scrolls inside the chat pane.
-- `prefers-reduced-motion: reduce` removes pulses and stage transitions. There is no motion-only status signal.
-- The layout fits the existing narrow chat pane without pushing the composer offscreen or changing breakpoint behavior.
+- The pen scribble draws and wipes every 2.4 seconds while active, and replaces the status icon on a running tool line. It stops as soon as the turn ends. With reduced motion enabled, it displays the finished stroke.
+- Each new phase label fades in with a slight vertical shift over about 180 ms. Text never shimmers continuously.
+- The expandable panel follows Chopin's shared motion timing and stays within the narrow chat pane without pushing the message composer offscreen or changing responsive breakpoints.
+- Setting `prefers-reduced-motion: reduce` disables pulses and stage transitions. Status never relies on motion alone.
 
 ## Verification
 
-Unit tests cover the phase mapping, completed/failed counts, and stale running activity. Chromium tests cover the active sequence, collapsed default, opening tool details during a run, keyboard and ARIA behavior, completion, failure/stop, and reduced motion. Capture real rendered active, expanded, and completed states for the PR. A second agent reviews interaction, accessibility, and code quality before the PR opens.
+- Unit tests cover phase mapping, completed and failed counts, and marking stale running entries as interrupted.
+- Browser tests in Chromium verify the live phase sequence, collapsed default, opening tool details mid-run, keyboard navigation, accessibility attributes, completion, failure or stop handling, and reduced motion.
+- Real screenshots of active, expanded, and completed states are attached to the pull request, and a second reviewer checks interaction, accessibility, and code quality before opening the PR.

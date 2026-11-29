@@ -15,6 +15,24 @@ export const GUEST_PACKAGES: readonly GuestPackage[] = [
 		sha256: "5d3bbbb8e5bee7ddeb1d023b9a9d2063633e30c3ec404fd1d75136d9c6e48603",
 	},
 	{
+		name: "curl",
+		version: "8.18.0-1ubuntu2.8",
+		path: "pool/main/c/curl/curl_8.18.0-1ubuntu2.8_amd64.deb",
+		sha256: "2c418a61d7165d0cde01d9cb05ae025cc41fc75ef6d3f095996bd045ba0945dc",
+	},
+	{
+		name: "libcurl4t64",
+		version: "8.18.0-1ubuntu2.8",
+		path: "pool/main/c/curl/libcurl4t64_8.18.0-1ubuntu2.8_amd64.deb",
+		sha256: "7c0b37592f83a629cc22f0c98effa176da9edbd6d77b3f38184a9d0ddc5e0266",
+	},
+	{
+		name: "libldap-common",
+		version: "2.6.10+dfsg-1ubuntu5",
+		path: "pool/main/o/openldap/libldap-common_2.6.10+dfsg-1ubuntu5_all.deb",
+		sha256: "919b209f5040c1dca1d9c3912521e4bc476028c2e16905ab09347004a599a722",
+	},
+	{
 		name: "libcurl3t64-gnutls",
 		version: "8.18.0-1ubuntu2.8",
 		path: "pool/main/c/curl/libcurl3t64-gnutls_8.18.0-1ubuntu2.8_amd64.deb",

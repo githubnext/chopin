@@ -1,79 +1,62 @@
 # chopin CLI reference
 
-The details behind [Use your own machine with Chopin](chopin-cli.md).
+Reference details for [Use your own machine with Chopin](chopin-cli.md).
 
 ## Which server chopin uses
 
-You set `CHOPIN_URL` once, for `chopin connect`. Once connected, it saves that
-server in `config.json`, and the other commands use the saved one.
-`chopin service install` copies it for the service.
+Set `CHOPIN_URL` once when you run `chopin connect`. Once it connects, `chopin` saves that server URL in `config.json`, and other commands reuse it automatically. `chopin service install` copies that saved URL into the background service settings.
 
-| Command                                                          | Server                                                                                                      |
-| ---------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `chopin connect`                                                 | `CHOPIN_URL`, else the saved server, else `https://chopin.githubnext.com`. It saves the one it connects to. |
-| `chopin pair`, `chopin unpair`, `chopin status`, `chopin update` | The same order, but they save nothing.                                                                      |
-| `chopin service install`                                         | The saved server. It refuses when `CHOPIN_URL` names another one.                                           |
-| The service                                                      | The server install copied.                                                                                  |
+| Command                                                          | Server URL used                                                                                     |
+| ---------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `chopin connect`                                                 | `CHOPIN_URL`, otherwise the saved server, otherwise `https://chopin.githubnext.com`. Saves the URL. |
+| `chopin pair`, `chopin unpair`, `chopin status`, `chopin update` | Same lookup order, without modifying `config.json`.                                                 |
+| `chopin service install`                                         | The saved server. Fails if `CHOPIN_URL` points to a different server.                               |
+| Background service                                               | The server URL copied when `chopin service install` ran.                                            |
 
-`CHOPIN_URL` must be the server's origin alone, such as
-`https://your-chopin-instance.example`. Plain HTTP works only on `localhost`,
-`127.0.0.1` and `[::1]`.
+`CHOPIN_URL` must be a server origin without a path, such as `https://your-chopin-instance.example`. Plain `http://` is allowed only for local addresses (`localhost`, `127.0.0.1`, and `[::1]`).
 
-To move to another server, run `chopin connect` again with the new
-`CHOPIN_URL`. If you use the service, run `chopin service install` again after
-it connects.
+To switch to a different Chopin server, run `chopin connect` again with the new `CHOPIN_URL`. If you run the background service, run `chopin service install` again after it connects.
 
 ## Where chopin keeps its files
 
-`chopin` keeps its state in `~/.local/state/chopin/connector`, or
-`$XDG_STATE_HOME/chopin/connector` when that is set. `--base-dir`,
-`CHOPIN_HOME` or `CHOPIN_CONNECTOR_STATE_DIR` moves it.
+By default, `chopin` stores its state in `~/.local/state/chopin/connector`, or `$XDG_STATE_HOME/chopin/connector` when `$XDG_STATE_HOME` is set. You can choose another folder with `--base-dir`, `CHOPIN_HOME`, or `CHOPIN_CONNECTOR_STATE_DIR`.
 
-| File or folder    | Holds                                                                                                                                                                                                                                              |
-| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `machine.json`    | The machine token for each server. Only you can read it (mode `0600`). `chopin` never prints it.                                                                                                                                                   |
-| `config.json`     | What `chopin connect` last ran, and the service with its own copy of that. Only you can read it (mode `0600`). It holds your `--env` values, so keep secrets in your agent's own login.                                                            |
-| `*.failures.json` | The latest failure to start of a running connector's agent and Planners, for `chopin status`.                                                                                                                                                      |
-| `*.chosen.json`   | The documents whose Planners a running connector runs because they chose this machine in Chopin, for `chopin status`.                                                                                                                              |
-| `*.github.json`   | The repositories the GitHub App can't push to, for `chopin status`.                                                                                                                                                                                |
-| `chopin.log`      | The service's output.                                                                                                                                                                                                                              |
-| `*.lock`          | The running connector's lock, one for each base dir, as one connection serves every repository.                                                                                                                                                    |
-| `runs/`           | Each job's journal, its agent's state, and its tokens while it runs. See [Where things live](chopin-cli.md#where-things-live-on-this-machine).                                                                                                     |
-| `planners/`       | Each Planner's disk, with its own clone of the repository, its tokens and its agents' state.                                                                                                                                                       |
-| `images/`         | The agents' images its microVMs boot, built once each. See [Sandbox](chopin-cli.md#sandbox).                                                                                                                                                       |
-| `nvx/`            | The NVX release `chopin` pins, the MCP bridge its microVMs run, the records of the microVMs running, and the empty folder an agent's start check runs in.                                                                                          |
-| `git/`            | A folder for each running `chopin` with the copy of your git configuration's settings its own git commands use, removed as it exits, or by the next `chopin connect` once it is gone. Only you can read it.                                        |
-| `repos/`          | A clone of each repository work needed with no checkout named, as `repos/<owner>/<repo>`.                                                                                                                                                          |
-| `agent-store/`    | The machine's own database login for its agents' sessions, where Chopin gives one: `settings.json`, `password` (mode `0600`) and the storage adapter. See [Agent sessions in Chopin's database](chopin-cli.md#agent-sessions-in-chopins-database). |
+| File or folder    | What it holds                                                                                                                                                                                                                                             |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `machine.json`    | The machine token for each paired server. Readable only by your user (`0600`). Never printed.                                                                                                                                                             |
+| `config.json`     | Settings from the last `chopin connect` and the service's own copy of them. Readable only by your user (`0600`). Contains your `--env` values, so do not put secrets in `--env`.                                                                          |
+| `*.failures.json` | The latest startup failure for the active connector's coding agent and Planners, read by `chopin status`.                                                                                                                                                 |
+| `*.chosen.json`   | Documents whose Planners this machine is running because someone picked this machine in Chopin, read by `chopin status`.                                                                                                                                  |
+| `*.github.json`   | Repositories where Chopin's GitHub App cannot push, read by `chopin status`.                                                                                                                                                                              |
+| `chopin.log`      | Log output from the background service.                                                                                                                                                                                                                   |
+| `*.lock`          | Lock file for the active connector in this folder. One connection handles every repository.                                                                                                                                                               |
+| `runs/`           | Per-job logs, agent state, and short-lived tokens while a build or investigation runs. See [Where things live](chopin-cli.md#where-things-live-on-this-machine).                                                                                          |
+| `planners/`       | Persistent disk for each document's Planner, holding its repository clone, tokens, and agent state.                                                                                                                                                       |
+| `images/`         | Built microVM root images for each agent recipe, built once and reused. See [Sandbox](chopin-cli.md#sandbox).                                                                                                                                             |
+| `nvx/`            | The pinned NVX microVM runtime, the MCP bridge script used inside guests, records of running microVMs, and the empty folder used for startup checks.                                                                                                      |
+| `git/`            | Temporary copy of your Git settings used by `chopin`'s own Git commands. Removed on exit or on the next `chopin connect`. Readable only by your user.                                                                                                     |
+| `repos/`          | On-demand clones for repositories without a local `--checkout`, stored as `repos/<owner>/<repo>`.                                                                                                                                                         |
+| `agent-store/`    | Database login for this machine's agent sessions when your Chopin server provides one (`settings.json`, `password` at mode `0600`, and the storage adapter). See [Agent sessions in Chopin's database](chopin-cli.md#agent-sessions-in-chopins-database). |
 
-Chopin stores only a hash of the machine token, plus the machine's own GitHub
-authorization, encrypted like a browser login.
+On the server side, Chopin stores only a cryptographic hash of the machine token, plus the machine's GitHub authorization encrypted like a browser login.
 
 ## Install a particular version
 
-Pass the version to the installer, or set `CHOPIN_VERSION`:
+Pass a version number to the installer, or set `CHOPIN_VERSION`:
 
 ```sh
 curl -fsSL https://github.com/githubnext/chopin/releases/latest/download/install.sh | sh -s -- 0.2.0
 ```
 
-Before installing, the installer checks the download against the release's
-`checksums.txt`. If the [GitHub CLI](https://cli.github.com) is installed, it
-also runs `gh attestation verify` to confirm that Chopin's release workflow
-built the file. `CHOPIN_VERIFY_ATTESTATION=0` skips that second check.
+Before installing, the script verifies the download against the release's `checksums.txt`. If the [GitHub CLI](https://cli.github.com) (`gh`) is installed, it also runs `gh attestation verify` to confirm the binary came from Chopin's release workflow. Set `CHOPIN_VERIFY_ATTESTATION=0` to skip that attestation check.
 
 Running the installer again also updates `chopin`.
 
-To build the binaries from a Chopin checkout instead, run
-`bun run --cwd apps/connector build:binaries --host`. They go to
-`apps/connector/dist`. See [Releasing the chopin CLI](releasing-cli.md) for how
-releases are made.
+To build `chopin` from a local source checkout instead, run `bun run --cwd apps/connector build:binaries --host`. Binaries are written to `apps/connector/dist`. See [Releasing the chopin CLI](releasing-cli.md) for the release process.
 
 ## Run without installing
 
-Every Chopin server also serves the connector as one script at
-`/connector.js`. It needs [Bun](https://bun.sh) 1.4.5. This is the command
-Chopin shows when no local agent is connected:
+Every Chopin server serves a single-file JavaScript version of the connector at `/connector.js`. Running it requires [Bun](https://bun.sh) 1.4.5. This is the command Chopin shows when no local agent is connected:
 
 ```sh
 mkdir -p ~/.chopin \
@@ -83,83 +66,45 @@ mkdir -p ~/.chopin \
       ~/.chopin/connector.js connect --agent copilot
 ```
 
-`--no-env-file` and `--config=/dev/null` stop Bun from reading the folder's
-`.env` and `bunfig.toml`. That way a checkout can't choose the server or run
-code through a `preload`. The installed `chopin` ignores both files on its own.
+The `--no-env-file` and `--config=/dev/null` flags stop Bun from reading a project's `.env` or `bunfig.toml`. That prevents an untrusted repository from redirecting the server URL or running preload scripts. The compiled `chopin` binary ignores both files automatically.
 
-`chopin update` and `chopin service install` need the installed `chopin`. When
-the server needs a newer script, download it again.
+`chopin update` and `chopin service install` require the installed `chopin` binary. When running `/connector.js`, download the script again when the server requires a newer version.
 
 ## Updates and downgrades
 
-`chopin update` asks the saved server which release it wants. If it can't reach
-the server, it installs the newest release instead. `chopin update 0.2.0`
-installs that release. A server never names a release older than the first one
-that runs agents in microVMs (0.0.32), which it would refuse too.
+`chopin update` asks your saved Chopin server which CLI version it recommends. If the server is unreachable, it installs the latest GitHub release instead. To install a specific release, run `chopin update 0.2.0`. A server never recommends a version older than `0.0.32` (the first version that runs agents inside microVMs).
 
-Moving to an older release needs `--allow-downgrade`. Without it,
-`chopin update` prints the command with the flag and changes nothing. On a
-terminal it asks before replacing itself, and `--yes` skips the question.
+To switch to an older version, add `--allow-downgrade`. Without that flag, `chopin update` prints the exact command to run and changes nothing. In an interactive terminal, it asks for confirmation before replacing the binary; pass `--yes` to skip the prompt.
 
-On Windows the running `chopin.exe` becomes `chopin.exe.old`, which the next
-`chopin` deletes. If an update leaves only `chopin.exe.old`, run the installer
-again.
+On Windows, the running `chopin.exe` is renamed to `chopin.exe.old`, which the next `chopin` run deletes. If an interrupted update leaves only `chopin.exe.old`, run the installer again.
 
 ## How the service runs
 
-The service runs the installed `chopin` by its absolute path, as
-`chopin connect --base-dir <dir> --service`. When it starts, it reads its own
-settings, which install copied from `chopin connect`, server included, and the
-machine token. No token or other secret goes into the service definition. There
-is one service per user account.
+The background service runs the installed `chopin` binary by its full path as `chopin connect --base-dir <dir> --service`. At startup, it loads the settings copied during `chopin service install` (including the server URL) along with the saved machine token. No tokens or secrets are written into the OS service file. Each user account has one service.
 
-Before writing anything, install finds the agent's absolute path and builds the
-PATH the service runs with. That PATH leaves out folders that disappear on
-logout or reboot, such as anything under `$XDG_RUNTIME_DIR` or
-`/run/user/<uid>`, and fnm's `fnm_multishells`. For an agent run through
-`env VAR=VALUE <program>`, install checks the program, not `env`.
+Before creating the service, `chopin service install` resolves the agent's path and builds a clean `PATH` for the service. It skips temporary folders that vanish after logout or reboot, such as `$XDG_RUNTIME_DIR`, `/run/user/<uid>`, and fnm's `fnm_multishells`. If your agent command starts with `env VAR=VALUE <program>`, it checks `<program>` rather than `env`.
 
-For the agent and the Planner command, install reads the `#!` line. It finds
-the interpreter that `#!/usr/bin/env node` names the way it found the program,
-checks an absolute one such as `#!/usr/bin/python3` as written, and does the
-same again while the interpreter is a script too, up to 5 interpreters deep.
-Each interpreter's stable folder joins the service's PATH. Install refuses if
-the agent, the Planner, an interpreter or `git` would not be found, or is found
-only in a folder that disappears, and refuses a longer chain of interpreters or
-one that loops.
+When the agent or Planner command is a script, `chopin service install` inspects its `#!` interpreter line (such as `#!/usr/bin/env node` or `#!/usr/bin/python3`) and adds each stable interpreter folder to the service's `PATH`, following nested scripts up to 5 levels deep. Installation stops with an error if the agent, Planner command, interpreter, or `git` cannot be found in a permanent folder, or if the interpreter chain loops.
 
-Then install starts the agent once with the service's PATH, your `--env`
-values, `HOME` and your user name, and nothing else from your shell. On Windows
-it also passes `SystemRoot`, `ComSpec`, `PATHEXT`, `TEMP`, `TMP`, `USERPROFILE`,
-`APPDATA` and `LOCALAPPDATA`, which Windows needs to start a program. It sends
-ACP `initialize` and waits up to 10 seconds for an answer. If none comes,
-install refuses and shows the first line the agent printed, with anything that
-looks like a token, and your `--env` values, hidden. `--skip-check` skips this.
-The Planner command is not started, since it needs a credential from Chopin.
+Next, `chopin service install` runs a startup check: it launches the agent once with the service `PATH`, your `--env` variables, `HOME`, and your username (plus core Windows variables like `SystemRoot`, `ComSpec`, `PATHEXT`, `TEMP`, `TMP`, `USERPROFILE`, `APPDATA`, and `LOCALAPPDATA` on Windows). It sends an ACP `initialize` handshake and waits up to 10 seconds for a reply. If the agent fails to answer, installation stops and prints the first line of error output with any tokens and `--env` values redacted. Pass `--skip-check` to skip this startup check. The Planner command is not tested here because it needs a credential from Chopin.
 
-The service passes your `--env` values to the agent and the Planner. They stay
-in `config.json` and never go into the service definition.
+Your `--env` values are stored in `config.json` and passed to the agent and Planner at runtime; they never appear in the OS service definition.
 
-If a newer `chopin` installed the service, `chopin service install` refuses to
-replace it. Run `chopin update` first, or pass `--allow-downgrade`.
+If a newer version of `chopin` installed the current service, `chopin service install` refuses to overwrite it. Run `chopin update` first, or pass `--allow-downgrade`.
 
-| OS      | Service definition                                                          | Behaviour                                                                                                              |
-| ------- | --------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| Linux   | `~/.config/systemd/user/chopin.service` (under `$XDG_CONFIG_HOME` when set) | Restarts after any exit. A stop gives the connector 90 seconds to report its runs stopped.                             |
-| macOS   | `~/Library/LaunchAgents/com.github.chopin.plist`                            | Kept alive while you are logged in. Over SSH with nobody logged in at the Mac, it loads at your next login.            |
-| Windows | Task `\chopin-<your user name>` in Task Scheduler's root folder             | Starts at logon, restarts a minute after a failure, and has no time limit. PATH entries that contain `%` are left out. |
+| OS      | Service definition                                                          | Behavior                                                                                                                            |
+| ------- | --------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| Linux   | `~/.config/systemd/user/chopin.service` (under `$XDG_CONFIG_HOME` when set) | Restarts automatically after any exit. On stop, gives the connector 90 seconds to report running jobs as stopped.                   |
+| macOS   | `~/Library/LaunchAgents/com.github.chopin.plist`                            | Stays running while you are signed in. If installed over SSH with no active desktop session, it starts at next sign-in.             |
+| Windows | Task `\chopin-<your user name>` in Task Scheduler's root folder             | Starts at sign-in, restarts one minute after a failure, and has no execution time limit. `PATH` entries containing `%` are omitted. |
 
-On Linux, `chopin service uninstall` leaves linger on. Turn it off with
-`sudo loginctl disable-linger "$(id -un)"` if nothing else needs it.
+On Linux, `chopin service uninstall` leaves systemd user lingering enabled. Turn it off with `sudo loginctl disable-linger "$(id -un)"` if nothing else needs background user services after logout.
 
-systemd can't run a program whose path contains a quote or a backslash, so
-install refuses such a path. Copy `chopin` somewhere else, such as
-`/usr/local/bin`, and install from that copy.
+Because systemd rejects executable paths that contain quotes or backslashes, copy `chopin` to a plain path like `/usr/local/bin` and install the service from there if your path includes them.
 
 ## Start the Windows task at boot
 
-To start the task at boot whether or not you are logged on, change it to an S4U
-task. Run this in PowerShell as administrator, signed in as the same user:
+By default, the Windows scheduled task starts when you sign in. To start it at system boot even before anyone signs in, convert it to a Services-for-User (S4U) task in an Administrator PowerShell window while signed in as that same user:
 
 ```powershell
 $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
@@ -169,29 +114,26 @@ Set-ScheduledTask -TaskName $name -TaskPath '\' `
   -Trigger (New-ScheduledTaskTrigger -AtStartup)
 ```
 
-An S4U task can't reach network shares that need your password. Running
-`chopin service install` again puts the task back on the logon trigger. If Task
-Scheduler then refuses `restart` or `uninstall`, run them as administrator too.
+An S4U task cannot access password-protected network shares. Running `chopin service install` later resets the task back to starting at sign-in. If Task Scheduler refuses `restart` or `uninstall` afterward, run those commands as Administrator as well.
 
 ## Status JSON
 
-`chopin status --json` prints one object. Later releases add keys rather than
-rename them.
+`chopin status --json` outputs a single JSON object. Newer releases only add fields and keep existing field names stable.
 
-| Key                     | Value                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `version`               | The CLI version, `dev` from source.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `protocol`              | The connector protocol it speaks.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `server`                | `origin`, and `source`: `CHOPIN_URL`, `config` (saved by `chopin connect`) or `default`.                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `machine`               | `paired`, `label` (or `null`), `check` (`accepted`, `revoked`, `reauthorize`, `update-required`, `unreachable`, `error` or `not-paired`), `accepted` (`true`, `false`, or `null` when unknown), and optionally `login` and `detail`.                                                                                                                                                                                                                                                                                                |
-| `connectors`            | The running connector, one per base dir, or a stale lock: `pid`, `running` (`false` for a stale lock), `service`, and optionally `checkouts` (the checkouts it named, `owner/repo` to their path), `checkout` (an older chopin's one checkout), `version`, `started` (ISO 8601), `planners`, `canRunPlanners` (`true` with a Planner command), `chosenPlanners` (the documents, by URL, whose Planners it runs because they chose this machine), `failures` and `githubCannotPush` (the repositories the GitHub App can't push to). |
-| `connectors[].failures` | For a running connector, the latest failure to start of its agent and of each Planner: `kind` (`agent` or `planner`), `document` for a Planner, `how` it ended (`exit 127`, `signal SIGKILL`), the first `stderr` line, and `at` and `retryAt` (ISO 8601). A Planner Chopin refused for good has `stopped: true` and the refusal as `how`.                                                                                                                                                                                          |
-| `service`               | `state` (`running`, `stopped`, `restart-pending`, `not-installed`, or `unknown` with `detail`), `manager`, `definition`, `log`, `notes`, and optionally `pid`, `running` and `installed` versions.                                                                                                                                                                                                                                                                                                                                  |
-| `log`                   | The service's log file.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `baseDir`               | The state directory the report is for.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `serviceRuns`           | What the service runs: `server`, `checkouts` (`owner/repo` to the checkout's path), `command`, `planners`, `plannerCommand` and optionally `agent`, `env` and `keepRuns`, or `null` before an install. Settings an older chopin saved have `checkout`, its one checkout, instead of `checkouts`.                                                                                                                                                                                                                                    |
-| `lastConnect`           | The same settings for the last `chopin connect` that connected, or `null`.                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `runs`                  | Counts of `kept` finished runs and `running` ones (going or waiting to start), and `bytes`, the kept worktrees' size, absent when `du` can't measure it.                                                                                                                                                                                                                                                                                                                                                                            |
-| `plannerWorktrees`      | Each Planner worktree in `planners/`: `path`, `repository` (`owner/repo`) and `document` (its id).                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `checkouts`             | The checkouts work runs from, `owner/repo` to their path: what the running connector named, else what the service or the next connect runs with.                                                                                                                                                                                                                                                                                                                                                                                    |
-| `clones`                | Each clone in `repos/`: `repository` (`owner/repo`, lowercase) and `path`.                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| Key                     | Meaning                                                                                                                                                                                                                                                                                                 |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `version`               | Installed CLI version, or `dev` for a source build.                                                                                                                                                                                                                                                     |
+| `protocol`              | Connector protocol version supported by this CLI.                                                                                                                                                                                                                                                       |
+| `server`                | `{ origin, source }` showing the active server URL and where it came from (`CHOPIN_URL`, `config`, or `default`).                                                                                                                                                                                       |
+| `machine`               | Pairing status: `paired`, `label` (or `null`), `check` (`accepted`, `revoked`, `reauthorize`, `update-required`, `unreachable`, `error`, or `not-paired`), `accepted` (`true`, `false`, or `null`), and optional `login` and `detail`.                                                                  |
+| `connectors`            | Active connector entry (or a stale lock) for this base directory: `pid`, `running`, `service`, `checkouts` (`owner/repo` to path), `version`, `started` (ISO 8601), `planners`, `canRunPlanners`, `chosenPlanners`, `failures`, and `githubCannotPush`. Older saves may include single-repo `checkout`. |
+| `connectors[].failures` | Most recent startup failure for the agent and each Planner: `kind` (`agent` or `planner`), `document`, `how` (such as `exit 127` or `signal SIGKILL`), first line of `stderr`, `at`, and `retryAt` (ISO 8601). Permanent refusals include `stopped: true`.                                              |
+| `service`               | Background service status: `state` (`running`, `stopped`, `restart-pending`, `not-installed`, or `unknown` with `detail`), `manager`, `definition`, `log`, `notes`, and optional `pid`, `running`, and `installed` versions.                                                                            |
+| `log`                   | Path to the service log file.                                                                                                                                                                                                                                                                           |
+| `baseDir`               | State directory this status report covers.                                                                                                                                                                                                                                                              |
+| `serviceRuns`           | Saved settings used by the background service (`server`, `checkouts`, `command`, `planners`, `plannerCommand`, and optional `agent`, `env`, `keepRuns`), or `null` before the service is installed.                                                                                                     |
+| `lastConnect`           | Same structure for the most recent successful `chopin connect`, or `null`.                                                                                                                                                                                                                              |
+| `runs`                  | Counts of `kept` finished runs and `running` (active or queued) runs, plus `bytes` used by kept worktrees when measurable.                                                                                                                                                                              |
+| `plannerWorktrees`      | List of Planner workspaces in `planners/`: `path`, `repository` (`owner/repo`), and `document` ID.                                                                                                                                                                                                      |
+| `checkouts`             | Active repository checkouts (`owner/repo` to path) from the running connector, or from saved settings if idle.                                                                                                                                                                                          |
+| `clones`                | On-demand clones stored in `repos/`: lowercase `repository` (`owner/repo`) and `path`.                                                                                                                                                                                                                  |

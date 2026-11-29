@@ -273,13 +273,15 @@ test("installing an agent and signing in is one copyable block, @-scoped package
 	let atomic = findAgent("atomic");
 	expect(agentCommand(atomic, "sh")).toBe(
 		[
-			"npm install -g @bastani/atomic @bastani/atomic-acp",
+			"curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | sh",
+			"npm install -g @bastani/atomic-acp",
 			"atomic # sign in with /login, then quit",
 		].join("\n"),
 	);
 	expect(agentCommand(atomic, "powershell")).toBe(
 		[
-			"npm install -g '@bastani/atomic' '@bastani/atomic-acp'",
+			"irm https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1 | iex",
+			"npm install -g '@bastani/atomic-acp'",
 			"atomic # sign in with /login, then quit",
 		].join("\n"),
 	);
@@ -301,7 +303,11 @@ test("a word goes bare only where the shell reads it as itself", () => {
 
 test("bash reads back every word of every agent's commands exactly as the list has it", () => {
 	for (let agent of AGENTS) {
-		let commands = [...agent.install, agent.signIn.command, [...agent.env, ...agent.acp]];
+		let commands = [
+			...agent.install.filter((step): step is string[] => Array.isArray(step)),
+			agent.signIn.command,
+			[...agent.env, ...agent.acp],
+		];
 		for (let words of commands) {
 			let line = words.map(word => quote(word, "sh")).join(" ");
 			let read = Bun.spawnSync(["bash", "-c", `printf '%s\\n' ${line}`]).stdout.toString();

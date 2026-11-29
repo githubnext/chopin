@@ -9,7 +9,13 @@ test("every agent names itself, how to install it, sign in and start it, and whe
 		expect(agent.name.trim()).toBe(agent.name);
 		expect(agent.name).not.toBe("");
 		expect(agent.install.length).toBeGreaterThan(0);
-		for (let command of agent.install) expect(command.length).toBeGreaterThan(0);
+		for (let step of agent.install) {
+			if (Array.isArray(step)) expect(step.length).toBeGreaterThan(0);
+			else {
+				expect(step.sh.trim()).not.toBe("");
+				expect(step.powershell.trim()).not.toBe("");
+			}
+		}
 		expect(agent.signIn.command.length).toBeGreaterThan(0);
 		expect(agent.acp.length).toBeGreaterThan(0);
 		expect(agent.docs).toMatch(/^https:\/\//);
@@ -39,7 +45,13 @@ test("GitHub Copilot CLI is the default, and an unknown choice falls back to it"
 test("the agents run globally installed binaries, not npx", () => {
 	for (let agent of AGENTS) {
 		expect(agent.acp[0]).not.toBe("npx");
-		for (let command of agent.install) expect(command[0]).not.toBe("npx");
+		for (let step of agent.install) {
+			if (Array.isArray(step)) expect(step[0]).not.toBe("npx");
+			else {
+				expect(step.sh).not.toMatch(/\bnpx\b/);
+				expect(step.powershell).not.toMatch(/\bnpx\b/);
+			}
+		}
 	}
 });
 

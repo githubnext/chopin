@@ -5,14 +5,16 @@
  * Commands are lists of words, so each shell can quote them its own way.
  */
 
+export type InstallStep = string[] | { sh: string; powershell: string };
+
 export interface CodingAgent {
 	id: string;
 	name: string;
 	/**
-	 * Commands that install it globally, so the service finds a stable binary. Every agent here
-	 * installs from npm with the same words on Linux, macOS and Windows.
+	 * Commands that install it globally, so the service finds a stable binary. Plain word lists
+	 * quote per shell; shell-specific lines cover native installers such as curl/sh and irm/iex.
 	 */
-	install: string[][];
+	install: InstallStep[];
 	/** Signs in once on this machine; `afterward` says what to do in a session the command opens. */
 	signIn: { command: string[]; afterward?: string };
 	/**
@@ -21,11 +23,14 @@ export interface CodingAgent {
 	 */
 	node: string;
 	/**
-	 * The npm packages, each at the version this release pins, that its image installs: every agent
-	 * runs in a microVM of its own, from an image built once with these (see the connector's
-	 * `images.ts`), never from an install on the machine itself.
+	 * What its microVM image installs, at the versions this release pins: shown in the agent tables
+	 * and installed with `npm install -g` unless `imageInstall` names custom build commands.
 	 */
 	image: string[];
+	/** Shell commands that install the agent into its microVM image when `npm install -g` alone is not enough. */
+	imageInstall?: string[];
+	/** Extra executables beyond `acp[0]` that must be present in the built image. */
+	imagePrograms?: string[];
 	/** The ACP command `chopin connect --agent <id>` starts. */
 	acp: string[];
 	/** Words between `acp` and extra arguments given after `--`, when the adapter wants a separator. */
@@ -87,11 +92,24 @@ export const AGENTS: readonly CodingAgent[] = [
 	},
 	{
 		id: "atomic",
-		node: "24.20",
+		node: "20",
 		name: "Atomic",
-		install: [["npm", "install", "-g", "@bastani/atomic", "@bastani/atomic-acp"]],
+		install: [
+			{
+				sh: "curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | sh",
+				powershell:
+					"irm https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1 | iex",
+			},
+			["npm", "install", "-g", "@bastani/atomic-acp"],
+		],
 		signIn: { command: ["atomic"], afterward: "sign in with /login, then quit" },
-		image: ["@bastani/atomic@0.10.16", "@bastani/atomic-acp@0.0.18"],
+		image: ["atomic@0.10.22", "@bastani/atomic-acp@0.0.20"],
+		imageInstall: [
+			'curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | ATOMIC_INSTALL_DIR="$npm_config_prefix/atomic" ATOMIC_BIN_DIR="$npm_config_prefix/bin" sh -s -- --ref 0.10.22',
+			'ln -sfn ../atomic/current/atomic "$npm_config_prefix/bin/atomic"',
+			"npm install -g @bastani/atomic-acp@0.0.20",
+		],
+		imagePrograms: ["atomic"],
 		acp: ["atomic-acp"],
 		// atomic-acp passes the arguments after its own -- to every Atomic it starts.
 		passthrough: ["--"],

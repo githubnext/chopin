@@ -1,92 +1,51 @@
 # Test GitHub Next PR previews with Playwright
 
-GitHub Next's external Coolify configuration publishes a deployment for each
-trusted pull request. That deployment automation and its trusted ready-comment
-contract do not live in this repository. This runbook assumes both are already
-configured; repository CI only tests and builds the application image.
+This runbook explains how maintainers let a coding agent verify live GitHub Next pull-request previews in a real browser, including GitHub sign-in, without ever putting passwords into the repository or exposing them to the model.
 
-A coding agent can inspect a trusted deployment through Playwright MCP,
-including the real GitHub App OAuth flow, without putting a GitHub password in
-the repository or model context. This is a maintainer security procedure, not a
-general self-hosting prerequisite.
+GitHub Next runs an external Coolify deployment setup that builds a preview URL for each trusted pull request and posts a bot comment when ready. Repository CI builds and tests the app image, while Coolify manages those preview deployments. This guide is a maintainer security workflow, not a prerequisite for self-hosting Chopin.
 
-This setup is independent of the agent harness. The harness needs to run one
-local stdio MCP server, pass it one environment variable, retain a browser
-profile, separate provenance and browser-agent histories, restrict tools, and load
-the preview-testing instructions. The exact configuration file differs between
-clients.
+The workflow works with any agent harness that can run a local Playwright MCP server, pass an environment variable to it, keep a persistent browser profile, restrict individual tools, and separate the coordinator's conversation history from the browser agent's history.
 
 ## How authentication works
 
-There are two browser sessions:
+Browser verification relies on two separate sessions:
 
-- GitHub's session belongs to the dedicated test account and lives in
-  Playwright's persistent browser profile. It can survive agent and browser
-  restarts.
-- Chopin's session is an HttpOnly cookie scoped to one preview hostname and one
-  running server process. Every PR preview needs its own OAuth round trip, and a
-  redeploy invalidates the old Chopin session.
+- **GitHub session:** belongs to a dedicated low-privilege test account and lives in Playwright's persistent browser profile across restarts.
+- **Chopin session:** stored in an `HttpOnly` cookie scoped to one preview hostname and one server process. Each new PR preview completes a fresh GitHub OAuth sign-in, and redeploying the preview clears the old Chopin session.
 
-The first OAuth round trip usually asks GitHub for a password and may require
-device, email, 2FA, or passkey verification. Later previews normally reuse the
-GitHub session and redirect straight back to Chopin. In Playwright MCP 0.0.78,
-the secret loader replaces a secret name supplied through `browser_type` or a
-textbox/slider value in `browser_fill_form`, then redacts that value from text
-responses. Other tools do not perform this substitution. Redaction is a
-convenience, not a security boundary.
+The first sign-in usually asks for a password and may trigger a GitHub device check, email code, 2FA, or passkey prompt. Subsequent previews normally reuse the saved GitHub session and redirect straight back into Chopin.
+
+Playwright MCP `0.0.78` substitutes secret names from an external file when filling fields with `browser_type` or `browser_fill_form`, and redacts those values from text tool output. Treat redaction as a safety net, not your primary security boundary.
 
 ## Security boundary
 
-Preview code receives a GitHub App user token after OAuth. Authenticate only to
-reviewed, trusted, same-repository PRs. Never authenticate to a fork or to code
-whose exact head commit has not been reviewed.
+Once signed in, a preview deployment receives a real GitHub App user token. Only sign in to reviewed, trusted pull requests from the main repository. Never authenticate against a fork or unreviewed commits.
 
-Use a dedicated low-value GitHub account with all of these properties:
+Use a dedicated, disposable GitHub test account with strict limits:
 
-- A unique password and no access to valuable repositories or organizations.
+- Unique password and no access to real repositories or organizations.
 - Write access to exactly one disposable sandbox repository.
-- No unrelated tokens, SSH keys, Apps, billing access, or organization roles.
-- Access to a GitHub App installation that exposes only that sandbox.
+- No personal tokens, SSH keys, GitHub Apps, billing access, or organization roles.
+- Access to a GitHub App installation scoped exclusively to that single sandbox repository.
 
-The sandbox restriction is the real boundary. Selecting one repository in the
-Chopin UI does not reduce permissions already granted to the GitHub account or
-App token.
+That repository restriction is the real security boundary. Choosing one repository inside the Chopin UI does not limit what the underlying GitHub token can reach.
 
-Do not store a TOTP seed, passkey, recovery code, email credential, or GitHub
-session cookie in the Playwright dotenv file. Complete additional verification
-interactively when GitHub requests it.
+Never put a TOTP seed, passkey, recovery code, email password, or session cookie into the Playwright secrets file. Complete second-factor prompts interactively if GitHub asks.
 
-### Separate provenance from browsing
+### Separate provenance checks from browser testing
 
-Use two agents with separate conversation histories in the same harness instance:
+Run the workflow with two separate agent sessions so untrusted web content never mixes with privileged repository tools:
 
-1. A provenance coordinator has `git`, authenticated `gh`, `jq`, and repository
-   read access, but must not read preview credentials or use the browser. It
-   validates the PR, head commit, trusted Coolify comment, hostname, and
-   deployment ordering.
-2. A browser worker receives only the validated preview URL, expected commit and
-   identity markers, and the requested test scope. It has the restricted
-   Playwright tools, whose MCP process loads the secret file, but no shell,
-   filesystem, GitHub CLI, Chopin MCP, generic HTTP-fetch, or coding tools.
+1. **Provenance coordinator:** has `git`, authenticated `gh`, `jq`, and read access to the repo, with no browser access and no access to login secrets. It verifies the PR, exact head commit, trusted Coolify bot comment, preview URL, and deployment order.
+2. **Browser worker:** receives only the validated preview URL, expected commit/app markers, and test scope. It has only the restricted Playwright browser tools (backed by the secret file) and zero access to shells, files, `gh`, Chopin MCP, HTTP fetch, or code editing.
 
-The agents can share an OpenCode server and Playwright MCP process. This is
-tool-permission separation, not process or credential isolation. A browser
-transcript stays with the restricted browser agent; do not switch that session
-back to a coding agent. Pass only check outcomes, status codes, and screenshot
-paths back to the coordinator. If a harness cannot enforce the browser agent's
-tool restrictions, do not give its browser process the login secret file.
+Even if both agents share one host process, keeping separate conversation histories and strict tool allowlists prevents browser output from triggering privileged actions. Pass only pass/fail results, status codes, and screenshot paths back to the coordinator. If a harness cannot lock down the browser worker's tools, do not give it the secret file.
 
 ## Deployment prerequisites
 
-The preview GitHub App must accept the preview callback and include the sandbox
-repository. Register every exact preview callback URL, or use a dedicated
-preview-only App with wildcard callback matching enabled for the narrowest
-possible preview domain. A wildcard trusts every matching sibling host, so do
-not reuse a production App or a broad organizational domain. See
-[Authentication](authentication.md) and [Remote development](exe-dev.md) for App
-permissions, callback matching, and setup-URL limitations.
+The preview GitHub App must allow the preview callback URL and be installed on the sandbox repository. Either register exact preview callback URLs or create a dedicated preview-only App with wildcard callbacks restricted to the narrowest preview domain (never reuse a production App or broad organization domain with wildcards). See [Authentication](authentication.md) and [Remote development](exe-dev.md) for App configuration details.
 
-In Coolify's **Preview deployments** environment set:
+In Coolify's **Preview deployments** environment, configure:
 
 ```dotenv
 APP_ORIGIN=https://${SERVICE_FQDN_APP}
@@ -97,30 +56,20 @@ GITHUB_ALLOWED_USERS=<test-account-login>
 SESSION_ENCRYPTION_KEY=<preview-only-64-hex-character-key>
 ```
 
-`GITHUB_ALLOWED_USERS` must be a runtime variable. Organization admission is a
-union with explicit users, so an existing `GITHUB_ALLOWED_ORGANIZATIONS` value
-may remain configured. When previews use a dedicated App, all three App values
-above must be preview runtime overrides rather than production credentials.
-Generate a separate preview OAuth-state key with `openssl rand -hex 32`; do not
-expose the production `SESSION_ENCRYPTION_KEY` to PR code.
+Important notes for Coolify previews:
 
-Coolify builds the image from the PR but generates the deployment Compose from
-the configured production branch. Preview-overridable entries in
-`compose.yaml` must therefore remain direct `${NAME}` references on that branch;
-`${NAME:-default}` is resolved from production early enough to override the
-preview env file. A PR cannot validate its own Compose fix. Merge a reviewed
-Compose prerequisite first, then redeploy the feature PR.
+- `GITHUB_ALLOWED_USERS` must be set as a runtime variable (it combines with any configured `GITHUB_ALLOWED_ORGANIZATIONS`).
+- Generate a dedicated preview `SESSION_ENCRYPTION_KEY` with `openssl rand -hex 32`; never share the production key with PR code.
+- Coolify builds the container from the PR branch, but expands `compose.yaml` using the production branch. Keep preview-overridable variables in `compose.yaml` as direct `${NAME}` references (not `${NAME:-default}`), and merge Compose changes before testing a PR that depends on them.
+- Confirm the preview server's startup log prints at least one admitted user:
 
-The server's startup summary should report at least one configured user:
-
-```text
-auth: github (restricted: 1 users, ... organizations)
-```
+  ```text
+  auth: github (restricted: 1 users, ... organizations)
+  ```
 
 ## Install operator tools
 
-The provenance phase requires Git, an authenticated GitHub CLI, `jq`, and Bash
-or zsh for `pipefail`:
+The provenance phase needs Git, an authenticated GitHub CLI (`gh`), `jq`, and Bash or zsh:
 
 ```bash
 git --version
@@ -128,57 +77,36 @@ gh auth status
 jq --version
 ```
 
-The GitHub CLI account needs read access to `githubnext/chopin` so it can inspect
-PR metadata and trusted bot comments. Do not include its token or configuration
-in the browser worker's prompt. Its tool permissions must deny GitHub CLI and
-Chopin MCP access even when those are available to other agents in the instance.
+The `gh` login only needs read access to `githubnext/chopin` to inspect PRs and Coolify comments. Never pass its token to the browser worker.
 
 ## Configure Playwright MCP
 
-The repository currently pins `@playwright/mcp@0.0.78`. Use the same version in
-every harness so tool behavior and secret substitution stay reproducible.
+This repository pins `@playwright/mcp@0.0.78` so secret substitution and tool names behave identically across harnesses.
 
 ### Install Chrome
 
-Install the browser once on the machine that runs the MCP server:
+Install Chrome once on the machine running Playwright MCP:
 
 ```bash
 bunx @playwright/mcp@0.0.78 install-browser chrome
 ```
 
-The installer may request elevated privileges on Linux. A missing installation
-appears as `Chromium distribution 'chrome' is not found` when the first browser
-tool runs.
+If Chrome is missing, the first browser call fails with `Chromium distribution 'chrome' is not found`.
 
-### Provide a visible first-login path
+### Complete first-time login visibly
 
-Playwright MCP 0.0.78 runs headless on Linux when `DISPLAY` is unavailable.
-Password filling works headlessly, but device approval, 2FA, passkeys, and
-security keys may require a browser the operator can see and control.
+On Linux without a `DISPLAY`, Playwright MCP runs headless. Headless mode handles username and password fields, but device approval, 2FA, or passkeys require a visible browser.
 
-Bootstrap a persistent profile from a headed desktop/remote-display MCP session,
-using the same workspace or explicit `--user-data-dir` that later automated runs
-will use. Complete GitHub verification there, close the headed process, and then
-reuse that dedicated profile.
+To bootstrap the persistent profile once:
 
-Alternatively, use Playwright MCP's Chrome/Edge extension mode and continue to
-use extension mode for later runs. Extension login state is not copied into the
-default MCP profile. Attach only to a dedicated clean browser profile, never the
-operator's normal browser with valuable tabs, cookies, or accounts.
+- Start a visible (headed) MCP session pointing at the same workspace or `--user-data-dir`, complete GitHub verification, close it, and reuse that profile for future headless runs; or
+- Use Playwright MCP's Chrome/Edge extension mode with a dedicated clean browser profile (never your daily browser profile with personal tabs or cookies).
 
-Do not send TOTP, passkey, recovery, or security-key material through the agent
-conversation. If no visible or extension-backed browser is available, stop at
-the challenge rather than weakening the account.
+If GitHub shows a second-factor challenge and no visible browser is available, stop rather than weakening the test account's security.
 
 ### Create the external secret file
 
-Choose a path outside every repository, for example:
-
-```text
-~/.config/chopin/preview-playwright.env
-```
-
-Create it with these keys:
+Store the test account credentials outside every Git repository, for example at `~/.config/chopin/preview-playwright.env`:
 
 ```dotenv
 CHOPIN_PREVIEW_GITHUB_USERNAME="test-account-login"
@@ -187,19 +115,17 @@ CHOPIN_PREVIEW_GITHUB_APP_NAME="expected-preview-app-name"
 CHOPIN_PREVIEW_REPOSITORY="owner/sandbox-repository"
 ```
 
-Restrict the file to its owner:
+Lock down its permissions so only your user can read it:
 
 ```bash
 chmod 600 ~/.config/chopin/preview-playwright.env
 ```
 
-Never commit this file, place it under the workspace, print it through an agent
-tool, or paste its values into a prompt. The repository name is configured in
-the same file so the workflow can refuse every other repository.
+Never commit this file, place it inside a checkout, print it with a tool, or paste its values into a chat prompt. Including `CHOPIN_PREVIEW_REPOSITORY` lets the workflow reject any unexpected repository.
 
-### Register the local server
+### Register the local MCP server
 
-Translate this harness-neutral contract into the client's local MCP format:
+Configure your harness to start Playwright MCP over stdio with these exact settings:
 
 ```text
 transport:   stdio
@@ -208,13 +134,9 @@ arguments:   @playwright/mcp@0.0.78 --browser chrome
 environment: PLAYWRIGHT_MCP_SECRETS_FILE=/absolute/path/to/preview-playwright.env
 ```
 
-Do not pass `--isolated`. Without it, Playwright uses a persistent,
-workspace-scoped profile and keeps the GitHub session. A profile can be opened
-by only one browser process at a time; concurrent harnesses need distinct
-`--user-data-dir` values outside the repository.
+Do not pass `--isolated`, which would discard the saved GitHub session after every run. Because only one browser process can lock a profile at a time, give concurrent harnesses separate `--user-data-dir` folders outside the repository.
 
-Clients using the common `mcpServers` JSON shape can express the contract like
-this:
+Standard `mcpServers` JSON example:
 
 ```json
 {
@@ -230,14 +152,9 @@ this:
 }
 ```
 
-Claude Code, Codex CLI, Cursor, GitHub Copilot CLI, and OpenCode use different
-names around the same command, arguments, and child-process environment. Prefer
-user-level secret paths or parent environment references over committing a
-harness-specific credential path.
-
 ### Restrict browser tools
 
-Disable these Playwright tools for any agent that receives the secret file:
+Block these Playwright tools for any agent backed by the secret file:
 
 ```text
 browser_drop
@@ -247,57 +164,20 @@ browser_network_request
 browser_run_code_unsafe
 ```
 
-Harnesses may prefix MCP tool names with the server name, such as
-`playwright_browser_evaluate`. Unsafe code can read the MCP process environment
-or persistent cookies. Evaluation and raw request inspection can encode values
-in ways exact-string redaction does not catch. Upload and drop tools can send a
-workspace `.env` file to an untrusted page.
+Check whether your harness prefixes tool names (for example `playwright_browser_evaluate`). Arbitrary JS execution and raw network inspection can bypass string redaction, and file upload or drop tools could leak workspace `.env` files to a remote page.
 
-If a harness cannot deny individual tools, use a dedicated agent/profile that
-exposes only navigation, find, click, type/fill, selection, tabs, waiting,
-hover, key presses, resizing, and requested screenshots. Do not provide login
-secrets to an unrestricted browser tool set.
+Also block `browser_snapshot`, `browser_console_messages`, and `browser_network_requests` unless your harness blocks their optional `filename` parameter, because Playwright MCP `0.0.78` allows `filename` to write files inside the workspace even when filesystem tools are disabled. Use `browser_find` and action summaries instead.
 
-Do not expose `browser_snapshot`, `browser_console_messages`, or
-`browser_network_requests` unless the harness can reject their optional
-`filename` argument. In Playwright MCP 0.0.78 that argument can write inside the
-workspace even when ordinary filesystem tools are denied. `browser_find` and
-the automatic summaries returned by navigation and actions are sufficient for
-the preview workflow without granting a browser file-write path.
+Allow screenshot capture only when visual verification is requested:
 
-Screenshot capture is allowed when the operator requests visual evidence. Save
-images outside the checkout and capture only the validated preview, never a
-GitHub authentication page. This is an explicit image-write permission; it does
-not enable snapshots, console dumps, or network-log exports.
+- Save screenshots outside the checkout and only on validated preview pages (never on GitHub sign-in pages).
+- Visually inspect every screenshot before citing it, and caption only what is actually visible. Standard Playwright visibility checks can pass on `opacity: 0` elements; for local regression tests, use `element.checkVisibility({ checkOpacity: true })` when testing painted visibility.
 
-Review the rendered images before publication and make each caption describe
-what is actually visible. Accessibility-tree presence and automated interaction
-can succeed on opacity-zero UI; ordinary Playwright visibility assertions do not
-check opacity. For local browser regressions, use
-`element.checkVisibility({ checkOpacity: true })` when painted visibility is the
-behavior under test. If the browser tool returns only a file path, mark the
-image as unreviewed until its pixels have been checked. Use absolute screenshot
-paths under the configured output directory and keep scoped captures inside the
-visible scroll area to avoid clipping.
-
-The browser worker must also deny shell, terminal, file read/write/search,
-GitHub CLI, generic network fetch, code execution, subagent delegation, and
-repository editing tools. The provenance coordinator must not open the preview
-or read the Playwright secret file. Pass validated metadata between them as
-plain task input.
+Deny all non-browser tools (shell, files, `gh`, HTTP fetch, code execution, subagents, Chopin MCP) on the browser worker.
 
 ### Load the operating instructions
 
-The repository provides
-`.agents/skills/testing-pr-previews/SKILL.md` in the portable Agent Skills
-format. Skill discovery paths vary by harness; verify that the client actually
-lists `testing-pr-previews` before relying on it. For a client without Agent
-Skills support, add that file to the agent's project instructions or require the
-provenance and browser workers to read it before their respective phases.
-
-Claude Code discovers user skills under `~/.claude/skills`, not directly under
-the repository's `.agents/skills`. Install a user-level symlink to the canonical
-skill:
+The workflow rules live in `.agents/skills/testing-pr-previews/SKILL.md`. Confirm your harness discovers `testing-pr-previews`, or instruct both agents to read it before starting. For Claude Code (which reads user skills from `~/.claude/skills`), symlink the canonical directory instead of copying it:
 
 ```bash
 mkdir -p "$HOME/.claude/skills"
@@ -305,122 +185,47 @@ ln -s "$PWD/.agents/skills/testing-pr-previews" \
   "$HOME/.claude/skills/testing-pr-previews"
 ```
 
-Do not commit a harness-specific copy that can drift from the canonical skill.
-
-The skill is part of the security procedure. It validates PR provenance and the
-Coolify bot URL, serializes pushes and deployments, verifies the GitHub account
-before OAuth, checks secret substitution before submitting a password, and
-refuses additional repositories.
+The skill enforces the full safety checklist: validating PR provenance and the Coolify bot comment, serializing pushes and deploys, verifying the test account before OAuth, checking secret substitution before submitting a password, and refusing extra repositories.
 
 ## Harness notes
 
-The checked-in `opencode.json` is one implementation of the generic contract.
-It uses OpenCode V2 configuration and sets `mcp.servers.playwright.codemode` to
-`false`, exposing the allowed browser tools directly. Code Mode otherwise places
-MCP tools behind `execute`, which the browser worker deliberately denies.
-Normal OpenCode agents are denied every Playwright tool. The custom
-`preview-browser` agent has `mode: "all"`, so a coding agent can delegate the
-browser phase to it, or the operator can select it in a fresh browser-only
-session. Both run in the existing OpenCode instance. Its default-deny policy
-allows only the restricted Playwright operations, requested screenshots, and
-the canonical skill. The coding agent retains its ordinary tools, including
-Chopin MCP, while the browser agent cannot call them.
+The checked-in `opencode.json` shows one complete setup for OpenCode V2:
 
-After updating `opencode.json` or the skill, reload the checkout's configuration:
+- Sets `mcp.servers.playwright.codemode` to `false` so allowed Playwright tools are exposed directly instead of hidden behind `execute` (which the browser worker denies).
+- Denies Playwright tools on regular coding agents while defining a restricted `preview-browser` agent (`mode: "all"`) with default-deny permissions allowing only the safe Playwright tools, screenshots, and `testing-pr-previews`.
+- Reload configuration after edits with `opencode reload`.
+- Set `CHOPIN_PREVIEW_SECRETS_FILE` in the OpenCode server's launch environment (or a complete local MCP server override outside Git) before starting; setting it in a separate client shell does not update a running server.
+- Confirm Playwright shows as connected in `/mcps` before delegating, and verify the browser worker exposes direct browser tools with zero shell, file, fetch, or Chopin MCP access.
 
-```bash
-opencode reload
-```
-
-The existing OpenCode server must have `CHOPIN_PREVIEW_SECRETS_FILE` configured
-for the Playwright MCP environment mapping. Setting it in a new client shell
-does not change an already-running server's environment, and changing agents
-does not reload it. If the path is missing, configure it in the server's launch
-environment or a local MCP override, then reload and reconnect Playwright. A
-local override must include the complete server entry (`type`, `command`,
-`environment`, and `codemode: false`), because V2 replaces entries by server
-name. Keep host-specific paths out of the repository.
-
-Wait for Playwright to report connected in `/mcps` before delegating the browser
-phase; a prompt sent during MCP startup can have an incomplete tool catalogue.
-Hand off the validated preview URL, exact head commit, deployment ordering or
-operator attestation, and approved test scope. Verify that the browser agent
-exposes direct browser tools, including `playwright_browser_take_screenshot`,
-and the preview skill, with no `execute`, shell, filesystem, fetch, Chopin MCP,
-or delegation tools before authenticating.
-
-Other harnesses should set `PLAYWRIGHT_MCP_SECRETS_FILE` directly in their
-local-server environment unless they need a similar indirection, and create an
-equivalent restricted browser agent with its own conversation history. Do not
-automatically return free-form browser content to a privileged provenance
-agent; return a fixed, concise status to the operator. Reload the harness's
-configuration after changing permissions or skills, and reconnect the MCP
-server after changing its environment. If a harness only reads these settings
-at startup, restart it once to apply them.
+In other harnesses, set `PLAYWRIGHT_MCP_SECRETS_FILE` directly on the Playwright MCP server and create an equivalent restricted browser agent with its own isolated history.
 
 ## Run the first smoke test
 
-1. Confirm the test account and App installation still expose only the sandbox.
-2. Confirm the PR head is reviewed and trusted.
-3. Run the provenance phase and retain its validated URL, exact head commit,
-   trusted-comment timestamp, and allowed test scope.
-4. Delegate to `preview-browser`, or select it in a fresh browser-only session,
-   with the MCP environment configured and all non-browser tools denied.
-5. Give it only the validated metadata and state whether persistent changes,
-   such as creating a channel, are allowed.
-6. Complete any GitHub device or second-factor verification when requested.
-7. Verify that the browser worker reports the redacted username, one writable
-   sandbox, the checks performed, and any page or interaction failure.
+1. Verify the test account and preview App still expose only the single sandbox repository.
+2. Confirm the PR head commit has been reviewed and trusted.
+3. Run the provenance phase to collect the validated preview URL, exact head commit, trusted bot comment timestamp, and allowed test scope.
+4. Start or delegate to the restricted `preview-browser` agent with only that metadata and whether persistent edits (such as creating a channel) are allowed.
+5. Complete any interactive GitHub device or 2FA challenge if prompted.
+6. Confirm the report lists the redacted test username, one writable sandbox repository, every check run, and any failures.
 
-When the agent fills the GitHub form, generated Playwright code must refer to
-the secret names, for example:
+When filling the GitHub password form, check that the generated Playwright step references the secret key rather than a literal string:
 
 ```js
 await page.getByLabel("Password").fill(process.env["CHOPIN_PREVIEW_GITHUB_PASSWORD"]);
 ```
 
-If it instead shows the literal key name, the secret file was not loaded. Do
-not submit the form; fix the MCP environment, reload, and reconnect Playwright.
+If you see the raw key name as a literal string instead, stop without submitting, fix the MCP environment, reload, and reconnect Playwright.
 
 ## Troubleshooting
 
-**Playwright connects, but the browser worker has no tools.** Confirm the
-Playwright server has `codemode: false`, reload the configuration, and wait for
-MCP startup before retrying. Allowing individual MCP tools is not enough when
-they are behind Code Mode and `execute` is denied. Keep the worker's default-deny
-permissions and use direct tools.
-
-**The browser agent exposes coding or Chopin MCP tools.** Check its effective
-permissions after reloading. Its agent-specific rules must start by denying all
-actions, followed only by the preview-skill and restricted Playwright allowlist.
-Global availability of Chopin MCP is expected; availability to `preview-browser`
-is not.
-
-**GitHub asks for device verification.** Complete the short-lived challenge and
-continue. The persistent profile should prevent repeated password prompts.
-
-**The callback reports organization membership is temporarily unavailable.**
-The explicit user did not match the running preview policy, so Chopin fell
-through to organization admission. Check the latest startup summary. `0 users`
-means the preview value did not reach the process; verify the Coolify Preview
-runtime value and the direct Compose reference on the production branch.
-
-**The preview returns to sign-in after a redeploy.** Hosted sessions survive
-releases when the preview database, `SESSION_ENCRYPTION_KEY`, origin, and App
-client ID stay stable. Check those values without printing secrets. Existing
-sessions from before encrypted persistence require one new sign-in; expiry or
-revoked GitHub access also requires OAuth again.
-
-**More than one repository is visible.** Stop. Reduce the test account and App
-installation to the single sandbox before continuing.
-
-**The browser profile is locked.** Close the other MCP browser process or give
-each concurrent harness a distinct external `--user-data-dir`.
-
-**The Coolify ready comment predates the current push.** Do not authenticate.
-Wait for its trusted bot comment timestamp to advance. If pushes overlapped or
-the previous timestamp was not recorded, require an operator to attest the
-exact deployed commit.
+- **Playwright connects, but the browser worker sees no tools:** Check that `codemode: false` is set on the Playwright MCP server, reload config, and wait for MCP initialization to finish.
+- **Browser worker has coding or Chopin MCP tools:** Verify its permissions start with deny-all and explicitly allow only `testing-pr-previews` and the safe Playwright tools.
+- **GitHub prompts for device verification:** Complete the one-time challenge; the persistent profile preserves the GitHub session afterward.
+- **Callback says organization membership is temporarily unavailable:** `GITHUB_ALLOWED_USERS` did not reach the preview container (startup log shows `0 users`). Check Coolify's Preview runtime env and ensure `compose.yaml` on the production branch uses direct `${GITHUB_ALLOWED_USERS}` references.
+- **Preview asks to sign in again after a redeploy:** Sessions persist across deploys only when the preview database, `SESSION_ENCRYPTION_KEY`, `APP_ORIGIN`, and App client ID stay unchanged.
+- **More than one repository appears:** Stop immediately and restrict the test account and App installation back to the single sandbox repository.
+- **Browser profile is locked:** Close the competing browser process or configure a separate `--user-data-dir` per concurrent harness.
+- **Coolify ready comment is older than the latest push:** Do not sign in yet. Wait for the new deployment comment timestamp, or have an operator confirm the deployed commit.
 
 ## References
 
