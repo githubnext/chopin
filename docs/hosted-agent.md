@@ -1,42 +1,23 @@
 # Hosted agent (Planner)
 
-Chopin's Copilot-backed document agent is currently named Planner. It can
-inspect one selected GitHub repository, co-author the shared document, ask the
-participants structured questions, and anchor decisions to prose. For documents
-used as plans, it can also draft an implementation graph. Under `copilot-sdk` it
-does not implement code or change GitHub; under `atomic` it runs as a full
-Atomic session, described [below](#full-atomic-planner); under `remote` its model
-runs in a member's own client, described in [Remote Planner](#remote-planner).
+The **Planner** is Chopin's AI document collaborator. It reads the selected GitHub repository, co-authors the shared document, opens structured Decision cards for open questions, links answers back to document passages, and drafts implementation task graphs.
 
-The product role is document co-authoring. The current prompt and tool vocabulary
-remain optimized for planning and may structure another document type as a plan;
-that is an implementation limitation, not the document model's boundary.
+Chopin runs the Planner through `@ai-sdk/harness` using one of three configured backends (`HARNESS`):
 
-Chopin runs the Planner through `@ai-sdk/harness`: `HARNESS` selects one adapter
-from a code-owned map, defaulting to `copilot-sdk`, a host-process adapter over
-`@github/copilot-sdk`. `atomic`, which embeds Atomic's headless SDK
-(`@bastani/atomic`) in the server process, is a further reviewed adapter and
-requires an explicit `HARNESS_AUTH`. `remote` runs no model in the server at
-all: each turn goes to a client attached over the agent connection. The harness owns
-the agent loop and model. Under `copilot-sdk`, Chopin owns every tool the
-Planner can call.
+| `HARNESS`     | Where the Planner runs                                           | Isolation and access                                                                   |
+| ------------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| `copilot-sdk` | Inside the Chopin server via `@github/copilot-sdk` (default)     | Read-only GitHub/repo tools + Chopin doc tools; cannot edit code or push to GitHub     |
+| `atomic`      | Inside the Chopin server via Atomic `0.10.22` headless SDK       | **Full host access:** runs shell commands and edits files as the server process's user |
+| `remote`      | External client or paired machine connected over `/api/v1/agent` | Client runs the model and local tools; Chopin keeps docs, Decisions, and AI proxy keys |
 
-**Choosing `HARNESS=atomic` gives the Planner shell and filesystem access as the
-server process's user, on hosted instances as well as local ones.** No other flag
-turns this on or off. Operators who do not want it should use `copilot-sdk`. See [Self-hosting](self-hosting.md#choose-and-trust-a-harness) for
-`HARNESS`/`HARNESS_AUTH` selection and adapter trust.
+> [!WARNING]
+> **Choosing `HARNESS=atomic` gives every Planner session shell and filesystem access as the server process's user, on hosted instances as well as local ones.** Operators who want strict repository-only isolation should use `copilot-sdk`. See [Self-hosting](self-hosting.md#choose-and-trust-a-harness) for harness selection and trust rules.
+
+Although the product role supports any repository-connected technical document, the current Planner prompt and tool names (`read_plan`, `edit_plan`) remain optimized for planning workflows.
 
 ## Choosing the model and reasoning level
 
-A person with write access can choose the model and the level of reasoning (thinking) of a
-document's Planner from the Chat composer. The choice belongs to the document: everyone who opens
-it sees it, it survives a reload and a restart (`planner_model_choices`, see
-[Storage](storage.md)), and it applies from the next turn. Until somebody chooses, the harness
-runs what it always did, so nothing changes, and the composer names that model and level. A pick
-records both halves: choosing a model records it, the agent's own included, with the level that
-runs now where the model offers it (else the agent's own level where it does), and choosing a level
-records it with the model that runs now. So the document keeps its model and level if the
-harness's or the client's default later changes, and each document keeps its own.
+Writers can pick the Planner's AI model and reasoning (thinking) level directly in the Chat composer. That choice belongs to the document (saved in PostgreSQL `planner_model_choices`), stays visible to everyone in the room, survives reloads and server restarts, and applies starting on the next turn. Until someone chooses, Chopin uses the harness or client default. Picking either a model or a reasoning level saves both together so a later default change does not silently alter existing documents.
 
 The server owns what can be chosen, never the browser. It builds a catalog from the harness and
 sends it to the room in `chat:model` (with the stored choice) when somebody joins and when either
@@ -445,80 +426,20 @@ model again before every model request.
 
 ## Full Atomic Planner
 
-Under `HARNESS=atomic` every Planner session is a full Atomic session, in local
-and hosted deployments alike, with no separate flag. The Atomic extensions, MCP
-servers and tools it loads run **as the server process's user**, not in a sandbox
-confined to a repository. Operators who do not want that should use
-`copilot-sdk`. Both `HARNESS_AUTH=auto` and `ai-gateway` work, under
-their usual [bind rules](self-hosting.md#choose-and-trust-a-harness).
+Under `HARNESS=atomic`, every Planner session is a full Atomic `0.10.22` session in both local and hosted deployments. Loaded Atomic extensions, MCP servers, and tools run **as the server process's user**, not inside a sandbox (use `copilot-sdk` if you do not want host access). Both `HARNESS_AUTH=auto` and `ai-gateway` work under their [bind rules](self-hosting.md#choose-and-trust-a-harness).
 
-The Planner's own turns offer only read-only tools beside Chopin's document and
-repository tools: `read`, `find` and `search` for the working directory,
-Atomic's web research tools, `ask_user_question` and `codemode` (in a Chat
-thread, also `tell_chat_planner`; see
-[What a thread decided reaches the Chat](#what-a-thread-decided-reaches-the-chat)),
-plus the read-only tools the operator names in `chopin.plannerTools` of the
-agent directory's `settings.json`, such as a code search tool a package
-registers:
+**Tool boundary on Planner turns:**
 
-```json
-{ "chopin": { "plannerTools": ["my_code_search"] } }
-```
+- Allowed beside Chopin's document and repository tools: `read`, `find`, `search`, Atomic web research tools, `ask_user_question`, `codemode`, `tell_chat_planner` (inside Chat threads only; see [What a thread decided reaches the Chat](#what-a-thread-decided-reaches-the-chat)), plus any extra read-only tools the operator lists in `chopin.plannerTools` inside their agent `settings.json`:
 
-Only the operator's file counts: a checkout's `.atomic/settings.json` can't add
-tools to a Planner, and a name that edits files, runs commands or starts agents
-(`bash`, `edit`, `write`, `kill`, `subagent`, `todo`) stops the Planner from
-starting. It cannot edit files, run commands, or start subagents: its turns refuse
-those tools however they are reached, a codemode script's call included, so it
-never implements the plan. Atomic has no workflows since 0.10, so a Planner starts
-none. Atomic's MCP and web access run alongside Chopin's tools.
-Atomic's `intercom` is never offered to a Planner's turns, and they refuse it
-even from a codemode script, even when the operator names it in
-`chopin.plannerTools`: its model would choose the sessions and groups it
-reaches, so one document's Planner could list or message another's. The normal Atomic
-agent directory (including `ATOMIC_CODING_AGENT_DIR` or the legacy
-`PI_CODING_AGENT_DIR` override) supplies extensions, skills, prompt templates,
-context files, and a read-only copy of its settings. A verified checkout's
-`.atomic/settings.json` is read the same way, as trusted project settings, so
-packages installed for that project load too; the document's own directory
-has none. Paths in `HARNESS_EXTENSIONS` load in every Planner session as if
-passed to Atomic's `--extension` flag, so a package listed there adds its
-extensions and skills without being installed in the agent directory. Tools
-those extensions register load but are not offered to the Planner's own turns
-unless they are named above. Chopin's compaction, summary, and cache overrides still apply on top.
-Chopin appends its Planner
-instructions to Atomic's assembled prompt. Session, settings, and model
-credentials remain in memory; Atomic's own enabled tools, extensions and MCP
-servers can perform writes as the server process's user.
-Background summary and research workers still use the isolated sessions described
-above.
+  ```json
+  { "chopin": { "plannerTools": ["my_code_search"] } }
+  ```
 
-The working directory comes only from the `checkout` argument of
-[`invoke_planner`](local-agent-mcp.md#hand-an-instruction-to-the-planner).
-Chopin checks the path with Git and compares `origin`'s owner/repository to the
-document's repository, case-insensitively. HTTPS, `ssh://`, and scp-style
-remotes are accepted. Remote host spellings are ignored because SSH aliases are
-common; this verifies repository coordinates, not the authenticity of a remote
-host. An unverified path refuses the invocation before anything is posted. A
-verified one is remembered in memory for that document until the process exits,
-and every later Planner session for the document, browser-started or MCP-started,
-re-verifies it before using it as its working directory.
-
-Without a remembered checkout that still verifies, the session runs with the
-same tools in a directory Chopin keeps for that document alone under its per-user state
-directory (`$XDG_STATE_HOME/chopin/planner/<document id>`, defaulting to
-`~/.local/state`; `~/Library/Application Support/Chopin/planner` on macOS;
-`%LOCALAPPDATA%\Chopin\planner` on Windows), with mode `0700`. It is never shared
-with another document, keeps what is written there across later sessions and
-server restarts, and is not placed in the shared
-temporary directory. A symlink or file at that path is refused. The Planner's
-instructions state which case applies: a verified checkout, or an empty
-directory with no repository files, in which case it reads the repository through
-Chopin's repository tools.
-
-The Planner still does not implement the plan, and it cannot hand the request
-to another session. When a member asks to implement it now, its instructions
-tell it to say so and offer to prepare the task graph instead.
+- Blocked (even if called via `codemode` or added by a project `.atomic/settings.json`): `bash`, `edit`, `write`, `kill`, `subagent`, `todo`, and `intercom`. Withholding `intercom` ensures one document's Planner cannot inspect or message another document's session.
+- **Resource loading:** The operator's Atomic agent directory (`ATOMIC_CODING_AGENT_DIR` or `~/.atomic/agent`), any verified checkout's `.atomic/settings.json`, and `HARNESS_EXTENSIONS` supply extensions, skills, prompt templates, and context files. Background summary and research workers stay isolated and never load them.
+- **Working directory:** Comes exclusively from MCP [`invoke_planner`](local-agent-mcp.md#hand-an-instruction-to-the-planner)'s `checkout` argument (verified against the document's repository `origin` and remembered in memory until restart). Without a verified checkout, the session runs in an isolated per-document directory under `$XDG_STATE_HOME/chopin/planner/<document-id>` (mode `0700`, refusing symlinks), persisted across restarts.
+- Atomic 0.10 has no legacy workflows. If a user asks the Planner to implement the plan directly, it explains that it does not implement code and offers to draft the task graph instead.
 
 ### What a thread decided reaches the Chat
 
@@ -897,11 +818,7 @@ question it asked while starting is withdrawn.
 (`questionnaire`, `confirm`, `select`, `input`, or `editor`) and becomes Decisions
 through the same path as the [full Atomic Planner](#full-atomic-planner): the same
 verbatim text, no time limit, and explicit withdrawal when cancelled directly.
-`input-result` returns what Atomic would have received in process. Only an
-explicit withdrawal — pressing **Stop** in Chat (during a turn or on a kept
-session waiting on a question), a member cancelling the card, archiving or
-deleting the document, or the client sending `input-cancel` — cancels and removes
-open Decision cards. Detaching or dropping a link, switching machines, abandoning
+`input-result` returns what Atomic would have received in process. Only an explicit withdrawal (pressing **Stop** in Chat during a turn or on a kept session waiting on a question, a member cancelling the card, archiving or deleting the document, or the client sending `input-cancel`) cancels and removes open Decision cards. Detaching or dropping a link, switching machines, abandoning
 a parked hold, omitting a request on `resume`, or ending a retained session after
 a credential rebind failure detaches the waiter while leaving open Decision cards
 in the document (`awaited` cleared), so a later Save hands the answer to the
@@ -930,18 +847,13 @@ background work.
 
 ## AI credentials
 
-People connect their AI credentials in Chopin once: GitHub Copilot (through the
-GitHub sign-in Chopin already holds for them, or a personal access token), a
-ChatGPT or Claude subscription through that provider's own sign-in, an OpenAI API
-key, and an Anthropic API key. The server keeps them and serves them
-through its credential proxy; runners receive only placeholders, with no model
-sign-in or key of their own (see [Handing launches to runners](#handing-launches-to-runners)).
+Users connect their AI accounts once on Chopin's **AI accounts** page (`/ai-accounts`): GitHub Copilot (via their existing GitHub login or a dedicated token), ChatGPT or Claude subscriptions (via OAuth), or OpenAI and Anthropic API keys. Chopin stores those secrets encrypted in PostgreSQL (AES-GCM under `SESSION_ENCRYPTION_KEY`) and proxies all model requests on the server. Paired machines and sandboxed agents receive only short-lived placeholder tokens, never real API keys or user sign-ins (see [Handing launches to runners](#handing-launches-to-runners)).
 
 ```text
 GET    /api/ai/credentials
 PUT    /api/ai/credentials/:provider     {"kind":"api-key","secret":"…"} or {"kind":"github-sign-in"}
 POST   /api/ai/credentials/github-copilot/check
-POST   /api/ai/sign-ins/:subscription                 → {"url":"…"}
+POST   /api/ai/sign-ins/:subscription                 returns {"url":"…"}
 POST   /api/ai/sign-ins/:subscription/finish          {"input":"…"}
 DELETE /api/ai/credentials/:provider
 ```
@@ -2058,7 +1970,7 @@ Each call takes one `operation`:
   `idempotencyKey`, and `optionIds`/`text`/`answers`) through the shared
   atomic decision core with full Planner handoff parity.
 - **`instruct`** posts one `instruction` (up to 64 KiB) to every created
-  document's Chat—or only to `targets` matched by `id` or `url`—as the person's
+  document's Chat (or only to `targets` matched by `id` or `url`) as the person's
   message, exactly as `invoke_planner` does: starting idle/stopped Planners and
   steering/nudging live working Planners (`steered: true`) when their harness
   supports mid-run input. A busy Planner on a non-steerable harness returns

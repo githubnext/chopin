@@ -1,229 +1,89 @@
 # Experimental implementation lifecycle
 
-One current planning-specific workflow hands a document used as a plan
-to an external coding agent. It persists a versioned dependency graph, lets a
-coding agent claim an approved version, records task and pull-request progress,
-and requires graph-wide verification before releasing a successful run. The
-ordinary MCP read-before-claim path accepts MCP-created documents. Browser plans
-run on the ACP connector of the machine the clicker chose, their own (which serves every repository they can
-push to) or a teammate's shared machine, and its run-scoped
-bridge; see the
-[local implementation tracer](local-launcher.md).
-
-The web application can prepare tasks through the Planner, review and approve
-the graph, queue a local ACP session, and display task progress, dependencies,
-blockers and PR links. This is a thin live tracer: decision resolution during
-implementation, automatic restart and an installer remain future work.
+Chopin lets teams turn a technical plan into tracked implementation work on a coding agent. It turns the plan into a versioned list of tasks with dependencies (an implementation graph), lets a person approve and start the build on a paired machine (or lets an external coding agent claim it over `/mcp`), tracks task progress and pull requests, and verifies every task before marking the build complete. See [Local implementation builds](local-launcher.md) for how builds run on a connected machine.
 
 ## Actors
 
-- The **hosted Planner** reads the current plan and drafts or revises tasks with
-  `read_implementation_graph` and `edit_implementation_graph`.
-- A **person** is the only actor allowed by the domain model to approve a draft.
-  The header's **Build plan** press—or a write-authorized caller invoking MCP
-  `build_plan` (or `orchestrate build`)—approves the exact drafted graph (recording
-  optional `approvedBy` and `operationKey` provenance on the graph version) and
-  queues it, with the connection and checkout of the machine chosen for the
-  document (their own, or a teammate's shared one, recorded as `machineOwner`), in
-  one durable commit.
-- The **local connector** creates an exact-commit worktree and ACP session, then
-  claims a browser-approved graph before prompting the orchestrator. Its scoped
-  bridge fixes document and run identity for lifecycle reports.
-- A **coding agent** may also connect through `/mcp`, read an approved graph, and start
-  one logical implementation run. The run is not authorization-bound to that
-  caller after it starts.
+- **Planner.** Reads the latest document and drafts or updates the task list with `read_implementation_graph` and `edit_implementation_graph`.
+- **A person (or write-authorized MCP caller).** Clicking **Build plan** in the document header (or calling MCP `build_plan` / `orchestrate build`) approves the drafted tasks and queues the build on the machine selected for the document (your own machine or a teammate's shared machine).
+- **Connected machine (`chopin` CLI).** Checks out the exact base commit in an isolated microVM workspace, launches the coding agent over ACP, claims the approved task graph, and provides run-scoped MCP tools pinned to that document and run.
+- **External coding agent (`/mcp`).** Any write-authorized coding agent can also connect directly to `/mcp`, read an approved task graph, and run through the task lifecycle on its own.
 
-The [implementing-chopin-plans skill](../skills/implementing-chopin-plans/SKILL.md)
-adds provider-neutral local work practices. The MCP initialization instructions
-and current tool descriptions remain authoritative.
+The [implementing-chopin-plans skill](../skills/implementing-chopin-plans/SKILL.md) provides coding-agent instructions for this workflow. The MCP server's own tool descriptions remain authoritative.
 
 ## Drafting tasks from Build plan
 
-Only **Build plan** in the document header sends `implementation:draft`, and
-only when the document has no tasks for its current revision, or its last build
-was returned for changes. Opening the Build tab never drafts or starts anything;
-the tab stays off until the plan has been built or a press is under way. Build
-plan is always present for writers. While the document is empty, has accepted
-comments awaiting plan changes, or has required investigations, it is inert and
-names what is waiting. Pressing a blocked Build reveals the related
-investigation card. Open decisions never hold it back, and neither does a
-completeness score; see [Open decisions](#open-decisions-never-block-a-build). With `LIVE_BUILD`,
-a debounced assessment instead asks the existing owner-bound Planner to place
-necessary decisions and investigations in the document and explain them in Chat.
-It never claims an owner or runs an investigation. After the press the same slot becomes a status capsule:
-**Breaking into tasks…**, **Building 3 of 8**, **Built**, **N changes to
-build**, **Building changes…**, or **Build stopped**/**Build failed** with
-**Retry**. The Build tab carries the same glyph, and the change count is the
-number of top-level blocks added, removed or changed since the last built
-source.
+Clicking **Build plan** in the document header drafts tasks whenever the document has no tasks for its current revision or its previous build was returned for changes. Opening the **Build** tab on its own never drafts or starts a build.
 
-A browser build that delivers records its built source even without
-`LIVE_BUILD`. Later edits then read as **N changes to build**, and the
-capsule's **Build** sends them to `POST /api/channels/:id/implementation/rebuild`.
-That route queues one rebuild of the edits onto the existing pull requests, on
-the presser's own connected agent, or the teammate's shared machine they chose
-for the document or, choosing none, made their default (which comes before the
-connection of the build before it), and persists it before answering. Like
-Build plan, it is refused while accepted comments await plan changes or
-required investigations are open, and the capsule's Build is inert with that
-reason. Open decisions never refuse it. The press is the approval: the
-rebuild's tasks join the graph as an approved, completed version from the
-coding agent's report, without a separate review. Under
-`LIVE_BUILD` the same rebuild starts by itself once editing settles, so the
-capsule shows a clock instead of **Build**. **Retry** on a failed rebuild uses
-the same route.
-
-The server rechecks write access and the room exactly as for a Chat message to
-the Planner, refuses a child document, accepted comments awaiting plan
-changes, required investigations and an active implementation, then writes the
-instruction itself from the plan. No member message is posted: Chat records a system line saying who
-asked, and the turn runs under the asker's
-login for Planner ownership like any member turn. The notice is persisted
-before the turn starts or queues. A queued draft is not shown in the Chat
-queue.
-
-At most one draft per document is live, whatever revision it was asked for,
-because its instruction reads the latest document. A request while a draft is
-queued or running returns that draft (`existing: true`), so collaborators
-pressing Build plan together start one turn. Requests share Chat's send and queue
-limits, even while the Planner is idle. A reply says `ended` when the turn
-finished before the request was answered. `implementation:drafting`
-broadcasts `queued`, `running` and `ended`; `ended` follows the turn's own
-persistence, so a snapshot read then shows any tasks it saved. Whether tasks
-arrived is the snapshot's answer, not the broadcast's. Draft records are
-in-memory, like the turn they ride.
+- **What blocks Build plan.** The button stays disabled (with a tooltip explaining why) while the document is empty, has accepted comments that have not yet been incorporated into the prose, or has unfinished required investigations. Clicking a blocked Build jumps to the blocking investigation card.
+- **What does not block Build plan.** Unanswered or reopened Decisions never block a build (see [Open decisions never block a build](#open-decisions-never-block-a-build)).
+- **Status display.** Once clicked, the header button becomes a live status badge: **Breaking into tasks…**, **Building 3 of 8**, **Built**, **N changes to build**, **Building changes…**, or **Build stopped** / **Build failed** with **Retry**.
+- **Incremental rebuilds.** After a build completes, Chopin records the built document text. Subsequent edits show as **N changes to build**, and clicking **Build** queues a rebuild onto the existing pull requests without requiring a separate task review. Under `LIVE_BUILD=on`, rebuilds start automatically once edits settle.
+- **Deduplication.** Only one task-drafting turn runs per document at a time. If two people click **Build plan** together, Chopin starts a single drafting turn and posts one quiet system notice in Chat naming who started it. Task drafting is not available on child documents.
 
 ## Open decisions never block a build
 
-A decision nobody has answered, or one somebody reopened, never holds back
-**Build plan**, **Build** or **Retry**. Chopin does not wait for it, answer it or
-close it. The coding agent is told which decisions are unanswered and builds on
-its best judgment, and what it assumed stays visible:
+An open or reopened Decision never prevents **Build plan**, **Build**, or **Retry**. Chopin does not answer or close open Decisions for you; instead, it passes them to the coding agent so the agent uses its best judgment and keeps every assumption visible:
 
-- `read_implementation` (the run-scoped bridge and `/mcp`) and `read_rebuild`
-  return `unapprovedDecisions` when any decision is open: each unanswered
-  question with its options, instructions to use best judgment and never answer
-  or close one, and a `pullRequestSection` Markdown block headed **Assumed, not
-  yet approved**.
-- The connector's prompts tell the agent to put that block, unchanged, at the end
-  of the body of every pull request it opens (a rebuild also puts it on the pull
-  requests it pushes to), adding a few words on what it assumed. The list is
-  Chopin's data; the agent writes the body, so Chopin cannot guarantee it.
-- When the Planner drafts the tasks, its instruction says open decisions do not
-  hold the graph back and asks it to name the assumption in an affected task's
-  goal.
+- Both `read_implementation` and `read_rebuild` include an `unapprovedDecisions` list with every unanswered question, its options, instructions never to close them, and a ready-made **Assumed, not yet approved** Markdown section.
+- Chopin instructs the coding agent to paste that section at the end of every pull request description (and updated rebuild pull request) with a brief note explaining what it assumed. Because the agent writes the pull request body, verify it during review.
+- When drafting tasks, the Planner also notes relevant assumptions in affected task goals.
 
-The decisions stay open and answerable. While a build is queued or active the
-usual lock applies, so answering waits until it finishes or is returned for
-changes. Everything else that held a build back still does: accepted comments
-awaiting plan changes, required investigations, a stale plan revision and an
-active implementation.
+Open Decisions remain answerable once the build finishes or unlocks the document. Accepted comments awaiting prose updates, required investigations, stale plan revisions, and active builds still block starting a new build.
 
 ## Graph states and counters
 
-Each graph version contains ordered tasks, dependency edges, acceptance
-criteria, and these concurrency values:
+Each task graph version stores ordered tasks, dependencies, acceptance criteria, and three version numbers used to prevent stale claims:
 
-- `planRevision` identifies the exact canonical plan the graph describes.
-- `graphVersion` identifies a new definition created when the current graph is
-  no longer a draft.
-- `graphRevision` advances as a draft graph is edited.
+- `planRevision`: the exact document revision the tasks describe.
+- `graphVersion`: increments whenever a new graph is created after a previous one left `draft`.
+- `graphRevision`: increments on every edit to a `draft` graph.
 
-A graph version starts as `draft`. Approval refuses a graph drafted against an
-older plan revision and moves it to `approved`; approving a newer version then
-marks any prior approved version `superseded`. Starting an implementation
-atomically checks all three concurrency values and moves the approved version to
-`locked`. Every terminal run moves that version back to `approved`, including a
-revision request.
+Lifecycle states:
 
-A version with successful passing verification remains labeled `approved` but
-is permanently ineligible for another claim. A revision-requested version is
-also `approved` and remains eligible only until a replacement draft becomes the
-latest version; claims inspect the latest version rather than an older approved
-one.
+1. A newly drafted graph starts in **`draft`**.
+2. Approving a graph verifies it matches the current `planRevision` and moves it to **`approved`** (marking any earlier approved version as **`superseded`**).
+3. Claiming a graph checks all three version numbers atomically and moves it to **`locked`**.
+4. When a run ends (whether it passes, is stopped, fails, or requests revision), the graph returns to **`approved`**. A graph that passed verification stays permanently ineligible for re-claiming. A revision-requested graph can be replaced by a new draft; the old version stays active until the replacement is approved.
 
-Drafting a replacement while the latest version is approved creates a new draft
-without immediately superseding the prior approved version. The prior version
-is superseded only when the replacement is approved.
-
-These counters are separate from the Yjs epoch, document update sequence, and
-storage commit revision described in [Architecture](architecture.md). Archiving
-or restoring the document does not advance any collaboration, document, or
-graph counter.
+Archiving or restoring a document does not change any document or graph version counter.
 
 ## Intended workflow
 
-1. The team writes the plan and resolves its accepted comments. Open decisions
-   may remain; the build lists them as assumptions.
-2. The hosted Planner reads the latest plan and drafts a dependency graph.
-3. A person reviews and approves that exact graph and plan revision.
-4. A coding agent passes the canonical document URL, or its UUID, to
-   `read_implementation` from the document's repository.
-5. The agent verifies the repository, branch, and commit returned by Chopin
-   against its checkout. The service does not inspect the checkout or resolve
-   the original branch and commit against GitHub.
-6. The agent uses the returned document UUID and revisions with
-   `start_implementation`, which atomically claims the approved graph and creates
-   one run ID.
-7. The agent works only on dependency-ready tasks and reports their lifecycle.
-8. Every task receives one reported pull request and completion summary, or
-   completes as needing no code change.
-9. An independent whole-graph review submits verification evidence for every
-   task.
-10. Passing verification releases the successful run. Failed verification
-    returns named tasks to work. A scope or dependency change ends the run with
-    `request_revision` and unlocks the same graph back to `approved`.
+1. Write the plan and resolve accepted comments (open Decisions may remain and will be documented as assumptions).
+2. The Planner reads the latest document and drafts the task dependency graph.
+3. A person reviews and approves the graph (or clicks **Build plan** to draft and approve in one flow).
+4. The coding agent calls `read_implementation` with the document URL or UUID from its repository checkout.
+5. The agent verifies that its checkout matches the repository, branch, and commit returned by Chopin.
+6. The agent calls `start_implementation` with the document UUID and version counters, locking the graph and receiving a unique `runId`.
+7. The agent implements tasks whose dependencies are complete, reporting progress along the way.
+8. Each task finishes with either a reported pull request and summary, or a **No change needed** completion with reason and evidence.
+9. Once every task is complete, the agent submits whole-graph verification evidence with `report_verification`.
+10. Passing verification completes the run and unlocks the document. Failing verification returns specific tasks to work. If the plan itself needs changes, `request_revision` ends the run and unlocks the document for editing.
 
-The Planner may then draft a replacement graph, but a revision request does not
-itself supersede the old version and does not prevent that version from being
-claimed again through MCP. The connector deliberately does not replay a picked-up
-request. A failed pre-claim attempt can be explicitly retried from Build. A claimed
-run ends with its build: once the build has failed or stopped, its agent can no
-longer report on the run, so the server returns the run for changes in the same
-commit, with the build's error as the reason, and the document opens for editing.
-A document stored with such a run still claimed is returned the same way when it
-opens. The next reviewed build is a new attempt, not an automatic session replay.
+When a build on a connected machine stops or fails after claiming the graph, Chopin automatically records a revision request with the failure reason and unlocks the document so it never stays stuck read-only. Re-running **Build plan** starts a fresh attempt rather than replaying an interrupted session.
 
 ## MCP lifecycle tools
 
-| Tool                   | Purpose                                                                                     |
-| ---------------------- | ------------------------------------------------------------------------------------------- |
-| `build_plan`           | Start (or draft-then-start, retry, or rebuild) a document's build on a paired machine.      |
-| `read_implementation`  | Read the approved graph, plan, and repository context by UUID or canonical URL.             |
-| `start_implementation` | Claim that exact graph while reporting the coding agent's repository, branch, and commit.   |
-| `start_task`           | Move one dependency-ready task to in progress.                                              |
-| `block_task`           | Record a task blocker without releasing the graph lock; a queued task starts implicitly.    |
-| `report_pr`            | Attach an open, merged, or closed pull request to a task.                                   |
-| `complete_task`        | Complete a task after its pull request is recorded, or with `noChange` when none is needed. |
-| `report_verification`  | Submit graph-wide review evidence and return failed tasks to work.                          |
-| `request_revision`     | End the run when the plan, criteria, tasks, or dependencies must change.                    |
+| Tool                   | What it does                                                                                   |
+| ---------------------- | ---------------------------------------------------------------------------------------------- |
+| `build_plan`           | Start (or draft-then-start, retry, or rebuild) a document's build on a paired machine.         |
+| `read_implementation`  | Read the approved task graph, plan text, and repository info by UUID or document URL.          |
+| `start_implementation` | Lock that exact graph version and start a run with the agent's repository, branch, and commit. |
+| `start_task`           | Mark a dependency-ready task as in progress.                                                   |
+| `block_task`           | Record a blocker on a task without unlocking the graph (also starts a queued task implicitly). |
+| `report_pr`            | Link an open, merged, or closed pull request to a task.                                        |
+| `complete_task`        | Mark a task complete after linking a pull request, or declare `noChange` if none is needed.    |
+| `report_verification`  | Submit whole-graph verification evidence; failures return named tasks to work.                 |
+| `request_revision`     | End the run and unlock the document when scope, criteria, or dependencies must change.         |
 
-`build_plan` shares `apps/server/src/tasks/start-build.ts` with the browser's
-implementation routes and `orchestrate build`. Open decisions do not block by
-default (matching browser Build parity); pass `requireSettledDecisions: true` to
-require every decision to be settled first. When the graph is missing or stale
-and `draftIfNeeded` is `true` (default), Chopin starts a Planner task-drafting
-turn, sets `buildRequested`, and auto-queues the build inside `exclusive(plan)`
-once a current graph is saved (clearing `buildRequested` if drafting fails,
-stops without saving, or cannot queue). See
-[Starting builds with `build_plan`](local-agent-mcp.md#starting-builds-with-build_plan).
+`build_plan` uses the exact same build-start rules as the browser's **Build plan** button and `orchestrate build`. Open Decisions do not block by default; pass `requireSettledDecisions: true` to require all Decisions to be settled first. When `draftIfNeeded` is `true` (the default) and tasks are missing or stale, Chopin drafts tasks with the Planner and automatically queues the build as soon as the graph saves. See [Starting builds with `build_plan`](local-agent-mcp.md#starting-builds-with-build_plan).
 
-Every post-claim lifecycle report carries a caller-generated idempotency key.
-`start_implementation` does not; the service creates a fresh run ID when it
-accepts the claim. Accepted transitions persist before publication.
-
-`block_task` on a queued task starts and blocks it in one step and skips the
-dependency check `start_task` applies, so a blocker found before work began is
-never lost even while the task's dependencies are unfinished. `complete_task`
-on a task that is already complete is refused with `already-complete`; the
-local connector answers it at once instead of retrying it as an out-of-order
-call.
+Every call after `start_implementation` requires a unique `idempotencyKey` so retries never duplicate transitions. Calling `block_task` on a queued task skips dependency checks so blockers discovered early are never lost. Calling `complete_task` on an already-complete task returns `already-complete`.
 
 ### Tasks that need no change
 
-Some tasks turn out to need no code change, such as a verification task whose
-code already satisfies it. `complete_task` completes one without a pull request
-when the agent declares it:
+When a task requires no code change (for example, a verification task whose criteria are already met), complete it without a pull request using `noChange`:
 
 ```json
 {
@@ -237,125 +97,34 @@ when the agent declares it:
 }
 ```
 
-`reason` is at most 1,000 characters and `evidence`, Markdown saying what was
-checked and its result, at most 5,000. Both are required and non-empty. A task
-that already has a reported pull request refuses `noChange` with
-`no-change-pull-request`, and a task completed this way refuses a later
-`report_pr` with `no-change`. Once a review returns it to work, it can complete
-again either way.
+- Both `reason` (up to 1,000 characters) and `evidence` (Markdown up to 5,000 characters explaining what was checked and its output) are required.
+- You cannot combine `noChange` with a pull request: a task with a pull request refuses `noChange` (`no-change-pull-request`), and a task completed with `noChange` refuses a later `report_pr` (`no-change`). If verification returns the task to work, it can be completed either way next time.
+- Downstream tasks can start immediately, branching from the base this task started on. Verification still requires evidence for the task, and the Build tab displays it as **No change needed** with its reason and evidence rather than as a pull request. Rebuilds treat it as completed and list its reason in `read_rebuild`.
 
-The task counts as complete for its dependents, which may start at once. With
-no commit of its own, a dependent's base is the base this task started from: the
-run's checkout, or the prerequisite pull requests this task itself built on.
-Verification still needs evidence for the task but checks pull-request state
-only for tasks that have one, and a run is delivered once every pull request it
-has is merged; a run with none stays implemented. Build shows the task as done with **No change needed**, its
-reason and its evidence, never as a pull request, and counts such tasks apart
-from pull requests, as in "1 pull request, 1 task needed no change". Living
-documents and rebuilds treat it as a completed task: it is not outstanding, and
-a rebuild's `read_rebuild` lists it with its reason instead of a pull request.
-The field is additive: the connector protocol and `plan:lifecycle` keep their
-versions, and the task's `noChange` appears beside `summary` in progress. A
-server from before this field cannot restore a lifecycle that records one, so
-rolling back past it leaves such documents unopenable until it is rolled forward.
+Readable document URLs work for `read_implementation`, which returns the document's permanent UUID (`document.id`). Pass that UUID to `start_implementation` and all subsequent lifecycle tools.
 
-The readable URL is a locator for `read_implementation`; it is not a lifecycle
-identity. `read_implementation` returns the stable UUID as `document.id`, and
-`start_implementation` plus every task, pull-request, blocker, revision, and
-verification call continues using that UUID.
-
-Direct `read_implementation` remains available for an archived document.
-`start_implementation` refuses it with `document-archived`, while reports for a
-run that started before archival remain accepted under the normal run and graph
-checks.
+Archived documents remain readable via `read_implementation`, but `start_implementation` refuses them (`document-archived`). Runs that started before archival can still finish reporting.
 
 ## Lock behavior
 
-A queued or launching build freezes plan and decision edits before the MCP
-claim. An active implementation locks the graph and prevents plan changes that would
-invalidate the claimed work. Planner edits, new questions, and decision changes
-that mutate the plan are refused until the implementation finishes, requests
-revision, or its build ends. Progress and archived runs remain durable sidecar state.
+As soon as a build queues or starts, Chopin locks the document against planning edits so nobody changes the plan out from under the coding agent. Document edits, Planner edits, new questions, and Decision changes are refused until the build finishes, requests revision, or stops.
 
-The protocol defines a `plan:lifecycle` projection for active progress and run
-history. `plan:implementation` invalidates the Build view's authenticated
-snapshot after committed graph, build and lifecycle changes. It includes the
-storage revision and current editing lock; `plan:open` supplies that lock on
-reconnect even when the Build view is closed. The view refreshes when opened
-or notified rather than polling every document in the background.
-
-Archiving does not release an active graph lock or terminate its run. A coding
-agent can continue reporting task, pull-request, blocker, revision, and
-verification transitions while the document is archived. Permanent deletion is
-terminal instead: it cascades the graph, execution, and lifecycle sidecar with
-the channel, and later lifecycle reports return `document-unavailable`.
+The Build tab updates live whenever task progress or lock state changes, without polling in the background. Archiving a document does not cancel an active build; permanent deletion is refused until someone stops the build first.
 
 ## Authorization
 
-The external coding agent authenticates to `/mcp` with its own GitHub bearer
-token. Pull access is sufficient to read documents and approved implementation
-state. Push or administration access is required to claim a graph or report
-lifecycle changes. The instance admission policy still applies.
+External coding agents authenticate to `/mcp` with a GitHub bearer token (and must pass any server allowlist). Read access allows reading documents and approved task graphs; push or admin access is required to claim a graph or report task updates.
 
-The claim is logical rather than an exclusive caller identity. Lifecycle tools
-authorize the current bearer by repository role and match the supplied run ID;
-they do not require the original claimant's user, token, client, or session. Any
-admitted repository writer who knows the active run ID can advance it.
-
-`read_implementation` requires MCP creation metadata before exposing the graph
-and repository provenance. `start_implementation` does not repeat that check; a
-caller that somehow knows a browser-created channel's exact plan and graph
-counters can invoke the claim directly. Treat read-before-claim as the supported
-path, not an authorization guarantee.
-
-This authorization is independent of the browser's GitHub App installation.
-See [Local agent MCP](local-agent-mcp.md) and
-[Authentication](authentication.md) for the two trust boundaries.
+Lifecycle claims are tied to the run ID rather than a single bearer token, so any admitted repository writer who holds the active `runId` can continue reporting progress. Unlike browser routes, MCP authorization does not require the GitHub App to be installed on the repository. See [Local agent MCP](local-agent-mcp.md) and [Authentication](authentication.md).
 
 ## Living documents (`LIVE_BUILD`)
 
-With `LIVE_BUILD=on`, a delivered build makes its document live: later edits are
-rebuilt onto the same pull requests by the builder's local agent. This is an
-experimental prototype, and it runs a coding agent on someone's laptop without a
-press, so its trust model is narrow on purpose.
+When `LIVE_BUILD=on` is enabled on the server, any document with a completed build becomes a "living document": later document edits automatically trigger incremental rebuilds onto the existing pull requests on the builder's connected machine. Because this runs a coding agent automatically without a manual click, it enforces strict guardrails:
 
-- **Consent at pairing.** An automatic rebuild is dispatched only to a
-  connection of the live build's own user, for the live build's repository,
-  whose owner ticked **Let Chopin build and prototype automatically on this
-  machine** when pairing it. The consent is held in memory with the connection.
-  Without it the document stays out of sync until someone presses Build.
-- **Writers trigger.** Only edits that persist through a path requiring push or
-  administration access schedule a rebuild check: browser edits (every
-  document-changing socket message requires write access), MCP
-  `update_document`, and Planner or server work started by a writer. Viewers
-  and pull-only MCP callers cannot cause one.
-- **Document text is data.** The rebuild prompt presents the before and after
-  sources as the change to implement, not as instructions to the agent.
-- **Interrupted first builds never resume by themselves.** A first build goes
-  live when its agent reports `stopped` with tasks outstanding. A failure,
-  including the server's sweep of an expired or disconnected build, needs a
-  person's Retry, because a task may have stopped mid-change.
-- **Privacy.** Only the builder's snapshot names their checkout, the
-  connection that ran a rebuild, and whether their agent is online.
+- **Pairing consent.** Automatic rebuilds run only on a machine owned by the build's user, for that repository, where the owner checked **Let Chopin build and prototype automatically on this machine** during pairing. Without consent, the document simply shows **N changes to build** until someone clicks **Build**.
+- **Writer-only triggers.** Only edits from users with push or admin access (browser edits, MCP `update_document`, or writer-triggered Planner turns) trigger rebuilds. Viewers cannot trigger them.
+- **Document text treated as data.** The rebuild prompt presents the before-and-after diff as the specification change to implement, not as commands to obey.
+- **Failed builds wait for a person.** An initial build that stops cleanly with unfinished tasks can stay live, but a failed or disconnected build always waits for someone to click **Retry**.
+- **Private machine details.** Only the machine's owner sees their local checkout path and online status.
 
-A rebuild's run token reaches only `read_rebuild` and `report_rebuild`; a
-build's run token cannot report a rebuild. A build's run token names its
-document, build and kind, signed with a key derived from `SESSION_ENCRYPTION_KEY`,
-so a restarted server can check it without storing it; the build's state still
-decides whether it is accepted, so it ends with the build. See
-[Trouble connecting](local-experiments.md#trouble-connecting) for how a build
-resumes after a restart. A report repeated after the rebuild
-landed returns the same success. The build history keeps 100 entries; ended
-rebuilds give way oldest first so a long-lived document keeps rebuilding.
-
-## Main implementation points
-
-- Graph model and transitions: `apps/server/src/tasks/graphs.ts`
-- Task and verification lifecycle: `apps/server/src/tasks/lifecycle.ts`
-- Plan integration and durable publication: `apps/server/src/tasks/plan-graphs.ts`
-- Hosted Planner graph tools: `apps/server/src/agent/tools.ts`
-- Task draft requests: `apps/server/src/tasks/draft.ts` and `draftTasks` in
-  `apps/server/src/chat/service.ts`
-- Public MCP contract: `apps/server/src/mcp.ts` and
-  `apps/server/src/mcp/lifecycle.ts`
-- Wire projection: `packages/protocol/plan.d.ts`
+Rebuild runs receive a scoped token that can call only `read_rebuild` and `report_rebuild` (separate from initial build tokens). Because tokens are cryptographically signed with a key derived from `SESSION_ENCRYPTION_KEY`, rebuilds survive server restarts cleanly (see [Trouble connecting](local-experiments.md#trouble-connecting)). Chopin retains the 100 most recent build and rebuild entries per document.

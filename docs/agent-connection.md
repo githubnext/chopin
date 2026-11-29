@@ -1,20 +1,17 @@
 # Agent connection
 
-The agent connection is the WebSocket that lets an agent running outside a
-Chopin server act as a document's Planner. Chopin uses it when it runs
-`HARNESS=remote`: the server keeps the document and its tools, and the client
-runs the model.
+When Chopin runs with `HARNESS=remote`, the AI model for a document's Planner does not run on the Chopin server. Instead, an external client (such as an agent on a user's laptop or a paired compute machine) connects to Chopin over a WebSocket at `/api/v1/agent` and acts as the document's Planner. Chopin keeps the document, Decisions, permissions, and server-side tools; the connected client runs the model.
 
-This page is enough to write a client. It covers the endpoint, the handshake,
-every message, the limits, and how a connection ends.
-[Hosted agent](hosted-agent.md#remote-planner) says what the server does with
-a connection, and [Self-hosting](self-hosting.md#the-remote-planner) how to
-deploy it.
+**Lifecycle at a glance:**
 
-`@chopin/agent-link` (`packages/agent-link`) holds the server's schemas. Its
-client, `@chopin/agent-link/client`, uses nothing at runtime but this format,
-JSON, and the platform `WebSocket`. The remote harness contract suite runs it in
-Bun and as a separate Node.js process against a real socket.
+1. **Connect & handshake:** Open a WebSocket to `/api/v1/agent` with subprotocol `chopin.agent.v1`, a GitHub bearer token (or a paired machine's `chopin_p_` Planner credential), and optional `Chopin-Agent-Features`. Send `attach` naming the document and wait for `attached`.
+2. **Advertise capabilities:** Send `capabilities` listing your available models, reasoning levels, and slash commands (optionally requesting `ai-catalog` grants first if using Chopin's AI accounts).
+3. **Run sessions and turns:** Chopin sends `start` (or `fork` for threads) followed by `turn` (and `steer` for mid-turn messages). The client streams `part` frames back, calls Chopin's document/repo tools via `host-tool-call`, opens Decision cards via `input-request`, and finishes each turn with `done`.
+4. **Survive drops and restarts:** Clients advertising `resumable-sessions` (and `restart-notice`) reconnect with `resume` so open Decisions and sessions survive network drops and server deploys.
+
+This page is the full wire reference for implementing a client. For server-side behavior see [Hosted agent](hosted-agent.md#remote-planner); for deployment flags see [Self-hosting](self-hosting.md#the-remote-planner).
+
+`@chopin/agent-link` (`packages/agent-link`) contains the authoritative schemas and a zero-dependency client (`@chopin/agent-link/client`) built on JSON and standard `WebSocket`, tested in both Bun and Node.js.
 
 ## Endpoint and authentication
 
@@ -126,55 +123,13 @@ client must then use none of them.
 
 ### Pings
 
-The server sends the connection a WebSocket ping control frame (RFC 6455) every
-**15 seconds** from the moment it opens. The client must answer each with a
-pong. Standard clients do this on their own, including Bun's and Node.js's
-built-in `WebSocket` and the `ws` package; pings are control frames, not
-messages, and carry no JSON. Any frame from the client, a pong or a message,
-shows the connection is alive.
+To detect silent network drops, the server sends a standard WebSocket ping frame (RFC 6455) every **15 seconds** (configurable via `AGENT_CONNECTION_PING_MS`). Standard WebSocket clients (Bun, Node.js, `ws`) answer with a pong automatically; pings are control frames, not JSON messages. Any incoming frame from the client counts as proof of life.
 
-A client that is slow to read leaves the server's frames to it queued. While
-anything is queued the server sends no ping, since a ping can be dropped from a
-full queue. A queue getting shorter puts off the close by another timeout, but
-it does not count as hearing from the client: the kernel's buffers or a proxy in
-front of the client can drain it while the client reads nothing. A client that
-has stopped reading entirely keeps a queue that never shrinks, and counts as
-silent.
+Timeout rules (configurable via `AGENT_CONNECTION_TIMEOUT_MS` and `AGENT_CONNECTION_MAX_SILENCE_MS`):
 
-A connection the server hears nothing from for **120 seconds** is treated as dropped,
-such as one whose network silently went away. However much of its queue drains
-meanwhile, a connection that sends nothing at all, not even a pong, for **15
-minutes** is dropped too. The server closes it with 1001 and reason
-`unresponsive`, without an `error` or `refused` message, and releases it exactly
-as any dropped connection (see [Closing](#closing)): a `resumable-sessions` link
-keeps its work, and its account keeps the document's Planner, as
-[Resuming](#resuming-after-a-dropped-link) and [Ownership](#ownership) describe. The operator sets the
-interval, the timeout and the longest silence with `AGENT_CONNECTION_PING_MS`,
-`AGENT_CONNECTION_TIMEOUT_MS` and `AGENT_CONNECTION_MAX_SILENCE_MS`.
-
-So a client working through a large backlog must still send something within
-the longest silence. A client that answers pings needs nothing more: once it has
-read the queue to the end, the server pings it again and its pong counts. The
-server may queue up to about **16 MiB** for a client, so the longest silence is
-a trade-off:
-
-- A client that reads at about **19 KiB/s** or faster can always drain a full
-  16 MiB queue and answer the next ping within the default 15 minutes.
-- A client that has stopped reading behind a proxy that keeps accepting bytes is
-  released after 15 minutes at the latest, and usually much sooner: once the
-  proxy's and the kernel's buffers fill, the queue stops shrinking and the
-  120-second timeout applies.
-- An operator can lower `AGENT_CONNECTION_MAX_SILENCE_MS` to release such a client
-  sooner, at the cost of closing slower readers, or raise it, up to an hour, for
-  slower connections.
-
-The server cannot see a frame until it has arrived whole, and a client's pongs
-wait behind a frame it is still sending. So every frame must arrive within the
-timeout of the last frame heard before it. With the defaults, a 2 MiB frame
-needs a sustained client upload of about **17 KiB/s** (2 MiB in 120 seconds),
-or about 20 KiB/s if it starts just before a ping is due (2 MiB in the 105
-seconds left). A client on a slower uplink is closed as unresponsive while it
-uploads its largest frames; raise `AGENT_CONNECTION_TIMEOUT_MS` for it.
+- **120-second idle timeout:** If the server hears nothing from the client for 120 seconds, it treats the link as dropped, closes it with code `1001` (`unresponsive`), and hands off to the normal drop rules in [Closing](#closing) and [Resuming after a dropped link](#resuming-after-a-dropped-link).
+- **15-minute absolute silence cap:** While outbound frames are queued for a slow client, the server pauses pings (so they are not dropped behind a full queue) and extends the idle timer as the queue drains. Even if a proxy drains the queue, a client that sends zero frames (not even a pong) for **15 minutes** is closed. With a 16 MiB server send queue, any client reading at ~19 KiB/s or faster drains the queue and answers a ping inside 15 minutes.
+- **Upload speed for large frames:** Pongs wait behind any frame currently uploading, and the server only sees a frame once it finishes arriving. Sending a max-size 2 MiB frame within the 120-second timeout requires at least ~17 to 20 KiB/s upload throughput; raise `AGENT_CONNECTION_TIMEOUT_MS` for slower links.
 
 ## Frames
 
@@ -619,23 +574,12 @@ client's own work that outlives its turn is its own to report in its replies.
 
 ### Capability catalog
 
-With `capability-catalog`, a client tells Chopin what it offers in one message, so that a
-document's composer can let a person choose what the client runs. The catalog is one value that
-grows by adding fields; adding a kind of capability later needs no new message and no new feature.
-Commands already fit it, as listed below. Chopin reads a catalog as it was written. Nothing says
-how a model, a thinking level or a command is spelled or how long its text runs, so Chopin refuses
-no string for its spelling or its length (a level may be `extra high` or `低`, an `id` any length,
-a `name` or `kind` empty) and never changes one. A field it has no use for is ignored and kept,
-never refused, and no count bounds the models or commands a client lists. Only the frame's size
-bounds a catalog, and only a value of the wrong type (a number where a string is listed, a
-string where an array is) breaks a rule here. An odd entry never closes the link.
+With `capability-catalog`, a client sends one `capabilities` message telling Chopin which models, reasoning levels, and slash commands it supports so users can pick them in the Chat composer.
 
-The one thing Chopin leaves out is what nobody could be asked for. A model whose `id` is empty is
-malformed, because a turn names a model by its `id`: Chopin skips that entry, keeps every other
-model and the link, and logs it. An empty string among a model's `thinkingLevels` is dropped from
-that model's levels in the same way (a model left with none has no reasoning control), and so is a
-`models.default` with an empty `id`, or an empty `thinkingLevel` of the default. An empty model or
-level can therefore never be chosen, and a turn never carries one.
+Design rules for catalogs:
+
+- **Opaque strings, no arbitrary limits:** Chopin displays and echoes back model IDs, reasoning levels, and command names verbatim without parsing or normalizing spelling or casing (only the 2 MiB frame size bounds the catalog). Unknown extra fields are ignored rather than rejected, and only wrong JSON value types trigger a `malformed-message` error.
+- **Empty IDs are skipped safely:** A model with an empty `id` (or an empty string in `thinkingLevels`, or a default with empty `id`) is skipped and logged rather than closing the link, so turns never receive an empty model or level.
 
 ```text
 { "type": "capabilities", "catalog": {
@@ -1197,8 +1141,8 @@ names the block the same way, in the options of its host input request.
   session, the document was archived or deleted, or the session or connection
   ended. Only an explicit withdrawal (Stop, member cancel, document archive or
   delete, or `input-cancel`) cancels and removes open Decision cards from the
-  document. When a link drops, detaches, is abandoned, or resumes without
-  naming a request — or when a retained session ends without Stop — Chopin
+  document. When a link drops, detaches, is abandoned, resumes without
+  naming a request, or ends a retained session without Stop, Chopin
   detaches the in-memory waiter and leaves the open Decision cards in the
   document so a later human Save hands the answer durably to the Planner as a
   turn. When a member cancelled one question of a questionnaire after others
@@ -1342,8 +1286,8 @@ any reason, the server ends a running turn (classifying an unplanned drop as a
 connection drop rather than a reply failure, even when no question was open or
 the client reconnects quickly), stops the turn's host tools still running,
 detaches waiters on open `input-request` Decisions so the cards stay open in the
-document (only explicit withdrawal — Stop, member cancel, document archive or
-delete, or `input-cancel` — removes open `input-request` cards), and forgets the
+document (only explicit withdrawal via Stop, member cancel, document archive or
+delete, or `input-cancel` removes open `input-request` cards), and forgets the
 connection; reattaching starts new sessions, except where
 [resuming](#resuming-after-a-dropped-link) keeps them. Any answer saved while
 the link was down or sent without an `input-received` acknowledgement is handed
@@ -1685,74 +1629,19 @@ pull request (see
 
 ### What the backend must do
 
-- Read `CHOPIN_URL`, `CHOPIN_DOCUMENT` and `CHOPIN_PLANNER_TOKEN` from its
-  [environment](#environment). The token is never in its arguments; do not log
-  it.
-- Keep any worktree of its own at `CHOPIN_WORKTREE`.
-- To run its models on its owner's AI accounts in Chopin, rather than a sign-in
-  of the machine's, offer `ai-credentials` and use each session's
-  [grants](#models-through-chopin), adding the launch's credential itself. When
-  Chopin hands its Planners' sessions AI launches, it says so in the Planner
-  credential's answer and in `/api/connector/version` (`"ai": "chopin"`), and the
-  connector starts the backend, cold or as a spare, with
-  `CHOPIN_AI=chopin` and nothing of its owner's agent setup: an allow-listed
-  environment, its agents' state in `<worktree>.agent`, and none of the owner's agent
-  directories in sight (see
-  [AI accounts through Chopin](chopin-cli.md#ai-accounts-through-chopin)). Such a
-  backend has no models but its grants.
-- Open `/api/v1/agent` on `CHOPIN_URL` offering the `chopin.agent.v1`
-  subprotocol, with `Authorization: Bearer <CHOPIN_PLANNER_TOKEN>`, and `attach`
-  to `CHOPIN_DOCUMENT`.
-- On HTTP 401 at the upgrade, or when the connection closes for any reason other than
-  its own `detach`, a backend that did not offer `resumable-sessions` exits. Until the
-  credential's 15 minutes have passed it may instead reattach with it after 1001, 1012 or a
-  dropped socket; after that the credential is refused and it must exit. Chopin
-  forgets a credential once it has expired.
-- A backend that offers `resumable-sessions` does not exit when its link drops
-  unexpectedly: it keeps its process and its sessions, and attaches again
-  with `resume`, however long the network or the machine is away. Chopin keeps the
-  document's Planner and its open Decisions for it. Because the credential it was launched with is good for 15 minutes,
-  it reads `CHOPIN_PLANNER_TOKEN_FILE` before each attempt and again whenever the upgrade
-  is refused with 401, retrying on its own backoff. The connector replaces the file
-  before its credential expires; a machine that slept through that renewal gets the
-  new file once the connector's timer next fires, and a backend that meets a refused
-  upgrade in between reads it again and retries. When Chopin refuses its `resume` with
-  `retry` (it could not check the document or the account, as GitHub failing at that
-  moment does), or the upgrade fails with 503, it keeps its sessions and tries again on
-  its backoff, and does not exit. It exits when its own `detach` ends
-  the link, when Chopin refuses the attach for good (any `refused` without `retry`,
-  including `planner-attached`), when the file
-  is gone (the machine was revoked, or Chopin no longer asks it to run the document), or
-  when it holds nothing to resume. This repository ships no first-party backend: the
-  connector provides what a resumable backend needs, the `@chopin/agent-link` package
-  client is the reference implementation of the protocol, and a third-party backend that
-  follows this contract is what people run.
-- Exit on SIGTERM. On Ctrl-C the connector sends it to the backend's process
-  group and, 5 seconds later, kills whatever is left in that group, including
-  processes the backend started that ignored it. A backend that exits by itself
-  has its group stopped the same way before it is started again. On Windows the
-  connector ends the backend's process tree with `taskkill /T /F` instead.
+A Planner backend launched by `chopin connect --planner-command` follows these rules:
 
-The connector starts a backend that exited again, with a fresh credential, after
-the reconnect backoff (up to a second at first, doubling to at most five
-minutes, and starting over after a backend ran for a minute). When the
-credential request is refused because the machine was revoked or must be paired
-again, or Chopin refuses the document, the connector stops that document's
-backend and says why. A backend refused with `planner-attached` (4409) because
-an earlier connection of the same machine still counts as attached is started again
-on that backoff until the server notices that connection is gone (up to the
-120-second timeout in [Pings](#pings)); a closed connection's grace period does not
-block the same machine.
+1. **Read environment variables:** Use `CHOPIN_URL`, `CHOPIN_DOCUMENT`, and `CHOPIN_PLANNER_TOKEN` (never passed in CLI arguments; never log tokens). Keep your working repository clone at `CHOPIN_WORKTREE` (remember `CHOPIN_CHECKOUT` is read-only).
+2. **Use Chopin AI grants when offered:** When `CHOPIN_AI=chopin` (or `"ai": "chopin"` in the credential/version response), the connector starts the backend with clean, private agent state and zero personal logins; advertise `ai-credentials` and route all model requests through the session's `ai` grants, adding `x-chopin-launch` on each proxy call (see [Models through Chopin](#models-through-chopin) and [AI accounts through Chopin](chopin-cli.md#ai-accounts-through-chopin)).
+3. **Connect and attach:** Open `/api/v1/agent` on `CHOPIN_URL` with subprotocol `chopin.agent.v1` and `Authorization: Bearer <CHOPIN_PLANNER_TOKEN>`, then send `attach` for `CHOPIN_DOCUMENT`.
+4. **Handle drops and token renewal:**
+   - _Without `resumable-sessions`:_ exit on HTTP 401 or any close other than your own `detach` (you may retry after `1001`, `1012`, or a dropped socket only while the 15-minute credential is still valid).
+   - _With `resumable-sessions` (recommended):_ stay running across unexpected network drops and reconnect with `resume`, reading fresh credentials from `CHOPIN_PLANNER_TOKEN_FILE` before each reconnect and after any HTTP 401 (the connector refreshes that file 5 minutes before expiry). Retry on HTTP 503 or `refused` with `"retry": true`; exit cleanly on your own `detach`, any final `refused` without `retry` (including `planner-attached`), a deleted `CHOPIN_PLANNER_TOKEN_FILE` (machine revoked or document unassigned), or when nothing remains to resume.
+5. **Exit cleanly on `SIGTERM`:** The connector sends `SIGTERM` to your process group on shutdown and force-kills survivors after 5 seconds (`taskkill /T /F` on Windows).
 
-A backend Chopin asked the machine to run (see
-[Run a Planner on this machine](chopin-cli.md#run-a-planner-on-this-machine)) is started again only once
-Chopin's Planner poll still asks for it. Chopin closes the link of a Planner it
-no longer asks for, so the backend can exit before the poll's answer arrives;
-the connector then waits for that answer, and stops the backend for good when
-the answer leaves its document out. When a document is renamed, the poll's next
-answer names it at its new address; the connector shows that address in
-`chopin status` and its output, and starts the backend there next time, without
-restarting a backend that is running.
+**Restart backoff:** When a backend exits while Chopin still assigns it the document, `chopin connect` restarts it with a fresh credential using exponential backoff (starting at 1 s, capped at 5 minutes, resetting after 1 minute of uptime). If the machine is revoked, needs re-pairing, or loses access to the document, the connector stops restarting it and reports why. Renaming a document updates the address shown in `chopin status` without killing a running backend.
+
+This repository provides the protocol reference client (`@chopin/agent-link/client`) and connector supervision rather than bundling a first-party Planner backend binary.
 
 ### Plan sources
 

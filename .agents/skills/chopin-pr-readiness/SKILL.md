@@ -1,65 +1,88 @@
 ---
 name: chopin-pr-readiness
-description: Prepares Chopin pull requests with final-head verification and diagnoses failing checks. Use before opening a Chopin PR, when fixing CI, or when getting a PR ready to merge.
+description: >
+  Prepare Chopin pull requests with final-head verification, diagnose failing CI checks, and
+  package clean review handoffs. Use this skill whenever preparing to open a Chopin PR, getting an
+  existing PR ready to merge, running Chopin's full verification gate (`bun run ci`, `bun run
+  types`, E2E, or Docker builds), fixing red CI jobs or design-contract hash failures, or rebasing
+  a branch onto Chopin's `main`.
 ---
 
 # Chopin PR readiness
 
-Keep one writer responsible for each branch through implementation, checks and
-handoff. Work in small coherent slices. Read [AGENTS.md](../../../AGENTS.md) for
-the repository's current commands, test boundaries and merge rules.
+Keep one writer responsible for each branch from implementation through final checks and handoff,
+working in small coherent slices. Check [AGENTS.md](../../../AGENTS.md) for current repository
+commands, CI shards, and merge rules.
 
-## Prepare
+## 1. Prepare and verify the branch
 
-1. Resolve the repository from `git remote get-url origin`. Scope every GitHub
-   command to it. Record the branch, base commit and `git rev-parse HEAD`.
-2. Check the diff against its intended base. Identify shared files, dependencies
-   on other PRs and who owns each branch. Fetch before deciding whether the base
-   moved. Chopin permits rebase merging only: keep the proposed history linear.
-   Use `gh-stack` when working on a dependent stack, if available.
-3. After edits, run `bun run fix` and inspect its changes. Run **`bun run ci`**
-   and **`bun run types`** on the proposed source; focused dprint/oxlint runs do
-   not cover design contracts. A comment edit can invalidate a whole-file design
-   exception hash. Review the affected data flow before renewing it.
-4. Run relevant unit/domain tests. Use real Chromium for focus, selection,
-   layout, scrolling and browser event ordering. For shared controls or layout,
-   include nearby keyboard, navigation and responsive cases. Match the test
-   layer to the behaviour; use the current test config to choose the project.
-5. Before E2E, check listeners on 8788, 8789, 8791, 8792 and 8797 and coordinate
-   shared databases/ports with other work. Stop only processes you own. Build
-   this checkout before using `E2E_SKIP_BUILD=1`.
-6. For workspace, dependency, lockfile or Docker changes, build the production
-   image and exercise the changed runtime imports. Local type and unit checks
-   do not prove Docker copied every required workspace or can install native
-   dependencies.
+1. **Pin repository and commit identity.** Resolve the target repository from
+   `git remote get-url origin` and pass `--repo` explicitly on GitHub CLI commands. Record the
+   branch name, base commit, and `git rev-parse HEAD` so every verification result ties to a known
+   revision.
+2. **Keep history linear.** Fetch before checking whether the base branch moved and review the diff
+   against the intended base to spot shared files or cross-PR dependencies. Chopin merges via
+   rebase only, so keep commits clean and linear; use `gh-stack` when managing a stack of dependent
+   PRs.
+3. **Run formatting, design contracts, and typechecks.** After code or doc edits, run
+   `bun run fix` and inspect what it changed. Then run **`bun run ci`** and **`bun run types`** on
+   the final source. Do not rely on standalone `dprint` or `oxlint` runs—only `bun run ci` checks
+   Chopin's design contracts and token rules. Even a comment edit can invalidate a whole-file
+   design-exception hash; review the affected data flow before renewing an exception rather than
+   blindly updating its hash.
+4. **Match tests to the behavior changed.**
+   - Run targeted unit and domain tests (`bun test <paths>`).
+   - Use real Chromium (`bun run e2e` or focused Playwright specs) whenever changing focus,
+     selection, layout, scrolling, or browser event ordering, because jsdom/unit stubs cannot
+     reproduce real paint and event timing. For shared controls or layout changes, include nearby
+     keyboard, navigation, and responsive cases.
+   - Before running E2E locally, check for existing listeners on ports `8788`, `8789`, `8791`,
+     `8792`, and `8797` and coordinate shared databases with concurrent work. Stop only processes
+     you started. Always rebuild the client before setting `E2E_SKIP_BUILD=1`.
+5. **Verify packaging on dependency or container edits.** Whenever changing workspaces,
+   dependencies, lockfiles, or Docker files, build the production Docker image and exercise the
+   changed runtime imports inside it. Local type and unit tests pass even when `Dockerfile` omits a
+   workspace or native dependency.
 
-## Diagnose red checks
+## 2. Diagnose failing checks
 
-Read the exact failed job/step and inspect its trace or browser summary. Classify
-it as a change regression, stale assertion, flaky behaviour, packaging or
-infrastructure. Compare with the captured base; a green base alone cannot rule
-out a flake. Reproduce the narrow failing case before another full push.
+When a GitHub check fails, inspect the exact failing job and step along with its trace or browser
+summary before pushing another commit:
 
-Use `systematic-debugging`, if available. Synchronise browser tests on the real
-state or event. Keep assertions that protect behaviour when an approved design
-changes. Retry infrastructure once after identifying the cause; repeated
-deterministic failures need a fix. Report unresolved failures by name.
+1. **Classify the failure:** regression from this branch, stale test assertion, flaky test,
+   packaging/build error, or runner infrastructure issue. Compare against the base branch, keeping
+   in mind that a green base run does not rule out a flake.
+2. **Reproduce narrowly first.** Run the single failing spec or command locally so you confirm the
+   root cause instead of guessing through slow CI round trips.
+3. **Fix cleanly.**
+   - Synchronize browser tests on real observable UI state or events instead of arbitrary sleeps.
+   - When an approved design changes, update only the assertions tied to the changed behavior and
+     keep assertions protecting unchanged invariants.
+   - Retry an infrastructure failure at most once after confirming an infra cause; repeated
+     deterministic failures require a code or test fix. Report any unresolved failure by exact job
+     and test name.
 
-## Hand off
+## 3. Open and hand off the PR
 
-Record which source revision each command checked. After another edit or rebase,
-refresh the evidence for affected behaviour. Batch small feedback edits locally
-before restarting the full CI suite.
+- Track which commit SHA each local check ran against, and re-run affected checks after any edit or
+  rebase. Batch small review fixes locally before pushing so you avoid churning the full CI suite.
+- Open a standard PR with a clear description. For UI changes, capture and attach an inline visual
+  screenshot when helpful. When deployed behavior needs live verification against a preview URL,
+  use the `testing-pr-previews` skill.
+- Watch **all required GitHub checks on the final head commit** (`gh pr checks --watch`), including
+  browser and container jobs. Check Playwright retry counts even on green runs so hidden flakes are
+  surfaced.
+- When modifying CI reporting or workflows, download and inspect the uploaded artifact itself to
+  confirm its contents, schema, and recorded commit SHA match the completed job.
+- Respect the merge-approval boundary: keep the PR ready and green, and wait for explicit user
+  authorization before merging unless the user already authorized merging.
 
-Open a regular PR with an accurate description and an inline image using
-`pr-visual-preview`. Use `testing-pr-previews` when deployed behaviour needs
-verification. Watch **all required GitHub checks on the final head**, including
-the browser and container jobs, using `land-prs` if available. Read retry counts
-even when the browser job is green.
+### Handoff template
 
-For CI reporting changes, inspect the uploaded artifact itself. Verify its
-contents and recorded revision against the completed job, including retry data.
-
-Handoff: PR URL, final head, verified checks and remaining risks. Preserve the
-user's merge-approval boundary: obtain explicit authorisation for the reviewed
-PR or identified set once its final checks are ready. Keep it ready until then.
+```text
+PR: <PR URL>
+Final head: <commit SHA>
+Verified checks:
+- <command or CI job> -> <pass/fail, scope, retry count if applicable>
+Remaining risks / notes: <any skipped suites, follow-ups, or merge blockers>
+```

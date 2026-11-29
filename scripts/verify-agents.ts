@@ -47,13 +47,21 @@ function words(list: string[]) {
 /** The shell script one container runs, printing `key=value` lines. */
 function script(agent: CodingAgent) {
 	let bins = [...new Set([agent.signIn.command[0]!, agent.acp[0]!])];
+	let needsCurl = agent.install.some(step => !Array.isArray(step));
 	return [
 		"printf '%s' \"$PROBE\" > /tmp/probe.js",
+		'export PATH="$HOME/.local/bin:$PATH"',
 		"echo node=$(node --version)",
-		...agent.install.map(install =>
-			`timeout 600 ${words(install)} > /tmp/install.log 2>&1; echo install=$?; `
-			+ "grep -m1 -o 'EBADENGINE.*' /tmp/install.log | sed 's/^/engine=/'"
-		),
+		...(needsCurl
+			? [
+				"command -v curl >/dev/null || (apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates >/dev/null)",
+			]
+			: []),
+		...agent.install.map(step => {
+			let command = Array.isArray(step) ? words(step) : step.sh;
+			return `timeout 600 sh -c ${words([command])} > /tmp/install.log 2>&1; echo install=$?; `
+				+ "grep -m1 -o 'EBADENGINE.*' /tmp/install.log | sed 's/^/engine=/'";
+		}),
 		...bins.map(bin =>
 			`command -v ${bin} > /dev/null && echo bin.${bin}=ok || echo bin.${bin}=missing`
 		),

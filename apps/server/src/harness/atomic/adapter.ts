@@ -848,7 +848,10 @@ export function createAtomicAdapter(
 					}
 					return;
 				}
-				if (!("message" in event) || event.message.role !== "assistant") return;
+				if (
+					!("message" in event) || typeof event.message !== "object" || event.message === null
+					|| event.message.role !== "assistant"
+				) return;
 				if (event.type === "message_start") {
 					run.blocks.clear();
 					run.inputs.clear();

@@ -1,50 +1,31 @@
 # Resolved decision card
 
+When a team answers a decision card, the card should stay recognizable as the choice they just made. This design replaces the old plain-text gray summary with a static, read-only version of the open decision card.
+
 ## Problem
 
-An answered decision currently becomes a gray panel with a separate “Decision” bar,
-plain question/answer text, and provenance above the content. It no longer resembles
-the open card that people just used. The Decisions tab already collapses resolved
-history, so the card itself can preserve the context of the original choice.
+Previously, answering a decision turned the card into a gray box with a separate "Decision" header bar, plain question-and-answer text, and author metadata above the answer. It no longer looked like the card people had just answered. Because the Decisions tab already collapses resolved cards into a separate history group, the answered card itself can keep the layout and context of the original choices.
 
 ## Approaches considered
 
-1. **Restyle the existing summary with CSS.** Smallest diff, but the redundant bar
-   and plain text still have the wrong hierarchy.
-2. **Use the open card’s visual parts in a read-only resolved view.** Reuse the
-   question mark, heading, lettered choice rows, selected state, and footer rhythm
-   without presenting disabled inputs as an editable form. **Chosen.**
-3. **Render the open form disabled.** Reuses more code, but disabled radios and
-   checkboxes misrepresent a completed record and complicate the prose link.
+1. **Restyle the existing summary with CSS.** Smallest diff, but the extra header bar and plain-text summary still have the wrong visual hierarchy.
+2. **Reuse the open card's visual parts in a read-only view (chosen).** Keep the question mark icon, heading, lettered choice rows, selected highlight, and footer actions without rendering disabled form inputs.
+3. **Render the open form with inputs disabled.** Reuses more code, but disabled radio buttons and checkboxes look broken rather than settled and complicate linking back to document text.
 
 ## Design
 
-- Answered cards use the same white rounded surface and quiet shadow as open cards.
-  The separate “Decision” bar is removed. Discarded and expired states keep their
-  subdued treatment; this change is about an answer that remains available to
-  review or reopen.
-- Each answered question uses the open card’s green decision mark and strong
-  question heading. Original choices remain visible as static lettered rows. A
-  chosen row uses the existing selected wash, filled letter tile, and check mark.
-  A visually hidden cue also announces each chosen row to screen readers. Multiple
-  selections show multiple chosen rows. A historical custom or unmatched answer
-  remains visible as a selected text row.
-- Attribution becomes quiet metadata below the choices: who answered and when.
-  Reopen and Discard stay in the established footer, including the existing
-  confirmation and error behavior. Read-only viewers see neither action.
-- A linked question keeps one keyboard-operable “show in plan” control in its
-  heading. Static choice rows do not add tab stops or pretend to be form fields.
-- Multiple-question records show a question section for each answer in order.
-  A missing projected answer keeps the current all-or-nothing “Saved decision”
-  fallback rather than implying the partial record is authoritative.
+- Answered cards keep the same white rounded card background and soft shadow as open cards. The separate "Decision" bar is removed. Discarded and expired cards keep their muted styling; this design applies only to answered decisions that can still be reviewed or reopened.
+- Each answered question shows the green decision mark and clear question heading. All original options remain visible as static lettered rows.
+- Every chosen option uses the selected highlight wash, filled letter badge, and check mark, plus visually hidden text so screen readers announce which options were selected. Multi-select questions highlight all chosen rows. Historical free-text or unmatched answers appear as a single selected text row.
+- Author attribution (who answered and when) sits quietly below the options. **Reopen** and **Discard** stay in the card footer with their existing confirmation dialogs and error handling. Read-only viewers see neither action.
+- A question linked to a passage in the document keeps its single keyboard-accessible "show in plan" button in the heading. Static choice rows do not add unnecessary tab stops or behave like interactive form inputs.
+- Multi-question decisions render each answered question in order. If any projected answer is missing from the record, the card falls back to the existing "Saved decision" summary instead of showing a partial record as complete.
 
 ## Boundaries and verification
 
-`QuestionView` owns the resolved body and option presentation.
-`QuestionnaireCard` supplies server-owned attribution and action callbacks;
-`SidecarCard` supplies the surface. The record, wire protocol, and resolved-history
-disclosure do not change.
+- The question view component (`QuestionView`) renders the read-only question headings and option rows.
+- The questionnaire card wrapper (`QuestionnaireCard`) supplies the server-verified author metadata and footer action handlers.
+- The shared sidecar card container (`SidecarCard`) provides the card frame and surface styling.
+- Stored decision records, network messages, and the resolved-history disclosure do not change.
 
-Verify answer rendering for single, multiple, legacy text, and missing projections;
-Reopen/Discard and read-only behavior; keyboard prose navigation; and 390px and
-desktop layouts. Capture actual open and answered card screenshots for the PR.
+Verify rendering for single-select, multi-select, legacy free-text, and missing-answer fallback cases; Reopen, Discard, and read-only states; keyboard navigation to document text; and both 390 px mobile and desktop widths. Attach real screenshots of open and answered cards to the pull request.
