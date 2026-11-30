@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import * as Question from "@chopin/question";
 
+import { isWhyTrigger } from "../conversation-plan/prose-job";
 import * as edit from "../plan/edit";
 import * as Service from "../plan/service";
 import { testLease } from "../storage/contract-support";
@@ -9,8 +10,10 @@ import * as Questions from "./service";
 import * as Store from "./store";
 import { answerFromInbox } from "./inbox-answer";
 
+import type * as Chat from "../chat/service";
 import type { Plan } from "../plan/service";
 import type { InboxAnswerDeps } from "./inbox-answer";
+import type { InboxAnswerInput } from "./inbox-routes";
 import type { Socket } from "../wire";
 
 let plans: Plan[] = [];
@@ -19,6 +22,24 @@ afterEach(async () => {
 	for (let plan of plans.splice(0)) await Service.close(plan);
 });
 
+/** Mona's answer from her inbox. */
+function monaAnswers(
+	channelId: string,
+	cardId: string,
+	revision: number,
+	answers: InboxAnswerInput["answers"],
+): InboxAnswerInput {
+	return {
+		channelId,
+		cardId,
+		revision,
+		answers,
+		resolver: "mona",
+		sessionId: "session-mona",
+		repository: { id: "R_test", owner: "owner", name: "repository", defaultBranch: "main" },
+	};
+}
+
 async function document() {
 	let opened = await openPlan("# Release plan\n\nDeploy the new service.\n");
 	plans.push(opened.plan);
@@ -26,6 +47,10 @@ async function document() {
 	let woken = 0;
 	let opens = 0;
 	let unavailable = new Set<string>();
+	let remembered: string[] = [];
+	let kept = 0;
+	let released = 0;
+	let saver = { claimantSessionId: "session-mona" } as unknown as Chat.Room;
 	let deps: InboxAnswerDeps = {
 		channels: opened.storage.channels,
 		unavailable: id => unavailable.has(id),
@@ -34,20 +59,41 @@ async function document() {
 			if (id !== opened.channel.id) throw new Error("document is unavailable");
 			return action(opened.plan);
 		},
+		saver: () => saver,
+		remember: (_plan, trigger, context) => {
+			if (context === saver) remembered.push(trigger);
+		},
 		wake: () => {
 			woken++;
 		},
 		handOff: (channelId, decisionId, generation) => {
 			handedOff.push([channelId, decisionId, generation]);
 		},
+		keep: () => {
+			kept++;
+			return {
+				loaded: () => true,
+				release: () => {
+					released++;
+				},
+			};
+		},
+		conversationPlan: false,
+		timing: { limitMs: 50, pollMs: 5 },
 	};
+	let input = (cardId: string, revision: number, answers: InboxAnswerInput["answers"]) =>
+		monaAnswers(opened.channel.id, cardId, revision, answers);
 	return {
 		...opened,
 		deps,
+		input,
 		handedOff,
+		remembered,
 		unavailable,
 		woken: () => woken,
 		opens: () => opens,
+		kept: () => kept,
+		released: () => released,
 	};
 }
 
@@ -91,13 +137,10 @@ describe("answering from the Decisions inbox", () => {
 		let context = await document();
 		let { id, question } = await plannerCard(context);
 
-		let outcome = await answerFromInbox(context.deps, {
-			channelId: context.channel.id,
-			cardId: id,
-			revision: 0,
-			answers: { [question.id]: { optionIds: [question.options[1]!.id] } },
-			resolver: "mona",
-		});
+		let outcome = await answerFromInbox(
+			context.deps,
+			context.input(id, 0, { [question.id]: { optionIds: [question.options[1]!.id] } }),
+		);
 
 		expect(outcome).toEqual({
 			ok: true,
@@ -108,7 +151,13 @@ describe("answering from the Decisions inbox", () => {
 		});
 		expect(context.plan.records.get(id)).toMatchObject({ status: "answered", resolver: "mona" });
 		expect(context.handedOff).toEqual([[context.channel.id, id, 1]]);
-		expect(context.woken()).toBe(1);
+		expect(context.woken()).toBeGreaterThan(0);
+		// The why it starts is drafted with the answering person's sign-in, as after a Save.
+		expect(context.remembered.map(isWhyTrigger)).toEqual([true]);
+		// The document stays loaded for its passage update, then is let go.
+		expect(context.kept()).toBe(1);
+		for (let attempt = 0; attempt < 100 && context.released() === 0; attempt++) await Bun.sleep(5);
+		expect(context.released()).toBe(1);
 		// Nobody joined the document to answer it.
 		expect(context.plan.presence.awareness.getStates().size).toBe(0);
 		let stored = await context.storage.decisionInbox.document("U_test", context.channel.id, [
@@ -131,23 +180,17 @@ describe("answering from the Decisions inbox", () => {
 			patch: [...fork.api.flush().toBinary()],
 		});
 
-		let stale = await answerFromInbox(context.deps, {
-			channelId: context.channel.id,
-			cardId: id,
-			revision: 0,
-			answers: { [question.id]: { optionIds: [question.options[1]!.id] } },
-			resolver: "mona",
-		});
+		let stale = await answerFromInbox(
+			context.deps,
+			context.input(id, 0, { [question.id]: { optionIds: [question.options[1]!.id] } }),
+		);
 		expect(stale).toEqual({ ok: false, code: "stale", currentRevision: 1 });
 
 		// At the current revision, the unsaved draft in the document still wins.
-		let drafted = await answerFromInbox(context.deps, {
-			channelId: context.channel.id,
-			cardId: id,
-			revision: 1,
-			answers: { [question.id]: { optionIds: [question.options[1]!.id] } },
-			resolver: "mona",
-		});
+		let drafted = await answerFromInbox(
+			context.deps,
+			context.input(id, 1, { [question.id]: { optionIds: [question.options[1]!.id] } }),
+		);
 		expect(drafted).toEqual({ ok: false, code: "draft-in-progress", currentRevision: 1 });
 		expect(context.plan.records.get(id)?.status).toBe("open");
 		expect(context.handedOff).toEqual([]);
@@ -175,13 +218,10 @@ describe("answering from the Decisions inbox", () => {
 			revision: 1,
 		});
 
-		let late = await answerFromInbox(context.deps, {
-			channelId: context.channel.id,
-			cardId: id,
-			revision: 1,
-			answers: { [question.id]: { optionIds: [question.options[1]!.id] } },
-			resolver: "mona",
-		});
+		let late = await answerFromInbox(
+			context.deps,
+			context.input(id, 1, { [question.id]: { optionIds: [question.options[1]!.id] } }),
+		);
 		expect(late).toEqual({
 			ok: false,
 			code: "already-settled",
@@ -193,13 +233,12 @@ describe("answering from the Decisions inbox", () => {
 		// The other way round: the inbox saves first, and the document's Save is told.
 		let second = await plannerCard(context);
 		expect(
-			await answerFromInbox(context.deps, {
-				channelId: context.channel.id,
-				cardId: second.id,
-				revision: 0,
-				answers: { [second.question.id]: { optionIds: [second.question.options[1]!.id] } },
-				resolver: "mona",
-			}),
+			await answerFromInbox(
+				context.deps,
+				context.input(second.id, 0, {
+					[second.question.id]: { optionIds: [second.question.options[1]!.id] },
+				}),
+			),
 		).toMatchObject({ ok: true });
 		let frames: Array<Record<string, unknown>> = [];
 		let lee = {
@@ -226,13 +265,7 @@ describe("answering from the Decisions inbox", () => {
 	it("refuses a document being archived before opening it, and one already archived", async () => {
 		let context = await document();
 		let { id, question } = await plannerCard(context);
-		let input = {
-			channelId: context.channel.id,
-			cardId: id,
-			revision: 0,
-			answers: { [question.id]: { optionIds: [question.options[0]!.id] } },
-			resolver: "mona",
-		};
+		let input = context.input(id, 0, { [question.id]: { optionIds: [question.options[0]!.id] } });
 
 		context.unavailable.add(context.channel.id);
 		expect(await answerFromInbox(context.deps, input)).toEqual({
@@ -274,13 +307,7 @@ describe("answering from the Decisions inbox", () => {
 					channelId === context.channel.id ? child : context.storage.channels.get(channelId),
 			},
 		};
-		let input = {
-			channelId: context.channel.id,
-			cardId: id,
-			revision: 0,
-			answers: { [question.id]: { optionIds: [question.options[0]!.id] } },
-			resolver: "mona",
-		};
+		let input = context.input(id, 0, { [question.id]: { optionIds: [question.options[0]!.id] } });
 		await context.storage.channels.archive({
 			id: parent.id,
 			now: context.now,
@@ -295,13 +322,10 @@ describe("answering from the Decisions inbox", () => {
 		let context = await document();
 		let { question } = await plannerCard(context);
 		expect(
-			await answerFromInbox(context.deps, {
-				channelId: context.channel.id,
-				cardId: question.id,
-				revision: 0,
-				answers: { [question.id]: { optionIds: [question.options[0]!.id] } },
-				resolver: "mona",
-			}),
+			await answerFromInbox(
+				context.deps,
+				context.input(question.id, 0, { [question.id]: { optionIds: [question.options[0]!.id] } }),
+			),
 		).toEqual({ ok: false, code: "unknown-decision" });
 	});
 });

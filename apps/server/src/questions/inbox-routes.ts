@@ -24,6 +24,7 @@ import type {
 	DecisionInboxPage,
 	DecisionInboxRefusal,
 } from "@chopin/protocol/decision-inbox";
+import type { HostedRepository } from "../agent/repository";
 import type { HostedAuth } from "../auth/routes";
 import type { AuthenticatedSession } from "../auth/session";
 import type { Repository } from "../github/client";
@@ -46,6 +47,9 @@ export type InboxAnswerInput = {
 	revision: number;
 	answers: { [questionId: string]: DecisionInboxAnswerValue };
 	resolver: string;
+	/** The answering person's browser session, whose sign-in the work the answer starts uses. */
+	sessionId: string;
+	repository: HostedRepository;
 };
 
 export type InboxAnswerOutcome =
@@ -415,6 +419,13 @@ export function registerDecisionInboxRoutes(
 				revision,
 				answers: given,
 				resolver: session.user.login,
+				sessionId: session.session.id,
+				repository: {
+					id: repository.id,
+					owner: repository.owner,
+					name: repository.name,
+					defaultBranch: repository.defaultBranch,
+				},
 			});
 			if (!outcome.ok) return json(outcome, outcome.code === "invalid-answer" ? 400 : 409);
 			let answered: DecisionInboxAnswered = {

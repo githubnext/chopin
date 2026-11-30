@@ -490,6 +490,9 @@ describe("decisions inbox routes", () => {
 			revision: 0,
 			answers: { "c-old-q": { optionIds: ["c-old-o"] } },
 			resolver: "octocat",
+			// The work the answer starts runs with this sign-in, as after a Save in the document.
+			sessionId: expect.any(String),
+			repository: { id: "R_push", owner: "octo-org", name: "push", defaultBranch: "main" },
 		}]);
 
 		context.setAnswer(async () => ({ ok: false, code: "stale", currentRevision: 3 }));

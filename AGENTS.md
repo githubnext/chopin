@@ -103,7 +103,7 @@ implementation lifecycle messages; the Projects sidebar's own `/ws/sidebar`
 socket carries decision counts and says when a repository's documents, or a document's open
 decision cards, change; the Decisions inbox reads those cards over HTTP (`/api/decisions`), and
 answering there goes through the same fenced server-side path as orchestrate's `answer`,
-joining no room. The server keeps each open channel as an
+joining no room, with a Save's outcomes (the saver's Chat context lent to the work it starts). The server keeps each open channel as an
 authoritative Y.Doc with a headless Lexical mirror so it can validate and
 serialize the document without trusting a browser.
 

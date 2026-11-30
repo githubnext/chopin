@@ -2842,15 +2842,6 @@ async function readDocumentDecisions(
 	);
 }
 
-/** An open card for the Decisions inbox, from its live room or from storage; it joins nothing. */
-async function readInboxCard(channelId: string, cardId: string) {
-	let live = Rooms.get(channelId)?.plan;
-	if (live) return Service.exclusive(live, async () => Questions.readInboxCard(live, cardId));
-	let stored = await storage.collaboration.load(channelId, hostedAuth.clock());
-	if (!stored) return undefined;
-	return Service.readStoredDecisions(stored, state => Questions.readInboxCard(state, cardId));
-}
-
 /** The Planner's `orchestrate`: `create_document`'s rules, and the state of what a document created. */
 function createdDocuments(): OrchestrateDeps {
 	return {
@@ -4061,14 +4052,37 @@ registerResearchWorkspaceRoutes(router, hostedAuth, {
 });
 registerNavigationRoutes(router, hostedAuth, { storage });
 registerDecisionInboxRoutes(router, hostedAuth, {
-	readCard: readInboxCard,
+	readCard: (channelId, cardId) =>
+		Questions.readOpenCard(
+			{
+				live: id => Rooms.get(id)?.plan,
+				load: id => storage.collaboration.load(id, hostedAuth.clock()),
+			},
+			channelId,
+			cardId,
+		),
 	answer: input =>
 		answerFromInbox({
 			channels: storage.channels,
 			unavailable: id => deletingChannels.has(id) || archivingChannels.has(id),
 			withPlan: withImplementationPlan,
+			saver: (opened, answer) =>
+				conversation(Rooms.get(opened.id)!, answer.sessionId, answer.repository),
+			remember: (opened, trigger, context) =>
+				conversationRuntime.contexts.remember(opened, trigger, context),
 			wake: opened => conversationRuntime.wake(opened),
 			handOff: answerDecision,
+			keep: opened => {
+				let held = Rooms.hold(opened.id);
+				return {
+					loaded: () => Rooms.get(opened.id) === held.room && held.room.plan === opened,
+					release: () => {
+						held.release();
+						evict(held.room);
+					},
+				};
+			},
+			conversationPlan: !!config.conversationPlan,
 		}, input),
 });
 /**
