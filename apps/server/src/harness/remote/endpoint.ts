@@ -65,16 +65,29 @@ export type AgentSocketData = {
 
 /**
  * AI launches for the people links act for: the attached account, which for a paired machine's
- * Planner credential is the machine's owner, on that machine.
+ * Planner credential is the machine's owner, on that machine. `accounts` asks for each provider's
+ * `account` in the grants, and is set only for a client that offered `account-ids`.
  */
 export type AgentAi = {
 	/** Prepares a launch owned by the session `sessionId` (see `LinkAi.launch`). */
 	launch(
-		input: { userId: string; machineId?: string; channelId: string; sessionId: string },
+		input: {
+			userId: string;
+			machineId?: string;
+			channelId: string;
+			sessionId: string;
+			accounts?: true;
+		},
 	): ReturnType<LinkAi["launch"]>;
 	/** Prepares a catalog launch owned by the link `linkId` (see `LinkAi.catalog`). */
 	catalog?(
-		input: { userId: string; machineId?: string; channelId: string; linkId: string },
+		input: {
+			userId: string;
+			machineId?: string;
+			channelId: string;
+			linkId: string;
+			accounts?: true;
+		},
 	): ReturnType<LinkAi["launch"]>;
 	end(launchId: string): void;
 	/** Calls `listener` with a person's id whenever what a launch for them may be given changes. */
@@ -333,18 +346,23 @@ export function agentLink(
 	let ai = hooks.ai;
 	let userId = caller.user.id;
 	let machineId = machine?.machine.id;
+	// Who the launches are for, and whether their grants name each provider's account.
+	let person = {
+		userId,
+		...(machineId ? { machineId } : {}),
+		...(features?.includes(AGENT_FEATURES.accountIds) ? { accounts: true as const } : {}),
+	};
 	link = new AgentLink(socket, {
 		attach,
 		revalidate,
 		...(ai
 			? {
 				ai: {
-					launch: (channelId, sessionId) =>
-						ai.launch({ userId, ...(machineId ? { machineId } : {}), channelId, sessionId }),
+					launch: (channelId, sessionId) => ai.launch({ ...person, channelId, sessionId }),
 					...(ai.catalog
 						? {
 							catalog: (channelId: string, linkId: string) =>
-								ai.catalog!({ userId, ...(machineId ? { machineId } : {}), channelId, linkId }),
+								ai.catalog!({ ...person, channelId, linkId }),
 						}
 						: {}),
 					end: launchId => ai.end(launchId),

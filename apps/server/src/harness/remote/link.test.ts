@@ -8,6 +8,7 @@ import {
 	AGENT_VERSION,
 	LINK_CLOSE,
 	MAX_LINK_MESSAGE_BYTES,
+	parseServerMessage,
 } from "@chopin/agent-link";
 import { AgentRefused, connectAgent } from "@chopin/agent-link/client";
 
@@ -3227,18 +3228,18 @@ describe("Agent connection AI launches on the person's accounts in Chopin", () =
 		});
 		let held = new Set<string>();
 		let ai: AgentAi = {
-			launch: ({ sessionId, ...input }) =>
+			launch: ({ sessionId, accounts, ...input }) =>
 				handOut(credentials, {
 					...input,
 					owner: `session:${sessionId}`,
 					expiresAt: new Date(Date.now() + PLANNER_AI_LAUNCH_MS),
-				}),
-			catalog: ({ linkId, ...input }) =>
+				}, { accounts }),
+			catalog: ({ linkId, accounts, ...input }) =>
 				handOut(credentials, {
 					...input,
 					owner: `link:${linkId}`,
 					expiresAt: new Date(Date.now() + PLANNER_AI_LAUNCH_MS),
-				}),
+				}, { accounts }),
 			end: launchId => endLaunch(credentials, launchId),
 			onChanged: listener => credentials.onChanged(listener),
 			held: (launchId, holding) => void (holding ? held.add(launchId) : held.delete(launchId)),
@@ -3390,6 +3391,59 @@ describe("Agent connection AI launches on the person's accounts in Chopin", () =
 		expect("ai" in plain).toBe(false);
 		older.raw.send({ type: "started", session: plain.session });
 		await (await older.opening).doDestroy();
+	});
+
+	it("names each provider's account in start, ai and ai-catalog only for a client that offered account-ids, the same until the person replaces it", async () => {
+		/** Each provider's `account` in a grant, by provider; absent where it carries none. */
+		let named = (grants: { providers: Array<{ provider: string; account?: string }> }) =>
+			Object.fromEntries(grants.providers.map(grant => [grant.provider, grant.account]));
+		for (let offered of [true, false]) {
+			let { raw, opening, credentials } = await starting(
+				`ai-credentials, ai-catalog${offered ? ", account-ids" : ""}`,
+				async made => {
+					made.state.copilot = "access";
+					await made.credentials.connect("U_member", "openai", {
+						kind: "api-key",
+						secret: "sk-member-openai-0123456789",
+					});
+				},
+			);
+			let start = await raw.next("start");
+			raw.send({ type: "started", session: start.session });
+			let session = await opening;
+			raw.send({ type: "ai-catalog" });
+			let catalog = await raw.next("ai-catalog");
+
+			// The person replaces their OpenAI key: both grants are handed again.
+			await credentials.connect("U_member", "openai", {
+				kind: "api-key",
+				secret: "sk-member-openai-replaced-0123456789",
+			});
+			let renewed = await raw.next("ai");
+			let recatalogued = await raw.next("ai-catalog");
+			let handed = [start, catalog, renewed, recatalogued];
+			for (let message of handed) {
+				expect(providers(message.ai)).toEqual(["github-copilot", "openai"]);
+				expect(parseServerMessage(JSON.stringify(message))).toMatchObject({ ok: true });
+			}
+			if (offered) {
+				let before = named(start.ai);
+				for (let id of Object.values(before)) expect(id).toMatch(/^[A-Za-z0-9_-]{22}$/);
+				expect(named(catalog.ai)).toEqual(before);
+				let after = named(renewed.ai);
+				expect(after["github-copilot"]).toBe(before["github-copilot"]);
+				expect(after.openai).toMatch(/^[A-Za-z0-9_-]{22}$/);
+				expect(after.openai).not.toBe(before.openai);
+				expect(named(recatalogued.ai)).toEqual(after);
+			} else {
+				for (let message of handed) {
+					for (let grant of message.ai.providers) expect("account" in grant).toBe(false);
+				}
+			}
+			await session.doDestroy();
+			raw.send({ type: "detach" });
+			await raw.closed;
+		}
 	});
 
 	it("takes Copilot away and back as GitHub confirms a seat lost and regained, and a key its provider refuses, but not a rate limit", async () => {

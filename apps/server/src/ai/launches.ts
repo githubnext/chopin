@@ -77,12 +77,14 @@ export class AiLaunchRefused extends Error {
  * result is decided on: one that would be given no provider is never handed out, so no runner
  * starts an agent on anything but the person's own accounts in Chopin, and it throws why
  * (`AiLaunchRefused`); a retryable failure to prepare it throws (`AiCredentialError`). With
- * `steps`, how long each step took is added to it.
+ * `steps`, how long each step took is added to it. With `accounts`, each provider also names the
+ * connection of the person's it stands for (`account`), which only the agent connection asks for,
+ * for a client that offered `account-ids`; every other runner is handed what it always was.
  */
 export async function handOut(
 	credentials: AiCredentials,
 	input: AiLaunch,
-	steps?: LaunchSteps,
+	{ steps, accounts = false }: { steps?: LaunchSteps; accounts?: boolean } = {},
 ): Promise<HandedOut> {
 	let launched = await credentials.launch(input, steps);
 	let withheld = launched.withheld.map(({ provider, reason }) => ({ provider, reason }));
@@ -104,6 +106,7 @@ export async function handOut(
 				baseUrl: grant.baseUrl,
 				placeholder: grant.placeholder,
 				keyVariable: grant.keyVariable,
+				...(accounts ? { account: grant.account } : {}),
 			})),
 			withheld,
 		},

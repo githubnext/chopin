@@ -628,6 +628,60 @@ describe("Agent connection client", () => {
 		});
 	});
 
+	it("asks for account-ids only when told to, with ai, and hands over grants that name their accounts", async () => {
+		let untold = fakeServer({ features: ["ai-credentials"] });
+		let plain = await connectAgent({
+			url: untold.url,
+			token: "t",
+			document: "d",
+			handlers: { turn() {}, ai() {} },
+		});
+		stops.push(() => plain.detach());
+		expect(untold.asked[0]?.split(", ")).not.toContain("account-ids");
+
+		let withoutAi = fakeServer();
+		let bare = await connectAgent({
+			url: withoutAi.url,
+			token: "t",
+			document: "d",
+			accountIds: true,
+			handlers: { turn() {} },
+		});
+		stops.push(() => bare.detach());
+		expect(withoutAi.asked[0]?.split(", ")).not.toContain("account-ids");
+
+		let ai = {
+			launch: "chopin_launch_c",
+			expiresAt: 1_700_000_000_000,
+			providers: [{
+				provider: "github-copilot",
+				baseUrl: "https://chopin.example/api/v1/ai/github-copilot",
+				placeholder: "chopin_ai_c",
+				keyVariable: "COPILOT_GITHUB_TOKEN",
+				account: "Qm9_-hY2Zz1wQ2xx3Ae0Lw",
+			}],
+			withheld: [],
+		};
+		let server = fakeServer({ features: ["ai-credentials", "ai-catalog", "account-ids"] });
+		let handed: Array<ServerMessageOf<"ai-catalog">> = [];
+		let client = await connectAgent({
+			url: server.url,
+			token: "t",
+			document: "d",
+			accountIds: true,
+			handlers: { turn() {}, ai() {}, aiCatalog: message => void handed.push(message) },
+		});
+		stops.push(() => client.detach());
+		expect(server.asked[0]?.split(", ")).toContain("account-ids");
+		expect(client.features).toContain("account-ids");
+		await server.next("ai-catalog");
+		server.send({ type: "ai-catalog", ai });
+		for (let deadline = Date.now() + 2000; !handed.length; await Bun.sleep(5)) {
+			if (Date.now() > deadline) throw new Error("The catalog grants never arrived.");
+		}
+		expect(handed).toEqual([{ type: "ai-catalog", ai }]);
+	});
+
 	it("answers a steer for a turn that has ended, or that its handler refuses, with ok false", async () => {
 		let server = fakeServer({ features: ["steer-turn"] });
 		let steered: string[] = [];

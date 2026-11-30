@@ -274,6 +274,12 @@ durable.
   (`AgentLink.catalog`): from the moment the person's accounts change it is no longer what the
   client offers, and only a report through a launch prepared since counts again, named in
   `catalogLaunch` by a client offering `catalog-launches`, never one through an earlier launch.
+  A client offering `account-ids` too is told, in each grant's `account`, which connection of the
+  person's each provider stands for (`accountId` in `ai/credentials.ts`: an HMAC under a key
+  derived from `SESSION_ENCRYPTION_KEY`, the same across launches, refreshes and restarts, new
+  with each connect, replace or remove), and may name a new launch for a list it read under an
+  earlier one only for exactly the same provider and account pairs; only the agent link asks
+  `handOut` for `account`, so a run is handed what it always was.
   An end or a session's close is in force in the
   process the moment it is asked, before storage deletes the rows (`#ending`), while a
   session launch replaced by renewal stays live for a two-minute grace period

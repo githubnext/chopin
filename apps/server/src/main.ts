@@ -4090,14 +4090,14 @@ if (config.agent && config.harness === "remote") {
 	});
 }
 plannerAi = {
-	launch: ({ sessionId, ...input }) =>
+	launch: ({ sessionId, accounts, ...input }) =>
 		handOut(connectedAi, {
 			...input,
 			owner: `session:${sessionId}`,
 			expiresAt: new Date(hostedAuth.clock().getTime() + PLANNER_AI_LAUNCH_MS),
-		}),
+		}, { accounts }),
 	// Each catalog launch says in the log how long it took and which step took it.
-	catalog: async ({ linkId, ...input }) => {
+	catalog: async ({ linkId, accounts, ...input }) => {
 		let steps = launchSteps();
 		let started = performance.now();
 		let outcome = "handed out";
@@ -4106,7 +4106,7 @@ plannerAi = {
 				...input,
 				owner: `${CATALOG_OWNER}${linkId}`,
 				expiresAt: new Date(hostedAuth.clock().getTime() + PLANNER_AI_LAUNCH_MS),
-			}, steps);
+			}, { steps, accounts });
 		} catch (error) {
 			outcome = error instanceof AiLaunchRefused ? `refused (${error.code})` : "failed";
 			throw error;

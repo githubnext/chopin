@@ -115,16 +115,29 @@ export const AGENT_FEATURES = {
 	 * With `ai-catalog`: each `ai-catalog` names its launch in `catalogLaunch`, an opaque id that is
 	 * no credential, new with every `ai-catalog`, renewals and one with no providers included. A
 	 * `capabilities` report names, in `catalogLaunch`, the `ai-catalog` whose grants its models were
-	 * listed through, read with them, never a list saved or read under another. The server takes a
-	 * report as what the client offers only while the launch it names was handed for the person's
-	 * AI accounts as they are now: a report naming none, or one handed before the person connected,
-	 * replaced or removed an account, is no report, so a client lists its models again through each
-	 * new `catalogLaunch` and reports them naming it, even when they are the same. Without the
-	 * feature, a report counts for the latest catalog launch handed when it arrives, and for none
-	 * before the first is handed or between a change of the person's accounts and the launch
-	 * handed for them.
+	 * listed through, read with them, never a list saved or read under another (except as
+	 * `account-ids` allows). The server takes a report as what the client offers only while the
+	 * launch it names was handed for the person's AI accounts as they are now: a report naming none,
+	 * or one handed before the person connected, replaced or removed an account, is no report, so a
+	 * client lists its models again through each new `catalogLaunch` and reports them naming it, even
+	 * when they are the same. Without the feature, a report counts for the latest catalog launch
+	 * handed when it arrives, and for none before the first is handed or between a change of the
+	 * person's accounts and the launch handed for them.
 	 */
 	catalogLaunches: "catalog-launches",
+	/**
+	 * With `ai-credentials`: each provider of a grant, in `start`, `fork`, `ai` and `ai-catalog`,
+	 * carries `account`, an opaque id of the person's connection of that provider. It is no
+	 * credential, and none can be recovered from it. For the person the link acts for, two providers
+	 * with the same `provider` and `account` are the same connection: the id stays the same across
+	 * launches, renewals, links, machines, and restarts and redeploys of the same Chopin, and is new
+	 * once the person connects, replaces or removes that provider. With `catalog-launches` too, a
+	 * client may report a model list it read under an earlier catalog launch, naming the new
+	 * `catalogLaunch`, only when every provider of the new grant carries `account` and the list was
+	 * read for exactly the same `provider` and `account` pairs; it still lists the models through the
+	 * new launch and reports what it reads. Without the feature no grant carries `account`.
+	 */
+	accountIds: "account-ids",
 } as const;
 
 /**
@@ -467,10 +480,11 @@ const variable = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,127}$/);
  * Planner runs for. `launch` is the launch's own credential and `expiresAt` its deadline in
  * milliseconds since the epoch; both are present exactly when `providers` is not empty. Each of
  * `providers` is one model provider: its `baseUrl` on Chopin's credential proxy, the `placeholder`
- * that stands in for the person's key there, and the environment variable (`keyVariable`) agents
- * read that provider's key from. `withheld` names each provider the person connected that the
- * launch was not given, with why. An empty `providers` means the runner has no grant now: none
- * was given, or the ones it had ended.
+ * that stands in for the person's key there, the environment variable (`keyVariable`) agents read
+ * that provider's key from, and, with `account-ids`, which of the person's connections it stands
+ * for (`account`). `withheld` names each provider the person connected that the launch was not
+ * given, with why. An empty `providers` means the runner has no grant now: none was given, or the
+ * ones it had ended.
  */
 export const aiGrantsSchema = z.strictObject({
 	launch: z.string().min(1).max(256).optional(),
@@ -480,6 +494,8 @@ export const aiGrantsSchema = z.strictObject({
 		baseUrl: z.string().min(1).max(2_048),
 		placeholder: z.string().min(1).max(256),
 		keyVariable: variable,
+		/** With `account-ids`: which of the person's connections of `provider` this is. */
+		account: z.string().regex(/^[A-Za-z0-9_-]{1,43}$/).optional(),
 	})).max(16),
 	withheld: z.array(z.strictObject({ provider: identifier, reason: identifier })).max(16),
 });

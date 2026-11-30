@@ -291,6 +291,7 @@ describe("Agent connection messages", () => {
 			aiCredentials: AGENT_FEATURES.aiCredentials,
 			aiCatalog: AGENT_FEATURES.aiCatalog,
 			catalogLaunches: AGENT_FEATURES.catalogLaunches,
+			accountIds: AGENT_FEATURES.accountIds,
 			aiLaunchHeader: AI_LAUNCH_HEADER,
 			restartResumeRetryMs: RESTART_RESUME_RETRY_MS,
 		});
@@ -437,6 +438,46 @@ describe("Agent connection messages", () => {
 			expect(parseClientMessage(JSON.stringify({ ...report, catalogLaunch: wrong })))
 				.toMatchObject({ ok: false });
 		}
+	});
+
+	it("names each grant's account connection in `account`, an opaque id of 1 to 43 base64url characters, and reads a grant without one as before", () => {
+		expect(AGENT_FEATURES.accountIds).toBe("account-ids");
+		let named = {
+			launch: "chopin_launch_x",
+			expiresAt: 1_700_000_000_000,
+			providers: [{
+				provider: "openai",
+				baseUrl: "https://chopin.example/api/v1/ai/openai/v1",
+				placeholder: "chopin_ai_x",
+				keyVariable: "OPENAI_API_KEY",
+				account: "Qm9_-hY2Zz1wQ2xx3Ae0Lw",
+			}],
+			withheld: [],
+		};
+		for (
+			let message of [
+				{ type: "start", session: "s", mode: "planner", ai: named },
+				{ type: "ai", session: "s", ai: named },
+				{ type: "ai-catalog", ai: named, catalogLaunch: "c-1" },
+			] as const
+		) {
+			expect(parseServerMessage(encodeMessage(message))).toEqual({ ok: true, message });
+		}
+		let grant = named.providers[0]!;
+		for (let account of ["a", "A".repeat(43)]) {
+			let ai = { ...named, providers: [{ ...grant, account }] };
+			expect(parseServerMessage(JSON.stringify({ type: "ai", session: "s", ai })))
+				.toMatchObject({ ok: true });
+		}
+		for (let account of ["", "A".repeat(44), "a+b/c=", "has space", 1, null]) {
+			let ai = { ...named, providers: [{ ...grant, account }] };
+			expect(parseServerMessage(JSON.stringify({ type: "ai", session: "s", ai })))
+				.toMatchObject({ ok: false });
+		}
+		// A grant without the feature names no account and is read as before.
+		let { account: _, ...unnamed } = grant;
+		let plain: ServerMessage = { type: "ai", session: "s", ai: { ...named, providers: [unnamed] } };
+		expect(parseServerMessage(encodeMessage(plain))).toEqual({ ok: true, message: plain });
 	});
 
 	it("names the Chat message a turn answers, and a retry of it as `true` or nothing", () => {
