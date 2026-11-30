@@ -682,8 +682,9 @@
 }
 
 /*
- * A row opens its machine, as GitHub's and Vercel's lists do: the name is the link, the row takes
- * the hover surface and the pointer, and the link's focus ring goes round the whole row.
+ * A row opens its machine, as GitHub's and Vercel's lists do: the name is the link, wearing the
+ * theme's focus ring, and the row takes the hover surface and the pointer, and the hover surface
+ * too while the keyboard is on its name.
  */
 .machines-table-row {
 	cursor: pointer;
@@ -697,17 +698,11 @@
 
 .machines-table-row:has(.machines-name-link:focus-visible) {
 	background: var(--color-hover);
-	outline: var(--focus-ring-width) solid var(--focus-ring-color);
-	outline-offset: calc(-1 * var(--focus-ring-width));
 }
 
 .machines-name-link {
 	color: inherit;
 	text-decoration: none;
-
-	&:focus-visible {
-		outline: none;
-	}
 }
 
 /* The chevron that ends a row, on the name's line. */
