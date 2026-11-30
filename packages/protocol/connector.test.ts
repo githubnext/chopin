@@ -210,8 +210,9 @@ test("a connector that names no host size reports no resources, and bad limits n
 });
 
 test("saved limits on Chopin's answer are read defensively", () => {
-	expect(parseResourceLimits(undefined)).toBeUndefined();
-	expect(parseResourceLimits([4])).toBeUndefined();
+	// An answer without them, as from a server from before or with nothing saved, is the defaults.
+	expect(parseResourceLimits(undefined)).toEqual({});
+	expect(parseResourceLimits([4])).toEqual({});
 	expect(parseResourceLimits({})).toEqual({});
 	expect(parseResourceLimits({ cpus: 4, memoryMib: 8192 })).toEqual({ cpus: 4, memoryMib: 8192 });
 	expect(parseResourceLimits({ cpus: "4", memoryMib: -1 })).toEqual({});

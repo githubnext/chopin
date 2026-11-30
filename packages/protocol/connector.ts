@@ -135,7 +135,8 @@ export const CONNECTOR_RESOURCES_HEADER = "chopin-connector-resources";
  * What a machine's owner saved for its agents: a CPU limit in logical processors and a memory
  * limit in MiB, a whole number of GiB. A limit left out is its default, worked out from the host.
  * Chopin sends it as `resources` on its answer to a connection and to every `wait_for_work`, both
- * polls, `{}` while nothing is saved; a connector from before ignores it.
+ * polls, and leaves it out while nothing is saved, as a server from before does: an answer without
+ * it means the defaults. A connector from before ignores it.
  */
 export type ResourceLimits = { cpus?: number; memoryMib?: number };
 /** Both limits, with any left out replaced by its default. */
@@ -293,11 +294,11 @@ function whole(limit: unknown): limit is number {
 }
 
 /**
- * The saved limits on an answer from Chopin, read defensively: undefined where the answer carries
- * none (a server from before), and a limit that isn't a positive whole number left out.
+ * The saved limits on an answer from Chopin, read defensively: none (the defaults) where the answer
+ * carries none, and a limit that isn't a positive whole number left out.
  */
-export function parseResourceLimits(value: unknown): ResourceLimits | undefined {
-	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+export function parseResourceLimits(value: unknown): ResourceLimits {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return {};
 	let { cpus, memoryMib } = value as Record<string, unknown>;
 	return {
 		...(whole(cpus) ? { cpus } : {}),
