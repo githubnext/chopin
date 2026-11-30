@@ -6,6 +6,7 @@ import {
 } from "@chopin/editor";
 import { StaticPlanEditor } from "@chopin/editor/static";
 
+import { diagramSpecimenDocument } from "./diagram-specimens";
 import { AuditPlate, StateLabel } from "./frame";
 
 import type { TableDescription } from "@chopin/editor";
@@ -277,6 +278,12 @@ export function AuthoredContent() {
 				item="diagram"
 				source={diagram}
 				title="Diagrams"
+			/>
+			<EditorPlate
+				description="Every kind of Mermaid diagram the document draws, some with colours their author chose, in the page's theme."
+				item="diagram-kinds"
+				source={diagramSpecimenDocument}
+				title="Diagram kinds"
 			/>
 			<EditorPlate
 				description="Inline and block formulae rendered through KaTeX."

@@ -56,7 +56,7 @@ export function CardDiagram({ source }: { source: string }) {
 	useEffect(() => {
 		if (!near) return;
 		let cancelled = false;
-		renderMermaid(key, source, theme).then(
+		renderMermaid(key, source, theme, frame.current).then(
 			html => !cancelled && setDrawn({ source, html }),
 			() => !cancelled && setDrawn({ source, failed: true }),
 		);

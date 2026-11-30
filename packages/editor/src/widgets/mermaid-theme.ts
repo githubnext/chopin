@@ -4,7 +4,7 @@
  * Stock Mermaid keeps the parser and the layout — that is what every other
  * Markdown renderer shows for the same source, so a diagram reads the same
  * here and on GitHub. Only the drawing is restyled: light inset shapes with
- * medium-weight labels, hairline borders, boxed edge labels, quiet lines and
+ * medium-weight labels, hairline borders, boxed edge labels, lines at 3:1 and
  * petrol arrowheads.
  *
  * Mermaid inlines the SVG into the page, so its stylesheet can read the
@@ -14,10 +14,15 @@
  * neutral with each of its greys replaced by the step of Chopin's ramp that does
  * that job (`NIGHT`), which turns over with the page; Mermaid bakes those into
  * the drawing, which is why a diagram is drawn again when the theme changes.
+ * The colours a drawing brings itself, its author's or its kind's, are settled
+ * for the theme once it is laid out (`diagram-contrast.ts`).
  */
+
+import { settleContrast } from "./diagram-contrast";
 
 import type { MermaidConfig } from "mermaid";
 import type { Theme } from "../theme";
+import type { Palette } from "./diagram-contrast";
 
 /*
  * Mermaid nests this under the diagram's id, which ranks it alongside its own
@@ -42,7 +47,7 @@ const THEME_CSS = `
 	.node .members-group tspan, .node .methods-group tspan { font-weight: 400 !important; }
 
 	.flowchart-link, .relation, .transition, .messageLine0, .messageLine1 {
-		stroke: var(--color-gray-400);
+		stroke: var(--color-gray-500);
 		stroke-width: var(--edge-width);
 	}
 	.messageText, .edgeLabel, .labelText {
@@ -77,7 +82,7 @@ const THEME_CSS = `
 
 	/* Sequence: named, readable actors and a lifeline that is easy to follow. */
 	text.actor-box { font-weight: 600 !important; fill: var(--color-text-primary) !important; }
-	.actor-line { stroke: var(--color-gray-400); stroke-width: var(--edge-width); stroke-dasharray: 6 5; }
+	.actor-line { stroke: var(--color-gray-500); stroke-width: var(--edge-width); stroke-dasharray: 6 5; }
 
 	/* Gantt: quiet sections and petrol-washed tasks instead of dark bars. */
 	.section0, .section2 { fill: var(--color-inset); }
@@ -225,6 +230,22 @@ export function nightVariables(read: ReadColour): Record<string, string | boolea
 let canvas: CanvasRenderingContext2D | undefined;
 
 /**
+ * Any CSS colour as the page draws it, in sRGB hex with its alpha: a canvas converts whatever space
+ * it is written in. Nothing for `none` or a paint server.
+ */
+function parseColour(colour: string): { hex: string; alpha: number } | undefined {
+	if (!colour || colour === "none" || colour.startsWith("url(")) return undefined;
+	canvas ??= document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+	canvas.clearRect(0, 0, 1, 1);
+	canvas.fillStyle = "#000";
+	canvas.fillStyle = colour;
+	canvas.fillRect(0, 0, 1, 1);
+	let [red, green, blue, alpha] = canvas.getImageData(0, 0, 1, 1).data;
+	let hex = "#" + [red, green, blue].map(value => value!.toString(16).padStart(2, "0")).join("");
+	return { hex, alpha: alpha! / 255 };
+}
+
+/**
  * The page's tokens as sRGB hex, which Mermaid's colour arithmetic can read: a
  * canvas converts whatever space a token is written in, as the page draws it.
  */
@@ -235,14 +256,55 @@ function pageColours(): ReadColour {
 		let known = read.get(token);
 		if (known) return known;
 		style ??= getComputedStyle(document.documentElement);
-		canvas ??= document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
-		canvas.clearRect(0, 0, 1, 1);
-		canvas.fillStyle = style.getPropertyValue(token).trim();
-		canvas.fillRect(0, 0, 1, 1);
-		let [red, green, blue] = canvas.getImageData(0, 0, 1, 1).data;
-		let hex = "#" + [red, green, blue].map(value => value!.toString(16).padStart(2, "0")).join("");
+		let hex = parseColour(style.getPropertyValue(token).trim())?.hex ?? "#000000";
 		read.set(token, hex);
 		return hex;
+	};
+}
+
+/** Every token the stylesheet and the night colours give a drawing. */
+const DRAWING_TOKENS: readonly string[] = [
+	...new Set([
+		...Object.values(NIGHT),
+		...NIGHT_SCALE,
+		...NIGHT_PIE,
+		"--color-gray-450",
+		"--color-gray-500",
+		"--color-gray-600",
+		...[...(THEME_CSS + NIGHT_CSS).matchAll(/var\((--color-[a-z0-9-]+)\)/g)].map(match =>
+			match[1]!
+		),
+	]),
+];
+
+/** Words on a drawing take the primary ink, or the page's own colour on a dark or light fill. */
+const INKS = ["--color-text-primary", "--color-page"] as const;
+
+/**
+ * The colour a drawing placed in `element` is seen on: every background behind it, composited.
+ * A document's sheet is the page; a card or a dialog may be another surface.
+ */
+export function groundOf(element: Element | null | undefined): string | undefined {
+	if (!element) return undefined;
+	let chain: Element[] = [];
+	for (let at: Element | null = element; at; at = at.parentElement) chain.unshift(at);
+	let colour = [1, 1, 1];
+	for (let at of chain) {
+		let fill = parseColour(getComputedStyle(at).backgroundColor);
+		if (!fill || fill.alpha === 0) continue;
+		let top = [1, 3, 5].map(index => parseInt(fill.hex.slice(index, index + 2), 16) / 255);
+		colour = colour.map((under, index) => top[index]! * fill.alpha + under * (1 - fill.alpha));
+	}
+	return "#" + colour.map(value => Math.round(value * 255).toString(16).padStart(2, "0")).join("");
+}
+
+/** The page's colours for `settleContrast`, as the page draws them now, on `ground`. */
+function drawingPalette(read: ReadColour = pageColours(), ground?: string): Palette {
+	return {
+		page: { name: "--color-page", hex: ground ?? read("--color-page") },
+		inks: INKS.map(name => ({ name, hex: read(name) })),
+		own: new Set(DRAWING_TOKENS.map(read)),
+		parse: parseColour,
 	};
 }
 
@@ -290,9 +352,9 @@ const STATE_ARROW_GAP = 6;
 
 /**
  * What the stylesheet cannot reach. Needs measured geometry, so the SVG must
- * be in the document when this runs.
+ * be in the document when this runs, in the page's theme.
  */
-export function refineDiagram(svg: SVGSVGElement) {
+export function refineDiagram(svg: SVGSVGElement, theme: Theme, ground?: string) {
 	// Sequence lifelines end at the drawing's edge, flush with the last message.
 	if (svg.getAttribute("aria-roledescription") === "sequence") {
 		let [x, y, width, height] = (svg.getAttribute("viewBox") ?? "").trim().split(/[\s,]+/).map(
@@ -339,4 +401,7 @@ export function refineDiagram(svg: SVGSVGElement) {
 		rect.setAttribute("class", "label-container");
 		container.replaceChildren(rect);
 	}
+
+	// Last, once every shape is in place: the colours a drawing brings itself, in the page's theme.
+	settleContrast(svg, theme, drawingPalette(undefined, ground));
 }

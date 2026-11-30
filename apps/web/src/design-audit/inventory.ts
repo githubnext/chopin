@@ -283,6 +283,12 @@ export const AUDIT_INVENTORY: readonly AuditGroup[] = [
 				states: ["rendered", "source", "invalid"],
 			},
 			{
+				id: "diagram-kinds",
+				label: "Diagram kinds",
+				source: "packages/editor/src/widgets/mermaid-theme.ts",
+				states: ["every kind", "authored colours", "authored theme"],
+			},
+			{
 				id: "formula",
 				label: "Formulae",
 				source: "packages/editor/src/widgets/render-blocks.tsx",

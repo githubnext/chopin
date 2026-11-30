@@ -242,8 +242,14 @@ async function renderMath(source: string, inline: boolean): Promise<string> {
 	});
 }
 
-export async function renderMermaid(key: string, source: string, theme: Theme): Promise<string> {
-	let [mermaid, { mermaidConfig, refineDiagram }] = await Promise.all([
+/** Draws `source` in `theme`, its words settled for the surface `place` lays it on. */
+export async function renderMermaid(
+	key: string,
+	source: string,
+	theme: Theme,
+	place?: Element | null,
+): Promise<string> {
+	let [mermaid, { groundOf, mermaidConfig, refineDiagram }] = await Promise.all([
 		import("mermaid"),
 		import("./mermaid-theme"),
 	]);
@@ -265,7 +271,7 @@ export async function renderMermaid(key: string, source: string, theme: Theme): 
 	let root = stage.querySelector("svg");
 	try {
 		if (!root) return svg;
-		refineDiagram(root);
+		refineDiagram(root, theme, groundOf(place));
 	} finally {
 		stage.remove();
 	}
@@ -476,7 +482,7 @@ function Preview(
 				}
 				let out = block.kind === "math"
 					? await renderMath(block.source, block.inline)
-					: await renderMermaid(block.key, block.source, theme ?? "light");
+					: await renderMermaid(block.key, block.source, theme ?? "light", element);
 				if (cancelled) return;
 				setHtml(out);
 				setError(undefined);
