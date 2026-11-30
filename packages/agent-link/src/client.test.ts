@@ -4,7 +4,7 @@ import { connectAgent } from "./client";
 import { MAX_LINK_MESSAGE_BYTES, MAX_LINK_NOTE_LENGTH, parseClientMessage } from "./protocol";
 
 import type { ServerWebSocket } from "bun";
-import type { AgentHandlers, HostToolResult, TurnContext } from "./client";
+import type { AgentHandlers, HostToolResult, Resumption, TurnContext } from "./client";
 import type { ClientMessage, ClientMessageOf, ServerMessage, ServerMessageOf } from "./protocol";
 
 let stops: Array<() => unknown> = [];
@@ -125,7 +125,9 @@ describe("Agent connection client", () => {
 	it("asks for the features it knows and reports no runs", async () => {
 		let server = fakeServer({ features: ["decision-option-previews"] });
 		let client = await connect(server, { turn() {} });
-		expect(server.asked).toEqual(["decision-option-previews, resumable-sessions, restart-notice"]);
+		expect(server.asked).toEqual([
+			"decision-option-previews, resumable-sessions, restart-notice, turn-handover",
+		]);
 		expect(client.features).toEqual(["decision-option-previews"]);
 		expect("reportRuns" in client).toBe(false);
 	});
@@ -900,6 +902,436 @@ describe("Agent connection client", () => {
 			isError: true,
 		});
 		expect(client.send({ type: "detach" })).toBe(false);
+	});
+});
+
+const HANDING = ["resumable-sessions", "turn-handover"];
+const FRAMES = new Set(["tools", "part", "host-tool-call", "turn-end"]);
+type Frame = ClientMessageOf<"tools" | "part" | "host-tool-call" | "turn-end">;
+
+/** The next `count` turn frames the server received, in the order they came. */
+async function frames(server: ReturnType<typeof fakeServer>, count: number): Promise<Frame[]> {
+	let taken: Frame[] = [];
+	for (let deadline = Date.now() + 2_000; taken.length < count;) {
+		let index = server.received.findIndex(message => FRAMES.has(message.type));
+		if (index >= 0) taken.push(server.received.splice(index, 1)[0] as Frame);
+		else if (Date.now() > deadline) throw new Error(`${taken.length} of ${count} frames came`);
+		else await Bun.sleep(5);
+	}
+	return taken;
+}
+
+/** Waits for `check` to hold, for two seconds at most. */
+async function until(check: () => boolean) {
+	for (let deadline = Date.now() + 2_000; !check(); await Bun.sleep(5)) {
+		if (Date.now() > deadline) throw new Error("It never came to hold.");
+	}
+}
+
+/** Each frame as its type, its number, and the tool it calls or how the turn ended. */
+const summary = (sent: Frame[]) =>
+	sent.map(frame => [
+		frame.type,
+		frame.seq,
+		...(frame.type === "host-tool-call" ? [frame.toolName] : []),
+		...(frame.type === "turn-end" ? [frame.status] : []),
+	]);
+
+/** Resolves once the client has read every message the server sent before it. */
+async function read(server: ReturnType<typeof fakeServer>) {
+	let request = crypto.randomUUID();
+	server.send({ type: "input-result", request, status: "cancelled" });
+	for (let acknowledged = false; !acknowledged;) {
+		acknowledged = (await server.next("input-received")).request === request;
+	}
+}
+
+async function attachTo(
+	server: ReturnType<typeof fakeServer>,
+	handlers: AgentHandlers,
+	resume?: Resumption,
+) {
+	let attaching = connectAgent({
+		url: server.url,
+		token: "t",
+		document: "d",
+		handlers,
+		...(resume ? { resume } : {}),
+	});
+	let asked = await server.next("resume");
+	return { asked, attaching };
+}
+
+/** A client running turn `t` of session `s` on a link that accepted `turn-handover`. */
+async function running(handlers: AgentHandlers) {
+	let server = fakeServer({ features: HANDING });
+	let { attaching } = await attachTo(server, handlers);
+	server.send({ type: "resumed", sessions: [] });
+	let client = await attaching;
+	stops.push(() => client.detach());
+	server.send({ type: "start", session: "s", mode: "planner" });
+	await server.next("started");
+	server.send(turn("t"));
+	return { server, client };
+}
+
+/**
+ * A turn that says one thing and asks for a read, then, as the test lets it, says another and
+ * asks for a write, and finishes once both are answered.
+ */
+function script() {
+	let gates = [Promise.withResolvers<void>(), Promise.withResolvers<void>()] as const;
+	let results: HostToolResult[] = [];
+	let context = Promise.withResolvers<TurnContext>();
+	let handlers: AgentHandlers = {
+		async turn(turn) {
+			context.resolve(turn);
+			turn.emit({ type: "text-delta", id: "x", delta: "a" });
+			let read = turn.callHostTool("read_plan", {});
+			await gates[0].promise;
+			turn.emit({ type: "text-delta", id: "x", delta: "b" });
+			await gates[1].promise;
+			let write = turn.callHostTool("edit_plan", {});
+			results.push(await read, await write);
+		},
+	};
+	return { gates, results, context: context.promise, handlers };
+}
+
+const handover = (after: number, withinMs = 5_000) => ({
+	type: "turn-handover" as const,
+	session: "s",
+	turn: "t",
+	after,
+	withinMs,
+});
+const kept = [{ session: "s", requests: [] }];
+
+function answer(server: ReturnType<typeof fakeServer>, calls: Frame[]) {
+	for (let call of calls) {
+		if (call.type !== "host-tool-call") continue;
+		let { session, turn, toolCallId, toolName } = call;
+		server.send({ type: "host-tool-result", session, turn, toolCallId, output: toolName });
+	}
+}
+
+describe("Agent connection client handing a turn over", () => {
+	it("numbers every frame of a turn from 1 on a link that accepted the feature, and none on one that did not", async () => {
+		let handlers: AgentHandlers = {
+			async turn(context) {
+				context.offerTools(["bash"]);
+				let huge = "x".repeat(MAX_LINK_MESSAGE_BYTES);
+				expect(() => context.emit({ type: "text-delta", id: "x", delta: huge })).toThrow();
+				context.emit({ type: "text-delta", id: "x", delta: "a" });
+				await context.callHostTool("read_plan", {});
+			},
+		};
+		let { server } = await running(handlers);
+		let sent = await frames(server, 3);
+		answer(server, sent);
+		sent.push(...await frames(server, 1));
+		expect(summary(sent)).toEqual([
+			["tools", 1],
+			["part", 2],
+			["host-tool-call", 3, "read_plan"],
+			["turn-end", 4, "finished"],
+		]);
+
+		let older = fakeServer({ features: ["resumable-sessions"] });
+		let { attaching } = await attachTo(older, handlers);
+		older.send({ type: "resumed", sessions: [] });
+		stops.push(async () => (await attaching).detach());
+		await attaching;
+		older.send(turn("t"));
+		let plain = await frames(older, 3);
+		answer(older, plain);
+		plain.push(...await frames(older, 1));
+		expect(summary(plain)).toEqual([
+			["tools", undefined],
+			["part", undefined],
+			["host-tool-call", undefined, "read_plan"],
+			["turn-end", undefined, "finished"],
+		]);
+		expect(plain.some(frame => "seq" in frame)).toBe(false);
+	});
+
+	it("keeps a handed-over turn running across the close, its calls open and its frames held, and sends every frame after the cursor of the server that takes it back", async () => {
+		let { gates, results, context, handlers } = script();
+		let { server, client } = await running(handlers);
+		expect(summary(await frames(server, 2))).toEqual([
+			["part", 1],
+			["host-tool-call", 2, "read_plan"],
+		]);
+		// The old process applied the first frame only: the read it never took is the next one's.
+		server.send(handover(1, 400));
+		await read(server);
+		gates[0].resolve();
+		await Bun.sleep(20);
+		server.close();
+		let resumption = await client.resumption;
+		gates[1].resolve();
+		await Bun.sleep(20);
+		expect((await context).signal.aborted).toBe(false);
+		expect(results).toEqual([]);
+		expect(server.received.filter(message => FRAMES.has(message.type))).toEqual([]);
+
+		let { asked, attaching } = await attachTo(server, handlers, resumption);
+		expect(asked).toEqual({ type: "resume", sessions: kept, turns: [{ session: "s", turn: "t" }] });
+		server.send({
+			type: "resumed",
+			sessions: kept,
+			turns: [{ session: "s", turn: "t", after: 1 }],
+		});
+		stops.push(async () => (await attaching).detach());
+		await attaching;
+		let resent = await frames(server, 3);
+		expect(summary(resent)).toEqual([
+			["host-tool-call", 2, "read_plan"],
+			["part", 3],
+			["host-tool-call", 4, "edit_plan"],
+		]);
+		// Taken back, it no longer runs against the handover's time.
+		await Bun.sleep(450);
+		expect((await context).signal.aborted).toBe(false);
+		answer(server, resent);
+		expect(summary(await frames(server, 1))).toEqual([["turn-end", 5, "finished"]]);
+		expect(results).toEqual([
+			{ output: "read_plan", isError: false },
+			{ output: "edit_plan", isError: false },
+		]);
+	});
+
+	it("takes a turn back once: a later close without a new handover ends it, and a new handover sends only what follows its cursor", async () => {
+		let { gates, results, context, handlers } = script();
+		let { server, client } = await running(handlers);
+		await frames(server, 2);
+		server.send(handover(0, 150));
+		await read(server);
+		server.close();
+		let { attaching } = await attachTo(server, handlers, (await client.resumption)!);
+		server.send({
+			type: "resumed",
+			sessions: kept,
+			turns: [{ session: "s", turn: "t", after: 0 }],
+		});
+		let second = await attaching;
+		stops.push(() => second.detach());
+		gates[0].resolve();
+		expect(summary(await frames(server, 3))).toEqual([
+			["part", 1],
+			["host-tool-call", 2, "read_plan"],
+			["part", 3],
+		]);
+		// This process applied through the read, and hands the turn over in its turn.
+		server.send(handover(2));
+		await read(server);
+		server.close();
+		let held = (await second.resumption)!;
+		// Only this handover's time runs now, not the first one's.
+		await Bun.sleep(200);
+		expect((await context).signal.aborted).toBe(false);
+		let { asked, attaching: third } = await attachTo(server, handlers, held);
+		expect(asked.turns).toEqual([{ session: "s", turn: "t" }]);
+		server.send({
+			type: "resumed",
+			sessions: kept,
+			turns: [{ session: "s", turn: "t", after: 2 }],
+		});
+		let last = await third;
+		expect(summary(await frames(server, 1))).toEqual([["part", 3]]);
+		server.close();
+		expect((await last.resumption)?.turns.size).toBe(0);
+		expect((await context).signal.aborted).toBe(true);
+		gates[1].resolve();
+		await Bun.sleep(20);
+		expect(results).toEqual([
+			{ output: { error: "The agent connection closed." }, isError: true },
+			{ output: { error: "The turn has ended." }, isError: true },
+		]);
+	});
+
+	it("keeps an ended turn's frames, its end included, for a server that hands it over before reading them", async () => {
+		let { server, client } = await running({
+			turn(context) {
+				context.emit({ type: "text-delta", id: "x", delta: "done" });
+			},
+		});
+		expect(summary(await frames(server, 2))).toEqual([["part", 1], ["turn-end", 2, "finished"]]);
+		server.send(handover(1));
+		await read(server);
+		server.close();
+		let { asked, attaching } = await attachTo(
+			server,
+			{ turn() {} },
+			(await client.resumption)!,
+		);
+		expect(asked.turns).toEqual([{ session: "s", turn: "t" }]);
+		server.send({
+			type: "resumed",
+			sessions: kept,
+			turns: [{ session: "s", turn: "t", after: 1 }],
+		});
+		stops.push(async () => (await attaching).detach());
+		await attaching;
+		expect(summary(await frames(server, 1))).toEqual([["turn-end", 2, "finished"]]);
+	});
+
+	it("forgets an ended turn once its session's next turn starts, so the server cannot hand it over", async () => {
+		let { server, client } = await running({ turn() {} });
+		await frames(server, 1);
+		server.send({ ...turn("next"), session: "s" });
+		await frames(server, 1);
+		server.send(handover(0));
+		await read(server);
+		server.close();
+		expect((await client.resumption)?.turns.size).toBe(0);
+	});
+
+	it("gives a handed-over turn up when no link takes it back within withinMs of the close", async () => {
+		let { gates, results, context, handlers } = script();
+		let { server, client } = await running(handlers);
+		await frames(server, 2);
+		server.send(handover(2, 200));
+		await read(server);
+		gates[0].resolve();
+		gates[1].resolve();
+		let turn = await context;
+		await Bun.sleep(250);
+		// The time runs from the close, not from the handover.
+		expect(turn.signal.aborted).toBe(false);
+		server.close();
+		let resumption = (await client.resumption)!;
+		await Bun.sleep(20);
+		expect(turn.signal.aborted).toBe(false);
+		await until(() => results.length > 0);
+		expect(turn.signal.aborted).toBe(true);
+		expect(results).toEqual([
+			{ output: { error: "The turn was aborted." }, isError: true },
+			{ output: { error: "The turn was aborted." }, isError: true },
+		]);
+		let { asked, attaching } = await attachTo(server, handlers, resumption);
+		expect(asked).toEqual({ type: "resume", sessions: kept });
+		server.send({ type: "resumed", sessions: kept });
+		stops.push(async () => (await attaching).detach());
+		await attaching;
+		await Bun.sleep(20);
+		expect(server.received.filter(message => FRAMES.has(message.type))).toEqual([]);
+	});
+
+	it("answers a server that takes back a turn it gave up after naming it with one aborted end at the cursor", async () => {
+		let { gates, context, handlers } = script();
+		let { server, client } = await running(handlers);
+		await frames(server, 2);
+		server.send(handover(1, 50));
+		await read(server);
+		gates[0].resolve();
+		server.close();
+		let { asked, attaching } = await attachTo(server, handlers, (await client.resumption)!);
+		expect(asked.turns).toEqual([{ session: "s", turn: "t" }]);
+		let turn = await context;
+		await until(() => turn.signal.aborted);
+		server.send({
+			type: "resumed",
+			sessions: kept,
+			turns: [{ session: "s", turn: "t", after: 1 }],
+		});
+		stops.push(async () => (await attaching).detach());
+		await attaching;
+		expect(await frames(server, 1)).toEqual([
+			{ type: "turn-end", session: "s", turn: "t", status: "aborted", seq: 2 },
+		]);
+		await Bun.sleep(20);
+		expect(server.received.filter(message => FRAMES.has(message.type))).toEqual([]);
+	});
+
+	it("ends a turn it named that the server does not take back, and sends nothing of it", async () => {
+		let { gates, results, context, handlers } = script();
+		let { server, client } = await running(handlers);
+		await frames(server, 2);
+		server.send(handover(1));
+		await read(server);
+		server.close();
+		let { attaching } = await attachTo(server, handlers, (await client.resumption)!);
+		server.send({ type: "resumed", sessions: kept });
+		stops.push(async () => (await attaching).detach());
+		await attaching;
+		expect((await context).signal.aborted).toBe(true);
+		gates[0].resolve();
+		gates[1].resolve();
+		await Bun.sleep(20);
+		expect(results).toEqual([
+			{ output: { error: "The turn was aborted." }, isError: true },
+			{ output: { error: "The turn has ended." }, isError: true },
+		]);
+		expect(server.received.filter(message => FRAMES.has(message.type))).toEqual([]);
+	});
+
+	it("gives a handed-over turn up for a server that can no longer take it back, or that refuses the resume for good", async () => {
+		for (let next of [["resumable-sessions"], [], "refused"] as const) {
+			let { context, handlers } = script();
+			let { server, client } = await running(handlers);
+			await frames(server, 2);
+			server.send(handover(1));
+			await read(server);
+			server.close();
+			let resumption = (await client.resumption)!;
+			if (next === "refused") {
+				let { attaching } = await attachTo(server, handlers, resumption);
+				server.send({ type: "refused", code: "access-revoked", message: "x" });
+				await expect(attaching).rejects.toMatchObject({ code: "access-revoked" });
+			} else if (next.length > 0) {
+				let older = fakeServer({ features: [...next] });
+				let { asked, attaching } = await attachTo(older, handlers, resumption);
+				expect(asked).toEqual({ type: "resume", sessions: kept });
+				older.send({ type: "resumed", sessions: kept });
+				stops.push(async () => (await attaching).detach());
+				await attaching;
+			} else {
+				let plain = fakeServer({ features: [] });
+				let attached = await connectAgent({
+					url: plain.url,
+					token: "t",
+					document: "d",
+					handlers,
+					resume: resumption,
+				});
+				stops.push(() => attached.detach());
+			}
+			expect((await context).signal.aborted, JSON.stringify(next)).toBe(true);
+		}
+	});
+
+	it("ends a handed-over turn the server then aborts or destroys, or the client detaches from, and keeps nothing of it", async () => {
+		for (let ending of ["abort", "destroy", "detach"] as const) {
+			let { context, handlers } = script();
+			let { server, client } = await running(handlers);
+			await frames(server, 2);
+			server.send(handover(1));
+			if (ending === "abort") server.send({ type: "abort", session: "s", turn: "t" });
+			if (ending === "destroy") server.send({ type: "destroy", session: "s" });
+			await read(server);
+			if (ending === "detach") void client.detach();
+			else expect((await context).signal.aborted, ending).toBe(true);
+			server.close();
+			expect((await client.resumption)?.turns.size ?? 0, ending).toBe(0);
+			expect((await context).signal.aborted, ending).toBe(true);
+		}
+	});
+
+	it("ends a turn the server never handed over when its link closes, as before", async () => {
+		let { gates, results, context, handlers } = script();
+		let { server, client } = await running(handlers);
+		await frames(server, 2);
+		server.close();
+		expect((await client.resumption)?.turns.size).toBe(0);
+		expect((await context).signal.aborted).toBe(true);
+		gates[0].resolve();
+		gates[1].resolve();
+		await Bun.sleep(20);
+		expect(results).toEqual([
+			{ output: { error: "The agent connection closed." }, isError: true },
+			{ output: { error: "The turn has ended." }, isError: true },
+		]);
 	});
 });
 

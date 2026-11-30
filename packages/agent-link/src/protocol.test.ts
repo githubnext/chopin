@@ -292,6 +292,7 @@ describe("Agent connection messages", () => {
 			aiCatalog: AGENT_FEATURES.aiCatalog,
 			catalogLaunches: AGENT_FEATURES.catalogLaunches,
 			accountIds: AGENT_FEATURES.accountIds,
+			turnHandover: AGENT_FEATURES.turnHandover,
 			aiLaunchHeader: AI_LAUNCH_HEADER,
 			restartResumeRetryMs: RESTART_RESUME_RETRY_MS,
 		});
