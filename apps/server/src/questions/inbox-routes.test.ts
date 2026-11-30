@@ -495,6 +495,7 @@ describe("decisions inbox routes", () => {
 			answers: { "c-old-q": { optionIds: ["c-old-o"] } },
 			resolver: "octocat",
 			// The work the answer starts runs with this sign-in, as after a Save in the document.
+			userId: "U_octocat",
 			sessionId: expect.any(String),
 			repository: { id: "R_push", owner: "octo-org", name: "push", defaultBranch: "main" },
 		}]);

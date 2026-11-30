@@ -4094,7 +4094,8 @@ registerDecisionInboxRoutes(router, hostedAuth, {
 			remember: (opened, trigger, context) =>
 				conversationRuntime.contexts.remember(opened, trigger, context),
 			wake: opened => conversationRuntime.wake(opened),
-			handOff: answerDecision,
+			handOff: (channelId, id, generation, saver) =>
+				handOffAnswer(channelId, id, generation, saver),
 			canRun: opened =>
 				!!config.agent && (!plannerAttachments || plannerAttachments.attached(opened.id)),
 			keep: opened => {

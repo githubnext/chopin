@@ -128,6 +128,7 @@ test("an inbox answer to a Chat-raised card writes it up with the answering pers
 		revision: 0,
 		answers: { [question.id]: { optionIds: [option] } },
 		resolver: "ana",
+		userId: "U_test",
 		sessionId: work.auth.sessionId,
 		repository: work.auth.context.repository,
 	});
@@ -165,6 +166,7 @@ test("an inbox answer runs a Planner card's passage update with nobody in the do
 		revision: 0,
 		answers: { [question.id]: { text: "Keep offline operation." } },
 		resolver: "ana",
+		userId: "U_test",
 		sessionId: work.auth.sessionId,
 		repository: work.auth.context.repository,
 	});

@@ -1,6 +1,7 @@
 import { answerDecision } from "./service-submit";
 
 import type * as Chat from "../chat/service";
+import type { Saver } from "./answer-turns";
 import type { Plan } from "../plan/service";
 import type { ChannelStore } from "../storage/port";
 import type { InboxAnswerInput, InboxAnswerOutcome } from "./inbox-routes";
@@ -60,8 +61,11 @@ export type InboxAnswerDeps = {
 	remember: (plan: Plan, trigger: string, context: Chat.Room) => void;
 	/** Wakes the document's background work after the answer is committed. */
 	wake: (plan: Plan) => void;
-	/** Hands a saved answer to the Planner that left the card open, as a Save in the document does. */
-	handOff: (channelId: string, decisionId: string, generation: number) => void;
+	/**
+	 * Hands a saved answer to the Planner that left the card open, as a browser's Save in the
+	 * document does: naming its saver, whose request the turn carrying it is (see `answerTurns`).
+	 */
+	handOff: (channelId: string, decisionId: string, generation: number, saver: Saver) => void;
 	/**
 	 * Whether the document's background work can run now: the hosted agent is on and, where the
 	 * Planner runs in an attached client, one is attached. Nothing is held for work that can't.
@@ -173,7 +177,13 @@ export async function answerFromInbox(
 					deps.remember(opened, intent.trigger, saver);
 					deps.wake(opened);
 				},
-				onPlannerAnswer: (decisionId, generation) => deps.handOff(id, decisionId, generation),
+				// The person's own Save in a browser, as `Questions.submit` names a socket's saver.
+				onPlannerAnswer: (decisionId, generation) =>
+					deps.handOff(id, decisionId, generation, {
+						userId: input.userId,
+						handle: input.resolver,
+						claimantSessionId: input.sessionId,
+					}),
 			},
 		);
 		if (!settled.ok) {

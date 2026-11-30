@@ -47,7 +47,8 @@ export type InboxAnswerInput = {
 	revision: number;
 	answers: { [questionId: string]: DecisionInboxAnswerValue };
 	resolver: string;
-	/** The answering person's browser session, whose sign-in the work the answer starts uses. */
+	/** The answering person, and the browser session whose sign-in the work the answer starts uses. */
+	userId: string;
 	sessionId: string;
 	repository: HostedRepository;
 };
@@ -452,6 +453,7 @@ export function registerDecisionInboxRoutes(
 				revision,
 				answers: given,
 				resolver: session.user.login,
+				userId: session.user.id,
 				sessionId: session.session.id,
 				repository: {
 					id: repository.id,
