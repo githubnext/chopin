@@ -12,11 +12,13 @@
 
 import { HarnessCapabilityUnsupportedError } from "@ai-sdk/harness";
 import { CopilotClient, RuntimeConnection } from "@github/copilot-sdk";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { locate } from "../../agent/cli";
+import { copilotCatalog } from "../catalog";
 import { Runtime } from "./runtime";
 import { DEFAULT_COPILOT_MODEL } from "./model";
 import { PLANNER_NAME } from "@chopin/protocol/address";
@@ -28,11 +30,16 @@ import type {
 	HarnessV1Session,
 	HarnessV1StartOptions,
 } from "@ai-sdk/harness";
+import type { Chat as Wire } from "@chopin/protocol";
 import type { CopilotSession, SessionConfig, Tool } from "@github/copilot-sdk";
+import type { CopilotModel } from "../catalog";
+import type { PlannerTurn } from "../turn-level";
 import type { RuntimeSource } from "./runtime";
 
 const RESULT_TOOL_NAME = "chopin_submit_result";
 const OPERATION_TIMEOUT_MS = 10_000;
+/** How long an account's model list is held: every join, turn and choice reads the catalog. */
+const MODELS_HELD_MS = 60_000;
 
 export type CopilotSdkSettings = {
 	/** Per-session credential resolver, keyed by the harness session id. */
@@ -209,7 +216,7 @@ export function promptParts(
 }
 
 type TurnState = {
-	turn: HarnessV1PromptTurnOptions;
+	turn: PlannerTurn;
 	output: { received: boolean };
 	pending: Map<string, (result: { output: unknown; isError?: boolean }) => void>;
 };
@@ -217,8 +224,44 @@ type TurnState = {
 /** Host-process `HarnessV1` implementation over `@github/copilot-sdk`. */
 export function createCopilotSdk(
 	settings: CopilotSdkSettings,
-): HarnessV1 & { shutdown(): Promise<void> } {
+): HarnessV1 & {
+	shutdown(): Promise<void>;
+	/**
+	 * What a document's Planner can be set to run while `token`'s account owns it, whose token its
+	 * turns run on: the models Copilot lists for that account (see `copilotCatalog`), or none where
+	 * the list can't be read.
+	 */
+	catalog(token: string, operatorModel: string | undefined): Promise<Wire.ModelCatalog | undefined>;
+} {
 	let runtime = new Runtime(settings.connect ?? defaultConnect);
+	/** Each account's model list, by a digest of its token, and when it was asked for. */
+	let lists = new Map<string, { at: number; read: Promise<CopilotModel[] | undefined> }>();
+
+	/**
+	 * The models Copilot lists for `token`'s account, read once for every caller that asks while it
+	 * is read and held for `MODELS_HELD_MS`. A list that can't be read is none, said in one line
+	 * without the token, and is asked for again next time.
+	 */
+	function listed(token: string): Promise<CopilotModel[] | undefined> {
+		let key = createHash("sha256").update(token).digest("hex");
+		let now = Date.now();
+		let held = lists.get(key);
+		if (held && now - held.at < MODELS_HELD_MS) return held.read;
+		for (let [other, entry] of lists) if (now - entry.at >= MODELS_HELD_MS) lists.delete(other);
+		let read = runtime.models(token).catch((error: unknown): undefined => {
+			let reason = error instanceof Error ? error.message : String(error);
+			console.error(
+				`[agent] could not list Copilot models: ${reason.replaceAll(token, "[token]")}`,
+			);
+			return undefined;
+		});
+		let entry = { at: now, read };
+		lists.set(key, entry);
+		void read.then(models => {
+			if (!models && lists.get(key) === entry) lists.delete(key);
+		});
+		return read;
+	}
 
 	async function open(
 		state: TurnState,
@@ -319,9 +362,19 @@ export function createCopilotSdk(
 
 		let session: CopilotSession;
 		let model = config.model;
+		// A level goes to the session only where Copilot lists it for the model the session runs; the
+		// model runs its own otherwise.
+		let effort = async (id: string | undefined): Promise<Partial<SessionConfig>> => {
+			let level = turn.thinkingLevel;
+			if (level === undefined || id === undefined) return {};
+			let offered = (await listed(token))?.find(entry => entry.id === id);
+			return offered?.supportedReasoningEfforts?.includes(level)
+				? { reasoningEffort: level as SessionConfig["reasoningEffort"] }
+				: {};
+		};
 		for (;;) {
 			try {
-				session = await runtime.open({ ...config, model });
+				session = await runtime.open({ ...config, model, ...await effort(model) });
 				break;
 			} catch (error) {
 				if (
@@ -371,7 +424,7 @@ export function createCopilotSdk(
 				sessionId: startOptions.sessionId,
 				isResume: false,
 
-				async doPromptTurn(turn: HarnessV1PromptTurnOptions): Promise<HarnessV1PromptControl> {
+				async doPromptTurn(turn: PlannerTurn): Promise<HarnessV1PromptControl> {
 					if (limits && limitedFailed) {
 						throw new Error("credit-limited Copilot session cannot continue after a failed turn");
 					}
@@ -392,6 +445,7 @@ export function createCopilotSdk(
 							? JSON.stringify({
 								token,
 								model: turn.model ?? settings.model,
+								thinkingLevel: turn.thinkingLevel,
 								instructions: turn.instructions,
 								skills: turn.skills,
 								tools: turn.tools,
@@ -565,7 +619,13 @@ export function createCopilotSdk(
 			};
 		},
 
+		async catalog(token, operatorModel) {
+			let models = await listed(token);
+			return models && copilotCatalog(models, operatorModel);
+		},
+
 		async shutdown() {
+			lists.clear();
 			await runtime.shutdown();
 		},
 	};

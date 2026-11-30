@@ -142,19 +142,84 @@ export function harnessFor(config: {
 }
 
 /**
+ * Whose Copilot account a Copilot SDK Planner's models are listed for: `token` gives the current
+ * token of the document's Planner owner, whose token its turns run on, or none while nobody owns
+ * it. `changed` tells the room again when what it would be told of the models has changed.
+ */
+export type CatalogOwner = {
+	token: () => Promise<string | undefined>;
+	changed: () => void;
+};
+
+/**
  * The models a document's Planner can be set to run, or none where its harness cannot honor a
  * choice: Atomic's runtime offers its models, a remote Planner offers what its attached client
- * reported (an older client reported nothing), and every other harness offers nothing.
+ * reported (an older client reported nothing), a Copilot SDK Planner offers what Copilot lists for
+ * the document's Planner owner (`owner`; none before anyone owns it), and every other harness
+ * offers nothing.
  */
 export async function plannerCatalog(
 	harness: string,
 	channelId: string,
 	operatorModel: string | undefined,
+	owner?: CatalogOwner,
 ): Promise<Wire.ModelCatalog | undefined> {
 	if (harness === "remote") return remoteCatalog(attachedLink(channelId)?.catalog, operatorModel);
 	let atomic = selected as { catalog?: (model: string | undefined) => Promise<Wire.ModelCatalog> };
 	if (harness === "atomic" && atomic?.catalog) return atomic.catalog(operatorModel);
+	let copilot = selected as { catalog?: CopilotCatalog };
+	if (harness === "copilot-sdk" && copilot?.catalog && owner) {
+		return ownersCatalog(copilot.catalog, channelId, operatorModel, owner);
+	}
 	return undefined;
+}
+
+type CopilotCatalog = (
+	token: string,
+	operatorModel: string | undefined,
+) => Promise<Wire.ModelCatalog | undefined>;
+
+const OWNER_CATALOG_HELD_MS = 60_000;
+/**
+ * Each document's Copilot SDK catalog as last read for its Planner owner: when, the read, and once
+ * it has settled what it listed (`""` for none).
+ */
+let ownerCatalogs = new Map<
+	string,
+	{ at: number; read: Promise<Wire.ModelCatalog | undefined>; listed?: string }
+>();
+
+/**
+ * A Copilot SDK Planner's catalog: what Copilot lists for the document's Planner owner. Finding the
+ * owner asks GitHub, so a list is held a minute for the document and read once for callers that ask
+ * together. None (nobody owns it, or the list can't be read) is not held, so the models are there
+ * from the turn that claims the Planner, and when a read lists other models than the last one did,
+ * the room is told again.
+ */
+function ownersCatalog(
+	list: CopilotCatalog,
+	channelId: string,
+	operatorModel: string | undefined,
+	owner: CatalogOwner,
+): Promise<Wire.ModelCatalog | undefined> {
+	let now = Date.now();
+	let last = ownerCatalogs.get(channelId);
+	if (last && (last.listed === undefined || last.listed && now - last.at < OWNER_CATALOG_HELD_MS)) {
+		return last.read;
+	}
+	let read = owner.token().then(token => token ? list(token, operatorModel) : undefined);
+	let entry: { at: number; read: typeof read; listed?: string } = { at: now, read };
+	ownerCatalogs.set(channelId, entry);
+	void read.then(
+		catalog => {
+			entry.listed = catalog ? JSON.stringify(catalog) : "";
+			if (last && last.listed !== entry.listed) owner.changed();
+		},
+		() => {
+			entry.listed = "";
+		},
+	);
+	return read;
 }
 
 /**
@@ -287,6 +352,7 @@ export function registerCredential(
 export async function shutdownHarnesses(): Promise<void> {
 	credentials.clear();
 	atomicCommands.clear();
+	ownerCatalogs.clear();
 	await selected?.shutdown();
 	selected = undefined;
 	forgetWorkspaces();

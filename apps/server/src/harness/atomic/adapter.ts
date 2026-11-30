@@ -27,7 +27,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fullPlanner } from "./full";
-import { atomicThinkingLevels } from "../catalog";
+import { atomicThinkingLevels, contextLabel } from "../catalog";
 import { THREAD_NOTE_TOOL_NAME } from "../tool-names";
 
 import type {
@@ -367,11 +367,6 @@ function providerAllowed(
 ): boolean {
 	return settings.auth !== "ai-gateway" || provider === GATEWAY_PROVIDER
 		|| Object.hasOwn(settings.providers ?? {}, provider);
-}
-
-function contextLabel(tokens: number): string {
-	if (tokens >= 1_000_000) return `${+(tokens / 1_000_000).toFixed(1)}M token context`;
-	return `${Math.round(tokens / 1_000)}K token context`;
 }
 
 /** Looks up `provider/model` without letting Atomic substitute a default. */

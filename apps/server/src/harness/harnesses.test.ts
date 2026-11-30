@@ -1,4 +1,4 @@
-import { afterEach, expect, it } from "bun:test";
+import { afterEach, expect, it, setSystemTime } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -17,6 +17,7 @@ import {
 } from "./harnesses";
 import { attachLink } from "./remote/registry";
 
+import type { RuntimeClient } from "./copilot-sdk/runtime";
 import type { AgentLink } from "./remote/link";
 
 afterEach(shutdownHarnesses);
@@ -127,13 +128,75 @@ it("registers credentials per session without reuse or rewriting", () => {
 });
 
 it("offers no choice of model where the harness cannot honor one", async () => {
-	// copilot-sdk takes a model per turn but reports no catalog and has no thinking level; no
-	// harness chosen yet and an unknown one offer nothing either.
+	// A Copilot SDK Planner with no owner to list models for, no harness chosen yet, and an unknown
+	// one offer nothing.
 	harnessFor({ harness: "copilot-sdk" });
 	expect(await plannerCatalog("copilot-sdk", "channel", "gpt-5")).toBeUndefined();
 	expect(await plannerCatalog("not-installed", "channel", undefined)).toBeUndefined();
 	await shutdownHarnesses();
 	expect(await plannerCatalog("atomic", "channel", "stub/model")).toBeUndefined();
+});
+
+it("offers a Copilot SDK Planner the models of the document's Planner owner, from when it has one", async () => {
+	let real = harnesses["copilot-sdk"];
+	let asked: string[] = [];
+	let listed = [{ id: "gpt-5", name: "GPT-5" }];
+	let client: RuntimeClient = {
+		async start() {},
+		async stop() {
+			return [];
+		},
+		async forceStop() {},
+		async createSession() {
+			throw new Error("no session is opened to list models");
+		},
+		async deleteSession() {},
+		rpc: {
+			models: {
+				async list({ gitHubToken }) {
+					asked.push(gitHubToken!);
+					return { models: listed };
+				},
+			},
+		},
+	};
+	harnesses["copilot-sdk"] = settings =>
+		real({ ...settings, connect: () => ({ client, cleanup() {} }) });
+	let token: string | undefined;
+	let changes = 0;
+	let owner = { token: async () => token, changed: () => changes++ };
+	try {
+		harnessFor({ harness: "copilot-sdk" });
+		// Nobody owns the document's Planner yet: nothing to list, and nothing is asked.
+		expect(await plannerCatalog("copilot-sdk", "doc", "gpt-5", owner)).toBeUndefined();
+		expect(asked).toEqual([]);
+		// Its first turn claims it: the owner's models, and the room is told of them.
+		token = "ghu_owner";
+		let catalog = {
+			models: [{ id: "gpt-5", name: "GPT-5", inputTypes: ["text"] }],
+			default: { model: "gpt-5" },
+		};
+		expect(await plannerCatalog("copilot-sdk", "doc", "gpt-5", owner)).toEqual(catalog);
+		expect(asked).toEqual(["ghu_owner"]);
+		expect(changes).toBe(1);
+		// Held a minute for the document: the owner is not looked up again, and the room not told.
+		token = "ghu_next";
+		expect(await plannerCatalog("copilot-sdk", "doc", "gpt-5", owner)).toEqual(catalog);
+		expect(asked).toEqual(["ghu_owner"]);
+		expect(changes).toBe(1);
+		// Read again after it: the same list says nothing new; a changed one tells the room.
+		setSystemTime(new Date(Date.now() + 61_000));
+		expect(await plannerCatalog("copilot-sdk", "doc", "gpt-5", owner)).toEqual(catalog);
+		expect(asked).toEqual(["ghu_owner", "ghu_next"]);
+		expect(changes).toBe(1);
+		listed = [...listed, { id: "gpt-5-mini", name: "GPT-5 mini" }];
+		setSystemTime(new Date(Date.now() + 122_000));
+		expect((await plannerCatalog("copilot-sdk", "doc", "gpt-5", owner))?.models).toHaveLength(2);
+		expect(changes).toBe(2);
+	} finally {
+		setSystemTime();
+		harnesses["copilot-sdk"] = real;
+	}
 });
 
 it("offers a remote Planner only what the client attached to the document reported", async () => {

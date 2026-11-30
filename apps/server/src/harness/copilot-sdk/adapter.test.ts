@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, setSystemTime } from "bun:test";
 
 import { createResearchAgent, createSummaryAgent } from "../agents";
 import { webSearchTool } from "../web-search";
@@ -8,6 +8,7 @@ import { harnessContract } from "../contract";
 import { createCopilotSdk, MissingCredentialsError, ToolMetadataMismatchError } from "./adapter";
 
 import type { CurrentToolMetadata, SessionConfig, Tool } from "@github/copilot-sdk";
+import type { PlannerTurn } from "../turn-level";
 import type { RuntimeClient, RuntimeSource } from "./runtime";
 
 type Listener = (event: unknown) => void;
@@ -1018,5 +1019,162 @@ describe("copilot-sdk adapter", () => {
 		});
 		controller.abort();
 		await expect(control.done).resolves.toBeUndefined();
+	});
+});
+
+describe("the models a Copilot SDK Planner offers", () => {
+	let models = [
+		{
+			id: "claude-sonnet-4.5",
+			name: "Claude Sonnet 4.5",
+			capabilities: { supports: { vision: true }, limits: { max_context_window_tokens: 200_000 } },
+			policy: { state: "enabled", terms: "" },
+			supportedReasoningEfforts: ["low", "high"],
+		},
+		{ id: "gpt-6.1-sol", name: "GPT Default", supportedReasoningEfforts: ["medium"] },
+	];
+
+	/** A runtime whose per-account list answers with `list`, and the tokens it was asked for. */
+	function listing(list: (token: string) => Promise<{ models: typeof models }>) {
+		let source = stubRuntimeSource();
+		let asked: string[] = [];
+		source.client.rpc = {
+			models: {
+				list: params => {
+					asked.push(params.gitHubToken!);
+					return list(params.gitHubToken!);
+				},
+			},
+		};
+		return { source, asked };
+	}
+
+	it("lists the models of the account whose token is given, its default the operator's model", async () => {
+		let { source, asked } = listing(async () => ({ models }));
+		let harness = createCopilotSdk({ credentials: () => "ghu_test", connect: () => source });
+		try {
+			expect(await harness.catalog("ghu_owner", "claude-sonnet-4.5")).toEqual({
+				models: [
+					{
+						id: "claude-sonnet-4.5",
+						name: "Claude Sonnet 4.5",
+						description: "200K token context",
+						thinkingLevels: ["low", "high"],
+						inputTypes: ["text", "image"],
+					},
+					{
+						id: "gpt-6.1-sol",
+						name: "GPT Default",
+						thinkingLevels: ["medium"],
+						inputTypes: ["text"],
+					},
+				],
+				default: { model: "claude-sonnet-4.5" },
+			});
+			expect(asked).toEqual(["ghu_owner"]);
+		} finally {
+			await harness.shutdown();
+		}
+	});
+
+	it("reads an account's list once for callers that ask together, and holds it for a minute", async () => {
+		let answer = Promise.withResolvers<{ models: typeof models }>();
+		let { source, asked } = listing(() => answer.promise);
+		let harness = createCopilotSdk({ credentials: () => "ghu_test", connect: () => source });
+		try {
+			let together = [harness.catalog("ghu_a", undefined), harness.catalog("ghu_a", undefined)];
+			answer.resolve({ models });
+			let [first, second] = await Promise.all(together);
+			expect(first).toEqual(second);
+			expect(asked).toEqual(["ghu_a"]);
+			await harness.catalog("ghu_a", undefined);
+			expect(asked).toEqual(["ghu_a"]);
+			// Another account's models are its own.
+			await harness.catalog("ghu_b", undefined);
+			expect(asked).toEqual(["ghu_a", "ghu_b"]);
+			setSystemTime(new Date(Date.now() + 61_000));
+			await harness.catalog("ghu_a", undefined);
+			expect(asked).toEqual(["ghu_a", "ghu_b", "ghu_a"]);
+		} finally {
+			setSystemTime();
+			await harness.shutdown();
+		}
+	});
+
+	it("offers no catalog where the list can't be read, says so without the token, and asks again", async () => {
+		let fails = true;
+		let { source, asked } = listing(async token => {
+			if (fails) throw new Error(`models.list failed for ${token}: Not authenticated`);
+			return { models };
+		});
+		let logged: unknown[][] = [];
+		let error = console.error;
+		console.error = (...args: unknown[]) => logged.push(args);
+		let harness = createCopilotSdk({ credentials: () => "ghu_test", connect: () => source });
+		try {
+			expect(await harness.catalog("ghu_secret", undefined)).toBeUndefined();
+			expect(logged).toHaveLength(1);
+			expect(JSON.stringify(logged)).not.toContain("ghu_secret");
+			expect(JSON.stringify(logged)).toContain("Not authenticated");
+			fails = false;
+			expect((await harness.catalog("ghu_secret", undefined))?.models).toHaveLength(2);
+			expect(asked).toEqual(["ghu_secret", "ghu_secret"]);
+		} finally {
+			console.error = error;
+			await harness.shutdown();
+		}
+		// A runtime with no per-account list offers none either.
+		let older = createCopilotSdk({ credentials: () => "ghu_test", connect: stubRuntimeSource });
+		console.error = () => {};
+		try {
+			expect(await older.catalog("ghu_owner", undefined)).toBeUndefined();
+		} finally {
+			console.error = error;
+			await older.shutdown();
+		}
+	});
+
+	it("opens a turn's session on its thinking level only where the model it runs lists that effort", async () => {
+		let { source } = listing(async () => ({ models }));
+		let create = source.client.createSession.bind(source.client);
+		source.client.createSession = async config => {
+			if (config.model === "gone") {
+				throw new Error(
+					'Request session.create failed with message: Model "gone" is not available.',
+				);
+			}
+			return create(config);
+		};
+		let harness = createCopilotSdk({ credentials: () => "ghu_test", connect: () => source });
+		let opened = async (model: string, thinkingLevel?: string) => {
+			let session = await harness.doStart({
+				sessionId: crypto.randomUUID(),
+				sandboxSession: { defaultWorkingDirectory: "/tmp" } as never,
+				sessionWorkDir: "/tmp",
+			});
+			let control = await session.doPromptTurn({
+				prompt: "hello",
+				model,
+				tools: [],
+				skills: [],
+				emit: () => {},
+				...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
+			} as PlannerTurn);
+			await control.done;
+			await session.doDestroy();
+			return source.sessions.at(-1)!.config;
+		};
+		try {
+			expect((await opened("claude-sonnet-4.5", "high")).reasoningEffort).toBe("high");
+			expect(await opened("claude-sonnet-4.5", "medium")).not.toHaveProperty("reasoningEffort");
+			expect(await opened("claude-sonnet-4.5")).not.toHaveProperty("reasoningEffort");
+			// The default the session falls back on is asked again: it lists `medium`, not `high`.
+			expect(await opened("gone", "high")).not.toHaveProperty("reasoningEffort");
+			let fellBack = await opened("gone", "medium");
+			expect(fellBack.model).toBe("gpt-6.1-sol");
+			expect(fellBack.reasoningEffort).toBe("medium");
+		} finally {
+			await harness.shutdown();
+		}
 	});
 });
