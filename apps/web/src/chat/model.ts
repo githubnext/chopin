@@ -28,6 +28,8 @@ export type Message = {
 	queued?: Chat.Queued;
 	/** Given to the turn running, whose machine did not confirm taking it (`Chat.Entry.unconfirmed`). */
 	unconfirmed?: true;
+	/** On a thread's reply also sent to Chat: the thread's root message id. */
+	fromThread?: string;
 	/** Only this browser has it so far (`delivery.ts`), and why the server refused it. */
 	echo?: true;
 	failure?: string;

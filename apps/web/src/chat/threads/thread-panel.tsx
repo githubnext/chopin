@@ -55,6 +55,7 @@ import {
 	sendFailure,
 } from "../references";
 import { ThreadRoot, Transcript } from "../transcript";
+import { queuedActions } from "../queued-actions";
 import { offersStop, progressOf, shownWork } from "../transcript-state";
 import { ThreadComposerBoundary } from "./composer-boundary";
 import { useThreadReactions } from "./thread-reactions";
@@ -449,6 +450,20 @@ export function ThreadPanel(
 	let clocked = formatForkedClock(view.forkedAt);
 	// A failed reply in the thread is told, and run again, as in Chat: by its sender's Retry.
 	let failed = failureBanner(view.transcript.entries, view.transcript.turn, handle);
+	// One's own message waiting in this thread's line: changed or taken out in the thread, and one
+	// that may not have been read sent again as a new reply to Chopin.
+	let queue = useMemo(() =>
+		wire
+			? queuedActions(wire, text => {
+				void wire.ask<Wire.Sent>("chat:send", {
+					requestId: crypto.randomUUID(),
+					text,
+					to: "planner",
+					references: [],
+					thread: view.rootId,
+				}).catch(() => {});
+			}, view.rootId)
+			: undefined, [wire, view.rootId]);
 	let retryTurn = failed?.retry && failed.request && wire
 		? () => {
 			let entry = failed.entry;
@@ -593,6 +608,7 @@ export function ThreadPanel(
 					live={connected && view.loaded}
 					note={noteRow}
 					onReact={reactions.react}
+					queue={queue}
 					reactionIntents={reactions.intents}
 					room={room}
 					suspendedWork={suspendedWork}

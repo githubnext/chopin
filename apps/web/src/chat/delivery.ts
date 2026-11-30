@@ -26,18 +26,34 @@ export const FAILED_LABEL = "Couldn't send";
 export const UNCONFIRMED_LABEL = "chopin may not have read this.";
 
 let startedFormat: Intl.DateTimeFormat | undefined;
+let sentFormat: Intl.DateTimeFormat | undefined;
+
+/** Past this wait, a message that started from the line says when it was sent. */
+export const LONG_WAIT_S = 24 * 60 * 60;
 
 /**
  * What a message to the Planner says at its line's end about the line of messages waiting for it
  * (`Chat.Queued`): Queued and its place while it waits (1 starts next), with edited once its words
- * were changed; then Started and the time its own turn began. `spoken` is what a screen reader
- * hears. Nothing for a message that never waited.
+ * were changed; then Started and the time its own turn began, and, when it waited longer than a day
+ * (`LONG_WAIT_S`), when it was sent (`sent`), since a typed message waits for as long as it takes
+ * and never expires. `spoken` is what a screen reader hears. Nothing for a message that never
+ * waited.
  */
 export function queuedLabel(
 	queued: Chat.Queued,
+	sent?: number,
 	time: (seconds: number) => string = seconds => {
 		startedFormat ??= new Intl.DateTimeFormat([], { hour: "numeric", minute: "2-digit" });
 		return startedFormat.format(new Date(seconds * 1000));
+	},
+	day: (seconds: number) => string = seconds => {
+		sentFormat ??= new Intl.DateTimeFormat([], {
+			month: "short",
+			day: "numeric",
+			hour: "numeric",
+			minute: "2-digit",
+		});
+		return sentFormat.format(new Date(seconds * 1000));
 	},
 ): { shown: string; spoken: string } | undefined {
 	if (queued.position !== undefined) {
@@ -49,6 +65,13 @@ export function queuedLabel(
 	}
 	if (queued.started !== undefined) {
 		let at = time(queued.started);
+		if (sent !== undefined && queued.started - sent > LONG_WAIT_S) {
+			let since = day(sent);
+			return {
+				shown: `Started ${at} · waited since ${since}`,
+				spoken: `Waited in line since ${since}, started at ${at}`,
+			};
+		}
 		return { shown: `Started ${at}`, spoken: `Waited in line, started at ${at}` };
 	}
 	return undefined;

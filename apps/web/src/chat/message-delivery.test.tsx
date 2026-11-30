@@ -156,7 +156,7 @@ test("a message its machine did not confirm taking says chopin may not have read
 	expect(markup).toContain("chopin may not have read this.");
 	// With no way to send (no connection), nothing offers to.
 	expect(markup).not.toContain(">Send again</button>");
-	let actions = { edit: async () => {}, cancel() {}, sendAgain() {} };
+	let actions = { edit: async () => {}, cancel: async () => {}, sendAgain() {} };
 	let own = renderToStaticMarkup(createElement(Transcript, {
 		active: true,
 		entries: [given],
@@ -172,4 +172,14 @@ test("a message its machine did not confirm taking says chopin may not have read
 	}));
 	expect(theirs).toContain("chopin may not have read this.");
 	expect(theirs).not.toContain(">Send again</button>");
+});
+
+test("a reply a thread also sent to Chat, waiting in its thread's line, offers its sender Edit and Remove from queue in Chat too", () => {
+	let copy = mine("t", "@chopin in the thread", {
+		queued: { rev: 1, position: 1 },
+		fromThread: "root",
+	} as Partial<Chat.Entry>);
+	expect(menuOf(copy)).toEqual({ delete: false, retry: false, edit: true, cancel: true });
+	let markup = render([copy]);
+	expect(markup).toContain('<span aria-hidden="true">Queued · 1</span>');
 });

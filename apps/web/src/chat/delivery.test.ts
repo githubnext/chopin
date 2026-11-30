@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, test } from "bun:test";
 
 import {
 	deliveryOf,
@@ -6,10 +6,12 @@ import {
 	FAILED_LABEL,
 	failureOf,
 	keepOutbox,
+	LONG_WAIT_S,
 	MARK_LABEL,
 	nextToSend,
 	outboxReducer,
 	passing,
+	queuedLabel,
 	refusalText,
 	refusedByChopin,
 	restoreOutbox,
@@ -384,5 +386,39 @@ describe("the outbox across a reload", () => {
 		expect(restoreOutbox("room", "ana")).toEqual([]);
 		store.set("chopin:outbox:room:ana", "not json");
 		expect(restoreOutbox("room", "ana")).toEqual([]);
+	});
+});
+
+function time(seconds: number): string {
+	return `t${seconds}`;
+}
+
+function day(seconds: number): string {
+	return `d${seconds}`;
+}
+
+describe("where a message stands in line", () => {
+	it("says Queued and its place while it waits, and edited once its words changed", () => {
+		expect(queuedLabel({ rev: 1, position: 2 }, 100, time, day)).toEqual({
+			shown: "Queued · 2",
+			spoken: "Queued, number 2 in line",
+		});
+		expect(queuedLabel({ rev: 2, position: 1, edited: 150 }, 100, time, day)?.shown).toBe(
+			"Queued · 1 · edited",
+		);
+	});
+
+	it("says when its turn started, and, after waiting longer than a day, when it was sent", () => {
+		expect(queuedLabel({ rev: 3, started: 1_000 }, 100, time, day)?.shown).toBe("Started t1000");
+		let sent = 1_000;
+		let started = sent + LONG_WAIT_S + 1;
+		expect(queuedLabel({ rev: 3, started }, sent, time, day)).toEqual({
+			shown: `Started t${started} · waited since d${sent}`,
+			spoken: `Waited in line since d${sent}, started at t${started}`,
+		});
+	});
+
+	it("says nothing of a message that was let go", () => {
+		expect(queuedLabel({ rev: 4 }, 100, time, day)).toBeUndefined();
 	});
 });
