@@ -11,7 +11,10 @@ export type ShortcutId =
 	| "new-document"
 	| "toggle-sidebar"
 	| "toggle-chat"
+	| "toggle-decisions"
 	| "shortcuts"
+	| "previous-decision"
+	| "next-decision"
 	| "bold"
 	| "italic"
 	| "strikethrough"
@@ -25,10 +28,15 @@ export type ShortcutId =
 	| "undo"
 	| "redo";
 
+export type ShortcutGroup = "General" | "Decisions" | "Editing";
+
+/** The shortcuts sheet's sections, in order. */
+export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = ["General", "Decisions", "Editing"];
+
 export type Shortcut = {
 	id: ShortcutId;
 	label: string;
-	group: "General" | "Editing";
+	group: ShortcutGroup;
 	key: string;
 	/** ⌘ on a Mac, Ctrl elsewhere. */
 	mod?: boolean;
@@ -73,7 +81,25 @@ export const SHORTCUTS: readonly Shortcut[] = [
 		code: "Period",
 		mod: true,
 	},
+	{
+		id: "toggle-decisions",
+		label: "Show projects or decisions",
+		group: "General",
+		key: "d",
+		code: "KeyD",
+		mod: true,
+		shift: true,
+	},
 	{ id: "shortcuts", label: "Keyboard shortcuts", group: "General", key: "?" },
+	// The Decisions inbox owns its keys, outside fields, while it is open (`decisions/inbox-page.tsx`).
+	{
+		id: "previous-decision",
+		label: "Previous decision",
+		group: "Decisions",
+		key: "k",
+		display: true,
+	},
+	{ id: "next-decision", label: "Next decision", group: "Decisions", key: "j", display: true },
 	{ id: "bold", label: "Bold", group: "Editing", key: "b", mod: true, display: true },
 	{ id: "italic", label: "Italic", group: "Editing", key: "i", mod: true, display: true },
 	{

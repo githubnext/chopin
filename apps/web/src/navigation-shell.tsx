@@ -48,6 +48,9 @@ import {
 	SidebarTrigger,
 } from "./project-sidebar-chrome";
 import { clearRepositoryCache } from "./repository-cache";
+import { DecisionInboxContext } from "./decisions/inbox-context";
+import { cardKey, decisionPath } from "./decisions/inbox-path";
+import { readSidebarMode, writeSidebarMode } from "./decisions/sidebar-mode";
 import { NavigationError } from "./navigation-error";
 import { unreached } from "./navigation-failure";
 import type { NavigationFailure } from "./navigation-failure";
@@ -67,6 +70,10 @@ import type {
 import type { DocumentMetadata } from "./document-actions";
 import type { DocumentRouteIdentity } from "./document-route-swap";
 import type { ShortcutActions } from "./global-shortcuts";
+import type { DecisionInboxCard } from "@chopin/protocol/decision-inbox";
+import type { SidebarDecisions } from "./decisions/decision-list";
+import type { SidebarMode } from "./decisions/sidebar-mode";
+import type { DecisionInbox } from "./decisions/use-decision-inbox";
 import type { NavigationMode, NavigationRoute } from "./navigation-model";
 
 export type Navigate = (
@@ -122,6 +129,7 @@ let ProjectSidebar = lazy(() =>
 	import("./project-sidebar").then(module => ({ default: module.ProjectSidebar }))
 );
 let SidebarDecisionCounts = lazy(() => import("./sidebar-decision-counts"));
+let DecisionInboxKeeper = lazy(() => import("./decisions/inbox-keeper"));
 let SidebarResizeHandle = lazy(() =>
 	import("./sidebar-resize-handle").then(module => ({ default: module.SidebarResizeHandle }))
 );
@@ -283,6 +291,19 @@ export function NavigationShell(
 		};
 	}, []);
 	let [catalogueMode, setCatalogueMode] = useState<"active" | "archived">("active");
+	// Projects or Decisions, kept in this browser. Decisions always lists the active catalogue's.
+	let [sidebarMode, setSidebarModeState] = useState<SidebarMode>(readSidebarMode);
+	let setSidebarMode = useCallback((next: SidebarMode) => {
+		setSidebarModeState(next);
+		writeSidebarMode(next);
+		if (next === "decisions") setCatalogueMode("active");
+	}, []);
+	// Kept by a component loaded after first paint; until it is, the list reads as loading.
+	let [inbox, setInbox] = useState<DecisionInbox>();
+	let [decisionQuery, setDecisionQuery] = useState("");
+	let [decisionSearchOpen, setDecisionSearchOpen] = useState(false);
+	let [decisionPages, setDecisionPages] = useState(1);
+	let decisionSearch = useRef<HTMLInputElement>(null);
 	let [dialog, setDialog] = useState<
 		| "add"
 		| "new"
@@ -537,6 +558,20 @@ export function NavigationShell(
 	useEffect(() => {
 		if (mode === "inline") setDrawerOpen(false);
 	}, [mode]);
+
+	// The archived catalogue watches no repository, so the inbox may have missed changes.
+	let watchedCatalogue = useRef(catalogueMode);
+	useEffect(() => {
+		let previous = watchedCatalogue.current;
+		watchedCatalogue.current = catalogueMode;
+		if (previous === "archived" && catalogueMode === "active") inbox?.reload();
+	}, [catalogueMode, inbox?.reload]);
+
+	// Opening the inbox, by a link or a reload, shows the list it belongs to.
+	let inboxRoute = route.page === "decisions";
+	useEffect(() => {
+		if (inboxRoute) setSidebarMode("decisions");
+	}, [inboxRoute, setSidebarMode]);
 
 	useEffect(() => {
 		if (
@@ -873,6 +908,7 @@ export function NavigationShell(
 	};
 	let dismissDialog = () => setDialog(undefined);
 	let [sidebarShortcut, setSidebarShortcut] = useState<string>();
+	let [decisionsShortcut, setDecisionsShortcut] = useState<string>();
 	let sidebarTrigger = useMemo(() => ({
 		buttonRef: openerRef,
 		claim: claimTrigger,
@@ -880,10 +916,24 @@ export function NavigationShell(
 		shortcut: sidebarShortcut,
 	}), [claimTrigger, expandSidebar, openerRef, sidebarShortcut]);
 	let shortcutActions = useRef<ShortcutActions>({});
+	// The sidebar comes into view for a shortcut that acts in it.
+	let revealSidebar = () => {
+		if (mode === "drawer") setDrawerOpen(true);
+		else if (collapsed) showSidebar();
+	};
 	shortcutActions.current = {
-		search: () => showDialog("search"),
+		search: () => {
+			if (sidebarMode !== "decisions" || catalogueMode === "archived") return showDialog("search");
+			revealSidebar();
+			setDecisionSearchOpen(true);
+			requestAnimationFrame(() => decisionSearch.current?.focus({ preventScroll: true }));
+		},
 		"new-document": newDocument,
 		shortcuts: () => showDialog("shortcuts"),
+		"toggle-decisions": () => {
+			revealSidebar();
+			setSidebarMode(sidebarMode === "decisions" ? "projects" : "decisions");
+		},
 		"toggle-sidebar": () => {
 			if (mode === "drawer") return setDrawerOpen(true);
 			if (collapsed) return showSidebar();
@@ -900,6 +950,7 @@ export function NavigationShell(
 			if (!live) return;
 			stop = module.listenForShortcuts(() => shortcutActions.current);
 			setSidebarShortcut(module.shortcutHint("toggle-sidebar"));
+			setDecisionsShortcut(module.shortcutHint("toggle-decisions"));
 		});
 		return () => {
 			live = false;
@@ -928,9 +979,10 @@ export function NavigationShell(
 		) return;
 		if (
 			destination.pathname !== "/"
-			&& !/^\/(?:ai-accounts|channels|connect|documents|machines|repositories)(?:\/|$)/.test(
-				destination.pathname,
-			)
+			&& !/^\/(?:ai-accounts|channels|connect|decisions|documents|machines|repositories)(?:\/|$)/
+				.test(
+					destination.pathname,
+				)
 		) return;
 		event.preventDefault();
 		// Menu links must receive their click so the owning menu can close. Stop editor links
@@ -940,10 +992,34 @@ export function NavigationShell(
 		navigate(`${destination.pathname}${destination.search}${destination.hash}`);
 	};
 	let sidebarLoading = <ProjectSidebarLoading onCollapse={collapseSidebar} user={user} />;
+	let inboxHost = useMemo(() => ({ inbox, navigate }), [inbox, navigate]);
 	// What the Projects sidebar and the phone documents sheet both read and do.
+	let decisions: SidebarDecisions = {
+		cards: inbox?.cards ?? [],
+		currentKey: route.page === "decisions" && route.channelId && route.cardId
+			? cardKey({ channelId: route.channelId, id: route.cardId })
+			: undefined,
+		onPages: setDecisionPages,
+		onQuery: query => {
+			setDecisionQuery(query);
+			setDecisionPages(1);
+		},
+		onRetry: () => inbox?.reload(),
+		onSearchOpen: setDecisionSearchOpen,
+		onStep: (card: DecisionInboxCard) => navigate(decisionPath(card), { replace: true }),
+		pages: decisionPages,
+		query: decisionQuery,
+		searchOpen: decisionSearchOpen,
+		searchRef: decisionSearch,
+		status: inbox?.status ?? "loading",
+		unseen: card => inbox?.unseen(card) ?? false,
+	};
 	let catalogue = {
 		catalogueMode,
 		currentDocumentId,
+		decisions,
+		onSidebarModeChange: setSidebarMode,
+		sidebarMode,
 		machinesCurrent: route.page === "machines",
 		aiAccountsCurrent: route.page === "ai-accounts",
 		onAddProject: () => showDialog("add"),
@@ -984,6 +1060,7 @@ export function NavigationShell(
 				onCollapse={collapseSidebar}
 				onNewDocument={newDocument}
 				onSearch={() => showDialog("search")}
+				sidebarModeShortcut={decisionsShortcut}
 			/>
 		</Suspense>
 	);
@@ -1033,32 +1110,34 @@ export function NavigationShell(
 				/>
 			)}
 			<div className="navigation-body">
-				{children ?? (unknownRepository
-					? (
-						<WorkspaceNotice
-							actions={
-								<button
-									className="btn btn-md btn-primary"
-									onClick={() => showDialog("add")}
-									type="button"
-								>
-									Add project
-								</button>
-							}
-							body="Add it to open its documents."
-							title={`${unknownRepository} isn't one of your projects`}
-						/>
-					)
-					: (
-						<Suspense fallback={null}>
-							<EmptyWorkspace
-								disabled={creationTarget.type === "loading" || creation.pending.size > 0}
-								hasProjects={navigation?.projects.length !== 0}
-								onAddProject={() => showDialog("add")}
-								onNewDocument={newDocument}
+				<DecisionInboxContext.Provider value={inboxHost}>
+					{children ?? (unknownRepository
+						? (
+							<WorkspaceNotice
+								actions={
+									<button
+										className="btn btn-md btn-primary"
+										onClick={() => showDialog("add")}
+										type="button"
+									>
+										Add project
+									</button>
+								}
+								body="Add it to open its documents."
+								title={`${unknownRepository} isn't one of your projects`}
 							/>
-						</Suspense>
-					))}
+						)
+						: (
+							<Suspense fallback={null}>
+								<EmptyWorkspace
+									disabled={creationTarget.type === "loading" || creation.pending.size > 0}
+									hasProjects={navigation?.projects.length !== 0}
+									onAddProject={() => showDialog("add")}
+									onNewDocument={newDocument}
+								/>
+							</Suspense>
+						))}
+				</DecisionInboxContext.Provider>
 			</div>
 		</>
 	);
@@ -1068,9 +1147,18 @@ export function NavigationShell(
 			<SidebarTrigger.Provider value={sidebarTrigger}>
 				{countsReady && (
 					<SidebarFeatureBoundary>
+						<DecisionInboxKeeper onInbox={setInbox} />
+					</SidebarFeatureBoundary>
+				)}
+				{countsReady && (
+					<SidebarFeatureBoundary>
 						<SidebarDecisionCounts
 							archived={catalogueMode === "archived"}
+							onCards={change => inbox?.documentChanged(change.channelId)}
+							onCatalogueChanged={() => inbox?.reload()}
 							onCounts={updateDecisionCounts}
+							onReconnect={() => inbox?.reload()}
+							onUnwatched={repositoryIds => inbox?.dropRepositories(repositoryIds)}
 							onSnapshot={updateDecisionSnapshot}
 							priorityRepositoryId={active?.repositoryId}
 							projects={projects}

@@ -1,0 +1,499 @@
+/*
+ * The Decisions inbox: the sidebar's Projects | Decisions switch, the list of open decisions, and
+ * the inbox view in the main pane. Tokens only; the sidebar's own row roles are reused.
+ */
+
+/* Search decisions, once used: a field in the action's place that filters the list. */
+.decisions-search {
+	position: relative;
+	display: block;
+	color: var(--color-text-tertiary);
+}
+
+.decisions-search > svg {
+	pointer-events: none;
+	position: absolute;
+	top: 50%;
+	left: var(--project-sidebar-inset);
+	transform: translateY(-50%);
+}
+
+.decisions-search input {
+	width: 100%;
+	height: var(--project-sidebar-row);
+	padding-inline: calc(var(--project-sidebar-inset) * 2 + var(--icon-size-compact))
+		var(--project-sidebar-inset);
+	font-size: var(--text-xs);
+	-webkit-appearance: none;
+	appearance: none;
+}
+
+.decisions-search input::-webkit-search-cancel-button {
+	-webkit-appearance: none;
+	appearance: none;
+}
+
+.decisions-search input::placeholder {
+	color: var(--color-text-tertiary);
+}
+
+/* The list ---------------------------------------------------------------- */
+
+.decision-rows-heading {
+	margin: 0;
+	min-height: var(--project-sidebar-row);
+}
+
+.decision-rows-group + .decision-rows-group {
+	margin-top: calc(var(--spacing) * 2);
+}
+
+.decision-rows-day {
+	margin: 0;
+	padding: calc(var(--spacing) * 1.5) var(--project-sidebar-inset) var(--spacing);
+	font-size: var(--text-2xs);
+	font-weight: 500;
+	color: var(--color-text-tertiary);
+}
+
+.decision-rows-list {
+	display: flex;
+	flex-direction: column;
+	gap: var(--edge-width);
+	margin: 0;
+	padding: 0;
+	list-style: none;
+}
+
+/* A decision: what it asks and how long ago on the first line, where it was asked on the second. */
+.decision-row {
+	display: grid;
+	grid-template-columns: calc(var(--spacing) * 2) minmax(0, 1fr) auto;
+	grid-template-areas:
+		"mark title age"
+		". place count";
+	align-items: center;
+	column-gap: calc(var(--spacing) * 1.5);
+	row-gap: var(--edge-width);
+	border-radius: var(--radius-md);
+	padding: calc(var(--spacing) * 1.5) var(--project-sidebar-inset) calc(var(--spacing) * 1.5)
+		var(--spacing);
+	color: var(--color-text-secondary);
+	text-decoration: none;
+}
+
+.decision-row:hover {
+	background: var(--project-sidebar-hover);
+}
+
+.decision-row[aria-current="page"] {
+	background: var(--project-sidebar-selected);
+	color: var(--color-text-primary);
+}
+
+.decision-row-mark {
+	grid-area: mark;
+	justify-self: center;
+	width: calc(var(--spacing) * 1.5);
+	height: calc(var(--spacing) * 1.5);
+	border-radius: var(--radius-full);
+}
+
+.decision-row[data-unseen] .decision-row-mark {
+	background: var(--color-brand);
+}
+
+.decision-row-title {
+	grid-area: title;
+	min-width: 0;
+	overflow: hidden;
+	font-size: var(--text-xs);
+	font-weight: 500;
+	line-height: 1.25rem;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.decision-row[data-unseen] .decision-row-title {
+	font-weight: 600;
+	color: var(--color-text-primary);
+}
+
+.decision-row-age {
+	grid-area: age;
+	font-size: var(--text-2xs);
+	font-variant-numeric: tabular-nums;
+	color: var(--color-text-tertiary);
+}
+
+.decision-row-place {
+	display: flex;
+	grid-area: place;
+	min-width: 0;
+	gap: calc(var(--spacing) * 1.5);
+	overflow: hidden;
+	font-size: var(--text-2xs);
+	line-height: 1rem;
+	white-space: nowrap;
+	color: var(--color-text-tertiary);
+}
+
+/* On the current row's darker shade the quiet line steps up an ink, so it still reads at AA. */
+.decision-row[aria-current="page"] :is(.decision-row-place, .decision-row-age) {
+	color: var(--color-text-secondary);
+}
+
+/* The project keeps at most half the line; the document's title takes the rest. */
+.decision-row-project {
+	flex: 0 0 auto;
+	max-width: 50%;
+	overflow: hidden;
+	font-weight: 500;
+	text-overflow: ellipsis;
+}
+
+.decision-row-document {
+	flex: 0 1 auto;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.decision-row-count {
+	display: flex;
+	grid-area: count;
+}
+
+.decision-rows-more {
+	width: 100%;
+	min-height: var(--project-sidebar-row);
+	margin-top: calc(var(--spacing) * 2);
+	border-radius: var(--radius-md);
+	padding: 0 var(--project-sidebar-inset);
+	font-size: var(--text-xs);
+	font-weight: 500;
+	text-align: left;
+	color: var(--color-text-tertiary);
+}
+
+.decision-rows-more:hover {
+	background: var(--project-sidebar-hover);
+	color: var(--color-text-primary);
+}
+
+.decision-rows-empty,
+.decision-rows-status {
+	padding: var(--spacing) var(--project-sidebar-inset);
+	font-size: var(--text-xs);
+	line-height: 1.25rem;
+	color: var(--color-text-tertiary);
+}
+
+/* Loading keeps the quiet status role, as the projects' list does. */
+.decision-rows-status[data-loading] {
+	color: var(--color-text-quaternary);
+}
+
+.decision-rows-empty-title {
+	font-weight: 500;
+	color: var(--color-text-secondary);
+}
+
+.decision-rows-status .project-sidebar-load-more {
+	padding: 0;
+}
+
+/* The phone sheet: thumb-sized rows between the sheet's gutters. */
+.decision-rows[data-placement="sheet"] {
+	--project-sidebar-row: var(--control-target-coarse);
+	--project-sidebar-inset: calc(var(--spacing) * 4);
+	--project-sidebar-hover: var(--color-hover);
+	--project-sidebar-selected: var(--color-selected);
+	padding-block: calc(var(--spacing) * 2);
+}
+
+.decision-rows[data-placement="sheet"] .decision-row {
+	padding-block: calc(var(--spacing) * 2.5);
+	padding-inline: calc(var(--spacing) * 2) calc(var(--spacing) * 4);
+	border-radius: 0;
+}
+
+.decision-rows[data-placement="sheet"] .decision-row-title {
+	font-size: var(--text-sm);
+}
+
+.decision-rows[data-placement="sheet"] :is(.decision-row-place, .decision-row-age) {
+	font-size: var(--text-xs);
+}
+
+.decision-rows[data-placement="sheet"] .decision-rows-heading {
+	padding-inline: var(--project-sidebar-inset);
+}
+
+/* The inbox -------------------------------------------------------------- */
+
+.decisions-inbox {
+	display: flex;
+	height: 100%;
+	min-height: 0;
+	padding: calc(var(--spacing) * 3) calc(var(--spacing) * 3 + env(safe-area-inset-right))
+		calc(var(--spacing) * 3) calc(var(--spacing) * 3 + env(safe-area-inset-left));
+	background: var(--color-ground);
+}
+
+/* Clear of the floating Show sidebar trigger, as a workspace notice's sheet is. */
+.navigation-content[data-project-sidebar-trigger] .decisions-inbox:not([data-phone]) {
+	padding-left: 44px;
+}
+
+.decisions-inbox-sheet {
+	display: flex;
+	min-width: 0;
+	flex: 1;
+	flex-direction: column;
+	overflow: hidden;
+	border-radius: var(--radius-panel);
+	background: var(--color-page);
+	box-shadow: var(--shadow-raised);
+	outline: var(--edge-width) solid var(--color-edge);
+	outline-offset: calc(-1 * var(--edge-width));
+}
+
+.decisions-inbox-bar {
+	display: flex;
+	flex: none;
+	align-items: center;
+	justify-content: space-between;
+	gap: calc(var(--spacing) * 3);
+	padding-inline: calc(var(--spacing) * 4) calc(var(--spacing) * 3);
+}
+
+.decisions-inbox-title {
+	display: flex;
+	min-width: 0;
+	align-items: center;
+	gap: calc(var(--spacing) * 2);
+	margin: 0;
+	font-size: var(--text-sm);
+	font-weight: 600;
+	white-space: nowrap;
+	color: var(--color-text-primary);
+}
+
+.decisions-inbox-title > svg {
+	flex: none;
+	color: var(--color-text-tertiary);
+}
+
+.decisions-inbox-position {
+	font-weight: 400;
+	font-variant-numeric: tabular-nums;
+	color: var(--color-text-tertiary);
+}
+
+.decisions-inbox-actions {
+	display: flex;
+	flex: none;
+	align-items: center;
+	gap: var(--spacing);
+}
+
+.decisions-inbox-step kbd {
+	font-family: var(--font-sans);
+	font-size: var(--text-2xs);
+	color: var(--color-text-tertiary);
+}
+
+.decisions-inbox-divider {
+	width: var(--edge-width);
+	height: calc(var(--spacing) * 5);
+	margin-inline: var(--spacing);
+	background: var(--color-divider);
+}
+
+.decisions-inbox-scroll {
+	min-height: 0;
+	flex: 1;
+	overflow-y: auto;
+	overscroll-behavior: contain;
+}
+
+.decisions-inbox-column {
+	width: min(var(--document-prose-measure), 100% - var(--document-gutter) * 2);
+	margin-inline: auto;
+	padding-block: calc(var(--spacing) * 10) calc(var(--spacing) * 16);
+}
+
+.decisions-inbox-context {
+	display: flex;
+	min-width: 0;
+	flex-wrap: wrap;
+	align-items: baseline;
+	column-gap: calc(var(--spacing) * 2);
+	row-gap: var(--spacing);
+	margin: 0 0 calc(var(--spacing) * 4);
+	font-size: var(--text-xs);
+	color: var(--color-text-tertiary);
+}
+
+.decisions-inbox-project,
+.decisions-inbox-parent {
+	font-weight: 500;
+	color: var(--color-text-secondary);
+}
+
+.decisions-inbox-document {
+	font-weight: 500;
+}
+
+.decisions-inbox-asked {
+	margin-left: auto;
+}
+
+/* The card on a quiet tray of the ground, as it sits in the document's Decisions. */
+.decisions-inbox-card {
+	border-radius: var(--radius-lg);
+	background: var(--color-ground);
+	padding: calc(var(--spacing) * 8) clamp(var(--spacing) * 4, 9%, var(--spacing) * 14);
+}
+
+.decisions-inbox-card[data-loading] {
+	min-height: calc(var(--spacing) * 40);
+}
+
+.decisions-inbox-card-status {
+	margin: 0;
+	font-size: var(--text-sm);
+	color: var(--color-text-tertiary);
+	text-align: center;
+}
+
+.decisions-inbox-card-note {
+	margin: 0 0 calc(var(--spacing) * 3);
+	font-size: var(--text-xs);
+	color: var(--color-text-secondary);
+}
+
+.decisions-inbox-open {
+	width: 100%;
+	margin-top: calc(var(--spacing) * 3);
+}
+
+.decisions-inbox-up-next {
+	margin-top: calc(var(--spacing) * 8);
+	font-size: var(--text-xs);
+	color: var(--color-text-tertiary);
+}
+
+.decisions-inbox-up-next h2 {
+	margin: 0 0 calc(var(--spacing) * 2);
+	font-size: var(--text-xs);
+	font-weight: 500;
+	color: var(--color-text-secondary);
+}
+
+.decisions-inbox-up-next ul {
+	margin: 0;
+	padding: 0;
+	list-style: none;
+	border-top: var(--edge-width) solid var(--color-edge);
+}
+
+.decisions-inbox-up-next a {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) minmax(0, auto) calc(var(--spacing) * 8);
+	align-items: center;
+	gap: calc(var(--spacing) * 4);
+	min-height: calc(var(--spacing) * 9);
+	border-bottom: var(--edge-width) solid var(--color-edge);
+	padding-inline: calc(var(--spacing) * 2);
+	color: var(--color-text-tertiary);
+	text-decoration: none;
+}
+
+.decisions-inbox-up-next a:hover {
+	background: var(--color-hover);
+}
+
+.decisions-inbox-up-next-title {
+	overflow: hidden;
+	font-size: var(--text-sm);
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	color: var(--color-text-primary);
+}
+
+.decisions-inbox-up-next-document {
+	max-width: 14rem;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.decisions-inbox-up-next-age {
+	font-variant-numeric: tabular-nums;
+	text-align: right;
+}
+
+.decisions-inbox-up-next p {
+	margin: calc(var(--spacing) * 3) 0 0;
+}
+
+.decisions-inbox-state {
+	display: flex;
+	min-height: 100%;
+	align-items: safe center;
+	justify-content: center;
+	padding: calc(var(--spacing) * 6);
+}
+
+/* On a phone the inbox is the whole screen: the phone's bar above, the card full-bleed below. */
+.decisions-inbox[data-phone] {
+	display: block;
+	padding: 0;
+	background: var(--color-page);
+}
+
+.decisions-inbox[data-phone] > .decisions-inbox-scroll {
+	height: 100%;
+	padding-top: calc(var(--phone-top-chrome) + var(--spacing) * 2);
+	padding-bottom: calc(env(safe-area-inset-bottom) + var(--spacing) * 6);
+}
+
+.decisions-inbox[data-phone] .decisions-inbox-column {
+	width: auto;
+	margin-inline: calc(var(--document-gutter-compact) + env(safe-area-inset-left))
+		calc(var(--document-gutter-compact) + env(safe-area-inset-right));
+	padding-block: calc(var(--spacing) * 4) 0;
+}
+
+.decisions-inbox[data-phone] .decisions-inbox-card {
+	margin-inline: calc(var(--spacing) * -2);
+	padding: calc(var(--spacing) * 3) calc(var(--spacing) * 2);
+}
+
+.decisions-inbox[data-phone] .decisions-inbox-up-next-document {
+	display: none;
+}
+
+.decisions-inbox[data-phone] .decisions-inbox-up-next a {
+	grid-template-columns: minmax(0, 1fr) calc(var(--spacing) * 8);
+	min-height: var(--control-target-coarse);
+}
+
+.decisions-inbox[data-phone] .decisions-inbox-step {
+	width: var(--control-target-coarse);
+	height: var(--control-target-coarse);
+	justify-content: center;
+	padding: 0;
+	border-radius: var(--radius-full);
+	color: var(--color-text-secondary);
+}
+
+.decisions-inbox[data-phone] .decisions-inbox-step kbd {
+	display: none;
+}
+
+.decisions-inbox[data-phone] .decisions-inbox-actions {
+	gap: 0;
+}

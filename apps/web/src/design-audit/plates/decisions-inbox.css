@@ -1,0 +1,44 @@
+/* Lays out the live Decisions inbox specimens; it never styles the inbox itself. */
+.design-audit-inbox-grid {
+	display: grid;
+	grid-template-columns: repeat(auto-fill, minmax(min(100%, 17rem), 1fr));
+	align-items: start;
+	gap: 1rem;
+	margin-block-end: 1.5rem;
+}
+
+.design-audit-inbox-grid > div,
+.design-audit-inbox-stack > div,
+.design-audit-inbox-pages > div {
+	display: grid;
+	gap: 0.5rem;
+}
+
+.design-audit-inbox-stack {
+	display: grid;
+	gap: 1rem;
+}
+
+/* The sidebar's own width and ground, as the live rail gives them. */
+.design-audit-inbox-sidebar {
+	width: 17rem;
+	max-width: 100%;
+	padding-block: 0.5rem;
+}
+
+.design-audit-inbox-scroll {
+	max-height: 32rem;
+	overflow-y: auto;
+}
+
+.design-audit-inbox-pages {
+	display: grid;
+	gap: 1.5rem;
+}
+
+/* The main pane's height, so the inbox lays out as it does beside the sidebar. */
+.design-audit-inbox-frame {
+	height: 44rem;
+	overflow: hidden;
+	border-radius: var(--radius-lg);
+}

@@ -4,6 +4,7 @@ import { ChatMediaPlate } from "./plates/chat-media";
 import { EmojiPlate } from "./plates/emoji";
 import { ConversationPlate } from "./plates/conversation";
 import { DecisionsPlate } from "./plates/decisions";
+import { DecisionsInboxPlate } from "./plates/decisions-inbox";
 import { DialogsPlate } from "./plates/dialogs";
 import { EmptyStatesPlate } from "./plates/empty-states";
 import { ErrorsPlate } from "./plates/errors";
@@ -21,6 +22,7 @@ export function Surfaces() {
 			<DialogsPlate />
 			<ListsPlate />
 			<NavigationPlate />
+			<DecisionsInboxPlate />
 			<AiAccountsPlate />
 			<ConversationPlate />
 			<RunningBuildPlate />

@@ -42,6 +42,10 @@ export function ProjectSidebarLoading(
 					</header>
 					<p className="sr-only" role="status">Loading projects…</p>
 					<div aria-hidden="true" className="pointer-events-none">
+						<div className="sidebar-mode-switch">
+							<span className="sidebar-mode-tab">Projects</span>
+							<span className="sidebar-mode-tab">Decisions</span>
+						</div>
 						<div className="project-sidebar-primary-actions">
 							<div className="project-sidebar-primary-action">
 								<span className="size-4 shrink-0" />

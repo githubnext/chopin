@@ -47,9 +47,12 @@ export type StylesheetBudget = { gzip: number; raw: number };
 // Reaching the browser's storage only through its one guard, so a browser that refuses storage
 // still renders the app, measures 260,727 B raw and 83,654 B gzip in the container build (260,731 B
 // raw and 82,823 B gzip locally); allow about 400 B raw and 200 B gzip above that.
+// The sidebar's Projects and Decisions switch, its mode kept in this browser with its shortcut, and
+// the inbox's address, with the inbox's list, rows and page loaded after first paint, measure
+// 264,025 B raw and 83,931 B gzip locally; allow about 400 B raw and 200 B gzip above that.
 export const INITIAL_JAVASCRIPT_BUDGET: JavaScriptBudget = {
-	gzip: 83_850,
-	raw: 261_130,
+	gzip: 84_130,
+	raw: 264_430,
 };
 
 // With copied assistant-ui elements' utilities, geometry layer and animations split into their own
@@ -59,9 +62,11 @@ export const INITIAL_JAVASCRIPT_BUDGET: JavaScriptBudget = {
 // The dark theme's tokens (4.3 KB raw of them: the page draws the chosen theme before it runs any of
 // its own code, so they cannot load later), the account menu's Theme row and the dark theme's few
 // written-out values measure 192,327 B raw and 34,116 B gzip locally; allow the same margin above that.
+// The sidebar's Projects and Decisions switch, which the loading sidebar draws too so nothing moves
+// when the sidebar arrives, measures 193,599 B raw and 34,289 B gzip locally; the same margin again.
 export const INITIAL_STYLESHEET_BUDGET: StylesheetBudget = {
-	gzip: 34_490,
-	raw: 193_130,
+	gzip: 34_665,
+	raw: 194_400,
 };
 
 export function enforceInitialJavaScript(

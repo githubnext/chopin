@@ -2,7 +2,7 @@ import { useRef, useState } from "react";
 import { SearchIcon } from "@chopin/icons";
 
 import { NavigationDialog } from "./navigation-dialog";
-import { currentShortcutPlatform, shortcutKeys, SHORTCUTS } from "./shortcuts";
+import { currentShortcutPlatform, SHORTCUT_GROUPS, shortcutKeys, SHORTCUTS } from "./shortcuts";
 
 import type { NavigationDialogMotion } from "./navigation-dialog";
 
@@ -38,7 +38,7 @@ export function KeyboardShortcutsDialog(
 				{shown.length === 0 && (
 					<p className="navigation-palette-status" role="status">No matching shortcuts</p>
 				)}
-				{(["General", "Editing"] as const).map(group => {
+				{SHORTCUT_GROUPS.map(group => {
 					let entries = shown.filter(entry => entry.group === group);
 					if (entries.length === 0) return null;
 					return (

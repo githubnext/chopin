@@ -39,9 +39,9 @@ describe("shortcut registry", () => {
 
 	test("live shortcuts avoid the editor's formatting and history chords", () => {
 		// The editor claims ⌘K only for selected text; otherwise it falls through to search.
-		let editor = SHORTCUTS.filter(entry => entry.display && entry.id !== "link").map(entry =>
-			`${entry.shift}:${entry.key}`
-		);
+		let editor = SHORTCUTS.filter(entry =>
+			entry.display && entry.group === "Editing" && entry.id !== "link"
+		).map(entry => `${entry.shift}:${entry.key}`);
 		for (let entry of SHORTCUTS.filter(entry => entry.mod && !entry.display)) {
 			expect(editor).not.toContain(`${entry.shift}:${entry.key}`);
 		}
@@ -177,6 +177,23 @@ describe("matchShortcut", () => {
 		expect(
 			matchShortcut(key("Dead", { code: "KeyN", altKey: true, isComposing: true }), "mac", idle),
 		).toBeUndefined();
+	});
+
+	test("the sidebar switches between projects and decisions with ⌘⇧D, typing or not", () => {
+		expect(shortcutLabel("toggle-decisions", "mac")).toBe("⌘⇧D");
+		expect(shortcutLabel("toggle-decisions", "other")).toBe("Ctrl+Shift+D");
+		expect(matchShortcut(key("d", { metaKey: true, shiftKey: true }), "mac", typing))
+			.toBe("toggle-decisions");
+		expect(matchShortcut(key("D", { ctrlKey: true, shiftKey: true }), "other", idle))
+			.toBe("toggle-decisions");
+		expect(matchShortcut(key("d", { metaKey: true }), "mac", idle)).toBeUndefined();
+	});
+
+	test("the inbox's K and J are listed, and left to the inbox", () => {
+		expect(shortcutKeys("previous-decision", "mac")).toEqual(["K"]);
+		expect(shortcutKeys("next-decision", "other")).toEqual(["J"]);
+		expect(matchShortcut(key("k"), "mac", idle)).toBeUndefined();
+		expect(matchShortcut(key("j"), "other", idle)).toBeUndefined();
 	});
 
 	test("editor chords are listed but never handled", () => {
