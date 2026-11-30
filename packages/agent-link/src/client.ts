@@ -37,6 +37,7 @@ export const WIRE = {
 	aiCredentials: "ai-credentials",
 	aiCatalog: "ai-catalog",
 	catalogLaunches: "catalog-launches",
+	accountIds: "account-ids",
 	/** The header a runner sends the launch's own credential in, to Chopin's credential proxy. */
 	aiLaunchHeader: "x-chopin-launch",
 	/** How often a client retries a `resume` refused with `retry`, after a `restarting` notice. */
@@ -163,6 +164,16 @@ export type AgentOptions = {
 	 * `capabilities` sent on attach among them, is no report.
 	 */
 	catalogLaunches?: boolean;
+	/**
+	 * Asks for `account-ids`, which takes effect only with `handlers.ai`: each provider of a grant
+	 * (`start`, `fork`, `ai` and `ai-catalog`) then names the person's connection of that provider in
+	 * `account`, the same until they connect, replace or remove it. With `catalogLaunches`, a model
+	 * list read under an earlier catalog launch may be reported naming a new one only when every
+	 * provider of the new grant carries `account` and the list was read for exactly the same
+	 * `provider` and `account` pairs; the client still lists them through the new launch and reports
+	 * what it reads.
+	 */
+	accountIds?: boolean;
 };
 
 /** A question this client asked and still waits on, which a later link may carry on. */
@@ -225,7 +236,8 @@ export type AgentClient = {
 	): Promise<ServerMessageOf<"input-result">>;
 	/**
 	 * Reports a changed catalog, replacing the earlier one whole. With `catalog-launches`,
-	 * `catalogLaunch` names the `ai-catalog` its models were listed through; it is left out for a
+	 * `catalogLaunch` names the `ai-catalog` its models were listed through, or, with `account-ids`,
+	 * a later one for exactly the same accounts (see `AgentOptions.accountIds`); it is left out for a
 	 * server that did not accept the feature. False when the server did not accept
 	 * `capability-catalog` or the link is no longer open.
 	 */
@@ -285,6 +297,7 @@ export function linkSocket(
 	aiCredentials = false,
 	aiCatalog = false,
 	catalogLaunches = false,
+	accountIds = false,
 ): WebSocket {
 	return new (WebSocket as unknown as HeaderWebSocket)(url, {
 		headers: {
@@ -301,6 +314,7 @@ export function linkSocket(
 				...(aiCredentials ? [WIRE.aiCredentials] : []),
 				...(aiCredentials && aiCatalog ? [WIRE.aiCatalog] : []),
 				...(aiCredentials && aiCatalog && catalogLaunches ? [WIRE.catalogLaunches] : []),
+				...(aiCredentials && accountIds ? [WIRE.accountIds] : []),
 			].join(", "),
 		},
 		protocols: [WIRE.subprotocol],
@@ -473,6 +487,7 @@ export function connectAgent(options: AgentOptions): Promise<AgentClient> {
 		options.handlers.ai !== undefined,
 		options.handlers.aiCatalog !== undefined,
 		options.catalogLaunches === true,
+		options.accountIds === true,
 	);
 	let turns = new Map<string, TurnState>();
 	let asks = new Map<string, PendingAsk>();

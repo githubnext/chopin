@@ -780,6 +780,30 @@ describe("a subscription's stand-ins", () => {
 		expect(listed.rejectedAt).toBeUndefined();
 	});
 
+	it("name a sign-in by the same account id across its token's renewals and a restart, and a new sign-in by another", async () => {
+		let world = await setup();
+		await world.signInClaude();
+		let { claude } = await world.launch();
+		let first = claude!.account;
+		expect(first).toMatch(/^[A-Za-z0-9_-]{22}$/);
+		world.refusals.claude = 1;
+		let headers = { authorization: `Bearer ${claude!.placeholder}` };
+		expect((await world.call(claude!, "/v1/messages", headers)).status).toBe(401);
+		expect((await world.call(claude!, "/v1/messages", headers)).status).toBe(200);
+		expect(world.claudeAuth.seen).toHaveLength(2);
+		expect((await world.launch()).claude!.account).toBe(first);
+		let restarted = await world.restarted().launch({
+			userId: "U_mona",
+			expiresAt: new Date(world.now().getTime() + 86_400_000),
+		});
+		expect(restarted.grants.find(grant => grant.provider === "claude")!.account).toBe(first);
+
+		await world.signInClaude();
+		let again = (await world.launch()).claude!.account;
+		expect(again).not.toBe(first);
+		expect(JSON.stringify([first, again])).not.toMatch(/claude-(access|refresh)/);
+	});
+
 	it("keep the current token refused when a refusal of an older one arrives late", async () => {
 		let world = await setup();
 		await world.signInClaude();

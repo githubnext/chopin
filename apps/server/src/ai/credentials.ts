@@ -1,4 +1,4 @@
-import { createHash, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
 
 import {
 	AI_KEY_VARIABLES,
@@ -45,6 +45,10 @@ import type { PendingSignIn, SignInEndpoints, SubscriptionTokens } from "./subsc
 import type { StorageAdapter } from "../storage/port";
 
 const CREDENTIAL_CONTEXT = "chopin:ai-credential:v1";
+/** What the key account ids are made with is derived for, from the deployment's own. */
+const ACCOUNT_CONTEXT = "chopin:ai-account:v1";
+/** How many base64url characters of its HMAC an account id keeps: 132 bits. */
+const ACCOUNT_LENGTH = 22;
 const PLACEHOLDER_PREFIX = "chopin_ai_";
 /**
  * What a Claude sign-in's stand-in starts with after the prefix: the mark of Claude's OAuth tokens,
@@ -141,12 +145,19 @@ export type AiAuthorized = {
 	headers?: Record<string, string>;
 };
 
+/**
+ * One provider as a launch is given it, and which of its person's connections of that provider it
+ * stands for (`account`, see `accountId`), which only the agent connection hands on, and only to a
+ * client that offered `account-ids`.
+ */
+export type AiLaunchGrant = AiProviderGrant & { account: string };
+
 /** What a launch is handed: `launchToken` stays with its runner, `grants` go to its agent. */
 export type AiLaunchGrants = {
 	launchId: string;
 	/** The launch's own credential, sent by its runner in `AI_LAUNCH_HEADER`; never its agent's. */
 	launchToken: string;
-	grants: AiProviderGrant[];
+	grants: AiLaunchGrant[];
 	withheld: AiWithheld[];
 	/**
 	 * The launch ended before it was handed out: its document was archived, its machine revoked or
@@ -466,6 +477,22 @@ function connection(record: AiCredentialRecord): string {
 	}`;
 }
 
+/**
+ * The id of the connection `record` is, for a launch's grant to name (`AiLaunchGrant.account`): an
+ * HMAC of the connection under `key`, a key of the deployment's own, cut to `ACCOUNT_LENGTH`
+ * base64url characters. Nothing of the credential can be read from it. It is the same for every
+ * launch, renewal and process of a deployment that keeps its key, a sign-in's token refreshes
+ * included, and new once the person connects, replaces or removes the provider. GitHub Copilot
+ * through the person's GitHub sign-in is one account however its row was saved, since a Chopin user
+ * is one GitHub account.
+ */
+function accountId(key: Uint8Array, record: AiCredentialRecord): string {
+	let identity = record.kind === "github-sign-in"
+		? `${record.userId}\n${record.provider}\ngithub-sign-in`
+		: connection(record);
+	return createHmac("sha256", key).update(identity).digest("base64url").slice(0, ACCOUNT_LENGTH);
+}
+
 /** A UUID of this deployment's own, derived from its key, which ChatGPT takes as the agent host. */
 function deploymentUuid(key: Uint8Array): string {
 	let bytes = new Uint8Array(hkdfSync("sha256", key, "", "chopin:ai-sign-in-host:v1", 16));
@@ -498,6 +525,8 @@ type UnsavedTokens = { tokens: SubscriptionTokens; sealed: Uint8Array };
 export class AiCredentials {
 	readonly #storage: StorageAdapter;
 	readonly #key: Promise<CryptoKey>;
+	/** What account ids are made with (see `accountId`). */
+	readonly #accountKey: Uint8Array;
 	readonly #origin: string;
 	readonly #clock: Clock;
 	readonly #githubToken: AiCredentialsOptions["githubToken"];
@@ -580,6 +609,7 @@ export class AiCredentials {
 		this.#key = imported(
 			new Uint8Array(hkdfSync("sha256", options.key, "", CREDENTIAL_CONTEXT, 32)),
 		);
+		this.#accountKey = new Uint8Array(hkdfSync("sha256", options.key, "", ACCOUNT_CONTEXT, 32));
 		this.#origin = options.origin;
 		this.#clock = options.clock ?? (() => new Date());
 		this.#githubToken = options.githubToken;
@@ -894,8 +924,9 @@ export class AiCredentials {
 
 	/**
 	 * Placeholders for one launch, one per provider its person can use now, stored before they are
-	 * returned. GitHub Copilot is given only when Copilot's answer about the person's GitHub token,
-	 * held until it lapses (see `#copilotAnswer`), says the account has access; otherwise it is
+	 * returned, each naming the connection it stands for (`account`, see `accountId`). GitHub Copilot
+	 * is given only when Copilot's answer about the person's GitHub token, held until it lapses (see
+	 * `#copilotAnswer`), says the account has access; otherwise it is
 	 * `withheld`, with the reason. A launch asks Copilot again only once that answer lapsed, or when it
 	 * is prepared again. A launch on a
 	 * document is prepared in the archive generation the document is open in when it begins, and its
@@ -942,13 +973,14 @@ export class AiCredentials {
 			let admitted = await this.#admitted(input, true, attempt > 0, steps);
 			mark = performance.now();
 			withheld = admitted.withheld;
-			let grants: AiProviderGrant[] = admitted.usable.map(record => ({
+			let grants: AiLaunchGrant[] = admitted.usable.map(record => ({
 				provider: record.provider,
 				baseUrl: aiBaseUrl(this.#origin, record.provider),
 				placeholder: record.provider === "claude"
 					? PLACEHOLDER_PREFIX + CLAUDE_TOKEN_MARK + randomBytes(22).toString("base64url")
 					: PLACEHOLDER_PREFIX + randomBytes(32).toString("base64url"),
 				keyVariable: AI_KEY_VARIABLES[record.provider],
+				account: accountId(this.#accountKey, record),
 			}));
 			let rows = this.#rows(launchId, launchDigest, input, generation, grants);
 			if (grants.length && !await this.#storage.aiPlaceholders.put(rows)) return cancelled();

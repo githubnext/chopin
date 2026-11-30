@@ -95,7 +95,8 @@ export type AttachOutcome =
 
 /**
  * The AI launches of a link's sessions, all for the person the link acts for. Given only to a
- * link whose client offered `ai-credentials`.
+ * link whose client offered `ai-credentials`. Their grants name each provider's `account` only for
+ * a client that offered `account-ids` too.
  */
 export type LinkAi = {
 	/**

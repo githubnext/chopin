@@ -120,6 +120,7 @@ client must then use none of them.
 | `ai-credentials`           | An [AI launch](#models-through-chopin) in `start` and `fork`, and an `ai` message whenever it changes: stand-ins for the person's own AI accounts, reached through Chopin     |
 | `ai-catalog`               | With `ai-credentials`, a [catalog launch](#listing-models-before-a-session) for the link, asked for with `ai-catalog`, that lists the account's models and runs none          |
 | `catalog-launches`         | With `ai-catalog`, each `ai-catalog`'s `catalogLaunch`, and a `capabilities` report naming the one it was [listed through](#when-the-persons-accounts-change)                 |
+| `account-ids`              | With `ai-credentials`, each granted provider's [`account`](#models-through-chopin): which of the person's connections of it the grant stands for                              |
 
 ### Pings
 
@@ -784,6 +785,16 @@ session is one launch, prepared before its `start` or `fork` and carried in `ai`
   agent's tools, so a stand-in copied out of them reaches nothing. `launch` and
   `expiresAt`, the launch's deadline in milliseconds since the epoch (12 hours
   after it began), are present exactly when `providers` is not empty.
+- With `account-ids` too, each of `providers` also carries `account`, in `start`, `fork`, `ai`
+  and `ai-catalog` alike (never in `withheld`): an opaque id of the person's connection of that
+  provider, 1 to 43 characters of `A`–`Z`, `a`–`z`, `0`–`9`, `_` and `-` (Chopin sends 22). It
+  is no credential, and none can be recovered from it. For the person the link acts for, two
+  providers with the same `provider` and `account` are the same connection: the id stays the same
+  across launches, renewals, links, machines, a subscription's token refreshes, and restarts and
+  redeploys of the same Chopin (one that keeps its `SESSION_ENCRYPTION_KEY`), and is new once the
+  person connects, replaces (even with the same key) or removes that provider. GitHub Copilot
+  through the person's GitHub sign-in is one account, so it keeps its id when they go back to it
+  from a token they connected instead. Without the feature no grant carries `account`.
 - A session whose person has no AI account Chopin can use (no Copilot seat and no
   key) is never started: Chopin sends no `start` or `fork` for it, and the turn that
   needed it says why, as a message from such a person is refused. A `start` or `fork`
@@ -861,18 +872,29 @@ through a catalog launch of the accounts as they are now:
 - With `catalog-launches` too, every `ai-catalog` carries `catalogLaunch`, an opaque id that is
   no credential, new with each one, renewals and one with no providers included. Name in
   `capabilities` the `catalogLaunch` whose grants its models were listed through, read with
-  them, never a list saved or read under another; on each new `catalogLaunch`, list the models
-  again through it and report them naming it, even when they are the same, since the client
-  can't tell a renewal from a change. A report counts only while the launch it names was handed
-  since the person's accounts last changed: one naming an earlier launch, one that arrives late
-  among them, and one naming none, the report sent on attach included, change nothing.
-  `catalogLaunch` without the feature is a `protocol` violation.
+  them, never a list saved or read under another (except as `account-ids` allows, below); on
+  each new `catalogLaunch`, list the models again through it and report them naming it, even when
+  they are the same, since the client can't tell a renewal from a change. A report counts only
+  while the launch it names was handed since the person's accounts last changed: one naming an
+  earlier launch, one that arrives late among them, and one naming none, the report sent on
+  attach included, change nothing. `catalogLaunch` without the feature is a `protocol` violation.
 - Without it, a report counts for the latest catalog launch handed when it arrives, never one
   that arrives before the first is handed or between a change and the launch handed for it. A
   report through the old launch that arrives after the new one was handed can't be told apart,
   so such a client needs `catalog-launches` to switch accounts reliably: until it reports again,
   the composer says _The machine needs an update to switch AI accounts._, a pick is refused in
   those words, and nothing waits for it.
+- With `account-ids` and `catalog-launches` both, a client may keep each list it read with the
+  `provider` and `account` pairs of the grant it read it through, across links and its own
+  restarts, to show the person's models the moment a new `ai-catalog` arrives. It may report a
+  list read under an earlier launch, naming the new `catalogLaunch`, only when every provider of
+  the new grant carries `account` and the list was read for exactly the same set of `provider`
+  and `account` pairs, none more and none fewer. It must still list the models through the new
+  launch and report what it reads, naming that launch, since an account's models can change
+  while the account stays. For a grant with any provider lacking `account`, or with a different
+  set, report nothing until that read, as without the feature. Chopin counts such a report as any
+  naming a launch handed since the person's accounts last changed, so a list kept from an account
+  they have since replaced or removed is never what the client offers.
 
 ### Stream parts
 

@@ -111,9 +111,11 @@ from before the change is not their `lastKnown` (in this process), and a choice 
 client's report as on attach. Its commands stay. Only a report made through a catalog launch
 prepared since the change counts again: a client that offers `catalog-launches` names the launch
 each report was listed through, and a late one through the old launch, or one naming none, changes
-nothing; for a client that doesn't, a report counts once the new launch has been handed, and the
-room is told it needs an update (`waiting.outdated`: _The machine needs an update to switch AI
-accounts._), with picks refused in those words and nothing waiting for it. See
+nothing (one that offers `account-ids` too may name a new launch for a list it read under an
+earlier one, only for exactly the same accounts); for a client that doesn't, a report counts once
+the new launch has been handed, and the room is told it needs an update (`waiting.outdated`: _The
+machine needs an update to switch AI accounts._), with picks refused in those words and nothing
+waiting for it. See
 [When the person's accounts change](agent-connection.md#when-the-persons-accounts-change).
 
 A turn that cannot read the choice at all (the catalog or the stored choice fails to load) never
@@ -1289,7 +1291,13 @@ Every launch is prepared by `handOut` (`apps/server/src/ai/launches.ts`), which
 calls `AiCredentials.launch()` for the person the launch runs for and turns its
 result into what the runner is handed: the launch credential, its deadline and
 one placeholder per granted provider with its base URL on the proxy and key
-variable, and what was withheld. A launch that would be given no provider is never
+variable, and what was withheld. Only for a client attached at `/api/v1/agent` that
+offers `account-ids` does it also name each provider's `account`, the person's
+connection of it (`accountId` in `apps/server/src/ai/credentials.ts`: an HMAC-SHA256 of
+the person, the provider and the connection, under a key derived from
+`SESSION_ENCRYPTION_KEY`, so it outlasts launches, restarts and redeploys that keep the
+key and is new once the person connects, replaces or removes the provider); a run on a
+paired machine is handed what it always was. A launch that would be given no provider is never
 handed out, so no agent starts on anything but the person's own accounts in Chopin,
 and the machine owner's own sign-ins and keys are never used in their place, on a
 shared machine or the person's own: `handOut` throws `AiLaunchRefused` with
