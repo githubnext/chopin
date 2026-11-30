@@ -594,8 +594,8 @@ migration was added.
 A message to the Planner leaves the composer at once, and the composer stays live while the Planner
 works. The browser shows it from its outbox (`apps/web/src/chat/delivery.ts`) as the person's own,
 saying Sending, until the server's entry for the same request ID arrives; from then it carries no
-mark, except while it waits in line: _Queued · 2_ (its place, `queuedLabel`) for everyone, then
-_Started_ and the time its turn began. Its sender's menu offers Edit (the words in place, Enter to
+mark, except while it waits in line: _Queued_ then _2nd in line_ (its place, `queuedLabel`, set apart
+by layout, never a glyph) for everyone, then _Started_ and the time its turn began. Its sender's menu offers Edit (the words in place, Enter to
 save) and Remove from queue until it starts. The outbox holds a message only for the browser's own
 connection: it sends one message at a time, oldest first, once the current connection's transcript
 has arrived, and only to a server that acknowledges sends. When `planner-not-attached`,
@@ -742,7 +742,7 @@ the last hour (`SAVER_TTL_MS`): one an agent gave through `/mcp` or
 Planner. The saver is kept in memory only; the person can still ask in Chat. A typed message
 waiting in line is unlike a Save: an explicit request, as mail in an outbox, it never expires and
 stays its sender's request when it starts; their access is checked again then (`Room.writes`), and
-one that waited more than a day says when it was sent (_Started … · waited since …_).
+one that waited more than a day says when it was sent (_Started …_ then _waited since …_).
 
 `create_document` reuses MCP's draft validation and
 creation transaction (`createDocument` in `apps/server/src/mcp/hosted.ts`),

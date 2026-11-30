@@ -32,12 +32,53 @@ let sentFormat: Intl.DateTimeFormat | undefined;
 export const LONG_WAIT_S = 24 * 60 * 60;
 
 /**
+ * Where a message stands in line, in pieces the mark sets apart by layout, never by a glyph between
+ * them: `state` (Queued, or Started and the time), then `detail` when there is one, then an edited
+ * tag. `spoken` is the same as one sentence, for a screen reader.
+ */
+export interface QueuedLabel {
+	state: string;
+	detail?: string;
+	edited: boolean;
+	spoken: string;
+}
+
+const ORDINAL_WORDS = [
+	"first",
+	"second",
+	"third",
+	"fourth",
+	"fifth",
+	"sixth",
+	"seventh",
+	"eighth",
+	"ninth",
+	"tenth",
+];
+const ORDINAL_SUFFIX: Partial<Record<Intl.LDMLPluralRule, string>> = {
+	one: "st",
+	two: "nd",
+	few: "rd",
+};
+let ordinalRules: Intl.PluralRules | undefined;
+
+/** A place in line as it is shown: 1st, 2nd, 3rd, 11th, 22nd. */
+export function ordinal(place: number): string {
+	ordinalRules ??= new Intl.PluralRules("en-US", { type: "ordinal" });
+	return `${place}${ORDINAL_SUFFIX[ordinalRules.select(place)] ?? "th"}`;
+}
+
+/** A place in line as it is said: first to tenth in words, then as it is shown. */
+function spokenOrdinal(place: number): string {
+	return ORDINAL_WORDS[place - 1] ?? ordinal(place);
+}
+
+/**
  * What a message to the Planner says at its line's end about the line of messages waiting for it
- * (`Chat.Queued`): Queued and its place while it waits (1 starts next), with edited once its words
- * were changed; then Started and the time its own turn began, and, when it waited longer than a day
- * (`LONG_WAIT_S`), when it was sent (`sent`), since a typed message waits for as long as it takes
- * and never expires. `spoken` is what a screen reader hears. Nothing for a message that never
- * waited.
+ * (`Chat.Queued`): Queued and its place while it waits (1st in line starts next), with an edited
+ * tag once its words were changed; then Started and the time its own turn began, and, when it waited
+ * longer than a day (`LONG_WAIT_S`), when it was sent (`sent`), since a typed message waits for as
+ * long as it takes and never expires. Nothing for a message that never waited.
  */
 export function queuedLabel(
 	queued: Chat.Queued,
@@ -55,18 +96,22 @@ export function queuedLabel(
 		});
 		return sentFormat.format(new Date(seconds * 1000));
 	},
-): { shown: string; spoken: string } | undefined {
+): QueuedLabel | undefined {
 	if (queued.position !== undefined && queued.held) {
 		return {
-			shown: "Queued · checking access",
+			state: "Queued",
+			detail: "checking access",
+			edited: false,
 			spoken: "Queued, waiting while its sender's access is checked",
 		};
 	}
 	if (queued.position !== undefined) {
 		let edited = queued.edited !== undefined;
 		return {
-			shown: `Queued · ${queued.position}${edited ? " · edited" : ""}`,
-			spoken: `Queued, number ${queued.position} in line${edited ? ", edited" : ""}`,
+			state: "Queued",
+			detail: `${ordinal(queued.position)} in line`,
+			edited,
+			spoken: `Queued, ${spokenOrdinal(queued.position)} in line${edited ? ", edited" : ""}`,
 		};
 	}
 	if (queued.started !== undefined) {
@@ -74,11 +119,13 @@ export function queuedLabel(
 		if (sent !== undefined && queued.started - sent > LONG_WAIT_S) {
 			let since = day(sent);
 			return {
-				shown: `Started ${at} · waited since ${since}`,
+				state: `Started ${at}`,
+				detail: `waited since ${since}`,
+				edited: false,
 				spoken: `Waited in line since ${since}, started at ${at}`,
 			};
 		}
-		return { shown: `Started ${at}`, spoken: `Waited in line, started at ${at}` };
+		return { state: `Started ${at}`, edited: false, spoken: `Waited in line, started at ${at}` };
 	}
 	return undefined;
 }

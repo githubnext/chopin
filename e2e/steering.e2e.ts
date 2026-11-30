@@ -627,7 +627,9 @@ test("a machine that takes no message mid-run keeps one sent while it works in l
 		let waiting = message(page, "cover the rollback too");
 		await expect(waiting).toHaveCount(1);
 		await expectChatValue(input, "");
-		await expect(waiting.locator('[data-chat-queued="waiting"]')).toContainText("Queued · 1");
+		await expect(waiting.locator('[data-chat-queued="waiting"] [aria-hidden]')).toHaveText(
+			"Queued 1st in line",
+		);
 		await expect(chat(page).locator("[data-quiet-note]")).toHaveCount(0);
 		await expect(waiting.locator("[data-chat-failed]")).toHaveCount(0);
 		expect(planner.steered).toEqual([]);
@@ -636,7 +638,9 @@ test("a machine that takes no message mid-run keeps one sent while it works in l
 		// Still waiting, once, after a reload: it was kept with its place.
 		await page.reload();
 		await ready(page);
-		await expect(waiting.locator('[data-chat-queued="waiting"]')).toContainText("Queued · 1");
+		await expect(waiting.locator('[data-chat-queued="waiting"] [aria-hidden]')).toHaveText(
+			"Queued 1st in line",
+		);
 
 		// The running turn ends; the waiting message starts its own, and says when it did.
 		planner.release();
@@ -660,8 +664,12 @@ test("its sender edits a queued message in place and takes another out of the li
 		await say(page, "second ask");
 		let first = message(page, "first ask");
 		let second = message(page, "second ask");
-		await expect(first.locator('[data-chat-queued="waiting"]')).toContainText("Queued · 1");
-		await expect(second.locator('[data-chat-queued="waiting"]')).toContainText("Queued · 2");
+		await expect(first.locator('[data-chat-queued="waiting"] [aria-hidden]')).toHaveText(
+			"Queued 1st in line",
+		);
+		await expect(second.locator('[data-chat-queued="waiting"] [aria-hidden]')).toHaveText(
+			"Queued 2nd in line",
+		);
 
 		// Edit opens the words in place; Enter saves them and keeps the place in line.
 		await first.hover();
@@ -674,8 +682,9 @@ test("its sender edits a queued message in place and takes another out of the li
 		await field.fill("first ask, sharper");
 		await field.press("Enter");
 		let edited = message(page, "first ask, sharper");
-		await expect(edited.locator('[data-chat-queued="waiting"]')).toContainText("Queued · 1");
-		await expect(edited.locator('[data-chat-queued="waiting"]')).toContainText("edited");
+		await expect(edited.locator('[data-chat-queued="waiting"] [aria-hidden]')).toHaveText(
+			"Queued 1st in line edited",
+		);
 
 		// Remove from queue takes the second out of the line and the transcript.
 		await second.hover();
