@@ -37,6 +37,10 @@
 			"types": "./ai-usage.ts",
 			"default": "./ai-usage.ts"
 		},
+		"./decision-inbox": {
+			"types": "./decision-inbox.ts",
+			"default": "./decision-inbox.ts"
+		},
 		"./commands": {
 			"types": "./commands.ts",
 			"default": "./commands.ts"
