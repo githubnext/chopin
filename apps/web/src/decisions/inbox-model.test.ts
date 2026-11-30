@@ -48,7 +48,6 @@ function card(
 		unanswered: 1,
 		status: "open",
 		origin: "planner",
-		revision: 1,
 		draft: false,
 		canAnswer: true,
 		seen: false,
@@ -317,6 +316,23 @@ describe("the inbox view", () => {
 			status: "ready",
 		});
 		expect(view.kind).toBe("saving");
+	});
+
+	test("a listed card its read still cannot find says so, and offers the next findable one", () => {
+		let view = inboxView({
+			cards,
+			key: "doc-a/b",
+			status: "ready",
+			unfound: new Set(["doc-a/b", "doc-a/c"]),
+		});
+		expect(view.kind === "unfound" && [view.next?.id, view.total]).toEqual(["d", 5]);
+		let last = inboxView({
+			cards: [cards[0]!],
+			key: "doc-a/a",
+			status: "ready",
+			unfound: new Set(["doc-a/a"]),
+		});
+		expect(last.kind === "unfound" && last.next).toBeUndefined();
 	});
 
 	test("an address that was never open says so, and offers the newest", () => {

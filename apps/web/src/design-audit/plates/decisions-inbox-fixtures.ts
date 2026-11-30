@@ -185,7 +185,6 @@ function card(fixture: Fixture, now: Date): DecisionInboxCard {
 			: { askedAt: new Date(now.getTime() - fixture.minutes * 60_000).toISOString() }),
 		origin: fixture.origin ?? "planner",
 		...(fixture.askedBy ? { askedBy: fixture.askedBy } : {}),
-		revision: 3,
 		draft: false,
 		canAnswer: true,
 		seen: fixture.seen ?? false,
@@ -252,7 +251,7 @@ export function inboxFixtureDetail(card: DecisionInboxCard): DecisionInboxDetail
 		})),
 	};
 	return {
-		card,
+		card: { ...card, revision: 3 },
 		definition,
 		model: Array.from(create(definition).toBinary()),
 		meta: {

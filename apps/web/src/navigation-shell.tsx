@@ -301,9 +301,7 @@ export function NavigationShell(
 	// Kept by a component loaded after first paint; until it is, the list reads as loading.
 	let [inbox, setInbox] = useState<DecisionInbox>();
 	let [decisionQuery, setDecisionQuery] = useState("");
-	let [decisionSearchOpen, setDecisionSearchOpen] = useState(false);
 	let [decisionPages, setDecisionPages] = useState(1);
-	let decisionSearch = useRef<HTMLInputElement>(null);
 	let [dialog, setDialog] = useState<
 		| "add"
 		| "new"
@@ -908,7 +906,7 @@ export function NavigationShell(
 	};
 	let dismissDialog = () => setDialog(undefined);
 	let [sidebarShortcut, setSidebarShortcut] = useState<string>();
-	let [decisionsShortcut, setDecisionsShortcut] = useState<string>();
+	let [modeShortcuts, setModeShortcuts] = useState<Partial<Record<SidebarMode, string>>>({});
 	let sidebarTrigger = useMemo(() => ({
 		buttonRef: openerRef,
 		claim: claimTrigger,
@@ -922,17 +920,16 @@ export function NavigationShell(
 		else if (collapsed) showSidebar();
 	};
 	shortcutActions.current = {
-		search: () => {
-			if (sidebarMode !== "decisions" || catalogueMode === "archived") return showDialog("search");
-			revealSidebar();
-			setDecisionSearchOpen(true);
-			requestAnimationFrame(() => decisionSearch.current?.focus({ preventScroll: true }));
-		},
+		search: () => showDialog("search"),
 		"new-document": newDocument,
 		shortcuts: () => showDialog("shortcuts"),
-		"toggle-decisions": () => {
+		"show-decisions": () => {
 			revealSidebar();
-			setSidebarMode(sidebarMode === "decisions" ? "projects" : "decisions");
+			setSidebarMode("decisions");
+		},
+		"show-projects": () => {
+			revealSidebar();
+			setSidebarMode("projects");
 		},
 		"toggle-sidebar": () => {
 			if (mode === "drawer") return setDrawerOpen(true);
@@ -950,7 +947,10 @@ export function NavigationShell(
 			if (!live) return;
 			stop = module.listenForShortcuts(() => shortcutActions.current);
 			setSidebarShortcut(module.shortcutHint("toggle-sidebar"));
-			setDecisionsShortcut(module.shortcutHint("toggle-decisions"));
+			setModeShortcuts({
+				decisions: module.shortcutHint("show-decisions"),
+				projects: module.shortcutHint("show-projects"),
+			});
 		});
 		return () => {
 			live = false;
@@ -1005,12 +1005,12 @@ export function NavigationShell(
 			setDecisionPages(1);
 		},
 		onRetry: () => inbox?.reload(),
-		onSearchOpen: setDecisionSearchOpen,
-		onStep: (card: DecisionInboxCard) => navigate(decisionPath(card), { replace: true }),
+		// Along the list from the inbox, each card takes the one before it in history; from anywhere
+		// else the first step is a page of its own, so Back returns there.
+		onStep: (card: DecisionInboxCard) =>
+			navigate(decisionPath(card), { replace: route.page === "decisions" }),
 		pages: decisionPages,
 		query: decisionQuery,
-		searchOpen: decisionSearchOpen,
-		searchRef: decisionSearch,
 		status: inbox?.status ?? "loading",
 		unseen: card => inbox?.unseen(card) ?? false,
 	};
@@ -1060,7 +1060,7 @@ export function NavigationShell(
 				onCollapse={collapseSidebar}
 				onNewDocument={newDocument}
 				onSearch={() => showDialog("search")}
-				sidebarModeShortcut={decisionsShortcut}
+				sidebarModeShortcuts={modeShortcuts}
 			/>
 		</Suspense>
 	);

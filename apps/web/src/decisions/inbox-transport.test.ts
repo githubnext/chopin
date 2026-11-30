@@ -37,7 +37,7 @@ const DEFINITION: Definition = {
 
 function detail(revision = 3) {
 	return {
-		card: { id: "savings", revision } as DecisionInboxCard,
+		card: { id: "savings", revision } as DecisionInboxCard & { revision: number },
 		definition: DEFINITION,
 		model: Array.from(create(DEFINITION).toBinary()),
 	};

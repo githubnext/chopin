@@ -1216,6 +1216,14 @@
 	gap: calc(var(--spacing) * 0.5);
 }
 
+/* A sequence's keys are pressed one after the other, as the word between them says. */
+.shortcut-keys-then {
+	align-self: center;
+	padding-inline: var(--spacing);
+	font-size: var(--text-2xs);
+	color: var(--color-text-tertiary);
+}
+
 .shortcut-keys kbd {
 	display: inline-grid;
 	min-width: calc(var(--spacing) * 5);
@@ -1500,7 +1508,7 @@
 }
 
 /* A chosen row of a choice is tinted, never checked. */
-.app-menu-item[aria-checked="true"] {
+.app-menu-item[aria-selected="true"] {
 	background: var(--color-selected);
 	color: var(--color-text-primary);
 }
@@ -1588,13 +1596,13 @@
 	}
 }
 
-.account-theme-segment[aria-checked="true"] {
+.account-theme-segment[aria-selected="true"] {
 	background: var(--color-brand-wash);
 	color: var(--color-brand-ink);
 }
 
 /* Without weight, so the keyboard's focus ring takes the outline's place while it shows. */
-:where(.account-theme-segment[aria-checked="true"]) {
+:where(.account-theme-segment[aria-selected="true"]) {
 	outline: var(--edge-width) solid var(--color-brand);
 	outline-offset: calc(-1 * var(--edge-width));
 }

@@ -3,14 +3,14 @@
  * the inbox view in the main pane. Tokens only; the sidebar's own row roles are reused.
  */
 
-/* Search decisions, once used: a field in the action's place that filters the list. */
-.decisions-search {
+/* The list's filter: a field in the action row's place, the sidebar row's height. */
+.decisions-filter {
 	position: relative;
 	display: block;
 	color: var(--color-text-tertiary);
 }
 
-.decisions-search > svg {
+.decisions-filter > svg {
 	pointer-events: none;
 	position: absolute;
 	top: 50%;
@@ -18,7 +18,7 @@
 	transform: translateY(-50%);
 }
 
-.decisions-search input {
+.decisions-filter input {
 	width: 100%;
 	height: var(--project-sidebar-row);
 	padding-inline: calc(var(--project-sidebar-inset) * 2 + var(--icon-size-compact))
@@ -28,13 +28,21 @@
 	appearance: none;
 }
 
-.decisions-search input::-webkit-search-cancel-button {
+.decisions-filter input::-webkit-search-cancel-button {
 	-webkit-appearance: none;
 	appearance: none;
 }
 
-.decisions-search input::placeholder {
+.decisions-filter input::placeholder {
 	color: var(--color-text-tertiary);
+}
+
+/* The phone sheet's panel under the switch keeps the sheet page's column. */
+.documents-sheet-panel {
+	display: flex;
+	min-height: 0;
+	flex: 1;
+	flex-direction: column;
 }
 
 /* The list ---------------------------------------------------------------- */
@@ -385,7 +393,7 @@
 	color: var(--color-text-tertiary);
 }
 
-.decisions-inbox-up-next h2 {
+.decisions-inbox-up-next h3 {
 	margin: 0 0 calc(var(--spacing) * 2);
 	font-size: var(--text-xs);
 	font-weight: 500;

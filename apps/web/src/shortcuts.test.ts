@@ -6,6 +6,7 @@ import {
 	shortcutLabel,
 	shortcutPlatform,
 	SHORTCUTS,
+	startsSequence,
 } from "./shortcuts";
 
 import type { ShortcutContext, ShortcutKey } from "./shortcuts";
@@ -179,14 +180,32 @@ describe("matchShortcut", () => {
 		).toBeUndefined();
 	});
 
-	test("the sidebar switches between projects and decisions with ⌘⇧D, typing or not", () => {
-		expect(shortcutLabel("toggle-decisions", "mac")).toBe("⌘⇧D");
-		expect(shortcutLabel("toggle-decisions", "other")).toBe("Ctrl+Shift+D");
-		expect(matchShortcut(key("d", { metaKey: true, shiftKey: true }), "mac", typing))
-			.toBe("toggle-decisions");
-		expect(matchShortcut(key("D", { ctrlKey: true, shiftKey: true }), "other", idle))
-			.toBe("toggle-decisions");
-		expect(matchShortcut(key("d", { metaKey: true }), "mac", idle)).toBeUndefined();
+	test("the sidebar shows decisions with G then D and projects with G then P, as Linear goes", () => {
+		expect(shortcutLabel("show-decisions", "mac")).toBe("G then D");
+		expect(shortcutLabel("show-projects", "other")).toBe("G then P");
+		expect(shortcutKeys("show-decisions", "other")).toEqual(["G", "D"]);
+		expect(matchShortcut(key("d"), "mac", idle, "g")).toBe("show-decisions");
+		expect(matchShortcut(key("p"), "other", idle, "g")).toBe("show-projects");
+		// The second key alone, or after another key, is no shortcut.
+		expect(matchShortcut(key("d"), "mac", idle)).toBeUndefined();
+		expect(matchShortcut(key("d"), "mac", idle, "f")).toBeUndefined();
+	});
+
+	test("G then a key never fires in a field, with a modifier or with Shift", () => {
+		expect(startsSequence(key("g"), idle)).toBe(true);
+		expect(startsSequence(key("g"), typing)).toBe(false);
+		expect(startsSequence(key("g", { metaKey: true }), idle)).toBe(false);
+		expect(startsSequence(key("g", { altKey: true }), idle)).toBe(false);
+		expect(startsSequence(key("h"), idle)).toBe(false);
+		expect(matchShortcut(key("d"), "mac", typing, "g")).toBeUndefined();
+		expect(matchShortcut(key("d", { metaKey: true }), "mac", idle, "g")).toBeUndefined();
+		expect(matchShortcut(key("d", { ctrlKey: true }), "other", idle, "g")).toBeUndefined();
+		expect(matchShortcut(key("D", { shiftKey: true }), "mac", idle, "g")).toBeUndefined();
+		// The browsers' bookmark-all-tabs chord is left to the browser.
+		expect(matchShortcut(key("d", { metaKey: true, shiftKey: true }), "mac", idle))
+			.toBeUndefined();
+		expect(matchShortcut(key("d", { ctrlKey: true, shiftKey: true }), "other", idle))
+			.toBeUndefined();
 	});
 
 	test("the inbox's K and J are listed, and left to the inbox", () => {

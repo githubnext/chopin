@@ -1,23 +1,34 @@
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 
-import { DecisionRows, SidebarModeSwitch } from "../../decisions/decision-list";
+import {
+	DecisionFilter,
+	DecisionRows,
+	SidebarModePanel,
+	SidebarModeSwitch,
+} from "../../decisions/decision-list";
 import { DecisionInboxContext } from "../../decisions/inbox-context";
 import { cardKey, filterCards } from "../../decisions/inbox-model";
 import { parseDecisionPath } from "../../decisions/inbox-path";
 import DecisionInboxPage from "../../decisions/inbox-page";
 import { AuditPlate, StateLabel } from "../frame";
 import { inboxFixtureCards, inboxFixtureDetail } from "./decisions-inbox-fixtures";
+import { auditChannel, auditProject, AuditSidebarProject } from "./document-fixtures";
 
 import type { ReactNode } from "react";
 import type { DecisionInboxCard } from "@chopin/protocol/decision-inbox";
 import type { DecisionInboxHost } from "../../decisions/inbox-context";
 import type { DecisionRoute } from "../../decisions/inbox-path";
+import type { SidebarMode } from "../../decisions/sidebar-mode";
 import type { DecisionInbox, DecisionInboxStatus } from "../../decisions/use-decision-inbox";
 
 // The page's own clock reads the ages on the inbox, so the rows read theirs from the same moment.
 const NOW = new Date();
 const CARDS = inboxFixtureCards(NOW);
 const MANY = inboxFixtureCards(NOW, 30);
+const PROJECT_DOCUMENTS = [
+	auditChannel("verify-order-list", "Verify order list", { unansweredDecisions: 1 }),
+	auditChannel("verify-create-order", "Verify create order", { unansweredDecisions: 2 }),
+];
 
 function noop() {}
 
@@ -29,10 +40,60 @@ function Sidebar({ children }: { children: ReactNode }) {
 	);
 }
 
+/** The switch over the panel it shows, as the sidebar draws them. */
+function SwitchSpecimen(
+	{ count, mode, onMode = noop }: {
+		count?: number;
+		mode: SidebarMode;
+		onMode?: (mode: SidebarMode) => void;
+	},
+) {
+	let panel = useId();
+	return (
+		<Sidebar>
+			<SidebarModeSwitch count={count} mode={mode} onMode={onMode} panel={panel} />
+			<SidebarModePanel id={panel} mode={mode}>
+				<div className="px-2">
+					{mode === "decisions"
+						? (
+							<DecisionRows
+								cards={count === undefined ? [] : CARDS.slice(0, 2)}
+								now={NOW}
+								onPages={noop}
+								onRetry={noop}
+								pages={1}
+								query=""
+								status={count === undefined ? "loading" : "ready"}
+								total={count === undefined ? 0 : 2}
+								unseen={card => !card.seen}
+							/>
+						)
+						: (
+							<AuditSidebarProject
+								entry={auditProject({ channels: PROJECT_DOCUMENTS, status: "ready" })}
+							/>
+						)}
+				</div>
+			</SidebarModePanel>
+		</Sidebar>
+	);
+}
+
 function Rows(
-	{ cards, currentKey, onPages = noop, pages = 1, query = "", status = "ready", total }: {
+	{
+		cards,
+		currentKey,
+		filter,
+		onPages = noop,
+		pages = 1,
+		query = "",
+		status = "ready",
+		total,
+	}: {
 		cards: readonly DecisionInboxCard[];
 		currentKey?: string;
+		/** The list's filter field above it, holding `query`. */
+		filter?: (query: string) => void;
 		onPages?: (pages: number) => void;
 		pages?: number;
 		query?: string;
@@ -43,6 +104,7 @@ function Rows(
 	return (
 		<Sidebar>
 			<div className="px-2 py-2">
+				{filter && <DecisionFilter onQuery={filter} query={query} />}
 				<DecisionRows
 					cards={cards}
 					currentKey={currentKey}
@@ -65,10 +127,12 @@ function Rows(
  * address, and a saved card leaves its list, as they do in the navigation.
  */
 function InboxSpecimen(
-	{ cardId, cards: initial = CARDS, label }: {
+	{ cardId, cards: initial = CARDS, label, unreadable }: {
 		cardId?: string;
 		cards?: readonly DecisionInboxCard[];
 		label: string;
+		/** A listed card whose own read finds nothing, as when it closed between the two reads. */
+		unreadable?: string;
 	},
 ) {
 	let [cards, setCards] = useState(initial);
@@ -99,12 +163,13 @@ function InboxSpecimen(
 					channelRevision: 8,
 				}),
 				detail: async (channelId, id) => {
+					if (id === unreadable) return undefined;
 					let card = cards.find(value => value.channelId === channelId && value.id === id);
 					return card && inboxFixtureDetail(card);
 				},
 			},
 		};
-	}, [cards]);
+	}, [cards, unreadable]);
 	return (
 		<div aria-label={label} className="design-audit-inbox-frame" role="group">
 			<DecisionInboxContext.Provider value={host}>
@@ -117,6 +182,7 @@ function InboxSpecimen(
 export function DecisionsInboxPlate() {
 	let [mode, setMode] = useState<"projects" | "decisions">("decisions");
 	let [pages, setPages] = useState(1);
+	let [query, setQuery] = useState("verify create");
 	let current = CARDS[1]!;
 	return (
 		<AuditPlate
@@ -127,21 +193,15 @@ export function DecisionsInboxPlate() {
 			<div className="design-audit-inbox-grid">
 				<div>
 					<StateLabel>Switch, Decisions chosen</StateLabel>
-					<Sidebar>
-						<SidebarModeSwitch count={CARDS.length} mode={mode} onMode={setMode} />
-					</Sidebar>
+					<SwitchSpecimen count={CARDS.length} mode={mode} onMode={setMode} />
 				</div>
 				<div>
 					<StateLabel>Switch, Projects chosen</StateLabel>
-					<Sidebar>
-						<SidebarModeSwitch count={CARDS.length} mode="projects" onMode={noop} />
-					</Sidebar>
+					<SwitchSpecimen count={CARDS.length} mode="projects" />
 				</div>
 				<div>
 					<StateLabel>Switch, list not read yet</StateLabel>
-					<Sidebar>
-						<SidebarModeSwitch mode="decisions" onMode={noop} />
-					</Sidebar>
+					<SwitchSpecimen mode="decisions" />
 				</div>
 			</div>
 			<div className="design-audit-inbox-grid">
@@ -157,16 +217,17 @@ export function DecisionsInboxPlate() {
 				</div>
 				<div className="design-audit-inbox-stack">
 					<div>
-						<StateLabel>Search</StateLabel>
+						<StateLabel>Filter</StateLabel>
 						<Rows
-							cards={filterCards(CARDS, "verify create")}
-							query="verify create"
+							cards={filterCards(CARDS, query)}
+							filter={setQuery}
+							query={query}
 							total={CARDS.length}
 						/>
 					</div>
 					<div>
-						<StateLabel>Search, nothing matches</StateLabel>
-						<Rows cards={[]} query="refund" total={CARDS.length} />
+						<StateLabel>Filter, nothing matches</StateLabel>
+						<Rows cards={[]} filter={noop} query="refund" total={CARDS.length} />
 					</div>
 					<div>
 						<StateLabel>Loading</StateLabel>
@@ -190,6 +251,14 @@ export function DecisionsInboxPlate() {
 				<div>
 					<StateLabel>Inbox, a card that isn't open</StateLabel>
 					<InboxSpecimen cardId="answered-already" label="Inbox specimen, not open" />
+				</div>
+				<div>
+					<StateLabel>Inbox, a listed card that can't be read</StateLabel>
+					<InboxSpecimen
+						cardId={CARDS[2]!.id}
+						label="Inbox specimen, can't be found"
+						unreadable={CARDS[2]!.id}
+					/>
 				</div>
 				<div>
 					<StateLabel>Inbox, no open decisions</StateLabel>

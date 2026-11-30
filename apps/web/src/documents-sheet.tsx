@@ -30,7 +30,12 @@ import {
 	recentDocuments,
 } from "./documents-sheet-model";
 import { canManageProject, documentDestination } from "./navigation-model";
-import { DecisionRows, SidebarModeSwitch, switchCount } from "./decisions/decision-list";
+import {
+	DecisionRows,
+	SidebarModePanel,
+	SidebarModeSwitch,
+	switchCount,
+} from "./decisions/decision-list";
 import { filterCards } from "./decisions/inbox-model";
 import { decisionPath } from "./decisions/inbox-path";
 
@@ -145,6 +150,7 @@ export function DocumentsSheet(
 	let back = useRef<HTMLButtonElement>(null);
 	let archivedRow = useRef<HTMLButtonElement>(null);
 	let projectListId = useId();
+	let panelId = useId();
 	let entry = sorted.find(value => value.project.repositoryId === chosenId)
 		?? sorted.find(value => value.project.repositoryId === activeRepositoryId)
 		?? sorted.find(value => value.project.available)
@@ -330,6 +336,7 @@ export function DocumentsSheet(
 											count={switchCount(decisions)}
 											mode={decisionsMode ? "decisions" : "projects"}
 											onMode={onSidebarModeChange}
+											panel={panelId}
 											placement="sheet"
 										/>
 									)}
@@ -341,168 +348,188 @@ export function DocumentsSheet(
 										<CloseIcon aria-hidden="true" size={16} />
 									</Drawer.Close>
 								</header>
-								{!decisionsMode && (
-									<div className="documents-sheet-head">
-										<button
-											aria-controls={switching ? projectListId : undefined}
-											aria-expanded={switching}
-											aria-label={`Project: ${label}`}
-											className="documents-sheet-project"
-											onClick={() => setSwitching(value => !value)}
-											type="button"
-										>
-											<DocumentIcon aria-hidden="true" />
-											<span className="truncate">{label}</span>
-											<ChevronIcon
-												aria-hidden="true"
-												className="documents-sheet-project-chevron"
-												data-open={switching || undefined}
-												size={16}
-											/>
-										</button>
-									</div>
-								)}
-								{switching && !decisionsMode && (
-									<ul aria-label="Projects" className="documents-sheet-projects" id={projectListId}>
-										{sorted.map(value => {
-											let selected = value === entry;
-											let name = `${value.project.repositoryOwner}/${value.project.repositoryName}`;
-											return (
-												<li key={value.project.repositoryId}>
-													<button
-														aria-pressed={selected}
-														className="documents-sheet-option"
-														onClick={() => {
-															setChosenId(value.project.repositoryId);
-															setSwitching(false);
-														}}
-														type="button"
-													>
-														<span className="truncate">{name}</span>
-														{selected && <CheckIcon aria-hidden="true" size={18} />}
-													</button>
-												</li>
-											);
-										})}
-										<li>
+								<SidebarModePanel
+									id={panelId}
+									mode={decisionsMode ? "decisions" : "projects"}
+									placement="sheet"
+								>
+									{!decisionsMode && (
+										<div className="documents-sheet-head">
 											<button
-												className="documents-sheet-option"
-												onClick={onAddProject}
+												aria-controls={switching ? projectListId : undefined}
+												aria-expanded={switching}
+												aria-label={`Project: ${label}`}
+												className="documents-sheet-project"
+												onClick={() => setSwitching(value => !value)}
+												type="button"
+											>
+												<DocumentIcon aria-hidden="true" />
+												<span className="truncate">{label}</span>
+												<ChevronIcon
+													aria-hidden="true"
+													className="documents-sheet-project-chevron"
+													data-open={switching || undefined}
+													size={16}
+												/>
+											</button>
+										</div>
+									)}
+									{switching && !decisionsMode && (
+										<ul
+											aria-label="Projects"
+											className="documents-sheet-projects"
+											id={projectListId}
+										>
+											{sorted.map(value => {
+												let selected = value === entry;
+												let name =
+													`${value.project.repositoryOwner}/${value.project.repositoryName}`;
+												return (
+													<li key={value.project.repositoryId}>
+														<button
+															aria-pressed={selected}
+															className="documents-sheet-option"
+															onClick={() => {
+																setChosenId(value.project.repositoryId);
+																setSwitching(false);
+															}}
+															type="button"
+														>
+															<span className="truncate">{name}</span>
+															{selected && <CheckIcon aria-hidden="true" size={18} />}
+														</button>
+													</li>
+												);
+											})}
+											<li>
+												<button
+													className="documents-sheet-option"
+													onClick={onAddProject}
+													type="button"
+												>
+													<PlusIcon aria-hidden="true" size={18} />
+													<span>Add project</span>
+												</button>
+											</li>
+										</ul>
+									)}
+									{decisionsMode && decisions
+										? (
+											<DocumentsSheetSearch
+												label="Filter decisions"
+												onQuery={decisions.onQuery}
+												query={decisions.query}
+											/>
+										)
+										: <DocumentsSheetSearch onQuery={setQuery} query={query} />}
+									<div className="documents-sheet-scroll">
+										{decisionsMode && decisions && (
+											<DecisionRows
+												cards={filterCards(decisions.cards, decisions.query)}
+												currentKey={decisions.currentKey}
+												onOpen={card => onNavigate(card.channelId, decisionPath(card))}
+												onPages={decisions.onPages}
+												onRetry={decisions.onRetry}
+												pages={decisions.pages}
+												placement="sheet"
+												query={decisions.query}
+												status={decisions.status}
+												total={decisions.cards.length}
+												unseen={decisions.unseen}
+											/>
+										)}
+										{!decisionsMode && recents.length > 0 && (
+											<section
+												aria-label="Recent"
+												className="documents-sheet-section"
+												data-recent=""
+											>
+												<h3 className="documents-sheet-heading">Recent</h3>
+												<ul className="documents-sheet-recents">
+													{recents.map(channel => {
+														let path = documentDestination(projects, channel.id);
+														return (
+															<li key={channel.id}>
+																<a
+																	className="documents-sheet-recent"
+																	href={path}
+																	onClick={follow(channel.id, path)}
+																>
+																	<span className="documents-sheet-recent-title">
+																		{channel.title}
+																	</span>
+																</a>
+															</li>
+														);
+													})}
+												</ul>
+											</section>
+										)}
+										{!decisionsMode && (
+											<section aria-label="Documents" className="documents-sheet-section">
+												{recents.length > 0 && (
+													<h3 className="documents-sheet-heading">Documents</h3>
+												)}
+												{tree(false)}
+											</section>
+										)}
+										<ul className="documents-sheet-list documents-sheet-footer-list">
+											<li className="documents-sheet-row">
+												<button
+													className="documents-sheet-link"
+													onClick={() => showPage("archived")}
+													ref={archivedRow}
+													type="button"
+												>
+													<ArchiveIcon aria-hidden="true" className="documents-sheet-row-icon" />
+													<span className="truncate">Archived</span>
+													<ChevronIcon aria-hidden="true" className="ml-auto" size={16} />
+												</button>
+											</li>
+											<li
+												className="documents-sheet-row"
+												data-current={machinesCurrent || undefined}
+											>
+												<MachinesEntry current={machinesCurrent} placement="sheet" />
+											</li>
+											<li
+												className="documents-sheet-row"
+												data-current={aiAccountsCurrent || undefined}
+											>
+												<AiAccountsEntry current={aiAccountsCurrent} placement="sheet" />
+											</li>
+											<li className="documents-sheet-row">
+												<button
+													aria-haspopup="dialog"
+													className="documents-sheet-link"
+													onClick={() => setAccount(true)}
+													type="button"
+												>
+													<Face decorative handle={user.login} size={24} titled={false} />
+													<span className="truncate">{user.login}</span>
+												</button>
+											</li>
+										</ul>
+									</div>
+									{project && canManage && !decisionsMode && (
+										<div className="documents-sheet-actions">
+											<button
+												aria-busy={!!phase}
+												className="btn btn-md btn-primary documents-sheet-new"
+												disabled={!!phase}
+												onClick={() => onCreateDocument(project)}
 												type="button"
 											>
 												<PlusIcon aria-hidden="true" size={18} />
-												<span>Add project</span>
+												{phase === "creating"
+													? "Creating document…"
+													: phase
+													? "Opening document…"
+													: "New document"}
 											</button>
-										</li>
-									</ul>
-								)}
-								{decisionsMode && decisions
-									? (
-										<DocumentsSheetSearch
-											label="Search decisions"
-											onQuery={decisions.onQuery}
-											query={decisions.query}
-										/>
-									)
-									: <DocumentsSheetSearch onQuery={setQuery} query={query} />}
-								<div className="documents-sheet-scroll">
-									{decisionsMode && decisions && (
-										<DecisionRows
-											cards={filterCards(decisions.cards, decisions.query)}
-											currentKey={decisions.currentKey}
-											onOpen={card => onNavigate(card.channelId, decisionPath(card))}
-											onPages={decisions.onPages}
-											onRetry={decisions.onRetry}
-											pages={decisions.pages}
-											placement="sheet"
-											query={decisions.query}
-											status={decisions.status}
-											total={decisions.cards.length}
-											unseen={decisions.unseen}
-										/>
+										</div>
 									)}
-									{!decisionsMode && recents.length > 0 && (
-										<section aria-label="Recent" className="documents-sheet-section" data-recent="">
-											<h3 className="documents-sheet-heading">Recent</h3>
-											<ul className="documents-sheet-recents">
-												{recents.map(channel => {
-													let path = documentDestination(projects, channel.id);
-													return (
-														<li key={channel.id}>
-															<a
-																className="documents-sheet-recent"
-																href={path}
-																onClick={follow(channel.id, path)}
-															>
-																<span className="documents-sheet-recent-title">
-																	{channel.title}
-																</span>
-															</a>
-														</li>
-													);
-												})}
-											</ul>
-										</section>
-									)}
-									{!decisionsMode && (
-										<section aria-label="Documents" className="documents-sheet-section">
-											{recents.length > 0 && <h3 className="documents-sheet-heading">Documents</h3>}
-											{tree(false)}
-										</section>
-									)}
-									<ul className="documents-sheet-list documents-sheet-footer-list">
-										<li className="documents-sheet-row">
-											<button
-												className="documents-sheet-link"
-												onClick={() => showPage("archived")}
-												ref={archivedRow}
-												type="button"
-											>
-												<ArchiveIcon aria-hidden="true" className="documents-sheet-row-icon" />
-												<span className="truncate">Archived</span>
-												<ChevronIcon aria-hidden="true" className="ml-auto" size={16} />
-											</button>
-										</li>
-										<li className="documents-sheet-row" data-current={machinesCurrent || undefined}>
-											<MachinesEntry current={machinesCurrent} placement="sheet" />
-										</li>
-										<li
-											className="documents-sheet-row"
-											data-current={aiAccountsCurrent || undefined}
-										>
-											<AiAccountsEntry current={aiAccountsCurrent} placement="sheet" />
-										</li>
-										<li className="documents-sheet-row">
-											<button
-												aria-haspopup="dialog"
-												className="documents-sheet-link"
-												onClick={() => setAccount(true)}
-												type="button"
-											>
-												<Face decorative handle={user.login} size={24} titled={false} />
-												<span className="truncate">{user.login}</span>
-											</button>
-										</li>
-									</ul>
-								</div>
-								{project && canManage && !decisionsMode && (
-									<div className="documents-sheet-actions">
-										<button
-											aria-busy={!!phase}
-											className="btn btn-md btn-primary documents-sheet-new"
-											disabled={!!phase}
-											onClick={() => onCreateDocument(project)}
-											type="button"
-										>
-											<PlusIcon aria-hidden="true" size={18} />
-											{phase === "creating"
-												? "Creating document…"
-												: phase
-												? "Opening document…"
-												: "New document"}
-										</button>
-									</div>
-								)}
+								</SidebarModePanel>
 							</section>
 							<section
 								aria-hidden={page === "archived" ? undefined : "true"}
