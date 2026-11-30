@@ -2029,7 +2029,8 @@ Each call takes one `operation`:
   instruction from this document stopped it, and the instruction starts as the
   next turn (`started: true, interrupted: true`). A person's own request there
   (their message, a person's `invoke_planner` call, Retry, comment note or
-  Build, or a turn a person's message was given to) is never cut short: the
+  Build, or a turn a person's message was given to) is never cut short, nor is a
+  turn handing saved Decision answers to the Planner, whoever answered: the
   instruction waits right behind it, or behind a person's turn or earlier
   instruction already waiting, and starts when that ends (`started: false,
   queued: true`); a person's message sent while an instruction waits to start

@@ -350,6 +350,27 @@ test("Chopin's own turns are stopped three times in a row at most; the next is l
 	expect(h.aborts()).toBe(4);
 });
 
+test("a turn handing over Decision answers a person saved is theirs, which an instruction waits behind", async () => {
+	let h = harness();
+	let requester = { userId: "U_ana", handle: "ana", stands: () => true };
+	await Chat.instruct(h.context, "chopin", "Act on the saved answer.", '@ana answered "Split?"', {
+		notice: ulid(),
+		requester,
+		answered: "ana",
+	});
+	await until(() => h.prompts.length === 1);
+	expect((await instruct(h, "Add rate limiting.")).placed).toEqual({
+		kind: "queued",
+		behind: "ana",
+	});
+	await Bun.sleep(10);
+	expect(h.aborts()).toBe(0);
+	h.emit("session.idle");
+	await until(() => h.prompts.length === 2);
+	expect(h.prompts[1]).toBe("@bo: Add rate limiting.");
+	await finish(h);
+});
+
 test("an automatic follow-up an MCP caller asked for is not a person's own request: an instruction stops it", async () => {
 	let h = harness();
 	expect(

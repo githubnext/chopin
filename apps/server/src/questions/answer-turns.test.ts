@@ -7,6 +7,7 @@ import * as Room from "../plan/room";
 import * as Service from "../plan/service";
 import * as Rooms from "../rooms";
 import { openPlan } from "../testing/plan";
+import { harness } from "../chat/job-harness.test-fixtures";
 
 import { answerInstruction, answerTurns, SAVER_TTL_MS } from "./answer-turns";
 import * as Questions from "./service";
@@ -664,6 +665,58 @@ test("an answer an agent gave, or one handed over after a restart, makes the tur
 		'@lee answered "Agent\'s?"',
 	]);
 	expect(after.started.map(turn => turn.about?.requester)).toEqual([undefined, undefined]);
+});
+
+test("an agent's answer, as another document's orchestration gives it, is handed over in a turn its later instruction never stops", async () => {
+	let context = await opened();
+	let id = await captured(context);
+	let question = Store.get(context.plan.questions, id)!.definition.questions[0]!;
+	expect(
+		await Questions.answerDecision(context.plan, context.server, context.plan.id, {
+			decisionId: id,
+			revision: Store.get(context.plan.questions, id)!.revision,
+			resolver: "lee",
+			optionIds: [question.options[0]!.id],
+		}),
+	).toMatchObject({ ok: true });
+	let turns = composing(context);
+	let answers = answerTurns({ store: context.storage.decisionAnswers, ...turns, window: WINDOW });
+	cleanups.push(() => answers.close());
+	await answers.answered(context.plan.id, id, 1);
+	await answers.pending(context.plan.id);
+	let turn = turns.started[0]!;
+	expect(turn.about).toMatchObject({ answered: "lee" });
+	expect(turn.about?.requester).toBeUndefined();
+
+	// The document's Chat runs the turn; the orchestrating document then instructs it.
+	let h = harness(true, []);
+	await Chat.instruct(h.context, turn.handle, turn.text, turn.said, turn.about);
+	await until(() => h.prompts.length === 1);
+	let placed: Chat.Placed | undefined;
+	expect(
+		await Chat.invoke(
+			h.context,
+			{ id: "U_bo", login: "bo" },
+			"Add rate limiting.",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{
+				entryId: crypto.randomUUID(),
+				orchestrated: { source: "doc:root", from: "Whole app", interrupt: where => placed = where },
+			},
+		),
+	).toBeUndefined();
+	expect(placed).toEqual({ kind: "queued", behind: "lee" });
+	await Bun.sleep(10);
+	expect(h.aborts()).toBe(0);
+	h.emit("session.idle");
+	await until(() => h.prompts.length === 2);
+	expect(h.prompts[1]).toBe("@bo: Add rate limiting.");
+	h.emit("session.idle");
+	await until(() => !h.chat.busy);
+	await Chat.close(h.chat);
 });
 
 test("a turn carrying only people's Saves is the request of the earliest of them to save, alone", async () => {

@@ -748,7 +748,8 @@ reaches only unarchived top-level documents in the same repository whose
   does (`interrupted: true`) so the instruction starts next, and never steers.
   A person's own request there (a message, a person's `invoke_planner` call, a
   Retry, comment note or Build, or a turn a person's message was given to) is
-  never cut short: the instruction waits right behind it (`queued: true`) in
+  never cut short, nor is a turn handing saved Decision answers over (its answers
+  already count as delivered; `answered` on the instruction): the instruction waits right behind it (`queued: true`) in
   `chat.waiting`; a person's message sent meanwhile goes ahead of an instruction
   waiting to start. Instructions from one document run in the order sent: one
   never stops a turn an earlier one from the same document started, nor starts
