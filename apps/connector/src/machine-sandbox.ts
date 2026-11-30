@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { createWriteStream } from "node:fs";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { builtInRecipe, imageName, type ImageRecipe } from "./images";
+import { builtInRecipe, imageName, type ImageRecipe, incompleteCommand } from "./images";
 import {
 	guestProgram,
 	installNvx,
@@ -40,6 +40,17 @@ export function recipeFor(
 	from?: string,
 ): [string, ImageRecipe] {
 	let program = guestProgram(command[programAt(command)] ?? "", process.platform);
+	// Each is one line of the image's build, which stops at the first that fails.
+	for (let line of install ?? []) {
+		let why = incompleteCommand(line);
+		if (why) {
+			throw new NoRecipe(
+				`${option} ${
+					JSON.stringify(line)
+				} isn't a whole command: it ${why}. Give each ${option} one complete command, joining the lines of a longer one with ; or &&.`,
+			);
+		}
+	}
 	if (install?.length) {
 		return [program, { name: program, install, programs: [program], ...from ? { from } : {} }];
 	}

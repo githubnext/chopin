@@ -446,9 +446,11 @@ durable.
   `experiments/routes.ts`), telling an older connector to update whatever it says. Do not start an agent process outside the seam; tests of what the
   connector does around an agent use the host stand-in in `testing/host-sandbox.ts` and
   `testing/chopin-on-host.ts`, never built into `chopin`. A guest boots its agent's image, an EROFS
-  layer built once per recipe in a microVM (Node, pinned git packages, the agent at the version
-  this release pins or the owner's `--install` commands, and an account for the connector's own
-  user, which every guest runs as so shared files are its own), and is given exactly: the git
+  layer built once per recipe in a microVM on a sparse disk of its own (Node, pinned git packages,
+  a pinned C toolchain for its agents, the agent at the version this release pins or the owner's
+  `--install` commands, each a whole command that stops the build if it fails, and an account for
+  the connector's own user, which every guest runs as so shared files are its own), and is given
+  exactly: the git
   directory its repository is cloned from, read-only; for a Planner, the person's checkout,
   read-only, uncommitted files included; its token folder, read-only; its agents' state, written,
   on Chopin's AI accounts; the MCP bridge, one read-only file; and what the owner adds with

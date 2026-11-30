@@ -22,6 +22,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 import { privateAgentState } from "./ai-agent";
 import { clonePath } from "./checkouts";
 import { readConfig } from "./config";
+import { TOOLCHAIN_PACKAGES } from "./guest-packages";
 import { builtInRecipe, INSTALL_FROM, vmBuilder } from "./images";
 import { artifactsAt, UNSUPPORTED_LEAD } from "./nvx";
 import { AgentStore } from "./machine-store";
@@ -514,7 +515,7 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 	);
 
 	test(
-		"compiles and links C, and Rust, with the image's C toolchain",
+		"compiles and links C, C++ and Rust with the image's toolchain, which dpkg knows, on the layer's own glibc",
 		async () => {
 			let tokens = join(base, "runs", "vm-toolchain.tokens");
 			mkdirSync(tokens, { recursive: true });
@@ -527,8 +528,12 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 						`printf '%s\\n' '#include <stdio.h>' 'int main(void) { puts("hello from c"); return 0; }' > hello.c`,
 						"cc -o hello hello.c",
 						"./hello",
+						`printf '%s\\n' '#include <iostream>' 'int main() { std::cout << "hello from c++" << std::endl; }' > hello.cpp`,
+						"c++ -o hello-cpp hello.cpp",
+						"./hello-cpp",
 						"make --version | head -1",
 						"pkg-config --version",
+						"dpkg-query -W -f '${Package} ${Version}\\n' gcc g++ libc6 libc6-dev",
 					].join(" && "),
 				],
 				cwd: tokens,
@@ -537,9 +542,21 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 				own: [tokens],
 			});
 			expect({ code: c.code, err: c.err.replace(/^>>.*\n/gm, "") }).toEqual({ code: 0, err: "" });
-			let [hello, make, pkgConfig] = c.out.trim().split("\n");
-			expect([hello, make?.split(" ").slice(0, 2).join(" ")]).toEqual(["hello from c", "GNU Make"]);
+			let [hello, cpp, make, pkgConfig, ...packages] = c.out.trim().split("\n");
+			expect([hello, cpp, make?.split(" ").slice(0, 2).join(" ")]).toEqual([
+				"hello from c",
+				"hello from c++",
+				"GNU Make",
+			]);
 			expect(pkgConfig).toMatch(/^\d+\.\d+/);
+			// What it adds is in the image's dpkg status, and its libc6-dev is the layer's libc6's.
+			let glibc = TOOLCHAIN_PACKAGES.find(item => item.name === "libc6-dev")!.version;
+			expect(packages.toSorted()).toEqual([
+				`g++ ${TOOLCHAIN_PACKAGES.find(item => item.name === "g++")!.version}`,
+				`gcc ${TOOLCHAIN_PACKAGES.find(item => item.name === "gcc")!.version}`,
+				`libc6 ${glibc}`,
+				`libc6-dev ${glibc}`,
+			]);
 			// rustc links with cc, which the image's toolchain is.
 			let rust = await run({
 				command: ["hello-rust"],

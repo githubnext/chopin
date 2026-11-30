@@ -5,7 +5,17 @@
  * image is the same wherever it is built. Regenerated with the layer: the packages its manifest
  * lists are left out, and the rest of git's runtime dependencies come from the release's pockets.
  */
-export type GuestPackage = { name: string; version: string; path: string; sha256: string };
+export type GuestPackage = {
+	name: string;
+	version: string;
+	path: string;
+	sha256: string;
+	/**
+	 * The snapshot of the archive it is fetched from once the archive itself no longer has it, where
+	 * that is earlier than `UBUNTU_SNAPSHOT`: a version superseded before then.
+	 */
+	snapshot?: string;
+};
 
 export const GUEST_PACKAGES: readonly GuestPackage[] = [
 	{
@@ -318,13 +328,13 @@ export const BUILD_PACKAGES: readonly GuestPackage[] = [
 	},
 ];
 
-/** Where the packages are downloaded from. */
 /**
- * A C toolchain every agent image holds, as CI runners' and development containers' base images
- * do, for what builds native code (a Rust crate's linking, node-gyp, a Python wheel): gcc, binutils,
- * libc6-dev, make and pkg-config, with their dependencies the layer lacks or holds older. Unlike
- * the packages above, they are unpacked into the image's own root, where apt would put them. glibc's
- * come at the version of libc6-dev the release's pockets still hold, which replaces the layer's own.
+ * A C toolchain every agent image holds for its agents, as CI runners' and development containers'
+ * base images do, for what builds native code at run time (a Rust crate's linking, node-gyp, a
+ * Python wheel): gcc, g++, binutils, libc6-dev, make and pkg-config, with what they need that the
+ * layer lacks. Unlike the packages above, they are unpacked into the image's own root, where apt
+ * would put them, and recorded in its dpkg status. glibc's development packages are the layer's own
+ * libc6's version, which the build checks.
  */
 export const TOOLCHAIN_PACKAGES: readonly GuestPackage[] = [
 	{
@@ -368,6 +378,30 @@ export const TOOLCHAIN_PACKAGES: readonly GuestPackage[] = [
 		version: "4:15.2.0-5ubuntu1",
 		path: "pool/main/g/gcc-defaults/cpp-x86-64-linux-gnu_15.2.0-5ubuntu1_amd64.deb",
 		sha256: "18b35148f64d0bb17b5c34efa6bdeefa4df9ca122ba12130f7245bccd65a950a",
+	},
+	{
+		name: "g++",
+		version: "4:15.2.0-5ubuntu1",
+		path: "pool/main/g/gcc-defaults/g++_15.2.0-5ubuntu1_amd64.deb",
+		sha256: "2be84461c2f47fd7ce2cfea2e35d775d0e30582879bf1c0e80a1c22f92a2cdac",
+	},
+	{
+		name: "g++-15",
+		version: "15.2.0-16ubuntu1",
+		path: "pool/main/g/gcc-15/g++-15_15.2.0-16ubuntu1_amd64.deb",
+		sha256: "cb7771861d821e48d38253f2397217920d5cf8020ed9de8372a625d080dcc6be",
+	},
+	{
+		name: "g++-15-x86-64-linux-gnu",
+		version: "15.2.0-16ubuntu1",
+		path: "pool/main/g/gcc-15/g++-15-x86-64-linux-gnu_15.2.0-16ubuntu1_amd64.deb",
+		sha256: "8673a23519f570b4a5b4a663a9ce3b0e2f0be50c7250ce7fdae19eb064c3d6aa",
+	},
+	{
+		name: "g++-x86-64-linux-gnu",
+		version: "4:15.2.0-5ubuntu1",
+		path: "pool/main/g/gcc-defaults/g++-x86-64-linux-gnu_15.2.0-5ubuntu1_amd64.deb",
+		sha256: "45d8edc3e6775179bee9ecb0211727e3e8d53ee3caf4ddb2e1310ac28080053d",
 	},
 	{
 		name: "gcc",
@@ -418,34 +452,18 @@ export const TOOLCHAIN_PACKAGES: readonly GuestPackage[] = [
 		sha256: "eb5234bbafd976439625847599d48e7d3565827c5789df0b8f2581935acceadd",
 	},
 	{
-		name: "libc-bin",
-		version: "2.43-2ubuntu2.7",
-		path: "pool/main/g/glibc/libc-bin_2.43-2ubuntu2.7_amd64.deb",
-		sha256: "c0393ea4fa3c45cefe0351db369d3a4a459edc8045856f2e3612ca17e77b2797",
-	},
-	{
 		name: "libc-dev-bin",
-		version: "2.43-2ubuntu2.7",
-		path: "pool/main/g/glibc/libc-dev-bin_2.43-2ubuntu2.7_amd64.deb",
-		sha256: "1ecbef0e96b486714a5b5ecd638fd7dc4a70178f7b2530d58c9664f773eecef0",
-	},
-	{
-		name: "libc-gconv-modules-extra",
-		version: "2.43-2ubuntu2.7",
-		path: "pool/main/g/glibc/libc-gconv-modules-extra_2.43-2ubuntu2.7_amd64.deb",
-		sha256: "408ba056d39651c2489b59522a614276d7a96020c6a401e73cd0da7d771764b0",
-	},
-	{
-		name: "libc6",
-		version: "2.43-2ubuntu2.7",
-		path: "pool/main/g/glibc/libc6_2.43-2ubuntu2.7_amd64.deb",
-		sha256: "be83aefc14597fba683031a520f303950a7338b95d74decbe625faa51c49933e",
+		version: "2.43-2ubuntu2.3",
+		path: "pool/main/g/glibc/libc-dev-bin_2.43-2ubuntu2.3_amd64.deb",
+		sha256: "c3a76666e9831f02dcd594a8edb0105126a8e780889fb9659ab0610525844a4a",
+		snapshot: "20260815T120000Z",
 	},
 	{
 		name: "libc6-dev",
-		version: "2.43-2ubuntu2.7",
-		path: "pool/main/g/glibc/libc6-dev_2.43-2ubuntu2.7_amd64.deb",
-		sha256: "338a4f0c8fc38f1002447096c62cb412cfa3a5eab034857aec33e343d429551d",
+		version: "2.43-2ubuntu2.3",
+		path: "pool/main/g/glibc/libc6-dev_2.43-2ubuntu2.3_amd64.deb",
+		sha256: "f48da8b7bae5c05106034d54bf6c8ea2a54654f52e11bd75dc2b991d2ef24a49",
+		snapshot: "20260815T120000Z",
 	},
 	{
 		name: "libcc1-0",
@@ -544,6 +562,12 @@ export const TOOLCHAIN_PACKAGES: readonly GuestPackage[] = [
 		sha256: "7b5db6d895e16eaae240210781c239a74cb0199899e055eb5cefce7d9e0429d0",
 	},
 	{
+		name: "libstdc++-15-dev",
+		version: "15.2.0-16ubuntu1",
+		path: "pool/main/g/gcc-15/libstdc++-15-dev_15.2.0-16ubuntu1_amd64.deb",
+		sha256: "9a400597b1db45cf51238c9eb556e211ec092d363cfb7ebebac627750ba56433",
+	},
+	{
 		name: "libtsan2",
 		version: "16-20260322-1ubuntu1",
 		path: "pool/main/g/gcc-16/libtsan2_16-20260322-1ubuntu1_amd64.deb",
@@ -593,4 +617,21 @@ export const TOOLCHAIN_PACKAGES: readonly GuestPackage[] = [
 	},
 ];
 
+/** Where the packages are downloaded from. */
 export const UBUNTU_ARCHIVE = "https://archive.ubuntu.com/ubuntu/";
+
+/**
+ * Where a package is downloaded from once the archive has removed it, as it does an update's
+ * version when a newer one supersedes it: the archive as it was at `UBUNTU_SNAPSHOT`, when every
+ * package here but those naming an earlier `snapshot` was in it. The SHA-256 pins hold either way.
+ */
+export const UBUNTU_SNAPSHOT_ARCHIVE = "https://snapshot.ubuntu.com/ubuntu/";
+export const UBUNTU_SNAPSHOT = "20261130T000000Z";
+
+/** Where `item` is downloaded from: the archive, then its snapshot. */
+export function packageSources(item: GuestPackage): string[] {
+	return [
+		UBUNTU_ARCHIVE + item.path,
+		`${UBUNTU_SNAPSHOT_ARCHIVE}${item.snapshot ?? UBUNTU_SNAPSHOT}/${item.path}`,
+	];
+}
