@@ -342,14 +342,8 @@ function DecisionSystemEntry(
 }
 
 /** What one's own message waiting in line for the Planner can have done to it, until its turn starts. */
-export type QueuedActions = {
-	/** Saves new words for it, keeping its place; rejects with the server's reason. */
-	edit: (id: string, text: string) => Promise<void>;
-	/** Takes it out of the line and the transcript. */
-	cancel: (id: string) => void;
-	/** Sends the words of one's own message that may not have been read again, as a new message. */
-	sendAgain: (text: string) => void;
-};
+export type { QueuedActions } from "./queued-actions";
+import type { QueuedActions } from "./queued-actions";
 
 /** A leading @chopin is the Planner address; the prefix is drawn from `to`, so it is not shown twice. */
 let LEADING_MENTION = /^\s*@chopin\b[^\S\n]*/i;
@@ -385,6 +379,16 @@ function MessageBody(
 	let host = useRef<HTMLDivElement>(null);
 	// Open while one's own message waiting in line has its words changed, until it is saved.
 	let [editing, setEditing] = useState(false);
+	// Why the server would not take one's own waiting message out, until the next try.
+	let [removeFailed, setRemoveFailed] = useState<string>();
+	// After the words are saved or left, focus goes back to the message's own actions.
+	let closeEditor = () => {
+		setEditing(false);
+		requestAnimationFrame(() =>
+			(host.current?.querySelector<HTMLElement>('[aria-label="Message actions"]') ?? host.current)
+				?.focus()
+		);
+	};
 	let toPlanner = message.to === "planner" && message.author.kind === "member";
 	let lead = toPlanner ? LEADING_MENTION.exec(message.text)?.[0].length ?? 0 : 0;
 	let text = toPlanner ? message.text.slice(lead) : message.text;
@@ -418,7 +422,12 @@ function MessageBody(
 		retry: () => onRetry(message.id),
 		thread: () => threads?.onOpen(message.id),
 		edit: () => setEditing(true),
-		cancel: () => queue?.cancel(message.id),
+		cancel: () => {
+			setRemoveFailed(undefined);
+			queue?.cancel(message.id, message.fromThread).catch((error: Error) =>
+				setRemoveFailed(error.message || "The server turned it down.")
+			);
+		},
 	};
 	let shown = withIntents(message.reactions, intents, message.id, handle);
 	let openPicker = useRef<() => void>(undefined);
@@ -480,10 +489,10 @@ function MessageBody(
 					)}
 					{editing && queue && (
 						<QueuedEditor
-							onCancel={() => setEditing(false)}
+							onCancel={closeEditor}
 							onSave={async words => {
-								await queue.edit(message.id, words);
-								setEditing(false);
+								await queue.edit(message.id, words, message.fromThread);
+								closeEditor();
 							}}
 							text={text}
 						/>
@@ -501,7 +510,9 @@ function MessageBody(
 								{message.streaming && <span className="ml-0.5">▍</span>}
 							</div>
 							{delivery && delivery !== "failed" && <DeliveryMark mark={delivery} />}
-							{!delivery && message.queued && <QueuedMark queued={message.queued} />}
+							{!delivery && message.queued && (
+								<QueuedMark queued={message.queued} sent={message.ts} />
+							)}
 						</div>
 					)}
 					<TurnImages images={message.images} refused={message.refusedImages} />
@@ -511,6 +522,11 @@ function MessageBody(
 						</Suspense>
 					)}
 					{menu.retry && <FailedLine reason={failureOf(message)} />}
+					{removeFailed && changeable && (
+						<p className="chat-queued-editor-error" role="alert">
+							Couldn't remove it from the queue. {removeFailed}
+						</p>
+					)}
 					{message.unconfirmed && !message.echo && (
 						<UnconfirmedLine
 							onSendAgain={own && queue ? () => queue.sendAgain(text) : undefined}

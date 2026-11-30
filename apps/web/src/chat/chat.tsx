@@ -145,6 +145,7 @@ import { WorkspaceThreadContext } from "../workspace";
 import { THREAD_MIN } from "./threads/split-layout";
 import { initialThreadsState, threadsReducer } from "./threads/thread-model";
 import { Transcript } from "./transcript";
+import { queuedActions } from "./queued-actions";
 
 let LazyThreadPanel = lazy(() => import("./threads/thread-panel"));
 import {
@@ -1253,26 +1254,16 @@ export function Chat(
 	// line, and the room hears of it from the server (the entry again, or `chat:removed`).
 	let queueActions = useMemo<QueuedActions | undefined>(() =>
 		wire
-			? {
-				edit: async (id, text) => {
-					await wire.ask<Wire.QueuedEdited>("chat:edit-queued", { message: id, text });
-				},
-				cancel: id => {
-					void wire.ask<Wire.QueuedCancelled>("chat:cancel-queued", { message: id }).catch(
-						() => {},
-					);
-				},
+			? queuedActions(wire, text =>
 				// A new message with the same words, through the outbox as any other.
-				sendAgain: text =>
-					dispatchOutbox({
-						kind: "add",
-						item: {
-							payload: { requestId: crypto.randomUUID(), text, to: "planner", references: [] },
-							handle,
-							ts: Math.floor(Date.now() / 1000),
-						},
-					}),
-			}
+				dispatchOutbox({
+					kind: "add",
+					item: {
+						payload: { requestId: crypto.randomUUID(), text, to: "planner", references: [] },
+						handle,
+						ts: Math.floor(Date.now() / 1000),
+					},
+				}))
 			: undefined, [wire, handle]);
 	let savedIds = useMemo(() => new Set(entries.map(entry => entry.id)), [entries]);
 	let latestEntries = useRef(entries);

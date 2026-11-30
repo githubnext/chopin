@@ -16,10 +16,11 @@ export function DeliveryMark({ mark }: { mark: Mark }) {
 
 /**
  * Where a message to the Planner stands in line, at its line's end: Queued and its place while it
- * waits, then the time its turn started. Everyone in the room reads it.
+ * waits, then the time its turn started, and, after a long wait, when it was sent. Everyone in the
+ * room reads it.
  */
-export function QueuedMark({ queued }: { queued: Chat.Queued }) {
-	let label = queuedLabel(queued);
+export function QueuedMark({ queued, sent }: { queued: Chat.Queued; sent?: number }) {
+	let label = queuedLabel(queued, sent);
 	if (!label) return null;
 	return (
 		<span
