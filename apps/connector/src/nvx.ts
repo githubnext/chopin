@@ -350,9 +350,7 @@ export type VmSpec = {
 	command: string[];
 	cwd: string;
 	memoryMib: number;
-	/** The share of its memory its writable root may take, in percent (NVX's default is 50). */
-	ramUpperPercent?: number;
-	/** The scratch disk its writable root is on, instead of its memory. */
+	/** The scratch disk its writable root is on, instead of half its memory. */
 	disk?: string;
 	processors: 1 | 2 | 4 | 8;
 	hostname: string;
@@ -772,9 +770,10 @@ export const LAUNCHER = `echo '${STARTED_LINE}'; exec /usr/bin/env -- "$@"`;
 export const OPEN_LAUNCHER = `umask 000; echo '${STARTED_LINE}'; exec "$@"`;
 
 /**
- * The `nvx sandbox run` command line for `spec`: the Ubuntu layer under a RAM upper, the shares,
- * the proxy-only network and the launch's command. The environment is read from `environmentFile`,
- * never put on the command line, where every process on the host could read it.
+ * The `nvx sandbox run` command line for `spec`: its layer under a writable root in half its
+ * memory, or on its scratch disk, the shares, the proxy-only network and the launch's command. The
+ * environment is read from `environmentFile`, never put on the command line, where every process on
+ * the host could read it.
  */
 export function nvxArguments(
 	spec: VmSpec,
@@ -788,12 +787,7 @@ export function nvxArguments(
 		"run",
 		`--hypervisor=${hypervisor}`,
 		`--layer=distro,${layer.path},${layer.uuid}`,
-		...spec.disk
-			? ["--upper=scratch", `--scratch=${spec.disk}`]
-			: [
-				"--upper=ram",
-				...spec.ramUpperPercent ? [`--ram-upper-percent=${spec.ramUpperPercent}`] : [],
-			],
+		...spec.disk ? ["--upper=scratch", `--scratch=${spec.disk}`] : ["--upper=ram"],
 		`--memory-mib=${spec.memoryMib}`,
 		// One is NVX's own, and all a release without `sandboxProcessors` can boot.
 		...spec.processors > 1 ? [`--processors=${spec.processors}`] : [],

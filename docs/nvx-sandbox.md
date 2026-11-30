@@ -61,7 +61,7 @@ type Launch = {
 	writable?: string[]; // extra writable state folders
 	reads?: string[]; // read-only host folders (such as a Planner checkout)
 	repository?: GuestRepository; // repository cloned inside the guest
-	disk?: string; // persistent scratch disk path (Planners only)
+	disk?: string; // persistent scratch disk path (a Planner's; an image build gets one of its own)
 };
 ```
 
