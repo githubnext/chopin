@@ -284,10 +284,19 @@ test("the clicker's own agent runs work and publishes evidence that survives dis
 	);
 	await expect(table).toContainText("410");
 	let failed = await join("casey");
-	let renderAttempts = 0;
+	// Every load of the renderer fails until the chart has said so. The page can ask for it before
+	// the child is open, and the browser keeps no failed module fetch, so failing only the first
+	// request let the chart's own import load it and draw no failure.
+	let refusing = true;
+	let refused = 0;
+	let served = 0;
 	await failed.route(RENDER_MODULE, route => {
-		renderAttempts++;
-		return renderAttempts === 1 ? route.abort("failed") : route.continue();
+		if (refusing) {
+			refused++;
+			return route.abort("failed");
+		}
+		served++;
+		return route.continue();
 	});
 	await failed.reload();
 	let failedChild = await openChild(failed);
@@ -299,13 +308,15 @@ test("the clicker's own agent runs work and publishes evidence that survives dis
 		JSON.stringify("small"),
 	);
 	await failedChild.getByRole("button", { name: "Select Cached", exact: true }).click();
+	refusing = false;
 	await failedChild.getByRole("button", { name: "Reload page", exact: true }).click();
 	await expect(failedChild.locator('svg[data-sc-type="bar"]')).toBeVisible();
 	await expect(failedChild.getByRole("combobox", { name: "Filter Workload", exact: true }))
 		.toHaveValue(JSON.stringify("small"));
 	await expect(failedChild.getByRole("button", { name: "Select Cached", exact: true }))
 		.toHaveAttribute("aria-pressed", "true");
-	expect(renderAttempts).toBe(2);
+	expect(refused).toBeGreaterThan(0);
+	expect(served).toBeGreaterThan(0);
 	await failedChild.getByRole("combobox", { name: "Filter Workload", exact: true }).selectOption(
 		JSON.stringify("large"),
 	);
