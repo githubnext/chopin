@@ -574,6 +574,7 @@ export class PostgresStorage implements StorageAdapter {
 		this.chatQueue = new PostgresChatQueueStore(
 			this.#sql,
 			(action, execute) => this.#run(action, execute),
+			(transaction, lease) => this.#assertLease(transaction, lease),
 		);
 		this.decisionAnswers = new PostgresDecisionAnswerStore(
 			this.#sql,

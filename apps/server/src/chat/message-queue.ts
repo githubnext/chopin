@@ -88,12 +88,12 @@ export function waiting(entry: Wire.Entry, thread = ""): boolean {
 }
 
 /**
- * The line a transcript and its rows hold, in order. A message waits exactly when its row and its
- * entry are both there and the entry carries no start: the row is written before the entry says it
- * waits, the start is saved before the row goes, and a message let go loses its row first, so a
- * process that stopped between any two of those saves leaves the line as it was meant. The entry's
- * place (`queued.position`) is only what it shows. `stale` names the rows with no waiting entry, and
- * `orphans` the entries that show a place with no row, which wait no longer.
+ * The line a transcript and its rows hold, in order. The entry says whether a message waits: it has
+ * a place, and neither a start nor a let-go (`waiting`); its row only says what its turn needs. A
+ * row is written before its entry says it waits and goes after its entry says it started or was let
+ * go, and a row that could not go is let go later, so a row left behind never starts or restarts a
+ * message. `stale` names the rows with no waiting entry, and `orphans` the entries that say they
+ * wait with no row, which wait no longer.
  */
 export function fromEntries(
 	entries: readonly Wire.Entry[],
@@ -105,13 +105,11 @@ export function fromEntries(
 	let queue: Queued[] = [];
 	let orphans: Wire.Entry[] = [];
 	for (let entry of entries) {
-		if (entry.author.kind !== "member" || entry.queued?.started !== undefined) continue;
-		// In the top-level Chat a reply copied from a thread waits in its thread, never here.
-		if (thread === "" && entry.fromThread !== undefined) continue;
+		if (!waiting(entry, thread)) continue;
 		let row = byEntry.get(entry.id);
 		byEntry.delete(entry.id);
 		if (!row) {
-			if (waiting(entry, thread)) orphans.push(entry);
+			orphans.push(entry);
 			continue;
 		}
 		let item = itemOf(entry, row);

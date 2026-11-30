@@ -429,8 +429,9 @@ export interface CollaborationStore {
  * let go, and with its document.
  */
 export interface ChatQueueStore {
-	put(row: ChatQueueRow): Promise<void>;
-	delete(channelId: string, thread: string, entryId: string): Promise<void>;
+	/** Written under the writer lease, as a Chat's session state is. */
+	put(lease: Lease, row: ChatQueueRow): Promise<void>;
+	delete(lease: Lease, channelId: string, thread: string, entryId: string): Promise<void>;
 	/** A document's rows, its top-level Chat's (`thread` empty) and its threads', oldest first. */
 	list(channelId: string): Promise<ChatQueueRow[]>;
 	/** The unarchived top-level documents with a row, for a starting process to open. */

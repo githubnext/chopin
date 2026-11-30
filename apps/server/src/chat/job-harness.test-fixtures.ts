@@ -12,9 +12,9 @@ export function queueRows() {
 	let key = rowKey;
 	return {
 		rows,
-		put: async (row: ChatQueueRow) =>
+		put: async (_lease: unknown, row: ChatQueueRow) =>
 			void rows.set(key(row.channelId, row.thread, row.entryId), row),
-		delete: async (channelId: string, thread: string, entryId: string) =>
+		delete: async (_lease: unknown, channelId: string, thread: string, entryId: string) =>
 			void rows.delete(key(channelId, thread, entryId)),
 		list: async (channelId: string) =>
 			[...rows.values()].filter(row => row.channelId === channelId),

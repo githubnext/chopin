@@ -56,6 +56,12 @@ export function queuedLabel(
 		return sentFormat.format(new Date(seconds * 1000));
 	},
 ): { shown: string; spoken: string } | undefined {
+	if (queued.position !== undefined && queued.held) {
+		return {
+			shown: "Queued · checking access",
+			spoken: "Queued, waiting while its sender's access is checked",
+		};
+	}
 	if (queued.position !== undefined) {
 		let edited = queued.edited !== undefined;
 		return {

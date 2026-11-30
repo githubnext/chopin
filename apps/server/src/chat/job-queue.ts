@@ -38,8 +38,10 @@ export function safeProjection<Args extends unknown[]>(project: (...args: Args) 
 	};
 }
 
-export function createJobQueue({ state, announce, startRun, shut, MAX_QUEUE }: {
+export function createJobQueue({ state, announce, startRun, shut, lineAhead, MAX_QUEUE }: {
 	MAX_QUEUE: number;
+	/** Whether a message waits in line that may start now: a job waits behind it. */
+	lineAhead: (chat: Chat) => boolean;
 	/**
 	 * Closes the Chat, telling whoever waits on a turn it would have started that it will not, and
 	 * returns the transcript's notes of instructions it let go of unread.
@@ -142,7 +144,7 @@ export function createJobQueue({ state, announce, startRun, shut, MAX_QUEUE }: {
 		signal?.addEventListener("abort", cancel, { once: true });
 		// Messages waiting in line for the Chat go first, even while nothing runs.
 		if (
-			chat.busy || chat.starting || chat.queue.length > 0 || chat.lining
+			chat.busy || chat.starting || lineAhead(chat) || chat.lining
 			|| chat.givingCount
 		) {
 			if (chat.waiting.length >= MAX_QUEUE) {

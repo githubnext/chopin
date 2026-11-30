@@ -4,11 +4,19 @@
  * the turns ahead of it have ended. Only a message that can no longer be read leaves the line
  * unstarted, and Chat says why.
  */
-import { expect, test } from "bun:test";
+import { expect, setSystemTime, test } from "bun:test";
 import { ulid } from "@chopin/dialect";
 
 import * as Chat from "./service";
-import { harness, installJobCleanup, JOB, member, savedLine, until } from "./job.test-fixtures";
+import {
+	harness,
+	installJobCleanup,
+	JOB,
+	member,
+	reopened,
+	savedLine,
+	until,
+} from "./job.test-fixtures";
 
 import type { Chat as Wire, Request } from "@chopin/protocol";
 import type { Socket } from "../wire";
@@ -179,31 +187,150 @@ test("a sender who can no longer edit the document has their waiting message let
 	await until(() => !h.chat.busy);
 });
 
-test("a sender whose access cannot be read now keeps their message waiting, never let go, and it starts once their access can be read", async () => {
+test("a sender whose access cannot be read has their messages held, in their own order, while everyone else's and Chopin's own turns go on; they start once it can be read", async () => {
 	let h = nonSteering();
 	await busy(h);
 	let job = Chat.job(h.context, JOB, "job prompt", "session");
+	let first = member("@chopin bo first");
+	await Chat.send(h.context, speaking("bo"), first);
+	await Chat.send(h.context, speaking("cy"), member("@chopin from cy"));
+	await Chat.send(h.context, speaking("bo"), member("@chopin bo second"));
+	let readable = new Set(["U_cy"]);
+	h.context.writes = async userId => readable.has(userId) ? true : undefined;
+	try {
+		h.emit("session.idle");
+		await until(() => h.prompts.length === 2);
+		expect(h.prompts[1]).toBe("@cy: from cy");
+		// Held, and shown so; nothing says it was not read.
+		expect(entryOf(h, first.requestId).queued?.held).toBe(true);
+		expect(unread(h)).toEqual([]);
+		await next(h, 3);
+		expect(h.prompts[2]).toBe("job prompt");
+		h.chat.jobOutput = "{}";
+		h.emit("session.idle");
+		await job;
+		await until(() => !h.chat.busy);
+		expect(h.chat.queue.map(item => item.handle)).toEqual(["bo", "bo"]);
+
+		// Asked again once its wait is over: readable now, its messages start in their order.
+		readable.add("U_bo");
+		setSystemTime(new Date(Date.now() + 31_000));
+		Chat.resume(h.context);
+		await until(() => h.prompts.length === 4);
+		expect(h.prompts[3]).toBe("@bo: bo first");
+		expect(entryOf(h, first.requestId).queued?.held).toBeUndefined();
+		await next(h, 5);
+		expect(h.prompts[4]).toBe("@bo: bo second");
+		h.emit("session.idle");
+		await until(() => !h.chat.busy);
+	} finally {
+		setSystemTime();
+	}
+});
+
+test("a held sender is asked again after a wait that doubles each time, and after a day still unknown their messages are let go, saying their access couldn't be checked", async () => {
+	let h = nonSteering();
+	await busy(h);
 	await Chat.send(h.context, speaking("bo"), member("@chopin from bo"));
-	let readable = false;
-	h.context.writes = async () => readable ? true : undefined;
+	let asked = 0;
+	h.context.writes = async () => {
+		asked++;
+		return undefined;
+	};
+	let start = Date.now();
+	try {
+		h.emit("session.idle");
+		await until(() => !h.chat.busy && asked === 1);
+		let at = async (ms: number) => {
+			setSystemTime(new Date(start + ms));
+			Chat.resume(h.context);
+			await Bun.sleep(5);
+		};
+		await at(29_000);
+		expect(asked).toBe(1);
+		await at(31_000);
+		expect(asked).toBe(2);
+		// Now held for a minute.
+		await at(31_000 + 59_000);
+		expect(asked).toBe(2);
+		await at(31_000 + 61_000);
+		expect(asked).toBe(3);
+		expect(unread(h)).toEqual([]);
+		await at(25 * 60 * 60_000);
+		await until(() => unread(h).length === 1);
+		expect(unread(h)).toEqual([
+			"chopin did not read @bo's message: whether its sender can still edit this document couldn't be checked.",
+		]);
+		expect(h.chat.queue).toEqual([]);
+		expect(h.prompts).toHaveLength(1);
+	} finally {
+		setSystemTime();
+	}
+});
+
+test("any writer may take out a message held while its sender's access is checked", async () => {
+	let h = nonSteering();
+	await busy(h);
+	let held = member("@chopin from bo");
+	await Chat.send(h.context, speaking("bo"), held);
+	h.context.writes = async userId => userId === "U_bo" ? undefined : true;
+	h.emit("session.idle");
+	await until(() => !h.chat.busy && entryOf(h, held.requestId).queued?.held === true);
+	let frames: Frame[] = [];
+	await Chat.editQueued(h.context, speaking("cy", frames), cancel(held.requestId));
+	expect(frames).toEqual([
+		expect.objectContaining({ kind: "chat:cancel-queued", message: held.requestId }),
+	]);
+	expect(h.chat.entries.some(entry => entry.id === held.requestId)).toBe(false);
+	expect(h.chat.queue).toEqual([]);
+});
+
+test("a row left behind by a failed delete never starts a message whose entry no longer says it waits", async () => {
+	// A send whose save failed, its row's delete failing too, sent again and started at once.
+	let h = nonSteering();
+	await busy(h);
+	let ask = member("@chopin once only");
+	let persist = h.context.persist;
+	h.context.persist = async () => {
+		throw new Error("storage is down");
+	};
+	let remove = h.line.delete;
+	h.line.delete = async () => {
+		throw new Error("storage is down");
+	};
+	let frames: Frame[] = [];
+	await Chat.send(h.context, speaking("bo", frames), ask);
+	expect(frames).toEqual([
+		expect.objectContaining({ kind: "session:error", code: "temporarily-unavailable" }),
+	]);
+	expect(h.line.rows.size).toBe(1);
+	h.context.persist = persist;
 	h.emit("session.idle");
 	await until(() => !h.chat.busy);
-	await Bun.sleep(10);
-	// Nothing starts ahead of it, and nothing says it was not read.
-	expect(h.prompts).toHaveLength(1);
-	expect(h.chat.queue.map(item => item.handle)).toEqual(["bo"]);
-	expect(unread(h)).toEqual([]);
-	// It is asked about again later (here, at once).
-	readable = true;
-	Chat.resume(h.context);
+	await Chat.send(h.context, speaking("bo"), ask);
 	await until(() => h.prompts.length === 2);
-	expect(h.prompts[1]).toBe("@bo: from bo");
-	await next(h, 3);
-	expect(h.prompts[2]).toBe("job prompt");
-	h.chat.jobOutput = "{}";
+	expect(h.prompts[1]).toBe("@bo: once only");
 	h.emit("session.idle");
-	await job;
 	await until(() => !h.chat.busy);
+
+	// A message let go for lost access, its row's delete failing.
+	let gone = member("@chopin let go");
+	await Chat.send(h.context, speaking("ana"), member("@chopin busy again"));
+	await until(() => h.prompts.length === 3);
+	await Chat.send(h.context, speaking("cy"), gone);
+	h.context.writes = async userId => userId !== "U_cy";
+	h.emit("session.idle");
+	await until(() => !h.chat.busy && unread(h).length === 1);
+	expect(h.line.rows.size).toBe(2);
+
+	// The next process starts neither, and lets both rows go.
+	let after = await reopened(h);
+	expect(after.chat.queue).toEqual([]);
+	h.line.delete = remove;
+	Chat.resume(after.context);
+	await until(() => h.line.rows.size === 0);
+	await Bun.sleep(10);
+	expect(after.prompts).toEqual([]);
 });
 
 test("its sender can edit a waiting message in place, keeping its place, and its turn reads the new words", async () => {
@@ -450,12 +577,12 @@ test("a message given to a turn that ends before it opens goes into line at once
 	let row = Promise.withResolvers<void>();
 	let rowHeld = false;
 	let put = h.line.put;
-	h.line.put = async value => {
+	h.line.put = async (lease, value) => {
 		if (value.entryId === given.requestId && !rowHeld) {
 			rowHeld = true;
 			await row.promise;
 		}
-		return put(value);
+		return put(lease, value);
 	};
 	let save = { held: () => rowHeld, release: () => row.resolve() };
 	await Chat.abort(h.context, speaking("ana"));
@@ -546,14 +673,14 @@ test("a full line adds no more: the next message is refused with its own code an
 	await until(() => !h.chat.busy);
 });
 
-test("a Retry while messages wait in line says they are answered first, not that chopin is replying", async () => {
+test("a Retry while only a held sender's messages wait runs, as they no longer order anything", async () => {
 	let h = nonSteering();
 	let ask = member("@chopin hello");
 	await Chat.send(h.context, speaking("ana"), ask);
 	await until(() => h.prompts.length === 1);
 	await Chat.send(h.context, speaking("bo"), member("@chopin mine"));
-	// The line is held: its first sender's access can't be read just now.
-	h.context.writes = async () => undefined;
+	// bo's access can't be read just now: bo's message is held.
+	h.context.writes = async userId => userId === "U_bo" ? undefined : true;
 	h.emit("session.error", { message: "503 Service Unavailable" });
 	await until(() => !h.chat.busy);
 	expect(h.chat.queue).toHaveLength(1);
@@ -564,12 +691,10 @@ test("a Retry while messages wait in line says they are answered first, not that
 		ts: 0,
 		message: ask.requestId,
 	});
-	expect(frames).toEqual([
-		expect.objectContaining({
-			kind: "session:error",
-			message: "chopin has messages waiting to be answered first. Try again once they are.",
-		}),
-	]);
+	expect(frames).toEqual([expect.objectContaining({ kind: "chat:retry", message: ask.requestId })]);
+	await until(() => h.prompts.length === 2);
+	h.emit("session.idle");
+	await until(() => !h.chat.busy);
 	await Chat.letGoQueued(h.context, "deleted");
 });
 
@@ -597,10 +722,10 @@ function savedRow(entryId: string) {
 	};
 }
 
-test("after a stop, a message waits exactly when its row and its entry are there and its turn had not started: the place an entry shows is only what it shows", () => {
+test("after a stop, a message waits exactly when its entry says it does and its row is there: a row alone starts nothing", () => {
 	let restored = Chat.restore(
 		[
-			// Given to a turn that ended; its row was saved, its place not yet.
+			// Given to a turn that ended; its row was saved, its place not yet (a stop in between).
 			savedMessage("m1"),
 			// Waiting, saved whole.
 			savedMessage("m2", { rev: 1, position: 1 }),
@@ -612,12 +737,51 @@ test("after a stop, a message waits exactly when its row and its entry are there
 		false,
 		[savedRow("m1"), savedRow("m2"), savedRow("m3")],
 	);
-	expect(restored.queue.map(item => item.entry)).toEqual(["m1", "m2"]);
+	expect(restored.queue.map(item => item.entry)).toEqual(["m2"]);
 	expect(restored.entries.map(entry => [entry.id, entry.queued?.position])).toEqual([
-		["m1", 1],
-		["m2", 2],
+		["m1", undefined],
+		["m2", 1],
 		["m3", undefined],
 		["m4", undefined],
 	]);
-	expect(restored.staleRows?.map(value => value.entryId)).toEqual(["m3"]);
+	expect(restored.staleRows?.map(value => value.entryId)).toEqual(["m1", "m3"]);
+});
+
+test("a held sender's next message waits behind their held one, never ahead of it, and sending it asks about their access again", async () => {
+	let h = harness();
+	await busy(h);
+	h.chat.agent!.steer = async () => {
+		throw new Error("a held sender's message is never given to the turn running");
+	};
+	let first = member("@chopin bo first");
+	h.context.steers = () => false;
+	await Chat.send(h.context, speaking("bo"), first);
+	let readable = false;
+	let asked = 0;
+	h.context.writes = async () => {
+		asked++;
+		return readable ? true : undefined;
+	};
+	h.emit("session.idle");
+	await until(() => !h.chat.busy && asked === 1);
+	// Idle, with a turn that takes messages: bo's next one still waits behind bo's held one.
+	h.context.steers = () => true;
+	let second = member("@chopin bo second");
+	await Chat.send(h.context, speaking("bo"), second);
+	await until(() => asked === 2);
+	expect(h.prompts).toHaveLength(1);
+	expect(h.chat.queue.map(item => item.entry)).toEqual([first.requestId, second.requestId]);
+	readable = true;
+	try {
+		setSystemTime(new Date(Date.now() + 61_000));
+		Chat.resume(h.context);
+		await until(() => h.prompts.length === 2);
+		expect(h.prompts[1]).toBe("@bo: bo first");
+		await next(h, 3);
+		expect(h.prompts[2]).toBe("@bo: bo second");
+		h.emit("session.idle");
+		await until(() => !h.chat.busy);
+	} finally {
+		setSystemTime();
+	}
 });
