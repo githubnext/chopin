@@ -587,7 +587,7 @@ test("on a phone an engaged row spans the Chat container edge to edge, and the f
 	expect(await overhang(first.locator(".chat-emoji"))).toEqual([0, 0]);
 });
 
-test("scrolling a long Chat moves only its thumb: it forces no layout and restyles none of the transcript", async ({ join, seed }) => {
+test("scrolling a long Chat moves only its thumb: it forces no layout and restyles none of the transcript", async ({ join, page, room, seed }) => {
 	let rows = Array.from({ length: 160 }, (_, index) => ({
 		id: `long-${index}`,
 		author: { kind: "member" as const, handle: ["ana", "ben", "cy"][index % 3]! },
@@ -596,11 +596,31 @@ test("scrolling a long Chat moves only its thumb: it forces no layout and restyl
 		...(index % 3 === 0 ? { reactions: [{ emoji: "👍", handles: ["ben"] }] } : {}),
 	}));
 	await seed("# Long Chat\n", { transcript: rows });
-	let page = await join("ana", { viewport: { width: 1440, height: 900 } });
+	// Every spec's document is in one repository, and the Projects sidebar lists its documents again
+	// whenever a spec running beside this one creates or renames one there: some 500 elements of the
+	// list restyled and laid out, none of them this Chat's, which failed the counts below whenever it
+	// fell in the scroll. This page hears of no document but its own, so what is counted is the
+	// scroll's.
+	await page.routeWebSocket(/\/ws\/sidebar/, socket => {
+		let server = socket.connectToServer();
+		socket.onMessage(frame => server.send(frame));
+		server.onMessage(frame => {
+			let about = typeof frame === "string"
+				? (JSON.parse(frame) as { channelId?: string }).channelId
+				: undefined;
+			if (about === undefined || about === room) socket.send(frame);
+		});
+	});
+	await page.setViewportSize({ width: 1440, height: 900 });
+	await join("ana");
 	let scroller = chatOf(page).locator(".chat-split-main [data-chat-scroll]");
 	await expect(message(page, "long-159")).toBeVisible();
 	// Older messages are added in small steps while the page is idle; what grows is not the thumb.
 	await expect(message(page, "long-0")).toBeAttached();
+	// And the sidebar has listed this document by its title, and loads nothing more.
+	let projects = page.getByRole("navigation", { name: "Projects" });
+	await expect(projects.locator("[aria-current=page]")).toHaveText("Long Chat");
+	await expect(projects.locator("[aria-busy=true]")).toHaveCount(0);
 	await page.mouse.move(0, 0);
 	let settle = () =>
 		page.evaluate(() =>
