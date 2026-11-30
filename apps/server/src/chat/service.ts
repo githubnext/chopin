@@ -375,6 +375,11 @@ export async function settled(chat: Chat): Promise<void> {
 	await chat.running?.catch(() => {});
 }
 
+/** A document's Chats with a turn running now: its Chat's and its threads'. */
+export function busyChats(chat: Chat): Chat[] {
+	return [chat, ...chat.childChats?.values() ?? []].filter(each => each.busy);
+}
+
 /**
  * Whether an instruction a person asked for about a thread can run now, asked before anything is
  * saved so a note is never saved for a turn nobody will start. A turn that is running means it
@@ -3753,7 +3758,10 @@ async function run(
 						: "skipped",
 					reason: jobReason(err),
 				};
-		} else if (!chat.closed && failed && !opened?.session.shuttingDown?.()) {
+		} else if (
+			// A server going down says nothing of what its closing links ended, only of what it cut off.
+			!chat.closed && failed && (!!chat.interruption || !opened?.session.shuttingDown?.())
+		) {
 			let suspended = !!opened?.session.suspended?.();
 			let dropped = suspended || isPlannerDisconnectedError(err);
 			if (dropped) ending = "the machine's connection dropped";

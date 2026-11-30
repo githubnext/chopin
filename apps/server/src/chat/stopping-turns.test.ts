@@ -2,10 +2,12 @@ import { afterEach, expect, test } from "bun:test";
 
 import { createPlannerAgent } from "../harness/agents";
 import { openPlannerSession } from "../harness/session";
+import { finishTurns } from "../handover/turns";
 import * as Plan from "../plan/service";
 import { openPlan } from "../testing/plan";
 import { authenticatedMemory } from "./job-authenticated-memory.test-fixtures";
 import * as Chat from "./service";
+import * as Threads from "./threads";
 
 import type { HarnessV1 } from "@ai-sdk/harness";
 import type { Socket } from "../wire";
@@ -105,7 +107,31 @@ async function room() {
 		identity.revokeAll();
 		await Plan.close(opened.plan);
 	};
-	return { context: identity.context, opened, replies, send, turns, finish };
+	/** Starts a reply in Chat, or in a thread on a message of Chat's, and gives the Chat it runs in. */
+	let reply = async (where: "Chat" | "a thread") => {
+		let chat = opened.plan.chat;
+		if (where === "a thread") {
+			let root = crypto.randomUUID();
+			let message = { kind: "chat:send", rid: "", ts: 0 } as const;
+			await Threads.sendMessage(identity.context, socket, {
+				...message,
+				requestId: root,
+				text: "Here is the plan.",
+				to: "room",
+			});
+			await Threads.sendMessage(identity.context, socket, {
+				...message,
+				requestId: crypto.randomUUID(),
+				thread: root,
+				text: "a long one",
+				to: "planner",
+			});
+			chat = chat.childChats!.get(root)!;
+		} else await send("a long one");
+		await until(() => turns.length === 1, "the reply to start");
+		return chat;
+	};
+	return { context: identity.context, opened, replies, send, reply, turns, finish };
 }
 
 async function until(check: () => boolean, what: string): Promise<void> {
@@ -163,3 +189,34 @@ test("a running turn that is cut off says so in the Chat, once, and the process 
 		await finish();
 	}
 });
+
+for (let where of ["Chat", "a thread"] as const) {
+	test(`a restart gives a reply running in ${where} its wait, then cuts it off with a notice there, once`, async () => {
+		let { opened, reply, turns, finish } = await room();
+		try {
+			let chat = await reply(where);
+			// main.ts's drain, with its wait for running turns.
+			let ended = false;
+			let draining = finishTurns({
+				busy: () => Chat.busyChats(opened.plan.chat),
+				interrupt: busy => Chat.interrupt(busy, "A restart interrupted this reply."),
+				settled: Chat.settled,
+				beforeInterrupt() {},
+			}, { waitMs: 600 }).finally(() => ended = true);
+			await Bun.sleep(50);
+			expect(ended).toBe(false);
+			expect(turns[0]!.aborted).toBe(false);
+
+			expect(await draining).toBe(1);
+			expect(turns[0]!.aborted).toBe(true);
+			let request = chat.entries.find(entry => entry.text === "a long one")!;
+			expect(chat.entries.filter(entry => entry.author.kind === "system")).toMatchObject([{
+				text: "A restart interrupted this reply.",
+				turnFailure: { kind: "error", request: request.id },
+			}]);
+			expect(chat.busy).toBe(false);
+		} finally {
+			await finish();
+		}
+	});
+}

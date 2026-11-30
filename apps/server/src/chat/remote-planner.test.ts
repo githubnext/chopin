@@ -32,10 +32,12 @@ import { GitHubError } from "../github/client";
 import { laterTimers } from "../testing/decisions";
 import { expectPlainStatusLines } from "../testing/plain-words";
 import * as Chat from "./service";
+import * as Threads from "./threads";
 import { ReferenceService } from "./references";
 import { sessionContextOf } from "./session-context";
 import { plannerCommands } from "../harness/harnesses";
 import { attachedLink } from "../harness/remote/registry";
+import { finishTurns } from "../handover/turns";
 import * as Question from "@chopin/question";
 import { answerTurns, plannerToActOn } from "../questions/answer-turns";
 import * as Questions from "../questions/service";
@@ -2348,6 +2350,73 @@ for (let steers of [false, true]) {
 		room.finish();
 		await until(() => !context.chat.busy);
 		expect(context.chat.entries.filter(entry => entry.turnFailure)).toEqual([]);
+	});
+}
+
+for (let where of ["Chat", "a thread"] as const) {
+	test(`a reply on the machine in ${where} that a restart cuts off says so there, as one in the server does, and the call it was writing ends with it`, async () => {
+		let room = await remoteRoom();
+		let { context, server } = room;
+		let aborted = Promise.withResolvers<void>();
+		let client = await attach(server.url, room.channel.id, {
+			async turn(turn) {
+				let id = crypto.randomUUID();
+				turn.emit({ type: "text-start", id });
+				turn.emit({ type: "text-delta", id, delta: "Working on it." });
+				turn.emit({ type: "tool-input-start", id: "edit-1", toolName: "edit_plan" });
+				await new Promise(resolve =>
+					turn.signal.addEventListener("abort", resolve, { once: true })
+				);
+				aborted.resolve();
+			},
+		} as AgentHandlers);
+		cleanups.push(() => client.detach());
+		let chat = context.chat;
+		if (where === "a thread") {
+			expect(await room.send("Here is the plan.", "room")).toMatchObject({ kind: "chat:send" });
+			let root = context.chat.entries[0]!.id;
+			await Threads.sendMessage(context, room.ws, {
+				kind: "chat:send",
+				rid: crypto.randomUUID(),
+				requestId: crypto.randomUUID(),
+				thread: root,
+				to: "planner",
+				text: "@chopin write a long reply",
+				ts: 0,
+			});
+			chat = context.chat.childChats!.get(root)!;
+		} else {
+			expect(await room.send("@chopin write a long reply")).toMatchObject({ kind: "chat:send" });
+		}
+		await until(() => chat.entries.some(entry => entry.tools?.length));
+
+		// main.ts's drain at its deadline: the links hear the server is going down, then turns are cut.
+		expect(
+			await finishTurns({
+				busy: () => Chat.busyChats(context.chat),
+				interrupt: busy => Chat.interrupt(busy, "A restart interrupted this reply."),
+				settled: Chat.settled,
+				beforeInterrupt: () => server.attachments.shutdown(),
+			}, { waitMs: 0 }),
+		).toBe(1);
+		await aborted.promise;
+
+		let request = chat.entries[0]!;
+		expect(chat.entries.map(entry => entry.text)).toEqual([
+			"write a long reply",
+			"Working on it.",
+			"A restart interrupted this reply.",
+		]);
+		expect(chat.entries[2]).toMatchObject({
+			author: { kind: "system" },
+			turnFailure: { kind: "error", request: request.id },
+		});
+		expect(chat.entries.flatMap(entry => entry.tools ?? [])).toMatchObject([{
+			name: "edit_plan",
+			status: "failed",
+			result: "Not applied: a restart interrupted the turn before the call was made.",
+		}]);
+		expect(chat.busy).toBe(false);
 	});
 }
 
