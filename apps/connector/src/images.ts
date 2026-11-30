@@ -169,6 +169,20 @@ export async function installInputs(from: string, into?: string): Promise<string
 }
 
 /**
+ * The install commands as the build's shell runs them, one after another in the same shell, each
+ * stopping the build when it ends in failure. `set -e` alone doesn't: it lets the shell go on past
+ * an `&&` list whose first steps failed, and the image would be made without what they install.
+ */
+export function installCommands(install: readonly string[]): string[] {
+	return install.flatMap((command, at) => [
+		command,
+		`chopin_status=$?; [ "$chopin_status" -eq 0 ] || { echo "chopin: install command ${
+			at + 1
+		} of ${install.length} failed (exit $chopin_status)" >&2; exit "$chopin_status"; }`,
+	]);
+}
+
+/**
  * What the build's guest runs, as its user (the layer's `nobody`), in its own memory: the release's
  * layer unpacked, Node, git and the CA bundle in `/opt/chopin/agent`, the install, an account for
  * the connector's user, then the new layer written to `/out`, compressed as the release's is.
@@ -196,7 +210,7 @@ export function buildScript(recipe: ImageRecipe, user: GuestUser, uuid: string):
 		'export SSL_CERT_FILE="$A/ca-certificates.crt" GIT_SSL_CAINFO="$A/ca-certificates.crt" CURL_CA_BUNDLE="$A/ca-certificates.crt"',
 		`export npm_config_prefix="$A" npm_config_cache="$B/npm-cache" HOME="$B/home"`,
 		'mkdir -p "$HOME"',
-		...recipe.install,
+		...installCommands(recipe.install),
 		"git --version",
 		`echo "agent:x:${user.uid}:${user.gid}:Chopin agent:/home/agent:/bin/sh" >> "$R/etc/passwd"`,
 		`grep -q ":${user.gid}:" "$R/etc/group" || echo "agent:x:${user.gid}:" >> "$R/etc/group"`,

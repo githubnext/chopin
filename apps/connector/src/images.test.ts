@@ -21,6 +21,7 @@ import {
 	imageKey,
 	type ImageRecipe,
 	imageStore,
+	installCommands,
 	installInputs,
 	pruneImages,
 } from "./images";
@@ -461,6 +462,41 @@ describe("launches that ask for an image while it is made", () => {
 		await store.image("my-planner");
 		expect(attempts).toBe(2);
 	});
+});
+
+describe("an image's install commands", () => {
+	/** Runs `install` as the build's shell runs it, in a folder of its own; what it did there. */
+	async function ran(install: string[]) {
+		let cwd = await mkdtemp(join(scratch, "install-"));
+		let script = ["set -eu", ...installCommands(install)].join("\n");
+		let done = spawnSync("/bin/sh", ["-c", script], { cwd, encoding: "utf8" });
+		let left = (await readdir(cwd, { recursive: true })).sort();
+		return { code: done.status, stderr: done.stderr, left };
+	}
+
+	test.skipIf(process.platform === "win32")(
+		"a failure anywhere in a command stops the build there, an && list's first step included, saying which",
+		async () => {
+			let failed = await ran(["touch first", "false && touch skipped", "touch after"]);
+			expect(failed.code).not.toBe(0);
+			expect(failed.left).toEqual(["first"]);
+			expect(failed.stderr).toContain("install command 2 of 3 failed");
+			expect((await ran(["touch first; false; touch skipped", "touch after"])).left).toEqual([
+				"first",
+			]);
+		},
+	);
+
+	test.skipIf(process.platform === "win32")(
+		"commands that succeed all run, in one shell, so a cd or a variable carries to the next",
+		async () => {
+			let done = await ran(["mkdir sub && cd sub", "touch inside", "X=set", 'touch "$X"']);
+			expect(done.code).toBe(0);
+			expect(done.left).toEqual(["sub", "sub/inside", "sub/set"]);
+			let { left } = await ran(["mkdir sub", "cd sub && touch inside # a comment"]);
+			expect(left).toEqual(["sub", "sub/inside"]);
+		},
+	);
 });
 
 describe("builtInRecipe and buildScript for curl-installed Atomic", () => {
