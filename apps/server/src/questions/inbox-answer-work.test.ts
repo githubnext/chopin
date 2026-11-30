@@ -73,8 +73,9 @@ async function unattended(
 		keep: () => ({ loaded: () => true, release: () => released.resolve() }),
 		holds: new InboxHolds(),
 		conversationPlan,
-		// Its work is claimed at once here; a moment is plenty.
 		timing: { limitMs: 10_000, claimMs: 2_000, pollMs: 5 },
+		// Time stands still, so only the work's end lets the document go, however slow the run.
+		clock: { now: () => 0, sleep: () => new Promise(resolve => setImmediate(resolve)) },
 	};
 	return { auth, runtime, deps, errors, members, released: released.promise };
 }

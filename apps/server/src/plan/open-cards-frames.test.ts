@@ -10,16 +10,16 @@ import * as Service from "./service";
 import { repositoryTopic } from "../wire";
 
 import type { Server } from "bun";
+import type { StorageAdapter } from "../storage/port";
 import type { Socket, SocketData } from "../wire";
 import type { Plan } from "./service";
 
-async function eventually<T>(read: () => T | undefined): Promise<T> {
-	for (let attempt = 0; attempt < 200; attempt++) {
-		let value = read();
-		if (value !== undefined) return value;
-		await Bun.sleep(5);
-	}
-	throw new Error("condition was never met");
+/**
+ * Waits until every sidebar frame the repository had queued is sent: frames for one repository
+ * go out in order, and this one goes after them.
+ */
+async function sent(storage: StorageAdapter, repositoryId: string): Promise<void> {
+	await Service.tellRepositoryUnanswered(storage, { send: () => 0 }, repositoryId, [], () => false);
 }
 
 function recordTopics(server: Server<SocketData>) {
@@ -87,7 +87,8 @@ test("tells sidebars when a document's open cards change, even when its count do
 	let counts = () => published.filter(entry => entry.frame.kind === "sidebar:decisions");
 	try {
 		let id = await ask(plan, server);
-		let asked = await eventually(() => cards()[0]);
+		await sent(storage, channel.repositoryId);
+		let asked = cards()[0]!;
 		expect(asked).toEqual({
 			topic: repositoryTopic(channel.repositoryId),
 			frame: {
@@ -98,11 +99,12 @@ test("tells sidebars when a document's open cards change, even when its count do
 				revision: plan.persistence.revision,
 			},
 		});
-		await eventually(() => counts()[0]);
+		expect(counts()).toHaveLength(1);
 
 		// A draft started in the document leaves one unanswered question, and changes the card.
 		await select(plan, id);
-		let drafted = await eventually(() => cards()[1]);
+		await sent(storage, channel.repositoryId);
+		let drafted = cards()[1]!;
 		expect(drafted.frame.revision).toBe(plan.persistence.revision);
 		expect(drafted.frame.revision).toBeGreaterThan(asked.frame.revision as number);
 		expect(counts()).toHaveLength(1);
@@ -116,7 +118,7 @@ test("tells sidebars when a document's open cards change, even when its count do
 		let before = plan.persistence.revision;
 		await select(plan, id, 1);
 		expect(plan.persistence.revision).toBeGreaterThan(before);
-		await Bun.sleep(20);
+		await sent(storage, channel.repositoryId);
 		expect(cards()).toHaveLength(2);
 	} finally {
 		await Service.close(plan);
@@ -124,12 +126,13 @@ test("tells sidebars when a document's open cards change, even when its count do
 });
 
 test("stays quiet when a commit leaves the open cards as they were", async () => {
-	let { plan, server } = await openPlan();
+	let { channel, plan, server, storage } = await openPlan();
 	let published = recordTopics(server);
 	let cards = () => published.filter(entry => entry.frame.kind === "sidebar:cards");
 	try {
 		await ask(plan, server);
-		await eventually(() => cards()[0]);
+		await sent(storage, channel.repositoryId);
+		expect(cards()).toHaveLength(1);
 		let before = plan.persistence.revision;
 		await Service.persist(plan, () => ({
 			entries: plan.chat.entries,
@@ -137,7 +140,7 @@ test("stays quiet when a commit leaves the open cards as they were", async () =>
 			lastSeq: plan.chat.lastSeq,
 		}));
 		expect(plan.persistence.revision).toBeGreaterThan(before);
-		await Bun.sleep(20);
+		await sent(storage, channel.repositoryId);
 		expect(cards()).toHaveLength(1);
 	} finally {
 		await Service.close(plan);
@@ -151,7 +154,8 @@ test("compares a reopened document with what storage holds, not with nothing", a
 	let plan = context.plan;
 	try {
 		await ask(plan, context.server);
-		await eventually(() => cards()[0]);
+		await sent(context.storage, context.channel.repositoryId);
+		expect(cards()).toHaveLength(1);
 		await Service.close(plan);
 		plan = await Service.open(context.channel.id, context.backend, context.server);
 		await Service.persist(plan, () => ({
@@ -159,7 +163,7 @@ test("compares a reopened document with what storage holds, not with nothing", a
 			initiativePaused: true,
 			lastSeq: plan.chat.lastSeq,
 		}));
-		await Bun.sleep(20);
+		await sent(context.storage, context.channel.repositoryId);
 		expect(cards()).toHaveLength(1);
 	} finally {
 		await Service.close(plan);
