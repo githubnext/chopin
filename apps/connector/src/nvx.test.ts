@@ -396,7 +396,7 @@ describe("what a launch's microVM is given", () => {
 		]);
 	});
 
-	test("an image's build boots the release's layer as its own nobody", () => {
+	test("an image's build boots the release's layer as its own nobody, on a disk of its own", () => {
 		let words = nvxArguments(
 			{
 				shares: [{ host: `${BASE}/images/x/out`, guest: "/out", mode: "rw" }],
@@ -405,7 +405,7 @@ describe("what a launch's microVM is given", () => {
 				command: ["/bin/sh", "/in/build.sh"],
 				cwd: "/tmp",
 				memoryMib: 4096,
-				ramUpperPercent: 85,
+				disk: `${BASE}/images/x/root.disk`,
 				processors: 1,
 				hostname: "chopin-image",
 			},
@@ -414,7 +414,8 @@ describe("what a launch's microVM is given", () => {
 			"/env.json",
 		);
 		expect(words).toContain(`--layer=distro,${ARTIFACTS.layer.path},${ARTIFACTS.layer.uuid}`);
-		expect(words).toContain("--ram-upper-percent=85");
+		expect(words.filter(word => word.startsWith("--upper") || word.startsWith("--scratch")))
+			.toEqual(["--upper=scratch", `--scratch=${BASE}/images/x/root.disk`]);
 		expect(words.some(word => word.startsWith("--workload-user"))).toBe(false);
 		expect(words).toContain(`--arg=${OPEN_LAUNCHER}`);
 	});
