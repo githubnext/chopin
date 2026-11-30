@@ -11,6 +11,7 @@ import { PostgresNavigationStore } from "./navigation";
 import { PostgresBackgroundJobStore } from "./jobs";
 import { PostgresExperimentStore } from "./experiments";
 import { PostgresChatAttachmentStore } from "./chat-attachments";
+import { PostgresChatQueueStore } from "./chat-queue";
 import { PostgresImageStore } from "./images";
 import { PostgresDecisionAnswerStore } from "./decision-answers";
 import { PostgresDecisionInboxStore } from "./decision-inbox";
@@ -570,6 +571,10 @@ export class PostgresStorage implements StorageAdapter {
 			this.#sql,
 			(action, execute) => this.#run(action, execute),
 		);
+		this.chatQueue = new PostgresChatQueueStore(
+			this.#sql,
+			(action, execute) => this.#run(action, execute),
+		);
 		this.decisionAnswers = new PostgresDecisionAnswerStore(
 			this.#sql,
 			(action, execute) => this.#run(action, execute),
@@ -819,6 +824,7 @@ export class PostgresStorage implements StorageAdapter {
 	readonly research: ResearchWorkspaceStore;
 	readonly images: PostgresImageStore;
 	readonly chatAttachments: PostgresChatAttachmentStore;
+	readonly chatQueue: PostgresChatQueueStore;
 	readonly decisionAnswers: PostgresDecisionAnswerStore;
 	readonly decisionInbox: PostgresDecisionInboxStore;
 	readonly versions: PostgresDocumentVersionStore;
@@ -920,7 +926,6 @@ export class PostgresStorage implements StorageAdapter {
 		replace: input => this.#replace(input),
 		checkpoint: input => this.#checkpoint(input),
 		dropChildConversations: lease => this.#dropChildConversations(lease),
-		waitingChats: () => this.#waitingChats(),
 	};
 
 	readonly leases: LeaseStore = {
@@ -1956,25 +1961,6 @@ export class PostgresStorage implements StorageAdapter {
 			}));
 	}
 
-	#waitingChats(): Promise<string[]> {
-		return this.#run("find chats with waiting messages", async () => {
-			// The sidecar is saved as JSON text inside the column, which PostgreSQL's own JSON may not
-			// parse (escaped NULs, lone surrogates): a match on the text finds the few that may hold a
-			// waiting entry, and only those are read here.
-			let rows = await this.#sql<{ channelId: string; sidecar: string }[]>`
-				SELECT channel_state.channel_id AS "channelId", channel_state.sidecar #>> '{}' AS sidecar
-				FROM channel_state
-				JOIN channels ON channels.id = channel_state.channel_id
-				WHERE channels.archived_at IS NULL
-					AND channels.parent_channel_id IS NULL
-					AND channel_state.sidecar IS NOT NULL
-					AND (channel_state.sidecar #>> '{}') LIKE '%"waits"%'
-				ORDER BY channel_state.channel_id
-			`;
-			return rows.filter(row => holdsWaiting(row.sidecar)).map(row => row.channelId);
-		});
-	}
-
 	#dropChildConversations(lease: Lease): Promise<{ cleared: string[]; kept: string[] }> {
 		return this.#run("drop child conversations", () =>
 			this.#sql.begin(async transaction => {
@@ -2253,18 +2239,5 @@ export class PostgresStorage implements StorageAdapter {
 				AND expires_at > clock_timestamp()
 		`;
 		if (!active) throw conflict(`storage lease ${held.name} is no longer held`);
-	}
-}
-
-/** Whether a saved sidecar's transcript holds a message waiting in line (`chat/message-queue.ts`). */
-function holdsWaiting(text: string): boolean {
-	try {
-		let transcript = (JSON.parse(text) as { transcript?: unknown }).transcript;
-		return Array.isArray(transcript)
-			&& transcript.some(entry =>
-				!!entry && typeof entry === "object" && Object.hasOwn(entry, "waits")
-			);
-	} catch {
-		return false;
 	}
 }

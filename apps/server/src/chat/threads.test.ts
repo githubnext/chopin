@@ -1689,3 +1689,102 @@ describe("Chat threads server", () => {
 		expect(legacyPrompts[0]).toContain("initial remote turn");
 	});
 });
+
+async function settle(condition: () => boolean): Promise<void> {
+	for (let attempt = 0; attempt < 500; attempt++) {
+		if (condition()) return;
+		await Bun.sleep(2);
+	}
+	throw new Error("condition did not become true");
+}
+
+describe("a thread's messages waiting in line", () => {
+	/**
+	 * A world whose harness takes no message mid-run, a thread whose Planner turn holds until
+	 * `release()`, and a second message sent to it meanwhile, which waits in the thread's line;
+	 * `alsoToChat` copies it into Chat.
+	 */
+	async function waitingInThread(extra: Partial<Chat.Room> = {}, alsoToChat = true) {
+		let w = await buildWorld({}, { steers: () => false, ...extra });
+		let alice = w.makeSocket("alice", "U_alice");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root: which store?",
+			ts: 0,
+		});
+		let hold = Promise.withResolvers<void>();
+		w.setEmitExtra(() => hold.promise);
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "first",
+			requestId: crypto.randomUUID(),
+			to: "planner",
+			thread: rootId,
+			text: "@chopin first in the thread",
+			ts: 0,
+		});
+		let thread = w.plan.chat.childChats!.get(rootId)!;
+		await settle(() => thread.busy && w.prompts.length === 1);
+		let waitingId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "second",
+			requestId: waitingId,
+			to: "planner",
+			thread: rootId,
+			...(alsoToChat ? { alsoToChat: true } : {}),
+			text: "@chopin and then this",
+			ts: 0,
+		});
+		return { w, alice, rootId, thread, waitingId, release: () => hold.resolve() };
+	}
+
+	test("a reply also sent to Chat waits only in its thread: after a restart it runs once, from the thread, and never from Chat", async () => {
+		let { w, rootId, thread, waitingId, release } = await waitingInThread();
+		expect(thread.queue.map(item => item.entry)).toEqual([waitingId]);
+		expect(w.plan.chat.queue).toEqual([]);
+		let copy = w.plan.chat.entries.find(entry => entry.id === waitingId);
+		expect(copy?.fromThread).toBe(rootId);
+		let rows = await w.storage.chatQueue.list(w.channel.id);
+		expect(rows.map(row => [row.thread, row.entryId])).toEqual([[rootId, waitingId]]);
+		// Nothing private rides on the entry, in Chat or in the thread.
+		expect(copy).not.toHaveProperty("waits");
+		expect(JSON.stringify(copy)).not.toContain("U_alice");
+
+		// The process stops with the thread's first turn still running; the next one opens both.
+		await Plan.persist(w.plan);
+		let fresh = Chat.restore(structuredClone(w.plan.chat.entries), false, rows);
+		expect(fresh.queue).toEqual([]);
+		w.setEmitExtra(undefined);
+		let before = w.prompts.length;
+		let reopened = Threads.bindTopLevel({ ...w.context, chat: fresh });
+		await Threads.loadLines(reopened);
+		let reopenedThread = fresh.childChats!.get(rootId)!;
+		await settle(() => w.prompts.length === before + 1 && !reopenedThread.busy);
+		expect(w.prompts.at(-1)!.prompt).toContain("and then this");
+		await Bun.sleep(20);
+		expect(w.prompts).toHaveLength(before + 1);
+		expect(fresh.queue).toEqual([]);
+		await Chat.close(fresh);
+		// The process that stopped lets its own turn go.
+		release();
+	});
+
+	test("a thread's waiting message whose sender can no longer edit is let go when its turn would start, saying why in the thread", async () => {
+		let { thread, waitingId, release, w } = await waitingInThread({
+			writes: async () => false,
+		}, false);
+		release();
+		await settle(() =>
+			!thread.busy
+			&& thread.entries.some(entry => /can no longer edit this document/.test(entry.text))
+		);
+		expect(w.prompts).toHaveLength(1);
+		expect(thread.entries.find(entry => entry.id === waitingId)?.queued?.position).toBeUndefined();
+		expect(await w.storage.chatQueue.list(w.channel.id)).toEqual([]);
+	});
+});

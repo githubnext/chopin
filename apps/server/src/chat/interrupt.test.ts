@@ -8,7 +8,16 @@ import { expect, test } from "bun:test";
 import { ulid } from "@chopin/dialect";
 
 import * as Chat from "./service";
-import { harness, installJobCleanup, JOB, member, socket, until } from "./job.test-fixtures";
+import {
+	harness,
+	installJobCleanup,
+	JOB,
+	member,
+	reopened,
+	savedLine,
+	socket,
+	until,
+} from "./job.test-fixtures";
 
 import type { Socket } from "../wire";
 
@@ -21,11 +30,6 @@ const RESTART =
 /** Whether Chat says a message was not read. */
 function unread(h: ReturnType<typeof harness>): boolean {
 	return h.chat.entries.some(entry => /did not read/.test(entry.text));
-}
-
-/** The line of messages the transcript as saved holds, as the next process opens it. */
-function savedLine(h: ReturnType<typeof harness>): string[] {
-	return Chat.restore(structuredClone(h.chat.entries)).queue.map(item => item.text);
 }
 
 function speaking(handle: string): Socket {
@@ -60,7 +64,7 @@ async function instruct(
 	return { code, placed };
 }
 
-function next(placed: Chat.Placed | undefined): Promise<boolean> {
+function next(placed: Chat.Placed | undefined): Promise<true | Chat.LetGo> {
 	return (placed as Extract<Chat.Placed, { kind: "next" }>).started;
 }
 
@@ -426,8 +430,11 @@ test("an instruction sent while an automatic follow-up's notice is still being s
 	expect(await followUp).toBeUndefined();
 	expect((await instructing).placed).toMatchObject({ kind: "next", interrupted: true });
 	await until(() => h.prompts.includes("@bo: Add rate limiting."));
-	// The follow-up was stopped before it reached the model.
-	expect(h.prompts).toEqual(["@bo: Add rate limiting."]);
+	// The follow-up was stopped as it ran, and the instruction's turn came next.
+	expect(h.prompts.at(-1)).toBe("@bo: Add rate limiting.");
+	expect(h.prompts.filter(prompt => prompt.includes("Update the document"))).toHaveLength(
+		h.aborts(),
+	);
 	expect(h.chat.entries.map(entry => entry.text)).toEqual([
 		"Automatic follow-up requested by @ana.",
 		"Add rate limiting.",
@@ -457,7 +464,7 @@ test("an instruction whose entry was saved as the process began stopping stops n
 		expect(h.aborts()).toBe(0);
 		await finish(h);
 		expect(unread(h)).toBe(false);
-		expect(savedLine(h)).toEqual(["Add rate limiting."]);
+		expect(await savedLine(h)).toEqual(["Add rate limiting."]);
 	} finally {
 		Chat.holdStarts(false);
 	}
@@ -480,7 +487,7 @@ test("closing the Chat keeps an instruction waiting behind a person in line with
 	await Chat.close(h.chat);
 	expect(heard).toEqual(["reached"]);
 	expect(unread(h)).toBe(false);
-	expect(savedLine(h)).toEqual(["Add rate limiting."]);
+	expect(await savedLine(h)).toEqual(["Add rate limiting."]);
 	expect(h.prompts).toHaveLength(1);
 });
 
@@ -498,7 +505,9 @@ test("a Chat whose turn could not be saved keeps the instruction waiting behind 
 	await until(() => h.chat.closed);
 	expect(heard).toEqual(["reached"]);
 	expect(unread(h)).toBe(false);
-	expect(Chat.restore(saved).queue.map(item => item.text)).toEqual(["Add rate limiting."]);
+	expect(
+		Chat.restore(saved, false, await h.line.list("room")).queue.map(item => item.text),
+	).toEqual(["Add rate limiting."]);
 	expect(h.prompts).toHaveLength(1);
 });
 
@@ -529,9 +538,7 @@ test("an instruction waiting behind a person is kept in line when the process st
 	} finally {
 		Chat.holdStarts(false);
 	}
-	let next = harness();
-	let restored = Chat.restore(structuredClone(h.chat.entries));
-	Object.assign(next.chat, { entries: restored.entries, queue: restored.queue });
+	let next = await reopened(h);
 	Chat.resume(next.context);
 	await until(() => next.prompts.length === 1);
 	expect(next.prompts[0]).toBe("@bo: Add rate limiting.");
@@ -554,13 +561,11 @@ test("an instruction queued behind the same document's earlier instruction survi
 		await Chat.settled(h.chat);
 		expect(h.prompts).toHaveLength(1);
 		expect(unread(h)).toBe(false);
-		expect(savedLine(h)).toEqual(["Now add search."]);
+		expect(await savedLine(h)).toEqual(["Now add search."]);
 	} finally {
 		Chat.holdStarts(false);
 	}
-	let after = harness();
-	let restored = Chat.restore(structuredClone(h.chat.entries));
-	Object.assign(after.chat, { entries: restored.entries, queue: restored.queue });
+	let after = await reopened(h);
 	Chat.resume(after.context);
 	await until(() => after.prompts.length === 1);
 	expect(after.prompts[0]).toBe("@bo: Now add search.");

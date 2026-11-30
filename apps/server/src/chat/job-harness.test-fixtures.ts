@@ -1,7 +1,28 @@
+import type { ChatQueueRow } from "../storage/model";
 import * as Chat from "./service";
 import { jobStream } from "./job-stream.test-fixtures";
 
-export function harness(agent = true, chats: Chat.Chat[]) {
+function rowKey(channelId: string, thread: string, entryId: string): string {
+	return JSON.stringify([channelId, thread, entryId]);
+}
+
+/** The rows a Chat's waiting messages keep (`ChatQueueStore`), shared by a harness and its restarts. */
+export function queueRows() {
+	let rows = new Map<string, ChatQueueRow>();
+	let key = rowKey;
+	return {
+		rows,
+		put: async (row: ChatQueueRow) =>
+			void rows.set(key(row.channelId, row.thread, row.entryId), row),
+		delete: async (channelId: string, thread: string, entryId: string) =>
+			void rows.delete(key(channelId, thread, entryId)),
+		list: async (channelId: string) =>
+			[...rows.values()].filter(row => row.channelId === channelId),
+		channels: async () => [...new Set([...rows.values()].map(row => row.channelId))],
+	};
+}
+
+export function harness(agent = true, chats: Chat.Chat[], line = queueRows()) {
 	let chat = Chat.create();
 	chats.push(chat);
 	let stream = jobStream();
@@ -49,6 +70,7 @@ export function harness(agent = true, chats: Chat.Chat[]) {
 					}),
 					updateAgentContext: async () => {},
 				},
+				chatQueue: line,
 			},
 			sessions: {
 				resolve: async () => owner,
@@ -63,6 +85,7 @@ export function harness(agent = true, chats: Chat.Chat[]) {
 		chat,
 		context,
 		frames,
+		line,
 		...stream,
 		breakFrame: (kind: string) => brokenFrame = kind,
 		setOwnerAvailable: (value: boolean) => ownerAvailable = value,

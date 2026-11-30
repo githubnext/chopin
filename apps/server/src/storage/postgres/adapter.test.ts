@@ -1227,6 +1227,7 @@ if (url) {
 				"056_ai_placeholder_account",
 				"057_machine_resources",
 				"058_decision_inbox",
+				"059_chat_queue",
 			]);
 			expect([
 				...await sql<{ table: string | null }[]>`SELECT to_regclass('channel_slugs') AS table`,

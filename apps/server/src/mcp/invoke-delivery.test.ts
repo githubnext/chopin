@@ -7,7 +7,15 @@
 import { describe, expect, test } from "bun:test";
 
 import * as Chat from "../chat/service";
-import { harness, installJobCleanup, JOB, member, socket, until } from "../chat/job.test-fixtures";
+import {
+	harness,
+	installJobCleanup,
+	JOB,
+	member,
+	savedLine,
+	socket,
+	until,
+} from "../chat/job.test-fixtures";
 import { MemoryMcpInvocationStore } from "../storage/memory/mcp-invocations";
 import { IdempotentInvocations, invocationFingerprint, UNCONFIRMED } from "./invoke";
 
@@ -221,7 +229,9 @@ test("an instruction waiting in line behind a job whose last save fails was alre
 	expect(h.chat.closed).toBe(true);
 	expect(await call.invoke()).toMatchObject({ kind: "invoked" });
 	expect(call.posted()).toHaveLength(1);
-	expect(Chat.restore(saved).queue.map(item => item.text)).toEqual([instruction]);
+	expect(
+		Chat.restore(saved, false, await h.line.list("room")).queue.map(item => item.text),
+	).toEqual([instruction]);
 	expect(h.chat.deliveries?.size ?? 0).toBe(0);
 });
 
@@ -303,7 +313,7 @@ describe("every way a Chat stops starting turns tells the instructions waiting o
 				Chat.holdStarts(false);
 			}
 			expect(h.chat.entries.some(entry => /did not read/.test(entry.text))).toBe(false);
-			expect(Chat.restore(structuredClone(h.chat.entries)).queue).toHaveLength(1);
+			expect(await savedLine(h)).toEqual(["Wait for the job."]);
 		}
 	});
 });

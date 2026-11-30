@@ -199,6 +199,9 @@ const MIGRATIONS = [{
 	// No data step: the summaries are filled after it, with the logic this file keeps.
 	applyPath: join(import.meta.dir, "migrations/058_decision_inbox.ts"),
 	checksumTag: "summary:migratedOpenCards:v1",
+}, {
+	id: "059_chat_queue",
+	path: join(import.meta.dir, "migrations/059_chat_queue.sql"),
 }] satisfies Migration[];
 
 /** Navigation shipped as 002 before document slugs claimed that number on main. */

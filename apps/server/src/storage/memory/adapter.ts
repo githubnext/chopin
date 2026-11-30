@@ -43,6 +43,7 @@ import type {
 	ChannelSnapshot,
 	ChannelUpdate,
 	ChannelWidthInput,
+	ChatQueueRow,
 	CommitChannel,
 	CommitResult,
 	CreateChannel,
@@ -71,6 +72,7 @@ import type {
 	BackgroundJobStore,
 	ChannelStore,
 	ChatAttachmentStore,
+	ChatQueueStore,
 	ChatThreadStore,
 	CollaborationStore,
 	CopilotAnswerStore,
@@ -207,6 +209,33 @@ export class MemoryStorage implements StorageAdapter {
 		userExists: id => this.#users.has(id),
 	});
 	readonly chatAttachments: ChatAttachmentStore = this.#chatAttachments;
+	readonly #chatQueue = new Map<string, ChatQueueRow>();
+	readonly chatQueue: ChatQueueStore = {
+		put: async row => {
+			if (!this.#channels.has(row.channelId)) throw new Error("channel is missing");
+			this.#chatQueue.set(
+				JSON.stringify([row.channelId, row.thread, row.entryId]),
+				structuredClone(row),
+			);
+		},
+		delete: async (channelId, thread, entryId) => {
+			this.#chatQueue.delete(JSON.stringify([channelId, thread, entryId]));
+		},
+		list: async channelId =>
+			[...this.#chatQueue.values()]
+				.filter(row => row.channelId === channelId && this.#channels.has(channelId))
+				.sort((a, b) =>
+					a.createdAt.getTime() - b.createdAt.getTime() || a.entryId.localeCompare(b.entryId)
+				)
+				.map(row => structuredClone(row)),
+		channels: async () =>
+			[...new Set([...this.#chatQueue.values()].map(row => row.channelId))]
+				.filter(id => {
+					let channel = this.#channels.get(id);
+					return !!channel && !channel.archivedAt && !channel.parentChannelId;
+				})
+				.sort(),
+	};
 	readonly #decisionAnswers = new MemoryDecisionAnswerStore(id => this.#channels.has(id));
 	readonly decisionAnswers: DecisionAnswerStore = this.#decisionAnswers;
 	readonly #decisionInbox = new MemoryDecisionInboxStore({
@@ -505,18 +534,6 @@ export class MemoryStorage implements StorageAdapter {
 		replace: input => this.#replace(input),
 		checkpoint: input => this.#checkpoint(input),
 		dropChildConversations: lease => this.#dropChildConversations(lease),
-		waitingChats: async () =>
-			[...this.#channels.values()]
-				.filter(channel => !channel.archivedAt && !channel.parentChannelId)
-				.filter(channel => {
-					let sidecar = this.#sidecars.get(channel.id) as { transcript?: unknown } | null;
-					return Array.isArray(sidecar?.transcript)
-						&& sidecar.transcript.some(entry =>
-							!!entry && typeof entry === "object" && Object.hasOwn(entry, "waits")
-						);
-				})
-				.map(channel => channel.id)
-				.sort(),
 	};
 
 	readonly #jobs = new MemoryBackgroundJobStore({
@@ -821,6 +838,7 @@ export class MemoryStorage implements StorageAdapter {
 			this.#jobs.deleteChannel(id);
 			this.#images.deleteChannel(id);
 			this.#chatAttachments.deleteChannel(id);
+			for (let [key, row] of this.#chatQueue) if (row.channelId === id) this.#chatQueue.delete(key);
 			this.#decisionAnswers.deleteChannel(id);
 			this.#decisionInbox.deleteChannel(id);
 			this.#versions.deleteChannel(id);

@@ -61,6 +61,26 @@ export type StoredChatAttachment = {
 
 export type ChatAttachmentOriginal = { size: number; width: number; height: number };
 
+/** A message waiting in line for a Planner turn, as `ChatQueueStore` keeps it. */
+export type ChatQueueRow = {
+	channelId: string;
+	/** The root message id of the thread it waits in; empty for the top-level Chat. */
+	thread: string;
+	entryId: string;
+	/** Its sender, whose request its turn is. */
+	userId: string;
+	handle: string;
+	/** The login session it was sent from, which its turn is run for. */
+	sessionId?: string;
+	focus?: { channelId: string; title: string };
+	/** Set on an instruction another document's orchestration sent: that document. */
+	orchestrated?: { source: string; from: string };
+	/** An MCP caller's instruction, read as written. */
+	invoked?: boolean;
+	repository?: { id: string; owner: string; name: string; defaultBranch: string };
+	createdAt: Date;
+};
+
 export type PutChatAttachment =
 	& Omit<StoredChatAttachment, "size" | "createdAt" | "entryId" | "position">
 	& {

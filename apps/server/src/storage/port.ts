@@ -29,6 +29,7 @@ import type {
 	ChannelScanCursor,
 	ChannelScanPage,
 	ChannelWidthInput,
+	ChatQueueRow,
 	ChatSessionState,
 	ChatThreadRecord,
 	ClaimBackgroundJobs,
@@ -419,13 +420,21 @@ export interface CollaborationStore {
 	 * decision records cite its Chat is kept unchanged and reported.
 	 */
 	dropChildConversations(lease: Lease): Promise<{ cleared: string[]; kept: string[] }>;
-	/**
-	 * Unarchived top-level documents whose saved Chat holds a message waiting in line for a Planner
-	 * turn (an entry with `waits`; see `chat/message-queue.ts`), so a starting process can open
-	 * them and start what waits. It reads every saved transcript, so it is run once, off the
-	 * readiness path.
-	 */
-	waitingChats(): Promise<string[]>;
+}
+
+/**
+ * What a message waiting in line for a Planner turn needs to start as its sender's request
+ * (`chat/message-queue.ts`), kept apart from the transcript so that no client, and no earlier
+ * release, ever reads it. One row per waiting message; the row goes when its turn starts or it is
+ * let go, and with its document.
+ */
+export interface ChatQueueStore {
+	put(row: ChatQueueRow): Promise<void>;
+	delete(channelId: string, thread: string, entryId: string): Promise<void>;
+	/** A document's rows, its top-level Chat's (`thread` empty) and its threads', oldest first. */
+	list(channelId: string): Promise<ChatQueueRow[]>;
+	/** The unarchived top-level documents with a row, for a starting process to open. */
+	channels(): Promise<string[]>;
 }
 
 export interface LeaseStore {
@@ -827,6 +836,7 @@ export interface StorageAdapter {
 	readonly research: ResearchWorkspaceStore;
 	readonly images: ImageStore;
 	readonly chatAttachments: ChatAttachmentStore;
+	readonly chatQueue: ChatQueueStore;
 	readonly decisionAnswers: DecisionAnswerStore;
 	readonly decisionInbox: DecisionInboxStore;
 	readonly versions: DocumentVersionStore;

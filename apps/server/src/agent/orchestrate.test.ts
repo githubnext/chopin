@@ -449,7 +449,7 @@ describe("orchestrate", () => {
 	});
 
 	test("instruct reports an instruction whose stopped turn has not ended within the wait as pending, kept to start next, and waits for every document at once", async () => {
-		let never = new Promise<boolean>(() => {});
+		let never = new Promise<true>(() => {});
 		let context = await fixture({
 			place: {
 				Login: { kind: "next", interrupted: true, started: never },
@@ -501,7 +501,7 @@ describe("orchestrate", () => {
 	});
 
 	test("instruct waits for a stopped turn to end before it says the instruction started", async () => {
-		let began = Promise.withResolvers<boolean>();
+		let began = Promise.withResolvers<true>();
 		let context = await fixture({
 			place: { Login: { kind: "next", interrupted: true, started: began.promise } },
 		});
@@ -517,18 +517,49 @@ describe("orchestrate", () => {
 		});
 	});
 
-	test("instruct says when an instruction placed to start next was let go of before it began", async () => {
+	test("instruct says, by why, when an instruction placed to start next left the line before it began", async () => {
+		let said = {
+			archived:
+				"Its document was archived before the instruction started; its Chat says it was not "
+				+ "read.",
+			access:
+				"Its person can no longer edit that document, so the instruction was not started; its "
+				+ "Chat says why.",
+			removed: "It was taken out of that document's line before it started.",
+			closed: "Its document closed before the instruction started. It is in that document's Chat, "
+				+ "unread.",
+		} as const;
+		for (let [why, message] of Object.entries(said)) {
+			let context = await fixture({
+				place: {
+					Login: {
+						kind: "next",
+						interrupted: true,
+						started: Promise.resolve(why as keyof typeof said),
+					},
+				},
+			});
+			let [login] = await context.open(piece("login-page", "Login"));
+			expect(await context.call({ operation: "instruct", instruction: "Go." })).toMatchObject({
+				documents: [{ id: login!.id, started: false, reason: "planner-unavailable", message }],
+			});
+		}
+	});
+
+	test("instruct says an instruction whose start could not be saved stays in line, not that it was lost", async () => {
 		let context = await fixture({
-			place: { Login: { kind: "next", interrupted: true, started: Promise.resolve(false) } },
+			place: {
+				Login: { kind: "next", interrupted: true, started: Promise.resolve("kept" as const) },
+			},
 		});
 		let [login] = await context.open(piece("login-page", "Login"));
 		expect(await context.call({ operation: "instruct", instruction: "Go." })).toMatchObject({
 			documents: [{
 				id: login!.id,
 				started: false,
-				reason: "planner-unavailable",
-				message: "Its document closed, or Chopin restarted, before the instruction started. It "
-					+ "is in that document's Chat, unread.",
+				queued: true,
+				message: "Its start could not be saved, so it stays in that document's line, and starts "
+					+ "when its Chat opens again.",
 			}],
 		});
 	});
