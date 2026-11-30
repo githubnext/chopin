@@ -971,6 +971,17 @@ so merge ranges from all mounted editors before replacing a registry entry.
   process answers nothing after it releases the lease, and refuses nothing it was routed.
   Before SIGTERM's cut it keeps serving and starts no new Planner turn. Do not move a step
   across the release or the listener stop, and do not make readiness depend on a query.
+  A running remote turn whose client offered `turn-handover` is handed over at the turn-wait's
+  end instead of cut (`Chat.handTurnOver`, `RemoteSession.handOver`): its frames are dropped
+  unanswered from then on, every write it called finishes first (never stopped half way), and the
+  checkpoint goes into its `planner_link_holds` session (`turn`), written before the release; a
+  failed write makes the process end the turn itself and abort the client. The next process takes
+  it out of the row before showing the hold, holds it open in Chat (`busy`, from `Chat.restore`),
+  answers the client's `resume` only then, and applies frames after its cursor once
+  (`docs/agent-connection.md`). Any other turn is cut; a person's message it cut waits in line
+  again (`requeueCut`) for one automatic pick-up: a retry if it called only reads (`READ_TOOLS`),
+  a continuation from the saved Atomic session if it called a write, else nothing but Retry.
+  `Chat.restore` says a restart interrupted any reply it ends mid-way.
   `Chat.close` waits for every send already admitted before it marks the Chat closed, so a
   message being saved at the cut is saved and answered; a `chat:send` that reaches a closed Chat
   of a stopping process (`holdStarts`) is answered with nothing, never "chat is closed", because

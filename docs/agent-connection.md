@@ -121,6 +121,7 @@ client must then use none of them.
 | `ai-catalog`               | With `ai-credentials`, a [catalog launch](#listing-models-before-a-session) for the link, asked for with `ai-catalog`, that lists the account's models and runs none          |
 | `catalog-launches`         | With `ai-catalog`, each `ai-catalog`'s `catalogLaunch`, and a `capabilities` report naming the one it was [listed through](#when-the-persons-accounts-change)                 |
 | `account-ids`              | With `ai-credentials`, each granted provider's [`account`](#models-through-chopin): which of the person's connections of it the grant stands for                              |
+| `turn-handover`            | With `resumable-sessions`, numbered turn frames (`seq`), and a running turn [handed to the next process](#a-turn-across-a-restart) when the server restarts                   |
 
 ### Pings
 
@@ -386,6 +387,7 @@ how `invoke_planner` returns it. Once a client is attached, both arrive as
 { "type": "ai-catalog", "ai": { "launch?": "", "expiresAt?": 0, "providers": [], "withheld": [] }, "catalogLaunch?": "" }
 { "type": "turn", "session": "", "turn": "", "prompt": "", "instructions?": "", "model?": "", "thinkingLevel?": "", "attachments?": [{ "id": "", "name": "", "kind": "image", "mediaType": "", "size": 0, "data": "" }], "message?": "", "retry?": true, "tools": [], "responseFormat?": {} }
 { "type": "abort", "session": "", "turn": "" }
+{ "type": "turn-handover", "session": "", "turn": "", "after": 0, "withinMs": 0 }
 { "type": "steer", "request": "", "session": "", "turn": "", "prompt": "" }
 { "type": "host-tool-result", "session": "", "turn": "", "toolCallId": "", "output": json, "isError?": true }
 { "type": "input-result", "request": "", "status": "answered", "value?": json, "message?": "" }
@@ -456,6 +458,8 @@ how `invoke_planner` returns it. Once a client is attached, both arrive as
   after `abort`, before its `turn-end`, is answered `cancelled` at once, with its
   method's `cancelled` value (see [Questions](#questions)), and opens no
   Decision.
+- `turn-handover`, with `turn-handover`, says the server is restarting and hands the running turn
+  to the next process instead of aborting it; see [A turn across a restart](#a-turn-across-a-restart).
 - `steer`, with `steer-turn`, gives the turn that is running a message a person sent to Chopin
   while it works, when no message waits in line before it: `prompt` is the message as the model
   should read it (the sender's handle first, `@bo: ...`), to be read at the turn's next step, after
@@ -495,15 +499,15 @@ how `invoke_planner` returns it. Once a client is attached, both arrive as
 ```text
 { "type": "started", "session": "" }
 { "type": "start-failed", "session": "", "message": "" }
-{ "type": "tools", "session": "", "turn": "", "names": [] }
-{ "type": "part", "session": "", "turn": "", "part": {} }
-{ "type": "host-tool-call", "session": "", "turn": "", "toolCallId": "", "toolName": "", "input": "{}" }
-{ "type": "turn-end", "session": "", "turn": "", "status": "finished", "message?": "" }
+{ "type": "tools", "session": "", "turn": "", "names": [], "seq?": 1 }
+{ "type": "part", "session": "", "turn": "", "part": {}, "seq?": 2 }
+{ "type": "host-tool-call", "session": "", "turn": "", "toolCallId": "", "toolName": "", "input": "{}", "seq?": 3 }
+{ "type": "turn-end", "session": "", "turn": "", "status": "finished", "message?": "", "seq?": 4 }
 { "type": "input-request", "request": "", "session": "", "block?": { "index": 0, "digest": "sha256:<64 hex>" }, "input": {} }
 { "type": "input-cancel", "request": "" }
 { "type": "control-result", "request": "", "ok": true, "message?": "" }
 { "type": "detach" }
-{ "type": "resume", "sessions": [{ "session": "", "requests": [""] }] }
+{ "type": "resume", "sessions": [{ "session": "", "requests": [""] }], "turns?": [{ "session": "", "turn": "" }] }
 { "type": "input-received", "request": "" }
 { "type": "capabilities", "catalog": {}, "catalogLaunch?": "" }
 { "type": "ai-catalog" }
@@ -560,7 +564,13 @@ how `invoke_planner` returns it. Once a client is attached, both arrive as
   anything.
 - `resume`, with `resumable-sessions`, is the first message after `attached`: the
   sessions the client still holds from a dropped link (see
-  [Resuming](#resuming-after-a-dropped-link)).
+  [Resuming](#resuming-after-a-dropped-link)). With `turn-handover`, `turns` names the turns it
+  still runs from a `turn-handover`.
+- `seq`, with `turn-handover`, numbers each `tools`, `part`, `host-tool-call` and `turn-end` of a
+  turn: 1 for its first and one more for each after it, in the order the client sends them. On a
+  link that offered the feature every one of those frames carries it, and on one that did not none
+  does; either mistake is a `protocol` violation. A frame whose `seq` the server already applied is
+  dropped, and one that skips a number fails the turn.
 
 Messages for a session or turn that has ended are ignored, except a
 `host-tool-call`, which gets an error result (`The turn has ended.` or
@@ -1537,6 +1547,69 @@ A client that receives a frame it cannot parse should close with 4400 and reason
 `malformed-message`. Node.js's `WebSocket` lets a caller close only with 1000 or
 3000 to 4999, so a client cannot answer with 1008. The package client does
 this and settles everything still waiting on the connection at once.
+
+### A turn across a restart
+
+A client that offers `turn-handover` (only beside `resumable-sessions`; the server names it in
+`attached.features` only with that feature) keeps a turn running while Chopin restarts, and the
+next process takes it back where the old one left it. Every `tools`, `part`, `host-tool-call` and
+`turn-end` frame of a turn carries `seq` (see [Client to server](#client-to-server)).
+
+- **The old process.** When its turn-wait runs out (`HANDOVER_TURN_WAIT_MS`), a process that is
+  restarting sends `turn-handover` for a running turn instead of `abort`:
+  `{ "type": "turn-handover", "session": "", "turn": "", "after": 0, "withinMs": 0 }`. From the
+  moment it decides to, it applies and answers nothing more of the turn: what the client sends for
+  it is dropped unanswered, never answered `The turn has ended.`. Before it sends the message, every
+  host call of the turn that may write finishes in the server, nothing stopped half way, and what
+  it came to goes with the turn; `after` is the `seq` of the last frame it applied. A turn whose
+  write does not finish within a few seconds, or one nobody in Chat is waiting on, is cut off with
+  `abort` as before. The process writes the turn into the document's link hold before it releases
+  the writer lease; a turn it could not write is ended by that process itself, with a notice in
+  Chat, and the client is sent `abort` on the link that is still open.
+- **What the client does.** Keep the turn running across the close, with its pending host calls
+  open (never settled as failed because the link closed) and every frame after `after` kept, and
+  queue the frames it makes while the link is down, host calls included. A turn the client already
+  ended keeps its frames, `turn-end` included, until the close. Name each such turn in the next
+  `resume`, in `turns`, each in a session it also names in `sessions`. `turn-handover` covers the
+  close that follows it alone: once a `resumed` lists or leaves out the turn, a later close without
+  a new `turn-handover` ends the turn as before. If no `resumed` lists it within `withinMs` of the
+  close, abort it locally and send nothing.
+- **The next process.** It takes the turn out of the hold before it shows the hold, so no later
+  process can take it back a second time, and holds it open in the document's Chat (busy, so
+  nothing waiting in its line starts beside it). It answers a `resume` naming the turn once Chat
+  holds it, and only for the same account, through the same machine, document, session and turn:
+  `resumed` carries `turns`, `[{ "session": "", "turn": "", "after": 0 }]`, each turn it took back
+  with its own cursor. Resend every kept frame with `seq` greater than `after`, in order, then go
+  on live with the next `seq`. After `resumed` the server sends `host-tool-result` again for each
+  write the turn made and runs again each read whose result may not have reached the client; a
+  client ignores a result for a call it no longer waits on. A turn named but not listed was not
+  taken back: abort it locally and send nothing for it. If `resumed` lists a turn the client
+  already gave up (its `withinMs` passed), send only `turn-end` with `status: "aborted"` and
+  `seq` one after `after`, never the frames it kept, whose calls it already treated as failed.
+- **A turn nobody takes back.** The next process waits for the client at least `withinMs` and at
+  least its hand-over window, counted from when it took the lease. A turn its client does not name
+  in `resume`, one still not taken back by then, and one whose transcript is not the one it was
+  handed over beside, ends in Chat with a notice that says why, each write it made with what it came
+  to and every other call with how it was cut off. A process that is itself stopping answers no
+  `resume` that names a turn, and writes the turn back into the hold for the process after it.
+
+Without the feature nothing changes: no frame carries `seq`, and a restart cuts the running turn
+off with a notice in Chat.
+
+The reference client (`packages/agent-link/src/client.ts`) asks for `turn-handover` with
+`resumable-sessions`. On a link that accepted it, it numbers each turn frame as it sends it and
+keeps it. After `turn-handover` it sends nothing more of that turn on that link; when the link
+closes it keeps the turn running, its pending host calls open and new frames (host calls included)
+queued, and carries the turn in `resumption`. The next `connectAgent` given that resumption names
+the turn in `resume.turns`. When `resumed` lists it, the client resends every kept frame after
+`after`, in order, then sends live on the new link; a later close without a new `turn-handover`
+ends the turn. When `resumed` leaves it out, the client aborts it and sends nothing. `withinMs`
+runs from the close; when it passes first the client aborts the turn, and if a `resume` had already
+named it and `resumed` lists it, sends only `turn-end` with `status: "aborted"` and `seq`
+`after + 1`. A turn that has ended keeps its frames, `turn-end` included, until its session's next
+`turn`, an `abort` or `destroy` of it, or the close. An `abort` or `destroy` after a handover, a
+detach, a resume refused without `retry`, or a server that no longer lists the feature ends a
+handed-over turn.
 
 ## Planner backend commands
 

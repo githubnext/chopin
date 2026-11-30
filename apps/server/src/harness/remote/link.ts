@@ -614,13 +614,14 @@ class RemoteSession {
 
 	/**
 	 * The process is restarting: hands the running turn to the next process instead of ending it
-	 * (`turn-handover`). From here its frames are neither applied nor answered. Its host tools are
-	 * stopped, which lets a write already asked for finish, applied or refused (`editSignal`), and the
-	 * hand-over waits for every write to have its outcome, which goes with the turn; a read it cuts short
-	 * is run again by the process that takes it back. Then its client is told to keep the turn running,
-	 * `before` runs, and the turn ends here without an abort. Undefined, with the turn left to be cut,
-	 * when it cannot be handed over: its client did not offer the feature, it is no person's own turn,
-	 * a write did not settle in time, or the link closed.
+	 * (`turn-handover`). From here its frames are neither applied nor answered. Nothing of what its host
+	 * tools are doing is stopped, because a write stopped half way can report an outcome that is not
+	 * what it did: the hand-over waits, a bound at most, for every call that may write to finish, and
+	 * its real outcome goes with the turn; a read's result reaches nobody from here, so the process that
+	 * takes the turn back runs it again. Then its client is told to keep the turn running, `before`
+	 * runs, and the turn ends here without an abort. Undefined, with the turn left to be cut, when it
+	 * cannot be handed over: its client did not offer the feature, it is no person's own turn, a write
+	 * did not finish in time, or the link closed.
 	 */
 	async handOver(withinMs: number, before: () => void): Promise<PlannerHeldTurn | undefined> {
 		let turn = this.#current;
@@ -629,7 +630,6 @@ class RemoteSession {
 			|| !this.#port.features?.includes(AGENT_FEATURES.turnHandover)
 		) return undefined;
 		turn.suspended = true;
-		turn.hostTools?.abort(new Error("Chopin is restarting."));
 		let deciding = () => [...turn.hostCalls.values()].some(call => !READ_TOOLS.has(call.name));
 		let until = Date.now() + EDIT_SETTLE_MS + 1_000;
 		while (!turn.ended && deciding() && Date.now() < until) {
@@ -712,6 +712,18 @@ class RemoteSession {
 		};
 		void turn.settle.promise.catch(() => {});
 		this.#current = turn;
+	}
+
+	/**
+	 * Chat could not go on with the turn the client resumed (its run failed before this process's
+	 * harness took it): the client is told to abort it, and it ends here, so nothing it sends waits
+	 * for a harness that will not come, and the session's next turn is a turn of its own.
+	 */
+	abandonAdopted(): void {
+		let turn = this.#current;
+		if (!turn?.waiting || turn.ended) return;
+		turn.waiting = undefined;
+		this.#fail(turn, new Error("Chopin could not go on with the turn it took back."));
 	}
 
 	/** What the writes of the turn it took back came to, sent again after `resumed`. */
@@ -2269,6 +2281,7 @@ export class AgentLink {
 		});
 		for (let { session, turn } of handed) {
 			if (!turns.some(item => item.session === session.id)) continue;
+			turn.whenAbandoned(() => session.abandonAdopted());
 			session.resendDecided();
 			// Chat goes on with the turn now: it opens this process's harness turn, which takes it.
 			turn.adopt();
