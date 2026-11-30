@@ -278,7 +278,8 @@ export declare namespace Session {
 /**
  * The Projects sidebar's own socket at `/ws/sidebar`, which carries unanswered
  * decision counts for every repository the sidebar shows whether or not a
- * document is open, and says when a repository's documents change. Admission authenticates the browser session only; each
+ * document is open, says when a document's open decision cards change, and says
+ * when a repository's documents change. Admission authenticates the browser session only; each
  * repository is authorized when it is watched. Room sockets carry none of these
  * frames. Requests fail with `Session.Failure`, and `Session.Ping` works here too.
  */
@@ -287,6 +288,7 @@ export declare namespace Sidebar {
 
 	export type Outgoing =
 		| Decisions
+		| Cards
 		| Catalogue
 		| Watched
 		| Snapshot
@@ -320,6 +322,20 @@ export declare namespace Sidebar {
 		/** Unanswered decisions across every document in the repository's active catalogue. */
 		repositoryUnanswered: number;
 		/** The channel storage revision `unanswered` was committed at, matching `Channel.revision`. */
+		revision: number;
+	};
+
+	/**
+	 * A document's open decision cards changed: one was asked, answered, discarded, closed or
+	 * reopened, retitled, given an option, its draft started or cleared, or its answer revision
+	 * moved. Sent to every socket watching the repository after the commit, even when the
+	 * document's unanswered count is unchanged. It carries no card: read the document's cards again
+	 * (`GET /api/decisions?channel=<channelId>`, `@chopin/protocol/decision-inbox`).
+	 */
+	export type Cards = KIND<"sidebar:cards"> & {
+		repositoryId: string;
+		channelId: string;
+		/** The channel storage revision the change was committed at. */
 		revision: number;
 	};
 

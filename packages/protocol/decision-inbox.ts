@@ -1,0 +1,174 @@
+/**
+ * The Decisions inbox: every open decision card a person can answer, across the documents of the
+ * projects in their sidebar, read and answered over HTTP without opening a document.
+ *
+ * A card is listed while it is open or reopened and still waits on an answer: an open card with an
+ * unanswered question, or a reopened one. Its document must be readable now (GitHub read access to
+ * a repository whose id matches), not archived, and a child only while its parent is a top-level,
+ * unarchived document of the same repository. The list counts cards, never questions; the
+ * sidebar's per-project counts (`Sidebar.Decisions`) stay per question.
+ *
+ * - `GET /api/decisions[?cursor=…]` answers a `DecisionInboxPage`. Follow `next` for the rest.
+ * - `GET /api/decisions?channel=<id>` answers a `DecisionInboxDocument`: one document's cards,
+ *   read again after `Sidebar.Cards` names it.
+ * - `GET /api/decisions/<channelId>/<cardId>` answers a `DecisionInboxDetail`, or 404 once the
+ *   card is no longer open or readable.
+ * - `POST /api/decisions/<channelId>/<cardId>/answer` takes a `DecisionInboxAnswer` and answers a
+ *   `DecisionInboxAnswered`, or a `DecisionInboxRefusal` (400 or 409).
+ * - `POST /api/decisions/seen` takes a `DecisionInboxSeen` and answers 204.
+ *
+ * Reading or answering a card joins no document and starts no Planner. A saved answer reaches the
+ * document's Planner as a Save in the document does.
+ */
+
+import type { Question } from "./question";
+
+/** Cards one page holds at most, and by default. */
+export const DECISION_INBOX_PAGE = 500;
+
+/** Seen marks one request may carry at most. */
+export const DECISION_INBOX_SEEN_LIMIT = 100;
+
+/** One open decision card, as the inbox lists it. */
+export type DecisionInboxCard = {
+	/** The card's id, as the document's Decisions tab knows it. */
+	id: string;
+	/** Rises each time the card is reopened; a seen mark holds for one generation. */
+	generation: number;
+	channelId: string;
+	/** The document's storage revision this card was read at, as `Sidebar.Cards.revision`. */
+	channelRevision: number;
+	documentTitle: string;
+	/** The document's path in the app, a child's under its parent's. */
+	path: string;
+	/** A child document's top-level parent. */
+	parent?: { channelId: string; title: string };
+	repositoryId: string;
+	repositoryOwner: string;
+	repositoryName: string;
+	/** The project's position in the person's sidebar. */
+	projectPosition: number;
+	/** The first question's header, else its prompt. */
+	title: string;
+	/** The first question's prompt. */
+	prompt: string;
+	/** Questions on the card. */
+	questions: number;
+	/** Questions still waiting on an answer: every one of a reopened card. */
+	unanswered: number;
+	status: "open" | "reopened";
+	/** When the card was asked, as an ISO 8601 time. Cards asked before Chopin kept it have none. */
+	askedAt?: string;
+	origin: "planner" | "conversation" | "human";
+	/** The person who asked, for a card a person asked. */
+	askedBy?: string;
+	/** The card's answer revision, which an answer names. */
+	revision: number;
+	/**
+	 * Someone has an unsaved answer on the card in its document. An answer from the inbox is
+	 * refused (`draft-in-progress`) until that one is saved or cleared.
+	 */
+	draft: boolean;
+	/** The person may answer it: they can push to the repository. */
+	canAnswer: boolean;
+	/** The person has seen this generation of the card. */
+	seen: boolean;
+};
+
+/**
+ * Open cards, newest asked first; cards with no `askedAt` come last. Ties go by card id, then
+ * document id, both descending.
+ */
+export type DecisionInboxPage = {
+	cards: DecisionInboxCard[];
+	/** Open cards in every page, counted in the same read as this one. */
+	total: number;
+	/** Pass as `cursor` for the next page; absent on the last. */
+	next?: string;
+	/** Repositories GitHub could not be asked about just now; their cards are left out. */
+	unavailable: string[];
+};
+
+/**
+ * One document's open cards. A document that is gone, archived, unreadable or outside the
+ * person's sidebar has none and no revision.
+ */
+export type DecisionInboxDocument = {
+	channelId: string;
+	channelRevision?: number;
+	cards: DecisionInboxCard[];
+};
+
+/** A card's projection in its document: `@chopin/dialect`'s `Questionnaire`. */
+export type DecisionCardValue = {
+	id: string;
+	questions: Array<{
+		id: string;
+		header: string;
+		prompt: string;
+		description?: string;
+		multiple: boolean;
+		response?: "text";
+		options: Array<{ id: string; label: string; description?: string; preview?: string }>;
+		criteria?: Array<{ id: string; label: string }>;
+		marks?: { [cell: string]: "yes" | "partly" | "no" };
+		answer?: string;
+		choices?: string[];
+		previous?: { choices: string[]; value?: string; by: string; at: string };
+	}>;
+	thread?: string;
+	status?: "open" | "decided" | "reopened" | "discarded" | "expired";
+	by?: string;
+	at?: string;
+};
+
+/** Everything the Decision card renders, read from the document without joining it. */
+export type DecisionInboxDetail = {
+	card: DecisionInboxCard;
+	value: DecisionCardValue;
+	definition: Question.Definition;
+	/** The shared draft, as `question:open` gives it. */
+	model: number[];
+	meta: Question.CardMeta;
+};
+
+export type DecisionInboxAnswerValue = { optionIds?: string[]; text?: string };
+
+/** An answer for every question of the card, at the revision the inbox showed. */
+export type DecisionInboxAnswer = {
+	revision: number;
+	answers: { [questionId: string]: DecisionInboxAnswerValue };
+};
+
+export type DecisionInboxAnswered = {
+	ok: true;
+	id: string;
+	resolver: string;
+	answers: { [questionId: string]: string };
+};
+
+/**
+ * Why an answer was not saved. `stale`: the card changed since `revision`, so read it again.
+ * `draft-in-progress`: someone has an unsaved answer on it in the document. `already-settled`:
+ * someone else answered or closed it first. `document-unavailable`: the document, or a child's
+ * parent, is archived, or being archived or deleted.
+ */
+export type DecisionInboxRefusal =
+	| { ok: false; code: "stale"; currentRevision: number }
+	| { ok: false; code: "draft-in-progress"; currentRevision: number }
+	| {
+		ok: false;
+		code: "already-settled";
+		status: "open" | "answered" | "reopened" | "discarded" | "cancelled" | "expired";
+		resolver?: string;
+	}
+	| { ok: false; code: "paused" }
+	| { ok: false; code: "implementation-active" }
+	| { ok: false; code: "unknown-decision" }
+	| { ok: false; code: "document-unavailable" }
+	| { ok: false; code: "invalid-answer"; message: string };
+
+/** Cards the person has seen, each at the generation shown. */
+export type DecisionInboxSeen = {
+	cards: Array<{ channelId: string; id: string; generation: number }>;
+};
