@@ -53,8 +53,21 @@ The `channels` and `research-workspaces` path names are internal API names kept 
 The Projects sidebar stays up to date over a dedicated WebSocket (`/ws/sidebar`) separate from open document rooms:
 
 - Up to 200 visible projects receive real-time updates when documents are created, renamed, archived, restored, deleted, or gain/settle Decisions. Projects beyond that limit refresh automatically over HTTP every minute and when you return to the tab.
-- The server verifies GitHub read access before subscribing a repository and rechecks access every minute, automatically unsubscribing any repository if access is revoked.
+- The server verifies GitHub read access before subscribing a repository and rechecks access every minute, automatically unsubscribing any repository if access is revoked and telling the socket which ones (`sidebar:unwatched`).
 - Catalogue change notices do not include titles over the socket; the browser refetches the repository list through normal access checks after a short quiet pause.
+- After every commit that changes a document's open decision cards (one asked, answered, discarded, closed or reopened, retitled, given an option, or its shared draft edited), watching sockets get `sidebar:cards` with the document and its storage revision, even when its unanswered count is unchanged. The frame carries no card; the Decisions inbox reads that document's cards again over HTTP. It is sent in the same per-repository order as the count frames.
+
+### Decisions inbox
+
+```text
+GET  /api/decisions[?cursor=…]                       Open cards across the sidebar's projects, 500 a page
+GET  /api/decisions?channel=:channelId               One document's open cards
+GET  /api/decisions/:channelId/:cardId               One open card's definition, shared draft and meta
+POST /api/decisions/:channelId/:cardId/answer        Save an answer at the card's revision
+POST /api/decisions/seen                             Mark up to 100 cards seen
+```
+
+The list rechecks each sidebar project against GitHub on every request, as `/api/navigation` does, and names the projects GitHub refused (`refused`) or could not answer (`unavailable`) so the browser can try again. Cards sort newest asked first, cards without an ask time last, then by card id and document id, both descending; `total` counts every card in the same read as the page. A document read keeps no existence secret: one that is gone, unreadable or outside the sidebar answers no cards and no revision. Answering needs push access and an unarchived document (and, for a child, an unarchived top-level parent), and is refused as a Save in the document is: `stale` at an old revision, `draft-in-progress` while someone holds an unsaved answer on the card in the document, `already-settled` once someone else saved or closed it. The answer reaches the document's Planner as a Save there does, and the inbox never joins the document or starts its Planner. Discarding a card or adding an option still happens in the document.
 
 ## Archive, restore, and delete
 

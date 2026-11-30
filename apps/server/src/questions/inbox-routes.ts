@@ -1,0 +1,465 @@
+/**
+ * The Decisions inbox's HTTP routes (`@chopin/protocol/decision-inbox`): every open decision card
+ * across the documents of the projects in a person's sidebar, read and answered without opening
+ * a document. Each repository is checked against GitHub on every request, as `/api/navigation`
+ * checks it; answering needs what saving in the document needs.
+ */
+
+import { DECISION_INBOX_PAGE, DECISION_INBOX_SEEN_LIMIT } from "@chopin/protocol/decision-inbox";
+import { childDocumentPath, documentPath } from "@chopin/protocol/document-url";
+import { limits } from "@chopin/question";
+
+import { ownOrigin } from "../auth/config";
+import { isChannelId } from "../channels/id";
+import { GitHubError } from "../github/client";
+import { StorageError } from "../storage/errors";
+
+import type {
+	DecisionInboxAnswer,
+	DecisionInboxAnswered,
+	DecisionInboxAnswerValue,
+	DecisionInboxCard,
+	DecisionInboxDetail,
+	DecisionInboxDocument,
+	DecisionInboxPage,
+	DecisionInboxRefusal,
+} from "@chopin/protocol/decision-inbox";
+import type { HostedAuth } from "../auth/routes";
+import type { AuthenticatedSession } from "../auth/session";
+import type { Repository } from "../github/client";
+import type { Router } from "../http/router";
+import type {
+	ChannelRecord,
+	DecisionInboxCursor,
+	DecisionInboxRow,
+	UserProject,
+} from "../storage/model";
+import type { InboxCardState } from "./inbox-card";
+
+const ID_LIMIT = 128;
+const ANSWER_BODY_LIMIT = 256 * 1024;
+const SEEN_BODY_LIMIT = 32 * 1024;
+
+export type InboxAnswerInput = {
+	channelId: string;
+	cardId: string;
+	revision: number;
+	answers: { [questionId: string]: DecisionInboxAnswerValue };
+	resolver: string;
+};
+
+export type InboxAnswerOutcome =
+	| Omit<DecisionInboxAnswered, "id"> & { decisionId: string }
+	| DecisionInboxRefusal;
+
+export type DecisionInboxOptions = {
+	/** The card's full state, from its live room or from storage; nothing once it is not open. */
+	readCard: (channelId: string, cardId: string) => Promise<InboxCardState | undefined>;
+	/**
+	 * Saves an answer through the document's own server-side path, fenced by `revision`, and hands
+	 * it to the document's Planner as a Save in the document does. It joins no room.
+	 */
+	answer: (input: InboxAnswerInput) => Promise<InboxAnswerOutcome>;
+};
+
+type Readable = { project: UserProject; repository: Repository };
+
+function json(value: unknown, status = 200, cookie?: string): Response {
+	let headers = new Headers({
+		"cache-control": "no-store",
+		"content-type": "application/json; charset=utf-8",
+		"x-content-type-options": "nosniff",
+	});
+	if (cookie) headers.append("set-cookie", cookie);
+	return Response.json(value, { status, headers });
+}
+
+function failure(err: unknown, auth: HostedAuth): Response {
+	if (err instanceof GitHubError) {
+		if (err.status === 401) {
+			return json({ error: "GitHub authorization expired" }, 401, auth.sessions.clearCookie());
+		}
+		return json({ error: err.message }, err.status);
+	}
+	if (err instanceof StorageError) {
+		let status = err.failure === "missing"
+			? 404
+			: err.failure === "conflict"
+			? 409
+			: err.failure === "unavailable"
+			? 503
+			: 500;
+		return json(
+			{ error: status === 503 ? "storage is unavailable" : "decision storage failed" },
+			status,
+		);
+	}
+	console.error("chopin: a decisions inbox request failed -", err);
+	return json({ error: "request failed" }, 500);
+}
+
+async function body(request: Request, limit: number): Promise<Record<string, unknown> | undefined> {
+	let length = Number(request.headers.get("content-length") || "0");
+	if (Number.isFinite(length) && length > limit) return undefined;
+	let source = await request.text();
+	if (new TextEncoder().encode(source).length > limit) return undefined;
+	try {
+		let value = JSON.parse(source) as unknown;
+		return value && typeof value === "object" && !Array.isArray(value)
+			? value as Record<string, unknown>
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** A repository the person can read now, or why not. */
+async function access(
+	auth: HostedAuth,
+	session: AuthenticatedSession,
+	repository: { repositoryId: string; repositoryOwner: string; repositoryName: string },
+): Promise<Repository | "denied" | "unavailable"> {
+	try {
+		let found = (await auth.sessions.use(
+			session,
+			token =>
+				auth.github.repositoryAccess(token, repository.repositoryOwner, repository.repositoryName),
+		)).value;
+		return found?.id === repository.repositoryId && found.permissions.pull ? found : "denied";
+	} catch (err) {
+		if (err instanceof GitHubError && err.status === 401) throw err;
+		if (err instanceof GitHubError && ![429, 502, 503].includes(err.status)) return "denied";
+		return "unavailable";
+	}
+}
+
+/** The person's sidebar projects they can read now, and those GitHub refused or did not answer. */
+async function readable(
+	auth: HostedAuth,
+	session: AuthenticatedSession,
+): Promise<{ readable: Readable[]; unavailable: string[]; refused: string[] }> {
+	let projects = (await auth.storage.navigation.snapshot(session.user.id)).projects;
+	let checked = await Promise.all(projects.map(async project => ({
+		project,
+		repository: await access(auth, session, project),
+	})));
+	return {
+		readable: checked.flatMap(({ project, repository }) =>
+			typeof repository === "string" ? [] : [{ project, repository }]
+		),
+		unavailable: checked.flatMap(({ project, repository }) =>
+			repository === "unavailable" ? [project.repositoryId] : []
+		),
+		refused: checked.flatMap(({ project, repository }) =>
+			repository === "denied" ? [project.repositoryId] : []
+		),
+	};
+}
+
+function isCardId(value: unknown): value is string {
+	return typeof value === "string" && value.length > 0 && value.length <= ID_LIMIT;
+}
+
+function canAnswer(repository: Repository): boolean {
+	return repository.permissions.push || repository.permissions.admin;
+}
+
+function wire(row: DecisionInboxRow, readable: Readable): DecisionInboxCard {
+	let { channel, card } = row;
+	let owner = channel.repositoryOwner;
+	let name = channel.repositoryName;
+	return {
+		id: card.id,
+		generation: card.generation,
+		channelId: channel.id,
+		channelRevision: channel.revision,
+		documentTitle: channel.title,
+		path: row.parent
+			? childDocumentPath(owner, name, row.parent.slug, channel.slug)
+			: documentPath(owner, name, channel.slug),
+		...(row.parent ? { parent: { channelId: row.parent.id, title: row.parent.title } } : {}),
+		repositoryId: channel.repositoryId,
+		repositoryOwner: owner,
+		repositoryName: name,
+		projectPosition: readable.project.position,
+		title: card.title,
+		prompt: card.prompt,
+		questions: card.questions,
+		unanswered: card.unanswered,
+		status: card.status,
+		...(card.askedAt !== undefined
+			? { askedAt: new Date(card.askedAt * 1_000).toISOString() }
+			: {}),
+		origin: card.origin,
+		...(card.askedBy ? { askedBy: card.askedBy } : {}),
+		revision: card.revision,
+		draft: card.draft,
+		canAnswer: canAnswer(readable.repository),
+		seen: row.seen,
+	};
+}
+
+function encodedCursor(cursor: DecisionInboxCursor): string {
+	return Buffer.from(JSON.stringify({
+		v: 1,
+		a: cursor.askedAt,
+		c: cursor.cardId,
+		d: cursor.channelId,
+	})).toString("base64url");
+}
+
+function decodedCursor(value: string | null): DecisionInboxCursor | undefined | false {
+	if (value === null) return undefined;
+	if (!/^[A-Za-z0-9_-]{1,1024}$/.test(value)) return false;
+	try {
+		let parsed = JSON.parse(Buffer.from(value, "base64url").toString("utf8")) as unknown;
+		if (!parsed || typeof parsed !== "object") return false;
+		let { v, a, c, d } = parsed as Record<string, unknown>;
+		if (
+			v !== 1 || typeof a !== "number" || !Number.isSafeInteger(a) || a < -1
+			|| typeof c !== "string" || !c || c.length > ID_LIMIT
+			|| typeof d !== "string" || !isChannelId(d)
+		) return false;
+		return { askedAt: a, cardId: c, channelId: d };
+	} catch {
+		return false;
+	}
+}
+
+function single(url: URL, name: string): string | null | false {
+	let values = url.searchParams.getAll(name);
+	if (values.length > 1) return false;
+	return values[0] ?? null;
+}
+
+/** Each question's answer: option ids, or written text, as `answerDecision` takes them. */
+function answers(value: unknown): DecisionInboxAnswer["answers"] | undefined {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+	let entries = Object.entries(value as Record<string, unknown>);
+	if (entries.length === 0 || entries.length > limits.MAX_QUESTIONS) return undefined;
+	let result: DecisionInboxAnswer["answers"] = {};
+	for (let [questionId, answer] of entries) {
+		if (!questionId || questionId.length > ID_LIMIT) return undefined;
+		if (!answer || typeof answer !== "object" || Array.isArray(answer)) return undefined;
+		let { optionIds, text, ...rest } = answer as Record<string, unknown>;
+		if (Object.keys(rest).length > 0) return undefined;
+		if (optionIds !== undefined) {
+			if (
+				!Array.isArray(optionIds) || optionIds.length > limits.MAX_OPTIONS
+				|| !optionIds.every(id => typeof id === "string" && id.length > 0 && id.length <= ID_LIMIT)
+			) return undefined;
+		}
+		if (text !== undefined && typeof text !== "string") return undefined;
+		result[questionId] = {
+			...(optionIds !== undefined ? { optionIds: optionIds as string[] } : {}),
+			...(text !== undefined ? { text: text as string } : {}),
+		};
+	}
+	return result;
+}
+
+/** A child is answerable only while its parent is a top-level, active document of its repository. */
+async function listed(auth: HostedAuth, channel: ChannelRecord): Promise<boolean> {
+	if (channel.archivedAt) return false;
+	if (!channel.parentChannelId) return true;
+	let parent = await auth.storage.channels.get(channel.parentChannelId);
+	return !!parent && !parent.archivedAt && !parent.parentChannelId
+		&& parent.repositoryId === channel.repositoryId;
+}
+
+export function registerDecisionInboxRoutes(
+	router: Router,
+	auth: HostedAuth,
+	options: DecisionInboxOptions,
+): void {
+	let storage = auth.storage;
+
+	router.on("GET", "/api/decisions", async (request, url) => {
+		try {
+			let session = await auth.sessions.authenticate(request);
+			if (!session) return json({ error: "authentication required" }, 401);
+			let channelId = single(url, "channel");
+			let cursor = decodedCursor(single(url, "cursor") || null);
+			if (channelId === false || cursor === false || channelId !== null && cursor !== undefined) {
+				return json({ error: "invalid decisions request" }, 400);
+			}
+			let found = await readable(auth, session);
+			let byRepository = new Map(found.readable.map(item => [item.repository.id, item]));
+			if (channelId !== null) {
+				let none: DecisionInboxDocument = { channelId, cards: [] };
+				if (!isChannelId(channelId)) return json(none);
+				let channel = await storage.channels.get(channelId);
+				// Cards GitHub could not vouch for just now are kept, not answered as gone.
+				if (channel && found.unavailable.includes(channel.repositoryId)) {
+					return json({ error: "GitHub is unavailable; try again shortly" }, 503);
+				}
+				if (!channel || !byRepository.has(channel.repositoryId)) return json(none);
+				let read = await storage.decisionInbox.document(session.user.id, channelId, [
+					channel.repositoryId,
+				]);
+				if (!read) return json({ ...none, channelRevision: channel.revision });
+				let document: DecisionInboxDocument = {
+					channelId,
+					channelRevision: read.revision,
+					cards: read.cards.map(row => wire(row, byRepository.get(row.channel.repositoryId)!)),
+				};
+				return json(document);
+			}
+			let page = await storage.decisionInbox.page({
+				userId: session.user.id,
+				repositoryIds: [...byRepository.keys()],
+				limit: DECISION_INBOX_PAGE,
+				...(cursor ? { after: cursor } : {}),
+			});
+			let last = page.cards.at(-1);
+			let more = !!last && page.cards.length === DECISION_INBOX_PAGE;
+			let response: DecisionInboxPage = {
+				cards: page.cards.map(row => wire(row, byRepository.get(row.channel.repositoryId)!)),
+				total: page.total,
+				...(more && last
+					? {
+						next: encodedCursor({
+							askedAt: last.card.askedAt ?? -1,
+							cardId: last.card.id,
+							channelId: last.channel.id,
+						}),
+					}
+					: {}),
+				unavailable: found.unavailable,
+				refused: found.refused,
+			};
+			return json(response);
+		} catch (err) {
+			return failure(err, auth);
+		}
+	});
+
+	router.on("GET", "/api/decisions/:channelId/:cardId", async (request, _url, params) => {
+		try {
+			let session = await auth.sessions.authenticate(request);
+			if (!session) return json({ error: "authentication required" }, 401);
+			let channelId = params.channelId!;
+			let cardId = params.cardId!;
+			let gone = json({ error: "decision not found" }, 404);
+			if (!isChannelId(channelId) || !isCardId(cardId)) return gone;
+			let channel = await storage.channels.get(channelId);
+			if (!channel) return gone;
+			let projects = (await storage.navigation.snapshot(session.user.id)).projects;
+			let project = projects.find(item => item.repositoryId === channel.repositoryId);
+			if (!project) return gone;
+			let repository = await access(auth, session, project);
+			if (repository === "unavailable") {
+				return json({ error: "GitHub is unavailable; try again shortly" }, 503);
+			}
+			if (repository === "denied") return gone;
+			let read = await storage.decisionInbox.document(session.user.id, channelId, [repository.id]);
+			let row = read?.cards.find(item => item.card.id === cardId);
+			if (!row) return gone;
+			let state = await options.readCard(channelId, cardId);
+			if (!state) return gone;
+			let card = wire(row, { project, repository });
+			let detail: DecisionInboxDetail = {
+				card: { ...card, revision: state.revision, draft: state.draft },
+				value: state.value,
+				definition: state.definition,
+				model: state.model,
+				meta: state.meta,
+			};
+			return json(detail);
+		} catch (err) {
+			return failure(err, auth);
+		}
+	});
+
+	router.on("POST", "/api/decisions/:channelId/:cardId/answer", async (request, _url, params) => {
+		if (!ownOrigin(auth.config, request.headers.get("origin"))) {
+			return json({ error: "origin is not allowed" }, 403);
+		}
+		try {
+			let session = await auth.sessions.authenticate(request);
+			if (!session) return json({ error: "authentication required" }, 401);
+			let channelId = params.channelId!;
+			let cardId = params.cardId!;
+			let gone = json({ error: "decision not found" }, 404);
+			if (!isChannelId(channelId) || !isCardId(cardId)) return gone;
+			let input = await body(request, ANSWER_BODY_LIMIT);
+			let revision = input?.revision;
+			let given = answers(input?.answers);
+			if (
+				typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0 || !given
+			) {
+				let invalid: DecisionInboxRefusal = {
+					ok: false,
+					code: "invalid-answer",
+					message: "An answer needs the card's revision and an answer for each question.",
+				};
+				return json(invalid, 400);
+			}
+			let channel = await storage.channels.get(channelId);
+			if (!channel) return gone;
+			let repository = await access(auth, session, channel);
+			if (repository === "unavailable") {
+				return json({ error: "GitHub is unavailable; try again shortly" }, 503);
+			}
+			if (repository === "denied") return gone;
+			if (!canAnswer(repository)) {
+				return json({ error: "repository write access is required" }, 403);
+			}
+			if (!await listed(auth, channel)) {
+				let unavailable: DecisionInboxRefusal = { ok: false, code: "document-unavailable" };
+				return json(unavailable, 409);
+			}
+			let outcome = await options.answer({
+				channelId,
+				cardId,
+				revision,
+				answers: given,
+				resolver: session.user.login,
+			});
+			if (!outcome.ok) return json(outcome, outcome.code === "invalid-answer" ? 400 : 409);
+			let answered: DecisionInboxAnswered = {
+				ok: true,
+				id: outcome.decisionId,
+				resolver: outcome.resolver,
+				answers: outcome.answers,
+				channelRevision: outcome.channelRevision,
+			};
+			return json(answered);
+		} catch (err) {
+			return failure(err, auth);
+		}
+	});
+
+	router.on("POST", "/api/decisions/seen", async request => {
+		if (!ownOrigin(auth.config, request.headers.get("origin"))) {
+			return json({ error: "origin is not allowed" }, 403);
+		}
+		try {
+			let session = await auth.sessions.authenticate(request);
+			if (!session) return json({ error: "authentication required" }, 401);
+			let input = await body(request, SEEN_BODY_LIMIT);
+			let cards = input?.cards;
+			if (
+				!Array.isArray(cards) || cards.length > DECISION_INBOX_SEEN_LIMIT
+				|| !cards.every(card => {
+					if (!card || typeof card !== "object" || Array.isArray(card)) return false;
+					let { channelId, id, generation } = card as Record<string, unknown>;
+					return typeof channelId === "string" && isChannelId(channelId)
+						&& isCardId(id)
+						&& typeof generation === "number" && Number.isSafeInteger(generation)
+						&& generation >= 1;
+				})
+			) return json({ error: "invalid seen marks" }, 400);
+			await storage.decisionInbox.markSeen({
+				userId: session.user.id,
+				cards: (cards as Array<{ channelId: string; id: string; generation: number }>).map(
+					card => ({ channelId: card.channelId, cardId: card.id, generation: card.generation }),
+				),
+				now: auth.clock(),
+			});
+			return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
+		} catch (err) {
+			return failure(err, auth);
+		}
+	});
+}

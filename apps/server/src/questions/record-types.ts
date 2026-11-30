@@ -31,6 +31,10 @@ export type Record = {
 	anchors?: Wired.WidgetAnchors;
 	origin: "planner" | "conversation" | "human";
 	threadId?: string;
+	/** When the card was asked, in Unix seconds. Cards asked before it was kept have none. */
+	askedAt?: number;
+	/** The person who asked, for a card a person asked; `owner` changes once it is answered. */
+	askedBy?: string;
 	owner?: string;
 	decidedAt?: number;
 	choices?: string[];

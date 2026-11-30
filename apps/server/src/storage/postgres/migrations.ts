@@ -2,6 +2,7 @@ import { join } from "node:path";
 
 import { backfillDocumentSlugs } from "./migrations/002_document_slugs";
 import { backfillUnansweredDecisions } from "./migrations/017_unanswered_decisions";
+import { backfillOpenCards } from "./migrations/058_decision_inbox";
 
 import type { SQL, TransactionSQL } from "bun";
 
@@ -193,6 +194,12 @@ const MIGRATIONS = [{
 }, {
 	id: "057_machine_resources",
 	path: join(import.meta.dir, "migrations/057_machine_resources.sql"),
+}, {
+	id: "058_decision_inbox",
+	path: join(import.meta.dir, "migrations/058_decision_inbox.sql"),
+	applyPath: join(import.meta.dir, "migrations/058_decision_inbox.ts"),
+	checksumTag: "apply:backfillOpenCards:v1",
+	apply: backfillOpenCards,
 }] satisfies Migration[];
 
 /** Navigation shipped as 002 before document slugs claimed that number on main. */

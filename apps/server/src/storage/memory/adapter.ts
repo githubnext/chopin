@@ -8,6 +8,7 @@ import { MemoryExperimentStore } from "./experiments";
 import { MemoryChatAttachmentStore } from "./chat-attachments";
 import { MemoryImageStore } from "./images";
 import { MemoryDecisionAnswerStore } from "./decision-answers";
+import { MemoryDecisionInboxStore } from "./decision-inbox";
 import { MemoryDocumentVersionStore } from "./versions";
 import { MemoryMachineStore } from "./machines";
 import { MemoryDeferredTurnStore } from "./deferred-turns";
@@ -74,6 +75,7 @@ import type {
 	CollaborationStore,
 	CopilotAnswerStore,
 	DecisionAnswerStore,
+	DecisionInboxStore,
 	DeferredTurnStore,
 	DocumentVersionStore,
 	ImageStore,
@@ -207,6 +209,12 @@ export class MemoryStorage implements StorageAdapter {
 	readonly chatAttachments: ChatAttachmentStore = this.#chatAttachments;
 	readonly #decisionAnswers = new MemoryDecisionAnswerStore(id => this.#channels.has(id));
 	readonly decisionAnswers: DecisionAnswerStore = this.#decisionAnswers;
+	readonly #decisionInbox = new MemoryDecisionInboxStore({
+		channels: () => this.#channels.values(),
+		channel: id => this.#channels.get(id),
+		sidecar: id => this.#sidecars.get(id),
+	});
+	readonly decisionInbox: DecisionInboxStore = this.#decisionInbox;
 	readonly #versions = new MemoryDocumentVersionStore({
 		channelExists: id => this.#channels.has(id),
 		user: id => this.#users.get(id),
@@ -802,6 +810,7 @@ export class MemoryStorage implements StorageAdapter {
 			this.#images.deleteChannel(id);
 			this.#chatAttachments.deleteChannel(id);
 			this.#decisionAnswers.deleteChannel(id);
+			this.#decisionInbox.deleteChannel(id);
 			this.#versions.deleteChannel(id);
 			this.#plannerHolds.deleteChannel(id);
 			this.#plannerModelChoices.deleteChannel(id);

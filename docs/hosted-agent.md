@@ -222,7 +222,8 @@ The same Save also hands the answer to a Planner turn, so the Planner acts on wh
 rather than only rewriting the passage; answers saved close together share one turn. That turn
 is the request of the person who saved, as a turn their message starts is, so it may
 [create documents](#creating-documents) and work with the ones this document created for them;
-it still runs only under the existing Planner owner.
+it still runs only under the existing Planner owner. A save from the Decisions inbox is that
+person's save too, and does the same, without joining the document or starting its Planner.
 See [Decisions](decisions.md) for the shared answer lifecycle.
 
 This does not start background research without an explicit request. Blocking `ask` remains

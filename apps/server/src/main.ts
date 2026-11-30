@@ -141,6 +141,8 @@ import { createDocument as createHostedDocument, MCP_SESSION_IDLE_MS } from "./m
 import { CANNOT_STEER } from "./chat/steering";
 import { registerMcpRoutes } from "./mcp/routes";
 import { registerNavigationRoutes } from "./navigation/routes";
+import { answerFromInbox } from "./questions/inbox-answer";
+import { registerDecisionInboxRoutes } from "./questions/inbox-routes";
 import { AI_PROXY_PATH } from "@chopin/protocol/ai-credentials";
 import { AiCredentials, launchSteps } from "./ai/credentials";
 import { aiAccountRefusal } from "./ai/account-check";
@@ -2122,7 +2124,10 @@ async function recheckSidebar(ws: SidebarSocket): Promise<void> {
 	let authorize = await sidebarRepositoryReader(ws);
 	if (ws.data.closed) return;
 	if (!authorize) return expireSidebar(ws);
-	await recheckDecisionWatch(ws.data.decisionWatch, authorize, decisionTopics(ws));
+	let dropped = await recheckDecisionWatch(ws.data.decisionWatch, authorize, decisionTopics(ws));
+	if (dropped.length > 0 && !ws.data.closed) {
+		tell(ws, { kind: "sidebar:unwatched", ts: 0, repositoryIds: dropped });
+	}
 }
 
 function scheduleSidebarRecheck(ws: SidebarSocket): void {
@@ -2835,6 +2840,15 @@ async function readDocumentDecisions(
 		projected.conversationPlan,
 		filter,
 	);
+}
+
+/** An open card for the Decisions inbox, from its live room or from storage; it joins nothing. */
+async function readInboxCard(channelId: string, cardId: string) {
+	let live = Rooms.get(channelId)?.plan;
+	if (live) return Service.exclusive(live, async () => Questions.readInboxCard(live, cardId));
+	let stored = await storage.collaboration.load(channelId, hostedAuth.clock());
+	if (!stored) return undefined;
+	return Service.readStoredDecisions(stored, state => Questions.readInboxCard(state, cardId));
 }
 
 /** The Planner's `orchestrate`: `create_document`'s rules, and the state of what a document created. */
@@ -4046,6 +4060,17 @@ registerResearchWorkspaceRoutes(router, hostedAuth, {
 	},
 });
 registerNavigationRoutes(router, hostedAuth, { storage });
+registerDecisionInboxRoutes(router, hostedAuth, {
+	readCard: readInboxCard,
+	answer: input =>
+		answerFromInbox({
+			channels: storage.channels,
+			unavailable: id => deletingChannels.has(id) || archivingChannels.has(id),
+			withPlan: withImplementationPlan,
+			wake: opened => conversationRuntime.wake(opened),
+			handOff: answerDecision,
+		}, input),
+});
 /**
  * The log line of one catalog launch: its document and machine, what came of it and how long it
  * took, by step. Ids and durations only, never anything of a credential.

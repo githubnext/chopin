@@ -13,6 +13,8 @@ import { turnModel } from "../../chat/model-choice";
 import { migrate, verifyMigrations } from "./migrations";
 import { backfillDocumentSlugs } from "./migrations/002_document_slugs";
 import { backfillUnansweredDecisions } from "./migrations/017_unanswered_decisions";
+import { backfillOpenCards } from "./migrations/058_decision_inbox";
+import { sidecarOpenCards } from "../../questions/open-cards";
 import { sidecarUnansweredDecisions } from "../../questions/unanswered";
 import { UNANSWERED_SIDECARS } from "../../questions/unanswered.test-fixtures";
 
@@ -181,6 +183,30 @@ if (url) {
 					UNANSWERED_SIDECARS.map(({ expected }, index) => [channels[index], expected]),
 				),
 			);
+
+			let summaries = async () =>
+				Object.fromEntries(
+					(await sql<{ channelId: string; cards: unknown }[]>`
+						SELECT channel_id AS "channelId", open_cards AS cards
+						FROM channel_state
+						WHERE channel_id IN ${sql(channels)}
+					`).map(row => [row.channelId, row.cards]),
+				);
+			let stored = await summaries();
+			expect(stored).toEqual(
+				Object.fromEntries(
+					UNANSWERED_SIDECARS.map(({ sidecar }, index) => [
+						channels[index],
+						sidecarOpenCards(sidecar),
+					]),
+				),
+			);
+			await sql`
+				UPDATE channel_state SET open_cards = '[]'::jsonb
+				WHERE channel_id IN ${sql(channels)}
+			`;
+			await sql.begin(transaction => backfillOpenCards(transaction));
+			expect(await summaries()).toEqual(stored);
 		} finally {
 			await sql.close();
 			await storage.close();
@@ -1119,6 +1145,7 @@ if (url) {
 				"055_copilot_answers",
 				"056_ai_placeholder_account",
 				"057_machine_resources",
+				"058_decision_inbox",
 			]);
 			expect([
 				...await sql<{ table: string | null }[]>`SELECT to_regclass('channel_slugs') AS table`,

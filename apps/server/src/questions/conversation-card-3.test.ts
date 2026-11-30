@@ -18,6 +18,11 @@ let fixture = createConversationCardFixture(() => plans, value => {
 plans = fixture.plans;
 let { OPTION, input } = fixture;
 
+/** The room's frames; a sidebar hears of the card's changes on its own topic. */
+function roomKinds(frames: Array<Record<string, unknown>>): unknown[] {
+	return frames.map(frame => frame.kind).filter(kind => !String(kind).startsWith("sidebar:"));
+}
+
 // Whole archive 446a9779a937fa5be7cd3eb52fd7f3023d691ed2 callbacks.
 test("server retitle persists the record, draft, and one card prompt under the held lock", async () => {
 	let context = await openPlan();
@@ -47,7 +52,7 @@ test("server retitle persists the record, draft, and one card prompt under the h
 	);
 	expect(Store.get(context.plan.questions, id)?.suggested?.revision).toBe(2);
 	expect(room.project(context.plan.document)).toContain('prompt="Which auth system first?"');
-	expect(context.broadcasts.slice(before).map(frame => frame.kind)).toEqual([
+	expect(roomKinds(context.broadcasts.slice(before))).toEqual([
 		"plan:update",
 		"question:changed",
 		"question:meta",
@@ -152,8 +157,8 @@ test("a failed suggestion commit neither pre-selects nor announces until retry",
 			messageIds: ["m1"],
 		}),
 	).toBe(true);
-	expect(context.broadcasts.slice(before).map(frame => frame.kind)).toEqual(["question:meta"]);
-	expect(context.broadcasts.at(-1)).toMatchObject({
+	expect(roomKinds(context.broadcasts.slice(before))).toEqual(["question:meta"]);
+	expect(context.broadcasts.findLast(frame => frame.kind === "question:meta")).toMatchObject({
 		kind: "question:meta",
 		meta: { suggested: { optionId: OPTION, messageIds: ["m1"], revision: 1 } },
 	});
@@ -204,7 +209,7 @@ test("withdrawal clears an advisory only after commit and leaves the human draft
 	expect(Question.read(live.model, live.definition)[live.definition.questions[0]!.id]!.choice)
 		.toBeNull();
 	expect(context.plan.records.get(id)?.history).toEqual([]);
-	expect(context.broadcasts.slice(before).map(frame => frame.kind)).toEqual(["question:meta"]);
+	expect(roomKinds(context.broadcasts.slice(before))).toEqual(["question:meta"]);
 	await Service.close(context.plan);
 	plans = [];
 	let restored = await Service.open(context.channel.id, context.backend, context.server);

@@ -54,6 +54,7 @@ import { savedImages, savedRefusals } from "../chat/images";
 import { entriesForStorage, mergePointers } from "../chat/stored-pointers";
 import * as Comments from "../comments/service";
 import * as Questions from "../questions/service";
+import { sidecarOpenCards } from "../questions/open-cards";
 import { sidecarUnansweredDecisions } from "../questions/unanswered";
 import { claim, restore as restoreGraph, restoreRun } from "../tasks/graphs";
 import { claimEligibility, restoreLifecycle, transition } from "../tasks/lifecycle";
@@ -218,6 +219,8 @@ type Persistence = Backend & {
 	channelId: string;
 	repositoryId: string;
 	committedUnanswered: number;
+	/** The open-card summary storage holds for the document (`sidecarOpenCards`), as JSON. */
+	committedOpenCards: string;
 	committedTitle: string;
 	pendingChannel?: ChannelRecord;
 	revision: number;
@@ -1146,6 +1149,7 @@ function announceCounts(
 
 function announceUnanswered(plan: Plan): void {
 	let durable = plan.persistence;
+	announceOpenCards(plan);
 	let unanswered = sidecarUnansweredDecisions(durable.committedSidecar);
 	if (unanswered === durable.committedUnanswered) return;
 	durable.committedUnanswered = unanswered;
@@ -1154,6 +1158,30 @@ function announceUnanswered(plan: Plan): void {
 		repositoryId: durable.repositoryId,
 		unanswered,
 		revision: durable.revision,
+	});
+}
+
+/**
+ * Tell every sidebar watching the repository that the document's open cards changed, whenever
+ * the summary storage now holds differs from the last one announced: a card answered while
+ * another opens leaves the unanswered count as it was, but not the cards.
+ */
+function announceOpenCards(plan: Plan): void {
+	let durable = plan.persistence;
+	let cards = JSON.stringify(sidecarOpenCards(durable.committedSidecar));
+	if (cards === durable.committedOpenCards) return;
+	durable.committedOpenCards = cards;
+	let frame: Sidebar.Cards = {
+		kind: "sidebar:cards",
+		ts: 0,
+		repositoryId: durable.repositoryId,
+		channelId: durable.channelId,
+		revision: durable.revision,
+	};
+	void inRepositoryOrder(durable.repositoryId, async () => {
+		broadcastRepository(plan.server, durable.repositoryId, frame);
+	}).catch(err => {
+		console.warn(`[plan] could not announce open decisions for ${durable.channelId}:`, err);
 	});
 }
 
@@ -1537,6 +1565,44 @@ export async function readStored(
 	}
 }
 
+/**
+ * Read a closed channel's decisions as a live room would hold them (records, drafts, document and
+ * conversation state), without attaching it to the live room registry.
+ */
+export async function readStoredDecisions<T>(
+	loaded: StoredChannel,
+	read: (
+		state: Pick<
+			Plan,
+			| "records"
+			| "questions"
+			| "document"
+			| "conversationPlan"
+			| "conversationPlanJobs"
+			| "conversationPlanPendingEffects"
+		>,
+	) => T,
+): Promise<T> {
+	let restored = await restoreHosted(loaded.channel.id, loaded);
+	let questions = Questions.restore(restored.sidecar.openQuestions);
+	try {
+		let sidecar = restored.sidecar;
+		return read({
+			records: new Map(
+				sidecar.questions.map(record => [record.id, Questions.normalizeRecord(record)]),
+			),
+			questions,
+			document: restored.document,
+			conversationPlan: sidecar.conversationPlan ?? restoreConversationPlan(undefined),
+			conversationPlanJobs: sidecar.conversationPlanJobs ?? [],
+			conversationPlanPendingEffects: sidecar.conversationPlanPendingEffects ?? [],
+		});
+	} finally {
+		Questions.shutdown(questions);
+		restored.document.doc.destroy();
+	}
+}
+
 /** Restore one durable channel into its authoritative in-memory document. */
 export async function open(
 	id: string,
@@ -1600,6 +1666,7 @@ export async function open(
 		channelId: id,
 		repositoryId: loaded.channel.repositoryId,
 		committedUnanswered: sidecarUnansweredDecisions(committed.sidecar),
+		committedOpenCards: JSON.stringify(sidecarOpenCards(persistedSidecar)),
 		committedTitle: loaded.channel.title,
 		revision: loaded.channel.revision,
 		sequence: loaded.latestSequence,

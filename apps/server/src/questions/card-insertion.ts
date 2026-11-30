@@ -125,6 +125,7 @@ export async function insertConversationCard(
 				status: "open",
 				origin: "conversation",
 				threadId: input.threadId,
+				askedAt: Math.floor(Date.now() / 1_000),
 				history: [],
 				optionOrigins: Object.fromEntries(options.map(option => {
 					let source = input.options.find(item => item.id === option.id)?.source;

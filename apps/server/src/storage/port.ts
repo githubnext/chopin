@@ -44,6 +44,9 @@ import type {
 	CreateResearchWorkspaceResult,
 	CreateWebSession,
 	DecisionAnswer,
+	DecisionInboxQuery,
+	DecisionInboxRow,
+	DecisionSeen,
 	DocumentVersion,
 	EnqueueBackgroundJob,
 	FailBackgroundJob,
@@ -264,6 +267,31 @@ export interface DecisionAnswerStore {
 	release(channelId: string, turnId: string): Promise<void>;
 	/** Marks the turn's answers delivered. */
 	delivered(channelId: string, turnId: string, at: Date): Promise<void>;
+}
+
+/**
+ * The Decisions inbox: open cards across documents, read from the summary each commit keeps beside
+ * the unanswered count (`sidecarOpenCards`). A document is listed while it is unarchived and, for a
+ * child, while its parent is a top-level unarchived document of the same repository.
+ */
+export interface DecisionInboxStore {
+	/**
+	 * Open cards of the listed documents in these repositories, newest asked first (cards with no
+	 * `askedAt` last), then by card id and document id, both descending; at most `limit` after
+	 * `after`, and how many there are in all, read together.
+	 */
+	page(query: DecisionInboxQuery): Promise<{ cards: DecisionInboxRow[]; total: number }>;
+	/**
+	 * One document's open cards, in record order, with its storage revision; nothing when the
+	 * document is gone, not listed, or not in these repositories.
+	 */
+	document(
+		userId: string,
+		channelId: string,
+		repositoryIds: string[],
+	): Promise<{ revision: number; cards: DecisionInboxRow[] } | undefined>;
+	/** Marks cards seen at a generation; a lower one changes nothing, a gone document is skipped. */
+	markSeen(input: DecisionSeen): Promise<void>;
 }
 
 /** A document's editing sessions, newest first. History is derived; nothing replays it. */
@@ -787,6 +815,7 @@ export interface StorageAdapter {
 	readonly images: ImageStore;
 	readonly chatAttachments: ChatAttachmentStore;
 	readonly decisionAnswers: DecisionAnswerStore;
+	readonly decisionInbox: DecisionInboxStore;
 	readonly versions: DocumentVersionStore;
 	readonly machines: MachineStore;
 	readonly plannerHolds: PlannerLinkHoldStore;

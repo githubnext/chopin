@@ -1,6 +1,8 @@
 import type { ResourceLimits, ResourcesReport } from "@chopin/protocol/connector";
 import { StorageError } from "./errors";
 
+import type { OpenCard } from "../questions/open-cards";
+
 /** Values storage adapters may persist without knowing their domain schema. */
 export type JsonValue =
 	| null
@@ -76,6 +78,42 @@ export type DecisionAnswer = {
 	savedAt: Date;
 	/** The turn claimed to carry it, whose notice id it is; absent while it waits for one. */
 	turnId?: string;
+};
+
+/** Where a Decisions inbox page ends: the last card's sort key. `askedAt` is -1 for none. */
+export type DecisionInboxCursor = { askedAt: number; cardId: string; channelId: string };
+
+/** One open card of a listed document, with what the inbox shows of the document. */
+export type DecisionInboxRow = {
+	channel: Pick<
+		ChannelRecord,
+		| "id"
+		| "repositoryId"
+		| "repositoryOwner"
+		| "repositoryName"
+		| "parentChannelId"
+		| "title"
+		| "slug"
+		| "revision"
+	>;
+	/** A child's top-level parent. */
+	parent?: { id: string; title: string; slug: string };
+	card: OpenCard;
+	/** The person marked this generation of the card seen, or a later one. */
+	seen: boolean;
+};
+
+export type DecisionInboxQuery = {
+	userId: string;
+	repositoryIds: string[];
+	limit: number;
+	after?: DecisionInboxCursor;
+};
+
+export type DecisionSeen = {
+	userId: string;
+	cards: Array<{ channelId: string; cardId: string; generation: number }>;
+	now: Date;
 };
 
 export type SaveDecisionAnswer = {
