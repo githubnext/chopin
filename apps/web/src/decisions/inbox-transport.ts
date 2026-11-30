@@ -130,7 +130,7 @@ export class InboxTransport implements Transport {
 	}
 
 	#emit(kind: string, event: Record<string, unknown>): void {
-		for (let handler of [...this.#handlers.get(kind) ?? []]) handler(event as never);
+		for (let handler of Array.from(this.#handlers.get(kind) ?? [])) handler(event as never);
 	}
 
 	async #answer(kind: string, payload: Record<string, unknown>): Promise<unknown> {

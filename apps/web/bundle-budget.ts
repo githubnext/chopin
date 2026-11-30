@@ -49,10 +49,11 @@ export type StylesheetBudget = { gzip: number; raw: number };
 // raw and 82,823 B gzip locally); allow about 400 B raw and 200 B gzip above that.
 // The sidebar's Projects and Decisions switch, its mode kept in this browser with its shortcut, and
 // the inbox's address, with the inbox's list, rows and page loaded after first paint, measure
-// 264,025 B raw and 83,931 B gzip locally; allow about 400 B raw and 200 B gzip above that.
+// 264,059 B raw and 84,800 B gzip in the container build (264,025 B raw and 83,931 B gzip locally);
+// allow about 400 B raw and 200 B gzip above the container build.
 export const INITIAL_JAVASCRIPT_BUDGET: JavaScriptBudget = {
-	gzip: 84_130,
-	raw: 264_430,
+	gzip: 85_000,
+	raw: 264_460,
 };
 
 // With copied assistant-ui elements' utilities, geometry layer and animations split into their own

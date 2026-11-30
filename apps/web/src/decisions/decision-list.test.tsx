@@ -149,8 +149,9 @@ describe("the list", () => {
 			/decision-row-title">Title today<\/span><span class="decision-row-age">4m<\/span><span class="decision-row-place"><span class="decision-row-project">pet-store<\/span><span class="decision-row-document">Verify create order/,
 		);
 		expect(html).toContain('href="/decisions/doc-a/today"');
-		// Separated by layout, never a glyph.
-		expect(text(html)).not.toMatch(/[·•/|]/);
+		// Separated by layout, never a glyph; built from code points, as scripts/no-middot.test.ts is.
+		let separators = [0xb7, 0x2022, 0x2f, 0x7c].map(point => String.fromCodePoint(point));
+		expect(separators.some(glyph => text(html).includes(glyph))).toBe(false);
 	});
 
 	test("marks unseen cards, the current card, and counts several questions quietly", () => {
