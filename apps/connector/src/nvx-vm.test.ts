@@ -209,6 +209,25 @@ beforeAll(async () => {
 	writeFileSync(join(inputs, "tool"), "#!/bin/sh\necho installed from the host folder\n", {
 		mode: 0o700,
 	});
+	// A program that builds Rust in its guest, as a project's own build would, with Rust's
+	// standalone installers in its image.
+	let rust = join(scratch, "rust-inputs");
+	mkdirSync(rust, { mode: 0o700 });
+	writeFileSync(
+		join(rust, "hello-rust"),
+		[
+			"#!/bin/sh",
+			"set -e",
+			'cd "$(mktemp -d)"',
+			`printf '%s\\n' 'fn main() { println!("hello from rust"); }' > hello.rs`,
+			"rustc -o hello hello.rs",
+			"./hello",
+			"",
+		].join("\n"),
+		{ mode: 0o700 },
+	);
+	let rustInstall = (component: string, sha256: string) =>
+		`curl -fsSL -o /tmp/${component}.tar.gz https://static.rust-lang.org/dist/2026-11-27/${component}-1.100.1-x86_64-unknown-linux-gnu.tar.gz && echo "${sha256}  /tmp/${component}.tar.gz" | sha256sum -c - && mkdir /tmp/${component} && tar -xzf /tmp/${component}.tar.gz -C /tmp/${component} --strip-components=1 && bash /tmp/${component}/install.sh --prefix="$npm_config_prefix/rust" --disable-ldconfig`;
 	sandbox = await createSandbox({
 		directory: base,
 		server: `http://127.0.0.1:${chopin.port}`,
@@ -223,6 +242,26 @@ beforeAll(async () => {
 					install: [`cp ${INSTALL_FROM}/tool "$npm_config_prefix/bin/from-tool"`],
 					programs: ["from-tool"],
 					from: inputs,
+				},
+			],
+			[
+				"hello-rust",
+				{
+					name: "hello-rust",
+					install: [
+						rustInstall(
+							"rustc",
+							"11c38d8d8e935a7ad871227d51053eb7f8d0a9e3c998b6f500d7ad35eb4120d9",
+						),
+						rustInstall(
+							"rust-std",
+							"ceaa1fd4662ec04a1d3008f3d4bfe9f781773ae6e25eedb3419b348a72a9db40",
+						),
+						'ln -s ../rust/bin/rustc "$npm_config_prefix/bin/rustc"',
+						`cp ${INSTALL_FROM}/hello-rust "$npm_config_prefix/bin/hello-rust"`,
+					],
+					programs: ["hello-rust", "rustc"],
+					from: rust,
 				},
 			],
 		]),
@@ -470,6 +509,46 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 			} finally {
 				pool.update({});
 			}
+		},
+		120_000,
+	);
+
+	test(
+		"compiles and links C, and Rust, with the image's C toolchain",
+		async () => {
+			let tokens = join(base, "runs", "vm-toolchain.tokens");
+			mkdirSync(tokens, { recursive: true });
+			let c = await run({
+				command: [
+					"bash",
+					"-c",
+					[
+						'cd "$(mktemp -d)"',
+						`printf '%s\\n' '#include <stdio.h>' 'int main(void) { puts("hello from c"); return 0; }' > hello.c`,
+						"cc -o hello hello.c",
+						"./hello",
+						"make --version | head -1",
+						"pkg-config --version",
+					].join(" && "),
+				],
+				cwd: tokens,
+				env: {},
+				stdin: "ignore",
+				own: [tokens],
+			});
+			expect({ code: c.code, err: c.err.replace(/^>>.*\n/gm, "") }).toEqual({ code: 0, err: "" });
+			let [hello, make, pkgConfig] = c.out.trim().split("\n");
+			expect([hello, make?.split(" ").slice(0, 2).join(" ")]).toEqual(["hello from c", "GNU Make"]);
+			expect(pkgConfig).toMatch(/^\d+\.\d+/);
+			// rustc links with cc, which the image's toolchain is.
+			let rust = await run({
+				command: ["hello-rust"],
+				cwd: tokens,
+				env: {},
+				stdin: "ignore",
+				own: [tokens],
+			});
+			expect({ code: rust.code, out: rust.out }).toEqual({ code: 0, out: "hello from rust\n" });
 		},
 		120_000,
 	);

@@ -94,6 +94,7 @@ Each image recipe combines:
 - The NVX release's base Ubuntu 26.04 layer.
 - Node.js 24, pinned by exact version and SHA-256 (`NODE_RELEASE`).
 - Pinned Ubuntu packages (`GUEST_PACKAGES` in `guest-packages.ts`): `git`, `curl`, `libcurl4t64`, `libldap-common`, and their HTTPS/TLS shared libraries, each verified by SHA-256.
+- A C toolchain, as CI runner and development container base images carry, for builds that compile or link native code (Rust crates, `node-gyp`, Python wheels): `gcc`, `binutils`, `libc6-dev`, `make` and `pkg-config` with their dependencies (`TOOLCHAIN_PACKAGES`), pinned the same way and unpacked into the image's own root where `apt` would install them, with `cc`, `c89` and `c99` linked to GCC. It adds about 220 MB to each image unpacked; glibc comes at `libc6-dev`'s version, which replaces the base layer's.
 - Mozilla root certificates extracted from Node into `/opt/chopin/agent/ca-certificates.crt` (exported as `SSL_CERT_FILE`, `GIT_SSL_CAINFO`, and `CURL_CA_BUNDLE` both during image builds and at runtime).
 - Agent install commands:
   - **Built-in Copilot CLI:** `npm install -g @github/copilot@1.0.114`.

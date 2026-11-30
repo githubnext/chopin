@@ -19,6 +19,7 @@ import {
 	BUILD_PACKAGES,
 	GUEST_PACKAGES,
 	type GuestPackage,
+	TOOLCHAIN_PACKAGES,
 	UBUNTU_ARCHIVE,
 } from "./guest-packages";
 import { type AgentImage, IMAGE_GUEST_PATH, NVX_RELEASE, type VmSpec } from "./nvx";
@@ -116,7 +117,9 @@ export function imageKey(
 			nvx: NVX_RELEASE.version,
 			layer,
 			node: NODE_RELEASE.sha256,
-			packages: [...GUEST_PACKAGES, ...BUILD_PACKAGES].map(item => item.sha256),
+			packages: [...GUEST_PACKAGES, ...TOOLCHAIN_PACKAGES, ...BUILD_PACKAGES].map(item =>
+				item.sha256
+			),
 			install: recipe.install,
 			...from === undefined ? {} : { from },
 			user,
@@ -200,6 +203,9 @@ export function buildScript(recipe: ImageRecipe, user: GuestUser, uuid: string):
 		'T="$B/tools"',
 		'tools() { LD_LIBRARY_PATH="$T/usr/lib/x86_64-linux-gnu:$T/lib/x86_64-linux-gnu" "$@"; }',
 		'tools "$T/usr/bin/fsck.erofs" --extract="$R" /in/base.erofs',
+		// The C toolchain at its own paths, and the links its packages' scripts would make.
+		'for deb in /in/toolchain/*.deb; do dpkg-deb -x "$deb" "$R"; done',
+		'ln -sf gcc "$R/usr/bin/cc" && ln -sf c89-gcc "$R/usr/bin/c89" && ln -sf c99-gcc "$R/usr/bin/c99"',
 		'tar -xzf /in/node.tar.gz --strip-components=1 -C "$A/node"',
 		'for deb in /in/sys/*.deb; do dpkg-deb -x "$deb" "$A/sys"; done',
 		`export PATH="$A/bin:$A/node/bin:$A/sys/usr/bin:$PATH"`,
@@ -647,6 +653,12 @@ export function vmBuilder(options: {
 				await copyFile(options.layer.path, join(inputs, "base.erofs"));
 				await fetched(options.base, join(inputs, "sys"), GUEST_PACKAGES, options.download);
 				await fetched(options.base, join(inputs, "tools"), BUILD_PACKAGES, options.download);
+				await fetched(
+					options.base,
+					join(inputs, "toolchain"),
+					TOOLCHAIN_PACKAGES,
+					options.download,
+				);
 				await writeFile(join(inputs, "build.sh"), buildScript(recipe, options.user, job.uuid));
 				let shares: VmSpec["shares"] = [
 					{ host: inputs, guest: "/in", mode: "ro" },
