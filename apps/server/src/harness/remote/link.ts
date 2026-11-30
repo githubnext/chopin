@@ -16,6 +16,8 @@ import {
 } from "@chopin/agent-link";
 import { AI_RENEW_BEFORE_MS, AiLaunchRefused, copilotUnanswered } from "../../ai/launches";
 import { AI_ACCOUNT_UNCHECKED_SESSION, NO_AI_ACCOUNT_SESSION } from "../../ai/account-check";
+import { READ_TOOLS } from "../../agent/job-scope";
+import { EDIT_SETTLE_MS } from "../../agent/document-ops";
 
 import type {
 	HarnessV1PromptControl,
@@ -35,11 +37,18 @@ import type {
 	ServerMessageOf,
 	TurnAttachment,
 } from "@chopin/agent-link";
-import type { JsonValue, PlannerHeldSession } from "../../storage/model";
+import type {
+	JsonValue,
+	PlannerDecidedCall,
+	PlannerHeldSession,
+	PlannerHeldTurn,
+	PlannerOwedRead,
+} from "../../storage/model";
 import { withdrawnValue } from "../atomic/human-input";
 import { DETACH_WAITER } from "../../questions/service-ask";
 import type { AskedInput, HumanInput, HumanInputStatus, InputMethod } from "../atomic/human-input";
 import type { PlannerTurn } from "../turn-level";
+import type { HandedTurn } from "./handed-turns";
 import type { RemotePlanner } from "./registry";
 
 const OPERATION_TIMEOUT_MS = 10_000;
@@ -157,6 +166,11 @@ export type LinkOptions = {
 	 * withheld from it because Copilot couldn't be asked: `AI_RETRY_MS` unless a test says.
 	 */
 	aiRetryMs?: number;
+	/**
+	 * Who the link acts for: only that account's client, through the same machine, takes back a turn
+	 * the process before handed over.
+	 */
+	identity?: { userId: string; machineId?: string };
 };
 
 const REFUSAL_CLOSE: Record<RefusalCode, number> = {
@@ -338,6 +352,25 @@ type Turn = {
 	hostTools?: AbortController;
 	grace?: ReturnType<typeof setTimeout>;
 	listeners: (() => void)[];
+	/** With `turn-handover`: the `seq` of the last frame applied. */
+	cursor: number;
+	/** How many frames have been applied, so a read can tell whether any came after its result. */
+	applied: number;
+	/**
+	 * Being handed to the next process, or handed: its frames are neither applied nor answered, and
+	 * nothing of it reaches its client from here.
+	 */
+	suspended?: true;
+	/** Its hand-over failed and it is being cut: its client's `turn-end` still ends it. */
+	cutting?: true;
+	/** Every write host call it made and what came of it, those an earlier process decided included. */
+	decided: PlannerDecidedCall[];
+	/** Its read host calls, by the id the harness knows them by, with how many frames came before each was answered. */
+	reads: Map<string, PlannerOwedRead & { answered?: number }>;
+	/** Taken back from the process before, until a turn of this process's harness takes it: what arrived meanwhile. */
+	waiting?: TurnMessage[];
+	/** Taken back from the process before: the reads to run again once the harness takes it. */
+	rerun?: PlannerOwedRead[];
 };
 
 type TurnMessage = ClientMessageOf<"tools" | "part" | "host-tool-call" | "turn-end">;
@@ -442,7 +475,7 @@ function rebuiltInput(
 /** One Planner session whose turns run in the attached client. */
 class RemoteSession {
 	readonly id: string;
-	readonly planner: RemotePlanner;
+	planner: RemotePlanner;
 	#port: Port;
 	#started = Promise.withResolvers<void>();
 	/** Whether the client has acknowledged `start`: only a started session can be resumed. */
@@ -469,13 +502,29 @@ class RemoteSession {
 	#aiFrozen = false;
 	/** Launches a renewal replaced, still held until their grace ends, with the timer that ends them. */
 	#replaced = new Map<string, ReturnType<typeof setTimeout>>();
+	/**
+	 * The turn this process handed to the next one, and what the next needs to take it back: its
+	 * frames are dropped here unanswered, whatever arrives.
+	 */
+	#handedOver: { turn: Turn; held: PlannerHeldTurn } | undefined;
+	/** A turn the process before handed over, rebuilt with the session, until it is taken back or ends. */
+	#pending: HandedTurn | undefined;
 
 	constructor(id: string, planner: RemotePlanner, port: Port) {
 		this.id = id;
 		this.planner = planner;
 		this.#port = port;
-		this.planner.withdrawInputs = () => this.#port.withdrawSession(this.id);
+		this.#wire(planner);
 		void this.#started.promise.catch(() => {});
+	}
+
+	#wire(planner: RemotePlanner): void {
+		planner.withdrawInputs = () => this.#port.withdrawSession(this.id);
+		planner.handOver = (withinMs, before) => this.handOver(withinMs, before);
+		planner.handedChat = chat => {
+			if (this.#handedOver) this.#handedOver.held.chat = chat;
+		};
+		planner.abandonHandOver = () => this.#abandonHandOver();
 	}
 
 	/** Whether a turn is under way: the Planner is replying. */
@@ -542,6 +591,160 @@ class RemoteSession {
 	/** Whether the client could take the session back: it started, and is not an isolated job. */
 	get resumable(): boolean {
 		return this.#acknowledged && !this.#closed && !this.planner.isolated;
+	}
+
+	/**
+	 * The turn the next process is to take back: one this process handed over, or one the process
+	 * before handed over that nobody has taken back or ended yet. Its hold keeps it.
+	 */
+	get heldTurn(): PlannerHeldTurn | undefined {
+		if (this.#handedOver) return this.#handedOver.held;
+		return this.#pending?.state === "waiting" ? this.#pending.held : undefined;
+	}
+
+	/** The turn the process before handed over with the session, while it waits to be taken back. */
+	get pendingTurn(): HandedTurn | undefined {
+		return this.#pending?.state === "waiting" ? this.#pending : undefined;
+	}
+
+	/** A turn the process before handed over came back with the session, to be taken back or ended. */
+	await(turn: HandedTurn): void {
+		this.#pending = turn;
+	}
+
+	/**
+	 * The process is restarting: hands the running turn to the next process instead of ending it
+	 * (`turn-handover`). From here its frames are neither applied nor answered. Its host tools are
+	 * stopped, which lets a write already asked for finish, applied or refused (`editSignal`), and the
+	 * hand-over waits for every write to have its outcome, which goes with the turn; a read it cuts short
+	 * is run again by the process that takes it back. Then its client is told to keep the turn running,
+	 * `before` runs, and the turn ends here without an abort. Undefined, with the turn left to be cut,
+	 * when it cannot be handed over: its client did not offer the feature, it is no person's own turn,
+	 * a write did not settle in time, or the link closed.
+	 */
+	async handOver(withinMs: number, before: () => void): Promise<PlannerHeldTurn | undefined> {
+		let turn = this.#current;
+		if (
+			!turn || turn.ended || turn.stopped || turn.suspended || turn.waiting || this.planner.isolated
+			|| !this.#port.features?.includes(AGENT_FEATURES.turnHandover)
+		) return undefined;
+		turn.suspended = true;
+		turn.hostTools?.abort(new Error("Chopin is restarting."));
+		let deciding = () => [...turn.hostCalls.values()].some(call => !READ_TOOLS.has(call.name));
+		let until = Date.now() + EDIT_SETTLE_MS + 1_000;
+		while (!turn.ended && deciding() && Date.now() < until) {
+			await new Promise(resolve => setTimeout(resolve, 10));
+		}
+		if (
+			turn.ended || deciding()
+			|| !this.#port.send({
+				type: "turn-handover",
+				session: this.id,
+				turn: turn.id,
+				after: turn.cursor,
+				withinMs,
+			})
+		) {
+			turn.cutting = true;
+			return undefined;
+		}
+		// A read is run again unless a frame came after its result: one sent with nothing after it may
+		// not have reached the client, and one cut short was never sent.
+		let rerun = [...turn.reads.values()]
+			.filter(read => read.answered === undefined || read.answered === turn.applied)
+			.map(({ answered: _, ...read }) => read);
+		let held: PlannerHeldTurn = {
+			id: turn.id,
+			after: turn.cursor,
+			withinMs,
+			decided: [...turn.decided],
+			rerun,
+			hostIds: [...turn.hostIds],
+			own: [...turn.own],
+			ownCalls: [...turn.ownCalls],
+			...(turn.inputs.size ? { inputs: [...turn.inputs] } : {}),
+		};
+		this.#handedOver = { turn, held };
+		before();
+		this.#finish(turn);
+		return held;
+	}
+
+	/**
+	 * The turn handed over cannot be kept for the next process (its hold could not be written): its
+	 * client is told to abort it on the link that is still open, and nothing of it is kept.
+	 */
+	#abandonHandOver(): void {
+		let handed = this.#handedOver;
+		if (!handed) return;
+		this.#handedOver = undefined;
+		this.#port.send({ type: "abort", session: this.id, turn: handed.turn.id });
+	}
+
+	/**
+	 * The client resumed naming the turn the process before handed over: it is this session's turn
+	 * again, from the cursor that process left it at. What arrives for it waits for this process's
+	 * harness to take it (`#take`), which runs its owed reads again.
+	 */
+	adopt(handed: HandedTurn): void {
+		let { held } = handed;
+		this.#pending = undefined;
+		let turn: Turn = {
+			id: held.id,
+			emit: () => {},
+			hostNames: new Set(),
+			own: new Set(held.own),
+			ownCalls: new Set(held.ownCalls),
+			hostIds: new Set(held.hostIds),
+			hostCalls: new Map(),
+			inputs: new Map(held.inputs ?? []),
+			stopped: false,
+			withdrawn: false,
+			ended: false,
+			settle: Promise.withResolvers<void>(),
+			listeners: [],
+			cursor: held.after,
+			applied: 0,
+			decided: [...held.decided],
+			reads: new Map(),
+			waiting: [],
+			rerun: [...held.rerun],
+		};
+		void turn.settle.promise.catch(() => {});
+		this.#current = turn;
+	}
+
+	/** What the writes of the turn it took back came to, sent again after `resumed`. */
+	resendDecided(): void {
+		let turn = this.#current;
+		if (!turn) return;
+		for (let call of turn.decided) {
+			this.#port.send({
+				type: "host-tool-result",
+				session: this.id,
+				turn: turn.id,
+				toolCallId: call.toolCallId,
+				output: call.output as never,
+				...(call.isError ? { isError: true } : {}),
+			});
+		}
+	}
+
+	/** Whether a harness turn of this process may take the session's turn from the process before. */
+	get adopting(): boolean {
+		return this.#current?.waiting !== undefined;
+	}
+
+	/**
+	 * A Planner of this process takes the session back for the turn it adopted: its own tools and
+	 * hooks replace those of the session the restart rebuilt.
+	 */
+	rebindPlanner(planner: RemotePlanner): HarnessV1Session {
+		let previous = this.planner;
+		this.planner = planner;
+		planner.suspended = previous.suspended;
+		this.#wire(planner);
+		return this.#session();
 	}
 
 	/**
@@ -754,11 +957,16 @@ class RemoteSession {
 				turn.stopped ? undefined : new Error("The machine disconnected during the turn."),
 			);
 		}
+		// A turn the process before handed over cannot come back without its session.
+		if (!held) this.#pending?.end("ended");
 		this.#closed = true;
 		this.#releaseAi(!held);
 	}
 
 	receive(message: TurnMessage): void {
+		// A turn handed to the next process takes nothing more here, and is answered nothing: what
+		// its client sends now is for the process that takes it back.
+		if (this.#handedOver?.turn.id === message.turn) return;
 		let turn = this.#current;
 		if (!turn || turn.id !== message.turn || turn.ended) {
 			if (message.type === "host-tool-call") {
@@ -773,6 +981,24 @@ class RemoteSession {
 			}
 			return;
 		}
+		if (turn.waiting) {
+			turn.waiting.push(message);
+			return;
+		}
+		if (turn.suspended && !(turn.cutting && message.type === "turn-end")) return;
+		if (message.seq !== undefined && !turn.cutting) {
+			// Applied once, in order: a frame sent again is dropped, and one that skips a frame fails
+			// the turn rather than leave a hole in it.
+			if (message.seq <= turn.cursor) return;
+			if (message.seq !== turn.cursor + 1) {
+				return this.#fail(
+					turn,
+					new Error(`The machine skipped frame ${turn.cursor + 1} of its turn.`),
+				);
+			}
+			turn.cursor = message.seq;
+		}
+		turn.applied++;
 		if (message.type === "turn-end") {
 			let failure = message.status === "finished" || turn.stopped
 				? undefined
@@ -821,6 +1047,14 @@ class RemoteSession {
 		}
 		let id = this.#streamed(turn, message);
 		turn.hostCalls.set(id, { name: message.toolName, id: message.toolCallId });
+		if (READ_TOOLS.has(message.toolName)) {
+			turn.reads.set(id, {
+				toolCallId: message.toolCallId,
+				call: id,
+				toolName: message.toolName,
+				input: message.input,
+			});
+		}
 		turn.emit({
 			type: "tool-call",
 			toolCallId: id,
@@ -851,16 +1085,27 @@ class RemoteSession {
 		message: ClientMessageOf<"host-tool-call">,
 		reason: "aborted" | "unavailable",
 	): void {
+		let output = hostError(
+			reason === "aborted"
+				? "The turn was aborted."
+				: `${message.toolName} is not available in this turn.`,
+		);
+		// What it came to goes with the turn if it is handed over, as a write's does.
+		if (reason === "unavailable") {
+			turn.decided.push({
+				toolCallId: message.toolCallId,
+				call: message.toolCallId,
+				toolName: message.toolName,
+				output,
+				isError: true,
+			});
+		}
 		this.#port.send({
 			type: "host-tool-result",
 			session: this.id,
 			turn: turn.id,
 			toolCallId: message.toolCallId,
-			output: hostError(
-				reason === "aborted"
-					? "The turn was aborted."
-					: `${message.toolName} is not available in this turn.`,
-			),
+			output,
 			isError: true,
 		});
 	}
@@ -963,6 +1208,9 @@ class RemoteSession {
 	 * that is restarting withdraws nothing.
 	 */
 	#stopped(turn: Turn): void {
+		// A turn being handed over goes on in its client: nothing here stops it, unless its hand-over
+		// failed and it is being cut.
+		if (turn.suspended && !turn.cutting) return;
 		if (!turn.stopped && !turn.ended && !this.planner.stopping) {
 			turn.withdrawn = true;
 			this.#port.withdraw(this.id, turn.id);
@@ -1001,6 +1249,20 @@ class RemoteSession {
 					};
 				}
 				let result = carried.output as NonNullable<unknown>;
+				let read = turn.reads.get(toolCallId);
+				// A read a hand-over cut short is neither shown nor sent: the process that takes the turn
+				// back runs it again.
+				if (read && turn.suspended) return;
+				if (read) read.answered = turn.applied;
+				else {
+					turn.decided.push({
+						toolCallId: call.id,
+						call: toolCallId,
+						toolName,
+						output: carried.output,
+						...(carried.isError ? { isError: true } : {}),
+					});
+				}
 				turn.emit({
 					type: "tool-result",
 					toolCallId,
@@ -1008,7 +1270,9 @@ class RemoteSession {
 					result,
 					isError: carried.isError ?? isError,
 				});
-				if (!turn.stopped) this.#port.send(carried);
+				// What a write came to while its turn is handed over goes with the turn, and reaches the
+				// client from the process that takes it back.
+				if (!turn.stopped && !turn.suspended) this.#port.send(carried);
 			},
 			async submitToolApproval() {
 				// The remote Planner asks no approvals; host tools are already allowed.
@@ -1029,6 +1293,10 @@ class RemoteSession {
 	}
 
 	async #prompt(options: PlannerTurn): Promise<HarnessV1PromptControl> {
+		// The turn the process before handed over, which its client resumed: this harness turn takes it
+		// rather than start one.
+		let adopted = this.#current;
+		if (adopted?.waiting && !adopted.ended) return this.#take(adopted, options);
 		this.#ready();
 		if (options.skills.length > 0) throw unsupported("skills");
 		let takesAttachments = this.#port.features?.includes(AGENT_FEATURES.attachments) === true;
@@ -1064,6 +1332,10 @@ class RemoteSession {
 			settle: Promise.withResolvers<void>(),
 			...(hostTools ? { hostTools } : {}),
 			listeners: [],
+			cursor: 0,
+			applied: 0,
+			decided: [],
+			reads: new Map(),
 		};
 		let sent = this.#port.send({
 			type: "turn",
@@ -1099,6 +1371,41 @@ class RemoteSession {
 	#ready(): void {
 		if (this.#closed) throw new Error("The remote Planner session is closed.");
 		if (this.#current) throw new Error("The remote Planner session already has an active turn.");
+	}
+
+	/**
+	 * This process's harness takes the turn the client resumed: what it is offered, its hooks and its
+	 * stop, then the reads the process before owed it run again as host calls, and what the client
+	 * sent meanwhile is applied in order.
+	 */
+	#take(turn: Turn, options: PlannerTurn): HarnessV1PromptControl {
+		let previews = this.#port.features?.includes(AGENT_FEATURES.decisionOptionPreviews);
+		let hostNames = options.tools
+			.filter(tool => tool.name !== "upload_plan_image" || previews)
+			.map(tool => tool.name);
+		turn.emit = options.emit;
+		turn.hostNames = new Set(hostNames);
+		let hostTools = this.planner.hostTools;
+		this.planner.hostTools = undefined;
+		this.planner.turnMessage = undefined;
+		if (hostTools) turn.hostTools = hostTools;
+		this.planner.activeTools = [...hostNames, ...turn.own];
+		this.#listen(turn, options.abortSignal);
+		let waiting = turn.waiting ?? [];
+		turn.waiting = undefined;
+		for (let read of turn.rerun ?? []) {
+			turn.hostCalls.set(read.call, { name: read.toolName, id: read.toolCallId });
+			turn.reads.set(read.call, { ...read });
+			turn.emit({
+				type: "tool-call",
+				toolCallId: read.call,
+				toolName: read.toolName,
+				input: read.input,
+			});
+		}
+		turn.rerun = undefined;
+		for (let message of waiting) this.receive(message);
+		return this.#control(turn);
 	}
 
 	async close(withdraw = false): Promise<void> {
@@ -1232,6 +1539,8 @@ export class AgentLink {
 	#confirming = false;
 	/** What the client sent while its takeover was being decided, in order. */
 	#queued: ClientMessage[] = [];
+	/** What the client sent while its `resume` waited to be answered, in order. */
+	#resuming: ClientMessage[] | undefined;
 	/** The link that took this suspended link's sessions; what is still sent here goes there. */
 	#successor: AgentLink | undefined;
 	/** Takes the sessions an earlier link kept; present until the client's first message. */
@@ -1333,6 +1642,8 @@ export class AgentLink {
 			endAi?: (launchId: string) => void;
 			/** Hears that a held session holds an AI launch, or no longer does. */
 			aiHeld?: (launchId: string, holding: boolean) => void;
+			/** The turn the process before handed over with a held session, if it did. */
+			handed?: (sessionId: string) => HandedTurn | undefined;
 		},
 	): AgentLink {
 		let link = new AgentLink({ send() {}, close() {} }, {
@@ -1357,6 +1668,12 @@ export class AgentLink {
 			planner.unsentDecisions = decisions => document.host?.unsent(decisions);
 			let session = new RemoteSession(item.id, planner, link.#port);
 			session.restore(item.aiLaunchId);
+			let handed = hooks.handed?.(item.id);
+			if (handed) {
+				session.await(handed);
+				// A session kept only for that turn goes with it if nobody takes it back.
+				handed.whenEnded(() => link.#letGoIdle(item.id));
+			}
 			link.#sessions.set(item.id, session);
 			for (let owed of item.owed) {
 				link.#outbox.push({
@@ -1419,6 +1736,9 @@ export class AgentLink {
 					stops: [],
 					...(asked.length > 0 ? { asked } : {}),
 					...(session.aiLaunchId ? { aiLaunchId: session.aiLaunchId } : {}),
+					// A turn handed over, or one the process before handed over that is still waiting to be
+					// taken back, goes to the next process.
+					...(session.heldTurn ? { turn: session.heldTurn } : {}),
 				};
 			});
 	}
@@ -1497,7 +1817,8 @@ export class AgentLink {
 	/** Whether the client's work in `session` is kept when this link drops without being ended. */
 	#keeps(session: RemoteSession): boolean {
 		return this.resumable && session.resumable
-			&& (this.#waitingOn(session.id) > 0 || this.#owedOn(session.id) > 0);
+			&& (this.#waitingOn(session.id) > 0 || this.#owedOn(session.id) > 0
+				|| session.heldTurn !== undefined);
 	}
 
 	get attached(): boolean {
@@ -1574,6 +1895,11 @@ export class AgentLink {
 		return this.#options.features?.includes(AGENT_FEATURES.resumableSessions) === true;
 	}
 
+	/** Whether this link offered `turn-handover`: its turns' frames are numbered. */
+	get #numbered(): boolean {
+		return this.#options.features?.includes(AGENT_FEATURES.turnHandover) === true;
+	}
+
 	/** Whether this link holds a session a `resume` names: its client is returning to it. */
 	holds(sessions: ClientMessageOf<"resume">["sessions"]): boolean {
 		return sessions.some(item => this.#sessions.has(item.session));
@@ -1608,7 +1934,11 @@ export class AgentLink {
 	/** Opens a Planner session on the client; throws when it cannot. */
 	async startSession(sessionId: string, planner: RemotePlanner): Promise<HarnessV1Session> {
 		if (this.#state !== "attached") throw new Error("The agent connection is not attached.");
-		if (this.#sessions.has(sessionId)) {
+		let taken = this.#sessions.get(sessionId);
+		// The session whose turn the client resumed from a hand-over: Chat's Planner takes it as it is,
+		// without starting it again.
+		if (taken?.adopting) return taken.rebindPlanner(planner);
+		if (taken) {
 			throw new Error("The remote Planner session is already open.");
 		}
 		await this.#recheck();
@@ -1673,6 +2003,10 @@ export class AgentLink {
 			return this.#violate("protocol", "Send attach first, and nothing else until it is answered.");
 		}
 		if (this.#takeover) return this.#confirm(message);
+		if (this.#resuming) {
+			this.#resuming.push(message);
+			return;
+		}
 		this.#dispatch(message);
 	}
 
@@ -1784,6 +2118,21 @@ export class AgentLink {
 		this.#teardown({ withdraw });
 	}
 
+	/**
+	 * Lets a session this suspended link keeps go once it keeps nothing: no question, no answer owed
+	 * and no turn to take back. A link that has ended its suspension leaves the session to whoever
+	 * took it.
+	 */
+	#letGoIdle(id: string): void {
+		if (this.#state !== "suspended") return;
+		let session = this.#sessions.get(id);
+		if (!session || session.heldTurn || this.#waitingOn(id) > 0) return;
+		if (this.#outbox.some(owed => owed.session === id)) return;
+		session.linkClosed();
+		this.#sessions.delete(id);
+		this.#lapsed();
+	}
+
 	#waitingOn(session: string): number {
 		let count = 0;
 		for (let input of this.#inputs.values()) if (input.session === session) count++;
@@ -1873,21 +2222,72 @@ export class AgentLink {
 	/**
 	 * The client resumes: it names the sessions it still holds and the questions each still waits
 	 * on. Those sessions, with the questions that are still open or were answered meanwhile, move
-	 * to this link; whatever it does not name ends.
+	 * to this link; whatever it does not name ends. With `turn-handover` it names the turns it still
+	 * runs from a `turn-handover`: each that the process before handed over in a session it resumes,
+	 * for this account and machine, is taken back once the document's Chat holds it open, and listed
+	 * with the cursor it was left at. A handed-over turn it does not name ends here. Until the answer
+	 * is sent, what else the client sends waits; a process that is stopping sends none, so a turn is
+	 * never answered as not taken back by a process that could not have taken it.
 	 */
-	#resume(message: ClientMessageOf<"resume">): void {
+	async #resume(message: ClientMessageOf<"resume">): Promise<void> {
 		let earlier = this.#claim?.();
 		this.#claim = undefined;
 		let held = new Map(message.sessions.map(item => [item.session, new Set(item.requests)]));
 		let resumed: ServerMessageOf<"resumed">["sessions"] = [];
 		let results: Owed[] = [];
 		if (earlier) results = earlier.#hand(this, held, resumed);
-		this.#send({ type: "resumed", sessions: resumed });
+		let named = new Set((message.turns ?? []).map(item => `${item.session}/${item.turn}`));
+		let handed: { session: RemoteSession; turn: HandedTurn }[] = [];
+		for (let { session: id } of resumed) {
+			let session = this.#sessions.get(id);
+			let turn = session?.pendingTurn;
+			if (!session || !turn) continue;
+			if (this.#numbered && named.has(`${id}/${turn.held.id}`) && this.#identifies(turn)) {
+				handed.push({ session, turn });
+			} else turn.end("unnamed");
+		}
+		let turns: NonNullable<ServerMessageOf<"resumed">["turns"]> = [];
+		if (handed.length > 0) {
+			this.#resuming = [];
+			// Chat holds the turn open before it is taken back, so nothing that waits in its line starts
+			// beside it; a turn Chat ended, or that ended meanwhile, is not taken back.
+			let opened = await Promise.all(handed.map(({ turn }) => turn.opened.promise));
+			if (this.#stopping || this.#state !== "attached") {
+				this.#resuming = undefined;
+				return;
+			}
+			handed.forEach(({ session, turn }, at) => {
+				if (!opened[at] || !this.#sessions.has(session.id) || turn.state !== "waiting") return;
+				session.adopt(turn);
+				turns.push({ session: session.id, turn: turn.held.id, after: turn.held.after });
+			});
+		}
+		this.#send({
+			type: "resumed",
+			sessions: resumed,
+			...(this.#numbered ? { turns } : {}),
+		});
+		for (let { session, turn } of handed) {
+			if (!turns.some(item => item.session === session.id)) continue;
+			session.resendDecided();
+			// Chat goes on with the turn now: it opens this process's harness turn, which takes it.
+			turn.adopt();
+		}
 		// The launch a resumed session held may have ended with its link, or with the process.
 		for (let { session } of resumed) this.#sessions.get(session)?.renewAi();
 		for (let { result, session, delivered, unsent } of results) {
 			this.#answer(result, session, delivered, unsent);
 		}
+		let waiting = this.#resuming;
+		this.#resuming = undefined;
+		for (let later of waiting ?? []) this.#dispatch(later);
+	}
+
+	/** Whether a turn the process before handed over is this link's to take back: same account and machine. */
+	#identifies(turn: HandedTurn): boolean {
+		let identity = this.#options.identity;
+		return identity !== undefined && turn.channelId === this.#channelId
+			&& identity.userId === turn.userId && identity.machineId === turn.machineId;
 	}
 
 	/**
@@ -2269,8 +2669,18 @@ export class AgentLink {
 					return this.#violate("protocol", "resume needs the resumable-sessions feature.");
 				}
 				if (this.#resumed) return this.#violate("protocol", "resume must come first, once.");
+				if (message.turns !== undefined && !this.#numbered) {
+					return this.#violate(
+						"protocol",
+						"resume names turns only with the turn-handover feature.",
+					);
+				}
 				this.#resumed = true;
-				return this.#resume(message);
+				return void this.#resume(message).catch(error => {
+					console.error("[agent] resuming a link failed:", error);
+					this.#resuming = undefined;
+					this.#refuse("unavailable", "The connection could not be resumed.");
+				});
 			case "capabilities": {
 				if (!this.#options.features?.includes(AGENT_FEATURES.capabilityCatalog)) {
 					return this.#violate("protocol", "capabilities needs the capability-catalog feature.");
@@ -2315,6 +2725,15 @@ export class AgentLink {
 			case "part":
 			case "host-tool-call":
 			case "turn-end": {
+				// With `turn-handover` every frame of a turn is numbered, and without it none is.
+				if (this.#numbered !== (message.seq !== undefined)) {
+					return this.#violate(
+						"protocol",
+						this.#numbered
+							? `${message.type} needs seq with the turn-handover feature.`
+							: "seq needs the turn-handover feature.",
+					);
+				}
 				let session = this.#sessions.get(message.session);
 				if (session) return session.receive(message);
 				if (message.type !== "host-tool-call") return;

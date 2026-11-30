@@ -79,7 +79,14 @@ import { translateJob } from "./job-translate";
 import { argsText, outputText, textOutput } from "./activity";
 import { toolErrorSchema } from "@chopin/agent-link";
 import { watchJobAbort } from "./job-fence";
-import { JOB_TOOLS, WRITE_TOOLS } from "../agent/job-scope";
+import { JOB_TOOLS, READ_TOOLS, WRITE_TOOLS } from "../agent/job-scope";
+import { guard, type HandedChat, handedChat } from "./handover";
+import {
+	forgetHandedTurn,
+	type HandedTurn,
+	type HandedTurnEnd,
+} from "../harness/remote/handed-turns";
+import type { JsonValue, PlannerDecidedCall } from "../storage/model";
 import type { Job, JobOutcome } from "../conversation-plan/jobs";
 export type { LetGo } from "./message-queue";
 export type { Announcer, NoticeInput } from "./notices";
@@ -383,6 +390,248 @@ export function interrupt(chat: Chat, notice: string): void {
 	chat.turnController.abort();
 }
 
+/**
+ * The process is restarting: hands the turn running now to the next process instead of cutting it
+ * off, where its harness can keep it running (a remote client that offered `turn-handover`) and
+ * nothing in this process waits on its end (`handable`). Its writes already asked for finish here,
+ * applied or refused, and its client is told to keep it running; Chat leaves its reply and its rows
+ * as they are, commits them, and returns what the next process needs to go on with it in the same
+ * entries. A turn held open for a client the process before handed it to is passed on as it is.
+ * Undefined when the turn cannot be handed over, for the caller to cut it off.
+ */
+export async function handOver(chat: Chat, withinMs: number): Promise<HandedChat | undefined> {
+	if (chat.closed || !chat.busy) return undefined;
+	let waiting = chat.adopting;
+	if (waiting && waiting.handed.state === "waiting") {
+		chat.busy = false;
+		return waiting.chat;
+	}
+	let session = chat.agent;
+	let controller = chat.turnController;
+	let turn = chat.turn;
+	if (!chat.handable || !turn || !controller || !session?.handOver) return undefined;
+	chat.handingOver = { held: false };
+	// A write a hand-over kept from the document says so, and not that the turn ended.
+	chat.stopCause = "Chopin restarted";
+	let captured: Omit<HandedChat, "entries" | "guard"> | undefined;
+	let held = await session.handOver(withinMs, () => {
+		let request = chat.activeRequest;
+		captured = {
+			turn: { ...turn },
+			...(chat.writing ? { writing: chat.writing } : {}),
+			...(chat.tooling ? { tooling: chat.tooling } : {}),
+			messageIds: [...chat.messageIds ?? []],
+			toolEntries: [...chat.toolEntries ?? []],
+			...(request
+				? {
+					request: {
+						entryId: request.entryId,
+						userId: request.userId,
+						...(request.claimantSessionId ? { claimantSessionId: request.claimantSessionId } : {}),
+						...(request.focus ? { focus: request.focus } : {}),
+					},
+				}
+				: {}),
+			...(chat.answering ? { answering: chat.answering } : {}),
+			captured: [...chat.captured ?? []],
+		};
+		chat.handingOver = { held: true };
+		controller.abort();
+	});
+	if (!held || !captured) {
+		chat.handingOver = undefined;
+		chat.stopCause = undefined;
+		return undefined;
+	}
+	await settled(chat);
+	chat.handingOver = undefined;
+	// A transcript that could not be saved cannot be gone on with: its client is told to stop, and
+	// the next process says the restart ended the reply.
+	if (chat.closed) {
+		session.abandonHandOver?.();
+		return undefined;
+	}
+	let entries = [
+		...new Set([
+			...captured.messageIds.map(([, id]) => id),
+			...captured.toolEntries.map(([, id]) => id),
+			...captured.writing ? [captured.writing] : [],
+			...captured.tooling ? [captured.tooling] : [],
+		]),
+	];
+	let half: HandedChat = { ...captured, entries, guard: guard(chat.entries, entries) };
+	session.handedChat?.(half as unknown as JsonValue);
+	return half;
+}
+
+/**
+ * Hands a document's running turn to the next process (`handOver`) and has it kept for that process
+ * (`keep`, which writes it into the document's link hold) while this one still serves and holds the
+ * writer lease. One that cannot be kept is left to nobody: this process ends it itself, saying so
+ * (`notice`), and tells its client to abort it. Says whether the turn was handed over or ended so;
+ * one that was not is for the caller to cut off.
+ */
+export async function handTurnOver(
+	context: Pick<Room, "chat" | "server" | "room" | "persist">,
+	keep: () => Promise<boolean>,
+	withinMs: number,
+	notice: string,
+): Promise<boolean> {
+	let { chat } = context;
+	let waiting = chat.adopting;
+	let session = chat.agent;
+	let handed = await handOver(chat, withinMs);
+	if (!handed) return false;
+	if (await keep()) return true;
+	if (waiting) {
+		waiting.handed.end("ended");
+		return true;
+	}
+	await endHandedTurn(context, session ?? {}, handed, notice).catch(err =>
+		console.error("[chat] could not end a turn that could not be handed over:", err)
+	);
+	return true;
+}
+
+/**
+ * The turn handed over could not be kept for the next process: this one ends it itself while it
+ * still holds the writer lease, as a cut would. Its client is told to abort it, every call left
+ * running says the restart cut it off, Chat says the reply was interrupted, and that is committed.
+ */
+async function endHandedTurn(
+	context: Pick<Room, "chat" | "server" | "room" | "persist">,
+	session: Pick<PlannerSession, "abandonHandOver">,
+	handed: HandedChat,
+	notice: string,
+): Promise<void> {
+	let { chat, server, room } = context;
+	session.abandonHandOver?.();
+	if (chat.closed) return;
+	settle(chat, server, room, "a restart interrupted the turn");
+	let request = handed.request;
+	say(chat, server, room, {
+		id: ulid(),
+		author: { kind: "system" },
+		text: notice,
+		turnFailure: turnFailureOf({
+			error: new Error(notice),
+			interruption: notice,
+			suspended: false,
+			...(request ? { request: request.entryId } : {}),
+			...(request?.focus ? { focus: request.focus.channelId } : {}),
+		}),
+		ts: now(),
+	});
+	await context.persist();
+}
+
+/**
+ * Holds open the turn the process before handed over, which `restore` found as it committed it, for
+ * its client to take back: once it does, the turn goes on in this Chat's same entries, through this
+ * process's harness, and ends as any turn does. If nobody takes it back by its deadline, or its
+ * client comes back without it, it ends here saying so, with what each of its writes came to.
+ * Resolves once the turn has ended either way; nothing waiting in line starts before then.
+ * `repository` gives the turn the document's repository as its owner reads it, once taken back.
+ */
+export function adopt(
+	context: Room,
+	repository?: () => Promise<Room["repository"] | undefined>,
+): Promise<void> {
+	let { chat, server, room } = context;
+	let adopting = chat.adopting;
+	if (!adopting) return Promise.resolve();
+	if (adopting.bound) return adopting.done.promise;
+	adopting.bound = true;
+	let { handed, chat: half } = adopting;
+	handed.bind(
+		() => {
+			if (chat.adopting !== adopting) return;
+			chat.adopting = undefined;
+			// Each write of the turn says what it came to: its client hears it again now too.
+			for (let call of handed.held.decided) {
+				let activity = tool(chat, call.call);
+				if (activity?.status === "running") publish(context, decidedRow(activity, call));
+			}
+			let request = half.request;
+			let member: MemberRequest | undefined = request
+				? {
+					entryId: request.entryId,
+					userId: request.userId,
+					...(request.focus ? { focus: request.focus } : {}),
+				}
+				: undefined;
+			let running = (async () => {
+				let found = await repository?.().catch(() => undefined);
+				if (found) context.repository = found;
+				await run(
+					context,
+					half.turn.handle,
+					"",
+					undefined,
+					request?.claimantSessionId,
+					true,
+					member,
+					[],
+					undefined,
+					adopting,
+				);
+			})();
+			chat.running = running;
+			void running.catch(err => console.error("[chat] a turn taken back failed:", err));
+		},
+		why => void endAdopting(context, adopting, why),
+	);
+	state(chat, server, room);
+	return adopting.done.promise;
+}
+
+/**
+ * Nobody took back the turn held open for its client: it ends here, saying why, each of its writes
+ * with what it came to and every other call cut off, and the line moves on.
+ */
+async function endAdopting(context: Room, adopting: Adopting, why: HandedTurnEnd): Promise<void> {
+	let { chat, server, room } = context;
+	if (chat.adopting !== adopting) return;
+	chat.adopting = undefined;
+	let { handed, chat: half } = adopting;
+	forgetHandedTurn(handed);
+	if (chat.closed) return adopting.done.resolve();
+	for (let call of handed.held.decided) {
+		let activity = tool(chat, call.call);
+		if (activity?.status === "running") publish(context, decidedRow(activity, call));
+	}
+	chat.messageIds = new Map(half.messageIds);
+	chat.toolEntries = new Map(half.toolEntries);
+	settle(chat, server, room, "a restart interrupted the turn");
+	chat.messageIds = undefined;
+	chat.toolEntries = undefined;
+	chat.writing = undefined;
+	chat.tooling = undefined;
+	let notice = handedEnd(why, handed.login);
+	let request = half.request;
+	say(chat, server, room, {
+		id: ulid(),
+		author: { kind: "system" },
+		text: notice,
+		turnFailure: turnFailureOf({
+			error: new Error(notice),
+			interruption: notice,
+			suspended: false,
+			...(request ? { request: request.entryId } : {}),
+			...(request?.focus ? { focus: request.focus.channelId } : {}),
+		}),
+		ts: now(),
+	});
+	try {
+		await context.persist();
+	} catch (err) {
+		console.error("[chat] could not save a handed-over turn nobody took back:", err);
+	}
+	adopting.done.resolve();
+	// As any turn's end does: the line starts, or the Chat says nothing runs.
+	await drain(context, { job: false, outcome: undefined });
+}
+
 /** Resolves when the turn running now, and the ones it starts after it, have ended. */
 export async function settled(chat: Chat): Promise<void> {
 	await chat.running?.catch(() => {});
@@ -628,6 +877,28 @@ export type Chat = {
 	lastSeq?: number;
 	/** For a thread Chat: the top-level Chat an entry appended here is copied into, if it is. */
 	sharedWith?: (entry: Wire.Entry) => Chat | undefined;
+	/**
+	 * Whether the running turn may be handed to the next process when this one restarts (`handOver`):
+	 * one a person asked for, or that runs on its own, with nothing in this process waiting on its end.
+	 */
+	handable?: boolean;
+	/** The running turn is being handed to the next process; `held` once its client was told. */
+	handingOver?: { held: boolean };
+	/**
+	 * A turn the process before this one handed over, held open (`busy`) for its client to take back
+	 * (`adopt`): nothing waiting in line starts beside it, and it ends honestly if nobody does.
+	 */
+	adopting?: Adopting;
+};
+
+/** A turn this Chat holds open for the client the process before handed it to. */
+type Adopting = {
+	handed: HandedTurn;
+	chat: HandedChat;
+	/** Whether `adopt` has bound it to the document's room. */
+	bound?: true;
+	/** Settles once the turn has ended here, taken back or not. */
+	done: PromiseWithResolvers<void>;
 };
 
 export function create(): Chat {
@@ -647,43 +918,115 @@ export function create(): Chat {
 	};
 }
 
+/** What a person reads when a restart ends a reply that was running, and what Chat records. */
+export const RESTART_INTERRUPTED =
+	"A restart interrupted this reply, and it was not run again. Ask again if you still want it.";
+
+/** What Chat says of a handed-over turn nobody took back, by why, naming the machine's owner. */
+function handedEnd(why: HandedTurnEnd | undefined, login: string): string {
+	if (why === "deadline") {
+		return `Chopin restarted during this reply and @${login}'s machine didn't reconnect, so it `
+			+ "stopped here. Ask again if you still want it.";
+	}
+	if (why === "unnamed") {
+		return `Chopin restarted during this reply and @${login}'s machine came back without it, so `
+			+ "it stopped here. Ask again if you still want it.";
+	}
+	return RESTART_INTERRUPTED;
+}
+
+/**
+ * A write's row, from what came of it as the turn that made it was handed over: what it applied,
+ * or that it was refused, never that it may have been applied.
+ */
+function decidedRow(activity: Wire.Activity, call: PlannerDecidedCall): Wire.Activity {
+	let answer = answerOf(call.output);
+	let cancelled = answer?.reason === "cancelled";
+	let result = cancelled
+		? "Not applied: Chopin restarted."
+		: outputText(toolRowOutput(call.output));
+	return {
+		...activity,
+		status: call.isError || cancelled ? "failed" : "done",
+		...(result ? { result } : {}),
+		rev: (activity.rev ?? 0) + 1,
+	};
+}
+
+export type RestoreOptions = {
+	/** The last sequence the transcript gave out, so what restoring adds comes after it. */
+	lastSeq?: number;
+	/** The document's turn the process before this one handed over, while this one holds it. */
+	handed?: HandedTurn;
+};
+
 /**
  * Come back with what was said before.
  *
- * An entry that was still streaming when the process went away never finished,
- * so the flag is cleared: it is as complete as it is ever going to be, and
- * leaving it set would show a spinner nothing will ever stop.
+ * An entry that was still streaming when the process went away never finished, so the flag is
+ * cleared, every call left running says the restart cut it off, and Chat says the reply was
+ * interrupted: it is as complete as it is ever going to be. The one exception is a turn the process
+ * before handed over (`handed`) whose entries are just as it committed them: it is held open for its
+ * client to take back (`adopt`). A handed-over turn that is not says what each of its writes came to.
  */
 export function restore(
 	entries: Wire.Entry[],
 	initiativePaused = false,
 	rows: readonly ChatQueueRow[] = [],
 	thread = "",
+	options: RestoreOptions = {},
 ): Chat {
+	let { handed } = options;
+	let half = handed ? handedChat(handed.held.chat) : undefined;
+	let adopting = handed?.state === "waiting" && half !== undefined
+		&& guard(entries, half.entries) === half.guard;
+	if (handed && !adopting) handed.refuse();
+	let kept = new Set(adopting ? half!.entries : []);
+	let decided = new Map((handed?.held.decided ?? []).map(call => [call.call, call]));
+	let cut = false;
 	let restored = entries.map(entry => {
 		// A message an earlier release kept for a machine reads as an ordinary one: nothing is kept.
 		let {
-			streaming: _streaming,
+			streaming,
 			deliveryState: _state,
 			deliveryFailure: _failure,
 			...rest
 		} = entry as Wire.Entry & { deliveryState?: unknown; deliveryFailure?: unknown };
-		return rest.tools?.some(tool => tool.status === "running")
-			? {
-				...rest,
-				tools: rest.tools.map(tool =>
-					tool.status === "running"
-						? {
-							...tool,
-							status: "failed" as const,
-							result: cutOff(tool, "a restart interrupted the turn"),
-							rev: (tool.rev ?? 0) + 1,
-						}
-						: tool
-				),
-			}
-			: rest;
+		if (kept.has(entry.id)) return streaming ? { ...rest, streaming } : rest;
+		if (streaming) cut = true;
+		if (!rest.tools?.some(tool => tool.status === "running")) return rest;
+		cut = true;
+		return {
+			...rest,
+			tools: rest.tools.map(tool => {
+				if (tool.status !== "running") return tool;
+				let call = decided.get(tool.id);
+				return call ? decidedRow(tool, call) : {
+					...tool,
+					status: "failed" as const,
+					result: cutOff(tool, "a restart interrupted the turn"),
+					rev: (tool.rev ?? 0) + 1,
+				};
+			}),
+		} as Wire.Entry;
 	});
+	if (!adopting && handed) {
+		// A write the committed transcript lost still says what it came to.
+		let shown = new Set(restored.flatMap(entry => entry.tools?.map(tool => tool.id) ?? []));
+		let lost = [...decided.values()].filter(call => !shown.has(call.call));
+		if (lost.length) {
+			cut = true;
+			restored.push({
+				id: ulid(),
+				author: { kind: "agent" },
+				text: "",
+				ts: now(),
+				tools: lost.map(call =>
+					decidedRow({ id: call.call, name: call.toolName, status: "running" }, call)
+				),
+			});
+		}
+	}
 	// What waited in line waits still: its turn starts once the Chat is resumed (`resume`). An entry
 	// that says it waits with no row does not; a row whose entry no longer waits is let go then.
 	let line = fromEntries(restored, rows, thread);
@@ -694,7 +1037,7 @@ export function restore(
 		let { held: _held, ...rest } = entry.queued;
 		entry.queued = { ...rest, rev: rest.rev + 1 };
 	}
-	return {
+	let chat: Chat = {
 		initiativePaused,
 		entries: restored,
 		queue: line.queue,
@@ -709,7 +1052,34 @@ export function restore(
 		timings: new Map(),
 		referenceCache: new Map(),
 		backscroll: [],
+		...(options.lastSeq !== undefined ? { lastSeq: options.lastSeq } : {}),
 	};
+	if (adopting) {
+		// Busy, so nothing in line starts beside it, until its client takes it back or it ends.
+		chat.adopting = { handed: handed!, chat: half!, done: Promise.withResolvers<void>() };
+		chat.busy = true;
+		chat.turn = { ...half!.turn };
+		if (half!.writing) chat.writing = half!.writing;
+		if (half!.tooling) chat.tooling = half!.tooling;
+	} else if (cut) {
+		let text = handed ? handedEnd(handed.why, handed.login) : RESTART_INTERRUPTED;
+		let request = half?.request;
+		appendEntries(chat, {
+			id: ulid(),
+			author: { kind: "system" },
+			text,
+			turnFailure: turnFailureOf({
+				error: new Error(text),
+				interruption: text,
+				suspended: false,
+				...(request ? { request: request.entryId } : {}),
+				...(request?.focus ? { focus: request.focus.channelId } : {}),
+			}),
+			ts: now(),
+		});
+	}
+	if (handed && !adopting) forgetHandedTurn(handed);
+	return chat;
 }
 
 function now(): number {
@@ -3575,12 +3945,14 @@ async function repositorySession(
 	currentReferences: Wire.Reference[] = [],
 	retry = false,
 	bootstrapInPrompt = false,
+	/** The session of a turn the process before handed over, which this one takes back. */
+	adopt?: string,
 ): Promise<{ session: PlannerSession; binding: ActiveOwnerBinding; bootstrap?: string }> {
 	let retained = context.chat.retained;
 	let reader = !!context.chat.reader;
 	let isolated = reader || !!context.chat.job;
 	// A background job keeps its isolated session: it never borrows or ends the retained Planner.
-	if (retained && !isolated) {
+	if (retained && !isolated && !adopt) {
 		if (!retained.binding.signal.aborted && !retained.binding.currentToken()) {
 			await retained.binding.waitForRebind?.();
 		}
@@ -3663,7 +4035,7 @@ async function repositorySession(
 		chat.referenceCache.clear();
 		// A reader's session has no tools and no history of its own, so it neither forks nor moves the
 		// Planner's session tree: its reply stays untracked, for the next Planner turn to be told.
-		let forkSetup = !isolated
+		let forkSetup = !isolated && !adopt
 			? context.sessionForks?.prepareTurn(currentEntryId, retry)
 			: undefined;
 		let fullBootstrap = sessionBootstrap(
@@ -3717,6 +4089,7 @@ async function repositorySession(
 			...(choice?.model || choice?.thinkingLevel ? { choice } : {}),
 			harness: context.config.harness,
 			...(reader ? { reader: true as const } : {}),
+			...(adopt ? { adopt: { sessionId: adopt } } : {}),
 		});
 		if (!result.ok) {
 			if (binding.signal.aborted) {
@@ -3893,16 +4266,25 @@ async function run(
 	member?: MemberRequest,
 	references: Wire.Reference[] = [],
 	jobTurn?: JobTurn,
+	adopted?: Adopting,
 ): Promise<void> {
 	let { chat, plan, room, server } = context;
 	if (chat.closed) {
 		if (jobTurn) finishJob(jobTurn, { status: "failed", reason: "The document closed." });
 		member?.delivered?.("closed");
+		adopted?.done.resolve();
 		return;
 	}
 	let thread = about?.thread;
-	// Where this turn's own messages begin, so its last word can be found again.
-	let firstEntry = chat.entries.length;
+	// Where this turn's own messages begin, so its last word can be found again. A turn taken back
+	// from the process before began where its first entry is.
+	let firstEntry = adopted
+		? Math.min(
+			chat.entries.length,
+			...adopted.chat.entries.map(id => chat.entries.findIndex(entry => entry.id === id))
+				.filter(at => at >= 0),
+		)
+		: chat.entries.length;
 	let failed = false;
 	// The turn a failure notice names, kept past `finally`, which clears the live fields.
 	let began: { request?: string; focus?: string } = {};
@@ -3928,11 +4310,16 @@ async function run(
 	chat.steering = steered;
 	let draft = context.draft && chat.draft?.id === context.draft ? chat.draft : undefined;
 	// Whose own request the turn carries, before the messages given to it make it theirs too.
-	chat.answering = (member && !member.orchestrated) || about?.asked || draft
+	chat.answering = adopted
+		? adopted.chat.answering
+		: (member && !member.orchestrated) || about?.asked || draft
 		? handle
 		: about?.answered === undefined
 		? undefined
 		: about.requester?.handle ?? about.answered;
+	// Nothing in this process waits on how it ends, so a restart may hand it to the next process.
+	chat.handable = !jobTurn && !reader && !draft && !about?.ended && !about?.signal
+		&& !about?.readiness;
 	chat.instructedFrom = member?.orchestrated;
 	// One of Chopin's own, which orchestrated instructions stop only so many times in a row.
 	let chopins = !jobTurn && !member && chat.answering === undefined;
@@ -3969,9 +4356,9 @@ async function run(
 	chat.savedRequest = !member && !jobTurn && !reader && about?.requester && chat.turn
 		? { ...about.requester, turnId: chat.turn.id, lifecycle: chat.lifecycle }
 		: undefined;
-	chat.messageIds = new Map();
-	chat.toolEntries = new Map();
-	if (!jobTurn) chat.captured = new Set();
+	chat.messageIds = new Map(adopted?.chat.messageIds);
+	chat.toolEntries = new Map(adopted?.chat.toolEntries);
+	if (!jobTurn) chat.captured = new Set(adopted?.chat.captured);
 	if (jobTurn) {
 		chat.job = jobTurn.job;
 		chat.jobOutput = undefined;
@@ -4004,6 +4391,7 @@ async function run(
 	let heldBinding = held?.binding;
 	let heldOwner = chat.owner;
 	let heldReferences = held ? new Map(chat.referenceCache) : undefined;
+	let handedOver = false;
 	try {
 		if (about?.authorize && !await about.authorize()) {
 			skipped = true;
@@ -4021,6 +4409,7 @@ async function run(
 			references,
 			!!member?.retry,
 			!jobTurn && command === undefined,
+			adopted?.handed.sessionId,
 		);
 		opened = repositoryOpened;
 		// Given once, with the session's first prompt.
@@ -4043,6 +4432,9 @@ async function run(
 		let turnContext: string | undefined;
 		if (jobTurn) {
 			prompt = jobTurn.prompt;
+		} else if (adopted) {
+			// Its client already has its prompt: the harness takes the turn it runs.
+			prompt = "Go on with the turn Chopin handed over.";
 		} else if (reader) {
 			// The backscroll and references are the writers' to take.
 			prompt = text;
@@ -4223,11 +4615,20 @@ async function run(
 		chat.captured = undefined;
 		chat.toolFinished = undefined;
 		chat.toolProgress = undefined;
+		chat.handable = undefined;
+		// Handed to the next process: the turn goes on there, so its session is neither kept nor
+		// ended here, and nothing of its end is said or done here.
+		handedOver = chat.handingOver?.held === true;
 		let kept = false;
 		try {
 			// A turn that failed, or whose link dropped under it, still leaves its open questions to the
 			// session: a member can answer them, and the client may come back for them.
-			if (opened && !chat.closed && !isolated) kept = retain(context, opened);
+			if (handedOver) {
+				opened?.binding.release();
+				if (chat.agent === opened?.session) chat.agent = undefined;
+				chat.owner = undefined;
+				kept = true;
+			} else if (opened && !chat.closed && !isolated) kept = retain(context, opened);
 			if (!kept) {
 				if (!isolated && chat.retained?.session === opened?.session) await chat.retained?.release();
 				else await opened?.session.destroy();
@@ -4278,16 +4679,18 @@ async function run(
 		chat.toolEntries = undefined;
 		chat.writing = undefined;
 		chat.tooling = undefined;
-		settle(
-			chat,
-			server,
-			room,
-			chat.stopCause ?? ending ?? (failed
-				? "the turn failed"
-				: turnController.signal.aborted
-				? "the turn was stopped"
-				: "the turn ended"),
-		);
+		if (!handedOver) {
+			settle(
+				chat,
+				server,
+				room,
+				chat.stopCause ?? ending ?? (failed
+					? "the turn failed"
+					: turnController.signal.aborted
+					? "the turn was stopped"
+					: "the turn ended"),
+			);
+		}
 		chat.stopCause = undefined;
 		if (jobTurn) {
 			chat.job = undefined;
@@ -4298,7 +4701,7 @@ async function run(
 		}
 		chat.jobToolNames = undefined;
 		chat.reader = undefined;
-		if (!isolated && context.sessionForks) {
+		if (!isolated && context.sessionForks && !handedOver) {
 			try {
 				await context.sessionForks.finishTurn(began.request, chat.entries.slice(firstEntry));
 			} catch (err) {
@@ -4338,7 +4741,7 @@ async function run(
 		 * cursor the next turn had just placed.
 		 */
 		clearTimeout(chat.lingering);
-		if (!chat.closed) {
+		if (!chat.closed && !handedOver) {
 			chat.lingering = setTimeout(() => {
 				chat.lingering = undefined;
 				Service.release(plan, server, room);
@@ -4361,6 +4764,15 @@ async function run(
 
 	if (persistenceError) {
 		stopAfterPersistenceFailure(chat, server, room);
+	}
+	if (adopted) {
+		forgetHandedTurn(adopted.handed);
+		adopted.done.resolve();
+	}
+	if (handedOver) {
+		// It runs on in the next process: nothing here waits on it, and nothing starts after it.
+		chat.busy = false;
+		return;
 	}
 	// One of Chopin's own turns that ran to its end lets orchestrated instructions stop the next.
 	if (chopins && !turnController.signal.aborted) chat.interruptions = undefined;
@@ -5158,6 +5570,8 @@ export function finished(
 	let { chat } = context;
 	let activity = tool(chat, id);
 	if (activity?.status !== "running") return;
+	// A read a hand-over cut short is run again by the process that takes the turn back.
+	if (chat.handingOver && READ_TOOLS.has(activity.name)) return;
 	let writes = WRITE_TOOLS.has(activity.name);
 	if (stopped && !writes) return;
 	if (!success || !writes) {
@@ -5467,6 +5881,8 @@ export async function close(chat: Chat): Promise<void> {
 		chat.handoffJob = undefined;
 	}
 	chat.waiting = [];
+	// A turn held open for its client stays with its hold: the Chat that opens next holds it again.
+	chat.adopting?.done.resolve();
 	chat.turnController?.abort();
 	chat.referenceCache.clear();
 	chat.bootstrapEntries = undefined;

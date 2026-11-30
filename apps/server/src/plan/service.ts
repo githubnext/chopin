@@ -48,6 +48,7 @@ import * as presence from "./presence";
 import * as edit from "./edit";
 import * as room from "./room";
 import * as Chat from "../chat/service";
+import { handedTurn } from "../harness/remote/handed-turns";
 import { validateReactions } from "../chat/reactions";
 import { restoreReferences } from "../chat/references";
 import { savedImages, savedRefusals } from "../chat/images";
@@ -1651,10 +1652,11 @@ export async function open(
 		presence: presence.create(),
 		questions: Questions.restore(sidecar.openQuestions),
 		comments: Comments.create(),
-		chat: {
-			...Chat.restore(sidecar.transcript, sidecar.initiativePaused, line),
+		// A turn the process before handed over is the root's alone: a child has no Chat.
+		chat: Chat.restore(sidecar.transcript, sidecar.initiativePaused, line, "", {
 			...(sidecar.transcriptSeq !== undefined ? { lastSeq: sidecar.transcriptSeq } : {}),
-		},
+			...(loaded.channel.parentChannelId ? {} : { handed: handedTurn(id) }),
+		}),
 		conversationPlan: sidecar.conversationPlan ?? restoreConversationPlan(undefined),
 		conversationPlanRetries: sidecar.conversationPlanRetries ?? [],
 		conversationPlanJobs: sidecar.conversationPlanJobs ?? [],

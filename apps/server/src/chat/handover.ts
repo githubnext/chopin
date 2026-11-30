@@ -1,0 +1,58 @@
+/**
+ * What Chat keeps of a Planner turn its process handed to the next one (`turn-handover`), for the
+ * next process to go on with it in the same entries, or to end it saying what its writes came to.
+ * Ids and small values only: the words of its reply are read back from the transcript, which the
+ * guard says is the one this was written beside.
+ */
+
+import { createHash } from "node:crypto";
+
+import type { Chat as Wire } from "@chopin/protocol";
+import type { Focus } from "./address";
+
+export type HandedChat = {
+	turn: Wire.Turn;
+	writing?: string;
+	tooling?: string;
+	/** The harness's text part ids and the entries they write into. */
+	messageIds: [string, string][];
+	/** The calls and the entries their rows are filed in. */
+	toolEntries: [string, string][];
+	/** The person's message the turn answers, when one began it. */
+	request?: { entryId: string; userId: string; claimantSessionId?: string; focus?: Focus };
+	answering?: string;
+	captured: string[];
+	/** The entries the turn wrote, by id. */
+	entries: string[];
+	/** What those entries held when the process that handed the turn over committed them (`guard`). */
+	guard: string;
+};
+
+/**
+ * What a turn's entries hold, as a digest: their words, and each call's state and report count.
+ * A transcript that did not commit what the process handing over had shows a different one, so the
+ * next process never goes on from a reply with a hole in it.
+ */
+export function guard(entries: readonly Wire.Entry[], ids: readonly string[]): string {
+	let wanted = new Set(ids);
+	let shown = entries.filter(entry => wanted.has(entry.id)).map(entry => [
+		entry.id,
+		entry.text,
+		(entry.tools ?? []).map(
+			tool => [tool.id, tool.name, tool.status, tool.rev ?? 0, tool.result ?? ""],
+		),
+	]);
+	return createHash("sha256").update(JSON.stringify([ids.length, shown])).digest("hex");
+}
+
+/** Whether a value read back from a hold is Chat's part of a handed-over turn. */
+export function handedChat(value: unknown): HandedChat | undefined {
+	if (typeof value !== "object" || value === null) return undefined;
+	let chat = value as Partial<HandedChat>;
+	if (
+		typeof chat.guard !== "string" || !Array.isArray(chat.entries) || !chat.turn
+		|| typeof chat.turn.id !== "string" || !Array.isArray(chat.messageIds)
+		|| !Array.isArray(chat.toolEntries) || !Array.isArray(chat.captured)
+	) return undefined;
+	return chat as HandedChat;
+}

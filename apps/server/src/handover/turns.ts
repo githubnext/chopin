@@ -1,7 +1,8 @@
 /**
  * What a stopping process does about the turns running now: it keeps serving, gives them until a
- * bound to finish, and cuts off those still running with a notice. A turn cut off is never run
- * again, because it may already have changed the document.
+ * bound to finish, and then hands each one it can to the next process, which takes it back (a remote
+ * client that offered `turn-handover`), and cuts off the rest with a notice. A turn cut off is never
+ * run again here, because it may already have changed the document.
  */
 export type Turns<Chat> = {
 	/** The chats with a turn running now. */
@@ -10,8 +11,13 @@ export type Turns<Chat> = {
 	interrupt(chat: Chat): void;
 	/** Resolves when the turn has ended. */
 	settled(chat: Chat): Promise<unknown>;
-	/** Called once, before the first turn is cut off. */
+	/** Called once, before the first turn is handed over or cut off. */
 	beforeInterrupt(): void;
+	/**
+	 * Hands the running turn to the next process instead of cutting it off, and says whether it did;
+	 * one it did not is cut off.
+	 */
+	handOver?(chat: Chat): Promise<boolean>;
 };
 
 export type TurnWait = {
@@ -30,14 +36,19 @@ export async function finishTurns<Chat>(turns: Turns<Chat>, wait: TurnWait): Pro
 	let running = turns.busy();
 	if (running.length === 0) return 0;
 	turns.beforeInterrupt();
-	for (let chat of running) turns.interrupt(chat);
+	let handed = await Promise.all(
+		running.map(chat => turns.handOver?.(chat).catch(() => false) ?? false),
+	);
+	let cut = running.filter((_, at) => !handed[at]);
+	if (cut.length === 0) return 0;
+	for (let chat of cut) turns.interrupt(chat);
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	await Promise.race([
-		Promise.allSettled(running.map(chat => turns.settled(chat))),
+		Promise.allSettled(cut.map(chat => turns.settled(chat))),
 		new Promise(resolve => {
 			timer = setTimeout(resolve, wait.settleMs ?? 2_000);
 		}),
 	]);
 	clearTimeout(timer);
-	return running.length;
+	return cut.length;
 }

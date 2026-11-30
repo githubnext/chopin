@@ -1,5 +1,6 @@
 import type { FullPlanner } from "../atomic/full";
 import type { HumanInput, HumanInputStatus } from "../atomic/human-input";
+import type { JsonValue, PlannerHeldTurn } from "../../storage/model";
 import type { AgentLink, RebuiltDocument } from "./link";
 
 /** What Chopin keeps for one Planner session whose model runs in an attached client. */
@@ -56,6 +57,19 @@ export type RemotePlanner =
 		 * reports and asks reaches the document.
 		 */
 		rebuilt?: RebuiltDocument;
+		/**
+		 * Set by the session for a client that offered `turn-handover`: hands its running turn to the
+		 * next process instead of ending it, calling `before` just before the turn ends here. Undefined
+		 * when it could not, and the turn is then cut as before.
+		 */
+		handOver?: (withinMs: number, before: () => void) => Promise<PlannerHeldTurn | undefined>;
+		/** Set by the session: what Chat needs to go on with the turn it handed over. */
+		handedChat?: (chat: JsonValue) => void;
+		/**
+		 * Set by the session: the turn it handed over cannot be kept for the next process, so its
+		 * client is told to abort it.
+		 */
+		abandonHandOver?: () => void;
 	};
 
 let planners = new Map<string, RemotePlanner>();

@@ -40,6 +40,29 @@ export const CHILD_TOOLS: ReadonlySet<string> = new Set([
 	"anchor_child",
 ]);
 
+/**
+ * The host tools that change nothing: running one again, or having run one, has no effect anyone
+ * can see. Every other tool, one this list does not name included, counts as a write.
+ */
+export const READ_TOOLS: ReadonlySet<string> = new Set([
+	"read_plan",
+	"read_reference",
+	"list_background_jobs",
+	"read_background_job",
+	"read_implementation_graph",
+	"list_children",
+	"read_child",
+	"list_investigations",
+	"read_investigation",
+	"read_decision_scope",
+	"read_repository_file",
+	"list_repository_tree",
+	"search_repository",
+	"repository_history",
+	"list_pull_requests",
+	"pull_request_read",
+]);
+
 export const INVESTIGATION_READS: ReadonlySet<string> = new Set([
 	"list_investigations",
 	"read_investigation",

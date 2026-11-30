@@ -30,6 +30,7 @@ import type { ActiveOwnerBinding } from "../agent/active-owner";
 import type { HostedRepository } from "../agent/repository";
 import type { DocumentRoom } from "../agent/tools";
 import type { RemoteWorkspace } from "../agent/planner";
+import type { JsonValue, PlannerHeldTurn } from "../storage/model";
 
 export type OpenError =
 	| GitHubToolsError
@@ -84,6 +85,11 @@ export type PlannerChannel = {
 	tellChat?: TellChat;
 	/** An answer to a reader's reaction: no tools, isolated on every harness. */
 	reader?: true;
+	/**
+	 * A remote session the process before handed over a running turn of (`turn-handover`), whose
+	 * client resumed it: the session is taken as it is, under its own id, never started again.
+	 */
+	adopt?: { sessionId: string };
 };
 
 export type PlannerChoice = { model?: string; thinkingLevel?: string };
@@ -149,6 +155,16 @@ export type PlannerSession = {
 	rebinding?: (wait: Promise<void>) => void;
 	/** Explicitly withdraws open questions held by this session (as when a person clicks Stop). */
 	withdrawInputs?: () => void;
+	/**
+	 * Hands the running turn to the next process instead of ending it, for a remote client that
+	 * offered `turn-handover`; `before` runs just before the turn ends here. Undefined when it could
+	 * not, and the turn is then cut as before.
+	 */
+	handOver?: (withinMs: number, before: () => void) => Promise<PlannerHeldTurn | undefined>;
+	/** Records what Chat needs to go on with the turn handed over, for the next process. */
+	handedChat?: (chat: JsonValue) => void;
+	/** The turn handed over cannot be kept for the next process: its client is told to abort it. */
+	abandonHandOver?: () => void;
 };
 
 export type PlannerSessionDependencies = {
@@ -310,7 +326,7 @@ export async function openPlannerSession(
 	let timeout: ReturnType<typeof setTimeout> | undefined;
 	try {
 		if (owner.signal.aborted) throw new Error("Planner owner unavailable");
-		let sessionId = crypto.randomUUID();
+		let sessionId = channel.adopt?.sessionId ?? crypto.randomUUID();
 		unregister = (deps.registerCredential ?? registerCredential)(
 			sessionId,
 			() => current.currentToken(),
@@ -398,7 +414,7 @@ export async function openPlannerSession(
 			void opening.then(late => late.destroy()).catch(() => {});
 			throw cause;
 		}
-		let { choice: _opened, ...callOptions } = channel;
+		let { choice: _opened, adopt: _adopt, ...callOptions } = channel;
 		let instructions = typeof channel.instructions === "function"
 			? channel.instructions(
 				workspace
@@ -450,6 +466,17 @@ export async function openPlannerSession(
 						suspended: () => remote.suspended === true,
 						shuttingDown: () => remote.stopping === true,
 						withdrawInputs: () => remote.withdrawInputs?.(),
+						handOver: async (withinMs: number, before: () => void) => {
+							let held = await remote.handOver?.(withinMs, before);
+							// The session goes on in the next process, which takes it under the same id.
+							if (held) {
+								unregisterRemote?.();
+								unregisterRemote = undefined;
+							}
+							return held;
+						},
+						handedChat: (chat: JsonValue) => remote.handedChat?.(chat),
+						abandonHandOver: () => remote.abandonHandOver?.(),
 					}
 					: {}),
 				stream: (prompt, abortSignal, choice, files, message, context) => {

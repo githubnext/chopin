@@ -166,11 +166,16 @@ function offersSubprotocol(request: Request): boolean {
 
 const SUPPORTED_FEATURES = new Set<string>(Object.values(AGENT_FEATURES));
 
-/** The supported features the request's `Chopin-Agent-Features` header names, if it has one. */
+/**
+ * The supported features the request's `Chopin-Agent-Features` header names, if it has one. A turn
+ * is handed over only to a client whose sessions outlive its link, so `turn-handover` is named only
+ * beside `resumable-sessions`.
+ */
 function requestedFeatures(request: Request): { features?: string[] } {
 	let header = request.headers.get(AGENT_FEATURES_HEADER);
 	if (header === null) return {};
 	let named = new Set(header.split(",").map(feature => feature.trim()));
+	if (!named.has(AGENT_FEATURES.resumableSessions)) named.delete(AGENT_FEATURES.turnHandover);
 	return { features: [...SUPPORTED_FEATURES].filter(feature => named.has(feature)) };
 }
 
@@ -392,6 +397,7 @@ export function agentLink(
 		revalidateEveryMs: hooks.revalidateEveryMs,
 		...(hooks.aiRetryMs === undefined ? {} : { aiRetryMs: hooks.aiRetryMs }),
 		features,
+		identity: { userId, ...(machineId ? { machineId } : {}) },
 		catalogChanged: () => {
 			if (channelId) hooks.catalogChanged?.(channelId, { userId, catalog: link.catalog });
 		},
