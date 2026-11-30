@@ -10,6 +10,7 @@ import {
 	rename,
 	rm,
 	stat,
+	statfs,
 	writeFile,
 } from "node:fs/promises";
 import { readFileSync, statSync } from "node:fs";
@@ -19,8 +20,8 @@ import {
 	BUILD_PACKAGES,
 	GUEST_PACKAGES,
 	type GuestPackage,
+	packageSources,
 	TOOLCHAIN_PACKAGES,
-	UBUNTU_ARCHIVE,
 } from "./guest-packages";
 import { type AgentImage, IMAGE_GUEST_PATH, NVX_RELEASE, type VmSpec } from "./nvx";
 import { holds, processStart, staleLock, type StartProbe } from "./workspace";
@@ -171,18 +172,59 @@ export async function installInputs(from: string, into?: string): Promise<string
 	return digest.digest("hex");
 }
 
+/** The version of glibc the C toolchain's development packages are for: the layer's own libc6's. */
+const GLIBC = TOOLCHAIN_PACKAGES.find(item => item.name === "libc6-dev")!.version;
+
+/**
+ * The lines of the build that stop it unless the layer unpacked at `$R` has the libc6 the C
+ * toolchain's glibc headers and objects are for: they are for its own glibc alone.
+ */
+export function layerGlibcCheck(): string[] {
+	return [
+		`L=$(sed -n '/^Package: libc6$/,/^$/s/^Version: //p' "$R/var/lib/dpkg/status")`,
+		`[ "$L" = "${GLIBC}" ] || { echo "chopin: the microVMs' Ubuntu layer has libc6 \${L:-(none)}, and this chopin's C toolchain is for libc6 ${GLIBC}. Update chopin." >&2; exit 1; }`,
+	];
+}
+
+/**
+ * Why `command` isn't a whole install command, which the build runs as one of its lines: it ends
+ * with a continuation or an operator that the next one would finish, or starts a here-document it
+ * doesn't end. Undefined for a whole one.
+ */
+export function incompleteCommand(command: string): string | undefined {
+	let end = command.trimEnd();
+	if (end.endsWith("\\")) return "ends with \\, which continues it on the next line";
+	let operator = /(&&|\|\||\|)$/.exec(end)?.[1];
+	if (operator) return `ends with ${operator}, which the next command would finish`;
+	let lines = command.split("\n");
+	for (let [at, line] of lines.entries()) {
+		for (let match of line.matchAll(/(?<!<)<<(-?)\s*(['"]?)([A-Za-z_][\w.-]*)\2/g)) {
+			let [, dash, , word] = match;
+			let rest = lines.slice(at + 1).map(each => dash ? each.replace(/^\t+/, "") : each);
+			if (!rest.includes(word!)) return `starts a here-document (<<${word}) it doesn't end`;
+		}
+	}
+	return undefined;
+}
+
 /**
  * The install commands as the build's shell runs them, one after another in the same shell, each
- * stopping the build when it ends in failure. `set -e` alone doesn't: it lets the shell go on past
- * an `&&` list whose first steps failed, and the image would be made without what they install.
+ * stopping the build when it ends in failure, and a pipe when any of its commands fails (`curl … |
+ * sh` whose download failed). `set -e` alone doesn't: it lets the shell go on past an `&&` list
+ * whose first steps failed, and the image would be made without what they install. The build says
+ * which command it stopped at as it exits.
  */
 export function installCommands(install: readonly string[]): string[] {
-	return install.flatMap((command, at) => [
-		command,
-		`chopin_status=$?; [ "$chopin_status" -eq 0 ] || { echo "chopin: install command ${
-			at + 1
-		} of ${install.length} failed (exit $chopin_status)" >&2; exit "$chopin_status"; }`,
-	]);
+	return [
+		"set -o pipefail",
+		`trap 'chopin_exit=$?; [ "$chopin_exit" -eq 0 ] || [ -z "\${chopin_at:-}" ] || echo "chopin: install command $chopin_at of ${install.length} failed (exit $chopin_exit)" >&2' EXIT`,
+		...install.flatMap((command, at) => [
+			`chopin_at=${at + 1}`,
+			command,
+			'chopin_status=$?; [ "$chopin_status" -eq 0 ] || exit "$chopin_status"',
+		]),
+		"chopin_at=",
+	];
 }
 
 /**
@@ -203,9 +245,11 @@ export function buildScript(recipe: ImageRecipe, user: GuestUser, uuid: string):
 		'T="$B/tools"',
 		'tools() { LD_LIBRARY_PATH="$T/usr/lib/x86_64-linux-gnu:$T/lib/x86_64-linux-gnu" "$@"; }',
 		'tools "$T/usr/bin/fsck.erofs" --extract="$R" /in/base.erofs',
-		// The C toolchain at its own paths, and the links its packages' scripts would make.
-		'for deb in /in/toolchain/*.deb; do dpkg-deb -x "$deb" "$R"; done',
-		'ln -sf gcc "$R/usr/bin/cc" && ln -sf c89-gcc "$R/usr/bin/c89" && ln -sf c99-gcc "$R/usr/bin/c99"',
+		...layerGlibcCheck(),
+		// The C toolchain at its own paths, recorded in the image's dpkg status as apt would record
+		// it, and the links its packages' scripts would make.
+		'for deb in /in/toolchain/*.deb; do dpkg-deb -x "$deb" "$R"; { echo; dpkg-deb -f "$deb" | sed "1a Status: install ok installed"; } >> "$R/var/lib/dpkg/status"; done',
+		'ln -sf gcc "$R/usr/bin/cc" && ln -sf c89-gcc "$R/usr/bin/c89" && ln -sf c99-gcc "$R/usr/bin/c99" && ln -sf g++ "$R/usr/bin/c++"',
 		'tar -xzf /in/node.tar.gz --strip-components=1 -C "$A/node"',
 		'for deb in /in/sys/*.deb; do dpkg-deb -x "$deb" "$A/sys"; done',
 		`export PATH="$A/bin:$A/node/bin:$A/sys/usr/bin:$PATH"`,
@@ -230,6 +274,18 @@ export function buildScript(recipe: ImageRecipe, user: GuestUser, uuid: string):
 	].join("\n");
 }
 
+/**
+ * How an image's build holds what it writes: on a sparse disk of its own, not in its memory, so a
+ * large install isn't limited by it. `chopin status --json` says it (`sandbox.imageBuild`).
+ */
+export const IMAGE_BUILD = "disk";
+
+/**
+ * What the host must have free where the state directory is before an image is built: its disk is
+ * sparse, so takes what the build writes, the unpacked layer and installs, and the image it makes.
+ */
+export const BUILD_ROOM_BYTES = 10 * 1024 ** 3;
+
 /** Runs one microVM to its end; resolves with its exit code and what it printed. */
 export type VmRunner = (spec: VmSpec) => Promise<{ code: number | null; output: string }>;
 
@@ -240,22 +296,49 @@ async function sha256(path: string) {
 	return createHash("sha256").update(await readFile(path)).digest("hex");
 }
 
-/** `<base>/images/cache/<sha256>`, fetched once and checked. */
-async function cached(base: string, url: string, digest: string, download: Downloader) {
+/** How many times a download's sources are tried, and how much longer it waits before each. */
+const FETCH_ROUNDS = 3;
+const FETCH_WAIT_MS = 3_000;
+
+/**
+ * `<base>/images/cache/<sha256>`, fetched once from the first of `urls` that has it whole, and
+ * checked. The archive's snapshot service answers 5xx now and then under load, so the sources are
+ * tried again, in order, a few times.
+ */
+async function cached(
+	base: string,
+	urls: string | string[],
+	digest: string,
+	download: Downloader,
+) {
 	let folder = join(base, "images", "cache");
 	await mkdir(folder, { recursive: true, mode: 0o700 });
 	let path = join(folder, digest);
 	if (await stat(path).then(() => true, () => false) && await sha256(path) === digest) return path;
 	let partial = `${path}.${randomBytes(4).toString("hex")}.part`;
+	let failures: string[] = [];
 	try {
-		await download(url, partial);
-		let got = await sha256(partial);
-		if (got !== digest) throw new Error(`${url} isn't what chopin pins: its SHA-256 is ${got}.`);
-		await rename(partial, path);
+		for (let round = 0; round < FETCH_ROUNDS; round++) {
+			if (round) await Bun.sleep(FETCH_WAIT_MS * round);
+			failures = [];
+			for (let url of typeof urls === "string" ? [urls] : urls) {
+				try {
+					await download(url, partial);
+					let got = await sha256(partial);
+					if (got !== digest) {
+						throw new Error(`${url} isn't what chopin pins: its SHA-256 is ${got}.`);
+					}
+					await rename(partial, path);
+					return path;
+				} catch (error) {
+					failures.push(error instanceof Error ? error.message : String(error));
+				}
+			}
+		}
 	} finally {
 		await rm(partial, { force: true });
 	}
-	return path;
+	throw new Error(failures.join(" "));
 }
 
 async function fetched(
@@ -266,7 +349,7 @@ async function fetched(
 ) {
 	await mkdir(folder, { recursive: true });
 	for (let item of items) {
-		let path = await cached(base, UBUNTU_ARCHIVE + item.path, item.sha256, download);
+		let path = await cached(base, packageSources(item), item.sha256, download);
 		await copyFile(path, join(folder, `${item.name}.deb`));
 	}
 }
@@ -684,7 +767,21 @@ export function vmBuilder(options: {
 					}
 					shares.push({ host: copy, guest: INSTALL_FROM, mode: "ro" });
 				}
-				// Its own, and gone with the build folder, whatever the build leaves on it.
+				// Its own, and gone with the build folder, whatever the build leaves on it. Sparse, it
+				// takes on the host what the build writes, which a build of large installs needs room for.
+				let room = await statfs(building).then(
+					({ bavail, bsize }) => bavail * bsize,
+					() => Infinity,
+				);
+				if (room < BUILD_ROOM_BYTES) {
+					throw new Error(
+						`Couldn't build ${job.name}: ${options.base} has ${
+							(room / 1024 ** 3).toFixed(1)
+						} GB free, and building an image needs about ${
+							BUILD_ROOM_BYTES / 1024 ** 3
+						} GB. Free some space there, then run this command again.`,
+					);
+				}
 				let disk = join(building, "root.disk");
 				await options.makeDisk(disk);
 				let proxy = `http://10.0.0.1:${options.proxyPort}`;

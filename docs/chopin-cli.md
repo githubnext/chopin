@@ -168,7 +168,7 @@ To run another ACP-compatible agent, provide its command after `--` (including a
 chopin connect --install 'npm install -g my-agent' -- my-agent --acp
 ```
 
-Each `--install` line runs in the image's build shell, one after another, and the build stops at the first one that fails. Every image has a C toolchain (`gcc`, `binutils`, `libc6-dev`, `make` and `pkg-config`), so install commands and agents can build native code. Install a custom Planner command the same way with `--planner-install`. `chopin connect` builds both images up front before reporting **Connected** (sharing one image when `--install` and `--planner-install` match).
+Each `--install` is one whole command (not one ending with `\`, `&&`, `||` or `|`), run in the image's build shell one after another, and the build stops at the first one that fails. Every image has a C and C++ toolchain (`gcc`, `g++`, `binutils`, `libc6-dev`, `make` and `pkg-config`) for agents to build native code at run time; `--install` commands run before it is there, and there is no Python. Install a custom Planner command the same way with `--planner-install`. `chopin connect` builds both images up front before reporting **Connected** (sharing one image when `--install` and `--planner-install` match).
 
 Image builds reach the network only through Chopin's proxy with no host credentials. To include private packages, pack or download them on the host first and share that folder read-only at `/install-from` during the build (never mounted in running jobs):
 

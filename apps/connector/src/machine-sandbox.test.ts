@@ -42,3 +42,23 @@ test("connect says each image it builds, and that the Planner's is built now so 
 			+ "once).",
 	);
 });
+
+test("an --install or --planner-install that isn't a whole command is refused before anything is built, naming it and why", () => {
+	expect(() =>
+		machineRecipes({ command: ["my-agent"], install: ["curl -fsSL https://example.com/a.sh |"] })
+	).toThrow(
+		'--install "curl -fsSL https://example.com/a.sh |" isn\'t a whole command: it ends with |, '
+			+ "which the next command would finish. Give each --install one complete command, joining "
+			+ "the lines of a longer one with ; or &&.",
+	);
+	expect(() =>
+		machineRecipes({
+			command: ["my-agent"],
+			install: ["npm install -g my-agent"],
+			plannerCommand: ["my-planner"],
+			plannerInstall: ["cat > /tmp/p <<EOF"],
+		})
+	).toThrow(
+		'--planner-install "cat > /tmp/p <<EOF" isn\'t a whole command: it starts a here-document',
+	);
+});

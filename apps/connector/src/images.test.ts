@@ -13,6 +13,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { TOOLCHAIN_PACKAGES } from "./guest-packages";
 import {
 	buildScript,
 	builtInRecipe,
@@ -21,8 +22,10 @@ import {
 	imageKey,
 	type ImageRecipe,
 	imageStore,
+	incompleteCommand,
 	installCommands,
 	installInputs,
+	layerGlibcCheck,
 	pruneImages,
 } from "./images";
 
@@ -475,29 +478,86 @@ describe("an image's install commands", () => {
 	}
 
 	test.skipIf(process.platform === "win32")(
-		"a failure anywhere in a command stops the build there, an && list's first step included, saying which",
+		"a failure anywhere in a command stops the build there, saying which: a command, an && list's first step, a pipe's first command",
 		async () => {
 			let failed = await ran(["touch first", "false && touch skipped", "touch after"]);
-			expect(failed.code).not.toBe(0);
+			expect(failed.code).toBe(1);
 			expect(failed.left).toEqual(["first"]);
-			expect(failed.stderr).toContain("install command 2 of 3 failed");
-			expect((await ran(["touch first; false; touch skipped", "touch after"])).left).toEqual([
-				"first",
+			expect(failed.stderr).toBe("chopin: install command 2 of 3 failed (exit 1)\n");
+			let plain = await ran(["touch first", "exit 3", "touch after"]);
+			expect([plain.code, plain.left]).toEqual([3, ["first"]]);
+			expect(plain.stderr).toBe("chopin: install command 2 of 3 failed (exit 3)\n");
+			// As `curl … | sh` whose download failed: sh ran on nothing, and succeeded.
+			let piped = await ran(["false | cat", "touch after"]);
+			expect([piped.code, piped.left]).toEqual([1, []]);
+			expect(piped.stderr).toBe("chopin: install command 1 of 2 failed (exit 1)\n");
+			let listed = await ran(["touch first; false; touch skipped", "touch after"]);
+			expect([listed.left, listed.stderr]).toEqual([
+				["first"],
+				"chopin: install command 1 of 2 failed (exit 1)\n",
 			]);
 		},
 	);
 
 	test.skipIf(process.platform === "win32")(
-		"commands that succeed all run, in one shell, so a cd or a variable carries to the next",
+		"commands that succeed all run, in one shell, so a cd or a variable carries to the next, and say nothing",
 		async () => {
 			let done = await ran(["mkdir sub && cd sub", "touch inside", "X=set", 'touch "$X"']);
-			expect(done.code).toBe(0);
+			expect([done.code, done.stderr]).toEqual([0, ""]);
 			expect(done.left).toEqual(["sub", "sub/inside", "sub/set"]);
 			let { left } = await ran(["mkdir sub", "cd sub && touch inside # a comment"]);
 			expect(left).toEqual(["sub", "sub/inside"]);
+			// What fails after the install commands is the build's own failure, not theirs.
+			let script = ["set -eu", ...installCommands(["true"]), "exit 4"].join("\n");
+			let after = spawnSync("/bin/sh", ["-c", script], { encoding: "utf8" });
+			expect([after.status, after.stderr]).toEqual([4, ""]);
 		},
 	);
+
+	test("an install command must be whole: one that a next line would finish is refused, saying why", () => {
+		expect(incompleteCommand("npm install -g a && \\")).toBe(
+			"ends with \\, which continues it on the next line",
+		);
+		for (let operator of ["&&", "||", "|"]) {
+			expect(incompleteCommand(`curl -fsSL https://example.com/install.sh ${operator}  `)).toBe(
+				`ends with ${operator}, which the next command would finish`,
+			);
+		}
+		expect(incompleteCommand("cat > /tmp/a <<EOF")).toBe(
+			"starts a here-document (<<EOF) it doesn't end",
+		);
+		expect(incompleteCommand("cat > /tmp/a <<'EOF'\nhello\nEOF")).toBeUndefined();
+		expect(incompleteCommand("cat > /tmp/a <<-EOF\n\thello\n\tEOF")).toBeUndefined();
+		expect(incompleteCommand('grep -q x <<< "$X" || true')).toBeUndefined();
+		expect(incompleteCommand("npm install -g a && npm install -g b")).toBeUndefined();
+	});
 });
+
+test.skipIf(process.platform === "win32")(
+	"a build whose layer's libc6 isn't the one the C toolchain is for stops at once, saying both",
+	async () => {
+		let glibc = TOOLCHAIN_PACKAGES.find(item => item.name === "libc6-dev")!.version;
+		let built = async (libc6?: string) => {
+			let root = await mkdtemp(join(scratch, "layer-"));
+			await mkdir(join(root, "var", "lib", "dpkg"), { recursive: true });
+			let status = [
+				"Package: libc-bin\nStatus: install ok installed\nVersion: 9.9\n",
+				...libc6 ? [`Package: libc6\nStatus: install ok installed\nVersion: ${libc6}\n`] : [],
+			];
+			await writeFile(join(root, "var", "lib", "dpkg", "status"), status.join("\n"));
+			let script = ["set -eu", `R=${root}`, ...layerGlibcCheck(), "echo built"].join("\n");
+			let done = spawnSync("/bin/sh", ["-c", script], { encoding: "utf8" });
+			return [done.status, done.stdout, done.stderr];
+		};
+		expect(await built(glibc)).toEqual([0, "built\n", ""]);
+		expect(await built("2.44-1ubuntu1")).toEqual([
+			1,
+			"",
+			`chopin: the microVMs' Ubuntu layer has libc6 2.44-1ubuntu1, and this chopin's C toolchain is for libc6 ${glibc}. Update chopin.\n`,
+		]);
+		expect((await built())[2]).toContain("has libc6 (none)");
+	},
+);
 
 describe("builtInRecipe and buildScript for curl-installed Atomic", () => {
 	test("atomic-acp installs the native Atomic binary via curl and links it relatively alongside atomic-acp", () => {
