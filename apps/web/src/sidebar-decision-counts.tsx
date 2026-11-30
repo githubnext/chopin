@@ -15,15 +15,27 @@ export const CATALOGUE_SETTLE_MS = 250;
 
 export default function SidebarDecisionCounts({
 	archived,
+	onCards,
+	onCatalogueChanged,
 	onCounts,
+	onReconnect,
 	onSnapshot,
+	onUnwatched,
 	priorityRepositoryId,
 	projects,
 	refreshProject,
 	resync,
 }: {
 	archived: boolean;
+	/** A document's open decision cards changed. */
+	onCards?: (change: Sidebar.Cards) => void;
+	/** A shown repository's documents changed, after the burst settles. */
+	onCatalogueChanged?: () => void;
 	onCounts: (counts: Sidebar.Decisions) => void;
+	/** The socket came back: frames sent while it was away were missed. */
+	onReconnect?: () => void;
+	/** The server stopped watching these repositories: GitHub refused the person on a recheck. */
+	onUnwatched?: (repositoryIds: string[]) => void;
 	onSnapshot: (snapshot: Sidebar.Snapshot) => void;
 	priorityRepositoryId?: string;
 	projects: ProjectDocuments[];
@@ -37,6 +49,8 @@ export default function SidebarDecisionCounts({
 	);
 	let latestProjects = useRef(projects);
 	latestProjects.current = projects;
+	let catalogueChanged = useRef(onCatalogueChanged);
+	catalogueChanged.current = onCatalogueChanged;
 	let catalogueTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
 	useEffect(() => {
 		let timers = catalogueTimers.current;
@@ -60,13 +74,37 @@ export default function SidebarDecisionCounts({
 					value.project.repositoryId === change.repositoryId
 				);
 				if (shown) refreshProject(shown.project);
+				catalogueChanged.current?.();
 			}, CATALOGUE_SETTLE_MS),
 		);
 	}, [refreshProject]);
+	// Repositories the server refused to watch: their open cards leave the inbox, which reads its
+	// list again once one is watched after all.
+	let refused = useRef(new Set<string>());
+	let watched = useCallback((reply: Sidebar.Watched) => {
+		if (reply.refused.length > 0) {
+			for (let repositoryId of reply.refused) refused.current.add(repositoryId);
+			onUnwatched?.(reply.refused);
+		}
+		let back = reply.watched.filter(repositoryId => refused.current.delete(repositoryId));
+		if (back.length > 0) catalogueChanged.current?.();
+	}, [onUnwatched]);
+	let unwatched = useCallback((repositoryIds: string[]) => {
+		// Read again over HTTP, which says what the person may see of them now.
+		for (let repositoryId of repositoryIds) {
+			let shown = latestProjects.current.find(value => value.project.repositoryId === repositoryId);
+			if (shown) refreshProject(shown.project);
+		}
+		onUnwatched?.(repositoryIds);
+	}, [onUnwatched, refreshProject]);
 	let resyncDecisions = useSidebarDecisions(decisionWatch.watched, {
+		onCards,
 		onCounts,
 		onSnapshot,
 		onCatalogue,
+		onReconnect,
+		onUnwatched: unwatched,
+		onWatched: watched,
 	});
 	useEffect(() => {
 		resync.current = resyncDecisions;
@@ -76,6 +114,10 @@ export default function SidebarDecisionCounts({
 	}, [resync, resyncDecisions]);
 	let unwatchedProjects = useRef(decisionWatch.unwatched);
 	unwatchedProjects.current = decisionWatch.unwatched;
+	// The socket says nothing of repositories it does not watch (past its limit, or every one while
+	// the archive is shown), so the inbox reads its list again on the same beat.
+	let unheard = useRef(false);
+	unheard.current = archived || decisionWatch.unwatched.length > 0;
 	let fallbackAfter = useRef<string | undefined>(undefined);
 	let fallbackRefreshedAt = useRef(0);
 	useEffect(() => {
@@ -83,6 +125,10 @@ export default function SidebarDecisionCounts({
 			if (document.visibilityState !== "visible") return;
 			let now = Date.now();
 			if (now - fallbackRefreshedAt.current < UNWATCHED_REFRESH_MS / 2) return;
+			if (unheard.current) {
+				fallbackRefreshedAt.current = now;
+				catalogueChanged.current?.();
+			}
 			let batch = fallbackRefreshBatch(unwatchedProjects.current, fallbackAfter.current);
 			if (batch.length === 0) return;
 			fallbackRefreshedAt.current = now;

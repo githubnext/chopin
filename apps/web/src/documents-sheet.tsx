@@ -30,6 +30,9 @@ import {
 	recentDocuments,
 } from "./documents-sheet-model";
 import { canManageProject, documentDestination } from "./navigation-model";
+import { DecisionRows, SidebarModeSwitch, switchCount } from "./decisions/decision-list";
+import { filterCards } from "./decisions/inbox-model";
+import { decisionPath } from "./decisions/inbox-path";
 
 import "./phone-sheets.css";
 
@@ -38,23 +41,29 @@ import type * as Api from "./api";
 import type { ProjectDocuments } from "./document-actions";
 import type { DocumentAction } from "./document-actions-menu";
 import type { DocumentCreationPhase } from "./use-document-creation";
+import type { SidebarDecisions } from "./decisions/decision-list";
+import type { SidebarMode } from "./decisions/sidebar-mode";
 
 type Page = "documents" | "archived";
 
 /** The sheet's inline filter, a field people find by its edge. The design audit shows it in place. */
 export function DocumentsSheetSearch(
-	{ onQuery, query }: { onQuery: (query: string) => void; query: string },
+	{ label = "Search documents", onQuery, query }: {
+		label?: string;
+		onQuery: (query: string) => void;
+		query: string;
+	},
 ) {
 	return (
 		<label className="documents-sheet-search">
 			<SearchIcon aria-hidden="true" size={16} />
-			<span className="sr-only">Search documents</span>
+			<span className="sr-only">{label}</span>
 			<input
 				autoComplete="off"
 				className="field"
 				enterKeyHint="search"
 				onChange={event => onQuery(event.target.value)}
-				placeholder="Search documents"
+				placeholder={label}
 				type="search"
 				value={query}
 			/>
@@ -73,6 +82,7 @@ export function DocumentsSheet(
 		aiAccountsCurrent,
 		catalogueMode,
 		currentDocumentId,
+		decisions,
 		machinesCurrent,
 		onAddProject,
 		onCatalogueModeChange,
@@ -81,17 +91,21 @@ export function DocumentsSheet(
 		onLoadMore,
 		onNavigate,
 		onOpenChange,
+		onSidebarModeChange,
 		onSignOut,
 		open,
 		opener,
 		pendingCreations,
 		projects,
+		sidebarMode = "projects",
 		user,
 	}: {
 		activeRepositoryId?: string;
 		aiAccountsCurrent?: boolean;
 		catalogueMode: "active" | "archived";
 		currentDocumentId?: string;
+		/** The open decisions the sheet lists in Decisions mode. */
+		decisions?: SidebarDecisions;
 		/** /machines is open, so the Machines row is the current page. */
 		machinesCurrent?: boolean;
 		onAddProject: () => void;
@@ -101,11 +115,13 @@ export function DocumentsSheet(
 		onLoadMore: (entry: ProjectDocuments) => void;
 		onNavigate: (documentId: string, path: string) => void;
 		onOpenChange: (open: boolean) => void;
+		onSidebarModeChange?: (mode: SidebarMode) => void;
 		onSignOut: () => void;
 		open: boolean;
 		opener: RefObject<HTMLButtonElement | null>;
 		pendingCreations: ReadonlyMap<string, DocumentCreationPhase>;
 		projects: ProjectDocuments[];
+		sidebarMode?: SidebarMode;
 		user: Api.User;
 	},
 ) {
@@ -134,7 +150,9 @@ export function DocumentsSheet(
 		?? sorted.find(value => value.project.available)
 		?? sorted[0];
 
+	let decisionsMode = sidebarMode === "decisions" && !!decisions;
 	let showPage = (next: Page) => {
+		if (next === "archived" && decisionsMode) onSidebarModeChange?.("projects");
 		setPage(next);
 		onCatalogueModeChange(next === "archived" ? "archived" : "active");
 		requestAnimationFrame(() =>
@@ -307,23 +325,14 @@ export function DocumentsSheet(
 								inert={page !== "documents"}
 							>
 								<header className="documents-sheet-head">
-									<button
-										aria-controls={switching ? projectListId : undefined}
-										aria-expanded={switching}
-										aria-label={`Project: ${label}`}
-										className="documents-sheet-project"
-										onClick={() => setSwitching(value => !value)}
-										type="button"
-									>
-										<DocumentIcon aria-hidden="true" />
-										<span className="truncate">{label}</span>
-										<ChevronIcon
-											aria-hidden="true"
-											className="documents-sheet-project-chevron"
-											data-open={switching || undefined}
-											size={16}
+									{decisions && onSidebarModeChange && (
+										<SidebarModeSwitch
+											count={switchCount(decisions)}
+											mode={decisionsMode ? "decisions" : "projects"}
+											onMode={onSidebarModeChange}
+											placement="sheet"
 										/>
-									</button>
+									)}
 									<Drawer.Close
 										aria-label="Close documents"
 										className="phone-sheet-close"
@@ -332,7 +341,28 @@ export function DocumentsSheet(
 										<CloseIcon aria-hidden="true" size={16} />
 									</Drawer.Close>
 								</header>
-								{switching && (
+								{!decisionsMode && (
+									<div className="documents-sheet-head">
+										<button
+											aria-controls={switching ? projectListId : undefined}
+											aria-expanded={switching}
+											aria-label={`Project: ${label}`}
+											className="documents-sheet-project"
+											onClick={() => setSwitching(value => !value)}
+											type="button"
+										>
+											<DocumentIcon aria-hidden="true" />
+											<span className="truncate">{label}</span>
+											<ChevronIcon
+												aria-hidden="true"
+												className="documents-sheet-project-chevron"
+												data-open={switching || undefined}
+												size={16}
+											/>
+										</button>
+									</div>
+								)}
+								{switching && !decisionsMode && (
 									<ul aria-label="Projects" className="documents-sheet-projects" id={projectListId}>
 										{sorted.map(value => {
 											let selected = value === entry;
@@ -366,9 +396,32 @@ export function DocumentsSheet(
 										</li>
 									</ul>
 								)}
-								<DocumentsSheetSearch onQuery={setQuery} query={query} />
+								{decisionsMode && decisions
+									? (
+										<DocumentsSheetSearch
+											label="Search decisions"
+											onQuery={decisions.onQuery}
+											query={decisions.query}
+										/>
+									)
+									: <DocumentsSheetSearch onQuery={setQuery} query={query} />}
 								<div className="documents-sheet-scroll">
-									{recents.length > 0 && (
+									{decisionsMode && decisions && (
+										<DecisionRows
+											cards={filterCards(decisions.cards, decisions.query)}
+											currentKey={decisions.currentKey}
+											onOpen={card => onNavigate(card.channelId, decisionPath(card))}
+											onPages={decisions.onPages}
+											onRetry={decisions.onRetry}
+											pages={decisions.pages}
+											placement="sheet"
+											query={decisions.query}
+											status={decisions.status}
+											total={decisions.cards.length}
+											unseen={decisions.unseen}
+										/>
+									)}
+									{!decisionsMode && recents.length > 0 && (
 										<section aria-label="Recent" className="documents-sheet-section" data-recent="">
 											<h3 className="documents-sheet-heading">Recent</h3>
 											<ul className="documents-sheet-recents">
@@ -391,10 +444,12 @@ export function DocumentsSheet(
 											</ul>
 										</section>
 									)}
-									<section aria-label="Documents" className="documents-sheet-section">
-										{recents.length > 0 && <h3 className="documents-sheet-heading">Documents</h3>}
-										{tree(false)}
-									</section>
+									{!decisionsMode && (
+										<section aria-label="Documents" className="documents-sheet-section">
+											{recents.length > 0 && <h3 className="documents-sheet-heading">Documents</h3>}
+											{tree(false)}
+										</section>
+									)}
 									<ul className="documents-sheet-list documents-sheet-footer-list">
 										<li className="documents-sheet-row">
 											<button
@@ -430,7 +485,7 @@ export function DocumentsSheet(
 										</li>
 									</ul>
 								</div>
-								{project && canManage && (
+								{project && canManage && !decisionsMode && (
 									<div className="documents-sheet-actions">
 										<button
 											aria-busy={!!phase}

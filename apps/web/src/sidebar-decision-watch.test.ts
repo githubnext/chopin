@@ -13,6 +13,7 @@ import {
 	retryDelay,
 	settleDecisionWatch,
 	takeResyncs,
+	unwatchedDecisionWatch,
 } from "./sidebar-decision-watch";
 
 import type { Sidebar } from "@chopin/protocol";
@@ -184,6 +185,26 @@ describe("sidebar decision watch plans", () => {
 			60_000,
 			60_000,
 		]);
+	});
+});
+
+describe("sidebar decision watch, dropped by the server", () => {
+	it("keeps a repository the access recheck dropped refused, so it is not watched again", () => {
+		let plan = planDecisionWatch(new Map(), [repository("one"), repository("two")]);
+		let ledger = settleAll(plan, frame => watched(frame.map(value => value.repositoryId)));
+		ledger = unwatchedDecisionWatch(ledger, ["R_one", "R_unknown"]);
+		expect(ledger.get("R_one")?.status).toBe("refused");
+		expect(ledger.get("R_two")?.status).toBe("watched");
+		expect(ledger.has("R_unknown")).toBe(false);
+		let again = planDecisionWatch(ledger, [repository("one", ["new"]), repository("two")]);
+		expect(again.frames).toEqual([]);
+		// Shown again after it left the sidebar, it is checked afresh.
+		let shown = planDecisionWatch(planDecisionWatch(ledger, [repository("two")]).ledger, [
+			repository("one"),
+			repository("two"),
+		]);
+		expect(shown.frames.flatMap(frame => frame.repositories.map(value => value.repositoryId)))
+			.toEqual(["R_one"]);
 	});
 });
 

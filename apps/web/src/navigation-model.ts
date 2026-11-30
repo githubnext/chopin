@@ -14,6 +14,7 @@ export type NavigationRoute =
 	| { page: "repository"; owner: string; repository: string }
 	| { page: "machines" }
 	| { page: "ai-accounts" }
+	| { page: "decisions"; channelId?: string; cardId?: string }
 	| { page: "missing" };
 
 export const NAVIGATION_INLINE_MIN = 1198;

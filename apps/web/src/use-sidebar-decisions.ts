@@ -9,6 +9,7 @@ import {
 	retryDelay,
 	settleDecisionWatch,
 	takeResyncs,
+	unwatchedDecisionWatch,
 } from "./sidebar-decision-watch";
 import { Wire } from "./wire";
 
@@ -20,6 +21,14 @@ type Handlers = {
 	onSnapshot: (snapshot: Sidebar.Snapshot) => void;
 	/** A watched repository's documents changed: one was created, renamed, archived, restored or deleted. */
 	onCatalogue: (change: Sidebar.Catalogue) => void;
+	/** A document's open decision cards changed, which the Decisions inbox reads again. */
+	onCards?: (change: Sidebar.Cards) => void;
+	/** The socket is back after a loss: anything sent meanwhile was missed. */
+	onReconnect?: () => void;
+	/** A recheck of the person's access dropped these repositories. */
+	onUnwatched?: (repositoryIds: string[]) => void;
+	/** The server answered a watch: which repositories it watches, refused or couldn't check. */
+	onWatched?: (reply: Sidebar.Watched) => void;
 };
 
 /**
@@ -46,6 +55,7 @@ export function useSidebarDecisions(
 	let retryTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 	let resyncs = useRef<ResyncQueue>(emptyResyncQueue());
 	let resyncTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+	let connections = useRef(0);
 
 	useEffect(() => {
 		let socket = new Wire({
@@ -58,7 +68,10 @@ export function useSidebarDecisions(
 				retryTimer.current = undefined;
 				clearTimeout(resyncTimer.current);
 				resyncTimer.current = undefined;
-				if (status === "connected") setConnection(current => current + 1);
+				if (status === "connected") {
+					setConnection(current => current + 1);
+					if (connections.current++ > 0) latestHandlers.current.onReconnect?.();
+				}
 			},
 		});
 		let unsubscribe = [
@@ -70,6 +83,13 @@ export function useSidebarDecisions(
 			}),
 			socket.on<Sidebar.Catalogue>("sidebar:catalogue", frame => {
 				latestHandlers.current.onCatalogue(frame);
+			}),
+			socket.on<Sidebar.Cards>("sidebar:cards", frame => {
+				latestHandlers.current.onCards?.(frame);
+			}),
+			socket.on<Sidebar.Unwatched>("sidebar:unwatched", frame => {
+				ledger.current = unwatchedDecisionWatch(ledger.current, frame.repositoryIds);
+				latestHandlers.current.onUnwatched?.(frame.repositoryIds);
 			}),
 		];
 		setWire(socket);
@@ -96,6 +116,7 @@ export function useSidebarDecisions(
 				.then(reply => {
 					if (generation.current !== sentIn) return;
 					ledger.current = settleDecisionWatch(ledger.current, frame, reply);
+					if (reply) latestHandlers.current.onWatched?.(reply);
 					if (!awaitingRetry(ledger.current)) {
 						retryAttempts.current = 0;
 						return;

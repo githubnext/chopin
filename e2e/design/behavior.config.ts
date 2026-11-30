@@ -17,6 +17,7 @@ export default defineConfig<DesignOptions>({
 		"cursors.e2e.ts",
 		"contrast.e2e.ts",
 		"diagram-contrast.e2e.ts",
+		"decisions-inbox.e2e.ts",
 	],
 	workers: 2,
 	outputDir: "../test-results/design-behavior",

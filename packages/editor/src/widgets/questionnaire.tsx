@@ -100,6 +100,11 @@ function definition(value: Questionnaire) {
 
 export type QuestionnaireCardProps = {
 	value: Questionnaire;
+	/**
+	 * Answered from outside its document (the Decisions inbox), whose route takes answers alone:
+	 * no discard, no added options or criteria, no marks.
+	 */
+	answerOnly?: boolean;
 	/** Durable lifecycle state can arrive separately from the document node. */
 	meta?: Question.CardMeta;
 	presentation?: "inline" | "deck" | "list";
@@ -195,6 +200,7 @@ function WritingUp({ count, id }: { count: number; id: string }) {
 
 export function QuestionnaireCard(
 	{
+		answerOnly = false,
 		canEdit = true,
 		connected = false,
 		evidence,
@@ -258,6 +264,7 @@ export function QuestionnaireCard(
 		)
 		: (
 			<Undecided
+				answerOnly={answerOnly}
 				explore={explore}
 				page={page}
 				onCardSource={onCardSource}
@@ -372,8 +379,22 @@ function QuestionStepSwap(
 }
 
 function Undecided(
-	{ canEdit, connected, explore, meta, motion, onCardSource, page, self, value, wire, ...pointing }:
+	{
+		answerOnly,
+		canEdit,
+		connected,
+		explore,
+		meta,
+		motion,
+		onCardSource,
+		page,
+		self,
+		value,
+		wire,
+		...pointing
+	}:
 		& {
+			answerOnly: boolean;
 			canEdit: boolean;
 			connected: boolean;
 			explore?: ExploreResources;
@@ -478,10 +499,10 @@ function Undecided(
 				suggested={meta?.suggested}
 				refining={meta?.refining}
 				previous={previous}
-				onAddOption={editable ? state.addOption : undefined}
-				onAddCriterion={editable ? state.addCriterion : undefined}
-				onMark={editable ? state.mark : undefined}
-				onDiscard={editable ? state.discard : undefined}
+				onAddOption={editable && !answerOnly ? state.addOption : undefined}
+				onAddCriterion={editable && !answerOnly ? state.addCriterion : undefined}
+				onMark={editable && !answerOnly ? state.mark : undefined}
+				onDiscard={editable && !answerOnly ? state.discard : undefined}
 				onChange={editable ? state.change : undefined}
 				onQuestionFocus={editable ? state.focusQuestion : undefined}
 				onSubmit={editable

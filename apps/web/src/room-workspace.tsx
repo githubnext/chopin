@@ -1063,6 +1063,39 @@ export function RoomWorkspace(
 	}, []);
 	useSectionLinks({ area: documentArea, reveal: showDocument, room, root: contentsRoot });
 
+	// Opened from the Decisions inbox at one card (`?decision=<id>`): the Decisions view, at that
+	// card, once the document's decisions are read. A child has no Decisions view; its card is in
+	// its prose. The address is put back without the card, so a reload opens the document plainly.
+	let decisionLink = useMemo(
+		() => new URLSearchParams(location.search).get("decision") ?? undefined,
+		[room],
+	);
+	let decisionsRead = useSyncExternalStore(
+		questions.subscribe,
+		questions.readinessSnapshot,
+		questions.readinessSnapshot,
+	) === "ready";
+	let decisionLinkShown = useRef<string | undefined>(undefined);
+	useEffect(() => {
+		if (!decisionLink || decisionLinkShown.current === room || !decisionsRead) return;
+		// A root under an open child leaves the child's address to the child.
+		if (presentation.type === "parent-with-child") return;
+		decisionLinkShown.current = room;
+		let url = new URL(location.href);
+		url.searchParams.delete("decision");
+		history.replaceState(history.state, "", `${url.pathname}${url.search}${url.hash}`);
+		if (presentation.type !== "child") {
+			showDecision(decisionLink);
+			return;
+		}
+		requestAnimationFrame(() => {
+			let card = documentArea.current?.querySelector<HTMLElement>(
+				`[data-plan-sidecar-questionnaire="${CSS.escape(decisionLink)}"]`,
+			);
+			card?.scrollIntoView({ block: "center" });
+		});
+	}, [decisionLink, decisionsRead, presentation.type, room, showDecision]);
+
 	useEffect(() => {
 		setSourceDestination(undefined);
 	}, [room]);

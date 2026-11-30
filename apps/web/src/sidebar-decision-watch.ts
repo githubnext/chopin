@@ -138,6 +138,22 @@ export function settleDecisionWatch(
 	return next;
 }
 
+/**
+ * The server stopped watching these repositories after GitHub refused the person on a recheck.
+ * They stay refused, as a refused watch does, until the sidebar stops showing them.
+ */
+export function unwatchedDecisionWatch(
+	ledger: WatchLedger,
+	repositoryIds: readonly string[],
+): WatchLedger {
+	let next = new Map(ledger);
+	for (let repositoryId of repositoryIds) {
+		let entry = next.get(repositoryId);
+		if (entry) next.set(repositoryId, { ...entry, status: "refused" });
+	}
+	return next;
+}
+
 export function awaitingRetry(ledger: WatchLedger): boolean {
 	return [...ledger.values()].some(entry => entry.status === "unavailable");
 }
