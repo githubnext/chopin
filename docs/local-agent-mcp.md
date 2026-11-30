@@ -91,8 +91,8 @@ For automated handoffs that must run at most once, pass a unique `idempotencyKey
 - Keys are scoped per user and per document and retained for 7 days (deleted immediately if the document is deleted).
 - Repeating the exact same request with the same key returns the original result without posting a second message, even if the document was renamed.
 - Reusing a key with a different instruction, `as` mode, or document returns `idempotency-conflict`.
-- Keyed calls wait until the instruction actually enters a Planner turn before returning. If a call fails before reaching a turn, retrying with the same key resumes safely without posting a duplicate. If delivery to an already-running remote turn timed out without confirmation, Chopin returns `planner-unavailable` and locks that key so retries never double-send (use a new key if you want to resend).
-- Refusals that posted nothing (`planner-not-attached`, `planner-busy`, `system-turn-forbidden`) leave the key unused so you can retry after fixing the issue.
+- Keyed calls wait until the instruction actually enters a Planner turn, or is saved in the line of messages waiting for one, before returning. If a call fails before reaching a turn, retrying with the same key resumes safely without posting a duplicate. If delivery to an already-running remote turn timed out without confirmation, Chopin returns `planner-unavailable` and locks that key so retries never double-send (use a new key if you want to resend).
+- Refusals that posted nothing (`planner-not-attached`, `planner-busy`, `queue-full`, `system-turn-forbidden`) leave the key unused so you can retry after fixing the issue.
 
 Calls without an `idempotencyKey` post a new message every time.
 
@@ -118,7 +118,8 @@ Chat shows a quiet system notice (`Automatic follow-up requested by @octocat.`) 
 | `planner-owner-unavailable` | Nobody currently owns the Planner and your account has no active browser login. Sign in to Chopin in a browser first.          |
 | `checkout-unverified`       | Under `HARNESS=atomic`, the `checkout` path does not exist or its Git `origin` does not match the document's repository.       |
 | `planner-unavailable`       | The Planner is disabled, the room is closing, or a keyed instruction failed to reach a turn (check `message` before retrying). |
-| `planner-busy`              | A Planner turn is already running and cannot accept new input mid-turn (or `as: "system"` needs a free turn). Retry once idle. |
+| `planner-busy`              | `as: "system"` needs a free turn and one is running. Retry once idle.                                                          |
+| `queue-full`                | 50 messages already wait in line for this document's Planner, so the instruction was not added. Retry once some are answered.  |
 | `system-turn-forbidden`     | Only the document's creator or remote Planner owner may pass `as: "system"`.                                                   |
 | `system-turn-limited`       | The document reached the limit of 10 automatic follow-ups in the past hour. Try again later.                                   |
 | `idempotency-conflict`      | This `idempotencyKey` was already used with a different request on this document.                                              |

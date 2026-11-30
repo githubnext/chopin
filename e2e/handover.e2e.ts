@@ -1317,7 +1317,7 @@ test("messages sent before, during and after the machine's hand-over window each
 });
 
 for (let steers of [true, false]) {
-	test(`a turn running when the deploy begins is not cut off or run twice, and a message sent to it ${steers ? "reaches it" : "is refused with words, kept nowhere, and starts a turn when sent again"}`, async ({ page }) => {
+	test(`a turn running when the deploy begins is not cut off or run twice, and a message sent to it ${steers ? "reaches it" : "is refused by nothing: the browser sends it on to the next process, which starts a turn for it"}`, async ({ page }) => {
 		test.setTimeout(180_000);
 		let { world, room, planner, loads } = await arrange(page, { steers });
 		let keys = keyboard();
@@ -1328,20 +1328,16 @@ for (let steers of [true, false]) {
 		let deploy = beginDeploy(world);
 		await deploy.told;
 		await say(page, keys, "[m2] sent to the turn the old process waits for");
-		let busyWords =
-			"chopin can't take messages while it works on this machine. Stop it to ask now.";
 		let banner = chat(page).locator("[data-quiet-note]");
 		if (steers) {
 			await until("the message to reach the turn", () => planner.steered.length === 1);
 			await expect(message(page, "[m2]")).toHaveCount(1);
 			await expect(failure(page, "[m2]")).toHaveCount(0);
 		} else {
-			await expect(banner).toContainText(busyWords);
-			await expectChatValue(
-				chatInput(page),
-				"@chopin [m2] sent to the turn the old process waits for",
-			);
-			await expect(message(page, "[m2]")).toHaveCount(0);
+			// The stopping process keeps nothing new and answers nothing: the browser holds it, sending.
+			await expect(banner).toHaveCount(0);
+			await expectChatValue(chatInput(page), "");
+			await expect(failure(page, "[m2]")).toHaveCount(0);
 			expect(planner.steered).toEqual([]);
 		}
 		// Still running: the old process has not cut it off, and it has not begun again.
@@ -1358,30 +1354,18 @@ for (let steers of [true, false]) {
 		// It ended cleanly: one reply, read what it was given, and no notice of being stopped.
 		await expect(replies(page, "Reply m1")).toHaveCount(1);
 		await expect(replies(page, "Read m2")).toHaveCount(steers ? 1 : 0);
+		// The new process has the message the browser sent on, and answers it once.
+		if (!steers) await expect(replies(page, "Reply m2")).toHaveCount(1);
 		await expect(chat(page).getByText(/stopped|cut off|interrupted|did not read/i)).toHaveCount(0);
-		await expect(message(page, "[m2]")).toHaveCount(steers ? 1 : 0);
+		await expect(message(page, "[m2]")).toHaveCount(1);
 		await Bun.sleep(1_000);
-		expect(tagsOf(planner.prompts)).toEqual(["m1"]);
+		expect(tagsOf(planner.prompts)).toEqual(steers ? ["m1"] : ["m1", "m2"]);
 		expect(tagsOf(planner.steered)).toEqual(steers ? ["m2"] : []);
 		expect(await rowStates(world.database, room)).toEqual([]);
-
-		if (!steers) {
-			// Nothing was kept on the server, and the typed text stayed in the draft through the
-			// deploy: pressing Enter sends it, and the new process answers it once.
-			await expectChatValue(
-				chatInput(page),
-				"@chopin [m2] sent to the turn the old process waits for",
-			);
-			await quiet(planner);
-			await keys.run(() => chatInput(page).press("Enter"), true);
-			await expect(replies(page, "Reply m2")).toHaveCount(1);
-			await expect(banner).toHaveCount(0);
-			await expectChatValue(chatInput(page), "");
-			expect(tagsOf(planner.prompts)).toEqual(["m1", "m2"]);
-		}
+		await expect(banner).toHaveCount(0);
 		await expect(sending(page)).toHaveCount(0);
 		expect(planner.errors).toEqual([]);
-		await expectOnlyRefusals(page, loads, steers ? undefined : busyWords);
+		await expectOnlyRefusals(page, loads);
 	});
 }
 

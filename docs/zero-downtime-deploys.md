@@ -166,7 +166,7 @@ bun scripts/overlap.ts processes --database 'postgresql://chopin:chopin@127.0.0.
 Key behaviors verified by the browser test:
 
 - Continuous typing across a restart produces zero connection banners, zero reloads, and every typed character saved once in order.
-- Active Planner turns finish cleanly without being cut off or duplicated; messages sent during the handover window either steer the running turn or return cleanly to the draft without being lost or stuck on "Sending".
+- Active Planner turns finish cleanly without being cut off or duplicated; messages sent during the handover window either steer the running turn, are sent again by the browser to the new server, or return cleanly to the draft without being lost or stuck on "Sending"; messages already waiting in line when the deploy begins are saved with their document and started by the new server.
 - Open Decision cards remain answerable across a restart, and answers reach the resumed Planner exactly once.
 - Background and frozen tabs defer the offline grace timer until the tab is visible or unfrozen (`countGrace`), avoiding false offline flashes. (A tab kept frozen by the browser longer than the 10 s handover window is a known bounded exception where the Planner appears away until thawed.)
 - Measured handover gaps across 88 local runs averaged 238 ms (117 to 361 ms behind Caddy), well within the 750 ms target. Run `CHOPIN_E2E_PROXY=caddy bun run e2e e2e/handover.e2e.ts` to test against the real Caddy container instead of the built-in `e2e/holding-proxy.ts`.

@@ -1772,94 +1772,98 @@ Blocks starting on lines 1-120 (index type lines digest):
 
 ## Messages while the Planner works
 
-Nothing a person sends to the Planner is held for later. A message is never "waiting" or
-"delivered later"; it does one of three things, and the sender is told which.
+A person can always send to the Planner while it works, as in Claude Code, Cursor or ChatGPT: the
+message is never refused, or dropped, because a turn is running. It does one of three things.
 
-- **The Planner is idle and a machine can take it:** the message starts a turn.
-- **A turn is running:** the message is posted to the transcript and acknowledged at once, and
-  given to the running turn, which reads it at its next step, after the tool calls of the step it is
-  in and before its next call to the model, as `@handle: text` in the same turn. `PlannerSession.steer`
-  uses the harness's own mid-run input: Atomic's `steer`, and a `steer` frame to a `HARNESS=remote`
-  client that offered the `steer-turn` feature
-  ([Agent connection](agent-connection.md#features)). A message sent before the turn's first model
-  call is given to it as soon as that call is made. Steering takes the write access starting a turn
-  does: `chat:send` is checked before it reaches Chat, so a reader cannot steer, and two people can
-  steer one turn, each message read once in the order it was sent. A message with references
-  carries them, and one sent from a child carries the child as focus.
-- **A background job is running** (keeping the title, writing up a decision): the message is
-  posted and acknowledged at once, and the job gives way. Its turn is stopped and the person's
-  turn starts as soon as it has ended, ahead of anything waiting. A write the job's own tool has
-  under way finishes first and is the job's result, so nothing is half written or written twice;
-  with none, the job goes back to pending with its attempts unspent and runs again when the
-  person's turn ends. A job about to be handed the Chat waits behind the person's turn instead. One
-  job (its kind and target) gives way at most three times in a row: the next run is let finish,
-  with the person's turn starting the moment it ends, so a job that keeps meeting messages still
-  completes. A newer request for the same thing that is already waiting replaces one that gave way.
-  An `invoke_planner` message does the same. A turn a person started, and one Chopin started for
-  something a person did (a Build, a comment), are never preempted.
-- **It cannot be taken:** it is refused, saves nothing and says so. With a harness that takes
-  no input mid-run (the Copilot SDK), the code is
-  `planner-busy` and the words are "chopin can't take messages while it works on this machine. Stop
-  it to ask now."; the server log names the harness. With no machine attached, or one that is away,
-  the code is `planner-not-attached` with the connection's own words, mid-turn or not. For a
-  machine that is away they say what happened and what to do: "@mona's machine is offline, so this
-  message wasn't sent. Send it again when it's back."; inside a deploy's hand-over window before
-  the machine's client has resumed they say "Still connecting to @mona's machine, so this message
-  wasn't sent. Send it again in a moment." They never say that anything is kept: the
-  machine's own work is, and the status beside the composer says so (_Your work is kept._), but
-  the message is not.
+- **The Planner is idle, nothing waits, and a machine can take it:** the message starts a turn.
+- **A turn is running, its harness takes input mid-run, and nothing waits in line:** the message is
+  posted to the transcript and acknowledged at once, and given to the running turn, which reads it
+  at its next step, after the tool calls of the step it is in and before its next call to the
+  model, as `@handle: text` in the same turn. `PlannerSession.steer` uses the harness's own mid-run
+  input: Atomic's `steer`, and a `steer` frame to a `HARNESS=remote` client that offered the
+  `steer-turn` feature ([Agent connection](agent-connection.md#features)). A message sent before the
+  turn's first model call is given to it as soon as that call is made, and two people can steer one
+  turn, each message read once in the order it was sent. A message with references carries them,
+  and one sent from a child carries the child as focus.
+- **Otherwise it waits in line:** with a harness that takes no input mid-run (the Copilot SDK, or a
+  remote client without `steer-turn`), while a turn is being stopped or finishing, while a background
+  job runs or one of Chopin's own turns is being handed the Chat, and whenever messages already wait.
+  It is posted and acknowledged at once, and starts a turn of its own once the turns ahead of it have
+  ended, as its sender's request: what it lets `create_document` and `orchestrate` do is its
+  sender's, and an orchestrated instruction never cuts it short. A message given to a running turn
+  that ends before it could be handed over goes into line where it was sent, and nothing sent after
+  it starts first. One handed to the machine whose answer is lost, or that the machine refuses, may
+  have been read: it is never given or started again, so nothing is read twice, and it says
+  "chopin may not have read this." under it, with **Send again** for its sender, which sends the
+  same words as a new message.
 
-A message sent while a turn is being stopped or finishing, or while one of Chopin's own turns is
-being handed the Chat, has no session to be given to just now. It is saved and acknowledged at
-once, and starts the next turn as that one winds down, ahead of anything waiting, as a message
-that preempts a job does. A message sent while such a person's turn waits to start is saved and
-acknowledged at once too, and given to that turn once it can take one; a harness that takes no
-input mid-run refuses it with `planner-starting` and words that ask for no Stop, since nothing is
-running for Stop to end: "chopin is about to answer another message and can't take more while it
-works on this machine. Send yours again once it has answered." None of these is answered as a passing
-trouble, so no message waits in its browser's outbox behind another. If a turn ends between a
-message being posted and the turn reading it, an idle Chat starts a turn for the message; otherwise
-Chat says that Chopin did not read it, and it is not sent again on its own. A process that is
-stopping starts no turn and says nothing, so the browser sends the message again to the next
-process. A message it had already kept for a turn that has not started yet is not lost silently:
-the stopping process says in Chat that Chopin did not read it ("chopin did not read @bo's message.
-Send it again to ask."), before it hands over. Sends are admitted one
-at a time, and at most 20 are processed at once (past that a send is answered
-`temporarily-unavailable`).
+**The line.** People's messages wait in the order they were sent. Instructions another document's
+`orchestrate instruct` sent for a person wait behind every person's message, in the order they were
+sent ([Creating documents](#creating-documents)). Chopin's own scheduling waits behind both:
+background jobs (keeping a title, writing up a decision), the turns the server writes for itself
+(answers to open decisions, relinking after a build, settling a prototyped passage, a readiness
+check, an initiative proposal) and a turn handing saved Decision answers over, which is still its
+saver's request when it runs. A background job holding the Chat gives way to the line: its turn is
+stopped and the line's first turn starts as soon as it has ended. A write the job's own tool has
+under way finishes first and is the job's result; with none, the job goes back to pending with its
+attempts unspent. One job (its kind and target) gives way at most three times in a row, so a job
+that keeps meeting messages still completes. A turn a person started, and one Chopin started for
+something a person did (a Build, a comment), are never preempted. At most 50 messages wait in one
+Chat; one more is refused with `queue-full`: "50 messages are already waiting for chopin, so this
+one wasn't added. Send it again once it has answered some."
+
+**What keeps it.** The line is its transcript entries and is saved with them: each waiting entry
+carries its place (`Chat.Entry.queued`) and, on the server only, what its turn needs (its sender,
+their login session, the child in focus, the orchestrating document, the repository). The start of
+its turn is saved before the turn runs, so nothing starts twice. A restart or a deploy's hand-over
+keeps it: a stopping process starts nothing from the line and says nothing of it, and the process
+that takes over opens every document whose saved Chat holds a waiting message and starts it
+(`collaboration.waitingChats`). A Chat closed for any other reason, and opened again, starts its
+line. A machine that is away holds the line until one attaches again, and nothing starts ahead of
+it meanwhile. The line keeps its document loaded until its last turn has ended.
+
+**What lets a message go.** Only a message that can no longer be read leaves the line unstarted,
+and Chat says why, for each sender: archiving the document ("chopin did not read @bo's message:
+this document was archived."), and a sender who can no longer edit the document, whose write access
+is checked again as their message's turn would start ("chopin did not read @bo's message: its
+sender can no longer edit this document."); one that cannot be checked starts. Deleting the
+document deletes the line with it. Its sender can also take their message out themselves (below).
+
+**What is still refused.** With no machine attached, or one that is away, a new message is refused
+with the connection's own words (`planner-not-attached`), mid-turn or not: "@mona's machine is
+offline, so this message wasn't sent. Send it again when it's back.", or inside a deploy's hand-over
+window before the machine's client has resumed "Still connecting to @mona's machine, so this message
+wasn't sent. Send it again in a moment." A sender with no AI account the Planner can use is refused
+with `no-ai-account`. Neither saves anything. A process that is stopping keeps no new message that
+a running turn cannot take: it answers nothing, and the browser sends it again, with the same
+request id, to the next process. Sends are admitted one at a time, and at most 20 are processed at
+once (past that a send is answered `temporarily-unavailable`).
 
 A comment note sent to Chopin, an automatic follow-up (`invoke_planner` with `as: "system"`) and a
 task draft from Build need a turn of their own, which a running turn cannot give them. While a turn
-runs they are refused before anything is saved: "Chopin is working on something else. Try again when
-it has finished." (`planner-busy` for MCP). An `invoke_planner` call that is a message is given to the
-running turn like one sent in Chat, and its `settled` hook runs once that is done. A comment
-note sent to Chopin in a child document is admitted by the root's Chat in the same way.
+runs, or messages wait, they are refused before anything is saved: "Chopin is working on something
+else. Try again when it has finished." (`planner-busy` for MCP). An `invoke_planner` call that is a
+message is given to the running turn or waits in line like one sent in Chat; its caller is answered
+once it reached a turn or was saved in line, and its `settled` hook runs once its own turn has
+ended. A comment note sent to Chopin in a child document is admitted by the root's Chat in the same
+way.
 
-What still waits for the running turn, in memory, is Chopin's own scheduling, which nobody typed
-and which is neither saved nor shown (its turn is sent as `quiet`, which Chat draws as no turn at
-all, as it does a reply whose words are all out while its after-answer check runs): background jobs
-(such as keeping a title), which also wait behind a person's turn they gave way to, and the turns the
-server writes for itself (answers to open decisions, relinking after a build, settling a prototyped
-passage, a readiness check, an initiative proposal). They start in the
-order they were asked once the running turn ends, a job that is no longer worth running is dropped
-at that point, and none counts against what a person may send.
-
-**What a person sees.** The message is in Chat at once, as theirs, with no mark. While only the
-browser has it, in an outbox that sends it by itself, in order and once, when the page's connection
-is back, it says **Sending**; never waiting, queued or a clock. When the server refuses it because
-no machine took it or the harness cannot take input mid-run (`planner-not-attached`,
-`planner-busy`, `planner-starting`), and the composer holds no newer
-draft, the message's words (with its mention, references and staged files) return to the composer
-draft, chopin says why in a row only that person sees, at the time it was said (with _How
-to fix_ where the machine has something to fix), so nothing typed is lost, and for `planner-busy`
-while Chopin works the composer's one button offers Stop so the person can stop Chopin and send it
-(`planner-starting` keeps Send, so it never stops the waiting person's turn). When a newer draft was already
-typed, or another refusal turned the message down, it says **Couldn't send** on itself, with the
-reason, **Try again** and **Delete**, which act on the outbox alone since the server kept nothing.
-While the page's offline bar shows, both give way to it and return with the connection. The
-outbox is used only with a server that acknowledges sends (`chatSendAcks`), and only for messages
-to the machine. A teammate sees the steering message as an ordinary one where it was sent in the
-transcript, between the Planner's own lines. Stop is how to ask now: with an empty draft (or a
-draft refused because Chopin is working) it ends the running turn.
+**What a person sees.** The composer stays live while the Planner works, and a message leaves it at
+once. While only the browser has it, in an outbox that sends it by itself, in order and once, when
+the page's connection is back, it says **Sending**. Once the server has it, it carries no mark, unless
+it waits in line: then it says **Queued** and its place (_Queued · 2_), for everyone in the room,
+and once its turn starts, **Started** and the time. Its sender's message menu offers **Edit**, which
+opens its words in place (Enter or Save keeps its place in line; Escape or Cancel leaves it as it
+was; the words are plain, and the files sent with it stay), and **Remove from queue**, which takes
+it out of the line and the transcript for everyone, both until its turn starts. When the server
+refuses it because no machine took it (`planner-not-attached`) or for want of an AI account, and the
+composer holds no newer draft, the message's words (with its mention, references and staged files)
+return to the composer draft, and chopin says why in a row only that person sees, at the time it
+was said (with _How to fix_ where the machine has something to fix), so nothing typed is lost. When
+a newer draft was already typed, or another refusal turned the message down, it says **Couldn't
+send** on itself, with the reason, **Try again** and **Delete**, which act on the outbox alone since
+the server kept nothing. While the page's offline bar shows, both give way to it and return with the
+connection. Stop with an empty draft ends the running turn; what waits in line then starts.
 
 **Rows an earlier release kept.** An earlier release saved a Planner request that waited as a row in
 `planner_deferred_turns` and marked its Chat entry `deliveryState`. Nothing writes or reads those rows
@@ -2056,9 +2060,10 @@ Each call takes one `operation`:
   it. Chopin waits up to 30 seconds (`INTERRUPT_MS`) for the turn ahead of an
   instruction to end; one that has not keeps the instruction in place to start
   the moment it does (`started: false, pending: true, reason:
-  "interrupt-pending"`). None of these needs instructing again. An instruction
-  the Chat lets go of before it starts (the document closes, a save fails, or
-  the process stops) is said in that Chat not to have been read. Any target not
+  "interrupt-pending"`). None of these needs instructing again: an instruction
+  that waits does so in that Chat's saved line ([Messages while the Planner works](#messages-while-the-planner-works)), so a closing Chat, a failed save
+  or a stopping process keeps it, and the process that takes over starts it.
+  Only archiving that document lets it go, and its Chat says so. Any target not
   created from this document is returned in `unknown`.
 - **`build`** starts builds across all or named (`targets`) created documents
   through the shared `build_plan` core (`draftIfNeeded` default `true`,

@@ -1,9 +1,9 @@
 /**
- * Nothing is held for the Planner. A message to Chopin while its turn runs is in the Chat at once
- * and given to that turn, which reads it at its next step; where the turn cannot take it, or the
- * machine is away, the message says "Couldn't send" and nothing was kept. `HARNESS=remote` needs a
- * server of its own, started here against a database of its own, and a machine that is a client of
- * the agent connection.
+ * A person can always send to Chopin while it works. A message to Chopin while its turn runs is in
+ * the Chat at once and given to that turn, which reads it at its next step; where the turn cannot
+ * take it, it waits in line, Queued, and starts a turn of its own; where the machine is away, the
+ * message says why and nothing was kept. `HARNESS=remote` needs a server of its own, started here
+ * against a database of its own, and a machine that is a client of the agent connection.
  */
 import { spawn } from "node:child_process";
 
@@ -25,7 +25,7 @@ const PORT = e2ePort(8798);
 const ORIGIN = `http://${HOST}:${PORT}`;
 const DATABASE = e2eDatabaseName("chopin_steering");
 const HANDLE = "mona";
-const CANNOT = "chopin can't take messages while it works on this machine. Stop it to ask now.";
+const NO_MACHINE = "No machine is connected, so this message wasn't sent.";
 
 function databaseUrls() {
 	let cluster = new URL(
@@ -615,7 +615,7 @@ test("when a newer draft is already in the composer, a refused earlier message o
 	await expect(sent).toHaveCount(0);
 });
 
-test("a machine that takes no message mid-run refuses one sent while it works, keeps the draft, and Stop then Send starts a turn", async ({ page }) => {
+test("a machine that takes no message mid-run keeps one sent while it works in line, shows it Queued, and starts its own turn when the running one ends", async ({ page }) => {
 	test.setTimeout(90_000);
 	let room = await open(page);
 	let planner = await machine(room, { steers: false });
@@ -624,22 +624,72 @@ test("a machine that takes no message mid-run refuses one sent while it works, k
 		await say(page, "outline the plan");
 		await expect(READING(page)).toBeVisible();
 		await say(page, "and cover the rollback too");
-		let refusal = chat(page).locator("[data-quiet-note]");
-		await expect(refusal).toContainText(CANNOT);
-		await expectChatValue(input, "@chopin and cover the rollback too");
-		await expect(message(page, "cover the rollback too")).toHaveCount(0);
+		let waiting = message(page, "cover the rollback too");
+		await expect(waiting).toHaveCount(1);
+		await expectChatValue(input, "");
+		await expect(waiting.locator('[data-chat-queued="waiting"]')).toContainText("Queued · 1");
+		await expect(chat(page).locator("[data-quiet-note]")).toHaveCount(0);
+		await expect(waiting.locator("[data-chat-failed]")).toHaveCount(0);
 		expect(planner.steered).toEqual([]);
 		expect(planner.prompts).toHaveLength(1);
 
-		// Stop is how to ask now; the turn ends, the button becomes Send, and the kept draft starts a turn.
-		await chat(page).getByRole("button", { name: "Stop generating" }).click();
-		await expect.poll(planner.aborted).toBe(1);
-		await chat(page).getByRole("button", { name: "Send message" }).click();
+		// Still waiting, once, after a reload: it was kept with its place.
+		await page.reload();
+		await ready(page);
+		await expect(waiting.locator('[data-chat-queued="waiting"]')).toContainText("Queued · 1");
+
+		// The running turn ends; the waiting message starts its own, and says when it did.
+		planner.release();
 		await expect.poll(() => planner.prompts.length).toBe(2);
 		expect(planner.prompts[1]).toContain("cover the rollback too");
-		await expect(refusal).toHaveCount(0);
-		await expectChatValue(input, "");
+		await expect(waiting.locator('[data-chat-queued="started"]')).toContainText("Started");
+		await expect(chat(page).getByText(/did not read/)).toHaveCount(0);
+	} finally {
+		await planner.client.detach();
+	}
+});
+
+test("its sender edits a queued message in place and takes another out of the line, and the edited words start the next turn", async ({ page }) => {
+	test.setTimeout(90_000);
+	let room = await open(page);
+	let planner = await machine(room, { steers: false });
+	try {
+		await say(page, "outline the plan");
+		await expect(READING(page)).toBeVisible();
+		await say(page, "first ask");
+		await say(page, "second ask");
+		let first = message(page, "first ask");
+		let second = message(page, "second ask");
+		await expect(first.locator('[data-chat-queued="waiting"]')).toContainText("Queued · 1");
+		await expect(second.locator('[data-chat-queued="waiting"]')).toContainText("Queued · 2");
+
+		// Edit opens the words in place; Enter saves them and keeps the place in line.
+		await first.hover();
+		await first.getByRole("button", { name: "Message actions" }).click();
+		await page.getByRole("menu", { name: "Message actions" }).getByRole("menuitem", {
+			name: "Edit",
+		}).click();
+		let field = chat(page).getByRole("textbox", { name: "Edit your queued message" });
+		await expect(field).toHaveValue("first ask");
+		await field.fill("first ask, sharper");
+		await field.press("Enter");
+		let edited = message(page, "first ask, sharper");
+		await expect(edited.locator('[data-chat-queued="waiting"]')).toContainText("Queued · 1");
+		await expect(edited.locator('[data-chat-queued="waiting"]')).toContainText("edited");
+
+		// Remove from queue takes the second out of the line and the transcript.
+		await second.hover();
+		await second.getByRole("button", { name: "Message actions" }).click();
+		await page.getByRole("menu", { name: "Message actions" }).getByRole("menuitem", {
+			name: "Remove from queue",
+		}).click();
+		await expect(second).toHaveCount(0);
+
 		planner.release();
+		await expect.poll(() => planner.prompts.length).toBe(2);
+		expect(planner.prompts[1]).toContain("first ask, sharper");
+		await page.waitForTimeout(500);
+		expect(planner.prompts).toHaveLength(2);
 	} finally {
 		await planner.client.detach();
 	}
@@ -648,35 +698,28 @@ test("a machine that takes no message mid-run refuses one sent while it works, k
 test("chopin's note only one person sees stays at its own time, above what is said after it", async ({ browser, page }) => {
 	test.setTimeout(120_000);
 	let room = await open(page);
-	let planner = await machine(room, { steers: false });
 	let other = await teammate(browser, room, "hubot");
-	try {
-		await say(page, "outline the plan");
-		await expect(READING(page)).toBeVisible();
-		await say(page, "and cover the rollback too");
-		let refusal = chat(page).locator("[data-quiet-note]");
-		await expect(refusal).toContainText(CANNOT);
+	// No machine is connected to take it: chopin says so in a row only this person sees.
+	await say(page, "outline the plan");
+	let refusal = chat(page).locator("[data-quiet-note]");
+	await expect(refusal).toContainText(NO_MACHINE);
 
-		// A later second than the note's, so that the order is the note's time and not a tie.
-		await page.waitForTimeout(1_100);
-		let otherInput = chatInput(other);
-		await fillChat(otherInput, "sounds good to me");
-		await otherInput.press("Enter");
-		let later = chat(page).locator("[data-chat-message-id]").filter({
-			hasText: "sounds good to me",
-		});
-		await expect(later).toHaveCount(1);
-		await expect(refusal).toHaveCount(1);
-		let noteFirst = await refusal.evaluate(
-			(note, after) =>
-				!!(note.compareDocumentPosition(after as Node) & Node.DOCUMENT_POSITION_FOLLOWING),
-			await later.elementHandle(),
-		);
-		expect(noteFirst).toBe(true);
-		planner.release();
-	} finally {
-		await planner.client.detach();
-	}
+	// A later second than the note's, so that the order is the note's time and not a tie.
+	await page.waitForTimeout(1_100);
+	let otherInput = chatInput(other);
+	await fillChat(otherInput, "sounds good to me");
+	await otherInput.press("Enter");
+	let later = chat(page).locator("[data-chat-message-id]").filter({
+		hasText: "sounds good to me",
+	});
+	await expect(later).toHaveCount(1);
+	await expect(refusal).toHaveCount(1);
+	let noteFirst = await refusal.evaluate(
+		(note, after) =>
+			!!(note.compareDocumentPosition(after as Node) & Node.DOCUMENT_POSITION_FOLLOWING),
+		await later.elementHandle(),
+	);
+	expect(noteFirst).toBe(true);
 });
 
 test("two people steer one turn: each message is in both Chats at once and the turn reads both, in the order they were sent", async ({ browser, page }) => {
