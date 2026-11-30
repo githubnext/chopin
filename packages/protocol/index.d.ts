@@ -291,6 +291,7 @@ export declare namespace Sidebar {
 		| Cards
 		| Catalogue
 		| Watched
+		| Unwatched
 		| Snapshot
 		| Session.Restarting
 		| Session.Failure
@@ -354,9 +355,9 @@ export declare namespace Sidebar {
 	 * additive: a socket watches at most 200 repositories and refuses the excess.
 	 * The server checks GitHub read access before subscribing a repository it is not
 	 * already watching under the same name, and rechecks every watched repository
-	 * periodically, dropping it when access is denied. Repeat a watched repository
-	 * to reconcile documents loaded since; send more than 500 documents for one
-	 * repository across several frames. Repeating a watched repository, even with no
+	 * periodically, dropping it when access is denied and saying so with `Unwatched`.
+	 * Repeat a watched repository to reconcile documents loaded since; send more than
+	 * 500 documents for one repository across several frames. Repeating a watched repository, even with no
 	 * documents, also sends a fresh `Snapshot` ordered after every earlier frame, so
 	 * a client can resynchronize a total it can no longer order. Send the full list
 	 * after every connection.
@@ -380,6 +381,15 @@ export declare namespace Sidebar {
 		watched: string[];
 		refused: string[];
 		unavailable: string[];
+	};
+
+	/**
+	 * The server stopped watching these repositories because GitHub refused the person when it
+	 * checked their access again. Drop what the socket said of them, counts and open cards alike;
+	 * watch one again only once the person can read it.
+	 */
+	export type Unwatched = KIND<"sidebar:unwatched"> & {
+		repositoryIds: string[];
 	};
 
 	/**

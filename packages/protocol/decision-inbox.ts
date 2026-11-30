@@ -85,16 +85,23 @@ export type DecisionInboxPage = {
 	total: number;
 	/** Pass as `cursor` for the next page; absent on the last. */
 	next?: string;
-	/** Repositories GitHub could not be asked about just now; their cards are left out. */
+	/** Sidebar repositories GitHub could not be asked about just now; their cards are left out. */
 	unavailable: string[];
+	/** Sidebar repositories GitHub refused to show the person just now; their cards are left out. */
+	refused: string[];
 };
 
 /**
- * One document's open cards. A document that is gone, archived, unreadable or outside the
- * person's sidebar has none and no revision.
+ * One document's open cards. A document that is archived, or a child whose parent is, has none. A
+ * document that is gone, unreadable or outside the person's sidebar has none and no revision.
  */
 export type DecisionInboxDocument = {
 	channelId: string;
+	/**
+	 * The document's storage revision the cards were read at. It orders reads of one document's
+	 * cards, not its visibility: archiving, restoring and access changes leave it as it was, so
+	 * also keep only the answer to the latest request.
+	 */
 	channelRevision?: number;
 	cards: DecisionInboxCard[];
 };
@@ -145,6 +152,11 @@ export type DecisionInboxAnswered = {
 	id: string;
 	resolver: string;
 	answers: { [questionId: string]: string };
+	/**
+	 * The document's storage revision once the answer was saved: the answer's commit or a later
+	 * one. Cards read at this revision or later already reflect the answer.
+	 */
+	channelRevision: number;
 };
 
 /**
