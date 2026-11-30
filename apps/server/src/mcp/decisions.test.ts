@@ -156,12 +156,16 @@ async function setupDoc(source = "# Release plan\n\nDeploy the new service.\n") 
 		fullName: `${channel.repositoryOwner}/${channel.repositoryName}`,
 	};
 
-	let plannerAnswers: Array<{ channelId: string; id: string; generation: number }> = [];
+	let plannerAnswers: Array<
+		{ channelId: string; id: string; generation: number; saver?: unknown[] }
+	> = [];
 	let lease = opened.lease;
 	let mcp = handler(
 		hosted(auth, { lease: () => lease }, {
-			onPlannerAnswer: (channelId, id, generation) => {
-				plannerAnswers.push({ channelId, id, generation });
+			// An agent's answer names no saver, so the turn it starts acts for no one: anything past the
+			// generation is kept, and fails the expectations below.
+			onPlannerAnswer: (channelId, id, generation, ...saver: unknown[]) => {
+				plannerAnswers.push({ channelId, id, generation, ...(saver.length ? { saver } : {}) });
 			},
 		}),
 	);

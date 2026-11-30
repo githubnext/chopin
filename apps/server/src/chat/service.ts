@@ -258,9 +258,10 @@ export type Instruction = {
 	/**
 	 * The person whose saved Decision answer this turn hands to the Planner. The turn is their
 	 * request, as a turn their Chat message starts is: `create_document` and `orchestrate` act for
-	 * them, with their own login and write access checked again when the tool runs. Set only from a
-	 * save a person made in a browser in this process; an agent's answer, Chopin's own and one handed
-	 * over after a restart have none. A turn that has one still waits for the running turn, as
+	 * them, with their own login and write access checked again when the tool runs. Set only when
+	 * people saved every answer the turn carries in a browser in this process, each within
+	 * `SAVER_TTL_MS` (`answerInstruction`); a turn with an agent's answer, Chopin's own or one handed
+	 * over after a restart has none. A turn that has one still waits for the running turn, as
 	 * Chopin's own do.
 	 */
 	requester?: Requester;

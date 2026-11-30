@@ -693,12 +693,13 @@ Only a turn a person asked for may call it: one driven by their message (in Chat
 or a thread), or one handing their own saved Decision answer to the Planner
 (`answerInstruction` in `apps/server/src/questions/answer-turns.ts`). That person
 is the creator, and their live browser login is rechecked for write access as
-for `chat:send`. A turn carrying several people's answers is the request of
-whoever saved the earliest of them in a browser, never of several, and only
-while that answer stands. Other turns are refused: background jobs, turns nobody
-typed, and turns handing over only answers an agent gave through `/mcp` or
-`orchestrate`, or answers a restart handed over (the saver is kept in memory
-only).
+for `chat:send`. A turn carrying several people's Saves is the request of
+whoever saved the earliest of them, never of several, and only while that
+answer stands. Other turns are refused: background jobs, turns nobody typed, and
+a turn carrying any answer no person saved in a browser in this process within
+the last hour (`SAVER_TTL_MS`): one an agent gave through `/mcp` or
+`orchestrate`, one a restart handed over, or one whose delivery found no
+Planner. The saver is kept in memory only; the person can still ask in Chat.
 
 `create_document` reuses MCP's draft validation and
 creation transaction (`createDocument` in `apps/server/src/mcp/hosted.ts`),

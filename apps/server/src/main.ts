@@ -569,9 +569,9 @@ const spikeSettlement = spikeSettler({
  * for the answers saved close together. Like other server-authored turns it runs only under the
  * existing owner, and under the remote harness only while a Planner is attached; answers that
  * found no Planner wait in storage and start once one is, after a restart too. Only an answer a
- * person saved in a browser names its saver, which makes the turn their request
- * (`answerInstruction`); one an agent gave through `/mcp` or `orchestrate`, or one a client could
- * not be given, names none.
+ * person saved in a browser names its saver, and a turn is that person's request only when every
+ * answer it carries does (`answerInstruction`); one an agent gave through `/mcp` or `orchestrate`,
+ * or one a client could not be given, names none.
  */
 const decisionAnswers = answerTurns({
 	store: storage.decisionAnswers,
@@ -590,7 +590,17 @@ const decisionAnswers = answerTurns({
 	},
 });
 
-function answerDecision(channelId: string, id: string, generation: number, saver?: Saver): void {
+/**
+ * Keeps a saved answer for the Planner. `saver` is the one the questions core reported for a
+ * browser's Save, and `undefined` for an agent's answer or one a client could not be given: every
+ * caller says which (held by `answer-handoff.test.ts`).
+ */
+function handOffAnswer(
+	channelId: string,
+	id: string,
+	generation: number,
+	saver: Saver | undefined,
+): void {
 	void decisionAnswers.answered(channelId, id, generation, saver).catch(err =>
 		console.error("chopin: could not keep a saved decision for the Planner -", err)
 	);
@@ -604,7 +614,7 @@ function unsentPlannerDecisions(plan: Service.Plan, decisions: string[]): void {
 	for (let id of decisions) {
 		let record = plan.records.get(id);
 		if (record?.status !== "answered" || record.origin !== "planner") continue;
-		answerDecision(plan.id, id, decisionGeneration(record));
+		handOffAnswer(plan.id, id, decisionGeneration(record), undefined);
 	}
 }
 
@@ -1878,12 +1888,7 @@ async function receive(ws: Socket, raw: string): Promise<void> {
 					frame,
 					intent => conversationRuntime.contexts.remember(opened, intent.trigger, claimant),
 					// A person's own Save: the turn it starts is their request, as their message's is.
-					(id, generation) =>
-						answerDecision(room.id, id, generation, {
-							userId: ws.data.principalId,
-							handle: ws.data.handle,
-							claimantSessionId: ws.data.sessionId,
-						}),
+					(id, generation, saver) => handOffAnswer(room.id, id, generation, saver),
 				);
 			}
 			return;
@@ -2713,7 +2718,8 @@ function documentPersisted(target: Service.DocumentTarget): void {
 
 /**
  * The Planner's `create_document` for a turn in `sourceId`: stored as `create_document` over MCP
- * stores one, with the person whose message drives the turn as its creator.
+ * stores one, with the person the turn is a request of as its creator: whoever's message drives
+ * it, or whose saved Decision answer it hands over.
  */
 function plannerDocuments(): NewDocumentDeps {
 	return {
@@ -2877,7 +2883,7 @@ function createdDocuments(): OrchestrateDeps {
 							{
 								onCommitted: () => conversationRuntime.wake(opened),
 								onPlannerAnswer: (id, generation) =>
-									answerDecision(input.channel.id, id, generation),
+									handOffAnswer(input.channel.id, id, generation, undefined),
 							},
 						);
 						if (!settled.ok) {
@@ -3933,7 +3939,8 @@ registerMcpRoutes(router, hostedAuth, {
 	onChannelCreated: announceCatalogue,
 	onDocumentPersisted: documentPersisted,
 	onDecisionCommitted: opened => conversationRuntime.wake(opened),
-	onPlannerAnswer: (channelId, id, generation) => answerDecision(channelId, id, generation),
+	onPlannerAnswer: (channelId, id, generation) =>
+		handOffAnswer(channelId, id, generation, undefined),
 	decisionAnswers: mcpDecisionAnswers,
 	startBuild: input => implementations!.startPlanBuild(input),
 	plannerState: plannerStateOf,
