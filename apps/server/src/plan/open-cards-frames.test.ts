@@ -51,7 +51,10 @@ async function ask(plan: Plan, server: Server<SocketData>): Promise<string> {
 				header: "Storage",
 				question: "Where should room state live?",
 				multiple: false,
-				options: [{ label: "On disk", description: "Readable." }],
+				options: [
+					{ label: "On disk", description: "Readable." },
+					{ label: "In memory", description: "Fast." },
+				],
 			}],
 		}),
 		undefined,
@@ -61,13 +64,13 @@ async function ask(plan: Plan, server: Server<SocketData>): Promise<string> {
 	return [...plan.records.keys()].at(-1)!;
 }
 
-/** Picks the card's option in its shared draft, as someone answering in the document does. */
-async function select(plan: Plan, id: string): Promise<void> {
+/** Picks one of the card's options in its shared draft, as someone answering in the document does. */
+async function select(plan: Plan, id: string, option = 0): Promise<void> {
 	let entry = Store.get(plan.questions, id)!;
 	let question = entry.definition.questions[0]!;
 	let model = entry.model.fork() as Question.Model;
 	model.api.val([question.id, "mode"]).set("choices");
-	model.api.val([question.id, "choice"]).set(question.options[0]!.id);
+	model.api.val([question.id, "choice"]).set(question.options[option]!.id);
 	await Questions.edit(plan, member(), {
 		kind: "question:edit",
 		ts: 0,
@@ -106,8 +109,15 @@ test("tells sidebars when a document's open cards change, even when its count do
 		let read = await storage.decisionInbox.document("U_test", channel.id, [channel.repositoryId]);
 		expect(read?.revision).toBe(drafted.frame.revision as number);
 		expect(read?.cards.map(row => row.card)).toEqual([
-			expect.objectContaining({ id, revision: 1, draft: true }),
+			expect.objectContaining({ id, draft: true }),
 		]);
+
+		// Another edit within the unsaved answer moves its revision, and tells no sidebar.
+		let before = plan.persistence.revision;
+		await select(plan, id, 1);
+		expect(plan.persistence.revision).toBeGreaterThan(before);
+		await Bun.sleep(20);
+		expect(cards()).toHaveLength(2);
 	} finally {
 		await Service.close(plan);
 	}

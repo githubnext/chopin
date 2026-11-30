@@ -80,10 +80,90 @@ export function readInboxCard(source: InboxCardSource, cardId: string): InboxCar
 	};
 }
 
+/** How long a stored document restored for card reads is kept for the next read. */
+export const STORED_CARD_MS = 30_000;
+/** Stored documents kept restored for card reads at most. */
+export const STORED_CARDS = 16;
+
+type Restored = {
+	revision: number;
+	state: Promise<{ state: Service.StoredDecisions; close(): void }>;
+	closed: boolean;
+	close(): void;
+};
+
+/**
+ * Stored documents restored for card reads, each kept briefly at the storage revision it was
+ * restored at, so reading the cards of one document in turn restores it once. A newer revision,
+ * the time running out or room for another lets one go.
+ */
+export class StoredCards {
+	#kept = new Map<string, Restored>();
+	constructor(readonly keepMs = STORED_CARD_MS, readonly max = STORED_CARDS) {}
+
+	/** The document's restored state at `revision`, restoring it from `load` when not kept. */
+	async read<T>(
+		channelId: string,
+		revision: number,
+		load: () => Promise<StoredChannel | undefined>,
+		read: (state: Service.StoredDecisions) => T,
+	): Promise<T | undefined> {
+		let kept = this.#kept.get(channelId);
+		if (kept?.revision !== revision || kept.closed) {
+			kept?.close();
+			kept = this.#restore(channelId, revision, load);
+		}
+		let restored = await kept.state.catch(() => undefined);
+		if (!restored) {
+			kept.close();
+			return undefined;
+		}
+		// Let go while this read waited: read a copy of its own.
+		if (kept.closed) {
+			let loaded = await load();
+			return loaded ? Service.readStoredDecisions(loaded, read) : undefined;
+		}
+		return read(restored.state);
+	}
+
+	#restore(
+		channelId: string,
+		revision: number,
+		load: () => Promise<StoredChannel | undefined>,
+	): Restored {
+		let restored: Restored = {
+			revision,
+			state: load().then(loaded => {
+				if (!loaded) throw new Error("the document is gone");
+				return Service.restoreStoredDecisions(loaded);
+			}),
+			closed: false,
+			close: () => {
+				if (restored.closed) return;
+				restored.closed = true;
+				clearTimeout(timer);
+				if (this.#kept.get(channelId) === restored) this.#kept.delete(channelId);
+				void restored.state.then(value => value.close(), () => {});
+			},
+		};
+		let timer = setTimeout(() => restored.close(), this.keepMs);
+		timer.unref?.();
+		this.#kept.set(channelId, restored);
+		for (let [id, oldest] of this.#kept) {
+			if (this.#kept.size <= this.max) break;
+			if (id !== channelId) oldest.close();
+		}
+		return restored;
+	}
+}
+
 export type CardReading = {
 	/** The document's live room, when it is open. */
 	live: (channelId: string) => Plan | undefined;
+	/** The document's storage revision, or nothing once it is gone. */
+	revision: (channelId: string) => Promise<number | undefined>;
 	load: (channelId: string) => Promise<StoredChannel | undefined>;
+	stored: StoredCards;
 };
 
 /**
@@ -97,7 +177,12 @@ export async function readOpenCard(
 ): Promise<InboxCardState | undefined> {
 	let live = reading.live(channelId);
 	if (live) return Service.exclusive(live, async () => readInboxCard(live, cardId));
-	let stored = await reading.load(channelId);
-	if (!stored) return undefined;
-	return Service.readStoredDecisions(stored, state => readInboxCard(state, cardId));
+	let revision = await reading.revision(channelId);
+	if (revision === undefined) return undefined;
+	return reading.stored.read(
+		channelId,
+		revision,
+		() => reading.load(channelId),
+		state => readInboxCard(state, cardId),
+	);
 }

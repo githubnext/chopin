@@ -5,9 +5,42 @@ import type { Plan } from "../plan/service";
 import type { ChannelStore } from "../storage/port";
 import type { InboxAnswerInput, InboxAnswerOutcome } from "./inbox-routes";
 
-/** How long a document an inbox answer opened stays loaded for the work that answer started. */
+/** How long a document an inbox answer opened stays loaded, at most, for the work it started. */
 export const INBOX_WORK_MS = 10 * 60_000;
-const WORK_POLL_MS = 1_000;
+/** How long that work may wait to be claimed before it is taken as unable to run now. */
+export const INBOX_CLAIM_MS = 5_000;
+/** Documents one process keeps loaded for inbox answers at most; a new one lets the oldest go. */
+export const INBOX_HOLDS = 64;
+const WORK_POLL_MS = 500;
+
+type Hold = { loaded(): boolean; release(): void };
+
+/** The documents inbox answers keep loaded in this process, oldest first, at most `max`. */
+export class InboxHolds {
+	#held: Hold[] = [];
+	constructor(readonly max = INBOX_HOLDS) {}
+
+	get size(): number {
+		return this.#held.length;
+	}
+
+	/** Keeps `hold` among the held, letting the oldest go past `max`; answers its release. */
+	add(hold: Hold): Hold {
+		let released = false;
+		let kept: Hold = {
+			loaded: () => !released && hold.loaded(),
+			release: () => {
+				if (released) return;
+				released = true;
+				this.#held = this.#held.filter(item => item !== kept);
+				hold.release();
+			},
+		};
+		this.#held.push(kept);
+		while (this.#held.length > this.max) this.#held[0]!.release();
+		return kept;
+	}
+}
 
 export type InboxAnswerDeps = {
 	channels: Pick<ChannelStore, "get">;
@@ -30,48 +63,67 @@ export type InboxAnswerDeps = {
 	/** Hands a saved answer to the Planner that left the card open, as a Save in the document does. */
 	handOff: (channelId: string, decisionId: string, generation: number) => void;
 	/**
+	 * Whether the document's background work can run now: the hosted agent is on and, where the
+	 * Planner runs in an attached client, one is attached. Nothing is held for work that can't.
+	 */
+	canRun: (plan: Plan) => boolean;
+	/**
 	 * Keeps the opened document loaded, as a member in it would; `release` lets it close as an
 	 * unused document does.
 	 */
-	keep: (plan: Plan) => { loaded(): boolean; release(): void };
+	keep: (plan: Plan) => Hold;
+	/** This process's documents kept loaded for inbox answers. */
+	holds: InboxHolds;
 	/** Whether Chat-driven work (a Chat-raised card's write-up) runs in this deployment. */
 	conversationPlan: boolean;
-	/** Overrides of `INBOX_WORK_MS` and how often the work is looked at, for tests. */
-	timing?: { limitMs: number; pollMs: number };
+	/** Overrides of `INBOX_WORK_MS`, `INBOX_CLAIM_MS` and how often the work is looked at. */
+	timing?: { limitMs: number; claimMs: number; pollMs: number };
 };
 
 type Work = Pick<Plan, "conversationPlanJobs" | "conversationPlanPendingEffects">;
 
 /**
- * Whether the card still owes work its answer started: a job effect not yet queued, or a job
- * waiting or running. Work this deployment never runs (Chat-driven jobs without conversation
- * analysis) is owed nothing.
+ * The work the card's answer started that this deployment runs: `running` while a job for it
+ * runs, `waiting` while one is queued or its effect not yet queued, else `none`. Chat-driven jobs
+ * run only with conversation analysis on.
  */
-export function owesWork(plan: Work, cardId: string, conversationPlan: boolean): boolean {
+export function cardWork(
+	plan: Work,
+	cardId: string,
+	conversationPlan: boolean,
+): "running" | "waiting" | "none" {
 	let runs = (kind: string) => kind === "decision-followup" || conversationPlan;
-	return plan.conversationPlanPendingEffects.some(effect =>
-		effect.kind === "job" && effect.intent.target === cardId && runs(effect.intent.kind)
-	)
-		|| plan.conversationPlanJobs.some(job =>
-			job.target === cardId && runs(job.kind)
-			&& (job.status === "pending" || job.status === "running")
-		);
+	let jobs = plan.conversationPlanJobs.filter(job => job.target === cardId && runs(job.kind));
+	if (jobs.some(job => job.status === "running")) return "running";
+	return jobs.some(job => job.status === "pending")
+			|| plan.conversationPlanPendingEffects.some(effect =>
+				effect.kind === "job" && effect.intent.target === cardId && runs(effect.intent.kind)
+			)
+		? "waiting"
+		: "none";
 }
 
 /**
- * Keeps the document loaded while the answered card owes work, at most `limitMs`: closing an
- * unused document stops its jobs, and nobody has it open. Resolves once it lets go.
+ * Keeps the document loaded while the answered card's work runs, or waits briefly to be claimed:
+ * closing an unused document stops its jobs, and nobody has it open. Work nothing claims within
+ * `claimMs` can't run now, so the document is let go, as it is once the work is done, after
+ * `limitMs`, or once the document closes for another reason.
  */
 async function linger(
 	plan: Plan,
 	cardId: string,
-	kept: { loaded(): boolean; release(): void },
+	kept: Hold,
 	conversationPlan: boolean,
-	timing: { limitMs: number; pollMs: number },
+	timing: { limitMs: number; claimMs: number; pollMs: number },
 ): Promise<void> {
-	let until = Date.now() + timing.limitMs;
+	let started = Date.now();
+	let claimed = started;
 	try {
-		while (kept.loaded() && Date.now() < until && owesWork(plan, cardId, conversationPlan)) {
+		while (kept.loaded() && Date.now() - started < timing.limitMs) {
+			let work = cardWork(plan, cardId, conversationPlan);
+			if (work === "none") return;
+			if (work === "running") claimed = Date.now();
+			else if (Date.now() - claimed >= timing.claimMs) return;
 			await Bun.sleep(timing.pollMs);
 		}
 	} finally {
@@ -128,13 +180,18 @@ export async function answerFromInbox(
 			return settled.code === "state-diverged" ? { ok: false, code: "unknown-decision" } : settled;
 		}
 		deps.wake(opened);
-		void linger(
-			opened,
-			settled.decisionId,
-			deps.keep(opened),
-			deps.conversationPlan,
-			deps.timing ?? { limitMs: INBOX_WORK_MS, pollMs: WORK_POLL_MS },
-		);
+		if (
+			deps.canRun(opened)
+			&& cardWork(opened, settled.decisionId, deps.conversationPlan) !== "none"
+		) {
+			void linger(
+				opened,
+				settled.decisionId,
+				deps.holds.add(deps.keep(opened)),
+				deps.conversationPlan,
+				deps.timing ?? { limitMs: INBOX_WORK_MS, claimMs: INBOX_CLAIM_MS, pollMs: WORK_POLL_MS },
+			);
+		}
 		return {
 			ok: true,
 			decisionId: settled.decisionId,

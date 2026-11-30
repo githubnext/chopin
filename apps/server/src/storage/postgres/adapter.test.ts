@@ -13,7 +13,6 @@ import { turnModel } from "../../chat/model-choice";
 import { migrate, verifyMigrations } from "./migrations";
 import { backfillDocumentSlugs } from "./migrations/002_document_slugs";
 import { backfillUnansweredDecisions } from "./migrations/017_unanswered_decisions";
-import { backfillOpenCards } from "./migrations/058_decision_inbox";
 import { sidecarOpenCards } from "../../questions/open-cards";
 import { sidecarUnansweredDecisions } from "../../questions/unanswered";
 import { UNANSWERED_SIDECARS } from "../../questions/unanswered.test-fixtures";
@@ -89,6 +88,26 @@ async function partitionProxy(target: string) {
 		close(): void {
 			for (let socket of sockets) socket.destroy();
 			server.close();
+		},
+	};
+}
+
+/** A one-question decision record, open or answered. */
+function card(id: string, status: string) {
+	return {
+		id,
+		status,
+		origin: "planner",
+		history: [],
+		...(status === "answered" ? { answers: { [`${id}-q`]: "Yes" } } : {}),
+		definition: {
+			questions: [{
+				id: `${id}-q`,
+				header: id,
+				question: `What about ${id}?`,
+				multiple: false,
+				options: [],
+			}],
 		},
 	};
 }
@@ -201,12 +220,74 @@ if (url) {
 					]),
 				),
 			);
+			// As migration 058 leaves every document: no summary, written at no revision.
 			await sql`
-				UPDATE channel_state SET open_cards = '[]'::jsonb
+				UPDATE channel_state SET open_cards = '[]'::jsonb, open_cards_revision = NULL
 				WHERE channel_id IN ${sql(channels)}
 			`;
-			await sql.begin(transaction => backfillOpenCards(transaction));
+			let after: string | undefined;
+			do {
+				after = (await storage.decisionInbox.backfill(after, 2)).next;
+			} while (after);
 			expect(await summaries()).toEqual(stored);
+		} finally {
+			await sql.close();
+			await storage.close();
+		}
+	});
+
+	it("fills again a summary an earlier release left stale when the inbox reads it", async () => {
+		let storage = new PostgresStorage(url);
+		await storage.migrate();
+		let sql = new SQL(url);
+		try {
+			let { channelId, repositoryId, userId, lease } = await userAndChannel(storage);
+			await storage.collaboration.commit({
+				channelId,
+				lease,
+				expectedRevision: 0,
+				operationId: contractId("inbox"),
+				epoch: "epoch-inbox",
+				sidecar: { questions: [card("first", "open")] },
+				events: [],
+				now: new Date("2026-01-06T03:04:05.000Z"),
+			});
+			let ids = async () =>
+				(await storage.decisionInbox.page({ userId, repositoryIds: [repositoryId], limit: 10 }))
+					.cards.map(row => row.card.id);
+			expect(await ids()).toEqual(["first"]);
+
+			// An earlier release, serving beside this one, answers the first card and opens another in
+			// one commit: the unanswered count is as it was, and the summary is not written.
+			await sql`
+				UPDATE channel_state
+				SET sidecar = ${
+				JSON.stringify({ questions: [card("first", "answered"), card("second", "open")] })
+			}::text::jsonb
+				WHERE channel_id = ${channelId}
+			`;
+			await sql`UPDATE channels SET revision = revision + 1 WHERE id = ${channelId}`;
+			expect(await ids()).toEqual(["second"]);
+			let [row] = await sql<{ cards: Array<{ id: string }>; revision: string }[]>`
+				SELECT open_cards AS cards, open_cards_revision AS revision
+				FROM channel_state WHERE channel_id = ${channelId}
+			`;
+			expect({ cards: row!.cards.map(item => item.id), revision: Number(row!.revision) })
+				.toEqual({ cards: ["second"], revision: 2 });
+
+			// One whose unanswered count disagrees with its summary is filled again too, read alone.
+			await sql`
+				UPDATE channel_state
+				SET
+					sidecar = ${JSON.stringify({ questions: [card("second", "answered")] })}::text::jsonb,
+					unanswered_decisions = 0
+				WHERE channel_id = ${channelId}
+			`;
+			expect(await storage.decisionInbox.document(userId, channelId, [repositoryId])).toEqual({
+				revision: 2,
+				cards: [],
+			});
+			expect(await ids()).toEqual([]);
 		} finally {
 			await sql.close();
 			await storage.close();

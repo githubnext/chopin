@@ -3,7 +3,7 @@ import { afterEach, expect, test } from "bun:test";
 import * as edit from "../plan/edit";
 import * as Service from "../plan/service";
 import { openPlan } from "../testing/plan";
-import { readOpenCard } from "./inbox-card";
+import { readOpenCard, StoredCards } from "./inbox-card";
 import * as Questions from "./service";
 
 import type { Plan } from "../plan/service";
@@ -14,41 +14,52 @@ afterEach(async () => {
 	for (let plan of plans.splice(0)) await Service.close(plan);
 });
 
-/** A document holding one open Planner card nobody waits on. */
-async function withCard() {
+/** A document holding an open Planner card nobody waits on, for each of `keys`. */
+async function withCards(...keys: string[]) {
 	let opened = await openPlan("# Release plan\n\nDeploy the new service.\n");
-	let result = await Questions.captureDecisions(opened.plan, opened.server, opened.channel.id, {
-		revision: opened.plan.revision,
-		questions: [{
-			key: "inbox-read",
-			header: "Region",
-			question: "Which region launches first?",
-			multiple: false,
-			options: [{ label: "US East", description: "Virginia." }],
-			blocks: [{ index: 1, digest: edit.outline(opened.plan)[1]!.digest }],
-		}],
-	});
-	return { ...opened, id: result.decisions[0]!.id };
+	let ids: string[] = [];
+	for (let key of keys) {
+		let result = await Questions.captureDecisions(opened.plan, opened.server, opened.channel.id, {
+			revision: opened.plan.revision,
+			questions: [{
+				key,
+				header: "Region",
+				question: `Which region launches first (${key})?`,
+				multiple: false,
+				options: [{ label: "US East", description: "Virginia." }],
+				blocks: [{ index: 1, digest: edit.outline(opened.plan)[1]!.digest }],
+			}],
+		});
+		ids.push(result.decisions[0]!.id);
+	}
+	return { ...opened, ids, id: ids[0]! };
 }
 
-test("reading a card of a document nobody has open starts, writes and publishes nothing", async () => {
-	let context = await withCard();
-	await Service.close(context.plan);
-	let before = await context.storage.channels.get(context.channel.id);
-	let frames = context.broadcasts.length;
+/** Reads a document nobody has open from storage, counting how often it is loaded. */
+function fromStorage(context: Awaited<ReturnType<typeof withCards>>, stored = new StoredCards()) {
 	let loads = 0;
-
-	let card = await readOpenCard(
-		{
+	return {
+		reading: {
 			live: () => undefined,
-			load: id => {
+			revision: async (id: string) => (await context.storage.channels.get(id))?.revision,
+			load: (id: string) => {
 				loads++;
 				return context.storage.collaboration.load(id, new Date());
 			},
+			stored,
 		},
-		context.channel.id,
-		context.id,
-	);
+		loads: () => loads,
+	};
+}
+
+test("reading a card of a document nobody has open starts, writes and publishes nothing", async () => {
+	let context = await withCards("inbox-read");
+	await Service.close(context.plan);
+	let before = await context.storage.channels.get(context.channel.id);
+	let frames = context.broadcasts.length;
+	let { reading, loads } = fromStorage(context);
+
+	let card = await readOpenCard(reading, context.channel.id, context.id);
 
 	expect(card).toMatchObject({
 		value: { id: context.id, questions: [{ header: "Region" }] },
@@ -58,7 +69,7 @@ test("reading a card of a document nobody has open starts, writes and publishes 
 		meta: { status: "open", origin: "planner" },
 	});
 	expect(card!.model.length).toBeGreaterThan(0);
-	expect(loads).toBe(1);
+	expect(loads()).toBe(1);
 	expect(context.broadcasts).toHaveLength(frames);
 	expect(await context.storage.channels.get(context.channel.id)).toEqual(before);
 	// No Planner owner was claimed for it.
@@ -69,31 +80,59 @@ test("reading a card of a document nobody has open starts, writes and publishes 
 });
 
 test("reading a card of an open document reads its room and changes nothing", async () => {
-	let context = await withCard();
+	let context = await withCards("inbox-read");
 	plans.push(context.plan);
 	let revision = context.plan.persistence.revision;
 	let frames = context.broadcasts.length;
+	let reading = {
+		live: () => context.plan,
+		revision: () => Promise.reject(new Error("an open document is not read from storage")),
+		load: () => Promise.reject(new Error("an open document is not read from storage")),
+		stored: new StoredCards(),
+	};
 
-	let card = await readOpenCard(
-		{
-			live: () => context.plan,
-			load: () => Promise.reject(new Error("an open document is not read from storage")),
-		},
-		context.channel.id,
-		context.id,
-	);
+	let card = await readOpenCard(reading, context.channel.id, context.id);
 
 	expect(card).toMatchObject({ value: { id: context.id }, revision: 0, draft: false });
 	expect(context.plan.persistence.revision).toBe(revision);
 	expect(context.broadcasts).toHaveLength(frames);
-	expect(
-		await readOpenCard(
-			{
-				live: () => context.plan,
-				load: () => Promise.reject(new Error("unused")),
-			},
-			context.channel.id,
-			"no-such-card",
-		),
-	).toBeUndefined();
+	expect(await readOpenCard(reading, context.channel.id, "missing")).toBeUndefined();
+});
+
+test("restores a stored document once for reads at one revision, and again once it moves", async () => {
+	let context = await withCards("inbox-read", "inbox-read-2");
+	await Service.close(context.plan);
+	let { reading, loads } = fromStorage(context, new StoredCards(60_000, 4));
+
+	for (let id of [context.ids[0]!, context.ids[1]!, context.ids[0]!]) {
+		expect(await readOpenCard(reading, context.channel.id, id)).toMatchObject({ value: { id } });
+	}
+	expect(loads()).toBe(1);
+
+	// An answer since moves the revision: the next read restores the document as it is now.
+	let reopened = await Service.open(context.channel.id, context.backend, context.server);
+	plans.push(reopened);
+	let option = reopened.records.get(context.id)!.definition.questions[0]!.options[0]!.id;
+	await Questions.answerDecision(reopened, context.server, context.channel.id, {
+		decisionId: context.id,
+		revision: 0,
+		resolver: "mona",
+		optionIds: [option],
+	});
+	await Service.drain(reopened);
+	expect(await readOpenCard(reading, context.channel.id, context.id)).toBeUndefined();
+	expect(loads()).toBe(2);
+});
+
+test("lets a restored document go once its time is up", async () => {
+	let context = await withCards("inbox-read");
+	await Service.close(context.plan);
+	let { reading, loads } = fromStorage(context, new StoredCards(10, 4));
+
+	await readOpenCard(reading, context.channel.id, context.id);
+	await Bun.sleep(30);
+	expect(await readOpenCard(reading, context.channel.id, context.id)).toMatchObject({
+		value: { id: context.id },
+	});
+	expect(loads()).toBe(2);
 });

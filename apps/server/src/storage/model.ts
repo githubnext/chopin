@@ -503,6 +503,8 @@ export type CommitChannel = {
 	epoch: string;
 	update?: Uint8Array;
 	sidecar?: JsonValue;
+	/** The sidecar's open-card summary, when its caller computed it; storage computes it if not. */
+	openCards?: OpenCard[];
 	events: EventInput[];
 	now: Date;
 	/** Browser Research reference changes that must remain authorized at commit time. */
@@ -549,6 +551,8 @@ export type ReplaceChannel = {
 	sourceHash: string;
 	document: Uint8Array;
 	sidecar: JsonValue;
+	/** The sidecar's open-card summary, when its caller computed it; storage computes it if not. */
+	openCards?: OpenCard[];
 	now: Date;
 };
 

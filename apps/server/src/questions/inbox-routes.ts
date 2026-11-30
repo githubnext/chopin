@@ -196,7 +196,6 @@ function wire(row: DecisionInboxRow, readable: Readable): DecisionInboxCard {
 			: {}),
 		origin: card.origin,
 		...(card.askedBy ? { askedBy: card.askedBy } : {}),
-		revision: card.revision,
 		draft: card.draft,
 		canAnswer: canAnswer(readable.repository),
 		seen: row.seen,
@@ -262,6 +261,33 @@ function answers(value: unknown): DecisionInboxAnswer["answers"] | undefined {
 	return result;
 }
 
+/**
+ * The open cards, by document and then card, with their generations, of the documents a person can
+ * read now among these: a seen mark is kept only for a card that is there to be seen.
+ */
+async function seeable(
+	auth: HostedAuth,
+	session: AuthenticatedSession,
+	channelIds: string[],
+): Promise<Map<string, Map<string, number>>> {
+	let open = new Map<string, Map<string, number>>();
+	let checked = new Map<string, Promise<Repository | "denied" | "unavailable">>();
+	await Promise.all(channelIds.map(async channelId => {
+		let channel = await auth.storage.channels.get(channelId);
+		if (!channel) return;
+		let repository = checked.get(channel.repositoryId)
+			?? access(auth, session, channel);
+		checked.set(channel.repositoryId, repository);
+		let found = await repository;
+		if (typeof found === "string") return;
+		let read = await auth.storage.decisionInbox.document(session.user.id, channelId, [found.id]);
+		if (read) {
+			open.set(channelId, new Map(read.cards.map(row => [row.card.id, row.card.generation])));
+		}
+	}));
+	return open;
+}
+
 /** A child is answerable only while its parent is a top-level, active document of its repository. */
 async function listed(auth: HostedAuth, channel: ChannelRecord): Promise<boolean> {
 	if (channel.archivedAt) return false;
@@ -287,28 +313,35 @@ export function registerDecisionInboxRoutes(
 			if (channelId === false || cursor === false || channelId !== null && cursor !== undefined) {
 				return json({ error: "invalid decisions request" }, 400);
 			}
-			let found = await readable(auth, session);
-			let byRepository = new Map(found.readable.map(item => [item.repository.id, item]));
 			if (channelId !== null) {
 				let none: DecisionInboxDocument = { channelId, cards: [] };
 				if (!isChannelId(channelId)) return json(none);
 				let channel = await storage.channels.get(channelId);
+				if (!channel) return json(none);
+				// Only the document's own repository is asked about: this read follows every change.
+				let project = (await storage.navigation.snapshot(session.user.id)).projects.find(item =>
+					item.repositoryId === channel.repositoryId
+				);
+				if (!project) return json(none);
+				let repository = await access(auth, session, project);
 				// Cards GitHub could not vouch for just now are kept, not answered as gone.
-				if (channel && found.unavailable.includes(channel.repositoryId)) {
+				if (repository === "unavailable") {
 					return json({ error: "GitHub is unavailable; try again shortly" }, 503);
 				}
-				if (!channel || !byRepository.has(channel.repositoryId)) return json(none);
+				if (repository === "denied") return json(none);
 				let read = await storage.decisionInbox.document(session.user.id, channelId, [
-					channel.repositoryId,
+					repository.id,
 				]);
 				if (!read) return json({ ...none, channelRevision: channel.revision });
 				let document: DecisionInboxDocument = {
 					channelId,
 					channelRevision: read.revision,
-					cards: read.cards.map(row => wire(row, byRepository.get(row.channel.repositoryId)!)),
+					cards: read.cards.map(row => wire(row, { project, repository })),
 				};
 				return json(document);
 			}
+			let found = await readable(auth, session);
+			let byRepository = new Map(found.readable.map(item => [item.repository.id, item]));
 			let page = await storage.decisionInbox.page({
 				userId: session.user.id,
 				repositoryIds: [...byRepository.keys()],
@@ -461,11 +494,16 @@ export function registerDecisionInboxRoutes(
 						&& generation >= 1;
 				})
 			) return json({ error: "invalid seen marks" }, 400);
+			let marks = cards as Array<{ channelId: string; id: string; generation: number }>;
+			let open = await seeable(auth, session, [...new Set(marks.map(mark => mark.channelId))]);
 			await storage.decisionInbox.markSeen({
 				userId: session.user.id,
-				cards: (cards as Array<{ channelId: string; id: string; generation: number }>).map(
-					card => ({ channelId: card.channelId, cardId: card.id, generation: card.generation }),
-				),
+				cards: marks.flatMap(mark => {
+					let generation = open.get(mark.channelId)?.get(mark.id);
+					return generation !== undefined && mark.generation <= generation
+						? [{ channelId: mark.channelId, cardId: mark.id, generation: mark.generation }]
+						: [];
+				}),
 				now: auth.clock(),
 			});
 			return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });

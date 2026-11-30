@@ -8,7 +8,7 @@ import { testLease } from "../storage/contract-support";
 import { openPlan } from "../testing/plan";
 import * as Questions from "./service";
 import * as Store from "./store";
-import { answerFromInbox } from "./inbox-answer";
+import { answerFromInbox, InboxHolds } from "./inbox-answer";
 
 import type * as Chat from "../chat/service";
 import type { Plan } from "../plan/service";
@@ -50,6 +50,7 @@ async function document() {
 	let remembered: string[] = [];
 	let kept = 0;
 	let released = 0;
+	let runs = true;
 	let saver = { claimantSessionId: "session-mona" } as unknown as Chat.Room;
 	let deps: InboxAnswerDeps = {
 		channels: opened.storage.channels,
@@ -69,6 +70,7 @@ async function document() {
 		handOff: (channelId, decisionId, generation) => {
 			handedOff.push([channelId, decisionId, generation]);
 		},
+		canRun: () => runs,
 		keep: () => {
 			kept++;
 			return {
@@ -78,8 +80,9 @@ async function document() {
 				},
 			};
 		},
+		holds: new InboxHolds(),
 		conversationPlan: false,
-		timing: { limitMs: 50, pollMs: 5 },
+		timing: { limitMs: 5_000, claimMs: 30, pollMs: 5 },
 	};
 	let input = (cardId: string, revision: number, answers: InboxAnswerInput["answers"]) =>
 		monaAnswers(opened.channel.id, cardId, revision, answers);
@@ -94,6 +97,9 @@ async function document() {
 		opens: () => opens,
 		kept: () => kept,
 		released: () => released,
+		stopRunning: () => {
+			runs = false;
+		},
 	};
 }
 
@@ -154,16 +160,48 @@ describe("answering from the Decisions inbox", () => {
 		expect(context.woken()).toBeGreaterThan(0);
 		// The why it starts is drafted with the answering person's sign-in, as after a Save.
 		expect(context.remembered.map(isWhyTrigger)).toEqual([true]);
-		// The document stays loaded for its passage update, then is let go.
+		// The document stays loaded for its passage update; nothing here runs it, so once nothing
+		// has claimed it in a moment, the document is let go, long before the hold's limit.
 		expect(context.kept()).toBe(1);
-		for (let attempt = 0; attempt < 100 && context.released() === 0; attempt++) await Bun.sleep(5);
+		let started = Date.now();
+		for (let attempt = 0; attempt < 400 && context.released() === 0; attempt++) await Bun.sleep(5);
 		expect(context.released()).toBe(1);
+		expect(Date.now() - started).toBeLessThan(1_000);
 		// Nobody joined the document to answer it.
 		expect(context.plan.presence.awareness.getStates().size).toBe(0);
 		let stored = await context.storage.decisionInbox.document("U_test", context.channel.id, [
 			context.channel.repositoryId,
 		]);
 		expect(stored).toEqual({ revision: outcome.ok ? outcome.channelRevision : -1, cards: [] });
+	});
+
+	it("keeps nothing loaded for work that can't run now", async () => {
+		let context = await document();
+		let { id, question } = await plannerCard(context);
+		context.stopRunning();
+		expect(
+			await answerFromInbox(
+				context.deps,
+				context.input(id, 0, { [question.id]: { optionIds: [question.options[0]!.id] } }),
+			),
+		).toMatchObject({ ok: true });
+		expect(context.kept()).toBe(0);
+	});
+
+	it("keeps at most so many documents loaded, letting the oldest go first", () => {
+		let holds = new InboxHolds(2);
+		let released: string[] = [];
+		let hold = (name: string) =>
+			holds.add({ loaded: () => true, release: () => released.push(name) });
+		let first = hold("first");
+		hold("second");
+		hold("third");
+		expect(released).toEqual(["first"]);
+		expect(first.loaded()).toBe(false);
+		expect(holds.size).toBe(2);
+		// Letting one go twice lets it go once.
+		first.release();
+		expect(released).toEqual(["first"]);
 	});
 
 	it("refuses an answer to a revision the card has moved past, changing nothing", async () => {

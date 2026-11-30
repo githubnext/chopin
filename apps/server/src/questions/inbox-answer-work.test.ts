@@ -10,7 +10,7 @@ import * as Service from "../plan/service";
 import { openPlan } from "../testing/plan";
 import { scopeSnapshot } from "./decision-followup";
 import { fixture } from "./decision-followup.test-fixtures";
-import { answerFromInbox } from "./inbox-answer";
+import { answerFromInbox, InboxHolds } from "./inbox-answer";
 import * as Questions from "./service";
 
 import type { Room } from "../rooms";
@@ -69,9 +69,12 @@ async function unattended(
 		remember: (plan, trigger, context) => runtime.contexts.remember(plan, trigger, context),
 		wake: plan => runtime.wake(plan),
 		handOff: () => {},
+		canRun: () => true,
 		keep: () => ({ loaded: () => true, release: () => released.resolve() }),
+		holds: new InboxHolds(),
 		conversationPlan,
-		timing: { limitMs: 10_000, pollMs: 5 },
+		// Its work is claimed at once here; a moment is plenty.
+		timing: { limitMs: 10_000, claimMs: 2_000, pollMs: 5 },
 	};
 	return { auth, runtime, deps, errors, members, released: released.promise };
 }

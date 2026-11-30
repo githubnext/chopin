@@ -189,7 +189,6 @@ export function decisionInboxContract(name: string, factory: StorageFactory) {
 						unanswered: 1,
 						askedAt: 300,
 						origin: "planner",
-						revision: 0,
 						draft: false,
 					},
 					seen: false,
