@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { MICROVMS } from "../testing/microvms";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -989,6 +989,108 @@ test("a machine's connector reports its size, and the limits its owner saves rea
 	expect((await listed())[0].resources).toBeNull();
 	// Nobody else sees any of it.
 	expect(await listed(bob.cookie)).toEqual([]);
+});
+
+test("only a connector's own requests say what its machine has, a report storage can't keep fails no call, and a save just before a poll waits still reaches it", async () => {
+	let { alice, request, pair, storage, runtime, documentId } = await setup(undefined, {
+		implementations: () =>
+			({
+				waiting: async () => undefined,
+				busy: async () => false,
+				disconnected: async () => {},
+			}) as never,
+	});
+	let paired = await pair(alice.cookie);
+	let host = { processors: 12, memoryMib: 31_890, multiVcpu: false };
+	let applied = {
+		cpus: 12,
+		memoryMib: 15_360,
+		capped: true,
+		agentProcessors: 1,
+		agentMemoryMib: 15_360,
+	};
+	let reporting = { ...CURRENT, ...resourcesHeaders({ host, applied }) };
+	let opened = await (await request(
+		"/api/connector/connections",
+		{ label: "Laptop", checkouts: [] },
+		undefined,
+		paired.machineToken,
+		reporting,
+	)).json();
+	let stored = async () => (await storage.machines.get(paired.machine))?.resourceReport;
+	expect(await stored()).toEqual({ host, applied });
+	let call = (token: string, headers: Record<string, string>, method = "tools/list") =>
+		request(
+			"/connector/mcp",
+			method === "tools/list"
+				? { jsonrpc: "2.0", id: 1, method }
+				: {
+					jsonrpc: "2.0",
+					id: 1,
+					method: "tools/call",
+					params: { name: method, arguments: {} },
+				},
+			undefined,
+			token,
+			headers,
+		);
+
+	// A run token is the coding agent's, which its guest can read: what it says of the machine is
+	// never taken for the connector's word.
+	let runToken = runtime.connections.runToken(
+		opened.connection.id,
+		documentId,
+		crypto.randomUUID(),
+		1,
+	);
+	let forged = resourcesHeaders({
+		host: { processors: 512, memoryMib: 4_194_304, multiVcpu: true },
+	});
+	expect((await call(runToken, { ...CURRENT, ...forged })).status).toBe(200);
+	expect(await stored()).toEqual({ host, applied });
+
+	// A report storage can't keep is logged and the call goes on; the next request reports it again.
+	let lowered = { ...applied, memoryMib: 4096, agentMemoryMib: 4096 };
+	let lowering = { ...CURRENT, ...resourcesHeaders({ host, applied: lowered }) };
+	let report = storage.machines.reportResources.bind(storage.machines);
+	storage.machines.reportResources = async () => {
+		throw new Error("storage is down");
+	};
+	let logged = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		expect((await call(opened.token, lowering)).status).toBe(200);
+		expect(logged).toHaveBeenCalledWith(
+			`chopin: could not record the resources of machine ${paired.machine} -`,
+			"storage is down",
+		);
+	} finally {
+		logged.mockRestore();
+		storage.machines.reportResources = report;
+	}
+	expect(await stored()).toEqual({ host, applied });
+	expect((await call(opened.token, lowering)).status).toBe(200);
+	expect(await stored()).toEqual({ host, applied: lowered });
+
+	// The owner saves after a poll read the machine and before it waits: it is not kept waiting.
+	let get = storage.machines.get.bind(storage.machines);
+	let between: (() => Promise<void>) | undefined;
+	storage.machines.get = async (id: string) => {
+		let found = await get(id);
+		let step = between;
+		between = undefined;
+		await step?.();
+		return found;
+	};
+	between = async () => {
+		let saved = await request(
+			`/api/connector/machines/${paired.machine}/resources`,
+			{ cpus: 4 },
+			alice.cookie,
+		);
+		expect(saved.status).toBe(200);
+	};
+	let answer = await call(opened.token, lowering, "wait_for_work");
+	expect(text(await answer.json())).toEqual({ waiting: true, resources: { cpus: 4 } });
 });
 
 test("only a connector whose agents run in microVMs connects, and one that can't run them says why on the Machines page while it is away", async () => {

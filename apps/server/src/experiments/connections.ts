@@ -166,6 +166,8 @@ export class Connections {
 	/** When each live connection opened, by id. */
 	#opened = new Map<string, number>();
 	#waiters = new Map<string, Set<() => void>>();
+	/** How many times each machine's polls were woken for it (`wakeMachine`). */
+	#machineWakes = new Map<string, number>();
 	#released = false;
 	#builds = new Map<string, string>();
 	/** Documents whose builds wait behind a connection's current one, first queued first. */
@@ -701,14 +703,29 @@ export class Connections {
 	}
 	/**
 	 * Wake every poll of one paired machine, which answers with its owner's resource limits even when
-	 * there is no work.
+	 * there is no work. A poll about to wait that read the machine before this is not kept waiting
+	 * either (`machineWakes`).
 	 */
 	wakeMachine(machineId: string) {
+		this.#machineWakes.set(machineId, this.machineWakes(machineId) + 1);
 		for (let resolve of this.#waiters.get(machineKey(machineId)) ?? []) resolve();
 	}
-	/** Wait, at most 20 seconds, for work this connection may take, or a change to its machine. */
-	wait(connection: Connection, signal: AbortSignal) {
+	/**
+	 * How many times a machine's polls have been woken, read before a poll reads the machine: a
+	 * wake between that read and its wait, which no waiter heard, makes the wait end at once.
+	 */
+	machineWakes(machineId: string) {
+		return this.#machineWakes.get(machineId) ?? 0;
+	}
+	/**
+	 * Wait, at most 20 seconds, for work this connection may take, or a change to its machine; not
+	 * at all if its machine was woken since `wakes` was read.
+	 */
+	wait(connection: Connection, signal: AbortSignal, wakes?: number) {
 		if (this.#released) return Promise.resolve();
+		if (wakes !== undefined && this.machineWakes(connection.machineId) !== wakes) {
+			return Promise.resolve();
+		}
 		let keys = [
 			machineKey(connection.machineId),
 			...connection.anyRepository
