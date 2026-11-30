@@ -23,7 +23,7 @@ export { revisePlannerCard } from "./card-planner-revision";
 export { retitle } from "./card-retitle";
 export { addServerOption } from "./card-server-options";
 export { suggest } from "./card-suggestions";
-export { readInboxCard } from "./inbox-card";
+export { readInboxCard, readOpenCard } from "./inbox-card";
 export type { InboxCardState } from "./inbox-card";
 export {
 	DECISION_ORIGINS,
