@@ -332,7 +332,7 @@ test("hours of long polls on one signal leave no listeners on it, and Ctrl-C can
 	expect(fake.cancelled.length).toBeLessThanOrEqual(1);
 });
 
-test("each answer to either poll brings the limits saved for the machine, none meaning the defaults, and each request says what it applies now", async () => {
+test("each answer to either poll brings the limits and sizes saved for the machine, none meaning the defaults, and each request says what it applies now", async () => {
 	let planners = 0;
 	let work = 0;
 	let fake = chopin({
@@ -340,7 +340,12 @@ test("each answer to either poll brings the limits saved for the machine, none m
 			if (Array.isArray(args.planners)) {
 				planners++;
 				if (planners === 1) return { kind: "planners", planners: [], resources: { cpus: 2 } };
-				if (planners === 2) return { waiting: true, resources: { cpus: 2, memoryMib: 4096 } };
+				if (planners === 2) {
+					return {
+						waiting: true,
+						resources: { cpus: 2, memoryMib: 4096, planner: { processors: 2, memoryMib: 2048 } },
+					};
+				}
 			} else {
 				work++;
 				if (work === 1) return { waiting: true, resources: { memoryMib: 8192 } };
@@ -374,7 +379,7 @@ test("each answer to either poll brings the limits saved for the machine, none m
 		reportOnRequests();
 	}
 	expect(heard.toSorted()).toEqual([
-		'{"cpus":2,"memoryMib":4096}',
+		'{"cpus":2,"memoryMib":4096,"planner":{"processors":2,"memoryMib":2048}}',
 		'{"cpus":2}',
 		'{"memoryMib":8192}',
 		"{}",

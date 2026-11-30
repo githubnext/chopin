@@ -187,9 +187,7 @@ export class PostgresMachineStore implements MachineStore {
 	}
 	limitResources(id: string, userId: string, limits: ResourceLimits) {
 		return this.run("save machine resource limits", async () => {
-			let saved = limits.cpus === undefined && limits.memoryMib === undefined
-				? null
-				: JSON.stringify(limits);
+			let saved = Object.keys(limits).length ? JSON.stringify(limits) : null;
 			let updated = await this.sql<{ id: string }[]>`
 				UPDATE machines SET resource_limits = ${saved}::text::jsonb
 				WHERE id = ${id} AND user_id = ${userId} AND revoked_at IS NULL

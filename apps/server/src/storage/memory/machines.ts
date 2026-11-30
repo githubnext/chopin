@@ -110,7 +110,7 @@ export class MemoryMachineStore implements MachineStore {
 	async limitResources(id: string, userId: string, limits: ResourceLimits) {
 		let found = this.#machines.get(id);
 		if (!found || found.userId !== userId || found.revokedAt) return false;
-		if (limits.cpus === undefined && limits.memoryMib === undefined) delete found.resourceLimits;
+		if (!Object.keys(limits).length) delete found.resourceLimits;
 		else found.resourceLimits = structuredClone(limits);
 		return true;
 	}

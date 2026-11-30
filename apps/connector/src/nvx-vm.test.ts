@@ -329,6 +329,7 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 			mkdirSync(tokens, { recursive: true });
 			let commit = git(repository, "rev-parse", "HEAD");
 			let { code, out, err } = await run({
+				kind: "build",
 				command: [
 					"bash",
 					"-c",
@@ -372,6 +373,7 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 			mkdirSync(`${folder}.tokens`, { recursive: true });
 			await sandbox.makeDisk!(`${folder}.disk`);
 			let planner = (script: string): Launch => ({
+				kind: "planner",
 				command: ["bash", "-c", script],
 				cwd: "/work/repo",
 				env: {},
@@ -402,6 +404,7 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 			await sandbox.makeDisk!(`${folder}.disk`);
 			// ext4 zeroes its inode tables a while after a first mount unless it was told they are.
 			let { code } = await run({
+				kind: "build",
 				command: ["bash", "-c", "sleep 40"],
 				cwd: "/work/repo",
 				env: {},
@@ -427,6 +430,7 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 			let victim = join(scratch, "victim");
 			mkdirSync(victim);
 			let { code } = await run({
+				kind: "build",
 				command: ["bash", "-c", `rm -rf ${home}/atomic; ln -s ${victim} ${home}/atomic`],
 				cwd: home,
 				env: {},
@@ -460,6 +464,7 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 			let tokens = join(linked, "runs", "vm-linked.tokens");
 			mkdirSync(tokens, { recursive: true });
 			let { code, err } = await run({
+				kind: "build",
 				command: [
 					"bash",
 					"-c",
@@ -486,6 +491,7 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 			mkdirSync(tokens, { recursive: true });
 			let size = async () => {
 				let { code, out } = await run({
+					kind: "build",
 					command: ["bash", "-c", "grep MemTotal /proc/meminfo; nproc"],
 					cwd: tokens,
 					env: {},
@@ -521,6 +527,7 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 			let tokens = join(base, "runs", "vm-toolchain.tokens");
 			mkdirSync(tokens, { recursive: true });
 			let c = await run({
+				kind: "build",
 				command: [
 					"bash",
 					"-c",
@@ -560,6 +567,7 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 			]);
 			// rustc links with cc, which the image's toolchain is.
 			let rust = await run({
+				kind: "build",
 				command: ["hello-rust"],
 				cwd: tokens,
 				env: {},
@@ -583,6 +591,7 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 				expect(readFileSync(join(agents, "memory.max"), "utf8").trim()).toBe(String(4 * 1024 ** 3));
 				expect(readFileSync(join(agents, "cpu.max"), "utf8").trim()).toBe("100000 100000");
 				let child = sandbox.spawn({
+					kind: "build",
 					command: ["bash", "-c", "echo up; read line"],
 					cwd: tokens,
 					env: {},
@@ -636,6 +645,7 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 				expect(readFileSync(join(agents, "memory.max"), "utf8").trim()).toBe(String(2 * 1024 ** 3));
 				let before = kills();
 				let child = sandbox.spawn({
+					kind: "build",
 					command: ["bash", "-c", 'exec node -e "$1"', "fill", fill],
 					cwd: tokens,
 					env: {},
@@ -679,6 +689,7 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 			let tokens = join(base, "runs", "vm-gone.tokens");
 			mkdirSync(tokens, { recursive: true });
 			let { code, out } = await run({
+				kind: "build",
 				command: [gone, "-c", "echo ran in the image"],
 				cwd: tokens,
 				env: {},
@@ -695,6 +706,7 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 		async () => {
 			let cwd = mkdtempSync(join(scratch, "cwd-"));
 			let installed = await run({
+				kind: "build",
 				command: ["from-tool"],
 				cwd,
 				env: {},
@@ -702,6 +714,7 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 			});
 			expect(installed).toMatchObject({ code: 0, out: "installed from the host folder\n" });
 			let agent = await run({
+				kind: "build",
 				command: ["bash", "-c", `test -e ${INSTALL_FROM} && echo there || echo absent`],
 				cwd,
 				env: {},
@@ -718,6 +731,7 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 		let get = (port: number | undefined, fd: number) =>
 			`exec ${fd}<>/dev/tcp/10.0.0.1/$P; printf 'GET http://127.0.0.1:${port}/ HTTP/1.1\\r\\nHost: x\\r\\nConnection: close\\r\\n\\r\\n' >&${fd}; timeout 5 tail -1 <&${fd}`;
 		let { code, out } = await run({
+			kind: "build",
 			command: [
 				"bash",
 				"-c",
@@ -762,6 +776,7 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 			].map(line => JSON.stringify(line)).join("\n");
 			let bridge = sandbox.bridge;
 			let { code, out } = await run({
+				kind: "build",
 				command: [
 					"bash",
 					"-c",
@@ -795,6 +810,7 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 		let marker = `${600 + Math.floor(Math.random() * 1000)}.${process.pid}`;
 		mkdirSync(tokens, { recursive: true });
 		let { code } = await run({
+			kind: "build",
 			command: ["bash", "-c", `setsid sleep ${marker} >/dev/null 2>&1 < /dev/null & echo started`],
 			cwd: tokens,
 			env: {},
@@ -814,6 +830,7 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 			let tokens = join(base, "runs", "vm-end.tokens");
 			mkdirSync(tokens, { recursive: true });
 			let child = sandbox.spawn({
+				kind: "build",
 				command: ["bash", "-c", "echo up; sleep 600"],
 				cwd: tokens,
 				env: {},
@@ -855,6 +872,7 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 			retried = [];
 			failing = 1;
 			let child = sandbox.spawn({
+				kind: "build",
 				command: ["bash", "-c", `echo ran >> ${runs}/runs; read line; echo "read $line"`],
 				cwd: runs,
 				env: {},
@@ -886,6 +904,7 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 			mkdirSync(tokens, { recursive: true });
 			failing = 3;
 			let { code, out, err } = await run({
+				kind: "build",
 				command: ["bash", "-c", "echo ran"],
 				cwd: tokens,
 				env: {},
@@ -913,6 +932,7 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 			retried = [];
 			denying = true;
 			let { code, out, err } = await run({
+				kind: "build",
 				command: ["bash", "-c", "echo ran"],
 				cwd: tokens,
 				env: {},
@@ -940,6 +960,7 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 		mkdirSync(tokens, { recursive: true });
 		let secret = `canary-${Math.random().toString(36).slice(2)}`;
 		let child = sandbox.spawn({
+			kind: "build",
 			command: ["bash", "-c", "echo $CHOPIN_TEST_SECRET; sleep 2"],
 			cwd: tokens,
 			env: { CHOPIN_TEST_SECRET: secret },
@@ -1080,6 +1101,7 @@ describe.skipIf(!usable)("chopin connect with a Planner command", () => {
 				mkdirSync(folder);
 				let launching = Date.now();
 				let child = machine.spawn({
+					kind: "build",
 					command: settings.plannerCommand,
 					cwd: folder,
 					env: {},

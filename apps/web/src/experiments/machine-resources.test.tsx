@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { gibWords, limitsToSave, MachineResources } from "./machine-resources";
+import { gibWords, limitsToSave, MachineResources, sizeNote } from "./machine-resources";
+import { AGENT_SIZES } from "@chopin/protocol/connector";
 
 import type { UncappedReason } from "@chopin/protocol/connector";
 import type { Machine, MachineResources as Resources, TeammateMachine } from "../machine-summary";
@@ -59,6 +60,24 @@ function markup(machine: Machine | TeammateMachine, owner?: string) {
 	return renderToStaticMarkup(<MachineResources machine={machine} owner={owner} />);
 }
 
+/**
+ * Each size card's words, in order, per row (Each Planner, Each build), with whether its radio is
+ * chosen and whether it is disabled.
+ */
+function sizes(html: string) {
+	let groups = html.split('role="radiogroup"').slice(1);
+	return groups.map(group =>
+		[...group.matchAll(/<label class="machine-size"[^>]*>(.*?)<\/label>/g)].map(([, card]) => {
+			let input = /<input[^>]*>/.exec(card!)![0];
+			return [
+				card!.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim(),
+				/\schecked=""/.test(input),
+				/\sdisabled=""/.test(input),
+			];
+		})
+	);
+}
+
 /** Each button's label and whether it is disabled, in order. */
 function buttons(html: string) {
 	return [...html.matchAll(/<button([^>]*)>([^<]*)<\/button>/g)].map(([, attributes, label]) => [
@@ -86,8 +105,6 @@ test("an owner's machine starts at every processor and its memory less what the 
 	// 31.1 GiB less the 3.5 GiB it keeps for itself, in whole GiB.
 	expect(said).toContain("Memory limit 27 GiB");
 	expect(said).toContain("This machine has 31.1 GiB of memory");
-	// At most 16 GiB, whatever the limit.
-	expect(said).toContain("Each agent can use up to 1 vCPU and 16 GiB.");
 	expect(said).toContain("Applies to agents started from now on.");
 	// What its connector applies is what the sliders show, so nothing more is said of it.
 	expect(said).not.toContain("picks up the change");
@@ -103,6 +120,32 @@ test("an owner's machine starts at every processor and its memory less what the 
 	expect(sliders[1]).toContain('max="31"');
 	expect(sliders[1]).toContain('aria-valuetext="27 GiB"');
 	for (let slider of sliders) expect(slider).not.toContain("disabled");
+	// Each Planner and each build is Auto, at most 16 GiB whatever the limit, and one vCPU while the
+	// machine's NVX boots one: a named size more vCPUs than that is chosen all the same, and says
+	// it runs with one; one whose memory the limit can't hold beside its microVM's GiB can't be.
+	let cards = [
+		["Auto 1 vCPU and 16 GiB", true, false],
+		["Small 1 vCPU and 2 GiB", false, false],
+		[
+			"Medium 2 vCPUs and 4 GiB Runs with 1 vCPU until chopin on this machine can give more",
+			false,
+			false,
+		],
+		[
+			"Large 4 vCPUs and 8 GiB Runs with 1 vCPU until chopin on this machine can give more",
+			false,
+			false,
+		],
+		[
+			"X-Large 8 vCPUs and 16 GiB Runs with 1 vCPU until chopin on this machine can give more",
+			false,
+			false,
+		],
+		["2X-Large 8 vCPUs and 32 GiB Needs a memory limit of 33 GiB", false, true],
+	];
+	expect(sizes(html)).toEqual([cards, cards]);
+	expect(said).toContain("Each Planner Auto");
+	expect(said).toContain("Each build Auto");
 	// Nothing saved and nothing moved: neither button has anything to do.
 	expect(buttons(html)).toEqual([["Reset to defaults", true], ["Save", true]]);
 });
@@ -123,7 +166,9 @@ test("saved limits are shown with what each agent gets under them, and can be re
 	expect(said).toContain("CPU limit 6 CPUs");
 	expect(said).toContain("Memory limit 32 GiB");
 	// The most of 1, 2, 4 and 8 the CPU limit allows, and at most 16 GiB.
-	expect(said).toContain("Each agent can use up to 4 vCPUs and 16 GiB.");
+	expect(said).toContain("Auto 4 vCPUs and 16 GiB");
+	// X-Large's 8 vCPUs are held to the 4 the limit gives.
+	expect(said).toContain("X-Large 8 vCPUs and 16 GiB Runs with 4 vCPUs under this CPU limit");
 	expect(buttons(markup(machine))).toEqual([["Reset to defaults", false], ["Save", true]]);
 });
 
@@ -141,7 +186,7 @@ test("limits its connector hasn't taken up yet are told apart from the ones it a
 	}));
 	expect(said).toContain("CPU limit 4 CPUs");
 	// The memory limit less the 1 GiB the host spends running the agent's microVM.
-	expect(said).toContain("Each agent can use up to 1 vCPU and 7 GiB.");
+	expect(said).toContain("Auto 1 vCPU and 7 GiB");
 	expect(said).toContain(
 		"Agents start with 12 CPUs and 15 GiB until chopin on this machine picks up the change.",
 	);
@@ -215,6 +260,13 @@ test("a teammate reads a shared machine's limits but can't move them", () => {
 	let sliders = [...html.matchAll(/<input[^>]*type="range"[^>]*>/g)].map(([input]) => input);
 	expect(sliders).toHaveLength(2);
 	for (let slider of sliders) expect(slider).toContain("disabled");
+	// The sizes read as chosen, and none can be chosen.
+	for (let row of sizes(html)) {
+		expect(row.filter(([, chosen]) => chosen).map(([card]) => card)).toEqual([
+			"Auto 1 vCPU and 16 GiB",
+		]);
+		expect(row.every(([, , disabled]) => disabled)).toBe(true);
+	}
 	expect(words(machine, "rival")).toContain("Only rival can change these.");
 });
 
@@ -229,11 +281,123 @@ test("a machine whose connector doesn't say how big it is asks for chopin to be 
 	);
 });
 
-test("a limit left at its default isn't saved, so it follows the host", () => {
+test("a limit left at its default isn't saved, so it follows the host, and a size left Auto isn't either", () => {
 	let resources = { host, saved: {}, applied: null };
 	expect(limitsToSave({ cpus: 12, memoryMib: 27_648 }, resources)).toEqual({});
 	expect(limitsToSave({ cpus: 4, memoryMib: 27_648 }, resources)).toEqual({ cpus: 4 });
 	expect(limitsToSave({ cpus: 12, memoryMib: 4096 }, resources)).toEqual({ memoryMib: 4096 });
+	expect(
+		limitsToSave(
+			{ cpus: 12, memoryMib: 27_648, build: { processors: 2, memoryMib: 4096 } },
+			resources,
+		),
+	).toEqual({ build: { processors: 2, memoryMib: 4096 } });
+});
+
+let sizedHost = { processors: 16, memoryMib: 65_536, multiVcpu: true };
+let sizedApplied = (planner: [number, number], build: [number, number], limits = [16, 59_392]) => ({
+	cpus: limits[0]!,
+	memoryMib: limits[1]!,
+	capped: true,
+	agentProcessors: 8,
+	agentMemoryMib: 16_384,
+	sizes: {
+		planner: { processors: planner[0] as 1, memoryMib: planner[1] },
+		build: { processors: build[0] as 1, memoryMib: build[1] },
+	},
+});
+
+test("each Planner and each build shows the size saved for it, chosen among the named sizes", () => {
+	let machine = own({
+		host: sizedHost,
+		saved: { planner: { processors: 2, memoryMib: 4096 } },
+		applied: sizedApplied([2, 4096], [8, 16_384]),
+	});
+	let html = markup(machine);
+	let [planner, build] = sizes(html);
+	expect(planner!.filter(([, chosen]) => chosen).map(([card]) => card)).toEqual([
+		"Medium 2 vCPUs and 4 GiB",
+	]);
+	expect(build!.filter(([, chosen]) => chosen).map(([card]) => card)).toEqual([
+		"Auto 8 vCPUs and 16 GiB",
+	]);
+	// What the connector applies is what is saved: nothing more to say, and nothing to save.
+	let said = words(machine);
+	expect(said).not.toContain("picks up the change");
+	expect(said).not.toContain("doesn't fit");
+	expect(buttons(html)).toEqual([["Reset to defaults", false], ["Save", true]]);
+});
+
+test("a saved size the limits leave no room for stays chosen, and says what each agent gets instead", () => {
+	let machine = own({
+		host: sizedHost,
+		saved: {
+			cpus: 2,
+			memoryMib: 4096,
+			planner: { processors: 4, memoryMib: 8192 },
+			build: { processors: 1, memoryMib: 2048 },
+		},
+		applied: sizedApplied([2, 3072], [1, 2048], [2, 4096]),
+	});
+	let said = words(machine);
+	expect(said).toContain("Large doesn't fit these limits, so each Planner gets 2 vCPUs and 3 GiB.");
+	let [planner, build] = sizes(markup(machine));
+	// Chosen, though it can't be chosen again under these limits.
+	expect(planner!.find(([card]) => String(card).startsWith("Large"))).toEqual([
+		"Large 4 vCPUs and 8 GiB Needs a memory limit of 9 GiB",
+		true,
+		true,
+	]);
+	// The build's Small fits, so nothing is said of it.
+	expect(build!.filter(([, chosen]) => chosen).map(([card]) => card)).toEqual([
+		"Small 1 vCPU and 2 GiB",
+	]);
+	expect(said).not.toContain("each build gets");
+	// One whose vCPUs alone are held, where the machine's NVX boots one, says so too.
+	let single = words(own({
+		host: { ...sizedHost, multiVcpu: false },
+		saved: { build: { processors: 4, memoryMib: 8192 } },
+		applied: sizedApplied([1, 16_384], [1, 8192]),
+	}));
+	expect(single).toContain(
+		"Each build gets 1 vCPU and 8 GiB until chopin on this machine can give more vCPUs.",
+	);
+});
+
+test("sizes its connector hasn't taken up yet are told apart, and a connector from before sizes asks to be updated", () => {
+	let pending = words(own({
+		host: sizedHost,
+		saved: { build: { processors: 1, memoryMib: 2048 } },
+		applied: sizedApplied([8, 16_384], [8, 16_384]),
+	}));
+	expect(pending).toContain(
+		"builds start with 8 vCPUs and 16 GiB until chopin on this machine picks up the change.",
+	);
+	let { sizes: _, ...older } = sizedApplied([8, 16_384], [8, 16_384]);
+	expect(words(own({ host: sizedHost, saved: {}, applied: older }))).toContain(
+		"Every agent gets the Auto size until chopin on this machine is updated: chopin update",
+	);
+	expect(words(teammates({ host: sizedHost, saved: {}, applied: older }), "rival")).toContain(
+		"Every agent gets the Auto size until rival updates chopin on it.",
+	);
+});
+
+test("a named size can't be chosen only where its memory doesn't fit beside its microVM's cost", () => {
+	let [small, medium, large] = AGENT_SIZES;
+	expect(sizeNote(small, { cpus: 1, memoryMib: 3072 }, false)).toBeUndefined();
+	expect(sizeNote(small, { cpus: 1, memoryMib: 2048 }, false)).toEqual({
+		unfit: true,
+		words: "Needs a memory limit of 3 GiB",
+	});
+	expect(sizeNote(medium, { cpus: 1, memoryMib: 8192 }, true)).toEqual({
+		unfit: false,
+		words: "Runs with 1 vCPU under this CPU limit",
+	});
+	expect(sizeNote(large, { cpus: 8, memoryMib: 16_384 }, false)).toEqual({
+		unfit: false,
+		words: "Runs with 1 vCPU until chopin on this machine can give more",
+	});
+	expect(sizeNote(large, { cpus: 8, memoryMib: 16_384 }, true)).toBeUndefined();
 });
 
 test("memory is said in GiB, to a tenth where it isn't whole", () => {

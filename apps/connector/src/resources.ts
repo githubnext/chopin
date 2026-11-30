@@ -4,6 +4,9 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { availableParallelism, freemem, totalmem } from "node:os";
 import { join, posix } from "node:path";
 import {
+	AGENT_KINDS,
+	type AgentKind,
+	type AgentSize,
 	agentSize,
 	type AppliedResources,
 	type HostSize,
@@ -23,9 +26,10 @@ import { type PoolJob, poolJob } from "./windows-host";
  * A machine's resources, as Docker Desktop shares its VM: its owner sets a CPU limit and a memory
  * limit in Chopin (unset, every logical processor and its memory less a reserve for the machine
  * itself, as `defaultLimits` works it out), and every agent's microVM runs in the one pool they
- * make. Each boots with the memory limit less 1 GiB (16 GiB at most), the 1 GiB being what running
- * its microVM costs the host, which the pool counts too, and, where the pinned NVX can boot more
- * than one, as many vCPUs of 1, 2, 4 and 8 as the CPU limit allows. The pool holds them to the
+ * make. Each boots with the size its owner chose for its kind, a Planner's or a build's, held to the
+ * limits; or, sized Auto, with the memory limit less 1 GiB (16 GiB at most), the 1 GiB being what
+ * running its microVM costs the host, which the pool counts too, and, where the pinned NVX can boot
+ * more than one, as many vCPUs of 1, 2, 4 and 8 as the CPU limit allows. The pool holds them to the
  * limits together where the machine can (one cgroup on Linux; on Windows, one Job object, to the
  * CPU limit only), and a launch waits while the pool is too full to boot it, `ADMIT_WAIT_MS` at
  * most. A change applies to agents started after it: a running agent keeps the pool it started in,
@@ -80,8 +84,8 @@ export type WaitingLaunch = { what: string; since: number };
 
 /** One launch let into the pool, from its admission until it ends. */
 export type Admission = {
-	/** What its microVM boots with: the limits as it was admitted. */
-	size: { processors: 1 | 2 | 4 | 8; memoryMib: number };
+	/** What its microVM boots with: its kind's size, held to the limits as it was admitted. */
+	size: AgentSize;
 	/** Its microVM booted, so what it takes is in the pool's own count now. More than once is once. */
 	booted(): void;
 	/** It ended, or never started. More than once is once. */
@@ -96,19 +100,22 @@ export type ResourcePool = {
 	applied(): AppliedResources;
 	/** The machine's size and what it applies, as headers on every request to Chopin. */
 	headers(): Record<string, string>;
-	/** Chopin's saved limits (`{}` for none, the defaults): what launches from now on are held to. */
+	/**
+	 * Chopin's saved limits and sizes (`{}` for none, the defaults): what launches from now on are
+	 * held to and sized by.
+	 */
 	update(saved: ResourceLimits): void;
 	/**
-	 * A launch let in at once, or undefined where it must wait: another waits, or the pool is full.
-	 * `what` names it while it runs (see `admit`).
+	 * A launch of `kind` let in at once, or undefined where it must wait: another waits, or the pool
+	 * is full. `what` names it while it runs (see `admit`).
 	 */
-	admitNow(what?: string): Admission | undefined;
+	admitNow(kind: AgentKind, what?: string): Admission | undefined;
 	/**
-	 * Waits for room in the pool, after every launch that waited before; rejects if `signal` ends,
-	 * or after `ADMIT_WAIT_MS`, saying what fills the pool. `what` names the launch as `chopin
-	 * status` and that refusal do: "the Planner of <document>".
+	 * Waits for room in the pool for a launch of `kind`, after every launch that waited before;
+	 * rejects if `signal` ends, or after `ADMIT_WAIT_MS`, saying what fills the pool. `what` names
+	 * the launch as `chopin status` and that refusal do: "the Planner of <document>".
 	 */
-	admit(options?: { what?: string; signal?: AbortSignal }): Promise<Admission>;
+	admit(options: { kind: AgentKind; what?: string; signal?: AbortSignal }): Promise<Admission>;
 	/**
 	 * The memory limit and what is free in the pool for another launch, in bytes, and how many
 	 * launches wait for room.
@@ -129,7 +136,9 @@ export type ResourcePool = {
  * yet. Launches that wait are let in in the order they came, whenever an agent boots or exits, the
  * limits change, and every `pollMs` while any waits; one still waiting after `waitMs` ends, saying
  * the memory limit and what fills the pool. `waiting` hears the launches that wait each time they
- * change.
+ * change. A launch is sized in the moment it is let in, from its kind's saved size held to the
+ * limits then (`agentSize`), and keeps that size: the room it is let in by is the same `BOOT_MIB`
+ * whatever its size, since a guest's memory costs the host only as it is touched.
  *
  * The cap is the limit in force, or more while launches let in under a higher one (or while a
  * higher one was in force) run, and never less than what the pool uses: a lower limit never makes
@@ -164,7 +173,7 @@ export function resourcePool(options: {
 	 */
 	type Running = { held: Limits; booted: boolean; what: string };
 	let running = new Set<Running>();
-	type Waiter = WaitingLaunch & { grant(admission: Admission): void };
+	type Waiter = WaitingLaunch & { kind: AgentKind; grant(admission: Admission): void };
 	let queue: Waiter[] = [];
 	let told = () => options.waiting?.(queue.map(({ what, since }) => ({ what, since })));
 	let timer: ReturnType<typeof setInterval> | undefined;
@@ -175,9 +184,16 @@ export function resourcePool(options: {
 	let booting = () => [...running].filter(entry => !entry.booted).length;
 	/** The memory limit, never more than the cap really set, which a raise that failed leaves lower. */
 	let ceiling = () => Math.min(limits().memoryMib * MIB, capped ?? Infinity);
-	/** What an agent let in now boots with: sized to the limit the pool is really held to. */
-	let size = () =>
-		agentSize({ ...limits(), memoryMib: Math.floor(ceiling() / MIB) }, host.multiVcpu);
+	/**
+	 * What an agent of `kind` (Auto, without one) let in now boots with: its saved size, held to the
+	 * limits and the memory limit the pool is really held to.
+	 */
+	let size = (kind?: AgentKind) =>
+		agentSize(
+			{ ...limits(), memoryMib: Math.floor(ceiling() / MIB) },
+			host.multiVcpu,
+			kind ? saved[kind] : {},
+		);
 	/**
 	 * Room for another launch. A pool with no launch in it has the host's memory available: what the
 	 * kernel still counts of the agents that left (its own structures) never keeps one out.
@@ -215,12 +231,12 @@ export function resourcePool(options: {
 			failing = true;
 		}
 	};
-	let grant = (what = "an agent"): Admission => {
+	let grant = (kind: AgentKind, what = "an agent"): Admission => {
 		let entry: Running = { held: limits(), booted: false, what };
 		running.add(entry);
 		let ended = false;
 		return {
-			size: size(),
+			size: size(kind),
 			booted() {
 				if (entry.booted || ended) return;
 				entry.booted = true;
@@ -239,7 +255,7 @@ export function resourcePool(options: {
 		let before = queue.length;
 		while (queue.length && free() >= BOOT_MIB * MIB) {
 			let next = queue.shift()!;
-			next.grant(grant(next.what));
+			next.grant(grant(next.kind, next.what));
 		}
 		if (queue.length !== before) told();
 		if (queue.length && !timer) {
@@ -250,8 +266,8 @@ export function resourcePool(options: {
 			timer = undefined;
 		}
 	};
-	let admitNow = (what?: string) =>
-		queue.length || free() < BOOT_MIB * MIB ? undefined : grant(what);
+	let admitNow = (kind: AgentKind, what?: string) =>
+		queue.length || free() < BOOT_MIB * MIB ? undefined : grant(kind, what);
 	/**
 	 * Why a launch that waited `ms` never had room: what the pool's agents use of the memory limit,
 	 * where that is what holds it back, else the host's memory available; and which agents run.
@@ -293,6 +309,10 @@ export function resourcePool(options: {
 			agentProcessors: agent.processors,
 			agentMemoryMib: agent.memoryMib,
 			...why ? { uncapped: why } : {},
+			sizes: Object.fromEntries(AGENT_KINDS.map(kind => [kind, size(kind)])) as Record<
+				AgentKind,
+				AgentSize
+			>,
 		};
 	};
 	reconcile();
@@ -303,16 +323,16 @@ export function resourcePool(options: {
 		headers: () => resourcesHeaders({ host, applied: applied() }),
 		update(next) {
 			let value = parseResourceLimits(next);
-			if (value.cpus === saved.cpus && value.memoryMib === saved.memoryMib) return;
+			if (JSON.stringify(value) === JSON.stringify(saved)) return;
 			saved = value;
 			options.keep?.(value);
 			reconcile();
 			pump();
 		},
 		admitNow,
-		admit({ what, signal } = {}) {
+		admit({ kind, what, signal }) {
 			if (signal?.aborted) return Promise.reject(signal.reason);
-			let now = admitNow(what);
+			let now = admitNow(kind, what);
 			if (now) return Promise.resolve(now);
 			return new Promise((resolve, reject) => {
 				let leave = (error: unknown) => {
@@ -325,6 +345,7 @@ export function resourcePool(options: {
 					reject(error);
 				};
 				let waiter: Waiter = {
+					kind,
 					what: what ?? "an agent",
 					since: Date.now(),
 					grant(admission) {
@@ -361,25 +382,39 @@ function gib(mib: number) {
 	return `${+(mib / 1024).toFixed(1)} GiB`;
 }
 
+/** `1 vCPU and 2 GiB`. */
+function sizeWords(size: AgentSize) {
+	return `${size.processors} vCPU${size.processors > 1 ? "s" : ""} and ${gib(size.memoryMib)}`;
+}
+
 /**
  * What `chopin connect` says of its agents' pool: the limits it holds them to together and what
- * each boots with, or, where nothing holds them together, why, with `detail` where there is more to
- * say, and the fix where there is one.
+ * each boots with, a Planner and a build apart where their sizes differ, or, where nothing holds
+ * them together, why, with `detail` where there is more to say, and the fix where there is one.
  */
 export function resourcesWords(pool: Pick<ResourcePool, "host" | "applied">, detail?: string) {
 	let applied = pool.applied();
-	let each = `${applied.agentProcessors} vCPU${applied.agentProcessors > 1 ? "s" : ""} and ${
-		gib(applied.agentMemoryMib)
-	}`;
+	let { planner, build } = applied.sizes!;
+	let apart = planner.processors !== build.processors || planner.memoryMib !== build.memoryMib;
 	let limits = `${applied.cpus} of ${pool.host.processors} CPUs and ${gib(applied.memoryMib)} of ${
 		gib(pool.host.memoryMib)
 	}`;
-	if (applied.capped) return `Agents share at most ${limits}; each boots with ${each}.`;
+	if (applied.capped) {
+		return `Agents share at most ${limits}; ${
+			apart
+				? `each Planner boots with ${sizeWords(planner)} and each build with ${sizeWords(build)}`
+				: `each boots with ${sizeWords(planner)}`
+		}.`;
+	}
 	let why = applied.uncapped ? UNCAPPED_REASONS[applied.uncapped] : "nothing holds them here";
 	let service = applied.uncapped === "not-service" || applied.uncapped === "old-service";
-	return `Each agent boots with ${each}, but agents aren't held to ${limits} together: ${why}${
-		detail ? ` (${detail})` : ""
-	}.${service ? " To hold them to it: chopin service install." : ""}`;
+	return `${
+		apart
+			? `Each Planner boots with ${sizeWords(planner)} and each build with ${sizeWords(build)}`
+			: `Each agent boots with ${sizeWords(planner)}`
+	}, but agents aren't held to ${limits} together: ${why}${detail ? ` (${detail})` : ""}.${
+		service ? " To hold them to it: chopin service install." : ""
+	}`;
 }
 
 /** `<base>/resources.json`: the limits each Chopin server last said its owner saved. */

@@ -59,14 +59,101 @@ describe("an agent's size", () => {
 			capped: false,
 			agentProcessors: 1,
 			agentMemoryMib: 16_384,
+			sizes: {
+				planner: { processors: 1, memoryMib: 16_384 },
+				build: { processors: 1, memoryMib: 16_384 },
+			},
 		});
 		expect(pool.headers()).toEqual({
 			"chopin-connector-host-processors": "12",
 			"chopin-connector-host-memory-mib": "65536",
 			"chopin-connector-resources": "12,59392,0,1,16384",
+			"chopin-connector-agent-sizes": "1,16384,1,16384",
 		});
 		pool.update({ cpus: 6, memoryMib: 8192 });
 		expect(pool.headers()["chopin-connector-resources"]).toBe("6,8192,0,1,7168");
+		expect(pool.headers()["chopin-connector-agent-sizes"]).toBe("1,7168,1,7168");
+	});
+
+	test("a Planner and a build each boot with the size saved for its kind, and Auto as before", () => {
+		let pool = resourcePool({
+			host: { ...HOST, multiVcpu: true },
+			saved: { planner: { processors: 2, memoryMib: 4096 } },
+			available: () => 64 * GIB,
+		});
+		let sizes = () => {
+			let planner = pool.admitNow("planner", "the Planner of https://chopin.example/d/1")!;
+			let build = pool.admitNow("build", "the build run-1")!;
+			planner.ended();
+			build.ended();
+			return [planner.size, build.size];
+		};
+		expect(sizes()).toEqual([
+			{ processors: 2, memoryMib: 4096 },
+			{ processors: 8, memoryMib: 16_384 },
+		]);
+		pool.update({
+			planner: { processors: 2, memoryMib: 4096 },
+			build: { processors: 8, memoryMib: 32_768 },
+		});
+		expect(sizes()).toEqual([
+			{ processors: 2, memoryMib: 4096 },
+			{ processors: 8, memoryMib: 32_768 },
+		]);
+		// The limits' header reads as before, an agent sized Auto; the sizes travel beside it.
+		expect(pool.headers()).toMatchObject({
+			"chopin-connector-resources": "12,59392,0,8,16384",
+			"chopin-connector-agent-sizes": "2,4096,8,32768",
+		});
+	});
+
+	test("a saved size the limits don't leave room for is held to them as each agent is let in, and given back as they rise", () => {
+		let pool = resourcePool({
+			host: { ...HOST, multiVcpu: true },
+			saved: { cpus: 3, memoryMib: 8192, build: { processors: 8, memoryMib: 32_768 } },
+			available: () => 64 * GIB,
+		});
+		let build = () => {
+			let admitted = pool.admitNow("build")!;
+			admitted.ended();
+			return admitted.size;
+		};
+		// The most of 1, 2, 4 and 8 within 3 CPUs, and 1 GiB under the 8 GiB limit.
+		expect(build()).toEqual({ processors: 2, memoryMib: 7168 });
+		expect(pool.applied().sizes?.build).toEqual({ processors: 2, memoryMib: 7168 });
+		pool.update({ cpus: 1, memoryMib: 2048, build: { processors: 8, memoryMib: 32_768 } });
+		expect(build()).toEqual({ processors: 1, memoryMib: 1024 });
+		pool.update({ build: { processors: 8, memoryMib: 32_768 } });
+		expect(build()).toEqual({ processors: 8, memoryMib: 32_768 });
+		// An NVX that boots one vCPU boots every agent with one, whatever was saved.
+		let single = resourcePool({
+			host: HOST,
+			saved: { planner: { processors: 4, memoryMib: 8192 } },
+			available: () => 64 * GIB,
+		});
+		expect(single.admitNow("planner")!.size).toEqual({ processors: 1, memoryMib: 8192 });
+	});
+
+	test("an agent keeps the size it was let in with when its size or the limits are lowered after", () => {
+		let { cap, last } = recorder({ used: () => 0 });
+		let pool = resourcePool({
+			host: { ...HOST, multiVcpu: true },
+			saved: { memoryMib: 40_960, planner: { processors: 8, memoryMib: 32_768 } },
+			cap,
+			available: () => 64 * GIB,
+		});
+		let first = pool.admitNow("planner")!;
+		first.booted();
+		pool.update({ memoryMib: 8192, planner: { processors: 8, memoryMib: 32_768 } });
+		let second = pool.admitNow("planner")!;
+		expect([first.size, second.size]).toEqual([
+			{ processors: 8, memoryMib: 32_768 },
+			{ processors: 8, memoryMib: 7168 },
+		]);
+		// memory.max still holds the first beside its microVM's cost, as before sizes.
+		expect(last()).toEqual([40, undefined]);
+		first.ended();
+		expect(last()).toEqual([8, undefined]);
 	});
 
 	test("where its NVX boots more than one, an agent gets the most vCPUs of 1, 2, 4 and 8 the CPU limit allows", () => {
@@ -76,7 +163,7 @@ describe("an agent's size", () => {
 		});
 		let vcpus = (cpus: number) => {
 			pool.update({ cpus });
-			let admitted = pool.admitNow()!;
+			let admitted = pool.admitNow("build")!;
 			admitted.ended();
 			return admitted.size.processors;
 		};
@@ -90,9 +177,9 @@ describe("an agent's size", () => {
 			saved: { memoryMib: 8192 },
 			available: () => 64 * GIB,
 		});
-		let before = pool.admitNow()!;
+		let before = pool.admitNow("build")!;
 		pool.update({ memoryMib: 4096 });
-		let after = pool.admitNow()!;
+		let after = pool.admitNow("build")!;
 		expect([before.size.memoryMib, after.size.memoryMib]).toEqual([7168, 3072]);
 	});
 
@@ -102,8 +189,10 @@ describe("an agent's size", () => {
 		pool.update({ cpus: 4 });
 		pool.update({ cpus: 2 });
 		pool.update({ cpus: 2 });
+		pool.update({ cpus: 2, build: { processors: 1, memoryMib: 2048 } });
+		pool.update({ cpus: 2, build: { processors: 1, memoryMib: 2048 } });
 		pool.update({});
-		expect(kept).toEqual([{ cpus: 2 }, {}]);
+		expect(kept).toEqual([{ cpus: 2 }, { cpus: 2, build: { processors: 1, memoryMib: 2048 } }, {}]);
 		expect(pool.limits()).toEqual({ cpus: 12, memoryMib: 59_392 });
 	});
 });
@@ -122,7 +211,7 @@ describe("letting launches into the pool", () => {
 		let order: string[] = [];
 		let admissions = new Map<string, Admission>();
 		let launches = ["a", "b", "c", "d", "e", "f"].map(name =>
-			pool.admit().then(admission => {
+			pool.admit({ kind: "build" }).then(admission => {
 				order.push(name);
 				admissions.set(name, admission);
 			})
@@ -152,8 +241,8 @@ describe("letting launches into the pool", () => {
 	test("a launch waits while the host has too little memory available, and is let in once it has, with no agent's boot or exit to say so", async () => {
 		let available = GIB / 2;
 		let pool = resourcePool({ host: HOST, available: () => available, pollMs: 10 });
-		expect(pool.admitNow()).toBeUndefined();
-		let waiting = pool.admit();
+		expect(pool.admitNow("build")).toBeUndefined();
+		let waiting = pool.admit({ kind: "build" });
 		await Bun.sleep(30);
 		expect(await settled(waiting)).toBe(false);
 		available = 2 * GIB;
@@ -166,8 +255,8 @@ describe("letting launches into the pool", () => {
 		let available = 0;
 		let pool = resourcePool({ host: HOST, available: () => available, pollMs: 10 });
 		let stop = new AbortController();
-		let first = pool.admit({ signal: stop.signal });
-		let second = pool.admit();
+		let first = pool.admit({ kind: "build", signal: stop.signal });
+		let second = pool.admit({ kind: "build" });
 		stop.abort(new Error("stopped"));
 		expect(first).rejects.toThrow("stopped");
 		expect(pool.waiting()).toBe(1);
@@ -189,10 +278,10 @@ describe("letting launches into the pool", () => {
 			waitMs: 40,
 			waiting: launches => heard.push(launches.map(launch => launch.what)),
 		});
-		pool.admitNow("the Planner of https://chopin.example/d/1")!.booted();
-		pool.admitNow("the build run-1")!.booted();
+		pool.admitNow("planner", "the Planner of https://chopin.example/d/1")!.booted();
+		pool.admitNow("build", "the build run-1")!.booted();
 		used = 7.5;
-		let waiting = pool.admit({ what: "the spike run-2" });
+		let waiting = pool.admit({ kind: "build", what: "the spike run-2" });
 		expect(heard).toEqual([["the spike run-2"]]);
 		expect(pool.memory().waiting).toBe(1);
 		await expect(waiting).rejects.toThrow(
@@ -211,7 +300,10 @@ describe("letting launches into the pool", () => {
 			pollMs: 60_000,
 			waitMs: 30,
 		});
-		let waiting = pool.admit({ what: "the Planner of https://chopin.example/d/3" });
+		let waiting = pool.admit({
+			kind: "planner",
+			what: "the Planner of https://chopin.example/d/3",
+		});
 		await Bun.sleep(10);
 		available = 2 * GIB;
 		let admitted = await waiting;
@@ -226,7 +318,8 @@ describe("letting launches into the pool", () => {
 			pollMs: 5,
 			waitMs: 20,
 		});
-		await expect(pool.admit({ what: "the Planner of https://chopin.example/d/2" })).rejects
+		await expect(pool.admit({ kind: "planner", what: "the Planner of https://chopin.example/d/2" }))
+			.rejects
 			.toThrow(
 				"Not run: for 1 minute this machine had no room for another agent's microVM: it has only 0.5 GiB of memory available, with none of chopin's agents running in its 58 GiB memory limit. Free some of its memory.",
 			);
@@ -242,13 +335,13 @@ describe("letting launches into the pool", () => {
 			available: () => 64 * GIB,
 		});
 		expect(pool.limits().memoryMib).toBe(2048);
-		let only = pool.admitNow()!;
+		let only = pool.admitNow("build")!;
 		expect(only).toBeDefined();
 		expect(only.size.memoryMib).toBe(1024);
 		// One agent fills a 2 GiB pool.
-		expect(pool.admitNow()).toBeUndefined();
+		expect(pool.admitNow("build")).toBeUndefined();
 		only.ended();
-		expect(pool.admitNow()).toBeDefined();
+		expect(pool.admitNow("build")).toBeDefined();
 	});
 
 	test("an agent's room is the memory limit less what the pool uses, or the host's memory available where that is less", () => {
@@ -261,11 +354,11 @@ describe("letting launches into the pool", () => {
 			cap,
 			available: () => available,
 		});
-		pool.admitNow()!.booted();
+		pool.admitNow("build")!.booted();
 		expect(pool.memory()).toEqual({ total: 4 * GIB, available: GIB, waiting: 0 });
 		available = GIB / 2;
 		expect(pool.memory().available).toBe(GIB / 2);
-		expect(pool.admitNow()).toBeUndefined();
+		expect(pool.admitNow("build")).toBeUndefined();
 	});
 });
 
@@ -280,7 +373,7 @@ describe("holding the pool to its limits", () => {
 			available: () => 64 * GIB,
 		});
 		expect(last()).toEqual([8, 8]);
-		let first = pool.admitNow()!;
+		let first = pool.admitNow("build")!;
 		first.booted();
 		used = 1;
 		pool.update({ cpus: 4, memoryMib: 4096 });
@@ -288,10 +381,10 @@ describe("holding the pool to its limits", () => {
 		expect(last()).toEqual([8, 8]);
 		expect(pool.applied()).toMatchObject({ cpus: 4, memoryMib: 4096, capped: true });
 		// One let in under the lower limit grows past it, as the cap allowed.
-		let second = pool.admitNow()!;
+		let second = pool.admitNow("build")!;
 		second.booted();
 		used = 6;
-		expect(pool.admitNow()).toBeUndefined();
+		expect(pool.admitNow("build")).toBeUndefined();
 		// What an agent used is free by the time it has ended.
 		used = 5;
 		first.ended();
@@ -313,18 +406,18 @@ describe("holding the pool to its limits", () => {
 			cap,
 			available: () => 64 * GIB,
 		});
-		let running = pool.admitNow()!;
+		let running = pool.admitNow("build")!;
 		running.booted();
 		pool.update({ memoryMib: 3072 });
 		used = 2.5;
 		pool.update({ memoryMib: 2048 });
 		expect(last()![0]).toBe(3);
 		// The pool is fuller than the limit now: nothing more is let in.
-		expect(pool.admitNow()).toBeUndefined();
+		expect(pool.admitNow("build")).toBeUndefined();
 		used = 0;
 		running.ended();
 		expect(last()![0]).toBe(2);
-		expect(pool.admitNow()).toBeDefined();
+		expect(pool.admitNow("build")).toBeDefined();
 	});
 
 	test("where what the pool uses can't be read, a lower limit waits until no agent is left", () => {
@@ -335,13 +428,13 @@ describe("holding the pool to its limits", () => {
 			cap,
 			available: () => 64 * GIB,
 		});
-		let first = pool.admitNow()!;
-		let second = pool.admitNow()!;
+		let first = pool.admitNow("build")!;
+		let second = pool.admitNow("build")!;
 		pool.update({ memoryMib: 4096 });
 		first.ended();
 		// The second was let in under 8 GiB too.
 		expect(last()![0]).toBe(8);
-		let third = pool.admitNow()!;
+		let third = pool.admitNow("build")!;
 		second.ended();
 		// The third was let in under 4 GiB, but may use more of what the cap left it.
 		expect(last()![0]).toBe(8);
@@ -383,7 +476,7 @@ describe("holding the pool to its limits", () => {
 			failed: error => failures.push((error as Error).message),
 		});
 		expect(pool.applied().capped).toBe(true);
-		pool.admitNow()!.booted();
+		pool.admitNow("build")!.booted();
 		used = GIB / 2;
 		refusing = true;
 		pool.update({ memoryMib: 8192 });
@@ -391,13 +484,13 @@ describe("holding the pool to its limits", () => {
 		expect(failures).toEqual(["EACCES"]);
 		expect(pool.applied()).toMatchObject({ capped: false, uncapped: "cap-failed" });
 		// The cgroup still holds the pool to 2 GiB, which one more agent's boot fills.
-		expect(pool.admitNow()).toBeDefined();
-		expect(pool.admitNow()).toBeUndefined();
+		expect(pool.admitNow("build")).toBeDefined();
+		expect(pool.admitNow("build")).toBeUndefined();
 		refusing = false;
 		pool.update({ memoryMib: 8192 });
 		expect(pool.applied().capped).toBe(true);
 		expect(pool.applied().uncapped).toBeUndefined();
-		expect(pool.admitNow()).toBeDefined();
+		expect(pool.admitNow("build")).toBeDefined();
 	});
 
 	test("after a raise the cap couldn't take, an agent is sized to the cap really set, as the gate counts it", () => {
@@ -420,17 +513,25 @@ describe("holding the pool to its limits", () => {
 		refusing = true;
 		pool.update({ memoryMib: 8192 });
 		// memory.max is still 2 GiB: its agent boots with 1 GiB, beside what running it costs.
-		expect(pool.admitNow()!.size.memoryMib).toBe(1024);
+		expect(pool.admitNow("build")!.size.memoryMib).toBe(1024);
 		expect(pool.applied()).toMatchObject({ memoryMib: 8192, agentMemoryMib: 1024 });
 		refusing = false;
 		pool.update({ memoryMib: 4096 });
-		expect(pool.admitNow()!.size.memoryMib).toBe(3072);
+		expect(pool.admitNow("build")!.size.memoryMib).toBe(3072);
 	});
 
 	test("chopin says what holds its agents, and how to have them held where nothing does", () => {
 		let pool = resourcePool({ host: HOST, saved: { cpus: 4 }, cap: recorder().cap });
 		expect(resourcesWords(pool)).toBe(
 			"Agents share at most 4 of 12 CPUs and 58 GiB of 64 GiB; each boots with 1 vCPU and 16 GiB.",
+		);
+		let apart = resourcePool({
+			host: HOST,
+			saved: { cpus: 4, build: { processors: 1, memoryMib: 4096 } },
+			cap: recorder().cap,
+		});
+		expect(resourcesWords(apart)).toBe(
+			"Agents share at most 4 of 12 CPUs and 58 GiB of 64 GiB; each Planner boots with 1 vCPU and 16 GiB and each build with 1 vCPU and 4 GiB.",
 		);
 		let terminal = resourcePool({ host: HOST, uncapped: "not-service" });
 		expect(terminal.headers()["chopin-connector-resources"]).toBe("12,59392,0,1,16384,not-service");
@@ -452,12 +553,18 @@ describe("the limits Chopin last said were saved", () => {
 		try {
 			expect(await savedLimits(base, "https://chopin.example")).toEqual({});
 			await keepLimits(base, "https://chopin.example", { cpus: 4, memoryMib: 8192 });
-			await keepLimits(base, "https://other.example", { cpus: 2 });
+			await keepLimits(base, "https://other.example", {
+				cpus: 2,
+				planner: { processors: 2, memoryMib: 4096 },
+			});
 			expect(await savedLimits(base, "https://chopin.example")).toEqual({
 				cpus: 4,
 				memoryMib: 8192,
 			});
-			expect(await savedLimits(base, "https://other.example")).toEqual({ cpus: 2 });
+			expect(await savedLimits(base, "https://other.example")).toEqual({
+				cpus: 2,
+				planner: { processors: 2, memoryMib: 4096 },
+			});
 			writeFileSync(join(base, "resources.json"), "{");
 			expect(await savedLimits(base, "https://chopin.example")).toEqual({});
 		} finally {

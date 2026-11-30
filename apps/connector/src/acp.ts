@@ -100,7 +100,9 @@ function startAgent(
 	stderr: ((chunk: string) => void) | undefined,
 	where: Pick<AgentOptions, "sandbox" | "writable" | "own" | "agentHome" | "repository" | "what">,
 ) {
+	// Every coding agent, a run's or its start check's, is sized as a build.
 	let child = spawnIn(where.sandbox, {
+		kind: "build",
 		...(where.what ? { what: where.what } : {}),
 		command,
 		cwd,
