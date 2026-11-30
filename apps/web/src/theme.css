@@ -2459,7 +2459,7 @@ textarea.question-written-field {
 }
 
 /* A slider's range input is hidden in its thumb (`@chopin/visuals/slider`), and a machine size's
-   radio in its card (`experiments/machine-resources.tsx`), so the thumb and the card wear the ring. */
+   radio in its card (`experiments/machine-settings.tsx`), so the thumb and the card wear the ring. */
 :is(.cv-slider-thumb, .machine-size):has(:focus-visible) {
 	outline: var(--focus-ring-width) solid var(--focus-ring-color);
 	outline-offset: var(--focus-ring-offset);

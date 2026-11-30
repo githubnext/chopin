@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { gibWords, limitsToSave, MachineResources, sizeNote } from "./machine-resources";
+import { gibWords, limitsToSave, MachineSettings, sizeNote } from "./machine-settings";
 import { AGENT_SIZES } from "@chopin/protocol/connector";
 
 import type { UncappedReason } from "@chopin/protocol/connector";
@@ -49,7 +49,7 @@ function teammates(resources: Resources | null): TeammateMachine {
 
 /** What the section says, as a reader hears it: its text, with its markup taken out. */
 function words(machine: Machine | TeammateMachine, owner?: string) {
-	return renderToStaticMarkup(<MachineResources machine={machine} owner={owner} />)
+	return renderToStaticMarkup(<MachineSettings machine={machine} owner={owner} />)
 		.replace(/<[^>]+>/g, " ")
 		.replaceAll("&#x27;", "'")
 		.replace(/\s+/g, " ")
@@ -57,7 +57,7 @@ function words(machine: Machine | TeammateMachine, owner?: string) {
 }
 
 function markup(machine: Machine | TeammateMachine, owner?: string) {
-	return renderToStaticMarkup(<MachineResources machine={machine} owner={owner} />);
+	return renderToStaticMarkup(<MachineSettings machine={machine} owner={owner} />);
 }
 
 /**
@@ -86,6 +86,26 @@ function buttons(html: string) {
 	]);
 }
 
+/** The name's field: the one input of at most 64 characters. */
+function nameField(html: string) {
+	return /<input[^>]*maxLength="64"[^>]*>/.exec(html)?.[0] ?? "";
+}
+
+test("the machine's name leads its settings: its owner changes it, a teammate reads it", () => {
+	let mine = own({ host, saved: {}, applied: null });
+	let field = nameField(markup(mine));
+	expect(field).toContain('value="build-box"');
+	expect(field).not.toContain("disabled");
+	// Its name first, then its limits.
+	expect(words(mine)).toContain("Settings Name Shown in Chopin and in chopin status");
+	expect(words(mine)).toContain("up to 64 characters. The machine keeps its hostname. CPU limit");
+	let theirs = teammates({ host, saved: {}, applied: null });
+	expect(nameField(markup(theirs, "rival"))).toContain('value="rack"');
+	expect(nameField(markup(theirs, "rival"))).toContain("disabled");
+	expect(words(theirs, "rival")).not.toContain("64 characters");
+	expect(words(theirs, "rival")).toContain("Only rival can change these.");
+});
+
 test("an owner's machine starts at every processor and its memory less what the machine keeps, with the size each agent gets", () => {
 	let machine = own({
 		host,
@@ -99,7 +119,7 @@ test("an owner's machine starts at every processor and its memory less what the 
 		},
 	});
 	let said = words(machine);
-	expect(said).toContain("Resources");
+	expect(said).toContain("Settings Name");
 	expect(said).toContain("CPU limit 12 CPUs");
 	expect(said).toContain("This machine has 12 logical processors");
 	// 31.1 GiB less the 3.5 GiB it keeps for itself, in whole GiB.
@@ -276,6 +296,9 @@ test("a machine whose connector doesn't say how big it is asks for chopin to be 
 		"Update chopin on this machine to set the CPUs and memory its agents can use: chopin update",
 	);
 	expect(markup(own(null))).not.toContain('type="range"');
+	// Its name can still be changed: Save is the one button, and nothing has changed yet.
+	expect(nameField(markup(own(null)))).toContain('value="build-box"');
+	expect(buttons(markup(own(null)))).toEqual([["Save", true]]);
 	expect(words(teammates(null), "rival")).toContain(
 		"rival needs to update chopin on it to set its resources.",
 	);

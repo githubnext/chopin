@@ -174,9 +174,9 @@ function MachinesPage() {
 }
 
 /**
- * One machine, as a phone opens it from the list. Back returns to the list where it was: through
- * history when the list is the page before, so its scroll is kept. Its state shows once, in the
- * Status row.
+ * One machine, as its row in the list opens it. Back returns to the list where it was: through
+ * history when the phone list is the page before, so its scroll is kept. Its state shows once, in
+ * the Status row.
  */
 function MachinePage({ id }: { id: string }) {
 	let machines = useMachines();

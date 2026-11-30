@@ -294,11 +294,12 @@ describe("design audit specimens", () => {
 		expect(accounts).toContain(">Not connected<");
 		expect(accounts).toContain('role="alert"');
 		// Its specimens are sections of their own, so the plate runs to the next plate.
-		let start = markup.indexOf('data-audit-item="machine-resources"');
-		let resources = markup.slice(start, markup.indexOf('class="design-audit-plate"', start))
+		let start = markup.indexOf('data-audit-item="machine-settings"');
+		let settings = markup.slice(start, markup.indexOf('class="design-audit-plate"', start))
 			.replaceAll("&#x27;", "'");
 		for (
 			let words of [
+				">Settings</h2>",
 				"Each Planner",
 				"Each build",
 				"Runs with 1 vCPU until chopin on this machine can give more",
@@ -308,9 +309,13 @@ describe("design audit specimens", () => {
 				"Every agent gets the Auto size until chopin on this machine is updated:",
 			]
 		) {
-			expect(resources).toContain(words);
+			expect(settings).toContain(words);
 		}
-		expect(resources.match(/role="radiogroup"/g)).toHaveLength(10);
+		expect(settings.match(/role="radiogroup"/g)).toHaveLength(10);
+		// Each specimen leads with the machine's name, in a field only its owner can change.
+		expect(settings.match(/<input[^>]*maxLength="64"[^>]*value="(build-box|rack)"/g)).toHaveLength(
+			5,
+		);
 		expect(plate(markup, "lists")).toContain('class="document-status-badge">Archived<');
 		let empty = plate(markup, "empty");
 		expect(empty).toContain('<p class="project-sidebar-empty">No documents</p>');

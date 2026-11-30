@@ -782,8 +782,8 @@ export async function connect(args: string[], injected: Injected = {}) {
 			}
 			if (stored && name !== undefined) {
 				output.say(
-					`This machine is already paired with ${url}, so --name wasn't used. To rename it, use `
-						+ "Edit machine name in its menu on Chopin's Machines page.",
+					`This machine is already paired with ${url}, so --name wasn't used. To rename it, open it `
+						+ "on Chopin's Machines page and change its name there.",
 				);
 			}
 			let machine = stored

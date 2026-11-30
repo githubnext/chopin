@@ -2042,15 +2042,23 @@ test("teammates' shared machines are in the one Machines table, read-only, and g
 	// The page counts it, as the sidebar does.
 	await expect(teammate.getByText("1 machine", { exact: true })).toBeVisible();
 	await expect(machinesEntry(teammate)).toContainText("1/1");
-	// Read-only: its Shared switch is on and out of reach, and nothing renames, disconnects or sets
-	// it up. The star is the teammate's own, to make it their default.
+	// Read-only: its Shared switch is on and out of reach, and its page, which its name opens as a
+	// machine of their own does, reads: nothing renames, disconnects or sets it up. The star is the
+	// teammate's own, to make it their default.
 	let sharing = row.getByRole("switch", { name: "Share Build box with teammates" });
 	await expect(sharing).toBeChecked();
 	await expect(sharing).toBeDisabled();
 	await expect(row.getByRole("button", { name: /^Actions for/ })).toHaveCount(0);
 	await expect(row.getByRole("button", { name: "Favorite Build box" })).toBeEnabled();
-	await expect(row.getByRole("link")).toHaveCount(0);
+	await expect(row.getByRole("link")).toHaveCount(1);
 	await shoot(teammate, "machines-table-shared");
+	await row.getByRole("link", { name: "Build box", exact: true }).click();
+	let settings = teammate.getByRole("region", { name: "Settings", exact: true });
+	await expect(settings.getByRole("textbox", { name: "Name", exact: true })).toBeDisabled();
+	await expect(settings).toContainText("Only casey can change these.");
+	await expect(settings.getByRole("button")).toHaveCount(0);
+	await expect(teammate.getByRole("button", { name: "Disconnect machine…" })).toHaveCount(0);
+	await teammate.getByRole("button", { name: "Machines", exact: true }).click();
 
 	// Chopin refuses the owner-only routes to a teammate, whatever they send.
 	let listed = await (await teammate.request.get(`${ORIGIN}/api/connector/machines`)).json() as {

@@ -193,61 +193,61 @@ const UNCAPPED_FIXES: Partial<Record<UncappedReason, string>> = {
 	"old-service": "To hold them to these limits, install its service again:",
 };
 
+/** What is saved for a machine, as the section shows it before anything is moved. */
+function savedDraft(resources: Resources): ResourcesDraft {
+	return {
+		...limitsInForce(resources.saved, resources.host),
+		...Object.fromEntries(
+			AGENT_KINDS.flatMap(kind => resources.saved[kind] ? [[kind, resources.saved[kind]]] : []),
+		),
+	};
+}
+
 /**
- * A machine's Resources, as Docker Desktop's Settings > Resources > Advanced sets its VM: a CPU
- * limit and a memory limit its agents share, beside the host's size, then the size of each Planner
- * and each build, as Codespaces offers machine types. Its owner chooses them and saves; a teammate
- * it is shared with reads them. A machine whose connector hasn't said how big it is shows a note to
- * update chopin instead.
+ * A machine's settings: its name, then a CPU limit and a memory limit its agents share, beside the
+ * host's size, as Docker Desktop's Settings > Resources > Advanced sets its VM, then the size of
+ * each Planner and each build, as Codespaces offers machine types. Its owner changes them and saves
+ * them together; a teammate it is shared with reads them. A machine whose connector hasn't said how
+ * big it is shows a note to update chopin in place of its limits.
  */
-export function MachineResources(
+export function MachineSettings(
 	{ machine, owner }: { machine: Machine | TeammateMachine; owner?: string },
 ) {
 	let headingId = useId();
-	let cpuId = useId();
-	let memoryId = useId();
+	let nameId = useId();
+	let nameHelpId = useId();
+	let [label, setLabel] = useState<string>();
 	let [draft, setDraft] = useState<ResourcesDraft>();
 	let [busy, setBusy] = useState(false);
 	let [failed, setFailed] = useState<string>();
 	let own = isTeammate(machine) ? undefined : machine;
 	let resources = machine.resources;
-	if (!resources) {
-		return (
-			<section aria-labelledby={headingId} className="machine-resources">
-				<h2 className="machine-resources-heading" id={headingId}>Resources</h2>
-				<p className="machines-secondary">
-					{own
-						? (
-							<>
-								Update chopin on this machine to set the CPUs and memory its agents can use:{" "}
-								<code>chopin update</code>
-							</>
-						)
-						: `${owner ?? "Its owner"} needs to update chopin on it to set its resources.`}
-				</p>
-			</section>
-		);
-	}
-	let { host, applied } = resources;
-	let range = limitRanges(host);
-	let saved: ResourcesDraft = {
-		...limitsInForce(resources.saved, host),
-		...Object.fromEntries(
-			AGENT_KINDS.flatMap(kind => resources.saved[kind] ? [[kind, resources.saved[kind]]] : []),
-		),
-	};
+	// One line of at most 64 characters, as the server takes it; the field holds to the length.
+	let name = (label ?? machine.label).trim();
+	let renamed = name !== machine.label;
+	let saved = resources && savedDraft(resources);
 	let shown = draft ?? saved;
-	let changed = shown.cpus !== saved.cpus || shown.memoryMib !== saved.memoryMib
-		|| AGENT_KINDS.some(kind => !sameChoice(shown[kind], saved[kind]));
-	let defaults = !Object.keys(resources.saved).length && !changed;
-	let save = async (limits: ResourceLimits) => {
-		setBusy(true);
-		setFailed(undefined);
+	let changed = !!saved && !!shown
+		&& (shown.cpus !== saved.cpus || shown.memoryMib !== saved.memoryMib
+			|| AGENT_KINDS.some(kind => !sameChoice(shown[kind], saved[kind])));
+	let defaults = !!resources && !Object.keys(resources.saved).length && !changed;
+	let path = `/api/connector/machines/${encodeURIComponent(machine.id)}`;
+	let rename = async () => {
 		try {
-			let answer = await experimentRequest<{ resources: Resources }>(
-				`/api/connector/machines/${encodeURIComponent(machine.id)}/resources`,
-				limits,
+			let answer = await experimentRequest<{ label: string }>(`${path}/label`, { label: name });
+			liveMachines.update(list =>
+				list.map(item => item.id === machine.id ? { ...item, label: answer.label } : item)
 			);
+			setLabel(undefined);
+			return true;
+		} catch {
+			setFailed(`Couldn't rename ${machine.label}. Check your connection, then try again.`);
+			return false;
+		}
+	};
+	let limit = async (limits: ResourceLimits) => {
+		try {
+			let answer = await experimentRequest<{ resources: Resources }>(`${path}/resources`, limits);
 			liveMachines.update(list =>
 				list.map(item => item.id === machine.id ? { ...item, resources: answer.resources } : item)
 			);
@@ -258,10 +258,129 @@ export function MachineResources(
 					? error.message
 					: "Couldn't save these limits. Check your connection, then try again.",
 			);
-		} finally {
-			setBusy(false);
 		}
 	};
+	/**
+	 * Save what changed, the name first: a failure stops there and keeps what wasn't saved. A reset
+	 * puts the limits and sizes back to their defaults and leaves the name as it is.
+	 */
+	let save = async (reset = false) => {
+		if (busy) return;
+		setBusy(true);
+		setFailed(undefined);
+		if (reset) await limit({});
+		else if ((!renamed || await rename()) && resources && shown && changed) {
+			await limit(limitsToSave(shown, resources));
+		}
+		setBusy(false);
+	};
+	return (
+		<section aria-labelledby={headingId} className="machine-settings">
+			<h2 className="machine-settings-heading" id={headingId}>Settings</h2>
+			<form
+				className="machine-settings-form"
+				onSubmit={event => {
+					event.preventDefault();
+					if (own && name && (renamed || changed)) void save();
+				}}
+			>
+				<div className="machine-settings-name">
+					<label htmlFor={nameId}>Name</label>
+					<input
+						aria-describedby={own ? nameHelpId : undefined}
+						autoComplete="off"
+						className="field"
+						disabled={!own || busy}
+						id={nameId}
+						maxLength={64}
+						onChange={event => setLabel(event.currentTarget.value)}
+						spellCheck={false}
+						value={label ?? machine.label}
+					/>
+					{own && (
+						<span className="machines-secondary" id={nameHelpId}>
+							Shown in Chopin and in{" "}
+							<code>chopin status</code>, up to 64 characters. The machine keeps its hostname.
+						</span>
+					)}
+				</div>
+				{resources && saved && shown
+					? (
+						<ResourceFields
+							disabled={!own || busy}
+							onChange={setDraft}
+							own={!!own}
+							owner={owner}
+							resources={resources}
+							saved={saved}
+							shown={shown}
+						/>
+					)
+					: (
+						<p className="machines-secondary">
+							{own
+								? (
+									<>
+										Update chopin on this machine to set the CPUs and memory its agents can use:
+										{" "}
+										<code>chopin update</code>
+									</>
+								)
+								: `${owner ?? "Its owner"} needs to update chopin on it to set its resources.`}
+						</p>
+					)}
+				{own
+					? (
+						<div className="machine-settings-actions">
+							{resources && (
+								<button
+									className="btn btn-md btn-secondary"
+									disabled={busy || defaults}
+									onClick={() => void save(true)}
+									type="button"
+								>
+									Reset to defaults
+								</button>
+							)}
+							<button
+								className="btn btn-md btn-primary"
+								disabled={busy || !name || !(renamed || changed)}
+								type="submit"
+							>
+								{busy ? "Saving…" : "Save"}
+							</button>
+						</div>
+					)
+					: (
+						<p className="machines-secondary">
+							Only {owner ?? "its owner"} can change these.
+						</p>
+					)}
+				{failed && <TerminalAlert className="text-sm text-destructive-ink">{failed}</TerminalAlert>}
+			</form>
+		</section>
+	);
+}
+
+/**
+ * The limits and sizes as `shown`, which their owner moves and a teammate reads, then what the
+ * machine's connector still applies where it hasn't taken up what is `saved`, and what it can't do.
+ */
+function ResourceFields(
+	{ disabled, onChange, own, owner, resources, saved, shown }: {
+		disabled: boolean;
+		onChange: (draft: ResourcesDraft) => void;
+		own: boolean;
+		owner: string | undefined;
+		resources: Resources;
+		saved: ResourcesDraft;
+		shown: ResourcesDraft;
+	},
+) {
+	let cpuId = useId();
+	let memoryId = useId();
+	let { host, applied } = resources;
+	let range = limitRanges(host);
 	// What its connector still applies, where it hasn't taken up the saved limits or sizes yet.
 	let inUse = applied && (applied.cpus !== saved.cpus || applied.memoryMib !== saved.memoryMib)
 		? applied
@@ -272,8 +391,7 @@ export function MachineResources(
 		)
 		: [];
 	return (
-		<section aria-labelledby={headingId} className="machine-resources">
-			<h2 className="machine-resources-heading" id={headingId}>Resources</h2>
+		<>
 			<div className="machine-resources-limit">
 				<div className="machine-resources-row">
 					<span id={cpuId}>CPU limit</span>
@@ -282,10 +400,10 @@ export function MachineResources(
 				{range.cpus.max > range.cpus.min && (
 					<Slider
 						aria-labelledby={cpuId}
-						disabled={!own || busy}
+						disabled={disabled}
 						max={range.cpus.max}
 						min={range.cpus.min}
-						onValueChange={cpus => setDraft({ ...shown, cpus })}
+						onValueChange={cpus => onChange({ ...shown, cpus })}
 						value={shown.cpus}
 						valueText={cpuWords}
 					/>
@@ -302,10 +420,10 @@ export function MachineResources(
 				{range.memoryMib.max > range.memoryMib.min && (
 					<Slider
 						aria-labelledby={memoryId}
-						disabled={!own || busy}
+						disabled={disabled}
 						max={range.memoryMib.max / MIB_PER_GIB}
 						min={range.memoryMib.min / MIB_PER_GIB}
-						onValueChange={gib => setDraft({ ...shown, memoryMib: gib * MIB_PER_GIB })}
+						onValueChange={gib => onChange({ ...shown, memoryMib: gib * MIB_PER_GIB })}
 						value={shown.memoryMib / MIB_PER_GIB}
 						valueText={gib => gibWords(gib * MIB_PER_GIB)}
 					/>
@@ -317,14 +435,14 @@ export function MachineResources(
 			{AGENT_KINDS.map(kind => (
 				<AgentSizes
 					choice={shown[kind]}
-					disabled={!own || busy}
+					disabled={disabled}
 					key={kind}
 					kind={kind}
 					limits={shown}
 					multiVcpu={host.multiVcpu}
 					onChoose={choice => {
 						let { [kind]: _, ...rest } = shown;
-						setDraft({ ...rest, ...choice ? { [kind]: choice } : {} });
+						onChange({ ...rest, ...choice ? { [kind]: choice } : {} });
 					}}
 				/>
 			))}
@@ -371,33 +489,6 @@ export function MachineResources(
 					)}
 				</p>
 			)}
-			{own
-				? (
-					<div className="machine-resources-actions">
-						<button
-							className="btn btn-md btn-secondary"
-							disabled={busy || defaults}
-							onClick={() => void save({})}
-							type="button"
-						>
-							Reset to defaults
-						</button>
-						<button
-							className="btn btn-md btn-primary"
-							disabled={busy || !changed}
-							onClick={() => void save(limitsToSave(shown, resources))}
-							type="button"
-						>
-							Save
-						</button>
-					</div>
-				)
-				: (
-					<p className="machines-secondary">
-						Only {owner ?? "its owner"} can change these.
-					</p>
-				)}
-			{failed && <TerminalAlert className="text-sm text-destructive-ink">{failed}</TerminalAlert>}
-		</section>
+		</>
 	);
 }

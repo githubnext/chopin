@@ -212,7 +212,7 @@ OS service notes:
 
 ## Check on it
 
-The **Machines** page in Chopin shows each machine's name, OS, `chopin` version, agent, and online status, plus **Edit machine name…** in its menu. Shared machines also appear read-only in teammates' tables.
+The **Machines** page in Chopin shows each machine's name, OS, `chopin` version, agent, and online status. A machine's row opens its page, where its owner renames it, sets its resources, and copies the command it needs to update or pair again. Shared machines also appear in teammates' tables, and their pages are read-only.
 
 On the machine itself, run:
 
