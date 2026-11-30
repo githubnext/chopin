@@ -52,6 +52,10 @@ async function document() {
 	let remembered: string[] = [];
 	let kept = 0;
 	let released = 0;
+	// The time holds are measured by: each look's wait moves it on, and nothing else does.
+	let time = 0;
+	let releasedAt: number | undefined;
+	let gone = Promise.withResolvers<void>();
 	let runs = true;
 	let saver = { claimantSessionId: "session-mona" } as unknown as Chat.Room;
 	let deps: InboxAnswerDeps = {
@@ -79,12 +83,20 @@ async function document() {
 				loaded: () => true,
 				release: () => {
 					released++;
+					releasedAt = time;
+					gone.resolve();
 				},
 			};
 		},
 		holds: new InboxHolds(),
 		conversationPlan: false,
-		timing: { limitMs: 5_000, claimMs: 30, pollMs: 5 },
+		timing: { limitMs: 600_000, claimMs: 5_000, pollMs: 500 },
+		clock: {
+			now: () => time,
+			sleep: async ms => {
+				time += ms;
+			},
+		},
 	};
 	let input = (cardId: string, revision: number, answers: InboxAnswerInput["answers"]) =>
 		monaAnswers(opened.channel.id, cardId, revision, answers);
@@ -99,6 +111,8 @@ async function document() {
 		opens: () => opens,
 		kept: () => kept,
 		released: () => released,
+		letGo: () => gone.promise,
+		releasedAt: () => releasedAt,
 		stopRunning: () => {
 			runs = false;
 		},
@@ -170,10 +184,9 @@ describe("answering from the Decisions inbox", () => {
 		// The document stays loaded for its passage update; nothing here runs it, so once nothing
 		// has claimed it in a moment, the document is let go, long before the hold's limit.
 		expect(context.kept()).toBe(1);
-		let started = Date.now();
-		for (let attempt = 0; attempt < 400 && context.released() === 0; attempt++) await Bun.sleep(5);
+		await context.letGo();
 		expect(context.released()).toBe(1);
-		expect(Date.now() - started).toBeLessThan(1_000);
+		expect(context.releasedAt()).toBe(5_000);
 		// Nobody joined the document to answer it.
 		expect(context.plan.presence.awareness.getStates().size).toBe(0);
 		let stored = await context.storage.decisionInbox.document("U_test", context.channel.id, [

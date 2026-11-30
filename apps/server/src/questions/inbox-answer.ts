@@ -82,7 +82,13 @@ export type InboxAnswerDeps = {
 	conversationPlan: boolean;
 	/** Overrides of `INBOX_WORK_MS`, `INBOX_CLAIM_MS` and how often the work is looked at. */
 	timing?: { limitMs: number; claimMs: number; pollMs: number };
+	/** The time those are measured by, and the wait between looks; the real ones by default. */
+	clock?: Clock;
 };
+
+type Clock = { now(): number; sleep(ms: number): Promise<void> };
+
+const REAL: Clock = { now: () => Date.now(), sleep: ms => Bun.sleep(ms) };
 
 type Work = Pick<Plan, "conversationPlanJobs" | "conversationPlanPendingEffects">;
 
@@ -119,16 +125,17 @@ async function linger(
 	kept: Hold,
 	conversationPlan: boolean,
 	timing: { limitMs: number; claimMs: number; pollMs: number },
+	clock: Clock,
 ): Promise<void> {
-	let started = Date.now();
+	let started = clock.now();
 	let claimed = started;
 	try {
-		while (kept.loaded() && Date.now() - started < timing.limitMs) {
+		while (kept.loaded() && clock.now() - started < timing.limitMs) {
 			let work = cardWork(plan, cardId, conversationPlan);
 			if (work === "none") return;
-			if (work === "running") claimed = Date.now();
-			else if (Date.now() - claimed >= timing.claimMs) return;
-			await Bun.sleep(timing.pollMs);
+			if (work === "running") claimed = clock.now();
+			else if (clock.now() - claimed >= timing.claimMs) return;
+			await clock.sleep(timing.pollMs);
 		}
 	} finally {
 		kept.release();
@@ -200,6 +207,7 @@ export async function answerFromInbox(
 				deps.holds.add(deps.keep(opened)),
 				deps.conversationPlan,
 				deps.timing ?? { limitMs: INBOX_WORK_MS, claimMs: INBOX_CLAIM_MS, pollMs: WORK_POLL_MS },
+				deps.clock ?? REAL,
 			);
 		}
 		return {

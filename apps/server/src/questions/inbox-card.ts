@@ -87,6 +87,8 @@ export const STORED_CARDS = 16;
 
 type Restored = {
 	revision: number;
+	/** When it was restored, by the cache's clock. */
+	at: number;
 	state: Promise<{ state: Service.StoredDecisions; close(): void }>;
 	closed: boolean;
 	close(): void;
@@ -95,11 +97,19 @@ type Restored = {
 /**
  * Stored documents restored for card reads, each kept briefly at the storage revision it was
  * restored at, so reading the cards of one document in turn restores it once. A newer revision,
- * the time running out or room for another lets one go.
+ * the time running out by `clock` or room for another lets one go.
  */
 export class StoredCards {
 	#kept = new Map<string, Restored>();
-	constructor(readonly keepMs = STORED_CARD_MS, readonly max = STORED_CARDS) {}
+	constructor(
+		readonly keepMs = STORED_CARD_MS,
+		readonly max = STORED_CARDS,
+		readonly clock: () => Date = () => new Date(),
+	) {}
+
+	#fresh(restored: Restored): boolean {
+		return !restored.closed && this.clock().getTime() - restored.at < this.keepMs;
+	}
 
 	/** The document's restored state at `revision`, restoring it from `load` when not kept. */
 	async read<T>(
@@ -108,8 +118,11 @@ export class StoredCards {
 		load: () => Promise<StoredChannel | undefined>,
 		read: (state: Service.StoredDecisions) => T,
 	): Promise<T | undefined> {
+		for (let restored of this.#kept.values()) {
+			if (!this.#fresh(restored)) restored.close();
+		}
 		let kept = this.#kept.get(channelId);
-		if (kept?.revision !== revision || kept.closed) {
+		if (kept?.revision !== revision || !this.#fresh(kept)) {
 			kept?.close();
 			kept = this.#restore(channelId, revision, load);
 		}
@@ -133,6 +146,7 @@ export class StoredCards {
 	): Restored {
 		let restored: Restored = {
 			revision,
+			at: this.clock().getTime(),
 			state: load().then(loaded => {
 				if (!loaded) throw new Error("the document is gone");
 				return Service.restoreStoredDecisions(loaded);
@@ -146,7 +160,14 @@ export class StoredCards {
 				void restored.state.then(value => value.close(), () => {});
 			},
 		};
-		let timer = setTimeout(() => restored.close(), this.keepMs);
+		// Lets an unread one go too, once its time is up by the clock reads go by.
+		let expire = () => {
+			if (this.#fresh(restored)) {
+				timer = setTimeout(expire, this.keepMs);
+				timer.unref?.();
+			} else restored.close();
+		};
+		let timer = setTimeout(expire, this.keepMs);
 		timer.unref?.();
 		this.#kept.set(channelId, restored);
 		for (let [id, oldest] of this.#kept) {
