@@ -1548,8 +1548,9 @@
 /*
  * The account menu's Theme row: a row's icon and label, then Light, Dark and System as one small
  * segmented control at its end, in a row of the menu's own height. The chosen segment is the petrol
- * wash inside a petrol edge, as the emoji picker's chosen skin tone, so a segment only pointed at
- * (the hover surface) never reads as chosen.
+ * wash inside a petrol edge, as the emoji picker's chosen skin tone, and stays so under the pointer
+ * and the keyboard; only an unchosen segment takes the hover surface, so a segment only pointed at
+ * never reads as chosen and the one just clicked shows the choice at once.
  */
 .account-theme {
 	--color-icon: currentColor;
@@ -1590,19 +1591,19 @@
 }
 
 @media (hover: hover) {
-	.account-theme-segment:hover {
+	.account-theme-segment:not([aria-checked="true"]):hover {
 		background: var(--color-hover);
 		color: var(--color-text-primary);
 	}
 }
 
-.account-theme-segment[aria-selected="true"] {
+.account-theme-segment[aria-checked="true"] {
 	background: var(--color-brand-wash);
 	color: var(--color-brand-ink);
 }
 
 /* Without weight, so the keyboard's focus ring takes the outline's place while it shows. */
-:where(.account-theme-segment[aria-selected="true"]) {
+:where(.account-theme-segment[aria-checked="true"]) {
 	outline: var(--edge-width) solid var(--color-brand);
 	outline-offset: calc(-1 * var(--edge-width));
 }
