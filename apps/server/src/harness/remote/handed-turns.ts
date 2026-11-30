@@ -54,6 +54,8 @@ export class HandedTurn {
 	#ended: ((why: HandedTurnEnd) => void) | undefined;
 	/** What else hears that it ended: its session's link, which lets a session kept only for it go. */
 	#done: (() => void)[] = [];
+	/** How its session lets go of it once taken back, if Chat cannot go on with it. */
+	#abandon: (() => void) | undefined;
 	#timer: ReturnType<typeof setTimeout> | undefined;
 
 	constructor(init: HandedTurnInit) {
@@ -94,6 +96,21 @@ export class HandedTurn {
 	whenEnded(then: () => void): void {
 		if (this.state === "ended") then();
 		else if (this.state === "waiting") this.#done.push(then);
+	}
+
+	/** Runs `then` if Chat cannot go on with the turn its client took back (`abandon`). */
+	whenAbandoned(then: () => void): void {
+		this.#abandon = then;
+	}
+
+	/**
+	 * Chat is done with the turn it went on with: its session lets go of it if this process's harness
+	 * never took it, telling its client to abort it.
+	 */
+	abandon(): void {
+		let abandon = this.#abandon;
+		this.#abandon = undefined;
+		abandon?.();
 	}
 
 	/** The client took the turn back. Says whether it could: it was still waiting. */

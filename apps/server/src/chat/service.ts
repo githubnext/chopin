@@ -144,6 +144,22 @@ type MemberEntry = Wire.Entry & {
 	delivery?: Delivery;
 	viaReaction?: true;
 	answeredIntents?: string[];
+	recovery?: Recovery;
+};
+
+/**
+ * What a restart's cut did with a person's message whose reply it cut off: sent it back to wait in
+ * line (`pending`) for the next process to pick up once, by running it again as at first (`retry`,
+ * when the cut attempt called nothing but reads) or by going on from the agent's saved session
+ * (`continue`, when it called a write and its harness keeps one). Kept with the transcript, so a
+ * message is picked up once however many restarts follow.
+ */
+type Recovery = {
+	attempts: number;
+	kind: "retry" | "continue";
+	/** The cut's notice, which a retry takes out with the attempt. */
+	notice: string;
+	pending?: true;
 };
 
 /** How long the agent's cursor stays where it finished, after a turn ends. */
@@ -235,6 +251,11 @@ type MemberRequest = Pick<ActiveMemberRequest, "entryId" | "userId" | "focus"> &
 	orchestrated?: string;
 	/** Told once that the turn started (`true`), or why it was let go of before it could. */
 	delivered?: (started: true | LetGo) => void;
+	/**
+	 * Picks up a reply a restart cut off after it called a write: what the agent is told in place of
+	 * the message, which its saved session already holds.
+	 */
+	continued?: string;
 };
 
 /** How a turn started by an instruction finished, for whoever started it. */
@@ -381,11 +402,14 @@ function occupied(chat: Chat): boolean {
 
 /**
  * Cuts off the turn running now because the process is restarting: says so in the Chat, then
- * stops it. It is not run again, because it may already have changed the document.
+ * stops it. It is not run again here, because it may already have changed the document. A person's
+ * message whose reply it cuts off waits in line again for the next process to pick up once
+ * (`requeueCut`), where that is safe.
  */
 export function interrupt(chat: Chat, notice: string): void {
 	if (!chat.busy || !chat.turnController || chat.turnController.signal.aborted) return;
 	chat.interruption = notice;
+	chat.restartCut = true;
 	chat.stopCause = "a restart interrupted the turn";
 	chat.turnController.abort();
 }
@@ -630,6 +654,104 @@ async function endAdopting(context: Room, adopting: Adopting, why: HandedTurnEnd
 	adopting.done.resolve();
 	// As any turn's end does: the line starts, or the Chat says nothing runs.
 	await drain(context, { job: false, outcome: undefined });
+}
+
+/**
+ * How a reply a restart cuts off can be picked up again by the next process: run again as at first
+ * when every call it made only read (`READ_TOOLS`; a tool it does not name counts as a write, and so
+ * does a decision it opened), whether or not a write it called was applied yet; gone on with from
+ * the agent's saved session when it called a write and its harness keeps one (a full Atomic
+ * session); otherwise not at all, and Retry is offered.
+ */
+function recoveryOf(context: Room): Recovery["kind"] | undefined {
+	let { chat } = context;
+	let calls = [...chat.toolEntries?.keys() ?? []].map(id => tool(chat, id)?.name);
+	let wrote = (chat.captured?.size ?? 0) > 0
+		|| calls.some(name => name === undefined || !READ_TOOLS.has(name));
+	if (!wrote) return "retry";
+	return context.config.harness === "atomic" && context.sessionForks ? "continue" : undefined;
+}
+
+/**
+ * Sends the person's message whose reply a restart cut off back to wait in line, at the place it
+ * was sent, with a record that the next process picks it up once (`Recovery`): its row first, then
+ * its entry, which the turn's own save commits with the cut's notice (`notice`). Not when a restart
+ * already sent it back once, when its line is closed, or when it cannot be picked up safely. Says
+ * whether it did.
+ */
+async function requeueCut(context: Room, notice: string): Promise<boolean> {
+	let { chat, room, server } = context;
+	let request = chat.activeRequest;
+	if (!request || chat.lineClosed) return false;
+	let entry = chat.entries.find(value => value.id === request.entryId) as MemberEntry | undefined;
+	if (!entry || entry.author.kind !== "member" || (entry.recovery?.attempts ?? 0) >= 1) {
+		return false;
+	}
+	let kind = recoveryOf(context);
+	if (!kind) return false;
+	let item: Queued = {
+		entry: entry.id,
+		handle: request.handle,
+		text: request.text,
+		...(entry.references?.length ? { references: entry.references } : {}),
+		userId: request.userId,
+		...(request.claimantSessionId ? { sessionId: request.claimantSessionId } : {}),
+		...(request.focus ? { focus: request.focus } : {}),
+		repository: context.repository,
+	};
+	try {
+		await saveRow(context, item);
+	} catch (err) {
+		console.error("[chat] could not send a message a restart cut off back to wait in line:", err);
+		return false;
+	}
+	entry.recovery = { attempts: (entry.recovery?.attempts ?? 0) + 1, kind, notice, pending: true };
+	lineUp(context, entry, item);
+	chat.queue.splice(placeOf(chat.queue, item, seqOf(chat)), 0, item);
+	for (let changed of renumber(chat.queue, chat.entries)) announce(server, room, changed);
+	return true;
+}
+
+/**
+ * What the next process does with a message a restart sent back to wait in line, once, as its turn
+ * starts: a retry takes the cut attempt and its notice out, and runs the message as at first; a
+ * continuation tells the agent, in place of the message, what each call of the cut attempt came to,
+ * as its rows say, and to finish the reply without repeating a call that took effect.
+ */
+function pickUp(
+	chat: Chat,
+	entry: MemberEntry,
+	handle: string,
+): { removed: string[]; retry?: true; continued?: string } {
+	let recovery = entry.recovery;
+	if (!recovery?.pending) return { removed: [] };
+	delete recovery.pending;
+	let at = chat.entries.indexOf(entry);
+	let notice = chat.entries.findIndex(value => value.id === recovery.notice);
+	let attempt = notice > at
+		? chat.entries.slice(at + 1, notice).filter(value => value.author.kind === "agent")
+		: [];
+	if (recovery.kind === "retry") {
+		return notice > at
+			? { removed: [...attempt.map(value => value.id), recovery.notice], retry: true }
+			: { removed: [] };
+	}
+	let calls = attempt.flatMap(value => value.tools ?? []).map(call =>
+		`- ${call.name}: ${
+			call.status === "done" ? "it completed" : (call.result ?? call.status).slice(0, 300)
+		}`
+	);
+	return {
+		removed: [],
+		continued: [
+			`Chopin restarted while you were answering @${handle}'s message, and your reply stopped there.`,
+			...(calls.length
+				? ["What each call you made in that reply came to:", ...calls]
+				: ["You had made no calls in that reply."]),
+			"Finish the reply from where it stopped. Do not repeat a call that took effect; where one "
+			+ "may have, read the document before you repeat it.",
+		].join("\n"),
+	};
 }
 
 /** Resolves when the turn running now, and the ones it starts after it, have ended. */
@@ -884,6 +1006,8 @@ export type Chat = {
 	handable?: boolean;
 	/** The running turn is being handed to the next process; `held` once its client was told. */
 	handingOver?: { held: boolean };
+	/** The running turn was cut off because the process is restarting (`interrupt`). */
+	restartCut?: true;
 	/**
 	 * A turn the process before this one handed over, held open (`busy`) for its client to take back
 	 * (`adopt`): nothing waiting in line starts beside it, and it ends honestly if nobody does.
@@ -1194,7 +1318,13 @@ function delivery(
 }
 
 export function publicEntry(value: Wire.Entry): Wire.Entry {
-	let { delivery, viaReaction: _via, answeredIntents: _answered, ...entry } = value as MemberEntry;
+	let {
+		delivery,
+		viaReaction: _via,
+		answeredIntents: _answered,
+		recovery: _recovery,
+		...entry
+	} = value as MemberEntry;
 	return delivery?.destination === "planner" ? { ...entry, to: "planner" } : entry;
 }
 
@@ -4272,6 +4402,7 @@ async function run(
 	if (chat.closed) {
 		if (jobTurn) finishJob(jobTurn, { status: "failed", reason: "The document closed." });
 		member?.delivered?.("closed");
+		adopted?.handed.abandon();
 		adopted?.done.resolve();
 		return;
 	}
@@ -4432,6 +4563,9 @@ async function run(
 		let turnContext: string | undefined;
 		if (jobTurn) {
 			prompt = jobTurn.prompt;
+		} else if (member?.continued) {
+			// Its saved session holds the message and the reply the restart cut off.
+			prompt = member.continued;
 		} else if (adopted) {
 			// Its client already has its prompt: the harness takes the turn it runs.
 			prompt = "Go on with the turn Chopin handed over.";
@@ -4557,7 +4691,10 @@ async function run(
 		failed = !turnController.signal.aborted || !!chat.interruption;
 		turnController.abort();
 		if (jobTurn) {
-			outcome = chat.closed
+			// A restart's cut takes nothing from the job: it runs again later, its attempts unspent.
+			outcome = chat.restartCut && startsHeld && !chat.closed
+				? PREEMPTED
+				: chat.closed
 				? { status: "failed", reason: "The document closed." }
 				: {
 					status: sendStarted || chat.interruption
@@ -4583,10 +4720,21 @@ async function run(
 				request: chat.activeRequest?.entryId,
 				focus: chat.focus?.channelId,
 			});
+			let notice = ulid();
+			// A person's message a restart cut off waits in line again, in the same commit as the notice,
+			// for the next process to pick up; one that cannot says so, and offers Retry.
+			let requeued = chat.restartCut && startsHeld && member && !member.orchestrated
+				&& await requeueCut(context, notice);
+			if (requeued) {
+				let { request: _request, ...waits } = failure;
+				failure = waits;
+			}
 			say(chat, server, room, {
-				id: ulid(),
+				id: notice,
 				author: { kind: "system" },
-				text: dropped
+				text: requeued
+					? `A restart interrupted this reply, so @${handle}'s message waits to be answered again.`
+					: dropped
 					? "The machine's connection dropped during this reply. Its open questions are kept; "
 						+ "ask again once it has reconnected."
 					: failure.kind === "tool"
@@ -4599,6 +4747,7 @@ async function run(
 			});
 		}
 		chat.interruption = undefined;
+		chat.restartCut = undefined;
 	} finally {
 		ownerWatch?.release();
 		steered?.end();
@@ -4766,6 +4915,8 @@ async function run(
 		stopAfterPersistenceFailure(chat, server, room);
 	}
 	if (adopted) {
+		// A run that failed before the harness took the turn leaves its client told to abort it.
+		adopted.handed.abandon();
 		forgetHandedTurn(adopted.handed);
 		adopted.done.resolve();
 	}
@@ -4918,6 +5069,9 @@ async function startQueued(
 			continue;
 		}
 		leave(entry, now());
+		// A message a restart sent back is picked up as its record says, once.
+		let picked = pickUp(chat, entry as MemberEntry, item.handle);
+		if (picked.removed.length) takeOut(chat, picked.removed);
 		reline(context);
 		try {
 			await context.persist();
@@ -4930,6 +5084,9 @@ async function startQueued(
 			return "closed";
 		}
 		if (chat.closed) return "closed";
+		if (picked.removed.length) {
+			broadcast(server, room, { kind: "chat:removed", ts: 0, ids: picked.removed });
+		}
 		announce(server, room, entry);
 		// Its start is saved, so a restart does not start it again: its row can go.
 		await forgetRow(context, item.entry);
@@ -4953,6 +5110,8 @@ async function startQueued(
 				...(item.focus ? { focus: item.focus } : {}),
 				...(item.orchestrated ? { orchestrated: item.orchestrated.source } : {}),
 				...(item.delivered ? { delivered: item.delivered } : {}),
+				...(picked.retry ? { retry: true as const } : {}),
+				...(picked.continued ? { continued: picked.continued } : {}),
 			},
 			item.references ?? [],
 		] as const;

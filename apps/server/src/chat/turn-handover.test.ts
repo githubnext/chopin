@@ -226,9 +226,12 @@ async function result(raw: Raw, toolCallId: string): Promise<any> {
 async function deploy(
 	offer = OFFER,
 	firstOptions: Parameters<typeof startProcess>[2] = {},
+	/** Sets the first process's hooks up before the turn starts. */
+	prepare?: (context: Chat.Room) => void,
 ) {
 	let linked = await linkAuth(undefined, { persistent: true });
 	let first = await startProcess(linked, "first", firstOptions);
+	prepare?.(first.context);
 	let raw = await rawLink(first.server.url, MEMBER_TOKEN, offer);
 	raw.send({ type: "attach", version: 1, document: linked.channel.id });
 	let attached = await raw.next("attached");
@@ -599,12 +602,14 @@ describe("a remote turn taken back", () => {
 		await cut(d);
 		let next = await takeOver(d);
 		expect(next.context.chat.queue).toHaveLength(1);
-		Chat.resume(next.context);
 		await next.browserReturns();
 		let back = await resume(d, next);
 		await back.next("resumed");
+		// The machine is attached again, which starts the line (`resumeLine`): it still waits.
+		Chat.resume(next.context);
 		await Bun.sleep(100);
-		expect(back.messages.some(message => message.type === "turn")).toBe(false);
+		expect(back.messages.some(message => message.type === "start" || message.type === "turn"))
+			.toBe(false);
 		let client = frames(back, d.session, d.turn, 5);
 		client.text("t1", " done.");
 		client.finish();
@@ -757,6 +762,53 @@ describe("a transcript a restart left mid-reply", () => {
 			{ id: "a1", author: { kind: "agent" }, text: "Done.", ts: 2 },
 		] as never);
 		expect(chat.entries.map(entry => entry.text)).toEqual(["Done."]);
+	});
+});
+
+describe("a write a hand-over finds under way", () => {
+	it("is let finish, never stopped half way, and what it truly came to goes with the turn", async () => {
+		let gate = Promise.withResolvers<void>();
+		let signals: AbortSignal[] = [];
+		let d = await deploy(OFFER, {}, context => {
+			context.orchestrate = async request => {
+				if (request.signal) signals.push(request.signal);
+				await gate.promise;
+				return { ok: true, documents: [] } as never;
+			};
+		});
+		d.client.call("call-orchestrate", "orchestrate", { operation: "list" });
+		await until(() => signals.length === 1);
+		d.first.attachments.shutdown();
+		let handing = Chat.handOver(d.first.context.chat, 30_000);
+		await Bun.sleep(100);
+		expect(signals[0]!.aborted).toBe(false);
+		expect(d.raw.messages.some(message => message.type === "turn-handover")).toBe(false);
+		gate.resolve();
+		expect(await handing).toBeDefined();
+		await d.raw.next("turn-handover");
+		let [row] = await cutRows(d);
+		let decided = row!.sessions[0]!.turn!.decided.find(call => call.toolName === "orchestrate");
+		expect(decided?.toolCallId).toBe("call-orchestrate");
+		expect(decided?.isError).toBeUndefined();
+		expect(JSON.parse(decided!.output as string)).toEqual({ ok: true, documents: [] });
+	});
+});
+
+describe("a remote turn Chat cannot go on with", () => {
+	it("is aborted on its client when its run fails before this process's harness takes it", async () => {
+		let d = await deploy();
+		await cut(d);
+		let next = await takeOver(d);
+		next.context.activeOwner = async () => {
+			throw new Error("the owner's login is gone");
+		};
+		await next.browserReturns();
+		let back = await resume(d, next);
+		await back.next("resumed");
+		expect(await back.next("abort")).toMatchObject({ session: d.session, turn: d.turn });
+		await next.adopted;
+		await until(() => !next.context.chat.busy);
+		expect(next.context.chat.entries.at(-1)?.turnFailure).toBeDefined();
 	});
 });
 
