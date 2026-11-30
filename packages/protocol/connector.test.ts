@@ -1,10 +1,22 @@
 import { expect, test } from "bun:test";
 import {
+	agentSize,
+	CONNECTOR_HOST_MEMORY_HEADER,
+	CONNECTOR_HOST_PROCESSORS_HEADER,
+	CONNECTOR_MULTI_VCPU_HEADER,
+	CONNECTOR_RESOURCES_HEADER,
 	CONNECTOR_SANDBOX_FIX_HEADER,
 	CONNECTOR_SANDBOX_HEADER,
 	CONNECTOR_SANDBOX_HYPERVISOR_HEADER,
 	CONNECTOR_SANDBOX_REASON_HEADER,
+	defaultLimits,
+	limitRanges,
+	limitsFit,
+	limitsInForce,
+	parseResourceLimits,
+	parseResourcesReport,
 	parseSandboxReport,
+	resourcesHeaders,
 	SANDBOX_TEXT_LIMIT,
 	sandboxLabel,
 	sandboxSummary,
@@ -100,4 +112,107 @@ test("the headers of a connector round-trip, and anything unexpected is read as 
 			}),
 		),
 	).toEqual({ engine: "none", reason: "no tool" });
+});
+
+const host = { processors: 12, memoryMib: 31_890, multiVcpu: false };
+
+test("unsaved limits are every processor and half the memory in whole GiB", () => {
+	expect(defaultLimits(host)).toEqual({ cpus: 12, memoryMib: 15_360 });
+	expect(defaultLimits({ processors: 1, memoryMib: 1500 })).toEqual({ cpus: 1, memoryMib: 1024 });
+	expect(limitsInForce({}, host)).toEqual({ cpus: 12, memoryMib: 15_360 });
+	expect(limitsInForce({ cpus: 4 }, host)).toEqual({ cpus: 4, memoryMib: 15_360 });
+});
+
+test("saved limits are held to a host smaller than the one they were saved for", () => {
+	expect(limitRanges(host)).toEqual({
+		cpus: { min: 1, max: 12 },
+		memoryMib: { min: 1024, max: 31_744 },
+	});
+	expect(limitsInForce({ cpus: 32, memoryMib: 65_536 }, host)).toEqual({
+		cpus: 12,
+		memoryMib: 31_744,
+	});
+	expect(limitsInForce({ cpus: 0, memoryMib: 512 }, host)).toEqual({ cpus: 1, memoryMib: 1024 });
+});
+
+test("only whole numbers within the host's ranges may be saved", () => {
+	expect(limitsFit({}, host)).toBe(true);
+	expect(limitsFit({ cpus: 1, memoryMib: 1024 }, host)).toBe(true);
+	expect(limitsFit({ cpus: 12, memoryMib: 31_744 }, host)).toBe(true);
+	expect(limitsFit({ cpus: 13 }, host)).toBe(false);
+	expect(limitsFit({ cpus: 0 }, host)).toBe(false);
+	expect(limitsFit({ cpus: 2.5 }, host)).toBe(false);
+	expect(limitsFit({ memoryMib: 32_768 }, host)).toBe(false);
+	expect(limitsFit({ memoryMib: 1536 }, host)).toBe(false);
+	expect(limitsFit({ memoryMib: 0 }, host)).toBe(false);
+});
+
+test("each agent gets the most of 1, 2, 4 and 8 vCPUs the limit allows, and at most 16 GiB", () => {
+	expect(agentSize({ cpus: 12, memoryMib: 15_360 }, true)).toEqual({
+		processors: 8,
+		memoryMib: 15_360,
+	});
+	expect(agentSize({ cpus: 7, memoryMib: 65_536 }, true)).toEqual({
+		processors: 4,
+		memoryMib: 16_384,
+	});
+	expect(agentSize({ cpus: 3, memoryMib: 2048 }, true)).toEqual({ processors: 2, memoryMib: 2048 });
+	expect(agentSize({ cpus: 1, memoryMib: 1024 }, true)).toEqual({ processors: 1, memoryMib: 1024 });
+	// An NVX that can't size a microVM boots each with one.
+	expect(agentSize({ cpus: 12, memoryMib: 15_360 }, false).processors).toBe(1);
+});
+
+test("a connector's resources round-trip through its headers", () => {
+	let report = {
+		host: { processors: 16, memoryMib: 64_000, multiVcpu: true },
+		applied: {
+			cpus: 8,
+			memoryMib: 16_384,
+			capped: true,
+			agentProcessors: 8,
+			agentMemoryMib: 16_384,
+		},
+	};
+	let sent = resourcesHeaders(report);
+	expect(sent).toEqual({
+		[CONNECTOR_HOST_PROCESSORS_HEADER]: "16",
+		[CONNECTOR_HOST_MEMORY_HEADER]: "64000",
+		[CONNECTOR_MULTI_VCPU_HEADER]: "1",
+		[CONNECTOR_RESOURCES_HEADER]: "8,16384,1,8,16384",
+	});
+	expect(parseResourcesReport(headers(sent))).toEqual(report);
+	let unsized = { host: { processors: 4, memoryMib: 8000, multiVcpu: false } };
+	expect(resourcesHeaders(unsized)).toEqual({
+		[CONNECTOR_HOST_PROCESSORS_HEADER]: "4",
+		[CONNECTOR_HOST_MEMORY_HEADER]: "8000",
+	});
+	expect(parseResourcesReport(headers(resourcesHeaders(unsized)))).toEqual(unsized);
+});
+
+test("a connector that names no host size reports no resources, and bad limits none applied", () => {
+	let sized = {
+		[CONNECTOR_HOST_PROCESSORS_HEADER]: "4",
+		[CONNECTOR_HOST_MEMORY_HEADER]: "8000",
+	};
+	expect(parseResourcesReport(headers({}))).toBeUndefined();
+	expect(parseResourcesReport(headers({ [CONNECTOR_HOST_PROCESSORS_HEADER]: "4" })))
+		.toBeUndefined();
+	expect(parseResourcesReport(headers({ ...sized, [CONNECTOR_HOST_PROCESSORS_HEADER]: "0" })))
+		.toBeUndefined();
+	expect(parseResourcesReport(headers({ ...sized, [CONNECTOR_HOST_MEMORY_HEADER]: "8e3" })))
+		.toBeUndefined();
+	for (
+		let applied of ["4,4096,1,3,4096", "4,4096,2,1,4096", "4,4096,1,1", "4,4096,1,1,4096,1", "x"]
+	) {
+		expect(parseResourcesReport(headers({ ...sized, [CONNECTOR_RESOURCES_HEADER]: applied })))
+			.toEqual({ host: { processors: 4, memoryMib: 8000, multiVcpu: false } });
+	}
+});
+
+test("saved limits on Chopin's answer are read defensively", () => {
+	expect(parseResourceLimits(undefined)).toBeUndefined();
+	expect(parseResourceLimits([4])).toBeUndefined();
+	expect(parseResourceLimits({})).toEqual({});
+	expect(parseResourceLimits({ cpus: 4, memoryMib: 8192 })).toEqual({ cpus: 4, memoryMib: 8192 });
+	expect(parseResourceLimits({ cpus: "4", memoryMib: -1 })).toEqual({});
 });

@@ -32,6 +32,8 @@ export type PlannerAssignment = { id: string; url: string };
 export type PlannerControl = {
 	kind: "planners";
 	planners: PlannerAssignment[];
+	/** The limits the machine's owner saved for its agents, as on every answer to a poll. */
+	resources?: ResourceLimits;
 	/** Why Chopin stopped asking for a document it no longer lists, by id, when it knows. */
 	stopped?: Record<string, string>;
 	/**
@@ -108,3 +110,197 @@ export function parseSandboxReport(
 
 /** The server refuses a connector whose protocol it does not support; it must not retry. */
 export const CONNECTOR_UPDATE_REQUIRED = "connector-update-required";
+
+/**
+ * The machine's size as its connector measures it, sent on every request: its logical processors
+ * and its memory in MiB. A connector from before machine resources sends neither, and its machine's
+ * page offers no resource settings, only a note to update it.
+ */
+export const CONNECTOR_HOST_PROCESSORS_HEADER = "chopin-connector-host-processors";
+export const CONNECTOR_HOST_MEMORY_HEADER = "chopin-connector-host-memory-mib";
+/**
+ * `1` when the connector's NVX can boot an agent's microVM with more than one vCPU, sent with the
+ * host's size. Without it every agent gets one.
+ */
+export const CONNECTOR_MULTI_VCPU_HEADER = "chopin-connector-multi-vcpu";
+/**
+ * The limits the connector holds its agents to now, sent with the host's size:
+ * `<cpus>,<memoryMib>,<capped>,<agentProcessors>,<agentMemoryMib>`. `capped` is `1` where the
+ * machine holds its agents to the limits together (a cgroup, a Job object) and `0` where it can
+ * only size each one; the last two are the vCPUs and MiB each agent it starts now boots with.
+ */
+export const CONNECTOR_RESOURCES_HEADER = "chopin-connector-resources";
+
+/**
+ * What a machine's owner saved for its agents: a CPU limit in logical processors and a memory
+ * limit in MiB, a whole number of GiB. A limit left out is its default, worked out from the host.
+ * Chopin sends it as `resources` on its answer to a connection and to every `wait_for_work`, both
+ * polls, `{}` while nothing is saved; a connector from before ignores it.
+ */
+export type ResourceLimits = { cpus?: number; memoryMib?: number };
+/** Both limits, with any left out replaced by its default. */
+export type Limits = Required<ResourceLimits>;
+/** A machine as its connector measured it, and whether its agents can have more than one vCPU. */
+export type HostSize = { processors: number; memoryMib: number; multiVcpu: boolean };
+/** The limits a connector holds its agents to now, and the size each agent it starts gets. */
+export type AppliedResources = Limits & {
+	capped: boolean;
+	agentProcessors: number;
+	agentMemoryMib: number;
+};
+/** What a connector reports of its machine's resources: its size, and what it applies. */
+export type ResourcesReport = { host: HostSize; applied?: AppliedResources };
+
+export const MIB_PER_GIB = 1024;
+/** The most memory one agent's microVM boots with, in MiB, whatever the memory limit. */
+export const AGENT_MEMORY_MAX_MIB = 16 * MIB_PER_GIB;
+/** The vCPU counts an agent's microVM may boot with. */
+export const AGENT_PROCESSORS = [1, 2, 4, 8] as const;
+
+/** `mib` rounded down to a whole number of GiB, in MiB. */
+function wholeGib(mib: number) {
+	return Math.floor(mib / MIB_PER_GIB) * MIB_PER_GIB;
+}
+
+type Range = { min: number; max: number };
+function held(value: number, { min, max }: Range) {
+	return Math.min(max, Math.max(min, value));
+}
+function within(value: number, { min, max }: Range) {
+	return Number.isSafeInteger(value) && value >= min && value <= max;
+}
+
+/**
+ * The values each limit may be saved as on a host: 1 to every logical processor, and 1 GiB to the
+ * host's memory in whole GiB.
+ */
+export function limitRanges(host: Pick<HostSize, "processors" | "memoryMib">) {
+	return {
+		cpus: { min: 1, max: host.processors },
+		memoryMib: { min: MIB_PER_GIB, max: Math.max(MIB_PER_GIB, wholeGib(host.memoryMib)) },
+	};
+}
+
+/**
+ * The limits a machine runs under while its owner saved none, as Docker Desktop sets its VM: every
+ * logical processor, and half the host's memory rounded down to a whole GiB, at least 1 GiB.
+ */
+export function defaultLimits(host: Pick<HostSize, "processors" | "memoryMib">): Limits {
+	return {
+		cpus: host.processors,
+		memoryMib: Math.max(MIB_PER_GIB, wholeGib(host.memoryMib / 2)),
+	};
+}
+
+/**
+ * The limits in force on a host: what was saved, each held to the host's range, and the default
+ * for one left out. A host smaller than when they were saved lowers them; nothing is rejected.
+ */
+export function limitsInForce(
+	saved: ResourceLimits,
+	host: Pick<HostSize, "processors" | "memoryMib">,
+): Limits {
+	let defaults = defaultLimits(host);
+	let range = limitRanges(host);
+	return {
+		cpus: saved.cpus === undefined ? defaults.cpus : held(Math.floor(saved.cpus), range.cpus),
+		memoryMib: saved.memoryMib === undefined
+			? defaults.memoryMib
+			: held(wholeGib(saved.memoryMib), range.memoryMib),
+	};
+}
+
+/**
+ * The size each agent's microVM boots with under `limits`: the most vCPUs of 1, 2, 4 and 8 the CPU
+ * limit allows where its NVX can boot more than one, else one; and the memory limit, at most 16 GiB.
+ */
+export function agentSize(limits: Limits, multiVcpu: boolean) {
+	return {
+		processors: multiVcpu
+			? AGENT_PROCESSORS.findLast(processors => processors <= limits.cpus) ?? 1
+			: 1,
+		memoryMib: Math.min(AGENT_MEMORY_MAX_MIB, limits.memoryMib),
+	};
+}
+
+/** Whether `limits` may be saved for a host: each in its range, memory in whole GiB. */
+export function limitsFit(
+	limits: ResourceLimits,
+	host: Pick<HostSize, "processors" | "memoryMib">,
+): boolean {
+	let range = limitRanges(host);
+	return (limits.cpus === undefined || within(limits.cpus, range.cpus))
+		&& (limits.memoryMib === undefined
+			|| within(limits.memoryMib, range.memoryMib) && limits.memoryMib % MIB_PER_GIB === 0);
+}
+
+/** A whole number from 1 to 999999999 in a header, or undefined. */
+function count(value: string | undefined) {
+	return value && /^[1-9]\d{0,8}$/.test(value) ? Number(value) : undefined;
+}
+
+/**
+ * The resources a request's headers report, or undefined where they name no host size. Limits that
+ * aren't well formed are read as none applied.
+ */
+export function parseResourcesReport(
+	header: (name: string) => string | undefined,
+): ResourcesReport | undefined {
+	let processors = count(header(CONNECTOR_HOST_PROCESSORS_HEADER));
+	let memoryMib = count(header(CONNECTOR_HOST_MEMORY_HEADER));
+	if (!processors || !memoryMib) return undefined;
+	let host = { processors, memoryMib, multiVcpu: header(CONNECTOR_MULTI_VCPU_HEADER) === "1" };
+	let fields = (header(CONNECTOR_RESOURCES_HEADER) ?? "").split(",");
+	let [cpus, memory, , agentProcessors, agentMemoryMib] = fields.map(count);
+	let capped = fields[2];
+	let applied = fields.length === 5 && cpus && memory && agentMemoryMib
+			&& (capped === "0" || capped === "1")
+			&& AGENT_PROCESSORS.some(value => value === agentProcessors)
+		? {
+			cpus,
+			memoryMib: memory,
+			capped: capped === "1",
+			agentProcessors: agentProcessors!,
+			agentMemoryMib,
+		}
+		: undefined;
+	return { host, ...(applied ? { applied } : {}) };
+}
+
+/** The headers a connector reports its machine's resources with. */
+export function resourcesHeaders(report: ResourcesReport): Record<string, string> {
+	let { host, applied } = report;
+	return {
+		[CONNECTOR_HOST_PROCESSORS_HEADER]: String(host.processors),
+		[CONNECTOR_HOST_MEMORY_HEADER]: String(host.memoryMib),
+		...(host.multiVcpu ? { [CONNECTOR_MULTI_VCPU_HEADER]: "1" } : {}),
+		...(applied
+			? {
+				[CONNECTOR_RESOURCES_HEADER]: [
+					applied.cpus,
+					applied.memoryMib,
+					applied.capped ? 1 : 0,
+					applied.agentProcessors,
+					applied.agentMemoryMib,
+				].join(","),
+			}
+			: {}),
+	};
+}
+
+function whole(limit: unknown): limit is number {
+	return typeof limit === "number" && Number.isSafeInteger(limit) && limit > 0;
+}
+
+/**
+ * The saved limits on an answer from Chopin, read defensively: undefined where the answer carries
+ * none (a server from before), and a limit that isn't a positive whole number left out.
+ */
+export function parseResourceLimits(value: unknown): ResourceLimits | undefined {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+	let { cpus, memoryMib } = value as Record<string, unknown>;
+	return {
+		...(whole(cpus) ? { cpus } : {}),
+		...(whole(memoryMib) ? { memoryMib } : {}),
+	};
+}
