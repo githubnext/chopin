@@ -728,7 +728,7 @@ describe.skipIf(process.platform === "win32")("the machine's pool of agents", ()
 		return { vm, pool, sandbox, launch };
 	}
 
-	test("an agent's microVM boots with the machine's memory limit, as it was when it was let in", async () => {
+	test("an agent's microVM boots with 1 GiB under the machine's memory limit, as it was when it was let in", async () => {
 		let { vm, pool, sandbox, launch } = await pooled(() => 64 * 1024 ** 3);
 		try {
 			let first = ended(launch());
@@ -736,7 +736,7 @@ describe.skipIf(process.platform === "win32")("the machine's pool of agents", ()
 			let second = ended(launch());
 			await Promise.all([first, second]);
 			expect(vm.words.map(words => words.find(word => word.startsWith("--memory-mib=")))).toEqual(
-				["--memory-mib=4096", "--memory-mib=2048"],
+				["--memory-mib=3072", "--memory-mib=1024"],
 			);
 			// One vCPU, as NVX boots every guest with, so no flag says more.
 			expect(vm.words.flat().some(word => word.startsWith("--processors"))).toBe(false);

@@ -125,11 +125,31 @@ export const CONNECTOR_HOST_MEMORY_HEADER = "chopin-connector-host-memory-mib";
 export const CONNECTOR_MULTI_VCPU_HEADER = "chopin-connector-multi-vcpu";
 /**
  * The limits the connector holds its agents to now, sent with the host's size:
- * `<cpus>,<memoryMib>,<capped>,<agentProcessors>,<agentMemoryMib>`. `capped` is `1` where the
- * machine holds its agents to the limits together (a cgroup, a Job object) and `0` where it can
- * only size each one; the last two are the vCPUs and MiB each agent it starts now boots with.
+ * `<cpus>,<memoryMib>,<capped>,<agentProcessors>,<agentMemoryMib>[,<uncapped>]`. `capped` is `1`
+ * where the machine holds its agents to the limits together (a cgroup, a Job object) and `0` where
+ * it can only size each one, with `uncapped`, one of `UNCAPPED_REASONS`, saying why; the two before
+ * it are the vCPUs and MiB each agent it starts now boots with.
  */
 export const CONNECTOR_RESOURCES_HEADER = "chopin-connector-resources";
+
+/**
+ * Why a connector can't hold its agents to the machine's limits together, each as a clause that
+ * reads after "Agents aren't held to these limits together: ".
+ */
+export const UNCAPPED_REASONS = {
+	"not-service": "chopin doesn't run as its background service",
+	"old-service": "chopin's service was installed by an older chopin, without Delegate=yes",
+	"no-cgroup-v2": "the machine doesn't use cgroup v2",
+	"no-memory-controller": "systemd gives chopin's service no memory controller",
+	"no-cpu-controller": "systemd gives chopin's service no CPU controller",
+	"cgroup-failed": "chopin couldn't make its agents' cgroup",
+	"job-failed": "chopin couldn't make a job object for its agents",
+	"windows-memory-unverified":
+		"on Windows chopin holds them to the CPU limit together, but not yet to the memory limit",
+	"cap-failed": "chopin couldn't set the limits on its agents' cgroup or job object",
+	"unsupported-os": "chopin can't hold them together on this operating system",
+} as const;
+export type UncappedReason = keyof typeof UNCAPPED_REASONS;
 
 /**
  * What a machine's owner saved for its agents: a CPU limit in logical processors and a memory
@@ -143,11 +163,15 @@ export type ResourceLimits = { cpus?: number; memoryMib?: number };
 export type Limits = Required<ResourceLimits>;
 /** A machine as its connector measured it, and whether its agents can have more than one vCPU. */
 export type HostSize = { processors: number; memoryMib: number; multiVcpu: boolean };
-/** The limits a connector holds its agents to now, and the size each agent it starts gets. */
+/**
+ * The limits a connector holds its agents to now, and the size each agent it starts gets; where it
+ * can't hold them together, why, if it says.
+ */
 export type AppliedResources = Limits & {
 	capped: boolean;
 	agentProcessors: number;
 	agentMemoryMib: number;
+	uncapped?: UncappedReason;
 };
 /** What a connector reports of its machine's resources: its size, and what it applies. */
 export type ResourcesReport = { host: HostSize; applied?: AppliedResources };
@@ -155,6 +179,14 @@ export type ResourcesReport = { host: HostSize; applied?: AppliedResources };
 export const MIB_PER_GIB = 1024;
 /** The most memory one agent's microVM boots with, in MiB, whatever the memory limit. */
 export const AGENT_MEMORY_MAX_MIB = 16 * MIB_PER_GIB;
+/**
+ * What the memory limit keeps beside one agent's microVM, in MiB: the host's own cost of running
+ * it (OpenVMM and `nvx`), which the limit counts too, so an agent that fills its memory isn't
+ * stopped by the limit.
+ */
+export const AGENT_MEMORY_RESERVE_MIB = MIB_PER_GIB;
+/** The least memory limit: room for one agent of 1 GiB beside its reserve. */
+export const MEMORY_LIMIT_MIN_MIB = 2 * MIB_PER_GIB;
 /** The vCPU counts an agent's microVM may boot with. */
 export const AGENT_PROCESSORS = [1, 2, 4, 8] as const;
 
@@ -172,24 +204,27 @@ function within(value: number, { min, max }: Range) {
 }
 
 /**
- * The values each limit may be saved as on a host: 1 to every logical processor, and 1 GiB to the
+ * The values each limit may be saved as on a host: 1 to every logical processor, and 2 GiB to the
  * host's memory in whole GiB.
  */
 export function limitRanges(host: Pick<HostSize, "processors" | "memoryMib">) {
 	return {
 		cpus: { min: 1, max: host.processors },
-		memoryMib: { min: MIB_PER_GIB, max: Math.max(MIB_PER_GIB, wholeGib(host.memoryMib)) },
+		memoryMib: {
+			min: MEMORY_LIMIT_MIN_MIB,
+			max: Math.max(MEMORY_LIMIT_MIN_MIB, wholeGib(host.memoryMib)),
+		},
 	};
 }
 
 /**
  * The limits a machine runs under while its owner saved none, as Docker Desktop sets its VM: every
- * logical processor, and half the host's memory rounded down to a whole GiB, at least 1 GiB.
+ * logical processor, and half the host's memory rounded down to a whole GiB, at least 2 GiB.
  */
 export function defaultLimits(host: Pick<HostSize, "processors" | "memoryMib">): Limits {
 	return {
 		cpus: host.processors,
-		memoryMib: Math.max(MIB_PER_GIB, wholeGib(host.memoryMib / 2)),
+		memoryMib: Math.max(MEMORY_LIMIT_MIN_MIB, wholeGib(host.memoryMib / 2)),
 	};
 }
 
@@ -213,15 +248,15 @@ export function limitsInForce(
 
 /**
  * The size each agent's microVM boots with under `limits`: the most vCPUs of 1, 2, 4 and 8 the
- * CPU limit allows where its NVX can boot more than one, else one; and the memory limit, at most
- * 16 GiB.
+ * CPU limit allows where its NVX can boot more than one, else one; and the memory limit less
+ * `AGENT_MEMORY_RESERVE_MIB`, at most 16 GiB.
  */
 export function agentSize(limits: Limits, multiVcpu: boolean) {
 	return {
 		processors: multiVcpu
 			? AGENT_PROCESSORS.findLast(processors => processors <= limits.cpus) ?? 1
 			: 1,
-		memoryMib: Math.min(AGENT_MEMORY_MAX_MIB, limits.memoryMib),
+		memoryMib: Math.min(AGENT_MEMORY_MAX_MIB, limits.memoryMib - AGENT_MEMORY_RESERVE_MIB),
 	};
 }
 
@@ -255,8 +290,13 @@ export function parseResourcesReport(
 	let fields = (header(CONNECTOR_RESOURCES_HEADER) ?? "").split(",");
 	let [cpus, memory, , agentProcessors, agentMemoryMib] = fields.map(count);
 	let capped = fields[2];
-	let applied = fields.length === 5 && cpus && memory && agentMemoryMib
-			&& (capped === "0" || capped === "1")
+	// Why it isn't capped, where it says: a reason unknown here is read as none.
+	let reason = fields[5];
+	let uncapped = capped === "0" && reason && Object.hasOwn(UNCAPPED_REASONS, reason)
+		? reason as UncappedReason
+		: undefined;
+	let applied = (fields.length === 5 || fields.length === 6 && capped === "0") && cpus && memory
+			&& agentMemoryMib && (capped === "0" || capped === "1")
 			&& AGENT_PROCESSORS.some(value => value === agentProcessors)
 		? {
 			cpus,
@@ -264,6 +304,7 @@ export function parseResourcesReport(
 			capped: capped === "1",
 			agentProcessors: agentProcessors!,
 			agentMemoryMib,
+			...(uncapped ? { uncapped } : {}),
 		}
 		: undefined;
 	return { host, ...(applied ? { applied } : {}) };
@@ -284,6 +325,7 @@ export function resourcesHeaders(report: ResourcesReport): Record<string, string
 					applied.capped ? 1 : 0,
 					applied.agentProcessors,
 					applied.agentMemoryMib,
+					...!applied.capped && applied.uncapped ? [applied.uncapped] : [],
 				].join(","),
 			}
 			: {}),
