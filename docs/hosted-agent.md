@@ -1822,8 +1822,7 @@ every document with a waiting message, in Chat or in one of its threads, and sta
 thread closed for any other reason, and opened again, starts its line. A thread's reply also sent
 to Chat waits, and starts, only in its thread. Its sender's write access is asked again as its turn
 would start: with their own login where this process has one, else with the Chopin App's
-installation token; when neither can say, the line waits and asks again in a while, and never lets
-the message go for that. A machine that is away holds the line until one attaches again, and nothing starts ahead of
+installation token. A machine that is away holds the line until one attaches again, and nothing starts ahead of
 it meanwhile. The line keeps its document loaded until its last turn has ended.
 
 **What lets a message go.** Only a message that can no longer be read leaves the line unstarted,
@@ -1832,8 +1831,13 @@ this document was archived."), and a sender who can no longer edit the document,
 is checked again as their message's turn would start ("chopin did not read @bo's message: its
 sender can no longer edit this document."). That is asked with their own login where this process
 has one, and otherwise with the Chopin App's installation token, as just after a restart or for an
-MCP caller; when neither can say, the line waits and asks again in a while, and never lets a
-message go for want of an answer. Deleting the document deletes the line with it. Its sender can also take their message out themselves (below).
+MCP caller. When neither can say, only that sender's messages are held, in their own order, shown
+as **Queued · checking access**, and asked about again after 30 seconds, then twice as long each
+time up to 10 minutes; everyone else's messages, instructions and Chopin's own turns go on
+meanwhile, so a held message no longer orders the others, and any writer may take one out. After a
+day still unknown, they are let go: "chopin did not read @bo's message: whether its sender can
+still edit this document couldn't be checked." A document archived while its Chat was closed lets
+its line go, saying so, when it is next opened. Deleting the document deletes the line with it. Its sender can also take their message out themselves (below).
 
 **What is still refused.** With no machine attached, or one that is away, a new message is refused
 with the connection's own words (`planner-not-attached`), mid-turn or not: "@mona's machine is

@@ -552,9 +552,12 @@ position }`, which every client reads), and what its turn needs (sender, login s
 orchestrating document, repository) is a row of its own in `chat_queue` (`ChatQueueStore`,
 migration 059, keyed by document, thread and entry), written before the entry says it waits, which
 no client and no earlier release reads, so nothing private rides on an entry and a rollback reads a
-waiting message as an ordinary one. Its turn's start is saved (`queued.started`) before the turn
-runs and its row goes after, so a restart never starts it twice. `Chat.restore` rebuilds the line
-from the entries and their rows (a thread's from its own rows; a thread's reply copied into Chat
+waiting message as an ordinary one. The entry says whether a message waits (a place, no start, not
+let go); its row only says what its turn needs. Its turn's start, or its being let go, is saved on
+the entry before its row is deleted, and a row that could not be deleted is tried again as the
+Chat opens or resumes (`staleRows`), so a row left behind never starts or restarts a message. Row
+writes are fenced by the writer lease. `Chat.restore` rebuilds the line from the entries and their
+rows (a thread's from its own rows; a thread's reply copied into Chat
 waits only in its thread); `Chat.resume` starts it when a Chat or thread opens again, when a remote
 machine attaches (`plannerAttachments.onChange`), and at startup, when the writer lease's holder
 opens every document with a row, threads included (`chatQueue.channels`, `resumeWaitingChats` in
@@ -568,9 +571,13 @@ unstarted, and Chat says why: "chopin did not read @bo's message: this document 
 (`letGoQueued`, called as a document is archived, and silently as it is deleted), or "...: its
 sender can no longer edit this document." (their write access, rechecked as its turn would start,
 `Room.writes`, `chat/sender-access.ts`: their own login where this process has one, else the
-GitHub App's installation token; when neither can say, the line waits and asks again after
-`LINE_RETRY_MS`, and never lets a message go for want of an answer). A message given to a turn
-that ends as the document is archived is let go at once (`lineClosed`). The line keeps the room
+GitHub App's installation token). When neither can say, only that sender's messages are held
+(`hold`: in their own order, `queued.held`, asked again after 30 s, doubling to 10 min), and
+everyone else's messages, instructions and Chopin's own turns go on: a held message no longer
+orders the others. After a day still unknown, they are let go: "...: whether its sender can still
+edit this document couldn't be checked." Any writer may take a held message out. A message given
+to a turn that ends as the document is archived is let go at once (`lineClosed`), and the line of a
+document archived while its Chat was closed is let go, saying so, when it is opened. The line keeps the room
 loaded until its last
 turn ends (`queueHold`). Its sender may change its words in place (`chat:edit-queued`, plain words,
 its files kept) or take it out of the line and the transcript (`chat:cancel-queued`), until its turn
