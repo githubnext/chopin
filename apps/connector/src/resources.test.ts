@@ -202,6 +202,23 @@ describe("letting launches into the pool", () => {
 		expect(pool.waiting()).toBe(0);
 	});
 
+	test("a launch whose room came since the pool last looked is let in at its deadline, not ended", async () => {
+		let available = 0;
+		let pool = resourcePool({
+			host: HOST,
+			available: () => available,
+			// Nothing looks again before the deadline but the deadline itself.
+			pollMs: 60_000,
+			waitMs: 30,
+		});
+		let waiting = pool.admit({ what: "the Planner of https://chopin.example/d/3" });
+		await Bun.sleep(10);
+		available = 2 * GIB;
+		let admitted = await waiting;
+		expect(admitted.size.memoryMib).toBe(16_384);
+		expect(pool.waiting()).toBe(0);
+	});
+
 	test("where nothing reads what the pool uses, a launch that waited too long says what the host has left", async () => {
 		let pool = resourcePool({
 			host: HOST,
@@ -381,6 +398,33 @@ describe("holding the pool to its limits", () => {
 		expect(pool.applied().capped).toBe(true);
 		expect(pool.applied().uncapped).toBeUndefined();
 		expect(pool.admitNow()).toBeDefined();
+	});
+
+	test("after a raise the cap couldn't take, an agent is sized to the cap really set, as the gate counts it", () => {
+		let refusing = false;
+		let cap: PoolCap = {
+			cpu: true,
+			join: { procs: "/procs" },
+			set() {
+				if (refusing) throw new Error("EACCES");
+			},
+			used: () => 0,
+		};
+		let pool = resourcePool({
+			host: HOST,
+			saved: { memoryMib: 2048 },
+			cap,
+			available: () => 64 * GIB,
+			failed: () => {},
+		});
+		refusing = true;
+		pool.update({ memoryMib: 8192 });
+		// memory.max is still 2 GiB: its agent boots with 1 GiB, beside what running it costs.
+		expect(pool.admitNow()!.size.memoryMib).toBe(1024);
+		expect(pool.applied()).toMatchObject({ memoryMib: 8192, agentMemoryMib: 1024 });
+		refusing = false;
+		pool.update({ memoryMib: 4096 });
+		expect(pool.admitNow()!.size.memoryMib).toBe(3072);
 	});
 
 	test("chopin says what holds its agents, and how to have them held where nothing does", () => {

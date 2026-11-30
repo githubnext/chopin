@@ -172,6 +172,11 @@ export function resourcePool(options: {
 	let failing = false;
 	let limits = () => limitsInForce(saved, host);
 	let booting = () => [...running].filter(entry => !entry.booted).length;
+	/** The memory limit, never more than the cap really set, which a raise that failed leaves lower. */
+	let ceiling = () => Math.min(limits().memoryMib * MIB, capped ?? Infinity);
+	/** What an agent let in now boots with: sized to the limit the pool is really held to. */
+	let size = () =>
+		agentSize({ ...limits(), memoryMib: Math.floor(ceiling() / MIB) }, host.multiVcpu);
 	/**
 	 * Room for another launch. A pool with no launch in it has the host's memory available: what the
 	 * kernel still counts of the agents that left (its own structures) never keeps one out.
@@ -180,9 +185,7 @@ export function resourcePool(options: {
 		let room = available();
 		if (!running.size) return room;
 		let used = cap?.used();
-		// Never more than the cap really set, which a raise that couldn't be set leaves lower.
-		let limit = Math.min(limits().memoryMib * MIB, capped ?? Infinity);
-		if (used !== undefined) room = Math.min(room, limit - used);
+		if (used !== undefined) room = Math.min(room, ceiling() - used);
 		return room - booting() * BOOT_MIB * MIB;
 	};
 	let reconcile = () => {
@@ -216,7 +219,7 @@ export function resourcePool(options: {
 		running.add(entry);
 		let ended = false;
 		return {
-			size: agentSize(entry.held, host.multiVcpu),
+			size: size(),
 			booted() {
 				if (entry.booted || ended) return;
 				entry.booted = true;
@@ -281,13 +284,13 @@ export function resourcePool(options: {
 	};
 	let applied = (): AppliedResources => {
 		let now = limits();
-		let size = agentSize(now, host.multiVcpu);
+		let agent = size();
 		let why = reason(now);
 		return {
 			...now,
 			capped: !!cap && !why,
-			agentProcessors: size.processors,
-			agentMemoryMib: size.memoryMib,
+			agentProcessors: agent.processors,
+			agentMemoryMib: agent.memoryMib,
 			...why ? { uncapped: why } : {},
 		};
 	};
@@ -330,7 +333,11 @@ export function resourcePool(options: {
 					},
 				};
 				let abort = () => leave(signal!.reason);
-				let deadline = setTimeout(() => leave(new Error(full(waitMs))), waitMs);
+				// Room that came since the last look lets it in rather than end it.
+				let deadline = setTimeout(() => {
+					pump();
+					if (queue.includes(waiter)) leave(new Error(full(waitMs)));
+				}, waitMs);
 				deadline.unref?.();
 				signal?.addEventListener("abort", abort, { once: true });
 				queue.push(waiter);
