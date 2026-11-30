@@ -1141,7 +1141,9 @@ export type PlannerHeldTurn = {
 
 /**
  * A document's remote Planner as its link left it, for the process that takes over to rebuild.
- * Holds nothing a person typed and no secret: the owner's login is a session id.
+ * Holds no secret: the owner's login is a session id. Nothing a person typed either, but for a
+ * handed-over turn's write results (`PlannerHeldTurn.decided`), which may quote the document and
+ * go as the next process takes the turn.
  */
 export type PlannerLinkHold = {
 	channelId: string;
