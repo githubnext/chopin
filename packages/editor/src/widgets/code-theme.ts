@@ -65,7 +65,7 @@ function gamma(value: number) {
 	return clamped <= 0.0031308 ? clamped * 12.92 : 1.055 * clamped ** (1 / 2.4) - 0.055;
 }
 
-function channels(hex: string): [number, number, number] {
+export function channels(hex: string): [number, number, number] {
 	return [1, 3, 5].map(at => parseInt(hex.slice(at, at + 2), 16) / 255) as [number, number, number];
 }
 
@@ -78,7 +78,7 @@ export function contrast(a: string, b: string): number {
 	return (high! + 0.05) / (low! + 0.05);
 }
 
-function toOklab([r, g, b]: [number, number, number]) {
+export function toOklab([r, g, b]: [number, number, number]) {
 	let [lr, lg, lb] = [linear(r), linear(g), linear(b)];
 	let l = Math.cbrt(0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb);
 	let m = Math.cbrt(0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb);
@@ -90,7 +90,7 @@ function toOklab([r, g, b]: [number, number, number]) {
 	] as const;
 }
 
-function toHex(lightness: number, a: number, b: number): string {
+export function toHex(lightness: number, a: number, b: number): string {
 	let l = (lightness + 0.3963377774 * a + 0.2158037573 * b) ** 3;
 	let m = (lightness - 0.1055613458 * a - 0.0638541728 * b) ** 3;
 	let s = (lightness - 0.0894841775 * a - 1.291485548 * b) ** 3;

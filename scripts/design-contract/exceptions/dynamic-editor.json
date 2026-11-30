@@ -434,6 +434,20 @@
 		"sourceHash": "80b9b15831538ab0e073d209e519dcc22309d66566f15a97ff192be65778eaa2"
 	},
 	{
+		"file": "packages/editor/src/widgets/diagram-contrast.ts",
+		"reason": "Settles a Mermaid drawing's own colours (its author's classDef/style and its kind's palette, user-authored content) for the theme: writes fill, background-color, stroke or color on drawing elements only, each a page ink token or a colour computed from the author's to reach WCAG AA on what is painted behind it.",
+		"cases": [
+			[
+				"dynamic",
+				"*",
+				"value",
+				"DOM setProperty > element.style.setProperty > settleContrast",
+				1
+			]
+		],
+		"sourceHash": "15f998f4649c1e8c7c36b4c0d3d5cfc0e3a48185e7e23700e72b85f458084b9d"
+	},
+	{
 		"file": "packages/editor/src/changes.ts",
 		"reason": "Change-mark renderer selects data-plan-change/gap attributes from the placement kind; appearance remains in separately checked CSS.",
 		"cases": [

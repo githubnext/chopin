@@ -8,9 +8,17 @@ const THEME = readFileSync(new URL("../../../visuals/theme.css", import.meta.url
 
 /** The shared theme's tokens at night: the day's, with the night's declared over them. */
 function night(): (token: string) => string {
+	return tokens("dark");
+}
+
+/** The shared theme's tokens by day, or at night with the night's declared over the day's. */
+function tokens(theme: "light" | "dark"): (token: string) => string {
 	let declared = new Map<string, string>();
 	let start = THEME.indexOf(':root[data-theme="dark"] {');
-	for (let part of [THEME.slice(0, start), THEME.slice(start)]) {
+	let parts = theme === "dark"
+		? [THEME.slice(0, start), THEME.slice(start)]
+		: [THEME.slice(0, start)];
+	for (let part of parts) {
 		for (let [, name, value] of part.matchAll(/(--color-[a-z0-9-]+):\s*([^;]+);/g)) {
 			declared.set(name!, value!.trim());
 		}
@@ -20,7 +28,7 @@ function night(): (token: string) => string {
 		if (!value) throw new Error(`no ${token} in the shared theme`);
 		let alias = /^var\((--color-[a-z0-9-]+)\)$/.exec(value);
 		if (alias) return read(alias[1]!);
-		let [, l, c, h] = /^oklch\(([\d.]+) ([\d.]+) ([\d.]+)\)$/.exec(value)!.map(Number);
+		let [, l, c, h] = /^oklch\(([\d.]+) ([\d.]+) ([\d.]+)\)/.exec(value)!.map(Number);
 		return srgb(l!, c!, h!);
 	};
 	return read;
@@ -144,6 +152,25 @@ describe("Chopin's Mermaid theme", () => {
 		// Lines and borders are seen on the page.
 		for (let name of ["lineColor", "border1", "clusterBorder", "pieOuterStrokeColor"]) {
 			expect(contrast(colours[name]!, page)).toBeGreaterThanOrEqual(3);
+		}
+	});
+
+	// A diagram's lines say what connects to what, so they are parts people need to see: 3:1.
+	it("draws its lines at 3:1 on the page and on the fills they cross, by day and at night", () => {
+		let css = mermaidConfig("light", "Inter", () => "#000000").themeCSS ?? "";
+		let strokes = [
+			...css.matchAll(
+				/(\.flowchart-link[^{]*|\.actor-line\s*)\{[^}]*?stroke:\s*var\((--color-[a-z0-9-]+)\)/g,
+			),
+		].map(match => match[2]!);
+		expect(strokes.length).toBe(2);
+		for (let theme of ["light", "dark"] as const) {
+			let read = tokens(theme);
+			for (let stroke of strokes) {
+				for (let ground of ["--color-page", "--color-inset", "--color-gray-50"]) {
+					expect(contrast(read(stroke), read(ground))).toBeGreaterThanOrEqual(3);
+				}
+			}
 		}
 	});
 });

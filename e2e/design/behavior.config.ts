@@ -16,6 +16,7 @@ export default defineConfig<DesignOptions>({
 		"emoji.e2e.ts",
 		"cursors.e2e.ts",
 		"contrast.e2e.ts",
+		"diagram-contrast.e2e.ts",
 	],
 	workers: 2,
 	outputDir: "../test-results/design-behavior",
