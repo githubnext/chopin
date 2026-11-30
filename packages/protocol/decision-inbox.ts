@@ -10,7 +10,8 @@
  *
  * - `GET /api/decisions[?cursor=…]` answers a `DecisionInboxPage`. Follow `next` for the rest.
  * - `GET /api/decisions?channel=<id>` answers a `DecisionInboxDocument`: one document's cards,
- *   read again after `Sidebar.Cards` names it.
+ *   read again after `Sidebar.Cards` names it. It answers 503 while GitHub cannot be asked about
+ *   the document's repository: keep its cards and ask again.
  * - `GET /api/decisions/<channelId>/<cardId>` answers a `DecisionInboxDetail`, or 404 once the
  *   card is no longer open or readable.
  * - `POST /api/decisions/<channelId>/<cardId>/answer` takes a `DecisionInboxAnswer` and answers a
