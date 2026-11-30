@@ -7,16 +7,18 @@
  * sender's request, once the turns ahead of it have ended. Chopin's own turns (`Chat.waiting`)
  * wait behind all of them.
  *
- * The line is its entries: each waiting entry carries where it stands (`queued`, which everyone
- * sees) and what its turn needs to start as its sender's request (`waits`, which only the server
- * reads), and both are saved with the transcript. So a restart, or a Chat opened again, has the
- * same line, in the same order (`fromEntries`).
+ * A waiting message's entry carries where it stands (`queued`, which everyone sees). What its turn
+ * needs to start as its sender's request (sender, login session, focus, orchestrating document,
+ * repository) is kept apart, one row per message in `ChatQueueStore`, which no client and no
+ * earlier release reads. The entry and its row together restore the line in the same order after a
+ * restart, or when a Chat is opened again (`fromEntries`).
  */
 
 import type { Chat as Wire } from "@chopin/protocol";
+import type { ChatQueueRow } from "../storage/model";
 import type { Focus } from "./address";
 
-/** What a waiting entry keeps for its turn, saved with it and never sent to a client. */
+/** What a waiting message's turn needs, kept in its row and never sent to a client. */
 export type Waits = {
 	/** The sender, whose request the turn is. */
 	userId: string;
@@ -28,12 +30,12 @@ export type Waits = {
 	orchestrated?: { source: string; from: string };
 	/** An MCP caller's instruction, read as written. */
 	invoked?: true;
-	/**
-	 * The document's repository as the sender's request named it, which a process that opens the
-	 * Chat again starts the turn in.
-	 */
+	/** The document's repository as the request named it, for a process that opens the Chat again. */
 	repository?: { id: string; owner: string; name: string; defaultBranch: string };
 };
+
+/** Why a waiting message left the line without starting, for whoever waits to hear. */
+export type LetGo = "archived" | "deleted" | "access" | "removed" | "kept" | "closed";
 
 /** A message waiting in line, as the Chat holds it. */
 export type Queued = Waits & {
@@ -43,14 +45,14 @@ export type Queued = Waits & {
 	/** The words the Planner reads, as its entry shows them. */
 	text: string;
 	references?: Wire.Reference[];
-	/** Told once, in this process only, whether its turn started (`true`) or it was let go. */
-	delivered?: (started: boolean) => void;
-	/** Called once, in this process only, when its turn has ended or it was let go. */
+	/**
+	 * Told once, in this process only, that its turn started (`true`), or why it left the line, or,
+	 * `kept`, that it stays saved in line for the next Chat to start.
+	 */
+	delivered?: (started: true | LetGo) => void;
+	/** Called once, in this process only, when its turn has ended or it left the line. */
 	settled?: () => void;
 };
-
-/** An entry as the server keeps it while it waits. */
-export type WaitingEntry = Wire.Entry & { waits?: Waits };
 
 /** The key that orders the line: people's own before orchestrated instructions, then by sending. */
 function key(item: Pick<Queued, "orchestrated">, seq: number): [number, number] {
@@ -76,68 +78,84 @@ export function placeOf(
 	return at < 0 ? queue.length : at;
 }
 
-/** Whether an entry waits in line: it has its turn's needs and a place. */
-export function waiting(entry: Wire.Entry): entry is WaitingEntry & { waits: Waits } {
-	let saved = entry as WaitingEntry;
-	return entry.author.kind === "member" && !!saved.waits
-		&& typeof saved.waits.userId === "string" && saved.queued?.position !== undefined
-		&& saved.queued.started === undefined;
+/**
+ * Whether an entry says it waits in line: a member's message with a place and no start. In the
+ * top-level Chat (`thread` empty) a reply copied from a thread never does: it waits in its thread.
+ */
+export function waiting(entry: Wire.Entry, thread = ""): boolean {
+	return entry.author.kind === "member" && entry.queued?.position !== undefined
+		&& entry.queued.started === undefined && (thread !== "" || entry.fromThread === undefined);
 }
 
-/** The line a transcript holds, in order. */
-export function fromEntries(entries: readonly Wire.Entry[]): Queued[] {
+/**
+ * The line a transcript and its rows hold, in order. A message waits exactly when its row and its
+ * entry are both there and the entry carries no start: the row is written before the entry says it
+ * waits, the start is saved before the row goes, and a message let go loses its row first, so a
+ * process that stopped between any two of those saves leaves the line as it was meant. The entry's
+ * place (`queued.position`) is only what it shows. `stale` names the rows with no waiting entry, and
+ * `orphans` the entries that show a place with no row, which wait no longer.
+ */
+export function fromEntries(
+	entries: readonly Wire.Entry[],
+	rows: readonly ChatQueueRow[] = [],
+	thread = "",
+): { queue: Queued[]; stale: ChatQueueRow[]; orphans: Wire.Entry[] } {
 	let seqs = new Map(entries.map((entry, index) => [entry.id, entry.seq ?? index]));
+	let byEntry = new Map(rows.filter(row => row.thread === thread).map(row => [row.entryId, row]));
 	let queue: Queued[] = [];
+	let orphans: Wire.Entry[] = [];
 	for (let entry of entries) {
-		if (!waiting(entry) || entry.author.kind !== "member") continue;
-		let item = itemOf(entry, entry.author.handle, entry.waits);
+		if (entry.author.kind !== "member" || entry.queued?.started !== undefined) continue;
+		// In the top-level Chat a reply copied from a thread waits in its thread, never here.
+		if (thread === "" && entry.fromThread !== undefined) continue;
+		let row = byEntry.get(entry.id);
+		byEntry.delete(entry.id);
+		if (!row) {
+			if (waiting(entry, thread)) orphans.push(entry);
+			continue;
+		}
+		let item = itemOf(entry, row);
 		queue.splice(placeOf(queue, item, id => seqs.get(id) ?? 0), 0, item);
 	}
-	return queue;
+	return { queue, stale: [...byEntry.values()], orphans };
 }
 
-/** The line's item for a waiting entry. */
-export function itemOf(entry: Wire.Entry, handle: string, waits: Waits): Queued {
+/** The line's item for a waiting entry and its row. */
+export function itemOf(entry: Wire.Entry, row: ChatQueueRow): Queued {
 	return {
 		entry: entry.id,
-		handle,
+		handle: row.handle,
 		text: entry.text,
 		...(entry.references?.length ? { references: entry.references } : {}),
-		userId: waits.userId,
-		...(waits.sessionId ? { sessionId: waits.sessionId } : {}),
-		...(waits.focus ? { focus: waits.focus } : {}),
-		...(waits.orchestrated ? { orchestrated: waits.orchestrated } : {}),
-		...(waits.invoked ? { invoked: true as const } : {}),
+		userId: row.userId,
+		...(row.sessionId ? { sessionId: row.sessionId } : {}),
+		...(row.focus ? { focus: row.focus } : {}),
+		...(row.orchestrated ? { orchestrated: row.orchestrated } : {}),
+		...(row.invoked ? { invoked: true as const } : {}),
+		...(row.repository ? { repository: row.repository } : {}),
 	};
 }
 
-/** What an item keeps on its entry while it waits. */
-export function waitsOf(item: Waits): Waits {
+/** The row that keeps what an item's turn needs. */
+export function rowOf(
+	channelId: string,
+	thread: string,
+	item: Queued,
+	createdAt: Date,
+): ChatQueueRow {
 	return {
+		channelId,
+		thread,
+		entryId: item.entry,
 		userId: item.userId,
+		handle: item.handle,
 		...(item.sessionId ? { sessionId: item.sessionId } : {}),
 		...(item.focus ? { focus: item.focus } : {}),
 		...(item.orchestrated ? { orchestrated: item.orchestrated } : {}),
-		...(item.invoked ? { invoked: true as const } : {}),
-		...(item.repository
-			? {
-				repository: {
-					id: item.repository.id,
-					owner: item.repository.owner,
-					name: item.repository.name,
-					defaultBranch: item.repository.defaultBranch,
-				},
-			}
-			: {}),
+		...(item.invoked ? { invoked: true } : {}),
+		...(item.repository ? { repository: item.repository } : {}),
+		createdAt,
 	};
-}
-
-/** The repository the first message in line was sent for, if a line is saved in `entries`. */
-export function lineRepository(entries: readonly Wire.Entry[]): Waits["repository"] {
-	for (let entry of entries) {
-		if (waiting(entry) && entry.waits.repository) return entry.waits.repository;
-	}
-	return undefined;
 }
 
 /**
@@ -149,8 +167,8 @@ export function renumber(queue: readonly Queued[], entries: readonly Wire.Entry[
 	let changed: Wire.Entry[] = [];
 	queue.forEach((item, index) => {
 		let entry = byId.get(item.entry);
-		if (!entry?.queued || entry.queued.position === index + 1) return;
-		entry.queued = { ...entry.queued, rev: entry.queued.rev + 1, position: index + 1 };
+		if (!entry || entry.queued?.position === index + 1) return;
+		entry.queued = { ...entry.queued, rev: (entry.queued?.rev ?? 0) + 1, position: index + 1 };
 		changed.push(entry);
 	});
 	return changed;
@@ -158,8 +176,6 @@ export function renumber(queue: readonly Queued[], entries: readonly Wire.Entry[
 
 /** Marks an entry as no longer waiting: its turn started (`started`), or it was let go. */
 export function leave(entry: Wire.Entry, started?: number): void {
-	let saved = entry as WaitingEntry;
-	delete saved.waits;
 	let { position: _position, ...rest } = entry.queued ?? { rev: 0 };
 	entry.queued = { ...rest, rev: rest.rev + 1, ...(started !== undefined ? { started } : {}) };
 }

@@ -122,7 +122,8 @@ import { JobService } from "./jobs/service";
 import { DocumentSummaryCoordinator } from "./jobs/summary-coordinator";
 import { invokeRouted, SystemTurns } from "./mcp/invoke";
 import { answerDecisionFingerprint, IdempotentDecisionAnswers } from "./mcp/decisions";
-import { createNewDocument, writes as repositoryWrites } from "./agent/new-documents";
+import { createNewDocument } from "./agent/new-documents";
+import { senderWrites } from "./chat/sender-access";
 import { buildState, orchestrate } from "./agent/orchestrate";
 import type { NewDocumentDeps } from "./agent/new-documents";
 import type { OrchestrateDeps, PlannerState } from "./agent/orchestrate";
@@ -331,6 +332,8 @@ let machineStores = config.machineStore
 /** What a remote Planner client that offered `ai-credentials` hands its sessions' models. */
 let plannerAi: AgentAi | undefined;
 let ownerBindings: ActiveOwnerBindings | undefined;
+/** The GitHub App, asked whether a waiting message's sender may still edit when no login of theirs is here. */
+let githubApp: GitHubAppClient | undefined;
 let plannerAttachments: PlannerAttachments | undefined;
 /** Each document's recent automatic follow-ups through `invoke_planner`, for their hourly limit. */
 let systemTurns = new SystemTurns();
@@ -942,7 +945,7 @@ function conversation(
 			: undefined,
 		// A message sent while a turn runs reaches it only where the harness takes input mid-run.
 		steers: () => plannerSteers(room.id),
-		writes: (userId, sessionId) => memberWrites(room.id, repository, userId, sessionId),
+		writes: (userId, sessionId, handle) => memberWrites(repository, userId, sessionId, handle),
 		persist: chat => Service.persist(opened, chat),
 		...(room.parentChannelId
 			? {
@@ -1221,55 +1224,64 @@ async function retireAiRequests(): Promise<void> {
 }
 
 /**
- * Whether a person may still edit a document's repository, asked as their message waiting in line
- * is about to start its turn; `undefined` where their login or GitHub could not be asked.
+ * Whether a waiting message's sender may still edit its document (`chat/sender-access.ts`): their
+ * own login where this process has one, else the GitHub App; `undefined` where neither can say.
  */
-async function memberWrites(
-	channelId: string,
+function memberWrites(
 	repository: Chat.Room["repository"],
 	userId: string,
 	sessionId: string | undefined,
+	handle: string,
 ): Promise<boolean | undefined> {
 	let documents = plannerDocuments();
-	try {
-		let login = await documents.login(userId, sessionId);
-		if (!login || login.user.id !== userId) return false;
-		let access = await documents.repository(login, repository.owner, repository.name);
-		return access === undefined ? false : repositoryWrites(access, repository.id);
-	} catch (err) {
-		console.error(
-			`chopin: could not check write access for a waiting message in ${channelId} -`,
-			err,
-		);
-		return undefined;
-	}
+	return senderWrites(
+		{
+			login: documents.login,
+			repository: documents.repository,
+			...(githubApp ? { app: githubApp } : {}),
+		},
+		repository,
+		userId,
+		sessionId,
+		handle,
+	);
 }
 
 /**
- * Starts the messages a document's open Chat keeps waiting in line, if nothing holds it: after the
- * document opens again, after a restart or hand-over, or once its machine attaches. Their turns run
- * in the repository the first of them was sent for.
+ * Starts the messages a document's open Chat, and its threads, keep waiting in line, if nothing
+ * holds them: after the document opens again, after a restart or hand-over, or once its machine
+ * attaches. Their turns run in the repository the first of them was sent for.
  */
-async function resumeLine(channelId: string): Promise<void> {
+async function resumeLine(channelId: string, threads = false): Promise<void> {
 	if (!config.agent || deletingChannels.has(channelId) || archivingChannels.has(channelId)) return;
 	let room = Rooms.get(channelId);
 	let opened = room?.plan;
-	if (!room || !opened || opened.chat.queue.length === 0 || opened.chat.closed) return;
-	if (opened.parentChannelId) return;
-	let repository = Chat.lineRepository(opened.chat.entries);
+	if (!room || !opened || opened.chat.closed || opened.parentChannelId) return;
+	if (opened.chat.queue.length === 0 && !threads) return;
+	let repository = opened.chat.queue[0]?.repository;
+	if (!repository && threads) {
+		let rows = await storage.chatQueue.list(channelId).catch(() => []);
+		repository = rows.find(row => row.repository)?.repository;
+	}
 	if (!repository) {
 		let binding = await ownerBindings?.resolve(channelId);
 		repository = binding?.repository;
 		binding?.release();
 	}
 	if (!repository || Rooms.get(channelId) !== room || room.plan !== opened) return;
-	Chat.resume(conversation(room, undefined, repository));
+	let context = conversation(room, undefined, repository);
+	Chat.resume(context);
+	// A thread's line starts once its thread is loaded, which loading the threads does.
+	if (threads) await Threads.loadLines(context);
 }
 
-/** Opens every document whose saved Chat kept messages waiting in line, and starts them. */
+/**
+ * Opens every document whose Chat, or one of its threads, kept messages waiting in line, and starts
+ * them, so no one has to open it first.
+ */
 async function resumeWaitingChats(): Promise<void> {
 	if (!config.agent || !writerLease.held) return;
-	let ids = await storage.collaboration.waitingChats();
+	let ids = await storage.chatQueue.channels();
 	for (let id of ids) {
 		if (deletingChannels.has(id) || archivingChannels.has(id)) continue;
 		await withDocumentTransition(id, async () => {
@@ -1277,7 +1289,7 @@ async function resumeWaitingChats(): Promise<void> {
 			let held = Rooms.hold(id);
 			try {
 				await plan(held.room, server);
-				await resumeLine(id);
+				await resumeLine(id, true);
 			} finally {
 				held.release();
 				evict(held.room);
@@ -3109,8 +3121,8 @@ async function archiveChannelLocked(channelId: string, now: Date) {
 				let stopped = conversationRuntime.stop(active);
 				// No message waiting in line can be read once it is archived: each sender hears so.
 				await Chat.letGoQueued(
-					{ chat: active.chat, plan: active, server, room: channelId },
-					Chat.ARCHIVED,
+					{ chat: active.chat, plan: active, server, room: channelId, auth: hostedAuth },
+					"archived",
 				);
 				await Chat.resetAgent(active.chat, undefined, undefined, "This document was archived.");
 				await stopped;
@@ -3164,6 +3176,9 @@ async function restoreChannelLocked(channelId: string, now: Date) {
 		channelId,
 		() => storage.channels.restore({ id: channelId, now }),
 	);
+	// Messages may wait in line for the Planner again.
+	let reopened = Rooms.get(channelId)?.plan;
+	if (reopened) Chat.reopenLine(reopened.chat);
 	let recovery = await researchService?.recoverPendingPlannerInline(
 		placeResearchReference,
 		channelId,
@@ -3243,7 +3258,10 @@ async function stopForDeletion(channelId: string): Promise<void> {
 		if (active) {
 			let stopped = conversationRuntime.stop(active);
 			// What waits in line goes with the document, and nothing starts for it.
-			await Chat.letGoQueued({ chat: active.chat, plan: active, server, room: channelId });
+			await Chat.letGoQueued(
+				{ chat: active.chat, plan: active, server, room: channelId },
+				"deleted",
+			);
 			await Chat.resetAgent(
 				active.chat,
 				undefined,
@@ -3751,6 +3769,7 @@ experiments = registerExperimentRoutes(router, hostedAuth, {
 	},
 });
 ownerBindings = new ActiveOwnerBindings(hostedAuth);
+githubApp = config.auth.app ? new GitHubAppClient(config.auth.app) : undefined;
 if (config.agent && config.harness === "remote") {
 	plannerAttachments = new PlannerAttachments(hostedAuth, config.plannerAttachGraceMs, {
 		// Under `AUTH_MODE=local`, which is never handed over, holds stay in memory.

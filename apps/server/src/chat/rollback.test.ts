@@ -510,6 +510,116 @@ describe("a transcript with a message given to the running turn, on the server i
 	);
 });
 
+/** A member's socket. */
+function speakingFrom(handle: string): never {
+	return { data: { handle, principalId: `U_${handle}` }, send: () => {} } as never;
+}
+
+/**
+ * The sidecar this server writes for a Chat holding messages that waited in line for the Planner:
+ * one still waiting, one waiting whose words were edited, and one that started from the line, from
+ * the real sends and edit.
+ */
+async function writtenWithALine(): Promise<{ sidecar: Record<string, unknown>; edited: string }> {
+	let h = harness();
+	h.context.steers = () => false;
+	// The login session the message is sent from, which is never written on an entry.
+	h.context.claimantSessionId = "browser-session-bo";
+	let speaking = speakingFrom;
+	await Chat.send(h.context, speaking("ana"), member("@chopin plan the rollout"));
+	await until(() => h.prompts.length === 1);
+	let started = member("@chopin first in line");
+	let edited = member("@chopin edit me");
+	let waiting = member("@chopin still waiting");
+	await Chat.send(h.context, speaking("bo"), started);
+	await Chat.send(h.context, speaking("bo"), edited);
+	await Chat.send(h.context, speaking("bo"), waiting);
+	await Chat.editQueued(h.context, speaking("bo"), {
+		kind: "chat:edit-queued",
+		rid: "edit",
+		ts: 0,
+		message: edited.requestId,
+		text: "@chopin edited words",
+	});
+	h.emit("session.idle");
+	await until(() => h.prompts.length === 2);
+	expect(h.chat.queue.map(item => item.entry)).toEqual([edited.requestId, waiting.requestId]);
+	let context = await openPlan();
+	context.plan.chat.entries.push(...(structuredClone(h.chat.entries) as Wire.Entry[]));
+	await Service.persist(context.plan);
+	await Service.close(context.plan);
+	// Saved, closed and opened again by this checkout: the edited message is read as edited.
+	let reopened = await Service.open(context.channel.id, context.backend, context.server);
+	expect(reopened.chat.entries.find(entry => entry.id === edited.requestId)?.text).toBe(
+		"edited words",
+	);
+	await Service.close(reopened);
+	let loaded = (await context.storage.collaboration.load(context.channel.id, context.now))!;
+	let sidecar = structuredClone(loaded.sidecar ?? loaded.snapshot!.sidecar) as Record<
+		string,
+		unknown
+	>;
+	return { sidecar, edited: edited.requestId };
+}
+
+/** Every key anywhere in `value`, nested ones included. */
+function keysOf(value: unknown, found = new Set<string>()): Set<string> {
+	if (Array.isArray(value)) { for (let item of value) keysOf(item, found); }
+	else if (value && typeof value === "object") {
+		for (let [key, item] of Object.entries(value)) {
+			found.add(key);
+			keysOf(item, found);
+		}
+	}
+	return found;
+}
+
+describe("a transcript with messages that waited in line, on the server it would be rolled back to", () => {
+	it(
+		"is opened by this checkout, an edited message's delivery record true to its words, as the control",
+		async () => {
+			let { sidecar, edited } = await writtenWithALine();
+			let file = join(scratch, "line-control.json");
+			await Bun.write(file, JSON.stringify(sidecar));
+			let result = await read(ROOT, file);
+			expect(result.ok, JSON.stringify(result)).toBe(true);
+			let entries = (result as Extract<Read, { ok: true }>).entries;
+			expect(entries.find(entry => entry.id === edited)?.text).toBe("edited words");
+		},
+		120_000,
+	);
+
+	it.skipIf(!available)(
+		`is opened by the real ${BASE} reader, which finds nothing private on any entry to send its clients`,
+		async () => {
+			let older = olderServer();
+			await Bun.write(join(older, READER), Bun.file(join(ROOT, READER)));
+			let { sidecar, edited } = await writtenWithALine();
+			let file = join(scratch, "line-written.json");
+			await Bun.write(file, JSON.stringify(sidecar));
+			let result = await read(older, file);
+			expect(result.ok, JSON.stringify(result)).toBe(true);
+			let entries = (result as Extract<Read, { ok: true }>).entries;
+			expect(entries.map(entry => entry.text)).toEqual([
+				"plan the rollout",
+				"first in line",
+				"edited words",
+				"still waiting",
+			]);
+			expect(entries.find(entry => entry.id === edited)?.text).toBe("edited words");
+			// What a waiting message's turn needs is kept apart: no sender id, session or repository.
+			let keys = keysOf(entries);
+			for (let key of ["waits", "userId", "sessionId", "repository"]) {
+				expect(keys.has(key), key).toBe(false);
+			}
+			let said = JSON.stringify(entries);
+			expect(said).not.toContain("U_bo");
+			expect(said).not.toContain("browser-session-bo");
+		},
+		240_000,
+	);
+});
+
 async function writtenWithPlannerImages(): Promise<
 	{ sidecar: Record<string, unknown>; id: string }
 > {

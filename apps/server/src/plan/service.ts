@@ -1632,6 +1632,10 @@ export async function open(
 	if (!loaded) throw new Error(`channel ${id} does not exist`);
 	let { document, needsInitialCheckpoint, sidecar, persistedSidecar, interruptedJobs } =
 		await restoreHosted(id, loaded);
+	// What Chat's waiting messages need is kept apart from their entries (`chat/message-queue.ts`).
+	let line = loaded.channel.parentChannelId
+		? []
+		: await backend.storage.chatQueue?.list(id) ?? [];
 
 	let plan: Plan = {
 		id,
@@ -1648,7 +1652,7 @@ export async function open(
 		questions: Questions.restore(sidecar.openQuestions),
 		comments: Comments.create(),
 		chat: {
-			...Chat.restore(sidecar.transcript, sidecar.initiativePaused),
+			...Chat.restore(sidecar.transcript, sidecar.initiativePaused, line),
 			...(sidecar.transcriptSeq !== undefined ? { lastSeq: sidecar.transcriptSeq } : {}),
 		},
 		conversationPlan: sidecar.conversationPlan ?? restoreConversationPlan(undefined),

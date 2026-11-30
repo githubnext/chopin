@@ -34,6 +34,7 @@ import type { AuthenticatedSession } from "../auth/session";
 import type { Placed } from "../chat/service";
 import type { GitHubUser, Repository as GitHubRepository } from "../github/client";
 import type { InvokePlannerError } from "../mcp";
+import type { LetGo } from "../chat/message-queue";
 import type {
 	AnswerDecisionOutcome,
 	AnswerDecisionRefusal,
@@ -765,11 +766,20 @@ async function instruct(
 			// Waited for together once every document has its instruction, so one slow turn holds none.
 			return {
 				outcome: within(next.started, INTERRUPT_MS, request.signal).then((began): Instructed => {
-					if (began) {
+					if (began === true) {
 						return { ...shown, started: true, ...(next.interrupted ? { interrupted: true } : {}) };
 					}
-					if (began === false) {
-						return { ...shown, started: false, reason: "planner-unavailable", message: LET_GO };
+					// Saved in line, it starts when the document's Chat opens again: nothing to send again.
+					if (began === "kept") {
+						return { ...shown, started: false, queued: true, message: LET_GO.kept };
+					}
+					if (began !== undefined) {
+						return {
+							...shown,
+							started: false,
+							reason: "planner-unavailable",
+							message: LET_GO[began],
+						};
 					}
 					return {
 						...shown,
@@ -799,8 +809,19 @@ async function instruct(
 
 const TOO_MUCH_WAITING = "Its Planner has too much waiting already to take another instruction "
 	+ "now.";
-const LET_GO = "Its document closed, or Chopin restarted, before the instruction started. It is "
-	+ "in that document's Chat, unread.";
+/** What an instruction that left the line before it started is told, by why it left. */
+const LET_GO: Record<LetGo, string> = {
+	archived: "Its document was archived before the instruction started; its Chat says it was not "
+		+ "read.",
+	deleted: "Its document was deleted before the instruction started.",
+	access: "Its person can no longer edit that document, so the instruction was not started; its "
+		+ "Chat says why.",
+	removed: "It was taken out of that document's line before it started.",
+	kept: "Its start could not be saved, so it stays in that document's line, and starts when its "
+		+ "Chat opens again.",
+	closed: "Its document closed before the instruction started. It is in that document's Chat, "
+		+ "unread.",
+};
 const STOPPED_TURN_ENDING = "Its Planner's turn was stopped for the instruction but has not "
 	+ "ended yet. The instruction is in that document's Chat and starts as soon as the stopped turn "
 	+ "finishes.";

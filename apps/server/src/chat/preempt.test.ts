@@ -6,7 +6,7 @@ import { expect, test } from "bun:test";
 
 import * as Chat from "./service";
 import { runJobTool } from "../agent/job-scope";
-import { harness, installJobCleanup, JOB, member, until } from "./job.test-fixtures";
+import { harness, installJobCleanup, JOB, member, savedLine, until } from "./job.test-fixtures";
 
 import type { Socket } from "../wire";
 
@@ -194,9 +194,7 @@ test("a person's message waiting behind a job's write is kept with the transcrip
 	expect(h.chat.entries.map(entry => entry.text)).not.toContain("during shutdown");
 	expect(h.chat.entries.some(entry => /did not read/.test(entry.text))).toBe(false);
 	// Its place is in the transcript the next process opens.
-	expect(Chat.restore(structuredClone(h.chat.entries)).queue.map(item => item.entry)).toEqual([
-		ask.requestId,
-	]);
+	expect(await savedLine(h)).toEqual(["next turn"]);
 });
 
 test("a job being handed the Chat when a person asks waits behind their turn, then runs", async () => {

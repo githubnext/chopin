@@ -42,6 +42,9 @@ export const ANSWER_WINDOW = { quietMs: 5_000, longestMs: 30_000 };
  * How long after a Save its turn may still act for the person who saved. Answers wait for the
  * Planner turn running as they are saved, often a long one, so this is longer than the window,
  * as a re-confirmed action stays allowed for a while; their access is checked again as tools run.
+ * A message typed to the Planner that waits in line is different: it is an explicit request, kept
+ * as mail in an outbox is, so it never expires; its sender's access is checked again as its turn
+ * starts, and one that waited more than a day says when it was sent (`chat/message-queue.ts`).
  */
 export const SAVER_TTL_MS = 60 * 60 * 1_000;
 

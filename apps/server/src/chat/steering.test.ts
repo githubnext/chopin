@@ -7,7 +7,15 @@ import { expect, test } from "bun:test";
 import { ulid } from "@chopin/dialect";
 
 import * as Chat from "./service";
-import { harness, installJobCleanup, JOB, member, socket, until } from "./job.test-fixtures";
+import {
+	harness,
+	installJobCleanup,
+	JOB,
+	member,
+	reopened,
+	socket,
+	until,
+} from "./job.test-fixtures";
 
 import type { Chat as Wire } from "@chopin/protocol";
 import type { Socket } from "../wire";
@@ -377,10 +385,7 @@ test("messages waiting in line when the process stops are kept with the transcri
 	expect(h.chat.entries.some(entry => /did not read/.test(entry.text))).toBe(false);
 
 	// The next process opens the transcript as it was saved, line and all, and starts it.
-	let saved = structuredClone(h.chat.entries);
-	let next = harness();
-	let restored = Chat.restore(saved);
-	Object.assign(next.chat, { entries: restored.entries, queue: restored.queue });
+	let next = await reopened(h);
 	expect(next.chat.queue.map(item => [item.handle, item.entry])).toEqual([
 		["bo", first.requestId],
 		["cy", second.requestId],

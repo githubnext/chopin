@@ -18,6 +18,7 @@ import type {
 	Lease,
 } from "../storage/model";
 import type { ChatThreadStore } from "../storage/port";
+import type { ChatQueueRow } from "../storage/model";
 import type { Socket, SocketData } from "../wire";
 import type { TellChat } from "./thread-notes";
 
@@ -108,8 +109,12 @@ function nowSeconds(): number {
 	return Math.floor(Date.now() / 1000);
 }
 
-function buildManagedThread(topChat: Chat.Chat, record: ChatThreadRecord): ManagedThread {
-	let threadChat = Chat.restore(record.entries);
+function buildManagedThread(
+	topChat: Chat.Chat,
+	record: ChatThreadRecord,
+	rows: readonly ChatQueueRow[] = [],
+): ManagedThread {
+	let threadChat = Chat.restore(record.entries, false, rows, record.rootId);
 	if (record.lastSeq !== undefined) {
 		threadChat.lastSeq = record.lastSeq;
 		// Chat holds copies of the thread's entries, stamped past both transcripts' last sequence.
@@ -167,9 +172,11 @@ async function ensureLoaded(
 		return state;
 	}
 	state.loading ??= (async () => {
-		let [sessionState, storedThreads] = await Promise.all([
+		let [sessionState, storedThreads, rows] = await Promise.all([
 			persistence.store.getSessionState(context.room),
 			persistence.store.listThreads(context.room),
+			// What each thread's waiting messages need, kept apart from their entries.
+			context.auth?.storage?.chatQueue?.list(context.room) ?? Promise.resolve([]),
 		]);
 		if (sessionState) {
 			state.entryForks = structuredClone(sessionState.entryForks);
@@ -191,7 +198,7 @@ async function ensureLoaded(
 		let opened: ManagedThread[] = [];
 		for (let record of storedThreads) {
 			if (!state.threads.has(record.rootId)) {
-				let managed = buildManagedThread(context.chat, record);
+				let managed = buildManagedThread(context.chat, record, rows);
 				state.threads.set(record.rootId, managed);
 				opened.push(managed);
 			}
@@ -660,6 +667,8 @@ function buildThreadRoom(
 		// A reply in a thread is the document's conversation too: alone, it goes to the Planner.
 		people: topContext.people,
 		steers: topContext.steers,
+		// A thread's waiting message is its sender's request as much as one in Chat is.
+		writes: topContext.writes,
 		activeOwner: topContext.activeOwner,
 		openPlannerSession: topContext.openPlannerSession,
 		modelChoice: topContext.modelChoice,
@@ -931,6 +940,17 @@ export async function retryMessage(
 	if (answering && !managed.chat.busy && managed.answering === msg.message) {
 		managed.answering = undefined;
 	}
+}
+
+/**
+ * Loads the document's threads, which starts the messages any of them kept waiting in line, as a
+ * starting process does for every document with one.
+ */
+export async function loadLines(
+	topContext: Chat.Room,
+	override?: ThreadPersistence,
+): Promise<void> {
+	await ensureLoaded(bindTopLevel(topContext, override), override);
 }
 
 /**
