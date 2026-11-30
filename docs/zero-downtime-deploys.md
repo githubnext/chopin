@@ -17,7 +17,7 @@ When you start the new container with `HANDOVER=wait` while the old container st
 Once the new container is warm, your deploy script sends `SIGTERM` to the **old** container. The old process then drains in four phases:
 
 1. **Stop taking new work:** Stays ready and serves active users, sends `Connection: close` on every HTTP response so the proxy closes idle keep-alive sockets, stops refreshing GitHub tokens, and stops starting new Planner turns (browser requests wait to be resent to the new server; `invoke_planner` calls return `planner-unavailable` so callers can retry).
-2. **Wait for active Planner turns:** Lets running turns finish for up to `HANDOVER_TURN_WAIT_MS` without dropping WebSockets. Any turn still running at the deadline is stopped with a Chat notice and is never re-run.
+2. **Wait for active Planner turns:** Lets running turns, in Chat and in its threads, finish for up to `HANDOVER_TURN_WAIT_MS` without dropping WebSockets. Any turn still running at the deadline, whether in Chopin or on a person's machine, is stopped with a notice where it was replying and is never re-run.
 3. **Checkpoint documents:** Saves and checkpoints all open documents while still serving.
 4. **The cut (in strict order):**
    1. `GET /api/health/ready` switches to `503 draining` for the entire `HANDOVER_UNREADY_MS` window while the server still finishes incoming requests. It logs how many readiness checks arrived (zero means the proxy is not checking readiness actively).

@@ -2534,7 +2534,7 @@ function agentLinkOf(ws: ServerWebSocket<unknown>) {
 
 /** The chats with a turn running now. */
 function busyChats(): Chat.Chat[] {
-	return Rooms.all().flatMap(room => room.plan?.chat?.busy ? [room.plan.chat] : []);
+	return Rooms.all().flatMap(room => room.plan ? Chat.busyChats(room.plan.chat) : []);
 }
 
 function drain(graceful: boolean): Promise<void> {
