@@ -22,6 +22,7 @@ import type { Record } from "./records";
 import { appendProseEffect, settleIntent } from "../conversation-plan/prose-job";
 import { appendFollowupEffect } from "./decision-followup";
 import { plannerToActOn } from "./answer-turns";
+import type { Saver } from "./answer-turns";
 import { decisionGeneration } from "./card-actions";
 import {
 	isCardDraftUntouched,
@@ -407,7 +408,8 @@ function publishDecisionNotifications(
 /**
  * Answer an open or reopened decision explicitly (by card ID or any question ID) using the exact
  * same atomic staging, projection, persistence, broadcast, and Planner handoff core as browser
- * WebSocket submission.
+ * WebSocket submission. It is how agents answer (`/mcp` `answer_decision`, `orchestrate answer`),
+ * so `onPlannerAnswer` names no saver: the turn it starts acts for no one.
  */
 export async function answerDecision(
 	plan: Plan,
@@ -507,8 +509,11 @@ export async function submit(
 	ws: Socket,
 	msg: Request<Wire.Submit.Ask>,
 	onCommitted?: (intent: NonNullable<ReturnType<typeof settleIntent>>) => void,
-	/** A saved answer the Planner asked for without waiting, which it should now act on. */
-	onPlannerAnswer?: (id: string, generation: number) => void,
+	/**
+	 * A saved answer the Planner asked for without waiting, which it should now act on, with the
+	 * person whose browser saved it. `answerDecision`, an agent's way to answer, names no one.
+	 */
+	onPlannerAnswer?: (id: string, generation: number, saver: Saver) => void,
 ): Promise<void> {
 	if (Service.implementationActive(plan)) return fail(ws, msg.rid, "implementation is active");
 	if (isRecordPaused(plan, msg.id)) {
@@ -573,7 +578,13 @@ export async function submit(
 		claimed.answers,
 		settled.optionIds,
 		claimed.claim.entry,
-		onPlannerAnswer,
+		onPlannerAnswer
+			&& ((id, generation) =>
+				onPlannerAnswer(id, generation, {
+					userId: ws.data.principalId,
+					handle: ws.data.handle,
+					claimantSessionId: ws.data.sessionId,
+				})),
 		() =>
 			reply(ws, msg.rid, {
 				kind: "question:submit",

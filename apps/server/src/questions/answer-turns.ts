@@ -13,9 +13,11 @@
  * Planner turn runs or waits there, so answers saved meanwhile join the next one. Each answer
  * waits in storage until a Planner takes it, so a restart delivers it later instead of dropping it.
  *
- * A turn that carries a person's Save is that person's request, as a turn their Chat message starts
- * is (see `answerInstruction`). Who saved an answer is kept in memory only, never stored: an answer
- * handed over after a restart is no one's request.
+ * A turn that carries only Saves people made in a browser is a person's request, as a turn their
+ * Chat message starts is (see `answerInstruction`). Who saved an answer is kept in memory only,
+ * never stored, and only until a turn takes it, its delivery is let go because no Planner could
+ * take it, or `SAVER_TTL_MS` after the Save: an answer handed over after a restart, or later than
+ * that, is no one's request.
  */
 
 import { ulid } from "@chopin/dialect";
@@ -36,6 +38,12 @@ const MAX_ANSWER = 4_000;
 const MAX_PER_TURN = 20;
 /** A turn starts once nobody saved another answer for `quietMs`, or `longestMs` after the first. */
 export const ANSWER_WINDOW = { quietMs: 5_000, longestMs: 30_000 };
+/**
+ * How long after a Save its turn may still act for the person who saved. Answers wait for the
+ * Planner turn running as they are saved, often a long one, so this is longer than the window,
+ * as a re-confirmed action stays allowed for a while; their access is checked again as tools run.
+ */
+export const SAVER_TTL_MS = 60 * 60 * 1_000;
 
 /** The person who saved an answer in a browser, as the process that took the Save heard it. */
 export type Saver = Omit<Requester, "stands">;
@@ -76,10 +84,12 @@ function people(handles: string[]): string {
  * is its stable id, which its Chat notice takes, so a turn already announced never starts twice.
  *
  * `answers` come in the order they were saved, each with the person who saved it when this process
- * knows one. The turn is the request of one person only, never several: whoever saved the earliest
- * of its current answers that a person saved, as a turn is the request of the person whose message
- * started it and not of those whose messages reach it as it runs. It stays theirs while that answer
- * stands. With no such answer (agents' answers, or ones a restart handed over) it is no one's.
+ * knows one. A turn whose current answers were all saved by people in a browser is the request of
+ * one of them only, never several: whoever saved the earliest, as a turn is the request of the
+ * person whose message started it and not of those whose messages reach it as it runs. It stays
+ * theirs while that answer stands. A turn carrying any answer no person saved in a browser here (an
+ * agent's, through `/mcp` or `orchestrate`, or one whose saver is no longer known) is no one's, so
+ * an agent's answer never acts with a person's rights; that person can still ask in Chat.
  */
 export function answerInstruction(
 	plan: Plan,
@@ -138,7 +148,7 @@ export function answerInstruction(
 	// A host dialog's question runs a title and its message together on separate lines.
 	let question = plan.records.get(live[0]!.id)!.definition.questions[0]?.question.split("\n")[0]
 		|| "a decision";
-	let asked = live.find(answer => answer.saver);
+	let asked = live.every(answer => answer.saver) ? live[0] : undefined;
 	return {
 		handle: "chopin",
 		text: lines.join("\n"),
@@ -193,14 +203,24 @@ export function answerTurns(deps: {
 	let delivering = new Map<string, Promise<void>>();
 	/**
 	 * Who saved each waiting answer in a browser, by document and decision, with the generation they
-	 * saved. Only in memory: an answer a restart hands over has no saver, nor has an agent's.
+	 * saved and when. Only in memory, and only until a turn takes the answer, its delivery is let go,
+	 * or `SAVER_TTL_MS` has passed since the Save: an answer a restart hands over has no saver, nor
+	 * has an agent's, and a Save whose delivery found no Planner never acts for its saver later.
 	 */
-	let savers = new Map<string, { generation: number; saver?: Saver }>();
+	let savers = new Map<string, { generation: number; at: number; saver?: Saver }>();
 	let closed = false;
 
 	function saverOf(channelId: string, answer: DecisionAnswer): Saver | undefined {
 		let known = savers.get(saverKey(channelId, answer.decisionId));
-		return known?.generation === answer.generation ? known.saver : undefined;
+		if (known?.generation !== answer.generation) return undefined;
+		return now().getTime() - known.at <= SAVER_TTL_MS ? known.saver : undefined;
+	}
+
+	function forget(channelId: string, answers: DecisionAnswer[]): void {
+		for (let answer of answers) {
+			let key = saverKey(channelId, answer.decisionId);
+			if (savers.get(key)?.generation === answer.generation) savers.delete(key);
+		}
 	}
 
 	function schedule(channelId: string): void {
@@ -241,12 +261,10 @@ export function answerTurns(deps: {
 			report(err);
 		}
 		// Accepted, never runnable here, or reopened or saved again since: none of them waits now.
+		// Whether taken or let go, no later turn acts for whoever saved these.
+		forget(channelId, answers);
 		if (accepted !== false || composed === false) {
 			await deps.store.delivered(channelId, turn, now());
-			for (let answer of answers) {
-				let key = saverKey(channelId, answer.decisionId);
-				if (savers.get(key)?.generation === answer.generation) savers.delete(key);
-			}
 		} else if (claimedNow) {
 			// It never started, so its answers wait for the next turn, perhaps with others.
 			await deps.store.release(channelId, turn);
@@ -300,7 +318,9 @@ export function answerTurns(deps: {
 		): Promise<void> {
 			// Known before the answer is stored, so a turn that takes it at once is still theirs.
 			let key = saverKey(channelId, id);
-			if ((savers.get(key)?.generation ?? 0) <= generation) savers.set(key, { generation, saver });
+			if ((savers.get(key)?.generation ?? 0) <= generation) {
+				savers.set(key, { generation, at: now().getTime(), saver });
+			}
 			await deps.store.save({ channelId, decisionId: id, generation, savedAt: now() });
 			schedule(channelId);
 		},

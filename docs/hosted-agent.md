@@ -1938,17 +1938,20 @@ holds its rules:
   their Chat message, thread reply or `invoke_planner` message drives, or one
   that hands their saved Decision answer to the Planner
   ([Decisions](decisions.md#what-happens-when-you-save-a-decision)). That person
-  is the creator. A turn carrying several people's answers is the request of
-  whoever saved the earliest of them in a browser, never of several, and only
-  while that answer is still the decision's (not reopened or saved again). The
-  creator's own live browser login is asked again for push or administration
-  access to the repository when the tool runs, as `chat:send` is; the Planner
-  owner's credential never authorizes a new document. A person with no live
-  login is refused. So are a turn nobody typed, a comment turn, a background
-  job, a stopped or replaced turn, and a turn handing over only answers no
-  person saved in a browser: ones an agent gave through `/mcp` `answer_decision`
-  or another document's `orchestrate`, or ones a restart handed over, since who
-  saved an answer is kept in memory only.
+  is the creator. A turn carrying several people's Saves is the request of
+  whoever saved the earliest of them, never of several, and only while that
+  answer is still the decision's (not reopened or saved again). The creator's
+  own live browser login is asked again for push or administration access to
+  the repository when the tool runs, as `chat:send` is; the Planner owner's
+  credential never authorizes a new document. A person with no live login is
+  refused. So are a turn nobody typed, a comment turn, a background job, a
+  stopped or replaced turn, and a turn carrying any answer no person saved in a
+  browser: one an agent gave through `/mcp` `answer_decision` or another
+  document's `orchestrate`, even beside people's Saves, so an agent's answer
+  never acts with a person's rights. Who saved an answer is kept in memory only,
+  and only until a turn takes it, its delivery finds no Planner, or an hour
+  after the Save (`SAVER_TTL_MS`), so an answer a restart hands over, or one
+  delivered later, acts for no one either. The person can still ask in Chat.
 - **What it makes.** A top-level document in the creating document's repository,
   with its own Chat, Decisions and Planner session, sharing no transcript with the
   creating one. Its recorded base is the creating document's own (from its MCP
