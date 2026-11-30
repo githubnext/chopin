@@ -1,3 +1,4 @@
+import type { ResourceLimits, ResourcesReport } from "@chopin/protocol/connector";
 import { conflict, missing } from "../errors";
 
 import type {
@@ -105,6 +106,19 @@ export class MemoryMachineStore implements MachineStore {
 		if (!found || found.revokedAt) return;
 		if (problem) found.vmProblem = { ...problem };
 		else delete found.vmProblem;
+	}
+	async limitResources(id: string, userId: string, limits: ResourceLimits) {
+		let found = this.#machines.get(id);
+		if (!found || found.userId !== userId || found.revokedAt) return false;
+		if (limits.cpus === undefined && limits.memoryMib === undefined) delete found.resourceLimits;
+		else found.resourceLimits = structuredClone(limits);
+		return true;
+	}
+	async reportResources(id: string, report?: ResourcesReport) {
+		let found = this.#machines.get(id);
+		if (!found || found.revokedAt) return;
+		if (report) found.resourceReport = structuredClone(report);
+		else delete found.resourceReport;
 	}
 	async share(id: string, userId: string, shared: boolean) {
 		let found = this.#machines.get(id);

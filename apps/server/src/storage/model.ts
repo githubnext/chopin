@@ -1,3 +1,4 @@
+import type { ResourceLimits, ResourcesReport } from "@chopin/protocol/connector";
 import { StorageError } from "./errors";
 
 /** Values storage adapters may persist without knowing their domain schema. */
@@ -224,8 +225,21 @@ export type StoredMachine = {
 	 * connection that runs them clears it.
 	 */
 	vmProblem?: MachineVmProblem;
+	/**
+	 * The CPU and memory limits its owner saved for its agents; one not saved is its default, worked
+	 * out from the host its connector last reported.
+	 */
+	resourceLimits?: ResourceLimits;
+	/**
+	 * What its connector last reported of its host's size and the limits it applies; none from a
+	 * connector from before machine resources.
+	 */
+	resourceReport?: ResourcesReport;
 };
-export type CreateMachine = Omit<StoredMachine, "reauthorizeAt" | "revokedAt" | "vmProblem">;
+export type CreateMachine = Omit<
+	StoredMachine,
+	"reauthorizeAt" | "revokedAt" | "vmProblem" | "resourceLimits" | "resourceReport"
+>;
 /** What a connector said a machine lacks to run agents in microVMs, in its own words. */
 export type MachineVmProblem = { reason: string; fix?: string };
 

@@ -112,6 +112,7 @@ import type {
 	UserRecord,
 } from "./model";
 import type { ExperimentStore } from "./experiments";
+import type { ResourceLimits, ResourcesReport } from "@chopin/protocol/connector";
 
 export interface UserStore {
 	put(user: PutUser): Promise<UserRecord>;
@@ -168,6 +169,17 @@ export interface MachineStore {
 	 * machine keeps what it had.
 	 */
 	vmProblem(id: string, problem?: MachineVmProblem): Promise<void>;
+	/**
+	 * The owner saves CPU and memory limits for their live machine's agents, replacing what was
+	 * saved; with none saved (`{}`) both go back to their defaults. False for anyone else's machine
+	 * or a revoked one.
+	 */
+	limitResources(id: string, userId: string, limits: ResourceLimits): Promise<boolean>;
+	/**
+	 * Record what a live machine's connector reports of its host and the limits it applies, or with
+	 * none forget it. A revoked machine keeps what it had.
+	 */
+	reportResources(id: string, report?: ResourcesReport): Promise<void>;
 	/** Add a repository the machine connected a checkout of, unless it already serves it. */
 	serve(id: string, repository: MachineRepository): Promise<void>;
 	/** The owner shares one of their machines with teammates, or stops; false when it isn't theirs. */
