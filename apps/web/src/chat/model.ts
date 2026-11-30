@@ -24,6 +24,10 @@ export type Message = {
 	reactions?: Chat.Reaction[];
 	/** Set only when the sender addressed the Planner. */
 	to?: Chat.Destination;
+	/** Where it stands in the line of messages waiting for the Planner (`Chat.Entry.queued`). */
+	queued?: Chat.Queued;
+	/** Given to the turn running, whose machine did not confirm taking it (`Chat.Entry.unconfirmed`). */
+	unconfirmed?: true;
 	/** Only this browser has it so far (`delivery.ts`), and why the server refused it. */
 	echo?: true;
 	failure?: string;

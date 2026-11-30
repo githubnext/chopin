@@ -70,6 +70,7 @@ export function sendFailureView(
 		retry: code !== "planner-not-attached"
 			&& code !== "planner-busy"
 			&& code !== "planner-starting"
+			&& code !== "queue-full"
 			&& code !== "no-ai-account",
 		...(code === "planner-not-attached"
 			? { link: { label: "Open machines", href: "/machines" } }

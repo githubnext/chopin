@@ -231,6 +231,7 @@ export type InvokePlannerError =
 	| "checkout-unverified"
 	| "planner-unavailable"
 	| "planner-busy"
+	| "queue-full"
 	| "system-turn-forbidden"
 	| "system-turn-limited"
 	| "idempotency-conflict";

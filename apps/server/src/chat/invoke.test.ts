@@ -531,21 +531,25 @@ test("an invoked instruction with focus names the child in its turn", async () =
 	expect(seen[0]!.prompt).toContain(`child id ${focus.channelId}`);
 });
 
-test("failed persistence, an unavailable Planner and a busy one that takes no message mid-run start no invoked turn", async () => {
+test("failed persistence and an unavailable Planner start no invoked turn, and a busy one that takes no message mid-run keeps it in line", async () => {
 	let { context, events, user } = await setup();
 	context.config.agent = false;
 	expect(await Chat.invoke(context, user, "Review")).toBe("planner-unavailable");
 	context.config.agent = true;
-	context.chat.busy = true;
-	expect(await Chat.invoke(context, user, "Review")).toBe("planner-busy");
-	expect(context.chat.waiting).toEqual([]);
-	context.chat.busy = false;
+	let persist = context.persist;
 	context.persist = async () => {
 		throw new Error("storage failed");
 	};
 	await expect(Chat.invoke(context, user, "Review")).rejects.toThrow("storage failed");
 	expect(context.chat.entries).toEqual([]);
 	expect(events).toEqual([]);
+	expect(context.chat.running).toBeUndefined();
+	context.persist = persist;
+	context.chat.busy = true;
+	expect(await Chat.invoke(context, user, "Review")).toBeUndefined();
+	expect(context.chat.waiting).toEqual([]);
+	expect(context.chat.queue.map(item => [item.handle, item.text])).toEqual([["ana", "Review"]]);
+	expect(context.chat.entries[0]!.queued).toEqual({ rev: 1, position: 1 });
 	expect(context.chat.running).toBeUndefined();
 });
 

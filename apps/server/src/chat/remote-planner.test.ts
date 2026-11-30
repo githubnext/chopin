@@ -2019,24 +2019,27 @@ test("a message sent while the attached Planner's turn waits on its open decisio
 	expect(room.failures()).toEqual([]);
 });
 
-test("a client that takes no message mid-turn refuses one sent while its turn waits on an open decision, saving nothing, and once the decision is answered the next message starts a turn", async () => {
+test("a client that takes no message mid-turn keeps one sent while its turn waits on an open decision in line, and once the decision is answered and the turn ends, it starts a turn of its own", async () => {
 	let room = await decidingPlanner({ steers: false });
 	let { context } = room;
 	await room.send("@chopin which store?");
 	let id = await room.decision();
 
-	expect(await room.send("@chopin also cover the rollback")).toMatchObject({
-		kind: "session:error",
-		code: "planner-busy",
-		message: "chopin can't take messages while it works on this machine. Stop it to ask now.",
-	});
-	expect(room.said()).toEqual(["which store?"]);
+	expect(await room.send("@chopin also cover the rollback")).toMatchObject({ kind: "chat:send" });
+	expect(room.said()).toEqual(["which store?", "also cover the rollback"]);
+	expect(context.chat.queue.map(item => item.text)).toEqual(["also cover the rollback"]);
+	expect(context.chat.entries[1]!.queued).toEqual({ rev: 1, position: 1 });
 
 	await answerChoice(context, id, 0);
-	await until(() => !context.chat.busy);
-	expect(room.said()).toEqual(["which store?", "Going with Postgres."]);
-	expect(await room.send("@chopin also cover the rollback")).toMatchObject({ kind: "chat:send" });
 	await until(() => !context.chat.busy && room.said().at(-1) === "Done.");
+	expect(room.said()).toEqual([
+		"which store?",
+		"also cover the rollback",
+		"Going with Postgres.",
+		"Done.",
+	]);
+	expect(context.chat.entries[1]!.queued).toMatchObject({ started: expect.any(Number) });
+	expect(room.said().some(text => /did not read/.test(text))).toBe(false);
 	expect(room.failures()).toEqual([]);
 });
 
@@ -2172,38 +2175,46 @@ async function waitingPlanner(steers: boolean) {
 
 for (let steers of [true, false]) {
 	let client = steers ? "a client that takes messages mid-turn" : "a client that takes none";
-	test(`while ${client} waits on its open decision, a message ends in a stated state, the answer reaches the turn, and the next message is not held`, async () => {
-		let room = await waitingPlanner(steers);
-		let { context } = room;
-		expect(await room.send("@chopin which store?")).toMatchObject({ kind: "chat:send" });
-		let id = await room.decision();
+	test(
+		`while ${client} waits on its open decision, a message is kept at once, the answer reaches the turn, and the message is read ${
+			steers ? "by that turn" : "by a turn of its own after it"
+		}`,
+		async () => {
+			let room = await waitingPlanner(steers);
+			let { context } = room;
+			expect(await room.send("@chopin which store?")).toMatchObject({ kind: "chat:send" });
+			let id = await room.decision();
 
-		let first = await room.send("@chopin also cover the rollback");
-		if (steers) {
-			expect(first).toMatchObject({ kind: "chat:send" });
-			await until(() => room.steered.length === 1);
-			expect(room.steered[0]).toContain("also cover the rollback");
-		} else {
-			expect(first).toMatchObject({ kind: "session:error", code: "planner-busy" });
-			expect(room.said()).not.toContain("also cover the rollback");
-		}
+			expect(await room.send("@chopin also cover the rollback")).toMatchObject({
+				kind: "chat:send",
+			});
+			expect(room.said()).toContain("also cover the rollback");
+			if (steers) {
+				await until(() => room.steered.length === 1);
+				expect(room.steered[0]).toContain("also cover the rollback");
+			} else {
+				expect(context.chat.queue.map(item => item.text)).toEqual(["also cover the rollback"]);
+			}
 
-		await answerChoice(context, id, 0);
-		await until(() => room.answers.length === 1);
-		expect(room.answers[0]).toMatchObject({ status: "answered", value: true });
-		await until(() => !context.chat.busy);
+			await answerChoice(context, id, 0);
+			await until(() => room.answers.length === 1);
+			expect(room.answers[0]).toMatchObject({ status: "answered", value: true });
+			await until(() => !context.chat.busy);
+			let read = steers ? 1 : 2;
+			if (!steers) expect(room.script.turns[1]!.prompt).toContain("also cover the rollback");
 
-		expect(await room.send("@chopin and then?")).toMatchObject({ kind: "chat:send" });
-		await until(() => room.script.turns.length === 2);
-		expect(room.script.turns[1]!.prompt).toContain("and then?");
-		await until(() => !context.chat.busy);
-		expect(context.chat.entries.filter(entry => entry.turnFailure)).toEqual([]);
-	});
+			expect(await room.send("@chopin and then?")).toMatchObject({ kind: "chat:send" });
+			await until(() => room.script.turns.length === read + 1);
+			expect(room.script.turns[read]!.prompt).toContain("and then?");
+			await until(() => !context.chat.busy);
+			expect(context.chat.entries.filter(entry => entry.turnFailure)).toEqual([]);
+		},
+	);
 
 	test(
-		`while ${client} has not ended a stopped turn, a message is kept and starts the next turn, and the one after it is ${
-			steers ? "given to that turn" : "refused for good"
-		}, never held`,
+		`while ${client} has not ended a stopped turn, a message waits in line and starts the next turn, and one sent while that turn runs is ${
+			steers ? "given to it" : "kept in line and starts the turn after it"
+		}, never refused`,
 		async () => {
 			let room = await waitingPlanner(steers);
 			let { context } = room;
@@ -2213,18 +2224,18 @@ for (let steers of [true, false]) {
 			expect(context.chat.busy).toBe(true);
 
 			expect(await room.send("@chopin keep it short")).toMatchObject({ kind: "chat:send" });
-			let second = await room.send("@chopin and name an owner");
-			if (steers) expect(second).toMatchObject({ kind: "chat:send" });
-			else expect(second).toMatchObject({ kind: "session:error", code: "planner-starting" });
 			expect(room.script.turns).toHaveLength(1);
 
 			await until(() => room.script.turns.length === 2);
 			expect(room.script.turns[1]!.prompt).toContain("keep it short");
+			if (steers) await until(() => context.chat.steering !== undefined);
+			expect(await room.send("@chopin and name an owner")).toMatchObject({ kind: "chat:send" });
 			if (steers) {
 				await until(() => room.steered.length === 1);
 				expect(room.steered[0]).toContain("and name an owner");
 			} else {
-				expect(room.said()).not.toContain("and name an owner");
+				await until(() => room.script.turns.length === 3);
+				expect(room.script.turns[2]!.prompt).toContain("and name an owner");
 			}
 			await until(() => !context.chat.busy);
 			expect(room.said().some(text => /did not read/.test(text))).toBe(false);

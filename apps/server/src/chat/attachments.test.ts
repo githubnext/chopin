@@ -188,7 +188,7 @@ test("a steered message shows its files in Chat and gives text files to the runn
 	}
 });
 
-test("a message with files refused while Chopin works leaves its files free to send once the turn ends", async () => {
+test("a message with files sent while Chopin works on a harness that takes none waits in line with its files, and its own turn reads them", async () => {
 	let { h, upload, send, turns, storage } = await setup();
 	let opened = Promise.withResolvers<void>();
 	let finish = Promise.withResolvers<void>();
@@ -213,15 +213,16 @@ test("a message with files refused while Chopin works leaves its files free to s
 		expect((await send({ to: "planner", text: "First turn" })).reply?.kind).toBe("chat:send");
 		await opened.promise;
 		let notes = await upload("U_ana", "notes.md", "kept notes");
-		let refused = await send({ to: "planner", text: "Then this", attachments: [notes] });
-		expect(refused.reply).toMatchObject({ kind: "session:error", code: "planner-busy" });
-		expect((await storage.chatAttachments.get("room", notes))?.entryId).toBeUndefined();
+		let waiting = await send({ to: "planner", text: "Then this", attachments: [notes] });
+		expect(waiting.reply?.kind).toBe("chat:send");
+		expect((await storage.chatAttachments.get("room", notes))?.entryId).toBe(
+			waiting.request.requestId,
+		);
+		expect(h.chat.queue.map(item => item.entry)).toEqual([waiting.request.requestId]);
 
 		finish.resolve();
-		await until(() => !h.chat.busy);
-		let resent = await send({ to: "planner", text: "Then this", attachments: [notes] });
-		expect(resent.reply?.kind).toBe("chat:send");
 		await until(() => turns.length === 2);
+		expect(turns[1]!.prompt).toContain("Then this");
 		expect(turns[1]!.files?.attachments.map(value => value.name)).toEqual(["notes.md"]);
 	} finally {
 		finish.resolve();
@@ -318,7 +319,7 @@ test("messages steered into a running turn reach it in the order they were sent,
 	}
 });
 
-test("messages kept for a turn that has not opened reach it, once it opens, in the order they were sent, though the first one's files are slow to read", async () => {
+test("messages sent while a stopped turn winds down each start a turn of their own in the order sent, though the first one's files are slow to read", async () => {
 	let { h, upload, send, storage, context, ana } = await setup();
 	let turns = steeringTurns(context);
 	let reads = slowFileReads(storage);
@@ -333,18 +334,21 @@ test("messages kept for a turn that has not opened reach it, once it opens, in t
 		expect((await send({ to: "planner", text: "Read this", attachments: [notes] })).reply?.kind)
 			.toBe("chat:send");
 		await send({ to: "planner", text: "And keep it short" }, bo());
-		expect(h.chat.following?.map(given => given.handle)).toEqual(["ana", "bo"]);
+		expect(h.chat.queue.map(item => item.handle)).toEqual(["bo", "ana", "bo"]);
 
 		turns.closeHeld().resolve();
 		await until(() => turns.prompts.length === 2);
 		expect(turns.prompts[1]).toContain("@bo: Start over");
+		turns.finish();
 		await Bun.sleep(20);
-		expect(turns.steered).toEqual([]);
+		// The next is ana's, whose files are still being read: nothing goes ahead of it.
+		expect(turns.prompts).toHaveLength(2);
 
 		reads.release();
-		await until(() => turns.steered.length === 2);
-		expect(turns.steered[0]).toStartWith("@ana: Read this");
-		expect(turns.steered[1]).toBe("@bo: And keep it short");
+		await until(() => turns.prompts.length === 4);
+		expect(turns.prompts[2]).toContain("@ana: Read this");
+		expect(turns.prompts[3]).toContain("@bo: And keep it short");
+		expect(turns.steered).toEqual([]);
 	} finally {
 		reads.release();
 		turns.closeHeld().resolve();

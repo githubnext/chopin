@@ -14,6 +14,7 @@ import {
 	CloseIcon,
 	EllipsisVerticalIcon,
 	MessageIcon,
+	PencilIcon,
 	ReactionAddIcon,
 	RestartIcon,
 } from "@chopin/icons";
@@ -56,6 +57,10 @@ export type ToolbarActions = {
 	delete: () => void;
 	retry: () => void;
 	thread: () => void;
+	/** Opens one's own message waiting in line for its words to be changed. */
+	edit: () => void;
+	/** Takes one's own message out of the line. */
+	cancel: () => void;
 };
 
 export type MessageToolbarProps = {
@@ -65,6 +70,9 @@ export type MessageToolbarProps = {
 	reactable: boolean;
 	canDelete: boolean;
 	canRetry: boolean;
+	/** One's own message waiting in line: Edit and Remove from queue. */
+	canEdit?: boolean;
+	canCancel?: boolean;
 	actions: RefObject<ToolbarActions>;
 	/** Set to what opens this message's emoji picker, for the add-reaction pill under it. */
 	openPicker: RefObject<(() => void) | undefined>;
@@ -76,6 +84,7 @@ function sameToolbar(before: MessageToolbarProps, after: MessageToolbarProps): b
 	return before.host === after.host && before.markdown === after.markdown
 		&& before.reactable === after.reactable
 		&& before.canDelete === after.canDelete && before.canRetry === after.canRetry
+		&& before.canEdit === after.canEdit && before.canCancel === after.canCancel
 		&& before.openPicker === after.openPicker && before.thread === after.thread
 		&& before.actions === after.actions && before.reacted.size === after.reacted.size
 		&& [...before.reacted].every(emoji => after.reacted.has(emoji));
@@ -237,7 +246,9 @@ function CopyMenuIcon({ copied }: { copied: boolean }) {
 export let MessageToolbar = memo(function MessageToolbar(
 	{
 		actions,
+		canCancel = false,
 		canDelete,
+		canEdit = false,
 		canRetry,
 		host,
 		markdown,
@@ -526,6 +537,30 @@ export let MessageToolbar = memo(function MessageToolbar(
 							>
 								<RestartIcon aria-hidden="true" />
 								Try again
+							</DropdownMenuItem>
+						)}
+						{canEdit && (
+							<DropdownMenuItem
+								onClick={() => {
+									setPinned(false);
+									actions.current.edit();
+								}}
+							>
+								<PencilIcon aria-hidden="true" />
+								Edit
+							</DropdownMenuItem>
+						)}
+						{canCancel && <DropdownMenuSeparator />}
+						{canCancel && (
+							<DropdownMenuItem
+								onClick={() => {
+									setPinned(false);
+									actions.current.cancel();
+								}}
+								variant="destructive"
+							>
+								<CloseIcon aria-hidden="true" />
+								Remove from queue
 							</DropdownMenuItem>
 						)}
 						{canDelete && <DropdownMenuSeparator />}

@@ -207,7 +207,7 @@ function longer<T>(shown: T[] | undefined, copy: T[] | undefined): T[] | undefin
  * One entry from what is shown and another copy of it, whichever arrived first. The server only
  * adds to an entry: to its text while it streams, then never again; tool calls that only go from
  * running to finished; images. Its reactions are the list of the larger `reactionsSeq`, and its
- * time and sequence only grow.
+ * time and sequence only grow. A message waiting in line is the copy of the larger `queued.rev`.
  */
 function merged(shown: Chat.Entry, copy: Chat.Entry): Chat.Entry {
 	let finished = !shown.streaming || !copy.streaming;
@@ -234,6 +234,15 @@ function merged(shown: Chat.Entry, copy: Chat.Entry): Chat.Entry {
 	if (images) next.images = images;
 	let refused = longer(shown.refusedImages, copy.refusedImages);
 	if (refused) next.refusedImages = refused;
+	// A message waiting in line changes as it moves up, is edited and starts: the copy with the
+	// larger `rev` is the newer, its words included.
+	if (shown.queued || copy.queued) {
+		let later = (copy.queued?.rev ?? 0) >= (shown.queued?.rev ?? 0) ? copy : shown;
+		if (later.queued) next.queued = later.queued;
+		next.text = later.text;
+		if (later.references) next.references = later.references;
+		else delete next.references;
+	}
 	return next;
 }
 

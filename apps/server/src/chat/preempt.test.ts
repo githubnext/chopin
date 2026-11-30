@@ -132,7 +132,7 @@ test("a job that keeps meeting messages gives way three times, then finishes wit
 	await until(() => !h.chat.busy);
 });
 
-test("a message sent while a person's turn waits behind a job that is let finish is given to that turn, not held behind it", async () => {
+test("a message sent while a person's turn waits behind a job that is let finish waits in line behind it and starts its own turn next", async () => {
 	let h = harness();
 	for (let round = 1; round <= 3; round++) {
 		let job = Chat.job(h.context, JOB, "job prompt", "session");
@@ -152,27 +152,31 @@ test("a message sent while a person's turn waits behind a job that is let finish
 	await Chat.send(h.context, speaking("cy", frames), later);
 	expect(frames).toEqual([expect.objectContaining({ kind: "chat:send", id: later.requestId })]);
 	expect(h.chat.entries.at(-1)?.text).toBe("and the rollback");
+	expect(h.chat.queue.map(item => item.handle)).toEqual(["bo", "cy"]);
 
 	await runJobTool(h.chat, "refine_decision", async () => ({ output: { added: 0 } }));
 	h.emit("session.idle");
 	expect(await job).toEqual({ status: "done", output: '{"added":0}' });
 	await until(() => h.prompts.length === 8);
 	expect(h.prompts[7]).toContain("question 4");
-	await until(() => h.steered.length === 1);
-	expect(h.steered).toEqual(["@cy: and the rollback"]);
+	h.emit("session.idle");
+	await until(() => h.prompts.length === 9);
+	expect(h.prompts[8]).toBe("@cy: and the rollback");
 	h.emit("session.idle");
 	await until(() => !h.chat.busy);
-	expect(h.prompts).toHaveLength(8);
+	expect(h.steered).toEqual([]);
+	expect(h.prompts).toHaveLength(9);
 });
 
-test("a person's turn waiting behind a job's write is said to be unread when the process stops first, and a send after the stop is not kept", async () => {
+test("a person's message waiting behind a job's write is kept with the transcript when the process stops first, not said unread, and a send after the stop is not kept", async () => {
 	let h = harness();
 	let job = Chat.job(h.context, JOB, "job prompt", "session");
 	await until(() => h.prompts.length === 1);
 	let writing = Promise.withResolvers<void>();
 	h.chat.jobWriting = writing.promise;
-	await Chat.send(h.context, speaking("bo"), member("@chopin next turn"));
-	expect(h.chat.preempting).toBeDefined();
+	let ask = member("@chopin next turn");
+	await Chat.send(h.context, speaking("bo"), ask);
+	expect(h.chat.queue.map(item => item.entry)).toEqual([ask.requestId]);
 
 	let frames: Frame[] = [];
 	Chat.holdStarts();
@@ -188,10 +192,11 @@ test("a person's turn waiting behind a job's write is said to be unread when the
 	}
 	expect(h.prompts).toHaveLength(1);
 	expect(h.chat.entries.map(entry => entry.text)).not.toContain("during shutdown");
-	expect(h.chat.entries.at(-1)).toMatchObject({
-		author: { kind: "system" },
-		text: "chopin did not read @bo's message. Send it again to ask.",
-	});
+	expect(h.chat.entries.some(entry => /did not read/.test(entry.text))).toBe(false);
+	// Its place is in the transcript the next process opens.
+	expect(Chat.restore(structuredClone(h.chat.entries)).queue.map(item => item.entry)).toEqual([
+		ask.requestId,
+	]);
 });
 
 test("a job being handed the Chat when a person asks waits behind their turn, then runs", async () => {
@@ -249,7 +254,7 @@ test("a harness that takes no message mid-run still starts the person's turn in 
 	await until(() => !h.chat.busy);
 });
 
-test("an MCP caller's instruction preempts a background job too, and is settled when its turn ends", async () => {
+test("an MCP caller's instruction preempts a background job too, waiting in line, and is settled when its turn ends", async () => {
 	let h = harness();
 	let job = Chat.job(h.context, JOB, "job prompt", "session");
 	await until(() => h.prompts.length === 1);

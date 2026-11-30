@@ -15,7 +15,18 @@ import type { Socket } from "../wire";
 installJobCleanup();
 
 const STOPPED = "@bo's instruction from Whole app stopped the turn.";
-const UNREAD = "chopin did not read @bo's message. Send it again to ask.";
+const RESTART =
+	"A restart interrupted this reply, and it was not run again. Ask again if you still want it.";
+
+/** Whether Chat says a message was not read. */
+function unread(h: ReturnType<typeof harness>): boolean {
+	return h.chat.entries.some(entry => /did not read/.test(entry.text));
+}
+
+/** The line of messages the transcript as saved holds, as the next process opens it. */
+function savedLine(h: ReturnType<typeof harness>): string[] {
+	return Chat.restore(structuredClone(h.chat.entries)).queue.map(item => item.text);
+}
 
 function speaking(handle: string): Socket {
 	return { data: { handle, principalId: `U_${handle}` }, send() {} } as unknown as Socket;
@@ -425,7 +436,7 @@ test("an instruction sent while an automatic follow-up's notice is still being s
 	await finish(h);
 });
 
-test("an instruction whose entry was saved as the process began stopping starts nothing and is said unread", async () => {
+test("an instruction whose entry was saved as the process began stopping stops nothing and is kept in line for the next process, never said unread", async () => {
 	let h = harness();
 	await Chat.instruct(h.context, "ana", "Tidy the plan.", "");
 	await until(() => h.prompts.length === 1);
@@ -443,16 +454,16 @@ test("an instruction whose entry was saved as the process began stopping starts 
 		let { code, placed } = await instructing;
 		expect(code).toBeUndefined();
 		expect(placed).toMatchObject({ kind: "next", interrupted: false });
-		expect(await next(placed)).toBe(false);
-		await until(() => h.chat.entries.at(-1)?.text === UNREAD);
 		expect(h.aborts()).toBe(0);
+		await finish(h);
+		expect(unread(h)).toBe(false);
+		expect(savedLine(h)).toEqual(["Add rate limiting."]);
 	} finally {
 		Chat.holdStarts(false);
 	}
-	await finish(h);
 });
 
-test("closing the Chat lets go of an instruction waiting behind a person, saying it was not read", async () => {
+test("closing the Chat keeps an instruction waiting behind a person in line with the transcript, for the Chat that opens it next", async () => {
 	let h = harness();
 	await Chat.send(h.context, socket(), member("@chopin plan the rollout"));
 	await until(() => h.prompts.length === 1);
@@ -464,30 +475,30 @@ test("closing the Chat lets go of an instruction waiting behind a person, saying
 		outcome => heard.push(outcome),
 	);
 	expect(placed).toEqual({ kind: "queued", behind: "ana" });
+	// Waiting in line, saved, is as good as reaching a turn.
+	expect(heard).toEqual(["reached"]);
 	await Chat.close(h.chat);
-	expect(heard).toEqual(["unread"]);
-	expect(h.chat.waiting).toEqual([]);
-	expect(h.chat.entries.at(-1)?.text).toBe(UNREAD);
+	expect(heard).toEqual(["reached"]);
+	expect(unread(h)).toBe(false);
+	expect(savedLine(h)).toEqual(["Add rate limiting."]);
 	expect(h.prompts).toHaveLength(1);
 });
 
-test("a Chat whose turn could not be saved lets go of an instruction waiting behind it, and says so", async () => {
+test("a Chat whose turn could not be saved keeps the instruction waiting behind it as it was last saved, and says nothing of it", async () => {
 	let h = harness();
 	await Chat.send(h.context, socket(), member("@chopin plan the rollout"));
 	await until(() => h.prompts.length === 1);
 	let heard: Chat.Reached[] = [];
 	await instruct(h, "Add rate limiting.", "Whole app", outcome => heard.push(outcome));
+	let saved = structuredClone(h.chat.entries);
 	h.context.persist = async () => {
 		throw new Error("storage is down");
 	};
 	h.emit("session.idle");
 	await until(() => h.chat.closed);
-	expect(heard).toEqual(["unread"]);
-	expect(
-		h.frames.filter(frame => frame.kind === "chat:message").map(frame =>
-			(frame.entry as { text: string }).text
-		),
-	).toContain(UNREAD);
+	expect(heard).toEqual(["reached"]);
+	expect(unread(h)).toBe(false);
+	expect(Chat.restore(saved).queue.map(item => item.text)).toEqual(["Add rate limiting."]);
 	expect(h.prompts).toHaveLength(1);
 });
 
@@ -504,7 +515,7 @@ test("a background job gives way to the instruction, as to a person's message", 
 	await finish(h);
 });
 
-test("an instruction waiting behind a person is said unread when the process stops before it starts", async () => {
+test("an instruction waiting behind a person is kept in line when the process stops before it starts, and the next process starts it as written", async () => {
 	let h = harness();
 	await Chat.send(h.context, socket(), member("@chopin plan the rollout"));
 	await until(() => h.prompts.length === 1);
@@ -513,14 +524,48 @@ test("an instruction waiting behind a person is said unread when the process sto
 	Chat.holdStarts();
 	try {
 		await finish(h);
-		expect(h.chat.entries.at(-1)?.text).toBe(
-			"chopin did not read @bo's message. Send it again to ask.",
-		);
-		expect(h.chat.waiting).toEqual([]);
+		expect(unread(h)).toBe(false);
 		expect(h.prompts).toHaveLength(1);
 	} finally {
 		Chat.holdStarts(false);
 	}
+	let next = harness();
+	let restored = Chat.restore(structuredClone(h.chat.entries));
+	Object.assign(next.chat, { entries: restored.entries, queue: restored.queue });
+	Chat.resume(next.context);
+	await until(() => next.prompts.length === 1);
+	expect(next.prompts[0]).toBe("@bo: Add rate limiting.");
+	expect(next.chat.activeRequest).toMatchObject({ userId: "U_bo" });
+	await finish(next);
+});
+
+test("an instruction queued behind the same document's earlier instruction survives a restart that cuts that turn off: nothing says it was not read, and the next process starts it", async () => {
+	let h = harness();
+	let first = await instruct(h, "Build the catalog.");
+	await until(() => h.prompts.length === 1);
+	expect(await next(first.placed)).toBe(true);
+	let second = await instruct(h, "Now add search.");
+	expect(second.placed).toEqual({ kind: "queued" });
+	Chat.holdStarts();
+	try {
+		// The process hands over: the turn still running is cut off, as a deploy does.
+		Chat.interrupt(h.chat, RESTART);
+		await until(() => !h.chat.busy);
+		await Chat.settled(h.chat);
+		expect(h.prompts).toHaveLength(1);
+		expect(unread(h)).toBe(false);
+		expect(savedLine(h)).toEqual(["Now add search."]);
+	} finally {
+		Chat.holdStarts(false);
+	}
+	let after = harness();
+	let restored = Chat.restore(structuredClone(h.chat.entries));
+	Object.assign(after.chat, { entries: restored.entries, queue: restored.queue });
+	Chat.resume(after.context);
+	await until(() => after.prompts.length === 1);
+	expect(after.prompts[0]).toBe("@bo: Now add search.");
+	await finish(after);
+	expect(unread(after)).toBe(false);
 });
 
 test("a process that is stopping refuses an instruction to a busy Planner, posting nothing, for its caller to ask the next process", async () => {

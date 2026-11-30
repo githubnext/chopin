@@ -247,11 +247,11 @@ export declare namespace Session {
 		 * Set for a refusal the client presents in full rather than as a generic
 		 * failure. `planner-not-attached`: a Planner request under `HARNESS=remote`
 		 * to a document no client is attached to; `message` says how to attach one.
-		 * `planner-busy`: a message to the Planner while a turn runs on a harness taking no input
-		 * mid-run: it is refused, never held, and `message` says to stop the turn to ask now. Final.
-		 * `planner-starting`: a message to the Planner while another person's turn waits to start on a
-		 * harness taking no input mid-run: it is refused, never held, and `message` says to send again
-		 * once that turn has answered, and asks for no Stop. Final.
+		 * `queue-full`: a message to the Planner when as many messages as a Chat keeps already wait in
+		 * line for it: it is not added, and `message` says so. Final.
+		 * `planner-busy`, `planner-starting`: what an earlier server answered a message to the Planner
+		 * while a turn ran, or waited to start, on a harness taking no input mid-run; a server that
+		 * keeps such a message in line never sends them for a message. Final.
 		 * `no-ai-account`: a message to the Planner from a person with no AI account it can use (no
 		 * Copilot access and no API key), or whose Copilot access couldn't be checked and who has no
 		 * key: it is refused, never held, and `message` says which, to that person alone, with where
@@ -261,12 +261,14 @@ export declare namespace Session {
 		 * child that failed, the person's AI accounts changing while they were read). The message is
 		 * fine and is sent again, with the same request id, and is kept once even if an earlier
 		 * attempt was saved before its answer was lost. Any refusal of a send without a code, or with
-		 * `planner-not-attached`, `planner-busy`, `planner-starting` or `no-ai-account`, is final.
+		 * `planner-not-attached`, `queue-full`, `planner-busy`, `planner-starting` or
+		 * `no-ai-account`, is final.
 		 */
 		code?:
 			| "planner-not-attached"
 			| "planner-busy"
 			| "planner-starting"
+			| "queue-full"
 			| "no-ai-account"
 			| "temporarily-unavailable";
 	};

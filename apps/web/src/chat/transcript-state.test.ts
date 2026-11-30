@@ -446,3 +446,34 @@ describe("a retried reply", () => {
 		expect(transcriptReducer(state, { kind: "removed", ids: ["partial"] })).toBe(state);
 	});
 });
+
+describe("a message waiting in line", () => {
+	let waiting = (rev: number, text: string, queued: Partial<Chat.Queued>): Chat.Entry => ({
+		...entry("q", { kind: "member", handle: "ana" }, text),
+		to: "planner",
+		queued: { rev, ...queued },
+	});
+
+	it("takes the newer copy's place and words, whichever copy arrives first", () => {
+		let first = waiting(1, "and the rollback", { position: 2 });
+		let edited = waiting(3, "and the rollback plan", { position: 1, edited: 1_700_000_050 });
+		for (let order of [[first, edited], [edited, first]]) {
+			let state = order.reduce(
+				(current, value) => transcriptReducer(current, { kind: "message", entry: value }),
+				initialTranscript,
+			);
+			expect(state.entries).toHaveLength(1);
+			expect(state.entries[0]!.text).toBe("and the rollback plan");
+			expect(state.entries[0]!.queued).toEqual({ rev: 3, position: 1, edited: 1_700_000_050 });
+		}
+	});
+
+	it("stops waiting once a copy says its turn started, and a stale history does not bring the place back", () => {
+		let queuedCopy = waiting(1, "and the rollback", { position: 1 });
+		let started = waiting(2, "and the rollback", { started: 1_700_000_060 });
+		let state = transcriptReducer(initialTranscript, { kind: "message", entry: queuedCopy });
+		state = transcriptReducer(state, { kind: "message", entry: started });
+		state = transcriptReducer(state, { kind: "history", entries: [queuedCopy] });
+		expect(state.entries[0]!.queued).toEqual({ rev: 2, started: 1_700_000_060 });
+	});
+});

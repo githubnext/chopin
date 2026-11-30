@@ -140,7 +140,11 @@ export function createJobQueue({ state, announce, startRun, shut, MAX_QUEUE }: {
 			finishJob(turn, cancelled);
 		}
 		signal?.addEventListener("abort", cancel, { once: true });
-		if (chat.busy || chat.starting) {
+		// Messages waiting in line for the Chat go first, even while nothing runs.
+		if (
+			chat.busy || chat.starting || chat.queue.length > 0 || chat.lining
+			|| chat.givingCount
+		) {
 			if (chat.waiting.length >= MAX_QUEUE) {
 				finishJob(turn, {
 					status: value.kind === "decision-followup" ? "deferred" : "skipped",
