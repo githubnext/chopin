@@ -1,8 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { createElement } from "react";
+import { createElement, Fragment } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
-import { DecisionRows, DecisionSearch, SidebarModeSwitch, switchCount } from "./decision-list";
+import {
+	DecisionFilter,
+	DecisionRows,
+	SidebarModePanel,
+	SidebarModeSwitch,
+	switchCount,
+} from "./decision-list";
 import { cardKey, compareCards } from "./inbox-model";
 
 import type { ComponentProps } from "react";
@@ -28,7 +34,6 @@ function card(id: string, overrides: Partial<DecisionInboxCard> = {}): DecisionI
 		unanswered: 1,
 		status: "open",
 		origin: "planner",
-		revision: 1,
 		draft: false,
 		canAnswer: true,
 		seen: true,
@@ -64,18 +69,38 @@ function text(html: string): string {
 }
 
 describe("the switch", () => {
-	test("is two tabs, the chosen one selected and in the tab order", () => {
+	test("is two tabs over the panel they show, the selected one alone in the tab order", () => {
 		let html = renderToStaticMarkup(
-			createElement(SidebarModeSwitch, { count: 42, mode: "decisions", onMode: () => {} }),
+			createElement(Fragment, null, [
+				createElement(SidebarModeSwitch, {
+					count: 42,
+					key: "switch",
+					mode: "decisions",
+					onMode: () => {},
+					panel: "sidebar-panel",
+				}),
+				createElement(SidebarModePanel, {
+					children: "The list",
+					id: "sidebar-panel",
+					key: "panel",
+					mode: "decisions",
+				}),
+			]),
 		);
-		expect(html).toContain('role="tablist"');
+		expect(html).toMatch(/aria-label="Show in sidebar"[^>]*role="tablist"/);
 		expect(html.match(/role="tab"/g)).toHaveLength(2);
 		expect(html).toMatch(
-			/aria-selected="false"[^>]*data-sidebar-mode="projects"[^>]*tabindex="-1"/,
+			/aria-controls="sidebar-panel"[^>]*aria-selected="false"[^>]*data-sidebar-mode="projects"[^>]*id="sidebar-panel-projects"[^>]*role="tab"[^>]*tabindex="-1"/,
 		);
-		expect(html).toMatch(/aria-selected="true"[^>]*data-sidebar-mode="decisions"[^>]*tabindex="0"/);
+		expect(html).toMatch(
+			/aria-controls="sidebar-panel"[^>]*aria-selected="true"[^>]*data-sidebar-mode="decisions"[^>]*id="sidebar-panel-decisions"[^>]*role="tab"[^>]*tabindex="0"/,
+		);
+		// The panel is named by the selected tab.
+		expect(html).toContain(
+			'<div aria-labelledby="sidebar-panel-decisions" id="sidebar-panel" role="tabpanel">The list</div>',
+		);
 		expect(html).toContain('aria-label="Decisions, 42 open decisions"');
-		expect(text(html)).toBe("Projects Decisions 42");
+		expect(text(html)).toBe("Projects Decisions 42 The list");
 	});
 
 	test("counts open cards, and shows no count before the list is read or when none are open", () => {
@@ -83,7 +108,7 @@ describe("the switch", () => {
 		expect(switchCount({ cards: [], status: "loading" })).toBeUndefined();
 		for (let count of [undefined, 0]) {
 			let html = renderToStaticMarkup(
-				createElement(SidebarModeSwitch, { count, mode: "projects", onMode: () => {} }),
+				createElement(SidebarModeSwitch, { count, mode: "projects", onMode: () => {}, panel: "p" }),
 			);
 			expect(text(html)).toBe("Projects Decisions");
 		}
@@ -91,36 +116,27 @@ describe("the switch", () => {
 
 	test("one decision is said in the singular", () => {
 		let html = renderToStaticMarkup(
-			createElement(SidebarModeSwitch, { count: 1, mode: "projects", onMode: () => {} }),
+			createElement(SidebarModeSwitch, {
+				count: 1,
+				mode: "projects",
+				onMode: () => {},
+				panel: "p",
+			}),
 		);
 		expect(html).toContain('aria-label="Decisions, 1 open decision"');
 	});
 });
 
-describe("search decisions", () => {
-	test("is the sidebar action until used, then a field holding the query", () => {
-		let closed = renderToStaticMarkup(
-			createElement(DecisionSearch, {
-				hint: "⌘K",
-				onOpen: () => {},
-				onQuery: () => {},
-				open: false,
-				query: "",
-			}),
+describe("filter decisions", () => {
+	test("is a field of its own that holds the query, apart from document search", () => {
+		let html = renderToStaticMarkup(
+			createElement(DecisionFilter, { onQuery: () => {}, query: "cart" }),
 		);
-		expect(text(closed)).toBe("Search decisions ⌘K");
-		expect(closed).not.toContain("<input");
-		let open = renderToStaticMarkup(
-			createElement(DecisionSearch, {
-				onOpen: () => {},
-				onQuery: () => {},
-				open: true,
-				query: "cart",
-			}),
+		expect(html).toMatch(
+			/<input[^>]*aria-label="Filter decisions"[^>]*placeholder="Filter decisions"[^>]*type="search"[^>]*value="cart"/,
 		);
-		expect(open).toMatch(
-			/<input[^>]*placeholder="Search decisions"[^>]*type="search"[^>]*value="cart"/,
-		);
+		// ⌘K stays the documents' search: the field claims no chord.
+		expect(html).not.toMatch(/⌘|Ctrl|<kbd/);
 	});
 });
 

@@ -305,10 +305,12 @@ export type InboxView =
 	 */
 	| { kind: "gone"; elsewhere: boolean; next?: DecisionInboxCard; total: number }
 	/** The card on screen left the list while this browser's answer to it was still on its way. */
-	| { kind: "saving" };
+	| { kind: "saving" }
+	/** The list still holds the card on screen, but reading it again could not find it. */
+	| { kind: "unfound"; next?: DecisionInboxCard; total: number };
 
 export function inboxView(
-	{ before, cards, key, saving = false, status }: {
+	{ before, cards, key, saving = false, status, unfound = new Set() }: {
 		cards: readonly DecisionInboxCard[];
 		key?: string;
 		/** This browser is saving the card on screen: its leaving is the save's, not news. */
@@ -316,12 +318,18 @@ export function inboxView(
 		status: "loading" | "ready" | "error";
 		/** The list as it last held the card on screen, if it ever did. */
 		before?: readonly DecisionInboxCard[];
+		/** Cards the list holds that reading again could not find. */
+		unfound?: ReadonlySet<string>;
 	},
 ): InboxView {
 	if (cards.length === 0 && status === "loading") return { kind: "loading" };
 	if (cards.length === 0 && status === "error") return { kind: "error" };
 	if (key === undefined) return cards[0] ? { kind: "first", card: cards[0] } : { kind: "empty" };
 	let index = cards.findIndex(card => cardKey(card) === key);
+	if (index !== -1 && unfound.has(key)) {
+		let findable = cards.filter(card => !unfound.has(cardKey(card)));
+		return { kind: "unfound", next: nextAfter(findable, cards[index]!), total: cards.length };
+	}
 	if (index !== -1) {
 		return {
 			kind: "card",

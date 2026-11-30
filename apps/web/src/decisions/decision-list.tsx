@@ -1,10 +1,10 @@
 /**
- * The sidebar's Decisions mode: the switch between Projects and Decisions, the decisions search,
- * and the list itself, newest first under Today, Yesterday and Earlier. The Projects sidebar and
+ * The sidebar's Decisions mode: the switch between Projects and Decisions, the list's filter, and
+ * the list itself, newest first under Today, Yesterday and Earlier. The Projects sidebar and
  * the phone documents sheet draw the same parts.
  */
 
-import { useEffect, useId, useRef } from "react";
+import { useId, useRef } from "react";
 import { Count } from "@chopin/editor/count";
 import { DecisionIcon, DocumentIcon, SearchIcon } from "@chopin/icons";
 import { plainInlineText } from "@chopin/question/react";
@@ -13,7 +13,7 @@ import { historyAge } from "../document-history";
 import { decisionPath } from "./inbox-path";
 import { cardKey, dayGroups, INBOX_ROWS_PAGE, projectCount, shownRows } from "./inbox-model";
 
-import type { KeyboardEvent, MouseEvent, ReactNode, Ref } from "react";
+import type { KeyboardEvent, MouseEvent, ReactNode } from "react";
 import type { DecisionInboxCard } from "@chopin/protocol/decision-inbox";
 import type { DecisionInboxStatus } from "./use-decision-inbox";
 import type { SidebarMode } from "./sidebar-mode";
@@ -32,12 +32,9 @@ export type SidebarDecisions = {
 	onPages: (pages: number) => void;
 	onQuery: (query: string) => void;
 	onRetry: () => void;
-	onSearchOpen: (open: boolean) => void;
 	onStep: (card: DecisionInboxCard) => void;
 	pages: number;
 	query: string;
-	searchOpen: boolean;
-	searchRef?: Ref<HTMLInputElement>;
 	status: DecisionInboxStatus;
 	unseen: (card: DecisionInboxCard) => boolean;
 };
@@ -51,65 +48,67 @@ export function openDecisionsLabel(count: number): string {
 	return `${count} open ${count === 1 ? "decision" : "decisions"}`;
 }
 
+/** The id of the switch's tab for a mode, which names the panel it shows. */
+export function modeTabId(panel: string, mode: SidebarMode): string {
+	return `${panel}-${mode}`;
+}
+
 /**
- * Projects or Decisions, as two segments: the chosen one is the raised page surface. Decisions
- * carries the number of open cards, the length of the list it shows.
+ * Projects or Decisions, as two tabs over the panel they show (`SidebarModePanel`): the selected
+ * tab is the raised page surface, the arrow keys move the selection and only it is a Tab stop.
+ * Decisions carries the number of open cards, the length of the list it shows.
  */
 export function SidebarModeSwitch(
-	{ controls, count, mode, onMode, placement = "sidebar", shortcut }: {
-		/** The id of the list the switch changes. */
-		controls?: string;
+	{ count, mode, onMode, panel, placement = "sidebar", shortcuts }: {
 		/** Open cards, once the list has been read. */
 		count?: number;
 		mode: SidebarMode;
 		onMode: (mode: SidebarMode) => void;
+		/** The id of the `SidebarModePanel` the tabs show. */
+		panel: string;
 		placement?: DecisionsPlacement;
-		/** The registry's chord, said in the switch's tooltip. */
-		shortcut?: string;
+		/** The registry's sequence that shows each mode, said in its tab's tooltip. */
+		shortcuts?: Partial<Record<SidebarMode, string>>;
 	},
 ) {
-	let tabs = useRef<HTMLDivElement>(null);
-	let choose = (next: SidebarMode) => {
-		onMode(next);
-		requestAnimationFrame(() =>
-			tabs.current?.querySelector<HTMLElement>(`[data-sidebar-mode="${next}"]`)?.focus({
-				preventScroll: true,
-			})
-		);
-	};
 	let onKeyDown = (event: KeyboardEvent) => {
 		if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
 		event.preventDefault();
-		choose(mode === "projects" ? "decisions" : "projects");
+		let next: SidebarMode = mode === "projects" ? "decisions" : "projects";
+		onMode(next);
+		requestAnimationFrame(() => document.getElementById(modeTabId(panel, next))?.focus());
 	};
-	let tab = (value: SidebarMode, icon: ReactNode, label: string, trailing?: ReactNode) => (
-		<button
-			aria-controls={controls}
-			aria-label={value === "decisions" && count !== undefined
-				? `${label}, ${openDecisionsLabel(count)}`
-				: undefined}
-			aria-selected={mode === value}
-			className="sidebar-mode-tab"
-			data-sidebar-mode={value}
-			data-tooltip={placement === "sidebar" && shortcut ? label : undefined}
-			data-tooltip-shortcut={placement === "sidebar" ? shortcut : undefined}
-			onClick={() => mode !== value && onMode(value)}
-			role="tab"
-			tabIndex={mode === value ? 0 : -1}
-			type="button"
-		>
-			{icon}
-			<span>{label}</span>
-			{trailing}
-		</button>
-	);
+	let tab = (value: SidebarMode, icon: ReactNode, label: string, trailing?: ReactNode) => {
+		let shortcut = placement === "sidebar" ? shortcuts?.[value] : undefined;
+		return (
+			<button
+				aria-controls={panel}
+				aria-label={value === "decisions" && count !== undefined
+					? `${label}, ${openDecisionsLabel(count)}`
+					: undefined}
+				aria-selected={mode === value}
+				className="sidebar-mode-tab"
+				data-sidebar-mode={value}
+				data-tooltip={shortcut ? label : undefined}
+				data-tooltip-shortcut={shortcut}
+				id={modeTabId(panel, value)}
+				onClick={() => mode !== value && onMode(value)}
+				role="tab"
+				tabIndex={mode === value ? 0 : -1}
+				type="button"
+			>
+				{icon}
+				<span>{label}</span>
+				{trailing}
+			</button>
+		);
+	};
 	return (
 		<div
 			aria-label="Show in sidebar"
 			className="sidebar-mode-switch"
 			data-placement={placement}
 			onKeyDown={onKeyDown}
-			ref={tabs}
 			role="tablist"
 		>
 			{tab("projects", <DocumentIcon aria-hidden="true" size={14} />, "Projects")}
@@ -127,70 +126,50 @@ export function SidebarModeSwitch(
 	);
 }
 
-/**
- * Search decisions: a sidebar action until it is used, then a field that filters the list as it
- * is typed. Escape clears it and gives the action back.
- */
-export function DecisionSearch(
-	{ hint, inputRef, onQuery, open, onOpen, query }: {
-		hint?: string;
-		inputRef?: Ref<HTMLInputElement>;
-		onOpen: (open: boolean) => void;
-		onQuery: (query: string) => void;
-		open: boolean;
-		query: string;
+/** What the switch shows: the projects or the decisions, named by the selected tab. */
+export function SidebarModePanel(
+	{ children, id, mode, placement = "sidebar" }: {
+		children: ReactNode;
+		id: string;
+		mode: SidebarMode;
+		placement?: DecisionsPlacement;
 	},
 ) {
-	let button = useRef<HTMLButtonElement>(null);
-	let field = useRef<HTMLInputElement | null>(null);
-	let closing = useRef(false);
-	useEffect(() => {
-		if (open) field.current?.focus({ preventScroll: true });
-		else if (closing.current) {
-			closing.current = false;
-			button.current?.focus({ preventScroll: true });
-		}
-	}, [open]);
-	if (!open) {
-		return (
-			<button
-				className="project-sidebar-primary-action"
-				onClick={() => onOpen(true)}
-				ref={button}
-				type="button"
-			>
-				<SearchIcon aria-hidden="true" size={12} />
-				<span>Search decisions</span>
-				{hint && <kbd aria-hidden="true" className="project-sidebar-hint">{hint}</kbd>}
-			</button>
-		);
-	}
 	return (
-		<label className="decisions-search">
+		<div
+			aria-labelledby={modeTabId(id, mode)}
+			className={placement === "sheet" ? "documents-sheet-panel" : undefined}
+			id={id}
+			role="tabpanel"
+		>
+			{children}
+		</div>
+	);
+}
+
+/**
+ * The list's own filter, a field apart from the documents' search (⌘K), which narrows the open
+ * decisions as it is typed. Escape clears it.
+ */
+export function DecisionFilter(
+	{ onQuery, query }: { onQuery: (query: string) => void; query: string },
+) {
+	return (
+		<label className="decisions-filter">
 			<SearchIcon aria-hidden="true" size={12} />
-			<span className="sr-only">Search decisions</span>
 			<input
+				aria-label="Filter decisions"
 				autoComplete="off"
 				className="field"
 				enterKeyHint="search"
-				onBlur={() => {
-					if (!query.trim()) onOpen(false);
-				}}
 				onChange={event => onQuery(event.target.value)}
 				onKeyDown={event => {
-					if (event.key !== "Escape") return;
+					if (event.key !== "Escape" || !query) return;
 					event.preventDefault();
 					event.stopPropagation();
 					onQuery("");
-					closing.current = true;
-					onOpen(false);
 				}}
-				placeholder="Search decisions"
-				ref={node => {
-					field.current = node;
-					if (typeof inputRef === "function") inputRef(node);
-					else if (inputRef) inputRef.current = node;
-				}}
+				placeholder="Filter decisions"
 				type="search"
 				value={query}
 			/>
@@ -311,8 +290,8 @@ export function DecisionRows(
 			{shown > 0 && (
 				<div aria-labelledby={headingId} onKeyDown={onKeyDown} ref={list} role="group">
 					{dayGroups(cards.slice(0, shown), now).map(group => (
-						<section aria-label={group.label} className="decision-rows-group" key={group.label}>
-							<h3 aria-hidden="true" className="decision-rows-day">{group.label}</h3>
+						<div className="decision-rows-group" key={group.label}>
+							<h3 className="decision-rows-day">{group.label}</h3>
 							<ul className="decision-rows-list">
 								{group.cards.map(card => {
 									let key = cardKey(card);
@@ -349,7 +328,7 @@ export function DecisionRows(
 									);
 								})}
 							</ul>
-						</section>
+						</div>
 					))}
 				</div>
 			)}

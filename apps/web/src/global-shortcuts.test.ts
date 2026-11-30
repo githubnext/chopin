@@ -24,7 +24,10 @@ afterEach(() => {
  * The window's key listener, over a document that counts its searches for an open dialog. `modal`
  * says whether that search finds one.
  */
-function listen(modal: boolean): { press: (key: Key) => boolean; searches: () => number } {
+function listen(
+	modal: boolean,
+	id: "new-document" | "show-decisions" = "new-document",
+): { press: (key: Key) => boolean; searches: () => number } {
 	let listener: ((event: KeyboardEvent) => void) | undefined;
 	let searches = 0;
 	Object.assign(globalThis, {
@@ -43,7 +46,7 @@ function listen(modal: boolean): { press: (key: Key) => boolean; searches: () =>
 		},
 	});
 	let ran = false;
-	listenForShortcuts(() => ({ "new-document": () => (ran = true) }));
+	listenForShortcuts(() => ({ [id]: () => (ran = true) }));
 	return {
 		press: key => {
 			ran = false;
@@ -81,4 +84,19 @@ test("a shortcut still runs, and still waits while a dialog is open", () => {
 	let covered = listen(true);
 	expect(covered.press({ key: "n", code: "KeyN", altKey: true })).toBe(false);
 	expect(covered.searches()).toBe(1);
+});
+
+test("G then D shows decisions, only as two keys pressed alone outside a field", () => {
+	let keys = listen(false, "show-decisions");
+	expect(keys.press({ key: "g", code: "KeyG" })).toBe(false);
+	expect(keys.press({ key: "d", code: "KeyD" })).toBe(true);
+	// D alone, or after another key, does nothing.
+	expect(keys.press({ key: "d", code: "KeyD" })).toBe(false);
+	keys.press({ key: "g", code: "KeyG" });
+	keys.press({ key: "x", code: "KeyX" });
+	expect(keys.press({ key: "d", code: "KeyD" })).toBe(false);
+	// Typed into a field, "gd" is words.
+	let target = new Editable();
+	keys.press({ key: "g", code: "KeyG", target });
+	expect(keys.press({ key: "d", code: "KeyD", target })).toBe(false);
 });

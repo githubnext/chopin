@@ -5,7 +5,7 @@
  * open card. On a phone the inbox takes the whole screen under the phone's top bar.
  */
 
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { QuestionnaireCard } from "@chopin/editor";
 import { PLANNER_NAME } from "@chopin/editor/people";
 import { usePhone } from "@chopin/editor/pointer";
@@ -44,7 +44,10 @@ type Detail =
 	| { key: string; status: "missing" }
 	| { key: string; status: "error" };
 
-/** The card's full record, read again whenever its answer revision moves. */
+/**
+ * The card's full record, read again whenever the list reads its document at a new revision or
+ * someone starts or clears an unsaved answer on it.
+ */
 function useCardDetail(card: DecisionInboxCard | undefined, attempt: number): Detail | undefined {
 	let read = useDecisionInboxHost()?.routes?.detail ?? cardDetail;
 	let key = card ? cardKey(card) : undefined;
@@ -73,7 +76,7 @@ function useCardDetail(card: DecisionInboxCard | undefined, attempt: number): De
 			},
 		);
 		return () => controller.abort();
-	}, [key, card?.revision, card?.channelRevision, attempt]);
+	}, [key, card?.channelRevision, card?.draft, attempt]);
 	return detail?.key === key ? detail : undefined;
 }
 
@@ -137,11 +140,10 @@ function UpNext(
 		onOpen: (card: DecisionInboxCard) => (event: MouseEvent<HTMLAnchorElement>) => void;
 	},
 ) {
-	let headingId = useId();
 	if (cards.length === 0) return null;
 	return (
-		<section aria-labelledby={headingId} className="decisions-inbox-up-next">
-			<h2 id={headingId}>Up next</h2>
+		<div className="decisions-inbox-up-next">
+			<h3>Up next</h3>
 			<ul>
 				{cards.map(card => (
 					<li key={cardKey(card)}>
@@ -156,7 +158,7 @@ function UpNext(
 				))}
 			</ul>
 			<p>Saving an answer moves on to the next one.</p>
-		</section>
+		</div>
 	);
 }
 
@@ -166,11 +168,16 @@ type Settled = (
 	result: DecisionInboxAnswered | DecisionInboxRefusal | undefined,
 ) => void;
 
+/** How long a card its read could not find waits before it is read once more. */
+const RECHECK_MS = 2_000;
+
 function InboxCard(
-	{ card, onMissing, onSending, onSettled, self }: {
+	{ card, onMissing, onSending, onSettled, onUnfound, self }: {
 		card: DecisionInboxCard;
 		/** The card could not be read as open: the list reads its document again. */
 		onMissing: () => void;
+		/** Read once more, the card still could not be found. */
+		onUnfound: () => void;
 		onSending: (card: DecisionInboxCard) => void;
 		onSettled: Settled;
 		self: string;
@@ -179,8 +186,8 @@ function InboxCard(
 	let [attempt, setAttempt] = useState(0);
 	let detail = useCardDetail(card, attempt);
 	let answer = useDecisionInboxHost()?.routes?.answer ?? answerCard;
-	let latest = useRef({ card, onMissing, onSending, onSettled });
-	latest.current = { card, onMissing, onSending, onSettled };
+	let latest = useRef({ card, onMissing, onSending, onSettled, onUnfound });
+	latest.current = { card, onMissing, onSending, onSettled, onUnfound };
 	let transports = useRef(new Map<string, InboxTransport>());
 	let key = cardKey(card);
 	let transport: InboxTransport | undefined;
@@ -202,9 +209,20 @@ function InboxCard(
 			transports.current.set(key, transport);
 		}
 	}
+	// A card the list holds that its read cannot find: the list reads its document again and the
+	// card is read once more; still missing, the inbox says so rather than wait on it.
+	let misses = useRef(0);
 	useEffect(() => {
-		if (detail?.status === "ready") transports.current.get(key)?.refresh(detail.detail);
-		if (detail?.status === "missing") latest.current.onMissing();
+		if (detail?.status === "ready") {
+			misses.current = 0;
+			transports.current.get(key)?.refresh(detail.detail);
+		}
+		if (detail?.status !== "missing") return;
+		misses.current++;
+		if (misses.current > 1) return latest.current.onUnfound();
+		latest.current.onMissing();
+		let timer = window.setTimeout(() => setAttempt(value => value + 1), RECHECK_MS);
+		return () => window.clearTimeout(timer);
 	}, [detail, key]);
 
 	if (!detail || detail.status === "loading") {
@@ -268,7 +286,6 @@ export default function DecisionInboxPage(
 ) {
 	let host = useDecisionInboxHost();
 	let phone = usePhone();
-	let titleId = useId();
 	let scroller = useRef<HTMLDivElement>(null);
 	let [announcement, setAnnouncement] = useState("");
 	let [now, setNow] = useState(() => new Date());
@@ -287,12 +304,14 @@ export default function DecisionInboxPage(
 	if (key && cards.some(card => cardKey(card) === key)) held.current = { key, cards };
 	let before = held.current && held.current.key === key ? held.current.cards : undefined;
 	let [saving, setSaving] = useState<ReadonlySet<string>>(() => new Set());
+	let [unfound, setUnfound] = useState<ReadonlySet<string>>(() => new Set());
 	let view = inboxView({
 		before,
 		cards,
 		key,
 		saving: key !== undefined && saving.has(key),
 		status: inbox?.status ?? "loading",
+		unfound,
 	});
 	let sending = useCallback((card: DecisionInboxCard) => {
 		setSaving(keys => new Set([...keys, cardKey(card)]));
@@ -407,6 +426,19 @@ export default function DecisionInboxPage(
 		</div>
 	);
 
+	let nextLink = (next: DecisionInboxCard) => (
+		<a
+			className="btn btn-sm btn-primary"
+			href={decisionPath(next)}
+			onClick={event => {
+				if (event.button !== 0 || event.metaKey || event.ctrlKey) return;
+				event.preventDefault();
+				open(next, true);
+			}}
+		>
+			Next decision
+		</a>
+	);
 	let body: ReactNode;
 	switch (view.kind) {
 		case "saving":
@@ -465,23 +497,24 @@ export default function DecisionInboxPage(
 				</div>
 			);
 			break;
+		case "unfound":
+			body = (
+				<div className="decisions-inbox-state">
+					<EmptyState
+						action={view.next && nextLink(view.next)}
+						density="compact"
+						description="It may have been answered or closed, or its document is out of your reach."
+						icon={DecisionIcon}
+						title="This decision can't be found"
+					/>
+				</div>
+			);
+			break;
 		case "gone":
 			body = (
 				<div className="decisions-inbox-state">
 					<EmptyState
-						action={view.next && (
-							<a
-								className="btn btn-sm btn-primary"
-								href={decisionPath(view.next)}
-								onClick={event => {
-									if (event.button !== 0 || event.metaKey || event.ctrlKey) return;
-									event.preventDefault();
-									open(view.next!, true);
-								}}
-							>
-								Next decision
-							</a>
-						)}
+						action={view.next && nextLink(view.next)}
 						density="compact"
 						description={view.elsewhere
 							? view.next
@@ -497,11 +530,14 @@ export default function DecisionInboxPage(
 		case "card":
 			body = (
 				<div className="decisions-inbox-column">
+					{/* Names the card for the headings that lead into its questions. */}
+					<h3 className="sr-only">{plainInlineText(view.card.title)}</h3>
 					<CardContext card={view.card} now={now} />
 					<InboxCard
 						card={view.card}
 						key={cardKey(view.card)}
 						onMissing={() => inbox?.documentChanged(view.card.channelId)}
+						onUnfound={() => setUnfound(keys => new Set([...keys, cardKey(view.card)]))}
 						onSending={sending}
 						onSettled={settled}
 						self={self}
@@ -527,17 +563,11 @@ export default function DecisionInboxPage(
 	);
 	if (phone) {
 		return (
-			<div
-				aria-labelledby={titleId}
-				className="workspace-root decisions-inbox"
-				data-phone=""
-				data-workspace-phone=""
-				role="region"
-			>
+			<div className="workspace-root decisions-inbox" data-phone="" data-workspace-phone="">
 				<PhoneHeader label="Decisions" presentation={{ type: "document" }}>
 					<div className="phone-top-bar-center">
 						<div className="phone-top-bar-title">
-							<h1 className="truncate" id={titleId}>Decisions</h1>
+							<h2 className="truncate">Decisions</h2>
 						</div>
 						{position && <div className="phone-top-bar-subtitle">{position}</div>}
 					</div>
@@ -550,17 +580,17 @@ export default function DecisionInboxPage(
 	}
 	return (
 		<div className="decisions-inbox">
-			<section aria-labelledby={titleId} className="decisions-inbox-sheet">
-				<header className="decisions-inbox-bar panel-header hairline-b">
-					<h1 className="decisions-inbox-title" id={titleId}>
+			<div className="decisions-inbox-sheet">
+				<div className="decisions-inbox-bar panel-header hairline-b">
+					<h2 className="decisions-inbox-title">
 						<DecisionIcon aria-hidden="true" />
 						<span>Decisions</span>
 						{position && <span className="decisions-inbox-position">{position}</span>}
-					</h1>
+					</h2>
 					{actions}
-				</header>
+				</div>
 				<div className="decisions-inbox-scroll" ref={scroller}>{body}</div>
-			</section>
+			</div>
 			{live}
 		</div>
 	);

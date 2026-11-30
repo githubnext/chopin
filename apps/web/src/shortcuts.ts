@@ -11,7 +11,8 @@ export type ShortcutId =
 	| "new-document"
 	| "toggle-sidebar"
 	| "toggle-chat"
-	| "toggle-decisions"
+	| "show-projects"
+	| "show-decisions"
 	| "shortcuts"
 	| "previous-decision"
 	| "next-decision"
@@ -44,6 +45,12 @@ export type Shortcut = {
 	shift?: boolean;
 	/** Physical fallback when the layout cannot report a printable ASCII character. */
 	code?: string;
+	/**
+	 * A key pressed alone just before this one, as Linear's G-then-key shortcuts go to a place:
+	 * `after: "g", key: "d"` is G then D. Unmodified keys both, so it never fires while typing and
+	 * no browser reserves it.
+	 */
+	after?: string;
 	/** Listed in the sheet only; the editor owns the key. */
 	display?: boolean;
 };
@@ -81,15 +88,8 @@ export const SHORTCUTS: readonly Shortcut[] = [
 		code: "Period",
 		mod: true,
 	},
-	{
-		id: "toggle-decisions",
-		label: "Show projects or decisions",
-		group: "General",
-		key: "d",
-		code: "KeyD",
-		mod: true,
-		shift: true,
-	},
+	{ id: "show-projects", label: "Show projects", group: "General", key: "p", after: "g" },
+	{ id: "show-decisions", label: "Show decisions", group: "General", key: "d", after: "g" },
 	{ id: "shortcuts", label: "Keyboard shortcuts", group: "General", key: "?" },
 	// The Decisions inbox owns its keys, outside fields, while it is open (`decisions/inbox-page.tsx`).
 	{
@@ -186,10 +186,13 @@ function keyName(key: string): string {
 	return key.length === 1 ? key.toUpperCase() : key;
 }
 
-/** The separate keys of a chord, as printed on keycaps. */
+/** How long the first key of a sequence waits for its second, as Linear's and GitHub's do. */
+export const SEQUENCE_MS = 1500;
+
+/** The separate keys of a chord, as printed on keycaps; a sequence's in the order pressed. */
 export function shortcutKeys(id: ShortcutId, platform: ShortcutPlatform): string[] {
 	let entry = shortcut(id);
-	let keys: string[] = [];
+	let keys: string[] = entry.after ? [keyName(entry.after)] : [];
 	if (entry.mod) keys.push(platform === "mac" ? "⌘" : "Ctrl");
 	if (entry.alt) keys.push(platform === "mac" ? "⌥" : "Alt");
 	if (entry.shift) keys.push(platform === "mac" ? "⇧" : "Shift");
@@ -197,9 +200,23 @@ export function shortcutKeys(id: ShortcutId, platform: ShortcutPlatform): string
 	return keys;
 }
 
-/** A chord as one string: `⌘K` on a Mac, `Ctrl+K` elsewhere. */
+/** A chord as one string: `⌘K` on a Mac, `Ctrl+K` elsewhere; a sequence as `G then D`. */
 export function shortcutLabel(id: ShortcutId, platform: ShortcutPlatform): string {
-	return shortcutKeys(id, platform).join(platform === "mac" ? "" : "+");
+	return shortcutKeys(id, platform).join(
+		shortcut(id).after ? " then " : platform === "mac" ? "" : "+",
+	);
+}
+
+function bare(event: ShortcutKey): boolean {
+	return !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey
+		&& !event.isComposing;
+}
+
+/** The key begins a sequence: pressed alone, outside a field. */
+export function startsSequence(event: ShortcutKey, context: ShortcutContext): boolean {
+	if (context.typing || context.modal || !bare(event)) return false;
+	let key = event.key.toLowerCase();
+	return SHORTCUTS.some(entry => entry.after === key);
 }
 
 export type ShortcutKey = {
@@ -220,15 +237,22 @@ export type ShortcutContext = {
 };
 
 /**
- * Single keys and Alt chords never fire while typing. Command/Control chords may
- * fire in fields unless the editor claims and prevents the event first.
+ * Single keys, sequences and Alt chords never fire while typing. Command/Control chords may
+ * fire in fields unless the editor claims and prevents the event first. `previous` is the key
+ * that began a sequence, pressed alone within `SEQUENCE_MS` before this one.
  */
 export function matchShortcut(
 	event: ShortcutKey,
 	platform: ShortcutPlatform,
 	context: ShortcutContext,
+	previous?: string,
 ): ShortcutId | undefined {
 	if (event.isComposing || context.modal) return;
+	if (previous !== undefined) {
+		if (context.typing || !bare(event)) return;
+		let key = event.key.toLowerCase();
+		return SHORTCUTS.find(entry => entry.after === previous && entry.key === key)?.id;
+	}
 	let mod = platform === "mac" ? event.metaKey : event.ctrlKey;
 	let other = platform === "mac" ? event.ctrlKey : event.metaKey;
 	if (other) return;
@@ -237,7 +261,8 @@ export function matchShortcut(
 	// a fallback for dead keys, unidentified keys, and non-ASCII layouts.
 	let physicalFallback = !/^[\x20-\x7e]$/.test(event.key) && !event.shiftKey;
 	for (let entry of SHORTCUTS) {
-		if (entry.display || !!entry.mod !== mod || !!entry.alt !== event.altKey) continue;
+		if (entry.display || entry.after) continue;
+		if (!!entry.mod !== mod || !!entry.alt !== event.altKey) continue;
 		if (!entry.mod && context.typing) continue;
 		// Punctuation needs Shift on some layouts (`.` on AZERTY, `?` nearly everywhere), so
 		// Shift only distinguishes letter chords.

@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { Fragment, useRef, useState } from "react";
 import { SearchIcon } from "@chopin/icons";
 
 import { NavigationDialog } from "./navigation-dialog";
@@ -49,7 +49,14 @@ export function KeyboardShortcutsDialog(
 									<div className="keyboard-shortcuts-row" key={entry.id}>
 										<dt>{entry.label}</dt>
 										<dd className="shortcut-keys">
-											{shortcutKeys(entry.id, platform).map(key => <kbd key={key}>{key}</kbd>)}
+											{shortcutKeys(entry.id, platform).map((key, index) => (
+												<Fragment key={key}>
+													{entry.after && index > 0 && (
+														<span className="shortcut-keys-then">then</span>
+													)}
+													<kbd>{key}</kbd>
+												</Fragment>
+											))}
 										</dd>
 									</div>
 								))}
