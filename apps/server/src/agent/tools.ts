@@ -18,6 +18,7 @@ import {
 	currentPlan,
 	documentSnapshot,
 	EDIT_OPERATIONS_SCHEMA,
+	editSignal,
 	readableView,
 } from "./document-ops";
 import * as Comments from "../comments/service";
@@ -468,23 +469,24 @@ export const documentTools = {
 		}),
 		execute: (raw, { context: { room: context, owner }, abortSignal }) =>
 			answer("edit_plan", async () => {
-				let signals = [abortSignal, owner?.signal, context.turnSignal?.()].filter(
-					(signal): signal is AbortSignal => !!signal,
-				);
-				let signal = signals.length ? AbortSignal.any(signals) : undefined;
-				let document = await documentIdentity(context.plan);
-				let args = Arguments.editPlan(raw);
-				let result = await context.exclusive(async () => {
-					if (signal?.aborted) return { ok: false, reason: "cancelled" };
-					if (implementationActive(context.plan)) return { ok: false, reason: "locked" };
-					let { acting, actingChannel } = context.plan.chat;
-					return applyBlockEdit(context, args, {
-						signal,
-						// A thread in a child is answered by `edit_child`, not by an edit here.
-						acting: actingChannel ? undefined : acting,
+				let { signal, release } = editSignal(owner?.signal, [abortSignal, context.turnSignal?.()]);
+				try {
+					let document = await documentIdentity(context.plan);
+					let args = Arguments.editPlan(raw);
+					let result = await context.exclusive(async () => {
+						if (signal.aborted) return { ok: false, reason: "cancelled" };
+						if (implementationActive(context.plan)) return { ok: false, reason: "locked" };
+						let { acting, actingChannel } = context.plan.chat;
+						return applyBlockEdit(context, args, {
+							signal,
+							// A thread in a child is answered by `edit_child`, not by an edit here.
+							acting: actingChannel ? undefined : acting,
+						});
 					});
-				});
-				return { ...result, document };
+					return { ...result, document };
+				} finally {
+					release();
+				}
 			}),
 	}),
 

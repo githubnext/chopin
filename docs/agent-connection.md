@@ -943,7 +943,10 @@ fields:
   repeated call. Host tools are called with `host-tool-call`; the server
   emits their call and result parts itself.
 - `tool-input-start` may name a host tool (its input streams before the
-  `host-tool-call`) or a declared own tool.
+  `host-tool-call`) or a declared own tool. A `host-tool-call` whose
+  `toolCallId` names no streamed input takes the oldest streamed input of the
+  same tool not yet called, so Chat shows one call however the client names
+  its calls; its `host-tool-result` still carries the call's own `toolCallId`.
 - A failed own tool's `tool-result` may carry a
   [structured tool error](#structured-tool-errors) as its `result`.
 - A successful own tool's `tool-result` may carry the

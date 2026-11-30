@@ -1895,6 +1895,20 @@ document.
 - **Stop Planner.** Clicking **Stop Planner** stops a running turn. With no
   turn running, it releases a kept session that only waits on a question,
   withdrawing that question and posting a note in Chat.
+- **A stop and the edit under way.** A turn stopped by Stop, an orchestrated
+  instruction or a restart lets a document edit it already asked for
+  (`edit_plan`, `edit_child`) finish: it is applied whole or refused on its own
+  terms, never half made, and given up only if it has not reached the
+  document's write 5 seconds (`EDIT_SETTLE_MS`) after the stop. One asked for
+  after the stop is not made. The turn ends once its host tools have settled.
+  Each call's line in Chat says what came of it: a write that settled after
+  the stop reads "Applied before @ana stopped the turn." or "Not applied: @ana
+  stopped the turn.", and a call the turn ended before it reported reads "Not
+  applied: a restart interrupted the turn before the call was made." when its
+  input was still being written, or "No result: … before this call reported
+  one." ("It may have been applied." for a write) once it was made
+  (`cutOff` in `apps/server/src/chat/service.ts`); a transcript a restart left
+  with calls running is read back the same way.
 - **No workflow run cards.** Chopin keeps no workflow runs and shows no run
   cards: a remote client's own work that outlives its turn is the client's to
   report in its replies.
