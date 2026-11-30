@@ -235,6 +235,14 @@ Chat-derived Decision cards first run a `refine` job to produce a crisp question
 
 Answered decisions and accepted comments live in authoritative records inside the sidecar; `<Questionnaire>` and `<Decision>` tags in the document are read-only projections of those records. Document validation lets people move those blocks around while rejecting manual edits or deletions that bypass the record API.
 
+Each card records when it was asked (`askedAt`, Unix seconds) and, for a card a person asked, who (`askedBy`); cards asked before those fields existed have neither.
+
+### Decisions inbox
+
+The Decisions inbox lists every open card (open, or reopened, and still waiting on an answer: the rule the unanswered counts sum) across the documents of the projects in a person's sidebar, children included, archived documents and children of archived parents excluded, and only in repositories GitHub lets them read now. It counts cards, not questions. Each commit stores a per-document summary of the open cards beside the unanswered count (`channel_state.open_cards`), so the list is one query over every document without loading a sidecar or opening a room, ordered newest asked first and paged. Reading a card's full state uses the live room under its queue, or the stored document, and joins nothing.
+
+An answer from the inbox (`POST /api/decisions/:channelId/:cardId/answer`) goes through the same server-side path as orchestrate's `answer` (`answerDecision`): it needs push access and an active document, is fenced by the card's revision and by any unsaved draft exactly as a Save in the document is, so one of two concurrent saves wins and the other is told, and hands a Planner's card nobody waits on to its Planner through `decision_answers`. It opens the document without a member, announces no presence and starts no Planner. Per-person seen marks (`decision_seen`) follow a card's generation, so a reopened card is new again. The routes and types are in `@chopin/protocol/decision-inbox`; `sidebar:cards` on `/ws/sidebar` says when a document's open cards change.
+
 Each card anchors to document text using two mechanisms together:
 
 - a **Yjs relative position** that tracks surrounding edits automatically; and

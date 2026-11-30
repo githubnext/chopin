@@ -288,7 +288,8 @@ describe("decision watch subscriptions", () => {
 			bus,
 		);
 		let github = access({ R_revoked: "denied", R_outage: "unavailable", R_kept: "allowed" });
-		await recheckDecisionWatch(watch, github.authorize, bus);
+		// The socket is told which repositories it no longer hears about.
+		expect(await recheckDecisionWatch(watch, github.authorize, bus)).toEqual(["R_revoked"]);
 		expect([...bus.subscribed].sort()).toEqual(["R_kept", "R_outage"]);
 		expect([...watch.repositories.keys()].sort()).toEqual(["R_kept", "R_outage"]);
 	});

@@ -91,7 +91,10 @@ test("a failed option commit leaves the live and durable card at their prior sha
 		accepted: true,
 		applied: true,
 	});
-	expect(context.broadcasts.slice(broadcasts).map(frame => frame.kind)).toEqual(["question:meta"]);
+	expect(
+		context.broadcasts.slice(broadcasts).map(frame => frame.kind)
+			.filter(kind => !String(kind).startsWith("sidebar:")),
+	).toEqual(["question:meta"]);
 	expect(plan.revision).toBe(revision);
 	expect(room.project(plan.document)).toBe(source);
 	expect(Store.get(plan.questions, id)?.definition.questions[0].options).toHaveLength(1);

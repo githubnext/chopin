@@ -2,6 +2,7 @@ import { finalizeTitleReceipt } from "../title";
 import { SQL } from "bun";
 
 import { documentSlug, documentSlugCandidate } from "../../channels/slug";
+import { sidecarOpenCards } from "../../questions/open-cards";
 import { sidecarUnansweredDecisions } from "../../questions/unanswered";
 import { childSidecarWithoutConversation } from "../child-conversation";
 import { conflict, corrupt, missing, StorageError, unavailable } from "../errors";
@@ -12,6 +13,7 @@ import { PostgresExperimentStore } from "./experiments";
 import { PostgresChatAttachmentStore } from "./chat-attachments";
 import { PostgresImageStore } from "./images";
 import { PostgresDecisionAnswerStore } from "./decision-answers";
+import { PostgresDecisionInboxStore } from "./decision-inbox";
 import { PostgresDocumentVersionStore } from "./versions";
 import { PostgresMachineStore } from "./machines";
 import { PostgresDeferredTurnStore } from "./deferred-turns";
@@ -572,6 +574,10 @@ export class PostgresStorage implements StorageAdapter {
 			this.#sql,
 			(action, execute) => this.#run(action, execute),
 		);
+		this.decisionInbox = new PostgresDecisionInboxStore(
+			this.#sql,
+			(action, execute) => this.#run(action, execute),
+		);
 		this.versions = new PostgresDocumentVersionStore(
 			this.#sql,
 			(action, execute) => this.#run(action, execute),
@@ -814,6 +820,7 @@ export class PostgresStorage implements StorageAdapter {
 	readonly images: PostgresImageStore;
 	readonly chatAttachments: PostgresChatAttachmentStore;
 	readonly decisionAnswers: PostgresDecisionAnswerStore;
+	readonly decisionInbox: PostgresDecisionInboxStore;
 	readonly versions: PostgresDocumentVersionStore;
 	readonly machines: PostgresMachineStore;
 	readonly plannerHolds: PostgresPlannerLinkHoldStore;
@@ -1029,11 +1036,12 @@ export class PostgresStorage implements StorageAdapter {
 			input.now,
 		);
 		await transaction`
-			INSERT INTO channel_state (channel_id, sidecar, unanswered_decisions)
+			INSERT INTO channel_state (channel_id, sidecar, unanswered_decisions, open_cards)
 			VALUES (
 				${input.id},
 				${input.initial ? JSON.stringify(input.initial.sidecar) : "null"}::jsonb,
-				${sidecarUnansweredDecisions(input.initial?.sidecar)}
+				${sidecarUnansweredDecisions(input.initial?.sidecar)},
+				${JSON.stringify(sidecarOpenCards(input.initial?.sidecar))}::text::jsonb
 			)
 		`;
 		if (input.initial) {
@@ -1837,7 +1845,8 @@ export class PostgresStorage implements StorageAdapter {
 					UPDATE channel_state
 					SET
 						sidecar = ${JSON.stringify(input.sidecar)}::jsonb,
-						unanswered_decisions = ${sidecarUnansweredDecisions(input.sidecar)}
+						unanswered_decisions = ${sidecarUnansweredDecisions(input.sidecar)},
+						open_cards = ${JSON.stringify(sidecarOpenCards(input.sidecar))}::text::jsonb
 					WHERE channel_id = ${input.channelId}
 				`;
 				}
@@ -2033,7 +2042,8 @@ export class PostgresStorage implements StorageAdapter {
 					UPDATE channel_state
 					SET
 						sidecar = ${JSON.stringify(input.sidecar)}::jsonb,
-						unanswered_decisions = ${sidecarUnansweredDecisions(input.sidecar)}
+						unanswered_decisions = ${sidecarUnansweredDecisions(input.sidecar)},
+						open_cards = ${JSON.stringify(sidecarOpenCards(input.sidecar))}::text::jsonb
 					WHERE channel_id = ${input.channelId}
 				`;
 				await transaction`

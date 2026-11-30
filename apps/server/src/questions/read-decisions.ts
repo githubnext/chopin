@@ -188,22 +188,24 @@ function openLookup(
 	return id => {
 		let stored = byId.get(id);
 		if (!stored) return undefined;
-		let definition = Question.identified(stored.definition);
-		let draftInProgress = false;
-		try {
-			let model = Question.restore(stored.model, definition);
-			Question.upgrade(model, definition);
-			let drafts = Question.read(model, definition);
-			draftInProgress = !isCardDraftUntouched(definition, drafts);
-		} catch {
-			draftInProgress = false;
-		}
 		return {
-			definition,
+			definition: Question.identified(stored.definition),
 			revision: stored.revision,
-			draftInProgress,
+			draftInProgress: storedDraftInProgress(stored),
 		};
 	};
+}
+
+/** Whether a stored card's shared draft holds an unsaved answer. A malformed draft holds none. */
+export function storedDraftInProgress(stored: Pick<StoredOpen, "definition" | "model">): boolean {
+	try {
+		let definition = Question.identified(stored.definition);
+		let model = Question.restore(stored.model, definition);
+		Question.upgrade(model, definition);
+		return !isCardDraftUntouched(definition, Question.read(model, definition));
+	} catch {
+		return false;
+	}
 }
 
 function historyAnswers(

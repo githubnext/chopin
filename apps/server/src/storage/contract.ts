@@ -5,6 +5,7 @@ import { experimentContract } from "./experiment-contract";
 import { chatAttachmentContract } from "./chat-attachment-contract";
 import { imageContract } from "./image-contract";
 import { decisionAnswerContract } from "./decision-answer-contract";
+import { decisionInboxContract } from "./decision-inbox-contract";
 import { deletionContract } from "./deletion-contract";
 import { versionContract } from "./version-contract";
 import { machineContract } from "./machine-contract";
@@ -60,6 +61,7 @@ export function storageContract(name: string, factory: Factory): void {
 	imageContract(name, factory);
 	chatAttachmentContract(name, factory);
 	decisionAnswerContract(name, factory);
+	decisionInboxContract(name, factory);
 	deletionContract(name, factory);
 	versionContract(name, factory);
 	machineContract(name, factory);

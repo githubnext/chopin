@@ -54,7 +54,13 @@ function cardStatus(record: Record): Wire.CardStatus {
 	return record.status;
 }
 
-export function meta(plan: Plan, record: Record): Wire.CardMeta {
+/** What a card's meta reads of its document, a live room's or one read from storage. */
+export type MetaSource = Pick<
+	Plan,
+	"questions" | "conversationPlan" | "conversationPlanJobs" | "conversationPlanPendingEffects"
+>;
+
+export function meta(plan: MetaSource, record: Record): Wire.CardMeta {
 	let prose = record.prose ?? [];
 	let decided = record.status === "answered";
 	let suggested = Store.get(plan.questions, record.id)?.suggested;

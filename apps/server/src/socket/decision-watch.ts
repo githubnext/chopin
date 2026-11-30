@@ -192,22 +192,26 @@ export function unwatchDecisions(
 	}
 }
 
+/** Checks every watched repository again and drops those now denied, answering which. */
 export async function recheckDecisionWatch(
 	watch: DecisionWatch,
 	authorize: RepositoryAuthorizer,
 	topics: WatchTopics,
-): Promise<void> {
+): Promise<string[]> {
 	let current = [...watch.repositories.values()];
 	let results = await Promise.all(
 		current.map(repository =>
 			authorize(repository).catch((): AuthorizationResult => "unavailable")
 		),
 	);
+	let dropped: string[] = [];
 	current.forEach((repository, index) => {
 		if (results[index] !== "denied" || watch.released) return;
 		if (watch.repositories.get(repository.repositoryId) !== repository) return;
 		drop(watch, repository.repositoryId, topics);
+		dropped.push(repository.repositoryId);
 	});
+	return dropped;
 }
 
 export function releaseDecisionWatch(watch: DecisionWatch, topics: WatchTopics): void {

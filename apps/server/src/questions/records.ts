@@ -49,6 +49,8 @@ export function normalizeRecord(raw: unknown): Record {
 		&& value.origin !== "conversation" && value.origin !== "human"
 	) invalid();
 	if (Object.hasOwn(value, "threadId")) text(value.threadId, dialectLimits.MAX_ID);
+	if (Object.hasOwn(value, "askedAt")) unix(value.askedAt);
+	if (Object.hasOwn(value, "askedBy")) text(value.askedBy);
 	if (Object.hasOwn(value, "owner")) text(value.owner);
 	if (Object.hasOwn(value, "decidedAt")) unix(value.decidedAt);
 	if (Object.hasOwn(value, "choices")) choices(value.choices, known);
