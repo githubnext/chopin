@@ -2022,21 +2022,28 @@ Each call takes one `operation`:
   document's Chat (or only to `targets` matched by `id` or `url`) as the person's
   message, as `invoke_planner` does, and interrupts and sends rather than
   steering: an idle or stopped Planner starts on it at once; a running turn no
-  person asked for in that document (one Chopin started itself, a background
-  job, or one an earlier orchestrated instruction or `create_document`
-  instruction started) is stopped exactly as Stop stops it, keeping what it
-  wrote, with a Chat line saying the instruction from this document stopped it,
-  and the instruction starts as the next turn (`started: true, interrupted:
-  true`). A person's own request there (their message, `invoke_planner` call,
-  Retry, comment note or Build) is never cut short: the instruction waits right
-  behind it, or behind a person's turn or earlier instruction already waiting to
-  start next, and starts when that ends (`started: false, queued: true`). Chopin
-  waits up to 30 seconds (`INTERRUPT_MS`) for a stopped turn to end; one that has
-  not keeps the instruction in place to start the moment it does (`started:
-  false, pending: true, reason: "interrupt-pending"`). None of these needs
-  instructing again. One call reaches each document once, so it never stops a
-  turn it started itself. Any target not created from this document is returned
-  in `unknown`.
+  person asked for in that document (one Chopin started itself, an
+  `invoke_planner as: "system"` follow-up, a background job, or one another
+  document's orchestrated or `create_document` instruction started) is stopped
+  exactly as Stop stops it, keeping what it wrote, with a Chat line saying the
+  instruction from this document stopped it, and the instruction starts as the
+  next turn (`started: true, interrupted: true`). A person's own request there
+  (their message, a person's `invoke_planner` call, Retry, comment note or
+  Build, or a turn a person's message was given to) is never cut short: the
+  instruction waits right behind it, or behind a person's turn or earlier
+  instruction already waiting, and starts when that ends (`started: false,
+  queued: true`); a person's message sent while an instruction waits to start
+  goes ahead of it. Instructions from one document run in the order sent: one
+  never stops the turn an earlier one from the same document started, nor
+  starts ahead of an earlier one waiting. Chopin's own turns are stopped at most
+  three times in a row; the next is let finish, with the instruction right after
+  it. Chopin waits up to 30 seconds (`INTERRUPT_MS`) for the turn ahead of an
+  instruction to end; one that has not keeps the instruction in place to start
+  the moment it does (`started: false, pending: true, reason:
+  "interrupt-pending"`). None of these needs instructing again. An instruction
+  the Chat lets go of before it starts (the document closes, a save fails, or
+  the process stops) is said in that Chat not to have been read. Any target not
+  created from this document is returned in `unknown`.
 - **`build`** starts builds across all or named (`targets`) created documents
   through the shared `build_plan` core (`draftIfNeeded` default `true`,
   `requireSettledDecisions` default `false`, `retry`, `rebuild`), returning

@@ -339,18 +339,19 @@ test("invoke_planner on a child that no longer belongs to its root fails closed"
 	expect(released()).toBe(opened.length);
 });
 
-test("an orchestrated instruction routed to a root stops the turn an earlier one started there, starts next, and lets the room go only once its own turn ends", async () => {
+test("an orchestrated instruction routed to a root stops the turn another document's instruction started there, starts next, and lets the room go only once its own turn ends", async () => {
 	let { invoke, released, root, turns } = await routed();
 	let placements: Chat.Placed[] = [];
-	let orchestrated = {
-		from: "Whole app",
+	let from = (title: string) => ({
+		source: `doc:${title}`,
+		from: title,
 		interrupt: (placed: Chat.Placed) => void placements.push(placed),
-	};
-	expect(await invoke(root.channel.id, undefined, { instruction: "First", orchestrated }))
-		.toBeUndefined();
+	});
+	let first = { instruction: "First", orchestrated: from("Launch plan") };
+	expect(await invoke(root.channel.id, undefined, first)).toBeUndefined();
 	await turns.started(1);
-	expect(await invoke(root.channel.id, undefined, { instruction: "Second", orchestrated }))
-		.toBeUndefined();
+	let second = { instruction: "Second", orchestrated: from("Whole app") };
+	expect(await invoke(root.channel.id, undefined, second)).toBeUndefined();
 	expect(placements).toMatchObject([
 		{ kind: "next", interrupted: false },
 		{ kind: "next", interrupted: true },

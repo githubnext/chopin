@@ -336,6 +336,10 @@ describe("orchestrate", () => {
 			"Whole app",
 			"Whole app",
 		]);
+		expect(invoked.map(invocation => invocation.orchestrated?.source)).toEqual([
+			context.source.id,
+			context.source.id,
+		]);
 		expect(invoked.every(invocation => typeof invocation.orchestrated?.interrupt === "function"))
 			.toBe(true);
 	});
@@ -344,7 +348,10 @@ describe("orchestrate", () => {
 		let context = await fixture();
 		await context.open(piece("login-page", "Login", "Draft the login page."));
 		expect(context.invocations).toHaveLength(1);
-		expect(context.invocations[0]!.orchestrated).toEqual({ from: "Whole app" });
+		expect(context.invocations[0]!.orchestrated).toEqual({
+			source: context.source.id,
+			from: "Whole app",
+		});
 	});
 
 	test("instruct reaches only the named documents this one created, and names any it did not", async () => {
@@ -423,7 +430,8 @@ describe("orchestrate", () => {
 				url: cart!.url,
 				started: false,
 				queued: true,
-				message: "Its Planner starts an earlier instruction first; this one starts right after it.",
+				message:
+					"Its Planner finishes an earlier instruction first; this one starts right after it.",
 			},
 			{ id: checkout!.id, title: "Checkout", url: checkout!.url, started: true },
 			{ id: login!.id, title: "Login", url: login!.url, started: true, interrupted: true },

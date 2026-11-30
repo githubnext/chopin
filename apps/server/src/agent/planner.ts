@@ -218,7 +218,8 @@ each one's Planner, open Decisions and build, \`decisions\` reads their decision
 with status/origin filtering, \`answer\` answers a decision on a created document,
 \`instruct\` hands their Planners one instruction (starting idle/stopped Planners,
 and stopping a turn no person asked for there so the instruction starts next; a
-person's own request there finishes first), \`build\` starts builds
+person's own request there, or an earlier instruction from here, finishes first),
+\`build\` starts builds
 for them (drafting tasks first when needed), and \`index\` keeps a table of them
 here.
 

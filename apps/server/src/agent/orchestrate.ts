@@ -115,8 +115,9 @@ export const ORCHESTRATE_SCHEMA = {
 				+ "answers one decision on a created `target` document; `instruct` sends `instruction` "
 				+ "to their Planners as the person's message (a stopped or idle Planner starts on it; a "
 				+ "turn no person asked for there is stopped, as Stop would, and the instruction starts "
-				+ "next; a person's own request there finishes first, with the instruction right behind "
-				+ "it); `build` starts builds (drafting tasks first when needed) "
+				+ "next; a person's own request there, or an earlier instruction from this document, "
+				+ "finishes first, with the instruction right behind it); `build` starts builds (drafting "
+				+ "tasks first when needed) "
 				+ "across created documents; `index` writes or refreshes their table in this document.",
 		},
 		documents: {
@@ -736,7 +737,11 @@ async function instruct(
 					user: auth.user,
 					...(auth.session ? { session: auth.session } : {}),
 					instruction: args.instruction,
-					orchestrated: { from: source.title, interrupt: where => placed = where },
+					orchestrated: {
+						source: source.id,
+						from: source.title,
+						interrupt: where => placed = where,
+					},
 				});
 			} catch (err) {
 				console.error("[chat] instructing a created document's Planner failed:", err);
@@ -752,7 +757,7 @@ async function instruct(
 			if (placed?.kind === "queued") {
 				let message = placed.behind
 					? `Its Planner is answering @${placed.behind} first; the instruction starts right after.`
-					: "Its Planner starts an earlier instruction first; this one starts right after it.";
+					: "Its Planner finishes an earlier instruction first; this one starts right after it.";
 				return known({ ...shown, started: false, queued: true, message });
 			}
 			if (!placed) return known({ ...shown, started: true });

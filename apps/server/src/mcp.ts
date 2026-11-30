@@ -642,8 +642,9 @@ export const TOOLS: Tool[] = [
 			+ "open Decisions, and build states; `decisions` reads decisions across created documents "
 			+ "with optional status/origin filters; `answer` settles one decision on a created target "
 			+ "document with Planner parity; `instruct` starts stopped Planners and stops a turn no "
-			+ "person asked for there, so the instruction starts next (a person's own request "
-			+ "finishes first, with it right behind); `build` starts builds (drafting first when "
+			+ "person asked for there, so the instruction starts next (a person's own request, or an "
+			+ "earlier instruction from the same document, finishes first, with it right behind); "
+			+ "`build` starts builds (drafting first when "
 			+ "needed); `index` writes or refreshes the table in the source document. Strictly "
 			+ "contained to direct unarchived same-repository top-level documents created from `id`.",
 		inputSchema: {

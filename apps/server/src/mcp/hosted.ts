@@ -1376,7 +1376,7 @@ export function hosted(
 								user: caller.user,
 								...(session ? { session } : {}),
 								instruction: req.arguments.instruction,
-								orchestrated: { from: source.title },
+								orchestrated: { source: source.id, from: source.title },
 							});
 							if (code) {
 								let message = code === "planner-busy"

@@ -1,8 +1,8 @@
 /**
  * An instruction another document's orchestration sends interrupts and sends: a turn no person
- * asked for in this document is stopped, as Stop stops it, and the instruction starts next as its
- * own turn, never given to the turn mid-run. A person's own request is never cut short: the
- * instruction waits right behind it.
+ * asked for in this document, and no earlier instruction from the same document started, is
+ * stopped, as Stop stops it, and the instruction starts next as its own turn, never given to the
+ * turn mid-run. A person's own request is never cut short: the instruction waits right behind it.
  */
 import { expect, test } from "bun:test";
 import { ulid } from "@chopin/dialect";
@@ -15,13 +15,22 @@ import type { Socket } from "../wire";
 installJobCleanup();
 
 const STOPPED = "@bo's instruction from Whole app stopped the turn.";
+const UNREAD = "chopin did not read @bo's message. Send it again to ask.";
 
 function speaking(handle: string): Socket {
 	return { data: { handle, principalId: `U_${handle}` }, send() {} } as unknown as Socket;
 }
 
-/** Sends `text` as Whole app's orchestration does, from @bo, and says where Chat placed it. */
-async function instruct(h: ReturnType<typeof harness>, text: string) {
+/**
+ * Sends `text` as the orchestration of the document titled `from` does, from @bo, and says where
+ * Chat placed it and, through `delivered`, whether it reached a turn.
+ */
+async function instruct(
+	h: ReturnType<typeof harness>,
+	text: string,
+	from = "Whole app",
+	delivered?: (outcome: Chat.Reached) => void,
+) {
 	let placed: Chat.Placed | undefined;
 	let code = await Chat.invoke(
 		h.context,
@@ -31,9 +40,17 @@ async function instruct(h: ReturnType<typeof harness>, text: string) {
 		undefined,
 		undefined,
 		undefined,
-		{ entryId: ulid(), orchestrated: { from: "Whole app", interrupt: where => placed = where } },
+		{
+			entryId: ulid(),
+			...(delivered ? { delivered } : {}),
+			orchestrated: { source: `doc:${from}`, from, interrupt: where => placed = where },
+		},
 	);
 	return { code, placed };
+}
+
+function next(placed: Chat.Placed | undefined): Promise<boolean> {
+	return (placed as Extract<Chat.Placed, { kind: "next" }>).started;
 }
 
 /** Keeps the running turn's session from closing until `release()`, so a stopped turn lingers. */
@@ -167,9 +184,9 @@ test("a person's message already waiting to start keeps its place, and the instr
 	await finish(h);
 });
 
-test("an instruction keeps its place to start next until the turn it stopped ends, a later one waits behind it, and an earlier instruction's turn is stopped like any no person asked for", async () => {
+test("an instruction keeps its place to start next until the turn it stopped ends, a later one waits behind it, and an earlier instruction from another document is stopped like any no person asked for", async () => {
 	let h = harness();
-	let first = await instruct(h, "Draft the plan.");
+	let first = await instruct(h, "Draft the plan.", "Launch plan");
 	await until(() => h.prompts.length === 1);
 	expect(first.placed).toMatchObject({ kind: "next", interrupted: false });
 	let stopping = holdClose(h);
@@ -177,11 +194,11 @@ test("an instruction keeps its place to start next until the turn it stopped end
 	let second = await instruct(h, "Add rate limiting.");
 	expect(second.placed).toMatchObject({ kind: "next", interrupted: true });
 	expect(h.aborts()).toBe(1);
-	let third = await instruct(h, "Add an audit log.");
+	let third = await instruct(h, "Add an audit log.", "Launch plan");
 	expect(third.placed).toEqual({ kind: "queued" });
 
 	let began = false;
-	void (second.placed as Extract<Chat.Placed, { kind: "next" }>).started.then(() => began = true);
+	void next(second.placed).then(() => began = true);
 	await Bun.sleep(20);
 	expect(began).toBe(false);
 	expect(h.prompts).toHaveLength(1);
@@ -195,6 +212,262 @@ test("an instruction keeps its place to start next until the turn it stopped end
 	expect(h.prompts[2]).toBe("@bo: Add an audit log.");
 	await finish(h);
 	expect(h.chat.entries.filter(entry => entry.text === STOPPED)).toHaveLength(1);
+});
+
+test("instructions from one document run in the order sent: a later one never stops the turn an earlier one started", async () => {
+	let h = harness();
+	await instruct(h, "Draft the plan.");
+	await until(() => h.prompts.length === 1);
+	let { placed } = await instruct(h, "Add rate limiting.");
+	expect(placed).toEqual({ kind: "queued" });
+	await Bun.sleep(10);
+	expect(h.aborts()).toBe(0);
+
+	h.emit("session.idle");
+	await until(() => h.prompts.length === 2);
+	expect(h.prompts[1]).toBe("@bo: Add rate limiting.");
+	await finish(h);
+	expect(h.chat.entries.map(entry => entry.text)).not.toContain(STOPPED);
+});
+
+test("a later instruction never starts ahead of an earlier one waiting, though the turn ahead of them is stopped", async () => {
+	let h = harness();
+	await Chat.send(h.context, socket(), member("@chopin plan the rollout"));
+	await until(() => h.prompts.length === 1);
+	expect((await instruct(h, "Add rate limiting.", "Launch plan")).placed).toEqual({
+		kind: "queued",
+		behind: "ana",
+	});
+	let stopping = holdClose(h);
+	await Chat.abort(h.context, speaking("ana"));
+
+	expect((await instruct(h, "Add an audit log.")).placed).toEqual({ kind: "queued" });
+	stopping.release();
+	await until(() => h.prompts.length === 2);
+	expect(h.prompts[1]).toBe("@bo: Add rate limiting.");
+	h.emit("session.idle");
+	await until(() => h.prompts.length === 3);
+	expect(h.prompts[2]).toBe("@bo: Add an audit log.");
+	await finish(h);
+});
+
+test("a person's message given to an orchestrated turn makes it theirs: another document's instruction waits behind it, and the message is not lost", async () => {
+	let h = harness();
+	await instruct(h, "Draft the plan.", "Launch plan");
+	await until(() => h.prompts.length === 1);
+	await Chat.send(h.context, socket(), member("@chopin also cover the rollback"));
+	await until(() => h.steered.length === 1);
+	expect(h.steered).toEqual(["@ana: also cover the rollback"]);
+
+	let { placed } = await instruct(h, "Add rate limiting.");
+	expect(placed).toEqual({ kind: "queued", behind: "ana" });
+	await Bun.sleep(10);
+	expect(h.aborts()).toBe(0);
+	expect(h.chat.entries.map(entry => entry.text)).not.toContain(STOPPED);
+
+	h.emit("session.idle");
+	await until(() => h.prompts.length === 2);
+	expect(h.prompts[1]).toBe("@bo: Add rate limiting.");
+	await finish(h);
+});
+
+for (let steers of [true, false]) {
+	test(
+		`a person's message goes ahead of an instruction waiting to start next, on ${
+			steers ? "a harness that takes input mid-run" : "one that takes none"
+		}, and the instruction starts right after it`,
+		async () => {
+			let h = harness();
+			if (!steers) takesNoInput(h);
+			await Chat.instruct(h.context, "ana", "Tidy the plan.", "");
+			await until(() => h.prompts.length === 1);
+			let stopping = holdClose(h);
+			let { placed } = await instruct(h, "Add rate limiting.");
+			expect(placed).toMatchObject({ kind: "next", interrupted: true });
+
+			let frames: Array<{ kind: string }> = [];
+			let sent = {
+				data: { handle: "cy", principalId: "U_cy" },
+				send: (raw: string) => frames.push(JSON.parse(raw)),
+			} as unknown as Socket;
+			await Chat.send(h.context, sent, member("@chopin keep it short"));
+			expect(frames).toEqual([expect.objectContaining({ kind: "chat:send" })]);
+
+			stopping.release();
+			await until(() => h.prompts.length === 2);
+			expect(h.prompts[1]).toBe("@cy: keep it short");
+			expect(h.steered).toEqual([]);
+			h.emit("session.idle");
+			await until(() => h.prompts.length === 3);
+			expect(h.prompts[2]).toBe("@bo: Add rate limiting.");
+			expect(await next(placed)).toBe(true);
+			await finish(h);
+		},
+	);
+}
+
+test("Chopin's own turns are stopped three times in a row at most; the next is let finish, with the instruction right after it", async () => {
+	let h = harness();
+	let started = async () => {
+		let count = h.prompts.length;
+		await until(() => h.prompts.length === count + 1);
+	};
+	let tidy = async () => {
+		let turn = started();
+		await Chat.instruct(h.context, "ana", "Tidy the plan.", "");
+		await turn;
+	};
+	for (let round = 1; round <= 3; round++) {
+		await tidy();
+		let turn = started();
+		let { placed } = await instruct(h, `Change ${round}.`, `Doc ${round}`);
+		expect(placed).toMatchObject({ kind: "next", interrupted: true });
+		await turn;
+		await finish(h);
+	}
+	expect(h.aborts()).toBe(3);
+
+	await tidy();
+	let { placed } = await instruct(h, "Change 4.", "Doc 4");
+	expect(placed).toMatchObject({ kind: "next", interrupted: false });
+	await Bun.sleep(10);
+	expect(h.aborts()).toBe(3);
+	let turn = started();
+	h.emit("session.idle");
+	await turn;
+	expect(h.prompts.at(-1)).toBe("@bo: Change 4.");
+	await finish(h);
+
+	// One that ran to its end lets the next be stopped again.
+	await tidy();
+	turn = started();
+	expect((await instruct(h, "Change 5.", "Doc 5")).placed).toMatchObject({
+		kind: "next",
+		interrupted: true,
+	});
+	await turn;
+	await finish(h);
+	expect(h.aborts()).toBe(4);
+});
+
+test("an automatic follow-up an MCP caller asked for is not a person's own request: an instruction stops it", async () => {
+	let h = harness();
+	expect(
+		await Chat.invoke(
+			h.context,
+			{ id: "U_ana", login: "ana" },
+			"Update the document from the run.",
+			undefined,
+			undefined,
+			undefined,
+			"Automatic follow-up requested by @ana.",
+		),
+	).toBeUndefined();
+	await until(() => h.prompts.length === 1);
+	let { placed } = await instruct(h, "Add rate limiting.");
+	expect(placed).toMatchObject({ kind: "next", interrupted: true });
+	await until(() => h.prompts.length === 2);
+	expect(h.prompts[1]).toBe("@bo: Add rate limiting.");
+	await finish(h);
+});
+
+test("an instruction sent while an automatic follow-up's notice is still being saved stops that turn once it runs", async () => {
+	let h = harness();
+	let saving = Promise.withResolvers<void>();
+	let persist = h.context.persist;
+	h.context.persist = async chat => {
+		await saving.promise;
+		await persist(chat);
+	};
+	let followUp = Chat.invoke(
+		h.context,
+		{ id: "U_ana", login: "ana" },
+		"Update the document from the run.",
+		undefined,
+		undefined,
+		undefined,
+		"Automatic follow-up requested by @ana.",
+	);
+	await until(() => h.chat.busy);
+	let instructing = instruct(h, "Add rate limiting.");
+	saving.resolve();
+	expect(await followUp).toBeUndefined();
+	expect((await instructing).placed).toMatchObject({ kind: "next", interrupted: true });
+	await until(() => h.prompts.includes("@bo: Add rate limiting."));
+	// The follow-up was stopped before it reached the model.
+	expect(h.prompts).toEqual(["@bo: Add rate limiting."]);
+	expect(h.chat.entries.map(entry => entry.text)).toEqual([
+		"Automatic follow-up requested by @ana.",
+		"Add rate limiting.",
+		STOPPED,
+	]);
+	await finish(h);
+});
+
+test("an instruction whose entry was saved as the process began stopping starts nothing and is said unread", async () => {
+	let h = harness();
+	await Chat.instruct(h.context, "ana", "Tidy the plan.", "");
+	await until(() => h.prompts.length === 1);
+	let saving = Promise.withResolvers<void>();
+	let persist = h.context.persist;
+	h.context.persist = async chat => {
+		await saving.promise;
+		await persist(chat);
+	};
+	let instructing = instruct(h, "Add rate limiting.");
+	await until(() => h.chat.entries.some(entry => entry.text === "Add rate limiting."));
+	Chat.holdStarts();
+	try {
+		saving.resolve();
+		let { code, placed } = await instructing;
+		expect(code).toBeUndefined();
+		expect(placed).toMatchObject({ kind: "next", interrupted: false });
+		expect(await next(placed)).toBe(false);
+		await until(() => h.chat.entries.at(-1)?.text === UNREAD);
+		expect(h.aborts()).toBe(0);
+	} finally {
+		Chat.holdStarts(false);
+	}
+	await finish(h);
+});
+
+test("closing the Chat lets go of an instruction waiting behind a person, saying it was not read", async () => {
+	let h = harness();
+	await Chat.send(h.context, socket(), member("@chopin plan the rollout"));
+	await until(() => h.prompts.length === 1);
+	let heard: Chat.Reached[] = [];
+	let { placed } = await instruct(
+		h,
+		"Add rate limiting.",
+		"Whole app",
+		outcome => heard.push(outcome),
+	);
+	expect(placed).toEqual({ kind: "queued", behind: "ana" });
+	await Chat.close(h.chat);
+	expect(heard).toEqual(["unread"]);
+	expect(h.chat.waiting).toEqual([]);
+	expect(h.chat.entries.at(-1)?.text).toBe(UNREAD);
+	expect(h.prompts).toHaveLength(1);
+});
+
+test("a Chat whose turn could not be saved lets go of an instruction waiting behind it, and says so", async () => {
+	let h = harness();
+	await Chat.send(h.context, socket(), member("@chopin plan the rollout"));
+	await until(() => h.prompts.length === 1);
+	let heard: Chat.Reached[] = [];
+	await instruct(h, "Add rate limiting.", "Whole app", outcome => heard.push(outcome));
+	h.context.persist = async () => {
+		throw new Error("storage is down");
+	};
+	h.emit("session.idle");
+	await until(() => h.chat.closed);
+	expect(heard).toEqual(["unread"]);
+	expect(
+		h.frames.filter(frame => frame.kind === "chat:message").map(frame =>
+			(frame.entry as { text: string }).text
+		),
+	).toContain(UNREAD);
+	expect(h.prompts).toHaveLength(1);
 });
 
 test("a background job gives way to the instruction, as to a person's message", async () => {
