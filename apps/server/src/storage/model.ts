@@ -1090,6 +1090,53 @@ export type PlannerHeldSession = {
 	 * or replaces it when the client resumes. An id, not a credential.
 	 */
 	aiLaunchId?: string;
+	/**
+	 * A turn the client was running when the process restarted and was told to keep running
+	 * (`turn-handover`): what the next process needs to adopt it once, or to end it honestly. Consumed
+	 * by the process that rebuilds the hold, which rewrites the row without it before anything else.
+	 */
+	turn?: PlannerHeldTurn;
+};
+
+/** A write host call of a handed-over turn and what came of it, as its client is to be told. */
+export type PlannerDecidedCall = {
+	/** The client's id for the call. */
+	toolCallId: string;
+	/** The id Chat files the call's row under. */
+	call: string;
+	toolName: string;
+	output: JsonValue;
+	isError?: boolean;
+};
+
+/** A read host call of a handed-over turn whose result may not have reached its client. */
+export type PlannerOwedRead = {
+	toolCallId: string;
+	call: string;
+	toolName: string;
+	input: string;
+};
+
+export type PlannerHeldTurn = {
+	/** The link turn's id, as the client knows it. */
+	id: string;
+	/** The last frame of the turn the process applied. */
+	after: number;
+	/** How long the client was told to keep the turn for after the close. */
+	withinMs: number;
+	/** Every write the turn called, with its outcome, those an earlier process decided included. */
+	decided: PlannerDecidedCall[];
+	/** Reads to run again on adoption: their results may not have reached the client. */
+	rerun: PlannerOwedRead[];
+	/** Every host call id the turn used, so a frame sent again cannot run one twice. */
+	hostIds: string[];
+	/** The client's own tools the turn offered, and the calls of them it made. */
+	own: string[];
+	ownCalls: string[];
+	/** Host tools whose input the client streamed and had not called yet: the input's id and tool. */
+	inputs?: [string, string][];
+	/** What Chat needs to go on with the turn (`chat/handover.ts`): ids and small values only. */
+	chat?: JsonValue;
 };
 
 /**

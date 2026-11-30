@@ -107,6 +107,7 @@ import { cut } from "./handover/cut";
 import { acquireWhenFree } from "./handover/lease-wait";
 import { abandonable, Requests } from "./handover/requests";
 import { finishTurns } from "./handover/turns";
+import { handedTurn, handedTurnChannels } from "./harness/remote/handed-turns";
 import { Readiness, registerHealthRoutes } from "./http/health";
 import { registerMachinesPath } from "./http/machines-path";
 import { Router } from "./http/router";
@@ -1288,6 +1289,54 @@ async function resumeLine(channelId: string, threads = false): Promise<void> {
 	Chat.resume(context);
 	// A thread's line starts once its thread is loaded, which loading the threads does.
 	if (threads) await Threads.loadLines(context);
+}
+
+/**
+ * Opens every document whose running turn the process before handed over (`turn-handover`), so its
+ * Chat holds the turn open for its client before anything waiting in its line can start, and keeps
+ * the document open until the turn has ended, taken back or not. Resolves once each is held open.
+ */
+async function adoptHandedTurns(): Promise<void> {
+	if (!config.agent || !writerLease.held) return;
+	for (let id of handedTurnChannels()) {
+		if (deletingChannels.has(id) || archivingChannels.has(id)) {
+			handedTurn(id)?.end("ended");
+			continue;
+		}
+		await withDocumentTransition(id, async () => {
+			await Rooms.get(id)?.closing;
+			let held = Rooms.hold(id);
+			let ending: Promise<void>;
+			try {
+				await plan(held.room, server);
+				let channel = await storage.channels.get(id);
+				if (!channel) throw new Error("the document is gone");
+				// Its default branch is read with the owner's login, once the client is back.
+				let context = conversation(held.room, undefined, {
+					id: channel.repositoryId,
+					owner: channel.repositoryOwner,
+					name: channel.repositoryName,
+					defaultBranch: "",
+				});
+				ending = Chat.adopt(context, async () => {
+					let binding = await ownerBindings?.resolve(id);
+					binding?.release();
+					return binding?.repository;
+				});
+			} catch (err) {
+				held.release();
+				evict(held.room);
+				throw err;
+			}
+			void ending.finally(() => {
+				held.release();
+				evict(held.room);
+			});
+		}).catch(err => {
+			console.error(`chopin: could not hold open the turn handed over in ${id} -`, err);
+			handedTurn(id)?.end("ended");
+		});
+	}
 }
 
 /**
@@ -2639,8 +2688,32 @@ let leaseWait: AbortController | undefined;
  * What a person reads when a restart ends a reply that was running, and what Chat records.
  * It does not say who the reply was from, and it says what to do.
  */
-const INTERRUPTED_REPLY =
-	"A restart interrupted this reply, and it was not run again. Ask again if you still want it.";
+const INTERRUPTED_REPLY = Chat.RESTART_INTERRUPTED;
+
+/**
+ * How long a client keeps a turn handed over (`turn-handover`) for the next process to take back,
+ * after its link closes. The next process waits at least as long, and at least its hand-over window.
+ */
+const TURN_HANDOVER_WITHIN_MS = 30_000;
+
+/**
+ * Hands a document's running turn to the next process instead of cutting it off, where its client
+ * offered `turn-handover`, and writes it into the document's link hold while this process still
+ * holds the writer lease (`Chat.handTurnOver`). Says whether it did; one it did not is cut off.
+ */
+async function handOverTurn(chat: Chat.Chat): Promise<boolean> {
+	let room = Rooms.all().find(each => each.plan?.chat === chat);
+	let opened = room?.plan;
+	let attachments = plannerAttachments;
+	if (!room || !opened || !attachments || config.auth.local) return false;
+	let id = room.id;
+	return await Chat.handTurnOver(
+		{ chat, server, room: id, persist: () => Service.persist(opened) },
+		() => attachments.keepHandedTurn(id),
+		TURN_HANDOVER_WITHIN_MS,
+		INTERRUPTED_REPLY,
+	);
+}
 
 /** The agent link a socket carries, if it carries one. */
 function agentLinkOf(ws: ServerWebSocket<unknown>) {
@@ -2692,6 +2765,7 @@ function drain(graceful: boolean): Promise<void> {
 					settled: Chat.settled,
 					// So the link a turn runs through withdraws no question when the turn is cut off.
 					beforeInterrupt: () => plannerAttachments?.shutdown(),
+					handOver: handOverTurn,
 				}, { waitMs: handover.turnWaitMs })
 			);
 			let settling = await Promise.allSettled(
@@ -4526,8 +4600,12 @@ try {
 		void fillOpenCardSummaries().catch(err =>
 			console.error("chopin: could not fill open decision summaries -", err)
 		);
-		// Messages an earlier process kept waiting in line, through a restart or a hand-over.
-		void resumeWaitingChats().catch(err =>
+		// Turns an earlier process handed over are held open first, so nothing waiting in their
+		// Chats' lines starts beside them; then the messages an earlier process kept waiting in line,
+		// through a restart or a hand-over.
+		void adoptHandedTurns().catch(err =>
+			console.error("chopin: could not hold open the turns an earlier process handed over -", err)
+		).then(() => resumeWaitingChats()).catch(err =>
 			console.error("chopin: could not start the messages an earlier process kept waiting -", err)
 		);
 		// Holds are rebuilt and runs recovered: an AI launch an earlier process left with no run or

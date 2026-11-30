@@ -22,6 +22,7 @@
 import { LINK_CLOSE } from "@chopin/agent-link";
 
 import { GitHubError } from "../../github/client";
+import { forgetHandedTurn, HandedTurn, handedTurn, registerHandedTurn } from "./handed-turns";
 import { AgentLink, type RejoinHost } from "./link";
 import { attachLink } from "./registry";
 
@@ -30,7 +31,7 @@ import type { Admission } from "../../auth/admission";
 import type { AuthConfig } from "../../auth/config";
 import type { AuthenticatedSession, Sessions } from "../../auth/session";
 import type { GitHub } from "../../github/client";
-import type { PlannerLinkHold, StoredPlannerLinkHold } from "../../storage/model";
+import type { PlannerHeldTurn, PlannerLinkHold, StoredPlannerLinkHold } from "../../storage/model";
 import type { StorageAdapter } from "../../storage/port";
 
 export type AttachmentAuth = {
@@ -231,6 +232,10 @@ export class PlannerAttachments {
 	#rows = new Map<string, Promise<void>>();
 	/** The cut has taken the holds' state: nothing more is written, and nothing is announced. */
 	#frozen = false;
+	/** The server is going down: a link that attaches from now on withdraws nothing either. */
+	#stopping = false;
+	/** The turns handed over with the holds this process rebuilt, while it holds them. */
+	#handedTurns = new Set<HandedTurn>();
 
 	constructor(auth: AttachmentAuth, graceMs: number, options: PlannerAttachmentOptions = {}) {
 		this.#auth = auth;
@@ -588,17 +593,58 @@ export class PlannerAttachments {
 				for (let { aiLaunchId } of row.sessions) {
 					if (aiLaunchId) this.#options.endAi?.(aiLaunchId);
 				}
+				// A turn handed over with it is not taken back; Chat still says what its writes came to.
+				for (let session of row.sessions) {
+					if (session.turn) this.#handed(row, session.id, session.turn, false, now);
+				}
 				this.#forgetRow(hold);
 				continue;
 			}
-			// A session is kept only for a question its client waits on or an answer it has not
-			// acknowledged. An earlier release also kept one for a workflow run, which nothing keeps now.
+			// A session is kept only for a question its client waits on, an answer it has not
+			// acknowledged, or a turn its client was told to keep running (`turn-handover`). An earlier
+			// release also kept one for a workflow run, which nothing keeps now.
 			let sessions = row.sessions.filter(session =>
-				session.waiting.length > 0 || session.owed.length > 0
+				session.waiting.length > 0 || session.owed.length > 0 || session.turn !== undefined
 			);
 			for (let { aiLaunchId } of row.sessions.filter(session => !sessions.includes(session))) {
 				if (aiLaunchId) this.#options.endAi?.(aiLaunchId);
 			}
+			let length = row.handoverUntil
+					&& this.#auth.clock().getTime() - row.suspendedAt.getTime() <= HOLD_STALE_MS
+				? row.handoverUntil.getTime() - row.suspendedAt.getTime()
+				: undefined;
+			let turns = sessions.filter(session => session.turn !== undefined);
+			// Before the hold is shown, so a crash from here on leaves a row with no window, and with no
+			// turn to take back: a turn handed over is taken back once, by this process, or by none. A
+			// write that fails leaves the row as it was: the window the client was told is still given,
+			// but a turn whose row still holds it is only ended, never taken back.
+			let consumed = false;
+			if ((length !== undefined || turns.length > 0) && this.#options.store) {
+				try {
+					await this.#options.store.put({
+						...row,
+						sessions: sessions.map(({ turn: _turn, ...session }) => session),
+						handoverUntil: undefined,
+					});
+					consumed = true;
+				} catch (error) {
+					console.error("[agent] keeping a remote Planner's link state failed:", error);
+				}
+			}
+			// The turn waits for its client at least as long as the window and as long as the client was
+			// told to keep it, counted from here.
+			let handed = new Map(turns.map(session => [
+				session.id,
+				this.#handed(
+					row,
+					session.id,
+					session.turn!,
+					consumed,
+					new Date(
+						this.#auth.clock().getTime() + Math.max(length ?? 0, session.turn!.withinMs),
+					),
+				),
+			]));
 			if (sessions.length > 0) {
 				let open = this.#options.openDocument;
 				hold.parked = AgentLink.rebuilt(row.channelId, sessions, {
@@ -606,20 +652,11 @@ export class PlannerAttachments {
 					...(open ? { open: () => open(row.channelId) } : {}),
 					...(this.#options.endAi ? { endAi: this.#options.endAi } : {}),
 					...(this.#options.aiHeld ? { aiHeld: this.#options.aiHeld } : {}),
+					handed: id => {
+						let turn = handed.get(id);
+						return turn?.state === "waiting" ? turn : undefined;
+					},
 				});
-			}
-			let length = row.handoverUntil
-					&& this.#auth.clock().getTime() - row.suspendedAt.getTime() <= HOLD_STALE_MS
-				? row.handoverUntil.getTime() - row.suspendedAt.getTime()
-				: undefined;
-			// Before the hold is shown, so a crash from here on leaves a row with no window. A write
-			// that fails leaves the row as it was, and the window the client was told is still given.
-			if (length !== undefined && this.#options.store) {
-				try {
-					await this.#options.store.put({ ...row, sessions, handoverUntil: undefined });
-				} catch (error) {
-					console.error("[agent] keeping a remote Planner's link state failed:", error);
-				}
 			}
 			this.#holds.set(row.channelId, hold);
 			// The window is the length the cut gave, counted from here: the cut could not know when
@@ -636,6 +673,37 @@ export class PlannerAttachments {
 				this.#startGrace(hold);
 			}
 		}
+	}
+
+	/**
+	 * A turn the process before handed over with a hold this process rebuilt: registered for Chat to
+	 * hold open and its client to take back, if it may be (`adoptable`), until `until`.
+	 */
+	#handed(
+		row: StoredPlannerLinkHold,
+		sessionId: string,
+		held: PlannerHeldTurn,
+		adoptable: boolean,
+		until: Date,
+	): HandedTurn {
+		let turn = new HandedTurn({
+			channelId: row.channelId,
+			sessionId,
+			held,
+			userId: row.userId,
+			...(row.machineId !== undefined ? { machineId: row.machineId } : {}),
+			login: row.login,
+			adoptable,
+			until,
+		});
+		// One turn per document is taken back; another, which no Planner of this release hands over,
+		// only ends.
+		if (handedTurn(row.channelId)?.state === "waiting") turn.end("ended");
+		else {
+			registerHandedTurn(turn);
+			this.#handedTurns.add(turn);
+		}
+		return turn;
 	}
 
 	/**
@@ -717,8 +785,49 @@ export class PlannerAttachments {
 		}));
 	}
 
+	/**
+	 * Writes the document's hold now, while this process still serves and holds the writer lease,
+	 * with the turn its Planner has just handed over (`turn-handover`): the next process can take the
+	 * turn back only from this row, so the lease is never released before it is written. The row has
+	 * no hand-over window, which only the cut gives (a process that crashes before its cut leaves the
+	 * link's hold disconnected); the cut writes it again. Says whether it was written.
+	 */
+	async keepHandedTurn(channelId: string): Promise<boolean> {
+		let store = this.#options.store;
+		let hold = this.#holds.get(channelId);
+		let source = hold?.link ?? hold?.parked;
+		if (!store || !hold || !source) return false;
+		let sessions = source.snapshot();
+		if (!sessions.some(session => session.turn)) return false;
+		let { ownerSessionId, machineId, machine } = hold;
+		let row: PlannerLinkHold = {
+			channelId,
+			userId: hold.userId,
+			login: hold.login,
+			...(machineId === undefined ? { ownerSessionId } : { machineId, machine: machine! }),
+			generation: hold.generation,
+			sessions,
+			suspendedAt: this.#auth.clock(),
+		};
+		let written = (this.#rows.get(channelId) ?? Promise.resolve()).then(() => store.put(row));
+		let settled = written.then(() => {}, () => {});
+		this.#rows.set(channelId, settled);
+		void settled.then(() => {
+			if (this.#rows.get(channelId) === settled) this.#rows.delete(channelId);
+		});
+		try {
+			await written;
+			hold.persisted = true;
+			return true;
+		} catch (error) {
+			console.error("[agent] keeping a handed-over Planner turn failed:", error);
+			return false;
+		}
+	}
+
 	/** The server is going down: no link withdraws a question it asked on its way out. */
 	shutdown(): void {
+		this.#stopping = true;
 		for (let hold of this.#holds.values()) {
 			hold.link?.shutdown();
 			hold.parked?.shutdown();
@@ -728,6 +837,9 @@ export class PlannerAttachments {
 	/** Stops every grace timer. Ownership stays in storage, which startup clears. */
 	close(): void {
 		this.#frozen = true;
+		// What waits to be taken back went with the holds the cut wrote: this process holds none.
+		for (let turn of this.#handedTurns) forgetHandedTurn(turn);
+		this.#handedTurns.clear();
 		for (let hold of this.#holds.values()) {
 			clearTimeout(hold.timer);
 			clearTimeout(hold.handoverTimer);
@@ -974,6 +1086,9 @@ export class PlannerAttachments {
 		hold.restored = false;
 		this.#forgetRow(hold);
 		hold.link = link;
+		// A link that attaches as the server goes down leaves its questions open, as the others do,
+		// and answers no resume.
+		if (this.#stopping) link.shutdown();
 		hold.forget = attachLink(hold.channelId, link);
 		this.#changed(hold.channelId);
 		return {
