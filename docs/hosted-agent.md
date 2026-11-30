@@ -219,7 +219,10 @@ lands when its passage, headings and saved answers are still the ones it read. A
 still fails says why on its card in plain words, beside Retry. Work waits
 for an existing authorized Planner owner; it never claims ownership from a viewer or saver.
 The same Save also hands the answer to a Planner turn, so the Planner acts on what was decided
-rather than only rewriting the passage; answers saved close together share one turn.
+rather than only rewriting the passage; answers saved close together share one turn. That turn
+is the request of the person who saved, as a turn their message starts is, so it may
+[create documents](#creating-documents) and work with the ones this document created for them;
+it still runs only under the existing Planner owner.
 See [Decisions](decisions.md) for the shared answer lifecycle.
 
 This does not start background research without an explicit request. Blocking `ask` remains
@@ -352,8 +355,9 @@ Chopin's tools available to the Planner under every harness are:
   [pages like `read_plan`](#reading-a-large-document). They are
   never offered to background jobs, and unexpected storage errors reach the
   model only as a generic message;
-- `create_document`, which makes new top-level documents for the person whose
-  message drives the turn, and `orchestrate`, which opens, lists, reads
+- `create_document`, which makes new top-level documents for the person the turn
+  is a request of (whose message drives it, or whose saved Decision answer it
+  hands over), and `orchestrate`, which opens, lists, reads
   decisions on, answers decisions on, instructs, builds, and indexes the
   documents this one created (see [Creating documents](#creating-documents));
   neither is offered to background jobs;
@@ -1930,13 +1934,21 @@ optional `instruction`. It is a host tool, so it is offered under every harness
 Copilot SDK adapter checks a session against. `apps/server/src/agent/new-documents.ts`
 holds its rules:
 
-- **Who creates it.** Only a turn a person's Chat message, thread reply or
-  `invoke_planner` message drives may create documents; a turn nobody typed, a comment turn and a
-  background job are refused. That person is the creator. Their own live browser
-  login is asked again for push or administration access to the repository, as
-  `chat:send` is; the Planner owner's
-  credential never authorizes a new document. A person with no live login is
-  refused.
+- **Who creates it.** Only a turn a person asked for may create documents: one
+  their Chat message, thread reply or `invoke_planner` message drives, or one
+  that hands their saved Decision answer to the Planner
+  ([Decisions](decisions.md#what-happens-when-you-save-a-decision)). That person
+  is the creator. A turn carrying several people's answers is the request of
+  whoever saved the earliest of them in a browser, never of several, and only
+  while that answer is still the decision's (not reopened or saved again). The
+  creator's own live browser login is asked again for push or administration
+  access to the repository when the tool runs, as `chat:send` is; the Planner
+  owner's credential never authorizes a new document. A person with no live
+  login is refused. So are a turn nobody typed, a comment turn, a background
+  job, a stopped or replaced turn, and a turn handing over only answers no
+  person saved in a browser: ones an agent gave through `/mcp` `answer_decision`
+  or another document's `orchestrate`, or ones a restart handed over, since who
+  saved an answer is kept in memory only.
 - **What it makes.** A top-level document in the creating document's repository,
   with its own Chat, Decisions and Planner session, sharing no transcript with the
   creating one. Its recorded base is the creating document's own (from its MCP
@@ -1979,9 +1991,10 @@ kept, when the creating document is deleted.
 (and external `/mcp` callers via the matching MCP `orchestrate` tool) open,
 inspect, answer decisions on, instruct, build, and index the documents this
 document created. As a Planner host tool it is offered alongside
-`create_document` under the same rules: only a turn driven by a person's message
-may call it, that person's live browser login is rechecked for write access, and
-it is never offered to background jobs or child rooms. It reaches only
+`create_document` under the same rules: only a turn a person asked for, by a
+message or by saving a Decision answer, may call it, that person's live browser
+login is rechecked for write access, and it is never offered to background jobs
+or child rooms. It reaches only
 unarchived top-level documents in the same repository whose stored `createdFrom`
 link (migration 054) points directly to this document (non-transitive).
 

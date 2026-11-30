@@ -296,7 +296,8 @@ test("orchestrate hands checked arguments and this room's index to the member tu
 	expect(await callOrchestrate(fixtureTools(room), { operation: "list" })).toEqual({
 		ok: false,
 		reason: "member-request-required",
-		message: "Only a turn a person asked for in Chat can work with created documents.",
+		message: "Only a turn a person asked for in Chat or by answering a Decision can work with "
+			+ "created documents.",
 	});
 	let received: unknown[] = [];
 	let tools = fixtureTools({
@@ -356,7 +357,8 @@ test("create_document hands checked arguments to the member turn and refuses wit
 	expect(await call(fixtureTools(room), draft)).toEqual({
 		ok: false,
 		reason: "member-request-required",
-		message: "Only a turn a person asked for in Chat can create documents.",
+		message:
+			"Only a turn a person asked for in Chat or by answering a Decision can create documents.",
 	});
 	let received: unknown[] = [];
 	let tools = fixtureTools({

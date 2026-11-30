@@ -27,8 +27,9 @@ export type ServerInstructionDeps = {
 /**
  * Start a Planner turn nobody typed, and say whether Chat accepted it (started or queued), or
  * already showed the notice of the turn its stable `about.notice` id names.
- * It runs only under the document's existing Planner owner and never claims one: nobody asked
- * for this turn, so nobody's credentials are taken for it. A room evicted since is reopened.
+ * It runs only under the document's existing Planner owner and never claims one, so nobody's
+ * credentials are taken for it; not even those of a person whose saved Decision answer makes it
+ * their request (`about.requester`). A room evicted since is reopened.
  */
 export async function serverInstruction(
 	deps: ServerInstructionDeps,

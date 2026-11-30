@@ -166,6 +166,7 @@ import * as Questions from "./questions/service";
 import * as Explore from "./questions/explore";
 import { runningFindingRefs } from "./questions/service-findings";
 import { answerTurns } from "./questions/answer-turns";
+import type { Saver } from "./questions/answer-turns";
 import { decisionGeneration } from "./questions/card-actions";
 import { createHumanInput, rejoinInput } from "./harness/atomic/human-input";
 import type { RejoinHost } from "./harness/remote/link";
@@ -567,7 +568,10 @@ const spikeSettlement = spikeSettler({
  * Hand saved answers to decisions the Planner left open to the Planner, as one turn it acts on
  * for the answers saved close together. Like other server-authored turns it runs only under the
  * existing owner, and under the remote harness only while a Planner is attached; answers that
- * found no Planner wait in storage and start once one is, after a restart too.
+ * found no Planner wait in storage and start once one is, after a restart too. Only an answer a
+ * person saved in a browser names its saver, which makes the turn their request
+ * (`answerInstruction`); one an agent gave through `/mcp` or `orchestrate`, or one a client could
+ * not be given, names none.
  */
 const decisionAnswers = answerTurns({
 	store: storage.decisionAnswers,
@@ -586,8 +590,8 @@ const decisionAnswers = answerTurns({
 	},
 });
 
-function answerDecision(channelId: string, id: string, generation: number): void {
-	void decisionAnswers.answered(channelId, id, generation).catch(err =>
+function answerDecision(channelId: string, id: string, generation: number, saver?: Saver): void {
+	void decisionAnswers.answered(channelId, id, generation, saver).catch(err =>
 		console.error("chopin: could not keep a saved decision for the Planner -", err)
 	);
 }
@@ -1873,7 +1877,13 @@ async function receive(ws: Socket, raw: string): Promise<void> {
 					ws,
 					frame,
 					intent => conversationRuntime.contexts.remember(opened, intent.trigger, claimant),
-					(id, generation) => answerDecision(room.id, id, generation),
+					// A person's own Save: the turn it starts is their request, as their message's is.
+					(id, generation) =>
+						answerDecision(room.id, id, generation, {
+							userId: ws.data.principalId,
+							handle: ws.data.handle,
+							claimantSessionId: ws.data.sessionId,
+						}),
 				);
 			}
 			return;

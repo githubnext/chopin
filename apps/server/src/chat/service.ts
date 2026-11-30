@@ -38,6 +38,7 @@ import { plannerInstructions } from "../agent/planner";
 import type { AiAccountRefusal } from "../ai/account-check";
 import type { ActiveOwnerBinding } from "../agent/active-owner";
 import type { DocumentRoom, ResearchWorkspaceRequest } from "../agent/tools";
+import { MEMBER_REQUEST_REQUIRED } from "../agent/new-documents";
 import type { NewDocumentRequest, NewDocumentResult } from "../agent/new-documents";
 import type { OrchestrateRequest, OrchestrateResult } from "../agent/orchestrate";
 import type { ChildDocuments } from "./children";
@@ -127,8 +128,9 @@ const LINGER_MS = 5_000;
 
 /**
  * One of Chopin's own turns waiting for the running turn to end: a background job, or an
- * instruction the server wrote that nobody typed. A person's request is never here: it starts a
- * turn, is given to the one running, or is refused.
+ * instruction the server wrote that nobody typed. A person's message is never here: it starts a
+ * turn, is given to the one running, or is refused. A turn handing a person's saved Decision answer
+ * to the Planner can be, and is still their request when it runs (`requester`).
  *
  * `spent` is asked, just before the turn would run, whether somebody else has
  * already done the work. It is a function rather than a flag because the answer
@@ -160,6 +162,7 @@ export type Waiting = {
 	quiet?: boolean;
 	reader?: Instruction["reader"];
 	authorize?: Instruction["authorize"];
+	requester?: Instruction["requester"];
 };
 
 /** A request for implementation tasks, live while its turn runs. */
@@ -182,6 +185,19 @@ export type ActiveMemberRequest = {
 	turnId: string;
 	lifecycle: number;
 	focus?: Focus;
+};
+
+/**
+ * The person a turn is a request of though they typed nothing in Chat: whoever saved the Decision
+ * answer it hands to the Planner (`answerInstruction`).
+ */
+export type Requester = {
+	userId: string;
+	handle: string;
+	/** The browser login they saved it from, asked first when their access is checked again. */
+	claimantSessionId?: string;
+	/** Whether the answer they saved is still the decision's; once not, the turn is no one's. */
+	stands: () => boolean;
 };
 
 /** `retry` runs the message's turn again after it failed: the same message, once in context. */
@@ -239,6 +255,15 @@ export type Instruction = {
 	reader?: true;
 	/** Asked as the turn starts, long after it may have been queued; `false` ends it unrun. */
 	authorize?: () => Promise<boolean>;
+	/**
+	 * The person whose saved Decision answer this turn hands to the Planner. The turn is their
+	 * request, as a turn their Chat message starts is: `create_document` and `orchestrate` act for
+	 * them, with their own login and write access checked again when the tool runs. Set only from a
+	 * save a person made in a browser in this process; an agent's answer, Chopin's own and one handed
+	 * over after a restart have none. A turn that has one still waits for the running turn, as
+	 * Chopin's own do.
+	 */
+	requester?: Requester;
 };
 
 /**
@@ -444,6 +469,8 @@ export type Chat = {
 	turn?: Wire.Turn;
 	/** Private provenance for the member message driving only the current turn. */
 	activeRequest?: ActiveMemberRequest;
+	/** The person whose saved Decision answer the current turn hands over, bound to it alike. */
+	savedRequest?: Requester & { turnId: string; lifecycle: number };
 	/** Child context shared by member requests and server-authored turns. */
 	focus?: Focus;
 	/**
@@ -922,9 +949,9 @@ export type Room = {
 		text: string;
 		question: string;
 	}) => Promise<ResearchWorkspaceRequest>;
-	/** Creates a top-level document for the person whose message drives the turn. */
+	/** Creates a top-level document for the person the turn is a request of (`currentRequester`). */
 	createDocument?: (request: Omit<NewDocumentRequest, "sourceId">) => Promise<NewDocumentResult>;
-	/** Works with the documents this one created, for the person whose message drives the turn. */
+	/** Works with the documents this one created, for the person the turn is a request of. */
 	orchestrate?: (request: Omit<OrchestrateRequest, "sourceId">) => Promise<OrchestrateResult>;
 	/** Keeps the room loaded while a retained Planner still waits on a question; returns the release. */
 	hold?: () => () => void;
@@ -2237,7 +2264,8 @@ export function instruct(
 		startRun(context, handle, text, about, about.reader ? undefined : context.claimantSessionId);
 	};
 	if (about.spent?.() || about.signal?.aborted) return report(about, { status: "skipped" });
-	// A turn a person asked for cannot wait for the one running: it is refused before it is noticed.
+	// An instruction a person asked for (`asked`) cannot wait for the one running: it is refused
+	// before it is noticed. One handing a person's saved answer over (`requester`) waits.
 	if (about.asked && occupied(chat)) return report(about, { status: "failed" });
 	// Automatic participation replies like any member would, so it announces nothing.
 	if (!said) return proceed();
@@ -2521,6 +2549,25 @@ function currentMemberRequest(chat: Chat): ActiveMemberRequest | undefined {
 	return active;
 }
 
+/**
+ * The person the current turn is a request of: whoever's message drives it, or else whoever's saved
+ * Decision answer it hands to the Planner, while that answer stands. Undefined in a turn nobody
+ * asked for, and once the turn is stopped, has ended or was replaced.
+ */
+function currentRequester(
+	chat: Chat,
+): Pick<ActiveMemberRequest, "userId" | "handle" | "claimantSessionId"> | undefined {
+	let member = currentMemberRequest(chat);
+	if (member) return member;
+	let saved = chat.savedRequest;
+	if (
+		!saved || chat.closed || !chat.busy || !chat.turnController
+		|| chat.turnController.signal.aborted || chat.lifecycle !== saved.lifecycle
+		|| chat.turn?.id !== saved.turnId || !saved.stands()
+	) return undefined;
+	return { userId: saved.userId, handle: saved.handle, claimantSessionId: saved.claimantSessionId };
+}
+
 export function documentRoom(context: Room): DocumentRoom {
 	let { chat, plan, room, server } = context;
 	return {
@@ -2632,7 +2679,7 @@ export function documentRoom(context: Room): DocumentRoom {
 					return {
 						ok: false,
 						reason: "member-request-required",
-						message: "Only a turn a person asked for in Chat can create documents.",
+						message: MEMBER_REQUEST_REQUIRED.create,
 					};
 				}
 				return context.createDocument!({ ...request, arguments: args });
@@ -2645,7 +2692,7 @@ export function documentRoom(context: Room): DocumentRoom {
 					return {
 						ok: false,
 						reason: "member-request-required",
-						message: "Only a turn a person asked for in Chat can work with created documents.",
+						message: MEMBER_REQUEST_REQUIRED.orchestrate,
 					};
 				}
 				return context.orchestrate!({ ...request, arguments: args, index });
@@ -2672,15 +2719,16 @@ export function documentRoom(context: Room): DocumentRoom {
 }
 
 /**
- * Who creates or instructs documents for the current turn: the person whose message drives it,
- * with the turn's cancellation. Undefined in a turn nobody typed and in a background job.
+ * Who creates or instructs documents for the current turn: the person it is a request of (see
+ * `currentRequester`), with the turn's cancellation. Undefined in a turn nobody asked for and in a
+ * background job.
  */
 function creatorRequest(
 	context: Room,
 	signal: AbortSignal | undefined,
 ): Omit<NewDocumentRequest, "sourceId" | "arguments"> | undefined {
 	let { chat } = context;
-	let active = currentMemberRequest(chat);
+	let active = currentRequester(chat);
 	if (chat.job || !active) return undefined;
 	let signals = [signal, chat.turnController?.signal].filter(
 		(value): value is AbortSignal => !!value,
@@ -3241,6 +3289,9 @@ async function run(
 			...(member.focus ? { focus: member.focus } : {}),
 		}
 		: undefined;
+	chat.savedRequest = !member && !jobTurn && !reader && about?.requester && chat.turn
+		? { ...about.requester, turnId: chat.turn.id, lifecycle: chat.lifecycle }
+		: undefined;
 	chat.messageIds = new Map();
 	chat.toolEntries = new Map();
 	if (!jobTurn) chat.captured = new Set();
@@ -3480,6 +3531,7 @@ async function run(
 		about?.signal?.removeEventListener("abort", invalidate);
 		releaseJobAbort?.();
 		chat.activeRequest = undefined;
+		chat.savedRequest = undefined;
 		chat.focus = undefined;
 		chat.readiness = undefined;
 		chat.turnController = undefined;
@@ -4420,6 +4472,7 @@ export async function resetAgent(
 	if (matches && !rebindable) {
 		chat.lifecycle++;
 		chat.activeRequest = undefined;
+		chat.savedRequest = undefined;
 		chat.focus = undefined;
 		if (reason && chat.turnController) chat.interruption = reason;
 		if (chat.job) {
@@ -4458,6 +4511,7 @@ export async function close(chat: Chat): Promise<void> {
 	chat.jobOutput = undefined;
 	chat.lifecycle++;
 	chat.activeRequest = undefined;
+	chat.savedRequest = undefined;
 	chat.focus = undefined;
 	for (let waiting of chat.waiting) {
 		if (waiting.job) finishJob(waiting.job, { status: "failed", reason: "The document closed." });

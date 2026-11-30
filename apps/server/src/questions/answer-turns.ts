@@ -12,12 +12,17 @@
  * another for a quiet gap, or once the first has waited the longest time, and never while a
  * Planner turn runs or waits there, so answers saved meanwhile join the next one. Each answer
  * waits in storage until a Planner takes it, so a restart delivers it later instead of dropping it.
+ *
+ * A turn that carries a person's Save is that person's request, as a turn their Chat message starts
+ * is (see `answerInstruction`). Who saved an answer is kept in memory only, never stored: an answer
+ * handed over after a restart is no one's request.
  */
 
 import { ulid } from "@chopin/dialect";
 
 import { decisionGeneration } from "./card-actions";
 
+import type { Requester } from "../chat/service";
 import type { Instruction } from "../chat/server-instruction";
 import type { Plan } from "../plan/service";
 import type { DecisionAnswer } from "../storage/model";
@@ -31,6 +36,9 @@ const MAX_ANSWER = 4_000;
 const MAX_PER_TURN = 20;
 /** A turn starts once nobody saved another answer for `quietMs`, or `longestMs` after the first. */
 export const ANSWER_WINDOW = { quietMs: 5_000, longestMs: 30_000 };
+
+/** The person who saved an answer in a browser, as the process that took the Save heard it. */
+export type Saver = Omit<Requester, "stands">;
 
 /**
  * Whether a saved answer is the Planner's to act on in a turn of its own: a Planner's decision
@@ -52,6 +60,11 @@ function current(plan: Plan, { id, generation }: { id: string; generation: numbe
 		&& decisionGeneration(record) === generation;
 }
 
+/** Where `answerTurns` keeps who saved a document's answer to one decision. */
+function saverKey(channelId: string, decisionId: string): string {
+	return `${channelId}\n${decisionId}`;
+}
+
 /** "@ana", "@ana and @lee", "@ana, @lee and @bo". */
 function people(handles: string[]): string {
 	let named = handles.map(handle => `@${handle}`);
@@ -61,11 +74,17 @@ function people(handles: string[]): string {
 /**
  * The turn that hands these saved answers to the Planner, or nothing once none is current. `turn`
  * is its stable id, which its Chat notice takes, so a turn already announced never starts twice.
+ *
+ * `answers` come in the order they were saved, each with the person who saved it when this process
+ * knows one. The turn is the request of one person only, never several: whoever saved the earliest
+ * of its current answers that a person saved, as a turn is the request of the person whose message
+ * started it and not of those whose messages reach it as it runs. It stays theirs while that answer
+ * stands. With no such answer (agents' answers, or ones a restart handed over) it is no one's.
  */
 export function answerInstruction(
 	plan: Plan,
 	turn: string,
-	answers: Array<{ id: string; generation: number }>,
+	answers: Array<{ id: string; generation: number; saver?: Saver }>,
 ): Instruction | undefined {
 	let live = answers.filter(answer => current(plan, answer));
 	if (live.length === 0) return undefined;
@@ -119,13 +138,20 @@ export function answerInstruction(
 	// A host dialog's question runs a title and its message together on separate lines.
 	let question = plan.records.get(live[0]!.id)!.definition.questions[0]?.question.split("\n")[0]
 		|| "a decision";
+	let asked = live.find(answer => answer.saver);
 	return {
 		handle: "chopin",
 		text: lines.join("\n"),
 		said: one
 			? `${people(handles)} answered ${JSON.stringify(question)}`
 			: `${people(handles)} answered ${live.length} decisions`,
-		about: { notice: turn, spent: () => !live.some(answer => current(plan, answer)) },
+		about: {
+			notice: turn,
+			spent: () => !live.some(answer => current(plan, answer)),
+			...(asked?.saver && {
+				requester: { ...asked.saver, stands: () => current(plan, asked) },
+			}),
+		},
 	};
 }
 
@@ -165,7 +191,17 @@ export function answerTurns(deps: {
 	let collecting = new Map<string, { first: number; timer: ReturnType<typeof setTimeout> }>();
 	/** Per document, the delivery under way; deliveries to one document never overlap. */
 	let delivering = new Map<string, Promise<void>>();
+	/**
+	 * Who saved each waiting answer in a browser, by document and decision, with the generation they
+	 * saved. Only in memory: an answer a restart hands over has no saver, nor has an agent's.
+	 */
+	let savers = new Map<string, { generation: number; saver?: Saver }>();
 	let closed = false;
+
+	function saverOf(channelId: string, answer: DecisionAnswer): Saver | undefined {
+		let known = savers.get(saverKey(channelId, answer.decisionId));
+		return known?.generation === answer.generation ? known.saver : undefined;
+	}
 
 	function schedule(channelId: string): void {
 		if (closed) return;
@@ -192,7 +228,11 @@ export function answerTurns(deps: {
 				let instruction = answerInstruction(
 					plan,
 					turn,
-					answers.map(answer => ({ id: answer.decisionId, generation: answer.generation })),
+					answers.map(answer => ({
+						id: answer.decisionId,
+						generation: answer.generation,
+						saver: saverOf(channelId, answer),
+					})),
 				);
 				composed = !!instruction;
 				return instruction;
@@ -203,6 +243,10 @@ export function answerTurns(deps: {
 		// Accepted, never runnable here, or reopened or saved again since: none of them waits now.
 		if (accepted !== false || composed === false) {
 			await deps.store.delivered(channelId, turn, now());
+			for (let answer of answers) {
+				let key = saverKey(channelId, answer.decisionId);
+				if (savers.get(key)?.generation === answer.generation) savers.delete(key);
+			}
 		} else if (claimedNow) {
 			// It never started, so its answers wait for the next turn, perhaps with others.
 			await deps.store.release(channelId, turn);
@@ -244,17 +288,29 @@ export function answerTurns(deps: {
 	}
 
 	return {
-		/** Store a saved answer, then start its turn once the document's answers stop arriving. */
-		async answered(channelId: string, id: string, generation: number): Promise<void> {
+		/**
+		 * Store a saved answer, then start its turn once the document's answers stop arriving. `saver`
+		 * is the person who saved it in a browser; an agent's answer, or Chopin's own, has none.
+		 */
+		async answered(
+			channelId: string,
+			id: string,
+			generation: number,
+			saver?: Saver,
+		): Promise<void> {
+			// Known before the answer is stored, so a turn that takes it at once is still theirs.
+			let key = saverKey(channelId, id);
+			if ((savers.get(key)?.generation ?? 0) <= generation) savers.set(key, { generation, saver });
 			await deps.store.save({ channelId, decisionId: id, generation, savedAt: now() });
 			schedule(channelId);
 		},
 		pending,
-		/** Stop waiting on timers; stored answers stay for the next process. */
+		/** Stop waiting on timers; stored answers stay for the next process, without their savers. */
 		close(): void {
 			closed = true;
 			for (let { timer } of collecting.values()) clearTimeout(timer);
 			collecting.clear();
+			savers.clear();
 		},
 	};
 }

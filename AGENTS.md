@@ -697,9 +697,16 @@ means a former target can no longer be identified safely.
 
 The Planner's `create_document` host tool (every harness) opens one top-level
 document per piece of work, each with its own Chat, Decisions, and Planner.
-Only a turn driven by a person's message (in Chat or a thread) may call it:
-that person is the creator, and their live browser login is rechecked for write
-access as for `chat:send`. Turns nobody typed and background jobs are refused.
+Only a turn a person asked for may call it: one driven by their message (in Chat
+or a thread), or one handing their own saved Decision answer to the Planner
+(`answerInstruction` in `apps/server/src/questions/answer-turns.ts`). That person
+is the creator, and their live browser login is rechecked for write access as
+for `chat:send`. A turn carrying several people's answers is the request of
+whoever saved the earliest of them in a browser, never of several, and only
+while that answer stands. Other turns are refused: background jobs, turns nobody
+typed, and turns handing over only answers an agent gave through `/mcp` or
+`orchestrate`, or answers a restart handed over (the saver is kept in memory
+only).
 
 `create_document` reuses MCP's draft validation and
 creation transaction (`createDocument` in `apps/server/src/mcp/hosted.ts`),
@@ -717,7 +724,7 @@ Each created document records its parent in `ChannelRecord.createdFrom`
 (migration 054; cleared when the parent is deleted, keeping the child). The
 `orchestrate` abstraction (`apps/server/src/agent/orchestrate.ts`,
 `orchestrate-index.ts`) is offered both as a Planner host tool (under the same
-member-turn permissions as `create_document`) and as an MCP tool on `/mcp`, and
+permissions as `create_document`) and as an MCP tool on `/mcp`, and
 reaches only unarchived top-level documents in the same repository whose
 `createdFrom` is this document:
 

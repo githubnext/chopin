@@ -2,12 +2,13 @@
  * The Planner's `create_document`: a new top-level document, in the same repository and base
  * branch as the one whose turn asked, with its own Chat, Decisions and Planner session.
  *
- * The person whose message drives the turn is the creator. Their own browser login is asked
- * again for write access to the repository, as `chat:send` is; the Planner's credential never
- * authorizes a new document by itself. A retried call with the same key returns the document the
- * first call made, from the base that call recorded, and creates and starts nothing; it only posts
- * the Chat line if the first call could not save it. A document is stored, with the creating
- * document's model choice, before its Chat line, the sidebar or its own Planner hear of it.
+ * The person the turn is a request of is the creator: whoever's message drives it, or whose saved
+ * Decision answer it acts on. Their own browser login is asked again for write access to the
+ * repository, as `chat:send` is; the Planner's credential never authorizes a new document by
+ * itself. A retried call with the same key returns the document the first call made, from the
+ * base that call recorded, and creates and starts nothing; it only posts the Chat line if the first
+ * call could not save it. A document is stored, with the creating document's model choice, before
+ * its Chat line, the sidebar or its own Planner hear of it.
  */
 import { deterministicChannelId } from "../channels/id";
 import { BRIEF, prepare } from "../mcp/create";
@@ -24,6 +25,13 @@ import type { Issue } from "@chopin/dialect";
 
 export const MAX_INSTRUCTION_BYTES = 64 * 1_024;
 const KEY = /^[A-Za-z0-9_-]{8,64}$/;
+
+/** What `create_document` and `orchestrate` say in a turn no person asked for. */
+export const MEMBER_REQUEST_REQUIRED = {
+	create: "Only a turn a person asked for in Chat or by answering a Decision can create documents.",
+	orchestrate: "Only a turn a person asked for in Chat or by answering a Decision can work with "
+		+ "created documents.",
+};
 
 export type NewDocumentArguments = {
 	idempotencyKey: string;
