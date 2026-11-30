@@ -197,9 +197,9 @@ export const AUDIT_INVENTORY: readonly AuditGroup[] = [
 				],
 			},
 			{
-				id: "machine-resources",
-				label: "Machine resources",
-				source: "apps/web/src/experiments/machine-resources.tsx",
+				id: "machine-settings",
+				label: "Machine settings",
+				source: "apps/web/src/experiments/machine-settings.tsx",
 				states: ["auto", "chosen", "unfit", "held", "teammate", "older-connector"],
 			},
 			{

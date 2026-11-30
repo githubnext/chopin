@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import {
 	finishingWords,
 	groupMachines,
+	MachineDetail,
 	machineMatches,
 	machineState,
 	platformName,
@@ -192,22 +193,80 @@ test("the count counts a teammate's machine alone, and one machine reads as one"
 	expect(table([], [])).toBe("");
 });
 
-test("a teammate's row shows its Shared switch on and out of reach, and nothing only its owner changes", () => {
+test("a teammate's row shows its Shared switch on and out of reach, and opens its page as the person's own do", () => {
 	let markup = table([{ ...base, shared: false, label: "laptop" }], [theirs]);
 	let theirRow = row(markup, "rack");
 	let theirSwitch = theirRow.match(/<button[^>]*role="switch"[^>]*>/)?.[0] ?? "";
 	expect(theirSwitch).toContain('aria-checked="true"');
 	expect(theirSwitch).toContain("disabled");
-	// No actions menu: rename, disconnect, setup and update are the owner's. The star is the person's own.
-	expect(theirRow).not.toContain("Actions for");
+	// Its update is the owner's to make. The star is the person's own.
 	expect(theirRow).not.toContain("Update");
 	expect(theirRow).toContain("Favorite rack");
-	// The person's own row has the menu, and a switch that works.
+	// No actions menu on any row: each name is the link to its machine's page, which reads a
+	// teammate's and holds everything the owner changes on theirs.
+	expect(markup).not.toContain("Actions for");
+	expect(theirRow).toContain(
+		'<a class="machines-name machines-name-link" href="/machines?machine=t1"',
+	);
 	let ownRow = row(markup, "laptop");
-	expect(ownRow).toContain("Actions for laptop");
+	expect(ownRow).toContain(
+		'<a class="machines-name machines-name-link" href="/machines?machine=m1"',
+	);
+	// One link per row, and a chevron that ends it, hidden from a screen reader.
+	expect(ownRow.match(/<a /g)).toHaveLength(1);
+	expect(ownRow).toContain('machines-chevron-column" data-slot="table-cell" aria-hidden="true">');
 	let ownSwitch = ownRow.match(/<button[^>]*role="switch"[^>]*>/)?.[0] ?? "";
 	expect(ownSwitch).toContain('aria-checked="false"');
 	expect(ownSwitch).not.toContain("disabled");
+});
+
+/** A machine's page as `id` opens it, with chopin `recommended` for its machines. */
+function detail(id: string, own: Machine[], teammates: TeammateMachine[], recommended = "0.1.5") {
+	return renderToStaticMarkup(
+		createElement(MachineDetail, {
+			id,
+			owner: { login: "ada" },
+			machines: { machines: own, teammates, error: "", recommended } as never,
+		}),
+	);
+}
+
+/** The labels of a page's actions, in order, as its rows say them. */
+function actions(markup: string) {
+	let list = markup.split('class="machines-detail-actions"')[1]?.split("</ul>")[0] ?? "";
+	return [...list.matchAll(/<button[^>]*>(.*?)<\/button>/g)].map(([, row]) =>
+		row!.replace(/<code[^>]*>.*?<\/code>/g, "").replace(
+			/<span class="machines-secondary">.*?<\/span>/g,
+			"",
+		)
+			.replace(/<[^>]+>/g, "").replaceAll("&#x27;", "'").trim()
+	);
+}
+
+test("a machine's page offers each action its row's menu did, in every state, beside its name and settings", () => {
+	// Up to date and paired: favorite, sharing and Disconnect.
+	let current = { ...base, version: "0.1.5" };
+	expect(actions(detail("m1", [current], []))).toEqual([
+		"Set as favorite",
+		"Share with teammates",
+		"Disconnect machine…",
+	]);
+	// Behind the release Chopin recommends and needing pairing again: the commands that put it right.
+	let behind = detail("m1", [{ ...base, version: "0.1.3", reauthorize: true, favorite: true }], []);
+	expect(actions(behind)).toEqual([
+		"Remove favorite",
+		"Share with teammates",
+		"Copy update command",
+		"Copy pair command",
+		"Disconnect machine…",
+	]);
+	expect(behind).toContain(">chopin update</code>");
+	expect(behind).toContain(">chopin pair --label build-box</code>");
+	// Its name is changed on the page, not in a dialog or a menu.
+	expect(behind).toContain(">Settings</h2>");
+	expect(behind).not.toContain("Edit machine name");
+	// A teammate's page reads: only the person's own favorite.
+	expect(actions(detail("t1", [], [theirs]))).toEqual(["Set as favorite"]);
 });
 
 test("a teammate's machine can be the favorite, and shows it", () => {

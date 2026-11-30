@@ -1,11 +1,11 @@
-.design-audit-machine-resources {
+.design-audit-machine-settings {
 	display: grid;
 	grid-template-columns: repeat(auto-fill, minmax(min(100%, 28rem), 1fr));
 	align-items: start;
 	gap: 1rem;
 }
 
-.design-audit-machine-resources > div {
+.design-audit-machine-settings > div {
 	display: grid;
 	gap: 0.5rem;
 }

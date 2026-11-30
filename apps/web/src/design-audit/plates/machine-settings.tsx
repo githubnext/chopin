@@ -1,4 +1,4 @@
-import { MachineResources } from "../../experiments/machine-resources";
+import { MachineSettings } from "../../experiments/machine-settings";
 import { AuditPlate, StateLabel } from "../frame";
 
 import type { AppliedResources, HostSize, ResourceLimits } from "@chopin/protocol/connector";
@@ -114,18 +114,18 @@ const SPECIMENS: { label: string; machine: Machine | TeammateMachine; owner?: st
 	},
 ];
 
-export function MachineResourcesPlate() {
+export function MachineSettingsPlate() {
 	return (
 		<AuditPlate
-			description="A machine's Resources: its CPU and memory limits, then the size of each Planner and each build as machine types: Auto chosen and what it gives, a named size chosen, one whose memory the limits can't hold, vCPUs held to what chopin gives, a teammate reading them, and a connector from before sizes."
-			item="machine-resources"
-			title="Machine resources"
+			description="A machine's Settings: its name, its CPU and memory limits, then the size of each Planner and each build as machine types: Auto chosen and what it gives, a named size chosen, one whose memory the limits can't hold, vCPUs held to what chopin gives, a teammate reading them, and a connector from before sizes."
+			item="machine-settings"
+			title="Machine settings"
 		>
-			<div className="design-audit-machine-resources">
+			<div className="design-audit-machine-settings">
 				{SPECIMENS.map(({ label, machine, owner }) => (
 					<div key={label}>
 						<StateLabel>{label}</StateLabel>
-						<MachineResources machine={machine} owner={owner} />
+						<MachineSettings machine={machine} owner={owner} />
 					</div>
 				))}
 			</div>

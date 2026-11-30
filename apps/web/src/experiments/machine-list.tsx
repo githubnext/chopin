@@ -4,12 +4,12 @@ import { useTransitionPresence } from "@chopin/editor/transition-presence";
 import { usePhoneWidth } from "@chopin/editor/pointer";
 import {
 	ArrowUpIcon,
+	CheckIcon,
 	ChevronIcon,
 	CloseIcon,
 	CloudIcon,
 	CopyIcon,
 	MachineIcon,
-	PencilIcon,
 	PlayIcon,
 	SearchIcon,
 	StarIcon,
@@ -27,29 +27,18 @@ import {
 import { sandboxSummary } from "@chopin/protocol/connector";
 import { ago } from "../build-model";
 import { FavoriteStar } from "../favorite-star";
-import { IconButton } from "../icon-button";
 import { allMachines, isTeammate, updateAvailable } from "../machine-summary";
 import { motionImmediately } from "../motion-input";
-import { NavigationDialog } from "../navigation-dialog";
-import { TerminalAlert } from "../terminal-alert";
-import { experimentRequest } from "./api";
-import { MachineResources } from "./machine-resources";
-import {
-	DisconnectMachineDialog,
-	goTo,
-	MachineActions,
-	MachinesLoading,
-	MachinesProblem,
-} from "./machines";
+import { MachineSettings } from "./machine-settings";
+import { DisconnectMachineDialog, goTo, MachinesLoading, MachinesProblem } from "./machines";
 import { pairCommand, UPDATE_COMMAND } from "./setup-commands";
 
-import type { ReactNode } from "react";
+import type { MouseEvent, ReactNode } from "react";
 import type { Machine, TeammateMachine } from "../machine-summary";
 
 /** A row of the list: one of the person's own machines, or a teammate's shared with them. */
 type Listed = Machine | TeammateMachine;
-import type { NavigationDialogMotion } from "../navigation-dialog";
-import type { CopyItem, Owner, useMachines } from "./machines";
+import type { Owner, useMachines } from "./machines";
 
 export type MachineState = "connected" | "offline" | "reauthorize";
 
@@ -257,6 +246,9 @@ export function finishingWords(machine: Pick<Machine, "finishing">): string | un
 	return count ? `Finishing ${count} teammate document${count === 1 ? "" : "s"}` : undefined;
 }
 
+/** An action on a machine's page that copies a command; it says Copied. */
+type CopyItem = { label: string; command: string };
+
 function copiesFor(machine: Machine, recommended: string | null): CopyItem[] {
 	return [
 		...(updateAvailable(machine.version, recommended)
@@ -268,159 +260,41 @@ function copiesFor(machine: Machine, recommended: string | null): CopyItem[] {
 	];
 }
 
+/** Where a machine's own page is: its facts, its settings and its actions. */
+function machinePath(id: string) {
+	return `/machines?machine=${encodeURIComponent(id)}`;
+}
+
 /**
- * Edit a machine's name: shown in Chopin and by `chopin status`. One line of at most 64
- * characters, as the server takes it.
+ * A click anywhere on a machine's row opens the machine, as its name's link does, except on one of
+ * the row's own controls, with a modifier key, which only the link takes, or to end a selection of
+ * the row's text.
  */
-function RenameMachineDialog(
-	{ machine, motion, onDismiss, onRenamed }: {
-		machine: Machine;
-		motion: NavigationDialogMotion;
-		onDismiss: () => void;
-		onRenamed: (label: string) => void;
-	},
-) {
-	let field = useRef<HTMLInputElement>(null);
-	let fieldId = useId();
-	let helpId = useId();
-	let [label, setLabel] = useState(machine.label);
-	let [busy, setBusy] = useState(false);
-	let [failed, setFailed] = useState(false);
-	let trimmed = label.trim();
-	let dismiss = () => {
-		if (!busy) onDismiss();
-	};
-	async function save() {
-		if (busy || !trimmed) return;
-		setBusy(true);
-		setFailed(false);
-		try {
-			let result = await experimentRequest<{ label: string }>(
-				`/api/connector/machines/${encodeURIComponent(machine.id)}/label`,
-				{ label: trimmed },
-			);
-			onRenamed(result.label);
-		} catch {
-			setFailed(true);
-			setBusy(false);
-		}
-	}
-	return (
-		<NavigationDialog
-			className="machines-rename-dialog"
-			initialFocus={field}
-			motion={motion}
-			onDismiss={dismiss}
-			title={`Edit machine name for ${machine.label}`}
-		>
-			<span className="machines-dialog-close">
-				<IconButton aria-label="Close" data-tooltip="Close" onClick={dismiss}>
-					<CloseIcon aria-hidden="true" />
-				</IconButton>
-			</span>
-			<form
-				className="machines-dialog-body"
-				onSubmit={event => {
-					event.preventDefault();
-					void save();
-				}}
-			>
-				<p className="machines-dialog-lead">This name is shown in Chopin and in chopin status.</p>
-				<div className="machines-rename-field">
-					<label className="font-medium text-text-primary" htmlFor={fieldId}>Machine name</label>
-					<input
-						aria-describedby={helpId}
-						autoComplete="off"
-						className="field"
-						disabled={busy}
-						id={fieldId}
-						maxLength={64}
-						onChange={event => setLabel(event.currentTarget.value)}
-						ref={field}
-						spellCheck={false}
-						value={label}
-					/>
-					<p className="machines-detail" id={helpId}>
-						One line, up to 64 characters. The machine keeps its hostname.
-					</p>
-				</div>
-				{failed && (
-					<TerminalAlert className="text-sm text-destructive-ink">
-						Couldn't rename {machine.label}. Check your connection, then try again.
-					</TerminalAlert>
-				)}
-				<div className="flex justify-end gap-2">
-					<button
-						className="btn btn-md btn-secondary"
-						disabled={busy}
-						onClick={dismiss}
-						type="button"
-					>
-						Cancel
-					</button>
-					<button
-						className="btn btn-md btn-primary"
-						disabled={busy || !trimmed || trimmed === machine.label}
-						type="submit"
-					>
-						{busy ? "Updating…" : "Update name"}
-					</button>
-				</div>
-			</form>
-		</NavigationDialog>
-	);
-}
-
-/** The rename and disconnect dialogs a list or detail view opens, and how they end. */
-function useMachineDialogs(machines: ReturnType<typeof useMachines>, onDisconnected?: () => void) {
-	let [renaming, setRenaming] = useState<Machine>();
-	let [confirming, setConfirming] = useState<Machine>();
-	let rename = useTransitionPresence(renaming, 150, motionImmediately());
-	let disconnect = useTransitionPresence(confirming, 150, motionImmediately());
-	let dialogs = (
-		<>
-			{rename.phase !== "closed" && (
-				<RenameMachineDialog
-					machine={rename.value}
-					motion={rename}
-					onDismiss={() => setRenaming(undefined)}
-					onRenamed={() => {
-						setRenaming(undefined);
-						machines.retry();
-					}}
-				/>
-			)}
-			{disconnect.phase !== "closed" && (
-				<DisconnectMachineDialog
-					machine={disconnect.value}
-					motion={disconnect}
-					onDisconnected={() => {
-						machines.forget(disconnect.value.id);
-						setConfirming(undefined);
-						onDisconnected?.();
-					}}
-					onDismiss={() => setConfirming(undefined)}
-				/>
-			)}
-		</>
-	);
-	return { dialogs, rename: setRenaming, disconnect: setConfirming };
+function openRow(event: MouseEvent<HTMLTableRowElement>) {
+	if (
+		event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey
+		|| event.shiftKey || event.altKey
+	) return;
+	let target = event.target;
+	if (!(target instanceof Element) || target.closest("a, button, input, label, select")) return;
+	if (String(window.getSelection() ?? "")) return;
+	event.currentTarget.querySelector<HTMLAnchorElement>(".machines-name-link")?.click();
 }
 
 /**
- * The desktop table, as Tailscale's: machine, owner, host, version, agent, shared, last seen, and
- * actions. A machine is its name and badges alone: it serves every repository its owner can push
- * to. A teammate's machine fills the columns it has the facts for, shows its switch on and out of
- * reach, and has no actions: only its owner changes it. The star, the person's default, is theirs.
+ * The desktop table, as Tailscale's: machine, owner, host, version, agent, shared and last seen. A
+ * machine is its name and badges alone: it serves every repository its owner can push to. Each row
+ * opens its machine's page, as GitHub's and Vercel's lists do: its name is the link, the one stop
+ * the keyboard makes on it, the rest of the row follows it, and a chevron ends it. A teammate's
+ * machine fills the columns it has the facts for and shows its switch on and out of reach; its page
+ * only reads. The star, the person's default, is theirs.
  */
 function MachineTable(
-	{ labelledBy, list, owner, machines, onRename, onDisconnect }: {
+	{ labelledBy, list, owner, machines }: {
 		labelledBy: string;
 		list: Listed[];
 		owner: Owner | undefined;
 		machines: ReturnType<typeof useMachines>;
-		onRename: (machine: Machine) => void;
-		onDisconnect: (machine: Machine) => void;
 	},
 ) {
 	let now = Date.now();
@@ -437,9 +311,7 @@ function MachineTable(
 						<span data-tooltip={SHARE_DETAIL} tabIndex={0}>Shared</span>
 					</TableHead>
 					<TableHead className="machines-status-column">Last seen</TableHead>
-					<TableHead className="machines-actions-column">
-						<span className="sr-only">Actions</span>
-					</TableHead>
+					<TableCell aria-hidden="true" className="machines-chevron-column" />
 				</TableRow>
 			</TableHeader>
 			{!list.length && (
@@ -464,7 +336,7 @@ function MachineTable(
 						let own = isTeammate(machine) ? undefined : machine;
 						let who = theirs?.owner ?? owner;
 						return (
-							<TableRow key={machine.id}>
+							<TableRow className="machines-table-row" key={machine.id} onClick={openRow}>
 								<TableCell>
 									<span className="machines-stack">
 										<span className="machines-name-line">
@@ -473,7 +345,13 @@ function MachineTable(
 												label={machine.label}
 												onToggle={() => void machines.favor(machine.id, !machine.favorite)}
 											/>
-											<span className="machines-name" title={machine.label}>{machine.label}</span>
+											<a
+												className="machines-name machines-name-link"
+												href={machinePath(machine.id)}
+												title={machine.label}
+											>
+												{machine.label}
+											</a>
 											{own?.autoRun && (
 												<Badge
 													icon={PlayIcon}
@@ -541,17 +419,10 @@ function MachineTable(
 								<TableCell className="machines-status-column">
 									<Status machine={machine} now={now} />
 								</TableCell>
-								<TableCell className="machines-actions-column">
-									{own && (
-										<MachineActions
-											copies={copiesFor(own, machines.recommended)}
-											machine={own}
-											onDisconnect={() => onDisconnect(own)}
-											onFavorite={() => void machines.favor(own.id, !own.favorite)}
-											onRename={() => onRename(own)}
-											onResources={() => goTo(`/machines?machine=${encodeURIComponent(own.id)}`)}
-										/>
-									)}
+								<TableCell aria-hidden="true" className="machines-chevron-column">
+									<span className="machines-chevron">
+										<ChevronIcon className="machines-row-chevron" size={12} />
+									</span>
 								</TableCell>
 							</TableRow>
 						);
@@ -632,7 +503,7 @@ function MachineRows(
 										className="machines-row"
 										onClick={() => {
 											safeSessionStorage.setItem(SCROLL_KEY, String(page()?.scrollTop ?? 0));
-											goTo(`/machines?machine=${encodeURIComponent(machine.id)}`);
+											goTo(machinePath(machine.id));
 										}}
 										type="button"
 									>
@@ -670,7 +541,6 @@ export function YourMachines(
 	let headingId = useId();
 	let phone = usePhoneWidth();
 	let [query, setQuery] = useState("");
-	let { dialogs, rename, disconnect } = useMachineDialogs(machines);
 	let all = allMachines(machines);
 	if (!all) {
 		return machines.error
@@ -706,24 +576,16 @@ export function YourMachines(
 			)}
 			{phone
 				? <MachineRows list={list} machines={machines} owner={owner} />
-				: (
-					<MachineTable
-						labelledBy={headingId}
-						list={list}
-						owner={owner}
-						machines={machines}
-						onDisconnect={disconnect}
-						onRename={rename}
-					/>
-				)}
-			{dialogs}
+				: <MachineTable labelledBy={headingId} list={list} machines={machines} owner={owner} />}
 		</section>
 	);
 }
 
 /**
- * One machine on a phone, at /machines?machine=<id>: its name and state, what it is, and its
- * actions as full-width rows. Back returns to the list where it was.
+ * One machine, at /machines?machine=<id>, as its row in the list opens it: what it is, its
+ * settings, then its actions as full-width rows, the ones its owner takes in every state: favorite,
+ * sharing, a command to copy where it needs updating or pairing again, and Disconnect, which asks
+ * first. A teammate's machine reads its settings and offers its favorite. Back returns to the list.
  */
 export function MachineDetail(
 	{ id, owner, machines }: {
@@ -733,10 +595,12 @@ export function MachineDetail(
 	},
 ) {
 	let machine = allMachines(machines)?.find(value => value.id === id);
-	let { dialogs, rename, disconnect } = useMachineDialogs(machines, () => goTo("/machines"));
-	let [copied, setCopied] = useState<string>();
+	let [confirming, setConfirming] = useState<Machine>();
+	let disconnect = useTransitionPresence(confirming, 150, motionImmediately());
+	// A copied command says so for a moment; one the browser wouldn't copy is offered to select.
+	let [copied, setCopied] = useState<{ command: string; ok: boolean }>();
 	useEffect(() => {
-		if (!copied) return;
+		if (!copied?.ok) return;
 		let timer = window.setTimeout(() => setCopied(undefined), 1500);
 		return () => window.clearTimeout(timer);
 	}, [copied]);
@@ -800,16 +664,8 @@ export function MachineDetail(
 					</div>
 				))}
 			</dl>
-			<MachineResources machine={machine} owner={who?.login} />
+			<MachineSettings machine={machine} owner={who?.login} />
 			<ul aria-label={`Actions for ${machine.label}`} className="machines-detail-actions">
-				{own && (
-					<li>
-						<button className="machines-row" onClick={() => rename(own)} type="button">
-							<PencilIcon aria-hidden="true" size={16} />
-							Edit machine name…
-						</button>
-					</li>
-				)}
 				<li>
 					<button
 						aria-pressed={machine.favorite}
@@ -841,31 +697,38 @@ export function MachineDetail(
 						</button>
 					</li>
 				)}
-				{own && copiesFor(own, machines.recommended).map(item => (
-					<li key={item.command}>
-						<button
-							className="machines-row"
-							onClick={() =>
-								navigator.clipboard.writeText(item.command).then(
-									() => setCopied(item.command),
-									() => {},
-								)}
-							type="button"
-						>
-							<CopyIcon />
-							<span className="machines-row-text">
-								{copied === item.command ? "Copied" : item.label}
-								<code className="machines-secondary">{item.command}</code>
-							</span>
-						</button>
-					</li>
-				))}
+				{own && copiesFor(own, machines.recommended).map(item => {
+					let state = copied?.command === item.command ? copied : undefined;
+					return (
+						<li key={item.command}>
+							<button
+								className="machines-row"
+								onClick={() =>
+									navigator.clipboard.writeText(item.command).then(
+										() => setCopied({ command: item.command, ok: true }),
+										() => setCopied({ command: item.command, ok: false }),
+									)}
+								type="button"
+							>
+								{state?.ok
+									? <CheckIcon aria-hidden="true" className="machines-copyable-done" size={16} />
+									: <CopyIcon />}
+								<span className="machines-row-text">
+									{state?.ok ? "Copied" : item.label}
+									<code className="machines-secondary">
+										{state && !state.ok ? `Select to copy: ${item.command}` : item.command}
+									</code>
+								</span>
+							</button>
+						</li>
+					);
+				})}
 				{own && (
 					<li>
 						<button
 							className="machines-row"
 							data-tone="destructive"
-							onClick={() => disconnect(own)}
+							onClick={() => setConfirming(own)}
 							type="button"
 						>
 							<CloseIcon aria-hidden="true" size={16} />
@@ -874,7 +737,18 @@ export function MachineDetail(
 					</li>
 				)}
 			</ul>
-			{dialogs}
+			{disconnect.phase !== "closed" && (
+				<DisconnectMachineDialog
+					machine={disconnect.value}
+					motion={disconnect}
+					onDisconnected={() => {
+						machines.forget(disconnect.value.id);
+						setConfirming(undefined);
+						goTo("/machines");
+					}}
+					onDismiss={() => setConfirming(undefined)}
+				/>
+			)}
 		</div>
 	);
 }
