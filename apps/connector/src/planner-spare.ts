@@ -167,6 +167,11 @@ export type PlannerSpares = {
 	 * so from now on, and one started otherwise is replaced.
 	 */
 	managed(value: boolean): void;
+	/**
+	 * A launch waits for room in the machine's pool: every ready spare goes, giving its room to it,
+	 * and none starts again while any waits.
+	 */
+	crowded(): void;
 	/** Stop every spare that has no document and remove its slot. */
 	stop(): Promise<void>;
 };
@@ -235,10 +240,10 @@ async function removeSlot(slot: string) {
 const REPOSITORY = /^[\w.-]+\/[\w.-]+$/;
 
 /**
- * The memory the machine's agents share, in bytes: their memory limit, and what is free in it now
- * for another launch (see `resourcePool`).
+ * The memory the machine's agents share, in bytes: their memory limit, what is free in it now for
+ * another launch, and how many launches wait for room in it (see `resourcePool`).
  */
-export type Memory = () => { total: number; available: number };
+export type Memory = () => { total: number; available: number; waiting?: number };
 
 const MEMORY: Memory = () => ({ total: totalmem(), available: freemem() });
 
@@ -422,6 +427,11 @@ export function plannerSpares(options: {
 			return { ...record, served };
 		});
 	let bound = () => spareBound(memory().total, cap);
+	/** Whether a spare would take room a launch waits for, or the pool has too little for one. */
+	let crowding = () => {
+		let room = memory();
+		return !!room.waiting || room.available < SPARE_BYTES + RESERVE_BYTES;
+	};
 	/**
 	 * How many spares each entry keeps: the most recently served first, registered checkouts no
 	 * Planner ran in after them, one each to the bound, then a bursting entry's more.
@@ -599,8 +609,9 @@ export function plannerSpares(options: {
 			else refuse(entry);
 			return;
 		}
-		// Room in the pool for its microVM and what it loads, beside the next launch's boot.
-		if (memory().available < SPARE_BYTES + RESERVE_BYTES) {
+		// Room in the pool for its microVM and what it loads, beside the next launch's boot, and no
+		// launch waiting for room, which a spare would take.
+		if (crowding()) {
 			entry.memory ??= Date.now();
 			publish();
 			later(entry, lane, MEMORY_WAIT_MS);
@@ -676,7 +687,11 @@ export function plannerSpares(options: {
 			return;
 		}
 		// Its slot goes back once its workload starts in its microVM, or it is ready or gone.
-		spare.child.once("workload", free);
+		let booted = false;
+		spare.child.once("workload", () => {
+			booted = true;
+			free();
+		});
 		void spare.exited.then(free);
 		lane.spare = spare;
 		let timer: ReturnType<typeof setTimeout> | undefined;
@@ -692,6 +707,14 @@ export function plannerSpares(options: {
 		clearTimeout(timer);
 		free();
 		if (lane.spare !== spare) return;
+		// A launch came to wait for room while it booted: it gives its room up at once.
+		if (ready && !stopped && crowding()) {
+			release(lane);
+			entry.memory ??= Date.now();
+			publish();
+			later(entry, lane, MEMORY_WAIT_MS);
+			return;
+		}
 		if (ready && !stopped) {
 			lane.ready = true;
 			lane.since = Date.now();
@@ -723,8 +746,9 @@ export function plannerSpares(options: {
 		let printed = (spare as Spare & { printed(): boolean }).printed();
 		await spare.discard();
 		if (stopped) return;
-		if (printed) {
-			// It took spare mode once, so this start failed, not the mode: tried again later.
+		if (printed || !booted) {
+			// It took spare mode once, or its microVM never booted (no room in the pool, or no image),
+			// so this start failed, not the mode: tried again later.
 			later(entry, lane, backoff(lane.attempt++));
 			return;
 		}
@@ -926,6 +950,18 @@ export function plannerSpares(options: {
 			else void remember(repository, undefined);
 		},
 		stop: () => stopping ??= stop(),
+		crowded() {
+			if (stopped) return;
+			for (let entry of entries.values()) {
+				for (let each of entry.lanes) {
+					if (!each.ready || !each.spare) continue;
+					release(each);
+					entry.memory ??= Date.now();
+					later(entry, each, MEMORY_WAIT_MS);
+				}
+			}
+			publish();
+		},
 		managed(value) {
 			if (value === managed) return;
 			managed = value;
@@ -958,6 +994,7 @@ function spawnSpare(
 	let inherited = plannerEnvironment(options.managed, slot, options.env, options.agentStore);
 	for (let name of HANDED) delete inherited[name];
 	let child = spawnIn(options.sandbox, {
+		what: `the spare Planner for ${entry.repository}`,
 		command: options.command,
 		env: {
 			...inherited,

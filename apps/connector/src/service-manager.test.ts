@@ -87,6 +87,25 @@ function systemd(line: string): Partial<Outcome> | undefined {
 	return undefined;
 }
 
+test("on Linux, a user manager of systemd 254 or later starts the service in its own leaf of its delegated cgroup", async () => {
+	let units: Record<string, string> = {};
+	for (let version of ["255.4-1ubuntu8", "253.5-1"]) {
+		let { home, host, program } = await machine(
+			"linux",
+			line =>
+				line === "systemctl --user show --property=Version"
+					? { stdout: `Version=${version}\n` }
+					: systemd(line),
+		);
+		await installService(host, program, { version: "0.0.2" });
+		units[version] = await readFile(unitPath(home), "utf8");
+	}
+	expect(units["255.4-1ubuntu8"]).toContain("Delegate=yes\nDelegateSubgroup=connector\n");
+	// Before 254 systemd takes no DelegateSubgroup=, and chopin moves itself into its leaf.
+	expect(units["253.5-1"]).toContain("Delegate=yes\n");
+	expect(units["253.5-1"]).not.toContain("DelegateSubgroup");
+});
+
 test("on Linux, install enables linger, writes the unit and enables it", async () => {
 	let { home, directory, bin, calls, host, program, settings } = await machine("linux", systemd);
 	let installed = await installService(host, program, { version: "0.0.2" });

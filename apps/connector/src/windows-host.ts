@@ -2,8 +2,6 @@ import { dlopen, FFIType, ptr } from "bun:ffi";
 
 /** `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: closing the job's last handle ends every process in it. */
 const KILL_ON_JOB_CLOSE = 0x2000;
-/** `JOB_OBJECT_LIMIT_JOB_MEMORY`: the job's processes together commit no more than its limit. */
-const JOB_MEMORY = 0x200;
 /** `JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP`. */
 const CPU_HARD_CAP = 0x1 | 0x4;
 /**
@@ -13,8 +11,6 @@ const CPU_HARD_CAP = 0x1 | 0x4;
 const ACCOUNTING = 1;
 const EXTENDED_LIMITS = 9;
 const CPU_RATE = 15;
-/** `JobObjectMemoryUsageInformation`: the memory a job's processes have committed, and its peak. */
-const MEMORY_USAGE = 28;
 /** `PROCESS_SET_QUOTA | PROCESS_TERMINATE`, what assigning a process to a job takes. */
 const ASSIGN = 0x0100 | 0x0001;
 
@@ -141,10 +137,15 @@ export type KillJob = {
 
 /**
  * Puts process `pid`, just started, in a job that ends it and every process it starts when the job
- * is killed or closed, so stopping a launch never leaves its OpenVMM running, as killing `nvx.exe`
- * alone does. A process `pid` starts before it joins is not in the job; `nvx` starts OpenVMM only
- * after it has read and checked its arguments and artifacts, later than this. Undefined where the
- * job can't be made, or off Windows.
+ * is killed or closed, so stopping a launch never leaves its OpenVMM running. A process `pid`
+ * starts before it joins is not in the job: Bun starts no process suspended, so `pid` runs from the
+ * moment it is made and is put in its jobs (the pool's, then this) once `spawn` returns, in the
+ * same tick. `nvx` starts OpenVMM, its one child, only after it has read its arguments, checked its
+ * artifacts and made the VM's folder and configuration, which takes far longer, but nothing makes
+ * it so. An OpenVMM that won the race still ends with `nvx.exe`: `nvx sandbox run` starts it in a
+ * job of its own that only `nvx.exe` holds, which ends it however `nvx.exe` ends, so this job's kill
+ * ends it too. Such a VM's cycles alone would be outside the pool's CPU cap (see `jobCap`).
+ * Undefined where the job can't be made, or off Windows.
  */
 export function killJob(pid: number): KillJob | undefined {
 	if (process.platform !== "win32") return undefined;
@@ -195,24 +196,10 @@ export type JobCalls = Pick<
 	Kernel32,
 	| "CreateJobObjectW"
 	| "SetInformationJobObject"
-	| "QueryInformationJobObject"
 	| "OpenProcess"
 	| "AssignProcessToJobObject"
 	| "CloseHandle"
 >;
-
-/**
- * `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`, 144 bytes on x64, holding a job's processes to `bytes` of
- * committed memory together: `JOB_OBJECT_LIMIT_JOB_MEMORY` in LimitFlags, at offset 16, and the
- * limit in JobMemoryLimit, at 120.
- */
-export function jobMemoryLimit(bytes: number) {
-	let limits = new Uint8Array(144);
-	let view = new DataView(limits.buffer);
-	view.setUint32(16, JOB_MEMORY, true);
-	view.setBigUint64(120, BigInt(Math.floor(bytes)), true);
-	return limits;
-}
 
 /**
  * `JOBOBJECT_CPU_RATE_CONTROL_INFORMATION`, 8 bytes: a hard cap of `rate` cycles in every 10,000 of
@@ -228,17 +215,15 @@ export function jobCpuRate(rate?: number) {
 	return control;
 }
 
-/** The job every agent's microVM runs in, which holds them to the machine's limits together. */
+/** The job every agent's microVM runs in, which holds them to the machine's CPU limit together. */
 export type PoolJob = {
-	/** Holds the job to `memoryBytes`, and to `cpuRate` cycles in 10,000 where given. */
-	limit(memoryBytes: number, cpuRate?: number): boolean;
+	/** Holds the job to `cpuRate` cycles in 10,000 where given, or none. */
+	limit(cpuRate?: number): boolean;
 	/**
 	 * Puts process `pid`, just started, in the job, before its own job (`killJob`), which is then
 	 * nested in this one.
 	 */
 	adopt(pid: number): boolean;
-	/** The memory its processes have committed now, in bytes; undefined where it can't be read. */
-	used(): number | undefined;
 };
 
 /**
@@ -259,11 +244,7 @@ export function poolJob(given?: JobCalls): PoolJob | undefined {
 	if (!job) return undefined;
 	let rated = false;
 	return {
-		limit(memoryBytes, cpuRate) {
-			let memory = jobMemoryLimit(memoryBytes);
-			if (!calls.SetInformationJobObject(job, EXTENDED_LIMITS, ptr(memory), memory.length)) {
-				return false;
-			}
+		limit(cpuRate) {
 			// Rate control is never turned on only to be turned off.
 			if (cpuRate === undefined && !rated) return true;
 			let rate = jobCpuRate(cpuRate);
@@ -277,14 +258,6 @@ export function poolJob(given?: JobCalls): PoolJob | undefined {
 			let done = !!calls.AssignProcessToJobObject(job, child);
 			calls.CloseHandle(child);
 			return done;
-		},
-		used() {
-			// JOBOBJECT_MEMORY_USAGE_INFORMATION: JobMemory, then PeakJobMemoryUsed.
-			let usage = new Uint8Array(16);
-			if (!calls.QueryInformationJobObject(job, MEMORY_USAGE, ptr(usage), usage.length, null)) {
-				return undefined;
-			}
-			return Number(new DataView(usage.buffer).getBigUint64(0, true));
 		},
 	};
 }

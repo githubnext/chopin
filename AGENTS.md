@@ -487,9 +487,11 @@ durable.
   host path a guest's environment, command or working directory names is where its share has it
   (`inGuest` in `vmSpec`). A refusal of an older connector never names a release before
   `NVX_RELEASE`. Every agent's microVM is sized from the machine's resource pool as it is let in
-  and waits for room in it (`resourcePool` in `apps/connector/src/resources.ts`); the pool is one
-  cgroup under the service's delegated unit, or one Job object, and a lower limit never stops a
-  running agent (see [Machine resources](docs/nvx-sandbox.md#machine-resources)). The run's MCP
+  and waits for room in it, 10 minutes at most (`resourcePool` in `apps/connector/src/resources.ts`);
+  each boots with 1 GiB less than the memory limit, the host's cost of its microVM. The pool is one
+  cgroup under chopin's own delegated service unit, never another's, or one Job object holding the
+  CPU limit only, and a lower limit never stops a running agent (see
+  [Machine resources](docs/nvx-sandbox.md#machine-resources)). The run's MCP
   bridge runs in the guest
   on the image's Node and reads an investigation's images in the guest's repository. Windows (WHP)
   is designed but not yet run end to end. See [Agents in NVX microVMs](docs/nvx-sandbox.md) and

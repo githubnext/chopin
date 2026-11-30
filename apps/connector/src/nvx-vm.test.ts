@@ -27,7 +27,7 @@ import { artifactsAt, UNSUPPORTED_LEAD } from "./nvx";
 import { AgentStore } from "./machine-store";
 import { machineRecipes, openMachineSandbox } from "./machine-sandbox";
 import { createOutput } from "./output";
-import { cgroupCap, hostSize, resourcePool } from "./resources";
+import { cgroupCap, hostSize, type NoCap, type PoolCap, resourcePool } from "./resources";
 import { plannerEnvironment, servePlanners } from "./planner";
 import { plannerSpares } from "./planner-spare";
 import { type LaunchGate, launchGate } from "./launch-gate";
@@ -81,11 +81,17 @@ let scratch = mkdtempSync(join(tmpdir(), "chopin-nvx-vm-"));
 let base = process.env.CHOPIN_NVX_TEST_BASE ?? join(scratch, "state");
 let sandbox: Sandbox;
 /**
- * This machine's own resources: held together by a cgroup where these tests run in a systemd unit
- * whose cgroup is delegated to them, as chopin's service is (`systemd-run --user -p Delegate=yes`),
- * and by nothing elsewhere, as a terminal's `chopin connect`.
+ * This machine's own resources: held together by a cgroup where these tests run as a systemd unit
+ * whose cgroup is delegated to them, as chopin's service is (`systemd-run --user -p Delegate=yes`,
+ * with `-p DelegateSubgroup=connector` on systemd 254 or later, or without), and by nothing
+ * elsewhere, as a terminal's `chopin connect`.
  */
-let cap = usable ? cgroupCap() : { reason: "no microVMs" };
+function ownUnit() {
+	let own = readFileSync("/proc/self/cgroup", "utf8").match(/^0::(.*)$/m)?.[1] ?? "";
+	return own.split("/").filter(Boolean).reverse().find(name => name !== "connector");
+}
+let unit = usable ? ownUnit() : undefined;
+let cap: PoolCap | NoCap = unit ? cgroupCap({ service: true, unit }) : { reason: "not-service" };
 let pool = resourcePool({ host: hostSize(), ...!("reason" in cap) ? { cap } : {} });
 let chopin: ReturnType<typeof Bun.serve>;
 let other: ReturnType<typeof Bun.serve>;
@@ -405,16 +411,17 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 				return { mib: Number(kib) / 1024, processors: out.trim().split("\n").at(-1) };
 			};
 			try {
+				// 1 GiB of each limit is left for what running the microVM costs the host.
 				pool.update({ memoryMib: 3072 });
 				let small = await size();
 				// The guest's kernel keeps a little of it for itself.
-				expect(small.mib).toBeGreaterThan(2600);
-				expect(small.mib).toBeLessThanOrEqual(3072);
+				expect(small.mib).toBeGreaterThan(1700);
+				expect(small.mib).toBeLessThanOrEqual(2048);
 				expect(small.processors).toBe("1");
 				pool.update({ memoryMib: 6144 });
 				let large = await size();
-				expect(large.mib).toBeGreaterThan(5600);
-				expect(large.mib).toBeLessThanOrEqual(6144);
+				expect(large.mib).toBeGreaterThan(4600);
+				expect(large.mib).toBeLessThanOrEqual(5120);
 			} finally {
 				pool.update({});
 			}
@@ -459,6 +466,63 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 			}
 		},
 		120_000,
+	);
+
+	test.skipIf("reason" in cap)(
+		"an agent that fills its memory under the least memory limit isn't stopped by the limit",
+		async () => {
+			if ("reason" in cap || !("procs" in cap.join)) return;
+			let agents = cap.join.procs.replace(/\/cgroup\.procs$/, "");
+			let tokens = join(base, "runs", "vm-fill.tokens");
+			mkdirSync(tokens, { recursive: true });
+			let kills = () =>
+				Number(
+					/^oom_kill (\d+)$/m.exec(readFileSync(join(agents, "memory.events"), "utf8"))?.[1] ?? 0,
+				);
+			// Every page the guest can allocate, beside its kernel's, touched and held until told.
+			let fill = [
+				"const fs = require('node:fs');",
+				"const kib = Number(/MemAvailable:\\s+(\\d+)/.exec(fs.readFileSync('/proc/meminfo', 'utf8'))[1]);",
+				"const held = [];",
+				"for (let left = kib * 1024 - (48 << 20); left > 0; left -= 16 << 20) {",
+				"held.push(Buffer.alloc(16 << 20, 1)); }",
+				"console.log('filled', held.length * 16);",
+				"process.stdin.once('data', () => process.exit(0));",
+			].join(" ");
+			try {
+				pool.update({ memoryMib: 2048 });
+				expect(readFileSync(join(agents, "memory.max"), "utf8").trim()).toBe(String(2 * 1024 ** 3));
+				let before = kills();
+				let child = sandbox.spawn({
+					command: ["bash", "-c", 'exec node -e "$1"', "fill", fill],
+					cwd: tokens,
+					env: {},
+					stdin: "pipe",
+					own: [tokens],
+				});
+				let out = "";
+				let err = "";
+				child.stderr.on("data", chunk => err += chunk);
+				let filled = new Promise<void>(resolve =>
+					child.stdout.on("data", chunk => {
+						out += chunk;
+						if (out.includes("\n")) resolve();
+					})
+				);
+				let closed = new Promise<number | null>(resolve => child.once("close", resolve));
+				await Promise.race([filled, closed]);
+				expect(out).toMatch(/^filled \d+/);
+				// The host holds every page its 1 GiB guest touched, in the pool, beside OpenVMM's own.
+				expect(cap.used()).toBeGreaterThan(0.9 * 1024 ** 3);
+				expect(cap.used()).toBeLessThan(2 * 1024 ** 3);
+				child.stdin!.end("done\n");
+				expect([await closed, err]).toEqual([0, ""]);
+				expect(kills()).toBe(before);
+			} finally {
+				pool.update({});
+			}
+		},
+		180_000,
 	);
 
 	test(

@@ -817,6 +817,39 @@ test.skipIf(process.platform === "win32")(
 );
 
 test.skipIf(process.platform === "win32")(
+	"while a launch waits for room in the machine's pool, ready spares give theirs up and none starts",
+	async () => {
+		let server = chopin();
+		let waiting = 0;
+		let it = await machine({
+			url: server.url,
+			memory: () => ({ total: 64 * SPARE_BYTES, available: 64 * SPARE_BYTES, waiting }),
+		});
+		let spares = it.start();
+		try {
+			await until(() => it.state() === "ready", 20_000);
+			waiting = 1;
+			spares.crowded();
+			expect(it.state()).toBe("memory");
+			await until(
+				async () =>
+					(await it.events()).some(entry => entry.event === "end" || entry.event === "sigterm"),
+				10_000,
+			);
+			// Not taken for a document either, while it waits for room.
+			expect(await spares.take(REPOSITORY)).toBeUndefined();
+			await Bun.sleep(300);
+			expect((await it.events()).filter(entry => entry.event === "start")).toHaveLength(1);
+		} finally {
+			it.abort.abort();
+			await spares.stop();
+			await server.stop();
+		}
+	},
+	60_000,
+);
+
+test.skipIf(process.platform === "win32")(
 	"a spare that served a document is never handed another: the next document gets the replacement, and the first starts again cold in its own slot",
 	async () => {
 		let server = chopin();

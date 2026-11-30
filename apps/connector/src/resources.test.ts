@@ -9,12 +9,12 @@ import {
 	type CgroupFiles,
 	jobCap,
 	keepLimits,
-	NOT_SERVICE,
 	type PoolCap,
 	resourcePool,
 	resourcesWords,
 	savedLimits,
 } from "./resources";
+import type { UncappedReason } from "@chopin/protocol/connector";
 import { type JobCalls, poolJob } from "./windows-host";
 
 const GIB = 1024 ** 3;
@@ -166,7 +166,7 @@ describe("letting launches into the pool", () => {
 		let available = 0;
 		let pool = resourcePool({ host: HOST, available: () => available, pollMs: 10 });
 		let stop = new AbortController();
-		let first = pool.admit(stop.signal);
+		let first = pool.admit({ signal: stop.signal });
 		let second = pool.admit();
 		stop.abort(new Error("stopped"));
 		expect(first).rejects.toThrow("stopped");
@@ -176,8 +176,47 @@ describe("letting launches into the pool", () => {
 		expect(pool.waiting()).toBe(0);
 	});
 
+	test("a launch with no room for its wait's length ends, saying the memory limit and the agents that fill it, and who waits is heard each time it changes", async () => {
+		let used = 0;
+		let { cap } = recorder({ used: () => used });
+		let heard: string[][] = [];
+		let pool = resourcePool({
+			host: HOST,
+			saved: { memoryMib: 8192 },
+			cap,
+			available: () => 64 * GIB,
+			pollMs: 5,
+			waitMs: 40,
+			waiting: launches => heard.push(launches.map(launch => launch.what)),
+		});
+		pool.admitNow("the Planner of https://chopin.example/d/1")!.booted();
+		pool.admitNow("the build run-1")!.booted();
+		used = 7.5;
+		let waiting = pool.admit({ what: "the spike run-2" });
+		expect(heard).toEqual([["the spike run-2"]]);
+		expect(pool.memory().waiting).toBe(1);
+		await expect(waiting).rejects.toThrow(
+			"Not run: for 1 minute this machine had no room for another agent's microVM: 2 agents (the Planner of https://chopin.example/d/1, the build run-1) use 7.5 GiB of its 8 GiB memory limit. Raise the limit on its page in Chopin, or stop one of its agents.",
+		);
+		expect(heard).toEqual([["the spike run-2"], []]);
+		expect(pool.waiting()).toBe(0);
+	});
+
+	test("where nothing reads what the pool uses, a launch that waited too long says what the host has left", async () => {
+		let pool = resourcePool({
+			host: HOST,
+			available: () => GIB / 2,
+			pollMs: 5,
+			waitMs: 20,
+		});
+		await expect(pool.admit({ what: "the Planner of https://chopin.example/d/2" })).rejects
+			.toThrow(
+				"Not run: for 1 minute this machine had no room for another agent's microVM: it has only 0.5 GiB of memory available, with none of chopin's agents running in its 32 GiB memory limit. Free some of its memory.",
+			);
+	});
+
 	test("a pool with no launch in it lets one in whatever the kernel still counts of the agents that left, at the smallest limit too", () => {
-		let used = 0.2;
+		let used = 1.2;
 		let { cap } = recorder({ used: () => used });
 		let pool = resourcePool({
 			host: HOST,
@@ -185,9 +224,11 @@ describe("letting launches into the pool", () => {
 			cap,
 			available: () => 64 * GIB,
 		});
+		expect(pool.limits().memoryMib).toBe(2048);
 		let only = pool.admitNow()!;
 		expect(only).toBeDefined();
-		// One agent fills a 1 GiB pool.
+		expect(only.size.memoryMib).toBe(1024);
+		// One agent fills a 2 GiB pool.
 		expect(pool.admitNow()).toBeUndefined();
 		only.ended();
 		expect(pool.admitNow()).toBeDefined();
@@ -204,7 +245,7 @@ describe("letting launches into the pool", () => {
 			available: () => available,
 		});
 		pool.admitNow()!.booted();
-		expect(pool.memory()).toEqual({ total: 4 * GIB, available: GIB });
+		expect(pool.memory()).toEqual({ total: 4 * GIB, available: GIB, waiting: 0 });
 		available = GIB / 2;
 		expect(pool.memory().available).toBe(GIB / 2);
 		expect(pool.admitNow()).toBeUndefined();
@@ -296,7 +337,10 @@ describe("holding the pool to its limits", () => {
 		let pool = resourcePool({ host: HOST, cap });
 		expect(pool.applied().capped).toBe(true);
 		pool.update({ cpus: 6 });
-		expect(pool.applied().capped).toBe(false);
+		expect(pool.applied()).toMatchObject({ capped: false, uncapped: "no-cpu-controller" });
+		expect(pool.headers()["chopin-connector-resources"]).toBe(
+			"6,32768,0,1,16384,no-cpu-controller",
+		);
 		expect(resourcesWords(pool)).toBe(
 			"Each agent boots with 1 vCPU and 16 GiB, but agents aren't held to 6 of 12 CPUs and 32 GiB of 64 GiB together: systemd gives chopin's service no CPU controller.",
 		);
@@ -328,13 +372,14 @@ describe("holding the pool to its limits", () => {
 		pool.update({ memoryMib: 8192 });
 		pool.update({ memoryMib: 16_384 });
 		expect(failures).toEqual(["EACCES"]);
-		expect(pool.applied().capped).toBe(false);
+		expect(pool.applied()).toMatchObject({ capped: false, uncapped: "cap-failed" });
 		// The cgroup still holds the pool to 2 GiB, which one more agent's boot fills.
 		expect(pool.admitNow()).toBeDefined();
 		expect(pool.admitNow()).toBeUndefined();
 		refusing = false;
 		pool.update({ memoryMib: 8192 });
 		expect(pool.applied().capped).toBe(true);
+		expect(pool.applied().uncapped).toBeUndefined();
 		expect(pool.admitNow()).toBeDefined();
 	});
 
@@ -343,9 +388,17 @@ describe("holding the pool to its limits", () => {
 		expect(resourcesWords(pool)).toBe(
 			"Agents share at most 4 of 12 CPUs and 32 GiB of 64 GiB; each boots with 1 vCPU and 16 GiB.",
 		);
-		expect(resourcesWords(resourcePool({ host: HOST }), NOT_SERVICE)).toBe(
+		let terminal = resourcePool({ host: HOST, uncapped: "not-service" });
+		expect(terminal.headers()["chopin-connector-resources"]).toBe("12,32768,0,1,16384,not-service");
+		expect(resourcesWords(terminal)).toBe(
 			"Each agent boots with 1 vCPU and 16 GiB, but agents aren't held to 12 of 12 CPUs and 32 GiB of 64 GiB together: chopin doesn't run as its background service. To hold them to it: chopin service install.",
 		);
+		expect(resourcesWords(resourcePool({ host: HOST, uncapped: "old-service" }))).toContain(
+			"together: chopin's service was installed by an older chopin, without Delegate=yes. To hold them to it: chopin service install.",
+		);
+		expect(
+			resourcesWords(resourcePool({ host: HOST, uncapped: "cgroup-failed" }), "EACCES"),
+		).toContain("together: chopin couldn't make its agents' cgroup (EACCES).");
 	});
 });
 
@@ -414,16 +467,17 @@ function cgroupTree(tree: Record<string, string>, forked: string[] = []) {
 }
 
 describe("one cgroup for the pool, on Linux", () => {
-	let tree = (controllers = "cpu memory pids") => ({
-		"/proc/self/cgroup": `0::${UNIT}\n`,
+	let tree = (controllers = "cpu memory pids", own = UNIT) => ({
+		"/proc/self/cgroup": `0::${own}\n`,
 		[`${DIR}/cgroup.controllers`]: controllers,
-		[`${DIR}/cgroup.procs`]: "4242\n4250\n",
+		[`${DIR}/cgroup.procs`]: own === UNIT ? "4242\n4250\n" : "",
 	});
 
 	test("chopin's service, with its cgroup delegated, moves into a leaf of its own and holds its agents in another", () => {
 		let { fs, files, writes } = cgroupTree(tree(), ["4260"]);
 		let delegated: string[] = [];
 		let cap = cgroupCap({
+			service: true,
 			files: fs,
 			root: ROOT,
 			delegated: unit => delegated.push(unit) > 0,
@@ -438,6 +492,7 @@ describe("one cgroup for the pool, on Linux", () => {
 		writes.length = 0;
 		cap.set(8 * GIB, 4);
 		cap.set(16 * GIB, undefined);
+		// The limit itself is the backstop, and nothing throttles the agents below it.
 		expect(writes).toEqual([
 			[`${DIR}/agents/memory.max`, String(8 * GIB)],
 			[`${DIR}/agents/cpu.max`, "400000 100000"],
@@ -455,9 +510,17 @@ describe("one cgroup for the pool, on Linux", () => {
 		expect(cap.used()).toBe(1.5 * GIB);
 	});
 
+	test("a service systemd started in its leaf already (DelegateSubgroup=) has nothing to move", () => {
+		let { fs, files } = cgroupTree(tree(undefined, `${UNIT}/connector`));
+		let cap = cgroupCap({ service: true, files: fs, root: ROOT, delegated: () => true });
+		if ("reason" in cap) throw new Error(cap.reason);
+		expect(files.get(`${DIR}/cgroup.subtree_control`)).toBe("+memory +cpu");
+		expect(cap.join).toEqual({ procs: `${DIR}/agents/cgroup.procs` });
+	});
+
 	test("without the CPU controller it holds only the memory", () => {
 		let { fs, files, writes } = cgroupTree(tree("memory pids"));
-		let cap = cgroupCap({ files: fs, root: ROOT, delegated: () => true });
+		let cap = cgroupCap({ service: true, files: fs, root: ROOT, delegated: () => true });
 		if ("reason" in cap) throw new Error(cap.reason);
 		expect(cap.cpu).toBe(false);
 		expect(files.get(`${DIR}/cgroup.subtree_control`)).toBe("+memory");
@@ -466,27 +529,49 @@ describe("one cgroup for the pool, on Linux", () => {
 		expect(writes).toEqual([[`${DIR}/agents/memory.max`, String(GIB)]]);
 	});
 
-	test("anything but a delegated service's cgroup is left alone, and says why", () => {
-		let terminal = cgroupTree({
-			...tree(),
-			"/proc/self/cgroup": "0::/user.slice/user-1000.slice/session-4.scope\n",
-		});
-		expect(cgroupCap({ files: terminal.fs, root: ROOT, delegated: () => true })).toEqual({
-			reason: NOT_SERVICE,
-		});
-		let undelegated = cgroupTree(tree());
-		expect(cgroupCap({ files: undelegated.fs, root: ROOT, delegated: () => false })).toEqual({
-			reason: NOT_SERVICE,
-		});
-		let v1 = cgroupTree({ ...tree(), "/proc/self/cgroup": "12:memory:/user.slice\n" });
-		expect(cgroupCap({ files: v1.fs, root: ROOT, delegated: () => true })).toEqual({
-			reason: "the machine doesn't use cgroup v2",
-		});
-		let memoryless = cgroupTree(tree("cpu pids"));
-		expect(cgroupCap({ files: memoryless.fs, root: ROOT, delegated: () => true })).toEqual({
-			reason: "systemd gives chopin's service no memory controller",
-		});
-		for (let each of [terminal, undelegated, v1, memoryless]) expect(each.writes).toEqual([]);
+	test("only chopin's own delegated service's cgroup is divided; anything else is left alone, saying why", () => {
+		let cases: Array<
+			[string, Record<string, string>, Parameters<typeof cgroupCap>[0], UncappedReason]
+		> = [
+			[
+				"a terminal's connect",
+				{ ...tree(), "/proc/self/cgroup": "0::/user.slice/user-1000.slice/session-4.scope\n" },
+				{ service: true, delegated: () => true },
+				"not-service",
+			],
+			[
+				"another delegated service that runs chopin",
+				{
+					...tree(),
+					"/proc/self/cgroup": "0::/user.slice/user-1000.slice/user@1000.service/app.slice/"
+						+ "builds.service\n",
+				},
+				{ service: true, delegated: () => true },
+				"not-service",
+			],
+			["chopin's unit, but not as its service", tree(), { delegated: () => true }, "not-service"],
+			["a service installed before Delegate=yes", tree(), {
+				service: true,
+				delegated: () => false,
+			}, "old-service"],
+			[
+				"cgroup v1",
+				{ ...tree(), "/proc/self/cgroup": "12:memory:/user.slice\n" },
+				{ service: true, delegated: () => true },
+				"no-cgroup-v2",
+			],
+			["no memory controller", tree("cpu pids"), {
+				service: true,
+				delegated: () => true,
+			}, "no-memory-controller"],
+		];
+		for (let [name, files, options, reason] of cases) {
+			let each = cgroupTree(files);
+			expect([name, cgroupCap({ ...options, files: each.fs, root: ROOT })]).toEqual([name, {
+				reason,
+			}]);
+			expect(each.writes).toEqual([]);
+		}
 	});
 });
 
@@ -499,14 +584,6 @@ describe("one Job object for the pool, on Windows", () => {
 			SetInformationJobObject: (_job: unknown, kind: number, data: number, length: number) => {
 				calls.push(["set", kind, new Uint8Array(toArrayBuffer(data, 0, length)).slice()]);
 				return refuse ? 0 : 1;
-			},
-			QueryInformationJobObject: (_job: unknown, kind: number, data: number, length: number) => {
-				if (refuse || kind !== 28 || length !== 16) return 0;
-				// JobMemory, then PeakJobMemoryUsed.
-				let usage = new DataView(toArrayBuffer(data, 0, length));
-				usage.setBigUint64(0, BigInt(3 * GIB), true);
-				usage.setBigUint64(8, BigInt(5 * GIB), true);
-				return 1;
 			},
 			OpenProcess: (_access: number, _inherit: number, pid: number) => {
 				calls.push(["open", pid]);
@@ -524,27 +601,33 @@ describe("one Job object for the pool, on Windows", () => {
 		return { calls, fake: fake as unknown as JobCalls };
 	}
 
-	test("holds its jobs to the memory limit together, and their cycles to the CPU limit's share of every processor", () => {
+	test("holds its agents' cycles to the CPU limit's share of every processor, and not yet their memory", () => {
 		let { calls, fake } = kernel32();
 		let cap = jobCap({ processors: 12 }, poolJob(fake));
 		if ("reason" in cap) throw new Error(cap.reason);
 		cap.set(8 * GIB, 4);
-		let [memory, rate] = calls as Array<[string, number, Uint8Array]>;
-		expect(memory![1]).toBe(9);
-		expect(memory![2]).toHaveLength(144);
-		// JOB_OBJECT_LIMIT_JOB_MEMORY and JobMemoryLimit.
-		expect(fields(memory![2]).getUint32(16, true)).toBe(0x200);
-		expect(fields(memory![2]).getBigUint64(120, true)).toBe(BigInt(8 * GIB));
+		let [rate] = calls as Array<[string, number, Uint8Array]>;
+		expect(calls).toHaveLength(1);
 		expect(rate![1]).toBe(15);
 		// Enabled and a hard cap: 4 of 12 processors is 3,334 cycles in 10,000.
 		expect(fields(rate![2]).getUint32(0, true)).toBe(0x5);
 		expect(fields(rate![2]).getUint32(4, true)).toBe(3334);
 		calls.length = 0;
 		cap.set(8 * GIB, undefined);
-		expect(calls.map(call => call[1])).toEqual([9, 15]);
-		expect(fields((calls[1] as [string, number, Uint8Array])[2]).getUint32(0, true)).toBe(0);
-		// What its agents use is what the job's processes committed, not their peak.
-		expect(cap.used()).toBe(3 * GIB);
+		expect(calls.map(call => call[1])).toEqual([15]);
+		expect(fields((calls[0] as [string, number, Uint8Array])[2]).getUint32(0, true)).toBe(0);
+		// Launches are let in by the host's memory available, never by the job's count.
+		expect(cap.used()).toBeUndefined();
+		let pool = resourcePool({
+			host: { ...HOST, processors: 12 },
+			saved: { cpus: 4 },
+			cap,
+			available: () => 64 * GIB,
+		});
+		expect(pool.applied()).toMatchObject({ capped: false, uncapped: "windows-memory-unverified" });
+		expect(pool.headers()["chopin-connector-resources"]).toBe(
+			"4,32768,0,1,16384,windows-memory-unverified",
+		);
 	});
 
 	test("a pool whose CPU limit is every processor never turns rate control on", () => {
@@ -552,7 +635,7 @@ describe("one Job object for the pool, on Windows", () => {
 		let cap = jobCap({ processors: 12 }, poolJob(fake));
 		if ("reason" in cap) throw new Error(cap.reason);
 		cap.set(4 * GIB, undefined);
-		expect(calls.map(call => call[1])).toEqual([9]);
+		expect(calls).toEqual([]);
 	});
 
 	test("each launch's nvx.exe goes in the pool's job, and a refusal is said", () => {
@@ -563,10 +646,7 @@ describe("one Job object for the pool, on Windows", () => {
 		expect(cap.join.adopt(4242)).toBe(true);
 		expect(cap.join.adopt(1)).toBe(false);
 		expect(calls).toEqual([["open", 4242], ["assign", 7, 9], ["close", 9], ["open", 1]]);
-		expect(() => cap.set(GIB, undefined)).toThrow("refused");
-		expect(cap.used()).toBeUndefined();
-		expect(jobCap({ processors: 12 }, undefined)).toEqual({
-			reason: "chopin couldn't make a job object for its agents",
-		});
+		expect(() => cap.set(GIB, 2)).toThrow("refused");
+		expect(jobCap({ processors: 12 }, undefined)).toEqual({ reason: "job-failed" });
 	});
 });

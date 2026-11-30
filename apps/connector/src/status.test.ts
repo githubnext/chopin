@@ -209,7 +209,38 @@ test("status shows each repository's spare Planner under its connector, and a sp
 	);
 	expect(text).toContain(
 		"              Spare Planner for octo-org/third: waiting for memory (a spare takes about 300 MB, "
-			+ "with 1 GB of the machine's memory limit left free beside it; since 5 min ago)",
+			+ "with 1 GB of the machine's memory limit left free beside it, and none starts while "
+			+ "another agent waits for room; since 5 min ago)",
+	);
+});
+
+test("status shows the launches waiting for room in the machine's memory limit under its connector", async () => {
+	let { directory, host } = await machine();
+	let lock = `${"e".repeat(64)}`;
+	await writeFile(
+		join(directory, `${lock}.lock`),
+		JSON.stringify({ pid: process.pid, checkouts: { "octo-org/score": "/work/score" } }),
+	);
+	let since = Date.now() - 3 * 60_000;
+	await writeFile(
+		join(directory, `${lock}.waiting.json`),
+		JSON.stringify([
+			{ what: "the Planner of https://chopin.example/d/D_1", since },
+			{ what: "the build 7f3a", since },
+		]),
+	);
+	let report = await collectStatus({ directory, server: "https://x", source: "config", host });
+	expect(report.connectors[0]?.waiting).toEqual([
+		{ what: "the Planner of https://chopin.example/d/D_1", since: new Date(since).toISOString() },
+		{ what: "the build 7f3a", since: new Date(since).toISOString() },
+	]);
+	let text = formatStatus(report);
+	expect(text).toContain(
+		"              Waiting for room in the machine's memory limit: the Planner of "
+			+ "https://chopin.example/d/D_1 (since 3 min ago)",
+	);
+	expect(text).toContain(
+		"              Waiting for room in the machine's memory limit: the build 7f3a (since 3 min ago)",
 	);
 });
 

@@ -86,12 +86,18 @@ export type StatusReport = {
 		/**
 		 * Its spare Planners, one per repository it recently ran a Planner in or has a registered
 		 * checkout of, as many as it keeps: `state` is `starting`, `ready` (since it printed ready),
-		 * `memory` (too little free in the machine's memory limit to start one, since it first
-		 * tried), `unsupported` (the
+		 * `memory` (too little free in the machine's memory limit to start one, or another launch
+		 * waits for room in it, since it first tried), `unsupported` (the
 		 * Planner command never took spare mode, since then) or `off` (`--no-planner-spare`);
 		 * `command` names the Planner command's program. `since` is ISO 8601.
 		 */
 		spares?: Array<Omit<SpareState, "since"> & { since: string }>;
+		/**
+		 * The launches waiting for room in the machine's memory limit, in the order they will be let
+		 * in: `what` each is ("the Planner of <document>"), and `since` when, ISO 8601. Each ends
+		 * after 10 minutes, saying what fills the pool.
+		 */
+		waiting?: Array<{ what: string; since: string }>;
 	}>;
 	service: ServiceStatus | { state: "unknown"; detail: string };
 	/** Whether agents run in NVX microVMs here, and if not, why and the one fix. */
@@ -238,6 +244,14 @@ export async function collectStatus(options: {
 					})),
 				}
 				: {}),
+			...(item.waiting
+				? {
+					waiting: item.waiting.map(({ what, since }) => ({
+						what,
+						since: new Date(since).toISOString(),
+					})),
+				}
+				: {}),
 		})),
 		service,
 		...(options.sandbox ? { sandbox: options.sandbox } : {}),
@@ -316,27 +330,32 @@ function failing(failure: Failure, now: number) {
 	}`;
 }
 
-/** `bytes` as a person reads a size. */
+/** How long ago `since` (ISO 8601) was, as a person reads it. */
+function ago(since: string, now: number) {
+	let minutes = Math.max(0, Math.round((now - Date.parse(since)) / 60_000));
+	return minutes < 1
+		? "just now"
+		: minutes < 120
+		? `${minutes} min ago`
+		: `${Math.round(minutes / 60)} h ago`;
+}
+
 /** One status line for a repository's spare Planner. */
 function spareLine(spare: Omit<SpareState, "since"> & { since: string }, now: number) {
-	let since = Math.max(0, Math.round((now - Date.parse(spare.since)) / 60_000));
-	let ago = since < 1
-		? "just now"
-		: since < 120
-		? `${since} min ago`
-		: `${Math.round(since / 60)} h ago`;
+	let since = ago(spare.since, now);
 	let state = {
 		starting: "starting",
-		ready: `ready (since ${ago}${spare.command ? `, ${spare.command}` : ""})`,
+		ready: `ready (since ${since}${spare.command ? `, ${spare.command}` : ""})`,
 		memory: "waiting for memory (a spare takes about 300 MB, with 1 GB of the machine's memory "
-			+ `limit left free beside it; since ${ago})`,
-		unsupported: `not taken: the Planner command didn't start as a spare (found ${ago}); `
+			+ `limit left free beside it, and none starts while another agent waits for room; since ${since})`,
+		unsupported: `not taken: the Planner command didn't start as a spare (found ${since}); `
 			+ "new documents' Planners start as before",
 		off: "off (--no-planner-spare)",
 	}[spare.state];
 	return `Spare Planner for ${spare.repository}: ${state}`;
 }
 
+/** `bytes` as a person reads a size. */
 function size(bytes: number) {
 	if (bytes < 1024 ** 2) return `${Math.round(bytes / 1024)} kB`;
 	if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
@@ -392,6 +411,11 @@ export function formatStatus(report: StatusReport, now = Date.now()) {
 					}`;
 				}),
 				...(item.spares ?? []).map(spare => `  ${spareLine(spare, now)}`),
+				...(item.waiting ?? []).map(launch =>
+					`  Waiting for room in the machine's memory limit: ${launch.what} (since ${
+						ago(launch.since, now)
+					})`
+				),
 			]
 			: [
 				`stale lock${
