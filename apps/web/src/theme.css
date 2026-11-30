@@ -2458,6 +2458,13 @@ textarea.question-written-field {
 	outline-offset: var(--focus-ring-offset);
 }
 
+/* A slider's range input is hidden in its thumb (`@chopin/visuals/slider`), so the thumb
+   wears the ring. */
+.cv-slider-thumb:has(:focus-visible) {
+	outline: var(--focus-ring-width) solid var(--focus-ring-color);
+	outline-offset: var(--focus-ring-offset);
+}
+
 /* MDXEditor paints task-list checkboxes on the focused list item's pseudo-element. */
 .plan-content
 	:is([class*="_listItemUnchecked"], [class*="_listItemChecked"]):focus-visible::before {

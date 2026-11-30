@@ -6,6 +6,7 @@ import {
 	CloseIcon,
 	CopyIcon,
 	EllipsisIcon,
+	MachineIcon,
 	PencilIcon,
 	RestartIcon,
 	StarIcon,
@@ -240,19 +241,22 @@ export function DisconnectMachineDialog(
 export type CopyItem = { label: string; command: string };
 
 /**
- * A row's actions menu: Edit machine name, copy the command the machine's state asks for, then
- * Disconnect, which asks first. The menu sits on the page, below its button, because the table's scrolling
- * container would clip it. Its keys are the document actions menu's: Up or Down on the button
- * opens it, arrows, Home and End move within it, and Escape closes it.
+ * A row's actions menu: Edit machine name, Resources, which opens the machine's page, copy the
+ * command the machine's state asks for, then Disconnect, which asks first. The menu sits on the
+ * page, below its button, because the table's scrolling container would clip it. Its keys are the
+ * document actions menu's: Up or Down on the button opens it, arrows, Home and End move within it,
+ * and Escape closes it.
  */
 export function MachineActions(
-	{ copies, machine, onDisconnect, onFavorite, onRename }: {
+	{ copies, machine, onDisconnect, onFavorite, onRename, onResources }: {
 		copies: CopyItem[];
 		machine: Machine;
 		onDisconnect: () => void;
 		/** Set or clear the machine as the favorite. */
 		onFavorite?: () => void;
 		onRename: () => void;
+		/** Open the machine's page, where its CPU and memory limits are set. */
+		onResources?: () => void;
 	},
 ) {
 	let id = useId();
@@ -364,6 +368,17 @@ export function MachineActions(
 						<PencilIcon aria-hidden="true" size={16} />
 						Edit machine name…
 					</MenuItem>
+					{onResources && (
+						<MenuItem
+							onClick={() => {
+								setOpen(false);
+								onResources();
+							}}
+						>
+							<MachineIcon aria-hidden="true" size={16} />
+							Resources…
+						</MenuItem>
+					)}
 					{onFavorite && (
 						<MenuItem
 							onClick={() => {

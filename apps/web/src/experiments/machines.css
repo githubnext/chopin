@@ -810,6 +810,64 @@
 	}
 }
 
+/* A machine's CPU and memory limits, set as Docker Desktop's Resources settings set its VM. */
+.machine-resources {
+	display: flex;
+	flex-direction: column;
+	gap: calc(var(--spacing) * 3);
+	border-radius: var(--radius-lg);
+	background: var(--color-page);
+	box-shadow: var(--shadow-resting);
+	padding: calc(var(--spacing) * 4);
+
+	& p {
+		margin: 0;
+	}
+
+	& code {
+		font-family: var(--font-mono);
+		overflow-wrap: anywhere;
+	}
+}
+
+.machine-resources-heading {
+	margin: 0;
+	color: var(--color-text-primary);
+	font-size: var(--text-base);
+	font-weight: 600;
+	line-height: var(--text-base--line-height);
+}
+
+.machine-resources-limit {
+	display: flex;
+	flex-direction: column;
+	gap: calc(var(--spacing) * 1.5);
+}
+
+.machine-resources-row {
+	display: flex;
+	align-items: baseline;
+	justify-content: space-between;
+	gap: calc(var(--spacing) * 2);
+	color: var(--color-text-primary);
+}
+
+.machine-resources-value {
+	font-variant-numeric: tabular-nums;
+	font-weight: 500;
+}
+
+.machine-resources-agent {
+	color: var(--color-text-primary);
+}
+
+.machine-resources-actions {
+	display: flex;
+	flex-wrap: wrap;
+	justify-content: flex-end;
+	gap: calc(var(--spacing) * 2);
+}
+
 .machines-detail-actions {
 	margin: 0;
 	border-radius: var(--radius-lg);

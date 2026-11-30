@@ -1050,6 +1050,34 @@
 		"sourceHash": "d2a3c24674c1bcddb49e81910059198048a79b0f5536905c86728f699bd2c205"
 	},
 	{
+		"file": "packages/visuals/src/ui/slider.tsx",
+		"reason": "Public visual primitive forwards typed DOM/Base UI props. Literal style/class call sites remain scanned; runtime caller values need browser review.",
+		"cases": [
+			[
+				"dynamic",
+				"*",
+				"props",
+				"unresolved JSX props > Slider > <SliderPrimitive.Root>",
+				1
+			]
+		],
+		"sourceHash": "e5c30649da7288146895b83d3a1a706967d23f2b237a6b9b93ca53dc6f7da003"
+	},
+	{
+		"file": "packages/visuals/src/ui/slider.tsx",
+		"reason": "Component forwards or combines caller class names; static call-site classes are scanned. Runtime/cross-module values require review at this exact component boundary.",
+		"cases": [
+			[
+				"dynamic",
+				"class",
+				"className",
+				"class > Slider > <SliderPrimitive.Root>",
+				1
+			]
+		],
+		"sourceHash": "e5c30649da7288146895b83d3a1a706967d23f2b237a6b9b93ca53dc6f7da003"
+	},
+	{
 		"file": "packages/dialect/src/nodes/content.ts",
 		"reason": "Lexical selects classes from the registered theme; exported theme literals are scanned separately. This boundary does not execute Lexical at lint time.",
 		"cases": [

@@ -2522,10 +2522,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return json({ label });
 	});
 	/**
-	 * The owner saves the CPU and memory limits their machine's agents run under, as Docker Desktop's
-	 * Resources settings set its VM, or with `{}` goes back to the defaults. Each must fit the host its
-	 * connector last reported; its polls are woken to hand them over, and agents started from then on
-	 * run under them.
+	 * The owner saves the CPU and memory limits their machine's agents run under, as Docker
+	 * Desktop's Resources settings set its VM, or with `{}` goes back to the defaults. Each must fit
+	 * the host its connector last reported; its polls are woken to hand them over, and agents
+	 * started from then on run under them.
 	 */
 	route("POST", "/api/connector/machines/:id/resources", async (request, params) => {
 		let session = await auth.sessions.authenticate(request);

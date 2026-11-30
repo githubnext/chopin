@@ -1,0 +1,61 @@
+.cv-slider {
+	width: 100%;
+	touch-action: none;
+}
+
+/* The control is as tall as the thumb, so a press anywhere beside the thin track still lands. */
+.cv-slider-control {
+	display: flex;
+	height: calc(var(--spacing) * 5);
+	align-items: center;
+}
+
+.cv-slider-track {
+	position: relative;
+	width: 100%;
+	height: var(--spacing);
+	border-radius: var(--radius-full);
+	background: var(--color-gray-300);
+	user-select: none;
+}
+
+.cv-slider-indicator {
+	border-radius: inherit;
+	background: var(--color-brand);
+}
+
+.cv-slider-thumb {
+	box-sizing: border-box;
+	width: calc(var(--spacing) * 4);
+	height: calc(var(--spacing) * 4);
+	border: var(--edge-width) solid var(--color-control-edge);
+	border-radius: var(--radius-full);
+	background: var(--color-page);
+	box-shadow: var(--shadow-resting);
+	cursor: grab;
+}
+
+.cv-slider-thumb[data-dragging] {
+	cursor: grabbing;
+}
+
+.cv-slider[data-disabled] {
+	& .cv-slider-indicator {
+		background: var(--color-gray-600);
+	}
+
+	& .cv-slider-thumb {
+		background: var(--color-gray-200);
+		box-shadow: none;
+		cursor: default;
+	}
+}
+
+/* A finger finds the thumb within the coarse target around it, which never grows the thumb. */
+@media (pointer: coarse) {
+	.cv-slider-thumb::after {
+		position: absolute;
+		inset: calc((var(--control-target-coarse) - var(--spacing) * 4) / -2);
+		content: "";
+	}
+}

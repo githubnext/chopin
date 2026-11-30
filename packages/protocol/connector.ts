@@ -212,8 +212,9 @@ export function limitsInForce(
 }
 
 /**
- * The size each agent's microVM boots with under `limits`: the most vCPUs of 1, 2, 4 and 8 the CPU
- * limit allows where its NVX can boot more than one, else one; and the memory limit, at most 16 GiB.
+ * The size each agent's microVM boots with under `limits`: the most vCPUs of 1, 2, 4 and 8 the
+ * CPU limit allows where its NVX can boot more than one, else one; and the memory limit, at most
+ * 16 GiB.
  */
 export function agentSize(limits: Limits, multiVcpu: boolean) {
 	return {
