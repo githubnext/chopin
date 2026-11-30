@@ -988,6 +988,11 @@ so merge ranges from all mounted editors before replacing a registry entry.
   does not currently remove every Planner label from the UI.
 - A success callback for persisted sidecar work is not optional. Calling it
   after persistence prevents durable transcript state from being dropped.
+- A remote client can stream a host tool's input under its model's id and call it under
+  another (the agent-link client names every call `host-N-…`); `#streamed` in
+  `harness/remote/link.ts` gives the call its input's id, or Chat shows a second line that never
+  ends. A stop lets an `edit_plan` or `edit_child` already asked for finish (`editSignal` in
+  `agent/document-ops.ts`), and a call line the turn's end leaves open says why from `cutOff`.
 
 ### Browser and editor
 

@@ -1431,7 +1431,8 @@ test("a Stop while an attached Planner's image is uploading waits for it, keeps 
 	let holders = context.chat.entries.filter(entry => entry.images);
 	expect(holders.map(entry => ({
 		author: entry.author,
-		tools: entry.tools?.map(tool => [tool.name, tool.result]),
+		// The image the Stop let finish was stored, and its line says so ahead of its result.
+		tools: entry.tools?.map(tool => [tool.name, tool.status, tool.result?.split("\n")[0]]),
 		images: entry.images?.map(({ alt, width, height, generated }) => ({
 			alt,
 			width,
@@ -1441,15 +1442,16 @@ test("a Stop while an attached Planner's image is uploading waits for it, keeps 
 	}))).toEqual([
 		{
 			author: { kind: "agent" },
-			tools: [["upload_plan_image", "Turn stopped."]],
+			tools: [["upload_plan_image", "done", "Applied before @rival stopped the turn."]],
 			images: [{ alt: "Stopped mid-upload", width: 40, height: 30, generated: true }],
 		},
 		{
 			author: { kind: "agent" },
-			tools: [["draw", "Drew it\n1 image"]],
+			tools: [["draw", "done", "Drew it"]],
 			images: [{ alt: "Ground floor", width: 800, height: 600, generated: true }],
 		},
 	]);
+	expect(holders[1]?.tools?.[0]?.result).toBe("Drew it\n1 image");
 	let stopped = context.chat.entries.findIndex(entry => entry.text === "@rival stopped the turn.");
 	let next = context.chat.entries.findIndex(entry => entry.text.includes("draw it"));
 	expect(context.chat.entries.indexOf(holders[0]!)).toBeLessThan(stopped);
@@ -1540,6 +1542,175 @@ test("a turn that ends while its tool's image is still being stored waits for it
 	]);
 	expect(saved()).toEqual(holders.map(entry => [entry.id, entry.images!.map(item => item.alt)]));
 });
+
+test("a host tool whose input streamed under the model's own id and was called under the client's is one tool line, done with the edit it applied", async () => {
+	let room = await remoteRoom();
+	let { context } = room;
+	let client = await attach(
+		room.server.url,
+		room.channel.id,
+		scriptedPlanner({
+			async turn(turn) {
+				let input = JSON.stringify({
+					revision: context.plan.revision,
+					operations: [{ op: "replace_root", source: "# Plan\n\nApplied once.\n" }],
+				});
+				turn.emit({ type: "tool-input-start", id: "toolu_model_1", toolName: "edit_plan" });
+				turn.emit({ type: "tool-input-delta", id: "toolu_model_1", delta: input });
+				turn.emit({ type: "tool-input-end", id: "toolu_model_1" });
+				await turn.callHostTool("edit_plan", JSON.parse(input));
+				finishTurn(turn);
+			},
+		}).handlers,
+	);
+	cleanups.push(() => client.detach());
+
+	expect(await room.send("@chopin write it")).toMatchObject({ kind: "chat:send" });
+	await context.chat.running;
+
+	expect(Plan.source(context.plan)).toContain("Applied once.");
+	let tools = context.chat.entries.flatMap(entry => entry.tools ?? []);
+	expect(tools.map(tool => [tool.name, tool.status, tool.args !== undefined])).toEqual([
+		["edit_plan", "done", true],
+	]);
+	expect(tools[0]?.result).toContain('"ok": true');
+});
+
+test("a restart that cuts a turn off while its edit's input is still streaming says the edit was not applied, and why", async () => {
+	let room = await remoteRoom();
+	let { context } = room;
+	let streaming = Promise.withResolvers<void>();
+	let client = await attach(
+		room.server.url,
+		room.channel.id,
+		scriptedPlanner({
+			async turn(turn) {
+				turn.emit({ type: "tool-input-start", id: "toolu_model_1", toolName: "edit_plan" });
+				turn.emit({ type: "tool-input-delta", id: "toolu_model_1", delta: '{"revision":' });
+				streaming.resolve();
+				await new Promise(resolve =>
+					turn.signal.addEventListener("abort", resolve, { once: true })
+				);
+			},
+		}).handlers,
+	);
+	cleanups.push(() => client.detach());
+
+	expect(await room.send("@chopin write it")).toMatchObject({ kind: "chat:send" });
+	await streaming.promise;
+	await until(() => context.chat.entries.some(entry => entry.tools?.length));
+	let before = Plan.source(context.plan);
+	Chat.interrupt(context.chat, "A restart interrupted this reply.");
+	await context.chat.running;
+
+	expect(Plan.source(context.plan)).toBe(before);
+	expect(
+		context.chat.entries.flatMap(entry => entry.tools ?? []).map(tool => [
+			tool.name,
+			tool.status,
+			tool.result,
+		]),
+	).toEqual([[
+		"edit_plan",
+		"failed",
+		"Not applied: a restart interrupted the turn before the call was made.",
+	]]);
+});
+
+test("a client that ends its turn before its own tool reports says so on that tool's line", async () => {
+	let room = await remoteRoom();
+	let { context } = room;
+	let client = await attach(
+		room.server.url,
+		room.channel.id,
+		scriptedPlanner({
+			async turn(turn) {
+				turn.offerTools(["codemode"]);
+				turn.emit({
+					type: "tool-call",
+					toolCallId: "code-1",
+					toolName: "codemode",
+					input: "{}",
+					providerExecuted: true,
+				});
+				finishTurn(turn);
+			},
+		}).handlers,
+	);
+	cleanups.push(() => client.detach());
+
+	expect(await room.send("@chopin run it")).toMatchObject({ kind: "chat:send" });
+	await context.chat.running;
+
+	expect(
+		context.chat.entries.flatMap(entry => entry.tools ?? []).map(tool => [
+			tool.name,
+			tool.status,
+			tool.result,
+		]),
+	).toEqual([["codemode", "failed", "No result: the turn ended before this call reported one."]]);
+});
+
+for (
+	let [how, note] of [
+		["a Stop", "Applied before @rival stopped the turn."],
+		["a restart", "Applied before a restart interrupted the turn."],
+		// The turn is not stopped when the edit reports: its link went first, and the edit stands.
+		["its link dropping", undefined],
+	] as const
+) {
+	test(`${how} while an attached Planner's edit is on its way to the room lets the edit apply whole, and its line says it did`, async () => {
+		let room = await remoteRoom();
+		let { context, server, storage } = room;
+		let armed = false;
+		let holding = Promise.withResolvers<void>();
+		let gate = Promise.withResolvers<void>();
+		// `edit_plan` reads where the document lives before it takes the room.
+		let earlier = storage.channels.earlierSlugs.bind(storage.channels);
+		storage.channels.earlierSlugs = async id => {
+			if (armed) {
+				armed = false;
+				holding.resolve();
+				await gate.promise;
+			}
+			return earlier(id);
+		};
+		let client = await attach(
+			room.server.url,
+			room.channel.id,
+			scriptedPlanner({
+				async turn(turn) {
+					armed = true;
+					void turn.callHostTool("edit_plan", {
+						revision: context.plan.revision,
+						operations: [{ op: "replace_root", source: "# Plan\n\nAfter, whole.\n" }],
+					});
+					await new Promise(resolve =>
+						turn.signal.addEventListener("abort", resolve, { once: true })
+					);
+				},
+			}).handlers,
+		);
+		cleanups.push(() => client.detach());
+
+		expect(await room.send("@chopin write it")).toMatchObject({ kind: "chat:send" });
+		await holding.promise;
+		let running = context.chat.running;
+		if (how === "a Stop") await Chat.abort(context, room.ws);
+		else if (how === "a restart") Chat.interrupt(context.chat, "A restart interrupted this reply.");
+		else for (let socket of server.sockets) socket.close(1001, "network failed");
+		await Bun.sleep(20);
+		gate.resolve();
+		await running;
+
+		expect(Plan.source(context.plan)).toContain("After, whole.");
+		let line = context.chat.entries.flatMap(entry => entry.tools ?? [])
+			.find(tool => tool.name === "edit_plan");
+		expect(line?.status).toBe("done");
+		if (note) expect(line?.result?.split("\n")[0]).toBe(note);
+		expect(line?.result).toContain('"ok": true');
+	});
+}
 
 test("a remote client that reuses a tool call id in a later turn keeps each turn's image and tool result on that turn's message", async () => {
 	let room = await remoteRoom();

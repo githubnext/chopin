@@ -326,7 +326,10 @@ type Turn = {
 	ownCalls: Set<string>;
 	/** Every host call id the turn has used, refused ones too, so none runs twice. */
 	hostIds: Set<string>;
-	hostCalls: Map<string, string>;
+	/** Host calls running, by the id the harness knows them by: their tool and the client's id. */
+	hostCalls: Map<string, { name: string; id: string }>;
+	/** Host tools whose input the client streamed and has not called yet: the input's id and tool. */
+	inputs: Map<string, string>;
 	stopped: boolean;
 	withdrawn: boolean;
 	ended: boolean;
@@ -816,13 +819,31 @@ class RemoteSession {
 		if (!turn.hostNames.has(message.toolName)) {
 			return this.#refuseHostCall(turn, message, "unavailable");
 		}
-		turn.hostCalls.set(message.toolCallId, message.toolName);
+		let id = this.#streamed(turn, message);
+		turn.hostCalls.set(id, { name: message.toolName, id: message.toolCallId });
 		turn.emit({
 			type: "tool-call",
-			toolCallId: message.toolCallId,
+			toolCallId: id,
 			toolName: message.toolName,
 			input: message.input,
 		});
+	}
+
+	/**
+	 * The id the harness knows a host call by. A client may stream a host tool's input under its
+	 * model's id and call it under one of its own (the agent-link client always names its own), so
+	 * a call with no input of its id takes the oldest input of its tool not yet called: Chat shows
+	 * the call on the line its input began, never as a second line beside one that never ends.
+	 */
+	#streamed(turn: Turn, message: ClientMessageOf<"host-tool-call">): string {
+		if (turn.inputs.delete(message.toolCallId)) return message.toolCallId;
+		for (let [id, name] of turn.inputs) {
+			if (name !== message.toolName || turn.hostIds.has(id) || turn.ownCalls.has(id)) continue;
+			turn.inputs.delete(id);
+			turn.hostIds.add(id);
+			return id;
+		}
+		return message.toolCallId;
 	}
 
 	#refuseHostCall(
@@ -855,6 +876,7 @@ class RemoteSession {
 			case "tool-input-start":
 				if (turn.hostNames.has(part.toolName)) {
 					let { providerExecuted: _executed, dynamic: _dynamic, ...host } = part;
+					turn.inputs.set(part.id, part.toolName);
 					return turn.emit(host);
 				}
 				if (!turn.own.has(part.toolName)) return boundary(part.toolName);
@@ -959,14 +981,15 @@ class RemoteSession {
 	#control(turn: Turn): HarnessV1PromptControl {
 		return {
 			submitToolResult: async ({ toolCallId, output, isError }) => {
-				let toolName = turn.hostCalls.get(toolCallId);
-				if (!toolName || turn.ended) return;
+				let call = turn.hostCalls.get(toolCallId);
+				if (!call || turn.ended) return;
 				turn.hostCalls.delete(toolCallId);
+				let toolName = call.name;
 				let carried: ServerMessageOf<"host-tool-result"> = {
 					type: "host-tool-result",
 					session: this.id,
 					turn: turn.id,
-					toolCallId,
+					toolCallId: call.id,
 					output: (output ?? null) as never,
 					...(isError ? { isError } : {}),
 				};
@@ -1034,6 +1057,7 @@ class RemoteSession {
 			ownCalls: new Set(),
 			hostIds: new Set(),
 			hostCalls: new Map(),
+			inputs: new Map(),
 			stopped: false,
 			withdrawn: false,
 			ended: false,

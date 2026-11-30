@@ -18,6 +18,7 @@ import {
 	applyAnchors,
 	applyBlockEdit,
 	EDIT_OPERATIONS_SCHEMA,
+	editSignal,
 	readableView,
 } from "./document-ops";
 import { READING_IN_PARTS } from "../document-reading";
@@ -156,25 +157,26 @@ export const childTools = {
 		}),
 		execute: (raw, { context: { room, owner }, abortSignal }) =>
 			respond("edit_child", async () => {
-				let signals = [abortSignal, owner?.signal, room.turnSignal?.()].filter(
-					(signal): signal is AbortSignal => !!signal,
-				);
-				let signal = signals.length ? AbortSignal.any(signals) : undefined;
-				let { child, rest } = Arguments.childTarget(raw, "edit_child");
-				let args = Arguments.editPlan(rest);
-				let children = await permitted(room, owner);
-				return children.open(child, async opened => {
-					let { acting, actingChannel } = room.plan.chat;
-					let result = await opened.exclusive(async () => {
-						await stillChild(children, owner, opened.id);
-						// Only a thread in this child is the one the root's turn was sent about.
-						return applyBlockEdit(opened, args, {
-							signal,
-							acting: actingChannel === opened.id ? acting : undefined,
+				let { signal, release } = editSignal(owner?.signal, [abortSignal, room.turnSignal?.()]);
+				try {
+					let { child, rest } = Arguments.childTarget(raw, "edit_child");
+					let args = Arguments.editPlan(rest);
+					let children = await permitted(room, owner);
+					return await children.open(child, async opened => {
+						let { acting, actingChannel } = room.plan.chat;
+						let result = await opened.exclusive(async () => {
+							await stillChild(children, owner, opened.id);
+							// Only a thread in this child is the one the root's turn was sent about.
+							return applyBlockEdit(opened, args, {
+								signal,
+								acting: actingChannel === opened.id ? acting : undefined,
+							});
 						});
+						return { ...result, child: opened.id };
 					});
-					return { ...result, child: opened.id };
-				});
+				} finally {
+					release();
+				}
 			}),
 	}),
 

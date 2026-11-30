@@ -68,7 +68,7 @@ import { translateJob } from "./job-translate";
 import { argsText, outputText, textOutput } from "./activity";
 import { toolErrorSchema } from "@chopin/agent-link";
 import { watchJobAbort } from "./job-fence";
-import { JOB_TOOLS } from "../agent/job-scope";
+import { JOB_TOOLS, WRITE_TOOLS } from "../agent/job-scope";
 import type { Job, JobOutcome } from "../conversation-plan/jobs";
 export type { Announcer, NoticeInput } from "./notices";
 export type { MemberEntry };
@@ -366,6 +366,7 @@ function occupied(chat: Chat): boolean {
 export function interrupt(chat: Chat, notice: string): void {
 	if (!chat.busy || !chat.turnController || chat.turnController.signal.aborted) return;
 	chat.interruption = notice;
+	chat.stopCause = "a restart interrupted the turn";
 	chat.turnController.abort();
 }
 
@@ -539,6 +540,11 @@ export type Chat = {
 	owner?: { sessionId: string; generation: number; revision: number };
 	/** User-facing reason an in-flight turn was interrupted. */
 	interruption?: string;
+	/**
+	 * Who or what stopped the running turn, as the lines of the calls it cut off say it: "@ana stopped
+	 * the turn", "a restart interrupted the turn". Set as the turn is stopped, gone with the turn.
+	 */
+	stopCause?: string;
 	/** Decisions the running turn opened or repeated through `open_decisions`, new or not. */
 	captured?: Set<string>;
 	/** Backscroll entries already represented by an opening session's bootstrap. */
@@ -622,7 +628,12 @@ export function restore(entries: Wire.Entry[], initiativePaused = false): Chat {
 					...rest,
 					tools: rest.tools.map(tool =>
 						tool.status === "running"
-							? { ...tool, status: "failed" as const, rev: (tool.rev ?? 0) + 1 }
+							? {
+								...tool,
+								status: "failed" as const,
+								result: cutOff(tool, "a restart interrupted the turn"),
+								rev: (tool.rev ?? 0) + 1,
+							}
 							: tool
 					),
 				}
@@ -1394,6 +1405,7 @@ function place(
 		if (count >= MAX_PREEMPTIONS) return { kind: "next", interrupted: false, started };
 		chat.interruptions = count + 1;
 	}
+	chat.stopCause = `@${turn[1]}'s instruction from ${orchestrated.from} stopped the turn`;
 	controller!.abort();
 	say(chat, server, room, {
 		id: ulid(),
@@ -2654,6 +2666,7 @@ export async function abort(context: Room, ws: Socket): Promise<void> {
 		}
 		return;
 	}
+	chat.stopCause = `@${ws.data.handle} stopped the turn`;
 	turn.abort();
 	say(chat, server, room, {
 		id: ulid(),
@@ -3398,14 +3411,30 @@ export async function resolveOwner(
 }
 
 /**
- * Finish anything left mid-sentence.
+ * What a call says it came to when its turn ended before it reported: why the turn ended, and
+ * whether the call was made at all. One whose input was still being written was never made, so a
+ * write it would have made was not; one made may have done its work, and its line says so.
+ */
+export function cutOff(activity: Pick<Wire.Activity, "name" | "args">, cause: string): string {
+	let writes = WRITE_TOOLS.has(activity.name);
+	if (activity.args === undefined) {
+		return `${writes ? "Not applied" : "Not run"}: ${cause} before the call was made.`;
+	}
+	return `No result: ${cause} before this call reported one.${
+		writes ? " It may have been applied." : ""
+	}`;
+}
+
+/**
+ * Finish anything left mid-sentence, and every call left running, saying `cause`, what ended the
+ * turn.
  *
  * A message is normally completed by `assistant.message`, which arrives at the
  * end of a stream. An aborted or failed turn never sends one, so without this
  * the entry keeps its streaming flag and every client goes on drawing a caret
  * after a message that will never be added to.
  */
-function settle(chat: Chat, server: Server<SocketData>, room: string, stopped: boolean): void {
+function settle(chat: Chat, server: Server<SocketData>, room: string, cause: string): void {
 	for (let entry of chat.entries) {
 		let running = entry.tools?.filter(tool => tool.status === "running");
 		if (!entry.streaming && !running?.length) continue;
@@ -3414,7 +3443,7 @@ function settle(chat: Chat, server: Server<SocketData>, room: string, stopped: b
 			let finished: Wire.Activity = {
 				...activity,
 				status: "failed",
-				result: stopped ? "Turn stopped." : "Turn ended without a result.",
+				result: cutOff(activity, cause),
 				...(started ? { took: Date.now() - started } : {}),
 				rev: (activity.rev ?? 0) + 1,
 			};
@@ -3532,6 +3561,8 @@ async function run(
 	let outcome: JobOutcome | undefined;
 	let persistenceError: unknown;
 	let releaseJobAbort: (() => void) | undefined;
+	// What ended the turn, when it failed and nobody stopped it.
+	let ending: string | undefined;
 
 	let opened: { session: PlannerSession; binding: ActiveOwnerBinding } | undefined;
 	let ownerWatch: ReturnType<typeof ownerSignal> | undefined;
@@ -3544,6 +3575,7 @@ async function run(
 	let invalidate = () => turnController.abort();
 	if (about?.signal?.aborted) invalidate();
 	else about?.signal?.addEventListener("abort", invalidate, { once: true });
+	chat.stopCause = undefined;
 	chat.turnController = turnController;
 	let held = isolated ? chat.retained : undefined;
 	let heldBinding = held?.binding;
@@ -3623,9 +3655,8 @@ async function run(
 		}
 		sendStarted = true;
 		if (!jobTurn) {
-			chat.toolFinished = (id, output, success) => {
-				if (!turnController.signal.aborted) finished(context, id, output, success);
-			};
+			chat.toolFinished = (id, output, success) =>
+				finished(context, id, output, success, turnController.signal.aborted);
 			chat.toolProgress = (id, output) => progressed(context, id, output);
 		}
 		ownerWatch = ownerSignal(context, opened);
@@ -3725,6 +3756,7 @@ async function run(
 		} else if (!chat.closed && failed && !opened?.session.shuttingDown?.()) {
 			let suspended = !!opened?.session.suspended?.();
 			let dropped = suspended || isPlannerDisconnectedError(err);
+			if (dropped) ending = "the machine's connection dropped";
 			// Read before `chat.interruption` is cleared below.
 			let failure = turnFailureOf({
 				error: err,
@@ -3820,7 +3852,17 @@ async function run(
 		chat.toolEntries = undefined;
 		chat.writing = undefined;
 		chat.tooling = undefined;
-		settle(chat, server, room, turnController.signal.aborted && !failed);
+		settle(
+			chat,
+			server,
+			room,
+			chat.stopCause ?? ending ?? (failed
+				? "the turn failed"
+				: turnController.signal.aborted
+				? "the turn was stopped"
+				: "the turn ended"),
+		);
+		chat.stopCause = undefined;
 		if (jobTurn) {
 			chat.job = undefined;
 			chat.jobOutput = undefined;
@@ -4402,7 +4444,7 @@ export function translate(context: Room, part: TextStreamPart<ToolSet>): void {
  *
  * The harness holds a host tool's result until its model step ends, so the
  * tool's own execution reports first and the buffered part finds the row
- * already settled with the real duration.
+ * already settled with the real duration. `note` opens the row's result.
  */
 function conclude(
 	context: Room,
@@ -4411,6 +4453,7 @@ function conclude(
 	status: Wire.ToolStatus,
 	success: boolean,
 	refused = false,
+	note?: string,
 ): void {
 	let { chat } = context;
 	let name = named(chat, id);
@@ -4428,6 +4471,7 @@ function conclude(
 		: failure
 		? textOutput(failure.message)
 		: outputText(toolRowOutput(output));
+	if (note) detail = detail ? `${note}\n${detail}` : note;
 	publish(context, {
 		id,
 		name,
@@ -4501,10 +4545,71 @@ function publish(context: Room, activity: Wire.Activity): void {
 	});
 }
 
-/** A host tool's own execution ended; settle its open row now rather than at step end. */
-export function finished(context: Room, id: string, output: unknown, success: boolean): void {
-	if (tool(context.chat, id)?.status !== "running") return;
-	conclude(context, id, output, success ? "done" : "failed", success);
+/**
+ * A host tool's own execution ended; settle its open row now rather than at step end.
+ *
+ * `stopped` says its turn was stopped first. A write then says what came of it, applied before the
+ * stop or not applied because of it; anything else is left for the turn's end to say the stop cut
+ * it short. A write that a stop kept from being made never reads as done.
+ */
+export function finished(
+	context: Room,
+	id: string,
+	output: unknown,
+	success: boolean,
+	stopped = false,
+): void {
+	let { chat } = context;
+	let activity = tool(chat, id);
+	if (activity?.status !== "running") return;
+	let writes = WRITE_TOOLS.has(activity.name);
+	if (stopped && !writes) return;
+	if (!success || !writes) {
+		return conclude(context, id, output, success ? "done" : "failed", success);
+	}
+	let cause = chat.stopCause ?? (stopped ? "the turn was stopped" : "the turn ended");
+	let answer = answerOf(output);
+	if (!cancelled(answer, stopped)) {
+		// One refused on its own terms (a stale revision, say) applied nothing either way.
+		let note = stopped && answer?.ok !== false ? `Applied before ${cause}.` : undefined;
+		return conclude(context, id, output, "done", true, false, note);
+	}
+	let started = chat.timings.get(id);
+	chat.timings.delete(id);
+	publish(context, {
+		id,
+		name: activity.name,
+		status: "failed",
+		...(started ? { took: Date.now() - started } : {}),
+		result: `Not applied: ${cause}.`,
+	});
+}
+
+/** A tool's answer as the object it is, or as the JSON text of one. */
+function answerOf(output: unknown): Record<string, unknown> | undefined {
+	if (typeof output === "string") {
+		try {
+			output = JSON.parse(output);
+		} catch {
+			return undefined;
+		}
+	}
+	return plain(output) ? output : undefined;
+}
+
+/**
+ * Whether a tool's answer says a stop kept it from doing anything: refused as cancelled, which only
+ * its turn's end does, or, once its turn was `stopped`, cancelled in every part (a question the stop
+ * withdrew).
+ */
+function cancelled(answer: Record<string, unknown> | undefined, stopped: boolean): boolean {
+	if (!answer) return false;
+	if (answer.reason === "cancelled") return true;
+	if (!stopped) return false;
+	if (answer.status === "cancelled") return true;
+	let outcomes = answer.outcomes;
+	return Array.isArray(outcomes) && outcomes.length > 0
+		&& outcomes.every(outcome => plain(outcome) && outcome.status === "cancelled");
 }
 
 /** A tool still running reported partial output; show it now. */
