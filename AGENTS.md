@@ -707,8 +707,9 @@ means a former target can no longer be identified safely.
 The Planner's `create_document` host tool (every harness) opens one top-level
 document per piece of work, each with its own Chat, Decisions, and Planner.
 Only a turn a person asked for may call it: one driven by their message (in Chat
-or a thread), or one handing their own saved Decision answer to the Planner
-(`answerInstruction` in `apps/server/src/questions/answer-turns.ts`). That person
+or a thread), or one handing their own saved Decision answer to the Planner, saved in the
+document or the Decisions inbox (`answerInstruction` in
+`apps/server/src/questions/answer-turns.ts`). That person
 is the creator, and their live browser login is rechecked for write access as
 for `chat:send`. A turn carrying several people's Saves is the request of
 whoever saved the earliest of them, never of several, and only while that

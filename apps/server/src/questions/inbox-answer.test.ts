@@ -12,6 +12,7 @@ import { answerFromInbox, InboxHolds } from "./inbox-answer";
 
 import type * as Chat from "../chat/service";
 import type { Plan } from "../plan/service";
+import type { Saver } from "./answer-turns";
 import type { InboxAnswerDeps } from "./inbox-answer";
 import type { InboxAnswerInput } from "./inbox-routes";
 import type { Socket } from "../wire";
@@ -35,6 +36,7 @@ function monaAnswers(
 		revision,
 		answers,
 		resolver: "mona",
+		userId: "U_mona",
 		sessionId: "session-mona",
 		repository: { id: "R_test", owner: "owner", name: "repository", defaultBranch: "main" },
 	};
@@ -43,7 +45,7 @@ function monaAnswers(
 async function document() {
 	let opened = await openPlan("# Release plan\n\nDeploy the new service.\n");
 	plans.push(opened.plan);
-	let handedOff: Array<[string, string, number]> = [];
+	let handedOff: Array<[string, string, number, Saver]> = [];
 	let woken = 0;
 	let opens = 0;
 	let unavailable = new Set<string>();
@@ -67,8 +69,8 @@ async function document() {
 		wake: () => {
 			woken++;
 		},
-		handOff: (channelId, decisionId, generation) => {
-			handedOff.push([channelId, decisionId, generation]);
+		handOff: (channelId, decisionId, generation, saver) => {
+			handedOff.push([channelId, decisionId, generation, saver]);
 		},
 		canRun: () => runs,
 		keep: () => {
@@ -156,7 +158,12 @@ describe("answering from the Decisions inbox", () => {
 			channelRevision: context.plan.persistence.revision,
 		});
 		expect(context.plan.records.get(id)).toMatchObject({ status: "answered", resolver: "mona" });
-		expect(context.handedOff).toEqual([[context.channel.id, id, 1]]);
+		// Handed over as Mona's own Save, as a browser's Save in the document is.
+		expect(context.handedOff).toEqual([[context.channel.id, id, 1, {
+			userId: "U_mona",
+			handle: "mona",
+			claimantSessionId: "session-mona",
+		}]]);
 		expect(context.woken()).toBeGreaterThan(0);
 		// The why it starts is drafted with the answering person's sign-in, as after a Save.
 		expect(context.remembered.map(isWhyTrigger)).toEqual([true]);
