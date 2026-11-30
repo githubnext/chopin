@@ -36,6 +36,7 @@ import type { Server } from "bun";
 import type { BuildRequest } from "@chopin/protocol/implementation";
 import type { HostedAuth } from "../auth/routes";
 import type { KeyedInvocation } from "./invoke";
+import type { Orchestrated } from "../chat/service";
 import type { GitHubUser, Repository as GitHubRepository } from "../github/client";
 import type { AuthenticatedSession } from "../auth/session";
 import type { HostedRepository } from "../agent/repository";
@@ -102,6 +103,8 @@ export type PlannerInvocation = {
 	system?: boolean;
 	/** The caller's idempotency key, settled against the root's Chat once the call is authorized. */
 	keyed?: KeyedInvocation;
+	/** Set when another document's `orchestrate` or `create_document` sent the instruction. */
+	orchestrated?: Orchestrated;
 };
 
 export type ImplementationPersistence = { lease(): Lease };
@@ -1373,6 +1376,7 @@ export function hosted(
 								user: caller.user,
 								...(session ? { session } : {}),
 								instruction: req.arguments.instruction,
+								orchestrated: { from: source.title },
 							});
 							if (code) {
 								let message = code === "planner-busy"

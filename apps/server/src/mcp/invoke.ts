@@ -131,7 +131,7 @@ export async function invokeRouted(
 				focus,
 				release,
 				input.system ? `Automatic follow-up requested by @${input.user.login}.` : undefined,
-				delivery,
+				input.orchestrated ? { ...delivery, orchestrated: input.orchestrated } : delivery,
 			);
 		} catch (err) {
 			release();

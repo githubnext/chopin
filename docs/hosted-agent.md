@@ -2020,11 +2020,23 @@ Each call takes one `operation`:
   atomic decision core with full Planner handoff parity.
 - **`instruct`** posts one `instruction` (up to 64 KiB) to every created
   document's Chat (or only to `targets` matched by `id` or `url`) as the person's
-  message, exactly as `invoke_planner` does: starting idle/stopped Planners and
-  steering/nudging live working Planners (`steered: true`) when their harness
-  supports mid-run input. A busy Planner on a non-steerable harness returns
-  `planner-busy` and can be retried once its turn ends. Any target not created
-  from this document is returned in `unknown`.
+  message, as `invoke_planner` does, and interrupts and sends rather than
+  steering: an idle or stopped Planner starts on it at once; a running turn no
+  person asked for in that document (one Chopin started itself, a background
+  job, or one an earlier orchestrated instruction or `create_document`
+  instruction started) is stopped exactly as Stop stops it, keeping what it
+  wrote, with a Chat line saying the instruction from this document stopped it,
+  and the instruction starts as the next turn (`started: true, interrupted:
+  true`). A person's own request there (their message, `invoke_planner` call,
+  Retry, comment note or Build) is never cut short: the instruction waits right
+  behind it, or behind a person's turn or earlier instruction already waiting to
+  start next, and starts when that ends (`started: false, queued: true`). Chopin
+  waits up to 30 seconds (`INTERRUPT_MS`) for a stopped turn to end; one that has
+  not keeps the instruction in place to start the moment it does (`started:
+  false, pending: true, reason: "interrupt-pending"`). None of these needs
+  instructing again. One call reaches each document once, so it never stops a
+  turn it started itself. Any target not created from this document is returned
+  in `unknown`.
 - **`build`** starts builds across all or named (`targets`) created documents
   through the shared `build_plan` core (`draftIfNeeded` default `true`,
   `requireSettledDecisions` default `false`, `retry`, `rebuild`), returning

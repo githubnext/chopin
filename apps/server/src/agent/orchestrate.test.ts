@@ -4,14 +4,22 @@ import { MemoryStorage } from "../storage/memory/adapter";
 import { createDocument } from "../mcp/hosted";
 import { openPlan } from "../testing/plan";
 import * as edit from "../plan/edit";
-import { buildState, MAX_OPEN, orchestrate, orchestrateArguments } from "./orchestrate";
+import {
+	buildState,
+	INTERRUPT_MS,
+	MAX_OPEN,
+	orchestrate,
+	orchestrateArguments,
+} from "./orchestrate";
 import { INDEX_HEADING, writeIndex } from "./orchestrate-index";
 import { documentRoom } from "./heading-harness.test-fixtures";
+import { laterTimers } from "../testing/decisions";
 
 import type { AuthenticatedSession } from "../auth/session";
 import type { Repository } from "../github/client";
 import type { PlannerInvocation } from "../mcp/hosted";
 import type { InvokePlannerError } from "../mcp";
+import type { Placed } from "../chat/service";
 import type { NewDocumentArguments } from "./new-documents";
 import type {
 	BuildState,
@@ -65,7 +73,12 @@ function repository(push = true): Repository {
 }
 
 async function fixture(
-	options: { push?: boolean; refuse?: Record<string, InvokePlannerError> } = {},
+	options: {
+		push?: boolean;
+		refuse?: Record<string, InvokePlannerError>;
+		/** Where each titled document's Chat places an instruction that interrupts. */
+		place?: Record<string, Placed>;
+	} = {},
 ) {
 	let storage = new MemoryStorage();
 	await storage.users.put({ id: "U_mona", login: "mona", avatarUrl: "", now: NOW });
@@ -97,9 +110,15 @@ async function fixture(
 		modelChoice: async () => undefined,
 		invoke: async input => {
 			invocations.push(input);
-			return options.refuse?.[input.channel.title];
+			let refusal = options.refuse?.[input.channel.title];
+			if (refusal) return refusal;
+			input.orchestrated?.interrupt?.(
+				options.place?.[input.channel.title]
+					?? { kind: "next", interrupted: false, started: Promise.resolve(true) },
+			);
+			return undefined;
 		},
-		refusal: async code => code === "planner-busy" ? "It is answering someone now." : undefined,
+		refusal: async code => code === "planner-not-attached" ? "Its machine is away." : undefined,
 		appOrigin: "https://chopin.test",
 		createdFrom: (sourceId, limit) => storage.channels.createdFrom(sourceId, limit),
 		planner: id => planners.get(id) ?? "stopped",
@@ -286,22 +305,24 @@ describe("orchestrate", () => {
 		expect(context.indexed.at(-1)).toMatchObject({ create: false });
 	});
 
-	test("instruct hands every created Planner the instruction as the person's message", async () => {
-		let context = await fixture({ refuse: { Checkout: "planner-busy" } });
+	test("instruct hands every created Planner the instruction as the person's message, sent from this document to interrupt", async () => {
+		let context = await fixture({ refuse: { Checkout: "planner-not-attached" } });
 		let [login, checkout] = await context.open(
 			piece("login-page", "Login"),
 			piece("checkout-flow", "Checkout"),
 		);
 		let result = await context.call({ operation: "instruct", instruction: "Resume your plan." });
 		if (!result.ok || result.operation !== "instruct") throw new Error("instruct failed");
-		expect(byTitle(result.documents)).toMatchObject([
+		expect(byTitle(result.documents)).toEqual([
 			{
 				id: checkout!.id,
+				title: "Checkout",
+				url: checkout!.url,
 				started: false,
-				reason: "planner-busy",
-				message: "It is answering someone now.",
+				reason: "planner-not-attached",
+				message: "Its machine is away.",
 			},
-			{ id: login!.id, started: true },
+			{ id: login!.id, title: "Login", url: login!.url, started: true },
 		]);
 		let invoked = context.invocations.toSorted((left, right) =>
 			left.channel.title.localeCompare(right.channel.title)
@@ -311,6 +332,19 @@ describe("orchestrate", () => {
 			{ channel: { id: login!.id }, instruction: "Resume your plan.", user: { id: "U_mona" } },
 		]);
 		expect(invoked.every(invocation => invocation.system === undefined)).toBe(true);
+		expect(invoked.map(invocation => invocation.orchestrated?.from)).toEqual([
+			"Whole app",
+			"Whole app",
+		]);
+		expect(invoked.every(invocation => typeof invocation.orchestrated?.interrupt === "function"))
+			.toBe(true);
+	});
+
+	test("a document's first instruction is sent from the document that created it, and interrupts nothing", async () => {
+		let context = await fixture();
+		await context.open(piece("login-page", "Login", "Draft the login page."));
+		expect(context.invocations).toHaveLength(1);
+		expect(context.invocations[0]!.orchestrated).toEqual({ from: "Whole app" });
 	});
 
 	test("instruct reaches only the named documents this one created, and names any it did not", async () => {
@@ -366,20 +400,154 @@ describe("orchestrate", () => {
 		expect(context.indexed.at(-1)).toMatchObject({ create: true, documents: [{ title: "Login" }] });
 	});
 
-	test("instruct marks steered: true when nudging a live working Planner", async () => {
-		let context = await fixture();
+	test("instruct says which Planners started, which turn it stopped to start, and which wait behind a person or an earlier instruction", async () => {
+		let context = await fixture({
+			place: {
+				Login: { kind: "next", interrupted: true, started: Promise.resolve(true) },
+				Search: { kind: "queued", behind: "bo" },
+				Cart: { kind: "queued" },
+			},
+		});
+		let [login, checkout, search, cart] = await context.open(
+			piece("login-page", "Login"),
+			piece("checkout-flow", "Checkout"),
+			piece("search-box", "Search"),
+			piece("cart-page", "Cart"),
+		);
+		let result = await context.call({ operation: "instruct", instruction: "Add rate limiting." });
+		if (!result.ok || result.operation !== "instruct") throw new Error("instruct failed");
+		expect(byTitle(result.documents)).toEqual([
+			{
+				id: cart!.id,
+				title: "Cart",
+				url: cart!.url,
+				started: false,
+				queued: true,
+				message: "Its Planner starts an earlier instruction first; this one starts right after it.",
+			},
+			{ id: checkout!.id, title: "Checkout", url: checkout!.url, started: true },
+			{ id: login!.id, title: "Login", url: login!.url, started: true, interrupted: true },
+			{
+				id: search!.id,
+				title: "Search",
+				url: search!.url,
+				started: false,
+				queued: true,
+				message: "Its Planner is answering @bo first; the instruction starts right after.",
+			},
+		]);
+		expect(result.next).not.toContain("again once");
+		expect(result.next).toContain("None of those needs instructing again.");
+	});
+
+	test("instruct reports an instruction whose stopped turn has not ended within the wait as pending, kept to start next, and waits for every document at once", async () => {
+		let never = new Promise<boolean>(() => {});
+		let context = await fixture({
+			place: {
+				Login: { kind: "next", interrupted: true, started: never },
+				Checkout: { kind: "next", interrupted: false, started: never },
+			},
+		});
 		let [login, checkout] = await context.open(
 			piece("login-page", "Login"),
 			piece("checkout-flow", "Checkout"),
 		);
-		context.planners.set(login!.id, "working");
-		context.planners.set(checkout!.id, "stopped");
-		let result = await context.call({ operation: "instruct", instruction: "Add rate limiting." });
-		if (!result.ok || result.operation !== "instruct") throw new Error("instruct failed");
-		expect(byTitle(result.documents)).toEqual([
-			{ id: checkout!.id, title: "Checkout", url: checkout!.url, started: true },
-			{ id: login!.id, title: "Login", url: login!.url, started: true, steered: true },
-		]);
+		let timers = laterTimers(INTERRUPT_MS);
+		try {
+			let settled = false;
+			let call = context.call({ operation: "instruct", instruction: "Add rate limiting." });
+			void call.then(() => settled = true);
+			while (context.invocations.length < 2) await Bun.sleep(1);
+			await Bun.sleep(5);
+			await timers.pass(INTERRUPT_MS - 1);
+			expect(settled).toBe(false);
+			await timers.pass(1);
+			let result = await call;
+			if (!result.ok || result.operation !== "instruct") throw new Error("instruct failed");
+			expect(byTitle(result.documents)).toEqual([
+				{
+					id: checkout!.id,
+					title: "Checkout",
+					url: checkout!.url,
+					started: false,
+					pending: true,
+					reason: "interrupt-pending",
+					message: "Its Planner is finishing its current work. The instruction is in that "
+						+ "document's Chat and starts as soon as that work finishes.",
+				},
+				{
+					id: login!.id,
+					title: "Login",
+					url: login!.url,
+					started: false,
+					pending: true,
+					reason: "interrupt-pending",
+					message: "Its Planner's turn was stopped for the instruction but has not ended yet. "
+						+ "The instruction is in that document's Chat and starts as soon as the stopped "
+						+ "turn finishes.",
+				},
+			]);
+		} finally {
+			timers.restore();
+		}
+	});
+
+	test("instruct waits for a stopped turn to end before it says the instruction started", async () => {
+		let began = Promise.withResolvers<boolean>();
+		let context = await fixture({
+			place: { Login: { kind: "next", interrupted: true, started: began.promise } },
+		});
+		let [login] = await context.open(piece("login-page", "Login"));
+		let settled = false;
+		let call = context.call({ operation: "instruct", instruction: "Add rate limiting." });
+		void call.then(() => settled = true);
+		await Bun.sleep(10);
+		expect(settled).toBe(false);
+		began.resolve(true);
+		expect(await call).toMatchObject({
+			documents: [{ id: login!.id, started: true, interrupted: true }],
+		});
+	});
+
+	test("instruct says when an instruction placed to start next was let go of before it began", async () => {
+		let context = await fixture({
+			place: { Login: { kind: "next", interrupted: true, started: Promise.resolve(false) } },
+		});
+		let [login] = await context.open(piece("login-page", "Login"));
+		expect(await context.call({ operation: "instruct", instruction: "Go." })).toMatchObject({
+			documents: [{
+				id: login!.id,
+				started: false,
+				reason: "planner-unavailable",
+				message: "Its document closed, or Chopin restarted, before the instruction started. It "
+					+ "is in that document's Chat, unread.",
+			}],
+		});
+	});
+
+	test("instruct refused for a Chat with too much waiting says so, not that a turn should be stopped", async () => {
+		let context = await fixture({ refuse: { Login: "planner-busy" } });
+		let [login] = await context.open(piece("login-page", "Login"));
+		expect(await context.call({ operation: "instruct", instruction: "Go." })).toMatchObject({
+			documents: [{
+				id: login!.id,
+				started: false,
+				reason: "planner-busy",
+				message: "Its Planner has too much waiting already to take another instruction now.",
+			}],
+		});
+	});
+
+	test("one instruct reaches a document named twice only once, so it never interrupts the turn it started", async () => {
+		let context = await fixture();
+		let [login] = await context.open(piece("login-page", "Login"));
+		let result = await context.call({
+			operation: "instruct",
+			instruction: "Go.",
+			targets: [login!.id, login!.url],
+		});
+		expect(result).toMatchObject({ documents: [{ id: login!.id, started: true }] });
+		expect(context.invocations).toHaveLength(1);
 	});
 
 	test("decisions, answer, and build coordinate created documents and enforce provenance containment", async () => {

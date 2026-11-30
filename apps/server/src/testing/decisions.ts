@@ -12,15 +12,16 @@ import type { DocumentRoom } from "../agent/tools";
 import type { Socket, SocketData } from "../wire";
 
 /**
- * Holds back every timer armed for a minute or more until `pass` lets that much time go by, so a
- * test can let hours pass at once while shorter timers, the room's own work included, run as usual.
+ * Holds back every timer armed for `atLeast` (a minute) or more until `pass` lets that much time go
+ * by, so a test can let hours pass at once while shorter timers, the room's own work included, run as
+ * usual.
  */
-export function laterTimers() {
+export function laterTimers(atLeast = 60_000) {
 	let original = { set: globalThis.setTimeout, clear: globalThis.clearTimeout };
 	let held = new Map<object, { at: number; run: () => void }>();
 	let elapsed = 0;
 	globalThis.setTimeout = ((handler: (...args: unknown[]) => void, ms = 0, ...args: unknown[]) => {
-		if (ms < 60_000) return original.set(handler, ms, ...args);
+		if (ms < atLeast) return original.set(handler, ms, ...args);
 		let handle = {};
 		held.set(handle, { at: elapsed + ms, run: () => handler(...args) });
 		return handle;

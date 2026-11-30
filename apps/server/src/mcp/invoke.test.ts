@@ -199,6 +199,7 @@ async function routed(options: { plannerAccount?: string; now?: () => number } =
 			user?: { id: string; login: string };
 			system?: boolean;
 			instruction?: string;
+			orchestrated?: Chat.Orchestrated;
 		} = {},
 	) => {
 		let channel = (await fixture.storage.channels.get(channelId))!;
@@ -213,6 +214,7 @@ async function routed(options: { plannerAccount?: string; now?: () => number } =
 			user: { id: user.id, login: user.login, avatarUrl: "" },
 			instruction: as.instruction ?? "Summarize the open findings.",
 			...(as.system ? { system: true } : {}),
+			...(as.orchestrated ? { orchestrated: as.orchestrated } : {}),
 		} as never);
 	};
 	return { ...fixture, invoke, opened, released: () => released };
@@ -335,6 +337,38 @@ test("invoke_planner on a child that no longer belongs to its root fails closed"
 	expect(root.plan.chat.entries).toEqual([]);
 	expect(child.plan.chat.entries).toEqual([]);
 	expect(released()).toBe(opened.length);
+});
+
+test("an orchestrated instruction routed to a root stops the turn an earlier one started there, starts next, and lets the room go only once its own turn ends", async () => {
+	let { invoke, released, root, turns } = await routed();
+	let placements: Chat.Placed[] = [];
+	let orchestrated = {
+		from: "Whole app",
+		interrupt: (placed: Chat.Placed) => void placements.push(placed),
+	};
+	expect(await invoke(root.channel.id, undefined, { instruction: "First", orchestrated }))
+		.toBeUndefined();
+	await turns.started(1);
+	expect(await invoke(root.channel.id, undefined, { instruction: "Second", orchestrated }))
+		.toBeUndefined();
+	expect(placements).toMatchObject([
+		{ kind: "next", interrupted: false },
+		{ kind: "next", interrupted: true },
+	]);
+	expect(root.plan.chat.entries.map(entry => entry.text)).toEqual([
+		"First",
+		"Second",
+		"@ana's instruction from Whole app stopped the turn.",
+	]);
+
+	await turns.finish();
+	await turns.started(2);
+	expect(turns.prompts[1]).toContain("Second");
+	expect(turns.steered).toEqual([]);
+	expect(released()).toBe(0);
+	await turns.finish();
+	await root.plan.chat.running;
+	expect(released()).toBe(2);
 });
 
 test("a child instruction while a root turn runs is refused when the harness takes no message mid-run, and holds nothing", async () => {

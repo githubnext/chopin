@@ -2060,6 +2060,126 @@ for (let steers of [true, false]) {
 	);
 }
 
+/**
+ * An attached client, with or without `steer-turn`, whose every turn writes a line and then works
+ * until Chopin stops it or `finish()` ends it. Each turn records its prompt and whether the abort
+ * Chopin sent reached it. `instruct` sends an instruction as another document's orchestration does,
+ * from the rival, and says where Chat placed it.
+ */
+async function workingPlanner(steers: boolean) {
+	let room = await remoteRoom();
+	room.context.steers = () => attachedLink(room.channel.id)?.steers === true;
+	let turns: Array<{ prompt: string; aborted: boolean }> = [];
+	let steered: string[] = [];
+	let finishing: Array<() => void> = [];
+	let client = await attach(room.server.url, room.channel.id, {
+		async turn(turn) {
+			let seen = { prompt: turn.message.prompt, aborted: false };
+			turns.push(seen);
+			turn.emit({ type: "stream-start", modelId: "scripted" });
+			let id = crypto.randomUUID();
+			turn.emit({ type: "text-start", id });
+			turn.emit({ type: "text-delta", id, delta: `Working on turn ${turns.length}.` });
+			let finished = Promise.withResolvers<void>();
+			finishing.push(finished.resolve);
+			let aborted = new Promise<void>(resolve => {
+				if (turn.signal.aborted) resolve();
+				turn.signal.addEventListener("abort", () => resolve(), { once: true });
+			});
+			await Promise.race([finished.promise, aborted]);
+			if (turn.signal.aborted) return void (seen.aborted = true);
+			turn.emit({ type: "text-end", id });
+			finishTurn(turn);
+		},
+		...(steers
+			? { steer: (message: { prompt: string }) => void steered.push(message.prompt) }
+			: {}),
+	} as AgentHandlers);
+	cleanups.push(() => client.detach());
+	expect(attachedLink(room.channel.id)?.steers).toBe(steers);
+	let instruct = async (text: string) => {
+		let placed: Chat.Placed | undefined;
+		let code = await Chat.invoke(
+			room.context,
+			RIVAL,
+			text,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{
+				entryId: crypto.randomUUID(),
+				orchestrated: { from: "Whole app", interrupt: where => placed = where },
+			},
+		);
+		expect(code).toBeUndefined();
+		return placed!;
+	};
+	return {
+		...room,
+		turns,
+		steered,
+		instruct,
+		finish: () => finishing.at(-1)?.(),
+		said: () => room.context.chat.entries.map(entry => entry.text),
+	};
+}
+
+for (let steers of [false, true]) {
+	let client = steers ? "a client that takes messages mid-turn" : "a client that takes none";
+	test(`an orchestrated instruction stops a turn no person asked for on ${client}, the abort reaches the client, and the instruction starts next as its own turn`, async () => {
+		let room = await workingPlanner(steers);
+		let { context } = room;
+		let first = await room.instruct("Draft the plan.");
+		expect(first).toMatchObject({ kind: "next", interrupted: false });
+		await until(() => room.turns.length === 1);
+		await until(() => room.said().includes("Working on turn 1."));
+
+		let second = await room.instruct("Add rate limiting.");
+		expect(second).toMatchObject({ kind: "next", interrupted: true });
+		expect(await (second as Extract<Chat.Placed, { kind: "next" }>).started).toBe(true);
+		await until(() => room.turns.length === 2);
+		expect(room.turns[0]!.aborted).toBe(true);
+		expect(room.turns[1]!.prompt).toContain("Add rate limiting.");
+		expect(room.steered).toEqual([]);
+		await until(() => room.said().includes("Working on turn 2."));
+		expect(room.said()).toEqual([
+			"Draft the plan.",
+			"Working on turn 1.",
+			"Add rate limiting.",
+			"@rival's instruction from Whole app stopped the turn.",
+			"Working on turn 2.",
+		]);
+		expect(context.chat.entries.filter(entry => entry.turnFailure)).toEqual([]);
+
+		room.finish();
+		await until(() => !context.chat.busy);
+		expect(room.turns).toHaveLength(2);
+		expect(room.turns[1]!.aborted).toBe(false);
+	});
+
+	test(`an orchestrated instruction never cuts short a person's own message on ${client}: it starts right after that turn ends`, async () => {
+		let room = await workingPlanner(steers);
+		let { context } = room;
+		expect(await room.send("@chopin plan the rollout")).toMatchObject({ kind: "chat:send" });
+		await until(() => room.turns.length === 1);
+
+		expect(await room.instruct("Add rate limiting.")).toEqual({ kind: "queued", behind: "rival" });
+		await Bun.sleep(50);
+		expect(room.turns).toHaveLength(1);
+		expect(room.turns[0]!.aborted).toBe(false);
+		expect(room.steered).toEqual([]);
+
+		room.finish();
+		await until(() => room.turns.length === 2);
+		expect(room.turns[0]!.aborted).toBe(false);
+		expect(room.turns[1]!.prompt).toContain("Add rate limiting.");
+		room.finish();
+		await until(() => !context.chat.busy);
+		expect(context.chat.entries.filter(entry => entry.turnFailure)).toEqual([]);
+	});
+}
+
 test("an unplanned disconnect mid-turn with no open input-request keeps the Retry failure banner", async () => {
 	let room = await remoteRoom();
 	let { context, server } = room;

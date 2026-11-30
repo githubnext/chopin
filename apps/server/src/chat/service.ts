@@ -127,10 +127,11 @@ type MemberEntry = Wire.Entry & {
 const LINGER_MS = 5_000;
 
 /**
- * One of Chopin's own turns waiting for the running turn to end: a background job, or an
- * instruction the server wrote that nobody typed. A person's message is never here: it starts a
- * turn, is given to the one running, or is refused. A turn handing a person's saved Decision answer
- * to the Planner can be, and is still their request when it runs (`requester`).
+ * One of Chopin's own turns waiting for the running turn to end: a background job, an
+ * instruction the server wrote that nobody typed, or one another document's orchestration sent
+ * (`member`). A person's message is never here: it starts a turn, is given to the one running, or
+ * is refused. A turn handing a person's saved Decision answer to the Planner can be, and is still
+ * their request when it runs (`requester`).
  *
  * `spent` is asked, just before the turn would run, whether somebody else has
  * already done the work. It is a function rather than a flag because the answer
@@ -163,6 +164,11 @@ export type Waiting = {
 	reader?: Instruction["reader"];
 	authorize?: Instruction["authorize"];
 	requester?: Instruction["requester"];
+	/**
+	 * An orchestrated instruction, posted as this person's message, that waits behind a person's own
+	 * request: it runs as their request, read as written, as it would have had it started at once.
+	 */
+	member?: MemberRequest;
 };
 
 /** A request for implementation tasks, live while its turn runs. */
@@ -203,6 +209,8 @@ export type Requester = {
 /** `retry` runs the message's turn again after it failed: the same message, once in context. */
 type MemberRequest = Pick<ActiveMemberRequest, "entryId" | "userId" | "focus"> & {
 	retry?: true;
+	/** Sent by another document's orchestration, so its turn is not this person's own request. */
+	orchestrated?: true;
 	/** Told once whether the turn started, or was let go of before it could. */
 	delivered?: (started: boolean) => void;
 };
@@ -472,6 +480,11 @@ export type Chat = {
 	activeRequest?: ActiveMemberRequest;
 	/** The person whose saved Decision answer the current turn hands over, bound to it alike. */
 	savedRequest?: Requester & { turnId: string; lifecycle: number };
+	/**
+	 * Who the running turn answers, when it is a person's own request (their message, Retry, comment
+	 * note or Build): an orchestrated instruction never cuts it short, and waits behind it instead.
+	 */
+	answering?: string;
 	/** Child context shared by member requests and server-authored turns. */
 	focus?: Focus;
 	/**
@@ -1297,6 +1310,58 @@ function preempt(context: Room, turn: Parameters<typeof run>): void {
 	void Promise.resolve(chat.jobWriting).catch(() => {}).then(() => controller.abort());
 }
 
+/**
+ * Places an orchestrated instruction that interrupts, its entry posted, by how the Chat stands now.
+ * It starts at once when nothing holds the Chat, and a background job gives way to it as to a
+ * person. A turn running that no person asked for here is stopped as Stop stops it, saying so, and
+ * keeps what it did; the instruction starts next, as it does after a turn already stopping. A
+ * person's own request is never cut short: the instruction waits right behind it, or behind the
+ * person's turn or earlier instruction already waiting to start next, after any instructions
+ * already waiting there, and ahead of Chopin's own turns.
+ */
+function place(
+	context: Room,
+	turn: Parameters<typeof run>,
+	from: string,
+	started: Promise<boolean>,
+): Placed {
+	let { chat, room, server } = context;
+	if (!chat.busy && !chat.starting) {
+		startRun(...turn);
+		return { kind: "next", interrupted: false, started };
+	}
+	if (preemptible(chat)) {
+		preempt(context, turn);
+		return { kind: "next", interrupted: false, started };
+	}
+	let controller = chat.turnController;
+	let live = chat.busy && !!controller && !controller.signal.aborted;
+	let ahead = chat.preempting;
+	if (ahead || (live && chat.answering !== undefined)) {
+		let [, handle, text, , sessionId, , member] = turn;
+		chat.waiting.splice(chat.waiting.findLastIndex(waiting => waiting.member) + 1, 0, {
+			id: ulid(),
+			handle,
+			text,
+			sessionId,
+			...(member?.focus ? { focus: member.focus } : {}),
+			...(member ? { member } : {}),
+		});
+		let behind = ahead ? (ahead[6]?.orchestrated ? undefined : ahead[1]) : chat.answering;
+		return { kind: "queued", ...(behind ? { behind } : {}) };
+	}
+	chat.preempting = turn;
+	if (!live) return { kind: "next", interrupted: false, started };
+	controller!.abort();
+	say(chat, server, room, {
+		id: ulid(),
+		author: { kind: "system" },
+		text: `@${turn[1]}'s instruction from ${from} stopped the turn.`,
+		ts: now(),
+	});
+	return { kind: "next", interrupted: true, started };
+}
+
 /** An instruction's caller waiting to hear whether it reached a turn; `sent` once it was steered. */
 type Waiter = { tell: (outcome: Reached) => void; sent: boolean };
 
@@ -1436,7 +1501,40 @@ export type InvokedEntry = {
 	 * can leave it unread. Never told when `invoke` refuses.
 	 */
 	delivered?: (outcome: Reached) => void;
+	/** Set when another document's orchestration sent the instruction. */
+	orchestrated?: Orchestrated;
 };
+
+/**
+ * An instruction another document's orchestration sent (`orchestrate` or `create_document`),
+ * posted as the person's message. Its turn is not that person's own request in this document, so
+ * a later orchestrated instruction may stop it.
+ */
+export type Orchestrated = {
+	/** The title of the document whose orchestration sent it, as Chat names it. */
+	from: string;
+	/**
+	 * Interrupts and sends: a turn running that no person asked for here is stopped, as Stop stops
+	 * it, and the instruction starts next, never given to it mid-run. A person's own request is not
+	 * cut short: the instruction waits right behind it. Told once how it was placed, before `invoke`
+	 * answers nothing; never when `invoke` refuses.
+	 */
+	interrupt?: (placed: Placed) => void;
+};
+
+/** Where an orchestrated instruction that interrupts was placed. */
+export type Placed =
+	/**
+	 * It starts next: at once, or as the turn it stopped (`interrupted`), a turn already stopping or
+	 * a background job giving way, ends. `started` says whether it began, false when a closing Chat
+	 * or a stopping process let it go first.
+	 */
+	| { kind: "next"; interrupted: boolean; started: Promise<boolean> }
+	/**
+	 * It waits behind a person's own request, running or about to start (`behind`, their handle), or
+	 * an earlier orchestrated instruction waiting to start (no `behind`), and starts after it.
+	 */
+	| { kind: "queued"; behind?: string };
 
 /**
  * Accept an MCP instruction without waiting for its Planner turn.
@@ -1447,7 +1545,8 @@ export type InvokedEntry = {
  * `notice`, an automatic follow-up, Chat shows that notice instead of a message
  * and the text goes to the Planner alone, as for any other instruction. While a turn
  * runs, a message is given to it when its harness takes input mid-run, and an instruction
- * that needs a turn of its own is refused: nothing is held for later.
+ * that needs a turn of its own is refused: nothing is held for later. An orchestrated instruction
+ * that interrupts (`invoked.orchestrated.interrupt`) is never given to a running turn: see `place`.
  *
  * It answers nothing (`undefined`) once the instruction's turn has started, or the message has been
  * handed to the person's turn running or to its own turn waiting behind a job; `invoked.delivered`
@@ -1538,7 +1637,12 @@ export async function invoke(
 		// A background job gives way to a person's instruction, as to their message.
 		let preempts = preemptible(chat);
 		let running = !preempts && occupied(chat);
-		if (running && !canSteer(context)) {
+		let interrupt = invoked.orchestrated?.interrupt;
+		if (running && interrupt) {
+			// A stopping process starts no turn: its caller asks again, of the next one.
+			if (startsHeld) return "planner-unavailable" as const;
+			if (full(chat)) return "planner-busy" as const;
+		} else if (running && !canSteer(context)) {
 			refusedWhileRunning(context);
 			return "planner-busy" as const;
 		}
@@ -1572,9 +1676,10 @@ export async function invoke(
 		if (preempts && startsHeld && !chat.busy && !chat.starting) {
 			return "planner-unavailable" as const;
 		}
+		if (running && interrupt && startsHeld) return "planner-unavailable" as const;
 		if (verified) rememberCheckout(room, verified);
 		let waiter = awaiting(chat, invoked.delivered);
-		if (running) {
+		if (running && !interrupt) {
 			let given = give(context, {
 				entry: entry.id,
 				handle: user.login,
@@ -1587,6 +1692,7 @@ export async function invoke(
 			void given.then(outcome => waiter?.tell(outcome), () => waiter?.tell("unread"));
 			if (settled) void given.finally(settled).catch(() => {});
 		} else {
+			let started = Promise.withResolvers<boolean>();
 			let asked: Parameters<typeof run> = [
 				{ ...context, invokedBy: user.id },
 				user.login,
@@ -1598,16 +1704,26 @@ export async function invoke(
 					entryId: entry.id,
 					userId: user.id,
 					...(focus ? { focus } : {}),
-					...(waiter
-						? { delivered: (started: boolean) => waiter.tell(started ? "reached" : "unread") }
+					...(invoked.orchestrated ? { orchestrated: true as const } : {}),
+					...(waiter || interrupt
+						? {
+							delivered: (began: boolean) => {
+								waiter?.tell(began ? "reached" : "unread");
+								started.resolve(began);
+							},
+						}
 						: {}),
 				},
 				[],
 			];
-			if (preempts) preempt(context, asked);
-			else startRun(...asked);
-			// Started here, or by the job's turn it preempted as that ends, so this promise holds this
-			// turn (and the waiting turns it starts).
+			if (running) interrupt!(place(context, asked, invoked.orchestrated!.from, started.promise));
+			else {
+				if (preempts) preempt(context, asked);
+				else startRun(...asked);
+				interrupt?.({ kind: "next", interrupted: false, started: started.promise });
+			}
+			// Started here, or by the turn it preempted, stopped or waits behind as that ends, so this
+			// promise holds this turn (and the waiting turns it starts).
 			let turn = chat.running;
 			if (settled) {
 				if (turn) void turn.finally(settled).catch(() => {});
@@ -3293,6 +3409,7 @@ async function run(
 	chat.savedRequest = !member && !jobTurn && !reader && about?.requester && chat.turn
 		? { ...about.requester, turnId: chat.turn.id, lifecycle: chat.lifecycle }
 		: undefined;
+	chat.answering = (member && !member.orchestrated) || about?.asked || draft ? handle : undefined;
 	chat.messageIds = new Map();
 	chat.toolEntries = new Map();
 	if (!jobTurn) chat.captured = new Set();
@@ -3533,6 +3650,7 @@ async function run(
 		releaseJobAbort?.();
 		chat.activeRequest = undefined;
 		chat.savedRequest = undefined;
+		chat.answering = undefined;
 		chat.focus = undefined;
 		chat.readiness = undefined;
 		chat.turnController = undefined;
@@ -3768,9 +3886,19 @@ async function startNext(
 	// A person's turn that preempted a job goes first.
 	let preempting = chat.preempting;
 	chat.preempting = undefined;
-	if (preempting && startsHeld) {
-		preempting[6]?.delivered?.(false);
-		let unread = [preempting[1], ...(chat.following?.splice(0) ?? []).map(given => given.handle)];
+	if (startsHeld) {
+		// Orchestrated instructions waiting behind a person's request are kept no more than the
+		// person's own turn waiting to start: each is said to be unread.
+		let instructions = chat.waiting.filter(waiting => waiting.member);
+		chat.waiting = chat.waiting.filter(waiting => !waiting.member);
+		preempting?.[6]?.delivered?.(false);
+		for (let waiting of instructions) waiting.member?.delivered?.(false);
+		let unread = [
+			...preempting
+				? [preempting[1], ...(chat.following?.splice(0) ?? []).map(given => given.handle)]
+				: [],
+			...instructions.map(waiting => waiting.handle),
+		];
 		for (let handle of unread) await notRead(context, handle);
 	}
 	if (preempting && !startsHeld) {
@@ -3805,7 +3933,8 @@ async function startNext(
 			chat.waiting.unshift(next);
 			return startNext(context, ended);
 		}
-		let turnContext = { ...context };
+		// An orchestrated instruction runs as its person's request, as it would have at once.
+		let turnContext = { ...context, ...(next.member ? { invokedBy: next.member.userId } : {}) };
 		let turn = [
 			turnContext,
 			next.handle,
@@ -3813,7 +3942,7 @@ async function startNext(
 			next,
 			claimantOf(context, next),
 			false,
-			undefined,
+			next.member,
 			undefined,
 			next.job,
 		] as const;
