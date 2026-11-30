@@ -1311,12 +1311,31 @@ async function plannerStatus(channelId: string): Promise<PlannerAttachment> {
 }
 
 /**
+ * The current token of the document's Planner owner, whose account a Copilot SDK Planner's models
+ * are listed for, or none while nobody owns it. Listing only reads, so the binding is let go at once.
+ */
+async function plannerOwnerToken(channelId: string): Promise<string | undefined> {
+	let binding = await ownerBindings?.resolve(channelId);
+	try {
+		return binding?.currentToken();
+	} finally {
+		binding?.release();
+	}
+}
+
+/**
  * A document's Planner model choice: the catalog its harness reports (an attached client's own
- * under `HARNESS=remote`) and the choice stored for it. Nothing is offered with `AGENT=off`.
+ * under `HARNESS=remote`, its Planner owner's Copilot models under `copilot-sdk`) and the choice
+ * stored for it. Nothing is offered with `AGENT=off`.
  */
 const modelChoices: ModelChoiceDeps = {
 	catalog: async channelId =>
-		config.agent ? plannerCatalog(config.harness, channelId, config.model || undefined) : undefined,
+		config.agent
+			? plannerCatalog(config.harness, channelId, config.model || undefined, {
+				token: () => plannerOwnerToken(channelId),
+				changed: () => announceModel(channelId),
+			})
+			: undefined,
 	commands: async channelId => {
 		if (!config.agent) return undefined;
 		let channel = await storage.channels.get(channelId);

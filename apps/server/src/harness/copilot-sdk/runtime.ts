@@ -1,9 +1,14 @@
 import type { CopilotClient, CopilotSession, SessionConfig } from "@github/copilot-sdk";
+import type { CopilotModel } from "../catalog";
 
-export type RuntimeClient = Pick<
-	CopilotClient,
-	"createSession" | "deleteSession" | "forceStop" | "start" | "stop"
->;
+export type RuntimeClient =
+	& Pick<CopilotClient, "createSession" | "deleteSession" | "forceStop" | "start" | "stop">
+	& {
+		/** The runtime's own calls, of which only its per-account model list is used. */
+		rpc?: {
+			models: { list(params: { gitHubToken?: string }): Promise<{ models: CopilotModel[] }> };
+		};
+	};
 
 export type RuntimeSource = {
 	client: RuntimeClient;
@@ -87,6 +92,27 @@ export class Runtime {
 		} finally {
 			generation.opening.delete(opening);
 		}
+	}
+
+	/**
+	 * The models `gitHubToken`'s Copilot account can run: the SDK's per-account list, the runtime's
+	 * `models.list` given that token. The client's own `listModels()` lists for the client's login,
+	 * and the client is started without one on purpose (each session brings its owner's token), so it
+	 * only answers "Not authenticated"; its cache, one list for the whole client, would also give one
+	 * account's models to another. Rejects where the runtime has no such list or can't give it.
+	 */
+	async models(gitHubToken: string): Promise<CopilotModel[]> {
+		if (!this.#accepting) throw new Error("The Copilot runtime is shutting down.");
+		let generation = this.#current();
+		await generation.ready;
+		let rpc = generation.client.rpc;
+		if (!rpc) throw new Error("The Copilot runtime lists no models for an account.");
+		let { models } = await bounded(
+			Promise.resolve().then(() => rpc.models.list({ gitHubToken })),
+			this.#operationTimeoutMs,
+			"Copilot's model list timed out.",
+		);
+		return models;
 	}
 
 	async discard(session: CopilotSession): Promise<boolean> {

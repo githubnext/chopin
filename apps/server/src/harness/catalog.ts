@@ -7,6 +7,8 @@
 import type { CapabilityCatalog } from "@chopin/agent-link";
 import type { Chat as Wire } from "@chopin/protocol";
 
+import { DEFAULT_COPILOT_MODEL } from "./copilot-sdk/model";
+
 /** The levels Atomic knows, in the order it lists them. */
 const ATOMIC_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
@@ -25,6 +27,57 @@ export function atomicThinkingLevels(
 		if (level === "xhigh" || level === "max") return mapped !== undefined;
 		return true;
 	});
+}
+
+/** A model's context window in words, as its catalog entry's description. */
+export function contextLabel(tokens: number): string {
+	if (tokens >= 1_000_000) return `${+(tokens / 1_000_000).toFixed(1)}M token context`;
+	return `${Math.round(tokens / 1_000)}K token context`;
+}
+
+/** A model in the Copilot runtime's list for one account, in the parts the catalog reads. */
+export type CopilotModel = {
+	id: string;
+	name: string;
+	capabilities?: {
+		supports?: { vision?: boolean };
+		limits?: { max_context_window_tokens?: number };
+	};
+	policy?: { state: string };
+	supportedReasoningEfforts?: string[];
+};
+
+/**
+ * The catalog of a Copilot SDK Planner: the models Copilot lists for the account its turns run on,
+ * in Copilot's order, with each model's reasoning efforts as its thinking levels, whether it reads
+ * images, and its context size as the description. A model the account's policy has not enabled
+ * (`disabled`, or `unconfigured` until someone accepts its terms) is left out, since a session on
+ * it would not start. Copilot names no provider, so none is given. The default is what a turn that
+ * names no model runs: the operator's `MODEL`, else `DEFAULT_COPILOT_MODEL`, which the adapter
+ * falls back on, and neither where the account doesn't list it.
+ */
+export function copilotCatalog(
+	models: readonly CopilotModel[],
+	operatorModel: string | undefined,
+): Wire.ModelCatalog {
+	let offered = models.filter(model => !model.policy || model.policy.state === "enabled");
+	let fallback = [operatorModel, DEFAULT_COPILOT_MODEL].find(id =>
+		id && offered.some(model => model.id === id)
+	);
+	return {
+		models: offered.map(model => {
+			let context = model.capabilities?.limits?.max_context_window_tokens;
+			let levels = model.supportedReasoningEfforts ?? [];
+			return {
+				id: model.id,
+				name: model.name,
+				...(context ? { description: contextLabel(context) } : {}),
+				...(levels.length ? { thinkingLevels: [...levels] } : {}),
+				inputTypes: model.capabilities?.supports?.vision ? ["text", "image"] : ["text"],
+			};
+		}),
+		...(fallback ? { default: { model: fallback } } : {}),
+	};
 }
 
 /**

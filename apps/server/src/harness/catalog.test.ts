@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 
-import { atomicThinkingLevels, remoteCatalog, remoteCommands } from "./catalog";
+import { atomicThinkingLevels, copilotCatalog, remoteCatalog, remoteCommands } from "./catalog";
 
 describe("the thinking levels Atomic offers a model", () => {
 	it("offers none for a model that does not reason", () => {
@@ -154,6 +154,62 @@ describe("the catalog of a remote Planner", () => {
 	it("has no default when neither names one", () => {
 		let { default: _, ...models } = reported.models;
 		expect(remoteCatalog({ models }, undefined)!.default).toBeUndefined();
+	});
+});
+
+describe("the catalog of a Copilot SDK Planner", () => {
+	let listed = [
+		{
+			id: "claude-sonnet-4.5",
+			name: "Claude Sonnet 4.5",
+			capabilities: {
+				supports: { vision: true, reasoningEffort: true },
+				limits: { max_context_window_tokens: 200_000 },
+			},
+			policy: { state: "enabled", terms: "" },
+			supportedReasoningEfforts: ["low", "medium", "high"],
+		},
+		{
+			id: "gpt-5",
+			name: "GPT-5",
+			capabilities: {
+				supports: { vision: false },
+				limits: { max_context_window_tokens: 1_050_000 },
+			},
+			supportedReasoningEfforts: ["none", "low", "xhigh"],
+		},
+		{ id: "auto", name: "Auto", capabilities: { limits: { max_context_window_tokens: 0 } } },
+		{ id: "gated", name: "Gated", policy: { state: "unconfigured", terms: "accept" } },
+		{ id: "off", name: "Off", policy: { state: "disabled", terms: "" } },
+	];
+
+	it("lists the models in Copilot's order, with their efforts, images and context, and none it can't start", () => {
+		expect(copilotCatalog(listed, undefined).models).toEqual([
+			{
+				id: "claude-sonnet-4.5",
+				name: "Claude Sonnet 4.5",
+				description: "200K token context",
+				thinkingLevels: ["low", "medium", "high"],
+				inputTypes: ["text", "image"],
+			},
+			{
+				id: "gpt-5",
+				name: "GPT-5",
+				description: "1.1M token context",
+				thinkingLevels: ["none", "low", "xhigh"],
+				inputTypes: ["text"],
+			},
+			{ id: "auto", name: "Auto", inputTypes: ["text"] },
+		]);
+	});
+
+	it("defaults to the operator's MODEL, else the built-in default, and only where the account lists it", () => {
+		expect(copilotCatalog(listed, "gpt-5").default).toEqual({ model: "gpt-5" });
+		expect(copilotCatalog(listed, undefined).default).toBeUndefined();
+		expect(copilotCatalog(listed, "gated").default).toBeUndefined();
+		let withDefault = [...listed, { id: "gpt-6.1-sol", name: "Default" }];
+		expect(copilotCatalog(withDefault, "not-listed").default).toEqual({ model: "gpt-6.1-sol" });
+		expect(copilotCatalog(withDefault, "gpt-5").default).toEqual({ model: "gpt-5" });
 	});
 });
 
