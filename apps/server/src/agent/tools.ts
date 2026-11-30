@@ -32,7 +32,11 @@ import { documentIdentity, implementationActive } from "../plan/service";
 import { childTools, Refusal, shielded } from "./child-tools";
 import { experimentTools } from "./experiment-tools";
 import { planImage } from "./plan-images";
-import { NEW_DOCUMENT_SCHEMA, newDocumentArguments } from "./new-documents";
+import {
+	MEMBER_REQUEST_REQUIRED,
+	NEW_DOCUMENT_SCHEMA,
+	newDocumentArguments,
+} from "./new-documents";
 import type { NewDocumentArguments, NewDocumentResult } from "./new-documents";
 import { ORCHESTRATE_SCHEMA, orchestrateArguments } from "./orchestrate";
 import { writeIndex } from "./orchestrate-index";
@@ -179,16 +183,17 @@ export type DocumentRoom = {
 	/** A server readiness review or live Build task draft may propose using its existing owner. */
 	readinessInvestigationRequest?: () => Promise<{ userId: string; entryId: string } | undefined>;
 	/**
-	 * Creates a top-level document for the person whose message drives the current turn; absent,
-	 * or refusing, in a turn nobody typed.
+	 * Creates a top-level document for the person the current turn is a request of: whoever's
+	 * message drives it, or whose saved Decision answer it acts on. Absent, or refusing, in a turn
+	 * nobody asked for.
 	 */
 	createDocument?: (
 		args: NewDocumentArguments,
 		signal?: AbortSignal,
 	) => Promise<NewDocumentResult>;
 	/**
-	 * Works with the documents this one created, for the person whose message drives the current
-	 * turn; absent, or refusing, where `createDocument` is.
+	 * Works with the documents this one created, for the person the current turn is a request of;
+	 * absent, or refusing, where `createDocument` is.
 	 */
 	orchestrate?: (
 		args: OrchestrateArguments,
@@ -349,8 +354,8 @@ export const documentTools = {
 			+ "large to review, unless the person asked for a single document. Give each a "
 			+ "complete first draft and brief; `instruction`, when given, starts its own Planner on "
 			+ "it as the person's message, so the documents run in parallel. Only a turn a person "
-			+ "asked for can create documents. The result gives each document's "
-			+ "id and url; mention its link when you tell the person.",
+			+ "asked for, in Chat or by answering a Decision, can create documents. The result gives "
+			+ "each document's id and url; mention its link when you tell the person.",
 		inputSchema: jsonSchema(NEW_DOCUMENT_SCHEMA),
 		execute: (raw, { context: { room: context }, abortSignal }) =>
 			answer("create_document", async () => {
@@ -359,7 +364,7 @@ export const documentTools = {
 					return {
 						ok: false,
 						reason: "member-request-required",
-						message: "Only a turn a person asked for in Chat can create documents.",
+						message: MEMBER_REQUEST_REQUIRED.create,
 					};
 				}
 				return context.createDocument(args, abortSignal);
@@ -380,7 +385,8 @@ export const documentTools = {
 			+ "steering/nudging live working Planners when supported. `build` starts builds (drafting "
 			+ "tasks first when needed) across created documents. `index` writes a table of them, "
 			+ "kept current by later calls, under its own heading in this document. Only a turn a "
-			+ "person asked for can use it, and it reaches only the documents this one created.",
+			+ "person asked for, in Chat or by answering a Decision, can use it, and it reaches only "
+			+ "the documents this one created.",
 		inputSchema: jsonSchema(ORCHESTRATE_SCHEMA),
 		execute: (raw, { context: { room: context }, abortSignal }) =>
 			answer("orchestrate", async () => {
@@ -389,7 +395,7 @@ export const documentTools = {
 					return {
 						ok: false,
 						reason: "member-request-required",
-						message: "Only a turn a person asked for in Chat can work with created documents.",
+						message: MEMBER_REQUEST_REQUIRED.orchestrate,
 					};
 				}
 				return context.orchestrate(

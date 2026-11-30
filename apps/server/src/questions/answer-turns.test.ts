@@ -545,3 +545,115 @@ test("the same answer reported twice at once still starts a single turn", async 
 
 	expect(turns()).toHaveLength(1);
 });
+
+const ANA = { userId: "U_ana", handle: "ana", claimantSessionId: "session-ana" };
+const LEE = { userId: "U_lee", handle: "lee", claimantSessionId: "session-lee" };
+
+/** The turns `answerTurns` starts, composed over the document as it is then; `false` keeps them. */
+function composing(context: { plan: Plan }, accept = true) {
+	let started: Instruction[] = [];
+	return {
+		started,
+		start: async (_channelId: string, compose: (plan: Plan) => Instruction | undefined) => {
+			let instruction = compose(context.plan);
+			if (instruction && accept) started.push(instruction);
+			return accept;
+		},
+	};
+}
+
+/** A clock a second later on each read, so answers are saved in the order they are reported. */
+function ticking() {
+	let at = Date.parse("2026-11-30T09:00:00.000Z");
+	return () => new Date(at += 1_000);
+}
+
+test("a turn carrying a person's Save is that person's request, while their answer stands", async () => {
+	let context = await opened();
+	let id = await captured(context);
+	let turns = composing(context);
+	let answers = answerTurns({ store: context.storage.decisionAnswers, ...turns, window: WINDOW });
+	cleanups.push(() => answers.close());
+
+	await context.save(id, { option: 0 });
+	await answers.answered(context.plan.id, id, 1, ANA);
+	await answers.pending(context.plan.id);
+
+	let requester = turns.started[0]?.about?.requester;
+	expect(requester).toMatchObject(ANA);
+	expect(requester?.stands()).toBe(true);
+	await Questions.reopen(context.plan, context.server, context.plan.id, member().ws, {
+		kind: "question:reopen",
+		ts: 0,
+		rid: "reopen",
+		id,
+	});
+	expect(requester?.stands()).toBe(false);
+});
+
+test("an answer an agent gave, or one handed over after a restart, makes the turn no one's request", async () => {
+	let context = await opened();
+	let agents = await captured(context, "Agent's?");
+	let waited = await captured(context, "Waited?");
+	// No Planner yet: the person's answer waits in storage.
+	let before = composing(context, false);
+	let answers = answerTurns({ store: context.storage.decisionAnswers, ...before, window: WINDOW });
+	await context.save(waited, { option: 0 });
+	await answers.answered(context.plan.id, waited, 1, ANA);
+	await answers.pending(context.plan.id);
+	answers.close();
+
+	let after = composing(context);
+	let restarted = answerTurns({ store: context.storage.decisionAnswers, ...after, window: WINDOW });
+	cleanups.push(() => restarted.close());
+	await restarted.pending(context.plan.id);
+	// Ana saved it, then reopened it, and an agent saved it again through `/mcp` or another
+	// document's `orchestrate`, which name no saver, before any turn took her answer.
+	await context.save(agents, { option: 0 });
+	await restarted.answered(context.plan.id, agents, 1, ANA);
+	await Questions.reopen(context.plan, context.server, context.plan.id, member().ws, {
+		kind: "question:reopen",
+		ts: 0,
+		rid: "reopen",
+		id: agents,
+	});
+	await context.save(agents, { option: 1 }, "lee");
+	await restarted.answered(context.plan.id, agents, 2);
+	await restarted.pending(context.plan.id);
+
+	expect(after.started.map(turn => turn.said)).toEqual([
+		'@ana answered "Waited?"',
+		'@lee answered "Agent\'s?"',
+	]);
+	expect(after.started.map(turn => turn.about?.requester)).toEqual([undefined, undefined]);
+});
+
+test("a turn carrying several people's answers is the request of the earliest person to save, alone", async () => {
+	let context = await opened();
+	let ids = [
+		await captured(context, "First?"),
+		await captured(context, "Second?"),
+		await captured(context, "Third?"),
+	];
+	let turns = composing(context);
+	let answers = answerTurns({
+		store: context.storage.decisionAnswers,
+		...turns,
+		window: WINDOW,
+		now: ticking(),
+	});
+	cleanups.push(() => answers.close());
+
+	// An agent answered first, then lee, then ana.
+	await context.save(ids[0]!, { option: 0 }, "bo");
+	await answers.answered(context.plan.id, ids[0]!, 1);
+	await context.save(ids[1]!, { option: 0 }, "lee");
+	await answers.answered(context.plan.id, ids[1]!, 1, LEE);
+	await context.save(ids[2]!, { option: 1 });
+	await answers.answered(context.plan.id, ids[2]!, 1, ANA);
+	await answers.pending(context.plan.id);
+
+	expect(turns.started).toHaveLength(1);
+	expect(turns.started[0]!.said).toBe("@bo, @lee and @ana answered 3 decisions");
+	expect(turns.started[0]!.about?.requester).toMatchObject(LEE);
+});
