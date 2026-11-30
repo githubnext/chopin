@@ -67,26 +67,27 @@ function buttons(html: string) {
 	]);
 }
 
-test("an owner's machine starts at every processor and half its memory, with the size each agent gets", () => {
+test("an owner's machine starts at every processor and its memory less what the machine keeps, with the size each agent gets", () => {
 	let machine = own({
 		host,
 		saved: {},
 		applied: {
 			cpus: 12,
-			memoryMib: 15_360,
+			memoryMib: 27_648,
 			capped: true,
 			agentProcessors: 1,
-			agentMemoryMib: 14_336,
+			agentMemoryMib: 16_384,
 		},
 	});
 	let said = words(machine);
 	expect(said).toContain("Resources");
 	expect(said).toContain("CPU limit 12 CPUs");
 	expect(said).toContain("This machine has 12 logical processors");
-	expect(said).toContain("Memory limit 15 GiB");
+	// 31.1 GiB less the 3.5 GiB it keeps for itself, in whole GiB.
+	expect(said).toContain("Memory limit 27 GiB");
 	expect(said).toContain("This machine has 31.1 GiB of memory");
-	// The memory limit less the 1 GiB the host spends running the agent's microVM.
-	expect(said).toContain("Each agent can use up to 1 vCPU and 14 GiB.");
+	// At most 16 GiB, whatever the limit.
+	expect(said).toContain("Each agent can use up to 1 vCPU and 16 GiB.");
 	expect(said).toContain("Applies to agents started from now on.");
 	// What its connector applies is what the sliders show, so nothing more is said of it.
 	expect(said).not.toContain("picks up the change");
@@ -100,7 +101,7 @@ test("an owner's machine starts at every processor and half its memory, with the
 	expect(sliders[0]).toContain('aria-valuetext="12 CPUs"');
 	expect(sliders[1]).toContain('min="2"');
 	expect(sliders[1]).toContain('max="31"');
-	expect(sliders[1]).toContain('aria-valuetext="15 GiB"');
+	expect(sliders[1]).toContain('aria-valuetext="27 GiB"');
 	for (let slider of sliders) expect(slider).not.toContain("disabled");
 	// Nothing saved and nothing moved: neither button has anything to do.
 	expect(buttons(html)).toEqual([["Reset to defaults", true], ["Save", true]]);
@@ -139,6 +140,8 @@ test("limits its connector hasn't taken up yet are told apart from the ones it a
 		},
 	}));
 	expect(said).toContain("CPU limit 4 CPUs");
+	// The memory limit less the 1 GiB the host spends running the agent's microVM.
+	expect(said).toContain("Each agent can use up to 1 vCPU and 7 GiB.");
 	expect(said).toContain(
 		"Agents start with 12 CPUs and 15 GiB until chopin on this machine picks up the change.",
 	);
@@ -150,10 +153,10 @@ test("a machine that can't hold its agents to the limits together says why, and 
 		saved: {},
 		applied: {
 			cpus: 12,
-			memoryMib: 15_360,
+			memoryMib: 27_648,
 			capped: false,
 			agentProcessors: 1,
-			agentMemoryMib: 14_336,
+			agentMemoryMib: 16_384,
 			...uncapped ? { uncapped } : {},
 		},
 	});
@@ -201,10 +204,10 @@ test("a teammate reads a shared machine's limits but can't move them", () => {
 		saved: { cpus: 4 },
 		applied: {
 			cpus: 4,
-			memoryMib: 15_360,
+			memoryMib: 27_648,
 			capped: true,
 			agentProcessors: 1,
-			agentMemoryMib: 14_336,
+			agentMemoryMib: 16_384,
 		},
 	});
 	let html = markup(machine, "rival");
@@ -228,8 +231,8 @@ test("a machine whose connector doesn't say how big it is asks for chopin to be 
 
 test("a limit left at its default isn't saved, so it follows the host", () => {
 	let resources = { host, saved: {}, applied: null };
-	expect(limitsToSave({ cpus: 12, memoryMib: 15_360 }, resources)).toEqual({});
-	expect(limitsToSave({ cpus: 4, memoryMib: 15_360 }, resources)).toEqual({ cpus: 4 });
+	expect(limitsToSave({ cpus: 12, memoryMib: 27_648 }, resources)).toEqual({});
+	expect(limitsToSave({ cpus: 4, memoryMib: 27_648 }, resources)).toEqual({ cpus: 4 });
 	expect(limitsToSave({ cpus: 12, memoryMib: 4096 }, resources)).toEqual({ memoryMib: 4096 });
 });
 

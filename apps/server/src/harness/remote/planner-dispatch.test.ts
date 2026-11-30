@@ -1907,7 +1907,7 @@ describe("a teammate's shared machine, listed read-only", () => {
 		let host = { processors: 16, memoryMib: 65_536, multiVcpu: true };
 		let applied = {
 			cpus: 16,
-			memoryMib: 32_768,
+			memoryMib: 59_392,
 			capped: true,
 			agentProcessors: 8,
 			agentMemoryMib: 16_384,

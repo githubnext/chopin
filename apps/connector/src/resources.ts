@@ -21,14 +21,15 @@ import { type PoolJob, poolJob } from "./windows-host";
 
 /**
  * A machine's resources, as Docker Desktop shares its VM: its owner sets a CPU limit and a memory
- * limit in Chopin (unset, every logical processor and half its memory), and every agent's microVM
- * runs in the one pool they make. Each boots with the memory limit less 1 GiB (16 GiB at most), the
- * 1 GiB being what running its microVM costs the host, which the pool counts too, and, where the
- * pinned NVX can boot more than one, as many vCPUs of 1, 2, 4 and 8 as the CPU limit allows. The
- * pool holds them to the limits together where the machine can (one cgroup on Linux; on Windows,
- * one Job object, to the CPU limit only), and a launch waits while the pool is too full to boot it,
- * `ADMIT_WAIT_MS` at most. A change applies to agents started after it: a running agent keeps the
- * pool it started in, which shrinks to a lower limit as the agents started before it exit.
+ * limit in Chopin (unset, every logical processor and its memory less a reserve for the machine
+ * itself, as `defaultLimits` works it out), and every agent's microVM runs in the one pool they
+ * make. Each boots with the memory limit less 1 GiB (16 GiB at most), the 1 GiB being what running
+ * its microVM costs the host, which the pool counts too, and, where the pinned NVX can boot more
+ * than one, as many vCPUs of 1, 2, 4 and 8 as the CPU limit allows. The pool holds them to the
+ * limits together where the machine can (one cgroup on Linux; on Windows, one Job object, to the
+ * CPU limit only), and a launch waits while the pool is too full to boot it, `ADMIT_WAIT_MS` at
+ * most. A change applies to agents started after it: a running agent keeps the pool it started in,
+ * which shrinks to a lower limit as the agents started before it exit.
  */
 
 const MIB = 1024 * 1024;
