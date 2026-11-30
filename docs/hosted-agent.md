@@ -549,8 +549,12 @@ and option counts or header, question, label, description, and answer lengths.
 Only Chopin's aggregate bounds apply. A request whose cards would take the
 document past its 256 KiB source limit fails with that message before any card
 appears. A written answer is limited by one shared-draft edit (64 KiB) and the
-whole draft (256 KiB). Text is never silently truncated. Chopin does not replay
-interrupted turns after a restart.
+whole draft (256 KiB). Text is never silently truncated. A turn a restart cuts off is not
+replayed as it was: a remote client that offered `turn-handover` keeps it running and the next
+process takes it back ([A turn across a restart](agent-connection.md#a-turn-across-a-restart));
+otherwise the person's message whose reply was cut waits in line to be picked up once, run again
+only when the cut reply called nothing but reads (see
+[Deploys nobody can see](zero-downtime-deploys.md#a-planner-turn-across-a-deploy)).
 
 A coding agent can hand an instruction to the Planner with
 [`invoke_planner`](local-agent-mcp.md#hand-an-instruction-to-the-planner) under
@@ -662,7 +666,8 @@ be closed. Attachments live in the server process, so a restart does not keep a 
 but it does keep what its client holds: at the cut, and when a link drops with work
 kept, the server writes each hold to `planner_link_holds` (see
 [Storage](storage.md#postgresql-schema)): the sessions the client holds, the questions
-it waits on and the answers it has not acknowledged. The next
+it waits on, the answers it has not acknowledged, and a turn it was told to keep running across
+the restart (`turn-handover`). The next
 process rebuilds each as a suspended hold, so a client that returns and sends `resume`
 takes its sessions back. No turn of the new process opened those sessions, so they reach the
 document through its room: a question asked on one after the restart is a
