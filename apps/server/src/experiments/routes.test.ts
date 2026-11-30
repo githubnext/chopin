@@ -898,7 +898,7 @@ test("a machine's connector reports its size, and the limits its owner saves rea
 		memoryMib: 15_360,
 		capped: true,
 		agentProcessors: 1,
-		agentMemoryMib: 15_360,
+		agentMemoryMib: 14_336,
 	};
 	let reporting = { ...CURRENT, ...resourcesHeaders({ host, applied }) };
 	let connect = async () =>
@@ -928,12 +928,21 @@ test("a machine's connector reports its size, and the limits its owner saves rea
 		).then(async answer => text(await answer.json()));
 
 	// Only whole numbers that fit the host it reported are saved, and only by its owner.
-	for (let limits of [{ cpus: 13 }, { cpus: 0 }, { memoryMib: 32_768 }, { memoryMib: 1536 }]) {
+	for (
+		let limits of [
+			{ cpus: 13 },
+			{ cpus: 0 },
+			{ memoryMib: 32_768 },
+			{ memoryMib: 1536 },
+			// An agent and the 1 GiB its microVM costs the host need 2 GiB at least.
+			{ memoryMib: 1024 },
+		]
+	) {
 		let refused = await save(limits);
 		expect(refused.status).toBe(409);
 		expect(await refused.json()).toEqual({
 			error: "resources-out-of-range",
-			message: "This machine takes 1 to 12 CPUs and 1 to 31 GiB of memory, in whole GiB.",
+			message: "This machine takes 1 to 12 CPUs and 2 to 31 GiB of memory, in whole GiB.",
 		});
 	}
 	for (let limits of [{ cpus: 2.5 }, { cpus: 2, swapMib: 1024 }, { memoryMib: "4096" }]) {
@@ -960,7 +969,7 @@ test("a machine's connector reports its size, and the limits its owner saves rea
 		memoryMib: 4096,
 		capped: true,
 		agentProcessors: 1,
-		agentMemoryMib: 4096,
+		agentMemoryMib: 3072,
 	};
 	waiting = poll({ ...CURRENT, ...resourcesHeaders({ host, applied: lowered }) });
 	await Bun.sleep(50);
@@ -976,6 +985,23 @@ test("a machine's connector reports its size, and the limits its owner saves rea
 	// A connection is told what is saved as it connects.
 	await save({ cpus: 1 });
 	expect((await connect()).resources).toEqual({ cpus: 1 });
+	// One that can't hold its agents to them together says why, and a new reason alone is news.
+	let say = (applied: object) =>
+		request(
+			"/connector/mcp",
+			{ jsonrpc: "2.0", id: 2, method: "tools/list" },
+			undefined,
+			opened.token,
+			{
+				...CURRENT,
+				...resourcesHeaders({ host, applied: applied as typeof lowered }),
+			},
+		);
+	for (let uncapped of ["not-service", "old-service"]) {
+		let loose = { ...lowered, capped: false, uncapped };
+		expect((await say(loose)).status).toBe(200);
+		expect((await listed())[0].resources.applied).toEqual(loose);
+	}
 
 	// An older connector connecting again says nothing of its host, and the page asks to update it.
 	expect(
@@ -1007,7 +1033,7 @@ test("only a connector's own requests say what its machine has, a report storage
 		memoryMib: 15_360,
 		capped: true,
 		agentProcessors: 1,
-		agentMemoryMib: 15_360,
+		agentMemoryMib: 14_336,
 	};
 	let reporting = { ...CURRENT, ...resourcesHeaders({ host, applied }) };
 	let opened = await (await request(
@@ -1050,7 +1076,7 @@ test("only a connector's own requests say what its machine has, a report storage
 	expect(await stored()).toEqual({ host, applied });
 
 	// A report storage can't keep is logged and the call goes on; the next request reports it again.
-	let lowered = { ...applied, memoryMib: 4096, agentMemoryMib: 4096 };
+	let lowered = { ...applied, memoryMib: 4096, agentMemoryMib: 3072 };
 	let lowering = { ...CURRENT, ...resourcesHeaders({ host, applied: lowered }) };
 	let report = storage.machines.reportResources.bind(storage.machines);
 	storage.machines.reportResources = async () => {

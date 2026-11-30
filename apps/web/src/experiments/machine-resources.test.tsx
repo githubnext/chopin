@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { gibWords, limitsToSave, MachineResources } from "./machine-resources";
 
+import type { UncappedReason } from "@chopin/protocol/connector";
 import type { Machine, MachineResources as Resources, TeammateMachine } from "../machine-summary";
 
 let host = { processors: 12, memoryMib: 31_890, multiVcpu: false };
@@ -75,7 +76,7 @@ test("an owner's machine starts at every processor and half its memory, with the
 			memoryMib: 15_360,
 			capped: true,
 			agentProcessors: 1,
-			agentMemoryMib: 15_360,
+			agentMemoryMib: 14_336,
 		},
 	});
 	let said = words(machine);
@@ -84,18 +85,20 @@ test("an owner's machine starts at every processor and half its memory, with the
 	expect(said).toContain("This machine has 12 logical processors");
 	expect(said).toContain("Memory limit 15 GiB");
 	expect(said).toContain("This machine has 31.1 GiB of memory");
-	expect(said).toContain("Each agent can use up to 1 vCPU and 15 GiB.");
+	// The memory limit less the 1 GiB the host spends running the agent's microVM.
+	expect(said).toContain("Each agent can use up to 1 vCPU and 14 GiB.");
 	expect(said).toContain("Applies to agents started from now on.");
 	// What its connector applies is what the sliders show, so nothing more is said of it.
 	expect(said).not.toContain("picks up the change");
 	expect(said).not.toContain("together");
 	let html = markup(machine);
-	// Two sliders the owner can move: 1 to 12 CPUs, and 1 to 31 GiB in whole GiB.
+	// Two sliders the owner can move: 1 to 12 CPUs, and 2 to 31 GiB in whole GiB.
 	let sliders = [...html.matchAll(/<input[^>]*type="range"[^>]*>/g)].map(([input]) => input);
 	expect(sliders).toHaveLength(2);
 	expect(sliders[0]).toContain('min="1"');
 	expect(sliders[0]).toContain('max="12"');
 	expect(sliders[0]).toContain('aria-valuetext="12 CPUs"');
+	expect(sliders[1]).toContain('min="2"');
 	expect(sliders[1]).toContain('max="31"');
 	expect(sliders[1]).toContain('aria-valuetext="15 GiB"');
 	for (let slider of sliders) expect(slider).not.toContain("disabled");
@@ -132,7 +135,7 @@ test("limits its connector hasn't taken up yet are told apart from the ones it a
 			memoryMib: 15_360,
 			capped: true,
 			agentProcessors: 1,
-			agentMemoryMib: 15_360,
+			agentMemoryMib: 14_336,
 		},
 	}));
 	expect(said).toContain("CPU limit 4 CPUs");
@@ -141,8 +144,8 @@ test("limits its connector hasn't taken up yet are told apart from the ones it a
 	);
 });
 
-test("a machine that can't hold its agents to the limits together says so, with the fix on Linux", () => {
-	let uncapped = {
+test("a machine that can't hold its agents to the limits together says why, and offers the fix only where it helps", () => {
+	let uncapped = (uncapped?: UncappedReason) => ({
 		host,
 		saved: {},
 		applied: {
@@ -150,17 +153,46 @@ test("a machine that can't hold its agents to the limits together says so, with 
 			memoryMib: 15_360,
 			capped: false,
 			agentProcessors: 1,
-			agentMemoryMib: 15_360,
+			agentMemoryMib: 14_336,
+			...uncapped ? { uncapped } : {},
 		},
-	};
-	let linux = words(own(uncapped));
-	expect(linux).toContain(
-		"This machine sizes each agent but can't hold them to these limits together.",
+	});
+	let held = "Each agent is sized, but agents aren't held to these limits together:";
+	// A terminal's `chopin connect`: running chopin as its service holds them.
+	let terminal = words(own(uncapped("not-service")));
+	expect(terminal).toContain(`${held} chopin doesn't run as its background service.`);
+	expect(terminal).toContain(
+		"To hold them to these limits, run chopin as its background service: chopin service install",
 	);
-	expect(linux).toContain("chopin service install");
-	let windows = words(own(uncapped, { os: "win32", arch: "x64" }));
-	expect(windows).toContain("can't hold them to these limits together.");
-	expect(windows).not.toContain("chopin service install");
+	// A service an older chopin installed, whose unit delegates it no cgroup: installing it again.
+	let older = words(own(uncapped("old-service")));
+	expect(older).toContain(
+		`${held} chopin's service was installed by an older chopin, without Delegate=yes.`,
+	);
+	expect(older).toContain(
+		"To hold them to these limits, install its service again: chopin service install",
+	);
+	// Reasons no command of the owner's fixes are said, with nothing to run.
+	for (
+		let [reason, why] of [
+			["no-cpu-controller", "systemd gives chopin's service no CPU controller"],
+			[
+				"windows-memory-unverified",
+				"on Windows chopin holds them to the CPU limit together, but not yet to the memory limit",
+			],
+		] as const
+	) {
+		let said = words(own(uncapped(reason)));
+		expect(said).toContain(`${held} ${why}.`);
+		expect(said).not.toContain("chopin service install");
+	}
+	// A connector that doesn't say why, and a teammate, who can't run anything on it.
+	let silent = words(own(uncapped()));
+	expect(silent).toContain("Each agent is sized, but agents aren't held to these limits together.");
+	expect(silent).not.toContain("chopin service install");
+	expect(words(teammates(uncapped("not-service")), "rival")).not.toContain(
+		"chopin service install",
+	);
 });
 
 test("a teammate reads a shared machine's limits but can't move them", () => {
@@ -172,7 +204,7 @@ test("a teammate reads a shared machine's limits but can't move them", () => {
 			memoryMib: 15_360,
 			capped: true,
 			agentProcessors: 1,
-			agentMemoryMib: 15_360,
+			agentMemoryMib: 14_336,
 		},
 	});
 	let html = markup(machine, "rival");
