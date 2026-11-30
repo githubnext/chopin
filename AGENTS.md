@@ -486,7 +486,11 @@ durable.
   check passes again. The base dir is where it really is (`stateDirectory` follows links), and every
   host path a guest's environment, command or working directory names is where its share has it
   (`inGuest` in `vmSpec`). A refusal of an older connector never names a release before
-  `NVX_RELEASE`. The run's MCP bridge runs in the guest
+  `NVX_RELEASE`. Every agent's microVM is sized from the machine's resource pool as it is let in
+  and waits for room in it (`resourcePool` in `apps/connector/src/resources.ts`); the pool is one
+  cgroup under the service's delegated unit, or one Job object, and a lower limit never stops a
+  running agent (see [Machine resources](docs/nvx-sandbox.md#machine-resources)). The run's MCP
+  bridge runs in the guest
   on the image's Node and reads an investigation's images in the guest's repository. Windows (WHP)
   is designed but not yet run end to end. See [Agents in NVX microVMs](docs/nvx-sandbox.md) and
   [Sandbox](docs/chopin-cli.md#sandbox).

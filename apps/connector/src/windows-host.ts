@@ -2,13 +2,25 @@ import { dlopen, FFIType, ptr } from "bun:ffi";
 
 /** `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: closing the job's last handle ends every process in it. */
 const KILL_ON_JOB_CLOSE = 0x2000;
-/** `JobObjectBasicAccountingInformation` and `JobObjectExtendedLimitInformation`. */
+/** `JOB_OBJECT_LIMIT_JOB_MEMORY`: the job's processes together commit no more than its limit. */
+const JOB_MEMORY = 0x200;
+/** `JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP`. */
+const CPU_HARD_CAP = 0x1 | 0x4;
+/**
+ * `JobObjectBasicAccountingInformation`, `JobObjectExtendedLimitInformation` and
+ * `JobObjectCpuRateControlInformation`.
+ */
 const ACCOUNTING = 1;
 const EXTENDED_LIMITS = 9;
+const CPU_RATE = 15;
+/** `JobObjectMemoryUsageInformation`: the memory a job's processes have committed, and its peak. */
+const MEMORY_USAGE = 28;
 /** `PROCESS_SET_QUOTA | PROCESS_TERMINATE`, what assigning a process to a job takes. */
 const ASSIGN = 0x0100 | 0x0001;
 
-let kernel32: ReturnType<typeof open> | undefined;
+let kernel32: Kernel32 | undefined;
+
+type Kernel32 = ReturnType<typeof open>;
 
 function open() {
 	return dlopen("kernel32.dll", {
@@ -174,6 +186,105 @@ export function killJob(pid: number): KillJob | undefined {
 			if (!open_) return;
 			open_ = false;
 			calls.CloseHandle(job);
+		},
+	};
+}
+
+/** What the pool's job calls of kernel32: the library's own unless said. */
+export type JobCalls = Pick<
+	Kernel32,
+	| "CreateJobObjectW"
+	| "SetInformationJobObject"
+	| "QueryInformationJobObject"
+	| "OpenProcess"
+	| "AssignProcessToJobObject"
+	| "CloseHandle"
+>;
+
+/**
+ * `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`, 144 bytes on x64, holding a job's processes to `bytes` of
+ * committed memory together: `JOB_OBJECT_LIMIT_JOB_MEMORY` in LimitFlags, at offset 16, and the
+ * limit in JobMemoryLimit, at 120.
+ */
+export function jobMemoryLimit(bytes: number) {
+	let limits = new Uint8Array(144);
+	let view = new DataView(limits.buffer);
+	view.setUint32(16, JOB_MEMORY, true);
+	view.setBigUint64(120, BigInt(Math.floor(bytes)), true);
+	return limits;
+}
+
+/**
+ * `JOBOBJECT_CPU_RATE_CONTROL_INFORMATION`, 8 bytes: a hard cap of `rate` cycles in every 10,000 of
+ * all the processors' (ControlFlags at 0, CpuRate at 4), or rate control off.
+ */
+export function jobCpuRate(rate?: number) {
+	let control = new Uint8Array(8);
+	let view = new DataView(control.buffer);
+	if (rate !== undefined) {
+		view.setUint32(0, CPU_HARD_CAP, true);
+		view.setUint32(4, rate, true);
+	}
+	return control;
+}
+
+/** The job every agent's microVM runs in, which holds them to the machine's limits together. */
+export type PoolJob = {
+	/** Holds the job to `memoryBytes`, and to `cpuRate` cycles in 10,000 where given. */
+	limit(memoryBytes: number, cpuRate?: number): boolean;
+	/**
+	 * Puts process `pid`, just started, in the job, before its own job (`killJob`), which is then
+	 * nested in this one.
+	 */
+	adopt(pid: number): boolean;
+	/** The memory its processes have committed now, in bytes; undefined where it can't be read. */
+	used(): number | undefined;
+};
+
+/**
+ * A job for the pool of agents' microVMs. It ends nothing when it closes: each launch's own job
+ * does. Undefined where it can't be made, or off Windows.
+ */
+export function poolJob(given?: JobCalls): PoolJob | undefined {
+	let calls = given;
+	if (!calls) {
+		if (process.platform !== "win32") return undefined;
+		try {
+			calls = api();
+		} catch {
+			return undefined;
+		}
+	}
+	let job = calls.CreateJobObjectW(null, null);
+	if (!job) return undefined;
+	let rated = false;
+	return {
+		limit(memoryBytes, cpuRate) {
+			let memory = jobMemoryLimit(memoryBytes);
+			if (!calls.SetInformationJobObject(job, EXTENDED_LIMITS, ptr(memory), memory.length)) {
+				return false;
+			}
+			// Rate control is never turned on only to be turned off.
+			if (cpuRate === undefined && !rated) return true;
+			let rate = jobCpuRate(cpuRate);
+			if (!calls.SetInformationJobObject(job, CPU_RATE, ptr(rate), rate.length)) return false;
+			rated = cpuRate !== undefined;
+			return true;
+		},
+		adopt(pid) {
+			let child = calls.OpenProcess(ASSIGN, 0, pid);
+			if (!child) return false;
+			let done = !!calls.AssignProcessToJobObject(job, child);
+			calls.CloseHandle(child);
+			return done;
+		},
+		used() {
+			// JOBOBJECT_MEMORY_USAGE_INFORMATION: JobMemory, then PeakJobMemoryUsed.
+			let usage = new Uint8Array(16);
+			if (!calls.QueryInformationJobObject(job, MEMORY_USAGE, ptr(usage), usage.length, null)) {
+				return undefined;
+			}
+			return Number(new DataView(usage.buffer).getBigUint64(0, true));
 		},
 	};
 }

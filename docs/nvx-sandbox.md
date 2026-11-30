@@ -71,7 +71,7 @@ type Launch = {
 nvx sandbox run --hypervisor=<kvm|mshv|whp>
   --layer=distro,<image layer>,<uuid>
   --upper=ram   or   --upper=scratch --scratch=<disk>
-  --memory-mib=2048 --hostname=chopin-<hash>
+  --memory-mib=<agent RAM> [--processors=<vCPUs>] --hostname=chopin-<hash>
   --workload-user=<uid>:<gid>
   --mount=<guest>,<host>,<ro|rw> [--mount-deny=<path>]...      (each share)
   --net=10.0.0.2/24 --network-profile=portable
@@ -191,7 +191,7 @@ A cold Planner boots its microVM, clones on first start, and attaches. A **spare
 `planner-spare.ts` keeps warm spares under three rules:
 
 - **Recently served (7 days):** Repositories that recently ran a Planner (recorded in `<base>/planner-spare.json`) plus registered checkouts. The very first document for a brand-new repository starts cold, and its first spare boots 5 seconds later.
-- **Memory and count caps:** At most 4 spares total (`MAX_SPARES`), and no more than 10% of host RAM at ~300 MB each (for example, 1 spare on 4 GB RAM, 2 on 8 GB, 0 below 3 GB). New spares start only while at least 1 GB of RAM stays free.
+- **Memory and count caps:** At most 4 spares total (`MAX_SPARES`), and no more than 10% of the machine's memory limit at ~300 MB each (for example, 1 spare under a 4 GiB limit, 2 under 8 GiB, 0 below 3 GiB). New spares start only while at least 1 GB stays free in that limit beside them (see [Machine resources](#machine-resources)).
 - **Verified push access:** Before starting a spare (and every 10 minutes thereafter), `chopin` checks `POST /api/connector/github-token` with `purpose: "check"` (which mints no token). If push access is revoked, the spare and its disk are discarded immediately.
 
 A spare is single-use: once handed a document, it permanently belongs to that document and a replacement spare starts in its own slot.
@@ -224,9 +224,27 @@ Under heavy host load, OpenVMM occasionally fails during boot with `driver does 
 
 `startVm` automatically retries that exact OpenVMM error up to 3 total attempts (waiting 0.5 s then 1.5 s), **only** before the guest prints `>> chopin: the workload starts`. Until that marker arrives, stdin is buffered and stderr is held so an agent never sees duplicate starts. If all attempts fail (or another error occurs), `chopin` surfaces the fatal error from OpenVMM's log on stderr.
 
-## Concurrency and resources
+## Machine resources
 
-Each microVM gets 2 GiB RAM and 1 vCPU (RAM overlay capped at half of VM memory). An idle 2 GiB guest uses ~205 MB host RAM (~330 MB with Atomic loaded) and ~0.1% CPU. The connector runs one Build/Run job at a time alongside requested Planners and up to 4 warm spares (capped at 10% of host RAM), booting 2 to 8 Planner VMs concurrently during bursts.
+A machine's agents share one pool, set on the machine's page in Chopin the way Docker Desktop sets its VM (Settings > Resources): a **CPU limit** (1 to every logical processor; every one unless its owner saved another) and a **Memory limit** (1 GiB to the host's memory in whole GiB; half the host's memory, rounded down to a whole GiB, unless saved). The connector reports the host's logical processors and memory, and what it applies now, on every request (`chopin-connector-host-processors`, `chopin-connector-host-memory-mib`, `chopin-connector-resources`), and reads the saved limits from Chopin's answer to its connection and to every `wait_for_work` (`resources`; none means the defaults). It keeps the last ones in `<base>/resources.json` for its next start (`apps/connector/src/resources.ts`).
+
+Every agent's microVM (Planner, spare, build, investigation, prototype, start check) is sized from the limits in force when it is let into the pool, and keeps that size:
+
+- **RAM:** the memory limit, at most 16 GiB. Guest RAM is backed lazily, so only what a guest touches costs host memory: an idle guest uses ~205 MB of host RAM (~330 MB with Atomic loaded) and ~0.1% CPU. A guest's writable root in memory (runs) takes at most half its RAM.
+- **vCPUs:** the most of 1, 2, 4 and 8 the CPU limit allows, once the pinned NVX can boot a sandbox with more than one (`NVX_RELEASE.sandboxProcessors`). The release pinned now boots every guest with 1.
+
+Image builds and the formatting of a Planner's disk keep their own sizes and run outside the pool.
+
+The pool holds its agents to the limits together where the machine can:
+
+- **Linux:** one cgroup v2 under the `systemd` user service, whose unit has `Delegate=yes`: the service's own processes move into a leaf of their own (`connector`), and every agent's `nvx` writes itself into `agents/cgroup.procs` before it starts OpenVMM. `agents` has `memory.max` set to the memory limit and `cpu.max` to the CPU limit (no CPU cap when the limit is every processor, or where `systemd` gives the service no CPU controller). A `chopin connect` in a terminal, or a service installed by a `chopin` from before, can't: each agent is still sized from the limits, and the machine page says nothing holds them together. Run `chopin service install` to install the service with `Delegate=yes`.
+- **Windows:** one Job object with a job memory limit and a hard cap on its share of every processor's cycles, which each launch's `nvx.exe` joins before its own job (`killJob`), nested in it.
+
+A launch waits while the pool is too full to boot it: it needs about 1 GiB free in the pool (the memory limit less what the agents use, without the file cache the kernel can take back, or the host's memory available where that is less; with no launch in the pool, the host's memory available alone), counting every launch let in that hasn't booted yet. Launches are let in in the order they came, at once, never across an await, so two never take the same room; whenever an agent boots or exits, the limits change, and every 2 seconds while any waits. A launch stopped while it waits leaves the line at once. If the pool fills anyway, the kernel's OOM killer stops the largest agent, as Docker's stops a container.
+
+A change applies to agents started after it and never stops a running agent: a raise applies at once, and a lower limit tightens `memory.max` and `cpu.max` only as the agents let in under a higher one exit, never below what the pool uses then. New launches wait for room under the new limit meanwhile.
+
+The connector runs one Build/Run job at a time alongside requested Planners and up to 4 warm spares, booting 2 to 8 Planner VMs concurrently during bursts.
 
 ## What goes away
 
@@ -242,6 +260,7 @@ Key differences on Windows (WHP):
 - **Permissions and shares:** NTFS shares appear as `0:0` mode `777` and do not support POSIX `chmod` or hard links (`npm install` fails in an NTFS share, which is avoided because repos live inside the guest).
 - **Hidden `.git` directories:** Git for Windows sets the Windows Hidden attribute on `.git`, blocking guest reads inside a shared checkout. Before starting a Planner on Windows, `chopin` clears the Hidden attribute on `.git` (`unhide` in `windows-host.ts`), affecting only File Explorer visibility.
 - **Sparse disks:** NTFS does not grow files sparsely from guest writes, so `chopin` marks Planner disks sparse on the host first (`FSCTL_SET_SPARSE` + `SetEndOfFile`) and formats without discards. Disks grow up to 32 GiB until removed.
+- **Machine resources:** each `nvx.exe` joins the pool's Job object, which holds every agent to the machine's limits together, before its own (see [Machine resources](#machine-resources)). What the agents use is the memory the job's processes have committed (`JobObjectMemoryUsageInformation`).
 - **Clean termination:** `chopin` wraps each `nvx.exe` inside a Windows Job Object (`killJob`) with a 1-year `nvx` timeout, stops gracefully by closing stdin and waiting for the workload, and closes the job only after the grace period (reporting if OpenVMM still holds memory 10 seconds later).
 - **Temp cleanup:** Leftover `%TEMP%\nvx-sandbox-run-*` folders are retried briefly while OpenVMM closes its log file.
 - **Background service:** Runs via Task Scheduler under the user's account (no Administrator privilege required once WHP is enabled).
@@ -274,6 +293,7 @@ Core security and reliability properties verified by unit tests and real-KVM tes
 | Warm spares                   | Spares exist only for pushable repos within count/memory caps, start empty of document state, and serve at most one document.       | `planner-spare.test.ts`, `nvx-vm.test.ts`                                                  |
 | Burst handling                | Concurrent new documents boot in order ahead of spares up to the CPU gate, sharing one repo fetch.                                  | `launch-gate.test.ts`, `planner-spare.test.ts`, `checkouts.test.ts`, `nvx-vm.test.ts`      |
 | Clean teardown                | Ending, revoking, or unpairing stops OpenVMM and deletes temp run folders; dead connectors' orphans clean up on next start.         | `nvx-vm.test.ts`, `sandbox.test.ts` (`endOrphans`, `sweepRunFolders`)                      |
+| Machine resources             | Agents boot with the limits in force when let in, share one cgroup or job, wait for room, and a lower limit never stops one.        | `resources.test.ts`, `sandbox.test.ts`, `connection.test.ts`, `nvx-vm.test.ts`             |
 | Single workload start         | Retries happen only for OpenVMM `io-uring` errors before the workload starts, buffering stdin until boot succeeds.                  | `sandbox.test.ts`, `nvx-vm.test.ts`                                                        |
 | Active disk safety            | A Planner disk is never deleted while in use; deletion removes its tokens and state together.                                       | `planner-disks.test.ts`                                                                    |
 | Unsupported host refusal      | Unsupported machines fail before pairing/connecting, explain why, and record capability status in Chopin.                           | `nvx.test.ts`, `main.test.ts`, `messages.test.ts`, `routes.test.ts`, `machine-contract.ts` |

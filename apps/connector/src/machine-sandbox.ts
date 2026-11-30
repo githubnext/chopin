@@ -12,6 +12,7 @@ import {
 	type SupportHost,
 } from "./nvx";
 import type { Output } from "./output";
+import { hostSize, type ResourcePool, resourcePool, savedLimits } from "./resources";
 import {
 	createSandbox,
 	installedArtifacts,
@@ -155,6 +156,11 @@ export async function openMachineSandbox(options: {
 	host?: SupportHost;
 	/** False to keep the images no recipe here names (see `SandboxOptions.prune`). */
 	prune?: boolean;
+	/**
+	 * The machine's resources (see `resourcePool`); without them, the limits Chopin last said were
+	 * saved, held together by nothing, as a check beside the running connector has them.
+	 */
+	pool?: ResourcePool;
 }): Promise<Sandbox> {
 	let support = nvxSupport(options.host ?? systemSupportHost());
 	if (!support.supported) throw new MachineUnsupported(support);
@@ -182,9 +188,14 @@ export async function openMachineSandbox(options: {
 			},
 		);
 	}
+	let pool = options.pool ?? resourcePool({
+		host: hostSize(),
+		saved: await savedLimits(options.directory, options.server),
+	});
 	return createSandbox({
 		directory: options.directory,
 		server: options.server,
+		pool,
 		...options.settings ? { settings: options.settings } : {},
 		setup: { artifacts, hypervisor: support.hypervisor },
 		recipes,

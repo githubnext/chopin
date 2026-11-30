@@ -74,9 +74,12 @@ export const MAX_SPARES = 4;
 export const RECENT_MS = 7 * 24 * 3_600_000;
 /** What one spare's microVM takes of the host's memory with its backend loaded: about 300 MB. */
 export const SPARE_BYTES = 300 * 1024 * 1024;
-/** Spares together take at most this share of the machine's memory. */
+/** Spares together take at most this share of the memory limit the machine's agents share. */
 export const MEMORY_SHARE = 0.1;
-/** A spare starts only while the machine would keep this much memory available beside it. */
+/**
+ * A spare starts only while the agents' pool would keep this much free beside it: what the next
+ * launch takes as it boots.
+ */
 export const RESERVE_BYTES = 1024 * 1024 * 1024;
 /** How long Chopin's word that the machine can push to a repository holds, and how often it is asked again while its spare is kept. */
 export const CHECK_MS = 10 * 60_000;
@@ -231,14 +234,17 @@ async function removeSlot(slot: string) {
 
 const REPOSITORY = /^[\w.-]+\/[\w.-]+$/;
 
-/** The machine's memory in bytes: all of it, and what is available now. */
+/**
+ * The memory the machine's agents share, in bytes: their memory limit, and what is free in it now
+ * for another launch (see `resourcePool`).
+ */
 export type Memory = () => { total: number; available: number };
 
 const MEMORY: Memory = () => ({ total: totalmem(), available: freemem() });
 
 /**
- * How many spares a machine keeps: `cap`, and no more than take `MEMORY_SHARE` of its memory at
- * `SPARE_BYTES` each.
+ * How many spares a machine keeps: `cap`, and no more than take `MEMORY_SHARE` of its agents'
+ * memory limit at `SPARE_BYTES` each.
  */
 export function spareBound(total: number, cap = MAX_SPARES) {
 	return Math.max(0, Math.min(cap, Math.floor(total * MEMORY_SHARE / SPARE_BYTES)));
@@ -333,7 +339,7 @@ export function plannerSpares(options: {
 		quiet?: ReturnType<typeof setTimeout>;
 		/** When the command was found not to take spare mode. */
 		unsupported?: number;
-		/** Since when its start waits for memory. */
+		/** Since when its start waits for room in the agents' memory. */
 		memory?: number;
 		/** Chopin's last word on whether the machine can push to it, and when. */
 		checked?: { answer: string; at: number };
@@ -593,7 +599,7 @@ export function plannerSpares(options: {
 			else refuse(entry);
 			return;
 		}
-		// Room for its microVM and what it loads, beside what the machine keeps available.
+		// Room in the pool for its microVM and what it loads, beside the next launch's boot.
 		if (memory().available < SPARE_BYTES + RESERVE_BYTES) {
 			entry.memory ??= Date.now();
 			publish();
@@ -676,8 +682,11 @@ export function plannerSpares(options: {
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		let ready = await Promise.race([
 			(spare as Spare & { ready: Promise<boolean> }).ready,
+			// Counted from its boot: its microVM may wait for room in the machine's pool first.
 			new Promise<false>(resolve => {
-				timer = setTimeout(() => resolve(false), readyMs);
+				spare.child.once("workload", () => {
+					timer = setTimeout(() => resolve(false), readyMs);
+				});
 			}),
 		]);
 		clearTimeout(timer);

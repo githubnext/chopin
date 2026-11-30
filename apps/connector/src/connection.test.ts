@@ -8,7 +8,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { failureCause, failureKind, redacted, serveWork } from "./connection";
 import { SELF } from "./machine";
-import { ConnectorError, remote } from "./mcp";
+import { ConnectorError, remote, reportOnRequests } from "./mcp";
 import { createOutput } from "./output";
 
 type Tool = (args: Record<string, unknown>) => unknown | Promise<unknown>;
@@ -19,6 +19,8 @@ type Tool = (args: Record<string, unknown>) => unknown | Promise<unknown>;
  */
 function chopin(tools: Record<string, Tool>, port = 0, token?: string) {
 	let calls: string[] = [];
+	/** What each request reported of the machine's resources. */
+	let reported: Array<string | null> = [];
 	/** The ids of requests the connector cancelled. */
 	let cancelled: unknown[] = [];
 	let server = Bun.serve({
@@ -29,6 +31,7 @@ function chopin(tools: Record<string, Tool>, port = 0, token?: string) {
 				| { method?: string; params?: { requestId?: unknown } }
 				| undefined;
 			if (message?.method === "notifications/cancelled") cancelled.push(message.params?.requestId);
+			reported.push(request.headers.get("chopin-connector-resources"));
 			if (token && request.headers.get("authorization") !== `Bearer ${token}`) {
 				return Response.json({ error: "connection-unavailable" }, { status: 409 });
 			}
@@ -53,7 +56,7 @@ function chopin(tools: Record<string, Tool>, port = 0, token?: string) {
 		},
 	});
 	servers.push(server);
-	return { server, calls, cancelled, url: `http://127.0.0.1:${server.port}` };
+	return { server, calls, cancelled, reported, url: `http://127.0.0.1:${server.port}` };
 }
 let servers: Array<ReturnType<typeof Bun.serve>> = [];
 afterEach(async () => {
@@ -327,6 +330,59 @@ test("hours of long polls on one signal leave no listeners on it, and Ctrl-C can
 	expect(getEventListeners(abort.signal, "abort")).toHaveLength(0);
 	// At most the poll in flight is cancelled; leaving may close the connection before it lands.
 	expect(fake.cancelled.length).toBeLessThanOrEqual(1);
+});
+
+test("each answer to either poll brings the limits saved for the machine, none meaning the defaults, and each request says what it applies now", async () => {
+	let planners = 0;
+	let work = 0;
+	let fake = chopin({
+		wait_for_work: args => {
+			if (Array.isArray(args.planners)) {
+				planners++;
+				if (planners === 1) return { kind: "planners", planners: [], resources: { cpus: 2 } };
+				if (planners === 2) return { waiting: true, resources: { cpus: 2, memoryMib: 4096 } };
+			} else {
+				work++;
+				if (work === 1) return { waiting: true, resources: { memoryMib: 8192 } };
+				// A Chopin from before, or one whose owner saved nothing.
+				if (work === 2) return { waiting: true };
+			}
+			return new Promise(() => {});
+		},
+	});
+	let heard: string[] = [];
+	let all = Promise.withResolvers<void>();
+	let abort = new AbortController();
+	let applied = 0;
+	reportOnRequests(() => ({ "chopin-connector-resources": `${++applied},1024,0,1,1024` }));
+	try {
+		let serving = serveWork({
+			connect: signal => remote(fake.url, "token", signal),
+			signal: abort.signal,
+			output: terminal().output,
+			run: async () => {},
+			planners: { running: () => [], assign() {} },
+			limits(saved) {
+				heard.push(JSON.stringify(saved));
+				if (heard.length === 4) all.resolve();
+			},
+		});
+		await all.promise;
+		abort.abort();
+		await serving;
+	} finally {
+		reportOnRequests();
+	}
+	expect(heard.toSorted()).toEqual([
+		'{"cpus":2,"memoryMib":4096}',
+		'{"cpus":2}',
+		'{"memoryMib":8192}',
+		"{}",
+	]);
+	// Read again for each request, so a change since is on the next.
+	let values = fake.reported.map(value => value?.split(",")[0]);
+	expect(values.length).toBeGreaterThan(4);
+	expect(new Set(values).size).toBe(values.length);
 });
 
 test("a claim answered after Ctrl-C is given back, not run", async () => {

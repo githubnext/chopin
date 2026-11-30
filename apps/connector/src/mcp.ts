@@ -25,6 +25,22 @@ export const CONNECTOR_HEADERS = {
 	[CONNECTOR_PROTOCOL_HEADER]: String(CONNECTOR_PROTOCOL),
 };
 
+/** What this process reports of its machine on every request (see `reportOnRequests`). */
+let reported: () => Record<string, string> = () => ({});
+
+/**
+ * Report `headers`, read again for each request, on every request to Chopin from now on: what the
+ * machine's resources are and what the connector applies of them, which can change while it runs.
+ */
+export function reportOnRequests(headers?: () => Record<string, string>) {
+	reported = headers ?? (() => ({}));
+}
+
+/** The headers every request to Chopin reports now. */
+export function reportedHeaders() {
+	return reported();
+}
+
 /**
  * The JSON object a response carries, or an empty one when its body is anything else. Bun reads an
  * empty body sent with Content-Length 0, as a gateway's 502 is, as JSON null rather than failing.
@@ -78,7 +94,9 @@ export async function remote(origin: string, token: string, signal?: AbortSignal
 					requestInit: { headers: { Authorization: `Bearer ${token}`, ...CONNECTOR_HEADERS } },
 					// The SDK would quote the refusal's JSON inside its own HTTP error message.
 					fetch: async (url, init) => {
-						let response = await fetch(url, init);
+						let headers = new Headers(init?.headers);
+						for (let [name, value] of Object.entries(reported())) headers.set(name, value);
+						let response = await fetch(url, { ...init, headers });
 						let refused = await refusal(response);
 						if (refused) throw refused;
 						return response;

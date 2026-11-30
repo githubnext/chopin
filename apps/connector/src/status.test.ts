@@ -209,7 +209,7 @@ test("status shows each repository's spare Planner under its connector, and a sp
 	);
 	expect(text).toContain(
 		"              Spare Planner for octo-org/third: waiting for memory (a spare takes about 300 MB, "
-			+ "with 1 GB left free beside it; since 5 min ago)",
+			+ "with 1 GB of the machine's memory limit left free beside it; since 5 min ago)",
 	);
 });
 

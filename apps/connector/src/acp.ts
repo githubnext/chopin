@@ -141,8 +141,16 @@ function startAgent(
 	));
 	child.once("error", error => connection.close(error));
 	child.once("exit", () => connection.close(new Error("ACP agent exited.")));
+	// Its microVM may wait for room in the machine's pool first, which no start deadline counts.
+	let booted = new Promise<void>(resolve => {
+		child.once("workload", () => resolve());
+		child.once("exit", () => resolve());
+		child.once("error", () => resolve());
+	});
 	return {
 		connection,
+		/** Resolves once its microVM has booted and starts the agent, or it ended first. */
+		booted,
 		kill,
 		async failure(error: unknown): Promise<AgentFailure> {
 			// Its exit, and the rest of its stderr, may come just after the failure they caused. A
@@ -213,13 +221,18 @@ export async function checkAgent(
 	} catch (error) {
 		return { how: error instanceof Error ? error.message : String(error) };
 	}
-	let deadline = setTimeout(
-		() =>
-			agent.connection.close(
-				new Error(`no answer to ACP initialize within ${timeoutMs / 1000}s`),
-			),
-		timeoutMs,
-	);
+	let deadline: ReturnType<typeof setTimeout> | undefined;
+	let finished = false;
+	void agent.booted.then(() => {
+		if (finished) return;
+		deadline = setTimeout(
+			() =>
+				agent.connection.close(
+					new Error(`no answer to ACP initialize within ${timeoutMs / 1000}s`),
+				),
+			timeoutMs,
+		);
+	});
 	let abort = () => agent.connection.close(new Error("stopped"));
 	options.signal?.addEventListener("abort", abort, { once: true });
 	if (options.signal?.aborted) abort();
@@ -230,6 +243,7 @@ export async function checkAgent(
 	} catch (error) {
 		return await agent.failure(error);
 	} finally {
+		finished = true;
 		clearTimeout(deadline);
 		options.signal?.removeEventListener("abort", abort);
 		await agent.stop();
@@ -273,10 +287,15 @@ export async function runAgent(options: AgentOptions): Promise<string> {
 		},
 	);
 	let { connection } = agent;
-	let deadline = setTimeout(
-		() => connection.close(new Error("ACP initialization timed out.")),
-		30_000,
-	);
+	let deadline: ReturnType<typeof setTimeout> | undefined;
+	let finished = false;
+	void agent.booted.then(() => {
+		if (finished || sessionId) return;
+		deadline = setTimeout(
+			() => connection.close(new Error("ACP initialization timed out.")),
+			30_000,
+		);
+	});
 	let sessionId: string | undefined;
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let cancel = () => {
@@ -327,6 +346,7 @@ export async function runAgent(options: AgentOptions): Promise<string> {
 		}
 		throw error;
 	} finally {
+		finished = true;
 		options.signal.removeEventListener("abort", cancel);
 		if (timer) clearTimeout(timer);
 		clearTimeout(deadline);
