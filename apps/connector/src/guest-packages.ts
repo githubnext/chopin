@@ -319,4 +319,278 @@ export const BUILD_PACKAGES: readonly GuestPackage[] = [
 ];
 
 /** Where the packages are downloaded from. */
+/**
+ * A C toolchain every agent image holds, as CI runners' and development containers' base images
+ * do, for what builds native code (a Rust crate's linking, node-gyp, a Python wheel): gcc, binutils,
+ * libc6-dev, make and pkg-config, with their dependencies the layer lacks or holds older. Unlike
+ * the packages above, they are unpacked into the image's own root, where apt would put them. glibc's
+ * come at the version of libc6-dev the release's pockets still hold, which replaces the layer's own.
+ */
+export const TOOLCHAIN_PACKAGES: readonly GuestPackage[] = [
+	{
+		name: "binutils",
+		version: "2.46-3ubuntu2.1",
+		path: "pool/main/b/binutils/binutils_2.46-3ubuntu2.1_amd64.deb",
+		sha256: "60dde2d336448d1902574fd0131851c5713831d343080d79b848b08697c31a39",
+	},
+	{
+		name: "binutils-common",
+		version: "2.46-3ubuntu2.1",
+		path: "pool/main/b/binutils/binutils-common_2.46-3ubuntu2.1_amd64.deb",
+		sha256: "af6030bd325ee31d7104d093045d2584ea4d43971974b7e31d2566c8fbcc328e",
+	},
+	{
+		name: "binutils-x86-64-linux-gnu",
+		version: "2.46-3ubuntu2.1",
+		path: "pool/main/b/binutils/binutils-x86-64-linux-gnu_2.46-3ubuntu2.1_amd64.deb",
+		sha256: "c835b531631dcd98d9589dfd15c439f1c292621cf4e63a61fd4bd507576c6ac2",
+	},
+	{
+		name: "cpp",
+		version: "4:15.2.0-5ubuntu1",
+		path: "pool/main/g/gcc-defaults/cpp_15.2.0-5ubuntu1_amd64.deb",
+		sha256: "05a64873a18fb10d52ba2c8ee1fd0a605a974d75264d824ef2771c799f49ea63",
+	},
+	{
+		name: "cpp-15",
+		version: "15.2.0-16ubuntu1",
+		path: "pool/main/g/gcc-15/cpp-15_15.2.0-16ubuntu1_amd64.deb",
+		sha256: "baacc9086e17c8cadc3603365e660f907bca483de4446e56e6f1bc25da4c02be",
+	},
+	{
+		name: "cpp-15-x86-64-linux-gnu",
+		version: "15.2.0-16ubuntu1",
+		path: "pool/main/g/gcc-15/cpp-15-x86-64-linux-gnu_15.2.0-16ubuntu1_amd64.deb",
+		sha256: "1649aa71c45b047feda5b9ca303c94799bdba5befa5c9de9735cbfc59c3ef93f",
+	},
+	{
+		name: "cpp-x86-64-linux-gnu",
+		version: "4:15.2.0-5ubuntu1",
+		path: "pool/main/g/gcc-defaults/cpp-x86-64-linux-gnu_15.2.0-5ubuntu1_amd64.deb",
+		sha256: "18b35148f64d0bb17b5c34efa6bdeefa4df9ca122ba12130f7245bccd65a950a",
+	},
+	{
+		name: "gcc",
+		version: "4:15.2.0-5ubuntu1",
+		path: "pool/main/g/gcc-defaults/gcc_15.2.0-5ubuntu1_amd64.deb",
+		sha256: "d780844418b745c432a5d6c85f055625f37e27523b026baee0c87d386a0aab0a",
+	},
+	{
+		name: "gcc-15",
+		version: "15.2.0-16ubuntu1",
+		path: "pool/main/g/gcc-15/gcc-15_15.2.0-16ubuntu1_amd64.deb",
+		sha256: "28da225c111d3ce9d230209cca24db46ec645f631f593f188bef718d8a1e4711",
+	},
+	{
+		name: "gcc-15-base",
+		version: "15.2.0-16ubuntu1",
+		path: "pool/main/g/gcc-15/gcc-15-base_15.2.0-16ubuntu1_amd64.deb",
+		sha256: "5a302d705d562fb7e150415b00651c00fed58b633faadff0b332eac1b73fadb3",
+	},
+	{
+		name: "gcc-15-x86-64-linux-gnu",
+		version: "15.2.0-16ubuntu1",
+		path: "pool/main/g/gcc-15/gcc-15-x86-64-linux-gnu_15.2.0-16ubuntu1_amd64.deb",
+		sha256: "df0e5375c9e981b18e396c2e9ec1e359f226576a9b94a311bf07603f3ca6023a",
+	},
+	{
+		name: "gcc-x86-64-linux-gnu",
+		version: "4:15.2.0-5ubuntu1",
+		path: "pool/main/g/gcc-defaults/gcc-x86-64-linux-gnu_15.2.0-5ubuntu1_amd64.deb",
+		sha256: "7393f33be5584941bcfbd03a25901058c708046ee5dded01c21d56652a2d0eb7",
+	},
+	{
+		name: "libasan8",
+		version: "16-20260322-1ubuntu1",
+		path: "pool/main/g/gcc-16/libasan8_16-20260322-1ubuntu1_amd64.deb",
+		sha256: "d59b3a851c0b58759e9f940fa407f68a6ef46401381e5389c74e5ded5419262d",
+	},
+	{
+		name: "libatomic1",
+		version: "16-20260322-1ubuntu1",
+		path: "pool/main/g/gcc-16/libatomic1_16-20260322-1ubuntu1_amd64.deb",
+		sha256: "82fa61135e7154d7958feaa91ec1808a688eb1e0e06822ab35e99e2480feb148",
+	},
+	{
+		name: "libbinutils",
+		version: "2.46-3ubuntu2.1",
+		path: "pool/main/b/binutils/libbinutils_2.46-3ubuntu2.1_amd64.deb",
+		sha256: "eb5234bbafd976439625847599d48e7d3565827c5789df0b8f2581935acceadd",
+	},
+	{
+		name: "libc-bin",
+		version: "2.43-2ubuntu2.7",
+		path: "pool/main/g/glibc/libc-bin_2.43-2ubuntu2.7_amd64.deb",
+		sha256: "c0393ea4fa3c45cefe0351db369d3a4a459edc8045856f2e3612ca17e77b2797",
+	},
+	{
+		name: "libc-dev-bin",
+		version: "2.43-2ubuntu2.7",
+		path: "pool/main/g/glibc/libc-dev-bin_2.43-2ubuntu2.7_amd64.deb",
+		sha256: "1ecbef0e96b486714a5b5ecd638fd7dc4a70178f7b2530d58c9664f773eecef0",
+	},
+	{
+		name: "libc-gconv-modules-extra",
+		version: "2.43-2ubuntu2.7",
+		path: "pool/main/g/glibc/libc-gconv-modules-extra_2.43-2ubuntu2.7_amd64.deb",
+		sha256: "408ba056d39651c2489b59522a614276d7a96020c6a401e73cd0da7d771764b0",
+	},
+	{
+		name: "libc6",
+		version: "2.43-2ubuntu2.7",
+		path: "pool/main/g/glibc/libc6_2.43-2ubuntu2.7_amd64.deb",
+		sha256: "be83aefc14597fba683031a520f303950a7338b95d74decbe625faa51c49933e",
+	},
+	{
+		name: "libc6-dev",
+		version: "2.43-2ubuntu2.7",
+		path: "pool/main/g/glibc/libc6-dev_2.43-2ubuntu2.7_amd64.deb",
+		sha256: "338a4f0c8fc38f1002447096c62cb412cfa3a5eab034857aec33e343d429551d",
+	},
+	{
+		name: "libcc1-0",
+		version: "16-20260322-1ubuntu1",
+		path: "pool/main/g/gcc-16/libcc1-0_16-20260322-1ubuntu1_amd64.deb",
+		sha256: "484ac5fd30a19bfade8db336fe70f3c046beccd1c9a9ac327fcd89d29dd5a125",
+	},
+	{
+		name: "libctf-nobfd0",
+		version: "2.46-3ubuntu2.1",
+		path: "pool/main/b/binutils/libctf-nobfd0_2.46-3ubuntu2.1_amd64.deb",
+		sha256: "6d1a94d368db3a4115dd5ac73acb20f6eb1a57512e94212af5a5dc38dced96d7",
+	},
+	{
+		name: "libctf0",
+		version: "2.46-3ubuntu2.1",
+		path: "pool/main/b/binutils/libctf0_2.46-3ubuntu2.1_amd64.deb",
+		sha256: "535672ba2974dd032b45de79ba8fc0cfcb4c7e3ab51d94f9844b24af23f3ac3e",
+	},
+	{
+		name: "libgcc-15-dev",
+		version: "15.2.0-16ubuntu1",
+		path: "pool/main/g/gcc-15/libgcc-15-dev_15.2.0-16ubuntu1_amd64.deb",
+		sha256: "32fa5bde1891f46fd4f422e466c863fb78e834b634e1aa08211c8eea68870af5",
+	},
+	{
+		name: "libgomp1",
+		version: "16-20260322-1ubuntu1",
+		path: "pool/main/g/gcc-16/libgomp1_16-20260322-1ubuntu1_amd64.deb",
+		sha256: "add19738c63794d2aa9ac529d3b8aebe2e88980faecb6c1c59f07aefd6c3c314",
+	},
+	{
+		name: "libgprofng0",
+		version: "2.46-3ubuntu2.1",
+		path: "pool/main/b/binutils/libgprofng0_2.46-3ubuntu2.1_amd64.deb",
+		sha256: "ea050a9be3a97dc3687706cb9e64364dcf88a026b18f9b1f9f8f99fa8f9525c1",
+	},
+	{
+		name: "libhwasan0",
+		version: "16-20260322-1ubuntu1",
+		path: "pool/main/g/gcc-16/libhwasan0_16-20260322-1ubuntu1_amd64.deb",
+		sha256: "6bd25c936289463c6472290d3b4377edf8dd4f5e3a07f356fb0adf2de04a8055",
+	},
+	{
+		name: "libisl23",
+		version: "0.27-1build1",
+		path: "pool/main/i/isl/libisl23_0.27-1build1_amd64.deb",
+		sha256: "02ea5de2ab6ddba978606ad58647bf6371ea68c0ed63aa5d6d0d3b8c1fe77ea3",
+	},
+	{
+		name: "libitm1",
+		version: "16-20260322-1ubuntu1",
+		path: "pool/main/g/gcc-16/libitm1_16-20260322-1ubuntu1_amd64.deb",
+		sha256: "ef841c269b5e9f324e38b1069f712a13c29237051f037847d1de79441dc3a9a2",
+	},
+	{
+		name: "libjansson4",
+		version: "2.14-2build4",
+		path: "pool/main/j/jansson/libjansson4_2.14-2build4_amd64.deb",
+		sha256: "1dc986ac3cf112384919d1a339a952e8a86bede9890a4489c016fdc266a036ca",
+	},
+	{
+		name: "liblsan0",
+		version: "16-20260322-1ubuntu1",
+		path: "pool/main/g/gcc-16/liblsan0_16-20260322-1ubuntu1_amd64.deb",
+		sha256: "c90895d3b6cd164fcb54def68c7dff74419f869c837fa607e3f54c1a0e742263",
+	},
+	{
+		name: "libmpc3",
+		version: "1.3.1-3",
+		path: "pool/main/m/mpclib3/libmpc3_1.3.1-3_amd64.deb",
+		sha256: "a95c75b486f26fe8b140a632fd9e2883b7e2efc21f7586e155d27d2d2ff0ddc0",
+	},
+	{
+		name: "libmpfr6",
+		version: "4.2.2-3",
+		path: "pool/main/m/mpfr4/libmpfr6_4.2.2-3_amd64.deb",
+		sha256: "74defa71b7f81d66b103afccfce750ad356976696b40c96c846ddc956fcfe937",
+	},
+	{
+		name: "libpkgconf7",
+		version: "2.5.1-4",
+		path: "pool/main/p/pkgconf/libpkgconf7_2.5.1-4_amd64.deb",
+		sha256: "353f622f6432a3d65bedd3c23e0af98c2c438650b497b355772a56a05ebf7dd0",
+	},
+	{
+		name: "libquadmath0",
+		version: "16-20260322-1ubuntu1",
+		path: "pool/main/g/gcc-16/libquadmath0_16-20260322-1ubuntu1_amd64.deb",
+		sha256: "420e777fef436f397a85ddedde53fbb44f92c7ca8e87d581f9d86573859e1aa4",
+	},
+	{
+		name: "libsframe3",
+		version: "2.46-3ubuntu2.1",
+		path: "pool/main/b/binutils/libsframe3_2.46-3ubuntu2.1_amd64.deb",
+		sha256: "7b5db6d895e16eaae240210781c239a74cb0199899e055eb5cefce7d9e0429d0",
+	},
+	{
+		name: "libtsan2",
+		version: "16-20260322-1ubuntu1",
+		path: "pool/main/g/gcc-16/libtsan2_16-20260322-1ubuntu1_amd64.deb",
+		sha256: "95b7a9b63096840cb960562d190a802a541055366eb4bc756c763d7de6e174d8",
+	},
+	{
+		name: "libubsan1",
+		version: "16-20260322-1ubuntu1",
+		path: "pool/main/g/gcc-16/libubsan1_16-20260322-1ubuntu1_amd64.deb",
+		sha256: "cde09806b1b60d0ab8ab96033177cb21a0290333a946f25572de8f72b4403695",
+	},
+	{
+		name: "linux-libc-dev",
+		version: "7.0.0-44.44",
+		path: "pool/main/l/linux/linux-libc-dev_7.0.0-44.44_amd64.deb",
+		sha256: "b1bd69037483894be260e934503e8c99debebb6d622e3d5010e79fea4108ee43",
+	},
+	{
+		name: "make",
+		version: "4.4.1-3",
+		path: "pool/main/m/make-dfsg/make_4.4.1-3_amd64.deb",
+		sha256: "a86f39d57a32b7c919c0ad721fc2f17ab533a42fda348c8d81a4eea1577a014f",
+	},
+	{
+		name: "pkg-config",
+		version: "2.5.1-4",
+		path: "pool/main/p/pkgconf/pkg-config_2.5.1-4_amd64.deb",
+		sha256: "0ec36b7cce8fa2072260020a42d2b77ddc31b2eba606356ccc4120f4caddb805",
+	},
+	{
+		name: "pkgconf",
+		version: "2.5.1-4",
+		path: "pool/main/p/pkgconf/pkgconf_2.5.1-4_amd64.deb",
+		sha256: "9d23ccd2a24d8618ca8bc7f1e14e1d02b9632854d69c82b6f8753dc5c1a98b16",
+	},
+	{
+		name: "pkgconf-bin",
+		version: "2.5.1-4",
+		path: "pool/main/p/pkgconf/pkgconf-bin_2.5.1-4_amd64.deb",
+		sha256: "9690471f395b6652f2cd8962334b9400e26a10daf4af7bf2f2c1a0325c193f0b",
+	},
+	{
+		name: "rpcsvc-proto",
+		version: "1.4.3-1build1",
+		path: "pool/main/r/rpcsvc-proto/rpcsvc-proto_1.4.3-1build1_amd64.deb",
+		sha256: "d7102b9d3fd35fd7a66d94ba0765a9c8e87b2b80e3633ef4af401dd0c952bafd",
+	},
+];
+
 export const UBUNTU_ARCHIVE = "https://archive.ubuntu.com/ubuntu/";
