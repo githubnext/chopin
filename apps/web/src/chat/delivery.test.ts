@@ -9,6 +9,7 @@ import {
 	LONG_WAIT_S,
 	MARK_LABEL,
 	nextToSend,
+	ordinal,
 	outboxReducer,
 	passing,
 	queuedLabel,
@@ -398,22 +399,62 @@ function day(seconds: number): string {
 }
 
 describe("where a message stands in line", () => {
-	it("says Queued and its place while it waits, and edited once its words changed", () => {
+	it("says Queued and its place in line while it waits, and an edited tag once its words changed", () => {
 		expect(queuedLabel({ rev: 1, position: 2 }, 100, time, day)).toEqual({
-			shown: "Queued · 2",
-			spoken: "Queued, number 2 in line",
+			state: "Queued",
+			detail: "2nd in line",
+			edited: false,
+			spoken: "Queued, second in line",
 		});
-		expect(queuedLabel({ rev: 2, position: 1, edited: 150 }, 100, time, day)?.shown).toBe(
-			"Queued · 1 · edited",
+		expect(queuedLabel({ rev: 2, position: 1, edited: 150 }, 100, time, day)).toEqual({
+			state: "Queued",
+			detail: "1st in line",
+			edited: true,
+			spoken: "Queued, first in line, edited",
+		});
+	});
+
+	it("names a place in line as an English ordinal", () => {
+		expect([1, 2, 3, 4, 11, 12, 13, 21, 22, 23, 101, 111].map(ordinal)).toEqual([
+			"1st",
+			"2nd",
+			"3rd",
+			"4th",
+			"11th",
+			"12th",
+			"13th",
+			"21st",
+			"22nd",
+			"23rd",
+			"101st",
+			"111th",
+		]);
+		expect(queuedLabel({ rev: 1, position: 12 }, 100, time, day)?.spoken).toBe(
+			"Queued, 12th in line",
 		);
 	});
 
+	it("says Queued and that access is being checked for a held message", () => {
+		expect(queuedLabel({ rev: 1, position: 1, held: true }, 100, time, day)).toEqual({
+			state: "Queued",
+			detail: "checking access",
+			edited: false,
+			spoken: "Queued, waiting while its sender's access is checked",
+		});
+	});
+
 	it("says when its turn started, and, after waiting longer than a day, when it was sent", () => {
-		expect(queuedLabel({ rev: 3, started: 1_000 }, 100, time, day)?.shown).toBe("Started t1000");
+		expect(queuedLabel({ rev: 3, started: 1_000 }, 100, time, day)).toEqual({
+			state: "Started t1000",
+			edited: false,
+			spoken: "Waited in line, started at t1000",
+		});
 		let sent = 1_000;
 		let started = sent + LONG_WAIT_S + 1;
 		expect(queuedLabel({ rev: 3, started }, sent, time, day)).toEqual({
-			shown: `Started t${started} · waited since d${sent}`,
+			state: `Started t${started}`,
+			detail: `waited since d${sent}`,
+			edited: false,
 			spoken: `Waited in line since d${sent}, started at t${started}`,
 		});
 	});

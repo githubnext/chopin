@@ -48,6 +48,23 @@
 	font-variant-numeric: tabular-nums;
 }
 
+/* Its pieces are set apart by space and weight, never by a glyph between them. */
+.chat-queued-shown {
+	display: inline-flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	column-gap: 0.375rem;
+}
+
+.chat-queued-state {
+	font-weight: 500;
+	color: var(--color-text-secondary);
+}
+
+.chat-queued-edited {
+	font-style: italic;
+}
+
 .chat-queued-editor {
 	display: flex;
 	flex-direction: column;

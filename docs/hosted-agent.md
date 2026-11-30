@@ -1832,7 +1832,7 @@ is checked again as their message's turn would start ("chopin did not read @bo's
 sender can no longer edit this document."). That is asked with their own login where this process
 has one, and otherwise with the Chopin App's installation token, as just after a restart or for an
 MCP caller. When neither can say, only that sender's messages are held, in their own order, shown
-as **Queued · checking access**, and asked about again after 30 seconds, then twice as long each
+as **Queued** then _checking access_, and asked about again after 30 seconds, then twice as long each
 time up to 10 minutes; everyone else's messages, instructions and Chopin's own turns go on
 meanwhile, so a held message no longer orders the others, and any writer may take one out. After a
 day still unknown, they are let go: "chopin did not read @bo's message: whether its sender can
@@ -1861,7 +1861,7 @@ way.
 **What a person sees.** The composer stays live while the Planner works, and a message leaves it at
 once. While only the browser has it, in an outbox that sends it by itself, in order and once, when
 the page's connection is back, it says **Sending**. Once the server has it, it carries no mark, unless
-it waits in line: then it says **Queued** and its place (_Queued · 2_), for everyone in the room,
+it waits in line: then it says **Queued** and its place (_2nd in line_), for everyone in the room,
 and once its turn starts, **Started** and the time. Its sender's message menu offers **Edit**, which
 opens its words in place (Enter or Save keeps its place in line; Escape or Cancel leaves it as it
 was; the words are plain, and the files sent with it stay), and **Remove from queue**, which takes

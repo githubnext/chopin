@@ -17,7 +17,7 @@ export function DeliveryMark({ mark }: { mark: Mark }) {
 /**
  * Where a message to the Planner stands in line, at its line's end: Queued and its place while it
  * waits, then the time its turn started, and, after a long wait, when it was sent. Everyone in the
- * room reads it.
+ * room reads it. Its pieces are siblings set apart by a gap and weight, never by a glyph.
  */
 export function QueuedMark({ queued, sent }: { queued: Chat.Queued; sent?: number }) {
 	let label = queuedLabel(queued, sent);
@@ -27,7 +27,21 @@ export function QueuedMark({ queued, sent }: { queued: Chat.Queued; sent?: numbe
 			className="chat-queued"
 			data-chat-queued={queued.position !== undefined ? "waiting" : "started"}
 		>
-			<span aria-hidden="true">{label.shown}</span>
+			<span aria-hidden="true" className="chat-queued-shown">
+				<span className="chat-queued-state">{label.state}</span>
+				{label.detail && (
+					<>
+						{" "}
+						<span className="chat-queued-detail">{label.detail}</span>
+					</>
+				)}
+				{label.edited && (
+					<>
+						{" "}
+						<span className="chat-queued-edited">edited</span>
+					</>
+				)}
+			</span>
 			<span className="sr-only">{label.spoken}</span>
 		</span>
 	);

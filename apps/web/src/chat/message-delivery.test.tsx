@@ -44,6 +44,12 @@ function mark(markup: string): string | undefined {
 	return /data-chat-delivery="(\w+)"/.exec(markup)?.[1];
 }
 
+/** The pieces of a line mark a sighted reader sees, each its own element. */
+function shown(markup: string): string[] {
+	return [...markup.matchAll(/class="chat-queued-(?:state|detail|edited)">([^<]*)<\/span>/g)]
+		.map(match => match[1]!);
+}
+
 test("a message only this browser has says Sending, in words and with no clock, and a message the server has says nothing", () => {
 	let [echo] = echoes([{
 		payload: { requestId: crypto.randomUUID(), text: "@chopin outline it", to: "planner" },
@@ -120,17 +126,26 @@ test("a message waiting in line says Queued and its place to everyone, and only 
 	let waiting = mine("q", "@chopin and the rollback", { queued: { rev: 2, position: 2 } });
 	let markup = render([waiting]);
 	expect(markup).toContain('data-chat-queued="waiting"');
-	expect(markup).toContain('<span aria-hidden="true">Queued · 2</span>');
-	expect(markup).toContain('<span class="sr-only">Queued, number 2 in line</span>');
+	expect(shown(markup)).toEqual(["Queued", "2nd in line"]);
+	expect(markup).toContain('<span class="sr-only">Queued, second in line</span>');
 	expect(menuOf(waiting)).toEqual({ delete: false, retry: false, edit: true, cancel: true });
 	// A teammate reads where it stands, but cannot change it.
 	let theirs = { ...waiting, author: { kind: "member" as const, handle: "bo" } };
-	expect(renderToStaticMarkup(createElement(Transcript, {
+	expect(shown(renderToStaticMarkup(createElement(Transcript, {
 		active: true,
 		entries: [theirs],
 		handle: "ana",
-	}))).toContain(">Queued · 2</span>");
+	})))).toEqual(["Queued", "2nd in line"]);
 	expect(menuOf(theirs)).toEqual({ delete: false, retry: false, edit: false, cancel: false });
+});
+
+test("a queued message whose words were changed carries an edited tag of its own", () => {
+	let edited = mine("q", "@chopin and the rollback", {
+		queued: { rev: 3, position: 1, edited: 1_700_000_030 },
+	});
+	let markup = render([edited]);
+	expect(shown(markup)).toEqual(["Queued", "1st in line", "edited"]);
+	expect(markup).toContain('<span class="sr-only">Queued, first in line, edited</span>');
 });
 
 test("a message whose turn started from the line says when, and can no longer be edited or taken out", () => {
@@ -139,7 +154,7 @@ test("a message whose turn started from the line says when, and can no longer be
 	});
 	let markup = render([started]);
 	expect(markup).toContain('data-chat-queued="started"');
-	expect(markup).toMatch(/<span aria-hidden="true">Started [^<]+<\/span>/);
+	expect(shown(markup)).toEqual([expect.stringMatching(/^Started \S/)]);
 	expect(markup).not.toContain("Queued");
 	expect(menuOf(started)).toEqual({ delete: false, retry: false, edit: false, cancel: false });
 });
@@ -181,7 +196,7 @@ test("a reply a thread also sent to Chat, waiting in its thread's line, offers i
 	} as Partial<Chat.Entry>);
 	expect(menuOf(copy)).toEqual({ delete: false, retry: false, edit: true, cancel: true });
 	let markup = render([copy]);
-	expect(markup).toContain('<span aria-hidden="true">Queued · 1</span>');
+	expect(shown(markup)).toEqual(["Queued", "1st in line"]);
 });
 
 test("a message held while its sender's access is checked says so, and any writer may take it out, but only its sender edits it", () => {
@@ -201,5 +216,5 @@ test("a message held while its sender's access is checked says so, and any write
 	// A reader may not.
 	expect(messageMenuActions(message, "ana", false, false).cancel).toBe(false);
 	let markup = render([held]);
-	expect(markup).toContain('<span aria-hidden="true">Queued · checking access</span>');
+	expect(shown(markup)).toEqual(["Queued", "checking access"]);
 });
