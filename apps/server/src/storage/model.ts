@@ -1194,6 +1194,22 @@ export type AiCredentialRecord = {
 };
 
 /**
+ * Copilot's last answer about one GitHub token people use GitHub Copilot with, kept so a restart
+ * need not ask Copilot again while it lasts. `key` is a SHA-256 of the token and the Copilot account
+ * it was asked for, in hex, never the token. `access` is whether Copilot took the token, with the
+ * account's model list it answered with (`models`), or said the account can't use Copilot (`none`);
+ * it is relied on until `expiresAt`, and is the answer that stands, after that, while Copilot can't
+ * be asked.
+ */
+export type CopilotAnswerRecord = {
+	key: string;
+	access: "access" | "none";
+	models?: { list: unknown; baseUrl: string };
+	answeredAt: Date;
+	expiresAt: Date;
+};
+
+/**
  * A placeholder one launch was handed for one provider, known by its digest and never the
  * placeholder itself. It stands for the credential of the person the launch runs for.
  */

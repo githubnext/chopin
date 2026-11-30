@@ -1,0 +1,36 @@
+import type { CopilotAnswerRecord, Lease } from "../model";
+import type { CopilotAnswerStore } from "../port";
+
+function copy(value: CopilotAnswerRecord): CopilotAnswerRecord {
+	return {
+		...structuredClone(value),
+		answeredAt: new Date(value.answeredAt),
+		expiresAt: new Date(value.expiresAt),
+	};
+}
+
+export class MemoryCopilotAnswerStore implements CopilotAnswerStore {
+	#answers = new Map<string, CopilotAnswerRecord>();
+	constructor(private deps: { assertLease: (lease: Lease) => void }) {}
+	async put(lease: Lease, answer: CopilotAnswerRecord) {
+		this.deps.assertLease(lease);
+		this.#answers.set(answer.key, copy(answer));
+	}
+	async get(key: string) {
+		let found = this.#answers.get(key);
+		return found && copy(found);
+	}
+	async delete(lease: Lease, key: string) {
+		this.deps.assertLease(lease);
+		this.#answers.delete(key);
+	}
+	async deleteExpired(before: Date) {
+		let removed = 0;
+		for (let [key, value] of this.#answers) {
+			if (value.expiresAt >= before) continue;
+			this.#answers.delete(key);
+			removed++;
+		}
+		return removed;
+	}
+}

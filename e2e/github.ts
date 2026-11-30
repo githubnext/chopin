@@ -66,18 +66,8 @@ const SCORE_ADMIN = "score-admin-";
 // machine is listed to nobody else on the server: a shared machine serves every repository its
 // owner can push to, and a teammate sees it wherever they can push to one too.
 const MACHINE_SHARER = "machine-sharer-";
-// Someone GitHub gives no Copilot token: no Copilot subscription. Everyone else has Copilot.
+// Someone Copilot says can't use Copilot: no Copilot subscription. Everyone else has Copilot.
 const NO_COPILOT = "no-copilot-";
-// GitHub's answer for an account with no Copilot subscription, as it tells Copilot's own clients.
-const NO_SEAT = {
-	message: "You do not have access to GitHub Copilot.",
-	error_details: {
-		notification_id: "no_copilot_access",
-		message: "No access to GitHub Copilot found.",
-		title: "Account unavailable",
-		url: "https://github.com/features/copilot",
-	},
-};
 // An OpenAI key the fake OpenAI accepts; any other is refused.
 const OPENAI_KEY = "sk-e2e-";
 // Someone whose Copilot account lists models a picker offers (see `listedModels`); everyone
@@ -264,11 +254,9 @@ function copilotGate(handle: string): string {
 }
 
 /**
- * What GitHub says of a token's Copilot access, by its person's gate: `none` (no seat), `unknown`
- * (GitHub failing), `refused` (a seat-holder's sign-in GitHub won't exchange, as it refuses a GitHub
- * App's user token, which Copilot's model API takes itself), or empty, a seat. A token pasted in is
- * `none` when it says `no-copilot`, and `refused` when it says `refused`, which Copilot's model API
- * refuses too unless it is a personal access token.
+ * What Copilot says of a token's access, by its person's gate: `none` (no seat), `unknown` (Copilot
+ * failing), or empty, a seat. A token pasted in is `none` when it says `no-copilot`, and `refused`,
+ * a token Copilot won't authenticate, when it says `refused`.
  */
 async function copilotGateFor(token: string): Promise<string> {
 	let handle = /^ghu_e2e_(.+)_\d+$/.exec(token)?.[1];
@@ -283,30 +271,17 @@ async function copilotGateFor(token: string): Promise<string> {
 		: "";
 }
 
-async function copilotToken(authorization: string): Promise<Response> {
-	let token = /^token (\S+)$/.exec(authorization)?.[1] ?? "";
-	let access = await copilotGateFor(token);
-	if (access === "none") return json(NO_SEAT, { status: 403 });
-	// GitHub exchanges only Copilot's own clients' tokens. It refuses a GitHub App's user token with
-	// a page that says nothing about the account, and a personal access token as not found.
-	if (access === "refused") {
-		return new Response(
-			"403 Forbidden. For more on scraping GitHub, see the Terms of Service.\n",
-			{ status: 403, headers: { "content-type": "text/plain; charset=utf-8" } },
-		);
-	}
-	if (/^(ghp|github_pat)_/.test(token)) return json({ message: "Not Found" }, { status: 404 });
-	if (access === "unknown") return json({ message: "Service Unavailable" }, { status: 503 });
-	return json({ token: `tid=e2e;${token}`, expires_at: Math.floor(Date.now() / 1000) + 1_800 });
-}
-
 /** Copilot's model list, asked with a GitHub token itself, which it takes from a seat-holder. */
 async function copilotModels(authorization: string): Promise<Response> {
-	// A GitHub token Copilot takes itself, or the Copilot token GitHub exchanged one for.
-	let token = (/^Bearer (\S+)$/.exec(authorization)?.[1] ?? "").replace(/^tid=e2e;/, "");
+	let token = /^Bearer (\S+)$/.exec(authorization)?.[1] ?? "";
 	let access = await copilotGateFor(token);
 	if (access === "unknown") return new Response("service unavailable", { status: 503 });
-	if (access === "none" || !/^(ghu_e2e|ghp|github_pat)_/.test(token)) {
+	if (access === "none") {
+		return new Response("unauthorized: not authorized to use this Copilot feature\n", {
+			status: 403,
+		});
+	}
+	if (access === "refused") {
 		return new Response("unauthorized: token authentication failed", { status: 401 });
 	}
 	let handle = /^ghu_e2e_(.+)_\d+$/.exec(token)?.[1];
@@ -366,7 +341,6 @@ let fake = async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof f
 	if (url.origin === "https://api.github.com") {
 		let requestHeaders = new Headers(init?.headers);
 		let authorization = requestHeaders.get("authorization") ?? "";
-		if (url.pathname === "/copilot_internal/v2/token") return copilotToken(authorization);
 		let app = await asTheApp(url, authorization, init);
 		if (app) return app;
 		let authorized = /^Bearer ghu_e2e_(.+)_\d+$/.exec(authorization);

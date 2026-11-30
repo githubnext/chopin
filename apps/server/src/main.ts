@@ -147,7 +147,7 @@ import { aiAccountRefusal } from "./ai/account-check";
 import { accountModels } from "./ai/account-models";
 import { modelCatalog } from "./ai/model-catalog";
 import { aiProxy } from "./ai/proxy";
-import { copilotTokenExchange } from "./ai/copilot";
+import { copilotTokenCheck } from "./ai/copilot";
 import { githubSignIn, registerAiRoutes } from "./ai/routes";
 import { AiUsage } from "./ai/usage";
 import {
@@ -2565,6 +2565,8 @@ function drain(graceful: boolean): Promise<void> {
 				if (summaryCoordinator) await attempt(() => summaryCoordinator!.flush());
 				summaryCoordinator?.close();
 				await attempt(() => documentHistory.flush());
+				// What storage keeps of Copilot's answers lands before the lease is released.
+				if (aiCredentials) await attempt(() => aiCredentials!.flush());
 				liveSync?.close();
 				buildReadiness?.close();
 				spikeScout?.close();
@@ -4038,7 +4040,7 @@ let connectedAi = new AiCredentials({
 	origin: config.auth.origin,
 	clock: hostedAuth.clock,
 	githubToken: githubSignIn(hostedAuth),
-	copilotToken: copilotTokenExchange(),
+	copilotToken: copilotTokenCheck({ clock: () => hostedAuth.clock().getTime() }),
 	writer: () => writerLease.holds(),
 	lease: heldLease,
 	// A run's launch lasts while Chopin still has the run; a session's while a session of this

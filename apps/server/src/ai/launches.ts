@@ -1,5 +1,5 @@
 import type { AiGrants } from "@chopin/agent-link";
-import type { AiCredentials, AiLaunch, AiWithheld, LaunchSteps } from "./credentials";
+import type { AiCredentials, AiLaunch, LaunchSteps } from "./credentials";
 
 /**
  * How long a Planner session's launch lasts. The agent connection launches it again before then,
@@ -31,19 +31,24 @@ export function catalogOnly(owner: string | undefined): boolean {
 export type HandedOut = { launchId: string; grants: AiGrants };
 
 /**
- * Withheld for a question nobody answered: GitHub, or the person's own sign-in, couldn't be asked,
+ * Withheld for a question nobody answered: Copilot, or the person's own sign-in, couldn't be asked,
  * or a subscription's sign-in couldn't be renewed.
  */
-const UNANSWERED = new Set<AiWithheld["reason"]>([
+const UNANSWERED = new Set<string>([
 	"copilot-unavailable",
 	"sign-in-unavailable",
 	"renew-unavailable",
 ]);
 
+/** Whether a launch was withheld Copilot because Copilot couldn't be asked, which a later one may not be. */
+export function copilotUnanswered(withheld: AiGrants["withheld"]): boolean {
+	return withheld.some(value => value.reason === "copilot-unavailable");
+}
+
 /**
  * Why a launch was handed out with nothing, which starts no agent: the person it runs for has no AI
- * account Chopin can use (`no-ai-account`, `unchecked` where GitHub couldn't be asked about their
- * Copilot access and they have no key, which never means they have no subscription), or the launch
+ * account Chopin can use (`no-ai-account`, `unchecked` where Copilot couldn't be asked about their
+ * access and they have no key, which never means they have no subscription), or the launch
  * ended before it was handed out (`launch-ended`: its document archived, its machine revoked or
  * its grants taken back with the machine's, or its deadline passed).
  */

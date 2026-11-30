@@ -37,6 +37,7 @@ import type {
 	CompareNavigationResult,
 	ConfirmResearchWorkspace,
 	ConfirmResearchWorkspaceResult,
+	CopilotAnswerRecord,
 	CreateChannel,
 	CreateMachine,
 	CreateResearchWorkspace,
@@ -594,6 +595,20 @@ export interface AiCredentialStore {
 }
 
 /**
+ * Copilot's last answer about each GitHub token people use GitHub Copilot with, by `key` (see
+ * `CopilotAnswerRecord`), so a process that starts later relies on it while it lasts. Writes are
+ * fenced by the writer lease.
+ */
+export interface CopilotAnswerStore {
+	/** Keeps `answer` in place of the one kept for its key. */
+	put(lease: Lease, answer: CopilotAnswerRecord): Promise<void>;
+	get(key: string): Promise<CopilotAnswerRecord | undefined>;
+	delete(lease: Lease, key: string): Promise<void>;
+	/** Deletes every answer relied on until before `before`; returns how many went. */
+	deleteExpired(before: Date): Promise<number>;
+}
+
+/**
  * The placeholders launches were handed, by digest. Rows are written before a placeholder is
  * handed out, so a process that starts later accepts it while its launch lasts.
  */
@@ -770,6 +785,7 @@ export interface StorageAdapter {
 	readonly machineDatabases: MachineDatabaseStore;
 	readonly aiCredentials: AiCredentialStore;
 	readonly aiPlaceholders: AiPlaceholderStore;
+	readonly copilotAnswers: CopilotAnswerStore;
 	readonly aiUsage: AiUsageStore;
 	readonly mcpSessions: McpSessionStore;
 	readonly mcpInvocations: McpInvocationStore;

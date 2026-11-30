@@ -14,7 +14,7 @@ import {
 	parseClientMessage,
 	usableCatalog,
 } from "@chopin/agent-link";
-import { AI_RENEW_BEFORE_MS, AiLaunchRefused } from "../../ai/launches";
+import { AI_RENEW_BEFORE_MS, AiLaunchRefused, copilotUnanswered } from "../../ai/launches";
 import { AI_ACCOUNT_UNCHECKED_SESSION, NO_AI_ACCOUNT_SESSION } from "../../ai/account-check";
 
 import type {
@@ -146,6 +146,11 @@ export type LinkOptions = {
 	catalogChanged?(): void;
 	/** Launches the sessions' AI, once the client offered `ai-credentials`. */
 	ai?: LinkAi;
+	/**
+	 * How soon the link's catalog launch is prepared again once it couldn't be, or while Copilot is
+	 * withheld from it because Copilot couldn't be asked: `AI_RETRY_MS` unless a test says.
+	 */
+	aiRetryMs?: number;
 };
 
 const REFUSAL_CLOSE: Record<RefusalCode, number> = {
@@ -1126,6 +1131,35 @@ class RemoteSession {
 	}
 }
 
+/**
+ * A link's catalog launch, once its client asked for one (`ai-catalog`): the launch it holds,
+ * its renewal, how to stop watching the person's credentials, and the preparation under way.
+ */
+type CatalogAi = {
+	launchId?: string;
+	renewal?: ReturnType<typeof setTimeout>;
+	unwatch: () => void;
+	work: Promise<void>;
+	/** Whether a catalog launch has been handed to the client yet. */
+	handed: boolean;
+	/** Whether the latest one handed was prepared for the person's accounts as they are now. */
+	current: boolean;
+	/** The `catalogLaunch` of each one handed for the person's accounts as they are now. */
+	launches: Set<string>;
+	/** The providers the latest one handed gave, and when it expires. */
+	providers?: string;
+	expiresAt?: number;
+	/** Whether it was withheld Copilot because Copilot couldn't be asked (see `copilotUnanswered`). */
+	unanswered?: boolean;
+	/** How many retries since it was handed found Copilot unanswered still, each waiting twice as long. */
+	retries?: number;
+};
+
+/** The providers grants give, as one string, to tell whether two launches give the same. */
+function given(grants: AiGrants): string {
+	return grants.providers.map(grant => grant.provider).sort().join(" ");
+}
+
 /** One attached client, from its `attach` until its socket closes. */
 export class AgentLink {
 	#socket: LinkSocket;
@@ -1192,24 +1226,12 @@ export class AgentLink {
 	#offered = Promise.withResolvers<void>();
 	/** What owns the link's catalog launch: `link:<this>`, whose end ends it. */
 	readonly #id = crypto.randomUUID();
-	/**
-	 * The link's catalog launch, once its client asked for one (`ai-catalog`): the launch it holds,
-	 * its renewal, how to stop watching the person's credentials, and the preparation under way.
-	 */
-	#catalogAi:
-		| {
-			launchId?: string;
-			renewal?: ReturnType<typeof setTimeout>;
-			unwatch: () => void;
-			work: Promise<void>;
-			/** Whether a catalog launch has been handed to the client yet. */
-			handed: boolean;
-			/** Whether the latest one handed was prepared for the person's accounts as they are now. */
-			current: boolean;
-			/** The `catalogLaunch` of each one handed for the person's accounts as they are now. */
-			launches: Set<string>;
-		}
-		| undefined;
+	/** The link's catalog launch, once its client asked for one. */
+	#catalogAi: CatalogAi | undefined;
+
+	get #aiRetryMs(): number {
+		return this.#options.aiRetryMs ?? AI_RETRY_MS;
+	}
 
 	constructor(socket: LinkSocket, options: LinkOptions) {
 		this.#socket = socket;
@@ -1904,9 +1926,12 @@ export class AgentLink {
 	/**
 	 * Prepares the link's catalog launch, and in the same step as it is sent, once the link is
 	 * still attached, holds it and ends the one it replaces; a launch the link can no longer take is
-	 * ended unsent. Nothing left to give hands the client an empty `providers`. One at a time.
+	 * ended unsent. Nothing left to give hands the client an empty `providers`. One at a time. One
+	 * withheld Copilot because Copilot couldn't be asked is prepared again (`retrying`, see
+	 * `#nextCatalog`) until Copilot is given or refused: a retry that gives the same providers, Copilot
+	 * still unanswered, ends its launch unsent, and the client keeps the one it holds.
 	 */
-	#renewCatalog(): void {
+	#renewCatalog(retrying = false): void {
 		let held = this.#catalogAi;
 		let ai = this.#port.ai;
 		if (!held || !ai?.catalog) return;
@@ -1921,7 +1946,7 @@ export class AgentLink {
 			} catch (error) {
 				if (!(error instanceof AiLaunchRefused)) {
 					console.error("[agent] a link's catalog launch could not be prepared:", error);
-					this.#renewCatalogAt(AI_RETRY_MS);
+					this.#renewCatalogAt(this.#aiRetryMs);
 					return;
 				}
 				launched = { grants: { providers: [], withheld: error.withheld } };
@@ -1932,6 +1957,17 @@ export class AgentLink {
 			}
 			if (this.#catalogAi !== held || this.#state !== "attached") {
 				if (launched.launchId) ai.end(launched.launchId);
+				return;
+			}
+			let providers = given(launched.grants);
+			let unanswered = copilotUnanswered(launched.grants.withheld);
+			if (
+				retrying && unanswered && held.handed && held.current && accounts === this.#accounts
+				&& held.providers === providers
+			) {
+				if (launched.launchId) ai.end(launched.launchId);
+				held.retries = (held.retries ?? 0) + 1;
+				this.#nextCatalog(held);
 				return;
 			}
 			// Held before it is sent, so the client's first request finds its owner live.
@@ -1962,21 +1998,38 @@ export class AgentLink {
 				ai.held?.(previous, false);
 				ai.end(previous);
 			}
-			let { expiresAt } = launched.grants;
-			if (expiresAt !== undefined) {
-				this.#renewCatalogAt(expiresAt - AI_RENEW_BEFORE_MS - Date.now());
-			} else clearTimeout(held.renewal);
+			held.providers = providers;
+			held.expiresAt = launched.grants.expiresAt;
+			held.unanswered = unanswered;
+			held.retries = 0;
+			this.#nextCatalog(held);
 		}).catch(error =>
 			console.error("[agent] a link's catalog launch could not be handed out:", error)
 		);
 	}
 
-	#renewCatalogAt(delay: number): void {
+	/**
+	 * When the link's catalog launch is prepared next: before the one it holds expires, and sooner,
+	 * as a retry, while Copilot is withheld from it because Copilot couldn't be asked, after
+	 * `aiRetryMs`, doubling with each retry that found it so, to sixteen times that.
+	 */
+	#nextCatalog(held: CatalogAi): void {
+		let renewal = held.expiresAt === undefined
+			? undefined
+			: held.expiresAt - AI_RENEW_BEFORE_MS - Date.now();
+		let retry = this.#aiRetryMs * 2 ** Math.min(held.retries ?? 0, 4);
+		if (held.unanswered && (renewal === undefined || renewal > retry)) {
+			this.#renewCatalogAt(retry, true);
+		} else if (renewal !== undefined) this.#renewCatalogAt(renewal);
+		else clearTimeout(held.renewal);
+	}
+
+	#renewCatalogAt(delay: number, retrying = false): void {
 		let held = this.#catalogAi;
 		if (!held) return;
 		clearTimeout(held.renewal);
 		held.renewal = setTimeout(
-			() => this.#renewCatalog(),
+			() => this.#renewCatalog(retrying),
 			Math.min(Math.max(delay, 0), 2 ** 31 - 1),
 		);
 		held.renewal.unref?.();

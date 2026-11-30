@@ -1116,6 +1116,7 @@ if (url) {
 				"052_planner_reset",
 				"053_planner_catalogs_latest",
 				"054_documents_created_from",
+				"055_copilot_answers",
 			]);
 			expect([
 				...await sql<{ table: string | null }[]>`SELECT to_regclass('channel_slugs') AS table`,

@@ -21,6 +21,7 @@ import { PostgresPlannerCredentialStore } from "./planner-credentials";
 import { PostgresMachineDatabaseStore } from "./machine-databases";
 import { PostgresAiCredentialStore, PostgresAiPlaceholderStore } from "./ai-credentials";
 import { PostgresAiUsageStore } from "./ai-usage";
+import { PostgresCopilotAnswerStore } from "./copilot-answers";
 import { AiCutoffs } from "../ai-cutoffs";
 import { PostgresChatThreadStore } from "./chat-threads";
 import { PostgresPlannerLinkHoldStore } from "./planner-holds";
@@ -621,6 +622,11 @@ export class PostgresStorage implements StorageAdapter {
 			(transaction, lease) => this.#assertLease(transaction, lease),
 			this.#aiCutoffs,
 		);
+		this.copilotAnswers = new PostgresCopilotAnswerStore(
+			this.#sql,
+			(action, execute) => this.#run(action, execute),
+			(transaction, lease) => this.#assertLease(transaction, lease),
+		);
 		this.aiUsage = new PostgresAiUsageStore(
 			this.#sql,
 			(action, execute) => this.#run(action, execute),
@@ -818,6 +824,7 @@ export class PostgresStorage implements StorageAdapter {
 	readonly machineDatabases: PostgresMachineDatabaseStore;
 	readonly aiCredentials: PostgresAiCredentialStore;
 	readonly aiPlaceholders: PostgresAiPlaceholderStore;
+	readonly copilotAnswers: PostgresCopilotAnswerStore;
 	readonly aiUsage: PostgresAiUsageStore;
 	readonly mcpSessions: PostgresMcpSessionStore;
 	readonly mcpInvocations: PostgresMcpInvocationStore;

@@ -180,34 +180,44 @@ durable.
   placeholders, and archiving a document deletes them for good: a launch prepared
   across an archive stores and publishes nothing, restored or not
   (`channels.archive_generation`). Copilot is sent
-  the Copilot token Chopin exchanges the person's GitHub token for and renews, to the
-  account's Copilot host, never one past its expiry; GitHub exchanges only Copilot's own
-  clients' tokens, so for a GitHub token it refuses (a GitHub App's user token, as a
-  Chopin sign-in is, or a personal access token) Copilot is sent that GitHub token
-  itself, as Copilot's CLI sends one (`Authorization: Bearer` with
-  `Copilot-Integration-Id: copilot-developer-cli`), to `https://api.githubcopilot.com`
-  alone and only once that host's model list took it (`apps/server/src/ai/copilot.ts`);
-  either is taken out of what is passed back and never logged. A launch gets a Copilot
-  placeholder only when GitHub gives that token Copilot access at launch (through
-  the person's sign-in unless they connected a token instead; a catalog launch, which runs no
-  model, takes the answer held for that account and token, as the proxy's requests do), and no
-  placeholder for a provider its person can't use. Copilot's model list for an account (the
-  body of the access check's `GET /models`, or one read from the account's Copilot host with its
-  Copilot token under the same sending rules) is kept with that answer, a body carrying the token
-  dropped, and only read by Chopin to list that person's own models for their composer
-  (`ai/account-models.ts`, Atomic's runtime run with no network and a stand-in for every key);
-  it is never returned or logged. Only GitHub naming no seat
-  (`no_copilot_access`, `not_signed_up`, `subscription_ended`) is no access; a token
-  neither GitHub's exchange nor Copilot's model API takes is a check that couldn't be
-  done, never no subscription. Every answer GitHub gives about
-  Copilot access (a launch's, the list's, the AI accounts page's check's, a proxied request's) is kept
-  against the account it concerns, ordered by when it completed, used again only for that account
-  and the token that asked, and replaces older answers of the other kind held for that account; one
-  that crossed an answer of the other kind settles neither, so the check is unfinished until GitHub
-  answers a question put after both, and a refusal for GitHub's rate limit is no answer. A
+  the person's GitHub token itself, as Copilot's CLI and Atomic send one (`Authorization: Bearer`
+  with `Copilot-Integration-Id: copilot-developer-cli`), to `https://api.githubcopilot.com` alone
+  (`apps/server/src/ai/copilot.ts`); Chopin never asks GitHub's API for a Copilot token, so no
+  Copilot question counts against the person's GitHub rate limit. It is taken out of what is passed
+  back and never logged. One question to Copilot's model API (`GET /models` with the token) answers
+  whether the account has Copilot and which models it offers: 200 is access, with the list (a body
+  carrying the token dropped), a 403 saying "not authorized to use this Copilot feature" (not a
+  rate limit) is no access (`none`), 401 is a token Copilot won't authenticate, and anything else
+  (another 403 among them) is a check that couldn't be done, never no subscription. The answer is held
+  for 30 minutes, renewed a minute before it lapses, as Atomic holds what it read of an account,
+  and kept in storage (`copilot_answers`, by a SHA-256 of the token and its account, never the
+  token) so a restart asks again only once it lapsed; Copilot is asked again sooner only for the
+  AI accounts page's check, a token connected, a launch prepared again for a change, a request
+  whose answer lapsed as it was sent, or a request Copilot refused (401 or 403, once the answer is
+  a minute old). A question Copilot couldn't answer is held until its `Retry-After` or rate-limit
+  reset (an hour at most), which binds those sooner questions too, or else a minute (five for a
+  token it refused to authenticate), which a check or connect skips; while it can't be
+  asked the access it last confirmed for that account and token stands (`#standing`, for up to a
+  day), or for a token the account was just given the latest of its other tokens', unless Copilot
+  has since said the account can't use Copilot or refused to authenticate that token (a 401 on
+  its check or a proxied request; a proxied 403 only has Copilot asked again), and the answer
+  about the account that ends a question it couldn't answer tells the person's lasting launches. A launch
+  gets a Copilot placeholder only when the answer held says access (through the person's sign-in
+  unless they connected a token instead), never asking before each launch, and no placeholder for
+  a provider its person can't use; a link's catalog launch withheld Copilot because Copilot
+  couldn't be asked is prepared again after a minute, doubling to sixteen, handing the client
+  nothing new until the answer changes. Copilot's model list for an account is kept with that
+  answer and only read by Chopin to list that person's own models for their composer
+  (`ai/account-models.ts`, Atomic's runtime run with no network and a stand-in for every key); it
+  is never returned or logged. Every answer Copilot gives about access (a launch's, the list's, the
+  AI accounts page's check's, a proxied request's) is kept against the account it concerns, ordered
+  by when it completed, used again only for that account and the token that asked, and replaces
+  older answers of the other kind held for that account; one that crossed an answer of the other
+  kind settles neither, so the check is unfinished until Copilot answers a question put after both,
+  and a refusal for Copilot's rate limit is no answer. A
   launch's grants are published only while its person's credentials are those it was
   prepared with, no answer of the other kind about its Copilot account has completed since it asked, and before
-  its deadline and its Copilot token's, both on one clock reading; changes that never settle fail the launch with a retryable error,
+  its deadline and its Copilot answer's, both on one clock reading; changes that never settle fail the launch with a retryable error,
   never an empty grant list. A ChatGPT or Claude subscription is connected through that provider's own sign-in, as
   Atomic signs in (`ai/subscriptions.ts`: the person pastes back ChatGPT's callback address or
   Claude's code); nothing is stored until the provider returns tokens, and then only while that
@@ -226,8 +236,8 @@ durable.
   OpenAI or Anthropic key is
   saved only once that provider accepts it, and given to no launch once it refuses it as
   invalid on a request (`rejectedAt`, until it is connected again) or while it doesn't
-  decrypt. A Copilot token is saved only once GitHub's exchange or Copilot's model API takes
-  it, or GitHub names no seat for it; one both refuse (422) or that couldn't be asked (502)
+  decrypt. A Copilot token is saved only once Copilot's model API takes it, or says its account
+  can't use Copilot; one Copilot refuses to authenticate (422) or that couldn't be asked (502)
   leaves the sign-in or the token connected before. The model catalog route serves only a
   request carrying one of a live launch's placeholders with that launch's credential,
   while the process holds the writer lease, and none with a placeholder in its query or
