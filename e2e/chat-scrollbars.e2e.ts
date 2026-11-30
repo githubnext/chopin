@@ -284,25 +284,29 @@ const PHONE: BrowserContextOptions = {
 /**
  * On a touch screen the thumb shows only while the pane scrolls and the finger scrolls the rows
  * under it, so it is read from its box: inside its lane, at the lane's end, drawn at its floor or
- * taller.
+ * taller, and on the screen. It is read until it is so, as on the desktop: read at once, it found the
+ * pane, or the thread's sheet, still sliding in, or the thumb not yet drawn for the last scroll, as
+ * the first had already marked the lane scrolling.
  */
 async function touchThumb(page: Page, pane: string) {
 	let scroller = page.locator(`${pane} [data-chat-scroll]`);
 	await scroller.evaluate(node => node.scrollTo({ top: 0 }));
 	await scroller.evaluate(node => node.scrollTo({ top: node.scrollHeight }));
 	await expect(page.locator(`${pane} .chat-scroll-track`)).toHaveAttribute("data-scrolling", "");
-	return scroller.evaluate(node => {
-		let lane = node.parentElement!.querySelector<HTMLElement>(".chat-scroll-track")!;
-		let bar = lane.firstElementChild as HTMLElement;
-		let track = lane.getBoundingClientRect();
-		let thumb = bar.getBoundingClientRect();
-		return {
-			drawn: Math.round(thumb.height) >= Number.parseFloat(getComputedStyle(bar).minHeight),
-			fromEnd: Math.round(track.bottom - thumb.bottom) || 0,
-			inside: thumb.top >= track.top - 0.5 && thumb.right <= track.right + 0.5,
-			inView: track.bottom <= innerHeight && thumb.left >= 0 && thumb.right <= innerWidth,
-		};
-	});
+	await expect.poll(() =>
+		scroller.evaluate(node => {
+			let lane = node.parentElement!.querySelector<HTMLElement>(".chat-scroll-track")!;
+			let bar = lane.firstElementChild as HTMLElement;
+			let track = lane.getBoundingClientRect();
+			let thumb = bar.getBoundingClientRect();
+			return {
+				drawn: Math.round(thumb.height) >= Number.parseFloat(getComputedStyle(bar).minHeight),
+				fromEnd: Math.round(track.bottom - thumb.bottom) || 0,
+				inside: thumb.top >= track.top - 0.5 && thumb.right <= track.right + 0.5,
+				inView: track.bottom <= innerHeight && thumb.left >= 0 && thumb.right <= innerWidth,
+			};
+		})
+	).toEqual({ drawn: true, fromEnd: 0, inside: true, inView: true });
 }
 
 for (
@@ -325,9 +329,8 @@ for (
 			await page.getByRole("navigation", { name: "Workspace view" })
 				.getByRole("button", { name: /^Chat/ }).click();
 		}
-		let whole = { drawn: true, fromEnd: 0, inside: true, inView: true };
 		let press = (target: Locator) => touch ? target.tap() : target.click();
-		if (touch) expect(await touchThumb(page, ".chat-split-main")).toEqual(whole);
+		if (touch) await touchThumb(page, ".chat-split-main");
 		else await thumbWhole(page);
 
 		// A thread opens as a sheet here, beside Chat on the desktop.
@@ -338,7 +341,7 @@ for (
 		await press(last.getByRole("button", { name: "Reply in thread" }));
 		let thread = page.locator("[data-thread-panel]");
 		await expect(thread.locator("[data-chat-message-id]")).toHaveCount(61);
-		if (touch) expect(await touchThumb(page, "[data-thread-panel]")).toEqual(whole);
+		if (touch) await touchThumb(page, "[data-thread-panel]");
 		else await thumbWhole(page, "[data-thread-panel]");
 	});
 }
