@@ -36,6 +36,7 @@ test("the systemd unit runs connect --service with every word quoted and no secr
 		"Restart=always",
 		"RestartSec=5",
 		"KillMode=mixed",
+		"Delegate=yes",
 		"TimeoutStopSec=90",
 		'StandardOutput=append:/home/ada/My "state"/it\'s 100%%/chopin.log',
 		'StandardError=append:/home/ada/My "state"/it\'s 100%%/chopin.log',

@@ -10,6 +10,11 @@ import { join, posix, win32 } from "node:path";
 export const NVX_RELEASE = {
 	version: "0.1.0-dev.30bf7f09e59a",
 	tag: "v0.1.0-dev.30bf7f09e59a",
+	/**
+	 * Whether this release's `nvx sandbox run` takes `--processors`, so an agent's microVM may boot
+	 * with more than one vCPU. It doesn't, and every guest boots with one.
+	 */
+	sandboxProcessors: false,
 	packages: {
 		"linux-kvm": {
 			file: "nvx-0.1.0-linux-kvm.tar.gz",
@@ -366,8 +371,8 @@ export type VmContext = {
 	hidden?: readonly string[];
 	/** Single host files every guest reads at a guest path of their own (the MCP bridge). */
 	files?: ReadonlyArray<{ host: string; guest: string }>;
-	memoryMib?: number;
-	processors?: 1 | 2 | 4 | 8;
+	/** What it boots with, from the machine's limits as it was admitted (see `resourcePool`). */
+	size: { memoryMib: number; processors: 1 | 2 | 4 | 8 };
 	/** Real paths; the file system's by default. */
 	real?: (path: string) => string;
 };
@@ -713,8 +718,8 @@ export function vmSpec(launch: VmLaunch, context: VmContext): VmSpec {
 		command: repository ? ["/bin/sh", "-c", PREPARE, "chopin-launch", ...command] : command,
 		cwd: cwd ? inGuest(cwd, shares, named, platform) ?? guestPath(cwd, platform) : "/",
 		...launch.disk ? { disk: real(launch.disk) } : {},
-		memoryMib: context.memoryMib ?? 2048,
-		processors: context.processors ?? 2,
+		memoryMib: context.size.memoryMib,
+		processors: context.size.processors,
 		hostname: `chopin-${
 			createHash("sha256").update(repository?.path ?? cwd ?? "").update(launch.agentHome ?? "")
 				.digest("hex").slice(0, 8)
@@ -790,6 +795,8 @@ export function nvxArguments(
 				...spec.ramUpperPercent ? [`--ram-upper-percent=${spec.ramUpperPercent}`] : [],
 			],
 		`--memory-mib=${spec.memoryMib}`,
+		// One is NVX's own, and all a release without `sandboxProcessors` can boot.
+		...spec.processors > 1 ? [`--processors=${spec.processors}`] : [],
 		`--hostname=${spec.hostname}`,
 		...spec.image ? [`--workload-user=${spec.image.user}`] : [],
 	];

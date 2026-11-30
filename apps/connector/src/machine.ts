@@ -16,11 +16,12 @@ import {
 	CONNECTOR_STORE_PROBLEM_HEADER,
 	CONNECTOR_UPDATE_REQUIRED,
 	type HypervisorName,
+	parseResourceLimits,
 	SANDBOX_TEXT_LIMIT,
 	type SandboxReport,
 } from "@chopin/protocol/connector";
 import { redacted } from "./connection";
-import { CONNECTOR_HEADERS, ConnectorError, jsonObject, refusal } from "./mcp";
+import { CONNECTOR_HEADERS, ConnectorError, jsonObject, refusal, reportedHeaders } from "./mcp";
 import {
 	AI_ACCOUNT_UNCHECKED_RUN,
 	type AiProviderGrant,
@@ -214,6 +215,7 @@ async function post(
 		headers: {
 			"content-type": "application/json",
 			...agentsRun,
+			...reportedHeaders(),
 			...headers,
 			...CONNECTOR_HEADERS,
 			...(token ? { authorization: `Bearer ${token}` } : {}),
@@ -362,7 +364,8 @@ function aboutHeaders(about: About): Record<string, string> {
 /**
  * Connect the machine with its token, naming the checkouts it registered; it serves every
  * repository its owner can push to. The returned token lasts while the server runs; `refused`
- * names any registered checkout's repository its owner can't push to, which Chopin left out.
+ * names any registered checkout's repository its owner can't push to, which Chopin left out, and
+ * `resources` the limits its owner saved for its agents (`{}`, the defaults, where none are).
  */
 export async function register(
 	url: string,
@@ -382,7 +385,7 @@ export async function register(
 	let refused = Array.isArray(value.refused)
 		? value.refused.filter((item): item is string => typeof item === "string")
 		: [];
-	return { token: value.token, refused };
+	return { token: value.token, refused, resources: parseResourceLimits(value.resources) };
 }
 
 /** Tell Chopin which agent a connection runs, learned at its first job; best-effort. */

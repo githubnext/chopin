@@ -1,7 +1,7 @@
 import { afterAll, afterEach, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { hostname, tmpdir } from "node:os";
+import { availableParallelism, hostname, tmpdir, totalmem } from "node:os";
 import { delimiter, join } from "node:path";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
@@ -92,7 +92,9 @@ function fakeChopin(
 					: undefined;
 				let about = Object.fromEntries(
 					[...request.headers].filter(([name]) =>
-						/^chopin-connector-(host|platform|service|planner|agent|store)/.test(name)
+						/^chopin-connector-(host|platform|service|planner|agent|store|resources|multi)/.test(
+							name,
+						)
 					),
 				);
 				calls.push({ path, bearer, body, ...(Object.keys(about).length ? { about } : {}) });
@@ -390,10 +392,17 @@ test("connect reuses a stored machine token without pairing again", async () => 
 			checkouts: [expect.objectContaining({ repository: "octo-org/score" })],
 		},
 	});
-	// It says which machine it is, for its owner's list: no agent yet, as none has run here.
+	// It says which machine it is, for its owner's list: no agent yet, as none has run here. Its
+	// size, and what its agents get: no saved limits, so every processor, and one vCPU each, held
+	// together by nothing, as a terminal's connect isn't the service.
 	expect(chopin.calls[0]!.about).toEqual({
 		"chopin-connector-host": hostname(),
 		"chopin-connector-platform": `${process.platform} ${process.arch}`,
+		"chopin-connector-host-processors": String(availableParallelism()),
+		"chopin-connector-host-memory-mib": String(Math.floor(totalmem() / 1024 ** 2)),
+		"chopin-connector-resources": expect.stringMatching(
+			new RegExp(`^${availableParallelism()},\\d+,0,1,\\d+$`),
+		),
 	});
 	expect(chopin.calls.map(call => call.path)).toContain("tool:wait_for_work");
 });
@@ -444,7 +453,7 @@ test.skipIf(process.platform === "win32")(
 		expect(await connected.exited, await connected.output).toBe(0);
 		// No job ran; the connection's own probe learned it.
 		expect(chopin.calls.map(call => call.path)).not.toContain("tool:claim_work");
-		expect(await reported()).toEqual({
+		expect(await reported()).toMatchObject({
 			path: "/api/connector/agent",
 			bearer: "connection-token",
 			body: { name: "Fake Agent", version: "1.2.3" },

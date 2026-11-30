@@ -136,6 +136,7 @@ const CONTEXT: VmContext = {
 	image: IMAGE,
 	proxyPort: 41234,
 	real: path => path,
+	size: { memoryMib: 16384, processors: 1 },
 };
 const ARTIFACTS: NvxArtifacts = {
 	root: "/nvx",
@@ -345,6 +346,16 @@ describe("what a launch's microVM is given", () => {
 		expect(spec.environment.NODE_USE_ENV_PROXY).toBe("1");
 	});
 
+	test("a guest boots with the memory and vCPUs it was sized with, and NVX is asked for more than one vCPU only", () => {
+		let sized = vmSpec(launch, { ...CONTEXT, size: { memoryMib: 8192, processors: 4 } });
+		let words = nvxArguments(sized, ARTIFACTS, "kvm", "/env.json");
+		expect(words).toContain("--memory-mib=8192");
+		expect(words).toContain("--processors=4");
+		let one = nvxArguments(vmSpec(launch, CONTEXT), ARTIFACTS, "kvm", "/env.json");
+		expect(one).toContain("--memory-mib=16384");
+		expect(one.some(word => word.startsWith("--processors"))).toBe(false);
+	});
+
 	test("a proxy setting of the launch's own can't send the guest elsewhere", () => {
 		let spec = vmSpec({
 			...launch,
@@ -477,6 +488,7 @@ describe.skipIf(process.platform === "win32")("a base dir reached through a link
 			image: IMAGE,
 			proxyPort: 41234,
 			writable: [join(linked, "share", "pnpm")],
+			size: { memoryMib: 16384, processors: 1 },
 		});
 		let at = join(real, "planners", "octo-org", "app", "doc-1");
 		expect(spec.shares.map(share => [share.host, share.guest, share.mode])).toEqual([
@@ -519,6 +531,7 @@ describe.skipIf(process.platform === "win32")("a base dir reached through a link
 			base,
 			image: IMAGE,
 			proxyPort: 41234,
+			size: { memoryMib: 16384, processors: 1 },
 		});
 		expect(spec.shares.map(share => share.host)).toEqual([join(real, "nvx", "check")]);
 		expect(spec.cwd).toBe(join(real, "nvx", "check"));

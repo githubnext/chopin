@@ -379,6 +379,7 @@ writeFileSync(${JSON.stringify(record)}, JSON.stringify({
 			environment: {},
 			user: "1000:1000",
 		},
+		size: { memoryMib: 16384, processors: 1 },
 	});
 	expect(spec.disk).toBeUndefined();
 	expect(spec.environment.CHOPIN_FORGOTTEN_DOCUMENT).toBe(D(1));

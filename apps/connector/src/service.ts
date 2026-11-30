@@ -200,6 +200,9 @@ export function systemdUnit(program: ServiceProgram, path: string) {
 		"Restart=always",
 		"RestartSec=5",
 		"KillMode=mixed",
+		// Its cgroup is its own to divide: its agents' microVMs share one held to the machine's
+		// limits (see `cgroupCap`).
+		"Delegate=yes",
 		`TimeoutStopSec=${STOP_SECONDS}`,
 		`StandardOutput=append:${log}`,
 		`StandardError=append:${log}`,

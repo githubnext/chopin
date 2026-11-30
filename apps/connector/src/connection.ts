@@ -1,4 +1,9 @@
-import type { PlannerAssignment, PlannerControl } from "@chopin/protocol/connector";
+import {
+	parseResourceLimits,
+	type PlannerAssignment,
+	type PlannerControl,
+	type ResourceLimits,
+} from "@chopin/protocol/connector";
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { classifyConnectorError, connectorMessage, errorCode } from "./machine";
 import type { Classify, ErrorClass } from "./machine";
@@ -175,6 +180,11 @@ export async function serveWork(options: {
 	 * work, and how to start and stop them.
 	 */
 	planners?: Planners;
+	/**
+	 * Hears the limits its owner saved for the machine's agents, as every answer to a poll carries
+	 * them (`{}`, the defaults, where it carries none).
+	 */
+	limits?: (saved: ResourceLimits) => void;
 }) {
 	let { signal, output } = options;
 	let classify = options.classify ?? classifyConnectorError;
@@ -326,11 +336,15 @@ async function serveBoth(
 		planners?: Planners;
 		classify: Classify;
 		random?: () => number;
+		limits?: (saved: ResourceLimits) => void;
 	},
 ) {
+	let heard = (answer: unknown) =>
+		options.limits?.(parseResourceLimits((answer as { resources?: unknown } | null)?.resources));
 	let work = {
 		signal: options.signal,
 		run: (kind: WorkKind, claim: unknown) => options.run(link, kind, claim),
+		heard,
 	};
 	let planners = options.planners;
 	if (!planners) return serve(link, work);
@@ -343,7 +357,7 @@ async function serveBoth(
 	};
 	await Promise.all([
 		serve(link, { ...work, signal }).catch(fail),
-		pollPlanners(link, planners, signal, options.classify, options.random).catch(fail),
+		pollPlanners(link, planners, signal, options.classify, options.random, heard).catch(fail),
 	]);
 	if (failure && !options.signal.aborted) throw failure.error;
 }
@@ -360,6 +374,7 @@ async function pollPlanners(
 	signal: AbortSignal,
 	classify: Classify,
 	random?: () => number,
+	heard?: (answer: unknown) => void,
 ) {
 	let attempt = 0;
 	while (!signal.aborted) {
@@ -377,6 +392,7 @@ async function pollPlanners(
 			continue;
 		}
 		if (signal.aborted) return;
+		heard?.(answer);
 		if (answer.kind === "planners" && Array.isArray(answer.planners)) {
 			let stopped = answer.stopped && typeof answer.stopped === "object"
 				? answer.stopped
@@ -395,6 +411,7 @@ async function serve(
 	options: {
 		run: (kind: WorkKind, claim: unknown) => Promise<void>;
 		signal: AbortSignal;
+		heard?: (answer: unknown) => void;
 	},
 ) {
 	let { signal } = options;
@@ -402,6 +419,7 @@ async function serve(
 		while (!signal.aborted) {
 			let offered = await api.call("wait_for_work", {}, signal) as { id?: string; kind?: WorkKind };
 			if (signal.aborted) break;
+			options.heard?.(offered);
 			if (!offered.id || !offered.kind) continue;
 			let claim;
 			try {

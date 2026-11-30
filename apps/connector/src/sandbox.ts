@@ -62,6 +62,7 @@ import {
 	vmSpec,
 } from "./nvx";
 import { allowedHosts, type SandboxSettings, validAllowedEntry } from "./sandbox-policy";
+import type { Admission, PoolJoin, ResourcePool } from "./resources";
 import { type Proxy, startProxy } from "./sandbox-proxy";
 import { killJob, sparseFile } from "./windows-host";
 import { processStart, type StartProbe } from "./workspace";
@@ -191,6 +192,8 @@ export type StartOptions = {
 	open?: boolean;
 	wedged?: (detail: string) => void;
 	delayMs?: number;
+	/** The pool it joins before it starts anything: an agent's (see `resourcePool`). */
+	pool?: PoolJoin;
 };
 
 /** Why this machine can't run microVMs, with the fix where there is one. */
@@ -212,6 +215,8 @@ export type VmOptions = {
 	unsupported?: (problem: Unsupported) => void;
 	/** What those words read of the machine (`joinedLater`); the machine itself unless said. */
 	host?: Pick<SupportHost, "joinedLater">;
+	/** The pool an agent's microVM joins, where the machine holds them to its limits together. */
+	pool?: PoolJoin;
 };
 
 /** What a microVM is built from: NVX and the hypervisor. */
@@ -227,6 +232,8 @@ export type SandboxOptions = {
 	server: string;
 	settings?: SandboxSettings;
 	setup: NvxSetup;
+	/** The machine's resources, which size every agent's microVM and let it in (see `resourcePool`). */
+	pool: ResourcePool;
 	/** How to make the image of each program an agent's command may start, by its file name. */
 	recipes: Map<string, ImageRecipe>;
 	/** Fetches what images are made from; `fetch` by default. */
@@ -469,6 +476,13 @@ export const NVX_LAUNCHER = 'exec "$0" "$@"';
  */
 export const OPEN_NVX_LAUNCHER = `umask 000; ${NVX_LAUNCHER}`;
 
+/**
+ * How an agent's `nvx` joins the pool's cgroup (see `cgroupCap`) before it starts anything: its
+ * shell writes itself into the `cgroup.procs` its first argument names, then becomes `nvx`, so
+ * OpenVMM starts in the pool. One that can't join starts nothing.
+ */
+export const JOIN_POOL = 'echo $$ > "$1" || exit 125; shift; ';
+
 /** What OpenVMM's log says when it couldn't set up a microVM's disk, as under heavy load it can't. */
 export const IO_URING_FAILURE = "driver does not support io-uring";
 
@@ -674,6 +688,7 @@ export function startVm(
 			open: !spec.image,
 			...options.wedged ? { wedged: options.wedged } : {},
 			...delayMs ? { delayMs } : {},
+			...options.pool ? { pool: options.pool } : {},
 		});
 		starts++;
 		let attempt: Attempt = {
@@ -797,18 +812,23 @@ export function startVm(
 	return launch as unknown as Spawned;
 }
 
+/** A launch's start, once it may start, and what lets go of what it holds if it never does. */
+export type Starter = { start(): Spawned; cancel(): void };
+
 /**
  * A launch whose microVM starts once `starting` gives it its start: one that arrived while its image
- * was being made waits for that build. Until then its stdin is kept for the workload, a stop starts
- * nothing and ends it, and a start that can't be made (the build failed) ends it with exit 1 and
- * why on its stderr. Once started it is the microVM's launch.
+ * was being made waits for that build, and one the machine's pool has no room for yet waits for
+ * room. Until then its stdin is kept for the workload, a stop starts nothing and ends it at once
+ * (`starting`'s signal ends its waits), and a start that can't be made (the build failed) ends it
+ * with exit 1 and why on its stderr. Once started it is the microVM's launch.
  */
-export function awaitingImage(
+export function awaitingStart(
 	stdin: "pipe" | "ignore",
-	starting: Promise<() => Spawned>,
+	starting: (signal: AbortSignal) => Promise<Starter>,
 ): Spawned {
 	let child: Spawned | undefined;
 	let stopped: NodeJS.Signals | undefined;
+	let waits = new AbortController();
 	let queue: Buffer[] = [];
 	let ending = false;
 	let input = stdin === "pipe"
@@ -825,6 +845,11 @@ export function awaitingImage(
 			},
 		})
 		: null;
+	let stop = (signal: NodeJS.Signals) => {
+		if (stopped) return;
+		stopped = signal;
+		waits.abort(new Error("stopped"));
+	};
 	let launch = Object.assign(new EventEmitter(), {
 		stdin: input,
 		stdout: new PassThrough(),
@@ -833,7 +858,7 @@ export function awaitingImage(
 		signalCode: null as NodeJS.Signals | null,
 		kill(signal?: NodeJS.Signals | number) {
 			if (child) return child.kill(signal);
-			stopped ??= typeof signal === "string" ? signal : "SIGTERM";
+			stop(typeof signal === "string" ? signal : "SIGTERM");
 			return true;
 		},
 	});
@@ -842,12 +867,15 @@ export function awaitingImage(
 		Object.assign(launch, {
 			stopMicrovm(graceMs: number) {
 				if (child) return child.stopMicrovm?.(graceMs) ?? Promise.resolve();
-				stopped ??= "SIGTERM";
+				stop("SIGTERM");
 				return Promise.resolve();
 			},
 		});
 	}
+	let ended = false;
 	let end = (code: number | null, signal: NodeJS.Signals | null, said?: string) => {
+		if (ended) return;
+		ended = true;
 		if (said) launch.stderr.write(said);
 		launch.exitCode = code;
 		launch.signalCode = signal;
@@ -857,13 +885,18 @@ export function awaitingImage(
 		input?.destroy();
 		launch.emit("close", code, signal);
 	};
-	let failed = (error: unknown) =>
-		end(1, null, `${error instanceof Error ? error.message : String(error)}\n`);
-	starting.then(start => {
+	let failed = (error: unknown) => {
 		if (stopped) return end(null, stopped);
+		end(1, null, `${error instanceof Error ? error.message : String(error)}\n`);
+	};
+	starting(waits.signal).then(starter => {
+		if (stopped) {
+			starter.cancel();
+			return end(null, stopped);
+		}
 		let started: Spawned;
 		try {
-			started = start();
+			started = starter.start();
 		} catch (error) {
 			return failed(error);
 		}
@@ -891,6 +924,16 @@ export function awaitingImage(
 		started.once("workload", () => launch.emit("workload"));
 	}, failed);
 	return launch as unknown as Spawned;
+}
+
+/** `promise`, or a rejection as soon as `signal` ends, whichever comes first. */
+function until<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+	if (signal.aborted) return Promise.reject(signal.reason);
+	return new Promise((resolve, reject) => {
+		let abort = () => reject(signal.reason);
+		signal.addEventListener("abort", abort, { once: true });
+		promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+	});
 }
 
 /** Runs `spec`'s microVM to its end, as an image build or the start check does. */
@@ -1016,19 +1059,20 @@ export async function fetchTo(url: string, path: string) {
  * waits instead.
  */
 export function startNvx(program: string, words: string[], launch: StartOptions): Spawned {
+	let procs = launch.pool && "procs" in launch.pool ? launch.pool.procs : undefined;
 	let launcher = `${launch.delayMs ? `sleep ${launch.delayMs / 1000}; ` : ""}${
-		launch.open ? OPEN_NVX_LAUNCHER : NVX_LAUNCHER
-	}`;
+		procs ? JOIN_POOL : ""
+	}${launch.open ? OPEN_NVX_LAUNCHER : NVX_LAUNCHER}`;
 	let [command, args] = process.platform === "win32"
 		? [program, words]
-		: ["/bin/sh", ["-c", launcher, program, ...words]];
+		: ["/bin/sh", ["-c", launcher, program, ...procs ? [procs] : [], ...words]];
 	let child = spawn(command, args, {
 		stdio: [launch.stdin, "pipe", "pipe"],
 		// Its own process group, with OpenVMM in it, so ending the launch ends the microVM.
 		detached: process.platform !== "win32",
 		windowsHide: true,
 	}) as Spawned;
-	if (process.platform === "win32" && child.pid) windowsStop(child, launch.wedged);
+	if (process.platform === "win32" && child.pid) windowsStop(child, launch.wedged, launch.pool);
 	return child;
 }
 
@@ -1039,7 +1083,15 @@ export function startNvx(program: string, words: string[], launch: StartOptions)
  * VM, to end by itself; only then is the job killed. A VM still running 10 seconds after that is
  * reported as wedged rather than taken for gone.
  */
-function windowsStop(child: Spawned, wedged?: (detail: string) => void) {
+function windowsStop(child: Spawned, wedged?: (detail: string) => void, pool?: PoolJoin) {
+	// In the pool's job first, so its own job is nested in it.
+	if (pool && "adopt" in pool && !pool.adopt(child.pid!)) {
+		child.kill();
+		throw new SandboxRefused(
+			"Not run: chopin couldn't put the microVM in the job object that holds this machine's "
+				+ "agents to its limits.",
+		);
+	}
 	let job = killJob(child.pid!);
 	// Without its job a VM would outlive its stop and chopin itself: it never runs.
 	if (!job) {
@@ -1133,27 +1185,45 @@ export async function createSandbox(options: SandboxOptions): Promise<Sandbox> {
 					`Not run: chopin has no image with ${program || "this command"} for its microVM.`,
 				);
 			}
-			let start = (image: AgentImage) =>
-				startVm(
-					vmSpec(launch, {
-						platform: process.platform,
-						base: directory,
-						image,
-						proxyPort: proxy.port,
-						...settings.writable ? { writable: settings.writable } : {},
-						...settings.hidden ? { hidden: settings.hidden } : {},
-						files: [{ host: bridge, guest: GUEST_BRIDGE_PATH }],
-					}),
-					setup,
-					directory,
-					launch.stdin,
-					vm,
-				);
+			let { pool } = options;
+			/** Its microVM, sized as it was let into the pool, which it holds until it boots. */
+			let start = (image: AgentImage, admission: Admission) => {
+				let child: Spawned;
+				try {
+					child = startVm(
+						vmSpec(launch, {
+							platform: process.platform,
+							base: directory,
+							image,
+							proxyPort: proxy.port,
+							...settings.writable ? { writable: settings.writable } : {},
+							...settings.hidden ? { hidden: settings.hidden } : {},
+							files: [{ host: bridge, guest: GUEST_BRIDGE_PATH }],
+							size: admission.size,
+						}),
+						setup,
+						directory,
+						launch.stdin,
+						{ ...vm, ...pool.join ? { pool: pool.join } : {} },
+					);
+				} catch (error) {
+					admission.ended();
+					throw error;
+				}
+				child.once("workload", admission.booted);
+				child.once("close", admission.ended);
+				return child;
+			};
 			let image = images.found(program);
-			if (image) return start(image);
-			// Gone since it was made, or being made again: the launch waits for that one build, with
-			// every other launch that wants it meanwhile, and starts in what it made.
-			return awaitingImage(launch.stdin, images.image(program).then(made => () => start(made)));
+			let admitted = image ? pool.admitNow() : undefined;
+			if (image && admitted) return start(image, admitted);
+			// Its image gone since it was made, or being made again, it waits for that one build, with
+			// every other launch that wants it meanwhile; then, or at once, for room in the pool.
+			return awaitingStart(launch.stdin, async signal => {
+				let made = image ?? await until(images.image(program), signal);
+				let admission = await pool.admit(signal);
+				return { start: () => start(made, admission), cancel: admission.ended };
+			});
 		},
 		aiRelay,
 		bridge: guestBridgeCommand(),

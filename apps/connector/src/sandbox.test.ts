@@ -14,12 +14,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ImageBuilder, ImageRecipe } from "./images";
 import { type NvxArtifacts, SandboxRefused, STARTED_LINE, type VmSpec } from "./nvx";
+import { resourcePool } from "./resources";
 import {
 	createSandbox,
 	endOrphans,
 	nvxTemporary,
 	runFolderOf,
 	type Spawned,
+	startNvx,
 	type StartOptions,
 	startVm,
 	sweepRunFolders,
@@ -231,9 +233,11 @@ function machine(modes: string[]) {
 	writeFileSync(script, FAKE_NVX);
 	writeFileSync(starts, "");
 	let calls: StartOptions[] = [];
-	let start = (_program: string, _words: string[], launch: StartOptions) => {
+	let words: string[][] = [];
+	let start = (_program: string, given: string[], launch: StartOptions) => {
 		let mode = modes[calls.length] ?? modes.at(-1)!;
 		calls.push(launch);
+		words.push(given);
 		return spawn(
 			process.execPath,
 			[script, mode, temporary, String(launch.delayMs ?? 0), starts],
@@ -244,6 +248,7 @@ function machine(modes: string[]) {
 		base,
 		temporary,
 		calls,
+		words,
 		start,
 		starts: () => readFileSync(starts, "utf8").split("\n").filter(Boolean).length,
 		launches: () => readdirSync(join(base, "nvx", "launches")),
@@ -559,6 +564,11 @@ describe.skipIf(process.platform === "win32")("a burst of launches whose image i
 			directory: vm.base,
 			server: "http://127.0.0.1:9",
 			setup: SETUP,
+			// Room for every launch at once.
+			pool: resourcePool({
+				host: { processors: 8, memoryMib: 65_536, multiVcpu: false },
+				available: () => 64 * 1024 ** 3,
+			}),
 			recipes: new Map([["my-planner", PLANNER]]),
 			start: vm.start,
 			builder,
@@ -673,4 +683,90 @@ describe.skipIf(process.platform === "win32")("a burst of launches whose image i
 			await sandbox.close();
 		}
 	}, 30_000);
+});
+
+describe.skipIf(process.platform === "win32")("the machine's pool of agents", () => {
+	test("an agent's nvx joins the pool's cgroup before it starts anything, and one that can't starts nothing", async () => {
+		let folder = mkdtempSync(join(scratch, "cgroup-"));
+		let procs = join(folder, "cgroup.procs");
+		writeFileSync(procs, "");
+		// It becomes the program in the same process, so whatever it starts is in the pool too.
+		let child = startNvx("/bin/sh", ["-c", "echo $$"], { stdin: "ignore", pool: { procs } });
+		let { code, out } = await ended(child);
+		expect(code).toBe(0);
+		expect(readFileSync(procs, "utf8").trim()).toBe(String(child.pid));
+		expect(out.trim()).toBe(String(child.pid));
+		let refused = startNvx("/bin/sh", ["-c", "echo started"], {
+			stdin: "ignore",
+			pool: { procs: join(folder, "gone", "cgroup.procs") },
+		});
+		let failed = await ended(refused);
+		expect([failed.code, failed.out]).toEqual([125, ""]);
+	});
+
+	async function pooled(available: () => number) {
+		let vm = machine(["run"]);
+		let folder = join(vm.base, "work");
+		mkdirSync(folder);
+		let pool = resourcePool({
+			host: { processors: 8, memoryMib: 32_768, multiVcpu: false },
+			saved: { memoryMib: 4096 },
+			available,
+			pollMs: 10,
+		});
+		let sandbox = await createSandbox({
+			directory: vm.base,
+			server: "http://127.0.0.1:9",
+			setup: SETUP,
+			pool,
+			recipes: new Map([["my-planner", PLANNER]]),
+			start: vm.start,
+			builder: heldBuilder().builder,
+		});
+		let launch = () =>
+			sandbox.spawn({ command: ["my-planner"], cwd: folder, env: {}, stdin: "ignore" });
+		return { vm, pool, sandbox, launch };
+	}
+
+	test("an agent's microVM boots with the machine's memory limit, as it was when it was let in", async () => {
+		let { vm, pool, sandbox, launch } = await pooled(() => 64 * 1024 ** 3);
+		try {
+			let first = ended(launch());
+			pool.update({ memoryMib: 2048 });
+			let second = ended(launch());
+			await Promise.all([first, second]);
+			expect(vm.words.map(words => words.find(word => word.startsWith("--memory-mib=")))).toEqual(
+				["--memory-mib=4096", "--memory-mib=2048"],
+			);
+			// One vCPU, as NVX boots every guest with, so no flag says more.
+			expect(vm.words.flat().some(word => word.startsWith("--processors"))).toBe(false);
+		} finally {
+			await sandbox.close();
+		}
+	});
+
+	test("a launch the pool has no room for waits, starting nothing, and starts once there is room; one stopped meanwhile ends at once", async () => {
+		let available = 0;
+		let { vm, pool, sandbox, launch } = await pooled(() => available);
+		try {
+			let waiting = launch();
+			let stopped = launch();
+			let ends = [ended(waiting), ended(stopped)];
+			await Bun.sleep(50);
+			expect(vm.calls).toHaveLength(0);
+			expect(pool.waiting()).toBe(2);
+			stopped.kill("SIGTERM");
+			let gone = await ends[1]!;
+			expect([gone.code, gone.signal]).toEqual([null, "SIGTERM"]);
+			expect(pool.waiting()).toBe(1);
+			available = 2 * 1024 ** 3;
+			let run = await ends[0]!;
+			expect([run.code, run.out]).toEqual([0, "the workload read: "]);
+			expect(vm.starts()).toBe(1);
+			// Its booted microVM and its end gave its room back.
+			expect(pool.memory().available).toBe(2 * 1024 ** 3);
+		} finally {
+			await sandbox.close();
+		}
+	});
 });

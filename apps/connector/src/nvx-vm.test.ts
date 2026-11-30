@@ -27,6 +27,7 @@ import { artifactsAt, UNSUPPORTED_LEAD } from "./nvx";
 import { AgentStore } from "./machine-store";
 import { machineRecipes, openMachineSandbox } from "./machine-sandbox";
 import { createOutput } from "./output";
+import { cgroupCap, hostSize, resourcePool } from "./resources";
 import { plannerEnvironment, servePlanners } from "./planner";
 import { plannerSpares } from "./planner-spare";
 import { type LaunchGate, launchGate } from "./launch-gate";
@@ -79,6 +80,13 @@ if (usable && !strace && process.env.CHOPIN_NVX_REQUIRED) {
 let scratch = mkdtempSync(join(tmpdir(), "chopin-nvx-vm-"));
 let base = process.env.CHOPIN_NVX_TEST_BASE ?? join(scratch, "state");
 let sandbox: Sandbox;
+/**
+ * This machine's own resources: held together by a cgroup where these tests run in a systemd unit
+ * whose cgroup is delegated to them, as chopin's service is (`systemd-run --user -p Delegate=yes`),
+ * and by nothing elsewhere, as a terminal's `chopin connect`.
+ */
+let cap = usable ? cgroupCap() : { reason: "no microVMs" };
+let pool = resourcePool({ host: hostSize(), ...!("reason" in cap) ? { cap } : {} });
 let chopin: ReturnType<typeof Bun.serve>;
 let other: ReturnType<typeof Bun.serve>;
 let repository = join(scratch, "repo");
@@ -194,6 +202,7 @@ beforeAll(async () => {
 	sandbox = await createSandbox({
 		directory: base,
 		server: `http://127.0.0.1:${chopin.port}`,
+		pool,
 		setup: { artifacts: artifacts!, hypervisor: "kvm" },
 		recipes: new Map([
 			["bash", { ...recipe, programs: ["bash"] }],
@@ -374,6 +383,80 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 			let real = join(realpathSync(base), "runs", "vm-linked.agent");
 			expect(readFileSync(join(real, "atomic", "sessions", "one"), "utf8")).toBe("kept\n");
 			expect(readFileSync(join(real, "copilot", "state"), "utf8")).toBe("copilot\n");
+		},
+		120_000,
+	);
+
+	test(
+		"boots with the machine's memory limit as it was let in, and one vCPU",
+		async () => {
+			let tokens = join(base, "runs", "vm-size.tokens");
+			mkdirSync(tokens, { recursive: true });
+			let size = async () => {
+				let { code, out } = await run({
+					command: ["bash", "-c", "grep MemTotal /proc/meminfo; nproc"],
+					cwd: tokens,
+					env: {},
+					stdin: "ignore",
+					own: [tokens],
+				});
+				expect(code).toBe(0);
+				let [, kib] = /MemTotal:\s+(\d+) kB/.exec(out) ?? [];
+				return { mib: Number(kib) / 1024, processors: out.trim().split("\n").at(-1) };
+			};
+			try {
+				pool.update({ memoryMib: 3072 });
+				let small = await size();
+				// The guest's kernel keeps a little of it for itself.
+				expect(small.mib).toBeGreaterThan(2600);
+				expect(small.mib).toBeLessThanOrEqual(3072);
+				expect(small.processors).toBe("1");
+				pool.update({ memoryMib: 6144 });
+				let large = await size();
+				expect(large.mib).toBeGreaterThan(5600);
+				expect(large.mib).toBeLessThanOrEqual(6144);
+			} finally {
+				pool.update({});
+			}
+		},
+		120_000,
+	);
+
+	test.skipIf("reason" in cap)(
+		"runs in the pool's one cgroup, OpenVMM and all, held to the machine's memory limit",
+		async () => {
+			let procs = !("reason" in cap) && "procs" in cap.join ? cap.join.procs : "";
+			let agents = procs.replace(/\/cgroup\.procs$/, "");
+			let tokens = join(base, "runs", "vm-pool.tokens");
+			mkdirSync(tokens, { recursive: true });
+			try {
+				pool.update({ memoryMib: 4096, cpus: 1 });
+				expect(readFileSync(join(agents, "memory.max"), "utf8").trim()).toBe(String(4 * 1024 ** 3));
+				expect(readFileSync(join(agents, "cpu.max"), "utf8").trim()).toBe("100000 100000");
+				let child = sandbox.spawn({
+					command: ["bash", "-c", "echo up; read line"],
+					cwd: tokens,
+					env: {},
+					stdin: "pipe",
+					own: [tokens],
+				});
+				let up = new Promise(resolve => child.stdout.once("data", resolve));
+				let closed = new Promise(resolve => child.once("close", resolve));
+				await up;
+				// nvx, and the OpenVMM it started, and nothing else of chopin's.
+				let members = readFileSync(procs, "utf8").trim().split("\n").filter(Boolean);
+				expect(members).toContain(String(child.pid));
+				expect(members.length).toBeGreaterThanOrEqual(2);
+				expect(Number(readFileSync(join(agents, "memory.current"), "utf8"))).toBeGreaterThan(
+					50 * 1024 ** 2,
+				);
+				expect(readFileSync("/proc/self/cgroup", "utf8")).toContain("/connector");
+				child.stdin!.end("done\n");
+				await closed;
+				expect(readFileSync(procs, "utf8").trim()).toBe("");
+			} finally {
+				pool.update({});
+			}
 		},
 		120_000,
 	);

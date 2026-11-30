@@ -7,7 +7,7 @@ import { sweepGitFolders } from "./git-host";
 import { withoutGitHub } from "./github-token";
 import type { AgentInfo } from "./acp";
 import { ConnectorStopped, redacted, serveWork } from "./connection";
-import { remote } from "./mcp";
+import { remote, reportOnRequests } from "./mcp";
 import { parseArgs } from "./args";
 import {
 	connectorMessage,
@@ -69,6 +69,15 @@ import { forgetMachineStore, provideMachineStore, storeReport } from "./machine-
 import type { MachineStoreOutcome } from "./machine-store";
 import { type SandboxSettings, validHostEntry } from "./sandbox-policy";
 import { sandboxLabel } from "@chopin/protocol/connector";
+import {
+	hostSize,
+	keepLimits,
+	machineCap,
+	type ResourcePool,
+	resourcePool,
+	resourcesWords,
+	savedLimits,
+} from "./resources";
 import {
 	chosenPlanners,
 	connectors,
@@ -552,6 +561,9 @@ export async function connect(args: string[], injected: Injected = {}) {
 	/** The machine token, once it is paired, with which Chopin is told. */
 	let paired: string | undefined;
 	let sandbox: Sandbox;
+	let pool: ResourcePool;
+	/** Why nothing holds the machine's agents to its limits together here, where nothing does. */
+	let uncapped: string | undefined;
 	let release: (() => Promise<void>) | undefined;
 	try {
 		requireSupport(injected.support);
@@ -564,10 +576,28 @@ export async function connect(args: string[], injected: Injected = {}) {
 			checkouts: registered,
 		});
 		sweepGitFolders(directory);
+		// Its agents' pool: the limits its owner last saved in Chopin, kept for this start until Chopin
+		// answers, held together by one cgroup or job where the machine can.
+		let host = hostSize();
+		let cap = machineCap(host);
+		if ("reason" in cap) uncapped = cap.reason;
+		pool = resourcePool({
+			host,
+			saved: await savedLimits(directory, url),
+			...!("reason" in cap) ? { cap } : {},
+			keep: saved => void keepLimits(directory, url, saved),
+			failed: error =>
+				output.error(
+					`chopin can no longer hold its agents to this machine's limits together (${
+						error instanceof Error ? error.message : String(error)
+					}).`,
+				),
+		});
 		sandbox = await (injected.openSandbox ?? openMachineSandbox)({
 			directory,
 			server: url,
 			settings: sandboxSettings,
+			pool,
 			recipes,
 			output,
 			...(injected.support ? { host: injected.support } : {}),
@@ -700,8 +730,23 @@ export async function connect(args: string[], injected: Injected = {}) {
 	let unwatch = service ? onStopRequest(directory, stop) : () => {};
 	let permissions = permissionMemory();
 	let report = sandbox.report;
+	/** Applies the limits Chopin answered with, saying so when they change. */
+	let limits = (saved: Parameters<ResourcePool["update"]>[0]) => {
+		let before = pool.limits();
+		pool.update(saved);
+		let after = pool.limits();
+		if (before.cpus === after.cpus && before.memoryMib === after.memoryMib) return;
+		output.say(
+			output.style.dim(
+				`… This machine's limits changed in Chopin, for agents started from now on. ${
+					resourcesWords(pool, uncapped)
+				}`,
+			),
+		);
+	};
 	try {
 		if (report.engine === "nvx") runAgentsIn(report.hypervisor);
+		reportOnRequests(() => pool.headers());
 		for (;;) {
 			if (lost) {
 				// Checked again until its user can use the hypervisor's device, then it connects again.
@@ -783,6 +828,8 @@ export async function connect(args: string[], injected: Injected = {}) {
 					signal: sparing,
 					check: repository => machineGitHubCheck(url, machine, repository, sparing),
 					gate,
+					// Spares are agents of the machine's pool, which bounds how many it keeps.
+					memory: pool.memory,
 					env,
 					sandbox,
 					...(agentStore ? { agentStore } : {}),
@@ -859,11 +906,13 @@ export async function connect(args: string[], injected: Injected = {}) {
 							},
 						);
 						connectionToken = registration.token;
+						limits(registration.resources);
 						let api = await remote(url, connectionToken, signal);
 						probeAgent(connectionToken, AbortSignal.any([abort.signal, signal]));
 						if (!announced) {
 							output.connected(Object.keys(registered));
 							output.say(output.style.dim(sandboxLabel(report)));
+							output.say(output.style.dim(resourcesWords(pool, uncapped)));
 							sweep();
 							sweeping = setInterval(sweep, PLANNER_DISK_SWEEP_MS);
 							sweeping.unref();
@@ -887,6 +936,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 					signal: AbortSignal.any([abort.signal, planners.signal]),
 					output,
 					...(dispatched ? { planners: dispatched } : {}),
+					limits,
 					run: (api, kind, claim) =>
 						runWork(api, kind, claim, {
 							onAgent: agent => void rememberAgent(agent, connectionToken),
@@ -938,6 +988,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 		if (!abort.signal.aborted) throw error;
 	} finally {
 		runAgentsIn(undefined);
+		reportOnRequests();
 		process.removeListener("SIGINT", stop);
 		process.removeListener("SIGTERM", stop);
 		unwatch();
