@@ -23,12 +23,12 @@ type Measured = {
 	lineHeight: number;
 };
 
-/** The visible box of an element, in numbers. */
-async function measure(element: Locator): Promise<Measured> {
-	return element.evaluate(node => {
+/** The visible box of each element, in numbers. It runs in the page, so it uses nothing from outside. */
+function visibleBoxes(nodes: Element[]): Measured[] {
+	let px = (value: string) => Number.parseFloat(value) || 0;
+	return nodes.map(node => {
 		let style = getComputedStyle(node);
 		let box = node.getBoundingClientRect();
-		let px = (value: string) => Number.parseFloat(value) || 0;
 		return {
 			width: box.width,
 			height: box.height,
@@ -53,6 +53,13 @@ async function measure(element: Locator): Promise<Measured> {
 			lineHeight: px(style.lineHeight),
 		} as Measured;
 	});
+}
+
+/** The visible box of one element: it waits for the element as `evaluate` would, then reads it. */
+async function measure(element: Locator): Promise<Measured> {
+	await element.waitFor({ state: "attached" });
+	let [box] = await element.evaluateAll(visibleBoxes);
+	return box!;
 }
 
 /** Every measured property that the element's own classes decide equals the class's pixels. */
@@ -551,27 +558,24 @@ test("tile buttons, single-image actions and lightbox prev/next carry no resting
 
 test("a coarse pointer grows only the hit area: the visible box, border, radius and type do not move", async ({ page }) => {
 	let trigger = await openSelector(page);
+	// All the targets are read in one call per pass. A call for each target in each pass, every one of
+	// them traced, took nearly all of the test's timeout in CI.
 	let targets = page.locator(TARGETS);
-	let count = await targets.count();
-	expect(count).toBeGreaterThan(14);
-	let fine = [];
-	for (let index = 0; index < count; index++) fine.push(await measure(targets.nth(index)));
+	let hitAreas = () =>
+		targets.evaluateAll(all =>
+			all.map(node => {
+				let style = getComputedStyle(node, "::after");
+				return { content: style.content, width: style.width, height: style.height };
+			})
+		);
+	let fine = await targets.evaluateAll(visibleBoxes);
+	expect(fine.length).toBeGreaterThan(14);
 	// A fine pointer has no invisible target.
-	for (let index = 0; index < count; index++) {
-		expect(await targets.nth(index).evaluate(node => getComputedStyle(node, "::after").content))
-			.toBe("none");
-	}
+	expect((await hitAreas()).map(after => after.content)).toEqual(fine.map(() => "none"));
 
 	await page.evaluate(() => document.documentElement.setAttribute("data-plan-coarse-pointer", ""));
-	let coarse = [];
-	for (let index = 0; index < count; index++) coarse.push(await measure(targets.nth(index)));
-	expect(coarse).toEqual(fine);
-	for (let index = 0; index < count; index++) {
-		let target = targets.nth(index);
-		let after = await target.evaluate(node => {
-			let style = getComputedStyle(node, "::after");
-			return { content: style.content, width: style.width, height: style.height };
-		});
+	expect(await targets.evaluateAll(visibleBoxes)).toEqual(fine);
+	for (let [index, after] of (await hitAreas()).entries()) {
 		expect(after.content).toBe('""');
 		let box = fine[index]!;
 		// `max(100%, 44px)` of the padding box: as big as the control inside its border, and 44px at least.
