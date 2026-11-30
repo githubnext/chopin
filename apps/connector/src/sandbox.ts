@@ -968,7 +968,10 @@ export function guestUser(): GuestUser {
 		: { uid: 1000, gid: 1000 };
 }
 
-/** How large a Planner's disk may grow, in GiB: its image is sparse, so it takes what it holds. */
+/**
+ * How large a Planner's disk, or an image build's, may grow, in GiB: its file is sparse, so it
+ * takes what it holds.
+ */
 export const DISK_GIB = 32;
 
 /**
@@ -1165,6 +1168,7 @@ export async function createSandbox(options: SandboxOptions): Promise<Sandbox> {
 				layer: setup.artifacts.layer,
 				user: guestUser(),
 				run: spec => runVm(spec, setup, directory, vm),
+				makeDisk: path => makeDisk(path, setup, directory, proxy.port, vm),
 				download: options.download ?? fetchTo,
 				proxyPort: proxy.port,
 			}),

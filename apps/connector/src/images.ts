@@ -183,7 +183,7 @@ export function installCommands(install: readonly string[]): string[] {
 }
 
 /**
- * What the build's guest runs, as its user (the layer's `nobody`), in its own memory: the release's
+ * What the build's guest runs, as its user (the layer's `nobody`), on a disk of its own: the release's
  * layer unpacked, Node, git and the CA bundle in `/opt/chopin/agent`, the install, an account for
  * the connector's user, then the new layer written to `/out`, compressed as the release's is.
  */
@@ -613,6 +613,11 @@ export function vmBuilder(options: {
 	layer: { path: string; uuid: string };
 	user: GuestUser;
 	run: VmRunner;
+	/**
+	 * Makes the sparse disk at `path` a build's writable root is on (see `makeDisk`): an install
+	 * may unpack more than the build's memory holds.
+	 */
+	makeDisk: (path: string) => Promise<void>;
 	download: Downloader;
 	/** The guest's proxy port, for the build's npm. */
 	proxyPort: number;
@@ -667,6 +672,9 @@ export function vmBuilder(options: {
 					}
 					shares.push({ host: copy, guest: INSTALL_FROM, mode: "ro" });
 				}
+				// Its own, and gone with the build folder, whatever the build leaves on it.
+				let disk = join(building, "root.disk");
+				await options.makeDisk(disk);
 				let proxy = `http://10.0.0.1:${options.proxyPort}`;
 				let result = await options.run({
 					shares,
@@ -688,7 +696,7 @@ export function vmBuilder(options: {
 					command: ["/bin/sh", "/in/build.sh"],
 					cwd: "/tmp",
 					memoryMib: 4096,
-					ramUpperPercent: 85,
+					disk,
 					processors: 1,
 					hostname: "chopin-image",
 				});

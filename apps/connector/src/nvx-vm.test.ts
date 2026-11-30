@@ -22,7 +22,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 import { privateAgentState } from "./ai-agent";
 import { clonePath } from "./checkouts";
 import { readConfig } from "./config";
-import { builtInRecipe, INSTALL_FROM } from "./images";
+import { builtInRecipe, INSTALL_FROM, vmBuilder } from "./images";
 import { artifactsAt, UNSUPPORTED_LEAD } from "./nvx";
 import { AgentStore } from "./machine-store";
 import { machineRecipes, openMachineSandbox } from "./machine-sandbox";
@@ -33,7 +33,11 @@ import { plannerSpares } from "./planner-spare";
 import { type LaunchGate, launchGate } from "./launch-gate";
 import {
 	createSandbox,
+	fetchTo,
+	guestUser,
 	type Launch,
+	makeDisk,
+	runVm,
 	type Sandbox,
 	startNvx,
 	type StartOptions,
@@ -233,6 +237,47 @@ afterAll(async () => {
 	chopin?.stop(true);
 	other?.stop(true);
 	rmSync(scratch, { recursive: true, force: true });
+});
+
+describe.skipIf(!usable)("an image's build", () => {
+	test(
+		"an install that writes more than the build's memory holds builds on a disk of its own, which goes with the build",
+		async () => {
+			let setup = { artifacts: artifacts!, hypervisor: "kvm" as const };
+			let builder = vmBuilder({
+				base,
+				layer: artifacts!.layer,
+				user: guestUser(),
+				run: spec => runVm(spec, setup, base),
+				makeDisk: path => makeDisk(path, setup, base, 1),
+				download: fetchTo,
+				// The install reaches nothing beyond the guest.
+				proxyPort: 1,
+			});
+			// Where an image is kept, beside the others: a build moves its layer there.
+			let layer = join(base, "images", "large-install-test.erofs");
+			rmSync(layer, { force: true });
+			// More than the build's 4 GiB of memory could hold, as a large toolchain's unpacking is.
+			await builder.build(
+				{
+					name: "large-install",
+					install: ["head -c 5G /dev/zero > /tmp/unpacked && rm /tmp/unpacked"],
+					programs: [],
+				},
+				{
+					key: "large-install",
+					layer,
+					uuid: "6b1d6a2e-3c1f-4c55-9d1e-2f3a4b5c6d7e",
+					name: "large-install",
+				},
+			);
+			expect(statSync(layer).size).toBeGreaterThan(0);
+			expect(readdirSync(join(base, "images")).filter(name => name.includes(".building-")))
+				.toEqual([]);
+			rmSync(layer, { force: true });
+		},
+		900_000,
+	);
 });
 
 describe.skipIf(!usable)("an agent in its microVM", () => {
