@@ -547,14 +547,19 @@ as it ends; a write its own tool has under way finishes first and stands as its 
 none it goes back to pending, its attempts unspent. One job (kind and target) gives way at most
 three times in a row; the next run is let finish, with the line right behind it.
 
-The line is its transcript entries, saved with them: a waiting entry carries its place (`queued`,
-`{ rev, position }`, which every client reads) and what its turn needs (`waits`: sender, login
-session, focus, orchestrating document, repository; server-only, stripped by `publicEntry`). Its
-turn's start is saved (`queued.started`) before the turn runs, so a restart never starts it twice.
-`Chat.restore` rebuilds the line from the entries; `Chat.resume` starts it when a Chat opens again,
-when a remote machine attaches (`plannerAttachments.onChange`), and at startup, when the writer
-lease's holder opens every document whose saved Chat holds one (`collaboration.waitingChats`,
-`resumeWaitingChats` in `main.ts`). A machine that is away, or not yet back in its hand-over
+The line is saved in two parts: a waiting entry carries only its place (`queued`, `{ rev,
+position }`, which every client reads), and what its turn needs (sender, login session, focus,
+orchestrating document, repository) is a row of its own in `chat_queue` (`ChatQueueStore`,
+migration 059, keyed by document, thread and entry), written before the entry says it waits, which
+no client and no earlier release reads, so nothing private rides on an entry and a rollback reads a
+waiting message as an ordinary one. Its turn's start is saved (`queued.started`) before the turn
+runs and its row goes after, so a restart never starts it twice. `Chat.restore` rebuilds the line
+from the entries and their rows (a thread's from its own rows; a thread's reply copied into Chat
+waits only in its thread); `Chat.resume` starts it when a Chat or thread opens again, when a remote
+machine attaches (`plannerAttachments.onChange`), and at startup, when the writer lease's holder
+opens every document with a row, threads included (`chatQueue.channels`, `resumeWaitingChats` in
+`main.ts`). An edit keeps the entry's delivery record true to its new words, as a stored transcript
+is checked against it. A machine that is away, or not yet back in its hand-over
 window, holds the line: nothing starts and nothing is said until one attaches. A stopping process
 (`holdStarts`) starts nothing from the line and says nothing of it; the process that takes over
 starts it. It keeps no new message a running turn cannot take: it answers nothing, so the browser
@@ -562,7 +567,11 @@ sends it again to the next process. Only a message that can no longer be read le
 unstarted, and Chat says why: "chopin did not read @bo's message: this document was archived."
 (`letGoQueued`, called as a document is archived, and silently as it is deleted), or "...: its
 sender can no longer edit this document." (their write access, rechecked as its turn would start,
-`Room.writes`; one that cannot be checked starts). The line keeps the room loaded until its last
+`Room.writes`, `chat/sender-access.ts`: their own login where this process has one, else the
+GitHub App's installation token; when neither can say, the line waits and asks again after
+`LINE_RETRY_MS`, and never lets a message go for want of an answer). A message given to a turn
+that ends as the document is archived is let go at once (`lineClosed`). The line keeps the room
+loaded until its last
 turn ends (`queueHold`). Its sender may change its words in place (`chat:edit-queued`, plain words,
 its files kept) or take it out of the line and the transcript (`chat:cancel-queued`), until its turn
 starts. With no machine attached, or one away, a new message is still refused with the connection's
@@ -723,7 +732,10 @@ answer stands. Other turns are refused: background jobs, turns nobody typed, and
 a turn carrying any answer no person saved in a browser in this process within
 the last hour (`SAVER_TTL_MS`): one an agent gave through `/mcp` or
 `orchestrate`, one a restart handed over, or one whose delivery found no
-Planner. The saver is kept in memory only; the person can still ask in Chat.
+Planner. The saver is kept in memory only; the person can still ask in Chat. A typed message
+waiting in line is unlike a Save: an explicit request, as mail in an outbox, it never expires and
+stays its sender's request when it starts; their access is checked again then (`Room.writes`), and
+one that waited more than a day says when it was sent (_Started … · waited since …_).
 
 `create_document` reuses MCP's draft validation and
 creation transaction (`createDocument` in `apps/server/src/mcp/hosted.ts`),

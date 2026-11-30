@@ -1812,22 +1812,28 @@ something a person did (a Build, a comment), are never preempted. At most 50 mes
 Chat; one more is refused with `queue-full`: "50 messages are already waiting for chopin, so this
 one wasn't added. Send it again once it has answered some."
 
-**What keeps it.** The line is its transcript entries and is saved with them: each waiting entry
-carries its place (`Chat.Entry.queued`) and, on the server only, what its turn needs (its sender,
-their login session, the child in focus, the orchestrating document, the repository). The start of
-its turn is saved before the turn runs, so nothing starts twice. A restart or a deploy's hand-over
-keeps it: a stopping process starts nothing from the line and says nothing of it, and the process
-that takes over opens every document whose saved Chat holds a waiting message and starts it
-(`collaboration.waitingChats`). A Chat closed for any other reason, and opened again, starts its
-line. A machine that is away holds the line until one attaches again, and nothing starts ahead of
+**What keeps it.** The line is saved: each waiting entry carries its place (`Chat.Entry.queued`),
+and what its turn needs (its sender, their login session, the child in focus, the orchestrating
+document, the repository) is kept on the server only, in a store of its own (`chat_queue`), never
+on the entry, so no client and no earlier release reads it. The start of its turn is saved before
+the turn runs, so nothing starts twice. A restart or a deploy's hand-over keeps it: a stopping
+process starts nothing from the line and says nothing of it, and the process that takes over opens
+every document with a waiting message, in Chat or in one of its threads, and starts it. A Chat or
+thread closed for any other reason, and opened again, starts its line. A thread's reply also sent
+to Chat waits, and starts, only in its thread. Its sender's write access is asked again as its turn
+would start: with their own login where this process has one, else with the Chopin App's
+installation token; when neither can say, the line waits and asks again in a while, and never lets
+the message go for that. A machine that is away holds the line until one attaches again, and nothing starts ahead of
 it meanwhile. The line keeps its document loaded until its last turn has ended.
 
 **What lets a message go.** Only a message that can no longer be read leaves the line unstarted,
 and Chat says why, for each sender: archiving the document ("chopin did not read @bo's message:
 this document was archived."), and a sender who can no longer edit the document, whose write access
 is checked again as their message's turn would start ("chopin did not read @bo's message: its
-sender can no longer edit this document."); one that cannot be checked starts. Deleting the
-document deletes the line with it. Its sender can also take their message out themselves (below).
+sender can no longer edit this document."). That is asked with their own login where this process
+has one, and otherwise with the Chopin App's installation token, as just after a restart or for an
+MCP caller; when neither can say, the line waits and asks again in a while, and never lets a
+message go for want of an answer. Deleting the document deletes the line with it. Its sender can also take their message out themselves (below).
 
 **What is still refused.** With no machine attached, or one that is away, a new message is refused
 with the connection's own words (`planner-not-attached`), mid-turn or not: "@mona's machine is
@@ -1970,7 +1976,12 @@ holds its rules:
   never acts with a person's rights. Who saved an answer is kept in memory only,
   and only until a turn takes it, its delivery finds no Planner, or an hour
   after the Save (`SAVER_TTL_MS`), so an answer a restart hands over, or one
-  delivered later, acts for no one either. The person can still ask in Chat.
+  delivered later, acts for no one either. The person can still ask in Chat. A
+  message a person typed to the Planner, waiting in line, is unlike a Save: it is
+  an explicit request, as mail waiting in an outbox is, so it never expires and
+  stays its sender's request when it starts, however long it waited; their write
+  access is checked again then, and one that waited more than a day says when it
+  was sent ([Messages while the Planner works](#messages-while-the-planner-works)).
 - **What it makes.** A top-level document in the creating document's repository,
   with its own Chat, Decisions and Planner session, sharing no transcript with the
   creating one. Its recorded base is the creating document's own (from its MCP
