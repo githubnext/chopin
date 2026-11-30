@@ -567,8 +567,11 @@ export function ProjectSidebar(
 	let switchMode: SidebarMode = decisionsMode ? "decisions" : "projects";
 	// The switch's tabs show the actions and the list beneath them.
 	let panelId = useId();
+	// The archive is a page of Projects with its own way back (All documents), so it names itself
+	// alone, without the switch, as the phone sheet's Archived page does.
+	let switchShown = !!decisions && !!onSidebarModeChange && !archiveMode;
 	let inPanel = (children: ReactNode) =>
-		decisions && onSidebarModeChange
+		switchShown
 			? <SidebarModePanel id={panelId} mode={switchMode}>{children}</SidebarModePanel>
 			: children;
 	let listMode = archiveMode ? "archived" : decisionsMode ? "decisions" : "projects";
@@ -715,7 +718,7 @@ export function ProjectSidebar(
 					</IconButton>
 				</header>
 
-				{decisions && onSidebarModeChange && (
+				{switchShown && decisions && onSidebarModeChange && (
 					<SidebarModeSwitch
 						count={switchCount(decisions)}
 						mode={switchMode}
