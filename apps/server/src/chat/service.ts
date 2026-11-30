@@ -71,7 +71,8 @@ import {
 	renumber,
 	rowOf,
 } from "./message-queue";
-import type { ChatQueueRow } from "../storage/model";
+import type { ChatQueueRow, Lease } from "../storage/model";
+import type { ChatQueueStore } from "../storage/port";
 import { ChatCommandError, ChatMentionError, ChatReferenceError } from "./references";
 import { createJobQueue, finishJob, jobReason, type JobTurn, safeProjection } from "./job-queue";
 import { translateJob } from "./job-translate";
@@ -367,7 +368,7 @@ export function full(chat: Chat): boolean {
  * the Chat: nothing new starts ahead of them.
  */
 function occupied(chat: Chat): boolean {
-	return chat.busy || !!chat.starting || startsHeld || chat.queue.length > 0 || !!chat.lining
+	return chat.busy || !!chat.starting || startsHeld || lineAhead(chat) || !!chat.lining
 		|| !!chat.givingCount;
 }
 
@@ -453,10 +454,16 @@ export type Chat = {
 	queue: Queued[];
 	/** Keeps the room open while anything waits in line, until the last one's turn has ended. */
 	queueHold?: () => void;
-	/** Rows the line was restored with whose entry no longer waits, let go once it is resumed. */
-	staleRows?: ChatQueueRow[];
-	/** A pending look again at a line held because its first sender's access could not be read. */
-	lineRetry?: ReturnType<typeof setTimeout>;
+	/** Rows whose entry no longer waits, let go once the Chat is resumed. */
+	staleRows?: Pick<ChatQueueRow, "thread" | "entryId">[];
+	/**
+	 * Senders whose access could not be read, whose waiting messages are held until `next` (`hold`):
+	 * since when, the current wait between asks, and the timer that asks again.
+	 */
+	heldSenders?: Map<
+		string,
+		{ since: number; delay: number; next: number; timer?: ReturnType<typeof setTimeout> }
+	>;
 	/**
 	 * Set as the document is archived or deleted: no message waits in line from then on, and one
 	 * that would is let go at once (`letGoQueued`), until the document is restored (`reopenLine`).
@@ -681,8 +688,12 @@ export function restore(
 	// that says it waits with no row does not; a row whose entry no longer waits is let go then.
 	let line = fromEntries(restored, rows, thread);
 	for (let entry of line.orphans) leave(entry);
-	// One whose place was not saved before the process stopped shows it again.
-	renumber(line.queue, restored);
+	// A sender whose access could not be read is asked again by this process.
+	for (let entry of restored) {
+		if (!entry.queued?.held) continue;
+		let { held: _held, ...rest } = entry.queued;
+		entry.queued = { ...rest, rev: rest.rev + 1 };
+	}
 	return {
 		initiativePaused,
 		entries: restored,
@@ -987,7 +998,8 @@ export type Room = {
 	/**
 	 * Whether a person may still edit this document, asked as their message waiting in line is about
 	 * to start its turn: `false` lets it go, saying why. `undefined` where it could not be asked: the
-	 * line waits and asks again later (`LINE_RETRY_MS`), and never lets a message go for that.
+	 * sender's messages are held and asked about again later (`hold`), while everyone else's go on;
+	 * none is let go for that before a day has passed.
 	 */
 	writes?: (
 		userId: string,
@@ -1392,33 +1404,53 @@ function lineUp(context: Room, entry: Wire.Entry, item: Queued): void {
 }
 
 /** The thread a Room's line is kept under: its root message id, or empty for the top-level Chat. */
-function lineThread(context: Pick<Room, "threadRoot">): string {
+function lineThread(context: Partial<Pick<Room, "threadRoot">>): string {
 	return context.threadRoot ?? "";
+}
+
+/**
+ * Where a Room's rows are kept, and the writer lease they are written under: its document's own
+ * storage, as its sidecar's, else (a Chat with no document behind it) its authentication's.
+ */
+function lineStore(
+	context: { auth?: Room["auth"]; plan: Room["plan"] },
+): { store: ChatQueueStore; lease: () => Lease } | undefined {
+	let persistence = (context.plan as unknown as {
+		persistence?: { storage?: { chatQueue?: ChatQueueStore }; lease?: () => Lease };
+	})?.persistence;
+	let store = persistence?.storage?.chatQueue ?? context.auth?.storage?.chatQueue;
+	if (!store) return undefined;
+	return { store, lease: () => persistence?.lease?.() as Lease };
 }
 
 /** Saves what an item's turn needs, before its entry says it waits. */
 async function saveRow(context: Room, item: Queued): Promise<void> {
-	await context.auth?.storage?.chatQueue?.put(
-		rowOf(context.room, lineThread(context), item, new Date()),
-	);
+	let line = lineStore(context);
+	await line?.store.put(line.lease(), rowOf(context.room, lineThread(context), item, new Date()));
 }
 
+/** What a row is found by: its Chat's document and thread. */
+type RowContext = Pick<Room, "chat" | "plan" | "room"> & Partial<Pick<Room, "auth" | "threadRoot">>;
+
 /** Lets an item's row go, once its turn has started or it left the line. */
-function dropRow(context: Pick<Room, "auth" | "room" | "threadRoot">, entry: string): void {
+function dropRow(context: RowContext, entry: string): void {
 	void forgetRow(context, entry);
 }
 
 /**
- * Lets an item's row go and resolves once it has, or could not: a message that leaves the line
- * unstarted loses its row before its entry says so, so a stop in between never brings it back.
+ * Lets an item's row go, once its entry says its turn started or it was let go, and resolves once
+ * it has, or could not. The entry is what says whether a message waits, so a row left behind starts
+ * nothing; one that could not be deleted is tried again as the Chat is resumed, or opened again.
  */
-async function forgetRow(
-	context: Pick<Room, "auth" | "room" | "threadRoot">,
-	entry: string,
-): Promise<void> {
-	await context.auth?.storage?.chatQueue?.delete(context.room, lineThread(context), entry).catch(
-		err => console.error("[chat] could not let a waiting message's record go:", err),
-	);
+async function forgetRow(context: RowContext, entry: string): Promise<void> {
+	let line = lineStore(context);
+	if (!line) return;
+	try {
+		await line.store.delete(line.lease(), context.room, lineThread(context), entry);
+	} catch (err) {
+		console.error("[chat] could not let a waiting message's record go:", err);
+		(context.chat.staleRows ??= []).push({ thread: lineThread(context), entryId: entry });
+	}
 }
 
 /** Opens the line of a document restored from the archive again. */
@@ -1433,6 +1465,9 @@ export function reopenLine(chat: Chat): void {
 function joinLine(context: Room, item: Queued): void {
 	let { chat, room, server } = context;
 	chat.queue.splice(placeOf(chat.queue, item, seqOf(chat)), 0, item);
+	// A held sender who sends again is asked about again now.
+	let sender = chat.heldSenders?.get(item.userId);
+	if (sender) sender.next = Date.now();
 	for (let entry of renumber(chat.queue, chat.entries)) {
 		if (entry.id !== item.entry) announce(server, room, entry);
 	}
@@ -1448,7 +1483,7 @@ function unline(context: Room): void {
 	let { chat } = context;
 	chat.lining = Math.max(0, (chat.lining ?? 1) - 1);
 	if (chat.lining || chat.closed || startsHeld) return;
-	if (chat.queue.length > 0) advance(context);
+	if (lineAhead(chat)) advance(context);
 	else if (!chat.busy && !chat.starting) void drain(context);
 }
 
@@ -1487,7 +1522,7 @@ function settleItem(item: Queued): void {
  */
 function advance(context: Room): void {
 	let { chat } = context;
-	if (chat.closed || startsHeld || chat.queue.length === 0) return;
+	if (chat.closed || startsHeld || !lineAhead(chat)) return;
 	if (!chat.busy && !chat.starting) return void drain(context);
 	if (preemptible(chat)) preemptJob(chat);
 }
@@ -1499,7 +1534,7 @@ function advance(context: Room): void {
 export function resume(context: Room): void {
 	let { chat } = context;
 	for (let row of chat.staleRows?.splice(0) ?? []) dropRow(context, row.entryId);
-	if (chat.closed || startsHeld || chat.queue.length === 0) return;
+	if (chat.closed || startsHeld || !lineAhead(chat)) return;
 	chat.queueHold ??= context.hold?.();
 	advance(context);
 }
@@ -1516,14 +1551,9 @@ export async function letGoQueued(
 ): Promise<void> {
 	let { chat, room, server } = context;
 	chat.lineClosed = why;
-	clearTimeout(chat.lineRetry);
-	chat.lineRetry = undefined;
+	releaseAll(chat);
 	let gone = chat.queue.splice(0);
 	if (gone.length === 0) return;
-	if (context.auth) {
-		let rows = { ...context, auth: context.auth };
-		await Promise.all(gone.map(item => forgetRow(rows, item.entry)));
-	}
 	for (let item of gone) {
 		let entry = chat.entries.find(value => value.id === item.entry);
 		if (entry) {
@@ -1546,6 +1576,8 @@ export async function letGoQueued(
 			console.error("[chat] could not say that a waiting message was not read:", err);
 		}
 	}
+	// Each entry says it was let go: its row can go, or be tried again as the Chat opens.
+	for (let item of gone) await forgetRow(context, item.entry);
 }
 
 /**
@@ -1566,8 +1598,8 @@ function place(
 	started: Promise<true | LetGo>,
 ): Placed {
 	let { chat, room, server } = context;
-	let person = chat.queue.find(waiting => !waiting.orchestrated);
-	let earlier = chat.queue.some(waiting => !!waiting.orchestrated);
+	let person = chat.queue.find(waiting => !waiting.orchestrated && !held(chat, waiting));
+	let earlier = chat.queue.some(waiting => !!waiting.orchestrated && !held(chat, waiting));
 	let controller = chat.turnController;
 	let live = chat.busy && !!controller && !controller.signal.aborted;
 	let kept = live
@@ -1653,7 +1685,7 @@ function give(context: Room, message: Given): Promise<Reached> {
 function moveOn(context: Room): void {
 	let { chat } = context;
 	if (chat.closed || startsHeld || chat.lining || chat.givingCount) return;
-	if (!chat.busy && !chat.starting && (chat.queue.length > 0 || chat.waiting.length > 0)) {
+	if (!chat.busy && !chat.starting && (lineAhead(chat) || chat.waiting.length > 0)) {
 		void drain(context);
 	}
 }
@@ -1721,7 +1753,7 @@ async function deliver(
 		}
 	}
 	uncount();
-	if (!chat.closed && !occupied(chat)) {
+	if (!chat.closed && !occupied(chat) && !behindOwn(chat, message.userId)) {
 		startRun(
 			{ ...context, ...(message.invoked ? { invokedBy: message.userId } : {}) },
 			message.handle,
@@ -1811,8 +1843,15 @@ async function unconfirmed(context: Room, id: string): Promise<void> {
 /** How long a closing Chat waits for messages given to its last turn to go into line. */
 const CLOSE_GIVING_MS = 1_000;
 
-/** How long a line held because its first sender's access could not be read waits to ask again. */
-const LINE_RETRY_MS = 30_000;
+/** How long a sender whose access could not be read is held before it is asked again, at first. */
+const HOLD_FIRST_MS = 30_000;
+/** The longest a held sender waits between two asks: each wait doubles up to this. */
+const HOLD_LONGEST_MS = 10 * 60_000;
+/** How long a sender's access may stay unread before their waiting messages are let go. */
+const HOLD_GIVE_UP_MS = 24 * 60 * 60_000;
+
+/** Why a held sender's waiting messages are let go after a day of not knowing. */
+const ACCESS_UNKNOWN = "whether its sender can still edit this document couldn't be checked.";
 
 /** Why a message waiting in line is let go when its sender can no longer edit the document. */
 const NO_ACCESS = "its sender can no longer edit this document.";
@@ -1995,9 +2034,10 @@ export async function invoke(
 			return undefined;
 		}
 		let interrupt = invoked.orchestrated?.interrupt;
-		let idle = !occupied(chat);
+		let own = behindOwn(chat, user.id);
+		let idle = !occupied(chat) && !own;
 		// An orchestrated instruction that interrupts is never given to a turn mid-run.
-		let steer = !idle && !interrupt && canSteer(context) && chat.queue.length === 0
+		let steer = !idle && !interrupt && canSteer(context) && !lineAhead(chat) && !own
 			&& !chat.lining;
 		if (!idle && !steer) {
 			// A stopping process starts no turn and keeps nothing new: its caller asks again, of the
@@ -2075,7 +2115,7 @@ export async function invoke(
 		let waiter = awaiting(chat, invoked.delivered);
 		// A turn it was to be given to may have ended while it was saved, and messages sent before it
 		// may have gone into line meanwhile: it goes behind them.
-		if (steer && (chat.queue.length > 0 || chat.lining)) {
+		if (steer && (lineAhead(chat) || chat.lining || behindOwn(chat, user.id))) {
 			let behind: Queued = {
 				entry: entry.id,
 				handle: user.login,
@@ -2424,8 +2464,11 @@ async function processSend(
 	chat.initiative?.cancel();
 	// A turn that takes messages mid-run is given this one, unless messages already wait in line:
 	// they were sent first, and this one waits behind them.
-	let steer = canSteer(context) && chat.queue.length === 0 && !chat.lining;
-	let idle = !occupied(chat);
+	// One whose sender already has a message in line, held or not, waits behind it: theirs keep
+	// their own order.
+	let own = behindOwn(chat, ws.data.principalId);
+	let steer = canSteer(context) && !lineAhead(chat) && !chat.lining && !own;
+	let idle = !occupied(chat) && !own;
 	// A process that is stopping starts no turn and keeps nothing new, and says nothing: the browser
 	// sends the message again, with the same request id, to the next one. A turn still running that
 	// takes messages is given it, as the process waits for that turn before it hands over.
@@ -2493,7 +2536,10 @@ async function processSend(
 	if (chat.closed) return;
 	// A turn it was to be given to may have ended while it was saved, and messages sent before it
 	// may have gone into line meanwhile: it goes behind them.
-	if (!idle && !item && (chat.queue.length > 0 || chat.lining)) {
+	if (
+		!idle && !item
+		&& (lineAhead(chat) || chat.lining || behindOwn(chat, ws.data.principalId))
+	) {
 		item = {
 			entry: entry.id,
 			handle,
@@ -2606,7 +2652,7 @@ async function processRetry(
 	}
 	if (chat.closed) return refuseClosed(ws, rid);
 	if (chat.busy || chat.starting) return fail(ws, rid, `${PLANNER_NAME} is already replying`);
-	if (chat.queue.length > 0 || chat.lining) {
+	if (lineAhead(chat) || chat.lining) {
 		return fail(
 			ws,
 			rid,
@@ -2689,7 +2735,10 @@ async function processQueued(
 	let item = chat.queue.find(waiting => waiting.entry === message);
 	let entry = chat.entries.find(value => value.id === message);
 	if (!item || !entry) return fail(ws, msg.rid, "this message is no longer waiting");
-	if (item.userId !== ws.data.principalId) {
+	// A message held because its sender's access can't be read may be taken out by any writer, who
+	// reached here with write access; otherwise only its sender changes it.
+	let heldOut = msg.kind === "chat:cancel-queued" && chat.heldSenders?.has(item.userId);
+	if (item.userId !== ws.data.principalId && !heldOut) {
 		return fail(ws, msg.rid, "only the person who sent a message can change it");
 	}
 	if (msg.kind === "chat:cancel-queued") {
@@ -2706,7 +2755,8 @@ async function processQueued(
 			return fail(ws, msg.rid, "could not take the message out", PASSING);
 		}
 		reply(ws, msg.rid, { kind: "chat:cancel-queued", ts: 0, message });
-		dropRow(context, item.entry);
+		if (!chat.queue.some(waiting => waiting.userId === item.userId)) release(context, item.userId);
+		await forgetRow(context, item.entry);
 		item.delivered?.("removed");
 		settleItem(item);
 		broadcast(server, room, { kind: "chat:removed", ts: 0, ids: [message] });
@@ -3014,6 +3064,7 @@ let { job, cancelQueuedJobs, stopAfterPersistenceFailure } = createJobQueue({
 	announce,
 	startRun,
 	shut,
+	lineAhead,
 	MAX_QUEUE,
 });
 export { cancelQueuedJobs, job };
@@ -4404,21 +4455,24 @@ async function drain(
 /**
  * Starts the first message waiting in line as a turn of its own, as its sender's request, after
  * saving that it started, so a restart never starts it twice. One whose sender can no longer edit
- * the document is let go, saying so, and the next is tried. Says `started`; `empty` when nothing
- * waits; `held` when no machine can take it now, or the process is stopping: the line waits, saved,
- * for one (`resume`, or the next process), and nothing starts ahead of it; or `closed` when the
- * Chat closed as it started.
+ * the document is let go, saying so, and the next is tried. One whose sender's access cannot be read
+ * now is held, with every later one of that sender's (`hold`), and the next of anyone else's is
+ * tried: a held message no longer orders the others. Says `started`; `empty` when nothing that may
+ * start waits; `held` when no machine can take it now, or the process is stopping: the line waits,
+ * saved, for one (`resume`, or the next process), and nothing starts ahead of it; or `closed` when
+ * the Chat closed as it started.
  */
 async function startQueued(
 	context: Room,
 	ended?: { job: boolean; outcome: JobOutcome | undefined },
 ): Promise<"started" | "empty" | "held" | "closed"> {
 	let { chat, room, server } = context;
-	while (chat.queue.length > 0) {
-		let item = chat.queue[0]!;
+	for (;;) {
+		let item = chat.queue.find(waiting => !held(chat, waiting));
+		if (!item) return "empty";
 		let entry = chat.entries.find(value => value.id === item.entry);
 		if (!entry) {
-			chat.queue.shift();
+			chat.queue.splice(chat.queue.indexOf(item), 1);
 			reline(context);
 			continue;
 		}
@@ -4430,22 +4484,16 @@ async function startQueued(
 			: true;
 		if (chat.closed) return "closed";
 		if (startsHeld) return "held";
-		if (writes === undefined) {
-			// Who may edit could not be read: the line waits, and asks again in a while.
-			if (chat.lineRetry === undefined) {
-				chat.lineRetry = setTimeout(() => {
-					chat.lineRetry = undefined;
-					resume(context);
-				}, LINE_RETRY_MS);
-				chat.lineRetry.unref?.();
-			}
-			return "held";
-		}
 		// Edited, taken out or started by another call meanwhile: the line is read again.
-		if (chat.queue[0] !== item) continue;
-		chat.queue.shift();
+		if (chat.queue.find(waiting => !held(chat, waiting)) !== item) continue;
+		if (writes === undefined) {
+			// Who may edit could not be read: this sender's messages wait, and the others go on.
+			await hold(context, item);
+			continue;
+		}
+		release(context, item.userId);
+		chat.queue.splice(chat.queue.indexOf(item), 1);
 		if (writes === false) {
-			await forgetRow(context, item.entry);
 			leave(entry);
 			announce(server, room, entry);
 			item.delivered?.("access");
@@ -4454,6 +4502,7 @@ async function startQueued(
 			await postNotice(context, unread(item.handle, NO_ACCESS), undefined, ulid()).catch(err =>
 				console.error("[chat] could not say that a waiting message was not read:", err)
 			);
+			await forgetRow(context, item.entry);
 			continue;
 		}
 		leave(entry, now());
@@ -4469,9 +4518,9 @@ async function startQueued(
 			return "closed";
 		}
 		if (chat.closed) return "closed";
-		// Its start is saved, so a restart does not start it again: its row can go.
-		dropRow(context, item.entry);
 		announce(server, room, entry);
+		// Its start is saved, so a restart does not start it again: its row can go.
+		await forgetRow(context, item.entry);
 		// Its own request, read as it was sent: an MCP caller's or another document's instruction as
 		// written, a person's message as theirs.
 		let { invokedBy: _invokedBy, draft: _draft, ...shared } = context;
@@ -4505,7 +4554,93 @@ async function startQueued(
 		}
 		return "started";
 	}
-	return "empty";
+}
+
+/** Whether an item waits while its sender's access is asked about again (`hold`). */
+function held(chat: Chat, item: Queued): boolean {
+	let sender = chat.heldSenders?.get(item.userId);
+	return !!sender && Date.now() < sender.next;
+}
+
+/**
+ * Whether `userId` already has a message in line, held or not: one more of theirs waits behind it,
+ * so their messages keep their own order whatever happens to the others'.
+ */
+function behindOwn(chat: Chat, userId: string): boolean {
+	return chat.queue.some(item => item.userId === userId);
+}
+
+/** Whether a message waits in line that may start now: one whose sender is not held. */
+function lineAhead(chat: Chat): boolean {
+	return chat.queue.some(item => !held(chat, item));
+}
+
+/**
+ * Holds a sender's waiting messages because whether they may still edit could not be read: none of
+ * theirs starts, in their own order, and the others go on. They are asked about again after
+ * `HOLD_FIRST_MS`, then twice as long each time up to `HOLD_LONGEST_MS`; after `HOLD_GIVE_UP_MS`
+ * still unknown, their messages are let go, saying their access could not be checked.
+ */
+async function hold(context: Room, item: Queued): Promise<void> {
+	let { chat, room, server } = context;
+	let senders = chat.heldSenders ??= new Map();
+	let now = Date.now();
+	let sender = senders.get(item.userId);
+	if (sender && now - sender.since >= HOLD_GIVE_UP_MS) {
+		release(context, item.userId);
+		let gone = chat.queue.filter(waiting => waiting.userId === item.userId);
+		chat.queue = chat.queue.filter(waiting => waiting.userId !== item.userId);
+		for (let waiting of gone) {
+			let entry = chat.entries.find(value => value.id === waiting.entry);
+			if (entry) {
+				leave(entry);
+				announce(server, room, entry);
+			}
+			waiting.delivered?.("access");
+			settleItem(waiting);
+		}
+		reline(context);
+		await postNotice(context, unread(item.handle, ACCESS_UNKNOWN), undefined, ulid()).catch(err =>
+			console.error("[chat] could not say that a waiting message was not read:", err)
+		);
+		for (let waiting of gone) await forgetRow(context, waiting.entry);
+		return;
+	}
+	let delay = sender ? Math.min(sender.delay * 2, HOLD_LONGEST_MS) : HOLD_FIRST_MS;
+	clearTimeout(sender?.timer);
+	let timer = setTimeout(() => resume(context), delay);
+	timer.unref?.();
+	senders.set(item.userId, { since: sender?.since ?? now, delay, next: now + delay, timer });
+	for (let waiting of chat.queue) {
+		if (waiting.userId !== item.userId) continue;
+		let entry = chat.entries.find(value => value.id === waiting.entry);
+		if (!entry?.queued || entry.queued.held) continue;
+		entry.queued = { ...entry.queued, rev: entry.queued.rev + 1, held: true };
+		announce(server, room, entry);
+	}
+}
+
+/** Lets a held sender's messages wait as any others do again: their access was read. */
+function release(context: Pick<Room, "chat" | "server" | "room">, userId: string): void {
+	let { chat, room, server } = context;
+	let sender = chat.heldSenders?.get(userId);
+	if (!sender) return;
+	clearTimeout(sender.timer);
+	chat.heldSenders!.delete(userId);
+	for (let waiting of chat.queue) {
+		if (waiting.userId !== userId) continue;
+		let entry = chat.entries.find(value => value.id === waiting.entry);
+		if (!entry?.queued?.held) continue;
+		let { held: _held, ...rest } = entry.queued;
+		entry.queued = { ...rest, rev: rest.rev + 1 };
+		announce(server, room, entry);
+	}
+}
+
+/** Lets every held sender go, as the Chat closes or its line is let go. */
+function releaseAll(chat: Chat): void {
+	for (let sender of chat.heldSenders?.values() ?? []) clearTimeout(sender.timer);
+	chat.heldSenders = undefined;
 }
 
 async function startNext(
@@ -4520,7 +4655,7 @@ async function startNext(
 	// step.
 	let line = startsHeld || chat.givingCount
 		? "held"
-		: chat.queue.length === 0
+		: !lineAhead(chat)
 		? (chat.lining ? "held" : "empty")
 		: await startQueued(context, ended);
 	if (line === "started" || line === "closed") return;
@@ -4545,7 +4680,7 @@ async function startNext(
 			// Settled while its handoff save was pending: it never runs, and the next one is tried.
 			return startNext(context, ended);
 		}
-		if (chat.queue.length > 0) {
+		if (lineAhead(chat)) {
 			// A person asked while it was handed the Chat: it waits behind the line.
 			chat.waiting.unshift(next);
 			return startNext(context, ended);
@@ -5338,8 +5473,7 @@ export async function close(chat: Chat): Promise<void> {
 	chat.openingOwner = undefined;
 	clearTimeout(chat.lingering);
 	chat.lingering = undefined;
-	clearTimeout(chat.lineRetry);
-	chat.lineRetry = undefined;
+	releaseAll(chat);
 	await Promise.all([chat.sending, chat.running]);
 	// A message given to the turn that ended before it could be handed over goes into line, its row
 	// saved, before the document's last save. One already handed to a machine that does not answer

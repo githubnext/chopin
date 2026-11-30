@@ -1690,9 +1690,9 @@ describe("Chat threads server", () => {
 	});
 });
 
-async function settle(condition: () => boolean): Promise<void> {
+async function settle(condition: () => boolean | Promise<boolean>): Promise<void> {
 	for (let attempt = 0; attempt < 500; attempt++) {
-		if (condition()) return;
+		if (await condition()) return;
 		await Bun.sleep(2);
 	}
 	throw new Error("condition did not become true");
@@ -1772,6 +1772,44 @@ describe("a thread's messages waiting in line", () => {
 		await Chat.close(fresh);
 		// The process that stopped lets its own turn go.
 		release();
+	});
+
+	test("a thread's row that no longer has a waiting message goes when its thread is loaded, though nothing waits there", async () => {
+		let w = await buildWorld({}, { steers: () => false });
+		let alice = w.makeSocket("alice", "U_alice");
+		let rootId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "root",
+			requestId: rootId,
+			to: "room",
+			text: "Root.",
+			ts: 0,
+		});
+		let replyId = crypto.randomUUID();
+		await Threads.sendMessage(w.context, alice.ws, {
+			kind: "chat:send",
+			rid: "reply",
+			requestId: replyId,
+			to: "room",
+			thread: rootId,
+			text: "Just a reply.",
+			ts: 0,
+		});
+		await w.storage.chatQueue.put(w.lease, {
+			channelId: w.channel.id,
+			thread: rootId,
+			entryId: replyId,
+			userId: "U_alice",
+			handle: "alice",
+			createdAt: new Date(),
+		});
+		await Plan.persist(w.plan);
+		let fresh = Chat.restore(structuredClone(w.plan.chat.entries));
+		await Threads.loadLines(Threads.bindTopLevel({ ...w.context, chat: fresh }));
+		await settle(async () => (await w.storage.chatQueue.list(w.channel.id)).length === 0);
+		expect(fresh.childChats!.get(rootId)!.queue).toEqual([]);
+		await Chat.close(fresh);
 	});
 
 	test("a thread's waiting message whose sender can no longer edit is let go when its turn would start, saying why in the thread", async () => {

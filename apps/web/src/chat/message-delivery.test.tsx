@@ -183,3 +183,23 @@ test("a reply a thread also sent to Chat, waiting in its thread's line, offers i
 	let markup = render([copy]);
 	expect(markup).toContain('<span aria-hidden="true">Queued · 1</span>');
 });
+
+test("a message held while its sender's access is checked says so, and any writer may take it out, but only its sender edits it", () => {
+	let held = mine("h", "@chopin from bo", {
+		author: { kind: "member", handle: "bo" },
+		queued: { rev: 2, position: 1, held: true },
+	});
+	let [first] = group([held]);
+	if (first?.kind !== "messages") throw new Error("not a message");
+	let message = first.messages[0]!;
+	expect(messageMenuActions(message, "ana", false, true)).toEqual({
+		delete: false,
+		retry: false,
+		edit: false,
+		cancel: true,
+	});
+	// A reader may not.
+	expect(messageMenuActions(message, "ana", false, false).cancel).toBe(false);
+	let markup = render([held]);
+	expect(markup).toContain('<span aria-hidden="true">Queued · checking access</span>');
+});

@@ -1,5 +1,5 @@
-import type { SQL } from "bun";
-import type { ChatQueueRow, JsonValue } from "../model";
+import type { SQL, TransactionSQL } from "bun";
+import type { ChatQueueRow, JsonValue, Lease } from "../model";
 import type { ChatQueueStore } from "../port";
 
 type Row = {
@@ -44,11 +44,14 @@ export class PostgresChatQueueStore implements ChatQueueStore {
 	constructor(
 		private sql: SQL,
 		private run: <T>(action: string, execute: () => Promise<T>) => Promise<T>,
+		private fence: (sql: TransactionSQL, lease: Lease) => Promise<void>,
 	) {}
 
-	put(input: ChatQueueRow) {
-		return this.run("save a message waiting in line", async () => {
-			await this.sql`
+	put(lease: Lease, input: ChatQueueRow) {
+		return this.run("save a message waiting in line", () =>
+			this.sql.begin(async sql => {
+				await this.fence(sql, lease);
+				await sql`
 				INSERT INTO chat_queue
 					(channel_id, thread, entry_id, user_id, handle, session_id, focus, orchestrated, invoked,
 						repository, created_at)
@@ -66,16 +69,18 @@ export class PostgresChatQueueStore implements ChatQueueStore {
 					focus = excluded.focus, orchestrated = excluded.orchestrated, invoked = excluded.invoked,
 					repository = excluded.repository
 			`;
-		});
+			}));
 	}
 
-	delete(channelId: string, thread: string, entryId: string) {
-		return this.run("let a message waiting in line go", async () => {
-			await this.sql`
+	delete(lease: Lease, channelId: string, thread: string, entryId: string) {
+		return this.run("let a message waiting in line go", () =>
+			this.sql.begin(async sql => {
+				await this.fence(sql, lease);
+				await sql`
 				DELETE FROM chat_queue
 				WHERE channel_id = ${channelId} AND thread = ${thread} AND entry_id = ${entryId}
 			`;
-		});
+			}));
 	}
 
 	list(channelId: string) {

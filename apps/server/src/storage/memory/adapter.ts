@@ -211,14 +211,16 @@ export class MemoryStorage implements StorageAdapter {
 	readonly chatAttachments: ChatAttachmentStore = this.#chatAttachments;
 	readonly #chatQueue = new Map<string, ChatQueueRow>();
 	readonly chatQueue: ChatQueueStore = {
-		put: async row => {
+		put: async (lease, row) => {
+			this.#assertLease(lease);
 			if (!this.#channels.has(row.channelId)) throw new Error("channel is missing");
 			this.#chatQueue.set(
 				JSON.stringify([row.channelId, row.thread, row.entryId]),
 				structuredClone(row),
 			);
 		},
-		delete: async (channelId, thread, entryId) => {
+		delete: async (lease, channelId, thread, entryId) => {
+			this.#assertLease(lease);
 			this.#chatQueue.delete(JSON.stringify([channelId, thread, entryId]));
 		},
 		list: async channelId =>

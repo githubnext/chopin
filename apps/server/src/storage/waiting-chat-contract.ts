@@ -15,7 +15,7 @@ export function waitingChatContract(name: string, factory: StorageFactory) {
 		test("keeps a row per waiting message, lists a document's in order, and lets one go", async () => {
 			let storage = await openedStorage(factory);
 			try {
-				let { channelId } = await userAndChannel(storage);
+				let { channelId, lease } = await userAndChannel(storage);
 				let row = (
 					entryId: string,
 					at: number,
@@ -29,15 +29,18 @@ export function waitingChatContract(name: string, factory: StorageFactory) {
 					createdAt: new Date(1_700_000_000_000 + at),
 					...extra,
 				});
-				await storage.chatQueue.put(row("b", 2, {
-					sessionId: "s",
-					focus: { channelId: "child", title: "Child" },
-					orchestrated: { source: "doc", from: "Whole app" },
-					invoked: true,
-					repository: { id: "R", owner: "o", name: "n", defaultBranch: "main" },
-				}));
-				await storage.chatQueue.put(row("a", 1));
-				await storage.chatQueue.put(row("c", 3, { thread: "root" }));
+				await storage.chatQueue.put(
+					lease,
+					row("b", 2, {
+						sessionId: "s",
+						focus: { channelId: "child", title: "Child" },
+						orchestrated: { source: "doc", from: "Whole app" },
+						invoked: true,
+						repository: { id: "R", owner: "o", name: "n", defaultBranch: "main" },
+					}),
+				);
+				await storage.chatQueue.put(lease, row("a", 1));
+				await storage.chatQueue.put(lease, row("c", 3, { thread: "root" }));
 				let listed = await storage.chatQueue.list(channelId);
 				expect(listed.map(value => [value.thread, value.entryId])).toEqual([
 					["", "a"],
@@ -51,7 +54,15 @@ export function waitingChatContract(name: string, factory: StorageFactory) {
 					invoked: true,
 					repository: { id: "R", owner: "o", name: "n", defaultBranch: "main" },
 				}));
-				await storage.chatQueue.delete(channelId, "", "a");
+				await storage.chatQueue.delete(lease, channelId, "", "a");
+				// A writer whose lease was taken over writes nothing.
+				let stale = { ...lease, fencing: lease.fencing - 1 };
+				await expect(storage.chatQueue.put(stale, row("z", 9))).rejects.toMatchObject({
+					failure: "conflict",
+				});
+				await expect(storage.chatQueue.delete(stale, channelId, "", "b")).rejects.toMatchObject({
+					failure: "conflict",
+				});
 				expect((await storage.chatQueue.list(channelId)).map(value => value.entryId)).toEqual([
 					"b",
 					"c",
@@ -64,7 +75,7 @@ export function waitingChatContract(name: string, factory: StorageFactory) {
 		test("names the unarchived top-level documents with a waiting message, a thread's included", async () => {
 			let storage = await openedStorage(factory);
 			try {
-				let { userId, channelId, repositoryId } = await userAndChannel(storage);
+				let { userId, channelId, repositoryId, lease } = await userAndChannel(storage);
 				let now = new Date("2026-01-03T03:04:05.000Z");
 				let document = (title: string, parentChannelId?: string) =>
 					storage.channels.create({
@@ -82,7 +93,7 @@ export function waitingChatContract(name: string, factory: StorageFactory) {
 				let none = await document("None");
 				let archived = await document("Archived");
 				let put = (target: string, thread = "") =>
-					storage.chatQueue.put({
+					storage.chatQueue.put(lease, {
 						channelId: target,
 						thread,
 						entryId: crypto.randomUUID(),

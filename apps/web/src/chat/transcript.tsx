@@ -410,8 +410,9 @@ function MessageBody(
 	let canThread = !!threads
 		&& (!!threadSummary || threads.canStart)
 		&& !message.streaming && delivery === undefined;
-	let menu = messageMenuActions(message, handle, quietFailures);
+	let menu = messageMenuActions(message, handle, quietFailures, !!markers.canEdit);
 	let changeable = !!queue && menu.edit;
+	let removable = !!queue && menu.cancel;
 	// A message that started, or left the line, while it was open is no longer edited.
 	if (editing && !changeable) setEditing(false);
 	let actions = useRef<ToolbarActions>(null!);
@@ -522,7 +523,7 @@ function MessageBody(
 						</Suspense>
 					)}
 					{menu.retry && <FailedLine reason={failureOf(message)} />}
-					{removeFailed && changeable && (
+					{removeFailed && removable && (
 						<p className="chat-queued-editor-error" role="alert">
 							Couldn't remove it from the queue. {removeFailed}
 						</p>
@@ -554,7 +555,7 @@ function MessageBody(
 					)}
 					<MessageToolbar
 						actions={actions}
-						canCancel={changeable && menu.cancel}
+						canCancel={removable}
 						canDelete={menu.delete}
 						canEdit={changeable && !editing}
 						canRetry={menu.retry}

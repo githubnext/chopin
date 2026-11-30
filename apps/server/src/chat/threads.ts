@@ -204,9 +204,12 @@ async function ensureLoaded(
 			}
 		}
 		state.loaded = true;
-		// Messages a thread kept waiting in line, through a restart, start once it is loaded again.
+		// Messages a thread kept waiting in line, through a restart, start once it is loaded again,
+		// and rows a thread no longer needs go.
 		for (let managed of opened) {
-			if (managed.chat.queue.length > 0) Chat.resume(buildThreadRoom(context, managed, override));
+			if (managed.chat.queue.length > 0 || managed.chat.staleRows?.length) {
+				Chat.resume(buildThreadRoom(context, managed, override));
+			}
 		}
 	})();
 	try {

@@ -726,7 +726,17 @@ export declare namespace Chat {
 	 * why. `rev` grows with every change, so of two copies of the entry the one with the larger
 	 * `rev` is newer, its words included.
 	 */
-	export type Queued = { rev: number; position?: number; started?: number; edited?: number };
+	export type Queued = {
+		rev: number;
+		position?: number;
+		started?: number;
+		edited?: number;
+		/**
+		 * While its sender's access to the document cannot be read: it waits, and no longer orders
+		 * the others, until it can. Any writer may take it out.
+		 */
+		held?: true;
+	};
 
 	/**
 	 * Entries that are no longer in the transcript, saved before this is sent: a failed attempt a

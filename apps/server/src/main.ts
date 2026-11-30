@@ -804,8 +804,11 @@ async function plan(room: Rooms.Room, server: Server<SocketData>): Promise<Servi
 		opened.chat.initiativeEnabled = config.agent && !opened.parentChannelId;
 		if (!opened.parentChannelId && !opened.chat.typists) watchTyping(room, opened);
 		conversationRuntime.wake(opened);
-		// Messages a closed Chat kept waiting in line start once it is open again.
-		if (opened.chat.queue.length > 0 && !opened.chat.queueHold) {
+		// Messages a closed Chat kept waiting in line start once it is open again, and rows it no
+		// longer needs go.
+		if (
+			(opened.chat.queue.length > 0 && !opened.chat.queueHold) || opened.chat.staleRows?.length
+		) {
 			void resumeLine(room.id).catch(err =>
 				console.error("chopin: could not start a document's waiting messages -", err)
 			);
@@ -1257,7 +1260,19 @@ async function resumeLine(channelId: string, threads = false): Promise<void> {
 	let room = Rooms.get(channelId);
 	let opened = room?.plan;
 	if (!room || !opened || opened.chat.closed || opened.parentChannelId) return;
-	if (opened.chat.queue.length === 0 && !threads) return;
+	if (opened.chat.queue.length === 0 && !threads && !opened.chat.staleRows?.length) return;
+	// A document archived while its Chat was closed keeps no line: what waited is let go, saying so,
+	// and never started.
+	let channel = await storage.channels.get(channelId).catch(() => undefined);
+	if (channel?.archivedAt) {
+		if (opened.chat.queue.length > 0) {
+			await Chat.letGoQueued(
+				{ chat: opened.chat, plan: opened, server, room: channelId, auth: hostedAuth },
+				"archived",
+			).catch(err => console.error("chopin: could not let an archived document's line go -", err));
+		}
+		return;
+	}
 	let repository = opened.chat.queue[0]?.repository;
 	if (!repository && threads) {
 		let rows = await storage.chatQueue.list(channelId).catch(() => []);
