@@ -3393,13 +3393,23 @@ describe("Agent connection AI launches on the person's accounts in Chopin", () =
 		await (await older.opening).doDestroy();
 	});
 
-	it("names each provider's account in start, ai and ai-catalog only for a client that offered account-ids, the same until the person replaces it", async () => {
+	it("names each provider's account in start, fork, ai and ai-catalog only for a client that offered account-ids, the same until the person replaces it", async () => {
 		/** Each provider's `account` in a grant, by provider; absent where it carries none. */
 		let named = (grants: { providers: Array<{ provider: string; account?: string }> }) =>
 			Object.fromEntries(grants.providers.map(grant => [grant.provider, grant.account]));
-		for (let offered of [true, false]) {
+		for (
+			let [offered, sent] of [
+				[true, "start"],
+				[true, "fork"],
+				[false, "start"],
+				[false, "fork"],
+			] as const
+		) {
+			let forked = sent === "fork";
 			let { raw, opening, credentials } = await starting(
-				`ai-credentials, ai-catalog${offered ? ", account-ids" : ""}`,
+				`ai-credentials, ai-catalog${offered ? ", account-ids" : ""}${
+					forked ? ", session-forks" : ""
+				}`,
 				async made => {
 					made.state.copilot = "access";
 					await made.credentials.connect("U_member", "openai", {
@@ -3407,8 +3417,9 @@ describe("Agent connection AI launches on the person's accounts in Chopin", () =
 						secret: "sk-member-openai-0123456789",
 					});
 				},
+				forked ? { forkFrom: { session: "parent" } } : {},
 			);
-			let start = await raw.next("start");
+			let start = await raw.next(sent);
 			raw.send({ type: "started", session: start.session });
 			let session = await opening;
 			raw.send({ type: "ai-catalog" });

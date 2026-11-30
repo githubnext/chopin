@@ -187,6 +187,9 @@ const MIGRATIONS = [{
 }, {
 	id: "055_copilot_answers",
 	path: join(import.meta.dir, "migrations/055_copilot_answers.sql"),
+}, {
+	id: "056_ai_placeholder_account",
+	path: join(import.meta.dir, "migrations/056_ai_placeholder_account.sql"),
 }] satisfies Migration[];
 
 /** Navigation shipped as 002 before document slugs claimed that number on main. */

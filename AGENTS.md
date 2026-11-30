@@ -277,9 +277,14 @@ durable.
   A client offering `account-ids` too is told, in each grant's `account`, which connection of the
   person's each provider stands for (`accountId` in `ai/credentials.ts`: an HMAC under a key
   derived from `SESSION_ENCRYPTION_KEY`, the same across launches, refreshes and restarts, new
-  with each connect, replace or remove), and may name a new launch for a list it read under an
-  earlier one only for exactly the same provider and account pairs; only the agent link asks
-  `handOut` for `account`, so a run is handed what it always was.
+  with each connect, replace or remove, except that GitHub Copilot through the person's GitHub
+  sign-in is one account and keeps its id when they go back to it from a token), and may name a
+  new launch for a list it read under an earlier one only for exactly the same provider and
+  account pairs; only the agent link asks `handOut` for `account`, so a run is handed what it
+  always was. Each placeholder keeps the `account` its grant named (migration 056), and a catalog
+  launch is refused `account-changed` once the person's connection of that provider is another,
+  so it only ever lists the models of the connections it names; a launch that runs models reaches
+  the person's accounts as they are when each request is sent.
   An end or a session's close is in force in the
   process the moment it is asked, before storage deletes the rows (`#ending`), while a
   session launch replaced by renewal stays live for a two-minute grace period

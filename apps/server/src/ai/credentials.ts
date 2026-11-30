@@ -126,7 +126,8 @@ export type AiRefusal =
 	| "cancelled"
 	| "restarting"
 	| "busy"
-	| "catalog-only";
+	| "catalog-only"
+	| "account-changed";
 
 /**
  * The credential a placeholder stands for now: `secret` goes in the provider's credential header,
@@ -1189,7 +1190,7 @@ export class AiCredentials {
 		launchDigest: Uint8Array,
 		input: AiLaunch,
 		generation: number | undefined,
-		grants: AiProviderGrant[],
+		grants: AiLaunchGrant[],
 	): AiPlaceholder[] {
 		return grants.map(grant => ({
 			digest: digest(grant.placeholder),
@@ -1200,6 +1201,7 @@ export class AiCredentials {
 			...(input.machineId ? { machineId: input.machineId } : {}),
 			...(input.channelId ? { channelId: input.channelId, generation } : {}),
 			...(input.owner ? { owner: input.owner } : {}),
+			account: grant.account,
 			expiresAt: input.expiresAt,
 		}));
 	}
@@ -1458,7 +1460,8 @@ export class AiCredentials {
 	 * revoked and a document not archived, and its person must still have the provider connected.
 	 * For GitHub Copilot it is what Copilot's model API takes for the person's GitHub token, the token
 	 * itself, while Copilot's answer about it is held. A catalog-only launch (`catalogOnly`) is refused
-	 * every request but a model list (`listing`), before any credential is read.
+	 * every request but a model list (`listing`), before any credential is read, and a model list of a
+	 * connection other than the one its grant named (`account-changed`).
 	 */
 	async authorize(
 		placeholder: string | undefined,
@@ -1501,8 +1504,10 @@ export class AiCredentials {
 	 * archived (`launch-ended`), when its person disconnected the provider (`not-connected`), or
 	 * when the credential it was admitted with, or the one a renewed Copilot token came from, was
 	 * replaced, or removed and connected again (`credential-changed`), whenever that completed
-	 * before the send, and never carries an expired Copilot token or another account's. A sign-in's
-	 * request is sent only with the pair the sign-in has at that last check, which is read with the
+	 * before the send, and never carries an expired Copilot token or another account's. A link's
+	 * catalog launch is refused once the person's connection of the provider is no longer the one its
+	 * grant named (`account-changed`). A sign-in's request is sent only with the pair the sign-in has
+	 * at that last check, which is read with the
 	 * rest and must be the very pair the request was prepared with, its expiry checked on the same
 	 * clock reading as the launch's deadline: one the provider refused since, or that was renewed
 	 * since, is read again and renewed first, and one whose renewal the provider refused for good
@@ -1537,6 +1542,7 @@ export class AiCredentials {
 				return { refused: "launch-ended" };
 			}
 			if (!record) return { refused: "not-connected" };
+			if (this.#otherAccount(found, record)) return { refused: "account-changed" };
 			// The credential that gave a renewed Copilot token must be the one admitted and the one
 			// connected now: a credential connected only while it was renewed is another account's.
 			if (!unchanged(authorized.record, record) || !unchanged(current.record, record)) {
@@ -1608,6 +1614,7 @@ export class AiCredentials {
 	): Promise<AiAuthorized | { refused: AiRefusal }> {
 		let record = await this.#record(found.userId, found.provider);
 		if (!record) return { refused: "not-connected" };
+		if (this.#otherAccount(found, record)) return { refused: "account-changed" };
 		if (record.kind === "subscription") {
 			let renewed = record.rejectedAt ? "ended" : await this.#signedIn(record, fresh);
 			if (renewed === "ended") return { refused: "sign-in-ended" };
@@ -1655,6 +1662,18 @@ export class AiCredentials {
 	async #record(userId: string, provider: AiProvider): Promise<AiCredentialRecord | undefined> {
 		let record = await this.#storage.aiCredentials.get(userId, provider);
 		return record ?? (provider === "github-copilot" ? signIn(userId) : undefined);
+	}
+
+	/**
+	 * Whether `found` is a link's catalog launch whose grant named another of the person's
+	 * connections of its provider than `record`, the one they have now. A catalog launch lists the
+	 * models of the connections its grant names alone, so one the person replaced or removed since
+	 * (a key, a sign-in, a token connected over their GitHub sign-in) is refused, and the link's next
+	 * catalog launch, handed as their accounts change, lists the one they have. A launch that runs
+	 * models reaches the person's accounts as they are when each request is sent.
+	 */
+	#otherAccount(found: AiPlaceholder, record: AiCredentialRecord): boolean {
+		return catalogOnly(found.owner) && found.account !== accountId(this.#accountKey, record);
 	}
 
 	/**

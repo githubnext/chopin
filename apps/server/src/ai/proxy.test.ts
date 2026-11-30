@@ -2181,6 +2181,129 @@ describe("what a launch is given", () => {
 	});
 });
 
+describe("the connections a catalog launch lists", () => {
+	const COPILOT_TOKEN = "ghp_mona_copilot_token_0123456789";
+
+	/** A launch for mona owned as `owner` names: a link's catalog launch, or a session's. */
+	let launchFor = async (world: Awaited<ReturnType<typeof setup>>, owner: string) =>
+		byProvider(
+			(await world.credentials.launch({
+				userId: "U_mona",
+				expiresAt: new Date(world.now().getTime() + 3_600_000),
+				owner,
+			})).grants,
+		);
+	/** Lists `grant`'s models through the proxy, answering with the status and the refusal's code. */
+	let list = async (world: Awaited<ReturnType<typeof setup>>, grant: AiProviderGrant) => {
+		let answered = await world.call(grant, "/models", {
+			headers: { authorization: `Bearer ${grant.placeholder}` },
+		});
+		let body = await answered.json() as { error?: { code?: string } };
+		return [answered.status, body.error?.code];
+	};
+
+	it("lists a key's models only while that key is connected, while a session's launch runs on the key connected now", async () => {
+		let world = await setup();
+		await world.credentials.connect("U_mona", "openai", { kind: "api-key", secret: OPENAI_KEY });
+		let catalog = (await launchFor(world, `${CATALOG_OWNER}link-one`)).openai!;
+		let session = (await launchFor(world, "session:one")).openai!;
+		expect(await list(world, catalog)).toEqual([200, undefined]);
+
+		// Replaced: the catalog launch lists nothing of the new key, and the provider never sees it.
+		await world.credentials.connect("U_mona", "openai", {
+			kind: "api-key",
+			secret: OTHER_OPENAI_KEY,
+		});
+		let sent = world.upstreams.openai.seen.length;
+		expect(await list(world, catalog)).toEqual([410, "account-changed"]);
+		expect(world.upstreams.openai.seen).toHaveLength(sent);
+		expect(await list(world, session)).toEqual([200, undefined]);
+		expect(world.upstreams.openai.seen.at(-1)!.headers.authorization).toBe(
+			`Bearer ${OTHER_OPENAI_KEY}`,
+		);
+
+		// Removed and connected again, even the same key, is another connection.
+		let replaced = (await launchFor(world, `${CATALOG_OWNER}link-two`)).openai!;
+		expect(await list(world, replaced)).toEqual([200, undefined]);
+		await world.credentials.disconnect("U_mona", "openai");
+		expect(await list(world, replaced)).toEqual([403, "not-connected"]);
+		await world.credentials.connect("U_mona", "openai", {
+			kind: "api-key",
+			secret: OTHER_OPENAI_KEY,
+		});
+		sent = world.upstreams.openai.seen.length;
+		expect(await list(world, replaced)).toEqual([410, "account-changed"]);
+		expect(await list(world, catalog)).toEqual([410, "account-changed"]);
+		expect(world.upstreams.openai.seen).toHaveLength(sent);
+		expect(await list(world, session)).toEqual([200, undefined]);
+		let completion = await world.call(session, "/chat/completions", {
+			method: "POST",
+			headers: { authorization: `Bearer ${session.placeholder}` },
+			body: "{}",
+		});
+		expect(completion.status).toBe(200);
+		expect(world.upstreams.openai.seen.at(-1)!.headers.authorization).toBe(
+			`Bearer ${OTHER_OPENAI_KEY}`,
+		);
+	});
+
+	it("lists Copilot's models through the GitHub sign-in only while no token is connected over it, and a token's only while it is", async () => {
+		let world = await setup();
+		let signedIn = (await launchFor(world, `${CATALOG_OWNER}link-one`))["github-copilot"]!;
+		let session = (await launchFor(world, "session:one"))["github-copilot"]!;
+		expect(await list(world, signedIn)).toEqual([200, undefined]);
+
+		expect(
+			(await world.connect(world.mona, "github-copilot", {
+				kind: "api-key",
+				secret: COPILOT_TOKEN,
+			})).status,
+		).toBe(200);
+		let sent = world.upstreams.copilot.seen.length;
+		expect(await list(world, signedIn)).toEqual([410, "account-changed"]);
+		expect(world.upstreams.copilot.seen).toHaveLength(sent);
+		expect(await list(world, session)).toEqual([200, undefined]);
+		expect(world.upstreams.copilot.seen.at(-1)!.headers.authorization).toBe(
+			`Bearer ${COPILOT_TOKEN}`,
+		);
+		let token = (await launchFor(world, `${CATALOG_OWNER}link-two`))["github-copilot"]!;
+		expect(await list(world, token)).toEqual([200, undefined]);
+
+		// Back on the sign-in: its own catalog launch lists it again, the token's lists nothing.
+		await world.credentials.disconnect("U_mona", "github-copilot");
+		sent = world.upstreams.copilot.seen.length;
+		expect(await list(world, token)).toEqual([410, "account-changed"]);
+		expect(world.upstreams.copilot.seen).toHaveLength(sent);
+		expect(await list(world, signedIn)).toEqual([200, undefined]);
+		expect(world.upstreams.copilot.seen.at(-1)!.headers.authorization).toBe(
+			"Bearer ghu_mona_signed_in",
+		);
+	});
+
+	it("refuses a catalog launch's request whose key is replaced while its final handoff reads it", async () => {
+		let world = await setup();
+		await world.credentials.connect("U_mona", "openai", { kind: "api-key", secret: OPENAI_KEY });
+		let catalog = (await launchFor(world, `${CATALOG_OWNER}link-one`)).openai!;
+		let store = world.storage.aiCredentials;
+		let get = store.get.bind(store);
+		let reads = 0;
+		store.get = async (userId, provider) => {
+			// Admitted on the first read; the key is replaced before the handoff reads it again.
+			if (provider === "openai" && ++reads === 2) {
+				await world.credentials.connect("U_mona", "openai", {
+					kind: "api-key",
+					secret: OTHER_OPENAI_KEY,
+				});
+			}
+			return get(userId, provider);
+		};
+		let sent = world.upstreams.openai.seen.length;
+		expect(await list(world, catalog)).toEqual([410, "account-changed"]);
+		expect(reads).toBeGreaterThanOrEqual(2);
+		expect(world.upstreams.openai.seen).toHaveLength(sent);
+	});
+});
+
 describe("which providers a launch is given while they change", () => {
 	/** A world whose Copilot answers about a token as `access` says, held while `hold` is set. */
 	async function changing() {

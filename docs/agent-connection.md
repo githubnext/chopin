@@ -795,6 +795,14 @@ session is one launch, prepared before its `start` or `fork` and carried in `ai`
   person connects, replaces (even with the same key) or removes that provider. GitHub Copilot
   through the person's GitHub sign-in is one account, so it keeps its id when they go back to it
   from a token they connected instead. Without the feature no grant carries `account`.
+- What `account` names is what each grant reaches. A catalog launch (`ai-catalog`) only ever
+  lists the models of the connections its grant names: once the person's connection of a
+  provider is another (replaced, or removed and connected again, or a token connected over their
+  GitHub sign-in or removed from it), its requests for that provider are refused with
+  `account-changed` (410), feature or not, and the link's next `ai-catalog`, sent as their
+  accounts change, lists the connection they have now. A session's launch reaches the person's
+  accounts as they are when each request is sent: a key they replace is used at once, before the
+  `ai` message that names it arrives.
 - A session whose person has no AI account Chopin can use (no Copilot seat and no
   key) is never started: Chopin sends no `start` or `fork` for it, and the turn that
   needed it says why, as a message from such a person is refused. A `start` or `fork`
@@ -844,7 +852,10 @@ from its launches would offer none in the document's composer until a turn has r
   attaches. The proxy serves such a launch each provider's model list (`GET` of `/models` for
   GitHub Copilot, `/v1/models` and `/v1/models/<id>` for the others) and the model catalog, and
   refuses every other request on it, a model call included, with `catalog-only` (403) before it
-  reads any credential. Run each turn on its own session's launch.
+  reads any credential. It lists only the connections it was handed for: a provider the person
+  has since replaced, removed and connected again, or moved between a token and their GitHub
+  sign-in is refused with `account-changed` (410) until the next `ai-catalog`. Run each turn on
+  its own session's launch.
 - A later `ai-catalog` replaces them whole, whenever a session's launch would be replaced: the
   person connects, replaces or removes a provider, a provider refuses one of their keys as
   invalid, GitHub confirms their Copilot seat lost or back, and half an hour before the
@@ -892,9 +903,11 @@ through a catalog launch of the accounts as they are now:
   and `account` pairs, none more and none fewer. It must still list the models through the new
   launch and report what it reads, naming that launch, since an account's models can change
   while the account stays. For a grant with any provider lacking `account`, or with a different
-  set, report nothing until that read, as without the feature. Chopin counts such a report as any
-  naming a launch handed since the person's accounts last changed, so a list kept from an account
-  they have since replaced or removed is never what the client offers.
+  set, report nothing until that read, as without the feature. A list read through a catalog
+  launch is always of the connections its grant names, since that launch is refused any other
+  (`account-changed`). Chopin counts such a report as any naming a launch handed since the
+  person's accounts last changed, so a list kept from an account they have since replaced or
+  removed is never what the client offers.
 
 ### Stream parts
 

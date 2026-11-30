@@ -287,6 +287,11 @@ const REFUSALS: Record<AiRefusal, { status: number; message: string }> = {
 		status: 403,
 		message: "This launch only lists models. Send model requests on a session's own launch.",
 	},
+	"account-changed": {
+		status: 410,
+		message:
+			"This launch lists the models of an account connected in Chopin before it was replaced or removed. List them through the next catalog launch.",
+	},
 };
 
 export type AiProxyOptions = {
