@@ -32,10 +32,10 @@ export function isSubscriptionProvider(value: unknown): value is SubscriptionPro
 export type AiCredentialKind = "api-key" | "github-sign-in" | "subscription";
 
 /**
- * Whether a connected GitHub Copilot can be used: `access`; `none` when GitHub refused its GitHub
- * token a Copilot token saying the account has no Copilot subscription; or `unknown` when Chopin
- * couldn't find out: GitHub couldn't be asked, or neither GitHub's exchange nor Copilot's model API
- * took the token, which says nothing about the subscription.
+ * Whether a connected GitHub Copilot can be used: `access`; `none` when Copilot's model API said the
+ * account can't use Copilot (a 403, "not authorized to use this Copilot feature"); or `unknown` when
+ * Chopin couldn't find out: Copilot couldn't be asked or failed, or refused to authenticate the
+ * token, which says nothing about the subscription.
  */
 export type CopilotAccess = "access" | "none" | "unknown";
 
@@ -63,7 +63,7 @@ export type AiCredentialSummary = {
 	 * time: no launch is given it, and it needs connecting again. Absent while none has.
 	 */
 	rejectedAt?: string;
-	/** For GitHub Copilot: whether it has Copilot access, as GitHub said in the last few minutes. */
+	/** For GitHub Copilot: whether it has Copilot access, as Copilot said in the last half hour. */
 	copilotAccess?: CopilotAccess;
 	unusable?: true;
 	/**

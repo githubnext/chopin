@@ -12,6 +12,7 @@ import { plannerAttachmentContract } from "./planner-attachment-contract";
 import { plannerHoldContract } from "./planner-hold-contract";
 import { plannerModelChoiceContract } from "./planner-model-choice-contract";
 import { plannerCatalogContract } from "./planner-catalog-contract";
+import { copilotAnswerContract } from "./copilot-answer-contract";
 import { chatThreadContract } from "./chat-thread-contract";
 import { plannerCredentialContract } from "./planner-credential-contract";
 import { machineDatabaseContract } from "./machine-database-contract";
@@ -72,6 +73,7 @@ export function storageContract(name: string, factory: Factory): void {
 	plannerCredentialContract(name, factory);
 	machineDatabaseContract(name, factory);
 	aiCredentialContract(name, factory);
+	copilotAnswerContract(name, factory);
 	aiUsageContract(name, factory);
 	deferredTurnContract(name, factory);
 	mcpSessionContract(name, factory);

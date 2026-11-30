@@ -77,11 +77,9 @@ server with no network, given the public model catalog Chopin serves agents (hel
 one copy for the proxy and these lists), Copilot's model list for their account and a stand-in in
 place of every key, exactly as a Planner's runtime is given them through the proxy, so it keeps
 Copilot's models to those the account's list enables and adds the ones only its list has.
-Copilot's list is the body of the `GET /models` the access check already reads for a GitHub token
-Copilot takes itself (read with the headers Atomic reads it with), kept with GitHub's answer and
-never sent to the browser; for a Copilot token GitHub gave, it is read from the account's own
-Copilot host with that token, under the same rules as the proxy's sends, and a body that carries
-the token is dropped. Copilot is left out of the list until its list has been read, as a Planner
+Copilot's list is the body of the `GET /models` the access check already reads with the GitHub
+token (read with the headers Atomic reads it with), kept with Copilot's answer and never sent to
+the browser; a body that carries the token is dropped. Copilot is left out of the list until its list has been read, as a Planner
 leaves it out. The list is computed when someone opens a document, held per person for two
 minutes, computed again behind the one held for half an hour after that, and dropped when their
 credentials change; a composer that would wait more than 400 ms for it is told it once it is
@@ -876,22 +874,20 @@ told. Only the key that was sent is marked, so a refusal
 that arrives after the key was replaced leaves the replacement as it is, and a rate
 limit or a refusal of one model marks nothing. GitHub Copilot is always listed and usable through the person's
 current GitHub sign-in, with nothing saved, until they connect a token instead,
-which the AI accounts page offers whatever GitHub said of the sign-in, a seat
+which the AI accounts page offers whatever Copilot said of the sign-in, a seat
 included (a token of another GitHub account, whose Copilot plan may offer other
-models); removing that token returns them to the sign-in, and `check` asks GitHub
+models); removing that token returns them to the sign-in, and `check` asks Copilot
 about whichever is theirs. Connecting and disconnecting need a
 signed-in browser login and Chopin's own `Origin`. A key is 8 to 4096 printable
 characters with no spaces. An OpenAI or Anthropic key is first checked with one
 request to that provider (`GET /v1/models`) and saved only when the provider
 accepts it: a refusal (401 or 403) is answered 422 with the provider's name, and
 a provider that can't be asked 502, and either leaves any key already connected
-as it was. A GitHub Copilot token is first asked of GitHub as a launch asks (see
-GitHub Copilot below) and saved when GitHub exchanges it, Copilot's model API
-takes it, or GitHub says its account has no Copilot subscription (listed with
-`copilotAccess: "none"`). One GitHub refused to exchange (a 4xx, for neither the
-account's subscription nor its rate limit) and Copilot's model API refused too
-(401 or 403) is answered 422, and one that couldn't be asked 502; either leaves
-the sign-in, or the token connected before, as it was. A saved key is stored encrypted with AES-GCM under a key
+as it was. A GitHub Copilot token is first asked of Copilot's model API (see
+GitHub Copilot below) and saved when Copilot takes it, or says its account can't
+use Copilot (listed with `copilotAccess: "none"`). One Copilot refuses to
+authenticate (401) is answered 422, and one that couldn't be asked 502; either
+leaves the sign-in, or the token connected before, as it was. A saved key is stored encrypted with AES-GCM under a key
 derived from `SESSION_ENCRYPTION_KEY`, bound to its person and provider
 (`ai_credentials` in [Storage](storage.md)). One the server can no longer open, such as
 one saved under an encryption key since replaced, is listed `unusable: true`
@@ -985,18 +981,18 @@ last check, only while all of this holds: that read found the very credentials
 the launch was prepared with, each refused as invalid or not as it was then; none of
 the person's credentials was connected, replaced, removed or refused as invalid since
 (storage counts each such write in memory as it commits, which one process under the
-writer lease makes exact); GitHub has given
-no answer of the other kind about the same Copilot account since the launch
+writer lease makes exact); Copilot has given
+no answer of the other kind about the same account since the launch
 asked (see GitHub Copilot below); the launch's machine is not revoked, its
 document is open in the same generation, and every placeholder it stored is still
-there; and neither the launch's deadline nor that of the Copilot token it is given
-Copilot for has come, both read on one clock reading. A launch past its deadline, whose
+there; and neither the launch's deadline nor that of the Copilot answer it is given
+Copilot on has come, both read on one clock reading. A launch past its deadline, whose
 machine was revoked or document archived while it was prepared, restored since or not,
 or whose placeholders went with the machine's (a machine that must be paired again,
 which ends its launches without revoking it), takes its placeholders back and is given
 nothing (`ended`), never a provider without its stored grant. Any other change, a Copilot
-token that expired while the placeholders were written among them, takes them back and prepares the
-launch afresh, asking GitHub again, at most three times, keeping every key that is still usable: a
+answer that lapsed while the placeholders were written among them, takes them back and prepares the
+launch afresh, asking Copilot again, at most three times, keeping every key that is still usable: a
 seat refused meanwhile withholds Copilot alone, and a key added meanwhile is
 given. The launch's machine and document are read again when a cutoff completed
 while the final reads were made, so a machine revoked or a document archived after
@@ -1016,11 +1012,11 @@ grants stores nothing and starts no runner: `handOut` refuses it (see
 **No AI account.** Under `HARNESS=remote`, before a person's message to the
 Planner (or their Retry) starts a turn, Chopin reads what a launch for them
 would be given (`AiCredentials.available`: the same reading as a launch, with
-GitHub's answer about Copilot access kept a few minutes and nothing stored). A
+Copilot's answer about access held for up to half an hour and nothing stored). A
 person with no Copilot access and no API key is refused with `no-ai-account`
 before anything is saved, told privately that chopin needs an AI account, with
-a link to AI accounts, and their words return to the composer. Where GitHub
-couldn't be asked about their Copilot access or said nothing about it (`unknown`,
+a link to AI accounts, and their words return to the composer. Where Copilot
+couldn't be asked about their access or said nothing about it (`unknown`,
 see GitHub Copilot below), or their sign-in couldn't be read,
 and they have no key, the same refusal says the check couldn't finish and to
 send it again, never that they have no subscription. Accounts that keep
@@ -1039,11 +1035,11 @@ launch is someone else's or the same person's, before it reads any credential.
 So a placeholder copied out of one launch, onto the same runner or elsewhere,
 reaches nothing.
 
-| Provider         | Base URL                            | Key variable           | Sent to                                                                                                                                      | Credential header |
-| ---------------- | ----------------------------------- | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | ----------------- |
-| `github-copilot` | `<origin>/api/v1/ai/github-copilot` | `COPILOT_GITHUB_TOKEN` | a Copilot token to the account's Copilot host, else `https://api.githubcopilot.com`; a GitHub token to `https://api.githubcopilot.com` alone | `Authorization`   |
-| `openai`         | `<origin>/api/v1/ai/openai/v1`      | `OPENAI_API_KEY`       | `https://api.openai.com`                                                                                                                     | `Authorization`   |
-| `anthropic`      | `<origin>/api/v1/ai/anthropic`      | `ANTHROPIC_API_KEY`    | `https://api.anthropic.com`                                                                                                                  | `x-api-key`       |
+| Provider         | Base URL                            | Key variable           | Sent to                                                                    | Credential header |
+| ---------------- | ----------------------------------- | ---------------------- | -------------------------------------------------------------------------- | ----------------- |
+| `github-copilot` | `<origin>/api/v1/ai/github-copilot` | `COPILOT_GITHUB_TOKEN` | the person's GitHub token itself, to `https://api.githubcopilot.com` alone | `Authorization`   |
+| `openai`         | `<origin>/api/v1/ai/openai/v1`      | `OPENAI_API_KEY`       | `https://api.openai.com`                                                   | `Authorization`   |
+| `anthropic`      | `<origin>/api/v1/ai/anthropic`      | `ANTHROPIC_API_KEY`    | `https://api.anthropic.com`                                                | `x-api-key`       |
 
 **The credential proxy.** `/api/v1/ai/<provider>/…` serves each provider's model
 API and nothing else on its host (`ROUTES` in `apps/server/src/ai/proxy.ts`):
@@ -1063,18 +1059,18 @@ same launch's credential in `x-chopin-launch`. The proxy drops these headers,
 the caller's cookies and forwarding headers, and reads the body. A request that
 also carries any launch's placeholder in a header the proxy drops (`Referer`,
 `Cookie`, `Forwarded` and the like), in its value or in its name, is refused with
-`dropped-header` (400) rather than sent without it. Then, at the final handoff, it takes the next Copilot token for one
-that expired meanwhile, reads the launch, its machine, its document and the
+`dropped-header` (400) rather than sent without it. Then, at the final handoff, it asks Copilot
+again about a GitHub token whose answer lapsed meanwhile, reads the launch, its machine, its document and the
 person's credential again together, and builds the whole request. Last, with
 nothing awaited between that check and the send: when a cutoff (a launch ended, a
 machine revoked, a document archived, a credential connected, replaced or removed)
 completed while those reads were pending, it reads them again; the launch must
-not have reached its deadline by then; and a Copilot token whose deadline came
-while the request was built is renewed and the request built again. The transport
-that submits the request is handed the launch's and the token's deadlines and
-checks them on the clock reading it takes the request at: a launch past its
-deadline then is refused, and a token past its own is renewed and the whole check
-made again. Storage counts each cutoff in memory as it commits, before its caller
+not have reached its deadline by then; and a Copilot answer that lapsed while the
+request was built is asked again and the request built again. The transport that
+submits the request is handed the launch's deadline and the Copilot answer's and
+checks them on the clock reading it takes the request at: a launch past its deadline
+then is refused, and an answer past its own is asked again and the whole check made
+again. Storage counts each cutoff in memory as it commits, before its caller
 hears so, which one process under the writer lease makes exact while it holds the
 lease. Each cutoff is written under the writer lease, checked in its own
 transaction as other fenced writes are, so a process that no longer holds the lease
@@ -1084,11 +1080,11 @@ miss. A successor's cutoffs are not counted by the process it took over from, so
 process sends nothing once its lease is released, lost or past its deadline
 (`restarting`, 503), and nothing for a request its hand-over abandoned
 (`cancelled`, 499); a request already sent is not recalled. So a launch ended, a machine revoked or a document archived before
-the send, during a Copilot renewal or a pending read included, sends nothing
+the send, while Copilot was asked again or a read was pending included, sends nothing
 (`launch-ended`), nor does a provider disconnected (`not-connected`), a
 credential replaced, or removed and connected again, since the request was
-admitted, or a renewed Copilot token that came from a credential other than both
-the one admitted and the one connected at the send (`credential-changed`), and
+admitted, or a Copilot answer asked again about a credential other than both the
+one admitted and the one connected at the send (`credential-changed`), and
 the provider never sees a key its person no longer has, nor another account's. A request already handed to the provider when a
 cutoff completes was sent once and is answered. It puts the real credential of
 the person the launch runs for in the one header the provider takes, and sends
@@ -1122,85 +1118,101 @@ too) when cutoffs kept completing while the final check read, three times
 running, and `unrecorded` (503, sent again too) when the request could not be
 recorded before it was sent (see Usage below).
 
-**GitHub Copilot.** Copilot's model API takes a Copilot token, which GitHub
-exchanges a GitHub token for (`GET /copilot_internal/v2/token` on
-`api.github.com`), or, as Copilot's own CLI sends one, a GitHub token itself.
-Chopin asks with the person's current GitHub user token for a GitHub sign-in or
-the token they connected as an `api-key`. It makes the exchange first, and when
-GitHub gives a Copilot token it sends Copilot only that, never the GitHub token.
-GitHub exchanges only the tokens of Copilot's own clients, so it refuses a
-GitHub App's user token (a Chopin sign-in's), another app's OAuth token and a
-personal access token, a seat-holder's included: a plain-text 403 page for the
-first two, a 404 for a fine-grained token. Then Chopin asks Copilot's model API
-whether it takes the GitHub token itself (`GET https://api.githubcopilot.com/models`
-with `Authorization: Bearer` and `Copilot-Integration-Id: copilot-developer-cli`,
-the integration Copilot's CLI is), and when it does, the proxy sends that GitHub
-token, in `Authorization: Bearer` with that integration id in place of any the
-agent sent, to `https://api.githubcopilot.com` and no other host, never to one a
-Copilot token names (`COPILOT_MODEL_API` and `COPILOT_RAW_TOKEN_HEADERS` in
-`apps/server/src/ai/copilot.ts`). Whichever token is sent is taken out of what is
-passed back, as any credential is, and is never logged. It
-holds a Copilot token until a minute before it expires, and five minutes at
-most, then asks for the next; Copilot taking a GitHub token itself is relied on
-for 30 minutes, as a Copilot token's life, and held as long as one. It never
-sends one past its expiry: a token GitHub
-gives already expired, or that expires while GitHub answers, is taken as GitHub
-not answering (`copilot-unavailable`), and one that expires while a request's
-body arrives, or while the request is built, is replaced by the next before the request is sent; when GitHub names the account's own Copilot host
-(`endpoints.api`, a `githubcopilot.com` host) the proxy sends its Copilot token there. A GitHub
+**GitHub Copilot.** Chopin reaches Copilot the way Copilot's own CLI and Atomic
+do: with the person's GitHub token itself, never a Copilot token from GitHub's
+API. That token is the person's current GitHub user token for a GitHub sign-in,
+or the token they connected as an `api-key`. The proxy sends it in
+`Authorization: Bearer`, with `Copilot-Integration-Id: copilot-developer-cli` (the
+integration Copilot's CLI is) in place of any the agent sent, to
+`https://api.githubcopilot.com` and no other host (`COPILOT_MODEL_API` and
+`COPILOT_RAW_TOKEN_HEADERS` in `apps/server/src/ai/copilot.ts`). It is taken out
+of what is passed back, as any credential is, and is never logged. A GitHub
 sign-in's token comes from the paired machine's own GitHub authorization when
 the launch runs on the person's own machine, else from their live browser
-login, each refreshed by Chopin before it expires. No runner sees either token.
-A launch whose person has no live login Chopin can read gets no Copilot
-placeholder, and a placeholder handed out before is refused with
-`sign-in-unavailable`.
+login, each refreshed by Chopin before it expires. No runner sees it. A launch
+whose person has no live login Chopin can read gets no Copilot placeholder, and
+a placeholder handed out before is refused with `sign-in-unavailable`.
 
-A GitHub sign-in is not Copilot access. A Copilot token given, or the GitHub
-token taken by Copilot's model API, is `access`. `none`, which is not an error,
-is only GitHub saying the account has no Copilot subscription: an exchange
-refused with a JSON body whose `error_details.notification_id` is
-`no_copilot_access`, `not_signed_up` or `subscription_ended`, as GitHub tells
-Copilot's own clients. Anything else is `unknown`, which says nothing about the
-account and records no seat lost: GitHub or Copilot not answering, a refusal for
-GitHub's rate limit (a 429, or a 403 with `Retry-After` or
-`X-RateLimit-Remaining: 0`, after which Copilot's model API is not asked), and a
-token neither takes (any other refusal of the exchange, then any refusal by
-Copilot's model API). The AI accounts page shows `unknown` as a check that
-couldn't be done, made again when the page is next opened, with _Use a token
-instead_ for a sign-in, and never as no subscription. The list and the
-connect answer carry it as `copilotAccess`, from an answer at most five minutes
-old (`unknown` is never held); `POST /api/ai/credentials/github-copilot/check` asks GitHub again at once.
-Every answer GitHub gives, to the list, a check as the AI accounts page opens, a launch or a proxied
-request, is recorded against the account it is about: the person's GitHub
-sign-in, whichever of its tokens asked (a browser login's or a paired
-machine's), or a token they connected instead, which is another account. Answers
-are ordered by when they completed, not when they were asked, and a failure to
-ask is no answer. GitHub decides an answer before Chopin has it, so one that
-completes after an answer of the other kind about the same account that was asked
-later (the two crossed) may have been decided first: neither is settled, an answer held
-that the late one contradicts is dropped, and GitHub is asked again, at most three times. Until
-it answers a question put after both, the check is unfinished (`unknown`), never either answer,
-so a retry GitHub can't answer never leaves a disputed refusal on the page. An answer is used
-again only for the account and the token it was asked for together, so a sign-in never takes
-what GitHub said of the same token connected instead. An answer held for one token of an account is dropped once a
-newer one of the other kind completes for the same account, so a seat lost in one
-session is not shown as there in another, and a seat back is shown in all once
-GitHub says so; a separately connected account keeps its own. A launch whose
-Copilot answer GitHub has contradicted since it asked, about the same account,
-asks again before it publishes. An answer of the other kind than the last one GitHub
-gave about the account (a seat confirmed lost, or back), or either kind once a crossing
-disputed the last one, tells the person's lasting
-launches, which are prepared again; the same answer again, and no answer, tell no one.
-Each launch that runs models asks GitHub afresh (a catalog launch takes an answer held for the
-same account and token, as the proxy does) and gets a Copilot placeholder only for
-`access`: `none` withholds it as `no-copilot-access`, and `unknown` as
-`copilot-unavailable`, which a later launch may not meet. A person who loses
-access stops getting Copilot in later launches, and a placeholder handed out
-before is refused with `no-copilot-access` once Chopin asks for its next Copilot
-token. A refusal withholds only Copilot: API keys alone are enough, so a person
-with only an OpenAI or Anthropic key, or whose sign-in has no Copilot access,
-gets those, and a person with nothing usable gets no placeholder at all, never
-one that would only fail.
+Chopin asks no question of GitHub's API about Copilot, so nothing it does about
+Copilot counts against the person's GitHub rate limit, which their other tools
+share. One question to Copilot's model API, its model list
+(`GET https://api.githubcopilot.com/models` with the token, as above), says both
+whether the account can use Copilot and which models it offers:
+
+| Copilot answers                                                                                    | Access    | What happens                                                                                              |
+| -------------------------------------------------------------------------------------------------- | --------- | --------------------------------------------------------------------------------------------------------- |
+| 200                                                                                                | `access`  | The token is used, and the list is kept for the person's composer                                         |
+| 403 saying `not authorized to use this Copilot feature`, not for its rate limit                    | `none`    | No Copilot subscription, or one that doesn't allow this: Copilot is withheld as `no-copilot-access`       |
+| 401                                                                                                | `unknown` | Copilot won't authenticate the token: withheld as `copilot-unavailable`, never said to be no subscription |
+| 429, a 403 with `Retry-After` or `X-RateLimit-Remaining: 0`, any other 403 or status, or no answer | `unknown` | The check couldn't be done: withheld as `copilot-unavailable`, which a later launch may not meet          |
+
+The answer is held for 30 minutes and asked again a minute before it lapses, as
+Atomic holds what it read of an account, and it is kept in storage
+(`copilot_answers`, by a SHA-256 of the token and its account, never the token),
+so a restart asks again only once it lapsed (or at once for an account whose
+answers crossed, which storage keeps neither of). Writes about one token land in
+the order they were made, and a stopping process waits for them before it lets
+go of the writer lease. Launches never ask before they
+start: each takes the answer held. Copilot is asked again sooner only when the
+AI accounts page checks (`POST /api/ai/credentials/github-copilot/check`), a
+token is connected, a launch is prepared again because the person's accounts
+changed while it was prepared, or a request's answer lapsed while it was sent,
+and when Copilot refuses a request the proxy sent with the token (401, or a 403
+that isn't a rate limit), once the answer held is a minute old: that is how a
+seat removed or a token revoked is noticed. A question Copilot couldn't answer is
+held until its `Retry-After` or rate-limit reset (an hour at most), or for a
+minute where it said nothing or named a time already past (five for a token it
+refused to authenticate). Nothing asks it meanwhile but those sooner questions,
+which ask again at once, and once Copilot named the time, not even those. While it can't be asked, the access it last
+confirmed for the same account and token, held or kept in storage, stands, for up
+to a day after that answer lapsed, and for a token the account has just been
+given (a sign-in's renewed token, a paired machine's) the latest confirmed for
+another of its tokens, so Copilot failing to answer doesn't take Copilot away
+from a person who has it. Nothing stands once Copilot has since said the account
+can't use Copilot, and nothing for a token Copilot refused to authenticate, on
+its check or on a request sent with it (a 401); a request refused with a 403
+leaves that to Copilot's next answer about the account. Once Copilot answers
+about the account after a question it couldn't answer withheld Copilot from one
+of its tokens (other than one it refused to authenticate, which only its own
+answer settles), the person's lasting launches are told and prepared again. A link's catalog
+launch that Copilot was withheld from because Copilot couldn't be asked is
+prepared again a minute later, then two, four, eight and sixteen, and handed to
+the client only once it gives something new.
+
+A GitHub sign-in is not Copilot access. The AI accounts page shows `unknown` as
+a check that couldn't be done, made again when the page is next opened, with
+_Use a token instead_ for a sign-in, and never as no subscription. The list and
+the connect answer carry the access as `copilotAccess`, from an answer at most
+30 minutes old. Every answer Copilot gives, to the list, a check as the AI
+accounts page opens, a launch or a proxied request, is recorded against the
+account it is about: the person's GitHub sign-in, whichever of its tokens asked
+(a browser login's or a paired machine's), or a token they connected instead,
+which is another account. Answers are ordered by when they completed, not when
+they were asked, and a failure to ask is no answer. Copilot decides an answer
+before Chopin has it, so one that completes after an answer of the other kind
+about the same account that was asked later (the two crossed) may have been
+decided first: neither is settled, an answer held that the late one contradicts
+is dropped, and Copilot is asked again, at most three times. Until it answers a
+question put after both, the check is unfinished (`unknown`), never either
+answer, so a retry Copilot can't answer never leaves a disputed refusal on the
+page. An answer is used again only for the account and the token it was asked
+for together, so a sign-in never takes what Copilot said of the same token
+connected instead. An answer held for one token of an account is dropped once a
+newer one of the other kind completes for the same account, so a seat lost in
+one session is not shown as there in another, and a seat back is shown in all
+once Copilot says so; a separately connected account keeps its own. A launch
+whose Copilot answer has been contradicted since it asked, about the same
+account, asks again before it publishes. An answer of the other kind than the
+last one Copilot gave about the account (a seat confirmed lost, or back), or
+either kind once a crossing disputed the last one or a question Copilot couldn't
+answer withheld it for that token, tells the person's lasting launches, which are
+prepared again; the same answer again, and no answer, tell no one. A launch gets a Copilot placeholder only for `access`. A person who
+loses access stops getting Copilot once the answer held is asked again, and a
+placeholder handed out before is refused with `no-copilot-access` from then on.
+A refusal withholds only Copilot: API keys alone are enough, so a person with
+only an OpenAI or Anthropic key, or whose sign-in has no Copilot access, gets
+those, and a person with nothing usable gets no placeholder at all, never one
+that would only fail.
 
 **Model lists.** A provider's model list is an ordinary request through the
 proxy (Copilot's account `GET /models`, OpenAI's and Anthropic's `/v1/models`).
@@ -1280,8 +1292,8 @@ variable, and what was withheld. A launch that would be given no provider is nev
 handed out, so no agent starts on anything but the person's own accounts in Chopin,
 and the machine owner's own sign-ins and keys are never used in their place, on a
 shared machine or the person's own: `handOut` throws `AiLaunchRefused` with
-`no-ai-account` (and, where GitHub couldn't be asked about the person's Copilot
-access and they have no key, that the check couldn't finish, never that they have no
+`no-ai-account` (and, where Copilot couldn't be asked about the person's access
+and they have no key, that the check couldn't finish, never that they have no
 subscription), or with `launch-ended` when the launch's document was archived, its
 machine revoked or its grants ended with the machine's before it was handed out. A
 launch Chopin could not prepare because the person's accounts kept changing (503) fails
@@ -1321,10 +1333,11 @@ for (`owner`: `run:<id>`, `session:<id>` or `link:<id>`), which ends it (see bel
   so the composer offers them when someone opens the document: its runner reads each provider's
   model list and the model catalog with it, and nothing else. It is catalog-only: the proxy
   refuses every other request on it, a model call included, with `catalog-only` (403) before it
-  reads a credential. Unlike a session's, it takes GitHub's answer about the account's Copilot
-  access held for the same account and token, as the proxy's own requests do, instead of asking
-  GitHub again, under the same checks before its grants are published; it asks again when it is
-  prepared again for a change. Chopin asks that question itself as a machine starts the document's
+  reads a credential. Like a session's, it takes Copilot's answer about the account's access
+  held for the same account and token, as the proxy's own requests do, instead of asking Copilot
+  again, under the same checks before its grants are published. One an account was withheld from
+  for a question nobody answered (`copilot-unavailable`) is prepared again a minute later, and
+  handed to the client only once it gives other providers. Chopin asks that question itself as a machine starts the document's
   Planner (with the machine's own token, its owner admitted again), so the answer is held by the
   time the Planner attaches and asks. The log says how long each catalog launch took and which step took
   it (the document, the accounts, the GitHub token, Copilot's answer, held or asked, storing and the
@@ -1395,10 +1408,9 @@ launch's later requests itself. A provider's own refusal, a 401 among them, and 
 stand-in the agent got wrong on a live launch end nothing. A Chopin from before this
 route answers it 404, and the relay then takes only `launch-ended` at its word.
 
-A Copilot agent sends `Copilot-Integration-Id: vscode-chat`, the header of an editor's
-sign-in, for the exchanged Copilot token Chopin sends Copilot; when Chopin sends a GitHub
-token Copilot takes itself instead, the proxy replaces it with `copilot-developer-cli`,
-Copilot's CLI's (see GitHub Copilot above). Each request a launch's
+A Copilot agent may send `Copilot-Integration-Id: vscode-chat`, the header of an editor's
+sign-in; since Chopin sends Copilot a GitHub token itself, the proxy replaces it with
+`copilot-developer-cli`, Copilot's CLI's (see GitHub Copilot above). Each request a launch's
 placeholder sends is recorded against that launch (see Usage above).
 
 **What the proxy guarantees, and what it does not.** The cutoffs (an end, a

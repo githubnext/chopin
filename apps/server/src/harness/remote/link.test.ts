@@ -2785,7 +2785,7 @@ describe("Agent connection AI launches", () => {
 	async function attachedForCatalog(
 		features: string,
 		made = launches(),
-		hooks: { catalogChanged?: AgentHooks["catalogChanged"] } = {},
+		hooks: { catalogChanged?: AgentHooks["catalogChanged"]; aiRetryMs?: number } = {},
 	) {
 		let { auth, channel } = await linkAuth();
 		let catalogs: Array<{ userId: string; machineId?: string; channelId: string; linkId: string }> =
@@ -2955,6 +2955,44 @@ describe("Agent connection AI launches", () => {
 		expect(closing.ended).toEqual(["catalog-1"]);
 		expect(closing.held).toEqual([]);
 		expect(closing.raw.messages.filter(message => message.type === "ai-catalog")).toEqual([]);
+	});
+
+	it("prepares the catalog launch again while Copilot couldn't be asked, handing the client nothing new until the account is given", async () => {
+		let unanswered = await attachedForCatalog("ai-credentials, ai-catalog", launches(), {
+			aiRetryMs: 20,
+		});
+		let catalog = unanswered.ai.catalog!;
+		let asked = 0;
+		unanswered.ai.catalog = async input => {
+			if (++asked <= 3) {
+				throw new AiLaunchRefused("no-ai-account", [{
+					provider: "github-copilot",
+					reason: "copilot-unavailable",
+				}], true);
+			}
+			return catalog(input);
+		};
+		let handed = () =>
+			unanswered.raw.messages.filter(message => message.type === "ai-catalog").map(message =>
+				message.ai
+			);
+		unanswered.raw.send({ type: "ai-catalog" });
+		await until(() => handed().length === 2, 1_000);
+		// The retries that found the same answer handed the client nothing.
+		expect(asked).toBe(4);
+		expect(handed()).toEqual([
+			{ providers: [], withheld: [{ provider: "github-copilot", reason: "copilot-unavailable" }] },
+			expect.objectContaining({
+				providers: [expect.objectContaining({ provider: "github-copilot" })],
+				withheld: [],
+			}),
+		]);
+		// Once given, it is prepared again only before it expires.
+		await Bun.sleep(100);
+		expect(asked).toBe(4);
+		expect(handed()).toHaveLength(2);
+		unanswered.raw.send({ type: "detach" });
+		await unanswered.raw.closed;
 	});
 
 	it("hands no catalog launch to a client that did not offer ai-catalog, or ai-credentials, and takes an ask without the feature as a protocol violation", async () => {

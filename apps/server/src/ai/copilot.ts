@@ -3,49 +3,45 @@ import {
 	copilotClientHeaders,
 } from "@bastani/atomic-ai/api/github-copilot-headers";
 
-/** GitHub's API origin, which exchanges a GitHub token for a Copilot token. */
-export const GITHUB_API = "https://api.github.com";
-
 /**
- * The reasons GitHub names (`error_details.notification_id`) when it refuses a Copilot token because
- * the account itself has no Copilot subscription: none, never signed up, or one that ended.
- */
-const NO_SEAT = new Set(["no_copilot_access", "not_signed_up", "subscription_ended"]);
-
-/**
- * Whether GitHub refused for its rate limit rather than for the account: a 429, or a 403 that says
- * when to try again (`Retry-After`) or that no request is left (`X-RateLimit-Remaining: 0`).
- */
-function throttled(response: Response): boolean {
-	return response.status === 429
-		|| response.status === 403
-			&& (response.headers.has("retry-after")
-				|| response.headers.get("x-ratelimit-remaining")?.trim() === "0");
-}
-
-/** The hosts a Copilot token may name as its model API; any other answer keeps the default. */
-const COPILOT_API = /^https:\/\/api\.(?:[a-z0-9-]+\.)*githubcopilot\.com$/;
-
-/**
- * Copilot's model API, which routes each account to its own host. It also takes a GitHub token
- * itself, as Copilot's own CLI sends one, from whichever app the token came from.
+ * Copilot's model API, which routes each account to its own host. It takes a GitHub token itself,
+ * as Copilot's own CLI and Atomic send one, from whichever app the token came from.
  */
 export const COPILOT_MODEL_API = "https://api.githubcopilot.com";
 
 /** What Copilot's model API is sent with a GitHub token itself: the integration Copilot's CLI is. */
 export const COPILOT_RAW_TOKEN_HEADERS = { "copilot-integration-id": "copilot-developer-cli" };
 
-/** How long Copilot's model API taking a GitHub token is relied on, as a Copilot token's life is. */
-const RAW_ANSWER_MS = 30 * 60_000;
+/** How long Copilot's answer about a GitHub token is relied on before Copilot is asked again. */
+export const COPILOT_ANSWER_MS = 30 * 60_000;
+
+/** The longest Copilot's word on when to ask again is waited for. */
+const MAX_RETRY_MS = 60 * 60_000;
+
+/** How Copilot says an account can't use Copilot, in the body of its 403. */
+const NOT_AUTHORIZED = /not authorized to use this copilot feature/i;
+
+/** The most of a refusal's body that is read for what it says. */
+const REFUSAL_BYTES = 4 * 1024;
 
 /**
- * A GitHub token neither GitHub's exchange nor Copilot's model API takes: GitHub refused to exchange
- * it (a 4xx, for a reason other than the account's subscription or its rate limit), and Copilot's
- * model API refused it (401 or 403). It says nothing about the account, only that this token reaches
- * no Copilot.
+ * A GitHub token Copilot's model API refused to authenticate (401): revoked, expired, or a kind
+ * Copilot doesn't take. It says nothing about the account, only that this token reaches no Copilot.
  */
 export class CopilotTokenRefused extends Error {
 	override name = "CopilotTokenRefused";
+}
+
+/**
+ * Copilot's model API couldn't say whether it takes a GitHub token: it couldn't be reached, it
+ * failed, or it refused for its rate limit. `retryAt` (milliseconds since the epoch) is when it said
+ * to ask again, where it said.
+ */
+export class CopilotUnavailable extends Error {
+	override name = "CopilotUnavailable";
+	constructor(message: string, readonly retryAt?: number) {
+		super(message);
+	}
 }
 
 /** The most of a model list's answer that is read: Copilot's is some tens of kilobytes. */
@@ -58,11 +54,10 @@ const MODEL_LIST_BYTES = 4 * 1024 * 1024;
 export type CopilotModelList = { list: unknown; baseUrl: string };
 
 /**
- * What Copilot's model API takes for a GitHub token, until `expiresAt` (milliseconds since the
- * epoch): the Copilot token GitHub exchanges it for, at `api` when GitHub names the account's own
- * host; or, when GitHub won't exchange it but Copilot's model API takes it (`raw`), the GitHub
- * token itself, sent to `COPILOT_MODEL_API` alone with `COPILOT_RAW_TOKEN_HEADERS`, and then the
- * account's model list that model API answered with (`models`), where it could be read.
+ * What Copilot's model API takes for a GitHub token, relied on until `expiresAt` (milliseconds since
+ * the epoch): the GitHub token itself (`raw`), sent to `COPILOT_MODEL_API` alone with
+ * `COPILOT_RAW_TOKEN_HEADERS`, with the account's model list Copilot answered (`models`), where it
+ * could be read; or a Copilot token, at `api` where it names the account's own host.
  */
 export type CopilotToken = {
 	token: string;
@@ -71,6 +66,12 @@ export type CopilotToken = {
 	raw?: true;
 	models?: CopilotModelList;
 };
+
+/**
+ * What Copilot's model API takes for a GitHub token; undefined when Copilot says the account can't
+ * use Copilot.
+ */
+export type CopilotTokenCheck = (githubToken: string) => Promise<CopilotToken | undefined>;
 
 /**
  * The headers a model list is read with, as Atomic reads the account's list (its client's headers
@@ -103,46 +104,39 @@ async function listed(response: Response, secret: string): Promise<unknown> {
 }
 
 /**
- * What Copilot's model API takes for a GitHub token; undefined when GitHub refuses a Copilot token
- * because the account has no Copilot subscription.
+ * Whether Copilot refused for its rate limit rather than for the token: a 429, or a 403 that says
+ * when to try again (`Retry-After`) or that no request is left (`X-RateLimit-Remaining: 0`).
  */
-export type CopilotTokenExchange = (githubToken: string) => Promise<CopilotToken | undefined>;
-
-function exchanged(body: unknown): CopilotToken {
-	let value = body as { token?: unknown; expires_at?: unknown; endpoints?: { api?: unknown } };
-	if (
-		!value || typeof value.token !== "string" || !value.token
-		|| typeof value.expires_at !== "number" || !Number.isFinite(value.expires_at)
-	) {
-		throw new Error("GitHub answered a Copilot token exchange without a token");
-	}
-	let api = typeof value.endpoints?.api === "string"
-		? value.endpoints.api.replace(/\/+$/, "")
-		: undefined;
-	return {
-		token: value.token,
-		expiresAt: value.expires_at * 1000,
-		...(api && COPILOT_API.test(api) ? { api } : {}),
-	};
+function throttled(response: Response): boolean {
+	return response.status === 429
+		|| response.status === 403
+			&& (response.headers.has("retry-after")
+				|| response.headers.get("x-ratelimit-remaining")?.trim() === "0");
 }
 
 /**
- * Whether GitHub's refusal says the account has no Copilot subscription, as it tells Copilot's own
- * clients: a JSON body whose `error_details.notification_id` is one of `NO_SEAT`. Any other refusal
- * (a token GitHub won't exchange at all, as one from an app that isn't one of Copilot's clients
- * gets whatever the account has, a token it no longer accepts, a reason other than a seat) says
- * nothing about the subscription.
+ * Whether Copilot's answer to a request sent with a GitHub token says the token may no longer reach
+ * Copilot: it refused to authenticate it (401), or refused the account (403), but not for its rate
+ * limit.
  */
-async function noSeat(response: Response): Promise<boolean> {
-	let body: unknown;
-	try {
-		body = JSON.parse(await response.text());
-	} catch {
-		return false;
+export function copilotRefusal(response: Response): boolean {
+	return response.status === 401 || response.status === 403 && !throttled(response);
+}
+
+/**
+ * When Copilot said to ask again, from its `Retry-After` (seconds or a date) or, out of requests,
+ * its `X-RateLimit-Reset` (seconds since the epoch), never more than an hour away.
+ */
+function retryAt(response: Response, now: number): number | undefined {
+	let after = response.headers.get("retry-after")?.trim();
+	let at: number | undefined;
+	if (after) {
+		at = /^\d+$/.test(after) ? now + Number(after) * 1000 : Date.parse(after);
+	} else if (response.headers.get("x-ratelimit-remaining")?.trim() === "0") {
+		let reset = Number(response.headers.get("x-ratelimit-reset"));
+		if (reset > 0) at = reset * 1000;
 	}
-	let id = (body as { error_details?: { notification_id?: unknown } } | null)?.error_details
-		?.notification_id;
-	return typeof id === "string" && NO_SEAT.has(id);
+	return at === undefined || !Number.isFinite(at) ? undefined : Math.min(at, now + MAX_RETRY_MS);
 }
 
 /**
@@ -173,64 +167,50 @@ export async function copilotModels(
 }
 
 /**
- * Asks GitHub for a Copilot token with `githubToken`, the person's GitHub sign-in or the token
- * they connected: the token when GitHub gives one, undefined when it refuses one saying the account
- * has no Copilot subscription. GitHub exchanges only the tokens of Copilot's own clients, so it
- * refuses others whatever the account has (a GitHub App's user token, another app's OAuth token or
- * a personal access token, a seat-holder's included); then Copilot's model API is asked whether it
- * takes the GitHub token itself, as Copilot's own CLI sends one (its model list, `GET /models`), and
- * the token is used that way when it does. Throws `CopilotTokenRefused` when Copilot's model API
- * refuses it too, and another error when neither can be asked or answers anything else; neither says
- * anything about the account, and a refusal for GitHub's rate limit is never `CopilotTokenRefused`.
+ * Asks Copilot's model API whether it takes `githubToken`, the person's GitHub sign-in or the token
+ * they connected, by reading the account's model list with it, as Copilot's own CLI and Atomic send
+ * a GitHub token: no question goes to GitHub's API, so none counts against the person's GitHub rate
+ * limit. One answer says both whether the account has Copilot and which models it offers. Copilot
+ * taking it is the GitHub token itself, relied on for `COPILOT_ANSWER_MS`, with the model list;
+ * Copilot refusing the account (a 403 that says "not authorized to use this Copilot feature": no
+ * Copilot subscription, or one that doesn't allow this) is undefined. Throws `CopilotTokenRefused`
+ * when Copilot refuses to authenticate the token (401), and `CopilotUnavailable`, with when to ask
+ * again where Copilot said, when it couldn't be asked, failed, refused for its rate limit, or
+ * answered any other 403; neither says anything about the account.
  */
-export function copilotTokenExchange(
-	options: {
-		api?: string;
-		copilotApi?: string;
-		fetch?: typeof fetch;
-		clock?: () => number;
-	} = {},
-): CopilotTokenExchange {
+export function copilotTokenCheck(
+	options: { copilotApi?: string; fetch?: typeof fetch; clock?: () => number } = {},
+): CopilotTokenCheck {
 	let send = options.fetch ?? fetch;
-	let api = options.api ?? GITHUB_API;
 	let copilotApi = options.copilotApi ?? COPILOT_MODEL_API;
 	let clock = options.clock ?? Date.now;
 	return async githubToken => {
-		let response = await send(`${api}/copilot_internal/v2/token`, {
-			headers: {
-				accept: "application/json",
-				authorization: `token ${githubToken}`,
-				"x-github-api-version": "2022-11-28",
-			},
-			redirect: "manual",
-			signal: AbortSignal.timeout(10_000),
-		});
-		if (response.ok) return exchanged(await response.json());
-		let refused = `GitHub answered ${response.status} to a Copilot token exchange`;
-		if (throttled(response)) {
-			await response.body?.cancel();
-			throw new Error(refused);
+		let response: Response;
+		try {
+			response = await send(`${copilotApi}/models`, {
+				headers: listHeaders(githubToken, true),
+				redirect: "manual",
+				signal: AbortSignal.timeout(10_000),
+			});
+		} catch {
+			throw new CopilotUnavailable("Copilot's model API can't be reached");
 		}
-		if (await noSeat(response)) return undefined;
-		let models = await send(`${copilotApi}/models`, {
-			headers: listHeaders(githubToken, true),
-			redirect: "manual",
-			signal: AbortSignal.timeout(10_000),
-		});
-		if (models.ok) {
+		if (response.ok) {
 			// The account's own model list, kept with the answer for its model picker.
-			let list = await listed(models, githubToken);
+			let list = await listed(response, githubToken);
 			return {
 				token: githubToken,
-				expiresAt: clock() + RAW_ANSWER_MS,
+				expiresAt: clock() + COPILOT_ANSWER_MS,
 				raw: true,
 				...(list === undefined ? {} : { models: { list, baseUrl: copilotApi } }),
 			};
 		}
-		await models.body?.cancel();
-		let both = `${refused}, and Copilot's model API ${models.status} to the GitHub token`;
-		// GitHub failing to answer (a 5xx) doesn't say it wouldn't exchange the token.
-		let declined = response.status < 500 && (models.status === 401 || models.status === 403);
-		throw declined ? new CopilotTokenRefused(both) : new Error(both);
+		let answered = `Copilot's model API answered ${response.status} to the GitHub token`;
+		if (response.status === 403 && !throttled(response)) {
+			let said = await response.text().catch(() => "");
+			if (NOT_AUTHORIZED.test(said.slice(0, REFUSAL_BYTES))) return undefined;
+		} else await response.body?.cancel();
+		if (response.status === 401) throw new CopilotTokenRefused(answered);
+		throw new CopilotUnavailable(answered, retryAt(response, clock()));
 	};
 }

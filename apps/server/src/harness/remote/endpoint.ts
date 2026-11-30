@@ -114,6 +114,8 @@ export type AgentHooks = {
 	maxSilenceMs?: number;
 	/** Hands a client that offered `ai-credentials` what its sessions call models with. */
 	ai?: AgentAi;
+	/** How soon a link's catalog launch is prepared again (see `LinkOptions.aiRetryMs`). */
+	aiRetryMs?: number;
 };
 
 const BEARER = /^Bearer ([A-Za-z0-9._~+/-]+=*)$/i;
@@ -357,6 +359,7 @@ export function agentLink(
 		register: hooks.register,
 		timeoutMs: hooks.timeoutMs,
 		revalidateEveryMs: hooks.revalidateEveryMs,
+		...(hooks.aiRetryMs === undefined ? {} : { aiRetryMs: hooks.aiRetryMs }),
 		features,
 		catalogChanged: () => {
 			if (channelId) hooks.catalogChanged?.(channelId, { userId, catalog: link.catalog });

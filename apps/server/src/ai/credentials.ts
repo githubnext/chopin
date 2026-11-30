@@ -7,7 +7,13 @@ import {
 } from "@chopin/protocol/ai-credentials";
 
 import { decrypted, encrypted, imported } from "../auth/session";
-import { COPILOT_RAW_TOKEN_HEADERS, copilotModels, CopilotTokenRefused } from "./copilot";
+import {
+	COPILOT_ANSWER_MS,
+	COPILOT_RAW_TOKEN_HEADERS,
+	copilotModels,
+	CopilotTokenRefused,
+	CopilotUnavailable,
+} from "./copilot";
 import { catalogOnly } from "./launches";
 import { AI_UPSTREAMS } from "./proxy";
 import {
@@ -28,8 +34,13 @@ import type {
 	CopilotAccess,
 	SubscriptionProvider,
 } from "@chopin/protocol/ai-credentials";
-import type { AiCredentialRecord, AiPlaceholder, Lease } from "../storage/model";
-import type { CopilotModelList, CopilotToken, CopilotTokenExchange } from "./copilot";
+import type {
+	AiCredentialRecord,
+	AiPlaceholder,
+	CopilotAnswerRecord,
+	Lease,
+} from "../storage/model";
+import type { CopilotModelList, CopilotToken, CopilotTokenCheck } from "./copilot";
 import type { PendingSignIn, SignInEndpoints, SubscriptionTokens } from "./subscriptions";
 import type { StorageAdapter } from "../storage/port";
 
@@ -46,10 +57,18 @@ const PLACEHOLDER = /^chopin_ai_[A-Za-z0-9_-]{43}$/;
 const LAUNCH_PREFIX = "chopin_launch_";
 /** A key as providers issue them: printable, without spaces, so it can only ever be a header value. */
 const SECRET = /^[\x21-\x7e]{8,4096}$/;
-/** How long GitHub's answer about a GitHub token's Copilot access, and its Copilot token, is used. */
-const ACCESS_KNOWN_MS = 5 * 60 * 1000;
-/** How long before a Copilot token expires that Chopin asks GitHub for the next one. */
+/** How long before what Copilot takes for a token stops being relied on that Copilot is asked again. */
 const RENEW_BEFORE_MS = 60 * 1000;
+/** How long a question Copilot couldn't answer is held, where Copilot didn't say when to ask again. */
+const FAILED_HOLD_MS = 60 * 1000;
+/** How long Copilot refusing to authenticate a token is held before Copilot is asked again. */
+const REFUSED_HOLD_MS = 5 * 60 * 1000;
+/** The longest a question Copilot couldn't answer is held, whatever it said. */
+const MAX_HOLD_MS = 60 * 60 * 1000;
+/** How old an answer must be before a request Copilot refused has Copilot asked again. */
+const RECHECK_AFTER_MS = 60 * 1000;
+/** How long storage keeps an answer after it lapses, to stand while Copilot can't be asked. */
+const KEPT_AFTER_MS = 24 * 60 * 60 * 1000;
 /** How many of a key's last characters the list shows, to tell keys apart. */
 const SUFFIX_LENGTH = 4;
 /** The list says when a credential was last used to the minute, so one use a minute is saved. */
@@ -58,7 +77,7 @@ const USE_MINUTE_MS = 60 * 1000;
 const LAUNCH_ATTEMPTS = 3;
 /** How many times the final handoff reads again when a cutoff completes while it reads. */
 const HANDOFF_ATTEMPTS = 3;
-/** How many times GitHub is asked about an account whose answers keep crossing others' answers. */
+/** How many times Copilot is asked about an account whose answers keep crossing others' answers. */
 const ANSWER_ATTEMPTS = 3;
 /**
  * How long a launch just handed out counts as owned while its owner takes it up (a session holds it
@@ -149,15 +168,15 @@ export type AiDeadlines = { launch: number; token?: number };
  */
 export type AiAdmitted<T> = { sent: T; at: number } | { late: "launch" | "token" };
 
-/** GitHub gave a Copilot token that had already expired by the time Chopin had it. */
+/** What Copilot takes for a token had stopped being relied on by the time Chopin had it. */
 class CopilotTokenExpired extends Error {
 	override name = "CopilotTokenExpired";
 }
 
 /**
- * What GitHub answered about the Copilot access of `account` (see `copilotAccount`), to a question
- * put once `since` answers had completed; `unknown`, with no account, when it couldn't be asked.
- * With access, `expiresAt` is when what Copilot takes for the token stops being good (milliseconds
+ * What Copilot answered about the access of `account` (see `copilotAccount`), to a question put
+ * once `since` answers had completed; `unknown`, with no account, when it couldn't be asked. With
+ * access, `expiresAt` is when what Copilot takes for the token stops being relied on (milliseconds
  * since the epoch), as `CopilotToken`'s is.
  */
 type CopilotAnswer = {
@@ -165,26 +184,70 @@ type CopilotAnswer = {
 	since: number;
 	account?: string;
 	expiresAt?: number;
-	/** GitHub was asked for this answer, rather than one held for the same account and token. */
+	/** Copilot was asked for this answer, rather than one held for the same account and token. */
 	asked?: boolean;
 };
 
 /**
- * GitHub's answer about one GitHub token for one account, held for the next questions about both:
- * the account it is about, how many answers had completed when it was asked, and, once it has,
- * what it answered.
+ * Copilot's answer about one GitHub token for one account, held for the next questions about both
+ * until `until`: the key it is held by, the account it is about, when it was answered (`at`), how
+ * many answers had completed when it was asked, and, once it has, what it answered. `failed` marks
+ * a question Copilot couldn't answer, held until it said to ask again, whatever stood in for it
+ * meanwhile, and `said` one held until a time Copilot itself named, which binds every question.
  */
 type HeldAnswer = {
 	answer: Promise<CopilotToken | undefined>;
 	until: number;
+	at: number;
+	key: string;
 	account: string;
 	since: number;
+	/** The number of the question, numbered as each is put (see `AiCredentials.#asks`). */
+	asked: number;
 	access?: "access" | "none";
+	failed?: true;
+	said?: true;
 };
 
-/** What GitHub's answers about one Copilot account came to (see `AiCredentials.#answers`). */
+/**
+ * The access Copilot last confirmed for one GitHub token of one account (see
+ * `AiCredentials.#standing`), with how many answers had completed when it was asked, and the number
+ * of the question it answered (0 for one storage kept from before this process).
+ */
+type Standing = { token: CopilotToken; account: string; since: number; asked: number };
+
+/** The key storage keeps an answer by: a SHA-256 of the account and token it is held by, in hex. */
+function storedKey(key: string): string {
+	return createHash("sha256").update(key).digest("hex");
+}
+
+/**
+ * What Copilot takes for `githubToken` by the answer storage kept about it: the GitHub token itself,
+ * relied on until a minute after the answer lapses, as an answer held here is; none for an account
+ * Copilot said can't use it.
+ */
+function restoredToken(
+	kept: CopilotAnswerRecord,
+	githubToken: string,
+): CopilotToken | undefined {
+	return kept.access === "access"
+		? {
+			token: githubToken,
+			expiresAt: kept.expiresAt.getTime() + RENEW_BEFORE_MS,
+			raw: true,
+			...(kept.models ? { models: kept.models } : {}),
+		}
+		: undefined;
+}
+
+/** What Copilot's answers about one account came to (see `AiCredentials.#answers`). */
 type AccountAnswers = Record<"access" | "none", number> & {
 	settled?: "access" | "none" | "disputed";
+	/**
+	 * The keys of its tokens a question Copilot couldn't answer withheld it for, with no answer about
+	 * them since.
+	 */
+	unanswered?: Set<string>;
 };
 
 /**
@@ -203,13 +266,12 @@ function copilotAccount(
 
 /**
  * A provider its person connected that a launch was not given, and why: their GitHub sign-in
- * can't be read now, GitHub said the account has no Copilot subscription (`no-copilot-access`),
- * GitHub couldn't be asked or gave no answer about the account, as when neither its exchange nor
- * Copilot's model API takes the token (`copilot-unavailable`, which a later launch may not meet),
- * Chopin knows the key or sign-in won't work (`key-unusable`: its provider refused it as invalid or
- * refused to renew the sign-in, or this deployment can't decrypt it), until it is connected again,
- * or a sign-in's expired access token couldn't be renewed now (`renew-unavailable`, which a later
- * launch may not meet).
+ * can't be read now, Copilot said the account can't use Copilot (`no-copilot-access`), Copilot
+ * couldn't be asked, gave no answer about the account, or refused to authenticate the token
+ * (`copilot-unavailable`, which a later launch may not meet), Chopin knows the key or sign-in won't
+ * work (`key-unusable`: its provider refused it as invalid or refused to renew the sign-in, or this
+ * deployment can't decrypt it), until it is connected again, or a sign-in's expired access token
+ * couldn't be renewed now (`renew-unavailable`, which a later launch may not meet).
  */
 export type AiWithheld = {
 	provider: AiProvider;
@@ -236,7 +298,7 @@ export type LaunchSteps = {
 	accounts: number;
 	/** Reading their GitHub token: a paired machine's own, renewed when due, or their sign-in's. */
 	signIn: number;
-	/** GitHub's answer about their Copilot access, whether asked (`copilotAsked`) or held. */
+	/** Copilot's answer about their Copilot access, whether asked (`copilotAsked`) or held. */
 	copilot: number;
 	copilotAsked: boolean;
 	/** Storing the placeholders. */
@@ -286,8 +348,11 @@ export type AiCredentialsOptions = {
 	 * Chopin holds no live sign-in of theirs to read it from.
 	 */
 	githubToken: (launch: Pick<AiPlaceholder, "userId" | "machineId">) => Promise<string | undefined>;
-	/** Exchanges a GitHub token for the Copilot token Copilot's model API takes. */
-	copilotToken: CopilotTokenExchange;
+	/**
+	 * Asks Copilot's model API what it takes for a GitHub token, and whether the account can use
+	 * Copilot (see `copilotTokenCheck`).
+	 */
+	copilotToken: CopilotTokenCheck;
 	/** Reads the account's Copilot model list with what Copilot's model API takes; see `copilotModels`. */
 	copilotModels?: (token: CopilotToken) => Promise<CopilotModelList | undefined>;
 	/** Each provider's origin a key is checked at before it is saved; tests point them at fakes. */
@@ -425,8 +490,10 @@ type UnsavedTokens = { tokens: SubscriptionTokens; sealed: Uint8Array };
  * and its access token is renewed before it expires, once for every caller at a time. A launch is handed a random placeholder per provider its
  * person can use, stored only as a digest, and each stands for that person's credential until
  * the launch ends, its machine is revoked or its document is archived. GitHub Copilot is reached
- * with the Copilot token GitHub exchanges the person's GitHub token for, which Chopin holds and
- * renews; neither token leaves the server.
+ * with the person's GitHub token itself, sent to Copilot's model API alone, as Copilot's own CLI and
+ * Atomic send it; Copilot's answer about the token is held, and kept in storage, until it lapses or
+ * Copilot refuses a request sent with it, never asked before each launch; the token never leaves
+ * the server.
  */
 export class AiCredentials {
 	readonly #storage: StorageAdapter;
@@ -434,7 +501,7 @@ export class AiCredentials {
 	readonly #origin: string;
 	readonly #clock: Clock;
 	readonly #githubToken: AiCredentialsOptions["githubToken"];
-	readonly #exchange: CopilotTokenExchange;
+	readonly #check: CopilotTokenCheck;
 	readonly #copilotModels: (token: CopilotToken) => Promise<CopilotModelList | undefined>;
 	readonly #upstreams: Partial<Record<AiProvider, string>>;
 	readonly #signInEndpoints: SignInEndpoints | undefined;
@@ -443,15 +510,34 @@ export class AiCredentials {
 	readonly #writer: () => boolean;
 	readonly #lease: () => Lease;
 	readonly #copilotTokens = new Map<string, HeldAnswer>();
-	/** How many of GitHub's answers about Copilot access have completed, numbering each as it does. */
+	/** How many of Copilot's answers about access have completed, numbering each as it does. */
 	#completed = 0;
 	/**
 	 * For each Copilot account (`account`), the number of the latest completed answer of each kind,
-	 * kept or not, so answers are ordered by when GitHub gave them, not by when they were asked; and
+	 * kept or not, so answers are ordered by when Copilot gave them, not by when they were asked; and
 	 * what the account is `settled` on: the kind of the latest answer kept, or `disputed` once an
-	 * answer of the other kind crossed it, until GitHub answers a question put since.
+	 * answer of the other kind crossed it, until Copilot answers a question put since.
 	 */
 	readonly #answers = new Map<string, AccountAnswers>();
+	/**
+	 * The access Copilot last confirmed for each token of an account, by the key answers are held by,
+	 * which stands while Copilot can't be asked: kept until Copilot says the account can't use
+	 * Copilot, refuses to authenticate the token, or a day after it lapsed.
+	 */
+	readonly #standing = new Map<string, Standing>();
+	/**
+	 * The keys of the tokens Copilot refused to authenticate, with when, which no other token's access
+	 * stands in for until Copilot takes them: kept a day.
+	 */
+	readonly #refused = new Map<string, { at: number; asked: number }>();
+	/**
+	 * How many questions about a token this process has put to Copilot, numbering each, so an answer
+	 * to an older question never overrides Copilot refusing the token on a newer one, nor the other
+	 * way round.
+	 */
+	#asks = 0;
+	/** The last write to storage made for each key, which the next one for it waits for. */
+	readonly #writing = new Map<string, Promise<void>>();
 	readonly #changed = new Set<(userId: string) => void>();
 	/** Whose credentials each Copilot account answers for, to tell them when its answer changes. */
 	readonly #accountUsers = new Map<string, Set<string>>();
@@ -497,7 +583,7 @@ export class AiCredentials {
 		this.#origin = options.origin;
 		this.#clock = options.clock ?? (() => new Date());
 		this.#githubToken = options.githubToken;
-		this.#exchange = options.copilotToken;
+		this.#check = options.copilotToken;
 		this.#copilotModels = options.copilotModels
 			?? (token => copilotModels(token, { clock: () => this.#clock().getTime() }));
 		this.#upstreams = options.upstreams ?? {};
@@ -517,8 +603,8 @@ export class AiCredentials {
 	/**
 	 * A person's connected providers, never a secret, GitHub Copilot always among them. GitHub Copilot
 	 * says whether it has Copilot access, asked with the token it was connected with, or for a GitHub
-	 * sign-in `githubToken`, their own sign-in's current token. The answer may be a few minutes old.
-	 * A key or token Chopin can no longer read is `unusable`.
+	 * sign-in `githubToken`, their own sign-in's current token. The answer may be up to half an hour
+	 * old. A key or token Chopin can no longer read is `unusable`.
 	 */
 	async list(userId: string, githubToken?: string): Promise<AiCredentialSummary[]> {
 		let records = await this.#connected(userId);
@@ -642,7 +728,7 @@ export class AiCredentials {
 	}
 
 	/**
-	 * Asks GitHub again whether the person's GitHub Copilot has Copilot access, as the AI accounts
+	 * Asks Copilot again whether the person's GitHub Copilot has Copilot access, as the AI accounts
 	 * page does when it opens.
 	 */
 	async check(userId: string, githubToken: string): Promise<AiCredentialSummary> {
@@ -658,7 +744,7 @@ export class AiCredentials {
 	/**
 	 * Connects `provider` for `userId`, replacing what they connected for it before. An OpenAI or
 	 * Anthropic key is first checked with one request to that provider, and a GitHub Copilot token
-	 * with GitHub (see `#checkCopilotToken`), and saved only when it is accepted, so a refused key
+	 * with Copilot (see `#checkCopilotToken`), and saved only when it is accepted, so a refused key
 	 * never replaces one that works.
 	 */
 	async connect(
@@ -731,7 +817,7 @@ export class AiCredentials {
 	/**
 	 * Calls `listener` with the person's id once what a launch for them may be given changed: they
 	 * connected, replaced or removed a provider, their provider refused a key of theirs as invalid, or
-	 * GitHub's answer about their Copilot access changed. So a launch that lasts can be prepared
+	 * Copilot's answer about their Copilot access changed. So a launch that lasts can be prepared
 	 * again with what they have now. Returns how to stop.
 	 */
 	onChanged(listener: (userId: string) => void): () => void {
@@ -782,11 +868,11 @@ export class AiCredentials {
 	}
 
 	/**
-	 * Asks GitHub about a GitHub Copilot token before it is saved, as a launch would: a token GitHub
-	 * exchanges, or Copilot's model API takes itself, is accepted, and so is one whose account GitHub
-	 * says has no Copilot subscription, which the AI accounts page then says. One neither takes is
-	 * refused (422), and one that couldn't be asked (502) is not saved either, so neither replaces
-	 * the sign-in or a token that works. The answer is recorded for the token's account, as any is.
+	 * Asks Copilot about a GitHub Copilot token before it is saved, as a launch would: a token Copilot's
+	 * model API takes is accepted, and so is one whose account Copilot says can't use Copilot, which the
+	 * AI accounts page then says. One Copilot refuses to authenticate is refused (422), and one that
+	 * couldn't be asked (502) is not saved either, so neither replaces the sign-in or a token that
+	 * works. The answer is recorded for the token's account, as any is.
 	 */
 	async #checkCopilotToken(userId: string, secret: string): Promise<void> {
 		let account = copilotAccount({ kind: "api-key", userId }, secret);
@@ -796,11 +882,11 @@ export class AiCredentials {
 		} catch (err) {
 			if (err instanceof CopilotTokenRefused) {
 				throw new AiCredentialError(
-					"GitHub refused this token for Copilot. Check it and try again.",
+					"GitHub Copilot refused this token. Check it and try again.",
 				);
 			}
 			throw new AiCredentialError(
-				"Chopin couldn't check this token with GitHub now. Try again in a moment.",
+				"Chopin couldn't check this token with GitHub Copilot now. Try again in a moment.",
 				502,
 			);
 		}
@@ -808,30 +894,29 @@ export class AiCredentials {
 
 	/**
 	 * Placeholders for one launch, one per provider its person can use now, stored before they are
-	 * returned. GitHub Copilot is given only when the person's GitHub token has Copilot access at this
-	 * launch (see `copilotTokenExchange`); otherwise it is `withheld`, with the reason. A launch that
-	 * runs models asks GitHub afresh; a catalog-only launch (`catalogOnly`), which lists models and
-	 * runs none, takes GitHub's answer held for the same account and token, as the proxy's own requests
-	 * do, and asks afresh when it prepares itself again. A launch on a
+	 * returned. GitHub Copilot is given only when Copilot's answer about the person's GitHub token,
+	 * held until it lapses (see `#copilotAnswer`), says the account has access; otherwise it is
+	 * `withheld`, with the reason. A launch asks Copilot again only once that answer lapsed, or when it
+	 * is prepared again. A launch on a
 	 * document is prepared in the archive generation the document is open in when it begins, and its
 	 * placeholders are stored only while the document is still open in it. Once they are stored,
 	 * the person's credentials are read a final time, and the grants are published (none included)
 	 * in the same step as the last check, with nothing awaited between, only while all of it holds:
 	 * that read found the very credentials the launch was prepared with, none was connected,
-	 * replaced or removed since it began, GitHub has given no answer of the other kind about the
-	 * same Copilot account since the launch asked (a check as the AI accounts page opens, another
+	 * replaced or removed since it began, Copilot has given no answer of the other kind about the
+	 * same account since the launch asked (a check as the AI accounts page opens, another
 	 * launch or a proxied request; answers are ordered by when they completed), its machine is not
 	 * revoked, its document is open in the same generation, and, on one clock reading, neither the
-	 * launch's deadline nor that of the Copilot token it is given Copilot for has come. The machine
-	 * and the document are read again when a cutoff completed while the final
+	 * launch's deadline nor that of what Copilot takes for the token it is given Copilot for has come.
+	 * The machine and the document are read again when a cutoff completed while the final
 	 * reads were made, so an archive or a revocation after their read and before the credentials' is
 	 * in the decision. A launch past its deadline, or whose machine was revoked or document archived
 	 * meanwhile (restored or not), takes its placeholders back and is given nothing; any other
-	 * change, a Copilot token that expired while the placeholders were stored among them, takes them
-	 * back and prepares the launch afresh, keys and all, asking GitHub again, at most
+	 * change, Copilot's answer lapsing while the placeholders were stored among them, takes them
+	 * back and prepares the launch afresh, keys and all, asking Copilot again, at most
 	 * `LAUNCH_ATTEMPTS` times, and then throws a retryable `AiCredentialError` (503) rather than
 	 * give nothing. So no grant is returned for a credential that changed before it was, nor
-	 * without one that was added, nor Copilot for a token that expired before it was. With no grants
+	 * without one that was added, nor Copilot on an answer that lapsed before it was. With no grants
 	 * nothing is stored, and the caller starts no runner.
 	 */
 	async launch(input: AiLaunch, steps?: LaunchSteps): Promise<AiLaunchGrants> {
@@ -854,12 +939,7 @@ export class AiCredentials {
 		if (input.channelId !== undefined && generation === undefined) return cancelled();
 		for (let attempt = 0; attempt < LAUNCH_ATTEMPTS; attempt++) {
 			if (steps) steps.attempts++;
-			let admitted = await this.#admitted(
-				input,
-				true,
-				attempt > 0 || !catalogOnly(input.owner),
-				steps,
-			);
+			let admitted = await this.#admitted(input, true, attempt > 0, steps);
 			mark = performance.now();
 			withheld = admitted.withheld;
 			let grants: AiProviderGrant[] = admitted.usable.map(record => ({
@@ -918,8 +998,8 @@ export class AiCredentials {
 	 * providers they can use, and those they connected that a launch would not be given, with why.
 	 * With `machineId`, as a launch on that paired machine would be: Copilot is asked about with the
 	 * machine's own GitHub token where it is theirs, so its answer is held for that machine's launches.
-	 * GitHub's answer about Copilot access may be a few minutes old, as the list's is. A read during
-	 * which their credentials change, or GitHub says otherwise about their Copilot account, is read
+	 * Copilot's answer about access may be up to half an hour old, as the list's is. A read during
+	 * which their credentials change, or Copilot says otherwise about their account, is read
 	 * again, at most `LAUNCH_ATTEMPTS` times, and then it throws the retryable `AiCredentialError`
 	 * (503) `launch` throws, rather than say they have nothing.
 	 */
@@ -946,9 +1026,10 @@ export class AiCredentials {
 	/**
 	 * What a person's model list is computed from, never a credential: the providers a launch for
 	 * them would be given now, read as `available` reads them, and Copilot's own model list for their
-	 * account, read with GitHub's answer held for their sign-in or connected token (asked if none is
-	 * held), as the proxy's requests take it. The list is left out where it can't be read now; a read
-	 * during which their credentials kept changing throws as `available` does.
+	 * account: the list Copilot answered with when it was last asked about their sign-in or connected
+	 * token (asked if no answer is held), as the proxy's requests take it. The list is left out where
+	 * it can't be read now; a read during which their credentials kept changing throws as `available`
+	 * does.
 	 */
 	async modelSources(userId: string): Promise<AiAvailable & { copilot?: CopilotModelList }> {
 		let available = await this.available(userId);
@@ -987,8 +1068,8 @@ export class AiCredentials {
 
 	/**
 	 * The person's connected providers (`connected`), those a launch can be given now, and those it
-	 * can't, with why. `copilot` is what GitHub answered about Copilot access, asked again when
-	 * `copilotFresh`, as every launch that runs models does; a sign-in is renewed first when `fresh`.
+	 * can't, with why. `copilot` is what Copilot answered about access, held until it lapses unless
+	 * `copilotFresh`; a sign-in is renewed first when `fresh`.
 	 * A key is given only when it decrypts and its provider hasn't refused it as invalid.
 	 */
 	async #admitted(
@@ -1056,9 +1137,9 @@ export class AiCredentials {
 	}
 
 	/**
-	 * Whether GitHub has said otherwise about the same Copilot account since `answer` was asked: an
+	 * Whether Copilot has said otherwise about the same account since `answer` was asked: an
 	 * answer of the other kind completed after the question was put, whichever was asked first, and,
-	 * for a question GitHub couldn't answer, any answer at all.
+	 * for a question Copilot couldn't answer, any answer at all.
 	 */
 	#contradicted(answer: CopilotAnswer | undefined): boolean {
 		let latest = answer?.account === undefined ? undefined : this.#answers.get(answer.account);
@@ -1236,8 +1317,68 @@ export class AiCredentials {
 		await this.#storage.aiPlaceholders.deleteForMachine(this.#lease(), machineId);
 	}
 
-	sweep(): Promise<number> {
-		return this.#storage.aiPlaceholders.deleteExpired(this.#clock());
+	/**
+	 * Removes the placeholders that expired, and the answers about Copilot access storage kept that
+	 * lapsed a day ago, which no longer stand while Copilot can't be asked. Returns how many
+	 * placeholders went.
+	 */
+	async sweep(): Promise<number> {
+		let now = this.#clock();
+		await this.#storage.copilotAnswers.deleteExpired(new Date(now.getTime() - KEPT_AFTER_MS))
+			.catch(err => console.warn("[ai] couldn't remove Copilot's old answers", err));
+		return this.#storage.aiPlaceholders.deleteExpired(now);
+	}
+
+	/**
+	 * Copilot refused a request the proxy sent with `secret`, a GitHub token itself, with `status` (see
+	 * `copilotRefusal`): the token may be revoked, or its account's seat gone. What Copilot answered
+	 * about that token is dropped once it is a minute old, so the next launch or request that needs it
+	 * asks Copilot again, and an answer that changed tells its people's launches; Copilot is never
+	 * asked before each request. A 401, Copilot refusing to authenticate the token, also leaves no
+	 * access standing for it, here or in storage, should Copilot then fail to answer; a 403 leaves
+	 * that to Copilot's answer about the account.
+	 */
+	copilotRefused(secret: string, status: number): void {
+		let token = ` ${Buffer.from(digest(secret)).toString("hex")}`;
+		let now = this.#clock().getTime();
+		for (let [key, entry] of this.#copilotTokens) {
+			if (!key.endsWith(token) || now - entry.at < RECHECK_AFTER_MS) continue;
+			this.#withdraw(key, entry);
+			if (status === 401) this.#unauthenticated(key, now, ++this.#asks);
+		}
+	}
+
+	/**
+	 * Copilot refused to authenticate the token `key` is for, on question `asked`: no access stands
+	 * for it, held, standing or in storage, nor any of its account's other tokens' (see `#failed`),
+	 * until Copilot takes it on a later question. A refusal on a question older than the one whose
+	 * access stands is outdated, and changes nothing: returns false then.
+	 */
+	#unauthenticated(key: string, now: number, asked: number): boolean {
+		if ((this.#standing.get(key)?.asked ?? -1) > asked) return false;
+		this.#standing.delete(key);
+		this.#refused.set(key, { at: now, asked });
+		this.#unkeep(key);
+		// Nor does access held for it, from an older question or standing in for a failed one.
+		let held = this.#copilotTokens.get(key);
+		if (held?.access === "access" && (held.failed || held.asked < asked)) this.#withdraw(key, held);
+		return true;
+	}
+
+	/**
+	 * Stops using what `entry` holds for `key`: the next question asks Copilot again, unless Copilot
+	 * named a time to ask again, which still binds: until then the entry is a question it couldn't
+	 * answer, with nothing standing in.
+	 */
+	#withdraw(key: string, entry: HeldAnswer): void {
+		if (!entry.said) {
+			this.#copilotTokens.delete(key);
+			return;
+		}
+		let failure = Promise.reject(new CopilotUnavailable("Copilot asked to be asked again later"));
+		failure.catch(() => {});
+		entry.answer = failure;
+		entry.access = undefined;
 	}
 
 	/**
@@ -1283,9 +1424,9 @@ export class AiCredentials {
 	 * into another launch, the same person's or anyone else's, reaches nothing; this is checked
 	 * before any credential is read. The launch must be live, for that provider, on a machine not
 	 * revoked and a document not archived, and its person must still have the provider connected.
-	 * For GitHub Copilot it is the Copilot token GitHub gives the person's GitHub token, renewed
-	 * before it expires. A catalog-only launch (`catalogOnly`) is refused every request but a model
-	 * list (`listing`), before any credential is read.
+	 * For GitHub Copilot it is what Copilot's model API takes for the person's GitHub token, the token
+	 * itself, while Copilot's answer about it is held. A catalog-only launch (`catalogOnly`) is refused
+	 * every request but a model list (`listing`), before any credential is read.
 	 */
 	async authorize(
 		placeholder: string | undefined,
@@ -1694,12 +1835,11 @@ export class AiCredentials {
 	}
 
 	/**
-	 * Whether a GitHub token's account has Copilot access, from GitHub's answer to exchanging it,
-	 * which is used for a few minutes unless `fresh`, with how many answers had completed when it was
-	 * asked (`since`). GitHub saying the account has no Copilot subscription is `none`, not an error;
-	 * a token Chopin can't read, a question GitHub couldn't answer, or a token neither GitHub's
-	 * exchange nor Copilot's model API takes (see `copilotTokenExchange`) is `unknown`, which no
-	 * record keeps.
+	 * Whether a GitHub token's account has Copilot access, from Copilot's answer about the token,
+	 * which is held until it lapses unless `fresh`, with how many answers had completed when it was
+	 * asked (`since`). Copilot saying the account can't use Copilot is `none`, not an error; a token
+	 * Chopin can't read, a question Copilot couldn't answer, or a token it refused to authenticate
+	 * (see `copilotTokenCheck`) is `unknown`.
 	 */
 	async #copilotAccess(
 		record: AiCredentialRecord,
@@ -1744,15 +1884,18 @@ export class AiCredentials {
 	}
 
 	/**
-	 * The Copilot token GitHub gives `githubToken`, asked once for every caller at a time and held
-	 * until a minute before it expires, or five minutes at most, so a seat GitHub removes is noticed,
-	 * with how many answers had completed when it was asked. A question is shared, and an answer
-	 * used again, only for the same token and the same account (see `copilotAccount`): a sign-in never
-	 * takes what was answered for the same token connected instead, which isn't ordered with its own
-	 * answers. GitHub saying the account has no Copilot subscription is held as long; a failure, any
-	 * other refusal among them, is not held. A token that has expired by the time a caller has it, one
-	 * GitHub gave already expired or one that expired while GitHub answered, is a failure: it is never
-	 * returned.
+	 * What Copilot's model API takes for `githubToken`, asked once for every caller at a time and held
+	 * until a minute before Copilot's answer lapses (`COPILOT_ANSWER_MS`), as Atomic holds what it reads
+	 * of an account, so Copilot is asked again only once it lapses, when `fresh`, or once Copilot
+	 * refused a request sent with the token (see `copilotRefused`): never before each launch, and never
+	 * GitHub's API. A question Copilot couldn't answer is held (see `#failed`); one held until a time
+	 * Copilot named binds fresh questions too, so nothing asks it before then, while a fresh question
+	 * asks again at once after any other failure. With how many answers had
+	 * completed when it was asked. A question is shared, and an answer used again, only for the same
+	 * token and the same account (see `copilotAccount`): a sign-in never takes what was answered for
+	 * the same token connected instead, which isn't ordered with its own answers. Copilot saying the
+	 * account can't use Copilot is held as long as access. An answer that has lapsed by the time a
+	 * caller has it is a failure: it is never returned.
 	 */
 	async #copilotAnswer(
 		account: string,
@@ -1762,9 +1905,9 @@ export class AiCredentials {
 		let key = `${account} ${Buffer.from(digest(githubToken)).toString("hex")}`;
 		let now = this.#clock().getTime();
 		let held = this.#copilotTokens.get(key);
-		let entry = !fresh && held && now < held.until
+		let entry = held && now < held.until && (!fresh || held.said)
 			? held
-			: this.#ask(key, account, githubToken, now);
+			: this.#ask(key, account, githubToken, now, fresh);
 		let token = await entry.answer;
 		if (token && token.expiresAt <= this.#clock().getTime()) {
 			if (this.#copilotTokens.get(key) === entry) this.#copilotTokens.delete(key);
@@ -1773,52 +1916,269 @@ export class AiCredentials {
 		return { token, since: entry.since, asked: entry !== held };
 	}
 
-	#ask(key: string, account: string, githubToken: string, now: number) {
+	#ask(key: string, account: string, githubToken: string, now: number, fresh: boolean) {
 		for (let [other, entry] of this.#copilotTokens) {
 			if (entry.until <= now) this.#copilotTokens.delete(other);
 		}
+		for (let [other, standing] of this.#standing) {
+			if (standing.token.expiresAt + KEPT_AFTER_MS <= now) this.#standing.delete(other);
+		}
+		for (let [other, refusal] of this.#refused) {
+			if (refusal.at + KEPT_AFTER_MS <= now) this.#refused.delete(other);
+		}
 		let entry: HeldAnswer = {
 			answer: Promise.resolve(undefined),
-			until: now + ACCESS_KNOWN_MS,
+			until: now + COPILOT_ANSWER_MS,
+			at: now,
+			key,
 			account,
 			since: this.#completed,
+			asked: ++this.#asks,
 		};
-		entry.answer = this.#asked(key, entry, githubToken);
+		entry.answer = this.#asked(key, entry, githubToken, fresh);
 		this.#copilotTokens.set(key, entry);
 		return entry;
 	}
 
 	/**
-	 * GitHub's answer for `entry`, recorded before any caller resumes with it. GitHub decides an
-	 * answer before Chopin has it, so one that crossed an answer of the other kind about the same
-	 * account (the other completed after this one was asked) may have been decided first: neither is
-	 * settled from then on, and GitHub is asked again, at most `ANSWER_ATTEMPTS` times, after which it
-	 * is a failure, like one GitHub couldn't give.
+	 * Copilot's answer for `entry`, recorded before any caller resumes with it: after a restart, the
+	 * one storage kept for the same account and token while it lasts, unless `fresh` or this process
+	 * has heard about the account since; otherwise Copilot's model API's, which storage keeps. An
+	 * access answer stands for the token while Copilot can't be asked (see `#standing`), the one
+	 * storage kept included. Copilot decides an answer before Chopin has it, so one that crossed an
+	 * answer of the other kind about the same account (the other completed after this one was asked)
+	 * may have been decided first: neither is settled from then on, and Copilot is asked again, at
+	 * most `ANSWER_ATTEMPTS` times, after which it is a failure. A question Copilot couldn't answer is
+	 * held (see `#failed`), and an answer that comes meanwhile, to a question asked before, takes its
+	 * place.
 	 */
 	async #asked(
 		key: string,
 		entry: HeldAnswer,
 		githubToken: string,
+		fresh: boolean,
 	): Promise<CopilotToken | undefined> {
+		let failed = false;
 		try {
+			let stored = this.#heard(entry.account) ? undefined : await this.#kept(key);
+			let kept = stored && restoredToken(stored, githubToken);
+			if (kept && !this.#standing.has(key) && !this.#refused.has(key)) {
+				this.#standing.set(key, {
+					token: kept,
+					account: entry.account,
+					since: entry.since,
+					asked: 0,
+				});
+			}
 			for (let attempt = 0; attempt < ANSWER_ATTEMPTS; attempt++) {
-				if (attempt) entry.since = this.#completed;
-				let token = await this.#exchange(githubToken);
+				if (attempt) {
+					entry.since = this.#completed;
+					entry.asked = ++this.#asks;
+				}
+				let restored = attempt === 0 && !fresh && stored
+						&& stored.expiresAt.getTime() > this.#clock().getTime()
+					? stored
+					: undefined;
+				let token: CopilotToken | undefined;
+				if (restored) {
+					token = restoredToken(restored, githubToken);
+					entry.at = restored.answeredAt.getTime();
+				} else {
+					try {
+						token = await this.#check(githubToken);
+					} catch (err) {
+						failed = true;
+						return await this.#failed(key, entry, err, githubToken);
+					}
+					entry.at = this.#clock().getTime();
+				}
 				let access = token ? "access" as const : "none" as const;
-				// A token already expired is no answer, as every caller takes it.
+				// An answer already lapsed is no answer, as every caller takes it.
 				let answer = !token || token.expiresAt > this.#clock().getTime();
 				if (this.#crossed(entry, access)) {
 					if (answer) this.#answered(entry, access, false);
 					continue;
 				}
+				// Copilot refused the token on a question put after this one: it is asked again.
+				if (token && (this.#refused.get(key)?.asked ?? 0) > entry.asked) continue;
 				if (token) entry.until = Math.min(entry.until, token.expiresAt - RENEW_BEFORE_MS);
-				if (answer) this.#answered(entry, access);
+				else if (restored) entry.until = Math.min(entry.until, restored.expiresAt.getTime());
+				if (answer) {
+					this.#answered(entry, access);
+					if (token) {
+						this.#standing.set(key, {
+							token,
+							account: entry.account,
+							since: entry.since,
+							asked: entry.asked,
+						});
+						this.#refused.delete(key);
+					}
+					if (!restored) this.#keep(key, token, entry.until);
+					// A question that failed meanwhile, asked after this one, gives way to this answer,
+					// though a time Copilot named to ask again still binds: it serves this access till then.
+					let current = this.#copilotTokens.get(key);
+					if (current?.failed && current !== entry) {
+						if (!current.said) this.#copilotTokens.set(key, entry);
+						else if (token) {
+							current.answer = Promise.resolve({
+								...token,
+								expiresAt: Math.max(token.expiresAt, current.until + RENEW_BEFORE_MS),
+							});
+							current.access = "access";
+							current.since = entry.since;
+						}
+					}
+				}
 				return token;
 			}
-			throw new Error("GitHub's answers about this Copilot account kept crossing others");
+			throw new Error("Copilot's answers about this account kept crossing others");
 		} catch (err) {
-			if (this.#copilotTokens.get(key) === entry) this.#copilotTokens.delete(key);
+			if (!failed && this.#copilotTokens.get(key) === entry) this.#copilotTokens.delete(key);
 			throw err;
+		}
+	}
+
+	/**
+	 * A question Copilot couldn't answer about a token, held until Copilot said to ask again, an hour
+	 * at most, or for `FAILED_HOLD_MS` where it didn't or named a time already past (`REFUSED_HOLD_MS`
+	 * once it refused to authenticate the token), so nothing but a fresh question asks it meanwhile,
+	 * and, once Copilot named the time, nothing at all. While Copilot can't be asked, the access it
+	 * last confirmed for the same account stands, as Atomic goes on with what it read of an account: for the same token (see `#standing`), else, for a token the account has
+	 * just been given (a sign-in's renewed token, a paired machine's), the latest confirmed for
+	 * another of its tokens; never once Copilot has since said the account can't use Copilot, and
+	 * never for a token Copilot refused to authenticate, which leaves nothing of it, here or in
+	 * storage. With nothing standing, the token is marked unanswered, so the answer that comes later
+	 * tells its people's launches.
+	 */
+	async #failed(
+		key: string,
+		entry: HeldAnswer,
+		err: unknown,
+		githubToken: string,
+	): Promise<CopilotToken> {
+		let now = this.#clock().getTime();
+		let refused = err instanceof CopilotTokenRefused;
+		let said = err instanceof CopilotUnavailable ? err.retryAt : undefined;
+		entry.failed = true;
+		if (said === undefined || said <= now) {
+			entry.until = now + (refused ? REFUSED_HOLD_MS : FAILED_HOLD_MS);
+		} else {
+			entry.said = true;
+			entry.until = Math.min(Math.max(said, now + 1_000), now + MAX_HOLD_MS);
+		}
+		// A refusal outdated by access Copilot confirmed on a later question is only a failure.
+		let unauthenticated = refused && this.#unauthenticated(key, now, entry.asked);
+		let standing = unauthenticated ? undefined : this.#standingFor(key, entry.account);
+		if (!standing || (this.#answers.get(entry.account)?.none ?? 0) > standing.since) {
+			this.#unanswered(entry);
+			throw err;
+		}
+		entry.access = "access";
+		entry.since = standing.since;
+		return {
+			...standing.token,
+			token: standing.token.raw ? githubToken : standing.token.token,
+			expiresAt: Math.max(standing.token.expiresAt, entry.until + RENEW_BEFORE_MS),
+		};
+	}
+
+	/**
+	 * The access standing for the token `key` is for: its own, else, unless Copilot refused to
+	 * authenticate it, the latest of its account's other tokens', as the GitHub token itself, for a
+	 * token Copilot's model API takes as it is.
+	 */
+	#standingFor(key: string, account: string): Standing | undefined {
+		let own = this.#standing.get(key);
+		if (own || this.#refused.has(key)) return own;
+		let latest: Standing | undefined;
+		for (let standing of this.#standing.values()) {
+			if (standing.account !== account || !standing.token.raw) continue;
+			if (!latest || standing.since > latest.since) latest = standing;
+		}
+		return latest;
+	}
+
+	/** Whether this process has had an answer from Copilot about `account`. */
+	#heard(account: string): boolean {
+		let latest = this.#answers.get(account);
+		return latest !== undefined && (latest.access > 0 || latest.none > 0);
+	}
+
+	/** Marks `entry`'s token as withheld for a question Copilot couldn't answer (see `#answered`). */
+	#unanswered(entry: HeldAnswer): void {
+		let latest = this.#answers.get(entry.account) ?? { access: 0, none: 0 };
+		(latest.unanswered ??= new Set()).add(entry.key);
+		this.#answers.set(entry.account, latest);
+	}
+
+	/** The answer storage kept for `key`, lapsed or not; none when storage can't be read. */
+	async #kept(key: string): Promise<CopilotAnswerRecord | undefined> {
+		return this.#storage.copilotAnswers.get(storedKey(key)).catch((): undefined => undefined);
+	}
+
+	/**
+	 * Keeps Copilot's answer about a token in storage, relied on until `until`, so a process that
+	 * starts later need not ask Copilot again meanwhile. Only what Copilot answered about a GitHub token
+	 * itself is kept, never the token. A process without the writer lease keeps nothing, and a write
+	 * that fails is said in the log.
+	 */
+	#keep(key: string, token: CopilotToken | undefined, until: number): void {
+		if (token && !token.raw) return;
+		let lease = this.#heldLease();
+		if (!lease) return;
+		let answer: CopilotAnswerRecord = {
+			key: storedKey(key),
+			access: token ? "access" : "none",
+			...(token?.models ? { models: token.models } : {}),
+			answeredAt: this.#clock(),
+			expiresAt: new Date(until),
+		};
+		this.#write(
+			key,
+			() => this.#storage.copilotAnswers.put(lease, answer),
+			"keep Copilot's answer about a token",
+		);
+	}
+
+	/** Forgets the answer storage kept for `key`, as `#keep` keeps one. */
+	#unkeep(key: string): void {
+		let lease = this.#heldLease();
+		if (!lease) return;
+		this.#write(
+			key,
+			() => this.#storage.copilotAnswers.delete(lease, storedKey(key)),
+			"forget Copilot's answer about a token",
+		);
+	}
+
+	/** Settles once every write to storage made so far has, as a process stopping waits for. */
+	async flush(): Promise<void> {
+		await Promise.all(this.#writing.values());
+	}
+
+	/**
+	 * Writes what storage keeps for `key` after every earlier write for it has settled, so they land
+	 * in the order they were made, a forgotten answer never brought back by a write made before it. A
+	 * write that fails is said in the log.
+	 */
+	#write(key: string, write: () => Promise<void>, what: string): void {
+		let written = (this.#writing.get(key) ?? Promise.resolve())
+			.then(write)
+			.catch(err => console.warn(`[ai] couldn't ${what}`, err));
+		this.#writing.set(key, written);
+		void written.then(() => {
+			if (this.#writing.get(key) === written) this.#writing.delete(key);
+		});
+	}
+
+	/** The writer lease while this process holds it; undefined otherwise. */
+	#heldLease(): Lease | undefined {
+		if (!this.#writer()) return undefined;
+		try {
+			return this.#lease();
+		} catch {
+			return undefined;
 		}
 	}
 
@@ -1829,12 +2189,12 @@ export class AiCredentials {
 	}
 
 	/**
-	 * Records GitHub's answer about an account as the latest of its kind, numbered as it completes,
+	 * Records Copilot's answer about an account as the latest of its kind, numbered as it completes,
 	 * and stops using any answer held about the same account that says otherwise, whichever of its
-	 * tokens asked: the next question about it asks GitHub again. Another account, a token connected
+	 * tokens asked: the next question about it asks Copilot again. Another account, a token connected
 	 * instead of the sign-in, keeps its own. An answer `kept` settles the account on it; one that
 	 * crossed an answer of the other kind settles nothing and disputes what the account was settled
-	 * on, if it says otherwise, so neither is used until GitHub answers a question put after it.
+	 * on, if it says otherwise, so neither is used until Copilot answers a question put after it.
 	 */
 	#answered(entry: HeldAnswer, access: "access" | "none", kept = true): void {
 		let latest = this.#answers.get(entry.account) ?? { access: 0, none: 0 };
@@ -1843,20 +2203,45 @@ export class AiCredentials {
 		this.#answers.set(entry.account, latest);
 		for (let [key, other] of this.#copilotTokens) {
 			if (other.account === entry.account && other.access && other.access !== access) {
-				this.#copilotTokens.delete(key);
+				this.#withdraw(key, other);
 			}
 		}
 		if (!kept) {
-			if (before && before !== access) latest.settled = "disputed";
+			if (before && before !== access) {
+				latest.settled = "disputed";
+				// Storage keeps neither answer of a dispute, so a restart asks again.
+				for (let [key, standing] of this.#standing) {
+					if (standing.account === entry.account) this.#unkeep(key);
+				}
+			}
 			return;
 		}
 		entry.access = access;
 		latest.settled = access;
-		// A seat GitHub confirms lost or regained, or confirms either way once it was disputed, changes
-		// what its people's launches may be given: their launches that last are told, as for a provider
-		// they connect or remove. The same answer again, and a question GitHub couldn't answer (a rate
+		let unanswered = latest.unanswered?.delete(entry.key) === true;
+		// The answer settles every other token of the account Copilot couldn't be asked about, which
+		// can stand on it now, but one Copilot refused to authenticate, which nothing stands in for.
+		for (let key of latest.unanswered ?? []) {
+			if (access === "access" && this.#refused.has(key)) continue;
+			latest.unanswered!.delete(key);
+			unanswered = true;
+		}
+		if (!latest.unanswered?.size) latest.unanswered = undefined;
+		// Copilot saying the account can't use Copilot leaves no access of it standing, here or in
+		// storage, where the answer about this token is about to replace its own.
+		if (access === "none") {
+			for (let [key, standing] of this.#standing) {
+				if (standing.account !== entry.account) continue;
+				this.#standing.delete(key);
+				if (key !== entry.key) this.#unkeep(key);
+			}
+		}
+		// A seat Copilot confirms lost or regained, or confirms either way once it was disputed or a
+		// question it couldn't answer withheld it from a token of the account, changes what its
+		// people's launches may be given: their launches that last are told, as for a provider they
+		// connect or remove. The same answer again, and a question Copilot couldn't answer (a rate
 		// limit among them), tell no one.
-		if (before && before !== access) {
+		if ((before && before !== access) || unanswered) {
 			for (let userId of this.#accountUsers.get(entry.account) ?? []) this.#told(userId);
 		}
 	}

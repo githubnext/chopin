@@ -17,6 +17,7 @@ import { MemoryPlannerCredentialStore } from "./planner-credentials";
 import { MemoryMachineDatabaseStore } from "./machine-databases";
 import { MemoryAiCredentialStore, MemoryAiPlaceholderStore } from "./ai-credentials";
 import { MemoryAiUsageStore } from "./ai-usage";
+import { MemoryCopilotAnswerStore } from "./copilot-answers";
 import { AiCutoffs } from "../ai-cutoffs";
 import { MemoryChatThreadStore } from "./chat-threads";
 import { MemoryPlannerLinkHoldStore } from "./planner-holds";
@@ -71,6 +72,7 @@ import type {
 	ChatAttachmentStore,
 	ChatThreadStore,
 	CollaborationStore,
+	CopilotAnswerStore,
 	DecisionAnswerStore,
 	DeferredTurnStore,
 	DocumentVersionStore,
@@ -269,6 +271,9 @@ export class MemoryStorage implements StorageAdapter {
 		cutoffs: this.#aiCutoffs,
 	});
 	readonly aiPlaceholders: AiPlaceholderStore = this.#aiPlaceholders;
+	readonly copilotAnswers: CopilotAnswerStore = new MemoryCopilotAnswerStore({
+		assertLease: held => this.#assertLease(held),
+	});
 	readonly aiUsage: AiUsageStore = new MemoryAiUsageStore({
 		userExists: id => this.#users.has(id),
 		assertLease: held => this.#assertLease(held),

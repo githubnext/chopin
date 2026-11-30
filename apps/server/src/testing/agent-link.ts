@@ -242,6 +242,7 @@ export function linkServer(
 		options?: PlannerAttachmentOptions;
 		catalogChanged?: AgentHooks["catalogChanged"];
 		ai?: AgentAi;
+		aiRetryMs?: number;
 	} = {},
 ) {
 	let links: AgentLink[] = [];
@@ -270,6 +271,7 @@ export function linkServer(
 					...liveness,
 					catalogChanged: holds.catalogChanged,
 					...(holds.ai ? { ai: holds.ai } : {}),
+					...(holds.aiRetryMs === undefined ? {} : { aiRetryMs: holds.aiRetryMs }),
 					register(_channelId, link) {
 						links.push(link);
 						return () => {

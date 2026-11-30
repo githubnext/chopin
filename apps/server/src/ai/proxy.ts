@@ -1,6 +1,6 @@
 import { AI_LAUNCH_HEADER, AI_PROXY_PATH, isAiProvider } from "@chopin/protocol/ai-credentials";
 
-import { COPILOT_MODEL_API } from "./copilot";
+import { COPILOT_MODEL_API, copilotRefusal } from "./copilot";
 import { modelCatalog } from "./model-catalog";
 
 import type { AiProvider } from "@chopin/protocol/ai-credentials";
@@ -263,7 +263,8 @@ const REFUSALS: Record<AiRefusal, { status: number; message: string }> = {
 	},
 	"copilot-unavailable": {
 		status: 502,
-		message: "GitHub can't give a Copilot token now. Try again in a moment.",
+		message:
+			"Chopin couldn't check your Copilot access with GitHub Copilot now. Try again in a moment.",
 	},
 	"sign-in-ended": {
 		status: 403,
@@ -596,7 +597,8 @@ function scrubbed(body: ReadableStream<Uint8Array>, secret: string): ReadableStr
  * code, never its reason phrase, and only allow-listed headers; a credential the provider echoes
  * is taken out of them and the body, a body the proxy can't decode is refused, and so is an answer
  * a header Chopin adds would carry the credential in. A 401 that says the key itself is invalid
- * marks that key so no later launch is given it. `/api/v1/ai/models.dev/api.json` serves the
+ * marks that key so no later launch is given it, and Copilot refusing a GitHub token or its account
+ * has its answer about that token asked again. `/api/v1/ai/models.dev/api.json` serves the
  * public model catalog, held for ten minutes, to a request carrying a live launch's credential
  * alone, and is fetched with no credential, so a placeholder in its query or another header, and a
  * query field that can't be decoded, is refused.
@@ -782,6 +784,10 @@ export function aiProxy(options: AiProxyOptions) {
 				`${provider} answered in an encoding Chopin can't read to take the key out of.`,
 				"upstream-encoding",
 			);
+		}
+		// Copilot refusing the token or the account has its answer about the token asked again.
+		if (provider === "github-copilot" && copilotRefusal(upstream)) {
+			options.credentials.copilotRefused(secret, upstream.status);
 		}
 		let refusal = KEY_REFUSED[provider];
 		if (upstream.status === 401 && refusal) {

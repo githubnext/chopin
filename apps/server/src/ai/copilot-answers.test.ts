@@ -1,0 +1,315 @@
+import { describe, expect, it } from "bun:test";
+
+import { testLease } from "../storage/contract-support";
+import { MemoryStorage } from "../storage/memory/adapter";
+import { CopilotTokenRefused, CopilotUnavailable } from "./copilot";
+import { AiCredentials } from "./credentials";
+
+import type { CopilotToken } from "./copilot";
+
+/** How Copilot answers the next questions: access, no seat, a token it won't take, or no answer. */
+type Answer = "access" | "none" | "refused" | "down" | { retryAt: number };
+
+/**
+ * A deployment whose Copilot answers each question about a GitHub token as `world.answer` says,
+ * holding a question while `world.hold` is set, on storage that outlives `start()`'s restarts.
+ */
+async function world() {
+	let now = new Date("2026-10-09T12:00:00.000Z");
+	let storage = new MemoryStorage();
+	for (let [id, login] of [["U_mona", "mona"], ["U_hubot", "hubot"]] as const) {
+		await storage.users.put({ id, login, avatarUrl: "avatar", now });
+	}
+	let lease = await testLease(storage);
+	let state = {
+		answer: "access" as Answer | ((token: string) => Answer),
+		asked: 0,
+		hold: undefined as Promise<void> | undefined,
+		/** The GitHub token a launch for `userId`, on `machineId` where it runs on one, is asked with. */
+		token: ({ userId, machineId }: { userId: string; machineId?: string }) =>
+			machineId ? `ghu_${machineId}` : `ghu_${userId}`,
+	};
+	let check = async (token: string): Promise<CopilotToken | undefined> => {
+		state.asked++;
+		let answer = typeof state.answer === "function" ? state.answer(token) : state.answer;
+		let hold = state.hold;
+		state.hold = undefined;
+		await hold;
+		if (answer === "none") return undefined;
+		if (answer === "refused") throw new CopilotTokenRefused("401");
+		if (answer === "down") throw new CopilotUnavailable("503");
+		if (typeof answer === "object") throw new CopilotUnavailable("429", answer.retryAt);
+		return { token, expiresAt: now.getTime() + 30 * 60_000, raw: true };
+	};
+	let start = () =>
+		new AiCredentials({
+			storage,
+			key: new Uint8Array(32).fill(5),
+			origin: "https://chopin.test",
+			clock: () => now,
+			githubToken: async input => state.token(input),
+			copilotToken: check,
+			lease: () => lease,
+		});
+	return {
+		state,
+		start,
+		storage,
+		now: () => now,
+		advance(ms: number) {
+			now = new Date(now.getTime() + ms);
+		},
+	};
+}
+
+/** The providers a launch for `userId` would be given now, on `machineId` if given, as one string. */
+async function given(credentials: AiCredentials, userId: string, machineId?: string) {
+	return (await credentials.available(userId, machineId)).providers.join(",") || "nothing";
+}
+
+describe("Copilot's answers about a person's GitHub token", () => {
+	it("let the access Copilot confirmed stand for everyone while it can't be asked, asking only as each hold ends", async () => {
+		let setting = await world();
+		let credentials = setting.start();
+		expect(await given(credentials, "U_mona")).toBe("github-copilot");
+		expect(await given(credentials, "U_hubot")).toBe("github-copilot");
+		setting.advance(30 * 60_000);
+		setting.state.answer = "down";
+		for (let minute = 0; minute < 4; minute++) {
+			let asked = setting.state.asked;
+			expect(await given(credentials, "U_mona")).toBe("github-copilot");
+			expect(await given(credentials, "U_hubot")).toBe("github-copilot");
+			expect(await given(credentials, "U_mona")).toBe("github-copilot");
+			expect(setting.state.asked - asked).toBe(2);
+			setting.advance(60_000);
+		}
+	});
+
+	it("wait out the hold Copilot asked for, a person's own check included, standing meanwhile on the answer storage kept across a restart", async () => {
+		let setting = await world();
+		expect(await given(setting.start(), "U_mona")).toBe("github-copilot");
+		setting.advance(5 * 60_000);
+		setting.state.answer = { retryAt: setting.now().getTime() + 60 * 60_000 };
+		let restarted = setting.start();
+		expect((await restarted.check("U_mona", "ghu_U_mona")).copilotAccess).toBe("access");
+		expect((await restarted.check("U_mona", "ghu_U_mona")).copilotAccess).toBe("access");
+		expect(await given(restarted, "U_mona")).toBe("github-copilot");
+		expect(setting.state.asked).toBe(2);
+		setting.state.answer = "access";
+		setting.advance(60 * 60_000);
+		expect(await given(restarted, "U_mona")).toBe("github-copilot");
+		expect(setting.state.asked).toBe(3);
+	});
+
+	it("serve an answer to an earlier question through the hold a later one left, still waiting out the time Copilot named", async () => {
+		let setting = await world();
+		let credentials = setting.start();
+		let release = Promise.withResolvers<void>();
+		setting.state.hold = release.promise;
+		let first = given(credentials, "U_mona");
+		await Bun.sleep(5);
+		setting.state.answer = { retryAt: setting.now().getTime() + 60 * 60_000 };
+		expect((await credentials.check("U_mona", "ghu_U_mona")).copilotAccess).toBe("unknown");
+		release.resolve();
+		expect(await first).toBe("github-copilot");
+		setting.advance(5 * 60_000);
+		expect(await given(credentials, "U_mona")).toBe("github-copilot");
+		expect((await credentials.check("U_mona", "ghu_U_mona")).copilotAccess).toBe("access");
+		expect(setting.state.asked).toBe(2);
+		setting.state.answer = "access";
+		setting.advance(60 * 60_000);
+		expect((await credentials.check("U_mona", "ghu_U_mona")).copilotAccess).toBe("access");
+		expect(setting.state.asked).toBe(3);
+	});
+
+	it("let an answer to an earlier question replace the hold a later one left", async () => {
+		let setting = await world();
+		let credentials = setting.start();
+		let release = Promise.withResolvers<void>();
+		setting.state.hold = release.promise;
+		let first = given(credentials, "U_mona");
+		await Bun.sleep(5);
+		setting.state.answer = { retryAt: setting.now().getTime() + 60 * 60_000 };
+		expect((await credentials.check("U_mona", "ghu_U_mona")).copilotAccess).toBe("unknown");
+		release.resolve();
+		expect(await first).toBe("github-copilot");
+		setting.advance(5 * 60_000);
+		expect(await given(credentials, "U_mona")).toBe("github-copilot");
+		expect(setting.state.asked).toBe(2);
+	});
+
+	it("never let access Copilot gave on an older question override it refusing the token on a newer one, nor the other way round", async () => {
+		for (
+			let [first, then, after] of [["access", "refused", "nothing"], [
+				"refused",
+				"access",
+				"github-copilot",
+			]] as const
+		) {
+			let setting = await world();
+			let credentials = setting.start();
+			let release = Promise.withResolvers<void>();
+			setting.state.hold = release.promise;
+			setting.state.answer = first;
+			let older = given(credentials, "U_mona");
+			await Bun.sleep(5);
+			setting.state.answer = then;
+			await credentials.check("U_mona", "ghu_U_mona");
+			release.resolve();
+			await older;
+			expect(await given(credentials, "U_mona")).toBe(after);
+		}
+	});
+
+	it("let no access held for a token stand once Copilot refuses to authenticate it, and still wait out the time Copilot named", async () => {
+		let setting = await world();
+		let credentials = setting.start();
+		expect(await given(credentials, "U_mona")).toBe("github-copilot");
+		setting.advance(30 * 60_000);
+		setting.state.answer = { retryAt: setting.now().getTime() + 60 * 60_000 };
+		expect(await given(credentials, "U_mona")).toBe("github-copilot");
+		expect(setting.state.asked).toBe(2);
+		setting.advance(60_000);
+		credentials.copilotRefused("ghu_U_mona", 401);
+		expect(await given(credentials, "U_mona")).toBe("nothing");
+		expect(setting.state.asked).toBe(2);
+		setting.advance(60 * 60_000);
+		setting.state.answer = "access";
+		expect(await given(credentials, "U_mona")).toBe("github-copilot");
+		expect(setting.state.asked).toBe(3);
+	});
+
+	it("never let a slow write bring back an answer storage was told to forget", async () => {
+		let setting = await world();
+		let answers = setting.storage.copilotAnswers;
+		let put = answers.put.bind(answers);
+		let slow = Promise.withResolvers<void>();
+		answers.put = async (lease, answer) => {
+			await slow.promise;
+			return put(lease, answer);
+		};
+		let credentials = setting.start();
+		expect(await given(credentials, "U_mona")).toBe("github-copilot");
+		// The seat goes, and Copilot says so about another token of the account.
+		setting.state.answer = "none";
+		expect(await given(credentials, "U_mona", "M_studio")).toBe("nothing");
+		slow.resolve();
+		await Bun.sleep(5);
+		setting.state.answer = "down";
+		expect(await given(setting.start(), "U_mona")).toBe("nothing");
+	});
+
+	it("tell a person's launches once Copilot answers after it couldn't be asked, and tell no one again for the same answer", async () => {
+		let setting = await world();
+		let credentials = setting.start();
+		let told: string[] = [];
+		credentials.onChanged(userId => told.push(userId));
+		setting.state.answer = "down";
+		expect(await given(credentials, "U_mona")).toBe("nothing");
+		setting.state.answer = "access";
+		setting.advance(60_000);
+		expect(await given(credentials, "U_mona")).toBe("github-copilot");
+		expect(told).toEqual(["U_mona"]);
+		setting.advance(30 * 60_000);
+		expect(await given(credentials, "U_mona")).toBe("github-copilot");
+		expect(told).toEqual(["U_mona"]);
+	});
+
+	it("ask again once Copilot refused a request sent with the token, an answer a minute old or more, letting no access stand for a token it refused to authenticate", async () => {
+		for (let [status, after] of [[401, "nothing"], [403, "github-copilot"]] as const) {
+			let setting = await world();
+			let credentials = setting.start();
+			expect(await given(credentials, "U_mona")).toBe("github-copilot");
+			setting.state.answer = "down";
+			credentials.copilotRefused("ghu_U_mona", status);
+			expect(await given(credentials, "U_mona")).toBe("github-copilot");
+			expect(setting.state.asked).toBe(1);
+			setting.advance(60_000);
+			credentials.copilotRefused("ghu_U_mona", status);
+			expect(await given(credentials, "U_mona")).toBe(after);
+			expect(setting.state.asked).toBe(2);
+			expect(await given(setting.start(), "U_mona")).toBe(after);
+		}
+	});
+
+	it("let the account's latest confirmed access stand for a token it was just given, while Copilot can't be asked", async () => {
+		let setting = await world();
+		let credentials = setting.start();
+		expect(await given(credentials, "U_mona")).toBe("github-copilot");
+		setting.advance(10 * 60_000);
+		setting.state.answer = { retryAt: setting.now().getTime() + 60 * 60_000 };
+		setting.state.token = () => "ghu_U_mona_renewed";
+		expect(await given(credentials, "U_mona")).toBe("github-copilot");
+		// Not for a token Copilot refused to authenticate.
+		setting.state.answer = token => token === "ghu_M_studio" ? "refused" : "down";
+		setting.state.token = ({ machineId }) => machineId ? `ghu_${machineId}` : "ghu_U_mona_renewed";
+		expect(await given(credentials, "U_mona", "M_studio")).toBe("nothing");
+	});
+
+	it("ask again at once about a token Copilot refused to authenticate when it is checked or connected again", async () => {
+		let setting = await world();
+		let credentials = setting.start();
+		let pat = "github_pat_mona_needs_copilot_requests_0000";
+		setting.state.answer = "refused";
+		let connect = () =>
+			credentials.connect("U_mona", "github-copilot", { kind: "api-key", secret: pat }).then(
+				summary => summary.copilotAccess,
+				(err: Error) => err.message,
+			);
+		expect(await connect()).toBe("GitHub Copilot refused this token. Check it and try again.");
+		setting.state.answer = "access";
+		setting.advance(30_000);
+		expect(await connect()).toBe("access");
+		expect(setting.state.asked).toBe(2);
+	});
+
+	it("tell a person's launches once Copilot answers for a token the account was given while it couldn't be asked", async () => {
+		let setting = await world();
+		let credentials = setting.start();
+		let told = 0;
+		credentials.onChanged(() => told++);
+		setting.state.answer = "down";
+		expect(await given(credentials, "U_mona")).toBe("nothing");
+		setting.state.answer = "access";
+		setting.state.token = () => "ghu_U_mona_renewed";
+		setting.advance(60_000);
+		expect(await given(credentials, "U_mona")).toBe("github-copilot");
+		expect(told).toBe(1);
+	});
+
+	it("tell no one when one of an account's tokens keeps failing and another's answer doesn't change", async () => {
+		let setting = await world();
+		let credentials = setting.start();
+		setting.state.answer = token => token === "ghu_M_studio" ? "refused" : "access";
+		let told = 0;
+		credentials.onChanged(() => told++);
+		expect(await given(credentials, "U_mona")).toBe("github-copilot");
+		for (let cycle = 0; cycle < 4; cycle++) {
+			expect(await given(credentials, "U_mona", "M_studio")).toBe("nothing");
+			setting.advance(30 * 60_000);
+			expect(await given(credentials, "U_mona")).toBe("github-copilot");
+		}
+		expect(told).toBe(0);
+		// Its people are told once the token that failed is answered.
+		setting.state.answer = "access";
+		setting.advance(5 * 60_000);
+		expect(await given(credentials, "U_mona", "M_studio")).toBe("github-copilot");
+		expect(told).toBe(1);
+	});
+
+	it("let no access stand once Copilot says the account can't use Copilot, or refuses to authenticate the token", async () => {
+		for (let denial of ["none", "refused"] as const) {
+			let setting = await world();
+			let credentials = setting.start();
+			expect(await given(credentials, "U_mona")).toBe("github-copilot");
+			setting.advance(30 * 60_000);
+			setting.state.answer = denial;
+			expect(await given(credentials, "U_mona")).toBe("nothing");
+			setting.state.answer = "down";
+			setting.advance(30 * 60_000);
+			expect(await given(credentials, "U_mona")).toBe("nothing");
+			// Nor does storage bring it back after a restart.
+			expect(await given(setting.start(), "U_mona")).toBe("nothing");
+		}
+	});
+});
