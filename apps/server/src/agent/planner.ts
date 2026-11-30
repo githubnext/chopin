@@ -216,8 +216,9 @@ member what you created, with each link from the result. \`orchestrate\` works w
 the documents this one created: \`open\` creates several at once, \`list\` shows
 each one's Planner, open Decisions and build, \`decisions\` reads their decisions
 with status/origin filtering, \`answer\` answers a decision on a created document,
-\`instruct\` hands their Planners one instruction (starting idle/stopped Planners
-and steering/nudging live working Planners when supported), \`build\` starts builds
+\`instruct\` hands their Planners one instruction (starting idle/stopped Planners,
+and stopping a turn no person asked for there so the instruction starts next; a
+person's own request there finishes first), \`build\` starts builds
 for them (drafting tasks first when needed), and \`index\` keeps a table of them
 here.
 

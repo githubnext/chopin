@@ -5,11 +5,12 @@
  * each created document's state as Chopin holds it; `decisions` reads decisions across created
  * documents with status/origin filtering; `answer` answers one decision on a created document;
  * `instruct` hands their Planners one instruction as the requesting person's message (starting
- * stopped Planners and steering/nudging live working Planners when supported); `build` starts
- * builds (drafting tasks first when needed) across created documents; `index` keeps a table of
- * them in this document. A document belongs here only while its stored `createdFrom` names this
- * one, in the same repository, top-level and unarchived, so orchestration is strictly contained
- * and non-transitive.
+ * stopped Planners, and interrupting a running turn no person asked for there, as Stop would, so
+ * the instruction starts next; a person's own request finishes first, with the instruction right
+ * behind it); `build` starts builds (drafting tasks first when needed) across created documents;
+ * `index` keeps a table of them in this document. A document belongs here only while its stored
+ * `createdFrom` names this one, in the same repository, top-level and unarchived, so orchestration
+ * is strictly contained and non-transitive.
  */
 import { documentPath } from "@chopin/protocol/document-url";
 
@@ -30,6 +31,7 @@ import {
 
 import type { BuildRequest } from "@chopin/protocol/implementation";
 import type { AuthenticatedSession } from "../auth/session";
+import type { Placed } from "../chat/service";
 import type { GitHubUser, Repository as GitHubRepository } from "../github/client";
 import type { InvokePlannerError } from "../mcp";
 import type {
@@ -64,6 +66,11 @@ export const MAX_OPEN = 20;
 export const MAX_CREATED = 200;
 /** How many documents are created, inspected, instructed, or built at once. */
 const CONCURRENCY = 4;
+/**
+ * How long `instruct` waits to hear that an instruction placed to start next has started: the turn
+ * it stopped, or found ending, has to end first, and a machine has 10 seconds to end a stopped one.
+ */
+export const INTERRUPT_MS = 30_000;
 
 export const ORCHESTRATE_OPERATIONS = [
 	"open",
@@ -106,8 +113,10 @@ export const ORCHESTRATE_SCHEMA = {
 				+ "this one created, with its Planner, open Decisions and build; `decisions` reads "
 				+ "decisions across created documents with optional status/origin filters; `answer` "
 				+ "answers one decision on a created `target` document; `instruct` sends `instruction` "
-				+ "to their Planners (starting stopped Planners and steering/nudging live working "
-				+ "Planners when supported); `build` starts builds (drafting tasks first when needed) "
+				+ "to their Planners as the person's message (a stopped or idle Planner starts on it; a "
+				+ "turn no person asked for there is stopped, as Stop would, and the instruction starts "
+				+ "next; a person's own request there finishes first, with the instruction right behind "
+				+ "it); `build` starts builds (drafting tasks first when needed) "
 				+ "across created documents; `index` writes or refreshes their table in this document.",
 		},
 		documents: {
@@ -418,7 +427,12 @@ export type OrchestrateRequest = Omit<NewDocumentRequest, "arguments"> & {
 type Instructed =
 	& Pick<CreatedDocumentState, "id" | "title" | "url">
 	& (
-		| { started: true; steered?: true }
+		/** `interrupted`: a running turn no person asked for there was stopped for it. */
+		| { started: true; interrupted?: true }
+		/** It starts once the person's own request, or earlier instruction, ahead of it ends. */
+		| { started: false; queued: true; message: string }
+		/** In the slot to start next, behind a turn that has not ended yet. */
+		| { started: false; pending: true; reason: "interrupt-pending"; message: string }
 		| { started: false; reason: string; message?: string }
 	);
 
@@ -708,39 +722,103 @@ async function instruct(
 		name: auth.repository.name,
 		defaultBranch: auth.repository.defaultBranch,
 	};
-	let documents = await bounded(chosen, async (channel): Promise<Instructed> => {
-		let shown = { id: channel.id, title: channel.title, url: url(deps, channel) };
-		if (request.signal?.aborted) return { ...shown, started: false, reason: "cancelled" };
-		let wasWorking = deps.planner(channel.id) === "working";
-		let code: InvokePlannerError | undefined;
-		try {
-			code = await deps.invoke({
-				channel,
-				repository: hosted,
-				user: auth.user,
-				...(auth.session ? { session: auth.session } : {}),
-				instruction: args.instruction,
-			});
-		} catch (err) {
-			console.error("[chat] instructing a created document's Planner failed:", err);
-			code = "planner-unavailable";
-		}
-		if (!code) {
-			return { ...shown, started: true, ...(wasWorking ? { steered: true as const } : {}) };
-		}
-		let message = await deps.refusal?.(code, channel, shown.url);
-		return { ...shown, started: false, reason: code, ...(message ? { message } : {}) };
-	});
+	let placing = await bounded(
+		chosen,
+		async (channel): Promise<{ outcome: Promise<Instructed> }> => {
+			let shown = { id: channel.id, title: channel.title, url: url(deps, channel) };
+			if (request.signal?.aborted) return known({ ...shown, started: false, reason: "cancelled" });
+			let placed = undefined as Placed | undefined;
+			let code: InvokePlannerError | undefined;
+			try {
+				code = await deps.invoke({
+					channel,
+					repository: hosted,
+					user: auth.user,
+					...(auth.session ? { session: auth.session } : {}),
+					instruction: args.instruction,
+					orchestrated: { from: source.title, interrupt: where => placed = where },
+				});
+			} catch (err) {
+				console.error("[chat] instructing a created document's Planner failed:", err);
+				code = "planner-unavailable";
+			}
+			if (code === "planner-busy") {
+				return known({ ...shown, started: false, reason: code, message: TOO_MUCH_WAITING });
+			}
+			if (code) {
+				let message = await deps.refusal?.(code, channel, shown.url);
+				return known({ ...shown, started: false, reason: code, ...(message ? { message } : {}) });
+			}
+			if (placed?.kind === "queued") {
+				let message = placed.behind
+					? `Its Planner is answering @${placed.behind} first; the instruction starts right after.`
+					: "Its Planner starts an earlier instruction first; this one starts right after it.";
+				return known({ ...shown, started: false, queued: true, message });
+			}
+			if (!placed) return known({ ...shown, started: true });
+			let next = placed;
+			// Waited for together once every document has its instruction, so one slow turn holds none.
+			return {
+				outcome: within(next.started, INTERRUPT_MS, request.signal).then((began): Instructed => {
+					if (began) {
+						return { ...shown, started: true, ...(next.interrupted ? { interrupted: true } : {}) };
+					}
+					if (began === false) {
+						return { ...shown, started: false, reason: "planner-unavailable", message: LET_GO };
+					}
+					return {
+						...shown,
+						started: false,
+						pending: true,
+						reason: "interrupt-pending",
+						message: next.interrupted ? STOPPED_TURN_ENDING : CURRENT_WORK_ENDING,
+					};
+				}),
+			};
+		},
+	);
+	let documents = await Promise.all(placing.map(document => document.outcome));
 	return {
 		ok: true,
 		operation: "instruct",
 		documents,
 		...(unknown?.length ? { unknown } : {}),
-		next: "Each started or steered Planner runs on its own; this turn need not wait for them. "
-			+ "Tell the person which started or received the nudge, with their links, and why any "
-			+ "did not. A Planner refused as busy (on a non-steerable harness) can be instructed "
-			+ "again once its turn ends.",
+		next: "Each started Planner runs on its own; this turn need not wait for them. `interrupted` "
+			+ "means a turn no person asked for there was stopped for the instruction. `queued` means "
+			+ "its Planner finishes a person's own request, or an earlier instruction, first and starts "
+			+ "this one right after. `pending` means the turn ahead of it has not ended yet, and it "
+			+ "starts as soon as that turn does. None of those needs instructing again. Tell the "
+			+ "person which started, were queued or are pending, with their links, and why any did not.",
 	};
+}
+
+const TOO_MUCH_WAITING = "Its Planner has too much waiting already to take another instruction "
+	+ "now.";
+const LET_GO = "Its document closed, or Chopin restarted, before the instruction started. It is "
+	+ "in that document's Chat, unread.";
+const STOPPED_TURN_ENDING = "Its Planner's turn was stopped for the instruction but has not "
+	+ "ended yet. The instruction is in that document's Chat and starts as soon as the stopped turn "
+	+ "finishes.";
+const CURRENT_WORK_ENDING = "Its Planner is finishing its current work. The instruction is in "
+	+ "that document's Chat and starts as soon as that work finishes.";
+
+/** An outcome `instruct` knows at once, in the shape it waits on. */
+function known(outcome: Instructed): { outcome: Promise<Instructed> } {
+	return { outcome: Promise.resolve(outcome) };
+}
+
+/** `promise`'s value, or undefined once `ms` pass or `signal` aborts first. */
+function within<T>(promise: Promise<T>, ms: number, signal?: AbortSignal): Promise<T | undefined> {
+	let bounded = Promise.withResolvers<T | undefined>();
+	let timer = setTimeout(() => bounded.resolve(undefined), ms);
+	let abort = () => bounded.resolve(undefined);
+	signal?.addEventListener("abort", abort, { once: true });
+	if (signal?.aborted) abort();
+	void promise.then(bounded.resolve, abort);
+	return bounded.promise.finally(() => {
+		clearTimeout(timer);
+		signal?.removeEventListener("abort", abort);
+	});
 }
 
 async function buildTargets(

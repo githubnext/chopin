@@ -558,8 +558,9 @@ turn ends before it can read the message, an idle Chat starts a turn for it and 
 says plainly that Chopin did not read it. A comment note, an `invoke_planner as system` call
 and a task draft need a turn of their own, so a running turn refuses them before anything is
 saved. Only Chopin's own scheduling still waits for the running turn (or, for a job, a person's), in `chat.waiting`:
-background jobs and server-authored instructions nobody typed (initiative, readiness,
-decision follow-ups). `planner_deferred_turns` is no longer written or read;
+background jobs, server-authored instructions nobody typed (initiative, readiness,
+decision follow-ups), and an `orchestrate instruct` instruction waiting behind a person's own
+request. `planner_deferred_turns` is no longer written or read;
 at start the writer-lease holder closes any row an earlier release left open
 (`deferredTurns.retire`), so a message it held stays in its Chat as an ordinary one that no
 Planner took. The table and its rows are kept, and no migration was added.
@@ -740,8 +741,15 @@ reaches only unarchived top-level documents in the same repository whose
   through the shared atomic `answerDecision` core (`service-submit.ts` + durable
   idempotency in `mcp/decisions.ts`), with full Planner handoff parity.
 - `instruct`: posts one instruction as the person's message to all or named
-  (`targets`) created documents, starting stopped Planners and steering/nudging
-  live working Planners (`steered: true`) when supported.
+  (`targets`) created documents and interrupts and sends: it starts stopped or
+  idle Planners, stops a running turn no person asked for there exactly as Stop
+  does (`interrupted: true`) so the instruction starts next, and never steers.
+  A person's own request there is never cut short: the instruction waits right
+  behind it (`queued: true`) in `chat.waiting`. A stopped turn that has not
+  ended within `INTERRUPT_MS` keeps the instruction in place to start next
+  (`pending: true`, `interrupt-pending`). Instructions from `orchestrate` and
+  `create_document` mark their turns `orchestrated` (`Chat.Orchestrated`), which
+  a later instruction may interrupt.
 - `build`: starts (or drafts-then-starts, retries, or rebuilds) created
   documents through the shared `startPlanBuild` core (`tasks/start-build.ts`,
   shared with browser routes and MCP `build_plan`).

@@ -641,8 +641,9 @@ export const TOOLS: Tool[] = [
 			+ "(`createdFrom`): `open` creates up to 20 documents at once; `list` reports Planner, "
 			+ "open Decisions, and build states; `decisions` reads decisions across created documents "
 			+ "with optional status/origin filters; `answer` settles one decision on a created target "
-			+ "document with Planner parity; `instruct` starts stopped Planners and steers/nudges "
-			+ "live working Planners when supported; `build` starts builds (drafting first when "
+			+ "document with Planner parity; `instruct` starts stopped Planners and stops a turn no "
+			+ "person asked for there, so the instruction starts next (a person's own request "
+			+ "finishes first, with it right behind); `build` starts builds (drafting first when "
 			+ "needed); `index` writes or refreshes the table in the source document. Strictly "
 			+ "contained to direct unarchived same-repository top-level documents created from `id`.",
 		inputSchema: {
