@@ -142,6 +142,23 @@ export const AGENT_FEATURES = {
 	 * what it reads. Without the feature no grant carries `account`.
 	 */
 	accountIds: "account-ids",
+	/**
+	 * With `resumable-sessions` (the server names it only beside that feature): a turn can outlive
+	 * the process that started it. Every `tools`, `part`, `host-tool-call` and `turn-end` of a turn
+	 * carries `seq`, 1 for its first and one more for each after it. A server that is restarting may
+	 * send `turn-handover` for a running turn instead of aborting it: it has applied the turn's frames
+	 * up to `after` and decided every host call among them, and it applies and answers nothing more of
+	 * that turn. The client keeps the turn running across the close, with its pending host calls open
+	 * and every frame after `after` kept, and names it in its next `resume`. The process that takes
+	 * over lists the turns it adopted in `resumed` with its own cursor, `after`; the client resends
+	 * every frame after it, in order, and goes on. A turn the client named that `resumed` does not list
+	 * was not adopted: the client ends it and sends nothing more for it. One not taken back within
+	 * `withinMs` of the close the client aborts; if a later `resumed` lists it anyway, the client sends
+	 * only `turn-end` with `status: "aborted"` and `seq` one after `after`. A frame whose `seq` the
+	 * server has already applied is dropped, and one that skips a number fails the turn. Without the
+	 * feature no frame carries `seq`, and a restart ends a running turn as before.
+	 */
+	turnHandover: "turn-handover",
 } as const;
 
 /**
@@ -191,6 +208,8 @@ const MAX_NOTE = MAX_LINK_NOTE_LENGTH;
 const MAX_TOOLS = 256;
 /** The most sessions one link keeps across a drop. */
 const MAX_HELD_SESSIONS = 64;
+/** The largest `seq` a turn's frame may carry. */
+const MAX_SEQ = Number.MAX_SAFE_INTEGER;
 const MAX_QUESTIONS = 16;
 const MAX_OPTIONS = 32;
 const MAX_TURN_ATTACHMENTS = 20;
@@ -202,6 +221,8 @@ const name = z.string().min(1).max(MAX_NAME);
 const note = z.string().max(MAX_NOTE);
 const text = z.string().max(MAX_LINK_MESSAGE_BYTES);
 const count = z.number().int().nonnegative();
+/** With `turn-handover`: a turn frame's number, 1 for its first and one more for each after it. */
+const seq = z.number().int().min(1).max(MAX_SEQ);
 const json = z.json();
 
 const finishReason = z.strictObject({
@@ -476,6 +497,18 @@ const heldSessions = z.array(z.strictObject({
 	requests: z.array(id).max(MAX_OPEN_REQUESTS),
 })).max(MAX_HELD_SESSIONS);
 
+/**
+ * With `turn-handover`: in `resume`, the turns a client still runs from a `turn-handover`, each in a
+ * session it also names; in `resumed`, with `after`, the turns the server adopted and the last
+ * frame of each it has applied.
+ */
+const heldTurns = z.array(z.strictObject({ session: id, turn: id })).max(MAX_HELD_SESSIONS);
+const adoptedTurns = z.array(z.strictObject({
+	session: id,
+	turn: id,
+	after: z.number().int().min(0).max(MAX_SEQ),
+})).max(MAX_HELD_SESSIONS);
+
 /** An environment variable's name, as a runner sets a provider's key variable. */
 const variable = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,127}$/);
 
@@ -519,8 +552,17 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
 		session: id,
 		turn: id,
 		names: z.array(name).max(MAX_TOOLS),
+		/** With `turn-handover`. */
+		seq: seq.optional(),
 	}),
-	z.strictObject({ type: z.literal("part"), session: id, turn: id, part: streamPartSchema }),
+	z.strictObject({
+		type: z.literal("part"),
+		session: id,
+		turn: id,
+		part: streamPartSchema,
+		/** With `turn-handover`. */
+		seq: seq.optional(),
+	}),
 	z.strictObject({
 		type: z.literal("host-tool-call"),
 		session: id,
@@ -528,6 +570,8 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
 		toolCallId: id,
 		toolName: name,
 		input: text,
+		/** With `turn-handover`. */
+		seq: seq.optional(),
 	}),
 	z.strictObject({
 		type: z.literal("turn-end"),
@@ -535,6 +579,8 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
 		turn: id,
 		status: z.enum(["finished", "failed", "aborted"]),
 		message: note.optional(),
+		/** With `turn-handover`. */
+		seq: seq.optional(),
 	}),
 	z.strictObject({
 		type: z.literal("input-request"),
@@ -574,9 +620,15 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
 	}),
 	/**
 	 * With `resumable-sessions`, the first message after `attached`: the sessions this client
-	 * still holds from a link that dropped, and the questions each still waits on.
+	 * still holds from a link that dropped, and the questions each still waits on. With
+	 * `turn-handover`, `turns` names the turns it still runs from a `turn-handover`.
 	 */
-	z.strictObject({ type: z.literal("resume"), sessions: heldSessions }),
+	z.strictObject({
+		type: z.literal("resume"),
+		sessions: heldSessions,
+		/** With `turn-handover`. */
+		turns: heldTurns.optional(),
+	}),
 	/**
 	 * With `ai-catalog`: asks, once per link, for the link's catalog grants (after `resumed` on a
 	 * link that resumes). Asking again changes nothing.
@@ -719,6 +771,20 @@ export const serverMessageSchema = z.discriminatedUnion("type", [
 	}),
 	z.strictObject({ type: z.literal("abort"), session: id, turn: id }),
 	/**
+	 * With `turn-handover`: this process is restarting and hands the running turn on. It applied the
+	 * turn's frames up to `after` and decided every host call among them, and applies and answers
+	 * nothing more of it. Keep the turn running, its pending host calls open and its frames after
+	 * `after` kept, and name it in the next `resume`; abort it if no `resumed` lists it within
+	 * `withinMs` of the link closing.
+	 */
+	z.strictObject({
+		type: z.literal("turn-handover"),
+		session: id,
+		turn: id,
+		after: z.number().int().min(0).max(MAX_SEQ),
+		withinMs: z.number().int().min(1),
+	}),
+	/**
 	 * With `ai-credentials`: the session's grants changed, and `ai` replaces what `start`, `fork` or
 	 * an earlier `ai` gave. The earlier launch's credential and placeholders stop working; an empty
 	 * `providers` says the session has no grant now.
@@ -759,9 +825,16 @@ export const serverMessageSchema = z.discriminatedUnion("type", [
 	/**
 	 * The answer to `resume`: the sessions the server kept and gave back, each with the questions
 	 * it still holds, open or answered meanwhile. Anything the client held that is not listed has
-	 * ended.
+	 * ended. With `turn-handover`, `turns` lists the turns the server adopted, each with the last
+	 * frame it has applied (`after`): resend every frame after it, in order. A turn the client named
+	 * that is not listed was not adopted.
 	 */
-	z.strictObject({ type: z.literal("resumed"), sessions: heldSessions }),
+	z.strictObject({
+		type: z.literal("resumed"),
+		sessions: heldSessions,
+		/** With `turn-handover`. */
+		turns: adoptedTurns.optional(),
+	}),
 ]);
 
 export type CapabilityCatalog = z.infer<typeof capabilityCatalogSchema>;
