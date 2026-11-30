@@ -1036,12 +1036,15 @@ export class PostgresStorage implements StorageAdapter {
 			input.now,
 		);
 		await transaction`
-			INSERT INTO channel_state (channel_id, sidecar, unanswered_decisions, open_cards)
+			INSERT INTO channel_state (
+				channel_id, sidecar, unanswered_decisions, open_cards, open_cards_revision
+			)
 			VALUES (
 				${input.id},
 				${input.initial ? JSON.stringify(input.initial.sidecar) : "null"}::jsonb,
 				${sidecarUnansweredDecisions(input.initial?.sidecar)},
-				${JSON.stringify(sidecarOpenCards(input.initial?.sidecar))}::text::jsonb
+				${JSON.stringify(sidecarOpenCards(input.initial?.sidecar))}::text::jsonb,
+				0
 			)
 		`;
 		if (input.initial) {
@@ -1841,13 +1844,21 @@ export class PostgresStorage implements StorageAdapter {
 				`;
 				}
 				if (input.sidecar !== undefined) {
+					let cards = input.openCards ?? sidecarOpenCards(input.sidecar);
 					await transaction`
 					UPDATE channel_state
 					SET
 						sidecar = ${JSON.stringify(input.sidecar)}::jsonb,
 						unanswered_decisions = ${sidecarUnansweredDecisions(input.sidecar)},
-						open_cards = ${JSON.stringify(sidecarOpenCards(input.sidecar))}::text::jsonb
+						open_cards = ${JSON.stringify(cards)}::text::jsonb,
+						open_cards_revision = ${revision}
 					WHERE channel_id = ${input.channelId}
+				`;
+				} else {
+					// The sidecar is as it was: a summary true at the last revision is true at this one.
+					await transaction`
+					UPDATE channel_state SET open_cards_revision = ${revision}
+					WHERE channel_id = ${input.channelId} AND open_cards_revision = ${current}
 				`;
 				}
 				for (let [ordinal, item] of input.events.entries()) {
@@ -2043,7 +2054,10 @@ export class PostgresStorage implements StorageAdapter {
 					SET
 						sidecar = ${JSON.stringify(input.sidecar)}::jsonb,
 						unanswered_decisions = ${sidecarUnansweredDecisions(input.sidecar)},
-						open_cards = ${JSON.stringify(sidecarOpenCards(input.sidecar))}::text::jsonb
+						open_cards = ${
+					JSON.stringify(input.openCards ?? sidecarOpenCards(input.sidecar))
+				}::text::jsonb,
+						open_cards_revision = ${revision}
 					WHERE channel_id = ${input.channelId}
 				`;
 				await transaction`

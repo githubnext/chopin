@@ -292,6 +292,12 @@ export interface DecisionInboxStore {
 	): Promise<{ revision: number; cards: DecisionInboxRow[] } | undefined>;
 	/** Marks cards seen at a generation; a lower one changes nothing, a gone document is skipped. */
 	markSeen(input: DecisionSeen): Promise<void>;
+	/**
+	 * Fills again, in document id order after `after`, up to `limit` summaries an earlier release
+	 * left stale (see migration 058); `next` is where to go on, absent once none are left. Run by
+	 * the writer lease's holder. A store that derives its summaries as it reads has none to fill.
+	 */
+	backfill(after: string | undefined, limit: number): Promise<{ repaired: number; next?: string }>;
 }
 
 /** A document's editing sessions, newest first. History is derived; nothing replays it. */

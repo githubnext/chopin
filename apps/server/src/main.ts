@@ -141,7 +141,7 @@ import { createDocument as createHostedDocument, MCP_SESSION_IDLE_MS } from "./m
 import { CANNOT_STEER } from "./chat/steering";
 import { registerMcpRoutes } from "./mcp/routes";
 import { registerNavigationRoutes } from "./navigation/routes";
-import { answerFromInbox } from "./questions/inbox-answer";
+import { answerFromInbox, InboxHolds } from "./questions/inbox-answer";
 import { registerDecisionInboxRoutes } from "./questions/inbox-routes";
 import { AI_PROXY_PATH } from "@chopin/protocol/ai-credentials";
 import { AiCredentials, launchSteps } from "./ai/credentials";
@@ -1183,6 +1183,23 @@ async function retireHeldMessages(): Promise<void> {
 			`chopin: ${retired} message(s) an earlier release held for a Planner were left as ordinary messages`,
 		);
 	}
+}
+
+/**
+ * Open-card summaries written before migration 058, or by an earlier release committing beside
+ * this one, are filled again in batches once this process holds the writer lease, so no earlier
+ * release can leave one stale after; an inbox read fills any it meets first.
+ */
+async function fillOpenCardSummaries(): Promise<void> {
+	if (!writerLease.held) return;
+	let repaired = 0;
+	let after: string | undefined;
+	do {
+		let batch = await storage.decisionInbox.backfill(after, 200);
+		repaired += batch.repaired;
+		after = batch.next;
+	} while (after && writerLease.held);
+	if (repaired > 0) console.log(`chopin: filled ${repaired} open decision summaries`);
 }
 
 /**
@@ -4051,12 +4068,18 @@ registerResearchWorkspaceRoutes(router, hostedAuth, {
 	},
 });
 registerNavigationRoutes(router, hostedAuth, { storage });
+/** The documents inbox answers keep loaded for the work they started. */
+const inboxHolds = new InboxHolds();
+/** Stored documents kept restored briefly for the inbox's card reads. */
+const storedCards = new Questions.StoredCards();
 registerDecisionInboxRoutes(router, hostedAuth, {
 	readCard: (channelId, cardId) =>
 		Questions.readOpenCard(
 			{
 				live: id => Rooms.get(id)?.plan,
+				revision: async id => (await storage.channels.get(id))?.revision,
 				load: id => storage.collaboration.load(id, hostedAuth.clock()),
+				stored: storedCards,
 			},
 			channelId,
 			cardId,
@@ -4072,6 +4095,8 @@ registerDecisionInboxRoutes(router, hostedAuth, {
 				conversationRuntime.contexts.remember(opened, trigger, context),
 			wake: opened => conversationRuntime.wake(opened),
 			handOff: answerDecision,
+			canRun: opened =>
+				!!config.agent && (!plannerAttachments || plannerAttachments.attached(opened.id)),
 			keep: opened => {
 				let held = Rooms.hold(opened.id);
 				return {
@@ -4082,6 +4107,7 @@ registerDecisionInboxRoutes(router, hostedAuth, {
 					},
 				};
 			},
+			holds: inboxHolds,
 			conversationPlan: !!config.conversationPlan,
 		}, input),
 });
@@ -4361,6 +4387,9 @@ try {
 		);
 		void retireAiRequests().catch(err =>
 			console.error("chopin: could not mark an earlier release's unfinished AI requests -", err)
+		);
+		void fillOpenCardSummaries().catch(err =>
+			console.error("chopin: could not fill open decision summaries -", err)
 		);
 		// Holds are rebuilt and runs recovered: an AI launch an earlier process left with no run or
 		// session, its end lost with it, ends now, and with each sweep from here on.

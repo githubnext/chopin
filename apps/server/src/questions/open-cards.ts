@@ -29,9 +29,10 @@ export type OpenCard = {
 	askedAt?: number;
 	origin: "planner" | "conversation" | "human";
 	askedBy?: string;
-	/** The shared draft's revision, which an answer must name. */
-	revision: number;
-	/** The shared draft holds an unsaved answer. */
+	/**
+	 * The shared draft holds an unsaved answer. The draft's revision is left out: it moves with
+	 * every edit, and the summary changes only when what the inbox shows does.
+	 */
 	draft: boolean;
 };
 
@@ -53,22 +54,17 @@ function seconds(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
-function draftOf(
-	entry: { [key: string]: unknown } | undefined,
-): { revision: number; draft: boolean } {
+function draftOf(entry: { [key: string]: unknown } | undefined): boolean {
 	let revision = entry?.revision;
-	if (!entry || typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0) {
-		return { revision: 0, draft: false };
-	}
 	// A draft nobody has edited is still at revision 0, and needs no reading.
-	if (revision === 0 || !Array.isArray(entry.model)) return { revision, draft: false };
-	return {
-		revision,
-		draft: storedDraftInProgress({
-			definition: entry.definition as Definition,
-			model: entry.model as number[],
-		}),
-	};
+	if (
+		!entry || typeof revision !== "number" || !Number.isSafeInteger(revision) || revision <= 0
+		|| !Array.isArray(entry.model)
+	) return false;
+	return storedDraftInProgress({
+		definition: entry.definition as Definition,
+		model: entry.model as number[],
+	});
 }
 
 /** The sidecar's open cards, in record order. */
@@ -110,7 +106,7 @@ export function sidecarOpenCards(sidecar: unknown): OpenCard[] {
 				? record.origin as OpenCard["origin"]
 				: "planner",
 			...(askedBy ? { askedBy } : {}),
-			...draftOf(drafts.get(record.id)),
+			draft: draftOf(drafts.get(record.id)),
 		});
 	}
 	return cards;

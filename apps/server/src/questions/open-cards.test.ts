@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as Question from "@chopin/question";
 
+import { migratedOpenCards } from "../storage/postgres/migrations/058_decision_inbox";
 import { sidecarOpenCards } from "./open-cards";
 import { sidecarUnansweredDecisions } from "./unanswered";
 import { UNANSWERED_SIDECARS } from "./unanswered.test-fixtures";
@@ -31,6 +32,12 @@ describe("open decision cards", () => {
 	it("lists the cards the unanswered count counts, one row per card", () => {
 		for (let { name, sidecar, expected } of UNANSWERED_SIDECARS) {
 			let cards = sidecarOpenCards(sidecar);
+			// The summary migration 058 fills stored documents with is this one, until one changes.
+			expect({ name, migrated: migratedOpenCards(sidecar) }).toEqual({ name, migrated: cards });
+			expect({ name, text: migratedOpenCards(JSON.stringify(sidecar)) }).toEqual({
+				name,
+				text: cards,
+			});
 			expect({ name, unanswered: cards.reduce((sum, item) => sum + item.unanswered, 0) })
 				.toEqual({ name, unanswered: expected });
 			expect({ name, total: sidecarUnansweredDecisions(sidecar) }).toEqual({
@@ -41,7 +48,7 @@ describe("open decision cards", () => {
 	});
 
 	it("summarizes what the inbox shows of each card", () => {
-		let cards = sidecarOpenCards({
+		let sidecar = {
 			questions: [
 				card("asked", { askedAt: 1_700_000_000, origin: "human", askedBy: "ana" }),
 				card("reopened", {
@@ -63,7 +70,9 @@ describe("open decision cards", () => {
 					revision: 7,
 				},
 			],
-		});
+		};
+		let cards = sidecarOpenCards(sidecar);
+		expect(migratedOpenCards(sidecar)).toEqual(cards);
 		expect(cards).toEqual([
 			{
 				id: "asked",
@@ -76,7 +85,6 @@ describe("open decision cards", () => {
 				askedAt: 1_700_000_000,
 				origin: "human",
 				askedBy: "ana",
-				revision: 3,
 				draft: true,
 			},
 			{
@@ -88,7 +96,6 @@ describe("open decision cards", () => {
 				questions: 1,
 				unanswered: 1,
 				origin: "conversation",
-				revision: 7,
 				draft: false,
 			},
 			{
@@ -100,7 +107,6 @@ describe("open decision cards", () => {
 				questions: 1,
 				unanswered: 1,
 				origin: "planner",
-				revision: 0,
 				draft: false,
 			},
 		]);

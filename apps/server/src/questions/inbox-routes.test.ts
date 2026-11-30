@@ -51,7 +51,9 @@ class FakeGitHub implements GitHub {
 	async repository(): Promise<Repository> {
 		throw new Error("not used");
 	}
+	accesses: string[] = [];
 	async repositoryAccess(_token: string, owner: string, name: string) {
+		this.accesses.push(`${owner}/${name}`);
 		let found = this.repositories.get(`${owner}/${name}`);
 		if (found instanceof GitHubError) throw found;
 		return found;
@@ -349,7 +351,6 @@ describe("decisions inbox routes", () => {
 			status: "open",
 			askedAt: new Date(300_000).toISOString(),
 			origin: "planner",
-			revision: 0,
 			draft: false,
 			canAnswer: true,
 			seen: false,
@@ -391,10 +392,13 @@ describe("decisions inbox routes", () => {
 
 	it("reads one document's cards, and none of a document it does not list", async () => {
 		let context = await sidebar();
+		context.github.accesses = [];
 		let response = await context.send(`/api/decisions?channel=${context.root.id}`);
 		let document = await response!.json() as DecisionInboxDocument;
 		expect(document.channelRevision).toBe(context.root.revision);
 		expect(document.cards.map(card => card.id)).toEqual(["c-old", "c-legacy"]);
+		// This read follows every change to the document, so it asks about its repository alone.
+		expect(context.github.accesses).toEqual(["octo-org/push"]);
 
 		// GitHub not answering is no reason to drop a document's cards.
 		context.github.repositories.set("octo-org/push", new GitHubError("unavailable", 503));
@@ -525,10 +529,22 @@ describe("decisions inbox routes", () => {
 
 	it("keeps what the person has seen, per generation", async () => {
 		let context = await sidebar();
+		let hidden = await context.document({
+			repositoryId: "R_hidden",
+			name: "hidden",
+			title: "Hidden",
+			cards: [{ id: "h-card", askedAt: 50 }],
+		});
 		let seen = await context.post("/api/decisions/seen", {
 			cards: [
 				{ channelId: context.root.id, id: "c-old", generation: 1 },
 				{ channelId: context.readOnly.id, id: "r-mid", generation: 1 },
+				// None of these is kept: a card of a document the person can't read, a document that
+				// isn't there, a card that isn't open, and a generation the card hasn't reached.
+				{ channelId: hidden.id, id: "h-card", generation: 1 },
+				{ channelId: crypto.randomUUID(), id: "c-old", generation: 1 },
+				{ channelId: context.root.id, id: "c-gone", generation: 1 },
+				{ channelId: context.root.id, id: "c-legacy", generation: 5 },
 			],
 		});
 		expect(seen?.status).toBe(204);
@@ -539,6 +555,11 @@ describe("decisions inbox routes", () => {
 			"c-old": true,
 			"c-legacy": false,
 		});
+		// Once the hidden document is readable and in the sidebar, its card is still unseen.
+		await context.project("R_hidden", "hidden");
+		context.github.repositories.set("octo-org/hidden", repository("R_hidden", "hidden"));
+		let again = await page(await context.send("/api/decisions"));
+		expect(again.cards.find(card => card.id === "h-card")?.seen).toBe(false);
 		expect((await context.post("/api/decisions/seen", { cards: [{ id: "c-old" }] }))?.status)
 			.toBe(400);
 		expect(

@@ -55,6 +55,7 @@ import { entriesForStorage, mergePointers } from "../chat/stored-pointers";
 import * as Comments from "../comments/service";
 import * as Questions from "../questions/service";
 import { sidecarOpenCards } from "../questions/open-cards";
+import type { OpenCard } from "../questions/open-cards";
 import { sidecarUnansweredDecisions } from "../questions/unanswered";
 import { claim, restore as restoreGraph, restoreRun } from "../tasks/graphs";
 import { claimEligibility, restoreLifecycle, transition } from "../tasks/lifecycle";
@@ -1010,6 +1011,7 @@ async function commitHosted(
 		let previousSource = durable.committedSource;
 		let sourceChanged = captured.source !== previousSource;
 		let wasInSync = durable.committedSource === plan.live?.baseSource;
+		let openCards = sidecarOpenCards(captured.sidecar);
 		let result = await durable.storage.collaboration.commit({
 			channelId: durable.channelId,
 			lease: durable.lease(),
@@ -1019,6 +1021,7 @@ async function commitHosted(
 			...(!allowArchived && captured.title !== undefined ? { title: captured.title } : {}),
 			...(update ? { update } : {}),
 			sidecar: captured.sidecar,
+			openCards,
 			...(captured.finalizeTitleReceipt ? { finalizeTitleReceipt: true } : {}),
 			events: [],
 			now: new Date(),
@@ -1038,6 +1041,7 @@ async function commitHosted(
 				epoch: captured.epoch,
 				...(!allowArchived && captured.title !== undefined ? { title: captured.title } : {}),
 				sidecar: captured.sidecar,
+				openCards,
 				events: [],
 				now: new Date(),
 				...(allowArchived ? { allowArchived: true } : {}),
@@ -1058,7 +1062,7 @@ async function commitHosted(
 			durable.committedTitle = result.channel.title;
 			durable.pendingChannel = result.channel;
 		}
-		announceUnanswered(plan);
+		announceUnanswered(plan, openCards);
 		// A living document's sync status flips only here, between rebuilds.
 		if (plan.live && wasInSync !== (captured.source === plan.live.baseSource)) {
 			announceImplementation(plan);
@@ -1147,9 +1151,9 @@ function announceCounts(
 	});
 }
 
-function announceUnanswered(plan: Plan): void {
+function announceUnanswered(plan: Plan, openCards: OpenCard[]): void {
 	let durable = plan.persistence;
-	announceOpenCards(plan);
+	announceOpenCards(plan, openCards);
 	let unanswered = sidecarUnansweredDecisions(durable.committedSidecar);
 	if (unanswered === durable.committedUnanswered) return;
 	durable.committedUnanswered = unanswered;
@@ -1166,9 +1170,9 @@ function announceUnanswered(plan: Plan): void {
  * the summary storage now holds differs from the last one announced: a card answered while
  * another opens leaves the unanswered count as it was, but not the cards.
  */
-function announceOpenCards(plan: Plan): void {
+function announceOpenCards(plan: Plan, openCards: OpenCard[]): void {
 	let durable = plan.persistence;
-	let cards = JSON.stringify(sidecarOpenCards(durable.committedSidecar));
+	let cards = JSON.stringify(openCards);
 	if (cards === durable.committedOpenCards) return;
 	durable.committedOpenCards = cards;
 	let frame: Sidebar.Cards = {
@@ -1278,6 +1282,7 @@ async function checkpointHosted(plan: Plan): Promise<void> {
 async function replaceHosted(plan: Plan, operationId: string, captured: Captured): Promise<void> {
 	let durable = plan.persistence;
 	try {
+		let openCards = sidecarOpenCards(captured.sidecar);
 		let result = await durable.storage.collaboration.replace({
 			channelId: durable.channelId,
 			lease: durable.lease(),
@@ -1290,6 +1295,7 @@ async function replaceHosted(plan: Plan, operationId: string, captured: Captured
 			sourceHash: sourceHash(captured.source),
 			document: captured.document,
 			sidecar: captured.sidecar,
+			openCards,
 			now: new Date(),
 		});
 		if (!result.repeated) {
@@ -1309,7 +1315,7 @@ async function replaceHosted(plan: Plan, operationId: string, captured: Captured
 			durable.committedTitle = result.channel.title;
 			durable.pendingChannel = result.channel;
 		}
-		announceUnanswered(plan);
+		announceUnanswered(plan, openCards);
 		plan.document.checkpoint = new Uint8Array(captured.document);
 		if (durable.checkpointTimer) clearTimeout(durable.checkpointTimer);
 		durable.checkpointTimer = undefined;
@@ -1565,29 +1571,28 @@ export async function readStored(
 	}
 }
 
+export type StoredDecisions = Pick<
+	Plan,
+	| "records"
+	| "questions"
+	| "document"
+	| "conversationPlan"
+	| "conversationPlanJobs"
+	| "conversationPlanPendingEffects"
+>;
+
 /**
- * Read a closed channel's decisions as a live room would hold them (records, drafts, document and
- * conversation state), without attaching it to the live room registry.
+ * A closed channel's decisions as a live room would hold them (records, drafts, document and
+ * conversation state), restored without attaching it to the live room registry. `close` frees it.
  */
-export async function readStoredDecisions<T>(
+export async function restoreStoredDecisions(
 	loaded: StoredChannel,
-	read: (
-		state: Pick<
-			Plan,
-			| "records"
-			| "questions"
-			| "document"
-			| "conversationPlan"
-			| "conversationPlanJobs"
-			| "conversationPlanPendingEffects"
-		>,
-	) => T,
-): Promise<T> {
+): Promise<{ state: StoredDecisions; close(): void }> {
 	let restored = await restoreHosted(loaded.channel.id, loaded);
 	let questions = Questions.restore(restored.sidecar.openQuestions);
-	try {
-		let sidecar = restored.sidecar;
-		return read({
+	let sidecar = restored.sidecar;
+	return {
+		state: {
 			records: new Map(
 				sidecar.questions.map(record => [record.id, Questions.normalizeRecord(record)]),
 			),
@@ -1596,10 +1601,24 @@ export async function readStoredDecisions<T>(
 			conversationPlan: sidecar.conversationPlan ?? restoreConversationPlan(undefined),
 			conversationPlanJobs: sidecar.conversationPlanJobs ?? [],
 			conversationPlanPendingEffects: sidecar.conversationPlanPendingEffects ?? [],
-		});
+		},
+		close() {
+			Questions.shutdown(questions);
+			restored.document.doc.destroy();
+		},
+	};
+}
+
+/** Read a closed channel's decisions as a live room would hold them, then free them. */
+export async function readStoredDecisions<T>(
+	loaded: StoredChannel,
+	read: (state: StoredDecisions) => T,
+): Promise<T> {
+	let restored = await restoreStoredDecisions(loaded);
+	try {
+		return read(restored.state);
 	} finally {
-		Questions.shutdown(questions);
-		restored.document.doc.destroy();
+		restored.close();
 	}
 }
 

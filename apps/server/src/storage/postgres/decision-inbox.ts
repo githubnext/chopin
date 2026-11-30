@@ -1,4 +1,5 @@
 import { corrupt } from "../errors";
+import { migratedOpenCards } from "./migrations/058_decision_inbox";
 
 import type { SQL } from "bun";
 import type { OpenCard } from "../../questions/open-cards";
@@ -6,6 +7,9 @@ import type { DecisionInboxQuery, DecisionInboxRow, DecisionSeen } from "../mode
 import type { DecisionInboxStore } from "../port";
 
 type Integer = bigint | number | string;
+
+/** Stale summaries one inbox read fills at most; the writer lease's holder fills the rest. */
+const REPAIR_LIMIT = 200;
 
 type InboxRow = {
 	channelId: string;
@@ -56,6 +60,54 @@ export class PostgresDecisionInboxStore implements DecisionInboxStore {
 		private sql: SQL,
 		private run: <T>(action: string, execute: () => Promise<T>) => Promise<T>,
 	) {}
+
+	/**
+	 * Fills again the summaries a read is about to trust and storage cannot: one written before
+	 * migration 058, or left behind by an earlier release committing beside this one. A summary is
+	 * stale when the document has open decisions or a summary, and it was not written at the
+	 * document's revision or disagrees with its unanswered count. Each is written only while the
+	 * document is still at the revision it was read at. Answers the documents it looked at.
+	 */
+	async #repair(scope: SQL.Query<unknown>, limit: number, after = ""): Promise<string[]> {
+		let rows = await this.sql<{ channelId: string; sidecar: unknown; revision: Integer }[]>`
+			SELECT channel_state.channel_id AS "channelId", channel_state.sidecar, channels.revision
+			FROM channel_state
+			JOIN channels ON channels.id = channel_state.channel_id
+			WHERE ${scope}
+				AND channel_state.channel_id > ${after}
+				AND (channel_state.unanswered_decisions > 0 OR channel_state.open_cards <> '[]'::jsonb)
+				AND (
+					channel_state.open_cards_revision IS DISTINCT FROM channels.revision
+					OR channel_state.unanswered_decisions <> coalesce((
+						SELECT sum((card->>'unanswered')::integer)
+						FROM jsonb_array_elements(channel_state.open_cards) AS card
+					), 0)
+				)
+			ORDER BY channel_state.channel_id
+			LIMIT ${limit}
+		`;
+		for (let row of rows) {
+			let revision = integer(row.revision, "channel revision");
+			await this.sql`
+				UPDATE channel_state
+				SET
+					open_cards = ${JSON.stringify(migratedOpenCards(row.sidecar))}::text::jsonb,
+					open_cards_revision = ${revision}
+				FROM channels
+				WHERE channel_state.channel_id = ${row.channelId}
+					AND channels.id = channel_state.channel_id
+					AND channels.revision = ${revision}
+			`;
+		}
+		return rows.map(row => row.channelId);
+	}
+
+	backfill(after: string | undefined, limit: number) {
+		return this.run("fill open decision summaries", async () => {
+			let done = await this.#repair(this.sql`true`, limit, after ?? "");
+			return { repaired: done.length, ...(done.length === limit ? { next: done.at(-1)! } : {}) };
+		});
+	}
 
 	/** Open cards of listed documents; `channel` narrows them to one document. */
 	#listed(userId: string, repositoryIds: string[], channelId?: string) {
@@ -109,6 +161,10 @@ export class PostgresDecisionInboxStore implements DecisionInboxStore {
 		if (query.repositoryIds.length === 0) return Promise.resolve({ cards: [], total: 0 });
 		let after = query.after;
 		return this.run("read the decisions inbox", async () => {
+			await this.#repair(
+				this.sql`channels.repository_id IN ${this.sql(query.repositoryIds)}`,
+				REPAIR_LIMIT,
+			);
 			let rows = await this.sql<
 				(InboxRow & { total: Integer } | { total: Integer; channelId: null })[]
 			>`
@@ -147,6 +203,7 @@ export class PostgresDecisionInboxStore implements DecisionInboxStore {
 	document(userId: string, channelId: string, repositoryIds: string[]) {
 		if (repositoryIds.length === 0) return Promise.resolve(undefined);
 		return this.run("read a document's open decisions", async () => {
+			await this.#repair(this.sql`channels.id = ${channelId}`, 1);
 			let rows = await this.sql<
 				(InboxRow & { documentRevision: Integer } | {
 					documentRevision: Integer;

@@ -1,8 +1,6 @@
 ALTER TABLE channel_state
-	ADD COLUMN open_cards jsonb NOT NULL DEFAULT '[]'::jsonb
-		CHECK (jsonb_typeof(open_cards) = 'array');
-CREATE INDEX channel_state_open_cards ON channel_state(channel_id)
-	WHERE open_cards <> '[]'::jsonb;
+	ADD COLUMN open_cards jsonb NOT NULL DEFAULT '[]'::jsonb,
+	ADD COLUMN open_cards_revision bigint;
 CREATE TABLE decision_seen (
 	user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 	channel_id text NOT NULL REFERENCES channels(id) ON DELETE CASCADE,

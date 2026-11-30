@@ -82,6 +82,10 @@ export class MemoryDecisionInboxStore implements DecisionInboxStore {
 		}
 	}
 
+	async backfill() {
+		return { repaired: 0 };
+	}
+
 	deleteChannel(id: string): void {
 		for (let key of this.#seen.keys()) {
 			if (key.split("\0")[1] === id) this.#seen.delete(key);
