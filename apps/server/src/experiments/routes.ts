@@ -3022,13 +3022,22 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/**
 	 * What a connector reports of its machine's resources on a request of its connection, stored when
-	 * it changed, so the Machines page shows the limits it applies now. A request that reports none,
-	 * as a coding agent's with its run token, changes nothing.
+	 * it changed, so the Machines page shows the limits it applies now. A request that reports none
+	 * changes nothing, and one storage can't keep is logged and tried again on the next request:
+	 * the report never fails the connector's call.
 	 */
 	async function reportedResources(connection: Connection, request: Request) {
 		let report = parseResourcesReport(name => request.headers.get(name) ?? undefined);
 		if (!report || sameResources(report, connection.about?.resources)) return;
-		await auth.storage.machines.reportResources(connection.machineId, report);
+		try {
+			await auth.storage.machines.reportResources(connection.machineId, report);
+		} catch (error) {
+			console.error(
+				`chopin: could not record the resources of machine ${connection.machineId} -`,
+				error instanceof Error ? error.message : "unknown error",
+			);
+			return;
+		}
 		connection.about = { ...connection.about, resources: report };
 	}
 	async function disconnect(connection: Connection) {
@@ -3052,6 +3061,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let durable = !connections.holds(token) ? connections.durableRun(token) : undefined;
 		if (durable) await options.implementations?.()?.adopt(token, durable);
 		let found = connections.lookup(token);
+		// Read before the machine is, so a poll that then waits hears of a save it didn't read.
+		let wakes = connections.machineWakes(found.connection.machineId);
 		let machine: StoredMachine;
 		try {
 			machine = await auth.machines.current(found.connection.machineId);
@@ -3100,7 +3111,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		connections.touch(found.connection);
 		// Work held back from a silent connection can go to it again now it is heard from.
 		if (stale) options.connected?.(single?.repositoryId, found.connection.owner);
-		return { ...found, caller, machine };
+		return { ...found, caller, machine, wakes };
 	}
 	/**
 	 * Write access to a run's document, as the machine's owner, in a repository the connection
@@ -3256,8 +3267,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	route("POST", "/connector/mcp", async request => {
 		let token = bearer(request);
 		compatible(request, auth.config.origin, recommended, connections.run(token));
-		let { connection, grant, caller, machine } = await connector(token);
-		await reportedResources(connection, request);
+		let { connection, grant, caller, machine, wakes } = await connector(token);
+		// A run token is the coding agent's, which its guest can read: only the connector's own
+		// requests say what the machine has and applies.
+		if (!grant.run) await reportedResources(connection, request);
 		let implementation = options.implementations?.();
 		let implementationRun = grant.run?.kind === "implementation" || grant.run?.kind === "rebuild";
 		let spikeRun = !!grant.run && !implementationRun
@@ -3358,7 +3371,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				// Limits saved since this connection's last answer are an answer of their own.
 				let control = await changed();
 				if (!control && !untold(connection, machine)) {
-					await connections.wait(connection, request.signal);
+					await connections.wait(connection, request.signal, wakes);
 					({ machine } = await connector(token));
 					control = await changed();
 				}
@@ -3383,7 +3396,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 							}))[0]);
 				let offered = await queued();
 				if (!offered && !untold(connection, machine)) {
-					await connections.wait(connection, request.signal);
+					await connections.wait(connection, request.signal, wakes);
 					({ machine } = await connector(token));
 					offered = await queued();
 				}
