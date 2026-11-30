@@ -2567,10 +2567,15 @@ describe("GitHub Copilot through the proxy", () => {
 		expect(sent).toEqual([]);
 
 		expect((await call("/chat/completions")).status).toBe(200);
+		expect((await call("/v1/decisions")).status).toBe(200);
 		expect((await call("/models", "GET")).status).toBe(200);
 		expect(sent).toEqual([
 			{
 				url: "https://api.githubcopilot.com/chat/completions",
+				authorization: "Bearer tid=copilot;for=ghu_mona_signed_in",
+			},
+			{
+				url: "https://api.githubcopilot.com/v1/decisions",
 				authorization: "Bearer tid=copilot;for=ghu_mona_signed_in",
 			},
 			{

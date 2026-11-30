@@ -128,12 +128,12 @@ const ROUTES: Record<AiProvider, Array<{ methods: readonly string[]; path: RegEx
 		{ methods: ["GET"], path: /^\/models$/ },
 		{ methods: ["POST"], path: new RegExp(`^/models/${SEGMENT}/policy$`) },
 		{ methods: ["POST"], path: /^\/(?:chat\/completions|responses|embeddings)$/ },
-		{ methods: ["POST"], path: /^\/v1\/(?:messages(?:\/count_tokens)?|systemone)$/ },
+		{ methods: ["POST"], path: /^\/v1\/(?:messages(?:\/count_tokens)?|systemone|decisions)$/ },
 	],
 	openai: [
 		{ methods: ["GET"], path: new RegExp(`^/v1/models(?:/${SEGMENT})?$`) },
 		{ methods: ["GET", "POST"], path: new RegExp(`^/v1/responses(?:/${SEGMENT}){0,2}$`) },
-		{ methods: ["POST"], path: /^\/v1\/(?:chat\/completions|completions|embeddings)$/ },
+		{ methods: ["POST"], path: /^\/v1\/(?:chat\/completions|completions|embeddings|decisions)$/ },
 	],
 	anthropic: [
 		{ methods: ["GET"], path: new RegExp(`^/v1/models(?:/${SEGMENT})?$`) },
