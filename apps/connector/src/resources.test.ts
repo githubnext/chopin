@@ -51,7 +51,7 @@ async function settled(promise: Promise<unknown>) {
 }
 
 describe("an agent's size", () => {
-	test("unless its owner saved limits, the pool is every processor and half the memory, each agent at most 16 GiB and one vCPU, as the machine reports", () => {
+	test("unless its owner saved limits, the pool is every processor and half the memory, each agent 1 GiB under it, at most 16 GiB, and one vCPU, as the machine reports", () => {
 		let pool = resourcePool({ host: HOST });
 		expect(pool.applied()).toEqual({
 			cpus: 12,
@@ -66,7 +66,7 @@ describe("an agent's size", () => {
 			"chopin-connector-resources": "12,32768,0,1,16384",
 		});
 		pool.update({ cpus: 6, memoryMib: 8192 });
-		expect(pool.headers()["chopin-connector-resources"]).toBe("6,8192,0,1,8192");
+		expect(pool.headers()["chopin-connector-resources"]).toBe("6,8192,0,1,7168");
 	});
 
 	test("where its NVX boots more than one, an agent gets the most vCPUs of 1, 2, 4 and 8 the CPU limit allows", () => {
@@ -93,7 +93,7 @@ describe("an agent's size", () => {
 		let before = pool.admitNow()!;
 		pool.update({ memoryMib: 4096 });
 		let after = pool.admitNow()!;
-		expect([before.size.memoryMib, after.size.memoryMib]).toEqual([8192, 4096]);
+		expect([before.size.memoryMib, after.size.memoryMib]).toEqual([7168, 3072]);
 	});
 
 	test("the limits Chopin answered with are kept once each time they change, and none means the defaults again", () => {

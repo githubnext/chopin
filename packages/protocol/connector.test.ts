@@ -118,7 +118,9 @@ const host = { processors: 12, memoryMib: 31_890, multiVcpu: false };
 
 test("unsaved limits are every processor and half the memory in whole GiB", () => {
 	expect(defaultLimits(host)).toEqual({ cpus: 12, memoryMib: 15_360 });
-	expect(defaultLimits({ processors: 1, memoryMib: 1500 })).toEqual({ cpus: 1, memoryMib: 1024 });
+	// Never less than room for one agent of 1 GiB beside what running it costs the host.
+	expect(defaultLimits({ processors: 1, memoryMib: 1500 })).toEqual({ cpus: 1, memoryMib: 2048 });
+	expect(defaultLimits({ processors: 2, memoryMib: 7900 })).toEqual({ cpus: 2, memoryMib: 3072 });
 	expect(limitsInForce({}, host)).toEqual({ cpus: 12, memoryMib: 15_360 });
 	expect(limitsInForce({ cpus: 4 }, host)).toEqual({ cpus: 4, memoryMib: 15_360 });
 });
@@ -126,18 +128,23 @@ test("unsaved limits are every processor and half the memory in whole GiB", () =
 test("saved limits are held to a host smaller than the one they were saved for", () => {
 	expect(limitRanges(host)).toEqual({
 		cpus: { min: 1, max: 12 },
-		memoryMib: { min: 1024, max: 31_744 },
+		memoryMib: { min: 2048, max: 31_744 },
+	});
+	expect(limitRanges({ processors: 1, memoryMib: 1500 }).memoryMib).toEqual({
+		min: 2048,
+		max: 2048,
 	});
 	expect(limitsInForce({ cpus: 32, memoryMib: 65_536 }, host)).toEqual({
 		cpus: 12,
 		memoryMib: 31_744,
 	});
-	expect(limitsInForce({ cpus: 0, memoryMib: 512 }, host)).toEqual({ cpus: 1, memoryMib: 1024 });
+	expect(limitsInForce({ cpus: 0, memoryMib: 1024 }, host)).toEqual({ cpus: 1, memoryMib: 2048 });
 });
 
 test("only whole numbers within the host's ranges may be saved", () => {
 	expect(limitsFit({}, host)).toBe(true);
-	expect(limitsFit({ cpus: 1, memoryMib: 1024 }, host)).toBe(true);
+	expect(limitsFit({ cpus: 1, memoryMib: 2048 }, host)).toBe(true);
+	expect(limitsFit({ memoryMib: 1024 }, host)).toBe(false);
 	expect(limitsFit({ cpus: 12, memoryMib: 31_744 }, host)).toBe(true);
 	expect(limitsFit({ cpus: 13 }, host)).toBe(false);
 	expect(limitsFit({ cpus: 0 }, host)).toBe(false);
@@ -147,17 +154,22 @@ test("only whole numbers within the host's ranges may be saved", () => {
 	expect(limitsFit({ memoryMib: 0 }, host)).toBe(false);
 });
 
-test("each agent gets the most of 1, 2, 4 and 8 vCPUs the limit allows, and at most 16 GiB", () => {
+test("each agent gets the most of 1, 2, 4 and 8 vCPUs the limit allows, and 1 GiB under it", () => {
+	// The limit counts what running its microVM costs the host too, which the GiB left is for.
 	expect(agentSize({ cpus: 12, memoryMib: 15_360 }, true)).toEqual({
 		processors: 8,
-		memoryMib: 15_360,
+		memoryMib: 14_336,
 	});
 	expect(agentSize({ cpus: 7, memoryMib: 65_536 }, true)).toEqual({
 		processors: 4,
 		memoryMib: 16_384,
 	});
-	expect(agentSize({ cpus: 3, memoryMib: 2048 }, true)).toEqual({ processors: 2, memoryMib: 2048 });
-	expect(agentSize({ cpus: 1, memoryMib: 1024 }, true)).toEqual({ processors: 1, memoryMib: 1024 });
+	expect(agentSize({ cpus: 4, memoryMib: 17_408 }, true)).toEqual({
+		processors: 4,
+		memoryMib: 16_384,
+	});
+	expect(agentSize({ cpus: 3, memoryMib: 3072 }, true)).toEqual({ processors: 2, memoryMib: 2048 });
+	expect(agentSize({ cpus: 1, memoryMib: 2048 }, true)).toEqual({ processors: 1, memoryMib: 1024 });
 	// An NVX that can't size a microVM boots each with one.
 	expect(agentSize({ cpus: 12, memoryMib: 15_360 }, false).processors).toBe(1);
 });
@@ -187,6 +199,40 @@ test("a connector's resources round-trip through its headers", () => {
 		[CONNECTOR_HOST_MEMORY_HEADER]: "8000",
 	});
 	expect(parseResourcesReport(headers(resourcesHeaders(unsized)))).toEqual(unsized);
+});
+
+test("a connector that can't hold its agents together says why", () => {
+	let report = {
+		host: { processors: 8, memoryMib: 16_000, multiVcpu: false },
+		applied: {
+			cpus: 8,
+			memoryMib: 8192,
+			capped: false,
+			agentProcessors: 1,
+			agentMemoryMib: 7168,
+			uncapped: "old-service" as const,
+		},
+	};
+	let sent = resourcesHeaders(report);
+	expect(sent[CONNECTOR_RESOURCES_HEADER]).toBe("8,8192,0,1,7168,old-service");
+	expect(parseResourcesReport(headers(sent))).toEqual(report);
+	let sized = {
+		[CONNECTOR_HOST_PROCESSORS_HEADER]: "8",
+		[CONNECTOR_HOST_MEMORY_HEADER]: "16000",
+	};
+	let applied = (value: string) =>
+		parseResourcesReport(headers({ ...sized, [CONNECTOR_RESOURCES_HEADER]: value }))?.applied;
+	// A reason from a newer connector is read as none; the limits it applies still count.
+	expect(applied("8,8192,0,1,7168,later-reason")).toEqual({
+		cpus: 8,
+		memoryMib: 8192,
+		capped: false,
+		agentProcessors: 1,
+		agentMemoryMib: 7168,
+	});
+	// A capped machine has no reason not to be.
+	expect(applied("8,8192,1,1,7168,not-service")).toBeUndefined();
+	expect(applied("8,8192,0,1,7168,constructor")?.uncapped).toBeUndefined();
 });
 
 test("a connector that names no host size reports no resources, and bad limits none applied", () => {
