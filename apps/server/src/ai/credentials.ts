@@ -569,6 +569,8 @@ export class AiCredentials {
 	/** The last write to storage made for each key, which the next one for it waits for. */
 	readonly #writing = new Map<string, Promise<void>>();
 	readonly #changed = new Set<(userId: string) => void>();
+	/** Who hears that a catalog launch was refused as `account-changed` (see `onStaleCatalog`). */
+	readonly #stale = new Set<(launch: { launchId: string; userId: string }) => void>();
 	/** Whose credentials each Copilot account answers for, to tell them when its answer changes. */
 	readonly #accountUsers = new Map<string, Set<string>>();
 	readonly #ownerLive: NonNullable<AiCredentialsOptions["ownerLive"]>;
@@ -854,6 +856,16 @@ export class AiCredentials {
 	onChanged(listener: (userId: string) => void): () => void {
 		this.#changed.add(listener);
 		return () => this.#changed.delete(listener);
+	}
+
+	/**
+	 * Calls `listener` with a link's catalog launch, and the person it is for, each time a request on
+	 * it is refused because the person's connection of a provider is no longer the one its grant
+	 * named (`account-changed`): a change the link may not have heard of. Returns how to stop.
+	 */
+	onStaleCatalog(listener: (launch: { launchId: string; userId: string }) => void): () => void {
+		this.#stale.add(listener);
+		return () => this.#stale.delete(listener);
 	}
 
 	#told(userId: string): void {
@@ -1542,7 +1554,7 @@ export class AiCredentials {
 				return { refused: "launch-ended" };
 			}
 			if (!record) return { refused: "not-connected" };
-			if (this.#otherAccount(found, record)) return { refused: "account-changed" };
+			if (this.#otherAccount(found, record)) return this.#accountChanged(found);
 			// The credential that gave a renewed Copilot token must be the one admitted and the one
 			// connected now: a credential connected only while it was renewed is another account's.
 			if (!unchanged(authorized.record, record) || !unchanged(current.record, record)) {
@@ -1614,7 +1626,7 @@ export class AiCredentials {
 	): Promise<AiAuthorized | { refused: AiRefusal }> {
 		let record = await this.#record(found.userId, found.provider);
 		if (!record) return { refused: "not-connected" };
-		if (this.#otherAccount(found, record)) return { refused: "account-changed" };
+		if (this.#otherAccount(found, record)) return this.#accountChanged(found);
 		if (record.kind === "subscription") {
 			let renewed = record.rejectedAt ? "ended" : await this.#signedIn(record, fresh);
 			if (renewed === "ended") return { refused: "sign-in-ended" };
@@ -1669,11 +1681,29 @@ export class AiCredentials {
 	 * connections of its provider than `record`, the one they have now. A catalog launch lists the
 	 * models of the connections its grant names alone, so one the person replaced or removed since
 	 * (a key, a sign-in, a token connected over their GitHub sign-in) is refused, and the link's next
-	 * catalog launch, handed as their accounts change, lists the one they have. A launch that runs
-	 * models reaches the person's accounts as they are when each request is sent.
+	 * catalog launch, handed as their accounts change, lists the one they have. A placeholder stored
+	 * before grants named their accounts (migration 056) names none, and is served as it was then.
+	 * A launch that runs models reaches the person's accounts as they are when each request is sent.
 	 */
 	#otherAccount(found: AiPlaceholder, record: AiCredentialRecord): boolean {
-		return catalogOnly(found.owner) && found.account !== accountId(this.#accountKey, record);
+		return catalogOnly(found.owner) && found.account !== undefined
+			&& found.account !== accountId(this.#accountKey, record);
+	}
+
+	/**
+	 * Refuses a request on `found`'s catalog launch as `account-changed`, and tells each listener
+	 * (`onStaleCatalog`) which launch it was, so the link that holds it is handed one for the
+	 * person's accounts as they are, whether or not it heard them change.
+	 */
+	#accountChanged(found: AiPlaceholder): { refused: "account-changed" } {
+		for (let listener of this.#stale) {
+			try {
+				listener({ launchId: found.launchId, userId: found.userId });
+			} catch (err) {
+				console.error("chopin: a stale catalog launch could not be told -", err);
+			}
+		}
+		return { refused: "account-changed" };
 	}
 
 	/**

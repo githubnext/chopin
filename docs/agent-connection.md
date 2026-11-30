@@ -800,9 +800,12 @@ session is one launch, prepared before its `start` or `fork` and carried in `ai`
   provider is another (replaced, or removed and connected again, or a token connected over their
   GitHub sign-in or removed from it), its requests for that provider are refused with
   `account-changed` (410), feature or not, and the link's next `ai-catalog`, sent as their
-  accounts change, lists the connection they have now. A session's launch reaches the person's
-  accounts as they are when each request is sent: a key they replace is used at once, before the
-  `ai` message that names it arrives.
+  accounts change, lists the connection they have now. The first such refusal of the launch a
+  link holds hands it that `ai-catalog` too, once for that launch, should the link not have
+  heard of the change. A catalog launch handed before grants named their accounts names none,
+  and lists the connection the person has when each request is sent. A session's launch reaches
+  the person's accounts as they are when each request is sent: a key they replace is used at
+  once, before the `ai` message that names it arrives.
 - A session whose person has no AI account Chopin can use (no Copilot seat and no
   key) is never started: Chopin sends no `start` or `fork` for it, and the turn that
   needed it says why, as a message from such a person is refused. A `start` or `fork`
@@ -854,8 +857,9 @@ from its launches would offer none in the document's composer until a turn has r
   refuses every other request on it, a model call included, with `catalog-only` (403) before it
   reads any credential. It lists only the connections it was handed for: a provider the person
   has since replaced, removed and connected again, or moved between a token and their GitHub
-  sign-in is refused with `account-changed` (410) until the next `ai-catalog`. Run each turn on
-  its own session's launch.
+  sign-in is refused with `account-changed` (410), and the first such refusal of the launch the
+  link holds hands it the next `ai-catalog` if no change already has. Run each turn on its own
+  session's launch.
 - A later `ai-catalog` replaces them whole, whenever a session's launch would be replaced: the
   person connects, replaces or removes a provider, a provider refuses one of their keys as
   invalid, GitHub confirms their Copilot seat lost or back, and half an hour before the

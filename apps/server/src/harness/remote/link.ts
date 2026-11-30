@@ -115,6 +115,11 @@ export type LinkAi = {
 	end(launchId: string): void;
 	/** Calls `changed` whenever the person's AI credentials change; returns how to stop. */
 	watch(changed: () => void): () => void;
+	/**
+	 * Calls `refused` with the id of a catalog launch of the person's each time a request on it is
+	 * refused as `account-changed`: their accounts changed, heard of here or not. Returns how to stop.
+	 */
+	stale?(refused: (launchId: string) => void): () => void;
 	/** Hears that a session holds a launch now, or no longer does (see `Port.aiHeld`). */
 	held?(launchId: string, holding: boolean): void;
 };
@@ -1140,6 +1145,8 @@ type CatalogAi = {
 	launchId?: string;
 	renewal?: ReturnType<typeof setTimeout>;
 	unwatch: () => void;
+	/** Stops hearing of the person's catalog launches refused as `account-changed`. */
+	unstale?: () => void;
 	work: Promise<void>;
 	/** Whether a catalog launch has been handed to the client yet. */
 	handed: boolean;
@@ -1870,6 +1877,7 @@ export class AgentLink {
 		if (!ai?.catalog || this.#catalogAi || this.#state !== "attached") return;
 		this.#catalogAi = {
 			unwatch: ai.watch(() => this.#accountsChanged()),
+			unstale: ai.stale?.(launchId => this.#catalogRefused(launchId)),
 			work: Promise.resolve(),
 			handed: false,
 			current: false,
@@ -1900,6 +1908,20 @@ export class AgentLink {
 		}
 		if (counted) this.#options.catalogChanged?.();
 		this.#renewCatalog();
+	}
+
+	/**
+	 * Chopin refused a request on the catalog launch `launchId` as `account-changed`: the person's
+	 * connection of one of its providers is no longer the one its grant named, a change this link may
+	 * not have heard of (a launch stored before grants named their accounts is never refused so). Taken
+	 * as that change, once for the launch the link holds while it is for the accounts as they were
+	 * last heard: the launch prepared for them is handed at once, and refusals of a launch the link no
+	 * longer holds, or holds while one for a change is prepared, prepare nothing.
+	 */
+	#catalogRefused(launchId: string): void {
+		let held = this.#catalogAi;
+		if (!held || held.launchId !== launchId || !held.current) return;
+		this.#accountsChanged();
 	}
 
 	/** Whether the client lists its models through the catalog launches this link hands it. */
@@ -2043,6 +2065,7 @@ export class AgentLink {
 		this.#catalogAi = undefined;
 		clearTimeout(held.renewal);
 		held.unwatch();
+		held.unstale?.();
 		let ai = this.#port.ai;
 		if (held.launchId) {
 			ai?.held?.(held.launchId, false);

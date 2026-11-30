@@ -92,6 +92,11 @@ export type AgentAi = {
 	end(launchId: string): void;
 	/** Calls `listener` with a person's id whenever what a launch for them may be given changes. */
 	onChanged(listener: (userId: string) => void): () => void;
+	/**
+	 * Calls `listener` with a catalog launch, and the person it is for, each time a request on it is
+	 * refused as `account-changed` (see `LinkAi.stale`).
+	 */
+	onStaleCatalog?(listener: (launch: { launchId: string; userId: string }) => void): () => void;
 	/** Hears that a session holds a launch now, or no longer does (see `LinkAi.held`). */
 	held?(launchId: string, holding: boolean): void;
 };
@@ -370,6 +375,14 @@ export function agentLink(
 						ai.onChanged(person => {
 							if (person === userId) changed();
 						}),
+					...(ai.onStaleCatalog
+						? {
+							stale: (refused: (launchId: string) => void) =>
+								ai.onStaleCatalog!(launch => {
+									if (launch.userId === userId) refused(launch.launchId);
+								}),
+						}
+						: {}),
 					...(ai.held ? { held: (launchId, holding) => ai.held!(launchId, holding) } : {}),
 				},
 			}

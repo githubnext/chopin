@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { createHash } from "node:crypto";
 import { brotliCompressSync, brotliDecompressSync, gunzipSync, gzipSync } from "node:zlib";
 
 import { AI_KEY_VARIABLES, AI_LAUNCH_HEADER } from "@chopin/protocol/ai-credentials";
@@ -2201,6 +2202,52 @@ describe("the connections a catalog launch lists", () => {
 		let body = await answered.json() as { error?: { code?: string } };
 		return [answered.status, body.error?.code];
 	};
+
+	it("serves a catalog launch whose placeholder was stored before account ids as it was served then, on the connection the person has now", async () => {
+		let world = await setup();
+		await world.credentials.connect("U_mona", "openai", { kind: "api-key", secret: OPENAI_KEY });
+		// A placeholder stored before migration 056, which kept no account.
+		let sha256 = (value: string) => new Uint8Array(createHash("sha256").update(value).digest());
+		let placeholder = `chopin_ai_${"L".repeat(43)}`;
+		let launchToken = "chopin_launch_stored_before_account_ids";
+		await world.storage.aiPlaceholders.put([{
+			digest: sha256(placeholder),
+			launchId: crypto.randomUUID(),
+			launchDigest: sha256(launchToken),
+			userId: "U_mona",
+			provider: "openai",
+			owner: `${CATALOG_OWNER}link-before`,
+			expiresAt: new Date(world.now().getTime() + 3_600_000),
+		}]);
+		let before: AiProviderGrant = {
+			provider: "openai",
+			baseUrl: `${ORIGIN}/api/v1/ai/openai/v1`,
+			placeholder,
+			keyVariable: AI_KEY_VARIABLES.openai,
+		};
+		let send = async (path: string, init: RequestInit = {}) => {
+			let answered = await world.call(before, path, {
+				...init,
+				headers: { authorization: `Bearer ${placeholder}`, [AI_LAUNCH_HEADER]: launchToken },
+			});
+			let body = await answered.json() as { error?: { code?: string } };
+			return [answered.status, body.error?.code];
+		};
+		expect(await send("/models")).toEqual([200, undefined]);
+		await world.credentials.connect("U_mona", "openai", {
+			kind: "api-key",
+			secret: OTHER_OPENAI_KEY,
+		});
+		expect(await send("/models")).toEqual([200, undefined]);
+		expect(world.upstreams.openai.seen.at(-1)!.headers.authorization).toBe(
+			`Bearer ${OTHER_OPENAI_KEY}`,
+		);
+		// It lists models and runs none, as every catalog launch.
+		expect(await send("/chat/completions", { method: "POST", body: "{}" })).toEqual([
+			403,
+			"catalog-only",
+		]);
+	});
 
 	it("lists a key's models only while that key is connected, while a session's launch runs on the key connected now", async () => {
 		let world = await setup();
