@@ -30,11 +30,20 @@ import {
 	CONNECTOR_STORE_PROBLEM_HEADER,
 	CONNECTOR_UPDATE_REQUIRED,
 	CONNECTOR_VERSION_HEADER,
+	limitRanges,
+	limitsFit,
+	MIB_PER_GIB,
+	parseResourcesReport,
 	parseSandboxReport,
 	SANDBOX_TEXT_LIMIT,
 } from "@chopin/protocol/connector";
 import type { Session } from "@chopin/protocol";
-import type { PlannerAssignment, PlannerControl } from "@chopin/protocol/connector";
+import type {
+	PlannerAssignment,
+	PlannerControl,
+	ResourceLimits,
+	ResourcesReport,
+} from "@chopin/protocol/connector";
 import { documentsPath } from "@chopin/protocol/document-url";
 import { documentUrl } from "../channels/document-url";
 import { isChannelId } from "../channels/id";
@@ -156,6 +165,7 @@ function aboutMachine(request: Request): About {
 		version: header(CONNECTOR_AGENT_VERSION_HEADER),
 	});
 	let sandbox = parseSandboxReport(header);
+	let resources = parseResourcesReport(header);
 	let storeProblem = plainText(header(CONNECTOR_STORE_PROBLEM_HEADER) ?? "")
 		.slice(0, MACHINE_STORE_REASON_LIMIT);
 	return {
@@ -167,8 +177,56 @@ function aboutMachine(request: Request): About {
 		...(agent.success ? { agent: agent.data } : {}),
 		...(sandbox ? { sandbox } : {}),
 		...(storeProblem ? { storeProblem } : {}),
+		...(resources ? { resources } : {}),
 	};
 }
+
+/** A report of a machine's resources as one line, whatever order storage keeps its fields in. */
+function resourcesLine(report: ResourcesReport | undefined) {
+	if (!report) return "";
+	let { host, applied } = report;
+	return [
+		host.processors,
+		host.memoryMib,
+		host.multiVcpu,
+		...applied
+			? [
+				applied.cpus,
+				applied.memoryMib,
+				applied.capped,
+				applied.agentProcessors,
+				applied.agentMemoryMib,
+			]
+			: [],
+	].join();
+}
+
+/** Whether two reports of a machine's resources say the same. */
+function sameResources(a: ResourcesReport | undefined, b: ResourcesReport | undefined) {
+	return resourcesLine(a) === resourcesLine(b);
+}
+
+/** The limits a machine's owner saved: `{}` while none are. */
+function savedLimits(machine: Pick<StoredMachine, "resourceLimits">): ResourceLimits {
+	let { cpus, memoryMib } = machine.resourceLimits ?? {};
+	return {
+		...(cpus !== undefined ? { cpus } : {}),
+		...(memoryMib !== undefined ? { memoryMib } : {}),
+	};
+}
+
+/**
+ * What the Machines page shows of a machine's resources: its host's size and the limits its
+ * connector applies, as it last reported them, and what its owner saved. Null until a connector
+ * that reports its host connects it.
+ */
+function resourcesShown(machine: Pick<StoredMachine, "resourceLimits" | "resourceReport">) {
+	let report = machine.resourceReport;
+	return report
+		? { host: report.host, saved: savedLimits(machine), applied: report.applied ?? null }
+		: null;
+}
+
 const label = z.string().trim().min(1).max(100);
 /** A name a person gives a machine: one line of at most 64 characters. */
 const machineLabel = z.string().trim().min(1).max(64).regex(/^[^\p{Cc}]+$/u);
@@ -1706,6 +1764,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 		let input = connectionSchema.parse(await body(request));
 		if (machine.vmProblem) await auth.storage.machines.vmProblem(machine.id);
+		// A connection says what its machine has and applies; one from before machine resources
+		// says nothing, and the Machines page asks to update it rather than offer limits it ignores.
+		if (!sameResources(about.resources, machine.resourceReport)) {
+			await auth.storage.machines.reportResources(machine.id, about.resources);
+		}
 		let protocol = protocolOf(request);
 		let anyRepository = protocol >= ANY_REPOSITORY_PROTOCOL;
 		if (!anyRepository && input.checkouts.length !== 1) fail("invalid-request");
@@ -1781,6 +1844,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			},
 			...(refused.length ? { refused } : {}),
 			machine: machine.id,
+			...told(connection, machine),
 		});
 	});
 	/** The coding agent a connection runs, as it answered ACP initialize at its first job. */
@@ -2435,6 +2499,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					...described(connections.machine(machine.id), machine),
 					reauthorize: !!machine.reauthorizeAt,
 					store: machineStore(stores?.get(machine.id), connections.machine(machine.id)),
+					resources: resourcesShown(machine),
 				})),
 				...await Promise.all(teammates.map(async ({ machine, repositories }) => ({
 					...await teammateFacts(machine),
@@ -2442,6 +2507,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					// Only the viewer's own favorite, never its owner's.
 					favorite: machine.id === favorite,
 					connected: connections.machine(machine.id).length > 0 || backed(machine.id),
+					// The resources their work gets there, which only its owner changes.
+					resources: resourcesShown(machine),
 				}))),
 			],
 		});
@@ -2453,6 +2520,44 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let { label } = z.object({ label: machineLabel }).strict().parse(await body(request));
 		if (!await auth.machines.rename(params.id, session.user.id, label)) fail("not-found");
 		return json({ label });
+	});
+	/**
+	 * The owner saves the CPU and memory limits their machine's agents run under, as Docker Desktop's
+	 * Resources settings set its VM, or with `{}` goes back to the defaults. Each must fit the host its
+	 * connector last reported; its polls are woken to hand them over, and agents started from then on
+	 * run under them.
+	 */
+	route("POST", "/api/connector/machines/:id/resources", async (request, params) => {
+		let session = await auth.sessions.authenticate(request);
+		if (!session) fail("authentication-required");
+		let limits = z.object({
+			cpus: z.number().int().optional(),
+			memoryMib: z.number().int().optional(),
+		}).strict().parse(await body(request));
+		let machine = (await auth.machines.list(session.user.id)).find(value => value.id === params.id);
+		if (!machine) fail("not-found");
+		let host = machine.resourceReport?.host;
+		if (!host) {
+			fail(
+				"resources-unknown",
+				"This machine's connector hasn't said how many processors and how much memory it has. "
+					+ "Run `chopin update` on it, then connect it again.",
+			);
+		}
+		if (!limitsFit(limits, host)) {
+			let range = limitRanges(host);
+			fail(
+				"resources-out-of-range",
+				`This machine takes 1 to ${range.cpus.max} CPUs and 1 to `
+					+ `${range.memoryMib.max / MIB_PER_GIB} GiB of memory, in whole GiB.`,
+			);
+		}
+		let saved = savedLimits({ resourceLimits: limits });
+		if (!await auth.storage.machines.limitResources(machine.id, session.user.id, saved)) {
+			fail("not-found");
+		}
+		connections.wakeMachine(machine.id);
+		return json({ resources: resourcesShown({ ...machine, resourceLimits: saved }) });
 	});
 	/**
 	 * A person sets one of their machines, or a teammate's machine listed to them (shared, its owner
@@ -2900,6 +3005,32 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (code === undefined) connections.unchoose(machineId);
 		for (let connection of live) await interrupt(connection);
 	}
+	/**
+	 * The limits a connection was last told its owner saved for its machine's agents, so a poll that
+	 * would wait answers at once when they changed since. `told` records them and gives the field an
+	 * answer carries them in: none while nothing is saved, which a connector reads as the defaults.
+	 */
+	let limitsTold = new WeakMap<Connection, string>();
+	function told(connection: Connection, machine: StoredMachine): { resources?: ResourceLimits } {
+		let limits = savedLimits(machine);
+		limitsTold.set(connection, JSON.stringify(limits));
+		return Object.keys(limits).length ? { resources: limits } : {};
+	}
+	function untold(connection: Connection, machine: StoredMachine) {
+		// One told nothing yet runs its agents under the defaults.
+		return (limitsTold.get(connection) ?? "{}") !== JSON.stringify(savedLimits(machine));
+	}
+	/**
+	 * What a connector reports of its machine's resources on a request of its connection, stored when
+	 * it changed, so the Machines page shows the limits it applies now. A request that reports none,
+	 * as a coding agent's with its run token, changes nothing.
+	 */
+	async function reportedResources(connection: Connection, request: Request) {
+		let report = parseResourcesReport(name => request.headers.get(name) ?? undefined);
+		if (!report || sameResources(report, connection.about?.resources)) return;
+		await auth.storage.machines.reportResources(connection.machineId, report);
+		connection.about = { ...connection.about, resources: report };
+	}
 	async function disconnect(connection: Connection) {
 		connections.revoke(connection.id);
 		await interrupt(connection);
@@ -2969,7 +3100,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		connections.touch(found.connection);
 		// Work held back from a silent connection can go to it again now it is heard from.
 		if (stale) options.connected?.(single?.repositoryId, found.connection.owner);
-		return { ...found, caller };
+		return { ...found, caller, machine };
 	}
 	/**
 	 * Write access to a run's document, as the machine's owner, in a repository the connection
@@ -3125,7 +3256,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	route("POST", "/connector/mcp", async request => {
 		let token = bearer(request);
 		compatible(request, auth.config.origin, recommended, connections.run(token));
-		let { connection, grant, caller } = await connector(token);
+		let { connection, grant, caller, machine } = await connector(token);
+		await reportedResources(connection, request);
 		let implementation = options.implementations?.();
 		let implementationRun = grant.run?.kind === "implementation" || grant.run?.kind === "rebuild";
 		let spikeRun = !!grant.run && !implementationRun
@@ -3223,13 +3355,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						? { kind: "planners", planners, stopped, ...retry }
 						: { kind: "planners", planners, ...retry };
 				};
-				value = await changed();
-				if (!value) {
+				// Limits saved since this connection's last answer are an answer of their own.
+				let control = await changed();
+				if (!control && !untold(connection, machine)) {
 					await connections.wait(connection, request.signal);
-					await connector(token);
-					value = await changed();
+					({ machine } = await connector(token));
+					control = await changed();
 				}
-				value ??= { waiting: true };
+				value = { ...control ?? { waiting: true }, ...told(connection, machine) };
 			} else if (name === "wait_for_work") {
 				// A build in an archived document cannot be claimed; its expiry fails it in the sweep.
 				let build = async () => {
@@ -3248,13 +3381,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 								id: item.id,
 								kind: "experiment",
 							}))[0]);
-				value = await queued();
-				if (!value) {
+				let offered = await queued();
+				if (!offered && !untold(connection, machine)) {
 					await connections.wait(connection, request.signal);
-					await connector(token);
-					value = await queued();
+					({ machine } = await connector(token));
+					offered = await queued();
 				}
-				value ??= { waiting: true };
+				value = { ...offered ?? { waiting: true }, ...told(connection, machine) };
 			} else if (implementationRun || Object.hasOwn(implementationSchemas(false), name)) {
 				if (!implementation) fail("tool-forbidden");
 				let documentId = implementation.document(connection, grant, name, args);

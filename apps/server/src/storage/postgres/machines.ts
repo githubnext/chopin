@@ -1,4 +1,5 @@
 import type { SQL, TransactionSQL } from "bun";
+import type { ResourceLimits, ResourcesReport } from "@chopin/protocol/connector";
 import { conflict, missing } from "../errors";
 import type {
 	CreateMachine,
@@ -27,12 +28,20 @@ type MachineRow = {
 	reauthorizeAt: Date | string | null;
 	revokedAt: Date | string | null;
 	vmProblem: MachineVmProblem | string | null;
+	resourceLimits: ResourceLimits | string | null;
+	resourceReport: ResourcesReport | string | null;
 };
 
 const COLUMNS = `id, user_id AS "userId", label, repositories, auto_run AS "autoRun", shared,
 	token_hash AS "tokenHash", credential_ciphertext AS ciphertext, credential_revision AS revision,
 	created_at AS "createdAt", last_seen_at AS "lastSeenAt", reauthorize_at AS "reauthorizeAt",
-	revoked_at AS "revokedAt", vm_problem AS "vmProblem"`;
+	revoked_at AS "revokedAt", vm_problem AS "vmProblem", resource_limits AS "resourceLimits",
+	resource_report AS "resourceReport"`;
+
+/** A jsonb column, which the driver may hand back as text. */
+function parsed<T>(value: T | string): T {
+	return typeof value === "string" ? JSON.parse(value) : value;
+}
 
 function machine(row: MachineRow): StoredMachine {
 	return {
@@ -57,6 +66,8 @@ function machine(row: MachineRow): StoredMachine {
 		...(row.vmProblem
 			? { vmProblem: typeof row.vmProblem === "string" ? JSON.parse(row.vmProblem) : row.vmProblem }
 			: {}),
+		...(row.resourceLimits ? { resourceLimits: parsed(row.resourceLimits) } : {}),
+		...(row.resourceReport ? { resourceReport: parsed(row.resourceReport) } : {}),
 	};
 }
 
@@ -170,6 +181,27 @@ export class PostgresMachineStore implements MachineStore {
 		return this.run("record machine capability", async () => {
 			await this.sql`
 				UPDATE machines SET vm_problem = ${problem ? JSON.stringify(problem) : null}::text::jsonb
+				WHERE id = ${id} AND revoked_at IS NULL
+			`;
+		});
+	}
+	limitResources(id: string, userId: string, limits: ResourceLimits) {
+		return this.run("save machine resource limits", async () => {
+			let saved = limits.cpus === undefined && limits.memoryMib === undefined
+				? null
+				: JSON.stringify(limits);
+			let updated = await this.sql<{ id: string }[]>`
+				UPDATE machines SET resource_limits = ${saved}::text::jsonb
+				WHERE id = ${id} AND user_id = ${userId} AND revoked_at IS NULL
+				RETURNING id
+			`;
+			return updated.length > 0;
+		});
+	}
+	reportResources(id: string, report?: ResourcesReport) {
+		return this.run("record machine resources", async () => {
+			await this.sql`
+				UPDATE machines SET resource_report = ${report ? JSON.stringify(report) : null}::text::jsonb
 				WHERE id = ${id} AND revoked_at IS NULL
 			`;
 		});

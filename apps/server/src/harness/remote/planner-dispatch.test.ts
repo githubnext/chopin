@@ -7,6 +7,7 @@ import {
 	CONNECTOR_PROTOCOL_HEADER,
 	CONNECTOR_UPDATE_REQUIRED,
 	CONNECTOR_VERSION_HEADER,
+	resourcesHeaders,
 } from "@chopin/protocol/connector";
 
 import { Machines } from "../../auth/machines";
@@ -170,6 +171,8 @@ async function dispatchServer(
 			bare?: boolean;
 			/** The chopin release it says it runs. */
 			version?: string;
+			/** What else it says on every request, such as its host's size. */
+			headers?: Record<string, string>;
 		} = {},
 	) {
 		let { machine, token } = await machines.pair({
@@ -196,6 +199,7 @@ async function dispatchServer(
 					...CONNECTOR,
 					[CONNECTOR_VERSION_HEADER]: connector.version ?? "dev",
 					...(connector.plannerCommand ?? true ? { [CONNECTOR_PLANNER_COMMAND_HEADER]: "1" } : {}),
+					...connector.headers,
 				},
 			});
 			expect(opened.status).toBe(200);
@@ -210,7 +214,7 @@ async function dispatchServer(
 		async function poll(planners?: string[], waitMs = 300) {
 			let response = await send("/connector/mcp", {
 				bearer: connection,
-				headers: CONNECTOR,
+				headers: { ...CONNECTOR, ...connector.headers },
 				body: {
 					jsonrpc: "2.0",
 					id: 1,
@@ -1892,7 +1896,41 @@ describe("a teammate's shared machine, listed read-only", () => {
 			// When it was paired: the order the person's own machines are listed in, newest first.
 			createdAt: expect.any(Number),
 			lastSeenAt: expect.any(Number),
+			// Its connector is from before machine resources.
+			resources: null,
 		});
+	});
+
+	it("shows a teammate the resources their work gets there, which only its owner changes", async () => {
+		let dispatch = await dispatchServer();
+		let { listing, send } = dispatch;
+		let host = { processors: 16, memoryMib: 65_536, multiVcpu: true };
+		let applied = {
+			cpus: 16,
+			memoryMib: 32_768,
+			capped: true,
+			agentProcessors: 8,
+			agentMemoryMib: 16_384,
+		};
+		let box = await dispatch.machine("rival", "U_rival", "build-box", {
+			bare: true,
+			shared: true,
+			headers: resourcesHeaders({ host, applied }),
+		});
+		let save = (login: string, limits: unknown) =>
+			send(`/api/connector/machines/${box.id}/resources`, { login, body: limits });
+		expect((await save("member", { cpus: 2 })).status).toBe(404);
+		expect((await save("rival", { cpus: 4, memoryMib: 8192 })).status).toBe(200);
+		let [row] = await listing("member");
+		expect(row).toMatchObject({
+			id: box.id,
+			teammate: true,
+			resources: { host, saved: { cpus: 4, memoryMib: 8192 }, applied },
+		});
+		// Its Planner poll hands them over at once, as its work poll does.
+		expect(await box.poll([])).toEqual({ waiting: true, resources: { cpus: 4, memoryMib: 8192 } });
+		expect((await save("rival", { cpus: 8 })).status).toBe(200);
+		expect(await box.poll()).toEqual({ waiting: true, resources: { cpus: 8 } });
 	});
 
 	it("gives a teammate's machine the creation time the person's own are listed by, in the Machines list and in the document's menu", async () => {

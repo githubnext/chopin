@@ -17,6 +17,7 @@ import {
 	CONNECTOR_STORE_PROBLEM_HEADER,
 	CONNECTOR_UPDATE_REQUIRED,
 	CONNECTOR_VERSION_HEADER,
+	resourcesHeaders,
 } from "@chopin/protocol/connector";
 import { Admission } from "../auth/admission";
 import { Machines } from "../auth/machines";
@@ -867,6 +868,127 @@ test("a connection tells the owner its machine's host, platform and agent", asyn
 	// Nobody else sees any of it.
 	expect(await listed(bob.cookie)).toEqual([]);
 	expect(config).toBeDefined();
+});
+
+test("a machine's connector reports its size, and the limits its owner saves reach its polls at once", async () => {
+	// No build ever waits: only the poll's answers are looked at.
+	let { alice, bob, request, pair } = await setup(undefined, {
+		implementations: () =>
+			({
+				waiting: async () => undefined,
+				busy: async () => false,
+				disconnected: async () => {},
+			}) as never,
+	});
+	let paired = await pair(alice.cookie);
+	let listed = async (cookie = alice.cookie) =>
+		(await (await request("/api/connector/machines", undefined, cookie)).json()).machines;
+	let save = (limits: unknown, cookie = alice.cookie) =>
+		request(`/api/connector/machines/${paired.machine}/resources`, limits, cookie);
+	// A connector from before machine resources says nothing of its host, so nothing can be set.
+	expect((await listed())[0].resources).toBeNull();
+	let unknown = await save({ cpus: 2 });
+	expect(unknown.status).toBe(409);
+	expect((await unknown.json()).error).toBe("resources-unknown");
+
+	// A current one says what its host has and the limits it applies as it connects.
+	let host = { processors: 12, memoryMib: 31_890, multiVcpu: false };
+	let applied = {
+		cpus: 12,
+		memoryMib: 15_360,
+		capped: true,
+		agentProcessors: 1,
+		agentMemoryMib: 15_360,
+	};
+	let reporting = { ...CURRENT, ...resourcesHeaders({ host, applied }) };
+	let connect = async () =>
+		(await request(
+			"/api/connector/connections",
+			{ label: "Laptop", checkouts: [] },
+			undefined,
+			paired.machineToken,
+			reporting,
+		)).json();
+	let opened = await connect();
+	// Nothing is saved, which a connector reads as the defaults.
+	expect(opened).not.toHaveProperty("resources");
+	expect((await listed())[0].resources).toEqual({ host, saved: {}, applied });
+	let poll = (headers = reporting) =>
+		request(
+			"/connector/mcp",
+			{
+				jsonrpc: "2.0",
+				id: 1,
+				method: "tools/call",
+				params: { name: "wait_for_work", arguments: {} },
+			},
+			undefined,
+			opened.token,
+			headers,
+		).then(async answer => text(await answer.json()));
+
+	// Only whole numbers that fit the host it reported are saved, and only by its owner.
+	for (let limits of [{ cpus: 13 }, { cpus: 0 }, { memoryMib: 32_768 }, { memoryMib: 1536 }]) {
+		let refused = await save(limits);
+		expect(refused.status).toBe(409);
+		expect(await refused.json()).toEqual({
+			error: "resources-out-of-range",
+			message: "This machine takes 1 to 12 CPUs and 1 to 31 GiB of memory, in whole GiB.",
+		});
+	}
+	for (let limits of [{ cpus: 2.5 }, { cpus: 2, swapMib: 1024 }, { memoryMib: "4096" }]) {
+		expect(await (await save(limits)).json()).toEqual({ error: "invalid-request" });
+	}
+	expect((await save({ cpus: 2 }, bob.cookie)).status).toBe(404);
+	expect((await save({ cpus: 2 }, "")).status).toBe(401);
+	expect((await listed())[0].resources.saved).toEqual({});
+
+	// Saved while no poll waits: the next one answers at once with them.
+	let saved = await save({ cpus: 4, memoryMib: 8192 });
+	expect(await saved.json()).toEqual({
+		resources: { host, saved: { cpus: 4, memoryMib: 8192 }, applied },
+	});
+	expect(await poll()).toEqual({ waiting: true, resources: { cpus: 4, memoryMib: 8192 } });
+	// Saved while one waits: it is woken to hand them over, without waiting out its 20 seconds.
+	let waiting = poll();
+	await Bun.sleep(50);
+	expect((await save({ memoryMib: 4096 })).status).toBe(200);
+	expect(await waiting).toEqual({ waiting: true, resources: { memoryMib: 4096 } });
+	// The connector applies them and says so on its next request, which the Machines page shows.
+	let lowered = {
+		cpus: 12,
+		memoryMib: 4096,
+		capped: true,
+		agentProcessors: 1,
+		agentMemoryMib: 4096,
+	};
+	waiting = poll({ ...CURRENT, ...resourcesHeaders({ host, applied: lowered }) });
+	await Bun.sleep(50);
+	expect((await listed())[0].resources).toEqual({
+		host,
+		saved: { memoryMib: 4096 },
+		applied: lowered,
+	});
+	// Back to the defaults: the answer carries no limits.
+	expect((await save({})).status).toBe(200);
+	expect(await waiting).toEqual({ waiting: true });
+	expect((await listed())[0].resources.saved).toEqual({});
+	// A connection is told what is saved as it connects.
+	await save({ cpus: 1 });
+	expect((await connect()).resources).toEqual({ cpus: 1 });
+
+	// An older connector connecting again says nothing of its host, and the page asks to update it.
+	expect(
+		(await request(
+			"/api/connector/connections",
+			{ label: "Laptop", checkouts: [] },
+			undefined,
+			paired.machineToken,
+		)).status,
+	).toBe(200);
+	expect((await listed())[0].resources).toBeNull();
+	// Nobody else sees any of it.
+	expect(await listed(bob.cookie)).toEqual([]);
 });
 
 test("only a connector whose agents run in microVMs connects, and one that can't run them says why on the Machines page while it is away", async () => {

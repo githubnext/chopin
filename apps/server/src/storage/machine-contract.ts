@@ -129,6 +129,75 @@ export function machineContract(name: string, factory: StorageFactory) {
 			}
 		});
 
+		it("keeps the resource limits only a live machine's owner saved, until they reset them", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let userId = await owner(storage);
+				let other = await owner(storage);
+				let input = machine(userId);
+				await storage.machines.create(input);
+				expect((await storage.machines.get(input.id))?.resourceLimits).toBeUndefined();
+				expect(await storage.machines.limitResources(input.id, other, { cpus: 2 })).toBe(false);
+				expect((await storage.machines.get(input.id))?.resourceLimits).toBeUndefined();
+				expect(
+					await storage.machines.limitResources(input.id, userId, { cpus: 4, memoryMib: 8192 }),
+				).toBe(true);
+				expect((await storage.machines.get(input.id))?.resourceLimits).toEqual({
+					cpus: 4,
+					memoryMib: 8192,
+				});
+				// Saving replaces what was saved: a limit left out goes back to its default.
+				expect(await storage.machines.limitResources(input.id, userId, { memoryMib: 4096 }))
+					.toBe(true);
+				expect((await storage.machines.list(userId))[0]?.resourceLimits).toEqual({
+					memoryMib: 4096,
+				});
+				expect(await storage.machines.limitResources(input.id, userId, {})).toBe(true);
+				expect((await storage.machines.get(input.id))?.resourceLimits).toBeUndefined();
+				await storage.machines.limitResources(input.id, userId, { cpus: 1 });
+				await storage.machines.revoke(await testLease(storage), input.id, userId, new Date());
+				expect(await storage.machines.limitResources(input.id, userId, {})).toBe(false);
+				expect((await storage.machines.get(input.id))?.resourceLimits).toEqual({ cpus: 1 });
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("keeps what a live machine's connector last reported of its resources", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let userId = await owner(storage);
+				let input = machine(userId);
+				await storage.machines.create(input);
+				expect((await storage.machines.get(input.id))?.resourceReport).toBeUndefined();
+				let report = {
+					host: { processors: 16, memoryMib: 64_000, multiVcpu: false },
+					applied: {
+						cpus: 16,
+						memoryMib: 31_744,
+						capped: true,
+						agentProcessors: 1,
+						agentMemoryMib: 16_384,
+					},
+				};
+				await storage.machines.reportResources(input.id, report);
+				expect((await storage.machines.get(input.id))?.resourceReport).toEqual(report);
+				expect((await storage.machines.byToken(input.tokenHash))?.resourceReport).toEqual(report);
+				let unapplied = { host: { processors: 8, memoryMib: 16_000, multiVcpu: true } };
+				await storage.machines.reportResources(input.id, unapplied);
+				expect((await storage.machines.list(userId))[0]?.resourceReport).toEqual(unapplied);
+				// A connector from before reports nothing, and the machine's page asks to update it.
+				await storage.machines.reportResources(input.id);
+				expect((await storage.machines.get(input.id))?.resourceReport).toBeUndefined();
+				await storage.machines.reportResources(input.id, report);
+				await storage.machines.revoke(await testLease(storage), input.id, userId, new Date());
+				await storage.machines.reportResources(input.id, unapplied);
+				expect((await storage.machines.get(input.id))?.resourceReport).toEqual(report);
+			} finally {
+				await storage.close();
+			}
+		});
+
 		it("keeps why a live machine can't run agents in microVMs until it is cleared, and a revoked one keeps what it had", async () => {
 			let storage = await openedStorage(factory);
 			try {

@@ -1,6 +1,6 @@
 import { createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Source } from "@chopin/experiment";
-import type { SandboxReport } from "@chopin/protocol/connector";
+import type { ResourcesReport, SandboxReport } from "@chopin/protocol/connector";
 import { fail, fingerprint } from "./service";
 
 /** What a connector says about itself when it asks to pair; a checkout is optional. */
@@ -57,6 +57,8 @@ export type About = {
 	/** Whether the connector runs each agent in an NVX microVM, and if not, why. */
 	sandbox?: SandboxReport;
 	storeProblem?: string;
+	/** The host's size and the limits its agents run under, as its connector last reported them. */
+	resources?: ResourcesReport;
 };
 /** The browser's approval of a pairing, waiting for GitHub to authorize the machine. */
 export type Approval = {
@@ -131,6 +133,10 @@ export function checkoutOf(connection: Connection, repositoryId: string) {
 
 /** Every repository's connector waits on this key too, when it serves any repository. */
 const ANY = "*";
+/** The key a machine's polls wait under beside its repositories', which no repository id takes. */
+function machineKey(machineId: string) {
+	return `machine:${machineId}`;
+}
 
 /** How many live connections one owner may have at once. */
 const OWNER_CONNECTIONS = 32;
@@ -693,12 +699,22 @@ export class Connections {
 		if (connection.anyRepository) this.wake(ANY);
 		for (let checkout of connection.checkouts) this.wake(checkout.repositoryId);
 	}
-	/** Wait, at most 20 seconds, for work this connection may take. */
+	/**
+	 * Wake every poll of one paired machine, which answers with its owner's resource limits even when
+	 * there is no work.
+	 */
+	wakeMachine(machineId: string) {
+		for (let resolve of this.#waiters.get(machineKey(machineId)) ?? []) resolve();
+	}
+	/** Wait, at most 20 seconds, for work this connection may take, or a change to its machine. */
 	wait(connection: Connection, signal: AbortSignal) {
 		if (this.#released) return Promise.resolve();
-		let keys = connection.anyRepository
-			? [ANY]
-			: connection.checkouts.map(checkout => checkout.repositoryId);
+		let keys = [
+			machineKey(connection.machineId),
+			...connection.anyRepository
+				? [ANY]
+				: connection.checkouts.map(checkout => checkout.repositoryId),
+		];
 		return new Promise<void>(resolve => {
 			let finish = () => {
 				clearTimeout(timer);
