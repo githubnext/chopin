@@ -97,6 +97,11 @@ export type Launch = {
 	repository?: GuestRepository;
 	/** The scratch disk its guest's writable root is on, which outlives it (a Planner's). */
 	disk?: string;
+	/**
+	 * What it is, as `chopin status` names a launch waiting for room in the machine's pool, and the
+	 * refusal of one that waited too long names the agents filling it: "the Planner of <document>".
+	 */
+	what?: string;
 };
 
 /**
@@ -1084,7 +1089,8 @@ export function startNvx(program: string, words: string[], launch: StartOptions)
  * reported as wedged rather than taken for gone.
  */
 function windowsStop(child: Spawned, wedged?: (detail: string) => void, pool?: PoolJoin) {
-	// In the pool's job first, so its own job is nested in it.
+	// In the pool's job first, so its own job is nested in it. Both only once it runs, before it
+	// starts OpenVMM but not surely so (see `killJob`).
 	if (pool && "adopt" in pool && !pool.adopt(child.pid!)) {
 		child.kill();
 		throw new SandboxRefused(
@@ -1215,13 +1221,15 @@ export async function createSandbox(options: SandboxOptions): Promise<Sandbox> {
 				return child;
 			};
 			let image = images.found(program);
-			let admitted = image ? pool.admitNow() : undefined;
+			let { what } = launch;
+			let admitted = image ? pool.admitNow(what) : undefined;
 			if (image && admitted) return start(image, admitted);
 			// Its image gone since it was made, or being made again, it waits for that one build, with
-			// every other launch that wants it meanwhile; then, or at once, for room in the pool.
+			// every other launch that wants it meanwhile; then, or at once, for room in the pool, which
+			// ends it after `ADMIT_WAIT_MS`.
 			return awaitingStart(launch.stdin, async signal => {
 				let made = image ?? await until(images.image(program), signal);
-				let admission = await pool.admit(signal);
+				let admission = await pool.admit({ ...what ? { what } : {}, signal });
 				return { start: () => start(made, admission), cancel: admission.ended };
 			});
 		},

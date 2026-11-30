@@ -401,7 +401,11 @@ test("connect reuses a stored machine token without pairing again", async () => 
 		"chopin-connector-host-processors": String(availableParallelism()),
 		"chopin-connector-host-memory-mib": String(Math.floor(totalmem() / 1024 ** 2)),
 		"chopin-connector-resources": expect.stringMatching(
-			new RegExp(`^${availableParallelism()},\\d+,0,1,\\d+$`),
+			new RegExp(
+				`^${availableParallelism()},\\d+,0,1,\\d+,${
+					process.platform === "linux" ? "not-service" : "[a-z-]+"
+				}$`,
+			),
 		),
 	});
 	expect(chopin.calls.map(call => call.path)).toContain("tool:wait_for_work");

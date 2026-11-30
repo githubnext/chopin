@@ -89,6 +89,8 @@ export const CONNECT_FIRST = "Run chopin connect once first, then chopin service
 	+ "install.";
 
 export const UNIT = "chopin.service";
+/** The leaf of its cgroup chopin's own processes run in, beside its agents' (see `cgroupCap`). */
+export const CONNECTOR_CGROUP = "connector";
 export const LABEL = "com.github.chopin";
 /** How long a stopping service may take to report its runs stopped before it is killed. */
 export const STOP_SECONDS = 90;
@@ -179,8 +181,20 @@ export function systemdQuote(value: string, context: "executable" | "argument" |
 	return `"${context === "argument" ? escaped.replaceAll("$", "$$$$") : escaped}"`;
 }
 
-/** The systemd user unit for `program`, running with `path` as its PATH. */
-export function systemdUnit(program: ServiceProgram, path: string) {
+/** The first systemd whose units take `DelegateSubgroup=`. */
+const DELEGATE_SUBGROUP_SYSTEMD = 254;
+
+/** The systemd version in `systemctl --user show --property=Version`'s answer, if it says. */
+export function systemdVersion(shown: string) {
+	let found = /^(?:Version=)?(\d+)/m.exec(shown.trim())?.[1];
+	return found ? Number(found) : undefined;
+}
+
+/**
+ * The systemd user unit for `program`, running with `path` as its PATH, for a user manager of
+ * systemd `version`.
+ */
+export function systemdUnit(program: ServiceProgram, path: string, version?: number) {
 	let log = logPath("linux", program.directory).replaceAll("%", "%%");
 	let command = [
 		systemdQuote(program.executable, "executable"),
@@ -201,8 +215,11 @@ export function systemdUnit(program: ServiceProgram, path: string) {
 		"RestartSec=5",
 		"KillMode=mixed",
 		// Its cgroup is its own to divide: its agents' microVMs share one held to the machine's
-		// limits (see `cgroupCap`).
+		// limits (see `cgroupCap`). systemd 254 and later start chopin in its leaf of it themselves.
 		"Delegate=yes",
+		...version !== undefined && version >= DELEGATE_SUBGROUP_SYSTEMD
+			? [`DelegateSubgroup=${CONNECTOR_CGROUP}`]
+			: [],
 		`TimeoutStopSec=${STOP_SECONDS}`,
 		`StandardOutput=append:${log}`,
 		`StandardError=append:${log}`,
@@ -700,7 +717,7 @@ export async function installService(
 		}
 		let active = await host.run("systemctl", ["--user", "is-active", UNIT]);
 		await record();
-		await writeDefinition(definition, systemdUnit(program, path));
+		await writeDefinition(definition, systemdUnit(program, path, systemdVersion(shown.stdout)));
 		let steps = [["daemon-reload"], ["enable", "--now", UNIT]];
 		// enable --now leaves a running service on its old definition.
 		if (active.stdout.trim() === "active") steps.push(["restart", UNIT]);

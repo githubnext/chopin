@@ -20,6 +20,7 @@ import { redacted } from "./connection";
 import { gitAsync, gitSync, type Repository, repositoryAt } from "./git-host";
 import { removePlantedRedirects } from "./git-directories";
 import { CONNECTOR_PROTOCOL, VERSION } from "./version";
+import type { WaitingLaunch } from "./resources";
 
 export function git(cwd: string, ...args: string[]): string {
 	let result = gitSync(args, { cwd, timeout: 120_000 });
@@ -406,6 +407,7 @@ export async function lockWorkspace(
 		await rm(path.replace(/\.lock$/, ".chosen.json"), { force: true });
 		await rm(path.replace(/\.lock$/, ".github.json"), { force: true });
 		await rm(path.replace(/\.lock$/, ".spares.json"), { force: true });
+		await rm(path.replace(/\.lock$/, ".waiting.json"), { force: true });
 	};
 }
 
@@ -521,6 +523,25 @@ export function spareStates(directory: string, root: string) {
 
 export type SpareStates = ReturnType<typeof spareStates>;
 
+/**
+ * The launches a connector's pool keeps waiting for room (see `resourcePool`), kept for `chopin
+ * status` in a file beside its lock. `record` replaces the list.
+ */
+export function waitingLaunches(directory: string, root: string) {
+	let path = join(directory, `${lockId(root)}.waiting.json`);
+	let writing = rm(path, { force: true }).catch(() => {});
+	return {
+		record(launches: WaitingLaunch[]) {
+			writing = writing.then(() =>
+				launches.length
+					? writeFile(path, JSON.stringify(launches), { mode: 0o600 })
+					: rm(path, { force: true })
+			).catch(() => {});
+			return writing;
+		},
+	};
+}
+
 /** Whether no process `pid` exists; EPERM means it exists but belongs to someone else. */
 function gone(pid: number) {
 	try {
@@ -587,6 +608,8 @@ export type RunningConnector = {
 	failures?: StartFailure[];
 	/** Its spare Planners, by repository, while it runs. */
 	spares?: SpareState[];
+	/** The launches waiting for room in its agents' pool, while it runs. */
+	waiting?: WaitingLaunch[];
 };
 
 /**
@@ -631,6 +654,11 @@ export async function connectors(
 				.then(text => JSON.parse(text))
 				.catch(() => undefined)
 			: undefined;
+		let waiting: unknown = running
+			? await readFile(join(directory, name.replace(/\.lock$/, ".waiting.json")), "utf8")
+				.then(text => JSON.parse(text))
+				.catch(() => undefined)
+			: undefined;
 		found.push({
 			pid: pid as number,
 			...(typeof root === "string" ? { root } : {}),
@@ -651,6 +679,7 @@ export async function connectors(
 			...(typeof started === "number" ? { started } : {}),
 			...(Array.isArray(failures) && failures.length ? { failures } : {}),
 			...(Array.isArray(spares) && spares.length ? { spares: spares as SpareState[] } : {}),
+			...(Array.isArray(waiting) && waiting.length ? { waiting: waiting as WaitingLaunch[] } : {}),
 		});
 	}
 	return found;

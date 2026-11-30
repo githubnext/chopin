@@ -704,7 +704,10 @@ describe.skipIf(process.platform === "win32")("the machine's pool of agents", ()
 		expect([failed.code, failed.out]).toEqual([125, ""]);
 	});
 
-	async function pooled(available: () => number) {
+	async function pooled(
+		available: () => number,
+		more: Partial<Parameters<typeof resourcePool>[0]> = {},
+	) {
 		let vm = machine(["run"]);
 		let folder = join(vm.base, "work");
 		mkdirSync(folder);
@@ -713,6 +716,7 @@ describe.skipIf(process.platform === "win32")("the machine's pool of agents", ()
 			saved: { memoryMib: 4096 },
 			available,
 			pollMs: 10,
+			...more,
 		});
 		let sandbox = await createSandbox({
 			directory: vm.base,
@@ -723,8 +727,14 @@ describe.skipIf(process.platform === "win32")("the machine's pool of agents", ()
 			start: vm.start,
 			builder: heldBuilder().builder,
 		});
-		let launch = () =>
-			sandbox.spawn({ command: ["my-planner"], cwd: folder, env: {}, stdin: "ignore" });
+		let launch = (what?: string) =>
+			sandbox.spawn({
+				command: ["my-planner"],
+				cwd: folder,
+				env: {},
+				stdin: "ignore",
+				...what ? { what } : {},
+			});
 		return { vm, pool, sandbox, launch };
 	}
 
@@ -765,6 +775,27 @@ describe.skipIf(process.platform === "win32")("the machine's pool of agents", ()
 			expect(vm.starts()).toBe(1);
 			// Its booted microVM and its end gave its room back.
 			expect(pool.memory().available).toBe(2 * 1024 ** 3);
+		} finally {
+			await sandbox.close();
+		}
+	});
+
+	test("a launch the pool has no room for within its wait ends, starting nothing, and says why on its stderr", async () => {
+		let heard: string[][] = [];
+		let { vm, sandbox, launch } = await pooled(() => 0, {
+			waitMs: 30,
+			waiting: launches => heard.push(launches.map(each => each.what)),
+		});
+		try {
+			let failed = await ended(launch("the Planner of https://chopin.example/d/D_1"));
+			expect(failed.code).toBe(1);
+			expect(failed.err).toContain(
+				"Not run: for 1 minute this machine had no room for another agent's microVM: it has only "
+					+ "0 GiB of memory available, with none of chopin's agents running in its 4 GiB memory "
+					+ "limit.",
+			);
+			expect(vm.calls).toHaveLength(0);
+			expect(heard).toEqual([["the Planner of https://chopin.example/d/D_1"], []]);
 		} finally {
 			await sandbox.close();
 		}

@@ -24,7 +24,7 @@ import { AgentTimedOut, runAgent, timedOut } from "./acp";
 import type { AgentInfo } from "./acp";
 import { createOutput } from "./output";
 import { blockedText, endingOf } from "./ending";
-import type { Output } from "./output";
+import type { JobKind, Output } from "./output";
 import { ask, describePermission, permissionMemory } from "./permission";
 import type { Sandbox } from "./sandbox";
 import { type AgentStore, keepSessionsIn } from "./machine-store";
@@ -402,8 +402,15 @@ export async function runWork(
 				keepSessionsIn(options.agentStore, agentAi.ATOMIC_CODING_AGENT_DIR!, options.output);
 			}
 		}
+		let kind: JobKind = rebuild
+			? "rebuild"
+			: implementation
+			? "build"
+			: claim.spike
+			? "spike"
+			: "investigation";
 		output.job(
-			rebuild ? "rebuild" : implementation ? "build" : claim.spike ? "spike" : "investigation",
+			kind,
 			implementation
 				? claim.title ?? input.id
 				: claim.spike && claim.passage
@@ -414,6 +421,7 @@ export async function runWork(
 		// A sandboxed agent can't reach this process's loopback bridge, and it may not honor the proxy
 		// it must use to reach Chopin, so it gets the stdio bridge, which does.
 		let stop = await runAgent({
+			what: `the ${kind} ${input.id}`,
 			...(options.onAgent ? { onInfo: options.onAgent } : {}),
 			limitMs: limit,
 			sandbox: options.sandbox,

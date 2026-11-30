@@ -86,6 +86,7 @@ import {
 	spareStates,
 	startFailures,
 	stateDirectory,
+	waitingLaunches,
 	workspace,
 } from "./workspace";
 
@@ -562,8 +563,10 @@ export async function connect(args: string[], injected: Injected = {}) {
 	let paired: string | undefined;
 	let sandbox: Sandbox;
 	let pool: ResourcePool;
-	/** Why nothing holds the machine's agents to its limits together here, where nothing does. */
+	/** What more there is to say of why nothing holds the machine's agents together, if anything. */
 	let uncapped: string | undefined;
+	/** Lets the spare Planners' room go to launches waiting for it, while there are spares. */
+	let crowded: (() => void) | undefined;
 	let release: (() => Promise<void>) | undefined;
 	try {
 		requireSupport(injected.support);
@@ -579,13 +582,18 @@ export async function connect(args: string[], injected: Injected = {}) {
 		// Its agents' pool: the limits its owner last saved in Chopin, kept for this start until Chopin
 		// answers, held together by one cgroup or job where the machine can.
 		let host = hostSize();
-		let cap = machineCap(host);
-		if ("reason" in cap) uncapped = cap.reason;
+		let cap = machineCap(host, service);
+		if ("reason" in cap) uncapped = cap.detail;
+		let waiting = waitingLaunches(directory, directory);
 		pool = resourcePool({
 			host,
 			saved: await savedLimits(directory, url),
-			...!("reason" in cap) ? { cap } : {},
+			...("reason" in cap ? { uncapped: cap.reason } : { cap }),
 			keep: saved => void keepLimits(directory, url, saved),
+			waiting: launches => {
+				void waiting.record(launches);
+				if (launches.length) crowded?.();
+			},
 			failed: error =>
 				output.error(
 					`chopin can no longer hold its agents to this machine's limits together (${
@@ -839,6 +847,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 					managed: await plannerAiManaged(url, abort.signal),
 				})
 				: undefined;
+			crowded = () => spares?.crowded();
 			let backends = {
 				url,
 				machine,

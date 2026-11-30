@@ -49,6 +49,8 @@ export type AgentOptions = {
 	repository?: GuestRepository;
 	/** How long the agent's turn may run before it is stopped; one hour unless said. */
 	limitMs?: number;
+	/** What it is, as `chopin status` names it while it waits for room (see `Launch.what`). */
+	what?: string;
 };
 
 /** An agent stopped because its turn ran past its limit (`AgentOptions.limitMs`). */
@@ -96,9 +98,10 @@ function startAgent(
 	cwd: string,
 	env: NodeJS.ProcessEnv | undefined,
 	stderr: ((chunk: string) => void) | undefined,
-	where: Pick<AgentOptions, "sandbox" | "writable" | "own" | "agentHome" | "repository">,
+	where: Pick<AgentOptions, "sandbox" | "writable" | "own" | "agentHome" | "repository" | "what">,
 ) {
 	let child = spawnIn(where.sandbox, {
+		...(where.what ? { what: where.what } : {}),
 		command,
 		cwd,
 		env: env ?? process.env,
@@ -216,7 +219,7 @@ export async function checkAgent(
 			options.cwd,
 			options.env,
 			undefined,
-			{ sandbox: options.sandbox },
+			{ sandbox: options.sandbox, what: "the agent's start check" },
 		);
 	} catch (error) {
 		return { how: error instanceof Error ? error.message : String(error) };
@@ -284,6 +287,7 @@ export async function runAgent(options: AgentOptions): Promise<string> {
 			...(options.own ? { own: options.own } : {}),
 			...(options.agentHome ? { agentHome: options.agentHome } : {}),
 			...(options.repository ? { repository: options.repository } : {}),
+			...(options.what ? { what: options.what } : {}),
 		},
 	);
 	let { connection } = agent;
