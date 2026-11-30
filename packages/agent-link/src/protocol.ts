@@ -131,11 +131,15 @@ export const AGENT_FEATURES = {
 	 * credential, and none can be recovered from it. For the person the link acts for, two providers
 	 * with the same `provider` and `account` are the same connection: the id stays the same across
 	 * launches, renewals, links, machines, and restarts and redeploys of the same Chopin, and is new
-	 * once the person connects, replaces or removes that provider. With `catalog-launches` too, a
-	 * client may report a model list it read under an earlier catalog launch, naming the new
-	 * `catalogLaunch`, only when every provider of the new grant carries `account` and the list was
-	 * read for exactly the same `provider` and `account` pairs; it still lists the models through the
-	 * new launch and reports what it reads. Without the feature no grant carries `account`.
+	 * once the person connects, replaces or removes that provider. GitHub Copilot through the
+	 * person's GitHub sign-in is the one exception: it is one account, so it keeps its id however
+	 * often they connect a token in its place and go back to it. An `ai-catalog` grant lists the
+	 * models of the connections it names alone; a session's grant reaches the person's accounts as
+	 * they are when each request is sent. With `catalog-launches` too, a client may report a model
+	 * list it read under an earlier catalog launch, naming the new `catalogLaunch`, only when every
+	 * provider of the new grant carries `account` and the list was read for exactly the same
+	 * `provider` and `account` pairs; it still lists the models through the new launch and reports
+	 * what it reads. Without the feature no grant carries `account`.
 	 */
 	accountIds: "account-ids",
 } as const;

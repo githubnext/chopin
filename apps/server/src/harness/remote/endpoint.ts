@@ -347,7 +347,7 @@ export function agentLink(
 	let userId = caller.user.id;
 	let machineId = machine?.machine.id;
 	// Who the launches are for, and whether their grants name each provider's account.
-	let person = {
+	let launchedFor = {
 		userId,
 		...(machineId ? { machineId } : {}),
 		...(features?.includes(AGENT_FEATURES.accountIds) ? { accounts: true as const } : {}),
@@ -358,11 +358,11 @@ export function agentLink(
 		...(ai
 			? {
 				ai: {
-					launch: (channelId, sessionId) => ai.launch({ ...person, channelId, sessionId }),
+					launch: (channelId, sessionId) => ai.launch({ ...launchedFor, channelId, sessionId }),
 					...(ai.catalog
 						? {
 							catalog: (channelId: string, linkId: string) =>
-								ai.catalog!({ ...person, channelId, linkId }),
+								ai.catalog!({ ...launchedFor, channelId, linkId }),
 						}
 						: {}),
 					end: launchId => ai.end(launchId),

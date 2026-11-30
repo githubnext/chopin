@@ -1115,11 +1115,12 @@ content coding the proxy can't decode, which it could not take the credential ou
 a `code`: `no-placeholder`, `no-launch`, `unknown-placeholder`,
 `other-provider`, `other-launch` or `launch-ended` (401), `not-connected`,
 `sign-in-unavailable` or `no-copilot-access` (403), `credential-changed` (409,
-which clients send again), `cancelled` (499), `copilot-unavailable` (502),
-`restarting` (503, sent again to the next process), `busy` (503, sent again
-too) when cutoffs kept completing while the final check read, three times
-running, and `unrecorded` (503, sent again too) when the request could not be
-recorded before it was sent (see Usage below).
+which clients send again), `account-changed` (410, a link's catalog launch whose grant named a
+connection of the provider the person has since replaced or removed), `cancelled` (499),
+`copilot-unavailable` (502), `restarting` (503, sent again to the next process), `busy` (503,
+sent again too) when cutoffs kept completing while the final check read, three times running,
+and `unrecorded` (503, sent again too) when the request could not be recorded before it was
+sent (see Usage below).
 
 **GitHub Copilot.** Chopin reaches Copilot the way Copilot's own CLI and Atomic
 do: with the person's GitHub token itself, never a Copilot token from GitHub's
@@ -1342,8 +1343,14 @@ for (`owner`: `run:<id>`, `session:<id>` or `link:<id>`), which ends it (see bel
   so the composer offers them when someone opens the document: its runner reads each provider's
   model list and the model catalog with it, and nothing else. It is catalog-only: the proxy
   refuses every other request on it, a model call included, with `catalog-only` (403) before it
-  reads a credential. Like a session's, it takes Copilot's answer about the account's access
-  held for the same account and token, as the proxy's own requests do, instead of asking Copilot
+  reads a credential. It lists only the connections its grant named: each placeholder keeps the
+  `account` its grant named (`ai_placeholders.account`), and a request for a provider whose
+  connection the person has since replaced, removed and connected again, or moved between a token
+  and their GitHub sign-in is refused with `account-changed` (410), in `authorize` and again at the
+  final handoff, before any credential is sent. A session's launch, which runs models, reaches the
+  person's accounts as they are when each request is sent. Like a session's, it takes Copilot's
+  answer about the account's access held for the same account and token, as the proxy's own
+  requests do, instead of asking Copilot
   again, under the same checks before its grants are published. One an account was withheld from
   for a question nobody answered (`copilot-unavailable`) is prepared again a minute later, and
   handed to the client only once it gives other providers. Chopin asks that question itself as a machine starts the document's

@@ -29,6 +29,7 @@ type PlaceholderRow = {
 	channelId: string | null;
 	generation: number | null;
 	owner: string | null;
+	account: string | null;
 	expiresAt: Date | string;
 };
 
@@ -37,7 +38,7 @@ const CREDENTIAL_COLUMNS = `user_id AS "userId", provider, kind, ciphertext, tok
 const PLACEHOLDER_COLUMNS = `digest, launch_id AS "launchId",
 	launch_digest AS "launchDigest", user_id AS "userId", provider,
 	machine_id AS "machineId", channel_id AS "channelId", archive_generation AS "generation",
-	owner, expires_at AS "expiresAt"`;
+	owner, account, expires_at AS "expiresAt"`;
 const PROVIDER_ORDER = `CASE provider WHEN 'github-copilot' THEN 0 WHEN 'openai' THEN 1
 	WHEN 'anthropic' THEN 2 WHEN 'chatgpt' THEN 3 ELSE 4 END`;
 
@@ -66,6 +67,7 @@ function placeholder(row: PlaceholderRow): AiPlaceholder {
 		...(row.channelId ? { channelId: row.channelId } : {}),
 		...(row.generation !== null ? { generation: row.generation } : {}),
 		...(row.owner !== null ? { owner: row.owner } : {}),
+		...(row.account !== null ? { account: row.account } : {}),
 		expiresAt: new Date(row.expiresAt),
 	};
 }
@@ -262,14 +264,14 @@ export class PostgresAiPlaceholderStore implements AiPlaceholderStore {
 					await transaction`
 						INSERT INTO ai_placeholders (
 							digest, launch_id, launch_digest, user_id, provider, machine_id, channel_id,
-							archive_generation, owner, expires_at
+							archive_generation, owner, account, expires_at
 						)
 						VALUES (
 							${value.digest}, ${value.launchId}, ${value.launchDigest}, ${value.userId},
 							${value.provider},
 							${value.machineId ?? null}, ${value.channelId ?? null},
 							${value.channelId === undefined ? null : value.generation ?? null},
-							${value.owner ?? null}, ${value.expiresAt}
+							${value.owner ?? null}, ${value.account ?? null}, ${value.expiresAt}
 						)
 					`;
 				}

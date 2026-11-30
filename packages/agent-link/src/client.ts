@@ -167,9 +167,11 @@ export type AgentOptions = {
 	/**
 	 * Asks for `account-ids`, which takes effect only with `handlers.ai`: each provider of a grant
 	 * (`start`, `fork`, `ai` and `ai-catalog`) then names the person's connection of that provider in
-	 * `account`, the same until they connect, replace or remove it. With `catalogLaunches`, a model
-	 * list read under an earlier catalog launch may be reported naming a new one only when every
-	 * provider of the new grant carries `account` and the list was read for exactly the same
+	 * `account`, the same until they connect, replace or remove it, except that GitHub Copilot through
+	 * their GitHub sign-in is one account and keeps its id when they go back to it from a token. An
+	 * `ai-catalog` grant lists the models of the connections it names alone. With `catalogLaunches`,
+	 * a model list read under an earlier catalog launch may be reported naming a new one only when
+	 * every provider of the new grant carries `account` and the list was read for exactly the same
 	 * `provider` and `account` pairs; the client still lists them through the new launch and reports
 	 * what it reads.
 	 */

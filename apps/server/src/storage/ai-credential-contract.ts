@@ -249,11 +249,11 @@ export function aiCredentialContract(name: string, factory: StorageFactory) {
 			}
 		});
 
-		test("finds a placeholder by its digest until it expires, and refuses a repeated digest", async () => {
+		test("finds a placeholder by its digest, with the connection its grant named, until it expires, and refuses a repeated digest", async () => {
 			let storage = await openedStorage(factory);
 			try {
 				let { placeholder } = await launched(storage);
-				let stored = placeholder();
+				let stored = placeholder({ account: "keoxygQbhs5ZHomZItLVvy" });
 				let unbound = placeholder({ provider: "anthropic" });
 				delete unbound.machineId;
 				delete unbound.channelId;

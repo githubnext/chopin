@@ -1237,6 +1237,13 @@ export type AiPlaceholder = {
 	 * which lists models and runs none. Absent on a launch prepared before owners were kept.
 	 */
 	owner?: string;
+	/**
+	 * Which of the person's connections of `provider` the launch's grant named (`accountId` in
+	 * `ai/credentials.ts`, an HMAC and never a credential). A link's catalog launch is served only
+	 * while the person's connection of the provider is still that one. Absent on a placeholder
+	 * stored before it was kept.
+	 */
+	account?: string;
 	expiresAt: Date;
 };
 
