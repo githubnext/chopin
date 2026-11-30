@@ -13,7 +13,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { TOOLCHAIN_PACKAGES } from "./guest-packages";
+import { packageSources, TOOLCHAIN_PACKAGES } from "./guest-packages";
 import {
 	buildScript,
 	builtInRecipe,
@@ -558,6 +558,22 @@ test.skipIf(process.platform === "win32")(
 		expect((await built())[2]).toContain("has libc6 (none)");
 	},
 );
+
+test("a pinned package is fetched from the archive, then Launchpad's copy of the file, then the archive's snapshot", () => {
+	// The archive deletes a version an update supersedes, and the snapshot service often answers 503
+	// under load: Launchpad keeps every file the archive ever published.
+	expect(packageSources({
+		name: "libexample-dev",
+		version: "1.2-3ubuntu0.1",
+		path: "pool/main/e/example/libexample-dev_1.2-3ubuntu0.1_amd64.deb",
+		sha256: "0".repeat(64),
+		snapshot: "20260101T000000Z",
+	})).toEqual([
+		"https://archive.ubuntu.com/ubuntu/pool/main/e/example/libexample-dev_1.2-3ubuntu0.1_amd64.deb",
+		"https://launchpad.net/ubuntu/+archive/primary/+files/libexample-dev_1.2-3ubuntu0.1_amd64.deb",
+		"https://snapshot.ubuntu.com/ubuntu/20260101T000000Z/pool/main/e/example/libexample-dev_1.2-3ubuntu0.1_amd64.deb",
+	]);
+});
 
 describe("builtInRecipe and buildScript for curl-installed Atomic", () => {
 	test("atomic-acp installs the native Atomic binary via curl and links it relatively alongside atomic-acp", () => {

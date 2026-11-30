@@ -18,6 +18,7 @@ import { resourcePool } from "./resources";
 import {
 	createSandbox,
 	endOrphans,
+	fetchTo,
 	nvxTemporary,
 	runFolderOf,
 	type Spawned,
@@ -419,6 +420,23 @@ describe.skipIf(process.platform === "win32")("starting a launch's microVM", () 
 		expect(readdirSync(vm.temporary)).toEqual([]);
 		expect(vm.launches()).toEqual([]);
 	}, 20_000);
+});
+
+test("a download its server never answers says which URL it couldn't download, and why", async () => {
+	let server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("deb") });
+	let url = `http://127.0.0.1:${server.port}/pool/main/e/example/example_1_amd64.deb`;
+	let path = join(scratch, "example.deb");
+	await fetchTo(url, path);
+	expect(readFileSync(path, "utf8")).toBe("deb");
+	await server.stop(true);
+	let failed = await fetchTo(url, join(scratch, "unanswered.deb")).then(
+		() => "downloaded",
+		(error: Error) => error.message,
+	);
+	// An image's build says it as it stops, beside the other sources it tried.
+	expect(failed).toStartWith(`Couldn't download ${url} (`);
+	expect(failed).toContain("Unable to connect");
+	expect(existsSync(join(scratch, "unanswered.deb"))).toBe(false);
 });
 
 test("nvx's folder is read from the OpenVMM command line it prints, on Linux and Windows", () => {

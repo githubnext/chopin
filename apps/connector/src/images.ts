@@ -302,8 +302,8 @@ const FETCH_WAIT_MS = 3_000;
 
 /**
  * `<base>/images/cache/<sha256>`, fetched once from the first of `urls` that has it whole, and
- * checked. The archive's snapshot service answers 5xx now and then under load, so the sources are
- * tried again, in order, a few times.
+ * checked. A source can fail for a while (the archive's snapshot service answers 5xx under load),
+ * so the sources are tried again, in order, a few times.
  */
 async function cached(
 	base: string,

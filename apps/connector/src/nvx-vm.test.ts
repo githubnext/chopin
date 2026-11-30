@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import {
 	accessSync,
 	constants,
+	cpSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -962,6 +963,10 @@ describe.skipIf(!usable)("chopin connect with a Planner command", () => {
 		async () => {
 			let state = join(scratch, "connect-state");
 			mkdirSync(state, { mode: 0o700 });
+			// The packages every image is made from, which the images above were built from, kept as a
+			// machine that built one before keeps them: this build fetches nothing from the archive again.
+			mkdirSync(join(state, "images"), { mode: 0o700 });
+			cpSync(join(base, "images", "cache"), join(state, "images", "cache"), { recursive: true });
 			/** What `images/` held when Chopin first heard of the machine. */
 			let atConnection: string[] | undefined;
 			let interrupted = false;
@@ -1039,6 +1044,9 @@ describe.skipIf(!usable)("chopin connect with a Planner command", () => {
 				"… Building one image for node and the Planner (git), whose installs are the same, for "
 				+ "their microVMs (a minute or two, once, so the first document's Planner starts at once).",
 			]);
+			// A connect that stopped before it connected fails here with what it said, a build's failure
+			// included.
+			expect(lines, `${stdout}${stderr}`).toContain("✓ Connected.");
 			expect(lines.indexOf(building[0]!)).toBeLessThan(lines.indexOf("✓ Connected."));
 			// Chopin heard of the machine once its one image was there, checked for both programs.
 			let layer = atConnection!.find(name => name.endsWith(".erofs"))!;

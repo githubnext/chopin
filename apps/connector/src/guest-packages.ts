@@ -11,8 +11,8 @@ export type GuestPackage = {
 	path: string;
 	sha256: string;
 	/**
-	 * The snapshot of the archive it is fetched from once the archive itself no longer has it, where
-	 * that is earlier than `UBUNTU_SNAPSHOT`: a version superseded before then.
+	 * The snapshot of the archive it is fetched from when neither the archive nor Launchpad has it,
+	 * where that is earlier than `UBUNTU_SNAPSHOT`: a version superseded before then.
 	 */
 	snapshot?: string;
 };
@@ -622,16 +622,25 @@ export const UBUNTU_ARCHIVE = "https://archive.ubuntu.com/ubuntu/";
 
 /**
  * Where a package is downloaded from once the archive has removed it, as it does an update's
- * version when a newer one supersedes it: the archive as it was at `UBUNTU_SNAPSHOT`, when every
- * package here but those naming an earlier `snapshot` was in it. The SHA-256 pins hold either way.
+ * version when a newer one supersedes it: Launchpad, which keeps every file the archive published
+ * (`+files/<file>` leads to its copy in Launchpad's librarian).
+ */
+export const LAUNCHPAD_FILES = "https://launchpad.net/ubuntu/+archive/primary/+files/";
+
+/**
+ * Where a package is downloaded from when neither has it: the archive as it was at
+ * `UBUNTU_SNAPSHOT`, when every package here but those naming an earlier `snapshot` was in it. The
+ * snapshot service often answers 503 under load, so it is tried last. The SHA-256
+ * pins hold whichever answers.
  */
 export const UBUNTU_SNAPSHOT_ARCHIVE = "https://snapshot.ubuntu.com/ubuntu/";
 export const UBUNTU_SNAPSHOT = "20261130T000000Z";
 
-/** Where `item` is downloaded from: the archive, then its snapshot. */
+/** Where `item` is downloaded from: the archive, then Launchpad, then the archive's snapshot. */
 export function packageSources(item: GuestPackage): string[] {
 	return [
 		UBUNTU_ARCHIVE + item.path,
+		LAUNCHPAD_FILES + item.path.slice(item.path.lastIndexOf("/") + 1),
 		`${UBUNTU_SNAPSHOT_ARCHIVE}${item.snapshot ?? UBUNTU_SNAPSHOT}/${item.path}`,
 	];
 }

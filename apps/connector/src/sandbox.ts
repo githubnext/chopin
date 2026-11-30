@@ -1052,9 +1052,19 @@ export function checkFolder(base: string) {
 	return folder;
 }
 
-/** Fetches `url` into `path`. */
+/**
+ * Fetches `url` into `path`. A failure says the URL, whether its server answered with an error or
+ * never answered: an image's build says it as it stops.
+ */
 export async function fetchTo(url: string, path: string) {
-	let response = await fetch(url, { redirect: "follow" });
+	let response: Response;
+	try {
+		response = await fetch(url, { redirect: "follow" });
+	} catch (error) {
+		throw new Error(
+			`Couldn't download ${url} (${error instanceof Error ? error.message : String(error)}).`,
+		);
+	}
 	if (!response.ok || !response.body) {
 		throw new Error(`Couldn't download ${url} (${response.status}).`);
 	}
