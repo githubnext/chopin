@@ -857,8 +857,101 @@
 	font-weight: 500;
 }
 
-.machine-resources-agent {
+/*
+ * The size of each Planner and each build under the limits, as Codespaces offers machine types: a
+ * two-column grid of cards, each a native radio's label, the chosen one inside the petrol edge the
+ * account menu's chosen theme has, and only an unchosen one taking the hover surface. The card wears
+ * its radio's focus ring (`theme.css`).
+ */
+.machine-sizes {
+	display: flex;
+	flex-direction: column;
+	gap: calc(var(--spacing) * 2);
+	border-top: var(--edge-width) solid var(--color-edge);
+	padding-top: calc(var(--spacing) * 3);
+}
+
+.machine-sizes-heading {
 	color: var(--color-text-primary);
+	font-weight: 600;
+}
+
+.machine-sizes-grid {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: calc(var(--spacing) * 1.5);
+}
+
+.machine-size {
+	position: relative;
+	display: flex;
+	flex-direction: column;
+	gap: 0.125rem;
+	border: var(--edge-width) solid var(--color-edge);
+	border-radius: var(--radius-md);
+	padding: calc(var(--spacing) * 2) calc(var(--spacing) * 2.5);
+	transition: background-color var(--duration-fast) var(--ease-out);
+}
+
+/* The native control stays focusable but unseen; its card is the target. */
+.machine-size-input {
+	appearance: none;
+	position: absolute;
+	inset-block-start: 0;
+	inset-inline-start: 0;
+	inline-size: 1px;
+	block-size: 1px;
+	margin: 0;
+	opacity: 0;
+}
+
+label.machine-size:has(.machine-size-input:not(:disabled)) {
+	cursor: pointer;
+}
+
+@media (hover: hover) {
+	.machine-size:has(.machine-size-input:not(:disabled, :checked)):hover {
+		background: var(--color-hover);
+	}
+}
+
+.machine-size:has(.machine-size-input:checked) {
+	border-color: var(--color-brand);
+}
+
+/* The inner petrol ring, without weight, so the keyboard's focus ring takes its place while it shows. */
+:where(.machine-size:has(.machine-size-input:checked)) {
+	outline: var(--edge-width) solid var(--color-brand);
+	outline-offset: calc(-2 * var(--edge-width));
+}
+
+/* A size whose memory the limits leave no room for: the neutral fill and muted ink of a disabled control. */
+.machine-size[data-unfit] {
+	background: var(--color-inset);
+}
+
+.machine-size-name {
+	color: var(--color-text-primary);
+	font-weight: 500;
+}
+
+.machine-size[data-unfit] .machine-size-name {
+	color: var(--color-text-secondary);
+}
+
+.machine-size-detail,
+.machine-size-note {
+	font-size: var(--text-xs);
+	line-height: var(--text-xs--line-height);
+}
+
+.machine-size-detail {
+	color: var(--color-text-secondary);
+	font-variant-numeric: tabular-nums;
+}
+
+.machine-size-note {
+	color: var(--color-text-tertiary);
 }
 
 .machine-resources-actions {

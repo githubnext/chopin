@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test";
 import {
+	AGENT_SIZES,
 	agentSize,
+	agentSizeFits,
+	CONNECTOR_AGENT_SIZES_HEADER,
 	CONNECTOR_HOST_MEMORY_HEADER,
 	CONNECTOR_HOST_PROCESSORS_HEADER,
 	CONNECTOR_MULTI_VCPU_HEADER,
@@ -13,6 +16,7 @@ import {
 	limitRanges,
 	limitsFit,
 	limitsInForce,
+	namedSize,
 	parseResourceLimits,
 	parseResourcesReport,
 	parseSandboxReport,
@@ -272,4 +276,172 @@ test("saved limits on Chopin's answer are read defensively", () => {
 	expect(parseResourceLimits({})).toEqual({});
 	expect(parseResourceLimits({ cpus: 4, memoryMib: 8192 })).toEqual({ cpus: 4, memoryMib: 8192 });
 	expect(parseResourceLimits({ cpus: "4", memoryMib: -1 })).toEqual({});
+	// Sizes are kept where they are one; a value that isn't is Auto, and a size left all Auto goes.
+	expect(
+		parseResourceLimits({
+			cpus: 4,
+			planner: { processors: 4, memoryMib: 8192 },
+			build: { memoryMib: 4096 },
+		}),
+	).toEqual({ cpus: 4, planner: { processors: 4, memoryMib: 8192 }, build: { memoryMib: 4096 } });
+	expect(
+		parseResourceLimits({
+			planner: { processors: 3, memoryMib: 1.5 },
+			build: [2],
+			other: { processors: 2 },
+		}),
+	).toEqual({});
+	expect(parseResourceLimits({ planner: { processors: "2", memoryMib: 2048 } })).toEqual({
+		planner: { memoryMib: 2048 },
+	});
+});
+
+test("an agent sized Auto gets what the limits give every agent, as before sizes", () => {
+	for (
+		let limits of [
+			{ cpus: 12, memoryMib: 15_360 },
+			{ cpus: 7, memoryMib: 65_536 },
+			{ cpus: 3, memoryMib: 3072 },
+			{ cpus: 1, memoryMib: 2048 },
+		]
+	) {
+		for (let multiVcpu of [true, false]) {
+			expect(agentSize(limits, multiVcpu, {})).toEqual(agentSize(limits, multiVcpu));
+		}
+	}
+	expect(agentSize({ cpus: 12, memoryMib: 65_536 }, true, { processors: 2 })).toEqual({
+		processors: 2,
+		memoryMib: 16_384,
+	});
+	expect(agentSize({ cpus: 3, memoryMib: 65_536 }, true, { memoryMib: 32_768 })).toEqual({
+		processors: 2,
+		memoryMib: 32_768,
+	});
+});
+
+test("a chosen size is held to the limits in force, never refused", () => {
+	let limits = { cpus: 4, memoryMib: 8192 };
+	// Within the limits, as chosen: memory past the 16 GiB Auto gives, up to 64 GiB.
+	expect(agentSize({ cpus: 16, memoryMib: 131_072 }, true, { processors: 8, memoryMib: 49_152 }))
+		.toEqual({ processors: 8, memoryMib: 49_152 });
+	expect(agentSize(limits, true, { processors: 2, memoryMib: 2048 })).toEqual({
+		processors: 2,
+		memoryMib: 2048,
+	});
+	// Above them, held to the most of 1, 2, 4 and 8 within the CPU limit, and 1 GiB under the memory
+	// limit, the host's cost of the microVM.
+	expect(agentSize(limits, true, { processors: 8, memoryMib: 16_384 })).toEqual({
+		processors: 4,
+		memoryMib: 7168,
+	});
+	expect(agentSize({ cpus: 3, memoryMib: 2048 }, true, { processors: 4, memoryMib: 4096 }))
+		.toEqual({ processors: 2, memoryMib: 1024 });
+	// Never more than 64 GiB, never less than 1 GiB, and memory in whole GiB.
+	expect(agentSize({ cpus: 8, memoryMib: 262_144 }, true, { memoryMib: 131_072 }).memoryMib)
+		.toBe(65_536);
+	expect(agentSize(limits, true, { memoryMib: 512 }).memoryMib).toBe(1024);
+	expect(agentSize(limits, true, { memoryMib: 3000 }).memoryMib).toBe(2048);
+	// An NVX that boots one vCPU boots one whatever was chosen.
+	expect(agentSize(limits, false, { processors: 4 }).processors).toBe(1);
+	// Every size fits in its limit beside the microVM's cost, chosen or Auto.
+	for (let cpus of [1, 2, 3, 5, 8, 12]) {
+		for (let gib of [2, 3, 5, 17, 70]) {
+			for (let processors of [undefined, 1, 2, 4, 8]) {
+				for (let memory of [undefined, 1, 4, 16, 64]) {
+					let size = agentSize({ cpus, memoryMib: gib * 1024 }, true, {
+						...processors ? { processors } : {},
+						...memory ? { memoryMib: memory * 1024 } : {},
+					});
+					expect(size.processors).toBeLessThanOrEqual(cpus);
+					expect(size.memoryMib).toBeGreaterThanOrEqual(1024);
+					expect(size.memoryMib + 1024).toBeLessThanOrEqual(gib * 1024);
+				}
+			}
+		}
+	}
+});
+
+test("named sizes fit the limits that leave each room beside the microVM's cost", () => {
+	expect(AGENT_SIZES.map(size => [size.name, size.processors, size.memoryMib / 1024])).toEqual([
+		["Small", 1, 2],
+		["Medium", 2, 4],
+		["Large", 4, 8],
+		["X-Large", 8, 16],
+		["2X-Large", 8, 32],
+	]);
+	expect(namedSize({ processors: 4, memoryMib: 8192 })?.name).toBe("Large");
+	expect(namedSize({ processors: 4, memoryMib: 4096 })).toBeUndefined();
+	expect(namedSize({ processors: 4 })).toBeUndefined();
+	expect(namedSize(undefined)).toBeUndefined();
+	// A size fits by its memory beside its microVM's cost; its vCPUs are held to what there is.
+	let large = { processors: 4, memoryMib: 8192 };
+	expect(agentSizeFits(large, { memoryMib: 9216 })).toBe(true);
+	expect(agentSizeFits(large, { memoryMib: 8192 })).toBe(false);
+	expect(agentSize({ cpus: 3, memoryMib: 9216 }, true, large)).toEqual({
+		processors: 2,
+		memoryMib: 8192,
+	});
+	expect(agentSize({ cpus: 8, memoryMib: 9216 }, false, large)).toEqual({
+		processors: 1,
+		memoryMib: 8192,
+	});
+});
+
+test("only named sizes whose memory the host could ever give are saved, whatever the limits beside them", () => {
+	let big = { processors: 12, memoryMib: 31_890, multiVcpu: true };
+	expect(limitsFit({ planner: { processors: 8, memoryMib: 16_384 } }, big)).toBe(true);
+	// Above the limits saved with them is kept, and held to those limits as agents start.
+	expect(limitsFit({ cpus: 2, memoryMib: 4096, build: { processors: 8, memoryMib: 16_384 } }, big))
+		.toBe(true);
+	// 2X-Large needs 33 GiB of a host whose memory is 31 whole GiB.
+	expect(limitsFit({ planner: { processors: 8, memoryMib: 32_768 } }, big)).toBe(false);
+	expect(
+		limitsFit({ planner: { processors: 8, memoryMib: 32_768 } }, { ...big, memoryMib: 34_000 }),
+	)
+		.toBe(true);
+	expect(limitsFit({ build: { processors: 8 } }, big)).toBe(false);
+	expect(limitsFit({ build: { memoryMib: 16_384 } }, big)).toBe(false);
+	expect(limitsFit({ build: { processors: 4, memoryMib: 4096 } }, big)).toBe(false);
+	// More vCPUs than the host has, or than its NVX boots, are kept and held to what there is.
+	expect(limitsFit({ build: { processors: 8, memoryMib: 16_384 } }, { ...big, processors: 6 }))
+		.toBe(true);
+	expect(limitsFit({ build: { processors: 4, memoryMib: 8192 } }, host)).toBe(true);
+	// A size is saved beside limits as they are checked.
+	expect(limitsFit({ cpus: 13, planner: { processors: 1, memoryMib: 2048 } }, host)).toBe(false);
+});
+
+test("what a connector sizes apart travels beside its limits, which read as before", () => {
+	let report = {
+		host: { processors: 16, memoryMib: 64_000, multiVcpu: true },
+		applied: {
+			cpus: 8,
+			memoryMib: 16_384,
+			capped: true,
+			agentProcessors: 8,
+			agentMemoryMib: 15_360,
+			sizes: {
+				planner: { processors: 4 as const, memoryMib: 8192 },
+				build: { processors: 8 as const, memoryMib: 15_360 },
+			},
+		},
+	};
+	let sent = resourcesHeaders(report);
+	// The limits' header is what a server from before reads, unchanged.
+	expect(sent[CONNECTOR_RESOURCES_HEADER]).toBe("8,16384,1,8,15360");
+	expect(sent[CONNECTOR_AGENT_SIZES_HEADER]).toBe("4,8192,8,15360");
+	expect(parseResourcesReport(headers(sent))).toEqual(report);
+	// A connector from before sizes sends none: its agents are all sized from the limits.
+	let { [CONNECTOR_AGENT_SIZES_HEADER]: _, ...older } = sent;
+	expect(parseResourcesReport(headers(older))?.applied?.sizes).toBeUndefined();
+	expect(parseResourcesReport(headers(older))?.applied?.cpus).toBe(8);
+	// Sizes that aren't well formed are read as none, and the limits still count.
+	for (let value of ["4,8192,8", "3,8192,8,15360", "4,0,8,15360", "4,8192,8,15360,1", "x"]) {
+		let applied = parseResourcesReport(headers({ ...sent, [CONNECTOR_AGENT_SIZES_HEADER]: value }))
+			?.applied;
+		expect(applied?.sizes).toBeUndefined();
+		expect(applied?.memoryMib).toBe(16_384);
+	}
+	// Sizes without limits applied are none.
+	let { [CONNECTOR_RESOURCES_HEADER]: __, ...unlimited } = sent;
+	expect(parseResourcesReport(headers(unlimited))).toEqual({ host: report.host });
 });

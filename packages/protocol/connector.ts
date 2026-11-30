@@ -128,9 +128,16 @@ export const CONNECTOR_MULTI_VCPU_HEADER = "chopin-connector-multi-vcpu";
  * `<cpus>,<memoryMib>,<capped>,<agentProcessors>,<agentMemoryMib>[,<uncapped>]`. `capped` is `1`
  * where the machine holds its agents to the limits together (a cgroup, a Job object) and `0` where
  * it can only size each one, with `uncapped`, one of `UNCAPPED_REASONS`, saying why; the two before
- * it are the vCPUs and MiB each agent it starts now boots with.
+ * it are the vCPUs and MiB an agent sized Auto boots with now. Servers read it only in exactly
+ * this form, so what a connector sizes apart goes in `CONNECTOR_AGENT_SIZES_HEADER`.
  */
 export const CONNECTOR_RESOURCES_HEADER = "chopin-connector-resources";
+/**
+ * The size each kind of agent the connector starts now boots with, sent with its limits:
+ * `<plannerProcessors>,<plannerMemoryMib>,<buildProcessors>,<buildMemoryMib>`. A connector from
+ * before per-agent sizes sends none, and sizes every agent from the limits alone.
+ */
+export const CONNECTOR_AGENT_SIZES_HEADER = "chopin-connector-agent-sizes";
 
 /**
  * Why a connector can't hold its agents to the machine's limits together, each as a clause that
@@ -152,33 +159,62 @@ export const UNCAPPED_REASONS = {
 export type UncappedReason = keyof typeof UNCAPPED_REASONS;
 
 /**
- * What a machine's owner saved for its agents: a CPU limit in logical processors and a memory
- * limit in MiB, a whole number of GiB. A limit left out is its default, worked out from the host.
- * Chopin sends it as `resources` on its answer to a connection and to every `wait_for_work`, both
- * polls, and leaves it out while nothing is saved, as a server from before does: an answer without
- * it means the defaults. A connector from before ignores it.
+ * The kinds of agent a machine's owner sizes apart: its Planners, warm spares included, and its
+ * builds, which are every run of a coding agent (a build, a prototype, an investigation).
  */
-export type ResourceLimits = { cpus?: number; memoryMib?: number };
+export const AGENT_KINDS = ["planner", "build"] as const;
+export type AgentKind = (typeof AGENT_KINDS)[number];
+/**
+ * The size a machine's owner chose for one kind of agent: its vCPUs, one of `AGENT_PROCESSORS`, and
+ * its memory in MiB, a whole number of GiB, as one of `AGENT_SIZES`. Left out, it is Auto, what the
+ * limits give an agent (`agentSize`). A connector holds it to the limits in force as it lets an
+ * agent in, and reads a value left out of it as Auto's.
+ */
+export type AgentSizeChoice = { processors?: number; memoryMib?: number };
+/**
+ * What a machine's owner saved for its agents: a CPU limit in logical processors and a memory
+ * limit in MiB, a whole number of GiB, and the size of each kind of agent. A limit left out is its
+ * default, worked out from the host, and a size left out is Auto. Chopin sends it as `resources` on
+ * its answer to a connection and to every `wait_for_work`, both polls, and leaves it out while
+ * nothing is saved, as a server from before does: an answer without it means the defaults. A
+ * connector from before ignores it, and one from before per-agent sizes ignores `planner` and
+ * `build`.
+ */
+export type ResourceLimits = {
+	cpus?: number;
+	memoryMib?: number;
+	planner?: AgentSizeChoice;
+	build?: AgentSizeChoice;
+};
 /** Both limits, with any left out replaced by its default. */
-export type Limits = Required<ResourceLimits>;
+export type Limits = { cpus: number; memoryMib: number };
+/** What one agent's microVM boots with. */
+export type AgentSize = { processors: 1 | 2 | 4 | 8; memoryMib: number };
 /** A machine as its connector measured it, and whether its agents can have more than one vCPU. */
 export type HostSize = { processors: number; memoryMib: number; multiVcpu: boolean };
 /**
- * The limits a connector holds its agents to now, and the size each agent it starts gets; where it
- * can't hold them together, why, if it says.
+ * The limits a connector holds its agents to now, the size an agent sized Auto gets, and, from a
+ * connector that sizes them apart, the size a Planner and a build it starts now get; where it can't
+ * hold them together, why, if it says.
  */
 export type AppliedResources = Limits & {
 	capped: boolean;
 	agentProcessors: number;
 	agentMemoryMib: number;
 	uncapped?: UncappedReason;
+	sizes?: Record<AgentKind, AgentSize>;
 };
 /** What a connector reports of its machine's resources: its size, and what it applies. */
 export type ResourcesReport = { host: HostSize; applied?: AppliedResources };
 
 export const MIB_PER_GIB = 1024;
-/** The most memory one agent's microVM boots with, in MiB, whatever the memory limit. */
+/** The most memory one agent's microVM boots with while sized Auto, in MiB, whatever the limit. */
 export const AGENT_MEMORY_MAX_MIB = 16 * MIB_PER_GIB;
+/**
+ * The most memory a connector boots an agent with as chosen, in MiB, whatever its choice says: past
+ * the largest of `AGENT_SIZES`, which is all Chopin saves.
+ */
+export const AGENT_MEMORY_CHOICE_MAX_MIB = 64 * MIB_PER_GIB;
 /**
  * What the memory limit keeps beside one agent's microVM, in MiB: the host's own cost of running
  * it (OpenVMM and `nvx`), which the limit counts too, so an agent that fills its memory isn't
@@ -263,28 +299,81 @@ export function limitsInForce(
 }
 
 /**
- * The size each agent's microVM boots with under `limits`: the most vCPUs of 1, 2, 4 and 8 the
- * CPU limit allows where its NVX can boot more than one, else one; and the memory limit less
- * `AGENT_MEMORY_RESERVE_MIB`, at most 16 GiB.
+ * The size an agent's microVM boots with under `limits`, chosen as `choice` (Auto where it leaves a
+ * value out): the most vCPUs of 1, 2, 4 and 8 that are no more than the CPU limit and the chosen
+ * count, where its NVX can boot more than one, else one; and the chosen memory in whole GiB, from
+ * 1 GiB to `AGENT_MEMORY_CHOICE_MAX_MIB`, or Auto 16 GiB, no more than the memory limit less
+ * `AGENT_MEMORY_RESERVE_MIB`. A choice the limits don't leave room for is held to them, never
+ * refused.
  */
-export function agentSize(limits: Limits, multiVcpu: boolean) {
+export function agentSize(
+	limits: Limits,
+	multiVcpu: boolean,
+	choice: AgentSizeChoice = {},
+): AgentSize {
+	let processors = Math.min(limits.cpus, choice.processors ?? Infinity);
+	let memoryMib = choice.memoryMib === undefined
+		? AGENT_MEMORY_MAX_MIB
+		: Math.max(MIB_PER_GIB, Math.min(AGENT_MEMORY_CHOICE_MAX_MIB, wholeGib(choice.memoryMib)));
 	return {
-		processors: multiVcpu
-			? AGENT_PROCESSORS.findLast(processors => processors <= limits.cpus) ?? 1
-			: 1,
-		memoryMib: Math.min(AGENT_MEMORY_MAX_MIB, limits.memoryMib - AGENT_MEMORY_RESERVE_MIB),
+		processors: multiVcpu ? AGENT_PROCESSORS.findLast(each => each <= processors) ?? 1 : 1,
+		memoryMib: Math.min(memoryMib, limits.memoryMib - AGENT_MEMORY_RESERVE_MIB),
 	};
 }
 
-/** Whether `limits` may be saved for a host: each in its range, memory in whole GiB. */
+/**
+ * The sizes a machine's owner may choose for a kind of agent, by name, as GitHub Codespaces names
+ * its machine types. Chopin keeps and sends a choice as its vCPUs and memory, never its name, so a
+ * connector sizes an agent from the numbers alone.
+ */
+export const AGENT_SIZES = [
+	{ name: "Small", processors: 1, memoryMib: 2 * MIB_PER_GIB },
+	{ name: "Medium", processors: 2, memoryMib: 4 * MIB_PER_GIB },
+	{ name: "Large", processors: 4, memoryMib: 8 * MIB_PER_GIB },
+	{ name: "X-Large", processors: 8, memoryMib: 16 * MIB_PER_GIB },
+	{ name: "2X-Large", processors: 8, memoryMib: 32 * MIB_PER_GIB },
+] as const;
+export type NamedAgentSize = (typeof AGENT_SIZES)[number];
+
+/** The named size `choice` is, or undefined where it is Auto or none of them. */
+export function namedSize(choice: AgentSizeChoice | undefined): NamedAgentSize | undefined {
+	return AGENT_SIZES.find(size =>
+		size.processors === choice?.processors && size.memoryMib === choice.memoryMib
+	);
+}
+
+/**
+ * Whether an agent of `size` fits under `limits`: its memory, with `AGENT_MEMORY_RESERVE_MIB`
+ * beside it, within the memory limit. Its vCPUs always fit: an agent gets as many as the CPU limit
+ * and its NVX allow, up to what was chosen (`agentSize`).
+ */
+export function agentSizeFits(
+	size: { memoryMib: number },
+	limits: Pick<Limits, "memoryMib">,
+): boolean {
+	return size.memoryMib + AGENT_MEMORY_RESERVE_MIB <= limits.memoryMib;
+}
+
+/**
+ * Whether `limits` may be saved for a host: each limit in its range, memory in whole GiB, and each
+ * size one of `AGENT_SIZES` whose memory fits the host's largest memory limit. A size above the
+ * limits saved beside it, or with more vCPUs than its NVX boots, is kept, and held to them as each
+ * agent is let in, so lowering a limit never needs the sizes changed first.
+ */
 export function limitsFit(
 	limits: ResourceLimits,
 	host: Pick<HostSize, "processors" | "memoryMib">,
 ): boolean {
 	let range = limitRanges(host);
+	let fits = (choice: AgentSizeChoice | undefined) => {
+		if (choice === undefined) return true;
+		let size = namedSize(choice);
+		return !!size && agentSizeFits(size, { memoryMib: range.memoryMib.max });
+	};
 	return (limits.cpus === undefined || within(limits.cpus, range.cpus))
 		&& (limits.memoryMib === undefined
-			|| within(limits.memoryMib, range.memoryMib) && limits.memoryMib % MIB_PER_GIB === 0);
+			|| within(limits.memoryMib, range.memoryMib) && limits.memoryMib % MIB_PER_GIB === 0)
+		&& AGENT_KINDS.every(kind => fits(limits[kind]));
 }
 
 /** A whole number from 1 to 999999999 in a header, or undefined. */
@@ -323,7 +412,22 @@ export function parseResourcesReport(
 			...(uncapped ? { uncapped } : {}),
 		}
 		: undefined;
-	return { host, ...(applied ? { applied } : {}) };
+	let sizes = applied && agentSizes(header(CONNECTOR_AGENT_SIZES_HEADER));
+	return { host, ...(applied ? { applied: { ...applied, ...(sizes ? { sizes } : {}) } } : {}) };
+}
+
+/** The sizes in `CONNECTOR_AGENT_SIZES_HEADER`, or undefined where it isn't one of them each. */
+function agentSizes(value: string | undefined): Record<AgentKind, AgentSize> | undefined {
+	let fields = (value ?? "").split(",").map(count);
+	if (fields.length !== AGENT_KINDS.length * 2) return undefined;
+	let sizes: Partial<Record<AgentKind, AgentSize>> = {};
+	for (let [at, kind] of AGENT_KINDS.entries()) {
+		let processors = AGENT_PROCESSORS.find(each => each === fields[at * 2]);
+		let memoryMib = fields[at * 2 + 1];
+		if (!processors || !memoryMib) return undefined;
+		sizes[kind] = { processors, memoryMib };
+	}
+	return sizes as Record<AgentKind, AgentSize>;
 }
 
 /** The headers a connector reports its machine's resources with. */
@@ -345,6 +449,14 @@ export function resourcesHeaders(report: ResourcesReport): Record<string, string
 				].join(","),
 			}
 			: {}),
+		...(applied?.sizes
+			? {
+				[CONNECTOR_AGENT_SIZES_HEADER]: AGENT_KINDS.flatMap(kind => [
+					applied.sizes![kind].processors,
+					applied.sizes![kind].memoryMib,
+				]).join(","),
+			}
+			: {}),
 	};
 }
 
@@ -352,15 +464,33 @@ function whole(limit: unknown): limit is number {
 	return typeof limit === "number" && Number.isSafeInteger(limit) && limit > 0;
 }
 
+/** A saved size read defensively: vCPUs only one of `AGENT_PROCESSORS`, memory a positive whole. */
+function sizeChoice(value: unknown): AgentSizeChoice {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+	let { processors, memoryMib } = value as Record<string, unknown>;
+	return {
+		...(AGENT_PROCESSORS.some(each => each === processors)
+			? { processors: processors as number }
+			: {}),
+		...(whole(memoryMib) ? { memoryMib } : {}),
+	};
+}
+
 /**
  * The saved limits on an answer from Chopin, read defensively: none (the defaults) where the answer
- * carries none, and a limit that isn't a positive whole number left out.
+ * carries none, a limit that isn't a positive whole number left out, and a size that isn't one
+ * left Auto.
  */
 export function parseResourceLimits(value: unknown): ResourceLimits {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return {};
 	let { cpus, memoryMib } = value as Record<string, unknown>;
+	let sizes = Object.fromEntries(
+		AGENT_KINDS.map(kind => [kind, sizeChoice((value as Record<string, unknown>)[kind])] as const)
+			.filter(([, choice]) => Object.keys(choice).length),
+	);
 	return {
 		...(whole(cpus) ? { cpus } : {}),
 		...(whole(memoryMib) ? { memoryMib } : {}),
+		...sizes,
 	};
 }

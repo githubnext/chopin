@@ -152,6 +152,10 @@ export function machineContract(name: string, factory: StorageFactory) {
 				expect((await storage.machines.list(userId))[0]?.resourceLimits).toEqual({
 					memoryMib: 4096,
 				});
+				// The size of each Planner or build is kept with them, alone too.
+				let sized = { build: { processors: 2, memoryMib: 4096 } };
+				expect(await storage.machines.limitResources(input.id, userId, sized)).toBe(true);
+				expect((await storage.machines.get(input.id))?.resourceLimits).toEqual(sized);
 				expect(await storage.machines.limitResources(input.id, userId, {})).toBe(true);
 				expect((await storage.machines.get(input.id))?.resourceLimits).toBeUndefined();
 				await storage.machines.limitResources(input.id, userId, { cpus: 1 });
@@ -183,6 +187,18 @@ export function machineContract(name: string, factory: StorageFactory) {
 				await storage.machines.reportResources(input.id, report);
 				expect((await storage.machines.get(input.id))?.resourceReport).toEqual(report);
 				expect((await storage.machines.byToken(input.tokenHash))?.resourceReport).toEqual(report);
+				let sized = {
+					...report,
+					applied: {
+						...report.applied,
+						sizes: {
+							planner: { processors: 1 as const, memoryMib: 2048 },
+							build: { processors: 1 as const, memoryMib: 16_384 },
+						},
+					},
+				};
+				await storage.machines.reportResources(input.id, sized);
+				expect((await storage.machines.get(input.id))?.resourceReport).toEqual(sized);
 				let unapplied = { host: { processors: 8, memoryMib: 16_000, multiVcpu: true } };
 				await storage.machines.reportResources(input.id, unapplied);
 				expect((await storage.machines.list(userId))[0]?.resourceReport).toEqual(unapplied);

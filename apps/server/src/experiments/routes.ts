@@ -19,6 +19,9 @@ import type { Router } from "../http/router";
 import { canonical as canonicalReport } from "../mcp/create";
 import { parse } from "@chopin/dialect";
 import {
+	AGENT_KINDS,
+	AGENT_SIZES,
+	agentSizeFits,
 	CONNECTOR_AGENT_HEADER,
 	CONNECTOR_AGENT_VERSION_HEADER,
 	CONNECTOR_HOST_HEADER,
@@ -197,6 +200,9 @@ function resourcesLine(report: ResourcesReport | undefined) {
 				applied.agentProcessors,
 				applied.agentMemoryMib,
 				applied.uncapped ?? "",
+				...AGENT_KINDS.flatMap(kind =>
+					applied.sizes ? [applied.sizes[kind].processors, applied.sizes[kind].memoryMib] : []
+				),
 			]
 			: [],
 	].join();
@@ -207,12 +213,21 @@ function sameResources(a: ResourcesReport | undefined, b: ResourcesReport | unde
 	return resourcesLine(a) === resourcesLine(b);
 }
 
-/** The limits a machine's owner saved: `{}` while none are. */
+/**
+ * The limits and sizes a machine's owner saved, `{}` while none are, each in one order, so that
+ * two saves of the same read the same whatever order storage keeps them in.
+ */
 function savedLimits(machine: Pick<StoredMachine, "resourceLimits">): ResourceLimits {
-	let { cpus, memoryMib } = machine.resourceLimits ?? {};
+	let { cpus, memoryMib, ...sizes } = machine.resourceLimits ?? {};
 	return {
 		...(cpus !== undefined ? { cpus } : {}),
 		...(memoryMib !== undefined ? { memoryMib } : {}),
+		...Object.fromEntries(
+			AGENT_KINDS.flatMap(kind => {
+				let size = sizes[kind];
+				return size ? [[kind, { processors: size.processors, memoryMib: size.memoryMib }]] : [];
+			}),
+		),
 	};
 }
 
@@ -2524,16 +2539,21 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	});
 	/**
 	 * The owner saves the CPU and memory limits their machine's agents run under, as Docker
-	 * Desktop's Resources settings set its VM, or with `{}` goes back to the defaults. Each must fit
-	 * the host its connector last reported; its polls are woken to hand them over, and agents
-	 * started from then on run under them.
+	 * Desktop's Resources settings set its VM, and the size of each Planner and each build, as
+	 * Codespaces offers machine types, or with `{}` goes back to the defaults. Each must fit the host
+	 * its connector last reported, a size by its memory whatever the limits beside it, which its
+	 * connector holds it to; its polls are woken to hand them over, and agents started from then on
+	 * run under them.
 	 */
 	route("POST", "/api/connector/machines/:id/resources", async (request, params) => {
 		let session = await auth.sessions.authenticate(request);
 		if (!session) fail("authentication-required");
+		let size = z.object({ processors: z.number().int(), memoryMib: z.number().int() }).strict();
 		let limits = z.object({
 			cpus: z.number().int().optional(),
 			memoryMib: z.number().int().optional(),
+			planner: size.optional(),
+			build: size.optional(),
 		}).strict().parse(await body(request));
 		let machine = (await auth.machines.list(session.user.id)).find(value => value.id === params.id);
 		if (!machine) fail("not-found");
@@ -2547,11 +2567,18 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 		if (!limitsFit(limits, host)) {
 			let range = limitRanges(host);
+			let sizes = [
+				"Auto",
+				...AGENT_SIZES.filter(each => agentSizeFits(each, { memoryMib: range.memoryMib.max }))
+					.map(each => each.name),
+			];
 			fail(
 				"resources-out-of-range",
 				`This machine takes ${range.cpus.min} to ${range.cpus.max} CPUs and `
 					+ `${range.memoryMib.min / MIB_PER_GIB} to ${range.memoryMib.max / MIB_PER_GIB} GiB `
-					+ "of memory, in whole GiB.",
+					+ `of memory, in whole GiB, and Planners and builds sized ${
+						sizes.length > 1 ? `${sizes.slice(0, -1).join(", ")} or ${sizes.at(-1)}` : sizes[0]
+					}.`,
 			);
 		}
 		let saved = savedLimits({ resourceLimits: limits });

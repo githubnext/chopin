@@ -293,6 +293,24 @@ describe("design audit specimens", () => {
 		expect(accounts).toContain('aria-label="More actions for OpenAI"');
 		expect(accounts).toContain(">Not connected<");
 		expect(accounts).toContain('role="alert"');
+		// Its specimens are sections of their own, so the plate runs to the next plate.
+		let start = markup.indexOf('data-audit-item="machine-resources"');
+		let resources = markup.slice(start, markup.indexOf('class="design-audit-plate"', start))
+			.replaceAll("&#x27;", "'");
+		for (
+			let words of [
+				"Each Planner",
+				"Each build",
+				"Runs with 1 vCPU until chopin on this machine can give more",
+				"Needs a memory limit of 9 GiB",
+				"Large doesn't fit these limits, so each build gets 4 vCPUs and 7 GiB.",
+				"Only rival can change these.",
+				"Every agent gets the Auto size until chopin on this machine is updated:",
+			]
+		) {
+			expect(resources).toContain(words);
+		}
+		expect(resources.match(/role="radiogroup"/g)).toHaveLength(10);
 		expect(plate(markup, "lists")).toContain('class="document-status-badge">Archived<');
 		let empty = plate(markup, "empty");
 		expect(empty).toContain('<p class="project-sidebar-empty">No documents</p>');

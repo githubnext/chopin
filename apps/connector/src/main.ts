@@ -738,12 +738,12 @@ export async function connect(args: string[], injected: Injected = {}) {
 	let unwatch = service ? onStopRequest(directory, stop) : () => {};
 	let permissions = permissionMemory();
 	let report = sandbox.report;
-	/** Applies the limits Chopin answered with, saying so when they change. */
+	/** Applies the limits and sizes Chopin answered with, saying so when what agents get changes. */
 	let limits = (saved: Parameters<ResourcePool["update"]>[0]) => {
-		let before = pool.limits();
+		let shown = () => JSON.stringify([pool.limits(), pool.applied().sizes]);
+		let before = shown();
 		pool.update(saved);
-		let after = pool.limits();
-		if (before.cpus === after.cpus && before.memoryMib === after.memoryMib) return;
+		if (shown() === before) return;
 		output.say(
 			output.style.dim(
 				`… This machine's limits changed in Chopin, for agents started from now on. ${

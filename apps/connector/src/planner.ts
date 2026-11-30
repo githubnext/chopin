@@ -1069,6 +1069,7 @@ async function launch(
 	try {
 		child = spawnIn(options.sandbox, {
 			what: `the Planner of ${options.document}`,
+			kind: "planner",
 			command: options.command,
 			env: {
 				// Nothing of the machine's GitHub setup: its own git, gh and agent reach GitHub with
@@ -1272,6 +1273,7 @@ export async function forgetPlannerDocument(options: {
 	try {
 		child = spawnIn(options.sandbox, {
 			what: `the clean-up of ${options.document}'s Planner`,
+			kind: "planner",
 			command: options.command,
 			cwd: home,
 			env,

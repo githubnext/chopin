@@ -27,7 +27,7 @@ import { authenticate, expect, test } from "./room";
 import { RELEASE } from "./release";
 import { ROOT } from "./servers";
 
-import type { Page } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 
 const PHONE = { hasTouch: true, isMobile: true, viewport: { width: 390, height: 844 } };
 /** Set to a directory to keep the screenshots a pull request shows. */
@@ -38,6 +38,22 @@ async function shot(page: Page, name: string) {
 	await mkdir(SHOTS, { recursive: true });
 	await new Promise(resolve => setTimeout(resolve, 400));
 	await page.screenshot({ path: `${SHOTS}/${name}.png` });
+}
+/** The card of the size `name` in a row of a machine's sizes. */
+function size(group: Locator, name: string) {
+	return group.getByRole("radio", { name: new RegExp(`^${name} `) });
+}
+
+/** `shot` of one part of the page, whole: the page scrolls in its pane, so the window grows. */
+async function shotOf(part: Locator, name: string) {
+	if (!SHOTS) return;
+	await mkdir(SHOTS, { recursive: true });
+	let page = part.page();
+	let viewport = page.viewportSize()!;
+	await page.setViewportSize({ width: viewport.width, height: 2000 });
+	await new Promise(resolve => setTimeout(resolve, 400));
+	await part.screenshot({ path: `${SHOTS}/${name}.png` });
+	await page.setViewportSize(viewport);
 }
 const RELEASES = "https://github.com/githubnext/chopin/releases/latest/download";
 const KEY = /chopin_k_[A-Za-z0-9_-]{43}/;
@@ -616,7 +632,10 @@ test("a machine's page sets the CPU and memory limits its agents share, and says
 	// Nothing saved: every processor, and the memory less the 3.5 GiB the machine keeps for itself.
 	await expect(resources).toContainText("This machine has 12 logical processors");
 	await expect(resources).toContainText("This machine has 31.1 GiB of memory");
-	await expect(resources).toContainText("Each agent can use up to 8 vCPUs and 16 GiB.");
+	let auto = resources.getByRole("radiogroup", { name: "Each Planner" })
+		.getByRole("radio", { name: /^Auto/ });
+	await expect(auto).toBeChecked();
+	await expect(auto).toHaveAccessibleName("Auto 8 vCPUs and 16 GiB");
 	await expect(resources).toContainText("Applies to agents started from now on.");
 	let cpu = resources.getByRole("slider", { name: "CPU limit" });
 	let memory = resources.getByRole("slider", { name: "Memory limit" });
@@ -632,13 +651,13 @@ test("a machine's page sets the CPU and memory limits its agents share, and says
 	await page.keyboard.press("Home");
 	for (let step = 0; step < 4; step++) await page.keyboard.press("ArrowRight");
 	await expect(cpu).toHaveAttribute("aria-valuetext", "5 CPUs");
-	await expect(resources).toContainText("Each agent can use up to 4 vCPUs and 16 GiB.");
+	await expect(auto).toHaveAccessibleName("Auto 4 vCPUs and 16 GiB");
 	await shot(page, "machine-resources");
 	await memory.focus();
 	await page.keyboard.press("Home");
 	for (let step = 0; step < 6; step++) await page.keyboard.press("ArrowRight");
 	await expect(memory).toHaveAttribute("aria-valuetext", "8 GiB");
-	await expect(resources).toContainText("Each agent can use up to 4 vCPUs and 7 GiB.");
+	await expect(auto).toHaveAccessibleName("Auto 4 vCPUs and 7 GiB");
 	await save.click();
 	await expect(save).toBeDisabled();
 	await expect.poll(async () => {
@@ -659,6 +678,113 @@ test("a machine's page sets the CPU and memory limits its agents share, and says
 	await expect(cpu).toHaveAttribute("aria-valuetext", "12 CPUs");
 	await expect(memory).toHaveAttribute("aria-valuetext", "27 GiB");
 	await expect(reset).toBeDisabled();
+});
+
+test("a machine's page sizes each Planner and each build apart, as Codespaces offers machine types, held to its limits", async ({ join: enter }) => {
+	let page = await enter(person());
+	let sized = { processors: 8 as const, memoryMib: 16_384 };
+	await pairedMachine(page, "build-box", {
+		[CONNECTOR_HOST_HEADER]: "build-box.internal",
+		[CONNECTOR_PLATFORM_HEADER]: "linux x64",
+		...resourcesHeaders({
+			host: { processors: 12, memoryMib: 31_890, multiVcpu: true },
+			applied: {
+				cpus: 12,
+				memoryMib: 27_648,
+				capped: true,
+				agentProcessors: 8,
+				agentMemoryMib: 16_384,
+				sizes: { planner: sized, build: sized },
+			},
+		}),
+	});
+	await page.goto("/machines");
+	await page.getByRole("table", { name: "Your machines" })
+		.getByRole("button", { name: "Actions for build-box" }).click();
+	await page.getByRole("menu", { name: "Actions for build-box" })
+		.getByRole("menuitem", { name: "Resources…" }).click();
+	let resources = page.getByRole("region", { name: "Resources" });
+	let planner = resources.getByRole("radiogroup", { name: "Each Planner" });
+	let build = resources.getByRole("radiogroup", { name: "Each build" });
+	// Auto is chosen for both, and says what it gives under the limits.
+	for (let group of [planner, build]) {
+		await expect(group.getByRole("radio")).toHaveCount(6);
+		await expect(size(group, "Auto")).toBeChecked();
+		await expect(size(group, "Auto")).toHaveAccessibleName("Auto 8 vCPUs and 16 GiB");
+	}
+	// 2X-Large's 32 GiB and the GiB its microVM costs the host don't fit the 27 GiB limit.
+	await expect(size(planner, "2X-Large")).toBeDisabled();
+	await expect(size(planner, "2X-Large")).toHaveAccessibleName(
+		"2X-Large 8 vCPUs and 32 GiB Needs a memory limit of 33 GiB",
+	);
+	let save = resources.getByRole("button", { name: "Save", exact: true });
+
+	// A click chooses a Planner's size; the arrows choose a build's, skipping what can't be chosen.
+	await size(planner, "Medium").click();
+	await expect(size(planner, "Medium")).toBeChecked();
+	await expect(size(planner, "Auto")).not.toBeChecked();
+	await expect(save).toBeEnabled();
+	await size(build, "Auto").focus();
+	await page.keyboard.press("ArrowRight");
+	await page.keyboard.press("ArrowRight");
+	await expect(size(build, "Medium")).toBeChecked();
+	await expect(size(build, "Medium")).toBeFocused();
+	await page.keyboard.press("ArrowLeft");
+	await page.keyboard.press("ArrowLeft");
+	await page.keyboard.press("ArrowLeft");
+	// Round past Auto to the last size that can be chosen, X-Large.
+	await expect(size(build, "X-Large")).toBeChecked();
+	await page.keyboard.press("ArrowRight");
+	await expect(size(build, "Auto")).toBeChecked();
+	await size(build, "Large").click();
+
+	// A lower memory limit leaves Large's 8 GiB no room beside its microVM: it can't be chosen now,
+	// though the build keeps it, held to the limit; the CPU limit holds X-Large's vCPUs.
+	let memory = resources.getByRole("slider", { name: "Memory limit" });
+	await memory.focus();
+	await page.keyboard.press("Home");
+	for (let step = 0; step < 6; step++) await page.keyboard.press("ArrowRight");
+	await expect(memory).toHaveAttribute("aria-valuetext", "8 GiB");
+	let cpu = resources.getByRole("slider", { name: "CPU limit" });
+	await cpu.focus();
+	await page.keyboard.press("Home");
+	for (let step = 0; step < 3; step++) await page.keyboard.press("ArrowRight");
+	await expect(cpu).toHaveAttribute("aria-valuetext", "4 CPUs");
+	await expect(size(build, "Large")).toBeChecked();
+	await expect(size(build, "Large")).toBeDisabled();
+	await expect(size(build, "Large")).toHaveAccessibleName(
+		"Large 4 vCPUs and 8 GiB Needs a memory limit of 9 GiB",
+	);
+	await expect(resources).toContainText(
+		"Large doesn't fit these limits, so each build gets 4 vCPUs and 7 GiB.",
+	);
+	await expect(size(planner, "Medium")).toBeEnabled();
+	await expect(size(planner, "Auto")).toHaveAccessibleName("Auto 4 vCPUs and 7 GiB");
+	await expect(resources).not.toContainText("each Planner gets");
+	await shotOf(resources, "machine-sizes");
+	await save.click();
+	await expect(save).toBeDisabled();
+	await expect.poll(async () => {
+		let listed = await (await page.request.get("/api/connector/machines")).json();
+		return listed.machines[0].resources.saved;
+	}).toEqual({
+		cpus: 4,
+		memoryMib: 8192,
+		planner: { processors: 2, memoryMib: 4096 },
+		build: { processors: 4, memoryMib: 8192 },
+	});
+	// Its connector sized them as before until it hears of the change, and the page says so.
+	await expect(resources).toContainText(
+		"Agents start with 12 CPUs and 27 GiB until chopin on this machine picks up the change.",
+	);
+	await page.reload();
+	await expect(size(planner, "Medium")).toBeChecked();
+	await expect(size(build, "Large")).toBeChecked();
+
+	// Reset to defaults puts both back to Auto.
+	await resources.getByRole("button", { name: "Reset to defaults" }).click();
+	await expect(size(planner, "Auto")).toBeChecked();
+	await expect(size(build, "Auto")).toBeChecked();
 });
 
 test("a machine that can't run work says why and the fix while it is away, on a desktop and a phone", async ({ join: enter }) => {

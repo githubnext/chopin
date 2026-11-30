@@ -942,7 +942,8 @@ test("a machine's connector reports its size, and the limits its owner saves rea
 		expect(refused.status).toBe(409);
 		expect(await refused.json()).toEqual({
 			error: "resources-out-of-range",
-			message: "This machine takes 1 to 12 CPUs and 2 to 31 GiB of memory, in whole GiB.",
+			message:
+				"This machine takes 1 to 12 CPUs and 2 to 31 GiB of memory, in whole GiB, and Planners and builds sized Auto, Small, Medium, Large or X-Large.",
 		});
 	}
 	for (let limits of [{ cpus: 2.5 }, { cpus: 2, swapMib: 1024 }, { memoryMib: "4096" }]) {
@@ -1014,6 +1015,129 @@ test("a machine's connector reports its size, and the limits its owner saves rea
 	).toBe(200);
 	expect((await listed())[0].resources).toBeNull();
 	// Nobody else sees any of it.
+	expect(await listed(bob.cookie)).toEqual([]);
+});
+
+test("the owner sizes each Planner and each build apart, by the named sizes its host could ever give, kept above lower limits for its connector to hold them to", async () => {
+	let { alice, bob, request, pair } = await setup(undefined, {
+		implementations: () =>
+			({
+				waiting: async () => undefined,
+				busy: async () => false,
+				disconnected: async () => {},
+			}) as never,
+	});
+	let paired = await pair(alice.cookie);
+	let listed = async (cookie = alice.cookie) =>
+		(await (await request("/api/connector/machines", undefined, cookie)).json()).machines;
+	let save = (limits: unknown, cookie = alice.cookie) =>
+		request(`/api/connector/machines/${paired.machine}/resources`, limits, cookie);
+	let host = { processors: 12, memoryMib: 31_890, multiVcpu: true };
+	let applied = {
+		cpus: 12,
+		memoryMib: 27_648,
+		capped: true,
+		agentProcessors: 8,
+		agentMemoryMib: 16_384,
+		sizes: {
+			planner: { processors: 8 as const, memoryMib: 16_384 },
+			build: { processors: 8 as const, memoryMib: 16_384 },
+		},
+	};
+	let reporting = { ...CURRENT, ...resourcesHeaders({ host, applied }) };
+	let connect = async (headers = reporting) =>
+		(await request(
+			"/api/connector/connections",
+			{ label: "Laptop", checkouts: [] },
+			undefined,
+			paired.machineToken,
+			headers,
+		)).json();
+	let opened = await connect();
+	expect((await listed())[0].resources).toEqual({ host, saved: {}, applied });
+	let poll = (headers = reporting) =>
+		request(
+			"/connector/mcp",
+			{
+				jsonrpc: "2.0",
+				id: 1,
+				method: "tools/call",
+				params: { name: "wait_for_work", arguments: {} },
+			},
+			undefined,
+			opened.token,
+			headers,
+		).then(async answer => text(await answer.json()));
+
+	// Only a named size whose memory, with its microVM's 1 GiB, the host could ever give.
+	for (
+		let limits of [
+			{ planner: { processors: 8, memoryMib: 32_768 } },
+			{ planner: { processors: 4, memoryMib: 4096 } },
+			{ build: { processors: 16, memoryMib: 16_384 } },
+		]
+	) {
+		let refused = await save(limits);
+		expect(refused.status).toBe(409);
+		expect(await refused.json()).toEqual({
+			error: "resources-out-of-range",
+			message:
+				"This machine takes 1 to 12 CPUs and 2 to 31 GiB of memory, in whole GiB, and Planners and builds sized Auto, Small, Medium, Large or X-Large.",
+		});
+	}
+	for (
+		let limits of [
+			{ planner: { processors: 2 } },
+			{ planner: { processors: 2, memoryMib: 4096, name: "Medium" } },
+			{ build: "Medium" },
+			{ other: { processors: 2, memoryMib: 4096 } },
+		]
+	) {
+		expect(await (await save(limits)).json()).toEqual({ error: "invalid-request" });
+	}
+	expect((await save({ planner: { processors: 2, memoryMib: 4096 } }, bob.cookie)).status).toBe(
+		404,
+	);
+
+	// A size is kept above the limits saved beside it: its connector holds it to them.
+	let sized = {
+		cpus: 2,
+		memoryMib: 4096,
+		planner: { processors: 2, memoryMib: 4096 },
+		build: { processors: 8, memoryMib: 16_384 },
+	};
+	expect(await (await save(sized)).json()).toEqual({
+		resources: { host, saved: sized, applied },
+	});
+	expect(await poll()).toEqual({ waiting: true, resources: sized });
+	// The connector applies them and says what each Planner and build gets, held to the limits.
+	let held = {
+		cpus: 2,
+		memoryMib: 4096,
+		capped: true,
+		agentProcessors: 2,
+		agentMemoryMib: 3072,
+		sizes: {
+			planner: { processors: 2 as const, memoryMib: 3072 },
+			build: { processors: 2 as const, memoryMib: 3072 },
+		},
+	};
+	let holding = { ...CURRENT, ...resourcesHeaders({ host, applied: held }) };
+	let waiting = poll(holding);
+	await Bun.sleep(50);
+	expect((await listed())[0].resources).toEqual({ host, saved: sized, applied: held });
+	// A save of the sizes alone wakes the poll, as a limit's does.
+	expect((await save({ build: { processors: 1, memoryMib: 2048 } })).status).toBe(200);
+	expect(await waiting).toEqual({
+		waiting: true,
+		resources: { build: { processors: 1, memoryMib: 2048 } },
+	});
+	expect((await connect()).resources).toEqual({ build: { processors: 1, memoryMib: 2048 } });
+
+	// A connector from before sizes reports its limits alone, and its page says to update it.
+	let { sizes: _, ...older } = held;
+	await connect({ ...CURRENT, ...resourcesHeaders({ host, applied: older }) });
+	expect((await listed())[0].resources.applied).toEqual(older);
 	expect(await listed(bob.cookie)).toEqual([]);
 });
 

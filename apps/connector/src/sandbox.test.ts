@@ -596,7 +596,13 @@ describe.skipIf(process.platform === "win32")("a burst of launches whose image i
 		let folder = join(vm.base, "documents");
 		mkdirSync(folder);
 		let launch = () =>
-			sandbox.spawn({ command: ["my-planner"], cwd: folder, env: {}, stdin: "ignore" });
+			sandbox.spawn({
+				kind: "planner",
+				command: ["my-planner"],
+				cwd: folder,
+				env: {},
+				stdin: "ignore",
+			});
 		return { vm, sandbox, launch };
 	}
 
@@ -657,6 +663,7 @@ describe.skipIf(process.platform === "win32")("a burst of launches whose image i
 				mkdirSync(folder);
 				// A spare is a launch like any other: the same image, its stdin kept for its hand-over.
 				let spare = sandbox.spawn({
+					kind: "planner",
 					command: ["my-planner"],
 					cwd: folder,
 					env: { CHOPIN_PLANNER_SPARE: "1" },
@@ -745,8 +752,9 @@ describe.skipIf(process.platform === "win32")("the machine's pool of agents", ()
 			start: vm.start,
 			builder: heldBuilder().builder,
 		});
-		let launch = (what?: string) =>
+		let launch = (what?: string, kind: "planner" | "build" = "build") =>
 			sandbox.spawn({
+				kind,
 				command: ["my-planner"],
 				cwd: folder,
 				env: {},
@@ -755,6 +763,25 @@ describe.skipIf(process.platform === "win32")("the machine's pool of agents", ()
 			});
 		return { vm, pool, sandbox, launch };
 	}
+
+	test("a Planner's and a build's microVMs boot with the sizes saved for their kinds, held to the limits", async () => {
+		let { vm, sandbox, launch } = await pooled(() => 64 * 1024 ** 3, {
+			saved: {
+				memoryMib: 8192,
+				planner: { processors: 1, memoryMib: 2048 },
+				build: { processors: 1, memoryMib: 16_384 },
+			},
+		});
+		try {
+			await ended(launch("the Planner of https://chopin.example/d/1", "planner"));
+			await ended(launch("the build run-1"));
+			expect(vm.words.map(words => words.find(word => word.startsWith("--memory-mib=")))).toEqual(
+				["--memory-mib=2048", "--memory-mib=7168"],
+			);
+		} finally {
+			await sandbox.close();
+		}
+	});
 
 	test("an agent's microVM boots with 1 GiB under the machine's memory limit, as it was when it was let in", async () => {
 		let { vm, pool, sandbox, launch } = await pooled(() => 64 * 1024 ** 3);

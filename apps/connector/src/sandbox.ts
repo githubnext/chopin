@@ -24,7 +24,7 @@ import { readdir, readFile, rm } from "node:fs/promises";
 import { arch, userInfo } from "node:os";
 import { basename, join, posix, win32 } from "node:path";
 import { PassThrough, type Readable, Writable } from "node:stream";
-import type { SandboxReport } from "@chopin/protocol/connector";
+import type { AgentKind, SandboxReport } from "@chopin/protocol/connector";
 import { type AiRelay, startAiRelay } from "./ai-relay";
 import { GUEST_BRIDGE_PATH, guestBridge, guestBridgeCommand } from "./bridge";
 import {
@@ -102,6 +102,8 @@ export type Launch = {
 	 * refusal of one that waited too long names the agents filling it: "the Planner of <document>".
 	 */
 	what?: string;
+	/** Which size its microVM boots with: a Planner's, or a build's (see `ResourceLimits`). */
+	kind: AgentKind;
 };
 
 /**
@@ -1235,15 +1237,15 @@ export async function createSandbox(options: SandboxOptions): Promise<Sandbox> {
 				return child;
 			};
 			let image = images.found(program);
-			let { what } = launch;
-			let admitted = image ? pool.admitNow(what) : undefined;
+			let { what, kind } = launch;
+			let admitted = image ? pool.admitNow(kind, what) : undefined;
 			if (image && admitted) return start(image, admitted);
 			// Its image gone since it was made, or being made again, it waits for that one build, with
 			// every other launch that wants it meanwhile; then, or at once, for room in the pool, which
 			// ends it after `ADMIT_WAIT_MS`.
 			return awaitingStart(launch.stdin, async signal => {
 				let made = image ?? await until(images.image(program), signal);
-				let admission = await pool.admit({ ...what ? { what } : {}, signal });
+				let admission = await pool.admit({ kind, ...what ? { what } : {}, signal });
 				return { start: () => start(made, admission), cancel: admission.ended };
 			});
 		},

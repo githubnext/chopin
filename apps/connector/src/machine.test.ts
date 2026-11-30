@@ -407,6 +407,8 @@ test("connect reuses a stored machine token without pairing again", async () => 
 				}$`,
 			),
 		),
+		// Sized Auto, a Planner and a build alike.
+		"chopin-connector-agent-sizes": expect.stringMatching(/^(\d,\d+),\1$/),
 	});
 	expect(chopin.calls.map(call => call.path)).toContain("tool:wait_for_work");
 });

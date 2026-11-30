@@ -995,6 +995,7 @@ function spawnSpare(
 	for (let name of HANDED) delete inherited[name];
 	let child = spawnIn(options.sandbox, {
 		what: `the spare Planner for ${entry.repository}`,
+		kind: "planner",
 		command: options.command,
 		env: {
 			...inherited,
