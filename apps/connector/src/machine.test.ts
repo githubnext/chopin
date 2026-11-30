@@ -393,16 +393,19 @@ test("connect reuses a stored machine token without pairing again", async () => 
 		},
 	});
 	// It says which machine it is, for its owner's list: no agent yet, as none has run here. Its
-	// size, and what its agents get: no saved limits, so every processor, and one vCPU each, held
-	// together by nothing, as a terminal's connect isn't the service.
+	// size, and what its agents get: no saved limits, so every processor, and as many vCPUs each of
+	// 1, 2, 4 and 8 as that allows, held together by nothing, as a terminal's connect isn't the
+	// service.
+	let vcpus = [8, 4, 2, 1].find(count => count <= availableParallelism());
 	expect(chopin.calls[0]!.about).toEqual({
 		"chopin-connector-host": hostname(),
 		"chopin-connector-platform": `${process.platform} ${process.arch}`,
 		"chopin-connector-host-processors": String(availableParallelism()),
 		"chopin-connector-host-memory-mib": String(Math.floor(totalmem() / 1024 ** 2)),
+		"chopin-connector-multi-vcpu": "1",
 		"chopin-connector-resources": expect.stringMatching(
 			new RegExp(
-				`^${availableParallelism()},\\d+,0,1,\\d+,${
+				`^${availableParallelism()},\\d+,0,${vcpus},\\d+,${
 					process.platform === "linux" ? "not-service" : "[a-z-]+"
 				}$`,
 			),

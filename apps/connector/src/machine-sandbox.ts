@@ -10,6 +10,7 @@ import {
 	nvxSupport,
 	programAt,
 	type SupportHost,
+	verifyAttestation,
 } from "./nvx";
 import type { Output } from "./output";
 import { hostSize, type ResourcePool, resourcePool, savedLimits } from "./resources";
@@ -190,6 +191,11 @@ export async function openMachineSandbox(options: {
 			process.platform,
 			download,
 			unpack,
+			async (archive, repository) => {
+				if (await verifyAttestation(archive, repository)) {
+					output.say(output.style.dim("  Verified its build provenance attestation."));
+				}
+			},
 			bytes => {
 				let megabytes = Math.floor(bytes / 1024 / 1024 / 50) * 50;
 				if (megabytes > shown) {

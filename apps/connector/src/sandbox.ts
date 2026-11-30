@@ -491,7 +491,7 @@ export const OPEN_NVX_LAUNCHER = `umask 000; ${NVX_LAUNCHER}`;
 export const JOIN_POOL = 'echo $$ > "$1" || exit 125; shift; ';
 
 /** What OpenVMM's log says when it couldn't set up a microVM's disk, as under heavy load it can't. */
-export const IO_URING_FAILURE = "driver does not support io-uring";
+export const IO_URING_FAILURE = "failed to set up io-uring";
 
 /** What OpenVMM's log says when this machine's user may not open the hypervisor's device. */
 export const DEVICE_DENIED =
@@ -561,7 +561,7 @@ function logTail(fd: number | undefined): string {
  * guest says the workload starts on its stdout before it runs it (`STARTED_LINE`), and until then
  * nothing of the launch's stdin reaches the guest and nothing of `nvx`'s stderr reaches the
  * caller, so an agent never sees two starts. A start that fails for good says why on stderr, with
- * the end of OpenVMM's log, where `nvx` itself says only `vmm-failure status 1`.
+ * the end of OpenVMM's log, which `nvx` ends its own error with too.
  *
  * On Linux the wait before a new start is in that start's own process group (`delayMs`), so a
  * caller that ends the launch's process group meanwhile ends it. On Windows, where a caller stops a
@@ -668,9 +668,11 @@ export function startVm(
 					})\n`,
 				);
 			} else if (attempt.code !== null && attempt.code !== 0 && log) {
+				// `nvx` ends its error with the end of OpenVMM's log, said already.
+				let own = said.replace(/; OpenVMM's log ends with: [^\n]*/, "");
 				launch.stderr.write(
 					`The microVM didn't start${starts > 1 ? ` after ${starts} tries` : ""}: ${log}${
-						said ? ` (nvx: ${said.split(/\s*\n\s*/).join(" ")})` : ""
+						own ? ` (nvx: ${own.split(/\s*\n\s*/).join(" ")})` : ""
 					}\n`,
 				);
 			} else if (said) launch.stderr.write(`${said}\n`);
