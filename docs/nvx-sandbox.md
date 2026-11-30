@@ -116,7 +116,8 @@ The image key is the SHA-256 of all these inputs. Images rebuild only when an in
 
 Key build guarantees:
 
-- **Sandboxed build:** Image builds themselves run inside a microVM as `nobody` with no host credentials, unpacking `erofs-utils` (`BUILD_PACKAGES`) in RAM to extract the base layer and write the new EROFS image, then booting a quick verification microVM to confirm every required program exists on `PATH`.
+- **Sandboxed build:** Image builds themselves run inside a microVM as `nobody` with no host credentials, unpacking `erofs-utils` (`BUILD_PACKAGES`) to extract the base layer and write the new EROFS image, then booting a quick verification microVM to confirm every required program exists on `PATH`.
+- **A disk of its own:** The build's writable root is a fresh sparse 32 GiB ext4 disk, made as a Planner's is and removed when the build ends, so a large `--install` (several GB unpacked) is never limited by the build's 4 GiB of memory.
 - **Every install command must succeed:** The build stops at the first install command that ends in failure, including a failure in an early step of an `a && b && c` line, which the build script's `set -e` alone would let pass, and says which command it was.
 - **Private packages via `--install-from`:** When an install needs private packages that require host credentials, fetch them on the host first into a folder and pass `--install-from <folder>`. `chopin` copies regular files and directories (refusing symlinks) and mounts the copy read-only at `/install-from` for the build microVM only; agent microVMs never see `/install-from`.
 - **Single-flight locking:** Concurrent requests for the same image key (within one process or across multiple `chopin` processes using `<base>/images/<key>.lock`) share one build. Abandoned locks from crashed processes are safely reclaimed via `<key>.lock.takeover`.
