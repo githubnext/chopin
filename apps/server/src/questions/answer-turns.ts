@@ -158,6 +158,8 @@ export function answerInstruction(
 		about: {
 			notice: turn,
 			spent: () => !live.some(answer => current(plan, answer)),
+			// Its answers count as delivered once it is accepted: no instruction may stop it.
+			answered: handles[0]!,
 			...(asked?.saver && {
 				requester: { ...asked.saver, stands: () => current(plan, asked) },
 			}),

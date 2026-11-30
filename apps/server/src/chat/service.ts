@@ -166,6 +166,7 @@ export type Waiting = {
 	reader?: Instruction["reader"];
 	authorize?: Instruction["authorize"];
 	requester?: Instruction["requester"];
+	answered?: Instruction["answered"];
 	/**
 	 * An orchestrated instruction, posted as this person's message, that waits behind a person's own
 	 * request: it runs as their request, read as written, as it would have had it started at once.
@@ -278,6 +279,12 @@ export type Instruction = {
 	 * Chopin's own do.
 	 */
 	requester?: Requester;
+	/**
+	 * Set on a turn that hands saved Decision answers to the Planner: the first person who answered,
+	 * whoever's request it is. Its answers count as delivered once it is accepted, so an
+	 * orchestrated instruction never stops it and waits behind it instead. It grants no rights.
+	 */
+	answered?: string;
 };
 
 /**
@@ -490,8 +497,8 @@ export type Chat = {
 	savedRequest?: Requester & { turnId: string; lifecycle: number };
 	/**
 	 * Who the running turn answers, when it is a person's own request (their message, Retry, comment
-	 * note or Build) or a person's message was given to it: an orchestrated instruction never cuts it
-	 * short, and waits behind it instead.
+	 * note or Build), hands saved Decision answers over, or a person's message was given to it: an
+	 * orchestrated instruction never cuts it short, and waits behind it instead.
 	 */
 	answering?: string;
 	/** The document whose orchestration sent the instruction the running turn was started for. */
@@ -3466,7 +3473,11 @@ async function run(
 	chat.steering = steered;
 	let draft = context.draft && chat.draft?.id === context.draft ? chat.draft : undefined;
 	// Whose own request the turn carries, before the messages given to it make it theirs too.
-	chat.answering = (member && !member.orchestrated) || about?.asked || draft ? handle : undefined;
+	chat.answering = (member && !member.orchestrated) || about?.asked || draft
+		? handle
+		: about?.answered === undefined
+		? undefined
+		: about.requester?.handle ?? about.answered;
 	chat.instructedFrom = member?.orchestrated;
 	// One of Chopin's own, which orchestrated instructions stop only so many times in a row.
 	let chopins = !jobTurn && !member && chat.answering === undefined;
