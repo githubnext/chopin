@@ -561,6 +561,64 @@ describe("Agent connection messages", () => {
 		}
 	});
 
+	it("numbers a turn's frames, hands a turn over and lists what a resume took back, with turn-handover", () => {
+		expect(AGENT_FEATURES.turnHandover).toBe("turn-handover");
+		let frames: ClientMessage[] = [
+			{ type: "tools", session: "s", turn: "t", names: ["read"], seq: 1 },
+			{ type: "part", session: "s", turn: "t", part: { type: "text-start", id: "a" }, seq: 2 },
+			{
+				type: "host-tool-call",
+				session: "s",
+				turn: "t",
+				toolCallId: "c",
+				toolName: "read_plan",
+				input: "{}",
+				seq: 3,
+			},
+			{ type: "turn-end", session: "s", turn: "t", status: "aborted", seq: 4 },
+		];
+		for (let frame of frames) {
+			expect(parseClientMessage(encodeMessage(frame))).toEqual({ ok: true, message: frame });
+		}
+		for (let seq of [0, -1, 1.5, "1", Number.MAX_SAFE_INTEGER + 2]) {
+			expect(parseClientMessage(JSON.stringify({ ...frames[3], seq }))).toMatchObject({
+				ok: false,
+			});
+		}
+		let handover: ServerMessage = {
+			type: "turn-handover",
+			session: "s",
+			turn: "t",
+			after: 0,
+			withinMs: 30_000,
+		};
+		expect(parseServerMessage(encodeMessage(handover))).toEqual({ ok: true, message: handover });
+		for (let bad of [{ after: -1 }, { withinMs: 0 }, { withinMs: 1.5 }, { extra: true }]) {
+			expect(parseServerMessage(JSON.stringify({ ...handover, ...bad }))).toMatchObject({
+				ok: false,
+			});
+		}
+		let resume: ClientMessage = {
+			type: "resume",
+			sessions: [{ session: "s", requests: [] }],
+			turns: [{ session: "s", turn: "t" }],
+		};
+		expect(parseClientMessage(encodeMessage(resume))).toEqual({ ok: true, message: resume });
+		expect(parseClientMessage(JSON.stringify({ ...resume, turns: [{ session: "s" }] })))
+			.toMatchObject({ ok: false });
+		let resumed: ServerMessage = {
+			type: "resumed",
+			sessions: [{ session: "s", requests: [] }],
+			turns: [{ session: "s", turn: "t", after: 7 }],
+		};
+		expect(parseServerMessage(encodeMessage(resumed))).toEqual({ ok: true, message: resumed });
+		expect(
+			parseServerMessage(
+				JSON.stringify({ ...resumed, turns: [{ session: "s", turn: "t", after: -1 }] }),
+			),
+		).toMatchObject({ ok: false });
+	});
+
 	it("derives the link URL from a Chopin origin", () => {
 		expect(agentUrl("https://chopin.test/some/doc?x=1").href)
 			.toBe("wss://chopin.test/api/v1/agent");
