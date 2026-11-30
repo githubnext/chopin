@@ -1347,7 +1347,11 @@ for (`owner`: `run:<id>`, `session:<id>` or `link:<id>`), which ends it (see bel
   `account` its grant named (`ai_placeholders.account`), and a request for a provider whose
   connection the person has since replaced, removed and connected again, or moved between a token
   and their GitHub sign-in is refused with `account-changed` (410), in `authorize` and again at the
-  final handoff, before any credential is sent. A session's launch, which runs models, reaches the
+  final handoff, before any credential is sent. That refusal tells its link
+  (`AiCredentials.onStaleCatalog`), which takes it as a change of the person's accounts it may
+  not have heard of, once for the launch it holds, and hands the client a catalog launch for the
+  accounts as they are. A placeholder stored before migration 056 keeps no `account` and is
+  served as it was before. A session's launch, which runs models, reaches the
   person's accounts as they are when each request is sent. Like a session's, it takes Copilot's
   answer about the account's access held for the same account and token, as the proxy's own
   requests do, instead of asking Copilot

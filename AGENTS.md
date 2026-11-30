@@ -283,7 +283,9 @@ durable.
   account pairs; only the agent link asks `handOut` for `account`, so a run is handed what it
   always was. Each placeholder keeps the `account` its grant named (migration 056), and a catalog
   launch is refused `account-changed` once the person's connection of that provider is another,
-  so it only ever lists the models of the connections it names; a launch that runs models reaches
+  so it only ever lists the models of the connections it names (one stored before 056 names none
+  and is served as before), and the first such refusal of the launch a link holds hands that link
+  a new catalog launch (`onStaleCatalog`, once per launch); a launch that runs models reaches
   the person's accounts as they are when each request is sent.
   An end or a session's close is in force in the
   process the moment it is asked, before storage deletes the rows (`#ending`), while a

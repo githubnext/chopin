@@ -4116,6 +4116,7 @@ plannerAi = {
 	},
 	end: launchId => endLaunch(connectedAi, launchId),
 	onChanged: listener => connectedAi.onChanged(listener),
+	onStaleCatalog: listener => connectedAi.onStaleCatalog(listener),
 	held: (launchId, holding) => {
 		if (holding) heldPlannerLaunches.add(launchId);
 		else heldPlannerLaunches.delete(launchId);

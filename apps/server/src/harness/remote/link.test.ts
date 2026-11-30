@@ -3210,7 +3210,7 @@ describe("Agent connection AI launches on the person's accounts in Chopin", () =
 		});
 		cleanups.push(() => openai.stop(true));
 		let upstream = `http://127.0.0.1:${openai.port}`;
-		let credentials = new AiCredentials({
+		let options: ConstructorParameters<typeof AiCredentials>[0] = {
 			storage,
 			lease: () => lease,
 			key: new Uint8Array(32).fill(3),
@@ -3225,7 +3225,8 @@ describe("Agent connection AI launches on the person's accounts in Chopin", () =
 			upstreams: { openai: upstream },
 			// A link's catalog launch is owned while a link of this process holds it, as in main.ts.
 			ownerLive: ({ launchId, owner }) => !catalogOnly(owner) || held.has(launchId),
-		});
+		};
+		let credentials = new AiCredentials(options);
 		let held = new Set<string>();
 		let ai: AgentAi = {
 			launch: ({ sessionId, accounts, ...input }) =>
@@ -3242,10 +3243,13 @@ describe("Agent connection AI launches on the person's accounts in Chopin", () =
 				}, { accounts }),
 			end: launchId => endLaunch(credentials, launchId),
 			onChanged: listener => credentials.onChanged(listener),
+			onStaleCatalog: listener => credentials.onStaleCatalog(listener),
 			held: (launchId, holding) => void (holding ? held.add(launchId) : held.delete(launchId)),
 		};
 		let proxy = aiProxy({ credentials, upstreams: { openai: upstream, catalog: upstream } });
-		return { credentials, state, ai, held, proxy, reached };
+		/** The same accounts, read and changed where this process's links never hear of it. */
+		let elsewhere = () => new AiCredentials(options);
+		return { credentials, state, ai, held, proxy, reached, elsewhere };
 	}
 
 	/** Opens a session on a raw link offering `features`, for the planner given. */
@@ -3328,6 +3332,60 @@ describe("Agent connection AI launches on the person's accounts in Chopin", () =
 		);
 		expect(await launch.json()).toEqual({ state: "ended" });
 		expect(made.reached).toEqual(reached);
+	});
+
+	it("hands a link a new catalog launch once a request on its own is refused as account-changed, once for that launch", async () => {
+		let { auth, channel, storage } = await linkAuth();
+		let made = await accounts(storage);
+		await made.credentials.connect("U_member", "openai", {
+			kind: "api-key",
+			secret: "sk-member-openai-0123456789",
+		});
+		let server = linkServer(auth, 2_000, undefined, 2_000, undefined, undefined, { ai: made.ai });
+		cleanups.push(server.stop);
+		let raw = await rawLink(server.url, undefined, "ai-credentials, ai-catalog");
+		raw.send({ type: "attach", version: 1, document: channel.id });
+		await raw.next("attached");
+		raw.send({ type: "ai-catalog" });
+		let first = (await raw.next("ai-catalog")).ai;
+		/** Lists OpenAI's models through `ai`, answering with the status and the refusal's code. */
+		let list = async (ai: { launch: string; providers: Array<{ placeholder: string }> }) => {
+			let url = new URL("https://chopin.test/api/v1/ai/openai/v1/models");
+			let answered = await made.proxy(
+				new Request(url, {
+					headers: {
+						authorization: `Bearer ${ai.providers[0]!.placeholder}`,
+						"x-chopin-launch": ai.launch,
+					},
+				}),
+				url,
+			);
+			let body = await answered.json() as { error?: { code?: string } };
+			return [answered.status, body.error?.code];
+		};
+		let handed = () => raw.messages.filter(message => message.type === "ai-catalog");
+		expect(await list(first)).toEqual([200, undefined]);
+
+		// The key is replaced where this link never hears of it: only the refusal tells it.
+		await made.elsewhere().connect("U_member", "openai", {
+			kind: "api-key",
+			secret: "sk-member-openai-replaced-0123456789",
+		});
+		await Bun.sleep(30);
+		expect(handed()).toEqual([]);
+		let refused = await Promise.all([list(first), list(first), list(first)]);
+		expect(refused).toContainEqual([410, "account-changed"]);
+		let second = (await raw.next("ai-catalog")).ai;
+		expect(second.launch).not.toBe(first.launch);
+		expect(await list(second)).toEqual([200, undefined]);
+
+		// Refusals of the launch it replaced, and the new one's requests, hand nothing more.
+		expect((await list(first))[0]).toBe(401);
+		expect(await list(second)).toEqual([200, undefined]);
+		await Bun.sleep(100);
+		expect(handed()).toEqual([]);
+		raw.send({ type: "detach" });
+		await raw.closed;
 	});
 
 	it("starts no session, and forks none, for someone with no Copilot seat and no key, refusing it with no-ai-account", async () => {
