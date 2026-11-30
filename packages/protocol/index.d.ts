@@ -328,10 +328,11 @@ export declare namespace Sidebar {
 
 	/**
 	 * A document's open decision cards changed: one was asked, answered, discarded, closed or
-	 * reopened, retitled, given an option, its draft started or cleared, or its answer revision
-	 * moved. Sent to every socket watching the repository after the commit, even when the
-	 * document's unanswered count is unchanged. It carries no card: read the document's cards again
-	 * (`GET /api/decisions?channel=<channelId>`, `@chopin/protocol/decision-inbox`).
+	 * reopened, retitled, or someone started or cleared an unsaved answer on one. Sent to every
+	 * socket watching the repository after the commit, even when the document's unanswered count is
+	 * unchanged, and never for an edit within an unsaved answer. It carries no card: read the
+	 * document's cards again (`GET /api/decisions?channel=<channelId>`,
+	 * `@chopin/protocol/decision-inbox`).
 	 */
 	export type Cards = KIND<"sidebar:cards"> & {
 		repositoryId: string;

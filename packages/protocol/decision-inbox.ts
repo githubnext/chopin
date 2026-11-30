@@ -63,8 +63,6 @@ export type DecisionInboxCard = {
 	origin: "planner" | "conversation" | "human";
 	/** The person who asked, for a card a person asked. */
 	askedBy?: string;
-	/** The card's answer revision, which an answer names. */
-	revision: number;
 	/**
 	 * Someone has an unsaved answer on the card in its document. An answer from the inbox is
 	 * refused (`draft-in-progress`) until that one is saved or cleared.
@@ -132,7 +130,11 @@ export type DecisionCardValue = {
 
 /** Everything the Decision card renders, read from the document without joining it. */
 export type DecisionInboxDetail = {
-	card: DecisionInboxCard;
+	/**
+	 * `revision` is the card's answer revision, which an answer names. Lists leave it out: it moves
+	 * with every edit to the card's shared draft.
+	 */
+	card: DecisionInboxCard & { revision: number };
 	value: DecisionCardValue;
 	definition: Question.Definition;
 	/** The shared draft, as `question:open` gives it. */
