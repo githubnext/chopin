@@ -383,6 +383,19 @@ Paired machines run every agent and Planner inside an NVX microVM (see [Agents i
 - On first connect, a machine downloads NVX (~275 MB Linux / ~150 MB Windows, SHA-256 verified), Node.js, pinned Ubuntu packages (`git`, `curl`, and TLS libraries), and builds its agent image (for `--agent atomic`: native Atomic `0.10.23` installed via `curl`/`install.sh` plus `@bastani/atomic-acp@0.0.21`; for `--agent copilot`: `@github/copilot@1.0.114`).
 - To let sandboxed agents reach internal registries or Git mirrors, pass `--sandbox-host <host>` to `chopin connect` (and re-run `chopin service install` for services).
 
+### Machine resources
+
+A machine's owner sets how much of it its agents share on the machine's page in Chopin (**Machines**, then a machine's **Resources…**), as Docker Desktop's **Settings > Resources > Advanced** sets its VM:
+
+- **CPU limit:** 1 to every logical processor the host has, one at a time. Unsaved, it is every processor.
+- **Memory limit:** 1 GiB to the host's memory, in whole GiB. Unsaved, it is half the host's memory rounded down to a whole GiB, so a machine whose memory grows gets the new default without anyone saving.
+- **Each agent's size:** the most of 1, 2, 4 and 8 vCPUs the CPU limit allows, where the machine's NVX can boot a microVM with more than one (else one), and the memory limit up to 16 GiB. The page shows the host's size and what each agent gets as the sliders move.
+- **Applies to agents started from now on.** A change never stops a running agent; the connector takes it up on its next answer from Chopin, and until it does the page says which limits agents still start with. **Reset to defaults** forgets what was saved.
+
+Only the owner changes them (`POST /api/connector/machines/<id>/resources` with `{ "cpus"?, "memoryMib"? }`, `{}` to reset); a teammate the machine is shared with sees them read-only. Chopin accepts only values that fit the host the connector last reported. A connector from before machine resources reports no host size, so its page offers no limits, only a note to run `chopin update`. How the connector holds its agents to the limits is in [Machine resources](nvx-sandbox.md#machine-resources).
+
+On the wire (`packages/protocol/connector.ts`), a connector reports its host and what it applies on every request: `chopin-connector-host-processors`, `chopin-connector-host-memory-mib`, `chopin-connector-multi-vcpu: 1` where agents can have more than one vCPU, and `chopin-connector-resources: <cpus>,<memoryMib>,<capped 0|1>,<agentProcessors>,<agentMemoryMib>`. Chopin answers the connection and every `wait_for_work` with the saved limits as `resources`, leaving it out while nothing is saved, which a connector reads as the defaults; a connector from before ignores it. Saving wakes the machine's waiting polls, so the limits reach it within a request's round trip. No connector protocol change was needed: protocol 8 connectors of either age keep working.
+
 ### Agent sessions database for machines
 
 Setting `MACHINE_STORE_URL` (plus `MACHINE_STORE_PASSWORD` or `MACHINE_STORE_PASSWORD_FILE`) gives each paired machine its own isolated PostgreSQL role and database for Atomic sessions (`@bastani/atomic-storage-postgres`). Users require zero extra setup: `chopin pair` and `chopin connect` fetch the credentials automatically. If provisioning fails, pairing still succeeds and agents store sessions locally until a future connect succeeds.

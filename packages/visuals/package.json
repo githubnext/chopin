@@ -19,6 +19,10 @@
 			"types": "./src/ui/unfold.tsx",
 			"default": "./src/ui/unfold.tsx"
 		},
+		"./slider": {
+			"types": "./src/ui/slider.tsx",
+			"default": "./src/ui/slider.tsx"
+		},
 		"./styles.css": "./src/styles.css",
 		"./theme.css": "./theme.css"
 	},

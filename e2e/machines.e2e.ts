@@ -17,6 +17,7 @@ import {
 	CONNECTOR_SANDBOX_REASON_HEADER,
 	CONNECTOR_SERVICE_HEADER,
 	CONNECTOR_VERSION_HEADER,
+	resourcesHeaders,
 } from "../packages/protocol/connector";
 import { CONNECTOR_PROTOCOL } from "../apps/connector/src/version";
 import { compiledChopin } from "../apps/connector/src/testing/binary";
@@ -521,6 +522,7 @@ test("the machines table: search, Tailscale's columns, a row's menu and renaming
 	let menu = page.getByRole("menu", { name: "Actions for build-box" });
 	await expect(menu.getByRole("menuitem")).toHaveText([
 		"Edit machine name…",
+		"Resources…",
 		"Set as favorite",
 		"Disconnect machine…",
 	]);
@@ -586,6 +588,75 @@ test("on a phone, machines are rows that open their own view, where they rename"
 	await page.getByRole("button", { name: "Machines", exact: true }).click();
 	await expect(page).toHaveURL(/\/machines$/);
 	await expect(rows.locator(".machines-row").filter({ hasText: "Build box" })).toBeVisible();
+});
+
+test("a machine's page sets the CPU and memory limits its agents share, and says what each agent gets", async ({ join: enter }) => {
+	let page = await enter(person());
+	await pairedMachine(page, "build-box", {
+		[CONNECTOR_HOST_HEADER]: "build-box.internal",
+		[CONNECTOR_PLATFORM_HEADER]: "linux x64",
+		...resourcesHeaders({
+			host: { processors: 12, memoryMib: 31_890, multiVcpu: true },
+			applied: {
+				cpus: 12,
+				memoryMib: 15_360,
+				capped: true,
+				agentProcessors: 8,
+				agentMemoryMib: 15_360,
+			},
+		}),
+	});
+	await page.goto("/machines");
+	await page.getByRole("table", { name: "Your machines" })
+		.getByRole("button", { name: "Actions for build-box" }).click();
+	await page.getByRole("menu", { name: "Actions for build-box" })
+		.getByRole("menuitem", { name: "Resources…" }).click();
+	await expect(page).toHaveURL(/\/machines\?machine=/);
+	let resources = page.getByRole("region", { name: "Resources" });
+	// Nothing saved: every processor and half the memory, as Docker Desktop starts its VM.
+	await expect(resources).toContainText("This machine has 12 logical processors");
+	await expect(resources).toContainText("This machine has 31.1 GiB of memory");
+	await expect(resources).toContainText("Each agent can use up to 8 vCPUs and 15 GiB.");
+	await expect(resources).toContainText("Applies to agents started from now on.");
+	let cpu = resources.getByRole("slider", { name: "CPU limit" });
+	let memory = resources.getByRole("slider", { name: "Memory limit" });
+	await expect(cpu).toHaveAttribute("aria-valuetext", "12 CPUs");
+	await expect(memory).toHaveAttribute("aria-valuetext", "15 GiB");
+	let save = resources.getByRole("button", { name: "Save", exact: true });
+	let reset = resources.getByRole("button", { name: "Reset to defaults" });
+	await expect(save).toBeDisabled();
+	await expect(reset).toBeDisabled();
+
+	// The keys move a slider a step at a time, and what each agent gets follows.
+	await cpu.focus();
+	await page.keyboard.press("Home");
+	for (let step = 0; step < 4; step++) await page.keyboard.press("ArrowRight");
+	await expect(cpu).toHaveAttribute("aria-valuetext", "5 CPUs");
+	await expect(resources).toContainText("Each agent can use up to 4 vCPUs and 15 GiB.");
+	await shot(page, "machine-resources");
+	await memory.focus();
+	for (let step = 0; step < 7; step++) await page.keyboard.press("ArrowLeft");
+	await expect(memory).toHaveAttribute("aria-valuetext", "8 GiB");
+	await save.click();
+	await expect(save).toBeDisabled();
+	await expect.poll(async () => {
+		let listed = await (await page.request.get("/api/connector/machines")).json();
+		return listed.machines[0].resources.saved;
+	}).toEqual({ cpus: 5, memoryMib: 8192 });
+	// Its connector applies the defaults until it hears of them, and the page says so.
+	await expect(resources).toContainText(
+		"Agents start with 12 CPUs and 15 GiB until chopin on this machine picks up the change.",
+	);
+	await reset.scrollIntoViewIfNeeded();
+	await shot(page, "machine-resources-saved");
+	await page.reload();
+	await expect(cpu).toHaveAttribute("aria-valuetext", "5 CPUs");
+
+	// Reset to defaults forgets them: an unsaved limit follows the host.
+	await reset.click();
+	await expect(cpu).toHaveAttribute("aria-valuetext", "12 CPUs");
+	await expect(memory).toHaveAttribute("aria-valuetext", "15 GiB");
+	await expect(reset).toBeDisabled();
 });
 
 test("a machine that can't run work says why and the fix while it is away, on a desktop and a phone", async ({ join: enter }) => {

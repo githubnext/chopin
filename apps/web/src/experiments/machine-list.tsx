@@ -33,6 +33,7 @@ import { motionImmediately } from "../motion-input";
 import { NavigationDialog } from "../navigation-dialog";
 import { TerminalAlert } from "../terminal-alert";
 import { experimentRequest } from "./api";
+import { MachineResources } from "./machine-resources";
 import {
 	DisconnectMachineDialog,
 	goTo,
@@ -548,6 +549,7 @@ function MachineTable(
 											onDisconnect={() => onDisconnect(own)}
 											onFavorite={() => void machines.favor(own.id, !own.favorite)}
 											onRename={() => onRename(own)}
+											onResources={() => goTo(`/machines?machine=${encodeURIComponent(own.id)}`)}
 										/>
 									)}
 								</TableCell>
@@ -798,6 +800,7 @@ export function MachineDetail(
 					</div>
 				))}
 			</dl>
+			<MachineResources machine={machine} owner={who?.login} />
 			<ul aria-label={`Actions for ${machine.label}`} className="machines-detail-actions">
 				{own && (
 					<li>

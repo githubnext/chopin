@@ -1,5 +1,10 @@
 import { useEffect, useSyncExternalStore } from "react";
-import type { SandboxReport } from "@chopin/protocol/connector";
+import type {
+	AppliedResources,
+	HostSize,
+	ResourceLimits,
+	SandboxReport,
+} from "@chopin/protocol/connector";
 import type { MachineStoreStatus } from "@chopin/protocol/machine-store";
 import { sameJson } from "./same-json";
 
@@ -32,6 +37,19 @@ export type Machine = {
 	shared: boolean;
 	/** Teammates' documents it still runs the Planner of after sharing stopped, until their work finishes. */
 	finishing?: number;
+	/** The CPUs and memory its agents may use; null until its connector says how big it is. */
+	resources?: MachineResources | null;
+};
+
+/**
+ * A machine's resources as `GET /api/connector/machines` lists them: its host's size and the limits
+ * its connector applies, as it last reported them, and the limits its owner saved, `{}` while they
+ * are the defaults.
+ */
+export type MachineResources = {
+	host: HostSize;
+	saved: ResourceLimits;
+	applied: AppliedResources | null;
 };
 
 /**
@@ -55,6 +73,8 @@ export type TeammateMachine = {
 	service: boolean;
 	/** The person's own favorite, which Automatic prefers; no one else sees whose. */
 	favorite: boolean;
+	/** The CPUs and memory their work gets there, which only its owner changes. */
+	resources?: MachineResources | null;
 };
 
 /** How many machines the person can run work on, their own and teammates' shared ones, and how many are connected now. */
