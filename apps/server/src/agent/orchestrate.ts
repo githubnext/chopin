@@ -747,7 +747,7 @@ async function instruct(
 				console.error("[chat] instructing a created document's Planner failed:", err);
 				code = "planner-unavailable";
 			}
-			if (code === "planner-busy") {
+			if (code === "planner-busy" || code === "queue-full") {
 				return known({ ...shown, started: false, reason: code, message: TOO_MUCH_WAITING });
 			}
 			if (code) {

@@ -155,7 +155,7 @@ import {
 	silentRestart,
 	transcriptReducer,
 } from "./transcript-state";
-import type { TranscriptDecisions } from "./transcript";
+import type { QueuedActions, TranscriptDecisions } from "./transcript";
 import type { CardLink } from "../conversation-plan/links";
 import type { ExcerptCorrectionAction } from "../conversation-plan/analysis-overview";
 import type { ChatDestination } from "../conversation-plan/source";
@@ -1249,6 +1249,31 @@ export function Chat(
 	// A message the server refused is dropped from here: the server never kept it.
 	let deleteMessage = useCallback((id: string) => dispatchOutbox({ kind: "drop", id }), []);
 	let retryMessage = useCallback((id: string) => dispatchOutbox({ kind: "again", id }), []);
+	// One's own message waiting in line for the Planner: its words change in place, or it leaves the
+	// line, and the room hears of it from the server (the entry again, or `chat:removed`).
+	let queueActions = useMemo<QueuedActions | undefined>(() =>
+		wire
+			? {
+				edit: async (id, text) => {
+					await wire.ask<Wire.QueuedEdited>("chat:edit-queued", { message: id, text });
+				},
+				cancel: id => {
+					void wire.ask<Wire.QueuedCancelled>("chat:cancel-queued", { message: id }).catch(
+						() => {},
+					);
+				},
+				// A new message with the same words, through the outbox as any other.
+				sendAgain: text =>
+					dispatchOutbox({
+						kind: "add",
+						item: {
+							payload: { requestId: crypto.randomUUID(), text, to: "planner", references: [] },
+							handle,
+							ts: Math.floor(Date.now() / 1000),
+						},
+					}),
+			}
+			: undefined, [wire, handle]);
 	let savedIds = useMemo(() => new Set(entries.map(entry => entry.id)), [entries]);
 	let latestEntries = useRef(entries);
 	latestEntries.current = entries;
@@ -1656,6 +1681,7 @@ export function Chat(
 			onReact={reactTo}
 			reactionIntents={intents}
 			onRetry={retryMessage}
+			queue={queueActions}
 			quietFailures={quietFailures}
 			completedWork={completedWork}
 			suspendedWork={suspendedWork}

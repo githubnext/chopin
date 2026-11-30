@@ -188,12 +188,19 @@ async function ensureLoaded(
 				context.chat.contextWindow = sessionState.usage.contextWindow;
 			}
 		}
+		let opened: ManagedThread[] = [];
 		for (let record of storedThreads) {
 			if (!state.threads.has(record.rootId)) {
-				state.threads.set(record.rootId, buildManagedThread(context.chat, record));
+				let managed = buildManagedThread(context.chat, record);
+				state.threads.set(record.rootId, managed);
+				opened.push(managed);
 			}
 		}
 		state.loaded = true;
+		// Messages a thread kept waiting in line, through a restart, start once it is loaded again.
+		for (let managed of opened) {
+			if (managed.chat.queue.length > 0) Chat.resume(buildThreadRoom(context, managed, override));
+		}
 	})();
 	try {
 		await state.loading;
@@ -924,6 +931,28 @@ export async function retryMessage(
 	if (answering && !managed.chat.busy && managed.answering === msg.message) {
 		managed.answering = undefined;
 	}
+}
+
+/**
+ * Route a change to one's own message waiting in line (`chat:edit-queued`, `chat:cancel-queued`)
+ * to the Chat it waits in: the top-level Chat, or the thread `thread` names.
+ */
+export async function changeQueued(
+	topContext: Chat.Room,
+	ws: Socket,
+	msg: Request<Wire.EditQueued> | Request<Wire.CancelQueued>,
+	override?: ThreadPersistence,
+): Promise<void> {
+	let boundTop = bindTopLevel(topContext, override);
+	let thread = (msg as { thread?: unknown }).thread;
+	if (thread === undefined) return Chat.editQueued(boundTop, ws, msg);
+	if (typeof thread !== "string" || !thread || thread.length > 128) {
+		return fail(ws, msg.rid, "invalid thread root id");
+	}
+	let state = await ensureLoaded(boundTop, override);
+	let managed = state.threads.get(thread);
+	if (!managed) return fail(ws, msg.rid, "thread was not found");
+	return Chat.editQueued(buildThreadRoom(boundTop, managed, override), ws, msg);
 }
 
 /** Route `chat:send` to either top-level Chat or a forked thread, handling `alsoToChat`. */

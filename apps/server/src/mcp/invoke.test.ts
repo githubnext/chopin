@@ -372,18 +372,29 @@ test("an orchestrated instruction routed to a root stops the turn another docume
 	expect(released()).toBe(2);
 });
 
-test("a child instruction while a root turn runs is refused when the harness takes no message mid-run, and holds nothing", async () => {
+test("a child instruction while a root turn runs waits in line when the harness takes no message mid-run, starts its own turn with the child as focus, and holds the room until that turn ends", async () => {
 	let { child, invoke, released, root, turns, user } = await routed();
 	expect(await Chat.invoke(root.context, user, "First")).toBeUndefined();
 	await turns.started(1);
-	expect(await invoke(child.channel.id)).toBe("planner-busy");
+	expect(await invoke(child.channel.id)).toBeUndefined();
 	expect(root.plan.chat.waiting).toEqual([]);
-	expect(root.plan.chat.entries.map(entry => entry.text)).toEqual(["First"]);
-	expect(released()).toBe(1);
+	expect(root.plan.chat.queue.map(item => [item.text, item.focus?.channelId])).toEqual([
+		["Summarize the open findings.", child.channel.id],
+	]);
+	expect(root.plan.chat.entries.map(entry => entry.text)).toEqual([
+		"First",
+		"Summarize the open findings.",
+	]);
+	expect(released()).toBe(0);
 
 	await turns.finish();
+	await turns.started(2);
+	expect(turns.prompts[1]).toContain(`child id ${child.channel.id}`);
+	expect(turns.prompts[1]).toContain("Summarize the open findings.");
+	await turns.finish();
 	await root.plan.chat.running;
-	expect(turns.prompts).toHaveLength(1);
+	expect(turns.prompts).toHaveLength(2);
+	expect(released()).toBe(1);
 });
 
 test("a child instruction while a root turn runs is given to it, with the child as focus, when its harness takes input mid-run", async () => {

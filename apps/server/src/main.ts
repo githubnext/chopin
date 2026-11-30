@@ -122,7 +122,7 @@ import { JobService } from "./jobs/service";
 import { DocumentSummaryCoordinator } from "./jobs/summary-coordinator";
 import { invokeRouted, SystemTurns } from "./mcp/invoke";
 import { answerDecisionFingerprint, IdempotentDecisionAnswers } from "./mcp/decisions";
-import { createNewDocument } from "./agent/new-documents";
+import { createNewDocument, writes as repositoryWrites } from "./agent/new-documents";
 import { buildState, orchestrate } from "./agent/orchestrate";
 import type { NewDocumentDeps } from "./agent/new-documents";
 import type { OrchestrateDeps, PlannerState } from "./agent/orchestrate";
@@ -801,6 +801,12 @@ async function plan(room: Rooms.Room, server: Server<SocketData>): Promise<Servi
 		opened.chat.initiativeEnabled = config.agent && !opened.parentChannelId;
 		if (!opened.parentChannelId && !opened.chat.typists) watchTyping(room, opened);
 		conversationRuntime.wake(opened);
+		// Messages a closed Chat kept waiting in line start once it is open again.
+		if (opened.chat.queue.length > 0 && !opened.chat.queueHold) {
+			void resumeLine(room.id).catch(err =>
+				console.error("chopin: could not start a document's waiting messages -", err)
+			);
+		}
 		return opened;
 	} finally {
 		if (room.opening === opening) room.opening = undefined;
@@ -936,6 +942,7 @@ function conversation(
 			: undefined,
 		// A message sent while a turn runs reaches it only where the harness takes input mid-run.
 		steers: () => plannerSteers(room.id),
+		writes: (userId, sessionId) => memberWrites(room.id, repository, userId, sessionId),
 		persist: chat => Service.persist(opened, chat),
 		...(room.parentChannelId
 			? {
@@ -1211,6 +1218,73 @@ async function retireAiRequests(): Promise<void> {
 	if (retired > 0) {
 		console.log(`chopin: ${retired} AI request(s) an earlier release sent ended unrecorded`);
 	}
+}
+
+/**
+ * Whether a person may still edit a document's repository, asked as their message waiting in line
+ * is about to start its turn; `undefined` where their login or GitHub could not be asked.
+ */
+async function memberWrites(
+	channelId: string,
+	repository: Chat.Room["repository"],
+	userId: string,
+	sessionId: string | undefined,
+): Promise<boolean | undefined> {
+	let documents = plannerDocuments();
+	try {
+		let login = await documents.login(userId, sessionId);
+		if (!login || login.user.id !== userId) return false;
+		let access = await documents.repository(login, repository.owner, repository.name);
+		return access === undefined ? false : repositoryWrites(access, repository.id);
+	} catch (err) {
+		console.error(
+			`chopin: could not check write access for a waiting message in ${channelId} -`,
+			err,
+		);
+		return undefined;
+	}
+}
+
+/**
+ * Starts the messages a document's open Chat keeps waiting in line, if nothing holds it: after the
+ * document opens again, after a restart or hand-over, or once its machine attaches. Their turns run
+ * in the repository the first of them was sent for.
+ */
+async function resumeLine(channelId: string): Promise<void> {
+	if (!config.agent || deletingChannels.has(channelId) || archivingChannels.has(channelId)) return;
+	let room = Rooms.get(channelId);
+	let opened = room?.plan;
+	if (!room || !opened || opened.chat.queue.length === 0 || opened.chat.closed) return;
+	if (opened.parentChannelId) return;
+	let repository = Chat.lineRepository(opened.chat.entries);
+	if (!repository) {
+		let binding = await ownerBindings?.resolve(channelId);
+		repository = binding?.repository;
+		binding?.release();
+	}
+	if (!repository || Rooms.get(channelId) !== room || room.plan !== opened) return;
+	Chat.resume(conversation(room, undefined, repository));
+}
+
+/** Opens every document whose saved Chat kept messages waiting in line, and starts them. */
+async function resumeWaitingChats(): Promise<void> {
+	if (!config.agent || !writerLease.held) return;
+	let ids = await storage.collaboration.waitingChats();
+	for (let id of ids) {
+		if (deletingChannels.has(id) || archivingChannels.has(id)) continue;
+		await withDocumentTransition(id, async () => {
+			await Rooms.get(id)?.closing;
+			let held = Rooms.hold(id);
+			try {
+				await plan(held.room, server);
+				await resumeLine(id);
+			} finally {
+				held.release();
+				evict(held.room);
+			}
+		}).catch(err => console.error(`chopin: could not start the messages waiting in ${id} -`, err));
+	}
+	if (ids.length) console.log(`chopin: resumed ${ids.length} document(s) with messages waiting`);
 }
 
 /**
@@ -1721,6 +1795,21 @@ async function receive(ws: Socket, raw: string): Promise<void> {
 					ws,
 					frame.rid,
 					error instanceof Error ? error.message : "cannot send message",
+					PASSING,
+				);
+			}
+			return;
+
+		case "chat:edit-queued":
+		case "chat:cancel-queued":
+			try {
+				if (!await plannerWritable(room, ws, frame.rid)) return;
+				await Threads.changeQueued(chat(room, ws), ws, frame);
+			} catch (error) {
+				fail(
+					ws,
+					frame.rid,
+					error instanceof Error ? error.message : "cannot change the message",
 					PASSING,
 				);
 			}
@@ -2809,6 +2898,7 @@ function plannerDocuments(): NewDocumentDeps {
 			}, input),
 		refusal: async (code, channel, url) => {
 			if (code === "planner-busy") return CANNOT_STEER;
+			if (code === "queue-full") return Chat.QUEUE_FULL;
 			if (code !== "planner-not-attached") return undefined;
 			return plannerNotAttached(
 				channel.id,
@@ -3017,6 +3107,11 @@ async function archiveChannelLocked(channelId: string, now: Date) {
 			let active = Rooms.get(channelId)?.plan;
 			if (active) {
 				let stopped = conversationRuntime.stop(active);
+				// No message waiting in line can be read once it is archived: each sender hears so.
+				await Chat.letGoQueued(
+					{ chat: active.chat, plan: active, server, room: channelId },
+					Chat.ARCHIVED,
+				);
 				await Chat.resetAgent(active.chat, undefined, undefined, "This document was archived.");
 				await stopped;
 				await conversationRuntime.interrupt(active);
@@ -3147,6 +3242,8 @@ async function stopForDeletion(channelId: string): Promise<void> {
 		if (activeRoom) activeRoom.plan = undefined;
 		if (active) {
 			let stopped = conversationRuntime.stop(active);
+			// What waits in line goes with the document, and nothing starts for it.
+			await Chat.letGoQueued({ chat: active.chat, plan: active, server, room: channelId });
 			await Chat.resetAgent(
 				active.chat,
 				undefined,
@@ -3698,10 +3795,13 @@ if (config.agent && config.harness === "remote") {
 		announcePlanner(channelId);
 		// A client that attaches or leaves brings or takes its models.
 		announceModel(channelId);
-		// Settlements that waited for a Planner can run now.
+		// Settlements that waited for a Planner can run now, and so can the messages waiting in line.
 		if (planner.state === "attached") {
 			void ownerAvailable(channelId).catch(err =>
 				console.error("chopin: could not wake work after a Planner attached -", err)
+			);
+			void resumeLine(channelId).catch(err =>
+				console.error("chopin: could not start waiting messages after a Planner attached -", err)
 			);
 			void relinkDecisions(channelId).catch(err =>
 				console.error("chopin: could not re-link decisions after a Planner attached -", err)
@@ -4391,6 +4491,10 @@ try {
 		);
 		void fillOpenCardSummaries().catch(err =>
 			console.error("chopin: could not fill open decision summaries -", err)
+		);
+		// Messages an earlier process kept waiting in line, through a restart or a hand-over.
+		void resumeWaitingChats().catch(err =>
+			console.error("chopin: could not start the messages an earlier process kept waiting -", err)
 		);
 		// Holds are rebuilt and runs recovered: an AI launch an earlier process left with no run or
 		// session, its end lost with it, ends now, and with each sweep from here on.

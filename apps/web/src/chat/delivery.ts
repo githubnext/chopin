@@ -3,8 +3,8 @@
  * server has not answered yet.
  *
  * It is in the transcript the moment it is sent. While only this browser has it (it is waiting for
- * its own connection) it says Sending; once the server has it, it is an ordinary message with no
- * mark. Nothing is held for the machine: a machine that is away, or a turn that cannot take it,
+ * its own connection) it says Sending; once the server has it, it is an ordinary message, marked
+ * only while it waits in line for a turn of its own (`queuedLabel`). A machine that is away
  * refuses the message, and the message then says so on itself.
  */
 
@@ -22,6 +22,38 @@ export const MARK_LABEL: Record<Mark, string> = { sending: "Sending" };
 
 export const FAILED_LABEL = "Couldn't send";
 
+/** What a message says whose machine did not confirm taking it (`Chat.Entry.unconfirmed`). */
+export const UNCONFIRMED_LABEL = "chopin may not have read this.";
+
+let startedFormat: Intl.DateTimeFormat | undefined;
+
+/**
+ * What a message to the Planner says at its line's end about the line of messages waiting for it
+ * (`Chat.Queued`): Queued and its place while it waits (1 starts next), with edited once its words
+ * were changed; then Started and the time its own turn began. `spoken` is what a screen reader
+ * hears. Nothing for a message that never waited.
+ */
+export function queuedLabel(
+	queued: Chat.Queued,
+	time: (seconds: number) => string = seconds => {
+		startedFormat ??= new Intl.DateTimeFormat([], { hour: "numeric", minute: "2-digit" });
+		return startedFormat.format(new Date(seconds * 1000));
+	},
+): { shown: string; spoken: string } | undefined {
+	if (queued.position !== undefined) {
+		let edited = queued.edited !== undefined;
+		return {
+			shown: `Queued · ${queued.position}${edited ? " · edited" : ""}`,
+			spoken: `Queued, number ${queued.position} in line${edited ? ", edited" : ""}`,
+		};
+	}
+	if (queued.started !== undefined) {
+		let at = time(queued.started);
+		return { shown: `Started ${at}`, spoken: `Waited in line, started at ${at}` };
+	}
+	return undefined;
+}
+
 /**
  * Whether a refusal of a send is for a passing reason: the message is fine, and is sent again, in
  * its turn, with the same request id. Any other refusal is final, and is said on the message.
@@ -33,18 +65,20 @@ export function passing(code: Session.Failure["code"]): boolean {
 /** The refusals that say the Planner could not take the message. */
 export type ChopinRefusal = Extract<
 	Session.Failure["code"],
-	"planner-not-attached" | "planner-busy" | "planner-starting" | "no-ai-account"
+	"planner-not-attached" | "planner-busy" | "planner-starting" | "queue-full" | "no-ai-account"
 >;
 
 /**
  * Whether a refusal says the Planner could not take the message (`planner-not-attached`,
- * `planner-busy`, `planner-starting`, `no-ai-account`). When nothing newer was typed, the words
- * return from the outbox to the composer draft and chopin says why in its quiet row.
+ * `queue-full`, `no-ai-account`, and an earlier server's `planner-busy` and `planner-starting`).
+ * When nothing newer was typed, the words return from the outbox to the composer draft and chopin
+ * says why in its quiet row.
  */
 export function refusedByChopin(code: unknown): code is ChopinRefusal {
 	return code === "planner-not-attached"
 		|| code === "planner-busy"
 		|| code === "planner-starting"
+		|| code === "queue-full"
 		|| code === "no-ai-account";
 }
 
@@ -68,7 +102,8 @@ export function refusalText(code: string | undefined, message: string): string {
 			: NO_MACHINE;
 	}
 	if (
-		(code === "planner-busy" || code === "planner-starting" || code === "no-ai-account")
+		(code === "planner-busy" || code === "planner-starting" || code === "queue-full"
+			|| code === "no-ai-account")
 		&& message.trim()
 	) {
 		return message.trim();

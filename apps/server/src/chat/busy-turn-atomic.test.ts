@@ -238,7 +238,7 @@ test(
 );
 
 test(
-	"messages sent while a full Atomic Planner's stopped turn winds down are kept at once, and each is read without waiting behind the other",
+	"messages sent while a full Atomic Planner's stopped turn winds down are kept at once and wait in line, each starting a turn of its own in the order sent",
 	async () => {
 		let room = await atomicRoom();
 		stub.requests.length = 0;
@@ -254,14 +254,14 @@ test(
 		expect(second).toMatchObject({ kind: "chat:send" });
 
 		await until(() => !room.plan.chat.busy && room.replied().length === 2);
-		expect(stub.requests.map(request => request.prompt).slice(1)).toEqual([
-			"@member: keep it short",
-			"@member: and name an owner",
-		]);
-		expect(room.replied()).toEqual([
-			"Read: @member: keep it short",
-			"Read: @member: and name an owner",
-		]);
+		let prompts = stub.requests.map(request => request.prompt).slice(1);
+		expect(prompts).toHaveLength(2);
+		expect(prompts[0]).toBe("@member: keep it short");
+		// Its own turn, in a fresh session told what was said before it.
+		expect(prompts[1]).toEndWith("\n\n@member: and name an owner");
+		expect(room.replied()).toHaveLength(2);
+		expect(room.replied()[0]).toBe("Read: @member: keep it short");
+		expect(room.replied()[1]).toEndWith("@member: and name an owner");
 		expect(room.plan.chat.entries.some(entry => /did not read/.test(entry.text))).toBe(false);
 		expect(room.failures()).toEqual([]);
 	},

@@ -55,7 +55,7 @@ test("a message only this browser has says Sending, in words and with no clock, 
 	expect(markup).toContain(">Sending</span>");
 	// The word alone, with no clock in the mark, and nothing in the message's menu to take it back.
 	expect(markup).toContain('data-chat-delivery="sending">Sending</span>');
-	expect(menuOf(echo!)).toEqual({ delete: false, retry: false });
+	expect(menuOf(echo!)).toEqual({ delete: false, retry: false, edit: false, cancel: false });
 	expect(markup).toContain("outline it");
 	let sent = render([mine("a", "@chopin outline it")]);
 	expect(mark(sent)).toBeUndefined();
@@ -88,7 +88,7 @@ test("a message the server refused says Couldn't send on itself and why, and off
 	);
 	expect(markup).not.toMatch(/>Try again<\/button>/);
 	expect(markup).not.toMatch(/>Delete<\/button>/);
-	expect(menuOf(echo!)).toEqual({ delete: true, retry: true });
+	expect(menuOf(echo!)).toEqual({ delete: true, retry: true, edit: false, cancel: false });
 	expect(mark(markup)).toBeUndefined();
 	expect(markup).not.toContain('role="alert"');
 });
@@ -105,8 +105,71 @@ test("while the page's connection banner shows, a message's Couldn't send gives 
 	expect(offline).not.toContain("Couldn&#x27;t send.");
 	expect(offline).not.toContain("No machine is connected to reply.");
 	expect(offline).toContain("outline it");
-	expect(menuOf(failed!, "ana", true)).toEqual({ delete: false, retry: false });
+	expect(menuOf(failed!, "ana", true)).toEqual({
+		delete: false,
+		retry: false,
+		edit: false,
+		cancel: false,
+	});
 	let online = render([failed!]);
 	expect(online).toContain("data-chat-failed");
 	expect(online).toContain("Couldn&#x27;t send.");
+});
+
+test("a message waiting in line says Queued and its place to everyone, and only its sender can edit it or take it out", () => {
+	let waiting = mine("q", "@chopin and the rollback", { queued: { rev: 2, position: 2 } });
+	let markup = render([waiting]);
+	expect(markup).toContain('data-chat-queued="waiting"');
+	expect(markup).toContain('<span aria-hidden="true">Queued · 2</span>');
+	expect(markup).toContain('<span class="sr-only">Queued, number 2 in line</span>');
+	expect(menuOf(waiting)).toEqual({ delete: false, retry: false, edit: true, cancel: true });
+	// A teammate reads where it stands, but cannot change it.
+	let theirs = { ...waiting, author: { kind: "member" as const, handle: "bo" } };
+	expect(renderToStaticMarkup(createElement(Transcript, {
+		active: true,
+		entries: [theirs],
+		handle: "ana",
+	}))).toContain(">Queued · 2</span>");
+	expect(menuOf(theirs)).toEqual({ delete: false, retry: false, edit: false, cancel: false });
+});
+
+test("a message whose turn started from the line says when, and can no longer be edited or taken out", () => {
+	let started = mine("q", "@chopin and the rollback", {
+		queued: { rev: 3, started: 1_700_000_060 },
+	});
+	let markup = render([started]);
+	expect(markup).toContain('data-chat-queued="started"');
+	expect(markup).toMatch(/<span aria-hidden="true">Started [^<]+<\/span>/);
+	expect(markup).not.toContain("Queued");
+	expect(menuOf(started)).toEqual({ delete: false, retry: false, edit: false, cancel: false });
+});
+
+test("a message that never waited carries no line mark", () => {
+	let markup = render([mine("a", "@chopin outline it")]);
+	expect(markup).not.toContain("data-chat-queued");
+});
+
+test("a message its machine did not confirm taking says chopin may not have read it, and only its sender is offered Send again", () => {
+	let given = mine("u", "@chopin and the rollback", { unconfirmed: true });
+	let markup = render([given]);
+	expect(markup).toContain("data-chat-unconfirmed");
+	expect(markup).toContain("chopin may not have read this.");
+	// With no way to send (no connection), nothing offers to.
+	expect(markup).not.toContain(">Send again</button>");
+	let actions = { edit: async () => {}, cancel() {}, sendAgain() {} };
+	let own = renderToStaticMarkup(createElement(Transcript, {
+		active: true,
+		entries: [given],
+		handle: "ana",
+		queue: actions,
+	}));
+	expect(own).toContain(">Send again</button>");
+	let theirs = renderToStaticMarkup(createElement(Transcript, {
+		active: true,
+		entries: [given],
+		handle: "bo",
+		queue: actions,
+	}));
+	expect(theirs).toContain("chopin may not have read this.");
+	expect(theirs).not.toContain(">Send again</button>");
 });

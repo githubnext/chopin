@@ -149,10 +149,10 @@ describe("refusals of a send", () => {
 	 *   authorization that expired; no write access.
 	 * - final, `planner-not-attached`: no machine can take it now (none is attached, or its machine
 	 *   is away), and nothing is kept for when one can.
-	 * - final, `planner-busy`: a turn is running and cannot be given a message (its harness takes
-	 *   none mid-run, or it is a background job's).
-	 * - final, `planner-starting`: another person's turn is about to start on a harness that takes no
-	 *   input mid-run, and cannot be given a message.
+	 * - final, `queue-full`: as many messages as a Chat keeps already wait in line for chopin, and
+	 *   this one was not added.
+	 * - final, `planner-busy`, `planner-starting`: what an earlier server answered a message while a
+	 *   turn ran, or waited to start, on a harness taking none mid-run.
 	 * - final, `no-ai-account`: the sender has no AI account chopin can use, or their Copilot access
 	 *   couldn't be checked and they have no key; their AI accounts changing while they were read is
 	 *   `temporarily-unavailable`.
@@ -163,6 +163,7 @@ describe("refusals of a send", () => {
 		"planner-not-attached": "final",
 		"planner-busy": "final",
 		"planner-starting": "final",
+		"queue-full": "final",
 		"no-ai-account": "final",
 		"temporarily-unavailable": "passing",
 	};
@@ -171,6 +172,7 @@ describe("refusals of a send", () => {
 		expect(refusedByChopin("planner-not-attached")).toBe(true);
 		expect(refusedByChopin("planner-busy")).toBe(true);
 		expect(refusedByChopin("planner-starting")).toBe(true);
+		expect(refusedByChopin("queue-full")).toBe(true);
 		expect(refusedByChopin("no-ai-account")).toBe(true);
 		expect(refusedByChopin("temporarily-unavailable")).toBe(false);
 		expect(refusedByChopin(undefined)).toBe(false);

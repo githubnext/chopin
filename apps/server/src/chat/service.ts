@@ -2,14 +2,14 @@
  * Chat.
  *
  * One transcript per room, shared by everyone in it, and one turn at a time.
- * Nothing a person sends is ever held for the next turn. A message to the
- * agent starts a turn when it is idle; while a turn runs it is posted at once
- * and given to that turn, which reads it at its next step; and where the
- * harness cannot take input mid-run, or the machine is away, it is refused
- * and says so. The Chat stays open to a colleague's prompt, but never as a
- * line of messages waiting their turn. An instruction another document's
- * orchestration sends for a person is not something they sent here: it stops
- * a turn nobody asked for, or waits behind a person's own request (`place`).
+ * A message to the agent starts a turn when it is idle; while a turn runs it is
+ * posted at once and given to that turn, which reads it at its next step, where
+ * the harness can take input mid-run. Otherwise it waits in line (`queue`, see
+ * `message-queue.ts`), saved with the transcript, and starts a turn of its own,
+ * as its sender's request, once the turns ahead of it have ended: people's
+ * messages in the order they were sent, then instructions another document's
+ * orchestration sent for a person (`place`), then Chopin's own turns. Only a
+ * message that can no longer be read is let go, and Chat says why.
  *
  * Ordinary conversation enters bounded context for the next turn. The optional
  * initiative scheduler can also propose a turn after saved human contributions
@@ -60,8 +60,17 @@ import {
 	referenceCatalog,
 	remember,
 } from "./address";
-import { createNotices } from "./notices";
-import { CANNOT_STEER, CANNOT_STEER_STARTING_TURN, type Steering, steering } from "./steering";
+import { type Announcer, createNotices } from "./notices";
+import { MAX_QUEUED_MESSAGES, QUEUE_FULL, type Steering, steering } from "./steering";
+import {
+	fromEntries,
+	leave,
+	placeOf,
+	type Queued,
+	renumber,
+	type Waits,
+	waitsOf,
+} from "./message-queue";
 import { ChatCommandError, ChatMentionError, ChatReferenceError } from "./references";
 import { createJobQueue, finishJob, jobReason, type JobTurn, safeProjection } from "./job-queue";
 import { translateJob } from "./job-translate";
@@ -70,7 +79,9 @@ import { toolErrorSchema } from "@chopin/agent-link";
 import { watchJobAbort } from "./job-fence";
 import { JOB_TOOLS, WRITE_TOOLS } from "../agent/job-scope";
 import type { Job, JobOutcome } from "../conversation-plan/jobs";
+export { lineRepository } from "./message-queue";
 export type { Announcer, NoticeInput } from "./notices";
+export { QUEUE_FULL } from "./steering";
 export type { MemberEntry };
 import { isChannelId } from "../channels/id";
 import { holdsQuestion } from "../questions/records";
@@ -116,24 +127,25 @@ type Delivery = {
 
 /**
  * What the server keeps on an entry and clients never see: how a member's message was delivered,
- * whether the Planner wrote an agent entry in answer to a reaction, and which reading of a
- * reaction already got its answer.
+ * whether the Planner wrote an agent entry in answer to a reaction, which reading of a
+ * reaction already got its answer, and what a message waiting in line needs for its turn.
  */
 type MemberEntry = Wire.Entry & {
 	delivery?: Delivery;
 	viaReaction?: true;
 	answeredIntents?: string[];
+	waits?: Waits;
 };
 
 /** How long the agent's cursor stays where it finished, after a turn ends. */
 const LINGER_MS = 5_000;
 
 /**
- * One of Chopin's own turns waiting for the running turn to end: a background job, an
- * instruction the server wrote that nobody typed, or one another document's orchestration sent
- * (`member`). A person's message is never here: it starts a turn, is given to the one running, or
- * is refused. A turn handing a person's saved Decision answer to the Planner can be, and is still
- * their request when it runs (`requester`).
+ * One of Chopin's own turns waiting for the running turn to end: a background job, or an
+ * instruction the server wrote that nobody typed. A person's message is never here: it starts a
+ * turn, is given to the one running, or waits in line (`Chat.queue`) ahead of all of these. A turn
+ * handing a person's saved Decision answer to the Planner can be, and is still their request when
+ * it runs (`requester`).
  *
  * `spent` is asked, just before the turn would run, whether somebody else has
  * already done the work. It is a function rather than a flag because the answer
@@ -167,11 +179,6 @@ export type Waiting = {
 	authorize?: Instruction["authorize"];
 	requester?: Instruction["requester"];
 	answered?: Instruction["answered"];
-	/**
-	 * An orchestrated instruction, posted as this person's message, that waits behind a person's own
-	 * request: it runs as their request, read as written, as it would have had it started at once.
-	 */
-	member?: MemberRequest;
 };
 
 /** A request for implementation tasks, live while its turn runs. */
@@ -354,9 +361,13 @@ export function full(chat: Chat): boolean {
 	return chat.waiting.filter(item => !item.job).length >= MAX_QUEUE;
 }
 
-/** Whether a turn is running, or being started, or none may start. */
+/**
+ * Whether a turn is running, or being started, or none may start, or messages wait in line for
+ * the Chat: nothing new starts ahead of them.
+ */
 function occupied(chat: Chat): boolean {
-	return chat.busy || !!chat.starting || startsHeld;
+	return chat.busy || !!chat.starting || startsHeld || chat.queue.length > 0 || !!chat.lining
+		|| !!chat.givingCount;
 }
 
 /**
@@ -434,21 +445,29 @@ export type Chat = {
 	/** The running job's own tool write, which a preemption lets finish so it is recorded whole. */
 	jobWriting?: Promise<unknown>;
 	/**
-	 * A person's turn that preempted a background job, or was sent while a turn was stopping or
-	 * finishing, started as soon as what holds the Chat has wound down, ahead of anything waiting.
+	 * Messages to the Planner waiting in line for turns of their own, in the order they start: a
+	 * person's own in the order sent, then orchestrated instructions (`message-queue.ts`). Each is an
+	 * entry of the transcript, saved with it, so the line outlives this process.
 	 */
-	preempting?: Parameters<typeof run>;
+	queue: Queued[];
+	/** Keeps the room open while anything waits in line, until the last one's turn has ended. */
+	queueHold?: () => void;
+	/**
+	 * Messages being saved to wait in line, not in `queue` yet: while any is, nothing starts that
+	 * would go ahead of it.
+	 */
+	lining?: number;
+	/**
+	 * Messages given to a turn that have not reached it yet: one whose turn ends first goes into line
+	 * where it was sent, so while any is pending nothing after it starts.
+	 */
+	givingCount?: number;
 	/**
 	 * Instructions handed to a turn whose callers wait to hear whether they reached one
 	 * (`InvokedEntry.delivered`). Each is told once and leaves; a Chat that closes tells every one
 	 * still here, so none waits on a Chat that will start nothing more.
 	 */
 	deliveries?: Set<Waiter>;
-	/**
-	 * Messages posted while `preempting` waits to start, given to that turn once it can take them,
-	 * in the order they were sent.
-	 */
-	following?: Given[];
 	/** How often each job (by kind and target) has given way since it last finished, so it ends. */
 	preemptions?: Map<string, number>;
 	/** Reads reactions to the Planner's messages and starts the turns that answer them. */
@@ -458,8 +477,8 @@ export type Chat = {
 	reader?: true;
 	entries: Wire.Entry[];
 	/**
-	 * Chopin's own turns waiting for the running one to end, and orchestrated instructions waiting
-	 * behind a person's own request; never a person's own message.
+	 * Chopin's own turns waiting for the running one to end; never a person's own message nor an
+	 * orchestrated instruction, which wait in `queue` ahead of them.
 	 */
 	waiting: Waiting[];
 	/** Serializes complete member send acceptance, including asynchronous resolution and persistence. */
@@ -597,6 +616,7 @@ export type Chat = {
 export function create(): Chat {
 	return {
 		entries: [],
+		queue: [],
 		waiting: [],
 		sending: Promise.resolve(),
 		pendingSends: 0,
@@ -618,32 +638,35 @@ export function create(): Chat {
  * leaving it set would show a spinner nothing will ever stop.
  */
 export function restore(entries: Wire.Entry[], initiativePaused = false): Chat {
+	let restored = entries.map(entry => {
+		// A message an earlier release kept for a machine reads as an ordinary one: nothing is kept.
+		let {
+			streaming: _streaming,
+			deliveryState: _state,
+			deliveryFailure: _failure,
+			...rest
+		} = entry as Wire.Entry & { deliveryState?: unknown; deliveryFailure?: unknown };
+		return rest.tools?.some(tool => tool.status === "running")
+			? {
+				...rest,
+				tools: rest.tools.map(tool =>
+					tool.status === "running"
+						? {
+							...tool,
+							status: "failed" as const,
+							result: cutOff(tool, "a restart interrupted the turn"),
+							rev: (tool.rev ?? 0) + 1,
+						}
+						: tool
+				),
+			}
+			: rest;
+	});
 	return {
 		initiativePaused,
-		entries: entries.map(entry => {
-			// A message an earlier release kept for a machine reads as an ordinary one: nothing is kept.
-			let {
-				streaming: _streaming,
-				deliveryState: _state,
-				deliveryFailure: _failure,
-				...rest
-			} = entry as Wire.Entry & { deliveryState?: unknown; deliveryFailure?: unknown };
-			return rest.tools?.some(tool => tool.status === "running")
-				? {
-					...rest,
-					tools: rest.tools.map(tool =>
-						tool.status === "running"
-							? {
-								...tool,
-								status: "failed" as const,
-								result: cutOff(tool, "a restart interrupted the turn"),
-								rev: (tool.rev ?? 0) + 1,
-							}
-							: tool
-					),
-				}
-				: rest;
-		}),
+		entries: restored,
+		// What waited in line waits still: its turn starts once the Chat is resumed (`resume`).
+		queue: fromEntries(restored),
 		waiting: [],
 		sending: Promise.resolve(),
 		pendingSends: 0,
@@ -769,15 +792,17 @@ function delivery(
 }
 
 export function publicEntry(value: Wire.Entry): Wire.Entry {
-	let { delivery, viaReaction: _via, answeredIntents: _answered, ...entry } = value as MemberEntry;
+	let { delivery, viaReaction: _via, answeredIntents: _answered, waits: _waits, ...entry } =
+		value as MemberEntry;
 	return delivery?.destination === "planner" ? { ...entry, to: "planner" } : entry;
 }
 
 export function storedThreadEntry(value: Wire.Entry): Wire.Entry {
-	let { viaReaction, answeredIntents } = value as MemberEntry;
+	let { viaReaction, answeredIntents, waits } = value as MemberEntry;
 	let kept: MemberEntry = publicEntry(value);
 	if (viaReaction) kept.viaReaction = viaReaction;
 	if (answeredIntents?.length) kept.answeredIntents = [...answeredIntents];
+	if (waits) kept.waits = { ...waits };
 	return kept;
 }
 
@@ -937,9 +962,15 @@ export type Room = {
 	plannerStarting?: () => Promise<void>;
 	/**
 	 * Whether a message sent while a turn runs can reach it: the document's harness takes input
-	 * mid-run. Absent, or false, a message sent while a turn runs is refused.
+	 * mid-run. Absent, or false, a message sent while a turn runs waits in line for a turn of its own.
 	 */
 	steers?: () => boolean;
+	/**
+	 * Whether a person may still edit this document, asked as their message waiting in line is about
+	 * to start its turn: `false` lets it go, saying why. `undefined` where it could not be asked, and
+	 * the message starts, as its sender could edit when they sent it.
+	 */
+	writes?: (userId: string, sessionId: string | undefined) => Promise<boolean | undefined>;
 	activeOwner?: () => Promise<ActiveOwnerBinding | undefined>;
 	/** Saves the Chat. */
 	persist: (chat?: () => Pick<Chat, "entries" | "initiativePaused">) => Promise<void>;
@@ -1239,10 +1270,11 @@ async function rebindRetainedFrom(
 /**
  * Take a message.
  *
- * A room message appears immediately. A message to the Planner is never held behind a working
- * turn: it starts a turn when none is running, is posted and given to the turn that is running
- * when its harness can take input mid-run, starts the next turn when the one holding the Chat is
- * a job or is being stopped or finishing, and is refused, saying why, when it cannot. The
+ * A room message appears immediately. A message to the Planner is never refused because a turn
+ * runs: it starts a turn when none is running and nothing waits, is posted and given to the turn
+ * that is running when its harness can take input mid-run and nothing waits in line, and otherwise
+ * waits in line, saved, for a turn of its own (a background job holding the Chat gives way to it).
+ * Only no machine to take it, or no AI account for its sender, refuses it, saying why. The
  * destination, rather than its prose, decides which lifecycle it takes. A person alone in the conversation is talking to the
  * Planner, so their message to the room goes to it, as if it named it, with no wait for silence
  * and no judgment; once a second person is there, it goes to the room again.
@@ -1281,13 +1313,6 @@ function canSteer(context: Room): boolean {
 		&& !!context.steers?.();
 }
 
-/** Says in the log why a message was refused while a turn runs, naming the harness that takes none. */
-function refusedWhileRunning(context: Room): void {
-	console.warn(
-		`[chat] refused a message while a turn runs: the ${context.config.harness} harness takes no input while a turn runs`,
-	);
-}
-
 /**
  * How many runs in a row of one job (its kind and target) a person's message may cut short. The
  * next run is let finish, with the person's turn starting the moment it ends, so a job that keeps
@@ -1304,39 +1329,19 @@ const PREEMPTED: JobOutcome = { status: "preempted", reason: "A person asked the
  * for something a person did (a Build, a comment, a follow-up), is never one.
  */
 function preemptible(chat: Chat): boolean {
-	if (chat.closed || chat.preempting || startsHeld) return false;
+	if (chat.closed || startsHeld) return false;
 	if (chat.starting) return !!chat.handoffJob;
 	return chat.busy && !!chat.backgroundTurn;
 }
 
 /**
- * Whether what holds the Chat ends with no person's turn waiting behind it, and no session to give
- * a message to meanwhile: a turn being stopped or finishing, or one of Chopin's own being handed
- * the Chat. A person's message sent now starts the next turn as it winds down.
+ * Makes the background job whose turn holds the Chat give way to what waits in line: its turn is
+ * stopped, and the line's first turn starts as it ends. A write the job's own tool has under way
+ * finishes first, so it is recorded whole and not made again. A job being handed the Chat waits
+ * behind the line instead (`startNext`), and one that has given way `MAX_PREEMPTIONS` times in a
+ * row is let finish.
  */
-function windingDown(chat: Chat): boolean {
-	if (chat.closed || chat.preempting || startsHeld) return false;
-	if (chat.starting) return true;
-	return chat.busy && (!chat.steering || !!chat.turnController?.signal.aborted);
-}
-
-/**
- * Starts a person's turn ahead of the background job holding the Chat. The job's turn is stopped
- * and starts this one as it ends; a job being handed the Chat waits behind it instead. A write the
- * job's own tool has under way finishes first, so it is recorded whole and not made again.
- */
-function preempt(context: Room, turn: Parameters<typeof run>): void {
-	let { chat } = context;
-	if (chat.closed) return turn[6]?.delivered?.(false);
-	// The job ended while the message was saved: nothing is in the way.
-	if (!chat.busy && !chat.starting) {
-		if (startsHeld) {
-			turn[6]?.delivered?.(false);
-			return void notRead(context, turn[1]);
-		}
-		return startRun(...turn);
-	}
-	chat.preempting = turn;
+function preemptJob(chat: Chat): void {
 	let job = chat.backgroundTurn;
 	let controller = chat.turnController;
 	if (chat.starting || !job || job.preempted || !controller || controller.signal.aborted) return;
@@ -1349,121 +1354,177 @@ function preempt(context: Room, turn: Parameters<typeof run>): void {
 	void Promise.resolve(chat.jobWriting).catch(() => {}).then(() => controller.abort());
 }
 
+/** Each entry's place in the transcript, which is the order things were sent; one not yet in it is last. */
+function seqOf(chat: Chat): (entry: string) => number {
+	let seqs = new Map(chat.entries.map((entry, index) => [entry.id, entry.seq ?? index]));
+	return id => seqs.get(id) ?? Number.MAX_SAFE_INTEGER;
+}
+
+/** Marks an entry, before it is saved, as waiting in line where `item` will go. */
+function lineUp(context: Room, entry: Wire.Entry, item: Queued): void {
+	let { chat } = context;
+	let at = placeOf(chat.queue, item, seqOf(chat));
+	entry.queued = { rev: (entry.queued?.rev ?? 0) + 1, position: at + 1 };
+	(entry as MemberEntry).waits = waitsOf({ ...item, repository: context.repository });
+}
+
 /**
- * Places an orchestrated instruction that interrupts, its entry posted, by how the Chat stands now.
- * It starts at once when nothing holds the Chat, and a background job gives way to it as to a
- * person. A turn running that no person asked for here, and no earlier instruction from the same
- * document started, is stopped as Stop stops it, saying so, and keeps what it did; the instruction
- * starts next, as it does after a turn already stopping. Chopin's own turns are stopped at most
- * `MAX_PREEMPTIONS` in a row: the next is let finish, with the instruction starting right after.
- * A person's own request is never cut short, nor an earlier instruction from the same document:
- * the instruction waits right behind it, or behind the person's turn or earlier instruction
- * already waiting, after every instruction already waiting and ahead of Chopin's own turns.
- *
- * Every turn that is reserved before it starts is reserved and started inside the Chat's sending
- * queue, which this runs in, so a turn the Chat holds here has started or is ending.
+ * Puts a saved message in line, tells the room where each message in line now stands, keeps the
+ * room open while anything waits, and moves the line on (`advance`).
+ */
+function joinLine(context: Room, item: Queued): void {
+	let { chat, room, server } = context;
+	chat.queue.splice(placeOf(chat.queue, item, seqOf(chat)), 0, item);
+	for (let entry of renumber(chat.queue, chat.entries)) {
+		if (entry.id !== item.entry) announce(server, room, entry);
+	}
+	chat.queueHold ??= context.hold?.();
+	advance(context);
+}
+
+/**
+ * A message that was being saved to wait in line was not saved: what it held back may start, and
+ * what waits behind it moves on.
+ */
+function unline(context: Room): void {
+	let { chat } = context;
+	chat.lining = Math.max(0, (chat.lining ?? 1) - 1);
+	if (chat.lining || chat.closed || startsHeld) return;
+	if (chat.queue.length > 0) advance(context);
+	else if (!chat.busy && !chat.starting) void drain(context);
+}
+
+/** Tells the room where each message in line stands, once one has left it. */
+function reline(context: Room): void {
+	let { chat, room, server } = context;
+	for (let entry of renumber(chat.queue, chat.entries)) announce(server, room, entry);
+	if (!chat.busy && !chat.starting) unhold(chat);
+}
+
+/**
+ * Lets the room go once nothing waits in line and no turn runs: the line held it from its first
+ * message through the end of its last one's turn.
+ */
+function unhold(chat: Chat): void {
+	if (chat.queue.length > 0 && !chat.closed) return;
+	let release = chat.queueHold;
+	chat.queueHold = undefined;
+	release?.();
+}
+
+/** Tells an item that it is done with: its turn ended, or it will never start. */
+function settleItem(item: Queued): void {
+	let settled = item.settled;
+	item.settled = undefined;
+	try {
+		settled?.();
+	} catch (err) {
+		console.error("[chat] a waiting message's end could not be recorded:", err);
+	}
+}
+
+/**
+ * Starts what waits in line when nothing holds the Chat, and makes a background job holding it
+ * give way. A turn running otherwise is let end; the line moves on as it does.
+ */
+function advance(context: Room): void {
+	let { chat } = context;
+	if (chat.closed || startsHeld || chat.queue.length === 0) return;
+	if (!chat.busy && !chat.starting) return void drain(context);
+	if (preemptible(chat)) preemptJob(chat);
+}
+
+/**
+ * Starts the line of a Chat that was opened again, or whose machine came back, if nothing holds
+ * it: what waited before a restart, or while no machine could take it, starts now.
+ */
+export function resume(context: Room): void {
+	let { chat } = context;
+	if (chat.closed || startsHeld || chat.queue.length === 0) return;
+	chat.queueHold ??= context.hold?.();
+	advance(context);
+}
+
+/**
+ * Lets go of every message waiting in line, for a reason that means none can be read: each entry
+ * stops waiting, and Chat says, for each sender, that Chopin did not read it and why. Called as the
+ * document is archived, and, saying nothing, as it is deleted; nothing else lets the line go.
+ */
+export async function letGoQueued(context: Announcer, reason?: string): Promise<void> {
+	let { chat, room, server } = context;
+	let gone = chat.queue.splice(0);
+	if (gone.length === 0) return;
+	for (let item of gone) {
+		let entry = chat.entries.find(value => value.id === item.entry);
+		if (entry) {
+			leave(entry);
+			announce(server, room, entry);
+		}
+		item.delivered?.(false);
+		settleItem(item);
+	}
+	if (!chat.busy && !chat.starting) unhold(chat);
+	if (reason === undefined) return;
+	for (let handle of new Set(gone.map(item => item.handle))) {
+		try {
+			// A Chat's own context saves the notice as any other; a document's, under its queue.
+			if ("persist" in context && typeof context.persist === "function") {
+				await postNotice(context as Room, unread(handle, reason), undefined, ulid());
+			} else await notice(context, unread(handle, reason));
+		} catch (err) {
+			console.error("[chat] could not say that a waiting message was not read:", err);
+		}
+	}
+}
+
+/**
+ * Places an orchestrated instruction that interrupts, its entry saved and waiting in line, by how
+ * the Chat stands now. A background job gives way to it as to a person. A turn running that no
+ * person asked for here, and no earlier instruction from the same document started, is stopped as
+ * Stop stops it, saying so, and keeps what it did; the instruction starts next, as it does after
+ * a turn already stopping. Chopin's own turns are stopped at most `MAX_PREEMPTIONS` in a row: the
+ * next is let finish, with the instruction starting right after. A person's own request is never
+ * cut short, nor an earlier instruction from the same document: the instruction waits behind it,
+ * behind every person's message waiting and every instruction sent before it, and ahead of
+ * Chopin's own turns.
  */
 function place(
 	context: Room,
-	turn: Parameters<typeof run>,
+	item: Queued,
 	orchestrated: Orchestrated,
 	started: Promise<boolean>,
 ): Placed {
 	let { chat, room, server } = context;
-	// A process that began stopping while the entry was saved starts nothing more.
-	if (startsHeld) {
-		turn[6]?.delivered?.(false);
-		void notRead(context, turn[1]);
-		return { kind: "next", interrupted: false, started };
-	}
-	if (!chat.busy && !chat.starting) {
-		startRun(...turn);
-		return { kind: "next", interrupted: false, started };
-	}
-	if (preemptible(chat)) {
-		preempt(context, turn);
-		return { kind: "next", interrupted: false, started };
-	}
+	let person = chat.queue.find(waiting => !waiting.orchestrated);
+	let earlier = chat.queue.some(waiting => !!waiting.orchestrated);
 	let controller = chat.turnController;
 	let live = chat.busy && !!controller && !controller.signal.aborted;
-	let ahead = chat.preempting;
-	let earlier = chat.waiting.some(waiting => waiting.member);
 	let kept = live
 		&& (chat.answering !== undefined || chat.instructedFrom === orchestrated.source);
-	if (ahead || earlier || kept) {
-		chat.waiting.splice(
-			chat.waiting.findLastIndex(waiting => waiting.member) + 1,
-			0,
-			waitingInstruction(turn),
-		);
-		let behind = ahead
-			? (ahead[6]?.orchestrated ? undefined : ahead[1])
-			: earlier
-			? undefined
-			: chat.answering;
+	let job = preemptible(chat);
+	joinLine(context, item);
+	// A process that began stopping as it was saved stops nothing for it: it is kept in line, saved,
+	// and the process that takes over starts it.
+	if (startsHeld) return { kind: "next", interrupted: false, started };
+	if (person || earlier || (kept && !job)) {
+		let behind = person ? person.handle : earlier ? undefined : chat.answering;
 		return { kind: "queued", ...(behind ? { behind } : {}) };
 	}
-	chat.preempting = turn;
-	if (!live) return { kind: "next", interrupted: false, started };
+	if (job || !live) return { kind: "next", interrupted: false, started };
 	if (chat.instructedFrom === undefined) {
 		let count = chat.interruptions ?? 0;
 		if (count >= MAX_PREEMPTIONS) return { kind: "next", interrupted: false, started };
 		chat.interruptions = count + 1;
 	}
-	chat.stopCause = `@${turn[1]}'s instruction from ${orchestrated.from} stopped the turn`;
+	chat.stopCause = `@${item.handle}'s instruction from ${orchestrated.from} stopped the turn`;
 	controller!.abort();
 	say(chat, server, room, {
 		id: ulid(),
 		author: { kind: "system" },
-		text: `@${turn[1]}'s instruction from ${orchestrated.from} stopped the turn.`,
+		text: `@${item.handle}'s instruction from ${orchestrated.from} stopped the turn.`,
 		ts: now(),
 	});
 	return { kind: "next", interrupted: true, started };
-}
-
-/** An orchestrated instruction's turn as it waits in line, to run as its person's request. */
-function waitingInstruction(turn: Parameters<typeof run>): Waiting {
-	let [, handle, text, , sessionId, , member] = turn;
-	return {
-		id: ulid(),
-		handle,
-		text,
-		sessionId,
-		...(member?.focus ? { focus: member.focus } : {}),
-		...(member ? { member } : {}),
-	};
-}
-
-/**
- * A person's message goes ahead of an orchestrated instruction waiting to start next: the
- * instruction waits first in line, after the person's turn and ahead of every later instruction.
- */
-function makeWay(chat: Chat): void {
-	let slot = chat.preempting;
-	if (!slot?.[6]?.orchestrated) return;
-	chat.preempting = undefined;
-	chat.waiting.unshift(waitingInstruction(slot));
-}
-
-/**
- * Lets go of the orchestrated instructions that will not start now that the Chat is shut: each
- * hears that it did not reach a turn, and the transcript says it was not read.
- */
-function dropInstructions(chat: Chat): Wire.Entry[] {
-	let slot = chat.preempting?.[6]?.orchestrated ? chat.preempting : undefined;
-	let dropped = chat.waiting.filter(waiting => waiting.member);
-	chat.waiting = chat.waiting.filter(waiting => !waiting.member);
-	for (let waiting of dropped) waiting.member?.delivered?.(false);
-	let notes = [...slot ? [slot[1]] : [], ...dropped.map(waiting => waiting.handle)].map(
-		(handle): Wire.Entry => ({
-			id: ulid(),
-			author: { kind: "system" },
-			text: unread(handle),
-			ts: now(),
-		}),
-	);
-	if (notes.length) appendEntries(chat, ...notes);
-	return notes;
 }
 
 /** An instruction's caller waiting to hear whether it reached a turn; `sent` once it was steered. */
@@ -1480,7 +1541,7 @@ type Given = {
 	/** An MCP caller's instruction, which reaches the model as written. */
 	invoked?: boolean;
 	/** Sent by another document's orchestration, so it is not its person's own request. */
-	orchestrated?: true;
+	orchestrated?: { source: string; from: string };
 	/** Whoever waits to hear whether it reached a turn. */
 	waiter?: Waiter;
 };
@@ -1489,26 +1550,52 @@ type Given = {
  * Gives a posted message to the Planner turn that is running, to be read at its next step, after
  * every message given before it: one with files to read never lets a later one reach the turn
  * first. The session may not be ready for it yet, so this waits for it. When the turn ends first
- * or cannot take it, the message is not lost to a queue: a Planner that is idle by then starts a
- * turn for it, and any other says plainly that it was not read. It resolves with whether the
- * message reached a turn. An instruction its turn may have taken, because the turn's session did
- * not confirm the message, is never given again, to that turn or a new one. A person's own message
- * makes the turn theirs too: an orchestrated instruction never cuts it short from then on.
+ * or cannot take it, the message is not lost: a Planner that is idle by then starts a turn for it,
+ * and otherwise it waits in line, where it would have been had it been sent then, for a turn of
+ * its own. It resolves with whether the message reached a turn, or waits durably for one. An
+ * instruction its turn may have taken, because the turn's session did not confirm the message, is
+ * never given again, to that turn or a new one. A person's own message makes the turn theirs too:
+ * an orchestrated instruction never cuts it short from then on.
  */
 function give(context: Room, message: Given): Promise<Reached> {
 	let { chat } = context;
 	let way = chat.steering;
 	if (way && !message.orchestrated) chat.answering ??= message.handle;
-	let given = chat.giving.then(() => deliver(context, message, way));
+	// Until it is known to have reached the turn, or gone into line, nothing that came after it may
+	// start: it may yet need a turn of its own, ahead of them.
+	chat.givingCount = (chat.givingCount ?? 0) + 1;
+	let counted = true;
+	let uncount = () => {
+		if (!counted) return false;
+		counted = false;
+		chat.givingCount = Math.max(0, (chat.givingCount ?? 1) - 1);
+		return true;
+	};
+	let given = chat.giving.then(() => deliver(context, message, way, uncount)).finally(() => {
+		if (uncount() && !chat.givingCount) moveOn(context);
+	});
 	chat.giving = given.then(() => {}, () => {});
 	return given;
 }
 
-/** Whether the message reached a turn: the running one took it, or one started for it. */
+/** Starts what the messages being given held back, once none is any more. */
+function moveOn(context: Room): void {
+	let { chat } = context;
+	if (chat.closed || startsHeld || chat.lining || chat.givingCount) return;
+	if (!chat.busy && !chat.starting && (chat.queue.length > 0 || chat.waiting.length > 0)) {
+		void drain(context);
+	}
+}
+
+/**
+ * Whether the message reached a turn: the running one took it, or one started for it, or it waits
+ * in line. `uncount` lets go of its hold on what comes after it, as it falls through to either.
+ */
 async function deliver(
 	context: Room,
 	message: Given,
 	way: Steering | undefined,
+	uncount: () => boolean,
 ): Promise<Reached> {
 	let { chat } = context;
 	let session = await way?.ready;
@@ -1554,9 +1641,15 @@ async function deliver(
 			return "reached";
 		} catch (err) {
 			console.error("[chat] a message could not be given to the running turn:", err);
-			if (sent && message.invoked) return "unknown";
+			// Its machine may have taken it without saying so: it is never given or started again, so
+			// nothing is read twice, and Chat says it may not have been read.
+			if (sent) {
+				if (!message.invoked) await unconfirmed(context, message.entry);
+				return "unknown";
+			}
 		}
 	}
+	uncount();
 	if (chat.closed) return "unread";
 	if (!occupied(chat)) {
 		startRun(
@@ -1570,31 +1663,78 @@ async function deliver(
 				entryId: message.entry,
 				userId: message.userId,
 				...(message.focus ? { focus: message.focus } : {}),
+				...(message.orchestrated ? { orchestrated: message.orchestrated.source } : {}),
 			},
 			message.references,
 		);
 		return "reached";
 	}
-	await notRead(context, message.handle);
-	return "unread";
-}
-
-async function notRead(context: Room, handle: string): Promise<void> {
-	if (context.chat.closed) return;
-	await postNotice(context, unread(handle), undefined, ulid()).catch(err =>
-		console.error("[chat] could not say that a message was not read:", err)
-	);
-}
-
-/** What Chat says of a message Chopin did not read. */
-function unread(handle: string): string {
-	return `${PLANNER_NAME} did not read @${handle}'s message. Send it again to ask.`;
+	let entry = chat.entries.find(value => value.id === message.entry);
+	if (!entry) return "unread";
+	let item: Queued = {
+		entry: entry.id,
+		handle: message.handle,
+		text: message.text,
+		...(message.references?.length ? { references: message.references } : {}),
+		userId: message.userId,
+		...(context.claimantSessionId ? { sessionId: context.claimantSessionId } : {}),
+		...(message.focus ? { focus: message.focus } : {}),
+		...(message.orchestrated ? { orchestrated: message.orchestrated } : {}),
+		...(message.invoked ? { invoked: true as const } : {}),
+	};
+	await lineUpSaved(context, entry, item);
+	return "reached";
 }
 
 /**
- * Whether an instruction reached a turn: its own turn started, or the person's turn running took
- * it (`reached`); neither, and none will (`unread`); or it was given to the running turn, whose
- * session did not confirm taking it (`unknown`), so it may have been read and is never given again.
+ * Puts a message already saved in the transcript in line at once, where it goes among those
+ * waiting, then saves its place: nothing that comes after it can start ahead of it meanwhile. One
+ * whose place could not be saved still waits in this process.
+ */
+async function lineUpSaved(context: Room, entry: Wire.Entry, item: Queued): Promise<void> {
+	let { chat } = context;
+	if (chat.closed) return;
+	lineUp(context, entry, item);
+	joinLine(context, item);
+	announce(context.server, context.room, entry);
+	try {
+		await context.persist();
+	} catch (err) {
+		console.error("[chat] could not save a message's place in line:", err);
+	}
+}
+
+/**
+ * Marks a message given to the running turn, whose machine did not confirm taking it, as one that
+ * may not have been read, saved and shown to everyone; its sender can send it again.
+ */
+async function unconfirmed(context: Room, id: string): Promise<void> {
+	let { chat, room, server } = context;
+	let entry = chat.entries.find(value => value.id === id);
+	if (!entry || chat.closed) return;
+	entry.unconfirmed = true;
+	announce(server, room, entry);
+	await context.persist().catch(err =>
+		console.error("[chat] could not save that a message may not have been read:", err)
+	);
+}
+
+/** Why a message waiting in line is let go when its sender can no longer edit the document. */
+const NO_ACCESS = "its sender can no longer edit this document.";
+
+/** Why the messages waiting in line are let go when their document is archived. */
+export const ARCHIVED = "this document was archived.";
+
+/** What Chat says of a message Chopin will not read, and why. */
+function unread(handle: string, reason: string): string {
+	return `${PLANNER_NAME} did not read @${handle}'s message: ${reason}`;
+}
+
+/**
+ * Whether an instruction reached a turn: its own turn started, the person's turn running took it,
+ * or it waits in line for a turn of its own, saved there (`reached`); none of those, and none will
+ * (`unread`); or it was given to the running turn, whose session did not confirm taking it
+ * (`unknown`), so it may have been read and is never given again.
  */
 export type Reached = "reached" | "unread" | "unknown";
 
@@ -1606,9 +1746,9 @@ export type InvokedEntry = {
 	 */
 	entryId: string;
 	/**
-	 * Told once, after `invoke` answers nothing, whether the instruction reached a turn. A turn it
-	 * waits behind can end first, and a stopping process or a closing Chat starts none, so either
-	 * can leave it unread. Never told when `invoke` refuses.
+	 * Told once, after `invoke` answers nothing, whether the instruction reached a turn, or waits in
+	 * line for one, saved there. One given to a turn whose session is still opening can be left
+	 * unread by a Chat that closes first. Never told when `invoke` refuses.
 	 */
 	delivered?: (outcome: Reached) => void;
 	/** Set when another document's orchestration sent the instruction. */
@@ -1657,14 +1797,17 @@ export type Placed =
  * verifies it before anything is posted and remembers it for the channel. With a
  * `notice`, an automatic follow-up, Chat shows that notice instead of a message
  * and the text goes to the Planner alone, as for any other instruction. While a turn
- * runs, a message is given to it when its harness takes input mid-run, and an instruction
- * that needs a turn of its own is refused: nothing is held for later. An orchestrated instruction
- * that interrupts (`invoked.orchestrated.interrupt`) is never given to a running turn: see `place`.
+ * runs, a message is given to it when its harness takes input mid-run and nothing waits in line;
+ * otherwise it waits in line, saved there, as a person's message does, and `settled` runs once its
+ * own turn has ended. An automatic follow-up needs a turn of its own and is refused while one runs.
+ * An orchestrated instruction that interrupts (`invoked.orchestrated.interrupt`) is never given to
+ * a running turn: see `place`.
  *
- * It answers nothing (`undefined`) once the instruction's turn has started, or the message has been
- * handed to the person's turn running or to its own turn waiting behind a job; `invoked.delivered`
- * then hears whether it reached a turn. A turn it starts holds the Chat from before its entry is
- * saved, so no other turn takes the Chat meanwhile.
+ * It answers nothing (`undefined`) once the instruction's turn has started, it has been handed to
+ * the turn running, or it waits in line; `invoked.delivered` then hears whether it reached a turn.
+ * A turn it starts holds the Chat from before its entry is saved, so no other turn takes the Chat
+ * meanwhile. A stopping process keeps nothing new and answers `planner-unavailable`, so its caller
+ * asks the next one.
  */
 export async function invoke(
 	context: Room,
@@ -1681,6 +1824,7 @@ export async function invoke(
 	| "planner-not-attached"
 	| "planner-owner-unavailable"
 	| "planner-busy"
+	| "queue-full"
 	| "checkout-unverified"
 	| undefined
 > {
@@ -1747,51 +1891,105 @@ export async function invoke(
 			waiter?.tell("reached");
 			return undefined;
 		}
-		// A background job gives way to a person's instruction, as to their message.
-		let preempts = preemptible(chat);
-		let running = !preempts && occupied(chat);
-		let interrupt = invoked.orchestrated?.interrupt;
-		if (running && interrupt) {
-			// A stopping process starts no turn: its caller asks again, of the next one.
-			if (startsHeld) return "planner-unavailable" as const;
-			if (full(chat)) return "planner-busy" as const;
-		} else if (running && !canSteer(context)) {
-			refusedWhileRunning(context);
-			return "planner-busy" as const;
+		// An instruction already posted by an earlier call that waits in line, or whose turn started
+		// from it, is not started again: it reached, or will reach, a turn of its own.
+		if (posted?.queued) {
+			if (verified) rememberCheckout(room, verified);
+			awaiting(chat, invoked.delivered)?.tell("reached");
+			settled?.();
+			return undefined;
 		}
-		let reserved = !preempts && !running;
-		if (reserved) reserve();
-		let entry = posted;
-		if (!entry) {
-			let fresh: Wire.Entry = {
-				id: invoked.entryId,
-				author: { kind: "member", handle: user.login },
+		let interrupt = invoked.orchestrated?.interrupt;
+		let idle = !occupied(chat);
+		// An orchestrated instruction that interrupts is never given to a turn mid-run.
+		let steer = !idle && !interrupt && canSteer(context) && chat.queue.length === 0
+			&& !chat.lining;
+		if (!idle && !steer) {
+			// A stopping process starts no turn and keeps nothing new: its caller asks again, of the
+			// next one.
+			if (startsHeld) return "planner-unavailable" as const;
+			if (chat.queue.length >= MAX_QUEUED_MESSAGES) return "queue-full" as const;
+		}
+		if (idle) reserve();
+		let source = invoked.orchestrated
+			? { source: invoked.orchestrated.source, from: invoked.orchestrated.from }
+			: undefined;
+		let item: Queued | undefined = !idle && !steer
+			? {
+				entry: invoked.entryId,
+				handle: user.login,
 				text,
-				ts: now(),
-			};
-			appendEntries(chat, fresh);
-			try {
-				await context.persist();
-			} catch (error) {
-				chat.entries = chat.entries.filter(value => value !== fresh);
-				if (reserved) unreserve();
-				throw error;
+				userId: user.id,
+				...(context.claimantSessionId ? { sessionId: context.claimantSessionId } : {}),
+				...(focus ? { focus } : {}),
+				...(source ? { orchestrated: source } : {}),
+				invoked: true,
 			}
-			if (chat.closed) return "planner-unavailable" as const;
-			// The caller has no socket in the room, so nothing else has told it who they are.
-			introduce(server, room, { login: user.login, avatarUrl: user.avatarUrl });
-			announce(server, room, fresh);
-			entry = fresh;
+			: undefined;
+		let entry = posted;
+		// Nothing starts ahead of a message while it is saved to wait in line.
+		if (item) chat.lining = (chat.lining ?? 0) + 1;
+		let lined = !!item;
+		try {
+			if (!entry) {
+				let fresh: Wire.Entry = {
+					id: invoked.entryId,
+					author: { kind: "member", handle: user.login },
+					text,
+					ts: now(),
+				};
+				if (item) lineUp(context, fresh, item);
+				appendEntries(chat, fresh);
+				try {
+					await context.persist();
+				} catch (error) {
+					chat.entries = chat.entries.filter(value => value !== fresh);
+					if (idle) unreserve();
+					throw error;
+				}
+				entry = fresh;
+			} else if (item) {
+				lineUp(context, entry, item);
+				try {
+					await context.persist();
+				} catch (error) {
+					leave(entry);
+					delete entry.queued;
+					throw error;
+				}
+			}
+		} catch (error) {
+			if (lined) {
+				lined = false;
+				unline(context);
+			}
+			throw error;
+		} finally {
+			if (lined) chat.lining = Math.max(0, (chat.lining ?? 1) - 1);
 		}
 		if (chat.closed) return "planner-unavailable" as const;
-		// A job that ended while the entry was saved leaves nothing to give way: a process that is
-		// stopping starts no turn, and the caller asks again, of the next one.
-		if (preempts && startsHeld && !chat.busy && !chat.starting) {
-			return "planner-unavailable" as const;
-		}
+		// The caller has no socket in the room, so nothing else has told it who they are.
+		if (!posted) introduce(server, room, { login: user.login, avatarUrl: user.avatarUrl });
 		if (verified) rememberCheckout(room, verified);
 		let waiter = awaiting(chat, invoked.delivered);
-		if (running && !interrupt) {
+		// A turn it was to be given to may have ended while it was saved, and messages sent before it
+		// may have gone into line meanwhile: it goes behind them.
+		if (steer && (chat.queue.length > 0 || chat.lining)) {
+			let behind: Queued = {
+				entry: entry.id,
+				handle: user.login,
+				text,
+				userId: user.id,
+				...(context.claimantSessionId ? { sessionId: context.claimantSessionId } : {}),
+				...(focus ? { focus } : {}),
+				...(source ? { orchestrated: source } : {}),
+				invoked: true,
+				...(settled ? { settled } : {}),
+			};
+			await lineUpSaved(context, entry, behind);
+			waiter?.tell("reached");
+		} else if (steer) {
+			announce(server, room, entry);
 			let given = give(context, {
 				entry: entry.id,
 				handle: user.login,
@@ -1799,25 +1997,37 @@ export async function invoke(
 				...(focus ? { focus } : {}),
 				userId: user.id,
 				invoked: true,
-				...(invoked.orchestrated ? { orchestrated: true as const } : {}),
+				...(source ? { orchestrated: source } : {}),
 				...(waiter ? { waiter } : {}),
 			});
 			void given.then(outcome => waiter?.tell(outcome), () => waiter?.tell("unread"));
 			if (settled) void given.finally(settled).catch(() => {});
-		} else {
+		} else if (item) {
+			// It waits in line, saved there, which is as good as reaching a turn: it starts one of its
+			// own once those ahead of it have ended, and the line keeps the room open meanwhile.
 			let started = Promise.withResolvers<boolean>();
-			let asked: Parameters<typeof run> = [
+			if (interrupt) item.delivered = began => started.resolve(began);
+			// Its caller's hold on the room is let go once its own turn has ended.
+			if (settled) item.settled = settled;
+			if (interrupt) interrupt(place(context, item, invoked.orchestrated!, started.promise));
+			else joinLine(context, item);
+			announce(server, room, entry);
+			waiter?.tell("reached");
+		} else {
+			if (!posted) announce(server, room, entry);
+			let started = Promise.withResolvers<boolean>();
+			startRun(
 				{ ...context, invokedBy: user.id },
 				user.login,
 				text,
 				undefined,
 				context.claimantSessionId,
-				reserved,
+				true,
 				{
 					entryId: entry.id,
 					userId: user.id,
 					...(focus ? { focus } : {}),
-					...(invoked.orchestrated ? { orchestrated: invoked.orchestrated.source } : {}),
+					...(source ? { orchestrated: source.source } : {}),
 					...(waiter || interrupt
 						? {
 							delivered: (began: boolean) => {
@@ -1828,15 +2038,9 @@ export async function invoke(
 						: {}),
 				},
 				[],
-			];
-			if (running) interrupt!(place(context, asked, invoked.orchestrated!, started.promise));
-			else {
-				if (preempts) preempt(context, asked);
-				else startRun(...asked);
-				interrupt?.({ kind: "next", interrupted: false, started: started.promise });
-			}
-			// Started here, or by the turn it preempted, stopped or waits behind as that ends, so this
-			// promise holds this turn (and the waiting turns it starts).
+			);
+			interrupt?.({ kind: "next", interrupted: false, started: started.promise });
+			// Started here, so this promise holds this turn (and the waiting turns it starts).
 			let turn = chat.running;
 			if (settled) {
 				if (turn) void turn.finally(settled).catch(() => {});
@@ -2108,8 +2312,8 @@ async function processSend(
 		return;
 	}
 
-	// Nothing a person sends is held: with no machine to take it (none attached, or its machine
-	// away) the message is refused, saying so.
+	// With no machine to take it (none attached, or its machine away) the message is refused, saying
+	// so; one already waiting in line waits for the machine.
 	let unattached = await context.plannerNotAttached?.();
 	if (unattached) return fail(ws, msg.rid, unattached, "planner-not-attached");
 	let noAccount = await context.aiAccount?.(ws.data.principalId);
@@ -2117,123 +2321,17 @@ async function processSend(
 	if (chat.closed) return refuseClosed(ws, msg.rid);
 
 	chat.initiative?.cancel();
-	// A person goes ahead of an orchestrated instruction waiting to start next.
-	if (!startsHeld) makeWay(chat);
-	let preempts = preemptible(chat);
-	if (preempts || windingDown(chat)) {
-		// A background job gives way, and a turn being stopped or finishing ends anyway: the person's
-		// turn starts once it has wound down.
-		let bindFailure = await bindAttachments?.();
-		if (bindFailure) return fail(ws, msg.rid, bindFailure.refusal, bindFailure.code);
-		let entry: MemberEntry = {
-			id: requestId,
-			author: { kind: "member", handle },
-			text,
-			ts: now(),
-			...(references?.length ? { references } : {}),
-			...withAttachments,
-			delivery: savedDelivery,
-		};
-		appendEntries(chat, entry);
-		try {
-			await context.persist();
-		} catch {
-			chat.entries = chat.entries.filter(value => value.id !== entry.id);
-			return fail(ws, msg.rid, "could not save message", PASSING);
-		}
-		reply(ws, msg.rid, { kind: "chat:send", ts: 0, id: entry.id });
-		if (chat.closed) return;
-		announce(server, room, entry);
-		// One of Chopin's own turns may have begun while the message was saved: it takes it.
-		if (!preempts && canSteer(context)) {
-			void give(context, {
-				entry: entry.id,
-				handle,
-				text,
-				...(references?.length ? { references } : {}),
-				...(focus ? { focus } : {}),
-				userId: ws.data.principalId,
-			});
-		} else {
-			preempt(context, [
-				context,
-				handle,
-				text,
-				undefined,
-				context.claimantSessionId,
-				false,
-				{ entryId: entry.id, userId: ws.data.principalId, ...(focus ? { focus } : {}) },
-				references ?? [],
-			]);
-		}
-		context.memberMessagePersisted?.(entry, context.claimantSessionId);
-		return;
+	// A turn that takes messages mid-run is given this one, unless messages already wait in line:
+	// they were sent first, and this one waits behind them.
+	let steer = canSteer(context) && chat.queue.length === 0 && !chat.lining;
+	let idle = !occupied(chat);
+	// A process that is stopping starts no turn and keeps nothing new, and says nothing: the browser
+	// sends the message again, with the same request id, to the next one. A turn still running that
+	// takes messages is given it, as the process waits for that turn before it hands over.
+	if (startsHeld && !steer) return refuseClosed(ws, msg.rid);
+	if (!idle && !steer && chat.queue.length >= MAX_QUEUED_MESSAGES) {
+		return fail(ws, msg.rid, QUEUE_FULL, "queue-full");
 	}
-	if (chat.busy || chat.starting) {
-		// A person's turn waits to start behind the one holding the Chat: the message is given to it
-		// once it can take one.
-		let following = !canSteer(context) && !!chat.preempting && !!context.steers?.();
-		if (!canSteer(context)) {
-			// A stopping process starts no turn, and says nothing: the browser sends the message again
-			// to the next one. A turn that is still running on a harness that takes no input mid-run is
-			// refused as usual, since the process waits for that turn before it hands over.
-			if (
-				chat.closed
-				|| (
-					startsHeld
-					&& (!chat.steering || !!chat.turnController?.signal.aborted || !!chat.preempting)
-				)
-			) {
-				return refuseClosed(ws, msg.rid);
-			}
-			if (!following) {
-				// A harness that takes no input mid-run never will.
-				refusedWhileRunning(context);
-				return fail(
-					ws,
-					msg.rid,
-					chat.preempting ? CANNOT_STEER_STARTING_TURN : CANNOT_STEER,
-					chat.preempting ? "planner-starting" : "planner-busy",
-				);
-			}
-		}
-		let bindFailure = await bindAttachments?.();
-		if (bindFailure) return fail(ws, msg.rid, bindFailure.refusal, bindFailure.code);
-		let entry: MemberEntry = {
-			id: requestId,
-			author: { kind: "member", handle },
-			text,
-			ts: now(),
-			...(references?.length ? { references } : {}),
-			...withAttachments,
-			delivery: savedDelivery,
-		};
-		appendEntries(chat, entry);
-		try {
-			await context.persist();
-		} catch {
-			chat.entries = chat.entries.filter(value => value.id !== entry.id);
-			return fail(ws, msg.rid, "could not save message", PASSING);
-		}
-		reply(ws, msg.rid, { kind: "chat:send", ts: 0, id: entry.id });
-		if (chat.closed) return;
-		announce(server, room, entry);
-		context.memberMessagePersisted?.(entry, context.claimantSessionId);
-		let given: Given = {
-			entry: entry.id,
-			handle,
-			text,
-			...(references?.length ? { references } : {}),
-			...(focus ? { focus } : {}),
-			userId: ws.data.principalId,
-		};
-		if (following && chat.preempting) (chat.following ??= []).push(given);
-		else void give(context, given);
-		return;
-	}
-	// A process that is stopping starts no turn, and says nothing: the browser sends the message
-	// again to the next one, with the same request id.
-	if (startsHeld) return refuseClosed(ws, msg.rid);
 
 	let bindFailure = await bindAttachments?.();
 	if (bindFailure) return fail(ws, msg.rid, bindFailure.refusal, bindFailure.code);
@@ -2246,32 +2344,85 @@ async function processSend(
 		...withAttachments,
 		delivery: savedDelivery,
 	};
-	// The turn holds the Chat from here; people are told it is running once the machine has its prompt.
-	chat.busy = true;
-	chat.turn = begin(handle, chat.entries.length + 1);
+	let item: Queued | undefined;
+	if (idle) {
+		// The turn holds the Chat from here; people are told it is running once the machine has its
+		// prompt.
+		chat.busy = true;
+		chat.turn = begin(handle, chat.entries.length + 1);
+	} else if (!steer) {
+		// No turn can take it now: it waits in line, saved with its place, for a turn of its own.
+		item = {
+			entry: entry.id,
+			handle,
+			text,
+			...(references?.length ? { references } : {}),
+			userId: ws.data.principalId,
+			...(context.claimantSessionId ? { sessionId: context.claimantSessionId } : {}),
+			...(focus ? { focus } : {}),
+		};
+		lineUp(context, entry, item);
+		// Nothing starts ahead of it while it is saved.
+		chat.lining = (chat.lining ?? 0) + 1;
+	}
 	appendEntries(chat, entry);
 	try {
 		await context.persist();
 	} catch {
 		chat.entries = chat.entries.filter(value => value.id !== entry.id);
-		chat.busy = false;
-		chat.turn = undefined;
-		state(chat, server, room);
+		if (item) unline(context);
+		if (idle) {
+			chat.busy = false;
+			chat.turn = undefined;
+			state(chat, server, room);
+		}
 		return fail(ws, msg.rid, "could not save message", PASSING);
+	}
+	// In line before it is shown, so it is shown where it stands.
+	if (item) {
+		chat.lining = (chat.lining ?? 1) - 1;
+		if (!chat.closed) joinLine(context, item);
 	}
 	reply(ws, msg.rid, { kind: "chat:send", ts: 0, id: entry.id });
 	if (chat.closed) return;
+	// A turn it was to be given to may have ended while it was saved, and messages sent before it
+	// may have gone into line meanwhile: it goes behind them.
+	if (!idle && !item && (chat.queue.length > 0 || chat.lining)) {
+		item = {
+			entry: entry.id,
+			handle,
+			text,
+			...(references?.length ? { references } : {}),
+			userId: ws.data.principalId,
+			...(context.claimantSessionId ? { sessionId: context.claimantSessionId } : {}),
+			...(focus ? { focus } : {}),
+		};
+		await lineUpSaved(context, entry, item);
+		context.memberMessagePersisted?.(entry, context.claimantSessionId);
+		return;
+	}
 	announce(server, room, entry);
-	startRun(
-		context,
-		handle,
-		text,
-		undefined,
-		context.claimantSessionId,
-		true,
-		{ entryId: entry.id, userId: ws.data.principalId, ...(focus ? { focus } : {}) },
-		references,
-	);
+	if (idle) {
+		startRun(
+			context,
+			handle,
+			text,
+			undefined,
+			context.claimantSessionId,
+			true,
+			{ entryId: entry.id, userId: ws.data.principalId, ...(focus ? { focus } : {}) },
+			references,
+		);
+	} else if (!item) {
+		void give(context, {
+			entry: entry.id,
+			handle,
+			text,
+			...(references?.length ? { references } : {}),
+			...(focus ? { focus } : {}),
+			userId: ws.data.principalId,
+		});
+	}
 	context.memberMessagePersisted?.(entry, context.claimantSessionId);
 }
 
@@ -2348,7 +2499,9 @@ async function processRetry(
 		focus = { channelId: child.id, title: child.title };
 	}
 	if (chat.closed) return refuseClosed(ws, rid);
-	if (chat.busy || chat.starting) return fail(ws, rid, `${PLANNER_NAME} is already replying`);
+	if (chat.busy || chat.starting || chat.queue.length > 0) {
+		return fail(ws, rid, `${PLANNER_NAME} is already replying`);
+	}
 	// A process that is stopping starts no turn, and says nothing: the browser may ask the next one.
 	if (startsHeld) return refuseClosed(ws, rid);
 	// Read again: the transcript may have moved on while the machine and the child were checked.
@@ -2388,6 +2541,90 @@ async function processRetry(
 		},
 		request.references,
 	);
+}
+
+/**
+ * Change the words of one's own message while it waits in line, keeping its place, or take it out
+ * of the line and the transcript. Only its sender may, and only until its turn starts. Serialized
+ * with sends, so an edit never races the message's own acceptance.
+ */
+export function editQueued(
+	context: Room,
+	ws: Socket,
+	msg: Request<Wire.EditQueued> | Request<Wire.CancelQueued>,
+): Promise<void> {
+	let { chat } = context;
+	let process = () =>
+		processQueued(context, ws, msg).catch(err => {
+			console.error("[chat] a waiting message could not be changed:", err);
+			fail(ws, msg.rid, "could not change the message", PASSING);
+		});
+	let completed = chat.sending.then(process, process);
+	chat.sending = completed.then(() => {}, () => {});
+	return completed;
+}
+
+async function processQueued(
+	context: Room,
+	ws: Socket,
+	msg: Request<Wire.EditQueued> | Request<Wire.CancelQueued>,
+): Promise<void> {
+	let { chat, room, server } = context;
+	let message = (msg as { message?: unknown }).message;
+	if (typeof message !== "string" || !message || message.length > 128) {
+		return fail(ws, msg.rid, "invalid message id");
+	}
+	if (chat.closed) return refuseClosed(ws, msg.rid);
+	let item = chat.queue.find(waiting => waiting.entry === message);
+	let entry = chat.entries.find(value => value.id === message);
+	if (!item || !entry) return fail(ws, msg.rid, "this message is no longer waiting");
+	if (item.userId !== ws.data.principalId) {
+		return fail(ws, msg.rid, "only the person who sent a message can change it");
+	}
+	if (msg.kind === "chat:cancel-queued") {
+		let before = chat.entries;
+		let at = chat.queue.indexOf(item);
+		chat.queue.splice(at, 1);
+		takeOut(chat, [message]);
+		try {
+			await context.persist();
+		} catch {
+			let added = chat.entries.filter(value => !before.includes(value));
+			chat.entries = [...before, ...added];
+			chat.queue.splice(Math.min(at, chat.queue.length), 0, item);
+			return fail(ws, msg.rid, "could not take the message out", PASSING);
+		}
+		reply(ws, msg.rid, { kind: "chat:cancel-queued", ts: 0, message });
+		item.delivered?.(false);
+		settleItem(item);
+		broadcast(server, room, { kind: "chat:removed", ts: 0, ids: [message] });
+		reline(context);
+		return;
+	}
+	let words = (msg as { text?: unknown }).text;
+	if (typeof words !== "string") return fail(ws, msg.rid, "invalid message text");
+	if (Buffer.byteLength(words) > MAX_MESSAGE_BYTES) {
+		return fail(ws, msg.rid, "chat message exceeds the 64 KiB limit");
+	}
+	let text = instruction(words.trim());
+	if (!text && !entry.attachments?.length) return fail(ws, msg.rid, "message text is empty");
+	let previous = { text: entry.text, references: entry.references, queued: entry.queued };
+	// Plain words: the references the message was sent with named places in its old words.
+	entry.text = text;
+	delete entry.references;
+	entry.queued = { ...entry.queued!, rev: entry.queued!.rev + 1, edited: now() };
+	try {
+		await context.persist();
+	} catch {
+		entry.text = previous.text;
+		if (previous.references) entry.references = previous.references;
+		entry.queued = previous.queued;
+		return fail(ws, msg.rid, "could not save the message", PASSING);
+	}
+	item.text = text;
+	delete item.references;
+	reply(ws, msg.rid, { kind: "chat:edit-queued", ts: 0, message });
+	announce(server, room, entry);
 }
 
 /** Say something in the transcript without asking the agent for anything. */
@@ -3515,9 +3752,6 @@ async function run(
 	chat.instructedFrom = member?.orchestrated;
 	// One of Chopin's own, which orchestrated instructions stop only so many times in a row.
 	let chopins = !jobTurn && !member && chat.answering === undefined;
-	if (steered) {
-		for (let message of chat.following?.splice(0) ?? []) void give(context, message);
-	}
 	member?.delivered?.(true);
 	try {
 		about?.started?.();
@@ -3977,13 +4211,6 @@ async function run(
 	return drain(context, { job: !!jobTurn, outcome });
 }
 
-/** Lets go of the person's turn waiting to start behind another, which will not start now. */
-function dropPreempting(chat: Chat): void {
-	let turn = chat.preempting;
-	chat.preempting = undefined;
-	turn?.[6]?.delivered?.(false);
-}
-
 /**
  * Holds `delivered` on the Chat until it is told, once, so a Chat that closes before the
  * instruction reaches a turn tells it so.
@@ -4006,24 +4233,24 @@ function awaiting(
 
 /**
  * Closes the Chat: it starts no turn from now. Every way it closes comes here (`close`, and a save
- * that failed), so the turn waiting behind another is let go of and every instruction still
- * waiting to reach a turn hears that it did not, or, if it was steered to a turn that has not
- * confirmed it, that it may have. Returns the transcript's notes that orchestrated instructions
- * waiting to start were not read, for the caller to show.
+ * that failed), so every instruction still waiting to reach a turn it was given to hears that it
+ * did not, or, if it was steered to a turn that has not confirmed it, that it may have. What waits
+ * in line is kept with the transcript, as it was last saved, for the Chat that opens it next
+ * (`resume`): nothing in it is let go. Returns the notes the caller is to show, which are none.
  */
 function shut(chat: Chat): Wire.Entry[] {
 	chat.closed = true;
-	let notes = dropInstructions(chat);
-	dropPreempting(chat);
 	// Each leaves the set as it is told, which a Set's iteration allows.
 	for (let waiter of chat.deliveries ?? []) waiter.tell(waiter.sent ? "unknown" : "unread");
-	return notes;
+	for (let item of chat.queue) settleItem(item);
+	unhold(chat);
+	return [];
 }
 
 /**
- * Starts the next of Chopin's own waiting turns, if one may start. Called when a turn has ended
- * (`ended` says how) and, with none running, when something that held them is over (`ended`
- * absent).
+ * Starts the next turn, if one may start: the first message waiting in line, else the next of
+ * Chopin's own waiting turns. Called when a turn has ended (`ended` says how) and, with none
+ * running, when something that held them is over (`ended` absent).
  */
 async function drain(
 	context: Room,
@@ -4041,36 +4268,114 @@ async function drain(
 	}
 }
 
+/**
+ * Starts the first message waiting in line as a turn of its own, as its sender's request, after
+ * saving that it started, so a restart never starts it twice. One whose sender can no longer edit
+ * the document is let go, saying so, and the next is tried. Says `started`; `empty` when nothing
+ * waits; `held` when no machine can take it now, or the process is stopping: the line waits, saved,
+ * for one (`resume`, or the next process), and nothing starts ahead of it; or `closed` when the
+ * Chat closed as it started.
+ */
+async function startQueued(
+	context: Room,
+	ended?: { job: boolean; outcome: JobOutcome | undefined },
+): Promise<"started" | "empty" | "held" | "closed"> {
+	let { chat, room, server } = context;
+	while (chat.queue.length > 0) {
+		let item = chat.queue[0]!;
+		let entry = chat.entries.find(value => value.id === item.entry);
+		if (!entry) {
+			chat.queue.shift();
+			reline(context);
+			continue;
+		}
+		// A person's message still being saved goes ahead of an orchestrated instruction.
+		if (item.orchestrated && chat.lining) return "held";
+		if (await context.plannerNotAttached?.()) return "held";
+		let writes = await context.writes?.(item.userId, item.sessionId).catch(() => undefined);
+		if (chat.closed) return "closed";
+		if (startsHeld) return "held";
+		// Edited, taken out or started by another call meanwhile: the line is read again.
+		if (chat.queue[0] !== item) continue;
+		chat.queue.shift();
+		if (writes === false) {
+			leave(entry);
+			announce(server, room, entry);
+			item.delivered?.(false);
+			settleItem(item);
+			reline(context);
+			await postNotice(context, unread(item.handle, NO_ACCESS), undefined, ulid()).catch(err =>
+				console.error("[chat] could not say that a waiting message was not read:", err)
+			);
+			continue;
+		}
+		leave(entry, now());
+		reline(context);
+		try {
+			await context.persist();
+		} catch (err) {
+			// The line as last saved still holds it, so the Chat that opens it next starts it.
+			console.error("[chat] could not save that a waiting message started:", err);
+			item.delivered?.(false);
+			settleItem(item);
+			stopAfterPersistenceFailure(chat, server, room);
+			return "closed";
+		}
+		if (chat.closed) return "closed";
+		announce(server, room, entry);
+		// Its own request, read as it was sent: an MCP caller's or another document's instruction as
+		// written, a person's message as theirs.
+		let { invokedBy: _invokedBy, draft: _draft, ...shared } = context;
+		let turnContext: Room = {
+			...shared,
+			...(item.invoked || item.orchestrated ? { invokedBy: item.userId } : {}),
+		};
+		let turn = [
+			turnContext,
+			item.handle,
+			item.text,
+			undefined,
+			item.sessionId,
+			false,
+			{
+				entryId: item.entry,
+				userId: item.userId,
+				...(item.focus ? { focus: item.focus } : {}),
+				...(item.orchestrated ? { orchestrated: item.orchestrated.source } : {}),
+				...(item.delivered ? { delivered: item.delivered } : {}),
+			},
+			item.references ?? [],
+		] as const;
+		// The turn marks the Chat busy as it begins, which ends the wait to start.
+		chat.starting = false;
+		if (ended) await run(...turn).finally(() => settleItem(item));
+		else {
+			startRun(...turn);
+			if (chat.running) void chat.running.finally(() => settleItem(item)).catch(() => {});
+			else settleItem(item);
+		}
+		return "started";
+	}
+	return "empty";
+}
+
 async function startNext(
 	context: Room,
 	ended?: { job: boolean; outcome: JobOutcome | undefined },
 ): Promise<void> {
 	let { chat, room, server } = context;
-	// A person's turn that preempted a job goes first.
-	let preempting = chat.preempting;
-	chat.preempting = undefined;
-	if (startsHeld) {
-		// Orchestrated instructions waiting behind a person's request are kept no more than the
-		// person's own turn waiting to start: each is said to be unread.
-		let instructions = chat.waiting.filter(waiting => waiting.member);
-		chat.waiting = chat.waiting.filter(waiting => !waiting.member);
-		preempting?.[6]?.delivered?.(false);
-		for (let waiting of instructions) waiting.member?.delivered?.(false);
-		let unread = [
-			...preempting
-				? [preempting[1], ...(chat.following?.splice(0) ?? []).map(given => given.handle)]
-				: [],
-			...instructions.map(waiting => waiting.handle),
-		];
-		for (let handle of unread) await notRead(context, handle);
-	}
-	if (preempting && !startsHeld) {
-		chat.starting = false;
-		if (ended) await run(...preempting);
-		else startRun(...preempting);
-		return;
-	}
-	let next = startsHeld ? undefined : pending(chat);
+	// What waits in line goes first: people's messages, then orchestrated instructions. A process
+	// that is stopping starts none of it: the line is saved with the transcript, and the process
+	// that takes over starts it.
+	// Read at once when nothing waits, so a turn that ends with nothing after it settles in the same
+	// step.
+	let line = startsHeld || chat.givingCount
+		? "held"
+		: chat.queue.length === 0
+		? (chat.lining ? "held" : "empty")
+		: await startQueued(context, ended);
+	if (line === "started" || line === "closed") return;
+	let next = line === "held" ? undefined : pending(chat);
 	if (next) {
 		if (next.job) chat.handoffJob = next.job;
 		try {
@@ -4091,21 +4396,19 @@ async function startNext(
 			// Settled while its handoff save was pending: it never runs, and the next one is tried.
 			return startNext(context, ended);
 		}
-		if (chat.preempting) {
-			// A person asked while it was handed the Chat: it waits behind their turn.
+		if (chat.queue.length > 0) {
+			// A person asked while it was handed the Chat: it waits behind the line.
 			chat.waiting.unshift(next);
 			return startNext(context, ended);
 		}
-		// An orchestrated instruction runs as its person's request, as it would have at once.
-		let turnContext = { ...context, ...(next.member ? { invokedBy: next.member.userId } : {}) };
 		let turn = [
-			turnContext,
+			context,
 			next.handle,
 			next.text,
 			next,
 			claimantOf(context, next),
 			false,
-			next.member,
+			undefined,
 			undefined,
 			next.job,
 		] as const;
@@ -4126,6 +4429,7 @@ async function startNext(
 	chat.acting = undefined;
 	chat.actingChannel = undefined;
 	(ended.job ? jobState : state)(chat, server, room);
+	unhold(chat);
 	// A pre-start availability deferral must wait for a real owner or queue change.
 	if (context.ownerAvailable && !chat.closed && ended.outcome?.status !== "deferred") {
 		void context.ownerAvailable().catch(() => {});
@@ -4879,7 +5183,6 @@ export async function close(chat: Chat): Promise<void> {
 		chat.handoffJob = undefined;
 	}
 	chat.waiting = [];
-	chat.following = undefined;
 	chat.turnController?.abort();
 	chat.referenceCache.clear();
 	chat.bootstrapEntries = undefined;

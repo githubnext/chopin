@@ -505,6 +505,18 @@ export class MemoryStorage implements StorageAdapter {
 		replace: input => this.#replace(input),
 		checkpoint: input => this.#checkpoint(input),
 		dropChildConversations: lease => this.#dropChildConversations(lease),
+		waitingChats: async () =>
+			[...this.#channels.values()]
+				.filter(channel => !channel.archivedAt && !channel.parentChannelId)
+				.filter(channel => {
+					let sidecar = this.#sidecars.get(channel.id) as { transcript?: unknown } | null;
+					return Array.isArray(sidecar?.transcript)
+						&& sidecar.transcript.some(entry =>
+							!!entry && typeof entry === "object" && Object.hasOwn(entry, "waits")
+						);
+				})
+				.map(channel => channel.id)
+				.sort(),
 	};
 
 	readonly #jobs = new MemoryBackgroundJobStore({

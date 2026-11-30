@@ -1,7 +1,8 @@
 /**
  * A keyed `invoke_planner` call records its start, and answers success, only once the instruction
- * reached a turn: its own turn started, or the person's turn running took it. A hand-off that a
- * turn ending, a Stop or a stopping process leaves unread is refused, and a retry delivers it.
+ * reached a turn (its own turn started, or the person's turn running took it) or waits in line for
+ * one, saved there. A hand-off a turn ending or a Stop leaves untaken waits in line; one a closing
+ * Chat leaves untaken is refused, and a retry delivers it.
  */
 import { describe, expect, test } from "bun:test";
 
@@ -50,7 +51,7 @@ function keyed(h: ReturnType<typeof harness>, instruction: string) {
 	};
 }
 
-test("an instruction waiting behind a job that a stopping process drops is refused, and a retry starts its turn", async () => {
+test("an instruction that waits in line behind a job is answered and recorded at once, a stopping process keeps it, and the next process starts it without a retry posting it again", async () => {
 	let h = harness();
 	let instruction = "Do not lose this instruction.";
 	let call = keyed(h, instruction);
@@ -59,30 +60,30 @@ test("an instruction waiting behind a job that a stopping process drops is refus
 	// The job's own write is under way, so it gives way only once that is done.
 	let write = Promise.withResolvers<void>();
 	h.chat.jobWriting = write.promise;
-	let first = call.invoke();
-	await until(() => !!h.chat.preempting);
+	expect(await call.invoke()).toMatchObject({ kind: "invoked" });
+	expect((await call.record())?.invokedAt).toBeInstanceOf(Date);
+	expect(h.chat.queue.map(item => item.text)).toEqual([instruction]);
 	Chat.holdStarts();
 	try {
 		write.resolve();
 		await job;
 		await until(() => !h.chat.busy);
 		await h.chat.running;
-		expect(await first).toEqual(UNAVAILABLE);
 	} finally {
 		Chat.holdStarts(false);
 	}
-	expect((await call.record())?.invokedAt).toBeUndefined();
 	expect(h.prompts).toHaveLength(1);
+	expect(h.chat.entries.some(entry => /did not read/.test(entry.text))).toBe(false);
 
 	call.restart();
 	expect(await call.invoke()).toMatchObject({ kind: "invoked" });
+	Chat.resume(h.context);
 	await until(() => h.prompts.length === 2);
 	expect(h.prompts[1]).toContain(instruction);
 	expect(call.posted()).toHaveLength(1);
-	expect((await call.record())?.invokedAt).toBeInstanceOf(Date);
 });
 
-test("an instruction whose running turn ends while it is saved, with a job taking the Chat, is refused, and a retry reaches a turn", async () => {
+test("an instruction whose running turn ends while it is saved, with a job taking the Chat, waits in line, and the job gives way to it", async () => {
 	let h = harness();
 	let instruction = "Read my instruction.";
 	let call = keyed(h, instruction);
@@ -104,20 +105,16 @@ test("an instruction whose running turn ends while it is saved, with a job takin
 	await until(() => h.prompts.length === 2);
 	expect(h.chat.backgroundTurn).toBeDefined();
 	resume.resolve();
-	expect(await first).toEqual(UNAVAILABLE);
-	expect((await call.record())?.invokedAt).toBeUndefined();
+	expect(await first).toMatchObject({ kind: "invoked" });
+	expect((await call.record())?.invokedAt).toBeInstanceOf(Date);
 	expect(h.steered).toEqual([]);
-
-	// The job gives way to the retry, whose turn starts as the job's ends.
-	expect(await call.invoke()).toMatchObject({ kind: "invoked" });
 	expect(await job).toMatchObject({ status: "preempted" });
 	await until(() => h.prompts.length === 3);
 	expect(h.prompts[2]).toContain(instruction);
 	expect(call.posted()).toHaveLength(1);
-	expect((await call.record())?.invokedAt).toBeInstanceOf(Date);
 });
 
-test("an instruction is not given to a turn being stopped, and a retry starts its own once that turn ends", async () => {
+test("an instruction is not given to a turn being stopped: it waits in line and starts its own once that turn ends", async () => {
 	let h = harness();
 	let instruction = "Read me before you stop.";
 	let call = keyed(h, instruction);
@@ -160,13 +157,11 @@ test("an instruction is not given to a turn being stopped, and a retry starts it
 	await saving.promise;
 	h.chat.turnController!.abort();
 	resume.resolve();
-	expect(await first).toEqual(UNAVAILABLE);
+	expect(await first).toMatchObject({ kind: "invoked" });
 	expect(steered).toEqual([]);
-	expect((await call.record())?.invokedAt).toBeUndefined();
+	expect(h.chat.queue.map(item => item.text)).toEqual([instruction]);
 
 	gates[0]!.resolve();
-	await until(() => !h.chat.busy);
-	expect(await call.invoke()).toMatchObject({ kind: "invoked" });
 	await until(() => prompts.length === 2);
 	expect(prompts[1]).toContain(instruction);
 	expect(call.posted()).toHaveLength(1);
@@ -205,36 +200,18 @@ async function toldOnShutdown(
 	await shutdown();
 	expect(await first).toEqual(answer);
 	expect(h.chat.deliveries?.size ?? 0).toBe(0);
-	expect(h.chat.preempting).toBeUndefined();
 }
 
-/** Makes the next save that runs while a waiting turn is handed the Chat fail, once let go. */
-function failingHandoff(h: ReturnType<typeof harness>) {
-	let entered = Promise.withResolvers<void>();
-	let release = Promise.withResolvers<void>();
-	let persist = h.context.persist;
-	let blocked = false;
-	h.context.persist = async chat => {
-		if (h.chat.handoffJob && !blocked) {
-			blocked = true;
-			entered.resolve();
-			await release.promise;
-			throw new Error("database temporarily unavailable");
-		}
-		return persist(chat);
-	};
-	return { entered: entered.promise, fail: () => release.resolve() };
-}
-
-test("an instruction waiting behind a job whose last save fails is refused, and a retry is refused rather than kept waiting", async () => {
+test("an instruction waiting in line behind a job whose last save fails was already answered, stays in the line as saved, and a retry posts nothing more", async () => {
 	let h = harness();
-	let call = keyed(h, "Read me after the background job.");
+	let instruction = "Read me after the background job.";
+	let call = keyed(h, instruction);
 	let job = Chat.job(h.context, JOB, "background job", "session");
 	await until(() => h.prompts.length === 1);
 	let write = Promise.withResolvers<void>();
 	h.chat.jobWriting = write.promise;
-	let first = call.invoke();
-	await until(() => !!h.chat.preempting);
+	expect(await call.invoke()).toMatchObject({ kind: "invoked" });
+	let saved = structuredClone(h.chat.entries);
 	h.context.persist = async () => {
 		throw new Error("database temporarily unavailable");
 	};
@@ -242,27 +219,13 @@ test("an instruction waiting behind a job whose last save fails is refused, and 
 	await job;
 	await h.chat.running;
 	expect(h.chat.closed).toBe(true);
-	expect(await first).toEqual(UNAVAILABLE);
-	expect(await call.invoke()).toEqual(UNAVAILABLE);
-	expect((await call.record())?.invokedAt).toBeUndefined();
+	expect(await call.invoke()).toMatchObject({ kind: "invoked" });
+	expect(call.posted()).toHaveLength(1);
+	expect(Chat.restore(saved).queue.map(item => item.text)).toEqual([instruction]);
 	expect(h.chat.deliveries?.size ?? 0).toBe(0);
 });
 
 describe("every way a Chat stops starting turns tells the instructions waiting on it", () => {
-	test("closing the Chat, as an archive or eviction does, with an instruction waiting behind a job", async () => {
-		let h = harness();
-		let call = keyed(h, "Wait for the job.");
-		let job = Chat.job(h.context, JOB, "background job", "session");
-		await until(() => h.prompts.length === 1);
-		let write = Promise.withResolvers<void>();
-		h.chat.jobWriting = write.promise;
-		let first = call.invoke();
-		await until(() => !!h.chat.preempting);
-		await toldOnShutdown(h, first, () => Chat.close(h.chat));
-		write.resolve();
-		await job;
-	});
-
 	test("closing the Chat with an instruction given to a turn whose session is still opening", async () => {
 		let h = harness();
 		let call = keyed(h, "Read this when you can.");
@@ -320,62 +283,27 @@ describe("every way a Chat stops starting turns tells the instructions waiting o
 		expect((await call.record())?.uncertainAt).toBeInstanceOf(Date);
 	});
 
-	test("a job's last save failing", async () => {
-		let h = harness();
-		let call = keyed(h, "Wait for the job.");
-		let job = Chat.job(h.context, JOB, "background job", "session");
-		await until(() => h.prompts.length === 1);
-		let write = Promise.withResolvers<void>();
-		h.chat.jobWriting = write.promise;
-		let first = call.invoke();
-		await until(() => !!h.chat.preempting);
-		await toldOnShutdown(h, first, async () => {
-			h.context.persist = async () => {
-				throw new Error("database temporarily unavailable");
-			};
-			write.resolve();
-			await job;
-			await h.chat.running;
-		});
-		expect(h.chat.closed).toBe(true);
-	});
-
-	test("the save handing a waiting job the Chat failing, with an instruction waiting to go ahead of it", async () => {
-		let h = harness();
-		let call = keyed(h, "Go ahead of the job.");
-		await Chat.send(h.context, socket(), member("@chopin first turn"));
-		await until(() => h.prompts.length === 1);
-		let job = Chat.job(h.context, JOB, "background job", "session");
-		let handoff = failingHandoff(h);
-		h.emit("session.idle");
-		await handoff.entered;
-		let first = call.invoke();
-		await until(() => !!h.chat.preempting);
-		await toldOnShutdown(h, first, async () => {
-			handoff.fail();
-			expect(await job).toMatchObject({ status: "failed" });
-		});
-		expect(h.chat.closed).toBe(true);
-	});
-
-	test("a stopping process letting go of the instruction waiting behind a job", async () => {
-		let h = harness();
-		let call = keyed(h, "Wait for the job.");
-		let job = Chat.job(h.context, JOB, "background job", "session");
-		await until(() => h.prompts.length === 1);
-		let write = Promise.withResolvers<void>();
-		h.chat.jobWriting = write.promise;
-		let first = call.invoke();
-		await until(() => !!h.chat.preempting);
-		Chat.holdStarts();
-		try {
-			await toldOnShutdown(h, first, async () => {
+	test("closing the Chat, or a stopping process, with an instruction waiting in line: its caller was answered as it was saved there, and nothing is left waiting", async () => {
+		for (let stop of ["close", "stopping"] as const) {
+			let h = harness();
+			let call = keyed(h, "Wait for the job.");
+			let job = Chat.job(h.context, JOB, "background job", "session");
+			await until(() => h.prompts.length === 1);
+			let write = Promise.withResolvers<void>();
+			h.chat.jobWriting = write.promise;
+			expect(await call.invoke()).toMatchObject({ kind: "invoked" });
+			expect(h.chat.deliveries?.size ?? 0).toBe(0);
+			if (stop === "close") await Chat.close(h.chat);
+			else Chat.holdStarts();
+			try {
 				write.resolve();
 				await job;
 				await h.chat.running;
-			});
-		} finally {
-			Chat.holdStarts(false);
+			} finally {
+				Chat.holdStarts(false);
+			}
+			expect(h.chat.entries.some(entry => /did not read/.test(entry.text))).toBe(false);
+			expect(Chat.restore(structuredClone(h.chat.entries)).queue).toHaveLength(1);
 		}
 	});
 });

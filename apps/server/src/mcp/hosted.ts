@@ -9,7 +9,7 @@ import {
 
 import { ownOrigin } from "../auth/config";
 import { documentUrl } from "../channels/document-url";
-import { CANNOT_STEER } from "../chat/steering";
+import { CANNOT_STEER, QUEUE_FULL } from "../chat/steering";
 import { notAttachedMessage } from "../harness/remote/attachments";
 import { deterministicChannelId, isChannelId } from "../channels/id";
 import { documentSlug } from "../channels/slug";
@@ -725,6 +725,9 @@ export function hosted(
 						if (code === "planner-busy") {
 							return { kind: "refused", code, message: CANNOT_STEER } as const;
 						}
+						if (code === "queue-full") {
+							return { kind: "refused", code, message: QUEUE_FULL } as const;
+						}
 						if (code) return { kind: "refused", code } as const;
 						return { kind: "invoked", document } as const;
 					};
@@ -1381,6 +1384,8 @@ export function hosted(
 							if (code) {
 								let message = code === "planner-busy"
 									? CANNOT_STEER
+									: code === "queue-full"
+									? QUEUE_FULL
 									: code === "planner-not-attached"
 									? await callbacks.plannerNotAttached?.(
 										created.channel.id,
@@ -1421,6 +1426,7 @@ export function hosted(
 										: "planner-unavailable",
 								refusal: async (code, channel, url) => {
 									if (code === "planner-busy") return CANNOT_STEER;
+									if (code === "queue-full") return QUEUE_FULL;
 									if (code !== "planner-not-attached") return undefined;
 									let fullName = `${channel.repositoryOwner}/${channel.repositoryName}`;
 									return await callbacks.plannerNotAttached?.(channel.id, url, fullName)

@@ -30,7 +30,13 @@ import { EmptyState } from "@chopin/visuals";
 import { deliveryOf, failureOf } from "./delivery";
 import { MessageToolbar } from "./actions/message-toolbar";
 import { ReactionPills, ReactionRefusal } from "./actions/reaction-pills";
-import { DeliveryMark, FailedLine } from "./message-delivery";
+import {
+	DeliveryMark,
+	FailedLine,
+	QueuedEditor,
+	QueuedMark,
+	UnconfirmedLine,
+} from "./message-delivery";
 import { ChatImageDocument, MessageImages } from "./image";
 import { messageMenuActions } from "./message-menu-actions";
 import { ChatLink, MessageMarkdown } from "./markdown";
@@ -335,6 +341,16 @@ function DecisionSystemEntry(
 		: <ActivityLine {...props} />;
 }
 
+/** What one's own message waiting in line for the Planner can have done to it, until its turn starts. */
+export type QueuedActions = {
+	/** Saves new words for it, keeping its place; rejects with the server's reason. */
+	edit: (id: string, text: string) => Promise<void>;
+	/** Takes it out of the line and the transcript. */
+	cancel: (id: string) => void;
+	/** Sends the words of one's own message that may not have been read again, as a new message. */
+	sendAgain: (text: string) => void;
+};
+
 /** A leading @chopin is the Planner address; the prefix is drawn from `to`, so it is not shown twice. */
 let LEADING_MENTION = /^\s*@chopin\b[^\S\n]*/i;
 
@@ -348,6 +364,7 @@ function MessageBody(
 		onDelete,
 		onReact,
 		onRetry,
+		queue,
 		quietFailures,
 		room,
 		...markers
@@ -360,11 +377,14 @@ function MessageBody(
 		onDelete: (id: string) => void;
 		onReact?: (id: string, emoji: string, on: boolean) => void;
 		onRetry: (id: string) => void;
+		queue?: QueuedActions;
 		quietFailures: boolean;
 		room?: string;
 	} & PlanMarkers,
 ) {
 	let host = useRef<HTMLDivElement>(null);
+	// Open while one's own message waiting in line has its words changed, until it is saved.
+	let [editing, setEditing] = useState(false);
 	let toPlanner = message.to === "planner" && message.author.kind === "member";
 	let lead = toPlanner ? LEADING_MENTION.exec(message.text)?.[0].length ?? 0 : 0;
 	let text = toPlanner ? message.text.slice(lead) : message.text;
@@ -387,6 +407,9 @@ function MessageBody(
 		&& (!!threadSummary || threads.canStart)
 		&& !message.streaming && delivery === undefined;
 	let menu = messageMenuActions(message, handle, quietFailures);
+	let changeable = !!queue && menu.edit;
+	// A message that started, or left the line, while it was open is no longer edited.
+	if (editing && !changeable) setEditing(false);
 	let actions = useRef<ToolbarActions>(null!);
 	actions.current = {
 		plain: () => plainTextOf(text, references, toPlanner ? "@chopin" : undefined),
@@ -394,6 +417,8 @@ function MessageBody(
 		delete: () => onDelete(message.id),
 		retry: () => onRetry(message.id),
 		thread: () => threads?.onOpen(message.id),
+		edit: () => setEditing(true),
+		cancel: () => queue?.cancel(message.id),
 	};
 	let shown = withIntents(message.reactions, intents, message.id, handle);
 	let openPicker = useRef<() => void>(undefined);
@@ -453,7 +478,17 @@ function MessageBody(
 							key={markers.sourceDestination.token}
 						/>
 					)}
-					{(text || toPlanner) && (
+					{editing && queue && (
+						<QueuedEditor
+							onCancel={() => setEditing(false)}
+							onSave={async words => {
+								await queue.edit(message.id, words);
+								setEditing(false);
+							}}
+							text={text}
+						/>
+					)}
+					{!editing && (text || toPlanner) && (
 						<div className="flex items-start gap-1">
 							<div className="min-w-0 flex-1" data-chat-message-text>
 								<MessageMarkdown
@@ -466,6 +501,7 @@ function MessageBody(
 								{message.streaming && <span className="ml-0.5">▍</span>}
 							</div>
 							{delivery && delivery !== "failed" && <DeliveryMark mark={delivery} />}
+							{!delivery && message.queued && <QueuedMark queued={message.queued} />}
 						</div>
 					)}
 					<TurnImages images={message.images} refused={message.refusedImages} />
@@ -475,6 +511,11 @@ function MessageBody(
 						</Suspense>
 					)}
 					{menu.retry && <FailedLine reason={failureOf(message)} />}
+					{message.unconfirmed && !message.echo && (
+						<UnconfirmedLine
+							onSendAgain={own && queue ? () => queue.sendAgain(text) : undefined}
+						/>
+					)}
 					{shown.reactions.length > 0 && (
 						<ReactionPills
 							counted={reactionMotion.counted}
@@ -497,7 +538,9 @@ function MessageBody(
 					)}
 					<MessageToolbar
 						actions={actions}
+						canCancel={changeable && menu.cancel}
 						canDelete={menu.delete}
+						canEdit={changeable && !editing}
 						canRetry={menu.retry}
 						host={host}
 						markdown={message.text}
@@ -535,6 +578,7 @@ let MessageGroup = memo(function MessageGroup(
 		onDelete,
 		onReact,
 		onRetry,
+		queue,
 		quietFailures,
 		room,
 		...markers
@@ -549,6 +593,7 @@ let MessageGroup = memo(function MessageGroup(
 		onDelete: (id: string) => void;
 		onReact?: (id: string, emoji: string, on: boolean) => void;
 		onRetry: (id: string) => void;
+		queue?: QueuedActions;
 		quietFailures: boolean;
 	} & PlanMarkers,
 ) {
@@ -600,6 +645,7 @@ let MessageGroup = memo(function MessageGroup(
 						message={message}
 						onDelete={onDelete}
 						onRetry={onRetry}
+						queue={queue}
 						quietFailures={quietFailures}
 						room={room}
 					/>
@@ -675,6 +721,7 @@ export let Transcript = memo(function Transcript(
 		onReact,
 		reactionIntents = NO_INTENTS,
 		onRetry = noop,
+		queue,
 		quietFailures = false,
 		onRetryAnalysis,
 		onRetryJob,
@@ -720,6 +767,8 @@ export let Transcript = memo(function Transcript(
 		reactionIntents?: readonly Intent[];
 		/** Send a message that could not be sent again. */
 		onRetry?: (id: string) => void;
+		/** Change or take out one's own message waiting in line for the Planner. */
+		queue?: QueuedActions;
 		/** The page's connection banner shows: a message's "Couldn't send" gives way to it, and is back with the connection. */
 		quietFailures?: boolean;
 		suspendedWork?: CompletedWork;
@@ -1239,6 +1288,7 @@ export let Transcript = memo(function Transcript(
 								intents={reactionIntents}
 								onReact={onReact}
 								onRetry={onRetry}
+								queue={queue}
 								quietFailures={quietFailures}
 								room={room}
 								sourceDestination={sourceDestination}

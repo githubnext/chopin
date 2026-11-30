@@ -419,6 +419,13 @@ export interface CollaborationStore {
 	 * decision records cite its Chat is kept unchanged and reported.
 	 */
 	dropChildConversations(lease: Lease): Promise<{ cleared: string[]; kept: string[] }>;
+	/**
+	 * Unarchived top-level documents whose saved Chat holds a message waiting in line for a Planner
+	 * turn (an entry with `waits`; see `chat/message-queue.ts`), so a starting process can open
+	 * them and start what waits. It reads every saved transcript, so it is run once, off the
+	 * readiness path.
+	 */
+	waitingChats(): Promise<string[]>;
 }
 
 export interface LeaseStore {
