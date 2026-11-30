@@ -1,5 +1,5 @@
 import { ulid } from "@chopin/dialect";
-import type { ConversationPlan } from "@chopin/protocol";
+import type { Chat as Wire, ConversationPlan } from "@chopin/protocol";
 import type { Server } from "bun";
 import type { SocketData } from "../wire";
 import type { JobOutcome } from "../conversation-plan/jobs";
@@ -38,11 +38,15 @@ export function safeProjection<Args extends unknown[]>(project: (...args: Args) 
 	};
 }
 
-export function createJobQueue({ state, startRun, shut, MAX_QUEUE }: {
+export function createJobQueue({ state, announce, startRun, shut, MAX_QUEUE }: {
 	MAX_QUEUE: number;
-	/** Closes the Chat, telling whoever waits on a turn it would have started that it will not. */
-	shut: (chat: Chat) => void;
+	/**
+	 * Closes the Chat, telling whoever waits on a turn it would have started that it will not, and
+	 * returns the transcript's notes of instructions it let go of unread.
+	 */
+	shut: (chat: Chat) => Wire.Entry[];
 	state: (chat: Chat, server: Server<SocketData>, room: string) => void;
+	announce: (server: Server<SocketData>, room: string, entry: Wire.Entry) => void;
 	startRun: (
 		context: Room,
 		handle: string,
@@ -76,7 +80,7 @@ export function createJobQueue({ state, startRun, shut, MAX_QUEUE }: {
 	}
 
 	function stopAfterPersistenceFailure(chat: Chat, server: Server<SocketData>, room: string): void {
-		shut(chat);
+		for (let note of shut(chat)) announce(server, room, note);
 		chat.busy = false;
 		chat.turn = undefined;
 		chat.acting = undefined;

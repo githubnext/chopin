@@ -308,7 +308,7 @@ export async function createNewDocument(
 			session: login,
 			instruction: args.instruction,
 			// Sent by this document, not typed in the new one: an instruction from here may stop its turn.
-			orchestrated: { from: source.title },
+			orchestrated: { source: source.id, from: source.title },
 		});
 	} catch (err) {
 		console.error("[chat] a new document's first instruction failed:", err);

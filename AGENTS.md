@@ -514,7 +514,9 @@ destination is authoritative on the server. Do not describe `@chopin` as a serve
 authorization boundary: a custom write-authorized client can send an explicit
 Planner destination without a mention.
 
-Nothing a person sends is ever held for the Planner. A message to it starts a turn
+Nothing a person sends is ever held for the Planner. (An instruction another document's
+`orchestrate` sends for them is not something they sent here: it may wait behind a person's own
+request; see `place` in `chat/service.ts`.) A message to it starts a turn
 when none is running; while one runs it is posted to the transcript and
 acknowledged at once and given to that turn (`PlannerSession.steer`, through the
 harness's own mid-run input: Atomic's `steer`, a `steer` frame to a remote client
@@ -744,12 +746,19 @@ reaches only unarchived top-level documents in the same repository whose
   (`targets`) created documents and interrupts and sends: it starts stopped or
   idle Planners, stops a running turn no person asked for there exactly as Stop
   does (`interrupted: true`) so the instruction starts next, and never steers.
-  A person's own request there is never cut short: the instruction waits right
-  behind it (`queued: true`) in `chat.waiting`. A stopped turn that has not
-  ended within `INTERRUPT_MS` keeps the instruction in place to start next
-  (`pending: true`, `interrupt-pending`). Instructions from `orchestrate` and
-  `create_document` mark their turns `orchestrated` (`Chat.Orchestrated`), which
-  a later instruction may interrupt.
+  A person's own request there (a message, a person's `invoke_planner` call, a
+  Retry, comment note or Build, or a turn a person's message was given to) is
+  never cut short: the instruction waits right behind it (`queued: true`) in
+  `chat.waiting`; a person's message sent meanwhile goes ahead of an instruction
+  waiting to start. Instructions from one document run in the order sent: one
+  never stops a turn an earlier one from the same document started, nor starts
+  ahead of an earlier one waiting. Chopin's own turns (an `invoke_planner as:
+  "system"` follow-up among them) are stopped at most three times in a row. A
+  stopped turn that has not ended within `INTERRUPT_MS` keeps the instruction in
+  place to start next (`pending: true`, `interrupt-pending`). One the Chat lets
+  go of (it closes, or the process stops) hears it was not read, and Chat says
+  so. Instructions from `orchestrate` and `create_document` mark their turns
+  `orchestrated` (`Chat.Orchestrated`).
 - `build`: starts (or drafts-then-starts, retries, or rebuilds) created
   documents through the shared `startPlanBuild` core (`tasks/start-build.ts`,
   shared with browser routes and MCP `build_plan`).

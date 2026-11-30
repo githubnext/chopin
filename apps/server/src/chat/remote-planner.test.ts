@@ -2097,7 +2097,7 @@ async function workingPlanner(steers: boolean) {
 	} as AgentHandlers);
 	cleanups.push(() => client.detach());
 	expect(attachedLink(room.channel.id)?.steers).toBe(steers);
-	let instruct = async (text: string) => {
+	let instruct = async (text: string, from = "Whole app") => {
 		let placed: Chat.Placed | undefined;
 		let code = await Chat.invoke(
 			room.context,
@@ -2109,7 +2109,7 @@ async function workingPlanner(steers: boolean) {
 			undefined,
 			{
 				entryId: crypto.randomUUID(),
-				orchestrated: { from: "Whole app", interrupt: where => placed = where },
+				orchestrated: { source: `doc:${from}`, from, interrupt: where => placed = where },
 			},
 		);
 		expect(code).toBeUndefined();
@@ -2130,7 +2130,7 @@ for (let steers of [false, true]) {
 	test(`an orchestrated instruction stops a turn no person asked for on ${client}, the abort reaches the client, and the instruction starts next as its own turn`, async () => {
 		let room = await workingPlanner(steers);
 		let { context } = room;
-		let first = await room.instruct("Draft the plan.");
+		let first = await room.instruct("Draft the plan.", "Launch plan");
 		expect(first).toMatchObject({ kind: "next", interrupted: false });
 		await until(() => room.turns.length === 1);
 		await until(() => room.said().includes("Working on turn 1."));
