@@ -224,9 +224,9 @@ Connector scratch files (temporary Git configs under `<base>/git/<pid>/` and the
 
 ## Starting a microVM again
 
-Under heavy host load, OpenVMM occasionally fails during boot with `driver does not support io-uring` (reporting only `vmm-failure status 1` on `nvx` stderr).
+Under heavy host load, OpenVMM occasionally fails during boot because it can't set up io_uring for a disk: its log says `failed to set up io-uring`, and `nvx` fails with `vmm-failure status 1`, ending its error with the end of that log.
 
-`startVm` automatically retries that exact OpenVMM error up to 3 total attempts (waiting 0.5 s then 1.5 s), **only** before the guest prints `>> chopin: the workload starts`. Until that marker arrives, stdin is buffered and stderr is held so an agent never sees duplicate starts. If all attempts fail (or another error occurs), `chopin` surfaces the fatal error from OpenVMM's log on stderr.
+`startVm` automatically retries that exact OpenVMM error up to 3 total attempts (waiting 0.5 s then 1.5 s), **only** before the guest prints `>> chopin: the workload starts`. Until that marker arrives, stdin is buffered and stderr is held so an agent never sees duplicate starts. If all attempts fail (or another error occurs), `chopin` surfaces the fatal error from OpenVMM's log on stderr, with `nvx`'s own error without the copy of the log it ends with.
 
 ## Machine resources
 
@@ -239,7 +239,7 @@ Under the pool, the same page sizes each **Planner** (a document's, a warm spare
 Every agent's microVM is sized when it is let into the pool, from its kind's size held to the limits in force then (`agentSize`), and keeps that size; a size changed or held lower later never changes a running agent's:
 
 - **RAM:** the chosen memory in whole GiB, or, sized Auto, 16 GiB, and never more than the memory limit less 1 GiB (so 1 GiB under the least limit, 2 GiB), nor than 64 GiB. The pool counts what running the microVM costs the host too (OpenVMM and `nvx`), which the 1 GiB is for, so an agent that touches all of its RAM never reaches the limit alone. Guest RAM is backed lazily, so only what a guest touches costs host memory: an idle guest uses ~205 MB of host RAM (~330 MB with Atomic loaded) and ~0.1% CPU. A guest never hands back what it touched until it exits, its page cache included. A guest's writable root in memory (runs) takes at most half its RAM.
-- **vCPUs:** the most of 1, 2, 4 and 8 that is no more than the CPU limit and the chosen count (any, sized Auto), once the pinned NVX can boot a sandbox with more than one (`NVX_RELEASE.sandboxProcessors`). The release pinned now boots every guest with 1, so a size with more is saved and boots with 1, and the page says so.
+- **vCPUs:** the most of 1, 2, 4 and 8 that is no more than the CPU limit and the chosen count (any, sized Auto), given to `nvx sandbox run` as `--processors` (one, NVX's default, boots without it). The pinned NVX boots more than one (`NVX_RELEASE.sandboxProcessors`), so a saved size boots with its vCPUs, held to the CPU limit; a connector whose NVX boots one gives every agent 1 whatever its size, and the page says so.
 
 A size whose memory doesn't fit the memory limit can't be chosen on the page, and one saved before the limits were lowered is held to them as each agent is let in; the page says what each Planner or build gets meanwhile. The connector reports the size a Planner and a build it starts now get in `chopin-connector-agent-sizes`, beside `chopin-connector-resources`, whose fields stay as servers from before read them, its agent size the Auto one; a connector from before sizes sends no such header and boots every agent with the Auto size, and the machine's page asks for `chopin update`.
 
@@ -279,7 +279,11 @@ Linux/KVM has been validated end to end. On Windows/WHP, image boot, shares, std
 
 ## Shipping NVX
 
-Each `chopin` CLI release pins one tested NVX release (`NVX_RELEASE` in `nvx.ts`) by version and per-platform SHA-256 (`linux-kvm`, `linux-mshv`, `windows-whp`). On first run, `chopin` downloads the package (~275 MB on Linux, ~150 MB on Windows), verifies both the pin and `SHA256SUMS`, extracts to `<base>/nvx/<version>/` (`0700`), and deletes older unpinned versions. Set `CHOPIN_NVX_ROOT` to use an offline pre-extracted package.
+Each `chopin` CLI release pins one tested NVX release (`NVX_RELEASE` in `nvx.ts`) by version, GitHub repository and per-platform SHA-256 (`linux-kvm`, `linux-mshv`, `windows-whp`). On first run, `chopin` downloads the package (~275 MB on Linux, ~150 MB on Windows) from that repository's release, verifies the pin, verifies its build provenance attestation where the release has one, verifies `SHA256SUMS`, extracts to `<base>/nvx/<version>/` (`0700`), and deletes older unpinned versions. Set `CHOPIN_NVX_ROOT` to use an offline pre-extracted package.
+
+The attestation is checked as chopin's own install and `chopin update` check chopin: with `gh attestation verify <package> -R <repository>` where the [GitHub CLI](https://cli.github.com) is installed, refusing a package it can't confirm. `CHOPIN_VERIFY_ATTESTATION=0` skips it, and nothing is checked without `gh` or with a `gh` that isn't signed in (its exit status 4), since `gh` asks GitHub for the attestation; the pinned SHA-256 still holds the package to the one tested.
+
+**The pin is temporary.** NVX's own releases boot a sandbox with one vCPU: `nvx sandbox run` takes `--processors` only from [microsoft/nvx#2439](https://github.com/microsoft/nvx/pull/2439), which isn't released yet. Until it is, the pin is [v0.1.0-dev.4006d33bb288-processors.1](https://github.com/lavaman131/nvx/releases/tag/v0.1.0-dev.4006d33bb288-processors.1) of the fork that change comes from: NVX's release [v0.1.0-dev.4006d33bb288](https://github.com/microsoft/nvx/releases/tag/v0.1.0-dev.4006d33bb288), whose packages its workflow checks against NVX's release, with `nvx` rebuilt from #2439 on that release's commit as NVX's CI builds it, and the three records that describe `nvx` (`provenance/nvx.provenance.json`, the `nvx` object of `SOURCE-MANIFEST.json`, and `SHA256SUMS`). Every other file, OpenVMM, the kernel and the guest layers among them, is NVX's own, byte for byte, and each package has a build provenance attestation. Once #2439 ships in an NVX release, the pin moves back to NVX's own release (dropping `repository` and `attested`).
 
 ## Migration
 

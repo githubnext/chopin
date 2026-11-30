@@ -15,7 +15,7 @@ import {
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
@@ -485,7 +485,7 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 	);
 
 	test(
-		"boots with the machine's memory limit as it was let in, and one vCPU",
+		"boots with the machine's memory limit as it was let in, and the most vCPUs its CPU limit allows",
 		async () => {
 			let tokens = join(base, "runs", "vm-size.tokens");
 			mkdirSync(tokens, { recursive: true });
@@ -504,16 +504,56 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 			};
 			try {
 				// 1 GiB of each limit is left for what running the microVM costs the host.
-				pool.update({ memoryMib: 3072 });
+				pool.update({ memoryMib: 3072, cpus: 2 });
 				let small = await size();
 				// The guest's kernel keeps a little of it for itself.
 				expect(small.mib).toBeGreaterThan(1700);
 				expect(small.mib).toBeLessThanOrEqual(2048);
-				expect(small.processors).toBe("1");
-				pool.update({ memoryMib: 6144 });
+				expect(small.processors).toBe("2");
+				// A CPU limit is at most the machine's processors: a runner with 4 boots 4 under a limit of 8.
+				let most = [8, 4, 2, 1].find(count => count <= availableParallelism());
+				pool.update({ memoryMib: 6144, cpus: 8 });
 				let large = await size();
 				expect(large.mib).toBeGreaterThan(4600);
 				expect(large.mib).toBeLessThanOrEqual(5120);
+				expect(large.processors).toBe(String(most));
+			} finally {
+				pool.update({});
+			}
+		},
+		120_000,
+	);
+
+	test(
+		"a Planner and a build boot with the vCPUs of the sizes saved for them, held to the CPU limit",
+		async () => {
+			let tokens = join(base, "runs", "vm-sized.tokens");
+			mkdirSync(tokens, { recursive: true });
+			let processors = async (kind: "planner" | "build") => {
+				let { code, out } = await run({
+					kind,
+					command: ["bash", "-c", "nproc"],
+					cwd: tokens,
+					env: {},
+					stdin: "ignore",
+					own: [tokens],
+				});
+				expect(code).toBe(0);
+				return out.trim();
+			};
+			// Medium for each Planner and Large for each build.
+			let sizes = {
+				planner: { processors: 2, memoryMib: 4096 },
+				build: { processors: 4, memoryMib: 8192 },
+			};
+			try {
+				pool.update({ cpus: 4, memoryMib: 10_240, ...sizes });
+				expect(await processors("planner")).toBe("2");
+				expect(await processors("build")).toBe("4");
+				// A CPU limit of 2 holds the build's Large to 2, and leaves the Planner's Medium as it is.
+				pool.update({ cpus: 2, memoryMib: 10_240, ...sizes });
+				expect(await processors("build")).toBe("2");
+				expect(await processors("planner")).toBe("2");
 			} finally {
 				pool.update({});
 			}
@@ -890,7 +930,7 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 			expect({ code, out, err }).toEqual({ code: 0, out: "read hello\n", err: "" });
 			expect(readFileSync(join(runs, "runs"), "utf8")).toBe("ran\n");
 			expect(retried).toEqual([
-				"A microVM didn't start (OpenVMM: driver does not support io-uring), so chopin starts it again (2 of 3).",
+				"A microVM didn't start (OpenVMM: failed to set up io-uring), so chopin starts it again (2 of 3).",
 			]);
 			expect(readdirSync(join(base, "nvx", "launches"))).toEqual([]);
 		},
@@ -916,7 +956,7 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 				"The microVM didn't start after 3 tries: fatal error: failed to launch vm worker / ",
 			);
 			expect(err).toContain(
-				"4: driver does not support io-uring (nvx: error[exited]: OpenVMM exited during startup: vmm-failure status 1)",
+				"4: failed to set up io-uring / 5: Cannot allocate memory (os error 12) (nvx: error[exited]: OpenVMM exited during startup: vmm-failure status 1)",
 			);
 			expect(failing).toBe(0);
 		},

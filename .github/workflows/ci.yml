@@ -489,7 +489,7 @@ jobs:
       - name: The pinned NVX release
         run: |
           set -eu
-          read -r url sha <<< "$(bun -e 'import { NVX_RELEASE } from "./apps/connector/src/nvx"; let p = NVX_RELEASE.packages["linux-kvm"]; console.log(`https://github.com/microsoft/nvx/releases/download/${NVX_RELEASE.tag}/${p.file} ${p.sha256}`)')"
+          read -r url sha <<< "$(bun -e 'import { NVX_RELEASE, packageUrls } from "./apps/connector/src/nvx"; console.log(`${packageUrls("linux-kvm")[0]} ${NVX_RELEASE.packages["linux-kvm"].sha256}`)')"
           curl -fsSL "$url" -o "$RUNNER_TEMP/nvx.tar.gz"
           echo "$sha  $RUNNER_TEMP/nvx.tar.gz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/nvx"

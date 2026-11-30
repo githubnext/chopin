@@ -1,6 +1,15 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { managedEnvironment, privateAgentState } from "./ai-agent";
@@ -17,6 +26,7 @@ import {
 	SandboxRefused,
 	STARTED_LINE,
 	type SupportHost,
+	verifyAttestation,
 	type VmContext,
 	type VmLaunch,
 	vmSpec,
@@ -652,5 +662,46 @@ describe("paths in a guest on Windows", () => {
 			repository: { source: "/src/app/.git", path: "/work/app" },
 		}, CONTEXT);
 		expect(linux.environment).toMatchObject({ FOO: "1", SHELL: "/bin/bash" });
+	});
+});
+
+describe.skipIf(process.platform === "win32")("an NVX package's attestation", () => {
+	let scratch = mkdtempSync(join(tmpdir(), "chopin-attest-"));
+	afterAll(() => rmSync(scratch, { recursive: true, force: true }));
+	let asked = join(scratch, "asked");
+	let bin = join(scratch, "bin");
+	mkdirSync(bin);
+	// A gh that says what it was asked, then exits as $FAKE_GH_EXIT says.
+	writeFileSync(
+		join(bin, "gh"),
+		`#!/bin/sh\necho "gh $*" >> "${asked}"\necho "the last of what gh said" >&2\nexit "$FAKE_GH_EXIT"\n`,
+		{ mode: 0o755 },
+	);
+	let attest = (env: Record<string, string>) =>
+		verifyAttestation("/downloads/nvx-0.1.0-linux-kvm.tar.gz", "lavaman131/nvx", {
+			PATH: bin,
+			...env,
+		});
+
+	test("is verified with gh as chopin's install verifies chopin, and refused where gh can't confirm it", async () => {
+		rmSync(asked, { force: true });
+		expect(await attest({ FAKE_GH_EXIT: "0" })).toBe(true);
+		expect(readFileSync(asked, "utf8")).toBe(
+			"gh attestation verify /downloads/nvx-0.1.0-linux-kvm.tar.gz -R lavaman131/nvx\n",
+		);
+		await expect(attest({ FAKE_GH_EXIT: "1" })).rejects.toThrow(
+			"gh attestation verify could not confirm the NVX package was built by lavaman131/nvx, so "
+				+ "nothing was installed. (CHOPIN_VERIFY_ATTESTATION=0 skips this check.) gh: the last "
+				+ "of what gh said",
+		);
+	});
+
+	test("isn't checked without gh, with a gh that isn't signed in, or with CHOPIN_VERIFY_ATTESTATION=0", async () => {
+		rmSync(asked, { force: true });
+		expect(await attest({ PATH: join(scratch, "nothing") })).toBe(false);
+		expect(await attest({ FAKE_GH_EXIT: "0", CHOPIN_VERIFY_ATTESTATION: "0" })).toBe(false);
+		expect(existsSync(asked)).toBe(false);
+		// gh's exit status when it has no GitHub sign-in to ask with.
+		expect(await attest({ FAKE_GH_EXIT: "4" })).toBe(false);
 	});
 });

@@ -159,7 +159,8 @@ const IO_URING_LOG = [
 	"    1: failed to resolve resource of type virtio:virtio-blk",
 	"    2: failed to resolve resource of type disk_handle:block",
 	"    3: failed to create new device",
-	"    4: driver does not support io-uring",
+	"    4: failed to set up io-uring",
+	"    5: Cannot allocate memory (os error 12)",
 	"",
 ].join("\n");
 /** What OpenVMM's log ends with when its user may no longer open /dev/kvm, as it said. */
@@ -181,6 +182,11 @@ const MEMORY_LOG = [
 	"",
 ].join("\n");
 const NVX_FAILED = "error[exited]: OpenVMM exited during startup: vmm-failure status 1";
+/** What `nvx` says as a start fails: its error, which ends with the end of OpenVMM's log. */
+function nvxFailed(log: string) {
+	let tail = log.slice(log.lastIndexOf("fatal error: ")).trimEnd().replaceAll("\n", "\\n");
+	return `${NVX_FAILED}; OpenVMM's log ends with: ${tail}`;
+}
 
 /**
  * A stand-in for `nvx sandbox run`, as it behaves: it keeps a folder of its own in the temporary
@@ -201,20 +207,24 @@ writeFileSync(log, "   0.000766448s  INFO openvmm_entry:  version=\\"0.5.0\\"\\n
 process.stdout.write(">> /nvx/bin/openvmm --machine microvm --microvm-report " + folder + "/outcome.json --guest-shutdown-action exit\\n");
 // As OpenVMM gets to its disks, after the connector has had the launch line.
 await Bun.sleep(100);
-let fail = (text) => {
+let fail = (text, said) => {
 	writeFileSync(log, text, { flag: "a" });
 	rmSync(folder, { recursive: true, force: true });
-	process.stderr.write(${JSON.stringify(NVX_FAILED)} + "\\n");
+	process.stderr.write(said + "\\n");
 	process.exit(1);
 };
-if (mode === "uring") fail(${JSON.stringify(IO_URING_LOG)});
-if (mode === "kvm") fail(${JSON.stringify(KVM_LOG)});
-if (mode === "memory") fail(${JSON.stringify(MEMORY_LOG)});
+if (mode === "uring") fail(${JSON.stringify(IO_URING_LOG)}, ${
+	JSON.stringify(nvxFailed(IO_URING_LOG))
+});
+if (mode === "kvm") fail(${JSON.stringify(KVM_LOG)}, ${JSON.stringify(nvxFailed(KVM_LOG))});
+if (mode === "memory") fail(${JSON.stringify(MEMORY_LOG)}, ${
+	JSON.stringify(nvxFailed(MEMORY_LOG))
+});
 appendFileSync(starts, "started\\n");
 process.stdout.write(${JSON.stringify(STARTED_LINE)} + "\\n");
 if (mode === "started-then-uring") {
 	process.stdout.write("working\\n");
-	fail(${JSON.stringify(IO_URING_LOG)});
+	fail(${JSON.stringify(IO_URING_LOG)}, ${JSON.stringify(nvxFailed(IO_URING_LOG))});
 }
 if (mode === "hang") {
 	process.stdout.write("up\\n");
@@ -291,7 +301,7 @@ describe.skipIf(process.platform === "win32")("starting a launch's microVM", () 
 			expect(vm.calls.map(call => call.delayMs ?? 0)).toEqual([0, 500]);
 			expect(vm.starts()).toBe(1);
 			expect(retrying).toEqual([
-				"A microVM didn't start (OpenVMM: driver does not support io-uring), so chopin starts it again (2 of 3).",
+				"A microVM didn't start (OpenVMM: failed to set up io-uring), so chopin starts it again (2 of 3).",
 			]);
 			expect(readdirSync(vm.temporary)).toEqual([]);
 			expect(vm.launches()).toEqual([]);
@@ -368,7 +378,7 @@ describe.skipIf(process.platform === "win32")("starting a launch's microVM", () 
 			code: 1,
 			signal: null,
 			out: "working\n",
-			err: `${NVX_FAILED}\n`,
+			err: `${nvxFailed(IO_URING_LOG)}\n`,
 		});
 		expect(vm.calls).toHaveLength(1);
 		expect(vm.starts()).toBe(1);
@@ -384,7 +394,8 @@ describe.skipIf(process.platform === "win32")("starting a launch's microVM", () 
 			err: "The microVM didn't start after 3 tries: fatal error: failed to launch vm worker / "
 				+ "Caused by: / 0: failed to launch worker / 1: failed to resolve resource of type "
 				+ "virtio:virtio-blk / 2: failed to resolve resource of type disk_handle:block / 3: failed "
-				+ "to create new device / 4: driver does not support io-uring (nvx: " + NVX_FAILED + ")\n",
+				+ "to create new device / 4: failed to set up io-uring / 5: Cannot allocate memory (os "
+				+ "error 12) (nvx: " + NVX_FAILED + ")\n",
 		});
 		expect(vm.calls.map(call => call.delayMs ?? 0)).toEqual([0, 500, 1_500]);
 		expect(readdirSync(vm.temporary)).toEqual([]);
