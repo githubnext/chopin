@@ -132,7 +132,8 @@ export type AgentOptions = {
 	 *
 	 * It asks for `turn-handover` too: a turn the server hands over before a restart keeps running
 	 * across the close, with its host calls open and its frames kept, until a link given the
-	 * `resumption` takes it back or the time the server gave runs out.
+	 * `resumption` takes it back or the time the server gave runs out. A turn whose kept frames pass
+	 * 32 MiB is no longer handed over and ends with its link, as before.
 	 */
 	resumable?: boolean;
 	/** What a dropped link of this client held, from its `resumption`; implies `resumable`. */
@@ -450,14 +451,21 @@ export async function fitImages(
 
 const LINK_CLOSED = "The agent connection closed.";
 
-/** The message as one frame, or an error when it is larger than one may be. */
-function encode(message: ClientMessage): string {
-	let encoded = JSON.stringify(message);
-	if (new TextEncoder().encode(encoded).byteLength > WIRE.maxMessageBytes) {
+/** The message as one frame and its bytes, or an error when it is larger than one may be. */
+function encode(message: ClientMessage): { text: string; size: number } {
+	let text = JSON.stringify(message);
+	let size = new TextEncoder().encode(text).byteLength;
+	if (size > WIRE.maxMessageBytes) {
 		throw new Error("The message exceeds the agent connection's size limit.");
 	}
-	return encoded;
+	return { text, size };
 }
+
+/**
+ * The most a turn keeps of its frames for a process that may take it over, in bytes of their JSON.
+ * A turn past it can no longer be handed over: it ends with its link, as before the feature.
+ */
+const MAX_KEPT_BYTES = 32 * 1024 * 1024;
 
 /** A message of a turn: each carries `seq` on a link that accepted `turn-handover`. */
 type TurnFrame = ClientMessageOf<"tools" | "part" | "host-tool-call" | "turn-end">;
@@ -468,6 +476,17 @@ type Link = {
 	/** Sends a frame `encode` made; false when the link is no longer open. */
 	sendText(text: string): boolean;
 	turns: Map<string, TurnState>;
+};
+
+/**
+ * With `turn-handover`: the number of a turn's last frame, and every frame after the latest
+ * cursor a server gave, which the process that takes the turn over may need again, with their
+ * bytes. `kept` is gone once those passed `MAX_KEPT_BYTES`.
+ */
+type Frames = {
+	seq: number;
+	kept?: Array<{ seq: number; text: string; size: number }>;
+	size: number;
 };
 
 type TurnState = {
@@ -481,11 +500,7 @@ type TurnState = {
 	outbox?: Promise<unknown>;
 	/** The link its frames go to: the next one's once that link takes a handed-over turn back. */
 	link: Link;
-	/**
-	 * With `turn-handover`: the number of the turn's last frame, and every frame after the latest
-	 * cursor a server gave, which the process that takes the turn over may need again.
-	 */
-	frames?: { seq: number; kept: Array<{ seq: number; text: string }> };
+	frames?: Frames;
 	/** From a `turn-handover` until the `resumed` that lists or leaves out the turn. */
 	handover?: {
 		withinMs: number;
@@ -505,10 +520,29 @@ function sendFrame(state: TurnState, message: TurnFrame): boolean {
 	let frames = state.frames;
 	if (!frames) return state.link.send(message);
 	let seq = frames.seq + 1;
-	let text = encode({ ...message, seq });
+	let { text, size } = encode({ ...message, seq });
 	frames.seq = seq;
-	frames.kept.push({ seq, text });
+	if (frames.kept) {
+		frames.kept.push({ seq, text, size });
+		frames.size += size;
+		if (frames.size > MAX_KEPT_BYTES) {
+			// Past the cap it ends with its link as before the feature: at once if that has closed.
+			frames.kept = undefined;
+			if (state.handover?.timer) {
+				settleCalls(state, LINK_CLOSED);
+				abandon(state);
+			} else state.handover = undefined;
+		}
+	}
 	return !state.handover && state.link.sendText(text);
+}
+
+/** Keeps only the frames after `after`, which a server has not applied, and counts their bytes. */
+function keepAfter(frames: Frames, after: number): Array<{ text: string }> {
+	let kept = frames.kept!.filter(frame => frame.seq > after);
+	frames.kept = kept;
+	frames.size = kept.reduce((sum, frame) => sum + frame.size, 0);
+	return kept;
 }
 
 function forget(state: TurnState): void {
@@ -589,7 +623,7 @@ export function connectAgent(options: AgentOptions): Promise<AgentClient> {
 	/** The handed-over turns this link's `resume` named, which its `resumed` takes back or not. */
 	let naming: TurnState[] = [];
 	let link: Link = {
-		send: message => link.sendText(encode(message)),
+		send: message => link.sendText(encode(message).text),
 		sendText(text) {
 			if (socket.readyState !== WebSocket.OPEN) return false;
 			socket.send(text);
@@ -614,7 +648,7 @@ export function connectAgent(options: AgentOptions): Promise<AgentClient> {
 			ended: false,
 			calls: new Map(),
 			link,
-			...(features.includes(WIRE.turnHandover) ? { frames: { seq: 0, kept: [] } } : {}),
+			...(features.includes(WIRE.turnHandover) ? { frames: { seq: 0, kept: [], size: 0 } } : {}),
 		};
 		turns.set(key, state);
 		state.controller.signal.addEventListener(
@@ -777,9 +811,12 @@ export function connectAgent(options: AgentOptions): Promise<AgentClient> {
 				return;
 			}
 			case "turn-handover": {
-				// The server takes nothing more of the turn: it is kept for the process that takes it back.
+				// The server applied the turn through `after` and takes nothing more of it: the rest is
+				// kept for the process that takes it back, unless the turn already passed the cap.
 				let state = turns.get(`${message.session}/${message.turn}`);
-				if (state?.frames) state.handover = { withinMs: message.withinMs };
+				if (!state?.frames?.kept) return;
+				keepAfter(state.frames, message.after);
+				state.handover = { withinMs: message.withinMs };
 				return;
 			}
 			case "steer": {
@@ -889,9 +926,7 @@ export function connectAgent(options: AgentOptions): Promise<AgentClient> {
 						state.handover = undefined;
 						state.link = link;
 						turns.set(state.key, state);
-						let frames = state.frames!;
-						frames.kept = frames.kept.filter(frame => frame.seq > after);
-						for (let frame of frames.kept) link.sendText(frame.text);
+						for (let frame of keepAfter(state.frames!, after)) link.sendText(frame.text);
 					}
 				}
 				for (let session of held?.sessions ?? []) {

@@ -1109,16 +1109,16 @@ describe("Agent connection client handing a turn over", () => {
 		await read(server);
 		server.close();
 		let { attaching } = await attachTo(server, handlers, (await client.resumption)!);
+		// What is sent again follows the resuming server's cursor, not the handover's.
 		server.send({
 			type: "resumed",
 			sessions: kept,
-			turns: [{ session: "s", turn: "t", after: 0 }],
+			turns: [{ session: "s", turn: "t", after: 1 }],
 		});
 		let second = await attaching;
 		stops.push(() => second.detach());
 		gates[0].resolve();
-		expect(summary(await frames(server, 3))).toEqual([
-			["part", 1],
+		expect(summary(await frames(server, 2))).toEqual([
 			["host-tool-call", 2, "read_plan"],
 			["part", 3],
 		]);
@@ -1332,6 +1332,119 @@ describe("Agent connection client handing a turn over", () => {
 			{ output: { error: "The agent connection closed." }, isError: true },
 			{ output: { error: "The turn has ended." }, isError: true },
 		]);
+	});
+
+	/** A part of about 2 MB of UTF-8 but 1 MB of characters: bytes, not characters, pass the cap. */
+	const large = { type: "text-delta" as const, id: "x", delta: "\u00e9".repeat(1_000_000) };
+	const LINK_CLOSED = { output: { error: "The agent connection closed." }, isError: true };
+
+	it("never hands over a turn whose kept frames passed 32 MiB, and its link's close ends it as before", async () => {
+		let results: HostToolResult[] = [];
+		let { server, client } = await running({
+			async turn(context) {
+				for (let part = 0; part < 17; part++) context.emit(large);
+				results.push(await context.callHostTool("read_plan", {}));
+			},
+		});
+		// Still numbered past the cap, as the server requires.
+		expect(summary(await frames(server, 18)).at(-1)).toEqual(["host-tool-call", 18, "read_plan"]);
+		server.send(handover(18));
+		await read(server);
+		server.close();
+		expect((await client.resumption)?.turns.size).toBe(0);
+		await until(() => results.length > 0);
+		expect(results).toEqual([LINK_CLOSED]);
+	});
+
+	it("counts against the cap only the frames after the server's cursor", async () => {
+		let gate = Promise.withResolvers<void>();
+		let handlers: AgentHandlers = {
+			async turn(context) {
+				for (let part = 0; part < 16; part++) context.emit(large);
+				await gate.promise;
+				for (let part = 0; part < 2; part++) context.emit(large);
+				await context.callHostTool("read_plan", {});
+			},
+		};
+		let { server, client } = await running(handlers);
+		await frames(server, 16);
+		server.send(handover(16));
+		await read(server);
+		gate.resolve();
+		await Bun.sleep(50);
+		server.close();
+		let { asked, attaching } = await attachTo(server, handlers, (await client.resumption)!);
+		expect(asked.turns).toEqual([{ session: "s", turn: "t" }]);
+		server.send({
+			type: "resumed",
+			sessions: kept,
+			turns: [{ session: "s", turn: "t", after: 16 }],
+		});
+		stops.push(async () => (await attaching).detach());
+		await attaching;
+		expect(summary(await frames(server, 3))).toEqual([
+			["part", 17],
+			["part", 18],
+			["host-tool-call", 19, "read_plan"],
+		]);
+	});
+
+	it("ends a handed-over turn whose kept frames pass the cap as before the feature: at its link's close, or at once once that closed", async () => {
+		for (let when of ["held", "away", "named"] as const) {
+			let gate = Promise.withResolvers<void>();
+			let results: HostToolResult[] = [];
+			let handlers: AgentHandlers = {
+				async turn(context) {
+					let read = context.callHostTool("read_plan", {});
+					await gate.promise;
+					for (let part = 0; part < 17; part++) context.emit(large);
+					let write = context.callHostTool("edit_plan", {});
+					results.push(await read, await write);
+				},
+			};
+			let { server, client } = await running(handlers);
+			await frames(server, 1);
+			server.send(handover(1));
+			await read(server);
+			if (when === "held") {
+				gate.resolve();
+				// Held back until the cap, then sent as before the feature.
+				expect(summary(await frames(server, 2)), when).toEqual([
+					["part", 18],
+					["host-tool-call", 19, "edit_plan"],
+				]);
+			}
+			server.close();
+			let resumption = (await client.resumption)!;
+			if (when === "held") expect(resumption.turns.size, when).toBe(0);
+			if (when === "away") {
+				gate.resolve();
+				await until(() => results.length > 0);
+			}
+			let { asked, attaching } = await attachTo(server, handlers, resumption);
+			if (when === "named") {
+				expect(asked.turns, when).toEqual([{ session: "s", turn: "t" }]);
+				gate.resolve();
+			} else expect(asked, when).toEqual({ type: "resume", sessions: kept });
+			await until(() => results.length > 0);
+			expect(results, when).toEqual([
+				LINK_CLOSED,
+				when === "held" ? LINK_CLOSED : { output: { error: "The turn has ended." }, isError: true },
+			]);
+			server.send({
+				type: "resumed",
+				sessions: kept,
+				...(when === "named" ? { turns: [{ session: "s", turn: "t", after: 1 }] } : {}),
+			});
+			stops.push(async () => (await attaching).detach());
+			await attaching;
+			await Bun.sleep(20);
+			expect(server.received.filter(message => FRAMES.has(message.type)), when).toEqual(
+				when === "named"
+					? [{ type: "turn-end", session: "s", turn: "t", status: "aborted", seq: 2 }]
+					: [],
+			);
+		}
 	});
 });
 
