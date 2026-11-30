@@ -116,13 +116,23 @@ test("the headers of a connector round-trip, and anything unexpected is read as 
 
 const host = { processors: 12, memoryMib: 31_890, multiVcpu: false };
 
-test("unsaved limits are every processor and half the memory in whole GiB", () => {
-	expect(defaultLimits(host)).toEqual({ cpus: 12, memoryMib: 15_360 });
+test("unsaved limits are every processor and the memory GKE leaves a node's pods, in whole GiB", () => {
+	expect(defaultLimits(host)).toEqual({ cpus: 12, memoryMib: 27_648 });
+	// The host's memory in GiB, and the limit it gets: it keeps 25% of its first 4 GiB, 20% of the
+	// next 4, 10% of the next 8, 6% of the next 112 and 2% of the rest.
+	let limitGib = (gib: number) =>
+		defaultLimits({ processors: 1, memoryMib: gib * 1024 }).memoryMib / 1024;
+	expect([2, 4, 8, 16, 64, 629, 1024].map(limitGib)).toEqual([2, 3, 6, 13, 58, 609, 996]);
+	// A machine reporting 629.9 GiB reserves 19.4 GiB; its agents share the 610 whole GiB left.
+	expect(defaultLimits({ processors: 80, memoryMib: 644_967 })).toEqual({
+		cpus: 80,
+		memoryMib: 610 * 1024,
+	});
 	// Never less than room for one agent of 1 GiB beside what running it costs the host.
 	expect(defaultLimits({ processors: 1, memoryMib: 1500 })).toEqual({ cpus: 1, memoryMib: 2048 });
-	expect(defaultLimits({ processors: 2, memoryMib: 7900 })).toEqual({ cpus: 2, memoryMib: 3072 });
-	expect(limitsInForce({}, host)).toEqual({ cpus: 12, memoryMib: 15_360 });
-	expect(limitsInForce({ cpus: 4 }, host)).toEqual({ cpus: 4, memoryMib: 15_360 });
+	expect(defaultLimits({ processors: 2, memoryMib: 2500 })).toEqual({ cpus: 2, memoryMib: 2048 });
+	expect(limitsInForce({}, host)).toEqual({ cpus: 12, memoryMib: 27_648 });
+	expect(limitsInForce({ cpus: 4 }, host)).toEqual({ cpus: 4, memoryMib: 27_648 });
 });
 
 test("saved limits are held to a host smaller than the one they were saved for", () => {

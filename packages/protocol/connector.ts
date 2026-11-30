@@ -218,13 +218,29 @@ export function limitRanges(host: Pick<HostSize, "processors" | "memoryMib">) {
 }
 
 /**
- * The limits a machine runs under while its owner saved none, as Docker Desktop sets its VM: every
- * logical processor, and half the host's memory rounded down to a whole GiB, at least 2 GiB.
+ * What the default memory limit leaves the machine itself (its OS, chopin, ssh), as GKE reserves a
+ * node's memory for its system before its pods: of the host's memory, each tier's GiB and the
+ * percent of them kept.
+ */
+const MACHINE_RESERVE = [[4, 25], [4, 20], [8, 10], [112, 6], [Infinity, 2]] as const;
+
+/**
+ * The limits a machine runs under while its owner saved none: every logical processor, and the
+ * host's memory less what `MACHINE_RESERVE` keeps for the machine, rounded down to a whole GiB and
+ * at least 2 GiB: 58 GiB of a 64 GiB host, 609 GiB of a 629 GiB one.
  */
 export function defaultLimits(host: Pick<HostSize, "processors" | "memoryMib">): Limits {
+	let left = host.memoryMib;
+	// In hundredths of a MiB, which a whole MiB count and whole percents keep exact.
+	let reserve = 0;
+	for (let [gib, percent] of MACHINE_RESERVE) {
+		let tier = Math.min(left, gib * MIB_PER_GIB);
+		reserve += tier * percent;
+		left -= tier;
+	}
 	return {
 		cpus: host.processors,
-		memoryMib: Math.max(MEMORY_LIMIT_MIN_MIB, wholeGib(host.memoryMib / 2)),
+		memoryMib: Math.max(MEMORY_LIMIT_MIN_MIB, wholeGib((host.memoryMib * 100 - reserve) / 100)),
 	};
 }
 

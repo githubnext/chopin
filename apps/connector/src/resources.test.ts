@@ -51,11 +51,11 @@ async function settled(promise: Promise<unknown>) {
 }
 
 describe("an agent's size", () => {
-	test("unless its owner saved limits, the pool is every processor and half the memory, each agent 1 GiB under it, at most 16 GiB, and one vCPU, as the machine reports", () => {
+	test("unless its owner saved limits, the pool is every processor and the memory the machine itself needn't keep, each agent 1 GiB under it, at most 16 GiB, and one vCPU, as the machine reports", () => {
 		let pool = resourcePool({ host: HOST });
 		expect(pool.applied()).toEqual({
 			cpus: 12,
-			memoryMib: 32_768,
+			memoryMib: 59_392,
 			capped: false,
 			agentProcessors: 1,
 			agentMemoryMib: 16_384,
@@ -63,7 +63,7 @@ describe("an agent's size", () => {
 		expect(pool.headers()).toEqual({
 			"chopin-connector-host-processors": "12",
 			"chopin-connector-host-memory-mib": "65536",
-			"chopin-connector-resources": "12,32768,0,1,16384",
+			"chopin-connector-resources": "12,59392,0,1,16384",
 		});
 		pool.update({ cpus: 6, memoryMib: 8192 });
 		expect(pool.headers()["chopin-connector-resources"]).toBe("6,8192,0,1,7168");
@@ -104,7 +104,7 @@ describe("an agent's size", () => {
 		pool.update({ cpus: 2 });
 		pool.update({});
 		expect(kept).toEqual([{ cpus: 2 }, {}]);
-		expect(pool.limits()).toEqual({ cpus: 12, memoryMib: 32_768 });
+		expect(pool.limits()).toEqual({ cpus: 12, memoryMib: 59_392 });
 	});
 });
 
@@ -228,7 +228,7 @@ describe("letting launches into the pool", () => {
 		});
 		await expect(pool.admit({ what: "the Planner of https://chopin.example/d/2" })).rejects
 			.toThrow(
-				"Not run: for 1 minute this machine had no room for another agent's microVM: it has only 0.5 GiB of memory available, with none of chopin's agents running in its 32 GiB memory limit. Free some of its memory.",
+				"Not run: for 1 minute this machine had no room for another agent's microVM: it has only 0.5 GiB of memory available, with none of chopin's agents running in its 58 GiB memory limit. Free some of its memory.",
 			);
 	});
 
@@ -356,10 +356,10 @@ describe("holding the pool to its limits", () => {
 		pool.update({ cpus: 6 });
 		expect(pool.applied()).toMatchObject({ capped: false, uncapped: "no-cpu-controller" });
 		expect(pool.headers()["chopin-connector-resources"]).toBe(
-			"6,32768,0,1,16384,no-cpu-controller",
+			"6,59392,0,1,16384,no-cpu-controller",
 		);
 		expect(resourcesWords(pool)).toBe(
-			"Each agent boots with 1 vCPU and 16 GiB, but agents aren't held to 6 of 12 CPUs and 32 GiB of 64 GiB together: systemd gives chopin's service no CPU controller.",
+			"Each agent boots with 1 vCPU and 16 GiB, but agents aren't held to 6 of 12 CPUs and 58 GiB of 64 GiB together: systemd gives chopin's service no CPU controller.",
 		);
 	});
 
@@ -430,12 +430,12 @@ describe("holding the pool to its limits", () => {
 	test("chopin says what holds its agents, and how to have them held where nothing does", () => {
 		let pool = resourcePool({ host: HOST, saved: { cpus: 4 }, cap: recorder().cap });
 		expect(resourcesWords(pool)).toBe(
-			"Agents share at most 4 of 12 CPUs and 32 GiB of 64 GiB; each boots with 1 vCPU and 16 GiB.",
+			"Agents share at most 4 of 12 CPUs and 58 GiB of 64 GiB; each boots with 1 vCPU and 16 GiB.",
 		);
 		let terminal = resourcePool({ host: HOST, uncapped: "not-service" });
-		expect(terminal.headers()["chopin-connector-resources"]).toBe("12,32768,0,1,16384,not-service");
+		expect(terminal.headers()["chopin-connector-resources"]).toBe("12,59392,0,1,16384,not-service");
 		expect(resourcesWords(terminal)).toBe(
-			"Each agent boots with 1 vCPU and 16 GiB, but agents aren't held to 12 of 12 CPUs and 32 GiB of 64 GiB together: chopin doesn't run as its background service. To hold them to it: chopin service install.",
+			"Each agent boots with 1 vCPU and 16 GiB, but agents aren't held to 12 of 12 CPUs and 58 GiB of 64 GiB together: chopin doesn't run as its background service. To hold them to it: chopin service install.",
 		);
 		expect(resourcesWords(resourcePool({ host: HOST, uncapped: "old-service" }))).toContain(
 			"together: chopin's service was installed by an older chopin, without Delegate=yes. To hold them to it: chopin service install.",
@@ -670,7 +670,7 @@ describe("one Job object for the pool, on Windows", () => {
 		});
 		expect(pool.applied()).toMatchObject({ capped: false, uncapped: "windows-memory-unverified" });
 		expect(pool.headers()["chopin-connector-resources"]).toBe(
-			"4,32768,0,1,16384,windows-memory-unverified",
+			"4,59392,0,1,16384,windows-memory-unverified",
 		);
 	});
 

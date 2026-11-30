@@ -895,10 +895,10 @@ test("a machine's connector reports its size, and the limits its owner saves rea
 	let host = { processors: 12, memoryMib: 31_890, multiVcpu: false };
 	let applied = {
 		cpus: 12,
-		memoryMib: 15_360,
+		memoryMib: 27_648,
 		capped: true,
 		agentProcessors: 1,
-		agentMemoryMib: 14_336,
+		agentMemoryMib: 16_384,
 	};
 	let reporting = { ...CURRENT, ...resourcesHeaders({ host, applied }) };
 	let connect = async () =>
@@ -1030,10 +1030,10 @@ test("only a connector's own requests say what its machine has, a report storage
 	let host = { processors: 12, memoryMib: 31_890, multiVcpu: false };
 	let applied = {
 		cpus: 12,
-		memoryMib: 15_360,
+		memoryMib: 27_648,
 		capped: true,
 		agentProcessors: 1,
-		agentMemoryMib: 14_336,
+		agentMemoryMib: 16_384,
 	};
 	let reporting = { ...CURRENT, ...resourcesHeaders({ host, applied }) };
 	let opened = await (await request(

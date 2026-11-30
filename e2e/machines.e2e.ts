@@ -599,10 +599,10 @@ test("a machine's page sets the CPU and memory limits its agents share, and says
 			host: { processors: 12, memoryMib: 31_890, multiVcpu: true },
 			applied: {
 				cpus: 12,
-				memoryMib: 15_360,
+				memoryMib: 27_648,
 				capped: true,
 				agentProcessors: 8,
-				agentMemoryMib: 14_336,
+				agentMemoryMib: 16_384,
 			},
 		}),
 	});
@@ -613,15 +613,15 @@ test("a machine's page sets the CPU and memory limits its agents share, and says
 		.getByRole("menuitem", { name: "Resources…" }).click();
 	await expect(page).toHaveURL(/\/machines\?machine=/);
 	let resources = page.getByRole("region", { name: "Resources" });
-	// Nothing saved: every processor and half the memory, as Docker Desktop starts its VM.
+	// Nothing saved: every processor, and the memory less the 3.5 GiB the machine keeps for itself.
 	await expect(resources).toContainText("This machine has 12 logical processors");
 	await expect(resources).toContainText("This machine has 31.1 GiB of memory");
-	await expect(resources).toContainText("Each agent can use up to 8 vCPUs and 14 GiB.");
+	await expect(resources).toContainText("Each agent can use up to 8 vCPUs and 16 GiB.");
 	await expect(resources).toContainText("Applies to agents started from now on.");
 	let cpu = resources.getByRole("slider", { name: "CPU limit" });
 	let memory = resources.getByRole("slider", { name: "Memory limit" });
 	await expect(cpu).toHaveAttribute("aria-valuetext", "12 CPUs");
-	await expect(memory).toHaveAttribute("aria-valuetext", "15 GiB");
+	await expect(memory).toHaveAttribute("aria-valuetext", "27 GiB");
 	let save = resources.getByRole("button", { name: "Save", exact: true });
 	let reset = resources.getByRole("button", { name: "Reset to defaults" });
 	await expect(save).toBeDisabled();
@@ -632,11 +632,13 @@ test("a machine's page sets the CPU and memory limits its agents share, and says
 	await page.keyboard.press("Home");
 	for (let step = 0; step < 4; step++) await page.keyboard.press("ArrowRight");
 	await expect(cpu).toHaveAttribute("aria-valuetext", "5 CPUs");
-	await expect(resources).toContainText("Each agent can use up to 4 vCPUs and 14 GiB.");
+	await expect(resources).toContainText("Each agent can use up to 4 vCPUs and 16 GiB.");
 	await shot(page, "machine-resources");
 	await memory.focus();
-	for (let step = 0; step < 7; step++) await page.keyboard.press("ArrowLeft");
+	await page.keyboard.press("Home");
+	for (let step = 0; step < 6; step++) await page.keyboard.press("ArrowRight");
 	await expect(memory).toHaveAttribute("aria-valuetext", "8 GiB");
+	await expect(resources).toContainText("Each agent can use up to 4 vCPUs and 7 GiB.");
 	await save.click();
 	await expect(save).toBeDisabled();
 	await expect.poll(async () => {
@@ -645,7 +647,7 @@ test("a machine's page sets the CPU and memory limits its agents share, and says
 	}).toEqual({ cpus: 5, memoryMib: 8192 });
 	// Its connector applies the defaults until it hears of them, and the page says so.
 	await expect(resources).toContainText(
-		"Agents start with 12 CPUs and 15 GiB until chopin on this machine picks up the change.",
+		"Agents start with 12 CPUs and 27 GiB until chopin on this machine picks up the change.",
 	);
 	await reset.scrollIntoViewIfNeeded();
 	await shot(page, "machine-resources-saved");
@@ -655,7 +657,7 @@ test("a machine's page sets the CPU and memory limits its agents share, and says
 	// Reset to defaults forgets them: an unsaved limit follows the host.
 	await reset.click();
 	await expect(cpu).toHaveAttribute("aria-valuetext", "12 CPUs");
-	await expect(memory).toHaveAttribute("aria-valuetext", "15 GiB");
+	await expect(memory).toHaveAttribute("aria-valuetext", "27 GiB");
 	await expect(reset).toBeDisabled();
 });
 
