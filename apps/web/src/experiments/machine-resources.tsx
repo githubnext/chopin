@@ -5,13 +5,14 @@ import {
 	limitRanges,
 	limitsInForce,
 	MIB_PER_GIB,
+	UNCAPPED_REASONS,
 } from "@chopin/protocol/connector";
 import { Slider } from "@chopin/visuals/slider";
 import { isTeammate, machines as liveMachines } from "../machine-summary";
 import { TerminalAlert } from "../terminal-alert";
 import { experimentRequest, ExperimentRequestError } from "./api";
 
-import type { Limits, ResourceLimits } from "@chopin/protocol/connector";
+import type { Limits, ResourceLimits, UncappedReason } from "@chopin/protocol/connector";
 import type { Machine, MachineResources as Resources, TeammateMachine } from "../machine-summary";
 
 /** `1 CPU`, `8 CPUs`. */
@@ -41,8 +42,15 @@ export function limitsToSave(chosen: Limits, resources: Resources): ResourceLimi
 	};
 }
 
-/** The fix for a Linux machine that can't hold its agents to the limits together. */
-const SERVICE_FIX = "chopin service install";
+/**
+ * What fixes a machine that can't hold its agents to the limits together, for the reasons a
+ * command of its owner's does: running chopin as its background service, whose unit delegates it
+ * a cgroup. Every other reason has none to offer.
+ */
+const UNCAPPED_FIXES: Partial<Record<UncappedReason, string>> = {
+	"not-service": "To hold them to these limits, run chopin as its background service:",
+	"old-service": "To hold them to these limits, install its service again:",
+};
 
 /**
  * A machine's Resources, as Docker Desktop's Settings > Resources > Advanced sets its VM: a CPU
@@ -166,11 +174,15 @@ export function MachineResources(
 			)}
 			{applied && !applied.capped && (
 				<p className="machines-secondary">
-					This machine sizes each agent but can't hold them to these limits together.
-					{own?.platform?.os === "linux" && (
+					{applied.uncapped
+						? `Each agent is sized, but agents aren't held to these limits together: ${
+							UNCAPPED_REASONS[applied.uncapped]
+						}.`
+						: "Each agent is sized, but agents aren't held to these limits together."}
+					{own && applied.uncapped && UNCAPPED_FIXES[applied.uncapped] && (
 						<>
-							{" "}Run chopin as its background service to hold them to these limits:{" "}
-							<code>{SERVICE_FIX}</code> (again, if it already runs as one).
+							{" "}
+							{UNCAPPED_FIXES[applied.uncapped]} <code>chopin service install</code>
 						</>
 					)}
 				</p>

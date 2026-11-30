@@ -602,7 +602,7 @@ test("a machine's page sets the CPU and memory limits its agents share, and says
 				memoryMib: 15_360,
 				capped: true,
 				agentProcessors: 8,
-				agentMemoryMib: 15_360,
+				agentMemoryMib: 14_336,
 			},
 		}),
 	});
@@ -616,7 +616,7 @@ test("a machine's page sets the CPU and memory limits its agents share, and says
 	// Nothing saved: every processor and half the memory, as Docker Desktop starts its VM.
 	await expect(resources).toContainText("This machine has 12 logical processors");
 	await expect(resources).toContainText("This machine has 31.1 GiB of memory");
-	await expect(resources).toContainText("Each agent can use up to 8 vCPUs and 15 GiB.");
+	await expect(resources).toContainText("Each agent can use up to 8 vCPUs and 14 GiB.");
 	await expect(resources).toContainText("Applies to agents started from now on.");
 	let cpu = resources.getByRole("slider", { name: "CPU limit" });
 	let memory = resources.getByRole("slider", { name: "Memory limit" });
@@ -632,7 +632,7 @@ test("a machine's page sets the CPU and memory limits its agents share, and says
 	await page.keyboard.press("Home");
 	for (let step = 0; step < 4; step++) await page.keyboard.press("ArrowRight");
 	await expect(cpu).toHaveAttribute("aria-valuetext", "5 CPUs");
-	await expect(resources).toContainText("Each agent can use up to 4 vCPUs and 15 GiB.");
+	await expect(resources).toContainText("Each agent can use up to 4 vCPUs and 14 GiB.");
 	await shot(page, "machine-resources");
 	await memory.focus();
 	for (let step = 0; step < 7; step++) await page.keyboard.press("ArrowLeft");

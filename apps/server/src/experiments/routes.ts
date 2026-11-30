@@ -196,6 +196,7 @@ function resourcesLine(report: ResourcesReport | undefined) {
 				applied.capped,
 				applied.agentProcessors,
 				applied.agentMemoryMib,
+				applied.uncapped ?? "",
 			]
 			: [],
 	].join();
@@ -2548,8 +2549,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let range = limitRanges(host);
 			fail(
 				"resources-out-of-range",
-				`This machine takes 1 to ${range.cpus.max} CPUs and 1 to `
-					+ `${range.memoryMib.max / MIB_PER_GIB} GiB of memory, in whole GiB.`,
+				`This machine takes ${range.cpus.min} to ${range.cpus.max} CPUs and `
+					+ `${range.memoryMib.min / MIB_PER_GIB} to ${range.memoryMib.max / MIB_PER_GIB} GiB `
+					+ "of memory, in whole GiB.",
 			);
 		}
 		let saved = savedLimits({ resourceLimits: limits });
