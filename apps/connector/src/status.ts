@@ -7,6 +7,7 @@ import { logPath, type ServiceHost, type ServiceStatus, serviceStatus } from "./
 import { githubRefusal } from "./github-token";
 import { CONNECTOR_PROTOCOL, VERSION } from "./version";
 import { clones } from "./checkouts";
+import { IMAGE_BUILD } from "./images";
 import {
 	connectors,
 	diskUsage,
@@ -100,8 +101,11 @@ export type StatusReport = {
 		waiting?: Array<{ what: string; since: string }>;
 	}>;
 	service: ServiceStatus | { state: "unknown"; detail: string };
-	/** Whether agents run in NVX microVMs here, and if not, why and the one fix. */
-	sandbox?: SandboxReport;
+	/**
+	 * Whether agents run in NVX microVMs here, and if not, why and the one fix; where they do, how
+	 * their images are built (`imageBuild`), for tools that hand chopin large installs.
+	 */
+	sandbox?: SandboxReport & { imageBuild?: typeof IMAGE_BUILD };
 	log: string;
 	baseDir: string;
 	/** What the installed service runs, as `chopin service install` copied it. */
@@ -254,7 +258,14 @@ export async function collectStatus(options: {
 				: {}),
 		})),
 		service,
-		...(options.sandbox ? { sandbox: options.sandbox } : {}),
+		...(options.sandbox
+			? {
+				sandbox: {
+					...options.sandbox,
+					...(options.sandbox.engine === "nvx" ? { imageBuild: IMAGE_BUILD } : {}),
+				},
+			}
+			: {}),
 		log: logPath(host.platform, directory),
 		baseDir: directory,
 		serviceRuns: config.service?.settings ?? null,

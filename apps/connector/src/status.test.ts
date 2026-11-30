@@ -659,7 +659,8 @@ test("status says where agents run, and for a machine that can't run them why an
 		return { report, text: formatStatus(report).join("\n") };
 	};
 	let running = await status({ engine: "nvx", hypervisor: "kvm" });
-	expect(running.report.sandbox).toEqual({ engine: "nvx", hypervisor: "kvm" });
+	// And that its images are built on a disk of their own, which tools with large installs look for.
+	expect(running.report.sandbox).toEqual({ engine: "nvx", hypervisor: "kvm", imageBuild: "disk" });
 	expect(running.text).toContain("Agents:     Each agent in its own microVM (NVX on KVM)");
 	let none: SandboxReport = {
 		engine: "none",

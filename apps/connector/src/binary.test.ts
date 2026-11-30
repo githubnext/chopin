@@ -41,8 +41,13 @@ test.skipIf(!binary)(
 			stderr: "pipe",
 		});
 		expect(result.stderr.toString()).toBe("");
-		// It reads this machine as this process does: the same user, the same hypervisor device.
-		expect(JSON.parse(result.stdout.toString()).sandbox).toEqual(machineReport());
+		// It reads this machine as this process does: the same user, the same hypervisor device; and
+		// where agents run in microVMs, their images are built on a disk of their own.
+		let report = machineReport();
+		expect(JSON.parse(result.stdout.toString()).sandbox).toEqual({
+			...report,
+			...report.engine === "nvx" ? { imageBuild: "disk" } : {},
+		});
 	},
 );
 
