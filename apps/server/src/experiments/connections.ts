@@ -468,14 +468,30 @@ export class Connections {
 	 * when there is room. Says whether it holds a slot or waits; nothing for a connection that is gone.
 	 * A restart forgets every slot and the line: builds come back as their documents are seen again,
 	 * so a build asked for after the restart may start before an older one that comes back later.
+	 * One that `existed` before (given back after a restart, or moved to its machine's new connection)
+	 * was asked for before any build asked for in the same millisecond since: it goes ahead of them,
+	 * whether they wait or hold a slot not claimed yet.
 	 */
-	take(connectionId: string, documentId: string, at = this.now()): "held" | "queued" | undefined {
+	take(
+		connectionId: string,
+		documentId: string,
+		at = this.now(),
+		existed = false,
+	): "held" | "queued" | undefined {
 		let connection = this.get(connectionId);
 		if (!connection) return undefined;
 		let slots = this.#placed(documentId, connection.machineId);
 		let held = () => slots.held.some(value => value.documentId === documentId);
 		if (!held() && !slots.waiting.some(waiting => waiting.documentId === documentId)) {
-			line(slots.waiting, { documentId, at });
+			if (existed) {
+				// Builds not claimed yet that it was asked for no later than give their slots back first,
+				// so it lands ahead of them in line.
+				for (let value of slots.held.filter(value => !value.claimed && value.at >= at)) {
+					slots.held = slots.held.filter(item => item !== value);
+					line(slots.waiting, { documentId: value.documentId, at: value.at }, true);
+				}
+			}
+			line(slots.waiting, { documentId, at }, existed);
 			this.#promote(connection.machineId);
 		}
 		return held() ? "held" : "queued";

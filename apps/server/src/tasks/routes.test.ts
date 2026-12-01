@@ -2216,6 +2216,8 @@ test("builds asked for while a starting process looks for the earlier ones wait 
 		let newer = await (await context.call(implementationPath(second!.id), review)).json();
 		expect(newer).toMatchObject({ state: "queued" });
 		expect(context.experiments.connections.heldBy(again.connection.id)).toEqual([]);
+		// Asked for in the same millisecond as the one before the restart, which still goes first.
+		context.plan.builds = [{ ...context.plan.builds.at(-1)!, createdAt: newer.createdAt }];
 		await context.implementations.recover([{ id: context.plan.id, machineId: connection.machine }]);
 		context.experiments.connections.recovered();
 		expect(context.experiments.connections.heldBy(again.connection.id)).toEqual([context.plan.id]);
