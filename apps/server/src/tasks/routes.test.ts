@@ -11,7 +11,7 @@ import { CONNECTOR_PROTOCOLS, registerExperimentRoutes } from "../experiments/ro
 import { implementationGraphs } from "./plan-graphs";
 import { registerImplementationRoutes } from "./routes";
 import { queueRebuild, requestBuild } from "./builds";
-import { implementationStatus } from "./notifications";
+import { announceImplementation, implementationStatus } from "./notifications";
 import { buildNotices } from "./build-notices";
 import { LiveSyncCoordinator } from "./live-sync";
 import { serves } from "../experiments/connections";
@@ -19,6 +19,7 @@ import { ARCHIVED, DISCONNECTED, MACHINE_GONE } from "./connector";
 import { testLease } from "../storage/contract-support";
 import type { GitHub } from "../github/client";
 import type { HostedAuth } from "../auth/routes";
+import type { BuildNotice } from "./build-notices";
 
 let checkout = { repository: "owner/repository", branch: "main", commit: "a".repeat(40) };
 
@@ -494,6 +495,119 @@ test("a build whose agent blocked a task ends blocked, with its reason, wherever
 		);
 	} finally {
 		await Plan.close(context.plan);
+	}
+});
+
+test("a build whose agent blocked a task is handed to the Planner once, with its whole reason", async () => {
+	let context = await setup();
+	let handed: BuildNotice[] = [];
+	let reopened: Plan.Plan | undefined;
+	try {
+		context.plan.persistence.onBuildNotice = (_id, notice) => {
+			if (notice.handoff) handed.push(notice);
+		};
+		let { connection, built, claim } = await running(context);
+		await tool(context, claim.runToken, "start_task", { taskId: "first", idempotencyKey: "start" });
+		let reason = "Proof run 7 ended blocked after both reviews: the return-value contract verified "
+			+ "(2 verified, 0 errors), but a panic before the return is not ruled out, so the banner "
+			+ "can still crash the page when the clock is unreadable; the contract has to say what "
+			+ "happens then before the proof can close";
+		await tool(context, claim.runToken, "block_task", {
+			taskId: "first",
+			idempotencyKey: "block",
+			reason,
+		});
+		await tool(context, connection.token, "report_implementation_build", {
+			id: built.id,
+			state: "stopped",
+		});
+		expect(handed).toEqual([{
+			id: `build-end:${built.id}`,
+			text: expect.stringMatching(/^Build blocked on “First”: Proof run 7 .*…\.$/),
+			handoff: { buildId: built.id, kind: "blocked", task: "First", reason, pullRequests: [] },
+		}]);
+		// Announcing the same state again, or reopening the document as a restart does, hands over
+		// nothing more.
+		announceImplementation(context.plan);
+		await Plan.persist(context.plan);
+		reopened = await Plan.open(context.plan.id, context.backend, context.server);
+		reopened.persistence.onBuildNotice = (_id, notice) => {
+			if (notice.handoff) handed.push(notice);
+		};
+		announceImplementation(reopened);
+		expect(handed).toHaveLength(1);
+	} finally {
+		if (reopened) await Plan.close(reopened);
+		await Plan.close(context.plan);
+	}
+});
+
+test("a build its agent ended with tasks left, or returned for changes, is handed to the Planner too", async () => {
+	for (let returned of [false, true]) {
+		let context = await setup();
+		let handed: BuildNotice[] = [];
+		try {
+			context.plan.persistence.onBuildNotice = (_id, notice) => {
+				if (notice.handoff) handed.push(notice);
+			};
+			let { connection, built, claim } = await running(context);
+			let reason =
+				"The task needs a contract for an unreadable clock, which the plan doesn't give.";
+			if (returned) {
+				let asked = await tool(context, claim.runToken, "request_revision", {
+					reason,
+					idempotencyKey: "revise",
+				});
+				expect(asked.isError).toBeUndefined();
+			}
+			await tool(context, connection.token, "report_implementation_build", {
+				id: built.id,
+				state: "stopped",
+			});
+			expect(handed.map(notice => notice.handoff)).toEqual([
+				returned
+					? { buildId: built.id, kind: "returned", reason, pullRequests: [] }
+					: {
+						buildId: built.id,
+						kind: "unfinished",
+						reason: "The build stopped before it finished.",
+						tasksLeft: ["First"],
+						pullRequests: [],
+					},
+			]);
+		} finally {
+			await Plan.close(context.plan);
+		}
+	}
+});
+
+test("a build a person stopped, in Chopin or at its machine's terminal, is not handed to the Planner", async () => {
+	for (let where of ["chopin", "terminal"] as const) {
+		let context = await setup();
+		let handed: BuildNotice[] = [];
+		try {
+			context.plan.persistence.onBuildNotice = (_id, notice) => {
+				if (notice.handoff) handed.push(notice);
+			};
+			let { connection, built } = await running(context);
+			if (where === "chopin") {
+				expect((await context.call(`${context.path}/stop`, { id: built.id })).status).toBe(200);
+				expect(buildNotices(context.plan).at(-1)?.text).toBe("Build stopped by @test.");
+			} else {
+				// Ctrl-C at the connector's terminal, as it reports it.
+				await tool(context, connection.token, "report_implementation_build", {
+					id: built.id,
+					state: "failed",
+					error: "Stopped from the connector terminal.",
+				});
+				expect(buildNotices(context.plan).at(-1)?.text).toBe(
+					"Build stopped: Stopped from the connector terminal.",
+				);
+			}
+			expect(handed).toEqual([]);
+		} finally {
+			await Plan.close(context.plan);
+		}
 	}
 });
 

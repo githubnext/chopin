@@ -138,6 +138,7 @@ import { resolveInstruction } from "./experiments/spikes";
 import { openDecisions } from "./conversation-plan/decisions";
 import { locksEditing, requestBuild } from "./tasks/builds";
 import { pendingLinks, relinkInstruction } from "./tasks/relink";
+import { handBuildToPlanner } from "./tasks/build-handoff";
 import { BuildReadiness } from "./tasks/readiness";
 import { createDocument as createHostedDocument, MCP_SESSION_IDLE_MS } from "./mcp/hosted";
 import { CANNOT_STEER } from "./chat/steering";
@@ -507,9 +508,16 @@ function documentBackend(): Service.Backend {
 		liveBuild: !!config.liveBuild,
 		onBuildStopped: id => liveSync?.stopped(id),
 		onBuildNotice: (id, notice) => {
-			announceBuildNotice(id, notice).catch(err =>
-				console.error(`[build] could not post ${notice.id} in ${id}'s Chat:`, err)
-			);
+			announceBuildNotice(id, notice)
+				.then(
+					() =>
+						notice.handoff && !cutting
+						&& handBuildToPlanner(buildHandoffDeps(), id, notice.handoff),
+					err => console.error(`[build] could not post ${notice.id} in ${id}'s Chat:`, err),
+				)
+				.catch(err =>
+					console.error(`[build] could not hand ${notice.id} to ${id}'s Planner:`, err)
+				);
 		},
 		onEditingUnlocked: createEditingUnlocked({
 			withDocumentLock,
@@ -519,6 +527,27 @@ function documentBackend(): Service.Backend {
 			refreshSpikes: id => spikeScout?.refresh(id),
 			onError: (message, err) => console.error(message, err),
 		}),
+	};
+}
+
+/**
+ * What a build that stopped before it finished needs to reach its document's Planner: under the
+ * remote harness a machine is asked to start the Planner, as an `@chopin` message does, and the
+ * turn starts once one is attached within the bounded wait.
+ */
+function buildHandoffDeps() {
+	return {
+		agent: !!config.agent,
+		channel: (id: string) => storage.channels.get(id),
+		...(plannerAttachments
+			? {
+				attached: async (id: string) => {
+					await plannerStarting(id);
+					return plannerAttachments!.confirmed(id);
+				},
+			}
+			: {}),
+		start: serverInstruction,
 	};
 }
 

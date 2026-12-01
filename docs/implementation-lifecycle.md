@@ -73,6 +73,22 @@ Archiving or restoring a document does not change any document or graph version 
 
 When a build on a connected machine stops or fails after claiming the graph, Chopin automatically records a revision request with the failure reason and unlocks the document so it never stays stuck read-only. Re-running **Build plan** starts a fresh attempt rather than replaying an interrupted session.
 
+## A build that stops before it finishes
+
+Chat gets a line for every build that ends (`apps/server/src/tasks/build-notices.ts`), cut to 200 characters. A build that stopped before it finished also goes to the document's Planner (`apps/server/src/tasks/build-handoff.ts`), so the people there aren't left with that line and nothing else. That is a first build that ended in one of these ways, or a rebuild that failed:
+
+- ended **blocked**: its agent blocked a task;
+- **failed**: with an error, including one that never started;
+- stopped **unfinished**: its agent ended its turn with tasks left and said nothing about them ("Build stopped before it finished.");
+- was **returned for changes**: its agent called `request_revision` with a reason.
+
+How the Planner hears it:
+
+- The Planner gets one turn nobody typed, shown in Chat as "Looking into why the build was blocked", "… failed", "… stopped before it finished" or "… was returned for changes". Its instruction carries what happened in full: the blocked task's title and reason, the error, the titles of the tasks left, or the reason it was returned, with the pull requests the build opened first. It asks the Planner to tell the people what stopped the build and what it means for the document, to change the document if the build needs that (asking a Decision only where a person has to choose), and to say what comes next, without starting a build unless a person asks for one.
+- It starts once per build end: its Chat notice has the stable id `build-handoff:<build id>`, so a repeat or a restart starts nothing again, and a build end seen only when a document is opened later starts nothing.
+- It starts as other server-authored turns do: under the document's existing Planner owner only, never claiming one. Under `HARNESS=remote` a machine is asked to start the Planner and the turn waits a bounded time for it to attach. While the Planner runs another turn it waits in line. It is dropped, leaving only the Chat line, when nothing can take it (no agent, no owner, no Planner attached in time, an archived document, a process shutting down) or once a newer build has started.
+- A build a person stopped, in Chopin or with Ctrl-C at the machine's terminal, and a build that finished, hand nothing over.
+
 ## MCP lifecycle tools
 
 | Tool                   | What it does                                                                                   |
