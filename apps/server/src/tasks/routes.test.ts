@@ -6,7 +6,7 @@ import { Admission } from "../auth/admission";
 import { Router } from "../http/router";
 import { openPlan, openSiblingPlan } from "../testing/plan";
 import * as Plan from "../plan/service";
-import { CONNECTOR_PROTOCOL_HEADER } from "@chopin/protocol/connector";
+import { CONNECTOR_PROTOCOL_HEADER, resourcesHeaders } from "@chopin/protocol/connector";
 import { CONNECTOR_PROTOCOLS, registerExperimentRoutes } from "../experiments/routes";
 import { implementationGraphs } from "./plan-graphs";
 import { registerImplementationRoutes } from "./routes";
@@ -260,6 +260,8 @@ async function setup(
 		cookie = issued.cookie,
 		/** The connector protocol the caller speaks; null sends none, as a coding agent does. */
 		protocol: number | null = CONNECTOR_PROTOCOLS.max,
+		/** Other headers, such as what a connector reports of its machine. */
+		extra: Record<string, string> = {},
 	) => {
 		let response = await router.handle(
 			new Request(config.origin + url, {
@@ -271,6 +273,7 @@ async function setup(
 					// What a current connector sends; browser routes ignore it.
 					...(protocol === null ? {} : { [CONNECTOR_PROTOCOL_HEADER]: String(protocol) }),
 					...MICROVMS,
+					...extra,
 				},
 				...(value ? { body: JSON.stringify(value) } : {}),
 			}),
@@ -345,6 +348,7 @@ async function tool(
 	name: string,
 	args: unknown = {},
 	protocol?: number | null,
+	headers?: Record<string, string>,
 ) {
 	let response = await context.call(
 		"/connector/mcp",
@@ -358,6 +362,7 @@ async function tool(
 		undefined,
 		undefined,
 		protocol,
+		headers,
 	);
 	let text = await response.text();
 	let body = JSON.parse(text);
@@ -2064,6 +2069,259 @@ test("one document the sweep can't read never keeps it from the others", async (
 		});
 		expect(claim.build).toMatchObject({ id: next.id, state: "starting" });
 	} finally {
+		await Plan.close(second!);
+		await Plan.close(context.plan);
+	}
+});
+
+/** The headers a connector that runs `builds` builds at once reports its machine with. */
+function runsAtOnce(builds: number) {
+	return resourcesHeaders({
+		host: { processors: 16, memoryMib: 65_536, multiVcpu: true },
+		applied: {
+			cpus: 16,
+			memoryMib: 59_392,
+			capped: true,
+			agentProcessors: 8,
+			agentMemoryMib: 16_384,
+			builds,
+		},
+	});
+}
+
+test("a lower builds at once a connector reports waits for a claim already under way, and applies after it", async () => {
+	let context = await setup();
+	let [second] = await siblings(context, 1);
+	let review = { planRevision: 0, graphVersion: 1, graphRevision: 1 };
+	let connection = await paired(context);
+	reportBuilds(context, connection, 2);
+	let store = context.experiments.service.store;
+	let active = store.active.bind(store);
+	try {
+		let first = await (await context.call(context.path, review)).json();
+		let next = await (await context.call(implementationPath(second!.id), review)).json();
+		await tool(context, connection.token, "claim_implementation_build", {
+			id: first.id,
+			documentId: context.plan.id,
+		});
+		// The second claim pauses on its last check of the machine's work.
+		let paused = Promise.withResolvers<void>();
+		let resume = Promise.withResolvers<void>();
+		store.active = async () => {
+			paused.resolve();
+			await resume.promise;
+			store.active = active;
+			return active();
+		};
+		let order: string[] = [];
+		let claiming = tool(context, connection.token, "claim_implementation_build", {
+			id: next.id,
+			documentId: second!.id,
+		}).then(value => {
+			order.push("claim");
+			return value;
+		});
+		await paused.promise;
+		// The owner lowered the count to one: the connector says so on its next request.
+		let reporting = tool(
+			context,
+			connection.token,
+			"renew_implementation_build",
+			{
+				id: first.id,
+				documentId: context.plan.id,
+			},
+			undefined,
+			runsAtOnce(1),
+		).then(() => order.push("report"));
+		await Bun.sleep(20);
+		expect(order).toEqual([]);
+		resume.resolve();
+		expect((await claiming).build).toMatchObject({ id: next.id, state: "starting" });
+		await reporting;
+		expect(order).toEqual(["claim", "report"]);
+		// Both were claimed before the lower count, so both run; no third one is offered.
+		expect(context.experiments.connections.capacity(connection.machine)).toBe(1);
+		let live = context.experiments.connections.get(connection.connection.id)!;
+		expect(await context.implementations.offers(live)).toEqual([]);
+	} finally {
+		store.active = active;
+		await Plan.close(second!);
+		await Plan.close(context.plan);
+	}
+});
+
+test("a claim that comes again after its machine lowered builds at once still answers the same claim", async () => {
+	let context = await setup();
+	let [second] = await siblings(context, 1);
+	let review = { planRevision: 0, graphVersion: 1, graphRevision: 1 };
+	let connection = await paired(context);
+	reportBuilds(context, connection, 2);
+	try {
+		let first = await (await context.call(context.path, review)).json();
+		let next = await (await context.call(implementationPath(second!.id), review)).json();
+		await tool(context, connection.token, "claim_implementation_build", {
+			id: first.id,
+			documentId: context.plan.id,
+		});
+		let args = { id: next.id, documentId: second!.id };
+		let lost = await tool(context, connection.token, "claim_implementation_build", args);
+		// Its answer was lost; the connector registers again, now reporting one at a time.
+		let again = await reconnect(context, connection.machineToken);
+		expect(context.experiments.connections.capacity(connection.machine)).toBe(1);
+		let replayed = await tool(context, again.token, "claim_implementation_build", args);
+		expect(replayed).toMatchObject({
+			runToken: lost.runToken,
+			build: { id: next.id, state: "starting", connectionId: again.connection.id },
+		});
+	} finally {
+		await Plan.close(second!);
+		await Plan.close(context.plan);
+	}
+});
+
+test("a late refusal for an archived build ends only that build, never a newer one", async () => {
+	let context = await setup();
+	let review = { planRevision: 0, graphVersion: 1, graphRevision: 1 };
+	let connection = await paired(context);
+	try {
+		let built = await (await context.call(context.path, review)).json();
+		await tool(context, connection.token, "claim_implementation_build", { id: built.id });
+		await tool(context, connection.token, "report_implementation_build", {
+			id: built.id,
+			state: "failed",
+			error: "Startup failed",
+		});
+		let retried = await (await context.call(context.path, { ...review, retryOf: built.id })).json();
+		// A refusal of the first build's claim arrives late, for a document that is not archived now.
+		await context.implementations.refused(context.plan.id, built.id, "archived", ARCHIVED);
+		await context.implementations.refused(context.plan.id, retried.id, "archived", ARCHIVED);
+		expect(context.plan.builds.at(-1)).toMatchObject({ id: retried.id, state: "queued" });
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
+test("builds asked for while a starting process looks for the earlier ones wait behind them", async () => {
+	let context = await setup();
+	let [second] = await siblings(context, 1);
+	let review = { planRevision: 0, graphVersion: 1, graphRevision: 1 };
+	let connection = await paired(context);
+	try {
+		let older = await (await context.call(context.path, review)).json();
+		context.restart();
+		context.experiments.connections.recovering();
+		let again = await reconnect(context, connection.machineToken);
+		// Asked for now, with the machine's only slot free: it waits all the same.
+		let newer = await (await context.call(implementationPath(second!.id), review)).json();
+		expect(newer).toMatchObject({ state: "queued" });
+		expect(context.experiments.connections.heldBy(again.connection.id)).toEqual([]);
+		await context.implementations.recover([{ id: context.plan.id, machineId: connection.machine }]);
+		context.experiments.connections.recovered();
+		expect(context.experiments.connections.heldBy(again.connection.id)).toEqual([context.plan.id]);
+		expect(context.experiments.connections.queued(again.connection.id)).toEqual([second!.id]);
+		expect(context.plan.builds.at(-1)).toMatchObject({
+			id: older.id,
+			connectionId: again.connection.id,
+		});
+	} finally {
+		await Plan.close(second!);
+		await Plan.close(context.plan);
+	}
+});
+
+test("a stale list of a machine's builds never moves a document's newer build off another machine", async () => {
+	let context = await setup();
+	let review = { planRevision: 0, graphVersion: 1, graphRevision: 1 };
+	let laptop = await paired(context);
+	try {
+		let built = await (await context.call(context.path, review)).json();
+		let going = await context.implementations.going(laptop.machine);
+		expect(going).toEqual([expect.objectContaining({ id: context.plan.id, build: built.id })]);
+		// The build ends, and its retry goes to another machine of the same person.
+		await tool(context, laptop.token, "claim_implementation_build", { id: built.id });
+		await tool(context, laptop.token, "report_implementation_build", {
+			id: built.id,
+			state: "failed",
+			error: "Startup failed",
+		});
+		let desktop = await paired(context);
+		context.experiments.connections.choose(context.plan.id, "U_test", desktop.machine);
+		let retried = await (await context.call(context.path, { ...review, retryOf: built.id })).json();
+		expect(retried.connectionId).toBe(desktop.connection.id);
+		// The laptop's connection opens with the list read before.
+		let live = context.experiments.connections.get(laptop.connection.id)!;
+		await context.implementations.place(live, going);
+		expect(context.experiments.connections.heldBy(laptop.connection.id)).toEqual([]);
+		expect(context.experiments.connections.heldBy(desktop.connection.id)).toEqual([
+			context.plan.id,
+		]);
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
+test("disconnecting a machine waits for an admission to it already under way", async () => {
+	let context = await setup();
+	let review = { planRevision: 0, graphVersion: 1, graphRevision: 1 };
+	let connection = await paired(context);
+	try {
+		// An admission to the machine is under way.
+		let admitted = Promise.withResolvers<void>();
+		let admission = context.experiments.connections.admitting(
+			connection.machine,
+			() => admitted.promise,
+		);
+		let done = false;
+		let revoking = context.call(`/api/connector/machines/${connection.machine}/revoke`, {})
+			.then(response => {
+				done = true;
+				return response;
+			});
+		await Bun.sleep(20);
+		expect(done).toBe(false);
+		admitted.resolve();
+		await admission;
+		expect((await revoking).status).toBe(200);
+		// Its connection is gone, so a build asked for now has nowhere to go.
+		expect((await context.call(context.path, review)).status).not.toBe(200);
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
+test("a claim refused because the machine's owner can no longer push ends that build and frees its slot", async () => {
+	let context = await setup();
+	let [second] = await siblings(context, 1);
+	let review = { planRevision: 0, graphVersion: 1, graphRevision: 1 };
+	let connection = await paired(context);
+	let github = context.auth.github;
+	let access = github.repositoryAccess;
+	try {
+		let built = await (await context.call(context.path, review)).json();
+		let next = await (await context.call(implementationPath(second!.id), review)).json();
+		github.repositoryAccess = async (token, owner, name) => {
+			let repository = await access.call(github, token, owner, name);
+			return repository && {
+				...repository,
+				permissions: { pull: true, push: false, admin: false },
+			};
+		};
+		let refused = await tool(context, connection.token, "claim_implementation_build", {
+			id: built.id,
+			documentId: context.plan.id,
+		});
+		let why = "This machine's owner can no longer push to owner/repository.";
+		expect(refused.content[0].text).toBe(`invalid-state: ${why}`);
+		expect(context.plan.builds.at(-1)).toMatchObject({ state: "failed", error: why });
+		github.repositoryAccess = access;
+		expect(await tool(context, connection.token, "wait_for_work")).toEqual({
+			id: next.id,
+			kind: "implementation",
+			documentId: second!.id,
+		});
+	} finally {
+		github.repositoryAccess = access;
 		await Plan.close(second!);
 		await Plan.close(context.plan);
 	}

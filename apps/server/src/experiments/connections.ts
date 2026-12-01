@@ -191,6 +191,11 @@ export class Connections {
 	 * Which of the machine's connections a build is bound to is the build's own `connectionId`.
 	 */
 	#slots = new Map<string, { held: Held[]; waiting: Waiting[] }>();
+	/**
+	 * Until a starting process has found the builds an earlier one left waiting, nothing starts: a
+	 * build asked for now waits in line, and those found join it by when they were asked for.
+	 */
+	#recovering = false;
 	#used = new Map<string, string>();
 	/** Each person's machine for a document, keyed by document and person; none is automatic. */
 	#choices = new Map<string, string>();
@@ -453,7 +458,7 @@ export class Connections {
 	/** Whether a live connection's machine has a slot for another build. */
 	room(connectionId: string) {
 		let connection = this.get(connectionId);
-		return !!connection
+		return !!connection && !this.#recovering
 			&& (this.#slots.get(connection.machineId)?.held.length ?? 0)
 				< this.capacity(connection.machineId);
 	}
@@ -487,6 +492,8 @@ export class Connections {
 		let held = slots.held.find(value => value.documentId === documentId);
 		if (held) held.claimed = true;
 		else slots.held.push({ documentId, at, claimed: true });
+		// One more claimed build may leave a slot too many reserved for one not claimed yet.
+		this.#promote(connection.machineId);
 	}
 	/** A machine's builds, once a document's build is off every other machine. */
 	#placed(documentId: string, machineId: string) {
@@ -504,6 +511,29 @@ export class Connections {
 	release(documentId: string, machineId?: string) {
 		if (machineId === undefined) this.#unplace(documentId);
 		else this.#unplace(documentId, undefined, machineId);
+	}
+	/** How many builds its connector claimed hold slots on a machine, leaving out `except`'s. */
+	claimedOn(machineId: string, except?: string) {
+		return (this.#slots.get(machineId)?.held ?? []).filter(held =>
+			held.claimed && held.documentId !== except
+		).length;
+	}
+	/**
+	 * Admit work to a machine one admission at a time: a build taking its place in line, a claim,
+	 * a new limit its connector reports, its connection opening or its disconnection. Each sees the
+	 * last one's slots, so none starts work another would have refused.
+	 */
+	admitting<T>(machineId: string, action: () => Promise<T>): Promise<T> {
+		return this.locked(`machine:${machineId}`, action);
+	}
+	/** A starting process looks for the builds an earlier one left: nothing starts until `recovered`. */
+	recovering() {
+		this.#recovering = true;
+	}
+	/** The builds an earlier process left are back in line: what waits starts, earliest first. */
+	recovered() {
+		this.#recovering = false;
+		for (let machineId of this.#slots.keys()) this.#promote(machineId);
 	}
 	/** The documents whose builds hold a slot or wait for one on a machine. */
 	machineDocuments(machineId: string): string[] {
@@ -564,7 +594,7 @@ export class Connections {
 	 */
 	#promote(machineId: string) {
 		let slots = this.#slots.get(machineId);
-		if (!slots) return;
+		if (!slots || this.#recovering) return;
 		let capacity = this.capacity(machineId);
 		while (slots.held.length > capacity) {
 			let latest = slots.held.reduce<Held | undefined>(
