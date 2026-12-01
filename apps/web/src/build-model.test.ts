@@ -25,6 +25,7 @@ import {
 	liveTaskGroups,
 	liveTaskState,
 	planSourceLine,
+	planStateBlocker,
 	pullRequestCommits,
 	pullRequestNumber,
 	retryAction,
@@ -43,6 +44,7 @@ import type {
 	BuildRequest,
 	ImplementationSnapshot,
 	LiveSnapshot,
+	PlanStateView,
 } from "@chopin/protocol/implementation";
 
 type History = ImplementationSnapshot["lifecycle"]["history"][number];
@@ -1252,5 +1254,124 @@ describe("the running build in Chat's build card", () => {
 				.toBeUndefined();
 		}
 		expect(buildRun(snapshot())).toBeUndefined();
+	});
+});
+
+describe("the plan's draft or ready state", () => {
+	let context = {
+		state: { stage: "idle" } as const,
+		userId: "u",
+		live: false,
+		canEdit: true,
+		connected: true,
+		planner: true,
+		hasContent: true,
+	};
+	let look = (value: ImplementationSnapshot, change = {}) =>
+		buildLook(value, { ...context, ...change });
+	let draft: PlanStateView = {
+		state: "draft",
+		reason: "Planning is writing the formal files",
+		revision: 4,
+		by: { kind: "planner" },
+		at: "2026-12-01T10:00:00.000Z",
+		seq: 1,
+	};
+	let ready: PlanStateView = { ...draft, state: "ready", reason: "Spec and SPOTs are in" };
+
+	it("holds Build plan while the plan is a draft, with its reason", () => {
+		expect(look(snapshot({ planState: draft }))).toEqual({
+			kind: "plan",
+			blocked: "The plan is a draft: Planning is writing the formal files",
+		});
+		// The server's blocker in the snapshot reads the same.
+		expect(look(snapshot({
+			planState: draft,
+			blockers: ["The plan is a draft: Planning is writing the formal files"],
+		}))).toEqual({
+			kind: "plan",
+			blocked: "The plan is a draft: Planning is writing the formal files",
+		});
+	});
+
+	it("builds a plan marked ready only at the revision it was marked on, as the server does", () => {
+		expect(look(snapshot({ planState: ready }))).toEqual({ kind: "plan", blocked: undefined });
+		// Marked at revision 3, and the document is at 4 since: a draft until it is checked again.
+		let moved = { ...ready, revision: 3 };
+		let blocked = "The plan changed after it was marked ready at revision 3; "
+			+ "it is a draft until the Planner checks revision 4.";
+		expect(look(snapshot({ planState: moved }))).toEqual({ kind: "plan", blocked });
+		expect(look(snapshot({
+			planState: { ...moved, changedSince: { readyRevision: 3, currentRevision: 4 } },
+		}))).toEqual({ kind: "plan", blocked });
+		expect(planStateBlocker(ready, 4)).toBeUndefined();
+		expect(planStateBlocker(undefined, 4)).toBeUndefined();
+	});
+
+	it("names investigations before the draft, and the draft before accepted comments", () => {
+		let held = snapshot({
+			planState: draft,
+			blockers: ["required investigations", "accepted comments awaiting plan changes"],
+			buildInvestigations: [{ id: "evidence", brief: "Measure startup", reason: "Choose" }],
+		});
+		expect(look(held)).toMatchObject({ blocked: "Waiting on 1 investigation" });
+		held.buildInvestigations = [];
+		expect(look(held)).toMatchObject({
+			blocked: "The plan is a draft: Planning is writing the formal files",
+		});
+	});
+
+	it("withholds Retry and Build changes while the plan is a draft", () => {
+		expect(look(snapshot({ build: build("failed"), planState: draft })))
+			.toMatchObject({ kind: "stopped", retry: false });
+		expect(look(snapshot({ build: build("failed"), planState: ready })))
+			.toMatchObject({ kind: "stopped", retry: true });
+		let stale = live({ outOfSync: true, changes: 2 });
+		stale.planState = draft;
+		expect(look(stale)).toMatchObject({
+			kind: "stale",
+			blocked: "The plan is a draft: Planning is writing the formal files",
+		});
+	});
+
+	it("says why a press was refused when the plan turned draft meanwhile, then lets it build again once ready", () => {
+		let refusal = "The plan is a draft: Converted to draft by @mona";
+		expect(buildRefusalCopy(refusal)).toBe(refusal);
+		let refused = { state: { stage: "failed", message: refusal } as const };
+		expect(
+			look(snapshot({ planState: { ...draft, reason: "Converted to draft by @mona" } }), refused),
+		)
+			.toEqual({ kind: "plan", blocked: refusal });
+		expect(look(snapshot({ planState: ready }), refused)).toEqual({
+			kind: "plan",
+			blocked: undefined,
+		});
+		// Any other refusal still reads as a stopped build.
+		expect(look(snapshot({ planState: ready }), { state: { stage: "failed", message: "Busy" } }))
+			.toMatchObject({ kind: "stopped", tip: "Busy" });
+	});
+
+	it("waits for the plan to be marked ready instead of spinning on a one-click Build", () => {
+		let held = snapshot({
+			planState: draft,
+			blockers: ["The plan is a draft: Planning is writing the formal files"],
+			buildRequested: { by: "u", revision: 4 },
+		});
+		expect(firstBuildStep(held, { stage: "waiting" }, "u")).toEqual({ view: "waiting" });
+		expect(look(held, { state: { stage: "waiting" } })).toEqual({
+			kind: "plan",
+			blocked: "The plan is a draft: Planning is writing the formal files",
+		});
+		// Marked ready: the waiting press starts the build.
+		expect(
+			firstBuildStep(snapshot({ planState: ready, buildRequested: { by: "u", revision: 4 } }), {
+				stage: "waiting",
+			}, "u"),
+		).toEqual({ view: "working", next: "start" });
+	});
+
+	it("leaves a document whose plan state was never set as it was", () => {
+		expect(look(snapshot())).toEqual({ kind: "plan", blocked: undefined });
+		expect(look(snapshot({ build: build("failed") }))).toMatchObject({ retry: true });
 	});
 });

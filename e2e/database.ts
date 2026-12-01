@@ -273,6 +273,7 @@ async function seed(
 		...(state.builds ? { builds: state.builds } : {}),
 		...(state.execution ? { execution: state.execution } : {}),
 		...(state.lifecycle ? { lifecycle: state.lifecycle } : {}),
+		...(state.planState ? { planState: state.planState } : {}),
 	};
 	await sql(port, async database => {
 		await database`

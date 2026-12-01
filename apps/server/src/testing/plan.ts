@@ -20,6 +20,8 @@ export type SeedState = {
 	/** The run an agent claimed for the latest build. */
 	execution?: import("../tasks/graphs").Run;
 	revision?: number;
+	/** The plan's draft or ready mark, as the sidecar keeps it. */
+	planState?: import("../tasks/plan-state").PlanState;
 	questions?: unknown[];
 	openQuestions?: unknown[];
 	threads?: unknown[];

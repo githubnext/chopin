@@ -5,6 +5,7 @@
 @import "./plates/machine-settings.css";
 @import "./plates/conversation.css";
 @import "./plates/running-build.css";
+@import "./plates/plan-state.css";
 @import "./plates/identity.css";
 @import "./plates/decisions.css";
 @import "./plates/resolved-comments.css";

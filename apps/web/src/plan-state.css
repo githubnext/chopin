@@ -1,0 +1,47 @@
+/* The plan's state, above the build card: a pull request's Draft or Ready, why, and who set it. */
+.plan-state {
+	gap: calc(var(--spacing) * 2);
+	margin-block-end: calc(var(--spacing) * 3);
+}
+
+.plan-state-top {
+	display: flex;
+	min-width: 0;
+	align-items: center;
+	gap: calc(var(--spacing) * 2);
+}
+
+.plan-state-action {
+	flex: none;
+	margin-inline-start: auto;
+}
+
+.plan-state-reason {
+	margin: 0;
+	color: var(--color-text-primary);
+	overflow-wrap: anywhere;
+}
+
+.plan-state-checking {
+	display: inline-flex;
+	align-items: center;
+	gap: calc(var(--spacing) * 1.5);
+	margin: 0;
+	color: var(--color-text-secondary);
+	font-size: var(--text-xs);
+}
+
+.plan-state-by {
+	margin: 0;
+	color: var(--color-text-tertiary);
+	font-size: var(--text-xs);
+	font-variant-numeric: tabular-nums;
+}
+
+/* Beside Build plan in the document header: the badge, and Mark ready while it is a draft. */
+.plan-state-header {
+	display: inline-flex;
+	min-width: 0;
+	align-items: center;
+	gap: calc(var(--spacing) * 2);
+}
