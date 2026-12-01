@@ -1,6 +1,13 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { gibWords, limitsToSave, MachineSettings, sizeNote } from "./machine-settings";
+import {
+	buildsShown,
+	buildsWords,
+	gibWords,
+	limitsToSave,
+	MachineSettings,
+	sizeNote,
+} from "./machine-settings";
 import { AGENT_SIZES } from "@chopin/protocol/connector";
 
 import type { UncappedReason } from "@chopin/protocol/connector";
@@ -130,9 +137,9 @@ test("an owner's machine starts at every processor and its memory less what the 
 	expect(said).not.toContain("picks up the change");
 	expect(said).not.toContain("together");
 	let html = markup(machine);
-	// Two sliders the owner can move: 1 to 12 CPUs, and 2 to 31 GiB in whole GiB.
+	// Sliders the owner can move: 1 to 12 CPUs, 2 to 31 GiB in whole GiB, and builds at once.
 	let sliders = [...html.matchAll(/<input[^>]*type="range"[^>]*>/g)].map(([input]) => input);
-	expect(sliders).toHaveLength(2);
+	expect(sliders).toHaveLength(3);
 	expect(sliders[0]).toContain('min="1"');
 	expect(sliders[0]).toContain('max="12"');
 	expect(sliders[0]).toContain('aria-valuetext="12 CPUs"');
@@ -278,7 +285,7 @@ test("a teammate reads a shared machine's limits but can't move them", () => {
 	let html = markup(machine, "rival");
 	expect(buttons(html)).toEqual([]);
 	let sliders = [...html.matchAll(/<input[^>]*type="range"[^>]*>/g)].map(([input]) => input);
-	expect(sliders).toHaveLength(2);
+	expect(sliders).toHaveLength(3);
 	for (let slider of sliders) expect(slider).toContain("disabled");
 	// The sizes read as chosen, and none can be chosen.
 	for (let row of sizes(html)) {
@@ -396,12 +403,17 @@ test("sizes its connector hasn't taken up yet are told apart, and a connector fr
 	expect(pending).toContain(
 		"builds start with 8 vCPUs and 16 GiB until chopin on this machine picks up the change.",
 	);
+	// One from before sizes runs one build at a time too, which the same update fixes.
 	let { sizes: _, ...older } = sizedApplied([8, 16_384], [8, 16_384]);
 	expect(words(own({ host: sizedHost, saved: {}, applied: older }))).toContain(
-		"Every agent gets the Auto size until chopin on this machine is updated: chopin update",
+		"Every agent gets the Auto size, and builds run one at a time, until chopin on this machine is updated: chopin update",
 	);
 	expect(words(teammates({ host: sizedHost, saved: {}, applied: older }), "rival")).toContain(
-		"Every agent gets the Auto size until rival updates chopin on it.",
+		"Every agent gets the Auto size, and builds run one at a time, until rival updates chopin on it.",
+	);
+	// One that sizes them but doesn't say how many builds it runs says only that.
+	expect(words(own({ host: sizedHost, saved: {}, applied: { ...older, builds: 2 } }))).toContain(
+		"Every agent gets the Auto size until chopin on this machine is updated: chopin update",
 	);
 });
 
@@ -427,4 +439,141 @@ test("memory is said in GiB, to a tenth where it isn't whole", () => {
 	expect(gibWords(16_384)).toBe("16 GiB");
 	expect(gibWords(31_890)).toBe("31.1 GiB");
 	expect(gibWords(1024)).toBe("1 GiB");
+});
+
+/** The Builds at once block's words, as a reader hears them, up to the note that follows it. */
+function buildsBlock(machine: Machine | TeammateMachine, owner?: string) {
+	let said = markup(machine, owner)
+		.replace(/<script\b[^>]*>.*?<\/script>/gs, " ")
+		.replace(/<[^>]+>/g, " ")
+		.replace(/\s+/g, " ");
+	let start = said.indexOf("Builds at once");
+	return start < 0 ? "" : said.slice(start, said.indexOf("Applies to agents started", start));
+}
+
+/** The Builds at once slider and its Auto checkbox, as drawn. */
+function buildsControls(html: string) {
+	let sliders = [...html.matchAll(/<input[^>]*type="range"[^>]*>/g)].map(([input]) => input);
+	let auto = /<input[^>]*type="checkbox"[^>]*>/.exec(html)?.[0] ?? "";
+	return { slider: sliders[2] ?? "", auto };
+}
+
+test("builds at once follow the limits and each build's size on Auto, and the owner can set 1 to 16", () => {
+	let machine = own({
+		host: { processors: 80, memoryMib: 644_096, multiVcpu: true },
+		saved: {},
+		applied: {
+			cpus: 80,
+			memoryMib: 623_616,
+			capped: true,
+			agentProcessors: 8,
+			agentMemoryMib: 16_384,
+			sizes: {
+				planner: { processors: 8, memoryMib: 16_384 },
+				build: { processors: 8, memoryMib: 16_384 },
+			},
+			builds: 10,
+		},
+	});
+	// Builds of 8 vCPUs and 16 GiB: 80 CPUs hold 10 side by side, before memory runs out.
+	expect(buildsBlock(machine)).toBe(
+		"Builds at once 10 builds Auto, as many as these limits hold More builds wait, and each starts as one finishes. ",
+	);
+	let { slider, auto } = buildsControls(markup(machine));
+	expect(slider).toContain('min="1"');
+	expect(slider).toContain('max="16"');
+	expect(slider).toContain('aria-valuetext="10 builds"');
+	expect(slider).not.toContain("disabled");
+	expect(auto).toContain('checked=""');
+	expect(auto).not.toContain("disabled");
+});
+
+test("a saved number of builds is shown in place of Auto, and a teammate reads it", () => {
+	let resources = (saved: { builds?: number; cpus?: number }) => ({
+		host: { processors: 16, memoryMib: 65_536, multiVcpu: true },
+		saved,
+		applied: sizedApplied([8, 16_384], [8, 16_384]),
+	});
+	let mine = own(resources({ builds: 1 }));
+	expect(buildsBlock(mine)).toContain("Builds at once 1 build");
+	let { slider, auto } = buildsControls(markup(mine));
+	expect(slider).toContain('aria-valuetext="1 build"');
+	expect(auto).not.toContain('checked=""');
+	let theirs = teammates(resources({ builds: 6 }));
+	let html = markup(theirs, "rival");
+	expect(buildsBlock(theirs, "rival")).toContain("Builds at once 6 builds");
+	expect(buildsControls(html).slider).toContain("disabled");
+	expect(buildsControls(html).auto).toContain("disabled");
+});
+
+test("Auto runs as many builds as fit both limits side by side, at the size each build gets", () => {
+	let multiVcpu = true;
+	// 16 CPUs hold two builds of 8 vCPUs, though 58 GiB would hold three of 16 GiB.
+	expect(buildsShown({ cpus: 16, memoryMib: 59_392 }, multiVcpu)).toBe(2);
+	// Small builds of 1 vCPU and 2 GiB: memory holds 19 of them beside their 1 GiB each; 16 at most.
+	expect(
+		buildsShown(
+			{ cpus: 16, memoryMib: 59_392, build: { processors: 1, memoryMib: 2048 } },
+			multiVcpu,
+		),
+	)
+		.toBe(16);
+	// Where NVX boots one vCPU, every build has one, so memory decides: 27 GiB holds one of 16 GiB.
+	expect(buildsShown({ cpus: 12, memoryMib: 27_648 }, false)).toBe(1);
+	// What the owner chose stands, whatever the limits hold.
+	expect(buildsShown({ cpus: 2, memoryMib: 4096, builds: 6 }, multiVcpu)).toBe(6);
+	expect(buildsWords(1)).toBe("1 build");
+	expect(buildsWords(16)).toBe("16 builds");
+});
+
+test("builds at once are saved only when chosen, so Auto follows the limits", () => {
+	let resources = { host, saved: {}, applied: null };
+	expect(limitsToSave({ cpus: 12, memoryMib: 27_648 }, resources)).toEqual({});
+	expect(limitsToSave({ cpus: 12, memoryMib: 27_648, builds: 3 }, resources)).toEqual({
+		builds: 3,
+	});
+	// Saved beside the other limits, a choice keeps its place on the next save.
+	expect(
+		limitsToSave({ cpus: 4, memoryMib: 27_648, builds: 16 }, {
+			host,
+			saved: { builds: 16 },
+			applied: null,
+		}),
+	).toEqual({ cpus: 4, builds: 16 });
+});
+
+test("a connector that doesn't say how many builds it runs runs one at a time until it is updated", () => {
+	let { builds: _, ...older } = { ...sizedApplied([8, 16_384], [8, 16_384]), builds: 2 };
+	let machine = own({ host: sizedHost, saved: { builds: 4 }, applied: older });
+	expect(words(machine)).toContain(
+		"Builds run one at a time until chopin on this machine is updated: chopin update",
+	);
+	expect(words(teammates({ host: sizedHost, saved: {}, applied: older }), "rival")).toContain(
+		"Builds run one at a time until rival updates chopin on it.",
+	);
+	// One from before sizes says both at once.
+	let { sizes: __, ...oldest } = older;
+	expect(words(own({ host: sizedHost, saved: {}, applied: oldest }))).toContain(
+		"Every agent gets the Auto size, and builds run one at a time, until chopin on this machine is updated: chopin update",
+	);
+	// A connector that says how many it runs, and runs what is saved, adds nothing.
+	let current = own({
+		host: sizedHost,
+		saved: { builds: 4 },
+		applied: { ...sizedApplied([8, 16_384], [8, 16_384]), builds: 4 },
+	});
+	expect(words(current)).not.toContain("one at a time");
+	expect(words(current)).not.toContain("picks up the change");
+});
+
+test("builds at once its connector hasn't taken up yet are told apart from what it runs", () => {
+	let said = words(own({
+		host: sizedHost,
+		saved: { builds: 4 },
+		applied: { ...sizedApplied([8, 16_384], [8, 16_384]), builds: 2 },
+	}));
+	expect(said).toContain("Builds at once 4 builds");
+	expect(said).toContain(
+		"2 builds run at once until chopin on this machine picks up the change.",
+	);
 });

@@ -306,15 +306,19 @@ describe("design audit specimens", () => {
 				"Needs a memory limit of 9 GiB",
 				"Large doesn't fit these limits, so each build gets 4 vCPUs and 7 GiB.",
 				"Only rival can change these.",
-				"Every agent gets the Auto size until chopin on this machine is updated:",
+				"Every agent gets the Auto size, and builds run one at a time, until chopin on this machine is updated:",
+				"Builds at once",
+				"4 builds",
+				"16 builds",
+				"Builds run one at a time until chopin on this machine is updated:",
 			]
 		) {
 			expect(settings).toContain(words);
 		}
-		expect(settings.match(/role="radiogroup"/g)).toHaveLength(10);
+		expect(settings.match(/role="radiogroup"/g)).toHaveLength(12);
 		// Each specimen leads with the machine's name, in a field only its owner can change.
 		expect(settings.match(/<input[^>]*maxLength="64"[^>]*value="(build-box|rack)"/g)).toHaveLength(
-			5,
+			6,
 		);
 		expect(plate(markup, "lists")).toContain('class="document-status-badge">Archived<');
 		let empty = plate(markup, "empty");

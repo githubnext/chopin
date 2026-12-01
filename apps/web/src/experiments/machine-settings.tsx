@@ -5,6 +5,8 @@ import {
 	AGENT_SIZES,
 	agentSize,
 	agentSizeFits,
+	BUILDS_MAX,
+	buildsAtOnce,
 	defaultLimits,
 	limitRanges,
 	limitsInForce,
@@ -48,13 +50,21 @@ function sizeWords(size: { processors: number; memoryMib: number }) {
 	return `${vcpuWords(size.processors)} and ${gibWords(size.memoryMib)}`;
 }
 
-/** What the section shows and saves: both limits, and the size chosen for each kind of agent. */
-export type ResourcesDraft = Limits & Pick<ResourceLimits, AgentKind>;
+/** `1 build`, `10 builds`. */
+export function buildsWords(count: number) {
+	return `${count} build${count === 1 ? "" : "s"}`;
+}
+
+/**
+ * What the section shows and saves: both limits, the size chosen for each kind of agent, and how
+ * many builds run at once, where that is chosen.
+ */
+export type ResourcesDraft = Limits & Pick<ResourceLimits, AgentKind | "builds">;
 
 /**
  * What a save sends: each limit the person set, leaving out one at its default so it follows the
- * host, as an unsaved limit does when the machine's memory grows; and each size chosen, leaving out
- * one left Auto.
+ * host, as an unsaved limit does when the machine's memory grows; each size chosen, leaving out
+ * one left Auto; and builds at once where they are chosen, so Auto follows the limits.
  */
 export function limitsToSave(chosen: ResourcesDraft, resources: Resources): ResourceLimits {
 	let defaults = defaultLimits(resources.host);
@@ -64,7 +74,16 @@ export function limitsToSave(chosen: ResourcesDraft, resources: Resources): Reso
 		...Object.fromEntries(
 			AGENT_KINDS.flatMap(kind => chosen[kind] ? [[kind, chosen[kind]]] : []),
 		),
+		...(chosen.builds !== undefined ? { builds: chosen.builds } : {}),
 	};
+}
+
+/**
+ * How many builds the machine runs at once under `draft`, as its connector works it out: what is
+ * chosen, or, Auto, as many as both limits hold side by side at the size each build gets.
+ */
+export function buildsShown(draft: ResourcesDraft, multiVcpu: boolean) {
+	return buildsAtOnce(draft, agentSize(draft, multiVcpu, draft.build), draft.builds);
 }
 
 /** Whether two choices of a size are the same, Auto being none. */
@@ -179,6 +198,56 @@ function AgentSizes(
 	);
 }
 
+/**
+ * How many builds the machine runs at once: a slider from 1 to `BUILDS_MAX`, and Auto, which
+ * follows the limits and the size of each build. The slider shows Auto's count until it is moved,
+ * which chooses that many; checking Auto again lets the count follow the limits. A teammate reads
+ * it.
+ */
+function BuildsAtOnce(
+	{ draft, multiVcpu, disabled, onChange }: {
+		draft: ResourcesDraft;
+		multiVcpu: boolean;
+		disabled: boolean;
+		onChange: (draft: ResourcesDraft) => void;
+	},
+) {
+	let headingId = useId();
+	let count = buildsShown(draft, multiVcpu);
+	let choose = (builds: number | undefined) => {
+		let { builds: _, ...rest } = draft;
+		onChange({ ...rest, ...builds === undefined ? {} : { builds } });
+	};
+	return (
+		<div className="machine-builds">
+			<div className="machine-resources-row">
+				<span className="machine-sizes-heading" id={headingId}>Builds at once</span>
+				<span className="machine-resources-value">{buildsWords(count)}</span>
+			</div>
+			<Slider
+				aria-labelledby={headingId}
+				disabled={disabled}
+				max={BUILDS_MAX}
+				min={1}
+				onValueChange={choose}
+				value={count}
+				valueText={buildsWords}
+			/>
+			<label className="machine-builds-auto">
+				<input
+					checked={draft.builds === undefined}
+					className="choice-control size-4 shrink-0"
+					disabled={disabled}
+					onChange={event => choose(event.currentTarget.checked ? undefined : count)}
+					type="checkbox"
+				/>
+				Auto, as many as these limits hold
+			</label>
+			<span className="machines-secondary">More builds wait, and each starts as one finishes.</span>
+		</div>
+	);
+}
+
 function capitalized(words: string) {
 	return words.charAt(0).toUpperCase() + words.slice(1);
 }
@@ -195,11 +264,13 @@ const UNCAPPED_FIXES: Partial<Record<UncappedReason, string>> = {
 
 /** What is saved for a machine, as the section shows it before anything is moved. */
 function savedDraft(resources: Resources): ResourcesDraft {
+	let { builds } = resources.saved;
 	return {
 		...limitsInForce(resources.saved, resources.host),
 		...Object.fromEntries(
 			AGENT_KINDS.flatMap(kind => resources.saved[kind] ? [[kind, resources.saved[kind]]] : []),
 		),
+		...(builds !== undefined ? { builds } : {}),
 	};
 }
 
@@ -229,6 +300,7 @@ export function MachineSettings(
 	let shown = draft ?? saved;
 	let changed = !!saved && !!shown
 		&& (shown.cpus !== saved.cpus || shown.memoryMib !== saved.memoryMib
+			|| shown.builds !== saved.builds
 			|| AGENT_KINDS.some(kind => !sameChoice(shown[kind], saved[kind])));
 	let defaults = !!resources && !Object.keys(resources.saved).length && !changed;
 	let path = `/api/connector/machines/${encodeURIComponent(machine.id)}`;
@@ -390,6 +462,18 @@ function ResourceFields(
 			!sameSize(applied.sizes![kind], agentSize(saved, host.multiVcpu, saved[kind]))
 		)
 		: [];
+	// How many builds its connector runs now, where it hasn't taken up what is saved yet.
+	let buildsInUse = applied?.builds !== undefined
+			&& applied.builds !== buildsShown(saved, host.multiVcpu)
+		? applied.builds
+		: undefined;
+	let updated = own
+		? (
+			<>
+				until chopin on this machine is updated: <code>chopin update</code>
+			</>
+		)
+		: `until ${owner ?? "its owner"} updates chopin on it.`;
 	return (
 		<>
 			<div className="machine-resources-limit">
@@ -446,6 +530,12 @@ function ResourceFields(
 					}}
 				/>
 			))}
+			<BuildsAtOnce
+				disabled={disabled}
+				draft={shown}
+				multiVcpu={host.multiVcpu}
+				onChange={onChange}
+			/>
 			<p className="machines-secondary">Applies to agents started from now on.</p>
 			{inUse && (
 				<p className="machines-secondary">
@@ -462,17 +552,21 @@ function ResourceFields(
 					).join("")} until chopin on this machine picks up the change.
 				</p>
 			)}
+			{buildsInUse !== undefined && !inUse && (
+				<p className="machines-secondary">
+					{buildsWords(buildsInUse)} run at once until chopin on this machine picks up the change.
+				</p>
+			)}
 			{applied && !applied.sizes && (
 				<p className="machines-secondary">
-					{own
-						? (
-							<>
-								Every agent gets the Auto size until chopin on this machine is updated:{" "}
-								<code>chopin update</code>
-							</>
-						)
-						: `Every agent gets the Auto size until ${owner ?? "its owner"} updates chopin on it.`}
+					{applied.builds === undefined
+						? "Every agent gets the Auto size, and builds run one at a time, "
+						: "Every agent gets the Auto size "}
+					{updated}
 				</p>
+			)}
+			{applied?.sizes && applied.builds === undefined && (
+				<p className="machines-secondary">Builds run one at a time {updated}</p>
 			)}
 			{applied && !applied.capped && (
 				<p className="machines-secondary">

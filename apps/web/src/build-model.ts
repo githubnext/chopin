@@ -309,11 +309,17 @@ export function liveTaskGroups<T extends { id: string }>(tasks: T[]): { first: T
 	return { first: tasks.filter(task => !since.includes(task)), since };
 }
 
-/** Why a first build has not started yet, when the viewer's agent is finishing a prototype. */
+/**
+ * Why a first build has not started yet: the viewer's agent is finishing a prototype, or other
+ * documents' builds hold it, the builds queued before this one included.
+ */
 export function startingHint(snapshot: Snapshot | undefined): string | undefined {
 	if (snapshot?.build?.state !== "queued") return;
 	let other = snapshot.waitingForDocument;
 	if (other) {
+		let running = other.running ?? 1;
+		if (other.ahead) return `Starts when a build on your agent finishes (${other.ahead} ahead)`;
+		if (running > 1) return `Starts when one of the ${running} builds on your agent finishes`;
 		return `Starts when your agent finishes ${
 			other.title ? `“${other.title}”` : "another document"
 		}`;

@@ -9,11 +9,15 @@ import "../../experiments/machines.css";
 const ONE_VCPU: HostSize = { processors: 12, memoryMib: 31_890, multiVcpu: false };
 const SIZED: HostSize = { processors: 16, memoryMib: 65_536, multiVcpu: true };
 
+/**
+ * What a connector applies: the limits, and, from one that sizes agents apart, each kind's size and,
+ * from one that runs builds at once, how many (`builds`, left out by one from before).
+ */
 function applied(
 	limits: { cpus: number; memoryMib: number },
 	planner: [1 | 2 | 4 | 8, number],
 	build: [1 | 2 | 4 | 8, number],
-	sized = true,
+	sized: { builds?: number } | false = {},
 ): AppliedResources {
 	return {
 		...limits,
@@ -26,6 +30,7 @@ function applied(
 					planner: { processors: planner[0], memoryMib: planner[1] },
 					build: { processors: build[0], memoryMib: build[1] },
 				},
+				...sized.builds ? { builds: sized.builds } : {},
 			}
 			: {},
 	};
@@ -77,14 +82,18 @@ function teammates(
 const SPECIMENS: { label: string; machine: Machine | TeammateMachine; owner?: string }[] = [
 	{
 		label: "Auto, where chopin gives each agent 1 vCPU",
-		machine: own(ONE_VCPU, {}, applied({ cpus: 12, memoryMib: 27_648 }, [1, 16_384], [1, 16_384])),
+		machine: own(
+			ONE_VCPU,
+			{},
+			applied({ cpus: 12, memoryMib: 27_648 }, [1, 16_384], [1, 16_384], { builds: 1 }),
+		),
 	},
 	{
-		label: "Each Planner Medium, each build Auto",
+		label: "Each Planner Medium, each build Auto, 4 builds at once",
 		machine: own(
 			SIZED,
-			{ planner: { processors: 2, memoryMib: 4096 } },
-			applied({ cpus: 16, memoryMib: 59_392 }, [2, 4096], [8, 16_384]),
+			{ planner: { processors: 2, memoryMib: 4096 }, builds: 4 },
+			applied({ cpus: 16, memoryMib: 59_392 }, [2, 4096], [8, 16_384], { builds: 4 }),
 		),
 	},
 	{
@@ -92,7 +101,7 @@ const SPECIMENS: { label: string; machine: Machine | TeammateMachine; owner?: st
 		machine: own(
 			SIZED,
 			{ cpus: 4, memoryMib: 8192, build: { processors: 4, memoryMib: 8192 } },
-			applied({ cpus: 4, memoryMib: 8192 }, [4, 7168], [4, 7168]),
+			applied({ cpus: 4, memoryMib: 8192 }, [4, 7168], [4, 7168], { builds: 1 }),
 		),
 	},
 	{
@@ -100,9 +109,17 @@ const SPECIMENS: { label: string; machine: Machine | TeammateMachine; owner?: st
 		machine: teammates(
 			SIZED,
 			{ build: { processors: 1, memoryMib: 2048 } },
-			applied({ cpus: 16, memoryMib: 59_392 }, [8, 16_384], [1, 2048]),
+			applied({ cpus: 16, memoryMib: 59_392 }, [8, 16_384], [1, 2048], { builds: 16 }),
 		),
 		owner: "rival",
+	},
+	{
+		label: "A connector from before builds at once",
+		machine: own(
+			SIZED,
+			{},
+			applied({ cpus: 16, memoryMib: 59_392 }, [8, 16_384], [8, 16_384]),
+		),
 	},
 	{
 		label: "A connector from before sizes",
@@ -117,7 +134,7 @@ const SPECIMENS: { label: string; machine: Machine | TeammateMachine; owner?: st
 export function MachineSettingsPlate() {
 	return (
 		<AuditPlate
-			description="A machine's Settings: its name, its CPU and memory limits, then the size of each Planner and each build as machine types: Auto chosen and what it gives, a named size chosen, one whose memory the limits can't hold, vCPUs held to what chopin gives, a teammate reading them, and a connector from before sizes."
+			description="A machine's Settings: its name, its CPU and memory limits, then the size of each Planner and each build as machine types: Auto chosen and what it gives, a named size chosen, one whose memory the limits can't hold, vCPUs held to what chopin gives, then how many builds run at once, Auto or chosen; a teammate reading them, and connectors from before builds at once and before sizes."
 			item="machine-settings"
 			title="Machine settings"
 		>
