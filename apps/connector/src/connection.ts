@@ -185,9 +185,10 @@ export async function serveWork(options: {
 	planners?: Planners;
 	/**
 	 * Hears the limits its owner saved for the machine's agents, as every answer to the work poll
-	 * carries them (`{}`, the defaults, where it carries none), in the order they come.
+	 * carries them (`{}`, the defaults, where it carries none), in the order they come, and says
+	 * whether what the machine's agents get changed, which ends a wait on work left for want of room.
 	 */
-	limits?: (saved: ResourceLimits) => void;
+	limits?: (saved: ResourceLimits) => boolean;
 	/** How many builds may run at once now; one if not said. */
 	builds?: () => number;
 }) {
@@ -214,7 +215,10 @@ export async function serveWork(options: {
 	let running = new Map<Promise<void>, WorkKind>();
 	/** The first run that failed in a way that ends serving, as `ConnectorStopped` does. */
 	let failed: { error: unknown } | undefined;
-	/** Woken whenever a run ends or the limits change, so work left for want of room is asked again. */
+	/**
+	 * Woken whenever a run ends, the limits saved change what agents get, or a connection is made
+	 * again, so work left for want of room, or a poll waiting for the connection, goes on.
+	 */
 	let waiters = new Set<() => void>();
 	let wake = () => {
 		for (let waiter of waiters) waiter();
@@ -230,7 +234,7 @@ export async function serveWork(options: {
 		});
 		running.set(run, kind);
 	};
-	/** Resolves once a run ends, the limits change, or `signal` aborts. */
+	/** Resolves once `wake` is called or `signal` aborts. */
 	let vacancy = (signal: AbortSignal) =>
 		new Promise<void>(resolve => {
 			let done = () => {
@@ -252,7 +256,10 @@ export async function serveWork(options: {
 			await vacancy(signal);
 		}
 	};
-	/** Waits `ms`, or less once a run ends or the limits change, so room that came is used at once. */
+	/**
+	 * Waits `ms`, or less once a run ends or the limits saved change what agents get, so room that
+	 * came is used at once.
+	 */
 	let pause = async (ms: number, outer: AbortSignal) => {
 		let cut = new AbortController();
 		let signal = AbortSignal.any([outer, cut.signal]);
@@ -277,8 +284,7 @@ export async function serveWork(options: {
 	let heard = (request: number, saved: ResourceLimits) => {
 		if (request <= applied) return;
 		applied = request;
-		options.limits?.(saved);
-		wake();
+		if (options.limits?.(saved)) wake();
 	};
 	/** An offer whose claim may have landed with its answer lost, which is claimed again first. */
 	let unanswered: { offer?: Offer } = {};
@@ -565,9 +571,9 @@ const TAKEN = new Set([
 type Offer = { id: string; kind: WorkKind; documentId?: string };
 
 /**
- * The long poll for work: one `wait_for_work` out at all times, full or not, so every answer brings
- * the limits saved now, and a raise is heard and reported on the next request; each run is started
- * without waiting for it to end. It returns only when `signal` aborts. A build is claimed only while
+ * The long poll for work: one `wait_for_work` out whether the machine is full or not, so every
+ * answer brings the limits saved now, and a raise is heard and reported on the next request, but
+ * for the waits below, when none is; each run is started without waiting for it to end. It returns only when `signal` aborts. A build is claimed only while
  * there is room for it, and an investigation or prototype only while nothing runs; work offered
  * that can't be claimed, or whose claim Chopin refused as about that work, is left for Chopin to
  * offer again after a second, twice as long each time in a row up to 30 seconds, or at once when a

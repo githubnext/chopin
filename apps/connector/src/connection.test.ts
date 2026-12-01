@@ -370,6 +370,7 @@ test("each answer to the work poll brings the limits and sizes saved for the mac
 			limits(saved) {
 				heard.push(JSON.stringify(saved));
 				if (heard.length === 2) all.resolve();
+				return false;
 			},
 		});
 		await all.promise;
@@ -916,7 +917,9 @@ test("a count the Planner poll brings is left, and the work poll's next answer b
 		planners: { running: () => [], assign() {} },
 		limits(saved) {
 			heard.push(saved);
+			let before = slots;
 			slots = saved.builds ?? 1;
+			return slots !== before;
 		},
 	});
 	chopin.offer(build("b1", "doc-1"));
@@ -951,7 +954,9 @@ test("a full machine keeps one poll out, so a raised count saved in Chopin start
 		builds: () => slots,
 		run: work.run,
 		limits(saved) {
+			let before = slots;
 			slots = saved.builds ?? 1;
+			return slots !== before;
 		},
 	});
 	chopin.offer({ ...build("b1", "doc-1"), resources: {} });
@@ -1134,7 +1139,9 @@ test("a lower count a late Planner poll answer brings never comes between the wo
 		async sleep() {},
 		limits(saved) {
 			heard.push(saved.builds);
+			let before = slots;
 			slots = saved.builds ?? 1;
+			return slots !== before;
 		},
 	});
 	chopin.offer({ ...build("b1", "doc-1"), resources: { builds: 2 } });
@@ -1163,7 +1170,7 @@ test("a lower count a late Planner poll answer brings never comes between the wo
 });
 
 test("a claim refused as about its work, such as an archived document, is left and the next work claimed", async () => {
-	let refusals = ["document-archived", "build-inactive", "not-found"];
+	let refusals = ["document-archived", "build-expired", "build-inactive", "not-found"];
 	let chopin = scripted(args => {
 		let code = refusals.shift();
 		if (code) throw new ConnectorError(code, `Chopin refused the claim (${code}).`, 409);
@@ -1182,10 +1189,18 @@ test("a claim refused as about its work, such as an archived document, is left a
 			waits.push(ms);
 		},
 	});
-	for (let id of ["gone-1", "gone-2", "gone-3", "b1"]) chopin.offer(build(id, `doc-${id}`));
+	for (let id of ["gone-1", "gone-2", "gone-3", "gone-4", "b1"]) {
+		chopin.offer(build(id, `doc-${id}`));
+	}
 	await until(() => work.going().includes("b1"));
-	expect(waits).toEqual([1000, 2000, 4000]);
-	expect(chopin.claimed().map(args => args.id)).toEqual(["gone-1", "gone-2", "gone-3", "b1"]);
+	expect(waits).toEqual([1000, 2000, 4000, 8000]);
+	expect(chopin.claimed().map(args => args.id)).toEqual([
+		"gone-1",
+		"gone-2",
+		"gone-3",
+		"gone-4",
+		"b1",
+	]);
 	abort.abort();
 	work.end("b1");
 	await serving;
@@ -1299,5 +1314,81 @@ test("a claim of an investigation whose answer was lost, refused when sent again
 	expect(chopin.claimed()).toEqual([{ id: "e1" }, { id: "e1" }, { id: "e2" }]);
 	abort.abort();
 	work.end("e2");
+	await serving;
+});
+
+test("a full machine waits out its pause after work it couldn't take unless what its agents get changed", async () => {
+	let chopin = scripted();
+	let work = runs();
+	let abort = new AbortController();
+	let slots = 1;
+	let paused: Array<"waited" | "cut"> = [];
+	let gate = Promise.withResolvers<void>();
+	let serving = serveWork({
+		connect: async () => chopin.api,
+		signal: abort.signal,
+		output: terminal().output,
+		builds: () => slots,
+		run: work.run,
+		planners: { running: () => [], assign() {} },
+		async sleep(ms, signal) {
+			if (ms !== 1000) return;
+			await Promise.race([
+				gate.promise,
+				new Promise(resolve => signal.addEventListener("abort", resolve, { once: true })),
+			]);
+			paused.push(signal.aborted ? "cut" : "waited");
+		},
+		limits(saved) {
+			let before = slots;
+			slots = saved.builds ?? 1;
+			return slots !== before;
+		},
+	});
+	chopin.offer(build("b1", "doc-1"));
+	await until(() => work.going().includes("b1"));
+	chopin.offer(build("b2", "doc-2"));
+	await until(() =>
+		chopin.calls.some(([name, args]) => name === "wait_for_work" && !!args.planners)
+	);
+	// The Planner poll's answers during the pause change nothing, so it is not cut short.
+	chopin.tell({ waiting: true, resources: { builds: 1 } });
+	chopin.tell({ waiting: true, resources: { builds: 2 } });
+	await Bun.sleep(20);
+	expect(paused).toEqual([]);
+	expect(chopin.polls()).toBe(2);
+	gate.resolve();
+	await until(() => chopin.polls() === 3);
+	expect(paused).toEqual(["waited"]);
+	abort.abort();
+	work.end("b1");
+	await serving;
+});
+
+test("a full machine's pause after work it couldn't take ends at once when a run ends", async () => {
+	let chopin = scripted();
+	let work = runs();
+	let abort = new AbortController();
+	let serving = serveWork({
+		connect: async () => chopin.api,
+		signal: abort.signal,
+		output: terminal().output,
+		builds: () => 1,
+		run: work.run,
+		async sleep(_ms, signal) {
+			await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+		},
+	});
+	chopin.offer(build("b1", "doc-1"));
+	await until(() => work.going().includes("b1"));
+	chopin.offer(build("b2", "doc-2"));
+	await Bun.sleep(20);
+	expect(chopin.polls()).toBe(2);
+	work.end("b1");
+	await until(() => chopin.polls() === 3);
+	chopin.offer(build("b2", "doc-2"));
+	await until(() => work.going().includes("b2"));
+	abort.abort();
+	work.end("b2");
 	await serving;
 });
