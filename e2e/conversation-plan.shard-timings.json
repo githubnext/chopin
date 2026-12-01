@@ -1,0 +1,54 @@
+{
+	"conversation-plan-heading.e2e.ts": {
+		"ms": 5400,
+		"tests": 1
+	},
+	"conversation-plan-jobs.e2e.ts": {
+		"ms": 31500,
+		"tests": 6
+	},
+	"conversation-plan-layout.e2e.ts": {
+		"ms": 5700,
+		"tests": 3
+	},
+	"conversation-plan-prompts.e2e.ts": {
+		"ms": 66400,
+		"tests": 12
+	},
+	"conversation-plan-runtime.e2e.ts": {
+		"ms": 29500,
+		"tests": 5
+	},
+	"conversation-plan-stress.e2e.ts": {
+		"ms": 45800,
+		"tests": 5
+	},
+	"conversation-plan-ui.e2e.ts": {
+		"ms": 61700,
+		"tests": 14
+	},
+	"decision-anchor-stress.e2e.ts": {
+		"ms": 25400,
+		"tests": 4
+	},
+	"decision-evidence.e2e.ts": {
+		"ms": 56200,
+		"tests": 10
+	},
+	"decision-prose.e2e.ts": {
+		"ms": 70500,
+		"tests": 12
+	},
+	"research-child-recovery.e2e.ts": {
+		"ms": 39400,
+		"tests": 7
+	},
+	"research-offers-ui.e2e.ts": {
+		"ms": 18100,
+		"tests": 4
+	},
+	"research-offers.e2e.ts": {
+		"ms": 231,
+		"tests": 2
+	}
+}

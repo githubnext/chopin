@@ -67,13 +67,26 @@ export async function treeHash(
 	return hash.digest("hex");
 }
 
+/**
+ * `<current>/<total>`, from 1/1 to 64/64, or undefined for anything else: which share of the suite
+ * one runner takes when CI splits it, as Playwright's `--shard` reads it.
+ */
+export function shardOf(value: string | undefined): string | undefined {
+	let match = value?.match(/^([1-9][0-9]?)\/([1-9][0-9]?)$/);
+	if (!match) return undefined;
+	let [current, total] = [Number(match[1]), Number(match[2])];
+	return current <= total && total <= 64 ? `${current}/${total}` : undefined;
+}
+
 export function inputs(env: Record<string, string | undefined>) {
 	let nonce = env.CHOPIN_RUN_NONCE ?? "";
 	let key = env.SESSION_SIGNING_KEY ?? "";
 	let commit = env.CHOPIN_SOURCE_COMMIT ?? "";
+	let requested = env.CHOPIN_CONVERSATION_PLAN_SHARD;
+	let shard = shardOf(requested);
 	if (
 		!/^[a-f0-9]{32}$/.test(nonce) || !/^[a-f0-9]{64}$/.test(key)
-		|| !/^[a-f0-9]{40}$/.test(commit)
+		|| !/^[a-f0-9]{40}$/.test(commit) || requested !== undefined && shard !== requested
 	) throw new Error("invalid ownership inputs");
 	let database = new URL(env.DATABASE_URL ?? "");
 	let port = Number(database.port);
@@ -85,7 +98,7 @@ export function inputs(env: Record<string, string | undefined>) {
 	) {
 		throw new Error("database does not match generated ownership");
 	}
-	return { nonce, key, commit, database: database.href };
+	return { nonce, key, commit, database: database.href, ...(shard ? { shard } : {}) };
 }
 
 async function stamp(commit: string): Promise<void> {
@@ -394,6 +407,9 @@ export function environment(owned: ReturnType<typeof inputs>): Record<string, st
 		GITHUB_ALLOWED_ORGANIZATIONS: "githubnext",
 		DEV_QUESTIONS: "",
 		DEV_COMMENTS: "",
+		// Read by e2e/shard-balance.ts, beside the config's test directory.
+		CHOPIN_SHARD_TIMINGS: "conversation-plan.shard-timings.json",
+		PLAYWRIGHT_JSON_OUTPUT_NAME: `${ROOT}/e2e/test-results/conversation-plan/report.json`,
 	};
 }
 
@@ -477,7 +493,11 @@ async function cleanup(pid: number, exited: Promise<number>, report: Record<stri
 	}
 }
 
-async function run(report: Record<string, unknown>, env: Record<string, string>): Promise<number> {
+async function run(
+	report: Record<string, unknown>,
+	env: Record<string, string>,
+	shard?: string,
+): Promise<number> {
 	let log = openSync("/reports/cli.log", "wx");
 	let child;
 	try {
@@ -487,6 +507,9 @@ async function run(report: Record<string, unknown>, env: Record<string, string>)
 			"test",
 			"--config",
 			"e2e/conversation-plan.playwright.config.ts",
+			// The JSON report lands with the results, from which the shard timings are refreshed.
+			"--reporter=list,json,./e2e/shard-balance.ts",
+			...(shard ? [`--shard=${shard}`] : []),
 		], { cwd: ROOT, env, detached: true, stdin: "ignore", stdout: log, stderr: log });
 	} finally {
 		closeSync(log);
@@ -552,7 +575,7 @@ export async function main(): Promise<number> {
 		report.migrated = true;
 		clearTimeout(preflightDeadline);
 		report.phase = "test";
-		let exit = await run(report, environment(owned));
+		let exit = await run(report, environment(owned), owned.shard);
 		report.phase = "cleanup";
 		await freePort(8788);
 		await freePort(8789);

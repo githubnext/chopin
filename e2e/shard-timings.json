@@ -1,430 +1,1267 @@
 {
-	"auth-lifecycle.e2e.ts": {
-		"ms": 28439,
-		"tests": 2
+	"ai-accounts.e2e.ts": {
+		"ms": 21892,
+		"tests": 13
 	},
-	"callout.e2e.ts": {
-		"ms": 12769,
-		"tests": 5
-	},
-	"chat-anchoring.e2e.ts": {
-		"ms": 1909,
+	"angle-brackets.e2e.ts": {
+		"ms": 3258,
 		"tests": 1
 	},
+	"auth-lifecycle.e2e.ts": {
+		"ms": 28084,
+		"tests": 2
+	},
+	"block-handle-controls.e2e.ts": {
+		"ms": 29000,
+		"tests": 8
+	},
+	"block-selection.e2e.ts": {
+		"ms": 44406,
+		"tests": 12
+	},
+	"build-restart.e2e.ts": {
+		"ms": 36206,
+		"tests": 1
+	},
+	"callout.e2e.ts": {
+		"ms": 12604,
+		"tests": 5
+	},
+	"chat-after-answer.e2e.ts": {
+		"ms": 6966,
+		"tests": 4
+	},
+	"chat-agent-commands.e2e.ts": {
+		"ms": 26358,
+		"tests": 10
+	},
+	"chat-anchoring.e2e.ts": {
+		"ms": 1815,
+		"tests": 1
+	},
+	"chat-ask-chopin.e2e.ts": {
+		"ms": 17578,
+		"tests": 9
+	},
+	"chat-attachments-planner.e2e.ts": {
+		"ms": 12999,
+		"tests": 5
+	},
+	"chat-attachments.e2e.ts": {
+		"ms": 42655,
+		"tests": 21
+	},
+	"chat-code-blocks.e2e.ts": {
+		"ms": 9004,
+		"tests": 5
+	},
 	"chat-commands.e2e.ts": {
-		"ms": 1791,
+		"ms": 2386,
 		"tests": 1
 	},
 	"chat-composer.e2e.ts": {
-		"ms": 14005,
-		"tests": 8
+		"ms": 21507,
+		"tests": 11
 	},
-	"chat-mentions.e2e.ts": {
-		"ms": 13880,
+	"chat-dictation.e2e.ts": {
+		"ms": 47000,
+		"tests": 22
+	},
+	"chat-hover-contrast.e2e.ts": {
+		"ms": 16746,
+		"tests": 4
+	},
+	"chat-images-gallery.e2e.ts": {
+		"ms": 1347,
+		"tests": 1
+	},
+	"chat-images.e2e.ts": {
+		"ms": 110876,
+		"tests": 48,
+		"cases": {
+			"a data address whose parameters run long is drawn at its own shape from the first paint, and one that never reaches a comma is not drawn": 1441,
+			"a gallery tile holds its shape before the image arrives, and does not shift when it loads": 1759,
+			"a message with no image to show says why, for every reason a tool's image is refused": 1599,
+			"a person without access to the document is refused its images": 1332,
+			"a raster data address whose base64 starts with white space that Markdown made longer than 96 KiB is drawn at its own shape from the first paint": 1585,
+			"a raster data address whose type Markdown has followed with a space or tab is drawn as Markdown encoded it, at its own shape from the first paint, and one a browser cannot decode or that is not a raster image is not": 1931,
+			"a raster data address with no type is drawn as Markdown made it however much white space starts its base64, and SVG or HTML after the same white space is not": 2638,
+			"a raster data address with white space before its type, or with no type, is drawn as Markdown made it, at its own shape from the first paint, and SVG or HTML written the same way is not": 3866,
+			"a raster image of any format is drawn, from this site or written into the message, and SVG written into it is not": 1636,
+			"a refusal's reason is on the page whole on a phone, and nothing overflows": 2164,
+			"a stored Planner upload with an unreadable header shows its reason and accessible alt": 2388,
+			"a tall image is fitted to the height a message allows, whatever its shape": 1372,
+			"an address on this site that is not a raster image is never drawn or run, and is read without the reader's session": 1470,
+			"an image can be downloaded under the name of what it shows, and copied": 3717,
+			"an image from another site can be opened, copied and saved where its host allows it, and says so where it does not": 2815,
+			"an image from another site offers its link while the page learns whether it can read it, and copy and download once it can": 3451,
+			"an image holds its shape while it loads, so nothing moves when it arrives": 2100,
+			"an image of a turn that was not shown is said so in the message, where it would have been, and every one is kept": 1962,
+			"an image on this site that is not an upload is drawn, read without the reader's session": 2486,
+			"an image that cannot be loaded says so in the place it would have been": 1805,
+			"an image that cannot be shown or loaded still gives its alt text to a screen reader, once, in a single image and in a tile": 2326,
+			"an image whose shape is not known before it arrives is a neutral loading box, then its own shape, on a phone, with nothing overflowing": 2699,
+			"an image whose shape is not known before it arrives, from another site or this one, is a neutral loading box at the first paint, and has its own shape, whole, once it has loaded": 2312,
+			"an image written inside a link is drawn where it was written among the link's words and outside every link, and its picture opens the lightbox rather than the link": 2716,
+			"an image written into a message holds the shape its own bytes give from the first paint, whatever its format and way up, so nothing moves when it is decoded": 4661,
+			"an image written into a message whose shape is not read from its bytes is a neutral loading box until it has loaded, then has its own shape, and is drawn or reported as before": 1958,
+			"an image's alt text and caption are always on the page, and a missing alt is named": 1511,
+			"an upload of another document is not drawn in this one, whatever its address says": 1477,
+			"every image a person writes in Markdown is drawn where they wrote it": 2414,
+			"images in paragraphs of their own are one gallery, and the message's lightbox steps by mouse through them and the image written apart from them": 3819,
+			"images written as references and in line are one compact gallery in the order written, and a title is the caption under its tile and in the lightbox": 2062,
+			"images written side by side in a message are one compact gallery in the order written, and the words around them stay where they were": 1440,
+			"more than four images show four tiles, as Slack does, and the lightbox reaches all of them": 2223,
+			"on a phone a Markdown gallery stays inside the chat, and a tap opens the message's lightbox": 2876,
+			"on a phone the actions are always there, nothing overflows, and the lightbox fits": 2838,
+			"on a phone the whole of an alt text and a caption is on the page, and nothing overflows": 2203,
+			"one image with refusals around it is a single image with each reason as a line where it came": 1529,
+			"raw HTML in a message is never drawn or run, an image tag with a handler included": 1399,
+			"reduced motion leaves no animation on a loading image or the lightbox": 1936,
+			"the images in Chat, and the open lightbox, pass an accessibility check": 3726,
+			"the lightbox downloads what it shows, from Download alone at its bottom end": 2550,
+			"the lightbox of a Markdown gallery opens, steps, traps focus and gives it back by keyboard, however the images were written": 3651,
+			"the lightbox opens, steps and closes by mouse": 3064,
+			"the lightbox opens, steps, traps focus and gives it back by keyboard": 2539,
+			"the reasons images were not shown pass an accessibility check": 2112,
+			"the whole of an alt text and a caption is on the page, in a tile, a single image and one that is not shown": 1584,
+			"three images of one turn are Slack's grid of tile buttons with accessible names: one tall beside two": 1559,
+			"two images with a refusal between them are still one gallery in the order they came, and one lightbox": 2175
+		}
+	},
+	"chat-long-transcript.e2e.ts": {
+		"ms": 26534,
 		"tests": 5
 	},
-	"chat-phone.e2e.ts": {
-		"ms": 17951,
+	"chat-markdown.e2e.ts": {
+		"ms": 43212,
+		"tests": 14
+	},
+	"chat-media.e2e.ts": {
+		"ms": 45065,
+		"tests": 13
+	},
+	"chat-mention-format.e2e.ts": {
+		"ms": 14451,
+		"tests": 2
+	},
+	"chat-mentions.e2e.ts": {
+		"ms": 15278,
 		"tests": 6
+	},
+	"chat-motion.e2e.ts": {
+		"ms": 8466,
+		"tests": 3
+	},
+	"chat-phone.e2e.ts": {
+		"ms": 21794,
+		"tests": 6
+	},
+	"chat-pin.e2e.ts": {
+		"ms": 10844,
+		"tests": 3
 	},
 	"chat-references.e2e.ts": {
-		"ms": 12780,
+		"ms": 12986,
+		"tests": 7
+	},
+	"chat-row-edges.e2e.ts": {
+		"ms": 29811,
+		"tests": 7
+	},
+	"chat-scrollbars.e2e.ts": {
+		"ms": 24877,
+		"tests": 5
+	},
+	"chat-tab-complete.e2e.ts": {
+		"ms": 9097,
+		"tests": 4
+	},
+	"chat-thread-reactions.e2e.ts": {
+		"ms": 50809,
+		"tests": 5
+	},
+	"chat-thread-replies.e2e.ts": {
+		"ms": 11067,
+		"tests": 2
+	},
+	"chat-threads.e2e.ts": {
+		"ms": 22239,
+		"tests": 5
+	},
+	"chat-toolbar-clear-of-text.e2e.ts": {
+		"ms": 39475,
+		"tests": 11
+	},
+	"chat-toolbar-in-view.e2e.ts": {
+		"ms": 34357,
+		"tests": 8
+	},
+	"chat-typing.e2e.ts": {
+		"ms": 47100,
 		"tests": 6
 	},
+	"code-copy.e2e.ts": {
+		"ms": 19763,
+		"tests": 6
+	},
+	"code-editing.e2e.ts": {
+		"ms": 42691,
+		"tests": 13
+	},
+	"code-overflow.e2e.ts": {
+		"ms": 2117,
+		"tests": 1
+	},
 	"code.e2e.ts": {
-		"ms": 58913,
-		"tests": 26
+		"ms": 55085,
+		"tests": 25
 	},
 	"collab.e2e.ts": {
-		"ms": 44120,
+		"ms": 47487,
 		"tests": 8
 	},
 	"columns.e2e.ts": {
-		"ms": 26048,
+		"ms": 25482,
 		"tests": 7
 	},
 	"comment-margins.e2e.ts": {
-		"ms": 24275,
+		"ms": 23130,
 		"tests": 10
 	},
 	"comment-motion.e2e.ts": {
-		"ms": 8084,
+		"ms": 11851,
 		"tests": 4
 	},
 	"comment-send-off.e2e.ts": {
-		"ms": 2427,
+		"ms": 2056,
 		"tests": 1
 	},
 	"comment-sheet.e2e.ts": {
-		"ms": 46020,
+		"ms": 51355,
 		"tests": 19
 	},
+	"composer-format.e2e.ts": {
+		"ms": 12978,
+		"tests": 7
+	},
+	"composer-send-stop.e2e.ts": {
+		"ms": 19228,
+		"tests": 10
+	},
+	"connection-ack.e2e.ts": {
+		"ms": 14933,
+		"tests": 1
+	},
+	"connection-banner-phone.e2e.ts": {
+		"ms": 11929,
+		"tests": 1
+	},
+	"connection-banner-slots.e2e.ts": {
+		"ms": 24205,
+		"tests": 2
+	},
+	"connection-banner.e2e.ts": {
+		"ms": 69937,
+		"tests": 7,
+		"cases": {
+			"Retry runs the same message's turn again about the child document it was asked in, with its focus and its references, once the machine is back": 6823,
+			"a machine whose link dropped under a reply with a question open is disconnected, not held: a screen reader is told it is offline, nothing is drawn of it, with no failure banner and the notice once": 5000,
+			"a machine whose link dropped under a reply with no work to keep is held for a while: a screen reader is told it stepped away, nothing is drawn of it, the failed reply says so with Retry, and Retry asks again as it was once the machine is back": 6287,
+			"a reply that kept going while the connection was away is said to have, and one that ended while it was away is said to have, with what was caught up, and nothing is drawn of either": 26461,
+			"asking a machine to start the Planner is for a writer of a live document: a reader is refused, a writer is told no machine, attached or held, and an archived document is refused": 10714,
+			"asking a machine to start the Planner reaches the paired machine that serves the document, which is waiting on its Planner poll, and is answered asked": 8420,
+			"asking a machine to start the Planner whose link dropped with a question kept is answered disconnected, and offers no button": 6232
+		}
+	},
+	"connection-navigation.e2e.ts": {
+		"ms": 25422,
+		"tests": 2
+	},
 	"connection.e2e.ts": {
-		"ms": 28541,
-		"tests": 6
+		"ms": 216915,
+		"tests": 19,
+		"cases": {
+			"Reconnect asks again at once, and the bar goes when the connection returns": 12051,
+			"a /research pressed while offline adds no second connection banner, and nothing of it is left when the connection returns": 11533,
+			"a drop that recovers within ten seconds shows nothing and says nothing": 9445,
+			"a long outage is one thin bar over the transcript after ten seconds, keeps the draft, and goes without a word when it returns": 16702,
+			"a lost connection is one banner: the composer's own strip is gone while it shows, and back when it clears": 11583,
+			"a lost connection says so even while the request that asks why it was lost never answers, and carries on when the network returns": 11472,
+			"a reload keeps an unsent Chat message": 2209,
+			"a send pressed during a blip goes once the connection is back": 2233,
+			"a send the connection cut off leaves no failure beside the connection banner, and none when the connection returns": 12188,
+			"a server's refusal of a send gives way to the connection banner and is back, unchanged, when the connection returns": 11853,
+			"edits made during a blip are dropped, and said to be, when the document was rebuilt meanwhile": 14248,
+			"in a compact window, the bar rests over Chat's transcript and is at the top of the document, one at a time as they take turns, and said once": 12460,
+			"on a phone, Chat shows the bar over its transcript, and Reconnect after repeated failures": 12416,
+			"on a phone, a /research pressed while offline adds no second connection banner either": 12251,
+			"on a phone, a lost connection is still one banner, with nothing else above the composer": 12251,
+			"on a phone, a send the connection cut off leaves no failure beside the connection banner either": 12445,
+			"on a phone, a server's refusal of a send gives way to the connection banner and is back, unchanged, when the connection returns": 12718,
+			"on a phone, the bar takes its own room at the top of Document and rests over Chat's transcript, and is one bar, said once, as the tabs switch": 14538,
+			"with reduced motion the banner comes and goes at once, with no entrance": 12319
+		}
 	},
 	"connector.e2e.ts": {
-		"ms": 18244,
-		"tests": 3
+		"ms": 11677,
+		"tests": 2
+	},
+	"conversation-initiative.e2e.ts": {
+		"ms": 91246,
+		"tests": 11,
+		"cases": {
+			"a Planner reply after a pending human message prevents a second automatic turn": 13803,
+			"a direct @chopin request starts while another human types and cancels the pending opportunity": 4666,
+			"a mentioned request keeps its prepared destination after a lost request and reload, and a lost acknowledgement leaves a room message to be sent again": 7015,
+			"a mentioned request whose acknowledgement is lost after the server took it is in the Chat once and answered once, across the reconnect and across a reload": 6330,
+			"a second person switches the draft back at once and the room's rules apply until they leave": 11525,
+			"alone, every message is answered at once as if it named chopin, and the draft says so": 4178,
+			"losing a child send acknowledgement then returning to the root and reloading preserves retry context": 9741,
+			"losing a send acknowledgement and retrying after reconnect never duplicates the message or initiative": 7171,
+			"ordinary child discussion stays quiet while natural direct requests preserve focus": 9359,
+			"plain-language direct requests get a prompt reply": 7720,
+			"two active humans get a silence window, renewed typing holds it, and blur releases it": 9738
+		}
 	},
 	"conversation-plan-layout.e2e.ts": {
-		"ms": 6152,
+		"ms": 5656,
 		"tests": 3
 	},
+	"created-documents.e2e.ts": {
+		"ms": 1650,
+		"tests": 1
+	},
+	"cursors.e2e.ts": {
+		"ms": 6632,
+		"tests": 3
+	},
+	"decision-criteria.e2e.ts": {
+		"ms": 4287,
+		"tests": 1
+	},
+	"decision-markdown.e2e.ts": {
+		"ms": 16174,
+		"tests": 5
+	},
 	"decision-marker.e2e.ts": {
-		"ms": 50543,
+		"ms": 49914,
 		"tests": 20
 	},
+	"decision-option-previews.e2e.ts": {
+		"ms": 18879,
+		"tests": 4
+	},
 	"decisions-empty.e2e.ts": {
-		"ms": 6040,
+		"ms": 5855,
 		"tests": 5
 	},
 	"decisions-phone.e2e.ts": {
-		"ms": 32880,
+		"ms": 35126,
 		"tests": 10
 	},
 	"demo-collaborators.e2e.ts": {
-		"ms": 46579,
+		"ms": 45849,
 		"tests": 3
 	},
+	"diagram-lazy.e2e.ts": {
+		"ms": 3553,
+		"tests": 2
+	},
+	"diagram-open.e2e.ts": {
+		"ms": 7327,
+		"tests": 2
+	},
+	"diagram-playback.e2e.ts": {
+		"ms": 6210,
+		"tests": 1
+	},
 	"discarded-mobile-geometry.e2e.ts": {
-		"ms": 2677,
+		"ms": 3262,
 		"tests": 1
 	},
 	"document-activity.e2e.ts": {
-		"ms": 4264,
+		"ms": 4984,
 		"tests": 3
 	},
 	"document-creation.e2e.ts": {
-		"ms": 25556,
+		"ms": 21525,
 		"tests": 15
 	},
+	"document-delete.e2e.ts": {
+		"ms": 13116,
+		"tests": 3
+	},
 	"document-entry.e2e.ts": {
-		"ms": 9635,
+		"ms": 8165,
 		"tests": 4
 	},
+	"document-intent.e2e.ts": {
+		"ms": 17284,
+		"tests": 8
+	},
 	"document-navigation.e2e.ts": {
-		"ms": 80708,
-		"tests": 36
+		"ms": 103022,
+		"tests": 36,
+		"cases": {
+			"a delayed rename response cannot overwrite a newer collaborator rename": 3981,
+			"a long description card stays inside the window beside a bottom row": 2721,
+			"a newly navigated parent document opens and submits its own comment composer": 3803,
+			"a pointer-collapsed Project stays inert through exit and restores in place": 1505,
+			"a pointer-dismissed navigation dialog releases focus while it exits": 2220,
+			"a stale catalogue response cannot remove a newly created document": 1593,
+			"a tapped sidebar row does not open its description card": 2690,
+			"account menu closes on Escape and outside click, and returns focus": 1370,
+			"an unrelated editor scroll preserves a pending sidebar description": 1360,
+			"archiving a sidebar row by keyboard moves focus to a neighbouring row": 12631,
+			"archiving offers Undo and archived mode names itself": 9088,
+			"document action menu closes when placement cannot be measured": 1321,
+			"document action menu motion follows its pointer trigger and survives interruption": 1570,
+			"document action menu motion settles keyboard opening immediately": 1280,
+			"document rename failures preserve the draft and can be retried": 1876,
+			"document switches preserve navigation state and avoid catalogue reloads": 3747,
+			"header actions menu is start-aligned to its trigger": 1176,
+			"leaving a rejected title reverts it without retrying": 1429,
+			"navigation fetch failures reserve space and retry without losing the chat draft": 1391,
+			"overlapping document workspaces keep IDs, ARIA targets, and focus instance-scoped": 1544,
+			"rapid document switches and history jumps settle on one visible document": 2967,
+			"read-only visitors can browse documents and get creation guidance": 2083,
+			"renaming the current document updates collaborators and survives reload": 5093,
+			"sidebar Rename opens that document with its title ready to edit": 2920,
+			"sidebar creation failures remain retryable": 1530,
+			"sidebar rows stay single-line and reveal descriptions beside the rail": 2536,
+			"sidebar titles and actions share row space when controls appear": 1412,
+			"the account menu takes arrow keys from the moment it appears": 1329,
+			"the archive view refreshes catalogues without reopening the document": 1529,
+			"the header names the project without adding a sidebar control": 2052,
+			"the header title renames in place with click, F2, Escape, and blur": 1722,
+			"the project prefix gives way on phones": 1376,
+			"the room header renames the current document and the sidebar creates one immediately": 2991,
+			"the sidebar paginates documents and global search queries beyond the loaded page": 2217,
+			"typing straight after New document names it without losing a character": 6099,
+			"writers can archive and restore a document, and its creator can delete it": 6870
+		}
 	},
 	"document-tab-stability.e2e.ts": {
-		"ms": 3474,
+		"ms": 4917,
 		"tests": 1
 	},
 	"document-title-naming.e2e.ts": {
-		"ms": 8780,
-		"tests": 1
+		"ms": 29268,
+		"tests": 4
 	},
 	"document-title.e2e.ts": {
-		"ms": 37824,
-		"tests": 14
+		"ms": 40992,
+		"tests": 15
+	},
+	"document-width.e2e.ts": {
+		"ms": 23230,
+		"tests": 5
+	},
+	"document-work.e2e.ts": {
+		"ms": 10993,
+		"tests": 3
 	},
 	"documents-sheet.e2e.ts": {
-		"ms": 23589,
-		"tests": 6
+		"ms": 39935,
+		"tests": 8
+	},
+	"drawing-stable.e2e.ts": {
+		"ms": 3494,
+		"tests": 1
+	},
+	"editing-states.e2e.ts": {
+		"ms": 70426,
+		"tests": 6,
+		"cases": {
+			"a second writer edits beside the first": 2778,
+			"a writer edits every kind of block (attached)": 14018,
+			"a writer edits every kind of block (disconnected)": 13239,
+			"a writer edits every kind of block (plain)": 12973,
+			"a writer edits every kind of block (reloaded)": 13625,
+			"a writer edits every kind of block (running)": 13793
+		}
 	},
 	"editing.e2e.ts": {
-		"ms": 44798,
+		"ms": 57971,
 		"tests": 14
 	},
 	"experiments.e2e.ts": {
-		"ms": 24182,
+		"ms": 33896,
+		"tests": 3
+	},
+	"faces.e2e.ts": {
+		"ms": 8584,
 		"tests": 3
 	},
 	"focus-ring.e2e.ts": {
-		"ms": 7839,
+		"ms": 8974,
 		"tests": 6
 	},
 	"focus.e2e.ts": {
-		"ms": 2662,
+		"ms": 2366,
 		"tests": 2
 	},
 	"github-cards.e2e.ts": {
-		"ms": 13352,
+		"ms": 12284,
 		"tests": 3
 	},
 	"github-pills.e2e.ts": {
-		"ms": 7507,
+		"ms": 7972,
 		"tests": 3
 	},
+	"handles-as-written.e2e.ts": {
+		"ms": 1502,
+		"tests": 1
+	},
 	"handover.e2e.ts": {
-		"ms": 249189,
-		"tests": 13
+		"ms": 218566,
+		"tests": 13,
+		"cases": {
+			"a Decision answered after a deploy, for a Planner whose client does not come back to resume, reaches the Planner once, as a turn, when it attaches again": 19437,
+			"a Decision answered while the old process waits for the turn that asked it reaches that turn once, and starts no second one after the deploy": 15011,
+			"a Planner attached under its owner's own sign-in, holding an open question, resumes within its window across a deploy, no member sees it away and its own question is answered once": 16549,
+			"a Planner attached under its owner's own sign-in, holding an open question, resumes within its window across a deploy, no member sees it away and its own question is answered once, when the answer is given before it is back": 15174,
+			"a Planner attached under its owner's own sign-in, holding an open question, resumes within its window across a deploy, no member sees it away and its own question is answered once, with the owner's tab frozen for a moment": 22706,
+			"a Planner attached under its owner's own sign-in, holding an open question, resumes within its window across a deploy, no member sees it away and its own question is answered once, with the owner's tab in the background": 20009,
+			"a comment being written across a deploy keeps its words and its offer to send it to Chopin, and a new one is offered the same": 9468,
+			"a deploy under an open tab with a connected machine shows nothing, reloads nothing and loses nothing": 12616,
+			"a hidden tab that was frozen and gets its connection back later than the grace says nothing, and says it is offline only once it is shown and still away": 29166,
+			"a turn running when the deploy begins is not cut off or run twice, and a message sent to it is refused by nothing: the browser sends it on to the next process, which starts a turn for it": 12854,
+			"a turn running when the deploy begins is not cut off or run twice, and a message sent to it reaches it": 13827,
+			"messages sent before, during and after the machine's hand-over window each end as started, given to the running turn or refused, and none is lost or left at Sending": 16680,
+			"once the new release has the lease the transcript holds no waiting or ghost message, a request an earlier release left open is closed unread, and a new @Chopin message starts a turn": 15069
+		}
 	},
 	"harness-children.e2e.ts": {
-		"ms": 15351,
+		"ms": 15930,
 		"tests": 3
 	},
 	"harness-comments.e2e.ts": {
-		"ms": 13511,
+		"ms": 13489,
 		"tests": 3
 	},
 	"harness-decisions-deck.e2e.ts": {
-		"ms": 30091,
+		"ms": 32123,
 		"tests": 7
 	},
 	"harness-investigation.e2e.ts": {
-		"ms": 7207,
+		"ms": 6632,
 		"tests": 3
 	},
 	"harness.e2e.ts": {
-		"ms": 27461,
-		"tests": 6
+		"ms": 87196,
+		"tests": 18,
+		"cases": {
+			"Retry runs the same message's turn again: one message for everyone, the failed attempt gone, and the agent given the message once and nothing of the failure": 6303,
+			"a Retry that fails again says the new failure in the same place, and the next Retry still runs the one message": 3373,
+			"a failed reply waits behind the connection banner when the connection drops, and is back, unchanged, when it returns: one cause, one banner, always": 12474,
+			"a live Planner turn streams state and a tool row that settles at its own end": 9594,
+			"a message the sparkle button addressed reaches the Planner, which takes a turn, and one without the mention goes to the team alone": 4543,
+			"a reconnect mid-turn restores the running tool and turn start from history without reasoning": 9487,
+			"a reply that ends as error is one quiet banner by the composer, with Retry, and nothing else says it": 3532,
+			"a reply that ends as refused is one quiet banner by the composer, with no button, since asking again would be refused again, and nothing else says it": 3348,
+			"a reply that ends as timed-out is one quiet banner by the composer, with Retry, and nothing else says it": 3303,
+			"a reply that ends as tool is one quiet banner by the composer, with Retry, and nothing else says it": 2911,
+			"a scripted Planner turn reaches read_plan and list_pull_requests through real host tools and sockets": 3756,
+			"images the Planner makes reach Chat as stored, generated images only readers are served": 3823,
+			"only Build plan asks the Planner for tasks, once, without a Chat message, and offers Retry": 2285,
+			"only the person who asked is offered Retry; another member reads the same failure with no button, and it goes for both with the answer": 4104,
+			"the composer addresses one message without changing the next message's destination": 2257,
+			"the failure banner is reached and used from the keyboard, enters once and not at all under reduced motion, and has nothing axe objects to, on a desktop": 4354,
+			"the failure banner is reached and used from the keyboard, enters once and not at all under reduced motion, and has nothing axe objects to, on a phone": 4108,
+			"tool activity redacts credential text before broadcast and history replay": 3641
+		}
 	},
 	"hosted-images.e2e.ts": {
-		"ms": 1723,
+		"ms": 1907,
 		"tests": 1
 	},
 	"hosted.e2e.ts": {
-		"ms": 26057,
-		"tests": 21
+		"ms": 24517,
+		"tests": 22
 	},
 	"icon-size.e2e.ts": {
-		"ms": 3634,
+		"ms": 4222,
 		"tests": 2
 	},
 	"images-review.e2e.ts": {
-		"ms": 8762,
+		"ms": 9829,
 		"tests": 3
 	},
 	"images.e2e.ts": {
-		"ms": 26453,
-		"tests": 7
+		"ms": 33424,
+		"tests": 8
 	},
 	"implementation-launcher.e2e.ts": {
-		"ms": 105654,
-		"tests": 19
+		"ms": 148728,
+		"tests": 29,
+		"cases": {
+			"Build draws task text in boxes a reader can find, and a long title keeps to two lines": 2717,
+			"Build is a compact workspace view after Decisions": 1825,
+			"Build plan keeps clear of the people here at full and narrow widths": 2953,
+			"Build plan proceeds while decisions are open and leaves them to answer": 1641,
+			"Build shares the document pane beside Chat and a task link reopens it after reload": 2806,
+			"Build shows an agent's inline Markdown in task text as formatting": 2220,
+			"Build stays off until the plan is built, and Build plan says why it waits": 1370,
+			"Build stopped keeps clear of the people here at full and narrow widths": 3156,
+			"Build without a running local agent says how to start one": 2460,
+			"a #task link opens Build on that task, and rows toggle from the keyboard": 2452,
+			"a build for someone with no AI account chopin can use never starts its agent, says why, and points only its starter to AI accounts": 7059,
+			"a build in progress shows who started it and offers no action": 6024,
+			"a build of a revision whose plan files the Planner pushed starts from their commit": 6040,
+			"a build that ran for an hour reads as built when it finished, not when it was asked for": 1440,
+			"a build whose agent was stopped at its time limit after every task reads as built, and says how its agent ended": 1453,
+			"a build's agent opens draft pull requests with a token of Chopin's GitHub App, commits as its bot and credits whoever started the build": 5091,
+			"a child document has no Build view": 2930,
+			"a running build shows in Chat's build card with its task, and Chat says when it opens each pull request and when it finishes": 7263,
+			"a task that needed no change reads as done without a pull request, with its evidence": 1936,
+			"edits after a build read as changes to build, and Build sends them to the agent": 6508,
+			"on a phone, tapping Build or an inert Build plan says why, briefly": 5794,
+			"opening the Build tab never asks for tasks": 1572,
+			"the agent-offline notice folds to its glyph before the document's title gives way": 1745,
+			"the build owner sees activity and stops the agent from Build at 1280px": 24793,
+			"the build owner sees activity and stops the agent from Build at 390px": 24558,
+			"the paired ACP connector implements a browser plan (block)": 6768,
+			"the paired ACP connector implements a browser plan (complete)": 7107,
+			"the paired ACP connector implements a browser plan (live)": 67,
+			"the paired ACP connector implements a browser plan (startup-failure)": 6980
+		}
+	},
+	"in-document-links.e2e.ts": {
+		"ms": 24261,
+		"tests": 8
 	},
 	"inline-decision-deck.e2e.ts": {
-		"ms": 52598,
-		"tests": 22
+		"ms": 66048,
+		"tests": 22,
+		"cases": {
+			"a collaborator's answer reorders without moving my top card": 4491,
+			"a collaborator's answer to my top card settles it and leaves my focus alone": 5341,
+			"a decided card on top keeps an open card's footprint": 3478,
+			"a deck fits a 390px document without horizontal scroll": 1541,
+			"a dissolving deck in a blank document puts the caret on its first line": 3839,
+			"a long new option wraps in place and one confirm adds and chooses it": 2968,
+			"a tall card coming forward never paints over what is below the deck": 2124,
+			"a tall card leaving never paints over the pager below the deck": 2433,
+			"adjacent decisions in a document form one deck": 1972,
+			"an answered decision settles to the back and focus follows the new top": 3149,
+			"an interrupted move continues from its current frame": 2053,
+			"answering every decision dissolves the deck": 3626,
+			"answering the last open card dissolves the deck and hands the caret to the prose after it": 3557,
+			"arrow keys inside a card's options do not cycle the deck": 1743,
+			"decisions separated by prose stay separate cards": 2333,
+			"next drops the old card a little as it fades in front, then brings it in behind": 2201,
+			"next, previous and arrow keys cycle without moving the caret": 2515,
+			"no frame of a move hides the front card's content": 3813,
+			"on a phone, adjacent decisions stay chips instead of a deck": 1756,
+			"reduced motion crossfades without movement, in the right order": 3276,
+			"showing a back decision from Decisions brings it to the top and focuses it": 2920,
+			"the deck keeps its top card, focus and draft when its first card leaves": 4919
+		}
 	},
 	"interface-quality.e2e.ts": {
-		"ms": 19645,
-		"tests": 9
+		"ms": 16976,
+		"tests": 8
 	},
 	"jobs.e2e.ts": {
-		"ms": 2370,
+		"ms": 3083,
 		"tests": 2
 	},
 	"keyboard-shortcuts.e2e.ts": {
-		"ms": 19816,
+		"ms": 23514,
 		"tests": 12
 	},
+	"large-document-work.e2e.ts": {
+		"ms": 12284,
+		"tests": 2
+	},
 	"machine-choice.e2e.ts": {
-		"ms": 21987,
-		"tests": 4
+		"ms": 211582,
+		"tests": 36,
+		"cases": {
+			"Manage machines closes the sidebar menu after navigation": 3274,
+			"a chosen machine going offline and coming back shows within seconds, without a reload": 12736,
+			"a phone's Machine sheet keeps a long machine name inside its rows": 3740,
+			"keyboard Manage machines focuses the Machines heading": 1819,
+			"machine menus close on same-document history navigation": 2826,
+			"machine menus fit after creating projects without reloading at 1920x1080": 8711,
+			"machine menus fit after creating projects without reloading at 1920x969": 8788,
+			"on a phone, the top bar's machine button opens a sheet of machines": 5170,
+			"phone machine navigation leaves no menu or sheet behind": 2615,
+			"populated sidebar Default machine fits 1280x600 with 1 projects": 3403,
+			"populated sidebar Default machine fits 1280x600 with 3 projects": 3710,
+			"populated sidebar Default machine fits 1280x800 with 1 projects": 3447,
+			"populated sidebar Default machine fits 1280x800 with 3 projects": 3796,
+			"populated sidebar Default machine fits 1862x1039 with 1 projects": 3680,
+			"populated sidebar Default machine fits 1862x1039 with 3 projects": 4013,
+			"populated sidebar Default machine fits 1920x1080 with 1 projects": 3522,
+			"populated sidebar Default machine fits 1920x1080 with 3 projects": 3825,
+			"populated sidebar Default machine fits 390x844 with 1 projects": 3953,
+			"populated sidebar Default machine fits 390x844 with 3 projects": 4266,
+			"populated workspace machine menus fit and reach every row at 600": 4367,
+			"populated workspace machine menus fit and reach every row at 800": 4194,
+			"populated workspace machine menus fit and reach every row at phone": 3984,
+			"sidebar machine items close via Enter": 3728,
+			"sidebar machine items close via Space": 3952,
+			"sidebar machine items close via touch": 4765,
+			"the machine button left of Build plan chooses where work runs, and an offline choice stops Build plan": 8126,
+			"the machine button shows only while the person has a paired machine, appearing and going live": 7346,
+			"the populated sidebar menu scrolls and refits while the viewport shrinks": 46632,
+			"the sidebar machine menu closes on browser history navigation": 2420,
+			"the sidebar machine menu gives focus back to its entry when it closes, but not to a menu opened while it closes": 4818,
+			"the sidebar machine popup disappears when its trigger unmounts": 2376,
+			"the sidebar's default machine control is never clipped at 1280px": 2917,
+			"the sidebar's default machine control is never clipped at 390px": 1862,
+			"the sidebar's default machine control is never clipped at 600px": 3042,
+			"twelve machines in a short window: the machine menu fits, scrolls and reaches every row": 9080,
+			"twelve machines on a phone: the machine sheet scrolls to its last row": 10679
+		}
 	},
 	"machines.e2e.ts": {
-		"ms": 38485,
-		"tests": 7
+		"ms": 40848,
+		"tests": 14
 	},
 	"markdown-paste.e2e.ts": {
-		"ms": 4233,
+		"ms": 4613,
 		"tests": 2
 	},
 	"mcp-update.e2e.ts": {
-		"ms": 3675,
-		"tests": 2
+		"ms": 6030,
+		"tests": 3
+	},
+	"message-actions.e2e.ts": {
+		"ms": 95758,
+		"tests": 25,
+		"cases": {
+			"Add reaction opens a picker for any emoji: listed, searched, or typed and pasted": 2421,
+			"Copy as plain text writes the message as the page shows it": 7997,
+			"Copy writes the Markdown of a person's message and of the Planner's reply exactly, and says Copied for a moment": 2102,
+			"a clipboard that refuses a write after one it accepted takes Copied back: the item says Couldn't copy, politely": 1872,
+			"a clipboard that refuses the write never says Copied: the item says Couldn't copy, politely, and Copy works again afterwards": 3237,
+			"a long press on a link in a message brings up the toolbar and does not follow the link": 2528,
+			"a message only this browser has can be reacted to, and the reaction is kept once the server has the message": 12612,
+			"a person's message and the Planner's both show the same toolbar on hover, and nothing else": 1570,
+			"a reaction added again is kept when a client that numbers nothing is heard and the connection is cut after the older removal got through": 3964,
+			"a reaction added again is kept when another tab of the same person of an earlier build that numbers its asks and names no tab is heard and the connection is cut after the older removal got through": 3824,
+			"a reaction added again is kept when another tab of the same person that names its tab is heard and the connection is cut after the older removal got through": 3595,
+			"a reaction asked for while the connection is down shows at once, dimmed, and goes out when it is back": 13130,
+			"a reaction the server turns down is not shown, and its message says why: a 21st different emoji from one person, or one that is not a single emoji": 5364,
+			"a reader who cannot edit the document can still react": 1186,
+			"an ask that changes nothing is settled by its answer alone, so the pill follows the server after it": 3064,
+			"hovering a message shades the whole row in the Chat row shade, and keeps it while the menu is open": 1761,
+			"nothing Chopin draws around a message is copied with it": 1477,
+			"on a phone a message's text stays selectable, and a long press on it still brings up the toolbar": 2213,
+			"on a phone the toolbar comes from a long press, sits above the message, and never covers its text": 3392,
+			"reacting puts a pill under the message that is yours to take back, and a second person's reaction counts with it": 3333,
+			"reactions and emoji in messages are text in the platform's emoji font, not images": 1175,
+			"the picker is Slack's: categories, frequently used from this person's reactions, a preview and a remembered skin tone": 4995,
+			"the quick reactions are ✅ Looks right, ❓ Explain this and 👎 Not quite, and each is a toggle": 1517,
+			"the toolbar is a keyboard path: one tab stop, arrows within it, Enter opens the menu and its items": 1353,
+			"the toolbar, its menu and the picker have no accessibility violations": 6076
+		}
+	},
+	"message-reactions.e2e.ts": {
+		"ms": 42524,
+		"tests": 4
+	},
+	"message-toolbar-layout.e2e.ts": {
+		"ms": 64357,
+		"tests": 21,
+		"cases": {
+			"a heading shows the toolbar and the row highlight over its whole width, and the pointer reaches the toolbar from it": 4554,
+			"a pointer walked from m1's text to its toolbar, at 150 px a second, finds the toolbar and its buttons": 3268,
+			"a pointer walked from m1's text to its toolbar, at 2000 px a second, finds the toolbar and its buttons": 2402,
+			"a pointer walked from m1's text to its toolbar, at 400 px a second, finds the toolbar and its buttons": 2538,
+			"a pointer walked from m1's text to its toolbar, at 900 px a second, finds the toolbar and its buttons": 2355,
+			"a pointer walked from m2's text to its toolbar, at 150 px a second, finds the toolbar and its buttons": 3162,
+			"a pointer walked from m2's text to its toolbar, at 2000 px a second, finds the toolbar and its buttons": 2266,
+			"a pointer walked from m2's text to its toolbar, at 400 px a second, finds the toolbar and its buttons": 2578,
+			"a pointer walked from m2's text to its toolbar, at 900 px a second, finds the toolbar and its buttons": 2393,
+			"on a desktop a message taller than the viewport whose top edge is scrolled out shows no toolbar over its text, at the middle, near the top and near the end, and its text keeps the message's whole width": 2010,
+			"on a desktop a message that is 13 px shorter than the pane, scrolled until its top is 78 px above it, shows no toolbar over its text, and its toolbar is back above it once its top edge is in view": 1975,
+			"on a desktop the emoji picker stays inside the viewport once its emoji have loaded, with the search field focused": 2500,
+			"on a phone a long press brings up a toolbar that covers no text, on a message that heads its group, one that continues it and the first": 6824,
+			"on a phone a long press in the middle of a message taller than the screen keeps the toolbar on screen, with every button a touch target": 3099,
+			"on a phone a reaction pill is a 44 px target in both directions, and a tap on its edge toggles it": 1649,
+			"on a phone every button of the toolbar a long press brings up is what the finger meets, below the top bar": 7210,
+			"on a phone every message's toolbar is in the accessibility tree and a key press brings it up, below the top bar and over no text": 2578,
+			"on a phone the emoji picker stays inside the viewport once its emoji have loaded, with the search field focused": 3615,
+			"only one row shows its toolbar and shade: the hovered row, else the row with keyboard focus": 2412,
+			"the row highlight shades a message and leaves its avatar, name and time drawn, on hover and on focus": 2713,
+			"the toolbar floats as Slack's does: one box on the row's top edge at its right, above its first line and inside the pane, covering none of the row, moving nothing, with nothing set aside for it": 2256
+		}
+	},
+	"model-picker.e2e.ts": {
+		"ms": 176564,
+		"tests": 31,
+		"cases": {
+			"falls back to the default with a notice when the chosen model has gone, and restores it when it returns": 2697,
+			"follows a token of another account the person connects while their document's Planner is attached, without a reload": 3425,
+			"gives way to the room's connection banner and comes back with the connection, and stays beside the machine's own banner": 17112,
+			"keeps a model chosen while it was the default when the client's default moves": 2928,
+			"keeps a saved choice's notice until Chat records the fallback when the client withdraws every model or an older client takes its place": 6385,
+			"keeps each document's own model and level across switching documents, the client coming back, a new catalog, a restart and a reload": 10627,
+			"keeps the choice across a reload and shows it live to a second person": 5050,
+			"keeps the model's name on a touch phone's trigger at every phone width, cutting a long one short": 12098,
+			"leaves the popover from the level an arrow key chose, even when Tab follows at once": 5034,
+			"lists a catalog that repeats a model or a level as the client reported it": 2469,
+			"lists a level named Default as the level it is, by sight and by name, and sends it exactly": 3814,
+			"lists and runs a catalog of any spelling as the client wrote it, skipping a model with no id, and keeps the client attached": 2018,
+			"lists every model of a catalog as large as two gateways' together, and searches it": 2002,
+			"lists models by provider, filters them, and chooses with the mouse, reasoning following the model": 4196,
+			"names the model and level that will run, and keeps both when a person changes only one of them and the client's default moves": 3861,
+			"names the model on a phone trigger, opens a list as wide as the composer and chooses by touch": 8792,
+			"offers a choice only while the attached client reports models": 3457,
+			"opens, searches, moves and chooses from the keyboard": 2565,
+			"refuses a choice the catalog does not offer, whatever the browser sends, and keeps the shared one": 2040,
+			"says a saved choice has gone once a turn fell back for a client that offered the catalog and never reported it, and not before": 27622,
+			"says nothing of a model nobody chose when no model is offered, while a client is attached or not": 1640,
+			"says the default ran when a turn cannot read the document's model choice, to everyone, until one can": 3769,
+			"says the machine needs an update when the person switches accounts under a Planner that doesn't name its catalog launches": 2876,
+			"scrolls a large catalog's models and every Thinking level into reach on a desktop, inside the screen": 5354,
+			"scrolls a large catalog's models and every Thinking level into reach on a phone on its side, inside the screen": 6204,
+			"scrolls a large catalog's models and every Thinking level into reach on a phone, inside the screen": 5684,
+			"scrolls a large catalog's models and every Thinking level into reach on a short window, inside the screen": 5579,
+			"shades the model or level under the pointer, and the keyboard's active model, apart from the chosen one": 2268,
+			"shows a brand-new document's models from the person's AI accounts at once after the composer, with no Planner attached": 1384,
+			"shows each level exactly as reported, so levels that read alike stay two, and sends exactly the one chosen": 5801,
+			"shows the person's models from their AI accounts on each of the ten documents a Planner turn creates, opened at once, none with a Planner": 7813
+		}
 	},
 	"navigation-focus-recovery.e2e.ts": {
-		"ms": 3234,
+		"ms": 3379,
 		"tests": 2
 	},
+	"notion-blocks.e2e.ts": {
+		"ms": 19545,
+		"tests": 5
+	},
+	"open-ended-decisions.e2e.ts": {
+		"ms": 12596,
+		"tests": 3
+	},
+	"pane-drag-skip.e2e.ts": {
+		"ms": 45732,
+		"tests": 7
+	},
+	"pane-resize.e2e.ts": {
+		"ms": 9790,
+		"tests": 4
+	},
+	"pane-work.e2e.ts": {
+		"ms": 22314,
+		"tests": 5
+	},
 	"paper-layout.e2e.ts": {
-		"ms": 15520,
+		"ms": 17509,
 		"tests": 9
 	},
 	"phone-first-load.e2e.ts": {
-		"ms": 7321,
+		"ms": 7374,
 		"tests": 4
 	},
 	"phone-read-mode.e2e.ts": {
-		"ms": 27849,
+		"ms": 28511,
 		"tests": 14
 	},
 	"phone-workspace.e2e.ts": {
-		"ms": 40989,
+		"ms": 46925,
 		"tests": 11
 	},
 	"planner-attachment.e2e.ts": {
-		"ms": 24300,
-		"tests": 5
+		"ms": 65006,
+		"tests": 8,
+		"cases": {
+			"Chat says nothing about attachments where the Planner runs on the server": 1253,
+			"a Planner whose connection drops is shown as disconnected for longer than the grace period, never stopped, and carries on with its Decision when it returns": 19219,
+			"a new comment is sent to Chopin by default only while a Planner is attached": 6303,
+			"an attached Planner stores the images it made and shows one under each option and in the card": 5504,
+			"an attached Planner's Markdown question reads as a heading over a list, and its answer returns": 5073,
+			"signing out closes that login's sockets at once, and the Planner is never announced to them": 6054,
+			"the agent connection opens only at /api/v1/agent, offering chopin.agent.v1": 2885,
+			"with no machine button, nothing of the document's remote Planner is drawn in Chat, a screen reader hears each state once, and nothing is said while it is attached": 18715
+		}
+	},
+	"planner-decisions.e2e.ts": {
+		"ms": 4898,
+		"tests": 1
 	},
 	"planner-picker.e2e.ts": {
-		"ms": 15756,
+		"ms": 784267,
+		"tests": 58,
+		"cases": {
+			"@chopin in a document on Default machine waits for the Planner its machine is starting": 6110,
+			"a Planner its machine keeps failing to start is a warning dot on the machine button, its fix-it steps in the button's menu, nothing in Chat, and a quiet row for a refused @chopin, announced once until it attaches": 39685,
+			"a document on Default machine runs its Planner on its creator's favorite machine, and moves it when that one disconnects": 8424,
+			"a machine that cannot reply leaves its button with no dot and says no machine is connected, never the machine's green": 7466,
+			"a machine that is offline says when it was last seen, on a desktop": 6265,
+			"a machine that is offline says when it was last seen, on a phone": 7347,
+			"a machine whose connector cannot say why its backend keeps stopping is said not to connect, with the release to update, and goes when it attaches": 8817,
+			"a person whose choice does not place the document's replies is told whose does, and the status goes on naming where they are": 11298,
+			"a person with no machine button hears the machine's state once and sees it on chopin in the @ menu, never drawn in Chat, offline or not, on a desktop": 46102,
+			"a person with no machine button hears the machine's state once and sees it on chopin in the @ menu, never drawn in Chat, offline or not, on a phone": 45940,
+			"a shared machine with no checkouts serves every repository its owner can push to, and builds there": 7096,
+			"a state released after the socket dropped, whose grace runs out beside the page's offline notice, is not said there, and is said once when the connection returns, on a desktop": 23024,
+			"a state released after the socket dropped, whose grace runs out beside the page's offline notice, is not said there, and is said once when the connection returns, on a phone": 22963,
+			"a state that waits for its grace after the gap draws nothing meanwhile, never what was shown before the gap or a machine the current state no longer supports, on a desktop": 9502,
+			"a state that waits for its grace after the gap draws nothing meanwhile, never what was shown before the gap or a machine the current state no longer supports, on a phone": 9918,
+			"a teammate's Planner finishes its reply after its machine stops being shared, then stops": 19244,
+			"a teammate's document with no machine of its own gets its Planner on a machine shared with teammates": 11812,
+			"after a move from a machine that attached to one that can't start, every mark of the machine is the new one's": 19227,
+			"after a move from a machine that can't connect to one that attaches, every mark of the machine is the new one's": 18023,
+			"after a move from a machine that can't connect to one that attaches, on Default machine, every mark of the machine is the new one's": 15660,
+			"after a move from a machine that can't connect to one that can't start for another reason, every mark of the machine is the new one's": 16474,
+			"anyone who can edit a document chooses a teammate's shared machine for its Planner; its creator's own choice decides": 15300,
+			"choosing another machine says that machine at once, and never names the one just left, whether it was the person's own or a teammate's": 10982,
+			"connecting to a machine is the calm dots on the machine button, still under reduced motion, told in words and never drawn in Chat": 7421,
+			"creating a document asks its creator's machine to start its Planner at once, before the page has opened it": 3559,
+			"moving the document from a machine that is attached to one that attaches is one state, connecting, with nothing between": 9081,
+			"moving the document from a machine that is attached to one that can't start is one state, connecting, with nothing between": 9002,
+			"moving the document from a machine that is connecting to one that attaches is one state, connecting, with nothing between": 10422,
+			"moving the document from a machine that is connecting to one that never answers is one state, connecting, with nothing between": 14866,
+			"on a phone, a Planner its machine keeps failing to start is the button's dot, with the steps on its sheet, fitting the phone, and nothing in Chat": 38180,
+			"on a phone, a teammate's shared machine is a row of the one list, with its owner and version": 6365,
+			"on a phone, the machine button's sheet starts the Planner on the machine chosen": 5988,
+			"on a phone, the machine sheet lists a teammate's shared machine plainly among the Cloud machines": 7214,
+			"on a phone, the model pill waits in place while the machine starts the Planner, and becomes the real pill there": 5275,
+			"teammates' shared machines are in the one Machines table, read-only, and go when unshared": 16132,
+			"teammates' shared machines are sorted with the person's own, newest paired first in Local and Cloud, in the Machines menu, the Machines table and the document's menu": 12006,
+			"the Planner's status names no machine from a list read before the socket's word, says nothing until a list read after it has answered, and then names the document's own, on a desktop": 11584,
+			"the Planner's status names no machine from a list read before the socket's word, says nothing until a list read after it has answered, and then names the document's own, on a phone": 11651,
+			"the Planner's status names only the machine the document runs on, and says nothing while the machine list still describes another of the person's own machines, on a desktop": 12566,
+			"the Planner's status names only the machine the document runs on, and says nothing while the machine list still describes another of the person's own machines, on a phone": 12372,
+			"the Planner's status names the document's own machine or says nothing, and never another person's machine, on a desktop": 8431,
+			"the Planner's status names the document's own machine or says nothing, and never another person's machine, on a phone": 8503,
+			"the Planner's status says nothing of a machine while the machine list describes another account's Planner than the socket does, on a desktop": 14250,
+			"the Planner's status says nothing of a machine while the machine list describes another account's Planner than the socket does, on a phone": 14291,
+			"the composer's model pill waits in place while the machine starts the Planner, and becomes the real pill there when its models arrive": 5073,
+			"the machine button starts the document's Planner on the machine chosen": 6493,
+			"the models listed last time show at once while the machine has yet to list them again, marked, to their own account alone, and the machine's list takes their place": 7517,
+			"the sidebar counts and lists a teammate's shared machine with the person's own, and chooses it as their default": 17585,
+			"the states a restart passes through are never said, and a machine being connected to is said only once it lasts, then clears on its own, on a desktop": 8435,
+			"the states a restart passes through are never said, and a machine being connected to is said only once it lasts, then clears on its own, on a phone": 8648,
+			"the waiting pill shows only while a machine is starting the Planner: none with no machine, and it ends when the machine goes, or says so when it can't start it": 7234,
+			"through a reconnect the page keeps the last known machine state and says nothing of a restart's passing states, on a desktop": 6612,
+			"through a reconnect the page keeps the last known machine state and says nothing of a restart's passing states, on a phone": 7252,
+			"through a restart that keeps the machine away for seconds, the page keeps its last known machine state and never says no machine is connected, on a desktop": 15314,
+			"through a restart that keeps the machine away for seconds, the page keeps its last known machine state and never says no machine is connected, on a phone": 15351,
+			"while the connection banner shows, the live region says only the connection's words, does not say a Planner state again that carried on through the loss, and says a different one once, on a desktop": 22814,
+			"while the connection banner shows, the live region says only the connection's words, does not say a Planner state again that carried on through the loss, and says a different one once, on a phone": 23025,
+			"with no machine of their own, a person still opens the Machines menu to a teammate's shared machine, which names its owner only beside a machine of the same name": 7076
+		}
+	},
+	"planner-spare.e2e.ts": {
+		"ms": 11878,
 		"tests": 2
 	},
 	"planner-visual-acceptance.e2e.ts": {
 		"ms": 0,
 		"tests": 1
 	},
+	"poll-quiet.e2e.ts": {
+		"ms": 3039,
+		"tests": 1
+	},
 	"pwa.e2e.ts": {
-		"ms": 5105,
+		"ms": 4337,
+		"tests": 3
+	},
+	"question-page.e2e.ts": {
+		"ms": 18035,
+		"tests": 4
+	},
+	"reaction-access.e2e.ts": {
+		"ms": 63791,
+		"tests": 1,
+		"cases": {
+			"a reaction from a socket whose read access is gone, or cannot be confirmed, is refused, and neither saved nor told to the room": 63791
+		}
+	},
+	"reaction-reader.e2e.ts": {
+		"ms": 39173,
 		"tests": 3
 	},
 	"rendered-contrast.e2e.ts": {
-		"ms": 156,
+		"ms": 114,
 		"tests": 1
 	},
+	"repository-links.e2e.ts": {
+		"ms": 10364,
+		"tests": 5
+	},
 	"research-child-motion.e2e.ts": {
-		"ms": 19307,
+		"ms": 19457,
 		"tests": 7
 	},
 	"research-child-recovery.e2e.ts": {
-		"ms": 42831,
+		"ms": 45650,
 		"tests": 7
 	},
 	"research-child-surface.e2e.ts": {
-		"ms": 65334,
-		"tests": 20
+		"ms": 70955,
+		"tests": 20,
+		"cases": {
+			"Escape in a child editor dismisses the innermost thing before the sheet": 4174,
+			"Escape in root Chat stays in Chat while a child is open": 1817,
+			"Lift keeps the child for the surface toggle and presence, returns for the title bar and the child's close": 5937,
+			"Tab from an open child never reaches covered root content, and root Chat stays reachable": 2268,
+			"a Lift child keeps the parent title bar as its stack and nested geometry": 2716,
+			"a channel link opens one parent room that a child opens and closes over": 3053,
+			"a child load failure preserves its mounted parent through back and retry": 4119,
+			"a delayed sibling route removes the previous editable child immediately": 5044,
+			"a direct child keeps direct-entry history when opening a sibling": 3309,
+			"a direct compact child fills the canvas and reduces motion to a crossfade": 2482,
+			"a pending mobile sibling reveals Document once and settling preserves a later Chat choice": 4985,
+			"a recovered child id enters the canonical anchored child workspace": 3198,
+			"an in-app child opens and submits its own comment composer": 2731,
+			"an in-app child preserves and restores its mounted parent": 3236,
+			"authored links open from parent and child documents": 2965,
+			"compact Zoom keeps an open child across root view switches without remounting it": 3645,
+			"mobile child requests reveal Document while canonical renames preserve a later Chat choice": 5401,
+			"split Zoom off Document makes the child a crumb back to it, not a rename": 2308,
+			"split Zoom renames the child from the title bar and keeps the caret on its title": 2634,
+			"the root's Chat stays live while a child is open, across every close path": 4933
+		}
 	},
 	"research-conversation.e2e.ts": {
 		"ms": 0,
 		"tests": 4
 	},
 	"research-workspace.e2e.ts": {
-		"ms": 10676,
+		"ms": 11178,
 		"tests": 5
 	},
 	"responsive-activity.e2e.ts": {
-		"ms": 36095,
+		"ms": 49616,
 		"tests": 10
 	},
 	"responsive-child-phone.e2e.ts": {
-		"ms": 20055,
+		"ms": 23120,
 		"tests": 8
 	},
 	"responsive-comments.e2e.ts": {
-		"ms": 39409,
+		"ms": 39347,
 		"tests": 12
 	},
 	"responsive-content.e2e.ts": {
-		"ms": 35135,
+		"ms": 51321,
 		"tests": 11
 	},
 	"responsive-decisions.e2e.ts": {
-		"ms": 5354,
+		"ms": 4825,
 		"tests": 2
 	},
 	"responsive-phone-clearance.e2e.ts": {
-		"ms": 24860,
+		"ms": 27687,
 		"tests": 8
 	},
 	"responsive-selection.e2e.ts": {
-		"ms": 12257,
+		"ms": 13452,
 		"tests": 5
 	},
 	"responsive-touch-fields.e2e.ts": {
-		"ms": 10311,
+		"ms": 10556,
 		"tests": 3
 	},
 	"responsive-workspace.e2e.ts": {
-		"ms": 59999,
+		"ms": 55700,
 		"tests": 21
 	},
+	"restart.e2e.ts": {
+		"ms": 86777,
+		"tests": 8,
+		"cases": {
+			"a chunk a deploy removed reloads the tab once and not for ever": 6720,
+			"a chunk that fails while the server is away does not reload the tab into the outage": 8815,
+			"a message being sent as the server restarts, one it had already taken, is sent again once it is back and arrives once": 8940,
+			"a message being sent as the server restarts, one it never read, is sent again once it is back and arrives once": 7818,
+			"a restart that outlasts its quiet period is then told as any other lost connection, and that goes when the server is back": 25213,
+			"a restart under an open tab shows nothing, loses no edit and keeps the draft": 12285,
+			"a tab holding a reply or a research question typed into the document is not reloaded for a chunk that is gone": 8191,
+			"an asset of a build that is gone answers 404, and a tab reloads for it only when it holds nothing": 8795
+		}
+	},
+	"saved-decision-investigation.e2e.ts": {
+		"ms": 6475,
+		"tests": 1
+	},
 	"seecode.e2e.ts": {
-		"ms": 24331,
+		"ms": 25727,
 		"tests": 6
 	},
+	"setup-agents.e2e.ts": {
+		"ms": 15424,
+		"tests": 4
+	},
 	"shell.e2e.ts": {
-		"ms": 32264,
+		"ms": 33404,
 		"tests": 16
 	},
 	"sidebar-decision-counts.e2e.ts": {
-		"ms": 40579,
-		"tests": 12
+		"ms": 44292,
+		"tests": 13
 	},
 	"sidecar-card-states.e2e.ts": {
-		"ms": 38963,
+		"ms": 54291,
 		"tests": 16
 	},
 	"sidecar-document-spacing.e2e.ts": {
-		"ms": 3827,
+		"ms": 4174,
 		"tests": 2
 	},
 	"sidecar-draft-reopen.e2e.ts": {
-		"ms": 3953,
+		"ms": 4755,
 		"tests": 1
 	},
 	"sidecar-evidence-absence.e2e.ts": {
-		"ms": 2176,
+		"ms": 1902,
 		"tests": 1
 	},
 	"sidecar-navigation.e2e.ts": {
-		"ms": 10243,
+		"ms": 11255,
 		"tests": 5
 	},
 	"sidecar-option-async.e2e.ts": {
-		"ms": 9063,
+		"ms": 10139,
 		"tests": 5
 	},
 	"sidecar-option-contracts.e2e.ts": {
-		"ms": 28688,
+		"ms": 27496,
 		"tests": 11
 	},
 	"sidecar.e2e.ts": {
-		"ms": 110571,
-		"tests": 44
+		"ms": 118930,
+		"tests": 44,
+		"cases": {
+			"320×568 compact destinations preserve draft, scroll, and mounted identity": 4081,
+			"390×844 compact destinations preserve draft, scroll, and mounted identity": 4884,
+			"Mod+Z outside the editor undoes a resolve while its toast shows": 1837,
+			"Save and Next wait for a chosen answer": 2265,
+			"a compact new-comment sheet blocks navigation and restores editor focus": 4196,
+			"a compact orphan sheet owns focus and restores its opener": 1966,
+			"a duplicate the client could not see is still refused by the server": 3150,
+			"a live text edit preserves its document comment": 2168,
+			"a marked passage has document chrome with a hover preview": 1419,
+			"a narrow split document keeps the desktop comment popover": 1524,
+			"a rejected save is announced as an alert with motion feedback": 2470,
+			"a remotely orphaned compact comment closes its sheet and restores editor focus": 2963,
+			"a removed subject block moves its comment to document orphan chrome": 1581,
+			"a reply joins the thread without a duplicate reply count": 1775,
+			"a resolved thread stays hidden after a reload": 2539,
+			"a touch comment opens as a modal sheet and restores its marker": 2988,
+			"a wide desktop comment sits in the gutter beside its passage": 1614,
+			"a wrapped passage opens its comment without intercepting text selection": 1495,
+			"adding a duplicate option is flagged inline and sends no request": 1899,
+			"an edit received while compact Plan is hidden appears when it returns": 3424,
+			"an open comment card hides the formatting toolbar of a lingering selection": 1667,
+			"an option one member adds is shared, durable, and choosable by another": 5238,
+			"an unanswered inline decision is also shown in Decisions and can be focused in Plan": 1394,
+			"an unavailable comment position keeps its compact sheet mounted until geometry recovers": 3913,
+			"an unseeded document opens its Planner questions in Decisions": 1193,
+			"clicking a comment button pins its document card and preserves the related wash": 2023,
+			"compact Chat returns to the document after a collaborator adds prose": 2620,
+			"compact Decisions navigation follows the active presentation": 1564,
+			"decision cards save independently with progressive custom answers": 4033,
+			"desktop Decisions navigation follows the active presentation": 1909,
+			"discarding asks first": 2290,
+			"leaving a second comment gutter clears its preview": 2447,
+			"people on a decision are faces with verbatim handle tooltips": 8552,
+			"prose opens Plan while injected questions preserve its position and selection": 1448,
+			"question step swaps overlap only for pointer input": 2388,
+			"questions leave the chat pane free of a waiting row": 1174,
+			"resolving a compact comment restores editor focus": 2381,
+			"resolving hides the thread at once, and Undo brings it back for everyone": 10571,
+			"submitting a compact new comment restores editor focus": 2658,
+			"switching views restores the plan scroll position": 1306,
+			"the Decisions deck label counts only decisions still open": 3085,
+			"the desktop document view switches through its segmented control": 1342,
+			"the orphaned comments popover shows its whole card beneath the pill": 1746,
+			"the reply field is one line until focused, then grows and reveals Send to Chopin and its send": 1750
+		}
 	},
 	"smoke.e2e.ts": {
-		"ms": 32564,
+		"ms": 35953,
 		"tests": 19
 	},
+	"speaker-identity.e2e.ts": {
+		"ms": 6870,
+		"tests": 2
+	},
 	"steering.e2e.ts": {
-		"ms": 42000,
-		"tests": 7
+		"ms": 86155,
+		"tests": 14,
+		"cases": {
+			"Stop with an empty draft ends the running turn, and the draft being empty is all it asks": 4853,
+			"a Retry refused because its sender no longer has an AI account keeps the failed reply, says why and points to AI accounts": 6642,
+			"a machine that takes no message mid-run keeps one sent while it works in line, shows it Queued, and starts its own turn when the running one ends": 6078,
+			"a message sent while Chopin works is in the Chat at once, given to that turn, and read at its next step": 6604,
+			"a message sent while Chopin writes the title starts its turn at once: the title waits and is written after": 5060,
+			"a message to a machine that is away is refused with the draft kept, nothing is saved, and sending again when the machine is back answers once": 6346,
+			"a reader cannot steer: a message sent for the running turn is refused for want of write access, and reaches nobody": 6148,
+			"a reply in a thread from someone with no AI account is refused where only they see it, with a link to AI accounts, and stays in the thread's draft": 6023,
+			"alone, a message without the mention is Chopin's: refused while no machine is there, then a turn at once, and given to the turn that runs": 6764,
+			"chopin's note only one person sees stays at its own time, above what is said after it": 7360,
+			"its sender edits a queued message in place and takes another out of the line, and the edited words start the next turn": 7108,
+			"someone with no AI account chopin can use is told so where only they see it, with a link to AI accounts, and their words return to the draft": 4916,
+			"two people steer one turn: each message is in both Chats at once and the turn reads both, in the order they were sent": 6159,
+			"when a newer draft is already in the composer, a refused earlier message offers Try again and Delete on itself, and Delete takes it away from this browser only": 6094
+		}
+	},
+	"stopped-build-editing.e2e.ts": {
+		"ms": 4011,
+		"tests": 1
 	},
 	"storage-unavailable.e2e.ts": {
-		"ms": 7345,
+		"ms": 11530,
 		"tests": 3
 	},
 	"syntax-contrast.e2e.ts": {
-		"ms": 5342,
+		"ms": 6732,
 		"tests": 3
 	},
 	"tab-authoring.e2e.ts": {
-		"ms": 12661,
+		"ms": 13753,
 		"tests": 4
 	},
 	"table.e2e.ts": {
-		"ms": 33077,
+		"ms": 31205,
 		"tests": 21
 	},
 	"theme-document.e2e.ts": {
-		"ms": 13295,
+		"ms": 13676,
 		"tests": 4
 	},
 	"theme.e2e.ts": {
-		"ms": 12551,
+		"ms": 11357,
 		"tests": 5
 	},
 	"toolbar.e2e.ts": {
-		"ms": 43143,
+		"ms": 41933,
 		"tests": 22
 	},
+	"touch-targets.e2e.ts": {
+		"ms": 2433,
+		"tests": 1
+	},
 	"undo.e2e.ts": {
-		"ms": 11797,
+		"ms": 12559,
 		"tests": 4
 	},
 	"unfold-previews.e2e.ts": {
-		"ms": 16892,
+		"ms": 17837,
 		"tests": 6
 	},
-	"visual-handoff.e2e.ts": {
-		"ms": 4423,
-		"tests": 1
-	},
 	"wide-content.e2e.ts": {
-		"ms": 7585,
-		"tests": 4
+		"ms": 12393,
+		"tests": 7
 	},
 	"wireframe.e2e.ts": {
-		"ms": 6816,
+		"ms": 7268,
 		"tests": 4
 	},
 	"workspace-skeleton.e2e.ts": {
-		"ms": 10172,
+		"ms": 13016,
 		"tests": 6
 	}
 }
