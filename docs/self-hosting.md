@@ -35,7 +35,7 @@ Always restrict admission on internet-facing deployments and enforce HTTPS acros
 | `HARNESS`     | Where the Planner runs                                           | Trust boundary                                                                          |
 | ------------- | ---------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
 | `copilot-sdk` | Inside the Chopin server via `@github/copilot-sdk` (default)     | Isolated: read-only GitHub/repo tools + document edits; no shell or host filesystem     |
-| `atomic`      | Inside the Chopin server via Atomic `0.10.24` headless SDK       | **Full host access:** Planner runs shell commands and edits files as the server user    |
+| `atomic`      | Inside the Chopin server via Atomic `0.10.25` headless SDK       | **Full host access:** Planner runs shell commands and edits files as the server user    |
 | `remote`      | External client or paired machine connected over `/api/v1/agent` | Code and tools run on the user's or machine's side; server holds docs and AI proxy keys |
 
 ### `copilot-sdk` (default)
@@ -46,7 +46,7 @@ The Copilot CLI child process receives a clean minimal environment (not your ser
 
 ### `atomic`
 
-`HARNESS=atomic` embeds Atomic `0.10.24` directly in the server process via `createAgentSession()` (it does not spawn the `atomic` CLI or use RPC mode).
+`HARNESS=atomic` embeds Atomic `0.10.25` directly in the server process via `createAgentSession()` (it does not spawn the `atomic` CLI or use RPC mode).
 
 > [!WARNING]
 > **Choosing `HARNESS=atomic` grants every Planner session shell and filesystem access as the server process's user, including on hosted servers.** Atomic's default coding tools, subagents, MCP servers, web access, extensions, skills, and prompt templates load beside Chopin's document tools. Only `intercom` and direct mutating calls on the Planner's own read-only turns are withheld, while background summary and research workers stay isolated. Use `copilot-sdk` if you want strict isolation.
@@ -380,7 +380,7 @@ Paired machines run every agent and Planner inside an NVX microVM (see [Agents i
 
 - Machines require x86_64 Linux (KVM or MSHV) or x86_64 Windows (Windows Hypervisor Platform). macOS and Arm hosts cannot run Chopin work.
 - Servers enforce connector protocol 8 and reject older connectors with `connector-update-required` (instructing users to run `chopin update`). Unsupported machine problems display on the **Machines** page (`machines.vm_problem`, migration 051).
-- On first connect, a machine downloads NVX (~275 MB Linux / ~150 MB Windows, SHA-256 verified), Node.js, pinned Ubuntu packages (`git`, `curl`, and TLS libraries), and builds its agent image (for `--agent atomic`: native Atomic `0.10.24` installed via `curl`/`install.sh` plus `@bastani/atomic-acp@0.0.22`; for `--agent copilot`: `@github/copilot@1.0.114`).
+- On first connect, a machine downloads NVX (~275 MB Linux / ~150 MB Windows, SHA-256 verified), Node.js, pinned Ubuntu packages (`git`, `curl`, and TLS libraries), and builds its agent image (for `--agent atomic`: native Atomic `0.10.25` installed via `curl`/`install.sh` plus `@bastani/atomic-acp@0.0.23`; for `--agent copilot`: `@github/copilot@1.0.114`).
 - To let sandboxed agents reach internal registries or Git mirrors, pass `--sandbox-host <host>` to `chopin connect` (and re-run `chopin service install` for services).
 
 ### Machine resources
