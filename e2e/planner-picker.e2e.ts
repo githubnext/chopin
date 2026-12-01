@@ -2268,7 +2268,11 @@ test("a shared machine with no checkouts serves every repository its owner can p
 	await expect(plan).not.toHaveAttribute("aria-disabled", "true");
 	await shoot(page, "shared-machine-build-plan");
 	await plan.click();
-	expect(await box.work()).toEqual({ id: expect.any(String), kind: "implementation" });
+	expect(await box.work()).toEqual({
+		id: expect.any(String),
+		kind: "implementation",
+		documentId: room,
+	});
 	let snapshot = await (await page.request.get(`${ORIGIN}/api/channels/${room}/implementation`))
 		.json() as {
 			build: { id: string; user: string; machineOwner: string; state: string };
