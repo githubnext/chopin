@@ -31,8 +31,6 @@ type Options = {
 	busy?: (connectionId: string) => Promise<boolean>;
 	/** Opening the snapshot may schedule Planner help; it never contributes a hidden veto. */
 	assess?: (id: string, planRevision: number) => void;
-	/** LIVE_BUILD: builds may queue behind a prototype or another document's build. */
-	liveBuild?: boolean;
 	/** CHOPIN_BUILD_RESUME_MS: how long after a restart a build's machine may come back to it. */
 	resumeMs?: number;
 	/**
@@ -148,7 +146,7 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 			).href;
 		},
 		async id => !!await auth.storage.channels.get(id),
-		options.liveBuild ? options.busy : undefined,
+		options.busy,
 		{
 			...options.resumeMs === undefined ? {} : { resumeMs: options.resumeMs },
 			...options.mayTake ? { mayTake: options.mayTake } : {},
@@ -165,6 +163,7 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 				);
 			},
 			pullRequestStates: (build, urls) => pullRequestStates(auth, build, urls),
+			archived: async id => !!(await auth.storage.channels.get(id))?.archivedAt,
 		},
 	);
 	let starter = createBuildStarter({
@@ -172,7 +171,7 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 		connections: options.connections,
 		connector,
 		busy: options.busy,
-		liveBuild: options.liveBuild,
+		machineLabel: async id => (await auth.storage.machines.get(id))?.label,
 		refuseOffline: options.refuseOffline,
 		takers: options.takers,
 		machineChoices: options.machineChoices,
@@ -218,17 +217,15 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 				|| options.connections.favoriteShared(channel.repositoryId, session.user.id, id).length
 					> 0;
 			// Read before the plan lock; the experiment store has its own.
-			let queued = options.liveBuild
-				? await options.withPlan(id, async plan => plan.builds.at(-1))
+			let queued = await options.withPlan(id, async plan => plan.builds.at(-1));
+			let place = queued?.state === "queued"
+				? options.connections.place(queued.connectionId, id)
 				: undefined;
-			let ahead = queued?.state === "queued"
-					&& options.connections.queued(queued.connectionId).includes(id)
-				? options.connections.assigned(queued.connectionId)
-				: undefined;
+			let behind = place?.ahead !== undefined ? place : undefined;
 			// The other document shares this repository, so its title is readable here.
-			let aheadTitle = ahead && (await auth.storage.channels.get(ahead))?.title;
-			let waiting = !ahead && queued?.state === "queued"
-				&& !!await options.busy?.(queued.connectionId);
+			let only = behind?.holding.length === 1 ? behind.holding[0] : undefined;
+			let aheadTitle = only && (await auth.storage.channels.get(only))?.title;
+			let waiting = !!place?.held && !!await options.busy?.(queued!.connectionId);
 			let current = await options.withPlan(id, plan =>
 				exclusive(plan, async () => {
 					let ready = await planningReadiness(plan, plan.revision);
@@ -251,7 +248,15 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 						localAgent,
 						buildReady: ready.ok,
 						...(waiting ? { waitingForPrototype: true as const } : {}),
-						...(ahead ? { waitingForDocument: aheadTitle ? { title: aheadTitle } : {} } : {}),
+						...(behind
+							? {
+								waitingForDocument: {
+									...(aheadTitle ? { title: aheadTitle } : {}),
+									ahead: behind.ahead!,
+									running: behind.holding.length,
+								},
+							}
+							: {}),
 						...(plan.buildRequested ? { buildRequested: { ...plan.buildRequested } } : {}),
 						lifecycle: plan.graph
 							? implementationLifecycle({
@@ -382,7 +387,7 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 						error: "Stopped in Chopin.",
 						stoppedBy: session.user.login,
 					});
-					options.connections.release(build.connectionId, id);
+					options.connections.release(id);
 				} catch (error) {
 					if (
 						error instanceof Error && [

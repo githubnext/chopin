@@ -118,7 +118,8 @@ async function dispatchServer(
 				// No builds wait anywhere; only the Planner poll is exercised.
 				implementations: () =>
 					({
-						waiting: async () => undefined,
+						offers: async () => [],
+						connected: async () => {},
 						busy: async () => false,
 						disconnected: async () => {},
 						sweep: async () => {},

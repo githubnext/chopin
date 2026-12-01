@@ -9,8 +9,9 @@
  * `instruct` hands their Planners one instruction as the requesting person's message (starting
  * stopped Planners, and interrupting a running turn no person asked for there, as Stop would, so
  * the instruction starts next; a person's own request finishes first, with the instruction right
- * behind it); `build` starts builds (drafting tasks first when needed) across created documents;
- * `index` keeps a table of them in this document. A document belongs here only while its stored
+ * behind it); `build` starts builds (drafting tasks first when needed) across created documents,
+ * each holding a slot on its machine or waiting in line for one; `index` keeps a table of them in
+ * this document. A document belongs here only while its stored
  * `createdFrom` names this one, in the same repository, top-level and unarchived, so orchestration
  * is strictly contained and non-transitive. These are separate documents, not the ones nested in
  * this one (`parentChannelId`), which the child tools reach.
@@ -59,7 +60,7 @@ import type { DecisionAnswerValue } from "../questions/service-submit";
 import type { Plan } from "../plan/service";
 import type { ChannelRecord } from "../storage/model";
 import type { UnapprovedDecision } from "../tasks/open-decisions";
-import type { StartPlanBuildInput, StartPlanBuildResult } from "../tasks/start-build";
+import type { BuildWaiting, StartPlanBuildInput, StartPlanBuildResult } from "../tasks/start-build";
 import type {
 	NewDocumentArguments,
 	NewDocumentDeps,
@@ -129,8 +130,10 @@ export const ORCHESTRATE_SCHEMA = {
 				+ "turn no person asked for there is stopped, as Stop would, and the instruction starts "
 				+ "next; a person's own request there, or an earlier instruction from this document, "
 				+ "finishes first, with the instruction right behind it); `build` starts builds (drafting "
-				+ "tasks first when needed) "
-				+ "across created documents; `index` writes or refreshes their table in this document.",
+				+ "tasks first when needed) across created documents: each is `started` on a slot of its "
+				+ "machine, which runs as many builds at once as its owner allows, or `queued` with its "
+				+ "`position` in line on that `machine`, and starts by itself when a slot frees; `index` "
+				+ "writes or refreshes their table in this document.",
 		},
 		documents: {
 			type: "array",
@@ -489,7 +492,9 @@ export type OrchestratedDocumentDecisions = Pick<CreatedDocumentState, "id" | "t
 export type OrchestratedBuildOutcome =
 	& Pick<CreatedDocumentState, "id" | "title" | "url">
 	& (
-		| { status: "started" | "already-building" | "rebuilding"; build: BuildRequest }
+		| { status: "started"; build: BuildRequest }
+		| ({ status: "queued"; build: BuildRequest } & BuildWaiting)
+		| ({ status: "already-building" | "rebuilding"; build: BuildRequest } & Partial<BuildWaiting>)
 		| { status: "drafting"; planRevision: number }
 		| {
 			status: "refused";
@@ -976,9 +981,7 @@ async function buildTargets(
 		if (outcome.status === "drafting") {
 			return { ...shown, status: "drafting", planRevision: outcome.planRevision };
 		}
-		if (outcome.status !== "refused") {
-			return { ...shown, status: outcome.status, build: outcome.build };
-		}
+		if (outcome.status !== "refused") return { ...shown, ...outcome };
 		return {
 			...shown,
 			status: "refused",
@@ -998,8 +1001,9 @@ async function buildTargets(
 		documents,
 		...(unknown?.length ? { unknown } : {}),
 		...(index.state === "absent" ? {} : { index }),
-		next: "Tell the person which documents started building, are drafting tasks first, were "
-			+ "already building, or were refused, with their links.",
+		next: "Tell the person which documents started building, wait in line for a build slot on "
+			+ "their machine (each starts by itself as one finishes; say its position), are drafting "
+			+ "tasks first, were already building, or were refused, with their links.",
 	};
 }
 

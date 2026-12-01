@@ -12,7 +12,8 @@
  *   6. Optional `rebuild` path on delivered living documents.
  *   7. Graph currency check (current graph -> queue build; missing/stale -> optional draft +
  *      server-side auto-queue with atomic mutual exclusion and cleanup on failure/refusal).
- *   8. Machine availability, checkout resolution, connection lock, and durable `queueBuild`.
+ *   8. Machine availability, checkout resolution, connection lock, and durable `queueBuild`:
+ *      the build holds a slot on its machine (`started`) or waits in line for one (`queued`).
  */
 
 import { buildActive, queueBuild, queueRebuild, requestBuild } from "./builds";
@@ -57,7 +58,6 @@ export type BuildPlanRefusalCode =
 	| "retry-required"
 	| "already-built"
 	| "nothing-to-build"
-	| "agent-busy"
 	| "no-workspace"
 	| "machine-offline"
 	| "machine-unavailable"
@@ -79,10 +79,17 @@ export type StartPlanBuildInput = {
 	rebuild?: boolean;
 };
 
+/**
+ * Where a build waits for a slot on its machine, which runs as many builds at once as it can: its
+ * place in line (1 is next) and the machine's name.
+ */
+export type BuildWaiting = { position: number; machine: string };
+
 export type StartPlanBuildResult =
 	| { status: "started"; build: BuildRequest }
-	| { status: "already-building"; build: BuildRequest }
-	| { status: "rebuilding"; build: BuildRequest }
+	| ({ status: "queued"; build: BuildRequest } & BuildWaiting)
+	| ({ status: "already-building"; build: BuildRequest } & Partial<BuildWaiting>)
+	| ({ status: "rebuilding"; build: BuildRequest } & Partial<BuildWaiting>)
 	| { status: "drafting"; planRevision: number }
 	| {
 		status: "refused";
@@ -119,9 +126,10 @@ export type DraftBuildStarter = (input: {
 export type BuildStarterDeps = {
 	withPlan<T>(id: string, action: (plan: Plan) => Promise<T>): Promise<T>;
 	connections: Connections;
-	connector: Pick<ImplementationConnector, "busy" | "track">;
+	connector: Pick<ImplementationConnector, "room" | "settle" | "track">;
 	busy?: (connectionId: string) => Promise<boolean>;
-	liveBuild?: boolean;
+	/** A paired machine's name as its owner sees it, to say where a build waits. */
+	machineLabel?: (machineId: string) => Promise<string | undefined>;
 	refuseOffline?: (owner: string, documentId: string) => Promise<never>;
 	takers?: (owner: string, repositoryId: string, documentId: string) => Promise<Connection[]>;
 	machineChoices?: () => Promise<void>;
@@ -154,7 +162,7 @@ export type BuildStarter = {
 	queueExplicitBuild(
 		input: ExplicitBuildInput,
 	): Promise<
-		| { ok: true; build: BuildRequest }
+		| { ok: true; build: BuildRequest; waiting?: BuildWaiting }
 		| {
 			ok: false;
 			code: BuildPlanRefusalCode;
@@ -166,7 +174,7 @@ export type BuildStarter = {
 	queueExplicitRebuild(
 		input: ExplicitRebuildInput,
 	): Promise<
-		| { ok: true; build: BuildRequest }
+		| { ok: true; build: BuildRequest; waiting?: BuildWaiting }
 		| {
 			ok: false;
 			code: BuildPlanRefusalCode;
@@ -185,41 +193,39 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 			deps.connections.candidates(repositoryId, owner, id));
 
 	/**
-	 * The live connections that can take the caller's build for `id`: idle ones
-	 * first, then those still running a prototype, then those building another document, which
-	 * queue the build until theirs finishes. Within each, the one last used for this document
-	 * first, then the most recently heard from. A build already waiting on this document does not
-	 * make its connection busy, so a repeated request can return that build.
+	 * The live connections that can take the caller's build for `id`: those whose machine has a slot
+	 * free first, then those still running a prototype, then those whose machine runs as many builds
+	 * as it can, where the build waits in line for a slot. Within each, the one last used for this
+	 * document first, then the most recently heard from. A build already holding or waiting for a
+	 * slot on a connection puts that one first, so a repeated request returns that build.
 	 */
 	async function available(owner: string, repositoryId: string, id: string): Promise<Connection[]> {
-		if (!deps.liveBuild) {
-			// Without LIVE_BUILD a busy connection is refused, never queued.
-			let idle: Connection[] = [];
-			for (let connection of await takers(owner, repositoryId, id)) {
-				let here = deps.connections.assigned(connection.id) === id;
-				if (await deps.busy?.(connection.id) || !here && await deps.connector.busy(connection)) {
-					continue;
-				}
-				if (here) idle.unshift(connection);
-				else idle.push(connection);
-			}
-			return idle;
-		}
 		let free: Connection[] = [];
 		let prototyping: Connection[] = [];
-		let building: Connection[] = [];
+		let full: Connection[] = [];
 		for (let connection of await takers(owner, repositoryId, id)) {
-			let here = deps.connections.assigned(connection.id) === id
+			let here = deps.connections.holding(connection.id, id)
 				|| deps.connections.queued(connection.id).includes(id);
-			let list = !here && await deps.connector.busy(connection)
-				? building
+			let list = !here && !await deps.connector.room(connection)
+				? full
 				: await deps.busy?.(connection.id)
 				? prototyping
 				: free;
 			if (here) list.unshift(connection);
 			else list.push(connection);
 		}
-		return [...free, ...prototyping, ...building];
+		return [...free, ...prototyping, ...full];
+	}
+
+	/** Where a build that waits for a slot on `connection`'s machine stands in line. */
+	async function waiting(connection: Connection, id: string): Promise<BuildWaiting | undefined> {
+		let { ahead } = deps.connections.place(connection.id, id);
+		if (ahead === undefined) return undefined;
+		return {
+			position: ahead + 1,
+			machine: await deps.machineLabel?.(connection.machineId).catch(() => undefined)
+				?? connection.label,
+		};
 	}
 
 	/**
@@ -275,12 +281,7 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 		if (refused) return refused;
 		let [connection] = await available(userId, repositoryId, id);
 		if (!connection) {
-			return {
-				ok: false,
-				code: deps.liveBuild ? "no-workspace" : "agent-busy",
-				message: deps.liveBuild ? "no-workspace" : "workspace is offline or busy",
-				httpStatus: 409,
-			};
+			return { ok: false, code: "no-workspace", message: "no-workspace", httpStatus: 409 };
 		}
 		let planSource = await deps.withPlan(
 			id,
@@ -315,15 +316,11 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 		};
 		deps.connector.track(id);
 		return deps.connections.locked(connection.id, async () => {
-			if (
-				!deps.connections.get(connection.id)
-				|| !deps.liveBuild
-					&& !(await available(userId, repositoryId, id)).includes(connection)
-			) {
+			if (!deps.connections.get(connection.id)) {
 				return {
 					ok: false as const,
-					code: (deps.liveBuild ? "no-workspace" : "agent-busy") as BuildPlanRefusalCode,
-					message: deps.liveBuild ? "no-workspace" : "workspace is offline or busy",
+					code: "no-workspace" as BuildPlanRefusalCode,
+					message: "no-workspace",
 					httpStatus: 409,
 				};
 			}
@@ -348,14 +345,12 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 							? { requireBuildRequestedBy: input.requireBuildRequestedBy }
 							: {}),
 					});
-					let holder = deps.connections.assigned(connection.id);
-					// Another document's build holds the connection: this one starts after it.
-					if (deps.liveBuild && holder && holder !== id) {
-						deps.connections.enqueue(connection.id, id);
-					} else deps.connections.assign(connection.id, id);
+					// It holds a slot on the machine, or waits in line until a build there finishes.
+					deps.connections.take(connection.id, id, Date.parse(build.createdAt));
 					deps.connections.use(id, connection.id);
 					deps.connections.wake(repositoryId);
-					return { ok: true as const, build };
+					let place = await waiting(connection, id);
+					return { ok: true as const, build, ...(place ? { waiting: place } : {}) };
 				} catch (error) {
 					let message = error instanceof Error ? error.message : "build refused";
 					let code: BuildPlanRefusalCode = message === "implementation is already active"
@@ -377,40 +372,32 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 		let { documentId: id, repositoryId, userId } = input;
 		let refused = await checkUnavailable(userId, repositoryId, id);
 		if (refused) return refused;
-		// Like Build: a connection running a prototype or another document's build is busy.
-		let free: Connection[] = [];
-		for (let connection of await takers(userId, repositoryId, id)) {
-			let here = deps.connections.assigned(connection.id) === id;
-			if (await deps.busy?.(connection.id) || !here && await deps.connector.busy(connection)) {
-				continue;
-			}
-			free.push(connection);
-		}
-		if (!free.length) {
-			return { ok: false, code: "agent-busy", message: "agent-busy", httpStatus: 409 };
-		}
-		let idle = new Set(free.map(connection => connection.id));
+		// Like Build, a pressed rebuild waits for a slot on its machine; finished builds give theirs.
+		let allowed = await takers(userId, repositoryId, id);
+		for (let connection of allowed) await deps.connector.room(connection);
+		let ids = new Set(allowed.map(connection => connection.id));
 		deps.connector.track(id);
 		let result = await deps.withPlan(
 			id,
 			plan =>
 				queueRebuild(plan, {
-					...deps.connections,
 					get: connectionId =>
-						idle.has(connectionId) ? deps.connections.get(connectionId) : undefined,
+						ids.has(connectionId) ? deps.connections.get(connectionId) : undefined,
 					list: (repoId, owner) =>
 						[
 							...owner ? deps.connections.favoriteShared(repoId, owner, id) : [],
 							...deps.connections.list(repoId, owner),
 							...owner ? deps.connections.chosenShared(repoId, owner, id) : [],
-						].filter(item => idle.has(item.id)),
-					assign: (connectionId, documentId) => deps.connections.assign(connectionId, documentId),
-					assigned: connectionId => deps.connections.assigned(connectionId),
+						].filter(item => ids.has(item.id)),
+					take: (connectionId, documentId, at) =>
+						deps.connections.take(connectionId, documentId, at),
+					room: connectionId => deps.connections.room(connectionId),
+					holding: (connectionId, documentId) => deps.connections.holding(connectionId, documentId),
 					allows: (documentId, connection, person) =>
 						deps.connections.allows(documentId, connection, person),
 					favoriteShared: (repoId, person, documentId) =>
 						deps.connections.favoriteShared(repoId, person, documentId).filter(item =>
-							idle.has(item.id)
+							ids.has(item.id)
 						),
 				}, { by: userId }),
 		);
@@ -443,7 +430,9 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 			return { ok: false, code: "no-workspace", message: "no-workspace", httpStatus: 409 };
 		}
 		deps.connections.wake(repositoryId);
-		return { ok: true, build: result.build };
+		let connection = deps.connections.get(result.build.connectionId);
+		let place = connection && await waiting(connection, id);
+		return { ok: true, build: result.build, ...(place ? { waiting: place } : {}) };
 	}
 
 	async function clearBuildRequested(channelId: string, userId: string): Promise<void> {
@@ -525,7 +514,14 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 				...(input.idempotencyKey ? { operationKey: input.idempotencyKey } : {}),
 				requireBuildRequestedBy: user.id,
 			});
-			if (!queued.ok) await clearBuildRequested(channel.id, user.id);
+			if (!queued.ok) {
+				// Only when nothing can take it: a machine that runs as many builds as it can queues it.
+				console.warn(
+					`chopin: the build of document ${channel.id} its tasks were drafted for did not start - `
+						+ queued.code,
+				);
+				await clearBuildRequested(channel.id, user.id);
+			}
 		} catch (error) {
 			console.error("chopin: could not auto-queue build after draft -", error);
 			await clearBuildRequested(channel.id, user.id);
@@ -544,6 +540,9 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 		if (channel.archivedAt) {
 			return { status: "refused", code: "document-archived" };
 		}
+		// A build waiting on a connection that has gone moves to its machine's newest one first, so an
+		// active build found below is one its machine can still start.
+		await deps.connector.settle(channel.id);
 
 		let draftIfNeeded = input.draftIfNeeded !== false;
 		let requireSettledDecisions = input.requireSettledDecisions === true;
@@ -709,7 +708,13 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 				}),
 		);
 
-		if (inspection.kind === "immediate") return inspection.result;
+		if (inspection.kind === "immediate") {
+			let { result } = inspection;
+			if (result.status !== "already-building" || result.build.state !== "queued") return result;
+			let connection = deps.connections.get(result.build.connectionId);
+			let place = connection && await waiting(connection, channel.id);
+			return place ? { ...result, ...place } : result;
+		}
 
 		if (inspection.kind === "rebuild") {
 			let rebuilt = await queueExplicitRebuild({
@@ -717,7 +722,7 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 				repositoryId: channel.repositoryId,
 				userId: user.id,
 			});
-			if (rebuilt.ok) return { status: "rebuilding", build: rebuilt.build };
+			if (rebuilt.ok) return { status: "rebuilding", build: rebuilt.build, ...rebuilt.waiting };
 			return {
 				status: "refused",
 				code: rebuilt.code,
@@ -786,7 +791,11 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 			approvedBy: user.login,
 			...(input.idempotencyKey ? { operationKey: input.idempotencyKey } : {}),
 		});
-		if (queued.ok) return { status: "started", build: queued.build };
+		if (queued.ok) {
+			return queued.waiting
+				? { status: "queued", build: queued.build, ...queued.waiting }
+				: { status: "started", build: queued.build };
+		}
 		return {
 			status: "refused",
 			code: queued.code,

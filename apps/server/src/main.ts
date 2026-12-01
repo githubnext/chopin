@@ -4088,7 +4088,6 @@ implementations = registerImplementationRoutes(router, hostedAuth, {
 	assess: buildReadiness && ((id, revision) => {
 		buildReadiness!.ready(id, revision);
 	}),
-	liveBuild: !!config.liveBuild,
 	resumeMs: config.buildResumeMs,
 	connections: experiments.connections,
 	refuseOffline: experiments.refuseOffline,

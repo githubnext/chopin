@@ -685,8 +685,9 @@ test(
 		let builds = {
 			implementations: () =>
 				({
-					waiting: async () => undefined,
+					offers: async () => [],
 					busy: async () => false,
+					connected: async () => {},
 					disconnected: async () => {},
 				}) as unknown as ImplementationConnector,
 		};
@@ -875,7 +876,8 @@ test("a machine's connector reports its size, and the limits its owner saves rea
 	let { alice, bob, request, pair } = await setup(undefined, {
 		implementations: () =>
 			({
-				waiting: async () => undefined,
+				offers: async () => [],
+				connected: async () => {},
 				busy: async () => false,
 				disconnected: async () => {},
 			}) as never,
@@ -1022,7 +1024,8 @@ test("the owner sizes each Planner and each build apart, by the named sizes its 
 	let { alice, bob, request, pair } = await setup(undefined, {
 		implementations: () =>
 			({
-				waiting: async () => undefined,
+				offers: async () => [],
+				connected: async () => {},
 				busy: async () => false,
 				disconnected: async () => {},
 			}) as never,
@@ -1224,7 +1227,8 @@ test("only a connector's own requests say what its machine has, a report storage
 	let { alice, request, pair, storage, runtime, documentId } = await setup(undefined, {
 		implementations: () =>
 			({
-				waiting: async () => undefined,
+				offers: async () => [],
+				connected: async () => {},
 				busy: async () => false,
 				disconnected: async () => {},
 			}) as never,
@@ -1826,20 +1830,26 @@ test("expired pairing and connections cannot be revived by replay", () => {
 	expect(() => connections.claim(pending.id, pending.secret)).toThrow("pairing-expired");
 });
 
-test("rebinding a build never replaces another document's assignment on the new connection", () => {
+test("a running build keeps its slot on its machine when it moves to a newer connection", () => {
 	let connections = new Connections(() => 0);
 	let machine = { id: "machine", owner: "alice", login: "alice", autoRun: false };
 	let sources = [{ repository: "org/repo", repositoryId: "repo", commit: "a".repeat(40) }];
 	let from = connections.open(machine, "Laptop", sources).connection;
-	let busy = connections.open(machine, "Laptop", sources).connection;
-	let idle = connections.open(machine, "Laptop", sources).connection;
-	connections.assign(from.id, "doc-a");
-	connections.assign(busy.id, "doc-b");
-	connections.rebind(from.id, busy, "doc-a", "run-a");
-	expect(connections.assigned(busy.id)).toBe("doc-b");
-	// A new connection with none, after its predecessor's session already ended, takes it over.
-	connections.rebind(from.id, idle, "doc-a", "run-a");
-	expect(connections.assigned(idle.id)).toBe("doc-a");
+	let to = connections.open(machine, "Laptop", sources).connection;
+	connections.take(from.id, "doc-a", 1);
+	connections.take(to.id, "doc-b", 2);
+	connections.rebind(from.id, to, "doc-a", "run-a");
+	expect(connections.heldBy(to.id)).toEqual(["doc-a"]);
+	// The build that waited still waits for the next free slot.
+	expect(connections.queued(to.id)).toEqual(["doc-b"]);
+	// After a restart forgot every slot, a running build that renews holds one again, whatever
+	// the count, and what waits stays waiting.
+	let restarted = new Connections(() => 0);
+	let after = restarted.open(machine, "Laptop", sources).connection;
+	restarted.take(after.id, "doc-b", 2);
+	restarted.hold(after.id, "doc-a");
+	expect(restarted.heldBy(after.id)).toEqual(["doc-b", "doc-a"]);
+	expect(restarted.room(after.id)).toBe(false);
 });
 
 test("a child document refuses new investigations", async () => {
@@ -1894,30 +1904,126 @@ test("a stale Ready to run cannot cancel another person's queued run", async () 
 	expect((await get(id))?.state).toBe("queued");
 });
 
-test("builds queued behind a connection's build take its place in the order they queued", () => {
-	let connections = new Connections(() => 0);
-	let { id } = connections.open(
-		{ id: "machine", owner: "alice", login: "alice", autoRun: false },
+/** A connection of `machine` whose connector reports it runs `builds` builds at once. */
+function machineConnection(connections: Connections, machine: string, builds?: number) {
+	return connections.open(
+		{ id: machine, owner: "alice", login: "alice", autoRun: false },
 		"Laptop",
 		[{ repository: "org/repo", repositoryId: "repo", commit: "a".repeat(40) }],
+		builds === undefined ? {} : {
+			resources: {
+				host: { processors: 8, memoryMib: 32_768, multiVcpu: true },
+				applied: {
+					cpus: 8,
+					memoryMib: 30_720,
+					capped: true,
+					agentProcessors: 8,
+					agentMemoryMib: 16_384,
+					builds,
+				},
+			},
+		},
 	).connection;
-	connections.assign(id, "one");
-	connections.enqueue(id, "two");
-	connections.enqueue(id, "three");
-	connections.enqueue(id, "two");
-	connections.enqueue(id, "one");
+}
+
+test("builds queued behind a connection's build take its place in the order they were asked for", () => {
+	let connections = new Connections(() => 0);
+	// A connector that reports nothing runs one build at a time.
+	let { id } = machineConnection(connections, "machine");
+	expect(connections.take(id, "one", 1)).toBe("held");
+	expect(connections.take(id, "three", 3)).toBe("queued");
+	expect(connections.take(id, "two", 2)).toBe("queued");
+	expect(connections.take(id, "two", 2)).toBe("queued");
+	expect(connections.take(id, "one", 1)).toBe("held");
 	expect(connections.queued(id)).toEqual(["two", "three"]);
 	// A queued document that gives up leaves its place without moving the current build.
-	connections.release(id, "three");
-	connections.enqueue(id, "three");
-	connections.release(id, "one");
-	expect(connections.assigned(id)).toBe("two");
+	connections.release("three");
+	connections.take(id, "three", 3);
+	connections.release("one");
+	expect(connections.heldBy(id)).toEqual(["two"]);
 	expect(connections.queued(id)).toEqual(["three"]);
-	connections.release(id, "two");
-	expect(connections.assigned(id)).toBe("three");
-	connections.release(id, "three");
-	expect(connections.assigned(id)).toBeUndefined();
+	connections.release("two");
+	expect(connections.heldBy(id)).toEqual(["three"]);
+	connections.release("three");
+	expect(connections.heldBy(id)).toEqual([]);
 	expect(connections.queued(id)).toEqual([]);
+});
+
+test("a machine runs as many builds at once as its connector reports, and the rest wait", () => {
+	let connections = new Connections(() => 0);
+	let connection = machineConnection(connections, "machine", 2);
+	let { id } = connection;
+	expect(connections.take(id, "a", 1)).toBe("held");
+	expect(connections.take(id, "b", 2)).toBe("held");
+	expect(connections.take(id, "c", 3)).toBe("queued");
+	expect(connections.take(id, "d", 4)).toBe("queued");
+	expect(connections.place(id, "d")).toEqual({ held: false, ahead: 1, holding: ["a", "b"] });
+	connections.release("a");
+	expect(connections.heldBy(id)).toEqual(["b", "c"]);
+	expect(connections.queued(id)).toEqual(["d"]);
+	// Fewer at once holds back what waits and takes no slot from a build that has one.
+	connection.about!.resources!.applied!.builds = 1;
+	connections.resized(id);
+	connections.release("b");
+	expect(connections.heldBy(id)).toEqual(["c"]);
+	expect(connections.queued(id)).toEqual(["d"]);
+	// More at once starts what waits, earliest asked for first, ahead of a newer request.
+	connection.about!.resources!.applied!.builds = 3;
+	connections.resized(id);
+	expect(connections.heldBy(id)).toEqual(["c", "d"]);
+	expect(connections.take(id, "e", 5)).toBe("held");
+	expect(connections.take(id, "f", 6)).toBe("queued");
+});
+
+test("a newer request waits behind older ones even while a slot is free", () => {
+	let connections = new Connections(() => 0);
+	let connection = machineConnection(connections, "machine", 1);
+	let { id } = connection;
+	connections.take(id, "a", 1);
+	connections.take(id, "b", 2);
+	// The connector reports a second slot only after another request came in.
+	connection.about!.resources!.applied!.builds = 2;
+	expect(connections.take(id, "c", 3)).toBe("queued");
+	expect(connections.heldBy(id)).toEqual(["a", "b"]);
+});
+
+test("the slots of a machine are shared by its connections, and a build is on one machine at a time", () => {
+	let connections = new Connections(() => 0);
+	let older = machineConnection(connections, "machine", 2);
+	let newer = machineConnection(connections, "machine", 2);
+	let other = machineConnection(connections, "other", 2);
+	connections.take(older.id, "a", 1);
+	connections.take(newer.id, "b", 2);
+	expect(connections.room(newer.id)).toBe(false);
+	expect(connections.take(newer.id, "c", 3)).toBe("queued");
+	// Another machine's slots are its own.
+	expect(connections.take(other.id, "z", 4)).toBe("held");
+	expect(connections.newest("machine")?.id).toBe(newer.id);
+	// The older connection ends; its build keeps its slot, as the build's own connection says
+	// where it runs until it moves.
+	connections.revoke(older.id);
+	expect(connections.heldBy(newer.id)).toEqual(["a", "b"]);
+	expect(connections.endedAt(older.id)).toBe(0);
+	expect(connections.take(older.id, "d", 5)).toBeUndefined();
+	connections.release("a");
+	expect(connections.heldBy(newer.id)).toEqual(["b", "c"]);
+	// A document taken on another machine leaves the first, whose slot goes to what waits there.
+	expect(connections.take(other.id, "b", 6)).toBe("held");
+	expect(connections.heldBy(newer.id)).toEqual(["c"]);
+	expect(connections.heldBy(other.id)).toEqual(["z", "b"]);
+});
+
+test("a machine with no live connection starts nothing until one opens", () => {
+	let now = 0;
+	let connections = new Connections(() => now);
+	let first = machineConnection(connections, "machine", 1);
+	connections.take(first.id, "a", 1);
+	connections.take(first.id, "b", 2);
+	now = 91_000;
+	connections.sweep();
+	connections.release("a");
+	let second = machineConnection(connections, "machine", 1);
+	expect(connections.heldBy(second.id)).toEqual(["b"]);
 });
 
 test("a spike runs with an image upload and a structured report, and stays out of the list", async () => {
@@ -2621,6 +2727,7 @@ test("a build's token goes only to the build's machine, for whoever asked for it
 		implementations: () =>
 			({
 				build: async (document: string, id: string) => builds.get(`${document} ${id}`),
+				connected: async () => {},
 			}) as unknown as ImplementationConnector,
 	});
 	let connection = await pair(alice.cookie);
@@ -2863,6 +2970,7 @@ test("a build's AI launch is for whoever asked for it, on the build's machine an
 		implementations: () =>
 			({
 				build: async (document: string, id: string) => builds.get(`${document} ${id}`),
+				connected: async () => {},
 			}) as unknown as ImplementationConnector,
 	};
 	let { alice, documentId, request, pair, runtime, storage, lease } = await setup(
@@ -2941,6 +3049,7 @@ test("a build whose launch would be given no provider is refused before its agen
 		implementations: () =>
 			({
 				build: async (document: string, id: string) => builds.get(`${document} ${id}`),
+				connected: async () => {},
 			}) as unknown as ImplementationConnector,
 	});
 	let connection = await pair(alice.cookie);
@@ -2982,6 +3091,7 @@ test("a build's MCP token acts as whoever asked for it, on the build's machine, 
 		implementations: () =>
 			({
 				build: async (document: string, id: string) => builds.get(`${document} ${id}`),
+				connected: async () => {},
 			}) as unknown as ImplementationConnector,
 	});
 	let connection = await pair(alice.cookie);
@@ -3313,6 +3423,7 @@ test("a connector that would run agents outside a microVM is handed no AI launch
 		implementations: () =>
 			({
 				build: async (document: string, id: string) => builds.get(`${document} ${id}`),
+				connected: async () => {},
 			}) as unknown as ImplementationConnector,
 	});
 	let connection = await pair(alice.cookie);

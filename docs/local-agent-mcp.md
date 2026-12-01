@@ -235,12 +235,13 @@ Arguments:
 
 Success responses:
 
-- `{ "status": "started", "build": { ... } }`: queued a new build.
-- `{ "status": "already-building", "build": { ... } }`: matching active build already running for this caller and revision.
+- `{ "status": "started", "build": { ... } }`: a new build holds a slot on its machine; the machine's connector claims it next.
+- `{ "status": "queued", "build": { ... }, "position": 2, "machine": "Laptop" }`: a new build waits in line for a slot on that machine, which runs as many builds at once as its owner set under **Builds at once**; it starts by itself as one finishes (`position` 1 is next).
+- `{ "status": "already-building", "build": { ... } }`: matching active build already running for this caller and revision, with `position` and `machine` while it still waits for a slot.
 - `{ "status": "drafting", "planRevision": 4 }`: Planner started drafting tasks and will queue the build automatically once saved.
 - `{ "status": "rebuilding", "build": { ... } }`: queued an incremental rebuild.
 
-Refusal codes (`isError: true`): `child-document`, `implementation-active`, `revision-conflict`, `open-decisions`, `not-ready`, `graph-required`, `graph-stale`, `retry-required`, `already-built`, `nothing-to-build`, `agent-busy`, `no-workspace`, `machine-offline`, `machine-unavailable`, `machine-choice-unavailable`, `plan-source-unavailable`, `planner-not-attached`, `planner-unavailable`, `document-archived`, `repository-forbidden`, `document-unavailable`.
+Refusal codes (`isError: true`): `child-document`, `implementation-active`, `revision-conflict`, `open-decisions`, `not-ready`, `graph-required`, `graph-stale`, `retry-required`, `already-built`, `nothing-to-build`, `no-workspace`, `machine-offline`, `machine-unavailable`, `machine-choice-unavailable`, `plan-source-unavailable`, `planner-not-attached`, `planner-unavailable`, `document-archived`, `repository-forbidden`, `document-unavailable`.
 
 ## Orchestrating created documents with `orchestrate`
 
@@ -254,7 +255,7 @@ Pass `id` (the umbrella document's UUID or URL), `operation`, and that operation
 - `decisions`: read decisions across all or selected (`targets`) created documents, with optional `status` (default `"all"`) and `origin` filters. Read access is enough.
 - `answer`: settle one decision on a created `target` document (`target`, `decisionId`, `revision`, `idempotencyKey`, plus answer fields) using the same rules as `answer_decision`.
 - `instruct`: send an `instruction` (up to 64 KiB) to all or selected (`targets`) created documents as the person's message. An idle or stopped Planner starts on it; a running turn no person asked for in that document is stopped as Stop would stop it and the instruction starts next (`interrupted: true`); a person's own request there, or an earlier instruction from the same document, finishes first, with the instruction right behind it (`queued: true`); a stopped turn that has not ended within 30 seconds leaves the instruction in place to start as soon as it does (`pending: true`, `reason: "interrupt-pending"`). It is never steered into a running turn.
-- `build`: start builds for all or selected (`targets`) created documents (`draftIfNeeded`, `requireSettledDecisions`, `retry`, `rebuild`), returning per-document status (`started`, `drafting`, `already-building`, `rebuilding`, or `refused`) and refreshing any existing index table.
+- `build`: start builds for all or selected (`targets`) created documents (`draftIfNeeded`, `requireSettledDecisions`, `retry`, `rebuild`), returning per-document status (`started`, `queued` with `position` and `machine`, `drafting`, `already-building`, `rebuilding`, or `refused`) and refreshing any existing index table. Builds on one machine run up to its **Builds at once** together; the rest wait in line and start by themselves, so building many documents never needs a retry.
 - `index`: create or update the `## Documents created from this one` summary table inside the umbrella document.
 
 ```json
