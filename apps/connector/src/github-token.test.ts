@@ -22,7 +22,7 @@ const MACHINE = `chopin_m_${"M".repeat(43)}`;
  * A Chopin whose github-token route answers each request with the next of `answers` (the last
  * repeats) and records what it was asked.
  */
-function chopin(answers: Array<() => Response>) {
+function chopin(answers: Array<() => Response | Promise<Response>>) {
 	let asked: unknown[] = [];
 	let server = Bun.serve({
 		hostname: "127.0.0.1",
@@ -463,6 +463,118 @@ test("a renewal that lands as the token expires is never taken away by that expi
 		await Bun.sleep(100);
 		expect((await readFile(github.file, "utf8")).trim()).toBe(renewed);
 		expect(await readFile(join(github.config, "hosts.yml"), "utf8")).toContain(renewed);
+		await github.stop();
+	} finally {
+		server.stop();
+		await rm(folder, { recursive: true, force: true });
+	}
+});
+
+test("a build's tokens still valid when it ends are revoked at GitHub, tried again until GitHub answers, without holding up its end", async () => {
+	let first = `ghs_${"M".repeat(36)}`;
+	let second = `ghs_${"N".repeat(36)}`;
+	let server = chopin([issued(first, Date.now() + 1200), issued(second)]);
+	let folder = await mkdtemp(join(tmpdir(), "chopin-github-revoke-"));
+	let revoked: string[] = [];
+	let attempts = 0;
+	try {
+		let github = await githubToken({
+			url: server.url,
+			machine: MACHINE,
+			repository: "org/repo",
+			purpose: "run",
+			run: "run-1",
+			folder,
+			renewBeforeMs: 1000,
+			keepTrying: true,
+			retryMs: 20,
+			revoke: async token => {
+				// GitHub is out of reach at first, and slow to say so.
+				if (++attempts <= 2) {
+					await Bun.sleep(50);
+					throw new Error("fetch failed");
+				}
+				revoked.push(token);
+			},
+		});
+		let current = () => readFile(github.file, "utf8").then(text => text.trim(), () => "");
+		for (let i = 0; i < 100 && await current() !== second; i++) await Bun.sleep(10);
+		expect(await current()).toBe(second);
+		// Nothing is revoked while the build runs: the token a renewal replaced lapses on its own.
+		expect(attempts).toBe(0);
+		await github.stop();
+		expect(revoked).toEqual([]);
+		for (let i = 0; i < 100 && revoked.length < 2; i++) await Bun.sleep(10);
+		expect(revoked.sort()).toEqual([first, second].sort());
+	} finally {
+		server.stop();
+		await rm(folder, { recursive: true, force: true });
+	}
+});
+
+test("a build's token whose renewal can't be written is still taken away the moment it expires", async () => {
+	let expires = Date.now() + 1000;
+	let server = chopin([
+		issued(`ghs_${"P".repeat(36)}`, expires),
+		issued(`ghs_${"Q".repeat(36)}`),
+		// Later renewals are slow to come back.
+		async () => {
+			await Bun.sleep(1000);
+			return new Response("unavailable", { status: 503 });
+		},
+	]);
+	let folder = await mkdtemp(join(tmpdir(), "chopin-github-unwritten-"));
+	try {
+		let github = await githubToken({
+			url: server.url,
+			machine: MACHINE,
+			repository: "org/repo",
+			purpose: "run",
+			run: "run-1",
+			folder,
+			renewBeforeMs: 800,
+			keepTrying: true,
+			retryMs: 5_000,
+		});
+		// The renewed token can't be written where the token goes.
+		await mkdir(`${github.file}.${process.pid}.tmp`);
+		for (let i = 0; i < 200 && server.asked.length < 2; i++) await Bun.sleep(10);
+		expect(server.asked.length).toBe(2);
+		expect(existsSync(github.file)).toBe(true);
+		await Bun.sleep(expires + 100 - Date.now());
+		expect(existsSync(github.file)).toBe(false);
+		expect(existsSync(join(github.config, "hosts.yml"))).toBe(false);
+		await rm(`${github.file}.${process.pid}.tmp`, { recursive: true });
+		await github.stop();
+	} finally {
+		server.stop();
+		await rm(folder, { recursive: true, force: true });
+	}
+});
+
+test("a renewed token that arrives already expired, as when clocks disagree, is not asked for again at once", async () => {
+	let server = chopin([
+		issued(`ghs_${"R".repeat(36)}`, Date.now() + 100),
+		issued(`ghs_${"S".repeat(36)}`, Date.now() - 60_000),
+	]);
+	let folder = await mkdtemp(join(tmpdir(), "chopin-github-skew-"));
+	try {
+		let github = await githubToken({
+			url: server.url,
+			machine: MACHINE,
+			repository: "org/repo",
+			purpose: "run",
+			run: "run-1",
+			folder,
+			renewBeforeMs: 100,
+			keepTrying: true,
+			retryMs: 50,
+		});
+		await Bun.sleep(400);
+		// The first renewal comes at about 50 ms; after it, none sooner than 50 ms apart.
+		expect(server.asked.length).toBeGreaterThanOrEqual(2);
+		expect(server.asked.length).toBeLessThanOrEqual(10);
+		expect(github.expired.aborted).toBe(false);
 		await github.stop();
 	} finally {
 		server.stop();

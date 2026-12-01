@@ -28,10 +28,11 @@ async function waitFor(check: () => boolean | Promise<boolean>) {
 }
 
 test("a run's token Chopin refuses for now is asked for again, and its tools come back with the next one", async () => {
+	// The first token is due for renewal halfway through its second; the one after it lasts.
 	let server = chopin(n =>
 		n === 2
 			? Response.json({ error: "forbidden", message: "not now" }, { status: 403 })
-			: minted(n, 200)
+			: minted(n, n === 1 ? 1000 : 3_600_000)
 	);
 	let folder = await mkdtemp(join(tmpdir(), "chopin-mcp-refused-"));
 	let file = join(folder, "mcp");
@@ -42,7 +43,7 @@ test("a run's token Chopin refuses for now is asked for again, and its tools com
 			file,
 			credential: { run: "run" },
 			scheduled: true,
-			renewBeforeMs: 150,
+			renewBeforeMs: 600,
 			refusedRetryMs: 100,
 		});
 		await waitFor(() => server.asked() >= 2);
@@ -82,6 +83,57 @@ test("a run's token Chopin refuses because the run is over is never asked for ag
 		await Bun.sleep(200);
 		expect(server.asked()).toBe(2);
 		expect(existsSync(file)).toBe(false);
+		await tokens.stop();
+	} finally {
+		server.stop();
+		await rm(folder, { recursive: true, force: true });
+	}
+});
+
+test("a run's token for Chopin's tools is taken away the moment it expires without a renewal, however long until the next try", async () => {
+	let server = chopin(n => n === 1 ? minted(n, 250) : new Response("unavailable", { status: 503 }));
+	let folder = await mkdtemp(join(tmpdir(), "chopin-mcp-expiry-"));
+	let file = join(folder, "mcp");
+	try {
+		let tokens = await mcpTokenFile({
+			url: server.url,
+			machine: "machine",
+			file,
+			credential: { run: "run" },
+			scheduled: true,
+			renewBeforeMs: 200,
+			retryMs: 5_000,
+		});
+		await waitFor(() => server.asked() >= 2);
+		expect(existsSync(file)).toBe(true);
+		await Bun.sleep(250);
+		// Expired, with the next try seconds away: nothing reaches Chopin's tools with it meanwhile.
+		expect(existsSync(file)).toBe(false);
+		await tokens.stop();
+	} finally {
+		server.stop();
+		await rm(folder, { recursive: true, force: true });
+	}
+});
+
+test("a run's token for Chopin's tools that arrives already expired, as when clocks disagree, is not asked for again at once", async () => {
+	let server = chopin(n => minted(n, n === 1 ? 100 : -60_000));
+	let folder = await mkdtemp(join(tmpdir(), "chopin-mcp-skew-"));
+	let file = join(folder, "mcp");
+	try {
+		let tokens = await mcpTokenFile({
+			url: server.url,
+			machine: "machine",
+			file,
+			credential: { run: "run" },
+			scheduled: true,
+			renewBeforeMs: 100,
+			retryMs: 50,
+		});
+		await Bun.sleep(400);
+		// The first renewal comes at about 50 ms; after it, none sooner than 50 ms apart.
+		expect(server.asked()).toBeGreaterThanOrEqual(2);
+		expect(server.asked()).toBeLessThanOrEqual(10);
 		await tokens.stop();
 	} finally {
 		server.stop();
