@@ -15,6 +15,7 @@ import * as Store from "../questions/store";
 import { openPlan } from "../testing/plan";
 import { readingOutput } from "./reading-output";
 import { approveGraph, validate } from "../tasks/graphs";
+import { applyPlanState } from "../tasks/plan-graphs";
 
 import type { HostedAuth } from "../auth/routes";
 import type { SeedState } from "../testing/plan";
@@ -1008,6 +1009,45 @@ test("the Planner marks its plan draft or ready, naming its call and the mark it
 		await call("set_plan_state", { ...ready, idempotencyKey: "ready-2", revision: 0, basedOn: 2 }),
 	)
 		.toEqual({ ok: false, reason: "stale-revision", revision: 1 });
+});
+
+test("a member's draft holds against the Planner unless a member asked for the turn", async () => {
+	let { plan, server } = await opened("Review the cache.\n");
+	let requested = false;
+	let tools = fixtureTools({
+		plan,
+		server,
+		room: "test",
+		persist: () => Service.persist(plan),
+		exclusive: action => Service.exclusive(plan, action),
+		async publish() {},
+		anchors() {},
+		changes() {},
+		memberRequested: () => requested,
+	});
+	let call = async (input: unknown) =>
+		JSON.parse(
+			await tools.find(tool => tool.name === "set_plan_state")!.handler(input, {
+				toolCallId: "set_plan_state",
+			}) as string,
+		);
+	await Service.exclusive(plan, () =>
+		applyPlanState(plan, {
+			state: "draft",
+			reason: "Needs the refund rule",
+			by: { kind: "member", id: "U_ana", login: "ana" },
+			key: "member",
+		}));
+	let ready = { state: "ready", revision: 0, basedOn: 1, reason: "Looks done" };
+	expect(await call({ ...ready, idempotencyKey: "auto" })).toMatchObject({
+		ok: false,
+		reason: "member-draft",
+		plan_state: { state: "draft", by: { kind: "member", login: "ana" }, held_by: { login: "ana" } },
+	});
+	requested = true;
+	expect(await call({ ...ready, idempotencyKey: "asked", reason: "@ana asked to build it" }))
+		.toMatchObject({ ok: true, plan_state: { state: "ready", ready: true } });
+	expect(plan.planState?.heldBy).toBeUndefined();
 });
 
 test("chat-started tools retain only the current member request provenance", async () => {

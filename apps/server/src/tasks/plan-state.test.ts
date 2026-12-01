@@ -182,7 +182,15 @@ test("a ready based on a mark that has moved is refused with the mark held now",
 	// Based on what it reads now, it is accepted.
 	let ready = held(
 		converted,
-		{ state: "ready", revision: 1, reason: "Published", by: planner, key: "d", basedOn: 2 },
+		{
+			state: "ready",
+			revision: 1,
+			reason: "Published",
+			by: planner,
+			key: "d",
+			basedOn: 2,
+			requested: true,
+		},
 		1,
 	);
 	expect(ready.state).toBe("ready");
@@ -209,6 +217,46 @@ test("a ready based on a mark that has moved is refused with the mark held now",
 	).toBe(1);
 });
 
+test("a member's draft holds against the Planner until a member marks it ready or asks it to", () => {
+	let drafted = held(undefined, {
+		state: "draft",
+		revision: 3,
+		reason: "Hold on",
+		by: ana,
+		key: "a",
+	}, 3);
+	expect(drafted.heldBy).toEqual({ id: "u1", login: "ana" });
+	let ready = { state: "ready" as const, revision: 3, reason: "Looks done", by: planner };
+	// A turn nobody asked for, such as a check after an edit, can't lift it.
+	expect(markPlanState(drafted, { ...ready, key: "b", basedOn: 1 }, 3)).toEqual({
+		kind: "member-draft",
+		state: drafted,
+	});
+	// The Planner's own draft keeps the hold.
+	let writing = held(drafted, {
+		state: "draft",
+		revision: 3,
+		reason: "Writing",
+		by: planner,
+		key: "c",
+	}, 3);
+	expect(writing.heldBy).toEqual({ id: "u1", login: "ana" });
+	expect(markPlanState(writing, { ...ready, key: "d", basedOn: 2 }, 3).kind).toBe("member-draft");
+	// In a turn a member asked for, it may mark it ready, which lifts the hold.
+	let asked = held(writing, { ...ready, key: "e", basedOn: 2, requested: true }, 3);
+	expect(asked.state).toBe("ready");
+	expect(asked.heldBy).toBeUndefined();
+	// A member's own Mark ready lifts it too, and a later Planner draft holds nothing.
+	let again = held(asked, { state: "draft", revision: 3, reason: "Wait", by: ana, key: "f" }, 3);
+	let marked = held(again, { state: "ready", revision: 3, reason: "Go", by: ana, key: "g" }, 3);
+	expect(marked.heldBy).toBeUndefined();
+	expect(
+		held(marked, { state: "draft", revision: 3, reason: "Writing", by: planner, key: "h" }, 3)
+			.heldBy,
+	)
+		.toBeUndefined();
+});
+
 test("a stored mark is read back only for a revision the document has", () => {
 	let stored = {
 		state: "ready",
@@ -221,6 +269,8 @@ test("a stored mark is read back only for a revision the document has", () => {
 	};
 	expect(restorePlanState(undefined, 3)).toBeUndefined();
 	expect(restorePlanState(stored, 3)).toEqual(stored as never);
+	let holding = { ...stored, state: "draft", heldBy: { id: "u1", login: "ana" } };
+	expect(restorePlanState(holding, 3)).toEqual(holding as never);
 	for (
 		let bad of [
 			{ ...stored, revision: 4 },
@@ -232,6 +282,7 @@ test("a stored mark is read back only for a revision the document has", () => {
 			{ ...stored, keys: [] },
 			{ ...stored, keys: Array.from({ length: 257 }, (_, index) => `k${index}`) },
 			{ ...stored, extra: true },
+			{ ...stored, heldBy: { login: "ana" } },
 		]
 	) {
 		expect(() => restorePlanState(bad, 3)).toThrow();

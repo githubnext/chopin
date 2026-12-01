@@ -122,6 +122,8 @@ async function setupBuildFixture(options: {
 } = {}) {
 	/** What Chat was told: a refused one-click Build, and members' plan marks. */
 	let notices: string[] = [];
+	/** Whether the document's Planner turn now is a member's request. */
+	let turn = { requested: false };
 	let opened = await openPlan("# Shipping plan\n\nBuild the feature.\n");
 	plansToClose.push(opened.plan);
 	let storage = opened.storage;
@@ -214,6 +216,7 @@ async function setupBuildFixture(options: {
 					}
 					: undefined,
 			planStateMarked: (_id, state) => notices.push(`${state.by.kind} ${state.state}`),
+			turnRequested: () => turn.requested,
 		}),
 	);
 
@@ -288,6 +291,7 @@ async function setupBuildFixture(options: {
 		call,
 		tool,
 		notices,
+		turn,
 		draftGraph,
 	};
 }
@@ -333,6 +337,20 @@ describe("MCP build_plan and shared build starter", () => {
 			isError: true,
 			structuredContent: { code: "conflict", planState: { state: "draft", seq: 1 } },
 		});
+		// alice's draft holds until a member marks it ready or asks the Planner to.
+		let held = await ctx.tool(
+			"set_plan_state",
+			{ ...ready, idempotencyKey: "r1", basedOn: 1 },
+			planner,
+		);
+		expect(held.result).toMatchObject({
+			isError: true,
+			structuredContent: {
+				code: "member-draft",
+				planState: { state: "draft", heldBy: { login: "alice" } },
+			},
+		});
+		ctx.turn.requested = true;
 		let marked = await ctx.tool(
 			"set_plan_state",
 			{ ...ready, idempotencyKey: "r2", basedOn: 1 },

@@ -19,12 +19,19 @@ export type PlanState = {
 	seq: number;
 	/** The keys of the marks applied so far, oldest first: the same key again changes nothing. */
 	keys: string[];
+	/**
+	 * The member who converted the plan to a draft: it stays one until a member marks it ready, or
+	 * the Planner does in a turn a member asked for. A Planner's own draft keeps the hold.
+	 */
+	heldBy?: { id: string; login: string };
 };
 
 export type PlanStateMark = Pick<PlanState, "state" | "revision" | "reason" | "by"> & {
 	key: string;
 	/** The `seq` of the mark the caller read, 0 for none: any other mark held refuses this one. */
 	basedOn?: number;
+	/** A Planner's mark made in a turn a member asked for, which may lift a member's draft. */
+	requested?: boolean;
 	at?: string;
 };
 
@@ -51,6 +58,7 @@ export let planStateSchema = z.object({
 	at: z.string().datetime(),
 	seq: z.number().int().positive(),
 	keys: z.array(z.string().min(1).max(128)).min(1).max(PLAN_STATE_KEYS),
+	heldBy: z.object({ id: z.string().min(1), login: z.string().min(1) }).strict().optional(),
 }).strict();
 
 /** Restore a stored mark, which can't be for a revision the document hasn't reached. */
@@ -65,14 +73,16 @@ export type PlanStateOutcome =
 	| { kind: "recorded"; state: PlanState; changed: boolean }
 	| { kind: "stale-revision"; revision: number }
 	| { kind: "revision-conflict"; revision: number }
-	| { kind: "conflict"; state: PlanState | undefined };
+	| { kind: "conflict"; state: PlanState | undefined }
+	| { kind: "member-draft"; state: PlanState };
 
 /**
  * Apply a mark to the plan's current one, in the order the server receives them. A key already
  * applied changes nothing, however many marks came since. Ready is accepted only for the
  * document's current revision. A mark for an older revision than the one held counts for nothing,
  * so a late call never undoes a newer mark; at the same revision the later mark wins, unless it
- * was based on a mark that is no longer the one held.
+ * was based on a mark that is no longer the one held. A member's draft holds against the Planner:
+ * its ready is refused until a member marks the plan ready or asks it to in the turn.
  */
 export function markPlanState(
 	current: PlanState | undefined,
@@ -95,6 +105,14 @@ export function markPlanState(
 	if (mark.basedOn !== undefined && mark.basedOn !== (current?.seq ?? 0)) {
 		return { kind: "conflict", state: current };
 	}
+	if (mark.state === "ready" && mark.by.kind === "planner" && current?.heldBy && !mark.requested) {
+		return { kind: "member-draft", state: current };
+	}
+	let heldBy = mark.state === "ready"
+		? undefined
+		: mark.by.kind === "member"
+		? { id: mark.by.id, login: mark.by.login }
+		: current?.heldBy;
 	let state: PlanState = {
 		state: mark.state,
 		revision: mark.revision,
@@ -103,6 +121,7 @@ export function markPlanState(
 		at: mark.at ?? now().toISOString(),
 		seq: (current?.seq ?? 0) + 1,
 		keys: [...(current?.keys ?? []), mark.key].slice(-PLAN_STATE_KEYS),
+		...(heldBy ? { heldBy } : {}),
 	};
 	return { kind: "recorded", state, changed: true };
 }
@@ -142,7 +161,9 @@ export const SET_PLAN_STATE_DESCRIPTION = "Mark this document's plan Draft or Re
 	+ "a Draft again. To mark it ready, pass the current `revision` and `basedOn`, the `seq` of "
 	+ "the plan state you read with read_plan, read_implementation_graph or read_document (0 "
 	+ "if it was never marked). If someone marked it since, the call is refused with the mark "
-	+ "now held: read it again and decide. Give each call a new `idempotencyKey`; reuse a key "
+	+ "now held: read it again and decide. A member's Convert to draft stands until a member "
+	+ "marks it ready or asks you to in this turn; until then your ready is refused with "
+	+ "`member-draft`. Give each call a new `idempotencyKey`; reuse a key "
 	+ "only to retry that call. `reason` is one plain sentence people see beside the state, such "
 	+ 'as "Writing the formal files" or "Spec and tests are in and published". Mark it ready '
 	+ "on a member's behalf only when a member asked in this turn, and say so in the reason. A "
@@ -165,6 +186,7 @@ export function planStateView(
 			: { kind: "planner" },
 		at: state.at,
 		seq: state.seq,
+		...(state.heldBy ? { heldBy: { login: state.heldBy.login } } : {}),
 		...(changed
 			? { changedSince: { readyRevision: state.revision, currentRevision: documentRevision } }
 			: {}),
@@ -186,6 +208,7 @@ export function planStateFacts(state: PlanState | undefined, documentRevision: n
 		at: state.at,
 		ready: planStateReady(state, documentRevision),
 		changed_since_ready: changedSinceReady(state, documentRevision),
+		...(state.heldBy ? { held_by: { login: state.heldBy.login } } : {}),
 	};
 }
 
@@ -193,7 +216,7 @@ export function planStateFacts(state: PlanState | undefined, documentRevision: n
 export function planStateLine(
 	facts: Pick<
 		NonNullable<ReturnType<typeof planStateFacts>>,
-		"ready" | "changed_since_ready" | "by" | "revision" | "reason" | "seq"
+		"ready" | "changed_since_ready" | "by" | "revision" | "reason" | "seq" | "held_by"
 	>,
 ): string {
 	let now = facts.ready ? "ready" : "draft";
@@ -201,7 +224,10 @@ export function planStateLine(
 	let marked = facts.changed_since_ready
 		? `changed since ${by} marked it ready at revision ${facts.revision}`
 		: `marked by ${by} at revision ${facts.revision}: ${facts.reason}`;
-	return `${now}, ${marked} (seq ${facts.seq})`;
+	let held = facts.held_by
+		? `; @${facts.held_by.login} holds it a draft until a member marks it ready or asks you to`
+		: "";
+	return `${now}, ${marked} (seq ${facts.seq})${held}`;
 }
 
 /** The Chat line for a member's mark, with a fixed id so posting it twice keeps one line. */
