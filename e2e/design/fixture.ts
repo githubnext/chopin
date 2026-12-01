@@ -76,6 +76,19 @@ export function plate(page: Page, id: string) {
 	return page.locator(`[data-audit-item="${id}"]`);
 }
 
+/**
+ * Whether each element is drawn, as Playwright's `isVisible` decides it for an element that is not
+ * `display: contents`: rendered, visible, and with a box of some size. Pass it to `evaluateAll` to
+ * ask of every element in one call, not one each.
+ */
+export function shown(nodes: Element[]): boolean[] {
+	return nodes.map(node => {
+		let box = node.getBoundingClientRect();
+		return node.checkVisibility() && getComputedStyle(node).visibility === "visible"
+			&& box.width > 0 && box.height > 0;
+	});
+}
+
 export async function scan(page: Page, info: TestInfo, name: string, selector: string) {
 	let result = await new AxeBuilder({ page }).include(selector).analyze();
 	await info.attach(`axe-${name}`, {

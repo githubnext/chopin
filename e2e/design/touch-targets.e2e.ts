@@ -18,47 +18,56 @@ test("a menu row does not grow on touch; only its target does, and neighbouring 
 	let rows = menu.getByRole("menuitem");
 	let count = await rows.count();
 	expect(count).toBeGreaterThan(2);
-	let size = async () => {
-		let sizes = [];
-		for (let index = 0; index < count; index++) {
-			let box = (await rows.nth(index).boundingBox())!;
-			sizes.push([box.width, box.height]);
-		}
-		return sizes;
-	};
+	// Each pass reads every row in one call, not a call or more for each.
+	let size = () =>
+		rows.evaluateAll(nodes =>
+			nodes.map(node => [node.getBoundingClientRect().width, node.getBoundingClientRect().height])
+		);
+	let targets = () =>
+		rows.evaluateAll(nodes =>
+			nodes.map(node => {
+				let style = getComputedStyle(node, "::after");
+				return { content: style.content, height: style.height };
+			})
+		);
 	let fine = await size();
-	for (let index = 0; index < count; index++) {
-		expect(await rows.nth(index).evaluate(node => getComputedStyle(node, "::after").content))
-			.toBe("none");
+	expect(fine).toHaveLength(count);
+	for (let [index, after] of (await targets()).entries()) {
+		expect(after.content, `row ${index}`).toBe("none");
 	}
 
 	await page.evaluate(() => document.documentElement.setAttribute("data-plan-coarse-pointer", ""));
 	// Same visible rows, drawn as tall as before. Only their spacing moved.
 	expect(await size()).toEqual(fine);
-	for (let index = 0; index < count; index++) {
-		let after = await rows.nth(index).evaluate(node => {
-			let style = getComputedStyle(node, "::after");
-			return { content: style.content, height: style.height };
-		});
-		expect(after).toEqual({ content: '""', height: "44px" });
+	for (let [index, after] of (await targets()).entries()) {
+		expect(after, `row ${index}`).toEqual({ content: '""', height: "44px" });
 	}
 
 	// A finger just inside the foot of a row reaches that row, and one just past it the next:
-	// the targets meet, and do not overlap.
-	let reaches = (x: number, y: number) =>
-		page.evaluate(([px, py]) => {
-			let row = document.elementFromPoint(px!, py!)?.closest('[role="menuitem"]');
-			return row?.textContent ?? null;
-		}, [x, y]);
-	for (let index = 0; index < count - 1; index++) {
-		let upper = (await rows.nth(index).boundingBox())!;
-		let lower = (await rows.nth(index + 1).boundingBox())!;
-		let x = upper.x + upper.width / 2;
-		let own = await rows.nth(index).textContent();
-		let next = await rows.nth(index + 1).textContent();
-		expect(await reaches(x, upper.y + upper.height - 1)).toBe(own);
-		expect(await reaches(x, upper.y + upper.height + 6)).toBe(own);
-		expect(await reaches(x, lower.y - 6)).toBe(next);
-		expect(await reaches(x, lower.y + 1)).toBe(next);
+	// the targets meet, and do not overlap. Every pair of rows is tried in one call.
+	let pairs = await rows.evaluateAll(nodes =>
+		nodes.slice(0, -1).map((upperRow, index) => {
+			let lowerRow = nodes[index + 1]!;
+			let upper = upperRow.getBoundingClientRect();
+			let lower = lowerRow.getBoundingClientRect();
+			let x = upper.x + upper.width / 2;
+			let reaches = (y: number) =>
+				document.elementFromPoint(x, y)?.closest('[role="menuitem"]')?.textContent ?? null;
+			return {
+				own: upperRow.textContent,
+				next: lowerRow.textContent,
+				footInside: reaches(upper.y + upper.height - 1),
+				footPast: reaches(upper.y + upper.height + 6),
+				headAbove: reaches(lower.y - 6),
+				headInside: reaches(lower.y + 1),
+			};
+		})
+	);
+	expect(pairs).toHaveLength(count - 1);
+	for (let [index, pair] of pairs.entries()) {
+		expect(pair.footInside, `1px inside the foot of row ${index}`).toBe(pair.own);
+		expect(pair.footPast, `6px past the foot of row ${index}`).toBe(pair.own);
+		expect(pair.headAbove, `6px above row ${index + 1}`).toBe(pair.next);
+		expect(pair.headInside, `1px inside the top of row ${index + 1}`).toBe(pair.next);
 	}
 });

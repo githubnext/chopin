@@ -1,5 +1,5 @@
 import { expect } from "@playwright/test";
-import { plate, test } from "./fixture";
+import { plate, shown, test } from "./fixture";
 import { expected } from "./tailwind-geometry";
 
 import type { Sides } from "./tailwind-geometry";
@@ -55,44 +55,76 @@ function visibleBoxes(nodes: Element[]): Measured[] {
 	});
 }
 
+/**
+ * The visible box of every element a locator finds, in one call. A call for each element is traced
+ * over the whole audit page, and a test that makes hundreds of them runs into its timeout in CI.
+ */
+function boxes(elements: Locator): Promise<Measured[]> {
+	return elements.evaluateAll(visibleBoxes);
+}
+
 /** The visible box of one element: it waits for the element as `evaluate` would, then reads it. */
 async function measure(element: Locator): Promise<Measured> {
 	await element.waitFor({ state: "attached" });
-	let [box] = await element.evaluateAll(visibleBoxes);
+	let [box] = await boxes(element);
 	return box!;
 }
 
-/** Every measured property that the element's own classes decide equals the class's pixels. */
-async function expectClassGeometry(element: Locator, label: string) {
-	let [className, tagName] = await element.evaluate(node => [
-		node.getAttribute("class") ?? "",
-		node.tagName.toLowerCase(),
-	]);
-	let want = expected(className, tagName);
-	let got = await measure(element);
-	let at = `${label} (${className})`;
-	if (want.height !== undefined) expect(got.height, `${at} height`).toBeCloseTo(want.height, 1);
-	if (want.width !== undefined) expect(got.width, `${at} width`).toBeCloseTo(want.width, 1);
-	for (let [index, side] of Object.entries(want.padding ?? {})) {
-		expect(got.padding[Number(index) as 0 | 1 | 2 | 3], `${at} padding side ${index}`)
-			.toBeCloseTo(side, 2);
-	}
-	expect(got.border, `${at} border widths`).toEqual(want.border);
-	if (want.radii) {
-		for (let corner of [0, 1, 2, 3] as const) {
-			if (want.radii[corner] === Infinity) {
-				expect(got.radii[corner], `${at} corner ${corner}`).toBeGreaterThan(1000);
-			} else expect(got.radii[corner], `${at} corner ${corner}`).toBeCloseTo(want.radii[corner], 2);
+/** The width and height of the first icon in each element a locator finds, in one call. */
+function iconSizes(elements: Locator): Promise<([number, number] | null)[]> {
+	return elements.evaluateAll(nodes =>
+		nodes.map(node => {
+			let icon = node.querySelector("svg")?.getBoundingClientRect();
+			return icon ? [icon.width, icon.height] as [number, number] : null;
+		})
+	);
+}
+
+/**
+ * Every measured property that each element's own classes decide equals the class's pixels, for every
+ * element a locator finds, read in two calls however many there are. Returns how many it checked.
+ */
+async function expectClassGeometry(
+	elements: Locator,
+	label: string | ((index: number) => string),
+): Promise<number> {
+	let named = (index: number) => typeof label === "string" ? label : label(index);
+	let classes = await elements.evaluateAll(nodes =>
+		nodes.map(node => [node.getAttribute("class") ?? "", node.tagName.toLowerCase()] as const)
+	);
+	let measured = await boxes(elements);
+	expect(classes.length, `${named(0)} is drawn`).toBeGreaterThan(0);
+	expect(measured.length, `${named(0)} is the same elements, measured`).toBe(classes.length);
+	for (let [element, [className, tagName]] of classes.entries()) {
+		let want = expected(className, tagName);
+		let got = measured[element]!;
+		let at = `${named(element)} (${className})`;
+		if (want.height !== undefined) expect(got.height, `${at} height`).toBeCloseTo(want.height, 1);
+		if (want.width !== undefined) expect(got.width, `${at} width`).toBeCloseTo(want.width, 1);
+		for (let [index, side] of Object.entries(want.padding ?? {})) {
+			expect(got.padding[Number(index) as 0 | 1 | 2 | 3], `${at} padding side ${index}`)
+				.toBeCloseTo(side, 2);
 		}
-	} else if (want.radius === Infinity) expect(got.radius, `${at} radius`).toBeGreaterThan(1000);
-	else expect(got.radius, `${at} radius`).toBeCloseTo(want.radius, 2);
-	if (want.gap !== undefined) expect(got.gap, `${at} gap`).toBeCloseTo(want.gap, 2);
-	if (want.fontSize !== undefined) {
-		expect(got.fontSize, `${at} font size`).toBeCloseTo(want.fontSize, 2);
+		expect(got.border, `${at} border widths`).toEqual(want.border);
+		if (want.radii) {
+			for (let corner of [0, 1, 2, 3] as const) {
+				if (want.radii[corner] === Infinity) {
+					expect(got.radii[corner], `${at} corner ${corner}`).toBeGreaterThan(1000);
+				} else {
+					expect(got.radii[corner], `${at} corner ${corner}`).toBeCloseTo(want.radii[corner], 2);
+				}
+			}
+		} else if (want.radius === Infinity) expect(got.radius, `${at} radius`).toBeGreaterThan(1000);
+		else expect(got.radius, `${at} radius`).toBeCloseTo(want.radius, 2);
+		if (want.gap !== undefined) expect(got.gap, `${at} gap`).toBeCloseTo(want.gap, 2);
+		if (want.fontSize !== undefined) {
+			expect(got.fontSize, `${at} font size`).toBeCloseTo(want.fontSize, 2);
+		}
+		if (want.lineHeight !== undefined) {
+			expect(got.lineHeight, `${at} line height`).toBeCloseTo(want.lineHeight, 2);
+		}
 	}
-	if (want.lineHeight !== undefined) {
-		expect(got.lineHeight, `${at} line height`).toBeCloseTo(want.lineHeight, 2);
-	}
+	return classes.length;
 }
 
 /** Each root a copied element draws, and what a person can aim at in it. */
@@ -205,8 +237,9 @@ async function openGalleryDialog(page: Page): Promise<Locator> {
 	return dialog;
 }
 
-function restChrome(locator: Locator) {
-	return locator.evaluate(node => {
+/** What each element draws around itself at rest. It runs in the page, so it uses nothing from outside. */
+function chromeAtRest(nodes: Element[]) {
+	return nodes.map(node => {
 		let style = getComputedStyle(node);
 		return {
 			border: [
@@ -220,6 +253,12 @@ function restChrome(locator: Locator) {
 			outline: style.outlineStyle,
 		};
 	});
+}
+
+async function restChrome(locator: Locator) {
+	await locator.waitFor({ state: "attached" });
+	let [chrome] = await locator.evaluateAll(chromeAtRest);
+	return chrome!;
 }
 
 async function openMenu(page: Page): Promise<Locator> {
@@ -242,26 +281,16 @@ test("a copied element is as many pixels as its Tailwind classes say, not as Cho
 		let elements = plate(page, "assistant-ui").locator(
 			`[data-slot="${name}"]:not(.chat-message-toolbar)`,
 		);
-		expect(await elements.count(), `${name} is drawn`).toBeGreaterThan(0);
-		for (let index = 0; index < await elements.count(); index++) {
-			await expectClassGeometry(elements.nth(index), name);
-			checked++;
-		}
+		checked += await expectClassGeometry(elements, name);
 	}
 	for (let selector of BOXES) {
-		let boxes = plate(page, "assistant-ui").locator(selector);
-		expect(await boxes.count(), `${selector} is drawn`).toBeGreaterThan(0);
-		for (let index = 0; index < await boxes.count(); index++) {
-			await expectClassGeometry(boxes.nth(index), selector);
-			checked++;
-		}
+		checked += await expectClassGeometry(plate(page, "assistant-ui").locator(selector), selector);
 	}
 	let markdown = plate(page, "assistant-ui").locator('[data-slot="markdown-text"]');
 	for (let [label, select] of MARKDOWN_PARTS) {
 		let part = select(markdown);
 		await expect(part, `markdown ${label} is drawn`).toBeVisible();
-		await expectClassGeometry(part, `markdown ${label}`);
-		checked++;
+		checked += await expectClassGeometry(part, `markdown ${label}`);
 	}
 	let copy = markdown.locator(".aui-button-icon");
 	await copy.scrollIntoViewIfNeeded();
@@ -270,41 +299,25 @@ test("a copied element is as many pixels as its Tailwind classes say, not as Cho
 	await expect.poll(() =>
 		slot(page, "tooltip-content").evaluate(node => getComputedStyle(node).opacity)
 	).toBe("1");
-	await expectClassGeometry(slot(page, "tooltip-content"), "tooltip-content");
-	checked++;
+	checked += await expectClassGeometry(slot(page, "tooltip-content"), "tooltip-content");
 
 	await openSelector(page);
-	for (let name of ROOTS.open) {
-		let elements = slot(page, name);
-		expect(await elements.count(), `${name} is drawn`).toBeGreaterThan(0);
-		for (let index = 0; index < await elements.count(); index++) {
-			await expectClassGeometry(elements.nth(index), name);
-			checked++;
-		}
-	}
+	for (let name of ROOTS.open) checked += await expectClassGeometry(slot(page, name), name);
 	let radios = slot(page, "model-selector-effort").getByRole("radio");
 	expect(await radios.count()).toBe(3);
-	for (let index = 0; index < 3; index++) {
-		await expectClassGeometry(radios.nth(index), "effort radio");
-		checked++;
-	}
+	checked += await expectClassGeometry(radios, "effort radio");
 	await page.keyboard.press("Escape");
 
 	let dialog = await openGalleryDialog(page);
-	await expectClassGeometry(dialog, "dialog-content");
-	await expectClassGeometry(dialog.getByRole("button", { name: "Previous image" }), "previous");
-	await expectClassGeometry(dialog.getByRole("button", { name: "Next image" }), "next");
-	checked += 3;
+	checked += await expectClassGeometry(dialog, "dialog-content");
+	checked += await expectClassGeometry(
+		dialog.getByRole("button", { name: "Previous image" }),
+		"previous",
+	);
+	checked += await expectClassGeometry(dialog.getByRole("button", { name: "Next image" }), "next");
 	await page.keyboard.press("Escape");
 	await openMenu(page);
-	for (let name of ROOTS.menu) {
-		let elements = slot(page, name);
-		expect(await elements.count(), `${name} is drawn`).toBeGreaterThan(0);
-		for (let index = 0; index < await elements.count(); index++) {
-			await expectClassGeometry(elements.nth(index), name);
-			checked++;
-		}
-	}
+	for (let name of ROOTS.menu) checked += await expectClassGeometry(slot(page, name), name);
 	expect(checked).toBe(128);
 });
 
@@ -313,11 +326,14 @@ test("handoff and subagent list keep assistant-ui's exact proportions", async ({
 	await handoff.scrollIntoViewIfNeeded();
 	let pills = handoff.locator("> div").first().locator("> span");
 	expect(await pills.count()).toBe(2);
-	for (let index = 0; index < 2; index++) {
-		await expectClassGeometry(pills.nth(index), `handoff pill ${index}`);
-		let pill = await measure(pills.nth(index));
-		expect([pill.padding, pill.fontSize, pill.lineHeight]).toEqual([[4, 10, 4, 10], 12, 16]);
-		expect(pill.radius).toBeGreaterThan(1000);
+	await expectClassGeometry(pills, index => `handoff pill ${index}`);
+	for (let [index, pill] of (await boxes(pills)).entries()) {
+		expect([pill.padding, pill.fontSize, pill.lineHeight], `handoff pill ${index}`).toEqual([
+			[4, 10, 4, 10],
+			12,
+			16,
+		]);
+		expect(pill.radius, `handoff pill ${index}`).toBeGreaterThan(1000);
 	}
 	let carried = await measure(handoff.locator("> div").nth(1).locator("> span").nth(1));
 	expect([carried.border, carried.padding[3], carried.fontSize]).toEqual([[0, 0, 0, 1], 10, 12]);
@@ -327,17 +343,19 @@ test("handoff and subagent list keep assistant-ui's exact proportions", async ({
 	await subagents.scrollIntoViewIfNeeded();
 	let cards = subagents.locator("> div");
 	expect(await cards.count()).toBe(3);
-	for (let index = 0; index < 3; index++) {
-		await expectClassGeometry(cards.nth(index), `subagent card ${index}`);
-		let card = await measure(cards.nth(index));
-		expect([card.radius, card.border, card.padding]).toEqual([
+	await expectClassGeometry(cards, index => `subagent card ${index}`);
+	for (let [index, card] of (await boxes(cards)).entries()) {
+		expect([card.radius, card.border, card.padding], `subagent card ${index}`).toEqual([
 			16,
 			[1, 1, 1, 1],
 			[10, 14, 10, 14],
 		]);
-		let bar = await measure(cards.nth(index).getByRole("progressbar"));
-		expect(bar.height).toBeCloseTo(3, 1);
-		expect(bar.radius).toBeGreaterThan(1000);
+	}
+	let bars = await boxes(cards.getByRole("progressbar"));
+	expect(bars, "a progress bar in each subagent card").toHaveLength(3);
+	for (let [index, bar] of bars.entries()) {
+		expect(bar.height, `subagent card ${index} progress bar`).toBeCloseTo(3, 1);
+		expect(bar.radius, `subagent card ${index} progress bar`).toBeGreaterThan(1000);
 	}
 });
 
@@ -362,19 +380,13 @@ test("message-actions and dropdown-menu keep their registry geometry; Chopin's t
 
 	let buttons = row.getByRole("button");
 	expect(await buttons.count()).toBe(5);
-	for (let index = 0; index < 5; index++) {
-		let button = buttons.nth(index);
-		await expectClassGeometry(button, "message-actions button");
-		let box = await measure(button);
-		expect([box.width, box.height, box.padding, box.border]).toEqual([
-			28,
-			28,
-			[0, 0, 0, 0],
-			[0, 0, 0, 0],
-		]);
-		expect(box.radius).toBeGreaterThan(1000);
-		let icon = await measure(button.locator("svg").first());
-		expect([icon.width, icon.height]).toEqual([14, 14]);
+	await expectClassGeometry(buttons, "message-actions button");
+	let glyphs = await iconSizes(buttons);
+	for (let [index, box] of (await boxes(buttons)).entries()) {
+		expect([box.width, box.height, box.padding, box.border], `message-actions button ${index}`)
+			.toEqual([28, 28, [0, 0, 0, 0], [0, 0, 0, 0]]);
+		expect(box.radius, `message-actions button ${index}`).toBeGreaterThan(1000);
+		expect(glyphs[index], `message-actions button ${index} icon`).toEqual([14, 14]);
 	}
 
 	// Slack's `c-message_actions__group`: 2px inside a rounded square with a hairline ring and a soft
@@ -403,30 +415,26 @@ test("message-actions and dropdown-menu keep their registry geometry; Chopin's t
 		"Reply in thread",
 		"Message actions",
 	]);
-	for (let index = 0; index < 6; index++) {
-		let tool = await measure(tools.nth(index));
+	for (let [index, tool] of (await boxes(tools)).entries()) {
 		expect([tool.width, tool.height, tool.radius], `toolbar button ${index}`).toEqual([32, 32, 4]);
 	}
+	let toolGlyphs = await iconSizes(tools);
 	for (let index = 3; index < 6; index++) {
-		let icon = await measure(tools.nth(index).locator("svg").first());
-		expect([icon.width, icon.height], `toolbar icon ${index}`).toEqual([20, 20]);
+		expect(toolGlyphs[index], `toolbar icon ${index}`).toEqual([20, 20]);
 	}
 
 	// Slack's `c-reaction`: a 24px pill, 6px each side, an emoji and its count 2px apart, with a ring.
 	let pills = plate(page, "assistant-ui").locator("[data-chat-reaction]");
 	expect(await pills.count()).toBe(2);
-	for (let index = 0; index < 2; index++) {
-		let pill = pills.nth(index);
-		let box = await measure(pill);
-		expect([box.height, box.padding[1], box.padding[3], box.border, box.gap]).toEqual([
-			24,
-			6,
-			6,
-			[0, 0, 0, 0],
-			2,
-		]);
-		expect(box.radius).toBeGreaterThan(1000);
-		expect(await pill.evaluate(node => getComputedStyle(node).outlineStyle)).toBe("solid");
+	let rings = await pills.evaluateAll(all => all.map(node => getComputedStyle(node).outlineStyle));
+	for (let [index, box] of (await boxes(pills)).entries()) {
+		expect(
+			[box.height, box.padding[1], box.padding[3], box.border, box.gap],
+			`reaction pill ${index}`,
+		)
+			.toEqual([24, 6, 6, [0, 0, 0, 0], 2]);
+		expect(box.radius, `reaction pill ${index}`).toBeGreaterThan(1000);
+		expect(rings[index], `reaction pill ${index} ring`).toBe("solid");
 	}
 
 	await openMenu(page);
@@ -513,8 +521,8 @@ test("assistant-ui's own radii, in pixels, where Chopin's scale differs", async 
 test("tile buttons, single-image actions and lightbox prev/next carry no resting rings, borders or shadows", async ({ page }) => {
 	let tiles = plate(page, "assistant-ui").locator('[data-slot="image-gallery"] button');
 	expect(await tiles.count()).toBe(6);
-	for (let index = 0; index < 6; index++) {
-		expect(await restChrome(tiles.nth(index)), `tile ${index}`).toMatchObject({
+	for (let [index, chrome] of (await tiles.evaluateAll(chromeAtRest)).entries()) {
+		expect(chrome, `tile ${index}`).toMatchObject({
 			border: [0, 0, 0, 0],
 			shadow: "none",
 			outline: "none",
@@ -568,13 +576,13 @@ test("a coarse pointer grows only the hit area: the visible box, border, radius 
 				return { content: style.content, width: style.width, height: style.height };
 			})
 		);
-	let fine = await targets.evaluateAll(visibleBoxes);
+	let fine = await boxes(targets);
 	expect(fine.length).toBeGreaterThan(14);
 	// A fine pointer has no invisible target.
 	expect((await hitAreas()).map(after => after.content)).toEqual(fine.map(() => "none"));
 
 	await page.evaluate(() => document.documentElement.setAttribute("data-plan-coarse-pointer", ""));
-	expect(await targets.evaluateAll(visibleBoxes)).toEqual(fine);
+	expect(await boxes(targets)).toEqual(fine);
 	for (let [index, after] of (await hitAreas()).entries()) {
 		expect(after.content).toBe('""');
 		let box = fine[index]!;
@@ -648,27 +656,24 @@ test("the message box is an 8px box with a 1px border, 28px controls with 18px i
 	let controls = composer.locator(".composer-format button, .composer-row .btn-icon");
 	let icons = controls.locator("svg:not([data-send-stop-status])");
 	expect(await controls.count()).toBeGreaterThanOrEqual(10);
+	// Each pass reads every control in one call; a control the narrow box gives way with is not drawn.
 	let sized = async () => {
+		let visible = await controls.evaluateAll(shown);
 		let found = [];
-		for (let index = 0; index < await controls.count(); index++) {
-			let control = controls.nth(index);
-			if (!await control.isVisible()) continue;
-			let size = await measure(control);
+		for (let [index, size] of (await boxes(controls)).entries()) {
+			if (!visible[index]) continue;
 			expect([size.width, size.height], `control ${index} size`).toEqual([28, 28]);
 			found.push(size);
 		}
 		return found;
 	};
 	let fine = await sized();
-	for (let index = 0; index < await icons.count(); index++) {
-		let icon = icons.nth(index);
-		if (!await icon.isVisible()) continue;
-		expect(
-			await icon.evaluate(
-				node => [node.getBoundingClientRect().width, node.getBoundingClientRect().height],
-			),
-			`icon ${index}`,
-		).toEqual([18, 18]);
+	let iconDrawn = await icons.evaluateAll(shown);
+	let glyphs = await icons.evaluateAll(nodes =>
+		nodes.map(node => [node.getBoundingClientRect().width, node.getBoundingClientRect().height])
+	);
+	for (let [index, size] of glyphs.entries()) {
+		if (iconDrawn[index]) expect(size, `icon ${index}`).toEqual([18, 18]);
 	}
 	let send = composer.locator("[data-send-stop]");
 	let rounded = await measure(send);
@@ -676,17 +681,14 @@ test("the message box is an 8px box with a 1px border, 28px controls with 18px i
 	expect(rounded.radius).toBe(6);
 	expect(rounded.border).toEqual([0, 0, 0, 0]);
 
-	for (let index = 0; index < fine.length; index++) {
-		let visible = [];
-		for (let item = 0; item < await controls.count(); item++) {
-			if (await controls.nth(item).isVisible()) visible.push(item);
-		}
-		expect(
-			await controls.nth(visible[index]!).evaluate(node =>
-				getComputedStyle(node, "::after").content
-			),
-			`control ${index} has no target on a fine pointer`,
-		).toBe("none");
+	let drawn = await controls.evaluateAll(shown);
+	let targets =
+		(await controls.evaluateAll(nodes =>
+			nodes.map(node => getComputedStyle(node, "::after").content)
+		)).filter((_, index) => drawn[index]);
+	expect(targets).toHaveLength(fine.length);
+	for (let [index, target] of targets.entries()) {
+		expect(target, `control ${index} has no target on a fine pointer`).toBe("none");
 	}
 	// A coarse pointer grows only the target, to 44px: the boxes, border and icons do not move.
 	await page.evaluate(() => document.documentElement.setAttribute("data-plan-coarse-pointer", ""));
@@ -821,8 +823,13 @@ test("the + is a 28px ghost button in the row; the staged files and the voice ar
 	// The chips are in the box, above the field, and below nothing else of the draft's.
 	let chips = staged.locator(".composer-staging [data-slot='composer-attachment']");
 	expect(await chips.count()).toBe(3);
-	for (let index = 0; index < 3; index++) {
-		let chip = (await chips.nth(index).boundingBox())!;
+	let placed = await chips.evaluateAll(nodes =>
+		nodes.map(node => {
+			let { x, y, width, height } = node.getBoundingClientRect();
+			return { x, y, width, height };
+		})
+	);
+	for (let [index, chip] of placed.entries()) {
 		expect(chip.x, `chip ${index} is inside the box`).toBeGreaterThanOrEqual(box.x);
 		expect(chip.x + chip.width, `chip ${index} is inside the box`).toBeLessThanOrEqual(
 			box.x + box.width + 0.5,

@@ -29,6 +29,17 @@ async function box(element: Locator): Promise<Box> {
 	return (await element.boundingBox())!;
 }
 
+/**
+ * Where each element is on the screen and how round it is, read for all of them in one call: they are
+ * the dots inside an indicator `box` has already brought into view.
+ */
+function placed(nodes: Element[]): (Box & { radius: number })[] {
+	return nodes.map(node => {
+		let { x, y, width, height } = node.getBoundingClientRect();
+		return { x, y, width, height, radius: Number.parseFloat(getComputedStyle(node).borderRadius) };
+	});
+}
+
 /** What a colour expression computes to, by asking the browser, so a token is exact. */
 async function resolve(page: Page, expression: string): Promise<string> {
 	return page.evaluate(value => {
@@ -59,18 +70,12 @@ test("the bar's dots take the 16px box and place of the icon the offline bar has
 		let circles = dots(own).locator(".connecting-dot");
 		await expect(circles).toHaveCount(3);
 		let lefts: number[] = [];
-		for (let index of [0, 1, 2]) {
-			let circle = await box(circles.nth(index));
+		for (let [index, circle] of (await circles.evaluateAll(placed)).entries()) {
 			expect(circle.width, `${layer} dot ${index}`).toBeCloseTo(3.5, 1);
 			expect(circle.height, `${layer} dot ${index}`).toBeCloseTo(3.5, 1);
 			expect(circle.y + circle.height / 2, `${layer} dot ${index} middle`)
 				.toBeCloseTo(drawn.y + drawn.height / 2, 1);
-			expect(
-				await circles.nth(index).evaluate(node =>
-					Number.parseFloat(getComputedStyle(node).borderRadius)
-				),
-				`${layer} dot ${index} round`,
-			).toBeGreaterThan(1000);
+			expect(circle.radius, `${layer} dot ${index} round`).toBeGreaterThan(1000);
 			lefts.push(circle.x);
 		}
 		expect(lefts[1]! - lefts[0]!, `${layer} spacing`).toBeCloseTo(5, 1);
@@ -102,8 +107,9 @@ test("the machine button's badge is a capsule as tall as the machine's dot, at i
 	expect(inside.width).toBeCloseTo(14, 2);
 	expect(inside.height).toBeCloseTo(8, 2);
 	let lefts: number[] = [];
-	for (let index of [0, 1, 2]) {
-		let circle = await box(dots(capsule).locator(".connecting-dot").nth(index));
+	let circles = dots(capsule).locator(".connecting-dot");
+	await expect(circles).toHaveCount(3);
+	for (let [index, circle] of (await circles.evaluateAll(placed)).entries()) {
 		expect(circle.width, `dot ${index}`).toBeCloseTo(3, 1);
 		expect(circle.height, `dot ${index}`).toBeCloseTo(3, 1);
 		expect(circle.y + circle.height / 2, `dot ${index} middle`)
