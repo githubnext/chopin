@@ -433,3 +433,39 @@ test.skipIf(process.platform === "win32")(
 		}
 	},
 );
+
+test("a renewal that lands as the token expires is never taken away by that expiry", async () => {
+	let renewed = `ghs_${"L".repeat(36)}`;
+	let first = Date.now() + 120;
+	let server = chopin([
+		issued(`ghs_${"K".repeat(36)}`, first),
+		// Answered right as the first token expires, so the expiry and the renewal meet.
+		() => {
+			let wait = first - Date.now();
+			return wait > 0 ? new Response(null, { status: 503 }) : issued(renewed)();
+		},
+	]);
+	let folder = await mkdtemp(join(tmpdir(), "chopin-github-race-"));
+	try {
+		let github = await githubToken({
+			url: server.url,
+			machine: MACHINE,
+			repository: "org/repo",
+			purpose: "run",
+			run: "run-1",
+			folder,
+			renewBeforeMs: 100,
+			keepTrying: true,
+			retryMs: 1,
+		});
+		let current = () => readFile(github.file, "utf8").then(text => text.trim(), () => "");
+		for (let i = 0; i < 100 && await current() !== renewed; i++) await Bun.sleep(5);
+		await Bun.sleep(100);
+		expect((await readFile(github.file, "utf8")).trim()).toBe(renewed);
+		expect(await readFile(join(github.config, "hosts.yml"), "utf8")).toContain(renewed);
+		await github.stop();
+	} finally {
+		server.stop();
+		await rm(folder, { recursive: true, force: true });
+	}
+});

@@ -171,15 +171,29 @@ export async function githubToken(
 		await writeFile(temporary, text, { mode: 0o600 });
 		await rename(temporary, path);
 	};
-	let save = async (token: string) => {
-		await put(file, `${token}\n`);
-		await put(join(config, "hosts.yml"), ghHosts(token, first.identity.login));
-	};
-	/** Removes the token where git and gh read it, keeping gh's configuration for the next one. */
-	let forget = async () => {
-		await rm(file, { force: true });
-		await rm(join(config, "hosts.yml"), { force: true });
-	};
+	/**
+	 * Writes and removals of the token go one at a time, each numbered: a removal asked for an
+	 * earlier token never takes away one written since.
+	 */
+	let writing: Promise<void> = Promise.resolve();
+	let written = 0;
+	let serially = (action: () => Promise<void>) => writing = writing.then(action, action);
+	let save = (token: string) =>
+		serially(async () => {
+			written++;
+			await put(file, `${token}\n`);
+			await put(join(config, "hosts.yml"), ghHosts(token, first.identity.login));
+		});
+	/**
+	 * Removes the token where git and gh read it, keeping gh's configuration for the next one, while
+	 * the token there is still the `which`th written.
+	 */
+	let forget = (which: number) =>
+		serially(async () => {
+			if (written !== which) return;
+			await rm(file, { force: true });
+			await rm(join(config, "hosts.yml"), { force: true });
+		});
 	await mkdir(config, { recursive: true, mode: 0o700 });
 	await put(join(config, "config.yml"), GH_CONFIG);
 	await save(first.token);
@@ -190,8 +204,9 @@ export async function githubToken(
 	let watch = (expiresAt: number) => {
 		if (!options.keepTrying || stopped) return;
 		clearTimeout(expiry);
+		let which = written;
 		expiry = setTimeout(() => {
-			if (!stopped) void forget();
+			if (!stopped) void forget(which);
 		}, Math.min(Math.max(expiresAt - Date.now(), 0), 2 ** 31 - 1));
 		expiry.unref?.();
 	};
@@ -199,10 +214,11 @@ export async function githubToken(
 	let stopped = false;
 	let failures = 0;
 	let retryMs = options.retryMs ?? RETRY_MS;
-	let remove = async () => {
-		await rm(file, { force: true });
-		await rm(config, { recursive: true, force: true });
-	};
+	let remove = () =>
+		serially(async () => {
+			await rm(file, { force: true });
+			await rm(config, { recursive: true, force: true });
+		});
 	let schedule = (expiresAt: number, delay?: number) => {
 		if (stopped) return;
 		// Renewed `renewBeforeMs` before it expires, or halfway through its life when that is shorter.
@@ -218,6 +234,7 @@ export async function githubToken(
 		try {
 			let next = await ask();
 			if (stopped) return;
+			clearTimeout(expiry);
 			failures = 0;
 			seen.push(next.token);
 			await save(next.token);
@@ -229,7 +246,7 @@ export async function githubToken(
 			if (options.keepTrying && !final) {
 				// Nothing pushes with a token past its expiry, and the run goes on: the next renewal
 				// writes a token again.
-				if (Date.now() >= expiresAt) await forget();
+				if (Date.now() >= expiresAt) await forget(written);
 				let wait = Math.min(retryMs * 2 ** failures++, RETRY_MAX_MS);
 				schedule(expiresAt, Date.now() < expiresAt ? Math.min(wait, expiresAt - Date.now()) : wait);
 				return;
