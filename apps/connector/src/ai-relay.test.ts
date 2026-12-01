@@ -272,3 +272,45 @@ test("an end Chopin's clock reaches just before the connector's is the deadline,
 	expect(over.status).toBe(401);
 	expect(ended).toBe(1);
 });
+
+test("an end heard for a launch a renewal has since replaced tells the agent to try again, and never ends the run", async () => {
+	// Chopin's answer about the launch the request used comes late, or the refusal itself does.
+	for (let late of ["status", "refusal"] as const) {
+		let release!: () => void;
+		let gate = new Promise<void>(resolve => release = resolve);
+		let upstream = chopin(async path => {
+			if (path === "/api/v1/ai/launch") {
+				if (late === "status") await gate;
+				return Response.json({ state: "ended" });
+			}
+			if (late === "refusal") await gate;
+			return refused("launch-ended");
+		});
+		let ended = 0;
+		let relayed = relay().open(
+			LAUNCH,
+			grants(upstream.origin),
+			() => ended++,
+			Date.now() + 3_600_000,
+		);
+		let answer = fetch(`${relayed.baseUrls.openai}/chat/completions`, {
+			method: "POST",
+			body: "{}",
+		});
+		let waited = late === "status" ? "/api/v1/ai/launch" : "/api/v1/ai/openai/v1/chat/completions";
+		while (!upstream.seen.some(seen => seen.path === waited)) await Bun.sleep(5);
+		relayed.replace(`${LAUNCH}_next`, grants(upstream.origin), Date.now() + 3_600_000);
+		release();
+		let told = await answer;
+		expect(told.status, late).toBe(503);
+		expect(await told.json(), late).toMatchObject({ error: { code: "launch-renewing" } });
+		expect(ended, late).toBe(0);
+		// Only the launch the request used was asked about.
+		expect(
+			upstream.seen.filter(seen => seen.path === "/api/v1/ai/launch").map(seen =>
+				seen.headers["x-chopin-launch"]
+			),
+			late,
+		).toEqual(late === "status" ? [LAUNCH] : []);
+	}
+});
