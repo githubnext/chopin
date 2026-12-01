@@ -243,6 +243,10 @@ Every agent's microVM is sized when it is let into the pool, from its kind's siz
 
 A size whose memory doesn't fit the memory limit can't be chosen on the page, and one saved before the limits were lowered is held to them as each agent is let in; the page says what each Planner or build gets meanwhile. The connector reports the size a Planner and a build it starts now get in `chopin-connector-agent-sizes`, beside `chopin-connector-resources`, whose fields stay as servers from before read them, its agent size the Auto one; a connector from before sizes sends no such header and boots every agent with the Auto size, and the machine's page asks for `chopin update`.
 
+The same page sets how many **builds at once** the machine runs: **Auto**, the default, or 1 to 16 (`BUILDS_MAX`), saved as `builds` beside the limits. Auto runs as many builds as both limits hold side by side, each build's memory with the 1 GiB beside it and its vCPUs, and at least one (`buildsAtOnce` in `packages/protocol/connector.ts`): builds of 8 vCPUs and 16 GiB run 10 at once under 80 CPUs and 609 GiB, 2 under 16 CPUs and 58 GiB, and one on a machine whose limits hold less. A count its owner saved runs as saved, whatever the limits, and the pool lets each build in as there is room. The connector reports how many it runs now in `chopin-connector-builds` on every request; Chopin gives a connection at most that many builds to hold at once and queues the rest, starting the next as one ends. A connector from before sends none and runs one at a time, which is what Chopin holds it to. An investigation or prototype still runs alone: the connector asks for nothing more while one runs and leaves one offered while builds run, and Chopin offers none while a build holds the machine.
+
+The connector asks Chopin for work with one `wait_for_work` at a time, and only while fewer builds run than it runs at once, read again before each claim: a lower count never stops a running build, and work offered once it has no room is left for Chopin to offer again. It claims a build naming the document Chopin's offer named. Builds that go side by side in one repository fetch their commits into its checkout one at a time (`Checkouts.serially`), a permission question in the terminal is asked one at a time, and each run's terminal lines start with its document's name while others run beside it. `chopin status` says how many builds it runs at once, and whether that was saved or is Auto.
+
 Image builds and the formatting of a Planner's disk keep their own sizes and run outside the pool.
 
 The pool holds its agents to the limits together where the machine can:
@@ -254,7 +258,7 @@ A launch waits while the pool is too full to boot it, whatever its size: it need
 
 A change, of a limit or a size, applies to agents started after it and never stops a running agent: a raise applies at once, and a lower limit tightens `memory.max` and `cpu.max` only as the agents let in under a higher one exit, never below what the pool uses then. New launches wait for room under the new limit meanwhile.
 
-The connector runs one Build/Run job at a time alongside requested Planners and up to 4 warm spares, booting 2 to 8 Planner VMs concurrently during bursts.
+The connector runs its builds at once (see above), or one investigation or prototype alone, alongside requested Planners and up to 4 warm spares, booting 2 to 8 Planner VMs concurrently during bursts.
 
 ## What goes away
 

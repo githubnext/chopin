@@ -154,8 +154,11 @@ function abandoned<T>(promise: Promise<T>, signal?: AbortSignal) {
 /**
  * Wait for work and run it, reconnecting after a transient failure: once at once when a working
  * connection drops, then with capped full-jitter backoff. The ladder starts over once a
- * connection has stayed up for a minute. It returns when `signal` aborts, after telling the
- * server it is leaving, and throws `ConnectorStopped` when retrying cannot help.
+ * connection has stayed up for a minute. Builds run side by side, as many at once as `builds`
+ * says, read again before each claim; an investigation or prototype runs alone. Runs go on while
+ * the connection is made again. It returns when `signal` aborts, after its runs have ended and it
+ * told the server it is leaving, and throws `ConnectorStopped` when retrying cannot help, once its
+ * runs have ended.
  */
 export async function serveWork(options: {
 	/**
@@ -185,6 +188,8 @@ export async function serveWork(options: {
 	 * them (`{}`, the defaults, where it carries none).
 	 */
 	limits?: (saved: ResourceLimits) => void;
+	/** How many builds may run at once now; one if not said. */
+	builds?: () => number;
 }) {
 	let { signal, output } = options;
 	let classify = options.classify ?? classifyConnectorError;
@@ -202,16 +207,49 @@ export async function serveWork(options: {
 	let connected = false;
 	let current: Api | undefined;
 	let connecting: Promise<Api> | undefined;
-	/** Runs in progress; a connection that drops under one is said, since Chopin may see a new one. */
-	let running = 0;
-	let run: typeof options.run = async (api, kind, claim) => {
-		running++;
-		try {
-			return await options.run(api, kind, claim);
-		} finally {
-			running--;
-		}
+	/**
+	 * Runs in progress, kept across connections; a connection that drops under one is said, since
+	 * Chopin may see a new one.
+	 */
+	let running = new Map<Promise<void>, WorkKind>();
+	/** The first run that failed in a way that ends serving, as `ConnectorStopped` does. */
+	let failed: { error: unknown } | undefined;
+	/** Woken whenever a run ends or the limits change, so a full machine looks for room again. */
+	let waiters = new Set<() => void>();
+	let wake = () => {
+		for (let waiter of waiters) waiter();
 	};
+	let builds = options.builds ?? (() => 1);
+	let room = () => running.size < builds() && ![...running.values()].includes("experiment");
+	let start = (api: Link, kind: WorkKind, claim: unknown) => {
+		let run: Promise<void> = options.run(api, kind, claim).catch(error => {
+			failed ??= { error };
+		}).finally(() => {
+			running.delete(run);
+			wake();
+		});
+		running.set(run, kind);
+	};
+	/** Resolves once a run ends, the limits change, or `signal` aborts. */
+	let vacancy = (signal: AbortSignal) =>
+		new Promise<void>(resolve => {
+			let done = () => {
+				waiters.delete(done);
+				signal.removeEventListener("abort", done);
+				resolve();
+			};
+			waiters.add(done);
+			signal.addEventListener("abort", done, { once: true });
+			if (signal.aborted) done();
+		});
+	/** Waits for every run in progress, those that start meanwhile included, to end. */
+	let ended = async () => {
+		while (running.size) await Promise.all(running.keys());
+	};
+	let limits = options.limits && ((saved: ResourceLimits) => {
+		options.limits!(saved);
+		wake();
+	});
 	let drop = (api: Api) => {
 		if (current === api) current = undefined;
 		void api.close().catch(() => {});
@@ -245,7 +283,7 @@ export async function serveWork(options: {
 		async call(name, args, callSignal) {
 			let api = current ?? await abandoned(
 				connecting ??= open().then(value => {
-					if (running) output.runReconnected();
+					if (running.size) output.runReconnected();
 					return current = value;
 				}).finally(() => connecting = undefined),
 				callSignal,
@@ -254,7 +292,7 @@ export async function serveWork(options: {
 				return await api.call(name, args, callSignal);
 			} catch (error) {
 				if (!signal.aborted && !cancelled(callSignal) && transient(classify(error))) {
-					if (running && current === api) output.runConnectionLost(failureCause(error));
+					if (running.size && current === api) output.runConnectionLost(failureCause(error));
 					drop(api);
 				}
 				throw error;
@@ -270,7 +308,19 @@ export async function serveWork(options: {
 			forgottenSince = undefined;
 			connected = true;
 			connectedAt = now();
-			await serveBoth(link, { ...options, run, classify });
+			await serveBoth(link, {
+				...options,
+				start: (kind, claim) => start(link, kind, claim),
+				room,
+				busy: () => running.size > 0,
+				vacancy,
+				ending: () => !!failed,
+				...(limits ? { limits } : {}),
+				classify,
+				sleep,
+			});
+			if (failed) throw failed.error;
+			await ended();
 			// Leaving promptly matters more than being heard: a silent connection also expires.
 			let last = current;
 			if (last) {
@@ -280,16 +330,29 @@ export async function serveWork(options: {
 			break;
 		} catch (error) {
 			if (api) drop(api);
-			if (signal.aborted) return;
+			// A run that failed so serving ends says why, whatever its polls met as they ended.
+			let cause = failed?.error ?? error;
+			failed = undefined;
+			if (signal.aborted) {
+				await ended();
+				return;
+			}
 			// A run that found its connection forgotten has already stopped its agent.
-			if (error instanceof ConnectorStopped) throw error;
-			let kind = classify(error);
-			if (!transient(kind)) throw stopped(kind, error);
+			if (cause instanceof ConnectorStopped) {
+				await ended();
+				throw cause;
+			}
+			let kind = classify(cause);
+			if (!transient(kind)) {
+				await ended();
+				throw stopped(kind, cause);
+			}
 			// Only refusals from a server that forgot this connection, for the whole window: retrying
 			// cannot help until someone pairs again. A network error or 5xx starts the window over.
 			if (kind === "forgotten") forgottenSince ??= now();
 			else forgottenSince = undefined;
 			if (forgottenSince !== undefined && now() - forgottenSince >= forgetMs) {
+				await ended();
 				throw new ConnectorStopped("forgotten", forgottenMessage());
 			}
 			if (connectedAt !== undefined) {
@@ -303,12 +366,13 @@ export async function serveWork(options: {
 			if (forgottenSince !== undefined) {
 				wait = Math.min(wait, forgottenSince + forgetMs - now());
 			}
-			if (failures === 1) output.unreachable(failureCause(error), connected);
+			if (failures === 1) output.unreachable(failureCause(cause), connected);
 			if (failures <= ANNOUNCED) output.reconnecting(wait);
 			else if (failures === ANNOUNCED + 1) output.stillReconnecting();
 			if (wait) await sleep(wait, signal);
 		}
 	}
+	await ended();
 }
 
 /** The Planners Chopin asks a connector to run, and how it starts and stops them. */
@@ -326,15 +390,22 @@ export type Planners = {
 
 /**
  * The work poll and, with `planners`, the Planner poll beside it on the same connection. A
- * failure that retrying cannot help ends both, after any run in progress finishes, and is thrown.
+ * failure that retrying cannot help ends both and is thrown; runs started meanwhile go on.
  */
 async function serveBoth(
 	link: Link,
 	options: {
-		run: (api: Link, kind: WorkKind, claim: unknown) => Promise<void>;
+		start: (kind: WorkKind, claim: unknown) => void;
+		room: () => boolean;
+		/** Whether any run is going. */
+		busy: () => boolean;
+		vacancy: (signal: AbortSignal) => Promise<void>;
+		/** Whether a run failed so serving ends, which both polls look at before each next step. */
+		ending: () => boolean;
 		signal: AbortSignal;
 		planners?: Planners;
 		classify: Classify;
+		sleep: (ms: number, signal: AbortSignal) => Promise<void>;
 		random?: () => number;
 		limits?: (saved: ResourceLimits) => void;
 	},
@@ -343,7 +414,14 @@ async function serveBoth(
 		options.limits?.(parseResourceLimits((answer as { resources?: unknown } | null)?.resources));
 	let work = {
 		signal: options.signal,
-		run: (kind: WorkKind, claim: unknown) => options.run(link, kind, claim),
+		start: options.start,
+		room: options.room,
+		busy: options.busy,
+		vacancy: options.vacancy,
+		ending: options.ending,
+		classify: options.classify,
+		sleep: options.sleep,
+		...(options.random ? { random: options.random } : {}),
 		heard,
 	};
 	let planners = options.planners;
@@ -357,7 +435,8 @@ async function serveBoth(
 	};
 	await Promise.all([
 		serve(link, { ...work, signal }).catch(fail),
-		pollPlanners(link, planners, signal, options.classify, options.random, heard).catch(fail),
+		pollPlanners(link, planners, signal, options.classify, options.ending, options.random, heard)
+			.catch(fail),
 	]);
 	if (failure && !options.signal.aborted) throw failure.error;
 }
@@ -373,11 +452,13 @@ async function pollPlanners(
 	planners: Planners,
 	signal: AbortSignal,
 	classify: Classify,
+	ending: () => boolean,
 	random?: () => number,
 	heard?: (answer: unknown) => void,
 ) {
 	let attempt = 0;
-	while (!signal.aborted) {
+	for (;;) {
+		if (signal.aborted || ending()) return;
 		let answer: Partial<PlannerControl>;
 		let asked = planners.running();
 		try {
@@ -405,42 +486,98 @@ async function pollPlanners(
 	}
 }
 
-/** The long poll for work; it returns only when `signal` aborts. */
+/** Refusals of a claim that mean the work offered is no longer this connection's to take now. */
+const TAKEN = new Set([
+	"workspace-busy",
+	"build-already-claimed",
+	"invalid-state",
+	// Offered on a connection a run's report replaced before the claim went out.
+	"build-forbidden",
+	"connection-forbidden",
+]);
+
+/**
+ * The long poll for work, one at a time and only while there is room for another run, each run
+ * started without waiting for it to end; it returns only when `signal` aborts. Work offered once
+ * the room has gone, as when the machine's builds at once dropped while the poll waited, and an
+ * investigation or prototype offered while runs go on, are left for Chopin to offer again. A refused claim waits a second, and twice as long each time in a row,
+ * up to 30 seconds, before the next poll. While runs go on, a poll or claim that failed in a way
+ * retrying can help is tried again on the reconnect backoff, through the connection their reports
+ * make again, rather than end serving, which would connect beside them.
+ */
 async function serve(
 	api: Link,
 	options: {
-		run: (kind: WorkKind, claim: unknown) => Promise<void>;
+		start: (kind: WorkKind, claim: unknown) => void;
+		room: () => boolean;
+		busy: () => boolean;
+		vacancy: (signal: AbortSignal) => Promise<void>;
+		ending: () => boolean;
 		signal: AbortSignal;
+		classify: Classify;
+		sleep: (ms: number, signal: AbortSignal) => Promise<void>;
+		random?: () => number;
 		heard?: (answer: unknown) => void;
 	},
 ) {
-	let { signal } = options;
+	let { signal, sleep } = options;
+	let refused = 0;
+	let attempt = 0;
+	let retried = async (error: unknown) => {
+		if (signal.aborted || !options.busy() || !transient(options.classify(error))) return false;
+		await sleep(backoff(attempt++, options.random), signal);
+		return true;
+	};
 	try {
-		while (!signal.aborted) {
-			let offered = await api.call("wait_for_work", {}, signal) as { id?: string; kind?: WorkKind };
+		while (!signal.aborted && !options.ending()) {
+			if (!options.room()) {
+				await options.vacancy(signal);
+				continue;
+			}
+			let offered: { id?: string; kind?: WorkKind; documentId?: unknown };
+			try {
+				offered = await api.call("wait_for_work", {}, signal) as typeof offered;
+			} catch (error) {
+				if (await retried(error)) continue;
+				throw error;
+			}
+			attempt = 0;
 			if (signal.aborted) break;
 			options.heard?.(offered);
-			if (!offered.id || !offered.kind) continue;
+			if (!offered.id || !offered.kind || options.ending()) continue;
+			// An investigation or prototype runs alone, whatever Chopin offers: one offered beside runs
+			// waits for one of them to end before it is asked for again.
+			if (offered.kind === "experiment" && options.busy()) {
+				await options.vacancy(signal);
+				continue;
+			}
+			if (!options.room()) continue;
+			let implementation = offered.kind === "implementation";
 			let claim;
 			try {
 				claim = await api.call(
-					offered.kind === "implementation" ? "claim_implementation_build" : "claim_experiment",
-					{ id: offered.id },
+					implementation ? "claim_implementation_build" : "claim_experiment",
+					{
+						id: offered.id,
+						// Only a Chopin that names the document offered takes it back on the claim.
+						...(implementation && typeof offered.documentId === "string"
+							? { documentId: offered.documentId }
+							: {}),
+					},
 					signal,
 				);
 			} catch (error) {
-				if (
-					error instanceof ConnectorError
-					&& ["workspace-busy", "build-already-claimed", "invalid-state"].includes(error.code)
-				) {
-					await delay(1000, signal);
+				if (error instanceof ConnectorError && TAKEN.has(error.code)) {
+					await sleep(Math.min(30_000, 1000 * 2 ** refused++), signal);
 					continue;
 				}
+				if (await retried(error)) continue;
 				throw error;
 			}
+			refused = 0;
 			// A claim answered after Ctrl-C is not run; leaving disconnects, which gives it back.
 			if (signal.aborted) break;
-			await options.run(offered.kind, claim);
+			options.start(offered.kind, claim);
 		}
 	} catch (error) {
 		if (!signal.aborted) throw error;

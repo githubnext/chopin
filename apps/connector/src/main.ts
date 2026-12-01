@@ -79,6 +79,7 @@ import {
 	savedLimits,
 } from "./resources";
 import {
+	buildsAtOnceRecord,
 	chosenPlanners,
 	connectors,
 	lockWorkspace,
@@ -718,9 +719,16 @@ export async function connect(args: string[], injected: Injected = {}) {
 		throw error;
 	}
 	let failures = startFailures(directory, directory);
+	let builds = buildsAtOnceRecord(directory, directory);
+	void builds.record(pool.builds());
 	let keep = keepRuns ?? KEEP_RUNS;
-	// Older finished runs go as the connector starts and after each run; never one still going.
-	let prune = () => pruneRuns(directory, keep).then(() => {}, () => {});
+	// Older finished runs go as the connector starts and after each run, one pass at a time; never
+	// one still going.
+	let pruning: Promise<void> = Promise.resolve();
+	let prune = () =>
+		pruning = pruning.then(() => pruneRuns(directory, keep)).then(() => {}, () => {});
+	/** How many runs are going now, so each run's terminal lines name it while others go too. */
+	let going = 0;
 	await prune();
 	let chosen = chosenPlanners(directory, directory);
 	let spareStatus = spareStates(directory, directory);
@@ -740,10 +748,11 @@ export async function connect(args: string[], injected: Injected = {}) {
 	let report = sandbox.report;
 	/** Applies the limits and sizes Chopin answered with, saying so when what agents get changes. */
 	let limits = (saved: Parameters<ResourcePool["update"]>[0]) => {
-		let shown = () => JSON.stringify([pool.limits(), pool.applied().sizes]);
+		let shown = () => JSON.stringify([pool.limits(), pool.applied().sizes, pool.builds()]);
 		let before = shown();
 		pool.update(saved);
 		if (shown() === before) return;
+		void builds.record(pool.builds());
 		output.say(
 			output.style.dim(
 				`… This machine's limits changed in Chopin, for agents started from now on. ${
@@ -946,8 +955,10 @@ export async function connect(args: string[], injected: Injected = {}) {
 					output,
 					...(dispatched ? { planners: dispatched } : {}),
 					limits,
-					run: (api, kind, claim) =>
-						runWork(api, kind, claim, {
+					builds: () => pool.builds().count,
+					run: (api, kind, claim) => {
+						going++;
+						return runWork(api, kind, claim, {
 							onAgent: agent => void rememberAgent(agent, connectionToken),
 							checkouts,
 							directory,
@@ -962,7 +973,12 @@ export async function connect(args: string[], injected: Injected = {}) {
 							machine,
 							sandbox,
 							...(agentStore ? { agentStore } : {}),
-						}).finally(prune),
+							alongside: () => going > 1,
+						}).finally(() => {
+							going--;
+							return prune();
+						});
+					},
 				});
 				if (!lost || abort.signal.aborted) break;
 			} catch (error) {

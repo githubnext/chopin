@@ -408,6 +408,7 @@ export async function lockWorkspace(
 		await rm(path.replace(/\.lock$/, ".github.json"), { force: true });
 		await rm(path.replace(/\.lock$/, ".spares.json"), { force: true });
 		await rm(path.replace(/\.lock$/, ".waiting.json"), { force: true });
+		await rm(path.replace(/\.lock$/, ".builds.json"), { force: true });
 	};
 }
 
@@ -542,6 +543,25 @@ export function waitingLaunches(directory: string, root: string) {
 	};
 }
 
+/** How many builds a connector runs at once, and whether its owner saved that count. */
+export type BuildsAtOnce = { count: number; saved: boolean };
+
+/**
+ * How many builds a connector runs at once (see `resourcePool`), kept for `chopin status` in a file
+ * beside its lock. `record` replaces it.
+ */
+export function buildsAtOnceRecord(directory: string, root: string) {
+	let path = join(directory, `${lockId(root)}.builds.json`);
+	let writing: Promise<unknown> = Promise.resolve();
+	return {
+		record(builds: BuildsAtOnce) {
+			writing = writing.then(() => writeFile(path, JSON.stringify(builds), { mode: 0o600 }))
+				.catch(() => {});
+			return writing;
+		},
+	};
+}
+
 /** Whether no process `pid` exists; EPERM means it exists but belongs to someone else. */
 function gone(pid: number) {
 	try {
@@ -610,6 +630,8 @@ export type RunningConnector = {
 	spares?: SpareState[];
 	/** The launches waiting for room in its agents' pool, while it runs. */
 	waiting?: WaitingLaunch[];
+	/** How many builds it runs at once, and whether its owner saved that count, while it runs. */
+	builds?: BuildsAtOnce;
 };
 
 /**
@@ -659,6 +681,11 @@ export async function connectors(
 				.then(text => JSON.parse(text))
 				.catch(() => undefined)
 			: undefined;
+		let builds = running
+			? await readFile(join(directory, name.replace(/\.lock$/, ".builds.json")), "utf8")
+				.then(text => JSON.parse(text) as Partial<BuildsAtOnce>)
+				.catch(() => undefined)
+			: undefined;
 		found.push({
 			pid: pid as number,
 			...(typeof root === "string" ? { root } : {}),
@@ -680,6 +707,9 @@ export async function connectors(
 			...(Array.isArray(failures) && failures.length ? { failures } : {}),
 			...(Array.isArray(spares) && spares.length ? { spares: spares as SpareState[] } : {}),
 			...(Array.isArray(waiting) && waiting.length ? { waiting: waiting as WaitingLaunch[] } : {}),
+			...(Number.isSafeInteger(builds?.count) && typeof builds?.saved === "boolean"
+				? { builds: { count: builds.count!, saved: builds.saved } }
+				: {}),
 		});
 	}
 	return found;

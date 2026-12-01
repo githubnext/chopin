@@ -6,7 +6,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { failureCause, failureKind, redacted, serveWork } from "./connection";
+import { ConnectorStopped, failureCause, failureKind, redacted, serveWork } from "./connection";
 import { SELF } from "./machine";
 import { ConnectorError, remote, reportOnRequests } from "./mcp";
 import { createOutput } from "./output";
@@ -668,4 +668,365 @@ test("machine, Planner, pairing key and build run tokens are masked wherever cho
 			"ran chopin connect --key [redacted] -- agent",
 		);
 	}
+});
+
+/**
+ * A connection whose answers a test gives: each work poll takes the next answer `offer` queued,
+ * or waits for one, and an Error queued is thrown; `claim` answers each claim. Every call is
+ * recorded with its arguments.
+ */
+function scripted(claim: Tool = args => ({ claimed: args.id })) {
+	let calls: Array<[string, Record<string, unknown>]> = [];
+	let answers: unknown[] = [];
+	let polls: Array<(answer: unknown) => void> = [];
+	let planners: Array<(answer: unknown) => void> = [];
+	let api = {
+		close: async () => {},
+		tools: async () => ({ tools: [] }),
+		invoke: async () => ({ content: [] }),
+		async call(name: string, args: Record<string, unknown> = {}, signal?: AbortSignal) {
+			calls.push([name, args]);
+			if (name === "wait_for_work") {
+				let waiting = Array.isArray(args.planners) ? planners : polls;
+				let answer = waiting === polls && answers.length
+					? answers.shift()
+					: await new Promise((resolve, reject) => {
+						waiting.push(resolve);
+						signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+					});
+				if (answer instanceof Error) throw answer;
+				return answer;
+			}
+			if (name.startsWith("claim_")) return claim(args);
+			return {};
+		},
+	} as unknown as Awaited<ReturnType<typeof remote>>;
+	return {
+		api,
+		calls,
+		offer(answer: unknown) {
+			let poll = polls.shift();
+			if (poll) poll(answer);
+			else answers.push(answer);
+		},
+		/** Answers the Planner poll in flight. */
+		tell(answer: unknown) {
+			planners.shift()?.(answer);
+		},
+		polls: () => calls.filter(([name, args]) => name === "wait_for_work" && !args.planners).length,
+		claimed: () => calls.filter(([name]) => name.startsWith("claim_")).map(([, args]) => args),
+	};
+}
+
+/** Runs a test ends or fails one by one, by the id each was claimed with. */
+function runs() {
+	let going = new Map<string, PromiseWithResolvers<void>>();
+	let most = 0;
+	return {
+		async run(_api: unknown, _kind: unknown, claim: unknown) {
+			let id = (claim as { claimed: string }).claimed;
+			let gate = Promise.withResolvers<void>();
+			going.set(id, gate);
+			most = Math.max(most, going.size);
+			try {
+				await gate.promise;
+			} finally {
+				going.delete(id);
+			}
+		},
+		end: (id: string) => going.get(id)!.resolve(),
+		fail: (id: string, error: unknown) => going.get(id)!.reject(error),
+		going: () => [...going.keys()],
+		most: () => most,
+	};
+}
+
+async function until(check: () => boolean) {
+	for (let tries = 0; tries < 500 && !check(); tries++) await Bun.sleep(2);
+	expect(check()).toBe(true);
+}
+
+function build(id: string, documentId?: string) {
+	return { id, kind: "implementation", ...(documentId ? { documentId } : {}) };
+}
+
+test("builds run side by side, as many as the machine runs at once, and the next is claimed as one ends", async () => {
+	let chopin = scripted();
+	let work = runs();
+	let abort = new AbortController();
+	let serving = serveWork({
+		connect: async () => chopin.api,
+		signal: abort.signal,
+		output: terminal().output,
+		builds: () => 2,
+		run: work.run,
+	});
+	for (let id of ["b1", "b2", "b3"]) chopin.offer(build(id, `doc-${id}`));
+	await until(() => work.going().length === 2);
+	await Bun.sleep(20);
+	// Full, so nothing more is asked for.
+	expect(chopin.polls()).toBe(2);
+	expect(chopin.claimed()).toEqual([
+		{ id: "b1", documentId: "doc-b1" },
+		{ id: "b2", documentId: "doc-b2" },
+	]);
+	work.end("b1");
+	await until(() => work.going().includes("b3"));
+	expect(work.going()).toEqual(["b2", "b3"]);
+	expect(work.most()).toBe(2);
+	abort.abort();
+	work.end("b2");
+	work.end("b3");
+	await serving;
+	expect(chopin.calls.at(-1)?.[0]).toBe("disconnect_workspace");
+});
+
+test("a claim names the document only when Chopin's offer did, and never for an investigation", async () => {
+	let chopin = scripted();
+	let work = runs();
+	let abort = new AbortController();
+	let serving = serveWork({
+		connect: async () => chopin.api,
+		signal: abort.signal,
+		output: terminal().output,
+		builds: () => 3,
+		run: work.run,
+	});
+	// A Chopin from before names no document.
+	chopin.offer(build("b1"));
+	chopin.offer({ ...build("b2"), documentId: 7 });
+	await until(() => work.going().length === 2);
+	work.end("b1");
+	work.end("b2");
+	chopin.offer({ id: "e1", kind: "experiment", documentId: "doc-e1" });
+	await until(() => work.going().includes("e1"));
+	abort.abort();
+	work.end("e1");
+	await serving;
+	expect(chopin.claimed()).toEqual([{ id: "b1" }, { id: "b2" }, { id: "e1" }]);
+	expect(chopin.calls.filter(([name]) => name === "claim_experiment")).toHaveLength(1);
+});
+
+test("an investigation or prototype runs alone, whatever the machine's builds at once", async () => {
+	let chopin = scripted();
+	let work = runs();
+	let abort = new AbortController();
+	let serving = serveWork({
+		connect: async () => chopin.api,
+		signal: abort.signal,
+		output: terminal().output,
+		builds: () => 4,
+		run: work.run,
+	});
+	chopin.offer({ id: "e1", kind: "experiment" });
+	await until(() => work.going().includes("e1"));
+	await Bun.sleep(20);
+	expect(chopin.polls()).toBe(1);
+	work.end("e1");
+	await until(() => chopin.polls() === 2);
+	abort.abort();
+	await serving;
+});
+
+test("an investigation offered while builds run is left until they have ended", async () => {
+	let chopin = scripted();
+	let work = runs();
+	let abort = new AbortController();
+	let serving = serveWork({
+		connect: async () => chopin.api,
+		signal: abort.signal,
+		output: terminal().output,
+		builds: () => 3,
+		run: work.run,
+	});
+	chopin.offer(build("b1", "doc-1"));
+	chopin.offer({ id: "e1", kind: "experiment" });
+	await until(() => work.going().includes("b1") && chopin.polls() === 2);
+	await Bun.sleep(20);
+	// Asked for nothing more, and claimed nothing beside the build.
+	expect(chopin.polls()).toBe(2);
+	expect(chopin.claimed()).toEqual([{ id: "b1", documentId: "doc-1" }]);
+	work.end("b1");
+	await until(() => chopin.polls() === 3);
+	chopin.offer({ id: "e1", kind: "experiment" });
+	await until(() => work.going().includes("e1"));
+	abort.abort();
+	work.end("e1");
+	await serving;
+});
+
+test("fewer builds at once only stops new claims, and work offered after the drop is left to be offered again", async () => {
+	let chopin = scripted();
+	let work = runs();
+	let abort = new AbortController();
+	let slots = 2;
+	let serving = serveWork({
+		connect: async () => chopin.api,
+		signal: abort.signal,
+		output: terminal().output,
+		builds: () => slots,
+		run: work.run,
+	});
+	chopin.offer(build("b1", "doc-1"));
+	await until(() => work.going().includes("b1") && chopin.polls() === 2);
+	// Its owner lowers it while the second poll waits, whose answer then finds no room.
+	slots = 1;
+	chopin.offer(build("b2", "doc-2"));
+	await Bun.sleep(20);
+	expect(work.going()).toEqual(["b1"]);
+	expect(chopin.claimed()).toEqual([{ id: "b1", documentId: "doc-1" }]);
+	expect(chopin.polls()).toBe(2);
+	work.end("b1");
+	await until(() => chopin.polls() === 3);
+	chopin.offer(build("b2", "doc-2"));
+	await until(() => work.going().includes("b2"));
+	expect(work.most()).toBe(1);
+	abort.abort();
+	work.end("b2");
+	await serving;
+});
+
+test("more builds at once, heard on the Planner poll, starts the next claim at once", async () => {
+	let chopin = scripted();
+	let work = runs();
+	let abort = new AbortController();
+	let slots = 1;
+	let serving = serveWork({
+		connect: async () => chopin.api,
+		signal: abort.signal,
+		output: terminal().output,
+		builds: () => slots,
+		run: work.run,
+		planners: { running: () => [], assign() {} },
+		limits(saved) {
+			slots = saved.builds ?? 1;
+		},
+	});
+	chopin.offer(build("b1", "doc-1"));
+	await until(() => work.going().includes("b1"));
+	await Bun.sleep(20);
+	expect(chopin.polls()).toBe(1);
+	await until(() =>
+		chopin.calls.some(([name, args]) => name === "wait_for_work" && !!args.planners)
+	);
+	chopin.tell({ waiting: true, resources: { builds: 2 } });
+	await until(() => chopin.polls() === 2);
+	// Every answer brings what is saved now.
+	chopin.offer({ ...build("b2", "doc-2"), resources: { builds: 2 } });
+	await until(() => work.going().length === 2);
+	abort.abort();
+	work.end("b1");
+	work.end("b2");
+	await serving;
+});
+
+test("a run that stops the connector ends its claims, and it stops once the other runs have ended", async () => {
+	let chopin = scripted();
+	let work = runs();
+	let serving = serveWork({
+		connect: async () => chopin.api,
+		signal: new AbortController().signal,
+		output: terminal().output,
+		builds: () => 3,
+		run: work.run,
+	});
+	chopin.offer(build("b1", "doc-1"));
+	chopin.offer(build("b2", "doc-2"));
+	await until(() => work.going().length === 2 && chopin.polls() === 3);
+	let settled = false;
+	serving.then(() => settled = true, () => settled = true);
+	work.fail("b1", new ConnectorStopped("forgotten", "Chopin forgot this connection."));
+	// The poll in flight brings work, which isn't claimed.
+	chopin.offer(build("b3", "doc-3"));
+	await Bun.sleep(30);
+	expect(settled).toBe(false);
+	expect(work.going()).toEqual(["b2"]);
+	expect(chopin.claimed().map(args => args.id)).toEqual(["b1", "b2"]);
+	work.end("b2");
+	await expect(serving).rejects.toThrow("Chopin forgot this connection.");
+});
+
+test("Ctrl-C leaves only once every run has ended, then disconnects", async () => {
+	let chopin = scripted();
+	let work = runs();
+	let abort = new AbortController();
+	let serving = serveWork({
+		connect: async () => chopin.api,
+		signal: abort.signal,
+		output: terminal().output,
+		builds: () => 2,
+		run: work.run,
+	});
+	chopin.offer(build("b1", "doc-1"));
+	chopin.offer(build("b2", "doc-2"));
+	await until(() => work.going().length === 2);
+	let settled = false;
+	void serving.then(() => settled = true);
+	abort.abort();
+	work.end("b1");
+	await Bun.sleep(20);
+	expect(settled).toBe(false);
+	expect(chopin.calls.some(([name]) => name === "disconnect_workspace")).toBe(false);
+	work.end("b2");
+	await serving;
+	expect(chopin.calls.at(-1)?.[0]).toBe("disconnect_workspace");
+});
+
+test("a refused claim waits longer each time in a row, and a claim that lands starts over", async () => {
+	let refusals = 3;
+	let chopin = scripted(args => {
+		if (refusals-- > 0) throw new ConnectorError("workspace-busy", "The workspace is busy.");
+		return { claimed: args.id };
+	});
+	let work = runs();
+	let abort = new AbortController();
+	let waits: number[] = [];
+	let serving = serveWork({
+		connect: async () => chopin.api,
+		signal: abort.signal,
+		output: terminal().output,
+		builds: () => 2,
+		run: work.run,
+		async sleep(ms) {
+			waits.push(ms);
+		},
+	});
+	for (let attempt = 0; attempt < 4; attempt++) chopin.offer(build("b1", "doc-1"));
+	await until(() => work.going().includes("b1"));
+	expect(waits).toEqual([1000, 2000, 4000]);
+	abort.abort();
+	work.end("b1");
+	await serving;
+});
+
+test("a poll that fails while runs go on is asked again on the connection their reports make, never one beside it", async () => {
+	let chopin = scripted();
+	let work = runs();
+	let abort = new AbortController();
+	let connects = 0;
+	let { output, text } = terminal();
+	let serving = serveWork({
+		connect: async () => {
+			connects++;
+			return chopin.api;
+		},
+		signal: abort.signal,
+		output,
+		builds: () => 2,
+		random: () => 0,
+		run: work.run,
+	});
+	chopin.offer(build("b1", "doc-1"));
+	await until(() => work.going().includes("b1") && chopin.polls() === 2);
+	chopin.offer(new ConnectorError("unavailable", "Chopin is restarting.", 503));
+	await until(() => chopin.polls() === 3);
+	expect(connects).toBe(2);
+	expect(text()).toContain("Lost the connection to Chopin during a run (unavailable)");
+	expect(text()).not.toContain("Reconnecting");
+	chopin.offer(build("b2", "doc-2"));
+	await until(() => work.going().length === 2);
+	abort.abort();
+	work.end("b1");
+	work.end("b2");
+	await serving;
 });

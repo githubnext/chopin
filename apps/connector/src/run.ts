@@ -56,8 +56,13 @@ type Options = {
 	output?: Output;
 	/** Ctrl-C at a permission prompt; it stops the connector as Ctrl-C anywhere else does. */
 	interrupt?: () => void;
-	/** Shared across jobs so an "always allow" lasts for the connector's run. */
+	/**
+	 * Shared across jobs so an "always allow" lasts for the connector's run, and one run asks in the
+	 * terminal at a time.
+	 */
 	permissions?: ReturnType<typeof permissionMemory>;
+	/** Whether other runs go beside this one now, so its terminal lines start with its name. */
+	alongside?: () => boolean;
 	/** How long the agent keeps running while Chopin is out of reach; ten minutes by default. */
 	graceMs?: number;
 	/**
@@ -156,7 +161,14 @@ export async function runWork(
 			source: { ...claim.build.checkout, repositoryId: claim.build.repositoryId },
 		}
 		: requestSchema.parse(claim.input);
+	/** What the terminal calls the run: its document, or its prototype's passage or brief. */
+	let name = implementation
+		? claim.title ?? input.id
+		: claim.spike && claim.passage
+		? claim.passage
+		: (input as { brief: string }).brief;
 	let output = options.output ?? createOutput();
+	if (options.alongside) output = output.forRun(name, options.alongside);
 	let permissions = options.permissions ?? permissionMemory();
 	// Kept so a failed start can show why without echoing every agent log line.
 	let agentTail: string[] = [];
@@ -261,8 +273,6 @@ export async function runWork(
 		}
 	})();
 	let prepared: Awaited<ReturnType<typeof prepareWorkspace>> | undefined;
-	/** The checkout the run's worktree comes from. */
-	let root: string | undefined;
 	/**
 	 * Chopin's GitHub token for this run, which every run needs before anything starts: to clone or
 	 * fetch the repository, and for the agent to push with, though a spike's agent is given none.
@@ -323,20 +333,25 @@ export async function runWork(
 	let limit = implementation ? options.buildLimitMs ?? BUILD_LIMIT_MS : INVESTIGATION_LIMIT_MS;
 	try {
 		let checkout = await options.checkouts.resolve(repository, token);
-		root = checkout.root;
-		prepared = await prepareWorkspace(
-			root,
-			options.directory,
-			input,
-			implementation ? undefined : claim.generation,
-			undefined,
-			// A registered checkout needs no token to be found, but fetching the run's commit into it
-			// takes one, as an agent's push does: the connector's git runs no credential helper of the
-			// person's, so a prototype's fetch gets the machine's token too, in this command's
-			// environment and no one else's.
-			Object.keys(checkout.env).length > 0
-				? checkout.env
-				: gitCredentials((await token()).file, repository),
+		// A registered checkout needs no token to be found, but fetching the run's commit into it
+		// takes one, as an agent's push does: the connector's git runs no credential helper of the
+		// person's, so a prototype's fetch gets the machine's token too, in this command's
+		// environment and no one else's.
+		let credentials = Object.keys(checkout.env).length > 0
+			? checkout.env
+			: gitCredentials((await token()).file, repository);
+		// Runs that go side by side in one repository fetch their commits into it one at a time.
+		prepared = await options.checkouts.serially(
+			repository,
+			() =>
+				prepareWorkspace(
+					checkout.root,
+					options.directory,
+					input,
+					implementation ? undefined : claim.generation,
+					undefined,
+					credentials,
+				),
 		);
 		// A prototype never pushes and its agent is given no token, in its environment or on disk
 		// where it could read it: the one that fetched its commit is gone before the agent starts.
@@ -399,7 +414,7 @@ export async function runWork(
 				relayed,
 			});
 			if (options.agentStore) {
-				keepSessionsIn(options.agentStore, agentAi.ATOMIC_CODING_AGENT_DIR!, options.output);
+				keepSessionsIn(options.agentStore, agentAi.ATOMIC_CODING_AGENT_DIR!, output);
 			}
 		}
 		let kind: JobKind = rebuild
@@ -409,15 +424,7 @@ export async function runWork(
 			: claim.spike
 			? "spike"
 			: "investigation";
-		output.job(
-			kind,
-			implementation
-				? claim.title ?? input.id
-				: claim.spike && claim.passage
-				? claim.passage
-				: (input as { brief: string }).brief,
-			path,
-		);
+		output.job(kind, name, path);
 		// A sandboxed agent can't reach this process's loopback bridge, and it may not honor the proxy
 		// it must use to reach Chopin, so it gets the stdio bridge, which does.
 		let stop = await runAgent({
@@ -534,22 +541,27 @@ export async function runWork(
 				if (!process.stdin.isTTY) return undefined;
 				pendingPermissions++;
 				try {
-					let [heading, ...detail] = describePermission(request);
-					output.say(
-						"",
-						`  ${output.style.bold(`Allow ${heading}?`)}`,
-						...detail.map(line => `    ${line}`),
-						...request.options.map((option, index) => `  ${index + 1}. ${option.name}`),
-					);
-					let answer = await ask("  Select option (blank cancels): ", {
-						input: process.stdin,
-						output: process.stdout,
-						signal: abort.signal,
-						interrupt: options.interrupt ?? (() => abort.abort()),
+					return await permissions.turn(async () => {
+						// Another run's question, answered while this one waited, may have settled it.
+						let settled = permissions.remembered(request);
+						if (settled || abort.signal.aborted) return settled;
+						let [heading, ...detail] = describePermission(request);
+						output.say(
+							"",
+							`  ${output.style.bold(`Allow ${heading}?`)}`,
+							...detail.map(line => `    ${line}`),
+							...request.options.map((option, index) => `  ${index + 1}. ${option.name}`),
+						);
+						let answer = await ask("  Select option (blank cancels): ", {
+							input: process.stdin,
+							output: process.stdout,
+							signal: abort.signal,
+							interrupt: options.interrupt ?? (() => abort.abort()),
+						});
+						let chosen = request.options[Number(answer) - 1]?.optionId;
+						permissions.chose(request, chosen);
+						return chosen;
 					});
-					let chosen = request.options[Number(answer) - 1]?.optionId;
-					permissions.chose(request, chosen);
-					return chosen;
 				} finally {
 					pendingPermissions--;
 				}

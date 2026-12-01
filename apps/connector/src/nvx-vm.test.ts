@@ -1266,7 +1266,11 @@ async function spareMachine(gate?: LaunchGate) {
 			machine: `chopin_m_${"M".repeat(43)}`,
 			documents,
 			command,
-			checkouts: { registered: {}, resolve: async () => resolved },
+			checkouts: {
+				registered: {},
+				resolve: async () => resolved,
+				serially: (_repository, action) => action(),
+			},
 			directory: base,
 			output,
 			signal: abort.signal,

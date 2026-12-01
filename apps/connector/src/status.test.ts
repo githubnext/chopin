@@ -244,6 +244,34 @@ test("status shows the launches waiting for room in the machine's memory limit u
 	);
 });
 
+test("status says how many builds the running connector runs at once, and whether that was saved", async () => {
+	let { directory, host } = await machine();
+	let lock = `${"c".repeat(64)}`;
+	await writeFile(
+		join(directory, `${lock}.lock`),
+		JSON.stringify({ pid: process.pid, checkouts: { "octo-org/score": "/work/score" } }),
+	);
+	await writeFile(
+		join(directory, `${lock}.builds.json`),
+		JSON.stringify({ count: 10, saved: false }),
+	);
+	let report = await collectStatus({ directory, server: "https://x", source: "config", host });
+	expect(report.connectors[0]?.builds).toEqual({ count: 10, saved: false });
+	expect(formatStatus(report)).toContain("              Runs up to 10 builds at once (Auto)");
+	await writeFile(
+		join(directory, `${lock}.builds.json`),
+		JSON.stringify({ count: 1, saved: true }),
+	);
+	let saved = await collectStatus({ directory, server: "https://x", source: "config", host });
+	expect(formatStatus(saved)).toContain(
+		"              Runs one build at a time (as saved in Chopin)",
+	);
+	// Anything else in the file is read as saying nothing.
+	await writeFile(join(directory, `${lock}.builds.json`), JSON.stringify({ count: "3" }));
+	let unread = await collectStatus({ directory, server: "https://x", source: "config", host });
+	expect(unread.connectors[0]?.builds).toBeUndefined();
+});
+
 test("status lists the checkouts the running connector registered and the repositories it cloned", async () => {
 	let { directory, host } = await machine();
 	await writeFile(

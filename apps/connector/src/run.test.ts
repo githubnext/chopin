@@ -1040,6 +1040,25 @@ test("a build that delivered names its pull requests when it finishes", async ()
 	expect(terminal.out()).toContain(`  ✓ Finished: 1 task, ${url}\n`);
 });
 
+test("a build that goes beside others names its document on each of its lines", async () => {
+	let terminal = captured();
+	let url = "https://github.com/org/repo/pull/8";
+	await run(
+		{ live: true },
+		["--live"],
+		name =>
+			name === "report_implementation_build"
+				? { accepted: true, ending: { kind: "finished", pullRequests: [url], tasks: 1 } }
+				: {},
+		undefined,
+		{ output: terminal.output, alongside: () => true },
+	);
+	let lines = terminal.out().split("\n").filter(Boolean);
+	expect(lines[0]).toBe("Margin landing page │ › Building Margin landing page");
+	expect(lines).toContain(`Margin landing page │   ✓ Finished: 1 task, ${url}`);
+	expect(lines.every(line => line.startsWith("Margin landing page │ "))).toBe(true);
+});
+
 test("a build Chopin forgot by restarting stops saying so", async () => {
 	let { calls } = await run({}, ["--hang"], name => {
 		if (name === "renew_implementation_build") {

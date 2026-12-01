@@ -227,16 +227,19 @@ chopin 0.0.54 (connector protocol 8)
 Server:     https://your-chopin-instance.example (saved by chopin connect)
 Machine:    paired as build-box (octocat); Chopin accepts it
 Connector:  running (pid 4242, chopin 0.0.54, the service)
+              Runs up to 2 builds at once (Auto)
 Service:    running (systemd, pid 4242)
             definition: /home/me/.config/systemd/user/chopin.service
             runs --agent copilot (/home/me/.local/bin/copilot --acp --allow-all) with checkouts /home/me/src/score, on https://your-chopin-instance.example
 Checkouts:  octo-org/score at /home/me/src/score
 Clones:     octo-org/site at /home/me/.local/state/chopin/connector/repos/octo-org/site
-Runs:       4 finished runs kept (1.2 GB), 1 running
+Runs:       4 finished runs kept (1.2 GB), 2 running
 Planners:   /home/me/.local/state/chopin/connector/planners/octo-org/score/5f0c…e21 (octo-org/score, document 5f0c…e21)
 Log:        /home/me/.local/state/chopin/connector/chopin.log
 Base dir:   /home/me/.local/state/chopin/connector
 ```
+
+A machine runs as many builds at once as its **Builds at once** setting on its page in Chopin says: **Auto**, the default, runs as many as its CPU and memory limits hold side by side, or its owner saves 1 to 16. Builds pressed beyond that wait in Chopin and start, in the order they were pressed, as one ends (see [Machine resources](nvx-sandbox.md#machine-resources)). An investigation or prototype runs alone. While several builds run, each of their lines in the connector's terminal starts with its document's name.
 
 `chopin status` also checks whether the server still accepts your machine, reminds you if saved connect settings differ from the running service, and displays any recent startup failures (with tokens and `--env` values redacted).
 

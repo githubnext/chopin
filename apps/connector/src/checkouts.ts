@@ -113,8 +113,23 @@ export function checkouts(options: { directory: string; registered: Registered }
 			if (locks.get(key) === next) locks.delete(key);
 		}
 	};
+	/** The registered checkout of `repository`, by its key there, else undefined. */
+	let registeredAs = (repository: string) =>
+		Object.keys(options.registered).find(name => name.toLowerCase() === repository.toLowerCase());
 	return {
 		registered: options.registered,
+		/**
+		 * Runs `action` with `repository`'s checkout to itself: no clone or fetch of it, nor another
+		 * run's preparation in it, goes on meanwhile, as git takes some of its locks (a shallow
+		 * clone's, or a ref's) for one command at a time.
+		 */
+		serially<T>(repository: string, action: () => Promise<T>): Promise<T> {
+			let key = registeredAs(repository);
+			return locked(
+				key ? options.registered[key]! : clonePath(options.directory, repository),
+				action,
+			);
+		},
 		/**
 		 * The checkout for work in `repository`; `token` gives Chopin's GitHub token for it, asked
 		 * for here only when there is no registered checkout, and rejecting when Chopin gave none.
@@ -123,9 +138,7 @@ export function checkouts(options: { directory: string; registered: Registered }
 			repository: string,
 			token?: () => Promise<GitHubToken>,
 		): Promise<Resolved> {
-			let key = Object.keys(options.registered).find(name =>
-				name.toLowerCase() === repository.toLowerCase()
-			);
+			let key = registeredAs(repository);
 			if (key) return { root: options.registered[key]!, env: {} };
 			let [owner = "", name = ""] = repository.split("/");
 			if (!REPOSITORY.test(repository) || /^\.+$/.test(owner) || /^\.+$/.test(name)) {

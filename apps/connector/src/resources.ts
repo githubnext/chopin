@@ -9,6 +9,7 @@ import {
 	type AgentSize,
 	agentSize,
 	type AppliedResources,
+	buildsAtOnce,
 	type HostSize,
 	type Limits,
 	limitsInForce,
@@ -98,6 +99,11 @@ export type ResourcePool = {
 	limits(): Limits;
 	/** What the connector applies now, as it reports it to Chopin. */
 	applied(): AppliedResources;
+	/**
+	 * How many builds run at once now, and whether its owner saved that count or it is Auto, as many
+	 * as the limits hold side by side (`buildsAtOnce`).
+	 */
+	builds(): { count: number; saved: boolean };
 	/** The machine's size and what it applies, as headers on every request to Chopin. */
 	headers(): Record<string, string>;
 	/**
@@ -184,16 +190,15 @@ export function resourcePool(options: {
 	let booting = () => [...running].filter(entry => !entry.booted).length;
 	/** The memory limit, never more than the cap really set, which a raise that failed leaves lower. */
 	let ceiling = () => Math.min(limits().memoryMib * MIB, capped ?? Infinity);
+	/** The limits, with the memory limit the pool is really held to. */
+	let bounds = () => ({ ...limits(), memoryMib: Math.floor(ceiling() / MIB) });
 	/**
 	 * What an agent of `kind` (Auto, without one) let in now boots with: its saved size, held to the
 	 * limits and the memory limit the pool is really held to.
 	 */
-	let size = (kind?: AgentKind) =>
-		agentSize(
-			{ ...limits(), memoryMib: Math.floor(ceiling() / MIB) },
-			host.multiVcpu,
-			kind ? saved[kind] : {},
-		);
+	let size = (kind?: AgentKind) => agentSize(bounds(), host.multiVcpu, kind ? saved[kind] : {});
+	/** How many builds run at once: as saved, or Auto, as many as fit side by side. */
+	let builds = () => buildsAtOnce(bounds(), size("build"), saved.builds);
 	/**
 	 * Room for another launch. A pool with no launch in it has the host's memory available: what the
 	 * kernel still counts of the agents that left (its own structures) never keeps one out.
@@ -313,6 +318,7 @@ export function resourcePool(options: {
 				AgentKind,
 				AgentSize
 			>,
+			builds: builds(),
 		};
 	};
 	reconcile();
@@ -320,6 +326,7 @@ export function resourcePool(options: {
 		host,
 		limits,
 		applied,
+		builds: () => ({ count: builds(), saved: saved.builds !== undefined }),
 		headers: () => resourcesHeaders({ host, applied: applied() }),
 		update(next) {
 			let value = parseResourceLimits(next);
@@ -387,24 +394,34 @@ function sizeWords(size: AgentSize) {
 	return `${size.processors} vCPU${size.processors > 1 ? "s" : ""} and ${gib(size.memoryMib)}`;
 }
 
+/** `up to 10 builds run at once`, or `one build runs at a time`. */
+function buildsWords(count: number) {
+	return count > 1 ? `up to ${count} builds run at once` : "one build runs at a time";
+}
+
 /**
- * What `chopin connect` says of its agents' pool: the limits it holds them to together and what
- * each boots with, a Planner and a build apart where their sizes differ, or, where nothing holds
- * them together, why, with `detail` where there is more to say, and the fix where there is one.
+ * What `chopin connect` says of its agents' pool: the limits it holds them to together, what each
+ * boots with, a Planner and a build apart where their sizes differ, and how many builds run at
+ * once; or, where nothing holds them together, why, with `detail` where there is more to say, and
+ * the fix where there is one.
  */
-export function resourcesWords(pool: Pick<ResourcePool, "host" | "applied">, detail?: string) {
+export function resourcesWords(
+	pool: Pick<ResourcePool, "host" | "applied" | "builds">,
+	detail?: string,
+) {
 	let applied = pool.applied();
 	let { planner, build } = applied.sizes!;
 	let apart = planner.processors !== build.processors || planner.memoryMib !== build.memoryMib;
 	let limits = `${applied.cpus} of ${pool.host.processors} CPUs and ${gib(applied.memoryMib)} of ${
 		gib(pool.host.memoryMib)
 	}`;
+	let builds = buildsWords(pool.builds().count);
 	if (applied.capped) {
 		return `Agents share at most ${limits}; ${
 			apart
 				? `each Planner boots with ${sizeWords(planner)} and each build with ${sizeWords(build)}`
 				: `each boots with ${sizeWords(planner)}`
-		}.`;
+		}; ${builds}.`;
 	}
 	let why = applied.uncapped ? UNCAPPED_REASONS[applied.uncapped] : "nothing holds them here";
 	let service = applied.uncapped === "not-service" || applied.uncapped === "old-service";
@@ -412,9 +429,9 @@ export function resourcesWords(pool: Pick<ResourcePool, "host" | "applied">, det
 		apart
 			? `Each Planner boots with ${sizeWords(planner)} and each build with ${sizeWords(build)}`
 			: `Each agent boots with ${sizeWords(planner)}`
-	}, but agents aren't held to ${limits} together: ${why}${detail ? ` (${detail})` : ""}.${
-		service ? " To hold them to it: chopin service install." : ""
-	}`;
+	} and ${builds}, but agents aren't held to ${limits} together: ${why}${
+		detail ? ` (${detail})` : ""
+	}.${service ? " To hold them to it: chopin service install." : ""}`;
 }
 
 /** `<base>/resources.json`: the limits each Chopin server last said its owner saved. */
