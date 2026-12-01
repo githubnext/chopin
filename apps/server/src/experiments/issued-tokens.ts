@@ -1,0 +1,92 @@
+/** How soon a revocation GitHub didn't answer is tried again, at first. */
+const RETRY_MS = 5_000;
+/** The longest wait between revocations GitHub keeps not answering. */
+const RETRY_MAX_MS = 5 * 60_000;
+
+/** A GitHub App installation token handed to a paired machine, and what it was for. */
+export type IssuedToken = {
+	token: string;
+	/** When GitHub lets it lapse, in ms. */
+	expiresAt: number;
+	machineId: string;
+	/** The run it was for; a Planner's names none. */
+	run?: string;
+	/** The document of that run, when it is a build's. */
+	document?: string;
+};
+
+export type IssuedTokens = ReturnType<typeof issuedTokens>;
+
+/**
+ * The GitHub App installation tokens this process handed paired machines that may still be valid,
+ * each revoked at GitHub (with itself) as soon as what it was for is over: its run ended, as a
+ * person's Stop, a finished build or a failed one ends it, or its machine was revoked. A revocation
+ * GitHub doesn't answer is tried again until the token expires. Tokens are kept in memory only:
+ * one that outlives a restart lapses within the hour GitHub gives it, which is better than keeping
+ * tokens where anything reading storage could use them.
+ *
+ * A token is added in the same step its mint returns, before anything is awaited, so an end that
+ * comes after always finds it; one minted for a run that ended meanwhile is revoked by the mint
+ * itself (`revoke`), which checks the run again once the token is kept.
+ */
+export function issuedTokens(options: {
+	revoke: (token: string) => Promise<void>;
+	/** Whether a run is still live, so the tokens issued for it are still needed. */
+	live: (run: string, document: string | undefined) => Promise<boolean>;
+	retryMs?: number;
+}) {
+	let held = new Map<string, IssuedToken>();
+	let retryMs = options.retryMs ?? RETRY_MS;
+	let prune = () => {
+		for (let [token, item] of held) if (item.expiresAt <= Date.now()) held.delete(token);
+	};
+	let revoking = async (item: IssuedToken) => {
+		held.delete(item.token);
+		for (let attempt = 0; Date.now() < item.expiresAt; attempt++) {
+			try {
+				return await options.revoke(item.token);
+			} catch {
+				let wait = Math.min(retryMs * 2 ** attempt, RETRY_MAX_MS, item.expiresAt - Date.now());
+				await new Promise(resolve => setTimeout(resolve, Math.max(wait, 0)).unref?.());
+			}
+		}
+	};
+	let revokeAll = (which: (item: IssuedToken) => boolean) => {
+		for (let item of held.values()) if (which(item)) void revoking(item);
+	};
+	let ended = (run: string) => revokeAll(item => item.run === run);
+	return {
+		/** Keeps a token just minted, at once, so an end that comes after it finds it. */
+		add(item: IssuedToken) {
+			prune();
+			held.set(item.token, item);
+		},
+		/** Revokes one token now, as one minted for a run that ended meanwhile. */
+		revoke(token: string) {
+			let item = held.get(token);
+			if (item) void revoking(item);
+		},
+		/** Revokes every token issued for `run`, which has ended. */
+		ended,
+		/** Revokes every token issued to a machine that was revoked, its Planner's too. */
+		machineRevoked(machineId: string) {
+			revokeAll(item => item.machineId === machineId);
+		},
+		/**
+		 * Asks whether each run tokens were issued for, of `document` when it is named, is still live,
+		 * and revokes the tokens of each that is not. A run that can't be asked about now is kept.
+		 */
+		async check(document?: string) {
+			prune();
+			let runs = new Map<string, string | undefined>();
+			for (let item of held.values()) {
+				if (item.run !== undefined && (document === undefined || item.document === document)) {
+					runs.set(item.run, item.document);
+				}
+			}
+			for (let [run, of] of runs) {
+				if (!await options.live(run, of).catch(() => true)) ended(run);
+			}
+		},
+	};
+}
