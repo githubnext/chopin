@@ -416,16 +416,21 @@ export function implementationConnector(
 		/**
 		 * The builds a connection may claim now, in the order they got a slot: those holding one on its
 		 * machine that are still queued and bound to it, none while a prototype or investigation runs
-		 * on the machine. Each names its document, so a connector running several builds says which
-		 * one it claims.
+		 * on the machine or it already runs as many builds as it may. Each names its document, so a
+		 * connector running several builds says which one it claims.
 		 */
 		async offers(connection: Connection) {
 			// A prototype or investigation still bound to the machine's earlier connection runs there too.
 			for (let value of connections.machine(connection.machineId)) {
 				if (await prototyping?.(value.id)) return [];
 			}
+			let builds = await held(connection);
+			// A machine already running as many builds as it now may, after its owner lowered the
+			// count, claims nothing more: the build that waits is offered once one ends.
+			let running = builds.filter(({ build }) => build.state !== "queued").length;
+			if (running >= connections.capacity(connection.machineId)) return [];
 			let offers: Array<{ id: string; kind: "implementation"; documentId: string }> = [];
-			for (let { documentId, build } of await held(connection)) {
+			for (let { documentId, build } of builds) {
 				if (
 					build.state !== "queued" || build.connectionId !== connection.id
 					|| runner(build) !== connection.owner

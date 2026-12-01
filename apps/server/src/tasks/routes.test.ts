@@ -1808,6 +1808,58 @@ test("a machine runs as many builds at once as its connector reports, and the ne
 	}
 });
 
+test("a machine whose owner lowered builds at once is offered nothing until a running build ends", async () => {
+	let context = await setup();
+	let [second] = await siblings(context, 1);
+	let review = { planRevision: 0, graphVersion: 1, graphRevision: 1 };
+	let connection = await paired(context);
+	let live = context.experiments.connections.get(connection.connection.id)!;
+	let report = (builds: number) => {
+		live.about = {
+			...live.about,
+			resources: {
+				host: { processors: 16, memoryMib: 65_536, multiVcpu: true },
+				applied: {
+					cpus: 16,
+					memoryMib: 59_392,
+					capped: true,
+					agentProcessors: 8,
+					agentMemoryMib: 16_384,
+					builds,
+				},
+			},
+		};
+		context.experiments.connections.resized(live.id);
+	};
+	report(2);
+	try {
+		let first = await (await context.call(context.path, review)).json();
+		let next = await (await context.call(implementationPath(second!.id), review)).json();
+		await tool(context, connection.token, "claim_implementation_build", {
+			id: first.id,
+			documentId: context.plan.id,
+		});
+		// Both hold a slot; then the owner lowers the count to the one already running.
+		report(1);
+		expect(context.experiments.connections.heldBy(live.id)).toEqual([context.plan.id, second!.id]);
+		expect(await context.implementations.offers(live)).toEqual([]);
+		await tool(context, connection.token, "report_implementation_build", {
+			id: first.id,
+			documentId: context.plan.id,
+			state: "failed",
+			error: "Startup failed",
+		});
+		expect(await context.implementations.offers(live)).toEqual([{
+			id: next.id,
+			kind: "implementation",
+			documentId: second!.id,
+		}]);
+	} finally {
+		await Plan.close(second!);
+		await Plan.close(context.plan);
+	}
+});
+
 test("a connector that reports nothing runs one build at a time, and claims without naming the document", async () => {
 	let context = await setup();
 	let second = await openSiblingPlan(context, "# Second plan\n");

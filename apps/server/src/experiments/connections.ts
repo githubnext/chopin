@@ -443,7 +443,7 @@ export class Connections {
 		let connection = this.get(connectionId);
 		return !!connection
 			&& (this.#slots.get(connection.machineId)?.held.length ?? 0)
-				< this.#capacity(connection.machineId);
+				< this.capacity(connection.machineId);
 	}
 	/**
 	 * Give a live connection's machine a document's build, asked for at `at`: it waits in line by when
@@ -532,7 +532,7 @@ export class Connections {
 		};
 	}
 	/** How many builds a machine runs at once, as the connection its connector polls on reports. */
-	#capacity(machineId: string) {
+	capacity(machineId: string) {
 		let newest = this.newest(machineId);
 		return newest ? this.slots(newest.id) : 0;
 	}
@@ -543,7 +543,7 @@ export class Connections {
 	#promote(machineId: string) {
 		let slots = this.#slots.get(machineId);
 		if (!slots) return;
-		let capacity = this.#capacity(machineId);
+		let capacity = this.capacity(machineId);
 		let started = false;
 		while (slots.held.length < capacity && slots.waiting.length) {
 			slots.held.push(slots.waiting.shift()!.documentId);
