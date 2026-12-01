@@ -2232,6 +2232,45 @@ test("builds asked for while a starting process looks for the earlier ones wait 
 	}
 });
 
+test("builds a starting process couldn't look up in time come back once it can, ahead of newer ones", async () => {
+	let context = await setup();
+	let [second] = await siblings(context, 1);
+	let review = { planRevision: 0, graphVersion: 1, graphRevision: 1 };
+	let connection = await paired(context);
+	try {
+		let older = await (await context.call(context.path, review)).json();
+		context.restart();
+		context.experiments.connections.recovering();
+		let again = await reconnect(context, connection.machineToken);
+		let newer = await (await context.call(implementationPath(second!.id), review)).json();
+		// Storage fails the lookup three times: builds start again before it succeeds.
+		let tries = 0;
+		let started = false;
+		await context.implementations.restore(async () => {
+			tries++;
+			if (tries === 3) {
+				started = context.experiments.connections.heldBy(again.connection.id).length > 0;
+			}
+			if (tries < 4) throw new Error("canceling statement due to statement timeout");
+			return [{ id: context.plan.id, machineId: connection.machine }];
+		}, { holdMs: 0, retryMs: 0, backoff: [0], sleep: () => Bun.sleep(1) });
+		expect(tries).toBe(4);
+		expect(started).toBe(true);
+		// The build asked for before the restart is back, ahead of the one asked for since.
+		expect(context.experiments.connections.heldBy(again.connection.id)).toEqual([context.plan.id]);
+		expect(context.experiments.connections.queued(again.connection.id)).toEqual([second!.id]);
+		expect(context.plan.builds.at(-1)).toMatchObject({
+			id: older.id,
+			state: "queued",
+			connectionId: again.connection.id,
+		});
+		expect(second!.builds.at(-1)).toMatchObject({ id: newer.id, state: "queued" });
+	} finally {
+		await Plan.close(second!);
+		await Plan.close(context.plan);
+	}
+});
+
 test("a stale list of a machine's builds never moves a document's newer build off another machine", async () => {
 	let context = await setup();
 	let review = { planRevision: 0, graphVersion: 1, graphRevision: 1 };

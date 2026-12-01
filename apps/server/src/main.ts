@@ -4459,33 +4459,6 @@ try {
 
 /** Where the time went from taking the lease to being ready, for the hand-over budget. */
 let startup: Record<string, number> = {};
-/**
- * Finds the documents whose builds an earlier process left going, a few times if storage fails, and
- * gives them back to their machines; then builds start again. A lookup that can't finish in a
- * minute lets them start without it: the sweep brings each back as its document is seen.
- */
-async function recoverBuilds(): Promise<void> {
-	let found = (async () => {
-		for (let attempt = 0;; attempt++) {
-			try {
-				return await storage.channels.building();
-			} catch (err) {
-				console.error("chopin: could not read the documents with a build still going -", err);
-				if (attempt >= 3) return [];
-				await Bun.sleep(1000 * 3 ** attempt);
-			}
-		}
-	})().then(builds => implementations?.recover(builds));
-	let late = Promise.withResolvers<void>();
-	let timer = setTimeout(late.resolve, 60_000);
-	timer.unref();
-	await Promise.race([found, late.promise]).catch(err =>
-		console.error("chopin: could not give machines their builds back -", err)
-	);
-	clearTimeout(timer);
-	experiments?.connections.recovered();
-}
-
 let timed = async <T>(name: string, step: () => Promise<T>): Promise<T> => {
 	let started = performance.now();
 	try {
@@ -4614,7 +4587,8 @@ try {
 	await storage.health();
 	// A build still waiting for a slot on its machine was never claimed, so nothing else brings it
 	// back: found from here, off the readiness path, as a long scan must not hold a hand-over.
-	void recoverBuilds();
+	if (implementations) void implementations.restore(() => storage.channels.building());
+	else experiments!.connections.recovered();
 	let index = join(CLIENT, "index.html");
 	if (!config.devClient && !existsSync(index)) {
 		console.error(`chopin: ${index} does not exist, so this process stays not ready`);

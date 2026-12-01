@@ -648,6 +648,52 @@ export function implementationConnector(
 			}
 		},
 		/**
+		 * A starting process finds, with `read`, the documents an earlier one left with a build still
+		 * going, and gives them back (`recover`): a few tries at first (`backoff`), while nothing starts
+		 * on any machine for at most `holdMs`; then builds start, and a lookup that hasn't succeeded
+		 * yet is tried again every `retryMs` until one does, so no build waits for its document to be
+		 * opened to come back. Resolves once one has.
+		 */
+		async restore(
+			read: () => Promise<Array<{ id: string; machineId?: string }>>,
+			timing: {
+				holdMs?: number;
+				retryMs?: number;
+				backoff?: number[];
+				sleep?: (ms: number) => Promise<void>;
+			} = {},
+		) {
+			let sleep = timing.sleep ?? ((ms: number) => Bun.sleep(ms));
+			let once = async () => {
+				try {
+					await api.recover(await read());
+					return true;
+				} catch (error) {
+					console.error(
+						"chopin: could not give machines the builds an earlier process left -",
+						error,
+					);
+					return false;
+				}
+			};
+			let first = (async () => {
+				for (let wait of [...timing.backoff ?? [1000, 3000, 9000], undefined]) {
+					if (await once()) return true;
+					if (wait === undefined) return false;
+					await sleep(wait);
+				}
+				return false;
+			})();
+			let held = Promise.withResolvers<false>();
+			let timer = setTimeout(() => held.resolve(false), timing.holdMs ?? 60_000);
+			timer.unref?.();
+			let done = await Promise.race([first, held.promise]);
+			clearTimeout(timer);
+			connections.recovered();
+			if (done || await first) return;
+			while (!await once()) await sleep(timing.retryMs ?? 60_000);
+		},
+		/**
 		 * A starting process found the documents whose builds are still going, and their machines: on
 		 * each machine connected already, its builds take their slots and places back by when they
 		 * were asked for, beside what was asked for since, and move to its connection.
