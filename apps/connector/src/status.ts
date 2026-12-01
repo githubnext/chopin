@@ -99,6 +99,11 @@ export type StatusReport = {
 		 * after 10 minutes, saying what fills the pool.
 		 */
 		waiting?: Array<{ what: string; since: string }>;
+		/**
+		 * How many builds it runs at once, `count`, and whether its owner `saved` that count in
+		 * Chopin or it is Auto, as many as the machine's limits hold side by side.
+		 */
+		builds?: { count: number; saved: boolean };
 	}>;
 	service: ServiceStatus | { state: "unknown"; detail: string };
 	/**
@@ -256,6 +261,7 @@ export async function collectStatus(options: {
 					})),
 				}
 				: {}),
+			...(item.builds ? { builds: item.builds } : {}),
 		})),
 		service,
 		...(options.sandbox
@@ -408,6 +414,15 @@ export function formatStatus(report: StatusReport, now = Date.now()) {
 					item.version ? `, chopin ${item.version}` : ""
 				}${item.service ? ", the service" : ""})`,
 				...(agent ? [`  Agent${failing(agent, now)}`] : []),
+				...(item.builds
+					? [
+						`  ${
+							item.builds.count > 1
+								? `Runs up to ${item.builds.count} builds at once`
+								: "Runs one build at a time"
+						} (${item.builds.saved ? "as saved in Chopin" : "Auto"})`,
+					]
+					: []),
 				...(item.canRunPlanners
 					? ["  Can run Planners for documents that choose this machine"]
 					: []),

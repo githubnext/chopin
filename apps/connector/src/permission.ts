@@ -26,9 +26,13 @@ export function describePermission(request: RequestPermissionRequest): string[] 
 	return lines;
 }
 
-/** Remembers an "always allow" answer for a tool kind for the rest of the connector's run. */
+/**
+ * Remembers an "always allow" answer for a tool kind for the rest of the connector's run, and
+ * takes runs' questions in the terminal one at a time.
+ */
 export function permissionMemory() {
 	let allowed = new Set<string>();
+	let asking: Promise<unknown> = Promise.resolve();
 	let key = (request: RequestPermissionRequest) =>
 		request.toolCall.kind ?? request.toolCall.title ?? "tool";
 	return {
@@ -42,6 +46,12 @@ export function permissionMemory() {
 		chose(request: RequestPermissionRequest, optionId: string | undefined) {
 			let option = request.options.find(item => item.optionId === optionId);
 			if (option?.kind === "allow_always") allowed.add(key(request));
+		},
+		/** Asks with `question` once every question asked before it was answered. */
+		turn<T>(question: () => Promise<T>): Promise<T> {
+			let next = asking.then(question);
+			asking = next.catch(() => {});
+			return next;
 		},
 	};
 }

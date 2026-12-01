@@ -63,16 +63,36 @@ describe("an agent's size", () => {
 				planner: { processors: 1, memoryMib: 16_384 },
 				build: { processors: 1, memoryMib: 16_384 },
 			},
+			// Three builds of 16 GiB, each with 1 GiB beside it, fit in 58 GiB.
+			builds: 3,
 		});
 		expect(pool.headers()).toEqual({
 			"chopin-connector-host-processors": "12",
 			"chopin-connector-host-memory-mib": "65536",
 			"chopin-connector-resources": "12,59392,0,1,16384",
 			"chopin-connector-agent-sizes": "1,16384,1,16384",
+			"chopin-connector-builds": "3",
 		});
 		pool.update({ cpus: 6, memoryMib: 8192 });
 		expect(pool.headers()["chopin-connector-resources"]).toBe("6,8192,0,1,7168");
 		expect(pool.headers()["chopin-connector-agent-sizes"]).toBe("1,7168,1,7168");
+		expect(pool.headers()["chopin-connector-builds"]).toBe("1");
+	});
+
+	test("builds run as many at once as their owner saved, or, Auto, as many as both limits hold", () => {
+		let pool = resourcePool({ host: { processors: 80, memoryMib: 629 * 1024, multiVcpu: true } });
+		// Builds of 8 vCPUs and 16 GiB: the CPU limit holds 10 of them, the memory limit 35.
+		expect(pool.builds()).toEqual({ count: 10, saved: false });
+		pool.update({ build: { processors: 2, memoryMib: 4096 } });
+		expect(pool.builds()).toEqual({ count: 16, saved: false });
+		pool.update({ builds: 4 });
+		expect(pool.builds()).toEqual({ count: 4, saved: true });
+		expect(pool.headers()["chopin-connector-builds"]).toBe("4");
+		pool.update({ cpus: 8, builds: 6 });
+		// What its owner saved runs, whatever the limits; the pool lets each in as there is room.
+		expect(pool.builds()).toEqual({ count: 6, saved: true });
+		pool.update({});
+		expect(pool.builds()).toEqual({ count: 10, saved: false });
 	});
 
 	test("a Planner and a build each boot with the size saved for its kind, and Auto as before", () => {
@@ -452,7 +472,7 @@ describe("holding the pool to its limits", () => {
 			"6,59392,0,1,16384,no-cpu-controller",
 		);
 		expect(resourcesWords(pool)).toBe(
-			"Each agent boots with 1 vCPU and 16 GiB, but agents aren't held to 6 of 12 CPUs and 58 GiB of 64 GiB together: systemd gives chopin's service no CPU controller.",
+			"Each agent boots with 1 vCPU and 16 GiB and up to 3 builds run at once, but agents aren't held to 6 of 12 CPUs and 58 GiB of 64 GiB together: systemd gives chopin's service no CPU controller.",
 		);
 	});
 
@@ -523,7 +543,7 @@ describe("holding the pool to its limits", () => {
 	test("chopin says what holds its agents, and how to have them held where nothing does", () => {
 		let pool = resourcePool({ host: HOST, saved: { cpus: 4 }, cap: recorder().cap });
 		expect(resourcesWords(pool)).toBe(
-			"Agents share at most 4 of 12 CPUs and 58 GiB of 64 GiB; each boots with 1 vCPU and 16 GiB.",
+			"Agents share at most 4 of 12 CPUs and 58 GiB of 64 GiB; each boots with 1 vCPU and 16 GiB; up to 3 builds run at once.",
 		);
 		let apart = resourcePool({
 			host: HOST,
@@ -531,12 +551,16 @@ describe("holding the pool to its limits", () => {
 			cap: recorder().cap,
 		});
 		expect(resourcesWords(apart)).toBe(
-			"Agents share at most 4 of 12 CPUs and 58 GiB of 64 GiB; each Planner boots with 1 vCPU and 16 GiB and each build with 1 vCPU and 4 GiB.",
+			"Agents share at most 4 of 12 CPUs and 58 GiB of 64 GiB; each Planner boots with 1 vCPU and 16 GiB and each build with 1 vCPU and 4 GiB; up to 4 builds run at once.",
 		);
 		let terminal = resourcePool({ host: HOST, uncapped: "not-service" });
 		expect(terminal.headers()["chopin-connector-resources"]).toBe("12,59392,0,1,16384,not-service");
 		expect(resourcesWords(terminal)).toBe(
-			"Each agent boots with 1 vCPU and 16 GiB, but agents aren't held to 12 of 12 CPUs and 58 GiB of 64 GiB together: chopin doesn't run as its background service. To hold them to it: chopin service install.",
+			"Each agent boots with 1 vCPU and 16 GiB and up to 3 builds run at once, but agents aren't held to 12 of 12 CPUs and 58 GiB of 64 GiB together: chopin doesn't run as its background service. To hold them to it: chopin service install.",
+		);
+		let one = resourcePool({ host: HOST, saved: { builds: 1 }, cap: recorder().cap });
+		expect(resourcesWords(one)).toBe(
+			"Agents share at most 12 of 12 CPUs and 58 GiB of 64 GiB; each boots with 1 vCPU and 16 GiB; one build runs at a time.",
 		);
 		expect(resourcesWords(resourcePool({ host: HOST, uncapped: "old-service" }))).toContain(
 			"together: chopin's service was installed by an older chopin, without Delegate=yes. To hold them to it: chopin service install.",

@@ -194,6 +194,7 @@ async function machine(options: {
 						await options.fetching?.(repository);
 						return { root: await realpath(clonePath(directory, repository)), env: {} };
 					},
+					serially: <T>(_repository: string, action: () => Promise<T>) => action(),
 				}
 				: checkouts({ directory, registered }),
 			directory,

@@ -91,6 +91,57 @@ function request(
 	};
 }
 
+test("a run's lines start with its name only while other runs go beside it", () => {
+	let { output, out, err } = capture(false);
+	let together = false;
+	let run = output.forRun("Navigation bar specification for the storefront\nMore", () => together);
+	run.ended({ kind: "finished", tasks: 2, pullRequests: [] });
+	together = true;
+	run.failed("The agent stopped.");
+	run.stopped();
+	expect(out()).toBe(
+		"  ✓ Finished: 2 tasks\n\nNavigation bar specification fo… │   ✗ Stopped from the connector terminal.\n\n",
+	);
+	expect(err()).toBe("Navigation bar specification fo… │   ✗ Failed: The agent stopped.\n\n");
+	// The connector's own lines are never a run's.
+	output.reconnected();
+	expect(out()).toEndWith("✓ Reconnected.\n\n");
+});
+
+test("a run's name before its lines is dimmed on a terminal", () => {
+	let { output, out } = capture(true);
+	output.forRun("Home page banner", () => true).stopped();
+	expect(out()).toStartWith("\x1b[2mHome page banner │\x1b[22m ");
+});
+
+test("questions from runs side by side are asked one at a time, and one answered meanwhile settles the next", async () => {
+	let memory = permissionMemory();
+	let asked: string[] = [];
+	let answer = Promise.withResolvers<void>();
+	let first = memory.turn(async () => {
+		asked.push("first");
+		await answer.promise;
+		memory.chose(request({ kind: "execute", title: "Running command" }), "always");
+		return "always";
+	});
+	let second = memory.turn(async () => {
+		asked.push("second");
+		return memory.remembered(request({ kind: "execute", title: "Another command" }));
+	});
+	await Bun.sleep(10);
+	expect(asked).toEqual(["first"]);
+	answer.resolve();
+	expect(await first).toBe("always");
+	expect(await second).toBe("always");
+	expect(asked).toEqual(["first", "second"]);
+	// A question that fails leaves the next one to be asked.
+	let failing = memory.turn(async () => {
+		throw new Error("closed");
+	});
+	await expect(failing).rejects.toThrow("closed");
+	expect(await memory.turn(async () => "next")).toBe("next");
+});
+
 test("a permission request shows the tool kind and the actual command, paths or input", () => {
 	expect(describePermission(request({
 		kind: "execute",

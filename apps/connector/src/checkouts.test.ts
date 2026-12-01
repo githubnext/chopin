@@ -239,6 +239,44 @@ test.skipIf(process.platform === "win32")(
 	},
 );
 
+test("runs side by side prepare one repository's checkout one at a time, and other repositories meanwhile", async () => {
+	let machine = checkouts({ directory: "/base", registered: { "Org/Repo": "/work/repo" } });
+	let inside = new Map<string, number>();
+	let most = new Map<string, number>();
+	let order: string[] = [];
+	let prepare = (repository: string, name: string) =>
+		machine.serially(repository, async () => {
+			let key = repository.toLowerCase();
+			inside.set(key, (inside.get(key) ?? 0) + 1);
+			most.set(key, Math.max(most.get(key) ?? 0, inside.get(key)!));
+			order.push(`${name} in`);
+			await Bun.sleep(5);
+			order.push(`${name} out`);
+			inside.set(key, inside.get(key)! - 1);
+			if (name === "failing") throw new Error("fetch failed");
+			return name;
+		});
+	let results = await Promise.allSettled([
+		prepare("org/repo", "a"),
+		prepare("ORG/REPO", "failing"),
+		prepare("org/repo", "b"),
+		prepare("org/other", "c"),
+		prepare("org/other", "d"),
+	]);
+	expect(results.map(result => result.status)).toEqual([
+		"fulfilled",
+		"rejected",
+		"fulfilled",
+		"fulfilled",
+		"fulfilled",
+	]);
+	expect(most.get("org/repo")).toBe(1);
+	expect(most.get("org/other")).toBe(1);
+	// One that failed leaves the next to go, and another repository's go beside them.
+	expect(order.slice(0, 2)).toEqual(["a in", "c in"]);
+	expect(order.indexOf("b in")).toBeGreaterThan(order.indexOf("failing out"));
+});
+
 test("work for a repository with no checkout fails as Chopin refused its GitHub token, or naming --checkout without a way to ask", async () => {
 	let base = await mkdtemp(join(tmpdir(), "chopin-checkouts-"));
 	try {

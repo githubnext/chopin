@@ -52,11 +52,49 @@ function span(ms: number) {
 	return `${Math.floor(seconds / 60)} min${rest ? ` ${rest} s` : ""}`;
 }
 
+/** A run's name before its lines: its first line, cut to 32 characters. */
+function runName(text: string) {
+	let line = text.trim().split("\n")[0]!.trim();
+	return line.length > 32 ? `${line.slice(0, 31)}…` : line;
+}
+
+/** `stream`, with `mark()` before each line that has text, while it gives one. */
+function marked(stream: Stream, mark: () => string): Stream {
+	return {
+		...(stream.isTTY === undefined ? {} : { isTTY: stream.isTTY }),
+		write: text => {
+			let before = mark();
+			return stream.write(before ? text.replace(/^(?=.)/gm, before) : text);
+		},
+	};
+}
+
+export type Output = ReturnType<typeof lines> & {
+	/**
+	 * The lines of one run named `name`, each starting with that name while `alongside` says other
+	 * runs go beside it, so the terminal says whose each is.
+	 */
+	forRun(name: string, alongside: () => boolean): Output;
+};
+
 export function createOutput(
 	out: Stream = process.stdout,
 	err: Stream = process.stderr,
 	env: Record<string, string | undefined> = process.env,
-) {
+): Output {
+	return {
+		...lines(out, err, env),
+		forRun(name, alongside) {
+			let mark = (stream: Stream) => {
+				let dim = style(colorful(stream, env)).dim;
+				return () => alongside() ? `${dim(`${runName(name)} │`)} ` : "";
+			};
+			return createOutput(marked(out, mark(out)), marked(err, mark(err)), env);
+		},
+	};
+}
+
+function lines(out: Stream, err: Stream, env: Record<string, string | undefined>) {
 	let s = style(colorful(out, env));
 	let e = style(colorful(err, env));
 	let say = (...lines: string[]) => void out.write(lines.join("\n") + "\n");
@@ -198,5 +236,3 @@ export function createOutput(
 		say,
 	};
 }
-
-export type Output = ReturnType<typeof createOutput>;
