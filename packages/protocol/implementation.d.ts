@@ -139,6 +139,8 @@ export type PlanStateView = {
 	at: string;
 	/** Counts the document's marks from 1; an agent's ready names the one it read. */
 	seq: number;
+	/** The member whose Convert to draft holds until a member marks it ready or asks the Planner to. */
+	heldBy?: { login: string };
 	changedSince?: { readyRevision: number; currentRevision: number };
 	checking?: true;
 };

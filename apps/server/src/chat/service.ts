@@ -3723,6 +3723,11 @@ function currentRequester(
 	return { userId: saved.userId, handle: saved.handle, claimantSessionId: saved.claimantSessionId };
 }
 
+/** Whether a Chat's current Planner turn is a member's request (see `currentRequester`). */
+export function turnRequested(chat: Chat | undefined): boolean {
+	return !!chat && !chat.job && !!currentRequester(chat);
+}
+
 export function documentRoom(context: Room): DocumentRoom {
 	let { chat, plan, room, server } = context;
 	return {
@@ -3751,6 +3756,7 @@ export function documentRoom(context: Room): DocumentRoom {
 				),
 		}),
 		currentMemberRequest: () => currentMemberRequest(chat),
+		memberRequested: () => turnRequested(chat),
 		...(!chat.job && {
 			uploadImage: async ({ alt, bytes, mimeType }) => {
 				if (

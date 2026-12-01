@@ -4276,6 +4276,7 @@ registerMcpRoutes(router, hostedAuth, {
 	startBuild: input => implementations!.startPlanBuild(input),
 	plannerState: plannerStateOf,
 	planStateMarked: announcePlanStateMark,
+	turnRequested: id => Chat.turnRequested(Rooms.get(id)?.plan?.chat),
 	modelChoice: (from, userId) => plannerDocuments().modelChoice(from, userId),
 	restoreChannel,
 	serializeDocument: (channelId, action) =>

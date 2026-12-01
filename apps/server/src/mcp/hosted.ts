@@ -146,6 +146,8 @@ export type HostedCallbacks = {
 	modelChoice?: (from: string, userId: string) => Promise<CreateChannel["modelChoice"]>;
 	/** A member marked a plan draft or ready with their own token: Chat says so. */
 	planStateMarked?: (channelId: string, state: PlanState) => void;
+	/** Whether the document's current Planner turn is a member's request, as a host tool sees it. */
+	turnRequested?: (channelId: string) => boolean;
 };
 
 const BEARER = new RegExp("^Bearer ([A-Za-z0-9._~+/-]+=*)$", "i");
@@ -1553,6 +1555,7 @@ export function hosted(
 										: { kind: "member", id: caller.user.id, login: caller.user.login },
 									key: input.idempotencyKey ?? `member:${crypto.randomUUID()}`,
 									...(input.basedOn !== undefined ? { basedOn: input.basedOn } : {}),
+									...(agent ? { requested: !!callbacks.turnRequested?.(channel.id) } : {}),
 								});
 								if (outcome.kind === "recorded") {
 									if (outcome.changed && !agent) {
@@ -1564,9 +1567,9 @@ export function hosted(
 										planState: planStateView(outcome.state, plan.revision, false)!,
 									};
 								}
-								if (outcome.kind === "conflict") {
+								if (outcome.kind === "conflict" || outcome.kind === "member-draft") {
 									let held = planStateView(outcome.state, plan.revision, false);
-									return { kind: "conflict" as const, ...(held ? { planState: held } : {}) };
+									return { kind: outcome.kind, ...(held ? { planState: held } : {}) };
 								}
 								return outcome;
 							}));

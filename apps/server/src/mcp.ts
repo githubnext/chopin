@@ -280,7 +280,7 @@ export type SetPlanStateInput = {
 export type SetPlanState<Caller> = {
 	mark(caller: Caller, input: SetPlanStateInput): Promise<
 		| { kind: "recorded"; changed: boolean; planState: PlanStateView }
-		| { kind: "conflict"; planState?: PlanStateView }
+		| { kind: "conflict" | "member-draft"; planState?: PlanStateView }
 		| { kind: "stale-revision" | "revision-conflict"; revision: number }
 		| {
 			kind:
@@ -422,6 +422,12 @@ const PLAN_STATE_VIEW = {
 		},
 		at: { type: "string" },
 		seq: { type: "integer", minimum: 1 },
+		heldBy: {
+			type: "object",
+			properties: { login: { type: "string" } },
+			required: ["login"],
+			additionalProperties: false,
+		},
 		changedSince: {
 			type: "object",
 			properties: {
@@ -1118,7 +1124,7 @@ export const TOOLS: Tool[] = [
 				{
 					type: "object",
 					properties: {
-						code: { type: "string", const: "conflict" },
+						code: { type: "string", enum: ["conflict", "member-draft"] },
 						planState: PLAN_STATE_VIEW,
 					},
 					required: ["code"],
@@ -1341,6 +1347,7 @@ function documentContent(
 								revision: planState.revision,
 								reason: planState.reason,
 								seq: planState.seq,
+								...(planState.heldBy ? { held_by: planState.heldBy } : {}),
 							}),
 						] as [string, string]]
 						: [],
@@ -2058,9 +2065,9 @@ export function handler<Caller>(
 							planState: outcome.planState,
 						}));
 					}
-					if (outcome.kind === "conflict") {
+					if (outcome.kind === "conflict" || outcome.kind === "member-draft") {
 						return respond(text({
-							code: "conflict",
+							code: outcome.kind,
 							...(outcome.planState ? { planState: outcome.planState } : {}),
 						}, true));
 					}
