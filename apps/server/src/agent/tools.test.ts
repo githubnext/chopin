@@ -1011,9 +1011,9 @@ test("the Planner marks its plan draft or ready, naming its call and the mark it
 		.toEqual({ ok: false, reason: "stale-revision", revision: 1 });
 });
 
-test("a member's draft holds against the Planner unless a member asked for the turn", async () => {
+test("a member's draft holds against the Planner unless a member asked for the turn after it", async () => {
 	let { plan, server } = await opened("Review the cache.\n");
-	let requested = false;
+	let requestedAt: number | undefined;
 	let tools = fixtureTools({
 		plan,
 		server,
@@ -1023,7 +1023,7 @@ test("a member's draft holds against the Planner unless a member asked for the t
 		async publish() {},
 		anchors() {},
 		changes() {},
-		memberRequested: () => requested,
+		memberRequestedAt: () => requestedAt,
 	});
 	let call = async (input: unknown) =>
 		JSON.parse(
@@ -1044,7 +1044,14 @@ test("a member's draft holds against the Planner unless a member asked for the t
 		reason: "member-draft",
 		plan_state: { state: "draft", by: { kind: "member", login: "ana" }, held_by: { login: "ana" } },
 	});
-	requested = true;
+	// A member's request that came before the draft, as in a turn already running, can't lift it.
+	let draftedAt = Date.parse(plan.planState!.heldBy!.at);
+	requestedAt = draftedAt - 1_000;
+	expect(await call({ ...ready, idempotencyKey: "earlier" })).toMatchObject({
+		ok: false,
+		reason: "member-draft",
+	});
+	requestedAt = draftedAt + 1_000;
 	expect(await call({ ...ready, idempotencyKey: "asked", reason: "@ana asked to build it" }))
 		.toMatchObject({ ok: true, plan_state: { state: "ready", ready: true } });
 	expect(plan.planState?.heldBy).toBeUndefined();

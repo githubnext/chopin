@@ -239,6 +239,8 @@ export type Requester = {
 	claimantSessionId?: string;
 	/** Whether the answer they saved is still the decision's; once not, the turn is no one's. */
 	stands: () => boolean;
+	/** When they saved it, in server milliseconds. */
+	at?: number;
 };
 
 /** `retry` runs the message's turn again after it failed: the same message, once in context. */
@@ -3723,9 +3725,19 @@ function currentRequester(
 	return { userId: saved.userId, handle: saved.handle, claimantSessionId: saved.claimantSessionId };
 }
 
-/** Whether a Chat's current Planner turn is a member's request (see `currentRequester`). */
-export function turnRequested(chat: Chat | undefined): boolean {
-	return !!chat && !chat.job && !!currentRequester(chat);
+/**
+ * When the member's request the current Planner turn acts on was made, in server milliseconds: the
+ * start of the second their Chat message came in, or when they saved the Decision answer. Nothing
+ * in a turn nobody asked for, in a background job, or when it isn't known.
+ */
+function turnRequestedAt(chat: Chat): number | undefined {
+	if (chat.job) return undefined;
+	let member = currentMemberRequest(chat);
+	if (member) {
+		let entry = chat.entries.find(value => value.id === member.entryId);
+		return entry ? entry.ts * 1000 : undefined;
+	}
+	return currentRequester(chat) ? chat.savedRequest?.at : undefined;
 }
 
 export function documentRoom(context: Room): DocumentRoom {
@@ -3756,7 +3768,7 @@ export function documentRoom(context: Room): DocumentRoom {
 				),
 		}),
 		currentMemberRequest: () => currentMemberRequest(chat),
-		memberRequested: () => turnRequested(chat),
+		memberRequestedAt: () => turnRequestedAt(chat),
 		...(!chat.job && {
 			uploadImage: async ({ alt, bytes, mimeType }) => {
 				if (

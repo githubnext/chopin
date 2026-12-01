@@ -79,7 +79,7 @@ import type {
 import type { ClaimResult, Run } from "../tasks/graphs";
 import type { SocketData } from "../wire";
 import type { PlanSource } from "../tasks/plan-source";
-import type { PlanState } from "../tasks/plan-state";
+import type { PlanState, PlanStateMarked } from "../tasks/plan-state";
 
 export type HostedCaller = {
 	oauthToken: string;
@@ -145,9 +145,7 @@ export type HostedCallbacks = {
 	/** Inherits a source document's Planner model choice when `orchestrate open` creates documents. */
 	modelChoice?: (from: string, userId: string) => Promise<CreateChannel["modelChoice"]>;
 	/** A member marked a plan draft or ready with their own token: Chat says so. */
-	planStateMarked?: (channelId: string, state: PlanState) => void;
-	/** Whether the document's current Planner turn is a member's request, as a host tool sees it. */
-	turnRequested?: (channelId: string) => boolean;
+	planStateMarked?: (channelId: string, state: PlanState, about: PlanStateMarked) => void;
 };
 
 const BEARER = new RegExp("^Bearer ([A-Za-z0-9._~+/-]+=*)$", "i");
@@ -1546,6 +1544,7 @@ export function hosted(
 						if (channel.archivedAt) return { kind: "archived" as const };
 						return serializeDocument(channel.id, () =>
 							withPlan(channel.id, async plan => {
+								let previous = plan.planState;
 								let outcome = await applyPlanState(plan, {
 									state: input.state,
 									...(input.revision !== undefined ? { revision: input.revision } : {}),
@@ -1555,11 +1554,16 @@ export function hosted(
 										: { kind: "member", id: caller.user.id, login: caller.user.login },
 									key: input.idempotencyKey ?? `member:${crypto.randomUUID()}`,
 									...(input.basedOn !== undefined ? { basedOn: input.basedOn } : {}),
-									...(agent ? { requested: !!callbacks.turnRequested?.(channel.id) } : {}),
+									// Which turn an agent's call comes from is unknown here, so it never lifts a
+									// member's draft: the Planner does that with its own tool, in a turn a member
+									// asked for.
 								});
 								if (outcome.kind === "recorded") {
 									if (outcome.changed && !agent) {
-										callbacks.planStateMarked?.(channel.id, outcome.state);
+										callbacks.planStateMarked?.(channel.id, outcome.state, {
+											...(previous ? { previous } : {}),
+											typed: true,
+										});
 									}
 									return {
 										kind: "recorded" as const,

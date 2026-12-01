@@ -17,7 +17,7 @@ import type { Connection, Connections } from "../experiments/connections";
 import type { Source } from "@chopin/experiment";
 import type { HostedAuth } from "../auth/routes";
 import type { Plan } from "../plan/service";
-import type { PlanState } from "./plan-state";
+import type { PlanState, PlanStateMarked } from "./plan-state";
 import type { RouteHandler, Router } from "../http/router";
 import type {
 	BuildMachine,
@@ -65,7 +65,7 @@ type Options = {
 	/** Whether the document's Planner was asked to check `revision` after its ready plan changed. */
 	planStateChecking?: (channelId: string, revision: number) => boolean;
 	/** A member marked the plan draft or ready: Chat says so. */
-	planStateMarked?: (channelId: string, state: PlanState) => void;
+	planStateMarked?: (channelId: string, state: PlanState, about: PlanStateMarked) => void;
 };
 let planStateSchema = z.object({
 	state: z.enum(["draft", "ready"]),
@@ -372,6 +372,7 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 			let outcome = await options.withPlan(id, async plan => {
 				await drain(plan);
 				return exclusive(plan, async () => {
+					let previous = plan.planState;
 					let result = await applyPlanState(plan, {
 						state: input.state,
 						revision: input.revision,
@@ -383,7 +384,7 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 						key: input.idempotencyKey ?? `browser:${crypto.randomUUID()}`,
 					});
 					return result.kind === "recorded"
-						? { ...result, view: planStateView(result.state, plan.revision, false)! }
+						? { ...result, previous, view: planStateView(result.state, plan.revision, false)! }
 						: result;
 				});
 			});
@@ -391,7 +392,12 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 				return json({ error: outcome.kind, revision: outcome.revision }, 409);
 			}
 			if (outcome.kind !== "recorded") throw new GitHubError("plan state was not recorded", 409);
-			if (outcome.changed) options.planStateMarked?.(id, outcome.state);
+			if (outcome.changed) {
+				options.planStateMarked?.(id, outcome.state, {
+					...(outcome.previous ? { previous: outcome.previous } : {}),
+					typed: input.reason !== undefined,
+				});
+			}
 			return json({ planState: outcome.view });
 		}),
 	);

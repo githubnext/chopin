@@ -2212,7 +2212,8 @@ The Planner marks its plan a draft or ready to build with `set_plan_state` (`sta
 `reason`, `revision`, an `idempotencyKey` on every call and, for a ready, `basedOn`);
 a draft, or a plan edited since it was marked ready, holds every build. A member's
 Convert to draft stands until a member marks it ready or asks the Planner to: the
-Planner's ready outside a turn a member asked for is refused with `member-draft`. `read_plan`
+Planner's ready is refused with `member-draft` unless its turn is a member's request
+(a Chat message or saved Decision answer) made at or after that draft. `read_plan`
 and `read_implementation_graph` return the mark as `plan_state`, with the `seq` a
 ready names as `basedOn`. When a person's edit makes a ready plan a draft again,
 Chopin starts one Planner turn for that revision once the edits stop (never while

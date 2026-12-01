@@ -3,6 +3,7 @@ import {
 	changedSinceReady,
 	markPlanState,
 	planStateBlocker,
+	planStateNotice,
 	planStateReady,
 	restorePlanState,
 } from "./plan-state";
@@ -189,7 +190,7 @@ test("a ready based on a mark that has moved is refused with the mark held now",
 			by: planner,
 			key: "d",
 			basedOn: 2,
-			requested: true,
+			requestedAt: Date.parse("2026-12-01T10:00:00.000Z"),
 		},
 		1,
 	);
@@ -225,7 +226,8 @@ test("a member's draft holds against the Planner until a member marks it ready o
 		by: ana,
 		key: "a",
 	}, 3);
-	expect(drafted.heldBy).toEqual({ id: "u1", login: "ana" });
+	let draftedAt = "2026-12-01T10:00:00.000Z";
+	expect(drafted.heldBy).toEqual({ id: "u1", login: "ana", at: draftedAt });
 	let ready = { state: "ready" as const, revision: 3, reason: "Looks done", by: planner };
 	// A turn nobody asked for, such as a check after an edit, can't lift it.
 	expect(markPlanState(drafted, { ...ready, key: "b", basedOn: 1 }, 3)).toEqual({
@@ -240,10 +242,22 @@ test("a member's draft holds against the Planner until a member marks it ready o
 		by: planner,
 		key: "c",
 	}, 3);
-	expect(writing.heldBy).toEqual({ id: "u1", login: "ana" });
+	expect(writing.heldBy).toEqual({ id: "u1", login: "ana", at: draftedAt });
 	expect(markPlanState(writing, { ...ready, key: "d", basedOn: 2 }, 3).kind).toBe("member-draft");
-	// In a turn a member asked for, it may mark it ready, which lifts the hold.
-	let asked = held(writing, { ...ready, key: "e", basedOn: 2, requested: true }, 3);
+	// A request made before the member's draft, such as a turn already running, can't lift it.
+	expect(
+		markPlanState(
+			writing,
+			{ ...ready, key: "d", basedOn: 2, requestedAt: Date.parse(draftedAt) - 1 },
+			3,
+		).kind,
+	).toBe("member-draft");
+	// In a turn a member asked for at or after it, it may mark it ready, which lifts the hold.
+	let asked = held(
+		writing,
+		{ ...ready, key: "e", basedOn: 2, requestedAt: Date.parse(draftedAt) },
+		3,
+	);
 	expect(asked.state).toBe("ready");
 	expect(asked.heldBy).toBeUndefined();
 	// A member's own Mark ready lifts it too, and a later Planner draft holds nothing.
@@ -255,6 +269,48 @@ test("a member's draft holds against the Planner until a member marks it ready o
 			.heldBy,
 	)
 		.toBeUndefined();
+});
+
+test("a member's mark says what they did, their reason only when they gave one, and the Planner's draft it overrode", () => {
+	let drafted = held(undefined, {
+		state: "draft",
+		revision: 13,
+		reason: "Writing the formal files",
+		by: planner,
+		key: "a",
+	}, 14);
+	let ready = held(drafted, {
+		state: "ready",
+		revision: 14,
+		reason: "Marked ready by @ana",
+		by: ana,
+		key: "b",
+	}, 14);
+	expect(planStateNotice("d", ready, { previous: drafted, typed: false })).toEqual({
+		id: "plan-state:d:2",
+		text: "@ana marked the plan ready at revision 14 (the Planner had it as a draft: Writing the "
+			+ "formal files).",
+	});
+	expect(planStateNotice("d", ready, { typed: false }).text)
+		.toBe("@ana marked the plan ready at revision 14.");
+	let converted = held(ready, {
+		state: "draft",
+		revision: 14,
+		reason: "Converted to draft by @ana",
+		by: ana,
+		key: "c",
+	}, 14);
+	expect(planStateNotice("d", converted, { previous: ready, typed: false }).text)
+		.toBe("@ana converted the plan to a draft.");
+	let typed = held(converted, {
+		state: "draft",
+		revision: 14,
+		reason: "Needs the refund rule",
+		by: ana,
+		key: "e",
+	}, 14);
+	expect(planStateNotice("d", typed, { previous: converted, typed: true }).text)
+		.toBe("@ana converted the plan to a draft: Needs the refund rule.");
 });
 
 test("a stored mark is read back only for a revision the document has", () => {
@@ -269,7 +325,11 @@ test("a stored mark is read back only for a revision the document has", () => {
 	};
 	expect(restorePlanState(undefined, 3)).toBeUndefined();
 	expect(restorePlanState(stored, 3)).toEqual(stored as never);
-	let holding = { ...stored, state: "draft", heldBy: { id: "u1", login: "ana" } };
+	let holding = {
+		...stored,
+		state: "draft",
+		heldBy: { id: "u1", login: "ana", at: "2026-12-01T09:00:00.000Z" },
+	};
 	expect(restorePlanState(holding, 3)).toEqual(holding as never);
 	for (
 		let bad of [

@@ -218,7 +218,9 @@ export function answerTurns(deps: {
 	function saverOf(channelId: string, answer: DecisionAnswer): Saver | undefined {
 		let known = savers.get(saverKey(channelId, answer.decisionId));
 		if (known?.generation !== answer.generation) return undefined;
-		return now().getTime() - known.at <= SAVER_TTL_MS ? known.saver : undefined;
+		return now().getTime() - known.at <= SAVER_TTL_MS && known.saver
+			? { ...known.saver, at: known.at }
+			: undefined;
 	}
 
 	function forget(channelId: string, answers: DecisionAnswer[]): void {
