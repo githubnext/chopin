@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, jest, test } from "bun:test";
 import { HOST_SANDBOX } from "./testing/host-sandbox";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -182,5 +182,55 @@ test.skipIf(process.platform === "win32")(
 		}).catch(error => error);
 		expect(failed).toBeInstanceOf(Error);
 		expect(starts).toEqual([{ how: "exit 127", stderr: "agent: no credentials" }]);
+	},
+);
+
+/**
+ * Runs the holding fake agent's turn with timers faked from the moment its session starts, moves
+ * the clock five hours on, and says whether the turn was stopped for running too long by then.
+ */
+async function heldFiveHours(limitMs?: number) {
+	let abort = new AbortController();
+	let started = Promise.withResolvers<void>();
+	let turn = runAgent({
+		sandbox: HOST_SANDBOX,
+		command: [
+			process.execPath,
+			new URL("./testing/fake-agent.ts", import.meta.url).pathname,
+			"--hold",
+		],
+		cwd: process.cwd(),
+		prompt: "Prove it",
+		mcpServers: [],
+		signal: abort.signal,
+		onUpdate: () => {},
+		permission: async () => undefined,
+		onSession: async () => {
+			jest.useFakeTimers();
+			started.resolve();
+		},
+		...(limitMs === undefined ? {} : { limitMs }),
+	}).then(stop => ({ stop }), (error: Error) => ({ error: error.message }));
+	await started.promise;
+	// The turn's own clock starts right after its session does.
+	for (let i = 0; i < 10; i++) await Promise.resolve();
+	try {
+		jest.advanceTimersByTime(5 * 60 * 60 * 1000);
+	} finally {
+		jest.useRealTimers();
+	}
+	let early = await Promise.race([turn, Bun.sleep(200).then(() => "still working" as const)]);
+	abort.abort();
+	await turn;
+	return early;
+}
+
+test.skipIf(process.platform === "win32")(
+	"an agent given no limit keeps its turn however long it works, and one given a limit is stopped at it",
+	async () => {
+		expect(await heldFiveHours()).toBe("still working");
+		expect(await heldFiveHours(4 * 60 * 60 * 1000)).toEqual({
+			error: "Its agent ran for 4 hours, so chopin stopped it.",
+		});
 	},
 );

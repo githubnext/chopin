@@ -12,7 +12,9 @@ afterEach(async () => {
 type Seen = { path: string; headers: Record<string, string>; body: string };
 
 /** Chopin's credential proxy as a relay meets it: it records each request it is sent. */
-function chopin(answer: (path: string) => Response = () => Response.json({ ok: true })) {
+function chopin(
+	answer: (path: string) => Response | Promise<Response> = () => Response.json({ ok: true }),
+) {
 	let seen: Seen[] = [];
 	let server = Bun.serve({
 		hostname: "127.0.0.1",
@@ -169,4 +171,84 @@ test("takes an earlier Chopin's launch-ended at its word, and nothing else it ca
 		await fetch(`${relayed.baseUrls.anthropic}/v1/messages`, { method: "POST", body: "{}" });
 		expect(ended, code).toBe(expected);
 	}
+});
+
+test("after each renewal it sends the launch that replaced it, swapping the stand-ins the agent started with for the new ones", async () => {
+	let upstream = chopin();
+	let relayed = relay().open(LAUNCH, grants(upstream.origin));
+	let renewed = (n: number) =>
+		grants(upstream.origin).map(grant => ({ ...grant, placeholder: `${grant.placeholder}_${n}` }));
+	for (let n of [1, 2]) {
+		relayed.replace(`${LAUNCH}_${n}`, renewed(n));
+		// The agent keeps sending the stand-ins it was started with, in a header and in the query.
+		await fetch(`${relayed.baseUrls.openai}/chat/completions?key=chopin_ai_openai`, {
+			method: "POST",
+			headers: { authorization: "Bearer chopin_ai_openai" },
+			body: "{}",
+		});
+		await fetch(`${relayed.baseUrls.anthropic}/v1/messages`, {
+			method: "POST",
+			headers: { "x-api-key": "chopin_ai_anthropic" },
+			body: "{}",
+		});
+	}
+	expect(upstream.seen.map(seen => [
+		seen.path,
+		seen.headers["x-chopin-launch"],
+		seen.headers.authorization ?? seen.headers["x-api-key"],
+	])).toEqual([
+		[
+			"/api/v1/ai/openai/v1/chat/completions?key=chopin_ai_openai_1",
+			`${LAUNCH}_1`,
+			"Bearer chopin_ai_openai_1",
+		],
+		["/api/v1/ai/anthropic/v1/messages", `${LAUNCH}_1`, "chopin_ai_anthropic_1"],
+		[
+			"/api/v1/ai/openai/v1/chat/completions?key=chopin_ai_openai_2",
+			`${LAUNCH}_2`,
+			"Bearer chopin_ai_openai_2",
+		],
+		["/api/v1/ai/anthropic/v1/messages", `${LAUNCH}_2`, "chopin_ai_anthropic_2"],
+	]);
+});
+
+test("a launch past its deadline while the run renews it tells the agent to try again, and never ends the run", async () => {
+	let upstream = chopin(path =>
+		path === "/api/v1/ai/launch" ? Response.json({ state: "ended" }) : refused("launch-ended")
+	);
+	let ended = 0;
+	let relayed = relay().open(LAUNCH, grants(upstream.origin), () => ended++, Date.now() - 1);
+	let answer = await fetch(`${relayed.baseUrls.anthropic}/v1/messages`, {
+		method: "POST",
+		body: "{}",
+	});
+	expect(answer.status).toBe(503);
+	expect(answer.headers.get("retry-after")).toBe("30");
+	expect(await answer.json()).toMatchObject({
+		error: { type: "chopin_proxy", code: "launch-renewing" },
+	});
+	// Nothing is sent with a launch past its deadline.
+	expect(upstream.seen).toHaveLength(0);
+	// A launch that reaches its deadline while a request is on its way is still being renewed.
+	let soon = relay().open(LAUNCH, grants(upstream.origin), () => ended++, Date.now() + 150);
+	let slow = chopin(async path => {
+		await Bun.sleep(300);
+		return path === "/api/v1/ai/launch"
+			? Response.json({ state: "ended" })
+			: refused("launch-ended");
+	});
+	soon.replace(LAUNCH, grants(slow.origin), Date.now() + 150);
+	let late = await fetch(`${soon.baseUrls.openai}/chat/completions`, {
+		method: "POST",
+		body: "{}",
+	});
+	expect(late.status).toBe(503);
+	expect(ended).toBe(0);
+	// Once renewed, the agent's requests go through again.
+	relayed.replace(`${LAUNCH}_next`, grants(chopin().origin), Date.now() + 60_000);
+	let back = await fetch(`${relayed.baseUrls.openai}/chat/completions`, {
+		method: "POST",
+		body: "{}",
+	});
+	expect(back.status).toBe(200);
 });

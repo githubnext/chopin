@@ -30,6 +30,12 @@ export type RelayedLaunch = {
 	baseUrls: Partial<Record<AiProvider, string>>;
 	/** The models.dev catalog's base URL on the relay, which answers a live launch alone. */
 	catalogUrl: string;
+	/**
+	 * Relays the launch that replaced this one from now on, under the same base URLs: the agent keeps
+	 * the stand-ins it was given, and the relay sends each request with the new launch's credential
+	 * and, in place of a stand-in it was first given, the new stand-in for the same provider.
+	 */
+	replace(launch: string, providers: AiProviderGrant[], expiresAt?: number): void;
 	/** Stops relaying for the launch. */
 	close(): void;
 };
@@ -52,13 +58,25 @@ export type AiRelay = {
 	 * (`GET /api/v1/ai/launch`). A provider's own refusal, and a stand-in the agent got wrong on a
 	 * live launch, end nothing. Once ended, the relay refuses the launch's requests itself.
 	 */
-	open(launch: string, providers: AiProviderGrant[], ended?: () => void): RelayedLaunch;
+	open(
+		launch: string,
+		providers: AiProviderGrant[],
+		ended?: () => void,
+		expiresAt?: number,
+	): RelayedLaunch;
 	close(): Promise<void>;
 };
 
 type Held = {
 	launch: string;
 	providers: AiProviderGrant[];
+	/** The stand-in the agent was given for each provider, when the launch it relays now replaced it. */
+	given: Map<string, string>;
+	/**
+	 * The launch's deadline, when the run renews it: past it, the run is still asking for the next
+	 * one, so the agent is told to try again rather than the run ended.
+	 */
+	expiresAt?: number;
 	ended?: () => void;
 	told: boolean;
 	/** Chopin being asked whether the launch is live, once for every refusal meanwhile. */
@@ -67,6 +85,23 @@ type Held = {
 
 function refusal(status: number, code: string) {
 	return Response.json({ code }, { status, headers: { "cache-control": "no-store" } });
+}
+
+/**
+ * What the relay answers while the run it relays for is renewing a launch past its deadline, in the
+ * shape Chopin's proxy refuses in: a refusal an agent tries again, never the run's end.
+ */
+function renewing() {
+	return Response.json(
+		{
+			error: {
+				message: "This run's access to its AI models is being renewed. Try again in a moment.",
+				type: "chopin_proxy",
+				code: "launch-renewing",
+			},
+		},
+		{ status: 503, headers: { "cache-control": "no-store", "retry-after": "30" } },
+	);
 }
 
 /** What the relay answers for a launch it knows ended, in the shape Chopin's proxy refuses in. */
@@ -142,11 +177,20 @@ export function startAiRelay(options: { fetch?: typeof fetch } = {}): AiRelay {
 			let held = launches.get(key);
 			if (!held) return refusal(404, "no-launch");
 			if (held.told) return ended();
+			let lapsed = () => held.expiresAt !== undefined && Date.now() >= held.expiresAt;
+			if (lapsed()) return renewing();
 			let rest = url.pathname.slice(`/${key}/${provider}`.length);
 			if (rest && !rest.startsWith("/")) return refusal(404, "route");
+			let current = (text: string) => {
+				for (let [provider, given] of held.given) {
+					let now = held.providers.find(grant => grant.provider === provider)?.placeholder;
+					if (now && now !== given) text = text.replaceAll(given, now);
+				}
+				return text;
+			};
 			let headers = new Headers();
 			for (let [name, value] of request.headers) {
-				if (!HOP.has(name) && name !== AI_LAUNCH_HEADER) headers.set(name, value);
+				if (!HOP.has(name) && name !== AI_LAUNCH_HEADER) headers.set(name, current(value));
 			}
 			headers.set(AI_LAUNCH_HEADER, held.launch);
 			headers.set("accept-encoding", "identity");
@@ -163,7 +207,7 @@ export function startAiRelay(options: { fetch?: typeof fetch } = {}): AiRelay {
 			}
 			let answer: Response;
 			try {
-				answer = await send(`${target}${url.search}`, {
+				answer = await send(`${target}${current(url.search)}`, {
 					method: request.method,
 					headers,
 					...(request.method === "GET" || request.method === "HEAD"
@@ -177,6 +221,11 @@ export function startAiRelay(options: { fetch?: typeof fetch } = {}): AiRelay {
 			}
 			let code = held.told ? undefined : await endRefusal(answer);
 			if (code && await (held.asking ??= over(held, code).finally(() => held.asking = undefined))) {
+				// A launch that only reached its deadline is being renewed: the run goes on.
+				if (lapsed()) {
+					await answer.body?.cancel();
+					return renewing();
+				}
 				if (!held.told) {
 					held.told = true;
 					held.ended?.();
@@ -192,15 +241,29 @@ export function startAiRelay(options: { fetch?: typeof fetch } = {}): AiRelay {
 	let host = `127.0.0.1:${server.port}`;
 	return {
 		host,
-		open(launch, providers, ended) {
+		open(launch, providers, ended, expiresAt) {
 			let key = randomBytes(32).toString("base64url");
-			launches.set(key, { launch, providers, ...(ended ? { ended } : {}), told: false });
+			let held: Held = {
+				launch,
+				providers,
+				given: new Map(providers.map(grant => [grant.provider, grant.placeholder])),
+				...(expiresAt !== undefined ? { expiresAt } : {}),
+				...(ended ? { ended } : {}),
+				told: false,
+			};
+			launches.set(key, held);
 			let base = `http://${host}/${key}`;
 			return {
 				baseUrls: Object.fromEntries(
 					providers.map(grant => [grant.provider, `${base}/${grant.provider}`]),
 				),
 				catalogUrl: `${base}/models.dev`,
+				replace(next, nextProviders, nextExpiresAt) {
+					held.launch = next;
+					held.providers = nextProviders;
+					if (nextExpiresAt === undefined) delete held.expiresAt;
+					else held.expiresAt = nextExpiresAt;
+				},
 				close: () => void launches.delete(key),
 			};
 		},

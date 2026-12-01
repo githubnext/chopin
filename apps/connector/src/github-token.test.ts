@@ -10,6 +10,7 @@ import {
 	githubRefusal,
 	GitHubRefused,
 	githubToken,
+	githubWithdrawn,
 	inheritsGitHub,
 	withoutGitHub,
 } from "./github-token";
@@ -182,6 +183,117 @@ test("a token that expires without a renewal is removed, and what used it hears 
 		await github.stop();
 	} finally {
 		server.stop();
+		await rm(folder, { recursive: true, force: true });
+	}
+});
+
+test("a build's token outlives a Chopin it can't reach: past its expiry nothing pushes with it, and the next renewal writes one again", async () => {
+	let renewed = `ghs_${"E".repeat(36)}`;
+	let answers = [
+		issued(`ghs_${"D".repeat(36)}`, Date.now() + 150),
+		...Array.from({ length: 4 }, () => () => new Response("unavailable", { status: 503 })),
+		issued(renewed),
+	];
+	let server = chopin(answers);
+	let folder = await mkdtemp(join(tmpdir(), "chopin-github-keep-"));
+	try {
+		let github = await githubToken({
+			url: server.url,
+			machine: MACHINE,
+			repository: "org/repo",
+			purpose: "run",
+			run: "run-1",
+			folder,
+			renewBeforeMs: 100,
+			keepTrying: true,
+			retryMs: 20,
+		});
+		let gone = false;
+		for (let i = 0; i < 300; i++) {
+			gone ||= !existsSync(github.file);
+			if (existsSync(github.file) && (await readFile(github.file, "utf8")).trim() === renewed) {
+				break;
+			}
+			await Bun.sleep(10);
+		}
+		// The expired token was taken away while Chopin was out of reach, and the run went on.
+		expect(gone).toBe(true);
+		expect(github.expired.aborted).toBe(false);
+		expect((await readFile(github.file, "utf8")).trim()).toBe(renewed);
+		expect(await readFile(join(github.config, "hosts.yml"), "utf8")).toContain(renewed);
+		expect(server.asked.length).toBe(6);
+		await github.stop();
+	} finally {
+		server.stop();
+		await rm(folder, { recursive: true, force: true });
+	}
+});
+
+test("a build's token Chopin refuses to renew for good stops the build, saying why", async () => {
+	let server = chopin([
+		issued(`ghs_${"F".repeat(36)}`, Date.now() + 150),
+		() => Response.json({ error: "repository-forbidden", message: "refused" }, { status: 403 }),
+	]);
+	let folder = await mkdtemp(join(tmpdir(), "chopin-github-withdrawn-"));
+	try {
+		let github = await githubToken({
+			url: server.url,
+			machine: MACHINE,
+			repository: "org/repo",
+			purpose: "run",
+			run: "run-1",
+			folder,
+			renewBeforeMs: 100,
+			keepTrying: true,
+		});
+		for (let i = 0; i < 300 && !github.expired.aborted; i++) await Bun.sleep(10);
+		expect((github.expired.reason as Error).message).toBe(
+			githubWithdrawn("org/repo", "repository-forbidden"),
+		);
+		expect(existsSync(github.file)).toBe(false);
+		await github.stop();
+	} finally {
+		server.stop();
+		await rm(folder, { recursive: true, force: true });
+	}
+});
+
+test("a renewal on its way when the build ends writes nothing", async () => {
+	let release!: () => void;
+	let held = new Promise<void>(resolve => release = resolve);
+	let calls = 0;
+	let server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(request) {
+			await request.json();
+			if (++calls === 1) return issued(`ghs_${"G".repeat(36)}`, Date.now() + 120)();
+			await held;
+			return issued(`ghs_${"H".repeat(36)}`)();
+		},
+	});
+	let folder = await mkdtemp(join(tmpdir(), "chopin-github-stop-"));
+	try {
+		let github = await githubToken({
+			url: `http://127.0.0.1:${server.port}`,
+			machine: MACHINE,
+			repository: "org/repo",
+			purpose: "run",
+			run: "run-1",
+			folder,
+			renewBeforeMs: 100,
+			keepTrying: true,
+		});
+		for (let i = 0; i < 100 && calls < 2; i++) await Bun.sleep(10);
+		expect(calls).toBe(2);
+		await github.stop();
+		release();
+		await Bun.sleep(50);
+		expect(existsSync(github.file)).toBe(false);
+		expect(github.secrets()).toEqual([`ghs_${"G".repeat(36)}`]);
+	} finally {
+		release();
+		server.stop(true);
 		await rm(folder, { recursive: true, force: true });
 	}
 });

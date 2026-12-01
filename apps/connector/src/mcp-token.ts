@@ -1,11 +1,23 @@
 import { rename, rm, writeFile } from "node:fs/promises";
-import { classifyConnectorError, machineMcpToken } from "./machine";
+import { classifyConnectorError, errorCode, machineMcpToken } from "./machine";
 import { transient } from "./reconnect";
 
 /** A run's token for Chopin's tools lasts an hour; it is replaced 10 minutes before that ends. */
 export const RENEW_MCP_BEFORE_MS = 10 * 60_000;
 /** How soon a renewal that failed for want of a connection is tried again. */
 const RETRY_MS = 30_000;
+/**
+ * How soon a run asks again after Chopin refused its token for a reason that isn't the run being
+ * over: a run lasts as long as its work does, and its tools come back once Chopin hands one out.
+ */
+const REFUSED_RETRY_MS = 5 * 60_000;
+/** Refusals that mean the run asking is over, so nothing it asks again could change them. */
+const OVER = new Set([
+	"run-unknown",
+	"credential-invalid",
+	"machine-revoked",
+	"machine-reauthorize",
+]);
 /** How long one request for a token may go unanswered. */
 const REQUEST_MS = 15_000;
 /** How many of the tokens handed out are remembered, to mask wherever one is printed. */
@@ -31,8 +43,9 @@ export type McpTokenFile = {
  * or the launch's own credential. Minted from the launch's credential (`credential`), written to
  * `file` (mode 0600) and replaced before it expires: a run's on its own schedule, a Planner's
  * whenever its credential is renewed (`renew`), as it lasts no longer than that. Chopin refusing
- * one deletes the file, so the tools refuse too, but the launch goes on; one out of reach is tried
- * again, and its token is deleted once it has expired.
+ * one deletes the file, so the tools refuse too, but the launch goes on, and a run asks again later
+ * unless the refusal says the run is over; one out of reach is tried again, and its token is deleted
+ * once it has expired.
  */
 export async function mcpTokenFile(options: {
 	url: string;
@@ -43,6 +56,7 @@ export async function mcpTokenFile(options: {
 	scheduled: boolean;
 	renewBeforeMs?: number;
 	retryMs?: number;
+	refusedRetryMs?: number;
 }): Promise<McpTokenFile> {
 	let { file } = options;
 	let seen: string[] = [];
@@ -80,7 +94,9 @@ export async function mcpTokenFile(options: {
 				await save(next.token);
 				expires = next.expiresAt;
 				if (options.scheduled) {
-					schedule(next.expiresAt - Date.now() - (options.renewBeforeMs ?? RENEW_MCP_BEFORE_MS));
+					// Renewed before it expires, or halfway through its life when that is sooner.
+					let left = next.expiresAt - Date.now();
+					schedule(left - Math.min(options.renewBeforeMs ?? RENEW_MCP_BEFORE_MS, left / 2));
 				}
 			} catch (error) {
 				if (stopped) return;
@@ -91,6 +107,10 @@ export async function mcpTokenFile(options: {
 				} else {
 					clearTimeout(timer);
 					await rm(file, { force: true });
+					let code = errorCode(error);
+					if (options.scheduled && !(code && OVER.has(code))) {
+						schedule(options.refusedRetryMs ?? REFUSED_RETRY_MS);
+					}
 				}
 			}
 		})();

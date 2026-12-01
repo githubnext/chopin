@@ -1,6 +1,7 @@
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
+	classifyConnectorError,
 	errorCode,
 	GITHUB_REFUSALS,
 	type GitHubAccount,
@@ -12,6 +13,8 @@ import {
 export const RENEW_BEFORE_MS = 25 * 60_000;
 /** How soon a renewal that failed is tried again, until the token expires. */
 const RETRY_MS = 60_000;
+/** The longest a run waits between renewals that keep failing for a reason that may pass. */
+const RETRY_MAX_MS = 5 * 60_000;
 
 /**
  * Why a launch got no GitHub token from Chopin, said so the person knows which repository and what
@@ -53,6 +56,25 @@ export function githubExpired(repository: string) {
 	return `The GitHub token for ${repository} expired and Chopin couldn't renew it, so this stopped.`;
 }
 
+/** Said when Chopin refused for good to renew a running build's GitHub token, and it was stopped. */
+export function githubWithdrawn(repository: string, code: string) {
+	switch (code) {
+		case "repository-forbidden":
+		case "starter-cannot-push":
+			return `Chopin stopped renewing this build's GitHub token for ${repository}: whoever it is `
+				+ `for can no longer push there, so it stopped. Ask for write access, then build again.`;
+		case "app-cannot-push":
+			return `Chopin stopped renewing this build's GitHub token for ${repository}: Chopin's GitHub `
+				+ "App can no longer write there, so it stopped.";
+		case "revoked":
+			return `This machine was disconnected from Chopin, so the GitHub token for ${repository} `
+				+ "can't be renewed and this build stopped.";
+		default:
+			return `Chopin stopped renewing this build's GitHub token for ${repository} (${code}), so it `
+				+ "stopped.";
+	}
+}
+
 export type GitHubToken = {
 	/** The token as first handed out, and when it expires (ms). */
 	token: string;
@@ -65,7 +87,11 @@ export type GitHubToken = {
 	identity: GitHubAccount;
 	/** The person the work is for, when Chopin names one. */
 	starter?: GitHubAccount;
-	/** Aborted, with `githubExpired`, once the token lapsed without a renewal. */
+	/**
+	 * Aborted once the token can't be had any more: with `githubExpired` when it lapsed without a
+	 * renewal, or, for a token that keeps trying, only when Chopin refused a renewal for good, with
+	 * the refusal's words.
+	 */
 	expired: AbortSignal;
 	/** Every token handed out so far, to mask wherever they might be printed. */
 	secrets(): string[];
@@ -101,6 +127,12 @@ const GH_CONFIG = ['version: "1"', "git_protocol: https", "prompt: disabled", ""
  * `renewBeforeMs` before it expires for as long as it lasts. A refusal rejects with
  * `GitHubRefused`; any other failure rejects as it came. Once a token expires without a renewal,
  * both are removed and `expired` aborts, so what used it stops instead of failing on its own.
+ *
+ * With `keepTrying`, as a build's run asks, a renewal that fails for a reason that may pass (Chopin
+ * or GitHub out of reach, a restart) never ends what uses the token, however long it lasts: the
+ * expired token is removed, so nothing pushes with it, and the renewal is tried again more slowly
+ * each time until a new token is written. Only a refusal Chopin gives for good, or this machine
+ * being revoked, aborts `expired`.
  */
 export async function githubToken(
 	options: GitHubGrantRequest & {
@@ -108,6 +140,8 @@ export async function githubToken(
 		machine: string;
 		folder: string;
 		renewBeforeMs?: number;
+		keepTrying?: boolean;
+		retryMs?: number;
 	},
 ): Promise<GitHubToken> {
 	let { folder, repository } = options;
@@ -117,9 +151,11 @@ export async function githubToken(
 		...(options.run ? { run: options.run } : {}),
 		...(options.document ? { document: options.document } : {}),
 	};
+	/** Aborted by `stop`, so a renewal on its way when the run ends mints nothing anyone keeps. */
+	let asking = new AbortController();
 	let ask = async () => {
 		try {
-			return await machineGitHubToken(options.url, options.machine, request);
+			return await machineGitHubToken(options.url, options.machine, request, asking.signal);
 		} catch (error) {
 			let code = errorCode(error);
 			if (code && GITHUB_REFUSALS.has(code)) throw new GitHubRefused(code, repository);
@@ -139,6 +175,11 @@ export async function githubToken(
 		await put(file, `${token}\n`);
 		await put(join(config, "hosts.yml"), ghHosts(token, first.identity.login));
 	};
+	/** Removes the token where git and gh read it, keeping gh's configuration for the next one. */
+	let forget = async () => {
+		await rm(file, { force: true });
+		await rm(join(config, "hosts.yml"), { force: true });
+	};
 	await mkdir(config, { recursive: true, mode: 0o700 });
 	await put(join(config, "config.yml"), GH_CONFIG);
 	await save(first.token);
@@ -146,13 +187,17 @@ export async function githubToken(
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let renewing: Promise<void> | undefined;
 	let stopped = false;
+	let failures = 0;
+	let retryMs = options.retryMs ?? RETRY_MS;
 	let remove = async () => {
 		await rm(file, { force: true });
 		await rm(config, { recursive: true, force: true });
 	};
 	let schedule = (expiresAt: number, delay?: number) => {
 		if (stopped) return;
-		let wait = delay ?? expiresAt - Date.now() - (options.renewBeforeMs ?? RENEW_BEFORE_MS);
+		// Renewed `renewBeforeMs` before it expires, or halfway through its life when that is shorter.
+		let left = expiresAt - Date.now();
+		let wait = delay ?? left - Math.min(options.renewBeforeMs ?? RENEW_BEFORE_MS, left / 2);
 		timer = setTimeout(
 			() => renewing = renew(expiresAt),
 			Math.min(Math.max(wait, 0), 2 ** 31 - 1),
@@ -163,17 +208,33 @@ export async function githubToken(
 		try {
 			let next = await ask();
 			if (stopped) return;
+			failures = 0;
 			seen.push(next.token);
 			await save(next.token);
 			schedule(next.expiresAt);
 		} catch (error) {
 			if (stopped) return;
+			let final = error instanceof GitHubRefused || classifyConnectorError(error) === "revoked";
+			if (options.keepTrying && !final) {
+				// Nothing pushes with a token past its expiry, and the run goes on: the next renewal
+				// writes a token again.
+				if (Date.now() >= expiresAt) await forget();
+				let wait = Math.min(retryMs * 2 ** failures++, RETRY_MAX_MS);
+				schedule(expiresAt, Date.now() < expiresAt ? Math.min(wait, expiresAt - Date.now()) : wait);
+				return;
+			}
 			// A refusal is final, and once the token has expired a stale one would only fail: what
 			// used it is stopped rather than left to fail on its own.
-			if (error instanceof GitHubRefused || Date.now() >= expiresAt) {
+			if (final || Date.now() >= expiresAt) {
 				await remove();
-				lapsed.abort(new Error(githubExpired(repository)));
-			} else schedule(expiresAt, Math.min(RETRY_MS, expiresAt - Date.now()));
+				lapsed.abort(
+					new Error(
+						options.keepTrying
+							? githubWithdrawn(repository, error instanceof GitHubRefused ? error.code : "revoked")
+							: githubExpired(repository),
+					),
+				);
+			} else schedule(expiresAt, Math.min(retryMs, expiresAt - Date.now()));
 		}
 	};
 	schedule(first.expiresAt);
@@ -189,6 +250,7 @@ export async function githubToken(
 		async stop() {
 			stopped = true;
 			clearTimeout(timer);
+			asking.abort();
 			// A renewal still writing the file finishes before it goes.
 			await renewing;
 			await remove();
