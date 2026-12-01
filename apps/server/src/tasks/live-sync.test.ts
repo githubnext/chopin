@@ -136,8 +136,12 @@ async function harness(
 				available.filter(item =>
 					serves(item, repositoryId) && (owner === undefined || item.owner === owner)
 				),
-			assign: (connectionId, documentId) => assignments.set(connectionId, documentId),
-			assigned: connectionId => assignments.get(connectionId),
+			// Each machine here runs one build at a time.
+			take: (connectionId, documentId) => {
+				if (!assignments.has(connectionId)) assignments.set(connectionId, documentId);
+			},
+			room: connectionId => !assignments.has(connectionId),
+			holding: (connectionId, documentId) => assignments.get(connectionId) === documentId,
 		},
 		classifier: {
 			classify: async delta => {
@@ -458,7 +462,7 @@ describe("living-document sync", () => {
 		await close(plan);
 	});
 
-	it("does not take a connection that holds another document's build", async () => {
+	it("does not take a machine whose only slot another document's build holds", async () => {
 		let { plan, assignments, queued, edit, advance } = await harness();
 		assignments.set("laptop", crypto.randomUUID());
 		edit();

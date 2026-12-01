@@ -586,8 +586,12 @@ export const TOOLS: Tool[] = [
 			+ "When no current graph exists for the revision and `draftIfNeeded` is true (default), "
 			+ "asks the Planner to draft tasks and auto-queues the build once saved (refusing with "
 			+ "`graph-required` when the Planner is busy mid-turn so a Planner calls "
-			+ "`edit_implementation_graph` first). Returns `already-building` idempotently when the "
-			+ "caller already has an active build for the revision.",
+			+ "`edit_implementation_graph` first). Returns `started` when the build holds a slot on "
+			+ "its machine, or `queued` with its `position` in line and the `machine` when every slot "
+			+ "is taken (a machine runs as many builds at once as its owner allows; a queued build "
+			+ "starts by itself as one finishes). Returns `already-building` idempotently when the "
+			+ "caller already has an active build for the revision, with `position` and `machine` "
+			+ "while it waits.",
 		inputSchema: {
 			type: "object",
 			properties: {

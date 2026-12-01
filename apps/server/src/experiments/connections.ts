@@ -85,6 +85,9 @@ export type Grant = {
 	run?: { id: string; documentId: string; generation: number; kind?: "implementation" | "rebuild" };
 };
 
+/** A document whose build waits for a slot, and when the build was asked for, in milliseconds. */
+type Waiting = { documentId: string; at: number };
+
 /** A connector that stops polling is forgotten this long after it was last heard from. */
 const CONNECTION_MS = 90_000;
 /** Connectors poll at least every 20 seconds while idle and heartbeat every 10 while working. */
@@ -169,9 +172,13 @@ export class Connections {
 	/** How many times each machine's polls were woken for it (`wakeMachine`). */
 	#machineWakes = new Map<string, number>();
 	#released = false;
-	#builds = new Map<string, string>();
-	/** Documents whose builds wait behind a connection's current one, first queued first. */
-	#queued = new Map<string, string[]>();
+	/**
+	 * Each paired machine's builds, by machine: the documents whose builds hold one of its slots,
+	 * running or for its connector to claim, in the order they got one, and those waiting for one,
+	 * earliest asked for first (ones asked for in the same millisecond in the order they came).
+	 * Which of the machine's connections a build is bound to is the build's own `connectionId`.
+	 */
+	#slots = new Map<string, { held: string[]; waiting: Waiting[] }>();
 	#used = new Map<string, string>();
 	/** Each person's machine for a document, keyed by document and person; none is automatic. */
 	#choices = new Map<string, string>();
@@ -333,6 +340,8 @@ export class Connections {
 		let token = randomBytes(32).toString("base64url");
 		this.#connections.set(connection.id, connection);
 		this.#opened.set(connection.id, this.now());
+		// A machine that had no live connection starts what waited for it, as this one says it may.
+		this.#promote(machine.id);
 		this.#about.set(machine.id, about);
 		this.#tokens.set(fingerprint(token), { connectionId: connection.id });
 		return { connection, token };
@@ -403,47 +412,142 @@ export class Connections {
 			&& (owner === undefined || value.owner === owner)
 		).sort((a, b) => b.expiresAt - a.expiresAt);
 	}
-	/** Remember which document holds the build a connection was last given. */
-	assign(connectionId: string, documentId: string) {
-		if (this.#connections.has(connectionId)) this.#builds.set(connectionId, documentId);
+	/**
+	 * How many builds a connection's machine runs at once, as its connector last reported; one for a
+	 * connector that reports none, which runs one at a time.
+	 */
+	slots(connectionId: string) {
+		return this.#connections.get(connectionId)?.about?.resources?.applied?.builds ?? 1;
 	}
-	assigned(connectionId: string) {
-		return this.#builds.get(connectionId);
-	}
-	/** Queue a document's build behind the other document's build a connection holds. */
-	enqueue(connectionId: string, documentId: string) {
-		if (!this.#connections.has(connectionId) || this.#builds.get(connectionId) === documentId) {
-			return;
-		}
-		let queue = this.#queued.get(connectionId) ?? [];
-		if (!queue.includes(documentId)) this.#queued.set(connectionId, [...queue, documentId]);
-	}
-	/** Documents whose builds wait for this connection, in the order they will start. */
-	queued(connectionId: string): string[] {
-		return [...(this.#queued.get(connectionId) ?? [])];
+	/** The builds of a connection's machine. */
+	#machineSlots(connectionId: string) {
+		let machineId = this.#connections.get(connectionId)?.machineId;
+		return machineId === undefined ? undefined : this.#slots.get(machineId);
 	}
 	/**
-	 * Forget a finished, deleted, or unreachable build so it cannot strand the connection. The
-	 * next document queued behind it takes its place, and the connector is woken to claim it.
+	 * The documents whose builds hold a slot on a connection's machine: running, or for its
+	 * connector to claim next.
 	 */
-	release(connectionId: string, documentId: string) {
-		let queue = this.#queued.get(connectionId) ?? [];
-		if (this.#builds.get(connectionId) === documentId) {
-			let [next, ...rest] = queue;
-			if (next === undefined) {
-				this.#builds.delete(connectionId);
-				return;
-			}
-			this.#builds.set(connectionId, next);
-			if (rest.length) this.#queued.set(connectionId, rest);
-			else this.#queued.delete(connectionId);
-			let connection = this.#connections.get(connectionId);
-			if (connection) this.wakeConnection(connection);
-			return;
+	heldBy(connectionId: string): string[] {
+		return [...(this.#machineSlots(connectionId)?.held ?? [])];
+	}
+	holding(connectionId: string, documentId: string) {
+		return this.#machineSlots(connectionId)?.held.includes(documentId) ?? false;
+	}
+	/** Documents whose builds wait for a slot on a connection's machine, in the order they start. */
+	queued(connectionId: string): string[] {
+		return (this.#machineSlots(connectionId)?.waiting ?? []).map(waiting => waiting.documentId);
+	}
+	/** Whether a live connection's machine has a slot for another build. */
+	room(connectionId: string) {
+		let connection = this.get(connectionId);
+		return !!connection
+			&& (this.#slots.get(connection.machineId)?.held.length ?? 0)
+				< this.#capacity(connection.machineId);
+	}
+	/**
+	 * Give a live connection's machine a document's build, asked for at `at`: it waits in line by when
+	 * it was asked for, and holds a slot as soon as every build asked for before it has one, at once
+	 * when there is room. Says whether it holds a slot or waits; nothing for a connection that is gone.
+	 * A restart forgets every slot and the line: builds come back as their documents are seen again,
+	 * so a build asked for after the restart may start before an older one that comes back later.
+	 */
+	take(connectionId: string, documentId: string, at = this.now()): "held" | "queued" | undefined {
+		let connection = this.get(connectionId);
+		if (!connection) return undefined;
+		this.#unplace(documentId, connection.machineId);
+		let slots = this.#slots.get(connection.machineId) ?? { held: [], waiting: [] };
+		this.#slots.set(connection.machineId, slots);
+		if (
+			!slots.held.includes(documentId)
+			&& !slots.waiting.some(waiting => waiting.documentId === documentId)
+		) {
+			let after = slots.waiting.findIndex(waiting => waiting.at > at);
+			let entry = { documentId, at };
+			if (after < 0) slots.waiting.push(entry);
+			else slots.waiting.splice(after, 0, entry);
+			this.#promote(connection.machineId);
 		}
-		let rest = queue.filter(id => id !== documentId);
-		if (rest.length) this.#queued.set(connectionId, rest);
-		else this.#queued.delete(connectionId);
+		return slots.held.includes(documentId) ? "held" : "queued";
+	}
+	/**
+	 * A build that is running on a connection's machine holds a slot there, whatever the count: it
+	 * already runs. Its renewals say so again after a restart, which forgot every slot.
+	 */
+	hold(connectionId: string, documentId: string) {
+		let connection = this.#connections.get(connectionId);
+		if (!connection) return;
+		this.#unplace(documentId, connection.machineId);
+		let slots = this.#slots.get(connection.machineId) ?? { held: [], waiting: [] };
+		this.#slots.set(connection.machineId, slots);
+		slots.waiting = slots.waiting.filter(waiting => waiting.documentId !== documentId);
+		if (!slots.held.includes(documentId)) slots.held.push(documentId);
+	}
+	/**
+	 * Forget a document's finished, deleted or unreachable build, on whichever machine it was, so it
+	 * cannot strand a slot. The builds waiting there take the slot it frees, earliest asked for first,
+	 * and their connections are woken to claim them.
+	 */
+	release(documentId: string) {
+		this.#unplace(documentId);
+	}
+	/**
+	 * Take a document's build off every machine but `keep`, as a document has one build at a time:
+	 * the slot it frees goes to what waits there.
+	 */
+	#unplace(documentId: string, keep?: string) {
+		for (let [machineId, slots] of this.#slots) {
+			if (machineId === keep) continue;
+			let held = slots.held.filter(id => id !== documentId);
+			let waiting = slots.waiting.filter(value => value.documentId !== documentId);
+			if (held.length === slots.held.length && waiting.length === slots.waiting.length) continue;
+			slots.held = held;
+			slots.waiting = waiting;
+			this.#promote(machineId);
+			if (!slots.held.length && !slots.waiting.length) this.#slots.delete(machineId);
+		}
+	}
+	/**
+	 * Its connector reported how many builds it runs at once again. More start what waits at once;
+	 * fewer only hold back what waits, and never take a slot from a build that holds one.
+	 */
+	resized(connectionId: string) {
+		let connection = this.#connections.get(connectionId);
+		if (connection) this.#promote(connection.machineId);
+	}
+	/**
+	 * Where a document's build stands on a connection's machine: whether it holds a slot, how many
+	 * builds wait ahead of it while it waits, and the documents whose builds hold the machine's slots.
+	 */
+	place(connectionId: string, documentId: string) {
+		let slots = this.#machineSlots(connectionId);
+		let ahead = slots?.waiting.findIndex(waiting => waiting.documentId === documentId) ?? -1;
+		return {
+			held: slots?.held.includes(documentId) ?? false,
+			...(ahead >= 0 ? { ahead } : {}),
+			holding: [...(slots?.held ?? [])],
+		};
+	}
+	/** How many builds a machine runs at once, as the connection its connector polls on reports. */
+	#capacity(machineId: string) {
+		let newest = this.newest(machineId);
+		return newest ? this.slots(newest.id) : 0;
+	}
+	/**
+	 * Start what waits on a machine while fewer builds hold its slots than it runs at once: the
+	 * earliest asked for first. Builds already holding a slot keep it, whatever the count.
+	 */
+	#promote(machineId: string) {
+		let slots = this.#slots.get(machineId);
+		if (!slots) return;
+		let capacity = this.#capacity(machineId);
+		let started = false;
+		while (slots.held.length < capacity && slots.waiting.length) {
+			slots.held.push(slots.waiting.shift()!.documentId);
+			started = true;
+		}
+		let newest = started ? this.newest(machineId) : undefined;
+		if (newest) this.wakeConnection(newest);
 	}
 	/** Remember the connection that last ran work for a document, to prefer it next time. */
 	use(documentId: string, connectionId: string) {
@@ -616,6 +720,10 @@ export class Connections {
 			this.#runs.delete(old);
 		}
 	}
+	/** A build was offered for a document, so its claim finds the document without naming it. */
+	offered(buildId: string, documentId: string) {
+		this.#remember(buildId, documentId);
+	}
 	/** The document of a run this process handed out, whichever connection holds it now. */
 	runDocument(id: string) {
 		return this.#runs.get(id);
@@ -628,15 +736,12 @@ export class Connections {
 		return this.#connections.has(id) || this.#ended.has(id);
 	}
 	/**
-	 * Move a run from one connection of a machine to a newer one of the same machine: its document's
-	 * assignment, and the run credential the agent holds, which keeps working once the old
-	 * connection ends.
+	 * Move a run from one connection of a machine to a newer one of the same machine: the run
+	 * credential the agent holds, which keeps working once the old connection ends. It keeps its slot
+	 * on the machine.
 	 */
 	rebind(from: string, to: Connection, documentId: string, runId: string) {
-		if (this.#builds.get(from) === documentId) this.#builds.delete(from);
-		// Ending the old MCP session already removed its assignment. One the new connection holds
-		// for another document is that document's, and stays.
-		if (this.#builds.get(to.id) === undefined) this.assign(to.id, documentId);
+		this.hold(to.id, documentId);
 		if (this.#used.get(documentId) === from) this.#used.set(documentId, to.id);
 		for (let [key, token] of this.#runTokens) {
 			if (!key.startsWith(`${from}:${runId}:`)) continue;
@@ -652,8 +757,6 @@ export class Connections {
 		this.#connections.delete(id);
 		this.#opened.delete(id);
 		if (connection) this.#ended.set(id, this.now());
-		this.#builds.delete(id);
-		this.#queued.delete(id);
 		for (let [document, used] of this.#used) if (used === id) this.#used.delete(document);
 		for (let key of this.#runTokens.keys()) {
 			if (key.startsWith(`${id}:`)) this.#runTokens.delete(key);
@@ -663,6 +766,20 @@ export class Connections {
 			this.wakeConnection(connection);
 			this.onEnded?.(connection);
 		}
+	}
+	/** When a connection this process knew ended, within the last hour. */
+	endedAt(id: string) {
+		return this.#ended.get(id);
+	}
+	/** The live connection of a machine that opened last, which its connector polls on now. */
+	newest(machineId: string) {
+		return this.machine(machineId).reduce<Connection | undefined>(
+			(found, value) =>
+				!found || (this.#opened.get(value.id) ?? 0) >= (this.#opened.get(found.id) ?? 0)
+					? value
+					: found,
+			undefined,
+		);
 	}
 	revokeMachine(machineId: string, code = "machine-revoked") {
 		for (let connection of this.#connections.values()) {

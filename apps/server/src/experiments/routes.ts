@@ -204,6 +204,7 @@ function resourcesLine(report: ResourcesReport | undefined) {
 				...AGENT_KINDS.flatMap(kind =>
 					applied.sizes ? [applied.sizes[kind].processors, applied.sizes[kind].memoryMib] : []
 				),
+				applied.builds ?? "",
 			]
 			: [],
 	].join();
@@ -1845,6 +1846,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// A connection is a good moment to read choices that could not be read before; its work
 		// waits for them either way.
 		await readChoices().catch(() => {});
+		// Builds waiting on its machine's earlier connections wait on this one now; the connection
+		// opens whatever happens to them, and the sweep tries again.
+		try {
+			await options.implementations?.()?.connected(machine.id);
+		} catch (error) {
+			console.error(`chopin: could not move the queued builds of machine ${machine.id} -`, error);
+		}
 		connections.wakeConnection(connection);
 		options.connected?.(anyRepository ? undefined : checkouts[0]!.repositoryId, machine.userId);
 		// A machine that can run Planners may be the one to start a document's now.
@@ -3071,6 +3079,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			return;
 		}
 		connection.about = { ...connection.about, resources: report };
+		// It may run more builds at once now, so builds waiting on the machine can start.
+		connections.resized(connection.id);
 	}
 	async function disconnect(connection: Connection) {
 		connections.revoke(connection.id);
@@ -3220,6 +3230,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return (await service.store.active()).filter(item =>
 			item.connectionId === connection.id && states.includes(item.state)
 		).sort((a, b) => a.createdAt - b.createdAt);
+	}
+	/**
+	 * The experiments in `states` on any live connection of a connection's machine: one still bound
+	 * to the connection its connector registered before runs on the same machine.
+	 */
+	async function machineWork(connection: Connection, states: string[]) {
+		let live = new Set(connections.machine(connection.machineId).map(value => value.id));
+		return (await service.store.active()).filter(item =>
+			item.connectionId !== undefined && live.has(item.connectionId) && states.includes(item.state)
+		);
 	}
 	route(
 		"GET",
@@ -3409,23 +3429,24 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				}
 				value = { ...control ?? { waiting: true }, ...told(connection, machine) };
 			} else if (name === "wait_for_work") {
-				// A build in an archived document cannot be claimed; its expiry fails it in the sweep.
+				// A build in an archived document is never offered; it waits, and is stopped with it.
 				let build = async () => {
-					let offered = await implementation!.waiting(connection);
-					let documentId = connections.assigned(connection.id);
-					let channel = offered && documentId
-						? await auth.storage.channels.get(documentId)
-						: undefined;
-					return channel && !channel.archivedAt ? offered : undefined;
+					for (let offered of await implementation!.offers(connection)) {
+						let channel = await auth.storage.channels.get(offered.documentId);
+						if (channel && !channel.archivedAt) return offered;
+					}
 				};
-				let queued = async () =>
-					await build()
-						?? (await implementation!.busy(connection)
-							? undefined
-							: (await work(connection, ["queued"])).map(item => ({
-								id: item.id,
-								kind: "experiment",
-							}))[0]);
+				// An experiment runs alone on its machine: none while a build holds a slot there or another
+				// experiment runs, which would refuse its claim.
+				let experiment = async () =>
+					await implementation!.busy(connection)
+						|| (await machineWork(connection, ["running", "publishing"])).length
+						? undefined
+						: (await work(connection, ["queued"])).map(item => ({
+							id: item.id,
+							kind: "experiment",
+						}))[0];
+				let queued = async () => await build() ?? await experiment();
 				let offered = await queued();
 				if (!offered && !untold(connection, machine)) {
 					await connections.wait(connection, request.signal, wakes);
@@ -3435,11 +3456,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				value = { ...offered ?? { waiting: true }, ...told(connection, machine) };
 			} else if (implementationRun || Object.hasOwn(implementationSchemas(false), name)) {
 				if (!implementation) fail("tool-forbidden");
-				let documentId = implementation.document(connection, grant, name, args);
+				let documentId = implementation.document(connection, grant, args);
 				let channel = documentId ? await target(caller, connection, documentId) : undefined;
 				if (name === "claim_implementation_build") {
 					value = await connections.locked(connection.id, async () => {
-						if ((await work(connection, ["running", "publishing"])).length) {
+						if ((await machineWork(connection, ["running", "publishing"])).length) {
 							fail("workspace-busy");
 						}
 						return implementation.call(connection, grant, name, args);
@@ -3459,8 +3480,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			} else if (name === "claim_experiment") {
 				let id = z.string().uuid().parse(args.id);
 				value = await connections.locked(connection.id, async () => {
-					let active = (await work(connection, ["running", "publishing"]))[0];
-					if (active && active.id !== id || await implementation?.busy(connection)) {
+					let active = await machineWork(connection, ["running", "publishing"]);
+					if (active.some(item => item.id !== id) || await implementation?.busy(connection)) {
 						fail("workspace-busy");
 					}
 					let offered = await service.store.get(id);

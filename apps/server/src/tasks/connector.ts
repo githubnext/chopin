@@ -29,6 +29,8 @@ export const RESTARTED = "Chopin restarted, so this build ended.";
 export const DISCONNECTED = "Your local agent disconnected.";
 /** The build's heartbeat stopped while its machine may still be connected. */
 export const UNRESPONSIVE = "Your local agent stopped responding.";
+/** A queued build whose document was archived before it started. */
+export const ARCHIVED = "The document was archived before this build started.";
 /** A queued build on a teammate's shared machine that stopped taking it. */
 export const WITHDRAWN =
 	"The machine stopped taking this build: it is no longer shared, its owner can no longer push to this repository, or another machine was chosen.";
@@ -48,6 +50,8 @@ export const RESUME_MS = 600_000;
  * within seconds of registering again.
  */
 export const RECONNECTED_MS = 60_000;
+/** The states of a build that holds or waits for a slot on its machine. */
+const ACTIVE = new Set(["queued", "starting", "running"]);
 
 export type WithPlan = <T>(id: string, action: (plan: Plan) => Promise<T>) => Promise<T>;
 
@@ -63,7 +67,8 @@ export function implementationSchemas(
 			wait_for_work: z.object({
 				planners: z.array(z.string().min(1).max(100)).max(64).optional(),
 			}).strict(),
-			claim_implementation_build: z.object({ id }).strict(),
+			// A connector that runs several builds at once names the document whose build it claims.
+			claim_implementation_build: z.object({ id, documentId: id.optional() }).strict(),
 			renew_implementation_build: z.object({
 				id,
 				documentId: id.optional(),
@@ -199,6 +204,8 @@ export function implementationConnector(
 		) => Promise<ReadonlyMap<string, PullRequestState>>;
 		/** Where a document was before it was renamed, as full URLs; its old addresses still resolve. */
 		earlierUrls?: (id: string) => Promise<string[]>;
+		/** Whether a document is archived, so a build still waiting for a slot in it never starts. */
+		archived?: (id: string) => Promise<boolean>;
 	} = {},
 ) {
 	let mayTake = options.mayTake
@@ -277,28 +284,91 @@ export function implementationConnector(
 		});
 		return operation;
 	};
-	/** The connection's current build; a finished one hands over to the next queued document. */
-	let pending = async (connection: Connection) => {
-		// Bounded by the queue: each pass releases one document.
+	/**
+	 * The builds holding a slot on a connection's machine that are still queued or running, in the
+	 * order they got one; a finished one gives its slot to the next build waiting there.
+	 */
+	let held = async (connection: Connection) => {
+		let builds: Array<{ documentId: string; build: BuildRequest }> = [];
+		let checked = new Set<string>();
+		// Bounded: each pass checks at least one document it had not, or ends.
 		for (let pass = 0; pass <= 100; pass++) {
-			let documentId = connections.assigned(connection.id);
-			if (!documentId) return undefined;
+			let next = connections.heldBy(connection.id).find(id => !checked.has(id));
+			if (next === undefined) break;
+			checked.add(next);
+			let build: BuildRequest | undefined;
 			try {
-				let build = await documentExists(documentId)
-					? await withPlan(documentId, async plan => {
-						let build = plan.builds.at(-1);
-						return build?.connectionId === connection.id && runner(build) === connection.owner
-							? build
-							: undefined;
-					})
+				build = await documentExists(next)
+					? await withPlan(next, async plan => plan.builds.at(-1))
 					: undefined;
-				if (build && ["queued", "starting", "running"].includes(build.state)) return build;
-				connections.release(connection.id, documentId);
 			} catch {
-				return undefined;
+				continue;
+			}
+			// A build that ended, or went to another machine, gives its slot here back.
+			if (
+				build && ACTIVE.has(build.state)
+				&& (build.machineId === undefined || build.machineId === connection.machineId)
+			) builds.push({ documentId: next, build });
+			else connections.release(next);
+		}
+		return builds;
+	};
+	/** The tracked documents whose builds wait on a machine, earliest asked for first. */
+	let queuedOn = async (machineId: string) => {
+		let found: Array<{ id: string; at: number }> = [];
+		for (let id of tracked) {
+			let build = await documentExists(id).then(
+				exists => exists ? withPlan(id, async plan => plan.builds.at(-1)) : undefined,
+				() => undefined,
+			).catch(() => undefined);
+			if (build?.state === "queued" && build.machineId === machineId) {
+				found.push({ id, at: Date.parse(build.createdAt) });
 			}
 		}
+		return found.sort((a, b) => a.at - b.at).map(value => value.id);
 	};
+	/**
+	 * Move a queued build whose connection is gone, or isn't its machine's newest, to the newest live
+	 * connection of its machine that may take it, in line by when it was asked for. Without one, it
+	 * waits as long as a running build's machine may come back, then ends as one would.
+	 */
+	let rehome = (id: string) =>
+		withPlan(id, async plan => {
+			let build = plan.builds.at(-1);
+			if (!build || build.state !== "queued") return;
+			let from = build.connectionId;
+			let newest = build.machineId ? connections.newest(build.machineId) : undefined;
+			if (newest?.id === from) return;
+			let target = newest && newest.owner === runner(build) && serves(newest, build.repositoryId)
+					&& (build.machineOwner === undefined || await mayTake(newest, build.user, id))
+				? newest
+				: undefined;
+			if (target) {
+				if (!await rebindBuild(plan, build.id, from, target.id)) return;
+				// The machine is the same: one holding a slot keeps it, one waiting keeps its place.
+				connections.take(target.id, id, Date.parse(build.createdAt));
+				connections.wakeConnection(target);
+				console.info(
+					`chopin: queued build ${build.id} of document ${id} moved from connection ${from} to `
+						+ `${target.id} of machine ${target.machineId}`,
+				);
+				return;
+			}
+			if (connections.get(from)) return;
+			let gone = connections.endedAt(from) ?? (connections.known(from) ? Date.now() : started);
+			if (Date.now() < gone + resumeMs) {
+				await renewQueued(plan, build.id);
+				return;
+			}
+			let error = !connections.known(from) ? RESTARTED : DISCONNECTED;
+			console.warn(
+				`chopin: queued build ${build.id} of document ${id} on connection ${from} of machine `
+					+ `${build.machineId ?? "unknown"} ended - ${error}`,
+			);
+			await reportBuild(plan, runner(build), from, build.id, { state: "failed", error });
+			connections.release(id);
+			tracked.delete(id);
+		});
 	let api = {
 		track(id: string) {
 			tracked.add(id);
@@ -332,6 +402,9 @@ export function implementationConnector(
 				tracked.add(plan.id);
 				if (connections.get(build.connectionId)) {
 					connections.adopt(token, build.connectionId, run);
+					if (["starting", "running"].includes(build.state)) {
+						connections.hold(build.connectionId, plan.id);
+					}
 					return;
 				}
 				if (build !== plan.builds.at(-1) || !["starting", "running"].includes(build.state)) {
@@ -340,20 +413,51 @@ export function implementationConnector(
 				if (resuming(build)) fail("unavailable", RESUMING);
 			});
 		},
-		async waiting(connection: Connection) {
-			let build = await pending(connection);
-			if (build?.state !== "queued") return undefined;
-			// A teammate's machine is offered the build only while it may still take it.
-			let documentId = connections.assigned(connection.id);
-			if (
-				build.machineOwner !== undefined
-				&& !(documentId && await mayTake(connection, build.user, documentId))
-			) return undefined;
-			return { id: build.id, kind: "implementation" as const };
+		/**
+		 * The builds a connection may claim now, in the order they got a slot: those holding one on its
+		 * machine that are still queued and bound to it, none while a prototype or investigation runs
+		 * on the machine. Each names its document, so a connector running several builds says which
+		 * one it claims.
+		 */
+		async offers(connection: Connection) {
+			// A prototype or investigation still bound to the machine's earlier connection runs there too.
+			for (let value of connections.machine(connection.machineId)) {
+				if (await prototyping?.(value.id)) return [];
+			}
+			let offers: Array<{ id: string; kind: "implementation"; documentId: string }> = [];
+			for (let { documentId, build } of await held(connection)) {
+				if (
+					build.state !== "queued" || build.connectionId !== connection.id
+					|| runner(build) !== connection.owner
+				) continue;
+				// A teammate's machine is offered the build only while it may still take it.
+				if (
+					build.machineOwner !== undefined && !await mayTake(connection, build.user, documentId)
+				) {
+					continue;
+				}
+				connections.offered(build.id, documentId);
+				offers.push({ id: build.id, kind: "implementation", documentId });
+			}
+			return offers;
 		},
+		/** Whether any build still queued or running holds a slot on a connection's machine. */
 		async busy(connection: Connection) {
-			let build = await pending(connection);
-			return !!build && ["queued", "starting", "running"].includes(build.state);
+			return (await held(connection)).length > 0;
+		},
+		/** Whether a connection's machine has a slot for another build, once finished ones gave theirs. */
+		async room(connection: Connection) {
+			await held(connection);
+			return connections.room(connection.id);
+		},
+		/** A machine's connection opened: queued builds of its older connections move to it. */
+		async connected(machineId: string) {
+			for (let id of await queuedOn(machineId)) await rehome(id).catch(() => {});
+		},
+		/** Move a document's queued build to its machine's newest connection, if its own is gone. */
+		settle(id: string) {
+			tracked.add(id);
+			return rehome(id).catch(() => {});
 		},
 		/**
 		 * Agents often send start_task, report_pr and complete_task in one parallel batch. Serializing
@@ -383,13 +487,12 @@ export function implementationConnector(
 		 * The document a connector call is about: its run credential's, the run this process handed
 		 * out under that build id, or the build its connection was given.
 		 */
-		document(connection: Connection, grant: Grant, name: string, args: Record<string, unknown>) {
-			let runId = typeof args.id === "string" && name !== "claim_implementation_build"
-				? args.id
-				: undefined;
+		document(connection: Connection, grant: Grant, args: Record<string, unknown>) {
+			let runId = typeof args.id === "string" ? args.id : undefined;
+			let holds = connections.heldBy(connection.id);
 			return grant.run?.documentId ?? args.documentId as string | undefined
 				?? (runId && connections.runDocument(runId))
-				?? connections.assigned(connection.id);
+				?? (holds.length === 1 ? holds[0] : undefined);
 		},
 		/** One connector call, unserialized. */
 		async invoke(
@@ -400,7 +503,7 @@ export function implementationConnector(
 		) {
 			let runId = grant.run?.id ?? (typeof args.id === "string" ? args.id : undefined);
 			let caller = `connection ${connection.id} of machine ${connection.machineId}`;
-			let documentId = api.document(connection, grant, name, args);
+			let documentId = api.document(connection, grant, args);
 			if (!documentId) {
 				// A build this process never handed out was claimed before Chopin restarted, which
 				// forgot every connection and run with it.
@@ -504,8 +607,6 @@ export function implementationConnector(
 					&& ["renew_implementation_build", "report_implementation_build"].includes(name)
 					&& ["starting", "running"].includes(build.state)
 					&& (restarted || build.expiresAt > Date.now())
-					// A connection already given another document's build is not this build's to take.
-					&& (connections.assigned(connection.id) ?? documentId) === documentId
 				) {
 					let from = build.connectionId;
 					if (await rebindBuild(plan, build.id, from, connection.id)) {
@@ -522,7 +623,7 @@ export function implementationConnector(
 				// none, and keeps resolving through the run this process handed out.
 				if (
 					!grant.run && args.documentId !== undefined
-					&& connections.assigned(connection.id) !== documentId
+					&& !connections.holding(connection.id, documentId)
 				) {
 					refuse("build-forbidden", build);
 				}
@@ -531,6 +632,8 @@ export function implementationConnector(
 					|| !serves(connection, build.repositoryId)
 					|| build.id !== (grant.run?.id ?? args.id)
 				) refuse("build-forbidden", build);
+				// A build that runs holds a slot on its machine, even after a restart forgot it.
+				if (["starting", "running"].includes(build.state)) connections.hold(connection.id, plan.id);
 				if (grant.run) {
 					let rebuild = build.kind === "rebuild";
 					if (
@@ -560,6 +663,9 @@ export function implementationConnector(
 						let result = await reportRebuild(plan, build.id, report.data);
 						if (result.kind === "refused") {
 							fail(result.reason, REFUSALS.report_rebuild?.[result.reason]?.advice);
+						}
+						if (!ACTIVE.has(plan.builds.at(-1)!.state)) {
+							connections.release(plan.id);
 						}
 						return { state: "stopped" };
 					}
@@ -591,6 +697,8 @@ export function implementationConnector(
 					return { state: result.kind };
 				}
 				if (name === "claim_implementation_build") {
+					// Only a build holding a slot on its machine starts; one still waiting is claimed later.
+					if (!connections.holding(connection.id, plan.id)) refuse("build-forbidden", build);
 					if (build.expiresAt <= Date.now()) fail("build-expired");
 					// A teammate's machine claims only while it may still take the requester's work.
 					if (build.machineOwner !== undefined && !await mayTake(connection, build.user, plan.id)) {
@@ -682,6 +790,8 @@ export function implementationConnector(
 						if (claim.kind !== "started") fail("build-claim-refused");
 					}
 					await reportBuild(plan, connection.owner, connection.id, build.id, report);
+					// Its slot goes to the next build waiting on the machine now, not at the next poll.
+					if (report.state !== "running") connections.release(plan.id);
 					// The machine's terminal and journal say how the build ended, as Chopin does.
 					let ending = report.state !== "running" && plan.graph
 						? buildEnding(
@@ -703,20 +813,21 @@ export function implementationConnector(
 				if (!await documentExists(id)) continue;
 				await withPlan(id, async plan => {
 					let build = plan.builds.at(-1);
+					// A queued build waits for its machine to connect again, as the sweep decides.
 					if (
-						build?.connectionId !== connectionId
-						|| !["queued", "starting", "running"].includes(build.state)
+						build?.connectionId !== connectionId || !["starting", "running"].includes(build.state)
 					) return;
 					await reportBuild(plan, runner(build), connectionId, build.id, {
 						state: "failed",
 						error: DISCONNECTED,
 					});
-					connections.release(connectionId, id);
+					connections.release(id);
 					tracked.delete(id);
 				});
 			}
 		},
 		async sweep() {
+			let homeless: Array<{ id: string; at: number }> = [];
 			for (let id of tracked) {
 				if (!await documentExists(id)) {
 					tracked.delete(id);
@@ -724,8 +835,8 @@ export function implementationConnector(
 				}
 				await withPlan(id, async plan => {
 					let build = plan.builds.at(-1);
-					if (!build || !["queued", "starting", "running"].includes(build.state)) {
-						if (build) connections.release(build.connectionId, id);
+					if (!build || !ACTIVE.has(build.state)) {
+						if (build) connections.release(id);
 						tracked.delete(id);
 						return;
 					}
@@ -738,18 +849,29 @@ export function implementationConnector(
 								state: "failed",
 								error: WITHDRAWN,
 							});
-							connections.release(held.id, id);
+							connections.release(id);
 							tracked.delete(id);
 							return;
 						}
 					}
-					// Queued behind another document's build on the same connection.
-					let behind = connections.assigned(build.connectionId) !== id
-						&& connections.queued(build.connectionId).includes(id);
-					if (
-						connected && build.state === "queued"
-						&& (behind || await prototyping?.(build.connectionId))
-					) {
+					if (build.state === "queued" && await options.archived?.(id)) {
+						await reportBuild(plan, runner(build), build.connectionId, build.id, {
+							state: "failed",
+							error: ARCHIVED,
+						});
+						connections.release(id);
+						tracked.delete(id);
+						return;
+					}
+					if (build.state === "queued") {
+						let newest = build.machineId ? connections.newest(build.machineId) : undefined;
+						if (!connected || newest && newest.id !== build.connectionId) {
+							homeless.push({ id, at: Date.parse(build.createdAt) });
+							return;
+						}
+						// It waits for a slot, or holds one its connector claims once it has room: its
+						// connection is live, so it keeps its place whatever it waits for.
+						connections.take(build.connectionId, id, Date.parse(build.createdAt));
 						await renewQueued(plan, build.id);
 						return;
 					}
@@ -773,11 +895,14 @@ export function implementationConnector(
 							state: "failed",
 							error,
 						});
-						connections.release(build.connectionId, id);
+						connections.release(id);
 						tracked.delete(id);
 					}
 				});
 			}
+			// Earliest asked for first, so they keep their order on the connection they move to.
+			homeless.sort((a, b) => a.at - b.at);
+			for (let { id } of homeless) await rehome(id).catch(() => {});
 		},
 	};
 	return api;

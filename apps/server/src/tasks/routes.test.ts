@@ -15,6 +15,7 @@ import { implementationStatus } from "./notifications";
 import { buildNotices } from "./build-notices";
 import { LiveSyncCoordinator } from "./live-sync";
 import { serves } from "../experiments/connections";
+import { DISCONNECTED } from "./connector";
 import { testLease } from "../storage/contract-support";
 import type { GitHub } from "../github/client";
 import type { HostedAuth } from "../auth/routes";
@@ -124,7 +125,6 @@ async function prepare(plan: Plan.Plan) {
 
 async function setup(
 	options: {
-		liveBuild?: boolean;
 		assess?: (id: string, revision: number) => void;
 		/** While set, reading the stored machine choices fails, as a locked table does. */
 		unreadable?: { locked: boolean };
@@ -231,7 +231,6 @@ async function setup(
 		experiments = current;
 		implementations = registerImplementationRoutes(router, auth, {
 			assess: options.assess,
-			liveBuild: options.liveBuild ?? false,
 			...(options.resumeMs === undefined ? {} : { resumeMs: options.resumeMs }),
 			connections: current.connections,
 			refuseOffline: current.refuseOffline,
@@ -336,6 +335,10 @@ async function reconnect(
 		cookie,
 	)).json();
 }
+function implementationPath(id: string) {
+	return `/api/channels/${id}/implementation`;
+}
+
 async function tool(
 	context: Awaited<ReturnType<typeof setup>>,
 	token: string,
@@ -409,7 +412,7 @@ test("the build owner can stop from the browser without losing reported pull req
 	expect((await context.call(path, { id: built.id })).status).toBe(200);
 	let snapshot = await (await context.call(context.path)).json();
 	expect(snapshot.build).toMatchObject({ state: "failed", error: "Stopped in Chopin." });
-	expect(context.experiments.connections.assigned(connection.id)).toBeUndefined();
+	expect(context.experiments.connections.heldBy(connection.id)).toEqual([]);
 	expect(context.plan.live).toBeUndefined();
 	// The stop ends the run the build claimed, which keeps what it reported and opens the document.
 	expect(Plan.implementationActive(context.plan)).toBe(false);
@@ -610,6 +613,7 @@ test("a paired workspace claims a browser build once and reports through run-sco
 	expect(await tool(context, connection.token, "wait_for_work")).toEqual({
 		id: built.id,
 		kind: "implementation",
+		documentId: context.plan.id,
 	});
 	let claim = await tool(context, connection.token, "claim_implementation_build", { id: built.id });
 	expect(claim.build.id).toBe(built.id);
@@ -983,8 +987,35 @@ test("investigations and implementations cannot execute on the same workspace to
 	await Plan.close(context.plan);
 });
 
-test("disconnect reconciles a pending build without automatic replay", async () => {
+test("a queued build waits for its machine to connect again after a disconnect, and moves to it", async () => {
 	let context = await setup();
+	let connection = await paired(context);
+	let built = await (await context.call(context.path, {
+		planRevision: 0,
+		graphVersion: 1,
+		graphRevision: 1,
+	})).json();
+	await tool(context, connection.token, "disconnect_workspace");
+	await context.implementations.sweep();
+	expect(context.plan.builds[0]).toMatchObject({
+		state: "queued",
+		connectionId: connection.connection.id,
+	});
+	let again = await reconnect(context, connection.machineToken);
+	expect(context.plan.builds[0]).toMatchObject({
+		state: "queued",
+		connectionId: again.connection.id,
+	});
+	expect(await tool(context, again.token, "wait_for_work")).toEqual({
+		id: built.id,
+		kind: "implementation",
+		documentId: context.plan.id,
+	});
+	await Plan.close(context.plan);
+});
+
+test("a queued build whose machine stays away ends without automatic replay", async () => {
+	let context = await setup({ resumeMs: 0 });
 	let connection = await paired(context);
 	await context.call(context.path, {
 		planRevision: 0,
@@ -992,7 +1023,8 @@ test("disconnect reconciles a pending build without automatic replay", async () 
 		graphRevision: 1,
 	});
 	await tool(context, connection.token, "disconnect_workspace");
-	expect(context.plan.builds[0].state).toBe("failed");
+	await context.implementations.sweep();
+	expect(context.plan.builds[0]).toMatchObject({ state: "failed", error: DISCONNECTED });
 	await context.implementations.sweep();
 	expect(context.plan.builds[0].state).toBe("failed");
 	expect(Plan.implementationActive(context.plan)).toBe(false);
@@ -1146,13 +1178,15 @@ test.each([false, true])(
 				}),
 			);
 			expect(ended?.status).toBe(204);
-			expect(context.experiments.connections.assigned(first.connection.id)).toBeUndefined();
+			expect(context.experiments.connections.heldBy(first.connection.id)).toEqual([]);
 			expect(context.plan.builds.at(-1)).toMatchObject({ state: "running" });
 			let second = await reconnect(context, first.machineToken);
 			let args = { id: built.id, ...(hinted ? { documentId: context.plan.id } : {}) };
 			expect(await tool(context, second.token, "renew_implementation_build", args))
 				.toEqual({ accepted: true });
-			expect(context.experiments.connections.assigned(second.connection.id)).toBe(context.plan.id);
+			expect(context.experiments.connections.heldBy(second.connection.id)).toEqual([
+				context.plan.id,
+			]);
 			expect(context.plan.builds.at(-1)).toMatchObject({
 				state: "running",
 				connectionId: second.connection.id,
@@ -1518,32 +1552,41 @@ test("a deleted document cannot block implementation recovery sweeps", async () 
 	await expect(context.implementations.sweep()).resolves.toBeUndefined();
 });
 
-test("a protocol 2 to 5 connector's unhinted calls resolve the build's document, not the connection's assignment", async () => {
+test("a protocol 2 to 5 connector's unhinted calls resolve the build's document, and a call naming a document whose build waits is refused", async () => {
 	let context = await setup();
+	let second = await openSiblingPlan(context, "# Second plan\n");
+	await prepare(second);
+	context.plans.set(second.id, second);
+	let review = { planRevision: 0, graphVersion: 1, graphRevision: 1 };
 	try {
 		let first = await paired(context);
-		let built = await (await context.call(context.path, {
-			planRevision: 0,
-			graphVersion: 1,
-			graphRevision: 1,
-		})).json();
+		let built = await (await context.call(context.path, review)).json();
 		await tool(context, first.token, "claim_implementation_build", { id: built.id });
-		// The connection's assignment now names another document, as when it queued behind one.
-		context.experiments.connections.assign(first.connection.id, "another-document");
+		// Another document's build waits for the machine's only slot.
+		let waiting = await (await context.call(`/api/channels/${second.id}/implementation`, review))
+			.json();
+		expect(context.experiments.connections.queued(first.connection.id)).toEqual([second.id]);
 		expect(await tool(context, first.token, "renew_implementation_build", { id: built.id }))
 			.toEqual({ accepted: true });
 		let hinted = await tool(context, first.token, "renew_implementation_build", {
-			id: built.id,
-			documentId: context.plan.id,
+			id: waiting.id,
+			documentId: second.id,
 		});
 		expect(hinted.content[0].text).toMatch(/^build-forbidden:/);
+		let claimed = await tool(context, first.token, "claim_implementation_build", {
+			id: waiting.id,
+			documentId: second.id,
+		});
+		expect(claimed.content[0].text).toMatch(/^build-forbidden:/);
+		expect(second.builds.at(-1)).toMatchObject({ state: "queued" });
 	} finally {
+		await Plan.close(second);
 		await Plan.close(context.plan);
 	}
 });
 
-test("Build queues behind a running prototype and starts once it finishes (LIVE_BUILD)", async () => {
-	let context = await setup({ liveBuild: true });
+test("Build queues behind a running prototype and starts once it finishes", async () => {
+	let context = await setup();
 	let connection = await paired(context);
 	let investigation = await (await context.call(`/api/documents/${context.plan.id}/experiments`, {
 		id: crypto.randomUUID(),
@@ -1571,49 +1614,173 @@ test("Build queues behind a running prototype and starts once it finishes (LIVE_
 	await context.experiments.service.stop(investigation.id, "interrupted", "Finished.");
 	expect((await (await context.call(context.path)).json()).waitingForPrototype).toBeUndefined();
 	expect(await tool(context, connection.token, "wait_for_work"))
-		.toEqual({ id: build.id, kind: "implementation" });
+		.toEqual({ id: build.id, kind: "implementation", documentId: context.plan.id });
 	expect(
 		(await tool(context, connection.token, "claim_implementation_build", { id: build.id })).build,
 	).toMatchObject({ id: build.id, state: "starting" });
 	await Plan.close(context.plan);
 });
 
-test("without LIVE_BUILD a build is refused while an investigation holds the workspace", async () => {
+test("a machine runs as many builds at once as its connector reports, and the next waiting one starts as one finishes", async () => {
 	let context = await setup();
+	let documents = [context.plan];
+	for (let title of ["# Second plan\n", "# Third plan\n"]) {
+		let opened = await openSiblingPlan(context, title);
+		await prepare(opened);
+		context.plans.set(opened.id, opened);
+		documents.push(opened);
+	}
+	let review = { planRevision: 0, graphVersion: 1, graphRevision: 1 };
 	let connection = await paired(context);
-	let investigation = await (await context.call(`/api/documents/${context.plan.id}/experiments`, {
-		id: crypto.randomUUID(),
-		brief: "Inspect a fixture",
-	})).json();
-	await context.call(`/api/documents/${context.plan.id}/experiments/${investigation.id}/run`, {});
-	await tool(context, connection.token, "claim_experiment", { id: investigation.id });
-	let response = await context.call(context.path, {
-		planRevision: 0,
-		graphVersion: 1,
-		graphRevision: 1,
-	});
-	expect(response.status).toBe(409);
-	expect(await response.text()).toContain("workspace is offline or busy");
-	expect(context.plan.builds).toEqual([]);
-	expect((await (await context.call(context.path)).json()).waitingForPrototype).toBeUndefined();
-	await Plan.close(context.plan);
+	// The connector reports it runs two builds at once.
+	let live = context.experiments.connections.get(connection.connection.id)!;
+	live.about = {
+		...live.about,
+		resources: {
+			host: { processors: 16, memoryMib: 65_536, multiVcpu: true },
+			applied: {
+				cpus: 16,
+				memoryMib: 59_392,
+				capped: true,
+				agentProcessors: 8,
+				agentMemoryMib: 16_384,
+				builds: 2,
+			},
+		},
+	};
+	try {
+		let builds = [];
+		for (let plan of documents) {
+			let response = await context.call(implementationPath(plan.id), review);
+			expect(response.status).toBe(200);
+			builds.push(await response.json());
+		}
+		expect(builds.map(build => build.state)).toEqual(["queued", "queued", "queued"]);
+		expect(context.experiments.connections.heldBy(connection.connection.id))
+			.toEqual([documents[0]!.id, documents[1]!.id]);
+		expect(
+			(await (await context.call(implementationPath(documents[2]!.id))).json()).waitingForDocument,
+		)
+			.toEqual({ ahead: 0, running: 2 });
+		// Both builds that hold a slot are claimed and run at once.
+		for (let [at, build] of builds.slice(0, 2).entries()) {
+			expect(await tool(context, connection.token, "wait_for_work")).toEqual({
+				id: build.id,
+				kind: "implementation",
+				documentId: documents[at]!.id,
+			});
+			let claim = await tool(context, connection.token, "claim_implementation_build", {
+				id: build.id,
+				documentId: documents[at]!.id,
+			});
+			expect(claim.build).toMatchObject({ id: build.id, state: "starting" });
+			await tool(context, connection.token, "report_implementation_build", {
+				id: build.id,
+				documentId: documents[at]!.id,
+				state: "running",
+				session: `session-${at}`,
+			});
+		}
+		// The third waits: it is never offered, and claiming it is refused.
+		let third = builds[2]!;
+		expect(
+			(await tool(context, connection.token, "claim_implementation_build", {
+				id: third.id,
+				documentId: documents[2]!.id,
+			})).isError,
+		).toBe(true);
+		// Waiting renews it instead of letting it expire.
+		documents[2]!.builds = [{ ...documents[2]!.builds.at(-1)!, expiresAt: Date.now() - 1 }];
+		await context.implementations.sweep();
+		expect(documents[2]!.builds.at(-1)).toMatchObject({ id: third.id, state: "queued" });
+		// The first one finishing gives its slot to the third at once.
+		await tool(context, connection.token, "report_implementation_build", {
+			id: builds[0]!.id,
+			documentId: documents[0]!.id,
+			state: "failed",
+			error: "Startup failed",
+		});
+		expect(context.experiments.connections.heldBy(connection.connection.id))
+			.toEqual([documents[1]!.id, documents[2]!.id]);
+		expect(await tool(context, connection.token, "wait_for_work")).toEqual({
+			id: third.id,
+			kind: "implementation",
+			documentId: documents[2]!.id,
+		});
+		expect(
+			(await (await context.call(implementationPath(documents[2]!.id))).json()).waitingForDocument,
+		)
+			.toBeUndefined();
+	} finally {
+		for (let plan of documents.slice(1)) await Plan.close(plan);
+		await Plan.close(context.plan);
+	}
 });
 
-test("without LIVE_BUILD a second document is refused while the connection builds another", async () => {
+test("a connector that reports nothing runs one build at a time, and claims without naming the document", async () => {
 	let context = await setup();
 	let second = await openSiblingPlan(context, "# Second plan\n");
 	await prepare(second);
-	let secondPath = `/api/channels/${second.id}/implementation`;
+	context.plans.set(second.id, second);
 	let review = { planRevision: 0, graphVersion: 1, graphRevision: 1 };
-	await paired(context);
+	let connection = await paired(context);
 	try {
-		expect((await context.call(context.path, review)).status).toBe(200);
-		let refused = await context.call(secondPath, review);
-		expect(refused.status).toBe(409);
-		expect(await refused.text()).toContain("workspace is offline or busy");
-		expect(second.builds).toEqual([]);
+		let first = await (await context.call(context.path, review)).json();
+		let next = await (await context.call(`/api/channels/${second.id}/implementation`, review))
+			.json();
+		expect(context.experiments.connections.queued(connection.connection.id)).toEqual([second.id]);
+		expect(
+			(await tool(context, connection.token, "claim_implementation_build", { id: first.id })).build,
+		).toMatchObject({ id: first.id, state: "starting" });
+		expect(
+			(await tool(context, connection.token, "claim_implementation_build", { id: next.id }))
+				.isError,
+		).toBe(true);
+		expect(second.builds.at(-1)).toMatchObject({ state: "queued" });
 	} finally {
 		await Plan.close(second);
+		await Plan.close(context.plan);
+	}
+});
+
+test("no experiment is offered while a build holds a slot on the machine or another one runs", async () => {
+	let context = await setup();
+	let connection = await paired(context);
+	let review = { planRevision: 0, graphVersion: 1, graphRevision: 1 };
+	let investigate = async () => {
+		let investigation = await (await context.call(
+			`/api/documents/${context.plan.id}/experiments`,
+			{ id: crypto.randomUUID(), brief: "Inspect a fixture" },
+		)).json();
+		await context.call(`/api/documents/${context.plan.id}/experiments/${investigation.id}/run`, {});
+		return investigation;
+	};
+	try {
+		let first = await investigate();
+		let second = await investigate();
+		expect(await tool(context, connection.token, "wait_for_work")).toMatchObject({
+			id: first.id,
+			kind: "experiment",
+		});
+		await tool(context, connection.token, "claim_experiment", { id: first.id });
+		// The second waits for the first, so a connector with room asking again gets nothing.
+		context.experiments.connections.stopWaiting();
+		expect(await tool(context, connection.token, "wait_for_work")).toEqual({ waiting: true });
+		expect(
+			(await tool(context, connection.token, "claim_experiment", { id: second.id })).isError,
+		).toBe(true);
+		await context.experiments.service.stop(first.id, "interrupted", "Finished.");
+		let built = await (await context.call(context.path, review)).json();
+		// A build holds the slot now, so the second still waits, and the build is offered.
+		expect(await tool(context, connection.token, "wait_for_work")).toEqual({
+			id: built.id,
+			kind: "implementation",
+			documentId: context.plan.id,
+		});
+		expect(
+			(await tool(context, connection.token, "claim_experiment", { id: second.id })).isError,
+		).toBe(true);
+	} finally {
 		await Plan.close(context.plan);
 	}
 });
@@ -1701,8 +1868,8 @@ test("a stopped implementation is returned for changes as it stops, durably and 
 	}
 });
 
-test("a second document queues behind the first on one connection, which a finished or deleted build never strands (LIVE_BUILD)", async () => {
-	let context = await setup({ liveBuild: true });
+test("a second document queues behind the first on one connection, which a finished or deleted build never strands", async () => {
+	let context = await setup();
 	let second = await openSiblingPlan(context, "# Second plan\n");
 	await prepare(second);
 	context.plans.set(second.id, second);
@@ -1719,7 +1886,8 @@ test("a second document queues behind the first on one connection, which a finis
 		expect((await context.call(secondPath, review)).status).toBe(200);
 		expect(second.builds).toHaveLength(1);
 		let title = (await context.storage.channels.get(context.plan.id))!.title;
-		expect((await (await context.call(secondPath)).json()).waitingForDocument).toEqual({ title });
+		expect((await (await context.call(secondPath)).json()).waitingForDocument)
+			.toEqual({ title, ahead: 0, running: 1 });
 		// Waiting behind another build renews the queued one instead of expiring it.
 		second.builds = [{ ...second.builds[0]!, expiresAt: Date.now() - 1 }];
 		await context.implementations.sweep();
@@ -1728,6 +1896,7 @@ test("a second document queues behind the first on one connection, which a finis
 		expect(await tool(context, connection.token, "wait_for_work")).toEqual({
 			id: first.id,
 			kind: "implementation",
+			documentId: context.plan.id,
 		});
 		await tool(context, connection.token, "claim_implementation_build", { id: first.id });
 		await tool(context, connection.token, "report_implementation_build", {
@@ -1740,6 +1909,7 @@ test("a second document queues behind the first on one connection, which a finis
 		expect(await tool(context, connection.token, "wait_for_work")).toEqual({
 			id: next.id,
 			kind: "implementation",
+			documentId: second.id,
 		});
 		expect((await (await context.call(secondPath)).json()).waitingForDocument).toBeUndefined();
 		let claim = await tool(context, connection.token, "claim_implementation_build", {
@@ -1853,6 +2023,7 @@ async function rebuilding(autoRun = false) {
 	expect(await tool(context, connection.token, "wait_for_work")).toEqual({
 		id: queued.build.id,
 		kind: "implementation",
+		documentId: context.plan.id,
 	});
 	let rebuild = await tool(context, connection.token, "claim_implementation_build", {
 		id: queued.build.id,
@@ -2145,7 +2316,7 @@ test.each(["released", "another document", "newer rebuild"])(
 				}),
 			).toEqual({ state: "stopped" });
 			await context.implementations.sweep();
-			expect(context.experiments.connections.assigned(connection.connection.id)).toBeUndefined();
+			expect(context.experiments.connections.heldBy(connection.connection.id)).toEqual([]);
 			if (assignment === "another document") {
 				await prepare(second);
 				context.plans.set(second.id, second);
@@ -2383,8 +2554,9 @@ test("only the builder's own opted-in connection takes an automatic rebuild", as
 			get: () => undefined,
 			list: (repositoryId: string, owner?: string) =>
 				[connection].filter(item => serves(item, repositoryId) && (!owner || item.owner === owner)),
-			assign: () => {},
-			assigned: () => undefined,
+			take: () => {},
+			room: () => true,
+			holding: () => false,
 		});
 		// Another person's laptop, or the builder's laptop for another repository, never runs it.
 		expect(
@@ -2582,6 +2754,7 @@ test("without LIVE_BUILD a delivered build counts later edits and a person build
 		expect(await tool(context, connection.token, "wait_for_work")).toEqual({
 			id,
 			kind: "implementation",
+			documentId: context.plan.id,
 		});
 		let claimed = await tool(context, connection.token, "claim_implementation_build", { id });
 		expect(claimed.build.kind).toBe("rebuild");
@@ -2623,6 +2796,7 @@ test("without LIVE_BUILD a delivered build counts later edits and a person build
 		expect(await tool(context, connection.token, "wait_for_work")).toEqual({
 			id: next,
 			kind: "implementation",
+			documentId: context.plan.id,
 		});
 		let rerun = await tool(context, connection.token, "claim_implementation_build", { id: next });
 		await tool(context, connection.token, "report_implementation_build", {
@@ -2725,11 +2899,10 @@ test("a pressed Build refuses pull-only callers, archived documents and children
 	}
 });
 
-test("a collaborator's Build runs on their own agent, and a busy agent says so", async () => {
-	let { context, rebuild } = await delivered();
+test("a pressed rebuild waits for a slot on the builder's agent while it builds another document", async () => {
+	let { context, connection, rebuild } = await delivered();
 	let second = await openSiblingPlan(context, "# Second plan\n");
 	try {
-		// The builder's own agent, busy with another document's build, is refused as busy.
 		await prepare(second);
 		context.plans.set(second.id, second);
 		let other = await context.call(`/api/channels/${second.id}/implementation`, {
@@ -2738,10 +2911,27 @@ test("a collaborator's Build runs on their own agent, and a busy agent says so",
 			graphRevision: 1,
 		});
 		expect(other.status).toBe(200);
-		let busy = await context.call(rebuild, {});
-		expect(busy.status).toBe(409);
-		expect((await busy.json()).error).toBe("agent-busy");
+		let waiting = await context.call(rebuild, {});
+		expect(waiting.status).toBe(200);
+		expect(await waiting.json()).toMatchObject({
+			kind: "rebuild",
+			state: "queued",
+			connectionId: connection.connection.id,
+		});
+		expect(context.experiments.connections.queued(connection.connection.id))
+			.toEqual([context.plan.id]);
+		let title = (await context.storage.channels.get(second.id))!.title;
+		expect((await (await context.call(context.path)).json()).waitingForDocument)
+			.toEqual({ title, ahead: 0, running: 1 });
+	} finally {
+		await Plan.close(second);
+		await Plan.close(context.plan);
+	}
+});
 
+test("a collaborator's Build runs on their own agent", async () => {
+	let { context, rebuild } = await delivered();
+	try {
 		// A collaborator's press runs on the collaborator's own agent.
 		let theirs = await paired(context, context.otherCookie);
 		let pressed = await context.call(rebuild, {}, undefined, undefined, context.otherCookie);
@@ -2752,7 +2942,6 @@ test("a collaborator's Build runs on their own agent, and a busy agent says so",
 			connectionId: theirs.connection.id,
 		});
 	} finally {
-		await Plan.close(second);
 		await Plan.close(context.plan);
 	}
 });
@@ -2788,7 +2977,7 @@ test("a manually rebuilt document reopens with its rebuild and commits intact", 
 });
 
 test("a first build queued but not yet claimed still lists its tasks", async () => {
-	let context = await setup({ liveBuild: true });
+	let context = await setup();
 	context.plan.persistence.liveBuild = true;
 	try {
 		await paired(context);
@@ -2896,12 +3085,13 @@ test("Build goes to the teammate's shared machine the person chose, and runs the
 			machineId: theirs.machine,
 			state: "queued",
 		});
-		expect(context.experiments.connections.assigned(theirs.connection.id)).toBe(context.plan.id);
-		expect(context.experiments.connections.assigned(mine!.connection.id)).toBeUndefined();
+		expect(context.experiments.connections.heldBy(theirs.connection.id)).toEqual([context.plan.id]);
+		expect(context.experiments.connections.heldBy(mine!.connection.id)).toEqual([]);
 		// Only the machine it was queued on is offered it, and it claims it.
 		expect(await tool(context, theirs.token, "wait_for_work")).toEqual({
 			id: built.id,
 			kind: "implementation",
+			documentId: context.plan.id,
 		});
 		let claim = await tool(context, theirs.token, "claim_implementation_build", { id: built.id });
 		expect(claim.build).toMatchObject({
@@ -3018,14 +3208,15 @@ test("a queued build is not taken by a machine whose owner stopped sharing it, a
 		let { theirs, owner } = await shared(context);
 		let built = await (await context.call(context.path, review)).json();
 		let connection = () => context.experiments.connections.get(theirs.connection.id)!;
-		expect(await context.implementations.waiting(connection())).toEqual({
+		expect(await context.implementations.offers(connection())).toEqual([{
 			id: built.id,
 			kind: "implementation",
-		});
+			documentId: context.plan.id,
+		}]);
 		expect(await owner(`/api/connector/machines/${theirs.machine}/shared`, { shared: false }))
 			.toMatchObject({ status: 200 });
 		// It is no longer offered the build, and claiming it is refused.
-		expect(await context.implementations.waiting(connection())).toBeUndefined();
+		expect(await context.implementations.offers(connection())).toEqual([]);
 		expect(
 			(await tool(context, theirs.token, "claim_implementation_build", { id: built.id })).isError,
 		)
@@ -3036,7 +3227,7 @@ test("a queued build is not taken by a machine whose owner stopped sharing it, a
 			state: "failed",
 			error: expect.stringContaining("no longer shared"),
 		});
-		expect(context.experiments.connections.assigned(theirs.connection.id)).toBeUndefined();
+		expect(context.experiments.connections.heldBy(theirs.connection.id)).toEqual([]);
 	} finally {
 		await Plan.close(context.plan);
 	}
@@ -3114,7 +3305,7 @@ test("Build is refused, naming the machine, while the shared machine chosen is o
 				"desk no longer takes this work: its owner stopped sharing it or can't push to this repository. Choose another machine.",
 		});
 		expect(context.plan.builds).toEqual([]);
-		expect(context.experiments.connections.assigned(theirs.connection.id)).toBeUndefined();
+		expect(context.experiments.connections.heldBy(theirs.connection.id)).toEqual([]);
 	} finally {
 		await Plan.close(context.plan);
 	}
@@ -3154,7 +3345,7 @@ test("a machine whose sharing is off takes no build even while a choice of it st
 		let built = await (await context.call(context.path, review)).json();
 		connections.share(theirs.machine, false);
 		expect(await context.experiments.mayTake(connection(), "U_test", context.plan.id)).toBe(false);
-		expect(await context.implementations.waiting(connection())).toBeUndefined();
+		expect(await context.implementations.offers(connection())).toEqual([]);
 		expect(
 			(await tool(context, theirs.token, "claim_implementation_build", { id: built.id })).isError,
 		).toBe(true);
@@ -3186,7 +3377,7 @@ test("a shared machine is not the person's until they choose it", async () => {
 		expect(refused.status).toBe(409);
 		expect((await refused.json()).error).toBe("no-workspace");
 		expect(context.plan.builds).toEqual([]);
-		expect(connections.assigned(theirs.connection.id)).toBeUndefined();
+		expect(connections.heldBy(theirs.connection.id)).toEqual([]);
 	} finally {
 		await Plan.close(context.plan);
 	}
@@ -3238,10 +3429,11 @@ test("Build on Automatic goes to the teammate's shared machine the person made t
 			machineId: theirs.machine,
 			state: "queued",
 		});
-		expect(context.experiments.connections.assigned(mine!.connection.id)).toBeUndefined();
+		expect(context.experiments.connections.heldBy(mine!.connection.id)).toEqual([]);
 		expect(await tool(context, theirs.token, "wait_for_work")).toEqual({
 			id: built.id,
 			kind: "implementation",
+			documentId: context.plan.id,
 		});
 		let claim = await tool(context, theirs.token, "claim_implementation_build", { id: built.id });
 		expect(claim.build).toMatchObject({
@@ -3289,7 +3481,7 @@ test("a person's choice for the document beats their favorite, and Build falls b
 		expect(offline.connectionId).toBe(mine!.connection.id);
 		expect(offline.machineOwner).toBeUndefined();
 		await context.call(`${context.path}/stop`, { id: offline.id });
-		context.experiments.connections.release(mine!.connection.id, context.plan.id);
+		context.experiments.connections.release(context.plan.id);
 
 		// Online again, but its owner stops sharing it: the favorite is gone with the sharing.
 		await reconnect(context, theirs.machineToken, context.otherCookie);
@@ -3446,7 +3638,7 @@ test("a person's rebuild goes to their favorite shared machine, and automatic wo
 			machineOwner: "U_other",
 			connectionId: theirs.connection.id,
 		});
-		expect(connections.assigned(mine!.connection.id)).toBeUndefined();
+		expect(connections.heldBy(mine!.connection.id)).toEqual([]);
 	} finally {
 		await Plan.close(context.plan);
 	}
@@ -3498,7 +3690,7 @@ test("a person's rebuild goes to the shared machine they made their favorite aft
 			connectionId: theirs.connection.id,
 			machineId: theirs.machine,
 		});
-		expect(context.experiments.connections.assigned(theirs.connection.id)).toBe(context.plan.id);
+		expect(context.experiments.connections.heldBy(theirs.connection.id)).toEqual([context.plan.id]);
 		expect((await tool(context, theirs.token, "wait_for_work")).kind).toBe("implementation");
 	} finally {
 		await Plan.close(context.plan);

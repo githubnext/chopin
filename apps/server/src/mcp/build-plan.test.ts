@@ -119,7 +119,6 @@ afterEach(async () => {
 async function setupBuildFixture(options: {
 	draftBuild?: DraftBuildStarter;
 	connectAgent?: boolean;
-	liveBuild?: boolean;
 } = {}) {
 	let opened = await openPlan("# Shipping plan\n\nBuild the feature.\n");
 	plansToClose.push(opened.plan);
@@ -190,7 +189,6 @@ async function setupBuildFixture(options: {
 		withPlan,
 		connections,
 		connector,
-		liveBuild: options.liveBuild ?? false,
 		draftBuild: options.draftBuild,
 	});
 	let mcp = handler(
@@ -481,7 +479,7 @@ describe("MCP build_plan and shared build starter", () => {
 			firstBuild.id,
 			{ state: "failed", error: "network" },
 		);
-		ctx.connections.release(firstBuild.connectionId, ctx.channel.id);
+		ctx.connections.release(ctx.channel.id);
 
 		// Without retry: true -> retry-required
 		let needsRetry = await ctx.call({ id: ctx.channel.id });
@@ -507,7 +505,7 @@ describe("MCP build_plan and shared build starter", () => {
 			secondBuild.id,
 			{ state: "failed", error: "done" },
 		);
-		ctx.connections.release(secondBuild.connectionId, ctx.channel.id);
+		ctx.connections.release(ctx.channel.id);
 		ctx.opened.plan.live = {
 			buildId: secondBuild.id,
 			user: "U_alice",

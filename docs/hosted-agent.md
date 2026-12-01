@@ -2103,8 +2103,10 @@ Each call takes one `operation`:
 - **`build`** starts builds across all or named (`targets`) created documents
   through the shared `build_plan` core (`draftIfNeeded` default `true`,
   `requireSettledDecisions` default `false`, `retry`, `rebuild`), returning
-  per-document status (`started`, `drafting`, `already-building`, `rebuilding`,
-  or `refused`) and refreshing an existing index table.
+  per-document status (`started`, `queued` with its `position` in line and the
+  `machine`, `drafting`, `already-building`, `rebuilding`, or `refused`) and
+  refreshing an existing index table. A machine runs as many builds at once as
+  its owner allows; the rest wait in line on it and start by themselves.
 - **`index`** writes or updates a table of the created documents under the
   heading `## Documents created from this one` (`orchestrate-index.ts`). Chopin
   owns only that heading and the one block after it; the rest of the document

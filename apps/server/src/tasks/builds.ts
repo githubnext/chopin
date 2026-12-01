@@ -346,8 +346,11 @@ export async function queueBuild(plan: Plan, input: BuildInput): Promise<BuildRe
 export type RebuildConnections = {
 	get: (id: string) => Connection | undefined;
 	list: (repositoryId: string, owner?: string) => Connection[];
-	assign: (connectionId: string, documentId: string) => void;
-	assigned: (connectionId: string) => string | undefined;
+	/** Give a connection the document's build: it holds a slot on its machine or waits for one. */
+	take: (connectionId: string, documentId: string, at: number) => unknown;
+	/** Whether a connection's machine has a slot for another build. */
+	room: (connectionId: string) => boolean;
+	holding: (connectionId: string, documentId: string) => boolean;
 	/** Whether the connection may take `person`'s work on this document: their machine choice. */
 	allows?: (documentId: string, connection: Connection, person: string) => boolean;
 	/**
@@ -385,8 +388,8 @@ export function stoppedForRevision(plan: Plan, revision = plan.revision): boolea
  * A person who presses Build instead (`by`) builds the edits on their own connection, or on the
  * teammate's shared machine they chose for the document, or made their favorite while they chose
  * none, which comes before the original connection; automatic work never leaves its owner's
- * machines. A connection already holding another document's build is skipped so the rebuild cannot
- * strand that build.
+ * machines. Automatic work takes only a machine with a slot free; a pressed rebuild prefers one, and
+ * otherwise waits in line for a slot on the first machine that may take it.
  */
 /** The checkout a connection says it has of a repository, else `fallback`. */
 function checkoutFor(
@@ -426,25 +429,25 @@ export async function queueRebuild(
 		}
 		let owner = options.by ?? live.user;
 		let original = plan.builds.find(build => build.id === live.buildId);
-		let usable = (connection: Connection | undefined) => {
-			let assigned = connection && connections.assigned(connection.id);
-			return !!connection
-				&& (connection.owner === owner
-					? connections.allows?.(plan.id, connection, owner) ?? true
-					: !options.automatic && !!connection.shared
-						&& !!connections.allows?.(plan.id, connection, owner))
-				&& serves(connection, live.repositoryId)
-				&& (!options.automatic || connection.autoRun === true)
-				&& (assigned === undefined || assigned === plan.id);
-		};
+		let usable = (connection: Connection | undefined): connection is Connection =>
+			!!connection
+			&& (connection.owner === owner
+				? connections.allows?.(plan.id, connection, owner) ?? true
+				: !options.automatic && !!connection.shared
+					&& !!connections.allows?.(plan.id, connection, owner))
+			&& serves(connection, live.repositoryId)
+			&& (!options.automatic || connection.autoRun === true);
+		let free = (connection: Connection) =>
+			connections.room(connection.id) || connections.holding(connection.id, plan.id);
 		// Their favorite shared machine, where it can take the work, is what Automatic now prefers.
-		let connection = options.automatic
-			? undefined
-			: connections.favoriteShared?.(live.repositoryId, owner, plan.id).find(usable);
-		connection ??= original && connections.get(original.connectionId);
-		if (!usable(connection)) {
-			connection = connections.list(live.repositoryId, owner).find(usable);
-		}
+		let order = [
+			...options.automatic
+				? []
+				: connections.favoriteShared?.(live.repositoryId, owner, plan.id) ?? [],
+			original && connections.get(original.connectionId),
+			...connections.list(live.repositoryId, owner),
+		].filter(usable);
+		let connection = order.find(free) ?? (options.automatic ? undefined : order[0]);
 		if (!original || !connection) return { kind: "unavailable" };
 		// The history keeps at most 100 builds. Rebuilds that already ended give way, oldest first, so
 		// a long-lived document never stops rebuilding; the first build and active ones stay.
@@ -503,7 +506,7 @@ export async function queueRebuild(
 			Object.assign(plan, previous);
 			throw error;
 		}
-		connections.assign(connection.id, plan.id);
+		connections.take(connection.id, plan.id, Date.parse(build.createdAt));
 		announceImplementation(plan);
 		return { kind: "queued", build: structuredClone(build) };
 	});
