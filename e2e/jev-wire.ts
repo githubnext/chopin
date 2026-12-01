@@ -6,15 +6,14 @@ import type { ConversationPlan } from "../packages/protocol/index";
 import type { Page } from "@playwright/test";
 
 /**
- * A second writer with the document open beside `page`'s, closed with `page`'s context. A person
- * alone in a document is talking to chopin, so their room message goes to the Planner and is never
- * analysed; with company it stays the conversation's.
+ * A second writer with the document open beside `page`'s, closed with the test's other contexts as
+ * `join` ends it. A person alone in a document is talking to chopin, so their room message goes to
+ * the Planner and is never analysed; with company it stays the conversation's.
  */
 export async function keepCompany(page: Page, channelId: string, handle = "cy"): Promise<void> {
 	let browser = page.context().browser();
 	if (!browser) throw new Error("keepCompany needs a page from a launched browser");
-	let company = await openIsolatedRoom(browser, new URL(page.url()).origin, channelId, handle, {});
-	page.context().once("close", () => void company.close().catch(() => {}));
+	await openIsolatedRoom(browser, new URL(page.url()).origin, channelId, handle, {});
 }
 
 export type WireFrame = { kind: string; rid?: string; [key: string]: unknown };
