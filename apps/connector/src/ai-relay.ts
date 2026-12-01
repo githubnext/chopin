@@ -54,9 +54,10 @@ export type AiRelay = {
 	 * Relays one launch under a random path of its own. `ended` hears, once, that the launch has
 	 * ended (an end, a revoked machine, an archived document, its deadline, its run ending), which
 	 * the relay learns when Chopin's proxy refuses the agent a request as one for an ended or unknown
-	 * stand-in and Chopin, asked with the launch's own credential, says the launch is no longer live
-	 * (`GET /api/v1/ai/launch`). A provider's own refusal, and a stand-in the agent got wrong on a
-	 * live launch, end nothing. Once ended, the relay refuses the launch's requests itself.
+	 * stand-in and Chopin, asked with the credential of the launch the request was sent with, says
+	 * that launch is no longer live (`GET /api/v1/ai/launch`). A provider's own refusal, a stand-in
+	 * the agent got wrong on a live launch, and the end of a launch a renewal has since replaced end
+	 * nothing. Once ended, the relay refuses the launch's requests itself.
 	 */
 	open(
 		launch: string,
@@ -79,9 +80,12 @@ type Held = {
 	expiresAt?: number;
 	ended?: () => void;
 	told: boolean;
-	/** Chopin being asked whether the launch is live, once for every refusal meanwhile. */
-	asking?: Promise<boolean> | undefined;
+	/** Chopin being asked whether a launch is live, by its credential, once for every refusal meanwhile. */
+	asking: Map<string, Promise<boolean>>;
 };
+
+/** The launch a request was sent with, which every decision about its answer is about. */
+type Used = Pick<Held, "launch" | "providers" | "expiresAt">;
 
 function refusal(status: number, code: string) {
 	return Response.json({ code }, { status, headers: { "cache-control": "no-store" } });
@@ -92,6 +96,11 @@ function refusal(status: number, code: string) {
  * the deadline passing by Chopin's clock, which may run ahead: the run is renewing it, not over.
  */
 export const DEADLINE_SKEW_MS = 5 * 60_000;
+
+/** Whether a launch's deadline, when it has one, is `skew` or less away by the connector's clock. */
+function lapsed(expiresAt: number | undefined, skew = 0) {
+	return expiresAt !== undefined && Date.now() >= expiresAt - skew;
+}
 
 /**
  * What the relay answers while the run it relays for is renewing a launch past its deadline, in the
@@ -145,16 +154,17 @@ export function startAiRelay(options: { fetch?: typeof fetch } = {}): AiRelay {
 	let send = options.fetch ?? fetch;
 	let launches = new Map<string, Held>();
 	/**
-	 * Whether Chopin says `held`'s launch is over, asked with its own credential after its proxy
-	 * refused a request with `code`. A Chopin from before it answered this says nothing (404), and
-	 * then only its `launch-ended` is taken at its word; one that can't be asked ends nothing.
+	 * Whether Chopin says the launch a request used is over, asked with its own credential after its
+	 * proxy refused the request with `code`. A Chopin from before it answered this says nothing
+	 * (404), and then only its `launch-ended` is taken at its word; one that can't be asked ends
+	 * nothing.
 	 */
-	let over = async (held: Held, code: string): Promise<boolean> => {
-		let first = held.providers[0];
+	let over = async (used: Used, code: string): Promise<boolean> => {
+		let first = used.providers[0];
 		if (!first) return false;
 		try {
 			let answer = await send(`${new URL(first.baseUrl).origin}${AI_PROXY_PATH}/launch`, {
-				headers: { [AI_LAUNCH_HEADER]: held.launch },
+				headers: { [AI_LAUNCH_HEADER]: used.launch },
 				redirect: "manual",
 				signal: AbortSignal.timeout(10_000),
 			});
@@ -183,9 +193,12 @@ export function startAiRelay(options: { fetch?: typeof fetch } = {}): AiRelay {
 			let held = launches.get(key);
 			if (!held) return refusal(404, "no-launch");
 			if (held.told) return ended();
-			let lapsed = (skew = 0) =>
-				held.expiresAt !== undefined && Date.now() >= held.expiresAt - skew;
-			if (lapsed()) return renewing();
+			if (lapsed(held.expiresAt)) return renewing();
+			let used: Used = {
+				launch: held.launch,
+				providers: held.providers,
+				...(held.expiresAt !== undefined ? { expiresAt: held.expiresAt } : {}),
+			};
 			let rest = url.pathname.slice(`/${key}/${provider}`.length);
 			if (rest && !rest.startsWith("/")) return refusal(404, "route");
 			let current = (text: string) => {
@@ -227,14 +240,20 @@ export function startAiRelay(options: { fetch?: typeof fetch } = {}): AiRelay {
 				return refusal(502, "chopin-unreachable");
 			}
 			let code = held.told ? undefined : await endRefusal(answer);
-			if (code && await (held.asking ??= over(held, code).finally(() => held.asking = undefined))) {
-				// A launch that only reached its deadline, by Chopin's clock, is being renewed: the run
-				// goes on.
-				if (lapsed(DEADLINE_SKEW_MS)) {
+			if (code) {
+				let replaced = () => held.launch !== used.launch;
+				let asking = replaced() ? undefined : held.asking.get(used.launch)
+					?? over(used, code).finally(() => held.asking.delete(used.launch));
+				if (asking) held.asking.set(used.launch, asking);
+				let gone = !!await asking;
+				// A launch a renewal replaced since the request was sent may well have ended: the agent
+				// tries again with the one that replaced it. A launch that only reached its deadline, by
+				// Chopin's clock, is being renewed. Neither ends the run.
+				if (replaced() || gone && lapsed(used.expiresAt, DEADLINE_SKEW_MS)) {
 					await answer.body?.cancel();
 					return renewing();
 				}
-				if (!held.told) {
+				if (gone && !held.told) {
 					held.told = true;
 					held.ended?.();
 				}
@@ -258,6 +277,7 @@ export function startAiRelay(options: { fetch?: typeof fetch } = {}): AiRelay {
 				...(expiresAt !== undefined ? { expiresAt } : {}),
 				...(ended ? { ended } : {}),
 				told: false,
+				asking: new Map(),
 			};
 			launches.set(key, held);
 			let base = `http://${host}/${key}`;
