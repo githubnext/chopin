@@ -63,11 +63,11 @@ browser integration in thirty-two shards balanced by `e2e/shard-timings.json`;
 the design suite in eight shards balanced by `e2e/design/shard-timings.json` and
 the diagram suite; a Docker image build; the conversation-plan suite in six
 shards of its sealed image (`e2e/conversation-plan.Dockerfile`), balanced by
-`e2e/conversation-plan.shard-timings.json`; the microVM suite in two halves; and
-the `chopin` CLI binary build with its bridge smoke test (whose Windows binary is
-then started once on Windows, where `install.ps1` is also tested). The required
-checks `format, lint, types, tests` and `e2e` are gates over all of those jobs
-but the conversation-plan and microVM suites. `e2e/shard-balance.ts` places whole
+`e2e/conversation-plan.shard-timings.json`; the microVM suite; and the `chopin`
+CLI binary build with its bridge smoke test (whose Windows binary is then started
+once on Windows, where `install.ps1` is also tested). The required checks
+`format, lint, types, tests` and `e2e` are gates over all of those jobs but the
+conversation-plan and microVM suites. `e2e/shard-balance.ts` places whole
 files, and cuts a file longer than a worker's share of a shard into runs of
 consecutive tests, unless it runs in `serial` mode. The timings files only
 balance shards; a missing or stale entry never drops a test. Refresh one with

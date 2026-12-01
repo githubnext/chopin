@@ -1,8 +1,8 @@
 # Jobs are split by what they wait on, so the slowest one decides the wall time
 # and nothing queues behind unrelated work. Static checks, three unit shards, the
 # PostgreSQL contract, thirty-two browser shards, eight design shards and the
-# diagram suite, the container, six shards of the sealed conversation-plan suite
-# and the CLI all start together. Two small gates keep the required check names,
+# diagram suite, the container, six shards of the sealed conversation-plan suite,
+# the microVM suite and the CLI all start together. Two small gates keep the required check names,
 # `format, lint, types, tests` and `e2e`, over the jobs they summarise.
 name: ci
 
@@ -522,20 +522,12 @@ jobs:
   # Agents in real NVX microVMs on the runner's KVM: what a guest can reach, write and keep, the
   # MCP bridge in a guest, and a launch's end. The NVX package is the one the connector pins, checked
   # against its SHA-256; the agent image is built in a microVM, as on a machine. Not part of a gate:
-  # it needs KVM and downloads NVX, Node and the agent, so it reports on its own. Two runners, each
-  # building the image once for its half of the suite's describe blocks.
+  # it needs KVM and downloads NVX, Node and the agent, so it reports on its own. Its agents' images
+  # are built as the suite starts, which takes most of its time, so it is one runner, not shards.
   microvms:
-    name: microVMs (KVM, ${{ matrix.part }})
+    name: microVMs (KVM)
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - part: agents
-            pattern: "^an agent in its microVM"
-          - part: images and Planners
-            pattern: "^(an image's build|chopin connect with a Planner command|spare Planners in microVMs)"
     steps:
       - uses: actions/checkout@v7
 
@@ -575,9 +567,7 @@ jobs:
             run: command -v strace || (sudo apt-get update -q && sudo apt-get install -y -q strace)
 
       - name: Agents in microVMs
-        run: >-
-          bun test --timeout 600000 apps/connector/src/nvx-vm.test.ts
-          --test-name-pattern "${{ matrix.pattern }}"
+        run: bun test --timeout 600000 apps/connector/src/nvx-vm.test.ts
         env:
           GIT_CONFIG_GLOBAL: /dev/null
           CHOPIN_NVX_REQUIRED: "1"
@@ -632,25 +622,17 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
 
-      # The image's build stamp must name the commit checked out here.
-      - name: Read the commit
-        id: commit
-        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-
-      - uses: docker/setup-buildx-action@v3
-        with:
-          buildkitd-config-inline: |
-            [registry."docker.io"]
-              mirrors = ["mirror.gcr.io"]
-
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: e2e/conversation-plan.Dockerfile
-          build-args: CHOPIN_SOURCE_COMMIT=${{ steps.commit.outputs.sha }}
-          load: true
-          push: false
-          tags: chopin-conversation-plan:ci
+      # Built by the runner's own Docker, straight into its image store: a builder of its own would
+      # spend most of the build exporting the image as a tarball and loading it back. Bun's image
+      # comes through Google's mirror of Docker Hub, as the PostgreSQL one does. The image's build
+      # stamp must name the commit checked out here.
+      - name: Build the sealed image
+        run: |
+          docker pull --quiet mirror.gcr.io/oven/bun:${{ env.BUN_VERSION }}
+          docker tag mirror.gcr.io/oven/bun:${{ env.BUN_VERSION }} oven/bun:${{ env.BUN_VERSION }}
+          docker build --file e2e/conversation-plan.Dockerfile \
+            --build-arg CHOPIN_SOURCE_COMMIT="$(git rev-parse HEAD)" \
+            --tag chopin-conversation-plan:ci .
 
       - name: Wait for PostgreSQL
         wait: [postgres]
