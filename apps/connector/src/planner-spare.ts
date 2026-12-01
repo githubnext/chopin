@@ -18,6 +18,7 @@ import type { AgentStore } from "./machine-store";
 import {
 	agentFolder,
 	assignedSlots,
+	diskImage,
 	plannerDisk,
 	plannerFolder,
 	plannerServer,
@@ -231,6 +232,7 @@ async function writeRecord(directory: string, value: SpareRecord) {
 /** Remove a slot that never got a document: its disk, its token folder and its agents' state. */
 async function removeSlot(slot: string) {
 	await rm(plannerDisk(slot), { force: true });
+	await rm(diskImage(plannerDisk(slot)), { force: true });
 	await rm(plannerServer(slot), { force: true });
 	await rm(slot, { recursive: true, force: true });
 	await rm(tokenFolder(slot), { recursive: true, force: true });

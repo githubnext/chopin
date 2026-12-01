@@ -8,6 +8,7 @@ import {
 	constants,
 	existsSync,
 	fstatSync,
+	linkSync,
 	lstatSync,
 	mkdirSync,
 	openSync,
@@ -47,6 +48,7 @@ import {
 	type GuestRepository,
 	type Hypervisor,
 	type HypervisorDevice,
+	IMAGE_GUEST_PATH,
 	makeWritable,
 	nvxArguments,
 	type NvxArtifacts,
@@ -65,7 +67,7 @@ import { allowedHosts, type SandboxSettings, validAllowedEntry } from "./sandbox
 import type { Admission, PoolJoin, ResourcePool } from "./resources";
 import { type Proxy, startProxy } from "./sandbox-proxy";
 import { killJob, sparseFile } from "./windows-host";
-import { processStart, type StartProbe } from "./workspace";
+import { diskImage, processStart, type StartProbe } from "./workspace";
 
 export { SandboxRefused } from "./nvx";
 
@@ -255,6 +257,11 @@ export type SandboxOptions = {
 	wedged?: (detail: string) => void;
 	/** Hears of a microVM that didn't start and is started again. */
 	retrying?: (detail: string) => void;
+	/**
+	 * Hears that a Planner's disk is readied for the image it boots on now, or why it couldn't be
+	 * (see `refreshDisk`).
+	 */
+	refreshing?: (disk: string, why?: string) => void;
 	/** Hears that this machine can't run microVMs any more, and why (see `VmOptions`). */
 	unsupported?: (problem: Unsupported) => void;
 	/** The machine as the support check reads it; the machine itself unless said. */
@@ -716,7 +723,7 @@ export function startVm(
 		current = attempt;
 		if (child.pid) {
 			let pid = child.pid;
-			record = { pid, owner: process.pid };
+			record = { pid, owner: process.pid, ...spec.disk ? { disk: spec.disk } : {} };
 			save(attempt, {});
 			// What identifies it and this process, so a later connector ends only this process.
 			let probe = processStart();
@@ -1040,7 +1047,170 @@ export async function makeDisk(
 		}
 		if (process.platform !== "win32") chmodSync(made, 0o600);
 		renameSync(made, path);
+		// No microVM has used it yet: any image may be the first it boots (see `refreshDisk`).
+		writeFileSync(diskImage(path), `${FRESH_DISK}\n`, { mode: 0o600 });
 	} finally {
+		rmSync(work, { recursive: true, force: true });
+	}
+}
+
+/**
+ * The guest paths an agent image installs to (see `buildScript`). A guest that writes under them
+ * (a tool it installs, an empty folder a failed install leaves) writes to the disk's upper layer,
+ * whose copies hide what a later image puts at the same paths: a folder made there is opaque.
+ */
+export const IMAGE_OWNED_PATHS = [IMAGE_GUEST_PATH];
+
+/** What `<disk>.image` says of a disk no microVM has booted on yet. */
+const FRESH_DISK = "fresh";
+
+/**
+ * Whether `disk` may boot on `image` as it is: it was last booted on that image, or never. The
+ * first boot of a fresh disk records the image now.
+ */
+export function diskCurrent(disk: string, image: AgentImage): boolean {
+	let recorded: string;
+	try {
+		recorded = readFileSync(diskImage(disk), "utf8").trim();
+	} catch {
+		return false;
+	}
+	if (recorded === image.layer.uuid) return true;
+	if (recorded !== FRESH_DISK) return false;
+	writeDiskImage(disk, image);
+	return true;
+}
+
+function writeDiskImage(disk: string, image: AgentImage) {
+	let path = diskImage(disk);
+	let temporary = `${path}.${process.pid}.tmp`;
+	writeFileSync(temporary, `${image.layer.uuid}\n`, { mode: 0o600 });
+	renameSync(temporary, path);
+}
+
+/**
+ * Whether a microVM another launch started may still have `disk`: a launch record naming it whose
+ * `nvx` process is alive. A disk one is on is never changed.
+ */
+export function diskInUse(base: string, disk: string): boolean {
+	let folder = launchesFolder(base);
+	let names: string[];
+	try {
+		names = readdirSync(folder);
+	} catch {
+		return false;
+	}
+	return names.some(name => {
+		try {
+			let record = JSON.parse(readFileSync(join(folder, name, "launch.json"), "utf8")) as {
+				pid?: unknown;
+				disk?: unknown;
+			};
+			if (record.disk !== disk || typeof record.pid !== "number") return false;
+			process.kill(record.pid, 0);
+			return true;
+		} catch {
+			return false;
+		}
+	});
+}
+
+/**
+ * The guest's script that removes from the ext4 disk at `disk` the upper layer's copies of `paths`,
+ * whatever they hold, and keeps everything else on it. It replays the disk's journal first, takes
+ * every inode under each path breadth first by number (so no name is parsed), frees them, unlinks
+ * each path from its parent, and has `e2fsck` mend the counts that leaves.
+ */
+export function refreshScript(paths: readonly string[], disk: string): string {
+	return [
+		"set -eu",
+		`D='${disk}'`,
+		"F=/tmp/chopin-refresh",
+		'mkdir -p "$F"',
+		"check() {",
+		"\tstatus=0",
+		'\te2fsck -fy "$D" > "$F/fsck" 2>&1 || status=$?',
+		'\t[ "$status" -le 2 ] || { tail -n 5 "$F/fsck" >&2; exit "$status"; }',
+		"}",
+		"check",
+		'ino() { debugfs -R "stat $1" "$D" 2>/dev/null | sed -n "s/^Inode: \\([0-9]*\\).*/\\1/p" | head -n 1; }',
+		': > "$F/kill"',
+		': > "$F/unlink"',
+		`for P in ${paths.map(path => `'/upper${path}'`).join(" ")}; do`,
+		'\ttop=$(ino "$P")',
+		'\t[ -n "$top" ] || continue',
+		'\techo "$top" >> "$F/kill"',
+		'\techo "unlink $P" >> "$F/unlink"',
+		'\tlevel="$top"',
+		'\twhile [ -n "$level" ]; do',
+		'\t\t: > "$F/ls"',
+		'\t\tfor i in $level; do echo "ls -p <$i>" >> "$F/ls"; done',
+		'\t\tdebugfs -f "$F/ls" "$D" 2>/dev/null > "$F/listed"',
+		`\t\tawk -F/ 'NF >= 7 && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-7]+$/ && $6 != "." && $6 != ".." { print $2, $3 }' "$F/listed" > "$F/children"`,
+		`\t\tawk '{ print $1 }' "$F/children" >> "$F/kill"`,
+		`\t\tlevel=$(awk 'substr($2, 1, 2) == "04" { print $1 }' "$F/children" | sort -un | tr '\\n' ' ')`,
+		"\tdone",
+		"done",
+		'[ -s "$F/unlink" ] || exit 0',
+		`sort -un "$F/kill" | awk '{ print "set_inode_field <" $1 "> links_count 0"; print "kill_file <" $1 ">" }' > "$F/commands"`,
+		'cat "$F/unlink" >> "$F/commands"',
+		'debugfs -w -f "$F/commands" "$D" > /dev/null 2>&1',
+		"check",
+	].join("\n");
+}
+
+/**
+ * Readies a Planner's `disk` to boot on `image`. One last booted on another image, or from before
+ * that was kept, loses its upper layer's copies of the image's paths (`IMAGE_OWNED_PATHS`), so the
+ * new image's files show through, and keeps the rest: the Planner's clones, its home and what else
+ * its guest wrote. A microVM of the release's own layer does it on a link to the disk, as `makeDisk`
+ * formats one. The launch holds the disk (see `holdDisk`); one a microVM still has is left as it is.
+ * True when it is ready; false when it couldn't be, which the next launch tries again.
+ */
+export async function refreshDisk(
+	disk: string,
+	image: AgentImage,
+	base: string,
+	run: (spec: VmSpec) => Promise<{ code: number | null; output: string }>,
+	proxyPort: number,
+): Promise<{ ready: true } | { ready: false; why: string }> {
+	if (diskInUse(base, disk)) return { ready: false, why: "a microVM still has it" };
+	let work = join(base, "nvx", "disks", randomBytes(6).toString("hex"));
+	mkdirSync(work, { recursive: true });
+	let linked = join(work, "disk.ext4");
+	try {
+		linkSync(disk, linked);
+		// The guest that mends it is the layer's own `nobody`.
+		if (process.platform !== "win32") {
+			chmodSync(work, 0o777);
+			chmodSync(linked, 0o666);
+		}
+		let result = await run({
+			shares: [{ host: work, guest: "/out", mode: "rw" }],
+			proxyPort,
+			environment: { PATH: "/usr/sbin:/usr/bin:/sbin:/bin" },
+			command: ["/bin/sh", "-c", refreshScript(IMAGE_OWNED_PATHS, "/out/disk.ext4")],
+			cwd: "/tmp",
+			memoryMib: 512,
+			processors: 1,
+			hostname: "chopin-disk",
+		});
+		if (result.code !== 0) {
+			return {
+				ready: false,
+				why: `exit ${result.code}: ${result.output.trim().split("\n").at(-1) ?? ""}`,
+			};
+		}
+		writeDiskImage(disk, image);
+		return { ready: true };
+	} catch (error) {
+		return { ready: false, why: error instanceof Error ? error.message : String(error) };
+	} finally {
+		if (process.platform !== "win32") {
+			try {
+				chmodSync(disk, 0o600);
+			} catch { /* Gone, or never linked. */ }
+		}
 		rmSync(work, { recursive: true, force: true });
 	}
 }
@@ -1240,13 +1410,27 @@ export async function createSandbox(options: SandboxOptions): Promise<Sandbox> {
 			};
 			let image = images.found(program);
 			let { what, kind } = launch;
-			let admitted = image ? pool.admitNow(kind, what) : undefined;
+			let disk = launch.disk;
+			let current = !disk || !!image && diskCurrent(disk, image);
+			let admitted = image && current ? pool.admitNow(kind, what) : undefined;
 			if (image && admitted) return start(image, admitted);
 			// Its image gone since it was made, or being made again, it waits for that one build, with
-			// every other launch that wants it meanwhile; then, or at once, for room in the pool, which
-			// ends it after `ADMIT_WAIT_MS`.
+			// every other launch that wants it meanwhile; a disk last booted on another image is readied
+			// for this one; then, or at once, it waits for room in the pool, which ends it after
+			// `ADMIT_WAIT_MS`.
 			return awaitingStart(launch.stdin, async signal => {
 				let made = image ?? await until(images.image(program), signal);
+				if (disk && !diskCurrent(disk, made)) {
+					options.refreshing?.(disk);
+					let refreshed = await refreshDisk(
+						disk,
+						made,
+						directory,
+						spec => runVm(spec, setup, directory, vm),
+						proxy.port,
+					);
+					if (!refreshed.ready) options.refreshing?.(disk, refreshed.why);
+				}
 				let admission = await pool.admit({ kind, ...what ? { what } : {}, signal });
 				return { start: () => start(made, admission), cancel: admission.ended };
 			});

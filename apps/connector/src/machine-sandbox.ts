@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { createWriteStream } from "node:fs";
+import { basename } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { builtInRecipe, imageName, type ImageRecipe, incompleteCommand } from "./images";
@@ -223,5 +224,15 @@ export async function openMachineSandbox(options: {
 		...options.prune === false ? { prune: false } : {},
 		wedged: detail => output.error(detail),
 		retrying: detail => output.say(output.style.dim(`… ${detail}`)),
+		refreshing: (disk, why) =>
+			output.say(
+				output.style.dim(
+					why === undefined
+						? `… Clearing an earlier agent image's files from the Planner disk ${basename(disk)}.`
+						: `… Couldn't clear an earlier agent image's files from the Planner disk ${
+							basename(disk)
+						} (${why}); its next start tries again.`,
+				),
+			),
 	});
 }

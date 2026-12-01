@@ -46,7 +46,7 @@ import {
 	type Unsupported,
 } from "./sandbox";
 import { answerTokens } from "./testing/github-grant";
-import type { SpareState } from "./workspace";
+import { diskImage, type SpareState } from "./workspace";
 
 /**
  * Real microVMs, on this machine's KVM: what a guest can reach, write and keep. They run where
@@ -392,6 +392,45 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 				planner("cat state.txt; test ! -e .git/objects/info/alternates && echo own-objects"),
 			);
 			expect(second.out).toBe("kept\nown-objects\n");
+		},
+		180_000,
+	);
+
+	test(
+		"a Planner's disk booted on an earlier image loses what its guest left in the image's paths, and keeps its repository",
+		async () => {
+			let folder = join(base, "planners", "octo-org", "repo", "doc-image");
+			mkdirSync(`${folder}.tokens`, { recursive: true });
+			let disk = `${folder}.disk`;
+			await sandbox.makeDisk!(disk);
+			let planner = (script: string): Launch => ({
+				kind: "planner",
+				command: ["bash", "-c", script],
+				cwd: "/work/repo",
+				env: {},
+				stdin: "ignore",
+				own: [`${folder}.tokens`],
+				reads: [repository],
+				repository: { source: join(repository, ".git"), path: "/work/repo", dissociate: true },
+				disk,
+			});
+			// As a failed install leaves it: an empty folder of the guest's own in the image's paths,
+			// which hides whatever a later image puts there.
+			let first = await run(
+				planner("mkdir -p /opt/chopin/agent/leftover && echo kept > state.txt && echo made"),
+			);
+			expect(first.out).toBe("made\n");
+			let booted = readFileSync(diskImage(disk), "utf8").trim();
+			expect(booted).toMatch(/^[0-9a-f-]{36}$/);
+			// The machine's image changed since.
+			writeFileSync(diskImage(disk), "00000000-0000-0000-0000-000000000000\n");
+			let second = await run(
+				planner(
+					"test ! -e /opt/chopin/agent/leftover && echo cleared; cat state.txt; test -x /opt/chopin/agent/bin/bash -o -d /opt/chopin/agent/node && echo image",
+				),
+			);
+			expect(second.out).toBe("cleared\nkept\nimage\n");
+			expect(readFileSync(diskImage(disk), "utf8").trim()).toBe(booted);
 		},
 		180_000,
 	);

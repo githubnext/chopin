@@ -6,6 +6,7 @@ import {
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
 	utimesSync,
 	writeFileSync,
@@ -27,7 +28,7 @@ import {
 	startVm,
 	sweepRunFolders,
 } from "./sandbox";
-import { processStart } from "./workspace";
+import { diskImage, processStart } from "./workspace";
 
 let scratch = mkdtempSync(join(tmpdir(), "chopin-orphans-"));
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
@@ -715,6 +716,95 @@ describe.skipIf(process.platform === "win32")("a burst of launches whose image i
 			expect([first.code, first.signal]).toEqual([null, "SIGTERM"]);
 			expect([second.code, second.out]).toEqual([0, "the workload read: "]);
 			expect(vm.starts()).toBe(1);
+		} finally {
+			await sandbox.close();
+		}
+	}, 30_000);
+});
+
+describe.skipIf(process.platform === "win32")("a Planner's disk and the image it boots on", () => {
+	async function plannerOn(record: string | undefined) {
+		let vm = machine(["run"]);
+		let refreshing: Array<[string, string | undefined]> = [];
+		let sandbox = await createSandbox({
+			directory: vm.base,
+			server: "http://127.0.0.1:9",
+			setup: SETUP,
+			pool: resourcePool({
+				host: { processors: 8, memoryMib: 65_536, multiVcpu: false },
+				available: () => 64 * 1024 ** 3,
+			}),
+			recipes: new Map([["my-planner", PLANNER]]),
+			start: vm.start,
+			builder: heldBuilder().builder,
+			refreshing: (disk, why) => refreshing.push([disk, why]),
+		});
+		let folder = join(vm.base, "planners", "document");
+		mkdirSync(folder, { recursive: true });
+		let disk = `${folder}.disk`;
+		writeFileSync(disk, "");
+		if (record !== undefined) writeFileSync(diskImage(disk), record);
+		let launch = () =>
+			sandbox.spawn({
+				kind: "planner",
+				command: ["my-planner"],
+				cwd: folder,
+				env: {},
+				stdin: "ignore",
+				disk,
+			});
+		return { vm, sandbox, launch, disk, refreshing };
+	}
+	let scripts = (vm: { words: string[][] }) =>
+		vm.words.filter(words => words.some(word => word.includes("debugfs"))).length;
+
+	test(
+		"a disk from before the image was recorded is readied in a microVM of its own, then the Planner boots on it",
+		async () => {
+			let { vm, sandbox, launch, disk, refreshing } = await plannerOn(undefined);
+			try {
+				let first = await ended(launch());
+				expect([first.code, first.out]).toEqual([0, "the workload read: "]);
+				expect(scripts(vm)).toBe(1);
+				// Readied first, on a link to the disk in a folder of its own, never as its writable root.
+				expect(vm.words[0]!.some(word => word.startsWith("--scratch="))).toBe(false);
+				expect(vm.words[1]).toContain(`--scratch=${realpathSync(disk)}`);
+				expect(refreshing).toEqual([[disk, undefined]]);
+				let recorded = readFileSync(diskImage(disk), "utf8").trim();
+				expect(recorded).toMatch(/^[0-9a-f-]{36}$/);
+				// The same image again: the Planner boots at once.
+				await ended(launch());
+				expect(scripts(vm)).toBe(1);
+				expect(vm.words).toHaveLength(3);
+			} finally {
+				await sandbox.close();
+			}
+		},
+		30_000,
+	);
+
+	test("a fresh disk boots at once and records the image it first booted on", async () => {
+		let { vm, sandbox, launch, disk, refreshing } = await plannerOn("fresh\n");
+		try {
+			await ended(launch());
+			expect(scripts(vm)).toBe(0);
+			expect(refreshing).toEqual([]);
+			expect(readFileSync(diskImage(disk), "utf8").trim()).toMatch(/^[0-9a-f-]{36}$/);
+		} finally {
+			await sandbox.close();
+		}
+	}, 30_000);
+
+	test("the launch record names the disk its microVM boots on", async () => {
+		let { vm, sandbox, launch, disk } = await plannerOn("fresh\n");
+		try {
+			let child = launch();
+			await new Promise(resolve => child.once("workload", resolve));
+			let records = vm.launches().map(name =>
+				JSON.parse(readFileSync(join(vm.base, "nvx", "launches", name, "launch.json"), "utf8"))
+			);
+			expect(records.map(record => record.disk)).toContain(realpathSync(disk));
+			await ended(child);
 		} finally {
 			await sandbox.close();
 		}

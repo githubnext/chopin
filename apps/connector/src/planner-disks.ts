@@ -4,6 +4,7 @@ import { link, readFile, rm, stat, writeFile } from "node:fs/promises";
 import type { Output } from "./output";
 import {
 	agentFolder,
+	diskImage,
 	plannerDisk,
 	plannerDisks,
 	plannerReset,
@@ -108,6 +109,7 @@ export async function holdDisk(disk: string, waitMs = 10_000): Promise<() => Pro
 /** Removes a Planner's slot: its disk, its token folder and its agents' state. */
 export async function removePlannerSlot(slot: string) {
 	await rm(`${slot}.disk`, { force: true });
+	await rm(diskImage(`${slot}.disk`), { force: true });
 	await rm(plannerServer(slot), { force: true });
 	await rm(plannerReset(slot), { force: true });
 	await rm(tokenFolder(slot), { recursive: true, force: true });
