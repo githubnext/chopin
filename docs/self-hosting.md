@@ -195,7 +195,7 @@ Keep secrets in your platform's secret manager or a `0600` environment file outs
 | `JEV_API_KEY`                     | unset               | Server-only TypeSafe Jev key for decisions.                                                                                                                                                                 |
 | `CONNECTOR_VERSION`               | bundled CLI version | `chopin` CLI version recommended by `/api/connector/version` and installed by `chopin update` (defaults to `apps/connector/package.json`).                                                                  |
 | `CHOPIN_SETUP_AGENTS`             | unset               | JSON array of custom setup entries shown first on the Machines page (see [Setup agents](#setup-agents)).                                                                                                    |
-| `CHOPIN_BUILD_RESUME_MS`          | `600000`            | Time in ms after startup to wait for a paired machine to resume an interrupted build (1000 to 3600000).                                                                                                     |
+| `CHOPIN_BUILD_RESUME_MS`          | `600000`            | Time in ms a running build waits for its machine: after startup, to resume an interrupted build, and past a build's last heartbeat before it ends as disconnected or stopped responding (1000 to 3600000).  |
 
 [Automatic participation](conversation-initiative.md) is active whenever the Planner is enabled (solo replies bypass the classifier; group turn-taking uses the decisions model). Document writes from the Planner and MCP are validated strictly against the Markdown/component dialect with no extra server-side visual gate.
 
