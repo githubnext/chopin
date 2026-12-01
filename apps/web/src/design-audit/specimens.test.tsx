@@ -320,6 +320,27 @@ describe("design audit specimens", () => {
 		expect(settings.match(/<input[^>]*maxLength="64"[^>]*value="(build-box|rack)"/g)).toHaveLength(
 			6,
 		);
+		// Its cards are sections of their own, so the plate runs to the next plate.
+		let planStart = markup.indexOf('data-audit-item="plan-state"');
+		let planState = markup.slice(
+			planStart,
+			markup.indexOf('class="design-audit-plate"', planStart),
+		);
+		for (
+			let words of [
+				"The plan is a draft: Planning is writing the formal files",
+				">Mark ready…</button>",
+				">Convert to draft…</button>",
+				"It stays a draft until chopin checks revision 14.",
+				"Checking the changes",
+				"Marked ready by @mona at revision 14",
+				"Mark the plan ready to build?",
+				'aria-label="Plan: Ready. Marked ready by @mona at revision 14, 1m ago"',
+			]
+		) {
+			expect(planState).toContain(words);
+		}
+		expect(planState.match(/aria-label="Plan state"/g)).toHaveLength(4);
 		expect(plate(markup, "lists")).toContain('class="document-status-badge">Archived<');
 		let empty = plate(markup, "empty");
 		expect(empty).toContain('<p class="project-sidebar-empty">No documents</p>');

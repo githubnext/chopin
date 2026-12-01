@@ -1,0 +1,23 @@
+.design-audit-plan-state {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr));
+	gap: 1.25rem;
+	margin-block-end: 1.25rem;
+}
+
+.design-audit-plan-state-specimen {
+	display: grid;
+	align-content: start;
+	gap: 0.5rem;
+}
+
+.design-audit-plan-state-header {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: flex-end;
+	gap: 0.5rem;
+	padding: 0.5rem 0.75rem;
+	border: var(--edge-width) solid var(--color-edge);
+	border-radius: var(--radius-lg);
+}

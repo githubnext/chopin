@@ -48,11 +48,14 @@ import { inlineText } from "./chat/inline-text";
 import { InlineMarkdown, MessageMarkdown } from "./chat/markdown";
 import { LocalAgentNote } from "./local-agent-note";
 import { MachineGlyph } from "./machine-button";
+import { PlanStateCard } from "./plan-state";
+import { planStateLook } from "./plan-state-model";
 import "./build-source.css";
 
 import type { ReactNode } from "react";
 import type { BuildPlan } from "./build-plan-button";
 import type { TaskState } from "./build-model";
+import type { PlanState } from "./plan-state-model";
 import type { BuildMachine, BuildRequest } from "@chopin/protocol/implementation";
 
 /** What the status card says: a title and count, one line under it, and per-task progress. */
@@ -116,6 +119,7 @@ export function BuildView(
 		build,
 		canEdit,
 		comments,
+		onPlanAction,
 		onShowDocument,
 		room,
 		userId,
@@ -125,6 +129,8 @@ export function BuildView(
 		canEdit: boolean;
 		/** Accepted comments the document has not yet taken in. */
 		comments: number;
+		/** A member asks to mark the plan ready or convert it to a draft; the page confirms it. */
+		onPlanAction?: (state: PlanState) => void;
 		onShowDocument: () => void;
 		room: string;
 		userId: string;
@@ -219,9 +225,22 @@ export function BuildView(
 			? liveTaskState(report?.state ?? "queued", outstanding.has(task.id), rebuilding)
 			: report?.state ?? "queued";
 
+	let planState = snapshot?.planState;
+	let planLook = planState && snapshot
+		? planStateLook(planState, snapshot.planRevision, now, canEdit)
+		: undefined;
+
 	let action: ReactNode;
 	function statusCard(): Card {
 		if (look.kind === "plan") {
+			// A draft plan: the card above says why, and Build plan waits for it to be marked ready.
+			if (phase.kind === "blocked" && planLook?.state === "draft" && !phase.comments) {
+				return {
+					title: "Not built yet",
+					glyph: <span aria-hidden="true" className="build-glyph-dot" />,
+					detail: "Build plan starts once the plan is marked ready.",
+				};
+			}
 			// Built before, now back in planning: Build plan in the header builds it again.
 			if (phase.kind === "blocked") {
 				return {
@@ -490,6 +509,7 @@ export function BuildView(
 							: <span className="sr-only">Loading tasks</span>}
 					</p>
 				)}
+				{planLook && <PlanStateCard look={planLook} onAction={onPlanAction} />}
 				{card && (
 					<div className="build-card">
 						<p

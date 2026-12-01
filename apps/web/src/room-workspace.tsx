@@ -96,6 +96,8 @@ import { MachineButton, openMachinePicker } from "./machine-button";
 import { machines as machineStore, summarizeMachines, useLiveMachines } from "./machine-summary";
 import { useLiveBuild } from "./live-build";
 import { BuildView } from "./build-view";
+import { PlanStateHeader, usePlanStateChange } from "./plan-state";
+import { planStateLook } from "./plan-state-model";
 import { Chat } from "./chat/chat";
 import { ChildPhoneChromeContext, sameEditState } from "./child-phone-chrome";
 import { ChildProvenance } from "./child-provenance";
@@ -856,6 +858,7 @@ export function RoomWorkspace(
 		wire,
 	});
 	let namedBuildBlockers = useMemo(() => buildBlockers(build.snapshot), [build.snapshot]);
+	let planChange = usePlanStateChange(room, build.snapshot, build.reload);
 	let runningBuild = useMemo(() => buildRun(build.snapshot), [build.snapshot]);
 	// Touch has no tooltips, so a phone tap on Build, or on the build slot, says why it can't open.
 	let buildUnavailable = build.look.kind === "plan" && build.look.blocked
@@ -2114,6 +2117,19 @@ export function RoomWorkspace(
 				tabReady={build.tabReady}
 			/>
 		);
+	// A draft plan says so beside Build plan, with a member's Mark ready; a ready one only while
+	// nothing is built yet. A phone reads it in Build.
+	let planMark = build.snapshot?.planState;
+	let planLook = planMark && build.snapshot && !phone
+		? planStateLook(
+			planMark,
+			build.snapshot.planRevision,
+			Date.now(),
+			!!workspaceCanEdit && shownConnected,
+		)
+		: undefined;
+	let planHeader = planLook && (planLook.state === "draft" || build.look.kind === "plan")
+		&& <PlanStateHeader look={planLook} onAction={planChange.request} />;
 	// The machine button sits just left of Build plan or the decisions capsule, whichever shows. A
 	// phone's is in its top bar instead.
 	let titleBuild = buildSlot && (
@@ -2125,6 +2141,7 @@ export function RoomWorkspace(
 					planner={plannerNote}
 				/>
 			)}
+			{planHeader}
 			{buildSlot}
 		</>
 	);
@@ -2373,6 +2390,7 @@ export function RoomWorkspace(
 								build={build}
 								canEdit={!!workspaceCanEdit && shownConnected}
 								comments={acceptedComments}
+								onPlanAction={planChange.request}
 								onShowDocument={() => selectDestination("plan")}
 								room={room}
 								userId={userId}
@@ -2412,6 +2430,7 @@ export function RoomWorkspace(
 						unanswered={unanswered}
 						view={view}
 					/>
+					{planChange.dialog}
 				</ChildTitleContext.Provider>
 			</ChildPhoneChromeContext.Provider>
 		</DecisionContexts>,

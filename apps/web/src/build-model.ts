@@ -1,6 +1,10 @@
 import { noAiAccountRun } from "@chopin/protocol/ai-credentials";
 import { PLANNER_NAME } from "@chopin/editor/people";
-import type { BuildRequest, ImplementationSnapshot } from "@chopin/protocol/implementation";
+import type {
+	BuildRequest,
+	ImplementationSnapshot,
+	PlanStateView,
+} from "@chopin/protocol/implementation";
 
 type Snapshot = ImplementationSnapshot;
 type Progress = NonNullable<Snapshot["lifecycle"]["activity"]>;
@@ -521,7 +525,14 @@ export function draftRefusalCopy(message: string, code?: string): string | undef
  * internal reasons; a person sees what happened and what to do. Anything unknown
  * reads as a generic failure rather than the raw reason.
  */
+/** The server's blocker for a plan that is a draft, the words a refused build answers with. */
+export function isPlanStateBlocker(message: string | undefined): boolean {
+	return !!message && (message.startsWith("The plan is a draft: ")
+		|| message.startsWith("The plan changed after it was marked ready at revision "));
+}
+
 export function buildRefusalCopy(message: string): string {
+	if (isPlanStateBlocker(message)) return message;
 	let draft = draftRefusalCopy(message);
 	if (draft) return draft.replace(/\.$/, "");
 	if (/^no-workspace$/.test(message)) return "Start your local agent, then retry";
@@ -734,12 +745,35 @@ function progressCount(snapshot: Snapshot): { done: number; total: number } {
 	return { done: tasks.filter(task => task.state === "completed").length, total };
 }
 
-/** The required investigations or accepted comments that hold any build, or nothing. */
+/**
+ * Why Build plan is off while the plan is a draft, by the server's rule and in its words: a ready
+ * mark counts only for the revision it was set on. Nothing when the plan is ready or never had a
+ * state.
+ */
+export function planStateBlocker(
+	view: PlanStateView | undefined,
+	currentRevision: number,
+): string | undefined {
+	if (!view) return;
+	let changed = view.changedSince
+		?? (view.state === "ready" && view.revision !== currentRevision
+			? { readyRevision: view.revision, currentRevision }
+			: undefined);
+	if (changed) {
+		return `The plan changed after it was marked ready at revision ${changed.readyRevision}; `
+			+ `it is a draft until the Planner checks revision ${changed.currentRevision}.`;
+	}
+	if (view.state === "draft") return `The plan is a draft: ${view.reason}`;
+}
+
+/** The required investigations, a draft plan or accepted comments that hold any build, or nothing. */
 function blockerReason(snapshot: Snapshot): string | undefined {
 	let investigations = snapshot.buildInvestigations?.length ?? 0;
 	if (investigations) {
 		return `Waiting on ${plural(investigations, "investigation", "investigations")}`;
 	}
+	let draft = planStateBlocker(snapshot.planState, snapshot.planRevision);
+	if (draft) return draft;
 	if (snapshot.blockers.includes("accepted comments awaiting plan changes")) {
 		return "Update the document for accepted comments first";
 	}
@@ -874,7 +908,14 @@ export function buildLook(snapshot: Snapshot | undefined, context: BuildContext)
 	if (step.view === "waiting") {
 		return { kind: "plan", blocked: blockerReason(snapshot) };
 	}
-	let retry = context.canEdit && context.connected;
+	// A draft plan holds Retry as it holds Build plan: the header says why, beside Mark ready.
+	let retry = context.canEdit && context.connected
+		&& !planStateBlocker(snapshot.planState, snapshot.planRevision);
+	// A press the plan's state refused reads as Build plan again, held by the draft's reason while
+	// it is one and free once the plan is marked ready.
+	if (context.state.stage === "failed" && isPlanStateBlocker(context.state.message)) {
+		return { kind: "plan", blocked: planBlocker(snapshot, context) };
+	}
 	if (context.state.stage === "failed" && context.state.agent) {
 		return {
 			kind: "agent",
@@ -945,7 +986,8 @@ export function retryAction(look: BuildLook): "Retry" | undefined {
 
 /** Build opens once there is a build, or a press under way, to show. */
 export function buildTabReady(snapshot: Snapshot | undefined, look: BuildLook): boolean {
-	return look.kind !== "plan" || !!snapshot && hasBuilt(snapshot);
+	// A plan marked draft or ready opens Build before its first build, where it says why and who.
+	return look.kind !== "plan" || !!snapshot && (hasBuilt(snapshot) || !!snapshot.planState);
 }
 
 /** A running build as Chat shows it, in a card under its transcript. */

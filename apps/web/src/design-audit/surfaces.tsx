@@ -12,6 +12,7 @@ import { IdentityPlate } from "./plates/identity";
 import { ListsPlate } from "./plates/lists";
 import { LoadingStatusPlate } from "./plates/loading-status";
 import { MachineSettingsPlate } from "./plates/machine-settings";
+import { PlanStatePlate } from "./plates/plan-state";
 import { NavigationPlate } from "./plates/navigation";
 import { ResolvedCommentsPlate } from "./plates/resolved-comments";
 import { RunningBuildPlate } from "./plates/running-build";
@@ -28,6 +29,7 @@ export function Surfaces() {
 			<MachineSettingsPlate />
 			<ConversationPlate />
 			<RunningBuildPlate />
+			<PlanStatePlate />
 			<IdentityPlate />
 			<DecisionsPlate />
 			<ResolvedCommentsPlate />
