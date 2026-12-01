@@ -143,7 +143,7 @@ import { BuildReadiness } from "./tasks/readiness";
 import { StaleReadyWake } from "./tasks/plan-state-wake";
 import { announceImplementation } from "./tasks/notifications";
 import { createdPlanState, planStateNotice, storedPlanState } from "./tasks/plan-state";
-import type { PlanState } from "./tasks/plan-state";
+import type { PlanState, PlanStateMarked } from "./tasks/plan-state";
 import { createDocument as createHostedDocument, MCP_SESSION_IDLE_MS } from "./mcp/hosted";
 import { CANNOT_STEER } from "./chat/steering";
 import { registerMcpRoutes } from "./mcp/routes";
@@ -3565,8 +3565,8 @@ function announceBuildNotice(
 }
 
 /** A member's draft or ready mark, as a line in the document's Chat. */
-function announcePlanStateMark(channelId: string, state: PlanState): void {
-	announceBuildNotice(channelId, planStateNotice(channelId, state)).catch(err =>
+function announcePlanStateMark(channelId: string, state: PlanState, about: PlanStateMarked): void {
+	announceBuildNotice(channelId, planStateNotice(channelId, state, about)).catch(err =>
 		console.error(`[plan-state] could not post a mark in ${channelId}'s Chat:`, err)
 	);
 }
@@ -4276,7 +4276,6 @@ registerMcpRoutes(router, hostedAuth, {
 	startBuild: input => implementations!.startPlanBuild(input),
 	plannerState: plannerStateOf,
 	planStateMarked: announcePlanStateMark,
-	turnRequested: id => Chat.turnRequested(Rooms.get(id)?.plan?.chat),
 	modelChoice: (from, userId) => plannerDocuments().modelChoice(from, userId),
 	restoreChannel,
 	serializeDocument: (channelId, action) =>

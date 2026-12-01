@@ -189,10 +189,10 @@ export type DocumentRoom = {
 	/** The same verified member request that owns the current live turn. */
 	currentMemberRequest?: () => ActiveMemberRequest | undefined;
 	/**
-	 * Whether the current turn is a member's request: their message drives it, or their saved
-	 * Decision answer does. A turn nobody asked for, or a background job, is not.
+	 * When the member's request the current turn acts on was made, in server milliseconds: their
+	 * message, or their saved Decision answer. Nothing in a turn nobody asked for or a background job.
 	 */
-	memberRequested?: () => boolean;
+	memberRequestedAt?: () => number | undefined;
 	/** Child context of the live turn, including server-authored instructions. */
 	focusedChild?: () => string | undefined;
 	/** A server readiness review or live Build task draft may propose using its existing owner. */
@@ -820,7 +820,9 @@ export const documentTools = {
 						by: { kind: "planner" },
 						key: args.idempotencyKey!,
 						...(args.basedOn !== undefined ? { basedOn: args.basedOn } : {}),
-						requested: !!context.memberRequested?.(),
+						...(context.memberRequestedAt?.() !== undefined
+							? { requestedAt: context.memberRequestedAt()! }
+							: {}),
 					}));
 				if (outcome.kind === "conflict" || outcome.kind === "member-draft") {
 					let held = planStateFacts(outcome.state, plan.revision);

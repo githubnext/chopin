@@ -122,8 +122,7 @@ async function setupBuildFixture(options: {
 } = {}) {
 	/** What Chat was told: a refused one-click Build, and members' plan marks. */
 	let notices: string[] = [];
-	/** Whether the document's Planner turn now is a member's request. */
-	let turn = { requested: false };
+
 	let opened = await openPlan("# Shipping plan\n\nBuild the feature.\n");
 	plansToClose.push(opened.plan);
 	let storage = opened.storage;
@@ -216,7 +215,6 @@ async function setupBuildFixture(options: {
 					}
 					: undefined,
 			planStateMarked: (_id, state) => notices.push(`${state.by.kind} ${state.state}`),
-			turnRequested: () => turn.requested,
 		}),
 	);
 
@@ -291,7 +289,6 @@ async function setupBuildFixture(options: {
 		call,
 		tool,
 		notices,
-		turn,
 		draftGraph,
 	};
 }
@@ -350,26 +347,36 @@ describe("MCP build_plan and shared build starter", () => {
 				planState: { state: "draft", heldBy: { login: "alice" } },
 			},
 		});
-		ctx.turn.requested = true;
+		// Over MCP an agent never lifts it, whatever turn is running: a member marks it ready.
+		let member = await ctx.tool("set_plan_state", {
+			id,
+			state: "ready",
+			revision: 0,
+			reason: "Go",
+		});
+		expect(member.result?.structuredContent).toMatchObject({
+			planState: { state: "ready", seq: 2, by: { kind: "member", login: "alice" } },
+		});
+		expect(member.result?.structuredContent).not.toHaveProperty("planState.heldBy");
 		let marked = await ctx.tool(
 			"set_plan_state",
-			{ ...ready, idempotencyKey: "r2", basedOn: 1 },
+			{ ...ready, idempotencyKey: "r2", basedOn: 2 },
 			planner,
 		);
 		expect(marked.result?.structuredContent).toMatchObject({
 			recorded: true,
 			changed: true,
-			planState: { state: "ready", seq: 2, by: { kind: "planner" } },
+			planState: { state: "ready", seq: 3, by: { kind: "planner" } },
 		});
 		// Its retry changes nothing; an agent's mark posts no member line.
 		expect(
-			(await ctx.tool("set_plan_state", { ...ready, idempotencyKey: "r2", basedOn: 1 }, planner))
+			(await ctx.tool("set_plan_state", { ...ready, idempotencyKey: "r2", basedOn: 2 }, planner))
 				.result?.structuredContent,
 		).toMatchObject({ recorded: true, changed: false });
-		expect(ctx.notices).toEqual(["member draft"]);
+		expect(ctx.notices).toEqual(["member draft", "member ready"]);
 		let read = await ctx.tool("read_document", { id });
-		expect(read.result?.structuredContent?.planState).toMatchObject({ state: "ready", seq: 2 });
-		expect(ctx.opened.plan.planState?.keys).toHaveLength(2);
+		expect(read.result?.structuredContent?.planState).toMatchObject({ state: "ready", seq: 3 });
+		expect(ctx.opened.plan.planState?.keys).toHaveLength(3);
 
 		let started = await ctx.call({ id });
 		expect(started.result?.structuredContent).toMatchObject({ status: "started" });

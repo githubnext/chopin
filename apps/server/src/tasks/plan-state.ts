@@ -23,15 +23,18 @@ export type PlanState = {
 	 * The member who converted the plan to a draft: it stays one until a member marks it ready, or
 	 * the Planner does in a turn a member asked for. A Planner's own draft keeps the hold.
 	 */
-	heldBy?: { id: string; login: string };
+	heldBy?: { id: string; login: string; at: string };
 };
 
 export type PlanStateMark = Pick<PlanState, "state" | "revision" | "reason" | "by"> & {
 	key: string;
 	/** The `seq` of the mark the caller read, 0 for none: any other mark held refuses this one. */
 	basedOn?: number;
-	/** A Planner's mark made in a turn a member asked for, which may lift a member's draft. */
-	requested?: boolean;
+	/**
+	 * When the member's request the Planner's turn acts on was made, in server milliseconds: a
+	 * request made at or after a member's draft lets the Planner's ready lift it.
+	 */
+	requestedAt?: number;
 	at?: string;
 };
 
@@ -58,7 +61,11 @@ export let planStateSchema = z.object({
 	at: z.string().datetime(),
 	seq: z.number().int().positive(),
 	keys: z.array(z.string().min(1).max(128)).min(1).max(PLAN_STATE_KEYS),
-	heldBy: z.object({ id: z.string().min(1), login: z.string().min(1) }).strict().optional(),
+	heldBy: z.object({
+		id: z.string().min(1),
+		login: z.string().min(1),
+		at: z.string().datetime(),
+	}).strict().optional(),
 }).strict();
 
 /** Restore a stored mark, which can't be for a revision the document hasn't reached. */
@@ -82,7 +89,8 @@ export type PlanStateOutcome =
  * document's current revision. A mark for an older revision than the one held counts for nothing,
  * so a late call never undoes a newer mark; at the same revision the later mark wins, unless it
  * was based on a mark that is no longer the one held. A member's draft holds against the Planner:
- * its ready is refused until a member marks the plan ready or asks it to in the turn.
+ * its ready is refused until a member marks the plan ready, or asks it to in a request made at or
+ * after their draft.
  */
 export function markPlanState(
 	current: PlanState | undefined,
@@ -105,20 +113,24 @@ export function markPlanState(
 	if (mark.basedOn !== undefined && mark.basedOn !== (current?.seq ?? 0)) {
 		return { kind: "conflict", state: current };
 	}
-	if (mark.state === "ready" && mark.by.kind === "planner" && current?.heldBy && !mark.requested) {
+	if (
+		mark.state === "ready" && mark.by.kind === "planner" && current?.heldBy
+		&& !(mark.requestedAt !== undefined && mark.requestedAt >= Date.parse(current.heldBy.at))
+	) {
 		return { kind: "member-draft", state: current };
 	}
+	let at = mark.at ?? now().toISOString();
 	let heldBy = mark.state === "ready"
 		? undefined
 		: mark.by.kind === "member"
-		? { id: mark.by.id, login: mark.by.login }
+		? { id: mark.by.id, login: mark.by.login, at }
 		: current?.heldBy;
 	let state: PlanState = {
 		state: mark.state,
 		revision: mark.revision,
 		reason: mark.reason.trim(),
 		by: mark.by,
-		at: mark.at ?? now().toISOString(),
+		at,
 		seq: (current?.seq ?? 0) + 1,
 		keys: [...(current?.keys ?? []), mark.key].slice(-PLAN_STATE_KEYS),
 		...(heldBy ? { heldBy } : {}),
@@ -230,13 +242,33 @@ export function planStateLine(
 	return `${now}, ${marked} (seq ${facts.seq})${held}`;
 }
 
-/** The Chat line for a member's mark, with a fixed id so posting it twice keeps one line. */
-export function planStateNotice(channelId: string, state: PlanState): { id: string; text: string } {
+/** What a member's mark replaced, and whether they gave their own reason, for its Chat line. */
+export type PlanStateMarked = { previous?: PlanState; typed: boolean };
+
+/**
+ * The Chat line for a member's mark, with a fixed id so posting it twice keeps one line. It quotes
+ * the member's reason only when they gave one, and the Planner's when a Mark ready overrode its
+ * draft.
+ */
+export function planStateNotice(
+	channelId: string,
+	state: PlanState,
+	{ previous, typed }: PlanStateMarked,
+): { id: string; text: string } {
 	let who = state.by.kind === "member" ? `@${state.by.login}` : "The Planner";
 	let did = state.state === "ready"
-		? `marked the plan ready to build at revision ${state.revision}`
+		? `marked the plan ready at revision ${state.revision}`
 		: "converted the plan to a draft";
-	return { id: `plan-state:${channelId}:${state.seq}`, text: `${who} ${did}: ${state.reason}` };
+	let why = typed ? `: ${state.reason}` : "";
+	let over = state.state === "ready" && previous?.state === "draft"
+			&& previous.by.kind === "planner"
+		? ` (the Planner had it as a draft: ${previous.reason})`
+		: "";
+	let text = `${who} ${did}${why}${over}`;
+	return {
+		id: `plan-state:${channelId}:${state.seq}`,
+		text: /[.!?]$/.test(text) ? text : `${text}.`,
+	};
 }
 
 /** The plan state and revision a stored document's sidecar holds, or nothing if it holds none. */
