@@ -297,7 +297,6 @@ jobs:
       # Nothing below needs it until the suite runs.
       - name: Colour emoji font
         id: emoji
-        if: ${{ matrix.suite == 'design' }}
         background: true
         run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends fonts-noto-color-emoji
 
@@ -321,8 +320,7 @@ jobs:
       - run: bun node_modules/@playwright/test/cli.js install chromium
 
       - name: Wait for the emoji font
-        if: ${{ matrix.suite == 'design' }}
-        wait: emoji
+        wait: [emoji]
 
       # `e2e/shard-balance.ts` places files, and runs of a long file's tests, by recorded
       # duration; the `e2e` gate merges the shards' reports into one.
@@ -655,7 +653,7 @@ jobs:
           tags: chopin-conversation-plan:ci
 
       - name: Wait for PostgreSQL
-        wait: postgres
+        wait: [postgres]
 
       - name: Run the conversation-plan suite
         run: >-
