@@ -332,7 +332,7 @@ test("hours of long polls on one signal leave no listeners on it, and Ctrl-C can
 	expect(fake.cancelled.length).toBeLessThanOrEqual(1);
 });
 
-test("each answer to either poll brings the limits and sizes saved for the machine, none meaning the defaults, and each request says what it applies now", async () => {
+test("each answer to the work poll brings the limits and sizes saved for the machine, none meaning the defaults, the Planner poll's are left, and each request says what it applies now", async () => {
 	let planners = 0;
 	let work = 0;
 	let fake = chopin({
@@ -369,21 +369,19 @@ test("each answer to either poll brings the limits and sizes saved for the machi
 			planners: { running: () => [], assign() {} },
 			limits(saved) {
 				heard.push(JSON.stringify(saved));
-				if (heard.length === 4) all.resolve();
+				if (heard.length === 2) all.resolve();
 			},
 		});
 		await all.promise;
+		// Both of the Planner poll's answers have come once it asks a third time.
+		await until(() => planners === 3);
 		abort.abort();
 		await serving;
 	} finally {
 		reportOnRequests();
 	}
-	expect(heard.toSorted()).toEqual([
-		'{"cpus":2,"memoryMib":4096,"planner":{"processors":2,"memoryMib":2048}}',
-		'{"cpus":2}',
-		'{"memoryMib":8192}',
-		"{}",
-	]);
+	// The Planner poll's answers bring them too, but only the work poll's, in order, are taken.
+	expect(heard).toEqual(['{"memoryMib":8192}', "{}"]);
 	// Read again for each request, so a change since is on the next.
 	let values = fake.reported.map(value => value?.split(",")[0]);
 	expect(values.length).toBeGreaterThan(4);
@@ -903,11 +901,12 @@ test("fewer builds at once only stops new claims, and work offered after the dro
 	await serving;
 });
 
-test("more builds at once, heard on the Planner poll, is used on the next offer", async () => {
+test("a count the Planner poll brings is left, and the work poll's next answer brings it", async () => {
 	let chopin = scripted();
 	let work = runs();
 	let abort = new AbortController();
 	let slots = 1;
+	let heard: unknown[] = [];
 	let serving = serveWork({
 		connect: async () => chopin.api,
 		signal: abort.signal,
@@ -916,6 +915,7 @@ test("more builds at once, heard on the Planner poll, is used on the next offer"
 		run: work.run,
 		planners: { running: () => [], assign() {} },
 		limits(saved) {
+			heard.push(saved);
 			slots = saved.builds ?? 1;
 		},
 	});
@@ -925,8 +925,12 @@ test("more builds at once, heard on the Planner poll, is used on the next offer"
 		chopin.calls.some(([name, args]) => name === "wait_for_work" && !!args.planners)
 	);
 	chopin.tell({ waiting: true, resources: { builds: 2 } });
+	await Bun.sleep(20);
+	expect(slots).toBe(1);
+	expect(heard).toEqual([{}]);
+	// Every save wakes the work poll, whose answer brings it.
+	chopin.offer({ waiting: true, resources: { builds: 2 } });
 	await until(() => slots === 2);
-	// Every answer brings what is saved now.
 	chopin.offer({ ...build("b2", "doc-2"), resources: { builds: 2 } });
 	await until(() => work.going().length === 2);
 	abort.abort();
@@ -1111,5 +1115,189 @@ test("a poll that fails while runs go on waits for their reports to make the con
 	abort.abort();
 	work.end("b1");
 	work.end("b2");
+	await serving;
+});
+
+test("a lower count a late Planner poll answer brings never comes between the work poll's answers", async () => {
+	let chopin = scripted();
+	let work = runs();
+	let abort = new AbortController();
+	let slots = 1;
+	let heard: Array<number | undefined> = [];
+	let serving = serveWork({
+		connect: async () => chopin.api,
+		signal: abort.signal,
+		output: terminal().output,
+		builds: () => slots,
+		run: work.run,
+		planners: { running: () => [], assign() {} },
+		async sleep() {},
+		limits(saved) {
+			heard.push(saved.builds);
+			slots = saved.builds ?? 1;
+		},
+	});
+	chopin.offer({ ...build("b1", "doc-1"), resources: { builds: 2 } });
+	await until(() => work.going().includes("b1") && chopin.polls() === 2);
+	await until(() =>
+		chopin.calls.some(([name, args]) => name === "wait_for_work" && !!args.planners)
+	);
+	// Its owner lowers it, which the Planner poll's answer brings first, then raises it again: the
+	// work poll's answers, which come in the order asked, are all that is taken, so the count never
+	// goes back to one older than the newest heard.
+	chopin.tell({ waiting: true, resources: { builds: 1 } });
+	chopin.offer({ waiting: true, resources: { builds: 1 } });
+	await until(() => slots === 1);
+	chopin.tell({ waiting: true, resources: { builds: 2 } });
+	chopin.offer({ ...build("b2", "doc-2"), resources: { builds: 1 } });
+	await until(() => chopin.polls() === 4);
+	expect(slots).toBe(1);
+	expect(chopin.claimed().map(args => args.id)).toEqual(["b1"]);
+	expect(heard).toEqual([2, 1, 1]);
+	chopin.offer({ ...build("b2", "doc-2"), resources: { builds: 2 } });
+	await until(() => work.going().includes("b2"));
+	abort.abort();
+	work.end("b1");
+	work.end("b2");
+	await serving;
+});
+
+test("a claim refused as about its work, such as an archived document, is left and the next work claimed", async () => {
+	let refusals = ["document-archived", "build-inactive", "not-found"];
+	let chopin = scripted(args => {
+		let code = refusals.shift();
+		if (code) throw new ConnectorError(code, `Chopin refused the claim (${code}).`, 409);
+		return { claimed: args.id };
+	});
+	let work = runs();
+	let abort = new AbortController();
+	let waits: number[] = [];
+	let serving = serveWork({
+		connect: async () => chopin.api,
+		signal: abort.signal,
+		output: terminal().output,
+		builds: () => 2,
+		run: work.run,
+		async sleep(ms) {
+			waits.push(ms);
+		},
+	});
+	for (let id of ["gone-1", "gone-2", "gone-3", "b1"]) chopin.offer(build(id, `doc-${id}`));
+	await until(() => work.going().includes("b1"));
+	expect(waits).toEqual([1000, 2000, 4000]);
+	expect(chopin.claimed().map(args => args.id)).toEqual(["gone-1", "gone-2", "gone-3", "b1"]);
+	abort.abort();
+	work.end("b1");
+	await serving;
+});
+
+test("a claim whose answer was lost is sent again, the same, on the connection made again, before any poll", async () => {
+	let lost = true;
+	let chopin = scripted(args => {
+		if (lost) {
+			lost = false;
+			throw new ConnectorError("unavailable", "Chopin is restarting.", 503);
+		}
+		return { claimed: args.id };
+	});
+	let work = runs();
+	let abort = new AbortController();
+	let connects = 0;
+	let serving = serveWork({
+		connect: async () => {
+			connects++;
+			return chopin.api;
+		},
+		signal: abort.signal,
+		output: terminal().output,
+		builds: () => 2,
+		random: () => 0,
+		run: work.run,
+		async sleep() {},
+	});
+	chopin.offer(build("b1", "doc-1"));
+	await until(() => work.going().includes("b1"));
+	expect(connects).toBe(2);
+	expect(chopin.calls.slice(0, 3).map(([name, args]) => [name, args])).toEqual([
+		["wait_for_work", {}],
+		["claim_implementation_build", { id: "b1", documentId: "doc-1" }],
+		["claim_implementation_build", { id: "b1", documentId: "doc-1" }],
+	]);
+	abort.abort();
+	work.end("b1");
+	await serving;
+});
+
+test("a claim whose answer was lost while runs go on is sent again once their reports make the connection again", async () => {
+	let lost = false;
+	let chopin = scripted(args => {
+		if (lost) {
+			lost = false;
+			throw new ConnectorError("unavailable", "Chopin is restarting.", 503);
+		}
+		return { claimed: args.id };
+	});
+	let work = runs();
+	let abort = new AbortController();
+	let connects = 0;
+	let serving = serveWork({
+		connect: async () => {
+			connects++;
+			return chopin.api;
+		},
+		signal: abort.signal,
+		output: terminal().output,
+		builds: () => 2,
+		random: () => 0,
+		run: work.run,
+	});
+	chopin.offer(build("b1", "doc-1"));
+	await until(() => work.going().includes("b1") && chopin.polls() === 2);
+	lost = true;
+	chopin.offer(build("b2", "doc-2"));
+	await Bun.sleep(30);
+	expect(work.going()).toEqual(["b1"]);
+	await work.report("b1");
+	await until(() => work.going().includes("b2"));
+	expect(connects).toBe(2);
+	let after = chopin.calls.findIndex(([name]) => name === "renew_implementation_build");
+	// The same claim goes first on the connection the run's report made, ahead of any poll.
+	expect(chopin.calls[after + 1]).toEqual([
+		"claim_implementation_build",
+		{ id: "b2", documentId: "doc-2" },
+	]);
+	abort.abort();
+	work.end("b1");
+	work.end("b2");
+	await serving;
+});
+
+test("a claim of an investigation whose answer was lost, refused when sent again, is left", async () => {
+	let answers = [
+		() => {
+			throw new ConnectorError("unavailable", "Chopin is restarting.", 503);
+		},
+		() => {
+			throw new ConnectorError("connection-forbidden", "Chopin refused the claim.", 403);
+		},
+	];
+	let chopin = scripted(args => answers.shift()?.() ?? { claimed: args.id });
+	let work = runs();
+	let abort = new AbortController();
+	let serving = serveWork({
+		connect: async () => chopin.api,
+		signal: abort.signal,
+		output: terminal().output,
+		run: work.run,
+		random: () => 0,
+		async sleep() {},
+	});
+	chopin.offer({ id: "e1", kind: "experiment" });
+	await until(() => chopin.claimed().length === 2 && chopin.polls() === 2);
+	chopin.offer({ id: "e2", kind: "experiment" });
+	await until(() => work.going().includes("e2"));
+	expect(chopin.claimed()).toEqual([{ id: "e1" }, { id: "e1" }, { id: "e2" }]);
+	abort.abort();
+	work.end("e2");
 	await serving;
 });

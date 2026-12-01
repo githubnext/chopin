@@ -184,8 +184,8 @@ export async function serveWork(options: {
 	 */
 	planners?: Planners;
 	/**
-	 * Hears the limits its owner saved for the machine's agents, as every answer to a poll carries
-	 * them (`{}`, the defaults, where it carries none).
+	 * Hears the limits its owner saved for the machine's agents, as every answer to the work poll
+	 * carries them (`{}`, the defaults, where it carries none), in the order they come.
 	 */
 	limits?: (saved: ResourceLimits) => void;
 	/** How many builds may run at once now; one if not said. */
@@ -263,10 +263,25 @@ export async function serveWork(options: {
 	let ended = async () => {
 		while (running.size) await Promise.all(running.keys());
 	};
-	let limits = options.limits && ((saved: ResourceLimits) => {
-		options.limits!(saved);
+	/**
+	 * The requests whose answers the limits saved are taken from, numbered as they are sent: the work
+	 * poll, of which one is out at a time, and each registration, made while none is; and the newest
+	 * whose answer was applied, so an answer to an older one, as a poll a registration replaced,
+	 * changes nothing. The Planner poll's answers bring them too but are never taken: a long poll sent
+	 * later can be answered sooner, so two polls' answers can't be put in order by when they were
+	 * sent, and every change wakes the work poll anyway.
+	 */
+	let asked = 0;
+	let applied = 0;
+	let ask = () => ++asked;
+	let heard = (request: number, saved: ResourceLimits) => {
+		if (request <= applied) return;
+		applied = request;
+		options.limits?.(saved);
 		wake();
-	});
+	};
+	/** An offer whose claim may have landed with its answer lost, which is claimed again first. */
+	let unanswered: { offer?: Offer } = {};
 	let drop = (api: Api) => {
 		if (current === api) current = undefined;
 		void api.close().catch(() => {});
@@ -284,10 +299,14 @@ export async function serveWork(options: {
 			connectTimeoutMs,
 		);
 		let attempt = outer ? AbortSignal.any([outer, timeout.signal]) : timeout.signal;
+		// Registering brings the limits saved too, which an older poll's answer can't take back.
+		let request = ask();
 		try {
 			let opening = options.connect(attempt);
 			opening.then(late => attempt.aborted && void late.close().catch(() => {}), () => {});
-			return await abandoned(opening, attempt);
+			let opened = await abandoned(opening, attempt);
+			applied = Math.max(applied, request);
+			return opened;
 		} finally {
 			clearTimeout(timer);
 		}
@@ -335,7 +354,9 @@ export async function serveWork(options: {
 				reconnected,
 				pause,
 				ending: () => !!failed,
-				...(limits ? { limits } : {}),
+				ask,
+				heard,
+				unanswered,
 				classify,
 				sleep,
 			});
@@ -423,16 +444,23 @@ async function serveBoth(
 		pause: (ms: number, signal: AbortSignal) => Promise<void>;
 		/** Whether a run failed so serving ends, which both polls look at before each next step. */
 		ending: () => boolean;
+		/** Numbers a request that brings the limits saved, as it is sent. */
+		ask: () => number;
+		/** Hears the limits saved on the answer to the request numbered `request`. */
+		heard: (request: number, saved: ResourceLimits) => void;
+		unanswered: { offer?: Offer };
 		signal: AbortSignal;
 		planners?: Planners;
 		classify: Classify;
 		sleep: (ms: number, signal: AbortSignal) => Promise<void>;
 		random?: () => number;
-		limits?: (saved: ResourceLimits) => void;
 	},
 ) {
-	let heard = (answer: unknown) =>
-		options.limits?.(parseResourceLimits((answer as { resources?: unknown } | null)?.resources));
+	let heard = (request: number, answer: unknown) =>
+		options.heard(
+			request,
+			parseResourceLimits((answer as { resources?: unknown } | null)?.resources),
+		);
 	let work = {
 		signal: options.signal,
 		start: options.start,
@@ -441,6 +469,8 @@ async function serveBoth(
 		reconnected: options.reconnected,
 		pause: options.pause,
 		ending: options.ending,
+		ask: options.ask,
+		unanswered: options.unanswered,
 		classify: options.classify,
 		sleep: options.sleep,
 		...(options.random ? { random: options.random } : {}),
@@ -457,8 +487,11 @@ async function serveBoth(
 	};
 	await Promise.all([
 		serve(link, { ...work, signal }).catch(fail),
-		pollPlanners(link, planners, signal, options.classify, options.ending, options.random, heard)
-			.catch(fail),
+		pollPlanners(link, planners, signal, {
+			classify: options.classify,
+			ending: options.ending,
+			...(options.random ? { random: options.random } : {}),
+		}).catch(fail),
 	]);
 	if (failure && !options.signal.aborted) throw failure.error;
 }
@@ -473,14 +506,15 @@ async function pollPlanners(
 	api: Link,
 	planners: Planners,
 	signal: AbortSignal,
-	classify: Classify,
-	ending: () => boolean,
-	random?: () => number,
-	heard?: (answer: unknown) => void,
+	options: {
+		classify: Classify;
+		ending: () => boolean;
+		random?: () => number;
+	},
 ) {
 	let attempt = 0;
 	for (;;) {
-		if (signal.aborted || ending()) return;
+		if (signal.aborted || options.ending()) return;
 		let answer: Partial<PlannerControl>;
 		let asked = planners.running();
 		try {
@@ -490,12 +524,11 @@ async function pollPlanners(
 			attempt = 0;
 		} catch (error) {
 			if (signal.aborted) return;
-			if (!transient(classify(error))) throw error;
-			await delay(backoff(attempt++, random), signal);
+			if (!transient(options.classify(error))) throw error;
+			await delay(backoff(attempt++, options.random), signal);
 			continue;
 		}
 		if (signal.aborted) return;
-		heard?.(answer);
 		if (answer.kind === "planners" && Array.isArray(answer.planners)) {
 			let stopped = answer.stopped && typeof answer.stopped === "object"
 				? answer.stopped
@@ -508,7 +541,11 @@ async function pollPlanners(
 	}
 }
 
-/** Refusals of a claim that mean the work offered is no longer this connection's to take now. */
+/**
+ * Refusals of a claim that are about the work offered, not this machine: it is no longer this
+ * connection's to take now, or no one's, as when its document was archived, locked or deleted, or
+ * its machine's owner can no longer push to its repository. Other work goes on.
+ */
 const TAKEN = new Set([
 	"workspace-busy",
 	"build-already-claimed",
@@ -516,18 +553,29 @@ const TAKEN = new Set([
 	// Offered on a connection a run's report replaced before the claim went out.
 	"build-forbidden",
 	"connection-forbidden",
+	"build-expired",
+	"build-inactive",
+	"document-archived",
+	"document-locked",
+	"not-found",
+	"repository-forbidden",
 ]);
+
+/** Work Chopin offered: what it is, and the document it names. */
+type Offer = { id: string; kind: WorkKind; documentId?: string };
 
 /**
  * The long poll for work: one `wait_for_work` out at all times, full or not, so every answer brings
  * the limits saved now, and a raise is heard and reported on the next request; each run is started
  * without waiting for it to end. It returns only when `signal` aborts. A build is claimed only while
  * there is room for it, and an investigation or prototype only while nothing runs; work offered
- * that can't be claimed is left for Chopin to offer again after a second, twice as long each time
- * in a row up to 30 seconds, or at once when a run ends. A refused claim waits the same way. While
- * runs go on, a poll or claim that failed in a way retrying can help is tried again on the
- * reconnect backoff once their reports have made the connection again, rather than end serving,
- * which would connect beside them, or register the machine itself.
+ * that can't be claimed, or whose claim Chopin refused as about that work, is left for Chopin to
+ * offer again after a second, twice as long each time in a row up to 30 seconds, or at once when a
+ * run ends. A claim whose answer was lost may have landed, so it is sent again, the same, before
+ * anything else, on the connection made again, until Chopin answers it either way. While runs go
+ * on, a poll or claim that failed in a way retrying can help is tried again on the reconnect
+ * backoff once their reports have made the connection again, rather than end serving, which would
+ * connect beside them, or register the machine itself.
  */
 async function serve(
 	api: Link,
@@ -538,14 +586,16 @@ async function serve(
 		reconnected: (signal: AbortSignal) => Promise<void>;
 		pause: (ms: number, signal: AbortSignal) => Promise<void>;
 		ending: () => boolean;
+		ask: () => number;
+		heard: (request: number, answer: unknown) => void;
+		unanswered: { offer?: Offer };
 		signal: AbortSignal;
 		classify: Classify;
 		sleep: (ms: number, signal: AbortSignal) => Promise<void>;
 		random?: () => number;
-		heard?: (answer: unknown) => void;
 	},
 ) {
-	let { signal, sleep } = options;
+	let { signal, sleep, unanswered } = options;
 	/** Offers in a row this connector left or Chopin refused it, each waited on twice as long. */
 	let passed = 0;
 	let attempt = 0;
@@ -556,53 +606,62 @@ async function serve(
 		await options.reconnected(signal);
 		return true;
 	};
+	/** The next work to claim, or undefined where there is none now or it must wait. */
+	let next = async (): Promise<Offer | undefined> => {
+		let request = options.ask();
+		let offered: { id?: unknown; kind?: unknown; documentId?: unknown };
+		try {
+			offered = await api.call("wait_for_work", {}, signal) as typeof offered;
+		} catch (error) {
+			if (await retried(error)) return;
+			throw error;
+		}
+		attempt = 0;
+		if (signal.aborted) return;
+		options.heard(request, offered);
+		let { id, kind, documentId } = offered;
+		if (typeof id !== "string" || kind !== "implementation" && kind !== "experiment") {
+			passed = 0;
+			return;
+		}
+		if (options.ending()) return;
+		if (kind === "implementation" ? !options.room() : options.busy()) {
+			await wait();
+			return;
+		}
+		// Only a Chopin that names the document offered takes it back on the claim.
+		return {
+			id,
+			kind,
+			...(kind === "implementation" && typeof documentId === "string" ? { documentId } : {}),
+		};
+	};
 	try {
 		while (!signal.aborted && !options.ending()) {
-			let offered: { id?: string; kind?: WorkKind; documentId?: unknown };
-			try {
-				offered = await api.call("wait_for_work", {}, signal) as typeof offered;
-			} catch (error) {
-				if (await retried(error)) continue;
-				throw error;
-			}
-			attempt = 0;
-			if (signal.aborted) break;
-			options.heard?.(offered);
-			if (!offered.id || !offered.kind) {
-				passed = 0;
-				continue;
-			}
-			if (options.ending()) continue;
-			let implementation = offered.kind === "implementation";
-			if (implementation ? !options.room() : options.busy()) {
-				await wait();
-				continue;
-			}
+			let offer = unanswered.offer ?? await next();
+			if (!offer || signal.aborted) continue;
 			let claim;
 			try {
 				claim = await api.call(
-					implementation ? "claim_implementation_build" : "claim_experiment",
-					{
-						id: offered.id,
-						// Only a Chopin that names the document offered takes it back on the claim.
-						...(implementation && typeof offered.documentId === "string"
-							? { documentId: offered.documentId }
-							: {}),
-					},
+					offer.kind === "implementation" ? "claim_implementation_build" : "claim_experiment",
+					{ id: offer.id, ...(offer.documentId ? { documentId: offer.documentId } : {}) },
 					signal,
 				);
 			} catch (error) {
 				if (error instanceof ConnectorError && TAKEN.has(error.code)) {
+					delete unanswered.offer;
 					await wait();
 					continue;
 				}
+				if (!signal.aborted && transient(options.classify(error))) unanswered.offer = offer;
 				if (await retried(error)) continue;
 				throw error;
 			}
+			delete unanswered.offer;
 			passed = 0;
 			// A claim answered after Ctrl-C is not run; leaving disconnects, which gives it back.
 			if (signal.aborted) break;
-			options.start(offered.kind, claim);
+			options.start(offer.kind, claim);
 		}
 	} catch (error) {
 		if (!signal.aborted) throw error;
