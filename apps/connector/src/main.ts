@@ -746,12 +746,15 @@ export async function connect(args: string[], injected: Injected = {}) {
 	let unwatch = service ? onStopRequest(directory, stop) : () => {};
 	let permissions = permissionMemory();
 	let report = sandbox.report;
-	/** Applies the limits and sizes Chopin answered with, saying so when what agents get changes. */
+	/**
+	 * Applies the limits and sizes Chopin answered with, saying so when what agents get changes, and
+	 * whether it did.
+	 */
 	let limits = (saved: Parameters<ResourcePool["update"]>[0]) => {
 		let shown = () => JSON.stringify([pool.limits(), pool.applied().sizes, pool.builds()]);
 		let before = shown();
 		pool.update(saved);
-		if (shown() === before) return;
+		if (shown() === before) return false;
 		void builds.record(pool.builds());
 		output.say(
 			output.style.dim(
@@ -760,6 +763,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 				}`,
 			),
 		);
+		return true;
 	};
 	try {
 		if (report.engine === "nvx") runAgentsIn(report.hypervisor);
