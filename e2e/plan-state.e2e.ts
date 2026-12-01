@@ -185,7 +185,7 @@ test("Mark ready asks first, quoting why the plan is a draft, then lets the plan
 	await shoot(page, "marked-ready-light");
 });
 
-test("a member's Convert to draft holds the plan until a member marks it ready", async ({ seed, join: enter }) => {
+test("a member's Convert to draft holds the plan until a member marks it ready or asks the Planner to", async ({ seed, join: enter }) => {
 	await seed(SOURCE, seeded(READY));
 	let page = await enter("ana", DESKTOP);
 	await openBuild(page);
@@ -195,7 +195,9 @@ test("a member's Convert to draft holds the plan until a member marks it ready",
 	await dialog.getByRole("button", { name: "Convert to draft", exact: true }).click();
 	await expect(dialog).toBeHidden();
 	await expect(card).toContainText("Converted to draft by @ana at revision 14");
-	await expect(card).toContainText("Held as a draft by @ana until a member marks it ready.");
+	await expect(card).toContainText(
+		"Held as a draft by @ana until a member marks it ready or asks the Planner to.",
+	);
 	await expect(page.getByRole("button", { name: "Build plan", exact: true }))
 		.toHaveAttribute("aria-disabled", "true");
 	await shoot(page, "held-light");

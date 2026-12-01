@@ -336,7 +336,7 @@ describe("design audit specimens", () => {
 				"Marked ready by @mona at revision 14",
 				"Mark the plan ready to build?",
 				'aria-label="Plan: Ready. Marked ready by @mona at revision 14, 1m ago"',
-				"Held as a draft by @mona until a member marks it ready.",
+				"Held as a draft by @mona until a member marks it ready or asks the Planner to.",
 			]
 		) {
 			expect(planState).toContain(words);

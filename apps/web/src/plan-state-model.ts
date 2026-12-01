@@ -66,7 +66,10 @@ export function planStateLook(
 		byline: `${head} at revision ${view.revision}${when ? `, ${when}` : ""}`,
 		checking: changed && view.checking === true,
 		...(state === "draft" && view.heldBy
-			? { held: `Held as a draft by @${view.heldBy.login} until a member marks it ready.` }
+			? {
+				held:
+					`Held as a draft by @${view.heldBy.login} until a member marks it ready or asks the Planner to.`,
+			}
 			: {}),
 		...(canEdit
 			? {
