@@ -172,4 +172,16 @@ describe("the GitHub App acting as itself", () => {
 		let error = await client.token("77", "score", { contents: "read" }).catch(caught => caught);
 		expect(error).toBeInstanceOf(GitHubError);
 	});
+
+	it("counts a token GitHub no longer knows or accepts as given back, and throws only what may pass", async () => {
+		// Revoked already, as by the machine that held it, or expired: GitHub refuses it.
+		for (let status of [401, 404]) {
+			let { client } = github({ "DELETE /installation/token": [status] });
+			expect(await client.revoke("ghs_gone")).toBeUndefined();
+		}
+		for (let status of [500, 503]) {
+			let { client } = github({ "DELETE /installation/token": [status] });
+			expect(await client.revoke("ghs_held").catch(caught => caught)).toBeInstanceOf(GitHubError);
+		}
+	});
 });
