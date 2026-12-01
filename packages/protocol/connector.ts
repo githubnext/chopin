@@ -138,6 +138,13 @@ export const CONNECTOR_RESOURCES_HEADER = "chopin-connector-resources";
  * before per-agent sizes sends none, and sizes every agent from the limits alone.
  */
 export const CONNECTOR_AGENT_SIZES_HEADER = "chopin-connector-agent-sizes";
+/**
+ * How many builds the connector runs at once now, sent with its limits: a whole number from 1 to
+ * `BUILDS_MAX` (`buildsAtOnce`). Chopin gives a connection at most that many builds to hold at once
+ * and queues the rest; a connector from before sends none and runs one at a time, which is what
+ * Chopin holds it to.
+ */
+export const CONNECTOR_BUILDS_HEADER = "chopin-connector-builds";
 
 /**
  * Why a connector can't hold its agents to the machine's limits together, each as a clause that
@@ -178,13 +185,15 @@ export type AgentSizeChoice = { processors?: number; memoryMib?: number };
  * its answer to a connection and to every `wait_for_work`, both polls, and leaves it out while
  * nothing is saved, as a server from before does: an answer without it means the defaults. A
  * connector from before ignores it, and one from before per-agent sizes ignores `planner` and
- * `build`.
+ * `build`. `builds` is how many builds the machine runs at once, from 1 to `BUILDS_MAX`; left out,
+ * it is Auto (`buildsAtOnce`), and a connector from before builds at once ignores it.
  */
 export type ResourceLimits = {
 	cpus?: number;
 	memoryMib?: number;
 	planner?: AgentSizeChoice;
 	build?: AgentSizeChoice;
+	builds?: number;
 };
 /** Both limits, with any left out replaced by its default. */
 export type Limits = { cpus: number; memoryMib: number };
@@ -194,8 +203,9 @@ export type AgentSize = { processors: 1 | 2 | 4 | 8; memoryMib: number };
 export type HostSize = { processors: number; memoryMib: number; multiVcpu: boolean };
 /**
  * The limits a connector holds its agents to now, the size an agent sized Auto gets, and, from a
- * connector that sizes them apart, the size a Planner and a build it starts now get; where it can't
- * hold them together, why, if it says.
+ * connector that sizes them apart, the size a Planner and a build it starts now get; from one that
+ * runs several builds at once, how many it runs now; where it can't hold them together, why, if it
+ * says.
  */
 export type AppliedResources = Limits & {
 	capped: boolean;
@@ -203,6 +213,7 @@ export type AppliedResources = Limits & {
 	agentMemoryMib: number;
 	uncapped?: UncappedReason;
 	sizes?: Record<AgentKind, AgentSize>;
+	builds?: number;
 };
 /** What a connector reports of its machine's resources: its size, and what it applies. */
 export type ResourcesReport = { host: HostSize; applied?: AppliedResources };
@@ -223,6 +234,8 @@ export const AGENT_MEMORY_CHOICE_MAX_MIB = 64 * MIB_PER_GIB;
 export const AGENT_MEMORY_RESERVE_MIB = MIB_PER_GIB;
 /** The least memory limit: room for one agent of 1 GiB beside its reserve. */
 export const MEMORY_LIMIT_MIN_MIB = 2 * MIB_PER_GIB;
+/** The most builds a machine runs at once, whatever its owner saved or its limits leave room for. */
+export const BUILDS_MAX = 16;
 /** The vCPU counts an agent's microVM may boot with. */
 export const AGENT_PROCESSORS = [1, 2, 4, 8] as const;
 
@@ -322,6 +335,20 @@ export function agentSize(
 }
 
 /**
+ * How many builds a machine runs at once under `limits`, each booting with `size`: what its owner
+ * saved, held to 1 to `BUILDS_MAX`, or, Auto, as many as both limits hold side by side, each build's
+ * memory with `AGENT_MEMORY_RESERVE_MIB` beside it and its vCPUs, at least one. Builds of 8 vCPUs
+ * and 16 GiB run 10 at once under 80 CPUs and 609 GiB, and 2 under 16 CPUs and 58 GiB.
+ */
+export function buildsAtOnce(limits: Limits, size: AgentSize, saved?: number): number {
+	let range = { min: 1, max: BUILDS_MAX };
+	if (saved !== undefined) return held(Math.floor(saved), range);
+	let byMemory = Math.floor(limits.memoryMib / (size.memoryMib + AGENT_MEMORY_RESERVE_MIB));
+	let byCpus = Math.floor(limits.cpus / size.processors);
+	return held(Math.min(byMemory, byCpus), range);
+}
+
+/**
  * The sizes a machine's owner may choose for a kind of agent, by name, as GitHub Codespaces names
  * its machine types. Chopin keeps and sends a choice as its vCPUs and memory, never its name, so a
  * connector sizes an agent from the numbers alone.
@@ -355,8 +382,9 @@ export function agentSizeFits(
 }
 
 /**
- * Whether `limits` may be saved for a host: each limit in its range, memory in whole GiB, and each
- * size one of `AGENT_SIZES` whose memory fits the host's largest memory limit. A size above the
+ * Whether `limits` may be saved for a host: each limit in its range, memory in whole GiB, builds at
+ * once from 1 to `BUILDS_MAX`, and each size one of `AGENT_SIZES` whose memory fits the host's
+ * largest memory limit. A size above the
  * limits saved beside it, or with more vCPUs than its NVX boots, is kept, and held to them as each
  * agent is let in, so lowering a limit never needs the sizes changed first.
  */
@@ -373,6 +401,7 @@ export function limitsFit(
 	return (limits.cpus === undefined || within(limits.cpus, range.cpus))
 		&& (limits.memoryMib === undefined
 			|| within(limits.memoryMib, range.memoryMib) && limits.memoryMib % MIB_PER_GIB === 0)
+		&& (limits.builds === undefined || within(limits.builds, { min: 1, max: BUILDS_MAX }))
 		&& AGENT_KINDS.every(kind => fits(limits[kind]));
 }
 
@@ -413,7 +442,14 @@ export function parseResourcesReport(
 		}
 		: undefined;
 	let sizes = applied && agentSizes(header(CONNECTOR_AGENT_SIZES_HEADER));
-	return { host, ...(applied ? { applied: { ...applied, ...(sizes ? { sizes } : {}) } } : {}) };
+	let builds = count(header(CONNECTOR_BUILDS_HEADER));
+	let runs = applied && builds !== undefined && builds <= BUILDS_MAX ? builds : undefined;
+	return {
+		host,
+		...(applied
+			? { applied: { ...applied, ...(sizes ? { sizes } : {}), ...(runs ? { builds: runs } : {}) } }
+			: {}),
+	};
 }
 
 /** The sizes in `CONNECTOR_AGENT_SIZES_HEADER`, or undefined where it isn't one of them each. */
@@ -457,6 +493,7 @@ export function resourcesHeaders(report: ResourcesReport): Record<string, string
 				]).join(","),
 			}
 			: {}),
+		...(applied?.builds ? { [CONNECTOR_BUILDS_HEADER]: String(applied.builds) } : {}),
 	};
 }
 
@@ -483,7 +520,7 @@ function sizeChoice(value: unknown): AgentSizeChoice {
  */
 export function parseResourceLimits(value: unknown): ResourceLimits {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return {};
-	let { cpus, memoryMib } = value as Record<string, unknown>;
+	let { cpus, memoryMib, builds } = value as Record<string, unknown>;
 	let sizes = Object.fromEntries(
 		AGENT_KINDS.map(kind => [kind, sizeChoice((value as Record<string, unknown>)[kind])] as const)
 			.filter(([, choice]) => Object.keys(choice).length),
@@ -491,6 +528,7 @@ export function parseResourceLimits(value: unknown): ResourceLimits {
 	return {
 		...(whole(cpus) ? { cpus } : {}),
 		...(whole(memoryMib) ? { memoryMib } : {}),
+		...(whole(builds) && builds <= BUILDS_MAX ? { builds } : {}),
 		...sizes,
 	};
 }

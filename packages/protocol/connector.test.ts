@@ -3,7 +3,10 @@ import {
 	AGENT_SIZES,
 	agentSize,
 	agentSizeFits,
+	BUILDS_MAX,
+	buildsAtOnce,
 	CONNECTOR_AGENT_SIZES_HEADER,
+	CONNECTOR_BUILDS_HEADER,
 	CONNECTOR_HOST_MEMORY_HEADER,
 	CONNECTOR_HOST_PROCESSORS_HEADER,
 	CONNECTOR_MULTI_VCPU_HEADER,
@@ -442,6 +445,65 @@ test("what a connector sizes apart travels beside its limits, which read as befo
 		expect(applied?.memoryMib).toBe(16_384);
 	}
 	// Sizes without limits applied are none.
+	let { [CONNECTOR_RESOURCES_HEADER]: __, ...unlimited } = sent;
+	expect(parseResourcesReport(headers(unlimited))).toEqual({ host: report.host });
+});
+
+test("Auto runs as many builds at once as both limits hold side by side, from 1 to 16", () => {
+	let build = { processors: 8 as const, memoryMib: 16_384 };
+	expect(buildsAtOnce({ cpus: 80, memoryMib: 609 * 1024 }, build)).toBe(10);
+	expect(buildsAtOnce({ cpus: 16, memoryMib: 58 * 1024 }, build)).toBe(2);
+	// Memory is what runs out first: three builds of 16 GiB each need 3 GiB more beside them.
+	expect(buildsAtOnce({ cpus: 64, memoryMib: 50 * 1024 }, build)).toBe(2);
+	// A small machine still runs one, which its pool lets in when there is room.
+	expect(buildsAtOnce({ cpus: 2, memoryMib: 13 * 1024 }, { processors: 2, memoryMib: 12_288 }))
+		.toBe(1);
+	expect(buildsAtOnce({ cpus: 1, memoryMib: 2048 }, { processors: 8, memoryMib: 16_384 })).toBe(1);
+	expect(buildsAtOnce({ cpus: 512, memoryMib: 4096 * 1024 }, { processors: 1, memoryMib: 1024 }))
+		.toBe(BUILDS_MAX);
+	// What its owner saved is held to 1 to 16, whatever the limits leave room for.
+	expect(buildsAtOnce({ cpus: 2, memoryMib: 4096 }, build, 6)).toBe(6);
+	expect(buildsAtOnce({ cpus: 80, memoryMib: 609 * 1024 }, build, 1)).toBe(1);
+	expect(buildsAtOnce({ cpus: 80, memoryMib: 609 * 1024 }, build, 40)).toBe(BUILDS_MAX);
+	expect(buildsAtOnce({ cpus: 80, memoryMib: 609 * 1024 }, build, 0)).toBe(1);
+});
+
+test("builds at once may be saved from 1 to 16, and are read defensively from Chopin's answer", () => {
+	let host = { processors: 8, memoryMib: 32_768 };
+	expect(limitsFit({ builds: 1 }, host)).toBe(true);
+	expect(limitsFit({ builds: BUILDS_MAX }, host)).toBe(true);
+	for (let builds of [0, BUILDS_MAX + 1, 1.5, -2]) expect(limitsFit({ builds }, host)).toBe(false);
+	expect(parseResourceLimits({ builds: 4, cpus: 2 })).toEqual({ builds: 4, cpus: 2 });
+	for (let builds of [0, 17, 2.5, "4", null]) {
+		expect(parseResourceLimits({ builds, cpus: 2 })).toEqual({ cpus: 2 });
+	}
+});
+
+test("how many builds a connector runs at once travels beside its limits, and none means one", () => {
+	let report = {
+		host: { processors: 80, memoryMib: 629 * 1024, multiVcpu: true },
+		applied: {
+			cpus: 80,
+			memoryMib: 609 * 1024,
+			capped: true,
+			agentProcessors: 8,
+			agentMemoryMib: 16_384,
+			builds: 10,
+		},
+	};
+	let sent = resourcesHeaders(report);
+	expect(sent[CONNECTOR_BUILDS_HEADER]).toBe("10");
+	expect(sent[CONNECTOR_RESOURCES_HEADER]).toBe("80,623616,1,8,16384");
+	expect(parseResourcesReport(headers(sent))).toEqual(report);
+	// A connector from before builds at once sends none.
+	let { [CONNECTOR_BUILDS_HEADER]: _, ...older } = sent;
+	expect(parseResourcesReport(headers(older))?.applied?.builds).toBeUndefined();
+	for (let value of ["0", "17", "x", "2,3", "-1"]) {
+		expect(
+			parseResourcesReport(headers({ ...sent, [CONNECTOR_BUILDS_HEADER]: value }))?.applied?.builds,
+		).toBeUndefined();
+	}
+	// Builds at once without limits applied are none.
 	let { [CONNECTOR_RESOURCES_HEADER]: __, ...unlimited } = sent;
 	expect(parseResourcesReport(headers(unlimited))).toEqual({ host: report.host });
 });
