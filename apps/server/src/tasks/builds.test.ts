@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { openPlan } from "../testing/plan";
 import * as Plan from "../plan/service";
-import { implementationGraphs } from "./plan-graphs";
+import { applyPlanState, implementationGraphs } from "./plan-graphs";
 import { pickBuild, queueBuild, reportBuild, restoreBuilds } from "./builds";
 
 let task = {
@@ -102,6 +102,69 @@ test("a stale graph approval or an accepted comment cannot queue a build", async
 	expect(plan.builds).toEqual([]);
 	plan.threads.clear();
 	await Plan.close(plan);
+});
+
+test("a draft plan can't queue a build in the step that commits it, and its mark survives a reopen", async () => {
+	let { plan, backend, server } = await prepared();
+	let input = {
+		planRevision: 0,
+		graphVersion: 1,
+		graphRevision: 1,
+		user: "U_test",
+		connectionId: "laptop",
+		machineId: "M_laptop",
+		repositoryId: "R_test",
+		checkout,
+	};
+	let member = { kind: "member" as const, id: "U_ana", login: "ana" };
+	// Ready when Build was pressed; a member converts it to a draft before the build commits.
+	await Plan.exclusive(
+		plan,
+		() =>
+			applyPlanState(plan, {
+				state: "ready",
+				revision: 0,
+				reason: "Spec is in",
+				by: member,
+				key: "a",
+			}),
+	);
+	await Plan.exclusive(
+		plan,
+		() =>
+			applyPlanState(plan, {
+				state: "draft",
+				reason: "Needs the refund rule",
+				by: member,
+				key: "b",
+			}),
+	);
+	await expect(queueBuild(plan, input)).rejects.toThrow(
+		"The plan is a draft: Needs the refund rule",
+	);
+	expect(plan.builds).toEqual([]);
+	let id = plan.id;
+	await Plan.close(plan);
+	let reopened = await Plan.open(id, backend, server);
+	expect(reopened.planState).toMatchObject({
+		state: "draft",
+		revision: 0,
+		seq: 2,
+		keys: ["a", "b"],
+	});
+	await Plan.exclusive(
+		reopened,
+		() =>
+			applyPlanState(reopened, {
+				state: "ready",
+				revision: 0,
+				reason: "Settled",
+				by: member,
+				key: "c",
+			}),
+	);
+	expect((await queueBuild(reopened, input)).state).toBe("queued");
+	await Plan.close(reopened);
 });
 
 test("open decisions do not stop a build from queueing, and stay open", async () => {

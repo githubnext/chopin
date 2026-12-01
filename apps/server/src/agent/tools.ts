@@ -27,9 +27,18 @@ import * as Questions from "../questions/service";
 import { limits, ULID } from "@chopin/dialect";
 import { READING_IN_PARTS } from "../document-reading";
 import { readingModelOutput } from "./reading-output";
-import { implementationGraphs, implementationReadiness } from "../tasks/plan-graphs";
+import {
+	applyPlanState,
+	implementationGraphs,
+	implementationReadiness,
+} from "../tasks/plan-graphs";
 import { planSourceFor } from "../tasks/plan-source";
-import { documentIdentity, implementationActive } from "../plan/service";
+import {
+	PLAN_STATE_REASON_MAX,
+	planStateFacts,
+	SET_PLAN_STATE_DESCRIPTION,
+} from "../tasks/plan-state";
+import { documentIdentity, drain, exclusive, implementationActive } from "../plan/service";
 import { childTools, Refusal, shielded } from "./child-tools";
 import { experimentTools } from "./experiment-tools";
 import { planImage } from "./plan-images";
@@ -679,6 +688,7 @@ export const documentTools = {
 			answer("read_implementation_graph", () => {
 				let version = context.plan.graph?.versions.at(-1);
 				let planSource = planSourceFor(context.plan.planSources, context.plan.revision);
+				let planState = planStateFacts(context.plan.planState, context.plan.revision);
 				return {
 					plan_revision: context.plan.revision,
 					source: edit.source(context.plan),
@@ -687,6 +697,7 @@ export const documentTools = {
 					needs_revision: !!version && version.planRevision !== context.plan.revision,
 					graph: context.plan.graph,
 					...(planSource ? { plan_source: planSource } : {}),
+					...(planState ? { plan_state: planState } : {}),
 				};
 			}),
 	}),
@@ -744,6 +755,79 @@ export const documentTools = {
 				if (result.ok) return { ok: true, graph: result.value, note: draftNote(context.plan) };
 				let message = GRAPH_REFUSALS[result.reason];
 				return { ok: false, reason: result.reason, ...(message ? { message } : {}) };
+			}),
+	}),
+
+	set_plan_state: tool({
+		contextSchema: roomContext,
+		description: SET_PLAN_STATE_DESCRIPTION,
+		inputSchema: jsonSchema({
+			type: "object",
+			properties: {
+				revision: {
+					type: "integer",
+					minimum: 0,
+					description: "The document revision you checked; required to mark it ready, and "
+						+ "the current one when a draft leaves it out.",
+				},
+				state: { type: "string", enum: ["draft", "ready"] },
+				reason: {
+					type: "string",
+					minLength: 1,
+					maxLength: PLAN_STATE_REASON_MAX,
+					description: "Why, in plain words.",
+				},
+				basedOn: {
+					type: "integer",
+					minimum: 0,
+					description: "The `seq` of the plan state you read, 0 when it was never marked; "
+						+ "required to mark it ready.",
+				},
+				idempotencyKey: {
+					type: "string",
+					minLength: 1,
+					maxLength: 128,
+					description: "Fresh for each call; the same key again changes nothing.",
+				},
+			},
+			required: ["state", "reason", "idempotencyKey"],
+			additionalProperties: false,
+		}),
+		execute: (raw, { context: { room: context } }) =>
+			answer("set_plan_state", async () => {
+				let args = Arguments.planState(raw);
+				if (args.idempotencyKey === undefined) {
+					return { ok: false, reason: "idempotency-key-required" };
+				}
+				if (args.state === "ready" && args.revision === undefined) {
+					return { ok: false, reason: "revision-required" };
+				}
+				if (args.state === "ready" && args.basedOn === undefined) {
+					return { ok: false, reason: "based-on-required" };
+				}
+				let plan = context.plan;
+				await drain(plan);
+				let outcome = await exclusive(plan, () =>
+					applyPlanState(plan, {
+						state: args.state,
+						...(args.revision !== undefined ? { revision: args.revision } : {}),
+						reason: args.reason,
+						by: { kind: "planner" },
+						key: args.idempotencyKey!,
+						...(args.basedOn !== undefined ? { basedOn: args.basedOn } : {}),
+					}));
+				if (outcome.kind === "conflict") {
+					let held = planStateFacts(outcome.state, plan.revision);
+					return { ok: false, reason: "conflict", ...(held ? { plan_state: held } : {}) };
+				}
+				if (outcome.kind !== "recorded") {
+					return { ok: false, reason: outcome.kind, revision: outcome.revision };
+				}
+				return {
+					ok: true,
+					changed: outcome.changed,
+					plan_state: planStateFacts(outcome.state, plan.revision),
+				};
 			}),
 	}),
 

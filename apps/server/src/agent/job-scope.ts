@@ -22,6 +22,7 @@ export const WRITE_TOOLS: ReadonlySet<string> = new Set([
 	"anchor_plan",
 	"reply_comment",
 	"edit_implementation_graph",
+	"set_plan_state",
 	"create_research_workspace",
 	"create_document",
 	"orchestrate",

@@ -140,6 +140,10 @@ import { locksEditing, requestBuild } from "./tasks/builds";
 import { pendingLinks, relinkInstruction } from "./tasks/relink";
 import { handBuildToPlanner } from "./tasks/build-handoff";
 import { BuildReadiness } from "./tasks/readiness";
+import { StaleReadyWake } from "./tasks/plan-state-wake";
+import { announceImplementation } from "./tasks/notifications";
+import { createdPlanState, planStateNotice, storedPlanState } from "./tasks/plan-state";
+import type { PlanState } from "./tasks/plan-state";
 import { createDocument as createHostedDocument, MCP_SESSION_IDLE_MS } from "./mcp/hosted";
 import { CANNOT_STEER } from "./chat/steering";
 import { registerMcpRoutes } from "./mcp/routes";
@@ -386,6 +390,7 @@ const repositoryPeople = new RepositoryPeople({
 let summaryCoordinator: DocumentSummaryCoordinator | undefined;
 let liveSync: LiveSyncCoordinator | undefined;
 let buildReadiness: BuildReadiness | undefined;
+let planStateWake: StaleReadyWake | undefined;
 let readinessReviews = new ReadinessReviews({
 	list: id => experiments!.service.store.list(id),
 	start: (channelId, about) =>
@@ -503,6 +508,7 @@ function documentBackend(): Service.Backend {
 			summaryCoordinator?.schedule(target);
 			liveSync?.schedule(target);
 			buildReadiness?.schedule(target);
+			planStateWake?.schedule(target);
 			spikeScout?.schedule(target);
 		},
 		liveBuild: !!config.liveBuild,
@@ -1971,7 +1977,12 @@ async function receive(ws: Socket, raw: string): Promise<void> {
 				}
 				let readiness = await planningReadiness(opened, opened.revision);
 				if (!readiness.ok) {
-					fail(ws, frame.rid, `Resolve ${readiness.blockers.join(" and ")} first`);
+					let others = readiness.blockers.filter(blocker => blocker !== readiness.draft);
+					fail(
+						ws,
+						frame.rid,
+						others.length ? `Resolve ${others.join(" and ")} first` : readiness.draft!,
+					);
 					return;
 				}
 				let { text, said } = draftInstruction(opened, ws.data.handle, frame.build);
@@ -2847,6 +2858,7 @@ function drain(graceful: boolean): Promise<void> {
 				if (aiCredentials) await attempt(() => aiCredentials!.flush());
 				liveSync?.close();
 				buildReadiness?.close();
+				planStateWake?.close();
 				spikeScout?.close();
 				// Answers still collecting stay stored; the next process delivers them.
 				decisionAnswers.close();
@@ -2958,6 +2970,7 @@ function documentPersisted(target: Service.DocumentTarget): void {
 	if (summaryCoordinator) void summaryCoordinator.enqueueNow(target).catch(() => {});
 	liveSync?.schedule(target);
 	buildReadiness?.schedule(target);
+	planStateWake?.schedule(target);
 }
 
 /**
@@ -3096,6 +3109,14 @@ function createdDocuments(): OrchestrateDeps {
 			let sidecar = stored?.sidecar as { builds?: unknown; live?: unknown } | null | undefined;
 			let builds = Array.isArray(sidecar?.builds) ? sidecar.builds as BuildRequest[] : [];
 			return buildState({ builds, live: sidecar?.live });
+		},
+		planState: async channelId => {
+			let plan = Rooms.get(channelId)?.plan;
+			if (plan) return createdPlanState(plan.planState, plan.revision);
+			let stored = storedPlanState(
+				(await storage.collaboration.load(channelId, hostedAuth.clock()))?.sidecar,
+			);
+			return stored && createdPlanState(stored.state, stored.revision);
 		},
 		decisions: readDocumentDecisions,
 		answerDecision: input =>
@@ -3285,8 +3306,11 @@ async function archiveChannelLocked(channelId: string, now: Date) {
 }
 
 function archiveChannel(channelId: string, now: Date) {
-	return withDocumentTransition(channelId, () => archiveChannelLocked(channelId, now)).finally(() =>
-		buildReadiness?.forget(channelId)
+	return withDocumentTransition(channelId, () => archiveChannelLocked(channelId, now)).finally(
+		() => {
+			buildReadiness?.forget(channelId);
+			planStateWake?.forget(channelId);
+		},
 	);
 }
 
@@ -3445,6 +3469,7 @@ function announceDeleted(deleted: ChannelRecord[], by: Deleter): void {
 		}
 		if (room) Rooms.forget(room);
 		buildReadiness?.forget(channel.id);
+		planStateWake?.forget(channel.id);
 		summaryCoordinator?.resume(channel.id);
 		jobRunner?.unblockChannel(channel.id);
 		void Service.announceDeletedUnanswered(server, storage, channel);
@@ -3535,6 +3560,28 @@ function announceBuildNotice(
 			await Service.close(detached);
 		}
 	});
+}
+
+/** A member's draft or ready mark, as a line in the document's Chat. */
+function announcePlanStateMark(channelId: string, state: PlanState): void {
+	announceBuildNotice(channelId, planStateNotice(channelId, state)).catch(err =>
+		console.error(`[plan-state] could not post a mark in ${channelId}'s Chat:`, err)
+	);
+}
+
+/** A document's plan state and revision for its stale-ready wake, or nothing if it can't build. */
+async function readPlanStateForWake(
+	channelId: string,
+): Promise<{ state?: PlanState; revision: number } | undefined> {
+	let channel = await storage.channels.get(channelId);
+	if (!channel || channel.archivedAt || channel.parentChannelId) return undefined;
+	let opened = Rooms.get(channelId)?.plan;
+	if (opened) {
+		return { ...(opened.planState ? { state: opened.planState } : {}), revision: opened.revision };
+	}
+	return storedPlanState(
+		(await storage.collaboration.load(channelId, hostedAuth.clock()))?.sidecar,
+	);
 }
 
 /** Run `action` on a document's live plan, or open it detached for the duration. */
@@ -4037,6 +4084,22 @@ async function reviewCompletedInvestigations(channelId: string): Promise<void> {
 	}
 }
 
+planStateWake = new StaleReadyWake({
+	read: readPlanStateForWake,
+	busy: id => plannerStateOf(id) === "working",
+	start: async (id, compose) => {
+		if (plannerAttachments) {
+			await plannerStarting(id);
+			if (!await plannerAttachments.confirmed(id)) return false;
+		}
+		return serverInstruction(id, compose);
+	},
+	changed: id => {
+		let opened = Rooms.get(id)?.plan;
+		if (opened) announceImplementation(opened);
+	},
+	error: err => console.error("chopin: could not ask a Planner to check its plan -", err),
+});
 if (config.liveBuild) {
 	buildReadiness = new BuildReadiness({
 		current: currentDocumentTarget,
@@ -4133,6 +4196,10 @@ implementations = registerImplementationRoutes(router, hostedAuth, {
 			item.connectionId === connectionId && ["running", "publishing"].includes(item.state)
 		),
 	withPlan: withImplementationPlan,
+	refusedNotice: (id, text) =>
+		announceBuildNotice(id, { id: `build-refused:${id}:${crypto.randomUUID()}`, text }),
+	planStateChecking: (id, revision) => !!planStateWake?.checking(id, revision),
+	planStateMarked: announcePlanStateMark,
 	draftBuild: async ({ channel, repository, user, session, planRevision }) => {
 		let openedChat: { context: Chat.Room; release: () => void };
 		try {
@@ -4206,6 +4273,7 @@ registerMcpRoutes(router, hostedAuth, {
 	decisionAnswers: mcpDecisionAnswers,
 	startBuild: input => implementations!.startPlanBuild(input),
 	plannerState: plannerStateOf,
+	planStateMarked: announcePlanStateMark,
 	modelChoice: (from, userId) => plannerDocuments().modelChoice(from, userId),
 	restoreChannel,
 	serializeDocument: (channelId, action) =>
@@ -4686,6 +4754,7 @@ try {
 	summaryCoordinator?.close();
 	liveSync?.close();
 	buildReadiness?.close();
+	planStateWake?.close();
 	spikeScout?.close();
 	let stoppingJobs = jobRunner.shutdown();
 	ownerBindings.revokeAll();

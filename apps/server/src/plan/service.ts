@@ -9,6 +9,7 @@ import {
 } from "@chopin/dialect";
 import { locksEditing, releaseEndedRun, restoreBuilds, restoreLive } from "../tasks/builds";
 import { restorePlanSources } from "../tasks/plan-source";
+import { restorePlanState } from "../tasks/plan-state";
 import {
 	announceImplementation,
 	implementationStatus,
@@ -87,6 +88,7 @@ import type { ClaimInput, ClaimResult, Graph, Run } from "../tasks/graphs";
 import type { LiveBuild } from "../tasks/builds";
 import type { BuildNotice } from "../tasks/build-notices";
 import type { PlanSource } from "../tasks/plan-source";
+import type { PlanState } from "../tasks/plan-state";
 import type { Lifecycle, LifecycleInput, LifecycleResult } from "../tasks/lifecycle";
 
 /** Updates are grouped for this long before being applied together. */
@@ -323,6 +325,8 @@ export type Plan = {
 	live?: LiveBuild;
 	/** Where recent revisions' files were pushed, oldest first; a build starts from one. */
 	planSources: PlanSource[];
+	/** Whether the plan is a draft or ready to build; never set, it builds as before. */
+	planState?: PlanState;
 	/**
 	 * A one-click Build plan waiting for its tasks, kept until the build starts or is cancelled so
 	 * the click outlives a decision the draft raised and a reload. In memory only (prototype).
@@ -372,6 +376,7 @@ type Sidecar = {
 	lifecycle?: Lifecycle;
 	live?: LiveBuild;
 	planSources?: PlanSource[];
+	planState?: PlanState;
 	mcpUpdates?: McpUpdateRecord[];
 	questions: Questions.Record[];
 	openQuestions: Questions.StoredOpen[];
@@ -407,6 +412,7 @@ function state(plan: Plan, chat: ChatView = plan.chat): Sidecar {
 			: {}),
 		...(plan.live ? { live: plan.live } : {}),
 		...(plan.planSources.length ? { planSources: plan.planSources } : {}),
+		...(plan.planState ? { planState: plan.planState } : {}),
 		...(plan.mcpUpdates.length > 0 ? { mcpUpdates: plan.mcpUpdates } : {}),
 		questions: [...plan.records.values()],
 		openQuestions: Questions.dump(plan.questions),
@@ -621,6 +627,7 @@ function restoredState(
 	if (Object.hasOwn(item, "lifecycle")) expected.push("lifecycle");
 	if (Object.hasOwn(item, "live")) expected.push("live");
 	if (Object.hasOwn(item, "planSources")) expected.push("planSources");
+	if (Object.hasOwn(item, "planState")) expected.push("planState");
 	if (Object.hasOwn(item, "mcpUpdates")) expected.push("mcpUpdates");
 	if (Object.hasOwn(item, "conversationPlan")) expected.push("conversationPlan");
 	if (Object.hasOwn(item, "conversationPlanRetries")) expected.push("conversationPlanRetries");
@@ -684,6 +691,7 @@ function restoredState(
 		? restoreLive(item.live, builds, lifecycle, graph, item.revision)
 		: undefined;
 	let planSources = restorePlanSources(item.planSources, item.revision);
+	let planState = restorePlanState(item.planState, item.revision);
 	let questions = objects(item.questions, "question record");
 	let records = questions.map(question => Questions.normalizeRecord(question));
 	let openQuestions = objects(item.openQuestions, "open questionnaire");
@@ -836,6 +844,7 @@ function restoredState(
 		...(lifecycle ? { lifecycle } : {}),
 		...(live ? { live } : {}),
 		...(planSources.length ? { planSources } : {}),
+		...(planState ? { planState } : {}),
 		...(mcpUpdates.length > 0 ? { mcpUpdates } : {}),
 		questions: records,
 		openQuestions: openQuestions as unknown as Questions.StoredOpen[],
@@ -1546,6 +1555,7 @@ export async function readStored(
 	openQuestions?: Questions.StoredOpen[];
 	conversationPlan?: ConversationPlan.State;
 	planSources?: PlanSource[];
+	planState?: PlanState;
 }> {
 	let restored = await restoreHosted(loaded.channel.id, loaded);
 	try {
@@ -1568,6 +1578,7 @@ export async function readStored(
 			...(restored.sidecar.execution ? { execution: restored.sidecar.execution } : {}),
 			...(restored.sidecar.lifecycle ? { lifecycle: restored.sidecar.lifecycle } : {}),
 			...(restored.sidecar.planSources ? { planSources: restored.sidecar.planSources } : {}),
+			...(restored.sidecar.planState ? { planState: restored.sidecar.planState } : {}),
 		};
 	} finally {
 		restored.document.doc.destroy();
@@ -1678,6 +1689,7 @@ export async function open(
 		lifecycle: sidecar.lifecycle ?? { history: [] },
 		...(sidecar.live ? { live: sidecar.live } : {}),
 		planSources: sidecar.planSources ?? [],
+		...(sidecar.planState ? { planState: sidecar.planState } : {}),
 		claiming: false,
 		queue: [],
 		timer: undefined,

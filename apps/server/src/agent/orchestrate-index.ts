@@ -19,15 +19,27 @@ function cell(text: string): string {
 	return text.replace(/\s+/g, " ").replace(/([\\|[\]])/g, "\\$1").trim();
 }
 
-/** The section's body: one table row per document, or a sentence when there are none. */
+/** A created document's plan as its row says it: a draft, ready, or a draft changed since ready. */
+function planCell(document: CreatedDocumentState): string {
+	let plan = document.planState;
+	if (!plan) return "-";
+	if (plan.changedSince) return `draft: changed since ready at revision ${plan.revision}`;
+	return `${plan.state}: ${cell(plan.reason)}`;
+}
+
+/**
+ * The section's body: one table row per document, or a sentence when there are none. Its Plan
+ * column shows once any document's plan was marked draft or ready.
+ */
 export function indexBody(documents: CreatedDocumentState[]): string {
 	if (documents.length === 0) return EMPTY;
+	let plans = documents.some(document => document.planState);
 	return [
-		"| Document | Planner | Open decisions | Build |",
-		"| --- | --- | --- | --- |",
+		`| Document | Planner | Open decisions | Build |${plans ? " Plan |" : ""}`,
+		`| --- | --- | --- | --- |${plans ? " --- |" : ""}`,
 		...documents.map(document =>
 			`| [${cell(document.title)}](${document.url}) | ${document.planner} | `
-			+ `${document.openDecisions} | ${document.build} |`
+			+ `${document.openDecisions} | ${document.build} |${plans ? ` ${planCell(document)} |` : ""}`
 		),
 	].join("\n");
 }

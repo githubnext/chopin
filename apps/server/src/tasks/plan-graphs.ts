@@ -2,6 +2,7 @@
 
 import { claim, Graphs } from "./graphs";
 import { claimEligibility, historyFor, implementationLifecycle, transition } from "./lifecycle";
+import { markPlanState, planStateBlocker } from "./plan-state";
 import * as Comments from "../comments/service";
 import { drain, exclusive, persistExclusive, source } from "../plan/service";
 import { broadcast } from "../wire";
@@ -10,6 +11,7 @@ import { announceImplementation } from "./notifications";
 import type { Plan } from "../plan/service";
 import type { ClaimInput, ClaimResult, Graph, GraphAdapter, Result } from "./graphs";
 import type { LifecycleInput, LifecycleResult } from "./lifecycle";
+import type { PlanStateMark, PlanStateOutcome } from "./plan-state";
 
 const adapter: GraphAdapter<Plan> = {
 	async transact(plan, change): Promise<Result<Graph>> {
@@ -188,7 +190,10 @@ export function implementationReadiness(
 	return blockers.length > 0 ? { ok: false, blockers } : { ok: true, revision: plan.revision };
 }
 
-/** Record-backed blockers shared by drafting, first builds and rebuilds. */
+/**
+ * Record-backed blockers shared by drafting, first builds and rebuilds, and the plan's state: a
+ * plan marked a draft, or marked ready on an earlier revision, holds every build.
+ */
 export async function planningReadiness(plan: Plan, revision: unknown) {
 	let investigations = (await plan.persistence.storage.experiments.list(plan.id))
 		.filter(value => value.buildBlocker)
@@ -196,5 +201,33 @@ export async function planningReadiness(plan: Plan, revision: unknown) {
 	let ready = implementationReadiness(plan, revision);
 	let blockers = ready.ok ? [] : [...ready.blockers];
 	if (investigations.length > 0) blockers.push("required investigations");
-	return { ok: blockers.length === 0, blockers, investigations };
+	let draft = planStateBlocker(plan.planState, plan.revision);
+	if (draft) blockers.push(draft);
+	return { ok: blockers.length === 0, blockers, investigations, ...(draft ? { draft } : {}) };
+}
+
+/**
+ * Record a mark on `plan` for a caller already holding its `exclusive`: persisted, then announced.
+ * A draft mark without a revision is for the current one.
+ */
+export async function applyPlanState(
+	plan: Plan,
+	mark: Omit<PlanStateMark, "revision"> & { revision?: number },
+): Promise<PlanStateOutcome> {
+	let outcome = markPlanState(
+		plan.planState,
+		{ ...mark, revision: mark.revision ?? plan.revision },
+		plan.revision,
+	);
+	if (outcome.kind !== "recorded" || !outcome.changed) return outcome;
+	let previous = plan.planState;
+	plan.planState = outcome.state;
+	try {
+		await persistExclusive(plan);
+	} catch (err) {
+		plan.planState = previous;
+		throw err;
+	}
+	announceImplementation(plan);
+	return outcome;
 }
