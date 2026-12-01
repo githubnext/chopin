@@ -155,6 +155,26 @@ let app = new AgentApp()
 						});
 					}
 				}
+				if (process.argv.includes("--permission-secret")) {
+					// A command that carries a secret of the run's, as an agent may write one out.
+					let secret = process.env.DEPLOY_KEY ?? "";
+					await ownerClient.request("session/request_permission", {
+						sessionId: params.sessionId,
+						toolCall: {
+							toolCallId: "deploy",
+							title: `deploy --key ${secret}`,
+							kind: "execute",
+							rawInput: {
+								command: `deploy --key ${secret}\ncurl -H "Authorization: Bearer ${secret}"`,
+							},
+						},
+						options: [{
+							optionId: "allow",
+							name: `Allow deploy --key ${secret}`,
+							kind: "allow_once",
+						}],
+					});
+				}
 				if (process.argv.includes("--permission-activity")) {
 					let answer = await ownerClient.request("session/request_permission", {
 						sessionId: params.sessionId,

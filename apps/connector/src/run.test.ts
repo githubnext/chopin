@@ -1905,6 +1905,7 @@ test("a long build keeps pushing, calling its model and Chopin's tools across ma
 	let issued = { github: new Map<string, number>(), mcp: new Map<string, number>() };
 	let launches = new Map<string, { expiresAt: number; placeholder: string; ended: boolean }>();
 	let counts = { github: 0, mcp: 0, launch: 0 };
+	let revoked: string[] = [];
 	let origin = "";
 	let chopin = Bun.serve({
 		hostname: "127.0.0.1",
@@ -1988,6 +1989,8 @@ test("a long build keeps pushing, calling its model and Chopin's tools across ma
 			url: origin,
 			machine: "chopin_m_machine",
 			github: undefined,
+			revokeGitHub: async token => void revoked.push(token),
+			renewFloorMs: 0,
 			ai: {
 				launch: (runToken, signal) => machineAiLaunch(origin, "chopin_m_machine", runToken, signal),
 				end: async launch => {
@@ -2008,7 +2011,11 @@ test("a long build keeps pushing, calling its model and Chopin's tools across ma
 		expect(counts.launch).toBeGreaterThanOrEqual(4);
 		expect(calls.filter(([name]) => name === "report_implementation_build").at(-1)?.[1])
 			.toMatchObject({ state: "stopped" });
-		// Nothing is renewed once the build has ended, and every launch it was handed is ended.
+		// Nothing is renewed once the build has ended, every launch it was handed is ended, and every
+		// GitHub token still valid then is revoked.
+		let valid = [...issued.github].filter(([, expiresAt]) => expiresAt > Date.now() + 100);
+		for (let i = 0; i < 50 && revoked.length < valid.length; i++) await Bun.sleep(10);
+		expect(revoked).toEqual(expect.arrayContaining(valid.map(([token]) => token)));
 		let after = { ...counts };
 		await Bun.sleep(life * 2);
 		expect(counts).toEqual(after);
@@ -2016,5 +2023,102 @@ test("a long build keeps pushing, calling its model and Chopin's tools across ma
 	} finally {
 		await chopin.stop(true);
 		await rm(folder, { recursive: true, force: true });
+	}
+});
+
+test("a build whose agent has exited renews no credential and sends no heartbeat while its last report waits for Chopin", async () => {
+	let folder = await mkdtemp(join(tmpdir(), "chopin-exited-"));
+	let log: string[] = [];
+	let attempts = 0;
+	await run(
+		{},
+		[],
+		(name, args) => {
+			if (name === "renew_implementation_build") log.push("heartbeat");
+			if (name === "report_implementation_build" && args.state === "stopped") {
+				log.push("report");
+				// Chopin is out of reach for the agent's last report, for a while.
+				if (++attempts <= 5) throw unreachable();
+			}
+			return {};
+		},
+		undefined,
+		{
+			command: [process.execPath, new URL("./testing/ai-agent.ts", import.meta.url).pathname],
+			env: { AI_AGENT_REPORT: join(folder, "report.json") },
+			random: () => 0.01,
+			github: async request => {
+				let token = await testGitHubToken(request.folder);
+				return {
+					...token,
+					stop: async () => {
+						log.push("github stopped");
+						await token.stop();
+					},
+				};
+			},
+			ai: {
+				// Each launch lasts a fifth of a second, so it is due for renewal while the report waits.
+				launch: async () => {
+					log.push("launch");
+					return {
+						launch: `chopin_launch_${log.length}`,
+						expiresAt: Date.now() + 200,
+						providers: [{
+							provider: "openai",
+							baseUrl: "http://127.0.0.1:1/api/v1/ai/openai/v1",
+							placeholder: "chopin_ai_run",
+							keyVariable: "OPENAI_API_KEY",
+						}],
+						withheld: [],
+					};
+				},
+				end: async () => void log.push("launch ended"),
+			},
+			renewFloorMs: 0,
+		},
+	).finally(() => rm(folder, { recursive: true, force: true }));
+	expect(attempts).toBe(6);
+	// Every credential was given up as the agent exited, before its report landed, and nothing was
+	// renewed and no heartbeat sent from when it was first sent.
+	let landed = log.lastIndexOf("report");
+	expect(log.slice(0, landed)).toContain("github stopped");
+	expect(log.slice(0, landed)).toContain("launch ended");
+	expect(log.slice(log.indexOf("report")).filter(item => item === "launch" || item === "heartbeat"))
+		.toEqual([]);
+});
+
+test("a permission question masks the run's secrets in the command it shows, as the agent's own output is", async () => {
+	let secret = "deploy-secret-value-1234";
+	let descriptor = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+	Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+	let question = spyOn(Permission, "ask").mockResolvedValue("1");
+	let terminal = captured();
+	let abort = new AbortController();
+	try {
+		let asked = new Promise<void>(resolve =>
+			question.mockImplementation(async () => (resolve(), "1"))
+		);
+		let running = run(
+			{},
+			["--hang", "--activity", "--permission-secret"],
+			() => ({}),
+			abort.signal,
+			{
+				output: terminal.output,
+				env: { DEPLOY_KEY: secret },
+			},
+		);
+		await asked;
+		abort.abort();
+		await running;
+		let shown = terminal.out() + terminal.err();
+		expect(shown).toContain("deploy --key [redacted]");
+		expect(shown).not.toContain(secret);
+	} finally {
+		abort.abort();
+		question.mockRestore();
+		if (descriptor) Object.defineProperty(process.stdin, "isTTY", descriptor);
+		else Reflect.deleteProperty(process.stdin, "isTTY");
 	}
 });

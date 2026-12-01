@@ -13,6 +13,7 @@ import {
 	GitHubRefused,
 	type GitHubToken,
 	githubToken,
+	revokeGitHubToken,
 	withoutGitHub,
 } from "./github-token";
 import type { GitHubGrantRequest, RunAiLaunch } from "./machine";
@@ -88,6 +89,13 @@ type Options = {
 	 * with neither is refused, as one Chopin gave no token is.
 	 */
 	github?: (request: GitHubGrantRequest & { folder: string }) => Promise<GitHubToken>;
+	/**
+	 * Revokes a GitHub token the run was handed, at GitHub, once the run no longer needs it, for
+	 * tests; `revokeGitHubToken` by default.
+	 */
+	revokeGitHub?: (token: string, signal: AbortSignal) => Promise<void>;
+	/** The soonest a credential is renewed after its last renewal, for tests; its retry wait by default. */
+	renewFloorMs?: number;
 	/** Where the agent starts: a microVM of its own. */
 	sandbox: Sandbox;
 	agentStore?: AgentStore;
@@ -301,6 +309,8 @@ export async function runWork(
 					url: options.url,
 					machine: options.machine,
 					keepTrying: implementation,
+					revoke: options.revokeGitHub ?? revokeGitHubToken,
+					...(options.renewFloorMs !== undefined ? { floorMs: options.renewFloorMs } : {}),
 				})
 				: Promise.reject(new GitHubRefused("no-grant", repository))
 		);
@@ -338,6 +348,25 @@ export async function runWork(
 	/** How the run ended, for its journal; a run cut short before it ends says nothing. */
 	let outcome: RunOutcome | undefined;
 	let limit = implementation ? undefined : options.investigationLimitMs ?? INVESTIGATION_LIMIT_MS;
+	let released: Promise<unknown> | undefined;
+	/**
+	 * Once the agent has exited, or will never start, the run stops renewing every credential it
+	 * holds and ends them, and stops its heartbeat, as its last report is sent, however long that
+	 * takes to land: nothing renews for an agent that is gone, and a heartbeat answered meanwhile
+	 * never says Chopin is back for a report it still can't deliver.
+	 */
+	let release = () =>
+		released ??= (() => {
+			beating.abort();
+			relayed?.close();
+			github?.expired.removeEventListener("abort", lapsed);
+			return Promise.all([
+				ownRelay?.close().catch(() => {}),
+				kept ? kept.stop() : launched && ai ? ai.end(launched.launch).catch(() => {}) : undefined,
+				mcp?.stop().catch(() => {}),
+				issued?.then(value => value.stop()).catch(() => {}),
+			]);
+		})();
 	try {
 		let checkout = await options.checkouts.resolve(repository, token);
 		// A registered checkout needs no token to be found, but fetching the run's commit into it
@@ -383,6 +412,7 @@ export async function runWork(
 					file: join(tokens, "mcp"),
 					credential: { run: claim.runToken },
 					scheduled: true,
+					...(options.renewFloorMs !== undefined ? { floorMs: options.renewFloorMs } : {}),
 				});
 			}
 		}
@@ -425,6 +455,7 @@ export async function runWork(
 					ended ??= reason;
 					abort.abort();
 				},
+				...(options.renewFloorMs !== undefined ? { floorMs: options.renewFloorMs } : {}),
 			});
 			agentHome = agentFolder(path);
 			await rm(agentHome, { recursive: true, force: true });
@@ -569,12 +600,14 @@ export async function runWork(
 						// Another run's question, answered while this one waited, may have settled it.
 						let settled = permissions.remembered(request);
 						if (settled || abort.signal.aborted) return settled;
-						let [heading, ...detail] = describePermission(request);
+						// The agent wrote the command, so it is masked as the agent's own output is.
+						let masked = (text: string) => redacted(text, secrets());
+						let [heading, ...detail] = describePermission(request).map(masked);
 						output.say(
 							"",
 							`  ${output.style.bold(`Allow ${heading}?`)}`,
 							...detail.map(line => `    ${line}`),
-							...request.options.map((option, index) => `  ${index + 1}. ${option.name}`),
+							...request.options.map((option, index) => `  ${index + 1}. ${masked(option.name)}`),
 						);
 						let answer = await ask("  Select option (blank cancels): ", {
 							input: process.stdin,
@@ -599,6 +632,7 @@ export async function runWork(
 			agentStop = stop;
 			throw new Error(`Agent stopped: ${stop}`);
 		}
+		void release();
 		let answer = await reports.deliver(
 			implementation ? "report_implementation_build" : "complete_experiment",
 			{
@@ -650,6 +684,7 @@ export async function runWork(
 				agentTail.map(line => redacted(line, secrets())),
 			);
 		}
+		void release();
 		// After Ctrl-C, or out of reach for the whole grace period, the failure gets one bounded attempt.
 		let send = stopped || reports.expired() ? reports.final : reports.deliver;
 		if (!chopinStop) {
@@ -664,15 +699,8 @@ export async function runWork(
 		// Retrying cannot reach a server that forgot this connection, so the connector stops too.
 		if (forgotten && !stopped) throw new ConnectorStopped("forgotten", message);
 	} finally {
-		relayed?.close();
-		await ownRelay?.close().catch(() => {});
-		if (kept) await kept.stop();
-		else if (launched && ai) await ai.end(launched.launch).catch(() => {});
-		github?.expired.removeEventListener("abort", lapsed);
-		await mcp?.stop().catch(() => {});
-		await issued?.then(value => value.stop()).catch(() => {});
+		await release();
 		if (prepared) await endWorkspace(prepared, outcome).catch(() => {});
-		beating.abort();
 		await heartbeat;
 		reports.close();
 		options.signal.removeEventListener("abort", cancel);
