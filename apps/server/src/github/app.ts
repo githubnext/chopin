@@ -196,8 +196,16 @@ export class GitHubAppClient implements GitHubApp {
 		return { token: item.token, expiresAt, permissions: levels(item.permissions) };
 	}
 
+	/**
+	 * Revokes an installation token with itself. One GitHub refuses (401) or doesn't know (404) is
+	 * revoked or expired already, as when the machine that held it revoked it first.
+	 */
 	async revoke(token: string): Promise<void> {
-		await this.#request("/installation/token", token, { method: "DELETE", missing: true });
+		try {
+			await this.#request("/installation/token", token, { method: "DELETE", missing: true });
+		} catch (error) {
+			if (!(error instanceof GitHubError && error.status === 401)) throw error;
+		}
 	}
 
 	async account(token: string, login: string): Promise<GitHubAccount | undefined> {
