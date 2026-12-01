@@ -65,7 +65,7 @@ function noBuilds(): ImplementationConnector {
 		poll: async () => ({ offers: [], busy: false }),
 		busy: async () => false,
 		going: async () => [],
-		place: () => {},
+		place: async () => {},
 		connected: async () => {},
 		disconnected: async () => {},
 		revoked: async () => {},
@@ -1831,12 +1831,13 @@ test("a running build keeps its slot on its machine when it moves to a newer con
 	// The build that waited still waits for the next free slot.
 	expect(connections.queued(to.id)).toEqual(["doc-b"]);
 	// After a restart forgot every slot, a running build that renews holds one again, whatever
-	// the count, and what waits stays waiting.
+	// the count, and a build not claimed yet gives back the slot it took meanwhile.
 	let restarted = new Connections(() => 0);
 	let after = restarted.open(machine, "Laptop", sources).connection;
 	restarted.take(after.id, "doc-b", 2);
 	restarted.hold(after.id, "doc-a");
-	expect(restarted.heldBy(after.id)).toEqual(["doc-b", "doc-a"]);
+	expect(restarted.heldBy(after.id)).toEqual(["doc-a"]);
+	expect(restarted.queued(after.id)).toEqual(["doc-b"]);
 	expect(restarted.room(after.id)).toBe(false);
 });
 
@@ -1999,6 +2000,16 @@ test("the slots of a machine are shared by its connections, and a build is on on
 	expect(connections.take(other.id, "b", 6)).toBe("held");
 	expect(connections.heldBy(newer.id)).toEqual(["c"]);
 	expect(connections.heldBy(other.id)).toEqual(["z", "b"]);
+});
+
+test("a running build that holds its slot again gives back a slot reserved past the count", () => {
+	let connections = new Connections(() => 0);
+	let { id } = machineConnection(connections, "machine", 1);
+	expect(connections.take(id, "waiting", 2)).toBe("held");
+	// After a restart, a running build the startup list missed renews.
+	connections.hold(id, "running", 1);
+	expect(connections.heldBy(id)).toEqual(["running"]);
+	expect(connections.queued(id)).toEqual(["waiting"]);
 });
 
 test("a machine with no live connection starts nothing until one opens", () => {
@@ -2716,7 +2727,7 @@ test("a build's token goes only to the build's machine, for whoever asked for it
 			({
 				build: async (document: string, id: string) => builds.get(`${document} ${id}`),
 				going: async () => [],
-				place: () => {},
+				place: async () => {},
 				connected: async () => {},
 			}) as unknown as ImplementationConnector,
 	});
@@ -2961,7 +2972,7 @@ test("a build's AI launch is for whoever asked for it, on the build's machine an
 			({
 				build: async (document: string, id: string) => builds.get(`${document} ${id}`),
 				going: async () => [],
-				place: () => {},
+				place: async () => {},
 				connected: async () => {},
 			}) as unknown as ImplementationConnector,
 	};
@@ -3042,7 +3053,7 @@ test("a build whose launch would be given no provider is refused before its agen
 			({
 				build: async (document: string, id: string) => builds.get(`${document} ${id}`),
 				going: async () => [],
-				place: () => {},
+				place: async () => {},
 				connected: async () => {},
 			}) as unknown as ImplementationConnector,
 	});
@@ -3086,7 +3097,7 @@ test("a build's MCP token acts as whoever asked for it, on the build's machine, 
 			({
 				build: async (document: string, id: string) => builds.get(`${document} ${id}`),
 				going: async () => [],
-				place: () => {},
+				place: async () => {},
 				connected: async () => {},
 			}) as unknown as ImplementationConnector,
 	});
@@ -3420,7 +3431,7 @@ test("a connector that would run agents outside a microVM is handed no AI launch
 			({
 				build: async (document: string, id: string) => builds.get(`${document} ${id}`),
 				going: async () => [],
-				place: () => {},
+				place: async () => {},
 				connected: async () => {},
 			}) as unknown as ImplementationConnector,
 	});

@@ -120,7 +120,7 @@ async function dispatchServer(
 					({
 						poll: async () => ({ offers: [], busy: false }),
 						going: async () => [],
-						place: () => {},
+						place: async () => {},
 						connected: async () => {},
 						busy: async () => false,
 						disconnected: async () => {},

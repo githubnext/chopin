@@ -320,7 +320,9 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 			commit: source.commit,
 			...(source.branch ? { branch: source.branch } : {}),
 		};
-		return deps.connections.locked(connection.id, async () => {
+		// Under the machine's admission, so its slots, a claim, a new limit or its disconnection never
+		// cross this build taking its place.
+		return deps.connections.admitting(connection.machineId, async () => {
 			if (!deps.connections.get(connection.id)) {
 				return {
 					ok: false as const,

@@ -875,14 +875,15 @@ again keeps every place, and which connection a build is bound to is its own per
 `connectionId`, which the sweep and a new connection move to the machine's newest one. Add a slot
 only with `take` (in line by when it was asked for, then promoted) or, for a build its connector
 claimed, `hold`; never assign one directly, or a newer build overtakes an older one. Fewer builds at
-once put unclaimed builds back at the head of the line and never touch a claimed one. Build and
-experiment claims share one admission lock per machine and check the machine's capacity and work
-inside it. A restart forgets every slot: `channels.building()` lists the documents whose builds
-are still going and their machines, read once the process is ready (never on the hand-over path),
-and a machine's new connection gets its own back (`going`, then `place` right after `open`, before
-any request can take a slot); the sweep catches up with one that registered first. Release a slot
-on the build's own machine (`release(document, machineId)`), under the document's lock, so a newer
-build of the document keeps its place.
+once put unclaimed builds back at the head of the line and never touch a claimed one. Every
+admission to a machine runs under its one lock (`Connections.admitting`): a build taking its place,
+a claim (which checks the machine's slots and work last, just before it commits), a new count its
+connector reports, its connection opening (which gives its builds back first, each checked again
+under its document's lock) and its disconnection (which ends the builds that waited for it). A
+restart forgets every slot: until `channels.building()` has been read, once the process is ready,
+nothing starts (`recovering`), so the builds it lists rejoin the line by when they were asked for.
+Release a slot on the build's own machine (`release(document, machineId)`), under the document's
+lock, so a newer build of the document keeps its place.
 
 An approved graph binds one plan revision, graph version, and graph revision.
 `start_implementation` atomically claims those values and locks the graph. Task,

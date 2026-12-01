@@ -1817,21 +1817,28 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			console.error(`chopin: could not read the builds of machine ${machine.id} -`, error);
 			return [];
 		}) ?? [];
-		let { connection, token } = connections.open(
-			{
-				id: machine.id,
-				owner: machine.userId,
-				login: user?.login ?? machine.userId,
-				autoRun: machine.autoRun,
-				...(machine.shared ? { shared: true } : {}),
-				version: releaseVersion(request),
-				protocol,
-			},
-			input.label,
-			checkouts,
-			about,
-		);
-		implementation?.place(connection, going);
+		// Opened and given its builds back under the machine's admission, before any request can take
+		// one of its slots.
+		let { connection, token } = await connections.admitting(machine.id, async () => {
+			let opened = connections.open(
+				{
+					id: machine.id,
+					owner: machine.userId,
+					login: user?.login ?? machine.userId,
+					autoRun: machine.autoRun,
+					...(machine.shared ? { shared: true } : {}),
+					version: releaseVersion(request),
+					protocol,
+				},
+				input.label,
+				checkouts,
+				about,
+			);
+			await implementation?.place(opened.connection, going).catch(error =>
+				console.error(`chopin: could not give machine ${machine.id} its builds back -`, error)
+			);
+			return opened;
+		});
 		await auth.machines.seen(machine);
 		await options.machineStores?.report(machine.id, about.storeProblem).catch((error: unknown) => {
 			console.error(
@@ -3052,8 +3059,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// Storage forgets a revoked machine's choices with it.
 		if (code === undefined) connections.unchoose(machineId);
 		for (let connection of live) await interrupt(connection);
-		// Builds that waited for it won't start: they end now rather than after its connector's window.
-		await options.implementations?.()?.revoked(machineId);
+		// Builds that waited for it won't start: they end now rather than after its connector's window,
+		// after any admission to it already under way, which would otherwise leave one waiting.
+		await connections.admitting(
+			machineId,
+			async () => await options.implementations?.()?.revoked(machineId),
+		);
 	}
 	/**
 	 * The limits a connection was last told its owner saved for its machine's agents, so a poll that
@@ -3088,9 +3099,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			);
 			return;
 		}
-		connection.about = { ...connection.about, resources: report };
-		// It may run more builds at once now, so builds waiting on the machine can start.
-		connections.resized(connection.id);
+		// Applied between claims, never during one: it may run more builds at once now, or fewer.
+		await connections.admitting(connection.machineId, async () => {
+			connection.about = { ...connection.about, resources: report };
+			connections.resized(connection.id);
+		});
 	}
 	async function disconnect(connection: Connection) {
 		connections.revoke(connection.id);
@@ -3240,13 +3253,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return (await service.store.active()).filter(item =>
 			item.connectionId === connection.id && states.includes(item.state)
 		).sort((a, b) => a.createdAt - b.createdAt);
-	}
-	/**
-	 * Admit work to a connection's machine one claim at a time, builds and experiments alike, so two
-	 * of its connections never both start work the other's claim would have refused.
-	 */
-	function admitting<T>(connection: Connection, action: () => Promise<T>) {
-		return connections.locked(`machine:${connection.machineId}`, action);
 	}
 	/**
 	 * The experiments in `states` on any live connection of a connection's machine: one still bound
@@ -3481,26 +3487,33 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						name !== "claim_implementation_build" || !documentId
 						|| !(error instanceof ExperimentError)
 					) throw error;
+					let id = typeof args.id === "string" ? args.id : undefined;
 					// Archived since it was offered: the build never starts, and the connector moves on.
 					if (error.code === "document-archived") {
-						await implementation.archived(documentId);
+						if (id) await implementation.refused(documentId, id, "archived", ARCHIVED);
 						fail("invalid-state", ARCHIVED);
 					}
-					// Gone, or no longer the machine's to build: that work alone is refused, with the code
-					// even an older connector moves on from.
+					// Its machine's owner can no longer push there: the build ends rather than hold the
+					// machine's slot, offered first, forever.
+					if (error.code === "repository-forbidden" && id) {
+						let gone = await auth.storage.channels.get(documentId);
+						let why = gone
+							? `This machine's owner can no longer push to ${gone.repositoryOwner}/${gone.repositoryName}.`
+							: "This machine's owner can no longer push to this repository.";
+						await implementation.refused(documentId, id, "forbidden", why);
+						fail("invalid-state", why);
+					}
+					// Gone: that work alone is refused, with the code even an older connector moves on
+					// from; the sweep frees its slot.
 					fail("invalid-state", error.message);
 				}
 				if (name === "claim_implementation_build") {
-					value = await admitting(connection, async () => {
-						if ((await machineWork(connection, ["running", "publishing"])).length) {
-							fail("workspace-busy");
-						}
-						// A machine whose owner lowered builds at once starts none past it.
-						if (!await implementation.claimable(connection, args.id as string | undefined)) {
-							fail("workspace-busy");
-						}
-						return implementation.call(connection, grant, name, args);
-					});
+					// The claim checks the machine's slots and work after authorizing it, just before it
+					// commits, and no other admission to the machine runs meanwhile.
+					value = await connections.admitting(
+						connection.machineId,
+						() => implementation.call(connection, grant, name, args),
+					);
 					// The connector names the document in its terminal.
 					if (channel?.title) value = { ...value as object, title: channel.title };
 				} else value = await implementation.call(connection, grant, name, args);
@@ -3515,7 +3528,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				value = value ? { id: (value as { id: string }).id } : { waiting: true };
 			} else if (name === "claim_experiment") {
 				let id = z.string().uuid().parse(args.id);
-				value = await admitting(connection, async () => {
+				value = await connections.admitting(connection.machineId, async () => {
 					let active = await machineWork(connection, ["running", "publishing"]);
 					if (active.some(item => item.id !== id) || await implementation?.busy(connection)) {
 						fail("workspace-busy");

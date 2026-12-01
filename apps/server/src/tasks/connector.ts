@@ -341,11 +341,11 @@ export function implementationConnector(
 		}
 		return builds;
 	};
-	/** End a queued build whose document was archived, giving its slot to the next build in line. */
-	let withdraw = async (plan: Plan, build: BuildRequest) => {
+	/** End a queued build that will never start, giving its slot to the next build in line. */
+	let withdraw = async (plan: Plan, build: BuildRequest, error = ARCHIVED) => {
 		await reportBuild(plan, runner(build), build.connectionId, build.id, {
 			state: "failed",
-			error: ARCHIVED,
+			error,
 		});
 		connections.release(plan.id, build.machineId);
 		forget(plan.id);
@@ -355,7 +355,7 @@ export function implementationConnector(
 	 * holding or waiting for its slots, and those a starting process found bound to it.
 	 */
 	let buildsOn = async (machineId: string) => {
-		let found: Array<{ id: string; at: number; state: string }> = [];
+		let found: Array<{ id: string; build: string; at: number; state: string }> = [];
 		let ids = new Set(connections.machineDocuments(machineId));
 		for (let [id, bindTo] of bound) if (bindTo === machineId) ids.add(id);
 		for (let id of ids) {
@@ -365,7 +365,7 @@ export function implementationConnector(
 			).catch(() => undefined);
 			if (build && ACTIVE.has(build.state) && build.machineId === machineId) {
 				tracked.add(id);
-				found.push({ id, at: Date.parse(build.createdAt), state: build.state });
+				found.push({ id, build: build.id, at: Date.parse(build.createdAt), state: build.state });
 			} else if (bound.get(id) === machineId) bound.delete(id);
 		}
 		return found.sort((a, b) => a.at - b.at);
@@ -573,21 +573,17 @@ export function implementationConnector(
 			return (await held(connection)).length > 0;
 		},
 		/**
-		 * Whether a connection's machine may start another build now: fewer of its builds are claimed
-		 * and still going than it runs at once, leaving out `id`, a claim that comes again.
+		 * A claim of build `id` was refused for a reason that lasts: its document was archived, or its
+		 * machine's owner can no longer push to its repository. That build alone, if it still waits,
+		 * ends saying why, as checked again under the document's lock, and its slot goes on.
 		 */
-		async claimable(connection: Connection, id?: string) {
-			let running =
-				(await held(connection)).filter(({ build }) => build.state !== "queued" && build.id !== id)
-					.length;
-			return running < connections.capacity(connection.machineId);
-		},
-		/** A claim found the document archived: its queued build ends, and its slot goes on. */
-		async archived(documentId: string) {
+		async refused(documentId: string, id: string, why: "archived" | "forbidden", error: string) {
 			if (!await documentExists(documentId)) return;
 			await withPlan(documentId, async plan => {
 				let build = plan.builds.at(-1);
-				if (build?.state === "queued") await withdraw(plan, build);
+				if (build?.id !== id || build.state !== "queued") return;
+				if (why === "archived" && options.archived && !await options.archived(documentId)) return;
+				await withdraw(plan, build, error);
 			});
 		},
 		/** Whether a connection's machine has a slot for another build, once finished ones gave theirs. */
@@ -603,17 +599,32 @@ export function implementationConnector(
 			return buildsOn(machineId);
 		},
 		/**
-		 * A machine's connection just opened, and nothing else has run since: the builds running there
-		 * hold their slots and those waiting take their places in line, by when they were asked for,
-		 * before any new request can, as after a restart that forgot them. Each still names the
-		 * connection it was bound to until `connected` moves it.
+		 * A machine's connection just opened, under its admission, so no request takes a slot first:
+		 * the builds running there hold their slots and those waiting take their places in line, by
+		 * when they were asked for, as after a restart that forgot them. Each is checked again under
+		 * its document's lock, so one that ended, or a newer build of the document that went to
+		 * another machine, is left alone. Each still names the connection it was bound to until
+		 * `connected` moves it.
 		 */
-		place(connection: Connection, builds: Array<{ id: string; at: number; state: string }>) {
-			for (let { id, at, state } of builds) {
-				if (state !== "queued") connections.hold(connection.id, id, at);
+		async place(
+			connection: Connection,
+			builds: Array<{ id: string; build: string; at: number; state: string }>,
+		) {
+			let still = async ({ id, build }: { id: string; build: string }) =>
+				await documentExists(id).catch(() => false) && await withPlan(id, async plan => {
+					let latest = plan.builds.at(-1);
+					return latest?.id === build && ACTIVE.has(latest.state)
+						&& latest.machineId === connection.machineId;
+				}).catch(() => false);
+			for (let row of builds) {
+				if (row.state !== "queued" && await still(row)) {
+					connections.hold(connection.id, row.id, row.at);
+				}
 			}
-			for (let { id, at, state } of builds) {
-				if (state === "queued") connections.take(connection.id, id, at);
+			for (let row of builds) {
+				if (row.state === "queued" && await still(row)) {
+					connections.take(connection.id, row.id, row.at);
+				}
 			}
 		},
 		/**
@@ -634,6 +645,28 @@ export function implementationConnector(
 				}).catch(error =>
 					console.error(`chopin: could not end the queued build of document ${id} -`, error)
 				);
+			}
+		},
+		/**
+		 * A starting process found the documents whose builds are still going, and their machines: on
+		 * each machine connected already, its builds take their slots and places back by when they
+		 * were asked for, beside what was asked for since, and move to its connection.
+		 */
+		async recover(found: Array<{ id: string; machineId?: string }>) {
+			for (let { id, machineId } of found) api.track(id, machineId);
+			let machines = new Set(found.flatMap(({ machineId }) => machineId ? [machineId] : []));
+			for (let machineId of machines) {
+				let builds = await connections.admitting(machineId, async () => {
+					let newest = connections.newest(machineId);
+					if (!newest) return [];
+					let going = await buildsOn(machineId);
+					await api.place(newest, going);
+					return going;
+				}).catch(error => {
+					console.error(`chopin: could not give machine ${machineId} its builds back -`, error);
+					return [];
+				});
+				await api.connected(builds);
 			}
 		},
 		/** Then the queued builds bound to the machine's earlier connections move to its new one. */
@@ -917,12 +950,21 @@ export function implementationConnector(
 						await withdraw(plan, build);
 						fail("invalid-state", ARCHIVED);
 					}
-					// Only a build holding a slot on its machine starts; one waiting is claimed later.
-					if (!connections.holding(connection.id, plan.id)) fail("workspace-busy");
 					// A teammate's machine claims only while it may still take the requester's work.
 					if (build.machineOwner !== undefined && !await mayTake(connection, build.user, plan.id)) {
 						refuse("build-forbidden", build);
 					}
+					// A prototype or investigation on the machine, even on its earlier connection, runs alone.
+					for (let value of connections.machine(connection.machineId)) {
+						if (await prototyping?.(value.id)) fail("workspace-busy");
+					}
+					// Checked last, with nothing awaited before the claim commits: a build starts only while
+					// it holds a slot and the machine runs fewer claimed builds than it may now.
+					if (
+						!connections.holding(connection.id, plan.id)
+						|| connections.claimedOn(connection.machineId, plan.id)
+							>= connections.capacity(connection.machineId)
+					) fail("workspace-busy");
 					let picked = await pickBuild(
 						plan,
 						connection.owner,
