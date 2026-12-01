@@ -747,7 +747,7 @@ export function storageContract(name: string, factory: Factory): void {
 			let storage = await opened(factory);
 			try {
 				let { userId, channelId, repositoryId, lease } = await userAndChannel(storage);
-				let build = (state: string) => ({ id: id("build"), state });
+				let build = (state: string) => ({ id: id("build"), state, machineId: "M_laptop" });
 				let commit = (target: string, sidecar: JsonValue, expectedRevision = 0) =>
 					storage.collaboration.commit({
 						channelId: target,
@@ -786,11 +786,17 @@ export function storageContract(name: string, factory: Factory): void {
 					now: new Date("2026-01-07T03:04:05.000Z"),
 					lease: await testLease(storage),
 				});
+				let ids = async () => (await storage.channels.building()).map(value => value.id);
 				let listed = await storage.channels.building();
-				expect(listed).toEqual(expect.arrayContaining([channelId, running.id, archived.id]));
-				for (let value of [ended.id, none.id, child.id]) expect(listed).not.toContain(value);
+				expect(listed).toEqual(
+					expect.arrayContaining([channelId, running.id, archived.id].map(value => ({
+						id: value,
+						machineId: "M_laptop",
+					}))),
+				);
+				for (let value of [ended.id, none.id, child.id]) expect(await ids()).not.toContain(value);
 				await commit(channelId, { builds: [build("queued"), build("failed")] }, 1);
-				expect(await storage.channels.building()).not.toContain(channelId);
+				expect(await ids()).not.toContain(channelId);
 			} finally {
 				await storage.close();
 			}

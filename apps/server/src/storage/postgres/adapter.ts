@@ -913,24 +913,33 @@ export class PostgresStorage implements StorageAdapter {
 		unansweredDecisions: repositoryId => this.#unansweredDecisions(repositoryId),
 		building: () =>
 			this.#run("find the documents with a build still going", async () => {
-				// A sidecar is kept as JSON text in a jsonb string; only those naming builds are read.
-				let rows = await this.#sql<{ id: string }[]>`
-					SELECT id FROM (
-						SELECT channels.id,
-							CASE jsonb_typeof(channel_state.sidecar)
-								WHEN 'string' THEN (channel_state.sidecar #>> '{}')::jsonb
-								ELSE channel_state.sidecar
-							END AS sidecar
-						FROM channels
-						JOIN channel_state ON channel_state.channel_id = channels.id
-						WHERE channels.parent_channel_id IS NULL
-							AND strpos(channel_state.sidecar::text, 'builds') > 0
-					) AS documents
-					WHERE jsonb_typeof(sidecar -> 'builds') = 'array'
-						AND sidecar -> 'builds' -> -1 ->> 'state' IN ('queued', 'starting', 'running')
-					ORDER BY id
+				// A sidecar is JSON text kept as a jsonb string: read as text once, without escaping it
+				// again, and parsed only where it names builds.
+				let rows = await this.#sql<{ id: string; machineId: string | null }[]>`
+					SELECT channels.id, latest ->> 'machineId' AS "machineId"
+					FROM channels
+					JOIN channel_state ON channel_state.channel_id = channels.id
+					CROSS JOIN LATERAL (
+						SELECT channel_state.sidecar #>> '{}' AS text OFFSET 0
+					) AS raw
+					CROSS JOIN LATERAL (
+						SELECT CASE WHEN raw.text LIKE '%"builds"%' THEN raw.text::jsonb -> 'builds' END
+							AS builds
+						OFFSET 0
+					) AS parsed
+					CROSS JOIN LATERAL (
+						SELECT CASE WHEN jsonb_typeof(parsed.builds) = 'array' THEN parsed.builds -> -1 END
+							AS latest
+						OFFSET 0
+					) AS last
+					WHERE channels.parent_channel_id IS NULL
+						AND latest ->> 'state' IN ('queued', 'starting', 'running')
+					ORDER BY channels.id
 				`;
-				return rows.map(row => row.id);
+				return rows.map(row => ({
+					id: row.id,
+					...(row.machineId === null ? {} : { machineId: row.machineId }),
+				}));
 			}),
 		unansweredDecisionCounts: (repositoryId, channelIds) =>
 			this.#unansweredDecisionCounts(repositoryId, channelIds),

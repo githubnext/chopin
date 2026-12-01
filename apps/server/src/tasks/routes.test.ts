@@ -15,7 +15,7 @@ import { implementationStatus } from "./notifications";
 import { buildNotices } from "./build-notices";
 import { LiveSyncCoordinator } from "./live-sync";
 import { serves } from "../experiments/connections";
-import { ARCHIVED, DISCONNECTED } from "./connector";
+import { ARCHIVED, DISCONNECTED, MACHINE_GONE } from "./connector";
 import { testLease } from "../storage/contract-support";
 import type { GitHub } from "../github/client";
 import type { HostedAuth } from "../auth/routes";
@@ -1310,7 +1310,9 @@ test("after a restart, a running build keeps its slot and one still waiting move
 		let next = await (await context.call(implementationPath(second!.id), review)).json();
 		context.restart();
 		// A starting process watches every document whose build is still going.
-		for (let id of [context.plan.id, second!.id]) context.implementations.track(id);
+		for (let id of [context.plan.id, second!.id]) {
+			context.implementations.track(id, connection.machine);
+		}
 		let again = await reconnect(context, connection.machineToken);
 		expect(context.experiments.connections.heldBy(again.connection.id)).toEqual([context.plan.id]);
 		expect(context.experiments.connections.queued(again.connection.id)).toEqual([second!.id]);
@@ -2014,6 +2016,55 @@ test("a build waiting behind another repository's build names no title", async (
 		expect(snapshot.waitingForDocument).toEqual({ ahead: 0, running: 1 });
 		expect(JSON.stringify(snapshot)).not.toContain("Private roadmap");
 	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
+test("a machine disconnected from Chopin ends the builds that waited for it at once", async () => {
+	let context = await setup();
+	let [second] = await siblings(context, 1);
+	let review = { planRevision: 0, graphVersion: 1, graphRevision: 1 };
+	let connection = await paired(context);
+	try {
+		let first = await (await context.call(context.path, review)).json();
+		await (await context.call(implementationPath(second!.id), review)).json();
+		await tool(context, connection.token, "claim_implementation_build", { id: first.id });
+		let revoked = await context.call(`/api/connector/machines/${connection.machine}/revoke`, {});
+		expect(revoked.status).toBe(200);
+		expect(context.plan.builds.at(-1)).toMatchObject({ state: "failed", error: DISCONNECTED });
+		expect(second!.builds.at(-1)).toMatchObject({ state: "failed", error: MACHINE_GONE });
+		expect(Plan.implementationActive(second!)).toBe(false);
+	} finally {
+		await Plan.close(second!);
+		await Plan.close(context.plan);
+	}
+});
+
+test("one document the sweep can't read never keeps it from the others", async () => {
+	let context = await setup();
+	let [second] = await siblings(context, 1);
+	let review = { planRevision: 0, graphVersion: 1, graphRevision: 1 };
+	let connection = await paired(context);
+	try {
+		await (await context.call(context.path, review)).json();
+		let next = await (await context.call(implementationPath(second!.id), review)).json();
+		// The first document can't be read; the second's build expired while the sweep was late.
+		context.plans.delete(context.plan.id);
+		second!.builds = [{ ...second!.builds.at(-1)!, expiresAt: Date.now() - 1 }];
+		await context.implementations.sweep();
+		expect(second!.builds.at(-1)).toMatchObject({ id: next.id, state: "queued" });
+		expect(second!.builds.at(-1)!.expiresAt).toBeGreaterThan(Date.now());
+		// A build that expired while it waited is still claimed when its connector asks.
+		second!.builds = [{ ...second!.builds.at(-1)!, expiresAt: Date.now() - 1 }];
+		context.plans.set(context.plan.id, context.plan);
+		context.experiments.connections.release(context.plan.id);
+		let claim = await tool(context, connection.token, "claim_implementation_build", {
+			id: next.id,
+			documentId: second!.id,
+		});
+		expect(claim.build).toMatchObject({ id: next.id, state: "starting" });
+	} finally {
+		await Plan.close(second!);
 		await Plan.close(context.plan);
 	}
 });
@@ -3226,6 +3277,22 @@ test("a pressed rebuild waits for a slot on the builder's agent while it builds 
 			.toEqual({ title, ahead: 0, running: 1 });
 	} finally {
 		await Plan.close(second);
+		await Plan.close(context.plan);
+	}
+});
+
+test("a pressed rebuild goes to the connection its machine's connector polls on now", async () => {
+	let { context, connection, rebuild } = await delivered();
+	try {
+		// The connector registered again; the connection the first build ran on is still live.
+		let again = await reconnect(context, connection.machineToken);
+		let pressed = await context.call(rebuild, {});
+		expect(pressed.status).toBe(200);
+		expect(await pressed.json()).toMatchObject({
+			kind: "rebuild",
+			connectionId: again.connection.id,
+		});
+	} finally {
 		await Plan.close(context.plan);
 	}
 });

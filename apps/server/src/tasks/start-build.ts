@@ -352,11 +352,11 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 					});
 					// Watched from its commit, under the document's lock, before it takes a place: a sweep
 					// between them would forget it and leave it in line with nobody to move it.
-					deps.connector.track(id);
+					deps.connector.track(id, connection.machineId);
 					// It holds a slot on the machine, or waits in line until a build there finishes.
 					deps.connections.take(connection.id, id, Date.parse(build.createdAt));
 					deps.connections.use(id, connection.id);
-					deps.connections.wake(repositoryId);
+					deps.connections.wakeMachine(connection.machineId);
 					let place = await waiting(connection, id);
 					return { ok: true as const, build, ...(place ? { waiting: place } : {}) };
 				} catch (error) {
@@ -398,11 +398,15 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 						].filter(item => ids.has(item.id)),
 					// Watched from its commit, as a build is, before it takes a place.
 					take: (connectionId, documentId, at) => {
-						deps.connector.track(documentId);
+						deps.connector.track(documentId, deps.connections.get(connectionId)?.machineId);
 						return deps.connections.take(connectionId, documentId, at);
 					},
 					room: connectionId => deps.connections.room(connectionId),
 					holding: (connectionId, documentId) => deps.connections.holding(connectionId, documentId),
+					newest: machineId => {
+						let newest = deps.connections.newest(machineId);
+						return newest && ids.has(newest.id) ? newest : undefined;
+					},
 					allows: (documentId, connection, person) =>
 						deps.connections.allows(documentId, connection, person),
 					favoriteShared: (repoId, person, documentId) =>
@@ -439,8 +443,8 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 		if (result.kind === "unavailable") {
 			return { ok: false, code: "no-workspace", message: "no-workspace", httpStatus: 409 };
 		}
-		deps.connections.wake(repositoryId);
 		let connection = deps.connections.get(result.build.connectionId);
+		if (connection) deps.connections.wakeMachine(connection.machineId);
 		let place = connection && await waiting(connection, id);
 		return { ok: true, build: result.build, ...(place ? { waiting: place } : {}) };
 	}

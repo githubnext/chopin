@@ -389,7 +389,7 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 						error: "Stopped in Chopin.",
 						stoppedBy: session.user.login,
 					});
-					options.connections.release(id);
+					options.connections.release(id, build.machineId);
 				} catch (error) {
 					if (
 						error instanceof Error && [

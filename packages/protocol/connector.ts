@@ -140,9 +140,9 @@ export const CONNECTOR_RESOURCES_HEADER = "chopin-connector-resources";
 export const CONNECTOR_AGENT_SIZES_HEADER = "chopin-connector-agent-sizes";
 /**
  * How many builds the connector runs at once now, sent with its limits: a whole number from 1 to
- * `BUILDS_MAX` (`buildsAtOnce`). Chopin gives a connection at most that many builds to hold at once
- * and queues the rest; a connector from before sends none and runs one at a time, which is what
- * Chopin holds it to.
+ * `BUILDS_MAX` (`buildsAtOnce`). Chopin gives the machine at most that many builds at once, across
+ * all its connections, and queues the rest; a connector from before sends none and runs one at a
+ * time, which is what Chopin holds it to.
  */
 export const CONNECTOR_BUILDS_HEADER = "chopin-connector-builds";
 

@@ -395,10 +395,11 @@ export interface ChannelStore {
 	unansweredDecisions(repositoryId: string): Promise<number>;
 	/**
 	 * The top-level documents, archived or not, whose latest build is still queued, starting or
-	 * running, for a starting process to watch: nothing else brings back a build still waiting for a
-	 * slot on its machine, since its connector never claimed it.
+	 * running, with the machine it went to where it says, for a starting process to watch: nothing
+	 * else brings back a build still waiting for a slot on its machine, since its connector never
+	 * claimed it.
 	 */
-	building(): Promise<string[]>;
+	building(): Promise<Array<{ id: string; machineId?: string }>>;
 	/** Current counts for the requested channels that belong to the repository, archived or not. */
 	unansweredDecisionCounts(
 		repositoryId: string,
