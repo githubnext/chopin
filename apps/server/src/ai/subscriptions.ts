@@ -154,8 +154,8 @@ export function beginSignIn(
 /**
  * What the person pasted, read as the provider's answer to `pending` before anything is sent: for
  * ChatGPT the callback address, whose origin and path must be the redirect's, with the same state
- * and an issued client id; for Claude the code, `code#state` or an address carrying them, whose
- * state, if any, must be the sign-in's.
+ * (checked before any error it carries, as Atomic does) and an issued client id; for Claude the
+ * code, `code#state` or an address carrying them, whose state, if any, must be the sign-in's.
  */
 export function pastedAnswer(
 	pending: PendingSignIn,
@@ -173,6 +173,12 @@ export function pastedAnswer(
 		if (url.origin !== expected.origin || url.pathname !== expected.pathname) {
 			throw new SignInFailed(`The address you paste starts with ${CHATGPT.redirect}.`);
 		}
+		let state = url.searchParams.get("state");
+		if (!state || state !== pending.state) {
+			throw new SignInFailed(
+				"This address is from another sign-in. Paste the one from the sign-in you just opened.",
+			);
+		}
 		let error = url.searchParams.get("error");
 		if (error) {
 			throw new SignInFailed(
@@ -183,12 +189,6 @@ export function pastedAnswer(
 		}
 		let code = url.searchParams.get("code");
 		if (!code) throw new SignInFailed("This address has no sign-in code. Paste the whole address.");
-		let state = url.searchParams.get("state");
-		if (!state || state !== pending.state) {
-			throw new SignInFailed(
-				"This address is from another sign-in. Paste the one from the sign-in you just opened.",
-			);
-		}
 		let clientId = url.searchParams.get("client_id")?.trim();
 		if (!clientId) {
 			throw new SignInFailed("This address has no client ID from ChatGPT. Start again.");

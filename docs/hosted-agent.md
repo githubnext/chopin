@@ -7,7 +7,7 @@ Chopin runs the Planner through `@ai-sdk/harness` using one of three configured 
 | `HARNESS`     | Where the Planner runs                                           | Isolation and access                                                                   |
 | ------------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
 | `copilot-sdk` | Inside the Chopin server via `@github/copilot-sdk` (default)     | Read-only GitHub/repo tools + Chopin doc tools; cannot edit code or push to GitHub     |
-| `atomic`      | Inside the Chopin server via Atomic `0.10.23` headless SDK       | **Full host access:** runs shell commands and edits files as the server process's user |
+| `atomic`      | Inside the Chopin server via Atomic `0.10.24` headless SDK       | **Full host access:** runs shell commands and edits files as the server process's user |
 | `remote`      | External client or paired machine connected over `/api/v1/agent` | Client runs the model and local tools; Chopin keeps docs, Decisions, and AI proxy keys |
 
 > [!WARNING]
@@ -435,7 +435,7 @@ model again before every model request.
 
 ## Full Atomic Planner
 
-Under `HARNESS=atomic`, every Planner session is a full Atomic `0.10.23` session in both local and hosted deployments. Loaded Atomic extensions, MCP servers, and tools run **as the server process's user**, not inside a sandbox (use `copilot-sdk` if you do not want host access). Both `HARNESS_AUTH=auto` and `ai-gateway` work under their [bind rules](self-hosting.md#choose-and-trust-a-harness).
+Under `HARNESS=atomic`, every Planner session is a full Atomic `0.10.24` session in both local and hosted deployments. Loaded Atomic extensions, MCP servers, and tools run **as the server process's user**, not inside a sandbox (use `copilot-sdk` if you do not want host access). Both `HARNESS_AUTH=auto` and `ai-gateway` work under their [bind rules](self-hosting.md#choose-and-trust-a-harness).
 
 **Tool boundary on Planner turns:**
 

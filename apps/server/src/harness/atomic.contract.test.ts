@@ -557,7 +557,7 @@ describe("atomic worker host isolation and model resolution", () => {
 
 	it("refuses non-gateway models under the ai-gateway auth mode", async () => {
 		stub.requests.length = 0;
-		await expect(run("plain", { model: "anthropic/claude-sonnet-4-5" })).rejects.toThrow(
+		await expect(run("plain", { model: "anthropic/claude-sonnet-4-6" })).rejects.toThrow(
 			"HARNESS_AUTH ai-gateway allows only vercel-ai-gateway models",
 		);
 		expect(stub.requests).toHaveLength(0);
