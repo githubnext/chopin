@@ -455,9 +455,7 @@ export class Connections {
 	take(connectionId: string, documentId: string, at = this.now()): "held" | "queued" | undefined {
 		let connection = this.get(connectionId);
 		if (!connection) return undefined;
-		this.#unplace(documentId, connection.machineId);
-		let slots = this.#slots.get(connection.machineId) ?? { held: [], waiting: [] };
-		this.#slots.set(connection.machineId, slots);
+		let slots = this.#placed(documentId, connection.machineId);
 		if (
 			!slots.held.includes(documentId)
 			&& !slots.waiting.some(waiting => waiting.documentId === documentId)
@@ -477,11 +475,16 @@ export class Connections {
 	hold(connectionId: string, documentId: string) {
 		let connection = this.#connections.get(connectionId);
 		if (!connection) return;
-		this.#unplace(documentId, connection.machineId);
-		let slots = this.#slots.get(connection.machineId) ?? { held: [], waiting: [] };
-		this.#slots.set(connection.machineId, slots);
+		let slots = this.#placed(documentId, connection.machineId);
 		slots.waiting = slots.waiting.filter(waiting => waiting.documentId !== documentId);
 		if (!slots.held.includes(documentId)) slots.held.push(documentId);
+	}
+	/** A machine's builds, once a document's build is off every other machine. */
+	#placed(documentId: string, machineId: string) {
+		this.#unplace(documentId, machineId);
+		let slots = this.#slots.get(machineId) ?? { held: [], waiting: [] };
+		this.#slots.set(machineId, slots);
+		return slots;
 	}
 	/**
 	 * Forget a document's finished, deleted or unreachable build, on whichever machine it was, so it

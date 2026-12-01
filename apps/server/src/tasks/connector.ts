@@ -838,6 +838,7 @@ export function implementationConnector(
 			let homeless: Array<{ id: string; at: number }> = [];
 			for (let id of tracked) {
 				if (!await documentExists(id)) {
+					connections.release(id);
 					tracked.delete(id);
 					continue;
 				}
