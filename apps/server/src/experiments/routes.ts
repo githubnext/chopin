@@ -22,6 +22,7 @@ import {
 	AGENT_KINDS,
 	AGENT_SIZES,
 	agentSizeFits,
+	BUILDS_MAX,
 	CONNECTOR_AGENT_HEADER,
 	CONNECTOR_AGENT_VERSION_HEADER,
 	CONNECTOR_HOST_HEADER,
@@ -214,11 +215,11 @@ function sameResources(a: ResourcesReport | undefined, b: ResourcesReport | unde
 }
 
 /**
- * The limits and sizes a machine's owner saved, `{}` while none are, each in one order, so that
- * two saves of the same read the same whatever order storage keeps them in.
+ * The limits, sizes and builds at once a machine's owner saved, `{}` while none are, each in one
+ * order, so that two saves of the same read the same whatever order storage keeps them in.
  */
 function savedLimits(machine: Pick<StoredMachine, "resourceLimits">): ResourceLimits {
-	let { cpus, memoryMib, ...sizes } = machine.resourceLimits ?? {};
+	let { cpus, memoryMib, builds, ...sizes } = machine.resourceLimits ?? {};
 	return {
 		...(cpus !== undefined ? { cpus } : {}),
 		...(memoryMib !== undefined ? { memoryMib } : {}),
@@ -228,6 +229,7 @@ function savedLimits(machine: Pick<StoredMachine, "resourceLimits">): ResourceLi
 				return size ? [[kind, { processors: size.processors, memoryMib: size.memoryMib }]] : [];
 			}),
 		),
+		...(builds !== undefined ? { builds } : {}),
 	};
 }
 
@@ -2539,11 +2541,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	});
 	/**
 	 * The owner saves the CPU and memory limits their machine's agents run under, as Docker
-	 * Desktop's Resources settings set its VM, and the size of each Planner and each build, as
-	 * Codespaces offers machine types, or with `{}` goes back to the defaults. Each must fit the host
-	 * its connector last reported, a size by its memory whatever the limits beside it, which its
-	 * connector holds it to; its polls are woken to hand them over, and agents started from then on
-	 * run under them.
+	 * Desktop's Resources settings set its VM, the size of each Planner and each build, as
+	 * Codespaces offers machine types, and how many builds it runs at once, or with `{}` goes back
+	 * to the defaults. Each must fit the host its connector last reported, a size by its memory
+	 * whatever the limits beside it, which its connector holds it to; its polls are woken to hand
+	 * them over, and agents started from then on run under them.
 	 */
 	route("POST", "/api/connector/machines/:id/resources", async (request, params) => {
 		let session = await auth.sessions.authenticate(request);
@@ -2554,6 +2556,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			memoryMib: z.number().int().optional(),
 			planner: size.optional(),
 			build: size.optional(),
+			builds: z.number().int().optional(),
 		}).strict().parse(await body(request));
 		let machine = (await auth.machines.list(session.user.id)).find(value => value.id === params.id);
 		if (!machine) fail("not-found");
@@ -2576,9 +2579,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				"resources-out-of-range",
 				`This machine takes ${range.cpus.min} to ${range.cpus.max} CPUs and `
 					+ `${range.memoryMib.min / MIB_PER_GIB} to ${range.memoryMib.max / MIB_PER_GIB} GiB `
-					+ `of memory, in whole GiB, and Planners and builds sized ${
+					+ `of memory, in whole GiB, Planners and builds sized ${
 						sizes.length > 1 ? `${sizes.slice(0, -1).join(", ")} or ${sizes.at(-1)}` : sizes[0]
-					}.`,
+					}, and 1 to ${BUILDS_MAX} builds at once.`,
 			);
 		}
 		let saved = savedLimits({ resourceLimits: limits });
