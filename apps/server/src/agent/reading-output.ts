@@ -4,12 +4,16 @@
  */
 import { documentText, NOTE_BYTES, type Notes, oneLine, type ReadRange } from "../document-reading";
 
+import { planStateLine } from "../tasks/plan-state";
+
 import type { Block } from "../plan/edit";
+import type { planStateFacts } from "../tasks/plan-state";
 
 type View = {
 	child?: { id: string; title: string };
 	document: { id: string; url: string; earlier_urls?: string[] };
 	revision: number;
+	plan_state?: NonNullable<ReturnType<typeof planStateFacts>>;
 	source: string;
 	blocks: Block[];
 	comments: Array<
@@ -81,6 +85,7 @@ function viewText(
 		fields: [
 			...fields,
 			["revision", String(view.revision)],
+			...view.plan_state ? [["plan", planStateLine(view.plan_state)] as [string, string]] : [],
 		],
 		notes,
 		source: view.source,

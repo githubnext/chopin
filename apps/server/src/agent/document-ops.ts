@@ -16,6 +16,7 @@ import * as QuestionStore from "../questions/store";
 import { reanchorScopes } from "../questions/decision-followup-reanchor";
 import { documentIdentity, implementationActive, publishStaged } from "../plan/service";
 import { characters, checkRange, READ_BYTES, ReadRangeError, size } from "../document-reading";
+import { planStateFacts } from "../tasks/plan-state";
 
 import type { ReadRange } from "../document-reading";
 import type { Plan } from "../plan/service";
@@ -176,9 +177,11 @@ export function documentSnapshot(
 	document: Awaited<ReturnType<typeof documentIdentity>>,
 ): Record<string, unknown> {
 	let source = edit.source(plan);
+	let planState = planStateFacts(plan.planState, plan.revision);
 	return structuredClone({
 		document,
 		revision: plan.revision,
+		...(planState ? { plan_state: planState } : {}),
 		source,
 		blocks: edit.outline(plan),
 		/*

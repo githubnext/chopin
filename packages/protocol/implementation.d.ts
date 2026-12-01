@@ -137,6 +137,8 @@ export type PlanStateView = {
 	revision: number;
 	by: { kind: "planner" } | { kind: "member"; login: string };
 	at: string;
+	/** Counts the document's marks from 1; an agent's ready names the one it read. */
+	seq: number;
 	changedSince?: { readyRevision: number; currentRevision: number };
 	checking?: true;
 };

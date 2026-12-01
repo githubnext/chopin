@@ -121,7 +121,8 @@ export const ORCHESTRATE_SCHEMA = {
 			type: "string",
 			enum: [...ORCHESTRATE_OPERATIONS],
 			description: "`open` creates documents from `documents`; `list` reports every document "
-				+ "this one created, with its Planner, open Decisions and build; `read` reads one "
+				+ "this one created, with its Planner, open Decisions and build, and its plan's state "
+				+ "(`draft` or `ready`, with why) once its plan was marked; `read` reads one "
 				+ "created `target` (its revision, addressable blocks, decisions, accepted comments and "
 				+ "source, in parts) without changing it; `decisions` reads decisions across created "
 				+ "documents with optional status/origin filters; `answer` "
@@ -130,7 +131,8 @@ export const ORCHESTRATE_SCHEMA = {
 				+ "turn no person asked for there is stopped, as Stop would, and the instruction starts "
 				+ "next; a person's own request there, or an earlier instruction from this document, "
 				+ "finishes first, with the instruction right behind it); `build` starts builds (drafting "
-				+ "tasks first when needed) across created documents: each is `started` on a slot of its "
+				+ "tasks first when needed) across created documents, refusing a document whose plan "
+				+ "is a draft as `not-ready` with why: each is `started` on a slot of its "
 				+ "machine, which runs as many builds at once as its owner allows, or `queued` with its "
 				+ "`position` in line on that `machine`, and starts by itself when a slot frees; `index` "
 				+ "writes or refreshes their table in this document.",
@@ -392,6 +394,16 @@ export type CreatedDocumentState = {
 	planner: PlannerState;
 	openDecisions: number;
 	build: BuildState;
+	/** Whether its plan is a draft or ready to build, once it was ever marked. */
+	planState?: CreatedPlanState;
+};
+
+/** A created document's plan state as `list` gives it: ready only for its current revision. */
+export type CreatedPlanState = {
+	state: "draft" | "ready";
+	reason: string;
+	revision: number;
+	changedSince?: { readyRevision: number; currentRevision: number };
 };
 
 /** Whether a build of the document runs now, else whether one delivered, else how the last ended. */
@@ -442,6 +454,8 @@ export type OrchestrateDeps = NewDocumentDeps & {
 	createdFrom: (sourceId: string, limit: number) => Promise<ChannelRecord[]>;
 	planner: (channelId: string) => PlannerState;
 	build: (channelId: string) => Promise<BuildState>;
+	/** A created document's plan state, or nothing when its plan was never marked. */
+	planState?: (channelId: string) => Promise<CreatedPlanState | undefined>;
 	/**
 	 * Holds a created document's plan open while `action` reads it, under the same hold its archive
 	 * and delete take, so what `action` finds stored about it holds while it runs.
@@ -646,14 +660,18 @@ async function states(
 	deps: OrchestrateDeps,
 	source: ChannelRecord,
 ): Promise<CreatedDocumentState[]> {
-	return Promise.all((await created(deps, source)).map(async channel => ({
-		id: channel.id,
-		title: channel.title,
-		url: url(deps, channel),
-		planner: deps.planner(channel.id),
-		openDecisions: channel.unansweredDecisions,
-		build: await deps.build(channel.id),
-	})));
+	return Promise.all((await created(deps, source)).map(async channel => {
+		let planState = await deps.planState?.(channel.id);
+		return {
+			id: channel.id,
+			title: channel.title,
+			url: url(deps, channel),
+			planner: deps.planner(channel.id),
+			openDecisions: channel.unansweredDecisions,
+			build: await deps.build(channel.id),
+			...(planState ? { planState } : {}),
+		};
+	}));
 }
 
 /** Whether `wanted`, an id or a url, names `channel`. */

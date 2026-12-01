@@ -24,6 +24,11 @@ import { normalizedTitle } from "./channels/title";
 import { documentText, NOTE_BYTES, READING_IN_PARTS, ReadRangeError } from "./document-reading";
 import { planSourceSchema } from "./tasks/plan-source";
 import {
+	PLAN_STATE_REASON_MAX,
+	planStateLine,
+	SET_PLAN_STATE_DESCRIPTION,
+} from "./tasks/plan-state";
+import {
 	DECISION_ANSWER_VALUE_SCHEMA,
 	DECISION_COUNTS_SCHEMA,
 	DECISION_ORIGIN_SCHEMA,
@@ -48,6 +53,7 @@ import type { DecisionCounts, DecisionSnapshot } from "./questions/read-decision
 import type { OrchestrateArguments, OrchestrateResult } from "./agent/orchestrate";
 import type { CreatedView } from "./agent/reading-output";
 import type { StartPlanBuildResult } from "./tasks/start-build";
+import type { PlanStateView } from "@chopin/protocol/implementation";
 import type { Run, Version } from "./tasks/graphs";
 import type { unapprovedContext } from "./tasks/open-decisions";
 import type { LifecycleArguments } from "./mcp/lifecycle";
@@ -85,6 +91,8 @@ export type DocumentReader<Caller> = {
 
 export type LinkedDocument = Document & {
 	url: string;
+	/** The plan's draft or ready mark, once it was ever marked. */
+	planState?: PlanStateView;
 	decisions?: DecisionSnapshot[];
 	decisionCounts?: DecisionCounts;
 };
@@ -260,6 +268,31 @@ export type RecordPlanSource<Caller> = {
 	>;
 };
 
+export type SetPlanStateInput = {
+	id: string;
+	revision?: number;
+	state: "draft" | "ready";
+	reason: string;
+	basedOn?: number;
+	idempotencyKey?: string;
+};
+
+export type SetPlanState<Caller> = {
+	mark(caller: Caller, input: SetPlanStateInput): Promise<
+		| { kind: "recorded"; changed: boolean; planState: PlanStateView }
+		| { kind: "conflict"; planState?: PlanStateView }
+		| { kind: "stale-revision" | "revision-conflict"; revision: number }
+		| {
+			kind:
+				| "idempotency-key-required"
+				| "based-on-required"
+				| "archived"
+				| "forbidden"
+				| "unavailable";
+		}
+	>;
+};
+
 export type UploadImage<Caller> = {
 	upload(
 		caller: Caller,
@@ -295,6 +328,7 @@ export type McpOptions<Caller> = {
 	orchestrate?: OrchestrateDocuments<Caller>;
 	upload?: UploadImage<Caller>;
 	planSources?: RecordPlanSource<Caller>;
+	planStates?: SetPlanState<Caller>;
 	implementations?: Implementations<Caller>;
 	sessions?: McpSessions<Caller>;
 };
@@ -369,6 +403,39 @@ function outcome(codes: string[]) {
 		additionalProperties: false,
 	};
 }
+
+/** A plan's draft or ready mark, as `set_plan_state` and `read_document` give it. */
+const PLAN_STATE_VIEW = {
+	type: "object",
+	properties: {
+		state: { type: "string", enum: ["draft", "ready"] },
+		reason: { type: "string" },
+		revision: { type: "integer", minimum: 0 },
+		by: {
+			type: "object",
+			properties: {
+				kind: { type: "string", enum: ["planner", "member"] },
+				login: { type: "string" },
+			},
+			required: ["kind"],
+			additionalProperties: false,
+		},
+		at: { type: "string" },
+		seq: { type: "integer", minimum: 1 },
+		changedSince: {
+			type: "object",
+			properties: {
+				readyRevision: { type: "integer", minimum: 0 },
+				currentRevision: { type: "integer", minimum: 0 },
+			},
+			required: ["readyRevision", "currentRevision"],
+			additionalProperties: false,
+		},
+		checking: { type: "boolean", const: true },
+	},
+	required: ["state", "reason", "revision", "by", "at", "seq"],
+	additionalProperties: false,
+};
 
 const IMPLEMENTATION = {
 	type: "object",
@@ -460,6 +527,7 @@ export const TOOLS: Tool[] = [
 				source: { type: "string" },
 				revision: { type: "integer", minimum: 0 },
 				url: { type: "string" },
+				planState: PLAN_STATE_VIEW,
 				decisions: { type: "array", items: DECISION_SNAPSHOT_SCHEMA },
 				decisionCounts: DECISION_COUNTS_SCHEMA,
 			},
@@ -996,6 +1064,85 @@ export const TOOLS: Tool[] = [
 		},
 	},
 	{
+		name: "set_plan_state",
+		description: SET_PLAN_STATE_DESCRIPTION,
+		inputSchema: {
+			type: "object",
+			properties: {
+				id: {
+					type: "string",
+					minLength: 1,
+					maxLength: MAX_DOCUMENT_LOCATOR_LENGTH,
+					pattern: "\\S",
+				},
+				revision: {
+					type: "integer",
+					minimum: 0,
+					description: "The document revision you checked; required to mark it ready, and "
+						+ "the current one when a draft leaves it out.",
+				},
+				state: { type: "string", enum: ["draft", "ready"] },
+				reason: { type: "string", minLength: 1, maxLength: PLAN_STATE_REASON_MAX },
+				basedOn: {
+					type: "integer",
+					minimum: 0,
+					description: "The `seq` of the plan state you read, 0 when it was never marked. "
+						+ "An agent's ready requires it.",
+				},
+				idempotencyKey: {
+					type: "string",
+					minLength: 1,
+					maxLength: 128,
+					description: "Fresh for each call; the same key again changes nothing. Agents "
+						+ "must pass one.",
+				},
+			},
+			required: ["id", "state", "reason"],
+			additionalProperties: false,
+		},
+		outputSchema: {
+			type: "object",
+			oneOf: [
+				{
+					type: "object",
+					properties: {
+						recorded: { type: "boolean", const: true },
+						changed: { type: "boolean" },
+						planState: PLAN_STATE_VIEW,
+					},
+					required: ["recorded", "changed", "planState"],
+					additionalProperties: false,
+				},
+				{
+					type: "object",
+					properties: {
+						code: { type: "string", const: "conflict" },
+						planState: PLAN_STATE_VIEW,
+					},
+					required: ["code"],
+					additionalProperties: false,
+				},
+				{
+					type: "object",
+					properties: {
+						code: { type: "string", enum: ["stale-revision", "revision-conflict"] },
+						revision: { type: "integer", minimum: 0 },
+					},
+					required: ["code", "revision"],
+					additionalProperties: false,
+				},
+				outcome([
+					"revision-required",
+					"based-on-required",
+					"idempotency-key-required",
+					"document-archived",
+					"document-unavailable",
+					"repository-forbidden",
+				]),
+			],
+		},
+	},
+	{
 		name: "record_plan_source",
 		description: "Record where a document revision's files are on GitHub: a branch you pushed "
 			+ "to the document's repository and the commit on it that holds them. A build of that "
@@ -1139,6 +1286,7 @@ function documentContent(
 		url,
 		source,
 		brief,
+		planState,
 		decisions,
 		decisionCounts,
 	} = document;
@@ -1181,6 +1329,19 @@ function documentContent(
 					...archivedAt ? [["archived", archivedAt] as [string, string]] : [],
 					["revision", String(revision)],
 					["url", url],
+					...planState
+						? [[
+							"plan",
+							planStateLine({
+								ready: planState.state === "ready" && !planState.changedSince,
+								changed_since_ready: !!planState.changedSince,
+								by: planState.by,
+								revision: planState.revision,
+								reason: planState.reason,
+								seq: planState.seq,
+							}),
+						] as [string, string]]
+						: [],
 				],
 				notes,
 				source,
@@ -1337,6 +1498,7 @@ function serviceInstructions(tools: Tool[]): string | undefined {
 		|| tool.name === "orchestrate"
 		|| tool.name === "upload_image"
 		|| tool.name === "record_plan_source"
+		|| tool.name === "set_plan_state"
 	);
 	let implementation = tools
 		.filter(tool =>
@@ -1413,6 +1575,7 @@ export function handler<Caller>(
 		&& (tool.name !== "orchestrate" || options.orchestrate)
 		&& (tool.name !== "upload_image" || options.upload)
 		&& (tool.name !== "record_plan_source" || options.planSources)
+		&& (tool.name !== "set_plan_state" || options.planStates)
 		&& (!["read_implementation", "start_implementation"].includes(tool.name)
 			|| options.implementations)
 		&& (!isLifecycleTool(tool.name) || options.implementations?.reportLifecycle)
@@ -1843,6 +2006,69 @@ export function handler<Caller>(
 					let outcome = await options.upload.upload(caller, prepared.input);
 					if (outcome.kind === "uploaded") {
 						return respond(text({ path: outcome.path, markdown: `![](${outcome.path})` }));
+					}
+					return respond(text({
+						code: outcome.kind === "archived"
+							? "document-archived"
+							: outcome.kind === "forbidden"
+							? "repository-forbidden"
+							: "document-unavailable",
+					}, true));
+				}
+				if (tool.name === "set_plan_state" && options.planStates) {
+					let { id, revision, state, reason, basedOn, idempotencyKey, ...extra } = tool.arguments;
+					if (
+						Object.keys(extra).length || !isLocator(id)
+						|| revision !== undefined
+							&& (!Number.isSafeInteger(revision) || (revision as number) < 0)
+						|| basedOn !== undefined
+							&& (!Number.isSafeInteger(basedOn) || (basedOn as number) < 0)
+						|| state !== "draft" && state !== "ready"
+						|| typeof reason !== "string" || !reason.trim()
+						|| reason.length > PLAN_STATE_REASON_MAX
+						|| idempotencyKey !== undefined
+							&& (typeof idempotencyKey !== "string" || !idempotencyKey
+								|| idempotencyKey.length > 128)
+					) {
+						return notification
+							? undefined
+							: error(
+								call.id,
+								-32602,
+								"set_plan_state requires an id, a state of draft or ready and a reason",
+							);
+					}
+					if (state === "ready" && revision === undefined) {
+						return respond(text({ code: "revision-required" }, true));
+					}
+					let outcome = await options.planStates.mark(caller, {
+						id,
+						state,
+						reason: reason.trim(),
+						...(revision !== undefined ? { revision: revision as number } : {}),
+						...(basedOn !== undefined ? { basedOn: basedOn as number } : {}),
+						...(idempotencyKey !== undefined ? { idempotencyKey: idempotencyKey as string } : {}),
+					});
+					if (outcome.kind === "recorded") {
+						return respond(text({
+							recorded: true,
+							changed: outcome.changed,
+							planState: outcome.planState,
+						}));
+					}
+					if (outcome.kind === "conflict") {
+						return respond(text({
+							code: "conflict",
+							...(outcome.planState ? { planState: outcome.planState } : {}),
+						}, true));
+					}
+					if (outcome.kind === "stale-revision" || outcome.kind === "revision-conflict") {
+						return respond(text({ code: outcome.kind, revision: outcome.revision }, true));
+					}
+					if (
+						outcome.kind === "idempotency-key-required" || outcome.kind === "based-on-required"
+					) {
+						return respond(text({ code: outcome.kind }, true));
 					}
 					return respond(text({
 						code: outcome.kind === "archived"

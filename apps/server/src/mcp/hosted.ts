@@ -18,7 +18,12 @@ import { GitHubError } from "../github/client";
 import * as Plan from "../plan/service";
 import * as Questions from "../questions/service";
 import * as Rooms from "../rooms";
-import { claimImplementation, reportImplementationLifecycle } from "../tasks/plan-graphs";
+import {
+	applyPlanState,
+	claimImplementation,
+	reportImplementationLifecycle,
+} from "../tasks/plan-graphs";
+import { createdPlanState, planStateView, storedPlanState } from "../tasks/plan-state";
 import { StorageError } from "../storage/errors";
 import { implementationLifecycle } from "../tasks/lifecycle";
 import { unapprovedContext } from "../tasks/open-decisions";
@@ -59,6 +64,7 @@ import type {
 	McpOptions,
 	RecordPlanSourceInput,
 	RenameDocumentInput,
+	SetPlanStateInput,
 } from "../mcp";
 import type { CreateDocumentInput } from "./create";
 import type { UpdateClient, UpdateDocumentInput } from "./update";
@@ -73,6 +79,7 @@ import type {
 import type { ClaimResult, Run } from "../tasks/graphs";
 import type { SocketData } from "../wire";
 import type { PlanSource } from "../tasks/plan-source";
+import type { PlanState } from "../tasks/plan-state";
 
 export type HostedCaller = {
 	oauthToken: string;
@@ -137,6 +144,8 @@ export type HostedCallbacks = {
 	plannerState?: (channelId: string) => PlannerState;
 	/** Inherits a source document's Planner model choice when `orchestrate open` creates documents. */
 	modelChoice?: (from: string, userId: string) => Promise<CreateChannel["modelChoice"]>;
+	/** A member marked a plan draft or ready with their own token: Chat says so. */
+	planStateMarked?: (channelId: string, state: PlanState) => void;
 };
 
 const BEARER = new RegExp("^Bearer ([A-Za-z0-9._~+/-]+=*)$", "i");
@@ -645,6 +654,15 @@ export function hosted(
 		return "stopped";
 	}
 
+	async function planStateOf(channelId: string) {
+		let plan = Rooms.get(channelId)?.plan;
+		if (plan) return createdPlanState(plan.planState, plan.revision);
+		let stored = storedPlanState(
+			(await auth.storage.collaboration.load(channelId, auth.clock()))?.sidecar,
+		);
+		return stored && createdPlanState(stored.state, stored.revision);
+	}
+
 	async function buildStateOf(channelId: string) {
 		let plan = Rooms.get(channelId)?.plan;
 		if (plan) return buildState(plan);
@@ -803,16 +821,20 @@ export function hosted(
 				if (live) {
 					try {
 						return await Plan.exclusive(live, async () => {
-							let base = document({
-								id: channel.id,
-								title: channel.title,
-								...(channel.description ? { description: channel.description.value } : {}),
-								creation: live.creation,
-								source: Plan.source(live),
-								revision: live.revision,
-								archivedAt: channel.archivedAt,
-								url,
-							});
+							let planState = planStateView(live.planState, live.revision, false);
+							let base = {
+								...document({
+									id: channel.id,
+									title: channel.title,
+									...(channel.description ? { description: channel.description.value } : {}),
+									creation: live.creation,
+									source: Plan.source(live),
+									revision: live.revision,
+									archivedAt: channel.archivedAt,
+									url,
+								}),
+								...(planState ? { planState } : {}),
+							};
 							if (!filter) return base;
 							let { decisions, decisionCounts } = readDecisions(
 								live.records,
@@ -837,16 +859,20 @@ export function hosted(
 				) return undefined;
 				try {
 					let projected = await Plan.readStored(stored);
-					let base = document({
-						id: channel.id,
-						title: channel.title,
-						...(channel.description ? { description: channel.description.value } : {}),
-						creation: projected.creation,
-						source: projected.source,
-						revision: projected.revision,
-						archivedAt: channel.archivedAt,
-						url,
-					});
+					let planState = planStateView(projected.planState, projected.revision, false);
+					let base = {
+						...document({
+							id: channel.id,
+							title: channel.title,
+							...(channel.description ? { description: channel.description.value } : {}),
+							creation: projected.creation,
+							source: projected.source,
+							revision: projected.revision,
+							archivedAt: channel.archivedAt,
+							url,
+						}),
+						...(planState ? { planState } : {}),
+					};
 					if (!filter) return base;
 					let { decisions, decisionCounts } = readDecisions(
 						projected.records ?? [],
@@ -1441,6 +1467,7 @@ export function hosted(
 									serializeDocument(channelId, () => withOpenedPlan(channelId, action)),
 								planner: plannerStateOf,
 								build: buildStateOf,
+								planState: planStateOf,
 								decisions: readDocumentDecisions,
 								answerDecision: input => answerChannelDecision(input.channel, input.user, input),
 								...(callbacks.startBuild ? { startBuild: callbacks.startBuild } : {}),
@@ -1498,6 +1525,50 @@ export function hosted(
 									}
 								}
 								return { kind: "recorded" as const, source };
+							}));
+					},
+				},
+				planStates: {
+					async mark(caller: HostedCaller, input: SetPlanStateInput) {
+						// An agent's call crosses a connection and may be retried: it names itself.
+						let agent = !!caller.launch;
+						if (agent && input.idempotencyKey === undefined) {
+							return { kind: "idempotency-key-required" as const };
+						}
+						if (agent && input.state === "ready" && input.basedOn === undefined) {
+							return { kind: "based-on-required" as const };
+						}
+						let access = await writableChannel(caller, input.id);
+						if (access.kind !== "allowed") return access;
+						let { channel } = access;
+						if (channel.archivedAt) return { kind: "archived" as const };
+						return serializeDocument(channel.id, () =>
+							withPlan(channel.id, async plan => {
+								let outcome = await applyPlanState(plan, {
+									state: input.state,
+									...(input.revision !== undefined ? { revision: input.revision } : {}),
+									reason: input.reason,
+									by: agent
+										? { kind: "planner" }
+										: { kind: "member", id: caller.user.id, login: caller.user.login },
+									key: input.idempotencyKey ?? `member:${crypto.randomUUID()}`,
+									...(input.basedOn !== undefined ? { basedOn: input.basedOn } : {}),
+								});
+								if (outcome.kind === "recorded") {
+									if (outcome.changed && !agent) {
+										callbacks.planStateMarked?.(channel.id, outcome.state);
+									}
+									return {
+										kind: "recorded" as const,
+										changed: outcome.changed,
+										planState: planStateView(outcome.state, plan.revision, false)!,
+									};
+								}
+								if (outcome.kind === "conflict") {
+									let held = planStateView(outcome.state, plan.revision, false);
+									return { kind: "conflict" as const, ...(held ? { planState: held } : {}) };
+								}
+								return outcome;
 							}));
 					},
 				},

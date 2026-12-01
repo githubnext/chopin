@@ -135,6 +135,8 @@ export type BuildStarterDeps = {
 	machineChoices?: () => Promise<void>;
 	sourceFor?: (connection: Connection, documentId: string, plan?: PlanSource) => Promise<Source>;
 	draftBuild?: DraftBuildStarter;
+	/** Says in the document's Chat why a one-click Build its draft led to didn't start. */
+	refusedNotice?: (channelId: string, text: string) => Promise<void>;
 };
 
 export type ExplicitBuildInput = {
@@ -451,6 +453,15 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 		return { ok: true, build: result.build, ...(place ? { waiting: place } : {}) };
 	}
 
+	/** A one-click Build that won't start is never dropped silently: Chat says why. */
+	async function refused(channelId: string, reason: string): Promise<void> {
+		try {
+			await deps.refusedNotice?.(channelId, `Build didn’t start: ${reason}`);
+		} catch (error) {
+			console.error("chopin: could not say why a build didn't start -", error);
+		}
+	}
+
 	async function clearBuildRequested(channelId: string, userId: string): Promise<void> {
 		try {
 			await deps.withPlan(channelId, plan =>
@@ -467,6 +478,7 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 		expectedRevision: number,
 	): Promise<void> {
 		let { channel, user } = input;
+		let refusal: string | undefined;
 		try {
 			let candidate = await deps.withPlan(channel.id, plan =>
 				exclusive(plan, async () => {
@@ -495,6 +507,7 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 					let ready = await planningReadiness(plan, plan.revision);
 					if (!ready.ok) {
 						requestBuild(plan, undefined);
+						if (ready.draft) refusal = ready.draft;
 						return undefined;
 					}
 					let eligibility = claimEligibility(plan.lifecycle, version, "probe");
@@ -517,7 +530,10 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 						...(retryOf ? { retryOf } : {}),
 					};
 				}));
-			if (!candidate) return;
+			if (!candidate) {
+				if (refusal) await refused(channel.id, refusal);
+				return;
+			}
 			let queued = await queueExplicitBuild({
 				documentId: channel.id,
 				repositoryId: channel.repositoryId,
@@ -537,6 +553,8 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 						+ queued.code,
 				);
 				await clearBuildRequested(channel.id, user.id);
+				// The plan went back to a draft between the draft and the queue: say so in Chat.
+				if (queued.code === "not-ready") await refused(channel.id, queued.message);
 			}
 		} catch (error) {
 			console.error("chopin: could not auto-queue build after draft -", error);

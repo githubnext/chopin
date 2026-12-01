@@ -2,10 +2,11 @@ import { documentPath } from "@chopin/protocol/document-url";
 import { z } from "zod";
 import { liveSnapshot, reportBuild, requestBuild, runner } from "./builds";
 import { implementationLifecycle } from "./lifecycle";
-import { planningReadiness, reportImplementationLifecycle } from "./plan-graphs";
+import { applyPlanState, planningReadiness, reportImplementationLifecycle } from "./plan-graphs";
+import { PLAN_STATE_REASON_MAX, planStateView } from "./plan-state";
 import { createBuildStarter, MachineRefused } from "./start-build";
 import type { DraftBuildStarter } from "./start-build";
-import { exclusive } from "../plan/service";
+import { drain, exclusive } from "../plan/service";
 import { GitHubError } from "../github/client";
 import type { GitHubReferenceSource } from "../github/client";
 import type { PullRequestState } from "./builds";
@@ -16,6 +17,7 @@ import type { Connection, Connections } from "../experiments/connections";
 import type { Source } from "@chopin/experiment";
 import type { HostedAuth } from "../auth/routes";
 import type { Plan } from "../plan/service";
+import type { PlanState } from "./plan-state";
 import type { RouteHandler, Router } from "../http/router";
 import type {
 	BuildMachine,
@@ -58,7 +60,19 @@ type Options = {
 	sourceFor?: (connection: Connection, documentId: string, plan?: PlanSource) => Promise<Source>;
 	/** Starts a Planner task-drafting turn when programmatic `build_plan` needs a current graph. */
 	draftBuild?: DraftBuildStarter;
+	/** Says in the document's Chat why a one-click Build its draft led to didn't start. */
+	refusedNotice?: (channelId: string, text: string) => Promise<void>;
+	/** Whether the document's Planner was asked to check `revision` after its ready plan changed. */
+	planStateChecking?: (channelId: string, revision: number) => boolean;
+	/** A member marked the plan draft or ready: Chat says so. */
+	planStateMarked?: (channelId: string, state: PlanState) => void;
 };
+let planStateSchema = z.object({
+	state: z.enum(["draft", "ready"]),
+	revision: z.number().int().nonnegative(),
+	reason: z.string().trim().min(1).max(PLAN_STATE_REASON_MAX).optional(),
+	idempotencyKey: z.string().min(1).max(128).optional(),
+}).strict();
 let buildSchema = z.object({
 	retryOf: z.string().uuid().optional(),
 	planRevision: z.number().int().nonnegative(),
@@ -177,6 +191,7 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 		machineChoices: options.machineChoices,
 		sourceFor: options.sourceFor,
 		draftBuild: options.draftBuild,
+		refusedNotice: options.refusedNotice,
 	});
 	let safe = (handler: RouteHandler): RouteHandler => async (request, url, params) => {
 		try {
@@ -232,6 +247,11 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 				exclusive(plan, async () => {
 					let ready = await planningReadiness(plan, plan.revision);
 					if (!channel.archivedAt) options.assess?.(id, plan.revision);
+					let planState = planStateView(
+						plan.planState,
+						plan.revision,
+						!!options.planStateChecking?.(id, plan.revision),
+					);
 					let live = liveSnapshot(
 						plan,
 						options.connections.list(channel.repositoryId),
@@ -260,6 +280,7 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 							}
 							: {}),
 						...(plan.buildRequested ? { buildRequested: { ...plan.buildRequested } } : {}),
+						...(planState ? { planState } : {}),
 						lifecycle: plan.graph
 							? implementationLifecycle({
 								graph: plan.graph,
@@ -332,6 +353,46 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 				throw new GitHubError(result.message, result.httpStatus);
 			}
 			return json(result.build);
+		}),
+	);
+	// A member marks the plan a draft or ready to build, as on a pull request; ready is the override.
+	router.on(
+		"POST",
+		"/api/channels/:id/plan-state",
+		safe(async (request, _url, { id }) => {
+			if (!ownOrigin(auth.config, request.headers.get("origin"))) {
+				throw new GitHubError("origin is not allowed", 403);
+			}
+			let { session, channel, repository } = await browser(request, id);
+			if (!repository.permissions.push && !repository.permissions.admin || channel.archivedAt) {
+				throw new GitHubError("repository write access is required", 403);
+			}
+			let input = await body(request, planStateSchema);
+			let login = session.user.login;
+			let outcome = await options.withPlan(id, async plan => {
+				await drain(plan);
+				return exclusive(plan, async () => {
+					let result = await applyPlanState(plan, {
+						state: input.state,
+						revision: input.revision,
+						reason: input.reason
+							?? (input.state === "ready"
+								? `Marked ready by @${login}`
+								: `Converted to draft by @${login}`),
+						by: { kind: "member", id: session.user.id, login },
+						key: input.idempotencyKey ?? `browser:${crypto.randomUUID()}`,
+					});
+					return result.kind === "recorded"
+						? { ...result, view: planStateView(result.state, plan.revision, false)! }
+						: result;
+				});
+			});
+			if (outcome.kind === "stale-revision" || outcome.kind === "revision-conflict") {
+				return json({ error: outcome.kind, revision: outcome.revision }, 409);
+			}
+			if (outcome.kind !== "recorded") throw new GitHubError("plan state was not recorded", 409);
+			if (outcome.changed) options.planStateMarked?.(id, outcome.state);
+			return json({ planState: outcome.view });
 		}),
 	);
 	// Build the edits since the last build onto its pull requests, on the presser's own agent.

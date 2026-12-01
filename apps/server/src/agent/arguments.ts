@@ -460,3 +460,36 @@ export function graphPlan(raw: unknown): Revision {
 			.map((operation, index) => graphOperation(operation, index)),
 	};
 }
+
+/** `set_plan_state`'s arguments: the state, why, the revision checked and the mark read. */
+export function planState(raw: unknown): {
+	state: "draft" | "ready";
+	reason: string;
+	revision?: number;
+	basedOn?: number;
+	idempotencyKey?: string;
+} {
+	let args = record(raw, "plan state arguments");
+	fields(
+		args,
+		["state", "reason", "revision", "basedOn", "idempotencyKey"],
+		["state", "reason"],
+		"plan state arguments",
+	);
+	if (args.state !== "draft" && args.state !== "ready") {
+		fail("`state` must be draft or ready.");
+	}
+	let reason = text(args.reason, "reason", 500).trim();
+	if (!reason) fail("`reason` must say why.");
+	let key = args.idempotencyKey === undefined
+		? undefined
+		: text(args.idempotencyKey, "idempotencyKey", 128);
+	if (key !== undefined && !key) fail("`idempotencyKey` must not be empty.");
+	return {
+		state: args.state,
+		reason,
+		...(args.revision !== undefined ? { revision: integer(args.revision, "revision") } : {}),
+		...(args.basedOn !== undefined ? { basedOn: integer(args.basedOn, "basedOn") } : {}),
+		...(key !== undefined ? { idempotencyKey: key } : {}),
+	};
+}
