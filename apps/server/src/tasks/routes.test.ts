@@ -1683,6 +1683,59 @@ test("a build whose machine comes back without it after a restart ends as stoppe
 	}
 });
 
+test("a running build outlives a network blip: its machine takes it over on a new connection within the window", async () => {
+	let context = await setup();
+	let clock = clockFor(context);
+	try {
+		let { connection, built, claim } = await running(context);
+		let hint = { id: built.id, documentId: context.plan.id };
+		// The machine drops off for five minutes: its connection expires and its heartbeats stop.
+		for (let minute = 1; minute <= 5; minute++) {
+			await clock.advance(60_000);
+			await context.implementations.sweep();
+			expect(context.plan.builds.at(-1)).toMatchObject({ state: "running" });
+		}
+		let second = await reconnect(context, connection.machineToken);
+		expect(await tool(context, second.token, "renew_implementation_build", hint))
+			.toEqual({ accepted: true });
+		expect(context.plan.builds.at(-1)).toMatchObject({
+			state: "running",
+			connectionId: second.connection.id,
+		});
+		expect(
+			await tool(context, claim.runToken, "start_task", {
+				taskId: "first",
+				idempotencyKey: "start",
+			}, null),
+		).toEqual({ state: "accepted" });
+	} finally {
+		setSystemTime();
+		await Plan.close(context.plan);
+	}
+});
+
+test("a running build whose machine never comes back from a blip ends as disconnected once the window has passed", async () => {
+	let context = await setup({ resumeMs: 120_000 });
+	let clock = clockFor(context);
+	try {
+		await running(context);
+		let after = async (ms: number) => {
+			await clock.advance(ms);
+			await context.implementations.sweep();
+			return context.plan.builds.at(-1)!;
+		};
+		// Its last heartbeat set it to expire a minute on; the window runs two minutes past that.
+		expect(await after(170_000)).toMatchObject({ state: "running" });
+		expect(await after(20_000)).toMatchObject({
+			state: "failed",
+			error: "Your local agent disconnected.",
+		});
+	} finally {
+		setSystemTime();
+		await Plan.close(context.plan);
+	}
+});
+
 test("a build whose heartbeat stops while its machine stays connected says the agent stopped responding", async () => {
 	let context = await setup();
 	let connection = await paired(context);
