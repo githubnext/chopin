@@ -4574,6 +4574,11 @@ try {
 		});
 	}
 	await timed("experiments", () => experiments!.service.recover(true));
+	// A build still waiting for a slot on its machine was never claimed, so nothing else brings it
+	// back: watched from the start, it moves to its machine's connection as that one registers.
+	await timed("builds", async () => {
+		for (let id of await storage.channels.building()) implementations?.track(id);
+	});
 	server = listening ??= listen();
 	experimentTimer = setInterval(() => {
 		void experiments!.sweep().catch(error =>

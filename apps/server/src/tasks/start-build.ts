@@ -22,7 +22,7 @@ import { unapprovedDecisions } from "./open-decisions";
 import { planningReadiness } from "./plan-graphs";
 import { planSourceFor } from "./plan-source";
 import { exclusive } from "../plan/service";
-import { checkoutOf } from "../experiments/connections";
+import { checkoutOf, serves } from "../experiments/connections";
 
 import type { Source } from "@chopin/experiment";
 import type { BuildRequest, PlanSource } from "@chopin/protocol/implementation";
@@ -197,13 +197,19 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 	 * free first, then those still running a prototype, then those whose machine runs as many builds
 	 * as it can, where the build waits in line for a slot. Within each, the one last used for this
 	 * document first, then the most recently heard from. A build already holding or waiting for a
-	 * slot on a connection puts that one first, so a repeated request returns that build.
+	 * slot on a connection puts that one first, so a repeated request returns that build. Each machine
+	 * counts once, as the connection its connector polls on now.
 	 */
 	async function available(owner: string, repositoryId: string, id: string): Promise<Connection[]> {
 		let free: Connection[] = [];
 		let prototyping: Connection[] = [];
 		let full: Connection[] = [];
-		for (let connection of await takers(owner, repositoryId, id)) {
+		let seen = new Set<string>();
+		for (let candidate of await takers(owner, repositoryId, id)) {
+			let newest = deps.connections.newest(candidate.machineId);
+			let connection = newest && serves(newest, repositoryId) ? newest : candidate;
+			if (seen.has(connection.id)) continue;
+			seen.add(connection.id);
 			let here = deps.connections.holding(connection.id, id)
 				|| deps.connections.queued(connection.id).includes(id);
 			let list = !here && !await deps.connector.room(connection)

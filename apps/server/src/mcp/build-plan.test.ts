@@ -156,34 +156,35 @@ async function setupBuildFixture(options: {
 	};
 
 	let connections = new Connections();
-	if (options.connectAgent !== false) {
-		connections.open(
-			{
-				id: "M_alice",
-				owner: "U_alice",
-				login: "alice",
-				autoRun: false,
-				protocol: 8,
-			},
-			"Alice laptop",
-			[{
-				repositoryId: channel.repositoryId,
-				repository: `${channel.repositoryOwner}/${channel.repositoryName}`,
-				branch: "main",
-				commit: HEAD,
-			}],
-		);
-	}
+	let laptop = options.connectAgent === false ? undefined : connections.open(
+		{
+			id: "M_alice",
+			owner: "U_alice",
+			login: "alice",
+			autoRun: false,
+			protocol: 8,
+		},
+		"Alice laptop",
+		[{
+			repositoryId: channel.repositoryId,
+			repository: `${channel.repositoryOwner}/${channel.repositoryName}`,
+			branch: "main",
+			commit: HEAD,
+		}],
+	).connection;
 
+	/** The documents builds reach, by id: this one, and any a test adds. */
+	let plans = new Map([[channel.id, opened.plan]]);
 	let withPlan = async <T>(id: string, action: (plan: Plan.Plan) => Promise<T>): Promise<T> => {
-		if (id !== channel.id) throw new Error("document is unavailable");
-		return action(opened.plan);
+		let plan = plans.get(id);
+		if (!plan) throw new Error("document is unavailable");
+		return action(plan);
 	};
 	let connector = implementationConnector(
 		withPlan,
 		connections,
 		async id => `https://chopin.test/channels/${id}`,
-		async id => id === channel.id,
+		async id => plans.has(id),
 	);
 	let starter = createBuildStarter({
 		withPlan,
@@ -240,6 +241,8 @@ async function setupBuildFixture(options: {
 		storage,
 		github,
 		connections,
+		laptop,
+		plans,
 		starter,
 		call,
 		draftGraph,
@@ -294,6 +297,48 @@ describe("MCP build_plan and shared build starter", () => {
 		let otherUser = await ctx.call({ id: ctx.channel.id }, "bob");
 		expect(otherUser.result?.isError).toBe(true);
 		expect(otherUser.result?.structuredContent).toMatchObject({ code: "implementation-active" });
+	});
+
+	it("queues the build in line on a machine whose every slot is taken, saying where, and starts it when one frees", async () => {
+		let ctx = await setupBuildFixture();
+		await ctx.draftGraph();
+		// Another document's build runs in the machine's only slot.
+		let other = await openPlan("# Other plan\n");
+		plansToClose.push(other.plan);
+		other.plan.builds = [
+			{
+				...structuredClone(ctx.opened.plan.builds.at(-1)),
+				id: crypto.randomUUID(),
+				state: "running",
+				machineId: "M_alice",
+				connectionId: ctx.laptop!.id,
+			} as Plan.Plan["builds"][number],
+		];
+		ctx.plans.set(other.channel.id, other.plan);
+		ctx.connections.hold(ctx.laptop!.id, other.channel.id);
+
+		let queued = await ctx.call({ id: ctx.channel.id });
+		expect(queued.result?.isError).toBeUndefined();
+		expect(queued.result?.structuredContent).toMatchObject({
+			status: "queued",
+			position: 1,
+			machine: "Alice laptop",
+			build: { state: "queued", connectionId: ctx.laptop!.id },
+		});
+		let repeat = await ctx.call({ id: ctx.channel.id });
+		expect(repeat.result?.structuredContent).toMatchObject({
+			status: "already-building",
+			position: 1,
+			machine: "Alice laptop",
+		});
+
+		// The other build ends: this one holds the slot, so it no longer waits.
+		other.plan.builds = [{ ...other.plan.builds[0]!, state: "failed" }];
+		ctx.connections.release(other.channel.id);
+		expect(ctx.connections.heldBy(ctx.laptop!.id)).toEqual([ctx.channel.id]);
+		let again = await ctx.call({ id: ctx.channel.id });
+		expect(again.result?.structuredContent).toMatchObject({ status: "already-building" });
+		expect(again.result?.structuredContent).not.toHaveProperty("position");
 	});
 
 	it("enforces revision-conflict, optional requireSettledDecisions gate, and readiness blockers", async () => {

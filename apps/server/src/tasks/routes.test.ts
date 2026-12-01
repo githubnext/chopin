@@ -1250,6 +1250,97 @@ async function running(context: Awaited<ReturnType<typeof setup>>) {
 	return { connection, built, claim };
 }
 
+/** Documents beside the test plan, each ready to build. */
+async function siblings(context: Awaited<ReturnType<typeof setup>>, count: number) {
+	let opened = [];
+	for (let at = 0; at < count; at++) {
+		let plan = await openSiblingPlan(context, `# Sibling plan ${at}\n`);
+		await prepare(plan);
+		context.plans.set(plan.id, plan);
+		opened.push(plan);
+	}
+	return opened;
+}
+
+test("builds waiting on a machine move to its new connection in the order they were asked for", async () => {
+	let context = await setup();
+	let [second, third] = await siblings(context, 2);
+	let review = { planRevision: 0, graphVersion: 1, graphRevision: 1 };
+	let connection = await paired(context);
+	try {
+		let first = await (await context.call(context.path, review)).json();
+		await (await context.call(implementationPath(second!.id), review)).json();
+		await (await context.call(implementationPath(third!.id), review)).json();
+		// The connector registers again, as after a dropped request, before claiming anything.
+		let again = await reconnect(context, connection.machineToken);
+		for (let plan of [context.plan, second!, third!]) {
+			expect(plan.builds.at(-1)).toMatchObject({
+				state: "queued",
+				connectionId: again.connection.id,
+			});
+		}
+		expect(context.experiments.connections.heldBy(again.connection.id)).toEqual([context.plan.id]);
+		expect(context.experiments.connections.queued(again.connection.id))
+			.toEqual([second!.id, third!.id]);
+		expect(await tool(context, again.token, "wait_for_work")).toEqual({
+			id: first.id,
+			kind: "implementation",
+			documentId: context.plan.id,
+		});
+		// The connection it left is offered nothing, and can't claim the build that moved.
+		context.experiments.connections.stopWaiting();
+		expect(await tool(context, connection.token, "wait_for_work")).toEqual({ waiting: true });
+		expect(
+			(await tool(context, connection.token, "claim_implementation_build", { id: first.id }))
+				.isError,
+		).toBe(true);
+	} finally {
+		await Plan.close(second!);
+		await Plan.close(third!);
+		await Plan.close(context.plan);
+	}
+});
+
+test("after a restart, a running build keeps its slot and one still waiting moves to its machine as it registers", async () => {
+	let context = await setup();
+	let [second] = await siblings(context, 1);
+	let review = { planRevision: 0, graphVersion: 1, graphRevision: 1 };
+	try {
+		let { connection, built } = await running(context);
+		let next = await (await context.call(implementationPath(second!.id), review)).json();
+		context.restart();
+		// A starting process watches every document whose build is still going.
+		for (let id of [context.plan.id, second!.id]) context.implementations.track(id);
+		let again = await reconnect(context, connection.machineToken);
+		expect(context.experiments.connections.heldBy(again.connection.id)).toEqual([context.plan.id]);
+		expect(context.experiments.connections.queued(again.connection.id)).toEqual([second!.id]);
+		expect(second!.builds.at(-1)).toMatchObject({
+			id: next.id,
+			state: "queued",
+			connectionId: again.connection.id,
+		});
+		// The running build carries on; once it ends, the one that waited is offered.
+		let hint = { id: built.id, documentId: context.plan.id };
+		expect(await tool(context, again.token, "renew_implementation_build", hint))
+			.toEqual({ accepted: true });
+		expect(
+			await tool(context, again.token, "report_implementation_build", {
+				...hint,
+				state: "failed",
+				error: "Tests failed",
+			}),
+		).toMatchObject({ accepted: true });
+		expect(await tool(context, again.token, "wait_for_work")).toEqual({
+			id: next.id,
+			kind: "implementation",
+			documentId: second!.id,
+		});
+	} finally {
+		await Plan.close(second!);
+		await Plan.close(context.plan);
+	}
+});
+
 test("a build carries on across a server restart once its machine comes back", async () => {
 	let context = await setup();
 	let clock = clockFor(context);

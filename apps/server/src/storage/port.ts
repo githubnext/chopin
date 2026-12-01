@@ -393,6 +393,12 @@ export interface ChannelStore {
 	): Promise<ChannelScanPage>;
 	/** Totals the repository's active catalogue: what `list` returns without archived rows. */
 	unansweredDecisions(repositoryId: string): Promise<number>;
+	/**
+	 * The top-level documents, archived or not, whose latest build is still queued, starting or
+	 * running, for a starting process to watch: nothing else brings back a build still waiting for a
+	 * slot on its machine, since its connector never claimed it.
+	 */
+	building(): Promise<string[]>;
 	/** Current counts for the requested channels that belong to the repository, archived or not. */
 	unansweredDecisionCounts(
 		repositoryId: string,
