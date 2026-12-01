@@ -466,6 +466,10 @@ test("Auto runs as many builds at once as both limits hold side by side, from 1 
 	expect(buildsAtOnce({ cpus: 80, memoryMib: 609 * 1024 }, build, 1)).toBe(1);
 	expect(buildsAtOnce({ cpus: 80, memoryMib: 609 * 1024 }, build, 40)).toBe(BUILDS_MAX);
 	expect(buildsAtOnce({ cpus: 80, memoryMib: 609 * 1024 }, build, 0)).toBe(1);
+	// Anything that isn't a number is Auto, never a count that isn't one.
+	for (let saved of [Number.NaN, Infinity, -Infinity]) {
+		expect(buildsAtOnce({ cpus: 80, memoryMib: 609 * 1024 }, build, saved)).toBe(10);
+	}
 });
 
 test("builds at once may be saved from 1 to 16, and are read defensively from Chopin's answer", () => {
