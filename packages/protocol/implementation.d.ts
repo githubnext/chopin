@@ -130,6 +130,17 @@ export type BuildMachine = {
 };
 /** A rebuild as people other than its builder see it. */
 export type LiveRebuild = Omit<BuildRequest, "connectionId" | "checkout" | "session">;
+/** A plan's draft or ready mark, as the Build view shows it. */
+export type PlanStateView = {
+	state: "draft" | "ready";
+	reason: string;
+	revision: number;
+	by: { kind: "planner" } | { kind: "member"; login: string };
+	at: string;
+	changedSince?: { readyRevision: number; currentRevision: number };
+	checking?: true;
+};
+
 export type ImplementationSnapshot = {
 	revision: number;
 	planRevision: number;
@@ -180,6 +191,14 @@ export type ImplementationSnapshot = {
 	 * builds queued on that agent before this one, and `running` the builds the agent holds now.
 	 */
 	waitingForDocument?: { title?: string; ahead?: number; running?: number };
+	/**
+	 * Whether the plan is a draft or ready to build, as a pull request is a draft or ready for
+	 * review; absent while the document's plan was never marked, which builds as it always did.
+	 * Ready belongs to the revision it was marked on: `changedSince` is set when the document
+	 * changed after that, and the plan reads as a draft until it is marked ready again. `checking`
+	 * says the Planner was asked to check the new revision.
+	 */
+	planState?: PlanStateView;
 	/**
 	 * A one-click Build plan is waiting for its tasks: `by` (a user id) pressed it at `revision`.
 	 * It survives a reload, and any blocker that remains, until the build starts or is cancelled.
