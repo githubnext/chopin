@@ -95,6 +95,23 @@ describe("the plan's state in Build", () => {
 		)
 			.toMatchObject({ reason: "The checkout route needs a rethink" });
 	});
+	it("says a member's Convert to draft holds the plan until a member marks it ready", () => {
+		let held: PlanStateView = {
+			...draft,
+			reason: "Converted to draft by @mona",
+			by: { kind: "member", login: "mona" },
+			heldBy: { login: "mona" },
+		};
+		expect(planStateLook(held, 14, now, true)).toMatchObject({
+			state: "draft",
+			held: "Held as a draft by @mona until a member marks it ready.",
+			action: { state: "ready", label: "Mark ready…" },
+		});
+		// Still held through the Planner's own later draft.
+		expect(planStateLook({ ...draft, heldBy: { login: "mona" } }, 14, now, true).held)
+			.toBe("Held as a draft by @mona until a member marks it ready.");
+		expect(planStateLook(draft, 14, now, true).held).toBeUndefined();
+	});
 });
 
 describe("confirming a change of the plan's state", () => {

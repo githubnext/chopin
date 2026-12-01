@@ -99,6 +99,7 @@ export function PlanStateCard(
 				)}
 			</div>
 			{look.reason && <p className="plan-state-reason">{look.reason}</p>}
+			{look.held && <p className="plan-state-held">{look.held}</p>}
 			{look.checking && (
 				<p className="plan-state-checking" role="status">
 					<LoaderIcon aria-hidden="true" className="build-card-spin" />

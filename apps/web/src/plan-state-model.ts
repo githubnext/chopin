@@ -20,6 +20,8 @@ export type PlanStateLook = {
 	byline: string;
 	/** The Planner was asked to check the changed plan and has not answered yet. */
 	checking: boolean;
+	/** A member's Convert to draft holds the plan against the Planner, said in plain words. */
+	held?: string;
 	action?: PlanStateAction;
 };
 
@@ -63,6 +65,9 @@ export function planStateLook(
 			: view.reason,
 		byline: `${head} at revision ${view.revision}${when ? `, ${when}` : ""}`,
 		checking: changed && view.checking === true,
+		...(state === "draft" && view.heldBy
+			? { held: `Held as a draft by @${view.heldBy.login} until a member marks it ready.` }
+			: {}),
 		...(canEdit
 			? {
 				action: state === "ready"

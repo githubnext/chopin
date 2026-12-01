@@ -218,7 +218,7 @@ export const AUDIT_INVENTORY: readonly AuditGroup[] = [
 				id: "plan-state",
 				label: "Plan state",
 				source: "apps/web/src/plan-state.tsx",
-				states: ["draft", "ready", "changed", "member", "mark-ready", "index"],
+				states: ["draft", "ready", "changed", "member", "held", "mark-ready", "index"],
 			},
 			{
 				id: "identity",
