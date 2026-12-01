@@ -1,0 +1,135 @@
+{
+	"assistant-ui-geometry.e2e.ts": {
+		"ms": 191645,
+		"tests": 20,
+		"cases": {
+			"Chopin's global button behaviour does not reach a copy: its press, transition and focus ring are its own": 6699,
+			"a coarse pointer grows only the hit area: the visible box, border, radius and type do not move": 8585,
+			"a copied element is as many pixels as its Tailwind classes say, not as Chopin's scale would make it": 23233,
+			"assistant-ui's own radii, in pixels, where Chopin's scale differs": 9692,
+			"handoff and subagent list keep assistant-ui's exact proportions": 6973,
+			"message-actions and dropdown-menu keep their registry geometry; Chopin's toolbar and reaction pills take Slack's": 8463,
+			"the + is a 28px ghost button in the row; the staged files and the voice are inside the box above the text; the microphone is in the row": 7960,
+			"the docked box is 16px from the pane's sides and foot with one line of draft 8px by 12px in, and a hovered row is shaded across the whole pane": 7436,
+			"the message box is an 8px box with a 1px border, 28px controls with 18px icons and a 28px rounded-square send, under both pointers": 8018,
+			"tile buttons, single-image actions and lightbox prev/next carry no resting rings, borders or shadows": 8766
+		}
+	},
+	"assistant-ui-theme.e2e.ts": {
+		"ms": 199046,
+		"tests": 12,
+		"cases": {
+			"every colour a copied element draws is a Chopin token, and its type is Chopin's, in dark": 32653,
+			"every colour a copied element draws is a Chopin token, and its type is Chopin's, in light": 33202,
+			"the message box draws only Chopin's colours in dark: page, edge, inset, ink and primary from its tokens": 8863,
+			"the message box draws only Chopin's colours in light: page, edge, inset, ink and primary from its tokens": 8428,
+			"the message toolbar and reaction pills take Slack's shapes in Chopin's colours, in dark": 8285,
+			"the message toolbar and reaction pills take Slack's shapes in Chopin's colours, in light": 8093
+		}
+	},
+	"build-blockers.e2e.ts": {
+		"ms": 99742,
+		"tests": 10,
+		"cases": {
+			"an offline agent offers connection guidance instead of an unexplained retry": 8734,
+			"blocker keyboard and outside dismissal retain the selected investigation identity": 9880,
+			"connection setup discloses a padded accordion and copies the exact document and command": 11403,
+			"hover previews can be pinned by click without closing or stealing focus": 9656,
+			"named blockers use one row hover surface and no arrow tooltip": 10200
+		}
+	},
+	"chat-media.e2e.ts": {
+		"ms": 117054,
+		"tests": 14,
+		"cases": {
+			"a file is Slack's card: 12px corners, a 1px edge, 12px padding, a 40px icon, 8px apart": 7643,
+			"a staged image is a 64px square and a staged file a short card, each with its remove on the corner": 7084,
+			"an image is Slack's frame, at most 480 wide, with its toolbar 10px into its corner": 7119,
+			"an image that cannot be shown is Slack's quiet box of 360 by 240, saying why": 6408,
+			"every colour of Chat's media is one of Chopin's tokens, in dark": 11416,
+			"every colour of Chat's media is one of Chopin's tokens, in light": 10626,
+			"several images are Slack's grid: 4px apart, 8px corners, at most 480 wide": 8233
+		}
+	},
+	"connecting-indicator.e2e.ts": {
+		"ms": 89408,
+		"tests": 12,
+		"cases": {
+			"the bar's dots take the 16px box and place of the icon the offline bar has": 7097,
+			"the dots are Chopin's petrol on the surface's own colour, in dark": 7674,
+			"the dots are Chopin's petrol on the surface's own colour, in light": 7308,
+			"the machine button's badge is a capsule as tall as the machine's dot, at its corner, holding the three dots": 7433,
+			"under reduced motion every indicator holds still, an ellipsis stepped from faint to full": 6481,
+			"with motion allowed › each indicator's dots brighten in turn by opacity alone, and nothing around them moves": 8712
+		}
+	},
+	"contrast.e2e.ts": {
+		"ms": 60815,
+		"tests": 4,
+		"cases": {
+			"every text and control on the plates meets AA contrast, in dark": 15596,
+			"every text and control on the plates meets AA contrast, in light": 14812
+		}
+	},
+	"cursors.e2e.ts": {
+		"ms": 74933,
+		"tests": 8,
+		"cases": {
+			"a picture that opens the viewer zooms; a disabled control keeps the arrow": 8214,
+			"editable text shows the text cursor": 7150,
+			"everything a click acts on shows the pointer, the copies included": 11535,
+			"shadcn's menu and command rows and the emoji picker's tabs and cells show the pointer once open": 10568
+		}
+	},
+	"decisions-inbox.e2e.ts": {
+		"ms": 96458,
+		"tests": 12,
+		"cases": {
+			"a listed card that can't be read gives way, offering the next one": 9160,
+			"an address that is not open says so, and an empty inbox says what will appear": 6502,
+			"the inbox steps with K and J, and a save moves on to the next open card": 8625,
+			"the list moves along its rows with the arrow keys, and shows more": 7386,
+			"the list's filter is a field of its own, and ⌘K is left to document search": 7137,
+			"the sidebar switch is two tabs over the panel they show": 9420
+		}
+	},
+	"diagram-contrast.e2e.ts": {
+		"ms": 87187,
+		"tests": 6,
+		"cases": {
+			"every kind of diagram reads after the theme changes with the page open": 23374,
+			"every kind of diagram reads in dark": 10249,
+			"every kind of diagram reads in light": 9971
+		}
+	},
+	"emoji.e2e.ts": {
+		"ms": 106464,
+		"tests": 12,
+		"cases": {
+			"Chat's icons are one family: Chopin's 18-unit line icons, one stroke, centred, at Slack's sizes": 8586,
+			"an emoji in words is larger on the same line, and a message of only emoji is large": 6598,
+			"every emoji is text in the platform's colour emoji font, and letters stay Inter's": 8311,
+			"the keyboard reaches every emoji, the tabs and the skin tone, which is remembered": 11754,
+			"the picker has Slack's proportions: 360 by 420, nine tabs, nine columns, 22px emoji and a preview": 8757,
+			"the picker's headings stay at the top as it scrolls, and the marked tab follows": 9227
+		}
+	},
+	"interactions.e2e.ts": {
+		"ms": 67446,
+		"tests": 8,
+		"cases": {
+			"account menu: the chosen theme reads as chosen under the pointer that chose it, at rest and under the keyboard": 11470,
+			"dialog: initial focus, trap, disabled save, error and focus return": 7774,
+			"menu: keyboard, visible focus, Escape and reduced motion": 7006,
+			"reduced motion also applies to pointer-opened overlays": 7474
+		}
+	},
+	"responsive.e2e.ts": {
+		"ms": 40244,
+		"tests": 6
+	},
+	"touch-targets.e2e.ts": {
+		"ms": 15464,
+		"tests": 2
+	}
+}

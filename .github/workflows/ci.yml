@@ -1,7 +1,8 @@
 # Jobs are split by what they wait on, so the slowest one decides the wall time
 # and nothing queues behind unrelated work. Static checks, three unit shards, the
-# PostgreSQL contract, twelve browser shards, two design suites, the container,
-# the sealed conversation-plan suite and the CLI all start together. Two small gates keep the required check names,
+# PostgreSQL contract, thirty-two browser shards, eight design shards and the
+# diagram suite, the container, six shards of the sealed conversation-plan suite
+# and the CLI all start together. Two small gates keep the required check names,
 # `format, lint, types, tests` and `e2e`, over the jobs they summarise.
 name: ci
 
@@ -26,9 +27,11 @@ env:
   # Matches the version this is developed against. Bun's lockfile format and
   # its workspace catalogs are both young enough that "latest" is a variable.
   BUN_VERSION: 1.4.5
-  # Shard counts; keep each matrix below in step with its count.
+  # Shard counts; keep each matrix below, and its job name, in step with its count.
   UNIT_SHARDS: 3
-  E2E_SHARDS: 12
+  E2E_SHARDS: 32
+  DESIGN_SHARDS: 8
+  CONVERSATION_PLAN_SHARDS: 6
 
 jobs:
   static:
@@ -151,12 +154,15 @@ jobs:
           test "$POSTGRES_RESULT" = success
 
   browser-integration:
-    name: e2e (shard ${{ matrix.shard }}/12)
+    name: e2e (shard ${{ matrix.shard }}/32)
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        shard: [
+          1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+          17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+        ]
     env:
       PLAYWRIGHT_BLOB_OUTPUT_DIR: e2e/blob-report
       PLAYWRIGHT_BLOB_OUTPUT_NAME: shard-${{ matrix.shard }}.zip
@@ -240,7 +246,8 @@ jobs:
       # Each runner owns its servers and databases. Keep two workers per runner so
       # motion assertions do not compete with more browser processes on the same
       # machine. `e2e/shard-balance.ts` replaces Playwright's equal-count split
-      # with whole files placed by recorded duration; every file still runs once.
+      # with files, and runs of a long file's tests, placed by recorded duration;
+      # every test still runs once.
       - name: Browser integration
         run: >-
           bun run e2e --shard=${{ matrix.shard }}/${{ env.E2E_SHARDS }} --workers=2
@@ -261,18 +268,38 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Two runners rather than three suites in a row. The suites cannot share one
-  # runner side by side: each starts its own Vite dev server over the same
-  # dependency cache.
+  # The design behaviour suite in eight shards placed by `e2e/design/shard-timings.json`, and the
+  # diagram gallery on a runner of its own. Suites cannot share one runner side by side: each
+  # starts its own Vite dev server over the same dependency cache.
   browser-design:
-    name: browser ${{ matrix.suite }}
+    name: browser ${{ matrix.suite }}${{ matrix.shard && format(' ({0}/8)', matrix.shard) || '' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        suite: [design, diagrams]
+        include:
+          - { suite: design, shard: 1 }
+          - { suite: design, shard: 2 }
+          - { suite: design, shard: 3 }
+          - { suite: design, shard: 4 }
+          - { suite: design, shard: 5 }
+          - { suite: design, shard: 6 }
+          - { suite: design, shard: 7 }
+          - { suite: design, shard: 8 }
+          - { suite: diagrams }
+    env:
+      PLAYWRIGHT_BLOB_OUTPUT_DIR: e2e/blob-report-design
+      PLAYWRIGHT_BLOB_OUTPUT_NAME: shard-${{ matrix.shard }}.zip
     steps:
       - uses: actions/checkout@v7
+
+      # The emoji spec checks that an emoji is drawn in colour, from the platform's emoji font.
+      # Nothing below needs it until the suite runs.
+      - name: Colour emoji font
+        id: emoji
+        if: ${{ matrix.suite == 'design' }}
+        background: true
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends fonts-noto-color-emoji
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -293,25 +320,37 @@ jobs:
 
       - run: bun node_modules/@playwright/test/cli.js install chromium
 
-      # The emoji spec checks that an emoji is drawn in colour, from the platform's emoji font.
-      - name: Colour emoji font
+      - name: Wait for the emoji font
         if: ${{ matrix.suite == 'design' }}
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends fonts-noto-color-emoji
+        wait: emoji
 
+      # `e2e/shard-balance.ts` places files, and runs of a long file's tests, by recorded
+      # duration; the `e2e` gate merges the shards' reports into one.
       - name: Design behaviour (keyboard, focus, motion, and scrolling)
         if: ${{ matrix.suite == 'design' }}
-        run: bun run design:behavior
+        run: >-
+          bun run design:behavior --shard=${{ matrix.shard }}/${{ env.DESIGN_SHARDS }}
+          --reporter=list,blob,./e2e/shard-balance.ts
 
       - name: Development startup (optional feedback and navigation imports)
-        if: ${{ matrix.suite == 'design' }}
+        if: ${{ matrix.suite == 'design' && matrix.shard == 1 }}
         run: bun node_modules/@playwright/test/cli.js test --config e2e/startup/playwright.config.ts
 
       - name: Diagram gallery (rendering and keyboard behaviour)
         if: ${{ matrix.suite == 'diagrams' }}
         run: bun run diagrams:test
 
-      - name: Save design and gallery results
-        if: ${{ !cancelled() }}
+      - name: Save the design shard's report
+        if: ${{ !cancelled() && matrix.suite == 'design' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: browser-design-blob-${{ matrix.shard }}
+          path: e2e/blob-report-design/*.zip
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Save gallery results
+        if: ${{ !cancelled() && matrix.suite == 'diagrams' }}
         uses: actions/upload-artifact@v7
         with:
           name: browser-design-results-${{ matrix.suite }}
@@ -323,7 +362,7 @@ jobs:
       - if: ${{ !cancelled() && failure() }}
         uses: actions/upload-artifact@v7
         with:
-          name: playwright-design-report-${{ matrix.suite }}
+          name: playwright-design-report-${{ matrix.suite }}${{ matrix.shard && format('-{0}', matrix.shard) || '' }}
           path: |
             e2e/playwright-report
             e2e/test-results
@@ -379,7 +418,33 @@ jobs:
           PLAYWRIGHT_HTML_OUTPUT_DIR: e2e/playwright-report/integration
           PLAYWRIGHT_JSON_OUTPUT_NAME: e2e/.scratch/ci-reports/integration.json
 
-      - name: Collect design and gallery results
+      - name: Collect design reports
+        id: design_blobs
+        if: ${{ !cancelled() }}
+        uses: actions/download-artifact@v8
+        with:
+          pattern: browser-design-blob-*
+          path: e2e/blob-report-design
+          merge-multiple: true
+
+      - name: Merge design results
+        if: ${{ !cancelled() && steps.design_blobs.outcome == 'success' }}
+        run: |
+          for shard in $(seq 1 "$DESIGN_SHARDS"); do
+            if [ ! -f "e2e/blob-report-design/shard-$shard.zip" ]; then
+              echo "::error::Missing design report for shard $shard"
+              exit 1
+            fi
+          done
+          bunx -p "@playwright/test@$PLAYWRIGHT_VERSION" playwright merge-reports \
+            --reporter=html,json e2e/blob-report-design
+        env:
+          PLAYWRIGHT_VERSION: ${{ steps.playwright.outputs.version }}
+          PLAYWRIGHT_HTML_OPEN: never
+          PLAYWRIGHT_HTML_OUTPUT_DIR: e2e/playwright-report/design
+          PLAYWRIGHT_JSON_OUTPUT_NAME: e2e/.scratch/ci-reports/design.json
+
+      - name: Collect gallery results
         if: ${{ !cancelled() }}
         uses: actions/download-artifact@v8
         with:
@@ -459,11 +524,20 @@ jobs:
   # Agents in real NVX microVMs on the runner's KVM: what a guest can reach, write and keep, the
   # MCP bridge in a guest, and a launch's end. The NVX package is the one the connector pins, checked
   # against its SHA-256; the agent image is built in a microVM, as on a machine. Not part of a gate:
-  # it needs KVM and downloads NVX, Node and the agent, so it reports on its own.
+  # it needs KVM and downloads NVX, Node and the agent, so it reports on its own. Two runners, each
+  # building the image once for its half of the suite's describe blocks.
   microvms:
-    name: microVMs (KVM)
+    name: microVMs (KVM, ${{ matrix.part }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: agents
+            pattern: "^an agent in its microVM"
+          - part: images and Planners
+            pattern: "^(an image's build|chopin connect with a Planner command|spare Planners in microVMs)"
     steps:
       - uses: actions/checkout@v7
 
@@ -473,36 +547,39 @@ jobs:
 
       - run: bun install --frozen-lockfile
 
-      # GitHub's Linux runners have /dev/kvm for root and the kvm group; this opens it to the runner's
-      # user, as joining the group would on a machine.
-      - name: Give this user KVM
-        run: |
-          ls -l /dev/kvm
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
-            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-          sudo udevadm settle
-          sudo chmod 666 /dev/kvm
-          test -r /dev/kvm -a -w /dev/kvm
+      - parallel:
+          # GitHub's Linux runners have /dev/kvm for root and the kvm group; this opens it to the
+          # runner's user, as joining the group would on a machine.
+          - name: Give this user KVM
+            run: |
+              ls -l /dev/kvm
+              echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+                | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+              sudo udevadm control --reload-rules
+              sudo udevadm trigger --name-match=kvm
+              sudo udevadm settle
+              sudo chmod 666 /dev/kvm
+              test -r /dev/kvm -a -w /dev/kvm
 
-      - name: The pinned NVX release
-        run: |
-          set -eu
-          read -r url sha <<< "$(bun -e 'import { NVX_RELEASE, packageUrls } from "./apps/connector/src/nvx"; console.log(`${packageUrls("linux-kvm")[0]} ${NVX_RELEASE.packages["linux-kvm"].sha256}`)')"
-          curl -fsSL "$url" -o "$RUNNER_TEMP/nvx.tar.gz"
-          echo "$sha  $RUNNER_TEMP/nvx.tar.gz" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/nvx"
-          tar -xzf "$RUNNER_TEMP/nvx.tar.gz" -C "$RUNNER_TEMP/nvx"
-          echo "CHOPIN_NVX_ROOT=$(echo "$RUNNER_TEMP"/nvx/*)" >> "$GITHUB_ENV"
+          - name: The pinned NVX release
+            run: |
+              set -eu
+              read -r url sha <<< "$(bun -e 'import { NVX_RELEASE, packageUrls } from "./apps/connector/src/nvx"; console.log(`${packageUrls("linux-kvm")[0]} ${NVX_RELEASE.packages["linux-kvm"].sha256}`)')"
+              curl -fsSL "$url" -o "$RUNNER_TEMP/nvx.tar.gz"
+              echo "$sha  $RUNNER_TEMP/nvx.tar.gz" | sha256sum -c -
+              mkdir -p "$RUNNER_TEMP/nvx"
+              tar -xzf "$RUNNER_TEMP/nvx.tar.gz" -C "$RUNNER_TEMP/nvx"
+              echo "CHOPIN_NVX_ROOT=$(echo "$RUNNER_TEMP"/nvx/*)" >> "$GITHUB_ENV"
 
-      # The tests make a microVM's start fail as OpenVMM's does under heavy load, by refusing it
-      # io_uring with strace.
-      - name: strace
-        run: command -v strace || (sudo apt-get update -q && sudo apt-get install -y -q strace)
+          # The tests make a microVM's start fail as OpenVMM's does under heavy load, by refusing it
+          # io_uring with strace.
+          - name: strace
+            run: command -v strace || (sudo apt-get update -q && sudo apt-get install -y -q strace)
 
       - name: Agents in microVMs
-        run: bun test --timeout 600000 apps/connector/src/nvx-vm.test.ts
+        run: >-
+          bun test --timeout 600000 apps/connector/src/nvx-vm.test.ts
+          --test-name-pattern "${{ matrix.pattern }}"
         env:
           GIT_CONFIG_GLOBAL: /dev/null
           CHOPIN_NVX_REQUIRED: "1"
@@ -531,15 +608,27 @@ jobs:
         run: bun test apps/connector/install/install.test.ts
 
   # The conversation-plan suite in its sealed image, beside a fresh PostgreSQL with no network but
-  # loopback (scripts/conversation-plan.ts). It covers CONVERSATION_PLAN, which is off by default,
-  # and takes about as long as the slowest browser shard, so neither gate waits on it. No layer
-  # cache: the Playwright base image would crowd the application image out of the repository's.
+  # loopback (scripts/conversation-plan.ts), in six shards placed by
+  # `e2e/conversation-plan.shard-timings.json`; each runner builds the image itself. It covers
+  # CONVERSATION_PLAN, which is off by default, so neither gate waits on it. No layer cache: the
+  # Playwright base image would crowd the application image out of the repository's.
   conversation-plan:
-    name: conversation plan
+    name: conversation plan (${{ matrix.shard }}/6)
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@v7
+
+      - name: Fetch PostgreSQL 17
+        id: postgres
+        background: true
+        run: |
+          docker pull --quiet mirror.gcr.io/library/postgres:17
+          docker tag mirror.gcr.io/library/postgres:17 postgres:17
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -549,11 +638,6 @@ jobs:
       - name: Read the commit
         id: commit
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-
-      - name: Fetch PostgreSQL 17
-        run: |
-          docker pull --quiet mirror.gcr.io/library/postgres:17
-          docker tag mirror.gcr.io/library/postgres:17 postgres:17
 
       - uses: docker/setup-buildx-action@v3
         with:
@@ -570,13 +654,19 @@ jobs:
           push: false
           tags: chopin-conversation-plan:ci
 
+      - name: Wait for PostgreSQL
+        wait: postgres
+
       - name: Run the conversation-plan suite
-        run: bun scripts/conversation-plan.ts --image chopin-conversation-plan:ci --postgres-image postgres:17
+        run: >-
+          bun scripts/conversation-plan.ts --image chopin-conversation-plan:ci
+          --postgres-image postgres:17
+          --shard ${{ matrix.shard }}/${{ env.CONVERSATION_PLAN_SHARDS }}
 
       - if: ${{ !cancelled() && failure() }}
         uses: actions/upload-artifact@v7
         with:
-          name: conversation-plan-report
+          name: conversation-plan-report-${{ matrix.shard }}
           path: e2e/test-results/conversation-plan
           retention-days: 7
 
@@ -598,4 +688,6 @@ jobs:
           push: false
           tags: chopin:test
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # Exporting every layer takes most of the job, so only main's pushes refresh the cache
+          # that pull requests build from.
+          cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max' || '' }}
