@@ -2,63 +2,36 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { join, posix, win32 } from "node:path";
 
-export type NvxPackage = "linux-kvm" | "linux-mshv" | "windows-whp";
-
-/** A release of NVX a connector can pin. */
-export type NvxRelease = {
-	version: string;
-	/** The GitHub repository the release is in; NVX's own (`NVX_REPOSITORY`) where it names none. */
-	repository?: string;
-	tag: string;
-	/**
-	 * Whether the release attests its packages' build provenance, which an install then verifies
-	 * (see `verifyAttestation`). NVX's own releases don't.
-	 */
-	attested?: boolean;
-	/**
-	 * Whether its `nvx sandbox run` takes `--processors`, so an agent's microVM may boot with more
-	 * than one vCPU. Without it every guest boots with one.
-	 */
-	sandboxProcessors: boolean;
-	/** The package of each host, with its SHA-256. */
-	packages: Record<NvxPackage, { file: string; sha256: string }>;
-};
-
-/** NVX's own repository, whose releases a pin names unless it names another. */
-export const NVX_REPOSITORY = "microsoft/nvx";
-
 /**
- * The NVX release this connector runs every agent in. NVX publishes development releases only,
- * several a day, so the pin moves only with a `chopin` release that was tested on it.
- *
- * For now it is a fork's build of NVX's release v0.1.0-dev.4006d33bb288 with microsoft/nvx#2439,
- * which gives `nvx sandbox run` its `--processors`: upstream's own packages, checked against its
- * release, with their `nvx` rebuilt from that change on the release's commit, as NVX's CI builds
- * it, and the records that describe it; every other file is upstream's. The pin moves back to an
- * NVX release, and `repository` and `attested` go, once NVX ships #2439.
+ * The NVX release this connector runs every agent in: its version and, for each host, the package
+ * downloaded from NVX's own GitHub release, with its SHA-256. NVX publishes development releases
+ * only, several a day, so the pin moves only with a `chopin` release that was tested on it.
  */
-export const NVX_RELEASE: NvxRelease = {
-	version: "0.1.0-dev.4006d33bb288-processors.1",
-	repository: "lavaman131/nvx",
-	tag: "v0.1.0-dev.4006d33bb288-processors.1",
-	attested: true,
+export const NVX_RELEASE = {
+	version: "0.1.0-dev.31f662c95379",
+	tag: "v0.1.0-dev.31f662c95379",
+	/**
+	 * Whether this release's `nvx sandbox run` takes `--processors`, so an agent's microVM may boot
+	 * with more than one vCPU. It does, from microsoft/nvx#2439.
+	 */
 	sandboxProcessors: true,
 	packages: {
 		"linux-kvm": {
 			file: "nvx-0.1.0-linux-kvm.tar.gz",
-			sha256: "abba4c3413079c22b2a05750de9f6793f7b7c9025e0a97c9785c9a9e6ea827a5",
+			sha256: "86e0785e67dae6fbd3c042415571b9f956001764ee806bb8508b5c458a9d8c44",
 		},
 		"linux-mshv": {
 			file: "nvx-0.1.0-linux-mshv.tar.gz",
-			sha256: "500be37008799e8fa2eb664a9ae47b2b857d74eb2375fb01f20fdddc2fd53b94",
+			sha256: "4d20f4181349ea23fb7857997b71575c0ca3acf3c02820f9e2cbabc2667042df",
 		},
 		"windows-whp": {
 			file: "nvx-0.1.0-windows-whp.zip",
-			sha256: "bf00d4ee6fcdbe6b1ac68b41f32e0de146653b59e7982463a4da2c75d6219195",
+			sha256: "39cfe91eab8ca705cfb2f51969ff70e521a31f7455d5a4273800d8e271044ce8",
 		},
 	},
-};
+} as const;
 
+export type NvxPackage = keyof typeof NVX_RELEASE.packages;
 export type Hypervisor = "kvm" | "mshv" | "whp";
 
 /** What every refusal of a machine that can't run NVX starts with. */
@@ -228,11 +201,10 @@ export function nvxDirectory(base: string) {
 	return join(base, "nvx", NVX_RELEASE.version);
 }
 
-/** Where the pinned package is downloaded from: its release. */
+/** Where the pinned package is downloaded from: NVX's own release. */
 export function packageUrls(name: NvxPackage): string[] {
 	let file = NVX_RELEASE.packages[name].file;
-	let repository = NVX_RELEASE.repository ?? NVX_REPOSITORY;
-	return [`https://github.com/${repository}/releases/download/${NVX_RELEASE.tag}/${file}`];
+	return [`https://github.com/microsoft/nvx/releases/download/${NVX_RELEASE.tag}/${file}`];
 }
 
 /** Lines of a package's `SHA256SUMS` that its files don't match, as `<file>: <why>`. */
@@ -871,46 +843,11 @@ export type Fetcher = (
 /** Unpacks a package archive into a folder: `tar` reads `.tar.gz` and, on Windows 10 and later, `.zip`. */
 export type Unpacker = (archive: string, into: string) => Promise<void>;
 
-/** Verifies the build provenance attestation of a package `repository` published, or throws. */
-export type Attester = (archive: string, repository: string) => Promise<void>;
-
-/**
- * Verifies a package's build provenance attestation as chopin's install and `chopin update` verify
- * chopin's own binary: `gh attestation verify <package> -R <repository>`, where gh is installed and
- * CHOPIN_VERIFY_ATTESTATION isn't 0. Resolves to whether it verified it. A gh that isn't signed in
- * (its exit status 4) can't ask GitHub for the attestation, so it checks nothing, as no gh does;
- * any other failure throws.
- */
-export async function verifyAttestation(
-	archive: string,
-	repository: string,
-	env: Record<string, string | undefined> = process.env,
-): Promise<boolean> {
-	let gh = env.CHOPIN_VERIFY_ATTESTATION === "0" ? null : Bun.which("gh", { PATH: env.PATH ?? "" });
-	if (!gh) return false;
-	let child = Bun.spawn([gh, "attestation", "verify", archive, "-R", repository], {
-		env,
-		stdout: "ignore",
-		stderr: "pipe",
-	});
-	let said = (await new Response(child.stderr).text()).trim();
-	let code = await child.exited;
-	if (code === 0) return true;
-	if (code === 4) return false;
-	throw new Error(
-		`gh attestation verify could not confirm the NVX package was built by ${repository}, so `
-			+ `nothing was installed. (CHOPIN_VERIFY_ATTESTATION=0 skips this check.)${
-				said ? ` gh: ${said.split(/\s*\n\s*/).at(-1)}` : ""
-			}`,
-	);
-}
-
 /**
  * Installs the pinned NVX release for this machine into `<base>/nvx/<version>`: downloaded, its
- * SHA-256 checked against the pin, its attestation verified where the release attests its packages,
- * unpacked, each of its files checked against the package's own `SHA256SUMS`, then made the
- * installed release in one rename. A release that fails any check is removed and nothing is
- * installed.
+ * SHA-256 checked against the pin, unpacked, each of its files checked against the package's own
+ * `SHA256SUMS`, then made the installed release in one rename. A release that fails any check is
+ * removed and nothing is installed.
  */
 export async function installNvx(
 	base: string,
@@ -918,7 +855,6 @@ export async function installNvx(
 	platform: NodeJS.Platform,
 	fetchTo: Fetcher,
 	unpack: Unpacker,
-	attest: Attester,
 	progress?: (bytes: number) => void,
 ): Promise<NvxArtifacts> {
 	let { mkdir, rename, rm, readdir, writeFile } = await import("node:fs/promises");
@@ -945,9 +881,6 @@ export async function installNvx(
 			throw new Error(
 				`The NVX package downloaded isn't the one this chopin pins (SHA-256 ${digest}), so nothing was installed.`,
 			);
-		}
-		if (NVX_RELEASE.attested) {
-			await attest(archive, NVX_RELEASE.repository ?? NVX_REPOSITORY);
 		}
 		let unpacked = join(work, "unpacked");
 		await mkdir(unpacked);
