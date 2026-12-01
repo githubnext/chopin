@@ -202,7 +202,7 @@ test("streams a fragmented Chat question, then repairs it within the same Planne
 });
 
 test.each(["new", "existing", "unanchored", "replayed", "changed", "discarded", "discarded-new"])(
-	"a rejected reply reports only durable captures the turn made or repeated (%s)",
+	"a flagged reply reports only durable captures the turn made or repeated (%s)",
 	async kind => {
 		let { context } = await setup();
 		let options = {
@@ -287,14 +287,14 @@ test.each(["new", "existing", "unanchored", "replayed", "changed", "discarded", 
 		expect(turns).toBe(2);
 		let entries = context.chat.entries.map(entry => entry.text);
 		expect(entries).not.toContain("Decisions await Save.");
+		// A repair still flagged is the Planner's answer: the turn ends without a failure either way.
+		expect(context.chat.entries.some(entry => entry.turnFailure)).toBe(false);
 		if (kind === "new") {
 			expect(entries).toContain("Added 1 inline decision to the document.");
-			expect(entries.some(text => text?.includes("could not move"))).toBe(false);
 		} else if (kind === "replayed") {
 			expect(entries).toContain("1 inline decision is already in the document.");
-			expect(entries.some(text => text?.includes("could not move"))).toBe(false);
 			expect(context.plan.records.size).toBe(1);
-		} else expect(entries.some(text => text?.includes("could not move"))).toBe(true);
+		} else expect(entries.some(text => text?.includes("inline decision"))).toBe(false);
 		if (kind === "changed") {
 			expect(entries.some(text => text?.includes("already in the document"))).toBe(false);
 			expect(context.plan.records.size).toBe(1);
@@ -734,7 +734,7 @@ test("a failed foreground turn aborts late work and keeps a Planner that waits o
 	expect(planner.calls).toEqual(["destroy"]);
 });
 
-test("a reply that cannot move its questions into decisions fails the turn but keeps the session and its open question past 30 minutes", async () => {
+test("a reply still asking after its repair ends the turn and keeps the session and its open question past 30 minutes", async () => {
 	let { context, user, backend } = await setup(configured(ATOMIC));
 	let planner = plannerSession();
 	let withdrawn = new AbortController();
@@ -779,8 +779,8 @@ test("a reply that cannot move its questions into decisions fails the turn but k
 		await context.chat.running;
 		await tick();
 		let said = () => context.chat.entries.map(entry => entry.text);
-		expect(said().some(text => text.includes("could not move its questions"))).toBe(true);
-		// Both replies were shown as they streamed; the turn says it could not move the question.
+		expect(context.chat.entries.some(entry => entry.turnFailure)).toBe(false);
+		// Both replies were shown as they streamed, and the second ends the turn.
 		expect(said().filter(text => text === "Which scope should the plan cover?")).toHaveLength(2);
 		expect(planner.calls).not.toContain("destroy");
 		expect(context.chat.retained).toBeDefined();
@@ -804,7 +804,7 @@ test("a reply that cannot move its questions into decisions fails the turn but k
  * A Planner whose only open work is a question it asked: the session's own signal ends with the
  * session, as a host tool's does under Atomic.
  */
-async function askingPlanner(kind: "refused" | "settled" = "refused") {
+async function askingPlanner(kind: "flagged" | "settled" = "flagged") {
 	let fixture = await setup(configured(ATOMIC));
 	let { context } = fixture;
 	let inputs = new PendingInputs();
@@ -850,15 +850,15 @@ async function askingPlanner(kind: "refused" | "settled" = "refused") {
 	};
 }
 
-test("a refused reply keeps a Planner that only waits on a question it asked, however long nobody answers, and lets it go once that ends", async () => {
+test("a reply still asking after its repair keeps a Planner that only waits on a question it asked, however long nobody answers, and lets it go once that ends", async () => {
 	let { context, user, backend, planner, withdrawn, asked, status } = await askingPlanner();
 	try {
 		await Chat.invoke(context, user, "Plan it");
 		await context.chat.running;
 		await tick();
 		let said = () => context.chat.entries.map(entry => entry.text);
-		expect(said().some(text => text.includes("could not move its questions"))).toBe(true);
-		// Both replies were shown as they streamed; the turn says it could not move the question.
+		expect(context.chat.entries.some(entry => entry.turnFailure)).toBe(false);
+		// Both replies were shown as they streamed, and the second ends the turn.
 		expect(said().filter(text => text === "Which scope should the plan cover?")).toHaveLength(2);
 		expect(planner.calls).not.toContain("destroy");
 		expect(withdrawn.signal.aborted).toBe(false);
@@ -882,7 +882,7 @@ test("a refused reply keeps a Planner that only waits on a question it asked, ho
 	}
 });
 
-test("a Planner that ended its turn with a question still open is kept, not only after a refused reply", async () => {
+test("a Planner that ended its turn with a question still open is kept, not only after a flagged reply", async () => {
 	let { context, user, planner, withdrawn, status } = await askingPlanner("settled");
 	await Chat.invoke(context, user, "Plan it");
 	await context.chat.running;

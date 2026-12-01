@@ -737,8 +737,8 @@ With `retry-turn`, every `turn` that a person's Chat message began names it:
 
 - **`message`** is the id of the Chat message the turn answers, the same id the room sees. It is
   absent from a turn no person's message began (a background job, a decision follow-up, an
-  instruction Chopin wrote). When Chopin asks the same session to repair a reply it withheld, that
-  second `turn` carries the same `message`, without `retry`.
+  instruction Chopin wrote). When Chopin asks the same session to repair a reply that asked for
+  input in Chat, that second `turn` carries the same `message`, without `retry`.
 - **`retry: true`** says this turn runs `message` again after an earlier turn for it failed. Its
   `prompt` is the message as it was first given, and its `attachments` the same files. Before
   running it, the client drops from whatever it keeps across sessions or turns everything the
