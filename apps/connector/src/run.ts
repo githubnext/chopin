@@ -425,6 +425,8 @@ export async function runWork(
 			? "spike"
 			: "investigation";
 		output.job(kind, name, path);
+		/** When its agent began to start: its start clears no failure that came after that. */
+		let starting = Date.now();
 		// A sandboxed agent can't reach this process's loopback bridge, and it may not honor the proxy
 		// it must use to reach Chopin, so it gets the stdio bridge, which does.
 		let stop = await runAgent({
@@ -465,10 +467,10 @@ export async function runWork(
 			onStart: failure =>
 				void (failure
 					? options.failures?.failed(
-						{ kind: "agent", ...failure, at: Date.now() },
+						{ kind: "agent", ...failure, run: input.id, at: Date.now() },
 						secrets(),
 					)
-					: options.failures?.started()),
+					: options.failures?.ran(starting)),
 			prompt: rebuild
 				? rebuildPrompt(worktrees)
 				: implementation

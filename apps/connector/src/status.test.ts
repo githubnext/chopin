@@ -378,6 +378,17 @@ test("status shows an agent that failed to start under its connector", async () 
 	expect(formatStatus(report)).toContain(
 		"              Agent: failing (exit 127: agent: no credentials)",
 	);
+	// Of the runs whose agents failed to start, the latest is shown.
+	await writeFile(
+		join(directory, `${lock}.failures.json`),
+		JSON.stringify([
+			{ kind: "agent", run: "r1", how: "exit 127", at },
+			{ kind: "agent", run: "r2", how: "exit 2", at: at + 60_000 },
+		]),
+	);
+	let later = await collectStatus({ directory, server: "https://x", source: "config", host });
+	expect(later.connectors[0]?.failures?.map(failure => failure.run)).toEqual(["r1", "r2"]);
+	expect(formatStatus(later)).toContain("              Agent: failing (exit 2)");
 });
 
 test("status asks Chopin, without a token being made, whether each registered checkout's repository can have one, and says why not", async () => {

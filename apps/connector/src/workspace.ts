@@ -417,14 +417,15 @@ function lockId(root: string) {
 }
 
 /**
- * How the agent or a document's Planner backend last failed to start or exited early: how it
- * ended, the first line of its stderr, when, and when the Planner backend is started again.
- * A Planner that Chopin refused for good is `stopped`, with the refusal as `how`, and is not
- * started again. Times are in ms.
+ * How the agent of a run (`run`, its id) or a document's Planner backend last failed to start or
+ * exited early: how it ended, the first line of its stderr, when, and when the Planner backend is
+ * started again. A Planner that Chopin refused for good is `stopped`, with the refusal as `how`,
+ * and is not started again. Times are in ms.
  */
 export type StartFailure = {
 	kind: "agent" | "planner";
 	document?: string;
+	run?: string;
 	how: string;
 	stderr?: string;
 	stopped?: true;
@@ -433,10 +434,11 @@ export type StartFailure = {
 };
 
 /**
- * The latest start failure of a connector's agent and of each of its Planner backends, kept for
- * `chopin status` in a file beside the checkout's lock, without credentials: token-shaped
- * strings and the `secrets` each failure names, such as --env values, are masked. A successful
- * start clears its own.
+ * The latest start failure of each of a connector's runs' agents and of each of its Planner
+ * backends, kept for `chopin status` in a file beside the checkout's lock, without credentials:
+ * token-shaped strings and the `secrets` each failure names, such as --env values, are masked. A
+ * Planner backend's successful start clears its own; a run's agent that starts clears every
+ * agent's failure from before that run began, never one of a run that went beside it.
  */
 export function startFailures(directory: string, root: string) {
 	let path = join(directory, `${lockId(root)}.failures.json`);
@@ -451,15 +453,24 @@ export function startFailures(directory: string, root: string) {
 		).catch(() => {});
 	return {
 		failed(failure: StartFailure, secrets: string[] = []) {
-			current.set(failure.document ?? "", {
+			current.set(failure.run === undefined ? failure.document ?? "" : `run ${failure.run}`, {
 				...failure,
 				how: redacted(failure.how, secrets).slice(0, 200),
 				...(failure.stderr ? { stderr: redacted(failure.stderr, secrets).slice(0, 200) } : {}),
 			});
 			return save();
 		},
+		/** A document's Planner backend started. */
 		started(document?: string) {
 			return current.delete(document ?? "") ? save() : writing;
+		},
+		/** A run's agent started, which the run began to start at `since`. */
+		ran(since: number) {
+			let before = current.size;
+			for (let [key, failure] of current) {
+				if (failure.kind === "agent" && failure.at < since) current.delete(key);
+			}
+			return current.size === before ? writing : save();
 		},
 	};
 }

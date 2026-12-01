@@ -20,6 +20,7 @@ import {
 	prepareWorkspace,
 	processStart,
 	pruneRuns,
+	startFailures,
 	stateDirectory,
 	workspace,
 } from "./workspace";
@@ -369,5 +370,30 @@ test("retention keeps the most recent finished runs, never one running or queued
 	} finally {
 		await rm(root, { recursive: true, force: true });
 		await rm(state, { recursive: true, force: true });
+	}
+});
+
+test("a run's agent that starts clears failures from before it began, never one of a run that went beside it", async () => {
+	let directory = await mkdtemp(join(tmpdir(), "chopin-failures-"));
+	let release = await lockWorkspace(directory, directory);
+	try {
+		let failures = startFailures(directory, directory);
+		let shown = async () =>
+			((await connectors(directory))[0]?.failures ?? []).map(failure =>
+				failure.run ?? failure.document
+			);
+		await failures.failed({ kind: "agent", run: "r1", how: "exit 1", at: 100 });
+		await failures.failed({ kind: "agent", run: "r2", how: "exit 1", at: 300 });
+		await failures.failed({ kind: "planner", document: "D_1", how: "exit 2", at: 50 });
+		expect(await shown()).toEqual(["r1", "r2", "D_1"]);
+		// A run that began at 200 started: r1 failed before it, r2 beside it, and Planners aren't runs.
+		await failures.ran(200);
+		expect(await shown()).toEqual(["r2", "D_1"]);
+		await failures.started("D_1");
+		await failures.ran(400);
+		expect(await shown()).toEqual([]);
+	} finally {
+		await release();
+		await rm(directory, { recursive: true, force: true });
 	}
 });

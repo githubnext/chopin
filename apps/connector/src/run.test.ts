@@ -21,7 +21,7 @@ import { processesIn } from "./processes";
 import { checkouts } from "./checkouts";
 import { BUILD_LIMIT_MS, INVESTIGATION_LIMIT_MS, runWork, STOPPED } from "./run";
 import { timedOut } from "./acp";
-import { git } from "./workspace";
+import { connectors, git, lockWorkspace, startFailures } from "./workspace";
 import { ConnectorError, remote } from "./mcp";
 import { machineAiLaunch, register } from "./machine";
 import { AI_ACCOUNT_UNCHECKED_RUN, NO_AI_ACCOUNT_RUN } from "@chopin/protocol/ai-credentials";
@@ -698,6 +698,11 @@ test("a run out of reach says it is still trying at most every 10 seconds, then 
  */
 async function connected(options: {
 	tool: (name: string, args: Record<string, unknown>) => unknown;
+	/**
+	 * Answers each work poll after the build was offered; by default the poll is told to `tool`,
+	 * then waits.
+	 */
+	poll?: () => Promise<unknown>;
 	gateway?: (request: Request, name?: string) => Response | undefined;
 	flags: string[];
 	/** More of the claim, such as `live` for a living document's first build. */
@@ -731,7 +736,9 @@ async function connected(options: {
 				// The work poll offers the build once, then hears of any later poll and waits.
 				let value: unknown = name === "wait_for_work"
 					? offered
-						? (await options.tool(name, args), await new Promise(() => {}))
+						? options.poll
+							? await options.poll()
+							: (await options.tool(name, args), await new Promise(() => {}))
 						: (offered = true, { id, kind: "implementation" })
 					: name === "claim_implementation_build"
 					? {
@@ -856,6 +863,8 @@ test(
 test("a heartbeat in flight when a run finishes is cancelled without losing the connection", async () => {
 	let abort = new AbortController();
 	let heartbeat = Promise.withResolvers<void>();
+	let finished = Promise.withResolvers<void>();
+	let polls = 0;
 	let { registrations, out } = await connected({
 		flags: ["--live"],
 		claim: { live: true },
@@ -867,11 +876,22 @@ test("a heartbeat in flight when a run finishes is cancelled without losing the 
 				return new Promise(() => {});
 			}
 			if (name === "report_implementation_build" && args.state === "stopped") {
-				return heartbeat.promise.then(() => ({ accepted: true }));
+				return heartbeat.promise.then(() => {
+					finished.resolve();
+					return { accepted: true };
+				});
 			}
-			// The connector polls for its next work once the run is over.
-			if (name === "wait_for_work") abort.abort();
 			return {};
+		},
+		// The poll out during the run answers once it is over; the connector then polls again.
+		async poll() {
+			if (++polls === 1) {
+				await finished.promise;
+				await Bun.sleep(50);
+				return {};
+			}
+			abort.abort();
+			return new Promise(() => {});
 		},
 	});
 	let lines = out().split("\n").filter(line => /Chopin|Finished/.test(line));
@@ -1057,6 +1077,22 @@ test("a build that goes beside others names its document on each of its lines", 
 	expect(lines[0]).toBe("Margin landing page │ › Building Margin landing page");
 	expect(lines).toContain(`Margin landing page │   ✓ Finished: 1 task, ${url}`);
 	expect(lines.every(line => line.startsWith("Margin landing page │ "))).toBe(true);
+});
+
+test("a build whose agent fails to start is kept by its run, until an agent of a later run starts", async () => {
+	let base = await mkdtemp(join(tmpdir(), "chopin-run-failures-"));
+	let release = await lockWorkspace(base, base);
+	try {
+		let failures = startFailures(base, base);
+		let failed = await run({}, ["--fail-start"], () => ({}), undefined, { failures });
+		let kept = (await connectors(base))[0]?.failures;
+		expect(kept).toEqual([expect.objectContaining({ kind: "agent", run: failed.id })]);
+		await run({ live: true }, ["--live"], () => ({}), undefined, { failures });
+		expect((await connectors(base))[0]?.failures).toBeUndefined();
+	} finally {
+		await release();
+		await rm(base, { recursive: true, force: true });
+	}
 });
 
 test("a build Chopin forgot by restarting stops saying so", async () => {
