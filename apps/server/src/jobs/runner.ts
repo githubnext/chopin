@@ -438,19 +438,7 @@ export class JobRunner {
 					void this.#pause(attempt, "owner-unavailable");
 				}, { once: true });
 			}
-			await this.#serial(attempt, async () => {
-				attempt.job = await this.#options.storage.jobs.renew({
-					channelId: attempt.job.channelId,
-					jobId: attempt.job.id,
-					claimOwner: this.#claimOwner,
-					claimGeneration: attempt.job.claimGeneration,
-					expectedRevision: attempt.job.revision,
-					claimBinding: credential.binding,
-					ttlMs: this.#options.claimTtlMs + this.#options.heartbeatMs + 1,
-					now: this.#scheduler.now(),
-					lease: this.#options.lease(),
-				});
-			});
+			await this.#renew(attempt, credential.binding);
 			this.#heartbeat(attempt);
 			if (!this.#accepted(attempt, credential)) return;
 			attempt.releaseOwner = await this.#owner(credential.ownerKey);
@@ -586,19 +574,7 @@ export class JobRunner {
 		attempt.heartbeat = this.#scheduler.after(this.#options.heartbeatMs, () => {
 			attempt.heartbeat = undefined;
 			if (!attempt.accepting || this.#stopped) return;
-			void this.#serial(attempt, async () => {
-				attempt.job = await this.#options.storage.jobs.renew({
-					channelId: attempt.job.channelId,
-					jobId: attempt.job.id,
-					claimOwner: this.#claimOwner,
-					claimGeneration: attempt.job.claimGeneration,
-					expectedRevision: attempt.job.revision,
-					claimBinding: attempt.credential?.binding,
-					ttlMs: this.#options.claimTtlMs + this.#options.heartbeatMs + 1,
-					now: this.#scheduler.now(),
-					lease: this.#options.lease(),
-				});
-			}).then(async () => {
+			void this.#renew(attempt, attempt.credential?.binding).then(async () => {
 				if (!attempt.accepting) return;
 				try {
 					if (
@@ -670,6 +646,28 @@ export class JobRunner {
 		let result = attempt.mutation.then(action);
 		attempt.mutation = result.then(() => {}, () => {});
 		return result;
+	}
+
+	/**
+	 * Storage refuses a renewal that does not move the claim's expiry on, and a heartbeat and the
+	 * owner's binding can renew on one clock reading, so each renewal reaches past the last.
+	 */
+	#renew(attempt: Attempt, claimBinding: JsonValue | undefined): Promise<void> {
+		return this.#serial(attempt, async () => {
+			let now = this.#scheduler.now();
+			let held = (attempt.job.claimExpiresAt?.getTime() ?? 0) - now.getTime();
+			attempt.job = await this.#options.storage.jobs.renew({
+				channelId: attempt.job.channelId,
+				jobId: attempt.job.id,
+				claimOwner: this.#claimOwner,
+				claimGeneration: attempt.job.claimGeneration,
+				expectedRevision: attempt.job.revision,
+				claimBinding,
+				ttlMs: Math.max(this.#options.claimTtlMs + this.#options.heartbeatMs + 1, held + 1),
+				now,
+				lease: this.#options.lease(),
+			});
+		});
 	}
 
 	#accepted(attempt: Attempt, credential?: ResolvedJobCredential): boolean {

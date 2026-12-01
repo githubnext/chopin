@@ -7,7 +7,7 @@ import { MemoryStorage } from "../storage/memory/adapter";
 
 import type { JobDefinition } from "./registry";
 import type { JobExecutionDiagnostic } from "./registry";
-import type { JobRunnerOptions, ResolvedJobCredential } from "./runner";
+import type { JobRunnerOptions, ResolvedJobCredential, RunnerScheduler } from "./runner";
 import type { JsonValue } from "../storage/model";
 
 function deferred<T>() {
@@ -18,6 +18,34 @@ function deferred<T>() {
 		reject = failure;
 	});
 	return { promise, resolve, reject };
+}
+
+/** A clock that moves only when the test moves it, running each timer that comes due in order. */
+function manualClock() {
+	let now = Date.now();
+	let timers = new Set<{ at: number; action: () => void }>();
+	let scheduler: RunnerScheduler = {
+		now: () => new Date(now),
+		after(delayMs, action) {
+			let timer = { at: now + delayMs, action };
+			timers.add(timer);
+			return () => void timers.delete(timer);
+		},
+	};
+	return {
+		scheduler,
+		advance(ms: number): void {
+			let until = now + ms;
+			for (;;) {
+				let due = [...timers].filter(timer => timer.at <= until).sort((a, b) => a.at - b.at)[0];
+				if (!due) break;
+				timers.delete(due);
+				now = due.at;
+				due.action();
+			}
+			now = until;
+		},
+	};
 }
 
 async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 1_000): Promise<void> {
@@ -71,9 +99,10 @@ async function setup(
 	resolve: () => Promise<ResolvedJobCredential | undefined> = async () => undefined,
 	enabled = true,
 	attemptFailed?: JobRunnerOptions["attemptFailed"],
+	scheduler?: RunnerScheduler,
 ) {
 	let storage = new MemoryStorage();
-	let now = new Date();
+	let now = scheduler?.now() ?? new Date();
 	let userId = crypto.randomUUID();
 	let channelId = crypto.randomUUID();
 	await storage.users.put({ id: userId, login: "mona", avatarUrl: "", now });
@@ -94,6 +123,7 @@ async function setup(
 		storage,
 		registry,
 		lease: () => lease,
+		now: scheduler?.now,
 		onChange: job => runner?.notify(job),
 	});
 	let errors: unknown[] = [];
@@ -113,6 +143,7 @@ async function setup(
 		retryMaxMs: 20,
 		shutdownGraceMs: 50,
 		attemptFailed,
+		scheduler,
 		fatal: err => errors.push(err),
 	});
 	return { storage, channelId, lease, service, runner, errors };
@@ -218,13 +249,14 @@ describe("background job runner", () => {
 	});
 
 	it("renews a claim after delayed owner resolution without reclaiming the attempt", async () => {
-		let started = deferred<void>();
+		let clock = manualClock();
+		let asked = deferred<void>();
+		let resolved = deferred<ResolvedJobCredential>();
 		let release = deferred<JsonValue>();
 		let registered = {
 			...definition(
 				async execution => {
 					await execution.progress("work", "started");
-					started.resolve();
 					return release.promise;
 				},
 				"active-planner",
@@ -235,23 +267,33 @@ describe("background job runner", () => {
 		};
 		let value = await setup(
 			registered,
-			async () => {
-				await Bun.sleep(150);
-				return owner();
+			() => {
+				asked.resolve();
+				return resolved.promise;
 			},
+			true,
+			undefined,
+			clock.scheduler,
 		);
 		try {
 			let queued = await enqueue(value.service, value.channelId);
+			let job = async () => (await value.service.get(value.channelId, queued.job.id))?.job;
 			value.runner.start();
-			await started.promise;
-			await Bun.sleep(350);
-			expect(await value.service.get(value.channelId, queued.job.id)).toMatchObject({
-				job: { state: "running", attempts: 1, failures: 0, progress: [{ state: "started" }] },
+			await asked.promise;
+			// The owner resolves on the clock reading the first heartbeat renews the claim at.
+			clock.advance(100);
+			resolved.resolve(owner());
+			await waitFor(async () => (await job())?.progress.length === 1);
+			expect(await job()).toMatchObject({
+				state: "running",
+				attempts: 1,
+				failures: 0,
+				progress: [{ attempt: 1, state: "started" }],
 			});
 			release.resolve({ report: "complete" });
-			await waitFor(async () =>
-				(await value.service.get(value.channelId, queued.job.id))?.job.state === "completed"
-			);
+			await waitFor(async () => (await job())?.state === "completed");
+			expect(await job()).toMatchObject({ attempts: 1, failures: 0 });
+			expect(value.errors).toEqual([]);
 		} finally {
 			release.resolve({ report: "complete" });
 			await value.runner.shutdown();
