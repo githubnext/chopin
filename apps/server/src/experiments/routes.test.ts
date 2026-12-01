@@ -2012,6 +2012,29 @@ test("a running build that holds its slot again gives back a slot reserved past 
 	expect(connections.queued(id)).toEqual(["waiting"]);
 });
 
+test("a build that existed goes ahead of builds asked for in the same millisecond since", () => {
+	let connections = new Connections(() => 0);
+	let { id } = machineConnection(connections, "machine", 1);
+	// While the builds before a restart are looked for, a new one waits; one found joins ahead of it.
+	connections.recovering();
+	expect(connections.take(id, "new", 5)).toBe("queued");
+	expect(connections.take(id, "found", 5, true)).toBe("queued");
+	expect(connections.queued(id)).toEqual(["found", "new"]);
+	connections.recovered();
+	expect(connections.heldBy(id)).toEqual(["found"]);
+	expect(connections.queued(id)).toEqual(["new"]);
+	// One that found a slot not claimed yet, taken in the same millisecond, takes it back.
+	let other = machineConnection(connections, "other", 1).id;
+	expect(connections.take(other, "since", 7)).toBe("held");
+	expect(connections.take(other, "moved", 7, true)).toBe("held");
+	expect(connections.queued(other)).toEqual(["since"]);
+	// A build its connector claimed keeps its slot.
+	connections.hold(other, "moved");
+	expect(connections.take(other, "later", 7, true)).toBe("queued");
+	expect(connections.heldBy(other)).toEqual(["moved"]);
+	expect(connections.queued(other)).toEqual(["later", "since"]);
+});
+
 test("a machine with no live connection starts nothing until one opens", () => {
 	let now = 0;
 	let connections = new Connections(() => now);

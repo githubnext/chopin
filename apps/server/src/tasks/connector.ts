@@ -389,7 +389,7 @@ export function implementationConnector(
 			if (target) {
 				if (!await rebindBuild(plan, build.id, from, target.id)) return;
 				// The machine is the same: one holding a slot keeps it, one waiting keeps its place.
-				connections.take(target.id, id, Date.parse(build.createdAt));
+				connections.take(target.id, id, Date.parse(build.createdAt), true);
 				connections.wakeMachine(target.machineId);
 				console.info(
 					`chopin: queued build ${build.id} of document ${id} moved from connection ${from} to `
@@ -452,7 +452,7 @@ export function implementationConnector(
 				}
 				// It waits for a slot, or holds one its connector claims once it has room: its
 				// connection is live, so it keeps its place whatever it waits for.
-				connections.take(build.connectionId, id, Date.parse(build.createdAt));
+				connections.take(build.connectionId, id, Date.parse(build.createdAt), true);
 				await renewQueued(plan, build.id);
 				return;
 			}
@@ -623,7 +623,7 @@ export function implementationConnector(
 			}
 			for (let row of builds) {
 				if (row.state === "queued" && await still(row)) {
-					connections.take(connection.id, row.id, row.at);
+					connections.take(connection.id, row.id, row.at, true);
 				}
 			}
 		},
