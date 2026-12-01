@@ -506,7 +506,10 @@ function documentBackend(): Service.Backend {
 			spikeScout?.schedule(target);
 		},
 		liveBuild: !!config.liveBuild,
-		onBuildStopped: id => liveSync?.stopped(id),
+		onBuildStopped: id => {
+			liveSync?.stopped(id);
+			experiments?.buildEnded(id);
+		},
 		onBuildNotice: (id, notice) => {
 			announceBuildNotice(id, notice)
 				.then(

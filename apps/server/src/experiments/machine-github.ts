@@ -10,6 +10,7 @@
 import { fail } from "./service";
 
 import type { Machines } from "../auth/machines";
+import type { IssuedTokens } from "./issued-tokens";
 import type { AppPermissions, GitHubAccount, GitHubApp } from "../github/app";
 import type { GitHub } from "../github/client";
 import type { StoredMachine } from "../storage/model";
@@ -104,6 +105,8 @@ export type LaunchGitHub = MachineGitHub & {
 	user(id: string): Promise<{ id: string; login: string } | undefined>;
 	/** Hears who each token went out for, by user ID. */
 	remember?: (userId: string, identity: GitHubIdentity) => void;
+	/** Keeps every token minted, to revoke at GitHub once what it is for is over. */
+	issued?: Pick<IssuedTokens, "add" | "revoke">;
 	log?: (line: string) => void;
 };
 
@@ -145,6 +148,9 @@ function bot(app: GitHubApp, token: string, slug: string) {
  * asked each time whether the person it is for can push there: whoever started the run, or the
  * machine's owner for its Planner. `check` asks the same and mints nothing. Every refusal names the
  * repository; anything GitHub doesn't answer is thrown.
+ *
+ * Each token is kept in `issued` the moment GitHub mints it, so its run's end revokes it; a run
+ * that ended while it was minted gets none, and the token is revoked at once.
  */
 export async function launchGitHubToken(
 	deps: LaunchGitHub,
@@ -217,6 +223,14 @@ export async function launchGitHubToken(
 		? { ...wanted, workflows: "write" as const }
 		: wanted;
 	let minted = await app.token(installation.id, name, asked);
+	// Kept before anything else is awaited, so the end of its run, whenever it comes, finds it.
+	deps.issued?.add({
+		token: minted.token,
+		expiresAt: minted.expiresAt,
+		machineId: machine.id,
+		...(run ? { run: request.run! } : {}),
+		...(run && request.document ? { document: request.document } : {}),
+	});
 	try {
 		if (run && !await app.canPush(minted.token, owner, name, starter.login)) cannotPush();
 		let account = await app.account(minted.token, starter.login);
@@ -225,6 +239,10 @@ export async function launchGitHubToken(
 		let actor = await bot(app, minted.token, deps.slug);
 		if (!actor) {
 			fail("app-cannot-push", `Chopin can't find its GitHub App's bot for ${repository}.`);
+		}
+		// A run that ended while its token was minted gets none.
+		if (run && !await deps.run(request.run!, request.document)) {
+			fail("run-unknown", `Chopin has no run ${request.run} of this machine in ${repository}.`);
 		}
 		(deps.log ?? console.info)(
 			`chopin: GitHub App token (${request.purpose}${run ? ` ${run.kind}` : ""}) for machine `
@@ -243,7 +261,8 @@ export async function launchGitHubToken(
 			starter: credited,
 		};
 	} catch (error) {
-		await app.revoke(minted.token).catch(() => {});
+		if (deps.issued) deps.issued.revoke(minted.token);
+		else await app.revoke(minted.token).catch(() => {});
 		throw error;
 	}
 }

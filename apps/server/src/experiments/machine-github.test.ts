@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { ExperimentError } from "@chopin/experiment";
 
 import { GITHUB_TOKEN_FRESH_MS, launchGitHubToken, machineGitHubToken } from "./machine-github";
+import type { IssuedToken } from "./issued-tokens";
 
 import type { InstalledRepository } from "../github/client";
 import type { StoredMachine } from "../storage/model";
@@ -398,6 +399,37 @@ describe("an App installation token for a launch on a machine", () => {
 		));
 		expect(error.code).toBe("no-grant");
 		expect(error.message).toContain("octo-org/score");
+	});
+
+	it("is kept for revoking as soon as it is minted, and revoked at once when its run ended meanwhile", async () => {
+		let github = app();
+		let { value } = deps(github, { run: { kind: "build", starter: "alice", machineId: "M_1" } });
+		let kept: IssuedToken[] = [];
+		let revoked: string[] = [];
+		let live = true;
+		let error = await refused(launchGitHubToken(
+			{
+				...value,
+				// A person stops the build while GitHub mints its token.
+				app: { ...github, token: (...args) => github.token(...args).finally(() => live = false) },
+				run: id => live ? value.run(id) : Promise.resolve(undefined),
+				issued: {
+					add: item => void kept.push(item),
+					revoke: token => void revoked.push(token),
+				},
+			},
+			MACHINE,
+			{ repository: "octo-org/score", purpose: "run", run: "run-1", document: "D_1" },
+		));
+		expect(error.code).toBe("run-unknown");
+		expect(kept).toEqual([{
+			token: "ghs_1",
+			expiresAt: NOW.getTime() + 3_600_000,
+			machineId: "M_1",
+			run: "run-1",
+			document: "D_1",
+		}]);
+		expect(revoked).toEqual(["ghs_1"]);
 	});
 
 	it("only says whether it would go out when asked to check", async () => {

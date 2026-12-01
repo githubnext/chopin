@@ -63,6 +63,7 @@ import {
 } from "./connections";
 import { launchGitHubToken, machineGitHubToken } from "./machine-github";
 import type { GitHubIdentity, LaunchRun } from "./machine-github";
+import { issuedTokens } from "./issued-tokens";
 import { liveMcpLaunch, liveRun, McpTokens, mintMcpToken } from "./mcp-token";
 import { AiCredentialError } from "../ai/credentials";
 import { AiLaunchRefused, handOut, RUN_AI_LAUNCH_MS } from "../ai/launches";
@@ -617,7 +618,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				if (error instanceof MachineCutoffError) return error;
 				throw error;
 			});
-			if (revoked) connections.unfavor(machineId);
+			if (revoked) {
+				connections.unfavor(machineId);
+				appTokens?.machineRevoked(machineId);
+			}
 			return revoked;
 		});
 	}
@@ -2029,6 +2033,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	/** Who launch tokens were issued for, by user ID, so a build can credit them by name. */
 	let identities = new Map<string, GitHubIdentity>();
+	/** The App's tokens handed out, each revoked at GitHub once what it was for is over. */
+	let appTokens = options.app
+		? issuedTokens({
+			revoke: token => options.app!.revoke(token),
+			live: async (run, document) => !!await launchRun(run, document),
+		})
+		: undefined;
 	async function launchRun(
 		id: string,
 		document: string | undefined,
@@ -2265,6 +2276,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					run: launchRun,
 					user: id => auth.storage.users.get(id),
 					remember: (userId, identity) => identities.set(userId, identity),
+					...(appTokens ? { issued: appTokens } : {}),
 				},
 				machine,
 				{
@@ -3049,6 +3061,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				&& (current.input?.authorizer ?? current.requester) !== session.user.id
 			) fail("connection-forbidden");
 		});
+		appTokens?.ended(value.id);
 		return json(publicInvestigation(stopped));
 	});
 
@@ -3597,6 +3610,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						generation,
 						z.string().max(2000).parse(args.error),
 					);
+					appTokens?.ended(id);
 				} else {
 					service.assertClaim(current, connection.id, generation);
 					if (name === "read_experiment") value = { input: current.input, capabilities };
@@ -3711,6 +3725,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	});
 	async function sweep() {
 		connections.sweep();
+		// A run that ended without a word here, as one its machine never came back for, has its
+		// GitHub tokens revoked too, whatever the rest of the sweep meets.
+		await appTokens?.check();
 		announceStalled();
 		await finishShared().catch(error =>
 			console.error("chopin: could not stop a machine's finished teammate Planners -", error)
@@ -3785,6 +3802,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		connections,
 		access,
 		mutationAllowed,
+		/** A build of a document ended: the GitHub tokens of each of its runs that is over are revoked. */
+		buildEnded: (documentId: string) => void appTokens?.check(documentId),
 		route,
 		body,
 		json,

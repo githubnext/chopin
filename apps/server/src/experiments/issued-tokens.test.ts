@@ -1,0 +1,75 @@
+import { expect, test } from "bun:test";
+import { issuedTokens } from "./issued-tokens";
+
+/** Tokens kept as Chopin hands them out, with GitHub refusing to answer the first `failing` revocations. */
+function registry(live = new Set<string>(), failing = 0) {
+	let revoked: string[] = [];
+	let attempts = 0;
+	let tokens = issuedTokens({
+		revoke: async token => {
+			if (++attempts <= failing) throw new Error("GitHub is out of reach");
+			revoked.push(token);
+		},
+		live: async run => live.has(run),
+		retryMs: 5,
+	});
+	return { tokens, revoked, attempts: () => attempts };
+}
+
+let hour = () => Date.now() + 3_600_000;
+
+test("a run's end revokes at GitHub every token issued for it, and nothing else", async () => {
+	let { tokens, revoked } = registry();
+	tokens.add({ token: "ghs_a1", expiresAt: hour(), machineId: "M_1", run: "A" });
+	tokens.add({ token: "ghs_a2", expiresAt: hour(), machineId: "M_1", run: "A" });
+	tokens.add({ token: "ghs_b", expiresAt: hour(), machineId: "M_1", run: "B" });
+	tokens.add({ token: "ghs_planner", expiresAt: hour(), machineId: "M_1" });
+	tokens.ended("A");
+	await Bun.sleep(10);
+	expect(revoked.sort()).toEqual(["ghs_a1", "ghs_a2"]);
+	// An end heard again revokes nothing twice.
+	tokens.ended("A");
+	await Bun.sleep(10);
+	expect(revoked).toHaveLength(2);
+});
+
+test("a revoked machine's tokens are all revoked, its Planner's too", async () => {
+	let { tokens, revoked } = registry();
+	tokens.add({ token: "ghs_run", expiresAt: hour(), machineId: "M_1", run: "A" });
+	tokens.add({ token: "ghs_planner", expiresAt: hour(), machineId: "M_1" });
+	tokens.add({ token: "ghs_other", expiresAt: hour(), machineId: "M_2", run: "B" });
+	tokens.machineRevoked("M_1");
+	await Bun.sleep(10);
+	expect(revoked.sort()).toEqual(["ghs_planner", "ghs_run"]);
+});
+
+test("a revocation GitHub doesn't answer is tried again until it lands, and an expired token is left to lapse", async () => {
+	let { tokens, revoked, attempts } = registry(new Set(), 3);
+	tokens.add({ token: "ghs_valid", expiresAt: hour(), machineId: "M_1", run: "A" });
+	tokens.add({ token: "ghs_expired", expiresAt: Date.now() - 1, machineId: "M_1", run: "A" });
+	tokens.ended("A");
+	for (let i = 0; i < 50 && !revoked.length; i++) await Bun.sleep(10);
+	expect(revoked).toEqual(["ghs_valid"]);
+	expect(attempts()).toBe(4);
+});
+
+test("the tokens of a run no longer live are revoked when checked, and a live run's are kept", async () => {
+	let { tokens, revoked } = registry(new Set(["A"]));
+	tokens.add({ token: "ghs_a", expiresAt: hour(), machineId: "M_1", run: "A", document: "D_1" });
+	tokens.add({ token: "ghs_b", expiresAt: hour(), machineId: "M_1", run: "B", document: "D_2" });
+	await tokens.check("D_1");
+	await Bun.sleep(10);
+	expect(revoked).toEqual([]);
+	await tokens.check();
+	await Bun.sleep(10);
+	expect(revoked).toEqual(["ghs_b"]);
+});
+
+test("a token revoked on its own, as one minted for a run that ended meanwhile, is revoked once", async () => {
+	let { tokens, revoked } = registry();
+	tokens.add({ token: "ghs_late", expiresAt: hour(), machineId: "M_1", run: "A" });
+	tokens.revoke("ghs_late");
+	tokens.ended("A");
+	await Bun.sleep(10);
+	expect(revoked).toEqual(["ghs_late"]);
+});

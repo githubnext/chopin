@@ -2684,6 +2684,7 @@ test("stopping the waits wakes every connector that waits for work, and none wai
 /** A GitHub App installed on org/repo that can push, whose bot is `test[bot]`, and who may push. */
 function fakeApp(pushers = new Set(["alice"])) {
 	let minted: Record<string, string>[] = [];
+	let revoked: string[] = [];
 	let app: GitHubApp = {
 		installation: async (owner, name) =>
 			`${owner}/${name}` === "org/repo"
@@ -2697,14 +2698,14 @@ function fakeApp(pushers = new Set(["alice"])) {
 			minted.push(permissions);
 			return { token: `ghs_${minted.length}`, expiresAt: Date.now() + 3_600_000, permissions };
 		},
-		revoke: async () => {},
+		revoke: async token => void revoked.push(token),
 		account: async (_token, login) =>
 			login === "test[bot]"
 				? { login, id: 900, nodeId: "BOT" }
 				: { login, id: login === "alice" ? 11 : 12, nodeId: login },
 		canPush: async (_token, _owner, _name, login) => pushers.has(login),
 	};
-	return { app, minted };
+	return { app, minted, revoked };
 }
 
 test("a protocol 7 connector gets the App's token for the run it claimed, as the bot", async () => {
@@ -2776,6 +2777,80 @@ test("a build's token goes only to the build's machine, for whoever asked for it
 		error: "starter-cannot-push",
 		message: "alice can't push to org/repo, so their run there gets no token.",
 	});
+});
+
+/** Whether GitHub was asked to revoke each of `tokens`, waiting a little for it. */
+async function revokedSoon(revoked: string[], tokens: string[]) {
+	for (let i = 0; i < 50 && !tokens.every(value => revoked.includes(value)); i++) {
+		await Bun.sleep(5);
+	}
+	return revoked.filter(value => tokens.includes(value)).sort();
+}
+
+test("an investigation's GitHub tokens are revoked at GitHub once it is cancelled, and a revoked machine's at once", async () => {
+	let { app, revoked } = fakeApp();
+	let { alice, documentId, request, tool, pair } = await setup(undefined, { app });
+	let connection = await pair(alice.cookie);
+	let token = (run: string) =>
+		request(
+			"/api/connector/github-token",
+			{ repository: "org/repo", purpose: "run", run },
+			undefined,
+			connection.machineToken,
+		).then(async response => (await response.json()).token as string);
+	let claimed = async () => {
+		let id = crypto.randomUUID();
+		await request(
+			`/api/documents/${documentId}/experiments`,
+			{ id, brief: "Measure" },
+			alice.cookie,
+		);
+		await request(`/api/documents/${documentId}/experiments/${id}/run`, {}, alice.cookie);
+		text(await tool(connection.token, "claim_experiment", { id }));
+		return id;
+	};
+	let cancelled = await claimed();
+	let first = [await token(cancelled), await token(cancelled)];
+	expect(revoked).toEqual([]);
+	await request(`/api/documents/${documentId}/experiments/${cancelled}/cancel`, {}, alice.cookie);
+	expect(await revokedSoon(revoked, first)).toEqual([...first].sort());
+	let running = await token(await claimed());
+	await request(`/api/connector/machines/${connection.machine}/revoke`, {}, alice.cookie);
+	expect(await revokedSoon(revoked, [running])).toEqual([running]);
+});
+
+test("a build's GitHub tokens are revoked at GitHub once it ends, and kept while it runs", async () => {
+	let { app, revoked } = fakeApp();
+	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
+	let { alice, request, pair, runtime } = await setup(undefined, {
+		app,
+		implementations: () =>
+			({
+				build: async (document: string, id: string) => builds.get(`${document} ${id}`),
+				going: async () => [],
+				place: async () => {},
+				connected: async () => {},
+			}) as unknown as ImplementationConnector,
+	});
+	let connection = await pair(alice.cookie);
+	builds.set("D build-1", {
+		repository: "org/repo",
+		starter: "alice",
+		machineId: connection.machine,
+	});
+	let issued = await request(
+		"/api/connector/github-token",
+		{ repository: "org/repo", purpose: "run", run: "build-1", document: "D" },
+		undefined,
+		connection.machineToken,
+	);
+	let token = (await issued.json()).token as string;
+	runtime.buildEnded("D");
+	await Bun.sleep(20);
+	expect(revoked).toEqual([]);
+	builds.delete("D build-1");
+	runtime.buildEnded("D");
+	expect(await revokedSoon(revoked, [token])).toEqual([token]);
 });
 
 test("an older connector still gets its owner's token, marked legacy; without the App's key, no-grant", async () => {
