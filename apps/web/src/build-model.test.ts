@@ -594,6 +594,23 @@ describe("living document sync", () => {
 			.toBe("Starts when your agent finishes another document");
 	});
 
+	it("explains a first build queued behind several builds on an agent that runs them at once", () => {
+		let waiting = (waitingForDocument: { title?: string; ahead?: number; running?: number }) =>
+			startingHint(snapshot({ build: build("queued"), waitingForDocument }));
+		// Next in line behind the only build the agent runs: that build's document is named.
+		expect(waiting({ title: "Docs site", ahead: 0, running: 1 }))
+			.toBe("Starts when your agent finishes “Docs site”");
+		// Next in line behind several: any of them finishing starts it.
+		expect(waiting({ ahead: 0, running: 3 }))
+			.toBe("Starts when one of the 3 builds on your agent finishes");
+		// Further back in line, it waits for those ahead of it too, whatever holds the agent.
+		expect(waiting({ title: "Docs site", ahead: 2, running: 1 }))
+			.toBe("Starts when a build on your agent finishes (2 ahead)");
+		expect(waiting({ ahead: 1, running: 4 })).toBe(
+			"Starts when a build on your agent finishes (1 ahead)",
+		);
+	});
+
 	it("explains a first build queued behind a prototype", () => {
 		let queued = snapshot({ build: build("queued"), waitingForPrototype: true });
 		expect(firstBuildStep(queued, { stage: "idle" }).view).toBe("working");

@@ -823,6 +823,73 @@ test("a machine's page sizes each Planner and each build apart, as Codespaces of
 	await expect(size(build, "Auto")).toBeChecked();
 });
 
+test("a machine's page sets how many builds it runs at once, Auto following its limits", async ({ join: enter }) => {
+	let page = await enter(person());
+	let sized = { processors: 8 as const, memoryMib: 16_384 };
+	await pairedMachine(page, "build-box", {
+		[CONNECTOR_HOST_HEADER]: "build-box.internal",
+		[CONNECTOR_PLATFORM_HEADER]: "linux x64",
+		...resourcesHeaders({
+			host: { processors: 16, memoryMib: 65_536, multiVcpu: true },
+			applied: {
+				cpus: 16,
+				memoryMib: 59_392,
+				capped: true,
+				agentProcessors: 8,
+				agentMemoryMib: 16_384,
+				sizes: { planner: sized, build: sized },
+				builds: 2,
+			},
+		}),
+	});
+	await page.goto("/machines");
+	await page.getByRole("table", { name: "Your machines" })
+		.getByRole("link", { name: "build-box", exact: true }).click();
+	let resources = page.getByRole("region", { name: "Settings", exact: true });
+	let builds = resources.getByRole("slider", { name: "Builds at once" });
+	let auto = resources.getByRole("checkbox", { name: "Auto, as many as these limits hold" });
+	// Auto: 16 CPUs hold two builds of 8 vCPUs side by side.
+	await expect(builds).toHaveAttribute("aria-valuetext", "2 builds");
+	await expect(auto).toBeChecked();
+	await expect(resources).toContainText("More builds wait, and each starts as one finishes.");
+	let save = resources.getByRole("button", { name: "Save", exact: true });
+	await expect(save).toBeDisabled();
+
+	// Moving the slider chooses that many, and Auto lets go.
+	await builds.focus();
+	for (let step = 0; step < 2; step++) await page.keyboard.press("ArrowRight");
+	await expect(builds).toHaveAttribute("aria-valuetext", "4 builds");
+	await expect(auto).not.toBeChecked();
+	await shotOf(resources, "machine-builds");
+	await save.click();
+	await expect(save).toBeDisabled();
+	await expect.poll(async () => {
+		let listed = await (await page.request.get("/api/connector/machines")).json();
+		return listed.machines[0].resources.saved;
+	}).toEqual({ builds: 4 });
+	// Its connector runs two until it hears of the change, and the page says so.
+	await expect(resources).toContainText(
+		"2 builds run at once until chopin on this machine picks up the change.",
+	);
+	await page.reload();
+	await expect(builds).toHaveAttribute("aria-valuetext", "4 builds");
+
+	// Auto again follows the limits: a lower CPU limit holds one build of 8 vCPUs.
+	await auto.check();
+	await expect(builds).toHaveAttribute("aria-valuetext", "2 builds");
+	let cpu = resources.getByRole("slider", { name: "CPU limit" });
+	await cpu.focus();
+	await page.keyboard.press("Home");
+	for (let step = 0; step < 7; step++) await page.keyboard.press("ArrowRight");
+	await expect(cpu).toHaveAttribute("aria-valuetext", "8 CPUs");
+	await expect(builds).toHaveAttribute("aria-valuetext", "1 build");
+	await save.click();
+	await expect.poll(async () => {
+		let listed = await (await page.request.get("/api/connector/machines")).json();
+		return listed.machines[0].resources.saved;
+	}).toEqual({ cpus: 8 });
+});
+
 test("a machine that can't run work says why and the fix while it is away, on a desktop and a phone", async ({ join: enter }) => {
 	let page = await enter(person());
 	let connect = await pairedMachine(page, "old-mac");
