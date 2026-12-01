@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 
 import { MemoryStorage } from "../storage/memory/adapter";
+import { testLease } from "../storage/contract-support";
 import { createDocument } from "../mcp/hosted";
+import * as Service from "../plan/service";
 import { openPlan } from "../testing/plan";
 import * as edit from "../plan/edit";
 import {
@@ -13,6 +15,8 @@ import {
 } from "./orchestrate";
 import { INDEX_HEADING, writeIndex } from "./orchestrate-index";
 import { documentRoom } from "./heading-harness.test-fixtures";
+import { readingOutput } from "./reading-output";
+import { reading } from "../document-reading.test-fixtures";
 import { laterTimers } from "../testing/decisions";
 
 import type { AuthenticatedSession } from "../auth/session";
@@ -30,6 +34,8 @@ import type {
 	PlannerState,
 } from "./orchestrate";
 import type { BuildRequest } from "@chopin/protocol/implementation";
+import type { Server } from "bun";
+import type { SocketData } from "../wire";
 
 const NOW = new Date("2026-11-16T12:00:00.000Z");
 const HEAD = "0123456789abcdef0123456789abcdef01234567";
@@ -97,6 +103,8 @@ async function fixture(
 	let invocations: PlannerInvocation[] = [];
 	let planners = new Map<string, PlannerState>();
 	let builds = new Map<string, BuildState>();
+	let held: string[] = [];
+	let lease = await testLease(storage);
 	let push = options.push ?? true;
 	let deps: OrchestrateDeps = {
 		channel: id => storage.channels.get(id),
@@ -123,6 +131,22 @@ async function fixture(
 		createdFrom: (sourceId, limit) => storage.channels.createdFrom(sourceId, limit),
 		planner: id => planners.get(id) ?? "stopped",
 		build: async id => builds.get(id) ?? "not built",
+		holdPlan: async (id, action) => {
+			held.push(id);
+			let plan = await Service.open(id, {
+				documentTitles: true,
+				storage,
+				lease: () => lease,
+				fatal: err => {
+					throw err;
+				},
+			}, { publish() {} } as unknown as Server<SocketData>);
+			try {
+				return await action(plan);
+			} finally {
+				await Service.close(plan);
+			}
+		},
 	};
 	let indexed: Array<{ documents: CreatedDocumentState[]; create: boolean }> = [];
 	let index: IndexWriter = async (documents, create) => {
@@ -145,7 +169,20 @@ async function fixture(
 			return document.document;
 		});
 	};
-	return { storage, source, fields, deps, invocations, planners, builds, indexed, call, open };
+	return {
+		storage,
+		source,
+		fields,
+		deps,
+		invocations,
+		planners,
+		builds,
+		held,
+		lease,
+		indexed,
+		call,
+		open,
+	};
 }
 
 /** Documents created at the same moment are listed in no promised order. */
@@ -219,6 +256,26 @@ describe("orchestrate arguments", () => {
 			"target",
 		);
 		expect(() => orchestrateArguments({ operation: "build", retry: "yes" })).toThrow("boolean");
+	});
+
+	test("read takes one target and the range read_plan takes", () => {
+		expect(orchestrateArguments({ operation: "read", target: "doc-1" })).toEqual({
+			operation: "read",
+			target: "doc-1",
+		});
+		expect(
+			orchestrateArguments({ operation: "read", target: "doc-1", offset: 3, limit: 2, column: 4 }),
+		).toEqual({ operation: "read", target: "doc-1", offset: 3, limit: 2, column: 4 });
+		expect(() => orchestrateArguments({ operation: "read" })).toThrow("target");
+		expect(() => orchestrateArguments({ operation: "read", target: "doc-1", offset: 0 })).toThrow(
+			"`offset` must be an integer of at least 1",
+		);
+		expect(() => orchestrateArguments({ operation: "read", targets: ["doc-1"] })).toThrow(
+			"orchestrate read does not take `targets`",
+		);
+		expect(() => orchestrateArguments({ operation: "list", offset: 1 })).toThrow(
+			"orchestrate list does not take `offset`",
+		);
 	});
 
 	test("open checks every document as create_document does, and needs distinct keys", () => {
@@ -303,6 +360,116 @@ describe("orchestrate", () => {
 		expect(listed).not.toHaveProperty("index");
 		expect(context.indexed).toHaveLength(2);
 		expect(context.indexed.at(-1)).toMatchObject({ create: false });
+	});
+
+	test("read gives one document this one created as read_plan gives this one, and no other document", async () => {
+		let context = await fixture();
+		let [login, checkout] = await context.open(
+			piece("login-page", "Login"),
+			piece("checkout-flow", "Checkout"),
+		);
+		let stranger = await context.storage.channels.create({
+			...context.fields,
+			id: crypto.randomUUID(),
+			title: "Made by a person",
+		});
+		let further = await context.storage.channels.create({
+			...context.fields,
+			id: crypto.randomUUID(),
+			title: "Created by Login",
+			createdFrom: login!.id,
+		});
+
+		let read = await context.call({ operation: "read", target: login!.url });
+		expect(read).toMatchObject({
+			ok: true,
+			operation: "read",
+			target: { id: login!.id, title: "Login", url: login!.url },
+			document: { id: login!.id, url: "/documents/octo/app/login" },
+			revision: 0,
+			source: "# Login\n\nOne part of the app.\n",
+			blocks: [{ index: 0, type: "heading" }, { index: 1, type: "paragraph" }],
+			comments: [],
+			questions: [],
+		});
+		expect(await context.call({ operation: "read", target: login!.id, offset: 3, limit: 1 }))
+			.toMatchObject({ ok: true, target: { id: login!.id } });
+		expect(await context.call({ operation: "read", target: login!.id, offset: 9 })).toMatchObject({
+			ok: false,
+			reason: "invalid-range",
+			message: expect.stringContaining("outside the document"),
+		});
+
+		for (let target of [stranger.id, further.id, context.source.id, crypto.randomUUID()]) {
+			expect(await context.call({ operation: "read", target })).toEqual({
+				ok: false,
+				reason: "target-not-created",
+				message: "The target is not one of the documents this one created, or it was archived.",
+			});
+		}
+		await context.storage.channels.archive({
+			id: checkout!.id,
+			now: NOW,
+			lease: context.lease,
+		});
+		expect(await context.call({ operation: "read", target: checkout!.id })).toMatchObject({
+			ok: false,
+			reason: "target-not-created",
+		});
+		expect(context.held).toEqual([login!.id, login!.id, login!.id]);
+	});
+
+	test("read refuses a document archived while it waited for its hold", async () => {
+		let context = await fixture();
+		let [login] = await context.open(piece("login-page", "Login"));
+		let hold = context.deps.holdPlan!;
+		context.deps.holdPlan = async (id, action) => {
+			await context.storage.channels.archive({
+				id,
+				now: NOW,
+				lease: context.lease,
+			});
+			return hold(id, action);
+		};
+		expect(await context.call({ operation: "read", target: login!.id })).toMatchObject({
+			ok: false,
+			reason: "target-not-created",
+		});
+	});
+
+	test("the model reads `read` in parts that name the document and the call that reads on", async () => {
+		let context = await fixture();
+		let [login] = await context.open(piece("login-page", "Login"));
+		let id = login!.id;
+		let read = await context.call({ operation: "read", target: id });
+		let model = (input: Record<string, unknown>) =>
+			reading(
+				readingOutput({
+					toolName: "orchestrate",
+					input: { operation: "read", target: id, ...input },
+					output: JSON.stringify(read),
+				})!,
+			);
+
+		let first = model({ offset: 1, limit: 2 });
+		expect(first.fields).toMatchObject({ document: id, title: "Login", url: login!.url });
+		expect(first.source).toBe("# Login\n\n");
+		expect(first.next).toEqual({ operation: "read", target: id, offset: 3 });
+		let rest = model({ offset: 3 });
+		expect(rest.source).toBe("One part of the app.\n");
+		expect(rest.next).toBeUndefined();
+
+		let refusal = await context.call({ operation: "read", target: crypto.randomUUID() });
+		let listed = await context.call({ operation: "list" });
+		for (
+			let [input, output] of [[{ operation: "read", target: id }, refusal], [
+				{ operation: "list" },
+				listed,
+			]]
+		) {
+			expect(readingOutput({ toolName: "orchestrate", input, output: JSON.stringify(output) }))
+				.toBeUndefined();
+		}
 	});
 
 	test("instruct hands every created Planner the instruction as the person's message, sent from this document to interrupt", async () => {

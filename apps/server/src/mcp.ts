@@ -34,6 +34,7 @@ import {
 } from "./mcp/decisions";
 import { parseDecisionOrigin, parseDecisionStatusFilter } from "./questions/read-decisions";
 import { ORCHESTRATE_SCHEMA, orchestrateArguments } from "./agent/orchestrate";
+import { createdText } from "./agent/reading-output";
 
 import type { Brief, CreateDocumentInput } from "./mcp/create";
 import type { UpdateDocument } from "./mcp/update";
@@ -45,6 +46,7 @@ import type {
 } from "./mcp/decisions";
 import type { DecisionCounts, DecisionSnapshot } from "./questions/read-decisions";
 import type { OrchestrateArguments, OrchestrateResult } from "./agent/orchestrate";
+import type { CreatedView } from "./agent/reading-output";
 import type { StartPlanBuildResult } from "./tasks/start-build";
 import type { Run, Version } from "./tasks/graphs";
 import type { unapprovedContext } from "./tasks/open-decisions";
@@ -639,8 +641,11 @@ export const TOOLS: Tool[] = [
 	{
 		name: "orchestrate",
 		description: "Coordinate top-level documents created from a source Chopin document "
-			+ "(`createdFrom`): `open` creates up to 20 documents at once; `list` reports Planner, "
-			+ "open Decisions, and build states; `decisions` reads decisions across created documents "
+			+ "(`createdFrom`), each a separate document with its own Planner, not one nested in it: "
+			+ "`open` creates up to 20 documents at once; `list` reports Planner, open Decisions, and "
+			+ "build states; `read` reads one created `target` document's revision, addressable "
+			+ "blocks, decisions, accepted comments and source, in parts (`offset`, `limit`, "
+			+ "`column`), without changing it; `decisions` reads decisions across created documents "
 			+ "with optional status/origin filters; `answer` settles one decision on a created target "
 			+ "document with Planner parity; `instruct` starts stopped Planners and stops a turn no "
 			+ "person asked for there, so the instruction starts next (a person's own request, or an "
@@ -1650,6 +1655,19 @@ export function handler<Caller>(
 							: error(call.id, -32602, err instanceof Error ? err.message : "invalid arguments");
 					}
 					let outcome = await options.orchestrate.orchestrate(caller, { id, arguments: parsed });
+					if (outcome.ok && outcome.operation === "read" && parsed.operation === "read") {
+						let { operation: _, target: __, ...range } = parsed;
+						return respond({
+							content: [{
+								type: "text",
+								text: createdText(outcome as CreatedView, range, {
+									tool: "orchestrate",
+									arguments: { id },
+								}),
+							}],
+							structuredContent: outcome,
+						});
+					}
 					if (outcome.ok) return respond(text(outcome));
 					return respond(text({
 						code: outcome.reason,

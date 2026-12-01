@@ -135,7 +135,7 @@ export type HostedCallbacks = {
 	startBuild?: (input: StartPlanBuildInput) => Promise<StartPlanBuildResult>;
 	/** Reports the live Planner state of a document for `orchestrate list` / `instruct`. */
 	plannerState?: (channelId: string) => PlannerState;
-	/** Inherits a source document's Planner model choice when `orchestrate open` creates children. */
+	/** Inherits a source document's Planner model choice when `orchestrate open` creates documents. */
 	modelChoice?: (from: string, userId: string) => Promise<CreateChannel["modelChoice"]>;
 };
 
@@ -1214,7 +1214,8 @@ export function hosted(
 							};
 						}
 						let canWrite = repository.permissions.push || repository.permissions.admin;
-						let readOnlyOp = args.operation === "list" || args.operation === "decisions";
+						let readOnlyOp = args.operation === "list" || args.operation === "read"
+							|| args.operation === "decisions";
 						if (!readOnlyOp && !canWrite) {
 							return {
 								ok: false,
@@ -1436,6 +1437,8 @@ export function hosted(
 								createdFrom: async (sourceId, limit) =>
 									(await auth.storage.channels.createdFrom(sourceId, limit))
 										.filter(channel => caller.launch?.allows(channel) ?? true),
+								holdPlan: (channelId, action) =>
+									serializeDocument(channelId, () => withOpenedPlan(channelId, action)),
 								planner: plannerStateOf,
 								build: buildStateOf,
 								decisions: readDocumentDecisions,

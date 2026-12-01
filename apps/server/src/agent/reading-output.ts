@@ -1,6 +1,6 @@
 /**
- * What a model reads of `read_plan` and `read_child`. Both tools return their structured view
- * as JSON; this is the same view as line-addressable text, in parts, for the model.
+ * What a model reads of `read_plan`, `read_child` and `orchestrate`'s `read`. Each returns its
+ * structured view as JSON; this is the same view as line-addressable text, in parts, for the model.
  */
 import { documentText, NOTE_BYTES, type Notes, oneLine, type ReadRange } from "../document-reading";
 
@@ -18,10 +18,21 @@ type View = {
 	questions: Array<{ id: string; status: string; questions: string[]; answered_by?: string }>;
 };
 
+/** `orchestrate`'s `read` of a document this one created. */
+export type CreatedView = View & {
+	ok: true;
+	operation: "read";
+	target: { id: string; title: string; url: string };
+};
+
 type Call = { toolName: string; input: unknown; output: unknown };
 
+function argumentsOf(input: unknown): Record<string, unknown> {
+	return typeof input === "object" && input !== null ? input as Record<string, unknown> : {};
+}
+
 function rangeOf(input: unknown): ReadRange {
-	let args = typeof input === "object" && input !== null ? input as Record<string, unknown> : {};
+	let args = argumentsOf(input);
 	let range: ReadRange = {};
 	for (let key of ["offset", "limit", "column"] as const) {
 		let value = args[key];
@@ -30,8 +41,16 @@ function rangeOf(input: unknown): ReadRange {
 	return range;
 }
 
-function readingText(view: View, range: ReadRange, tool: string): string {
-	let child = view.child;
+/**
+ * `view` as the text a model reads. `fields` lead its header; `next` is the call that reads on
+ * from a position.
+ */
+function viewText(
+	view: View,
+	range: ReadRange,
+	fields: Array<[string, string]>,
+	next: (at: { offset: number; column?: number }) => string,
+): string {
 	let notes: Notes[] = [];
 	if (view.questions.length) {
 		notes.push({
@@ -60,37 +79,74 @@ function readingText(view: View, range: ReadRange, tool: string): string {
 	}
 	return documentText({
 		fields: [
+			...fields,
+			["revision", String(view.revision)],
+		],
+		notes,
+		source: view.source,
+		blocks: view.blocks,
+		next,
+		range,
+	});
+}
+
+function readingText(view: View, range: ReadRange, tool: string): string {
+	let child = view.child;
+	return viewText(
+		view,
+		range,
+		[
 			...child ? [["child", child.id], ["title", child.title]] as Array<[string, string]> : [],
 			["document", view.document.id],
 			["url", view.document.url],
 			...view.document.earlier_urls
 				? [["earlier urls", view.document.earlier_urls.join(", ")] as [string, string]]
 				: [],
-			["revision", String(view.revision)],
 		],
-		notes,
-		source: view.source,
-		blocks: view.blocks,
-		next: at => `${tool} ${JSON.stringify({ ...child ? { child: child.id } : {}, ...at })}`,
-		range,
-	});
+		at => `${tool} ${JSON.stringify({ ...child ? { child: child.id } : {}, ...at })}`,
+	);
 }
 
 /**
- * The text a model reads for a finished `read_plan` or `read_child` call, or nothing for any
- * other result: another tool, or one of these that failed and so came back as an error text.
+ * The text of an `orchestrate` `read`, whose `next:` is `call` with `arguments` and the position:
+ * the Planner's tool takes no source document, MCP's takes its `id`.
+ */
+export function createdText(
+	view: CreatedView,
+	range: ReadRange,
+	call: { tool: string; arguments: Record<string, unknown> },
+): string {
+	return viewText(
+		view,
+		range,
+		[["document", view.target.id], ["title", view.target.title], ["url", view.target.url]],
+		at =>
+			`${call.tool} ${
+				JSON.stringify({ ...call.arguments, operation: "read", target: view.target.id, ...at })
+			}`,
+	);
+}
+
+/**
+ * The text a model reads for a finished `read_plan`, `read_child` or `orchestrate` `read` call, or
+ * nothing for any other result: another tool or operation, or a refusal, which stays as returned.
  */
 export function readingOutput({ toolName, input, output }: Call): string | undefined {
-	if (toolName !== "read_plan" && toolName !== "read_child") return;
 	if (typeof output !== "string" || !output.startsWith("{")) return;
+	let reads = toolName === "read_plan" || toolName === "read_child"
+		|| (toolName === "orchestrate" && argumentsOf(input).operation === "read");
+	if (!reads) return;
 	try {
-		return readingText(JSON.parse(output) as View, rangeOf(input), toolName);
+		let view = JSON.parse(output) as View | CreatedView | { ok: false };
+		if (toolName !== "orchestrate") return readingText(view as View, rangeOf(input), toolName);
+		if (!("ok" in view) || !view.ok) return;
+		return createdText(view, rangeOf(input), { tool: "orchestrate", arguments: {} });
 	} catch (error) {
 		console.error(`[agent/${toolName}] the model's reading could not be made`, error);
 	}
 }
 
-/** `toModelOutput` for the two reading tools, as the AI SDK calls it. */
+/** `toModelOutput` for the reading tools, as the AI SDK calls it. */
 export function readingModelOutput(toolName: string) {
 	return ({ input, output }: { input: unknown; output: unknown }) => {
 		let text = readingOutput({ toolName, input, output });

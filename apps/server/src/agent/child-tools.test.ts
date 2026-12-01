@@ -217,6 +217,81 @@ test("child tools refuse the root, a foreign id, and a malformed id", async () =
 	expect(await call("read_child", { child: "../root" })).toContain("`child` must be");
 });
 
+test("child tools point a document this one created to orchestrate, and no other document", async () => {
+	let { call, child, rootId } = await rooted();
+	let storage = child.backend.storage;
+	let fields = {
+		repositoryId: "R_test",
+		repositoryOwner: "owner",
+		repositoryName: "repository",
+		createdBy: "U_test",
+		now: new Date(),
+	};
+	let created = await storage.channels.create({
+		...fields,
+		id: crypto.randomUUID(),
+		title: "Login",
+		createdFrom: rootId,
+	});
+	let archived = await storage.channels.create({
+		...fields,
+		id: crypto.randomUUID(),
+		title: "Checkout",
+		createdFrom: rootId,
+	});
+	await storage.channels.archive({ id: archived.id, now: new Date(), lease: child.lease });
+	let unrelated = await storage.channels.create({
+		...fields,
+		id: crypto.randomUUID(),
+		title: "Made by a person",
+	});
+	let errors = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		let calls = (id: string) => [
+			call("read_child", { child: id }),
+			call("edit_child", {
+				child: id,
+				revision: 0,
+				operations: [{ op: "insert_root", source: "x" }],
+			}),
+			call("anchor_child", { child: id, revision: 0, anchors: [{ thread: "T", blocks: [] }] }),
+		];
+		for (let refused of await Promise.all(calls(created.id))) {
+			expect(refused).toBe(
+				`Error: ${created.id} is not nested in this document: it is a separate document this one `
+					+ "created, with its own Chat and Planner. Read it with `orchestrate` "
+					+ `{"operation":"read","target":"${created.id}"}, and change it by sending its Planner `
+					+ "an `orchestrate` `instruct`.",
+			);
+		}
+		for (let id of [archived.id, unrelated.id]) {
+			for (let refused of await Promise.all(calls(id))) {
+				expect(refused).toBe("Error: no such child document nested in this document");
+			}
+		}
+	} finally {
+		errors.mockRestore();
+	}
+});
+
+test("the child tools and orchestrate say which documents each reaches, and where the others are read", () => {
+	let text = (name: keyof typeof documentTools) =>
+		String(documentTools[name].description).replace(/\s+/g, " ");
+	expect(text("list_children")).toContain("List the documents nested in this one");
+	expect(text("list_children")).toContain("`orchestrate` `list` lists those");
+	expect(text("read_child")).toContain(
+		"A document this one created is separate, not nested; read it with `orchestrate` `read`.",
+	);
+	expect(text("edit_child")).toContain("nor a document this one created");
+	expect(text("anchor_child")).toContain("in one nested document");
+	expect(text("orchestrate")).toContain(
+		"They are separate documents, not nested in this one, so the child tools do not reach them.",
+	);
+	expect(text("orchestrate")).toContain(
+		"`read` reads one created `target` exactly as `read_plan` reads this one",
+	);
+});
+
 test("every child tool refuses once the Planner owner loses repository access", async () => {
 	let allowed = true;
 	let { call, child } = await rooted({ access: async () => allowed });
