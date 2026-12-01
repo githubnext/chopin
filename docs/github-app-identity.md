@@ -1,6 +1,6 @@
 # GitHub App identity
 
-Builds, investigations, prototypes, and remote Planners that run on paired machines connect to GitHub as Chopin's GitHub App (`<slug>[bot]`), never as a person's personal account. For each piece of work, Chopin's server requests a short-lived GitHub App installation token limited to one repository and valid for one hour. Because GitHub issues these tokens only to requests signed with the App's private key, the server needs your App ID and private key. Before issuing any token, Chopin verifies that the person who requested the work has push access to that repository, and the resulting pull requests credit that person.
+Builds, investigations, prototypes, and remote Planners that run on paired machines connect to GitHub as Chopin's GitHub App (`<slug>[bot]`), never as a person's personal account. For each piece of work, Chopin's server requests a short-lived GitHub App installation token limited to one repository and valid for one hour, and revokes it at GitHub as soon as the run it was for ends or its machine is revoked. Because GitHub issues these tokens only to requests signed with the App's private key, the server needs your App ID and private key. Before issuing any token, Chopin verifies that the person who requested the work has push access to that repository, and the resulting pull requests credit that person.
 
 This guide explains how to configure that identity. It assumes your GitHub App is already registered and installed, as described in [Register the GitHub App](self-hosting.md#register-the-github-app).
 
