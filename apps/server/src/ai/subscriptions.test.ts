@@ -391,6 +391,14 @@ describe("Sign in with ChatGPT", () => {
 				"This address is from another sign-in. Paste the one from the sign-in you just opened.",
 			],
 			[
+				"http://127.0.0.1:1455/auth/callback?error=access_denied&state=another",
+				"This address is from another sign-in. Paste the one from the sign-in you just opened.",
+			],
+			[
+				"http://127.0.0.1:1455/auth/callback?error=access_denied",
+				"This address is from another sign-in. Paste the one from the sign-in you just opened.",
+			],
+			[
 				`http://127.0.0.1:1455/auth/callback?code=c&state=${state}`,
 				"This address has no client ID from ChatGPT. Start again.",
 			],
