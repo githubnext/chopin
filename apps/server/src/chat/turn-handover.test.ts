@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 
 import { ActiveOwnerBindings } from "../agent/active-owner";
 import { Sessions } from "../auth/session";
@@ -53,7 +53,12 @@ type Raw = Awaited<ReturnType<typeof rawLink>>;
 async function startProcess(
 	linked: Linked,
 	name: string,
-	options: { sessions?: Sessions; failHoldWrites?: () => boolean } = {},
+	options: {
+		sessions?: Sessions;
+		failHoldWrites?: () => boolean;
+		/** How often each link checks its access again, as `REVALIDATE_EVERY_MS` does in production. */
+		revalidateEveryMs?: number;
+	} = {},
 ) {
 	let { storage, channel, logins } = linked;
 	let lease = (await storage.leases.acquire("chopin:writer", name, 60_000))! as Lease;
@@ -70,7 +75,9 @@ async function startProcess(
 		},
 	});
 	await attachments.restore(await storage.plannerHolds.list());
-	let server = linkServer(auth, 2_000, undefined, 60_000, undefined, undefined, { attachments });
+	let server = linkServer(auth, 2_000, options.revalidateEveryMs, 60_000, undefined, undefined, {
+		attachments,
+	});
 	cleanups.push(server.stop);
 	let events: Array<{ kind: string; [key: string]: unknown }> = [];
 	let publisher = {
@@ -286,6 +293,10 @@ async function cut(
 		windowMs?: number;
 		/** Changes what the cut writes, as a store that kept something else would. */
 		tamper?: (rows: PlannerLinkHold[]) => void;
+		/** Time the cut spends after it took the holds' state and before it closes the links. */
+		frozen?: () => Promise<void>;
+		/** Runs once the cut tried to hand the running turn over, before it cuts it or closes. */
+		handed?: () => void;
 	} = {},
 ) {
 	return await cutProcess(d.linked, d.first, options);
@@ -303,6 +314,7 @@ async function cutProcess(
 		options.withinMs ?? 30_000,
 		Chat.RESTART_INTERRUPTED,
 	);
+	options.handed?.();
 	if (!handed) {
 		Chat.interrupt(first.context.chat, Chat.RESTART_INTERRUPTED);
 		await Chat.settled(first.context.chat);
@@ -310,6 +322,7 @@ async function cutProcess(
 	await first.close();
 	let rows = first.attachments.freeze(options.windowMs ?? WINDOW_MS);
 	options.tamper?.(rows);
+	await options.frozen?.();
 	await first.attachments.persist(rows);
 	for (let link of first.server.links) link.restart(options.windowMs ?? WINDOW_MS);
 	await linked.storage.leases.release(first.lease);
@@ -319,14 +332,20 @@ async function cutProcess(
 /** The next process: it takes the lease, rebuilds the holds and opens the document. */
 async function takeOver(
 	d: { linked: Linked },
-	options: { failHoldWrites?: () => boolean; name?: string } = {},
+	options: {
+		failHoldWrites?: () => boolean;
+		name?: string;
+		revalidateEveryMs?: number;
+		/** Finds the document's repository for the turn taken back, as `main.ts` asks GitHub. */
+		repository?: () => Promise<Chat.Room["repository"] | undefined>;
+	} = {},
 ) {
 	let { linked } = d;
 	let sessions = new Sessions(linked.storage, false, () => new Date(), {
 		persistence: LINK_PERSISTENCE,
 	});
 	let second = await startProcess(linked, options.name ?? "second", { sessions, ...options });
-	let adopted = Chat.adopt(second.context);
+	let adopted = Chat.adopt(second.context, options.repository);
 	return {
 		...second,
 		adopted,
@@ -669,6 +688,174 @@ describe("a remote turn taken back", () => {
 		expect((await result(again, "call-edit")).output).toContain('"ok": true');
 		expect((await result(again, "call-edit-3")).output).toContain('"ok": true');
 		expect(Plan.source(third.plan).match(/Applied in the second\./g)).toHaveLength(1);
+	});
+
+	for (let when of ["before its run began", "while its run opens the session"] as const) {
+		it(`is handed over again, as it was handed, when the next restart comes ${when}, before this process's harness took it`, async () => {
+			let d = await deploy();
+			await cut(d);
+			let looking = Promise.withResolvers<void>();
+			let found = Promise.withResolvers<void>();
+			let waits = async () => {
+				looking.resolve();
+				await found.promise;
+			};
+			let second = await takeOver(
+				d,
+				when === "before its run began" ? { repository: async () => void await waits() } : {},
+			);
+			if (when === "while its run opens the session") {
+				let owner = second.context.activeOwner!;
+				second.context.activeOwner = async () => {
+					await waits();
+					return await owner();
+				};
+			}
+			await second.browserReturns();
+			let back = await resume(d, second);
+			expect((await back.next("resumed")).turns).toEqual([
+				{ session: d.session, turn: d.turn, after: 4 },
+			]);
+			await looking.promise;
+			let { handed } = await cutProcess(d.linked, second, { handed: () => found.resolve() });
+			expect(handed).toBe(true);
+			let [row] = await d.linked.storage.plannerHolds.list();
+			expect(row!.sessions[0]!.turn).toMatchObject({ id: d.turn, after: 4 });
+			expect(row!.sessions[0]!.turn!.decided.map(call => call.toolCallId)).toEqual(["call-edit"]);
+			expect(await back.next("turn-handover")).toMatchObject({
+				session: d.session,
+				turn: d.turn,
+				after: 4,
+			});
+			expect(await back.closed).toEqual({ code: 1012, reason: "server restarting" });
+			expect(back.messages.filter(message => ["abort", "destroy", "turn"].includes(message.type)))
+				.toEqual([]);
+			expect(said(second.context).some(text => /restart|interrupt/i.test(text))).toBe(false);
+
+			let third = await takeOver(d, { name: "third" });
+			await third.browserReturns();
+			let again = await resume(d, third);
+			expect((await again.next("resumed")).turns).toEqual([
+				{ session: d.session, turn: d.turn, after: 4 },
+			]);
+			expect((await result(again, "call-edit")).output).toContain('"ok": true');
+			let client = frames(again, d.session, d.turn, 5);
+			client.text("t1", " more.");
+			client.finish();
+			client.end();
+			await third.adopted;
+			await third.context.chat.running;
+			expect(Plan.source(third.plan).match(/Applied once\./g)).toHaveLength(1);
+			expect(said(third.context).filter(text => text.includes("Writing"))).toEqual([
+				"Writing more.",
+			]);
+			expect(third.context.chat.busy).toBe(false);
+		});
+	}
+});
+
+describe("a link whose access check comes due while the cut holds its state", () => {
+	it("is closed for the restart, never refused, and its turn is handed over and taken back at every restart", async () => {
+		let checks = { revalidateEveryMs: 5 };
+		let d = await deploy(OFFER, checks);
+		let slowCut = { frozen: () => Bun.sleep(60) };
+		expect((await cut(d, slowCut)).handed).toBe(true);
+		expect(await d.raw.closed).toEqual({ code: 1012, reason: "server restarting" });
+		expect(d.raw.messages.filter(message => message.type === "refused")).toEqual([]);
+		expect(d.raw.messages.some(message => message.type === "abort")).toBe(false);
+
+		let second = await takeOver(d, checks);
+		await second.browserReturns();
+		let back = await resume(d, second);
+		expect((await back.next("resumed")).turns).toEqual([
+			{ session: d.session, turn: d.turn, after: 4 },
+		]);
+		let client = frames(back, d.session, d.turn, 5);
+		client.text("t1", " on.");
+		await until(() => second.context.chat.entries.some(entry => entry.text?.includes("on.")));
+
+		await cutProcess(d.linked, second, slowCut);
+		expect(await back.next("turn-handover")).toMatchObject({ session: d.session, turn: d.turn });
+		expect(await back.closed).toEqual({ code: 1012, reason: "server restarting" });
+		expect(back.messages.filter(message => message.type === "refused")).toEqual([]);
+		expect(back.messages.some(message => message.type === "abort")).toBe(false);
+
+		let third = await takeOver(d, { ...checks, name: "third" });
+		await third.browserReturns();
+		let again = await resume(d, third);
+		expect((await again.next("resumed")).turns).toEqual([
+			{ session: d.session, turn: d.turn, after: 5 },
+		]);
+	});
+
+	it("is not refused by a check that was under way when the cut took its hold", async () => {
+		let d = await deploy(OFFER, { revalidateEveryMs: 5 });
+		let channels = d.linked.storage.channels;
+		let read = channels.readAgent.bind(channels);
+		let reading = Promise.withResolvers<void>();
+		let gate = Promise.withResolvers<void>();
+		let held = false;
+		let spy = spyOn(channels, "readAgent").mockImplementation(async (...args) => {
+			if (!held) {
+				held = true;
+				reading.resolve();
+				await gate.promise;
+			}
+			return await read(...args);
+		});
+		cleanups.push(() => spy.mockRestore());
+		await reading.promise;
+		let { handed } = await cut(d, {
+			frozen: async () => {
+				gate.resolve();
+				await Bun.sleep(30);
+			},
+		});
+		expect(handed).toBe(true);
+		expect(await d.raw.closed).toEqual({ code: 1012, reason: "server restarting" });
+		expect(d.raw.messages.filter(message => message.type === "refused")).toEqual([]);
+	});
+
+	it("ends no hold, and keeps its stored owner for the next process, when a check under way as the process begins to stop finds the owner's sign-in gone", async () => {
+		let d = await deploy(OFFER, { revalidateEveryMs: 5 });
+		let { channels } = d.linked.storage;
+		let channelId = d.linked.channel.id;
+		let before = (await channels.readAgent(channelId, new Date()))?.agent;
+		expect(before?.ownerSessionId).toBeDefined();
+		let read = channels.readAgent.bind(channels);
+		let reading = Promise.withResolvers<void>();
+		let gate = Promise.withResolvers<void>();
+		let held = false;
+		let reads = spyOn(channels, "readAgent").mockImplementation(async (...args) => {
+			if (!held) {
+				held = true;
+				reading.resolve();
+				await gate.promise;
+			}
+			return await read(...args);
+		});
+		cleanups.push(() => reads.mockRestore());
+		await reading.promise;
+		d.first.attachments.shutdown();
+		// The process stopped refreshing sign-ins as it began to stop: the owner's reads as gone.
+		let resolve = spyOn(d.linked.auth.sessions, "resolve").mockResolvedValue(undefined);
+		gate.resolve();
+		await Bun.sleep(30);
+		resolve.mockRestore();
+		reads.mockRestore();
+		expect(d.raw.messages.filter(message => message.type === "refused")).toEqual([]);
+		let after = (await channels.readAgent(channelId, new Date()))?.agent;
+		expect(after?.ownerSessionId).toBe(before!.ownerSessionId);
+		expect(after?.generation).toBe(before!.generation);
+
+		expect((await cut(d)).handed).toBe(true);
+		expect(await d.raw.closed).toEqual({ code: 1012, reason: "server restarting" });
+		let next = await takeOver(d);
+		await next.browserReturns();
+		let back = await resume(d, next);
+		expect((await back.next("resumed")).turns).toEqual([
+			{ session: d.session, turn: d.turn, after: 4 },
+		]);
 	});
 });
 

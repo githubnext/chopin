@@ -608,7 +608,8 @@ refusal posts anything to the document. The account and repository access are
 checked again before every session and every turn the connection starts, including
 turns of a session kept for its open questions, and every 5 minutes while the connection stays
 attached; losing either fails that session or turn and closes the connection with
-`access-revoked`.
+`access-revoked`. A server that is restarting refuses nothing for access: the next process checks
+again when the client resumes.
 
 A paired machine can attach instead with a document-scoped Planner credential
 from `POST /api/connector/planner`, which `chopin connect --planner` hands to a

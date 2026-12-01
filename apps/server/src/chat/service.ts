@@ -83,6 +83,7 @@ import { JOB_TOOLS, READ_TOOLS, WRITE_TOOLS } from "../agent/job-scope";
 import { guard, type HandedChat, handedChat } from "./handover";
 import {
 	forgetHandedTurn,
+	type HandedOn,
 	type HandedTurn,
 	type HandedTurnEnd,
 } from "../harness/remote/handed-turns";
@@ -432,6 +433,11 @@ export async function handOver(chat: Chat, withinMs: number): Promise<HandedChat
 		chat.busy = false;
 		return waiting.chat;
 	}
+	let taking = chat.taking;
+	if (taking && !taking.handedOn) {
+		let handed = handOn(chat, taking, withinMs);
+		if (handed) return handed;
+	}
 	let session = chat.agent;
 	let controller = chat.turnController;
 	let turn = chat.turn;
@@ -491,6 +497,22 @@ export async function handOver(chat: Chat, withinMs: number): Promise<HandedChat
 }
 
 /**
+ * Hands on a turn its client took back that this process's harness has not taken yet, as it came:
+ * its run, if it began, stops without a word, and Chat's part goes with the turn, its guard read from
+ * the entries as they are now. Undefined when the harness took the turn meanwhile.
+ */
+function handOn(chat: Chat, taking: Adopting, withinMs: number): HandedChat | undefined {
+	let half: HandedChat = { ...taking.chat, guard: guard(chat.entries, taking.chat.entries) };
+	let handed = taking.handed.handOn(withinMs, half as unknown as JsonValue);
+	if (!handed) return undefined;
+	taking.handedOn = handed;
+	// A run that began stops at its next step, saying nothing: the turn goes on in the next process.
+	chat.turnController?.abort();
+	chat.busy = false;
+	return half;
+}
+
+/**
  * Hands a document's running turn to the next process (`handOver`) and has it kept for that process
  * (`keep`, which writes it into the document's link hold) while this one still serves and holds the
  * writer lease. One that cannot be kept is left to nobody: this process ends it itself, saying so
@@ -505,6 +527,7 @@ export async function handTurnOver(
 ): Promise<boolean> {
 	let { chat } = context;
 	let waiting = chat.adopting;
+	let taking = chat.taking?.handedOn ? undefined : chat.taking;
 	let session = chat.agent;
 	let handed = await handOver(chat, withinMs);
 	if (!handed) return false;
@@ -513,9 +536,13 @@ export async function handTurnOver(
 		waiting.handed.end("ended");
 		return true;
 	}
-	await endHandedTurn(context, session ?? {}, handed, notice).catch(err =>
-		console.error("[chat] could not end a turn that could not be handed over:", err)
-	);
+	let handedOn = taking?.handedOn;
+	await endHandedTurn(
+		context,
+		handedOn ? { abandonHandOver: () => handedOn.abandon() } : session ?? {},
+		handed,
+		notice,
+	).catch(err => console.error("[chat] could not end a turn that could not be handed over:", err));
 	return true;
 }
 
@@ -573,6 +600,7 @@ export function adopt(
 		() => {
 			if (chat.adopting !== adopting) return;
 			chat.adopting = undefined;
+			chat.taking = adopting;
 			// Each write of the turn says what it came to: its client hears it again now too.
 			for (let call of handed.held.decided) {
 				let activity = tool(chat, call.call);
@@ -1015,6 +1043,11 @@ export type Chat = {
 	 * (`adopt`): nothing waiting in line starts beside it, and it ends honestly if nobody does.
 	 */
 	adopting?: Adopting;
+	/**
+	 * A turn its client took back, which this process's harness may not have taken yet: until its
+	 * run ends, a restart that finds it not yet taken hands it on as it came (`handOver`).
+	 */
+	taking?: Adopting;
 };
 
 /** A turn this Chat holds open for the client the process before handed it to. */
@@ -1025,6 +1058,8 @@ type Adopting = {
 	bound?: true;
 	/** Settles once the turn has ended here, taken back or not. */
 	done: PromiseWithResolvers<void>;
+	/** Handed on to the next process before this process's harness took it (`handOver`). */
+	handedOn?: HandedOn;
 };
 
 export function create(): Chat {
@@ -4417,6 +4452,13 @@ async function run(
 	adopted?: Adopting,
 ): Promise<void> {
 	let { chat, plan, room, server } = context;
+	if (adopted?.handedOn) {
+		// Handed on to the next process before this run began: it goes on there.
+		if (chat.taking === adopted) chat.taking = undefined;
+		forgetHandedTurn(adopted.handed);
+		adopted.done.resolve();
+		return;
+	}
 	if (chat.closed) {
 		if (jobTurn) finishJob(jobTurn, { status: "failed", reason: "The document closed." });
 		member?.delivered?.("closed");
@@ -4785,7 +4827,7 @@ async function run(
 		chat.handable = undefined;
 		// Handed to the next process: the turn goes on there, so its session is neither kept nor
 		// ended here, and nothing of its end is said or done here.
-		handedOver = chat.handingOver?.held === true;
+		handedOver = chat.handingOver?.held === true || !!adopted?.handedOn;
 		let kept = false;
 		try {
 			// A turn that failed, or whose link dropped under it, still leaves its open questions to the
@@ -4936,6 +4978,7 @@ async function run(
 		// A run that failed before the harness took the turn leaves its client told to abort it.
 		adopted.handed.abandon();
 		forgetHandedTurn(adopted.handed);
+		if (chat.taking === adopted) chat.taking = undefined;
 		adopted.done.resolve();
 	}
 	if (handedOver) {

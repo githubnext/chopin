@@ -265,7 +265,9 @@ again before every `start` and every `turn`, and every 5 minutes while the conne
 is attached. Once either is lost, or the document is archived or deleted, it
 sends `refused` with `access-revoked` and closes the connection with 4403; the turn
 that triggered the check fails. A GitHub outage during a periodic check leaves
-the connection open.
+the connection open. A process that is restarting checks nothing more from the moment it begins
+to stop, and refuses no connection with `access-revoked` even for a check that was already under
+way: it hands each attachment to the next process, which checks it again when the client resumes.
 
 The ownership also ends, without a grace period, when the browser sign-in it
 rests on ends or the document's Planner is reset. The server then sends
@@ -1592,6 +1594,11 @@ next process takes it back where the old one left it. Every `tools`, `part`, `ho
   handed over beside, ends in Chat with a notice that says why, each write it made with what it came
   to and every other call with how it was cut off. A process that is itself stopping answers no
   `resume` that names a turn, and writes the turn back into the hold for the process after it.
+- **Every restart after.** A turn taken back is handed over again at the next restart, and at
+  every one after. One a process restarts before it went on with (its client was sent `resumed`,
+  but nothing of it was applied yet) is handed over as it came, with a new `turn-handover` whose
+  `after` is the same cursor: the client keeps every frame after it, those it sent meanwhile
+  included, for the process that takes the turn back.
 
 Without the feature nothing changes: no frame carries `seq`, and a restart cuts the running turn
 off with a notice in Chat.
