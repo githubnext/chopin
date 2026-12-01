@@ -61,8 +61,11 @@ test("a run's launch is renewed before each deadline for as long as the run last
 	expect(log.swapped.length).toBeGreaterThanOrEqual(4);
 	expect(held.current().launch).toBe(log.swapped.at(-1)!);
 	expect(held.current().expiresAt).toBeGreaterThan(Date.now());
-	// Every launch but the one held now has been ended, each after the one that replaced it.
-	expect(log.ended).toEqual(["launch_0", ...log.swapped.slice(0, -1)]);
+	// Every launch but the one held now has been ended, in order, each once the one that replaced
+	// it has been held for a moment: only the one replaced last may still be waiting for that.
+	let replaced = ["launch_0", ...log.swapped.slice(0, -1)];
+	expect(log.ended).toEqual(replaced.slice(0, log.ended.length));
+	expect(log.ended.length).toBeGreaterThanOrEqual(replaced.length - 1);
 	expect(log.lost).toEqual([]);
 	expect(log.most).toBe(1);
 	await held.stop();
@@ -183,4 +186,35 @@ test("an account connected again before the launch held expires keeps the run go
 	await Bun.sleep(500);
 	expect(log.lost).toEqual([]);
 	expect(held.current().launch).toBe("launch_3");
+});
+
+test("a renewal missing a provider Chopin doesn't say it withheld, as when its account was removed, ends the run once the launch it holds ends", async () => {
+	let { held, log } = keeper(async asked => launch(asked, 10_000, ["openai"]), 200);
+	await Bun.sleep(120);
+	// The launch held still serves the agent until its deadline, and the narrower one is never used.
+	expect(log.lost).toEqual([]);
+	expect(log.swapped).toEqual([]);
+	expect(held.current().launch).toBe("launch_0");
+	await Bun.sleep(180);
+	expect(log.lost).toEqual([
+		"Chopin no longer gives this run anthropic, which its agent started with, so it stopped. "
+		+ "Connect the account again, then start it again.",
+	]);
+});
+
+test("a renewal Chopin answers with no launch at all is asked for again, and renewing goes on", async () => {
+	let { held, log } = keeper(async asked => asked === 1 ? undefined : launch(asked, 10_000), 100);
+	await Bun.sleep(250);
+	expect(log.asked).toBe(2);
+	expect(held.current().launch).toBe("launch_2");
+	expect(log.lost).toEqual([]);
+});
+
+test("a launch that arrives already expired, as when clocks disagree, is never asked for again at once", async () => {
+	let { log } = keeper(async asked => launch(asked, -60_000), 60);
+	await Bun.sleep(300);
+	// The first renewal comes at about 30 ms; after it, none sooner than the 20 ms retry apart.
+	expect(log.asked).toBeGreaterThanOrEqual(2);
+	expect(log.asked).toBeLessThanOrEqual(15);
+	expect(log.lost).toEqual([]);
 });

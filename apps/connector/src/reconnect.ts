@@ -12,6 +12,26 @@ export function backoff(attempt: number, random = Math.random) {
 	return Math.floor(random() * ceiling);
 }
 
+/** The longest a timer waits: longer ones fire at once. */
+const LONGEST_TIMER_MS = 2 ** 31 - 1;
+
+/**
+ * How long until a credential is renewed on schedule: `ms`, brought up to a tenth sooner so the
+ * renewals of runs started together spread out, and never under `floorMs`, so one that arrived
+ * expired or about to, as when clocks disagree, is not asked for again at once.
+ */
+export function renewalDelay(ms: number, floorMs: number, random = Math.random) {
+	return Math.min(Math.max(ms - Math.max(ms, 0) * 0.1 * random(), floorMs), LONGEST_TIMER_MS);
+}
+
+/**
+ * How long until a failed renewal is tried again: `ms`, stretched by up to a quarter so runs that
+ * failed together don't all ask again together.
+ */
+export function retryDelay(ms: number, random = Math.random) {
+	return Math.min(Math.max(ms, 0) * (1 + 0.25 * random()), LONGEST_TIMER_MS);
+}
+
 /** How long only `forgotten` refusals may last before the connector stops trying. */
 export const FORGET_MS = 120_000;
 
