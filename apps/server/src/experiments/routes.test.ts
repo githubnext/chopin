@@ -2819,6 +2819,32 @@ test("an investigation's GitHub tokens are revoked at GitHub once it is cancelle
 	expect(await revokedSoon(revoked, [running])).toEqual([running]);
 });
 
+test("a machine Chopin revokes by itself has every GitHub token it was handed revoked, its Planner's too", async () => {
+	let { app, revoked } = fakeApp();
+	let { alice, documentId, request, tool, pair, auth, storage } = await setup(undefined, { app });
+	let connection = await pair(alice.cookie);
+	let token = (body: Record<string, string>) =>
+		request(
+			"/api/connector/github-token",
+			{ repository: "org/repo", ...body },
+			undefined,
+			connection.machineToken,
+		).then(async response => (await response.json()).token as string);
+	let id = crypto.randomUUID();
+	await request(`/api/documents/${documentId}/experiments`, { id, brief: "Measure" }, alice.cookie);
+	await request(`/api/documents/${documentId}/experiments/${id}/run`, {}, alice.cookie);
+	text(await tool(connection.token, "claim_experiment", { id }));
+	let handed = [
+		await token({ purpose: "run", run: id }),
+		await token({ purpose: "planner", document: documentId }),
+	];
+	expect(handed.every(Boolean)).toBe(true);
+	// As when its owner is no longer admitted: no request of theirs disconnects it.
+	let machine = await storage.machines.get(connection.machine);
+	await auth.machines.revoke(connection.machine, machine!.userId);
+	expect(await revokedSoon(revoked, handed)).toEqual([...handed].sort());
+});
+
 test("a build's GitHub tokens are revoked at GitHub once it ends, and kept while it runs", async () => {
 	let { app, revoked } = fakeApp();
 	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();

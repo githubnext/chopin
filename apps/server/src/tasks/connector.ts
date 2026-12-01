@@ -638,22 +638,25 @@ export function implementationConnector(
 			}
 		},
 		/**
-		 * A machine was disconnected from Chopin (revoked, unpaired or its authorization gone): the
-		 * builds that waited for it end at once, and their slots with them.
+		 * A machine was disconnected from Chopin (revoked, unpaired or its authorization gone): every
+		 * build of it ends at once, and its slot with it: those that waited for it, and those it was
+		 * running, whatever their connection was doing, as one a blip had ended.
 		 */
 		async revoked(machineId: string) {
-			for (let { id } of await buildsOn(machineId)) {
+			let ids = new Set([...(await buildsOn(machineId)).map(row => row.id), ...tracked]);
+			for (let id of ids) {
+				if (!await documentExists(id).catch(() => false)) continue;
 				await withPlan(id, async plan => {
 					let build = plan.builds.at(-1);
-					if (build?.state !== "queued" || build.machineId !== machineId) return;
+					if (!build || !ACTIVE.has(build.state) || build.machineId !== machineId) return;
 					await reportBuild(plan, runner(build), build.connectionId, build.id, {
 						state: "failed",
-						error: MACHINE_GONE,
+						error: build.state === "queued" ? MACHINE_GONE : DISCONNECTED,
 					});
 					connections.release(id, machineId);
 					forget(id);
 				}).catch(error =>
-					console.error(`chopin: could not end the queued build of document ${id} -`, error)
+					console.error(`chopin: could not end the build of document ${id} -`, error)
 				);
 			}
 		},

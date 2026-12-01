@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { generateKeyPairSync } from "node:crypto";
+import { GitHubAppClient } from "../github/app";
 import { issuedTokens } from "./issued-tokens";
 
 /** Tokens kept as Chopin hands them out, with GitHub refusing to answer the first `failing` revocations. */
@@ -72,4 +74,42 @@ test("a token revoked on its own, as one minted for a run that ended meanwhile, 
 	tokens.ended("A");
 	await Bun.sleep(10);
 	expect(revoked).toEqual(["ghs_late"]);
+});
+
+test("a token GitHub says is revoked or unknown already, as when its machine revoked it first, is asked about once", async () => {
+	let { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+	for (let status of [401, 404]) {
+		let asked = 0;
+		let app = new GitHubAppClient({ id: "1", privateKey }, {
+			api: "https://api.github.test",
+			fetch: async () => {
+				asked++;
+				return new Response(null, { status });
+			},
+		});
+		let tokens = issuedTokens({
+			revoke: token => app.revoke(token),
+			live: async () => false,
+			retryMs: 5,
+		});
+		tokens.add({ token: "ghs_gone", expiresAt: hour(), machineId: "M_1", run: "A" });
+		tokens.ended("A");
+		await Bun.sleep(50);
+		expect(asked, String(status)).toBe(1);
+	}
+});
+
+test("a check revokes every token of a machine storage says is gone, its Planner's too, as when its end was never heard", async () => {
+	let revoked: string[] = [];
+	let tokens = issuedTokens({
+		revoke: async token => void revoked.push(token),
+		live: async () => true,
+		machineLive: async machineId => machineId !== "M_gone",
+	});
+	tokens.add({ token: "ghs_planner", expiresAt: hour(), machineId: "M_gone" });
+	tokens.add({ token: "ghs_run", expiresAt: hour(), machineId: "M_gone", run: "A" });
+	tokens.add({ token: "ghs_kept", expiresAt: hour(), machineId: "M_live" });
+	await tokens.check();
+	await Bun.sleep(10);
+	expect(revoked.sort()).toEqual(["ghs_planner", "ghs_run"]);
 });

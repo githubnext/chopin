@@ -2244,6 +2244,41 @@ test("a build waiting behind another repository's build names no title", async (
 	}
 });
 
+test("a machine disconnected from Chopin ends its running build at once, even one whose connection a blip had ended", async () => {
+	for (let how of ["its owner", "Chopin itself"] as const) {
+		let context = await setup();
+		let clock = clockFor(context);
+		try {
+			let { connection } = await running(context);
+			// A blip outlasts the connection, not the build's window.
+			await clock.advance(120_000);
+			await context.implementations.sweep();
+			expect(context.plan.builds.at(-1), how).toMatchObject({ state: "running" });
+			if (how === "its owner") {
+				let revoked = await context.call(
+					`/api/connector/machines/${connection.machine}/revoke`,
+					{},
+				);
+				expect(revoked.status, how).toBe(200);
+			} else {
+				// As when its owner is no longer admitted: Chopin revokes it without a request of theirs.
+				let machine = await context.storage.machines.get(connection.machine);
+				await context.auth.machines.revoke(connection.machine, machine!.userId);
+			}
+			for (let i = 0; i < 50 && context.plan.builds.at(-1)!.state === "running"; i++) {
+				await Bun.sleep(5);
+			}
+			expect(context.plan.builds.at(-1), how).toMatchObject({
+				state: "failed",
+				error: DISCONNECTED,
+			});
+		} finally {
+			setSystemTime();
+			await Plan.close(context.plan);
+		}
+	}
+});
+
 test("a machine disconnected from Chopin ends the builds that waited for it at once", async () => {
 	let context = await setup();
 	let [second] = await siblings(context, 1);
