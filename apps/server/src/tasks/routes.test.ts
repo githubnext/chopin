@@ -1736,22 +1736,74 @@ test("a running build whose machine never comes back from a blip ends as disconn
 	}
 });
 
-test("a build whose heartbeat stops while its machine stays connected says the agent stopped responding", async () => {
-	let context = await setup();
-	let connection = await paired(context);
-	let built = await (await context.call(context.path, {
-		planRevision: 0,
-		graphVersion: 1,
-		graphRevision: 1,
-	})).json();
-	await tool(context, connection.token, "claim_implementation_build", { id: built.id });
-	context.plan.builds.at(-1)!.expiresAt = Date.now() - 1;
-	await context.implementations.sweep();
-	expect(context.plan.builds.at(-1)).toMatchObject({
-		state: "failed",
-		error: "Your local agent stopped responding.",
-	});
-	await Plan.close(context.plan);
+test("a build whose heartbeat stops while its machine stays connected says the agent stopped responding, once the whole window has passed without one", async () => {
+	let context = await setup({ resumeMs: 120_000 });
+	let clock = clockFor(context);
+	try {
+		let { connection } = await running(context);
+		context.experiments.connections.stopWaiting();
+		let after = async (ms: number) => {
+			for (let left = ms; left > 0; left -= 30_000) {
+				await clock.advance(Math.min(left, 30_000));
+				// Its machine is heard from all along.
+				await tool(context, connection.token, "wait_for_work");
+				await context.implementations.sweep();
+			}
+			return context.plan.builds.at(-1)!;
+		};
+		// Its last heartbeat set it to expire a minute on; the window runs two minutes past that.
+		expect(await after(170_000)).toMatchObject({ state: "running" });
+		expect(await after(20_000)).toMatchObject({
+			state: "failed",
+			error: "Your local agent stopped responding.",
+		});
+	} finally {
+		setSystemTime();
+		await Plan.close(context.plan);
+	}
+});
+
+test("a build whose machine is heard from after a blip before its heartbeat is renewed is never ended for it, whichever the sweep sees first", async () => {
+	for (let first of ["poll", "agent"] as const) {
+		for (let sweepFirst of [true, false]) {
+			let context = await setup();
+			let clock = clockFor(context);
+			let which = `${first}, sweep ${sweepFirst ? "first" : "last"}`;
+			try {
+				let { connection, built, claim } = await running(context);
+				context.experiments.connections.stopWaiting();
+				// Out of reach for 70 seconds: the build's heartbeat lapsed and its connection went quiet.
+				await clock.advance(70_000);
+				// The first request back, on the connection it left, renews nothing of the build's.
+				if (first === "poll") await tool(context, connection.token, "wait_for_work");
+				else {
+					expect(
+						await tool(context, claim.runToken, "start_task", {
+							taskId: "first",
+							idempotencyKey: "start",
+						}, null),
+						which,
+					).toEqual({ state: "accepted" });
+				}
+				let heartbeat = async () =>
+					expect(
+						await tool(context, connection.token, "renew_implementation_build", {
+							id: built.id,
+							documentId: context.plan.id,
+						}),
+						which,
+					).toEqual({ accepted: true });
+				if (!sweepFirst) await heartbeat();
+				await context.implementations.sweep();
+				expect(context.plan.builds.at(-1), which).toMatchObject({ state: "running" });
+				if (sweepFirst) await heartbeat();
+				expect(context.plan.builds.at(-1), which).toMatchObject({ state: "running" });
+			} finally {
+				setSystemTime();
+				await Plan.close(context.plan);
+			}
+		}
+	}
 });
 
 test("a build report retried after its answer was lost lands once, and an invalid one is still refused", async () => {

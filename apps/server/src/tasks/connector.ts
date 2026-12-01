@@ -466,12 +466,10 @@ export function implementationConnector(
 			}
 			// Its machine may still come back after the restart and carry on with it.
 			if (resuming(build)) return;
-			// A machine this process stopped hearing from may come back from a blip and carry on with
-			// it; one still heard from whose agent went quiet is not waited for.
-			let held = connections.get(build.connectionId);
-			let heard = !!held && connections.fresh(held);
-			if (!heard && connections.known(build.connectionId) && reachable(build)) return;
-			if (connected && build.expiresAt > Date.now()) return;
+			// Ended only once no heartbeat came for the whole window its connector waits out while
+			// Chopin is out of reach, whatever else its connection says: after a blip, the machine's
+			// first request may come before the heartbeat that renews the build.
+			if (connections.known(build.connectionId) && reachable(build)) return;
 			// Say what happened: Chopin restarted since the build's connection opened, the machine is
 			// gone, or its agent went quiet while the machine stayed connected.
 			let error = connected
