@@ -53,8 +53,15 @@ function summary(child: ChannelRecord): ChildSummary {
 
 /** The one children failure whose text is written for the model. */
 export class UnknownChild extends Error {
-	constructor() {
-		super("no such child document of this document");
+	constructor(created?: string) {
+		super(
+			created
+				? `${created} is not nested in this document: it is a separate document this one created, `
+					+ "with its own Chat and Planner. Read it with `orchestrate` "
+					+ `${JSON.stringify({ operation: "read", target: created })}, and change it by sending `
+					+ "its Planner an `orchestrate` `instruct`."
+				: "no such child document nested in this document",
+		);
 	}
 }
 
@@ -98,6 +105,17 @@ function belongs(
 export function createChildDocuments(deps: ChildDocumentDeps): ChildDocuments {
 	let resolve = (childId: string) =>
 		resolveChild(deps.channels, deps.rootId, deps.repositoryId, childId);
+	/**
+	 * Refuses an id no child of this root has. A document this root created is no child, but a
+	 * model that has its id reaches for the child tools; it is told where that document is read.
+	 */
+	let unknown = async (childId: string): Promise<UnknownChild> => {
+		if (!isChannelId(childId)) return new UnknownChild();
+		let channel = await deps.channels.get(childId);
+		let created = !!channel && channel.createdFrom === deps.rootId && !channel.parentChannelId
+			&& channel.repositoryId === deps.repositoryId && !channel.archivedAt;
+		return new UnknownChild(created ? childId : undefined);
+	};
 	return {
 		async list() {
 			if (!await rootLive(deps.channels, deps.rootId, deps.repositoryId)) return [];
@@ -107,7 +125,7 @@ export function createChildDocuments(deps: ChildDocumentDeps): ChildDocuments {
 		},
 		resolve,
 		async open(childId, action) {
-			if (!await resolve(childId)) throw new UnknownChild();
+			if (!await resolve(childId)) throw await unknown(childId);
 			return deps.withChildPlan(childId, async plan => {
 				// Archive and delete take the same transition, so this answer holds for the action.
 				if (!await resolve(childId)) throw new UnknownChild();

@@ -46,7 +46,10 @@ function createRemoteHarness(): HarnessV1 & {
 	return createRemoteAdapter();
 }
 
-/** Each real harness shows the model `read_plan` and `read_child` as text; see `withModelOutput`. */
+/**
+ * Each real harness shows the model `read_plan`, `read_child` and `orchestrate` `read` as text;
+ * see `withModelOutput`.
+ */
 function reading<Settings>(
 	create: (settings: Settings) => HarnessV1 & { shutdown(): Promise<void>; steers?: Steers },
 ) {

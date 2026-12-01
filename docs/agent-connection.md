@@ -1119,7 +1119,7 @@ is not sent, and its `emit` throws, as it always did.
 
 ### Reading a large document
 
-`read_plan` and `read_child` host results, and MCP `read_document`'s text, are
+`read_plan`, `read_child` and `orchestrate` `read` host results, and MCP `read_document`'s text, are
 text a model can page through, not JSON: a short header (document, `url`,
 `revision`, size), the top-level blocks with their lines and digests, then the
 document's own lines, verbatim. One result carries at most 16,000 UTF-8 bytes in

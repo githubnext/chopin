@@ -350,15 +350,18 @@ Chopin's tools available to the Planner under every harness are:
 
 - Chopin document, question, relationship, and implementation-graph tools (with
   current plan-oriented tool names);
-- Chopin's child document tools (`list_children`, `read_child`, `edit_child`,
-  `anchor_child`), bound to the root document's own children and rechecked on
-  every call (owner access, parentage, repository, and archive state); `read_child`
-  [pages like `read_plan`](#reading-a-large-document). They are
+- Chopin's nested-document tools (`list_children`, `read_child`, `edit_child`,
+  `anchor_child`), bound to the documents nested in the root document (its
+  children) and rechecked on every call (owner access, parentage, repository,
+  and archive state); `read_child`
+  [pages like `read_plan`](#reading-a-large-document). Given the id of a
+  document the root created instead, they say it is a separate document and to
+  read it with `orchestrate` `read`. They are
   never offered to background jobs, and unexpected storage errors reach the
   model only as a generic message;
 - `create_document`, which makes new top-level documents for the person the turn
   is a request of (whose message drives it, or whose saved Decision answer it
-  hands over), and `orchestrate`, which opens, lists, reads
+  hands over), and `orchestrate`, which opens, lists, reads, reads
   decisions on, answers decisions on, instructs, builds, and indexes the
   documents this one created (see [Creating documents](#creating-documents));
   neither is offered to background jobs;
@@ -1689,20 +1692,20 @@ into one anonymous user voice.
 A host tool result reaches the model as one string, and a harness may keep only
 the head and tail of a long one: Atomic's MCP adapter keeps the first and last
 10 KiB of a result over 20 KiB of UTF-8 and drops the middle without a word.
-`read_plan`, `read_child` and MCP `read_document` therefore return Markdown with
+`read_plan`, `read_child`, `orchestrate` `read` and MCP `read_document` therefore return Markdown with
 real newlines, and one result never carries more than **16,000 UTF-8 bytes in
 all** (`READ_BYTES` in `apps/server/src/document-reading.ts`). The budget covers
 the header, the outline, the lists, the block listing, the source and the lines
 that say how to continue; nothing sits outside it. It is well under the 20 KiB
 Atomic keeps and the 50,000 characters a harness reads at once.
 
-`read_plan` and `read_child` still return their structured view as JSON, so a
+`read_plan`, `read_child` and `orchestrate` `read` still return their structured view as JSON, so a
 caller that runs the tool itself, or reads the result of a tool-run in the
 server, sees the whole document unchanged. The Copilot SDK, Atomic and the
 attached client show their model whatever a host tool returned, and the agent
 harness applies a tool's `toModelOutput` only to the messages it returns when a
 turn ends. `withModelOutput` (`apps/server/src/harness/model-output.ts`) wraps
-each real harness, so the result it hands the runtime for these two tools is the
+each real harness, so the result it hands the runtime for these reads is the
 text below, made from the same view. The harness the end-to-end suite fakes, and
 `HARNESS` values added later, see the JSON until they are wrapped. The `remote`
 harness sends the attached client the same text as `host-tool-result.output`.
@@ -2038,7 +2041,11 @@ message or by saving a Decision answer, may call it, that person's live browser
 login is rechecked for write access, and it is never offered to background jobs
 or child rooms. It reaches only
 unarchived top-level documents in the same repository whose stored `createdFrom`
-link (migration 054) points directly to this document (non-transitive).
+link (migration 054) points directly to this document (non-transitive). These are
+separate documents with their own Chat and Planner, not documents nested in this
+one, so the child tools never reach them: a child tool given one's id says to
+read it with `orchestrate` `read` and to change it through `instruct`, and says
+nothing more for any other id.
 
 Each call takes one `operation`:
 
@@ -2049,6 +2056,14 @@ Each call takes one `operation`:
   state (`working` while a turn runs, `idle` while a session or attached
   machine holds it, otherwise `stopped`), open Decisions count, and build state
   (`building`, `built`, `failed`, `stopped`, or `not built`).
+- **`read`** reads one created `target` (by `id` or `url`) exactly as
+  `read_plan` reads this document: its `revision`, addressable blocks,
+  decisions, accepted comments and source, with `target` naming it, paged with
+  `offset`, `limit` and `column` ([Reading a large document](#reading-a-large-document)).
+  It holds the document under the same hold its archive takes and refuses one
+  archived or deleted (`target-not-created`). It never writes: a created
+  document's own Planner and members edit it, so a change is asked for with
+  `instruct`.
 - **`decisions`** reads decisions across all or named (`targets`) created
   documents with optional `status` (`all`, a single status, or a non-empty list)
   and `origin` (`planner`, `conversation`, `human`) filters, returning each
@@ -2105,7 +2120,7 @@ document.
 **Limits:**
 
 - Documents created before `createdFrom` (migration 054) have no parent link,
-  so `orchestrate` cannot list, inspect, answer, instruct, build, or index them.
+  so `orchestrate` cannot list, read, inspect, answer, instruct, build, or index them.
 - The index table refreshes only when `open`, `list`, `answer`, `build`, or
   `index` runs; Chopin does not push status changes into the parent document
   automatically.

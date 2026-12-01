@@ -107,7 +107,7 @@ Every document has a permanent internal UUID used by APIs and storage, while bro
 
 - **From the browser:** creates the document with a starter heading (generated automatically if you leave the title blank).
 - **From MCP (`create_document` and `update_document`):** validates the brief, repository metadata, and Markdown structure before saving in one transaction. Repeating the same idempotency key returns the original document (or reports a conflict if the inputs differ).
-- **From the Planner (`create_document` and `orchestrate`):** uses the same validated creation flow inside a member's turn, inheriting the parent document's repository and recording which document created it.
+- **From the Planner (`create_document` and `orchestrate`):** uses the same validated creation flow inside a member's turn, inheriting the creating document's repository and recording which document created it. The new document is a separate top-level document, not one nested under the document that created it.
 - **From `/research`:** does not create a document while research is pending or failed. Only after the complete report validates does Chopin publish the child document and link it beneath its parent.
 
 ## Generated descriptions

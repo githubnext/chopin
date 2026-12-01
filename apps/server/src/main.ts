@@ -449,22 +449,22 @@ function withDocumentTransition<T>(channelId: string, action: () => Promise<T>):
 }
 
 /**
- * Hold a child's room open for a root Planner tool.
+ * Hold another document's room open for a Planner tool: a child's, or one its root created.
  *
- * The child's document transition serializes this with archive and delete; the
- * edit itself still queues behind the child's own browser batches through
+ * The document's transition serializes this with archive and delete; an edit
+ * itself still queues behind the document's own browser batches through
  * `Service.exclusive` inside the tool.
  */
-function withChildPlan<T>(
-	childId: string,
+function withHeldPlan<T>(
+	channelId: string,
 	action: (opened: Service.Plan) => Promise<T>,
 ): Promise<T> {
-	return withDocumentTransition(childId, async () => {
-		if (deletingChannels.has(childId) || archivingChannels.has(childId)) {
-			throw new Error("child document is unavailable");
+	return withDocumentTransition(channelId, async () => {
+		if (deletingChannels.has(channelId) || archivingChannels.has(channelId)) {
+			throw new Error("document is unavailable");
 		}
-		await Rooms.get(childId)?.closing;
-		let held = Rooms.hold(childId);
+		await Rooms.get(channelId)?.closing;
+		let held = Rooms.hold(channelId);
 		try {
 			return await action(await plan(held.room, server));
 		} finally {
@@ -962,7 +962,7 @@ function conversation(
 					repositoryId: repository.id,
 					channels: storage.channels,
 					server,
-					withChildPlan,
+					withChildPlan: withHeldPlan,
 				}),
 			}),
 		modelChoice: () => turnModel(modelChoices, room.id),
@@ -3055,6 +3055,7 @@ function createdDocuments(): OrchestrateDeps {
 	return {
 		...plannerDocuments(),
 		createdFrom: (sourceId, limit) => storage.channels.createdFrom(sourceId, limit),
+		holdPlan: withHeldPlan,
 		planner: plannerStateOf,
 		build: async channelId => {
 			let plan = Rooms.get(channelId)?.plan;

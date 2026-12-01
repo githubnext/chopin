@@ -154,7 +154,7 @@ export function childTarget(raw: unknown, name: string): {
 } {
 	let args = record(raw, `${name} arguments`);
 	if (typeof args.child !== "string" || !isChannelId(args.child)) {
-		fail("`child` must be a child document id returned by `list_children`.");
+		fail("`child` must be the id `list_children` gives a document nested in this one.");
 	}
 	let { child, ...rest } = args;
 	return { child: child as string, rest };

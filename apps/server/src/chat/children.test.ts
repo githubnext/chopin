@@ -75,7 +75,7 @@ test("open hands over a child room bound to the child's own plan and topic", asy
 test("open refuses a foreign child without opening its room", async () => {
 	let { children, foreign, opens } = await fixture();
 	await expect(children.open(foreign.id, async () => "opened")).rejects.toThrow(
-		"no such child document of this document",
+		"no such child document nested in this document",
 	);
 	expect(opens).toEqual([]);
 });
@@ -99,7 +99,7 @@ test("open rechecks after the child's transition is held, so a racing archive wi
 	let ran = false;
 	await expect(children.open(opened.channel.id, async () => {
 		ran = true;
-	})).rejects.toThrow("no such child document of this document");
+	})).rejects.toThrow("no such child document nested in this document");
 	expect(ran).toBe(false);
 });
 
@@ -149,7 +149,7 @@ test("a child whose stored repository differs from the root's is refused and nev
 	expect(await children.list()).toEqual([]);
 	expect(await children.resolve(opened.channel.id)).toBeUndefined();
 	await expect(children.open(opened.channel.id, async () => "opened")).rejects.toThrow(
-		"no such child document of this document",
+		"no such child document nested in this document",
 	);
 	expect(opens).toEqual([]);
 });

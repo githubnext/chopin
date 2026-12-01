@@ -375,12 +375,16 @@ export const documentTools = {
 	orchestrate: tool({
 		contextSchema: roomContext,
 		description: "Work with the documents this document created, each with its own Chat, "
-			+ "Decisions and Planner. `open` creates several at once, each exactly as "
+			+ "Decisions and Planner. They are separate documents, not nested in this one, so the "
+			+ "child tools do not reach them. `open` creates several at once, each exactly as "
 			+ "`create_document` would, remembered as created from this document. `list` gives each "
 			+ "one's link, whether its Planner is working, idle or stopped, its open Decisions and "
-			+ "its build. `decisions` reads decisions across created documents with optional "
-			+ "status/origin filters. `answer` settles one decision on a created `target` document "
-			+ "with revision fencing and an idempotencyKey, handing saved answers to that document's "
+			+ "its build. `read` reads one created `target` exactly as `read_plan` reads this one, in "
+			+ "parts with `offset`, `limit` and `column`; it never changes it, since its own Planner "
+			+ "and members edit it: ask for a change with `instruct`. `decisions` reads decisions "
+			+ "across created documents with optional status/origin filters. `answer` settles one "
+			+ "decision on a created `target` document with revision fencing and an idempotencyKey, "
+			+ "handing saved answers to that document's "
 			+ "Planner. `instruct` sends one instruction to their Planners, or only to `targets`, "
 			+ "as the person's message in each document's Chat: a stopped or idle Planner starts on "
 			+ "it; a turn no person asked for there is stopped, as Stop would, and the instruction "
@@ -408,6 +412,7 @@ export const documentTools = {
 					abortSignal,
 				);
 			}),
+		toModelOutput: readingModelOutput("orchestrate"),
 	}),
 
 	upload_plan_image: tool({

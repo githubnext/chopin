@@ -244,12 +244,13 @@ Refusal codes (`isError: true`): `child-document`, `implementation-active`, `rev
 
 ## Orchestrating created documents with `orchestrate`
 
-`orchestrate` manages a group of top-level documents that were created from a single umbrella document (`createdFrom`). It operates only on direct, unarchived, same-repository top-level documents created from `id` (never grandchildren, research child documents, archived documents, or documents from other repositories).
+`orchestrate` manages a group of top-level documents that were created from a single umbrella document (`createdFrom`). Each is a separate document with its own Chat and Planner, not a document nested in the umbrella. It operates only on direct, unarchived, same-repository top-level documents created from `id` (never documents those created in turn, documents nested in another such as published research, archived documents, or documents from other repositories).
 
 Pass `id` (the umbrella document's UUID or URL), `operation`, and that operation's fields:
 
 - `open`: create up to 20 linked top-level documents (`documents`, each with `idempotencyKey`, `title`, `brief`, `document`, and optional `instruction`) and refresh any existing index table. Not allowed under a launch MCP token.
 - `list`: list created documents with `id`, `title`, `url`, `planner` (`working` | `idle` | `stopped`), `openDecisions`, and `build` (`not built` | `building` | `built` | `failed` | `stopped`). Read access is enough.
+- `read`: read one created `target` document (by ID or URL) as the Planner reads a document: its `revision`, addressable `blocks`, `questions`, accepted `comments` and `source` in `structuredContent`, and the same as paged text in the result, with optional `offset`, `limit` and `column` and a `next:` call while more follows. It changes nothing. Read access is enough.
 - `decisions`: read decisions across all or selected (`targets`) created documents, with optional `status` (default `"all"`) and `origin` filters. Read access is enough.
 - `answer`: settle one decision on a created `target` document (`target`, `decisionId`, `revision`, `idempotencyKey`, plus answer fields) using the same rules as `answer_decision`.
 - `instruct`: send an `instruction` (up to 64 KiB) to all or selected (`targets`) created documents as the person's message. An idle or stopped Planner starts on it; a running turn no person asked for in that document is stopped as Stop would stop it and the instruction starts next (`interrupted: true`); a person's own request there, or an earlier instruction from the same document, finishes first, with the instruction right behind it (`queued: true`); a stopped turn that has not ended within 30 seconds leaves the instruction in place to start as soon as it does (`pending: true`, `reason: "interrupt-pending"`). It is never steered into a running turn.
@@ -264,11 +265,11 @@ Pass `id` (the umbrella document's UUID or URL), `operation`, and that operation
 }
 ```
 
-Any target not directly created from `id` is returned in `unknown` (or refused with `target-not-created` for `answer`).
+Any target not directly created from `id` is returned in `unknown` (or refused with `target-not-created` for `read` and `answer`, as is an archived one).
 
 Scoped launch tokens on paired machines:
 
-- A **Planner** launch token can access its own document, its direct child documents, and direct same-repository documents created from it, but cannot create new documents with `create_document` or `orchestrate open`.
+- A **Planner** launch token can access its own document, the documents nested directly in it, and direct same-repository documents created from it, but cannot create new documents with `create_document` or `orchestrate open`.
 - A **build/investigation run** launch token can access only its own document.
 
 ## Document URLs and IDs

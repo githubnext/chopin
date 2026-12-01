@@ -16,6 +16,7 @@ import { createBuildStarter } from "../tasks/start-build";
 import { openPlan } from "../testing/plan";
 import { hosted } from "./hosted";
 import { INDEX_HEADING } from "../agent/orchestrate-index";
+import { reading } from "../document-reading.test-fixtures";
 
 import type { HostedAuth } from "../auth/routes";
 import type {
@@ -250,12 +251,33 @@ describe("MCP orchestrate tool end-to-end", () => {
 			);
 			return await res.json() as {
 				result?: {
+					content?: Array<{ type: string; text: string }>;
 					structuredContent?: Record<string, unknown>;
 					isError?: boolean;
 				};
 				error?: { code: number; message: string };
 			};
 		};
+
+		let listed = await mcp(
+			new Request("https://chopin.test/mcp", {
+				method: "POST",
+				headers: { authorization: "Bearer alice", "content-type": "application/json" },
+				body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+			}),
+		);
+		let tool = ((await listed.json()) as {
+			result: {
+				tools: Array<
+					{ name: string; description: string; inputSchema: { properties: object } }
+				>;
+			};
+		}).result.tools.find(item => item.name === "orchestrate")!;
+		expect(tool.description).toContain("`read` reads one created `target` document's revision");
+		expect(tool.description).toContain("not one nested in it");
+		expect(Object.keys(tool.inputSchema.properties)).toEqual(
+			expect.arrayContaining(["target", "offset", "limit", "column"]),
+		);
 
 		// 1. open two created documents
 		let openedRes = await call({
@@ -370,6 +392,39 @@ describe("MCP orchestrate tool end-to-end", () => {
 				}),
 			]),
 		});
+		// read: one created document as the Planner's read_plan gives it, in parts, for a reader too
+		let read = await call({ id: source.id, operation: "read", target: authDoc.url });
+		expect(read.result?.isError).toBeUndefined();
+		expect(read.result?.structuredContent).toMatchObject({
+			ok: true,
+			operation: "read",
+			target: { id: authDoc.id, title: "Auth", url: authDoc.url },
+			document: { id: authDoc.id },
+			source: expect.stringContaining("Handle sign-in."),
+			questions: [{ id: authCardId, status: "open", questions: ["Which OAuth provider?"] }],
+		});
+		let part = await call({
+			id: source.id,
+			operation: "read",
+			target: authDoc.id,
+			offset: 1,
+			limit: 2,
+		});
+		let page = reading(part.result!.content![0]!.text);
+		expect(page.fields).toMatchObject({ document: authDoc.id, title: "Auth", url: authDoc.url });
+		expect(page.source).toBe("# Auth\n\n");
+		expect(page.next).toEqual({
+			id: source.id,
+			operation: "read",
+			target: authDoc.id,
+			offset: 3,
+		});
+		for (let target of [unrelated.id, grandchild.id]) {
+			let refused = await call({ id: source.id, operation: "read", target });
+			expect(refused.result?.isError).toBe(true);
+			expect(refused.result?.structuredContent).toMatchObject({ code: "target-not-created" });
+		}
+
 		// Pull-only caller refused for mutating operations
 		let pullAnswer = await call({
 			id: source.id,
@@ -484,5 +539,11 @@ describe("MCP orchestrate tool end-to-end", () => {
 		});
 		// Index refreshed automatically with building state!
 		expect(edit.source(opened.plan)).toContain("| building");
+
+		// An archived created document is no longer read.
+		await storage.channels.archive({ id: billingDoc.id, now: NOW, lease: opened.lease });
+		let archived = await call({ id: source.id, operation: "read", target: billingDoc.id });
+		expect(archived.result?.isError).toBe(true);
+		expect(archived.result?.structuredContent).toMatchObject({ code: "target-not-created" });
 	});
 });

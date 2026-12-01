@@ -757,17 +757,23 @@ instruction (posted as the creator's message, as `invoke_planner` does) hear of
 it.
 
 Each created document records its parent in `ChannelRecord.createdFrom`
-(migration 054; cleared when the parent is deleted, keeping the child). The
+(migration 054; cleared when the parent is deleted, keeping the document). The
 `orchestrate` abstraction (`apps/server/src/agent/orchestrate.ts`,
 `orchestrate-index.ts`) is offered both as a Planner host tool (under the same
 permissions as `create_document`) and as an MCP tool on `/mcp`, and
 reaches only unarchived top-level documents in the same repository whose
-`createdFrom` is this document:
+`createdFrom` is this document. Those are separate documents, not the ones nested
+in this one (`parentChannelId`, which the child tools reach); a child tool given
+one's id says to read it with `orchestrate` `read` (`UnknownChild` in
+`chat/children.ts`):
 
 - `open`: creates up to 20 documents at once, each with `create_document`
   semantics (forbidden under launch MCP tokens).
 - `list`: returns each created document's link, Planner state (`working`,
   `idle`, `stopped`), open Decisions count, and build state.
+- `read`: reads one created `target` as `read_plan` reads this document (the same
+  view, paged with `offset`, `limit` and `column`), under that document's archive
+  hold; it never writes, since a created document's own Planner and members edit it.
 - `decisions`: reads filtered decision snapshots and document-wide counts across
   all or named (`targets`) created documents (`readDecisions` in
   `apps/server/src/questions/read-decisions.ts`, shared with MCP `read_document`).
@@ -1009,8 +1015,8 @@ so merge ranges from all mounted editors before replacing a registry entry.
   in `HARNESS` shares.
 - A host tool's return value is what its model reads: the Copilot SDK, Atomic and an
   attached client show it as is, or as one line of JSON for an object, and `HarnessAgent`
-  applies a tool's `toModelOutput` only when a turn ends. `read_plan` and `read_child`
-  return their structured view, and each real harness in `harnesses.ts` is wrapped by
+  applies a tool's `toModelOutput` only when a turn ends. `read_plan`, `read_child` and
+  `orchestrate` `read` return their structured view, and each real harness in `harnesses.ts` is wrapped by
   `withModelOutput` so its model reads them as text of at most `READ_BYTES` bytes, paged
   with `next:`; Atomic's MCP adapter silently drops the middle of text over 20 KiB. A new
   `HARNESS` must be wrapped too.

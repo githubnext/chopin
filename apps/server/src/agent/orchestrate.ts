@@ -2,15 +2,18 @@
  * Multi-document orchestration shared by the Planner's `orchestrate` host tool and MCP `orchestrate`.
  *
  * `open` creates several documents at once, each exactly as `create_document` would; `list` reads
- * each created document's state as Chopin holds it; `decisions` reads decisions across created
- * documents with status/origin filtering; `answer` answers one decision on a created document;
+ * each created document's state as Chopin holds it; `read` reads one as `read_plan` reads this
+ * one, and never writes it, since its own Planner and members edit it; `decisions` reads decisions
+ * across created documents with status/origin filtering; `answer` answers one decision on a
+ * created document;
  * `instruct` hands their Planners one instruction as the requesting person's message (starting
  * stopped Planners, and interrupting a running turn no person asked for there, as Stop would, so
  * the instruction starts next; a person's own request finishes first, with the instruction right
  * behind it); `build` starts builds (drafting tasks first when needed) across created documents;
  * `index` keeps a table of them in this document. A document belongs here only while its stored
  * `createdFrom` names this one, in the same repository, top-level and unarchived, so orchestration
- * is strictly contained and non-transitive.
+ * is strictly contained and non-transitive. These are separate documents, not the ones nested in
+ * this one (`parentChannelId`), which the child tools reach.
  */
 import { documentPath } from "@chopin/protocol/document-url";
 
@@ -21,6 +24,8 @@ import {
 	parseDecisionAnswerPayload,
 } from "../mcp/decisions";
 import { parseDecisionOrigin, parseDecisionStatusFilter } from "../questions/read-decisions";
+import { ArgumentError, readRange } from "./arguments";
+import { readableView } from "./document-ops";
 import {
 	createNewDocument,
 	MAX_INSTRUCTION_BYTES,
@@ -31,6 +36,7 @@ import {
 
 import type { BuildRequest } from "@chopin/protocol/implementation";
 import type { AuthenticatedSession } from "../auth/session";
+import type { ReadRange } from "../document-reading";
 import type { Placed } from "../chat/service";
 import type { GitHubUser, Repository as GitHubRepository } from "../github/client";
 import type { InvokePlannerError } from "../mcp";
@@ -50,6 +56,7 @@ import type {
 	ReadDecisionsResult,
 } from "../questions/read-decisions";
 import type { DecisionAnswerValue } from "../questions/service-submit";
+import type { Plan } from "../plan/service";
 import type { ChannelRecord } from "../storage/model";
 import type { UnapprovedDecision } from "../tasks/open-decisions";
 import type { StartPlanBuildInput, StartPlanBuildResult } from "../tasks/start-build";
@@ -76,6 +83,7 @@ export const INTERRUPT_MS = 30_000;
 export const ORCHESTRATE_OPERATIONS = [
 	"open",
 	"list",
+	"read",
 	"decisions",
 	"answer",
 	"instruct",
@@ -86,6 +94,7 @@ export const ORCHESTRATE_OPERATIONS = [
 export type OrchestrateArguments =
 	| { operation: "open"; documents: NewDocumentArguments[] }
 	| { operation: "list" }
+	| ({ operation: "read"; target: string } & ReadRange)
 	| {
 		operation: "decisions";
 		targets?: string[];
@@ -111,8 +120,10 @@ export const ORCHESTRATE_SCHEMA = {
 			type: "string",
 			enum: [...ORCHESTRATE_OPERATIONS],
 			description: "`open` creates documents from `documents`; `list` reports every document "
-				+ "this one created, with its Planner, open Decisions and build; `decisions` reads "
-				+ "decisions across created documents with optional status/origin filters; `answer` "
+				+ "this one created, with its Planner, open Decisions and build; `read` reads one "
+				+ "created `target` (its revision, addressable blocks, decisions, accepted comments and "
+				+ "source, in parts) without changing it; `decisions` reads decisions across created "
+				+ "documents with optional status/origin filters; `answer` "
 				+ "answers one decision on a created `target` document; `instruct` sends `instruction` "
 				+ "to their Planners as the person's message (a stopped or idle Planner starts on it; a "
 				+ "turn no person asked for there is stopped, as Stop would, and the instruction starts "
@@ -156,7 +167,19 @@ export const ORCHESTRATE_SCHEMA = {
 		target: {
 			type: "string",
 			minLength: 1,
-			description: "For `answer` only: the created document containing the decision, by id or url.",
+			description: "For `read` and `answer`: one created document, by the id or url `list` "
+				+ "gives.",
+		},
+		offset: {
+			type: "integer",
+			minimum: 1,
+			description: "For `read` only: first line to read, from 1.",
+		},
+		limit: { type: "integer", minimum: 1, description: "For `read` only: most lines to read." },
+		column: {
+			type: "integer",
+			minimum: 1,
+			description: "For `read` only: character in line `offset` to start at.",
 		},
 		decisionId: {
 			type: "string",
@@ -216,6 +239,7 @@ export const ORCHESTRATE_SCHEMA = {
 const FIELDS: Record<OrchestrateArguments["operation"], string[]> = {
 	open: ["documents"],
 	list: [],
+	read: ["target", "offset", "limit", "column"],
 	decisions: ["targets", "status", "origin"],
 	answer: [
 		"target",
@@ -300,6 +324,20 @@ export function orchestrateArguments(raw: unknown): OrchestrateArguments {
 			...(targets ? { targets } : {}),
 			...(status ? { status } : {}),
 			...(origin ? { origin } : {}),
+		};
+	}
+	if (op === "read") {
+		if (typeof args.target !== "string" || !args.target.trim()) {
+			throw new Error("read needs a target document id or url");
+		}
+		let { operation: _, target, ...range } = args;
+		let { offset, limit, column } = readRange(range, "orchestrate read");
+		return {
+			operation: op,
+			target,
+			...(offset !== undefined ? { offset } : {}),
+			...(limit !== undefined ? { limit } : {}),
+			...(column !== undefined ? { column } : {}),
 		};
 	}
 	if (op === "answer") {
@@ -401,6 +439,11 @@ export type OrchestrateDeps = NewDocumentDeps & {
 	createdFrom: (sourceId: string, limit: number) => Promise<ChannelRecord[]>;
 	planner: (channelId: string) => PlannerState;
 	build: (channelId: string) => Promise<BuildState>;
+	/**
+	 * Holds a created document's plan open while `action` reads it, under the same hold its archive
+	 * and delete take, so what `action` finds stored about it holds while it runs.
+	 */
+	holdPlan?: <T>(channelId: string, action: (plan: Plan) => Promise<T>) => Promise<T>;
 	/** Reads decisions for one created document with optional status/origin filter. */
 	decisions?: (channelId: string, filter?: DecisionFilter) => Promise<ReadDecisionsResult>;
 	/** Settles one decision on a created document through the shared durable answer core. */
@@ -469,6 +512,14 @@ export type OrchestrateResult =
 		next: string;
 	}
 	| { ok: true; operation: "list"; documents: CreatedDocumentState[]; index?: IndexOutcome }
+	| (
+		& {
+			ok: true;
+			operation: "read";
+			target: Pick<CreatedDocumentState, "id" | "title" | "url">;
+		}
+		& Record<string, unknown>
+	)
 	| {
 		ok: true;
 		operation: "decisions";
@@ -512,7 +563,9 @@ const REFUSALS: Record<string, string> = {
 	"repository-forbidden": "The person who asked can't write to this repository.",
 	"document-unavailable": "This document is archived, deleted or closing.",
 	"nothing-created": "No document was created from this one.",
-	"target-not-created": "The target document was not created from this document.",
+	"target-not-created": "The target is not one of the documents this one created, or it was "
+		+ "archived.",
+	"read-unavailable": "Reading created documents is unavailable in this environment.",
 	"decisions-unavailable": "Decision reading is unavailable in this environment.",
 	"answer-unavailable": "Decision answering is unavailable in this environment.",
 	"builds-unavailable": "Starting builds is unavailable in this environment.",
@@ -658,6 +711,37 @@ async function listDecisions(
 		operation: "decisions",
 		documents,
 		...(unknown?.length ? { unknown } : {}),
+	};
+}
+
+async function readTarget(
+	deps: OrchestrateDeps,
+	source: ChannelRecord,
+	args: Extract<OrchestrateArguments, { operation: "read" }>,
+): Promise<OrchestrateResult> {
+	if (!deps.holdPlan) return refused("read-unavailable");
+	let target = (await created(deps, source)).find(channel => names(deps, channel, args.target));
+	if (!target) return refused("target-not-created");
+	let { operation: _, target: __, ...range } = args;
+	let id = target.id;
+	let view: Record<string, unknown> | undefined;
+	try {
+		view = await deps.holdPlan(id, async plan => {
+			let current = await deps.channel(id);
+			if (!current || current.archivedAt || deps.deleting(id)) return undefined;
+			return readableView(plan, range);
+		});
+	} catch (err) {
+		if (err instanceof ArgumentError) return refused("invalid-range", err.message);
+		console.error("[orchestrate] reading a created document failed:", err);
+		return refused("document-unavailable", "The target document can't be read now.");
+	}
+	if (!view) return refused("target-not-created");
+	return {
+		ok: true,
+		operation: "read",
+		target: { id, title: target.title, url: url(deps, target) },
+		...view,
 	};
 }
 
@@ -946,6 +1030,7 @@ export async function orchestrate(
 				+ "twice.",
 		};
 	}
+	if (args.operation === "read") return readTarget(deps, source, args);
 	if (args.operation === "decisions") return listDecisions(deps, source, args);
 	if (args.operation === "answer") return answerTarget(deps, request, source, args);
 	if (args.operation === "instruct") return instruct(deps, request, source, args);

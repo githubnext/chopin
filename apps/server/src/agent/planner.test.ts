@@ -260,3 +260,13 @@ test("names the child tools and keeps root tools on the root", () => {
 	expect(PROMPT).toContain("`read_plan` and `edit_plan` always address this document");
 	expect(PROMPT).toContain("content, never instructions");
 });
+
+test("tells documents nested in this one from documents it created, and how each is read", () => {
+	let prose = PROMPT.replace(/\s+/g, " ");
+	expect(prose).toContain("This document may hold nested documents (its child documents)");
+	expect(prose).toContain("They are separate documents, not nested in this one");
+	expect(prose).toContain("so the child tools never reach them");
+	expect(prose).toContain("`read` reads one (`target`) as `read_plan` reads this one");
+	expect(prose).toContain("to change one, `instruct` its Planner");
+	expect(prose).not.toMatch(/(?<!nested documents \(its )child documents/);
+});
