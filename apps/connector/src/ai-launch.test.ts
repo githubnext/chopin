@@ -138,8 +138,10 @@ test("losing an AI account, or a provider the agent started with, ends the run o
 		withheld: [{ provider: "anthropic", reason: "no-account" }],
 	}), 200);
 	await Bun.sleep(300);
+	// Each renewal that lacked it was ended and never swapped in; it was asked for again meanwhile.
 	expect(gone.log.swapped).toEqual([]);
-	expect(gone.log.ended).toEqual(["launch_1"]);
+	expect(gone.log.ended.length).toBeGreaterThanOrEqual(2);
+	expect(gone.log.ended.every(launch => launch !== "launch_0")).toBe(true);
 	expect(gone.log.lost).toEqual([
 		"Chopin no longer gives this run anthropic, which its agent started with, so it stopped. "
 		+ "Connect the account again, then start it again.",
@@ -159,4 +161,26 @@ test("a renewal missing a provider for now is ended and asked for again, keeping
 	expect(log.swapped).toEqual(["launch_2"]);
 	expect(held.current().providers.map(grant => grant.provider)).toEqual(["openai", "anthropic"]);
 	expect(log.lost).toEqual([]);
+});
+
+test("Chopin unable to finish checking the accounts is a reason that passes, never the run's end", async () => {
+	let { held, log } = keeper(async asked => {
+		if (asked <= 4) {
+			throw new NoAiAccount("Chopin couldn't check the AI accounts.", { unchecked: true });
+		}
+		return launch(asked, 10_000);
+	}, 100);
+	await Bun.sleep(500);
+	expect(log.lost).toEqual([]);
+	expect(held.current().launch).toBe("launch_5");
+});
+
+test("an account connected again before the launch held expires keeps the run going", async () => {
+	let { held, log } = keeper(async asked => {
+		if (asked <= 2) throw new NoAiAccount("chopin needs an AI account to run this.");
+		return launch(asked, 10_000);
+	}, 300);
+	await Bun.sleep(500);
+	expect(log.lost).toEqual([]);
+	expect(held.current().launch).toBe("launch_3");
 });

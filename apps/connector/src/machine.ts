@@ -587,6 +587,15 @@ export type RunAiLaunch = {
  */
 export class NoAiAccount extends Error {
 	override name = "NoAiAccount";
+	/**
+	 * Whether Chopin couldn't finish checking the person's accounts (Copilot or a sign-in couldn't be
+	 * asked), rather than finding none: asking again later may give them back.
+	 */
+	readonly unchecked: boolean;
+	constructor(message: string, options?: ErrorOptions & { unchecked?: boolean }) {
+		super(message, options);
+		this.unchecked = options?.unchecked ?? message === AI_ACCOUNT_UNCHECKED_RUN;
+	}
 }
 
 /**

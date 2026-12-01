@@ -45,9 +45,13 @@ test("a run's token Chopin refuses for now is asked for again, and its tools com
 			renewBeforeMs: 150,
 			refusedRetryMs: 100,
 		});
-		await waitFor(() => server.asked() >= 2 && !existsSync(file));
-		expect(existsSync(file)).toBe(false);
-		await waitFor(() => server.asked() >= 3 && existsSync(file));
+		await waitFor(() => server.asked() >= 2);
+		// The token held still works until it expires, so the tools keep working meanwhile.
+		expect((await readFile(file, "utf8")).trim()).toBe("chopin_mcp_1");
+		await waitFor(() => server.asked() >= 3);
+		await waitFor(async () =>
+			existsSync(file) && (await readFile(file, "utf8")).trim() === "chopin_mcp_3"
+		);
 		expect((await readFile(file, "utf8")).trim()).toBe("chopin_mcp_3");
 		await tokens.stop();
 	} finally {

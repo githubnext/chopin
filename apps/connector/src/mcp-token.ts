@@ -106,11 +106,12 @@ export async function mcpTokenFile(options: {
 					schedule(options.retryMs ?? RETRY_MS);
 				} else {
 					clearTimeout(timer);
-					await rm(file, { force: true });
 					let code = errorCode(error);
 					if (options.scheduled && !(code && OVER.has(code))) {
+						// The token held still works while it lasts; the next one is asked for later.
+						if (expires === undefined || Date.now() >= expires) await rm(file, { force: true });
 						schedule(options.refusedRetryMs ?? REFUSED_RETRY_MS);
-					}
+					} else await rm(file, { force: true });
 				}
 			}
 		})();

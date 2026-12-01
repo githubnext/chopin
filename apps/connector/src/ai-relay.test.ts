@@ -252,3 +252,23 @@ test("a launch past its deadline while the run renews it tells the agent to try 
 	});
 	expect(back.status).toBe(200);
 });
+
+test("an end Chopin's clock reaches just before the connector's is the deadline, and only an end well before it ends the run", async () => {
+	let upstream = chopin(path =>
+		path === "/api/v1/ai/launch" ? Response.json({ state: "ended" }) : refused("launch-ended")
+	);
+	let ended = 0;
+	// Chopin's clock runs a minute ahead: its deadline came while the connector's is still a minute off.
+	let near = relay().open(LAUNCH, grants(upstream.origin), () => ended++, Date.now() + 60_000);
+	let answer = await fetch(`${near.baseUrls.openai}/chat/completions`, {
+		method: "POST",
+		body: "{}",
+	});
+	expect(answer.status).toBe(503);
+	expect(ended).toBe(0);
+	// An end an hour before the deadline is a real end.
+	let far = relay().open(LAUNCH, grants(upstream.origin), () => ended++, Date.now() + 3_600_000);
+	let over = await fetch(`${far.baseUrls.openai}/chat/completions`, { method: "POST", body: "{}" });
+	expect(over.status).toBe(401);
+	expect(ended).toBe(1);
+});
