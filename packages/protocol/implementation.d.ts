@@ -174,10 +174,12 @@ export type ImplementationSnapshot = {
 	/** `build` is queued on a connection that starts it once its running prototype finishes. */
 	waitingForPrototype?: true;
 	/**
-	 * `build` is queued behind another document's build on the same agent; it starts when that
-	 * one finishes. `title` names the other document when it is known.
+	 * `build` is queued behind other documents' builds on the same agent, which runs as many builds
+	 * at once as its machine's builds at once allow; it starts when one of them finishes. `title`
+	 * names the other document when exactly one holds the agent and it is known, `ahead` counts the
+	 * builds queued on that agent before this one, and `running` the builds the agent holds now.
 	 */
-	waitingForDocument?: { title?: string };
+	waitingForDocument?: { title?: string; ahead?: number; running?: number };
 	/**
 	 * A one-click Build plan is waiting for its tasks: `by` (a user id) pressed it at `revision`.
 	 * It survives a reload, and any blocker that remains, until the build starts or is cancelled.
