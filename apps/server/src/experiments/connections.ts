@@ -496,20 +496,29 @@ export class Connections {
 		return slots;
 	}
 	/**
-	 * Forget a document's finished, deleted or unreachable build, on whichever machine it was, so it
-	 * cannot strand a slot. The builds waiting there take the slot it frees, earliest asked for first,
-	 * and their connections are woken to claim them.
+	 * Forget a document's finished, deleted or unreachable build so it cannot strand a slot: on the
+	 * machine it ran on, `machineId`, so a newer build of the document on another machine keeps its
+	 * place, or on any machine when that isn't known. The builds waiting there take the slot it
+	 * frees, earliest asked for first, and the machine is woken to claim them.
 	 */
-	release(documentId: string) {
-		this.#unplace(documentId);
+	release(documentId: string, machineId?: string) {
+		if (machineId === undefined) this.#unplace(documentId);
+		else this.#unplace(documentId, undefined, machineId);
+	}
+	/** The documents whose builds hold a slot or wait for one on a machine. */
+	machineDocuments(machineId: string): string[] {
+		let slots = this.#slots.get(machineId);
+		return slots
+			? [...slots.held, ...slots.waiting].map(value => value.documentId)
+			: [];
 	}
 	/**
-	 * Take a document's build off every machine but `keep`, as a document has one build at a time:
-	 * the slot it frees goes to what waits there.
+	 * Take a document's build off every machine but `keep`, or off `only`, as a document has one
+	 * build at a time: the slot it frees goes to what waits there.
 	 */
-	#unplace(documentId: string, keep?: string) {
+	#unplace(documentId: string, keep?: string, only?: string) {
 		for (let [machineId, slots] of this.#slots) {
-			if (machineId === keep) continue;
+			if (machineId === keep || only !== undefined && machineId !== only) continue;
 			let held = slots.held.filter(value => value.documentId !== documentId);
 			let waiting = slots.waiting.filter(value => value.documentId !== documentId);
 			if (held.length === slots.held.length && waiting.length === slots.waiting.length) continue;
@@ -571,8 +580,7 @@ export class Connections {
 			slots.held.push({ ...slots.waiting.shift()!, claimed: false });
 			started = true;
 		}
-		let newest = started ? this.newest(machineId) : undefined;
-		if (newest) this.wakeConnection(newest);
+		if (started) this.wakeMachine(machineId);
 	}
 	/** Remember the connection that last ran work for a document, to prefer it next time. */
 	use(documentId: string, connectionId: string) {

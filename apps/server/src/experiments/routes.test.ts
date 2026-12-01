@@ -60,14 +60,15 @@ const CURRENT = {
 function noBuilds(): ImplementationConnector {
 	let none: Pick<
 		ImplementationConnector,
-		"offers" | "busy" | "going" | "place" | "connected" | "disconnected"
+		"poll" | "busy" | "going" | "place" | "connected" | "disconnected" | "revoked"
 	> = {
-		offers: async () => [],
+		poll: async () => ({ offers: [], busy: false }),
 		busy: async () => false,
 		going: async () => [],
 		place: () => {},
 		connected: async () => {},
 		disconnected: async () => {},
+		revoked: async () => {},
 	};
 	return none as ImplementationConnector;
 }

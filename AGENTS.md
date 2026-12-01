@@ -878,8 +878,11 @@ claimed, `hold`; never assign one directly, or a newer build overtakes an older 
 once put unclaimed builds back at the head of the line and never touch a claimed one. Build and
 experiment claims share one admission lock per machine and check the machine's capacity and work
 inside it. A restart forgets every slot: `channels.building()` lists the documents whose builds
-are still going, so the starting process watches them, and a machine's new connection gets them
-back (`going`, then `place` right after `open`, before any request can take a slot).
+are still going and their machines, read once the process is ready (never on the hand-over path),
+and a machine's new connection gets its own back (`going`, then `place` right after `open`, before
+any request can take a slot); the sweep catches up with one that registered first. Release a slot
+on the build's own machine (`release(document, machineId)`), under the document's lock, so a newer
+build of the document keeps its place.
 
 An approved graph binds one plan revision, graph version, and graph revision.
 `start_implementation` atomically claims those values and locks the graph. Task,

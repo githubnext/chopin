@@ -351,6 +351,8 @@ export type RebuildConnections = {
 	/** Whether a connection's machine has a slot for another build. */
 	room: (connectionId: string) => boolean;
 	holding: (connectionId: string, documentId: string) => boolean;
+	/** The live connection a machine's connector polls on now. */
+	newest?: (machineId: string) => Connection | undefined;
 	/** Whether the connection may take `person`'s work on this document: their machine choice. */
 	allows?: (documentId: string, connection: Connection, person: string) => boolean;
 	/**
@@ -439,14 +441,22 @@ export async function queueRebuild(
 			&& (!options.automatic || connection.autoRun === true);
 		let free = (connection: Connection) =>
 			connections.room(connection.id) || connections.holding(connection.id, plan.id);
-		// Their favorite shared machine, where it can take the work, is what Automatic now prefers.
+		// The connection each machine's connector polls on now, which is the one that claims work.
+		let current = (connection: Connection | undefined) => {
+			let newest = connection && connections.newest?.(connection.machineId);
+			return newest && serves(newest, live.repositoryId) ? newest : connection;
+		};
+		// Their favorite shared machine, where it can take the work, is what Automatic now prefers;
+		// then the machine the first build ran on, whichever of its connections is live now.
+		let first = original?.machineId && connections.newest?.(original.machineId);
 		let order = [
 			...options.automatic
 				? []
 				: connections.favoriteShared?.(live.repositoryId, owner, plan.id) ?? [],
 			original && connections.get(original.connectionId),
+			first && serves(first, live.repositoryId) ? first : undefined,
 			...connections.list(live.repositoryId, owner),
-		].filter(usable);
+		].map(current).filter(usable);
 		let connection = order.find(free) ?? (options.automatic ? undefined : order[0]);
 		if (!original || !connection) return { kind: "unavailable" };
 		// The history keeps at most 100 builds. Rebuilds that already ended give way, oldest first, so

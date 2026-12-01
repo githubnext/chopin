@@ -3052,6 +3052,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// Storage forgets a revoked machine's choices with it.
 		if (code === undefined) connections.unchoose(machineId);
 		for (let connection of live) await interrupt(connection);
+		// Builds that waited for it won't start: they end now rather than after its connector's window.
+		await options.implementations?.()?.revoked(machineId);
 	}
 	/**
 	 * The limits a connection was last told its owner saved for its machine's agents, so a poll that
@@ -3444,24 +3446,23 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				}
 				value = { ...control ?? { waiting: true }, ...told(connection, machine) };
 			} else if (name === "wait_for_work") {
-				// A build in an archived document is never offered; the sweep ends it.
-				let build = async () => {
-					for (let offered of await implementation!.offers(connection)) {
+				let queued = async () => {
+					let poll = await implementation!.poll(connection);
+					// A build in an archived document is never offered; the sweep ends it.
+					for (let offered of poll.offers) {
 						let channel = await auth.storage.channels.get(offered.documentId);
 						if (channel && !channel.archivedAt) return offered;
 					}
+					// An experiment runs alone on its machine: none while a build holds a slot there or
+					// another experiment runs, which would refuse its claim.
+					if (poll.busy || (await machineWork(connection, ["running", "publishing"])).length) {
+						return;
+					}
+					return (await work(connection, ["queued"])).map(item => ({
+						id: item.id,
+						kind: "experiment",
+					}))[0];
 				};
-				// An experiment runs alone on its machine: none while a build holds a slot there or another
-				// experiment runs, which would refuse its claim.
-				let experiment = async () =>
-					await implementation!.busy(connection)
-						|| (await machineWork(connection, ["running", "publishing"])).length
-						? undefined
-						: (await work(connection, ["queued"])).map(item => ({
-							id: item.id,
-							kind: "experiment",
-						}))[0];
-				let queued = async () => await build() ?? await experiment();
 				let offered = await queued();
 				if (!offered && !untold(connection, machine)) {
 					await connections.wait(connection, request.signal, wakes);
@@ -3476,13 +3477,18 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				try {
 					channel = documentId ? await target(caller, connection, documentId) : undefined;
 				} catch (error) {
-					// Archived since it was offered: the build never starts, and the connector moves on.
 					if (
 						name !== "claim_implementation_build" || !documentId
-						|| !(error instanceof ExperimentError && error.code === "document-archived")
+						|| !(error instanceof ExperimentError)
 					) throw error;
-					await implementation.archived(documentId);
-					fail("invalid-state", ARCHIVED);
+					// Archived since it was offered: the build never starts, and the connector moves on.
+					if (error.code === "document-archived") {
+						await implementation.archived(documentId);
+						fail("invalid-state", ARCHIVED);
+					}
+					// Gone, or no longer the machine's to build: that work alone is refused, with the code
+					// even an older connector moves on from.
+					fail("invalid-state", error.message);
 				}
 				if (name === "claim_implementation_build") {
 					value = await admitting(connection, async () => {

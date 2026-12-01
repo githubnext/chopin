@@ -4574,11 +4574,6 @@ try {
 		});
 	}
 	await timed("experiments", () => experiments!.service.recover(true));
-	// A build still waiting for a slot on its machine was never claimed, so nothing else brings it
-	// back: watched from the start, it moves to its machine's connection as that one registers.
-	await timed("builds", async () => {
-		for (let id of await storage.channels.building()) implementations?.track(id);
-	});
 	server = listening ??= listen();
 	experimentTimer = setInterval(() => {
 		void experiments!.sweep().catch(error =>
@@ -4595,6 +4590,16 @@ try {
 		console.error(`chopin: ${index} does not exist, so this process stays not ready`);
 	} else {
 		readiness.started();
+		// A build still waiting for a slot on its machine was never claimed, so nothing else brings it
+		// back: watched from here, it moves to its machine's connection as that one registers, or
+		// with the sweep for a machine that registered first. Off the readiness path, as a long scan
+		// must not hold a hand-over.
+		void storage.channels.building().then(
+			found => {
+				for (let { id, machineId } of found) implementations?.track(id, machineId);
+			},
+			err => console.error("chopin: could not read the documents with a build still going -", err),
+		);
 		// Off the readiness path: a message an earlier release held is left as an ordinary one.
 		void retireHeldMessages().catch(err =>
 			console.error("chopin: could not close the messages an earlier release held -", err)

@@ -520,17 +520,22 @@ export class MemoryStorage implements StorageAdapter {
 		scan: (repositoryId, limit, after, includeArchived) =>
 			this.#scanChannels(repositoryId, limit, after, includeArchived),
 		unansweredDecisions: repositoryId => Promise.resolve(this.#unansweredDecisions(repositoryId)),
-		building: () =>
-			Promise.resolve(
-				[...this.#channels.values()].filter(channel => {
-					if (channel.parentChannelId) return false;
-					let builds = (this.#sidecars.get(channel.id) as { builds?: unknown } | null)?.builds;
-					let state = Array.isArray(builds)
-						? (builds.at(-1) as { state?: unknown } | undefined)?.state
-						: undefined;
-					return state === "queued" || state === "starting" || state === "running";
-				}).map(channel => channel.id).toSorted(),
-			),
+		building: () => {
+			let found: Array<{ id: string; machineId?: string }> = [];
+			for (let channel of this.#channels.values()) {
+				if (channel.parentChannelId) continue;
+				let builds = (this.#sidecars.get(channel.id) as { builds?: unknown } | null)?.builds;
+				let latest = Array.isArray(builds)
+					? builds.at(-1) as { state?: unknown; machineId?: unknown } | undefined
+					: undefined;
+				if (!["queued", "starting", "running"].includes(latest?.state as string)) continue;
+				found.push({
+					id: channel.id,
+					...(typeof latest?.machineId === "string" ? { machineId: latest.machineId } : {}),
+				});
+			}
+			return Promise.resolve(found.toSorted((a, b) => a.id.localeCompare(b.id)));
+		},
 		unansweredDecisionCounts: (repositoryId, channelIds) =>
 			Promise.resolve(this.#unansweredDecisionCounts(repositoryId, channelIds)),
 		claimAgentOwner: (channelId, sessionId, now) =>
