@@ -721,12 +721,14 @@ function scripted(claim: Tool = args => ({ claimed: args.id })) {
 /** Runs a test ends or fails one by one, by the id each was claimed with. */
 function runs() {
 	let going = new Map<string, PromiseWithResolvers<void>>();
+	let links = new Map<string, { call(name: string, args: Record<string, unknown>): unknown }>();
 	let most = 0;
 	return {
-		async run(_api: unknown, _kind: unknown, claim: unknown) {
+		async run(api: unknown, _kind: unknown, claim: unknown) {
 			let id = (claim as { claimed: string }).claimed;
 			let gate = Promise.withResolvers<void>();
 			going.set(id, gate);
+			links.set(id, api as { call(name: string, args: Record<string, unknown>): unknown });
 			most = Math.max(most, going.size);
 			try {
 				await gate.promise;
@@ -734,6 +736,8 @@ function runs() {
 				going.delete(id);
 			}
 		},
+		/** A report the run sends, as its heartbeat does. */
+		report: (id: string) => links.get(id)!.call("renew_implementation_build", { id }),
 		end: (id: string) => going.get(id)!.resolve(),
 		fail: (id: string, error: unknown) => going.get(id)!.reject(error),
 		going: () => [...going.keys()],
@@ -754,23 +758,30 @@ test("builds run side by side, as many as the machine runs at once, and the next
 	let chopin = scripted();
 	let work = runs();
 	let abort = new AbortController();
+	let waits: number[] = [];
 	let serving = serveWork({
 		connect: async () => chopin.api,
 		signal: abort.signal,
 		output: terminal().output,
 		builds: () => 2,
 		run: work.run,
+		async sleep(ms, signal) {
+			waits.push(ms);
+			await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+		},
 	});
 	for (let id of ["b1", "b2", "b3"]) chopin.offer(build(id, `doc-${id}`));
-	await until(() => work.going().length === 2);
-	await Bun.sleep(20);
-	// Full, so nothing more is asked for.
-	expect(chopin.polls()).toBe(2);
+	await until(() => work.going().length === 2 && waits.length === 1);
+	// Full: the third build offered is left, and asked for again once one ends.
 	expect(chopin.claimed()).toEqual([
 		{ id: "b1", documentId: "doc-b1" },
 		{ id: "b2", documentId: "doc-b2" },
 	]);
+	expect(waits).toEqual([1000]);
+	expect(chopin.polls()).toBe(3);
 	work.end("b1");
+	await until(() => chopin.polls() === 4);
+	chopin.offer(build("b3", "doc-b3"));
 	await until(() => work.going().includes("b3"));
 	expect(work.going()).toEqual(["b2", "b3"]);
 	expect(work.most()).toBe(2);
@@ -798,6 +809,7 @@ test("a claim names the document only when Chopin's offer did, and never for an 
 	await until(() => work.going().length === 2);
 	work.end("b1");
 	work.end("b2");
+	await until(() => work.going().length === 0);
 	chopin.offer({ id: "e1", kind: "experiment", documentId: "doc-e1" });
 	await until(() => work.going().includes("e1"));
 	abort.abort();
@@ -819,12 +831,17 @@ test("an investigation or prototype runs alone, whatever the machine's builds at
 		run: work.run,
 	});
 	chopin.offer({ id: "e1", kind: "experiment" });
-	await until(() => work.going().includes("e1"));
+	await until(() => work.going().includes("e1") && chopin.polls() === 2);
+	// The poll that waits beside it brings a build, which is left until the investigation ends.
+	chopin.offer(build("b1", "doc-1"));
 	await Bun.sleep(20);
-	expect(chopin.polls()).toBe(1);
+	expect(chopin.claimed()).toEqual([{ id: "e1" }]);
 	work.end("e1");
-	await until(() => chopin.polls() === 2);
+	await until(() => chopin.polls() === 3);
+	chopin.offer(build("b1", "doc-1"));
+	await until(() => work.going().includes("b1"));
 	abort.abort();
+	work.end("b1");
 	await serving;
 });
 
@@ -886,7 +903,7 @@ test("fewer builds at once only stops new claims, and work offered after the dro
 	await serving;
 });
 
-test("more builds at once, heard on the Planner poll, starts the next claim at once", async () => {
+test("more builds at once, heard on the Planner poll, is used on the next offer", async () => {
 	let chopin = scripted();
 	let work = runs();
 	let abort = new AbortController();
@@ -903,19 +920,79 @@ test("more builds at once, heard on the Planner poll, starts the next claim at o
 		},
 	});
 	chopin.offer(build("b1", "doc-1"));
-	await until(() => work.going().includes("b1"));
-	await Bun.sleep(20);
-	expect(chopin.polls()).toBe(1);
+	await until(() => work.going().includes("b1") && chopin.polls() === 2);
 	await until(() =>
 		chopin.calls.some(([name, args]) => name === "wait_for_work" && !!args.planners)
 	);
 	chopin.tell({ waiting: true, resources: { builds: 2 } });
-	await until(() => chopin.polls() === 2);
+	await until(() => slots === 2);
 	// Every answer brings what is saved now.
 	chopin.offer({ ...build("b2", "doc-2"), resources: { builds: 2 } });
 	await until(() => work.going().length === 2);
 	abort.abort();
 	work.end("b1");
+	work.end("b2");
+	await serving;
+});
+
+test("a full machine keeps one poll out, so a raised count saved in Chopin starts the next build", async () => {
+	let chopin = scripted();
+	let work = runs();
+	let abort = new AbortController();
+	let slots = 1;
+	let serving = serveWork({
+		connect: async () => chopin.api,
+		signal: abort.signal,
+		output: terminal().output,
+		builds: () => slots,
+		run: work.run,
+		limits(saved) {
+			slots = saved.builds ?? 1;
+		},
+	});
+	chopin.offer({ ...build("b1", "doc-1"), resources: {} });
+	await until(() => work.going().includes("b1") && chopin.polls() === 2);
+	// Its owner raises it: the poll out answers with what is saved now, and the next asks again.
+	chopin.offer({ waiting: true, resources: { builds: 2 } });
+	await until(() => chopin.polls() === 3);
+	expect(slots).toBe(2);
+	chopin.offer({ ...build("b2", "doc-2"), resources: { builds: 2 } });
+	await until(() => work.going().length === 2);
+	expect(chopin.claimed().map(args => args.id)).toEqual(["b1", "b2"]);
+	abort.abort();
+	work.end("b1");
+	work.end("b2");
+	await serving;
+});
+
+test("a full machine offered work it can't take waits longer each time before asking again", async () => {
+	let chopin = scripted();
+	let work = runs();
+	let abort = new AbortController();
+	let waits: number[] = [];
+	let serving = serveWork({
+		connect: async () => chopin.api,
+		signal: abort.signal,
+		output: terminal().output,
+		builds: () => 1,
+		run: work.run,
+		async sleep(ms) {
+			waits.push(ms);
+		},
+	});
+	chopin.offer(build("b1", "doc-1"));
+	// Chopin holds one more than the machine runs, as before the next request reports the count.
+	for (let offer = 0; offer < 6; offer++) chopin.offer(build("b2", "doc-2"));
+	chopin.offer({ waiting: true });
+	chopin.offer(build("b2", "doc-2"));
+	await until(() => waits.length === 7);
+	expect(waits).toEqual([1000, 2000, 4000, 8000, 16_000, 30_000, 1000]);
+	expect(chopin.claimed().map(args => args.id)).toEqual(["b1"]);
+	work.end("b1");
+	await until(() => chopin.polls() === 10);
+	chopin.offer(build("b2", "doc-2"));
+	await until(() => work.going().includes("b2"));
+	abort.abort();
 	work.end("b2");
 	await serving;
 });
@@ -999,7 +1076,7 @@ test("a refused claim waits longer each time in a row, and a claim that lands st
 	await serving;
 });
 
-test("a poll that fails while runs go on is asked again on the connection their reports make, never one beside it", async () => {
+test("a poll that fails while runs go on waits for their reports to make the connection again, and never makes one beside it", async () => {
 	let chopin = scripted();
 	let work = runs();
 	let abort = new AbortController();
@@ -1019,9 +1096,15 @@ test("a poll that fails while runs go on is asked again on the connection their 
 	chopin.offer(build("b1", "doc-1"));
 	await until(() => work.going().includes("b1") && chopin.polls() === 2);
 	chopin.offer(new ConnectorError("unavailable", "Chopin is restarting.", 503));
+	await Bun.sleep(30);
+	// The poll waits for the run's next report, which registers this machine again.
+	expect(connects).toBe(1);
+	expect(chopin.polls()).toBe(2);
+	await work.report("b1");
 	await until(() => chopin.polls() === 3);
 	expect(connects).toBe(2);
 	expect(text()).toContain("Lost the connection to Chopin during a run (unavailable)");
+	expect(text()).toContain("Registered this machine with Chopin again; the run goes on.");
 	expect(text()).not.toContain("Reconnecting");
 	chopin.offer(build("b2", "doc-2"));
 	await until(() => work.going().length === 2);

@@ -76,8 +76,9 @@ export type StatusReport = {
 		/** The documents, by URL, whose Planners it runs because they chose this machine in Chopin. */
 		chosenPlanners?: string[];
 		/**
-		 * The latest failure to start of its agent and of each Planner backend, while it runs:
-		 * `kind` (`agent` or `planner`), `document` for a Planner, `how` it ended (`exit 127`,
+		 * The latest failure to start of each run's agent and of each Planner backend, while it runs:
+		 * `kind` (`agent` or `planner`), `document` for a Planner, `run` for a run's agent where the
+		 * connector names it, `how` it ended (`exit 127`,
 		 * `signal SIGKILL`), the first line of its `stderr`, `at` and the Planner's `retryAt`; or
 		 * for a Planner Chopin refused for good, `stopped` with the refusal as `how`.
 		 */
@@ -405,9 +406,14 @@ export function formatStatus(report: StatusReport, now = Date.now()) {
 	}[machine.check];
 	let held = report.connectors.flatMap(item => {
 		let failures = item.failures ?? [];
-		let agent = failures.find(failure => failure.kind === "agent");
+		// The latest of the runs' agents that failed to start.
+		let agent = failures.filter(failure =>
+			failure.kind === "agent"
+		).sort((a, b) => Date.parse(b.at) - Date.parse(a.at))[0];
 		let planner = (document: string) =>
-			failures.find(failure => failure.kind === "planner" && failure.document === document);
+			failures.find(failure =>
+				failure.kind === "planner" && failure.document === document
+			);
 		return item.running
 			? [
 				`running${item.checkout ? ` for ${item.checkout}` : ""} (pid ${item.pid}${
