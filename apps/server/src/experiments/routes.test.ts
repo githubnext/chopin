@@ -56,6 +56,22 @@ const CURRENT = {
 	...MICROVMS,
 };
 
+/** The build connector of a server with no builds anywhere, for tests of the polls alone. */
+function noBuilds(): ImplementationConnector {
+	let none: Pick<
+		ImplementationConnector,
+		"offers" | "busy" | "going" | "place" | "connected" | "disconnected"
+	> = {
+		offers: async () => [],
+		busy: async () => false,
+		going: async () => [],
+		place: () => {},
+		connected: async () => {},
+		disconnected: async () => {},
+	};
+	return none as ImplementationConnector;
+}
+
 async function setup(
 	shared?: { storage: MemoryStorage; lease: unknown },
 	{ durable = true, origin = "https://chopin.test", ...extra }: {
@@ -683,13 +699,7 @@ test(
 	async () => {
 		// The routes' long poll asks the implementation connector first; this server has no builds.
 		let builds = {
-			implementations: () =>
-				({
-					offers: async () => [],
-					busy: async () => false,
-					connected: async () => {},
-					disconnected: async () => {},
-				}) as unknown as ImplementationConnector,
+			implementations: noBuilds,
 		};
 		let first = await setup(undefined, builds);
 		let paired = await first.pair(first.alice.cookie);
@@ -874,13 +884,7 @@ test("a connection tells the owner its machine's host, platform and agent", asyn
 test("a machine's connector reports its size, and the limits its owner saves reach its polls at once", async () => {
 	// No build ever waits: only the poll's answers are looked at.
 	let { alice, bob, request, pair } = await setup(undefined, {
-		implementations: () =>
-			({
-				offers: async () => [],
-				connected: async () => {},
-				busy: async () => false,
-				disconnected: async () => {},
-			}) as never,
+		implementations: noBuilds,
 	});
 	let paired = await pair(alice.cookie);
 	let listed = async (cookie = alice.cookie) =>
@@ -1022,13 +1026,7 @@ test("a machine's connector reports its size, and the limits its owner saves rea
 
 test("the owner sizes each Planner and each build apart, by the named sizes its host could ever give, kept above lower limits for its connector to hold them to", async () => {
 	let { alice, bob, request, pair } = await setup(undefined, {
-		implementations: () =>
-			({
-				offers: async () => [],
-				connected: async () => {},
-				busy: async () => false,
-				disconnected: async () => {},
-			}) as never,
+		implementations: noBuilds,
 	});
 	let paired = await pair(alice.cookie);
 	let listed = async (cookie = alice.cookie) =>
@@ -1146,12 +1144,7 @@ test("the owner sizes each Planner and each build apart, by the named sizes its 
 
 test("the owner saves how many builds the machine runs at once, 1 to 16 or Auto, and its connector says how many it runs", async () => {
 	let { alice, bob, request, pair } = await setup(undefined, {
-		implementations: () =>
-			({
-				waiting: async () => undefined,
-				busy: async () => false,
-				disconnected: async () => {},
-			}) as never,
+		implementations: noBuilds,
 	});
 	let paired = await pair(alice.cookie);
 	let listed = async (cookie = alice.cookie) =>
@@ -1225,13 +1218,7 @@ test("the owner saves how many builds the machine runs at once, 1 to 16 or Auto,
 
 test("only a connector's own requests say what its machine has, a report storage can't keep fails no call, and a save just before a poll waits still reaches it", async () => {
 	let { alice, request, pair, storage, runtime, documentId } = await setup(undefined, {
-		implementations: () =>
-			({
-				offers: async () => [],
-				connected: async () => {},
-				busy: async () => false,
-				disconnected: async () => {},
-			}) as never,
+		implementations: noBuilds,
 	});
 	let paired = await pair(alice.cookie);
 	let host = { processors: 12, memoryMib: 31_890, multiVcpu: false };
@@ -2727,6 +2714,8 @@ test("a build's token goes only to the build's machine, for whoever asked for it
 		implementations: () =>
 			({
 				build: async (document: string, id: string) => builds.get(`${document} ${id}`),
+				going: async () => [],
+				place: () => {},
 				connected: async () => {},
 			}) as unknown as ImplementationConnector,
 	});
@@ -2970,6 +2959,8 @@ test("a build's AI launch is for whoever asked for it, on the build's machine an
 		implementations: () =>
 			({
 				build: async (document: string, id: string) => builds.get(`${document} ${id}`),
+				going: async () => [],
+				place: () => {},
 				connected: async () => {},
 			}) as unknown as ImplementationConnector,
 	};
@@ -3049,6 +3040,8 @@ test("a build whose launch would be given no provider is refused before its agen
 		implementations: () =>
 			({
 				build: async (document: string, id: string) => builds.get(`${document} ${id}`),
+				going: async () => [],
+				place: () => {},
 				connected: async () => {},
 			}) as unknown as ImplementationConnector,
 	});
@@ -3091,6 +3084,8 @@ test("a build's MCP token acts as whoever asked for it, on the build's machine, 
 		implementations: () =>
 			({
 				build: async (document: string, id: string) => builds.get(`${document} ${id}`),
+				going: async () => [],
+				place: () => {},
 				connected: async () => {},
 			}) as unknown as ImplementationConnector,
 	});
@@ -3423,6 +3418,8 @@ test("a connector that would run agents outside a microVM is handed no AI launch
 		implementations: () =>
 			({
 				build: async (document: string, id: string) => builds.get(`${document} ${id}`),
+				going: async () => [],
+				place: () => {},
 				connected: async () => {},
 			}) as unknown as ImplementationConnector,
 	});
