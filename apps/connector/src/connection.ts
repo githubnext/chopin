@@ -343,9 +343,12 @@ export async function serveWork(options: {
 			}
 		},
 	};
+	/** Whether Chopin answered a poll or a claim on the connection made last. */
+	let answered = false;
 	while (!signal.aborted) {
 		let api: Api | undefined;
 		try {
+			answered = false;
 			api = current = await open(signal);
 			if (failures) output.reconnected();
 			failures = 0;
@@ -363,6 +366,7 @@ export async function serveWork(options: {
 				ask,
 				heard,
 				unanswered,
+				answered: () => void (answered = true),
 				classify,
 				sleep,
 			});
@@ -403,12 +407,20 @@ export async function serveWork(options: {
 				throw new ConnectorStopped("forgotten", forgottenMessage());
 			}
 			if (connectedAt !== undefined) {
-				if (now() - connectedAt >= HEALTHY_MS) attempt = 0;
+				if (now() - connectedAt >= HEALTHY_MS) {
+					attempt = 0;
+					answered = true;
+				}
 				connectedAt = undefined;
 			}
 			failures++;
-			// A connection that was up and just failed its liveness check is tried again at once.
-			let wait = failures === 1 && attempt === 0 && api ? 0 : backoff(attempt++, options.random);
+			// A connection that was working, as one Chopin answered a poll or a claim on, or one up for a
+			// minute, and just failed its liveness check is tried again at once. One that failed before
+			// either, as when Chopin refuses the first call each time, climbs the ladder instead of
+			// registering again and again at once.
+			let wait = failures === 1 && attempt === 0 && api && answered
+				? 0
+				: backoff(attempt++, options.random);
 			// The last try for a forgotten connection comes as its window ends.
 			if (forgottenSince !== undefined) {
 				wait = Math.min(wait, forgottenSince + forgetMs - now());
@@ -455,6 +467,8 @@ async function serveBoth(
 		/** Hears the limits saved on the answer to the request numbered `request`. */
 		heard: (request: number, saved: ResourceLimits) => void;
 		unanswered: { offer?: Offer };
+		/** Says Chopin answered a poll or a claim on the connection. */
+		answered: () => void;
 		signal: AbortSignal;
 		planners?: Planners;
 		classify: Classify;
@@ -477,6 +491,7 @@ async function serveBoth(
 		ending: options.ending,
 		ask: options.ask,
 		unanswered: options.unanswered,
+		answered: options.answered,
 		classify: options.classify,
 		sleep: options.sleep,
 		...(options.random ? { random: options.random } : {}),
@@ -496,6 +511,7 @@ async function serveBoth(
 		pollPlanners(link, planners, signal, {
 			classify: options.classify,
 			ending: options.ending,
+			answered: options.answered,
 			...(options.random ? { random: options.random } : {}),
 		}).catch(fail),
 	]);
@@ -515,6 +531,7 @@ async function pollPlanners(
 	options: {
 		classify: Classify;
 		ending: () => boolean;
+		answered: () => void;
 		random?: () => number;
 	},
 ) {
@@ -527,6 +544,7 @@ async function pollPlanners(
 			answer = await api.call("wait_for_work", { planners: asked }, signal) as Partial<
 				PlannerControl
 			>;
+			options.answered();
 			attempt = 0;
 		} catch (error) {
 			if (signal.aborted) return;
@@ -565,6 +583,8 @@ const TAKEN = new Set([
 	"document-locked",
 	"not-found",
 	"repository-forbidden",
+	// A claim sent again whose document a Chopin from before doesn't take, as after it is rolled back.
+	"invalid-request",
 ]);
 
 /** Work Chopin offered: what it is, and the document it names. */
@@ -595,6 +615,7 @@ async function serve(
 		ask: () => number;
 		heard: (request: number, answer: unknown) => void;
 		unanswered: { offer?: Offer };
+		answered: () => void;
 		signal: AbortSignal;
 		classify: Classify;
 		sleep: (ms: number, signal: AbortSignal) => Promise<void>;
@@ -622,6 +643,7 @@ async function serve(
 			if (await retried(error)) return;
 			throw error;
 		}
+		options.answered();
 		attempt = 0;
 		if (signal.aborted) return;
 		options.heard(request, offered);
@@ -655,6 +677,7 @@ async function serve(
 				);
 			} catch (error) {
 				if (error instanceof ConnectorError && TAKEN.has(error.code)) {
+					options.answered();
 					delete unanswered.offer;
 					await wait();
 					continue;
@@ -663,6 +686,7 @@ async function serve(
 				if (await retried(error)) continue;
 				throw error;
 			}
+			options.answered();
 			delete unanswered.offer;
 			passed = 0;
 			// A claim answered after Ctrl-C is not run; leaving disconnects, which gives it back.

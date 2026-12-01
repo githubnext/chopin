@@ -19,6 +19,16 @@ export class ConnectorError extends Error {
 	}
 }
 
+/**
+ * A tool's refusal's code: the one its message starts with; else `invalid-request` where it is the
+ * list of issues Chopin's check of a call's arguments answers with, which names no code, as one from
+ * before answers an argument it doesn't know; else `unavailable`.
+ */
+export function refusalCode(message: string) {
+	return message.match(/^([a-z][a-z0-9-]+):/)?.[1]
+		?? (/^\[\s*\{\s*"code"\s*:\s*"[a-z_]+"/.test(message) ? "invalid-request" : "unavailable");
+}
+
 /** Sent on pairing and every connector request, so the server can refuse an incompatible CLI. */
 export const CONNECTOR_HEADERS = {
 	[CONNECTOR_VERSION_HEADER]: VERSION,
@@ -126,10 +136,7 @@ export async function remote(origin: string, token: string, signal?: AbortSignal
 				let message = (response.content as Array<{ type: string; text?: string }>).find(item =>
 					item.type === "text"
 				)?.text ?? "Connector tool failed";
-				throw new ConnectorError(
-					message.match(/^([a-z][a-z0-9-]+):/)?.[1] ?? "unavailable",
-					message,
-				);
+				throw new ConnectorError(refusalCode(message), message);
 			}
 			let content = response.content as Array<{ type: string; text?: string }>;
 			let text = content.find(item => item.type === "text")?.text;
