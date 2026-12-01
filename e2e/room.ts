@@ -87,7 +87,11 @@ export async function openIsolatedRoom(
 type Fixtures = {
 	/** The channel this test has to itself. */
 	room: string;
-	/** Open the channel as somebody. Options always receive an isolated context. */
+	/**
+	 * Open the channel as somebody. Options always receive an isolated context. Every context the
+	 * test opened, a helper's beside it too (`keepCompany`), is closed before the test ends: the next
+	 * test starts a trace chunk in each context still open, and one still closing fails it.
+	 */
 	join: (handle: string, options?: BrowserContextOptions) => Promise<Page>;
 	/** Set the channel's source and optional sidecar before anyone opens it. */
 	seed: (source: string, state?: SeedState) => Promise<void>;
@@ -104,7 +108,6 @@ export const test = base.extend<Fixtures>({
 
 	join: async ({ baseURL, browser, context, page, room }, use) => {
 		let first = true;
-		let opened: BrowserContext[] = [];
 		await use(async (handle, options) => {
 			let target: Page;
 			if (first && !options) {
@@ -113,7 +116,6 @@ export const test = base.extend<Fixtures>({
 			} else {
 				first = false;
 				let isolated = await browser.newContext({ ...options, baseURL });
-				opened.push(isolated);
 				target = await isolated.newPage();
 			}
 			await authenticate(target, handle, baseURL!);
@@ -121,7 +123,9 @@ export const test = base.extend<Fixtures>({
 			await ready(target);
 			return target;
 		});
-		await Promise.all(opened.map(item => item.close()));
+		await Promise.all(
+			browser.contexts().filter(item => item !== context).map(item => item.close()),
+		);
 		await context.clearCookies();
 	},
 
