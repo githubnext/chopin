@@ -221,6 +221,14 @@ export function implementationConnector(
 	 * only for a heartbeat's allowance. The sweep, the agent's answers and the takeover by the
 	 * machine's new connection all ask this, so they agree.
 	 */
+	/**
+	 * Whether a starting or running build may still be carried on by its machine: its heartbeat came
+	 * within the window its connector itself waits out while Chopin is out of reach (the same window
+	 * a build gets after a restart). A build runs as long as its work does, so a network blip shorter
+	 * than that never ends it; a machine that comes back within it takes the build over on its new
+	 * connection.
+	 */
+	let reachable = (build: BuildRequest) => build.expiresAt + resumeMs > Date.now();
 	let resuming = (build: BuildRequest) => {
 		if (
 			!build.resumable || connections.known(build.connectionId)
@@ -458,27 +466,31 @@ export function implementationConnector(
 			}
 			// Its machine may still come back after the restart and carry on with it.
 			if (resuming(build)) return;
-			if (!connected || build.expiresAt <= Date.now()) {
-				// Say what happened: Chopin restarted since the build's connection opened, the
-				// machine is gone, or its agent went quiet while the machine stayed connected.
-				let error = connected
-					? UNRESPONSIVE
-					: !connections.known(build.connectionId) && !build.resumable
-					? RESTARTED
-					: build.machineId && connections.machine(build.machineId).length
-					? UNRESPONSIVE
-					: DISCONNECTED;
-				console.warn(
-					`chopin: build ${build.id} of document ${id} on connection ${build.connectionId} `
-						+ `of machine ${build.machineId ?? "unknown"} ended - ${error}`,
-				);
-				await reportBuild(plan, runner(build), build.connectionId, build.id, {
-					state: "failed",
-					error,
-				});
-				connections.release(id, build.machineId);
-				forget(id);
-			}
+			// A machine this process stopped hearing from may come back from a blip and carry on with
+			// it; one still heard from whose agent went quiet is not waited for.
+			let held = connections.get(build.connectionId);
+			let heard = !!held && connections.fresh(held);
+			if (!heard && connections.known(build.connectionId) && reachable(build)) return;
+			if (connected && build.expiresAt > Date.now()) return;
+			// Say what happened: Chopin restarted since the build's connection opened, the machine is
+			// gone, or its agent went quiet while the machine stayed connected.
+			let error = connected
+				? UNRESPONSIVE
+				: !connections.known(build.connectionId) && !build.resumable
+				? RESTARTED
+				: build.machineId && connections.machine(build.machineId).length
+				? UNRESPONSIVE
+				: DISCONNECTED;
+			console.warn(
+				`chopin: build ${build.id} of document ${id} on connection ${build.connectionId} `
+					+ `of machine ${build.machineId ?? "unknown"} ended - ${error}`,
+			);
+			await reportBuild(plan, runner(build), build.connectionId, build.id, {
+				state: "failed",
+				error,
+			});
+			connections.release(id, build.machineId);
+			forget(id);
 		});
 	};
 	let api = {
@@ -879,7 +891,7 @@ export function implementationConnector(
 						// A claim whose answer was lost comes again on the machine's new connection.
 						|| name === "claim_implementation_build" && build.state === "starting"
 					)
-					&& (restarted || build.expiresAt > Date.now())
+					&& (restarted || reachable(build))
 				) {
 					let from = build.connectionId;
 					if (await rebindBuild(plan, build.id, from, connection.id)) {
@@ -912,7 +924,7 @@ export function implementationConnector(
 					if (
 						grant.run.kind !== (rebuild ? "rebuild" : "implementation")
 						|| grant.run.generation !== 1
-						|| build.state !== "running" || build.expiresAt <= Date.now()
+						|| build.state !== "running" || !reachable(build)
 					) refuse("build-inactive", build);
 					if (rebuild) {
 						if (name === "read_rebuild") {
@@ -1034,7 +1046,7 @@ export function implementationConnector(
 						: undefined;
 					return { accepted: true, ...(ending ? { ending } : {}) };
 				}
-				if (!["starting", "running"].includes(build.state) || build.expiresAt <= Date.now()) {
+				if (!["starting", "running"].includes(build.state) || !reachable(build)) {
 					refuse("build-inactive", build);
 				}
 				if (name === "renew_implementation_build") {

@@ -2050,7 +2050,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			};
 		}
 		if (!document) return undefined;
-		let build = await options.implementations?.()?.build(document, id);
+		// Builds are known once the process serves them: a run asking before then, as during a
+		// restart, is told to ask again, never that its build is gone.
+		if (!options.implementations) return undefined;
+		let implementations = options.implementations();
+		if (!implementations) fail("unavailable", "Chopin is starting. Try again in a moment.");
+		let build = await implementations.build(document, id);
 		return build && { kind: "build", ...build, documentId: document };
 	}
 	/** Signs launches' MCP tokens; see `mcp-token.ts`. Every deployment has the key it needs. */
