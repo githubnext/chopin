@@ -231,6 +231,15 @@ export function plannerDisk(folder: string) {
 }
 
 /**
+ * Which agent image a disk was last booted on, `<disk>.image`: the uuid of the image's layer, or
+ * `fresh` for a disk no microVM has used (see `refreshDisk`). A disk without one is from before it
+ * was kept.
+ */
+export function diskImage(disk: string) {
+	return `${disk}.image`;
+}
+
+/**
  * The Chopin server a Planner's disk is for, `<folder>.server`: one state directory may be paired
  * with several, and only the one a disk's document is on may say it is gone.
  */
