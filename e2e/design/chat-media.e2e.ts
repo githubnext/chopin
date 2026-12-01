@@ -32,6 +32,19 @@ async function css(locator: Locator, ...properties: string[]): Promise<string[]>
 	);
 }
 
+/** Each element's width and height, and its `properties`, read for all of them in one call. */
+function sizes(locator: Locator, ...properties: string[]) {
+	return locator.evaluateAll(
+		(elements, names) =>
+			elements.map(element => ({
+				width: element.getBoundingClientRect().width,
+				height: element.getBoundingClientRect().height,
+				css: names.map(name => getComputedStyle(element).getPropertyValue(name)),
+			})),
+		properties,
+	);
+}
+
 /** A token's colour, as the browser serializes it. */
 async function token(page: Page, name: string, property = "color"): Promise<string> {
 	return page.evaluate(([variable, property]) => {
@@ -61,10 +74,11 @@ test("an image is Slack's frame, at most 480 wide, with its toolbar 10px into it
 	expect(Math.round(framed.x + framed.width - (bar.x + bar.width))).toBe(10);
 	expect(Math.round(bar.y - framed.y)).toBe(10);
 	expect(await css(toolbar, "padding-top", "border-top-left-radius")).toEqual(["2px", "8px"]);
-	for (let button of await toolbar.getByRole("button").all()) {
-		let size = await box(button);
-		expect([size.width, size.height]).toEqual([32, 32]);
-		expect(await css(button, "border-top-left-radius")).toEqual(["4px"]);
+	let buttons = await sizes(toolbar.getByRole("button"), "border-top-left-radius");
+	expect(buttons.length).toBeGreaterThan(0);
+	for (let [index, button] of buttons.entries()) {
+		expect([button.width, button.height], `button ${index}`).toEqual([32, 32]);
+		expect(button.css, `button ${index}`).toEqual(["4px"]);
 	}
 });
 
@@ -136,9 +150,10 @@ test("a file is Slack's card: 12px corners, a 1px edge, 12px padding, a 40px ico
 	await card.hover();
 	let toolbar = cards.nth(0).locator(".chat-file-actions");
 	await expect(toolbar).toHaveCSS("opacity", "1");
-	for (let button of await toolbar.getByRole("button").all()) {
-		let size = await box(button);
-		expect([size.width, size.height]).toEqual([32, 32]);
+	let buttons = await sizes(toolbar.getByRole("button"));
+	expect(buttons.length).toBeGreaterThan(0);
+	for (let [index, button] of buttons.entries()) {
+		expect([button.width, button.height], `button ${index}`).toEqual([32, 32]);
 	}
 });
 
@@ -193,16 +208,28 @@ for (let mode of ["light", "dark"] as const) {
 			audio: "--color-lime-11",
 			generic: "--color-text-tertiary",
 		};
-		for (let icon of await icons.all()) {
-			let kind = (await icon.getAttribute("data-file-kind")) as keyof typeof expected;
-			expect(await css(icon, "background-color"), kind).toEqual([
+		// Every icon is read in one call, not several for each.
+		let inks = await icons.evaluateAll(nodes =>
+			nodes.map(icon => {
+				let glyph = icon.querySelector("[data-nucleo-icon]");
+				return {
+					kind: icon.getAttribute("data-file-kind"),
+					background: getComputedStyle(icon).getPropertyValue("background-color"),
+					color: getComputedStyle(icon).getPropertyValue("color"),
+					glyph: glyph ? getComputedStyle(glyph).getPropertyValue("color") : null,
+				};
+			})
+		);
+		expect(inks.length).toBeGreaterThan(0);
+		let onIcon = await token(page, "--color-page");
+		for (let ink of inks) {
+			let kind = ink.kind as keyof typeof expected;
+			expect([ink.background], kind).toEqual([
 				await token(page, expected[kind], "background-color"),
 			]);
-			expect(await css(icon, "color"), kind).toEqual([await token(page, "--color-page")]);
+			expect([ink.color], kind).toEqual([onIcon]);
 			// The glyph draws in that ink, not the icon role's grey.
-			expect(await css(icon.locator("[data-nucleo-icon]"), "color"), kind).toEqual([
-				await token(page, "--color-page"),
-			]);
+			expect([ink.glyph], kind).toEqual([onIcon]);
 		}
 		let card = media(page).locator('[data-chat-files] [data-slot="message-attachment"] > button')
 			.first();

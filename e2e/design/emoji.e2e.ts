@@ -1,5 +1,5 @@
 import { expect } from "@playwright/test";
-import { plate, test } from "./fixture";
+import { plate, shown, test } from "./fixture";
 
 import type { Locator, Page } from "@playwright/test";
 
@@ -240,14 +240,11 @@ test("Chat's icons are one family: Chopin's 18-unit line icons, one stroke, cent
 	];
 	for (let [name, icons, size] of groups) {
 		await icons.first().scrollIntoViewIfNeeded();
-		let count = await icons.count();
-		expect(count, name).toBeGreaterThan(2);
-		for (let index = 0; index < count; index++) {
-			let icon = icons.nth(index);
-			// A control the narrow composer gives way with is not drawn at all.
-			if (!(await icon.isVisible())) continue;
-			let drawn = await icon.evaluate(node => {
-				let button = node.closest("button")!.getBoundingClientRect();
+		// Every icon of a group is read in one call, not a call or two for each.
+		let visible = await icons.evaluateAll(shown);
+		let measured = await icons.evaluateAll(nodes =>
+			nodes.map(node => {
+				let button = node.closest("button")?.getBoundingClientRect();
 				let own = node.getBoundingClientRect();
 				let group = node.querySelector("g");
 				return {
@@ -257,11 +254,18 @@ test("Chat's icons are one family: Chopin's 18-unit line icons, one stroke, cent
 					cap: group?.getAttribute("stroke-linecap") ?? null,
 					width: own.width,
 					height: own.height,
-					dx: own.left + own.width / 2 - (button.left + button.width / 2),
-					dy: own.top + own.height / 2 - (button.top + button.height / 2),
+					inButton: button !== undefined,
+					dx: button ? own.left + own.width / 2 - (button.left + button.width / 2) : NaN,
+					dy: button ? own.top + own.height / 2 - (button.top + button.height / 2) : NaN,
 				};
-			});
+			})
+		);
+		expect(measured.length, name).toBeGreaterThan(2);
+		for (let [index, drawn] of measured.entries()) {
+			// A control the narrow composer gives way with is not drawn at all.
+			if (!visible[index]) continue;
 			let where = `${name} icon ${index}`;
+			expect(drawn.inButton, `${where} is in a button`).toBe(true);
 			expect(drawn.nucleo, where).toBe(true);
 			if (drawn.stroke !== null) {
 				expect(drawn.viewBox, where).toBe("0 0 18 18");
