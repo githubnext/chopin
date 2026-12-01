@@ -19,7 +19,7 @@ import type { StoredMachine } from "../storage/model";
 export const GITHUB_TOKEN_FRESH_MS = 30 * 60_000;
 
 export type MachineGitHub = {
-	machines: Pick<Machines, "access" | "use">;
+	machines: Pick<Machines, "access" | "use" | "current">;
 	github: Pick<GitHub, "installedRepository">;
 	clock?: () => Date;
 };
@@ -149,8 +149,9 @@ function bot(app: GitHubApp, token: string, slug: string) {
  * machine's owner for its Planner. `check` asks the same and mints nothing. Every refusal names the
  * repository; anything GitHub doesn't answer is thrown.
  *
- * Each token is kept in `issued` the moment GitHub mints it, so its run's end revokes it; a run
- * that ended while it was minted gets none, and the token is revoked at once.
+ * Each token is kept in `issued` the moment GitHub mints it, so its run's end, or its machine's,
+ * revokes it; a run that ended, or a machine disconnected from Chopin, while it was minted gets
+ * none, and the token is revoked at once.
  */
 export async function launchGitHubToken(
 	deps: LaunchGitHub,
@@ -240,10 +241,11 @@ export async function launchGitHubToken(
 		if (!actor) {
 			fail("app-cannot-push", `Chopin can't find its GitHub App's bot for ${repository}.`);
 		}
-		// A run that ended while its token was minted gets none.
+		// A run that ended, or a machine disconnected from Chopin, while its token was minted gets none.
 		if (run && !await deps.run(request.run!, request.document)) {
 			fail("run-unknown", `Chopin has no run ${request.run} of this machine in ${repository}.`);
 		}
+		await deps.machines.current(machine.id);
 		(deps.log ?? console.info)(
 			`chopin: GitHub App token (${request.purpose}${run ? ` ${run.kind}` : ""}) for machine `
 				+ `${machine.id} in ${repository}`

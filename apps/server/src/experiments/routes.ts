@@ -618,10 +618,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				if (error instanceof MachineCutoffError) return error;
 				throw error;
 			});
-			if (revoked) {
-				connections.unfavor(machineId);
-				appTokens?.machineRevoked(machineId);
-			}
+			if (revoked) connections.unfavor(machineId);
 			return revoked;
 		});
 	}
@@ -2038,8 +2035,25 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		? issuedTokens({
 			revoke: token => options.app!.revoke(token),
 			live: async (run, document) => !!await launchRun(run, document),
+			machineLive: machineId =>
+				auth.machines.current(machineId).then(() => true, (error: unknown) => {
+					if (error instanceof MachineError) return false;
+					throw error;
+				}),
 		})
 		: undefined;
+	// However a machine ends (its owner or the machine itself disconnects it, Chopin revokes it as
+	// its owner is no longer admitted, or its authorization is gone), its tokens are revoked at once
+	// and every build of it ends, as one whose connection a blip had already ended would not.
+	auth.machines.onEnded(machineId => {
+		appTokens?.machineRevoked(machineId);
+		void connections.admitting(
+			machineId,
+			async () => await options.implementations?.()?.revoked(machineId),
+		).catch(error =>
+			console.error(`chopin: could not end the builds of machine ${machineId} -`, error)
+		);
+	});
 	async function launchRun(
 		id: string,
 		document: string | undefined,
@@ -3601,6 +3615,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				) fail("tool-forbidden");
 				if (name === "complete_experiment") {
 					value = await service.complete(id, connection.id, generation);
+					appTokens?.ended(id);
 				} else if (name === "fail_experiment") {
 					// Checked inside the write, so a report retried after a lost answer lands once and a
 					// report delayed past a retry is refused rather than failing the next attempt.

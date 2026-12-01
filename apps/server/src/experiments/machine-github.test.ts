@@ -3,6 +3,7 @@ import { ExperimentError } from "@chopin/experiment";
 
 import { GITHUB_TOKEN_FRESH_MS, launchGitHubToken, machineGitHubToken } from "./machine-github";
 import type { IssuedToken } from "./issued-tokens";
+import { MachineError } from "../auth/machines";
 
 import type { InstalledRepository } from "../github/client";
 import type { StoredMachine } from "../storage/model";
@@ -16,6 +17,7 @@ function machines(left: number) {
 	let refreshed = 0;
 	return {
 		refreshed: () => refreshed,
+		current: async () => MACHINE,
 		use: <T>(_machine: StoredMachine, operation: (token: string) => Promise<T>) =>
 			operation(grant.token),
 		access: async (_machine: StoredMachine, rejected?: string) => {
@@ -430,6 +432,41 @@ describe("an App installation token for a launch on a machine", () => {
 			document: "D_1",
 		}]);
 		expect(revoked).toEqual(["ghs_1"]);
+	});
+
+	it("goes to no one, and is revoked at once, when its machine is disconnected while it is minted", async () => {
+		for (let purpose of ["run", "planner"] as const) {
+			let github = app();
+			let { value } = deps(github, { run: { kind: "build", starter: "alice", machineId: "M_1" } });
+			let revoked: string[] = [];
+			let gone = false;
+			let error = await launchGitHubToken(
+				{
+					...value,
+					// Its owner disconnects the machine while GitHub mints the token.
+					app: { ...github, token: (...args) => github.token(...args).finally(() => gone = true) },
+					machines: {
+						...value.machines,
+						current: async () => {
+							if (gone) throw new MachineError("machine-revoked");
+							return MACHINE;
+						},
+					},
+					issued: { add: () => {}, revoke: token => void revoked.push(token) },
+					...(purpose === "planner" ? { user: async () => ({ id: "U_bob", login: "bob" }) } : {}),
+				},
+				MACHINE,
+				{
+					repository: "octo-org/score",
+					purpose,
+					...(purpose === "run" ? { run: "run-1" } : {}),
+					document: "D_1",
+				},
+			).then(() => undefined, (caught: unknown) => caught);
+			expect(error, purpose).toBeInstanceOf(MachineError);
+			expect((error as MachineError).code, purpose).toBe("machine-revoked");
+			expect(revoked, purpose).toEqual(["ghs_1"]);
+		}
 	});
 
 	it("only says whether it would go out when asked to check", async () => {

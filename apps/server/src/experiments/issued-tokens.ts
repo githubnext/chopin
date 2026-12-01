@@ -33,6 +33,8 @@ export function issuedTokens(options: {
 	revoke: (token: string) => Promise<void>;
 	/** Whether a run is still live, so the tokens issued for it are still needed. */
 	live: (run: string, document: string | undefined) => Promise<boolean>;
+	/** Whether a machine is still paired and authorized, as storage says. */
+	machineLive?: (machineId: string) => Promise<boolean>;
 	retryMs?: number;
 }) {
 	let held = new Map<string, IssuedToken>();
@@ -55,6 +57,7 @@ export function issuedTokens(options: {
 		for (let item of held.values()) if (which(item)) void revoking(item);
 	};
 	let ended = (run: string) => revokeAll(item => item.run === run);
+	let machineRevoked = (machineId: string) => revokeAll(item => item.machineId === machineId);
 	return {
 		/** Keeps a token just minted, at once, so an end that comes after it finds it. */
 		add(item: IssuedToken) {
@@ -69,12 +72,12 @@ export function issuedTokens(options: {
 		/** Revokes every token issued for `run`, which has ended. */
 		ended,
 		/** Revokes every token issued to a machine that was revoked, its Planner's too. */
-		machineRevoked(machineId: string) {
-			revokeAll(item => item.machineId === machineId);
-		},
+		machineRevoked,
 		/**
 		 * Asks whether each run tokens were issued for, of `document` when it is named, is still live,
-		 * and revokes the tokens of each that is not. A run that can't be asked about now is kept.
+		 * and revokes the tokens of each that is not. Without `document`, also asks whether each
+		 * machine they went to is still paired, and revokes every token of one that is not, should its
+		 * end have gone unheard. A run or machine that can't be asked about now is kept.
 		 */
 		async check(document?: string) {
 			prune();
@@ -86,6 +89,11 @@ export function issuedTokens(options: {
 			}
 			for (let [run, of] of runs) {
 				if (!await options.live(run, of).catch(() => true)) ended(run);
+			}
+			let machineLive = options.machineLive;
+			if (document !== undefined || !machineLive) return;
+			for (let machineId of new Set([...held.values()].map(item => item.machineId))) {
+				if (!await machineLive(machineId).catch(() => true)) machineRevoked(machineId);
 			}
 		},
 	};
