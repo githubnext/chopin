@@ -20,6 +20,7 @@ import { testLease } from "../storage/contract-support";
 import type { GitHub } from "../github/client";
 import type { HostedAuth } from "../auth/routes";
 import type { BuildNotice } from "./build-notices";
+import type { PlanState } from "./plan-state";
 
 let checkout = { repository: "owner/repository", branch: "main", commit: "a".repeat(40) };
 
@@ -106,6 +107,102 @@ test("Build names required investigations and refuses to queue until they are re
 		await Plan.close(context.plan);
 	}
 });
+test("a member marks the plan a draft or ready, and Build waits while it is a draft", async () => {
+	let marked: string[] = [];
+	let context = await setup({
+		planStateMarked: (_id, state) =>
+			marked.push(`${state.by.kind} ${state.state}@${state.revision}`),
+		planStateChecking: (_id, revision) => revision === 1,
+	});
+	let mark = (value: unknown) => context.call(`/api/channels/${context.plan.id}/plan-state`, value);
+	try {
+		await paired(context);
+		let before = await (await context.call(context.path)).json();
+		expect(before.planState).toBeUndefined();
+		expect(before.buildReady).toBe(true);
+
+		let draft = await mark({ state: "draft", revision: 0, reason: "Writing the formal files" });
+		expect(draft.status).toBe(200);
+		expect((await draft.json()).planState).toMatchObject({
+			state: "draft",
+			reason: "Writing the formal files",
+			revision: 0,
+			by: { kind: "member", login: "test" },
+			seq: 1,
+		});
+		let snapshot = await (await context.call(context.path)).json();
+		expect(snapshot.buildReady).toBe(false);
+		expect(snapshot.blockers).toEqual(["The plan is a draft: Writing the formal files"]);
+		let build = await context.call(context.path, {
+			planRevision: 0,
+			graphVersion: 1,
+			graphRevision: 1,
+		});
+		expect(build.status).toBe(409);
+		expect((await build.json()).error).toBe("The plan is a draft: Writing the formal files");
+		expect(context.plan.builds).toHaveLength(0);
+
+		let ahead = await mark({ state: "ready", revision: 1 });
+		expect(ahead.status).toBe(409);
+		expect(await ahead.json()).toEqual({ error: "revision-conflict", revision: 0 });
+		let ready = await mark({ state: "ready", revision: 0 });
+		expect((await ready.json()).planState).toMatchObject({
+			state: "ready",
+			reason: "Marked ready by @test",
+			seq: 2,
+		});
+		snapshot = await (await context.call(context.path)).json();
+		expect(snapshot.buildReady).toBe(true);
+		expect(snapshot.blockers).toEqual([]);
+		expect(marked).toEqual(["member draft@0", "member ready@0"]);
+
+		// Any later edit makes it a draft again until it is checked on the new revision.
+		expect((await edit(context.plan, "A later paragraph.")).ok).toBe(true);
+		snapshot = await (await context.call(context.path)).json();
+		expect(snapshot.planState).toMatchObject({
+			state: "ready",
+			revision: 0,
+			changedSince: { readyRevision: 0, currentRevision: 1 },
+			checking: true,
+		});
+		expect(snapshot.blockers).toContain(
+			"The plan changed after it was marked ready at revision 0; it is a draft until the Planner "
+				+ "checks revision 1.",
+		);
+		let stale = await mark({ state: "ready", revision: 0 });
+		expect(stale.status).toBe(409);
+		expect(await stale.json()).toEqual({ error: "stale-revision", revision: 1 });
+
+		let invalid = await mark({ state: "ready", revision: 1, basedOn: 2 });
+		expect(invalid.status).toBe(400);
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
+test("only someone who can push may mark the plan", async () => {
+	let context = await setup();
+	try {
+		let readonly = await context.auth.sessions.issue("U_test", {
+			accessToken: "readonly",
+			accessExpiresIn: 28_800,
+			refreshToken: "refresh",
+			refreshExpiresIn: 15_897_600,
+		});
+		let response = await context.call(
+			`/api/channels/${context.plan.id}/plan-state`,
+			{ state: "ready", revision: 0 },
+			undefined,
+			undefined,
+			readonly.cookie,
+		);
+		expect(response.status).toBe(403);
+		expect(context.plan.planState).toBeUndefined();
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
 async function prepare(plan: Plan.Plan) {
 	await implementationGraphs().revise(plan, {
 		planRevision: 0,
@@ -133,6 +230,8 @@ async function setup(
 		resumeMs?: number;
 		/** Builds start from what the server reads on GitHub, where these commits are. */
 		github?: { commits: Set<string> };
+		planStateMarked?: (channelId: string, state: PlanState) => void;
+		planStateChecking?: (channelId: string, revision: number) => boolean;
 	} = {},
 ) {
 	let context = await openPlan("# Launcher plan\n");
@@ -233,6 +332,8 @@ async function setup(
 		implementations = registerImplementationRoutes(router, auth, {
 			assess: options.assess,
 			...(options.resumeMs === undefined ? {} : { resumeMs: options.resumeMs }),
+			...(options.planStateMarked ? { planStateMarked: options.planStateMarked } : {}),
+			...(options.planStateChecking ? { planStateChecking: options.planStateChecking } : {}),
 			connections: current.connections,
 			refuseOffline: current.refuseOffline,
 			takers: current.takers,

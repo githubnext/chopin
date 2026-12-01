@@ -1801,3 +1801,8 @@ the base it had unless a source was recorded for a revision after the one last b
 which the rebuild then starts from. The Planner's `read_implementation_graph` returns
 the source for the current revision as `plan_source`. A document with no recorded
 source builds as before.
+
+A backend that marks the plan a draft or ready to build calls `set_plan_state` at
+`/mcp` with the same token; under it, `idempotencyKey` is required, and a `ready`
+needs `basedOn`, the `seq` of the plan state it read. See
+[Marking the plan draft or ready](local-agent-mcp.md#marking-the-plan-draft-or-ready-with-set_plan_state).

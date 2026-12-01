@@ -121,8 +121,8 @@ export const ORCHESTRATE_SCHEMA = {
 			type: "string",
 			enum: [...ORCHESTRATE_OPERATIONS],
 			description: "`open` creates documents from `documents`; `list` reports every document "
-				+ "this one created, with its Planner, open Decisions and build, and its plan's state "
-				+ "(`draft` or `ready`, with why) once its plan was marked; `read` reads one "
+				+ "this one created, with its Planner, plan state (draft or ready, with its reason), "
+				+ "open Decisions and build; `read` reads one "
 				+ "created `target` (its revision, addressable blocks, decisions, accepted comments and "
 				+ "source, in parts) without changing it; `decisions` reads decisions across created "
 				+ "documents with optional status/origin filters; `answer` "
@@ -130,9 +130,9 @@ export const ORCHESTRATE_SCHEMA = {
 				+ "to their Planners as the person's message (a stopped or idle Planner starts on it; a "
 				+ "turn no person asked for there is stopped, as Stop would, and the instruction starts "
 				+ "next; a person's own request there, or an earlier instruction from this document, "
-				+ "finishes first, with the instruction right behind it); `build` starts builds (drafting "
-				+ "tasks first when needed) across created documents, refusing a document whose plan "
-				+ "is a draft as `not-ready` with why: each is `started` on a slot of its "
+				+ "finishes first, with the instruction right behind it); `build` starts builds of every "
+				+ "ready created document (drafting tasks first when needed) and refuses each draft one "
+				+ "`not-ready` with its reason: each is `started` on a slot of its "
 				+ "machine, which runs as many builds at once as its owner allows, or `queued` with its "
 				+ "`position` in line on that `machine`, and starts by itself when a slot frees; `index` "
 				+ "writes or refreshes their table in this document.",

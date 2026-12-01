@@ -13,7 +13,7 @@ import {
 	orchestrate,
 	orchestrateArguments,
 } from "./orchestrate";
-import { INDEX_HEADING, writeIndex } from "./orchestrate-index";
+import { INDEX_HEADING, indexBody, writeIndex } from "./orchestrate-index";
 import { documentRoom } from "./heading-harness.test-fixtures";
 import { readingOutput } from "./reading-output";
 import { reading } from "../document-reading.test-fixtures";
@@ -28,6 +28,7 @@ import type { NewDocumentArguments } from "./new-documents";
 import type {
 	BuildState,
 	CreatedDocumentState,
+	CreatedPlanState,
 	IndexWriter,
 	OrchestrateArguments,
 	OrchestrateDeps,
@@ -103,6 +104,7 @@ async function fixture(
 	let invocations: PlannerInvocation[] = [];
 	let planners = new Map<string, PlannerState>();
 	let builds = new Map<string, BuildState>();
+	let plans = new Map<string, CreatedPlanState>();
 	let held: string[] = [];
 	let lease = await testLease(storage);
 	let push = options.push ?? true;
@@ -131,6 +133,7 @@ async function fixture(
 		createdFrom: (sourceId, limit) => storage.channels.createdFrom(sourceId, limit),
 		planner: id => planners.get(id) ?? "stopped",
 		build: async id => builds.get(id) ?? "not built",
+		planState: async id => plans.get(id),
 		holdPlan: async (id, action) => {
 			held.push(id);
 			let plan = await Service.open(id, {
@@ -177,6 +180,7 @@ async function fixture(
 		invocations,
 		planners,
 		builds,
+		plans,
 		held,
 		lease,
 		indexed,
@@ -360,6 +364,31 @@ describe("orchestrate", () => {
 		expect(listed).not.toHaveProperty("index");
 		expect(context.indexed).toHaveLength(2);
 		expect(context.indexed.at(-1)).toMatchObject({ create: false });
+	});
+
+	test("list reports each plan's state once it was marked, and only then", async () => {
+		let context = await fixture();
+		let [login, checkout] = await context.open(
+			piece("login-page", "Login"),
+			piece("checkout-flow", "Checkout"),
+		);
+		context.plans.set(login!.id, {
+			state: "ready",
+			reason: "Spec and tests are in",
+			revision: 2,
+			changedSince: { readyRevision: 2, currentRevision: 3 },
+		});
+		let listed = await context.call({ operation: "list" });
+		if (!listed.ok || listed.operation !== "list") throw new Error("list failed");
+		let [first, second] = byTitle(listed.documents);
+		expect(first!.id).toBe(checkout!.id);
+		expect(first).not.toHaveProperty("planState");
+		expect(second!.planState).toEqual({
+			state: "ready",
+			reason: "Spec and tests are in",
+			revision: 2,
+			changedSince: { readyRevision: 2, currentRevision: 3 },
+		});
 	});
 
 	test("read gives one document this one created as read_plan gives this one, and no other document", async () => {
@@ -959,6 +988,40 @@ function documents(planner: PlannerState): CreatedDocumentState[] {
 		build: "not built",
 	}];
 }
+
+describe("indexBody", () => {
+	test("adds a Plan column only once some document's plan was marked", () => {
+		let unmarked = documents("idle");
+		expect(indexBody(unmarked).split("\n")[0]).toBe(
+			"| Document | Planner | Open decisions | Build |",
+		);
+		let marked: CreatedDocumentState[] = [
+			...unmarked,
+			{
+				...unmarked[0]!,
+				id: "D2",
+				title: "Checkout",
+				planState: { state: "draft", reason: "Writing | the formal files", revision: 4 },
+			},
+			{
+				...unmarked[0]!,
+				id: "D3",
+				title: "Search",
+				planState: {
+					state: "ready",
+					reason: "In",
+					revision: 2,
+					changedSince: { readyRevision: 2, currentRevision: 5 },
+				},
+			},
+		];
+		let lines = indexBody(marked).split("\n");
+		expect(lines[0]).toBe("| Document | Planner | Open decisions | Build | Plan |");
+		expect(lines[2]!.endsWith("| not built | - |")).toBe(true);
+		expect(lines[3]!.endsWith("| draft: Writing \\| the formal files |")).toBe(true);
+		expect(lines[4]!.endsWith("| draft: changed since ready at revision 2 |")).toBe(true);
+	});
+});
 
 describe("writeIndex", () => {
 	test("adds its section once, refreshes only its own table, and leaves the rest alone", async () => {

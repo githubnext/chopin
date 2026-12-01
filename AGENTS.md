@@ -859,6 +859,13 @@ plan can approve and dispatch a graph through the owner-paired ACP connector;
 its run-scoped bridge exposes the document and lifecycle reporting tools. The
 Planner cannot approve, lock, or start a graph. See docs/local-launcher.md.
 
+A plan marked a draft, or marked ready on an earlier revision, holds every build
+(`apps/server/src/tasks/plan-state.ts`). Every way a build starts reaches that
+gate through `planningReadiness`, and `queueBuild` and `queueRebuild` call it
+again inside the locked step that commits the build: put a new build gate there,
+never only in a caller that checks before it commits. A plan never marked builds
+as before. See docs/implementation-lifecycle.md#draft-or-ready-to-build.
+
 Open or reopened decisions never block a build. **Build plan**, **Build** and
 **Retry** go ahead: the coding agent builds on its best judgment, reads each
 unanswered decision as `unapprovedDecisions` (in `read_implementation` and

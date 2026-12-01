@@ -649,7 +649,9 @@ export const TOOLS: Tool[] = [
 	{
 		name: "build_plan",
 		description: "Start (or draft-then-start, retry, or rebuild) a document's build on a paired "
-			+ "machine, recording approval provenance on the graph version. Matches browser Build "
+			+ "machine, recording approval provenance on the graph version. A plan marked a draft, or "
+			+ "changed since it was marked ready, is refused `not-ready` with its reason; a plan never "
+			+ "marked builds as before. Matches browser Build "
 			+ "parity: open decisions do not block unless `requireSettledDecisions: true` is set. "
 			+ "When no current graph exists for the revision and `draftIfNeeded` is true (default), "
 			+ "asks the Planner to draft tasks and auto-queues the build once saved (refusing with "
@@ -714,16 +716,16 @@ export const TOOLS: Tool[] = [
 		name: "orchestrate",
 		description: "Coordinate top-level documents created from a source Chopin document "
 			+ "(`createdFrom`), each a separate document with its own Planner, not one nested in it: "
-			+ "`open` creates up to 20 documents at once; `list` reports Planner, open Decisions, and "
-			+ "build states; `read` reads one created `target` document's revision, addressable "
+			+ "`open` creates up to 20 documents at once; `list` reports Planner, plan state (draft or "
+			+ "ready, with its reason), open Decisions, and build states; `read` reads one created `target` document's revision, addressable "
 			+ "blocks, decisions, accepted comments and source, in parts (`offset`, `limit`, "
 			+ "`column`), without changing it; `decisions` reads decisions across created documents "
 			+ "with optional status/origin filters; `answer` settles one decision on a created target "
 			+ "document with Planner parity; `instruct` starts stopped Planners and stops a turn no "
 			+ "person asked for there, so the instruction starts next (a person's own request, or an "
 			+ "earlier instruction from the same document, finishes first, with it right behind); "
-			+ "`build` starts builds (drafting first when "
-			+ "needed); `index` writes or refreshes the table in the source document. Strictly "
+			+ "`build` starts builds of every ready document (drafting first when needed) and refuses "
+			+ "each draft one `not-ready` with its reason; `index` writes or refreshes the table in the source document. Strictly "
 			+ "contained to direct unarchived same-repository top-level documents created from `id`.",
 		inputSchema: {
 			type: "object",

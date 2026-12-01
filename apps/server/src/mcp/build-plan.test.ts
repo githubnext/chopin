@@ -120,6 +120,8 @@ async function setupBuildFixture(options: {
 	draftBuild?: DraftBuildStarter;
 	connectAgent?: boolean;
 } = {}) {
+	/** What Chat was told: a refused one-click Build, and members' plan marks. */
+	let notices: string[] = [];
 	let opened = await openPlan("# Shipping plan\n\nBuild the feature.\n");
 	plansToClose.push(opened.plan);
 	let storage = opened.storage;
@@ -191,12 +193,51 @@ async function setupBuildFixture(options: {
 		connections,
 		connector,
 		draftBuild: options.draftBuild,
+		refusedNotice: async (_id, text) => {
+			notices.push(text);
+		},
 	});
 	let mcp = handler(
 		hosted(auth, { lease: () => opened.lease }, {
 			startBuild: input => starter.startPlanBuild(input),
+			// A launch's MCP token: the Planner's own agent, for alice's machine.
+			launchCaller: async token =>
+				token === "chopin_mcp_planner"
+					? {
+						oauthToken: "alice",
+						user: await github.user("alice"),
+						launch: {
+							repository: (owner, name) => github.repository("alice", owner, name),
+							hasCommit: async () => true,
+							allows: () => true,
+						},
+					}
+					: undefined,
+			planStateMarked: (_id, state) => notices.push(`${state.by.kind} ${state.state}`),
 		}),
 	);
+
+	let tool = async (name: string, args: Record<string, unknown>, token = "alice") => {
+		let res = await mcp(
+			new Request("https://chopin.test/mcp", {
+				method: "POST",
+				headers: {
+					authorization: `Bearer ${token}`,
+					"content-type": "application/json",
+				},
+				body: JSON.stringify({
+					jsonrpc: "2.0",
+					id: 1,
+					method: "tools/call",
+					params: { name, arguments: args },
+				}),
+			}),
+		);
+		return await res.json() as {
+			result?: { structuredContent?: Record<string, unknown>; isError?: boolean };
+			error?: { code: number; message: string };
+		};
+	};
 
 	let call = async (args: Record<string, unknown>, token = "alice") => {
 		let res = await mcp(
@@ -245,11 +286,102 @@ async function setupBuildFixture(options: {
 		plans,
 		starter,
 		call,
+		tool,
+		notices,
 		draftGraph,
 	};
 }
 
 describe("MCP build_plan and shared build starter", () => {
+	it("refuses a draft plan with its reason, and records members' and agents' marks over set_plan_state", async () => {
+		let ctx = await setupBuildFixture();
+		await ctx.draftGraph();
+		let id = ctx.channel.id;
+
+		let draft = await ctx.tool("set_plan_state", {
+			id,
+			state: "draft",
+			reason: "Writing the formal files",
+		});
+		expect(draft.result?.isError).toBeUndefined();
+		expect(draft.result?.structuredContent).toMatchObject({
+			recorded: true,
+			changed: true,
+			planState: { state: "draft", seq: 1, revision: 0, by: { kind: "member", login: "alice" } },
+		});
+		expect(ctx.notices).toEqual(["member draft"]);
+		let refused = await ctx.call({ id });
+		expect(refused.result?.isError).toBe(true);
+		expect(refused.result?.structuredContent).toMatchObject({
+			code: "not-ready",
+			blockers: ["The plan is a draft: Writing the formal files"],
+		});
+
+		// The Planner's agent names its call and the mark it read.
+		let planner = "chopin_mcp_planner";
+		let ready = { id, state: "ready", revision: 0, reason: "Spec and tests are in" };
+		expect((await ctx.tool("set_plan_state", { ...ready, basedOn: 1 }, planner)).result)
+			.toMatchObject({ isError: true, structuredContent: { code: "idempotency-key-required" } });
+		expect((await ctx.tool("set_plan_state", { ...ready, idempotencyKey: "r1" }, planner)).result)
+			.toMatchObject({ isError: true, structuredContent: { code: "based-on-required" } });
+		let moved = await ctx.tool(
+			"set_plan_state",
+			{ ...ready, idempotencyKey: "r1", basedOn: 0 },
+			planner,
+		);
+		expect(moved.result).toMatchObject({
+			isError: true,
+			structuredContent: { code: "conflict", planState: { state: "draft", seq: 1 } },
+		});
+		let marked = await ctx.tool(
+			"set_plan_state",
+			{ ...ready, idempotencyKey: "r2", basedOn: 1 },
+			planner,
+		);
+		expect(marked.result?.structuredContent).toMatchObject({
+			recorded: true,
+			changed: true,
+			planState: { state: "ready", seq: 2, by: { kind: "planner" } },
+		});
+		// Its retry changes nothing; an agent's mark posts no member line.
+		expect(
+			(await ctx.tool("set_plan_state", { ...ready, idempotencyKey: "r2", basedOn: 1 }, planner))
+				.result?.structuredContent,
+		).toMatchObject({ recorded: true, changed: false });
+		expect(ctx.notices).toEqual(["member draft"]);
+		let read = await ctx.tool("read_document", { id });
+		expect(read.result?.structuredContent?.planState).toMatchObject({ state: "ready", seq: 2 });
+		expect(ctx.opened.plan.planState?.keys).toHaveLength(2);
+
+		let started = await ctx.call({ id });
+		expect(started.result?.structuredContent).toMatchObject({ status: "started" });
+	});
+
+	it("says in Chat why a one-click Build didn't start when the plan became a draft while its tasks were drafted", async () => {
+		let draftEnded = Promise.withResolvers<void>();
+		let ctx = await setupBuildFixture({
+			draftBuild: async ({ planRevision }) => ({
+				kind: "drafting",
+				planRevision,
+				ended: draftEnded.promise,
+			}),
+		});
+		let drafting = await ctx.call({ id: ctx.channel.id });
+		expect(drafting.result?.structuredContent).toMatchObject({ status: "drafting" });
+		await ctx.draftGraph(ctx.opened.plan.revision);
+		await ctx.tool("set_plan_state", { id: ctx.channel.id, state: "draft", reason: "Hold on" });
+		draftEnded.resolve();
+		for (let i = 0; i < 40 && !ctx.notices.some(n => n.startsWith("Build")); i++) {
+			await Bun.sleep(5);
+		}
+		expect(ctx.opened.plan.builds).toHaveLength(0);
+		expect(ctx.opened.plan.buildRequested).toBeUndefined();
+		expect(ctx.notices).toEqual([
+			"member draft",
+			"Build didn’t start: The plan is a draft: Hold on",
+		]);
+	});
+
 	it("starts a ready graph, records approval provenance, and handles already-building vs implementation-active", async () => {
 		let ctx = await setupBuildFixture();
 		await ctx.draftGraph();

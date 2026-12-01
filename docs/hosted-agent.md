@@ -2208,6 +2208,16 @@ revision starts from the recorded commit rather than the builder's checkout, and
 `read_implementation_graph` returns it as `plan_source`. See
 [Plan sources](agent-connection.md#plan-sources).
 
+The Planner marks its plan a draft or ready to build with `set_plan_state` (`state`,
+`reason`, `revision`, an `idempotencyKey` on every call and, for a ready, `basedOn`);
+a draft, or a plan edited since it was marked ready, holds every build. `read_plan`
+and `read_implementation_graph` return the mark as `plan_state`, with the `seq` a
+ready names as `basedOn`. When a person's edit makes a ready plan a draft again,
+Chopin starts one Planner turn for that revision once the edits stop (never while
+the Planner works) asking it to check the plan and mark it ready again or say what
+must change (`apps/server/src/tasks/plan-state-wake.ts`). See
+[Draft or ready to build](implementation-lifecycle.md#draft-or-ready-to-build).
+
 ## Main implementation points
 
 - Harness selection, adapter factory map, and startup checks:

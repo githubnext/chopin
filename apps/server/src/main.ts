@@ -701,6 +701,7 @@ function ownerAvailable(channelId: string): Promise<void> {
 	void currentDocumentTarget(channelId).then(target => {
 		if (target) buildReadiness?.schedule(target);
 	});
+	planStateWake?.check(channelId);
 	return jobRunner?.ownerAvailable(channelId) ?? Promise.resolve();
 }
 
@@ -1975,14 +1976,15 @@ async function receive(ws: Socket, raw: string): Promise<void> {
 					fail(ws, frame.rid, refusal);
 					return;
 				}
+				// A draft plan's tasks may be drafted; only a Build waits for it to be ready.
 				let readiness = await planningReadiness(opened, opened.revision);
-				if (!readiness.ok) {
-					let others = readiness.blockers.filter(blocker => blocker !== readiness.draft);
-					fail(
-						ws,
-						frame.rid,
-						others.length ? `Resolve ${others.join(" and ")} first` : readiness.draft!,
-					);
+				let others = readiness.blockers.filter(blocker => blocker !== readiness.draft);
+				if (others.length) {
+					fail(ws, frame.rid, `Resolve ${others.join(" and ")} first`);
+					return;
+				}
+				if (frame.build && readiness.draft) {
+					fail(ws, frame.rid, readiness.draft);
 					return;
 				}
 				let { text, said } = draftInstruction(opened, ws.data.handle, frame.build);

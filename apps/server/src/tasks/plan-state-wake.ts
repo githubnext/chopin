@@ -68,8 +68,9 @@ export type StaleReadyWakeOptions = {
  * Wakes a document's Planner when a person's edit makes its ready plan a draft again: once the
  * edits stop for `debounceMs`, never while its Planner is working, at most once per revision, and
  * at least `spacingMs` apart. Edits Chopin's own agents write wake nobody, so a Planner editing a
- * plan it marked ready is never woken by its own edit. In memory: a restart forgets what it waited
- * on, and the notice id keeps a revision from being asked about twice.
+ * plan it marked ready is never woken by its own edit. What it waits on is in memory: a restart,
+ * or a Planner that wasn't there to ask, is made up for by `check` when the document's Planner
+ * becomes available, and the turn's notice id keeps a revision from being asked about twice.
  */
 export class StaleReadyWake {
 	#options: StaleReadyWakeOptions;
@@ -86,6 +87,12 @@ export class StaleReadyWake {
 	schedule(target: DocumentTarget): void {
 		if (this.#closed || target.author === undefined) return;
 		this.#later(target.channelId, this.#options.debounceMs ?? 30_000);
+	}
+
+	/** The document's Planner became available: ask it if its plan still waits to be checked. */
+	check(channelId: string): void {
+		if (this.#closed) return;
+		this.#later(channelId, this.#options.debounceMs ?? 30_000);
 	}
 
 	/** Whether the Planner was asked to check `revision` of the document. */
@@ -139,8 +146,10 @@ export class StaleReadyWake {
 		this.#options.changed?.(channelId);
 		let started = await this.#options.start(channelId, plan => staleReadyTurn(channelId, plan));
 		if (!started && this.#woken.get(channelId)?.revision === read.revision) {
-			// Nobody was asked: the plan doesn't say it is being checked, and a later edit may ask.
-			this.#woken.set(channelId, { revision: -1, at: now });
+			// Nobody was asked: the plan doesn't say it is being checked, and `check` asks again
+			// once its Planner is available.
+			if (last) this.#woken.set(channelId, last);
+			else this.#woken.delete(channelId);
 			this.#options.changed?.(channelId);
 		}
 	}

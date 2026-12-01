@@ -18,34 +18,49 @@ let ready = (revision: number): PlanState => ({
 function harness(initial: { state?: PlanState; revision: number }) {
 	let doc = { ...initial };
 	let working = false;
+	let available = true;
 	let clock = 0;
 	let timers: Array<{ at: number; action: () => void; cancelled: boolean }> = [];
 	let started: string[] = [];
-	let wake = new StaleReadyWake({
-		read: async () => ({ ...doc }),
-		busy: () => working,
-		start: async (_id, compose) => {
-			let turn = compose({ planState: doc.state, revision: doc.revision } as Plan);
-			if (turn) started.push(turn.text);
-			return !!turn;
-		},
-		debounceMs: 30_000,
-		spacingMs: 300_000,
-		now: () => clock,
-		after: (delay, action) => {
-			let timer = { at: clock + delay, action, cancelled: false };
-			timers.push(timer);
-			return () => {
-				timer.cancelled = true;
-			};
-		},
-	});
+	let make = () =>
+		new StaleReadyWake({
+			read: async () => ({ ...doc }),
+			busy: () => working,
+			start: async (_id, compose) => {
+				if (!available) return false;
+				let turn = compose({ planState: doc.state, revision: doc.revision } as Plan);
+				if (turn) started.push(turn.text);
+				return !!turn;
+			},
+			debounceMs: 30_000,
+			spacingMs: 300_000,
+			now: () => clock,
+			after: (delay, action) => {
+				let timer = { at: clock + delay, action, cancelled: false };
+				timers.push(timer);
+				return () => {
+					timer.cancelled = true;
+				};
+			},
+		});
+	let wake = make();
 	return {
 		doc,
-		wake,
+		get wake() {
+			return wake;
+		},
 		started,
 		set working(value: boolean) {
 			working = value;
+		},
+		/** Whether the document has a Planner to ask. */
+		set available(value: boolean) {
+			available = value;
+		},
+		/** The server restarts: what the wake waited on is gone, and so are its timers. */
+		restart() {
+			for (let timer of timers) timer.cancelled = true;
+			wake = make();
 		},
 		/** Move the clock on, running every timer due by then. */
 		async advance(ms: number) {
@@ -147,4 +162,27 @@ test("the turn names the revisions and is spent once the plan is marked again", 
 	plan.planState = ready(4);
 	expect(turn.about?.spent?.()).toBe(true);
 	expect(staleReadyTurn("d", plan)).toBeUndefined();
+});
+
+test("a check lost to a restart, or a Planner that wasn't there, is made up for once a Planner is available", async () => {
+	let h = harness({ state: ready(5), revision: 5 });
+	h.edit("ana");
+	await h.advance(10_000);
+	h.restart();
+	await h.advance(60_000);
+	expect(h.started).toEqual([]);
+	h.wake.check("d");
+	await h.advance(30_000);
+	expect(h.started).toEqual([staleReadyInstruction(5, 6)]);
+
+	let away = harness({ state: ready(2), revision: 2 });
+	away.available = false;
+	away.edit("ana");
+	await away.advance(30_000);
+	expect(away.started).toEqual([]);
+	expect(away.wake.checking("d", 3)).toBe(false);
+	away.available = true;
+	away.wake.check("d");
+	await away.advance(30_000);
+	expect(away.started).toEqual([staleReadyInstruction(2, 3)]);
 });
