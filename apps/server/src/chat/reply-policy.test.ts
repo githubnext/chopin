@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { expectPlain } from "../testing/plain-words";
 import { ToolBoundaryError } from "../harness/remote/link";
-import { checkPlannerReply, PlannerReplyError, publishPlannerReplies } from "./reply-policy";
+import { checkPlannerReply, publishPlannerReplies } from "./reply-policy";
 
 import type { Decide } from "../conversation-plan/decisions";
 import type { TextStreamPart, ToolSet } from "ai";
@@ -172,9 +172,7 @@ test.each([0.11, 0.5, 1])(
 	"a reply that asks for input (%s) stays shown and gets one repair step that moves its questions into decisions",
 	async p => {
 		let f = fixture([text("Tell me your preferred scope."), text("Which scope?")], verdict(p));
-		expect(await rejection(f.run())).toContain(
-			"could not move its questions into inline decisions",
-		);
+		expect(await warned(f.run())).toHaveLength(1);
 		expect(f.published).toEqual([
 			...text("Tell me your preferred scope."),
 			...text("Which scope?"),
@@ -191,6 +189,19 @@ async function rejection(run: Promise<unknown>): Promise<string> {
 	let message = await run.then(() => "", error => (error as Error).message);
 	expectPlain(message, "a failed reply");
 	return message;
+}
+
+/** What a turn that ends normally logged, which no person reads. */
+async function warned(run: Promise<unknown>): Promise<unknown[][]> {
+	let warnings: unknown[][] = [];
+	let warn = console.warn;
+	console.warn = (...args: unknown[]) => warnings.push(args);
+	try {
+		await run;
+	} finally {
+		console.warn = warn;
+	}
+	return warnings;
 }
 
 function said(f: ReturnType<typeof fixture>): string[] {
@@ -232,21 +243,42 @@ test("a repair that answers without asking ends the turn with its own words", as
 	expect(said(f)).toEqual(["Which scope?", "I put the scope question beside the goal."]);
 });
 
+test("a repair still read as asking, with no card added or kept, ends the turn normally with the Planner's own words and a logged warning", async () => {
+	let saved: Part = {
+		type: "tool-result",
+		toolCallId: "edit-1",
+		toolName: "edit_plan",
+		input: {},
+		output: { ok: true, revision: 7 },
+	};
+	let first = "I saved the plan and its build graph. Want me to walk you through why it is split?";
+	let repaired =
+		"The plan and its build graph are saved. Happy to walk through the split if useful.";
+	let f = fixture([[saved, ...text(first)], text(repaired)], verdict(1));
+	f.options.capturedDecisions = () => 0;
+	f.options.keptDecisions = () => 0;
+	let warnings = await warned(f.run());
+	expect(f.prompts).toHaveLength(2);
+	expect(said(f)).toEqual([first, repaired]);
+	expect(warnings).toHaveLength(1);
+	expect(String(warnings[0]![0])).toContain("still asked for input in Chat after its repair");
+});
+
 test.each([0, -1, NaN, 1.5])(
-	"a repeated-decision count of %s cannot mask a rejected turn, and the failure keeps the session",
+	"a repeated-decision count of %s claims no decisions, so the Planner's reply ends the turn without a summary",
 	async count => {
 		let f = fixture([text("Which scope?"), text("Tell me the scope.")], verdict(1));
 		f.options.keptDecisions = () => count;
-		let failure = await f.run().catch(error => error);
-		expect(failure).toBeInstanceOf(PlannerReplyError);
-		expect(failure.message).toContain("could not move its questions");
+		expect(await warned(f.run())).toHaveLength(1);
+		expect(said(f)).toEqual(["Which scope?", "Tell me the scope."]);
 	},
 );
 
-test.each([0, -1, NaN, 1.5])("a capture count of %s cannot mask a rejected turn", async count => {
+test.each([0, -1, NaN, 1.5])("a capture count of %s claims no decisions", async count => {
 	let f = fixture([text("Which scope?"), text("Tell me the scope.")], verdict(1));
 	f.options.capturedDecisions = () => count;
-	expect(await rejection(f.run())).toContain("could not move its questions");
+	expect(await warned(f.run())).toHaveLength(1);
+	expect(said(f)).toEqual(["Which scope?", "Tell me the scope."]);
 });
 
 test("a check that fails leaves the streamed reply standing, says nothing to the person, and only logs", async () => {

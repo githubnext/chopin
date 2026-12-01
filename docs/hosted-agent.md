@@ -180,23 +180,23 @@ can appear in one batch. Cards stay open after the Planner finishes its turn,
 and people can answer in any order. Only Save settles an answer. Repository facts need answers, not votes. Optional
 exploration can remain provisional without becoming a Build blocker.
 
-On every harness, Chat buffers each complete Planner text message and checks it
-with the deployment's decisions classifier before publication. Requests for input
-are withheld and the same session gets one continuation to create inline cards.
+On every harness, Chat streams each Planner text message as it is written, then checks
+it with the deployment's decisions classifier. A reply that asks for input in Chat
+gets one continuation in the same session to move those questions into inline cards.
 A continuation that repeats cards an earlier turn already created, by their stable
 keys, counts as having created them only while those cards still hold their question:
 open, reopened or answered. A key repeated for a different question or passage is
 refused, and a card a person discarded, or that was cancelled or expired, counts for
-nothing and is never recreated, so the turn still reports that it could not move its
-questions.
-Completed tools and the original request are not replayed. Failed, missing,
-malformed or interrupted checks never publish unchecked prose; uncertain judgments
-also withhold it. Chat prose therefore arrives after validation rather than token
-by token. This is a semantic check and can misclassify language.
-If both generated replies are withheld after the turn durably captured new inline
-decisions, Chat reports their count in a fixed server-authored summary. It never
-publishes the withheld text or claims the whole request succeeded. Without new
-captured decisions, the turn still reports failure.
+nothing and is never recreated.
+Completed tools and the original request are not replayed. A check that fails or runs
+out of time leaves the reply standing and is only logged. This is a semantic check and
+can misclassify language.
+If the check still flags the continuation, Chat adds a fixed server-authored count of
+the inline decisions the turn durably captured, or repeated while they still hold their
+question. With no card to show for it, the continuation stands as the Planner's answer
+and the server logs a warning: its words are already in Chat, and failing the turn over
+their phrasing would report work it saved as lost. A stream error or a tool boundary
+stop still fails the turn.
 
 An answer, correction, or contradictory finding should change the affected
 prose and its anchors, followed by the next useful authorized action. Disagreement

@@ -104,7 +104,9 @@ export async function checkPlannerReply(
  * A text message reaches Chat as the model writes it, like any other part. Each finished message is checked
  * meanwhile, without holding back what follows; a check that fails or runs out of time leaves the reply standing and
  * is only logged. A reply the check finds asking for input in Chat is followed by one repair step, in which the Planner
- * moves those questions into inline decision cards and ends with a factual summary.
+ * moves those questions into inline decision cards and ends with a factual summary. A repair the check still flags,
+ * with no card to show for it, stands as the Planner's answer and is only logged: its words are already in Chat, and
+ * failing the turn over their phrasing would report saved work as lost.
  */
 export async function publishPlannerReplies(options: {
 	session: Pick<PlannerSession, "stream">;
@@ -237,7 +239,7 @@ export async function publishPlannerReplies(options: {
 		publish({ type: "text-end", id });
 		return;
 	}
-	throw new PlannerReplyError(
-		`${PLANNER_NAME} could not move its questions into inline decisions. Try again.`,
+	console.warn(
+		"[chat] a Planner reply still asked for input in Chat after its repair, and no decision card was added or kept; the reply stands.",
 	);
 }

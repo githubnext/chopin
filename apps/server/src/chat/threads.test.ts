@@ -64,7 +64,7 @@ async function buildWorld(config: Record<string, string> = {}, extra: Partial<Ch
 	let emitExtra:
 		| ((emit: (part: Record<string, unknown>) => void) => Promise<void> | void)
 		| undefined;
-	/** Whether the session waits on a question it asked, which keeps it past a reply refused. */
+	/** Whether the session waits on a question it asked, which keeps it past a failed turn. */
 	let asking = false;
 
 	let fakeOpen: typeof openPlannerSession = async (_binding, options) => {
@@ -1009,16 +1009,13 @@ describe("Chat threads server", () => {
 	for (
 		let failure of [
 			{ name: "an unreachable agent", keepsSession: false },
-			{ name: "a refused reply that keeps its session", keepsSession: true },
+			{ name: "a failure while its session waits on a question", keepsSession: true },
 		]
 	) {
 		test(`a Retry after ${failure.name} keeps the unread notes under their cap, and gives every attempt the replayed notes before the unread ones`, async () => {
 			let unreadSaved: number[] = [];
 			let w: Awaited<ReturnType<typeof buildWorld>>;
 			w = await buildWorld(ATOMIC, {
-				...(failure.keepsSession
-					? { decide: decideReplying({ input: { type: "noul", noul: 1 } }) }
-					: {}),
 				modelChoice: async () => {
 					await w.context.onSessionMetaChanged!();
 					let saved = await w.storage.chatThreads.getSessionState(w.channel.id);
@@ -1034,11 +1031,9 @@ describe("Chat threads server", () => {
 
 			let failing = crypto.randomUUID();
 			if (failure.keepsSession) w.setAsking(true);
-			else {
-				w.setEmitExtra(() => {
-					throw new Error("503 Service Unavailable");
-				});
-			}
+			w.setEmitExtra(() => {
+				throw new Error("503 Service Unavailable");
+			});
 			let opened = w.forks.length;
 			await Threads.sendMessage(w.context, alice.ws, {
 				kind: "chat:send",
