@@ -313,19 +313,19 @@ export function implementationConnector(
 		}
 		return builds;
 	};
-	/** The tracked documents whose builds wait on a machine, earliest asked for first. */
-	let queuedOn = async (machineId: string) => {
-		let found: Array<{ id: string; at: number }> = [];
+	/** The tracked documents whose builds are still going on a machine, earliest asked for first. */
+	let buildsOn = async (machineId: string) => {
+		let found: Array<{ id: string; at: number; state: string }> = [];
 		for (let id of tracked) {
 			let build = await documentExists(id).then(
 				exists => exists ? withPlan(id, async plan => plan.builds.at(-1)) : undefined,
 				() => undefined,
 			).catch(() => undefined);
-			if (build?.state === "queued" && build.machineId === machineId) {
-				found.push({ id, at: Date.parse(build.createdAt) });
+			if (build && ACTIVE.has(build.state) && build.machineId === machineId) {
+				found.push({ id, at: Date.parse(build.createdAt), state: build.state });
 			}
 		}
-		return found.sort((a, b) => a.at - b.at).map(value => value.id);
+		return found.sort((a, b) => a.at - b.at);
 	};
 	/**
 	 * Move a queued build whose connection is gone, or isn't its machine's newest, to the newest live
@@ -450,9 +450,17 @@ export function implementationConnector(
 			await held(connection);
 			return connections.room(connection.id);
 		},
-		/** A machine's connection opened: queued builds of its older connections move to it. */
+		/**
+		 * A machine's connection opened. The builds running there hold their slots before anything
+		 * else can take one, as after a restart that forgot them, and the queued builds of its older
+		 * connections move to it, earliest asked for first.
+		 */
 		async connected(machineId: string) {
-			for (let id of await queuedOn(machineId)) await rehome(id).catch(() => {});
+			let newest = connections.newest(machineId);
+			if (!newest) return;
+			let builds = await buildsOn(machineId);
+			for (let { id, state } of builds) if (state !== "queued") connections.hold(newest.id, id);
+			for (let { id, state } of builds) if (state === "queued") await rehome(id).catch(() => {});
 		},
 		/** Move a document's queued build to its machine's newest connection, if its own is gone. */
 		settle(id: string) {

@@ -867,6 +867,17 @@ the server refuses while accepted comments await plan changes or required
 investigations are open, but never for an open decision; under
 `LIVE_BUILD` it is the Build plan press that made the document live.
 
+A machine runs as many builds at once as its connector reports in `chopin-connector-builds` (one
+for a connector that reports none), and a build is never refused because its machine is busy: it
+waits in line on the machine and starts by itself. The slots and the line belong to the machine
+(`Connections` in `experiments/connections.ts`), not to one connection: a connector that registers
+again keeps every place, and which connection a build is bound to is its own persisted
+`connectionId`, which the sweep and a new connection move to the machine's newest one. Add a slot
+only with `take` (in line by when it was asked for, then promoted) or, for a build that already
+runs, `hold`; never assign one directly, or a newer build overtakes an older one. A restart
+forgets every slot: `channels.building()` lists the documents whose builds are still going, so the
+starting process watches them and their machine's next connection takes them back.
+
 An approved graph binds one plan revision, graph version, and graph revision.
 `start_implementation` atomically claims those values and locks the graph. Task,
 pull-request, blocker, revision, and verification transitions persist before

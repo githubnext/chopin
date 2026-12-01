@@ -911,6 +911,27 @@ export class PostgresStorage implements StorageAdapter {
 		scan: (repositoryId, limit, after, includeArchived) =>
 			this.#scanChannels(repositoryId, limit, after, includeArchived),
 		unansweredDecisions: repositoryId => this.#unansweredDecisions(repositoryId),
+		building: () =>
+			this.#run("find the documents with a build still going", async () => {
+				// A sidecar is kept as JSON text in a jsonb string; only those naming builds are read.
+				let rows = await this.#sql<{ id: string }[]>`
+					SELECT id FROM (
+						SELECT channels.id,
+							CASE jsonb_typeof(channel_state.sidecar)
+								WHEN 'string' THEN (channel_state.sidecar #>> '{}')::jsonb
+								ELSE channel_state.sidecar
+							END AS sidecar
+						FROM channels
+						JOIN channel_state ON channel_state.channel_id = channels.id
+						WHERE channels.parent_channel_id IS NULL
+							AND strpos(channel_state.sidecar::text, 'builds') > 0
+					) AS documents
+					WHERE jsonb_typeof(sidecar -> 'builds') = 'array'
+						AND sidecar -> 'builds' -> -1 ->> 'state' IN ('queued', 'starting', 'running')
+					ORDER BY id
+				`;
+				return rows.map(row => row.id);
+			}),
 		unansweredDecisionCounts: (repositoryId, channelIds) =>
 			this.#unansweredDecisionCounts(repositoryId, channelIds),
 		claimAgentOwner: (channelId, sessionId, now) =>

@@ -520,6 +520,17 @@ export class MemoryStorage implements StorageAdapter {
 		scan: (repositoryId, limit, after, includeArchived) =>
 			this.#scanChannels(repositoryId, limit, after, includeArchived),
 		unansweredDecisions: repositoryId => Promise.resolve(this.#unansweredDecisions(repositoryId)),
+		building: () =>
+			Promise.resolve(
+				[...this.#channels.values()].filter(channel => {
+					if (channel.parentChannelId) return false;
+					let builds = (this.#sidecars.get(channel.id) as { builds?: unknown } | null)?.builds;
+					let state = Array.isArray(builds)
+						? (builds.at(-1) as { state?: unknown } | undefined)?.state
+						: undefined;
+					return state === "queued" || state === "starting" || state === "running";
+				}).map(channel => channel.id).toSorted(),
+			),
 		unansweredDecisionCounts: (repositoryId, channelIds) =>
 			Promise.resolve(this.#unansweredDecisionCounts(repositoryId, channelIds)),
 		claimAgentOwner: (channelId, sessionId, now) =>

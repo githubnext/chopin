@@ -743,6 +743,59 @@ export function storageContract(name: string, factory: Factory): void {
 			}
 		});
 
+		it("lists the top-level documents whose latest build is still going", async () => {
+			let storage = await opened(factory);
+			try {
+				let { userId, channelId, repositoryId, lease } = await userAndChannel(storage);
+				let build = (state: string) => ({ id: id("build"), state });
+				let commit = (target: string, sidecar: JsonValue, expectedRevision = 0) =>
+					storage.collaboration.commit({
+						channelId: target,
+						lease,
+						expectedRevision,
+						operationId: id("builds"),
+						epoch: "epoch-builds",
+						sidecar,
+						events: [],
+						now: new Date("2026-01-06T03:04:05.000Z"),
+					});
+				let channel = (title: string, parentChannelId?: string) =>
+					storage.channels.create({
+						id: id("build-channel"),
+						repositoryId,
+						repositoryOwner: "octo-org",
+						repositoryName: "score",
+						title,
+						createdBy: userId,
+						...(parentChannelId ? { parentChannelId } : {}),
+						now: new Date("2026-01-03T03:04:05.000Z"),
+					});
+				await commit(channelId, { builds: [build("failed"), build("queued")] });
+				let running = await channel("Running");
+				await commit(running.id, { builds: [build("running")] });
+				let ended = await channel("Ended");
+				await commit(ended.id, { builds: [build("queued"), build("stopped")] });
+				let none = await channel("No builds");
+				await commit(none.id, { questions: [] });
+				let child = await channel("Child", channelId);
+				await commit(child.id, { builds: [build("queued")] });
+				let archived = await channel("Archived");
+				await commit(archived.id, { builds: [build("starting")] });
+				await storage.channels.archive({
+					id: archived.id,
+					now: new Date("2026-01-07T03:04:05.000Z"),
+					lease: await testLease(storage),
+				});
+				let listed = await storage.channels.building();
+				expect(listed).toEqual(expect.arrayContaining([channelId, running.id, archived.id]));
+				for (let value of [ended.id, none.id, child.id]) expect(listed).not.toContain(value);
+				await commit(channelId, { builds: [build("queued"), build("failed")] }, 1);
+				expect(await storage.channels.building()).not.toContain(channelId);
+			} finally {
+				await storage.close();
+			}
+		});
+
 		it("archives and restores channels without hiding direct reads", async () => {
 			let storage = await opened(factory);
 			try {

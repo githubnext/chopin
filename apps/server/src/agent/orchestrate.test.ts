@@ -911,6 +911,29 @@ describe("orchestrate", () => {
 		]);
 		expect(built.unknown).toEqual([grandchild.id]);
 		expect(builtCalls.sort()).toEqual([login!.id, checkout!.id].sort());
+
+		// A machine whose every slot is taken queues the build and says where it waits.
+		let waiting = { id: "build-checkout", state: "queued" } as BuildRequest;
+		let holding = { id: "build-login", state: "queued" } as BuildRequest;
+		context.deps.startBuild = async input =>
+			input.channel.id === checkout!.id
+				? { status: "queued", build: waiting, position: 2, machine: "Laptop" }
+				: { status: "started", build: holding };
+		let lined = await context.call({ operation: "build", targets: [login!.id, checkout!.id] });
+		if (!lined.ok || lined.operation !== "build") throw new Error("build failed");
+		expect(byTitle(lined.documents)).toEqual([
+			{
+				id: checkout!.id,
+				title: "Checkout",
+				url: checkout!.url,
+				status: "queued",
+				build: waiting,
+				position: 2,
+				machine: "Laptop",
+			},
+			{ id: login!.id, title: "Login", url: login!.url, status: "started", build: holding },
+		]);
+		expect(lined.next).toContain("position");
 	});
 });
 
