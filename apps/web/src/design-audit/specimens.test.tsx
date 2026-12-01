@@ -336,11 +336,12 @@ describe("design audit specimens", () => {
 				"Marked ready by @mona at revision 14",
 				"Mark the plan ready to build?",
 				'aria-label="Plan: Ready. Marked ready by @mona at revision 14, 1m ago"',
+				"Held as a draft by @mona until a member marks it ready.",
 			]
 		) {
 			expect(planState).toContain(words);
 		}
-		expect(planState.match(/aria-label="Plan state"/g)).toHaveLength(4);
+		expect(planState.match(/aria-label="Plan state"/g)).toHaveLength(5);
 		expect(plate(markup, "lists")).toContain('class="document-status-badge">Archived<');
 		let empty = plate(markup, "empty");
 		expect(empty).toContain('<p class="project-sidebar-empty">No documents</p>');

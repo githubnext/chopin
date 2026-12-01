@@ -185,6 +185,22 @@ test("Mark ready asks first, quoting why the plan is a draft, then lets the plan
 	await shoot(page, "marked-ready-light");
 });
 
+test("a member's Convert to draft holds the plan until a member marks it ready", async ({ seed, join: enter }) => {
+	await seed(SOURCE, seeded(READY));
+	let page = await enter("ana", DESKTOP);
+	await openBuild(page);
+	let card = page.getByRole("region", { name: "Plan state" });
+	await card.getByRole("button", { name: "Convert to draft…" }).click();
+	let dialog = page.getByRole("dialog", { name: "Convert the plan to a draft?" });
+	await dialog.getByRole("button", { name: "Convert to draft", exact: true }).click();
+	await expect(dialog).toBeHidden();
+	await expect(card).toContainText("Converted to draft by @ana at revision 14");
+	await expect(card).toContainText("Held as a draft by @ana until a member marks it ready.");
+	await expect(page.getByRole("button", { name: "Build plan", exact: true }))
+		.toHaveAttribute("aria-disabled", "true");
+	await shoot(page, "held-light");
+});
+
 test("a fan-out document lists each document's plan state beside its build", async ({ seed, join: enter }) => {
 	await seed([
 		"# Verify the whole store",

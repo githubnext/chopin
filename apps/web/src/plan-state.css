@@ -22,6 +22,13 @@
 	overflow-wrap: anywhere;
 }
 
+.plan-state-held {
+	margin: 0;
+	color: var(--color-text-secondary);
+	font-size: var(--text-xs);
+	overflow-wrap: anywhere;
+}
+
 .plan-state-checking {
 	display: inline-flex;
 	align-items: center;

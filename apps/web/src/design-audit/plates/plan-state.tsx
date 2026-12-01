@@ -87,6 +87,16 @@ let index = [
 	"| [Verify the cart screen](https://example.com) | idle | 1 | built | draft: changed since ready at revision 9 |",
 ].join("\n") + "\n";
 
+const HELD: PlanStateView = {
+	state: "draft",
+	reason: "The checkout route needs a rethink",
+	revision: REVISION,
+	by: { kind: "member", login: "mona" },
+	at: at(2),
+	seq: 5,
+	heldBy: { login: "mona" },
+};
+
 export function PlanStatePlate() {
 	let prompt = planStatePrompt(DRAFT, "ready", REVISION);
 	let convert = planStatePrompt(READY, "draft", REVISION);
@@ -101,6 +111,7 @@ export function PlanStatePlate() {
 				<Specimen label="Ready, by the Planner" view={READY} />
 				<Specimen label="Changed since it was marked ready" view={CHANGED} />
 				<Specimen label="Ready, by a member" view={BY_MEMBER} />
+				<Specimen label="Held as a draft by a member" view={HELD} />
 				<div className="design-audit-plan-state-specimen">
 					<StateLabel>Mark ready</StateLabel>
 					<div
