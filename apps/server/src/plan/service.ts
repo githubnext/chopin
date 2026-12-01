@@ -85,6 +85,7 @@ import type { StorageAdapter } from "../storage/port";
 import type { PendingCardAction } from "../questions/card-actions";
 import type { ClaimInput, ClaimResult, Graph, Run } from "../tasks/graphs";
 import type { LiveBuild } from "../tasks/builds";
+import type { BuildNotice } from "../tasks/build-notices";
 import type { PlanSource } from "../tasks/plan-source";
 import type { Lifecycle, LifecycleInput, LifecycleResult } from "../tasks/lifecycle";
 
@@ -152,10 +153,11 @@ export type Backend = {
 	/** A document's editing lock was released and announced. */
 	onEditingUnlocked?: (channelId: string) => void;
 	/**
-	 * A build opened a pull request or ended, after it was persisted: post the line in Chat. Called
-	 * once per notice for each open plan; the notice's ID keeps a repeat to one line.
+	 * A build opened a pull request or ended, after it was persisted: post the line in Chat, and hand
+	 * a build that stopped before it finished to the Planner. Called once per notice for each open
+	 * plan; the notice's ID keeps a repeat to one line.
 	 */
-	onBuildNotice?: (channelId: string, notice: { id: string; text: string }) => void;
+	onBuildNotice?: (channelId: string, notice: BuildNotice) => void;
 };
 
 export type DocumentTarget = {

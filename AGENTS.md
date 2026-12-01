@@ -336,7 +336,8 @@ durable.
 - **Planner ownership is process-bound.** The first eligible Planner or
   model-backed research request supplies its GitHub App token and Copilot
   entitlement. Server-authored turns nobody typed (re-linking decisions after a
-  build, settling a prototyped passage) never claim an owner; under
+  build, handing the Planner a build that stopped before it finished, settling a
+  prototyped passage) never claim an owner; under
   `HARNESS=remote` they also wait for an attached Planner. The database stores only a token-free owner reference and durable
   context.
 - **Planner tools are repository-fixed under `copilot-sdk`.** That
