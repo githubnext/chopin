@@ -88,6 +88,12 @@ function refusal(status: number, code: string) {
 }
 
 /**
+ * How far before a launch's deadline, by the connector's clock, a refusal that it ended is taken as
+ * the deadline passing by Chopin's clock, which may run ahead: the run is renewing it, not over.
+ */
+export const DEADLINE_SKEW_MS = 5 * 60_000;
+
+/**
  * What the relay answers while the run it relays for is renewing a launch past its deadline, in the
  * shape Chopin's proxy refuses in: a refusal an agent tries again, never the run's end.
  */
@@ -177,7 +183,8 @@ export function startAiRelay(options: { fetch?: typeof fetch } = {}): AiRelay {
 			let held = launches.get(key);
 			if (!held) return refusal(404, "no-launch");
 			if (held.told) return ended();
-			let lapsed = () => held.expiresAt !== undefined && Date.now() >= held.expiresAt;
+			let lapsed = (skew = 0) =>
+				held.expiresAt !== undefined && Date.now() >= held.expiresAt - skew;
 			if (lapsed()) return renewing();
 			let rest = url.pathname.slice(`/${key}/${provider}`.length);
 			if (rest && !rest.startsWith("/")) return refusal(404, "route");
@@ -221,8 +228,9 @@ export function startAiRelay(options: { fetch?: typeof fetch } = {}): AiRelay {
 			}
 			let code = held.told ? undefined : await endRefusal(answer);
 			if (code && await (held.asking ??= over(held, code).finally(() => held.asking = undefined))) {
-				// A launch that only reached its deadline is being renewed: the run goes on.
-				if (lapsed()) {
+				// A launch that only reached its deadline, by Chopin's clock, is being renewed: the run
+				// goes on.
+				if (lapsed(DEADLINE_SKEW_MS)) {
 					await answer.body?.cancel();
 					return renewing();
 				}

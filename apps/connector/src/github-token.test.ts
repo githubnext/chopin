@@ -229,6 +229,38 @@ test("a build's token outlives a Chopin it can't reach: past its expiry nothing 
 	}
 });
 
+test("a build's token is taken away the moment it expires without a renewal, however long until the next try", async () => {
+	let server = chopin([
+		issued(`ghs_${"J".repeat(36)}`, Date.now() + 200),
+		() => new Response("unavailable", { status: 503 }),
+	]);
+	let folder = await mkdtemp(join(tmpdir(), "chopin-github-expiry-"));
+	try {
+		let github = await githubToken({
+			url: server.url,
+			machine: MACHINE,
+			repository: "org/repo",
+			purpose: "run",
+			run: "run-1",
+			folder,
+			renewBeforeMs: 100,
+			keepTrying: true,
+			retryMs: 5_000,
+		});
+		await Bun.sleep(150);
+		expect(existsSync(github.file)).toBe(true);
+		await Bun.sleep(150);
+		// Expired, with the next try seconds away: nothing can push with it meanwhile.
+		expect(existsSync(github.file)).toBe(false);
+		expect(existsSync(join(github.config, "hosts.yml"))).toBe(false);
+		expect(github.expired.aborted).toBe(false);
+		await github.stop();
+	} finally {
+		server.stop();
+		await rm(folder, { recursive: true, force: true });
+	}
+});
+
 test("a build's token Chopin refuses to renew for good stops the build, saying why", async () => {
 	let server = chopin([
 		issued(`ghs_${"F".repeat(36)}`, Date.now() + 150),

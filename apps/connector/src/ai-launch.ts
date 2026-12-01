@@ -45,8 +45,9 @@ export type KeptAiLaunch = {
  * once with the words the run's end says. Nothing is asked once `stop` was called.
  *
  * A launch that no longer gives every provider the agent started with is never swapped in, as the
- * agent would lose a provider it relies on: it is ended at once and asked for again, unless Chopin
- * withheld that provider for good, in which case `lost` is called once the launch held now ends.
+ * agent would lose a provider it relies on: it is ended at once and asked for again. When Chopin
+ * withheld that provider, or every account, for good, it is still asked for again slowly, as the
+ * person may connect it again, and `lost` is called if the launch held now expires first.
  */
 export function keepAiLaunch(options: {
 	first: RunAiLaunch;
@@ -98,15 +99,28 @@ export function keepAiLaunch(options: {
 		let left = held.expiresAt - now();
 		return left - Math.min(renewBefore, left / 2);
 	};
-	/** Renews nothing more, and ends the run once the launch it holds can serve it no longer. */
+	/** Why the run can't go on past the launch it holds, while every renewal since says so. */
+	let doomed: string | undefined;
+	let deadline: ReturnType<typeof setTimeout> | undefined;
+	let again = () => wait(Math.min(retryMs * 2 ** failures++, retryMax));
+	/**
+	 * Chopin said, for good, that the run no longer has what its agent started with: it keeps asking
+	 * slowly, as the person may connect the account again, and the run ends once the launch it holds
+	 * expires unless a renewal gave everything back by then.
+	 */
 	let loseAtDeadline = (reason: string) => {
-		stopped = true;
-		clearTimeout(timer);
-		timer = setTimeout(
-			() => options.lost(reason),
-			Math.min(Math.max(held.expiresAt - now(), 0), 2 ** 31 - 1),
-		);
-		timer.unref?.();
+		doomed = reason;
+		if (!deadline) {
+			deadline = setTimeout(() => {
+				if (doomed !== undefined && !stopped) {
+					stopped = true;
+					clearTimeout(timer);
+					options.lost(doomed);
+				}
+			}, Math.min(Math.max(held.expiresAt - now(), 0), 2 ** 31 - 1));
+			deadline.unref?.();
+		}
+		again();
 	};
 	let renew = async () => {
 		let next: RunAiLaunch | undefined;
@@ -115,8 +129,9 @@ export function keepAiLaunch(options: {
 		} catch (error) {
 			if (stopped) return;
 			if (error instanceof NoAiAccount) {
-				// The agent keeps its models until the launch it holds ends; then the run can't go on.
-				loseAtDeadline(error.message);
+				// Chopin couldn't finish checking the accounts: that passes, so it is asked again.
+				if (error.unchecked) again();
+				else loseAtDeadline(error.message);
 				return;
 			}
 			let code = errorCode(error);
@@ -125,7 +140,7 @@ export function keepAiLaunch(options: {
 				options.lost("Chopin ended this run's access to its AI models.");
 				return;
 			}
-			wait(Math.min(retryMs * 2 ** failures++, retryMax));
+			again();
 			return;
 		}
 		if (stopped) {
@@ -146,10 +161,13 @@ export function keepAiLaunch(options: {
 				loseAtDeadline(withdrawn(gone));
 				return;
 			}
-			wait(Math.min(retryMs * 2 ** failures++, retryMax));
+			again();
 			return;
 		}
 		failures = 0;
+		doomed = undefined;
+		clearTimeout(deadline);
+		deadline = undefined;
 		let previous = held;
 		held = next;
 		seen.push(next.launch, ...next.providers.map(grant => grant.placeholder));
@@ -164,6 +182,7 @@ export function keepAiLaunch(options: {
 		async stop() {
 			stopped = true;
 			clearTimeout(timer);
+			clearTimeout(deadline);
 			asking.abort();
 			await renewing;
 			for (let [launch, at] of retiring) {

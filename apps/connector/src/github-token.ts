@@ -185,6 +185,16 @@ export async function githubToken(
 	await save(first.token);
 	let lapsed = new AbortController();
 	let timer: ReturnType<typeof setTimeout> | undefined;
+	/** For a token that keeps trying: takes it away the moment it expires without a renewal. */
+	let expiry: ReturnType<typeof setTimeout> | undefined;
+	let watch = (expiresAt: number) => {
+		if (!options.keepTrying || stopped) return;
+		clearTimeout(expiry);
+		expiry = setTimeout(() => {
+			if (!stopped) void forget();
+		}, Math.min(Math.max(expiresAt - Date.now(), 0), 2 ** 31 - 1));
+		expiry.unref?.();
+	};
 	let renewing: Promise<void> | undefined;
 	let stopped = false;
 	let failures = 0;
@@ -211,6 +221,7 @@ export async function githubToken(
 			failures = 0;
 			seen.push(next.token);
 			await save(next.token);
+			watch(next.expiresAt);
 			schedule(next.expiresAt);
 		} catch (error) {
 			if (stopped) return;
@@ -237,6 +248,7 @@ export async function githubToken(
 			} else schedule(expiresAt, Math.min(retryMs, expiresAt - Date.now()));
 		}
 	};
+	watch(first.expiresAt);
 	schedule(first.expiresAt);
 	return {
 		token: first.token,
@@ -250,6 +262,7 @@ export async function githubToken(
 		async stop() {
 			stopped = true;
 			clearTimeout(timer);
+			clearTimeout(expiry);
 			asking.abort();
 			// A renewal still writing the file finishes before it goes.
 			await renewing;
