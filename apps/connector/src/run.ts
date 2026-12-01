@@ -18,6 +18,7 @@ import {
 import type { GitHubGrantRequest, RunAiLaunch } from "./machine";
 import { endMachineAiLaunch, machineAiLaunch, NoAiAccount } from "./machine";
 import { type AiRelay, type RelayedLaunch, startAiRelay } from "./ai-relay";
+import { keepAiLaunch, type KeptAiLaunch } from "./ai-launch";
 import { agentAiEnvironment, managedEnvironment } from "./ai-agent";
 import { type McpTokenFile, mcpTokenFile } from "./mcp-token";
 import { AgentTimedOut, runAgent, timedOut } from "./acp";
@@ -70,6 +71,8 @@ type Options = {
 	 * connection does; two minutes by default. The connector then stops, as pairing is needed.
 	 */
 	forgetMs?: number;
+	/** How long an investigation's or prototype's agent may work, for tests; `INVESTIGATION_LIMIT_MS` by default. */
+	investigationLimitMs?: number;
 	/** The jitter source for retries, for tests. */
 	random?: () => number;
 	/** The clock for how long Chopin has been out of reach, for tests. */
@@ -88,8 +91,6 @@ type Options = {
 	/** Where the agent starts: a microVM of its own. */
 	sandbox: Sandbox;
 	agentStore?: AgentStore;
-	/** How long a build's or rebuild's agent may work, for tests; `BUILD_LIMIT_MS` by default. */
-	buildLimitMs?: number;
 	/**
 	 * Asks Chopin for the run's AI launch with the run's credential, and ends it with the launch's own;
 	 * by default with `machine`. A run with neither, or against a Chopin that hands out no launch
@@ -108,13 +109,12 @@ class AiLaunchFailed extends Error {
 
 /** How long the end of a run's AI launch may take before it is left to its deadline. */
 const AI_END_MS = 10_000;
-/** How long an investigation's or prototype's agent may work before it is stopped. */
-export const INVESTIGATION_LIMIT_MS = 60 * 60 * 1000;
 /**
- * How long a build's agent may work through all of its tasks in one turn before it is stopped.
- * A build of a few tasks that each verify the whole workspace can take most of an hour per task.
+ * How long an investigation's or prototype's agent may work before it is stopped. A build's or
+ * rebuild's has no limit: nobody can tell beforehand how long its proofs take, so it works until it
+ * ends its turn, a person stops it, or it can no longer reach Chopin.
  */
-export const BUILD_LIMIT_MS = 4 * 60 * 60 * 1000;
+export const INVESTIGATION_LIMIT_MS = 60 * 60 * 1000;
 export const STOPPED = "Stopped from the connector terminal.";
 /** A run out of reach says it is still trying at most this often. */
 const RETRY_SAID_MS = 10_000;
@@ -296,7 +296,12 @@ export async function runWork(
 			options.github
 				? options.github(request)
 				: options.machine
-				? githubToken({ ...request, url: options.url, machine: options.machine })
+				? githubToken({
+					...request,
+					url: options.url,
+					machine: options.machine,
+					keepTrying: implementation,
+				})
 				: Promise.reject(new GitHubRefused("no-grant", repository))
 		);
 	// A token that lapsed without a renewal stops the agent, which could no longer push.
@@ -316,6 +321,8 @@ export async function runWork(
 		: undefined);
 	/** What Chopin handed the run for its agent's models: kept here, and its stand-ins relayed. */
 	let launched: RunAiLaunch | undefined;
+	/** The launch renewed before each deadline for as long as the run lasts. */
+	let kept: KeptAiLaunch | undefined;
 	let relayed: RelayedLaunch | undefined;
 	/** A relay of the run's own, where its sandbox has none. */
 	let ownRelay: AiRelay | undefined;
@@ -325,12 +332,12 @@ export async function runWork(
 		...mcp?.secrets() ?? [],
 		...launched?.launch ? [launched.launch] : [],
 		...launched?.providers.map(grant => grant.placeholder) ?? [],
+		...kept?.secrets() ?? [],
 	];
 	let agentStop: string | undefined;
 	/** How the run ended, for its journal; a run cut short before it ends says nothing. */
 	let outcome: RunOutcome | undefined;
-	// A build's agent works through every task in one turn, so it gets longer than an investigation.
-	let limit = implementation ? options.buildLimitMs ?? BUILD_LIMIT_MS : INVESTIGATION_LIMIT_MS;
+	let limit = implementation ? undefined : options.investigationLimitMs ?? INVESTIGATION_LIMIT_MS;
 	try {
 		let checkout = await options.checkouts.resolve(repository, token);
 		// A registered checkout needs no token to be found, but fetching the run's commit into it
@@ -403,6 +410,21 @@ export async function runWork(
 			relayed = relay.open(launched.launch, launched.providers, () => {
 				ended ??= "Chopin ended this run's access to its AI models.";
 				abort.abort();
+			}, launched.expiresAt);
+			let open = relayed;
+			let launcher = ai!;
+			// However long the run works, its launch is renewed before each deadline; a renewal
+			// Chopin refuses for good ends the run, and one that fails for now never does.
+			kept = keepAiLaunch({
+				first: launched,
+				renew: async signal =>
+					await launcher.launch(claim.runToken, AbortSignal.any([signal, abort.signal])),
+				end: launch => launcher.end(launch),
+				replaced: next => open.replace(next.launch, next.providers, next.expiresAt),
+				lost: reason => {
+					ended ??= reason;
+					abort.abort();
+				},
 			});
 			agentHome = agentFolder(path);
 			await rm(agentHome, { recursive: true, force: true });
@@ -432,7 +454,7 @@ export async function runWork(
 		let stop = await runAgent({
 			what: `the ${kind} ${input.id}`,
 			...(options.onAgent ? { onInfo: options.onAgent } : {}),
-			limitMs: limit,
+			...(limit === undefined ? {} : { limitMs: limit }),
 			sandbox: options.sandbox,
 			own: [tokenFolder(path), ...agentHome ? [agentHome] : []],
 			...(agentHome ? { agentHome } : {}),
@@ -598,7 +620,7 @@ export async function runWork(
 		// An agent stopped at its time limit says so wherever the run's end shows: here, in its
 		// journal and in Chopin, never as an unexplained failure.
 		let late = error instanceof AgentTimedOut
-			|| error instanceof Error && error.message === timedOut(limit);
+			|| limit !== undefined && error instanceof Error && error.message === timedOut(limit);
 		// Chopin gave no GitHub token, or no AI account to run on, and its reason says what fixes it.
 		let refused = error instanceof GitHubRefused || error instanceof NoAiAccount
 			|| error instanceof AiLaunchFailed;
@@ -644,7 +666,8 @@ export async function runWork(
 	} finally {
 		relayed?.close();
 		await ownRelay?.close().catch(() => {});
-		if (launched && ai) await ai.end(launched.launch).catch(() => {});
+		if (kept) await kept.stop();
+		else if (launched && ai) await ai.end(launched.launch).catch(() => {});
 		github?.expired.removeEventListener("abort", lapsed);
 		await mcp?.stop().catch(() => {});
 		await issued?.then(value => value.stop()).catch(() => {});

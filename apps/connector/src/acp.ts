@@ -47,7 +47,7 @@ export type AgentOptions = {
 	agentHome?: string;
 	/** The repository its guest clones and works in (see `Launch.repository`). */
 	repository?: GuestRepository;
-	/** How long the agent's turn may run before it is stopped; one hour unless said. */
+	/** How long the agent's turn may run before it is stopped; no limit unless said. */
 	limitMs?: number;
 	/** What it is, as `chopin status` names it while it waits for room (see `Launch.what`). */
 	what?: string;
@@ -335,8 +335,10 @@ export async function runAgent(options: AgentOptions): Promise<string> {
 		options.onStart?.();
 		await options.onSession?.(sessionId);
 		clearTimeout(deadline);
-		let limit = options.limitMs ?? 60 * 60 * 1000;
-		deadline = setTimeout(() => connection.close(new AgentTimedOut(limit)), limit);
+		let limit = options.limitMs;
+		if (limit !== undefined) {
+			deadline = setTimeout(() => connection.close(new AgentTimedOut(limit)), limit);
+		}
 		if (options.signal.aborted) {
 			cancel();
 			throw new Error("Investigation cancelled.");

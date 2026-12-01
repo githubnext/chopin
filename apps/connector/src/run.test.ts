@@ -19,8 +19,7 @@ import { serveWork } from "./connection";
 import { createOutput } from "./output";
 import { processesIn } from "./processes";
 import { checkouts } from "./checkouts";
-import { BUILD_LIMIT_MS, INVESTIGATION_LIMIT_MS, runWork, STOPPED } from "./run";
-import { timedOut } from "./acp";
+import { runWork, STOPPED } from "./run";
 import { connectors, git, lockWorkspace, startFailures } from "./workspace";
 import { ConnectorError, remote } from "./mcp";
 import { machineAiLaunch, register } from "./machine";
@@ -129,38 +128,20 @@ test("the controller keeps the claimed document on every rebuild renewal and sta
 	for (let [, args] of sent) expect(args.documentId).toBe(documentId);
 });
 
-test("a build whose agent runs past its limit says so in Chopin, the terminal and its journal", async () => {
-	let err = "";
-	let journal: Record<string, unknown> | undefined;
-	let output = createOutput(
-		{ write: () => true } as never,
-		{ write: (text: string) => (err += text, true) } as never,
-		{ NO_COLOR: "1" },
-	);
-	let { id, calls } = await run(
-		{},
-		["--hang"],
-		() => ({}),
-		undefined,
-		{ buildLimitMs: 300, output },
-		async ({ state, id }) => {
-			journal = JSON.parse(await readFile(join(state, "runs", `${id}.json`), "utf8"));
-		},
-	);
-	let said = "Its agent ran for less than a minute, so chopin stopped it.";
-	expect(calls.filter(([name]) => name !== "renew_implementation_build").at(-1)).toEqual([
+test("a build's agent has no time limit: it works on until it ends its turn or someone stops it", async () => {
+	let abort = new AbortController();
+	setTimeout(() => abort.abort(), 900);
+	// An investigation given this limit would have been stopped long before the build was.
+	let { id, calls } = await run({}, ["--hang"], () => ({}), abort.signal, {
+		investigationLimitMs: 100,
+	});
+	let reports = calls.filter(([name]) => name === "report_implementation_build");
+	// Stopped by the person at the terminal, never for running too long.
+	expect(reports.at(-1)).toEqual([
 		"report_implementation_build",
-		{ id, state: "failed", error: said },
+		{ id, state: "failed", error: STOPPED },
 	]);
-	expect(err).toContain(`Failed: ${said}`);
-	expect(err).not.toContain("Investigation");
-	expect(journal).toMatchObject({ state: "finished", outcome: { state: "failed", error: said } });
-});
-
-test("a build gets hours to work, an investigation one", async () => {
-	expect(BUILD_LIMIT_MS).toBeGreaterThan(INVESTIGATION_LIMIT_MS);
-	expect(timedOut(BUILD_LIMIT_MS)).toBe("Its agent ran for 4 hours, so chopin stopped it.");
-	expect(timedOut(INVESTIGATION_LIMIT_MS)).toBe("Its agent ran for 1 hour, so chopin stopped it.");
+	expect(JSON.stringify(calls)).not.toContain("so chopin stopped it");
 });
 
 test("a living document's first build gets a prompt without verification or revision", async () => {
@@ -1912,6 +1893,128 @@ test("an agent that reads no provider's variables lists each granted provider's 
 		}
 	} finally {
 		await service.stop(true);
+		await rm(folder, { recursive: true, force: true });
+	}
+});
+
+test("a long build keeps pushing, calling its model and Chopin's tools across many renewals of every credential it holds", async () => {
+	let folder = await mkdtemp(join(tmpdir(), "chopin-long-build-"));
+	let report = join(folder, "report.json");
+	/** How long each credential Chopin hands out lasts: a few of the agent's rounds. */
+	let life = 600;
+	let issued = { github: new Map<string, number>(), mcp: new Map<string, number>() };
+	let launches = new Map<string, { expiresAt: number; placeholder: string; ended: boolean }>();
+	let counts = { github: 0, mcp: 0, launch: 0 };
+	let origin = "";
+	let chopin = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(request): Promise<Response> {
+			let { pathname } = new URL(request.url);
+			let good = (map: Map<string, number>, value: string) => (map.get(value) ?? 0) > Date.now();
+			if (pathname === "/api/connector/github-token") {
+				let token = `ghs_${String(++counts.github).padStart(36, "0")}`;
+				issued.github.set(token, Date.now() + life);
+				return Response.json({
+					token,
+					expiresAt: issued.github.get(token),
+					kind: "installation",
+					permissions: { contents: "write", pull_requests: "write", metadata: "read" },
+					identity: BOT,
+					starter: STARTER,
+				});
+			}
+			if (pathname === "/api/connector/mcp-token") {
+				let token = `chopin_mcp_${++counts.mcp}`;
+				issued.mcp.set(token, Date.now() + life);
+				return Response.json({ token, expiresAt: issued.mcp.get(token) });
+			}
+			if (pathname === "/api/connector/ai-launch") {
+				let n = ++counts.launch;
+				let launch = { expiresAt: Date.now() + life, placeholder: `chopin_ai_${n}`, ended: false };
+				launches.set(`launch_${n}`, launch);
+				return Response.json({
+					launch: `launch_${n}`,
+					expiresAt: launch.expiresAt,
+					providers: [{
+						provider: "openai",
+						baseUrl: `${origin}/api/v1/ai/openai/v1`,
+						placeholder: launch.placeholder,
+						keyVariable: "OPENAI_API_KEY",
+					}],
+					withheld: [],
+				});
+			}
+			if (pathname === "/api/connector/ai-launch/end") {
+				let { launch } = await request.json() as { launch: string };
+				let held = launches.get(launch);
+				if (held) held.ended = true;
+				return Response.json({ ended: !!held });
+			}
+			if (pathname === "/api/v1/ai/openai/v1/chat/completions") {
+				let held = launches.get(request.headers.get("x-chopin-launch") ?? "");
+				let live = held && !held.ended && held.expiresAt > Date.now()
+					&& request.headers.get("authorization") === `Bearer ${held.placeholder}`;
+				return live
+					? Response.json({ choices: [{ message: { content: "ok" } }] })
+					: Response.json({ error: { type: "chopin_proxy", code: "launch-ended" } }, {
+						status: 401,
+					});
+			}
+			if (pathname === "/push") {
+				let token = (request.headers.get("authorization") ?? "").replace(/^token /, "");
+				return new Response(null, { status: good(issued.github, token) ? 200 : 401 });
+			}
+			if (pathname === "/tools") {
+				let token = (request.headers.get("authorization") ?? "").replace(/^Bearer /, "");
+				return new Response(null, { status: good(issued.mcp, token) ? 200 : 401 });
+			}
+			return new Response(null, { status: 404 });
+		},
+	});
+	origin = `http://127.0.0.1:${chopin.port}`;
+	try {
+		let { calls } = await run({}, [], undefined, undefined, {
+			command: [
+				process.execPath,
+				new URL("./testing/long-build-agent.ts", import.meta.url).pathname,
+			],
+			env: {
+				LONG_BUILD_REPORT: report,
+				LONG_BUILD_CHECK: origin,
+				LONG_BUILD_ROUNDS: "25",
+				LONG_BUILD_EVERY: "100",
+			},
+			url: origin,
+			machine: "chopin_m_machine",
+			github: undefined,
+			ai: {
+				launch: (runToken, signal) => machineAiLaunch(origin, "chopin_m_machine", runToken, signal),
+				end: async launch => {
+					await fetch(`${origin}/api/connector/ai-launch/end`, {
+						method: "POST",
+						body: JSON.stringify({ launch }),
+					});
+				},
+			},
+		});
+		let rounds = JSON.parse(await readFile(report, "utf8")) as Array<Record<string, number>>;
+		// Every round of a build that outlived each credential several times over succeeded.
+		expect(rounds).toHaveLength(25);
+		expect(rounds.filter(round => round.push !== 200 || round.model !== 200 || round.tools !== 200))
+			.toEqual([]);
+		expect(counts.github).toBeGreaterThanOrEqual(4);
+		expect(counts.mcp).toBeGreaterThanOrEqual(4);
+		expect(counts.launch).toBeGreaterThanOrEqual(4);
+		expect(calls.filter(([name]) => name === "report_implementation_build").at(-1)?.[1])
+			.toMatchObject({ state: "stopped" });
+		// Nothing is renewed once the build has ended, and every launch it was handed is ended.
+		let after = { ...counts };
+		await Bun.sleep(life * 2);
+		expect(counts).toEqual(after);
+		expect([...launches.values()].every(launch => launch.ended)).toBe(true);
+	} finally {
+		await chopin.stop(true);
 		await rm(folder, { recursive: true, force: true });
 	}
 });

@@ -1,0 +1,162 @@
+import { afterEach, expect, test } from "bun:test";
+import { keepAiLaunch, type KeptAiLaunch } from "./ai-launch";
+import { ConnectorError } from "./mcp";
+import { NoAiAccount, type RunAiLaunch } from "./machine";
+
+let kept: KeptAiLaunch[] = [];
+afterEach(async () => {
+	for (let each of kept.splice(0)) await each.stop();
+});
+
+function launch(n: number, lifeMs: number, providers = ["openai", "anthropic"]): RunAiLaunch {
+	return {
+		launch: `launch_${n}`,
+		expiresAt: Date.now() + lifeMs,
+		providers: providers.map(provider => ({
+			provider: provider as "openai",
+			baseUrl: `https://chopin.test/api/v1/ai/${provider}`,
+			placeholder: `chopin_ai_${provider}_${n}`,
+			keyVariable: "OPENAI_API_KEY",
+		})),
+		withheld: [],
+	};
+}
+
+/** A launch keeper whose Chopin answers each renewal with `answer`, recording what it was asked. */
+function keeper(answer: (asked: number) => Promise<RunAiLaunch | undefined>, lifeMs = 200) {
+	let log = {
+		asked: 0,
+		asking: 0,
+		most: 0,
+		ended: [] as string[],
+		swapped: [] as string[],
+		lost: [] as string[],
+	};
+	let held = keepAiLaunch({
+		first: launch(0, lifeMs),
+		renew: async () => {
+			log.asked++;
+			log.most = Math.max(log.most, ++log.asking);
+			try {
+				return await answer(log.asked);
+			} finally {
+				log.asking--;
+			}
+		},
+		end: async value => void log.ended.push(value),
+		replaced: next => void log.swapped.push(next.launch),
+		lost: reason => void log.lost.push(reason),
+		retryMs: 20,
+		retryMaxMs: 40,
+		replacedMs: 30,
+	});
+	kept.push(held);
+	return { held, log };
+}
+
+test("a run's launch is renewed before each deadline for as long as the run lasts, and the one it replaced ends once its requests are done", async () => {
+	let { held, log } = keeper(async asked => launch(asked, 200));
+	await Bun.sleep(700);
+	// Renewed at half each launch's life left: several times over what one launch would last.
+	expect(log.swapped.length).toBeGreaterThanOrEqual(4);
+	expect(held.current().launch).toBe(log.swapped.at(-1)!);
+	expect(held.current().expiresAt).toBeGreaterThan(Date.now());
+	// Every launch but the one held now has been ended, each after the one that replaced it.
+	expect(log.ended).toEqual(["launch_0", ...log.swapped.slice(0, -1)]);
+	expect(log.lost).toEqual([]);
+	expect(log.most).toBe(1);
+	await held.stop();
+	expect(log.ended.at(-1)).toBe(held.current().launch);
+	let asked = log.asked;
+	await Bun.sleep(300);
+	// Nothing is asked once the run has ended.
+	expect(log.asked).toBe(asked);
+});
+
+test("a renewal that fails for now is tried again past the deadline and never ends the run", async () => {
+	let { held, log } = keeper(async asked => {
+		if (asked <= 5) throw new ConnectorError("unavailable", "Chopin is restarting", 503);
+		return launch(asked, 10_000);
+	}, 100);
+	await Bun.sleep(600);
+	expect(log.lost).toEqual([]);
+	expect(log.asked).toBe(6);
+	expect(held.current().launch).toBe("launch_6");
+	expect(log.most).toBe(1);
+});
+
+test("one renewal at a time, however slowly Chopin answers", async () => {
+	let { log } = keeper(async asked => {
+		await Bun.sleep(150);
+		return launch(asked, 100);
+	}, 60);
+	await Bun.sleep(600);
+	expect(log.asked).toBeGreaterThanOrEqual(2);
+	expect(log.most).toBe(1);
+});
+
+test("a renewal answered after the run ended is ended at once and never swapped in", async () => {
+	let release!: () => void;
+	let { held, log } = keeper(
+		asked =>
+			asked === 1
+				? new Promise(resolve => release = () => resolve(launch(1, 10_000)))
+				: Promise.resolve(undefined),
+		40,
+	);
+	await Bun.sleep(60);
+	let stopping = held.stop();
+	release();
+	await stopping;
+	expect(log.swapped).toEqual([]);
+	expect(log.ended.sort()).toEqual(["launch_0", "launch_1"]);
+});
+
+test("Chopin saying the run is over ends it at once, with words its end says", async () => {
+	for (let code of ["launch-ended", "run-unknown"]) {
+		let { log } = keeper(async () => {
+			throw new ConnectorError(code, "over", 409);
+		}, 60);
+		await Bun.sleep(150);
+		expect(log.lost, code).toEqual(["Chopin ended this run's access to its AI models."]);
+		expect(log.asked, code).toBe(1);
+	}
+});
+
+test("losing an AI account, or a provider the agent started with, ends the run once the launch it holds ends", async () => {
+	let { log } = keeper(async () => {
+		throw new NoAiAccount("chopin needs an AI account to run this.");
+	}, 200);
+	await Bun.sleep(150);
+	// The launch held still serves the agent until its deadline.
+	expect(log.lost).toEqual([]);
+	await Bun.sleep(150);
+	expect(log.lost).toEqual(["chopin needs an AI account to run this."]);
+
+	let gone = keeper(async asked => ({
+		...launch(asked, 10_000, ["openai"]),
+		withheld: [{ provider: "anthropic", reason: "no-account" }],
+	}), 200);
+	await Bun.sleep(300);
+	expect(gone.log.swapped).toEqual([]);
+	expect(gone.log.ended).toEqual(["launch_1"]);
+	expect(gone.log.lost).toEqual([
+		"Chopin no longer gives this run anthropic, which its agent started with, so it stopped. "
+		+ "Connect the account again, then start it again.",
+	]);
+});
+
+test("a renewal missing a provider for now is ended and asked for again, keeping the launch held", async () => {
+	let { held, log } = keeper(async asked =>
+		asked === 1
+			? {
+				...launch(1, 10_000, ["openai"]),
+				withheld: [{ provider: "anthropic", reason: "sign-in-unavailable" }],
+			}
+			: launch(asked, 10_000), 100);
+	await Bun.sleep(250);
+	expect(log.ended).toEqual(["launch_1", "launch_0"]);
+	expect(log.swapped).toEqual(["launch_2"]);
+	expect(held.current().providers.map(grant => grant.provider)).toEqual(["openai", "anthropic"]);
+	expect(log.lost).toEqual([]);
+});
