@@ -8,7 +8,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ConnectorStopped, failureCause, failureKind, redacted, serveWork } from "./connection";
 import { SELF } from "./machine";
-import { ConnectorError, remote, reportOnRequests } from "./mcp";
+import { ConnectorError, refusalCode, remote, reportOnRequests } from "./mcp";
 import { createOutput } from "./output";
 
 type Tool = (args: Record<string, unknown>) => unknown | Promise<unknown>;
@@ -110,7 +110,7 @@ test("a server restart mid-wait reconnects after a backoff and receives the next
 	await first.server.stop(true);
 	await serving;
 	expect(ran).toEqual([["experiment", { claimed: "work-1" }]]);
-	// The drop retried at once; the refused retry then backed off before the server came back.
+	// No answer had come on the connection that dropped, so it backed off before trying again.
 	expect(delays).toEqual([500]);
 	expect(second!.calls).toEqual(["wait_for_work", "claim_experiment", "disconnect_workspace"]);
 	expect(text()).toContain("Lost the connection to Chopin");
@@ -1391,4 +1391,103 @@ test("a full machine's pause after work it couldn't take ends at once when a run
 	abort.abort();
 	work.end("b2");
 	await serving;
+});
+
+/** What Chopin's check of a call's arguments answers with for one it doesn't know, with no code. */
+const UNKNOWN_ARGUMENT = JSON.stringify(
+	[{
+		code: "unrecognized_keys",
+		keys: ["documentId"],
+		path: [],
+		message: 'Unrecognized key: "documentId"',
+	}],
+	null,
+	2,
+);
+
+test("a refusal names its code, Chopin's list of argument issues reads as invalid-request, and anything else as unavailable", () => {
+	expect(refusalCode("build-inactive: This build is no longer active.")).toBe("build-inactive");
+	expect(refusalCode(UNKNOWN_ARGUMENT)).toBe("invalid-request");
+	expect(refusalCode(UNKNOWN_ARGUMENT.slice(0, 40))).toBe("invalid-request");
+	expect(refusalCode("Chopin is restarting")).toBe("unavailable");
+	expect(refusalCode("[not a list]")).toBe("unavailable");
+});
+
+test("a claim sent again after its answer was lost, which a Chopin rolled back since refuses, is left and the work polled for again, registering no more", async () => {
+	let rolledBack = false;
+	let claimed = false;
+	let fake = chopin({
+		wait_for_work: () =>
+			claimed
+				? new Promise(() => {})
+				: rolledBack
+				? { id: "b1", kind: "implementation" }
+				: { id: "b1", kind: "implementation", documentId: "doc-1" },
+		claim_implementation_build(args) {
+			if (!rolledBack) {
+				// The claim lands, but its answer is lost as Chopin goes away, and a release from before
+				// comes back in its place.
+				rolledBack = true;
+				throw new Error("Chopin is restarting");
+			}
+			if ("documentId" in args) throw new Error(UNKNOWN_ARGUMENT);
+			claimed = true;
+			return { claimed: args.id };
+		},
+	});
+	let abort = new AbortController();
+	let registrations = 0;
+	let waits: number[] = [];
+	let ran: unknown[] = [];
+	let serving = serveWork({
+		connect: () => {
+			registrations++;
+			return remote(fake.url, "token");
+		},
+		signal: abort.signal,
+		output: terminal().output,
+		random: () => 0.5,
+		async sleep(ms) {
+			waits.push(ms);
+			if (waits.length > 20) abort.abort();
+		},
+		async run(_api, kind, claim) {
+			ran.push([kind, claim]);
+			abort.abort();
+		},
+	});
+	await serving;
+	expect(ran).toEqual([["implementation", { claimed: "b1" }]]);
+	// One registration for the lost answer, at once since a poll had been answered, then none for the
+	// refusal: the claim sent again is left, and the work polled for again after a second.
+	expect(registrations).toBe(2);
+	expect(fake.calls.filter(name => name === "claim_implementation_build")).toHaveLength(3);
+	expect(waits).toEqual([1000]);
+});
+
+test("a connection whose first call after registering fails each time climbs the ladder rather than registering again at once", async () => {
+	let fake = chopin({
+		wait_for_work: () => {
+			throw new Error("unavailable: Chopin is busy");
+		},
+	});
+	let abort = new AbortController();
+	let registrations = 0;
+	let waits: number[] = [];
+	await serveWork({
+		connect: () => {
+			registrations++;
+			return remote(fake.url, "token");
+		},
+		signal: abort.signal,
+		output: terminal().output,
+		random: () => 0.999_999,
+		async sleep(ms) {
+			waits.push(ms);
+			if (waits.length === 5) abort.abort();
+		},
+		run: async () => {},
+	});
+	expect(waits).toEqual([999, 1_999, 3_999, 7_999, 15_999]);
+	expect(registrations).toBe(5);
 });
