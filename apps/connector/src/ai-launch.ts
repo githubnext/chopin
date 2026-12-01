@@ -1,11 +1,15 @@
 import { errorCode, NoAiAccount, type RunAiLaunch, UNANSWERED } from "./machine";
+import { renewalDelay, retryDelay } from "./reconnect";
 
 /**
  * The most a run's AI launch is renewed before its deadline: Chopin hands a run a launch for some
  * hours, and the run asks for the next one this long before the one it holds ends.
  */
 export const AI_RENEW_BEFORE_MS = 30 * 60_000;
-/** How soon a renewal that failed for a reason that may pass is tried again, at first. */
+/**
+ * How soon a renewal that failed for a reason that may pass is tried again, at first, and the
+ * soonest any renewal is asked after the last one was answered.
+ */
 export const AI_RETRY_MS = 30_000;
 /** The longest a run waits between renewals that keep failing for a reason that may pass. */
 export const AI_RETRY_MAX_MS = 5 * 60_000;
@@ -40,14 +44,18 @@ export type KeptAiLaunch = {
  * deadline it asks Chopin for the next one with the run's credential (`renew`), hands it to the relay
  * (`replaced`) and ends the one it replaced once requests sent with it have had time to finish. One
  * renewal is asked at a time. A renewal that fails for a reason that may pass is tried again, more
- * slowly each time, past the old deadline too, and never ends the run; one Chopin refuses for good
- * (the run's person has no AI account any more, or the run or its document is over) calls `lost`
- * once with the words the run's end says. Nothing is asked once `stop` was called.
+ * slowly each time, past the old deadline too, and never ends the run; so is one Chopin answers
+ * with no launch at all, which only the run's first asking takes as Chopin handing out none. One
+ * Chopin refuses for good (the run's person has no AI account any more, or the run or its document
+ * is over) calls `lost` once with the words the run's end says. Nothing is asked once `stop` was
+ * called, and no renewal is asked sooner than `retryMs` after the last was answered, however soon
+ * the launch it gave expires.
  *
  * A launch that no longer gives every provider the agent started with is never swapped in, as the
- * agent would lose a provider it relies on: it is ended at once and asked for again. When Chopin
- * withheld that provider, or every account, for good, it is still asked for again slowly, as the
- * person may connect it again, and `lost` is called if the launch held now expires first.
+ * agent would lose a provider it relies on: it is ended at once and asked for again. Unless Chopin
+ * says it withheld that provider only because it couldn't finish checking the account, the
+ * provider is taken as gone (its account withheld or removed): it is still asked for again slowly,
+ * as the person may connect it again, and `lost` is called if the launch held now expires first.
  */
 export function keepAiLaunch(options: {
 	first: RunAiLaunch;
@@ -60,6 +68,8 @@ export function keepAiLaunch(options: {
 	retryMs?: number;
 	retryMaxMs?: number;
 	replacedMs?: number;
+	/** The soonest a launch is asked for after a renewal was answered; `retryMs` by default. */
+	floorMs?: number;
 }): KeptAiLaunch {
 	let now = options.now ?? Date.now;
 	let renewBefore = options.renewBeforeMs ?? AI_RENEW_BEFORE_MS;
@@ -91,18 +101,21 @@ export function keepAiLaunch(options: {
 		clearTimeout(timer);
 		timer = setTimeout(() => {
 			renewing ??= renew().finally(() => renewing = undefined);
-		}, Math.min(Math.max(ms, 0), 2 ** 31 - 1));
+		}, ms);
 		timer.unref?.();
 	};
-	/** When the launch held now is asked to be replaced: before its deadline, by at most half its life left. */
-	let due = () => {
+	/**
+	 * Asks for the next launch before the deadline of the one held now, by at most half its life
+	 * left, and after a renewal no sooner than `retryMs`.
+	 */
+	let scheduled = (floor = options.floorMs ?? retryMs) => {
 		let left = held.expiresAt - now();
-		return left - Math.min(renewBefore, left / 2);
+		wait(renewalDelay(left - Math.min(renewBefore, left / 2), floor));
 	};
 	/** Why the run can't go on past the launch it holds, while every renewal since says so. */
 	let doomed: string | undefined;
 	let deadline: ReturnType<typeof setTimeout> | undefined;
-	let again = () => wait(Math.min(retryMs * 2 ** failures++, retryMax));
+	let again = () => wait(retryDelay(Math.min(retryMs * 2 ** failures++, retryMax)));
 	/**
 	 * Chopin said, for good, that the run no longer has what its agent started with: it keeps asking
 	 * slowly, as the person may connect the account again, and the run ends once the launch it holds
@@ -147,15 +160,19 @@ export function keepAiLaunch(options: {
 			if (next) void end(next.launch);
 			return;
 		}
-		// A Chopin that hands out no launch now has nothing to renew: the run goes on with the one it holds.
-		if (!next) return;
+		// A Chopin that handed this run a launch and now says it hands out none, as one rolled back
+		// mid-run, may hand one out again.
+		if (!next) {
+			again();
+			return;
+		}
 		let missing = spawned.filter(provider =>
 			!next.providers.some(grant => grant.provider === provider)
 		);
 		if (missing.length) {
 			void end(next.launch);
 			let gone = missing.filter(provider =>
-				next.withheld.some(item => item.provider === provider && !UNANSWERED.has(item.reason))
+				!next.withheld.some(item => item.provider === provider && UNANSWERED.has(item.reason))
 			);
 			if (gone.length) {
 				loseAtDeadline(withdrawn(gone));
@@ -173,9 +190,9 @@ export function keepAiLaunch(options: {
 		seen.push(next.launch, ...next.providers.map(grant => grant.placeholder));
 		options.replaced(next);
 		retire(previous.launch);
-		wait(due());
+		scheduled();
 	};
-	wait(due());
+	scheduled(0);
 	return {
 		current: () => held,
 		secrets: () => [...seen],
