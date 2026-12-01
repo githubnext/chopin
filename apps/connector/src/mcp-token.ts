@@ -1,6 +1,6 @@
 import { rename, rm, writeFile } from "node:fs/promises";
 import { classifyConnectorError, errorCode, machineMcpToken } from "./machine";
-import { renewalDelay, transient } from "./reconnect";
+import { renewalDelay, retryDelay, transient } from "./reconnect";
 
 /** A run's token for Chopin's tools lasts an hour; it is replaced 10 minutes before that ends. */
 export const RENEW_MCP_BEFORE_MS = 10 * 60_000;
@@ -131,13 +131,13 @@ export async function mcpTokenFile(options: {
 			} catch (error) {
 				if (stopped) return;
 				// A token held is kept until it expires; a stale one would only be refused.
-				if (transient(classifyConnectorError(error))) schedule(retryMs);
+				if (transient(classifyConnectorError(error))) schedule(retryDelay(retryMs));
 				else {
 					clearTimeout(timer);
 					let code = errorCode(error);
 					if (options.scheduled && !(code && OVER.has(code))) {
 						// The token held still works while it lasts; the next one is asked for later.
-						schedule(options.refusedRetryMs ?? REFUSED_RETRY_MS);
+						schedule(retryDelay(options.refusedRetryMs ?? REFUSED_RETRY_MS));
 					} else {
 						clearTimeout(expiry);
 						await forget();
