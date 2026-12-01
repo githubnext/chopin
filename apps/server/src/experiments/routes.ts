@@ -3429,7 +3429,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				}
 				value = { ...control ?? { waiting: true }, ...told(connection, machine) };
 			} else if (name === "wait_for_work") {
-				// A build in an archived document is never offered; it waits, and is stopped with it.
+				// A build in an archived document is never offered; the sweep ends it.
 				let build = async () => {
 					for (let offered of await implementation!.offers(connection)) {
 						let channel = await auth.storage.channels.get(offered.documentId);
