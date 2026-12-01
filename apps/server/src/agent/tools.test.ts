@@ -13,6 +13,7 @@ import * as room from "../plan/room";
 import * as Service from "../plan/service";
 import * as Store from "../questions/store";
 import { openPlan } from "../testing/plan";
+import { readingOutput } from "./reading-output";
 import { approveGraph, validate } from "../tasks/graphs";
 
 import type { HostedAuth } from "../auth/routes";
@@ -95,6 +96,7 @@ test("document tool names and schemas remain available to the Planner", async ()
 		"ask",
 		"read_implementation_graph",
 		"edit_implementation_graph",
+		"set_plan_state",
 		"anchor_plan",
 		"reply_comment",
 		"list_children",
@@ -941,6 +943,71 @@ test("graph reads identify stale approval and an unchanged task can refresh its 
 		needs_revision: false,
 	});
 	expect(plan.graph?.versions.at(-1)).toMatchObject({ number: 2, state: "draft", planRevision: 1 });
+});
+
+test("the Planner marks its plan draft or ready, naming its call and the mark it read", async () => {
+	let { plan, server } = await opened("Review the cache.\n");
+	let tools = fixtureTools({
+		plan,
+		server,
+		room: "test",
+		persist: () => Service.persist(plan),
+		exclusive: action => Service.exclusive(plan, action),
+		publish: mutation => Service.publish(plan, server, plan.id, mutation),
+		anchors() {},
+		changes() {},
+	});
+	let raw = async (name: string, input: unknown) =>
+		await tools.find(tool => tool.name === name)!.handler(input, { toolCallId: name }) as string;
+	let call = async (name: string, input: unknown) => JSON.parse(await raw(name, input));
+	expect((await call("read_plan", {})).plan_state).toBeUndefined();
+
+	let draft = { state: "draft", reason: "Writing the formal files" };
+	expect(await call("set_plan_state", draft)).toEqual({
+		ok: false,
+		reason: "idempotency-key-required",
+	});
+	expect(await call("set_plan_state", { ...draft, idempotencyKey: "start" })).toMatchObject({
+		ok: true,
+		changed: true,
+		plan_state: { state: "draft", revision: 0, seq: 1, by: { kind: "planner" }, ready: false },
+	});
+
+	let ready = { state: "ready", reason: "Spec and tests are in", idempotencyKey: "ready-1" };
+	expect(await call("set_plan_state", { ...ready, basedOn: 1 }))
+		.toEqual({ ok: false, reason: "revision-required" });
+	expect(await call("set_plan_state", { ...ready, revision: 0 }))
+		.toEqual({ ok: false, reason: "based-on-required" });
+	expect(await call("set_plan_state", { ...ready, revision: 0, basedOn: 0 })).toMatchObject({
+		ok: false,
+		reason: "conflict",
+		plan_state: { state: "draft", seq: 1 },
+	});
+	expect(await call("set_plan_state", { ...ready, revision: 0, basedOn: 1 })).toMatchObject({
+		ok: true,
+		plan_state: { state: "ready", seq: 2, ready: true },
+	});
+	let read = await raw("read_plan", {});
+	expect(JSON.parse(read).plan_state).toMatchObject({ state: "ready", seq: 2, ready: true });
+	expect(readingOutput({ toolName: "read_plan", input: {}, output: read })).toContain(
+		"plan: ready, marked by the Planner at revision 0: Spec and tests are in (seq 2)",
+	);
+
+	await call("edit_plan", {
+		revision: 0,
+		operations: [{ op: "replace", index: 0, source: "Review the cache again.\n" }],
+	});
+	expect((await call("read_implementation_graph", {})).plan_state).toMatchObject({
+		state: "ready",
+		revision: 0,
+		seq: 2,
+		ready: false,
+		changed_since_ready: true,
+	});
+	expect(
+		await call("set_plan_state", { ...ready, idempotencyKey: "ready-2", revision: 0, basedOn: 2 }),
+	)
+		.toEqual({ ok: false, reason: "stale-revision", revision: 1 });
 });
 
 test("chat-started tools retain only the current member request provenance", async () => {
