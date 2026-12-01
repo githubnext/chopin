@@ -1391,7 +1391,10 @@ for (`owner`: `run:<id>`, `session:<id>` or `link:<id>`), which ends it (see bel
 
   with the machine token as its bearer. The launch is for whoever started the run,
   on their own machine or a teammate's shared one (as the run's MCP token acts for
-  them), on that machine and the run's document, for 5 hours, owned by the run. One
+  them), on that machine and the run's document, for 5 hours, owned by the run. A run
+  that lasts longer asks again with the same call before each deadline and ends the
+  launch it replaced once its requests are done, so a build keeps its models however
+  long it works (see [AI accounts through Chopin](chopin-cli.md#ai-accounts-through-chopin)). One
   that would be given no provider is refused with 409 `no-ai-account` and the words
   the run's end says ("chopin needs an AI account to run this, so it didn't start. Add
   one, then start it again.", or that the check couldn't finish), and the connector
