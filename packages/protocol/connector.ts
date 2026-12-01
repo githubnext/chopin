@@ -336,13 +336,14 @@ export function agentSize(
 
 /**
  * How many builds a machine runs at once under `limits`, each booting with `size`: what its owner
- * saved, held to 1 to `BUILDS_MAX`, or, Auto, as many as both limits hold side by side, each build's
- * memory with `AGENT_MEMORY_RESERVE_MIB` beside it and its vCPUs, at least one. Builds of 8 vCPUs
- * and 16 GiB run 10 at once under 80 CPUs and 609 GiB, and 2 under 16 CPUs and 58 GiB.
+ * saved, held to 1 to `BUILDS_MAX`, or, Auto (nothing saved, or no number), as many as both limits
+ * hold side by side, each build's memory with `AGENT_MEMORY_RESERVE_MIB` beside it and its vCPUs, at
+ * least one. Builds of 8 vCPUs and 16 GiB run 10 at once under 80 CPUs and 609 GiB, and 2 under 16
+ * CPUs and 58 GiB.
  */
 export function buildsAtOnce(limits: Limits, size: AgentSize, saved?: number): number {
 	let range = { min: 1, max: BUILDS_MAX };
-	if (saved !== undefined) return held(Math.floor(saved), range);
+	if (saved !== undefined && Number.isFinite(saved)) return held(Math.floor(saved), range);
 	let byMemory = Math.floor(limits.memoryMib / (size.memoryMib + AGENT_MEMORY_RESERVE_MIB));
 	let byCpus = Math.floor(limits.cpus / size.processors);
 	return held(Math.min(byMemory, byCpus), range);
