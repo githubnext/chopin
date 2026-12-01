@@ -526,15 +526,17 @@ export class PlannerAttachments {
 		let stored = await this.#auth.storage.channels.readAgent(channelId, this.#auth.clock());
 		let live = await this.#auth.sessions.resolve(hold.ownerSessionId);
 		if (this.#holds.get(channelId) !== hold || hold.link !== link) return false;
+		let owned = stored?.agent?.ownerSessionId === hold.ownerSessionId
+			&& stored.agent.generation === hold.generation;
+		if (live && owned) return true;
+		// A server going down ends no hold: the cut hands it to the next process, which checks it again
+		// as its client resumes.
+		if (this.#stopping) return false;
 		if (!live) {
 			this.#invalidate(hold, endedRefusal(this.#auth.config.origin, hold));
 			await this.#release(hold);
 			return false;
 		}
-		if (
-			stored?.agent?.ownerSessionId === hold.ownerSessionId
-			&& stored.agent.generation === hold.generation
-		) return true;
 		this.#invalidate(hold, {
 			ok: false,
 			code: "access-revoked",
@@ -721,9 +723,11 @@ export class PlannerAttachments {
 	 * everything this one does with holds. A hold whose link is live gets a hand-over window, whose
 	 * length the next process counts from the moment it rebuilds the hold, which is after the
 	 * release; one that was already disconnected keeps its state, because the deploy did not cause
-	 * it, and one in its grace period keeps nothing.
+	 * it, and one in its grace period keeps nothing. Every link is shut down first: with its hold
+	 * taken, none can tell any more whether its account still holds the document.
 	 */
 	freeze(windowMs: number): PlannerLinkHold[] {
+		this.shutdown();
 		this.#frozen = true;
 		let now = this.#auth.clock();
 		let rows: PlannerLinkHold[] = [];

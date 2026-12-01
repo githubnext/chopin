@@ -1017,7 +1017,11 @@ so merge ranges from all mounted editors before replacing a registry entry.
   failed write makes the process end the turn itself and abort the client. The next process takes
   it out of the row before showing the hold, holds it open in Chat (`busy`, from `Chat.restore`),
   answers the client's `resume` only then, and applies frames after its cursor once
-  (`docs/agent-connection.md`). Any other turn is cut; a person's message it cut waits in line
+  (`docs/agent-connection.md`). A turn its client took back that this process's harness has not
+  taken yet is handed on as it came (`Chat.taking`, `RemoteSession.handOnAdopted`). From the moment
+  the links shut down (`PlannerAttachments.shutdown`, which `freeze` also does first) a link never
+  refuses its client for access: its periodic check stops, and a check already under way only
+  fails, so the next process decides. Any other turn is cut; a person's message it cut waits in line
   again (`requeueCut`) for one automatic pick-up: a retry if it called only reads (`READ_TOOLS`),
   a continuation from the saved Atomic session if it called a write, else nothing but Retry.
   `Chat.restore` says a restart interrupted any reply it ends mid-way.

@@ -5,7 +5,7 @@
  * took it back by its deadline.
  */
 
-import type { PlannerHeldTurn } from "../../storage/model";
+import type { JsonValue, PlannerHeldTurn } from "../../storage/model";
 
 /** Why a handed-over turn ended without being taken back. */
 export type HandedTurnEnd =
@@ -33,6 +33,13 @@ export type HandedTurnInit = {
 	until: Date;
 };
 
+/** A turn handed on to the next process: what that process takes back, and how to call it off. */
+export type HandedOn = {
+	held: PlannerHeldTurn;
+	/** Its hold could not be written: its client is told to abort it. */
+	abandon(): void;
+};
+
 export class HandedTurn {
 	readonly channelId: string;
 	readonly sessionId: string;
@@ -56,6 +63,8 @@ export class HandedTurn {
 	#done: (() => void)[] = [];
 	/** How its session lets go of it once taken back, if Chat cannot go on with it. */
 	#abandon: (() => void) | undefined;
+	/** How its session hands it to the next process while this process's harness has not taken it. */
+	#handOn: ((withinMs: number, chat: JsonValue) => HandedOn | undefined) | undefined;
 	#timer: ReturnType<typeof setTimeout> | undefined;
 
 	constructor(init: HandedTurnInit) {
@@ -111,6 +120,20 @@ export class HandedTurn {
 		let abandon = this.#abandon;
 		this.#abandon = undefined;
 		abandon?.();
+	}
+
+	/** Runs `then` to hand the turn its client took back to the next process (`handOn`). */
+	whenHandedOn(then: (withinMs: number, chat: JsonValue) => HandedOn | undefined): void {
+		this.#handOn = then;
+	}
+
+	/**
+	 * The process is restarting before its harness took the turn its client took back: its session
+	 * hands it to the next process as it was handed to this one, with `chat`, Chat's part of it now.
+	 * Undefined when it cannot, because the harness took it meanwhile or it ended.
+	 */
+	handOn(withinMs: number, chat: JsonValue): HandedOn | undefined {
+		return this.#handOn?.(withinMs, chat);
 	}
 
 	/** The client took the turn back. Says whether it could: it was still waiting. */

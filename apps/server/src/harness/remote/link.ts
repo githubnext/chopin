@@ -48,7 +48,7 @@ import { withdrawnValue } from "../atomic/human-input";
 import { DETACH_WAITER } from "../../questions/service-ask";
 import type { AskedInput, HumanInput, HumanInputStatus, InputMethod } from "../atomic/human-input";
 import type { PlannerTurn } from "../turn-level";
-import type { HandedTurn } from "./handed-turns";
+import type { HandedOn, HandedTurn } from "./handed-turns";
 import type { RemotePlanner } from "./registry";
 
 const OPERATION_TIMEOUT_MS = 10_000;
@@ -679,6 +679,44 @@ class RemoteSession {
 		if (!handed) return;
 		this.#handedOver = undefined;
 		this.#port.send({ type: "abort", session: this.id, turn: handed.turn.id });
+	}
+
+	/**
+	 * The process is restarting before its harness took the turn the client took back (`adopt`): it
+	 * goes to the next process as it came to this one, from the same cursor, with the writes it
+	 * carried, the reads it still owes, and `chat`, Chat's part of it. Nothing its client sent since was
+	 * applied, so the client sends it again to the process that takes the turn back. Undefined when the
+	 * harness took it meanwhile, or it ended.
+	 */
+	handOnAdopted(withinMs: number, chat: JsonValue): HandedOn | undefined {
+		let turn = this.#current;
+		if (!turn?.waiting || turn.ended || turn.suspended) return undefined;
+		if (
+			!this.#port.send({
+				type: "turn-handover",
+				session: this.id,
+				turn: turn.id,
+				after: turn.cursor,
+				withinMs,
+			})
+		) return undefined;
+		turn.suspended = true;
+		turn.waiting = undefined;
+		let held: PlannerHeldTurn = {
+			id: turn.id,
+			after: turn.cursor,
+			withinMs,
+			decided: [...turn.decided],
+			rerun: [...turn.rerun ?? []],
+			hostIds: [...turn.hostIds],
+			own: [...turn.own],
+			ownCalls: [...turn.ownCalls],
+			...(turn.inputs.size ? { inputs: [...turn.inputs] } : {}),
+			chat,
+		};
+		this.#handedOver = { turn, held };
+		this.#finish(turn);
+		return { held, abandon: () => this.#abandonHandOver() };
 	}
 
 	/**
@@ -1383,6 +1421,8 @@ class RemoteSession {
 	#ready(): void {
 		if (this.#closed) throw new Error("The remote Planner session is closed.");
 		if (this.#current) throw new Error("The remote Planner session already has an active turn.");
+		// Its turn goes on in the next process: no other starts here.
+		if (this.#handedOver) throw new Error("The remote Planner session's turn was handed over.");
 	}
 
 	/**
@@ -1919,10 +1959,14 @@ export class AgentLink {
 
 	/**
 	 * The server is going down. Whatever the link holds is left as a crash would leave it: no
-	 * question it asked is withdrawn on the way out, so its Decisions stay open.
+	 * question it asked is withdrawn on the way out, so its Decisions stay open. Its access is not
+	 * checked again here: the cut takes its hold for the next process, which checks it when the
+	 * client resumes.
 	 */
 	shutdown(): void {
 		this.#stopping = true;
+		clearInterval(this.#watch);
+		this.#watch = undefined;
 		for (let session of this.#sessions.values()) session.shutdown();
 	}
 
@@ -1982,9 +2026,14 @@ export class AgentLink {
 		}
 	}
 
-	/** Closes the link with `access-revoked` and throws when the caller may no longer be the Planner. */
+	/**
+	 * Closes the link with `access-revoked` and throws when the caller may no longer be the Planner.
+	 * A server going down only throws: the cut has taken its holds for the next process, so what it
+	 * reads of them says nothing about the caller, and only the next process may refuse it.
+	 */
 	async #recheck(): Promise<void> {
 		if (this.#options.revalidate && !await this.#options.revalidate()) {
+			if (this.#stopping) throw new Error("Chopin is restarting.");
 			this.#refuse(
 				"access-revoked",
 				"The connected account can no longer act for this document.",
@@ -1998,7 +2047,9 @@ export class AgentLink {
 		try {
 			await this.#recheck();
 		} catch (error) {
-			if (this.#state === "attached") console.error("[agent] access recheck failed:", error);
+			if (this.#state === "attached" && !this.#stopping) {
+				console.error("[agent] access recheck failed:", error);
+			}
 		}
 	}
 
@@ -2282,6 +2333,7 @@ export class AgentLink {
 		for (let { session, turn } of handed) {
 			if (!turns.some(item => item.session === session.id)) continue;
 			turn.whenAbandoned(() => session.abandonAdopted());
+			turn.whenHandedOn((withinMs, chat) => session.handOnAdopted(withinMs, chat));
 			session.resendDecided();
 			// Chat goes on with the turn now: it opens this process's harness turn, which takes it.
 			turn.adopt();
@@ -2664,6 +2716,7 @@ export class AgentLink {
 		if (outcome.claim && this.#options.features?.includes(AGENT_FEATURES.resumableSessions)) {
 			this.#claim = outcome.claim;
 		} else outcome.claim?.()?.terminate();
+		if (this.#stopping) return;
 		this.#watch = setInterval(
 			() => void this.#recheckAttached(),
 			this.#options.revalidateEveryMs ?? REVALIDATE_EVERY_MS,
