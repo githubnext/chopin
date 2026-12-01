@@ -943,7 +943,7 @@ test("a machine's connector reports its size, and the limits its owner saves rea
 		expect(await refused.json()).toEqual({
 			error: "resources-out-of-range",
 			message:
-				"This machine takes 1 to 12 CPUs and 2 to 31 GiB of memory, in whole GiB, and Planners and builds sized Auto, Small, Medium, Large or X-Large.",
+				"This machine takes 1 to 12 CPUs and 2 to 31 GiB of memory, in whole GiB, Planners and builds sized Auto, Small, Medium, Large or X-Large, and 1 to 16 builds at once.",
 		});
 	}
 	for (let limits of [{ cpus: 2.5 }, { cpus: 2, swapMib: 1024 }, { memoryMib: "4096" }]) {
@@ -1082,7 +1082,7 @@ test("the owner sizes each Planner and each build apart, by the named sizes its 
 		expect(await refused.json()).toEqual({
 			error: "resources-out-of-range",
 			message:
-				"This machine takes 1 to 12 CPUs and 2 to 31 GiB of memory, in whole GiB, and Planners and builds sized Auto, Small, Medium, Large or X-Large.",
+				"This machine takes 1 to 12 CPUs and 2 to 31 GiB of memory, in whole GiB, Planners and builds sized Auto, Small, Medium, Large or X-Large, and 1 to 16 builds at once.",
 		});
 	}
 	for (
@@ -1139,6 +1139,85 @@ test("the owner sizes each Planner and each build apart, by the named sizes its 
 	await connect({ ...CURRENT, ...resourcesHeaders({ host, applied: older }) });
 	expect((await listed())[0].resources.applied).toEqual(older);
 	expect(await listed(bob.cookie)).toEqual([]);
+});
+
+test("the owner saves how many builds the machine runs at once, 1 to 16 or Auto, and its connector says how many it runs", async () => {
+	let { alice, bob, request, pair } = await setup(undefined, {
+		implementations: () =>
+			({
+				waiting: async () => undefined,
+				busy: async () => false,
+				disconnected: async () => {},
+			}) as never,
+	});
+	let paired = await pair(alice.cookie);
+	let listed = async (cookie = alice.cookie) =>
+		(await (await request("/api/connector/machines", undefined, cookie)).json()).machines;
+	let save = (limits: unknown, cookie = alice.cookie) =>
+		request(`/api/connector/machines/${paired.machine}/resources`, limits, cookie);
+	let host = { processors: 80, memoryMib: 644_096, multiVcpu: true };
+	let applied = {
+		cpus: 80,
+		memoryMib: 623_616,
+		capped: true,
+		agentProcessors: 8,
+		agentMemoryMib: 16_384,
+		sizes: {
+			planner: { processors: 8 as const, memoryMib: 16_384 },
+			build: { processors: 8 as const, memoryMib: 16_384 },
+		},
+		builds: 10,
+	};
+	let reporting = { ...CURRENT, ...resourcesHeaders({ host, applied }) };
+	let opened = await (await request(
+		"/api/connector/connections",
+		{ label: "Rack", checkouts: [] },
+		undefined,
+		paired.machineToken,
+		reporting,
+	)).json();
+	// What Auto runs here, as its connector reports it.
+	expect((await listed())[0].resources).toEqual({ host, saved: {}, applied });
+	let poll = () =>
+		request(
+			"/connector/mcp",
+			{
+				jsonrpc: "2.0",
+				id: 1,
+				method: "tools/call",
+				params: { name: "wait_for_work", arguments: {} },
+			},
+			undefined,
+			opened.token,
+			reporting,
+		).then(async answer => text(await answer.json()));
+
+	// Only a whole number of builds from 1 to 16.
+	for (let builds of [0, 17, 64]) {
+		let refused = await save({ builds });
+		expect(refused.status).toBe(409);
+		expect(await refused.json()).toEqual({
+			error: "resources-out-of-range",
+			message:
+				"This machine takes 1 to 80 CPUs and 2 to 629 GiB of memory, in whole GiB, Planners and builds sized Auto, Small, Medium, Large, X-Large or 2X-Large, and 1 to 16 builds at once.",
+		});
+	}
+	for (let builds of [2.5, "4", null]) {
+		expect(await (await save({ builds })).json()).toEqual({ error: "invalid-request" });
+	}
+	expect((await save({ builds: 4 }, bob.cookie)).status).toBe(404);
+
+	// Saved beside the limits and sizes, the connector hears it on its next poll.
+	let saved = { cpus: 40, build: { processors: 4, memoryMib: 8192 }, builds: 4 };
+	expect(await (await save(saved)).json()).toEqual({
+		resources: { host, saved, applied },
+	});
+	expect(await poll()).toEqual({ waiting: true, resources: saved });
+	// Left out, it is Auto again.
+	expect(await (await save({ cpus: 40 })).json()).toEqual({
+		resources: { host, saved: { cpus: 40 }, applied },
+	});
+	expect(await poll()).toEqual({ waiting: true, resources: { cpus: 40 } });
 });
 
 test("only a connector's own requests say what its machine has, a report storage can't keep fails no call, and a save just before a poll waits still reaches it", async () => {
