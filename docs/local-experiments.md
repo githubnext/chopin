@@ -6,7 +6,7 @@ Chopin can delegate codebase investigations to a coding agent running on your ow
 
 Connect your machine with the `chopin` CLI as described in [Use your own machine with Chopin](chopin-cli.md). One connection handles documents across every repository you can push to, using either local folders named with `--checkout` or on-demand clones.
 
-Chopin communicates with coding agents using the standard Agent Client Protocol (ACP) rather than vendor-specific SDKs. Built-in `--agent copilot` and `--agent atomic` (which installs native `atomic@0.10.24` via Atomic's standalone installer alongside `@bastani/atomic-acp@0.0.22` inside its microVM) work out of the box. Any custom agent passed after `--` must speak ACP over standard I/O and accept MCP tool servers over HTTP or standard I/O.
+Chopin communicates with coding agents using the standard Agent Client Protocol (ACP) rather than vendor-specific SDKs. Built-in `--agent copilot` and `--agent atomic` (which installs native `atomic@0.10.25` via Atomic's standalone installer alongside `@bastani/atomic-acp@0.0.23` inside its microVM) work out of the box. Any custom agent passed after `--` must speak ACP over standard I/O and accept MCP tool servers over HTTP or standard I/O.
 
 Under `AUTH_MODE=local`, Chopin has no client secret to issue separate machine authorizations, so connector requests rely on your active browser sign-in and pause while you are signed out.
 
