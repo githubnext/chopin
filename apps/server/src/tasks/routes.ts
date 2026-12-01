@@ -222,9 +222,11 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 				? options.connections.place(queued.connectionId, id)
 				: undefined;
 			let behind = place?.ahead !== undefined ? place : undefined;
-			// The other document shares this repository, so its title is readable here.
+			// Its title only when the other document is in this repository, which the viewer can read:
+			// a shared machine also runs other repositories' builds.
 			let only = behind?.holding.length === 1 ? behind.holding[0] : undefined;
-			let aheadTitle = only && (await auth.storage.channels.get(only))?.title;
+			let holder = only ? await auth.storage.channels.get(only) : undefined;
+			let aheadTitle = holder?.repositoryId === channel.repositoryId ? holder.title : undefined;
 			let waiting = !!place?.held && !!await options.busy?.(queued!.connectionId);
 			let current = await options.withPlan(id, plan =>
 				exclusive(plan, async () => {

@@ -320,7 +320,6 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 			commit: source.commit,
 			...(source.branch ? { branch: source.branch } : {}),
 		};
-		deps.connector.track(id);
 		return deps.connections.locked(connection.id, async () => {
 			if (!deps.connections.get(connection.id)) {
 				return {
@@ -351,6 +350,9 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 							? { requireBuildRequestedBy: input.requireBuildRequestedBy }
 							: {}),
 					});
+					// Watched from its commit, under the document's lock, before it takes a place: a sweep
+					// between them would forget it and leave it in line with nobody to move it.
+					deps.connector.track(id);
 					// It holds a slot on the machine, or waits in line until a build there finishes.
 					deps.connections.take(connection.id, id, Date.parse(build.createdAt));
 					deps.connections.use(id, connection.id);
@@ -382,7 +384,6 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 		let allowed = await takers(userId, repositoryId, id);
 		for (let connection of allowed) await deps.connector.room(connection);
 		let ids = new Set(allowed.map(connection => connection.id));
-		deps.connector.track(id);
 		let result = await deps.withPlan(
 			id,
 			plan =>
@@ -395,8 +396,11 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 							...deps.connections.list(repoId, owner),
 							...owner ? deps.connections.chosenShared(repoId, owner, id) : [],
 						].filter(item => ids.has(item.id)),
-					take: (connectionId, documentId, at) =>
-						deps.connections.take(connectionId, documentId, at),
+					// Watched from its commit, as a build is, before it takes a place.
+					take: (connectionId, documentId, at) => {
+						deps.connector.track(documentId);
+						return deps.connections.take(connectionId, documentId, at);
+					},
 					room: connectionId => deps.connections.room(connectionId),
 					holding: (connectionId, documentId) => deps.connections.holding(connectionId, documentId),
 					allows: (documentId, connection, person) =>

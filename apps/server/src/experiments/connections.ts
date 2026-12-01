@@ -87,6 +87,8 @@ export type Grant = {
 
 /** A document whose build waits for a slot, and when the build was asked for, in milliseconds. */
 type Waiting = { documentId: string; at: number };
+/** A document whose build holds a slot, and whether its connector has claimed it yet. */
+type Held = Waiting & { claimed: boolean };
 
 /** A connector that stops polling is forgotten this long after it was last heard from. */
 const CONNECTION_MS = 90_000;
@@ -148,6 +150,16 @@ const RUNS = 1000;
 /** How long a process remembers a connection that ended, to tell it from one it never knew. */
 const ENDED_MS = 60 * 60_000;
 
+/**
+ * Put a build in line by when it was asked for: after those asked for at the same time, or, for one
+ * that held a slot before them (`back`), ahead of them.
+ */
+function line(waiting: Waiting[], entry: Waiting, back = false) {
+	let after = waiting.findIndex(value => back ? value.at >= entry.at : value.at > entry.at);
+	if (after < 0) waiting.push(entry);
+	else waiting.splice(after, 0, entry);
+}
+
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 function confirmation() {
 	let bytes = randomBytes(8);
@@ -174,11 +186,11 @@ export class Connections {
 	#released = false;
 	/**
 	 * Each paired machine's builds, by machine: the documents whose builds hold one of its slots,
-	 * running or for its connector to claim, in the order they got one, and those waiting for one,
+	 * claimed or for its connector to claim, in the order they got one, and those waiting for one,
 	 * earliest asked for first (ones asked for in the same millisecond in the order they came).
 	 * Which of the machine's connections a build is bound to is the build's own `connectionId`.
 	 */
-	#slots = new Map<string, { held: string[]; waiting: Waiting[] }>();
+	#slots = new Map<string, { held: Held[]; waiting: Waiting[] }>();
 	#used = new Map<string, string>();
 	/** Each person's machine for a document, keyed by document and person; none is automatic. */
 	#choices = new Map<string, string>();
@@ -429,10 +441,10 @@ export class Connections {
 	 * connector to claim next.
 	 */
 	heldBy(connectionId: string): string[] {
-		return [...(this.#machineSlots(connectionId)?.held ?? [])];
+		return (this.#machineSlots(connectionId)?.held ?? []).map(held => held.documentId);
 	}
 	holding(connectionId: string, documentId: string) {
-		return this.#machineSlots(connectionId)?.held.includes(documentId) ?? false;
+		return this.heldBy(connectionId).includes(documentId);
 	}
 	/** Documents whose builds wait for a slot on a connection's machine, in the order they start. */
 	queued(connectionId: string): string[] {
@@ -456,28 +468,25 @@ export class Connections {
 		let connection = this.get(connectionId);
 		if (!connection) return undefined;
 		let slots = this.#placed(documentId, connection.machineId);
-		if (
-			!slots.held.includes(documentId)
-			&& !slots.waiting.some(waiting => waiting.documentId === documentId)
-		) {
-			let after = slots.waiting.findIndex(waiting => waiting.at > at);
-			let entry = { documentId, at };
-			if (after < 0) slots.waiting.push(entry);
-			else slots.waiting.splice(after, 0, entry);
+		let held = () => slots.held.some(value => value.documentId === documentId);
+		if (!held() && !slots.waiting.some(waiting => waiting.documentId === documentId)) {
+			line(slots.waiting, { documentId, at });
 			this.#promote(connection.machineId);
 		}
-		return slots.held.includes(documentId) ? "held" : "queued";
+		return held() ? "held" : "queued";
 	}
 	/**
-	 * A build that is running on a connection's machine holds a slot there, whatever the count: it
-	 * already runs. Its renewals say so again after a restart, which forgot every slot.
+	 * A build its connector claimed holds a slot on the machine, whatever the count, as it runs: on
+	 * its claim, and on its renewals after a restart forgot every slot.
 	 */
-	hold(connectionId: string, documentId: string) {
+	hold(connectionId: string, documentId: string, at = this.now()) {
 		let connection = this.#connections.get(connectionId);
 		if (!connection) return;
 		let slots = this.#placed(documentId, connection.machineId);
 		slots.waiting = slots.waiting.filter(waiting => waiting.documentId !== documentId);
-		if (!slots.held.includes(documentId)) slots.held.push(documentId);
+		let held = slots.held.find(value => value.documentId === documentId);
+		if (held) held.claimed = true;
+		else slots.held.push({ documentId, at, claimed: true });
 	}
 	/** A machine's builds, once a document's build is off every other machine. */
 	#placed(documentId: string, machineId: string) {
@@ -501,7 +510,7 @@ export class Connections {
 	#unplace(documentId: string, keep?: string) {
 		for (let [machineId, slots] of this.#slots) {
 			if (machineId === keep) continue;
-			let held = slots.held.filter(id => id !== documentId);
+			let held = slots.held.filter(value => value.documentId !== documentId);
 			let waiting = slots.waiting.filter(value => value.documentId !== documentId);
 			if (held.length === slots.held.length && waiting.length === slots.waiting.length) continue;
 			slots.held = held;
@@ -512,7 +521,8 @@ export class Connections {
 	}
 	/**
 	 * Its connector reported how many builds it runs at once again. More start what waits at once;
-	 * fewer only hold back what waits, and never take a slot from a build that holds one.
+	 * fewer put the latest builds not claimed yet back at the head of the line, in order, and never
+	 * take a slot from a claimed one.
 	 */
 	resized(connectionId: string) {
 		let connection = this.#connections.get(connectionId);
@@ -525,10 +535,11 @@ export class Connections {
 	place(connectionId: string, documentId: string) {
 		let slots = this.#machineSlots(connectionId);
 		let ahead = slots?.waiting.findIndex(waiting => waiting.documentId === documentId) ?? -1;
+		let holding = (slots?.held ?? []).map(held => held.documentId);
 		return {
-			held: slots?.held.includes(documentId) ?? false,
+			held: holding.includes(documentId),
 			...(ahead >= 0 ? { ahead } : {}),
-			holding: [...(slots?.held ?? [])],
+			holding,
 		};
 	}
 	/** How many builds a machine runs at once, as the connection its connector polls on reports. */
@@ -537,16 +548,27 @@ export class Connections {
 		return newest ? this.slots(newest.id) : 0;
 	}
 	/**
-	 * Start what waits on a machine while fewer builds hold its slots than it runs at once: the
-	 * earliest asked for first. Builds already holding a slot keep it, whatever the count.
+	 * Fit what holds a machine's slots to how many builds it runs at once: past it, the latest
+	 * asked for of the builds not claimed yet go back into line by when they were asked for, which
+	 * puts them at its head; below it, what waits starts, earliest asked for first. A claimed build
+	 * keeps its slot, whatever the count.
 	 */
 	#promote(machineId: string) {
 		let slots = this.#slots.get(machineId);
 		if (!slots) return;
 		let capacity = this.capacity(machineId);
+		while (slots.held.length > capacity) {
+			let latest = slots.held.reduce<Held | undefined>(
+				(found, value) => !value.claimed && (!found || value.at >= found.at) ? value : found,
+				undefined,
+			);
+			if (!latest) break;
+			slots.held = slots.held.filter(value => value !== latest);
+			line(slots.waiting, { documentId: latest.documentId, at: latest.at }, true);
+		}
 		let started = false;
 		while (slots.held.length < capacity && slots.waiting.length) {
-			slots.held.push(slots.waiting.shift()!.documentId);
+			slots.held.push({ ...slots.waiting.shift()!, claimed: false });
 			started = true;
 		}
 		let newest = started ? this.newest(machineId) : undefined;

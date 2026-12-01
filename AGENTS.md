@@ -873,10 +873,13 @@ waits in line on the machine and starts by itself. The slots and the line belong
 (`Connections` in `experiments/connections.ts`), not to one connection: a connector that registers
 again keeps every place, and which connection a build is bound to is its own persisted
 `connectionId`, which the sweep and a new connection move to the machine's newest one. Add a slot
-only with `take` (in line by when it was asked for, then promoted) or, for a build that already
-runs, `hold`; never assign one directly, or a newer build overtakes an older one. A restart
-forgets every slot: `channels.building()` lists the documents whose builds are still going, so the
-starting process watches them and their machine's next connection takes them back.
+only with `take` (in line by when it was asked for, then promoted) or, for a build its connector
+claimed, `hold`; never assign one directly, or a newer build overtakes an older one. Fewer builds at
+once put unclaimed builds back at the head of the line and never touch a claimed one. Build and
+experiment claims share one admission lock per machine and check the machine's capacity and work
+inside it. A restart forgets every slot: `channels.building()` lists the documents whose builds
+are still going, so the starting process watches them, and a machine's new connection gets them
+back (`going`, then `place` right after `open`, before any request can take a slot).
 
 An approved graph binds one plan revision, graph version, and graph revision.
 `start_implementation` atomically claims those values and locks the graph. Task,

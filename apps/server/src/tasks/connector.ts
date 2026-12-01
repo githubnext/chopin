@@ -313,6 +313,15 @@ export function implementationConnector(
 		}
 		return builds;
 	};
+	/** End a queued build whose document was archived, giving its slot to the next build in line. */
+	let withdraw = async (plan: Plan, build: BuildRequest) => {
+		await reportBuild(plan, runner(build), build.connectionId, build.id, {
+			state: "failed",
+			error: ARCHIVED,
+		});
+		connections.release(plan.id);
+		tracked.delete(plan.id);
+	};
 	/** The tracked documents whose builds are still going on a machine, earliest asked for first. */
 	let buildsOn = async (machineId: string) => {
 		let found: Array<{ id: string; at: number; state: string }> = [];
@@ -450,21 +459,52 @@ export function implementationConnector(
 		async busy(connection: Connection) {
 			return (await held(connection)).length > 0;
 		},
+		/**
+		 * Whether a connection's machine may start another build now: fewer of its builds are claimed
+		 * and still going than it runs at once, leaving out `id`, a claim that comes again.
+		 */
+		async claimable(connection: Connection, id?: string) {
+			let running =
+				(await held(connection)).filter(({ build }) => build.state !== "queued" && build.id !== id)
+					.length;
+			return running < connections.capacity(connection.machineId);
+		},
+		/** A claim found the document archived: its queued build ends, and its slot goes on. */
+		async archived(documentId: string) {
+			if (!await documentExists(documentId)) return;
+			await withPlan(documentId, async plan => {
+				let build = plan.builds.at(-1);
+				if (build?.state === "queued") await withdraw(plan, build);
+			});
+		},
 		/** Whether a connection's machine has a slot for another build, once finished ones gave theirs. */
 		async room(connection: Connection) {
 			await held(connection);
 			return connections.room(connection.id);
 		},
 		/**
-		 * A machine's connection opened. The builds running there hold their slots before anything
-		 * else can take one, as after a restart that forgot them, and the queued builds of its older
-		 * connections move to it, earliest asked for first.
+		 * The builds still going on a machine, earliest asked for first, read before its new connection
+		 * opens, so `place` can give them their slots and places back the moment it does.
 		 */
-		async connected(machineId: string) {
-			let newest = connections.newest(machineId);
-			if (!newest) return;
-			let builds = await buildsOn(machineId);
-			for (let { id, state } of builds) if (state !== "queued") connections.hold(newest.id, id);
+		going(machineId: string) {
+			return buildsOn(machineId);
+		},
+		/**
+		 * A machine's connection just opened, and nothing else has run since: the builds running there
+		 * hold their slots and those waiting take their places in line, by when they were asked for,
+		 * before any new request can, as after a restart that forgot them. Each still names the
+		 * connection it was bound to until `connected` moves it.
+		 */
+		place(connection: Connection, builds: Array<{ id: string; at: number; state: string }>) {
+			for (let { id, at, state } of builds) {
+				if (state !== "queued") connections.hold(connection.id, id, at);
+			}
+			for (let { id, at, state } of builds) {
+				if (state === "queued") connections.take(connection.id, id, at);
+			}
+		},
+		/** Then the queued builds bound to the machine's earlier connections move to its new one. */
+		async connected(builds: Array<{ id: string; state: string }>) {
 			for (let { id, state } of builds) if (state === "queued") await rehome(id).catch(() => {});
 		},
 		/** Move a document's queued build to its machine's newest connection, if its own is gone. */
@@ -617,8 +657,12 @@ export function implementationConnector(
 					build && !grant.run && build.connectionId !== connection.id && build.id === args.id
 					&& build.machineId === connection.machineId && runner(build) === connection.owner
 					&& serves(connection, build.repositoryId)
-					&& ["renew_implementation_build", "report_implementation_build"].includes(name)
-					&& ["starting", "running"].includes(build.state)
+					&& (
+						["renew_implementation_build", "report_implementation_build"].includes(name)
+							&& ["starting", "running"].includes(build.state)
+						// A claim whose answer was lost comes again on the machine's new connection.
+						|| name === "claim_implementation_build" && build.state === "starting"
+					)
 					&& (restarted || build.expiresAt > Date.now())
 				) {
 					let from = build.connectionId;
@@ -710,21 +754,7 @@ export function implementationConnector(
 					return { state: result.kind };
 				}
 				if (name === "claim_implementation_build") {
-					// Only a build holding a slot on its machine starts; one still waiting is claimed later.
-					if (!connections.holding(connection.id, plan.id)) refuse("build-forbidden", build);
-					if (build.expiresAt <= Date.now()) fail("build-expired");
-					// A teammate's machine claims only while it may still take the requester's work.
-					if (build.machineOwner !== undefined && !await mayTake(connection, build.user, plan.id)) {
-						refuse("build-forbidden", build);
-					}
-					let picked = await pickBuild(
-						plan,
-						connection.owner,
-						connection.id,
-						connections.durable && (connection.protocol ?? 1) >= RESUME_PROTOCOL,
-					);
-					if (!picked) fail("build-already-claimed");
-					return {
+					let claimed = (picked: BuildRequest) => ({
 						build: picked,
 						// A first build of a living document ends at its last complete_task.
 						live: picked.kind !== "rebuild" && !!plan.persistence.liveBuild && !plan.live,
@@ -737,7 +767,30 @@ export function implementationConnector(
 							1,
 							picked.kind === "rebuild" ? "rebuild" : "implementation",
 						),
-					};
+					});
+					if (build.expiresAt <= Date.now()) fail("build-expired");
+					// Its machine claimed it and the answer was lost: the same claim, on this connection.
+					if (build.state === "starting") return claimed(build);
+					// Archived since it was offered: it never starts, and its slot goes to the next.
+					if (await options.archived?.(plan.id)) {
+						await withdraw(plan, build);
+						fail("invalid-state", ARCHIVED);
+					}
+					// Only a build holding a slot on its machine starts; one waiting is claimed later.
+					if (!connections.holding(connection.id, plan.id)) fail("workspace-busy");
+					// A teammate's machine claims only while it may still take the requester's work.
+					if (build.machineOwner !== undefined && !await mayTake(connection, build.user, plan.id)) {
+						refuse("build-forbidden", build);
+					}
+					let picked = await pickBuild(
+						plan,
+						connection.owner,
+						connection.id,
+						connections.durable && (connection.protocol ?? 1) >= RESUME_PROTOCOL,
+					);
+					if (!picked) fail("build-already-claimed");
+					connections.hold(connection.id, plan.id, Date.parse(picked.createdAt));
+					return claimed(picked);
 				}
 				// A report whose answer was lost comes again with the same key; the build already shows it.
 				if (
@@ -869,12 +922,7 @@ export function implementationConnector(
 						}
 					}
 					if (build.state === "queued" && await options.archived?.(id)) {
-						await reportBuild(plan, runner(build), build.connectionId, build.id, {
-							state: "failed",
-							error: ARCHIVED,
-						});
-						connections.release(id);
-						tracked.delete(id);
+						await withdraw(plan, build);
 						return;
 					}
 					if (build.state === "queued") {

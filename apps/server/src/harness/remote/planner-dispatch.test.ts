@@ -119,6 +119,8 @@ async function dispatchServer(
 				implementations: () =>
 					({
 						offers: async () => [],
+						going: async () => [],
+						place: () => {},
 						connected: async () => {},
 						busy: async () => false,
 						disconnected: async () => {},
