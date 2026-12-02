@@ -88,6 +88,35 @@ async function recordingProxy(target: string) {
 	};
 }
 
+/**
+ * A proxy to `target` that cuts both ends of a connection, sending nothing on, as its client sends
+ * a message holding `cut`: as a connection lost, or a server gone, at that moment.
+ */
+async function cuttingProxy(target: string, cut: string) {
+	let destination = new URL(target);
+	let server = createServer(client => {
+		let upstream = connect(Number(destination.port || 5432), destination.hostname);
+		client.on("error", () => upstream.destroy());
+		upstream.on("error", () => client.destroy());
+		client.on("data", chunk => {
+			if (Buffer.from(chunk).toString("latin1").includes(cut)) {
+				client.destroy();
+				upstream.destroy();
+				return;
+			}
+			upstream.write(chunk);
+		});
+		upstream.on("data", chunk => client.write(chunk));
+		client.on("close", () => upstream.destroy());
+		upstream.on("close", () => client.destroy());
+	});
+	await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+	let url = new URL(target);
+	url.hostname = "127.0.0.1";
+	url.port = String((server.address() as AddressInfo).port);
+	return { url: url.href, close: () => new Promise<void>(done => server.close(() => done())) };
+}
+
 function refusedCode(promise: Promise<unknown>) {
 	return promise.then(
 		() => "connected",
@@ -488,6 +517,126 @@ if (!database) {
 							await client.close();
 						}
 						await within(Promise.all([server.dropLogin(logins[0]!), other.dropLogin(logins[1]!)]));
+						await server.dropLogin(granting.login);
+					}
+				} finally {
+					await other.close();
+				}
+			},
+			120_000,
+		);
+
+		test("drops a login whatever a revoked machine's database, closed since, granted it", async () => {
+			let machineRole = newRole();
+			let machinePassword = newStorePassword();
+			await server.provision(machineRole, machinePassword);
+			let repository = newRepository();
+			await server.provisionRepository(repository);
+			let login = repositoryLoginName(repository);
+			await server.ensureLogin(repository, login, newStorePassword(), inAWhile());
+			let machine = asRole(machineRole, machinePassword);
+			try {
+				await machine.unsafe(`GRANT USAGE ON SCHEMA atomic TO "${login}"`);
+			} finally {
+				await machine.close();
+			}
+			await server.disable(machineRole);
+			await server.dropLogin(login);
+			let [left] = await sql<{ count: number; open: boolean }[]>`
+				SELECT (SELECT count(*)::int FROM pg_roles WHERE rolname = ${login}) AS count,
+					(SELECT datallowconn FROM pg_database WHERE datname = ${machineRole}) AS open
+			`;
+			expect(left).toEqual({ count: 0, open: false });
+		});
+
+		test(
+			"lets in a login its deadline's drop began on with its database, whatever it held elsewhere",
+			async () => {
+				let repository = newRepository();
+				await server.provisionRepository(repository);
+				let login = repositoryLoginName(repository);
+				let password = newStorePassword();
+				let deadline = new Date(Date.now() + 1_500);
+				await server.ensureLogin(repository, login, password, deadline);
+				// It holds something of its own, which keeps its role until that is dropped too.
+				let itself = asRole(login, password, repository);
+				try {
+					await itself.unsafe("SET ROLE NONE");
+					await itself`SELECT lo_create(0)`;
+				} finally {
+					await itself.close();
+				}
+				await Bun.sleep(Math.max(deadline.getTime() - Date.now(), 0) + 200);
+				// Dropping what it holds in its database waits here, as it would on another drop there.
+				let url = new URL(database!);
+				url.pathname = `/${repository}`;
+				let holding = new SQL({ url: url.href, max: 1 });
+				try {
+					await holding`SELECT pg_advisory_lock(hashtextextended('chopin:repository-login:drop-owned', 0))`;
+					let dropping = server.dropLogin(login, { lapsed: true });
+					await within(
+						(async () => {
+							for (;;) {
+								let [waiting] = await sql<{ count: number }[]>`
+								SELECT count(*)::int AS count FROM pg_stat_activity
+								WHERE datname = ${repository} AND wait_event_type = 'Lock'
+							`;
+								if (waiting!.count > 0) return;
+								await Bun.sleep(25);
+							}
+						})(),
+					);
+					// Its launch asks for it again meanwhile, and is let in.
+					await server.ensureLogin(repository, login, password, inAWhile());
+					await holding`SELECT pg_advisory_unlock(hashtextextended('chopin:repository-login:drop-owned', 0))`;
+					await within(dropping);
+				} finally {
+					await holding.close();
+				}
+				expect(await connectAs(login, password, repository)).toBe(repository);
+				await server.dropLogin(login);
+			},
+			60_000,
+		);
+
+		test("leaves no repository's role unmarked when its making is cut short", async () => {
+			let repository = newRepository();
+			let proxy = await cuttingProxy(database!, "COMMENT ON ROLE");
+			let cut = new PostgresMachineStoreServer(administrator(proxy.url));
+			try {
+				await expect(cut.provisionRepository(repository)).rejects.toThrow();
+			} finally {
+				await cut.close().catch(() => {});
+				await proxy.close();
+			}
+			await server.provisionRepository(repository);
+			let login = repositoryLoginName(repository);
+			let password = newStorePassword();
+			await server.ensureLogin(repository, login, password, inAWhile());
+			expect(await connectAs(login, password, repository)).toBe(repository);
+		});
+
+		test(
+			"drops a login twice at once, from two processes, though it holds something elsewhere",
+			async () => {
+				let other = new PostgresMachineStoreServer(admin);
+				try {
+					for (let trial = 0; trial < 10; trial++) {
+						let a = newRepository();
+						let b = newRepository();
+						await server.provisionRepository(a);
+						await server.provisionRepository(b);
+						let granting = { login: repositoryLoginName(a), password: newStorePassword() };
+						await server.ensureLogin(a, granting.login, granting.password, inAWhile());
+						let login = repositoryLoginName(b);
+						await server.ensureLogin(b, login, newStorePassword(), inAWhile());
+						let client = asRole(granting.login, granting.password, a);
+						try {
+							await client.unsafe(`GRANT USAGE ON SCHEMA atomic TO "${login}"`);
+						} finally {
+							await client.close();
+						}
+						await within(Promise.all([server.dropLogin(login), other.dropLogin(login)]));
 						await server.dropLogin(granting.login);
 					}
 				} finally {
