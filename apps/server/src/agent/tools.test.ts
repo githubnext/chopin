@@ -15,7 +15,8 @@ import * as Store from "../questions/store";
 import { openPlan } from "../testing/plan";
 import { readingOutput } from "./reading-output";
 import { approveGraph, validate } from "../tasks/graphs";
-import { applyPlanState } from "../tasks/plan-graphs";
+import { queueBuild } from "../tasks/builds";
+import { applyPlanState, implementationGraphs } from "../tasks/plan-graphs";
 
 import type { HostedAuth } from "../auth/routes";
 import type { SeedState } from "../testing/plan";
@@ -1055,6 +1056,68 @@ test("a member's draft holds against the Planner unless a member asked for the t
 	expect(await call({ ...ready, idempotencyKey: "asked", reason: "@ana asked to build it" }))
 		.toMatchObject({ ok: true, plan_state: { state: "ready", ready: true } });
 	expect(plan.planState?.heldBy).toBeUndefined();
+});
+
+test("the Planner's draft waits for a running build to end, and says why", async () => {
+	let { plan, server } = await opened("Review the cache.\n");
+	let tools = fixtureTools({
+		plan,
+		server,
+		room: "test",
+		persist: () => Service.persist(plan),
+		exclusive: action => Service.exclusive(plan, action),
+		async publish() {},
+		anchors() {},
+		changes() {},
+	});
+	let call = async (input: unknown) =>
+		JSON.parse(
+			await tools.find(tool => tool.name === "set_plan_state")!.handler(input, {
+				toolCallId: "set_plan_state",
+			}) as string,
+		);
+	await implementationGraphs().revise(plan, {
+		planRevision: 0,
+		graphRevision: 0,
+		operations: [{
+			op: "add",
+			task: {
+				id: "cache",
+				title: "Cache tiles",
+				context: "The renderer.",
+				goal: "Cache tiles for 60 seconds.",
+				acceptance: ["Tiles are cached.", "They expire."],
+				dependsOn: [],
+			},
+		}],
+	});
+	await queueBuild(plan, {
+		planRevision: 0,
+		graphVersion: 1,
+		graphRevision: 1,
+		user: "U_test",
+		connectionId: "laptop",
+		machineId: "M_laptop",
+		repositoryId: "R_test",
+		checkout: { repository: "owner/repository", branch: "main", commit: "a".repeat(40) },
+	});
+	expect(await call({ state: "draft", reason: "Writing the formal files", idempotencyKey: "d" }))
+		.toEqual({
+			ok: false,
+			reason: "building",
+			message: "A build of this plan is running, so the plan can't be converted to a draft until "
+				+ "it ends. Stop the build first, or wait for it to finish.",
+		});
+	expect(plan.planState).toBeUndefined();
+	expect(
+		await call({
+			state: "ready",
+			revision: 0,
+			basedOn: 0,
+			reason: "Spec and tests are in",
+			idempotencyKey: "r",
+		}),
+	).toMatchObject({ ok: true, plan_state: { state: "ready", seq: 1 } });
 });
 
 test("chat-started tools retain only the current member request provenance", async () => {

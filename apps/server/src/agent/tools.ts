@@ -34,6 +34,7 @@ import {
 } from "../tasks/plan-graphs";
 import { planSourceFor } from "../tasks/plan-source";
 import {
+	PLAN_STATE_BUILDING,
 	PLAN_STATE_REASON_MAX,
 	planStateFacts,
 	SET_PLAN_STATE_DESCRIPTION,
@@ -827,6 +828,9 @@ export const documentTools = {
 				if (outcome.kind === "conflict" || outcome.kind === "member-draft") {
 					let held = planStateFacts(outcome.state, plan.revision);
 					return { ok: false, reason: outcome.kind, ...(held ? { plan_state: held } : {}) };
+				}
+				if (outcome.kind === "building") {
+					return { ok: false, reason: outcome.kind, message: PLAN_STATE_BUILDING };
 				}
 				if (outcome.kind !== "recorded") {
 					return { ok: false, reason: outcome.kind, revision: outcome.revision };

@@ -206,14 +206,24 @@ export async function planningReadiness(plan: Plan, revision: unknown) {
 	return { ok: blockers.length === 0, blockers, investigations, ...(draft ? { draft } : {}) };
 }
 
+/** Whether a build of the plan, a first build or a rebuild, is queued, starting or running. */
+export function buildRunning(plan: Plan): boolean {
+	return plan.builds.some(build => ["queued", "starting", "running"].includes(build.state));
+}
+
 /**
  * Record a mark on `plan` for a caller already holding its `exclusive`: persisted, then announced.
- * A draft mark without a revision is for the current one.
+ * A draft mark without a revision is for the current one. While a build of the plan runs, a draft
+ * is refused, whoever asks. Builds are queued and end under the same `exclusive`, so a build never
+ * runs on a plan converted to a draft. A key already applied still changes nothing.
  */
 export async function applyPlanState(
 	plan: Plan,
 	mark: Omit<PlanStateMark, "revision"> & { revision?: number },
 ): Promise<PlanStateOutcome> {
+	if (mark.state === "draft" && !plan.planState?.keys.includes(mark.key) && buildRunning(plan)) {
+		return { kind: "building" };
+	}
 	let outcome = markPlanState(
 		plan.planState,
 		{ ...mark, revision: mark.revision ?? plan.revision },

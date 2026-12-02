@@ -24,6 +24,7 @@ import { normalizedTitle } from "./channels/title";
 import { documentText, NOTE_BYTES, READING_IN_PARTS, ReadRangeError } from "./document-reading";
 import { planSourceSchema } from "./tasks/plan-source";
 import {
+	PLAN_STATE_BUILDING,
 	PLAN_STATE_REASON_MAX,
 	planStateLine,
 	SET_PLAN_STATE_DESCRIPTION,
@@ -284,6 +285,7 @@ export type SetPlanState<Caller> = {
 		| { kind: "stale-revision" | "revision-conflict"; revision: number }
 		| {
 			kind:
+				| "building"
 				| "idempotency-key-required"
 				| "based-on-required"
 				| "archived"
@@ -1137,6 +1139,15 @@ export const TOOLS: Tool[] = [
 						revision: { type: "integer", minimum: 0 },
 					},
 					required: ["code", "revision"],
+					additionalProperties: false,
+				},
+				{
+					type: "object",
+					properties: {
+						code: { type: "string", enum: ["building"] },
+						message: { type: "string" },
+					},
+					required: ["code", "message"],
 					additionalProperties: false,
 				},
 				outcome([
@@ -2073,6 +2084,9 @@ export function handler<Caller>(
 					}
 					if (outcome.kind === "stale-revision" || outcome.kind === "revision-conflict") {
 						return respond(text({ code: outcome.kind, revision: outcome.revision }, true));
+					}
+					if (outcome.kind === "building") {
+						return respond(text({ code: outcome.kind, message: PLAN_STATE_BUILDING }, true));
 					}
 					if (
 						outcome.kind === "idempotency-key-required" || outcome.kind === "based-on-required"
