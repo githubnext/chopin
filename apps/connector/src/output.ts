@@ -145,6 +145,10 @@ function lines(out: Stream, err: Stream, env: Record<string, string | undefined>
 		job(kind: JobKind, title: string, path: string) {
 			say(`› ${VERBS[kind]} ${headline(title)}`, s.dim(`  ${path}`));
 		},
+		/** What model and thinking level a build's agent runs, and why. */
+		model(text: string) {
+			say(s.dim(`  ${text}`));
+		},
 		/**
 		 * A call failed during a run and dropped the connection, so the next call registers this
 		 * machine again and Chopin sees a new connection carry on the run.

@@ -34,7 +34,11 @@ import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamable
 
 /** Run one implementation claim against a fixture repository and record connector calls. */
 async function run(
-	build: { kind?: "rebuild"; live?: boolean },
+	build: {
+		kind?: "rebuild";
+		live?: boolean;
+		modelChoice?: { model?: string; thinkingLevel?: string };
+	},
 	flags: string[],
 	respond: (name: string, args: Record<string, unknown>, signal?: AbortSignal) => unknown =
 		() => ({}),
@@ -77,6 +81,7 @@ async function run(
 			live: build.live,
 			title: "Margin landing page",
 			runToken: "token",
+			...(build.modelChoice ? { modelChoice: build.modelChoice } : {}),
 		}, {
 			sandbox: HOST_SANDBOX,
 			checkouts: checkouts({ directory: state, registered: { "org/repo": root } }),
@@ -456,6 +461,38 @@ test("a rebuild's job line says it builds changes for the document", async () =>
 	let terminal = captured();
 	await run({ kind: "rebuild" }, ["--rebuild"], () => ({}), undefined, { output: terminal.output });
 	expect(terminal.out()).toContain("› Building changes for Margin landing page\n");
+});
+
+test("a build's agent runs the model its claim carries from its document's Chat, and its terminal says which applies", async () => {
+	let dir = await mkdtemp(join(tmpdir(), "chopin-run-model-"));
+	let ran = join(dir, "ran.json");
+	let build = async (modelChoice?: { model?: string; thinkingLevel?: string }) => {
+		let terminal = captured();
+		await run(modelChoice ? { modelChoice } : {}, [], () => ({}), undefined, {
+			output: terminal.output,
+			command: [
+				process.execPath,
+				new URL("./testing/fake-agent.ts", import.meta.url).pathname,
+				"--models",
+			],
+			env: { CHOPIN_TEST_RAN: ran },
+		});
+		return { ran: JSON.parse(await readFile(ran, "utf8")), out: terminal.out() };
+	};
+	try {
+		let chosen = await build({ model: "github-copilot/claude-opus-5.5", thinkingLevel: "high" });
+		expect(chosen.ran).toEqual({ model: "github-copilot/claude-opus-5.5", level: "high" });
+		expect(chosen.out).toContain(
+			"  The build runs github-copilot/claude-opus-5.5 at thinking level high, as chosen in its document's Chat.\n",
+		);
+		let none = await build();
+		expect(none.ran).toEqual({ model: "github-copilot/gpt-6.1-sol", level: "medium" });
+		expect(none.out).toContain(
+			"  The build runs github-copilot/gpt-6.1-sol at thinking level medium, its agent's default: its document has no model choice.\n",
+		);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
 });
 
 test("Ctrl-C prints that the run stopped from the connector terminal, not a failure", async () => {

@@ -1,6 +1,6 @@
 import { expect, jest, test } from "bun:test";
 import { HOST_SANDBOX } from "./testing/host-sandbox";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -114,6 +114,122 @@ test("the agent's name and version come from its ACP initialize answer, at a che
 	// The title, as people know it, rather than the package name.
 	expect(checked).toEqual([{ name: "Fake Agent", version: "1.2.3" }]);
 	expect(ran).toEqual(checked);
+});
+
+/**
+ * Runs a build's turn on the fake agent, which offers models and thinking levels as Atomic's ACP
+ * agent does unless `flags` say otherwise, with `choice` from its document: what the turn ran on,
+ * and what the connector said of it.
+ */
+async function chosen(
+	choice: { model?: string; thinkingLevel?: string } | undefined,
+	flags = ["--models"],
+) {
+	let dir = await mkdtemp(join(tmpdir(), "chopin-acp-model-"));
+	let said: string[] = [];
+	try {
+		await runAgent({
+			sandbox: HOST_SANDBOX,
+			command: [
+				process.execPath,
+				new URL("./testing/fake-agent.ts", import.meta.url).pathname,
+				...flags,
+			],
+			cwd: process.cwd(),
+			prompt: "Build",
+			mcpServers: [],
+			signal: new AbortController().signal,
+			onUpdate: () => {},
+			permission: async () => undefined,
+			env: { CHOPIN_TEST_RAN: join(dir, "ran.json") },
+			...(choice ? { model: choice } : {}),
+			onModel: text => said.push(text),
+		});
+		return { ran: JSON.parse(await readFile(join(dir, "ran.json"), "utf8")), said };
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+}
+
+test("a build's agent runs the model and thinking level chosen in its document's Chat", async () => {
+	expect(await chosen({ model: "github-copilot/claude-opus-5.5", thinkingLevel: "xhigh" }))
+		.toEqual({
+			ran: { model: "github-copilot/claude-opus-5.5", level: "xhigh" },
+			said: [
+				"The build runs github-copilot/claude-opus-5.5 at thinking level xhigh, as chosen in its document's Chat.",
+			],
+		});
+	// A model chosen with no level runs at its own.
+	expect(await chosen({ model: "github-copilot/claude-opus-5.5" })).toEqual({
+		ran: { model: "github-copilot/claude-opus-5.5", level: "medium" },
+		said: [
+			"The build runs github-copilot/claude-opus-5.5 at thinking level medium, as chosen in its document's Chat.",
+		],
+	});
+});
+
+test("a build whose document has no model choice runs its agent's default and says so", async () => {
+	expect(await chosen({})).toEqual({
+		ran: { model: "github-copilot/gpt-6.1-sol", level: "medium" },
+		said: [
+			"The build runs github-copilot/gpt-6.1-sol at thinking level medium, its agent's default: its document has no model choice.",
+		],
+	});
+	// Work that is not a build has no document choice to run, and says nothing.
+	expect(await chosen(undefined)).toEqual({
+		ran: { model: "github-copilot/gpt-6.1-sol", level: "medium" },
+		said: [],
+	});
+});
+
+test("a chosen model the run's AI accounts don't offer runs the agent's default, at the default's own level", async () => {
+	expect(await chosen({ model: "anthropic/claude-opus-5-5", thinkingLevel: "high" })).toEqual({
+		ran: { model: "github-copilot/gpt-6.1-sol", level: "medium" },
+		said: [
+			"The build runs github-copilot/gpt-6.1-sol at thinking level medium, its agent's default: anthropic/claude-opus-5-5, chosen in its document's Chat, isn't one of the models its agent offers on this run's AI accounts.",
+		],
+	});
+	// An agent that refuses the switch runs its own, and the connector says why.
+	let refused = await chosen({ model: "github-copilot/claude-opus-5.5", thinkingLevel: "high" }, [
+		"--models",
+		"--refuse-models",
+	]);
+	expect(refused).toEqual({
+		ran: { model: "github-copilot/gpt-6.1-sol", level: "medium" },
+		said: [
+			"The build runs github-copilot/gpt-6.1-sol at thinking level medium, its agent's default: github-copilot/claude-opus-5.5, chosen in its document's Chat, couldn't be set: That model isn't available.",
+		],
+	});
+	// An agent that offers no choice of model runs its own.
+	expect(await chosen({ model: "github-copilot/claude-opus-5.5" }, [])).toEqual({
+		ran: { model: "github-copilot/gpt-6.1-sol", level: "medium" },
+		said: [
+			"The build runs its agent's default model: github-copilot/claude-opus-5.5, chosen in its document's Chat, isn't one of the models its agent offers on this run's AI accounts.",
+		],
+	});
+});
+
+test("a thinking level chosen in the document's Chat carries over to the build where the model that runs offers it", async () => {
+	// Chosen alone: the agent's default model at that level.
+	expect(await chosen({ thinkingLevel: "high" })).toEqual({
+		ran: { model: "github-copilot/gpt-6.1-sol", level: "high" },
+		said: [
+			"The build runs github-copilot/gpt-6.1-sol at thinking level high, its agent's default model at the level chosen in its document's Chat.",
+		],
+	});
+	// A level the model that runs doesn't offer leaves it at its own.
+	expect(await chosen({ model: "github-copilot/gpt-6.1-sol", thinkingLevel: "xhigh" })).toEqual({
+		ran: { model: "github-copilot/gpt-6.1-sol", level: "medium" },
+		said: [
+			"The build runs github-copilot/gpt-6.1-sol at thinking level medium, as chosen in its document's Chat, at its own level: it offers no thinking level xhigh.",
+		],
+	});
+	expect(await chosen({ thinkingLevel: "xhigh" })).toEqual({
+		ran: { model: "github-copilot/gpt-6.1-sol", level: "medium" },
+		said: [
+			"The build runs github-copilot/gpt-6.1-sol at thinking level medium, its agent's default: it offers no thinking level xhigh, the level chosen in its document's Chat.",
+		],
+	});
 });
 
 test("ACP cancellation finishes the active turn through the standard protocol", async () => {

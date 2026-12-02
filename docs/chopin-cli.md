@@ -160,7 +160,7 @@ The Machines page offers these built-in agents. **Connect with** shows the `--ag
 
 You do not need to install Node.js or these coding agents on the host machine. `chopin` builds a microVM image once with the pinned agent pre-installed: Copilot installs `@github/copilot@1.0.114`, while Atomic installs its native standalone binary (`atomic@0.10.27` via `https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh`) alongside `@bastani/atomic-acp@0.0.25`. Agents use the AI accounts connected in Chopin, so no host sign-in is needed either. (If you also install Atomic directly on your own computer, use the same standalone installer and update it with `atomic update`.)
 
-Extra arguments after `--` are forwarded to the agent. For example, `chopin connect --agent atomic -- --model openai/gpt-5.5` runs `atomic-acp -- --model openai/gpt-5.5`. Any `--env` value you supply overrides the agent's built-in defaults.
+Extra arguments after `--` are forwarded to the agent. For example, `chopin connect --agent atomic -- --model openai/gpt-5.5` runs `atomic-acp -- --model openai/gpt-5.5`, which makes it the agent's default model. A build runs the model chosen in its document's Chat instead, wherever the agent offers it ([Which model a build runs](implementation-lifecycle.md#which-model-a-build-runs)). Any `--env` value you supply overrides the agent's built-in defaults.
 
 To run another ACP-compatible agent, provide its command after `--` (including any unattended approval flag) and tell `chopin` how to install it inside its microVM image with `--install` (repeatable):
 

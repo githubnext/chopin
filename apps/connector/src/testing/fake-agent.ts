@@ -13,6 +13,35 @@ let cwd = "";
 let cancelled = false;
 let release: (() => void) | undefined;
 
+/**
+ * With `--models`, the models it offers as Atomic's ACP agent does, as session configuration: each
+ * with its thinking levels, the first its default, each at `medium` until a level is chosen. With
+ * `--refuse-models`, it refuses to switch, as an agent whose model went away meanwhile does.
+ */
+let models: Record<string, string[]> = {
+	"github-copilot/gpt-6.1-sol": ["low", "medium", "high"],
+	"github-copilot/claude-opus-5.5": ["low", "medium", "high", "xhigh"],
+};
+let running = { model: Object.keys(models)[0]!, level: "medium" };
+let configOptions = () => [
+	{
+		type: "select" as const,
+		id: "model",
+		category: "model",
+		name: "Model",
+		currentValue: running.model,
+		options: Object.keys(models).map(value => ({ value, name: value })),
+	},
+	{
+		type: "select" as const,
+		id: "thought_level",
+		category: "thought_level",
+		name: "Thinking",
+		currentValue: running.level,
+		options: models[running.model]!.map(value => ({ value, name: `Thinking: ${value}` })),
+	},
+];
+
 let app = new AgentApp()
 	.onRequest(
 		"initialize",
@@ -26,9 +55,29 @@ let app = new AgentApp()
 		servers = input.mcpServers;
 		cwd = input.cwd;
 		if (!input.cwd.startsWith("/")) throw new Error("Expected absolute cwd");
-		return { sessionId: "test-session" };
+		return {
+			sessionId: "test-session",
+			...(process.argv.includes("--models") ? { configOptions: configOptions() } : {}),
+		};
+	})
+	.onRequest("session/set_config_option", ({ params: input }) => {
+		if (process.argv.includes("--refuse-models")) throw new Error("That model isn't available.");
+		let value = String(input.value);
+		if (input.configId === "model" && models[value]) {
+			running = {
+				model: value,
+				level: models[value].includes(running.level) ? running.level : "medium",
+			};
+		} else if (input.configId === "thought_level" && models[running.model]!.includes(value)) {
+			running = { ...running, level: value };
+		} else throw new Error(`Unknown ${input.configId}: ${value}`);
+		return { configOptions: configOptions() };
 	})
 	.onRequest("session/prompt", async ({ params: input, client }) => {
+		// What its turn runs on, for a test to read.
+		if (process.env.CHOPIN_TEST_RAN) {
+			await writeFile(process.env.CHOPIN_TEST_RAN, JSON.stringify(running));
+		}
 		let stopped = new Promise<void>(resolve => {
 			release = resolve;
 		});

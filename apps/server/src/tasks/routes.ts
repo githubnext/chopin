@@ -178,6 +178,14 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 			},
 			pullRequestStates: (build, urls) => pullRequestStates(auth, build, urls),
 			archived: async id => !!(await auth.storage.channels.get(id))?.archivedAt,
+			modelChoice: async id => {
+				let stored = await auth.storage.plannerModelChoices.get(id);
+				if (!stored || stored.model === undefined && stored.thinkingLevel === undefined) return;
+				return {
+					...(stored.model !== undefined ? { model: stored.model } : {}),
+					...(stored.thinkingLevel !== undefined ? { thinkingLevel: stored.thinkingLevel } : {}),
+				};
+			},
 		},
 	);
 	let starter = createBuildStarter({

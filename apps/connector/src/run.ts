@@ -1,6 +1,7 @@
 import { requestSchema } from "@chopin/experiment";
 import { activityText } from "@chopin/protocol/activity";
 import type { BuildRequest } from "@chopin/protocol/implementation";
+import type { Chat } from "@chopin/protocol";
 import { ConnectorError, remote } from "./mcp";
 import { ConnectorStopped, failureKind, redacted } from "./connection";
 import { errorCode } from "./machine";
@@ -167,6 +168,8 @@ export async function runWork(
 		input: unknown;
 		generation: number;
 		runToken: string;
+		/** A build's: the model and thinking level chosen in its document's Chat, if any. */
+		modelChoice?: Chat.ModelChoice;
 	};
 	let rebuild = implementation && claim.build.kind === "rebuild";
 	let input = implementation
@@ -501,6 +504,10 @@ export async function runWork(
 			what: `the ${kind} ${input.id}`,
 			...(options.onAgent ? { onInfo: options.onAgent } : {}),
 			...(limit === undefined ? {} : { limitMs: limit }),
+			// A build runs the model chosen in its document's Chat; a claim with none, its agent's own.
+			...(implementation
+				? { model: claim.modelChoice ?? {}, onModel: (said: string) => output.model(said) }
+				: {}),
 			sandbox: options.sandbox,
 			own: [tokenFolder(path), ...agentHome ? [agentHome] : []],
 			...(agentHome ? { agentHome } : {}),

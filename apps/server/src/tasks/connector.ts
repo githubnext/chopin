@@ -8,6 +8,7 @@ import { LIFECYCLE_TOOLS, lifecycleCall } from "../mcp/lifecycle";
 import { exclusive, source } from "../plan/service";
 import type { Plan } from "../plan/service";
 import type { BuildRequest } from "@chopin/protocol/implementation";
+import type { Chat as Wire } from "@chopin/protocol";
 import { claimImplementation, reportImplementationLifecycle } from "./plan-graphs";
 import {
 	pickBuild,
@@ -208,6 +209,12 @@ export function implementationConnector(
 		earlierUrls?: (id: string) => Promise<string[]>;
 		/** Whether a document is archived, so a build still waiting for a slot in it never starts. */
 		archived?: (id: string) => Promise<boolean>;
+		/**
+		 * The model and thinking level chosen in a document's Chat, which its Planner runs: its build's
+		 * claim carries them, and the connector runs them where the run's AI accounts offer them.
+		 * Undefined where nobody chose.
+		 */
+		modelChoice?: (id: string) => Promise<Wire.ModelChoice | undefined>;
 	} = {},
 ) {
 	let mayTake = options.mayTake
@@ -983,6 +990,9 @@ export function implementationConnector(
 					return { state: result.kind };
 				}
 				if (name === "claim_implementation_build") {
+					// Read before anything is claimed, so a choice that can't be read leaves the build waiting
+					// rather than claimed with no answer.
+					let modelChoice = await options.modelChoice?.(plan.id);
 					let claimed = (picked: BuildRequest) => ({
 						build: picked,
 						// A first build of a living document ends at its last complete_task.
@@ -996,6 +1006,7 @@ export function implementationConnector(
 							1,
 							picked.kind === "rebuild" ? "rebuild" : "implementation",
 						),
+						...(modelChoice ? { modelChoice } : {}),
 					});
 					// Its machine claimed it and the answer was lost: the same claim, on this connection.
 					if (build.state === "starting") {

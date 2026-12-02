@@ -17,7 +17,7 @@ Although the product role supports any repository-connected technical document, 
 
 ## Choosing the model and reasoning level
 
-Writers can pick the Planner's AI model and reasoning (thinking) level directly in the Chat composer. That choice belongs to the document (saved in PostgreSQL `planner_model_choices`), stays visible to everyone in the room, survives reloads and server restarts, and applies starting on the next turn. Until someone chooses, Chopin uses the harness or client default. Picking either a model or a reasoning level saves both together so a later default change does not silently alter existing documents.
+Writers can pick the Planner's AI model and reasoning (thinking) level directly in the Chat composer. That choice belongs to the document (saved in PostgreSQL `planner_model_choices`), stays visible to everyone in the room, survives reloads and server restarts, and applies starting on the next turn. Until someone chooses, Chopin uses the harness or client default. Picking either a model or a reasoning level saves both together so a later default change does not silently alter existing documents. The document's builds run the same choice wherever the run's AI accounts offer it ([Which model a build runs](implementation-lifecycle.md#which-model-a-build-runs)).
 
 The server owns what can be chosen, never the browser. It builds a catalog from the harness and
 sends it to the room in `chat:model` (with the stored choice) when somebody joins and when either
