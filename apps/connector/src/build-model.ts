@@ -39,35 +39,53 @@ export function buildLevel(
 	return levels.includes(choice.thinkingLevel) ? choice.thinkingLevel : current;
 }
 
+/** The most characters of a model, a level or an agent's reason the connector's line shows. */
+const FIELD_CHARS = 200;
+
+// A choice comes from the catalog of whichever Planner it was made against, and a reason from the
+// agent, so their colors, control characters and line breaks never reach the terminal.
+// oxlint-disable-next-line no-control-regex
+const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+// oxlint-disable-next-line no-control-regex
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/g;
+
+/** `text` on one line, without terminal escapes or control characters, at most `FIELD_CHARS` long. */
+function plain(text: string): string {
+	let line = [...text.replace(ANSI, "").replace(CONTROL, " ").replace(/\s+/g, " ").trim()];
+	return line.length > FIELD_CHARS ? `${line.slice(0, FIELD_CHARS - 1).join("")}…` : line.join("");
+}
+
 /**
  * The connector's line for what a build runs and why: as chosen in its document's Chat, or its
- * agent's default because the document has no choice or the agent can't run it. `refused` is the
- * agent's own words where it refused to switch.
+ * agent's default because the document has no choice, Chopin sent none (`choice` undefined), or
+ * the agent can't run it. `refused` is the agent's own words where it refused to switch.
  */
 export function modelWords(
-	choice: Chat.ModelChoice,
+	choice: Chat.ModelChoice | undefined,
 	ran: { model: string | undefined; level: string | undefined; why: ModelReason },
-	refused?: { model?: string; level?: string },
+	refused: { model?: string; level?: string } = {},
 ): string {
-	let runs = `The build runs ${ran.model ?? "its agent's default model"}${
-		ran.level === undefined ? "" : ` at thinking level ${ran.level}`
-	}`;
+	let runs = `The build runs ${
+		ran.model === undefined ? "its agent's default model" : plain(ran.model)
+	}${ran.level === undefined ? "" : ` at thinking level ${plain(ran.level)}`}`;
 	let fallback = ran.model === undefined ? runs : `${runs}, its agent's default`;
 	let chat = "chosen in its document's Chat";
+	if (!choice) return `${fallback}: Chopin didn't send a model choice.`;
 	if (choice.model === undefined && choice.thinkingLevel === undefined) {
 		return `${fallback}: its document has no model choice.`;
 	}
 	if (ran.why === "unavailable") {
-		return `${fallback}: ${choice.model}, ${chat}, ${
-			refused?.model !== undefined
-				? `couldn't be set: ${refused.model}`
+		return `${fallback}: ${plain(choice.model ?? "")}, ${chat}, ${
+			refused.model !== undefined
+				? `couldn't be set: ${plain(refused.model)}`
 				: "isn't one of the models its agent offers on this run's AI accounts"
 		}.`;
 	}
 	let missing = choice.thinkingLevel !== undefined && ran.level !== choice.thinkingLevel;
-	let own = refused?.level !== undefined
-		? `its agent refused thinking level ${choice.thinkingLevel} (${refused.level})`
-		: `it offers no thinking level ${choice.thinkingLevel}`;
+	let level = plain(choice.thinkingLevel ?? "");
+	let own = refused.level !== undefined
+		? `its agent refused thinking level ${level} (${plain(refused.level)})`
+		: `it offers no thinking level ${level}`;
 	if (ran.why === "chosen") {
 		return missing ? `${runs}, as ${chat}, at its own level: ${own}.` : `${runs}, as ${chat}.`;
 	}

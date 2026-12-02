@@ -1,4 +1,4 @@
-import { AgentApp, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
+import { AgentApp, ndJsonStream, PROTOCOL_VERSION, RequestError } from "@agentclientprotocol/sdk";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
@@ -15,8 +15,11 @@ let release: (() => void) | undefined;
 
 /**
  * With `--models`, the models it offers as Atomic's ACP agent does, as session configuration: each
- * with its thinking levels, the first its default, each at `medium` until a level is chosen. With
- * `--refuse-models`, it refuses to switch, as an agent whose model went away meanwhile does.
+ * with its thinking levels, the first its default, each at `medium` until a level is chosen. A
+ * switch is refused with `--refuse-models` (a thrown error, as an agent whose model went away
+ * meanwhile), `--refuse-models=words` (atomic-acp's `invalidParams`, its words its data) or
+ * `--refuse-models=bare` (no data); with `--crash-models` the agent exits instead of answering, and
+ * with `--slow-models` it answers half a second after writing CHOPIN_TEST_SWITCHING.
  */
 let models: Record<string, string[]> = {
 	"github-copilot/gpt-6.1-sol": ["low", "medium", "high"],
@@ -60,9 +63,18 @@ let app = new AgentApp()
 			...(process.argv.includes("--models") ? { configOptions: configOptions() } : {}),
 		};
 	})
-	.onRequest("session/set_config_option", ({ params: input }) => {
-		if (process.argv.includes("--refuse-models")) throw new Error("That model isn't available.");
+	.onRequest("session/set_config_option", async ({ params: input }) => {
 		let value = String(input.value);
+		if (process.argv.includes("--crash-models")) process.exit(3);
+		if (process.argv.includes("--refuse-models")) throw new Error("That model isn't available.");
+		if (process.argv.includes("--refuse-models=words")) {
+			throw RequestError.invalidParams(`Unknown modelId: ${value}`);
+		}
+		if (process.argv.includes("--refuse-models=bare")) throw new RequestError(-32603, "Busy.");
+		if (process.argv.includes("--slow-models")) {
+			await writeFile(process.env.CHOPIN_TEST_SWITCHING!, "");
+			await new Promise(resolve => setTimeout(resolve, 500));
+		}
 		if (input.configId === "model" && models[value]) {
 			running = {
 				model: value,
