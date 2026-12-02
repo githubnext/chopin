@@ -2104,12 +2104,14 @@
 	color: var(--color-text-tertiary);
 }
 
+/* A notice the pane holds stacks above its empty state; both stay reachable in a short pane. */
 .plan-decisions-content--empty {
 	display: flex;
+	flex-direction: column;
 	width: 100%;
 	max-width: none;
 	align-items: safe center;
-	justify-content: center;
+	justify-content: safe center;
 	padding: var(--document-decisions-top-inset) var(--plan-gutter);
 }
 

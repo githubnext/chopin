@@ -157,3 +157,56 @@ test("every card collapses on its own, and once every open one is, they are list
 	await expect(decisions.locator("[data-decision-summary]")).toHaveCount(2);
 	await expect(decisions.getByRole("button", { name: "Expand all", exact: true })).toBeVisible();
 });
+
+test("a link to a cancelled decision in an empty pane says so above its empty state", async ({ page }) => {
+	let sample = plate(page, "decisions").locator(".design-audit-decisions-sample").filter({
+		has: page.getByText("No decisions yet", { exact: true }),
+	});
+	await sample.scrollIntoViewIfNeeded();
+	await sample.getByRole("button", { name: "Open a link to a cancelled decision here" }).click();
+	let decisions = sample.locator(".plan-decisions");
+	let gone = decisions.getByRole("alert").filter({
+		hasText: "That decision isn't in this document any more",
+	});
+	let empty = decisions.locator(".cv-empty-state");
+	await expect(empty.getByRole("heading", { name: "No decisions yet" })).toBeVisible();
+	await expect(gone).toBeVisible();
+	await expect(empty).toBeVisible();
+	let notice = (await gone.boundingBox())!;
+	let state = (await empty.boundingBox())!;
+	// Stacked, not side by side: the notice ends above the empty state, across the same column.
+	expect(notice.y + notice.height).toBeLessThanOrEqual(state.y);
+	expect(notice.x).toBeLessThan(state.x + state.width);
+	expect(notice.x + notice.width).toBeGreaterThan(state.x);
+});
+
+test("a settled card with no head, or before its answer, keeps its Collapse decision in its corner", async ({ page }) => {
+	let decisions = pane(page, "Settled cards, each collapsing from its corner");
+	await decisions.scrollIntoViewIfNeeded();
+	for (
+		let [id, prompt] of [
+			["audit-two-discarded", "How much space should a list row take?"],
+			["audit-two-expired", "How much space should a list row take?"],
+			["audit-saved-pending", "Which density should the navigation use?"],
+		] as const
+	) {
+		let card = decisions.locator(`[data-plan-sidecar-questionnaire="${id}"]`);
+		let collapse = card.getByRole("button", { name: "Collapse decision" });
+		await collapse.scrollIntoViewIfNeeded();
+		await expect(collapse).toBeVisible();
+		let edge = (await card.boundingBox())!;
+		let button = (await collapse.boundingBox())!;
+		// Tucked into the corner as an open card's head actions are: 8px in from its top and end.
+		expect({ id, top: Math.round(button.y - edge.y) }).toEqual({ id, top: 8 });
+		expect({ id, end: Math.round(edge.x + edge.width - button.x - button.width) }).toEqual({
+			id,
+			end: 8,
+		});
+		await collapse.focus();
+		await page.keyboard.press("Enter");
+		let summary = card.getByRole("button", { name: new RegExp(`^${prompt.replace("?", "\\?")}`) });
+		await expect(summary).toBeFocused();
+		await page.keyboard.press("Enter");
+		await expect(collapse).toBeFocused();
+	}
+});
