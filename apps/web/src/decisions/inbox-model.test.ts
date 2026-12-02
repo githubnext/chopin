@@ -9,9 +9,11 @@ import {
 	dayGroups,
 	EMPTY_INBOX,
 	filterCards,
+	historyQuery,
 	inboxCards,
 	inboxView,
 	nextAfter,
+	pastCards,
 	sendRead,
 	shownRows,
 	stepFrom,
@@ -19,7 +21,7 @@ import {
 	withoutRepositories,
 } from "./inbox-model";
 
-import type { DecisionInboxCard } from "@chopin/protocol/decision-inbox";
+import type { DecisionHistoryCard, DecisionInboxCard } from "@chopin/protocol/decision-inbox";
 
 const NOW = new Date(2026, 10, 30, 15, 0, 0);
 
@@ -152,6 +154,44 @@ describe("search", () => {
 		expect(filterCards(cards, "verify paging").map(value => value.id)).toEqual(["c"]);
 		expect(filterCards(cards, "  ").map(value => value.id)).toEqual(["a", "b", "c"]);
 		expect(filterCards(cards, "refund")).toEqual([]);
+	});
+
+	test("matches a past decision's answer too", () => {
+		let settled: DecisionHistoryCard = {
+			id: "s",
+			channelId: "doc-r",
+			documentTitle: "Release plan",
+			path: "/documents/octo-org/score/release-plan",
+			repositoryId: "R_score",
+			repositoryOwner: "octo-org",
+			repositoryName: "score",
+			title: "Cadence",
+			prompt: "How often do we release?",
+			questions: 1,
+			status: "answered",
+			answer: "Every Tuesday",
+			origin: "planner",
+		};
+		expect(filterCards([settled], "tuesday release")).toEqual([settled]);
+		expect(filterCards([settled], "monday")).toEqual([]);
+	});
+
+	test("sends a past search only for words the server takes", () => {
+		expect(historyQuery("  weekly  release ")).toBe("weekly  release");
+		expect(historyQuery(" \t")).toBeUndefined();
+		expect(historyQuery("a".repeat(200))).toBe("a".repeat(200));
+		expect(historyQuery("a".repeat(201))).toBeUndefined();
+		let ten = Array.from({ length: 10 }, (_, index) => `w${index}`).join(" ");
+		expect(historyQuery(ten)).toBe(ten);
+		expect(historyQuery(`${ten} w10`)).toBeUndefined();
+		expect(historyQuery(`${ten} W0`)).toBe(`${ten} W0`);
+	});
+
+	test("lists a past decision once, and never one the open list holds", () => {
+		let settled = (id: string, channelId = "doc-a") =>
+			({ id, channelId, status: "answered" }) as DecisionHistoryCard;
+		let found = [settled("one"), settled("two"), settled("one"), settled("one", "doc-b")];
+		expect(pastCards(found, [card("two")]).map(cardKey)).toEqual(["doc-a/one", "doc-b/one"]);
 	});
 });
 

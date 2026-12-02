@@ -37,7 +37,6 @@ import {
 	switchCount,
 } from "./decisions/decision-list";
 import { filterCards } from "./decisions/inbox-model";
-import { decisionPath } from "./decisions/inbox-path";
 
 import "./phone-sheets.css";
 
@@ -416,7 +415,7 @@ export function DocumentsSheet(
 									{decisionsMode && decisions
 										? (
 											<DocumentsSheetSearch
-												label="Filter decisions"
+												label="Search decisions"
 												onQuery={decisions.onQuery}
 												query={decisions.query}
 											/>
@@ -427,7 +426,8 @@ export function DocumentsSheet(
 											<DecisionRows
 												cards={filterCards(decisions.cards, decisions.query)}
 												currentKey={decisions.currentKey}
-												onOpen={card => onNavigate(card.channelId, decisionPath(card))}
+												history={decisions.history}
+												onOpen={onNavigate}
 												onPages={decisions.onPages}
 												onRetry={decisions.onRetry}
 												pages={decisions.pages}

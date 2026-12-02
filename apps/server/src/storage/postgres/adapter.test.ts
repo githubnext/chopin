@@ -294,6 +294,105 @@ if (url) {
 		}
 	});
 
+	it("fills the settled cards storage does not know true at a document's revision", async () => {
+		let storage = new PostgresStorage(url);
+		await storage.migrate();
+		let sql = new SQL(url);
+		try {
+			let { channelId, repositoryId, userId, lease } = await userAndChannel(storage);
+			let other = await storage.channels.create({
+				id: contractId("history-channel"),
+				repositoryId,
+				repositoryOwner: "octo-org",
+				repositoryName: "score",
+				title: "Other",
+				createdBy: userId,
+				now: new Date("2026-01-06T03:04:05.000Z"),
+			});
+			let revisions = new Map<string, number>();
+			for (let [channel, id] of [[channelId, "first"], [other.id, "second"]] as const) {
+				let result = await storage.collaboration.commit({
+					channelId: channel,
+					lease,
+					expectedRevision: 0,
+					operationId: contractId("history"),
+					epoch: "epoch-history",
+					sidecar: { questions: [card(id, "answered")] },
+					events: [],
+					now: new Date("2026-01-06T03:04:05.000Z"),
+				});
+				revisions.set(channel, result.revision);
+			}
+			let found = async () =>
+				(await storage.decisionInbox.history({
+					repositoryIds: [repositoryId],
+					words: ["what"],
+					limit: 10,
+				})).map(row => row.card.id).sort();
+			let stale = async () =>
+				(await sql<{ channelId: string }[]>`
+					SELECT channel_state.channel_id AS "channelId"
+					FROM channel_state JOIN channels ON channels.id = channel_state.channel_id
+					WHERE channels.id IN ${sql([channelId, other.id])}
+						AND channel_state.history_revision IS DISTINCT FROM channels.revision
+				`).map(row => row.channelId);
+			let fill = async () => {
+				let after: string | undefined;
+				do {
+					after = (await storage.decisionInbox.backfillHistory(after, 1)).next;
+				} while (after);
+			};
+			expect(await found()).toEqual(["first", "second"]);
+
+			// A commit that writes no sidecar keeps the rows true at the new revision.
+			await storage.collaboration.commit({
+				channelId,
+				lease,
+				expectedRevision: revisions.get(channelId)!,
+				operationId: contractId("history-update"),
+				epoch: "epoch-history",
+				update: new Uint8Array([1]),
+				events: [],
+				now: new Date("2026-01-06T03:04:05.000Z"),
+			});
+			expect(await stale()).toEqual([]);
+
+			// As migration 061 leaves every document: no rows, written at no revision.
+			await sql`
+				UPDATE channel_state SET history_digest = NULL, history_revision = NULL
+				WHERE channel_id IN ${sql([channelId, other.id])}
+			`;
+			await sql`DELETE FROM decision_history WHERE channel_id IN ${sql([channelId, other.id])}`;
+			expect(await found()).toEqual([]);
+			await fill();
+			expect(await found()).toEqual(["first", "second"]);
+			expect(await stale()).toEqual([]);
+
+			// A release before 061, writing the sidecar alone, settles another card.
+			await sql`
+				UPDATE channel_state
+				SET sidecar = ${
+				JSON.stringify({ questions: [card("second", "answered"), card("third", "discarded")] })
+			}::text::jsonb
+				WHERE channel_id = ${other.id}
+			`;
+			await sql`UPDATE channels SET revision = revision + 1 WHERE id = ${other.id}`;
+			expect(await stale()).toEqual([other.id]);
+			await fill();
+			expect(await found()).toEqual(["first", "second", "third"]);
+			expect(await stale()).toEqual([]);
+
+			// Deleting a document deletes its rows.
+			await storage.channels.delete({ id: other.id, lease });
+			expect(
+				(await sql`SELECT 1 FROM decision_history WHERE channel_id = ${other.id}`).length,
+			).toBe(0);
+		} finally {
+			await sql.close();
+			await storage.close();
+		}
+	});
+
 	it("cascades background jobs, artifacts, and research workspaces with their channel", async () => {
 		let storage = new PostgresStorage(url);
 		let suffix = crypto.randomUUID();
@@ -1229,6 +1328,7 @@ if (url) {
 				"058_decision_inbox",
 				"059_chat_queue",
 				"060_repository_logins",
+				"061_decision_history",
 			]);
 			expect([
 				...await sql<{ table: string | null }[]>`SELECT to_regclass('channel_slugs') AS table`,

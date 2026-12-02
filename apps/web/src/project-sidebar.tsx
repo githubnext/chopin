@@ -739,6 +739,7 @@ export function ProjectSidebar(
 									<DecisionRows
 										cards={filterCards(decisions.cards, decisions.query)}
 										currentKey={decisions.currentKey}
+										history={decisions.history}
 										onPages={decisions.onPages}
 										onRetry={decisions.onRetry}
 										onStep={decisions.onStep}

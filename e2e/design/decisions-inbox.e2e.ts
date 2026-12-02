@@ -37,10 +37,10 @@ test("the sidebar switch is two tabs over the panel they show", async ({ page },
 
 test("the list's filter is a field of its own, and ⌘K is left to document search", async ({ page }) => {
 	let audit = plate(page, "decisions-inbox");
-	let filter = audit.getByRole("searchbox", { name: "Filter decisions" }).first();
+	let filter = audit.getByRole("searchbox", { name: "Search decisions" }).first();
 	await expect(filter).toHaveValue("verify create");
 	let rows = audit.locator(".project-sidebar")
-		.filter({ has: page.getByRole("searchbox", { name: "Filter decisions" }) })
+		.filter({ has: page.getByRole("searchbox", { name: "Search decisions" }) })
 		.first()
 		.locator("[data-decision-row]");
 	await expect(rows).toHaveCount(4);

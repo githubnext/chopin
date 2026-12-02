@@ -73,6 +73,7 @@ import type { ShortcutActions } from "./global-shortcuts";
 import type { DecisionInboxCard } from "@chopin/protocol/decision-inbox";
 import type { SidebarDecisions } from "./decisions/decision-list";
 import type { SidebarMode } from "./decisions/sidebar-mode";
+import type { DecisionHistory } from "./decisions/use-decision-history";
 import type { DecisionInbox } from "./decisions/use-decision-inbox";
 import type { NavigationMode, NavigationRoute } from "./navigation-model";
 
@@ -300,6 +301,7 @@ export function NavigationShell(
 	}, []);
 	// Kept by a component loaded after first paint; until it is, the list reads as loading.
 	let [inbox, setInbox] = useState<DecisionInbox>();
+	let [decisionHistory, setDecisionHistory] = useState<DecisionHistory>();
 	let [decisionQuery, setDecisionQuery] = useState("");
 	let [decisionPages, setDecisionPages] = useState(1);
 	let [dialog, setDialog] = useState<
@@ -999,6 +1001,7 @@ export function NavigationShell(
 		currentKey: route.page === "decisions" && route.channelId && route.cardId
 			? cardKey({ channelId: route.channelId, id: route.cardId })
 			: undefined,
+		history: decisionHistory,
 		onPages: setDecisionPages,
 		onQuery: query => {
 			setDecisionQuery(query);
@@ -1147,7 +1150,12 @@ export function NavigationShell(
 			<SidebarTrigger.Provider value={sidebarTrigger}>
 				{countsReady && (
 					<SidebarFeatureBoundary>
-						<DecisionInboxKeeper onInbox={setInbox} />
+						<DecisionInboxKeeper
+							onHistory={setDecisionHistory}
+							onInbox={setInbox}
+							query={decisionQuery}
+							searching={sidebarMode === "decisions" && catalogueMode === "active"}
+						/>
 					</SidebarFeatureBoundary>
 				)}
 				{countsReady && (

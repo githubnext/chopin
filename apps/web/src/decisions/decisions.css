@@ -172,6 +172,48 @@
 	grid-area: count;
 }
 
+/* Past decisions a search found, under the open ones. */
+.decision-rows-past {
+	margin-top: calc(var(--spacing) * 3);
+}
+
+/* A past decision says how it closed between what it asked and where. */
+.decision-row[data-decision-past] {
+	grid-template-areas:
+		"mark title age"
+		". outcome outcome"
+		". place count";
+}
+
+/* The answer chosen, as the document's decision hover card shows it: a check, then the answer. */
+.decision-row-outcome {
+	display: flex;
+	grid-area: outcome;
+	align-items: center;
+	min-width: 0;
+	gap: var(--spacing);
+	font-size: var(--text-2xs);
+	line-height: 1rem;
+	color: var(--color-text-tertiary);
+}
+
+.decision-row-outcome > span {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.decision-row-outcome > svg {
+	flex: none;
+	color: var(--color-success);
+}
+
+.decision-row[data-status="answered"] .decision-row-outcome > span {
+	font-weight: 500;
+	color: var(--color-text-primary);
+}
+
 .decision-rows-more {
 	width: 100%;
 	min-height: var(--project-sidebar-row);
@@ -230,7 +272,8 @@
 	font-size: var(--text-sm);
 }
 
-.decision-rows[data-placement="sheet"] :is(.decision-row-place, .decision-row-age) {
+.decision-rows[data-placement="sheet"]
+	:is(.decision-row-place, .decision-row-age, .decision-row-outcome) {
 	font-size: var(--text-xs);
 }
 

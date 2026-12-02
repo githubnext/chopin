@@ -11,7 +11,11 @@ import { cardKey, filterCards } from "../../decisions/inbox-model";
 import { parseDecisionPath } from "../../decisions/inbox-path";
 import DecisionInboxPage from "../../decisions/inbox-page";
 import { AuditPlate, StateLabel } from "../frame";
-import { inboxFixtureCards, inboxFixtureDetail } from "./decisions-inbox-fixtures";
+import {
+	historyFixtureCards,
+	inboxFixtureCards,
+	inboxFixtureDetail,
+} from "./decisions-inbox-fixtures";
 import { auditChannel, auditProject, AuditSidebarProject } from "./document-fixtures";
 
 import type { ReactNode } from "react";
@@ -19,12 +23,14 @@ import type { DecisionInboxCard } from "@chopin/protocol/decision-inbox";
 import type { DecisionInboxHost } from "../../decisions/inbox-context";
 import type { DecisionRoute } from "../../decisions/inbox-path";
 import type { SidebarMode } from "../../decisions/sidebar-mode";
+import type { DecisionHistory } from "../../decisions/use-decision-history";
 import type { DecisionInbox, DecisionInboxStatus } from "../../decisions/use-decision-inbox";
 
 // The page's own clock reads the ages on the inbox, so the rows read theirs from the same moment.
 const NOW = new Date();
 const CARDS = inboxFixtureCards(NOW);
 const MANY = inboxFixtureCards(NOW, 30);
+const PAST = historyFixtureCards(NOW);
 const PROJECT_DOCUMENTS = [
 	auditChannel("verify-order-list", "Verify order list", { unansweredDecisions: 1 }),
 	auditChannel("verify-create-order", "Verify create order", { unansweredDecisions: 2 }),
@@ -79,11 +85,28 @@ function SwitchSpecimen(
 	);
 }
 
+/** Past decisions as a search reads them, its first page shown until Show more reads the rest. */
+function pastDecisions(
+	status: DecisionHistory["status"],
+	pages: number,
+	onMore: () => void,
+): DecisionHistory {
+	return {
+		status,
+		cards: status === "ready" ? PAST.slice(0, pages > 1 ? PAST.length : 4) : [],
+		more: pages === 1,
+		moreStatus: "idle",
+		onMore,
+		onRetry: noop,
+	};
+}
+
 function Rows(
 	{
 		cards,
 		currentKey,
 		filter,
+		history,
 		onPages = noop,
 		pages = 1,
 		query = "",
@@ -92,8 +115,9 @@ function Rows(
 	}: {
 		cards: readonly DecisionInboxCard[];
 		currentKey?: string;
-		/** The list's filter field above it, holding `query`. */
+		/** The list's search field above it, holding `query`. */
 		filter?: (query: string) => void;
+		history?: DecisionHistory;
 		onPages?: (pages: number) => void;
 		pages?: number;
 		query?: string;
@@ -108,6 +132,7 @@ function Rows(
 				<DecisionRows
 					cards={cards}
 					currentKey={currentKey}
+					history={history}
 					now={NOW}
 					onPages={onPages}
 					onRetry={noop}
@@ -183,10 +208,12 @@ export function DecisionsInboxPlate() {
 	let [mode, setMode] = useState<"projects" | "decisions">("decisions");
 	let [pages, setPages] = useState(1);
 	let [query, setQuery] = useState("verify create");
+	let [pastQuery, setPastQuery] = useState("density");
+	let [pastPages, setPastPages] = useState(1);
 	let current = CARDS[1]!;
 	return (
 		<AuditPlate
-			description="The sidebar's Projects and Decisions switch, the open decisions newest first under Today, Yesterday and Earlier (unseen, current, several questions, long titles, Show more, search, loading, error and empty), and the inbox's main view with the real Decision card."
+			description="The sidebar's Projects and Decisions switch, the open decisions newest first under Today, Yesterday and Earlier (unseen, current, several questions, long titles, Show more, search, loading, error and empty), a search's past decisions under the open ones (answered with the answer chosen, discarded, expired, cancelled, searching, failed), and the inbox's main view with the real Decision card."
 			item="decisions-inbox"
 			title="Decisions inbox"
 		>
@@ -240,6 +267,54 @@ export function DecisionsInboxPlate() {
 					<div>
 						<StateLabel>Empty</StateLabel>
 						<Rows cards={[]} />
+					</div>
+				</div>
+			</div>
+			<div className="design-audit-inbox-grid">
+				<div>
+					<StateLabel>Search, with past decisions</StateLabel>
+					<Rows
+						cards={filterCards(CARDS, pastQuery)}
+						filter={value => {
+							setPastQuery(value);
+							setPastPages(1);
+						}}
+						history={pastDecisions("ready", pastPages, () => setPastPages(2))}
+						query={pastQuery}
+						total={CARDS.length}
+					/>
+				</div>
+				<div className="design-audit-inbox-stack">
+					<div>
+						<StateLabel>Search, past decisions only</StateLabel>
+						<Rows
+							cards={[]}
+							filter={noop}
+							history={pastDecisions("ready", 2, noop)}
+							query="density"
+						/>
+					</div>
+				</div>
+				<div className="design-audit-inbox-stack">
+					<div>
+						<StateLabel>Search, past decisions being searched</StateLabel>
+						<Rows
+							cards={[]}
+							filter={noop}
+							history={pastDecisions("loading", 1, noop)}
+							query="cadence"
+							total={CARDS.length}
+						/>
+					</div>
+					<div>
+						<StateLabel>Search, past decisions failed</StateLabel>
+						<Rows
+							cards={[]}
+							filter={noop}
+							history={pastDecisions("error", 1, noop)}
+							query="cadence"
+							total={CARDS.length}
+						/>
 					</div>
 				</div>
 			</div>

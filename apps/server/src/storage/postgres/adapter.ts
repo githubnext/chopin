@@ -14,6 +14,7 @@ import { PostgresChatAttachmentStore } from "./chat-attachments";
 import { PostgresChatQueueStore } from "./chat-queue";
 import { PostgresImageStore } from "./images";
 import { PostgresDecisionAnswerStore } from "./decision-answers";
+import { historyRows, writeHistory } from "./decision-history";
 import { PostgresDecisionInboxStore } from "./decision-inbox";
 import { PostgresDocumentVersionStore } from "./versions";
 import { PostgresMachineStore } from "./machines";
@@ -1080,16 +1081,19 @@ export class PostgresStorage implements StorageAdapter {
 		);
 		await transaction`
 			INSERT INTO channel_state (
-				channel_id, sidecar, unanswered_decisions, open_cards, open_cards_revision
+				channel_id, sidecar, unanswered_decisions, open_cards, open_cards_revision,
+				history_revision
 			)
 			VALUES (
 				${input.id},
 				${input.initial ? JSON.stringify(input.initial.sidecar) : "null"}::jsonb,
 				${sidecarUnansweredDecisions(input.initial?.sidecar)},
 				${JSON.stringify(sidecarOpenCards(input.initial?.sidecar))}::text::jsonb,
+				0,
 				0
 			)
 		`;
+		await writeHistory(transaction, input.id, historyRows(input.initial?.sidecar));
 		if (input.initial) {
 			await transaction`
 				INSERT INTO channel_snapshots (
@@ -1894,14 +1898,26 @@ export class PostgresStorage implements StorageAdapter {
 						sidecar = ${JSON.stringify(input.sidecar)}::jsonb,
 						unanswered_decisions = ${sidecarUnansweredDecisions(input.sidecar)},
 						open_cards = ${JSON.stringify(cards)}::text::jsonb,
-						open_cards_revision = ${revision}
+						open_cards_revision = ${revision},
+						history_revision = ${revision}
 					WHERE channel_id = ${input.channelId}
 				`;
+					await writeHistory(transaction, input.channelId, historyRows(input.sidecar));
 				} else {
 					// The sidecar is as it was: a summary true at the last revision is true at this one.
 					await transaction`
-					UPDATE channel_state SET open_cards_revision = ${revision}
-					WHERE channel_id = ${input.channelId} AND open_cards_revision = ${current}
+					UPDATE channel_state
+					SET
+						open_cards_revision = CASE
+							WHEN open_cards_revision = ${current} THEN ${revision}
+							ELSE open_cards_revision
+						END,
+						history_revision = CASE
+							WHEN history_revision = ${current} THEN ${revision}
+							ELSE history_revision
+						END
+					WHERE channel_id = ${input.channelId}
+						AND (open_cards_revision = ${current} OR history_revision = ${current})
 				`;
 				}
 				for (let [ordinal, item] of input.events.entries()) {
@@ -2100,9 +2116,11 @@ export class PostgresStorage implements StorageAdapter {
 						open_cards = ${
 					JSON.stringify(input.openCards ?? sidecarOpenCards(input.sidecar))
 				}::text::jsonb,
-						open_cards_revision = ${revision}
+						open_cards_revision = ${revision},
+						history_revision = ${revision}
 					WHERE channel_id = ${input.channelId}
 				`;
+				await writeHistory(transaction, input.channelId, historyRows(input.sidecar));
 				await transaction`
 					INSERT INTO channel_snapshots (
 						channel_id, generation, revision, through_sequence, epoch, source,
