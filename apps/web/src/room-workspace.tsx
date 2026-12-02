@@ -2391,6 +2391,7 @@ export function RoomWorkspace(
 								canEdit={!!workspaceCanEdit && shownConnected}
 								comments={acceptedComments}
 								onPlanAction={planChange.request}
+								onPlanExplain={phone ? explainBuild : undefined}
 								onShowDocument={() => selectDestination("plan")}
 								room={room}
 								userId={userId}

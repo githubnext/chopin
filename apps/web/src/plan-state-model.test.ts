@@ -45,6 +45,28 @@ describe("the plan's state in Build", () => {
 		expect(planStateLook(ready, 14, now, false).action).toBeUndefined();
 	});
 
+	it("greys out Convert to draft while a build runs, saying why and what to do, and leaves Mark ready be", () => {
+		expect(planStateLook(ready, 14, now, true, { stoppable: true }).action).toEqual({
+			state: "draft",
+			label: "Convert to draft…",
+			disabled: "A build is running. Stop it first to convert the plan to a draft.",
+		});
+		// Only whoever started the build can stop it; anyone else waits for it to end.
+		expect(planStateLook(ready, 14, now, true, { stoppable: false }).action).toEqual({
+			state: "draft",
+			label: "Convert to draft…",
+			disabled: "A build is running. Convert the plan to a draft once it ends.",
+		});
+		expect(planStateLook(ready, 14, now, true).action).toEqual({
+			state: "draft",
+			label: "Convert to draft…",
+		});
+		// A plan changed since it was marked ready, as a running rebuild leaves it, can still be marked.
+		expect(planStateLook({ ...ready, revision: 12 }, 14, now, true, { stoppable: true }).action)
+			.toEqual({ state: "ready", label: "Mark ready…" });
+		expect(planStateLook(ready, 14, now, false, { stoppable: false }).action).toBeUndefined();
+	});
+
 	it("reads a ready mark from an older revision as a draft until it is checked again", () => {
 		let look = planStateLook(
 			{ ...ready, revision: 12, checking: true },
@@ -148,5 +170,10 @@ describe("confirming a change of the plan's state", () => {
 		}
 		expect(planStateRefusal(undefined))
 			.toBe("Couldn’t change the plan’s state. Check your connection, then try again.");
+	});
+
+	it("says a build that started while the member was asked holds the draft until it ends", () => {
+		expect(planStateRefusal("building"))
+			.toBe("A build started meanwhile. Convert the plan to a draft once it ends.");
 	});
 });
