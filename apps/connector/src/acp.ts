@@ -1,5 +1,5 @@
 import { Readable, Writable } from "node:stream";
-import { ClientApp, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
+import { ClientApp, ndJsonStream, PROTOCOL_VERSION, RequestError } from "@agentclientprotocol/sdk";
 import type {
 	McpServer,
 	RequestPermissionRequest,
@@ -38,11 +38,11 @@ export type AgentOptions = {
 	/** Called with the agent's name and version once it has answered initialize with them. */
 	onInfo?: (info: AgentInfo) => void;
 	/**
-	 * A build's: the model and thinking level chosen in its document's Chat, which its session runs
-	 * where the agent offers them (see `build-model.ts`). `onModel` hears what it runs and why.
+	 * A build's: the model and thinking level chosen in its document's Chat (`choice`, undefined
+	 * where Chopin sent none), which its session runs where the agent offers them (see
+	 * `build-model.ts`). `said` hears what it runs and why.
 	 */
-	model?: Chat.ModelChoice;
-	onModel?: (said: string) => void;
+	model?: { choice: Chat.ModelChoice | undefined; said: (text: string) => void };
 	/** Where the agent starts: a microVM of its own. */
 	sandbox: Sandbox;
 	/** What it may write beside its worktree, and its own files in the connector's state directory. */
@@ -274,9 +274,16 @@ function select(configOptions: SessionConfigOption[] | null | undefined, categor
 	return { id: found.id, values, current: found.currentValue };
 }
 
-/** An agent's own words for an error it answered: its JSON-RPC error's details, where it gave them. */
+/**
+ * An agent's own words for an error it answered: its JSON-RPC error's data where that is words (as
+ * atomic-acp's `invalidParams` gives them) or their `details` (as a thrown error becomes), else its
+ * message.
+ */
 function agentWords(error: unknown) {
-	let details = (error as { data?: { details?: unknown } }).data?.details;
+	let data = (error as { data?: unknown } | null | undefined)?.data;
+	let details = typeof data === "string"
+		? data
+		: (data as { details?: unknown } | null | undefined)?.details;
 	let words = typeof details === "string" && details
 		? details
 		: error instanceof Error
@@ -287,17 +294,24 @@ function agentWords(error: unknown) {
 
 /**
  * Has the session run the model and thinking level its build's document chose where the agent
- * offers them, and says what it runs and why. A switch the agent refuses leaves its own.
+ * offers them, and says what it runs and why. A switch the agent refuses leaves its own; an agent
+ * or connection that went meanwhile fails the run, as at any other request.
  */
 async function useChoice(
 	connection: ReturnType<ClientApp["connect"]>,
 	sessionId: string,
 	configOptions: SessionConfigOption[] | null | undefined,
-	choice: Chat.ModelChoice,
+	sent: Chat.ModelChoice | undefined,
 ): Promise<string> {
 	let set = async (configId: string, value: string) =>
 		(await connection.agent.request("session/set_config_option", { sessionId, configId, value }))
 			.configOptions;
+	/** The agent's refusal of a switch, on a connection still open. */
+	let refusal = (error: unknown) => {
+		if (!(error instanceof RequestError) || connection.signal.aborted) throw error;
+		return agentWords(error);
+	};
+	let choice = sent ?? {};
 	let models = select(configOptions, "model");
 	let { model, why } = buildModel(choice, models?.values ?? [], models?.current);
 	let refused: { model?: string; level?: string } = {};
@@ -305,7 +319,7 @@ async function useChoice(
 		try {
 			configOptions = await set(models.id, model);
 		} catch (error) {
-			refused.model = agentWords(error);
+			refused.model = refusal(error);
 			model = models.current;
 			why = "unavailable";
 		}
@@ -316,11 +330,11 @@ async function useChoice(
 		try {
 			await set(levels.id, level);
 		} catch (error) {
-			refused.level = agentWords(error);
+			refused.level = refusal(error);
 			level = levels.current;
 		}
 	}
-	return modelWords(choice, { model, level, why }, refused);
+	return modelWords(sent, { model, level, why }, refused);
 }
 
 /** One protocol implementation; agent-specific launch arguments belong to local configuration. */
@@ -401,11 +415,11 @@ export async function runAgent(options: AgentOptions): Promise<string> {
 		});
 		sessionId = session.sessionId;
 		options.onStart?.();
-		if (options.model) {
-			options.onModel?.(
-				await useChoice(connection, sessionId, session.configOptions, options.model),
-			);
-		}
+		let said = options.model
+			&& await useChoice(connection, sessionId, session.configOptions, options.model.choice);
+		// A run stopped meanwhile says nothing of the session, and Chopin never hears it running.
+		if (options.signal.aborted) throw new Error("Investigation cancelled.");
+		if (said) options.model?.said(said);
 		await options.onSession?.(sessionId);
 		clearTimeout(deadline);
 		let limit = options.limitMs;

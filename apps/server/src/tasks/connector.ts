@@ -211,8 +211,8 @@ export function implementationConnector(
 		archived?: (id: string) => Promise<boolean>;
 		/**
 		 * The model and thinking level chosen in a document's Chat, which its Planner runs: its build's
-		 * claim carries them, and the connector runs them where the run's AI accounts offer them.
-		 * Undefined where nobody chose.
+		 * claim carries them (empty where nobody chose), and the connector runs them where the run's AI
+		 * accounts offer them. Undefined where nobody chose.
 		 */
 		modelChoice?: (id: string) => Promise<Wire.ModelChoice | undefined>;
 	} = {},
@@ -991,8 +991,9 @@ export function implementationConnector(
 				}
 				if (name === "claim_implementation_build") {
 					// Read before anything is claimed, so a choice that can't be read leaves the build waiting
-					// rather than claimed with no answer.
-					let modelChoice = await options.modelChoice?.(plan.id);
+					// rather than claimed with no answer. Nobody's choice is sent as an empty one, so the
+					// connector tells it from a Chopin that sends none.
+					let modelChoice = options.modelChoice && (await options.modelChoice(plan.id) ?? {});
 					let claimed = (picked: BuildRequest) => ({
 						build: picked,
 						// A first build of a living document ends at its last complete_task.

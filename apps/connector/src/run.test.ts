@@ -463,11 +463,15 @@ test("a rebuild's job line says it builds changes for the document", async () =>
 	expect(terminal.out()).toContain("› Building changes for Margin landing page\n");
 });
 
-test("a build's agent runs the model its claim carries from its document's Chat, and its terminal says which applies", async () => {
+/** Runs a build whose claim carries `modelChoice` on the fake agent offering models; what it ran on and said. */
+async function modelBuild(
+	modelChoice: { model?: string; thinkingLevel?: string } | undefined,
+	env: Record<string, string> = {},
+) {
 	let dir = await mkdtemp(join(tmpdir(), "chopin-run-model-"));
 	let ran = join(dir, "ran.json");
-	let build = async (modelChoice?: { model?: string; thinkingLevel?: string }) => {
-		let terminal = captured();
+	let terminal = captured();
+	try {
 		await run(modelChoice ? { modelChoice } : {}, [], () => ({}), undefined, {
 			output: terminal.output,
 			command: [
@@ -475,24 +479,51 @@ test("a build's agent runs the model its claim carries from its document's Chat,
 				new URL("./testing/fake-agent.ts", import.meta.url).pathname,
 				"--models",
 			],
-			env: { CHOPIN_TEST_RAN: ran },
+			env: { CHOPIN_TEST_RAN: ran, ...env },
 		});
 		return { ran: JSON.parse(await readFile(ran, "utf8")), out: terminal.out() };
-	};
-	try {
-		let chosen = await build({ model: "github-copilot/claude-opus-5.5", thinkingLevel: "high" });
-		expect(chosen.ran).toEqual({ model: "github-copilot/claude-opus-5.5", level: "high" });
-		expect(chosen.out).toContain(
-			"  The build runs github-copilot/claude-opus-5.5 at thinking level high, as chosen in its document's Chat.\n",
-		);
-		let none = await build();
-		expect(none.ran).toEqual({ model: "github-copilot/gpt-6.1-sol", level: "medium" });
-		expect(none.out).toContain(
-			"  The build runs github-copilot/gpt-6.1-sol at thinking level medium, its agent's default: its document has no model choice.\n",
-		);
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}
+}
+
+test("a build's agent runs the model its claim carries from its document's Chat, and its terminal says which applies", async () => {
+	let chosen = await modelBuild({ model: "github-copilot/claude-opus-5.5", thinkingLevel: "high" });
+	expect(chosen.ran).toEqual({ model: "github-copilot/claude-opus-5.5", level: "high" });
+	expect(chosen.out).toContain(
+		"  The build runs github-copilot/claude-opus-5.5 at thinking level high, as chosen in its document's Chat.\n",
+	);
+	let none = await modelBuild({});
+	expect(none.ran).toEqual({ model: "github-copilot/gpt-6.1-sol", level: "medium" });
+	expect(none.out).toContain(
+		"  The build runs github-copilot/gpt-6.1-sol at thinking level medium, its agent's default: its document has no model choice.\n",
+	);
+	// A claim from a Chopin that sends no choice.
+	let unsent = await modelBuild(undefined);
+	expect(unsent.ran).toEqual({ model: "github-copilot/gpt-6.1-sol", level: "medium" });
+	expect(unsent.out).toContain(
+		"  The build runs github-copilot/gpt-6.1-sol at thinking level medium, its agent's default: Chopin didn't send a model choice.\n",
+	);
+});
+
+test("a build's model line shows a chosen name on one line, without terminal escapes, the run's secrets or more than 200 characters of it", async () => {
+	// A Planner's catalog may list any name, and it is shown on the machine of whoever builds.
+	let secret = "deploy-key-0123456789";
+	let model = `\u001b[31mplanner/\u001b[0mmodel ${secret}\nInjected line\r\u0007${
+		"x".repeat(5_000)
+	}`;
+	let { ran, out } = await modelBuild({ model }, { DEPLOY_KEY: secret });
+	expect(ran).toEqual({ model: "github-copilot/gpt-6.1-sol", level: "medium" });
+	expect(out).toContain(
+		"  The build runs github-copilot/gpt-6.1-sol at thinking level medium, its agent's default: "
+			+ `planner/model [redacted] Injected line ${
+				"x".repeat(149)
+			}…, chosen in its document's Chat, `
+			+ "isn't one of the models its agent offers on this run's AI accounts.\n",
+	);
+	expect(out).not.toContain(secret);
+	expect(out).not.toContain("\u001b");
+	expect(out).not.toContain("\r");
 });
 
 test("Ctrl-C prints that the run stopped from the connector terminal, not a failure", async () => {
@@ -786,6 +817,8 @@ async function connected(options: {
 						},
 						documentId: "document",
 						runToken: "run-token",
+						// As Chopin claims a build whose document has no model choice.
+						modelChoice: {},
 						...options.claim,
 					}
 					: await options.tool(name, args);

@@ -1092,7 +1092,7 @@ test("each build's claim carries the model and thinking level chosen in its own 
 		expect(claims.map(claim => claim.modelChoice)).toEqual([
 			{ model: "github-copilot/claude-opus-5.5", thinkingLevel: "high" },
 			{ thinkingLevel: "low" },
-			undefined,
+			{},
 		]);
 	} finally {
 		await Plan.close(second!);

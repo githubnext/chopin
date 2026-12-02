@@ -506,7 +506,12 @@ export async function runWork(
 			...(limit === undefined ? {} : { limitMs: limit }),
 			// A build runs the model chosen in its document's Chat; a claim with none, its agent's own.
 			...(implementation
-				? { model: claim.modelChoice ?? {}, onModel: (said: string) => output.model(said) }
+				? {
+					model: {
+						choice: claim.modelChoice,
+						said: (text: string) => output.model(redacted(text, secrets())),
+					},
+				}
 				: {}),
 			sandbox: options.sandbox,
 			own: [tokenFolder(path), ...agentHome ? [agentHome] : []],

@@ -118,12 +118,14 @@ test("the agent's name and version come from its ACP initialize answer, at a che
 
 /**
  * Runs a build's turn on the fake agent, which offers models and thinking levels as Atomic's ACP
- * agent does unless `flags` say otherwise, with `choice` from its document: what the turn ran on,
- * and what the connector said of it.
+ * agent does unless `flags` say otherwise, with `choice` from its document (undefined where Chopin
+ * sent none; `build` false for work that isn't a build): what the turn ran on, and what the
+ * connector said of it.
  */
 async function chosen(
 	choice: { model?: string; thinkingLevel?: string } | undefined,
 	flags = ["--models"],
+	build = true,
 ) {
 	let dir = await mkdtemp(join(tmpdir(), "chopin-acp-model-"));
 	let said: string[] = [];
@@ -142,8 +144,7 @@ async function chosen(
 			onUpdate: () => {},
 			permission: async () => undefined,
 			env: { CHOPIN_TEST_RAN: join(dir, "ran.json") },
-			...(choice ? { model: choice } : {}),
-			onModel: text => said.push(text),
+			...(build ? { model: { choice, said: (text: string) => void said.push(text) } } : {}),
 		});
 		return { ran: JSON.parse(await readFile(join(dir, "ran.json"), "utf8")), said };
 	} finally {
@@ -175,8 +176,15 @@ test("a build whose document has no model choice runs its agent's default and sa
 			"The build runs github-copilot/gpt-6.1-sol at thinking level medium, its agent's default: its document has no model choice.",
 		],
 	});
-	// Work that is not a build has no document choice to run, and says nothing.
+	// A Chopin that sends no choice at all, from before builds ran one, is not said to have none.
 	expect(await chosen(undefined)).toEqual({
+		ran: { model: "github-copilot/gpt-6.1-sol", level: "medium" },
+		said: [
+			"The build runs github-copilot/gpt-6.1-sol at thinking level medium, its agent's default: Chopin didn't send a model choice.",
+		],
+	});
+	// Work that is not a build has no document choice to run, and says nothing.
+	expect(await chosen(undefined, ["--models"], false)).toEqual({
 		ran: { model: "github-copilot/gpt-6.1-sol", level: "medium" },
 		said: [],
 	});
@@ -189,17 +197,20 @@ test("a chosen model the run's AI accounts don't offer runs the agent's default,
 			"The build runs github-copilot/gpt-6.1-sol at thinking level medium, its agent's default: anthropic/claude-opus-5-5, chosen in its document's Chat, isn't one of the models its agent offers on this run's AI accounts.",
 		],
 	});
-	// An agent that refuses the switch runs its own, and the connector says why.
-	let refused = await chosen({ model: "github-copilot/claude-opus-5.5", thinkingLevel: "high" }, [
-		"--models",
-		"--refuse-models",
-	]);
-	expect(refused).toEqual({
+	// An agent that refuses the switch runs its own, and the connector says why in its words.
+	let refused = (flag: string) =>
+		chosen({ model: "github-copilot/claude-opus-5.5", thinkingLevel: "high" }, ["--models", flag]);
+	let opening =
+		"The build runs github-copilot/gpt-6.1-sol at thinking level medium, its agent's default: github-copilot/claude-opus-5.5, chosen in its document's Chat, couldn't be set:";
+	expect(await refused("--refuse-models")).toEqual({
 		ran: { model: "github-copilot/gpt-6.1-sol", level: "medium" },
-		said: [
-			"The build runs github-copilot/gpt-6.1-sol at thinking level medium, its agent's default: github-copilot/claude-opus-5.5, chosen in its document's Chat, couldn't be set: That model isn't available.",
-		],
+		said: [`${opening} That model isn't available.`],
 	});
+	// atomic-acp's own refusal of a model it doesn't know puts its words in the error's data.
+	expect((await refused("--refuse-models=words")).said).toEqual([
+		`${opening} Unknown modelId: github-copilot/claude-opus-5.5.`,
+	]);
+	expect((await refused("--refuse-models=bare")).said).toEqual([`${opening} Busy.`]);
 	// An agent that offers no choice of model runs its own.
 	expect(await chosen({ model: "github-copilot/claude-opus-5.5" }, [])).toEqual({
 		ran: { model: "github-copilot/gpt-6.1-sol", level: "medium" },
@@ -230,6 +241,61 @@ test("a thinking level chosen in the document's Chat carries over to the build w
 			"The build runs github-copilot/gpt-6.1-sol at thinking level medium, its agent's default: it offers no thinking level xhigh, the level chosen in its document's Chat.",
 		],
 	});
+});
+
+/**
+ * A build's start on the fake agent with `flags`, choosing a model it offers, stopped by `abort`
+ * when given: how it ended, what was said of its model, and whether Chopin would have heard its
+ * session start.
+ */
+async function switching(flags: string[], abort?: (switching: string) => Promise<void>) {
+	let dir = await mkdtemp(join(tmpdir(), "chopin-acp-switch-"));
+	let stop = new AbortController();
+	let said: string[] = [];
+	let sessions: string[] = [];
+	try {
+		let started = runAgent({
+			sandbox: HOST_SANDBOX,
+			command: [
+				process.execPath,
+				new URL("./testing/fake-agent.ts", import.meta.url).pathname,
+				"--models",
+				...flags,
+			],
+			cwd: process.cwd(),
+			prompt: "Build",
+			mcpServers: [],
+			signal: stop.signal,
+			onUpdate: () => {},
+			permission: async () => undefined,
+			env: { CHOPIN_TEST_SWITCHING: join(dir, "switching") },
+			model: {
+				choice: { model: "github-copilot/claude-opus-5.5" },
+				said: text => void said.push(text),
+			},
+			onSession: async id => void sessions.push(id),
+		}).then(stop => ({ stop }), (error: Error) => ({ error: error.message }));
+		await abort?.(join(dir, "switching")).then(() => stop.abort());
+		return { ended: await started, said, sessions };
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+}
+
+test("an agent that exits while it switches models fails the build's start, with no model said and no session reported", async () => {
+	expect(await switching(["--crash-models"])).toEqual({
+		// Its output may end before its exit is seen.
+		ended: { error: expect.stringMatching(/^ACP (agent exited\.|connection closed)$/) },
+		said: [],
+		sessions: [],
+	});
+});
+
+test("a build stopped while its agent switches models says nothing of its model and never reports its session", async () => {
+	let ended = await switching(["--slow-models"], async file => {
+		while (!(await readFile(file).then(() => true, () => false))) await Bun.sleep(20);
+	});
+	expect(ended).toEqual({ ended: { error: "Investigation cancelled." }, said: [], sessions: [] });
 });
 
 test("ACP cancellation finishes the active turn through the standard protocol", async () => {
