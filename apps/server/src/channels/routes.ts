@@ -287,13 +287,16 @@ export function registerChannelRoutes(
 			| { kind: "invalid"; message: string }
 		>;
 		/**
-		 * Asks for one-line summaries of these sessions; "unavailable" when no Planner owner can
-		 * write them now. Absent when the hosted agent or background jobs are off.
+		 * Asks for one-line summaries of these sessions for `by`, who opened History, on whose AI
+		 * accounts they are written where each person's work runs on their own; "unavailable" when no
+		 * Planner owner can write them now, and "no-ai-account" when `by` has no AI account to write
+		 * them on. Absent when the hosted agent or background jobs are off.
 		 */
 		onVersionSummaries?: (
 			channelId: string,
 			versions: { id: string; sourceHash: string }[],
-		) => Promise<"pending" | "unavailable">;
+			by: { userId: string; handle: string },
+		) => Promise<"pending" | "unavailable" | "no-ai-account">;
 		random?: () => number;
 		references?: GitHubReferences;
 	},
@@ -526,7 +529,9 @@ export function registerChannelRoutes(
 	/**
 	 * Requests summaries for the newest sessions on show that have none, so History can fill its
 	 * rows in. Any reader may ask: it changes no document, and one request per sessions-and-sources
-	 * runs once.
+	 * runs once, on the AI accounts of whoever asked first; a summary written is every reader's.
+	 * One that would run on the asker's accounts, and they have none, is `unavailable` with the
+	 * reason `no-ai-account`.
 	 */
 	router.on(
 		"POST",
@@ -543,7 +548,17 @@ export function registerChannelRoutes(
 					.filter(version => !version.summary)
 					.map(version => ({ id: version.id, sourceHash: version.sourceHash }));
 				if (wanted.length === 0) return json({ state: "complete" });
-				return json({ state: await options.onVersionSummaries(readable.id, wanted) });
+				let session = await auth.sessions.authenticate(request);
+				if (!session) return json({ error: "authentication required" }, 401);
+				let state = await options.onVersionSummaries(readable.id, wanted, {
+					userId: session.user.id,
+					handle: session.user.login,
+				});
+				return json(
+					state === "no-ai-account"
+						? { state: "unavailable", reason: "no-ai-account" }
+						: { state },
+				);
 			} catch (err) {
 				return failure(err, request, auth);
 			}

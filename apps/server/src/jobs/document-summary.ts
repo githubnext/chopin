@@ -234,6 +234,7 @@ class HarnessSummaryEngine {
 			token: () => credential.token,
 			maxAiCredits: MAX_AI_CREDITS,
 			aborted,
+			...(credential.payer ? { payer: credential.payer } : {}),
 		});
 		try {
 			let active = worker.session;

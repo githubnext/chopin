@@ -217,6 +217,7 @@ class HarnessVersionSummaryEngine {
 			token: () => credential.token,
 			maxAiCredits: MAX_AI_CREDITS,
 			aborted,
+			...(credential.payer ? { payer: credential.payer } : {}),
 		});
 		try {
 			if (!await credential.authorize()) throw new Error("History summary authorization ended");

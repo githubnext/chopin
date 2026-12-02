@@ -1484,24 +1484,31 @@ A model call runs on the AI accounts of the person who caused it, on whoever's m
 and never on another person's: a machine that runs Planners and builds for every member of a
 repository lends none of its owner's accounts, nor one member's to another.
 
-| Call                                                                     | Whose AI accounts                                                                                 |
-| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------- |
-| A Planner turn a message starts, or its Retry                            | The sender's                                                                                      |
-| A turn a Build plan, a comment sent to Chopin or `invoke_planner` starts | Whoever pressed it, sent it or called it                                                          |
-| A turn handing saved Decision answers over                               | Whoever saved the first of them; an agent's answer, through `/mcp` or `orchestrate`, its caller's |
-| A reply to a reaction, or Chopin joining in after a message              | The person who reacted, or who wrote the message                                                  |
-| A background job (heading, cards, prose, a decision's follow-up)         | Whoever's message, Save or Retry set it off; a follow-up, whoever answered its decision           |
-| A turn after a build, an investigation or a spike                        | Whoever started the build, the latest investigation or the spike                                  |
-| A review of a plan changed after it was ready, or of build readiness     | Whoever made the edit                                                                             |
-| `orchestrate` `open`, `instruct` and `build` in the documents it made    | The person whose request the orchestrating turn carries                                           |
-| A build, an investigation or a prototype on a machine                    | Whoever started it (`/api/connector/ai-launch`)                                                   |
-| A research turn's evidence and answer                                    | Whoever asked the research turn                                                                   |
-| A document's description, its history's summaries, a research brief      | Nobody asks for these: on a remote Planner whose launches are each person's they run no model     |
-| The decisions classifier (`DECISIONS_MODEL`), the spike judge, dictation | The deployment's own keys (`OPENAI_API_KEY`, `JEV_API_KEY`), never a person's                     |
+| Call                                                                     | Whose AI accounts                                                                                                                                                                    |
+| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| A Planner turn a message starts, or its Retry                            | The sender's                                                                                                                                                                         |
+| A turn a Build plan, a comment sent to Chopin or `invoke_planner` starts | Whoever pressed it, sent it or called it                                                                                                                                             |
+| A turn handing saved Decision answers over                               | Whoever saved the first of them; an agent's answer, through `/mcp` or `orchestrate`, its caller's                                                                                    |
+| A reply to a reaction, or Chopin joining in after a message              | The person who reacted, or who wrote the message                                                                                                                                     |
+| A background job (heading, cards, prose, a decision's follow-up)         | Whoever's message, Save or Retry set it off; a follow-up, whoever answered its decision                                                                                              |
+| A turn after a build, an investigation or a spike                        | Whoever started the build, the latest investigation or the spike                                                                                                                     |
+| A review of a plan changed after it was ready, or of build readiness     | Whoever made the edit                                                                                                                                                                |
+| `orchestrate` `open`, `instruct` and `build` in the documents it made    | The person whose request the orchestrating turn carries                                                                                                                              |
+| A build, an investigation or a prototype on a machine                    | Whoever started it (`/api/connector/ai-launch`)                                                                                                                                      |
+| A research turn's evidence and answer                                    | Whoever asked the research turn                                                                                                                                                      |
+| A document's description                                                 | Whoever caused the revision it describes: its editor, its MCP author, or whoever caused the turn that wrote it; after a restart, the latest person whose edits History shows by then |
+| History's summaries                                                      | Whoever opened History and asked for them first; a summary written is every reader's, and nobody pays to write it again                                                              |
+| A research brief                                                         | Nobody asks for one: on a remote Planner whose launches are each person's it runs no model                                                                                           |
+| The decisions classifier (`DECISIONS_MODEL`), the spike judge, dictation | The deployment's own keys (`OPENAI_API_KEY`, `JEV_API_KEY`), never a person's                                                                                                        |
 
 Only the person's own messages reach a turn while it runs; anyone else's waits in line for a turn
 of its own, on their accounts. A turn nobody caused runs no model, and Chat says so: "chopin
-answers on the AI account of whoever asked, and nobody asked for this, so it ran no model." The
+answers on the AI account of whoever asked, and nobody asked for this, so it ran no model." A
+background job nobody can be named for (a description of a document no person has edited, after a
+restart forgot who caused its revision) waits, leaving what it would write as it was, and the log
+says so once. Someone who opens History with no AI account is told in the panel that its summaries
+are written on their own and where to add one (`version-summaries` answers `unavailable` with the
+reason `no-ai-account`). The
 server's log names whose accounts each session runs on as it changes (`[agent] Planner session …
 runs its models on the AI accounts of @bo (U_bo), launch …`), and each request the proxy sends
 is recorded against its launch, and so its person (see Usage above); neither carries a

@@ -178,7 +178,26 @@ export type DocumentTarget = {
 	author?: string;
 	/** Starts a new history session, so a restore never overwrites the session before it. */
 	newSession?: boolean;
+	/**
+	 * Who caused this revision, whose AI accounts the work it sets off runs on: its `author`, or,
+	 * for a change Chopin wrote, the person who caused the Planner turn that wrote it. In memory only.
+	 */
+	cause?: string;
 };
+
+/**
+ * Who caused the Planner turn running in a document now, its Chat's or a thread's: whose change a
+ * revision Chopin writes meanwhile is.
+ */
+function turnCause(plan: Plan): string | undefined {
+	let chat = plan.chat;
+	if (!chat) return undefined;
+	if (chat.busy && chat.payer) return chat.payer.userId;
+	for (let thread of chat.childChats?.values() ?? []) {
+		if (thread.busy && thread.payer) return thread.payer.userId;
+	}
+	return undefined;
+}
 
 /** Durable MCP context for a document created through the hosted surface. */
 export type CreationMetadata = {
@@ -1084,6 +1103,7 @@ async function commitHosted(
 		}
 		if (update && sourceChanged && notifyDocumentPersisted && durable.onDocumentPersisted) {
 			try {
+				let cause = durable.editor ?? durable.author ?? turnCause(plan);
 				durable.onDocumentPersisted({
 					channelId: durable.channelId,
 					revision: captured.revision,
@@ -1094,6 +1114,7 @@ async function commitHosted(
 						? { author: durable.editor ?? durable.author }
 						: {}),
 					...(durable.newSession ? { newSession: true } : {}),
+					...(cause ? { cause } : {}),
 				});
 			} catch (err) {
 				console.warn(`[plan] could not schedule derived work for ${durable.channelId}:`, err);
