@@ -17,6 +17,7 @@ import { copilotAnswerContract } from "./copilot-answer-contract";
 import { chatThreadContract } from "./chat-thread-contract";
 import { plannerCredentialContract } from "./planner-credential-contract";
 import { machineDatabaseContract } from "./machine-database-contract";
+import { repositoryLoginContract } from "./repository-login-contract";
 import { aiCredentialContract } from "./ai-credential-contract";
 import { aiUsageContract } from "./ai-usage-contract";
 import { deferredTurnContract } from "./deferred-turn-contract";
@@ -75,6 +76,7 @@ export function storageContract(name: string, factory: Factory): void {
 	chatThreadContract(name, factory);
 	plannerCredentialContract(name, factory);
 	machineDatabaseContract(name, factory);
+	repositoryLoginContract(name, factory);
 	aiCredentialContract(name, factory);
 	copilotAnswerContract(name, factory);
 	aiUsageContract(name, factory);

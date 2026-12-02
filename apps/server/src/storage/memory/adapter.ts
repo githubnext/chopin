@@ -16,6 +16,7 @@ import { MemoryMcpInvocationStore } from "./mcp-invocations";
 import { MemoryMcpSessionStore } from "./mcp-sessions";
 import { MemoryPlannerCredentialStore } from "./planner-credentials";
 import { MemoryMachineDatabaseStore } from "./machine-databases";
+import { MemoryRepositoryLoginStore } from "./repository-logins";
 import { MemoryAiCredentialStore, MemoryAiPlaceholderStore } from "./ai-credentials";
 import { MemoryAiUsageStore } from "./ai-usage";
 import { MemoryCopilotAnswerStore } from "./copilot-answers";
@@ -91,6 +92,7 @@ import type {
 	PlannerCredentialStore,
 	PlannerLinkHoldStore,
 	PlannerModelChoiceStore,
+	RepositoryLoginStore,
 	ResearchWorkspaceStore,
 	SessionStore,
 	StorageAdapter,
@@ -292,6 +294,9 @@ export class MemoryStorage implements StorageAdapter {
 	readonly machineDatabases: MachineDatabaseStore = new MemoryMachineDatabaseStore({
 		machineExists: id => this.#machines.has(id),
 		machineRevoked: id => this.#machines.isRevoked(id),
+	});
+	readonly repositoryLogins: RepositoryLoginStore = new MemoryRepositoryLoginStore({
+		machineExists: id => this.#machines.has(id),
 	});
 	readonly aiCredentials: AiCredentialStore = new MemoryAiCredentialStore({
 		userExists: id => this.#users.has(id),

@@ -1,5 +1,7 @@
 import { readFileSync } from "node:fs";
 
+import { REPOSITORY_DATABASE } from "./names";
+
 export type MachineStoreConfig = {
 	url: string;
 	password?: string;
@@ -91,10 +93,14 @@ export function machineStoreConfig(
 	let openDatabases = [...new Set(open?.split(",").map(name => name.trim()).filter(Boolean))];
 	let own = openDatabases.length ? administratorDatabases(url, env) : [];
 	for (let name of openDatabases) {
-		if (["postgres", "template1", ...own].includes(name) || MACHINE_DATABASE.test(name)) {
+		if (
+			["postgres", "template1", ...own].includes(name) || MACHINE_DATABASE.test(name)
+			|| REPOSITORY_DATABASE.test(name)
+		) {
 			throw new Error(
 				`MACHINE_STORE_OPEN_DATABASES can't name ${name}: only databases the service owns and `
-					+ "keeps open to every role, never postgres, template1, the administrator's own or a machine's",
+					+ "keeps open to every role, never postgres, template1, the administrator's own, a machine's or a "
+					+ "repository's",
 			);
 		}
 	}

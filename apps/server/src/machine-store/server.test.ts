@@ -6,12 +6,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { openPostgresDatabase } from "@bastani/atomic-storage-postgres";
+import { SessionManager } from "@bastani/atomic";
 import { StorageProvider } from "@bastani/atomic/storage";
 import { Machines } from "../auth/machines";
 import { testLease } from "../storage/contract-support";
 import { machine, owner } from "../storage/machine-contract";
 import { MemoryStorage } from "../storage/memory/adapter";
-import { machineStoreName, newStorePassword } from "./names";
+import {
+	machineStoreName,
+	newStorePassword,
+	repositoryLoginName,
+	repositoryStoreName,
+} from "./names";
+import { REPOSITORY_LOGIN_MS, RepositoryStores } from "./repositories";
 import { MachineStores } from "./service";
 import {
 	CREATING_DATABASE_MARK,
@@ -94,7 +101,52 @@ if (!database) {
 		return new SQL({ url: url.href, username: role, password, max: 1, connectionTimeout: 5 });
 	};
 
+	let repositories: string[] = [];
+	let newRepository = () => {
+		let name = repositoryStoreName(crypto.randomUUID());
+		repositories.push(name);
+		return name;
+	};
+	let inAWhile = () => new Date(Date.now() + 30 * 60_000);
+	/** Atomic's session store in a database, opened with a login as a launch's Atomic would. */
+	let atomicSessions = async (url: string, password: string) => {
+		let db = await openPostgresDatabase({ url, password, maxConnections: 2 });
+		let agentDir = mkdtempSync(join(tmpdir(), "repository-store-atomic-"));
+		let store = await new StorageProvider().openSessionStore(
+			{ kind: "database", database: db },
+			{ agentDir, domain: "sessions" } as StorageOpenContext,
+		);
+		return {
+			store,
+			close: async () => {
+				await (store as { close?: () => Promise<void> }).close?.();
+				await db.close();
+				rmSync(agentDir, { recursive: true, force: true });
+			},
+		};
+	};
+	/** Writes an Atomic session `id` with one note, as a launch's agent would. */
+	let keepSession = async (url: string, password: string, id: string) => {
+		let opened = await atomicSessions(url, password);
+		try {
+			let history = await SessionManager.create(opened.store, "/work", { id });
+			await history.appendCustomEntry("note", { said: "kept by an earlier launch" });
+			await (history as { close?: () => Promise<void> }).close?.();
+		} finally {
+			await opened.close();
+		}
+	};
+
 	afterAll(async () => {
+		for (let { login } of await server.repositoryLogins().catch(() => [])) {
+			if (repositories.some(name => login.startsWith(`${name}_`))) {
+				await server.dropLogin(login).catch(() => {});
+			}
+		}
+		for (let name of repositories) {
+			await sql.unsafe(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`).catch(() => {});
+			await sql.unsafe(`DROP ROLE IF EXISTS "${name}"`).catch(() => {});
+		}
 		for (let role of roles) {
 			await server.drop(role).catch(() => {});
 			await sql.unsafe(`DROP DATABASE IF EXISTS "${role}" WITH (FORCE)`).catch(() => {});
@@ -106,6 +158,289 @@ if (!database) {
 		}
 		await server.close();
 		await sql.close();
+	});
+
+	describe("a launch's login to its repository's database on PostgreSQL", () => {
+		test("reaches its repository's database alone, acting as the repository's role", async () => {
+			let repository = newRepository();
+			let other = newRepository();
+			await server.provisionRepository(repository);
+			await server.provisionRepository(other);
+			await server.provisionRepository(repository);
+			let login = repositoryLoginName(repository);
+			let password = newStorePassword();
+			await server.ensureLogin(repository, login, password, inAWhile());
+			expect(await connectAs(login, password, repository)).toBe(repository);
+			let [own] = await sql<{ name: string }[]>`SELECT current_database() AS name`;
+			for (let name of ["postgres", "template1", own!.name, other]) {
+				expect(await refusedCode(connectAs(login, password, name))).toBe("42501");
+			}
+			expect(await refusedCode(connectAs(repository, password, repository))).toBe("28P01");
+			let client = asRole(login, password, repository);
+			try {
+				expect(await refusedCode(client.unsafe(`CREATE ROLE "${login}_x"`))).toBe("42501");
+				expect(await refusedCode(client.unsafe("CREATE TABLE public.kept (id int)"))).toBe("42501");
+				await client.unsafe("CREATE TABLE atomic.kept (id int)");
+				let [table] = await client<{ owner: string }[]>`
+					SELECT tableowner AS owner FROM pg_tables WHERE schemaname = 'atomic' AND tablename = 'kept'
+				`;
+				expect(table!.owner).toBe(repository);
+				await client.unsafe("SET ROLE NONE");
+				expect(await refusedCode(client.unsafe("CREATE TABLE atomic.mine (id int)"))).toBe("42501");
+				expect(await refusedCode(client.unsafe("SELECT * FROM atomic.kept"))).toBe("42501");
+			} finally {
+				await client.close();
+			}
+			expect(new URL(server.repositoryLoginUrl(repository, login)).pathname).toBe(`/${repository}`);
+			expect(new URL(server.repositoryLoginUrl(repository, login)).username).toBe(login);
+		});
+
+		test("lets a later launch of the repository resume an Atomic session an earlier one kept", async () => {
+			let repository = newRepository();
+			await server.provisionRepository(repository);
+			let first = repositoryLoginName(repository);
+			let second = repositoryLoginName(repository);
+			let firstPassword = newStorePassword();
+			let secondPassword = newStorePassword();
+			await server.ensureLogin(repository, first, firstPassword, inAWhile());
+			await server.ensureLogin(repository, second, secondPassword, inAWhile());
+			let id = crypto.randomUUID();
+			await keepSession(server.repositoryLoginUrl(repository, first), firstPassword, id);
+			await server.dropLogin(first);
+			expect(await refusedCode(connectAs(first, firstPassword, repository))).not.toBe("connected");
+			let b = await atomicSessions(server.repositoryLoginUrl(repository, second), secondPassword);
+			try {
+				expect(await b.store.readHeader(id)).toBeTruthy();
+			} finally {
+				await b.close();
+			}
+		});
+
+		test("moves a login's deadline only later, keeping its password, and drops it with its sessions", async () => {
+			let repository = newRepository();
+			await server.provisionRepository(repository);
+			let login = repositoryLoginName(repository);
+			let password = newStorePassword();
+			await server.ensureLogin(repository, login, password, inAWhile());
+			await server.ensureLogin(
+				repository,
+				login,
+				newStorePassword(),
+				new Date(Date.now() - 60_000),
+			);
+			expect(await connectAs(login, password, repository)).toBe(repository);
+			await server.dropLogin(login, { lapsed: true });
+			expect(await connectAs(login, password, repository)).toBe(repository);
+			expect((await server.repositoryLogins()).map(kept => kept.login)).toContain(login);
+			let held = asRole(login, password, repository);
+			try {
+				await held`SELECT 1`;
+				await server.dropLogin(login);
+				expect(await refusedCode(held`SELECT 1`)).not.toBe("connected");
+			} finally {
+				await held.close().catch(() => {});
+			}
+			expect((await server.repositoryLogins()).map(kept => kept.login)).not.toContain(login);
+			let [gone] = await sql<{ count: number }[]>`
+				SELECT count(*)::int AS count FROM pg_roles WHERE rolname = ${login}
+			`;
+			expect(gone!.count).toBe(0);
+			await server.dropLogin(login);
+		});
+
+		test("lets no one in past a login's deadline, drops it then with its sessions, and makes it again when asked", async () => {
+			let repository = newRepository();
+			await server.provisionRepository(repository);
+			let login = repositoryLoginName(repository);
+			let password = newStorePassword();
+			let deadline = new Date(Date.now() + 2_000);
+			await server.ensureLogin(repository, login, password, deadline);
+			let held = asRole(login, password, repository);
+			try {
+				await held`SELECT 1`;
+				await Bun.sleep(Math.max(deadline.getTime() - Date.now(), 0) + 500);
+				expect(await refusedCode(connectAs(login, password, repository))).toBe("28P01");
+				await held`SELECT 1`;
+				await server.dropLogin(login, { lapsed: true });
+				expect(await refusedCode(held`SELECT 1`)).not.toBe("connected");
+			} finally {
+				await held.close().catch(() => {});
+			}
+			expect((await server.repositoryLogins()).map(kept => kept.login)).not.toContain(login);
+			await server.ensureLogin(repository, login, password, inAWhile());
+			expect(await connectAs(login, password, repository)).toBe(repository);
+			await server.dropLogin(login);
+		});
+
+		test("won't use a repository's name another role or database already has", async () => {
+			let repository = newRepository();
+			await sql.unsafe(`CREATE ROLE "${repository}" NOLOGIN`);
+			let error = await server.provisionRepository(repository).then(
+				() => undefined,
+				e => e as Error,
+			);
+			expect(error).toBeInstanceOf(MachineStoreRefusal);
+			expect(error?.message).toContain("wasn't made by Chopin");
+			await expect(
+				server.ensureLogin(repository, repositoryLoginName(newRepository()), "p", inAWhile()),
+			)
+				.rejects.toThrow("is no login of the database");
+		});
+	});
+
+	describe("launches' logins to their repositories' databases, end to end on PostgreSQL", () => {
+		let setup = async (options: { aheadMs?: number } = {}) => {
+			let storage = new MemoryStorage();
+			await storage.migrate();
+			let userId = await owner(storage);
+			let ended = new Set<string>();
+			let stores = new RepositoryStores({
+				storage,
+				server,
+				key: new Uint8Array(32).fill(9),
+				clock: () => new Date(Date.now() + (options.aheadMs ?? 0)),
+				live: async record =>
+					record.slot.kind === "run" ? !ended.has(record.slot.runId) : undefined,
+			});
+			let paired = async () => {
+				let input = machine(userId, { id: crypto.randomUUID() });
+				await storage.machines.create(input);
+				return input.id;
+			};
+			let repository = () => {
+				let id = crypto.randomUUID();
+				repositories.push(repositoryStoreName(id));
+				return { id, database: repositoryStoreName(id) };
+			};
+			let run = (machineId: string, repositoryId: string, runId = crypto.randomUUID()) => ({
+				machineId,
+				repositoryId,
+				slot: { kind: "run" as const, documentId: crypto.randomUUID(), runId },
+			});
+			return { storage, stores, paired, repository, run, ended };
+		};
+
+		test("let one machine running launches of two repositories reach those two alone, and lose each on its own", async () => {
+			let { stores, paired, repository, run, ended } = await setup();
+			let laptop = await paired();
+			let desktop = await paired();
+			let a = repository();
+			let b = repository();
+			let c = repository();
+			let onA = await stores.open(run(laptop, a.id));
+			let onB = run(laptop, b.id);
+			let loginB = await stores.open(onB);
+			await stores.open(run(desktop, c.id));
+			expect(await connectAs(onA.login, onA.password, a.database)).toBe(a.database);
+			expect(await connectAs(loginB.login, loginB.password, b.database)).toBe(b.database);
+			for (let other of [b.database, c.database]) {
+				expect(await refusedCode(connectAs(onA.login, onA.password, other))).toBe("42501");
+			}
+			for (let other of [a.database, c.database]) {
+				expect(await refusedCode(connectAs(loginB.login, loginB.password, other))).toBe("42501");
+			}
+			expect(await stores.end(laptop, onA.login)).toBe(true);
+			expect(await refusedCode(connectAs(onA.login, onA.password, a.database))).not.toBe(
+				"connected",
+			);
+			expect(await connectAs(loginB.login, loginB.password, b.database)).toBe(b.database);
+			ended.add(onB.slot.runId);
+			await stores.sweep();
+			expect(await refusedCode(connectAs(loginB.login, loginB.password, b.database))).not.toBe(
+				"connected",
+			);
+			expect((await server.repositoryLogins()).map(kept => kept.login)).not.toContain(loginB.login);
+		});
+
+		test("let a launch on a second machine resume an Atomic session a first machine's launch wrote", async () => {
+			let { stores, paired, repository, run } = await setup();
+			let laptop = await paired();
+			let desktop = await paired();
+			let a = repository();
+			let first = await stores.open(run(laptop, a.id));
+			let id = crypto.randomUUID();
+			await keepSession(first.url, first.password, id);
+			await stores.end(laptop, first.login);
+			let later = await stores.open({
+				machineId: desktop,
+				repositoryId: a.id,
+				slot: { kind: "planner", documentId: crypto.randomUUID() },
+			});
+			expect(later.login).not.toBe(first.login);
+			let opened = await atomicSessions(later.url, later.password);
+			try {
+				expect(await opened.store.readHeader(id)).toBeTruthy();
+			} finally {
+				await opened.close();
+			}
+		});
+
+		test(
+			"keep a run's login across its deadlines while the run keeps writing, and drop it once it stops asking",
+			async () => {
+				// Each deadline 3 seconds off, not an hour.
+				let { stores, paired, repository, run } = await setup({
+					aheadMs: 3_000 - REPOSITORY_LOGIN_MS.run,
+				});
+				let laptop = await paired();
+				let a = repository();
+				let launch = run(laptop, a.id);
+				let login = await stores.open(launch);
+				let first = asRole(login.login, login.password, a.database);
+				try {
+					await first.unsafe("CREATE TABLE atomic.writes (at timestamptz NOT NULL)");
+				} finally {
+					await first.close();
+				}
+				let until = Date.now() + 8_000;
+				let failures: string[] = [];
+				let writes = 0;
+				let renewing = (async () => {
+					while (Date.now() < until) {
+						await Bun.sleep(1_000);
+						let renewed = await stores.open(launch);
+						expect(renewed.login).toBe(login.login);
+						expect(renewed.password).toBe(login.password);
+					}
+				})();
+				while (Date.now() < until) {
+					// A new connection each time, as an Atomic whose pool closed its idle ones opens.
+					let client = asRole(login.login, login.password, a.database);
+					try {
+						await client`INSERT INTO atomic.writes VALUES (now())`;
+						writes++;
+					} catch (error) {
+						failures.push(String((error as { errno?: string }).errno ?? error));
+					} finally {
+						await client.close().catch(() => {});
+					}
+					await Bun.sleep(250);
+				}
+				await renewing;
+				expect(failures).toEqual([]);
+				expect(writes).toBeGreaterThan(10);
+				let held = asRole(login.login, login.password, a.database);
+				try {
+					await held`SELECT 1`;
+					await Bun.sleep(3_500);
+					expect(await refusedCode(connectAs(login.login, login.password, a.database))).toBe(
+						"28P01",
+					);
+					await stores.sweep();
+					expect(await refusedCode(held`SELECT 1`)).not.toBe("connected");
+				} finally {
+					await held.close().catch(() => {});
+				}
+				expect((await server.repositoryLogins()).map(kept => kept.login)).not.toContain(
+					login.login,
+				);
+				let back = await stores.open(launch);
+				expect(back.login).toBe(login.login);
+				expect(await connectAs(back.login, back.password, a.database)).toBe(a.database);
+				await stores.end(laptop, back.login);
+			},
+			30_000,
+		);
 	});
 
 	describe("a machine's database login on PostgreSQL", () => {

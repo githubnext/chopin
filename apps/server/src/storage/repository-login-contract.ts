@@ -1,0 +1,111 @@
+import { describe, expect, test } from "bun:test";
+
+import { openedStorage } from "./contract-support";
+import { machine, owner } from "./machine-contract";
+import { repositoryLoginName, repositoryStoreName } from "../machine-store/names";
+
+import type { StorageFactory } from "./contract-support";
+import type { StoredRepositoryLogin } from "./model";
+import type { StorageAdapter } from "./port";
+
+const AT = new Date("2026-01-02T03:04:05.000Z");
+
+async function paired(storage: StorageAdapter) {
+	let userId = await owner(storage);
+	let input = machine(userId);
+	await storage.machines.create(input);
+	return input.id;
+}
+
+function login(
+	machineId: string,
+	overrides: Partial<StoredRepositoryLogin> = {},
+): StoredRepositoryLogin {
+	let database = repositoryStoreName(overrides.repositoryId ?? "repository-1");
+	return {
+		role: repositoryLoginName(database),
+		database,
+		repositoryId: "repository-1",
+		machineId,
+		slot: { kind: "planner", documentId: "document-1" },
+		key: `planner:${machineId}:document-1`,
+		ciphertext: crypto.getRandomValues(new Uint8Array(64)),
+		revision: 1,
+		state: "live",
+		expiresAt: new Date(AT.getTime() + 1_800_000),
+		createdAt: AT,
+		...overrides,
+	};
+}
+
+export function repositoryLoginContract(name: string, factory: StorageFactory) {
+	describe(`${name} repository logins`, () => {
+		test("keeps one login per slot, the first claimed, and hands back copies", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let machineId = await paired(storage);
+				let first = login(machineId);
+				expect(await storage.repositoryLogins.claim(first)).toEqual(first);
+				let again = login(machineId);
+				expect(await storage.repositoryLogins.claim(again)).toEqual(first);
+				expect(await storage.repositoryLogins.get(again.role)).toBeUndefined();
+				let found = (await storage.repositoryLogins.get(first.role))!;
+				found.ciphertext[0] = found.ciphertext[0]! ^ 0xff;
+				expect(await storage.repositoryLogins.bySlot(first.key)).toEqual(first);
+				await expect(storage.repositoryLogins.claim(login("missing"))).rejects.toThrow();
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("changes a login only over the revision it read", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let machineId = await paired(storage);
+				let first = await storage.repositoryLogins.claim(login(machineId));
+				let renewed = { ...first, revision: 2, expiresAt: new Date(AT.getTime() + 3_600_000) };
+				expect(await storage.repositoryLogins.put(renewed, 1)).toBe(true);
+				expect(await storage.repositoryLogins.put({ ...renewed, revision: 3 }, 1)).toBe(false);
+				let runId = crypto.randomUUID();
+				let bound = {
+					...renewed,
+					revision: 3,
+					slot: { kind: "run" as const, documentId: "document-1", runId },
+					key: `run:${runId}`,
+				};
+				expect(await storage.repositoryLogins.put(bound, 2)).toBe(true);
+				expect(await storage.repositoryLogins.bySlot(first.key)).toBeUndefined();
+				expect(await storage.repositoryLogins.bySlot(bound.key)).toEqual(bound);
+				expect(await storage.repositoryLogins.delete(first.role, 2)).toBe(false);
+				expect(await storage.repositoryLogins.delete(first.role, 3)).toBe(true);
+				expect(await storage.repositoryLogins.get(first.role)).toBeUndefined();
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("lists the logins of several repositories on one machine, by role", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let machineId = await paired(storage);
+				let a = await storage.repositoryLogins.claim(login(machineId));
+				let runId = crypto.randomUUID();
+				let b = await storage.repositoryLogins.claim(login(machineId, {
+					repositoryId: "repository-2",
+					slot: { kind: "run", documentId: "document-2", runId },
+					key: `run:${runId}`,
+				}));
+				let listed = await storage.repositoryLogins.list();
+				expect(listed.map(record => record.role)).toEqual(
+					listed.map(record => record.role).sort(),
+				);
+				expect(listed.filter(record => record.machineId === machineId)).toEqual(
+					[a, b].sort((x, y) => x.role < y.role ? -1 : 1),
+				);
+				expect(new Set([a.database, b.database]).size).toBe(2);
+			} finally {
+				await storage.close();
+			}
+		});
+	});
+}

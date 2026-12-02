@@ -64,7 +64,7 @@ import {
 import { launchGitHubToken, machineGitHubToken } from "./machine-github";
 import type { GitHubIdentity, LaunchRun } from "./machine-github";
 import { issuedTokens } from "./issued-tokens";
-import { liveMcpLaunch, liveRun, McpTokens, mintMcpToken } from "./mcp-token";
+import { credentialDigest, liveMcpLaunch, liveRun, McpTokens, mintMcpToken } from "./mcp-token";
 import { AiCredentialError } from "../ai/credentials";
 import { AiLaunchRefused, handOut, RUN_AI_LAUNCH_MS } from "../ai/launches";
 import { AI_ACCOUNT_UNCHECKED_RUN, NO_AI_ACCOUNT_RUN } from "@chopin/protocol/ai-credentials";
@@ -75,8 +75,10 @@ import type { About, Connection } from "./connections";
 import type { Source } from "@chopin/experiment";
 import type { PlanSource } from "@chopin/protocol/implementation";
 import { PairingKeys } from "./pairing-keys";
+import { REPOSITORY_LOGIN } from "../machine-store/names";
 import { MachineStoreRefusal } from "../machine-store/server";
 import type { MachineStores } from "../machine-store/service";
+import type { RepositoryLaunch, RepositoryStores } from "../machine-store/repositories";
 import {
 	MACHINE_STORE_REASON_LIMIT,
 	type MachineStoreStatus,
@@ -99,6 +101,8 @@ type Options = {
 	/** People's AI credentials, from which a run on a paired machine is handed stand-ins. */
 	ai?: () => AiCredentials | undefined;
 	machineStores?: MachineStores;
+	/** Launches' logins to their repositories' databases; set with the machine store. */
+	repositoryStores?: RepositoryStores;
 	implementations?: () => ImplementationConnector | undefined;
 	lease: () => Lease;
 	context: (id: string) => Promise<{ source: string; revision: number } | undefined>;
@@ -1232,7 +1236,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		for (let [documentId, repositoryId] of told) {
 			if (!serves(connection, repositoryId) || wanted.has(documentId)) continue;
 			// No longer asked, as another account now holds it: a credential it got stops working.
-			await options.planners?.withdraw(connection.machineId, documentId);
+			await withdrawPlanner(connection.machineId, documentId);
 			forgetStartFailure(documentId, connection.machineId);
 			told.delete(documentId);
 		}
@@ -1456,11 +1460,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			}
 		}
 		if (documentId) {
-			await options.planners?.withdraw(machineId, documentId);
+			await withdrawPlanner(machineId, documentId);
 			forgetStartFailure(documentId, machineId);
 		}
 		for (let [id, reason] of stopping) {
-			await options.planners?.withdraw(machineId, id);
+			await withdrawPlanner(machineId, id);
 			forgetStartFailure(id, machineId);
 			await options.attachments?.()?.stopMachine(id, machineId, reason);
 		}
@@ -2382,6 +2386,130 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			}, 503);
 		}
 		return machineStoreAnswer(async () => json(await stores.login(machine)));
+	});
+	/**
+	 * A machine's Planner of a document Chopin no longer asks it to run: its credentials stop
+	 * working and its login to the repository's database ends.
+	 */
+	async function withdrawPlanner(machineId: string, documentId: string): Promise<void> {
+		await options.planners?.withdraw(machineId, documentId);
+		await options.repositoryStores?.withdrawn(machineId, documentId).catch(error => {
+			console.error(
+				"chopin: could not end a withdrawn Planner's database login -",
+				error instanceof MachineStoreRefusal
+					? error.message
+					: "the database server is out of reach",
+			);
+		});
+	}
+	/** The launch a connector asks a repository login for, from its own credential (see below). */
+	async function repositoryLaunch(
+		stores: RepositoryStores,
+		machine: StoredMachine,
+		asked: { planner: string } | { run: string } | { spare: string; repository: string },
+	): Promise<RepositoryLaunch> {
+		if ("planner" in asked) {
+			let issued = await mcpSources.plannerCredential(credentialDigest(asked.planner));
+			if (!issued || issued.machineId !== machine.id) {
+				fail("credential-invalid", "That Planner credential isn't one Chopin gave this machine.");
+			}
+			let channel = await auth.storage.channels.get(issued.channelId);
+			if (!channel || channel.archivedAt) fail("not-found");
+			return {
+				machineId: machine.id,
+				repositoryId: channel.repositoryId,
+				slot: { kind: "planner", documentId: channel.id },
+			};
+		}
+		if ("run" in asked) {
+			let live = await liveRun(mcpSources, machine, asked.run);
+			let channel = await auth.storage.channels.get(live.documentId);
+			if (!channel) fail("run-unknown", "Chopin has no such run on this machine now.");
+			return {
+				machineId: machine.id,
+				repositoryId: channel.repositoryId,
+				slot: { kind: "run", documentId: live.documentId, runId: live.runId },
+			};
+		}
+		let slot = { kind: "spare" as const, spareId: asked.spare };
+		let held = await stores.held(machine.id, slot);
+		if (held) return { machineId: machine.id, repositoryId: held, slot };
+		// A spare holds its repository's login only where the machine could run its Planners.
+		await machineRefusal(() =>
+			launchGitHubToken(
+				{
+					machines: auth.machines,
+					github: auth.github,
+					...(options.app ? { app: options.app } : {}),
+					slug: auth.config.appSlug,
+					run: launchRun,
+					user: id => auth.storage.users.get(id),
+				},
+				machine,
+				{ repository: asked.repository, purpose: "check" },
+			)
+		);
+		let [owner, name] = asked.repository.split("/");
+		let installedRepository = auth.github.installedRepository?.bind(auth.github);
+		let installed = installedRepository && owner && name
+			? await machineRefusal(() =>
+				auth.machines.use(machine, token => installedRepository(token, owner, name))
+			)
+			: undefined;
+		if (!installed) fail("repository-forbidden", `This machine can't see ${asked.repository}.`);
+		return { machineId: machine.id, repositoryId: installed.repository.id, slot };
+	}
+	/**
+	 * A launch's login to its repository's database, where its Atomic keeps its sessions, so a launch
+	 * of the same repository on any machine can resume them (see `machine-store/repositories.ts`).
+	 * It is asked for with the launch's own credential: a Planner credential, a run credential, or,
+	 * for a repository's spare Planner, which has neither yet, the machine's token and the repository,
+	 * which the machine must be able to run Planners in. Asking again with any credential of the same
+	 * launch gets the same login, valid for longer; a Planner credential with `login` hands a spare's
+	 * login on to the document its Planner now serves.
+	 */
+	route("POST", "/api/connector/repository-store", async request => {
+		let stores = options.repositoryStores;
+		if (!stores || !auth.machines.durable) fail("not-found");
+		compatible(request, auth.config.origin, recommended);
+		microvmsOnly(request, auth.config.origin, recommended);
+		let machine = await machineRefusal(() => auth.machines.authenticate(bearer(request)));
+		let credential = z.string().min(1).max(1024);
+		let login = z.string().regex(REPOSITORY_LOGIN);
+		let asked = z.union([
+			z.object({ planner: credential, login: login.optional() }).strict(),
+			z.object({ run: credential }).strict(),
+			z.object({
+				spare: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
+				repository: z.string().min(3).max(256),
+			}).strict(),
+		]).parse(await body(request));
+		if (!privateOrigin) {
+			return json({
+				error: "machine-store-unavailable",
+				message: "Chopin is served over plain HTTP, so it sends no database password",
+			}, 503);
+		}
+		let launch = await repositoryLaunch(stores, machine, asked);
+		await auth.machines.seen(machine);
+		return machineStoreAnswer(async () =>
+			json(
+				"login" in asked && asked.login && launch.slot.kind === "planner"
+					? await stores.bind(asked.login, { ...launch, slot: launch.slot })
+					: await stores.open(launch),
+			)
+		);
+	});
+	/** A launch's machine ends its repository login as the launch ends. */
+	route("POST", "/api/connector/repository-store/end", async request => {
+		let stores = options.repositoryStores;
+		if (!stores) fail("not-found");
+		compatible(request, auth.config.origin, recommended);
+		let machine = await machineRefusal(() => auth.machines.authenticate(bearer(request)));
+		let { login } = z.object({ login: z.string().regex(REPOSITORY_LOGIN) }).strict().parse(
+			await body(request),
+		);
+		return machineStoreAnswer(async () => json({ ended: await stores.end(machine.id, login) }));
 	});
 	route("POST", "/api/connector/machines/:id/store/rotate", async (request, params) => {
 		let stores = options.machineStores;
