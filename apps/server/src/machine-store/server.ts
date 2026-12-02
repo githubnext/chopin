@@ -76,6 +76,8 @@ const LOGIN_LOCK = `${REPOSITORY_LOGIN_MARK}:`;
  * session.
  */
 const DATABASE_LOCK = `${REPOSITORY_MARK}:`;
+/** The databases Chopin makes: machines', and repositories', made or being made. */
+const CHOPIN_DATABASE_MARKS = [MANAGED_DATABASE_MARK, CREATING_DATABASE_MARK, REPOSITORY_MARK];
 /** Names the advisory lock, in each database, that dropping what a login holds there takes. */
 const DROP_OWNED_LOCK = `${REPOSITORY_LOGIN_MARK}:drop-owned`;
 const UNREACHABLE_DATABASES = ["postgres", "template1"];
@@ -284,13 +286,16 @@ export class PostgresMachineStoreServer implements MachineStoreServer {
 			FROM pg_roles WHERE rolname = ${database}
 		`;
 		if (!existing) {
-			await session.unsafe(
-				`CREATE ROLE ${id(database)} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE `
-					+ "NOREPLICATION NOBYPASSRLS NOINHERIT",
-			);
-			await session.unsafe(
-				`COMMENT ON ROLE ${id(database)} IS ${quotedLiteral(CREATING_REPOSITORY_MARK)}`,
-			);
+			// Made and marked together, so no role of its name is ever left unmarked.
+			await session.begin(async transaction => {
+				await transaction.unsafe(
+					`CREATE ROLE ${id(database)} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE `
+						+ "NOREPLICATION NOBYPASSRLS NOINHERIT",
+				);
+				await transaction.unsafe(
+					`COMMENT ON ROLE ${id(database)} IS ${quotedLiteral(CREATING_REPOSITORY_MARK)}`,
+				);
+			});
 		} else if (!existing.marked || existing.login || existing.superuser) {
 			throw new MachineStoreRefusal(
 				`the existing role ${database} wasn't made by Chopin for a repository, so Chopin won't use it`,
@@ -479,8 +484,18 @@ export class PostgresMachineStoreServer implements MachineStoreServer {
 			let step = (last: boolean) =>
 				this.#admin.begin(async transaction => {
 					let kept = await this.#locked(transaction, database, login);
-					// Gone, or let in again meanwhile by a launch asking for it: it stays.
-					if (!kept?.marked || lapsed && kept.login && !kept.ending) return false;
+					if (!kept?.marked) return false;
+					// Let in again meanwhile by a launch asking for it: it stays, with its database, which
+					// what was dropped elsewhere since may have taken.
+					if (lapsed && kept.login && !kept.ending) {
+						let [reaches] = await transaction<{ connect: boolean }[]>`
+							SELECT has_database_privilege(${login}, ${database}, 'CONNECT') AS connect
+						`;
+						if (!reaches?.connect) {
+							await transaction.unsafe(`GRANT CONNECT ON DATABASE ${id(database)} TO ${id(login)}`);
+						}
+						return false;
+					}
 					if (last) {
 						await transaction.unsafe(`DROP ROLE ${id(login)}`);
 						return false;
@@ -495,17 +510,21 @@ export class PostgresMachineStoreServer implements MachineStoreServer {
 					}
 					return true;
 				});
+			// What it owns, or was granted, anywhere: a launch acting as itself, or a role of another
+			// database it shares nothing with, can leave either, and either keeps a role. A drop for good
+			// cleans it first; one for its deadline alone only once the role can't go without, as a
+			// launch may be let in again meanwhile.
+			let owned = !lapsed;
 			for (let attempt = 0;; attempt++) {
 				try {
 					await this.#terminate(login);
 					if (!await step(false)) return;
-					// What it owns, or was granted, anywhere: a launch acting as itself, or a role of another
-					// database it shares nothing with, can leave either, and either keeps a role.
-					await this.#dropOwned(login);
+					if (owned) await this.#dropOwned(login);
 					await step(true);
 					return;
 				} catch (error) {
 					// Something it owns came between, or another drop changed the same catalog: once more.
+					if (serverCode(error) === "2BP01") owned = true;
 					let again = ["2BP01", "XX000", "40P01"].includes(serverCode(error) ?? "");
 					if (!again || attempt >= 4) throw error;
 				}
@@ -519,8 +538,12 @@ export class PostgresMachineStoreServer implements MachineStoreServer {
 	 * there, as two drops at once in one database change the same catalog rows.
 	 */
 	async #dropOwned(login: string) {
-		let places = await this.#admin<{ name: string }[]>`
-			SELECT DISTINCT d.datname AS name
+		let places = await this.#admin<{ name: string; open: boolean; ours: boolean }[]>`
+			SELECT DISTINCT d.datname AS name, d.datallowconn AS open,
+				coalesce(
+					shobj_description(d.oid, 'pg_database') IN ${this.#admin(CHOPIN_DATABASE_MARKS)},
+					false
+				) AND d.datdba = (SELECT oid FROM pg_roles WHERE rolname = current_user) AS ours
 			FROM pg_shdepend s JOIN pg_database d ON d.oid = s.dbid
 			WHERE s.refclassid = 'pg_authid'::regclass
 				AND s.refobjid = (SELECT oid FROM pg_roles WHERE rolname = ${login})
@@ -531,22 +554,67 @@ export class PostgresMachineStoreServer implements MachineStoreServer {
 		if (!me.superuser) {
 			await this.#admin.unsafe(`GRANT ${id(login)} TO CURRENT_USER`).catch(() => {});
 		}
-		for (let { name } of places) {
-			let inside = this.#session(this.#urlOf(name));
+		for (let place of places) {
 			try {
-				await inside.begin(async transaction => {
-					await transaction`SELECT pg_advisory_xact_lock(hashtextextended(${DROP_OWNED_LOCK}, 0))`;
-					await transaction.unsafe(`DROP OWNED BY ${id(login)}`);
-				});
+				if (place.open) await this.#dropOwnedIn(place.name, login);
+				else if (place.ours) {
+					await this.#whileOpen(place.name, () => this.#dropOwnedIn(place.name, login));
+				} else {
+					throw new MachineStoreRefusal(
+						`the database ${place.name}, which Chopin didn't make, lets no one connect`,
+					);
+				}
 			} catch (error) {
-				if (["XX000", "40P01"].includes(serverCode(error) ?? "")) throw error;
+				let code = serverCode(error);
+				// Dropped meanwhile by another drop of it: nothing is left to drop.
+				if (code === "42704") return;
+				if (code === "XX000" || code === "40P01") throw error;
 				throw new MachineStoreRefusal(
-					`Chopin couldn't drop what the login ${login} holds in the database ${name}: `
-						+ this.#reason(error),
+					`Chopin couldn't drop what the login ${login} holds in the database ${place.name}: `
+						+ (error instanceof MachineStoreRefusal ? error.message : this.#reason(error)),
 				);
-			} finally {
-				await inside.close().catch(() => {});
 			}
+		}
+	}
+
+	/** Drops what `login` holds in `database`, on a session of its own there, under a lock there. */
+	async #dropOwnedIn(database: string, login: string) {
+		let inside = this.#session(this.#urlOf(database));
+		try {
+			await inside.begin(async transaction => {
+				await transaction`SELECT pg_advisory_xact_lock(hashtextextended(${DROP_OWNED_LOCK}, 0))`;
+				await transaction.unsafe(`DROP OWNED BY ${id(login)}`);
+			});
+		} finally {
+			await inside.close().catch(() => {});
+		}
+	}
+
+	/**
+	 * Runs `action` with a database of Chopin's that lets no one connect, as a revoked machine's,
+	 * open for as long, under that database's lock held by a session of its own, and closes it again
+	 * whatever happens. Its own role has no login, so nobody else gets in meanwhile.
+	 */
+	async #whileOpen(database: string, action: () => Promise<void>) {
+		let session = this.#session(this.#base.href);
+		try {
+			await session`SELECT pg_advisory_lock(hashtextextended(${`${DATABASE_LOCK}${database}`}, 0))`;
+			let [still] = await session<{ open: boolean }[]>`
+				SELECT datallowconn AS open FROM pg_database WHERE datname = ${database}
+			`;
+			if (!still) return;
+			if (still.open) {
+				await action();
+				return;
+			}
+			await session.unsafe(`ALTER DATABASE ${id(database)} ALLOW_CONNECTIONS true`);
+			try {
+				await action();
+			} finally {
+				await session.unsafe(`ALTER DATABASE ${id(database)} ALLOW_CONNECTIONS false`);
+			}
+		} finally {
+			await session.close().catch(() => {});
 		}
 	}
 
