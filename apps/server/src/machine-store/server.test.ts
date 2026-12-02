@@ -18,7 +18,7 @@ import {
 	repositoryLoginName,
 	repositoryStoreName,
 } from "./names";
-import { REPOSITORY_LOGIN_MS, RepositoryStores } from "./repositories";
+import { LAPSE_GRACE_MS, REPOSITORY_LOGIN_MS, RepositoryStores } from "./repositories";
 import { MachineStores } from "./service";
 import {
 	CREATING_DATABASE_MARK,
@@ -31,6 +31,19 @@ import type { AddressInfo } from "node:net";
 import type { StorageOpenContext } from "@bastani/atomic/storage";
 
 let database = process.env.TEST_DATABASE_URL;
+
+function inAWhile() {
+	return new Date(Date.now() + 30 * 60_000);
+}
+
+/** A build run on a machine, in a repository. */
+function runOf(machineId: string, repositoryId: string, runId = crypto.randomUUID()) {
+	return {
+		machineId,
+		repositoryId,
+		slot: { kind: "run" as const, documentId: crypto.randomUUID(), runId },
+	};
+}
 
 function administrator(target: string) {
 	let url = new URL(target);
@@ -107,7 +120,6 @@ if (!database) {
 		repositories.push(name);
 		return name;
 	};
-	let inAWhile = () => new Date(Date.now() + 30 * 60_000);
 	/** Atomic's session store in a database, opened with a login as a launch's Atomic would. */
 	let atomicSessions = async (url: string, password: string) => {
 		let db = await openPostgresDatabase({ url, password, maxConnections: 2 });
@@ -290,6 +302,7 @@ if (!database) {
 
 	describe("launches' logins to their repositories' databases, end to end on PostgreSQL", () => {
 		let setup = async (options: { aheadMs?: number } = {}) => {
+			let shift = options.aheadMs ?? 0;
 			let storage = new MemoryStorage();
 			await storage.migrate();
 			let userId = await owner(storage);
@@ -298,7 +311,7 @@ if (!database) {
 				storage,
 				server,
 				key: new Uint8Array(32).fill(9),
-				clock: () => new Date(Date.now() + (options.aheadMs ?? 0)),
+				clock: () => new Date(Date.now() + shift),
 				live: async record =>
 					record.slot.kind === "run" ? !ended.has(record.slot.runId) : undefined,
 			});
@@ -312,12 +325,11 @@ if (!database) {
 				repositories.push(repositoryStoreName(id));
 				return { id, database: repositoryStoreName(id) };
 			};
-			let run = (machineId: string, repositoryId: string, runId = crypto.randomUUID()) => ({
-				machineId,
-				repositoryId,
-				slot: { kind: "run" as const, documentId: crypto.randomUUID(), runId },
-			});
-			return { storage, stores, paired, repository, run, ended };
+			/** Moves Chopin's clock on, as time passes for it. */
+			let later = (ms: number) => {
+				shift += ms;
+			};
+			return { storage, stores, paired, repository, run: runOf, ended, later };
 		};
 
 		test("let one machine running launches of two repositories reach those two alone, and lose each on its own", async () => {
@@ -379,7 +391,7 @@ if (!database) {
 			"keep a run's login across its deadlines while the run keeps writing, and drop it once it stops asking",
 			async () => {
 				// Each deadline 3 seconds off, not an hour.
-				let { stores, paired, repository, run } = await setup({
+				let { stores, paired, repository, run, later } = await setup({
 					aheadMs: 3_000 - REPOSITORY_LOGIN_MS.run,
 				});
 				let laptop = await paired();
@@ -426,6 +438,11 @@ if (!database) {
 					expect(await refusedCode(connectAs(login.login, login.password, a.database))).toBe(
 						"28P01",
 					);
+					// Just after Chopin starts, a launch whose deadline passed while it was away keeps its
+					// sessions.
+					await stores.sweep();
+					expect(await held`SELECT 1`).toBeTruthy();
+					later(LAPSE_GRACE_MS);
 					await stores.sweep();
 					expect(await refusedCode(held`SELECT 1`)).not.toBe("connected");
 				} finally {

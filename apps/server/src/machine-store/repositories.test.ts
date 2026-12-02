@@ -5,12 +5,23 @@ import { testLease } from "../storage/contract-support";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { FakeMachineStoreServer as FakeServer } from "./fake-server.test-fixtures";
 import { repositoryStoreName } from "./names";
-import { REPOSITORY_LOGIN_MS, RepositoryStores, STALE_LOGIN_MS } from "./repositories";
+import {
+	LAPSE_GRACE_MS,
+	REPOSITORY_LOGIN_MS,
+	RepositoryStores,
+	SPARE_LOGINS,
+	STALE_LOGIN_MS,
+} from "./repositories";
 
 import type { RepositoryLoginSlot, StoredMachine, StoredRepositoryLogin } from "../storage/model";
 
 const KEY = new Uint8Array(32).fill(7);
 const MINUTE = 60_000;
+
+/** One launch on a machine, in a repository. */
+function launch<S extends RepositoryLoginSlot>(machineId: string, repositoryId: string, slot: S) {
+	return { machineId, repositoryId, slot };
+}
 
 async function setup() {
 	let storage = new MemoryStorage();
@@ -37,15 +48,6 @@ async function setup() {
 		await storage.machines.create(input);
 		return (await storage.machines.get(input.id)) as StoredMachine;
 	};
-	let launch = <S extends RepositoryLoginSlot>(
-		machineId: string,
-		repositoryId: string,
-		slot: S,
-	) => ({
-		machineId,
-		repositoryId,
-		slot,
-	});
 	return {
 		storage,
 		server,
@@ -156,6 +158,50 @@ describe("repository database logins", () => {
 		expect(renewed.login).toBe(first.login);
 		expect(renewed.password).toBe(first.password);
 		expect(server.admits(first.login, first.password, database, now())).toBe(true);
+	});
+
+	test("drop no login's role for its deadline alone until Chopin has run a while, as its launches ask again once it is back", async () => {
+		let { storage, server, stores, paired, launch, advance, now } = await setup();
+		let laptop = await paired();
+		let held = await stores.open(
+			launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" }),
+		);
+		// Chopin was away past the login's deadline, and has just started again.
+		advance(REPOSITORY_LOGIN_MS.planner + MINUTE);
+		let restarted = new RepositoryStores({
+			storage,
+			server,
+			key: KEY,
+			clock: now,
+			live: async () => undefined,
+		});
+		await restarted.sweep();
+		expect(server.logins.has(held.login)).toBe(true);
+		advance(LAPSE_GRACE_MS);
+		await restarted.sweep();
+		expect(server.logins.has(held.login)).toBe(false);
+	});
+
+	test("say how long a login lasts as Chopin's clock counts it, for a machine whose clock differs", async () => {
+		let { stores, paired, launch } = await setup();
+		let laptop = await paired();
+		let held = await stores.open(
+			launch(laptop.id, "repo-a", { kind: "run", documentId: "d", runId: "r" }),
+		);
+		expect(held.validMs).toBe(REPOSITORY_LOGIN_MS.run);
+	});
+
+	test("refuse a machine more spare Planners' logins than it could hold spares", async () => {
+		let { stores, paired, launch } = await setup();
+		let laptop = await paired();
+		let desktop = await paired();
+		for (let index = 0; index < SPARE_LOGINS; index++) {
+			await stores.open(launch(laptop.id, "repo-a", { kind: "spare", spareId: `s${index}` }));
+		}
+		await expect(stores.open(launch(laptop.id, "repo-b", { kind: "spare", spareId: "one-more" })))
+			.rejects.toThrow("spare Planners' database logins");
+		await stores.open(launch(laptop.id, "repo-a", { kind: "spare", spareId: "s0" }));
+		await stores.open(launch(desktop.id, "repo-a", { kind: "spare", spareId: "s0" }));
 	});
 
 	test("drop a login a drop forgot while a launch was asking for it", async () => {
