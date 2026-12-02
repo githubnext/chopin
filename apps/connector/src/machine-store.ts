@@ -25,7 +25,7 @@ import {
 	repositoryStoreLogin,
 } from "./machine";
 import { ConnectorError } from "./mcp";
-import { renewalDelay, retryDelay, transient } from "./reconnect";
+import { delay, renewalDelay, retryDelay, transient } from "./reconnect";
 import type { Output } from "./output";
 import { readOwn, realDirectory, writeOwn } from "./ai-agent";
 
@@ -294,6 +294,11 @@ const STORE_OVER = new Set([
 ]);
 /** How long one request about a launch's login may go unanswered. */
 const STORE_REQUEST_MS = 15_000;
+/**
+ * The first wait before a launch's first ask for its login, which failed for now, is tried again:
+ * doubled each time, 15 times it all told (1, 2, 4 and 8 seconds), as its start waits meanwhile.
+ */
+const STORE_START_RETRY_MS = 1_000;
 
 /**
  * One launch's login to its repository's database, in its own Atomic directory for as long as it
@@ -452,33 +457,49 @@ export async function launchStore(
 		end?: typeof endRepositoryStore;
 		retryMs?: number;
 		refusedRetryMs?: number;
+		/** The first wait before a launch's first ask is tried again, doubled each time; for tests. */
+		startRetryMs?: number;
 	} = {},
 ): Promise<SessionStore | undefined> {
 	if (!store?.chopin) return store;
 	let ask = options.ask ?? repositoryStoreLogin;
 	let login: RepositoryStoreLogin | undefined;
 	let why: string | undefined;
-	try {
-		login = await ask(
-			store.chopin.url,
-			store.chopin.machine,
-			credential,
-			AbortSignal.any([
-				AbortSignal.timeout(STORE_REQUEST_MS),
-				...options.signal ? [options.signal] : [],
-			]),
-		);
-		if (!login) return store;
-		// Only on the server this machine's own login names, which its sandbox lets agents reach.
-		if (hostOf(login.url) !== store.host) why = "Chopin named another database server";
-	} catch (error) {
-		why = error instanceof ConnectorError && error.said
-			? error.said
-			: transient(classifyConnectorError(error))
-			? `Chopin couldn't be asked (${failureCause(error)})`
-			: error instanceof Error
-			? redacted(error.message)
-			: "Chopin refused";
+	// Its Atomic starts with what it is given, for good: Chopin out of reach, or its database server
+	// for now, is asked again for a while first.
+	let waited = 0;
+	for (let attempt = 0;; attempt++) {
+		why = undefined;
+		try {
+			login = await ask(
+				store.chopin.url,
+				store.chopin.machine,
+				credential,
+				AbortSignal.any([
+					AbortSignal.timeout(STORE_REQUEST_MS),
+					...options.signal ? [options.signal] : [],
+				]),
+			);
+			if (!login) return store;
+			// Only on the server this machine's own login names, which its sandbox lets agents reach.
+			if (hostOf(login.url) !== store.host) why = "Chopin named another database server";
+			break;
+		} catch (error) {
+			why = error instanceof ConnectorError && error.said
+				? error.said
+				: transient(classifyConnectorError(error))
+				? `Chopin couldn't be asked (${failureCause(error)})`
+				: error instanceof Error
+				? redacted(error.message)
+				: "Chopin refused";
+			let again = transient(classifyConnectorError(error))
+				|| errorCode(error) === "machine-store-unavailable";
+			let first = options.startRetryMs ?? STORE_START_RETRY_MS;
+			let wait = first * 2 ** attempt;
+			if (!again || options.signal?.aborted || waited + wait > 15 * first) break;
+			await delay(wait, options.signal ?? new AbortController().signal);
+			waited += wait;
+		}
 	}
 	if (login && !why) {
 		return new LaunchStore(

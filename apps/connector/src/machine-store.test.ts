@@ -527,6 +527,36 @@ describe("a launch's own login to its repository's database on the connector", (
 		expect(chopin.ended).toEqual([store.login]);
 	});
 
+	test("asks for a launch's first login again while Chopin or its database server is out of reach, before its Atomic starts", async () => {
+		let chopin = repositoryChopin();
+		let atomic = join(folder(), "doc.agent", "atomic");
+		chopin.failing.push(
+			new TypeError("fetch failed"),
+			new ConnectorError(
+				"machine-store-unavailable",
+				"x",
+				503,
+				"Chopin couldn't reach the database server",
+			),
+		);
+		let store = await launchStore(await machineStore(), { planner: "a-planner" }, atomic, {
+			...chopin,
+			startRetryMs: 10,
+		});
+		expect(store).toBeInstanceOf(LaunchStore);
+		expect(chopin.asked).toHaveLength(3);
+		await (store as LaunchStore).stop();
+		// Refused for good: no more asks, and its sessions stay on the machine.
+		chopin.failing.push(new ConnectorError("credential-invalid", "x", 409));
+		expect(
+			await launchStore(await machineStore(), { planner: "a-planner" }, atomic, {
+				...chopin,
+				startRetryMs: 10,
+			}),
+		).toBeUndefined();
+		expect(chopin.asked).toHaveLength(4);
+	});
+
 	test("hands a spare's login to the document its Planner takes, then asks with the document's credential", async () => {
 		let chopin = repositoryChopin();
 		let atomic = join(folder(), "spare.agent", "atomic");
@@ -568,6 +598,7 @@ describe("a launch's own login to its repository's database on the connector", (
 				);
 			},
 			output: output as never,
+			startRetryMs: 10,
 		});
 		expect(refused).toBeUndefined();
 		expect(existsSync(join(atomic, "storage-password"))).toBe(false);
