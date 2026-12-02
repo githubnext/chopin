@@ -395,11 +395,18 @@ export class PostgresMachineStoreServer implements MachineStoreServer {
 				}
 				if (kept.ending) throw new MachineStoreRefusal("this launch's database login is ending");
 				let until = kept.until && kept.until > validUntil ? kept.until : validUntil;
-				// Its password too, which the launch could have changed acting as itself.
+				// Its password too, which the launch could have changed acting as itself, and its database,
+				// which a drop for its deadline alone may have taken before this let it in again.
 				await transaction.unsafe(
 					`ALTER ROLE ${id(login)} LOGIN PASSWORD ${quotedLiteral(scramVerifier(password))} `
 						+ `VALID UNTIL ${quotedLiteral(until.toISOString())}`,
 				);
+				let [reaches] = await transaction<{ connect: boolean }[]>`
+					SELECT has_database_privilege(${login}, ${database}, 'CONNECT') AS connect
+				`;
+				if (!reaches?.connect) {
+					await transaction.unsafe(`GRANT CONNECT ON DATABASE ${id(database)} TO ${id(login)}`);
+				}
 				return false;
 			}
 			await transaction.unsafe(
@@ -466,26 +473,36 @@ export class PostgresMachineStoreServer implements MachineStoreServer {
 				return true;
 			});
 			if (!shut) return;
-			for (let attempt = 0;; attempt++) {
-				await this.#terminate(login);
-				// What it owns, or was granted, anywhere: a launch acting as itself, or a role of another
-				// database it shares nothing with, can leave either, and either keeps a role.
-				await this.#dropOwned(login);
-				try {
-					await this.#admin.begin(async transaction => {
-						let kept = await this.#locked(transaction, database, login);
-						// Let in again meanwhile by a launch asking for it: it stays.
-						if (!kept?.marked || lapsed && kept.login && !kept.ending) return;
-						let [ours] = await transaction`
-							SELECT 1 FROM pg_database d
-							WHERE d.datname = ${database}
-								AND coalesce(shobj_description(d.oid, 'pg_database') = ${REPOSITORY_MARK}, false)
-						`;
-						if (ours) {
-							await transaction.unsafe(`REVOKE ALL ON DATABASE ${id(database)} FROM ${id(login)}`);
-						}
+			// Each step under the database's lock and then the login's, on one session: its database's
+			// privileges first, as dropping what it holds elsewhere would otherwise revoke them outside
+			// that lock, where they are another drop's to change; then what it holds anywhere; then itself.
+			let step = (last: boolean) =>
+				this.#admin.begin(async transaction => {
+					let kept = await this.#locked(transaction, database, login);
+					// Gone, or let in again meanwhile by a launch asking for it: it stays.
+					if (!kept?.marked || lapsed && kept.login && !kept.ending) return false;
+					if (last) {
 						await transaction.unsafe(`DROP ROLE ${id(login)}`);
-					});
+						return false;
+					}
+					let [ours] = await transaction`
+						SELECT 1 FROM pg_database d
+						WHERE d.datname = ${database}
+							AND coalesce(shobj_description(d.oid, 'pg_database') = ${REPOSITORY_MARK}, false)
+					`;
+					if (ours) {
+						await transaction.unsafe(`REVOKE ALL ON DATABASE ${id(database)} FROM ${id(login)}`);
+					}
+					return true;
+				});
+			for (let attempt = 0;; attempt++) {
+				try {
+					await this.#terminate(login);
+					if (!await step(false)) return;
+					// What it owns, or was granted, anywhere: a launch acting as itself, or a role of another
+					// database it shares nothing with, can leave either, and either keeps a role.
+					await this.#dropOwned(login);
+					await step(true);
 					return;
 				} catch (error) {
 					// Something it owns came between, or another drop changed the same catalog: once more.
