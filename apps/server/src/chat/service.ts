@@ -41,10 +41,14 @@ import { AI_ACCOUNT_UNCHECKED } from "../ai/account-check";
 import type { AiAccountRefusal } from "../ai/account-check";
 import {
 	aiAccountUncheckedFor,
+	modelNotOfferedFor,
 	ModelsUnreadError,
 	modelsUnreadFor,
 	noAiAccountFor,
 	NoAiAccountTurnError,
+	NoPayerError,
+	PayerRefusedError,
+	signedOutFor,
 } from "../ai/payer";
 import type { Payer } from "../ai/payer";
 import type { ActiveOwnerBinding } from "../agent/active-owner";
@@ -980,6 +984,11 @@ export type Chat = {
 	 * where its session has it later than it is asked to.
 	 */
 	sent?: () => void;
+	/**
+	 * Under `HARNESS=copilot-sdk`, the running turn's payer's GitHub token, which its Copilot calls run
+	 * on. In memory only, never saved, and let go as the turn ends.
+	 */
+	payerToken?: string;
 	/** The document whose orchestration sent the instruction the running turn was started for. */
 	instructedFrom?: string;
 	/**
@@ -1589,6 +1598,11 @@ export type Room = {
 	 * only its owner's turns), asked before the turn's model or anything else: undefined where it can.
 	 */
 	plannerRefusal?: (payer: Payer | undefined) => Error | undefined;
+	/**
+	 * Under `HARNESS=copilot-sdk`, whether Copilot offers `model` to the account of `token`, a turn's
+	 * payer's: undefined where that can't be told, and the turn goes ahead.
+	 */
+	modelOffered?: (token: string, model: string) => Promise<boolean | undefined>;
 	/**
 	 * Whether a person may still edit this document, asked as their message waiting in line is about
 	 * to start its turn: `false` lets it go, saying why. `undefined` where it could not be asked: the
@@ -4432,6 +4446,7 @@ async function repositorySession(
 			// Read as each turn of the session starts: the session serves turns of several people.
 			payer: () => chat.payer,
 			sent: () => chat.sent?.(),
+			...(context.config.harness === "copilot-sdk" ? { payerToken: () => chat.payerToken } : {}),
 		});
 		if (!result.ok) {
 			if (binding.signal.aborted) {
@@ -4669,6 +4684,22 @@ async function namedPayer(
 	return user ? { userId: user.id, handle: user.login } : undefined;
 }
 
+/**
+ * Under `HARNESS=copilot-sdk`, the GitHub token of whoever caused the running turn, which its
+ * Copilot calls run on: from the login it was sent from where that is theirs, else any login of
+ * theirs in this process. A turn nobody caused runs no model (`NoPayerError`), and one whose payer
+ * isn't signed in here runs on nobody else's (`PayerRefusedError`).
+ */
+async function payerToken(context: Room, claimantSessionId: string | undefined): Promise<string> {
+	let payer = context.chat.payer;
+	if (!payer) throw new NoPayerError();
+	let sessions = context.auth.sessions;
+	let own = claimantSessionId ? await sessions.resolve(claimantSessionId) : undefined;
+	let login = own?.user.id === payer.userId ? own : await sessions.forUser(payer.userId);
+	if (!login) throw new PayerRefusedError(signedOutFor(payer.handle));
+	return login.access.token;
+}
+
 /** Run one turn, then start the next of Chopin's own that waited behind it. */
 async function run(
 	context: Room,
@@ -4828,9 +4859,19 @@ async function run(
 			turnController.abort();
 			throw new Error("The turn is no longer authorized.");
 		}
-		// Only a remote Planner's launches are each person's, so only there is a payer looked for.
-		if (context.config.harness === "remote") {
+		// Only a remote Planner's launches and a Copilot SDK Planner's tokens are each person's, so
+		// only there is a payer looked for.
+		let harness = context.config.harness;
+		if (harness === "remote" || harness === "copilot-sdk") {
 			chat.payer ??= await namedPayer(context, about, jobTurn);
+		}
+		if (harness === "copilot-sdk") {
+			let token = chat.payerToken = await payerToken(context, claimantSessionId);
+			// A model the payer's Copilot doesn't offer is refused in their name, not run on another.
+			let model = (await context.modelChoice?.().catch(() => undefined))?.model;
+			if (model && await context.modelOffered?.(token, model) === false) {
+				throw new PayerRefusedError(modelNotOfferedFor(chat.payer!.handle, model));
+			}
 		}
 		// Whether the turn can run at all, and what it runs, before anything is opened, read or taken
 		// for it: a turn refused here leaves the session, its launch and what the room said as they
@@ -5093,6 +5134,7 @@ async function run(
 		chat.answering = undefined;
 		chat.payer = undefined;
 		chat.sent = undefined;
+		chat.payerToken = undefined;
 		chat.instructedFrom = undefined;
 		chat.focus = undefined;
 		chat.readiness = undefined;

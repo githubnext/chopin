@@ -182,6 +182,17 @@ type CopilotCatalog = (
 	operatorModel: string | undefined,
 ) => Promise<Wire.ModelCatalog | undefined>;
 
+/**
+ * Whether Copilot offers `model` to the account of `token`, as a Copilot SDK Planner lists models:
+ * undefined where its list can't be read, or another harness runs.
+ */
+export async function copilotOffers(token: string, model: string): Promise<boolean | undefined> {
+	let copilot = selected as { catalog?: CopilotCatalog } | undefined;
+	if (!copilot?.catalog) return undefined;
+	let listed = await copilot.catalog(token, undefined).catch(() => undefined);
+	return listed ? listed.models.some(entry => entry.id === model) : undefined;
+}
+
 const OWNER_CATALOG_HELD_MS = 60_000;
 /**
  * Each document's Copilot SDK catalog as last read for its Planner owner: when, the read, and once
@@ -270,10 +281,12 @@ export function plannerSteers(channelId: string): boolean {
 /**
  * Whether the document's Planner runs each turn on the AI accounts of the person who caused it, or
  * refuses it: a remote Planner of a Chopin that hands out AI launches, whatever its client offers
- * (one that takes no launches runs only its own person's turns). Such a turn takes no other person's
- * message while it runs.
+ * (one that takes no launches runs only its own person's turns), or a Copilot SDK Planner, which
+ * runs each turn on its payer's GitHub token. Such a turn takes no other person's message while it
+ * runs.
  */
 export function plannerRunsPerPerson(harness: string, channelId: string): boolean {
+	if (harness === "copilot-sdk") return true;
 	return harness === "remote" && attachedLink(channelId)?.perPerson === true;
 }
 

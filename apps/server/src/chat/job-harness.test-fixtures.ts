@@ -30,7 +30,11 @@ export function harness(agent = true, chats: Chat.Chat[], line = queueRows()) {
 	let brokenFrame: string | undefined;
 	let ownerAvailable = true;
 	let expiresAt = new Date(Date.now() + 60 * 60 * 1000);
-	let owner = { access: { token: "gho_test", revision: 1, expiresAt }, session: { expiresAt } };
+	let owner = {
+		access: { token: "gho_test", revision: 1, expiresAt },
+		session: { expiresAt },
+		user: { id: "U_owner", login: "owner" },
+	};
 	let repository = { id: "repo", owner: "owner", name: "repo", defaultBranch: "main" };
 	let context = {
 		chat,
@@ -76,6 +80,13 @@ export function harness(agent = true, chats: Chat.Chat[], line = queueRows()) {
 			},
 			sessions: {
 				resolve: async () => owner,
+				// Each member who sends here is signed in, as a browser's sender always is: a Copilot SDK
+				// turn runs on their own GitHub token.
+				forUser: async (userId: string) => ({
+					...owner,
+					user: { id: userId, login: userId.replace(/^U_/, "") },
+					access: { ...owner.access, token: `gho_${userId}` },
+				}),
 				use: async () => ({
 					authenticated: owner,
 					value: { ...repository, permissions: { push: true, admin: false } },

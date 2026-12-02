@@ -97,6 +97,20 @@ export function plannerOutdatedFor(handle: string): string {
 	return `@${handle}, this machine's Planner needs an update to run your turn on your own account, so it didn't start. Its owner can update it, or you can run it on your own machine.`;
 }
 
+/**
+ * A turn refused under `HARNESS=copilot-sdk` because its payer has no login in this process: their
+ * GitHub sign-in is what its Copilot calls run on.
+ */
+export function signedOutFor(handle: string): string {
+	return `${PLANNER_NAME} answers on the GitHub Copilot of whoever asked, and @${handle} isn't signed in to Chopin now, so it didn't start. @${handle} can sign in again, then try again.`;
+}
+
+/** A turn its payer's AI accounts can't run: it runs on nobody else's, and says so in their name. */
+export class PayerRefusedError extends Error {
+	override name = "PayerRefusedError";
+	readonly code = "no-ai-account" as const;
+}
+
 /** A turn nobody caused, on a link that hands out AI launches: it runs no model (`NO_PAYER`). */
 export class NoPayerError extends Error {
 	override name = "NoPayerError";

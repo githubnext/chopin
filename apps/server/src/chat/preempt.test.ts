@@ -240,7 +240,11 @@ test("a harness that takes no message mid-run still starts the person's turn in 
 	let h = harness();
 	h.context.steers = undefined;
 	h.context.config.harness = "copilot-sdk";
-	let job = Chat.job(h.context, JOB, "job prompt", "session");
+	// A Copilot SDK job runs on the token of whoever's message set it off.
+	let job = Chat.job(h.context, JOB, "job prompt", "session", undefined, {
+		userId: "U_ana",
+		handle: "ana",
+	});
 	await until(() => h.prompts.length === 1);
 	let frames: Frame[] = [];
 	let ask = member("@chopin now?");

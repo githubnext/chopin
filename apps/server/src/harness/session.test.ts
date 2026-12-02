@@ -275,6 +275,23 @@ describe("openPlannerSession", () => {
 		expect(destroyed).toEqual({ sandbox: 1, session: 1, unregistered: 1 });
 	});
 
+	it("gives a Copilot SDK session's model each turn's payer's token, never the Planner owner's", async () => {
+		let { owner, channel, deps } = fixture();
+		let registered: (() => string | undefined) | undefined;
+		deps.registerCredential = (_id, resolve) => {
+			registered = resolve;
+			return () => {};
+		};
+		let payer = "gho_ana";
+		let opened = await openPlannerSession(owner, { ...channel, payerToken: () => payer }, deps);
+		if (!opened.ok) throw new Error("the Planner session did not open");
+		expect(registered?.()).toBe("gho_ana");
+		// The next turn is another person's: the same session runs it on their token.
+		payer = "gho_bo";
+		expect(registered?.()).toBe("gho_bo");
+		await opened.value.destroy();
+	});
+
 	it("returns Unavailable for an invalid owner without allocating a sandbox", async () => {
 		let { owner, channel, deps, destroyed } = fixture();
 		owner.revalidate = async () => false;

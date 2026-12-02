@@ -40,7 +40,7 @@ Always restrict admission on internet-facing deployments and enforce HTTPS acros
 
 ### `copilot-sdk` (default)
 
-Uses each document owner's GitHub App user token and Copilot subscription. `HARNESS_AUTH` accepts `direct` or `ai-gateway` on any host (`auto` is allowed only on loopback `127.0.0.1`, though `copilot-sdk` currently ignores `HARNESS_AUTH` and always uses the owner's GitHub token).
+Runs each turn on the GitHub App user token, and so the Copilot subscription, of the person who caused it (the member who sent the message, or whose action set the turn off), never the document's Planner owner's; see [Whose account each model call runs on](hosted-agent.md#whose-account-each-model-call-runs-on). `HARNESS_AUTH` accepts `direct` or `ai-gateway` on any host (`auto` is allowed only on loopback `127.0.0.1`, though `copilot-sdk` currently ignores `HARNESS_AUTH` and always uses that person's GitHub token).
 
 The Copilot CLI child process receives a clean minimal environment (not your server's tokens). Behind a corporate proxy, explicitly set `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` (upper or lowercase) and any custom CA vars (`NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `SSL_CERT_DIR`) on the Chopin server process so they pass through to the CLI.
 
