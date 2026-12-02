@@ -8,10 +8,11 @@ import { DECISION_SEARCH_LIMIT, DECISION_SEARCH_WORDS } from "@chopin/protocol/d
 
 /**
  * The query's words, lowercased, each once, in the order typed: undefined for a query with none,
- * longer than `DECISION_SEARCH_LIMIT`, or with more than `DECISION_SEARCH_WORDS`.
+ * longer than `DECISION_SEARCH_LIMIT`, with more than `DECISION_SEARCH_WORDS`, or holding a NUL,
+ * which no stored text holds (PostgreSQL's text refuses one).
  */
 export function searchWords(query: string): string[] | undefined {
-	if (query.length > DECISION_SEARCH_LIMIT) return undefined;
+	if (query.length > DECISION_SEARCH_LIMIT || query.includes("\0")) return undefined;
 	let words: string[] = [];
 	for (let word of query.toLowerCase().split(/\s+/)) {
 		if (word && !words.includes(word)) words.push(word);

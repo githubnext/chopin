@@ -453,6 +453,63 @@ export function decisionInboxContract(name: string, factory: StorageFactory) {
 			}
 		});
 
+		test("pages settled cards in one order, ties by card then document, whatever the page size", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { channelId, repositoryId, commit, channel } = await fixture(storage);
+				let documents = [channelId, await channel("Second"), await channel("Third")];
+				for (let document of documents) {
+					await commit(
+						document,
+						sidecar(
+							{ id: "same", status: "discarded", askedAt: 500 },
+							{ id: "a", status: "expired", askedAt: 500 },
+							{ id: "b", status: "cancelled", askedAt: 600 },
+							{ id: "undated", status: "discarded" },
+						),
+					);
+				}
+				let search = (
+					limit: number,
+					after?: { askedAt: number; cardId: string; channelId: string },
+				) =>
+					storage.decisionInbox.history({
+						repositoryIds: [repositoryId],
+						words: ["what"],
+						limit,
+						...(after ? { after } : {}),
+					});
+				let byDocument = [...documents].sort().toReversed();
+				let order = (card: string) => byDocument.map(document => `${document}/${card}`);
+				let all = (await search(50)).map(row => `${row.channel.id}/${row.card.id}`);
+				// Newest asked first, then card id and document id, both descending; undated last.
+				expect(all).toEqual([
+					...order("b"),
+					...order("same"),
+					...order("a"),
+					...order("undated"),
+				]);
+				for (let limit of [1, 2, 5]) {
+					let pages: string[] = [];
+					let after: { askedAt: number; cardId: string; channelId: string } | undefined;
+					while (true) {
+						let page = await search(limit, after);
+						pages.push(...page.map(row => `${row.channel.id}/${row.card.id}`));
+						let last = page.at(-1);
+						if (page.length < limit || !last) break;
+						after = {
+							askedAt: last.card.askedAt ?? -1,
+							cardId: last.card.id,
+							channelId: last.channel.id,
+						};
+					}
+					expect({ limit, pages }).toEqual({ limit, pages: all });
+				}
+			} finally {
+				await storage.close();
+			}
+		});
+
 		test("keeps the settled cards with every way a document's state is written", async () => {
 			let storage = await openedStorage(factory);
 			try {

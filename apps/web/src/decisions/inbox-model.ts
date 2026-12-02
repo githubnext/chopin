@@ -227,7 +227,7 @@ type Filtered =
 
 /** Cards whose title, question, answer, project or document hold every word of the query. */
 export function filterCards<Card extends Filtered>(cards: readonly Card[], query: string): Card[] {
-	let words = query.toLocaleLowerCase().split(/\s+/).filter(Boolean);
+	let words = query.toLowerCase().split(/\s+/).filter(Boolean);
 	if (words.length === 0) return [...cards];
 	return cards.filter(card => {
 		let text = [
@@ -238,21 +238,27 @@ export function filterCards<Card extends Filtered>(cards: readonly Card[], query
 			card.repositoryName,
 			card.documentTitle,
 			card.parent?.title ?? "",
-		].join("\n").toLocaleLowerCase();
+		].join("\n").toLowerCase();
 		return words.every(word => text.includes(word));
 	});
 }
 
+/** The search holds more than past decisions are searched with. */
+export function overSearchLimit(query: string): boolean {
+	let trimmed = query.trim();
+	if (trimmed.length > DECISION_SEARCH_LIMIT) return true;
+	return new Set(trimmed.toLowerCase().split(/\s+/)).size > DECISION_SEARCH_WORDS;
+}
+
 /**
  * What a search of past decisions sends for the filter as typed: the query trimmed, or nothing
- * for one with no words or past what the server takes (`DECISION_SEARCH_LIMIT` characters,
- * `DECISION_SEARCH_WORDS` words).
+ * for one with no words, past what the server takes (`DECISION_SEARCH_LIMIT` characters,
+ * `DECISION_SEARCH_WORDS` words), or holding a NUL, which no decision holds.
  */
 export function historyQuery(query: string): string | undefined {
 	let trimmed = query.trim();
-	if (!trimmed || trimmed.length > DECISION_SEARCH_LIMIT) return undefined;
-	let words = new Set(trimmed.toLowerCase().split(/\s+/));
-	return words.size <= DECISION_SEARCH_WORDS ? trimmed : undefined;
+	if (!trimmed || overSearchLimit(trimmed) || trimmed.includes("\0")) return undefined;
+	return trimmed;
 }
 
 /**

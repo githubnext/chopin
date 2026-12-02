@@ -1,249 +1,13 @@
 import { describe, expect, it } from "bun:test";
 
-import { Admission } from "../auth/admission";
-import { Machines } from "../auth/machines";
-import { Sessions } from "../auth/session";
 import { GitHubError } from "../github/client";
-import { Router } from "../http/router";
-import { MemoryStorage } from "../storage/memory/adapter";
-import { registerDecisionInboxRoutes } from "./inbox-routes";
+import { NOW, nulAnswers, ORIGIN, repository, setup } from "./inbox-routes.test-fixtures";
 
 import type {
 	DecisionHistoryPage,
 	DecisionInboxDocument,
 	DecisionInboxPage,
 } from "@chopin/protocol/decision-inbox";
-import type { HostedAuth } from "../auth/routes";
-import type {
-	GitHub,
-	GitHubTokenGrant,
-	GitHubUser,
-	InstallationPage,
-	Repository,
-	RepositoryPage,
-} from "../github/client";
-import type { JsonValue, Lease } from "../storage/model";
-import type { InboxAnswerInput, InboxAnswerOutcome } from "./inbox-routes";
-import type { InboxCardState } from "./inbox-card";
-
-const NOW = new Date("2026-08-21T12:00:00.000Z");
-const ORIGIN = "https://chopin.test";
-
-class FakeGitHub implements GitHub {
-	repositories = new Map<string, Repository | GitHubError>();
-	authorize(): string {
-		return "https://github.test/authorize";
-	}
-	async exchange(): Promise<GitHubTokenGrant> {
-		return grant();
-	}
-	async refresh(): Promise<GitHubTokenGrant> {
-		return grant();
-	}
-	async user(): Promise<GitHubUser> {
-		return { id: "U_octocat", login: "octocat", avatarUrl: "avatar" };
-	}
-	async organizationMembership() {
-		return undefined;
-	}
-	async installations(): Promise<InstallationPage> {
-		return { installations: [], nextPage: undefined };
-	}
-	async installationRepositories(): Promise<RepositoryPage> {
-		return { repositories: [], nextPage: undefined };
-	}
-	async repository(): Promise<Repository> {
-		throw new Error("not used");
-	}
-	accesses: string[] = [];
-	async repositoryAccess(_token: string, owner: string, name: string) {
-		this.accesses.push(`${owner}/${name}`);
-		let found = this.repositories.get(`${owner}/${name}`);
-		if (found instanceof GitHubError) throw found;
-		return found;
-	}
-	invalidate(): void {}
-}
-
-function grant(): GitHubTokenGrant {
-	return {
-		accessToken: "ghu_user",
-		accessExpiresIn: 28_800,
-		refreshToken: "ghr_user",
-		refreshExpiresIn: 15_897_600,
-	};
-}
-
-function repository(id: string, name: string, access: "pull" | "push" = "push"): Repository {
-	return {
-		id,
-		owner: "octo-org",
-		ownerAvatarUrl: "https://avatars.test/octo-org.png",
-		name,
-		fullName: `octo-org/${name}`,
-		private: true,
-		url: `https://github.test/octo-org/${name}`,
-		defaultBranch: "main",
-		permissions: { pull: true, push: access === "push", admin: false },
-	};
-}
-
-type Card = { id: string; askedAt?: number; status?: string; history?: number; answer?: string };
-
-function definition(id: string): JsonValue {
-	return {
-		questions: [{
-			id: `${id}-q`,
-			header: `${id} header`,
-			question: `What about ${id}?`,
-			multiple: false,
-			options: [{ id: `${id}-o`, label: "Option", description: "" }],
-		}],
-	};
-}
-
-function sidecar(...cards: Card[]): JsonValue {
-	return {
-		questions: cards.map(card => ({
-			id: card.id,
-			status: card.status ?? "open",
-			origin: "planner",
-			...(card.askedAt !== undefined ? { askedAt: card.askedAt } : {}),
-			...(card.answer !== undefined ? { answers: { [`${card.id}-q`]: card.answer } } : {}),
-			history: Array.from({ length: card.history ?? 0 }, () => ({
-				choices: [],
-				owner: "ana",
-				at: 1,
-			})),
-			definition: definition(card.id),
-		})),
-		openQuestions: cards.map(card => ({
-			id: card.id,
-			definition: definition(card.id),
-			model: [],
-			revision: 0,
-		})),
-	};
-}
-
-async function saved(input: InboxAnswerInput): Promise<InboxAnswerOutcome> {
-	return {
-		ok: true,
-		decisionId: input.cardId,
-		resolver: input.resolver,
-		answers: { [`${input.cardId}-q`]: "Option" },
-		channelRevision: 9,
-	};
-}
-
-async function setup() {
-	let storage = new MemoryStorage();
-	await storage.users.put({ id: "U_octocat", login: "octocat", avatarUrl: "avatar", now: NOW });
-	let sessions = new Sessions(storage, true, () => NOW);
-	let issued = await sessions.issue("U_octocat", grant());
-	let github = new FakeGitHub();
-	let config = {
-		origin: ORIGIN,
-		appSlug: "chopin-test",
-		clientId: "client-id",
-		clientSecret: "client-secret",
-		encryptionKey: new Uint8Array(32).fill(4),
-	};
-	let auth: HostedAuth = {
-		config,
-		storage,
-		github,
-		admission: new Admission(config, github, () => NOW.getTime()),
-		sessions,
-		clock: () => NOW,
-		machines: new Machines(storage, () => NOW, { origin: ORIGIN, clientId: "test" }),
-		pairings: {},
-	};
-	let lease = (await storage.leases.acquire("writer", "instance", 60_000)) as Lease;
-	let answers: InboxAnswerInput[] = [];
-	let reads: Array<[string, string]> = [];
-	let answer = saved;
-	let card: InboxCardState | undefined;
-	let router = new Router();
-	registerDecisionInboxRoutes(router, auth, {
-		readCard: async (channelId, cardId) => {
-			reads.push([channelId, cardId]);
-			return card;
-		},
-		answer: input => {
-			answers.push(input);
-			return answer(input);
-		},
-	});
-	let revisions = new Map<string, number>();
-	let document = async (input: {
-		repositoryId: string;
-		name: string;
-		title: string;
-		cards: Card[];
-		parent?: string;
-	}) => {
-		let created = await storage.channels.create({
-			id: crypto.randomUUID(),
-			repositoryId: input.repositoryId,
-			repositoryOwner: "octo-org",
-			repositoryName: input.name,
-			title: input.title,
-			createdBy: "U_octocat",
-			...(input.parent ? { parentChannelId: input.parent } : {}),
-			now: NOW,
-		});
-		let result = await storage.collaboration.commit({
-			channelId: created.id,
-			lease,
-			expectedRevision: revisions.get(created.id) ?? 0,
-			operationId: crypto.randomUUID(),
-			epoch: "epoch",
-			sidecar: sidecar(...input.cards),
-			events: [],
-			now: NOW,
-		});
-		revisions.set(created.id, result.revision);
-		return { ...created, revision: result.revision };
-	};
-	let project = async (repositoryId: string, name: string) =>
-		storage.navigation.addProject({
-			userId: "U_octocat",
-			repositoryId,
-			repositoryOwner: "octo-org",
-			repositoryName: name,
-			now: NOW,
-		});
-	let send = (path: string, init: RequestInit = {}) => {
-		let headers = new Headers(init.headers);
-		headers.set("cookie", issued.cookie.split(";", 1)[0]!);
-		return router.handle(new Request(`${ORIGIN}${path}`, { ...init, headers }));
-	};
-	let post = (path: string, body: unknown, origin = ORIGIN) =>
-		send(path, {
-			method: "POST",
-			headers: { origin, "content-type": "application/json" },
-			body: JSON.stringify(body),
-		});
-	return {
-		router,
-		storage,
-		github,
-		lease,
-		answers,
-		reads,
-		document,
-		project,
-		send,
-		post,
-		setAnswer(next: typeof answer) {
-			answer = next;
-		},
-		setCard(next: InboxCardState | undefined) {
-			card = next;
-		},
-	};
-}
 
 /** Sidebar projects: one the person can push to, one they can only read, and their documents. */
 async function sidebar() {
@@ -547,6 +311,19 @@ describe("decisions inbox routes", () => {
 		) {
 			expect({ path, status: (await context.send(path))?.status }).toEqual({ path, status: 400 });
 		}
+	});
+
+	it("refuses a search or a cursor holding a NUL, and answers the same without it", async () => {
+		let context = await setup();
+		await context.project("R_push", "push");
+		context.github.repositories.set("octo-org/push", repository("R_push", "push"));
+		await context.document({
+			repositoryId: "R_push",
+			name: "push",
+			title: "Settled",
+			cards: [{ id: "s", askedAt: 1, status: "answered", answer: "Yes" }],
+		});
+		expect(Object.values(await nulAnswers(context))).toEqual([400, 400, 400, 400, 200, 200, 200]);
 	});
 
 	it("reads one document's cards, and none of a document it does not list", async () => {

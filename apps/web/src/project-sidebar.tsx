@@ -734,7 +734,7 @@ export function ProjectSidebar(
 
 						{decisionsMode && decisions
 							? (
-								<nav aria-label="Open decisions" className="px-2 py-2" ref={listRef}>
+								<nav aria-label="Decisions" className="px-2 py-2" ref={listRef}>
 									<DecisionFilter onQuery={decisions.onQuery} query={decisions.query} />
 									<DecisionRows
 										cards={filterCards(decisions.cards, decisions.query)}

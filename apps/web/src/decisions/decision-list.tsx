@@ -6,6 +6,7 @@
 
 import { useId, useRef } from "react";
 import { Count } from "@chopin/editor/count";
+import { DECISION_SEARCH_LIMIT, DECISION_SEARCH_WORDS } from "@chopin/protocol/decision-inbox";
 import { CheckIcon, DecisionIcon, DocumentIcon, SearchIcon } from "@chopin/icons";
 import { plainInlineText } from "@chopin/question/react";
 
@@ -238,6 +239,12 @@ function PastRows(
 			<h2 className="project-sidebar-projects-heading decision-rows-heading" id={headingId}>
 				<span>Past decisions</span>
 			</h2>
+			{history.status === "over-limit" && (
+				<p className="decision-rows-status" role="status">
+					Past decisions are searched with up to {DECISION_SEARCH_WORDS} words and{" "}
+					{DECISION_SEARCH_LIMIT} characters.
+				</p>
+			)}
 			{history.status === "loading" && found.length === 0 && (
 				<p className="decision-rows-status" data-loading="" role="status">
 					Searching past decisions…

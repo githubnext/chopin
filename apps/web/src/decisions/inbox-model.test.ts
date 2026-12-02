@@ -13,6 +13,7 @@ import {
 	inboxCards,
 	inboxView,
 	nextAfter,
+	overSearchLimit,
 	pastCards,
 	sendRead,
 	shownRows,
@@ -185,6 +186,17 @@ describe("search", () => {
 		expect(historyQuery(ten)).toBe(ten);
 		expect(historyQuery(`${ten} w10`)).toBeUndefined();
 		expect(historyQuery(`${ten} W0`)).toBe(`${ten} W0`);
+		// No decision holds a NUL; the server refuses one.
+		expect(historyQuery("yes\0no")).toBeUndefined();
+	});
+
+	test("says when a search holds more than past decisions are searched with", () => {
+		let ten = Array.from({ length: 10 }, (_, index) => `w${index}`).join(" ");
+		expect(overSearchLimit(ten)).toBe(false);
+		expect(overSearchLimit(`${ten} w10`)).toBe(true);
+		expect(overSearchLimit("a".repeat(200))).toBe(false);
+		expect(overSearchLimit(` ${"a".repeat(201)} `)).toBe(true);
+		expect(overSearchLimit("")).toBe(false);
 	});
 
 	test("lists a past decision once, and never one the open list holds", () => {

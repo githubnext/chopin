@@ -548,6 +548,7 @@ export function RoomWorkspace(
 		} | undefined
 	>(undefined);
 	let {
+		channel: routeDocument,
 		navigationRevision,
 		onDocumentAction,
 		onDocumentChanged,
@@ -1070,17 +1071,13 @@ export function RoomWorkspace(
 	// Opened from the Decisions inbox at one card (`?decision=<id>`): the Decisions view, at that
 	// card, once the document's decisions are read. A child has no Decisions view; its card is in
 	// its prose. The address is put back without the card, so a reload opens the document plainly.
-	// A later navigation to the address it opened at, as to one of its cards from the Decisions
-	// list's search, opens that card too; one to another document, which this one may still be
-	// drawn under while that one loads, is left to that document.
-	let openedAt = useMemo(() => location.pathname, [room]);
-	let decisionLink = useMemo(
-		() =>
-			location.pathname === openedAt
-				? new URLSearchParams(location.search).get("decision") ?? undefined
-				: undefined,
-		[navigationRevision, openedAt],
-	);
+	// The link is read on each navigation while the route's document is this one, matched by its
+	// identity rather than its address, which canonicalizing, a rename or closing a child rewrite in
+	// place: so a link to a card of the document already open opens it too, and one to another
+	// document, which this one may still be drawn under while that one loads, is left to it.
+	let decisionLink = routeDocument?.id === room
+		? new URLSearchParams(location.search).get("decision") ?? undefined
+		: undefined;
 	let decisionsRead = useSyncExternalStore(
 		questions.subscribe,
 		questions.readinessSnapshot,

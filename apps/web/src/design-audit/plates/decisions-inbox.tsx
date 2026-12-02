@@ -213,7 +213,7 @@ export function DecisionsInboxPlate() {
 	let current = CARDS[1]!;
 	return (
 		<AuditPlate
-			description="The sidebar's Projects and Decisions switch, the open decisions newest first under Today, Yesterday and Earlier (unseen, current, several questions, long titles, Show more, search, loading, error and empty), a search's past decisions under the open ones (answered with the answer chosen, discarded, expired, cancelled, searching, failed), and the inbox's main view with the real Decision card."
+			description="The sidebar's Projects and Decisions switch, the open decisions newest first under Today, Yesterday and Earlier (unseen, current, several questions, long titles, Show more, search, loading, error and empty), a search's past decisions under the open ones (answered with the answer chosen, discarded, expired, cancelled, searching, too long, failed), and the inbox's main view with the real Decision card."
 			item="decisions-inbox"
 			title="Decisions inbox"
 		>
@@ -303,6 +303,16 @@ export function DecisionsInboxPlate() {
 							filter={noop}
 							history={pastDecisions("loading", 1, noop)}
 							query="cadence"
+							total={CARDS.length}
+						/>
+					</div>
+					<div>
+						<StateLabel>Search, too long for past decisions</StateLabel>
+						<Rows
+							cards={[]}
+							filter={noop}
+							history={pastDecisions("over-limit", 1, noop)}
+							query="one two three four five six seven eight nine ten eleven"
 							total={CARDS.length}
 						/>
 					</div>
