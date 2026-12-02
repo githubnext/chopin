@@ -125,11 +125,20 @@ export class RepositoryStores {
 		});
 	}
 
-	/** Ends the login of a document's Planner on a machine Chopin no longer asks to run it. */
+	/**
+	 * Closes the login of a document's Planner on a machine Chopin no longer asks to run it: its role
+	 * goes, with its open sessions, and the login is kept, as one past its deadline is, so a Planner
+	 * still running there when Chopin asks the machine to run the document again gets it back
+	 * unchanged under its running Atomic.
+	 */
 	async withdrawn(machineId: string, documentId: string): Promise<void> {
 		let key = slotKey(machineId, { kind: "planner", documentId });
 		let record = await this.#options.storage.repositoryLogins.bySlot(key);
-		if (record) await this.#serial(record.role, () => this.#dropKept(record.role));
+		if (!record) return;
+		await this.#serial(record.role, async () => {
+			let now = await this.#options.storage.repositoryLogins.get(record.role);
+			if (now?.state === "live") await this.#options.server.dropLogin(now.role);
+		});
 	}
 
 	/** Ends every login a machine holds, as it is revoked or unpaired. */
@@ -331,12 +340,19 @@ export class RepositoryStores {
 			await server.dropLogin(record.role);
 			throw new MachineStoreRefusal("this launch's database login ended");
 		}
+		// A later ask, answered meanwhile, moved the deadline on, and the role this one made after a
+		// drop may have only this ask's: the server gets the later one too.
+		let expiresAt = record.expiresAt;
+		if (now.expiresAt > expiresAt) {
+			expiresAt = now.expiresAt;
+			await server.ensureLogin(record.database, record.role, password, expiresAt);
+		}
 		return {
 			url: server.repositoryLoginUrl(record.database, record.role),
 			password,
 			login: record.role,
-			expiresAt: record.expiresAt.getTime(),
-			validMs: Math.max(record.expiresAt.getTime() - this.#options.clock().getTime(), 0),
+			expiresAt: expiresAt.getTime(),
+			validMs: Math.max(expiresAt.getTime() - this.#options.clock().getTime(), 0),
 		};
 	}
 

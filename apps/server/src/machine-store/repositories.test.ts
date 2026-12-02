@@ -218,19 +218,49 @@ describe("repository database logins", () => {
 		expect(server.logins.has(held.login)).toBe(false);
 	});
 
-	test("end a document's Planner login on a machine Chopin stops asking to run it", async () => {
-		let { server, stores, paired, launch } = await setup();
+	test("close a document's Planner login on a machine Chopin stops asking to run it, and give it back if it asks again", async () => {
+		let { server, stores, paired, launch, now } = await setup();
 		let laptop = await paired();
 		let desktop = await paired();
-		let here = await stores.open(
-			launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" }),
-		);
+		let planner = launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" });
+		let here = await stores.open(planner);
 		let there = await stores.open(
 			launch(desktop.id, "repo-a", { kind: "planner", documentId: "doc-1" }),
 		);
 		await stores.withdrawn(laptop.id, "doc-1");
 		expect(new Set(server.logins.keys())).toEqual(new Set([there.login]));
-		expect(server.logins.has(here.login)).toBe(false);
+		// Moved back before the laptop's Planner heard it was stopped: the same login, under its Atomic.
+		let back = await stores.open(planner);
+		expect(back.login).toBe(here.login);
+		expect(back.password).toBe(here.password);
+		expect(server.admits(here.login, here.password, repositoryStoreName("repo-a"), now())).toBe(
+			true,
+		);
+	});
+
+	test("give the server the latest deadline when an ask made the role again after another moved it on", async () => {
+		let { storage, server, stores, paired, launch, advance, now } = await setup();
+		let laptop = await paired();
+		let planner = launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" });
+		let held = await stores.open(planner);
+		// Another Chopin process, as around a restart.
+		let other = new RepositoryStores({
+			storage,
+			server,
+			key: KEY,
+			clock: now,
+			live: async () => undefined,
+		});
+		server.beforeLogin = async () => {
+			// A later ask is answered first, then Chopin withdraws the Planner and drops the role.
+			advance(MINUTE);
+			await other.open(planner);
+			await other.withdrawn(laptop.id, "doc-1");
+		};
+		let late = await stores.open(planner);
+		let kept = (await storage.repositoryLogins.get(held.login))!;
+		expect(late.expiresAt).toBe(kept.expiresAt.getTime());
+		expect(server.logins.get(held.login)!.validUntil).toEqual(kept.expiresAt);
 	});
 
 	test("sweep away the logins of ended runs, revoked machines and week-old deadlines, and roles nobody keeps", async () => {
