@@ -87,7 +87,8 @@ export type PlanStateOutcome =
 
 /** Why a draft is refused while a build of the plan runs, and what to do. */
 export const PLAN_STATE_BUILDING = "A build of this plan is running, so the plan can't be "
-	+ "converted to a draft until it ends. Stop the build first, or wait for it to finish.";
+	+ "converted to a draft until it ends. Only the person who started the build can stop it, "
+	+ "in Build; otherwise wait for it to finish.";
 
 /**
  * Apply a mark to the plan's current one, in the order the server receives them. A key already
@@ -182,7 +183,9 @@ export const SET_PLAN_STATE_DESCRIPTION = "Mark this document's plan Draft or Re
 	+ "now held: read it again and decide. A member's Convert to draft stands until a member "
 	+ "marks it ready or asks you to in this turn; until then your ready is refused with "
 	+ "`member-draft`. While a build of the plan is queued, starting or running, a draft is "
-	+ "refused with `building` and the plan stays as it is; mark it a draft once the build ends. "
+	+ "refused with `building` and the plan stays as it is. You can't stop a build: only the "
+	+ "person who started it can, so tell the members why if it matters, and mark the plan a "
+	+ "draft once the build ends. "
 	+ "Give each call a new `idempotencyKey`; reuse a key "
 	+ "only to retry that call. `reason` is one plain sentence people see beside the state, such "
 	+ 'as "Writing the formal files" or "Spec and tests are in and published". Mark it ready '

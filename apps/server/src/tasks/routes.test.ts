@@ -201,7 +201,8 @@ test("while a build runs, a member's Convert to draft is refused with why until 
 		expect(await queued.json()).toEqual({
 			error: "building",
 			message: "A build of this plan is running, so the plan can't be converted to a draft until "
-				+ "it ends. Stop the build first, or wait for it to finish.",
+				+ "it ends. Only the person who started the build can stop it, in Build; otherwise wait "
+				+ "for it to finish.",
 		});
 		await tool(context, connection.token, "claim_implementation_build", { id: built.id });
 		await tool(context, connection.token, "report_implementation_build", {

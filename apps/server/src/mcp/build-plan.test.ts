@@ -393,7 +393,8 @@ describe("MCP build_plan and shared build starter", () => {
 			structuredContent: {
 				code: "building",
 				message: "A build of this plan is running, so the plan can't be converted to a draft "
-					+ "until it ends. Stop the build first, or wait for it to finish.",
+					+ "until it ends. Only the person who started the build can stop it, in Build; "
+					+ "otherwise wait for it to finish.",
 			},
 		};
 		expect((await ctx.tool("set_plan_state", draft)).result).toMatchObject(building);
