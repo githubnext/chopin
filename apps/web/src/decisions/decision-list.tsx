@@ -234,7 +234,7 @@ function PastRows(
 	if (history.status === "idle") return null;
 	if (found.length === 0 && history.status === "ready") return null;
 	return (
-		<section aria-labelledby={headingId} className="decision-rows-past">
+		<div aria-labelledby={headingId} className="decision-rows-past" role="group">
 			<h2 className="project-sidebar-projects-heading decision-rows-heading" id={headingId}>
 				<span>Past decisions</span>
 			</h2>
@@ -309,7 +309,7 @@ function PastRows(
 						: "Show more past decisions"}
 				</button>
 			)}
-		</section>
+		</div>
 	);
 }
 

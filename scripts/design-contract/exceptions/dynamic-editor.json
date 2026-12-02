@@ -417,7 +417,7 @@
 				1
 			]
 		],
-		"sourceHash": "2fcbcb8400c0f103893348fbbc65ab570663433a05f7c0489d3188a54d875480"
+		"sourceHash": "65bc8097869e972b81cd56989772dfa2ceaaf965d2d8cc24c17279a23cbf0365"
 	},
 	{
 		"file": "packages/editor/src/widgets/code-view.tsx",
@@ -494,7 +494,7 @@
 				1
 			]
 		],
-		"sourceHash": "2fcbcb8400c0f103893348fbbc65ab570663433a05f7c0489d3188a54d875480"
+		"sourceHash": "65bc8097869e972b81cd56989772dfa2ceaaf965d2d8cc24c17279a23cbf0365"
 	},
 	{
 		"file": "packages/editor/src/resolved-layer.tsx",

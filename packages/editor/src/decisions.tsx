@@ -4,6 +4,10 @@
  * Unanswered cards stay in document order, because the first is where a room
  * resumes its work. Resolved history opens below them so a document with no
  * outstanding questions still shows its decisions.
+ *
+ * Each card collapses to its questions and the answers chosen, and Collapse all
+ * collapses every one, a choice kept for the person in this browser. Collapsed
+ * cards are listed, never stacked in a deck.
  */
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
@@ -12,6 +16,9 @@ import { CheckIcon, DecisionIcon } from "@chopin/icons";
 import { EmptyState, UnfoldSection } from "@chopin/visuals";
 
 import { decisionsDeck } from "./decision-state";
+import { everyCollapsed, isCollapsed, setAll, toggleCard } from "./decision-summary";
+import { CollapseDecision, DecisionSummaryCard } from "./decision-summary-card";
+import { keepCollapsedView, readCollapsedView } from "./decisions-view";
 import { Deck, revealDeckItem } from "./deck";
 import { usePhone } from "./pointer";
 import { useQuestionnaires, useRelations } from "./questionnaires";
@@ -22,6 +29,7 @@ import { labels, QuestionnaireCard } from "./widgets/questionnaire";
 import type { Question } from "@chopin/protocol";
 import type { ReactNode } from "react";
 import type { CardMetaStore } from "./card-meta";
+import type { Collapsed } from "./decision-summary";
 import { MarkdownLine, questionHeading } from "@chopin/question/react";
 import { PLANNER_NAME } from "./people";
 import type { Transport } from "@chopin/question/react";
@@ -242,6 +250,26 @@ export function Decisions(
 	let heading = useRef<HTMLHeadingElement>(null);
 	let focusedQuestionnaire = useRef<HTMLElement | undefined>(undefined);
 	let revealed = useRef<number | undefined>(undefined);
+	let [collapse, setCollapse] = useState<Collapsed>(() => setAll(readCollapsedView(self)));
+	let [collapseFor, setCollapseFor] = useState(self);
+	if (collapseFor !== self) {
+		setCollapseFor(self);
+		setCollapse(setAll(readCollapsedView(self)));
+	}
+	// The card whose toggle was pressed, whose other toggle takes focus once it is drawn.
+	let toggled = useRef<string | undefined>(undefined);
+	let flip = useCallback((id: string) => {
+		toggled.current = id;
+		setCollapse(state => toggleCard(state, id));
+	}, []);
+	useEffect(() => {
+		let id = toggled.current;
+		if (!id) return;
+		toggled.current = undefined;
+		content.current?.querySelector<HTMLElement>(
+			`[data-plan-sidecar-questionnaire="${CSS.escape(id)}"] [data-decision-toggle]`,
+		)?.focus();
+	}, [collapse]);
 	// Leaving the pane should not leave the prose lit. A highlight belongs to
 	// the pointer that asked for it, and a pin to the pane that set it.
 	useEffect(() => () => {
@@ -250,6 +278,14 @@ export function Decisions(
 
 	useEffect(() => {
 		if (!reveal || revealed.current === reveal.token) return;
+		// A card asked for is shown open; this runs again once it is.
+		if (
+			!reveal.resume && isCollapsed(collapse, reveal.widget)
+			&& entries.some(entry => entry.id === reveal.widget)
+		) {
+			setCollapse(state => toggleCard(state, reveal.widget));
+			return;
+		}
 		revealed.current = reveal.token;
 		let id = CSS.escape(reveal.widget);
 		let target = content.current?.querySelector<HTMLElement>(
@@ -263,7 +299,7 @@ export function Decisions(
 			focusTarget.tabIndex = -1;
 			focusTarget.focus({ preventScroll: true });
 		} else heading.current?.focus();
-	}, [entries, metadata, reveal]);
+	}, [collapse, entries, metadata, reveal]);
 
 	// Removing a focused card sends focus to body without a blur event. Remember
 	// the actual card so its removal can hand focus to the remaining work.
@@ -362,8 +398,8 @@ export function Decisions(
 		setSeen(previous => new Set([...previous, ...open]));
 		// `openKey` stands for `open`, which is rebuilt every render.
 	}, [openKey]);
-	// Phones keep the one-pane list and its save bar.
-	let arranged = phone
+	// Phones keep the one-pane list and its save bar, and collapsed cards are listed too.
+	let arranged = phone || collapse.all
 		? { deck: [], answered: [], history: settled.map(entry => entry.id) }
 		: decisionsDeck(
 			pending.map(entry => entry.id),
@@ -379,29 +415,42 @@ export function Decisions(
 	let resolved = listed.length + closing.size;
 	let empty = outstanding === 0 && resolved === 0 && !hasAdditional;
 
-	let question = (entry: QuestionnaireEntry) => (
-		<QuestionnaireCard
-			meta={metadata.get(entry.id)}
-			planner={linking}
-			relations={store.relations(entry.id)}
-			canEdit={canEdit}
-			connected={connected}
-			explore={explore}
-			key={entry.id}
-			motion={questionMotion}
-			onQuestionEnter={question => store.highlight(entry.id, question)}
-			onQuestionLeave={() => store.clear()}
-			onQuestionSelect={question => {
-				if (onShowPlan) onShowPlan(entry.id, question);
-				else store.reveal(entry.id, question);
-			}}
-			places={store.counts(entry.id)}
-			presentation="list"
-			self={self}
-			value={entry.value}
-			wire={wire}
-		/>
-	);
+	let ids = entries.map(entry => entry.id);
+	let allCollapsed = everyCollapsed(collapse, ids);
+	let question = (entry: QuestionnaireEntry) =>
+		isCollapsed(collapse, entry.id)
+			? (
+				<DecisionSummaryCard
+					key={entry.id}
+					onExpand={() => flip(entry.id)}
+					status={entry.value.status === "expired" ? "expired" : status(entry, metadata)}
+					value={entry.value}
+				/>
+			)
+			: (
+				<QuestionnaireCard
+					headControl={<CollapseDecision onCollapse={() => flip(entry.id)} />}
+					meta={metadata.get(entry.id)}
+					planner={linking}
+					relations={store.relations(entry.id)}
+					canEdit={canEdit}
+					connected={connected}
+					explore={explore}
+					key={entry.id}
+					motion={questionMotion}
+					onQuestionEnter={question => store.highlight(entry.id, question)}
+					onQuestionLeave={() => store.clear()}
+					onQuestionSelect={question => {
+						if (onShowPlan) onShowPlan(entry.id, question);
+						else store.reveal(entry.id, question);
+					}}
+					places={store.counts(entry.id)}
+					presentation="list"
+					self={self}
+					value={entry.value}
+					wire={wire}
+				/>
+			);
 
 	let pane = (
 		<div className="plan-decisions" data-phone={phone ? "" : undefined}>
@@ -426,6 +475,20 @@ export function Decisions(
 				ref={content}
 			>
 				{additional}
+				{ids.length > 0 && (
+					<div className="plan-decisions-toolbar">
+						<button
+							className="btn btn-sm btn-ghost"
+							onClick={() => {
+								keepCollapsedView(self, !allCollapsed);
+								setCollapse(setAll(!allCollapsed));
+							}}
+							type="button"
+						>
+							{allCollapsed ? "Expand all" : "Collapse all"}
+						</button>
+					</div>
+				)}
 				{empty
 					? (
 						<>
