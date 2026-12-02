@@ -565,7 +565,10 @@ export async function runWork(
 					name,
 					...options.sandbox.bridge,
 					env: [
-						{ name: "CHOPIN_BRIDGE_ORIGIN", value: options.url },
+						{
+							name: "CHOPIN_BRIDGE_ORIGIN",
+							value: options.sandbox.reached?.(options.url) ?? options.url,
+						},
 						{ name: "CHOPIN_BRIDGE_TOKEN", value: claim.runToken },
 						...(!implementation ? [{ name: "CHOPIN_BRIDGE_ROOT", value: work }] : []),
 						...options.sandbox.guestEnvironment

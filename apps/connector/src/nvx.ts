@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { join, posix, win32 } from "node:path";
+import { loopbackEntry } from "./sandbox-policy";
 
 /**
  * The NVX release this connector runs every agent in: its version and, for each host, the package
@@ -367,6 +368,11 @@ export type VmContext = {
 	hidden?: readonly string[];
 	/** Single host files every guest reads at a guest path of their own (the MCP bridge). */
 	files?: ReadonlyArray<{ host: string; guest: string }>;
+	/**
+	 * The hosts its proxy lets it reach (see `allowedHosts`), by which a URL on the host's loopback in
+	 * its environment is named as the guest reaches it (see `hostLoopbackInGuest`).
+	 */
+	hosts?: readonly string[];
 	/** What it boots with, from the machine's limits as it was admitted (see `resourcePool`). */
 	size: { memoryMib: number; processors: 1 | 2 | 4 | 8 };
 	/** Real paths; the file system's by default. */
@@ -657,14 +663,16 @@ export function vmSpec(launch: VmLaunch, context: VmContext): VmSpec {
 		shares.push({ host: real(file.host), guest: file.guest, mode: "ro" });
 	}
 	// Every host path the guest is told of, in its environment, its command or as its working
-	// directory, is named where the guest has it: no value names a path it doesn't have.
+	// directory, is named where the guest has it: no value names a path it doesn't have. A URL on
+	// the host's loopback its proxy lets it reach is named by the host's name in the guest.
 	let guest = (value: string) => inGuest(value, shares, named, platform) ?? value;
+	let reached = (value: string) => hostLoopbackInGuest(value, context.hosts ?? []);
 	let proxy = `http://10.0.0.1:${context.proxyPort}`;
 	let environment: Record<string, string> = {};
 	for (let [name, value] of Object.entries(launch.env)) {
 		if (value === undefined || /^(https?|all|no)_proxy$/i.test(name)) continue;
 		if (hostOnly(name, platform)) continue;
-		environment[name] = guest(value);
+		environment[name] = reached(guest(value));
 	}
 	let home = launch.agentHome ? guestPath(real(launch.agentHome), platform) : "/tmp/home";
 	if (repository) {
@@ -672,7 +680,7 @@ export function vmSpec(launch: VmLaunch, context: VmContext): VmSpec {
 			CHOPIN_GUEST_REPOSITORY: repository.path,
 			CHOPIN_GUEST_SOURCE: guestPath(real(repository.source), platform),
 			...repository.dissociate ? { CHOPIN_GUEST_DISSOCIATE: "1" } : {},
-			...repository.origin ? { CHOPIN_GUEST_ORIGIN: repository.origin } : {},
+			...repository.origin ? { CHOPIN_GUEST_ORIGIN: reached(repository.origin) } : {},
 			...repository.commit ? { CHOPIN_GUEST_COMMIT: repository.commit } : {},
 			...repository.branch ? { CHOPIN_GUEST_BRANCH: repository.branch } : {},
 		});
@@ -689,8 +697,8 @@ export function vmSpec(launch: VmLaunch, context: VmContext): VmSpec {
 		https_proxy: proxy,
 		http_proxy: proxy,
 		all_proxy: proxy,
-		NO_PROXY: "",
-		no_proxy: "",
+		NO_PROXY: GUEST_NO_PROXY,
+		no_proxy: GUEST_NO_PROXY,
 		NODE_USE_ENV_PROXY: "1",
 		// The guest's user owns none of the shared files: they are the connector's user's, open to it.
 		GIT_CONFIG_COUNT: String(configs + 1),
@@ -747,6 +755,38 @@ export function programAt(command: string[]) {
 /** The guest's address and the gateway the proxy is at. */
 export const GUEST_NETWORK = "10.0.0.2/24";
 export const GATEWAY = "10.0.0.1";
+
+/**
+ * The name a guest reaches the host's own loopback by, as a container reaches its host by
+ * `host.docker.internal`: its image's `/etc/hosts` gives it the gateway's address, and the proxy
+ * takes it to the host's loopback on a port that a loopback entry of its list allows there (the AI
+ * relay; Chopin's origin, its database or an owner's `--sandbox-host` there), and refuses every other.
+ */
+export const HOST_NAME = "host.chopin.internal";
+
+/**
+ * The hosts a guest reaches without the proxy (`NO_PROXY`): its own loopback, where a server it
+ * starts listens (a test's web server, a browser's WebDriver). The proxy is on the host, whose
+ * loopback isn't the guest's, and refuses every request for one.
+ */
+export const GUEST_NO_PROXY = "localhost,127.0.0.1,::1";
+
+/**
+ * `value` with each URL on the host's loopback that `hosts`, the proxy's list, lets a guest reach
+ * there naming the host as the guest reaches it, by {@link HOST_NAME}: in the guest, `localhost` and
+ * `127.0.0.1` are its own. Any other URL is left as it is, one on the guest's own loopback among them.
+ */
+export function hostLoopbackInGuest(value: string, hosts: readonly string[]): string {
+	return value.replace(
+		/\b(https?|wss?):\/\/(localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::(\d{1,5}))?(?![\w.-])/gi,
+		(url, scheme: string, _host: string, port: string | undefined) => {
+			let number = port ? Number(port) : /^(https|wss)$/i.test(scheme) ? 443 : 80;
+			return loopbackEntry(hosts, number)
+				? `${scheme}://${HOST_NAME}${port ? `:${port}` : ""}`
+				: url;
+		},
+	);
+}
 
 /**
  * What a guest prints on its stdout as it starts its workload, before anything of the workload's

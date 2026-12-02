@@ -342,8 +342,37 @@ describe("what a launch's microVM is given", () => {
 		for (let name of ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy"]) {
 			expect(spec.environment[name]).toBe("http://10.0.0.1:41234");
 		}
-		expect(spec.environment.NO_PROXY).toBe("");
 		expect(spec.environment.NODE_USE_ENV_PROXY).toBe("1");
+	});
+
+	test("the guest reaches its own loopback without the proxy, which is on the host's", () => {
+		let spec = vmSpec(launch, CONTEXT);
+		expect(spec.environment.NO_PROXY).toBe("localhost,127.0.0.1,::1");
+		expect(spec.environment.no_proxy).toBe("localhost,127.0.0.1,::1");
+	});
+
+	test("a URL on the host's loopback its proxy allows is named as the guest reaches it, and no other", () => {
+		let spec = vmSpec({
+			...launch,
+			env: {
+				CHOPIN_URL: "http://127.0.0.1:8787",
+				CHOPIN_AI_PROVIDERS: '[{"baseUrl":"http://127.0.0.1:43123/k/anthropic"}]',
+				OWNER_DB: "postgres://chopin@localhost:5432/agents",
+				APP_URL: "http://localhost:3000/",
+				ELSEWHERE: "https://chopin.example.com",
+			},
+		}, {
+			...CONTEXT,
+			hosts: ["chopin.example.com:443", "127.0.0.1:8787", "127.0.0.1:43123", "github.com"],
+		});
+		expect(spec.environment.CHOPIN_URL).toBe("http://host.chopin.internal:8787");
+		expect(spec.environment.CHOPIN_AI_PROVIDERS).toBe(
+			'[{"baseUrl":"http://host.chopin.internal:43123/k/anthropic"}]',
+		);
+		// Not a URL the proxy takes to the host's loopback: the guest's own.
+		expect(spec.environment.OWNER_DB).toBe("postgres://chopin@localhost:5432/agents");
+		expect(spec.environment.APP_URL).toBe("http://localhost:3000/");
+		expect(spec.environment.ELSEWHERE).toBe("https://chopin.example.com");
 	});
 
 	test("a guest boots with the memory and vCPUs it was sized with, and NVX is asked for more than one vCPU only", () => {
@@ -362,8 +391,8 @@ describe("what a launch's microVM is given", () => {
 			env: { HTTPS_PROXY: "http://evil.example:8080", NO_PROXY: "*", no_proxy: "*" },
 		}, CONTEXT);
 		expect(spec.environment.HTTPS_PROXY).toBe("http://10.0.0.1:41234");
-		expect(spec.environment.NO_PROXY).toBe("");
-		expect(spec.environment.no_proxy).toBe("");
+		expect(spec.environment.NO_PROXY).toBe("localhost,127.0.0.1,::1");
+		expect(spec.environment.no_proxy).toBe("localhost,127.0.0.1,::1");
 	});
 
 	test("the environment goes in its file and never on the command line", () => {

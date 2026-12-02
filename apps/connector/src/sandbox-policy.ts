@@ -204,6 +204,36 @@ export function matchingEntries(
 	});
 }
 
+/**
+ * Whether `host` names the loopback of the machine it is said on: `localhost` or a name under it,
+ * 127.0.0.0/8, `::1`, or the unspecified address, which connects there too. In a microVM, that is
+ * the guest's own.
+ */
+export function loopbackName(host: string) {
+	let name = host.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+	let mapped = name.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+	if (mapped) name = mapped[1]!;
+	return name === "localhost" || name.endsWith(".localhost") || /^127\.\d+\.\d+\.\d+$/.test(name)
+		|| name === "0.0.0.0" || name === "::1" || name === "::";
+}
+
+/**
+ * The entry of `hosts` that allows a connection to the host's own loopback on `port`, if one does:
+ * one naming that loopback (the AI relay, a Chopin origin there, or an owner's `localhost:5432`).
+ */
+export function loopbackEntry(hosts: readonly string[], port: number): string | undefined {
+	return hosts.find(entry => {
+		let parsed = parseEntry(entry);
+		return !!parsed && !parsed.host.startsWith("*.") && loopbackName(parsed.host)
+			&& matchingEntries([entry], parsed.host, port).length > 0;
+	});
+}
+
+/** The host an entry names, without its port or an IPv6 address's brackets. */
+export function entryHost(entry: string) {
+	return parseEntry(entry)?.host;
+}
+
 /** The first entry of `hosts` that allows a connection to `host` on `port`, if one does. */
 export function matchingEntry(
 	hosts: readonly string[],

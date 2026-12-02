@@ -162,7 +162,7 @@ export async function openMachineSandbox(options: {
 	/** The images to build, by program (see `machineRecipes`). */
 	recipes: Map<string, ImageRecipe>;
 	output: Output;
-	refused?: (host: string, port: number) => void;
+	refused?: (host: string, port: number, why: string) => void;
 	/** Hears that this machine can't run microVMs any more, and why (see `VmOptions`). */
 	unsupported?: (problem: Unsupported) => void;
 	host?: SupportHost;

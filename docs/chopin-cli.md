@@ -353,6 +353,8 @@ chopin connect --agent atomic \
 
 Host entries accept `host`, `*.host` (subdomains only), or `host:port` (defaulting to ports 80 and 443). Built-in public domains cannot resolve to private/loopback IP addresses, while your Chopin origin and `--sandbox-host` entries may point to private corporate networks.
 
+A microVM's `localhost` and `127.0.0.1` are its own: a server a job starts there (a test server, a WebDriver) answers it without the proxy, and the proxy refuses any request for them. To let jobs reach a service on this machine's loopback, allow its port with `--sandbox-host 127.0.0.1:<port>`; a microVM reaches it as `host.chopin.internal:<port>` (see [Agents in NVX microVMs](nvx-sandbox.md#the-guests-loopback-and-the-hosts)).
+
 | Option                        | What it does                                                                                                        |
 | ----------------------------- | ------------------------------------------------------------------------------------------------------------------- |
 | `--sandbox-host <host>`       | Allow outbound access to an additional host or `host:port` (repeatable).                                            |
@@ -368,7 +370,7 @@ The old `--require-sandbox` and `--no-sandbox` flags have been removed because m
 
 Jobs run using the AI accounts that the requesting person connected in Chopin (see [AI credentials](hosted-agent.md#ai-credentials)), never the machine owner's personal keys or logins:
 
-- **Stand-in tokens via local relay.** Inside the microVM, provider variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `COPILOT_GITHUB_TOKEN`, `CHATGPT_ACCESS_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`) hold random stand-in tokens pointing at `chopin`'s local loopback relay (`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`). The relay attaches the real launch credential in host memory and forwards requests to Chopin's AI proxy. A stand-in token copied out of a microVM is useless.
+- **Stand-in tokens via local relay.** Inside the microVM, provider variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `COPILOT_GITHUB_TOKEN`, `CHATGPT_ACCESS_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`) hold random stand-in tokens pointing at `chopin`'s local loopback relay (`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`), which the microVM reaches through the proxy as `host.chopin.internal`. The relay attaches the real launch credential in host memory and forwards requests to Chopin's AI proxy. A stand-in token copied out of a microVM is useless.
 - **Provider manifest (`CHOPIN_AI_PROVIDERS`).** Chopin also passes a JSON list of all granted providers (`provider`, `baseUrl`, `apiKey`, `keyVariable`, and optional `headers`) so any coding agent can call every connected provider through the relay without hard-coding provider URLs.
 - **Isolated agent state.** Each run gets its own private state folder (`runs/<run>.agent`, setting `ATOMIC_CODING_AGENT_DIR`, `ATOMIC_ACP_DIR`, `COPILOT_HOME`, `CLAUDE_CONFIG_DIR`, and `CODEX_HOME`). For Atomic, `chopin` generates `models.json` pointing at the relay and sets `ATOMIC_MODEL_CATALOG_URL` to Chopin. None of your host config folders (`~/.atomic`, `~/.copilot`, `~/.claude`) are exposed.
 - **Fail-closed when no AI account is connected.** If the requesting user has no Copilot seat or API key configured in Chopin, the job stops immediately with `chopin needs an AI account to run this, so it didn't start. Add one, then start it again.` Your host credentials are never substituted.
@@ -381,14 +383,14 @@ Example `CHOPIN_AI_PROVIDERS` value:
 [
 	{
 		"provider": "github-copilot",
-		"baseUrl": "http://127.0.0.1:43123/…/github-copilot",
+		"baseUrl": "http://host.chopin.internal:43123/…/github-copilot",
 		"apiKey": "chopin_ai_…",
 		"keyVariable": "COPILOT_GITHUB_TOKEN",
 		"headers": { "Copilot-Integration-Id": "vscode-chat" }
 	},
 	{
 		"provider": "anthropic",
-		"baseUrl": "http://127.0.0.1:43123/…/anthropic",
+		"baseUrl": "http://host.chopin.internal:43123/…/anthropic",
 		"apiKey": "chopin_ai_…",
 		"keyVariable": "ANTHROPIC_API_KEY"
 	}

@@ -149,8 +149,12 @@ async function endRefusal(response: Response) {
 	}
 }
 
-/** Starts the relay on loopback. */
-export function startAiRelay(options: { fetch?: typeof fetch } = {}): AiRelay {
+/**
+ * Starts the relay on loopback. The base URLs it hands out name it by `reachedAs`, the name its
+ * agents reach this machine's loopback by (a microVM's `HOST_NAME`, through its proxy), or else by
+ * its loopback address.
+ */
+export function startAiRelay(options: { fetch?: typeof fetch; reachedAs?: string } = {}): AiRelay {
 	let send = options.fetch ?? fetch;
 	let launches = new Map<string, Held>();
 	/**
@@ -280,7 +284,7 @@ export function startAiRelay(options: { fetch?: typeof fetch } = {}): AiRelay {
 				asking: new Map(),
 			};
 			launches.set(key, held);
-			let base = `http://${host}/${key}`;
+			let base = `http://${options.reachedAs ?? "127.0.0.1"}:${server.port}/${key}`;
 			return {
 				baseUrls: Object.fromEntries(
 					providers.map(grant => [grant.provider, `${base}/${grant.provider}`]),
