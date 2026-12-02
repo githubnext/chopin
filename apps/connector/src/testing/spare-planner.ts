@@ -8,7 +8,7 @@ import { createInterface } from "node:readline";
  * that moment; started cold, it records that and waits to be stopped. Every record is a JSON line
  * in CHOPIN_TEST_SPARE_LOG. CHOPIN_TEST_SPARE picks a misbehaviour: `silent` never prints ready,
  * `old` is a command from before spare mode (with no document it exits at once), `crash` exits 4
- * a moment after it printed ready.
+ * a moment after it printed ready, `leave` exits 3 half a second after it was handed a document.
  */
 let log = process.env.CHOPIN_TEST_SPARE_LOG!;
 let mode = process.env.CHOPIN_TEST_SPARE ?? "";
@@ -43,7 +43,12 @@ if (mode === "old" && !process.env.CHOPIN_DOCUMENT) {
 	record({ event: "start", spare: false, env });
 	process.exit(2);
 }
-record({ event: "start", spare, env });
+// Where its Atomic keeps its sessions, as the connector set it up: a database's URL, or none.
+let settings = process.env.ATOMIC_CODING_AGENT_DIR
+		&& existsSync(`${process.env.ATOMIC_CODING_AGENT_DIR}/settings.json`)
+	? JSON.parse(readFileSync(`${process.env.ATOMIC_CODING_AGENT_DIR}/settings.json`, "utf8"))
+	: {};
+record({ event: "start", spare, env, storage: settings.storage?.options?.url ?? null });
 if (spare && mode !== "silent") {
 	process.stdout.write(`chopin-planner-spare: ready ${JSON.stringify({ protocol: 1 })}\n`);
 	if (mode === "crash") setTimeout(() => process.exit(4), 150);
@@ -60,6 +65,7 @@ if (spare) {
 			github: read("CHOPIN_GITHUB_TOKEN_FILE"),
 		});
 		if (message.type === "assign") process.stdout.write("Attached as its Planner.\n");
+		if (message.type === "assign" && mode === "leave") setTimeout(() => process.exit(3), 500);
 		if (message.type === "stop") process.exit(0);
 	});
 	lines.on("close", () => {

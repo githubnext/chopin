@@ -516,7 +516,7 @@ describe("a launch's own login to its repository's database on the connector", (
 			.toBe(true);
 		expect(readFileSync(password, "utf8")).toBe("password-of-a-run-0123456789");
 		// Chopin says the run is over: no more asks.
-		chopin.failing.push(new ConnectorError("run-unknown", "over", 404));
+		chopin.failing.push(new ConnectorError("run-unknown", "over", 409));
 		let before = chopin.asked.length;
 		await Bun.sleep(400);
 		let after = chopin.asked.length;
@@ -557,24 +557,53 @@ describe("a launch's own login to its repository's database on the connector", (
 		expect(chopin.asked).toHaveLength(4);
 	});
 
-	test("hands a spare's login to the document its Planner takes, then asks with the document's credential", async () => {
-		let chopin = repositoryChopin();
+	test("keeps handing a spare's login to its document until Chopin has taken it, whatever credential comes meanwhile", async () => {
+		let spareLogin = `${REPOSITORY_A}_00000000000000aa`;
+		let asked: RepositoryStoreCredential[] = [];
+		let failing: Error[] = [];
+		let held = (expiresIn: number) => ({
+			url: `postgresql://${spareLogin}@db.example.com:5432/${REPOSITORY_A}`,
+			password: "spare-password-0123456789",
+			login: spareLogin,
+			expiresAt: Date.now() + expiresIn,
+			validMs: expiresIn,
+		});
+		let ask = async (_url: string, _token: string, credential: RepositoryStoreCredential) => {
+			asked.push(credential);
+			let failure = failing.shift();
+			if (failure) throw failure;
+			// Only the hand-over, or a planner credential once handed over, gets the spare's login.
+			return held(1_800_000);
+		};
 		let atomic = join(folder(), "spare.agent", "atomic");
 		let store = (await launchStore(
 			await machineStore(),
-			{ spare: "b-spare", repository: "octo/b" },
+			{ spare: "spare-0123456789ab", repository: "octo/a" },
 			atomic,
-			chopin,
+			{ ask, end: async () => {}, retryMs: 20 },
 		)) as LaunchStore;
-		let login = store.login;
-		await store.renew({ planner: "b-planner-1", login });
-		await store.renew({ planner: "b-planner-2" });
-		expect(chopin.asked).toEqual([
-			{ spare: "b-spare", repository: "octo/b" },
-			{ planner: "b-planner-1", login },
-			{ planner: "b-planner-2" },
+		// The hand-over fails for now; the Planner's credential is renewed before it is tried again.
+		failing.push(new TypeError("fetch failed"));
+		await store.renew({ planner: "p-1", login: spareLogin });
+		await store.renew({ planner: "p-2" });
+		await store.renew({ planner: "p-3" });
+		expect(asked).toEqual([
+			{ spare: "spare-0123456789ab", repository: "octo/a" },
+			{ planner: "p-1", login: spareLogin },
+			{ planner: "p-2", login: spareLogin },
+			{ planner: "p-3" },
 		]);
-		expect(store.login).toBe(login);
+		await store.stop();
+	});
+
+	test("ends a login Chopin made in place of the one a running launch holds", async () => {
+		let chopin = repositoryChopin();
+		let atomic = join(folder(), "run.agent", "atomic");
+		let store =
+			(await launchStore(await machineStore(), { run: "a-run" }, atomic, chopin)) as LaunchStore;
+		await store.renew({ run: "a-other" });
+		expect(chopin.ended).toHaveLength(1);
+		expect(chopin.ended[0]).not.toBe(store.login);
 		await store.stop();
 	});
 

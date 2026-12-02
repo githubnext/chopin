@@ -21,6 +21,7 @@ import { servePlanners } from "./planner";
 import { type LaunchGate, launchGate } from "./launch-gate";
 import { type Memory, plannerSpares, READY_LINE, SPARE_BYTES } from "./planner-spare";
 import { git, plannerDisks, plannerSlot, type SpareState } from "./workspace";
+import { AgentStore } from "./machine-store";
 
 /**
  * Spare Planners: one Planner command started ahead per registered checkout's repository, handed a
@@ -66,13 +67,25 @@ async function until(condition: () => Promise<boolean> | boolean, withinMs: numb
  * Chopin with its GitHub App answers them, `github` answering the GitHub token instead where given,
  * and the Chopin token held `mcpMs` first.
  */
-function chopin(options: { github?: (asked: number) => Response; mcpMs?: number } = {}) {
+function chopin(
+	options: {
+		github?: (asked: number) => Response;
+		mcpMs?: number;
+		/** Its answer to a launch asking for its login to its repository's database. */
+		store?: (request: Request) => Promise<Response>;
+		/** Its Planners run on people's AI accounts in Chopin. */
+		ai?: boolean;
+	} = {},
+) {
 	let asked = 0;
 	let server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
 		async fetch(request) {
 			let path = new URL(request.url).pathname;
+			if (path.startsWith("/api/connector/repository-store") && options.store) {
+				return await options.store(request);
+			}
 			if (path === "/api/connector/github-token" && options.github) return options.github(asked++);
 			if (path === "/api/connector/mcp-token" && options.mcpMs) await Bun.sleep(options.mcpMs);
 			let answered = await answerTokens(request);
@@ -82,6 +95,7 @@ function chopin(options: { github?: (asked: number) => Response; mcpMs?: number 
 				return Response.json({
 					token: CREDENTIAL,
 					expiresAt: Date.now() + 15 * 60_000,
+					...(options.ai ? { ai: "chopin" } : {}),
 					// A document named `<name>_<n>` is in `octo-org/<name>`, any other in octo-org/score.
 					document: {
 						id: document,
@@ -124,6 +138,9 @@ async function machine(options: {
 	/** How long each launch's stand-in microVM takes to boot, and who hears it boot. */
 	bootMs?: number;
 	heard?: (event: "boot" | "booted", launch: Launch) => void;
+	/** Spares start on people's AI accounts, keeping their sessions where `agentStore` says. */
+	managed?: boolean;
+	agentStore?: AgentStore;
 }) {
 	let directory = options.directory ?? await mkdtemp(join(scratch, "base-"));
 	let root = options.clone
@@ -179,6 +196,8 @@ async function machine(options: {
 			...(options.gate ? { gate: options.gate } : {}),
 			...(options.burstMs === undefined ? {} : { burstMs: options.burstMs }),
 			...(options.quietMs === undefined ? {} : { quietMs: options.quietMs }),
+			...(options.managed ? { managed: true } : {}),
+			...(options.agentStore ? { agentStore: options.agentStore } : {}),
 		});
 	let serve = (documents: string[], spares: ReturnType<typeof start>, signal = abort.signal) =>
 		servePlanners({
@@ -1229,4 +1248,151 @@ test.skipIf(process.platform === "win32")(
 		}
 	},
 	60_000,
+);
+
+/** A machine's own store, through Chopin at `url`, whose adapter is a stand-in in `directory`. */
+async function machineStore(url: string, directory: string) {
+	let adapter = join(directory, "adapter");
+	await mkdir(adapter, { recursive: true });
+	await writeFile(join(adapter, "postgres.js"), "export default {};\n");
+	return new AgentStore(
+		{ url: "postgresql://m_1@db.example.com:5432/m_1", password: "the-machine-password" },
+		adapter,
+		{ url, machine: MACHINE },
+	);
+}
+
+test.skipIf(process.platform === "win32")(
+	"a spare Chopin refuses its repository's login keeps its sessions on the machine, never in the machine's own database",
+	async () => {
+		let server = chopin({
+			store: async () => Response.json({ error: "repository-forbidden" }, { status: 403 }),
+		});
+		let directory = await mkdtemp(join(scratch, "base-"));
+		let it = await machine({
+			url: server.url,
+			directory,
+			managed: true,
+			agentStore: await machineStore(server.url, directory),
+		});
+		let spares = it.start();
+		try {
+			await until(async () => (await it.events()).some(event => event.event === "start"), 20_000);
+			let [started] = await it.events();
+			expect(started!.storage).toBeNull();
+		} finally {
+			it.abort.abort();
+			await spares.stop();
+			server.stop();
+		}
+	},
+	30_000,
+);
+
+test.skipIf(process.platform === "win32")(
+	"a spare whose repository is refused while Chopin is asked for its login never starts, and its login ends",
+	async () => {
+		let asked = Promise.withResolvers<void>();
+		let answer = Promise.withResolvers<void>();
+		let ended: unknown[] = [];
+		let database = `r_${"e".repeat(40)}`;
+		let login = `${database}_00000000000000ee`;
+		let server = chopin({
+			store: async request => {
+				if (new URL(request.url).pathname.endsWith("/end")) {
+					ended.push(await request.json());
+					return Response.json({ ended: true });
+				}
+				asked.resolve();
+				await answer.promise;
+				return Response.json({
+					url: `postgresql://${login}@db.example.com:5432/${database}`,
+					password: "spare-password",
+					login,
+					expiresAt: Date.now() + 1_800_000,
+					validMs: 1_800_000,
+				});
+			},
+		});
+		let directory = await mkdtemp(join(scratch, "base-"));
+		let it = await machine({
+			url: server.url,
+			directory,
+			managed: true,
+			agentStore: await machineStore(server.url, directory),
+		});
+		let spares = it.start();
+		try {
+			await asked.promise;
+			spares.refused(REPOSITORY);
+			answer.resolve();
+			await until(async () => ended.length > 0, 10_000);
+			expect(ended).toEqual([{ login }]);
+			await Bun.sleep(300);
+			expect((await it.events()).filter(event => event.event === "start")).toEqual([]);
+		} finally {
+			it.abort.abort();
+			await spares.stop();
+			server.stop();
+		}
+	},
+	30_000,
+);
+
+test.skipIf(process.platform === "win32")(
+	"a spare's Planner that exits by itself ends its login and its credential files, as on Windows",
+	async () => {
+		let ended: unknown[] = [];
+		let database = `r_${"f".repeat(40)}`;
+		let login = `${database}_00000000000000ff`;
+		let server = chopin({
+			ai: true,
+			store: async request => {
+				if (new URL(request.url).pathname.endsWith("/end")) {
+					ended.push(await request.json());
+					return Response.json({ ended: true });
+				}
+				return Response.json({
+					url: `postgresql://${login}@db.example.com:5432/${database}`,
+					password: "spare-password",
+					login,
+					expiresAt: Date.now() + 1_800_000,
+					validMs: 1_800_000,
+				});
+			},
+		});
+		let directory = await mkdtemp(join(scratch, "base-"));
+		let it = await machine({
+			url: server.url,
+			directory,
+			mode: "leave",
+			managed: true,
+			agentStore: await machineStore(server.url, directory),
+		});
+		let spares = it.start();
+		let platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+		let serving: Promise<void> | undefined;
+		try {
+			await until(() => it.state() === "ready", 20_000);
+			let [started] = await it.events();
+			expect(started!.storage).toBe(`postgresql://${login}@db.example.com:5432/${database}`);
+			let mcp = started!.env.CHOPIN_MCP_TOKEN_FILE as string;
+			serving = it.serve(["D_1"], spares);
+			await until(async () => (await it.events()).some(event => event.event === "assign"), 20_000);
+			expect(existsSync(mcp)).toBe(true);
+			// On Windows a backend that exited by itself is not stopped again.
+			Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+			await until(() => ended.length > 0, 10_000);
+			Object.defineProperty(process, "platform", platform);
+			expect(ended).toEqual([{ login }]);
+			expect(existsSync(mcp)).toBe(false);
+		} finally {
+			Object.defineProperty(process, "platform", platform);
+			it.abort.abort();
+			await serving;
+			await spares.stop();
+			server.stop();
+		}
+	},
+	40_000,
 );
