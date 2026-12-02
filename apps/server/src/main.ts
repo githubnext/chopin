@@ -119,6 +119,7 @@ import * as JobBrowser from "./jobs/browser";
 import { DocumentDescriptionProjector } from "./jobs/document-description";
 import { documentSummaryDefinition } from "./jobs/document-summary";
 import { versionSummaryDefinition, versionSummaryKey } from "./jobs/version-summary";
+import { jobPayer } from "./jobs/worker-payer";
 import { JobRunner } from "./jobs/runner";
 import { researchAnswerDefinition, researchEvidenceDefinition } from "./jobs/research-workspace";
 import { JobService } from "./jobs/service";
@@ -236,7 +237,7 @@ import type { RepositoryAuthorizer, WatchTopics } from "./socket/decision-watch"
 import type { DocumentSummaryInput } from "./jobs/document-summary";
 import type { JobDefinition } from "./jobs/registry";
 import type { InvestigationPlacement } from "./plan/room";
-import type { ChannelRecord, Lease, PlannerLinkHold } from "./storage/model";
+import type { ChannelRecord, JsonValue, Lease, PlannerLinkHold } from "./storage/model";
 import type { Deleter } from "./channels/deletion";
 import type {
 	AuthorizationResult,
@@ -4212,6 +4213,19 @@ jobRunner = new JobRunner({
 		let binding = await ownerBindings!.resolve(job.channelId);
 		if (!binding) return undefined;
 		let payer = await workerPayer(job);
+		// Where work runs on the accounts of whoever caused it, work nobody can be named for waits,
+		// leaving what it would have written as it was, rather than run on someone else's.
+		if (!payer && plannerRunsPerPerson(config.harness, job.channelId)) {
+			binding.release();
+			if (!unpaidJobs.has(job.id)) {
+				unpaidJobs.add(job.id);
+				console.info(
+					`chopin: ${job.type} job ${job.id} of document ${job.channelId} waits: nobody whose `
+						+ "AI accounts it would run on can be named, so what it writes stays as it was",
+				);
+			}
+			return undefined;
+		}
 		return {
 			credential: {
 				kind: "active-planner",
@@ -4415,14 +4429,27 @@ registerChannelRoutes(router, hostedAuth, {
 	onChannelRestored: restoreChannel,
 	onVersionRestore: restoreDocumentVersion,
 	onVersionSummaries: config.backgroundJobs && config.agent
-		? async (channelId, versions) => {
-			let { job } = await jobService.enqueueScheduler({
+		? async (channelId, versions, by) => {
+			// Where each person's work runs on their own AI accounts, the summaries are written on the
+			// accounts of whoever opened History and asked first; one with none is told so.
+			if (plannerRunsPerPerson(config.harness, channelId) && aiCredentials) {
+				let refusal = await aiAccountRefusal(aiCredentials, by.userId);
+				if (refusal?.code === "no-ai-account") return "no-ai-account";
+			}
+			let { job, repeated } = await jobService.enqueueScheduler({
 				channelId,
 				type: "version-summary",
 				targetKey: "history",
 				idempotencyKey: versionSummaryKey(versions),
 				input: { generatorVersion: 1, versions },
 			});
+			if (!repeated) {
+				historyAskers.set(job.id, by.userId);
+				for (let oldest of historyAskers.keys()) {
+					if (historyAskers.size <= 1_000) break;
+					historyAskers.delete(oldest);
+				}
+			}
 			jobRunner?.wake();
 			// A finished job with the same key will not run again, so its missing rows stay plain.
 			return job.state === "pending" || job.state === "running" ? "pending" : "unavailable";
@@ -4524,17 +4551,20 @@ function catalogLaunchLine(
 		})`;
 }
 
-/**
- * Who asked for a background job's work, whose AI accounts its worker runs on under the remote
- * harness: the person who asked the research turn a research job answers. A document's description
- * and its history's summaries are asked for by nobody, and run no model on a machine there.
- */
-async function workerPayer(job: { id: string; channelId: string; type: string }) {
-	if (job.type !== "research-evidence" && job.type !== "research-answer") return undefined;
-	let turn = await storage.research.findTurnByJob(job.channelId, job.id);
-	let user = turn && await storage.users.get(turn.requestedBy);
-	return user ? { userId: user.id, handle: user.login } : undefined;
+/** Whose AI accounts a background job's worker runs on under the remote harness (`jobPayer`). */
+function workerPayer(job: { id: string; channelId: string; type: string; input: JsonValue }) {
+	return jobPayer(job, {
+		storage,
+		causeOf: (channelId, revision) => summaryCoordinator?.causeOf(channelId, revision),
+		askerOf: id => historyAskers.get(id),
+	});
 }
+
+/** Who opened History and asked first for each summaries job of this process, by its id. */
+let historyAskers = new Map<string, string>();
+
+/** The jobs whose work nobody could be named for, said once each in the log. */
+let unpaidJobs = new Set<string>();
 
 /** The AI launches a Planner session of this process holds now: those its owner still owns. */
 let heldPlannerLaunches = new Set<string>();

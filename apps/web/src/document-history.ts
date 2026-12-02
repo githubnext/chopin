@@ -59,12 +59,13 @@ export const SUMMARIZED_SESSIONS = 20;
 
 /**
  * Asks for summaries of the newest sessions that have none. "pending" means they are being
- * written; "unavailable" that nobody can write them now; "complete" that none were missing.
+ * written; "unavailable" that nobody can write them now, with the reason `no-ai-account` where they
+ * would be written on the asker's AI accounts and they have none; "complete" that none were missing.
  */
 export function requestHistorySummaries(
 	channelId: string,
 	signal?: AbortSignal,
-): Promise<{ state: "pending" | "unavailable" | "complete" }> {
+): Promise<{ state: "pending" | "unavailable" | "complete"; reason?: "no-ai-account" }> {
 	return response(`/api/channels/${encodeURIComponent(channelId)}/version-summaries`, {
 		method: "POST",
 		signal,

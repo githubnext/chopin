@@ -83,6 +83,17 @@
 	font-size: var(--text-xs);
 }
 
+.history-note-link {
+	color: var(--color-brand-ink);
+	font-weight: 500;
+}
+
+.history-note-link:hover {
+	color: var(--color-brand-hover);
+	text-decoration: underline;
+	text-underline-offset: 0.2em;
+}
+
 .history-entries {
 	margin: 0;
 	padding: 0;

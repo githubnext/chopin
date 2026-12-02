@@ -10,6 +10,9 @@ export type SummaryCoordinatorOptions = {
 	completed?: (job: JobView) => Promise<void>;
 };
 
+/** How many revisions' causes are kept, newest last. */
+const MAX_CAUSES = 1_000;
+
 type Pending = {
 	target: DocumentTarget;
 	cancel: () => void;
@@ -23,6 +26,8 @@ export class DocumentSummaryCoordinator {
 	#chains = new Map<string, Promise<void>>();
 	#inflight = new Set<Promise<void>>();
 	#suspended = new Set<string>();
+	/** Who caused each revision scheduled, by document and revision: its description is theirs. */
+	#causes = new Map<string, string>();
 	#closed = false;
 
 	constructor(options: SummaryCoordinatorOptions) {
@@ -33,7 +38,27 @@ export class DocumentSummaryCoordinator {
 		}
 	}
 
+	/**
+	 * Who caused revision `revision` of a document, as a commit this process scheduled said: whose
+	 * AI accounts its description is written on. Undefined for one this process never heard of.
+	 */
+	causeOf(channelId: string, revision: number): string | undefined {
+		return this.#causes.get(`${channelId}\n${revision}`);
+	}
+
+	#remember(target: DocumentTarget): void {
+		if (!target.cause) return;
+		let key = `${target.channelId}\n${target.revision}`;
+		this.#causes.delete(key);
+		this.#causes.set(key, target.cause);
+		for (let oldest of this.#causes.keys()) {
+			if (this.#causes.size <= MAX_CAUSES) break;
+			this.#causes.delete(oldest);
+		}
+	}
+
 	schedule(target: DocumentTarget): void {
+		this.#remember(target);
 		if (this.#closed || this.#suspended.has(target.channelId)) return;
 		let previous = this.#pending.get(target.channelId);
 		if (
@@ -73,6 +98,7 @@ export class DocumentSummaryCoordinator {
 	}
 
 	async enqueueNow(target: DocumentTarget): Promise<void> {
+		this.#remember(target);
 		if (this.#closed || this.#suspended.has(target.channelId)) return;
 		let previous = this.#chains.get(target.channelId) ?? Promise.resolve();
 		let operation = previous.then(async () => {

@@ -4,6 +4,7 @@ import { ulid } from "@chopin/dialect";
 import { $createTextNode, $getRoot, $isParagraphNode } from "lexical";
 import * as Y from "yjs";
 
+import * as Edit from "./edit";
 import * as Room from "./room";
 import * as Service from "./service";
 import { appendEntries, snapshotSeq, takeOut } from "../chat/chronology";
@@ -149,6 +150,29 @@ describe("hosted plan persistence", () => {
 		expect(restored.document.epoch).toBe(epoch);
 		expect(Service.source(restored)).toBe(source);
 		await Service.close(restored);
+	});
+
+	it("says who caused a revision Chopin wrote: the person whose Planner turn wrote it, and nobody outside a turn", async () => {
+		let context = await hosted();
+		let targets: Service.DocumentTarget[] = [];
+		context.backend.onDocumentPersisted = target => targets.push(target);
+		let plan = await Service.open(context.channel.id, context.backend, context.server);
+		let write = async (text: string) => {
+			let outcome = Edit.replace(plan, plan.revision, `# Plan\n\n${text}\n`);
+			if (!outcome.ok || !outcome.mutation) throw new Error("the edit failed");
+			await Service.publish(plan, context.server, plan.id, outcome.mutation);
+		};
+		plan.chat.busy = true;
+		plan.chat.payer = { userId: "U_bo", handle: "bo" };
+		await write("Written in bo's turn.");
+		plan.chat.busy = false;
+		plan.chat.payer = undefined;
+		await write("Written by nobody's turn.");
+		expect(targets.map(target => [target.author, target.cause])).toEqual([
+			[undefined, "U_bo"],
+			[undefined, undefined],
+		]);
+		await Service.close(plan);
 	});
 
 	it("restores sidecar-only transcript changes", async () => {

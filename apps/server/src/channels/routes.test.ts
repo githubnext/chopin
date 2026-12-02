@@ -242,7 +242,13 @@ async function setup(random?: () => number) {
 		clock: () => now.getTime(),
 	});
 	let versionRestores: Array<{ id: string; source: string; author: string }> = [];
-	let summaryRequests: Array<{ id: string; versions: { id: string; sourceHash: string }[] }> = [];
+	let summaryRequests: Array<{
+		id: string;
+		versions: { id: string; sourceHash: string }[];
+		by: { userId: string; handle: string };
+	}> = [];
+	/** What the summaries' writer answers a request with. */
+	let summaries = { answer: "pending" as "pending" | "unavailable" | "no-ai-account" };
 	registerChannelRoutes(router, auth, {
 		renameChannel: async (id, title) => {
 			let opened = await Service.open(id, {
@@ -279,9 +285,9 @@ async function setup(random?: () => number) {
 			restored.push({ id, changed: result.changed });
 			return result;
 		},
-		onVersionSummaries: async (id, versions) => {
-			summaryRequests.push({ id, versions });
-			return "pending";
+		onVersionSummaries: async (id, versions, by) => {
+			summaryRequests.push({ id, versions, by });
+			return summaries.answer;
 		},
 		onVersionRestore: async (id, source, author) => {
 			versionRestores.push({ id, source, author });
@@ -307,6 +313,7 @@ async function setup(random?: () => number) {
 		announced,
 		versionRestores,
 		summaryRequests,
+		summaries,
 		now,
 	};
 }
@@ -1346,9 +1353,11 @@ describe("channel routes", () => {
 			);
 
 		expect(await (await ask())!.json()).toEqual({ state: "pending" });
+		// Asked for whoever opened History, on whose AI accounts they are written.
 		expect(summaryRequests).toEqual([{
 			id: channel.id,
 			versions: [{ id: second!.id, sourceHash: "hash-2" }],
+			by: { userId: "U_octocat", handle: "octocat" },
 		}]);
 		let listed = await (await router.handle(
 			request(`/api/channels/${channel.id}/versions`, cookie),
@@ -1363,6 +1372,27 @@ describe("channel routes", () => {
 		});
 		expect(await (await ask())!.json()).toEqual({ state: "complete" });
 		expect(summaryRequests).toHaveLength(1);
+	});
+
+	it("says summaries that would be written on the asker's AI accounts can't be, for want of one", async () => {
+		let { router, storage, cookie, now, summaries } = await setup();
+		let channel = await createChannel(storage, now, "No account");
+		await storage.versions.record({
+			channelId: channel.id,
+			revision: 1,
+			source: "# Plan\n",
+			sourceHash: "hash-1",
+			now,
+			idleMs: 10 * 60_000,
+		});
+		summaries.answer = "no-ai-account";
+		let asked = await router.handle(
+			request(`/api/channels/${channel.id}/version-summaries`, cookie, {
+				method: "POST",
+				headers: { origin: "https://chopin.test" },
+			}),
+		);
+		expect(await asked!.json()).toEqual({ state: "unavailable", reason: "no-ai-account" });
 	});
 
 	it("restores an earlier session for a writer and refuses everyone else", async () => {

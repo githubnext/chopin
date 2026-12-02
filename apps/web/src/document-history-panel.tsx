@@ -2,6 +2,7 @@ import { AgentFace, Face } from "@chopin/editor/face";
 import { personName, PLANNER_NAME } from "@chopin/editor/people";
 import { StaticPlanEditor } from "@chopin/editor/static";
 import { ArrowLeftIcon, CloseIcon } from "@chopin/icons";
+import { AI_ACCOUNTS_PATH } from "@chopin/protocol/ai-credentials";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
@@ -18,6 +19,7 @@ import {
 	SUMMARIZED_SESSIONS,
 } from "./document-history";
 import { IconButton } from "./icon-button";
+import { navigateTo } from "./chat/navigate";
 
 import "./document-history.css";
 
@@ -84,8 +86,11 @@ export function DocumentHistoryPanel(
 	// Rows show at once; summaries the server has not written yet are asked for when History
 	// opens, shown as skeletons, and filled in as they arrive.
 	let [summarising, setSummarising] = useState(false);
+	// Summaries would be written on this person's AI accounts, and they have none.
+	let [noAccount, setNoAccount] = useState(false);
 	useEffect(() => {
 		let controller = new AbortController();
+		setNoAccount(false);
 		let asked = false;
 		let waitUntil = 0;
 		let poll: number | undefined;
@@ -103,11 +108,13 @@ export function DocumentHistoryPanel(
 					}
 					if (asked) return;
 					asked = true;
-					let state = await requestHistorySummaries(channelId, controller.signal).then(
-						result => result.state,
-						() => "unavailable" as const,
+					let answer = await requestHistorySummaries(channelId, controller.signal).then(
+						result => result,
+						() => ({ state: "unavailable" as const, reason: undefined }),
 					);
-					if (state !== "pending" || controller.signal.aborted) return;
+					if (controller.signal.aborted) return;
+					setNoAccount(answer.reason === "no-ai-account");
+					if (answer.state !== "pending") return;
 					waitUntil = Date.now() + SUMMARY_WAIT_MS;
 					setSummarising(true);
 					poll = window.setInterval(() => void load(), SUMMARY_POLL_MS);
@@ -197,6 +204,25 @@ export function DocumentHistoryPanel(
 					</p>
 				)}
 				{!history && !failed && <p className="history-note">Loading history…</p>}
+				{noAccount && (
+					<p className="history-note">
+						Summaries are written on your AI account. Add one in{" "}
+						<a
+							className="history-note-link"
+							href={AI_ACCOUNTS_PATH}
+							onClick={event => {
+								if (
+									event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey
+									|| event.altKey
+								) return;
+								event.preventDefault();
+								navigateTo(AI_ACCOUNTS_PATH);
+							}}
+						>
+							AI accounts
+						</a>.
+					</p>
+				)}
 				<ol className="history-entries">
 					{entries.map((entry, index) => {
 						let gap = index === 0 ? 0 : historyGap(entries[index - 1]!.at, entry.at);

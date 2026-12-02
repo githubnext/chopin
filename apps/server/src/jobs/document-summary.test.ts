@@ -396,6 +396,21 @@ describe("document summary coordinator", () => {
 		}
 	});
 
+	it("keeps who caused each revision it schedules, whose AI accounts its description is written on", () => {
+		let coordinator = new DocumentSummaryCoordinator({
+			service: {} as never,
+			current: async () => undefined,
+			after: () => () => {},
+		});
+		coordinator.schedule({ ...target("# Plan\n", 2), channelId: "doc", cause: "U_bo" });
+		coordinator.schedule({ ...target("# Plan, again\n", 3), channelId: "doc" });
+		expect(coordinator.causeOf("doc", 2)).toBe("U_bo");
+		// A revision Chopin wrote outside anyone's turn, or one this process never heard of, has none.
+		expect(coordinator.causeOf("doc", 3)).toBeUndefined();
+		expect(coordinator.causeOf("doc", 4)).toBeUndefined();
+		coordinator.close();
+	});
+
 	it("suspends pending and admitted scheduling until resumed", async () => {
 		let current = target();
 		let definition = documentSummaryDefinition({

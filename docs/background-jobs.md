@@ -289,7 +289,7 @@ Add an optional `publish({ job, artifact, commit })` hook only when saving the f
 
 ## Credentials and ownership
 
-- **`credential: "active-planner"`:** reuses the document's existing Planner owner and Copilot entitlement via `ActiveOwnerBindings` without claiming ownership itself. If no valid owner is active, the job pauses as `owner-unavailable`. Before running, Chopin verifies session, credential revision, ownership generation, admission, repository ID, GitHub App installation, write role, and expiry. Stored claim bindings contain only IDs and revisions, never raw tokens.
+- **`credential: "active-planner"`:** reuses the document's existing Planner owner and Copilot entitlement via `ActiveOwnerBindings` without claiming ownership itself. If no valid owner is active, the job pauses as `owner-unavailable`. Before running, Chopin verifies session, credential revision, ownership generation, admission, repository ID, GitHub App installation, write role, and expiry. Stored claim bindings contain only IDs and revisions, never raw tokens. Under `HARNESS=remote`, whose model work runs in the attached client, the credential also names `payer`, whoever caused the work (`jobPayer` in `apps/server/src/jobs/worker-payer.ts`), and the worker's session runs on that person's AI accounts; where the client runs each person's work on their own accounts, a job nobody can be named for waits as `owner-unavailable` (see [Whose account each model call runs on](hosted-agent.md#whose-account-each-model-call-runs-on)).
 - **`credential: "none"`:** skips owner checks. Note that setting `AGENT=off` still disables the entire job runner.
 
 ## Model-backed workers
