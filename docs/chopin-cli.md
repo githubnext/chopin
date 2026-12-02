@@ -223,10 +223,10 @@ chopin status
 Example output:
 
 ```text
-chopin 0.0.59 (connector protocol 8)
+chopin 0.0.60 (connector protocol 8)
 Server:     https://your-chopin-instance.example (saved by chopin connect)
 Machine:    paired as build-box (octocat); Chopin accepts it
-Connector:  running (pid 4242, chopin 0.0.59, the service)
+Connector:  running (pid 4242, chopin 0.0.60, the service)
               Runs up to 2 builds at once (Auto)
 Service:    running (systemd, pid 4242)
             definition: /home/me/.config/systemd/user/chopin.service
