@@ -311,5 +311,24 @@ export function validAllowedEntry(entry: string) {
 	return address === undefined ? validHostEntry(name!) : isIPv6(address) && !loopbackName(address);
 }
 
+/**
+ * The entry the proxy's list takes for `entry`, a `host:port` the connector allows as it runs (the
+ * machine's database): one on this machine's loopback by the address it names (see `hostAddress`),
+ * which a guest reaches only as {@link HOST_NAME} (see `loopbackEntry`), so a database on `::1`
+ * stays there; any other when `validAllowedEntry` takes it; else none.
+ */
+export function allowedEntry(entry: string): string | undefined {
+	let parts = /^(\[[^\]]*\]|[^:]*)(?::(\d{1,5}))?$/.exec(entry);
+	if (parts && loopbackName(parts[1]!)) {
+		let address = hostAddress(parts[1]!);
+		let port = parts[2];
+		if (!address || port !== undefined && (Number(port) < 1 || Number(port) > 65_535)) {
+			return undefined;
+		}
+		return port === undefined ? address : `${address}:${port}`;
+	}
+	return validAllowedEntry(entry) ? entry : undefined;
+}
+
 /** Where the connector keeps the clones it made, in its state directory. */
 export const CLONES = "repos";
