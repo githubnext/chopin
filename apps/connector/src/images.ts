@@ -194,6 +194,39 @@ export function layerGlibcCheck(): string[] {
 	];
 }
 
+/** The control files dpkg keeps for a package in its database's `info` folder, by their suffixes. */
+const CONTROL_FILES = [
+	"list",
+	"md5sums",
+	"conffiles",
+	"shlibs",
+	"symbols",
+	"triggers",
+	"templates",
+	"config",
+	"preinst",
+	"postinst",
+	"prerm",
+	"postrm",
+];
+
+/**
+ * The lines of the build that record the C toolchain in the dpkg database of the layer unpacked at
+ * `$R` as dpkg records what it installs, so `dpkg --audit` finds it whole: each package's status,
+ * and the list and checksums of its files, named `<package>:<arch>` for a `Multi-Arch: same` one.
+ * The layer itself keeps the files of a few `Multi-Arch: same` packages under their bare names,
+ * where dpkg doesn't look for them: they are given the names dpkg reads.
+ */
+export function dpkgRecords(): string[] {
+	let info = '"$R/var/lib/dpkg/info"';
+	return [
+		`for deb in /in/toolchain/*.deb; do dpkg-deb -x "$deb" "$R"; { echo; dpkg-deb -f "$deb" | sed "1a Status: install ok installed"; } >> "$R/var/lib/dpkg/status"; name=$(dpkg-deb -f "$deb" Package); [ "$(dpkg-deb -f "$deb" Multi-Arch)" != same ] || name=$name:$(dpkg-deb -f "$deb" Architecture); dpkg-deb --fsys-tarfile "$deb" | tar -t | sed -e 's,^\\./,/,' -e 's,/$,,' -e 's,^$,/.,' > ${info}/"$name.list"; dpkg-deb --ctrl-tarfile "$deb" | tar -xOf - ./md5sums > ${info}/"$name.md5sums"; done`,
+		`awk 'BEGIN { RS = "" } /(^|\\n)Multi-Arch: same(\\n|$)/ { name = arch = ""; n = split($0, line, "\\n"); for (i = 1; i <= n; i++) { if (line[i] ~ /^Package: /) name = substr(line[i], 10); if (line[i] ~ /^Architecture: /) arch = substr(line[i], 15) } print name, arch }' "$R/var/lib/dpkg/status" | while read -r name arch; do if [ ! -e ${info}/"$name:$arch.list" ] && [ -e ${info}/"$name.list" ]; then for suffix in ${
+			CONTROL_FILES.join(" ")
+		}; do if [ -e ${info}/"$name.$suffix" ]; then mv ${info}/"$name.$suffix" ${info}/"$name:$arch.$suffix"; fi; done; fi; done`,
+	];
+}
+
 /**
  * Why `command` isn't a whole install command, which the build runs as one of its lines: it ends
  * with a continuation or an operator that the next one would finish, or starts a here-document it
@@ -238,7 +271,10 @@ export function installCommands(install: readonly string[]): string[] {
 /**
  * What the build's guest runs, as its user (the layer's `nobody`), on a disk of its own: the release's
  * layer unpacked, Node, git and the CA bundle in `/opt/chopin/agent`, the install, an account for
- * the connector's user, then the new layer written to `/out`, compressed as the release's is.
+ * the connector's user, then the new layer written to `/out`, compressed as the release's is. The
+ * guest runs with umask 000, so the connector can read and remove what it writes in `/out`, and so
+ * the layer keeps its own modes as it is unpacked; all the build makes in the image itself is made
+ * with umask 022, the agent's to read and not to write, but the folders it writes in as it runs.
  */
 export function buildScript(recipe: ImageRecipe, user: GuestUser, uuid: string): string {
 	let root = "/tmp/chopin-image/root";
@@ -248,16 +284,22 @@ export function buildScript(recipe: ImageRecipe, user: GuestUser, uuid: string):
 		"B=/tmp/chopin-image",
 		`R=${root}`,
 		`A=${agent}`,
-		'mkdir -p "$B/tools" "$A/node" "$A/sys" "$A/bin"',
+		'mkdir -p "$B/tools" "$R"',
 		'for deb in /in/tools/*.deb; do dpkg-deb -x "$deb" "$B/tools"; done',
 		'T="$B/tools"',
 		'tools() { LD_LIBRARY_PATH="$T/usr/lib/x86_64-linux-gnu:$T/lib/x86_64-linux-gnu" "$@"; }',
+		// fsck.erofs narrows the layer's modes by the umask of an ordinary user: with the guest's
+		// cleared one, the layer keeps them (its /tmp open to all).
 		'tools "$T/usr/bin/fsck.erofs" --extract="$R" /in/base.erofs',
 		...layerGlibcCheck(),
-		// The C toolchain at its own paths, recorded in the image's dpkg status as apt would record
+		// What the build makes from here on is the agent's to read and not to write: no process in a
+		// guest can replace its programs or its CA bundle. Packages keep their own modes.
+		"umask 022",
+		// The C toolchain at its own paths, recorded in the image's dpkg database as dpkg would record
 		// it, and the links its packages' scripts would make.
-		'for deb in /in/toolchain/*.deb; do dpkg-deb -x "$deb" "$R"; { echo; dpkg-deb -f "$deb" | sed "1a Status: install ok installed"; } >> "$R/var/lib/dpkg/status"; done',
+		...dpkgRecords(),
 		'ln -sf gcc "$R/usr/bin/cc" && ln -sf c89-gcc "$R/usr/bin/c89" && ln -sf c99-gcc "$R/usr/bin/c99" && ln -sf g++ "$R/usr/bin/c++"',
+		'mkdir -p "$A/node" "$A/sys" "$A/bin"',
 		'tar -xzf /in/node.tar.gz --strip-components=1 -C "$A/node"',
 		'for deb in /in/sys/*.deb; do dpkg-deb -x "$deb" "$A/sys"; done',
 		`export PATH="$A/bin:$A/node/bin:$A/sys/usr/bin:$PATH"`,
@@ -272,7 +314,8 @@ export function buildScript(recipe: ImageRecipe, user: GuestUser, uuid: string):
 		"git --version",
 		`echo "agent:x:${user.uid}:${user.gid}:Chopin agent:/home/agent:/bin/sh" >> "$R/etc/passwd"`,
 		`grep -q ":${user.gid}:" "$R/etc/group" || echo "agent:x:${user.gid}:" >> "$R/etc/group"`,
-		'mkdir -p "$R/home/agent"',
+		// The account's home, which nothing in a guest is given as HOME but some read from it.
+		'mkdir -p "$R/home/agent" && chmod 1777 "$R/home/agent"',
 		// Where the guest clones its repositories (`/work`): anyone may make a folder there.
 		'mkdir -p "$R/work" && chmod 1777 "$R/work"',
 		// The guest's git takes the repositories it is given, whoever the host says owns them, for
@@ -281,6 +324,8 @@ export function buildScript(recipe: ImageRecipe, user: GuestUser, uuid: string):
 		// The layer's hosts file is empty: the guest's own loopback by the one name the proxy refuses
 		// for it, and the host's, which it reaches through the proxy (see `HOST_NAME`).
 		`printf '127.0.0.1 localhost\\n::1 localhost\\n${GATEWAY} ${HOST_NAME}\\n' > "$R/etc/hosts"`,
+		// The image in /out, a share, which the connector reads and removes.
+		"umask 000",
 		`tools "$T/usr/bin/mkfs.erofs" -zlz4hc -U ${uuid} --all-root /out/image.erofs "$R"`,
 	].join("\n");
 }
