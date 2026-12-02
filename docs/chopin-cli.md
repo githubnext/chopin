@@ -26,7 +26,7 @@ In Chopin, open **Machines** and click **Add machine**. You have two options:
 
 Copy the generated command and run it from any folder on that machine. The command downloads and installs `chopin`, then immediately runs `chopin connect`. If installation fails, it stops and prints why without running anything further.
 
-Your machine needs **Linux or Windows on x86_64 with hardware virtualization** (KVM on Linux, or Windows Hypervisor Platform on Windows). You do not need to install or sign in to a coding agent on the host machine because `chopin` builds and runs each agent inside its own isolated lightweight virtual machine (an NVX microVM). See [Coding agents](#coding-agents) and [Sandbox](#sandbox). macOS and Arm machines can install `chopin`, but they cannot run Chopin jobs. Your server may also display custom [setup agents](self-hosting.md#setup-agents) with their own install steps.
+Your machine needs **Linux or Windows on x86_64 with hardware virtualization** (KVM or MSHV on Linux, or Windows Hypervisor Platform on Windows). You do not need to install or sign in to a coding agent on the host machine because `chopin` runs every agent, Planner, and build inside its own isolated lightweight Linux virtual machine (an NVX microVM). Windows works as a host, but Windows guests are not supported: builds cannot run or test Windows desktop apps or anything that needs Windows inside the microVM (official Windows guest support may come later). See [Coding agents](#coding-agents) and [Sandbox](#sandbox). macOS and Arm machines can install `chopin`, but they cannot run Chopin jobs. Your server may also display custom [setup agents](self-hosting.md#setup-agents) with their own install steps.
 
 ### Local
 
@@ -425,9 +425,10 @@ Key practical implications:
 
 ### What each system needs
 
-- **Linux (x86_64):** Read/write access to `/dev/kvm` (or `/dev/mshv` on Microsoft Hypervisor). Add yourself to the `kvm` group with `sudo usermod -aG kvm $USER`, then sign out and back in (reboot so a lingering `systemd` user service picks up the new group; avoid restarting `user@$(id -u).service`, which closes all your active sessions). On cloud VMs, pick an instance type that supports nested virtualization.
-- **Windows (x86_64):** Turn on Windows Hypervisor Platform (`Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform`, then restart). Note that Windows microVM support is still in progress; see [Agents in NVX microVMs](nvx-sandbox.md#windows).
-- **macOS and Arm:** Cannot run NVX x86_64 microVMs. `chopin` can install there, but refuses to pair or connect.
+- **Linux host (x86_64):** Read/write access to `/dev/kvm` (or `/dev/mshv` on Microsoft Hypervisor). Add yourself to the `kvm` group with `sudo usermod -aG kvm $USER`, then sign out and back in (reboot so a lingering `systemd` user service picks up the new group; avoid restarting `user@$(id -u).service`, which closes all your active sessions). On cloud VMs, pick an instance type that supports nested virtualization.
+- **Windows host (x86_64):** Turn on Windows Hypervisor Platform (`Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform`, then restart). Windows works as a host for Linux microVMs; see [Agents in NVX microVMs](nvx-sandbox.md#windows) for Windows host details and current verification status.
+- **macOS and Arm hosts:** Cannot run NVX x86_64 microVMs. `chopin` can install there, but refuses to pair or connect.
+- **Guest OS (Linux only):** On every supported host, `chopin` runs every agent, Planner, and build inside an x86_64 Linux microVM. Windows guests are not supported, so builds cannot run or test Windows desktop apps or anything that needs Windows inside the microVM (official Windows guest support may come later).
 
 ### Things to know
 
