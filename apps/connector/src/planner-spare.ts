@@ -682,10 +682,19 @@ export function plannerSpares(options: {
 				{ output: options.output, signal: ended },
 			).catch(() => undefined)
 			: undefined;
+		// Its repository may have been refused, or let go, while Chopin was asked.
+		if (!current()) {
+			free();
+			await stopLaunchStore(store);
+			await removeSlot(slotPath);
+			await releaseDisk();
+			return;
+		}
 		let spare: Spare;
 		try {
 			spare = spawnSpare(
-				{ ...options, values, managed, ...(store ? { agentStore: store } : {}) },
+				// Never the machine's own store in place of one Chopin refused: then none.
+				{ ...options, values, managed, agentStore: store },
 				entry,
 				slotPath,
 				tokens,
@@ -1032,7 +1041,7 @@ function spawnSpare(
 		...plannerGuest(slot, entry.checkout, entry.repository, options.managed, options.sandbox.work),
 	});
 	let hooks: { secrets: () => string[]; stderr?: (text: string) => void } = {
-		secrets: () => options.values,
+		secrets: () => [...options.values, ...options.agentStore?.secrets() ?? []],
 	};
 	let printed = false;
 	let isReady!: (ready: boolean) => void;

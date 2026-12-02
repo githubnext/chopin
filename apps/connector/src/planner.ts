@@ -632,7 +632,8 @@ async function servePlanner(options: {
 						signal: AbortSignal.any([signal, lapsed]),
 						managed: credential.ai === true,
 						booted,
-						...(store ? { agentStore: store } : {}),
+						// Never the machine's own store in place of one Chopin refused: then none.
+						agentStore: store,
 					},
 					credential.token,
 					worktree,
@@ -886,10 +887,15 @@ async function onSpare(
 	await identified;
 	clearTimeout(healthy);
 	await Promise.race([drained, new Promise(resolve => setTimeout(resolve, 500))]);
+	// Its backend is gone, however it went and on every platform: nothing is renewed for it now.
 	if (refused) {
+		await stopLaunchStore(store);
 		await github?.stop();
 		return { kind: "refused", error: refused, tokens, mcp };
 	}
+	await tokens?.stop();
+	await mcp.stop();
+	await stopLaunchStore(store);
 	if (ended.signal.aborted && !signal.aborted) how = (ended.signal.reason as Error).message;
 	let reason = startFailureReason(tail);
 	return {

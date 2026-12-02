@@ -307,7 +307,13 @@ const STORE_START_RETRY_MS = 1_000;
  */
 export class LaunchStore implements SessionStore {
 	#login: RepositoryStoreLogin;
+	/** What the launch shows Chopin now, never with a spare's login: that is `#handing`. */
 	#credential: RepositoryStoreCredential;
+	/**
+	 * A spare's login being handed to the document its Planner took: shown with each ask until one
+	 * that showed it is answered, whatever credential comes meanwhile.
+	 */
+	#handing: string | undefined;
 	#seen: string[];
 	#timer: ReturnType<typeof setTimeout> | undefined;
 	#current: Promise<void> | undefined;
@@ -356,7 +362,12 @@ export class LaunchStore implements SessionStore {
 	 * Planner credential of the document a spare is handed, with the spare's login.
 	 */
 	async renew(credential: RepositoryStoreCredential): Promise<void> {
-		this.#credential = credential;
+		if ("planner" in credential && credential.login) {
+			this.#handing = credential.login;
+			this.#credential = { planner: credential.planner };
+		} else {
+			this.#credential = credential;
+		}
 		await this.#single();
 	}
 
@@ -406,20 +417,33 @@ export class LaunchStore implements SessionStore {
 
 	async #ask(): Promise<void> {
 		let retry = this.options.retryMs ?? STORE_RETRY_MS;
+		let handing = this.#handing;
+		let sent: RepositoryStoreCredential = handing && "planner" in this.#credential
+			? { planner: this.#credential.planner, login: handing }
+			: this.#credential;
 		try {
 			let next = await this.options.ask(
 				this.options.url,
 				this.options.machine,
-				this.#credential,
+				sent,
 				AbortSignal.any([this.#asking.signal, AbortSignal.timeout(STORE_REQUEST_MS)]),
 			);
 			if (this.#stopped) return;
 			if (!next || next.login !== this.#login.login || hostOf(next.url) !== this.host) {
-				// Never another login under a running Atomic: this one lasts until its deadline.
+				// Never another login under a running Atomic: this one lasts until its deadline, and the
+				// one Chopin made instead ends now.
+				if (next && next.login !== this.#login.login) {
+					await this.options.end(
+						this.options.url,
+						this.options.machine,
+						next.login,
+						AbortSignal.timeout(STORE_REQUEST_MS),
+					).catch(() => {});
+				}
 				return;
 			}
-			// After a hand-over, its renewals show the Planner credential alone.
-			if ("login" in this.#credential) this.#credential = { planner: this.#credential.planner };
+			// Handed over: its renewals show the Planner credential alone from now on.
+			if ("login" in sent && this.#handing === handing) this.#handing = undefined;
 			if (next.password !== this.#login.password) this.#seen.push(next.password);
 			this.#login = next;
 			// Atomic reads the password again for each new connection.

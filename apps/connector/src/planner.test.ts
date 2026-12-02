@@ -629,6 +629,72 @@ setInterval(() => {}, 1000);
 );
 
 test.skipIf(process.platform === "win32")(
+	"a Planner Chopin refuses its repository's login keeps its sessions on the machine, never in the machine's own database",
+	async () => {
+		let state = await mkdtemp(join(scratch, "repository-store-refused-"));
+		let adapter = join(state, "adapter");
+		await mkdir(adapter, { recursive: true });
+		await writeFile(join(adapter, "postgres.js"), "export default {};\n");
+		let chopin = serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				let path = new URL(request.url).pathname;
+				if (path === "/api/connector/repository-store") {
+					return Response.json({ error: "repository-forbidden" }, { status: 403 });
+				}
+				return Response.json({
+					token: `chopin_p_${"P".repeat(43)}`,
+					expiresAt: Date.now() + 15 * 60_000,
+					ai: "chopin",
+					document: { id: "D_1", repository: "octo-org/score", url: "http://x" },
+				});
+			},
+		});
+		let root = await checkout();
+		let script = join(state, "backend.ts");
+		let log = join(state, "launches.jsonl");
+		await writeFile(
+			script,
+			`import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+let path = join(process.env.ATOMIC_CODING_AGENT_DIR, "settings.json");
+let settings = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};
+appendFileSync(process.argv[2], JSON.stringify({ storage: settings.storage ?? null }) + "\\n");
+setInterval(() => {}, 1000);
+`,
+		);
+		let abort = new AbortController();
+		let quiet = { write: () => true };
+		let serving = servePlanners({
+			url: `http://127.0.0.1:${chopin.port}`,
+			machine: MACHINE,
+			documents: ["D_1"],
+			command: [process.execPath, script, log],
+			checkouts: checkouts({ directory: state, registered: { "octo-org/score": root } }),
+			directory: state,
+			output: createOutput(quiet, quiet, {}),
+			signal: abort.signal,
+			sandbox: hostSandbox(),
+			agentStore: new AgentStore(
+				{ url: "postgresql://m_1@db.example.com:5432/m_1", password: "the-machine-password" },
+				adapter,
+				{ url: `http://127.0.0.1:${chopin.port}`, machine: MACHINE },
+			),
+		});
+		try {
+			await until(async () => (await entries(log)).length >= 1, 20_000);
+			expect(await entries(log)).toEqual([{ storage: null }]);
+		} finally {
+			abort.abort();
+			await serving;
+			await chopin.stop(true);
+		}
+	},
+	30_000,
+);
+
+test.skipIf(process.platform === "win32")(
 	"a Planner a writer reset in Chopin since its disk was made starts on a new disk, which records that reset",
 	async () => {
 		let state = await mkdtemp(join(scratch, "reset-state-"));
