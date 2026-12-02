@@ -70,8 +70,11 @@ export class FakeMachineStoreServer implements MachineStoreServer {
 	logins = new Map<string, { database: string; password: string; validUntil: Date }>();
 	/** The server's clock, which a lapsed drop reads. */
 	clock = () => new Date();
-	/** Runs once inside the next `ensureLogin`, before it changes anything. */
-	beforeLogin?: () => Promise<void>;
+	/** Run inside the next `ensureLogin`s, one each, before it changes anything. */
+	beforeLogins: Array<() => Promise<void>> = [];
+	set beforeLogin(hook: (() => Promise<void>) | undefined) {
+		if (hook) this.beforeLogins.push(hook);
+	}
 	async provisionRepository(database: string) {
 		this.calls.push(`repository ${database}`);
 		if (this.refuse) throw new MachineStoreRefusal(this.refuse);
@@ -83,9 +86,7 @@ export class FakeMachineStoreServer implements MachineStoreServer {
 		if (!this.repositories.has(database)) {
 			throw new MachineStoreRefusal(`the database ${database} doesn't exist`);
 		}
-		let hook = this.beforeLogin;
-		this.beforeLogin = undefined;
-		await hook?.();
+		await this.beforeLogins.shift()?.();
 		if (this.ending.has(login)) {
 			throw new MachineStoreRefusal("this launch's database login is ending");
 		}
@@ -103,10 +104,11 @@ export class FakeMachineStoreServer implements MachineStoreServer {
 	stuck = new Set<string>();
 	/** Logins a drop for good shut and marked ending, which no ask lets in again. */
 	ending = new Set<string>();
-	async dropLogin(login: string, options: { lapsed?: boolean } = {}) {
+	async dropLogin(login: string, options: { lapsed?: boolean; ending?: boolean } = {}) {
 		this.calls.push(`drop login ${login}${options.lapsed ? " if lapsed" : ""}`);
 		if (this.refuse) throw new MachineStoreRefusal(this.refuse);
 		let kept = this.logins.get(login);
+		if (options.ending && !this.ending.has(login)) return;
 		if (options.lapsed && (!kept || kept.validUntil > this.clock() || this.ending.has(login))) {
 			return;
 		}
@@ -117,13 +119,19 @@ export class FakeMachineStoreServer implements MachineStoreServer {
 		this.logins.delete(login);
 		this.ending.delete(login);
 	}
+	/** Runs once after the next list of logins is read, before it is answered. */
+	afterList?: () => Promise<void>;
 	async repositoryLogins() {
-		return [...this.logins].sort(([a], [b]) => a < b ? -1 : 1)
+		let listed = [...this.logins].sort(([a], [b]) => a < b ? -1 : 1)
 			.map(([login, kept]) => ({
 				login,
 				lapsed: kept.validUntil <= this.clock(),
 				ending: this.ending.has(login),
 			}));
+		let hook = this.afterList;
+		this.afterList = undefined;
+		await hook?.();
+		return listed;
 	}
 	repositoryLoginUrl(database: string, login: string) {
 		return `postgresql://${login}@db.example.com:5432/${database}?sslmode=verify-full`;

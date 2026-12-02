@@ -289,6 +289,53 @@ describe("repository database logins", () => {
 		);
 	});
 
+	test("never drop a role the sweep saw ending that a launch's ask has since made anew", async () => {
+		let { server, stores, paired, launch, advance, now } = await setup();
+		let laptop = await paired();
+		let planner = launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" });
+		let held = await stores.open(planner);
+		advance(LAPSE_GRACE_MS);
+		server.ending.add(held.login);
+		// After the sweep read its list, the drop is finished and the role made anew by an ask.
+		server.afterList = async () => {
+			server.ending.delete(held.login);
+		};
+		await stores.sweep();
+		expect(server.admits(held.login, held.password, repositoryStoreName("repo-a"), now())).toBe(
+			true,
+		);
+	});
+
+	test("check again after giving the server a later deadline, and drop the role if its login ended meanwhile", async () => {
+		let { storage, server, stores, paired, launch, advance, now } = await setup();
+		let laptop = await paired();
+		let planner = launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" });
+		let held = await stores.open(planner);
+		let other = new RepositoryStores({
+			storage,
+			server,
+			key: KEY,
+			clock: now,
+			live: async () => undefined,
+		});
+		// A later ask, in another process, moves the deadline on before this ask's role is made.
+		server.beforeLogin = async () => {
+			advance(MINUTE);
+			let kept = (await storage.repositoryLogins.get(held.login))!;
+			await storage.repositoryLogins.put({
+				...kept,
+				revision: kept.revision + 1,
+				expiresAt: new Date(kept.expiresAt.getTime() + MINUTE),
+			}, kept.revision);
+		};
+		// The machine is revoked just before this ask gives the server that later deadline.
+		server.beforeLogin = async () => {
+			await other.machineEnded(laptop.id);
+		};
+		await expect(stores.open(planner)).rejects.toThrow("ended");
+		expect(server.logins.has(held.login)).toBe(false);
+	});
+
 	test("drop what an ask let in before a withdrawal made, whenever it lands", async () => {
 		let { storage, server, stores, paired, launch, now } = await setup();
 		let laptop = await paired();

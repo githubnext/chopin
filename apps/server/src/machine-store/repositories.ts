@@ -249,7 +249,12 @@ export class RepositoryStores {
 		// Withdrawn, yet the server has its role: an ask let in before made it again and stopped. Or
 		// a drop that began on its role didn't finish, though the login lives on: no ask can let it in
 		// again, so it is finished, and the next ask makes the role anew.
-		if (record.state === "withdrawn" && present || ending) {
+		if (ending) {
+			// Only while it is still ending: a launch's ask may have finished it and made it anew since.
+			await this.#options.server.dropLogin(record.role, { ending: true });
+			return;
+		}
+		if (record.state === "withdrawn" && present) {
 			await this.#options.server.dropLogin(record.role);
 			return;
 		}
@@ -358,8 +363,9 @@ export class RepositoryStores {
 		if (!await launch.current?.()) {
 			throw new MachineStoreRefusal("Chopin no longer runs this launch on this machine");
 		}
-		// The withdrawal's drop of its role may not have finished: it is, before the role is made anew.
-		await this.#options.server.dropLogin(record.role);
+		// The withdrawal's drop of its role may not have finished: it is, before the role is made anew,
+		// and only while it is still ending, never a role another ask has made anew since.
+		await this.#options.server.dropLogin(record.role, { ending: true });
 	}
 
 	/**
@@ -404,17 +410,19 @@ export class RepositoryStores {
 			this.#provisioned.delete(record.database);
 			throw error;
 		}
-		// A drop that came meanwhile marked the login ending, or forgot it, before it dropped the role:
-		// either it dropped the role after this made it, or the role is dropped here.
-		let now = await this.#options.storage.repositoryLogins.get(record.role);
-		if (!now || now.state !== "live" || now.machineId !== record.machineId) {
-			await server.dropLogin(record.role);
-			throw new MachineStoreRefusal("this launch's database login ended");
-		}
-		// A later ask, answered meanwhile, moved the deadline on, and the role this one made after a
-		// drop may have only this ask's: the server gets the later one too.
 		let expiresAt = record.expiresAt;
-		if (now.expiresAt > expiresAt) {
+		for (let attempt = 0;; attempt++) {
+			// A drop that came meanwhile marked the login ending, or forgot it, before it dropped the
+			// role: either it dropped the role after this made it, or the role is dropped here.
+			let now = await this.#options.storage.repositoryLogins.get(record.role);
+			if (!now || now.state !== "live" || now.machineId !== record.machineId) {
+				await server.dropLogin(record.role);
+				throw new MachineStoreRefusal("this launch's database login ended");
+			}
+			if (now.expiresAt <= expiresAt) break;
+			if (attempt >= 3) throw new MachineStoreRefusal("this launch's database login kept changing");
+			// A later ask, answered meanwhile, moved the deadline on, and the role this one made after a
+			// drop may have only this ask's: the server gets the later one too, checked again after.
 			expiresAt = now.expiresAt;
 			await server.ensureLogin(record.database, record.role, password, expiresAt);
 		}
