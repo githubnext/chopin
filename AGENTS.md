@@ -877,7 +877,10 @@ A plan marked a draft, or marked ready on an earlier revision, holds every build
 gate through `planningReadiness`, and `queueBuild` and `queueRebuild` call it
 again inside the locked step that commits the build: put a new build gate there,
 never only in a caller that checks before it commits. A plan never marked builds
-as before. See docs/implementation-lifecycle.md#draft-or-ready-to-build.
+as before. The reverse holds under the same lock: while a build of the plan, a first
+build or a rebuild, is queued, starting or running, `applyPlanState` refuses a draft
+(`building`) whoever asks, so every way to mark the plan goes through it. See
+docs/implementation-lifecycle.md#draft-or-ready-to-build.
 
 Open or reopened decisions never block a build. **Build plan**, **Build** and
 **Retry** go ahead: the coding agent builds on its best judgment, reads each
