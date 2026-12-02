@@ -106,6 +106,7 @@ import type {
 	StoredMachine,
 	StoredMachineDatabase,
 	StoredPlannerLinkHold,
+	StoredRepositoryLogin,
 	StoredWebSession,
 	SummarizeDocumentVersion,
 	SupersedeBackgroundJob,
@@ -593,6 +594,26 @@ export interface MachineDatabaseStore {
 	active(): Promise<StoredMachineDatabase[]>;
 }
 
+/** Launches' logins to their repositories' databases. */
+export interface RepositoryLoginStore {
+	/**
+	 * Keeps a new login unless its slot (`key`) has one, and returns the one kept for the slot;
+	 * missing for no such machine, a conflict for a role another slot keeps.
+	 */
+	claim(record: StoredRepositoryLogin): Promise<StoredRepositoryLogin>;
+	get(role: string): Promise<StoredRepositoryLogin | undefined>;
+	bySlot(key: string): Promise<StoredRepositoryLogin | undefined>;
+	/**
+	 * Replaces the login kept at `revision` (its role kept) with `record`, a later revision; false
+	 * when it changed meanwhile or is gone. A conflict for a slot another login keeps.
+	 */
+	put(record: StoredRepositoryLogin, revision: number): Promise<boolean>;
+	/** False when it isn't kept at `revision`. */
+	delete(role: string, revision: number): Promise<boolean>;
+	/** Every kept login, ordered by role. */
+	list(): Promise<StoredRepositoryLogin[]>;
+}
+
 /**
  * Credentials a paired machine hands to a Planner backend, by digest. A row is written before
  * its credential is handed out, so a process that starts later accepts it while it lasts.
@@ -855,6 +876,7 @@ export interface StorageAdapter {
 	readonly chatThreads: ChatThreadStore;
 	readonly plannerCredentials: PlannerCredentialStore;
 	readonly machineDatabases: MachineDatabaseStore;
+	readonly repositoryLogins: RepositoryLoginStore;
 	readonly aiCredentials: AiCredentialStore;
 	readonly aiPlaceholders: AiPlaceholderStore;
 	readonly copilotAnswers: CopilotAnswerStore;

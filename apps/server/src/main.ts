@@ -56,6 +56,7 @@ import { ActiveOwnerBindings } from "./agent/active-owner";
 import { registerAuthRoutes } from "./auth/routes";
 import { registerExperimentRoutes } from "./experiments/routes";
 import { PostgresMachineStoreServer } from "./machine-store/server";
+import { RepositoryStores } from "./machine-store/repositories";
 import { MachineStores } from "./machine-store/service";
 import { attachmentLimits } from "./attachments/limits";
 import { registerAttachmentRoutes } from "./attachments/routes";
@@ -324,15 +325,44 @@ let accountsChangedAt = new Map<string, number>();
 /** Whether AI launches nothing owns are ended with each sweep: once holds and runs are back. */
 let aiRetiring = false;
 let aiUsage: AiUsage | undefined;
-let machineStores = config.machineStore
+let machineStoreServer = config.machineStore
+	? new PostgresMachineStoreServer(config.machineStore)
+	: undefined;
+let machineStores = config.machineStore && machineStoreServer
 	? new MachineStores({
 		storage,
-		server: new PostgresMachineStoreServer(config.machineStore),
+		server: machineStoreServer,
 		key: config.auth.encryptionKey,
 		clock: () => new Date(),
 		...(config.machineStore.retentionMs === undefined
 			? {}
 			: { retentionMs: config.machineStore.retentionMs }),
+	})
+	: undefined;
+/**
+ * Launches' logins to their repositories' databases on the machine store's server. A run's ends
+ * with the run; a Planner's with its document, its machine's revocation, or a week unrenewed.
+ */
+let repositoryStores = machineStoreServer
+	? new RepositoryStores({
+		storage,
+		server: machineStoreServer,
+		key: config.auth.encryptionKey,
+		clock: () => new Date(),
+		live: async record => {
+			if (record.slot.kind === "run") {
+				try {
+					return await experiments?.runLive(record.slot.runId, record.slot.documentId);
+				} catch {
+					return undefined;
+				}
+			}
+			if (record.slot.kind === "planner") {
+				let channel = await storage.channels.get(record.slot.documentId);
+				if (!channel || channel.archivedAt) return false;
+			}
+			return undefined;
+		},
 	})
 	: undefined;
 /** What a remote Planner client that offered `ai-credentials` hands its sessions' models. */
@@ -2899,6 +2929,7 @@ function drain(graceful: boolean): Promise<void> {
 			})`,
 		);
 		await attempt(() => shutdownHarnesses());
+		await attempt(async () => await repositoryStores?.close());
 		await attempt(async () => await machineStores?.close());
 		await attempt(() => storage.close());
 		if (errors.length > 0) throw new AggregateError(errors, "Chopin shutdown failed.");
@@ -2943,6 +2974,7 @@ function cleanSessions(): void {
 		if (aiRetiring) await aiCredentials?.retire();
 		await aiUsage?.sweep();
 		await machineStores?.sweep();
+		await repositoryStores?.sweep();
 	}).catch(err => {
 		console.error(
 			"chopin: could not delete idle MCP sessions, expired idempotency keys or credentials -",
@@ -3876,7 +3908,13 @@ let hostedAuth = registerAuthRoutes(router, {
 	onSessionRevoked: sessionRevoked,
 	onCredentialsWillRotate: credentialsWillRotate,
 	lease: heldLease,
-	onMachineRevoked: async id => await machineStores?.disable(id),
+	onMachineRevoked: async id => {
+		try {
+			await machineStores?.disable(id);
+		} finally {
+			await repositoryStores?.machineEnded(id);
+		}
+	},
 });
 // A paired machine's Planner backend attaches with a credential from the connector routes.
 let machinePlanners = config.agent && config.harness === "remote"
@@ -3885,6 +3923,7 @@ let machinePlanners = config.agent && config.harness === "remote"
 experiments = registerExperimentRoutes(router, hostedAuth, {
 	ai: () => aiCredentials,
 	...(machineStores ? { machineStores } : {}),
+	...(repositoryStores ? { repositoryStores } : {}),
 	...(config.auth.app ? { app: new GitHubAppClient(config.auth.app) } : {}),
 	planners: machinePlanners,
 	attachments: () => plannerAttachments,

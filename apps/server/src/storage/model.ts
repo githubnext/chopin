@@ -1284,6 +1284,33 @@ export type StoredMachineDatabase = {
 	droppedAt?: Date;
 };
 
+/** What one repository login is for: a Planner of a document, a run, or a repository's spare Planner. */
+export type RepositoryLoginSlot =
+	| { kind: "planner"; documentId: string }
+	| { kind: "run"; documentId: string; runId: string }
+	| { kind: "spare"; spareId: string };
+
+/**
+ * One launch's login to its repository's database, kept from before the role is made until after
+ * it is dropped, so Chopin always finds a role it made, after a restart too. A slot has one login
+ * for as long as it lasts: asking again gets the same role and password, which `ciphertext` seals.
+ */
+export type StoredRepositoryLogin = {
+	role: string;
+	database: string;
+	repositoryId: string;
+	machineId: string;
+	slot: RepositoryLoginSlot;
+	/** `planner:<machine>:<document>`, `run:<run>` or `spare:<machine>:<spare>`: one login each. */
+	key: string;
+	ciphertext: Uint8Array;
+	/** Counts changes from 1: a change is kept only over the revision it read. */
+	revision: number;
+	state: "live" | "dropping";
+	expiresAt: Date;
+	createdAt: Date;
+};
+
 /** A paired machine's Planner credential, known by the digest of its token and never the token. */
 export type PlannerCredential = {
 	/** SHA-256 of the credential. */

@@ -65,5 +65,53 @@ export class FakeMachineStoreServer implements MachineStoreServer {
 		this.dropped.add(role);
 		this.passwords.delete(role);
 	}
+	/** Repositories' databases made, and each launch's login: its database, password and deadline. */
+	repositories = new Set<string>();
+	logins = new Map<string, { database: string; password: string; validUntil: Date }>();
+	/** The server's clock, which a lapsed drop reads. */
+	clock = () => new Date();
+	/** Runs once inside the next `ensureLogin`, before it changes anything. */
+	beforeLogin?: () => Promise<void>;
+	async provisionRepository(database: string) {
+		this.calls.push(`repository ${database}`);
+		if (this.refuse) throw new MachineStoreRefusal(this.refuse);
+		this.repositories.add(database);
+	}
+	async ensureLogin(database: string, login: string, password: string, validUntil: Date) {
+		this.calls.push(`login ${login}`);
+		if (this.refuse) throw new MachineStoreRefusal(this.refuse);
+		if (!this.repositories.has(database)) {
+			throw new MachineStoreRefusal(`the database ${database} doesn't exist`);
+		}
+		let hook = this.beforeLogin;
+		this.beforeLogin = undefined;
+		await hook?.();
+		let kept = this.logins.get(login);
+		this.logins.set(login, {
+			database,
+			password: kept?.password ?? password,
+			validUntil: kept && kept.validUntil > validUntil ? kept.validUntil : validUntil,
+		});
+	}
+	async dropLogin(login: string, options: { lapsed?: boolean } = {}) {
+		this.calls.push(`drop login ${login}${options.lapsed ? " if lapsed" : ""}`);
+		if (this.refuse) throw new MachineStoreRefusal(this.refuse);
+		let kept = this.logins.get(login);
+		if (options.lapsed && kept && kept.validUntil > this.clock()) return;
+		this.logins.delete(login);
+	}
+	async repositoryLogins() {
+		return [...this.logins].sort(([a], [b]) => a < b ? -1 : 1)
+			.map(([login, kept]) => ({ login, lapsed: kept.validUntil <= this.clock() }));
+	}
+	repositoryLoginUrl(database: string, login: string) {
+		return `postgresql://${login}@db.example.com:5432/${database}?sslmode=verify-full`;
+	}
+	/** Whether `login`, with `password`, may connect to `database` at `now`, as the server would say. */
+	admits(login: string, password: string, database: string, now: Date) {
+		let kept = this.logins.get(login);
+		return !!kept && kept.password === password && kept.database === database
+			&& kept.validUntil > now;
+	}
 	async close() {}
 }

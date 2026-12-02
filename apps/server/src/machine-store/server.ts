@@ -1,6 +1,6 @@
 import { SQL } from "bun";
 
-import { quotedIdentifier as id, quotedLiteral, scramVerifier } from "./names";
+import { databaseOfLogin, quotedIdentifier as id, quotedLiteral, scramVerifier } from "./names";
 
 import type { MachineStoreConfig } from "./config";
 
@@ -21,6 +21,30 @@ export interface MachineStoreServer {
 	reaching(roles: readonly string[]): Promise<Map<string, string[]>>;
 	disable(role: string): Promise<void>;
 	drop(role: string): Promise<void>;
+	/**
+	 * Makes a repository's database ready for its launches' logins, once or again: the role it is
+	 * named after, which logs in nowhere and owns its `atomic` schema, and the database, which no
+	 * other role may reach.
+	 */
+	provisionRepository(database: string): Promise<void>;
+	/**
+	 * A launch's login, reaching `database` alone until `validUntil`: made with `password` when the
+	 * server lacks it, else let in again with its deadline moved to `validUntil` if that is later,
+	 * its password kept. Every session it opens acts as the repository's role, so what one launch's
+	 * Atomic makes there the next one can use.
+	 */
+	ensureLogin(database: string, login: string, password: string, validUntil: Date): Promise<void>;
+	/**
+	 * Ends a launch's login: no new session, every open one closed, and the role gone. With `lapsed`,
+	 * only once its deadline has passed on the server's clock, and never one let in again meanwhile.
+	 */
+	dropLogin(login: string, options?: { lapsed?: boolean }): Promise<void>;
+	/**
+	 * Every launch's login Chopin made that the server still has, and whether its deadline has
+	 * passed on the server's clock.
+	 */
+	repositoryLogins(): Promise<{ login: string; lapsed: boolean }[]>;
+	repositoryLoginUrl(database: string, login: string): string;
 	close(): Promise<void>;
 }
 
@@ -31,6 +55,14 @@ export const MANAGED_ROLE_MARK = "chopin:machine-store";
 export const MANAGED_DATABASE_MARK = MANAGED_ROLE_MARK;
 export const CREATING_DATABASE_MARK = `${MANAGED_ROLE_MARK}:creating-database`;
 const ROLE_MARKS = [MANAGED_ROLE_MARK, CREATING_DATABASE_MARK];
+/** A repository's role and database. */
+export const REPOSITORY_MARK = "chopin:repository-store";
+const CREATING_REPOSITORY_MARK = `${REPOSITORY_MARK}:creating-database`;
+const REPOSITORY_MARKS = [REPOSITORY_MARK, CREATING_REPOSITORY_MARK];
+/** A launch's login to its repository's database. */
+export const REPOSITORY_LOGIN_MARK = "chopin:repository-login";
+/** Names the advisory lock each change to a launch's login holds. */
+const LOGIN_LOCK = `${REPOSITORY_LOGIN_MARK}:`;
 const UNREACHABLE_DATABASES = ["postgres", "template1"];
 const REASON_CHARS = 280;
 
@@ -85,6 +117,12 @@ export class PostgresMachineStoreServer implements MachineStoreServer {
 		url.pathname = `/${role}`;
 		let mode = this.#base.searchParams.get("sslmode");
 		if (mode) url.searchParams.set("sslmode", mode);
+		return url.href;
+	}
+
+	repositoryLoginUrl(database: string, login: string): string {
+		let url = new URL(this.loginUrl(login));
+		url.pathname = `/${database}`;
 		return url.href;
 	}
 
@@ -197,6 +235,271 @@ export class PostgresMachineStoreServer implements MachineStoreServer {
 		});
 	}
 
+	async provisionRepository(database: string): Promise<void> {
+		await this.#refusing(() => this.#raced(() => this.#provisionRepository(database)));
+	}
+
+	async #provisionRepository(database: string): Promise<void> {
+		let me = await this.#me();
+		let [existing] = await this.#admin<{ marked: boolean; login: boolean; superuser: boolean }[]>`
+			SELECT coalesce(shobj_description(oid, 'pg_authid') IN ${
+			this.#admin(REPOSITORY_MARKS)
+		}, false)
+				AS marked, rolcanlogin AS login, rolsuper AS superuser
+			FROM pg_roles WHERE rolname = ${database}
+		`;
+		if (!existing) {
+			await this.#admin.begin(async transaction => {
+				await transaction.unsafe(
+					`CREATE ROLE ${id(database)} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE `
+						+ "NOREPLICATION NOBYPASSRLS NOINHERIT",
+				);
+				await transaction.unsafe(
+					`COMMENT ON ROLE ${id(database)} IS ${quotedLiteral(CREATING_REPOSITORY_MARK)}`,
+				);
+			});
+		} else if (!existing.marked || existing.login || existing.superuser) {
+			throw new MachineStoreRefusal(
+				`the existing role ${database} wasn't made by Chopin for a repository, so Chopin won't use it`,
+			);
+		}
+		if (!me.superuser) {
+			await this.#admin.unsafe(`GRANT ${id(database)} TO CURRENT_USER`).catch(() => {});
+		}
+		let found = await this.#repositoryDatabase(database);
+		if (!found) {
+			await this.#admin.unsafe(
+				`COMMENT ON ROLE ${id(database)} IS ${quotedLiteral(CREATING_REPOSITORY_MARK)}`,
+			);
+			await this.#admin.unsafe(`CREATE DATABASE ${id(database)} ALLOW_CONNECTIONS false`);
+			found = { owner: me.name, marked: false, creating: true };
+		}
+		if (found.owner !== me.name) {
+			throw new MachineStoreRefusal(
+				`the database ${database} belongs to ${found.owner}, not to ${me.name}, so Chopin won't use it`,
+			);
+		}
+		if (!found.marked && !found.creating) {
+			throw new MachineStoreRefusal(
+				`the existing database ${database} wasn't made by Chopin, so Chopin won't use it`,
+			);
+		}
+		if (!found.marked) {
+			await this.#admin.unsafe(
+				`COMMENT ON DATABASE ${id(database)} IS ${quotedLiteral(REPOSITORY_MARK)}`,
+			);
+		}
+		await this.#admin.unsafe(
+			`COMMENT ON ROLE ${id(database)} IS ${quotedLiteral(REPOSITORY_MARK)}`,
+		);
+		await this.#admin.unsafe(`REVOKE ALL ON DATABASE ${id(database)} FROM PUBLIC`);
+		let grantees = await this.#admin<{ grantee: string }[]>`
+			SELECT DISTINCT pg_get_userbyid(a.grantee) AS grantee
+			FROM pg_database d, aclexplode(d.datacl) a
+			WHERE d.datname = ${database} AND a.grantee <> 0 AND a.grantee <> d.datdba
+		`;
+		for (let { grantee } of grantees) {
+			if (databaseOfLogin(grantee) !== database) {
+				await this.#admin.unsafe(`REVOKE ALL ON DATABASE ${id(database)} FROM ${id(grantee)}`);
+			}
+		}
+		await this.#admin.unsafe(`ALTER DATABASE ${id(database)} ALLOW_CONNECTIONS true`);
+		let inside = new SQL({
+			url: this.#urlOf(database),
+			...(this.#password ? { password: this.#password } : {}),
+			max: 1,
+			connectionTimeout: 10,
+		});
+		try {
+			await inside.unsafe("REVOKE ALL ON SCHEMA public FROM PUBLIC");
+			await inside.unsafe(
+				`CREATE SCHEMA IF NOT EXISTS ${id(ATOMIC_SCHEMA)} AUTHORIZATION ${id(database)}`,
+			);
+			let [schema] = await inside<{ owner: string }[]>`
+				SELECT pg_get_userbyid(nspowner) AS owner FROM pg_namespace WHERE nspname = ${ATOMIC_SCHEMA}
+			`;
+			if (schema?.owner !== database) {
+				throw new MachineStoreRefusal(
+					`the schema ${ATOMIC_SCHEMA} in ${database} belongs to ${schema?.owner ?? "nobody"}`,
+				);
+			}
+			await this.#searchExtension(inside, database);
+		} finally {
+			await inside.close();
+		}
+	}
+
+	async ensureLogin(
+		database: string,
+		login: string,
+		password: string,
+		validUntil: Date,
+	): Promise<void> {
+		if (databaseOfLogin(login) !== database) {
+			throw new MachineStoreRefusal(`${login} is no login of the database ${database}`);
+		}
+		await this.#refusing(() =>
+			this.#raced(() => this.#ensureLogin(database, login, password, validUntil))
+		);
+	}
+
+	async #ensureLogin(
+		database: string,
+		login: string,
+		password: string,
+		validUntil: Date,
+	): Promise<void> {
+		// Under the login's lock, as a drop is: a drop half done when this comes is undone, its role
+		// let in again, and the drop's last step leaves a role it finds let in alone.
+		let made = await this.#admin.begin(async transaction => {
+			let kept = await this.#lockedLogin(transaction, login);
+			if (kept) {
+				if (!kept.marked) {
+					throw new MachineStoreRefusal(
+						`the existing role ${login} wasn't made by Chopin for a launch, so Chopin won't use it`,
+					);
+				}
+				let until = kept.until && kept.until > validUntil ? kept.until : validUntil;
+				await transaction.unsafe(
+					`ALTER ROLE ${id(login)} LOGIN VALID UNTIL ${quotedLiteral(until.toISOString())}`,
+				);
+				return false;
+			}
+			await transaction.unsafe(
+				`CREATE ROLE ${id(login)} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION `
+					+ `NOBYPASSRLS NOINHERIT PASSWORD ${quotedLiteral(scramVerifier(password))} `
+					+ `VALID UNTIL ${quotedLiteral(validUntil.toISOString())}`,
+			);
+			await transaction.unsafe(
+				`COMMENT ON ROLE ${id(login)} IS ${quotedLiteral(REPOSITORY_LOGIN_MARK)}`,
+			);
+			await transaction.unsafe(`GRANT ${id(database)} TO ${id(login)}`);
+			await transaction.unsafe(`ALTER ROLE ${id(login)} SET role = ${quotedLiteral(database)}`);
+			await transaction.unsafe(`GRANT CONNECT ON DATABASE ${id(database)} TO ${id(login)}`);
+			return true;
+		});
+		if (!made) return;
+		try {
+			let [who] = await this.#connectAs(login, password, database);
+			if (who?.name !== database) {
+				throw new MachineStoreRefusal(`a login as ${login} acted as ${who?.name}, not ${database}`);
+			}
+			let elsewhere = await this.#reachableBeside(login, database);
+			for (let name of elsewhere) {
+				await this.#admin.unsafe(`REVOKE CONNECT ON DATABASE ${id(name)} FROM PUBLIC`);
+			}
+			elsewhere = await this.#reachableBeside(login, database);
+			if (elsewhere.length) {
+				throw new MachineStoreRefusal(
+					`a launch's login could reach the ${databasesNamed(elsewhere)}; revoke CONNECT on `
+						+ `${elsewhere.length > 1 ? "them" : "it"} from PUBLIC as its owner`,
+				);
+			}
+		} catch (error) {
+			await this.dropLogin(login).catch(() => {});
+			if (error instanceof MachineStoreRefusal) throw error;
+			throw new MachineStoreRefusal(
+				`a launch couldn't connect to its repository's database: ${this.#reason(error)}`,
+			);
+		}
+	}
+
+	async dropLogin(login: string, options: { lapsed?: boolean } = {}): Promise<void> {
+		await this.#refusing(async () => {
+			// Shut first, so no session starts while the open ones are closed.
+			let shut = await this.#admin.begin(async transaction => {
+				let kept = await this.#lockedLogin(transaction, login);
+				if (!kept?.marked || options.lapsed && !kept.lapsed) return false;
+				await transaction.unsafe(`ALTER ROLE ${id(login)} NOLOGIN`);
+				return true;
+			});
+			if (!shut) return;
+			await this.#terminate(login);
+			let database = databaseOfLogin(login);
+			let revoke = database && await this.#repositoryDatabase(database);
+			await this.#admin.begin(async transaction => {
+				let kept = await this.#lockedLogin(transaction, login);
+				// Let in again meanwhile by a launch asking for it: it stays.
+				if (!kept?.marked || kept.login) return;
+				if (revoke) {
+					await transaction.unsafe(`REVOKE ALL ON DATABASE ${id(database!)} FROM ${id(login)}`);
+				}
+				await transaction.unsafe(`DROP ROLE ${id(login)}`);
+			});
+		});
+	}
+
+	/**
+	 * A launch's login as the server has it, read under a lock of its own held to the end of
+	 * `transaction`, which every change to the login takes, whichever Chopin process makes it.
+	 */
+	async #lockedLogin(transaction: SQL, login: string) {
+		await transaction`SELECT pg_advisory_xact_lock(hashtextextended(${`${LOGIN_LOCK}${login}`}, 0))`;
+		let [kept] = await transaction<
+			{ marked: boolean; login: boolean; until: Date | null; lapsed: boolean }[]
+		>`
+			SELECT coalesce(shobj_description(oid, 'pg_authid') = ${REPOSITORY_LOGIN_MARK}, false) AS marked,
+				rolcanlogin AS login, rolvaliduntil AS until,
+				coalesce(rolvaliduntil <= now(), false) AS lapsed
+			FROM pg_roles WHERE rolname = ${login}
+		`;
+		return kept && { ...kept, until: kept.until && new Date(kept.until) };
+	}
+
+	repositoryLogins(): Promise<{ login: string; lapsed: boolean }[]> {
+		return this.#refusing(async () =>
+			await this.#admin<{ login: string; lapsed: boolean }[]>`
+				SELECT rolname AS login, coalesce(rolvaliduntil <= now(), false) AS lapsed FROM pg_roles
+				WHERE coalesce(shobj_description(oid, 'pg_authid') = ${REPOSITORY_LOGIN_MARK}, false)
+				ORDER BY rolname
+			`
+		);
+	}
+
+	/** The databases but its own a launch's login could connect to, as `#reachable` reads them. */
+	async #reachableBeside(login: string, database: string) {
+		return (await this.#reachable(login)).filter(name => name !== database);
+	}
+
+	async #repositoryDatabase(database: string) {
+		let [found] = await this.#admin<{ owner: string; marked: boolean; creating: boolean }[]>`
+			SELECT pg_get_userbyid(d.datdba) AS owner,
+				coalesce(shobj_description(d.oid, 'pg_database') = ${REPOSITORY_MARK}, false) AS marked,
+				coalesce((
+					SELECT shobj_description(r.oid, 'pg_authid') = ${CREATING_REPOSITORY_MARK}
+					FROM pg_roles r WHERE r.rolname = d.datname
+				), false) AS creating
+			FROM pg_database d WHERE d.datname = ${database}
+		`;
+		return found;
+	}
+
+	/**
+	 * The extension Atomic's session search indexes with, which its own role can't add, in a schema
+	 * the administrator alone can write, as its script runs with elevated rights.
+	 */
+	async #searchExtension(inside: SQL, role: string) {
+		await inside.unsafe(`CREATE SCHEMA IF NOT EXISTS ${id(EXTENSION_SCHEMA)}`);
+		let [extensions] = await inside<{ ours: boolean }[]>`
+			SELECT nspowner = (SELECT oid FROM pg_roles WHERE rolname = current_user) AND NOT EXISTS (
+				SELECT 1 FROM aclexplode(nspacl) a WHERE a.privilege_type = 'CREATE' AND a.grantee <> nspowner
+			) AS ours
+			FROM pg_namespace WHERE nspname = ${EXTENSION_SCHEMA}
+		`;
+		if (!extensions?.ours) return;
+		await inside.unsafe(`GRANT USAGE ON SCHEMA ${id(EXTENSION_SCHEMA)} TO ${id(role)}`);
+		await inside.unsafe(`CREATE EXTENSION IF NOT EXISTS pg_trgm SCHEMA ${id(EXTENSION_SCHEMA)}`)
+			.catch(
+				error => {
+					console.warn(
+						`chopin: Atomic's session search in ${role} runs without its index, as pg_trgm can't be `
+							+ "added -",
+						this.#reason(error),
+					);
+				},
+			);
+	}
+
 	async close(): Promise<void> {
 		await this.#admin.close();
 	}
@@ -302,27 +605,7 @@ export class PostgresMachineStoreServer implements MachineStoreServer {
 					`the schema ${ATOMIC_SCHEMA} in ${role} belongs to ${schema?.owner ?? "nobody"}`,
 				);
 			}
-			// The role can't create pg_trgm, which Atomic's session search indexes with, and its script
-			// runs with elevated rights, so only in a schema the administrator alone can write.
-			await inside.unsafe(`CREATE SCHEMA IF NOT EXISTS ${id(EXTENSION_SCHEMA)}`);
-			let [extensions] = await inside<{ ours: boolean }[]>`
-				SELECT nspowner = (SELECT oid FROM pg_roles WHERE rolname = current_user) AND NOT EXISTS (
-					SELECT 1 FROM aclexplode(nspacl) a WHERE a.privilege_type = 'CREATE' AND a.grantee <> nspowner
-				) AS ours
-				FROM pg_namespace WHERE nspname = ${EXTENSION_SCHEMA}
-			`;
-			if (extensions?.ours) {
-				await inside.unsafe(`GRANT USAGE ON SCHEMA ${id(EXTENSION_SCHEMA)} TO ${id(role)}`);
-				await inside.unsafe(
-					`CREATE EXTENSION IF NOT EXISTS pg_trgm SCHEMA ${id(EXTENSION_SCHEMA)}`,
-				).catch(error => {
-					console.warn(
-						`chopin: Atomic's session search in ${role} runs without its index, as pg_trgm can't be `
-							+ "added -",
-						this.#reason(error),
-					);
-				});
-			}
+			await this.#searchExtension(inside, role);
 		} finally {
 			await inside.close();
 		}
@@ -482,13 +765,18 @@ export class PostgresMachineStoreServer implements MachineStoreServer {
 				`the machine couldn't connect to its own database: ${this.#reason(error)}`,
 			);
 		}
-		// Every connectable database but the machines' own, which the administrator owns and closed
-		// itself: probing those would cost a connection per paired machine.
+		// Every connectable database but the machines' and the repositories' own, which the
+		// administrator owns and closed itself: probing those would cost a connection each.
 		let others = await this.#admin<{ name: string }[]>`
 			SELECT datname AS name FROM pg_database
 			WHERE datallowconn AND datname <> ${role} AND NOT (
 				datdba = (SELECT oid FROM pg_roles WHERE rolname = current_user)
-				AND coalesce(shobj_description(oid, 'pg_database') = ${MANAGED_DATABASE_MARK}, false)
+				AND coalesce(
+					shobj_description(oid, 'pg_database') IN ${
+			this.#admin([MANAGED_DATABASE_MARK, REPOSITORY_MARK])
+		},
+					false
+				)
 			)
 			ORDER BY datname
 		`;
@@ -525,6 +813,19 @@ export class PostgresMachineStoreServer implements MachineStoreServer {
 		await this.#admin`
 			SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = ${role}
 		`.catch(() => {});
+	}
+
+	/**
+	 * Runs `action` again once when another Chopin process made the same role, database or schema
+	 * meanwhile, as two can around a restart: the second run finds it made and checks it.
+	 */
+	async #raced<T>(action: () => Promise<T>): Promise<T> {
+		try {
+			return await action();
+		} catch (error) {
+			if (!["42710", "42P04", "23505"].includes(serverCode(error) ?? "")) throw error;
+			return await action();
+		}
 	}
 
 	async #refusing<T>(action: () => Promise<T>): Promise<T> {
