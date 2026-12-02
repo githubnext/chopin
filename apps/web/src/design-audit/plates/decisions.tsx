@@ -115,6 +115,27 @@ let SINGLE = questionnaireFixtureStore([{ ...ROLLOUT, id: "audit-rollout-single"
 let RESOLVED = questionnaireFixtureStore([DENSITY_DECIDED, { ...DECIDED, id: "audit-auth" }]);
 let EMPTY = questionnaireFixtureStore([]);
 
+/** Two questions each, so neither has a "Decision" head and its collapse sits on its line. */
+let TWO_QUESTIONS = [{
+	id: "rows",
+	header: "Rows",
+	prompt: "How much space should a list row take?",
+	multiple: false,
+	options: [{ id: "28", label: "28px" }, { id: "32", label: "32px" }],
+}, {
+	id: "sections",
+	header: "Sections",
+	prompt: "And between sections?",
+	multiple: false,
+	options: [{ id: "16", label: "16px" }, { id: "24", label: "24px" }],
+}];
+let SETTLED_TWO = questionnaireFixtureStore([
+	{ id: "audit-two-discarded", status: "discarded", questions: TWO_QUESTIONS },
+	{ id: "audit-two-expired", status: "expired", questions: TWO_QUESTIONS },
+	// Decided, before the document holds its answer.
+	{ ...DENSITY, id: "audit-saved-pending", status: "decided" },
+]);
+
 let MOTION = motionContract("collapse");
 let QUESTION_MOTION = { contract: motionContract("content-swap"), immediately: () => false };
 
@@ -180,6 +201,23 @@ function CollapsedPane() {
 	);
 }
 
+/** No decisions, and a link to a cancelled one, which the pane says is gone above its empty state. */
+function EmptyPane() {
+	let [reveal, setReveal] = useState<DecisionsProps["reveal"]>();
+	return (
+		<Pane label="No decisions yet" reveal={reveal} store={EMPTY}>
+			<button
+				className="btn btn-sm btn-secondary justify-self-start"
+				onClick={() =>
+					setReveal(current => ({ widget: "audit-cancelled", token: (current?.token ?? 0) + 1 }))}
+				type="button"
+			>
+				Open a link to a cancelled decision here
+			</button>
+		</Pane>
+	);
+}
+
 function Sample({ children, label }: { children: ReactNode; label: string }) {
 	return (
 		<div className="design-audit-decisions-sample">
@@ -192,7 +230,7 @@ function Sample({ children, label }: { children: ReactNode; label: string }) {
 export function DecisionsPlate() {
 	return (
 		<AuditPlate
-			description="The Decisions pane with an open deck, one open decision, resolved history, relation notes and no decisions; then collapsed: every card at once (open, answered, discarded and expired, each opening and collapsing again on its own), each kind of card on its own, showing only its questions and the answer chosen, and a link opening a card or saying a cancelled one is gone."
+			description="The Decisions pane with an open deck, one open decision, resolved history, relation notes and no decisions; settled cards with two questions; then collapsed: every card at once (open, answered, discarded and expired, each opening and collapsing again on its own), each kind of card on its own, showing only its questions and the answer chosen, and a link opening a card or saying a cancelled one is gone."
 			item="decisions"
 			title="Decisions"
 		>
@@ -200,7 +238,7 @@ export function DecisionsPlate() {
 				<Pane label="Two open decisions" store={DECK} />
 				<Pane label="One open decision with history" store={SINGLE} />
 				<Pane label="Resolved only" store={RESOLVED} />
-				<Pane label="No decisions yet" store={EMPTY} />
+				<EmptyPane />
 				<CollapsedPane />
 				<Sample label="Collapsed cards: answered, two questions, unanswered, discarded, expired">
 					{/* Each collapsed card as Decisions draws it, opened again by a press. */}
@@ -265,6 +303,11 @@ export function DecisionsPlate() {
 						}}
 					/>
 				</Sample>
+				<Pane
+					label="Settled cards, each collapsing from its corner"
+					self="design-audit-settled"
+					store={SETTLED_TWO}
+				/>
 			</div>
 		</AuditPlate>
 	);

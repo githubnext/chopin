@@ -211,16 +211,18 @@ function DecisionHeading({ actions }: { actions?: ReactNode }) {
 
 /**
  * A settled line, with the host's actions at its end when no head carries them. `edge` is a line
- * at the card's own edge, padded as the "Decision" head is; otherwise it sits in the card's body.
+ * at the card's own edge, padded as the "Decision" head is; otherwise it sits in the card's body,
+ * padded as an open card's head is. Either way its actions tuck into the card's corner.
  */
 function SettledLine(
 	{ actions, children, edge = false }: { actions?: ReactNode; children: ReactNode; edge?: boolean },
 ) {
-	if (!actions) return <>{children}</>;
 	return (
-		<div className={`flex items-start gap-2${edge ? " question-settled-row" : ""}`}>
+		<div
+			className={`flex items-start gap-2 ${edge ? "question-settled-row px-3 py-2.5" : "px-2"}`}
+		>
 			<div className="min-w-0 flex-1">{children}</div>
-			<span className="question-head-actions">{actions}</span>
+			{actions && <span className="question-head-actions">{actions}</span>}
 		</div>
 	);
 }
@@ -813,13 +815,11 @@ function Resolved(
 function Cancelled({ actions, resolver }: { actions?: ReactNode; resolver?: string }) {
 	return (
 		<SettledLine actions={actions} edge>
-			<div className="px-3 py-2.5">
-				<p className="m-0 text-sm text-text-secondary">
-					{resolver && resolver !== "system"
-						? `Cancelled by @${resolver}`
-						: "Cancelled — the question was never answered."}
-				</p>
-			</div>
+			<p className="m-0 text-sm text-text-secondary">
+				{resolver && resolver !== "system"
+					? `Cancelled by @${resolver}`
+					: "Cancelled — the question was never answered."}
+			</p>
 		</SettledLine>
 	);
 }
@@ -837,12 +837,10 @@ function Discarded(
 	let discarded = resolver && resolver !== "system" ? `Discarded by @${resolver}` : "Discarded";
 	return (
 		<SettledLine actions={actions} edge>
-			<div className="px-3 py-2.5">
-				<p className="m-0 text-sm text-text-secondary">
-					{discarded}
-					{questions ? ` — ${questions}` : ""}
-				</p>
-			</div>
+			<p className="m-0 text-sm text-text-secondary">
+				{discarded}
+				{questions ? ` — ${questions}` : ""}
+			</p>
 		</SettledLine>
 	);
 }
@@ -878,7 +876,7 @@ const EXPIRED_NOTE =
 function Expired({ actions, definition }: { actions?: ReactNode; definition: Definition }) {
 	return (
 		<SettledLine actions={actions} edge>
-			<div className="space-y-2 px-3 py-2.5">
+			<div className="space-y-2">
 				{definition.questions.map(question => {
 					let { heading, body } = questionParts(question.question);
 					return (
@@ -1143,7 +1141,7 @@ export function QuestionView(props: QuestionViewProps) {
 					: (
 						<div>
 							<SettledLine actions={headerActions}>
-								<p className="m-0 px-2 text-sm text-text-secondary">Saved decision</p>
+								<p className="m-0 text-sm text-text-secondary">Saved decision</p>
 							</SettledLine>
 							{aside && <div className="question-resolved-meta">{aside}</div>}
 						</div>
