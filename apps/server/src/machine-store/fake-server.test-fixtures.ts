@@ -86,6 +86,9 @@ export class FakeMachineStoreServer implements MachineStoreServer {
 		let hook = this.beforeLogin;
 		this.beforeLogin = undefined;
 		await hook?.();
+		if (this.ending.has(login)) {
+			throw new MachineStoreRefusal("this launch's database login is ending");
+		}
 		let kept = this.logins.get(login);
 		this.logins.set(login, {
 			database,
@@ -93,19 +96,34 @@ export class FakeMachineStoreServer implements MachineStoreServer {
 			validUntil: kept && kept.validUntil > validUntil ? kept.validUntil : validUntil,
 		});
 	}
-	/** Logins whose drop the server refuses, as one something else still depends on. */
+	/**
+	 * Logins whose drop the server refuses once it has shut them, as one something else still
+	 * depends on: left shut and marked ending, as a drop that failed halfway leaves them.
+	 */
 	stuck = new Set<string>();
+	/** Logins a drop for good shut and marked ending, which no ask lets in again. */
+	ending = new Set<string>();
 	async dropLogin(login: string, options: { lapsed?: boolean } = {}) {
 		this.calls.push(`drop login ${login}${options.lapsed ? " if lapsed" : ""}`);
 		if (this.refuse) throw new MachineStoreRefusal(this.refuse);
-		if (this.stuck.has(login)) throw new MachineStoreRefusal(`${login} can't be dropped`);
 		let kept = this.logins.get(login);
-		if (options.lapsed && kept && kept.validUntil > this.clock()) return;
+		if (options.lapsed && (!kept || kept.validUntil > this.clock() || this.ending.has(login))) {
+			return;
+		}
+		if (this.stuck.has(login)) {
+			if (kept && !options.lapsed) this.ending.add(login);
+			throw new MachineStoreRefusal(`${login} can't be dropped`);
+		}
 		this.logins.delete(login);
+		this.ending.delete(login);
 	}
 	async repositoryLogins() {
 		return [...this.logins].sort(([a], [b]) => a < b ? -1 : 1)
-			.map(([login, kept]) => ({ login, lapsed: kept.validUntil <= this.clock() }));
+			.map(([login, kept]) => ({
+				login,
+				lapsed: kept.validUntil <= this.clock(),
+				ending: this.ending.has(login),
+			}));
 	}
 	repositoryLoginUrl(database: string, login: string) {
 		return `postgresql://${login}@db.example.com:5432/${database}?sslmode=verify-full`;
@@ -114,7 +132,7 @@ export class FakeMachineStoreServer implements MachineStoreServer {
 	admits(login: string, password: string, database: string, now: Date) {
 		let kept = this.logins.get(login);
 		return !!kept && kept.password === password && kept.database === database
-			&& kept.validUntil > now;
+			&& kept.validUntil > now && !this.ending.has(login);
 	}
 	async close() {}
 }

@@ -40,10 +40,10 @@ export interface MachineStoreServer {
 	 */
 	dropLogin(login: string, options?: { lapsed?: boolean }): Promise<void>;
 	/**
-	 * Every launch's login Chopin made that the server still has, and whether its deadline has
-	 * passed on the server's clock.
+	 * Every launch's login Chopin made that the server still has, whether its deadline has passed
+	 * on the server's clock, and whether a drop for good began on it and didn't finish.
 	 */
-	repositoryLogins(): Promise<{ login: string; lapsed: boolean }[]>;
+	repositoryLogins(): Promise<{ login: string; lapsed: boolean; ending: boolean }[]>;
 	repositoryLoginUrl(database: string, login: string): string;
 	close(): Promise<void>;
 }
@@ -545,10 +545,12 @@ export class PostgresMachineStoreServer implements MachineStoreServer {
 		return kept && { ...kept, until: kept.until && new Date(kept.until) };
 	}
 
-	repositoryLogins(): Promise<{ login: string; lapsed: boolean }[]> {
+	repositoryLogins(): Promise<{ login: string; lapsed: boolean; ending: boolean }[]> {
 		return this.#refusing(async () =>
-			await this.#admin<{ login: string; lapsed: boolean }[]>`
-				SELECT rolname AS login, coalesce(rolvaliduntil <= now(), false) AS lapsed FROM pg_roles
+			await this.#admin<{ login: string; lapsed: boolean; ending: boolean }[]>`
+				SELECT rolname AS login, coalesce(rolvaliduntil <= now(), false) AS lapsed,
+					coalesce(shobj_description(oid, 'pg_authid') = ${LOGIN_ENDING_MARK}, false) AS ending
+				FROM pg_roles
 				WHERE coalesce(shobj_description(oid, 'pg_authid') IN ${this.#admin(LOGIN_MARKS)}, false)
 				ORDER BY rolname
 			`

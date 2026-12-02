@@ -201,10 +201,16 @@ export class RepositoryStores {
 			lapsing ? roles?.filter(role => role.lapsed).map(role => role.login) : [],
 		);
 		let present = new Set(roles?.map(role => role.login));
+		let ending = new Set(roles?.filter(role => role.ending).map(role => role.login));
 		let records = await storage.repositoryLogins.list();
 		for (let record of records) {
 			let role = record.role;
-			let swept = () => this.#swept(role, lapsed.has(role), present.has(role));
+			let swept = () =>
+				this.#swept(role, {
+					lapsed: lapsed.has(role),
+					present: present.has(role),
+					ending: ending.has(role),
+				});
 			await this.#serial(role, swept).catch(error => {
 				console.error(`chopin: could not end the database login ${role} -`, reasonOf(error));
 			});
@@ -227,20 +233,27 @@ export class RepositoryStores {
 
 	/**
 	 * One login as the sweep finds it now: forgotten, its role dropped, or left as it is. `lapsed`:
-	 * the server said its deadline had passed; `present`: the server has its role.
+	 * the server said its deadline had passed; `present`: the server has its role; `ending`: a drop
+	 * for good began on its role and didn't finish.
 	 */
-	async #swept(role: string, lapsed: boolean, present: boolean) {
+	async #swept(
+		role: string,
+		{ lapsed, present, ending }: { lapsed: boolean; present: boolean; ending: boolean },
+	) {
 		let record = await this.#options.storage.repositoryLogins.get(role);
 		if (!record) return;
 		if (await this.#over(record, this.#options.clock().getTime())) {
 			await this.#drop(record);
 			return;
 		}
-		// Withdrawn, yet the server has its role: an ask let in before made it again and stopped.
-		if (record.state === "withdrawn") {
-			if (present) await this.#options.server.dropLogin(record.role);
+		// Withdrawn, yet the server has its role: an ask let in before made it again and stopped. Or
+		// a drop that began on its role didn't finish, though the login lives on: no ask can let it in
+		// again, so it is finished, and the next ask makes the role anew.
+		if (record.state === "withdrawn" && present || ending) {
+			await this.#options.server.dropLogin(record.role);
 			return;
 		}
+		if (record.state === "withdrawn") return;
 		// Past its deadline nothing new gets in; its role goes now, closing what is still open, and a
 		// launch that asks again gets it back. The server checks its deadline again as it drops it, so
 		// a launch that asked again meanwhile, here or in another Chopin process, keeps it.
@@ -341,9 +354,12 @@ export class RepositoryStores {
 	 * after it stopped running that Planner on the machine: an ask let in before can't bring it back.
 	 */
 	async #returning(record: StoredRepositoryLogin, launch: RepositoryLaunch) {
-		if (record.state === "withdrawn" && !await launch.current?.()) {
+		if (record.state !== "withdrawn") return;
+		if (!await launch.current?.()) {
 			throw new MachineStoreRefusal("Chopin no longer runs this launch on this machine");
 		}
+		// The withdrawal's drop of its role may not have finished: it is, before the role is made anew.
+		await this.#options.server.dropLogin(record.role);
 	}
 
 	/**

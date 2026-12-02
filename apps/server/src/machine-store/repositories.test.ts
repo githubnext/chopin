@@ -250,6 +250,45 @@ describe("repository database logins", () => {
 		);
 	});
 
+	test("finish a withdrawal's drop that failed halfway before the Planner's login comes back", async () => {
+		let { server, stores, paired, launch, now } = await setup();
+		let laptop = await paired();
+		let taken = true;
+		let planner = {
+			...launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" }),
+			current: async () => taken,
+		};
+		let held = await stores.open(planner);
+		// The role is shut and marked ending, then its drop fails.
+		taken = false;
+		server.stuck.add(held.login);
+		await expect(stores.withdrawn(laptop.id, "doc-1")).rejects.toThrow("can't be dropped");
+		server.stuck.delete(held.login);
+		// Moved back before any sweep.
+		taken = true;
+		let back = await stores.open(planner);
+		expect(back.login).toBe(held.login);
+		expect(server.admits(held.login, held.password, repositoryStoreName("repo-a"), now())).toBe(
+			true,
+		);
+	});
+
+	test("finish a drop that began on a live login's role, so its launch can ask for it again", async () => {
+		let { server, stores, paired, launch, now } = await setup();
+		let laptop = await paired();
+		let planner = launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" });
+		let held = await stores.open(planner);
+		server.ending.add(held.login);
+		await expect(stores.open(planner)).rejects.toThrow("ending");
+		await stores.sweep();
+		expect(server.logins.has(held.login)).toBe(false);
+		let back = await stores.open(planner);
+		expect(back.login).toBe(held.login);
+		expect(server.admits(held.login, held.password, repositoryStoreName("repo-a"), now())).toBe(
+			true,
+		);
+	});
+
 	test("drop what an ask let in before a withdrawal made, whenever it lands", async () => {
 		let { storage, server, stores, paired, launch, now } = await setup();
 		let laptop = await paired();
