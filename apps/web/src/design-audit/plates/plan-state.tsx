@@ -102,7 +102,7 @@ export function PlanStatePlate() {
 	let convert = planStatePrompt(READY, "draft", REVISION);
 	return (
 		<AuditPlate
-			description="A plan is a Draft or Ready, as a pull request is: Build plan waits while it is a draft, and a member can mark it ready or convert it back, each recorded in Chat."
+			description="A plan is a Draft or Ready, as a pull request is: Build plan waits while it is a draft, and a member can mark it ready or convert it back, each recorded in Chat. Convert to draft is greyed out while a build runs, its reason in the tooltip."
 			item="plan-state"
 			title="Plan state"
 		>
@@ -112,6 +112,13 @@ export function PlanStatePlate() {
 				<Specimen label="Changed since it was marked ready" view={CHANGED} />
 				<Specimen label="Ready, by a member" view={BY_MEMBER} />
 				<Specimen label="Held as a draft by a member" view={HELD} />
+				<div className="design-audit-plan-state-specimen">
+					<StateLabel>Ready, while a build runs</StateLabel>
+					<PlanStateCard
+						look={planStateLook(READY, REVISION, now, true, { stoppable: true })}
+						onAction={noop}
+					/>
+				</div>
 				<div className="design-audit-plan-state-specimen">
 					<StateLabel>Mark ready</StateLabel>
 					<div

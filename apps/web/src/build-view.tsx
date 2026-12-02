@@ -120,6 +120,7 @@ export function BuildView(
 		canEdit,
 		comments,
 		onPlanAction,
+		onPlanExplain,
 		onShowDocument,
 		room,
 		userId,
@@ -131,6 +132,8 @@ export function BuildView(
 		comments: number;
 		/** A member asks to mark the plan ready or convert it to a draft; the page confirms it. */
 		onPlanAction?: (state: PlanState) => void;
+		/** A member pressed a plan action that waits, such as Convert to draft while a build runs. */
+		onPlanExplain?: (reason: string) => void;
 		onShowDocument: () => void;
 		room: string;
 		userId: string;
@@ -226,8 +229,15 @@ export function BuildView(
 			: report?.state ?? "queued";
 
 	let planState = snapshot?.planState;
+	// A build that runs holds Convert to draft; only its starter may stop it.
 	let planLook = planState && snapshot
-		? planStateLook(planState, snapshot.planRevision, now, canEdit)
+		? planStateLook(
+			planState,
+			snapshot.planRevision,
+			now,
+			canEdit,
+			activeBuild ? { stoppable: activeBuild.user === userId } : undefined,
+		)
 		: undefined;
 
 	let action: ReactNode;
@@ -509,7 +519,9 @@ export function BuildView(
 							: <span className="sr-only">Loading tasks</span>}
 					</p>
 				)}
-				{planLook && <PlanStateCard look={planLook} onAction={onPlanAction} />}
+				{planLook && (
+					<PlanStateCard look={planLook} onAction={onPlanAction} onExplain={onPlanExplain} />
+				)}
 				{card && (
 					<div className="build-card">
 						<p

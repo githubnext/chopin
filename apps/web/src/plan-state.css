@@ -16,6 +16,12 @@
 	margin-inline-start: auto;
 }
 
+/* Greyed out as a disabled button is, with no hover, while it stays focusable for its tooltip. */
+.plan-state-action[aria-disabled="true"] {
+	opacity: 0.4;
+	background-color: transparent;
+}
+
 .plan-state-reason {
 	margin: 0;
 	color: var(--color-text-primary);

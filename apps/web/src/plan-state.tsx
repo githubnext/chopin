@@ -1,7 +1,7 @@
 import { Badge } from "@chopin/visuals";
 import { LoaderIcon, PullRequestDraftIcon, PullRequestOpenIcon } from "@chopin/icons";
 import { useTransitionPresence } from "@chopin/editor/transition-presence";
-import { useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 
 import { ApiError } from "./api";
 import { motionImmediately } from "./motion-input";
@@ -77,26 +77,45 @@ export function PlanStateHeader(
 
 /**
  * The plan's state at the top of Build: Draft or Ready, why, who set it at which revision, and the
- * member's action, Mark ready or Convert to draft.
+ * member's action, Mark ready or Convert to draft. An action that can't be pressed now is greyed
+ * out but stays focusable, its reason in the tooltip and its description; touch has no tooltip,
+ * so a press hands the reason to `onExplain`.
  */
 export function PlanStateCard(
-	{ look, onAction }: { look: PlanStateLook; onAction?: (state: PlanState) => void },
+	{ look, onAction, onExplain }: {
+		look: PlanStateLook;
+		onAction?: (state: PlanState) => void;
+		onExplain?: (reason: string) => void;
+	},
 ) {
+	let reason = useId();
+	let action = look.action;
+	let disabled = action?.disabled;
 	return (
 		<section aria-label="Plan state" className="build-card plan-state" data-state={look.state}>
 			<div className="plan-state-top">
 				<PlanStateBadge state={look.state} />
-				{look.action && onAction && (
+				{action && onAction && (
 					<button
+						aria-describedby={disabled ? reason : undefined}
+						aria-disabled={disabled ? true : undefined}
 						className={`btn btn-sm ${
-							look.action.state === "ready" ? "btn-outline" : "btn-ghost"
+							action.state === "ready" ? "btn-outline" : "btn-ghost"
 						} plan-state-action`}
-						onClick={() => onAction(look.action!.state)}
+						data-press={disabled ? "none" : undefined}
+						data-tooltip={disabled}
+						data-tooltip-detail={disabled ? "" : undefined}
+						data-tooltip-verbatim={disabled ? "" : undefined}
+						onClick={() => {
+							if (disabled) onExplain?.(disabled);
+							else onAction(action.state);
+						}}
 						type="button"
 					>
-						{look.action.label}
+						{action.label}
 					</button>
 				)}
+				{action && onAction && disabled && <span className="sr-only" id={reason}>{disabled}</span>}
 			</div>
 			{look.reason && <p className="plan-state-reason">{look.reason}</p>}
 			{look.held && <p className="plan-state-held">{look.held}</p>}

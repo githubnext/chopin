@@ -5,8 +5,14 @@ import type { PlanStateView } from "@chopin/protocol/implementation";
 
 export type PlanState = PlanStateView["state"];
 
-/** What a member can do to the plan's state: the state it sets and the button's words. */
-export type PlanStateAction = { state: PlanState; label: string };
+/**
+ * What a member can do to the plan's state: the state it sets, the button's words, and why it can't
+ * be pressed now, which greys it out.
+ */
+export type PlanStateAction = { state: PlanState; label: string; disabled?: string };
+
+/** A build of the plan that is running, and whether the reader may stop it: they started it. */
+export type RunningBuild = { stoppable: boolean };
 
 /** What the Build view shows of the plan's state, as a pull request shows Draft or Ready. */
 export type PlanStateLook = {
@@ -31,13 +37,15 @@ function who(view: PlanStateView): string {
 
 /**
  * The plan's state as the Build view shows it, by the server's rule: a ready mark counts only for the
- * revision it was set on. `canEdit` decides whether it offers an action.
+ * revision it was set on. `canEdit` decides whether it offers an action. While a build runs, the
+ * server refuses a draft, so Convert to draft is greyed out and says why.
  */
 export function planStateLook(
 	view: PlanStateView,
 	currentRevision: number,
 	now: number,
 	canEdit: boolean,
+	building?: RunningBuild,
 ): PlanStateLook {
 	let changedSince = view.changedSince
 		?? (view.state === "ready" && view.revision !== currentRevision
@@ -74,7 +82,17 @@ export function planStateLook(
 		...(canEdit
 			? {
 				action: state === "ready"
-					? { state: "draft", label: "Convert to draft…" }
+					? {
+						state: "draft",
+						label: "Convert to draft…",
+						...(building
+							? {
+								disabled: building.stoppable
+									? "A build is running. Stop it first to convert the plan to a draft."
+									: "A build is running. Convert the plan to a draft once it ends.",
+							}
+							: {}),
+					}
 					: { state: "ready", label: "Mark ready…" },
 			}
 			: {}),
@@ -111,6 +129,9 @@ export function planStatePrompt(
 export function planStateRefusal(error: string | undefined): string {
 	if (error === "stale-revision" || error === "revision-conflict") {
 		return "The plan changed meanwhile. Check the latest version, then try again.";
+	}
+	if (error === "building") {
+		return "A build started meanwhile. Convert the plan to a draft once it ends.";
 	}
 	return "Couldn’t change the plan’s state. Check your connection, then try again.";
 }
