@@ -1106,7 +1106,8 @@ test("the Planner's draft waits for a running build to end, and says why", async
 			ok: false,
 			reason: "building",
 			message: "A build of this plan is running, so the plan can't be converted to a draft until "
-				+ "it ends. Stop the build first, or wait for it to finish.",
+				+ "it ends. Only the person who started the build can stop it, in Build; otherwise wait "
+				+ "for it to finish.",
 		});
 	expect(plan.planState).toBeUndefined();
 	expect(

@@ -222,6 +222,35 @@ test("a draft waits for a running build to end, whoever asks, while Mark ready a
 	}
 });
 
+/** Holds the commit `holds` picks until released, as a slow store does, while its step locks. */
+function slowed(context: Awaited<ReturnType<typeof prepared>>, holds: () => boolean) {
+	let { storage } = context;
+	let commit = storage.collaboration.commit;
+	let reached = Promise.withResolvers<void>();
+	let release = Promise.withResolvers<void>();
+	storage.collaboration.commit = async (...args: Parameters<typeof commit>) => {
+		if (holds()) {
+			reached.resolve();
+			await release.promise;
+		}
+		return commit.apply(storage.collaboration, args);
+	};
+	return {
+		reached: reached.promise,
+		release() {
+			storage.collaboration.commit = commit;
+			release.resolve();
+		},
+	};
+}
+
+/** Whether a promise has settled yet, read later. */
+function settled(promise: Promise<unknown>): () => boolean {
+	let done = false;
+	void promise.then(() => (done = true), () => (done = true));
+	return () => done;
+}
+
 test("a draft and a build take the plan's lock in turn, so whichever comes second sees the first", async () => {
 	let input = {
 		planRevision: 0,
@@ -239,33 +268,6 @@ test("a draft and a build take the plan's lock in turn, so whichever comes secon
 		by: { kind: "member" as const, id: "U_ana", login: "ana" },
 		key: "draft",
 	};
-	/** Holds the commit `holds` picks until released, as a slow store does, while its step locks. */
-	let slowed = (context: Awaited<ReturnType<typeof prepared>>, holds: () => boolean) => {
-		let { storage } = context;
-		let commit = storage.collaboration.commit;
-		let reached = Promise.withResolvers<void>();
-		let release = Promise.withResolvers<void>();
-		storage.collaboration.commit = async (...args: Parameters<typeof commit>) => {
-			if (holds()) {
-				reached.resolve();
-				await release.promise;
-			}
-			return commit.apply(storage.collaboration, args);
-		};
-		return {
-			reached: reached.promise,
-			release() {
-				storage.collaboration.commit = commit;
-				release.resolve();
-			},
-		};
-	};
-	let settled = (promise: Promise<unknown>) => {
-		let done = false;
-		void promise.then(() => (done = true), () => (done = true));
-		return () => done;
-	};
-
 	// A build commits first: the draft waits for its step, then finds it queued.
 	let first = await prepared();
 	try {
