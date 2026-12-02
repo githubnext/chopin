@@ -81,7 +81,13 @@ export type PlanStateOutcome =
 	| { kind: "stale-revision"; revision: number }
 	| { kind: "revision-conflict"; revision: number }
 	| { kind: "conflict"; state: PlanState | undefined }
-	| { kind: "member-draft"; state: PlanState };
+	| { kind: "member-draft"; state: PlanState }
+	/** A build of the plan is queued, starting or running: a draft waits until it ends. */
+	| { kind: "building" };
+
+/** Why a draft is refused while a build of the plan runs, and what to do. */
+export const PLAN_STATE_BUILDING = "A build of this plan is running, so the plan can't be "
+	+ "converted to a draft until it ends. Stop the build first, or wait for it to finish.";
 
 /**
  * Apply a mark to the plan's current one, in the order the server receives them. A key already
@@ -175,7 +181,9 @@ export const SET_PLAN_STATE_DESCRIPTION = "Mark this document's plan Draft or Re
 	+ "if it was never marked). If someone marked it since, the call is refused with the mark "
 	+ "now held: read it again and decide. A member's Convert to draft stands until a member "
 	+ "marks it ready or asks you to in this turn; until then your ready is refused with "
-	+ "`member-draft`. Give each call a new `idempotencyKey`; reuse a key "
+	+ "`member-draft`. While a build of the plan is queued, starting or running, a draft is "
+	+ "refused with `building` and the plan stays as it is; mark it a draft once the build ends. "
+	+ "Give each call a new `idempotencyKey`; reuse a key "
 	+ "only to retry that call. `reason` is one plain sentence people see beside the state, such "
 	+ 'as "Writing the formal files" or "Spec and tests are in and published". Mark it ready '
 	+ "on a member's behalf only when a member asked in this turn, and say so in the reason. A "

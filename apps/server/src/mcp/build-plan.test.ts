@@ -382,6 +382,35 @@ describe("MCP build_plan and shared build starter", () => {
 		expect(started.result?.structuredContent).toMatchObject({ status: "started" });
 	});
 
+	it("refuses a draft over set_plan_state while a build of the plan runs, from a member or an agent", async () => {
+		let ctx = await setupBuildFixture();
+		await ctx.draftGraph();
+		let id = ctx.channel.id;
+		expect((await ctx.call({ id })).result?.structuredContent).toMatchObject({ status: "started" });
+		let draft = { id, state: "draft", reason: "Writing the formal files" };
+		let building = {
+			isError: true,
+			structuredContent: {
+				code: "building",
+				message: "A build of this plan is running, so the plan can't be converted to a draft "
+					+ "until it ends. Stop the build first, or wait for it to finish.",
+			},
+		};
+		expect((await ctx.tool("set_plan_state", draft)).result).toMatchObject(building);
+		expect(
+			(await ctx.tool("set_plan_state", { ...draft, idempotencyKey: "d1" }, "chopin_mcp_planner"))
+				.result,
+		).toMatchObject(building);
+		expect(ctx.opened.plan.planState).toBeUndefined();
+		// Mark ready is never held by a build.
+		let ready = await ctx.tool("set_plan_state", { id, state: "ready", revision: 0, reason: "Go" });
+		expect(ready.result?.structuredContent).toMatchObject({
+			recorded: true,
+			planState: { state: "ready", seq: 1 },
+		});
+		expect(ctx.notices).toEqual(["member ready"]);
+	});
+
 	it("says in Chat why a one-click Build didn't start when the plan became a draft while its tasks were drafted", async () => {
 		let draftEnded = Promise.withResolvers<void>();
 		let ctx = await setupBuildFixture({

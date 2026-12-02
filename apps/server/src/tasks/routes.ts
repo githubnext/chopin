@@ -3,7 +3,7 @@ import { z } from "zod";
 import { liveSnapshot, reportBuild, requestBuild, runner } from "./builds";
 import { implementationLifecycle } from "./lifecycle";
 import { applyPlanState, planningReadiness, reportImplementationLifecycle } from "./plan-graphs";
-import { PLAN_STATE_REASON_MAX, planStateView } from "./plan-state";
+import { PLAN_STATE_BUILDING, PLAN_STATE_REASON_MAX, planStateView } from "./plan-state";
 import { createBuildStarter, MachineRefused } from "./start-build";
 import type { DraftBuildStarter } from "./start-build";
 import { drain, exclusive } from "../plan/service";
@@ -390,6 +390,9 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 			});
 			if (outcome.kind === "stale-revision" || outcome.kind === "revision-conflict") {
 				return json({ error: outcome.kind, revision: outcome.revision }, 409);
+			}
+			if (outcome.kind === "building") {
+				return json({ error: outcome.kind, message: PLAN_STATE_BUILDING }, 409);
 			}
 			if (outcome.kind !== "recorded") throw new GitHubError("plan state was not recorded", 409);
 			if (outcome.changed) {

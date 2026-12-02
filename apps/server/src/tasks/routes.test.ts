@@ -180,6 +180,73 @@ test("a member marks the plan a draft or ready, and Build waits while it is a dr
 	}
 });
 
+test("while a build runs, a member's Convert to draft is refused with why until it ends, and Mark ready goes through", async () => {
+	let marked: string[] = [];
+	let context = await setup({
+		planStateMarked: (_id, state) =>
+			marked.push(`${state.by.kind} ${state.state}@${state.revision}`),
+	});
+	let mark = (value: unknown) => context.call(`/api/channels/${context.plan.id}/plan-state`, value);
+	try {
+		let connection = await paired(context);
+		let built = await (await context.call(context.path, {
+			planRevision: 0,
+			graphVersion: 1,
+			graphRevision: 1,
+		})).json();
+		// One press, retried with its key.
+		let draft = { state: "draft", revision: 0, idempotencyKey: "press" };
+		let queued = await mark(draft);
+		expect(queued.status).toBe(409);
+		expect(await queued.json()).toEqual({
+			error: "building",
+			message: "A build of this plan is running, so the plan can't be converted to a draft until "
+				+ "it ends. Stop the build first, or wait for it to finish.",
+		});
+		await tool(context, connection.token, "claim_implementation_build", { id: built.id });
+		await tool(context, connection.token, "report_implementation_build", {
+			id: built.id,
+			state: "running",
+			session: "acp-session",
+		});
+		let running = await mark(draft);
+		expect(running.status).toBe(409);
+		expect((await running.json()).error).toBe("building");
+		expect(context.plan.planState).toBeUndefined();
+		expect((await mark({ state: "ready", revision: 0 })).status).toBe(200);
+
+		expect((await context.call(`${context.path}/stop`, { id: built.id })).status).toBe(200);
+		let converted = await mark(draft);
+		expect(converted.status).toBe(200);
+		expect((await converted.json()).planState).toMatchObject({
+			state: "draft",
+			by: { kind: "member", login: "test" },
+			seq: 2,
+		});
+		expect(marked).toEqual(["member ready@0", "member draft@0"]);
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
+test("a rebuild that runs holds Convert to draft as a first build does", async () => {
+	let { context, rebuild } = await rebuilding();
+	let mark = () =>
+		context.call(`/api/channels/${context.plan.id}/plan-state`, {
+			state: "draft",
+			revision: context.plan.revision,
+		});
+	try {
+		let refused = await mark();
+		expect(refused.status).toBe(409);
+		expect((await refused.json()).error).toBe("building");
+		expect((await context.call(`${context.path}/stop`, { id: rebuild.build.id })).status).toBe(200);
+		expect((await mark()).status).toBe(200);
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
 test("only someone who can push may mark the plan", async () => {
 	let context = await setup();
 	try {
