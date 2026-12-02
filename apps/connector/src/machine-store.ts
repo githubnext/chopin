@@ -28,6 +28,7 @@ import { ConnectorError } from "./mcp";
 import { delay, renewalDelay, retryDelay, transient } from "./reconnect";
 import type { Output } from "./output";
 import { readOwn, realDirectory, writeOwn } from "./ai-agent";
+import { loopbackUrlInGuest } from "./nvx";
 
 /** The adapter releases agents here are given, as the Atomic they run. */
 export const STORE_ADAPTER_RANGE = "^0.10.26";
@@ -224,14 +225,33 @@ export interface SessionStore {
 	secrets(): string[];
 }
 
-/** Writes `login` and the adapter into an agent's Atomic directory as its storage settings. */
+/**
+ * The URL an agent in a microVM reaches the database `url` names by. One on this machine's loopback,
+ * which in the microVM is its own, is named as the microVM reaches this machine, `HOST_NAME`, through
+ * the proxy, which allows its port there (see `Sandbox.allow`). The adapter connects to a database on
+ * loopback without TLS when its URL names no `sslmode`, and asks `verify-full` of any other host, so
+ * such a URL gets `sslmode=disable`: the database is reached as it was on this machine. One that
+ * names an `sslmode` keeps it; `verify-full` then needs a certificate that names `HOST_NAME`.
+ */
+export function guestStoreUrl(url: string) {
+	let renamed = loopbackUrlInGuest(url, () => true);
+	if (renamed === undefined) return url;
+	let parsed = new URL(renamed);
+	if (!parsed.searchParams.has("sslmode")) parsed.searchParams.set("sslmode", "disable");
+	return parsed.href;
+}
+
+/**
+ * Writes `login` and the adapter into an agent's Atomic directory as its storage settings, its URL
+ * as the agent's microVM reaches the database (see `guestStoreUrl`).
+ */
 function writeStore(atomicDirectory: string, adapter: string, login: MachineStoreLogin) {
 	realDirectory(atomicDirectory);
 	// Made new, as a link a guest left in its place would send the copy elsewhere.
 	rmSync(join(atomicDirectory, "npm"), { recursive: true, force: true });
 	cpSync(adapter, join(atomicDirectory, "npm"), { recursive: true });
 	let password = join(atomicDirectory, "storage-password");
-	let storage = storageSettings(login.url, password);
+	let storage = storageSettings(guestStoreUrl(login.url), password);
 	writePrivate(password, login.password);
 	let path = join(atomicDirectory, "settings.json");
 	let existing = agentSettings(path);

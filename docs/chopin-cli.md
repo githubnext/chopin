@@ -353,7 +353,7 @@ chopin connect --agent atomic \
 
 Host entries accept `host`, `*.host` (subdomains only), or `host:port` (defaulting to ports 80 and 443). Built-in public domains cannot resolve to private/loopback IP addresses, while your Chopin origin and `--sandbox-host` entries may point to private corporate networks.
 
-A microVM's `localhost` and `127.0.0.1` are its own: a server a job starts there (a test server, a WebDriver) answers it without the proxy, and the proxy refuses any request for them. To let jobs reach a service on this machine's loopback, allow its port with `--sandbox-host 127.0.0.1:<port>`; a microVM reaches it as `host.chopin.internal:<port>` (see [Agents in NVX microVMs](nvx-sandbox.md#the-guests-loopback-and-the-hosts)).
+A microVM's `localhost` and `127.0.0.1` are its own: a server a job starts there (a test server, a WebDriver) answers it without the proxy, and the proxy refuses any request for them, in any form. `--sandbox-host` takes no form of the loopback. To let jobs reach a service on this machine's loopback, allow its port with `--sandbox-host host.chopin.internal:<port>`, the name a microVM reaches it by (see [Agents in NVX microVMs](nvx-sandbox.md#the-guests-loopback-and-the-hosts)).
 
 | Option                        | What it does                                                                                                        |
 | ----------------------------- | ------------------------------------------------------------------------------------------------------------------- |

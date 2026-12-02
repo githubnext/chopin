@@ -1,7 +1,7 @@
 import { afterAll, expect, test } from "bun:test";
 import { connect, createServer } from "node:net";
 import { allowedHosts } from "./sandbox-policy";
-import { privateAddress, type Proxy, startProxy } from "./sandbox-proxy";
+import { privateAddress, type Proxy, proxyRoute, startProxy } from "./sandbox-proxy";
 
 let servers: Array<{ close(): unknown }> = [];
 let proxies: Proxy[] = [];
@@ -80,11 +80,29 @@ test("a CONNECT to a listed host and port is tunnelled, and nothing else is", as
 
 test("a request for a microVM's own loopback is refused, whatever the list allows on the host's", async () => {
 	let port = listener("reached");
-	let proxy = await startProxy({
-		hosts: [`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`],
-	});
+	let forms = [
+		"127.0.0.1",
+		"localhost",
+		"[::1]",
+		"127.0.0.2",
+		"app.localhost",
+		"0.0.0.0",
+		"localhost..",
+		"2130706433",
+		"0177.0.0.1",
+		"0x7f.1",
+		"127.1",
+		"0",
+		"%31%32%37.0.0.1",
+		"[0:0:0:0:0:0:0:1]",
+		"[::ffff:7f00:1]",
+		"[::]",
+		"[::ffff:0:0]",
+	];
+	// Even a list that names the loopback in these forms takes none of them to the host's.
+	let proxy = await startProxy({ hosts: forms.map(host => `${host}:${port}`) });
 	proxies.push(proxy);
-	for (let host of ["127.0.0.1", "localhost", "[::1]", "127.0.0.2", "app.localhost", "0.0.0.0"]) {
+	for (let host of forms) {
 		let tunnel = await ask(
 			proxy,
 			`CONNECT ${host}:${port} HTTP/1.1\r\nhost: ${host}:${port}\r\n\r\n`,
@@ -92,7 +110,7 @@ test("a request for a microVM's own loopback is refused, whatever the list allow
 		);
 		expect(tunnel, host).toContain("403 Forbidden");
 		expect(tunnel, host).toContain(
-			`${host}:${port} is the microVM's own loopback, which it reaches without this proxy (NO_PROXY=localhost,127.0.0.1,::1)`,
+			`${host}:${port} is the microVM's own loopback, which it reaches without this proxy (NO_PROXY=localhost,127.0.0.1,::1,[::1])`,
 		);
 		expect(tunnel, host).not.toContain("reached:");
 		let page = await ask(
@@ -299,4 +317,34 @@ test("a host added once the proxy runs, as the machine's database is, is tunnell
 	let after = await ask(proxy, `CONNECT host.chopin.internal:${port} HTTP/1.1\r\n\r\n`, "startup");
 	expect(after).toContain("HTTP/1.1 200 Connection Established");
 	expect(after).toContain("database:startup");
+});
+
+test("the host's loopback is reached by the host's name or the gateway, on a port a loopback entry allows, and the gateway is an owner's network host when the owner listed it", () => {
+	let hosts = [
+		"host.chopin.internal:5432",
+		"127.0.0.1:43123",
+		"[::1]:8787",
+		"registry.corp.example",
+	];
+	expect(proxyRoute(hosts, "host.chopin.internal", 5432)).toEqual({
+		target: "127.0.0.1",
+		entries: ["host.chopin.internal:5432"],
+	});
+	expect(proxyRoute(hosts, "HOST.CHOPIN.INTERNAL.", 43123)).toEqual({
+		target: "127.0.0.1",
+		entries: ["127.0.0.1:43123"],
+	});
+	expect(proxyRoute(hosts, "10.0.0.1", 8787)).toEqual({ target: "::1", entries: ["[::1]:8787"] });
+	expect(proxyRoute(hosts, "host.chopin.internal", 5433)).toEqual({ refused: "not listed" });
+	expect(proxyRoute(hosts, "2130706433", 43123)).toEqual({ refused: "own loopback" });
+	// An owner who lists 10.0.0.1 means a host of their own network by it.
+	let lan = [...hosts, "10.0.0.1:8787"];
+	expect(proxyRoute(lan, "10.0.0.1", 8787)).toEqual({
+		target: "10.0.0.1",
+		entries: ["10.0.0.1:8787"],
+	});
+	expect(proxyRoute(lan, "host.chopin.internal", 8787)).toEqual({
+		target: "::1",
+		entries: ["[::1]:8787"],
+	});
 });

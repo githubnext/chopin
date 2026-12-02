@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { startAiRelay } from "./ai-relay";
 import type { AiRelay } from "./ai-relay";
-import { HOST_NAME } from "./nvx";
+import { HOST_NAME } from "./sandbox-policy";
 import { startProxy } from "./sandbox-proxy";
 
 const LAUNCH = "chopin_launch_relayed";

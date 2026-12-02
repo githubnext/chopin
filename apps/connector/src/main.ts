@@ -64,10 +64,10 @@ import {
 	type Unsupported,
 } from "./sandbox";
 import { machineRecipes, openMachineSandbox } from "./machine-sandbox";
-import { GATEWAY, HOST_NAME, nvxSupport, type SupportHost, unsupportedWords } from "./nvx";
+import { GATEWAY, nvxSupport, type SupportHost, unsupportedWords } from "./nvx";
 import { forgetMachineStore, provideMachineStore, storeReport } from "./machine-store";
 import type { MachineStoreOutcome } from "./machine-store";
-import { type SandboxSettings, validHostEntry } from "./sandbox-policy";
+import { HOST_NAME, loopbackName, type SandboxSettings, validHostEntry } from "./sandbox-policy";
 import { sandboxLabel } from "@chopin/protocol/connector";
 import {
 	hostSize,
@@ -354,6 +354,12 @@ function sandboxChoice(
 	hidden: string[] = [],
 ): SandboxSettings {
 	for (let host of hosts) {
+		if (loopbackName(host.replace(/^\*\./, "").replace(/:\d+$/, ""))) {
+			throw new Error(
+				`--sandbox-host can't name a loopback such as "${host}", which in an agent's microVM is its own. `
+					+ `Allow a port of this machine's loopback as ${HOST_NAME}:<port>, the name a microVM reaches it by.`,
+			);
+		}
 		if (!validHostEntry(host)) {
 			throw new Error(
 				`--sandbox-host takes a host like example.com, *.example.com or example.com:8443; not "${host}".`,
@@ -402,17 +408,20 @@ function sandboxSaved(saved: (SandboxSettings & { require?: unknown; off?: unkno
  */
 export function refusalWords(host: string, port: number, why: string) {
 	let entry = `${host}:${port}`;
-	if (why === "own loopback") {
+	let name = host.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+	if (why === "own loopback" || loopbackName(name)) {
 		return `An agent's microVM sent its proxy a request for ${entry}, the microVM's own loopback, `
 			+ "which the proxy never takes to this machine's. A microVM reaches its own loopback without "
 			+ `the proxy (NO_PROXY), and this machine's as ${HOST_NAME}.`;
 	}
-	let name = host.toLowerCase();
-	let allow = name === HOST_NAME || name === GATEWAY
-		? `127.0.0.1:${port}`
-		: `${host}${port === 443 || port === 80 ? "" : `:${port}`}`;
+	let allowed = `${name === HOST_NAME || name === GATEWAY ? HOST_NAME : name}${
+		port === 443 || port === 80 ? "" : `:${port}`
+	}`;
+	if (!validHostEntry(allowed)) {
+		return `An agent's microVM was kept from reaching ${entry}, which --sandbox-host can't allow.`;
+	}
 	return `An agent's microVM was kept from reaching ${entry}. To allow it: ${SELF} connect `
-		+ `--sandbox-host ${allow}, then service install again if it runs as a service.`;
+		+ `--sandbox-host ${allowed}, then service install again if it runs as a service.`;
 }
 
 export async function connect(args: string[], injected: Injected = {}) {

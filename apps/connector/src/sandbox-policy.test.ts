@@ -3,11 +3,40 @@ import {
 	allowedHosts,
 	BUILT_IN_HOST_LIST,
 	HOST_GROUPS,
+	loopbackName,
 	matchingEntry,
 	ownerEntry,
 	validAllowedEntry,
 	validHostEntry,
 } from "./sandbox-policy";
+
+/** The loopback, in every form a URL's host may write it, which in a microVM is its own. */
+const LOOPBACKS = [
+	"localhost",
+	"LocalHost.",
+	"localhost..",
+	"app.localhost",
+	"127.0.0.1",
+	"127.1",
+	"127.0.0.1.",
+	"2130706433",
+	"0177.0.0.1",
+	"0x7f.1",
+	"0x7F000001",
+	"%31%32%37.0.0.1",
+	"0",
+	"0.0.0.0",
+	"[::1]",
+	"::1",
+	"[0:0:0:0:0:0:0:1]",
+	"[0000::0001]",
+	"[::]",
+	"[::0]",
+	"[::ffff:127.0.0.1]",
+	"[::ffff:7f00:1]",
+	"[::ffff:7f12:3456]",
+	"[::ffff:0:0]",
+];
 
 test("the proxy lets a run reach Chopin, GitHub, the model providers and every common language's registries", () => {
 	let hosts = allowedHosts("https://chopin.example.com");
@@ -119,10 +148,51 @@ test("Chopin's origin carries its port, a loopback one included, and the owner's
 	}
 });
 
+test("the loopback is told in every form a URL's host may write it, and nothing else is", () => {
+	for (let host of LOOPBACKS) expect(loopbackName(host), host).toBe(true);
+	for (
+		let host of [
+			"host.chopin.internal",
+			"10.0.0.1",
+			"128.0.0.1",
+			"126.255.255.255",
+			"1.0.0.0",
+			"localhost.example.com",
+			"localhostx",
+			"[::2]",
+			"[::ffff:8000:1]",
+			"[::ffff:1:0]",
+			"[::7f00:1]",
+			"[1::1]",
+			"github.com",
+			"",
+			"[",
+			"a:b",
+		]
+	) {
+		expect(loopbackName(host), host).toBe(false);
+	}
+});
+
 test("a host the owner adds is a name, a *. name or a name with a port, and nothing else", () => {
-	for (let good of ["example.com", "*.example.com", "example.com:8443", "a-b.c1.io"]) {
+	for (
+		let good of [
+			"example.com",
+			"*.example.com",
+			"example.com:8443",
+			"a-b.c1.io",
+			"host.chopin.internal:5432",
+		]
+	) {
 		expect(validHostEntry(good)).toBe(true);
 	}
+	// The loopback in a microVM is its own: the host's is host.chopin.internal.
+	for (let loopback of LOOPBACKS.filter(host => !/[[\]:%]/.test(host))) {
+		for (let entry of [loopback, `${loopback}:5432`]) {
+			expect(validHostEntry(entry), entry).toBe(false);
+		}
+	}
+	expect(validHostEntry("*.localhost")).toBe(false);
 	for (
 		let bad of [
 			"https://example.com",
@@ -145,11 +215,23 @@ test("a host the connector allows as it runs may also be an IPv6 address in brac
 			"db.example.com:5432",
 			"10.0.0.5:5432",
 			"[2001:db8::1]:5432",
-			"[::1]:65535",
-			"[::1]",
+			"host.chopin.internal:5432",
 		]
 	) {
 		expect(validAllowedEntry(good), good).toBe(true);
+	}
+	for (
+		let loopback of [
+			"[::1]:65535",
+			"[::1]",
+			"[0:0::1]:5432",
+			"[::ffff:7f00:1]:5432",
+			"127.0.0.1:5432",
+			"localhost:5432",
+			"2130706433:5432",
+		]
+	) {
+		expect(validAllowedEntry(loopback), loopback).toBe(false);
 	}
 	for (
 		let bad of [

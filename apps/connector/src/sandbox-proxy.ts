@@ -1,10 +1,11 @@
 import { lookup } from "node:dns/promises";
 import { connect, createServer, isIP, type Server, type Socket } from "node:net";
-import { GATEWAY, GUEST_NO_PROXY, HOST_NAME } from "./nvx";
+import { GATEWAY, GUEST_NO_PROXY } from "./nvx";
 import {
-	entryHost,
+	HOST_NAME,
 	loopbackEntry,
 	loopbackName,
+	loopbackTarget,
 	matchingEntries,
 	ownerEntry,
 } from "./sandbox-policy";
@@ -51,10 +52,11 @@ export function privateAddress(address: string): boolean {
 
 /**
  * Where the proxy takes a request for `host` on `port`, by `hosts`: refused, for the microVM's own
- * loopback (`localhost`, `127.0.0.1`, `::1`), which is never the host's, or for a destination no
+ * loopback in any form (see `loopbackName`), which is never the host's, or for a destination no
  * entry allows; else the name or address it connects to, and the entries that allow it. The host's
- * loopback is reached as `HOST_NAME` or the gateway's address, on a port a loopback entry allows
- * there, and only so; any other name is the one the request gave.
+ * loopback is reached as `HOST_NAME`, or as the gateway's address unless the owner listed a host of
+ * their network by it, on a port a loopback entry allows there, and only so; any other name is the
+ * one the request gave.
  */
 export function proxyRoute(
 	hosts: readonly string[],
@@ -62,12 +64,12 @@ export function proxyRoute(
 	port: number,
 ): { refused: "own loopback" | "not listed" } | { target: string; entries: string[] } {
 	let name = host.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
-	if (loopbackName(name)) return { refused: "own loopback" };
-	if (name === HOST_NAME || name === GATEWAY) {
-		let entry = loopbackEntry(hosts, port);
-		return entry ? { target: entryHost(entry)!, entries: [entry] } : { refused: "not listed" };
-	}
+	if (loopbackName(host) || loopbackName(name)) return { refused: "own loopback" };
 	let entries = matchingEntries(hosts, host, port);
+	if (name === HOST_NAME || name === GATEWAY && !entries.length) {
+		let entry = loopbackEntry(hosts, port);
+		return entry ? { target: loopbackTarget(entry), entries: [entry] } : { refused: "not listed" };
+	}
 	return entries.length ? { target: name, entries } : { refused: "not listed" };
 }
 
@@ -82,9 +84,10 @@ async function resolveAll(host: string) {
  * private address; Chopin's own origin and the hosts the owner added are not, as they may be on a
  * private network (see `ownerEntry`).
  *
- * Its clients are microVMs, whose loopback is their own: a request for `localhost`, `127.0.0.1` or
- * `::1` is refused, never taken to the host's. The host's loopback is reached as `HOST_NAME` (or
- * the gateway's address), on a port a loopback entry of `hosts` allows there, and on no other.
+ * Its clients are microVMs, whose loopback is their own: a request for `localhost`, `127.0.0.1`, `::1`
+ * or any other form of them is refused, never taken to the host's. The host's loopback is reached
+ * as `HOST_NAME` (or the gateway's address), on a port a loopback entry of `hosts` allows there, and
+ * on no other (see `proxyRoute`).
  */
 export async function startProxy(options: ProxyOptions): Promise<Proxy> {
 	let resolve = options.resolve ?? resolveAll;

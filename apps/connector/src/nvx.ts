@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { join, posix, win32 } from "node:path";
-import { loopbackEntry } from "./sandbox-policy";
+import { HOST_NAME, loopbackEntry, loopbackName } from "./sandbox-policy";
 
 /**
  * The NVX release this connector runs every agent in: its version and, for each host, the package
@@ -757,34 +757,56 @@ export const GUEST_NETWORK = "10.0.0.2/24";
 export const GATEWAY = "10.0.0.1";
 
 /**
- * The name a guest reaches the host's own loopback by, as a container reaches its host by
- * `host.docker.internal`: its image's `/etc/hosts` gives it the gateway's address, and the proxy
- * takes it to the host's loopback on a port that a loopback entry of its list allows there (the AI
- * relay; Chopin's origin, its database or an owner's `--sandbox-host` there), and refuses every other.
- */
-export const HOST_NAME = "host.chopin.internal";
-
-/**
  * The hosts a guest reaches without the proxy (`NO_PROXY`): its own loopback, where a server it
- * starts listens (a test's web server, a browser's WebDriver). The proxy is on the host, whose
- * loopback isn't the guest's, and refuses every request for one.
+ * starts listens (a test's web server, a browser's WebDriver), with `::1` also in brackets, as Node
+ * (`NODE_USE_ENV_PROXY`) and Python match a URL's IPv6 host. The proxy is on the host, whose loopback
+ * isn't the guest's, and refuses every request for one.
  */
-export const GUEST_NO_PROXY = "localhost,127.0.0.1,::1";
+export const GUEST_NO_PROXY = "localhost,127.0.0.1,::1,[::1]";
+
+/** The port a URL of each scheme the connector hands a guest means when it names none. */
+const DEFAULT_PORTS: Readonly<Record<string, number>> = {
+	http: 80,
+	ws: 80,
+	https: 443,
+	wss: 443,
+	postgres: 5432,
+	postgresql: 5432,
+};
 
 /**
- * `value` with each URL on the host's loopback that `hosts`, the proxy's list, lets a guest reach
- * there naming the host as the guest reaches it, by {@link HOST_NAME}: in the guest, `localhost` and
- * `127.0.0.1` are its own. Any other URL is left as it is, one on the guest's own loopback among them.
+ * `url` (`scheme://…`) with its host renamed {@link HOST_NAME} when it is a loopback (see
+ * `loopbackName`) on a port `allowed` takes, its own or its scheme's; undefined for any other. The
+ * host is read as a URL parser reads an authority: after its last `@`, before its port, and before
+ * the first `/`, `?`, `#` or `\`; one with a port that is no number is no URL's.
+ */
+export function loopbackUrlInGuest(
+	url: string,
+	allowed: (port: number) => boolean,
+): string | undefined {
+	let scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(url);
+	if (!scheme) return undefined;
+	let start = scheme[0].length;
+	let end = url.slice(start).search(/[/?#\\]/);
+	let authority = url.slice(start, end < 0 ? undefined : start + end);
+	let at = authority.lastIndexOf("@") + 1;
+	let parts = /^(\[[^\]]*\]|[^:]*)(?::(\d*))?$/.exec(authority.slice(at));
+	if (!parts || !loopbackName(parts[1]!)) return undefined;
+	let port = parts[2] ? Number(parts[2]) : DEFAULT_PORTS[scheme[1]!.toLowerCase()];
+	if (port === undefined || port > 65_535 || !allowed(port)) return undefined;
+	return url.slice(0, start + at) + HOST_NAME + url.slice(start + at + parts[1]!.length);
+}
+
+/**
+ * `value` with each URL in it on the host's loopback that `hosts`, the proxy's list, lets a guest
+ * reach there naming the host as the guest reaches it, by {@link HOST_NAME} (see
+ * `loopbackUrlInGuest`): in the guest, `localhost` and `127.0.0.1` are its own. Any other URL is
+ * left as it is, one on the guest's own loopback among them.
  */
 export function hostLoopbackInGuest(value: string, hosts: readonly string[]): string {
 	return value.replace(
-		/\b(https?|wss?):\/\/(localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::(\d{1,5}))?(?![\w.-])/gi,
-		(url, scheme: string, _host: string, port: string | undefined) => {
-			let number = port ? Number(port) : /^(https|wss)$/i.test(scheme) ? 443 : 80;
-			return loopbackEntry(hosts, number)
-				? `${scheme}://${HOST_NAME}${port ? `:${port}` : ""}`
-				: url;
-		},
+		/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>`\\,;]*/gi,
+		url => loopbackUrlInGuest(url, port => !!loopbackEntry(hosts, port)) ?? url,
 	);
 }
 

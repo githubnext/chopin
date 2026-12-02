@@ -27,11 +27,11 @@ import {
 	type AgentImage,
 	GATEWAY,
 	GUEST_NO_PROXY,
-	HOST_NAME,
 	IMAGE_GUEST_PATH,
 	NVX_RELEASE,
 	type VmSpec,
 } from "./nvx";
+import { HOST_NAME } from "./sandbox-policy";
 import { holds, processStart, staleLock, type StartProbe } from "./workspace";
 
 /** The Node.js every image runs its agent on: the 24 line, pinned by version and SHA-256. */

@@ -166,11 +166,25 @@ test("a refused host is told with how to allow it, the host's loopback as its po
 	expect(listed).toEndWith(
 		" connect --sandbox-host registry.corp.example, then service install again if it runs as a service.",
 	);
-	for (let host of ["host.chopin.internal", "10.0.0.1"]) {
-		expect(refusalWords(host, 5432, "not listed")).toContain("--sandbox-host 127.0.0.1:5432,");
+	expect(refusalWords("Registry.Corp.Example.", 8443, "not listed")).toContain(
+		"--sandbox-host registry.corp.example:8443,",
+	);
+	for (let host of ["host.chopin.internal", "HOST.CHOPIN.INTERNAL.", "10.0.0.1", "[10.0.0.1]"]) {
+		expect(refusalWords(host, 5432, "not listed"), host).toContain(
+			"--sandbox-host host.chopin.internal:5432,",
+		);
 	}
 	expect(refusalWords("127.0.0.1", 19515, "own loopback")).toBe(
 		"An agent's microVM sent its proxy a request for 127.0.0.1:19515, the microVM's own loopback, which the proxy never takes to this machine's. A microVM reaches its own loopback without the proxy (NO_PROXY), and this machine's as host.chopin.internal.",
+	);
+	// Never a form of the loopback to allow, whatever the refusal said.
+	for (let host of ["2130706433", "127.1", "[0:0::1]", "localhost."]) {
+		let words = refusalWords(host, 8787, "not listed");
+		expect(words, host).toContain("the microVM's own loopback");
+		expect(words, host).not.toContain("--sandbox-host");
+	}
+	expect(refusalWords("[2001:db8::1]", 443, "not listed")).toBe(
+		"An agent's microVM was kept from reaching [2001:db8::1]:443, which --sandbox-host can't allow.",
 	);
 });
 
@@ -436,6 +450,15 @@ test("connect saves the sandbox options for service install, says where agents r
 			[["--no-sandbox"], "Unknown option: --no-sandbox"],
 			[["--sandbox-host", "https://example.com"], "--sandbox-host takes a host like example.com"],
 			[["--sandbox-host", "*"], "--sandbox-host takes a host like example.com"],
+			// A microVM's loopback is its own: this machine's is host.chopin.internal.
+			[
+				["--sandbox-host", "localhost:5432"],
+				"Allow a port of this machine's loopback as host.chopin.internal:<port>",
+			],
+			[
+				["--sandbox-host", "2130706433:5432"],
+				'--sandbox-host can\'t name a loopback such as "2130706433:5432"',
+			],
 		] as const
 	) {
 		let refused = await connect("pairing", [root, ...args, "--", "agent"]);

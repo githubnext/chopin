@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
-import { HOST_SANDBOX } from "./testing/host-sandbox";
+import { HOST_SANDBOX, hostSandbox } from "./testing/host-sandbox";
 import * as Permission from "./permission";
 import {
 	chmod,
@@ -174,6 +174,24 @@ test.skipIf(process.platform === "win32")(
 		expect(await readFile(file, "utf8")).toBe("from connect");
 	},
 );
+
+test("a build's agent is handed Chopin's MCP bridge with Chopin's origin as its microVM reaches it", async () => {
+	let file = join(await mkdtemp(join(tmpdir(), "chopin-servers-")), "servers");
+	let sandbox = hostSandbox({
+		reached: value => value.replace("http://127.0.0.1:1", "http://host.chopin.internal:1"),
+	});
+	await run({ live: true }, ["--live"], undefined, undefined, {
+		sandbox,
+		env: { CHOPIN_TEST_SERVERS: file },
+	});
+	let servers = JSON.parse(await readFile(file, "utf8")) as Array<
+		{ name: string; env: Array<{ name: string; value: string }> }
+	>;
+	let bridge = servers.find(server => server.name === "chopin-implementation");
+	expect(bridge?.env.find(variable => variable.name === "CHOPIN_BRIDGE_ORIGIN")?.value).toBe(
+		"http://host.chopin.internal:1",
+	);
+});
 
 test.each([true, false])(
 	"an investigation (spike=%s) uploads an image from its own repository through its run's bridge, and none from outside it",
