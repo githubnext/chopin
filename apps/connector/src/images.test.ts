@@ -661,6 +661,17 @@ test.skipIf(process.platform === "win32" || !hasDpkg)(
 		expect((await stat(join(admin, "info", "cc.list"))).mode & 0o777).toBe(0o644);
 		let audit = spawnSync("dpkg", [`--admindir=${admin}`, "--audit"], { encoding: "utf8" });
 		expect([audit.status, audit.stdout, audit.stderr]).toEqual([0, "", ""]);
+		// A database the build can't read stops it, though the last command of the pipe that reads it succeeds.
+		if (process.getuid?.() !== 0) {
+			await chmod(join(admin, "status"), 0o200);
+			let stopped = spawnSync("/bin/sh", ["-c", `umask 022; ${script} && echo recorded`], {
+				encoding: "utf8",
+				env: { ...process.env, R: root },
+			});
+			await chmod(join(admin, "status"), 0o644);
+			expect(stopped.status).not.toBe(0);
+			expect(stopped.stdout).not.toContain("recorded");
+		}
 	},
 );
 

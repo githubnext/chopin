@@ -220,6 +220,8 @@ const CONTROL_FILES = [
 export function dpkgRecords(): string[] {
 	let info = '"$R/var/lib/dpkg/info"';
 	return [
+		// A pipe fails when any of its commands does: a package or a database that can't be read stops the build.
+		"set -o pipefail",
 		`for deb in /in/toolchain/*.deb; do dpkg-deb -x "$deb" "$R"; { echo; dpkg-deb -f "$deb" | sed "1a Status: install ok installed"; } >> "$R/var/lib/dpkg/status"; name=$(dpkg-deb -f "$deb" Package); [ "$(dpkg-deb -f "$deb" Multi-Arch)" != same ] || name=$name:$(dpkg-deb -f "$deb" Architecture); dpkg-deb --fsys-tarfile "$deb" | tar -t | sed -e 's,^\\./,/,' -e 's,/$,,' -e 's,^$,/.,' > ${info}/"$name.list"; dpkg-deb --ctrl-tarfile "$deb" | tar -xOf - ./md5sums > ${info}/"$name.md5sums"; done`,
 		`awk 'BEGIN { RS = "" } /(^|\\n)Multi-Arch: same(\\n|$)/ { name = arch = ""; n = split($0, line, "\\n"); for (i = 1; i <= n; i++) { if (line[i] ~ /^Package: /) name = substr(line[i], 10); if (line[i] ~ /^Architecture: /) arch = substr(line[i], 15) } print name, arch }' "$R/var/lib/dpkg/status" | while read -r name arch; do if [ ! -e ${info}/"$name:$arch.list" ] && [ -e ${info}/"$name.list" ]; then for suffix in ${
 			CONTROL_FILES.join(" ")
