@@ -7,11 +7,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { historyPage } from "./inbox-api";
-import { historyQuery } from "./inbox-model";
+import { historyQuery, overSearchLimit } from "./inbox-model";
 
 import type { DecisionHistoryCard } from "@chopin/protocol/decision-inbox";
 
-export type DecisionHistoryStatus = "idle" | "loading" | "ready" | "error";
+/** `over-limit`: the search holds more words or characters than past decisions are searched with. */
+export type DecisionHistoryStatus = "idle" | "over-limit" | "loading" | "ready" | "error";
 
 export type DecisionHistory = {
 	/** `idle` with no query to search. */
@@ -41,6 +42,7 @@ const IDLE: Found = { status: "idle", cards: [], moreStatus: "idle" };
 
 export function useDecisionHistory(query: string, enabled: boolean): DecisionHistory {
 	let sent = enabled ? historyQuery(query) : undefined;
+	let over = enabled && overSearchLimit(query);
 	let [found, setFound] = useState<Found>(IDLE);
 	let [attempt, setAttempt] = useState(0);
 	let current = useRef(found);
@@ -69,7 +71,10 @@ export function useDecisionHistory(query: string, enabled: boolean): DecisionHis
 					});
 				},
 				() => {
-					if (!abort.signal.aborted) setFound(state => ({ ...state, status: "error" }));
+					// What an earlier search found is not this one's: none is shown beside the failure.
+					if (!abort.signal.aborted) {
+						setFound({ query: sent, status: "error", cards: [], moreStatus: "idle" });
+					}
 				},
 			);
 		}, SEARCH_SETTLE_MS);
@@ -109,11 +114,11 @@ export function useDecisionHistory(query: string, enabled: boolean): DecisionHis
 	let onRetry = useCallback(() => setAttempt(value => value + 1), []);
 
 	return useMemo(() => ({
-		status: found.status,
-		cards: found.cards,
-		more: !!found.next,
+		status: over ? "over-limit" : found.status,
+		cards: over ? [] : found.cards,
+		more: !over && !!found.next,
 		moreStatus: found.moreStatus,
 		onMore,
 		onRetry,
-	}), [found, onMore, onRetry]);
+	}), [found, onMore, onRetry, over]);
 }

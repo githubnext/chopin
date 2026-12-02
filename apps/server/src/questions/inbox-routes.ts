@@ -274,7 +274,7 @@ function decodedCursor(value: string | null): DecisionInboxCursor | undefined | 
 		let { v, a, c, d } = parsed as Record<string, unknown>;
 		if (
 			v !== 1 || typeof a !== "number" || !Number.isSafeInteger(a) || a < -1
-			|| typeof c !== "string" || !c || c.length > ID_LIMIT
+			|| typeof c !== "string" || !c || c.length > ID_LIMIT || c.includes("\0")
 			|| typeof d !== "string" || !isChannelId(d)
 		) return false;
 		return { askedAt: a, cardId: c, channelId: d };

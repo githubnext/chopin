@@ -22,6 +22,9 @@ describe("what a search of settled decisions finds", () => {
 		expect(searchWords([...ten, "w10"].join(" "))).toBeUndefined();
 		// Repeats count once toward the limit.
 		expect(searchWords([...ten, ...ten].join(" "))).toEqual(ten);
+		// No stored text holds a NUL, and PostgreSQL's text refuses one.
+		expect(searchWords("yes\0no")).toBeUndefined();
+		expect(searchWords("\0")).toBeUndefined();
 	});
 
 	it("searches a document only where the open list would list it", () => {

@@ -164,7 +164,8 @@ export class PostgresDecisionInboxStore implements DecisionInboxStore {
 	/**
 	 * The listed documents come first, with the words their project, title and parent's title do
 	 * not hold; then each document's rows, newest first by its own index, each holding the rest in
-	 * its search text, at most a page from each; then the newest page of all of them.
+	 * its search text, at most a page from each; then the newest page of all of them. After a
+	 * cursor, each document's rows start at the cursor's (asked, card) by a seek of that index.
 	 */
 	history(query: DecisionHistoryQuery) {
 		if (query.repositoryIds.length === 0) return Promise.resolve([]);
@@ -227,20 +228,17 @@ export class PostgresDecisionInboxStore implements DecisionInboxStore {
 							SELECT FROM unnest(documents.unplaced) AS word
 							WHERE strpos(history.search, word) = 0
 						)
-						AND (
-							${after === undefined}
-							OR history.asked_key < ${after?.askedAt ?? 0}
-							OR (
-								history.asked_key = ${after?.askedAt ?? 0}
-								AND (
-									history.card_id COLLATE "C" < ${after?.cardId ?? ""}
-									OR (
-										history.card_id = ${after?.cardId ?? ""}
-										AND documents."channelId" COLLATE "C" < ${after?.channelId ?? ""}
-									)
-								)
+						AND ${
+				after
+					? this.sql`
+							(history.asked_key, history.card_id COLLATE "C") <= (${after.askedAt}, ${after.cardId})
+							AND (
+								(history.asked_key, history.card_id COLLATE "C") < (${after.askedAt}, ${after.cardId})
+								OR documents."channelId" COLLATE "C" < ${after.channelId}
 							)
-						)
+						`
+					: this.sql`true`
+			}
 					ORDER BY history.asked_key DESC, history.card_id COLLATE "C" DESC
 					LIMIT ${query.limit}
 				) AS found

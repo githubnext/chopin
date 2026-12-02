@@ -300,6 +300,17 @@ describe("past decisions in a search", () => {
 		expect(none).not.toContain("Past decisions");
 		let more = text(rows({ cards: [], history: found(settled, { more: true }), query: "w" }));
 		expect(more).toContain("Show more past decisions");
+		let over = rows({
+			cards: [],
+			history: found([], { status: "over-limit" }),
+			query: "x",
+			total: 3,
+		});
+		expect(text(over)).toContain(
+			"Past decisions are searched with up to 10 words and 200 characters.",
+		);
+		expect(over).toMatch(/role="status">Past decisions are searched/);
+		expect(text(over)).not.toContain("No decisions match");
 	});
 
 	test("are searched even with no open decisions, and are not shown without a search", () => {
