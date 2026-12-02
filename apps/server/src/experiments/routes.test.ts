@@ -3496,7 +3496,8 @@ async function repositoryStoreSetup() {
 		clock: () => new Date(),
 		live: async () => undefined,
 	});
-	let context = await setup({ storage, lease }, { repositoryStores, app: fakeApp().app });
+	let { app } = fakeApp();
+	let context = await setup({ storage, lease }, { repositoryStores, app });
 	let planner = async (machineId: string, channelId: string) => {
 		let credential = "chopin_p_" + crypto.randomUUID().replaceAll("-", "").padEnd(43, "q");
 		await storage.plannerCredentials.put({
@@ -3511,7 +3512,7 @@ async function repositoryStoreSetup() {
 		context.request("/api/connector/repository-store", body, undefined, token, headers);
 	let end = (token: string, login: string) =>
 		context.request("/api/connector/repository-store/end", { login }, undefined, token);
-	return { ...context, server, repositoryStores, planner, ask, end };
+	return { ...context, server, repositoryStores, planner, ask, end, app };
 }
 
 test("a launch gets a login of its own to its repository's database, shown its own credential", async () => {
@@ -3585,6 +3586,38 @@ test("a Planner Chopin stopped on a machine gets its login back only with a cred
 	expect(server.admits(login.login, login.password, repositoryStoreName("repo"), new Date())).toBe(
 		true,
 	);
+});
+
+test("a spare Planner's login is checked again on every ask, and ends once the machine may no longer run Planners there", async () => {
+	let { alice, pair, ask, server, app } = await repositoryStoreSetup();
+	let laptop = await pair(alice.cookie);
+	let spare = { spare: "spare-0123456789ab", repository: "org/repo" };
+	let first = await (await ask(laptop.machineToken, spare)).json();
+	expect(server.logins.has(first.login)).toBe(true);
+	// Another repository can't renew it.
+	let elsewhere = await ask(laptop.machineToken, { ...spare, repository: "org/other" });
+	expect(elsewhere.ok).toBe(false);
+	expect(server.logins.has(first.login)).toBe(false);
+	let again = await (await ask(laptop.machineToken, spare)).json();
+	// Chopin's App is taken off the repository: the renewal is refused, and the login ends.
+	app.installation = async () => undefined;
+	let refused = await ask(laptop.machineToken, spare);
+	expect(refused.ok).toBe(false);
+	expect(server.logins.has(again.login)).toBe(false);
+});
+
+test("a Planner of an archived document is refused its login in words no connector reads as an older Chopin", async () => {
+	let { alice, documentId, pair, planner, ask, storage } = await repositoryStoreSetup();
+	let laptop = await pair(alice.cookie);
+	let credential = await planner(laptop.machine, documentId);
+	await storage.channels.archive({
+		id: documentId,
+		now: new Date(),
+		lease: await testLease(storage),
+	});
+	let refused = await ask(laptop.machineToken, { planner: credential });
+	expect(refused.status).not.toBe(404);
+	expect((await refused.json()).error).toBe("credential-invalid");
 });
 
 test("a revoked machine's launches lose their logins to their repositories' databases", async () => {

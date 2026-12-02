@@ -3,6 +3,7 @@ import { hkdfSync } from "node:crypto";
 import { decrypted, encrypted, imported } from "../auth/session";
 import { newStorePassword, repositoryLoginName, repositoryStoreName } from "./names";
 import { MachineStoreRefusal } from "./server";
+import { StorageError } from "../storage/errors";
 
 import type { RepositoryStoreLogin } from "@chopin/protocol/machine-store";
 import type { RepositoryLoginSlot, StoredRepositoryLogin } from "../storage/model";
@@ -120,6 +121,14 @@ export class RepositoryStores {
 		return record?.machineId === machineId ? record.repositoryId : undefined;
 	}
 
+	/** Ends the login a slot of this machine holds, if any. */
+	async endSlot(machineId: string, slot: RepositoryLoginSlot): Promise<void> {
+		let record = await this.#options.storage.repositoryLogins.bySlot(slotKey(machineId, slot));
+		if (record?.machineId === machineId) {
+			await this.#serial(record.role, () => this.#dropKept(record.role));
+		}
+	}
+
 	/** Ends the login its machine says its launch no longer needs; false for none it holds. */
 	end(machineId: string, role: string): Promise<boolean> {
 		return this.#serial(role, async () => {
@@ -163,10 +172,16 @@ export class RepositoryStores {
 
 	/** Ends every login a machine holds, as it is revoked or unpaired. */
 	async machineEnded(machineId: string): Promise<void> {
+		// Every one is tried, whichever fail: one that can't be dropped never keeps the rest open.
+		let failed: unknown[] = [];
 		for (let record of await this.#options.storage.repositoryLogins.list()) {
 			if (record.machineId !== machineId) continue;
-			await this.#serial(record.role, () => this.#dropKept(record.role));
+			await this.#serial(record.role, () => this.#dropKept(record.role)).catch(error => {
+				failed.push(error);
+			});
 		}
+		if (failed.length === 1) throw failed[0];
+		if (failed.length) throw new AggregateError(failed, "some of a machine's database logins stay");
 	}
 
 	/**
@@ -235,7 +250,8 @@ export class RepositoryStores {
 	async #over(record: StoredRepositoryLogin, now: number) {
 		if (record.state === "dropping") return true;
 		let machine = await this.#options.storage.machines.get(record.machineId);
-		if (!machine || machine.revokedAt) return true;
+		// One that must be authorized again holds no launch's login meanwhile, as no other credential.
+		if (!machine || machine.revokedAt || machine.reauthorizeAt) return true;
 		if (record.expiresAt.getTime() + STALE_LOGIN_MS <= now) return true;
 		return await this.#options.live(record) === false;
 	}
@@ -417,7 +433,13 @@ export class RepositoryStores {
 				if (held) await this.#serial(held.role, () => this.#dropKept(held.role));
 			}
 			await this.#returning(record, launch);
-			let renewed = await this.#renewed(record, launch.slot, key);
+			let renewed: StoredRepositoryLogin | undefined;
+			try {
+				renewed = await this.#renewed(record, launch.slot, key);
+			} catch (error) {
+				// The document's Planner here took a login of its own meanwhile: dropped on the next try.
+				if (!(error instanceof StorageError && error.failure === "conflict")) throw error;
+			}
 			if (renewed) return await this.#login(renewed);
 		}
 		throw new MachineStoreRefusal("this launch's database login kept changing; try again");

@@ -43,23 +43,27 @@ export class PostgresRepositoryLoginStore implements RepositoryLoginStore {
 	) {}
 	claim(input: StoredRepositoryLogin) {
 		return this.run("keep a launch's repository login", async () => {
-			await this.sql`
-				INSERT INTO repository_logins (
-					role_name, database_name, repository_id, machine_id, slot_key, slot, ciphertext, revision,
-					state, expires_at, created_at
-				) VALUES (
-					${input.role}, ${input.database}, ${input.repositoryId}, ${input.machineId}, ${input.key},
-					${
-				JSON.stringify(input.slot)
-			}::text::jsonb, ${input.ciphertext}, ${input.revision}, ${input.state},
-					${input.expiresAt}, ${input.createdAt}
-				)
-				ON CONFLICT (slot_key) DO NOTHING
-			`;
-			let [row] = await this.sql<Row[]>`
-				SELECT ${this.sql.unsafe(COLUMNS)} FROM repository_logins WHERE slot_key = ${input.key}
-			`;
-			return record(row!);
+			// The slot's login is read where none was inserted; one deleted in between is tried again.
+			for (let attempt = 0;; attempt++) {
+				let [made] = await this.sql<Row[]>`
+					INSERT INTO repository_logins (
+						role_name, database_name, repository_id, machine_id, slot_key, slot, ciphertext, revision,
+						state, expires_at, created_at
+					) VALUES (
+						${input.role}, ${input.database}, ${input.repositoryId}, ${input.machineId}, ${input.key},
+						${JSON.stringify(input.slot)}::text::jsonb, ${input.ciphertext}, ${input.revision},
+						${input.state}, ${input.expiresAt}, ${input.createdAt}
+					)
+					ON CONFLICT (slot_key) DO NOTHING
+					RETURNING ${this.sql.unsafe(COLUMNS)}
+				`;
+				if (made) return record(made);
+				let [kept] = await this.sql<Row[]>`
+					SELECT ${this.sql.unsafe(COLUMNS)} FROM repository_logins WHERE slot_key = ${input.key}
+				`;
+				if (kept) return record(kept);
+				if (attempt >= 4) throw new Error("the slot's login kept changing");
+			}
 		});
 	}
 	get(role: string) {

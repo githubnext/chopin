@@ -2414,7 +2414,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				fail("credential-invalid", "That Planner credential isn't one Chopin gave this machine.");
 			}
 			let channel = await auth.storage.channels.get(issued.channelId);
-			if (!channel || channel.archivedAt) fail("not-found");
+			// Never `not-found`, which a connector reads as a Chopin keeping no repository databases.
+			if (!channel || channel.archivedAt) {
+				fail("credential-invalid", "That Planner's document is archived or gone.");
+			}
 			let documentId = channel.id;
 			return {
 				machineId: machine.id,
@@ -2441,32 +2444,43 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			};
 		}
 		let slot = { kind: "spare" as const, spareId: asked.spare };
-		let held = await stores.held(machine.id, slot);
-		if (held) return { machineId: machine.id, repositoryId: held, slot };
-		// A spare holds its repository's login only where the machine could run its Planners.
-		await machineRefusal(() =>
-			launchGitHubToken(
-				{
-					machines: auth.machines,
-					github: auth.github,
-					...(options.app ? { app: options.app } : {}),
-					slug: auth.config.appSlug,
-					run: launchRun,
-					user: id => auth.storage.users.get(id),
-				},
-				machine,
-				{ repository: asked.repository, purpose: "check" },
-			)
-		);
-		let [owner, name] = asked.repository.split("/");
-		let installedRepository = auth.github.installedRepository?.bind(auth.github);
-		let installed = installedRepository && owner && name
-			? await machineRefusal(() =>
-				auth.machines.use(machine, token => installedRepository(token, owner, name))
-			)
-			: undefined;
-		if (!installed) fail("repository-forbidden", `This machine can't see ${asked.repository}.`);
-		return { machineId: machine.id, repositoryId: installed.repository.id, slot };
+		try {
+			// A spare holds its repository's login only while the machine could run its Planners, checked
+			// on every ask, its renewals' too.
+			await machineRefusal(() =>
+				launchGitHubToken(
+					{
+						machines: auth.machines,
+						github: auth.github,
+						...(options.app ? { app: options.app } : {}),
+						slug: auth.config.appSlug,
+						run: launchRun,
+						user: id => auth.storage.users.get(id),
+					},
+					machine,
+					{ repository: asked.repository, purpose: "check" },
+				)
+			);
+			let [owner, name] = asked.repository.split("/");
+			let installedRepository = auth.github.installedRepository?.bind(auth.github);
+			let installed = installedRepository && owner && name
+				? await machineRefusal(() =>
+					auth.machines.use(machine, token => installedRepository(token, owner, name))
+				)
+				: undefined;
+			if (!installed) fail("repository-forbidden", `This machine can't see ${asked.repository}.`);
+			let held = await stores.held(machine.id, slot);
+			if (held && held !== installed.repository.id) {
+				fail("repository-forbidden", "That spare Planner's login is another repository's.");
+			}
+			return { machineId: machine.id, repositoryId: installed.repository.id, slot };
+		} catch (error) {
+			// Refused, not just unanswered: the login it holds ends now.
+			if (error instanceof ExperimentError && error.code !== "unavailable") {
+				await stores.endSlot(machine.id, slot).catch(() => {});
+			}
+			throw error;
+		}
 	}
 	/**
 	 * A launch's login to its repository's database, where its Atomic keeps its sessions, so a launch
