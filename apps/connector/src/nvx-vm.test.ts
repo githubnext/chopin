@@ -94,7 +94,7 @@ let sandbox: Sandbox;
  */
 function ownUnit() {
 	let own = readFileSync("/proc/self/cgroup", "utf8").match(/^0::(.*)$/m)?.[1] ?? "";
-	return own.split("/").filter(Boolean).reverse().find(name => name !== "connector");
+	return own.split("/").filter(Boolean).toReversed().find(name => name !== "connector");
 }
 let unit = usable ? ownUnit() : undefined;
 let cap: PoolCap | NoCap = unit ? cgroupCap({ service: true, unit }) : { reason: "not-service" };
@@ -807,8 +807,8 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 	test("reaches Chopin through the proxy and nothing else", async () => {
 		let tokens = join(base, "runs", "vm-net.tokens");
 		mkdirSync(tokens, { recursive: true });
-		let get = (port: number | undefined, fd: number) =>
-			`exec ${fd}<>/dev/tcp/10.0.0.1/$P; printf 'GET http://127.0.0.1:${port}/ HTTP/1.1\\r\\nHost: x\\r\\nConnection: close\\r\\n\\r\\n' >&${fd}; timeout 5 tail -1 <&${fd}`;
+		let get = (host: string, port: number | undefined, fd: number) =>
+			`exec ${fd}<>/dev/tcp/10.0.0.1/$P; printf 'GET http://${host}:${port}/ HTTP/1.1\\r\\nHost: x\\r\\nConnection: close\\r\\n\\r\\n' >&${fd}; timeout 5 tail -1 <&${fd}`;
 		let { code, out } = await run({
 			kind: "build",
 			command: [
@@ -817,8 +817,11 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 				[
 					'P="${HTTP_PROXY##*:}"',
 					`timeout 3 bash -c 'exec 3<>/dev/tcp/10.0.0.1/${chopin.port}' 2>/dev/null && echo direct || echo no-direct`,
-					get(chopin.port, 4),
-					get(other.port, 5),
+					get("host.chopin.internal", chopin.port, 4),
+					get("host.chopin.internal", other.port, 5),
+					// The guest's loopback is its own: the proxy never takes it to the host's.
+					"echo",
+					get("127.0.0.1", chopin.port, 6),
 					"echo; getent hosts github.com >/dev/null && echo dns || echo no-dns",
 				].join("; "),
 			],
@@ -829,10 +832,62 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 		});
 		expect(code).toBe(0);
 		expect(out).toContain("no-direct");
-		expect(out).toContain("chopin\n");
+		expect(out.match(/^chopin$/gm)).toEqual(["chopin"]);
 		expect(out).not.toContain("other\n");
+		expect(out).toContain(`127.0.0.1:${chopin.port} is the microVM's own loopback`);
 		expect(out).toContain("no-dns");
 	}, 120_000);
+
+	test(
+		"a server on the guest's own loopback answers it there, while the host's is reached by its name in the guest, the AI relay's among them",
+		async () => {
+			let tokens = join(base, "runs", "vm-loopback.tokens");
+			mkdirSync(tokens, { recursive: true });
+			let relayed = sandbox.aiRelay!.open("chopin_launch_vm", [{
+				provider: "openai",
+				baseUrl: `http://127.0.0.1:${chopin.port}/api/v1/ai/openai/v1`,
+				placeholder: "chopin_ai_openai",
+				keyVariable: "OPENAI_API_KEY",
+			}]);
+			try {
+				let script = [
+					'const server = require("node:http").createServer((_, answer) => answer.end("guest\\n"));',
+					'server.listen(0, "127.0.0.1", async () => {',
+					"  const port = server.address().port;",
+					'  const run = require("node:util").promisify(require("node:child_process").execFile);',
+					"  const read = async url => { try { const answer = await fetch(url, { signal: AbortSignal.timeout(20000) }); return `${answer.status} ${(await answer.text()).trim()}`; } catch (error) { return `failed ${error.cause?.code ?? error}`; } };",
+					"  console.log(`own ${await read(`http://127.0.0.1:${port}/`)}`);",
+					"  console.log(`own-name ${await read(`http://localhost:${port}/`)}`);",
+					'  console.log(`own-curl ${(await run("curl", ["-s", "-m", "20", `http://127.0.0.1:${port}/`])).stdout.trim()}`);',
+					"  console.log(`chopin ${await read(process.env.CHOPIN_URL)}`);",
+					"  console.log(`relay ${await read(`${process.env.OPENAI_BASE_URL}/models`)}`);",
+					"  process.exit(0);",
+					"});",
+				].join("\n");
+				let { code, out, err } = await run({
+					kind: "build",
+					command: ["bash", "-c", `exec node -e '${script.replaceAll("'", "'\\''")}'`],
+					cwd: tokens,
+					env: {
+						CHOPIN_URL: `http://127.0.0.1:${chopin.port}`,
+						OPENAI_BASE_URL: relayed.baseUrls.openai!,
+					},
+					stdin: "ignore",
+					own: [tokens],
+				});
+				expect(code, err).toBe(0);
+				expect(out).toContain("own 200 guest\n");
+				expect(out).toContain("own-name 200 guest\n");
+				expect(out).toContain("own-curl guest\n");
+				expect(out).toContain("chopin 200 chopin\n");
+				expect(out).toContain("relay 200 chopin\n");
+				expect(relayed.baseUrls.openai).toStartWith("http://host.chopin.internal:");
+			} finally {
+				relayed.close();
+			}
+		},
+		120_000,
+	);
 
 	test(
 		"a run's MCP bridge runs on its image's Node and reaches Chopin's tools for the run through the proxy",

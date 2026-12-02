@@ -23,7 +23,15 @@ import {
 	packageSources,
 	TOOLCHAIN_PACKAGES,
 } from "./guest-packages";
-import { type AgentImage, IMAGE_GUEST_PATH, NVX_RELEASE, type VmSpec } from "./nvx";
+import {
+	type AgentImage,
+	GATEWAY,
+	GUEST_NO_PROXY,
+	HOST_NAME,
+	IMAGE_GUEST_PATH,
+	NVX_RELEASE,
+	type VmSpec,
+} from "./nvx";
 import { holds, processStart, staleLock, type StartProbe } from "./workspace";
 
 /** The Node.js every image runs its agent on: the 24 line, pinned by version and SHA-256. */
@@ -270,6 +278,9 @@ export function buildScript(recipe: ImageRecipe, user: GuestUser, uuid: string):
 		// The guest's git takes the repositories it is given, whoever the host says owns them, for
 		// every git it runs, receive-pack included, which drops settings from the environment.
 		'printf "[safe]\\n\\tdirectory = *\\n" >> "$R/etc/gitconfig"',
+		// The layer's hosts file is empty: the guest's own loopback by the one name the proxy refuses
+		// for it, and the host's, which it reaches through the proxy (see `HOST_NAME`).
+		`printf '127.0.0.1 localhost\\n::1 localhost\\n${GATEWAY} ${HOST_NAME}\\n' > "$R/etc/hosts"`,
 		`tools "$T/usr/bin/mkfs.erofs" -zlz4hc -U ${uuid} --all-root /out/image.erofs "$R"`,
 	].join("\n");
 }
@@ -796,7 +807,8 @@ export function vmBuilder(options: {
 						HTTP_PROXY: proxy,
 						https_proxy: proxy,
 						http_proxy: proxy,
-						NO_PROXY: "",
+						NO_PROXY: GUEST_NO_PROXY,
+						no_proxy: GUEST_NO_PROXY,
 						NODE_USE_ENV_PROXY: "1",
 						npm_config_update_notifier: "false",
 						npm_config_fund: "false",

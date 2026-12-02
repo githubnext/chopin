@@ -1,6 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
 import { startAiRelay } from "./ai-relay";
 import type { AiRelay } from "./ai-relay";
+import { HOST_NAME } from "./nvx";
+import { startProxy } from "./sandbox-proxy";
 
 const LAUNCH = "chopin_launch_relayed";
 
@@ -77,6 +79,33 @@ test("relays a provider's request to its base URL on Chopin, adding the launch's
 	expect(sent!.body).toBe(JSON.stringify({ model: "m" }));
 	expect(relayed.baseUrls.anthropic).toStartWith("http://127.0.0.1:");
 	expect(relayed.baseUrls.anthropic).not.toContain(LAUNCH);
+});
+
+test("a microVM's agent is handed the relay at the host's name in its guest, and reaches it there through the proxy", async () => {
+	let upstream = chopin();
+	let started = startAiRelay({ reachedAs: HOST_NAME });
+	stops.push(() => started.close());
+	let proxy = await startProxy({ hosts: [started.host] });
+	stops.push(() => proxy.close());
+	let relayed = started.open(LAUNCH, grants(upstream.origin));
+	expect(started.host).toStartWith("127.0.0.1:");
+	expect(relayed.baseUrls.openai).toStartWith(
+		`http://host.chopin.internal:${started.host.split(":")[1]}/`,
+	);
+	expect(relayed.catalogUrl).toStartWith("http://host.chopin.internal:");
+	let answer = await fetch(`${relayed.baseUrls.openai}/models`, {
+		headers: { authorization: "Bearer chopin_ai_openai" },
+		proxy: proxy.url,
+	});
+	expect(answer.status).toBe(200);
+	expect(upstream.seen.map(seen => seen.path)).toEqual(["/api/v1/ai/openai/v1/models"]);
+	// The guest's own loopback is never the host's, by the old name or any other.
+	let own = await fetch(relayed.baseUrls.openai!.replace("host.chopin.internal", "127.0.0.1"), {
+		headers: { authorization: "Bearer chopin_ai_openai" },
+		proxy: proxy.url,
+	});
+	expect(own.status).toBe(403);
+	expect(upstream.seen).toHaveLength(1);
 });
 
 test("asks for the models.dev catalog with one of the launch's stand-ins", async () => {

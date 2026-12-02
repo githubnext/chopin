@@ -1,6 +1,13 @@
 import { lookup } from "node:dns/promises";
 import { connect, createServer, isIP, type Server, type Socket } from "node:net";
-import { matchingEntries, ownerEntry } from "./sandbox-policy";
+import { GATEWAY, GUEST_NO_PROXY, HOST_NAME } from "./nvx";
+import {
+	entryHost,
+	loopbackEntry,
+	loopbackName,
+	matchingEntries,
+	ownerEntry,
+} from "./sandbox-policy";
 
 /** The proxy a sandbox's only way out goes through. */
 export type Proxy = {
@@ -42,6 +49,28 @@ export function privateAddress(address: string): boolean {
 		|| lower.startsWith("ff");
 }
 
+/**
+ * Where the proxy takes a request for `host` on `port`, by `hosts`: refused, for the microVM's own
+ * loopback (`localhost`, `127.0.0.1`, `::1`), which is never the host's, or for a destination no
+ * entry allows; else the name or address it connects to, and the entries that allow it. The host's
+ * loopback is reached as `HOST_NAME` or the gateway's address, on a port a loopback entry allows
+ * there, and only so; any other name is the one the request gave.
+ */
+export function proxyRoute(
+	hosts: readonly string[],
+	host: string,
+	port: number,
+): { refused: "own loopback" | "not listed" } | { target: string; entries: string[] } {
+	let name = host.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+	if (loopbackName(name)) return { refused: "own loopback" };
+	if (name === HOST_NAME || name === GATEWAY) {
+		let entry = loopbackEntry(hosts, port);
+		return entry ? { target: entryHost(entry)!, entries: [entry] } : { refused: "not listed" };
+	}
+	let entries = matchingEntries(hosts, host, port);
+	return entries.length ? { target: name, entries } : { refused: "not listed" };
+}
+
 async function resolveAll(host: string) {
 	return (await lookup(host, { all: true })).map(entry => entry.address);
 }
@@ -52,18 +81,28 @@ async function resolveAll(host: string) {
  * names and ports only, never what a tunnel carries. A built-in name is refused when it leads to a
  * private address; Chopin's own origin and the hosts the owner added are not, as they may be on a
  * private network (see `ownerEntry`).
+ *
+ * Its clients are microVMs, whose loopback is their own: a request for `localhost`, `127.0.0.1` or
+ * `::1` is refused, never taken to the host's. The host's loopback is reached as `HOST_NAME` (or
+ * the gateway's address), on a port a loopback entry of `hosts` allows there, and on no other.
  */
 export async function startProxy(options: ProxyOptions): Promise<Proxy> {
 	let resolve = options.resolve ?? resolveAll;
 	let told = new Set<string>();
 	let sockets = new Set<Socket>();
-	let refuse = (client: Socket, host: string, port: number, why: string) => {
+	let refuse = (
+		client: Socket,
+		host: string,
+		port: number,
+		why: string,
+		said = `is not on the allow list (${why})`,
+	) => {
 		let key = `${host}:${port}`;
 		if (!told.has(key)) {
 			told.add(key);
 			options.refused?.(host, port, why);
 		}
-		let body = `chopin sandbox: ${host}:${port} is not on the allow list (${why})\n`;
+		let body = `chopin sandbox: ${host}:${port} ${said}\n`;
 		client.end(
 			`HTTP/1.1 403 Forbidden\r\ncontent-type: text/plain\r\ncontent-length: ${
 				Buffer.byteLength(body)
@@ -71,16 +110,23 @@ export async function startProxy(options: ProxyOptions): Promise<Proxy> {
 		);
 	};
 	let open = async (client: Socket, host: string, port: number) => {
-		let entries = matchingEntries(options.hosts, host, port);
-		if (!entries.length) {
-			refuse(client, host, port, "not listed");
+		let route = proxyRoute(options.hosts, host, port);
+		if ("refused" in route) {
+			if (route.refused === "own loopback") {
+				refuse(
+					client,
+					host,
+					port,
+					route.refused,
+					`is the microVM's own loopback, which it reaches without this proxy (NO_PROXY=${GUEST_NO_PROXY}), and never this machine's`,
+				);
+			} else refuse(client, host, port, route.refused);
 			return undefined;
 		}
+		let { target, entries } = route;
 		let addresses: string[];
 		try {
-			addresses = isIP(host.replace(/^\[|\]$/g, ""))
-				? [host.replace(/^\[|\]$/g, "")]
-				: await resolve(host);
+			addresses = isIP(target) ? [target] : await resolve(target);
 		} catch {
 			client.end("HTTP/1.1 502 Bad Gateway\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
 			return undefined;

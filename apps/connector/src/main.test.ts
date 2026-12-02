@@ -14,7 +14,7 @@ import {
 import { installService, type ServiceHost } from "./service";
 import { collectStatus, formatStatus } from "./status";
 import { CONNECTOR_PROTOCOL, VERSION } from "./version";
-import { runCli } from "./main";
+import { refusalWords, runCli } from "./main";
 import { answerTokens } from "./testing/github-grant";
 import { hostRecipes, hostSandbox, SUPPORTED_HOST } from "./testing/host-sandbox";
 import { git, lockWorkspace } from "./workspace";
@@ -157,6 +157,22 @@ async function connect(
 		await chopin.stop(true);
 	}
 }
+
+test("a refused host is told with how to allow it, the host's loopback as its port there, and a microVM's own loopback with where it is reached instead", () => {
+	let listed = refusalWords("registry.corp.example", 443, "not listed");
+	expect(listed).toStartWith(
+		"An agent's microVM was kept from reaching registry.corp.example:443. To allow it: ",
+	);
+	expect(listed).toEndWith(
+		" connect --sandbox-host registry.corp.example, then service install again if it runs as a service.",
+	);
+	for (let host of ["host.chopin.internal", "10.0.0.1"]) {
+		expect(refusalWords(host, 5432, "not listed")).toContain("--sandbox-host 127.0.0.1:5432,");
+	}
+	expect(refusalWords("127.0.0.1", 19515, "own loopback")).toBe(
+		"An agent's microVM sent its proxy a request for 127.0.0.1:19515, the microVM's own loopback, which the proxy never takes to this machine's. A microVM reaches its own loopback without the proxy (NO_PROXY), and this machine's as host.chopin.internal.",
+	);
+});
 
 test("connect sends its protocol and stops when an older server refuses it", async () => {
 	let result = await connect("pairing");

@@ -53,24 +53,55 @@ test("a CONNECT to a listed host and port is tunnelled, and nothing else is", as
 		refused: (host, number) => refused.push(`${host}:${number}`),
 	});
 	proxies.push(proxy);
-	let tunnelled = await ask(
-		proxy,
-		`CONNECT 127.0.0.1:${port} HTTP/1.1\r\nhost: 127.0.0.1:${port}\r\n\r\n`,
-		"hello",
-	);
-	expect(tunnelled).toContain("HTTP/1.1 200 Connection Established");
-	expect(tunnelled).toContain("echo:hello");
+	// A microVM names the host's loopback by the host's name in it, or its gateway's address.
+	for (let host of ["host.chopin.internal", "10.0.0.1"]) {
+		let tunnelled = await ask(
+			proxy,
+			`CONNECT ${host}:${port} HTTP/1.1\r\nhost: ${host}:${port}\r\n\r\n`,
+			"hello",
+		);
+		expect(tunnelled, host).toContain("HTTP/1.1 200 Connection Established");
+		expect(tunnelled, host).toContain("echo:hello");
+	}
 	let other = await ask(proxy, "CONNECT example.org:443 HTTP/1.1\r\nhost: example.org:443\r\n\r\n");
 	expect(other).toContain("HTTP/1.1 403 Forbidden");
 	expect(other).toContain("example.org:443 is not on the allow list");
 	let wrongPort = await ask(
 		proxy,
-		`CONNECT 127.0.0.1:${port + 1} HTTP/1.1\r\nhost: 127.0.0.1:${port + 1}\r\n\r\n`,
+		`CONNECT host.chopin.internal:${port + 1} HTTP/1.1\r\nhost: host.chopin.internal:${
+			port + 1
+		}\r\n\r\n`,
 	);
 	expect(wrongPort).toContain("403 Forbidden");
 	// Each refused destination is said once, however often it is asked for.
 	await ask(proxy, "CONNECT example.org:443 HTTP/1.1\r\n\r\n");
-	expect(refused).toEqual(["example.org:443", `127.0.0.1:${port + 1}`]);
+	expect(refused).toEqual(["example.org:443", `host.chopin.internal:${port + 1}`]);
+});
+
+test("a request for a microVM's own loopback is refused, whatever the list allows on the host's", async () => {
+	let port = listener("reached");
+	let proxy = await startProxy({
+		hosts: [`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`],
+	});
+	proxies.push(proxy);
+	for (let host of ["127.0.0.1", "localhost", "[::1]", "127.0.0.2", "app.localhost", "0.0.0.0"]) {
+		let tunnel = await ask(
+			proxy,
+			`CONNECT ${host}:${port} HTTP/1.1\r\nhost: ${host}:${port}\r\n\r\n`,
+			"x",
+		);
+		expect(tunnel, host).toContain("403 Forbidden");
+		expect(tunnel, host).toContain(
+			`${host}:${port} is the microVM's own loopback, which it reaches without this proxy (NO_PROXY=localhost,127.0.0.1,::1)`,
+		);
+		expect(tunnel, host).not.toContain("reached:");
+		let page = await ask(
+			proxy,
+			`GET http://${host}:${port}/ HTTP/1.1\r\nhost: ${host}:${port}\r\n\r\n`,
+		);
+		expect(page, host).toContain("403 Forbidden");
+		expect(page, host).not.toContain("reached");
+	}
 });
 
 test("a plain HTTP request to a listed host is forwarded, and one to another is refused", async () => {
@@ -79,7 +110,7 @@ test("a plain HTTP request to a listed host is forwarded, and one to another is 
 	proxies.push(proxy);
 	let answer = await ask(
 		proxy,
-		`GET http://127.0.0.1:${port}/x?y=1 HTTP/1.1\r\nhost: 127.0.0.1:${port}\r\nproxy-connection: keep-alive\r\n\r\n`,
+		`GET http://host.chopin.internal:${port}/x?y=1 HTTP/1.1\r\nhost: host.chopin.internal:${port}\r\nproxy-connection: keep-alive\r\n\r\n`,
 	);
 	expect(answer).toContain("HTTP/1.1 200 OK");
 	expect(answer).toEndWith("page");
@@ -147,7 +178,7 @@ test("a WebSocket upgrade sent as a plain request, without CONNECT, reaches a li
 		proxies.push(proxy);
 		let key = Buffer.from("0123456789abcdef").toString("base64");
 		let head = (scheme: string) =>
-			`GET ${scheme}://127.0.0.1:${port}/socket?a=1 HTTP/1.1\r\nhost: 127.0.0.1:${port}\r\n`
+			`GET ${scheme}://host.chopin.internal:${port}/socket?a=1 HTTP/1.1\r\nhost: host.chopin.internal:${port}\r\n`
 			+ `upgrade: websocket\r\nconnection: keep-alive, Upgrade\r\nproxy-connection: keep-alive\r\n`
 			+ `sec-websocket-key: ${key}\r\nsec-websocket-version: 13\r\n\r\n`;
 		for (let scheme of ["http", "ws"]) {
@@ -168,7 +199,7 @@ test("a WebSocket upgrade sent as a plain request, without CONNECT, reaches a li
 		// A request that isn't an upgrade is still sent on once and closed.
 		let plain = await ask(
 			proxy,
-			`GET http://127.0.0.1:${port}/socket HTTP/1.1\r\nhost: 127.0.0.1:${port}\r\nconnection: keep-alive\r\n\r\n`,
+			`GET http://host.chopin.internal:${port}/socket HTTP/1.1\r\nhost: host.chopin.internal:${port}\r\nconnection: keep-alive\r\n\r\n`,
 		);
 		expect(plain).toContain("426");
 		// The allow list holds for an upgrade as for any request.
@@ -193,7 +224,7 @@ test("a built-in name that leads to a private address is refused, unless the ent
 	}
 	let local = await ask(
 		proxy,
-		`CONNECT localhost:${port} HTTP/1.1\r\nhost: localhost:${port}\r\n\r\n`,
+		`CONNECT host.chopin.internal:${port} HTTP/1.1\r\nhost: host.chopin.internal:${port}\r\n\r\n`,
 		"hi",
 	);
 	expect(local).toContain("200 Connection Established");
@@ -262,10 +293,10 @@ test("a host added once the proxy runs, as the machine's database is, is tunnell
 	let hosts = ["chopin.example:443"];
 	let proxy = await startProxy({ hosts });
 	proxies.push(proxy);
-	let before = await ask(proxy, `CONNECT 127.0.0.1:${port} HTTP/1.1\r\n\r\n`);
+	let before = await ask(proxy, `CONNECT host.chopin.internal:${port} HTTP/1.1\r\n\r\n`);
 	expect(before).toContain("403 Forbidden");
 	hosts.push(`127.0.0.1:${port}`);
-	let after = await ask(proxy, `CONNECT 127.0.0.1:${port} HTTP/1.1\r\n\r\n`, "startup");
+	let after = await ask(proxy, `CONNECT host.chopin.internal:${port} HTTP/1.1\r\n\r\n`, "startup");
 	expect(after).toContain("HTTP/1.1 200 Connection Established");
 	expect(after).toContain("database:startup");
 });

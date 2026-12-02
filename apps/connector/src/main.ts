@@ -64,7 +64,7 @@ import {
 	type Unsupported,
 } from "./sandbox";
 import { machineRecipes, openMachineSandbox } from "./machine-sandbox";
-import { nvxSupport, type SupportHost, unsupportedWords } from "./nvx";
+import { GATEWAY, HOST_NAME, nvxSupport, type SupportHost, unsupportedWords } from "./nvx";
 import { forgetMachineStore, provideMachineStore, storeReport } from "./machine-store";
 import type { MachineStoreOutcome } from "./machine-store";
 import { type SandboxSettings, validHostEntry } from "./sandbox-policy";
@@ -395,6 +395,26 @@ function sandboxSaved(saved: (SandboxSettings & { require?: unknown; off?: unkno
  * copied. `--install-service` installs the service once connected, then stops; `injected` stands
  * in for this machine's service manager and chopin in tests.
  */
+/**
+ * What the owner is told of a connection the sandbox's proxy refused (see `proxyRoute`): how to allow
+ * it, which for this machine's loopback is the port as a loopback entry; or, for a request for the
+ * microVM's own loopback, which nothing allows, where the microVM reaches each loopback.
+ */
+export function refusalWords(host: string, port: number, why: string) {
+	let entry = `${host}:${port}`;
+	if (why === "own loopback") {
+		return `An agent's microVM sent its proxy a request for ${entry}, the microVM's own loopback, `
+			+ "which the proxy never takes to this machine's. A microVM reaches its own loopback without "
+			+ `the proxy (NO_PROXY), and this machine's as ${HOST_NAME}.`;
+	}
+	let name = host.toLowerCase();
+	let allow = name === HOST_NAME || name === GATEWAY
+		? `127.0.0.1:${port}`
+		: `${host}${port === 443 || port === 80 ? "" : `:${port}`}`;
+	return `An agent's microVM was kept from reaching ${entry}. To allow it: ${SELF} connect `
+		+ `--sandbox-host ${allow}, then service install again if it runs as a service.`;
+}
+
 export async function connect(args: string[], injected: Injected = {}) {
 	let parsed = parseArgs(args, {
 		flags: ["service", "install-service", "skip-check", "no-planner-spare"],
@@ -620,17 +640,11 @@ export async function connect(args: string[], injected: Injected = {}) {
 				if (paired) void reportCapability(url, paired, problem).catch(() => {});
 				away?.abort();
 			},
-			refused(host, port) {
+			refused(host, port, why) {
 				let entry = `${host}:${port}`;
 				if (told.has(entry)) return;
 				told.add(entry);
-				output.say(
-					output.style.dim(
-						`  An agent's microVM was kept from reaching ${entry}. To allow it: ${SELF} connect `
-							+ `--sandbox-host ${host}${port === 443 || port === 80 ? "" : `:${port}`}`
-							+ ", then service install again if it runs as a service.",
-					),
-				);
+				output.say(output.style.dim(`  ${refusalWords(host, port, why)}`));
 			},
 		});
 	} catch (error) {

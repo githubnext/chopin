@@ -43,9 +43,12 @@ import {
 	artifactsAt,
 	deviceDenied,
 	environmentFile,
+	GUEST_NO_PROXY,
 	GUEST_WORK,
 	guestProgram,
 	type GuestRepository,
+	HOST_NAME,
+	hostLoopbackInGuest,
 	type Hypervisor,
 	type HypervisorDevice,
 	IMAGE_GUEST_PATH,
@@ -130,6 +133,11 @@ export type Sandbox = {
 	aiRelay?: AiRelay;
 	/** What a process its guest starts needs to reach out: the proxy's variables. */
 	guestEnvironment?: Record<string, string>;
+	/**
+	 * `value` naming each host address in it as its guests reach that address: one on the host's
+	 * loopback by the host's name in a guest (see `hostLoopbackInGuest`).
+	 */
+	reached?: (value: string) => string;
 	/** How a run's agent starts the MCP bridge to Chopin's tools for its run, beside it. */
 	bridge: { command: string; args: string[] };
 	/** The folder its guests clone their repositories in (see `guestRepositoryPath`). */
@@ -251,8 +259,8 @@ export type SandboxOptions = {
 	building?: (recipes: ImageRecipe[]) => void;
 	/** Hears that another chopin on the base dir is building an image this one needs, and waits. */
 	waiting?: (recipes: ImageRecipe[]) => void;
-	/** Hears each host the proxy refuses, once. */
-	refused?: (host: string, port: number) => void;
+	/** Hears each host the proxy refuses, once, with why (see `proxyRoute`). */
+	refused?: (host: string, port: number, why: string) => void;
 	/** Hears of a microVM that outlived its stop (on Windows), which a restart may be needed to end. */
 	wedged?: (detail: string) => void;
 	/** Hears of a microVM that didn't start and is started again. */
@@ -1328,11 +1336,11 @@ export async function createSandbox(options: SandboxOptions): Promise<Sandbox> {
 	await sweepRunFolders(directory);
 	// Before anything is started that would have to be stopped again were it to fail.
 	let bridge = await guestBridge(directory);
-	let aiRelay = startAiRelay();
+	let aiRelay = startAiRelay({ reachedAs: HOST_NAME });
 	let hosts = [...allowedHosts(options.server, settings.hosts), aiRelay.host];
 	let proxy: Proxy = await startProxy({
 		hosts,
-		refused: (name, port) => options.refused?.(name, port),
+		refused: (name, port, why) => options.refused?.(name, port, why),
 	});
 	let vm: VmOptions = {
 		...options.start ? { start: options.start } : {},
@@ -1394,6 +1402,7 @@ export async function createSandbox(options: SandboxOptions): Promise<Sandbox> {
 							...settings.hidden ? { hidden: settings.hidden } : {},
 							files: [{ host: bridge, guest: GUEST_BRIDGE_PATH }],
 							size: admission.size,
+							hosts,
 						}),
 						setup,
 						directory,
@@ -1442,9 +1451,10 @@ export async function createSandbox(options: SandboxOptions): Promise<Sandbox> {
 		guestEnvironment: {
 			HTTPS_PROXY: `http://10.0.0.1:${proxy.port}`,
 			HTTP_PROXY: `http://10.0.0.1:${proxy.port}`,
-			NO_PROXY: "",
+			NO_PROXY: GUEST_NO_PROXY,
 			NODE_USE_ENV_PROXY: "1",
 		},
+		reached: value => hostLoopbackInGuest(value, hosts),
 		allow(entry) {
 			if (validAllowedEntry(entry) && !hosts.includes(entry)) hosts.push(entry);
 		},
