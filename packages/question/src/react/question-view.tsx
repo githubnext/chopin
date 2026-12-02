@@ -198,12 +198,30 @@ function Presence(
 	return render ? render(people) : <Badges people={people} />;
 }
 
-function DecisionHeading() {
+/** A settled card's head, with the host's actions at its end, as an open card's head has them. */
+function DecisionHeading({ actions }: { actions?: ReactNode }) {
 	return (
-		<header className="flex items-center gap-2 px-3 py-2.5 hairline-b">
+		<header className="question-settled-row flex items-center gap-2 px-3 py-2.5 hairline-b">
 			<CheckIcon aria-hidden="true" size={16} />
-			<span className="text-sm font-medium text-text-primary">Decision</span>
+			<span className="flex-1 text-sm font-medium text-text-primary">Decision</span>
+			{actions && <span className="question-head-actions">{actions}</span>}
 		</header>
+	);
+}
+
+/**
+ * A settled line, with the host's actions at its end when no head carries them. `edge` is a line
+ * at the card's own edge, padded as the "Decision" head is; otherwise it sits in the card's body.
+ */
+function SettledLine(
+	{ actions, children, edge = false }: { actions?: ReactNode; children: ReactNode; edge?: boolean },
+) {
+	if (!actions) return <>{children}</>;
+	return (
+		<div className={`flex items-start gap-2${edge ? " question-settled-row" : ""}`}>
+			<div className="min-w-0 flex-1">{children}</div>
+			<span className="question-head-actions">{actions}</span>
+		</div>
 	);
 }
 
@@ -792,30 +810,40 @@ function Resolved(
 }
 
 /** A question nobody answered. There is nothing to show but who ended it. */
-function Cancelled({ resolver }: { resolver?: string }) {
+function Cancelled({ actions, resolver }: { actions?: ReactNode; resolver?: string }) {
 	return (
-		<div className="px-3 py-2.5">
-			<p className="m-0 text-sm text-text-secondary">
-				{resolver && resolver !== "system"
-					? `Cancelled by @${resolver}`
-					: "Cancelled — the question was never answered."}
-			</p>
-		</div>
+		<SettledLine actions={actions} edge>
+			<div className="px-3 py-2.5">
+				<p className="m-0 text-sm text-text-secondary">
+					{resolver && resolver !== "system"
+						? `Cancelled by @${resolver}`
+						: "Cancelled — the question was never answered."}
+				</p>
+			</div>
+		</SettledLine>
 	);
 }
 
-function Discarded({ definition, resolver }: { definition: Definition; resolver?: string }) {
+function Discarded(
+	{ actions, definition, resolver }: {
+		actions?: ReactNode;
+		definition: Definition;
+		resolver?: string;
+	},
+) {
 	let questions = definition.questions.map(question => questionHeading(question.question)).join(
 		", ",
 	);
 	let discarded = resolver && resolver !== "system" ? `Discarded by @${resolver}` : "Discarded";
 	return (
-		<div className="px-3 py-2.5">
-			<p className="m-0 text-sm text-text-secondary">
-				{discarded}
-				{questions ? ` — ${questions}` : ""}
-			</p>
-		</div>
+		<SettledLine actions={actions} edge>
+			<div className="px-3 py-2.5">
+				<p className="m-0 text-sm text-text-secondary">
+					{discarded}
+					{questions ? ` — ${questions}` : ""}
+				</p>
+			</div>
+		</SettledLine>
 	);
 }
 
@@ -847,22 +875,24 @@ const EXPIRED_NOTE =
  * Unlike a cancelled card it stays in the document, so it keeps what was asked
  * beside the note saying nobody answered.
  */
-function Expired({ definition }: { definition: Definition }) {
+function Expired({ actions, definition }: { actions?: ReactNode; definition: Definition }) {
 	return (
-		<div className="space-y-2 px-3 py-2.5">
-			{definition.questions.map(question => {
-				let { heading, body } = questionParts(question.question);
-				return (
-					<div key={question.id}>
-						<p className="m-0 text-sm text-text-secondary">
-							<MarkdownLine text={heading} />
-						</p>
-						{body && <MarkdownBlocks place="body" text={body} />}
-					</div>
-				);
-			})}
-			<p className="m-0 text-sm text-text-primary">{EXPIRED_NOTE}</p>
-		</div>
+		<SettledLine actions={actions} edge>
+			<div className="space-y-2 px-3 py-2.5">
+				{definition.questions.map(question => {
+					let { heading, body } = questionParts(question.question);
+					return (
+						<div key={question.id}>
+							<p className="m-0 text-sm text-text-secondary">
+								<MarkdownLine text={heading} />
+							</p>
+							{body && <MarkdownBlocks place="body" text={body} />}
+						</div>
+					);
+				})}
+				<p className="m-0 text-sm text-text-primary">{EXPIRED_NOTE}</p>
+			</div>
+		</SettledLine>
 	);
 }
 
@@ -1051,12 +1081,15 @@ export function QuestionView(props: QuestionViewProps) {
 		};
 	}, []);
 
+	// The host's head actions sit in the "Decision" head of a one-question card, else beside the
+	// settled line, so every card keeps them whatever became of it.
+	let lineActions = single ? undefined : headerActions;
 	if (status === "discarded") {
 		return (
 			<div>
-				{single && <DecisionHeading />}
+				{single && <DecisionHeading actions={headerActions} />}
 				{aside}
-				<Discarded definition={definition} resolver={resolver} />
+				<Discarded actions={lineActions} definition={definition} resolver={resolver} />
 			</div>
 		);
 	}
@@ -1067,11 +1100,11 @@ export function QuestionView(props: QuestionViewProps) {
 	if (status === "cancelled" || status === "expired") {
 		return (
 			<div>
-				{single && <DecisionHeading />}
+				{single && <DecisionHeading actions={headerActions} />}
 				{aside}
 				{status === "expired"
-					? <Expired definition={definition} />
-					: <Cancelled resolver={resolver} />}
+					? <Expired actions={lineActions} definition={definition} />
+					: <Cancelled actions={lineActions} resolver={resolver} />}
 			</div>
 		);
 	}
@@ -1109,7 +1142,9 @@ export function QuestionView(props: QuestionViewProps) {
 					)
 					: (
 						<div>
-							<p className="m-0 px-2 text-sm text-text-secondary">Saved decision</p>
+							<SettledLine actions={headerActions}>
+								<p className="m-0 px-2 text-sm text-text-secondary">Saved decision</p>
+							</SettledLine>
 							{aside && <div className="question-resolved-meta">{aside}</div>}
 						</div>
 					)}

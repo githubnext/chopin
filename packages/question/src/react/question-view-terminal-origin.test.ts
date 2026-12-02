@@ -110,3 +110,17 @@ test("invalid and multi-question suggestions never gain a from chat label", () =
 		expect(markup).not.toContain("from chat");
 	}
 });
+
+for (let [name, definition] of [["single", AUTH], ["legacy multi", LEGACY]] as const) {
+	test(`${name} discarded, cancelled, expired and unprojected cards keep the host's head actions`, () => {
+		let actions = createElement("button", { "data-head-action": "", type: "button" }, "Collapse");
+		for (let status of ["discarded", "cancelled", "expired", "answered"] as const) {
+			let markup = render({ definition, drafts: {}, headerActions: actions, status });
+			expect({ status, actions: markup.match(/data-head-action/g)?.length }).toEqual({
+				status,
+				actions: 1,
+			});
+			expect(markup).toContain('class="question-head-actions"');
+		}
+	});
+}

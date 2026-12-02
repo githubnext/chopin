@@ -86,12 +86,25 @@ let SPACING_DECIDED: Questionnaire = {
 	}],
 };
 
+let SHORTCUTS_EXPIRED: Questionnaire = {
+	id: "audit-shortcuts-expired",
+	status: "expired",
+	questions: [{
+		id: "q",
+		header: "Shortcuts",
+		prompt: "Should a control's tooltip show its shortcut?",
+		multiple: false,
+		options: [{ id: "always", label: "Always" }, { id: "never", label: "Never" }],
+	}],
+};
+
 let DECK = questionnaireFixtureStore([DENSITY, ROLLOUT]);
 let COLLAPSED = questionnaireFixtureStore([
 	{ ...ROLLOUT, id: "audit-rollout-collapsed" },
 	{ ...DENSITY_DECIDED, id: "audit-density-collapsed" },
 	{ ...DECIDED, id: "audit-auth-collapsed" },
 	{ ...TONE, id: "audit-tone-collapsed" },
+	SHORTCUTS_EXPIRED,
 ]);
 /** Whose Decisions view the collapsed specimen is: a person who chose Collapse all. */
 const COLLAPSED_VIEWER = "design-audit-collapsed";
@@ -132,29 +145,37 @@ function Pane(
 
 /**
  * The pane as it opens for a person who chose Collapse all, which is kept in this browser, and a
- * decision a link asks for (as a past decision found by the inbox's search does) opening in it.
+ * decision a link asks for (as a past decision found by the inbox's search does) opening in it,
+ * or, for one the document no longer holds (a cancelled one), saying so.
  */
 function CollapsedPane() {
 	useState(() => keepCollapsedView(COLLAPSED_VIEWER, true));
 	let [reveal, setReveal] = useState<DecisionsProps["reveal"]>();
+	let link = (widget: string) => () =>
+		setReveal(current => ({ widget, token: (current?.token ?? 0) + 1 }));
 	return (
 		<Pane
-			label="Collapsed: open, answered and discarded"
+			label="Collapsed: open, answered, discarded and expired"
 			reveal={reveal}
 			self={COLLAPSED_VIEWER}
 			store={COLLAPSED}
 		>
-			<button
-				className="btn btn-sm btn-secondary justify-self-start"
-				onClick={() =>
-					setReveal(current => ({
-						widget: "audit-auth-collapsed",
-						token: (current?.token ?? 0) + 1,
-					}))}
-				type="button"
-			>
-				Open a link to the auth decision
-			</button>
+			<div className="flex flex-wrap gap-2">
+				<button
+					className="btn btn-sm btn-secondary"
+					onClick={link("audit-auth-collapsed")}
+					type="button"
+				>
+					Open a link to the auth decision
+				</button>
+				<button
+					className="btn btn-sm btn-secondary"
+					onClick={link("audit-cancelled")}
+					type="button"
+				>
+					Open a link to a cancelled decision
+				</button>
+			</div>
 		</Pane>
 	);
 }
@@ -171,7 +192,7 @@ function Sample({ children, label }: { children: ReactNode; label: string }) {
 export function DecisionsPlate() {
 	return (
 		<AuditPlate
-			description="The Decisions pane with an open deck, one open decision, resolved history, relation notes and no decisions; then collapsed: every card at once, and each kind of card on its own, showing only its questions and the answer chosen."
+			description="The Decisions pane with an open deck, one open decision, resolved history, relation notes and no decisions; then collapsed: every card at once (open, answered, discarded and expired, each opening and collapsing again on its own), each kind of card on its own, showing only its questions and the answer chosen, and a link opening a card or saying a cancelled one is gone."
 			item="decisions"
 			title="Decisions"
 		>

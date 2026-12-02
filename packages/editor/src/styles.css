@@ -2009,6 +2009,11 @@
 	max-width: calc(var(--plan-measure) + var(--plan-gutter) * 2);
 }
 
+/* A card a link asked for that the document no longer holds. */
+.plan-decisions-missing {
+	margin-block-end: calc(var(--spacing) * 3);
+}
+
 /* Collapse all, above the cards at their right edge. */
 .plan-decisions-toolbar {
 	display: flex;
