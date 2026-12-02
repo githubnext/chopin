@@ -37,6 +37,8 @@ import type { AiCredentials, AiLaunch, AiLaunchGrants } from "../ai/credentials"
 import { AI_ACCOUNT_UNCHECKED_RUN, NO_AI_ACCOUNT_RUN } from "@chopin/protocol/ai-credentials";
 import { MachineStores } from "../machine-store/service";
 import { FakeMachineStoreServer } from "../machine-store/fake-server.test-fixtures";
+import { repositoryStoreName } from "../machine-store/names";
+import { RepositoryStores } from "../machine-store/repositories";
 
 function text(value: { result: { content: Array<{ text: string }> } }) {
 	return JSON.parse(value.result.content[0].text);
@@ -83,6 +85,7 @@ async function setup(
 		app?: GitHubApp;
 		ai?: () => AiCredentials | undefined;
 		machineStores?: MachineStores;
+		repositoryStores?: RepositoryStores;
 		/** The chopin release this server recommends; `0.1.3` unless said. */
 		connectorVersion?: string | undefined;
 	} = {},
@@ -186,7 +189,10 @@ async function setup(
 			};
 		},
 		lease: () => lease,
-		revoked: async id => await extra.machineStores?.disable(id),
+		revoked: async id => {
+			await extra.machineStores?.disable(id);
+			await extra.repositoryStores?.machineEnded(id);
+		},
 	});
 	let router = new Router();
 	let lock = { locked: false, documents: new Set<string>() };
@@ -3479,6 +3485,114 @@ const UNSAID = {
 };
 
 /** `ask` from an older connector is told to update, and from one that doesn't say, refused. */
+async function repositoryStoreSetup() {
+	let storage = new MemoryStorage();
+	let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+	let server = new FakeMachineStoreServer();
+	let repositoryStores = new RepositoryStores({
+		storage,
+		server,
+		key: new Uint8Array(32).fill(6),
+		clock: () => new Date(),
+		live: async () => undefined,
+	});
+	let context = await setup({ storage, lease }, { repositoryStores, app: fakeApp().app });
+	let planner = async (machineId: string, channelId: string) => {
+		let credential = "chopin_p_" + crypto.randomUUID().replaceAll("-", "").padEnd(43, "q");
+		await storage.plannerCredentials.put({
+			digest: credentialDigest(credential),
+			machineId,
+			channelId,
+			expiresAt: new Date(Date.now() + 900_000),
+		});
+		return credential;
+	};
+	let ask = (token: string, body: unknown, headers: Record<string, string> = CURRENT) =>
+		context.request("/api/connector/repository-store", body, undefined, token, headers);
+	let end = (token: string, login: string) =>
+		context.request("/api/connector/repository-store/end", { login }, undefined, token);
+	return { ...context, server, repositoryStores, planner, ask, end };
+}
+
+test("a launch gets a login of its own to its repository's database, shown its own credential", async () => {
+	let { alice, bob, documentId, document, pair, planner, ask, end, server } =
+		await repositoryStoreSetup();
+	let laptop = await pair(alice.cookie);
+	let desk = await pair(bob.cookie);
+	let credential = await planner(laptop.machine, documentId);
+	let first = await ask(laptop.machineToken, { planner: credential });
+	expect(first.status).toBe(200);
+	expect(first.headers.get("cache-control")).toBe("no-store");
+	let login = await first.json();
+	let database = repositoryStoreName("repo");
+	expect(login.login).toStartWith(`${database}_`);
+	expect(login.url).toBe(
+		`postgresql://${login.login}@db.example.com:5432/${database}?sslmode=verify-full`,
+	);
+	expect(server.admits(login.login, login.password, database, new Date())).toBe(true);
+	expect(await (await ask(laptop.machineToken, { planner: credential })).json()).toMatchObject({
+		login: login.login,
+		password: login.password,
+	});
+	// Another machine can't use this machine's credential, nor end its login.
+	expect((await (await ask(desk.machineToken, { planner: credential })).json()).error)
+		.toBe("credential-invalid");
+	expect(await (await end(desk.machineToken, login.login)).json()).toEqual({ ended: false });
+	// A document of another repository on the same machine: a login of its own, to that one alone.
+	let other = await document("elsewhere");
+	let theirs =
+		await (await ask(laptop.machineToken, { planner: await planner(laptop.machine, other) }))
+			.json();
+	expect(theirs.url).toEndWith(`/${repositoryStoreName("elsewhere")}?sslmode=verify-full`);
+	expect(server.admits(theirs.login, theirs.password, database, new Date())).toBe(false);
+	expect(await (await end(laptop.machineToken, login.login)).json()).toEqual({ ended: true });
+	expect(server.logins.has(login.login)).toBe(false);
+	expect(server.admits(theirs.login, theirs.password, repositoryStoreName("elsewhere"), new Date()))
+		.toBe(true);
+	// A spare Planner of a repository the machine could run Planners in, by its own id.
+	let spare = await ask(laptop.machineToken, {
+		spare: "spare-0123456789ab",
+		repository: "org/repo",
+	});
+	expect((await spare.json()).url).toEndWith(`/${database}?sslmode=verify-full`);
+	// Never for a repository it couldn't run a Planner in.
+	let refused = await ask(laptop.machineToken, {
+		spare: "spare-ba9876543210",
+		repository: "org/other",
+	});
+	expect(refused.ok).toBe(false);
+	expect(server.logins.size).toBe(2);
+	expect((await (await ask(laptop.machineToken, { run: "chopin_r_unknown" })).json()).error)
+		.toBe("credential-invalid");
+});
+
+test("a revoked machine's launches lose their logins to their repositories' databases", async () => {
+	let { alice, documentId, pair, planner, ask, request, server } = await repositoryStoreSetup();
+	let laptop = await pair(alice.cookie);
+	let login =
+		await (await ask(laptop.machineToken, { planner: await planner(laptop.machine, documentId) }))
+			.json();
+	expect(server.logins.has(login.login)).toBe(true);
+	expect(
+		(await request(`/api/connector/machines/${laptop.machine}/revoke`, {}, alice.cookie)).status,
+	)
+		.toBe(200);
+	expect(server.logins.has(login.login)).toBe(false);
+	expect((await ask(laptop.machineToken, { planner: "chopin_p_" + "z".repeat(43) })).ok).toBe(
+		false,
+	);
+});
+
+test("a connector that would run agents outside a microVM gets no login to a repository's database", async () => {
+	let { alice, documentId, pair, planner, ask, server } = await repositoryStoreSetup();
+	let laptop = await pair(alice.cookie);
+	let credential = await planner(laptop.machine, documentId);
+	await refusedOutsideMicrovms(headers =>
+		ask(laptop.machineToken, { planner: credential }, headers)
+	);
+	expect(server.logins.size).toBe(0);
+});
+
 async function refusedOutsideMicrovms(ask: (headers: Record<string, string>) => Promise<Response>) {
 	let older = await ask(OLDER);
 	expect(older.status).toBe(409);

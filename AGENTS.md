@@ -340,6 +340,19 @@ durable.
   (`apps/connector/src/machine-store.ts`), never the person's `~/.atomic`. A failure
   never fails pairing; the connector and the Machines page say it, a standalone `chopin pair`
   through `POST /api/connector/machine-store` with `problem`.
+- **A launch's login reaches its repository alone.** On the same server, each repository
+  has one Atomic database, its `NOLOGIN` role and `atomic` schema, made idempotently on first
+  use (`apps/server/src/machine-store/repositories.ts`). Each launch (a document's Planner on
+  one machine, a run, a spare Planner) gets one login role of its own, asked for with the
+  launch's own credential, that connects to that database alone and acts as its role there, so
+  each launch's Atomic migrates the schema. Asking again returns the same role and password with
+  a later deadline (`VALID UNTIL`, never moved back); a login ends with its launch (the
+  connector's `/repository-store/end`, a withdrawn Planner, a revoked machine, or the sweep
+  finding its run over), and the sweep drops the role of one past its deadline (asking again
+  makes it anew) and every login role it keeps no record of. Every change to a login takes its
+  own advisory lock on the server, and an ask that raced a drop drops what it made. The
+  connector writes each launch's login into that launch's own Atomic directory only and renews
+  it halfway through what is left (`LaunchStore` in `apps/connector/src/machine-store.ts`).
 - **Planner ownership is process-bound.** The first eligible Planner or
   model-backed research request supplies its GitHub App token and Copilot
   entitlement. Server-authored turns nobody typed (re-linking decisions after a

@@ -402,7 +402,7 @@ Remote Planner backends receive their per-session AI grants the same way over th
 When your Chopin server provides a PostgreSQL database for machine agent sessions, pairing and `chopin connect` configure it automatically:
 
 1. `chopin` requests a dedicated database login for this machine, saves it under `agent-store/` (with the password stored separately at mode `0600`), and installs `@bastani/atomic-storage-postgres` (`^0.10.26`) once.
-2. Each Atomic run and Planner receives a copy of the adapter, its `storage-password` file, and a generated `settings.json` inside its private microVM state folder (your personal `~/.atomic` is never modified).
+2. Each Planner, spare Planner and run then asks Chopin, with its own credential, for a login of its own to its repository's database, so a later Planner or build of the same repository on any machine can resume its sessions. It receives a copy of the adapter, its `storage-password` file, and a generated `settings.json` naming that login inside its private microVM state folder (your personal `~/.atomic` is never modified). The login is renewed for as long as the launch runs and ended when it stops. A Chopin without repository databases gives every launch this machine's own database instead.
 3. `chopin`'s proxy automatically allows connections to that database host and port.
 
 If database setup fails, `chopin` prints the reason, shows it on the **Machines** page, and continues running with local session storage until a later `chopin connect` succeeds. `chopin unpair` removes the saved password and disables the database login.
