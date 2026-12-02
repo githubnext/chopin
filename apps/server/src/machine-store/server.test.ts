@@ -228,18 +228,22 @@ if (!database) {
 			}
 		});
 
-		test("moves a login's deadline only later, keeping its password, and drops it with its sessions", async () => {
+		test("moves a login's deadline only later, gives it back its password, and drops it with its sessions", async () => {
 			let repository = newRepository();
 			await server.provisionRepository(repository);
 			let login = repositoryLoginName(repository);
 			let password = newStorePassword();
 			await server.ensureLogin(repository, login, password, inAWhile());
-			await server.ensureLogin(
-				repository,
-				login,
-				newStorePassword(),
-				new Date(Date.now() - 60_000),
-			);
+			// A launch acting as itself changes its own password: the next ask sets Chopin's again.
+			let itself = asRole(login, password, repository);
+			try {
+				await itself.unsafe("SET ROLE NONE");
+				await itself.unsafe(`ALTER ROLE "${login}" PASSWORD 'its-own'`);
+			} finally {
+				await itself.close();
+			}
+			expect(await refusedCode(connectAs(login, password, repository))).toBe("28P01");
+			await server.ensureLogin(repository, login, password, new Date(Date.now() - 60_000));
 			expect(await connectAs(login, password, repository)).toBe(repository);
 			await server.dropLogin(login, { lapsed: true });
 			expect(await connectAs(login, password, repository)).toBe(repository);
@@ -282,6 +286,101 @@ if (!database) {
 			await server.ensureLogin(repository, login, password, inAWhile());
 			expect(await connectAs(login, password, repository)).toBe(repository);
 			await server.dropLogin(login);
+		});
+
+		test(
+			"makes a repository's database and its launches' logins while other processes do the same at once",
+			async () => {
+				let others = [new PostgresMachineStoreServer(admin), new PostgresMachineStoreServer(admin)];
+				try {
+					for (let trial = 0; trial < 3; trial++) {
+						let repository = newRepository();
+						await Promise.all(
+							[server, ...others].map(each => each.provisionRepository(repository)),
+						);
+						let logins = Array.from({ length: 4 }, () => ({
+							login: repositoryLoginName(repository),
+							password: newStorePassword(),
+						}));
+						await Promise.all(
+							logins.map((each, index) =>
+								[server, ...others][index % 3]!.ensureLogin(
+									repository,
+									each.login,
+									each.password,
+									inAWhile(),
+								)
+							),
+						);
+						for (let each of logins) {
+							expect(await connectAs(each.login, each.password, repository)).toBe(repository);
+						}
+						await Promise.all(
+							logins.map((each, index) => [server, ...others][index % 3]!.dropLogin(each.login)),
+						);
+						let names = (await server.repositoryLogins()).map(kept => kept.login);
+						for (let each of logins) expect(names).not.toContain(each.login);
+					}
+				} finally {
+					await Promise.all(others.map(each => each.close()));
+				}
+			},
+			60_000,
+		);
+
+		test("drops a login whatever a launch granted it or it made acting as itself", async () => {
+			let a = newRepository();
+			let b = newRepository();
+			await server.provisionRepository(a);
+			await server.provisionRepository(b);
+			let onA = { login: repositoryLoginName(a), password: newStorePassword() };
+			let onB = { login: repositoryLoginName(b), password: newStorePassword() };
+			await server.ensureLogin(a, onA.login, onA.password, inAWhile());
+			await server.ensureLogin(b, onB.login, onB.password, inAWhile());
+			// A launch of one repository grants another repository's login something in its database.
+			let granting = asRole(onA.login, onA.password, a);
+			try {
+				await granting.unsafe(`GRANT USAGE ON SCHEMA atomic TO "${onB.login}"`);
+				await granting.unsafe(
+					`ALTER DEFAULT PRIVILEGES IN SCHEMA atomic GRANT SELECT ON TABLES TO "${onB.login}"`,
+				);
+			} finally {
+				await granting.close();
+			}
+			// And a launch makes something of its own, acting as itself.
+			let itself = asRole(onB.login, onB.password, b);
+			try {
+				await itself.unsafe("SET ROLE NONE");
+				await itself`SELECT lo_create(0)`;
+			} finally {
+				await itself.close();
+			}
+			await server.dropLogin(onB.login);
+			await server.dropLogin(onA.login);
+			let [left] = await sql<{ count: number }[]>`
+				SELECT count(*)::int AS count FROM pg_roles WHERE rolname IN (${onA.login}, ${onB.login})
+			`;
+			expect(left!.count).toBe(0);
+		});
+
+		test("never lets a login a drop has begun in again", async () => {
+			let repository = newRepository();
+			await server.provisionRepository(repository);
+			let login = repositoryLoginName(repository);
+			let password = newStorePassword();
+			await server.ensureLogin(repository, login, password, inAWhile());
+			// As a drop leaves it once it has shut it, before it drops it.
+			await sql.unsafe(`ALTER ROLE "${login}" NOLOGIN`);
+			await sql.unsafe(`COMMENT ON ROLE "${login}" IS 'chopin:repository-login:ending'`);
+			await expect(server.ensureLogin(repository, login, password, inAWhile())).rejects.toThrow(
+				"ending",
+			);
+			expect(await refusedCode(connectAs(login, password, repository))).not.toBe("connected");
+			await server.dropLogin(login);
+			let [gone] = await sql<{ count: number }[]>`
+				SELECT count(*)::int AS count FROM pg_roles WHERE rolname = ${login}
+			`;
+			expect(gone!.count).toBe(0);
 		});
 
 		test("won't use a repository's name another role or database already has", async () => {

@@ -87,6 +87,26 @@ export function repositoryLoginContract(name: string, factory: StorageFactory) {
 			}
 		});
 
+		test("finds a slot's login, or keeps a new one, while another process forgets the old one", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let machineId = await paired(storage);
+				let key = `run:${crypto.randomUUID()}`;
+				let slot = { kind: "run" as const, documentId: "document-1", runId: key.slice(4) };
+				for (let round = 0; round < 40; round++) {
+					let kept = await storage.repositoryLogins.claim(login(machineId, { slot, key }));
+					let [, claimed] = await Promise.all([
+						storage.repositoryLogins.delete(kept.role, kept.revision),
+						storage.repositoryLogins.claim(login(machineId, { slot, key })),
+					]);
+					expect(claimed.key).toBe(key);
+					await storage.repositoryLogins.delete(claimed.role, claimed.revision);
+				}
+			} finally {
+				await storage.close();
+			}
+		});
+
 		test("lists the logins of several repositories on one machine, by role", async () => {
 			let storage = await openedStorage(factory);
 			try {

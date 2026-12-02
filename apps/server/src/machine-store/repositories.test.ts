@@ -409,6 +409,61 @@ describe("repository database logins", () => {
 		expect(server.logins.has(a.login) || server.logins.has(b.login)).toBe(false);
 	});
 
+	test("end every other login of a machine as it is revoked, though one can't be dropped", async () => {
+		let { server, stores, paired, launch } = await setup();
+		let laptop = await paired();
+		let a = await stores.open(launch(laptop.id, "repo-a", { kind: "planner", documentId: "d-1" }));
+		let b = await stores.open(
+			launch(laptop.id, "repo-b", { kind: "run", documentId: "d-2", runId: "r" }),
+		);
+		let c = await stores.open(launch(laptop.id, "repo-c", { kind: "planner", documentId: "d-3" }));
+		let [first] = [a, b, c].map(held => held.login).sort();
+		server.stuck.add(first!);
+		await expect(stores.machineEnded(laptop.id)).rejects.toThrow("can't be dropped");
+		expect([...server.logins.keys()]).toEqual([first]);
+	});
+
+	test("end the logins of a machine that must be authorized again", async () => {
+		let { storage, server, stores, paired, launch } = await setup();
+		let laptop = await paired();
+		let held = await stores.open(
+			launch(laptop.id, "repo-a", { kind: "planner", documentId: "d-1" }),
+		);
+		let stored = (await storage.machines.get(laptop.id))!;
+		expect(await storage.machines.reauthorize(laptop.id, stored.credentials!.revision, new Date()))
+			.toBe(true);
+		await stores.sweep();
+		expect(server.logins.has(held.login)).toBe(false);
+		expect(await storage.repositoryLogins.get(held.login)).toBeUndefined();
+	});
+
+	test("hand a spare's login on even when the document's Planner took a login of its own meanwhile", async () => {
+		let { storage, server, stores, paired, launch, now } = await setup();
+		let laptop = await paired();
+		let spare = await stores.open(launch(laptop.id, "repo-a", { kind: "spare", spareId: "s1" }));
+		let document = launch(laptop.id, "repo-a", { kind: "planner" as const, documentId: "doc-1" });
+		let other = new RepositoryStores({
+			storage,
+			server,
+			key: KEY,
+			clock: now,
+			live: async () => undefined,
+		});
+		// Just before the hand-over is kept, an ask to another Chopin process claims the document's slot.
+		let put = storage.repositoryLogins.put.bind(storage.repositoryLogins);
+		let raced = false;
+		storage.repositoryLogins.put = async (record, revision) => {
+			if (!raced && record.role === spare.login) {
+				raced = true;
+				await other.open(document);
+			}
+			return await put(record, revision);
+		};
+		let bound = await stores.bind(spare.login, document);
+		expect(bound.login).toBe(spare.login);
+		expect([...server.logins.keys()]).toEqual([spare.login]);
+	});
+
 	test("finish a drop that didn't finish before giving the slot's next launch a new login", async () => {
 		let { storage, server, stores, paired, launch, now } = await setup();
 		let laptop = await paired();

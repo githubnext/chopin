@@ -93,9 +93,12 @@ export class FakeMachineStoreServer implements MachineStoreServer {
 			validUntil: kept && kept.validUntil > validUntil ? kept.validUntil : validUntil,
 		});
 	}
+	/** Logins whose drop the server refuses, as one something else still depends on. */
+	stuck = new Set<string>();
 	async dropLogin(login: string, options: { lapsed?: boolean } = {}) {
 		this.calls.push(`drop login ${login}${options.lapsed ? " if lapsed" : ""}`);
 		if (this.refuse) throw new MachineStoreRefusal(this.refuse);
+		if (this.stuck.has(login)) throw new MachineStoreRefusal(`${login} can't be dropped`);
 		let kept = this.logins.get(login);
 		if (options.lapsed && kept && kept.validUntil > this.clock()) return;
 		this.logins.delete(login);

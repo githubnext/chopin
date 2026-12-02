@@ -4555,6 +4555,10 @@ hostedAuth.machines.onEnded(machineId => {
 	void connectedAi.machineEnded(machineId).catch(err =>
 		console.error("chopin: could not end a machine's AI placeholders -", err)
 	);
+	// Revoked, or to be authorized again: its launches' logins end now, not at their deadlines.
+	void repositoryStores?.machineEnded(machineId).catch(err =>
+		console.error("chopin: could not end a machine's launches' database logins -", err)
+	);
 });
 let recordedAi = new AiUsage({
 	storage,
