@@ -19,13 +19,13 @@ A microVM reverses the security model:
 
 ## Machines that can run it
 
-| Host                         | Requirement                                                                     |
-| ---------------------------- | ------------------------------------------------------------------------------- |
-| Linux (x86_64)               | Read and write access to `/dev/kvm` (KVM) or `/dev/mshv` (Microsoft Hypervisor) |
-| Windows (x86_64)             | Windows Hypervisor Platform (WHP) enabled                                       |
-| macOS, Arm64 hosts, or other | Not supported (refused during `chopin pair` and `chopin connect`)               |
+| Host                         | Requirement                                                                     | Guest          |
+| ---------------------------- | ------------------------------------------------------------------------------- | -------------- |
+| Linux (x86_64)               | Read and write access to `/dev/kvm` (KVM) or `/dev/mshv` (Microsoft Hypervisor) | Linux (x86_64) |
+| Windows (x86_64)             | Windows Hypervisor Platform (WHP) enabled                                       | Linux (x86_64) |
+| macOS, Arm64 hosts, or other | Not supported (refused during `chopin pair` and `chopin connect`)               | None           |
 
-NVX boots x86_64 Linux guests only and has no macOS hypervisor backend. `nvxSupport` (`apps/connector/src/nvx.ts`) checks OS, CPU architecture, and device permissions up front. On Windows x86_64, disabled WHP is detected and reported on the first microVM launch.
+On every supported host, NVX boots x86_64 Linux guests only (and has no macOS hypervisor backend). Windows works as a host, but Windows guests are not supported: builds cannot run or test Windows desktop apps or anything that needs Windows inside the microVM (official Windows guest support may come later). `nvxSupport` (`apps/connector/src/nvx.ts`) checks OS, CPU architecture, and device permissions up front. On Windows x86_64, disabled WHP is detected and reported on the first microVM launch.
 
 ### Refusing unsupported machines
 
