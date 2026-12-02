@@ -33,6 +33,7 @@ import {
 	type MachineStoreLogin,
 	type MachineStoreReport,
 	passwordlessStoreUrl,
+	type RepositoryStoreLogin,
 } from "@chopin/protocol/machine-store";
 import type { Output } from "./output";
 
@@ -698,6 +699,59 @@ export async function machineStoreLogin(
 		throw new Error(UNUSABLE_STORE_LOGIN);
 	}
 	return { url: value.url, password: value.password };
+}
+
+/**
+ * What a launch shows Chopin for its login to its repository's database: its Planner credential
+ * (with `login`, the spare's login it now holds), its run credential, or, for a spare Planner that
+ * has neither yet, its own id and repository.
+ */
+export type RepositoryStoreCredential =
+	| { planner: string; login?: string }
+	| { run: string }
+	| { spare: string; repository: string };
+
+/**
+ * A launch's login to its repository's database, the same on every ask for as long as the launch
+ * lasts, with a later deadline; undefined from a Chopin that keeps no repository databases.
+ */
+export async function repositoryStoreLogin(
+	url: string,
+	token: string,
+	credential: RepositoryStoreCredential,
+	signal?: AbortSignal,
+): Promise<RepositoryStoreLogin | undefined> {
+	let value: Record<string, unknown>;
+	try {
+		value = await post(url + "/api/connector/repository-store", credential, token, signal);
+	} catch (error) {
+		if (error instanceof ConnectorError && error.status === 404) return undefined;
+		throw error;
+	}
+	if (
+		!passwordlessStoreUrl(value.url) || typeof value.password !== "string" || !value.password
+		|| typeof value.login !== "string" || new URL(value.url).username !== value.login
+		|| typeof value.expiresAt !== "number"
+	) {
+		throw new Error(UNUSABLE_STORE_LOGIN);
+	}
+	return {
+		url: value.url,
+		password: value.password,
+		login: value.login,
+		expiresAt: value.expiresAt,
+		...typeof value.validMs === "number" ? { validMs: value.validMs } : {},
+	};
+}
+
+/** Ends a launch's login to its repository's database, as the launch has ended. */
+export async function endRepositoryStore(
+	url: string,
+	token: string,
+	login: string,
+	signal?: AbortSignal,
+): Promise<void> {
+	await post(url + "/api/connector/repository-store/end", { login }, token, signal);
 }
 
 /**

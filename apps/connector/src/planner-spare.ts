@@ -14,7 +14,8 @@ import { holdDisk } from "./planner-disks";
 import type { LaunchGate } from "./launch-gate";
 import { backoff } from "./reconnect";
 import { type Sandbox, type Spawned, spawnIn } from "./sandbox";
-import type { AgentStore } from "./machine-store";
+import { type AgentStore, launchStore, type SessionStore, stopLaunchStore } from "./machine-store";
+import { privateAgentState } from "./ai-agent";
 import {
 	agentFolder,
 	assignedSlots,
@@ -142,6 +143,12 @@ export type Spare = {
 	stop(): Promise<void>;
 	/** Stop it and remove its slot: a spare that never got a document. */
 	discard(): Promise<void>;
+	/**
+	 * Where it keeps its Atomic sessions, when it started on people's AI accounts: its own login to
+	 * its repository's database, which the document it is handed takes over, and which ends as it
+	 * stops.
+	 */
+	store?: SessionStore;
 };
 
 export type PlannerSpares = {
@@ -665,10 +672,20 @@ export function plannerSpares(options: {
 			await releaseDisk();
 			return;
 		}
+		// One started on people's AI accounts keeps its sessions in a login of its own to its
+		// repository's database from its start, as its Atomic opens them then.
+		let store = managed
+			? await launchStore(
+				options.agentStore,
+				{ spare: basename(slotPath), repository: entry.repository },
+				privateAgentState(agentFolder(slotPath)).ATOMIC_CODING_AGENT_DIR,
+				{ output: options.output, signal: ended },
+			).catch(() => undefined)
+			: undefined;
 		let spare: Spare;
 		try {
 			spare = spawnSpare(
-				{ ...options, values, managed },
+				{ ...options, values, managed, ...(store ? { agentStore: store } : {}) },
 				entry,
 				slotPath,
 				tokens,
@@ -678,6 +695,7 @@ export function plannerSpares(options: {
 			);
 		} catch (error) {
 			free();
+			await stopLaunchStore(store);
 			await removeSlot(slotPath);
 			await releaseDisk();
 			dim(
@@ -979,7 +997,7 @@ function spawnSpare(
 		command: string[];
 		env?: Record<string, string>;
 		sandbox: Sandbox;
-		agentStore?: AgentStore;
+		agentStore?: SessionStore;
 		values: string[];
 		managed: boolean;
 	},
@@ -1057,6 +1075,7 @@ function spawnSpare(
 		}
 		// Its children go with it, as a backend's do.
 		if (living || process.platform !== "win32") await stopBackend(child);
+		await stopLaunchStore(options.agentStore);
 		await releaseDisk();
 	};
 	return {
@@ -1095,5 +1114,6 @@ function spawnSpare(
 			await stop();
 			await removeSlot(slot);
 		},
+		...(options.agentStore ? { store: options.agentStore } : {}),
 	};
 }

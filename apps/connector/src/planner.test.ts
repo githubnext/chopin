@@ -27,6 +27,7 @@ import {
 } from "./workspace";
 import { sweepPlannerDisks } from "./planner-disks";
 import { checkouts } from "./checkouts";
+import { AgentStore } from "./machine-store";
 import { CONNECTOR_PROTOCOL } from "./version";
 
 /**
@@ -532,6 +533,97 @@ test.skipIf(process.platform === "win32")(
 			await serving;
 			await chopin.stop(true);
 		}
+	},
+	30_000,
+);
+
+test.skipIf(process.platform === "win32")(
+	"a Planner on people's AI accounts keeps its sessions in a login of its own to its repository's database, ended as it stops",
+	async () => {
+		let state = await mkdtemp(join(scratch, "repository-store-"));
+		let adapter = join(state, "adapter");
+		await mkdir(adapter, { recursive: true });
+		await writeFile(join(adapter, "postgres.js"), "export default {};\n");
+		let database = `r_${"d".repeat(40)}`;
+		let login = `${database}_00000000000000bb`;
+		let credential = `chopin_p_${"P".repeat(43)}`;
+		let asked: unknown[] = [];
+		let ended: unknown[] = [];
+		let chopin = serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				let path = new URL(request.url).pathname;
+				if (path === "/api/connector/repository-store") {
+					asked.push(await request.json());
+					return Response.json({
+						url: `postgresql://${login}@db.example.com:5432/${database}?sslmode=verify-full`,
+						password: "the-planner-database-password",
+						login,
+						expiresAt: Date.now() + 1_800_000,
+						validMs: 1_800_000,
+					});
+				}
+				if (path === "/api/connector/repository-store/end") {
+					ended.push(await request.json());
+					return Response.json({ ended: true });
+				}
+				return Response.json({
+					token: credential,
+					expiresAt: Date.now() + 15 * 60_000,
+					ai: "chopin",
+					document: { id: "D_1", repository: "octo-org/score", url: "http://x" },
+				});
+			},
+		});
+		let root = await checkout();
+		let script = join(state, "backend.ts");
+		let log = join(state, "launches.jsonl");
+		await writeFile(
+			script,
+			`import { appendFileSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+let atomic = process.env.ATOMIC_CODING_AGENT_DIR;
+let settings = JSON.parse(readFileSync(join(atomic, "settings.json"), "utf8"));
+appendFileSync(process.argv[2], JSON.stringify({
+	url: settings.storage.options.url,
+	password: readFileSync(settings.storage.secrets.password.file, "utf8"),
+}) + "\\n");
+setInterval(() => {}, 1000);
+`,
+		);
+		let abort = new AbortController();
+		let quiet = { write: () => true };
+		let serving = servePlanners({
+			url: `http://127.0.0.1:${chopin.port}`,
+			machine: MACHINE,
+			documents: ["D_1"],
+			command: [process.execPath, script, log],
+			checkouts: checkouts({ directory: state, registered: { "octo-org/score": root } }),
+			directory: state,
+			output: createOutput(quiet, quiet, {}),
+			signal: abort.signal,
+			sandbox: hostSandbox(),
+			agentStore: new AgentStore(
+				{ url: "postgresql://m_1@db.example.com:5432/m_1", password: "the-machine-password" },
+				adapter,
+				{ url: `http://127.0.0.1:${chopin.port}`, machine: MACHINE },
+			),
+		});
+		try {
+			await until(async () => (await entries(log)).length >= 1, 20_000);
+			expect(await entries(log)).toEqual([{
+				url: `postgresql://${login}@db.example.com:5432/${database}?sslmode=verify-full`,
+				password: "the-planner-database-password",
+			}]);
+			expect(asked).toEqual([{ planner: credential }]);
+			expect(ended).toEqual([]);
+		} finally {
+			abort.abort();
+			await serving;
+			await chopin.stop(true);
+		}
+		expect(ended).toEqual([{ login }]);
 	},
 	30_000,
 );

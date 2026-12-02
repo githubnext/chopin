@@ -20,6 +20,7 @@ import { createOutput } from "./output";
 import { processesIn } from "./processes";
 import { checkouts } from "./checkouts";
 import { runWork, STOPPED } from "./run";
+import { AgentStore } from "./machine-store";
 import { connectors, git, lockWorkspace, startFailures } from "./workspace";
 import { ConnectorError, remote } from "./mcp";
 import { machineAiLaunch, register } from "./machine";
@@ -1696,6 +1697,83 @@ test("a run handed AI grants gives its agent stand-ins through the relay and its
 		expect(env.ATOMIC_CODING_AGENT_DIR).toEndWith(".agent/atomic");
 		expect(JSON.stringify({ env, state })).not.toContain("chopin_launch_run");
 		expect(ended).toEqual(["chopin_launch_run"]);
+	} finally {
+		await chopin.stop(true);
+		await rm(folder, { recursive: true, force: true });
+	}
+});
+
+test("a run on people's AI accounts keeps its agent's sessions in a login of its own to its repository's database, ended with it", async () => {
+	let folder = await mkdtemp(join(tmpdir(), "chopin-run-store-"));
+	let report = join(folder, "report.json");
+	let adapter = join(folder, "adapter");
+	await mkdir(adapter, { recursive: true });
+	await writeFile(join(adapter, "postgres.js"), "export default {};\n");
+	let database = `r_${"c".repeat(40)}`;
+	let login = `${database}_00000000000000aa`;
+	let asked: unknown[] = [];
+	let ended: unknown[] = [];
+	let chopin = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(request) {
+			let path = new URL(request.url).pathname;
+			if (path.startsWith("/api/v1/ai/")) {
+				return Response.json({ choices: [{ message: { content: "relayed" } }] });
+			}
+			let body = await request.json();
+			expect(request.headers.get("authorization")).toBe("Bearer chopin_m_token");
+			if (path === "/api/connector/repository-store/end") {
+				ended.push(body);
+				return Response.json({ ended: true });
+			}
+			asked.push(body);
+			return Response.json({
+				url: `postgresql://${login}@db.example.com:5432/${database}?sslmode=verify-full`,
+				password: "the-run-database-password",
+				login,
+				expiresAt: Date.now() + 3_600_000,
+				validMs: 3_600_000,
+			});
+		},
+	});
+	try {
+		await run({}, [], undefined, undefined, {
+			command: [process.execPath, new URL("./testing/ai-agent.ts", import.meta.url).pathname],
+			env: { AI_AGENT_REPORT: report },
+			agentStore: new AgentStore(
+				{ url: "postgresql://m_1@db.example.com:5432/m_1", password: "the-machine-password" },
+				adapter,
+				{ url: `http://127.0.0.1:${chopin.port}`, machine: "chopin_m_token" },
+			),
+			ai: {
+				launch: async () => ({
+					launch: "chopin_launch_run",
+					expiresAt: Date.now() + 60_000,
+					providers: [{
+						provider: "openai",
+						baseUrl: `http://127.0.0.1:${chopin.port}/api/v1/ai/openai/v1`,
+						placeholder: "chopin_ai_run",
+						keyVariable: "OPENAI_API_KEY",
+					}],
+					withheld: [],
+				}),
+				end: async () => {},
+			},
+		});
+		let { env, state } = JSON.parse(await readFile(report, "utf8")) as {
+			env: Record<string, string>;
+			state: Record<string, string>;
+		};
+		let atomic = env.ATOMIC_CODING_AGENT_DIR!;
+		let settings = JSON.parse(state[join(atomic, "settings.json")]!);
+		expect(settings.storage.options.url).toBe(
+			`postgresql://${login}@db.example.com:5432/${database}?sslmode=verify-full`,
+		);
+		expect(state[settings.storage.secrets.password.file]).toBe("the-run-database-password");
+		expect(JSON.stringify(state)).not.toContain("the-machine-password");
+		expect(asked).toEqual([{ run: "token" }]);
+		expect(ended).toEqual([{ login }]);
 	} finally {
 		await chopin.stop(true);
 		await rm(folder, { recursive: true, force: true });
