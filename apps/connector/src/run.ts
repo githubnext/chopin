@@ -29,7 +29,13 @@ import { blockedText, endingOf } from "./ending";
 import type { JobKind, Output } from "./output";
 import { ask, describePermission, permissionMemory } from "./permission";
 import type { Sandbox } from "./sandbox";
-import { type AgentStore, keepSessionsIn } from "./machine-store";
+import {
+	type AgentStore,
+	keepSessionsIn,
+	launchStore,
+	type SessionStore,
+	stopLaunchStore,
+} from "./machine-store";
 import {
 	agentFolder,
 	endWorkspace,
@@ -336,6 +342,8 @@ export async function runWork(
 	let relayed: RelayedLaunch | undefined;
 	/** A relay of the run's own, where its sandbox has none. */
 	let ownRelay: AiRelay | undefined;
+	/** Where its agent keeps its Atomic sessions: a login of the run's own to its repository's database. */
+	let sessions: SessionStore | undefined;
 	let secrets = () => [
 		...Object.values(options.env ?? {}),
 		...github?.secrets() ?? [],
@@ -343,6 +351,7 @@ export async function runWork(
 		...launched?.launch ? [launched.launch] : [],
 		...launched?.providers.map(grant => grant.placeholder) ?? [],
 		...kept?.secrets() ?? [],
+		...sessions?.secrets() ?? [],
 	];
 	let agentStop: string | undefined;
 	/** How the run ended, for its journal; a run cut short before it ends says nothing. */
@@ -365,6 +374,7 @@ export async function runWork(
 				kept ? kept.stop() : launched && ai ? ai.end(launched.launch).catch(() => {}) : undefined,
 				mcp?.stop().catch(() => {}),
 				issued?.then(value => value.stop()).catch(() => {}),
+				stopLaunchStore(sessions).catch(() => {}),
 			]);
 		})();
 	try {
@@ -467,7 +477,12 @@ export async function runWork(
 				relayed,
 			});
 			if (options.agentStore) {
-				keepSessionsIn(options.agentStore, agentAi.ATOMIC_CODING_AGENT_DIR!, output);
+				let atomic = agentAi.ATOMIC_CODING_AGENT_DIR!;
+				sessions = await launchStore(options.agentStore, { run: claim.runToken }, atomic, {
+					output,
+					signal: abort.signal,
+				});
+				if (sessions) keepSessionsIn(sessions, atomic, output);
 			}
 		}
 		let kind: JobKind = rebuild

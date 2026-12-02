@@ -13,10 +13,19 @@ import {
 	MACHINE_STORE_ADAPTER,
 	type MachineStoreLogin,
 	passwordlessStoreUrl,
+	type RepositoryStoreLogin,
 } from "@chopin/protocol/machine-store";
 import { failureCause, redacted } from "./connection";
-import { classifyConnectorError, machineStoreLogin } from "./machine";
+import {
+	classifyConnectorError,
+	endRepositoryStore,
+	errorCode,
+	machineStoreLogin,
+	type RepositoryStoreCredential,
+	repositoryStoreLogin,
+} from "./machine";
 import { ConnectorError } from "./mcp";
+import { renewalDelay, retryDelay, transient } from "./reconnect";
 import type { Output } from "./output";
 import { readOwn, realDirectory, writeOwn } from "./ai-agent";
 
@@ -206,41 +215,304 @@ export function forgetAgentStore(atomicDirectory: string) {
 	rmSync(password, { force: true });
 }
 
-export class AgentStore {
-	constructor(readonly login: MachineStoreLogin, readonly adapter: string) {}
+/** Where an agent keeps its Atomic sessions: written into its own Atomic directory as it starts. */
+export interface SessionStore {
+	/** The database server's host and port, which agents' sandboxes let them reach. */
+	readonly host: string;
+	write(atomicDirectory: string): void;
+	/** Passwords handed out, to mask wherever an agent might print one. */
+	secrets(): string[];
+}
+
+/** Writes `login` and the adapter into an agent's Atomic directory as its storage settings. */
+function writeStore(atomicDirectory: string, adapter: string, login: MachineStoreLogin) {
+	realDirectory(atomicDirectory);
+	// Made new, as a link a guest left in its place would send the copy elsewhere.
+	rmSync(join(atomicDirectory, "npm"), { recursive: true, force: true });
+	cpSync(adapter, join(atomicDirectory, "npm"), { recursive: true });
+	let password = join(atomicDirectory, "storage-password");
+	let storage = storageSettings(login.url, password);
+	writePrivate(password, login.password);
+	let path = join(atomicDirectory, "settings.json");
+	let existing = agentSettings(path);
+	let packages = Array.isArray(existing.packages) ? existing.packages : [];
+	writePrivate(
+		path,
+		JSON.stringify(
+			{
+				...existing,
+				packages: packages.includes(STORE_PACKAGE) ? packages : [...packages, STORE_PACKAGE],
+				storage,
+			},
+			null,
+			"\t",
+		) + "\n",
+	);
+}
+
+function hostOf(url: string) {
+	let parsed = new URL(url);
+	return `${parsed.hostname}:${parsed.port || "5432"}`;
+}
+
+/**
+ * This machine's login to its own database, and the adapter its agents reach a database with.
+ * With `chopin`, each managed launch asks Chopin for a login of its own to its repository's
+ * database instead (`launchStore`), on the same server.
+ */
+export class AgentStore implements SessionStore {
+	constructor(
+		readonly login: MachineStoreLogin,
+		readonly adapter: string,
+		readonly chopin?: { url: string; machine: string },
+	) {}
 
 	get host(): string {
-		let url = new URL(this.login.url);
-		return `${url.hostname}:${url.port || "5432"}`;
+		return hostOf(this.login.url);
 	}
 
 	write(atomicDirectory: string) {
-		realDirectory(atomicDirectory);
-		// Made new, as a link a guest left in its place would send the copy elsewhere.
-		rmSync(join(atomicDirectory, "npm"), { recursive: true, force: true });
-		cpSync(this.adapter, join(atomicDirectory, "npm"), { recursive: true });
-		let password = join(atomicDirectory, "storage-password");
-		let storage = storageSettings(this.login.url, password);
-		writePrivate(password, this.login.password);
-		let path = join(atomicDirectory, "settings.json");
-		let existing = agentSettings(path);
-		let packages = Array.isArray(existing.packages) ? existing.packages : [];
-		writePrivate(
-			path,
-			JSON.stringify(
-				{
-					...existing,
-					packages: packages.includes(STORE_PACKAGE) ? packages : [...packages, STORE_PACKAGE],
-					storage,
-				},
-				null,
-				"\t",
-			) + "\n",
-		);
+		writeStore(atomicDirectory, this.adapter, this.login);
+	}
+
+	secrets() {
+		return [this.login.password];
 	}
 }
 
-export function keepSessionsIn(store: AgentStore, atomicDirectory: string, output?: Output) {
+/** How soon a renewal that failed for want of a connection is tried again. */
+const STORE_RETRY_MS = 30_000;
+/** How soon a renewal Chopin refused, though not for the launch being over, is tried again. */
+const STORE_REFUSED_RETRY_MS = 5 * 60_000;
+/** Refusals that mean the launch asking is over, so nothing it asks again could change them. */
+const STORE_OVER = new Set([
+	"run-unknown",
+	"credential-invalid",
+	"not-found",
+	"machine-revoked",
+	"machine-reauthorize",
+]);
+/** How long one request about a launch's login may go unanswered. */
+const STORE_REQUEST_MS = 15_000;
+
+/**
+ * One launch's login to its repository's database, in its own Atomic directory for as long as it
+ * runs (see `launchStore`): asked for again before each deadline with the launch's credential as it
+ * is then, and ended with the launch.
+ */
+export class LaunchStore implements SessionStore {
+	#login: RepositoryStoreLogin;
+	#credential: RepositoryStoreCredential;
+	#seen: string[];
+	#timer: ReturnType<typeof setTimeout> | undefined;
+	#current: Promise<void> | undefined;
+	#stopped = false;
+	#asking = new AbortController();
+
+	constructor(
+		readonly options: {
+			url: string;
+			machine: string;
+			adapter: string;
+			directory: string;
+			ask: typeof repositoryStoreLogin;
+			end: typeof endRepositoryStore;
+			retryMs?: number;
+			refusedRetryMs?: number;
+		},
+		credential: RepositoryStoreCredential,
+		login: RepositoryStoreLogin,
+	) {
+		this.#credential = credential;
+		this.#login = login;
+		this.#seen = [login.password];
+		this.#schedule(login, 0);
+	}
+
+	/** Its login's name in Chopin. */
+	get login(): string {
+		return this.#login.login;
+	}
+
+	get host(): string {
+		return hostOf(this.#login.url);
+	}
+
+	write(atomicDirectory: string) {
+		writeStore(atomicDirectory, this.options.adapter, this.#login);
+	}
+
+	secrets() {
+		return [...this.#seen];
+	}
+
+	/**
+	 * Asks again now with the launch's credential as it is now: a Planner's renewed one, or the
+	 * Planner credential of the document a spare is handed, with the spare's login.
+	 */
+	async renew(credential: RepositoryStoreCredential): Promise<void> {
+		this.#credential = credential;
+		await this.#single();
+	}
+
+	/** Stops asking, and ends the login at Chopin, best-effort: else it lapses at its deadline. */
+	async stop(): Promise<void> {
+		if (this.#stopped) return;
+		this.#stopped = true;
+		clearTimeout(this.#timer);
+		this.#asking.abort();
+		await this.#current;
+		await this.options.end(
+			this.options.url,
+			this.options.machine,
+			this.#login.login,
+			AbortSignal.timeout(STORE_REQUEST_MS),
+		).catch(() => {});
+	}
+
+	/**
+	 * Asked for again halfway through what is left of it, counted from now by how long Chopin said
+	 * it lasts, whatever this machine's clock says: a Chopin away for less than that half never
+	 * finds it lapsed.
+	 */
+	#schedule(login: RepositoryStoreLogin, floor: number) {
+		let left = login.validMs ?? login.expiresAt - Date.now();
+		this.#later(renewalDelay(left / 2, floor));
+	}
+
+	#later(ms: number) {
+		if (this.#stopped) return;
+		clearTimeout(this.#timer);
+		this.#timer = setTimeout(() => void this.#single(), ms);
+		this.#timer.unref?.();
+	}
+
+	/** One ask at a time: one wanted while another runs starts once that one ends. */
+	#single(): Promise<void> {
+		let next = (this.#current ?? Promise.resolve()).then(() =>
+			this.#stopped ? undefined : this.#ask()
+		);
+		this.#current = next;
+		void next.finally(() => {
+			if (this.#current === next) this.#current = undefined;
+		});
+		return next;
+	}
+
+	async #ask(): Promise<void> {
+		let retry = this.options.retryMs ?? STORE_RETRY_MS;
+		try {
+			let next = await this.options.ask(
+				this.options.url,
+				this.options.machine,
+				this.#credential,
+				AbortSignal.any([this.#asking.signal, AbortSignal.timeout(STORE_REQUEST_MS)]),
+			);
+			if (this.#stopped) return;
+			if (!next || next.login !== this.#login.login || hostOf(next.url) !== this.host) {
+				// Never another login under a running Atomic: this one lasts until its deadline.
+				return;
+			}
+			// After a hand-over, its renewals show the Planner credential alone.
+			if ("login" in this.#credential) this.#credential = { planner: this.#credential.planner };
+			if (next.password !== this.#login.password) this.#seen.push(next.password);
+			this.#login = next;
+			// Atomic reads the password again for each new connection.
+			try {
+				writePrivate(join(this.options.directory, "storage-password"), next.password);
+			} catch {}
+			this.#schedule(next, retry);
+		} catch (error) {
+			if (this.#stopped) return;
+			if (transient(classifyConnectorError(error))) this.#later(retryDelay(retry));
+			else if (!STORE_OVER.has(errorCode(error) ?? "")) {
+				// What it holds still lets it in until its deadline; the next ask comes later.
+				this.#later(retryDelay(this.options.refusedRetryMs ?? STORE_REFUSED_RETRY_MS));
+			}
+		}
+	}
+}
+
+/**
+ * Where a managed launch keeps its Atomic sessions, for `keepSessionsIn` to write into its own
+ * Atomic directory, `atomicDirectory`: a login of its own to its repository's database, asked for
+ * with its credential, when Chopin keeps those; this machine's own database from a Chopin that
+ * keeps none; undefined (its sessions stay on this machine) when there is no store, or Chopin
+ * refused one or couldn't be asked, which it says. A launch's own login ends with
+ * `stopLaunchStore`.
+ */
+export async function launchStore(
+	store: AgentStore | undefined,
+	credential: RepositoryStoreCredential,
+	atomicDirectory: string,
+	options: {
+		output?: Output;
+		signal?: AbortSignal;
+		ask?: typeof repositoryStoreLogin;
+		end?: typeof endRepositoryStore;
+		retryMs?: number;
+		refusedRetryMs?: number;
+	} = {},
+): Promise<SessionStore | undefined> {
+	if (!store?.chopin) return store;
+	let ask = options.ask ?? repositoryStoreLogin;
+	let login: RepositoryStoreLogin | undefined;
+	let why: string | undefined;
+	try {
+		login = await ask(
+			store.chopin.url,
+			store.chopin.machine,
+			credential,
+			AbortSignal.any([
+				AbortSignal.timeout(STORE_REQUEST_MS),
+				...options.signal ? [options.signal] : [],
+			]),
+		);
+		if (!login) return store;
+		// Only on the server this machine's own login names, which its sandbox lets agents reach.
+		if (hostOf(login.url) !== store.host) why = "Chopin named another database server";
+	} catch (error) {
+		why = error instanceof ConnectorError && error.said
+			? error.said
+			: transient(classifyConnectorError(error))
+			? `Chopin couldn't be asked (${failureCause(error)})`
+			: error instanceof Error
+			? redacted(error.message)
+			: "Chopin refused";
+	}
+	if (login && !why) {
+		return new LaunchStore(
+			{
+				url: store.chopin.url,
+				machine: store.chopin.machine,
+				adapter: store.adapter,
+				directory: atomicDirectory,
+				ask,
+				end: options.end ?? endRepositoryStore,
+				...options.retryMs === undefined ? {} : { retryMs: options.retryMs },
+				...options.refusedRetryMs === undefined ? {} : { refusedRetryMs: options.refusedRetryMs },
+			},
+			credential,
+			login,
+		);
+	}
+	try {
+		forgetAgentStore(atomicDirectory);
+	} catch {}
+	options.output?.say(
+		options.output.style.dim(
+			`  This agent keeps its sessions on this machine: no login to its repository's database (${why}).`,
+		),
+	);
+	return undefined;
+}
+
+/** Stops a launch's own store, once the launch has ended: its login ends with it. */
+export async function stopLaunchStore(store: SessionStore | undefined): Promise<void> {
+	if (store instanceof LaunchStore) await store.stop();
+}
+
+export function keepSessionsIn(store: SessionStore, atomicDirectory: string, output?: Output) {
 	try {
 		store.write(atomicDirectory);
 	} catch (error) {
@@ -304,7 +576,7 @@ export async function provideMachineStore(options: {
 		let adapter = await storeAdapter(options.directory, options.install, options.signal);
 		return {
 			state: "ready",
-			store: new AgentStore(login, adapter),
+			store: new AgentStore(login, adapter, { url: options.url, machine: options.token }),
 			...saved ? { saved: true } : {},
 		};
 	} catch (error) {

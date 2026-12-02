@@ -45,7 +45,15 @@ import { type PlannerSpares, type Spare, SPARE_PROTOCOL } from "./planner-spare"
 import type { LaunchGate } from "./launch-gate";
 import { forgetResetDisk, holdDisk, stampPlannerReset } from "./planner-disks";
 import { managedEnvironment, privateAgentState } from "./ai-agent";
-import { type AgentStore, forgetAgentStore, keepSessionsIn } from "./machine-store";
+import {
+	type AgentStore,
+	forgetAgentStore,
+	keepSessionsIn,
+	LaunchStore,
+	launchStore,
+	type SessionStore,
+	stopLaunchStore,
+} from "./machine-store";
 
 /** How long a stopped Planner backend has to exit before it is killed. */
 const STOP_GRACE_MS = 5000;
@@ -411,6 +419,8 @@ async function servePlanner(options: {
 		let launched = Date.now();
 		let tokens: PlannerTokenFile | undefined;
 		let mcp: McpTokenFile | undefined;
+		/** Where its backend keeps its Atomic sessions, when it runs on people's AI accounts. */
+		let sessions: Promise<SessionStore | undefined> = Promise.resolve(undefined);
 		let outcome: { how: string; stderr?: string; reason?: string } | undefined;
 		let github: GitHubToken | undefined;
 		// A document with no worktree here yet starts on the repository's spare, which has its code
@@ -529,7 +539,17 @@ async function servePlanner(options: {
 				},
 				() => {},
 			);
-			let files = credentialFiles(options, document, tokenDirectory, credential);
+			// A backend on people's AI accounts keeps its sessions where its own Atomic directory says: a
+			// login of its own to its repository's database, renewed with its credential.
+			sessions = credential.ai === true
+				? launchStore(
+					options.agentStore,
+					{ planner: credential.token },
+					privateAgentState(agentFolder(worktree)).ATOMIC_CODING_AGENT_DIR,
+					{ output, signal },
+				)
+				: Promise.resolve(undefined);
+			let files = credentialFiles(options, document, tokenDirectory, credential, sessions);
 			// Not yet read where a failure stops the launch first.
 			resolved.catch(() => {});
 			files.catch(() => {});
@@ -539,6 +559,7 @@ async function servePlanner(options: {
 				let made = await files.catch(() => undefined);
 				await made?.tokens?.stop();
 				await made?.mcp.stop();
+				await stopLaunchStore(await sessions);
 				await releaseDisk?.();
 			};
 			try {
@@ -602,6 +623,7 @@ async function servePlanner(options: {
 				await prepared;
 				// A token that lapsed without a renewal stops the backend, which starts again with a new one.
 				let lapsed = github!.expired;
+				let store = await sessions;
 				outcome = await launch(
 					{
 						...options,
@@ -610,6 +632,7 @@ async function servePlanner(options: {
 						signal: AbortSignal.any([signal, lapsed]),
 						managed: credential.ai === true,
 						booted,
+						...(store ? { agentStore: store } : {}),
 					},
 					credential.token,
 					worktree,
@@ -623,6 +646,7 @@ async function servePlanner(options: {
 				}
 				await tokens?.stop();
 				await mcp?.stop();
+				await stopLaunchStore(store);
 				clearTimeout(healthy);
 			} else {
 				output.error(`Can't start the Planner for ${document}: ${outcome!.how}`);
@@ -641,6 +665,7 @@ async function servePlanner(options: {
 			...tokens?.secrets() ?? [],
 			...mcp?.secrets() ?? [],
 			...github?.secrets() ?? [],
+			...(await sessions)?.secrets() ?? [],
 			...values,
 		];
 		let ended = Date.now();
@@ -740,9 +765,15 @@ async function onSpare(
 		});
 	let asked = ask();
 	asked.catch(() => {});
-	let files = credentialFiles(options, document, spare.tokens, credential);
+	// The spare's own login to its repository's database becomes the document's, unchanged, under
+	// its running Atomic, and is asked for with the document's credential from now on.
+	let store = spare.store;
+	let handed = store instanceof LaunchStore
+		? store.renew({ planner: credential.token, login: store.login })
+		: Promise.resolve();
+	let files = credentialFiles(options, document, spare.tokens, credential, Promise.resolve(store));
 	files.catch(() => {});
-	let made = await Promise.all([files, spare.refresh()]).then(
+	let made = await Promise.all([files, spare.refresh(), handed]).then(
 		([value]) => value,
 		(error: unknown) => error instanceof Error ? error : new Error(String(error)),
 	);
@@ -773,6 +804,7 @@ async function onSpare(
 		...tokens?.secrets() ?? [],
 		...mcp.secrets(),
 		...github?.secrets() ?? [],
+		...store?.secrets() ?? [],
 		...values,
 	];
 	let first: string | undefined;
@@ -880,6 +912,8 @@ async function credentialFiles(
 	document: string,
 	folder: string,
 	credential: Awaited<ReturnType<typeof plannerCredential>>,
+	/** Where its sessions are kept: a login of its own is asked for again with each new credential. */
+	sessions?: Promise<SessionStore | undefined>,
 ) {
 	let mcp = await mcpTokenFile({
 		url: options.url,
@@ -894,7 +928,11 @@ async function credentialFiles(
 		document,
 		file: join(folder, "planner"),
 		first: credential,
-		renewed: token => mcp.renew({ planner: token }),
+		renewed: async token => {
+			await mcp.renew({ planner: token });
+			let store = await sessions;
+			if (store instanceof LaunchStore) await store.renew({ planner: token });
+		},
 	});
 	return { mcp, tokens };
 }
@@ -1021,7 +1059,7 @@ export function plannerEnvironment(
 	managed: boolean,
 	worktree: string,
 	env: Record<string, string> = {},
-	store?: AgentStore,
+	store?: SessionStore,
 	output?: Output,
 ): Record<string, string | undefined> {
 	if (!managed) return withoutGitHub({ ...process.env, ...env });
@@ -1052,7 +1090,7 @@ async function launch(
 		signal: AbortSignal;
 		env?: Record<string, string>;
 		sandbox: Sandbox;
-		agentStore?: AgentStore;
+		agentStore?: SessionStore;
 		output?: Output;
 		managed?: boolean;
 		/** Hears once that its workload started in its microVM, or never will (see `LaunchGate`). */

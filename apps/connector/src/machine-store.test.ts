@@ -15,11 +15,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { MACHINE_STORE_ADAPTER } from "@chopin/protocol/machine-store";
-import { machineStoreLogin, UNUSABLE_STORE_LOGIN } from "./machine";
+import {
+	machineStoreLogin,
+	type RepositoryStoreCredential,
+	repositoryStoreLogin,
+	UNUSABLE_STORE_LOGIN,
+} from "./machine";
 import {
 	AgentStore,
 	forgetAgentStore,
 	forgetMachineStore,
+	LaunchStore,
+	launchStore,
 	provideMachineStore,
 	savedMachineStore,
 	saveMachineStore,
@@ -34,6 +41,7 @@ import { ConnectorError } from "./mcp";
 import { plannerEnvironment } from "./planner";
 
 import type { AdapterInstaller } from "./machine-store";
+import type { RepositoryStoreLogin } from "@chopin/protocol/machine-store";
 
 const LOGIN = {
 	url:
@@ -404,6 +412,211 @@ describe("a machine's database login on the connector", () => {
 			);
 			expect(error?.message).toBe(UNUSABLE_STORE_LOGIN);
 			expect(error?.message).not.toContain("leaked");
+		} finally {
+			server.stop(true);
+		}
+	});
+});
+
+/** A repository's database name, as Chopin names one. */
+const REPOSITORY_A = `r_${"a".repeat(40)}`;
+const REPOSITORY_B = `r_${"b".repeat(40)}`;
+
+/** Chopin keeping repository databases, as a fake: one login per launch credential, asked again. */
+function repositoryChopin(options: { lifetimeMs?: number } = {}) {
+	let asked: RepositoryStoreCredential[] = [];
+	let ended: string[] = [];
+	let logins = new Map<string, RepositoryStoreLogin>();
+	let failing: Error[] = [];
+	let ask = async (_url: string, token: string, credential: RepositoryStoreCredential) => {
+		expect(token).toBe("chopin_m_token");
+		asked.push(credential);
+		let failure = failing.shift();
+		if (failure) throw failure;
+		let key = "run" in credential
+			? credential.run
+			: "spare" in credential
+			? credential.spare
+			: credential.login ?? credential.planner.split(":")[0]!;
+		let database = "spare" in credential || key.startsWith("b") ? REPOSITORY_B : REPOSITORY_A;
+		let kept = logins.get(key) ?? {
+			login: `${database}_${String(logins.size).padStart(16, "0")}`,
+			password: `password-of-${key}-0123456789`,
+			url: "",
+			expiresAt: 0,
+		};
+		let lifetime = options.lifetimeMs ?? 3_600_000;
+		kept = {
+			...kept,
+			url: `postgresql://${kept.login}@db.example.com:5432/${
+				kept.login.slice(0, 42)
+			}?sslmode=verify-full`,
+			// A machine clock an hour behind Chopin's, which it must not schedule by.
+			expiresAt: Date.now() + 3_600_000 + lifetime,
+			validMs: lifetime,
+		};
+		logins.set(key, kept);
+		return kept;
+	};
+	let end = async (_url: string, _token: string, login: string) => {
+		ended.push(login);
+	};
+	return { ask, end, asked, ended, failing };
+}
+
+describe("a launch's own login to its repository's database on the connector", () => {
+	let machineStore = async () =>
+		new AgentStore(LOGIN, await storeAdapter(folder(), fakeInstall), {
+			url: "https://chopin.example",
+			machine: "chopin_m_token",
+		});
+
+	test("gives each launch on one machine its own repository's login, in its own Atomic directory", async () => {
+		let chopin = repositoryChopin();
+		let store = await machineStore();
+		let first = join(folder(), "run-a.agent", "atomic");
+		let second = join(folder(), "run-b.agent", "atomic");
+		let a = await launchStore(store, { run: "a-run" }, first, chopin);
+		let b = await launchStore(store, { run: "b-run" }, second, chopin);
+		expect(a).toBeInstanceOf(LaunchStore);
+		expect(b).toBeInstanceOf(LaunchStore);
+		a!.write(first);
+		b!.write(second);
+		let url = (atomic: string) =>
+			new URL(JSON.parse(readFileSync(join(atomic, "settings.json"), "utf8")).storage.options.url);
+		expect(url(first).pathname).toBe(`/${REPOSITORY_A}`);
+		expect(url(second).pathname).toBe(`/${REPOSITORY_B}`);
+		expect(url(first).username).not.toBe(url(second).username);
+		expect(readFileSync(join(first, "storage-password"), "utf8")).toBe(
+			"password-of-a-run-0123456789",
+		);
+		expect(readFileSync(join(first, "settings.json"), "utf8")).not.toContain("password-of");
+		await (a as LaunchStore).stop();
+		expect(chopin.ended).toEqual([url(first).username]);
+		await (b as LaunchStore).stop();
+		await (b as LaunchStore).stop();
+		expect(chopin.ended).toEqual([url(first).username, url(second).username]);
+	});
+
+	test("asks for a run's login again before each deadline, through a failure, and stops once the run is over", async () => {
+		let chopin = repositoryChopin({ lifetimeMs: 300 });
+		let atomic = join(folder(), "run.agent", "atomic");
+		let store = (await launchStore(await machineStore(), { run: "a-run" }, atomic, {
+			...chopin,
+			retryMs: 20,
+		})) as LaunchStore;
+		store.write(atomic);
+		let password = join(atomic, "storage-password");
+		rmSync(password);
+		// Out of reach once: asked again soon after, and the login kept meanwhile.
+		chopin.failing.push(new TypeError("fetch failed"));
+		await Bun.sleep(900);
+		expect(chopin.asked.length).toBeGreaterThanOrEqual(3);
+		expect(chopin.asked.every(credential => "run" in credential && credential.run === "a-run"))
+			.toBe(true);
+		expect(readFileSync(password, "utf8")).toBe("password-of-a-run-0123456789");
+		// Chopin says the run is over: no more asks.
+		chopin.failing.push(new ConnectorError("run-unknown", "over", 404));
+		let before = chopin.asked.length;
+		await Bun.sleep(400);
+		let after = chopin.asked.length;
+		expect(after).toBeLessThanOrEqual(before + 1);
+		await Bun.sleep(400);
+		expect(chopin.asked.length).toBe(after);
+		await store.stop();
+		expect(chopin.ended).toEqual([store.login]);
+	});
+
+	test("hands a spare's login to the document its Planner takes, then asks with the document's credential", async () => {
+		let chopin = repositoryChopin();
+		let atomic = join(folder(), "spare.agent", "atomic");
+		let store = (await launchStore(
+			await machineStore(),
+			{ spare: "b-spare", repository: "octo/b" },
+			atomic,
+			chopin,
+		)) as LaunchStore;
+		let login = store.login;
+		await store.renew({ planner: "b-planner-1", login });
+		await store.renew({ planner: "b-planner-2" });
+		expect(chopin.asked).toEqual([
+			{ spare: "b-spare", repository: "octo/b" },
+			{ planner: "b-planner-1", login },
+			{ planner: "b-planner-2" },
+		]);
+		expect(store.login).toBe(login);
+		await store.stop();
+	});
+
+	test("keeps the machine's own store from a Chopin with no repository databases, and none when refused", async () => {
+		let store = await machineStore();
+		let atomic = join(folder(), "doc.agent", "atomic");
+		expect(await launchStore(store, { planner: "a" }, atomic, { ask: async () => undefined })).toBe(
+			store,
+		);
+		expect(await launchStore(undefined, { planner: "a" }, atomic)).toBeUndefined();
+		store.write(atomic);
+		let said: string[] = [];
+		let output = { say: (line: string) => said.push(line), style: { dim: (text: string) => text } };
+		let refused = await launchStore(store, { planner: "a" }, atomic, {
+			ask: async () => {
+				throw new ConnectorError(
+					"machine-store-unavailable",
+					"x",
+					503,
+					"the existing database r_x wasn't made by Chopin",
+				);
+			},
+			output: output as never,
+		});
+		expect(refused).toBeUndefined();
+		expect(existsSync(join(atomic, "storage-password"))).toBe(false);
+		expect(said.join("\n")).toContain("wasn't made by Chopin");
+		let elsewhere = await launchStore(store, { planner: "a" }, atomic, {
+			ask: async () => ({
+				url: `postgresql://${REPOSITORY_A}_0000000000000000@other.example.com:5432/${REPOSITORY_A}`,
+				password: "p",
+				login: `${REPOSITORY_A}_0000000000000000`,
+				expiresAt: Date.now() + 60_000,
+			}),
+			end: async () => {},
+		});
+		expect(elsewhere).toBeUndefined();
+	});
+
+	test("asks Chopin with the machine token and refuses a login whose URL names another role", async () => {
+		let answers: Array<{ status: number; body: unknown }> = [];
+		let seen: Array<{ path: string; body: unknown }> = [];
+		let server = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			async fetch(request) {
+				seen.push({ path: new URL(request.url).pathname, body: await request.json() });
+				let answer = answers.shift()!;
+				return Response.json(answer.body, { status: answer.status });
+			},
+		});
+		try {
+			let url = `http://127.0.0.1:${server.port}`;
+			let login = `${REPOSITORY_A}_0123456789abcdef`;
+			let answer = {
+				url: `postgresql://${login}@db.example.com:5432/${REPOSITORY_A}`,
+				password: "p",
+				login,
+				expiresAt: 1,
+			};
+			answers.push({ status: 200, body: answer });
+			expect(await repositoryStoreLogin(url, "chopin_m_token", { run: "r" })).toEqual(answer);
+			answers.push({ status: 404, body: { error: "not-found" } });
+			expect(await repositoryStoreLogin(url, "chopin_m_token", { run: "r" })).toBeUndefined();
+			answers.push({ status: 200, body: { ...answer, login: `${REPOSITORY_A}_ffffffffffffffff` } });
+			await expect(repositoryStoreLogin(url, "chopin_m_token", { run: "r" })).rejects.toThrow(
+				UNUSABLE_STORE_LOGIN,
+			);
+			expect(seen.map(request => request.path)).toEqual(
+				Array(3).fill("/api/connector/repository-store"),
+			);
+			expect(seen[0]!.body).toEqual({ run: "r" });
 		} finally {
 			server.stop(true);
 		}
