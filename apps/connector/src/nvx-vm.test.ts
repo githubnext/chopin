@@ -603,6 +603,51 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 	);
 
 	test(
+		"reads its image's own files but can't replace them, writes where a guest writes, and finds the image's dpkg database whole",
+		async () => {
+			let tokens = join(base, "runs", "vm-modes.tokens");
+			mkdirSync(tokens, { recursive: true });
+			let r = await run({
+				kind: "build",
+				command: [
+					"bash",
+					"-c",
+					[
+						"stat -c '%a %n' /opt/chopin /opt/chopin/agent /opt/chopin/agent/bin /opt/chopin/agent/node /opt/chopin/agent/sys /opt/chopin/agent/ca-certificates.crt /home/agent /work",
+						"find /opt/chopin -perm -0002 ! -type l",
+						"touch /opt/chopin/agent/bin/x 2>/dev/null && echo bin: written || echo bin: read-only",
+						"cp /dev/null /opt/chopin/agent/ca-certificates.crt 2>/dev/null && echo bundle: written || echo bundle: read-only",
+						"touch /home/agent/x /work/x && echo home and work: written",
+						// The guest's user can't take dpkg's lock: it audits a copy of the database.
+						"mkdir /tmp/dpkg && (cp -r /var/lib/dpkg/. /tmp/dpkg/ 2>/dev/null; true)",
+						"dpkg --admindir=/tmp/dpkg --audit && echo audit: clean",
+					].join("; "),
+				],
+				cwd: tokens,
+				env: {},
+				stdin: "ignore",
+				own: [tokens],
+			});
+			expect({ code: r.code, err: r.err.replace(/^>>.*\n/gm, "") }).toEqual({ code: 0, err: "" });
+			expect(r.out.trim().split("\n")).toEqual([
+				"755 /opt/chopin",
+				"755 /opt/chopin/agent",
+				"755 /opt/chopin/agent/bin",
+				"755 /opt/chopin/agent/node",
+				"755 /opt/chopin/agent/sys",
+				"644 /opt/chopin/agent/ca-certificates.crt",
+				"1777 /home/agent",
+				"1777 /work",
+				"bin: read-only",
+				"bundle: read-only",
+				"home and work: written",
+				"audit: clean",
+			]);
+		},
+		120_000,
+	);
+
+	test(
 		"compiles and links C, C++ and Rust with the image's toolchain, which dpkg knows, on the layer's own glibc",
 		async () => {
 			let tokens = join(base, "runs", "vm-toolchain.tokens");

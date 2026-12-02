@@ -17,6 +17,7 @@ import { packageSources, TOOLCHAIN_PACKAGES } from "./guest-packages";
 import {
 	buildScript,
 	builtInRecipe,
+	dpkgRecords,
 	ensureImages,
 	type ImageBuilder,
 	imageKey,
@@ -556,6 +557,110 @@ test.skipIf(process.platform === "win32")(
 			`chopin: the microVMs' Ubuntu layer has libc6 2.44-1ubuntu1, and this chopin's C toolchain is for libc6 ${glibc}. Update chopin.\n`,
 		]);
 		expect((await built())[2]).toContain("has libc6 (none)");
+	},
+);
+
+test("what the build makes in the image is the agent's to read and not to write; the layer it unpacks keeps its own modes, and the image it writes to /out is the connector's to remove", () => {
+	let lines = buildScript(RECIPE, USER, LAYER).split("\n");
+	let at = (pattern: RegExp) => lines.findIndex(line => pattern.test(line));
+	let umask = lines.flatMap((line, index) => line.startsWith("umask ") ? [[index, line]] : []);
+	// The guest runs with umask 000: fsck.erofs, run as an ordinary user, narrows the layer's modes by it.
+	expect(umask.map(([, line]) => line)).toEqual(["umask 022", "umask 000"]);
+	let [[restricted], [opened]] = umask as [number, string][];
+	expect(at(/fsck\.erofs/)).toBeLessThan(restricted!);
+	for (
+		let pattern of [
+			/\/in\/toolchain/,
+			/mkdir -p "\$A\/node" "\$A\/sys" "\$A\/bin"/,
+			/ca-certificates\.crt"$/,
+			/npm install -g \/install-from\/agent\.tgz/,
+			/\$R\/home\/agent/,
+		]
+	) {
+		expect(at(pattern)).toBeGreaterThan(restricted!);
+		expect(at(pattern)).toBeLessThan(opened!);
+	}
+	expect(lines[opened! + 1]).toMatch(/mkfs\.erofs.* \/out\/image\.erofs/);
+	// What a guest writes in: /work for its clones, and the account's home.
+	expect(lines).toContain('mkdir -p "$R/work" && chmod 1777 "$R/work"');
+	expect(lines).toContain('mkdir -p "$R/home/agent" && chmod 1777 "$R/home/agent"');
+	expect(lines.slice(0, restricted).some(line => line.includes("$A"))).toBe(false);
+});
+
+/** Whether this host has the dpkg programs the build runs, as the layer has them. */
+const hasDpkg = spawnSync("sh", ["-c", "command -v dpkg-deb && command -v dpkg"]).status === 0;
+
+test.skipIf(process.platform === "win32" || !hasDpkg)(
+	"the C toolchain is recorded in the image's dpkg database as dpkg records what it installs, and the layer's own records are where dpkg reads them, so dpkg --audit finds nothing",
+	async () => {
+		let root = await mkdtemp(join(scratch, "dpkg-"));
+		let admin = join(root, "var", "lib", "dpkg");
+		let toolchain = join(root, "toolchain");
+		let arch = spawnSync("dpkg", ["--print-architecture"], { encoding: "utf8" }).stdout.trim();
+		await mkdir(join(admin, "info"), { recursive: true });
+		await mkdir(toolchain);
+		await writeFile(join(admin, "info", "format"), "1\n");
+		let stanza = (name: string, more = "") =>
+			`Package: ${name}\nStatus: install ok installed\nVersion: 1\nArchitecture: ${arch}\nMaintainer: t <t@example.com>\nDescription: ${name}\n${more}`;
+		// A layer's own package that is Multi-Arch: same, with its records under its bare name.
+		await writeFile(join(admin, "status"), stanza("liblayer1", "Multi-Arch: same\n"));
+		for (let suffix of ["list", "md5sums", "shlibs"]) {
+			await writeFile(join(admin, "info", `liblayer1.${suffix}`), "");
+		}
+		await writeFile(join(admin, "info", "liblayer1.list"), "/.\n/usr\n");
+		let deb = async (name: string, more: string) => {
+			let tree = join(root, "trees", name);
+			await mkdir(join(tree, "DEBIAN"), { recursive: true });
+			await mkdir(join(tree, "usr", "share", name), { recursive: true });
+			await writeFile(join(tree, "usr", "share", name, "file"), `${name}\n`);
+			let sum = new Bun.CryptoHasher("md5").update(`${name}\n`).digest("hex");
+			await writeFile(join(tree, "DEBIAN", "md5sums"), `${sum}  usr/share/${name}/file\n`);
+			await writeFile(
+				join(tree, "DEBIAN", "control"),
+				stanza(name, more).replace("Status: install ok installed\n", ""),
+			);
+			expect(
+				spawnSync("dpkg-deb", [
+					"--root-owner-group",
+					"--build",
+					tree,
+					join(toolchain, `${name}.deb`),
+				]).status,
+			).toBe(0);
+		};
+		await deb("cc", "");
+		await deb("libcc1", "Multi-Arch: same\n");
+		let script = ["set -eu", ...dpkgRecords()].join("\n").replaceAll(
+			"/in/toolchain/",
+			`${toolchain}/`,
+		);
+		let done = spawnSync("/bin/sh", ["-c", `umask 022; ${script}`], {
+			encoding: "utf8",
+			env: { ...process.env, R: root },
+		});
+		expect([done.status, done.stderr]).toEqual([0, ""]);
+		expect((await readdir(join(admin, "info"))).toSorted()).toEqual([
+			"cc.list",
+			"cc.md5sums",
+			"format",
+			`libcc1:${arch}.list`,
+			`libcc1:${arch}.md5sums`,
+			`liblayer1:${arch}.list`,
+			`liblayer1:${arch}.md5sums`,
+			`liblayer1:${arch}.shlibs`,
+		]);
+		expect((await readFile(join(admin, "info", `libcc1:${arch}.list`), "utf8")).trim().split("\n"))
+			.toEqual([
+				"/.",
+				"/usr",
+				"/usr/share",
+				"/usr/share/libcc1",
+				"/usr/share/libcc1/file",
+			]);
+		expect(await readFile(join(root, "usr", "share", "cc", "file"), "utf8")).toBe("cc\n");
+		expect((await stat(join(admin, "info", "cc.list"))).mode & 0o777).toBe(0o644);
+		let audit = spawnSync("dpkg", [`--admindir=${admin}`, "--audit"], { encoding: "utf8" });
+		expect([audit.status, audit.stdout, audit.stderr]).toEqual([0, "", ""]);
 	},
 );
 
