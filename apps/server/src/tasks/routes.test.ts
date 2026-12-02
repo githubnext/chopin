@@ -1028,6 +1028,79 @@ test("a document with no open decision tells the builder nothing to assume", asy
 	}
 });
 
+test("each build's claim carries the model and thinking level chosen in its own document's Chat, however it was started", async () => {
+	let context = await setup();
+	let [second, third] = await siblings(context, 2);
+	let connection = await paired(context);
+	let live = context.experiments.connections.get(connection.connection.id)!;
+	live.about = {
+		...live.about,
+		resources: {
+			host: { processors: 16, memoryMib: 65_536, multiVcpu: true },
+			applied: {
+				cpus: 16,
+				memoryMib: 59_392,
+				capped: true,
+				agentProcessors: 4,
+				agentMemoryMib: 8_192,
+				builds: 3,
+			},
+		},
+	};
+	let choose = (channelId: string, choice: { model?: string; thinkingLevel?: string }) =>
+		context.storage.plannerModelChoices.put(context.lease, {
+			channelId,
+			...choice,
+			userId: "U_test",
+			updatedAt: context.now,
+		});
+	try {
+		await choose(context.plan.id, {
+			model: "github-copilot/claude-opus-5.5",
+			thinkingLevel: "high",
+		});
+		// Build in the browser, then the shared start that Build plan, `build_plan` and `orchestrate`
+		// `build` use for the others.
+		let builds = [
+			await (await context.call(context.path, {
+				planRevision: 0,
+				graphVersion: 1,
+				graphRevision: 1,
+			})).json(),
+		];
+		for (let plan of [second!, third!]) {
+			let started = await context.implementations.startPlanBuild({
+				channel: (await context.storage.channels.get(plan.id))!,
+				repository: { id: "R_test", owner: "owner", name: "repository", defaultBranch: "main" },
+				user: { id: "U_test", login: "test" },
+				draftIfNeeded: false,
+			});
+			expect(started.status).toBe("started");
+			builds.push((started as { build: { id: string } }).build);
+		}
+		// Chosen after Build was pressed: the build runs what is chosen when it starts.
+		await choose(second!.id, { thinkingLevel: "low" });
+		let claims = [];
+		for (let [at, plan] of [context.plan, second!, third!].entries()) {
+			claims.push(
+				await tool(context, connection.token, "claim_implementation_build", {
+					id: builds[at]!.id,
+					documentId: plan.id,
+				}),
+			);
+		}
+		expect(claims.map(claim => claim.modelChoice)).toEqual([
+			{ model: "github-copilot/claude-opus-5.5", thinkingLevel: "high" },
+			{ thinkingLevel: "low" },
+			undefined,
+		]);
+	} finally {
+		await Plan.close(second!);
+		await Plan.close(third!);
+		await Plan.close(context.plan);
+	}
+});
+
 test("a run's parallel lifecycle batch lands in order and refusals say what to do next", async () => {
 	let context = await setup();
 	let connection = await paired(context);

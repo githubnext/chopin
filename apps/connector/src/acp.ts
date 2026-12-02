@@ -3,8 +3,11 @@ import { ClientApp, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/
 import type {
 	McpServer,
 	RequestPermissionRequest,
+	SessionConfigOption,
 	SessionNotification,
 } from "@agentclientprotocol/sdk";
+import type { Chat } from "@chopin/protocol";
+import { buildLevel, buildModel, modelWords } from "./build-model";
 import { PROCESSES, stopBackend } from "./planner";
 import type { GuestRepository } from "./nvx";
 import { type Sandbox, spawnIn } from "./sandbox";
@@ -34,6 +37,12 @@ export type AgentOptions = {
 	onStart?: (failure?: AgentFailure) => void;
 	/** Called with the agent's name and version once it has answered initialize with them. */
 	onInfo?: (info: AgentInfo) => void;
+	/**
+	 * A build's: the model and thinking level chosen in its document's Chat, which its session runs
+	 * where the agent offers them (see `build-model.ts`). `onModel` hears what it runs and why.
+	 */
+	model?: Chat.ModelChoice;
+	onModel?: (said: string) => void;
 	/** Where the agent starts: a microVM of its own. */
 	sandbox: Sandbox;
 	/** What it may write beside its worktree, and its own files in the connector's state directory. */
@@ -255,6 +264,65 @@ export async function checkAgent(
 	}
 }
 
+/** A select of the session's configuration, found by its category: what it offers and holds now. */
+function select(configOptions: SessionConfigOption[] | null | undefined, category: string) {
+	let found = configOptions?.find(option => option.category === category);
+	if (found?.type !== "select") return;
+	let values = found.options.flatMap(entry =>
+		"group" in entry ? entry.options.map(option => option.value) : [entry.value]
+	);
+	return { id: found.id, values, current: found.currentValue };
+}
+
+/** An agent's own words for an error it answered: its JSON-RPC error's details, where it gave them. */
+function agentWords(error: unknown) {
+	let details = (error as { data?: { details?: unknown } }).data?.details;
+	let words = typeof details === "string" && details
+		? details
+		: error instanceof Error
+		? error.message
+		: String(error);
+	return words.replace(/[.\s]+$/, "");
+}
+
+/**
+ * Has the session run the model and thinking level its build's document chose where the agent
+ * offers them, and says what it runs and why. A switch the agent refuses leaves its own.
+ */
+async function useChoice(
+	connection: ReturnType<ClientApp["connect"]>,
+	sessionId: string,
+	configOptions: SessionConfigOption[] | null | undefined,
+	choice: Chat.ModelChoice,
+): Promise<string> {
+	let set = async (configId: string, value: string) =>
+		(await connection.agent.request("session/set_config_option", { sessionId, configId, value }))
+			.configOptions;
+	let models = select(configOptions, "model");
+	let { model, why } = buildModel(choice, models?.values ?? [], models?.current);
+	let refused: { model?: string; level?: string } = {};
+	if (models && model !== undefined && model !== models.current) {
+		try {
+			configOptions = await set(models.id, model);
+		} catch (error) {
+			refused.model = agentWords(error);
+			model = models.current;
+			why = "unavailable";
+		}
+	}
+	let levels = select(configOptions, "thought_level");
+	let level = buildLevel(choice, why, levels?.values ?? [], levels?.current);
+	if (levels && level !== undefined && level !== levels.current) {
+		try {
+			await set(levels.id, level);
+		} catch (error) {
+			refused.level = agentWords(error);
+			level = levels.current;
+		}
+	}
+	return modelWords(choice, { model, level, why }, refused);
+}
+
 /** One protocol implementation; agent-specific launch arguments belong to local configuration. */
 export async function runAgent(options: AgentOptions): Promise<string> {
 	if (options.signal.aborted) throw new Error("Investigation cancelled.");
@@ -333,6 +401,11 @@ export async function runAgent(options: AgentOptions): Promise<string> {
 		});
 		sessionId = session.sessionId;
 		options.onStart?.();
+		if (options.model) {
+			options.onModel?.(
+				await useChoice(connection, sessionId, session.configOptions, options.model),
+			);
+		}
 		await options.onSession?.(sessionId);
 		clearTimeout(deadline);
 		let limit = options.limitMs;

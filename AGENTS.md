@@ -889,6 +889,12 @@ unanswered decision as `unapprovedDecisions` (in `read_implementation` and
 it opens. The decisions stay open and answerable once the active build releases
 its lock; building never answers or closes one.
 
+A build runs the model and thinking level chosen in its document's Chat, as its
+Planner does. The claim reads the document's choice before it claims anything and
+carries it (`modelChoice`); the connector sets it over ACP
+(`session/set_config_option`) where the agent's session offers it, else keeps the
+agent's default, and says which in its terminal (`apps/connector/src/build-model.ts`).
+
 A person's press is the approval. **Build plan** approves and starts the
 drafted graph. Once a build has delivered, with or without `LIVE_BUILD`, a
 rebuild appends its tasks as an approved, completed graph version from the

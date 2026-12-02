@@ -52,6 +52,18 @@ A build or rebuild has no time limit, since nobody can tell beforehand how long 
 - **A blip doesn't end a build.** Its heartbeat sets it to expire a minute on, and it gets that window past it, whatever else its connection says: after a blip, the machine's first request may come before the heartbeat that renews the build. Its connector, registered again, takes the build over on its new connection with its next heartbeat or report. So a build ends only once no heartbeat came for that minute and the whole window (about 11 minutes by default): as stopped responding when its machine is still heard from, and as disconnected when it never came back. A machine disconnected from Chopin (by its owner, `chopin unpair`, its owner losing access, or its authorization ending) ends every build of it at once, running or waiting, whatever its connection was doing.
 - **A restart doesn't either.** While Chopin starts, a run asking for its GitHub token, its token for Chopin's tools or its AI launch is answered 503 `unavailable`, never that its build is gone, so it asks again.
 
+## Which model a build runs
+
+A build or rebuild runs the model and thinking level chosen in its document's Chat, the ones its Planner runs ([Choosing the model and reasoning level](hosted-agent.md#choosing-the-model-and-reasoning-level)). Each build reads its own document's choice as its machine claims it, so a choice made after Build was pressed counts, and builds started together for several documents (Build plan, MCP `build_plan`, `orchestrate` `build`) each run their own document's. The answer to `claim_implementation_build` carries it as `modelChoice` (`{ model?, thinkingLevel? }`, absent where nobody chose). Nothing chooses a model for one build alone; a person changes the document's choice in Chat before pressing Build.
+
+The connector checks the choice against what its agent's ACP session offers (`configOptions`, the `model` and `thought_level` categories), which for an agent on Chopin's AI accounts are the models of the run's accounts, and sets it with `session/set_config_option` before the prompt (`apps/connector/src/build-model.ts`):
+
+- The chosen model runs where the session offers it, else the agent's default: one the run's AI accounts don't offer, or one the agent refuses to switch to.
+- The chosen thinking level runs where the model that runs offers it, else that model's own. A level chosen alone runs on the agent's default model; one chosen for a model the build can't run is not carried to the default.
+- The machine's terminal, and so the connector's log, says which applies: for example _The build runs github-copilot/claude-opus-5.5 at thinking level medium, as chosen in its document's Chat._, or _…, its agent's default: its document has no model choice._
+
+The agent's default is still what an agent given `--model` after `--` runs for a document with no choice, or a choice it can't run.
+
 ## Open decisions never block a build
 
 An open or reopened Decision never prevents **Build plan**, **Build**, or **Retry**. Chopin does not answer or close open Decisions for you; instead, it passes them to the coding agent so the agent uses its best judgment and keeps every assumption visible:
