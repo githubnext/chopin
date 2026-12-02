@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import {
+	allowedEntry,
 	allowedHosts,
 	BUILT_IN_HOST_LIST,
 	HOST_GROUPS,
@@ -246,5 +247,18 @@ test("a host the connector allows as it runs may also be an IPv6 address in brac
 		]
 	) {
 		expect(validAllowedEntry(bad), bad).toBe(false);
+	}
+});
+
+test("a database the connector allows on this machine's loopback keeps the address it names, which a microVM reaches only by the host's name", () => {
+	expect(allowedEntry("[::1]:5432")).toBe("[::1]:5432");
+	expect(allowedEntry("[0:0::1]:5432")).toBe("[::1]:5432");
+	expect(allowedEntry("2130706433:5432")).toBe("127.0.0.1:5432");
+	expect(allowedEntry("localhost:8872")).toBe("localhost:8872");
+	expect(allowedEntry("db.example.com:5432")).toBe("db.example.com:5432");
+	for (
+		let bad of ["[::1]:0", "[::1]:65536", "https://db.example.com:5432", "[db.example.com]:5432"]
+	) {
+		expect(allowedEntry(bad), bad).toBeUndefined();
 	}
 });

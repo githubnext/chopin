@@ -65,13 +65,7 @@ import {
 	type VmSpec,
 	vmSpec,
 } from "./nvx";
-import {
-	allowedHosts,
-	HOST_NAME,
-	loopbackName,
-	type SandboxSettings,
-	validAllowedEntry,
-} from "./sandbox-policy";
+import { allowedEntry, allowedHosts, HOST_NAME, type SandboxSettings } from "./sandbox-policy";
 import type { Admission, PoolJoin, ResourcePool } from "./resources";
 import { type Proxy, startProxy } from "./sandbox-proxy";
 import { killJob, sparseFile } from "./windows-host";
@@ -1462,10 +1456,8 @@ export async function createSandbox(options: SandboxOptions): Promise<Sandbox> {
 		},
 		reached: value => hostLoopbackInGuest(value, hosts),
 		allow(entry) {
-			// One on this machine's loopback is allowed as its guests name it (see `guestStoreUrl`).
-			let parts = /^(\[[^\]]*\]|[^:]*)(:\d+)?$/.exec(entry);
-			let named = parts && loopbackName(parts[1]!) ? `${HOST_NAME}${parts[2] ?? ""}` : entry;
-			if (validAllowedEntry(named) && !hosts.includes(named)) hosts.push(named);
+			let allowed = allowedEntry(entry);
+			if (allowed && !hosts.includes(allowed)) hosts.push(allowed);
 		},
 		close: async () => {
 			await proxy.close();

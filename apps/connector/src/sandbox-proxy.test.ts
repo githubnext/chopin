@@ -1,6 +1,6 @@
 import { afterAll, expect, test } from "bun:test";
 import { connect, createServer } from "node:net";
-import { allowedHosts } from "./sandbox-policy";
+import { allowedEntry, allowedHosts } from "./sandbox-policy";
 import { privateAddress, type Proxy, proxyRoute, startProxy } from "./sandbox-proxy";
 
 let servers: Array<{ close(): unknown }> = [];
@@ -346,5 +346,15 @@ test("the host's loopback is reached by the host's name or the gateway, on a por
 	expect(proxyRoute(lan, "host.chopin.internal", 8787)).toEqual({
 		target: "::1",
 		entries: ["[::1]:8787"],
+	});
+});
+
+test("a database on this machine's ::1 is reached there by the host's name, not at 127.0.0.1", () => {
+	expect(proxyRoute([allowedEntry("[::1]:5432")!], "host.chopin.internal", 5432)).toEqual({
+		target: "::1",
+		entries: ["[::1]:5432"],
+	});
+	expect(proxyRoute([allowedEntry("[::1]:5432")!], "[::1]", 5432)).toEqual({
+		refused: "own loopback",
 	});
 });
