@@ -8,6 +8,7 @@ test("unchanged completed evidence is reviewed once even when its requirement re
 		revision: 1,
 		state: "completed" as const,
 		buildBlocker: "Choose approach",
+		requester: "U_ana",
 	};
 	let reviews = new ReadinessReviews({
 		list: async () => [value],
@@ -31,7 +32,13 @@ test("completed evidence waits for an owner and retries when one becomes availab
 	let calls = 0;
 	let reviews = new ReadinessReviews({
 		list: async () => [
-			{ id: "evidence", revision: 1, state: "completed", buildBlocker: "Choose" } as const,
+			{
+				id: "evidence",
+				revision: 1,
+				state: "completed",
+				buildBlocker: "Choose",
+				requester: "U_ana",
+			} as const,
 		],
 		start: async (_id, about) => {
 			if (!ready) return false;
@@ -44,4 +51,38 @@ test("completed evidence waits for an owner and retries when one becomes availab
 	ready = true;
 	await reviews.evidence("document");
 	expect(calls).toBe(1);
+});
+
+test("a review of completed evidence runs on the AI accounts of whoever started the latest of it", async () => {
+	let payers: Array<string | undefined> = [];
+	let values = [
+		{
+			id: "first",
+			revision: 1,
+			state: "completed" as const,
+			buildBlocker: "A",
+			requester: "U_ana",
+		},
+		{
+			id: "second",
+			revision: 1,
+			state: "completed" as const,
+			buildBlocker: "B",
+			requester: "U_ana",
+			input: { authorizer: "U_ben" },
+		},
+	];
+	let reviews = new ReadinessReviews({
+		list: async () => values,
+		start: async (_id, about) => {
+			payers.push(about.payerId);
+			await about.ended!({ status: "done" });
+			return true;
+		},
+	});
+	await reviews.evidence("document");
+	// A review an edit set off is that editor's; one nothing named runs on nobody's.
+	await reviews.review("document", "U_cy");
+	await reviews.review("document");
+	expect(payers).toEqual(["U_ben", "U_cy", undefined]);
 });

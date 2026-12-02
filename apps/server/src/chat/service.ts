@@ -38,6 +38,7 @@ import { verifiedCheckout } from "../harness/atomic/checkout";
 import { rememberCheckout } from "../harness/atomic/workspace";
 import { plannerInstructions } from "../agent/planner";
 import type { AiAccountRefusal } from "../ai/account-check";
+import type { Payer } from "../ai/payer";
 import type { ActiveOwnerBinding } from "../agent/active-owner";
 import type { DocumentRoom, ResearchWorkspaceRequest } from "../agent/tools";
 import { MEMBER_REQUEST_REQUIRED } from "../agent/new-documents";
@@ -212,6 +213,8 @@ export type TaskDraft = {
 	id: string;
 	planRevision: number;
 	state: "running";
+	/** Who asked for it, whose AI accounts its turn runs on. */
+	by?: Payer;
 	/** The running turn, once it has begun. */
 	turn?: string;
 	/** In-memory listeners called once after the draft turn finishes and persists. */
@@ -325,6 +328,17 @@ export type Instruction = {
 	 * orchestrated instruction never stops it and waits behind it instead. It grants no rights.
 	 */
 	answered?: string;
+	/**
+	 * The person whose action set this turn off, whose AI accounts its models run on (see
+	 * `Chat.payer`); `requester` is one where this is absent. It grants no rights. A turn with
+	 * neither runs no model where launches are each person's own.
+	 */
+	payer?: Payer;
+	/**
+	 * The id alone of the person `payer` would name, where only that is known (a build's or an
+	 * investigation's starter, the editor of a revision): they are found as the turn starts.
+	 */
+	payerId?: string;
 };
 
 /**
@@ -465,6 +479,7 @@ export async function handOver(chat: Chat, withinMs: number): Promise<HandedChat
 				}
 				: {}),
 			...(chat.answering ? { answering: chat.answering } : {}),
+			...(chat.payer ? { payer: chat.payer } : {}),
 			captured: [...chat.captured ?? []],
 		};
 		chat.handingOver = { held: true };
@@ -944,6 +959,13 @@ export type Chat = {
 	 * orchestrated instruction never cuts it short, and waits behind it instead.
 	 */
 	answering?: string;
+	/**
+	 * Who caused the running turn, whose AI accounts its models run on: the sender of its message, or
+	 * the person whose action set it off (`Instruction.payer`, `JobTurn.payer`). None for a turn
+	 * nobody caused, which runs no model where launches are each person's own. Only their own
+	 * messages are given to it while it runs.
+	 */
+	payer?: Payer;
 	/** The document whose orchestration sent the instruction the running turn was started for. */
 	instructedFrom?: string;
 	/**
@@ -1508,6 +1530,11 @@ export type Room = {
 	 * runs only under an owner the channel already has.
 	 */
 	claimantSessionId: string | undefined;
+	/**
+	 * The member whose own action this context carries (their socket's, or their Save's): a
+	 * background job set off by it runs on their AI accounts. Absent for one no member's action made.
+	 */
+	person?: Payer;
 	repository: HostedRepository;
 	/**
 	 * Under `HARNESS=remote`, why a Planner request cannot go to a machine (none is attached, its
@@ -1532,6 +1559,12 @@ export type Room = {
 	 * mid-run. Absent, or false, a message sent while a turn runs waits in line for a turn of its own.
 	 */
 	steers?: () => boolean;
+	/**
+	 * Whether the document's Planner runs each turn on the AI accounts of whoever caused it
+	 * (`plannerRunsPerPerson`): a message from anyone else waits in line rather than reach a running
+	 * turn, so it runs on its own sender's accounts.
+	 */
+	perPerson?: () => boolean;
 	/**
 	 * Whether a person may still edit this document, asked as their message waiting in line is about
 	 * to start its turn: `false` lets it go, saying why. `undefined` where it could not be asked: the
@@ -1878,11 +1911,16 @@ export async function send(context: Room, ws: Socket, msg: Request<Wire.Send>): 
 	return context.plannerStarting().catch(() => {}).then(enqueue);
 }
 
-/** Whether a message sent now can be given to the turn that is running. */
-function canSteer(context: Room): boolean {
+/**
+ * Whether a message `userId` sends may be given to the running turn: its harness takes messages
+ * mid-run, and, where each turn runs on the AI accounts of whoever caused it, the turn is that
+ * person's own. Another person's message then waits in line for a turn of its own, on their own
+ * accounts, rather than run on the accounts of whoever caused this one.
+ */
+function canSteer(context: Room, userId: string): boolean {
 	let { chat } = context;
 	return !!chat.steering && !chat.closed && !chat.turnController?.signal.aborted
-		&& !!context.steers?.();
+		&& !!context.steers?.() && (chat.payer?.userId === userId || !context.perPerson?.());
 }
 
 /**
@@ -2555,6 +2593,7 @@ export async function invoke(
 					quiet: true,
 					...(focus ? { focus } : {}),
 					...(settled ? { ended: () => settled() } : {}),
+					payer: { userId: user.id, handle: user.login },
 				},
 				context.claimantSessionId,
 				true,
@@ -2574,7 +2613,7 @@ export async function invoke(
 		let own = behindOwn(chat, user.id);
 		let idle = !occupied(chat) && !own;
 		// An orchestrated instruction that interrupts is never given to a turn mid-run.
-		let steer = !idle && !interrupt && canSteer(context) && !lineAhead(chat) && !own
+		let steer = !idle && !interrupt && canSteer(context, user.id) && !lineAhead(chat) && !own
 			&& !chat.lining;
 		if (!idle && !steer) {
 			// A stopping process starts no turn and keeps nothing new: its caller asks again, of the
@@ -3004,7 +3043,7 @@ async function processSend(
 	// One whose sender already has a message in line, held or not, waits behind it: theirs keep
 	// their own order.
 	let own = behindOwn(chat, ws.data.principalId);
-	let steer = canSteer(context) && !lineAhead(chat) && !chat.lining && !own;
+	let steer = canSteer(context, ws.data.principalId) && !lineAhead(chat) && !chat.lining && !own;
 	let idle = !occupied(chat) && !own;
 	// A process that is stopping starts no turn and keeps nothing new, and says nothing: the browser
 	// sends the message again, with the same request id, to the next one. A turn still running that
@@ -3508,7 +3547,8 @@ export type TaskDraftResult =
  * to the model alone. One draft per document is live, whatever revision it was
  * asked for, since its instruction reads the latest document; asking again
  * returns it, so collaborators opening Build together start one turn. It needs a turn
- * of its own, so it is refused while another one runs.
+ * of its own, so it is refused while another one runs. `userId` is the asker's (`handle`): the
+ * turn runs on their AI accounts.
  */
 export async function draftTasks(
 	context: Room,
@@ -3517,13 +3557,15 @@ export async function draftTasks(
 	text: string,
 	said: string,
 	onEnded?: () => void,
+	userId?: string,
 ): Promise<TaskDraftResult> {
 	let { chat } = context;
 	if (chat.pendingSends >= MAX_PENDING_SENDS) {
 		return { ok: false, reason: `${PLANNER_NAME} is busy. Try again in a moment.` };
 	}
 	chat.pendingSends++;
-	let post = () => postDraft(context, handle, planRevision, text, said, onEnded);
+	let by = userId === undefined ? undefined : { userId, handle };
+	let post = () => postDraft(context, handle, planRevision, text, said, onEnded, by);
 	let accepted = chat.sending.then(post, post);
 	let completed = accepted.finally(() => chat.pendingSends--);
 	chat.sending = completed.then(() => {}, () => {});
@@ -3537,6 +3579,7 @@ async function postDraft(
 	text: string,
 	said: string,
 	onEnded?: () => void,
+	by?: Payer,
 ): Promise<TaskDraftResult> {
 	let { chat, config, server, room } = context;
 	if (!config.agent) return { ok: false, reason: `${PLANNER_NAME} is not running` };
@@ -3556,6 +3599,7 @@ async function postDraft(
 		id: ulid(),
 		planRevision,
 		state: "running",
+		...(by ? { by } : {}),
 		...(onEnded ? { ended: [onEnded] } : {}),
 	};
 	chat.draft = draft;
@@ -4273,11 +4317,17 @@ async function repositorySession(
 			harness: context.config.harness,
 			...(reader ? { reader: true as const } : {}),
 			...(adopt ? { adopt: { sessionId: adopt } } : {}),
+			// Read as each turn of the session starts: the session serves turns of several people.
+			payer: () => chat.payer,
 		});
 		if (!result.ok) {
 			if (binding.signal.aborted) {
 				throw new PlannerOwnerUnavailableError("Chopin's owner is unavailable");
 			}
+			// A session refused for whoever caused the turn says why, in their name.
+			let cause = (result.error as { cause?: unknown }).cause;
+			let code = (cause as { code?: unknown } | undefined)?.code;
+			if (cause instanceof Error && (code === "no-ai-account" || code === "no-payer")) throw cause;
 			throw new Error(`Chopin's session is unavailable (${result.error.kind})`);
 		}
 		opened = result.value;
@@ -4438,6 +4488,56 @@ function settle(chat: Chat, server: Server<SocketData>, room: string, cause: str
 	chat.timings.clear();
 }
 
+/**
+ * Who caused a turn, whose AI accounts its models run on: the sender of the message it answers (an
+ * orchestrated instruction's is the person whose orchestration posted it as theirs), the person who
+ * asked for a task draft, a background job's (`JobTurn.payer`), the person an instruction names
+ * (`Instruction.payer`), or whose saved Decision answer it hands over; a turn taken back from the
+ * process before keeps the one it had. None for a turn nobody caused (see `namedPayer` for one
+ * named by a handle alone).
+ */
+function turnPayer(
+	handle: string,
+	member: MemberRequest | undefined,
+	about: Instruction | undefined,
+	jobTurn: JobTurn | undefined,
+	draft: TaskDraft | undefined,
+	adopted: Adopting | undefined,
+): Payer | undefined {
+	if (adopted?.chat.payer) return adopted.chat.payer;
+	if (member) return { userId: member.userId, handle };
+	if (jobTurn) return jobTurn.payer;
+	if (draft) return draft.by;
+	if (about?.payer) return about.payer;
+	let requester = about?.requester;
+	return requester ? { userId: requester.userId, handle: requester.handle } : undefined;
+}
+
+/**
+ * The person a turn with no payer of its own was set off by, named by their id alone
+ * (`Instruction.payerId`) or by their login: whoever answered the Decisions it hands over
+ * (`Instruction.answered`, an agent's answer through `/mcp` or `orchestrate` included), or the
+ * decision a follow-up job writes the scope of. Undefined when no one signed in to Chopin as them.
+ */
+async function namedPayer(
+	context: Room,
+	about: Instruction | undefined,
+	jobTurn: JobTurn | undefined,
+): Promise<Payer | undefined> {
+	if (about?.payerId) {
+		let user = await context.auth.storage.users.get(about.payerId);
+		return user ? { userId: user.id, handle: user.login } : undefined;
+	}
+	let job = jobTurn?.job;
+	let handle = about?.answered
+		?? (job?.kind === "decision-followup"
+			? context.plan.records.get(job.target)?.owner
+			: undefined);
+	if (!handle) return undefined;
+	let [user] = await context.auth.storage.users.byLogins([handle]);
+	return user ? { userId: user.id, handle: user.login } : undefined;
+}
+
 /** Run one turn, then start the next of Chopin's own that waited behind it. */
 async function run(
 	context: Room,
@@ -4508,6 +4608,8 @@ async function run(
 		: about?.answered === undefined
 		? undefined
 		: about.requester?.handle ?? about.answered;
+	// Whoever caused the turn: its models run on their AI accounts, never on those of the turn before.
+	chat.payer = turnPayer(handle, member, about, jobTurn, draft, adopted);
 	// Nothing in this process waits on how it ends, so a restart may hand it to the next process.
 	chat.handable = !jobTurn && !reader && !draft && !about?.ended && !about?.signal
 		&& !about?.readiness;
@@ -4588,6 +4690,10 @@ async function run(
 			skipped = true;
 			turnController.abort();
 			throw new Error("The turn is no longer authorized.");
+		}
+		// Only a remote Planner's launches are each person's, so only there is a payer looked for.
+		if (context.config.harness === "remote") {
+			chat.payer ??= await namedPayer(context, about, jobTurn);
 		}
 		// A skill or a prompt template has to open the prompt, as a background job's header does, so
 		// their fresh sessions are told what the room said in their instructions instead.
@@ -4817,6 +4923,7 @@ async function run(
 		chat.activeRequest = undefined;
 		chat.savedRequest = undefined;
 		chat.answering = undefined;
+		chat.payer = undefined;
 		chat.instructedFrom = undefined;
 		chat.focus = undefined;
 		chat.readiness = undefined;

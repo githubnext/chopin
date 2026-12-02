@@ -15,7 +15,14 @@ import {
 	usableCatalog,
 } from "@chopin/agent-link";
 import { AI_RENEW_BEFORE_MS, AiLaunchRefused, copilotUnanswered } from "../../ai/launches";
-import { AI_ACCOUNT_UNCHECKED_SESSION, NO_AI_ACCOUNT_SESSION } from "../../ai/account-check";
+import {
+	aiAccountUncheckedFor,
+	grantsModel,
+	launchStep,
+	modelNotOfferedFor,
+	noAiAccountFor,
+	NoPayerError,
+} from "../../ai/payer";
 import { READ_TOOLS } from "../../agent/job-scope";
 import { EDIT_SETTLE_MS } from "../../agent/document-ops";
 
@@ -50,6 +57,7 @@ import type { AskedInput, HumanInput, HumanInputStatus, InputMethod } from "../a
 import type { PlannerTurn } from "../turn-level";
 import type { HandedOn, HandedTurn } from "./handed-turns";
 import type { RemotePlanner } from "./registry";
+import type { Payer } from "../../ai/payer";
 
 const OPERATION_TIMEOUT_MS = 10_000;
 /** How soon a renewal of a session's AI launch that failed is tried again. */
@@ -103,18 +111,24 @@ export type AttachOutcome =
 	| { ok: false; code: RefusalCode; message: string };
 
 /**
- * The AI launches of a link's sessions, all for the person the link acts for. Given only to a
- * link whose client offered `ai-credentials`. Their grants name each provider's `account` only for
- * a client that offered `account-ids` too.
+ * The AI launches of a link's sessions, each for the person who caused the turn it runs, and the
+ * link's catalog launch, for the person the link acts for. Given only to a link whose client offered
+ * `ai-credentials`. Their grants name each provider's `account` only for a client that offered
+ * `account-ids` too.
  */
 export type LinkAi = {
 	/**
-	 * Prepares a launch for a session of the document, owned by the session: what the runner is
-	 * handed, and the id that ends it. Throws `AiLaunchRefused` when it would be given nothing (no AI
-	 * account Chopin can use, or the launch ended first), and another error when it could not be
-	 * prepared now. A launch handed out with no provider (an earlier Chopin's) is never started on.
+	 * Prepares a launch of `userId`'s AI accounts for a session of the document, owned by the
+	 * session: what the runner is handed, and the id that ends it. Throws `AiLaunchRefused` when it
+	 * would be given nothing (no AI account Chopin can use, or the launch ended first), and another
+	 * error when it could not be prepared now. A launch handed out with no provider (an earlier
+	 * Chopin's) is never started on.
 	 */
-	launch(channelId: string, sessionId: string): Promise<{ launchId?: string; grants: AiGrants }>;
+	launch(
+		channelId: string,
+		sessionId: string,
+		userId: string,
+	): Promise<{ launchId?: string; grants: AiGrants }>;
 	/**
 	 * Prepares the link's catalog launch (`ai-catalog`), owned by the link `linkId`: the proxy lets
 	 * it list each provider's models and read the model catalog, and refuses it everything else.
@@ -122,8 +136,18 @@ export type LinkAi = {
 	 */
 	catalog?(channelId: string, linkId: string): Promise<{ launchId?: string; grants: AiGrants }>;
 	end(launchId: string): void;
-	/** Calls `changed` whenever the person's AI credentials change; returns how to stop. */
+	/**
+	 * Calls `changed` whenever the AI credentials of the person the link acts for change; returns how
+	 * to stop.
+	 */
 	watch(changed: () => void): () => void;
+	/** Calls `changed` whenever `userId`'s AI credentials change; returns how to stop. */
+	watchFor(userId: string, changed: () => void): () => void;
+	/**
+	 * Whether `userId`'s AI accounts offer `model`, as Chopin lists their models; undefined where that
+	 * can't be told now, which the provider then decides.
+	 */
+	offers?(userId: string, model: string): Promise<boolean | undefined>;
 	/**
 	 * Calls `refused` with the id of a catalog launch of the person's each time a request on it is
 	 * refused as `account-changed`: their accounts changed, heard of here or not. Returns how to stop.
@@ -134,12 +158,23 @@ export type LinkAi = {
 };
 
 /**
- * A session's start or fork refused because its launch would be given no provider: the account it
- * is for has no AI account Chopin can use. Its turn says so in these words, with `code`.
+ * A turn refused because its launch would be given no provider, or none that runs its model: the
+ * person who caused it has no AI account Chopin can use, or none that offers the model. Its turn
+ * says so in these words, with `code`.
  */
 export class NoAiAccountError extends Error {
 	override name = "NoAiAccountError";
 	readonly code = "no-ai-account" as const;
+}
+
+/** Why a launch for `payer` was refused, in the words its turn says; any other error as it is. */
+function refusedFor(payer: Payer, error: unknown): unknown {
+	if (error instanceof AiLaunchRefused && error.code === "no-ai-account") {
+		return new NoAiAccountError(
+			error.unchecked ? aiAccountUncheckedFor(payer.handle) : noAiAccountFor(payer.handle),
+		);
+	}
+	return error;
 }
 
 export type LinkOptions = {
@@ -330,6 +365,8 @@ type Port = {
 	 * session's launch is still owned, so one no session holds is ended (see `AiCredentials.retire`).
 	 */
 	aiHeld?: (launchId: string, holding: boolean) => void;
+	/** The model the client runs a turn on that names none: the default it last reported. */
+	defaultModel?: () => string | undefined;
 };
 
 type Turn = {
@@ -484,10 +521,22 @@ class RemoteSession {
 	#closed = false;
 	/** The session's AI launch: the one the client holds, ended when the session is. */
 	#launchId: string | undefined;
+	/**
+	 * Whose AI accounts the session's launch is for: the person who caused the turn it last ran, or
+	 * the one it was started for. A turn another person caused gets a launch of their own first.
+	 */
+	#person: string | undefined;
 	/** When the AI launch is next prepared again, ahead of its deadline or after a failure. */
 	#renewal: ReturnType<typeof setTimeout> | undefined;
-	/** Stops hearing of the person's credential changes. */
+	/** Stops hearing of `#watching`'s credential changes. */
 	#unwatch: (() => void) | undefined;
+	/** Whose credential changes prepare the session's launch again: `#person`, once it has one. */
+	#watching: string | undefined;
+	/**
+	 * The providers the session's launch was given, Chopin's names for them; undefined for a launch
+	 * a restart's hold kept, whose grants this process never saw.
+	 */
+	#granted: readonly string[] | undefined;
 	/** The renewal under way, so renewals run one at a time. */
 	#renewing: Promise<void> = Promise.resolve();
 	/**
@@ -820,27 +869,25 @@ class RemoteSession {
 	}
 
 	/**
-	 * Prepares the session's AI launch for `start` or `fork`, and keeps it current: prepared again
-	 * before its deadline and whenever the person's credentials change, a change while it starts
-	 * included. Undefined when the client did not offer `ai-credentials`. A launch that would be
-	 * given no provider starts nothing: the start is refused, as a message from someone with no AI
-	 * account is (`NoAiAccountError`), and no `start` or `fork` is sent.
+	 * Prepares the session's AI launch for `start` or `fork`, for the person who caused the turn that
+	 * opens it, and keeps it current: prepared again before its deadline and whenever that person's
+	 * credentials change, a change while it starts included. Undefined when the client did not offer
+	 * `ai-credentials`. A session nobody caused starts nothing (`NoPayerError`), and neither does one
+	 * whose launch would be given no provider: the start is refused, as a message from someone with no
+	 * AI account is (`NoAiAccountError`), and no `start` or `fork` is sent.
 	 */
 	async #launch(): Promise<AiGrants | undefined> {
 		let ai = this.#port.ai;
 		if (!ai) return undefined;
-		this.#unwatch ??= ai.watch(() => this.renewAi());
+		let payer = this.planner.payer?.();
+		if (!payer) throw new NoPayerError();
+		this.#watch(ai, payer.userId);
 		let launched: { launchId?: string; grants: AiGrants };
 		try {
-			launched = await ai.launch(this.planner.channelId, this.id);
+			launched = await ai.launch(this.planner.channelId, this.id, payer.userId);
 		} catch (error) {
 			this.#releaseAi();
-			if (error instanceof AiLaunchRefused && error.code === "no-ai-account") {
-				throw new NoAiAccountError(
-					error.unchecked ? AI_ACCOUNT_UNCHECKED_SESSION : NO_AI_ACCOUNT_SESSION,
-				);
-			}
-			throw error;
+			throw refusedFor(payer, error);
 		}
 		if (this.#closed) {
 			if (launched.launchId) ai.end(launched.launchId);
@@ -849,17 +896,129 @@ class RemoteSession {
 		if (!launched.grants.providers.length) {
 			if (launched.launchId) ai.end(launched.launchId);
 			this.#releaseAi();
-			throw new NoAiAccountError(NO_AI_ACCOUNT_SESSION);
+			throw new NoAiAccountError(noAiAccountFor(payer.handle));
 		}
+		this.#person = payer.userId;
 		this.#adopt(ai, launched);
+		this.#told(payer);
 		return launched.grants;
 	}
 
-	#adopt(ai: LinkAi, launched: { launchId?: string; grants: AiGrants }): void {
+	/**
+	 * Makes the session's launch the one of `payer`, who caused the turn about to start, before the
+	 * turn is sent (see `launchStep`): the launch it holds where it is already theirs; otherwise one
+	 * prepared for them now, handed to the client in `ai`, with every launch the session held before,
+	 * another person's, ended at once rather than after a renewal's grace. A turn nobody caused runs no
+	 * model (`NoPayerError`); a payer with no AI account Chopin can use is refused in their name
+	 * (`NoAiAccountError`), and the session then holds no launch. It runs in line with renewals.
+	 */
+	async #payFor(payer: Payer | undefined): Promise<void> {
+		let ai = this.#port.ai;
+		if (!ai) return;
+		let work = this.#renewing.then(async () => {
+			let step = launchStep(
+				{ person: this.#person, launch: this.#launchId, replaced: [...this.#replaced.keys()] },
+				payer?.userId,
+			);
+			if (step.kind === "refuse") throw new NoPayerError();
+			if (step.kind === "keep") return;
+			let person = payer!;
+			if (this.#closed) throw new Error("The remote Planner session is closed.");
+			this.#watch(ai, person.userId);
+			let launched: { launchId?: string; grants: AiGrants };
+			try {
+				launched = await ai.launch(this.planner.channelId, this.id, person.userId);
+			} catch (error) {
+				if (error instanceof AiLaunchRefused) this.#letGo(ai, step.end, error.withheld);
+				throw refusedFor(person, error);
+			}
+			if (!launched.grants.providers.length) {
+				if (launched.launchId) ai.end(launched.launchId);
+				this.#letGo(ai, step.end, launched.grants.withheld);
+				throw new NoAiAccountError(noAiAccountFor(person.handle));
+			}
+			if (
+				this.#closed || this.#aiFrozen
+				|| !this.#port.send({ type: "ai", session: this.id, ai: launched.grants })
+			) {
+				if (launched.launchId) ai.end(launched.launchId);
+				throw new Error("The agent connection could not carry this turn's AI grants.");
+			}
+			this.#person = person.userId;
+			this.#adopt(ai, launched, step.end);
+			this.#told(person);
+		});
+		this.#renewing = work.catch(() => {});
+		await work;
+	}
+
+	/**
+	 * Refuses a turn whose model the AI accounts of `payer` don't offer, as Chopin lists them: the
+	 * model it names, or the client's default where it names none. Where their list can't be told now,
+	 * the turn goes ahead and their provider decides.
+	 */
+	async #offered(payer: Payer | undefined, named: string | undefined): Promise<void> {
+		let ai = this.#port.ai;
+		let model = named ?? this.#port.defaultModel?.();
+		if (!ai || !payer || !model) return;
+		let granted = this.#granted;
+		if (
+			(granted && !grantsModel(granted, model))
+			|| await ai.offers?.(payer.userId, model) === false
+		) {
+			throw new NoAiAccountError(modelNotOfferedFor(payer.handle, model));
+		}
+	}
+
+	/**
+	 * The session's launch is nobody's now: every launch in `end` ends at once, and the client hears
+	 * it has no grant, so nothing it holds reaches anyone's account until a turn's payer gets one.
+	 */
+	#letGo(ai: LinkAi, end: readonly string[], withheld: AiGrants["withheld"]): void {
+		if (!this.#launchId && !end.length) return;
+		this.#port.send({ type: "ai", session: this.id, ai: { providers: [], withheld } });
+		this.#person = undefined;
+		this.#adopt(ai, { grants: { providers: [], withheld } }, end);
+		this.#unwatch?.();
+		this.#unwatch = undefined;
+		this.#watching = undefined;
+	}
+
+	/** Says in the log whose AI accounts the session's models run on now; never a credential. */
+	#told(payer: Payer): void {
+		console.info(
+			`[agent] Planner session ${this.id} of document ${this.planner.channelId} runs its models `
+				+ `on the AI accounts of @${payer.handle} (${payer.userId}), launch ${this.#launchId}`,
+		);
+	}
+
+	/** Hears `person`'s credential changes, and no one else's, from now on. */
+	#watch(ai: LinkAi, person: string): void {
+		if (this.#watching === person && this.#unwatch) return;
+		this.#unwatch?.();
+		this.#watching = person;
+		this.#unwatch = ai.watchFor(person, () => this.renewAi());
+	}
+
+	/**
+	 * The session holds `launched` now. The launch it replaces stays live for a renewal's grace, as a
+	 * renewal for the same person does; `end` names those of another person, which end at once.
+	 */
+	#adopt(
+		ai: LinkAi,
+		launched: { launchId?: string; grants: AiGrants },
+		end?: readonly string[],
+	): void {
 		let previous = this.#launchId;
-		if (previous && previous !== launched.launchId) this.#retireLater(ai, previous);
+		if (previous && previous !== launched.launchId && !end) this.#retireLater(ai, previous);
 		this.#holding(launched.launchId);
-		this.#unwatch ??= ai.watch(() => this.renewAi());
+		this.#granted = launched.grants.providers.map(grant => grant.provider);
+		for (let id of end ?? []) {
+			if (id === launched.launchId) continue;
+			if (this.#replaced.has(id)) this.#retire(id, ai.end.bind(ai));
+			else ai.end(id);
+		}
+		if (this.#person !== undefined) this.#watch(ai, this.#person);
 		let { expiresAt } = launched.grants;
 		if (expiresAt !== undefined) this.#renewAt(expiresAt - AI_RENEW_BEFORE_MS - Date.now());
 		else clearTimeout(this.#renewal);
@@ -901,9 +1060,11 @@ class RemoteSession {
 	}
 
 	/**
-	 * Prepares the session's AI launch again and hands the client the new grants in `ai`; the earlier
-	 * launch ends once they are sent. A link that is down sends nothing and keeps the earlier launch,
-	 * for its client's return to renew; a launch that could not be prepared is tried again soon.
+	 * Prepares the session's AI launch again, for the person it is for, and hands the client the new
+	 * grants in `ai`; the earlier launch ends once they are sent. A link that is down sends nothing and
+	 * keeps the earlier launch, for its client's return to renew; a launch that could not be prepared
+	 * is tried again soon. A launch whose person isn't known (a restart's hold an earlier release wrote)
+	 * ends instead, and the next turn gets its payer's.
 	 */
 	renewAi(): void {
 		if (!this.#acknowledged && !this.#closed && !this.#aiFrozen) {
@@ -917,9 +1078,14 @@ class RemoteSession {
 				this.#releaseAi();
 				return;
 			}
+			let person = this.#person;
+			if (person === undefined) {
+				this.#letGo(ai, [...this.#replaced.keys(), ...this.#launchId ? [this.#launchId] : []], []);
+				return;
+			}
 			let launched: { launchId?: string; grants: AiGrants };
 			try {
-				launched = await ai.launch(this.planner.channelId, this.id);
+				launched = await ai.launch(this.planner.channelId, this.id, person);
 			} catch (error) {
 				if (error instanceof AiLaunchRefused) {
 					// Nothing is left to give it: the session hears it has no grant now, and its launch ends.
@@ -954,6 +1120,7 @@ class RemoteSession {
 		this.#renewal = undefined;
 		this.#unwatch?.();
 		this.#unwatch = undefined;
+		this.#watching = undefined;
 	}
 
 	/**
@@ -965,8 +1132,10 @@ class RemoteSession {
 		this.#renewal = undefined;
 		this.#unwatch?.();
 		this.#unwatch = undefined;
+		this.#watching = undefined;
 		if (!ended) return;
 		let launchId = this.#launchId;
+		this.#person = undefined;
 		this.#holding(undefined);
 		if (launchId) this.#port.endAi?.(launchId);
 		for (let replaced of this.#replaced.keys()) this.#retire(replaced, this.#port.endAi);
@@ -977,6 +1146,11 @@ class RemoteSession {
 		return this.#launchId;
 	}
 
+	/** Whose AI accounts the session's launch is for, for a hold to keep across a restart. */
+	get aiUserId(): string | undefined {
+		return this.#launchId ? this.#person : undefined;
+	}
+
 	/** The client is back on another link, which carries the session from here on. */
 	rebind(port: Port): void {
 		this.#port = port;
@@ -985,12 +1159,13 @@ class RemoteSession {
 
 	/**
 	 * A session a process that has since restarted kept for its client: the client started it, and
-	 * its link is down. Its AI launch is the session's again, ended when the session ends or the
-	 * client's return replaces it.
+	 * its link is down. Its AI launch, for `aiUserId`'s accounts, is the session's again, ended when
+	 * the session ends or the client's return replaces it.
 	 */
-	restore(aiLaunchId?: string): void {
+	restore(aiLaunchId?: string, aiUserId?: string): void {
 		this.#acknowledged = true;
 		this.#holding(aiLaunchId);
+		if (aiLaunchId) this.#person = aiUserId;
 		this.planner.suspended = true;
 	}
 
@@ -1346,12 +1521,22 @@ class RemoteSession {
 		// The turn the process before handed over, which its client resumed: this harness turn takes it
 		// rather than start one.
 		let adopted = this.#current;
-		if (adopted?.waiting && !adopted.ended) return this.#take(adopted, options);
+		if (adopted?.waiting && !adopted.ended) {
+			// It goes on, from here, on the launch of the person who caused it.
+			await this.#payFor(this.planner.payer?.());
+			return this.#take(adopted, options);
+		}
 		this.#ready();
 		if (options.skills.length > 0) throw unsupported("skills");
 		let takesAttachments = this.#port.features?.includes(AGENT_FEATURES.attachments) === true;
 		let { prompt, attachments } = promptParts(options.prompt, takesAttachments);
 		await this.#port.revalidate();
+		this.#ready();
+		// Each turn runs on the AI accounts of whoever caused it, never on those of the turn before.
+		let payer = this.planner.payer?.();
+		await this.#payFor(payer);
+		this.#ready();
+		await this.#offered(payer, options.model);
 		this.#ready();
 		// A client that did not ask for option previews is not offered the tool that makes their images.
 		let previews = this.#port.features?.includes(AGENT_FEATURES.decisionOptionPreviews);
@@ -1671,6 +1856,7 @@ export class AgentLink {
 			...(options.ai?.held
 				? { aiHeld: (launchId: string, holding: boolean) => options.ai!.held!(launchId, holding) }
 				: {}),
+			defaultModel: () => this.#catalog?.models?.default?.id,
 		};
 	}
 
@@ -1719,7 +1905,7 @@ export class AgentLink {
 			planner.humanInput = report => rebuiltInput(document, report);
 			planner.unsentDecisions = decisions => document.host?.unsent(decisions);
 			let session = new RemoteSession(item.id, planner, link.#port);
-			session.restore(item.aiLaunchId);
+			session.restore(item.aiLaunchId, item.aiUserId);
 			let handed = hooks.handed?.(item.id);
 			if (handed) {
 				session.await(handed);
@@ -1788,6 +1974,7 @@ export class AgentLink {
 					stops: [],
 					...(asked.length > 0 ? { asked } : {}),
 					...(session.aiLaunchId ? { aiLaunchId: session.aiLaunchId } : {}),
+					...(session.aiUserId ? { aiUserId: session.aiUserId } : {}),
 					// A turn handed over, or one the process before handed over that is still waiting to be
 					// taken back, goes to the next process.
 					...(session.heldTurn ? { turn: session.heldTurn } : {}),
@@ -1897,6 +2084,11 @@ export class AgentLink {
 	/** Whether the client offered `steer-turn`: a message for a running turn can reach it. */
 	get steers(): boolean {
 		return this.#options.features?.includes(AGENT_FEATURES.steerTurn) === true;
+	}
+
+	/** Whether its sessions run on Chopin's AI launches, each turn on its own person's. */
+	get launchesAi(): boolean {
+		return this.#port.ai !== undefined;
 	}
 
 	/**

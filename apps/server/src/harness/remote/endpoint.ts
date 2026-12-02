@@ -64,12 +64,14 @@ export type AgentSocketData = {
 };
 
 /**
- * AI launches for the people links act for: the attached account, which for a paired machine's
- * Planner credential is the machine's owner, on that machine. `accounts` asks for each provider's
- * `account` in the grants, and is set only for a client that offered `account-ids`.
+ * AI launches for the people a link's sessions run for: each session's for the person who caused
+ * the turn it runs, whoever's machine runs it; the link's catalog launch for the attached account,
+ * which for a paired machine's Planner credential is the machine's owner. All are on that machine.
+ * `accounts` asks for each provider's `account` in the grants, and is set only for a client that
+ * offered `account-ids`.
  */
 export type AgentAi = {
-	/** Prepares a launch owned by the session `sessionId` (see `LinkAi.launch`). */
+	/** Prepares a launch of `userId`'s accounts owned by the session `sessionId` (see `LinkAi.launch`). */
 	launch(
 		input: {
 			userId: string;
@@ -99,6 +101,8 @@ export type AgentAi = {
 	onStaleCatalog?(listener: (launch: { launchId: string; userId: string }) => void): () => void;
 	/** Hears that a session holds a launch now, or no longer does (see `LinkAi.held`). */
 	held?(launchId: string, holding: boolean): void;
+	/** Whether a person's AI accounts offer a model (see `LinkAi.offers`). */
+	offers?(userId: string, model: string): Promise<boolean | undefined>;
 };
 
 export type AgentHooks = {
@@ -356,7 +360,8 @@ export function agentLink(
 	let ai = hooks.ai;
 	let userId = caller.user.id;
 	let machineId = machine?.machine.id;
-	// Who the launches are for, and whether their grants name each provider's account.
+	// Who the catalog launch is for, the machine every launch is on, and whether their grants name
+	// each provider's account. A session's launch is for the person who caused its turn instead.
 	let launchedFor = {
 		userId,
 		...(machineId ? { machineId } : {}),
@@ -368,7 +373,8 @@ export function agentLink(
 		...(ai
 			? {
 				ai: {
-					launch: (channelId, sessionId) => ai.launch({ ...launchedFor, channelId, sessionId }),
+					launch: (channelId, sessionId, person) =>
+						ai.launch({ ...launchedFor, userId: person, channelId, sessionId }),
 					...(ai.catalog
 						? {
 							catalog: (channelId: string, linkId: string) =>
@@ -380,6 +386,13 @@ export function agentLink(
 						ai.onChanged(person => {
 							if (person === userId) changed();
 						}),
+					watchFor: (watched, changed) =>
+						ai.onChanged(person => {
+							if (person === watched) changed();
+						}),
+					...(ai.offers
+						? { offers: (person: string, model: string) => ai.offers!(person, model) }
+						: {}),
 					...(ai.onStaleCatalog
 						? {
 							stale: (refused: (launchId: string) => void) =>

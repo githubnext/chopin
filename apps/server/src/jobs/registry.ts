@@ -1,5 +1,6 @@
 import { BACKGROUND_JOB_PROGRESS_LABEL_LIMIT } from "../storage/model";
 
+import type { Payer } from "../ai/payer";
 import type { BackgroundJob, BackgroundJobOrigin, JsonValue } from "../storage/model";
 
 export type JobCodec<T extends JsonValue = JsonValue> = {
@@ -61,6 +62,11 @@ export type JobExecutionCredential =
 		readonly expiresAt: Date;
 		readonly signal?: AbortSignal;
 		readonly authorize: () => Promise<boolean>;
+		/**
+		 * Who asked for the work, whose AI accounts its worker's models run on under
+		 * `HARNESS=remote`; none for work nobody asked for, which runs no model there.
+		 */
+		readonly payer?: Payer;
 	};
 
 export type JobExecution<Input extends JsonValue = JsonValue> = {

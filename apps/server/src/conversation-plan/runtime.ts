@@ -152,7 +152,14 @@ export function createConversationRuntime(deps: RuntimeDeps) {
 				}
 				let claim = contexts.claim(opened, job);
 				return claim
-					? Chat.job(claim.context, job, prompt, claim.claimantSessionId, signal)
+					? Chat.job(
+						claim.context,
+						job,
+						prompt,
+						claim.claimantSessionId,
+						signal,
+						contexts.payer(opened, job),
+					)
 					: {
 						status: job.threadId ? "failed" : "skipped",
 						reason: "No signed-in member is available to supply the Planner credential.",

@@ -7,6 +7,7 @@
 
 import { createHash } from "node:crypto";
 
+import type { Payer } from "../ai/payer";
 import type { Chat as Wire } from "@chopin/protocol";
 import type { Focus } from "./address";
 
@@ -21,6 +22,8 @@ export type HandedChat = {
 	/** The person's message the turn answers, when one began it. */
 	request?: { entryId: string; userId: string; claimantSessionId?: string; focus?: Focus };
 	answering?: string;
+	/** Who caused the turn, whose AI accounts it goes on running on in the next process. */
+	payer?: Payer;
 	captured: string[];
 	/** The entries the turn wrote, by id. */
 	entries: string[];

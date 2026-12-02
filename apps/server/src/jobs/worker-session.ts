@@ -3,6 +3,8 @@ import { createJustBashNetworkSandboxSession } from "@ai-sdk/sandbox-just-bash";
 import { registerCredential } from "../harness/harnesses";
 import { registerRemotePlanner } from "../harness/remote/registry";
 
+import type { Payer } from "../ai/payer";
+
 export type WorkerSandbox = Awaited<ReturnType<typeof createJustBashNetworkSandboxSession>>;
 type Destroyable = { destroy(): PromiseLike<void> };
 
@@ -48,15 +50,22 @@ export async function openWorkerSession<Session extends Destroyable>(
 		maxAiCredits: number;
 		aborted: Promise<never>;
 		openSandbox?: () => Promise<WorkerSandbox>;
+		/**
+		 * Who asked for the work, whose AI accounts its models run on under `HARNESS=remote`. A worker
+		 * nobody asked for runs no model there.
+		 */
+		payer?: Payer;
 	},
 ): Promise<WorkerSession<Session>> {
 	let openSandbox = options.openSandbox ?? (() => createJustBashNetworkSandboxSession());
 	let sandbox = await openAbortable(openSandbox(), options.aborted);
 	let sessionId = crypto.randomUUID();
 	let release = registerCredential(sessionId, options.token, options.maxAiCredits);
+	let payer = options.payer;
 	let unregister = registerRemotePlanner(sessionId, {
 		channelId: options.channelId,
 		isolated: true,
+		...(payer ? { payer: () => payer } : {}),
 	});
 	let session: Session | undefined;
 	let close = async () => {

@@ -4,6 +4,7 @@ import type { Server } from "bun";
 import type { SocketData } from "../wire";
 import type { JobOutcome } from "../conversation-plan/jobs";
 import type { Announcer } from "./notices";
+import type { Payer } from "../ai/payer";
 import type { Chat, Room, Waiting } from "./service";
 
 export type JobTurn = {
@@ -15,6 +16,11 @@ export type JobTurn = {
 	preempted?: true;
 	/** What its own tool recorded before its turn was cut short. */
 	output?: string;
+	/**
+	 * Whose action set the job off (whose message, Save or Retry), whose AI accounts its turn runs on.
+	 * A follow-up job's is the person who answered its decision, found as its turn starts.
+	 */
+	payer?: Payer;
 };
 
 export function jobReason(error: unknown): string {
@@ -112,6 +118,7 @@ export function createJobQueue({ state, announce, startRun, shut, lineAhead, MAX
 		prompt: string,
 		claimantSessionId: string | undefined,
 		signal?: AbortSignal,
+		payer?: Payer,
 	): Promise<JobOutcome> {
 		let { chat, config } = context;
 		if (!config.agent) {
@@ -124,6 +131,7 @@ export function createJobQueue({ state, announce, startRun, shut, lineAhead, MAX
 		let turn: JobTurn = {
 			job: value,
 			prompt,
+			...(payer ? { payer } : {}),
 			done: outcome => {
 				signal?.removeEventListener("abort", cancel);
 				resolve(outcome);

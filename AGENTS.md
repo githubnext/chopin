@@ -261,9 +261,18 @@ durable.
   all from `handOut` (`apps/server/src/ai/launches.ts`), the one place a launch's
   result is decided on: a Planner session on a client offering `ai-credentials`
   (`start`/`fork` carry `ai`, and an `ai` message replaces it when the person's
-  credentials change, before its deadline and after a resume) is launched for the
-  account that attached; a run on a paired machine (`/api/connector/ai-launch`)
-  for whoever started it. A launch Chopin answers with no usable account never starts
+  credentials change, before its deadline and after a resume) is launched, for each
+  turn, for the person who caused that turn (`Chat.payer`: the sender, or whoever's
+  Build, comment, Save, reaction, edit or started work set it off; `turnPayer` in
+  `chat/service.ts`), whoever's machine runs it: a turn another person caused gets its
+  own launch in `ai` before its `turn` is sent, and every launch of the person before
+  ends at once (`launchStep` in `apps/server/src/ai/payer.ts`). A turn nobody caused runs no
+  model (`NoPayerError`), a model the payer's accounts don't offer is refused in their
+  name, and another person's message waits in line rather than steer the running turn.
+  The link's catalog launch alone is the attached account's. A run on a paired machine
+  (`/api/connector/ai-launch`) is launched for whoever started it. The classifier
+  (`DECISIONS_MODEL`), the spike judge and transcription run on the deployment's own
+  keys, never a person's. A launch Chopin answers with no usable account never starts
   an agent, and the machine owner's setup is never a substitute, on a shared machine or
   their own: `handOut` refuses it (`AiLaunchRefused`), so a Planner `start`/`fork` is
   not sent and its turn fails with `no-ai-account`, as a message from someone with no AI

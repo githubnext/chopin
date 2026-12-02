@@ -978,6 +978,7 @@ async function stage(
 			token: () => credential.token,
 			maxAiCredits: STAGE_AI_CREDITS,
 			aborted,
+			...(credential.payer ? { payer: credential.payer } : {}),
 		});
 		if (publicWeb) await execution.progress("worker-session", "completed");
 		let stagePrompt = JSON.stringify({ material });

@@ -1103,6 +1103,12 @@ export type PlannerHeldSession = {
 	 */
 	aiLaunchId?: string;
 	/**
+	 * Whose AI accounts `aiLaunchId` is for: the person who caused the session's last turn, so the
+	 * next process renews it for them alone. A hold an earlier release wrote names none, and its
+	 * launch ends with the client's return.
+	 */
+	aiUserId?: string;
+	/**
 	 * A turn the client was running when the process restarted and was told to keep running
 	 * (`turn-handover`): what the next process needs to adopt it once, or to end it honestly. Consumed
 	 * by the process that rebuilds the hold, which rewrites the row without it before anything else.

@@ -2,6 +2,7 @@ import type { FullPlanner } from "../atomic/full";
 import type { HumanInput, HumanInputStatus } from "../atomic/human-input";
 import type { JsonValue, PlannerHeldTurn } from "../../storage/model";
 import type { AgentLink, RebuiltDocument } from "./link";
+import type { Payer } from "../../ai/payer";
 
 /** What Chopin keeps for one Planner session whose model runs in an attached client. */
 export type RemotePlanner =
@@ -40,6 +41,12 @@ export type RemotePlanner =
 		hostTools?: AbortController;
 		/** The Chat message the next turn answers, taken by that turn like `hostTools`. */
 		turnMessage?: { id: string; retry?: true };
+		/**
+		 * Who the turn starting now was caused by, read as the session starts and as each of its turns
+		 * starts: a session's AI launch is that person's, prepared again for each turn another person
+		 * caused. None means nobody caused it, and on a link that hands out launches it runs no model.
+		 */
+		payer?: () => Payer | undefined;
 		/**
 		 * What the session opens on, as its first turn would run it: the document's chosen model and
 		 * thinking level checked against the client's catalog, and the operator's `MODEL` where no

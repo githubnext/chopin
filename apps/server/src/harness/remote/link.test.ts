@@ -56,6 +56,7 @@ import { plannerCatalog, plannerOffered, plannerOfferKnown } from "../harnesses"
 import { createRemoteAdapter } from "./adapter";
 import { admitAgent } from "./endpoint";
 import type { AgentAi, AgentHooks } from "./endpoint";
+import type { Payer } from "../../ai/payer";
 import { remotePlanner } from "./registry";
 import { testLease } from "../../storage/contract-support";
 import { AiCredentials } from "../../ai/credentials";
@@ -2617,6 +2618,11 @@ describe("Agent connection background workers", () => {
 	});
 });
 
+/** The machine's owner, whose own turns run on their own AI accounts. */
+const MEMBER: Payer = { userId: "U_member", handle: "member" };
+/** Another member of the repository, whose turns run on that machine but on their own accounts. */
+const RIVAL: Payer = { userId: "U_rival", handle: "rival" };
+
 describe("Agent connection AI launches", () => {
 	/** Launches as Chopin would hand them out, each with its own stand-in, recorded. */
 	function launches() {
@@ -2663,7 +2669,11 @@ describe("Agent connection AI launches", () => {
 		let raw = await rawLink(server.url, undefined, header);
 		raw.send({ type: "attach", version: 1, document: channel.id });
 		await raw.next("attached");
-		let opening = adapterFor(server, { channelId: channel.id, isolated: false }).doStart({
+		let opening = adapterFor(server, {
+			channelId: channel.id,
+			isolated: false,
+			payer: () => MEMBER,
+		}).doStart({
 			sessionId: `ai-${header}`,
 			sandboxSession,
 			sessionWorkDir: "/tmp",
@@ -2766,7 +2776,11 @@ describe("Agent connection AI launches", () => {
 		let raw = await rawLink(server.url, undefined, "ai-credentials");
 		raw.send({ type: "attach", version: 1, document: channel.id });
 		await raw.next("attached");
-		let opening = adapterFor(server, { channelId: channel.id, isolated: false }).doStart({
+		let opening = adapterFor(server, {
+			channelId: channel.id,
+			isolated: false,
+			payer: () => MEMBER,
+		}).doStart({
 			sessionId: "ai-closed-while-preparing",
 			sandboxSession,
 			sessionWorkDir: "/tmp",
@@ -2780,6 +2794,225 @@ describe("Agent connection AI launches", () => {
 		await until(() => made.ended.length === 1, 1_000);
 		expect(made.ended).toEqual(["launch-1"]);
 		expect(raw.messages.some(message => message.type === "start")).toBe(false);
+	});
+
+	/**
+	 * A session on a link the machine's owner (`member`) attached, whose turns `caused.by` says who
+	 * caused, on `made`'s launches; `turn` runs one turn to its end as the client would.
+	 */
+	async function paying(made = launches(), caused: { by: Payer | undefined } = { by: MEMBER }) {
+		let { auth, channel } = await linkAuth();
+		let server = linkServer(auth, 2_000, undefined, 2_000, undefined, undefined, { ai: made.ai });
+		cleanups.push(server.stop);
+		let raw = await rawLink(server.url, undefined, "ai-credentials");
+		raw.send({ type: "attach", version: 1, document: channel.id });
+		await raw.next("attached");
+		let opening = adapterFor(server, {
+			channelId: channel.id,
+			isolated: false,
+			payer: () => caused.by,
+		}).doStart({ sessionId: crypto.randomUUID(), sandboxSession, sessionWorkDir: "/tmp" });
+		let start = await raw.next("start");
+		raw.send({ type: "started", session: start.session });
+		let session = await opening;
+		/** The order the client heard `ai` and `turn` in, since the last turn. */
+		let heard = () =>
+			raw.messages.filter(message => message.type === "ai" || message.type === "turn")
+				.map(message => message.type as string);
+		let turn = async (model?: string) => {
+			let running = session.doPromptTurn({
+				prompt: "go",
+				skills: [],
+				tools: [],
+				...(model ? { model } : {}),
+				emit: () => {},
+			} as unknown as PlannerTurn);
+			let failed = running.then(() => undefined, (error: unknown) => error);
+			await Promise.race([failed, until(() => heard().includes("turn"), 2_000)]);
+			let refused = await Promise.race([failed, Bun.sleep(0).then(() => undefined)]);
+			if (refused) return { refused: refused as Error, order: heard(), ended: [...made.ended] };
+			await until(() => heard().includes("turn"), 2_000);
+			let order = heard();
+			let ended = [...made.ended];
+			let grants = raw.messages.find(message => message.type === "ai")?.ai;
+			let sent = await raw.next("turn");
+			if (grants) await raw.next("ai");
+			raw.send({ type: "turn-end", session: sent.session, turn: sent.turn, status: "finished" });
+			await (await running).done.then(() => {}, () => {});
+			return { order, ended, grants, sent };
+		};
+		return { ...made, raw, start, session, turn, channel };
+	}
+
+	it("runs each turn on the launch of the member who caused it, alternating in one session, never on the one before", async () => {
+		let caused: { by: Payer | undefined } = { by: MEMBER };
+		let { start, turn, asked, ended, raw, session } = await paying(launches(), caused);
+		expect(start.ai.launch).toBe("chopin_launch_1");
+		let first = await turn();
+		// The owner's own turn keeps the launch the session started on.
+		expect(first.order).toEqual(["turn"]);
+		caused.by = RIVAL;
+		let second = await turn();
+		// The other member's turn hears their own grants first; the owner's launch has already ended.
+		expect(second.order).toEqual(["ai", "turn"]);
+		expect(second.grants).toMatchObject({
+			launch: "chopin_launch_2",
+			providers: [{ placeholder: "chopin_ai_2" }],
+		});
+		expect(second.ended).toEqual(["launch-1"]);
+		caused.by = MEMBER;
+		let third = await turn();
+		expect(third.order).toEqual(["ai", "turn"]);
+		expect(third.grants).toMatchObject({ launch: "chopin_launch_3" });
+		expect(third.ended).toEqual(["launch-1", "launch-2"]);
+		caused.by = MEMBER;
+		expect((await turn()).order).toEqual(["turn"]);
+		expect(asked.map(input => input.userId)).toEqual(["U_member", "U_rival", "U_member"]);
+		await session.doDestroy();
+		await raw.next("destroy");
+		expect(ended).toEqual(["launch-1", "launch-2", "launch-3"]);
+		raw.send({ type: "detach" });
+		await raw.closed;
+	});
+
+	it("renews a session's launch only for the member whose launch it holds, and ends any launch a renewal kept once another member's turn comes", async () => {
+		let caused: { by: Payer | undefined } = { by: MEMBER };
+		let { turn, asked, ended, changed, raw } = await paying(launches(), caused);
+		// A renewal for the owner keeps the launch it replaced for its grace…
+		changed("U_member");
+		await raw.next("ai");
+		expect(ended).toEqual([]);
+		caused.by = RIVAL;
+		let second = await turn();
+		// …but another member's turn ends both at once.
+		expect(second.ended.toSorted()).toEqual(["launch-1", "launch-2"]);
+		expect(second.grants).toMatchObject({ launch: "chopin_launch_3" });
+		// The owner's accounts changing no longer touches this session; the rival's do.
+		changed("U_member");
+		await Bun.sleep(30);
+		expect(asked).toHaveLength(3);
+		changed("U_rival");
+		let renewed = await raw.next("ai");
+		expect(renewed.ai).toMatchObject({ launch: "chopin_launch_4" });
+		expect(asked.map(input => input.userId)).toEqual([
+			"U_member",
+			"U_member",
+			"U_rival",
+			"U_rival",
+		]);
+		raw.send({ type: "detach" });
+		await raw.closed;
+	});
+
+	it("refuses a turn of a member with no AI account in their name, sends it nowhere, and lends them no one else's launch", async () => {
+		let made = launches();
+		let launch = made.ai.launch;
+		made.ai.launch = async input => {
+			if (input.userId === "U_rival") {
+				made.asked.push(input);
+				throw new AiLaunchRefused("no-ai-account");
+			}
+			return launch(input);
+		};
+		let caused: { by: Payer | undefined } = { by: MEMBER };
+		let { turn, ended, raw } = await paying(made, caused);
+		caused.by = RIVAL;
+		let { refused, order } = await turn();
+		expect(refused).toMatchObject({
+			code: "no-ai-account",
+			message: "chopin answers on the AI account of whoever asked, and @rival has none it can use, "
+				+ "so it didn't start. @rival can add one in AI accounts, then try again.",
+		});
+		expect(turnFailureOf({ error: refused, suspended: false })).toMatchObject({
+			kind: "error",
+			code: "no-ai-account",
+		});
+		// No turn went out, and the owner's launch the session held has ended: the client holds nothing.
+		expect(order).not.toContain("turn");
+		expect((await raw.next("ai")).ai).toEqual({ providers: [], withheld: [] });
+		expect(ended).toEqual(["launch-1"]);
+		await Bun.sleep(30);
+		expect(raw.messages.filter(message => message.type === "turn")).toEqual([]);
+		// The owner's next turn gets a launch of their own again.
+		caused.by = MEMBER;
+		let next = await turn();
+		expect(next.order).toEqual(["ai", "turn"]);
+		expect(next.grants).toMatchObject({ launch: "chopin_launch_3" });
+		raw.send({ type: "detach" });
+		await raw.closed;
+	});
+
+	it("refuses a turn whose model the accounts of the member who caused it don't offer, before it is sent", async () => {
+		let made = launches();
+		let offered: Array<[string, string]> = [];
+		made.ai.offers = async (userId, model) => {
+			offered.push([userId, model]);
+			return userId === "U_member" || model !== "anthropic/claude-opus";
+		};
+		let caused: { by: Payer | undefined } = { by: RIVAL };
+		let { turn, raw } = await paying(made, caused);
+		let { refused, order } = await turn("anthropic/claude-opus");
+		expect(refused).toMatchObject({
+			code: "no-ai-account",
+			message:
+				"chopin answers on the AI account of whoever asked, and @rival's accounts don't offer "
+				+ "anthropic/claude-opus, so it didn't start. Choose another model, or @rival can connect an "
+				+ "account that offers it in AI accounts.",
+		});
+		expect(order).toEqual([]);
+		// Nor does a model of a provider their launch doesn't hold, which their list isn't asked of.
+		expect((await turn("openai/gpt-6.1")).refused).toMatchObject({
+			code: "no-ai-account",
+			message: expect.stringContaining("@rival's accounts don't offer openai/gpt-6.1"),
+		});
+		// A model their accounts do offer runs, as the owner's turn on that model does.
+		expect((await turn("anthropic/claude-haiku")).sent).toMatchObject({
+			model: "anthropic/claude-haiku",
+		});
+		caused.by = MEMBER;
+		expect((await turn("anthropic/claude-opus")).sent).toMatchObject({
+			model: "anthropic/claude-opus",
+		});
+		expect(offered).toEqual([
+			["U_rival", "anthropic/claude-opus"],
+			["U_rival", "anthropic/claude-haiku"],
+			["U_member", "anthropic/claude-opus"],
+		]);
+		raw.send({ type: "detach" });
+		await raw.closed;
+	});
+
+	it("runs no model for a turn nobody caused: no session starts for it, and no turn is sent on a session that has one", async () => {
+		let { auth, channel } = await linkAuth();
+		let made = launches();
+		let server = linkServer(auth, 2_000, undefined, 2_000, undefined, undefined, { ai: made.ai });
+		cleanups.push(server.stop);
+		let raw = await rawLink(server.url, undefined, "ai-credentials");
+		raw.send({ type: "attach", version: 1, document: channel.id });
+		await raw.next("attached");
+		let failed = await adapterFor(server, { channelId: channel.id, isolated: true }).doStart({
+			sessionId: "nobody-asked",
+			sandboxSession,
+			sessionWorkDir: "/tmp",
+		}).then(() => undefined, (error: unknown) => error);
+		expect(failed).toMatchObject({
+			code: "no-payer",
+			message:
+				"chopin answers on the AI account of whoever asked, and nobody asked for this, so it ran no model.",
+		});
+		expect(made.asked).toEqual([]);
+		expect(raw.messages.filter(message => message.type === "start")).toEqual([]);
+		raw.send({ type: "detach" });
+		await raw.closed;
+
+		let caused: { by: Payer | undefined } = { by: MEMBER };
+		let opened = await paying(launches(), caused);
+		caused.by = undefined;
+		let { refused, order } = await opened.turn();
+		expect(refused).toMatchObject({ code: "no-payer" });
+		expect(order).toEqual([]);
+		opened.raw.send({ type: "detach" });
+		await opened.raw.closed;
 	});
 
 	/** A link whose client offered `features` and attached, on launches that hand out catalog launches too. */
@@ -3266,7 +3499,12 @@ describe("Agent connection AI launches on the person's accounts in Chopin", () =
 		let raw = await rawLink(server.url, undefined, features);
 		raw.send({ type: "attach", version: 1, document: channel.id });
 		await raw.next("attached");
-		let opening = adapterFor(server, { channelId: channel.id, isolated: false, ...planner })
+		let opening = adapterFor(server, {
+			channelId: channel.id,
+			isolated: false,
+			payer: () => MEMBER,
+			...planner,
+		})
 			.doStart(
 				{ sessionId: crypto.randomUUID(), sandboxSession, sessionWorkDir: "/tmp" },
 			);
@@ -3400,7 +3638,8 @@ describe("Agent connection AI launches on the person's accounts in Chopin", () =
 			expect(failed).toMatchObject({
 				code: "no-ai-account",
 				message:
-					"chopin needs an AI account to answer, so it didn't start. Add one, then try again.",
+					"chopin answers on the AI account of whoever asked, and @member has none it can use, "
+					+ "so it didn't start. @member can add one in AI accounts, then try again.",
 			});
 			expect(turnFailureOf({ error: failed, suspended: false })).toMatchObject({
 				kind: "error",
@@ -3420,7 +3659,7 @@ describe("Agent connection AI launches on the person's accounts in Chopin", () =
 		});
 		let failed = await opening.then(() => undefined, (error: unknown) => error) as Error;
 		expect(failed.message).toBe(
-			"chopin couldn't finish checking your AI accounts, so it didn't start. Try again in a moment.",
+			"chopin couldn't finish checking @member's AI accounts, so it didn't start. Try again in a moment.",
 		);
 		expect(failed.message).not.toMatch(/subscription/i);
 		expect(raw.messages.filter(message => message.type === "start")).toEqual([]);
@@ -3615,7 +3854,11 @@ describe("Agent connection AI launches on the person's accounts in Chopin", () =
 		let raw = await rawLink(server.url, undefined, "ai-credentials");
 		raw.send({ type: "attach", version: 1, document: channel.id });
 		await raw.next("attached");
-		let opening = adapterFor(server, { channelId: channel.id, isolated: false }).doStart({
+		let opening = adapterFor(server, {
+			channelId: channel.id,
+			isolated: false,
+			payer: () => MEMBER,
+		}).doStart({
 			sessionId: "starting-while-accounts-change",
 			sandboxSession,
 			sessionWorkDir: "/tmp",

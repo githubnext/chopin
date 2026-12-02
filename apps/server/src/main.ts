@@ -25,6 +25,7 @@ import {
 	plannerOfferKnown,
 	plannerOutdated,
 	plannerRanWithoutOffer,
+	plannerRunsPerPerson,
 	plannerSteers,
 	shutdownHarnesses,
 } from "./harness/harnesses";
@@ -154,7 +155,7 @@ import { registerDecisionInboxRoutes } from "./questions/inbox-routes";
 import { AI_PROXY_PATH } from "@chopin/protocol/ai-credentials";
 import { AiCredentials, launchSteps } from "./ai/credentials";
 import { aiAccountRefusal } from "./ai/account-check";
-import { accountModels } from "./ai/account-models";
+import { accountModels, offersModel } from "./ai/account-models";
 import { modelCatalog } from "./ai/model-catalog";
 import { aiProxy } from "./ai/proxy";
 import { copilotTokenCheck } from "./ai/copilot";
@@ -229,6 +230,7 @@ import { PLANNER_NAME } from "@chopin/protocol/address";
 import type { Server, ServerWebSocket } from "bun";
 import type { AccountModels } from "./ai/account-models";
 import type { LaunchSteps } from "./ai/credentials";
+import type { Payer } from "./ai/payer";
 import type { AgentAi, AgentSocketData } from "./harness/remote/endpoint";
 import type { RepositoryAuthorizer, WatchTopics } from "./socket/decision-watch";
 import type { DocumentSummaryInput } from "./jobs/document-summary";
@@ -600,10 +602,13 @@ async function relinkDecisions(channelId: string): Promise<void> {
 	await serverInstruction(channelId, current => {
 		let pending = pendingLinks(current);
 		if (pending.length === 0) return;
+		// It follows the build that ended, on the AI accounts of whoever started it.
+		let starter = current.builds.at(-1)?.user;
 		return {
 			handle: PLANNER_NAME,
 			text: relinkInstruction(pending),
 			said: "Linking decisions to the document after the build",
+			...(starter ? { about: { payerId: starter } } : {}),
 		};
 	});
 }
@@ -633,7 +638,13 @@ const spikeSettlement = spikeSettler({
 			current => {
 				if (Service.implementationActive(current)) return;
 				let { text, said } = resolveInstruction(value);
-				return { handle: value.spike!.login, text, said };
+				// It settles what the editor's own spike found, on their AI accounts.
+				return {
+					handle: value.spike!.login,
+					text,
+					said,
+					about: { payer: { userId: value.requester, handle: value.spike!.login } },
+				};
 			},
 		),
 });
@@ -944,7 +955,7 @@ function chat(room: Rooms.Room, ws: Socket): Chat.Room {
 		owner: ws.data.repositoryOwner,
 		name: ws.data.repositoryName,
 		defaultBranch: ws.data.repositoryDefaultBranch,
-	});
+	}, { userId: ws.data.principalId, handle: ws.data.handle });
 }
 
 /** A room's Chat, shared by browser messages and MCP handoffs. */
@@ -952,6 +963,7 @@ function conversation(
 	room: Rooms.Room,
 	claimantSessionId: string | undefined,
 	repository: Chat.Room["repository"],
+	person?: Payer,
 ): Chat.Room {
 	let opened = room.plan!;
 	let context: Chat.Room = conversationRuntime.bind({
@@ -963,6 +975,7 @@ function conversation(
 		decide,
 		auth: hostedAuth,
 		claimantSessionId,
+		...(person ? { person } : {}),
 		repository,
 		initiativePresent: (sessionId, actor) => {
 			return Rooms.get(room.id) === room && room.plan === opened && !room.closing
@@ -1016,8 +1029,10 @@ function conversation(
 			? userId =>
 				aiCredentials ? aiAccountRefusal(aiCredentials, userId) : Promise.resolve(undefined)
 			: undefined,
-		// A message sent while a turn runs reaches it only where the harness takes input mid-run.
+		// A message sent while a turn runs reaches it only where the harness takes input mid-run, and
+		// only its own person's where each turn runs on its person's AI accounts.
 		steers: () => plannerSteers(room.id),
+		perPerson: () => plannerRunsPerPerson(config.harness, room.id),
 		writes: (userId, sessionId, handle) => memberWrites(repository, userId, sessionId, handle),
 		persist: chat => Service.persist(opened, chat),
 		...(room.parentChannelId
@@ -1664,6 +1679,12 @@ function announceModel(channelId: string): void {
  */
 const ACCOUNT_LIST_WAIT_MS = 400;
 
+/**
+ * How long a turn waits for the list of its payer's own models, to check its model against: past
+ * it, the turn goes ahead and their provider decides.
+ */
+const TURN_MODEL_LIST_WAIT_MS = 2_000;
+
 /** Tell each document a person has open what its Planner can be set to run, as they see it now. */
 function announceModels(userId: string): void {
 	for (let room of Rooms.all()) {
@@ -2041,6 +2062,8 @@ async function receive(ws: Socket, raw: string): Promise<void> {
 					opened.revision,
 					text,
 					said,
+					undefined,
+					ws.data.principalId,
 				);
 				if (!result.ok) {
 					fail(ws, frame.rid, result.reason, result.code);
@@ -4162,7 +4185,7 @@ if (config.liveBuild) {
 	buildReadiness = new BuildReadiness({
 		current: currentDocumentTarget,
 		skip: pastReadiness,
-		review: id => readinessReviews.review(id),
+		review: (id, _revision, by) => readinessReviews.review(id, by),
 		ask: decide,
 		error: err => console.error("chopin: build readiness failed -", err),
 	});
@@ -4188,6 +4211,7 @@ jobRunner = new JobRunner({
 		if (plannerAttachments && !plannerAttachments.attached(job.channelId)) return undefined;
 		let binding = await ownerBindings!.resolve(job.channelId);
 		if (!binding) return undefined;
+		let payer = await workerPayer(job);
 		return {
 			credential: {
 				kind: "active-planner",
@@ -4198,6 +4222,7 @@ jobRunner = new JobRunner({
 				expiresAt: new Date(binding.expiresAt),
 				signal: binding.signal,
 				authorize: binding.revalidate,
+				...(payer ? { payer } : {}),
 			},
 			ownerKey: binding.ownerSessionId,
 			binding: {
@@ -4281,6 +4306,7 @@ implementations = registerImplementationRoutes(router, hostedAuth, {
 			text,
 			said,
 			() => done.resolve(),
+			user.id,
 		);
 		if (!result.ok) {
 			release();
@@ -4451,7 +4477,10 @@ registerDecisionInboxRoutes(router, hostedAuth, {
 			unavailable: id => deletingChannels.has(id) || archivingChannels.has(id),
 			withPlan: withImplementationPlan,
 			saver: (opened, answer) =>
-				conversation(Rooms.get(opened.id)!, answer.sessionId, answer.repository),
+				conversation(Rooms.get(opened.id)!, answer.sessionId, answer.repository, {
+					userId: answer.userId,
+					handle: answer.resolver,
+				}),
 			remember: (opened, trigger, context) =>
 				conversationRuntime.contexts.remember(opened, trigger, context),
 			wake: opened => conversationRuntime.wake(opened),
@@ -4493,6 +4522,18 @@ function catalogLaunchLine(
 		+ ` checked ${Math.round(steps.checked)} ms, ${steps.attempts} attempt${
 			steps.attempts === 1 ? "" : "s"
 		})`;
+}
+
+/**
+ * Who asked for a background job's work, whose AI accounts its worker runs on under the remote
+ * harness: the person who asked the research turn a research job answers. A document's description
+ * and its history's summaries are asked for by nobody, and run no model on a machine there.
+ */
+async function workerPayer(job: { id: string; channelId: string; type: string }) {
+	if (job.type !== "research-evidence" && job.type !== "research-answer") return undefined;
+	let turn = await storage.research.findTurnByJob(job.channelId, job.id);
+	let user = turn && await storage.users.get(turn.requestedBy);
+	return user ? { userId: user.id, handle: user.login } : undefined;
 }
 
 /** The AI launches a Planner session of this process holds now: those its owner still owns. */
@@ -4565,6 +4606,9 @@ plannerAi = {
 		if (holding) heldPlannerLaunches.add(launchId);
 		else heldPlannerLaunches.delete(launchId);
 	},
+	// A turn's model is checked against the list of its payer's own accounts, waited for briefly.
+	offers: async (userId, model) =>
+		offersModel(await accountLists?.read(userId, TURN_MODEL_LIST_WAIT_MS), model),
 };
 hostedAuth.machines.onEnded(machineId => {
 	void connectedAi.machineEnded(machineId).catch(err =>

@@ -5,6 +5,7 @@
  */
 
 import type * as Chat from "../chat/service";
+import type { Payer } from "../ai/payer";
 import type { Job } from "./jobs";
 import type { Plan as OpenPlan } from "../plan/service";
 import { proseJobTrigger } from "../questions/card-actions";
@@ -142,6 +143,18 @@ export function createJobContexts() {
 		any(plan: Plan): Chat.Room | undefined {
 			prune(plan);
 			return [...(byPlan.get(plan)?.values() ?? [])].at(-1);
+		},
+		/**
+		 * The member whose action set `job` off, whose AI accounts its turn runs on: the person of the
+		 * context its trigger was accepted or remembered under (their message, Save or Retry), or, for
+		 * a heading, which titles what was said last, of the latest one. None otherwise.
+		 */
+		payer(plan: Plan, job: Job): Payer | undefined {
+			prune(plan);
+			let byMessage = byPlan.get(plan);
+			let triggered = byMessage?.get(job.trigger)
+				?? (job.kind === "heading" ? [...(byMessage?.values() ?? [])].at(-1) : undefined);
+			return triggered?.person;
 		},
 		claim(
 			plan: Plan,

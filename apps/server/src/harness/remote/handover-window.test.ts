@@ -85,7 +85,12 @@ async function deploy(
 	let raw = await rawLink(first.url, MEMBER_TOKEN, offer);
 	raw.send({ type: "attach", version: 1, document: channel.id });
 	await raw.next("attached");
-	let planner: RemotePlanner = { channelId: channel.id, isolated: false };
+	// The machine's owner asked: the session runs on their AI accounts.
+	let planner: RemotePlanner = {
+		channelId: channel.id,
+		isolated: false,
+		payer: () => ({ userId: "U_member", handle: "member" }),
+	};
 	planner.holdInput = () => () => {};
 	planner.humanInput = report => createHumanInput(f.room, report);
 	let sessionId = crypto.randomUUID();
@@ -920,9 +925,11 @@ describe("a remote Planner session's AI launch across a cut", () => {
 	/** Launches as Chopin would hand them out, each numbered, and the ids of those ended. */
 	function launches() {
 		let ended: string[] = [];
+		let asked: string[] = [];
 		let count = 0;
 		let ai: AgentAi = {
-			async launch() {
+			async launch(input) {
+				asked.push(input.userId);
 				count++;
 				return {
 					launchId: `launch-${count}`,
@@ -942,16 +949,19 @@ describe("a remote Planner session's AI launch across a cut", () => {
 			end: launchId => void ended.push(launchId),
 			onChanged: () => () => {},
 		};
-		return { ai, ended };
+		return { ai, ended, asked };
 	}
 
 	it("keeps the launch at the cut, and the client's return replaces it, ending the one it held once the session ends", async () => {
-		let { ai, ended } = launches();
+		let { ai, ended, asked } = launches();
 		let d = await deploy(ASK_CONFIRM, 1, { ai, offer: AI_OFFER });
 		expect(d.start.ai).toMatchObject({ launch: "chopin_launch_1" });
 		let next = await d.cut();
 		let [row] = await d.storage.plannerHolds.list();
-		expect(row!.sessions).toEqual([expect.objectContaining({ aiLaunchId: "launch-1" })]);
+		// The hold names whose AI accounts the launch is for, so the next process renews it for them.
+		expect(row!.sessions).toEqual([
+			expect.objectContaining({ aiLaunchId: "launch-1", aiUserId: "U_member" }),
+		]);
 		expect(ended).toEqual([]);
 
 		await next.browserReturns();
@@ -964,12 +974,40 @@ describe("a remote Planner session's AI launch across a cut", () => {
 			session: d.sessionId,
 			ai: { launch: "chopin_launch_2" },
 		});
+		expect(asked).toEqual(["U_member", "U_member"]);
 		// The replaced launch stays live a while, for what the client sent on it before it read the new one.
 		await Bun.sleep(50);
 		expect(ended).toEqual([]);
 		client.send({ type: "detach" });
 		await until(() => ended.length === 2);
 		expect([...ended].sort()).toEqual(["launch-1", "launch-2"]);
+	});
+
+	it("ends at the client's return a launch an earlier release's hold kept without naming whose it is, and prepares none for anyone", async () => {
+		let { ai, ended, asked } = launches();
+		let d = await deploy(ASK_CONFIRM, 1, { ai, offer: AI_OFFER });
+		let next = await d.cut(WINDOW_MS, {
+			// An earlier release wrote the hold: it names the launch and nobody's accounts.
+			frozen: async rows => {
+				for (let held of rows[0]!.sessions) delete held.aiUserId;
+			},
+		});
+		let [row] = await d.storage.plannerHolds.list();
+		expect(row!.sessions[0]!.aiUserId).toBeUndefined();
+		await next.browserReturns();
+		let client = await rawLink(next.second.url, MEMBER_TOKEN, AI_OFFER);
+		client.send({ type: "attach", version: 1, document: d.channel.id });
+		await client.next("attached");
+		client.send({ type: "resume", sessions: [{ session: d.sessionId, requests: ["ask-1"] }] });
+		await client.next("resumed");
+		expect(await client.next("ai")).toMatchObject({
+			session: d.sessionId,
+			ai: { providers: [], withheld: [] },
+		});
+		await until(() => ended.length === 1);
+		expect(ended).toEqual(["launch-1"]);
+		expect(asked).toEqual(["U_member"]);
+		client.send({ type: "detach" });
 	});
 
 	it("ends the launch the cut kept when nothing takes the session back", async () => {
