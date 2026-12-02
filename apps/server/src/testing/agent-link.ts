@@ -223,6 +223,23 @@ export async function linkAuth(
 			let cookie = cookies.get(login)!;
 			return sessions.revoke(new Request("https://chopin.test/", { headers: { cookie } }));
 		},
+		/**
+		 * Signs in, as `U_<login>`, people GitHub here doesn't know, as a browser that sends a message
+		 * always is: a Copilot SDK turn they cause runs on their login's token.
+		 */
+		async signIn(...people: string[]) {
+			for (let login of people) {
+				await storage.users.put({ id: `U_${login}`, login, avatarUrl: "", now: new Date() });
+				let issued = await sessions.issue(`U_${login}`, {
+					accessToken: loginToken(login),
+					accessExpiresIn: 28_800,
+					refreshToken: "refresh-token",
+					refreshExpiresIn: 86_400,
+				});
+				logins.set(login, issued.id);
+				cookies.set(login, issued.cookie.split(";")[0]!);
+			}
+		},
 	};
 }
 

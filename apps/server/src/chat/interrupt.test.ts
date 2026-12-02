@@ -85,6 +85,12 @@ function takesNoInput(h: ReturnType<typeof harness>): void {
 	h.context.config.harness = "copilot-sdk";
 }
 
+/**
+ * Who set off a turn of Chopin's own here, as a Build or an edit would name them: a Copilot SDK turn
+ * runs on their token.
+ */
+const ANAS = { payer: { userId: "U_ana", handle: "ana" } };
+
 async function finish(h: ReturnType<typeof harness>): Promise<void> {
 	h.emit("session.idle");
 	await until(() => !h.chat.busy);
@@ -109,7 +115,7 @@ for (let steers of [true, false]) {
 	test(`on ${harnessKind}, a turn no person asked for is stopped as Stop stops it, keeps what it wrote, says what stopped it, and the instruction starts next, never steered`, async () => {
 		let h = harness();
 		if (!steers) takesNoInput(h);
-		await Chat.instruct(h.context, "ana", "Tidy the plan.", "Chopin is tidying the plan.");
+		await Chat.instruct(h.context, "ana", "Tidy the plan.", "Chopin is tidying the plan.", ANAS);
 		await until(() => h.prompts.length === 1);
 		h.emit("assistant.message_delta", { messageId: "m1", deltaContent: "Half of it is tidy" });
 		await until(() => h.chat.entries.some(entry => entry.text === "Half of it is tidy"));
@@ -294,7 +300,7 @@ for (let steers of [true, false]) {
 		async () => {
 			let h = harness();
 			if (!steers) takesNoInput(h);
-			await Chat.instruct(h.context, "ana", "Tidy the plan.", "");
+			await Chat.instruct(h.context, "ana", "Tidy the plan.", "", ANAS);
 			await until(() => h.prompts.length === 1);
 			let stopping = holdClose(h);
 			let { placed } = await instruct(h, "Add rate limiting.");

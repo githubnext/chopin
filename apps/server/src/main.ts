@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { displayTitle, parse, ulid } from "@chopin/dialect";
 
 import {
+	copilotOffers,
 	harnessFor,
 	plannerCatalog,
 	plannerCommands,
@@ -1041,6 +1042,7 @@ function conversation(
 		...(config.harness === "remote"
 			? { plannerRefusal: (payer: Payer | undefined) => attachedLink(room.id)?.refusal(payer) }
 			: {}),
+		...(config.harness === "copilot-sdk" ? { modelOffered: copilotOffers } : {}),
 		writes: (userId, sessionId, handle) => memberWrites(repository, userId, sessionId, handle),
 		persist: chat => Service.persist(opened, chat),
 		...(room.parentChannelId
@@ -4241,9 +4243,28 @@ jobRunner = new JobRunner({
 		if (!binding) return undefined;
 		let payer = await workerPayer(job);
 		let perPerson = plannerRunsPerPerson(config.harness, job.channelId);
+		// A worker runs a model of its payer's own accounts, named outright: a remote machine's own
+		// person's are its catalog, which a worker of theirs may leave to its default.
+		let holder = modelChoices.holder?.(job.channelId);
+		let models = !perPerson || !payer || holder === undefined
+			? undefined
+			: payer.userId === holder
+			? { own: await modelChoices.catalog(job.channelId), linkOwn: true as const }
+			: { own: await modelChoices.accounts?.(payer.userId, TURN_LIST_WAIT_MS) };
+		let credential = await workerCredential(
+			binding,
+			payer,
+			perPerson,
+			hostedAuth.sessions,
+			models,
+		);
 		// Where work runs on the accounts of whoever caused it, work nobody can be named for waits,
-		// leaving what it would have written as it was, rather than run on someone else's.
-		if (!payer && perPerson) {
+		// leaving what it would have written as it was, rather than run on someone else's; under the
+		// Copilot SDK, whose models run on its payer's own GitHub sign-in, so does work whose payer
+		// isn't signed in.
+		let waits = perPerson
+			&& (!payer || (config.harness === "copilot-sdk" && !credential.token));
+		if (waits) {
 			binding.release();
 			if (!unpaidJobs.has(job.id)) {
 				unpaidJobs.add(job.id);
@@ -4252,22 +4273,17 @@ jobRunner = new JobRunner({
 					unpaidJobs.delete(oldest);
 				}
 				console.info(
-					`chopin: ${job.type} job ${job.id} of document ${job.channelId} waits: nobody whose `
-						+ "AI accounts it would run on can be named, so what it writes stays as it was",
+					`chopin: ${job.type} job ${job.id} of document ${job.channelId} waits: `
+						+ (payer
+							? `@${payer.handle}, on whose GitHub sign-in it runs, isn't signed in`
+							: "nobody whose AI accounts it would run on can be named")
+						+ ", so what it writes stays as it was",
 				);
 			}
 			return undefined;
 		}
-		// A worker runs a model of its payer's own accounts, named to the client outright: the
-		// machine's own person's are its catalog, which a worker of theirs may leave to its default.
-		let holder = modelChoices.holder?.(job.channelId);
-		let models = !perPerson || !payer || holder === undefined
-			? undefined
-			: payer.userId === holder
-			? { own: await modelChoices.catalog(job.channelId), linkOwn: true as const }
-			: { own: await modelChoices.accounts?.(payer.userId, TURN_LIST_WAIT_MS) };
 		return {
-			credential: await workerCredential(binding, payer, perPerson, hostedAuth.sessions, models),
+			credential,
 			ownerKey: binding.ownerSessionId,
 			binding: {
 				kind: "active-planner",

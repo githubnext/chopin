@@ -37,7 +37,8 @@ afterEach(async () => {
 const ATOMIC = { HARNESS: "atomic", HARNESS_AUTH: "ai-gateway", MODEL: "stub/model" };
 
 async function buildWorld(config: Record<string, string> = {}, extra: Partial<Chat.Room> = {}) {
-	let { auth, storage, channel, logins } = await linkAuth();
+	let { auth, storage, channel, logins, signIn } = await linkAuth();
+	await signIn("alice", "bob", "carol", "reader");
 	let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
 	let broadcasts: Array<Wire.Outgoing> = [];
 	let publisher = {

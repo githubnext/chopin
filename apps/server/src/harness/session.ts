@@ -97,6 +97,11 @@ export type PlannerChannel = {
 	 */
 	sent?: () => void;
 	/**
+	 * Under `HARNESS=copilot-sdk`, the GitHub token of whoever caused the turn starting now, read as
+	 * each turn starts: its Copilot calls run on it, in place of the Planner owner's.
+	 */
+	payerToken?: () => string | undefined;
+	/**
 	 * A remote session the process before handed over a running turn of (`turn-handover`), whose
 	 * client resumed it: the session is taken as it is, under its own id, never started again.
 	 */
@@ -344,10 +349,10 @@ export async function openPlannerSession(
 	try {
 		if (owner.signal.aborted) throw new Error("Planner owner unavailable");
 		let sessionId = channel.adopt?.sessionId ?? crypto.randomUUID();
-		unregister = (deps.registerCredential ?? registerCredential)(
-			sessionId,
-			() => current.currentToken(),
-		);
+		// The model's credential: each turn's payer's where the harness runs on a GitHub token, never
+		// the Planner owner's for another person's turn.
+		let modelToken = channel.payerToken ?? (() => current.currentToken());
+		unregister = (deps.registerCredential ?? registerCredential)(sessionId, modelToken);
 		// Background jobs keep the isolated boundary; only a Planner turn may run as a full session.
 		let workspace = channel.harness === "atomic" && !isolated
 			? await plannerWorkspace(channel.room.id, channel.repository)
@@ -433,7 +438,13 @@ export async function openPlannerSession(
 			void opening.then(late => late.destroy()).catch(() => {});
 			throw cause;
 		}
-		let { choice: _opened, adopt: _adopt, payer: _payer, ...callOptions } = channel;
+		let {
+			choice: _opened,
+			adopt: _adopt,
+			payer: _payer,
+			payerToken: _payerToken,
+			...callOptions
+		} = channel;
 		let instructions = typeof channel.instructions === "function"
 			? channel.instructions(
 				workspace
@@ -469,10 +480,7 @@ export async function openPlannerSession(
 							current = renewed;
 							if (ownerEnded?.signal.aborted) ownerEnded = new AbortController();
 							watchOwner(renewed);
-							unregister = (deps.registerCredential ?? registerCredential)(
-								sessionId,
-								() => current.currentToken(),
-							);
+							unregister = (deps.registerCredential ?? registerCredential)(sessionId, modelToken);
 						},
 						rebinding: (wait: Promise<void>) => {
 							if (ownerEnded?.signal.aborted && isCredentialRenewal(current.signal)) {

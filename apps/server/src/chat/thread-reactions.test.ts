@@ -41,7 +41,8 @@ async function* answering(prompt: string): AsyncGenerator<never> {
 
 /** A room whose Planner answers each prompt as `parts` does, and whose frames are kept. */
 async function world(parts: Parts = answering, destroy: () => Promise<void> = async () => {}) {
-	let { auth, storage, channel, logins } = await linkAuth();
+	let { auth, storage, channel, logins, signIn } = await linkAuth();
+	await signIn("ana", "bo", "cy");
 	let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
 	let broadcasts: Wire.Outgoing[] = [];
 	let publisher = {
