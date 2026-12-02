@@ -1629,6 +1629,12 @@ body {
 	);
 }
 
+/* A settled card's head or line: padded 0.625rem by 0.75rem, so its actions tuck into the corner. */
+.question-settled-row {
+	--corner-pad-block: 0.625rem;
+	--corner-pad-inline: 0.75rem;
+}
+
 .question-head-text {
 	flex: 1;
 	min-width: 0;

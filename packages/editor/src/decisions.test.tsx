@@ -174,3 +174,26 @@ test("collapsed for the person, every card shows its questions and the answer ch
 	expect(html).not.toContain("data-deck");
 	expect(html).toContain("1 resolved");
 });
+
+test("every kind of card has its own Collapse decision, whatever became of it", () => {
+	let discarded = openEntry("discarded", "Tone");
+	discarded.value.status = "discarded";
+	let expired = openEntry("expired", "Shortcuts");
+	expired.value.status = "expired";
+	let pending = { ...RESOLVED, id: "pending", value: { ...RESOLVED.value, id: "pending" } };
+	pending.value.status = "decided";
+	pending.value.questions = [{ ...RESOLVED.value.questions[0]!, answer: undefined }];
+	let html = collapsedMarkup(
+		[openEntry("open", "Storage"), RESOLVED, discarded, expired, pending],
+		"off",
+	);
+	for (let id of ["open", "questionnaire", "discarded", "expired", "pending"]) {
+		let card = html.split(`data-plan-sidecar-questionnaire="${id}"`)[1]!.split(
+			"data-plan-sidecar-questionnaire=",
+		)[0]!;
+		expect({ id, toggles: card.match(/aria-label="Collapse decision"/g)?.length }).toEqual({
+			id,
+			toggles: 1,
+		});
+	}
+});

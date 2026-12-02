@@ -83,24 +83,77 @@ test("the person's Collapse all is kept across a reload, and collapsed cards are
 	await expect(again.getByRole("button", { name: "Expand all", exact: true })).toBeVisible();
 	// The specimen for a person who chose it opens collapsed too.
 	await expect(
-		pane(page, "Collapsed: open, answered and discarded").locator(
+		pane(page, "Collapsed: open, answered, discarded and expired").locator(
 			"[data-decision-summary]",
 		),
-	).toHaveCount(4);
+	).toHaveCount(5);
 });
 
 test("a decision a link asks for opens in a collapsed view, the rest stay collapsed", async ({ page }) => {
 	let sample = plate(page, "decisions").locator(".design-audit-decisions-sample").filter({
-		has: page.getByText("Collapsed: open, answered and discarded", { exact: true }),
+		has: page.getByText("Collapsed: open, answered, discarded and expired", { exact: true }),
 	});
 	let decisions = sample.locator(".plan-decisions");
 	await sample.scrollIntoViewIfNeeded();
-	await expect(decisions.locator("[data-decision-summary]")).toHaveCount(4);
+	await expect(decisions.locator("[data-decision-summary]")).toHaveCount(5);
 	await sample.getByRole("button", { name: "Open a link to the auth decision" }).click();
 	let card = decisions.locator('[data-plan-sidecar-questionnaire="audit-auth-collapsed"]');
 	await expect(card).not.toHaveAttribute("data-decision-summary");
 	await expect(card).toBeFocused();
 	await expect(card.getByRole("button", { name: "Collapse decision" })).toBeVisible();
 	await expect(card).toContainText("GitHub Apps");
-	await expect(decisions.locator("[data-decision-summary]")).toHaveCount(3);
+	await expect(decisions.locator("[data-decision-summary]")).toHaveCount(4);
+
+	// One the document no longer holds, as a cancelled decision, is said to be gone.
+	let gone = decisions.getByRole("alert").filter({
+		hasText: "That decision isn't in this document any more",
+	});
+	await expect(gone).toHaveCount(0);
+	await sample.getByRole("button", { name: "Open a link to a cancelled decision" }).click();
+	await expect(gone).toBeVisible();
+	await expect(gone).toContainText("It may have been cancelled before anyone answered it.");
+	await sample.getByRole("button", { name: "Open a link to the auth decision" }).click();
+	await expect(gone).toHaveCount(0);
+});
+
+for (
+	let [kind, name] of [
+		["discarded", "Should empty states use a sentence or a heading? Discarded"],
+		["expired", "Should a control's tooltip show its shortcut? Expired"],
+		["answered", "What auth system should we use? GitHub Apps"],
+		["open", "How should we introduce the new document workflow? Unanswered"],
+	] as const
+) {
+	test(`a collapsed ${kind} card opens and collapses again by keyboard, keeping the focus`, async ({ page }) => {
+		let decisions = pane(page, "Collapsed: open, answered, discarded and expired");
+		await decisions.scrollIntoViewIfNeeded();
+		let summary = decisions.getByRole("button", { name, exact: true });
+		await expect(summary).toHaveAttribute("aria-expanded", "false");
+		await summary.focus();
+		await page.keyboard.press("Enter");
+		let collapse = decisions.getByRole("button", { name: "Collapse decision" });
+		await expect(collapse).toHaveCount(1);
+		await expect(collapse).toBeFocused();
+		await expect(collapse).toHaveAttribute("aria-expanded", "true");
+		await expect(decisions.locator("[data-decision-summary]")).toHaveCount(4);
+		await page.keyboard.press("Space");
+		await expect(summary).toBeFocused();
+		await expect(decisions.locator("[data-decision-summary]")).toHaveCount(5);
+	});
+}
+
+test("every card collapses on its own, and once every open one is, they are listed", async ({ page }) => {
+	let decisions = pane(page, "Two open decisions");
+	await decisions.scrollIntoViewIfNeeded();
+	await expect(decisions.locator("[data-deck]")).toHaveCount(1);
+	// The deck's top card collapses where it stands.
+	await decisions.getByRole("button", { name: "Collapse decision" }).first().click();
+	await expect(decisions.locator("[data-deck]")).toHaveCount(1);
+	await expect(decisions.locator("[data-decision-summary]")).toHaveCount(1);
+	await decisions.getByRole("button", { name: "Next decision" }).click();
+	await decisions.getByRole("button", { name: "Collapse decision" }).first().click();
+	// Every open card collapsed, one by one: listed, as Collapse all lists them.
+	await expect(decisions.locator("[data-deck]")).toHaveCount(0);
+	await expect(decisions.locator("[data-decision-summary]")).toHaveCount(2);
+	await expect(decisions.getByRole("button", { name: "Expand all", exact: true })).toBeVisible();
 });

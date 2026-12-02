@@ -14,6 +14,7 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "
 import { cardStatus } from "@chopin/dialect";
 import { CheckIcon, DecisionIcon } from "@chopin/icons";
 import { EmptyState, UnfoldSection } from "@chopin/visuals";
+import { InlineNotice } from "@chopin/visuals/inline-notice";
 
 import { decisionsDeck } from "./decision-state";
 import { everyCollapsed, isCollapsed, setAll, toggleCard } from "./decision-summary";
@@ -266,10 +267,18 @@ export function Decisions(
 		let id = toggled.current;
 		if (!id) return;
 		toggled.current = undefined;
-		content.current?.querySelector<HTMLElement>(
-			`[data-plan-sidecar-questionnaire="${CSS.escape(id)}"] [data-decision-toggle]`,
-		)?.focus();
+		let card = content.current?.querySelector<HTMLElement>(
+			`[data-plan-sidecar-questionnaire="${CSS.escape(id)}"]`,
+		);
+		let toggle = card?.querySelector<HTMLElement>("[data-decision-toggle]");
+		if (toggle) toggle.focus();
+		else if (card) {
+			card.tabIndex = -1;
+			card.focus();
+		}
 	}, [collapse]);
+	// A card a link asked for that this document no longer holds, as a cancelled one.
+	let [missing, setMissing] = useState<string>();
 	// Leaving the pane should not leave the prose lit. A highlight belongs to
 	// the pointer that asked for it, and a pin to the pane that set it.
 	useEffect(() => () => {
@@ -291,6 +300,7 @@ export function Decisions(
 		let target = content.current?.querySelector<HTMLElement>(
 			`[data-plan-sidecar-questionnaire="${id}"]`,
 		);
+		setMissing(target || reveal.resume ? undefined : reveal.widget);
 		if (target) {
 			let inDeck = target.closest<HTMLElement>("[data-deck]");
 			if (inDeck && !reveal.resume) revealDeckItem(target);
@@ -400,6 +410,7 @@ export function Decisions(
 	}, [openKey]);
 	// Phones keep the one-pane list and its save bar, and collapsed cards are listed too.
 	let arranged = phone || collapse.all
+			|| everyCollapsed(collapse, pending.map(entry => entry.id))
 		? { deck: [], answered: [], history: settled.map(entry => entry.id) }
 		: decisionsDeck(
 			pending.map(entry => entry.id),
@@ -475,6 +486,15 @@ export function Decisions(
 				ref={content}
 			>
 				{additional}
+				{missing && (
+					<div className="plan-decisions-missing">
+						<InlineNotice
+							message="It may have been cancelled before anyone answered it."
+							title="That decision isn't in this document any more"
+							tone="neutral"
+						/>
+					</div>
+				)}
 				{ids.length > 0 && (
 					<div className="plan-decisions-toolbar">
 						<button
