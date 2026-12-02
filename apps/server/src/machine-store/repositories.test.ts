@@ -332,18 +332,21 @@ describe("repository database logins", () => {
 		expect(server.logins.has(a.login) || server.logins.has(b.login)).toBe(false);
 	});
 
-	test("refuse to renew a login another process is ending", async () => {
-		let { storage, stores, paired, launch } = await setup();
+	test("finish a drop that didn't finish before giving the slot's next launch a new login", async () => {
+		let { storage, server, stores, paired, launch, now } = await setup();
 		let laptop = await paired();
 		let planner = launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" });
 		let held = await stores.open(planner);
-		let record = (await storage.repositoryLogins.get(held.login))!;
-		await storage.repositoryLogins.put(
-			{ ...record, state: "dropping", revision: record.revision + 1 },
-			record.revision,
-		);
-		await expect(stores.open(planner)).rejects.toThrow("is ending");
-		await stores.sweep();
+		// The launch ended, but the server couldn't drop its role then.
+		server.refuse = "the database server is out of reach";
+		await expect(stores.end(laptop.id, held.login)).rejects.toThrow("out of reach");
+		server.refuse = undefined;
+		expect((await storage.repositoryLogins.get(held.login))?.state).toBe("dropping");
+		let next = await stores.open(planner);
+		expect(next.login).not.toBe(held.login);
 		expect(await storage.repositoryLogins.get(held.login)).toBeUndefined();
+		let database = repositoryStoreName("repo-a");
+		expect(server.admits(held.login, held.password, database, now())).toBe(false);
+		expect(server.admits(next.login, next.password, database, now())).toBe(true);
 	});
 });

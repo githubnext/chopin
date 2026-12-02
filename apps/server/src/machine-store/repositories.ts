@@ -268,8 +268,9 @@ export class RepositoryStores {
 	async #open(launch: RepositoryLaunch, key: string): Promise<RepositoryStoreLogin> {
 		for (let attempt = 0; attempt < 4; attempt++) {
 			let record = await this.#record(launch, key);
-			if (record.machineId !== launch.machineId) {
-				// The run moved: the machine it left keeps nothing that lets it in.
+			// The run moved, and the machine it left keeps nothing that lets it in; or its launch ended
+			// and the drop is not done yet: it is finished now, and the slot gets a new login.
+			if (record.machineId !== launch.machineId || record.state === "dropping") {
 				await this.#serial(record.role, () => this.#dropKept(record.role));
 				continue;
 			}
