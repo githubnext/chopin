@@ -238,7 +238,18 @@ beforeAll(async () => {
 		pool,
 		setup: { artifacts: artifacts!, hypervisor: "kvm" },
 		recipes: new Map([
-			["bash", { ...recipe, programs: ["bash"] }],
+			// With a folder its guests may install into, as an image's tools can need.
+			[
+				"bash",
+				{
+					...recipe,
+					install: [
+						...recipe.install,
+						'mkdir "$npm_config_prefix/tools" && chmod 1777 "$npm_config_prefix/tools"',
+					],
+					programs: ["bash"],
+				},
+			],
 			[
 				"from-tool",
 				{
@@ -419,7 +430,7 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 			// As a failed install leaves it: an empty folder of the guest's own in the image's paths,
 			// which hides whatever a later image puts there.
 			let first = await run(
-				planner("mkdir -p /opt/chopin/agent/leftover && echo kept > state.txt && echo made"),
+				planner("mkdir -p /opt/chopin/agent/tools/leftover && echo kept > state.txt && echo made"),
 			);
 			expect(first.out).toBe("made\n");
 			let booted = readFileSync(diskImage(disk), "utf8").trim();
@@ -428,7 +439,7 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 			writeFileSync(diskImage(disk), "00000000-0000-0000-0000-000000000000\n");
 			let second = await run(
 				planner(
-					"test ! -e /opt/chopin/agent/leftover && echo cleared; cat state.txt; test -x /opt/chopin/agent/bin/bash -o -d /opt/chopin/agent/node && echo image",
+					"test ! -e /opt/chopin/agent/tools/leftover && echo cleared; cat state.txt; test -x /opt/chopin/agent/bin/bash -o -d /opt/chopin/agent/node && echo image",
 				),
 			);
 			expect(second.out).toBe("cleared\nkept\nimage\n");
@@ -614,7 +625,8 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 					"-c",
 					[
 						"stat -c '%a %n' /opt/chopin /opt/chopin/agent /opt/chopin/agent/bin /opt/chopin/agent/node /opt/chopin/agent/sys /opt/chopin/agent/ca-certificates.crt /home/agent /work",
-						"find /opt/chopin -perm -0002 ! -type l",
+						// Open to all only where sticky: a folder its image's install opens for its guests.
+						"find /opt/chopin -perm -0002 ! -perm -1000 ! -type l",
 						"touch /opt/chopin/agent/bin/x 2>/dev/null && echo bin: written || echo bin: read-only",
 						"cp /dev/null /opt/chopin/agent/ca-certificates.crt 2>/dev/null && echo bundle: written || echo bundle: read-only",
 						"touch /home/agent/x /work/x && echo home and work: written",
