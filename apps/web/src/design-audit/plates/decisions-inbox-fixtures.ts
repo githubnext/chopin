@@ -6,7 +6,11 @@
 
 import { create } from "@chopin/question";
 
-import type { DecisionInboxCard, DecisionInboxDetail } from "@chopin/protocol/decision-inbox";
+import type {
+	DecisionHistoryCard,
+	DecisionInboxCard,
+	DecisionInboxDetail,
+} from "@chopin/protocol/decision-inbox";
 import type { Question } from "@chopin/protocol";
 
 type Fixture = {
@@ -276,4 +280,90 @@ export function inboxFixtureDetail(card: DecisionInboxCard): DecisionInboxDetail
 			status: "open",
 		},
 	};
+}
+
+type Past = {
+	id: string;
+	repository: "chopin" | "design-system";
+	document: string;
+	header: string;
+	status: DecisionHistoryCard["status"];
+	answer?: string;
+	minutes: number;
+	questions?: number;
+};
+
+const PAST: Past[] = [
+	{
+		id: "past-density",
+		repository: "chopin",
+		document: "Decisions sidebar",
+		header: "Sidebar density",
+		status: "answered",
+		answer: "Compact rows, comfortable section spacing",
+		minutes: 60 * 24 * 2,
+	},
+	{
+		id: "past-phone-density",
+		repository: "chopin",
+		document: "Phone documents sheet",
+		header: "Card density on phones",
+		status: "answered",
+		answer: "Comfortable",
+		minutes: 60 * 24 * 5,
+		questions: 2,
+	},
+	{
+		id: "past-table-density",
+		repository: "design-system",
+		document: "Count tokens",
+		header: "Table density",
+		status: "discarded",
+		minutes: 60 * 24 * 9,
+	},
+	{
+		id: "past-chart-density",
+		repository: "design-system",
+		document: "Chart tokens",
+		header: "Chart label density",
+		status: "expired",
+		minutes: 60 * 24 * 12,
+	},
+	{
+		id: "past-list-density",
+		repository: "chopin",
+		document: "Machine resources",
+		header: "Machine list density",
+		status: "cancelled",
+		minutes: 60 * 24 * 20,
+	},
+	{
+		id: "past-menu-density",
+		repository: "chopin",
+		document: "Account menu",
+		header: "Menu density",
+		status: "answered",
+		answer: "Match the sidebar",
+		minutes: 60 * 24 * 31,
+	},
+];
+
+/** Past decisions a search for "density" finds: answered, discarded, expired and cancelled. */
+export function historyFixtureCards(now: Date): DecisionHistoryCard[] {
+	return PAST.map(past => ({
+		id: past.id,
+		channelId: `doc-${slug(past.document).slice(0, 24)}`,
+		documentTitle: past.document,
+		path: `/documents/octo-org/${past.repository}/${slug(past.document)}`,
+		repositoryId: REPOSITORIES[past.repository].id,
+		repositoryOwner: "octo-org",
+		repositoryName: past.repository,
+		title: past.header,
+		prompt: `${past.header}?`,
+		questions: past.questions ?? 1,
+		status: past.status,
+		...(past.answer ? { answer: past.answer } : {}),
+		askedAt: new Date(now.getTime() - past.minutes * 60_000).toISOString(),
+		origin: "planner",
+	}));
 }

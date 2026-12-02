@@ -4,9 +4,11 @@
  * and kept in the server's order (`@chopin/protocol/decision-inbox`).
  */
 
+import { DECISION_SEARCH_LIMIT, DECISION_SEARCH_WORDS } from "@chopin/protocol/decision-inbox";
+
 import { cardKey } from "./inbox-path";
 
-import type { DecisionInboxCard } from "@chopin/protocol/decision-inbox";
+import type { DecisionHistoryCard, DecisionInboxCard } from "@chopin/protocol/decision-inbox";
 
 export { cardKey };
 
@@ -216,23 +218,57 @@ export function dayGroups(
 	return groups;
 }
 
-/** Cards whose title, question, project or document hold every word of the query. */
-export function filterCards(
-	cards: readonly DecisionInboxCard[],
-	query: string,
-): DecisionInboxCard[] {
+type Filtered =
+	& Pick<
+		DecisionInboxCard,
+		"title" | "prompt" | "repositoryOwner" | "repositoryName" | "documentTitle" | "parent"
+	>
+	& { answer?: string };
+
+/** Cards whose title, question, answer, project or document hold every word of the query. */
+export function filterCards<Card extends Filtered>(cards: readonly Card[], query: string): Card[] {
 	let words = query.toLocaleLowerCase().split(/\s+/).filter(Boolean);
 	if (words.length === 0) return [...cards];
 	return cards.filter(card => {
 		let text = [
 			card.title,
 			card.prompt,
+			card.answer ?? "",
 			card.repositoryOwner,
 			card.repositoryName,
 			card.documentTitle,
 			card.parent?.title ?? "",
 		].join("\n").toLocaleLowerCase();
 		return words.every(word => text.includes(word));
+	});
+}
+
+/**
+ * What a search of past decisions sends for the filter as typed: the query trimmed, or nothing
+ * for one with no words or past what the server takes (`DECISION_SEARCH_LIMIT` characters,
+ * `DECISION_SEARCH_WORDS` words).
+ */
+export function historyQuery(query: string): string | undefined {
+	let trimmed = query.trim();
+	if (!trimmed || trimmed.length > DECISION_SEARCH_LIMIT) return undefined;
+	let words = new Set(trimmed.toLowerCase().split(/\s+/));
+	return words.size <= DECISION_SEARCH_WORDS ? trimmed : undefined;
+}
+
+/**
+ * Past decisions to list under the open ones: each once, in the server's order, leaving out one
+ * the open list holds, as a card reopened since the search read it is.
+ */
+export function pastCards(
+	found: readonly DecisionHistoryCard[],
+	open: readonly DecisionInboxCard[],
+): DecisionHistoryCard[] {
+	let shown = new Set(open.map(cardKey));
+	return found.filter(card => {
+		let key = cardKey(card);
+		if (shown.has(key)) return false;
+		shown.add(key);
+		return true;
 	});
 }
 

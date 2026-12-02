@@ -548,6 +548,7 @@ export function RoomWorkspace(
 		} | undefined
 	>(undefined);
 	let {
+		navigationRevision,
 		onDocumentAction,
 		onDocumentChanged,
 		onDocumentDeleted,
@@ -1069,21 +1070,30 @@ export function RoomWorkspace(
 	// Opened from the Decisions inbox at one card (`?decision=<id>`): the Decisions view, at that
 	// card, once the document's decisions are read. A child has no Decisions view; its card is in
 	// its prose. The address is put back without the card, so a reload opens the document plainly.
+	// A later navigation to the address it opened at, as to one of its cards from the Decisions
+	// list's search, opens that card too; one to another document, which this one may still be
+	// drawn under while that one loads, is left to that document.
+	let openedAt = useMemo(() => location.pathname, [room]);
 	let decisionLink = useMemo(
-		() => new URLSearchParams(location.search).get("decision") ?? undefined,
-		[room],
+		() =>
+			location.pathname === openedAt
+				? new URLSearchParams(location.search).get("decision") ?? undefined
+				: undefined,
+		[navigationRevision, openedAt],
 	);
 	let decisionsRead = useSyncExternalStore(
 		questions.subscribe,
 		questions.readinessSnapshot,
 		questions.readinessSnapshot,
 	) === "ready";
-	let decisionLinkShown = useRef<string | undefined>(undefined);
+	let decisionLinkShown = useRef<number | undefined>(undefined);
 	useEffect(() => {
-		if (!decisionLink || decisionLinkShown.current === room || !decisionsRead) return;
+		if (!decisionLink || decisionLinkShown.current === navigationRevision || !decisionsRead) {
+			return;
+		}
 		// A root under an open child leaves the child's address to the child.
 		if (presentation.type === "parent-with-child") return;
-		decisionLinkShown.current = room;
+		decisionLinkShown.current = navigationRevision;
 		let url = new URL(location.href);
 		url.searchParams.delete("decision");
 		history.replaceState(history.state, "", `${url.pathname}${url.search}${url.hash}`);
@@ -1097,7 +1107,7 @@ export function RoomWorkspace(
 			);
 			card?.scrollIntoView({ block: "center" });
 		});
-	}, [decisionLink, decisionsRead, presentation.type, room, showDecision]);
+	}, [decisionLink, decisionsRead, navigationRevision, presentation.type, showDecision]);
 
 	useEffect(() => {
 		setSourceDestination(undefined);

@@ -5,7 +5,11 @@
  * checks it; answering needs what saving in the document needs.
  */
 
-import { DECISION_INBOX_PAGE, DECISION_INBOX_SEEN_LIMIT } from "@chopin/protocol/decision-inbox";
+import {
+	DECISION_HISTORY_PAGE,
+	DECISION_INBOX_PAGE,
+	DECISION_INBOX_SEEN_LIMIT,
+} from "@chopin/protocol/decision-inbox";
 import { childDocumentPath, documentPath } from "@chopin/protocol/document-url";
 import { limits } from "@chopin/question";
 
@@ -13,8 +17,11 @@ import { ownOrigin } from "../auth/config";
 import { isChannelId } from "../channels/id";
 import { GitHubError } from "../github/client";
 import { StorageError } from "../storage/errors";
+import { searchWords } from "./decision-search";
 
 import type {
+	DecisionHistoryCard,
+	DecisionHistoryPage,
 	DecisionInboxAnswer,
 	DecisionInboxAnswered,
 	DecisionInboxAnswerValue,
@@ -31,6 +38,7 @@ import type { Repository } from "../github/client";
 import type { Router } from "../http/router";
 import type {
 	ChannelRecord,
+	DecisionHistoryRow,
 	DecisionInboxCursor,
 	DecisionInboxRow,
 	UserProject,
@@ -169,6 +177,19 @@ function canAnswer(repository: Repository): boolean {
 	return repository.permissions.push || repository.permissions.admin;
 }
 
+function path(row: Pick<DecisionInboxRow, "channel" | "parent">): string {
+	let { channel } = row;
+	let owner = channel.repositoryOwner;
+	let name = channel.repositoryName;
+	return row.parent
+		? childDocumentPath(owner, name, row.parent.slug, channel.slug)
+		: documentPath(owner, name, channel.slug);
+}
+
+function asked(seconds: number | undefined): { askedAt?: string } {
+	return seconds !== undefined ? { askedAt: new Date(seconds * 1_000).toISOString() } : {};
+}
+
 function wire(row: DecisionInboxRow, readable: Readable): DecisionInboxCard {
 	let { channel, card } = row;
 	let owner = channel.repositoryOwner;
@@ -179,9 +200,7 @@ function wire(row: DecisionInboxRow, readable: Readable): DecisionInboxCard {
 		channelId: channel.id,
 		channelRevision: channel.revision,
 		documentTitle: channel.title,
-		path: row.parent
-			? childDocumentPath(owner, name, row.parent.slug, channel.slug)
-			: documentPath(owner, name, channel.slug),
+		path: path(row),
 		...(row.parent ? { parent: { channelId: row.parent.id, title: row.parent.title } } : {}),
 		repositoryId: channel.repositoryId,
 		repositoryOwner: owner,
@@ -192,15 +211,49 @@ function wire(row: DecisionInboxRow, readable: Readable): DecisionInboxCard {
 		questions: card.questions,
 		unanswered: card.unanswered,
 		status: card.status,
-		...(card.askedAt !== undefined
-			? { askedAt: new Date(card.askedAt * 1_000).toISOString() }
-			: {}),
+		...asked(card.askedAt),
 		origin: card.origin,
 		...(card.askedBy ? { askedBy: card.askedBy } : {}),
 		draft: card.draft,
 		canAnswer: canAnswer(readable.repository),
 		seen: row.seen,
 	};
+}
+
+function historyWire(row: DecisionHistoryRow): DecisionHistoryCard {
+	let { channel, card } = row;
+	return {
+		id: card.id,
+		channelId: channel.id,
+		documentTitle: channel.title,
+		path: path(row),
+		...(row.parent ? { parent: { channelId: row.parent.id, title: row.parent.title } } : {}),
+		repositoryId: channel.repositoryId,
+		repositoryOwner: channel.repositoryOwner,
+		repositoryName: channel.repositoryName,
+		title: card.title,
+		prompt: card.prompt,
+		questions: card.questions,
+		status: card.status,
+		...(card.answer !== undefined ? { answer: card.answer } : {}),
+		...asked(card.askedAt),
+		origin: card.origin,
+		...(card.askedBy ? { askedBy: card.askedBy } : {}),
+	};
+}
+
+/** The cursor after a page's last row, when the page is full and more may follow. */
+function nextCursor(
+	rows: ReadonlyArray<{ channel: { id: string }; card: { id: string; askedAt?: number } }>,
+	limit: number,
+): string | undefined {
+	let last = rows.at(-1);
+	if (!last || rows.length < limit) return undefined;
+	return encodedCursor({
+		askedAt: last.card.askedAt ?? -1,
+		cardId: last.card.id,
+		channelId: last.channel.id,
+	});
 }
 
 function encodedCursor(cursor: DecisionInboxCursor): string {
@@ -349,24 +402,44 @@ export function registerDecisionInboxRoutes(
 				limit: DECISION_INBOX_PAGE,
 				...(cursor ? { after: cursor } : {}),
 			});
-			let last = page.cards.at(-1);
-			let more = !!last && page.cards.length === DECISION_INBOX_PAGE;
+			let next = nextCursor(page.cards, DECISION_INBOX_PAGE);
 			let response: DecisionInboxPage = {
 				cards: page.cards.map(row => wire(row, byRepository.get(row.channel.repositoryId)!)),
 				total: page.total,
-				...(more && last
-					? {
-						next: encodedCursor({
-							askedAt: last.card.askedAt ?? -1,
-							cardId: last.card.id,
-							channelId: last.channel.id,
-						}),
-					}
-					: {}),
+				...(next ? { next } : {}),
 				unavailable: found.unavailable,
 				refused: found.refused,
 			};
 			return json(response);
+		} catch (err) {
+			return failure(err, auth);
+		}
+	});
+
+	router.on("GET", "/api/decisions/history", async (request, url) => {
+		try {
+			let session = await auth.sessions.authenticate(request);
+			if (!session) return json({ error: "authentication required" }, 401);
+			let query = single(url, "q");
+			let words = typeof query === "string" ? searchWords(query) : undefined;
+			let cursor = decodedCursor(single(url, "cursor") || null);
+			if (!words || cursor === false) return json({ error: "invalid decisions search" }, 400);
+			// The same projects, checked against GitHub the same way, as the open list reads.
+			let found = await readable(auth, session);
+			let rows = await storage.decisionInbox.history({
+				repositoryIds: found.readable.map(item => item.repository.id),
+				words,
+				limit: DECISION_HISTORY_PAGE,
+				...(cursor ? { after: cursor } : {}),
+			});
+			let next = nextCursor(rows, DECISION_HISTORY_PAGE);
+			let page: DecisionHistoryPage = {
+				cards: rows.map(historyWire),
+				...(next ? { next } : {}),
+				unavailable: found.unavailable,
+				refused: found.refused,
+			};
+			return json(page);
 		} catch (err) {
 			return failure(err, auth);
 		}

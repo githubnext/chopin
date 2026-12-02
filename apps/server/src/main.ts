@@ -1286,6 +1286,23 @@ async function fillOpenCardSummaries(): Promise<void> {
 }
 
 /**
+ * The settled decisions a search of the Decisions inbox reads, for documents written before
+ * migration 061 or by an earlier release, are written again in batches once this process holds
+ * the writer lease; until then a search leaves out the ones not yet written.
+ */
+async function fillDecisionHistory(): Promise<void> {
+	if (!writerLease.held) return;
+	let repaired = 0;
+	let after: string | undefined;
+	do {
+		let batch = await storage.decisionInbox.backfillHistory(after, 200);
+		repaired += batch.repaired;
+		after = batch.next;
+	} while (after && writerLease.held);
+	if (repaired > 0) console.log(`chopin: wrote the settled decisions of ${repaired} documents`);
+}
+
+/**
  * An AI request an earlier release sent and never recorded the end of is marked unknown: its
  * process stopped between the send and the record. Only the holder of the writer lease does it.
  */
@@ -4748,6 +4765,9 @@ try {
 		);
 		void fillOpenCardSummaries().catch(err =>
 			console.error("chopin: could not fill open decision summaries -", err)
+		);
+		void fillDecisionHistory().catch(err =>
+			console.error("chopin: could not fill settled decisions for search -", err)
 		);
 		// Turns an earlier process handed over are held open first, so nothing waiting in their
 		// Chats' lines starts beside them; then the messages an earlier process kept waiting in line,

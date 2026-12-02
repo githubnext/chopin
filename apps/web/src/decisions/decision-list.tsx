@@ -6,15 +6,23 @@
 
 import { useId, useRef } from "react";
 import { Count } from "@chopin/editor/count";
-import { DecisionIcon, DocumentIcon, SearchIcon } from "@chopin/icons";
+import { CheckIcon, DecisionIcon, DocumentIcon, SearchIcon } from "@chopin/icons";
 import { plainInlineText } from "@chopin/question/react";
 
 import { historyAge } from "../document-history";
-import { decisionPath } from "./inbox-path";
-import { cardKey, dayGroups, INBOX_ROWS_PAGE, projectCount, shownRows } from "./inbox-model";
+import { decisionInDocumentPath, decisionPath } from "./inbox-path";
+import {
+	cardKey,
+	dayGroups,
+	filterCards,
+	INBOX_ROWS_PAGE,
+	projectCount,
+	shownRows,
+} from "./inbox-model";
 
 import type { KeyboardEvent, MouseEvent, ReactNode } from "react";
-import type { DecisionInboxCard } from "@chopin/protocol/decision-inbox";
+import type { DecisionHistoryCard, DecisionInboxCard } from "@chopin/protocol/decision-inbox";
+import type { DecisionHistory } from "./use-decision-history";
 import type { DecisionInboxStatus } from "./use-decision-inbox";
 import type { SidebarMode } from "./sidebar-mode";
 
@@ -29,6 +37,8 @@ export type SidebarDecisions = {
 	cards: readonly DecisionInboxCard[];
 	/** The card the inbox shows. */
 	currentKey?: string;
+	/** Settled decisions the search finds, none of them open. */
+	history?: DecisionHistory;
 	onPages: (pages: number) => void;
 	onQuery: (query: string) => void;
 	onRetry: () => void;
@@ -148,8 +158,8 @@ export function SidebarModePanel(
 }
 
 /**
- * The list's own filter, a field apart from the documents' search (⌘K), which narrows the open
- * decisions as it is typed. Escape clears it.
+ * The list's own search, a field apart from the documents' search (⌘K), which narrows the open
+ * decisions as it is typed and finds past ones too. Escape clears it.
  */
 export function DecisionFilter(
 	{ onQuery, query }: { onQuery: (query: string) => void; query: string },
@@ -158,7 +168,7 @@ export function DecisionFilter(
 		<label className="decisions-filter">
 			<SearchIcon aria-hidden="true" size={12} />
 			<input
-				aria-label="Filter decisions"
+				aria-label="Search decisions"
 				autoComplete="off"
 				className="field"
 				enterKeyHint="search"
@@ -169,7 +179,7 @@ export function DecisionFilter(
 					event.stopPropagation();
 					onQuery("");
 				}}
-				placeholder="Filter decisions"
+				placeholder="Search decisions"
 				type="search"
 				value={query}
 			/>
@@ -184,14 +194,135 @@ function rowLabel(card: DecisionInboxCard, title: string, unseen: boolean): stri
 	return parts.join(". ");
 }
 
+const SETTLED: Record<DecisionHistoryCard["status"], string> = {
+	answered: "Answered",
+	discarded: "Discarded",
+	cancelled: "Cancelled",
+	expired: "Expired",
+};
+
+/** What became of a past decision: its answer, or how it closed without one. */
+function pastOutcome(card: Pick<DecisionHistoryCard, "answer" | "status">): string {
+	return card.status === "answered" && card.answer !== undefined
+		? plainInlineText(card.answer)
+		: SETTLED[card.status];
+}
+
+function pastLabel(card: DecisionHistoryCard, title: string): string {
+	let outcome = card.status === "answered" && card.answer !== undefined
+		? `Answered: ${pastOutcome(card)}`
+		: SETTLED[card.status];
+	let parts = [title, outcome, `${card.repositoryName}, ${card.documentTitle}`];
+	if (card.questions > 1) parts.push(`${card.questions} questions`);
+	return parts.join(". ");
+}
+
 /**
- * The open decisions, newest first. Arrow keys move along the rows and show each in the inbox, as
- * K and J do there; a row opens its card on its own address.
+ * Past decisions a search found, under the open ones: each says how it closed, with the answer
+ * chosen for an answered one, and opens in its document's Decisions view.
+ */
+function PastRows(
+	{ follow, found, history, now }: {
+		follow: (channelId: string, path: string) => (event: MouseEvent<HTMLAnchorElement>) => void;
+		/** The past decisions to list: what the search found, narrowed by the query as typed. */
+		found: readonly DecisionHistoryCard[];
+		history: DecisionHistory;
+		now: Date;
+	},
+) {
+	let headingId = useId();
+	if (history.status === "idle") return null;
+	if (found.length === 0 && history.status === "ready") return null;
+	return (
+		<section aria-labelledby={headingId} className="decision-rows-past">
+			<h2 className="project-sidebar-projects-heading decision-rows-heading" id={headingId}>
+				<span>Past decisions</span>
+			</h2>
+			{history.status === "loading" && found.length === 0 && (
+				<p className="decision-rows-status" data-loading="" role="status">
+					Searching past decisions…
+				</p>
+			)}
+			{history.status === "error" && (
+				<div className="decision-rows-status" role="status">
+					<p>Couldn't search past decisions.</p>
+					<button className="project-sidebar-load-more" onClick={history.onRetry} type="button">
+						Try again
+					</button>
+				</div>
+			)}
+			{found.length > 0 && (
+				<ul
+					aria-busy={history.status === "loading" || undefined}
+					className="decision-rows-list"
+				>
+					{found.map(card => {
+						let key = cardKey(card);
+						let title = plainInlineText(card.title);
+						let answered = card.status === "answered" && card.answer !== undefined;
+						let path = decisionInDocumentPath(card);
+						return (
+							<li key={key}>
+								<a
+									aria-label={pastLabel(card, title)}
+									className="decision-row"
+									data-decision-past={key}
+									data-status={card.status}
+									href={path}
+									onClick={follow(card.channelId, path)}
+								>
+									<span aria-hidden="true" className="decision-row-mark" />
+									<span className="decision-row-title">{title}</span>
+									<span className="decision-row-age">
+										{card.askedAt ? historyAge(card.askedAt, now) : ""}
+									</span>
+									<span className="decision-row-outcome">
+										{answered && <CheckIcon aria-hidden="true" size={12} />}
+										<span>{pastOutcome(card)}</span>
+									</span>
+									<span className="decision-row-place">
+										<span className="decision-row-project">{card.repositoryName}</span>
+										<span className="decision-row-document">{card.documentTitle}</span>
+									</span>
+									{card.questions > 1 && (
+										<span className="decision-row-count">
+											<Count appearance="quiet" typography="metadata">{card.questions}</Count>
+										</span>
+									)}
+								</a>
+							</li>
+						);
+					})}
+				</ul>
+			)}
+			{history.more && history.status === "ready" && (
+				<button
+					aria-disabled={history.moreStatus === "loading" || undefined}
+					className="decision-rows-more"
+					onClick={history.onMore}
+					type="button"
+				>
+					{history.moreStatus === "loading"
+						? "Loading past decisions…"
+						: history.moreStatus === "error"
+						? "Couldn't load more. Try again"
+						: "Show more past decisions"}
+				</button>
+			)}
+		</section>
+	);
+}
+
+/**
+ * The open decisions, newest first, and while searching the past decisions found under them.
+ * Arrow keys move along the rows and show each open one in the inbox, as K and J do there; a row
+ * opens its card on its own address, a past one in its document.
  */
 export function DecisionRows(
 	{
 		cards,
 		currentKey,
+		history,
 		id,
 		now = new Date(),
 		onOpen,
@@ -208,10 +339,15 @@ export function DecisionRows(
 		/** The rows to show: the list, filtered by the search. */
 		cards: readonly DecisionInboxCard[];
 		currentKey?: string;
+		/** Past decisions the search finds; without it a search narrows the open ones alone. */
+		history?: DecisionHistory;
 		id?: string;
 		now?: Date;
-		/** A plain press of a row; without it the link is followed as any other. */
-		onOpen?: (card: DecisionInboxCard) => void;
+		/**
+		 * A plain press of a row, with its document and the address it opens; without it the link is
+		 * followed as any other.
+		 */
+		onOpen?: (channelId: string, path: string) => void;
 		onPages: (pages: number) => void;
 		onRetry: () => void;
 		/** An arrow key moved to this row. */
@@ -231,18 +367,21 @@ export function DecisionRows(
 	let shown = shownRows(cards.length, pages, currentIndex);
 	let remaining = cards.length - shown;
 	let searching = query.trim().length > 0;
-	let follow = (card: DecisionInboxCard) => (event: MouseEvent<HTMLAnchorElement>) => {
+	let follow = (channelId: string, path: string) => (event: MouseEvent<HTMLAnchorElement>) => {
 		if (
 			!onOpen || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey
 			|| event.shiftKey || event.altKey
 		) return;
 		event.preventDefault();
-		onOpen(card);
+		onOpen(channelId, path);
 	};
 	let onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
 		if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
 		if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
-		let rows = [...list.current?.querySelectorAll<HTMLElement>("[data-decision-row]") ?? []];
+		let rows = [
+			...list.current?.querySelectorAll<HTMLElement>("[data-decision-row], [data-decision-past]")
+				?? [],
+		];
 		let at = rows.indexOf(document.activeElement as HTMLElement);
 		if (at === -1) return;
 		let next = rows[at + (event.key === "ArrowDown" ? 1 : -1)];
@@ -253,13 +392,23 @@ export function DecisionRows(
 		if (card) onStep?.(card);
 	};
 	let projects = projectCount(cards);
-	let heading = searching
+	let searched = searching ? history : undefined;
+	let past = searched ? filterCards(searched.cards, query) : [];
+	let heading = searching && total > 0
 		? `${cards.length} of ${total} match`
-		: total > 0
+		: !searching && total > 0
 		? `${total} open in ${projects} ${projects === 1 ? "project" : "projects"}`
 		: undefined;
+	let nothing = searching && cards.length === 0 && past.length === 0
+		&& (searched ? searched.status === "ready" : total > 0);
 	return (
-		<div className="decision-rows" data-placement={placement} id={id}>
+		<div
+			className="decision-rows"
+			data-placement={placement}
+			id={id}
+			onKeyDown={onKeyDown}
+			ref={list}
+		>
 			{heading
 				? (
 					<h2 className="project-sidebar-projects-heading decision-rows-heading" id={headingId}>
@@ -278,17 +427,15 @@ export function DecisionRows(
 					</button>
 				</div>
 			)}
-			{status === "ready" && total === 0 && (
+			{status === "ready" && total === 0 && !searched && (
 				<div className="decision-rows-empty">
 					<p className="decision-rows-empty-title">No open decisions</p>
 					<p>Questions waiting on an answer in any of your projects appear here, newest first.</p>
 				</div>
 			)}
-			{searching && cards.length === 0 && total > 0 && (
-				<p className="decision-rows-empty">No decisions match “{query.trim()}”</p>
-			)}
+			{nothing && <p className="decision-rows-empty">No decisions match “{query.trim()}”</p>}
 			{shown > 0 && (
-				<div aria-labelledby={headingId} onKeyDown={onKeyDown} ref={list} role="group">
+				<div aria-labelledby={headingId} role="group">
 					{dayGroups(cards.slice(0, shown), now).map(group => (
 						<div className="decision-rows-group" key={group.label}>
 							<h3 className="decision-rows-day">{group.label}</h3>
@@ -307,7 +454,7 @@ export function DecisionRows(
 												data-decision-row={key}
 												data-unseen={isUnseen || undefined}
 												href={decisionPath(card)}
-												onClick={follow(card)}
+												onClick={follow(card.channelId, decisionPath(card))}
 											>
 												<span aria-hidden="true" className="decision-row-mark" />
 												<span className="decision-row-title">{title}</span>
@@ -341,6 +488,7 @@ export function DecisionRows(
 					Show {Math.min(INBOX_ROWS_PAGE, remaining)} more
 				</button>
 			)}
+			{searched && <PastRows follow={follow} found={past} history={searched} now={now} />}
 		</div>
 	);
 }

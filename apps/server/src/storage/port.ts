@@ -45,6 +45,8 @@ import type {
 	CreateResearchWorkspaceResult,
 	CreateWebSession,
 	DecisionAnswer,
+	DecisionHistoryQuery,
+	DecisionHistoryRow,
 	DecisionInboxQuery,
 	DecisionInboxRow,
 	DecisionSeen,
@@ -295,11 +297,26 @@ export interface DecisionInboxStore {
 	/** Marks cards seen at a generation; a lower one changes nothing, a gone document is skipped. */
 	markSeen(input: DecisionSeen): Promise<void>;
 	/**
+	 * Settled cards (answered, discarded, cancelled, expired) of the listed documents in these
+	 * repositories whose title, first prompt, answer, project, document or child's parent holds
+	 * every word (`found` in `questions/decision-search.ts`), in the order of `page`: at most
+	 * `limit` after `after`.
+	 */
+	history(query: DecisionHistoryQuery): Promise<DecisionHistoryRow[]>;
+	/**
 	 * Fills again, in document id order after `after`, up to `limit` summaries an earlier release
 	 * left stale (see migration 058); `next` is where to go on, absent once none are left. Run by
 	 * the writer lease's holder. A store that derives its summaries as it reads has none to fill.
 	 */
 	backfill(after: string | undefined, limit: number): Promise<{ repaired: number; next?: string }>;
+	/**
+	 * Writes again, in document id order after `after`, up to `limit` documents' settled cards that
+	 * storage no longer knows to be true (see migration 061), as `backfill` does for open cards.
+	 */
+	backfillHistory(
+		after: string | undefined,
+		limit: number,
+	): Promise<{ repaired: number; next?: string }>;
 }
 
 /** A document's editing sessions, newest first. History is derived; nothing replays it. */

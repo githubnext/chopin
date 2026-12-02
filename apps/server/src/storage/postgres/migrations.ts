@@ -205,6 +205,10 @@ const MIGRATIONS = [{
 }, {
 	id: "060_repository_logins",
 	path: join(import.meta.dir, "migrations/060_repository_logins.sql"),
+}, {
+	// No data step: the writer lease's holder fills each document's rows after it.
+	id: "061_decision_history",
+	path: join(import.meta.dir, "migrations/061_decision_history.sql"),
 }] satisfies Migration[];
 
 /** Navigation shipped as 002 before document slugs claimed that number on main. */

@@ -1,6 +1,17 @@
+import { cardText, found, placeText, searchable } from "../../questions/decision-search";
 import { sidecarOpenCards } from "../../questions/open-cards";
+import { sidecarSettledCards } from "../../questions/settled-cards";
 
-import type { ChannelRecord, DecisionInboxQuery, DecisionInboxRow, DecisionSeen } from "../model";
+import type { SearchedDocument } from "../../questions/decision-search";
+import type {
+	ChannelRecord,
+	DecisionHistoryQuery,
+	DecisionHistoryRow,
+	DecisionInboxCursor,
+	DecisionInboxQuery,
+	DecisionInboxRow,
+	DecisionSeen,
+} from "../model";
 import type { DecisionInboxStore } from "../port";
 
 type Sources = {
@@ -9,14 +20,16 @@ type Sources = {
 	sidecar: (id: string) => unknown;
 };
 
-function after(row: DecisionInboxRow, cursor: NonNullable<DecisionInboxQuery["after"]>): boolean {
+type Ordered = { channel: { id: string }; card: { id: string; askedAt?: number } };
+
+function after(row: Ordered, cursor: DecisionInboxCursor): boolean {
 	let asked = row.card.askedAt ?? -1;
 	if (asked !== cursor.askedAt) return asked < cursor.askedAt;
 	if (row.card.id !== cursor.cardId) return row.card.id < cursor.cardId;
 	return row.channel.id < cursor.channelId;
 }
 
-function newestFirst(a: DecisionInboxRow, b: DecisionInboxRow): number {
+function newestFirst(a: Ordered, b: Ordered): number {
 	let asked = (b.card.askedAt ?? -1) - (a.card.askedAt ?? -1);
 	if (asked !== 0) return asked;
 	if (a.card.id !== b.card.id) return a.card.id < b.card.id ? 1 : -1;
@@ -28,19 +41,32 @@ export class MemoryDecisionInboxStore implements DecisionInboxStore {
 	#seen = new Map<string, number>();
 	constructor(private sources: Sources) {}
 
-	#listed(channel: ChannelRecord, repositoryIds: Set<string>): boolean {
-		if (!repositoryIds.has(channel.repositoryId) || channel.archivedAt) return false;
-		if (!channel.parentChannelId) return true;
-		let parent = this.sources.channel(channel.parentChannelId);
-		return parent?.repositoryId === channel.repositoryId && !parent.parentChannelId
-			&& !parent.archivedAt;
+	#document(channel: ChannelRecord): SearchedDocument {
+		let parent = channel.parentChannelId
+			? this.sources.channel(channel.parentChannelId) ?? null
+			: undefined;
+		return {
+			repositoryId: channel.repositoryId,
+			archived: !!channel.archivedAt,
+			...(parent === undefined ? {} : {
+				parent: parent && {
+					repositoryId: parent.repositoryId,
+					archived: !!parent.archivedAt,
+					child: !!parent.parentChannelId,
+				},
+			}),
+		};
 	}
 
-	#rows(userId: string, channel: ChannelRecord): DecisionInboxRow[] {
+	#listed(channel: ChannelRecord, repositoryIds: string[]): boolean {
+		return searchable(this.#document(channel), repositoryIds);
+	}
+
+	#place(channel: ChannelRecord): Omit<DecisionInboxRow, "card" | "seen"> {
 		let parent = channel.parentChannelId
 			? this.sources.channel(channel.parentChannelId)
 			: undefined;
-		return sidecarOpenCards(this.sources.sidecar(channel.id)).map(card => ({
+		return {
 			channel: {
 				id: channel.id,
 				repositoryId: channel.repositoryId,
@@ -52,15 +78,21 @@ export class MemoryDecisionInboxStore implements DecisionInboxStore {
 				revision: channel.revision,
 			},
 			...(parent ? { parent: { id: parent.id, title: parent.title, slug: parent.slug } } : {}),
+		};
+	}
+
+	#rows(userId: string, channel: ChannelRecord): DecisionInboxRow[] {
+		let place = this.#place(channel);
+		return sidecarOpenCards(this.sources.sidecar(channel.id)).map(card => ({
+			...place,
 			card,
 			seen: (this.#seen.get(`${userId}\0${channel.id}\0${card.id}`) ?? 0) >= card.generation,
 		}));
 	}
 
 	async page(query: DecisionInboxQuery) {
-		let repositories = new Set(query.repositoryIds);
 		let listed = [...this.sources.channels()]
-			.filter(channel => this.#listed(channel, repositories))
+			.filter(channel => this.#listed(channel, query.repositoryIds))
 			.flatMap(channel => this.#rows(query.userId, channel))
 			.sort(newestFirst);
 		let cursor = query.after;
@@ -70,8 +102,24 @@ export class MemoryDecisionInboxStore implements DecisionInboxStore {
 
 	async document(userId: string, channelId: string, repositoryIds: string[]) {
 		let channel = this.sources.channel(channelId);
-		if (!channel || !this.#listed(channel, new Set(repositoryIds))) return undefined;
+		if (!channel || !this.#listed(channel, repositoryIds)) return undefined;
 		return { revision: channel.revision, cards: this.#rows(userId, channel) };
+	}
+
+	async history(query: DecisionHistoryQuery) {
+		let rows: DecisionHistoryRow[] = [];
+		for (let channel of this.sources.channels()) {
+			let document = this.#document(channel);
+			let place = this.#place(channel);
+			let where = placeText({ ...place.channel, parentTitle: place.parent?.title });
+			for (let card of sidecarSettledCards(this.sources.sidecar(channel.id))) {
+				let text = `${cardText(card)}\n${where}`;
+				if (found(document, text, query.repositoryIds, query.words)) rows.push({ ...place, card });
+			}
+		}
+		rows.sort(newestFirst);
+		let cursor = query.after;
+		return (cursor ? rows.filter(row => after(row, cursor)) : rows).slice(0, query.limit);
 	}
 
 	async markSeen(input: DecisionSeen) {
@@ -83,6 +131,10 @@ export class MemoryDecisionInboxStore implements DecisionInboxStore {
 	}
 
 	async backfill() {
+		return { repaired: 0 };
+	}
+
+	async backfillHistory() {
 		return { repaired: 0 };
 	}
 

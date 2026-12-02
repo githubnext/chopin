@@ -17,6 +17,11 @@
  * - `POST /api/decisions/<channelId>/<cardId>/answer` takes a `DecisionInboxAnswer` and answers a
  *   `DecisionInboxAnswered`, or a `DecisionInboxRefusal` (400 or 409).
  * - `POST /api/decisions/seen` takes a `DecisionInboxSeen` and answers 204.
+ * - `GET /api/decisions/history?q=…[&cursor=…]` answers a `DecisionHistoryPage`: the settled
+ *   decisions (answered, discarded, cancelled, expired) of the same documents whose title, first
+ *   prompt, answer, project or document holds every word of `q`, newest asked first, a page at a
+ *   time. `q` holds at most `DECISION_SEARCH_LIMIT` characters and `DECISION_SEARCH_WORDS` words;
+ *   a longer one is refused (400).
  *
  * Reading or answering a card joins no document and starts no Planner. A saved answer reaches the
  * document's Planner as a Save in the document does.
@@ -29,6 +34,13 @@ export const DECISION_INBOX_PAGE = 500;
 
 /** Seen marks one request may carry at most. */
 export const DECISION_INBOX_SEEN_LIMIT = 100;
+
+/** Settled decisions one page of a search holds at most. */
+export const DECISION_HISTORY_PAGE = 25;
+
+/** Characters, and words, one search may hold. */
+export const DECISION_SEARCH_LIMIT = 200;
+export const DECISION_SEARCH_WORDS = 10;
 
 /** One open decision card, as the inbox lists it. */
 export type DecisionInboxCard = {
@@ -182,6 +194,45 @@ export type DecisionInboxRefusal =
 	| { ok: false; code: "unknown-decision" }
 	| { ok: false; code: "document-unavailable" }
 	| { ok: false; code: "invalid-answer"; message: string };
+
+/** A settled decision a search found, opened in its document's Decisions view. */
+export type DecisionHistoryCard = {
+	id: string;
+	channelId: string;
+	documentTitle: string;
+	/** The document's path in the app, a child's under its parent's. */
+	path: string;
+	parent?: { channelId: string; title: string };
+	repositoryId: string;
+	repositoryOwner: string;
+	repositoryName: string;
+	/** The first question's header, else its prompt. */
+	title: string;
+	/** The first question's prompt. */
+	prompt: string;
+	questions: number;
+	status: "answered" | "discarded" | "cancelled" | "expired";
+	/** The first question's chosen answer, for an answered decision. */
+	answer?: string;
+	/** When it was asked, as an ISO 8601 time. Decisions asked before Chopin kept it have none. */
+	askedAt?: string;
+	origin: "planner" | "conversation" | "human";
+	askedBy?: string;
+};
+
+/**
+ * Settled decisions a search found, in the open list's order: newest asked first, those with no
+ * `askedAt` last, ties by decision id, then document id, both descending.
+ */
+export type DecisionHistoryPage = {
+	cards: DecisionHistoryCard[];
+	/** Pass as `cursor`, with the same `q`, for the next page; absent on the last. */
+	next?: string;
+	/** Sidebar repositories GitHub could not be asked about just now; their decisions are left out. */
+	unavailable: string[];
+	/** Sidebar repositories GitHub refused to show the person just now; their decisions are left out. */
+	refused: string[];
+};
 
 /** Cards the person has seen, each at the generation shown. */
 export type DecisionInboxSeen = {

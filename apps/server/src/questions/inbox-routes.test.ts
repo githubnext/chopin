@@ -8,7 +8,11 @@ import { Router } from "../http/router";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { registerDecisionInboxRoutes } from "./inbox-routes";
 
-import type { DecisionInboxDocument, DecisionInboxPage } from "@chopin/protocol/decision-inbox";
+import type {
+	DecisionHistoryPage,
+	DecisionInboxDocument,
+	DecisionInboxPage,
+} from "@chopin/protocol/decision-inbox";
 import type { HostedAuth } from "../auth/routes";
 import type {
 	GitHub,
@@ -84,7 +88,7 @@ function repository(id: string, name: string, access: "pull" | "push" = "push"):
 	};
 }
 
-type Card = { id: string; askedAt?: number; status?: string; history?: number };
+type Card = { id: string; askedAt?: number; status?: string; history?: number; answer?: string };
 
 function definition(id: string): JsonValue {
 	return {
@@ -105,6 +109,7 @@ function sidecar(...cards: Card[]): JsonValue {
 			status: card.status ?? "open",
 			origin: "planner",
 			...(card.askedAt !== undefined ? { askedAt: card.askedAt } : {}),
+			...(card.answer !== undefined ? { answers: { [`${card.id}-q`]: card.answer } } : {}),
 			history: Array.from({ length: card.history ?? 0 }, () => ({
 				choices: [],
 				owner: "ana",
@@ -281,6 +286,7 @@ describe("decisions inbox routes", () => {
 			let request of [
 				new Request(`${ORIGIN}/api/decisions`),
 				new Request(`${ORIGIN}/api/decisions/00000000-0000-4000-8000-000000000000/card`),
+				new Request(`${ORIGIN}/api/decisions/history?q=what`),
 				new Request(`${ORIGIN}/api/decisions/seen`, {
 					method: "POST",
 					headers: { origin: ORIGIN },
@@ -388,6 +394,159 @@ describe("decisions inbox routes", () => {
 
 		expect((await context.send("/api/decisions?cursor=nope!"))?.status).toBe(400);
 		expect((await context.send(`/api/decisions?cursor=${first.next}&channel=x`))?.status).toBe(400);
+	});
+
+	it("finds settled decisions of the sidebar's readable projects only, each with its status", async () => {
+		let context = await sidebar();
+		let settled = await context.document({
+			repositoryId: "R_push",
+			name: "push",
+			title: "Settled",
+			cards: [
+				{ id: "s-answered", askedAt: 500, status: "answered", answer: "Weekly releases" },
+				{ id: "s-discarded", askedAt: 400, status: "discarded" },
+				{ id: "s-cancelled", status: "cancelled" },
+				{ id: "s-open", askedAt: 900 },
+			],
+		});
+		let settledChild = await context.document({
+			repositoryId: "R_push",
+			name: "push",
+			title: "Settled child",
+			parent: context.root.id,
+			cards: [{ id: "k-expired", askedAt: 450, status: "expired" }],
+		});
+		await context.document({
+			repositoryId: "R_read",
+			name: "read",
+			title: "Read only, settled",
+			cards: [{ id: "r-answered", askedAt: 300, status: "answered", answer: "Monthly" }],
+		});
+		await context.project("R_denied", "denied");
+		context.github.repositories.set("octo-org/denied", repository("R_other", "denied"));
+		await context.project("R_down", "down");
+		context.github.repositories.set("octo-org/down", new GitHubError("rate limited", 429));
+		for (let [repositoryId, name] of [["R_denied", "denied"], ["R_down", "down"]]) {
+			await context.document({
+				repositoryId: repositoryId!,
+				name: name!,
+				title: `Hidden ${name}`,
+				cards: [{ id: `x-${name}`, askedAt: 900, status: "answered", answer: "Weekly" }],
+			});
+		}
+		await context.document({
+			repositoryId: "R_elsewhere",
+			name: "elsewhere",
+			title: "Not in the sidebar",
+			cards: [{ id: "x-elsewhere", askedAt: 900, status: "answered", answer: "Weekly" }],
+		});
+		context.github.repositories.set("octo-org/elsewhere", repository("R_elsewhere", "elsewhere"));
+		let archived = await context.document({
+			repositoryId: "R_push",
+			name: "push",
+			title: "Archived",
+			cards: [{ id: "x-archived", askedAt: 900, status: "answered", answer: "Weekly" }],
+		});
+		await context.storage.channels.archive({ id: archived.id, now: NOW, lease: context.lease });
+
+		let search = async (q: string) => {
+			let response = await context.send(`/api/decisions/history?q=${encodeURIComponent(q)}`);
+			expect(response?.status).toBe(200);
+			return await response!.json() as DecisionHistoryPage;
+		};
+		let all = await search("WHAT");
+		expect(all.cards.map(card => `${card.documentTitle}/${card.id}`)).toEqual([
+			"Settled/s-answered",
+			"Settled child/k-expired",
+			"Settled/s-discarded",
+			"Read only, settled/r-answered",
+			"Settled/s-cancelled",
+		]);
+		expect(all.next).toBeUndefined();
+		expect(all.unavailable).toEqual(["R_down"]);
+		expect(all.refused).toEqual(["R_denied"]);
+		expect(all.cards[0]).toEqual({
+			id: "s-answered",
+			channelId: settled.id,
+			documentTitle: "Settled",
+			path: `/documents/octo-org/push/${settled.slug}`,
+			repositoryId: "R_push",
+			repositoryOwner: "octo-org",
+			repositoryName: "push",
+			title: "s-answered header",
+			prompt: "What about s-answered?",
+			questions: 1,
+			status: "answered",
+			answer: "Weekly releases",
+			askedAt: new Date(500_000).toISOString(),
+			origin: "planner",
+		});
+		expect(all.cards[1]).toMatchObject({
+			status: "expired",
+			path: `/documents/octo-org/push/${context.root.slug}/children/${settledChild.slug}`,
+			parent: { channelId: context.root.id, title: "Root" },
+		});
+		expect(all.cards[1]).not.toHaveProperty("answer");
+		expect(all.cards[4]).not.toHaveProperty("askedAt");
+
+		// Every word, in the answer, the project and the document; only what GitHub lets them read.
+		expect((await search("weekly")).cards.map(card => card.id)).toEqual(["s-answered"]);
+		expect((await search("read monthly")).cards.map(card => card.id)).toEqual(["r-answered"]);
+		expect((await search("weekly read")).cards).toEqual([]);
+
+		// Once GitHub refuses a project, a search no longer reaches its decisions.
+		context.github.repositories.set("octo-org/read", new GitHubError("Not Found", 404));
+		let refused = await search("monthly");
+		expect(refused.cards).toEqual([]);
+		expect(refused.refused).toEqual(["R_read", "R_denied"]);
+	});
+
+	it("pages a search with a cursor, and refuses a search it cannot run", async () => {
+		let context = await setup();
+		await context.project("R_push", "push");
+		context.github.repositories.set("octo-org/push", repository("R_push", "push"));
+		let cards = Array.from({ length: 30 }, (_, index) => ({
+			id: `card-${String(index).padStart(2, "0")}`,
+			askedAt: 1_000 + Math.floor(index / 2),
+			status: "answered",
+			answer: "Yes",
+		}));
+		await context.document({ repositoryId: "R_push", name: "push", title: "Many", cards });
+		let search = async (path: string) => {
+			let response = await context.send(path);
+			expect(response?.status).toBe(200);
+			return await response!.json() as DecisionHistoryPage;
+		};
+
+		let first = await search("/api/decisions/history?q=yes");
+		expect(first.cards).toHaveLength(25);
+		expect(first.cards[0]?.id).toBe("card-29");
+		expect(first.next).toBeString();
+		let second = await search(
+			`/api/decisions/history?q=yes&cursor=${encodeURIComponent(first.next!)}`,
+		);
+		expect(second.cards.map(card => card.id)).toEqual([
+			"card-04",
+			"card-03",
+			"card-02",
+			"card-01",
+			"card-00",
+		]);
+		expect(second.next).toBeUndefined();
+
+		for (
+			let path of [
+				"/api/decisions/history",
+				"/api/decisions/history?q=",
+				"/api/decisions/history?q=%20%20",
+				`/api/decisions/history?q=${"a".repeat(201)}`,
+				`/api/decisions/history?q=${Array.from({ length: 11 }, (_, i) => `w${i}`).join("+")}`,
+				"/api/decisions/history?q=yes&q=no",
+				"/api/decisions/history?q=yes&cursor=nope!",
+			]
+		) {
+			expect({ path, status: (await context.send(path))?.status }).toEqual({ path, status: 400 });
+		}
 	});
 
 	it("reads one document's cards, and none of a document it does not list", async () => {

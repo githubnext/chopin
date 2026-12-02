@@ -12,7 +12,8 @@ import {
 import { cardKey, compareCards } from "./inbox-model";
 
 import type { ComponentProps } from "react";
-import type { DecisionInboxCard } from "@chopin/protocol/decision-inbox";
+import type { DecisionHistoryCard, DecisionInboxCard } from "@chopin/protocol/decision-inbox";
+import type { DecisionHistory } from "./use-decision-history";
 
 const NOW = new Date(2026, 10, 30, 15, 0, 0);
 
@@ -127,13 +128,13 @@ describe("the switch", () => {
 	});
 });
 
-describe("filter decisions", () => {
+describe("search decisions", () => {
 	test("is a field of its own that holds the query, apart from document search", () => {
 		let html = renderToStaticMarkup(
 			createElement(DecisionFilter, { onQuery: () => {}, query: "cart" }),
 		);
 		expect(html).toMatch(
-			/<input[^>]*aria-label="Filter decisions"[^>]*placeholder="Filter decisions"[^>]*type="search"[^>]*value="cart"/,
+			/<input[^>]*aria-label="Search decisions"[^>]*placeholder="Search decisions"[^>]*type="search"[^>]*value="cart"/,
 		);
 		// ⌘K stays the documents' search: the field claims no chord.
 		expect(html).not.toMatch(/⌘|Ctrl|<kbd/);
@@ -209,5 +210,105 @@ describe("the list", () => {
 	test("a search says how many of the open cards match", () => {
 		expect(text(rows({ cards: cards.slice(0, 2), query: "title", total: 5 })))
 			.toContain("2 of 5 match");
+	});
+});
+
+function past(id: string, overrides: Partial<DecisionHistoryCard> = {}): DecisionHistoryCard {
+	return {
+		id,
+		channelId: "doc-r",
+		documentTitle: "Release plan",
+		path: "/documents/octo-org/score/release-plan",
+		repositoryId: "R_score",
+		repositoryOwner: "octo-org",
+		repositoryName: "score",
+		title: `Past ${id}`,
+		prompt: `Prompt ${id}`,
+		questions: 1,
+		status: "answered",
+		answer: "Weekly",
+		origin: "planner",
+		...overrides,
+	};
+}
+
+function found(
+	cards: DecisionHistoryCard[],
+	overrides: Partial<DecisionHistory> = {},
+): DecisionHistory {
+	return {
+		status: "ready",
+		cards,
+		more: false,
+		moreStatus: "idle",
+		onMore: () => {},
+		onRetry: () => {},
+		...overrides,
+	};
+}
+
+describe("past decisions in a search", () => {
+	let settled = [
+		past("cadence", { askedAt: ago(60 * 24 * 3), questions: 2 }),
+		past("names", { status: "discarded", answer: undefined, title: "Weekly names" }),
+		past("tokens", { status: "expired", answer: undefined, title: "Weekly tokens" }),
+	];
+
+	test("are listed under the open matches, each with its answer or how it closed", () => {
+		let html = rows({
+			cards: [card("open", { title: "Weekly sync" })],
+			history: found(settled),
+			query: "weekly",
+			total: 3,
+		});
+		let shown = text(html);
+		expect(shown).toContain("1 of 3 match");
+		expect(shown.indexOf("Title open")).toBe(-1);
+		expect(shown.indexOf("Weekly sync")).toBeLessThan(shown.indexOf("Past decisions"));
+		expect(shown).toContain("Past decisions Past cadence 3d Weekly score Release plan 2");
+		expect(shown).toContain("Weekly names Discarded score Release plan");
+		expect(shown).toContain("Weekly tokens Expired score Release plan");
+		// Each opens in its document's Decisions view, and says what it is to a screen reader.
+		expect(html).toContain('href="/documents/octo-org/score/release-plan?decision=cadence"');
+		expect(html).toContain(
+			'aria-label="Past cadence. Answered: Weekly. score, Release plan. 2 questions"',
+		);
+		expect(html).toContain('aria-label="Weekly names. Discarded. score, Release plan"');
+		expect(html.match(/data-decision-past=/g)).toHaveLength(3);
+		// The answer carries the hover card's check; a decision closed without one carries none.
+		expect(html.match(/decision-row-outcome"><[a-z]+ [^>]*data-nucleo-icon/g)).toHaveLength(1);
+	});
+
+	test("are narrowed as the query is typed, before the search answers", () => {
+		let shown = text(rows({ cards: [], history: found(settled), query: "names", total: 3 }));
+		expect(shown).toContain("Weekly names");
+		expect(shown).not.toContain("Past cadence");
+	});
+
+	test("say they are being searched, failed, or found nothing, and show more on request", () => {
+		let searching = text(
+			rows({ cards: [], history: found([], { status: "loading" }), query: "x", total: 3 }),
+		);
+		expect(searching).toContain("Searching past decisions…");
+		expect(searching).not.toContain("No decisions match");
+		let failed = text(
+			rows({ cards: [], history: found([], { status: "error" }), query: "x", total: 3 }),
+		);
+		expect(failed).toContain("Couldn't search past decisions. Try again");
+		let none = text(rows({ cards: [], history: found([]), query: "x", total: 3 }));
+		expect(none).toContain("No decisions match “x”");
+		expect(none).not.toContain("Past decisions");
+		let more = text(rows({ cards: [], history: found(settled, { more: true }), query: "w" }));
+		expect(more).toContain("Show more past decisions");
+	});
+
+	test("are searched even with no open decisions, and are not shown without a search", () => {
+		let shown = text(rows({ cards: [], history: found(settled), query: "weekly" }));
+		expect(shown).not.toContain("No open decisions");
+		expect(shown).not.toContain("match");
+		expect(shown).toContain("Past decisions");
+		let idle = text(rows({ cards: [], history: found(settled) }));
+		expect(idle).toContain("No open decisions");
+		expect(idle).not.toContain("Past decisions");
 	});
 });

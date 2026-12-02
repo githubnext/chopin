@@ -6,6 +6,7 @@
 import { ApiError, response } from "../api";
 
 import type {
+	DecisionHistoryPage,
 	DecisionInboxAnswer,
 	DecisionInboxAnswered,
 	DecisionInboxCard,
@@ -45,6 +46,17 @@ export async function inboxCards(
 		cursor = page.next;
 	} while (cursor);
 	return { cards, refused: [...refused], unavailable: [...unavailable] };
+}
+
+/** A page of the settled decisions holding every word of the query, after `cursor` if given. */
+export function historyPage(
+	query: string,
+	cursor?: string,
+	signal?: AbortSignal,
+): Promise<DecisionHistoryPage> {
+	let params = new URLSearchParams({ q: query });
+	if (cursor) params.set("cursor", cursor);
+	return response(`/api/decisions/history?${params}`, { signal });
 }
 
 /** One document's open cards, read again after the sidebar socket says they changed. */

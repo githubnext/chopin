@@ -2,6 +2,7 @@ import type { ResourceLimits, ResourcesReport } from "@chopin/protocol/connector
 import { StorageError } from "./errors";
 
 import type { OpenCard } from "../questions/open-cards";
+import type { SettledCard } from "../questions/settled-cards";
 
 /** Values storage adapters may persist without knowing their domain schema. */
 export type JsonValue =
@@ -126,6 +127,17 @@ export type DecisionInboxRow = {
 export type DecisionInboxQuery = {
 	userId: string;
 	repositoryIds: string[];
+	limit: number;
+	after?: DecisionInboxCursor;
+};
+
+/** One settled card of a searchable document that a search found, with its document. */
+export type DecisionHistoryRow = Omit<DecisionInboxRow, "card" | "seen"> & { card: SettledCard };
+
+export type DecisionHistoryQuery = {
+	repositoryIds: string[];
+	/** Lowercased words (`searchWords`), each of which a card or its place must hold. */
+	words: string[];
 	limit: number;
 	after?: DecisionInboxCursor;
 };
