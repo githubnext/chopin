@@ -1306,7 +1306,8 @@ export type StoredRepositoryLogin = {
 	ciphertext: Uint8Array;
 	/** Counts changes from 1: a change is kept only over the revision it read. */
 	revision: number;
-	state: "live" | "dropping";
+	/** `withdrawn`: Chopin stopped running its Planner on its machine, and its role is gone. */
+	state: "live" | "dropping" | "withdrawn";
 	expiresAt: Date;
 	createdAt: Date;
 };

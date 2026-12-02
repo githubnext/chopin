@@ -76,8 +76,11 @@ export function repositoryLoginContract(name: string, factory: StorageFactory) {
 				expect(await storage.repositoryLogins.put(bound, 2)).toBe(true);
 				expect(await storage.repositoryLogins.bySlot(first.key)).toBeUndefined();
 				expect(await storage.repositoryLogins.bySlot(bound.key)).toEqual(bound);
+				let withdrawn = { ...bound, revision: 4, state: "withdrawn" as const };
+				expect(await storage.repositoryLogins.put(withdrawn, 3)).toBe(true);
+				expect(await storage.repositoryLogins.get(first.role)).toEqual(withdrawn);
 				expect(await storage.repositoryLogins.delete(first.role, 2)).toBe(false);
-				expect(await storage.repositoryLogins.delete(first.role, 3)).toBe(true);
+				expect(await storage.repositoryLogins.delete(first.role, 4)).toBe(true);
 				expect(await storage.repositoryLogins.get(first.role)).toBeUndefined();
 			} finally {
 				await storage.close();

@@ -2415,10 +2415,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			}
 			let channel = await auth.storage.channels.get(issued.channelId);
 			if (!channel || channel.archivedAt) fail("not-found");
+			let documentId = channel.id;
 			return {
 				machineId: machine.id,
 				repositoryId: channel.repositoryId,
-				slot: { kind: "planner", documentId: channel.id },
+				slot: { kind: "planner", documentId },
+				// The same check again, at the moment a login Chopin withdrew would come back: a credential
+				// withdrawn with it is gone by then, and one issued since names this machine and document.
+				current: async () => {
+					let now = await mcpSources.plannerCredential(credentialDigest(asked.planner));
+					if (now?.machineId !== machine.id || now.channelId !== documentId) return false;
+					let document = await auth.storage.channels.get(documentId);
+					return !!document && !document.archivedAt;
+				},
 			};
 		}
 		if ("run" in asked) {
