@@ -32,6 +32,16 @@ import type { StorageOpenContext } from "@bastani/atomic/storage";
 
 let database = process.env.TEST_DATABASE_URL;
 
+/** `work`, or a refusal naming it as hung, once `ms` pass. */
+function within<T>(work: Promise<T>, ms = 20_000) {
+	return Promise.race([
+		work,
+		Bun.sleep(ms).then(() => {
+			throw new Error("hung");
+		}),
+	]);
+}
+
 function inAWhile() {
 	return new Date(Date.now() + 30 * 60_000);
 }
@@ -382,6 +392,110 @@ if (!database) {
 			`;
 			expect(gone!.count).toBe(0);
 		});
+
+		test(
+			"makes a repository's database again while another process gives its launches logins, never hanging",
+			async () => {
+				let other = new PostgresMachineStoreServer(admin);
+				try {
+					for (let trial = 0; trial < 4; trial++) {
+						let repository = newRepository();
+						await server.provisionRepository(repository);
+						// As after a restart: one process makes it again, another gives a launch its login.
+						let logins = [repositoryLoginName(repository), repositoryLoginName(repository)];
+						await within(Promise.all([
+							server.provisionRepository(repository),
+							...logins.map(login =>
+								other.ensureLogin(repository, login, newStorePassword(), inAWhile())
+							),
+						]));
+						await within(Promise.all(logins.map(login => other.dropLogin(login))));
+					}
+				} finally {
+					await other.close();
+				}
+			},
+			120_000,
+		);
+
+		test(
+			"makes a repository's database while the same process gives its launches logins, never hanging",
+			async () => {
+				let one = new PostgresMachineStoreServer(admin);
+				try {
+					for (let trial = 0; trial < 4; trial++) {
+						let repository = newRepository();
+						await one.provisionRepository(repository);
+						let logins = [repositoryLoginName(repository), repositoryLoginName(repository)];
+						await within(Promise.all([
+							one.provisionRepository(repository),
+							...logins.map(login =>
+								one.ensureLogin(repository, login, newStorePassword(), inAWhile())
+							),
+						]));
+						await within(Promise.all(logins.map(login => one.dropLogin(login))));
+					}
+				} finally {
+					await one.close();
+				}
+			},
+			120_000,
+		);
+
+		test("drops a login whatever a machine's own database granted it", async () => {
+			let machineRole = newRole();
+			let machinePassword = newStorePassword();
+			await server.provision(machineRole, machinePassword);
+			let repository = newRepository();
+			await server.provisionRepository(repository);
+			let login = repositoryLoginName(repository);
+			await server.ensureLogin(repository, login, newStorePassword(), inAWhile());
+			let machine = asRole(machineRole, machinePassword);
+			try {
+				await machine.unsafe(`GRANT USAGE ON SCHEMA atomic TO "${login}"`);
+			} finally {
+				await machine.close();
+			}
+			await server.dropLogin(login);
+			let [gone] = await sql<{ count: number }[]>`
+				SELECT count(*)::int AS count FROM pg_roles WHERE rolname = ${login}
+			`;
+			expect(gone!.count).toBe(0);
+		});
+
+		test(
+			"drops logins at once, from two processes, that hold something in the same database",
+			async () => {
+				let other = new PostgresMachineStoreServer(admin);
+				try {
+					for (let trial = 0; trial < 5; trial++) {
+						let a = newRepository();
+						let b = newRepository();
+						await server.provisionRepository(a);
+						await server.provisionRepository(b);
+						let granting = { login: repositoryLoginName(a), password: newStorePassword() };
+						await server.ensureLogin(a, granting.login, granting.password, inAWhile());
+						let logins = [repositoryLoginName(b), repositoryLoginName(b)];
+						for (let login of logins) {
+							await server.ensureLogin(b, login, newStorePassword(), inAWhile());
+						}
+						let client = asRole(granting.login, granting.password, a);
+						try {
+							for (let login of logins) {
+								await client.unsafe(`GRANT USAGE ON SCHEMA atomic TO "${login}"`);
+							}
+						} finally {
+							await client.close();
+						}
+						await within(Promise.all([server.dropLogin(logins[0]!), other.dropLogin(logins[1]!)]));
+						await server.dropLogin(granting.login);
+					}
+				} finally {
+					await other.close();
+				}
+			},
+			120_000,
+		);
 
 		test("won't use a repository's name another role or database already has", async () => {
 			let repository = newRepository();
