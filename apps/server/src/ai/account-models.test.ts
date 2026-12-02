@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it } from "bun:test";
 
-import { ACCOUNT_MODELS_FRESH_MS, accountCatalog, accountModels } from "./account-models";
+import {
+	ACCOUNT_MODELS_FRESH_MS,
+	accountCatalog,
+	accountModels,
+	offersModel,
+} from "./account-models";
 
 import type { AccountModelSources } from "./account-models";
 import type { HeldCatalog } from "./model-catalog";
@@ -268,5 +273,28 @@ describe("the list held for each person", () => {
 	it("is none, and kept as none, where the person can use nothing Chopin can list", async () => {
 		let world = held({ sources: async () => ({ providers: [] }) });
 		expect(await world.models.read("U_mona", 5_000)).toBeUndefined();
+	});
+});
+
+describe("whether a person's list offers a turn's model", () => {
+	let listed = {
+		models: [
+			{ id: "github-copilot/gpt-6.1-sol", name: "GPT-6.1 Sol" },
+			{ id: "openai/gpt-6.1", name: "GPT-6.1" },
+		],
+	};
+
+	it("offers a model it lists", () => {
+		expect(offersModel(listed, "github-copilot/gpt-6.1-sol")).toBe(true);
+	});
+
+	it("doesn't offer a model of a provider it lists others of, as a plan that leaves it out", () => {
+		expect(offersModel(listed, "github-copilot/claude-opus-5.5")).toBe(false);
+	});
+
+	it("can't tell for a provider it lists nothing of, nor without a list", () => {
+		expect(offersModel(listed, "anthropic/claude-opus-5.5")).toBeUndefined();
+		expect(offersModel(listed, "large")).toBeUndefined();
+		expect(offersModel(undefined, "github-copilot/gpt-6.1-sol")).toBeUndefined();
 	});
 });

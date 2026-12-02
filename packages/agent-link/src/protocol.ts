@@ -94,8 +94,10 @@ export const AGENT_FEATURES = {
 	sessionChoice: "session-choice",
 	/**
 	 * `start` and `fork` carry `ai`: what the session's runner is handed for the models it calls,
-	 * in place of any key or sign-in of its own, and an `ai` message replaces it whenever it changes
-	 * (the person connected or removed a provider, or the launch was renewed before its deadline). A
+	 * in place of any key or sign-in of its own, for the person who caused the session's turn, and
+	 * an `ai` message replaces it whenever it changes (the person connected or removed a provider,
+	 * the launch was renewed before its deadline, or the next turn was caused by another person,
+	 * whose grants arrive before that `turn` and whose predecessor's have already ended). A
 	 * runner sends each provider's requests to its `baseUrl` with its `placeholder` as the key, and
 	 * adds the launch's own credential in `AI_LAUNCH_HEADER` itself, never handing it to the agent's
 	 * tools. Without the feature neither message has the field and no `ai` message is sent: the
@@ -128,7 +130,7 @@ export const AGENT_FEATURES = {
 	/**
 	 * With `ai-credentials`: each provider of a grant, in `start`, `fork`, `ai` and `ai-catalog`,
 	 * carries `account`, an opaque id of the person's connection of that provider. It is no
-	 * credential, and none can be recovered from it. For the person the link acts for, two providers
+	 * credential, and none can be recovered from it. For one person, two providers
 	 * with the same `provider` and `account` are the same connection: the id stays the same across
 	 * launches, renewals, links, machines, and restarts and redeploys of the same Chopin, and is new
 	 * once the person connects, replaces or removes that provider. GitHub Copilot through the
@@ -513,8 +515,8 @@ const adoptedTurns = z.array(z.strictObject({
 const variable = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,127}$/);
 
 /**
- * With `ai-credentials`: what a session's runner is handed for one launch, for the person the
- * Planner runs for. `launch` is the launch's own credential and `expiresAt` its deadline in
+ * With `ai-credentials`: what a session's runner is handed for one launch, for the person who
+ * caused the turn it runs (a link's catalog launch: the person the link acts for). `launch` is the launch's own credential and `expiresAt` its deadline in
  * milliseconds since the epoch; both are present exactly when `providers` is not empty. Each of
  * `providers` is one model provider: its `baseUrl` on Chopin's credential proxy, the `placeholder`
  * that stands in for the person's key there, the environment variable (`keyVariable`) agents read

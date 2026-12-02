@@ -30,8 +30,15 @@ export function staleReadyNotice(channelId: string, revision: number): string {
 	return `plan-state-wake:${channelId}:${revision}`;
 }
 
-/** The Planner turn for `plan` now, or none once its plan isn't a ready plan changed since. */
-export function staleReadyTurn(channelId: string, plan: Plan): Instruction | undefined {
+/**
+ * The Planner turn for `plan` now, or none once its plan isn't a ready plan changed since. It runs
+ * on the AI accounts of `by`, whose edit changed the plan, where that is known.
+ */
+export function staleReadyTurn(
+	channelId: string,
+	plan: Plan,
+	by?: string,
+): Instruction | undefined {
 	let state = plan.planState;
 	if (!changedSinceReady(state, plan.revision)) return undefined;
 	let revision = plan.revision;
@@ -42,6 +49,7 @@ export function staleReadyTurn(channelId: string, plan: Plan): Instruction | und
 		about: {
 			notice: staleReadyNotice(channelId, revision),
 			spent: () => !changedSinceReady(plan.planState, plan.revision),
+			...(by ? { payerId: by } : {}),
 		},
 	};
 }
@@ -77,6 +85,8 @@ export class StaleReadyWake {
 	#pending = new Map<string, () => void>();
 	/** The revision each document's Planner was last asked to check, and when. */
 	#woken = new Map<string, { revision: number; at: number }>();
+	/** Who made each document's latest edit: the check runs on their AI accounts. */
+	#by = new Map<string, string>();
 	#closed = false;
 
 	constructor(options: StaleReadyWakeOptions) {
@@ -86,6 +96,7 @@ export class StaleReadyWake {
 	/** A committed edit: a person's schedules a check once edits stop. */
 	schedule(target: DocumentTarget): void {
 		if (this.#closed || target.author === undefined) return;
+		this.#by.set(target.channelId, target.author);
 		this.#later(target.channelId, this.#options.debounceMs ?? 30_000);
 	}
 
@@ -104,6 +115,7 @@ export class StaleReadyWake {
 		this.#pending.get(channelId)?.();
 		this.#pending.delete(channelId);
 		this.#woken.delete(channelId);
+		this.#by.delete(channelId);
 	}
 
 	close(): void {
@@ -144,7 +156,11 @@ export class StaleReadyWake {
 		}
 		this.#woken.set(channelId, { revision: read.revision, at: now });
 		this.#options.changed?.(channelId);
-		let started = await this.#options.start(channelId, plan => staleReadyTurn(channelId, plan));
+		let by = this.#by.get(channelId);
+		let started = await this.#options.start(
+			channelId,
+			plan => staleReadyTurn(channelId, plan, by),
+		);
 		if (!started && this.#woken.get(channelId)?.revision === read.revision) {
 			// Nobody was asked: the plan doesn't say it is being checked, and `check` asks again
 			// once its Planner is available.

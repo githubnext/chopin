@@ -160,6 +160,25 @@ function copilotLists(list: CopilotModelList | undefined, overlay: readonly unkn
 	}
 }
 
+/**
+ * Whether a person's list (`listed`, from `accountCatalog`) offers `model`, as a remote Planner's
+ * catalog spells it (`provider/model`): yes where the list has it; no where it lists models of that
+ * provider and not this one, as a Copilot plan that leaves a model out; undefined where that can't
+ * be told, the list holding none of the provider's models (whether their launch holds the provider
+ * at all is `grantsModel`'s to say).
+ */
+export function offersModel(
+	listed: Wire.ModelCatalog | undefined,
+	model: string,
+): boolean | undefined {
+	if (!listed) return undefined;
+	if (listed.models.some(entry => entry.id === model)) return true;
+	let at = model.indexOf("/");
+	if (at < 0) return undefined;
+	let provider = model.slice(0, at);
+	return listed.models.some(entry => entry.id.startsWith(`${provider}/`)) ? false : undefined;
+}
+
 export type AccountModels = {
 	/**
 	 * The list held for `userId`: as it is while it is fresh, and while it is not yet stale as it is

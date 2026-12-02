@@ -77,7 +77,12 @@ export function handoffInstruction(plan: Plan, handoff: BuildHandoff): Instructi
 		handle: PLANNER_NAME,
 		text: handoffText(handoff),
 		said: SAID[handoff.kind],
-		about: { notice: handoffNotice(handoff), spent: () => !current() },
+		// It runs on the AI accounts of whoever started the build.
+		about: {
+			notice: handoffNotice(handoff),
+			spent: () => !current(),
+			payerId: plan.builds.at(-1)!.user,
+		},
 	};
 }
 

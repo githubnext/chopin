@@ -764,10 +764,14 @@ subprotocol stays `chopin.agent.v1`.
 
 People connect their AI accounts in Chopin once (see
 [AI credentials](hosted-agent.md#ai-credentials)). A client that offers
-`ai-credentials` runs its sessions' models on the account of the person the link
-acts for, without a key or sign-in of its own: the account that attached, which for
-a paired machine's [Planner credential](#credential) is the machine's owner. Each
-session is one launch, prepared before its `start` or `fork` and carried in `ai`:
+`ai-credentials` runs each turn's models on the accounts of the person who caused that
+turn, without a key or sign-in of its own, whoever attached the link: one machine may run
+the turns of every member of a repository, each on their own accounts (see
+[Whose account each model call runs on](hosted-agent.md#whose-account-each-model-call-runs-on)).
+Only the link's catalog launch is for the account that attached, which for a paired
+machine's [Planner credential](#credential) is the machine's owner. A session holds one
+launch at a time, prepared before its `start` or `fork` and carried in `ai`, and replaced
+by an `ai` message before a turn another person caused:
 
 ```json
 {
@@ -800,7 +804,7 @@ session is one launch, prepared before its `start` or `fork` and carried in `ai`
 - With `account-ids` too, each of `providers` also carries `account`, in `start`, `fork`, `ai`
   and `ai-catalog` alike (never in `withheld`): an opaque id of the person's connection of that
   provider, 1 to 43 characters of `A`–`Z`, `a`–`z`, `0`–`9`, `_` and `-` (Chopin sends 22). It
-  is no credential, and none can be recovered from it. For the person the link acts for, two
+  is no credential, and none can be recovered from it. For one person, two
   providers with the same `provider` and `account` are the same connection: the id stays the same
   across launches, renewals, links, machines, a subscription's token refreshes, and restarts and
   redeploys of the same Chopin (one that keeps its `SESSION_ENCRYPTION_KEY`), and is new once the
@@ -821,7 +825,15 @@ session is one launch, prepared before its `start` or `fork` and carried in `ai`
 - A session whose person has no AI account Chopin can use (no Copilot seat and no
   key) is never started: Chopin sends no `start` or `fork` for it, and the turn that
   needed it says why, as a message from such a person is refused. A `start` or `fork`
-  always carries at least one provider.
+  always carries at least one provider. Nor is a session started, or a `turn` sent, for a
+  turn nobody caused.
+- Before a turn whose person isn't the one the session's launch is for, Chopin sends that
+  person's grants in `ai` and only then the `turn`, and the earlier person's launch, and any
+  launch of theirs still in its grace, has already ended: a request sent on it is refused
+  `launch-ended`, never served. A client that applies `ai` as it arrives, before the `turn`
+  behind it, never sends one turn's request on another person's launch. Where that person has
+  no AI account Chopin can use, or none that offers the turn's model, no `turn` is sent, and an
+  `ai` with an empty `providers` says the session holds no grant now.
 - An `ai` message replaces the session's grants whole: when what a launch for the
   person may be given changes (they connect, replace or remove a provider, a provider
   refuses one of their keys as invalid, or GitHub confirms their Copilot seat lost or

@@ -31,6 +31,7 @@ import type { HostedRepository } from "../agent/repository";
 import type { DocumentRoom } from "../agent/tools";
 import type { RemoteWorkspace } from "../agent/planner";
 import type { JsonValue, PlannerHeldTurn } from "../storage/model";
+import type { Payer } from "../ai/payer";
 
 export type OpenError =
 	| GitHubToolsError
@@ -85,6 +86,11 @@ export type PlannerChannel = {
 	tellChat?: TellChat;
 	/** An answer to a reader's reaction: no tools, isolated on every harness. */
 	reader?: true;
+	/**
+	 * Who caused the turn starting now, read as the session opens and as each turn starts: under
+	 * `HARNESS=remote` a session's AI launch is that person's (see `RemotePlanner.payer`).
+	 */
+	payer?: () => Payer | undefined;
 	/**
 	 * A remote session the process before handed over a running turn of (`turn-handover`), whose
 	 * client resumed it: the session is taken as it is, under its own id, never started again.
@@ -367,6 +373,7 @@ export async function openPlannerSession(
 			let held: RemotePlanner = {
 				channelId: channel.room.id,
 				isolated,
+				...(channel.payer ? { payer: channel.payer } : {}),
 				...(opensOn.model || opensOn.thinkingLevel ? { choice: opensOn } : {}),
 				...(channel.fork?.remoteFrom ? { forkFrom: { ...channel.fork.remoteFrom } } : {}),
 				...(channel.fork?.onRemoteTurn ? { onRemoteTurn: channel.fork.onRemoteTurn } : {}),
@@ -414,7 +421,7 @@ export async function openPlannerSession(
 			void opening.then(late => late.destroy()).catch(() => {});
 			throw cause;
 		}
-		let { choice: _opened, adopt: _adopt, ...callOptions } = channel;
+		let { choice: _opened, adopt: _adopt, payer: _payer, ...callOptions } = channel;
 		let instructions = typeof channel.instructions === "function"
 			? channel.instructions(
 				workspace

@@ -165,6 +165,8 @@ export function initiative(context: Room) {
 					"",
 					{
 						signal,
+						// It answers what this person just said, on their AI accounts.
+						...(context.person ? { payer: context.person } : {}),
 						...(child ? { focus: { channelId: child.id, title: child.title } } : {}),
 						spent: () => !lifecycle.current() || !fresh() || available(source) === "drop",
 						started: lifecycle.started,

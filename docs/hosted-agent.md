@@ -1325,13 +1325,26 @@ the start too, as something that can be tried again. Each launch records what it
 for (`owner`: `run:<id>`, `session:<id>` or `link:<id>`), which ends it (see below).
 
 - **A Planner session** on a client attached at `/api/v1/agent` that offers the
-  `ai-credentials` feature is launched for the account that attached (for a paired
-  machine's Planner credential, the machine's owner, on that machine, as its other
-  work there runs), for the document, for 12 hours. `start` and `fork` carry it in
-  `ai`; one that would be given no provider is not sent at all, and the turn that
-  needed the session fails with `no-ai-account` in its words ("chopin needs an AI
-  account to answer, so it didn't start. Add one, then try again."), as a message from
-  someone with no AI account is refused, with a link to AI accounts for whoever asked.
+  `ai-credentials` feature is launched for the person who caused the turn it runs, on
+  the machine that runs it, whoever's machine that is, for the document, for 12 hours
+  (see [Whose account each model call runs on](#whose-account-each-model-call-runs-on)).
+  `start` and `fork` carry the launch of the turn that opens the session in `ai`. Before
+  each later turn another person caused, the session is handed that person's launch in
+  an `ai` message, before its `turn` is sent, and every launch it held for the person
+  before, one a renewal kept for its grace included, ends at once (`launchStep` in
+  `apps/server/src/ai/payer.ts`), so no request of the turn reaches the previous
+  person's accounts; a turn of the same person keeps the launch. A launch that would be
+  given no provider is not sent at all, and the turn that needed it fails with
+  `no-ai-account` in the payer's name ("chopin answers on the AI account of whoever
+  asked, and @bo has none it can use, so it didn't start. @bo can add one in AI
+  accounts, then try again."), with a link to AI accounts; the session then holds no
+  launch, and the client hears an empty `providers`. A turn whose model (or, naming
+  none, the client's default) the payer's accounts don't offer is refused the same way
+  before it is sent: one of a provider their launch doesn't hold (`grantsModel` in
+  `apps/server/src/ai/payer.ts`), or one their list of that provider's models leaves out,
+  as Chopin lists their models (`offersModel` in `apps/server/src/ai/account-models.ts`;
+  a list not ready within two seconds lets the turn go and their provider decide). A turn
+  nobody caused runs no model, and Chat says so.
   An `ai` message hands the session a new launch when what a launch for the person may
   be given changes (they connect, replace or remove a provider, their provider refuses
   a key of theirs as invalid, or GitHub confirms their Copilot seat lost or regained),
@@ -1345,13 +1358,15 @@ for (`owner`: `run:<id>`, `session:<id>` or `link:<id>`), which ends it (see bel
   nothing left to give hands the session an empty `providers` and retires its launch. The
   session's end (`destroy`, or its link closing for good) ends its launches at once. A
   session a restart's hold keeps keeps its launch, named in the hold (`aiLaunchId`, an id
-  and no credential): from the moment the cut takes the hold no launch of its changes, and
-  one a renewal prepared meanwhile is ended unsent, so the hold names the launch its client
-  holds. The next process ends it when the session ends or the hold does, and replaces it
-  when the client resumes. A client that does not offer the feature is launched nothing. See
+  and no credential, with `aiUserId`, whose accounts it is for): from the moment the cut takes
+  the hold no launch of its changes, and one a renewal prepared meanwhile is ended unsent, so
+  the hold names the launch its client holds. The next process ends it when the session ends
+  or the hold does, and replaces it, for the same person, when the client resumes; a hold an
+  earlier release wrote names no person, and its launch ends then instead, the next turn
+  getting its payer's. A client that does not offer the feature is launched nothing. See
   [Models through Chopin](agent-connection.md#models-through-chopin).
 - **A link's catalog launch**, for a client that offers `ai-credentials` and `ai-catalog` and
-  asks for it once attached, is launched for the same account its sessions are, for the
+  asks for it once attached, is launched for the account that attached, for the
   document, for 12 hours, owned by the link (`link:<id>`). It is how the client lists the
   models of the account it will run on as soon as it attaches, before any session has a launch,
   so the composer offers them when someone opens the document: its runner reads each provider's
@@ -1462,6 +1477,36 @@ confirmed answer about the account, applied until the next definitive refusal (a
 limit is no answer); while answers about one account from two sign-ins conflict and
 Chopin asks again, the list, and what a launch may be given, show the last confirmed
 answer.
+
+### Whose account each model call runs on
+
+A model call runs on the AI accounts of the person who caused it, on whoever's machine it runs,
+and never on another person's: a machine that runs Planners and builds for every member of a
+repository lends none of its owner's accounts, nor one member's to another.
+
+| Call                                                                     | Whose AI accounts                                                                                 |
+| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------- |
+| A Planner turn a message starts, or its Retry                            | The sender's                                                                                      |
+| A turn a Build plan, a comment sent to Chopin or `invoke_planner` starts | Whoever pressed it, sent it or called it                                                          |
+| A turn handing saved Decision answers over                               | Whoever saved the first of them; an agent's answer, through `/mcp` or `orchestrate`, its caller's |
+| A reply to a reaction, or Chopin joining in after a message              | The person who reacted, or who wrote the message                                                  |
+| A background job (heading, cards, prose, a decision's follow-up)         | Whoever's message, Save or Retry set it off; a follow-up, whoever answered its decision           |
+| A turn after a build, an investigation or a spike                        | Whoever started the build, the latest investigation or the spike                                  |
+| A review of a plan changed after it was ready, or of build readiness     | Whoever made the edit                                                                             |
+| `orchestrate` `open`, `instruct` and `build` in the documents it made    | The person whose request the orchestrating turn carries                                           |
+| A build, an investigation or a prototype on a machine                    | Whoever started it (`/api/connector/ai-launch`)                                                   |
+| A research turn's evidence and answer                                    | Whoever asked the research turn                                                                   |
+| A document's description, its history's summaries, a research brief      | Nobody asks for these: on a remote Planner whose launches are each person's they run no model     |
+| The decisions classifier (`DECISIONS_MODEL`), the spike judge, dictation | The deployment's own keys (`OPENAI_API_KEY`, `JEV_API_KEY`), never a person's                     |
+
+Only the person's own messages reach a turn while it runs; anyone else's waits in line for a turn
+of its own, on their accounts. A turn nobody caused runs no model, and Chat says so: "chopin
+answers on the AI account of whoever asked, and nobody asked for this, so it ran no model." The
+server's log names whose accounts each session runs on as it changes (`[agent] Planner session …
+runs its models on the AI accounts of @bo (U_bo), launch …`), and each request the proxy sends
+is recorded against its launch, and so its person (see Usage above); neither carries a
+credential. Under `HARNESS=copilot-sdk` a turn still runs on the document's Planner owner's GitHub
+token, and under `HARNESS=atomic` on the operator's `HARNESS_AUTH`.
 
 ## Permission checks
 

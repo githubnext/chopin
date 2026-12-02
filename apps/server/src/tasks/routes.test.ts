@@ -4298,6 +4298,25 @@ test("Build goes to the teammate's shared machine the person chose, and runs the
 	}
 });
 
+test("a Build pressed by one member on another's shared machine is theirs to launch its agent's AI for, never the machine owner's", async () => {
+	let context = await setup();
+	try {
+		let { theirs } = await shared(context);
+		let built = await (await context.call(context.path, review)).json();
+		expect(built).toMatchObject({ user: "U_test", machineOwner: "U_other" });
+		await tool(context, theirs.token, "claim_implementation_build", { id: built.id });
+		// What the machine's AI launch is asked for (`/api/connector/ai-launch`, `liveRun`): the
+		// build's starter, whose AI accounts its agent runs on, on the machine it runs on.
+		expect(await context.implementations.build(context.plan.id, built.id)).toEqual({
+			repository: checkout.repository,
+			starter: "U_test",
+			machineId: theirs.machine,
+		});
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
 test("a build for a teammate is the same build for its owner's own machine: nobody's, in the owner's own document", async () => {
 	let context = await setup();
 	try {

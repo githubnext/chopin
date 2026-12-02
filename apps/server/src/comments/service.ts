@@ -519,6 +519,8 @@ async function send(
 	if (!record || record.status !== "open") return;
 	let { text, said, about } = turn(context, record, note.text);
 	about.asked = true;
+	// The turn runs on the AI accounts of whoever sent the note to the Planner.
+	if (context.person) about.payer = context.person;
 	try {
 		await (root
 			? root.instruct(Store.speaker(note), text, said, about)

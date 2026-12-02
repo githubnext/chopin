@@ -268,6 +268,15 @@ export function plannerSteers(channelId: string): boolean {
 }
 
 /**
+ * Whether the document's Planner runs each turn on the AI accounts of the person who caused it: a
+ * remote Planner whose client takes Chopin's AI launches (`ai-credentials`). Such a turn takes no
+ * other person's message while it runs.
+ */
+export function plannerRunsPerPerson(harness: string, channelId: string): boolean {
+	return harness === "remote" && attachedLink(channelId)?.launchesAi === true;
+}
+
+/**
  * Whether what the document's Planner offers is known now, though it may be nothing. A remote
  * Planner's is known only while a client is attached and has told it, or offered no catalog to tell
  * it with: with nobody attached (a machine that is away, a server that has just restarted) there is

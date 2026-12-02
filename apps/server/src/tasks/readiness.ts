@@ -10,8 +10,12 @@ export type ReadinessOptions = {
 	current: (channelId: string) => Promise<DocumentTarget | undefined>;
 	/** Jev, when configured; otherwise, or when it fails, no speculative review is needed. */
 	ask?: ReadinessAsk;
-	/** A negative signal asks the Planner to create visible blockers; it never disables Build. */
-	review?: (channelId: string, revision: number) => Promise<boolean>;
+	/**
+	 * A negative signal asks the Planner to create visible blockers; it never disables Build. `by` is
+	 * whoever made the latest edit judged, whose AI accounts that turn runs on; none when Chopin made
+	 * it, or no edit set the judgement off.
+	 */
+	review?: (channelId: string, revision: number, by?: string) => Promise<boolean>;
 	/** Called after a document's judgement changes. */
 	changed?: (channelId: string, revision: number, ready: boolean) => void;
 	debounceMs?: number;
@@ -96,6 +100,8 @@ export class BuildReadiness {
 	#pending = new Map<string, () => void>();
 	#running = new Map<string, Promise<void>>();
 	#dirty = new Set<string>();
+	/** Who made each document's latest edit scheduled for judgement, when a person did. */
+	#by = new Map<string, string>();
 	#closed = false;
 
 	constructor(options: ReadinessOptions) {
@@ -126,6 +132,8 @@ export class BuildReadiness {
 	/** A committed edit: judge again once edits stop for the debounce window. */
 	schedule(target: DocumentTarget): void {
 		if (this.#closed || this.#options.skip?.(target.channelId)) return;
+		if (target.author) this.#by.set(target.channelId, target.author);
+		else this.#by.delete(target.channelId);
 		this.#pending.get(target.channelId)?.();
 		let after = this.#options.after ?? ((delay, action) => {
 			let timer = setTimeout(action, delay);
@@ -161,7 +169,11 @@ export class BuildReadiness {
 				if (this.#closed) return;
 				let reviewed = known?.key === key && known.reviewed;
 				if (!ready && !reviewed && this.#options.review) {
-					reviewed = await this.#options.review(channelId, target.revision);
+					reviewed = await this.#options.review(
+						channelId,
+						target.revision,
+						this.#by.get(channelId),
+					);
 				}
 				if (this.#closed) return;
 				let previous = this.#judged.get(channelId);
@@ -190,6 +202,7 @@ export class BuildReadiness {
 		this.#pending.delete(channelId);
 		this.#judged.delete(channelId);
 		this.#dirty.delete(channelId);
+		this.#by.delete(channelId);
 	}
 
 	close(): void {

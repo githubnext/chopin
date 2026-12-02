@@ -304,6 +304,25 @@ describe("orchestrate arguments", () => {
 });
 
 describe("orchestrate", () => {
+	test("the documents it opens, instructs and builds act for the person whose request the turn carries, whose AI accounts their turns and builds run on", async () => {
+		let context = await fixture();
+		let [login] = await context.open(piece("login-page", "Login", "Plan the login page."));
+		let built: string[] = [];
+		context.deps.startBuild = async input => {
+			built.push(input.user.id);
+			return { status: "drafting", planRevision: 0 };
+		};
+		await context.call({ operation: "instruct", instruction: "Resume." });
+		await context.call({ operation: "build", targets: [login!.id] });
+		// Each child's instruction is the person's own message there, so its turn runs on their
+		// accounts, and each build is theirs, so its agent's launch is too.
+		expect(context.invocations.map(invocation => invocation.user.id)).toEqual([
+			"U_mona",
+			"U_mona",
+		]);
+		expect(built).toEqual(["U_mona"]);
+	});
+
 	test("open creates each document linked to this one, and a retry makes none twice", async () => {
 		let context = await fixture();
 		let opened = await context.open(

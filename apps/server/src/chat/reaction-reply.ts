@@ -3,6 +3,8 @@ import { PLANNER_NAME } from "@chopin/protocol/planner-name";
 import type { Chat as Wire } from "@chopin/protocol";
 
 import { actor as actorOf } from "./initiative";
+
+import type { Payer } from "../ai/payer";
 import { classify, type ReactionIntent, type ReactionItem, type Reading } from "./reaction-intent";
 import type { Reacted } from "./reactions";
 import { full, instruct, jobReady, type MemberEntry, type Room, startsAreHeld } from "./service";
@@ -43,6 +45,8 @@ type Candidate = {
 	handle: string;
 	actor: string;
 	sessionId: string | undefined;
+	/** Who reacted, whose AI accounts the reply runs on. */
+	payer: Payer;
 	due: number;
 	generation: number;
 	thread?: InThread;
@@ -358,6 +362,7 @@ export function createResponder(
 						"",
 						{
 							authorize,
+							payer: candidate.payer,
 							...(reader ? { reader: true as const } : {}),
 							spent: () => closed || chat.closed || answer.closed || !held(candidate),
 							started: () => {
@@ -393,6 +398,7 @@ export function createResponder(
 				handle: reacted.handle,
 				actor: actorOf(reacted.ws),
 				sessionId: context.claimantSessionId,
+				payer: { userId: reacted.ws.data.principalId, handle: reacted.handle },
 				due: clock.now() + delay,
 				generation: 0,
 				...(thread ? { thread } : {}),

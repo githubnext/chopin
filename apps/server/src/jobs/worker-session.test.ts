@@ -58,6 +58,30 @@ describe("openWorkerSession", () => {
 		expect(remotePlanner(sessionIds[0]!)).toBeUndefined();
 	});
 
+	it("runs a worker someone asked for on their AI accounts, and one nobody asked for on nobody's", async () => {
+		let { sessionIds, sandbox, session } = fixture();
+		let open = (payer?: { userId: string; handle: string }) =>
+			openWorkerSession({
+				async createSession(options) {
+					sessionIds.push(options.sessionId);
+					return session;
+				},
+			}, {
+				channelId: "channel",
+				token: () => "token",
+				maxAiCredits: 4,
+				aborted: never(),
+				openSandbox: async () => sandbox,
+				...(payer ? { payer } : {}),
+			});
+		let asked = await open({ userId: "U_bo", handle: "bo" });
+		let unasked = await open();
+		expect(remotePlanner(sessionIds[0]!)?.payer?.()).toEqual({ userId: "U_bo", handle: "bo" });
+		expect(remotePlanner(sessionIds[1]!)?.payer?.()).toBeUndefined();
+		await asked.close();
+		await unasked.close();
+	});
+
 	it("keeps closing after the session fails to destroy", async () => {
 		let { events, sessionIds, sandbox, released } = fixture();
 		let worker = await openWorkerSession({
