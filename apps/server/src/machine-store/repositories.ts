@@ -30,6 +30,19 @@ export const REPOSITORY_LOGIN_MS: Record<RepositoryLoginSlot["kind"], number> = 
  */
 export const STALE_LOGIN_MS = 7 * 86_400_000;
 
+/**
+ * How long after it starts Chopin drops no login's role for its deadline alone: a launch whose
+ * deadline passed while Chopin was away asks again within a minute of its coming back, and finds
+ * its sessions still open.
+ */
+export const LAPSE_GRACE_MS = 10 * 60_000;
+
+/**
+ * At most this many spare Planners' logins a machine holds at once, twice what a connector keeps
+ * spares: a spare names itself, so this is what bounds the logins a machine can have made.
+ */
+export const SPARE_LOGINS = 8;
+
 /** One launch on a machine, in its document's repository. */
 export type RepositoryLaunch = {
 	machineId: string;
@@ -74,9 +87,11 @@ export class RepositoryStores {
 	readonly #key: Promise<CryptoKey>;
 	readonly #queues = new Map<string, Promise<unknown>>();
 	readonly #provisioned = new Set<string>();
+	readonly #started: number;
 
 	constructor(options: Options) {
 		this.#options = options;
+		this.#started = options.clock().getTime();
 		this.#key = imported(new Uint8Array(hkdfSync("sha256", options.key, "", CONTEXT, 32)));
 	}
 
@@ -137,7 +152,10 @@ export class RepositoryStores {
 			console.error("chopin: could not list launches' database logins -", reasonOf(error));
 			return undefined;
 		});
-		let lapsed = new Set(roles?.filter(role => role.lapsed).map(role => role.login));
+		let lapsing = this.#options.clock().getTime() - this.#started >= LAPSE_GRACE_MS;
+		let lapsed = new Set(
+			lapsing ? roles?.filter(role => role.lapsed).map(role => role.login) : [],
+		);
 		let records = await storage.repositoryLogins.list();
 		for (let record of records) {
 			let role = record.role;
@@ -218,6 +236,16 @@ export class RepositoryStores {
 		let storage = this.#options.storage.repositoryLogins;
 		let kept = await storage.bySlot(key);
 		if (kept) return kept;
+		if (launch.slot.kind === "spare") {
+			let spares = (await storage.list()).filter(record =>
+				record.machineId === launch.machineId && record.slot.kind === "spare"
+			);
+			if (spares.length >= SPARE_LOGINS) {
+				throw new MachineStoreRefusal(
+					`this machine already holds ${SPARE_LOGINS} spare Planners' database logins`,
+				);
+			}
+		}
 		let database = repositoryStoreName(launch.repositoryId);
 		let role = repositoryLoginName(database);
 		let password = newStorePassword();
@@ -307,6 +335,7 @@ export class RepositoryStores {
 			password,
 			login: record.role,
 			expiresAt: record.expiresAt.getTime(),
+			validMs: Math.max(record.expiresAt.getTime() - this.#options.clock().getTime(), 0),
 		};
 	}
 

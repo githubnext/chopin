@@ -4,10 +4,16 @@ export type MachineStoreLogin = { url: string; password: string };
 
 /**
  * One launch's login to its repository's database (a Planner's, a run's or a spare Planner's), for
- * its Atomic sessions: `login` names it to ask again or end it, and `expiresAt` (epoch ms) is when
- * it stops letting a new connection in unless asked for again. Asking again gets the same one.
+ * its Atomic sessions: `login` names it to ask again or end it, and `expiresAt` (epoch ms on
+ * Chopin's clock) is when it stops letting a new connection in unless asked for again, `validMs`
+ * after Chopin answered, which a machine whose clock differs schedules its next ask by. Asking again
+ * gets the same one.
  */
-export type RepositoryStoreLogin = MachineStoreLogin & { login: string; expiresAt: number };
+export type RepositoryStoreLogin = MachineStoreLogin & {
+	login: string;
+	expiresAt: number;
+	validMs?: number;
+};
 
 /**
  * Why a machine couldn't set up the login it was handed, posted to the route that hands it out, so
