@@ -66,6 +66,7 @@ Configure these settings on the App:
 Contents:        Read and write
 Pull requests:   Read and write
 Workflows:       Read and write
+Actions:         Read-only
 Checks:          Read-only
 Commit statuses: Read-only
 Issues:          Read-only

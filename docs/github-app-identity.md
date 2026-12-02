@@ -15,22 +15,27 @@ You also need permission to edit your Chopin server's configuration and restart 
 
 Every machine token requests only these repository permissions. Your App must declare each required permission, and every installation must accept it.
 
-| Permission    | Access         | How the token uses it                                                                                                                                 |
-| ------------- | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Contents      | Read and write | Required. Fetches code and pushes branches. Prototype tokens request read-only access.                                                                |
-| Pull requests | Read and write | Required. Opens and updates pull requests and requests reviewers.                                                                                     |
-| Metadata      | Read-only      | Granted automatically to every GitHub App. Lets Chopin verify whether a user can push.                                                                |
-| Workflows     | Read and write | Optional. Lets builds modify `.github/workflows`. Requested only when the installation grants it; without it, GitHub blocks pushes to workflow files. |
+| Permission      | Access         | How the token uses it                                                                                                                                                                                       |
+| --------------- | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Contents        | Read and write | Required. Fetches code and pushes branches. Prototype tokens request read-only access.                                                                                                                      |
+| Pull requests   | Read and write | Required. Opens and updates pull requests and requests reviewers.                                                                                                                                           |
+| Metadata        | Read-only      | Granted automatically to every GitHub App. Lets Chopin verify whether a user can push.                                                                                                                      |
+| Workflows       | Read and write | Optional. Lets builds modify `.github/workflows`. Requested only when the installation grants it; without it, GitHub blocks pushes to workflow files.                                                       |
+| Actions         | Read-only      | Optional. Lets a build see its pull request's workflow runs, including one that failed before it created a check (`gh run list`, `gh run view`). Requested read-only, only when the installation grants it. |
+| Checks          | Read-only      | Optional. Lets a build see its pull request's check runs (`gh pr checks`). Requested read-only, only when the installation grants it.                                                                       |
+| Commit statuses | Read-only      | Optional. Lets a build see its pull request's commit statuses. Requested read-only, only when the installation grants it.                                                                                   |
+
+An optional permission the installation lacks is left out of the token, and the launch still starts; without Actions, Checks and Commit statuses, GitHub refuses the token's questions about CI with `Resource not accessible by integration`, so a build can't tell whether its pull request's CI ran or passed.
 
 Permissions granted per job type:
 
-| Launch                            | Token permissions                                                         | Credited user             |
-| --------------------------------- | ------------------------------------------------------------------------- | ------------------------- |
-| A build, rebuild or investigation | Contents and Pull requests write, Metadata read, Workflows write if given | The person who started it |
-| A prototype                       | Contents read, Metadata read                                              | The person who started it |
-| A Planner running on a machine    | Contents and Pull requests write, Metadata read, Workflows write if given | The machine's owner       |
+| Launch                            | Token permissions                                                                                                            | Credited user             |
+| --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ------------------------- |
+| A build, rebuild or investigation | Contents and Pull requests write, Metadata read, Workflows write if given, Actions, Checks and Commit statuses read if given | The person who started it |
+| A prototype                       | Contents read, Metadata read                                                                                                 | The person who started it |
+| A Planner running on a machine    | Contents and Pull requests write, Metadata read, Workflows write if given, Actions, Checks and Commit statuses read if given | The machine's owner       |
 
-The App's other permissions (Checks, Commit statuses, Issues) are used by signed-in users in the browser, not by machine tokens. See [Repository permissions](authentication.md#repository-permissions).
+Signed-in users in the browser use Checks and Commit statuses as well, and Issues, which machine tokens never request. See [Repository permissions](authentication.md#repository-permissions).
 
 ## Set it up
 
@@ -39,7 +44,7 @@ The App's other permissions (Checks, Commit statuses, Issues) are used by signed
    - **Your organizations**, then **Settings** next to the organization for an organization App.
 
    Go to **Developer settings** > **GitHub Apps**, then click **Edit** next to your App (`https://github.com/settings/apps/<slug>` or `https://github.com/organizations/<org>/settings/apps/<slug>`).
-2. Open **Permissions & events** and confirm **Contents** and **Pull requests** are set to **Read and write**. If you change any permission, click **Save changes** and have each installed account accept the updated permissions on GitHub.
+2. Open **Permissions & events** and confirm **Contents** and **Pull requests** are set to **Read and write**. So builds can see their pull requests' CI, also set **Actions**, **Checks** and **Commit statuses** to at least **Read-only**. If you change any permission, click **Save changes** and have each installed account accept the updated permissions on GitHub.
 3. Open **General**. Under **About**, copy the numeric **App ID**. Do not confuse it with the **Client ID** next to it (which goes in `GITHUB_APP_CLIENT_ID`).
 4. Open **Credentials** > **Key pairs** and click **New key** (or click **Generate a private key** under **Private keys** at the bottom of **General**). Your browser downloads a `.pem` file named `<slug>.<date>.private-key.pem`. GitHub keeps only the public key, so if you lose the file you must generate a new key.
 5. Verify the downloaded file matches the fingerprint GitHub displays for the new key:

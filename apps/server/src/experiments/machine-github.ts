@@ -113,6 +113,28 @@ export type LaunchGitHub = MachineGitHub & {
 const RUN_WRITE: AppPermissions = { contents: "write", pull_requests: "write", metadata: "read" };
 /** A prototype never pushes: its token only fetches the commit it starts from. */
 const RUN_READ: AppPermissions = { contents: "read", metadata: "read" };
+/** What a launch that pushes reads, where the installation lets it, to see its pull request's CI. */
+const CI_READS = ["actions", "checks", "statuses"];
+
+/**
+ * What a launch's token asks GitHub for: what it wants, and for one that pushes, what else the
+ * installation grants that it can use, none of it required. Workflows write lets it push workflow
+ * files; Actions, Checks and Commit statuses, asked read-only however the installation grants them,
+ * let it see its own pull request's workflow runs, check runs and statuses.
+ */
+function launchPermissions(
+	wanted: AppPermissions,
+	granted: Record<string, string>,
+): AppPermissions {
+	if (wanted.contents !== "write") return wanted;
+	let extra: AppPermissions = {};
+	// Workflow files can be pushed only with the Workflows permission, which the App asks for.
+	if (granted.workflows === "write") extra.workflows = "write";
+	for (let name of CI_READS) {
+		if (granted[name] === "read" || granted[name] === "write") extra[name] = "read";
+	}
+	return { ...extra, ...wanted };
+}
 
 function covers(granted: Record<string, string>, wanted: AppPermissions) {
 	return Object.entries(wanted).every(([name, level]) =>
@@ -144,10 +166,11 @@ function bot(app: GitHubApp, token: string, slug: string) {
 /**
  * A token of this server's GitHub App for one launch on a paired machine, limited to `repository`
  * and to what the launch does: a build, rebuild or investigation and a Planner may push and open
- * pull requests, a prototype only reads. It acts as the App's bot. Before one goes out, GitHub is
- * asked each time whether the person it is for can push there: whoever started the run, or the
- * machine's owner for its Planner. `check` asks the same and mints nothing. Every refusal names the
- * repository; anything GitHub doesn't answer is thrown.
+ * pull requests, and read their CI where the installation lets them (`launchPermissions`); a
+ * prototype only reads. It acts as the App's bot. Before one goes out, GitHub is asked each time
+ * whether the person it is for can push there: whoever started the run, or the machine's owner for
+ * its Planner. `check` asks the same and mints nothing. Every refusal names the repository;
+ * anything GitHub doesn't answer is thrown.
  *
  * Each token is kept in `issued` the moment GitHub mints it, so its run's end, or its machine's,
  * revokes it; a run that ended, or a machine disconnected from Chopin, while it was minted gets
@@ -219,11 +242,11 @@ export async function launchGitHubToken(
 		}
 	}
 	if (request.purpose === "check") return { ok: true };
-	// Workflow files can be pushed only with the Workflows permission, which the App asks for.
-	let asked = wanted !== RUN_READ && installation.permissions.workflows === "write"
-		? { ...wanted, workflows: "write" as const }
-		: wanted;
-	let minted = await app.token(installation.id, name, asked);
+	let minted = await app.token(
+		installation.id,
+		name,
+		launchPermissions(wanted, installation.permissions),
+	);
 	// Kept before anything else is awaited, so the end of its run, whenever it comes, finds it.
 	deps.issued?.add({
 		token: minted.token,
