@@ -43,11 +43,16 @@ export const LAPSE_GRACE_MS = 10 * 60_000;
  */
 export const SPARE_LOGINS = 8;
 
-/** One launch on a machine, in its document's repository. */
+/**
+ * One launch on a machine, in its document's repository. `current` checks the credential it was
+ * asked for with again, now: a Planner's login Chopin closed as it stopped running that Planner on
+ * the machine comes back only for a credential Chopin still takes then.
+ */
 export type RepositoryLaunch = {
 	machineId: string;
 	repositoryId: string;
 	slot: RepositoryLoginSlot;
+	current?: () => Promise<boolean>;
 };
 
 type Options = {
@@ -126,18 +131,33 @@ export class RepositoryStores {
 	}
 
 	/**
-	 * Closes the login of a document's Planner on a machine Chopin no longer asks to run it: its role
-	 * goes, with its open sessions, and the login is kept, as one past its deadline is, so a Planner
-	 * still running there when Chopin asks the machine to run the document again gets it back
-	 * unchanged under its running Atomic.
+	 * Closes the login of a document's Planner on a machine Chopin no longer asks to run it: it is
+	 * marked withdrawn, then its role goes with its open sessions. It is kept, so a Planner still
+	 * running there when Chopin asks the machine to run the document again gets it back unchanged
+	 * under its running Atomic, but only by asking with a credential Chopin takes after this (see
+	 * `RepositoryLaunch.current`): an ask let in before is refused, and drops what it made.
 	 */
 	async withdrawn(machineId: string, documentId: string): Promise<void> {
+		let storage = this.#options.storage.repositoryLogins;
 		let key = slotKey(machineId, { kind: "planner", documentId });
-		let record = await this.#options.storage.repositoryLogins.bySlot(key);
+		let record = await storage.bySlot(key);
 		if (!record) return;
-		await this.#serial(record.role, async () => {
-			let now = await this.#options.storage.repositoryLogins.get(record.role);
-			if (now?.state === "live") await this.#options.server.dropLogin(now.role);
+		let role = record.role;
+		await this.#serial(role, async () => {
+			for (let attempt = 0; attempt < 4; attempt++) {
+				let now = await storage.get(role);
+				if (!now || now.state === "dropping") return;
+				let marked = now.state === "withdrawn"
+					|| await storage.put(
+						{ ...now, state: "withdrawn", revision: now.revision + 1 },
+						now.revision,
+					);
+				if (marked) {
+					await this.#options.server.dropLogin(role);
+					return;
+				}
+			}
+			throw new MachineStoreRefusal("this launch's database login kept changing; try again");
 		});
 	}
 
@@ -165,10 +185,12 @@ export class RepositoryStores {
 		let lapsed = new Set(
 			lapsing ? roles?.filter(role => role.lapsed).map(role => role.login) : [],
 		);
+		let present = new Set(roles?.map(role => role.login));
 		let records = await storage.repositoryLogins.list();
 		for (let record of records) {
 			let role = record.role;
-			await this.#serial(role, () => this.#swept(role, lapsed.has(role))).catch(error => {
+			let swept = () => this.#swept(role, lapsed.has(role), present.has(role));
+			await this.#serial(role, swept).catch(error => {
 				console.error(`chopin: could not end the database login ${role} -`, reasonOf(error));
 			});
 		}
@@ -190,13 +212,18 @@ export class RepositoryStores {
 
 	/**
 	 * One login as the sweep finds it now: forgotten, its role dropped, or left as it is. `lapsed`:
-	 * the server said its deadline had passed.
+	 * the server said its deadline had passed; `present`: the server has its role.
 	 */
-	async #swept(role: string, lapsed: boolean) {
+	async #swept(role: string, lapsed: boolean, present: boolean) {
 		let record = await this.#options.storage.repositoryLogins.get(role);
 		if (!record) return;
 		if (await this.#over(record, this.#options.clock().getTime())) {
 			await this.#drop(record);
+			return;
+		}
+		// Withdrawn, yet the server has its role: an ask let in before made it again and stopped.
+		if (record.state === "withdrawn") {
+			if (present) await this.#options.server.dropLogin(record.role);
 			return;
 		}
 		// Past its deadline nothing new gets in; its role goes now, closing what is still open, and a
@@ -286,6 +313,7 @@ export class RepositoryStores {
 			if (record.repositoryId !== launch.repositoryId) {
 				throw new MachineStoreRefusal("this launch's database login is another repository's");
 			}
+			await this.#returning(record, launch);
 			let renewed = await this.#renewed(record, launch.slot, key);
 			if (renewed) return await this.#login(renewed);
 		}
@@ -293,8 +321,18 @@ export class RepositoryStores {
 	}
 
 	/**
-	 * The login kept over the revision read, for `slot` and with a later deadline; undefined when it
-	 * changed meanwhile, as another process may have changed it.
+	 * Refuses a withdrawn login unless the credential its launch asks with is one Chopin takes now,
+	 * after it stopped running that Planner on the machine: an ask let in before can't bring it back.
+	 */
+	async #returning(record: StoredRepositoryLogin, launch: RepositoryLaunch) {
+		if (record.state === "withdrawn" && !await launch.current?.()) {
+			throw new MachineStoreRefusal("Chopin no longer runs this launch on this machine");
+		}
+	}
+
+	/**
+	 * The login kept over the revision read, live, for `slot` and with a later deadline; undefined
+	 * when it changed meanwhile, as another process may have changed it.
 	 */
 	async #renewed(
 		record: StoredRepositoryLogin,
@@ -309,6 +347,7 @@ export class RepositoryStores {
 			...record,
 			slot,
 			key,
+			state: "live",
 			revision: record.revision + 1,
 			expiresAt: new Date(
 				Math.max(record.expiresAt.getTime(), now + REPOSITORY_LOGIN_MS[slot.kind]),
@@ -377,6 +416,7 @@ export class RepositoryStores {
 				let held = await storage.bySlot(key);
 				if (held) await this.#serial(held.role, () => this.#dropKept(held.role));
 			}
+			await this.#returning(record, launch);
 			let renewed = await this.#renewed(record, launch.slot, key);
 			if (renewed) return await this.#login(renewed);
 		}

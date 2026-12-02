@@ -3566,6 +3566,27 @@ test("a launch gets a login of its own to its repository's database, shown its o
 		.toBe("credential-invalid");
 });
 
+test("a Planner Chopin stopped on a machine gets its login back only with a credential issued since", async () => {
+	let { alice, documentId, pair, planner, ask, server, storage, repositoryStores } =
+		await repositoryStoreSetup();
+	let laptop = await pair(alice.cookie);
+	let before = await planner(laptop.machine, documentId);
+	let login = await (await ask(laptop.machineToken, { planner: before })).json();
+	// Chopin stops running it there: its credentials go, then its login.
+	await storage.plannerCredentials.deleteForMachine(laptop.machine, documentId);
+	await repositoryStores.withdrawn(laptop.machine, documentId);
+	expect(server.logins.has(login.login)).toBe(false);
+	expect((await ask(laptop.machineToken, { planner: before })).ok).toBe(false);
+	expect(server.logins.has(login.login)).toBe(false);
+	// Chopin asks the machine to run it again, while the same Planner still runs there.
+	let since = await planner(laptop.machine, documentId);
+	let back = await (await ask(laptop.machineToken, { planner: since })).json();
+	expect(back).toMatchObject({ login: login.login, password: login.password });
+	expect(server.admits(login.login, login.password, repositoryStoreName("repo"), new Date())).toBe(
+		true,
+	);
+});
+
 test("a revoked machine's launches lose their logins to their repositories' databases", async () => {
 	let { alice, documentId, pair, planner, ask, request, server } = await repositoryStoreSetup();
 	let laptop = await pair(alice.cookie);

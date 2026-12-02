@@ -7,7 +7,7 @@ CREATE TABLE repository_logins (
 	slot jsonb NOT NULL,
 	ciphertext bytea NOT NULL CHECK (octet_length(ciphertext) > 29),
 	revision integer NOT NULL CHECK (revision > 0),
-	state text NOT NULL CHECK (state IN ('live', 'dropping')),
+	state text NOT NULL CHECK (state IN ('live', 'dropping', 'withdrawn')),
 	expires_at timestamptz NOT NULL,
 	created_at timestamptz NOT NULL,
 	CONSTRAINT repository_logins_database CHECK (left(role_name, 42) = database_name)

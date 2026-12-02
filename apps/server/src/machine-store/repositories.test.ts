@@ -218,24 +218,71 @@ describe("repository database logins", () => {
 		expect(server.logins.has(held.login)).toBe(false);
 	});
 
-	test("close a document's Planner login on a machine Chopin stops asking to run it, and give it back if it asks again", async () => {
+	test("close a document's Planner login on a machine Chopin stops asking to run it, and give it back for a credential issued since", async () => {
 		let { server, stores, paired, launch, now } = await setup();
 		let laptop = await paired();
 		let desktop = await paired();
-		let planner = launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" });
+		// Whether the credential the laptop's Planner asks with is one Chopin takes now.
+		let taken = true;
+		let planner = {
+			...launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" }),
+			current: async () => taken,
+		};
 		let here = await stores.open(planner);
 		let there = await stores.open(
 			launch(desktop.id, "repo-a", { kind: "planner", documentId: "doc-1" }),
 		);
+		// Chopin withdraws its credentials, then its login.
+		taken = false;
 		await stores.withdrawn(laptop.id, "doc-1");
 		expect(new Set(server.logins.keys())).toEqual(new Set([there.login]));
-		// Moved back before the laptop's Planner heard it was stopped: the same login, under its Atomic.
+		// An ask let in before the withdrawal can't bring it back.
+		await expect(stores.open(planner)).rejects.toThrow("no longer runs this launch");
+		expect(server.logins.has(here.login)).toBe(false);
+		// Moved back before the laptop's Planner heard it was stopped: its credential issued since
+		// brings the same login back, under its running Atomic.
+		taken = true;
 		let back = await stores.open(planner);
 		expect(back.login).toBe(here.login);
 		expect(back.password).toBe(here.password);
 		expect(server.admits(here.login, here.password, repositoryStoreName("repo-a"), now())).toBe(
 			true,
 		);
+	});
+
+	test("drop what an ask let in before a withdrawal made, whenever it lands", async () => {
+		let { storage, server, stores, paired, launch, now } = await setup();
+		let laptop = await paired();
+		let taken = true;
+		let planner = {
+			...launch(laptop.id, "repo-a", { kind: "planner", documentId: "doc-1" }),
+			current: async () => taken,
+		};
+		let held = await stores.open(planner);
+		// Another Chopin process withdraws the Planner while this ask, its login renewed, makes the
+		// role again on the server.
+		let other = new RepositoryStores({
+			storage,
+			server,
+			key: KEY,
+			clock: now,
+			live: async () => undefined,
+		});
+		server.beforeLogin = async () => {
+			taken = false;
+			await other.withdrawn(laptop.id, "doc-1");
+		};
+		await expect(stores.open(planner)).rejects.toThrow("ended");
+		expect(server.logins.has(held.login)).toBe(false);
+		expect((await storage.repositoryLogins.get(held.login))?.state).toBe("withdrawn");
+		// One that stopped after making it, before it could drop it: the next sweep does.
+		server.logins.set(held.login, {
+			database: repositoryStoreName("repo-a"),
+			password: held.password,
+			validUntil: new Date(now().getTime() + MINUTE),
+		});
+		await stores.sweep();
+		expect(server.logins.has(held.login)).toBe(false);
 	});
 
 	test("give the server the latest deadline when an ask made the role again after another moved it on", async () => {
@@ -252,10 +299,10 @@ describe("repository database logins", () => {
 			live: async () => undefined,
 		});
 		server.beforeLogin = async () => {
-			// A later ask is answered first, then Chopin withdraws the Planner and drops the role.
+			// A later ask is answered first, then the role goes, as one past its deadline would.
 			advance(MINUTE);
 			await other.open(planner);
-			await other.withdrawn(laptop.id, "doc-1");
+			await server.dropLogin(held.login);
 		};
 		let late = await stores.open(planner);
 		let kept = (await storage.repositoryLogins.get(held.login))!;
