@@ -35,9 +35,13 @@ let app = new AgentApp()
 			};
 		},
 	)
-	.onRequest("session/new", ({ params }) => {
+	.onRequest("session/new", async ({ params }) => {
 		servers = params.mcpServers;
 		cwd = params.cwd;
+		// The MCP servers it was handed, for a test to read.
+		if (process.env.CHOPIN_TEST_SERVERS) {
+			await writeFile(process.env.CHOPIN_TEST_SERVERS, JSON.stringify(servers));
+		}
 		return { sessionId: "implementation-acp-session" };
 	})
 	.onNotification("session/cancel", () => cancelled())

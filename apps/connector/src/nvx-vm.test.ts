@@ -16,6 +16,8 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
+import { once } from "node:events";
+import { type AddressInfo, createServer } from "node:net";
 import { join } from "node:path";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
@@ -849,18 +851,36 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 				placeholder: "chopin_ai_openai",
 				keyVariable: "OPENAI_API_KEY",
 			}]);
+			// A service on this machine's loopback that isn't HTTP, as the machine's database is: allowed
+			// as main.ts allows the database, and reached as its adapter does, by a CONNECT tunnel.
+			let database = createServer(socket =>
+				socket.once("data", data => socket.end(`database:${data}`))
+			)
+				.listen(0, "127.0.0.1");
+			await once(database, "listening");
+			let databasePort = (database.address() as AddressInfo).port;
+			sandbox.allow!(`127.0.0.1:${databasePort}`);
 			try {
 				let script = [
 					'const server = require("node:http").createServer((_, answer) => answer.end("guest\\n"));',
-					'server.listen(0, "127.0.0.1", async () => {',
+					'server.listen(0, "::", async () => {',
 					"  const port = server.address().port;",
 					'  const run = require("node:util").promisify(require("node:child_process").execFile);',
 					"  const read = async url => { try { const answer = await fetch(url, { signal: AbortSignal.timeout(20000) }); return `${answer.status} ${(await answer.text()).trim()}`; } catch (error) { return `failed ${error.cause?.code ?? error}`; } };",
 					"  console.log(`own ${await read(`http://127.0.0.1:${port}/`)}`);",
 					"  console.log(`own-name ${await read(`http://localhost:${port}/`)}`);",
+					"  console.log(`own-six ${await read(`http://[::1]:${port}/`)}`);",
 					'  console.log(`own-curl ${(await run("curl", ["-s", "-m", "20", `http://127.0.0.1:${port}/`])).stdout.trim()}`);',
+					'  console.log(`own-curl-six ${(await run("curl", ["-s", "-m", "20", `http://[::1]:${port}/`])).stdout.trim()}`);',
 					"  console.log(`chopin ${await read(process.env.CHOPIN_URL)}`);",
 					"  console.log(`relay ${await read(`${process.env.OPENAI_BASE_URL}/models`)}`);",
+					"  const proxy = new URL(process.env.HTTP_PROXY);",
+					'  const tunnel = require("node:net").connect(Number(proxy.port), proxy.hostname);',
+					'  let said = "", sent = false;',
+					'  tunnel.on("data", chunk => { said += chunk; if (!sent && said.includes("\\r\\n\\r\\n")) { sent = true; tunnel.write("ping"); } });',
+					"  tunnel.write(`CONNECT host.chopin.internal:${process.env.DATABASE_PORT} HTTP/1.1\\r\\n\\r\\n`);",
+					'  await new Promise(done => tunnel.on("close", done));',
+					'  console.log(`database ${said.split("\\r\\n\\r\\n").pop()}`);',
 					"  process.exit(0);",
 					"});",
 				].join("\n");
@@ -871,6 +891,7 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 					env: {
 						CHOPIN_URL: `http://127.0.0.1:${chopin.port}`,
 						OPENAI_BASE_URL: relayed.baseUrls.openai!,
+						DATABASE_PORT: String(databasePort),
 					},
 					stdin: "ignore",
 					own: [tokens],
@@ -878,12 +899,16 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 				expect(code, err).toBe(0);
 				expect(out).toContain("own 200 guest\n");
 				expect(out).toContain("own-name 200 guest\n");
+				expect(out).toContain("own-six 200 guest\n");
 				expect(out).toContain("own-curl guest\n");
+				expect(out).toContain("own-curl-six guest\n");
 				expect(out).toContain("chopin 200 chopin\n");
 				expect(out).toContain("relay 200 chopin\n");
+				expect(out).toContain("database database:ping\n");
 				expect(relayed.baseUrls.openai).toStartWith("http://host.chopin.internal:");
 			} finally {
 				relayed.close();
+				database.close();
 			}
 		},
 		120_000,

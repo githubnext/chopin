@@ -1,4 +1,4 @@
-import { isIPv6 } from "node:net";
+import { isIP, isIPv6 } from "node:net";
 
 /** What the owner chose for the sandbox, saved with the rest of `chopin connect`'s settings. */
 export type SandboxSettings = {
@@ -205,28 +205,72 @@ export function matchingEntries(
 }
 
 /**
- * Whether `host` names the loopback of the machine it is said on: `localhost` or a name under it,
- * 127.0.0.0/8, `::1`, or the unspecified address, which connects there too. In a microVM, that is
- * the guest's own.
+ * The name a microVM reaches the host's own loopback by, as a container reaches its host by
+ * `host.docker.internal`: its image's `/etc/hosts` gives it the gateway's address, and the proxy
+ * takes it to the host's loopback on a port a loopback entry of its list allows (see `loopbackEntry`),
+ * and refuses every other.
+ */
+export const HOST_NAME = "host.chopin.internal";
+
+/**
+ * The address or name `host` stands for as a URL's host, as browsers, Node and curl read one: the
+ * forms of IPv4 an address may be written in (`2130706433`, `0x7f.1`, `127.1`, `0177.0.0.1`) are
+ * dotted decimal, an IPv6 address is in brackets in its shortest form (`[0:0::1]` is `[::1]`,
+ * `[::ffff:127.0.0.1]` is `[::ffff:7f00:1]`), and a name is in lowercase without its trailing dots.
+ * Undefined for what is no host.
+ */
+export function hostAddress(host: string): string | undefined {
+	let bare = host.replace(/^\[(.*)\]$/, "$1").replace(/\.+$/, "");
+	try {
+		return new URL(`http://${bare.includes(":") ? `[${bare}]` : bare}/`).hostname;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Whether `host`, written in any form `hostAddress` reads, is the loopback of the machine it is said
+ * on: `localhost` or a name under it, an address of 127.0.0.0/8 or `::1`, one of them mapped into
+ * IPv6, or the unspecified address (`0.0.0.0`, `::`), which connects there too. In a microVM, that
+ * is the guest's own.
  */
 export function loopbackName(host: string) {
-	let name = host.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
-	let mapped = name.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
-	if (mapped) name = mapped[1]!;
-	return name === "localhost" || name.endsWith(".localhost") || /^127\.\d+\.\d+\.\d+$/.test(name)
-		|| name === "0.0.0.0" || name === "::1" || name === "::";
+	let address = hostAddress(host);
+	if (address === undefined) return false;
+	if (address === "localhost" || address.endsWith(".localhost")) return true;
+	let six = /^\[(.*)\]$/.exec(address)?.[1];
+	if (six === undefined) {
+		return address.startsWith("127.") && isIP(address) === 4 || address === "0.0.0.0";
+	}
+	if (six === "::1" || six === "::") return true;
+	let mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(six);
+	if (!mapped) return false;
+	let [high, low] = [parseInt(mapped[1]!, 16), parseInt(mapped[2]!, 16)];
+	return high >> 8 === 127 || high === 0 && low === 0;
 }
 
 /**
  * The entry of `hosts` that allows a connection to the host's own loopback on `port`, if one does:
- * one naming that loopback (the AI relay, a Chopin origin there, or an owner's `localhost:5432`).
+ * one naming {@link HOST_NAME} (an owner's `host.chopin.internal:5432`, the machine's database
+ * there), or one the connector made naming the loopback itself (the AI relay, a Chopin origin
+ * there).
  */
 export function loopbackEntry(hosts: readonly string[], port: number): string | undefined {
 	return hosts.find(entry => {
 		let parsed = parseEntry(entry);
-		return !!parsed && !parsed.host.startsWith("*.") && loopbackName(parsed.host)
+		return !!parsed && !parsed.host.startsWith("*.")
+			&& (parsed.host === HOST_NAME || loopbackName(parsed.host))
 			&& matchingEntries([entry], parsed.host, port).length > 0;
 	});
+}
+
+/**
+ * Where a connection a loopback entry allows goes on the host: the address it names, or for one
+ * naming {@link HOST_NAME}, 127.0.0.1.
+ */
+export function loopbackTarget(entry: string) {
+	let host = parseEntry(entry)?.host;
+	return host === undefined || host === HOST_NAME ? "127.0.0.1" : host;
 }
 
 /** The host an entry names, without its port or an IPv6 address's brackets. */
@@ -243,22 +287,28 @@ export function matchingEntry(
 	return matchingEntries(hosts, host, port)[0];
 }
 
-/** An entry the owner may add: `host`, `*.host` or `host:port`, with no scheme or path. */
+/**
+ * An entry the owner may add: `host`, `*.host` or `host:port`, with no scheme or path, and naming no
+ * loopback in any form (see `loopbackName`), which in a microVM is its own: the host's loopback is
+ * {@link HOST_NAME}, as `host.chopin.internal:<port>`.
+ */
 export function validHostEntry(entry: string) {
 	return /^(\*\.)?[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:\d{1,5})?$/i.test(entry)
-		&& !/^\*\.[^.]*$/.test(entry);
+		&& !/^\*\.[^.]*$/.test(entry)
+		&& !loopbackName(entry.replace(/^\*\./, "").replace(/:\d+$/, ""));
 }
 
 /**
  * An entry the connector allows as it runs, as its database's `host:port`: one an owner may add,
- * or an IPv6 address in brackets, as a URL writes it; any port is 1 to 65535.
+ * or an IPv6 address in brackets, as a URL writes it, that is no loopback address; any port is 1 to
+ * 65535.
  */
 export function validAllowedEntry(entry: string) {
 	let match = entry.match(/^(?:\[([0-9a-f:]+)\]|([^:[\]]+))(?::(\d{1,5}))?$/i);
 	if (!match) return false;
 	let [, address, name, port] = match;
 	if (port !== undefined && (Number(port) < 1 || Number(port) > 65_535)) return false;
-	return address === undefined ? validHostEntry(name!) : isIPv6(address);
+	return address === undefined ? validHostEntry(name!) : isIPv6(address) && !loopbackName(address);
 }
 
 /** Where the connector keeps the clones it made, in its state directory. */

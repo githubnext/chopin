@@ -47,7 +47,6 @@ import {
 	GUEST_WORK,
 	guestProgram,
 	type GuestRepository,
-	HOST_NAME,
 	hostLoopbackInGuest,
 	type Hypervisor,
 	type HypervisorDevice,
@@ -66,7 +65,13 @@ import {
 	type VmSpec,
 	vmSpec,
 } from "./nvx";
-import { allowedHosts, type SandboxSettings, validAllowedEntry } from "./sandbox-policy";
+import {
+	allowedHosts,
+	HOST_NAME,
+	loopbackName,
+	type SandboxSettings,
+	validAllowedEntry,
+} from "./sandbox-policy";
 import type { Admission, PoolJoin, ResourcePool } from "./resources";
 import { type Proxy, startProxy } from "./sandbox-proxy";
 import { killJob, sparseFile } from "./windows-host";
@@ -1452,11 +1457,15 @@ export async function createSandbox(options: SandboxOptions): Promise<Sandbox> {
 			HTTPS_PROXY: `http://10.0.0.1:${proxy.port}`,
 			HTTP_PROXY: `http://10.0.0.1:${proxy.port}`,
 			NO_PROXY: GUEST_NO_PROXY,
+			no_proxy: GUEST_NO_PROXY,
 			NODE_USE_ENV_PROXY: "1",
 		},
 		reached: value => hostLoopbackInGuest(value, hosts),
 		allow(entry) {
-			if (validAllowedEntry(entry) && !hosts.includes(entry)) hosts.push(entry);
+			// One on this machine's loopback is allowed as its guests name it (see `guestStoreUrl`).
+			let parts = /^(\[[^\]]*\]|[^:]*)(:\d+)?$/.exec(entry);
+			let named = parts && loopbackName(parts[1]!) ? `${HOST_NAME}${parts[2] ?? ""}` : entry;
+			if (validAllowedEntry(named) && !hosts.includes(named)) hosts.push(named);
 		},
 		close: async () => {
 			await proxy.close();

@@ -233,6 +233,34 @@ describe("a machine's database login on the connector", () => {
 		expect(existsSync(`${unmanaged}.agent`)).toBe(false);
 	});
 
+	test("names a database on this machine's loopback as an agent's microVM reaches it, with the TLS its URL meant here", async () => {
+		let adapter = await storeAdapter(folder(), fakeInstall);
+		let written = (url: string) => {
+			let store = new AgentStore({ ...LOGIN, url }, adapter);
+			let env = plannerEnvironment(true, join(folder(), "planner"), {}, store);
+			return JSON.parse(readFileSync(join(env.ATOMIC_CODING_AGENT_DIR!, "settings.json"), "utf8"))
+				.storage.options.url;
+		};
+		// No sslmode: the adapter reached a loopback database without TLS, and still does by its new name.
+		expect(written("postgresql://m_1@127.0.0.1:5432/m_1")).toBe(
+			"postgresql://m_1@host.chopin.internal:5432/m_1?sslmode=disable",
+		);
+		expect(written("postgresql://m_1@localhost/m_1")).toBe(
+			"postgresql://m_1@host.chopin.internal/m_1?sslmode=disable",
+		);
+		expect(written("postgresql://m_1@[::1]:8872/m_1?sslmode=require")).toBe(
+			"postgresql://m_1@host.chopin.internal:8872/m_1?sslmode=require",
+		);
+		expect(written("postgresql://m_1@127.0.0.1:5432/m_1?sslmode=verify-full")).toBe(
+			"postgresql://m_1@host.chopin.internal:5432/m_1?sslmode=verify-full",
+		);
+		expect(written(LOGIN.url)).toBe(LOGIN.url);
+		// The machine's own copy of its login keeps the URL it was given.
+		let directory = folder();
+		saveMachineStore(directory, { ...LOGIN, url: "postgresql://m_1@127.0.0.1:5432/m_1" });
+		expect(savedMachineStore(directory)?.url).toBe("postgresql://m_1@127.0.0.1:5432/m_1");
+	});
+
 	test.skipIf(process.platform === "win32")(
 		"writes a Planner's settings through no link its microVM left in its agent state, and reads none",
 		async () => {

@@ -8,6 +8,7 @@ import { githubPaths } from "./github-token";
 import {
 	type AgentImage,
 	guestPath,
+	hostLoopbackInGuest,
 	LAUNCHER,
 	nvxArguments,
 	type NvxArtifacts,
@@ -347,8 +348,8 @@ describe("what a launch's microVM is given", () => {
 
 	test("the guest reaches its own loopback without the proxy, which is on the host's", () => {
 		let spec = vmSpec(launch, CONTEXT);
-		expect(spec.environment.NO_PROXY).toBe("localhost,127.0.0.1,::1");
-		expect(spec.environment.no_proxy).toBe("localhost,127.0.0.1,::1");
+		expect(spec.environment.NO_PROXY).toBe("localhost,127.0.0.1,::1,[::1]");
+		expect(spec.environment.no_proxy).toBe("localhost,127.0.0.1,::1,[::1]");
 	});
 
 	test("a URL on the host's loopback its proxy allows is named as the guest reaches it, and no other", () => {
@@ -375,6 +376,45 @@ describe("what a launch's microVM is given", () => {
 		expect(spec.environment.ELSEWHERE).toBe("https://chopin.example.com");
 	});
 
+	test("a URL's host is read as a URL parser reads its authority: after its userinfo, before its port, in any form of the loopback", () => {
+		let hosts = ["127.0.0.1:8787", "[::1]:5432", "localhost"];
+		for (
+			let [value, named] of [
+				["http://user:pass@127.0.0.1:8787/api", "http://user:pass@host.chopin.internal:8787/api"],
+				["http://2130706433:8787", "http://host.chopin.internal:8787"],
+				["HTTP://[0:0::1]:5432/x", "HTTP://host.chopin.internal:5432/x"],
+				[
+					"postgresql://m_1@localhost/db?sslmode=disable",
+					"postgresql://m_1@host.chopin.internal/db?sslmode=disable",
+				],
+				["ws://LOCALHOST./socket", "ws://host.chopin.internal/socket"],
+				[
+					"a=http://127.1:8787,b=http://localhost:3000",
+					"a=http://host.chopin.internal:8787,b=http://localhost:3000",
+				],
+			]
+		) {
+			expect(hostLoopbackInGuest(value!, hosts), value).toBe(named!);
+		}
+		// Not this machine's loopback, or not a port the list allows there: left as it is.
+		for (
+			let value of [
+				"http://localhost:8787@evil.example/",
+				"http://localhost@evil.example/",
+				"http://localhost:80foo/",
+				"http://localhost:8787x",
+				"http://127.0.0.1:99999/",
+				"http://127.0.0.1:8788/",
+				"https://localhost:8443/",
+				"svn://localhost/repo",
+				"http://host.chopin.internal:8787/",
+				"http://128.0.0.1:8787/",
+			]
+		) {
+			expect(hostLoopbackInGuest(value, hosts), value).toBe(value);
+		}
+	});
+
 	test("a guest boots with the memory and vCPUs it was sized with, and NVX is asked for more than one vCPU only", () => {
 		let sized = vmSpec(launch, { ...CONTEXT, size: { memoryMib: 8192, processors: 4 } });
 		let words = nvxArguments(sized, ARTIFACTS, "kvm", "/env.json");
@@ -391,8 +431,8 @@ describe("what a launch's microVM is given", () => {
 			env: { HTTPS_PROXY: "http://evil.example:8080", NO_PROXY: "*", no_proxy: "*" },
 		}, CONTEXT);
 		expect(spec.environment.HTTPS_PROXY).toBe("http://10.0.0.1:41234");
-		expect(spec.environment.NO_PROXY).toBe("localhost,127.0.0.1,::1");
-		expect(spec.environment.no_proxy).toBe("localhost,127.0.0.1,::1");
+		expect(spec.environment.NO_PROXY).toBe("localhost,127.0.0.1,::1,[::1]");
+		expect(spec.environment.no_proxy).toBe("localhost,127.0.0.1,::1,[::1]");
 	});
 
 	test("the environment goes in its file and never on the command line", () => {
