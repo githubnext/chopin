@@ -277,6 +277,8 @@ test("a Markdown decision reads the same inline in the document and in Decisions
 	await expect(answered.locator(".question-body ul")).toBeHidden();
 	await more.click();
 	await expect(answered.locator(".question-body ul > li")).toHaveCount(2);
+	// A card's diagram is drawn once the pane scrolls it into reach.
+	await answered.locator("[data-question-diagram]").scrollIntoViewIfNeeded();
 	await expect(answered.locator('[data-question-diagram="drawn"] svg')).toBeVisible();
 	await test.info().attach("decision-markdown-answered", {
 		body: await answered.screenshot({ animations: "disabled" }),

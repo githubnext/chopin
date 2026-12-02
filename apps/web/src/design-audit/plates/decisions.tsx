@@ -1,10 +1,18 @@
-import { DecisionCard, Decisions, QuestionnaireCard } from "@chopin/editor";
+import { useState } from "react";
+import {
+	DecisionCard,
+	Decisions,
+	DecisionSummaryCard,
+	keepCollapsedView,
+	QuestionnaireCard,
+} from "@chopin/editor";
 import { DECIDED, questionnaireFixtureStore } from "@chopin/editor/questionnaire-fixtures";
 
 import { motionContract } from "../../motion-contract";
 import { AuditPlate, StateLabel } from "../frame";
 
 import type { Questionnaire } from "@chopin/dialect";
+import type { DecisionsProps } from "@chopin/editor";
 import type { ReactNode } from "react";
 
 let DENSITY: Questionnaire = {
@@ -42,7 +50,51 @@ let DENSITY_DECIDED: Questionnaire = {
 	})),
 };
 
+let TONE: Questionnaire = {
+	id: "audit-tone",
+	status: "discarded",
+	questions: [{
+		id: "q",
+		header: "Tone",
+		prompt: "Should empty states use a sentence or a heading?",
+		multiple: false,
+		options: [{ id: "sentence", label: "A sentence" }, { id: "heading", label: "A heading" }],
+	}],
+};
+
+let SPACING_DECIDED: Questionnaire = {
+	id: "audit-spacing-decided",
+	by: "olivia",
+	at: "2026-08-29T10:00:00.000Z",
+	status: "decided",
+	questions: [{
+		id: "rows",
+		header: "Rows",
+		prompt: "How much space should a list row take?",
+		multiple: false,
+		options: [{ id: "28", label: "28px" }, { id: "32", label: "32px" }],
+		answer: "28px",
+		choices: ["28"],
+	}, {
+		id: "sections",
+		header: "Sections",
+		prompt: "And between sections?",
+		multiple: false,
+		options: [{ id: "16", label: "16px" }, { id: "24", label: "24px" }],
+		answer: "24px",
+		choices: ["24"],
+	}],
+};
+
 let DECK = questionnaireFixtureStore([DENSITY, ROLLOUT]);
+let COLLAPSED = questionnaireFixtureStore([
+	{ ...ROLLOUT, id: "audit-rollout-collapsed" },
+	{ ...DENSITY_DECIDED, id: "audit-density-collapsed" },
+	{ ...DECIDED, id: "audit-auth-collapsed" },
+	{ ...TONE, id: "audit-tone-collapsed" },
+]);
+/** Whose Decisions view the collapsed specimen is: a person who chose Collapse all. */
+const COLLAPSED_VIEWER = "design-audit-collapsed";
 let SINGLE = questionnaireFixtureStore([{ ...ROLLOUT, id: "audit-rollout-single" }, {
 	...DECIDED,
 	id: "audit-auth-single",
@@ -53,18 +105,57 @@ let EMPTY = questionnaireFixtureStore([]);
 let MOTION = motionContract("collapse");
 let QUESTION_MOTION = { contract: motionContract("content-swap"), immediately: () => false };
 
-function Pane({ label, store }: { label: string; store: typeof DECK }) {
+function Pane(
+	{ children, label, reveal, self = "maggieappleton", store }: {
+		children?: ReactNode;
+		label: string;
+		reveal?: DecisionsProps["reveal"];
+		self?: string;
+		store: typeof DECK;
+	},
+) {
 	return (
 		<Sample label={label}>
 			<div className="design-audit-decisions-pane">
 				<Decisions
 					motion={MOTION}
 					questionMotion={QUESTION_MOTION}
-					self="maggieappleton"
+					reveal={reveal}
+					self={self}
 					store={store}
 				/>
 			</div>
+			{children}
 		</Sample>
+	);
+}
+
+/**
+ * The pane as it opens for a person who chose Collapse all, which is kept in this browser, and a
+ * decision a link asks for (as a past decision found by the inbox's search does) opening in it.
+ */
+function CollapsedPane() {
+	useState(() => keepCollapsedView(COLLAPSED_VIEWER, true));
+	let [reveal, setReveal] = useState<DecisionsProps["reveal"]>();
+	return (
+		<Pane
+			label="Collapsed: open, answered and discarded"
+			reveal={reveal}
+			self={COLLAPSED_VIEWER}
+			store={COLLAPSED}
+		>
+			<button
+				className="btn btn-sm btn-secondary justify-self-start"
+				onClick={() =>
+					setReveal(current => ({
+						widget: "audit-auth-collapsed",
+						token: (current?.token ?? 0) + 1,
+					}))}
+				type="button"
+			>
+				Open a link to the auth decision
+			</button>
+		</Pane>
 	);
 }
 
@@ -80,7 +171,7 @@ function Sample({ children, label }: { children: ReactNode; label: string }) {
 export function DecisionsPlate() {
 	return (
 		<AuditPlate
-			description="The Decisions pane with an open deck, one open decision, resolved history, relation notes and no decisions."
+			description="The Decisions pane with an open deck, one open decision, resolved history, relation notes and no decisions; then collapsed: every card at once, and each kind of card on its own, showing only its questions and the answer chosen."
 			item="decisions"
 			title="Decisions"
 		>
@@ -89,6 +180,39 @@ export function DecisionsPlate() {
 				<Pane label="One open decision with history" store={SINGLE} />
 				<Pane label="Resolved only" store={RESOLVED} />
 				<Pane label="No decisions yet" store={EMPTY} />
+				<CollapsedPane />
+				<Sample label="Collapsed cards: answered, two questions, unanswered, discarded, expired">
+					{/* Each collapsed card as Decisions draws it, opened again by a press. */}
+					<div className="plan-decisions">
+						<div className="design-audit-decisions-stack">
+							<DecisionSummaryCard
+								onExpand={() => {}}
+								status="decided"
+								value={{ ...DENSITY_DECIDED, id: "audit-summary-decided" }}
+							/>
+							<DecisionSummaryCard
+								onExpand={() => {}}
+								status="decided"
+								value={{ ...SPACING_DECIDED, id: "audit-summary-two" }}
+							/>
+							<DecisionSummaryCard
+								onExpand={() => {}}
+								status="open"
+								value={{ ...ROLLOUT, id: "audit-summary-open" }}
+							/>
+							<DecisionSummaryCard
+								onExpand={() => {}}
+								status="discarded"
+								value={{ ...TONE, id: "audit-summary-discarded" }}
+							/>
+							<DecisionSummaryCard
+								onExpand={() => {}}
+								status="expired"
+								value={{ ...DENSITY, id: "audit-summary-expired", status: "expired" }}
+							/>
+						</div>
+					</div>
+				</Sample>
 				<Sample label="Resolved, related text removed and no related text">
 					{/* Each card as Decisions lists it, with the relation its store would report. */}
 					<div className="plan-decisions">

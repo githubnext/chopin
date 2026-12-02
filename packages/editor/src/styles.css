@@ -2009,6 +2009,96 @@
 	max-width: calc(var(--plan-measure) + var(--plan-gutter) * 2);
 }
 
+/* Collapse all, above the cards at their right edge. */
+.plan-decisions-toolbar {
+	display: flex;
+	justify-content: flex-end;
+	margin-block-end: calc(var(--spacing) * 2);
+}
+
+/*
+ * A collapsed decision: each question and the answer chosen, drawn as the document's decision
+ * hover card draws one (`.plan-decision-question`, `.plan-decision-answer`), the whole card the
+ * button that opens it.
+ */
+.decision-summary {
+	display: flex;
+	width: 100%;
+	align-items: flex-start;
+	gap: 0.5rem;
+	padding: 0.75rem;
+	border-radius: inherit;
+	text-align: start;
+	font-size: var(--plan-text-sm, var(--text-sm));
+	line-height: var(--text-sm--line-height);
+}
+
+.decision-summary:hover {
+	background: var(--color-hover);
+}
+
+.decision-summary-lines {
+	display: flex;
+	min-width: 0;
+	flex: 1;
+	flex-direction: column;
+	gap: 0.625rem;
+}
+
+.decision-summary-line {
+	display: flex;
+	min-width: 0;
+	flex-direction: column;
+	gap: 0.375rem;
+}
+
+.decision-summary-question {
+	line-height: var(--text-xs--line-height);
+	font-weight: 500;
+	color: var(--color-text-secondary);
+	overflow-wrap: anywhere;
+}
+
+.decision-summary-answer {
+	--color-icon: var(--color-success);
+	display: flex;
+	align-items: flex-start;
+	gap: 0.375rem;
+	min-width: 0;
+	font-weight: 500;
+	color: var(--color-success);
+}
+
+.decision-summary-answer > span:last-child {
+	min-width: 0;
+	color: var(--color-text-primary);
+	overflow-wrap: anywhere;
+}
+
+/* No answer: what became of the card, in quiet ink beside a quiet mark. */
+.decision-summary-answer:not([data-status="answered"]) {
+	--color-icon: var(--color-text-tertiary);
+	font-weight: 400;
+	color: var(--color-text-tertiary);
+}
+
+.decision-summary-answer:not([data-status="answered"]) > span:last-child {
+	color: var(--color-text-tertiary);
+}
+
+.decision-summary-pending {
+	display: inline-flex;
+	flex: none;
+}
+
+/* Beside the first question's line. */
+.decision-summary-chevron {
+	--color-icon: var(--color-text-tertiary);
+	flex: none;
+	margin-block-start: calc((var(--text-xs--line-height) * 1em - 1rem) / 2);
+	color: var(--color-text-tertiary);
+}
+
 .plan-decisions-content--empty {
 	display: flex;
 	width: 100%;

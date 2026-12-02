@@ -205,8 +205,8 @@
 }
 
 .decision-row-outcome > svg {
+	--color-icon: var(--color-success);
 	flex: none;
-	color: var(--color-success);
 }
 
 .decision-row[data-status="answered"] .decision-row-outcome > span {

@@ -141,3 +141,48 @@ test("an address that is not open says so, and an empty inbox says what will app
 	await expect(empty.getByRole("heading", { name: "No open decisions" })).toBeVisible();
 	await expect(empty.getByRole("button", { name: "Next decision" })).toHaveCount(0);
 });
+
+test(
+	"a search lists past decisions under the open ones, which the arrow keys reach",
+	async ({ page }, info) => {
+		let audit = plate(page, "decisions-inbox");
+		let specimen = audit.locator(".design-audit-inbox-grid").nth(2).locator(".project-sidebar")
+			.first();
+		await specimen.scrollIntoViewIfNeeded();
+		let open = specimen.locator("[data-decision-row]");
+		let past = specimen.locator("[data-decision-past]");
+		await expect(specimen.getByRole("heading", { name: "Past decisions" })).toBeVisible();
+		await expect(open).toHaveCount(1);
+		await expect(past).toHaveCount(4);
+		await expect(past.first()).toHaveAccessibleName(
+			"Sidebar density. Answered: Compact rows, comfortable section spacing. chopin, Decisions sidebar",
+		);
+		await expect(past.first()).toHaveAttribute(
+			"href",
+			"/documents/octo-org/chopin/decisions-sidebar?decision=past-density",
+		);
+		await expect(past.nth(2)).toContainText("Discarded");
+
+		// One list for the keys: down from the last open row is the first past one, and back.
+		await open.first().focus();
+		await page.keyboard.press("ArrowDown");
+		await expect(past.first()).toBeFocused();
+		await page.keyboard.press("ArrowUp");
+		await expect(open.first()).toBeFocused();
+
+		await specimen.getByRole("button", { name: "Show more past decisions" }).click();
+		await expect(past).toHaveCount(6);
+		await expect(specimen.getByRole("button", { name: "Show more past decisions" })).toHaveCount(0);
+
+		// Typing narrows what was found at once, as it narrows the open ones, and searches again.
+		await specimen.getByRole("searchbox", { name: "Search decisions" }).fill("density chopin");
+		await expect(open).toHaveCount(1);
+		await expect(past).toHaveCount(2);
+		await scan(
+			page,
+			info,
+			"decisions-inbox-past",
+			'[data-audit-item="decisions-inbox"] .design-audit-inbox-grid:nth-of-type(3)',
+		);
+	},
+);

@@ -29,8 +29,10 @@ export {
 	visibleDecisionView,
 } from "./decision-state";
 export type { DecisionView, DecisionViewState, OpeningPhase } from "./decision-state";
+export { DecisionSummaryCard } from "./decision-summary-card";
 export { Decisions } from "./decisions";
 export type { DecisionsProps } from "./decisions";
+export { keepCollapsedView } from "./decisions-view";
 export { Deck, DECK_FRONT_EVENT, revealDeckItem } from "./deck";
 export type { DeckItem, DeckProps } from "./deck";
 export {
