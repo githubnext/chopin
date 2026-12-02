@@ -278,6 +278,58 @@ describe("an App installation token for a launch on a machine", () => {
 		expect(grant).toMatchObject({ permissions: { contents: "write", workflows: "write" } });
 	});
 
+	it("reads its pull request's CI where the installation lets it, and never writes it", async () => {
+		let pushes = { contents: "write", pull_requests: "write", metadata: "read" };
+		let cases = [
+			[
+				{ actions: "write", checks: "read", statuses: "write" },
+				{ actions: "read", checks: "read", statuses: "read" },
+			],
+			[{ checks: "read" }, { checks: "read" }],
+			// Without any of them the launch still gets its token.
+			[{}, {}],
+		] as const;
+		for (let [granted, ci] of cases) {
+			for (let launch of ["build", "investigation", "planner"] as const) {
+				let github = app({ ...pushes, issues: "read", ...granted });
+				let grant = launch === "planner"
+					? await launchGitHubToken(
+						{ ...deps(github).value, user: async () => ({ id: "U_bob", login: "bob" }) },
+						MACHINE,
+						{ repository: "octo-org/score", purpose: "planner", document: "D_1" },
+					)
+					: await launchGitHubToken(
+						deps(github, { run: { kind: launch, starter: "alice" } }).value,
+						MACHINE,
+						{ repository: "octo-org/score", purpose: "run", run: "run-1" },
+					);
+				expect(grant).toMatchObject({ token: "ghs_1", kind: "installation" });
+				expect("permissions" in grant && grant.permissions).toEqual({ ...pushes, ...ci });
+			}
+		}
+	});
+
+	it("asks only to read contents for a prototype, whatever else the installation grants", async () => {
+		let github = app({
+			contents: "write",
+			pull_requests: "write",
+			metadata: "read",
+			workflows: "write",
+			actions: "write",
+			checks: "write",
+			statuses: "write",
+		});
+		let grant = await launchGitHubToken(
+			deps(github, { run: { kind: "spike", starter: "alice" } }).value,
+			MACHINE,
+			{ repository: "octo-org/score", purpose: "run", run: "run-1" },
+		);
+		expect("permissions" in grant && grant.permissions).toEqual({
+			contents: "read",
+			metadata: "read",
+		});
+	});
+
 	it("lets an investigation push, and a prototype only read", async () => {
 		for (
 			let [kind, wanted] of [

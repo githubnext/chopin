@@ -31,20 +31,22 @@ Configure the App with these settings:
 Contents:        Read and write
 Pull requests:   Read and write
 Workflows:       Read and write
+Actions:         Read-only
 Checks:          Read-only
 Commit statuses: Read-only
 Issues:          Read-only
 Metadata:        Read-only (automatic)
 ```
 
-| Permission                 | What Chopin uses it for                                                                          |
-| -------------------------- | ------------------------------------------------------------------------------------------------ |
-| Contents                   | Reading repository files in Chopin. Paired machines push branches.                               |
-| Pull requests              | Previewing linked pull requests and running Planner pull request tools. Machines open draft PRs. |
-| Workflows                  | Letting paired machines push changes to `.github/workflows`.                                     |
-| Checks and Commit statuses | Letting the Planner inspect CI checks and statuses on pull requests.                             |
-| Issues                     | Previewing linked GitHub issues. Without it, issue links appear as plain links.                  |
-| Metadata                   | Granted automatically to every GitHub App.                                                       |
+| Permission                 | What Chopin uses it for                                                                              |
+| -------------------------- | ---------------------------------------------------------------------------------------------------- |
+| Contents                   | Reading repository files in Chopin. Paired machines push branches.                                   |
+| Pull requests              | Previewing linked pull requests and running Planner pull request tools. Machines open draft PRs.     |
+| Workflows                  | Letting paired machines push changes to `.github/workflows`.                                         |
+| Actions                    | Letting builds and Planners on paired machines see their pull requests' workflow runs.               |
+| Checks and Commit statuses | Letting the Planner, and builds on paired machines, inspect CI checks and statuses on pull requests. |
+| Issues                     | Previewing linked GitHub issues. Without it, issue links appear as plain links.                      |
+| Metadata                   | Granted automatically to every GitHub App.                                                           |
 
 ### Who writes to repositories
 
