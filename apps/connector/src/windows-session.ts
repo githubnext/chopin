@@ -272,24 +272,28 @@ export function windowsSessions(options: SessionsOptions) {
 		exec(
 			session: Session,
 			launch: {
-				command: string[];
+				/** The program and its arguments, or a whole command line as Windows parses one. */
+				command: string[] | { commandLine: string };
 				cwd: string;
 				env: Record<string, string | undefined>;
 				stdin: "pipe" | "ignore";
 			},
 		): ChildProcess {
+			let line = Array.isArray(launch.command) ? undefined : launch.command.commandLine;
 			let file = request(session.id, `exec-${randomBytes(4).toString("hex")}.json`, {
 				version: "1.0.0",
 				process: {
+					...line === undefined ? {} : { commandLine: line },
 					cwd: launch.cwd,
 					env: windowsEnvironment(launch.env),
 					inheritDefaultEnv: true,
 					timeout: 0,
 				},
 			});
+			let words = Array.isArray(launch.command) ? ["--", ...launch.command] : [];
 			return (options.spawnExec ?? spawn)(
 				options.wxcExec,
-				[file, "--operation", "exec", "--container-id", session.sandboxId, "--", ...launch.command],
+				[file, "--operation", "exec", "--container-id", session.sandboxId, ...words],
 				{ stdio: [launch.stdin, "pipe", "pipe"], windowsHide: true },
 			);
 		},
