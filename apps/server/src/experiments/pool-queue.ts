@@ -190,14 +190,28 @@ export class PoolQueue {
 		this.enqueue(admitted.item);
 	}
 
+	/**
+	 * The items of a kind that wait, in the order admission takes them: in turn by person, each
+	 * person's oldest first; and after all of those, each a cap holds back until one of its person's
+	 * ends (only where a cap is set).
+	 */
 	#order(kind: PoolItem["kind"]) {
 		let turns = this.#turns[kind];
-		return fairOrder(
+		let fair = fairOrder(
 			this.#waiting.filter(item => item.kind === kind),
 			undefined,
 			user => turns.last(user),
 			item => item.userId,
 		);
+		let counted = new Map<string, number>();
+		let free = fair.filter(item => {
+			let more = counted.get(item.userId) ?? 0;
+			let cap = kind === "planner" ? this.caps(item.userId).planners : this.caps(item.userId).runs;
+			if (!under(cap, this.running(item.userId, kind) + more)) return false;
+			counted.set(item.userId, more + 1);
+			return true;
+		});
+		return [...free, ...fair.filter(item => !free.includes(item))];
 	}
 
 	/** A Planner whose disk is on another live machine with room for it waits for that machine. */
