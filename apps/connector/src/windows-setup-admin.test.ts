@@ -380,6 +380,207 @@ test.skipIf(!run)(
 );
 
 test.skipIf(!run)(
+	"what a folder anyone could write leads to outside Program Files\\Chopin keeps its owner, its access and its files",
+	() => {
+		// Outside: a folder of its own owner and access, with files.
+		let outside = join(work, "outside");
+		mkdirSync(join(outside, "inner"), { recursive: true });
+		writeFileSync(join(outside, "keep.txt"), "keep");
+		writeFileSync(join(outside, "inner", "keep.txt"), "keep");
+		execFileSync("icacls.exe", [
+			outside,
+			"/inheritance:r",
+			"/grant:r",
+			"*S-1-5-18:(OI)(CI)F",
+			`*${me}:(OI)(CI)F`,
+			"*S-1-5-32-545:(OI)(CI)R",
+			"/c",
+			"/q",
+		]);
+		let before = {
+			access: access(outside),
+			inner: access(join(outside, "inner")),
+			files: readdirSync(outside).sort(),
+		};
+		// Inside: a folder anyone can write, which leads there every way a name can.
+		let open = join(DIR, "open");
+		mkdirSync(join(open, "deep"), { recursive: true });
+		execFileSync("icacls.exe", [open, "/grant", "*S-1-5-32-545:(OI)(CI)F", "/c", "/q"]);
+		symlinkSync(outside, join(open, "deep", "junction"), "junction");
+		symlinkSync(outside, join(open, "folder"), "dir");
+		symlinkSync(join(outside, "keep.txt"), join(open, "file.txt"), "file");
+		let { result } = elevated({ action: "setup", from: PROGRAMS!, programs: programs() }, {
+			unprivileged: true,
+		});
+		expect({ failed: result.failed, error: result.error }).toEqual({ failed: null, error: null });
+		expect(existsSync(open)).toBe(false);
+		expect({
+			access: access(outside),
+			inner: access(join(outside, "inner")),
+			files: readdirSync(outside).sort(),
+		}).toEqual(before);
+		expect(readFileSync(join(outside, "keep.txt"), "utf8")).toBe("keep");
+		expect(readFileSync(join(outside, "inner", "keep.txt"), "utf8")).toBe("keep");
+	},
+	600_000,
+);
+
+/**
+ * A person racing the repair, as a standard user: in a folder of their own, open to them alone by its
+ * own access (so no access Program Files\Chopin is given reaches it), they make `a.txt` and `sub`,
+ * holding a file named as a program chopin keeps, and open handles to the folder and to `sub` while
+ * they still may. When setup opens `a.txt`, which breaks their oplock on it, they rename `sub` away
+ * and make a junction named `sub` to Program Files\Chopin, through those handles.
+ */
+const RACE = String.raw`Add-Type -TypeDefinition @'
+using System; using System.IO; using System.Text; using System.Threading; using System.Runtime.InteropServices; using System.Security.Principal; using Microsoft.Win32.SafeHandles;
+public static class Race {
+	[DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool LogonUserW(string u, string d, string p, int type, int provider, out IntPtr token);
+	[DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern SafeFileHandle CreateFileW(string n, uint a, uint s, IntPtr sa, uint d, uint f, IntPtr t);
+	[DllImport("kernel32.dll", SetLastError = true)] static extern bool DeviceIoControl(SafeFileHandle h, uint code, byte[] inb, int inl, IntPtr outb, int outl, out int ret, IntPtr o);
+	[DllImport("kernel32.dll", SetLastError = true)] static extern bool SetFileInformationByHandle(SafeFileHandle h, int cls, byte[] buf, int size);
+	[DllImport("ntdll.dll")] static extern int NtCreateFile(out IntPtr h, uint a, ref OA oa, out IOSB io, IntPtr alloc, uint attr, uint share, uint disp, uint opts, IntPtr ea, uint eal);
+	[StructLayout(LayoutKind.Sequential)] struct US { public ushort Length; public ushort Max; public IntPtr Buffer; }
+	[StructLayout(LayoutKind.Sequential)] struct OA { public int Length; public IntPtr Root; public IntPtr Name; public uint Attributes; public IntPtr Sd; public IntPtr Qos; }
+	[StructLayout(LayoutKind.Sequential)] struct IOSB { public IntPtr Status; public IntPtr Info; }
+	static string Err() { return "error " + Marshal.GetLastWin32Error(); }
+	public static string Run(string user, string password, string root, string aside, string target) {
+		IntPtr token;
+		if (!LogonUserW(user, ".", password, 3, 0, out token)) return "logon " + Err();
+		var log = new StringBuilder();
+		using (var id = new WindowsIdentity(token)) using (id.Impersonate()) {
+			string sub = Path.Combine(root, "sub");
+			var mine = new System.Security.AccessControl.DirectorySecurity();
+			mine.SetSecurityDescriptorSddlForm("D:PAI(A;OICI;FA;;;" + id.User.Value + ")(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)");
+			Directory.CreateDirectory(root, mine);
+			Directory.CreateDirectory(sub, mine);
+			File.WriteAllText(Path.Combine(root, "a.txt"), "a");
+			File.WriteAllText(Path.Combine(sub, "chopin-checkout-projection.exe"), "planted");
+			SafeFileHandle folder = CreateFileW(root, 0x100027, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+			SafeFileHandle held = CreateFileW(sub, 0x110000, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+			if (folder.IsInvalid || held.IsInvalid) return "handles " + Err();
+			SafeFileHandle a = CreateFileW(Path.Combine(root, "a.txt"), 0x80000000, 7, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero);
+			var ev = new ManualResetEvent(false);
+			IntPtr o = Marshal.AllocHGlobal(32);
+			for (int i = 0; i < 32; i += 8) Marshal.WriteInt64(o, i, 0);
+			Marshal.WriteIntPtr(o, 24, ev.SafeWaitHandle.DangerousGetHandle());
+			int n;
+			if (DeviceIoControl(a, 0x00090008, null, 0, IntPtr.Zero, 0, out n, o) || Marshal.GetLastWin32Error() != 997) return "oplock " + Err();
+			Console.WriteLine("ready");
+			Console.Out.Flush();
+			if (!ev.WaitOne(300000)) return "no break";
+			log.Append("broken at " + DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + "; ");
+			byte[] name = Encoding.Unicode.GetBytes(@"\??\" + Path.Combine(aside, "sub"));
+			byte[] info = new byte[24 + name.Length + 2];
+			BitConverter.GetBytes(name.Length).CopyTo(info, 16);
+			name.CopyTo(info, 20);
+			log.Append(SetFileInformationByHandle(held, 3, info, info.Length) ? "renamed sub; " : "rename refused (" + Err() + "); ");
+			// The junction takes sub's name if sub moved, or a new name if not: either is a name added
+			// to the folder through the handle opened before it was sealed.
+			string made = log.ToString().Contains("renamed sub") ? "sub" : "new";
+			US us = new US(); us.Length = (ushort)(made.Length * 2); us.Max = (ushort)(made.Length * 2 + 2); us.Buffer = Marshal.StringToHGlobalUni(made);
+			IntPtr pus = Marshal.AllocHGlobal(Marshal.SizeOf(us)); Marshal.StructureToPtr(us, pus, false);
+			OA oa = new OA(); oa.Length = Marshal.SizeOf(oa); oa.Root = folder.DangerousGetHandle(); oa.Name = pus; oa.Attributes = 0x40;
+			IntPtr h; IOSB io;
+			int st = NtCreateFile(out h, 0x40100000, ref oa, out io, IntPtr.Zero, 0, 7, 2, 0x200021, IntPtr.Zero, 0);
+			if (st != 0) log.Append("create " + made + " refused (0x" + st.ToString("X8") + "); ");
+			else using (var j = new SafeFileHandle(h, true)) {
+				log.Append("created " + made + "; ");
+				byte[] t = Encoding.Unicode.GetBytes(@"\??\" + target);
+				byte[] buf = new byte[16 + t.Length + 4];
+				BitConverter.GetBytes(0xA0000003).CopyTo(buf, 0);
+				BitConverter.GetBytes((ushort)(8 + t.Length + 4)).CopyTo(buf, 4);
+				BitConverter.GetBytes((ushort)t.Length).CopyTo(buf, 10);
+				BitConverter.GetBytes((ushort)(t.Length + 2)).CopyTo(buf, 12);
+				t.CopyTo(buf, 16);
+				log.Append(DeviceIoControl(j, 0x000900A4, buf, buf.Length, IntPtr.Zero, 0, out n, IntPtr.Zero) ? "junction made; " : "junction refused (" + Err() + "); ");
+			}
+			a.Dispose();
+		}
+		return log.ToString();
+	}
+}
+'@
+[Race]::Run($args[0], $args[1], $args[2], $args[3], $args[4])
+`;
+
+test.skipIf(!run)(
+	"a person racing the repair through handles they opened before it can't make it remove what chopin keeps",
+	async () => {
+		elevated({ action: "setup", from: PROGRAMS!, programs: programs() });
+		let kept = programs();
+		let user = "chopin-race";
+		let password = `Aa1!${randomBytes(12).toString("hex")}`;
+		execFileSync("net.exe", ["user", user, password, "/add", "/y"]);
+		try {
+			let aside = join(work, "aside");
+			mkdirSync(aside);
+			execFileSync("icacls.exe", [aside, "/grant", `${user}:(OI)(CI)F`, "/c", "/q"]);
+			// A broken install: Program Files\Chopin open to everyone.
+			execFileSync("icacls.exe", [DIR, "/grant", "*S-1-5-32-545:(OI)(CI)F", "/c", "/q"]);
+			let racer = join(work, "race.ps1");
+			writeFileSync(racer, RACE, "utf8");
+			let person = Bun.spawn([
+				windowsPowerShell(),
+				"-NoProfile",
+				"-ExecutionPolicy",
+				"Bypass",
+				"-File",
+				racer,
+				user,
+				password,
+				join(DIR, "planted"),
+				aside,
+				DIR,
+			], { stdout: "pipe", stderr: "pipe" });
+			let reader = person.stdout.getReader();
+			let said = "";
+			while (!said.includes("ready")) {
+				let { value, done } = await reader.read();
+				if (done) break;
+				said += new TextDecoder().decode(value);
+			}
+			expect(said).toContain("ready");
+			let started = Date.now();
+			let { result } = elevated({ action: "setup", from: PROGRAMS!, programs: programs() });
+			for (;;) {
+				let { value, done } = await reader.read();
+				if (done) break;
+				said += new TextDecoder().decode(value);
+			}
+			await person.exited;
+			console.log(
+				`race: ${said.trim().replace(/\s+/g, " ")}; setup: ${result.failed ?? "ok"} ${
+					result.error ?? ""
+				}`,
+			);
+			let broken = Number(/broken at (\d+)/.exec(said)?.[1]);
+			expect(broken).toBeGreaterThan(0);
+			// Setup sealed the folder before it looked in it, so once it was looking (its open broke the
+			// oplock), the handles opened before could neither move sub nor add a name. (Something else
+			// opening a.txt first, such as a virus scan, breaks it before setup starts, and proves nothing.)
+			if (broken >= started) {
+				expect(said).toContain("rename refused");
+				expect(said).toContain("create new refused");
+			}
+			// Whatever the person managed, what chopin keeps is as it was.
+			expect(programs()).toEqual(kept);
+			// And the next run, with no one racing it, finishes the repair.
+			let again = elevated({ action: "setup", from: PROGRAMS!, programs: programs() });
+			expect({ failed: again.result.failed, error: again.result.error }).toEqual({
+				failed: null,
+				error: null,
+			});
+			expect(existsSync(join(DIR, "planted"))).toBe(false);
+			expect(access(DIR)).not.toMatch(/BUILTIN\\Users:\(OI\)\(CI\)\(F\)/);
+		} finally {
+			spawnSync("net.exe", ["user", user, "/delete", "/y"]);
+		}
+	},
+	600_000,
+);
+
+test.skipIf(!run)(
 	"setup repairs a Program Files\\Chopin that shuts the Administrators out, and never changes a file it shares a name with",
 	() => {
 		// A read-only file elsewhere, also named in Program Files\Chopin.
