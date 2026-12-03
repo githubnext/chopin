@@ -116,7 +116,7 @@ test("a launch that never starts leaves nothing of its environment, its tokens, 
 	};
 	let artifacts = {
 		root: base,
-		nvx: join(base, "nvx.exe"),
+		nvx: join(base, "bin", "nvx"),
 		layer: {
 			path: join(base, "ubuntu-distro.erofs"),
 			uuid: "0".repeat(8) + "-0000-0000-0000-" + "0".repeat(12),
@@ -451,38 +451,25 @@ test("a download its server never answers says which URL it couldn't download, a
 	expect(existsSync(join(scratch, "unanswered.deb"))).toBe(false);
 });
 
-test("nvx's folder is read from the OpenVMM command line it prints, on Linux and Windows", () => {
+test("nvx's folder is read from the OpenVMM command line it prints", () => {
 	expect(
 		runFolderOf(
 			">> /nvx/bin/openvmm --machine microvm --microvm-control-console listen=/tmp/nvx-sandbox-run-5821597868702c8d/control.sock --microvm-report /tmp/nvx-sandbox-run-5821597868702c8d/outcome.json --guest-shutdown-action exit",
-			"linux",
 		),
 	).toBe("/tmp/nvx-sandbox-run-5821597868702c8d");
 	expect(
 		runFolderOf(
-			">> C:\\nvx\\bin\\openvmm.exe --microvm-control-console listen=//./pipe/openvmm-microvm-a23d --microvm-report C:\\Users\\mona\\AppData\\Local\\Temp\\nvx-sandbox-run-7158f3d7\\outcome.json --guest-shutdown-action exit",
-			"win32",
+			'>> /nvx/bin/openvmm --microvm-report "/home/Mona Lisa/tmp/nvx-sandbox-run-7158f3d7/outcome.json"',
 		),
-	).toBe("C:\\Users\\mona\\AppData\\Local\\Temp\\nvx-sandbox-run-7158f3d7");
-	expect(
-		runFolderOf(
-			'>> "C:\\nvx\\bin\\openvmm.exe" --microvm-report "C:\\Users\\Mona Lisa\\AppData\\Local\\Temp\\nvx-sandbox-run-7158f3d7\\outcome.json"',
-			"win32",
-		),
-	).toBe("C:\\Users\\Mona Lisa\\AppData\\Local\\Temp\\nvx-sandbox-run-7158f3d7");
+	).toBe("/home/Mona Lisa/tmp/nvx-sandbox-run-7158f3d7");
 	// Only a folder of nvx's own is ever taken for one.
-	expect(runFolderOf(">> openvmm --microvm-report /home/mona/outcome.json", "linux"))
-		.toBeUndefined();
-	expect(runFolderOf(">> openvmm --machine microvm", "linux")).toBeUndefined();
+	expect(runFolderOf(">> openvmm --microvm-report /home/mona/outcome.json")).toBeUndefined();
+	expect(runFolderOf(">> openvmm --machine microvm")).toBeUndefined();
 });
 
-test("nvx's folders are looked for where nvx makes them, which on Linux only TMPDIR moves", () => {
-	expect(nvxTemporary({ TMP: "/fast/tmp", TEMP: "/fast/tmp" }, "linux")).toBe("/tmp");
-	expect(nvxTemporary({ TMPDIR: "/fast/tmp", TMP: "/elsewhere" }, "linux")).toBe("/fast/tmp");
-	expect(nvxTemporary({ TMP: "C:\\Temp", TEMP: "C:\\Users\\mona\\Temp" }, "win32")).toBe(
-		"C:\\Temp",
-	);
-	expect(nvxTemporary({ TEMP: "C:\\Users\\mona\\Temp" }, "win32")).toBe("C:\\Users\\mona\\Temp");
+test("nvx's folders are looked for where nvx makes them, which only TMPDIR moves", () => {
+	expect(nvxTemporary({ TMP: "/fast/tmp", TEMP: "/fast/tmp" })).toBe("/tmp");
+	expect(nvxTemporary({ TMPDIR: "/fast/tmp", TMP: "/elsewhere" })).toBe("/fast/tmp");
 });
 
 describe.skipIf(process.platform !== "linux")(

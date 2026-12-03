@@ -763,7 +763,7 @@ export function vmBuilder(options: {
 			await mkdir(output, { recursive: true });
 			// The build's guest is the layer's `nobody`, which owns nothing shared: it may write here
 			// alone.
-			if (process.platform !== "win32") await chmod(output, 0o777);
+			await chmod(output, 0o777);
 			try {
 				let node = await cached(
 					options.base,
@@ -791,7 +791,7 @@ export function vmBuilder(options: {
 					// folder.
 					let copy = join(building, "from");
 					await mkdir(copy);
-					if (process.platform !== "win32") await chmod(copy, 0o755);
+					await chmod(copy, 0o755);
 					let copied = await installInputs(recipe.from, copy).catch(error => {
 						throw new Error(
 							`Couldn't read ${recipe.from}, the folder --install-from names for ${job.name}: ${
@@ -1071,7 +1071,7 @@ export async function pruneImages(
 					// The record first: an image whose record is there always has its layer.
 					.sort((a, b) => Number(b === record) - Number(a === record));
 				for (let name of files) {
-					// A layer a microVM of another chopin still runs may not go yet on Windows: it goes later.
+					// One that can't go now goes at a later prune.
 					await rm(join(folder, name), { recursive: true, force: true }).catch(() => {});
 				}
 			} finally {

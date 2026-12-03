@@ -612,9 +612,9 @@ export async function connect(args: string[], injected: Injected = {}) {
 		});
 		sweepGitFolders(directory);
 		// Its agents' pool: the limits its owner last saved in Chopin, kept for this start until Chopin
-		// answers, held together by one cgroup or job where the machine can.
+		// answers, held together by one cgroup where the machine can.
 		let host = hostSize();
-		let cap = machineCap(host, service);
+		let cap = machineCap(service);
 		if ("reason" in cap) uncapped = cap.detail;
 		let waiting = waitingLaunches(directory, directory);
 		pool = resourcePool({

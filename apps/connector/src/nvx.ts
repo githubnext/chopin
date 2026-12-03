@@ -46,8 +46,6 @@ export type SupportHost = {
 	arch: string;
 	/** The user it runs as; a root one can't be a microVM's workload user. */
 	uid?: number;
-	/** Windows' own folder (`%SystemRoot%`). */
-	systemRoot?: string;
 	exists(path: string): boolean;
 	/** Whether this process may read and write the device at `path`. */
 	readWrite(path: string): boolean;
@@ -166,8 +164,8 @@ export type NvxArtifacts = {
  * The NVX package extracted at `root`, as its release lays it out: `bin/nvx` and the Ubuntu
  * distro layer with its manifest, which names the layer's UUID. Undefined when any is missing.
  */
-export function artifactsAt(root: string, platform: NodeJS.Platform): NvxArtifacts | undefined {
-	let nvx = join(root, "bin", platform === "win32" ? "nvx.exe" : "nvx");
+export function artifactsAt(root: string): NvxArtifacts | undefined {
+	let nvx = join(root, "bin", "nvx");
 	let layer = join(root, "guest", "ubuntu-distro.erofs");
 	let manifest = `${layer}.manifest.json`;
 	if (!existsSync(nvx) || !existsSync(layer) || !existsSync(manifest)) return undefined;
@@ -267,7 +265,10 @@ export type AgentImage = {
 /** The guest's own PATH, after the image's directories. */
 const GUEST_PATH = ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"];
 
-/** The variables only Windows sets, upper-cased: they name nothing a Linux guest has. */
+/**
+ * The variables only Windows sets, upper-cased: they name nothing a Linux guest has, and a guest is
+ * given none of them, in any case, whatever environment its launch is given.
+ */
 const WINDOWS_ONLY = new Set([
 	"ALLUSERSPROFILE",
 	"APPDATA",
@@ -313,17 +314,6 @@ const WINDOWS_ONLY = new Set([
 	"WINDIR",
 ]);
 
-/**
- * Whether `name` is the host's alone, which a guest is never given: a variable only Windows sets,
- * in any case, and on a Windows host its PATH and SHELL, which name Windows programs. Each would
- * name the host user's profile to a guest that has none of it.
- */
-function hostOnly(name: string, platform: NodeJS.Platform) {
-	let upper = name.toUpperCase();
-	return WINDOWS_ONLY.has(upper)
-		|| platform === "win32" && (upper === "PATH" || upper === "SHELL");
-}
-
 /** What the guest of one launch is: its shares, network, environment and command. */
 export type VmSpec = {
 	/** The layer and user it boots; the release's own Ubuntu layer and `nobody` without one. */
@@ -343,7 +333,6 @@ export type VmSpec = {
 
 /** What a launch's guest is built from besides the launch itself. */
 export type VmContext = {
-	platform: NodeJS.Platform;
 	/** The connector's state directory: the only place a guest may write, but what the owner adds. */
 	base: string;
 	image: AgentImage;
@@ -453,29 +442,10 @@ function realPath(path: string) {
 	}
 }
 
-/** Whether `path` is `parent` or inside it, on `platform`'s terms. */
-export function within(path: string, parent: string, platform: NodeJS.Platform) {
-	let paths = platform === "win32" ? win32 : posix;
-	let between = paths.relative(
-		platform === "win32" ? parent.toLowerCase() : parent,
-		platform === "win32" ? path.toLowerCase() : path,
-	);
-	return between === "" || !between.startsWith("..") && !paths.isAbsolute(between);
-}
-
-/**
- * The guest path of a host path. On Linux the guest sees each share where the host has it, so the
- * paths a launch's environment names and git's absolute pointers mean the same on both sides. On
- * Windows a drive's path is under `/mnt/<drive>`.
- */
-export function guestPath(host: string, platform: NodeJS.Platform): string {
-	if (platform !== "win32") return host;
-	let match = /^([A-Za-z]):[\\/]?(.*)$/.exec(host);
-	if (!match) {
-		throw new SandboxRefused(`${host} isn't a path on a drive, which a guest can't be given.`);
-	}
-	let rest = match[2]!.split(/[\\/]+/).filter(Boolean);
-	return posix.join("/mnt", match[1]!.toLowerCase(), ...rest);
+/** Whether `path` is `parent` or inside it. */
+export function within(path: string, parent: string) {
+	let between = posix.relative(parent, path);
+	return between === "" || !between.startsWith("..") && !posix.isAbsolute(between);
 }
 
 /**
@@ -489,7 +459,7 @@ const RESERVED = ["/etc", "/run", "/proc", "/sys", "/dev", "/.nvx-agent", "/work
  * whitespace, quotes, backslashes, `=` or control characters.
  */
 export function checkGuestPath(guest: string, host: string) {
-	if (guest === "/" || RESERVED.some(reserved => within(guest, reserved, "linux"))) {
+	if (guest === "/" || RESERVED.some(reserved => within(guest, reserved))) {
 		throw new SandboxRefused(
 			`Not run: ${host} is where the microVM keeps its own files, so it can't be shared with one.`,
 		);
@@ -514,22 +484,20 @@ function inGuest(
 	value: string,
 	shares: readonly Share[],
 	named: ReadonlyMap<string, string>,
-	platform: NodeJS.Platform,
 ): string | undefined {
-	let paths = platform === "win32" ? win32 : posix;
-	if (!paths.isAbsolute(value)) return undefined;
+	if (!posix.isAbsolute(value)) return undefined;
 	// The innermost link it was named through, where there are several (a base dir and a folder in it).
 	let link: [string, string] | undefined;
 	for (let [given, found] of named) {
-		if (within(value, given, platform) && given.length > (link?.[0].length ?? -1)) {
+		if (within(value, given) && given.length > (link?.[0].length ?? -1)) {
 			link = [given, found];
 		}
 	}
-	let host = link ? paths.join(link[1], paths.relative(link[0], value)) : value;
+	let host = link ? posix.join(link[1], posix.relative(link[0], value)) : value;
 	// Shares never hold one another, so one holds it at most.
-	let share = shares.find(share => within(host, share.host, platform));
+	let share = shares.find(share => within(host, share.host));
 	if (!share) return undefined;
-	let rest = paths.relative(share.host, host).split(paths.sep).filter(Boolean);
+	let rest = posix.relative(share.host, host).split(posix.sep).filter(Boolean);
 	return posix.join(share.guest, ...rest);
 }
 
@@ -545,7 +513,6 @@ function inGuest(
  * agent's image. Shares never hold one another; a launch whose places would is refused, naming them.
  */
 export function vmSpec(launch: VmLaunch, context: VmContext): VmSpec {
-	let { platform } = context;
 	let resolve = context.real ?? realPath;
 	/** Each host path named through a link, and where it really is (see `inGuest`). */
 	let named = new Map<string, string>();
@@ -565,14 +532,14 @@ export function vmSpec(launch: VmLaunch, context: VmContext): VmSpec {
 	let added = (context.writable ?? []).map(real);
 	// The state directory holds NVX itself, the images, the bridge and every launch's files.
 	for (let path of added) {
-		if (within(path, base, platform)) {
+		if (within(path, base)) {
 			throw new SandboxRefused(
 				`Not run: --sandbox-write can't name ${path}, which is inside chopin's state directory.`,
 			);
 		}
 	}
 	for (let path of writes) {
-		if (!within(path, base, platform)) {
+		if (!within(path, base)) {
 			throw new SandboxRefused(
 				`Not run: ${path} is outside chopin's state directory, and a guest writes only what chopin made for it there.`,
 			);
@@ -595,7 +562,7 @@ export function vmSpec(launch: VmLaunch, context: VmContext): VmSpec {
 		...cwd && !owned.has(cwd) ? [cwd] : [],
 	];
 	for (let path of readOnly) {
-		let writable = [...writes, ...added].find(other => within(path, other, platform));
+		let writable = [...writes, ...added].find(other => within(path, other));
 		if (writable) {
 			throw new SandboxRefused(
 				`Not run: ${writable} would be shared writable and holds ${path}, which a microVM may only read. Leave it out of --sandbox-write.`,
@@ -617,16 +584,16 @@ export function vmSpec(launch: VmLaunch, context: VmContext): VmSpec {
 	// which, as above, is never one it writes but where it is its own.
 	places = places.filter(place =>
 		place.mode === "rw"
-		|| !places.some(other => other !== place && within(place.host, other.host, platform))
+		|| !places.some(other => other !== place && within(place.host, other.host))
 	);
 	for (let place of places) {
-		let holder = places.find(other => other !== place && within(place.host, other.host, platform));
+		let holder = places.find(other => other !== place && within(place.host, other.host));
 		if (holder) {
 			throw new SandboxRefused(
 				`Not run: ${holder.host} holds ${place.host}, and a microVM can't be given a folder inside another it is given. Keep chopin's state directory (--base-dir) and your checkouts apart.`,
 			);
 		}
-		if (within(base, place.host, platform)) {
+		if (within(base, place.host)) {
 			throw new SandboxRefused(
 				`Not run: ${place.host} holds chopin's state directory, which no guest may see. Move it with --base-dir.`,
 			);
@@ -634,13 +601,14 @@ export function vmSpec(launch: VmLaunch, context: VmContext): VmSpec {
 	}
 	let shares: Share[] = places.map(place => {
 		let denied = (context.hidden ?? []).map(real).filter(path =>
-			within(path, place.host, platform) && path !== place.host
+			within(path, place.host) && path !== place.host
 		);
-		let guest = guestPath(place.host, platform);
-		checkGuestPath(guest, place.host);
+		// The guest sees each share where the host has it, so the paths a launch's environment names
+		// and git's absolute pointers mean the same on both sides.
+		checkGuestPath(place.host, place.host);
 		return {
 			host: place.host,
-			guest,
+			guest: place.host,
 			mode: place.mode,
 			...denied.length ? { denied } : {},
 		};
@@ -651,20 +619,20 @@ export function vmSpec(launch: VmLaunch, context: VmContext): VmSpec {
 	// Every host path the guest is told of, in its environment, its command or as its working
 	// directory, is named where the guest has it: no value names a path it doesn't have. A URL on
 	// the host's loopback its proxy lets it reach is named by the host's name in the guest.
-	let guest = (value: string) => inGuest(value, shares, named, platform) ?? value;
+	let guest = (value: string) => inGuest(value, shares, named) ?? value;
 	let reached = (value: string) => hostLoopbackInGuest(value, context.hosts ?? []);
 	let proxy = `http://10.0.0.1:${context.proxyPort}`;
 	let environment: Record<string, string> = {};
 	for (let [name, value] of Object.entries(launch.env)) {
 		if (value === undefined || /^(https?|all|no)_proxy$/i.test(name)) continue;
-		if (hostOnly(name, platform)) continue;
+		if (WINDOWS_ONLY.has(name.toUpperCase())) continue;
 		environment[name] = reached(guest(value));
 	}
-	let home = launch.agentHome ? guestPath(real(launch.agentHome), platform) : "/tmp/home";
+	let home = launch.agentHome ? real(launch.agentHome) : "/tmp/home";
 	if (repository) {
 		Object.assign(environment, {
 			CHOPIN_GUEST_REPOSITORY: repository.path,
-			CHOPIN_GUEST_SOURCE: guestPath(real(repository.source), platform),
+			CHOPIN_GUEST_SOURCE: real(repository.source),
 			...repository.dissociate ? { CHOPIN_GUEST_DISSOCIATE: "1" } : {},
 			...repository.origin ? { CHOPIN_GUEST_ORIGIN: reached(repository.origin) } : {},
 			...repository.commit ? { CHOPIN_GUEST_COMMIT: repository.commit } : {},
@@ -696,7 +664,7 @@ export function vmSpec(launch: VmLaunch, context: VmContext): VmSpec {
 	// The program, and `env` before it, by the names the guest finds them by on its PATH.
 	let at = programAt(launch.command);
 	let command = launch.command.map((word, index) =>
-		index === 0 || index === at ? guestProgram(word, platform) : guest(word)
+		index === 0 || index === at ? guestProgram(word, "linux") : guest(word)
 	);
 	return {
 		image: context.image,
@@ -706,7 +674,7 @@ export function vmSpec(launch: VmLaunch, context: VmContext): VmSpec {
 		// The image's directories come first on the guest's PATH: a program by any host path runs
 		// as the image installed it.
 		command: repository ? ["/bin/sh", "-c", PREPARE, "chopin-launch", ...command] : command,
-		cwd: cwd ? inGuest(cwd, shares, named, platform) ?? guestPath(cwd, platform) : "/",
+		cwd: cwd ? inGuest(cwd, shares, named) ?? cwd : "/",
 		...launch.disk ? { disk: real(launch.disk) } : {},
 		memoryMib: context.size.memoryMib,
 		processors: context.size.processors,
@@ -841,9 +809,7 @@ export function nvxArguments(
 		...spec.image ? [`--workload-user=${spec.image.user}`] : [],
 	];
 	// A policy path is relative to its share, which it then follows on the command line.
-	let paths = artifacts.nvx.endsWith(".exe") ? win32 : posix;
-	let inShare = (share: Share, path: string) =>
-		paths.relative(share.host, path).split(paths.sep).join("/");
+	let inShare = (share: Share, path: string) => posix.relative(share.host, path);
 	for (let share of spec.shares) {
 		words.push(`--mount=${share.guest},${share.host},${share.mode}`);
 		for (let path of share.writable ?? []) words.push(`--mount-write=${inShare(share, path)}`);
@@ -900,7 +866,6 @@ export type Unpacker = (archive: string, into: string) => Promise<void>;
 export async function installNvx(
 	base: string,
 	name: NvxPackage,
-	platform: NodeJS.Platform,
 	fetchTo: Fetcher,
 	unpack: Unpacker,
 	progress?: (bytes: number) => void,
@@ -942,7 +907,7 @@ export async function installNvx(
 				`The NVX package's files don't match its SHA256SUMS: ${problems.slice(0, 3).join(", ")}`,
 			);
 		}
-		if (!artifactsAt(root, platform)) {
+		if (!artifactsAt(root)) {
 			throw new Error("The NVX package has no nvx or no Ubuntu layer.");
 		}
 		await writeFile(join(root, ".verified"), `${NVX_RELEASE.version}\n`);
@@ -952,7 +917,7 @@ export async function installNvx(
 		await rm(work, { recursive: true, force: true });
 	}
 	removeStaleReleases(base);
-	return artifactsAt(target, platform)!;
+	return artifactsAt(target)!;
 }
 
 function randomSuffix() {
