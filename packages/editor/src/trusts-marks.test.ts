@@ -6,7 +6,7 @@ import { $createCodeBlockNode, registry } from "@chopin/dialect";
 
 import { trustsMarks } from "./trusts-marks";
 
-import type { UpdateListenerPayload } from "lexical";
+import type { ElementNode, TextNode, UpdateListenerPayload } from "lexical";
 
 function editor() {
 	let created = createHeadlessEditor({
@@ -110,4 +110,36 @@ test("a state set back whole, whose removed blocks nothing marked, does not", ()
 	expect(rewrite).toBe(false);
 	expect(created.getEditorState().read(() => $getRoot().getTextContent())).not.toContain("removed");
 	expect(answers).toEqual([false]);
+});
+
+test("it keeps no earlier state alive once the editor has let go of it", async () => {
+	let created = createHeadlessEditor({
+		nodes: registry().nodes,
+		onError: error => {
+			throw error;
+		},
+	});
+	let earlier: WeakRef<object>[] = [];
+	created.registerUpdateListener(update => {
+		trustsMarks(update);
+		earlier.push(new WeakRef(update.prevEditorState));
+	});
+	created.update(() => {
+		$getRoot().append($createParagraphNode().append($createTextNode("Typed.")));
+	}, { discrete: true });
+	for (let edit = 0; edit < 50; edit++) {
+		created.update(() => {
+			$getRoot().getFirstChildOrThrow<ElementNode>().getFirstChildOrThrow<TextNode>()
+				.setTextContent(
+					`Typed ${edit}.`,
+				);
+		}, { discrete: true });
+	}
+	for (let pass = 0; pass < 5; pass++) {
+		Bun.gc(true);
+		await Bun.sleep(10);
+	}
+	// The editor holds its current state; the one before it may still be on the way out.
+	expect(earlier.filter(state => state.deref()).length).toBeLessThanOrEqual(2);
+	expect(created.getEditorState().read(() => $getRoot().getTextContent())).toBe("Typed 49.");
 });

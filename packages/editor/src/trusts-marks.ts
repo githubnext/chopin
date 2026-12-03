@@ -8,11 +8,20 @@ type Commit = {
 };
 
 /**
- * One answer per commit, however many listeners ask. Keyed by everything the answer reads: Lexical
- * commits the same state again against another one (`setRootElement` does, against an empty state
- * and with no marks), and every listener of one commit is handed the same four objects.
+ * One answer per commit, however many listeners ask. Kept with everything it was read from, since
+ * Lexical commits the same state again against another one (`setRootElement` does, against an empty
+ * state and with no marks); every listener of one commit is handed the same four objects. Held
+ * weakly, as the state is: a strong hold on the state before would keep every state of the session.
  */
-const answers = new WeakMap<EditorState, Commit & { trusted: boolean }>();
+const answers = new WeakMap<
+	EditorState,
+	{
+		prevEditorState: WeakRef<EditorState>;
+		dirtyElements: WeakRef<Map<NodeKey, boolean>>;
+		dirtyLeaves: WeakRef<Set<NodeKey>>;
+		trusted: boolean;
+	}
+>();
 
 /**
  * Whether an update's dirty marks name every node it changed, so a listener may look at those
@@ -21,16 +30,21 @@ const answers = new WeakMap<EditorState, Commit & { trusted: boolean }>();
  * marks only the root.
  */
 export function trustsMarks(commit: Commit): boolean {
-	let known = answers.get(commit.editorState);
+	let { dirtyElements, dirtyLeaves, editorState, prevEditorState } = commit;
+	let known = answers.get(editorState);
 	if (
-		known && known.prevEditorState === commit.prevEditorState
-		&& known.dirtyElements === commit.dirtyElements && known.dirtyLeaves === commit.dirtyLeaves
+		known?.prevEditorState.deref() === prevEditorState
+		&& known.dirtyElements.deref() === dirtyElements && known.dirtyLeaves.deref() === dirtyLeaves
 	) {
 		return known.trusted;
 	}
-	let { dirtyElements, dirtyLeaves, editorState, prevEditorState } = commit;
 	let trusted = marksAll(commit);
-	answers.set(editorState, { dirtyElements, dirtyLeaves, editorState, prevEditorState, trusted });
+	answers.set(editorState, {
+		prevEditorState: new WeakRef(prevEditorState),
+		dirtyElements: new WeakRef(dirtyElements),
+		dirtyLeaves: new WeakRef(dirtyLeaves),
+		trusted,
+	});
 	return trusted;
 }
 

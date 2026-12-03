@@ -113,7 +113,7 @@ export function CodePaintPlugin() {
 		};
 
 		let styled = false;
-		let paint = (blocks: Block[], gone: Iterable<string>) => {
+		let paint = (blocks: Block[], gone: Iterable<string>, now: number) => {
 			// The colours and the code's lane arrive with the first block that names a language, as
 			// the highlighter does: a document without code pays for neither.
 			if (blocks.length && !styled) {
@@ -142,7 +142,7 @@ export function CodePaintPlugin() {
 					if (tokenize) unready.add(block.key);
 					else {
 						unready.delete(block.key);
-						ask(block.language);
+						ask(block.language, now);
 					}
 					continue;
 				}
@@ -162,10 +162,9 @@ export function CodePaintPlugin() {
 			if (changed) publish();
 		};
 
-		let everything = () => {
+		let everything = (now = performance.now()) => {
 			if (!live) return;
 			// This walk asks again for every grammar that is due; the next walk waits for the rest.
-			let now = Date.now();
 			if (now >= retryAt) {
 				retryAt = Infinity;
 				for (let { at, count } of failed.values()) {
@@ -174,12 +173,12 @@ export function CodePaintPlugin() {
 			}
 			let blocks = named(editor);
 			let seen = new Set(blocks.map(block => block.key));
-			paint(blocks, [...painted.keys(), ...unready].filter(key => !seen.has(key)));
+			paint(blocks, [...painted.keys(), ...unready].filter(key => !seen.has(key)), now);
 		};
 
-		let ask = (language: string) => {
+		let ask = (language: string, now: number) => {
 			let failure = failed.get(language);
-			if (waiting.has(language) || failure && (failure.count >= LOADS || Date.now() < failure.at)) {
+			if (waiting.has(language) || failure && (failure.count >= LOADS || now < failure.at)) {
 				return;
 			}
 			waiting.add(language);
@@ -190,15 +189,16 @@ export function CodePaintPlugin() {
 			}, () => {
 				waiting.delete(language);
 				let count = (failed.get(language)?.count ?? 0) + 1;
-				let at = Date.now() + RETRY_MS * 4 ** (count - 1);
+				let at = performance.now() + RETRY_MS * 4 ** (count - 1);
 				failed.set(language, { count, at });
 				if (count < LOADS) retryAt = Math.min(retryAt, at);
 			});
 		};
 
 		let changed = (update: UpdateListenerPayload) => {
-			if (Date.now() >= retryAt || !trustsMarks(update)) {
-				everything();
+			let now = performance.now();
+			if (now >= retryAt || !trustsMarks(update)) {
+				everything(now);
 				return;
 			}
 			let { dirtyElements, editorState } = update;
@@ -225,7 +225,7 @@ export function CodePaintPlugin() {
 					else gone.push(key);
 				}
 			});
-			if (blocks.length || gone.length) paint(blocks, gone);
+			if (blocks.length || gone.length) paint(blocks, gone, now);
 		};
 
 		everything();
