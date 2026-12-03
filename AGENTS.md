@@ -243,7 +243,7 @@ Runtime workspace packages do not depend on an application. E2E and skill contra
 - Every keystroke is an editor update, so update listeners must cost what the update changed, not the document's length. Plugins that draw something per node of a kind (previews, callout headings, tab strips, columns, tables) keep their list with `registerNodeList` / `useNodeList` (`packages/editor/src/node-list.ts`), which re-reads only the nodes an update marked and keeps unchanged values as the same objects; never walk the whole document in an update listener.
 - A pick reads only its node's own fields (including its parent pointer, which a move rewrites) and its subtree; read anything else (the selection, a sibling) separately, as callouts read the caret.
 - `trustsMarks` (`packages/editor/src/trusts-marks.ts`) checks each update marked every node it changed; a state put back with `setEditorState` is read whole. `node-list.test.ts` holds each list to a whole walk over random edits, undo and redo.
-- Memoize the views drawn for those nodes on the list's values and their elements (`useElements`, since Lexical makes a new element when a block moves to another parent), and keep callbacks passed to them and through `widgetsPlugin` stable; `e2e/typing-work.e2e.ts` counts what a keystroke renders.
+- Memoize the views drawn for those nodes on the list's values and their elements (`useElements`: Lexical draws a block anew, value unchanged, when it reconciles everything again, as when the root element is put back), and keep callbacks passed to them and through `widgetsPlugin` stable; `e2e/typing-work.e2e.ts` counts what a keystroke renders.
 
 ### Change marks and presence
 

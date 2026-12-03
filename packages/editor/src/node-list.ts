@@ -64,7 +64,7 @@ const NONE: readonly never[] = [];
 export function sameFields<T extends object>(before: T, after: T): boolean {
 	let keys = Object.keys(after) as (keyof T)[];
 	return Object.keys(before).length === keys.length
-		&& keys.every(key => Object.is(before[key], after[key]));
+		&& keys.every(key => Object.hasOwn(before, key) && Object.is(before[key], after[key]));
 }
 
 /**
@@ -166,10 +166,11 @@ export function useNodeList<T extends Said>(
 /**
  * Each of these nodes' elements, as a map that stays the same object until one of them changes.
  *
- * A node's element is not part of its value: Lexical makes a new one when a block moves to another
- * parent, when `updateDOM` asks for it, and when it reconciles everything again, and what a plugin
- * put on or portalled into the old one is gone with it. A view kept while its node's value holds has
- * to be told about a new element too.
+ * A node's element is not part of its value: Lexical draws a node anew when `updateDOM` asks for
+ * it and when it reconciles everything again, as it does when the editor's root element is put back,
+ * and what a plugin put on or portalled into the old element is gone with it. (A block moved to
+ * another parent keeps its element.) A view kept while its node's value holds has to be told about a
+ * new element too.
  */
 export function useElements(
 	editor: LexicalEditor,
