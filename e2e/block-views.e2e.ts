@@ -157,8 +157,8 @@ test("a change committed as the editor draws it all anew is drawn, and so is the
 				(element as Rooted).__lexicalEditor && element.querySelector(".planCode")
 			) as Rooted;
 		let editor = root.__lexicalEditor;
-		// The change is still pending when the root is put back, so it is committed with that
-		// commit, against an empty state and with its marks cleared.
+		// The change is still pending when the root is taken away: `setRootElement(null)` commits it,
+		// against an empty state and with its marks cleared, and putting the root back draws it.
 		editor.update(() => {
 			for (let node of editor.getEditorState()._nodeMap.values()) {
 				if (node.__type === "plan-code") node.setLanguage!("python");
