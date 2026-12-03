@@ -118,7 +118,7 @@ describe("a pool machine's attestation", () => {
 		}
 	});
 
-	it("takes a Flexible scale set's own virtual machines, and nothing else of its resource group", async () => {
+	it("takes a Flexible scale set's own virtual machines, and nothing else of its resource group or elsewhere", async () => {
 		let { keys } = jwks();
 		let config = {
 			...CONFIG,
@@ -135,6 +135,18 @@ describe("a pool machine's attestation", () => {
 				NOW,
 			));
 			expect(error, name).toMatchObject({ code: "attestation-invalid", check: "not allowed" });
+		}
+		// A VM named as its members are, in another resource group or subscription, is none of them.
+		for (
+			let elsewhere of [
+				member.replace("Pool-RG", "Other-RG"),
+				member.replace("sub-1", "sub-2"),
+			]
+		) {
+			let error = await refused(
+				attestedMachine(config, keys, token({ xms_mirid: elsewhere }), NOW),
+			);
+			expect(error, elsewhere).toMatchObject({ code: "attestation-invalid", check: "not allowed" });
 		}
 	});
 
