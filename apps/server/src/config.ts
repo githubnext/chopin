@@ -109,8 +109,9 @@ export type Config = {
 	 */
 	buildResumeMs: number;
 	/**
-	 * POOL_RUNS_PER_USER: how many builds and investigations together one person may run at once on
-	 * a machine that isn't theirs (a teammate's shared machine), 2 by default.
+	 * POOL_PLANNERS_PER_USER and POOL_RUNS_PER_USER: how many Planners, and builds and
+	 * investigations together, one person may run at once on a machine that isn't theirs (a
+	 * teammate's shared machine). 1 and 2 by default.
 	 */
 	caps: Caps;
 	/** CHOPIN_SETUP_AGENTS: setups the Machines page offers before the built-in agents. */
@@ -467,7 +468,10 @@ export function load(): Config {
 		connectorVersion: connectorVersion(),
 		liveBuild,
 		buildResumeMs: milliseconds("CHOPIN_BUILD_RESUME_MS", 600_000, 3_600_000),
-		caps: { ...DEFAULT_CAPS, runs: count("POOL_RUNS_PER_USER", DEFAULT_CAPS.runs) },
+		caps: {
+			planners: count("POOL_PLANNERS_PER_USER", DEFAULT_CAPS.planners),
+			runs: count("POOL_RUNS_PER_USER", DEFAULT_CAPS.runs),
+		},
 		setupAgents: setupAgents(process.env.CHOPIN_SETUP_AGENTS),
 		liveSpikes,
 		liveSpikesRegexJudge,
