@@ -628,7 +628,9 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: chopin-session-helper-windows-x64
-          path: apps/session-helper/target/release/chopin-session-helper.exe
+          path: |
+            apps/session-helper/target/release/chopin-session-helper.exe
+            apps/session-helper/target/release/chopin-checkout-projection.exe
           if-no-files-found: error
           retention-days: 7
 

@@ -11,6 +11,10 @@ publish = false
 name = "chopin-session-helper"
 path = "src/main.rs"
 
+[[bin]]
+name = "chopin-checkout-projection"
+path = "src/projection/main.rs"
+
 [dependencies]
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
@@ -25,6 +29,7 @@ windows = { version = "=0.62.2", features = [
 	"Win32_Security",
 	"Win32_Security_Authorization",
 	"Win32_Storage_FileSystem",
+	"Win32_Storage_ProjectedFileSystem",
 	"Win32_System_HostComputeNetwork",
 	"Win32_System_IO",
 	"Win32_System_Memory",

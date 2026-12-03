@@ -41,6 +41,23 @@ Everything else Chopin does on Windows runs unelevated, as the signed-in owner.
 - **A crash of the helper** leaves sessions with their compartment and no relay, so no way out. On
   start it relays again for the sessions still running and detaches the rest.
 
+## The checkout projection
+
+The crate also builds `chopin-checkout-projection`, which is not a service and never runs as
+SYSTEM. The connector starts one, as the person, for each launch that reads the person's checkout
+(a Planner's, for example). It projects the checkout into a folder in the launch's sealed space
+with Windows' Projected File System, the counterpart of the read-only share a Linux launch reads
+the checkout through:
+
+- the launch reads the checkout live: an edit, a new file or a deletion shows on its next read;
+- the launch can't write there, because its account may only read that folder;
+- the checkout's own access never changes;
+- it shows only what resolves inside the checkout: a link that leads elsewhere isn't shown;
+- it stops when its standard input closes, as when the connector ends the launch or dies.
+
+It needs the Projected File System feature (`Client-ProjFS`), which Chopin's Windows setup turns
+on.
+
 ## Building
 
 ```powershell
