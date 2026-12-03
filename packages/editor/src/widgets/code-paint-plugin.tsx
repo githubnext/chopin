@@ -15,6 +15,12 @@
  * a grammar that failed to load is due to be asked for again: a second after its first failure, four
  * after its second, and never after its third, so one that cannot load does not walk the document on
  * every keystroke.
+ *
+ * Only the blocks within a screen of the reader have their ranges registered. The browser checks
+ * every registered range again after any change to the page, a keystroke included, so with every
+ * block of a long document registered, typing anywhere spent several milliseconds a keystroke
+ * re-reading colours nobody could see. A block that comes near is published from the paint already
+ * held, in the report that says so; a new block counts as near until the browser says otherwise.
  */
 
 import { useEffect } from "react";
@@ -27,10 +33,12 @@ import { trustsMarks } from "../trusts-marks";
 import { kindOf } from "./code";
 import { pieces, ranges, spans } from "./code-paint";
 import { colour, loadedTokenizer, loadTokenizer } from "./code-tokens";
+import { watchNearness } from "./near-viewport";
 
 import type { CodeBlockNode } from "@chopin/dialect";
 import type { ElementNode, LexicalEditor, UpdateListenerPayload } from "lexical";
 import type { Coloured } from "./code-tokens";
+import type { Nearness } from "./near-viewport";
 
 /** The roles' highlights are named for them: `::highlight(plan-code-keyword)`. */
 const PREFIX = "plan-code-";
@@ -98,10 +106,16 @@ export function CodePaintPlugin() {
 		let retryAt = Infinity;
 		let roles = new Set<string>();
 		let live = true;
+		/**
+		 * Which painted blocks are within a screen of the reader, from the scroller the editor is in.
+		 * None while the editor has no root element, and then no block is near: nothing is registered.
+		 */
+		let nearness: Nearness | undefined;
 
 		let publish = () => {
 			let all = new Map<string, Range[]>();
 			for (let block of painted.values()) {
+				if (!nearness?.near(block.block)) continue;
 				for (let [role, list] of block.byRole) {
 					all.set(role, [...all.get(role) ?? [], ...list]);
 				}
@@ -112,6 +126,19 @@ export function CodePaintPlugin() {
 			roles = new Set(all.keys());
 		};
 
+		/**
+		 * Stop holding a block's paint, and watching its element. Says whether its ranges were
+		 * registered, as only a near block's are.
+		 */
+		let forget = (key: string): boolean => {
+			let before = painted.get(key);
+			if (!before) return false;
+			let registered = !!nearness?.near(before.block);
+			nearness?.unwatch(before.block);
+			painted.delete(key);
+			return registered;
+		};
+
 		let styled = false;
 		let paint = (blocks: Block[], gone: Iterable<string>, now: number) => {
 			// The colours and the code's lane arrive with the first block that names a language, as
@@ -120,10 +147,12 @@ export function CodePaintPlugin() {
 				styled = true;
 				void import("./code-paint.css");
 			}
+			// Whether a block whose ranges are registered changed: a far one's change waits, painted,
+			// until it comes near.
 			let changed = false;
 			for (let key of gone) {
 				unready.delete(key);
-				if (painted.delete(key)) changed = true;
+				if (forget(key)) changed = true;
 			}
 			for (let block of blocks) {
 				let outer = editor.getElementByKey(block.key);
@@ -138,7 +167,7 @@ export function CodePaintPlugin() {
 				let tokenize = loadedTokenizer(block.language);
 				let text = element && tokenize ? pieces(element, block.source) : undefined;
 				if (!outer || !element || !tokenize || !text) {
-					if (painted.delete(block.key)) changed = true;
+					if (forget(block.key)) changed = true;
 					if (tokenize) unready.add(block.key);
 					else {
 						unready.delete(block.key);
@@ -148,6 +177,10 @@ export function CodePaintPlugin() {
 				}
 				let held = before?.language === block.language ? before.held : undefined;
 				let coloured = colour(tokenize, block.source, held);
+				if (before?.block !== outer) {
+					if (before) nearness?.unwatch(before.block);
+					nearness?.watch(outer);
+				}
 				painted.set(block.key, {
 					block: outer,
 					source: block.source,
@@ -157,7 +190,7 @@ export function CodePaintPlugin() {
 					byRole: ranges(text, spans(coloured.lines)),
 				});
 				unready.delete(block.key);
-				changed = true;
+				if (nearness?.near(outer)) changed = true;
 			}
 			if (changed) publish();
 		};
@@ -228,11 +261,20 @@ export function CodePaintPlugin() {
 			if (blocks.length || gone.length) paint(blocks, gone, now);
 		};
 
+		// Near is read from the scroller the editor's root sits in, and read again when the root changes.
+		let offRoot = editor.registerRootListener(root => {
+			nearness?.stop();
+			nearness = root ? watchNearness(root.closest("[data-plan-scroll]"), publish) : undefined;
+			for (let block of painted.values()) nearness?.watch(block.block);
+			publish();
+		});
 		everything();
 		let off = editor.registerUpdateListener(changed);
 		return () => {
 			live = false;
 			off();
+			offRoot();
+			nearness?.stop();
 			painted.clear();
 			publish();
 		};

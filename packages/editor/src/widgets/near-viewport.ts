@@ -13,10 +13,11 @@
 
 import { type RefObject, useEffect, useState } from "react";
 
-type Intersection = { isIntersecting: boolean };
+type Intersection = { isIntersecting: boolean; target?: Element };
 
 type Observer = {
 	observe(target: Element): void;
+	unobserve?(target: Element): void;
 	disconnect(): void;
 };
 
@@ -79,6 +80,60 @@ export function watchPlaced(
 	}, { root, rootMargin: NEAR_MARGIN });
 	observer.observe(target);
 	return () => observer.disconnect();
+}
+
+/** Which of many elements are within a screen of a scroller's view, for as long as they are watched. */
+export type Nearness = {
+	/** Whether the element is near: as the browser last said, and near until it first says. */
+	near(target: Element): boolean;
+	watch(target: Element): void;
+	unwatch(target: Element): void;
+	stop(): void;
+};
+
+/**
+ * Follows which of many elements are within a screen of `root`'s view, each for as long as it is
+ * watched, and calls `onChange` after each report from the browser that moved one of them. An
+ * element counts as near from when it is watched until the browser first says it is not, a frame
+ * later, so nothing waits on the browser to be drawn. Where the browser has no observer, every
+ * watched element stays near.
+ */
+export function watchNearness(
+	root: Element | null,
+	onChange: () => void,
+	Watcher: ObserverConstructor | undefined =
+		(globalThis as { IntersectionObserver?: ObserverConstructor }).IntersectionObserver,
+): Nearness {
+	let watched = new Set<Element>();
+	let far = new Set<Element>();
+	let observer = Watcher && new Watcher(entries => {
+		let moved = false;
+		for (let { isIntersecting, target } of entries) {
+			if (!target || !watched.has(target) || far.has(target) !== isIntersecting) continue;
+			if (isIntersecting) far.delete(target);
+			else far.add(target);
+			moved = true;
+		}
+		if (moved) onChange();
+	}, { root, rootMargin: NEAR_MARGIN });
+	return {
+		near: target => watched.has(target) && !far.has(target),
+		watch(target) {
+			if (watched.has(target)) return;
+			watched.add(target);
+			observer?.observe(target);
+		},
+		unwatch(target) {
+			if (!watched.delete(target)) return;
+			far.delete(target);
+			observer?.unobserve?.(target);
+		},
+		stop() {
+			watched.clear();
+			far.clear();
+			observer?.disconnect();
+		},
+	};
 }
 
 /**
