@@ -435,7 +435,12 @@ export interface ChannelStore {
 }
 
 export interface CollaborationStore {
-	load(channelId: string, now: Date): Promise<StoredChannel | undefined>;
+	/**
+	 * A channel's collaborative state. A `lean` load reads the checkpoint's sidecar only where the
+	 * channel's own is unsaved (null), the one case opening a document reads it, and gives `null` for
+	 * it otherwise: a sidecar holds the whole Chat, so reading both copies doubles what an open waits on.
+	 */
+	load(channelId: string, now: Date, lean?: boolean): Promise<StoredChannel | undefined>;
 	commit(input: CommitChannel): Promise<CommitResult>;
 	replace(input: ReplaceChannel): Promise<CommitResult>;
 	checkpoint(input: SaveCheckpoint): Promise<void>;

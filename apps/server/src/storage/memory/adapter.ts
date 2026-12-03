@@ -149,11 +149,12 @@ function channel(value: ChannelRecord): ChannelRecord {
 	};
 }
 
-function snapshot(value: ChannelSnapshot): ChannelSnapshot {
+/** A copy of a checkpoint, its sidecar left out (`null`) where a lean load does not read it. */
+function snapshot(value: ChannelSnapshot, withoutSidecar = false): ChannelSnapshot {
 	return {
 		...value,
 		document: bytes(value.document),
-		sidecar: json(value.sidecar),
+		sidecar: withoutSidecar ? null : json(value.sidecar),
 		createdAt: new Date(value.createdAt),
 	};
 }
@@ -552,7 +553,7 @@ export class MemoryStorage implements StorageAdapter {
 	};
 
 	readonly collaboration: CollaborationStore = {
-		load: (channelId, now) => this.#load(channelId, now),
+		load: (channelId, now, lean) => this.#load(channelId, now, lean),
 		commit: input => this.#commit(input),
 		replace: input => this.#replace(input),
 		checkpoint: input => this.#checkpoint(input),
@@ -1119,7 +1120,7 @@ export class MemoryStorage implements StorageAdapter {
 		return Promise.resolve({ channel: channel(found), agent: saved });
 	}
 
-	#load(channelId: string, now: Date): Promise<StoredChannel | undefined> {
+	#load(channelId: string, now: Date, lean = false): Promise<StoredChannel | undefined> {
 		let found = this.#channels.get(channelId);
 		if (!found) return Promise.resolve(undefined);
 		let storedAgent = this.#agents.get(channelId) ? agent(this.#agents.get(channelId)!) : undefined;
@@ -1133,7 +1134,10 @@ export class MemoryStorage implements StorageAdapter {
 			channel: channel(found),
 			latestSequence: (this.#sequences.get(channelId) ?? 1) - 1,
 			snapshot: this.#snapshots.get(channelId)
-				? snapshot(this.#snapshots.get(channelId)!)
+				? snapshot(
+					this.#snapshots.get(channelId)!,
+					lean && (this.#sidecars.get(channelId) ?? null) !== null,
+				)
 				: undefined,
 			updates: (this.#updates.get(channelId) ?? []).map(value => ({
 				...value,

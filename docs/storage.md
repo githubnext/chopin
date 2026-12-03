@@ -123,7 +123,7 @@ Important retention caveats for operators:
 
 ## Recovery
 
-When opening a document, PostgreSQL loads channel metadata, sidecar, checkpoint, journal updates, events, and Planner state from one `REPEATABLE READ` snapshot. The room then:
+When opening a document, PostgreSQL loads channel metadata, sidecar, checkpoint, journal updates, events, and Planner state from one `REPEATABLE READ` snapshot. The checkpoint's own copy of the sidecar is read only for a channel whose sidecar has never been saved, the one case opening uses it: a sidecar holds the whole Chat transcript, so reading both copies doubled what an open waited on. The room then:
 
 1. Validates the sidecar and checkpoint metadata.
 2. Loads the Yjs document and checks that it matches the stored canonical MDX and source hash.
