@@ -16,6 +16,11 @@ pub enum Request {
 	Attach { agent: String, app_id: String, proxy_port: u16, secret: String },
 	/// Take the compartment back from the session of `agent`, and delete it.
 	Detach { agent: String },
+	/// Before the session of `agent` signs in, make it a member of `group`, the local group of one
+	/// Planner's launches (made if it isn't there yet), which that Planner's folder is granted to.
+	Join { agent: String, app_id: String, group: String },
+	/// Delete `group`, its Planner forgotten.
+	Drop { group: String },
 	/// Detach every session of the owner's whose account or Windows session is gone.
 	Sweep,
 	/// Whether the helper answers, and how many sessions of the owner's it holds.
@@ -33,6 +38,7 @@ struct Wire {
 	#[serde(rename = "proxyPort")]
 	proxy_port: Option<u32>,
 	secret: Option<String>,
+	group: Option<String>,
 }
 
 /// The helper's answer: `ok`, with what was asked for, or a refusal with a code and words.
@@ -40,6 +46,7 @@ struct Wire {
 #[serde(untagged)]
 pub enum Response {
 	Attached { ok: bool, compartment: u32 },
+	Joined { ok: bool, sid: String },
 	Swept { ok: bool, removed: Vec<String> },
 	Status { ok: bool, version: &'static str, records: usize },
 	Done { ok: bool },
@@ -67,6 +74,18 @@ pub fn chopin_app_id(value: &str) -> bool {
 		.is_some_and(|hex| hex.len() == 8 && hex.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)))
 }
 
+/// A Planner's group, of the Chopin of `app_id`: `chopin-<app id's 8 hex>-<16 hex>`.
+pub fn planner_group(group: &str, app_id: &str) -> bool {
+	let Some(app) = app_id.strip_prefix("chopin-") else { return false };
+	let hex = |text: &str, length: usize| {
+		text.len() == length && text.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+	};
+	match group.strip_prefix("chopin-").and_then(|rest| rest.split_once('-')) {
+		Some((owner, planner)) => owner == app && hex(owner, 8) && hex(planner, 16),
+		None => false,
+	}
+}
+
 /// A launch's secret: 32 random bytes in unpadded base64url.
 pub fn launch_secret(value: &str) -> bool {
 	value.len() == 43 && value.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
@@ -89,6 +108,7 @@ pub fn parse(line: &str) -> Result<Request, Response> {
 			("appId", wire.app_id.is_some()),
 			("proxyPort", wire.proxy_port.is_some()),
 			("secret", wire.secret.is_some()),
+			("group", wire.group.is_some()),
 		];
 		match given.iter().find(|(name, set)| *set && !allowed.contains(name)) {
 			Some((name, _)) => Err(malformed(&format!("{name} doesn't belong in this request."))),
@@ -97,6 +117,7 @@ pub fn parse(line: &str) -> Result<Request, Response> {
 	};
 	match wire.op.as_str() {
 		"attach" => {
+			none_but(&["agentUserName", "appId", "proxyPort", "secret"])?;
 			let agent = agent()?;
 			let app_id = match &wire.app_id {
 				Some(id) if chopin_app_id(id) => id.clone(),
@@ -112,6 +133,29 @@ pub fn parse(line: &str) -> Result<Request, Response> {
 			};
 			Ok(Request::Attach { agent, app_id, proxy_port, secret })
 		}
+		"join" => {
+			none_but(&["agentUserName", "appId", "group"])?;
+			let agent = agent()?;
+			let app_id = match &wire.app_id {
+				Some(id) if chopin_app_id(id) => id.clone(),
+				_ => return Err(malformed("appId isn't a Chopin app id.")),
+			};
+			match &wire.group {
+				Some(group) if planner_group(group, &app_id) => {
+					Ok(Request::Join { agent, app_id, group: group.clone() })
+				}
+				_ => Err(malformed("group isn't one of this Chopin's Planner groups.")),
+			}
+		}
+		"drop" => {
+			none_but(&["group"])?;
+			match &wire.group {
+				Some(group) if group.starts_with("chopin-") && group.len() <= 64 => {
+					Ok(Request::Drop { group: group.clone() })
+				}
+				_ => Err(malformed("group isn't a Planner group.")),
+			}
+		}
 		"detach" => {
 			none_but(&["agentUserName"])?;
 			Ok(Request::Detach { agent: agent()? })
@@ -124,7 +168,7 @@ pub fn parse(line: &str) -> Result<Request, Response> {
 			none_but(&[])?;
 			Ok(Request::Status)
 		}
-		_ => Err(malformed("op isn't attach, detach, sweep or status.")),
+		_ => Err(malformed("op isn't attach, detach, join, drop, sweep or status.")),
 	}
 }
 
@@ -190,6 +234,27 @@ mod tests {
 			assert!(matches!(parse(bad), Err(Response::Refused { code: "malformed", .. })), "{bad}");
 		}
 		assert!(parse(&"x".repeat(REQUEST_LIMIT + 1)).is_err());
+	}
+
+	#[test]
+	fn a_join_names_one_of_this_chopins_planner_groups() {
+		let app = "chopin-0a1b2c3d";
+		let group = "chopin-0a1b2c3d-00112233445566ff";
+		assert_eq!(
+			parse(&format!(r#"{{"op":"join","agentUserName":"E3-M6","appId":"{app}","group":"{group}"}}"#)),
+			Ok(Request::Join { agent: "E3-M6".into(), app_id: app.into(), group: group.into() })
+		);
+		for bad in [
+			"chopin-ffffffff-00112233445566ff",
+			"chopin-0a1b2c3d-short",
+			"Administrators",
+			"chopin-0a1b2c3d-00112233445566FF",
+		] {
+			let line = format!(r#"{{"op":"join","agentUserName":"E3-M6","appId":"{app}","group":"{bad}"}}"#);
+			assert!(matches!(parse(&line), Err(Response::Refused { code: "malformed", .. })), "{bad}");
+		}
+		assert_eq!(parse(&format!(r#"{{"op":"drop","group":"{group}"}}"#)), Ok(Request::Drop { group: group.into() }));
+		assert!(parse(r#"{"op":"drop","group":"Users"}"#).is_err());
 	}
 
 	#[test]

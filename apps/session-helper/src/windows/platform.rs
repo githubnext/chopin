@@ -239,6 +239,26 @@ impl Platform for WindowsPlatform {
 	fn stop_relay(&self, compartment: u32) {
 		self.relays.stop(compartment);
 	}
+
+	fn group_sid(&self, name: &str) -> Option<String> {
+		super::groups::sid_of(name)
+	}
+
+	fn create_group(&self, name: &str) -> Result<String, String> {
+		super::groups::create(name)
+	}
+
+	fn add_member(&self, group: &str, member: &str) -> Result<(), String> {
+		super::groups::add(group, member)
+	}
+
+	fn remove_member(&self, group: &str, member: &str) {
+		super::groups::remove(group, member);
+	}
+
+	fn delete_group(&self, name: &str) -> Result<(), String> {
+		super::groups::delete(name)
+	}
 }
 
 /// 128 random bits from the standard library's per-process random keys, if CoCreateGuid fails.
