@@ -1,39 +1,31 @@
 /** Table behavior that exists independently of its responsive editing chrome. */
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import {
 	$isTableNode,
 	registerTableCellUnmergeTransform,
 	registerTablePlugin,
 	registerTableSelectionObserver,
 } from "@lexical/table";
-import { $getRoot, $isElementNode, mergeRegister } from "lexical";
+import { mergeRegister } from "lexical";
 
+import { registerNodeList } from "../node-list";
 import { $describe } from "./ops";
 
-import type { ElementNode, LexicalEditor } from "lexical";
+import type { LexicalEditor, LexicalNode } from "lexical";
 import type { Table } from "./ops";
 
-/** Read every table out of the document. */
-function collect(editor: LexicalEditor): Table[] {
-	let out: Table[] = [];
-	editor.getEditorState().read(() => {
-		let walk = (node: ElementNode) => {
-			for (let child of node.getChildren()) {
-				// A table cannot nest inside a table in this dialect, but a
-				// callout or a tab panel can hold one, so the walk cannot stop
-				// at the top level.
-				if ($isTableNode(child)) out.push($describe(child));
-				else if ($isElementNode(child)) walk(child);
-			}
-		};
-		walk($getRoot());
-	});
-	return out;
+/** A table, wherever it is: a callout or a tab panel can hold one. */
+function $table(node: LexicalNode): Table | undefined {
+	return $isTableNode(node) ? $describe(node) : undefined;
+}
+
+function sameTable(before: Table, after: Table): boolean {
+	return JSON.stringify(before) === JSON.stringify(after);
 }
 
 /** Project each column's recorded alignment onto its rendered cells. */
-function paint(editor: LexicalEditor, tables: Table[]): void {
+function paint(editor: LexicalEditor, tables: readonly Table[]): void {
 	for (let table of tables) {
 		for (let row of table.cells) {
 			for (let column = 0; column < row.length; column++) {
@@ -61,25 +53,25 @@ export function useTableSupport(editor: LexicalEditor): Table[] {
 		[editor],
 	);
 
-	let last = useRef("");
 	useEffect(() => {
-		let refresh = () => {
-			// An update listener that throws takes every listener after it with
-			// it, including the one that syncs to Yjs. Losing table decoration is
-			// the cheapest outcome available and the only acceptable one.
-			try {
-				let next = collect(editor);
-				let json = JSON.stringify(next);
-				if (json === last.current) return;
-				last.current = json;
-				setTables(next);
-				paint(editor, next);
-			} catch (err) {
-				console.error("[plan] table support could not read the document", err);
-			}
-		};
-		refresh();
-		return editor.registerUpdateListener(refresh);
+		// An update listener that throws takes every listener after it with it, including the one
+		// that syncs to Yjs. Losing table decoration is the cheapest outcome available and the only
+		// acceptable one.
+		let report = (err: unknown) =>
+			console.error("[plan] table support could not read the document", err);
+		return registerNodeList(editor, {
+			pick: $table,
+			same: sameTable,
+			onChange: next => {
+				setTables([...next]);
+				try {
+					paint(editor, next);
+				} catch (err) {
+					report(err);
+				}
+			},
+			onError: report,
+		});
 	}, [editor]);
 
 	useEffect(() => {

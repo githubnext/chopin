@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useMemo } from "react";
 import { createPortal } from "react-dom";
 import { useLexicalComposerContext } from "@lexical/react/LexicalComposerContext";
 import { readOnly$ } from "@mdxeditor/editor";
@@ -6,15 +6,16 @@ import { useCellValue } from "@mdxeditor/gurx";
 import {
 	$createParagraphNode,
 	$getNodeByKey,
-	$getRoot,
 	$getSelection,
 	$isRangeSelection,
+	$isRootNode,
 } from "lexical";
 
 import { $isColumnNode, $isColumnsNode } from "@chopin/dialect";
+import { useElements, useNodeList } from "../node-list";
 
 import type { ColumnsNode } from "@chopin/dialect";
-import type { LexicalEditor, LexicalNode } from "lexical";
+import type { LexicalNode } from "lexical";
 
 /** Move the authored blocks out in reading order, keeping their Lexical identities. */
 export function $unwrapColumns(columns: ColumnsNode): void {
@@ -39,29 +40,23 @@ export function $unwrapColumns(columns: ColumnsNode): void {
 	columns.remove();
 }
 
-function collect(editor: LexicalEditor): string[] {
-	return editor.getEditorState().read(() =>
-		$getRoot().getChildren().filter($isColumnsNode).map(node => node.getKey())
-	);
+/** A top-level columns block. Moving a node rewrites its parent, so where it sits is its own to read. */
+function $columns(node: LexicalNode): { key: string } | undefined {
+	return $isColumnsNode(node) && $isRootNode(node.getParent()) ? { key: node.getKey() } : undefined;
 }
 
 export function ColumnsPlugin() {
 	let [editor] = useLexicalComposerContext();
 	let disabled = useCellValue(readOnly$);
-	let [keys, setKeys] = useState<string[]>([]);
-
-	useEffect(() => {
-		let update = () => setKeys(collect(editor));
-		update();
-		return editor.registerUpdateListener(update);
-	}, [editor]);
+	let columns = useNodeList(editor, $columns);
+	let keys = useMemo(() => columns.map(({ key }) => key), [columns]);
+	let elements = useElements(editor, keys);
 
 	if (disabled) return null;
 	return (
 		<>
 			{keys.map(key => {
-				let host = editor.getElementByKey(key)
-					?.querySelector<HTMLElement>("[data-plan-chrome='columns']");
+				let host = elements.get(key)?.querySelector<HTMLElement>("[data-plan-chrome='columns']");
 				if (!host) return null;
 				return createPortal(
 					<button

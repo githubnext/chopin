@@ -187,6 +187,23 @@ export function registerGitHubPills(
 	store: GitHubReferenceStore,
 ): () => void {
 	let links = new Set<NodeKey>();
+	/**
+	 * What each link was last decorated from. A pill is a function of these, so a link none of them
+	 * changed for, which is every link but the one being typed in, is left as it is: reading the
+	 * reference out of its URL and naming the pill again for every link on every keystroke was most
+	 * of this listener's time. What `decorate` writes (the `data-gh-*` attributes and the label) is
+	 * written by nothing else, Lexical's link included, which sets only `href`, `target`, `rel` and
+	 * `title`, so it holds on the same element until the inputs change. The store is still asked for
+	 * every link each time, as before, since asking is what renews an answer that has gone stale.
+	 */
+	let drawn = new Map<NodeKey, {
+		element: HTMLElement;
+		url: string;
+		reference: GitHubReference | undefined;
+		text: string;
+		editing: boolean;
+		entry: GitHubReferenceEntry | undefined;
+	}>();
 	let refresh = () => {
 		if (links.size === 0) return;
 		editor.getEditorState().read(() => {
@@ -197,15 +214,29 @@ export function registerGitHubPills(
 				if (!$isLinkNode(node) || !element) continue;
 				// An autolink someone undid is text again, whatever its URL.
 				let url = $isAutoLinkNode(node) && node.getIsUnlinked() ? "" : node.getURL();
-				decorate(element, url, node.getTextContent(), key === active, store);
+				let text = node.getTextContent();
+				let editing = key === active;
+				let last = drawn.get(key);
+				let reference = last?.url === url ? last.reference : parseGitHubReference(url);
+				let entry = reference && store.get(reference);
+				if (
+					last?.element === element && last.url === url && last.text === text
+					&& last.editing === editing && last.entry === entry
+				) {
+					continue;
+				}
+				decorate(element, url, text, editing, store);
+				drawn.set(key, { element, url, reference, text, editing, entry });
 			}
 		});
 	};
 	// Mutations are reported per registered class, and a typed URL becomes an AutoLinkNode.
 	let track = (mutations: Map<NodeKey, NodeMutation>) => {
 		for (let [key, mutation] of mutations) {
-			if (mutation === "destroyed") links.delete(key);
-			else links.add(key);
+			if (mutation === "destroyed") {
+				links.delete(key);
+				drawn.delete(key);
+			} else links.add(key);
 		}
 		refresh();
 	};

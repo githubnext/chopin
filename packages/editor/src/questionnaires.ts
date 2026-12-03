@@ -11,7 +11,7 @@
 
 import { useCallback, useSyncExternalStore } from "react";
 import { useLexicalComposerContext } from "@lexical/react/LexicalComposerContext";
-import { $getRoot, $isParagraphNode, $nodesOfType } from "lexical";
+import { $getNodeByKey, $getRoot, $isParagraphNode, $isRootNode, $nodesOfType } from "lexical";
 import { useEffect } from "react";
 
 import { $isDecisionNode, $isQuestionnaireNode, QuestionnaireNode } from "@chopin/dialect";
@@ -20,11 +20,12 @@ import { counts, relate, relations, resolve } from "./anchors";
 import { $isDocumentTitle } from "./document-title";
 import { $collectDecisionRuns } from "./deck-runs";
 import { holds, paint, pin, unpin } from "./marks";
+import { trustsMarks } from "./trusts-marks";
 import { $blockPoints } from "./passage";
 import { scrollToKey } from "./scroll";
 
 import type { Binding } from "@lexical/yjs";
-import type { LexicalEditor } from "lexical";
+import type { EditorState, LexicalEditor, NodeKey } from "lexical";
 import type { Plan } from "@chopin/protocol";
 import type { Related } from "./anchors";
 import type { Points } from "./passage";
@@ -53,6 +54,44 @@ export function collectQuestionnaires(): QuestionnaireEntry[] {
 	}));
 }
 
+/** What an update says about the document, as an update listener is given it. */
+export type DocumentUpdate = {
+	dirtyElements: Map<NodeKey, boolean>;
+	dirtyLeaves: Set<NodeKey>;
+	editorState: EditorState;
+	prevEditorState: EditorState;
+};
+
+/** What the store last read, and from which state. */
+type Read = {
+	state: EditorState;
+	/** The questionnaires it found, by key. */
+	questionnaires: NodeKey[];
+	/** How many blocks the top level held. */
+	blocks: number;
+};
+
+/**
+ * Whether an update can have changed what `collectPlanState` reads: a questionnaire written, added
+ * or gone, wherever it sits, or the top level's blocks. A questionnaire is a decorator holding its
+ * whole value in its own field, and what the top level is read for is each block's own fields (its
+ * type, a heading's tag, a paragraph's count of children, its place), so writing one of those
+ * writes that node. A block added, moved or replaced there is written itself, and one removed
+ * writes its neighbours or leaves the count different. Typing in a paragraph writes its text and
+ * only marks the paragraph, so it is not. (Lexical writes the root on every edit, so the root
+ * being written says nothing.)
+ */
+function $touchesPlanState({ dirtyElements, dirtyLeaves }: DocumentUpdate, read: Read): boolean {
+	let written = (key: NodeKey) => {
+		let node = $getNodeByKey(key);
+		return !!node && ($isQuestionnaireNode(node) || $isRootNode(node.getParent()));
+	};
+	for (let [key, intended] of dirtyElements) if (intended && written(key)) return true;
+	for (let key of dirtyLeaves) if (written(key)) return true;
+	return $getRoot().getChildrenSize() !== read.blocks
+		|| read.questionnaires.some(key => !$getNodeByKey(key));
+}
+
 /** Read the document's questionnaires and whether it contains ordinary prose. */
 export function collectPlanState(): PlanQuestionnaireState {
 	let entries = collectQuestionnaires();
@@ -70,6 +109,7 @@ export class QuestionnaireStore {
 	#readiness: DecisionsReadiness = "loading";
 	#synced = false;
 	#readRevision = 0;
+	#read: Read | undefined;
 	#retryOpen: (() => void) | undefined;
 	#listeners = new Set<() => void>();
 
@@ -128,6 +168,8 @@ export class QuestionnaireStore {
 		editor.update(() => {
 			if (revision !== this.#readRevision || this.#editor !== editor) return;
 			this.set(collectPlanState());
+			// Read inside an update, of a state not yet committed: the next update reads it whole.
+			this.#read = undefined;
 			this.#setReadiness("ready");
 		});
 	}
@@ -136,6 +178,7 @@ export class QuestionnaireStore {
 	resetDocument(): void {
 		this.#synced = false;
 		this.#readRevision++;
+		this.#read = undefined;
 		let changed = this.#state.entries.length > 0 || this.#state.hasPlanContent
 			|| this.#state.runs.length > 0 || this.#readiness !== "loading";
 		this.#state = { entries: [], hasPlanContent: false, runs: [] };
@@ -150,10 +193,29 @@ export class QuestionnaireStore {
 		for (let listener of this.#listeners) listener();
 	}
 
-	/** Ignore updates from an unconfirmed replacement editor. */
-	readDocument(editor: LexicalEditor): void {
+	/**
+	 * Ignore updates from an unconfirmed replacement editor. Given the update, the document is read
+	 * again only when the update can have changed what it says, which a keystroke in prose cannot.
+	 */
+	readDocument(editor: LexicalEditor, update?: DocumentUpdate): void {
 		if (!this.#synced || this.#editor !== editor) return;
-		editor.getEditorState().read(() => this.set(collectPlanState()));
+		let state = editor.getEditorState();
+		let read = this.#read;
+		if (
+			update && read && update.editorState === state && read.state === update.prevEditorState
+			&& trustsMarks(update) && !state.read(() => $touchesPlanState(update, read))
+		) {
+			this.#read = { ...read, state };
+		} else {
+			state.read(() => {
+				this.set(collectPlanState());
+				this.#read = {
+					state,
+					questionnaires: $nodesOfType(QuestionnaireNode).map(node => node.getKey()),
+					blocks: $getRoot().getChildrenSize(),
+				};
+			});
+		}
 		this.refreshProse();
 	}
 
@@ -443,9 +505,8 @@ export function QuestionnaireObserver({ store }: { store: QuestionnaireStore }) 
 
 	useEffect(() => {
 		store.attach(editor);
-		let read = () => store.readDocument(editor);
-		read();
-		let off = editor.registerUpdateListener(read);
+		store.readDocument(editor);
+		let off = editor.registerUpdateListener(update => store.readDocument(editor, update));
 		return () => {
 			off();
 			store.attach(undefined);
