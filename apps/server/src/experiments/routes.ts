@@ -39,6 +39,7 @@ import {
 	MIB_PER_GIB,
 	parseResourcesReport,
 	parseSandboxReport,
+	runsAgentsApart,
 	SANDBOX_TEXT_LIMIT,
 } from "@chopin/protocol/connector";
 import type { Session } from "@chopin/protocol";
@@ -485,15 +486,15 @@ function compatible(
  * Refuse a connection, a launch's credential or a machine's login to a connector that would start
  * agents outside a microVM. One speaking a protocol before `NVX_PROTOCOL` ran them in the system's
  * process sandbox, or none, whatever it says of them: it is told to update, which stops it without
- * retrying. A current one must say its agents run in NVX microVMs.
+ * retrying. A current one must say it runs each agent apart: in an NVX microVM, or a Windows session.
  */
 function microvmsOnly(request: Request, origin: string, recommended: string | undefined) {
 	if (protocolOf(request) >= NVX_PROTOCOL) {
 		let sandbox = parseSandboxReport(name => request.headers.get(name) ?? undefined);
-		if (sandbox?.engine === "nvx") return;
+		if (runsAgentsApart(sandbox)) return;
 		fail(
 			"microvm-required",
-			`This machine can't run Chopin's work: Chopin runs each agent in its own microVM. ${
+			`This machine can't run Chopin's work: Chopin runs each agent apart, in a sandbox of its own. ${
 				sandbox?.engine === "none" ? sandbox.reason : "Its connector didn't say it runs them."
 			}`,
 		);
@@ -1774,7 +1775,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// either is kept on the machine, as `/api/connector/capability` keeps it, so the Machines page
 		// says why while it is away.
 		let older = protocolOf(request) < NVX_PROTOCOL;
-		if (older || about.sandbox?.engine !== "nvx") {
+		if (older || !runsAgentsApart(about.sandbox)) {
 			let release = releaseVersion(request);
 			let problem = older
 				? {

@@ -108,10 +108,11 @@ export type StatusReport = {
 	}>;
 	service: ServiceStatus | { state: "unknown"; detail: string };
 	/**
-	 * Whether agents run in NVX microVMs here, and if not, why and the one fix; where they do, how
-	 * their images are built (`imageBuild`), for tools that hand chopin large installs.
+	 * Where agents run here (NVX microVMs, or Windows sessions), and if they can't, why and the one
+	 * fix; where they do, how their tools are built (`imageBuild`), and on a Windows machine the OS
+	 * they run (`guest`), for tools that hand chopin large installs.
 	 */
-	sandbox?: SandboxReport & { imageBuild?: typeof IMAGE_BUILD };
+	sandbox?: SandboxReport & { imageBuild?: typeof IMAGE_BUILD; guest?: "windows" };
 	log: string;
 	baseDir: string;
 	/** What the installed service runs, as `chopin service install` copied it. */
@@ -270,6 +271,9 @@ export async function collectStatus(options: {
 				sandbox: {
 					...options.sandbox,
 					...(options.sandbox.engine === "nvx" ? { imageBuild: IMAGE_BUILD } : {}),
+					...(options.sandbox.engine === "windows"
+						? { imageBuild: IMAGE_BUILD, guest: "windows" as const }
+						: {}),
 				},
 			}
 			: {}),

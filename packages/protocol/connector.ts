@@ -48,9 +48,9 @@ export const CONNECTOR_AGENT_HEADER = "chopin-connector-agent";
 export const CONNECTOR_AGENT_VERSION_HEADER = "chopin-connector-agent-version";
 
 /**
- * Whether the connector runs each agent in an NVX microVM of its own, on which hypervisor, and if it
- * can't, why and the one command that fixes it. A server takes work only from a connector that does
- * (connector protocol 8).
+ * Where the connector runs each agent: in an NVX microVM of its own (on which hypervisor), or in a
+ * Windows session of its own; and if it can't, why and the one command that fixes it. A server takes
+ * work only from a connector that runs each agent apart (connector protocol 8).
  */
 export const CONNECTOR_SANDBOX_HEADER = "chopin-connector-sandbox";
 export const CONNECTOR_SANDBOX_HYPERVISOR_HEADER = "chopin-connector-sandbox-hypervisor";
@@ -66,19 +66,36 @@ export const HYPERVISORS = {
 } as const;
 export type HypervisorName = keyof typeof HYPERVISORS;
 
-/** What a connector says about where its agents run: NVX microVMs, or `none` with why not. */
+/**
+ * What a connector says about where its agents run: in NVX microVMs on a Linux machine, each in a
+ * Windows session of its own (its own account, desktop and network) on a Windows machine, or `none`
+ * with why not. Agents run on the machine's own OS.
+ */
 export type SandboxReport =
 	| { engine: "nvx"; hypervisor: HypervisorName }
+	| { engine: "windows" }
 	| { engine: "none"; reason: string; fix?: string };
+
+/** Whether `report` says the connector runs each agent apart: in a microVM, or a session, of its own. */
+export function runsAgentsApart(
+	report: SandboxReport | undefined,
+): report is Exclude<SandboxReport, { engine: "none" }> {
+	return report?.engine === "nvx" || report?.engine === "windows";
+}
 
 /** The longest reason and fix a server keeps. */
 export const SANDBOX_TEXT_LIMIT = 600;
 
-/** "Each agent in its own microVM (NVX on KVM)", or "Can't run agents: <reason>". */
+/**
+ * "Each agent in its own microVM (NVX on KVM)", "Each agent in its own Windows session, with its own
+ * desktop and network", or "Can't run agents: <reason>".
+ */
 export function sandboxSummary(report: SandboxReport): string {
-	return report.engine === "none"
-		? `Can't run agents: ${report.reason}`
-		: `Each agent in its own microVM (NVX on ${HYPERVISORS[report.hypervisor]})`;
+	if (report.engine === "none") return `Can't run agents: ${report.reason}`;
+	if (report.engine === "windows") {
+		return "Each agent in its own Windows session, with its own desktop and network";
+	}
+	return `Each agent in its own microVM (NVX on ${HYPERVISORS[report.hypervisor]})`;
 }
 
 /** The summary with, for a machine that can't run agents, the one fix after the reason. */
@@ -93,6 +110,7 @@ export function parseSandboxReport(
 	header: (name: string) => string | undefined,
 ): SandboxReport | undefined {
 	let engine = header(CONNECTOR_SANDBOX_HEADER);
+	if (engine === "windows") return { engine };
 	if (engine === "nvx") {
 		let hypervisor = header(CONNECTOR_SANDBOX_HYPERVISOR_HEADER);
 		return hypervisor && Object.hasOwn(HYPERVISORS, hypervisor)

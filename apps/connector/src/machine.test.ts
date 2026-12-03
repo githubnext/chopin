@@ -950,7 +950,7 @@ test("while its agents run in microVMs here, every request for a credential or w
 	});
 	cleanup.push(() => server.stop(true));
 	let url = `http://127.0.0.1:${server.port}`;
-	runAgentsIn("kvm");
+	runAgentsIn({ engine: "nvx", hypervisor: "kvm" });
 	cleanup.push(() => runAgentsIn(undefined));
 	let asks = [
 		() => plannerCredential(url, MACHINE_TOKEN, "document"),
@@ -970,5 +970,12 @@ test("while its agents run in microVMs here, every request for a credential or w
 		"/api/connector/ai-launch": said,
 		"/api/connector/machine-store": said,
 		"/api/connector/connections": said,
+	});
+	// On a Windows machine each agent runs in a session of its own, which names no hypervisor.
+	seen.clear();
+	runAgentsIn({ engine: "windows" });
+	await plannerCredential(url, MACHINE_TOKEN, "document").catch(() => {});
+	expect(Object.fromEntries(seen)).toEqual({
+		"/api/connector/planner": { "chopin-connector-sandbox": "windows" },
 	});
 });

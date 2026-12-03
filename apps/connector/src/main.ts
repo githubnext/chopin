@@ -68,7 +68,7 @@ import { GATEWAY, nvxSupport, type SupportHost, unsupportedWords } from "./nvx";
 import { forgetMachineStore, provideMachineStore, storeReport } from "./machine-store";
 import type { MachineStoreOutcome } from "./machine-store";
 import { HOST_NAME, loopbackName, type SandboxSettings, validHostEntry } from "./sandbox-policy";
-import { sandboxLabel } from "@chopin/protocol/connector";
+import { runsAgentsApart, sandboxLabel } from "@chopin/protocol/connector";
 import {
 	hostSize,
 	keepLimits,
@@ -203,7 +203,7 @@ async function pairCommand(args: string[], injected: Injected = {}) {
 	let label = parsed.options.get("label") ?? hostname();
 	let run = interruptible();
 	try {
-		runAgentsIn(support.hypervisor);
+		runAgentsIn({ engine: "nvx", hypervisor: support.hypervisor });
 		let url = await server();
 		let token = await pair({
 			url,
@@ -789,7 +789,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 		return true;
 	};
 	try {
-		if (report.engine === "nvx") runAgentsIn(report.hypervisor);
+		if (runsAgentsApart(report)) runAgentsIn(report);
 		reportOnRequests(() => pool.headers());
 		for (;;) {
 			if (lost) {

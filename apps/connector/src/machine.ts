@@ -15,7 +15,6 @@ import {
 	CONNECTOR_SERVICE_HEADER,
 	CONNECTOR_STORE_PROBLEM_HEADER,
 	CONNECTOR_UPDATE_REQUIRED,
-	type HypervisorName,
 	parseResourceLimits,
 	SANDBOX_TEXT_LIMIT,
 	type SandboxReport,
@@ -197,10 +196,15 @@ export async function machineToken(directory: string, origin: string) {
  */
 let agentsRun: Record<string, string> = {};
 
-/** Say on every request that this process runs its agents in NVX on `hypervisor`, or no longer. */
-export function runAgentsIn(hypervisor: HypervisorName | undefined) {
-	agentsRun = hypervisor
-		? { [CONNECTOR_SANDBOX_HEADER]: "nvx", [CONNECTOR_SANDBOX_HYPERVISOR_HEADER]: hypervisor }
+/** Say on every request where this process runs its agents (see `SandboxReport`), or that it no longer does. */
+export function runAgentsIn(report: Exclude<SandboxReport, { engine: "none" }> | undefined) {
+	agentsRun = report?.engine === "nvx"
+		? {
+			[CONNECTOR_SANDBOX_HEADER]: "nvx",
+			[CONNECTOR_SANDBOX_HYPERVISOR_HEADER]: report.hypervisor,
+		}
+		: report
+		? { [CONNECTOR_SANDBOX_HEADER]: report.engine }
 		: {};
 }
 

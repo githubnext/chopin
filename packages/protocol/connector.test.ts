@@ -24,6 +24,7 @@ import {
 	parseResourcesReport,
 	parseSandboxReport,
 	resourcesHeaders,
+	runsAgentsApart,
 	SANDBOX_TEXT_LIMIT,
 	sandboxLabel,
 	sandboxSummary,
@@ -40,6 +41,19 @@ test("a machine is labelled with the hypervisor its microVMs run on", () => {
 	expect(sandboxLabel({ engine: "nvx", hypervisor: "whp" })).toBe(
 		"Each agent in its own microVM (NVX on Windows Hypervisor Platform)",
 	);
+});
+
+test("a Windows machine runs each agent in a session of its own, which takes work as a microVM does", () => {
+	expect(sandboxLabel({ engine: "windows" })).toBe(
+		"Each agent in its own Windows session, with its own desktop and network",
+	);
+	expect(parseSandboxReport(headers({ [CONNECTOR_SANDBOX_HEADER]: "windows" }))).toEqual({
+		engine: "windows",
+	});
+	expect(runsAgentsApart({ engine: "windows" })).toBe(true);
+	expect(runsAgentsApart({ engine: "nvx", hypervisor: "mshv" })).toBe(true);
+	expect(runsAgentsApart({ engine: "none", reason: "It is a Mac." })).toBe(false);
+	expect(runsAgentsApart(undefined)).toBe(false);
 });
 
 test("a machine that can't run agents says why and the one fix", () => {
