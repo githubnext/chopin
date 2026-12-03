@@ -96,6 +96,15 @@ If a step fails, the setup says what it did and what is left. Running `chopin wi
 finishes it. One setup runs at a time on a machine. `chopin windows uninstall` removes the helper
 and the projection, and leaves the Projected File System on.
 
+Windows starts that PowerShell with your environment and your registry settings, before chopin's
+script runs, when you approve your own elevation (UAC's usual setting). .NET reads its `COR_*` and
+`COMPLUS_*` variables then, and PowerShell its execution policy. Microsoft doesn't count elevating
+as yourself as a security boundary: a program already running as you could act through it. With an
+administrator's separate account, Windows starts it with theirs. Once chopin's script starts, it
+sets PATH to System32, PATHEXT to `.EXE`, the module path to System32's, and the temporary folder to
+one only SYSTEM and the Administrators can open, and turns the module analysis cache and module
+autoloading off.
+
 ## File shares
 
 A launch's network leads nowhere but the proxy, but Windows' file sharing client works below it.

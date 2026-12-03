@@ -84,6 +84,8 @@ type MachineInfo = {
 type NtlmState = { blockNtlm: boolean; exceptions: string[] };
 
 const MACHINE_INFO = [
+	// Windows' own modules, whatever the person's module path says.
+	"$env:PSModulePath = [IO.Path]::Combine([Environment]::SystemDirectory, 'WindowsPowerShell\\v1.0\\Modules')",
 	"$id = [Security.Principal.WindowsIdentity]::GetCurrent()",
 	"$pf = [Environment]::GetFolderPath('ProgramFiles')",
 	"$dir = Join-Path $pf 'Chopin'",

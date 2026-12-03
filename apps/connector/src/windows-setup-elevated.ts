@@ -103,8 +103,6 @@ $res = $null
 $tmp = $null
 $modules = [IO.Path]::Combine($sys, 'WindowsPowerShell\v1.0\Modules')
 $fsutil = [IO.Path]::Combine($sys, 'fsutil.exe')
-$icacls = [IO.Path]::Combine($sys, 'icacls.exe')
-$takeown = [IO.Path]::Combine($sys, 'takeown.exe')
 $trusted = @('S-1-5-18', 'S-1-5-32-544')
 $server = '^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$'
 $names = @('chopin-session-helper.exe', 'chopin-checkout-projection.exe')
@@ -128,46 +126,103 @@ function Native($exe, $words) {
 # Every name a file has on its volume.
 function Names($p) { $v = [IO.Path]::GetPathRoot($p).TrimEnd('\'); @((Native $fsutil "hardlink list ""$p""") -split "\r?\n" | Microsoft.PowerShell.Core\Where-Object { $_ } | Microsoft.PowerShell.Core\ForEach-Object { $v + $_.Trim() }) }
 function Links($p) { @(Names $p).Count }
-function Reset($p) { [void](Native $icacls """$p"" /reset /q") }
 function Private($more) { $a = [Security.AccessControl.DirectorySecurity]::new(); $a.SetSecurityDescriptorSddlForm("O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)$more"); $a }
-# A folder made SYSTEM's and the Administrators', owned by them. One that shuts the Administrators out
-# is taken as theirs first: takeown turns on the privilege that needs, and the owner may then write
-# its access.
-function Seal($p, $more) {
-	try { [IO.Directory]::SetAccessControl($p, (Private $more)) }
-	catch [UnauthorizedAccessException] {
-		[void](Native $takeown "/f ""$p"" /a")
-		$d = [Security.AccessControl.DirectorySecurity]::new(); $d.SetSecurityDescriptorSddlForm("D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)$more")
-		[IO.Directory]::SetAccessControl($p, $d)
-		[IO.Directory]::SetAccessControl($p, (Private $more))
-	}
+# Win32 calls, declared in memory: Add-Type would compile them through a temporary folder.
+$emit = [AppDomain]::CurrentDomain.DefineDynamicAssembly([Reflection.AssemblyName]::new('ChopinSetup'), 'Run').DefineDynamicModule('ChopinSetup').DefineType('Win32', 'Public, Class')
+$handle = [Microsoft.Win32.SafeHandles.SafeFileHandle]
+foreach ($f in @(
+	@('kernel32.dll', 'MoveFileExW', [bool], @([string], [string], [int])),
+	@('ntdll.dll', 'NtCreateFile', [int], @([IntPtr].MakeByRefType(), [int], [IntPtr], [IntPtr], [IntPtr], [int], [int], [int], [int], [IntPtr], [int])),
+	@('kernel32.dll', 'GetFinalPathNameByHandleW', [int], @($handle, [Text.StringBuilder], [int], [int])),
+	@('kernel32.dll', 'GetFileInformationByHandleEx', [bool], @($handle, [int], [byte[]], [int])),
+	@('kernel32.dll', 'SetFileInformationByHandle', [bool], @($handle, [int], [byte[]], [int])),
+	@('kernel32.dll', 'GetCurrentProcess', [IntPtr], @()),
+	@('advapi32.dll', 'SetSecurityInfo', [int], @($handle, [int], [int], [byte[]], [byte[]], [byte[]], [byte[]])),
+	@('advapi32.dll', 'OpenProcessToken', [bool], @([IntPtr], [int], [IntPtr].MakeByRefType())),
+	@('advapi32.dll', 'LookupPrivilegeValueW', [bool], @([string], [string], [byte[]])),
+	@('advapi32.dll', 'AdjustTokenPrivileges', [bool], @([IntPtr], [bool], [byte[]], [int], [IntPtr], [IntPtr]))
+)) { [void]$emit.DefinePInvokeMethod($f[1], $f[0], 'Public, Static, PinvokeImpl', 'Standard', $f[2], [Type[]]$f[3], 'Winapi', 'Unicode').SetImplementationFlags('PreserveSig') }
+$win32 = $emit.CreateType()
+# A privilege the Administrators' token holds, turned on.
+function Privilege($name) {
+	$t = [IntPtr]::Zero
+	if (-not $win32::OpenProcessToken($win32::GetCurrentProcess(), 0x28, [ref]$t)) { throw "Windows wouldn't let chopin turn on $name." }
+	$l = [byte[]]::new(8); $b = [byte[]]::new(16)
+	if (-not $win32::LookupPrivilegeValueW($null, $name, $l)) { throw "Windows has no $name." }
+	[BitConverter]::GetBytes([int]1).CopyTo($b, 0); $l.CopyTo($b, 4); [BitConverter]::GetBytes([int]2).CopyTo($b, 12)
+	if (-not $win32::AdjustTokenPrivileges($t, $false, $b, 0, [IntPtr]::Zero, [IntPtr]::Zero)) { throw "Windows wouldn't let chopin turn on $name." }
 }
-function Gone($p) {
-	# Only what is in Program Files\Chopin; a link goes as the link, never what it leads to.
-	if (-not $p.StartsWith("$dir\", [StringComparison]::OrdinalIgnoreCase)) { throw "$p isn't chopin's to remove." }
-	$i = Item $p
-	if (Link $p) { if ($i.PSIsContainer) { [IO.Directory]::Delete($p) } else { [IO.File]::Delete($p) }; return }
-	if ($i.PSIsContainer) {
-		$kids = $null
-		try { $kids = @(Microsoft.PowerShell.Management\Get-ChildItem -LiteralPath $p -Force) }
-		catch [UnauthorizedAccessException] { Seal $p ''; $kids = @(Microsoft.PowerShell.Management\Get-ChildItem -LiteralPath $p -Force) }
-		foreach ($c in $kids) { Gone $c.FullName }
-		[IO.Directory]::Delete($p); return
-	}
-	if (-not $i.IsReadOnly) { [IO.File]::Delete($p); return }
-	# Read-only is the file's, not this name's: it is cleared to remove this name, then set again on the
-	# file's other names. A file with other names is never taken as the Administrators'.
-	$others = @(Names $p | Microsoft.PowerShell.Core\Where-Object { $_ -ne $p })
-	try { $i.IsReadOnly = $false }
-	catch [UnauthorizedAccessException] {
-		if ($others.Count) { throw "$p is read-only, and also named $($others[0]), so chopin won't change it. Have an administrator remove it." }
-		[void](Native $takeown "/f ""$p"" /a")
-		$f = [Security.AccessControl.FileSecurity]::new(); $f.SetSecurityDescriptorSddlForm('D:P(A;;FA;;;SY)(A;;FA;;;BA)')
-		[IO.File]::SetAccessControl($p, $f)
-		(Item $p).IsReadOnly = $false
-	}
-	[IO.File]::Delete($p)
-	if ($others.Count) { (Item $others[0]).IsReadOnly = $true }
+# A handle to the file or folder itself: a link is opened as the link, never what it leads to
+# (FILE_OPEN_REPARSE_POINT), and with the backup and restore privileges on, one that shuts the
+# Administrators out opens too (FILE_OPEN_FOR_BACKUP_INTENT). Under a folder's handle, a name is
+# opened in that very folder, never found again by its path (the openat pattern). One in use or gone
+# is an IOException, which a waiting run waits out.
+function Open($under, $name, $access) {
+	$m = [Runtime.InteropServices.Marshal]
+	$path = if ($under) { $name } else { "\??\$name" }
+	$text = $m::StringToHGlobalUni($path); $us = $m::AllocHGlobal(16); $oa = $m::AllocHGlobal(48); $io = $m::AllocHGlobal(16)
+	try {
+		$m::WriteInt16($us, 0, [int16]($path.Length * 2)); $m::WriteInt16($us, 2, [int16]($path.Length * 2 + 2)); $m::WriteInt32($us, 4, 0); $m::WriteIntPtr($us, 8, $text)
+		for ($i = 0; $i -lt 48; $i += 8) { $m::WriteInt64($oa, $i, 0) }
+		$m::WriteInt32($oa, 0, 48); $m::WriteIntPtr($oa, 16, $us)
+		if ($under) { $m::WriteIntPtr($oa, 8, $under.DangerousGetHandle()) }
+		# OBJ_CASE_INSENSITIVE.
+		$m::WriteInt32($oa, 24, 0x40)
+		$raw = [IntPtr]::Zero
+		# SYNCHRONIZE; FILE_OPEN; FILE_OPEN_REPARSE_POINT, FILE_OPEN_FOR_BACKUP_INTENT and FILE_SYNCHRONOUS_IO_NONALERT.
+		$e = $win32::NtCreateFile([ref]$raw, $access -bor 0x100000, $oa, $io, [IntPtr]::Zero, 0, 7, 1, 0x204020, [IntPtr]::Zero, 0)
+	} finally { $m::FreeHGlobal($text); $m::FreeHGlobal($us); $m::FreeHGlobal($oa); $m::FreeHGlobal($io) }
+	# STATUS_SHARING_VIOLATION, OBJECT_NAME_NOT_FOUND, OBJECT_PATH_NOT_FOUND and DELETE_PENDING.
+	if (@(0xC0000043, 0xC0000034, 0xC000003A, 0xC0000056) -contains $e) { throw [IO.IOException]::new("$name is in use, or gone.") }
+	if ($e) { throw "Windows wouldn't open $name (0x$('{0:X8}' -f $e))." }
+	[Microsoft.Win32.SafeHandles.SafeFileHandle]::new($raw, $true)
+}
+function Handle($p, $access) { Open $null $p $access }
+# Where it really is, every link on the way followed.
+function Final($h) { $b = [Text.StringBuilder]::new(32768); if (-not $win32::GetFinalPathNameByHandleW($h, $b, 32768, 0)) { throw "Windows wouldn't say where a file chopin opened is." }; "$b" -replace '^\\\\\?\\', '' }
+function Attributes($h) { $b = [byte[]]::new(40); if (-not $win32::GetFileInformationByHandleEx($h, 0, $b, 40)) { throw "Windows wouldn't say what a file chopin opened is." }; [BitConverter]::ToUInt32($b, 32) }
+# Owned by the Administrators, with exactly this access and none inherited.
+function Secure($h, $sddl) {
+	$d = [Security.AccessControl.RawSecurityDescriptor]::new($sddl)
+	$o = [byte[]]::new($d.Owner.BinaryLength); $d.Owner.GetBinaryForm($o, 0)
+	$a = [byte[]]::new($d.DiscretionaryAcl.BinaryLength); $d.DiscretionaryAcl.GetBinaryForm($a, 0)
+	# OWNER, DACL and PROTECTED_DACL_SECURITY_INFORMATION.
+	$e = $win32::SetSecurityInfo($h, 1, 0x80000005, $o, $null, $a, $null)
+	if ($e) { throw "Windows wouldn't make $(Final $h) the Administrators' (error $e)." }
+}
+# A folder made SYSTEM's and the Administrators': never a link, and where its name says.
+function Seal($p, $more) {
+	$h = Handle $p 0xE0080
+	try {
+		if (((Attributes $h) -band 0x410) -ne 0x10 -or (Final $h) -ne $p) { throw "$p is a link, which chopin never follows." }
+		Secure $h "O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)$more"
+	} finally { $h.Dispose() }
+}
+# A file chopin keeps in Program Files\Chopin, with the folder's access: never a link, never a folder,
+# and where its name says.
+function Keep($p) {
+	$h = Handle $p 0xE0080
+	try {
+		if (((Attributes $h) -band 0x410) -or (Final $h) -ne $p) { throw "$p isn't a file chopin keeps." }
+		Secure $h 'O:BAG:BAD:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)'
+	} finally { $h.Dispose() }
+}
+# Removes what is in Program Files\Chopin and only that, by a handle to it: a link goes as the link,
+# never what it leads to. A folder is sealed before it is looked in, and each thing in it is opened
+# under the folder's own handle, so what is removed is what was looked at, wherever its name points by
+# then. Every handle must be exactly where its name says. A read-only file's flag, which its other
+# names share, is left as it is.
+function Gone($p) { Drop (Handle $p 0x1F00A1) $p }
+function Drop($h, $p) {
+	try {
+		if (-not $p.StartsWith("$dir\", [StringComparison]::OrdinalIgnoreCase) -or (Final $h) -ne $p) { throw "$p isn't chopin's to remove." }
+		if (((Attributes $h) -band 0x410) -eq 0x10) {
+			Secure $h 'O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
+			foreach ($c in @(Microsoft.PowerShell.Management\Get-ChildItem -LiteralPath $p -Force)) { Drop (Open $h $c.Name 0x1F00A1) "$p\$($c.Name)" }
+		}
+		# FILE_DISPOSITION_FLAG_DELETE, POSIX_SEMANTICS and IGNORE_READONLY_ATTRIBUTE.
+		if (-not $win32::SetFileInformationByHandle($h, 21, [byte[]](0x13, 0, 0, 0), 4)) { throw "Windows wouldn't remove $p." }
+	} finally { $h.Dispose() }
 }
 function Say($c, $more) { $o = @{ c = $c }; if ($more) { $o += $more }; $script:r.said += $o }
 function Did($s) { $script:r.done += $s }
@@ -176,15 +231,11 @@ function Smb { $c = SmbShare\Get-SmbClientConfiguration; if ($c.PSObject.Propert
 function Unique($l) { @($l | Microsoft.PowerShell.Core\ForEach-Object { "$_".Trim() } | Microsoft.PowerShell.Core\Where-Object { $_ } | Microsoft.PowerShell.Utility\Sort-Object -Unique) }
 function List($c) { Unique (@($c.BlockNTLMServerExceptionList) | Microsoft.PowerShell.Core\ForEach-Object { "$_" -split ',' }) }
 function Servers($l) { foreach ($s in $l) { if ("$s" -cnotmatch $server) { throw "The servers excepted include $s, which isn't a server's name or address, so nothing changed." } } }
-# MoveFileEx, declared in memory: Add-Type would compile it through a temporary folder.
-$emit = [AppDomain]::CurrentDomain.DefineDynamicAssembly([Reflection.AssemblyName]::new('ChopinSetup'), 'Run').DefineDynamicModule('ChopinSetup').DefineType('Kernel32', 'Public, Class')
-[void]$emit.DefinePInvokeMethod('MoveFileExW', 'kernel32.dll', 'Public, Static, PinvokeImpl', 'Standard', [bool], [Type[]]@([string], [string], [int]), 'Winapi', 'Unicode').SetImplementationFlags('PreserveSig')
-$kernel32 = $emit.CreateType()
 function Save($to, $what) {
 	$t = "$to.$($in.nonce).new"; $b = [Text.Encoding]::UTF8.GetBytes((Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject $what -Compress -Depth 4))
 	$w = [IO.FileStream]::new($t, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None, 4096, [IO.FileOptions]::WriteThrough); $w.Write($b, 0, $b.Length); $w.Flush($true); $w.Close()
 	# MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH: in place, and on the disk, before it returns.
-	if (-not $kernel32::MoveFileExW($t, $to, 0x9)) { throw "Windows didn't put $to in place." }
+	if (-not $win32::MoveFileExW($t, $to, 0x9)) { throw "Windows didn't put $to in place." }
 }
 function Read($p) { try { Microsoft.PowerShell.Utility\ConvertFrom-Json ([IO.File]::ReadAllText($p)) } catch { $null } }
 function Now($c) { @{ blockNtlm = [bool]$c.BlockNTLM; exceptions = @(List $c) } }
@@ -249,7 +300,7 @@ function Install {
 		$at = [IO.Path]::Combine($dir, $p.name)
 		if ((Exists $at) -and (Hash $at) -ceq $p.sha256) { continue }
 		if (Exists $at) { [IO.File]::Move($at, "$at.$($in.nonce).old") }
-		[IO.File]::Move([IO.Path]::Combine($stage, $p.name), $at); Reset $at; $changed = $true
+		[IO.File]::Move([IO.Path]::Combine($stage, $p.name), $at); Keep $at; $changed = $true
 	}
 	Gone $stage
 	Did 'programs'
@@ -262,8 +313,12 @@ function Install {
 	$as = $svc -and $svc.StartMode -ceq 'Auto' -and $svc.StartName -eq 'LocalSystem' -and $svc.PathName -eq """$helper"" service"
 	if ($changed -or $oldHelper -or -not $as -or $svc.State -ne 'Running' -or $image -ne $helper -or $was -cne $owner) {
 		$want = ($programs | Microsoft.PowerShell.Core\Where-Object { $_.name -ceq 'chopin-session-helper.exe' }).sha256
-		if ((Links $helper) -ne 1 -or (Hash $helper) -cne $want) { throw 'The session helper in place is not the one chopin checked.' }
-		[void](Native $helper "install $owner")
+		# Held open, sharing only reading, from its check until it has run: no one can change it between.
+		$guard = [IO.File]::Open($helper, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+		try {
+			if ((Links $helper) -ne 1 -or (Hash $helper) -cne $want) { throw 'The session helper in place is not the one chopin checked.' }
+			[void](Native $helper "install $owner")
+		} finally { $guard.Dispose() }
 		Say 'helper-installed'
 	} else { Say 'helper-running' }
 	Did 'helper'
@@ -345,6 +400,7 @@ try {
 	if (@('setup', 'uninstall') -ccontains $in.action -and ($programs.Count -ne $names.Count -or @(Unique ($programs | Microsoft.PowerShell.Core\ForEach-Object { $_.name })).Count -ne $names.Count)) { throw 'These are not the programs chopin installs.' }
 	Did 'check'
 	$step = 'lock'
+	foreach ($n in @('SeBackupPrivilege', 'SeRestorePrivilege', 'SeTakeOwnershipPrivilege')) { Privilege $n }
 	$pf = [Environment]::GetFolderPath('ProgramFiles')
 	if (Link $pf) { throw "$pf is a link, which chopin never follows." }
 	$dir = [IO.Path]::Combine($pf, 'Chopin')
@@ -384,15 +440,16 @@ try {
 			continue
 		}
 		if ($c.PSIsContainer -and $c.Name -ceq 'temp') {
-			# Earlier runs' temporary folders. One a program of theirs still holds open goes next time:
-			# it is SYSTEM's and the Administrators' alone either way.
+			# Earlier runs' temporary folders, sealed before they are looked in. One a program of theirs
+			# still holds open goes next time: it is SYSTEM's and the Administrators' alone either way.
+			Seal $p ''
 			foreach ($f in @(Microsoft.PowerShell.Management\Get-ChildItem -LiteralPath $p -Force)) {
 				if ((Link $f.FullName) -or -not (Mine $f.FullName)) { Gone $f.FullName } else { try { Gone $f.FullName } catch {} }
 			}
-			Seal $p ''; continue
+			continue
 		}
 		if ($c.Name -ceq 'setup.lock' -and -not $c.PSIsContainer) { continue }
-		if (-not $c.PSIsContainer -and ($names + @('ntlm-before.json', 'ntlm-wrote.json')) -ccontains $c.Name -and (Links $p) -eq 1) { Reset $p; continue }
+		if (-not $c.PSIsContainer -and ($names + @('ntlm-before.json', 'ntlm-wrote.json')) -ccontains $c.Name -and (Links $p) -eq 1) { Keep $p; continue }
 		if (-not $c.PSIsContainer -and $c.Name -clike '*.exe.*.old') { try { [IO.File]::Delete($p) } catch { if ($c.Name -clike 'chopin-session-helper.exe.*') { $oldHelper = $true } }; continue }
 		Gone $p
 	}

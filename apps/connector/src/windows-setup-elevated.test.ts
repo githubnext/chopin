@@ -121,10 +121,8 @@ test("the setup script never runs what a value says: no Invoke-Expression, no co
 	expect(runs.length).toBeGreaterThan(0);
 	for (let program of runs) {
 		expect(program).toMatch(
-			/^(\$(fsutil|icacls|takeown|helper|exe)|\(\[IO\.Path\]::Combine\(\$stage,)$/,
+			/^(\$(fsutil|helper)|\(\[IO\.Path\]::Combine\(\$stage,)$/,
 		);
 	}
-	for (let program of ["fsutil", "icacls", "takeown"]) {
-		expect(SETUP_SCRIPT).toContain(`$${program} = [IO.Path]::Combine($sys, '${program}.exe')`);
-	}
+	expect(SETUP_SCRIPT).toContain("$fsutil = [IO.Path]::Combine($sys, 'fsutil.exe')");
 });
