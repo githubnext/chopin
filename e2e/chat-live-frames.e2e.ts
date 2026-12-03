@@ -22,9 +22,9 @@ async function scripted(page: Page) {
 }
 
 /**
- * Counts what the page's sockets have received, and the commits React makes, through the hook the
- * DevTools use. A frame counted as received has been handed to Chat: its listeners run in the same
- * task.
+ * Counts the streamed text and tool reports the page's sockets have received, and the commits React
+ * makes, through the hook the DevTools use. A frame counted as received has been handed to Chat:
+ * its listeners run in the same task.
  */
 async function counters(page: Page) {
 	await page.addInitScript(() => {
@@ -36,7 +36,9 @@ async function counters(page: Page) {
 		window.WebSocket = class extends Native {
 			constructor(...args: ConstructorParameters<typeof WebSocket>) {
 				super(...args);
-				this.addEventListener("message", () => received++);
+				this.addEventListener("message", event => {
+					if (/"kind":"chat:(delta|tool)"/.test(String(event.data))) received++;
+				});
 			}
 		};
 		Object.defineProperty(window, "__REACT_DEVTOOLS_GLOBAL_HOOK__", {
@@ -89,7 +91,10 @@ test("streamed tokens and tool reports wait for the next frame, then are drawn t
 	// The next frame draws them all at once.
 	await page.clock.runFor(20);
 	await expect(live).toHaveText(`Start${tokens.join("")}`);
-	expect(await count.commits() - commits, "commits for sixty tokens").toBeGreaterThan(0);
+	// One render draws them: the row, then its deferred Markdown, with room for the page's own.
+	let drawn = await count.commits() - commits;
+	expect(drawn, "commits for sixty tokens").toBeGreaterThan(0);
+	expect(drawn, "commits for sixty tokens").toBeLessThanOrEqual(4);
 
 	// Thirty tool calls run and finish, and wait the same way; then the message finishes.
 	before = await count.received();
