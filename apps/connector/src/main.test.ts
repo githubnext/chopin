@@ -64,6 +64,8 @@ async function connect(
 	args?: string[],
 	state?: string,
 	extra: Record<string, string> = {},
+	/** Readies its state directory for the fake Chopin at `url` before it starts. */
+	before?: (directory: string, url: string) => Promise<void>,
 ) {
 	let requests: Array<[string, string | null, string | null]> = [];
 	/** What each registration and pairing sent. */
@@ -141,6 +143,7 @@ async function connect(
 	});
 	let directory = state ?? await mkdtemp(join(scratch, "state-"));
 	let url = `http://127.0.0.1:${chopin.port}`;
+	await before?.(directory, url);
 	let connector = Bun.spawn([
 		process.execPath,
 		"--no-env-file",
@@ -204,6 +207,37 @@ test("connect --pool pairs with the pool pairing key from its environment, never
 	let config = await readFile(join(started.directory, "config.json"), "utf8");
 	expect(JSON.parse(config).connect).toMatchObject({ pool: true, capabilities: ["tool:verus"] });
 	expect(config).not.toContain(key);
+});
+
+test("a machine paired into the pool connects as a pool machine, and saves that it is one, whatever a later connect says", async () => {
+	let started = await connect("nothing", ["--", "agent"], undefined, {}, async (directory, url) => {
+		await writeFile(
+			join(directory, "machine.json"),
+			JSON.stringify({
+				servers: { [url]: { token: `chopin_m_${"P".repeat(43)}`, label: "pool-1", pool: true } },
+			}),
+		);
+	});
+	expect(started.code, started.stderr).toBe(0);
+	expect(started.requests.map(([path]) => path)).not.toContain("/api/connector/pairings");
+	expect(started.about[0]?.[CONNECTOR_POOL_HEADER]).toBe("1");
+	let saved = JSON.parse(await readFile(join(started.directory, "config.json"), "utf8")).connect;
+	expect(saved.pool).toBe(true);
+	// A checkout it is given is refused: nothing of one person's is kept there.
+	let refused = await connect("nothing", [await checkout(), "--", "agent"], undefined, {}, async (
+		directory,
+		url,
+	) => {
+		await writeFile(
+			join(directory, "machine.json"),
+			JSON.stringify({
+				servers: { [url]: { token: `chopin_m_${"P".repeat(43)}`, label: "pool-1", pool: true } },
+			}),
+		);
+	});
+	expect(refused.code).toBe(1);
+	expect(refused.stderr).toContain("pool, which runs everyone's work");
+	expect(refused.requests).toEqual([]);
 });
 
 test("connect --pool refuses a checkout or --sandbox-write, and pairs with nothing but a pool pairing key, before it asks Chopin anything", async () => {

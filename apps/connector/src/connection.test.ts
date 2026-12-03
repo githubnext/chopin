@@ -661,7 +661,18 @@ test("a failure's kind is its HTTP status, server code or network code, however 
 });
 
 test("machine, Planner, pairing key and build run tokens are masked wherever chopin prints text", () => {
-	for (let prefix of ["chopin_m_", "chopin_p_", "chopin_k_", "chopin_r_"]) {
+	for (
+		let prefix of [
+			"chopin_m_",
+			"chopin_p_",
+			"chopin_k_",
+			"chopin_r_",
+			// A pool pairing key, a token for Chopin's tools and an AI launch's own credential.
+			"chopin_pk_",
+			"chopin_mcp_",
+			"chopin_launch_",
+		]
+	) {
 		let token = `${prefix}${"Zx9_-".repeat(9).slice(0, 43)}`;
 		expect(redacted(`ran chopin connect --key ${token} -- agent`)).toBe(
 			"ran chopin connect --key [redacted] -- agent",
@@ -928,6 +939,30 @@ test("a machine that drains finishes the run it has and claims no work offered a
 	await Bun.sleep(20);
 	expect(chopin.claimed()).toEqual([{ id: "b1", documentId: "doc-1" }]);
 	expect(work.going()).toEqual([]);
+	abort.abort();
+	await serving;
+});
+
+test("poked, the polls out are asked again at once, so Chopin hears now what every request says, as that the machine drains", async () => {
+	let chopin = scripted();
+	let abort = new AbortController();
+	let poke: (() => void) | undefined;
+	let planners = { running: () => [], assign: () => {} };
+	let serving = serveWork({
+		connect: async () => chopin.api,
+		signal: abort.signal,
+		output: terminal().output,
+		run: async () => {},
+		planners,
+		poke: given => void (poke = given),
+	});
+	let pollsFor = (planner: boolean) =>
+		chopin.calls.filter(([name, args]) => name === "wait_for_work" && !!args.planners === planner)
+			.length;
+	await until(() => pollsFor(false) === 1 && pollsFor(true) === 1);
+	poke!();
+	// Both long polls asked again at once, neither waiting for Chopin's answer.
+	await until(() => pollsFor(false) === 2 && pollsFor(true) === 2);
 	abort.abort();
 	await serving;
 });

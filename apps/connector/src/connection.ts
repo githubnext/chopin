@@ -26,6 +26,28 @@ type Api = Awaited<ReturnType<typeof remote>>;
 export type Link = Pick<Api, "call">;
 export type WorkKind = "experiment" | "implementation";
 
+/**
+ * Runs `call` with a signal that aborts when `one` or `other` does, listening on each only while
+ * it runs: a long poll sent for hours on one signal leaves nothing behind on it.
+ */
+async function either<T>(
+	one: AbortSignal,
+	other: AbortSignal,
+	call: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+	let both = new AbortController();
+	let abort = () => both.abort();
+	if (one.aborted || other.aborted) abort();
+	one.addEventListener("abort", abort, { once: true });
+	other.addEventListener("abort", abort, { once: true });
+	try {
+		return await call(both.signal);
+	} finally {
+		one.removeEventListener("abort", abort);
+		other.removeEventListener("abort", abort);
+	}
+}
+
 /** How often a machine that starts no new Planner (it drains) asks Chopin again about its Planners. */
 const PAUSED_POLL_MS = 5_000;
 
@@ -58,7 +80,7 @@ function stopped(reason: Exclude<ErrorClass, "retry" | "forgotten">, error: unkn
 
 const USERINFO = /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi;
 const TOKEN =
-	/\b(?:gh[opsur]_|github_pat_|chopin_[kmpr]_|sk-)[A-Za-z0-9_-]{8,}|\b(Bearer\s+)\S{8,}/g;
+	/\b(?:gh[opsur]_|github_pat_|chopin_(?:[kmpr]|pk|mcp|launch)_|sk-)[A-Za-z0-9_-]{8,}|\b(Bearer\s+)\S{8,}/g;
 
 /**
  * `text` with URL credentials, token-shaped strings and each of the `secrets` it knows, such as
@@ -199,8 +221,21 @@ export async function serveWork(options: {
 	 * claimed; work Chopin still offers is left for it to place elsewhere.
 	 */
 	draining?: () => boolean;
+	/**
+	 * Hears how to have the polls out now asked again at once, so Chopin hears at once what every
+	 * request now says of the machine, as that it drains.
+	 */
+	poke?: (poke: () => void) => void;
 }) {
 	let { signal, output } = options;
+	/** Aborts the polls out now, which are asked again at once (see `poke`). */
+	let poking = new AbortController();
+	options.poke?.(() => {
+		let now = poking;
+		poking = new AbortController();
+		now.abort();
+	});
+	let poked = () => poking.signal;
 	let classify = options.classify ?? classifyConnectorError;
 	let sleep = options.sleep ?? delay;
 	let now = options.now ?? Date.now;
@@ -369,6 +404,7 @@ export async function serveWork(options: {
 				room,
 				busy: () => running.size > 0,
 				draining: options.draining ?? (() => false),
+				poked,
 				reconnected,
 				pause,
 				ending: () => !!failed,
@@ -474,6 +510,8 @@ async function serveBoth(
 		busy: () => boolean;
 		/** Whether the machine drains, and claims nothing more. */
 		draining: () => boolean;
+		/** What aborts a poll out now, to ask again at once. */
+		poked: () => AbortSignal;
 		reconnected: (signal: AbortSignal) => Promise<void>;
 		pause: (ms: number, signal: AbortSignal) => Promise<void>;
 		/** Whether a run failed so serving ends, which both polls look at before each next step. */
@@ -503,6 +541,7 @@ async function serveBoth(
 		room: options.room,
 		busy: options.busy,
 		draining: options.draining,
+		poked: options.poked,
 		reconnected: options.reconnected,
 		pause: options.pause,
 		ending: options.ending,
@@ -526,6 +565,7 @@ async function serveBoth(
 	await Promise.all([
 		serve(link, { ...work, signal }).catch(fail),
 		pollPlanners(link, planners, signal, {
+			poked: options.poked,
 			classify: options.classify,
 			ending: options.ending,
 			answered: options.answered,
@@ -546,6 +586,7 @@ async function pollPlanners(
 	planners: Planners,
 	signal: AbortSignal,
 	options: {
+		poked: () => AbortSignal;
 		classify: Classify;
 		ending: () => boolean;
 		answered: () => void;
@@ -557,14 +598,19 @@ async function pollPlanners(
 		if (signal.aborted || options.ending()) return;
 		let answer: Partial<PlannerControl>;
 		let asked = planners.running();
+		let poke = options.poked();
 		try {
-			answer = await api.call("wait_for_work", { planners: asked }, signal) as Partial<
-				PlannerControl
-			>;
+			answer = await either(
+				signal,
+				poke,
+				both => api.call("wait_for_work", { planners: asked }, both),
+			) as Partial<PlannerControl>;
 			options.answered();
 			attempt = 0;
 		} catch (error) {
 			if (signal.aborted) return;
+			// Poked: asked again at once.
+			if (poke.aborted) continue;
 			if (!transient(options.classify(error))) throw error;
 			await delay(backoff(attempt++, options.random), signal);
 			continue;
@@ -628,6 +674,7 @@ async function serve(
 		room: () => boolean;
 		busy: () => boolean;
 		draining: () => boolean;
+		poked: () => AbortSignal;
 		reconnected: (signal: AbortSignal) => Promise<void>;
 		pause: (ms: number, signal: AbortSignal) => Promise<void>;
 		ending: () => boolean;
@@ -656,9 +703,16 @@ async function serve(
 	let next = async (): Promise<Offer | undefined> => {
 		let request = options.ask();
 		let offered: { id?: unknown; kind?: unknown; documentId?: unknown };
+		let poke = options.poked();
 		try {
-			offered = await api.call("wait_for_work", {}, signal) as typeof offered;
+			offered = await either(
+				signal,
+				poke,
+				both => api.call("wait_for_work", {}, both),
+			) as typeof offered;
 		} catch (error) {
+			// Poked: asked again at once.
+			if (poke.aborted && !signal.aborted) return;
 			if (await retried(error)) return;
 			throw error;
 		}

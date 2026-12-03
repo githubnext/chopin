@@ -19,6 +19,7 @@ import {
 	machineMcpToken,
 	machineStoreLogin,
 	pair,
+	pairedAsPool,
 	plannerAiManaged,
 	plannerCredential,
 	register,
@@ -322,6 +323,38 @@ function quietPair(url: string, label: string, directory: string) {
 		signal: new AbortController().signal,
 	});
 }
+
+test("a pool pairing key pairs the machine into the server's pool at once, which it remembers, and is sent nowhere else", async () => {
+	let home = await scratch("chopin-home-");
+	let asked: unknown[] = [];
+	let server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(request) {
+			asked.push(await request.json());
+			return Response.json({ token: MACHINE_TOKEN });
+		},
+	});
+	cleanup.push(() => server.stop(true));
+	let url = `http://127.0.0.1:${server.port}`;
+	let key = `chopin_pk_${"K".repeat(43)}`;
+	let sink = { write: () => true };
+	let token = await pair({
+		url,
+		label: "pool-1",
+		directory: home,
+		output: createOutput(sink, sink, {}),
+		signal: new AbortController().signal,
+		pool: key,
+	});
+	expect(token).toBe(MACHINE_TOKEN);
+	expect(asked).toEqual([{ label: "pool-1", pool: true, key }]);
+	expect(await pairedAsPool(home, url)).toBe(true);
+	expect(await readFile(machineFile(home), "utf8")).not.toContain(key);
+	// A person's machine isn't.
+	await quietPair(url, "laptop", home);
+	expect(await pairedAsPool(home, url)).toBe(false);
+});
 
 test("two connectors pairing different servers at once both keep their tokens", async () => {
 	let home = await scratch("chopin-home-");

@@ -22,6 +22,7 @@ import {
 	machineGitHubCheck,
 	machineToken,
 	pair,
+	pairedAsPool,
 	pairingKey,
 	plannerAiManaged,
 	poolKey,
@@ -560,7 +561,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 	// `--no-planner-spare`, or CHOPIN_PLANNER_SPARE=0 in chopin's own environment: no spare Planners.
 	// A pool machine keeps none: a spare boots for a repository before anyone's launch asks.
 	let spareOff = (saved ? saved.plannerSpare === false : parsed.flags.has("no-planner-spare"))
-		|| process.env.CHOPIN_PLANNER_SPARE === "0" || poolMachine;
+		|| process.env.CHOPIN_PLANNER_SPARE === "0";
 	let sandboxSettings: SandboxSettings = saved
 		? sandboxSaved(saved.sandbox)
 		: sandboxChoice(
@@ -595,6 +596,18 @@ export async function connect(args: string[], injected: Injected = {}) {
 		: await registerCheckouts(
 			[...parsed.positional, ...parsed.lists.get("checkout") ?? []].map(path => resolve(path)),
 		);
+	// A machine paired into the pool (`pair --pool`) connects as a pool machine whatever this connect
+	// says, and so does the service it installs.
+	if (!poolMachine && await pairedAsPool(directory, url)) poolMachine = true;
+	if (poolMachine && (Object.keys(registered).length || sandboxSettings.writable?.length)) {
+		throw new Error(
+			`This machine is in ${url}'s pool, which runs everyone's work and keeps nothing of one `
+				+ "person's, so it takes no --checkout or --sandbox-write. Connect it without them.",
+		);
+	}
+	// A pool machine keeps no spare Planners: a spare boots for a repository before anyone's launch
+	// asks.
+	if (poolMachine) spareOff = true;
 	// What it tells Chopin about each as it connects.
 	let advertised = await Promise.all(
 		Object.values(registered).map(async root => {
@@ -844,16 +857,19 @@ export async function connect(args: string[], injected: Injected = {}) {
 	let drainingSince: number | undefined;
 	let drainRecord = drainingRecord(directory, directory);
 	/** The Planners Chopin asked this connection to run, for what a drain waits on. */
-	let dispatchedNow: { running(): string[] } | undefined;
+	let dispatchedNow: { serving(): number } | undefined;
 	let recordDrain = () =>
 		drainingSince === undefined ? undefined : drainRecord.record({
 			since: drainingSince,
 			runs: going,
-			planners: plannerDocuments.length + (dispatchedNow?.running().length ?? 0),
+			planners: plannerDocuments.length + (dispatchedNow?.serving() ?? 0),
 		});
 	let drainTimer: ReturnType<typeof setInterval> | undefined;
+	/** Asks Chopin at once again, so it hears now what every request says, as that it drains. */
+	let pokePolls: (() => void) | undefined;
 	let unwatchDrain = onDrainRequest(directory, () => {
 		drainingSince = Date.now();
+		pokePolls?.();
 		output.say(
 			"Draining: chopin finishes what runs here and starts nothing new, until it restarts.",
 		);
@@ -1039,7 +1055,8 @@ export async function connect(args: string[], injected: Injected = {}) {
 									command: plannerCommand,
 									sandbox,
 									env,
-									...(agentStore ? { agentStore } : {}),
+									// A pool machine has no login of its own to clean up with.
+									...(agentStore && !agentStore.repositoriesOnly ? { agentStore } : {}),
 									output,
 									signal: backends.signal,
 								}),
@@ -1110,6 +1127,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 					limits,
 					builds: () => pool.builds().count,
 					draining: () => drainingSince !== undefined,
+					poke: poke => void (pokePolls = poke),
 					run: (api, kind, claim) => {
 						going++;
 						return runWork(api, kind, claim, {

@@ -105,7 +105,7 @@ export function pairingKey(flag: string | undefined): string | undefined {
 /** What a checkout tells Chopin when it connects. */
 export type Checkout = { repository: string; commit: string; branch?: string; label: string };
 
-type Stored = { servers: Record<string, { token: string; label: string }> };
+type Stored = { servers: Record<string, { token: string; label: string; pool?: true }> };
 
 /** The machine token file; it lives in the state directory and only its owner can read it. */
 export function machineFile(directory: string) {
@@ -210,6 +210,12 @@ async function staleLock(path: string): Promise<boolean> {
 export async function machineLabel(directory: string, origin: string) {
 	let entry = (await stored(directory)).servers[origin];
 	return entry?.token ? entry.label : undefined;
+}
+
+/** Whether this machine was paired into one Chopin server's pool (`pair --pool`). */
+export async function pairedAsPool(directory: string, origin: string) {
+	let entry = (await stored(directory)).servers[origin];
+	return !!entry?.token && entry.pool === true;
 }
 
 /** The machine token stored for one Chopin server. */
@@ -356,7 +362,12 @@ async function pairOnce(options: Parameters<typeof pair>[0]) {
 	if (!token) return undefined;
 	let paired = token;
 	await update(options.directory, value => {
-		value.servers[options.url] = { token: paired, label: options.label };
+		value.servers[options.url] = {
+			token: paired,
+			label: options.label,
+			// Paired into the pool, it connects as a pool machine whatever a later connect says.
+			...options.pool ? { pool: true as const } : {},
+		};
 	});
 	return token;
 }
