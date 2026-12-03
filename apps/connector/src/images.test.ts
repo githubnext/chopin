@@ -1146,11 +1146,11 @@ describe("builtInRecipe and buildScript for curl-installed Atomic", () => {
 		expect(recipe).toBeDefined();
 		expect(recipe!.programs).toEqual(["atomic-acp", "atomic"]);
 		expect(recipe!.install[0]).toContain("bastani-inc/atomic/main/install.sh");
-		expect(recipe!.install[0]).toContain("--ref 0.10.27");
+		expect(recipe!.install[0]).toContain("--ref 0.10.28");
 		expect(recipe!.install[1]).toBe(
 			'ln -sfn ../atomic/current/atomic "$npm_config_prefix/bin/atomic"',
 		);
-		expect(recipe!.install[2]).toBe("npm install -g @bastani/atomic-acp@0.0.25");
+		expect(recipe!.install[2]).toBe("npm install -g @bastani/atomic-acp@0.0.26");
 		let script = buildScript(recipe!, USER, LAYER);
 		expect(script).toContain('CURL_CA_BUNDLE="$A/ca-certificates.crt"');
 	});
