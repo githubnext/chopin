@@ -24,16 +24,19 @@ import type { WireCallbacks } from "./wire";
  * is known, so for a reader who is signed out, or may not read the document, its read fails or its
  * connection is refused, and it is dropped without a word: the room makes its own, and says what
  * that says. A connection lost before the room takes it is dropped too, rather than handed over
- * with a gap in it. It is only for the address the page opened on, and only for the room that shows
- * that document as the same person: another route, another document's room, or a demo collaborator
- * not settled yet drops it, and so does a room that has not taken it within `UNCLAIMED_MS`.
+ * with a gap in it. It is only for the document the page opened on, at the address it was opened
+ * at or the document's own, and only for the room that shows that document as the same person:
+ * another route, another document's room, or a demo collaborator not settled yet drops it, and so
+ * does a room that has not taken it within `UNCLAIMED_MS`. A child's record, which opens with its
+ * parent's room, opens no connection.
  */
 
 /** How long a connection opened at the start waits for its room before it is closed. */
 export const UNCLAIMED_MS = 30_000;
 
 type Early = {
-	address: DocumentAddress;
+	/** The address the page opened, and the document's own once its record names it. */
+	addresses: DocumentAddress[];
 	/** The demo collaborator the connection speaks as, if any. */
 	actor?: string;
 	channelId?: string;
@@ -54,13 +57,21 @@ export function openEarlyRoom(pathname: string, search: string): void {
 	let detail = documentIntent.start(address);
 	if (!detail) return;
 	let current: Early = {
-		address,
+		addresses: [address],
 		actor: activeActor()?.id,
 		timer: setTimeout(dropEarlyRoom, UNCLAIMED_MS),
 	};
 	early = current;
 	detail.then(record => {
 		if (early !== current) return;
+		// A child opens with its parent, whose room is the one that mounts first.
+		if (record.channel.parentChannelId) return dropEarlyRoom();
+		// The page goes on to show the document at its own address: another case, or its new name.
+		current.addresses.push({
+			owner: record.repository.owner,
+			repository: record.repository.name,
+			slug: record.channel.slug,
+		});
 		current.channelId = record.channel.id;
 		let wire = new Wire({
 			channelId: record.channel.id,
@@ -99,12 +110,11 @@ export function adoptEarlyRoom(channelId: string, callbacks: WireCallbacks): Wir
 export function keepEarlyRoom(
 	route: { page: string; owner?: string; repository?: string; slug?: string },
 ): void {
-	let address = early?.address;
-	if (
-		address && route.page === "document" && route.owner === address.owner
+	let shown = early?.addresses.some(address =>
+		route.page === "document" && route.owner === address.owner
 		&& route.repository === address.repository && route.slug === address.slug
-	) return;
-	dropEarlyRoom();
+	);
+	if (!shown) dropEarlyRoom();
 }
 
 export function dropEarlyRoom(): void {
