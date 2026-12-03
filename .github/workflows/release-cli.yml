@@ -142,6 +142,13 @@ jobs:
           name: chopin-cli-release
           path: release
 
+      # The programs chopin-windows-x64.exe carries for its setup, scanned as the files they are
+      # when the setup installs them.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-programs
+          path: programs
+
       - name: Verify and scan the Windows binaries
         shell: pwsh
         run: |
@@ -160,6 +167,11 @@ jobs:
             }
             Write-Host "Verified $($binary.Name): $actual"
           }
+          # The programs have no line of their own in checksums.txt: the binary carries their SHA-256.
+          $programs = @(Get-ChildItem -Path programs -Filter '*.exe' -File)
+          if ($programs.Count -ne 2) { Write-Host '::error::The session helper and the checkout projection were not built.'; exit 1 }
+          foreach ($program in $programs) { $expected[$program.Name] = (Get-FileHash -LiteralPath $program.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
+          $binaries += $programs
 
           $mpCmdRun = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe'
           if (-not (Test-Path -LiteralPath $mpCmdRun)) { Write-Host "::error::Microsoft Defender is not installed ($mpCmdRun)."; exit 1 }

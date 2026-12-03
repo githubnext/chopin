@@ -612,6 +612,19 @@ jobs:
       - name: Windows tools directories, folders and the helper's pipe (NTFS, ACLs, PowerShell 5.1)
         run: bun test --timeout 60000 apps/connector/src/windows-tools.test.ts apps/connector/src/windows-pipe.test.ts apps/connector/src/windows-acl.test.ts
 
+      - uses: actions/download-artifact@v8
+        with:
+          name: chopin-session-helper-windows-x64
+          path: windows-programs
+
+      # GitHub's Windows runners run as an administrator, so the elevated half of
+      # `chopin windows setup` runs here end to end, with no prompt: install, repair, a program
+      # that isn't chopin's, the NTLM block and its undo, and uninstall.
+      - name: chopin windows setup, as an administrator
+        run: bun test --timeout 600000 apps/connector/src/windows-setup-admin.test.ts
+        env:
+          CHOPIN_TEST_WINDOWS_PROGRAMS: ${{ github.workspace }}\windows-programs
+
   # The session helper, a small Rust Windows service Chopin's Windows setup installs: format, lint,
   # tests, its dependencies' licenses and advisories, and a release build, on Windows with the
   # pinned toolchain. Its binary is kept for the run, for trying it on a machine.

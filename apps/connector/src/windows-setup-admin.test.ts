@@ -1,0 +1,184 @@
+import { afterAll, expect, test } from "bun:test";
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import {
+	copyFileSync,
+	existsSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { windowsPowerShell } from "./windows-elevate";
+import { sessionHelper } from "./windows-helper";
+import {
+	elevatedParameters,
+	type ElevatedRequest,
+	type ElevatedResult,
+	elevatedSteps,
+	SETUP_SCRIPT,
+} from "./windows-setup-elevated";
+
+/**
+ * The elevated half of `chopin windows setup`, end to end, as an administrator: GitHub's Windows
+ * runners run as one, so Windows asks nothing. It installs the session helper for real, so it runs
+ * only where CI gives it the programs (`CHOPIN_TEST_WINDOWS_PROGRAMS`, apps/session-helper's
+ * release build).
+ */
+const PROGRAMS = process.env.CHOPIN_TEST_WINDOWS_PROGRAMS;
+const run = process.platform === "win32" && !!PROGRAMS;
+const NAMES = ["chopin-session-helper.exe", "chopin-checkout-projection.exe"];
+const DIR = "C:\\Program Files\\Chopin";
+
+let work = run ? mkdtempSync(join(tmpdir(), "chopin-setup-test-")) : "";
+afterAll(() => {
+	if (work) rmSync(work, { recursive: true, force: true });
+});
+
+function powershell(script: string) {
+	return execFileSync(windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-Command", script], {
+		encoding: "utf8",
+	}).trim();
+}
+
+const me = run ? powershell("[Security.Principal.WindowsIdentity]::GetCurrent().User.Value") : "";
+
+function programs(from = PROGRAMS!) {
+	return NAMES.map(name => ({
+		name,
+		sha256: createHash("sha256").update(readFileSync(join(from, name))).digest("hex"),
+	}));
+}
+
+/** Runs the elevated half as `chopin windows …` would have Windows run it, and reads its result. */
+function elevated(request: Partial<ElevatedRequest> & Pick<ElevatedRequest, "action">) {
+	let script = join(work, "setup.ps1");
+	writeFileSync(script, SETUP_SCRIPT, "utf8");
+	let full: ElevatedRequest = {
+		nonce: randomBytes(16).toString("hex"),
+		steps: elevatedSteps(request),
+		system32: powershell("[Environment]::SystemDirectory"),
+		owner: me,
+		script,
+		...request,
+	};
+	let parameters = elevatedParameters(full).split(" ");
+	let ran = spawnSync(windowsPowerShell(), parameters, { encoding: "utf8", timeout: 600_000 });
+	let file = join(DIR, "setup", `${full.nonce}.json`);
+	let result = JSON.parse(readFileSync(file, "utf8")) as ElevatedResult;
+	// Only the person who asked reads it, and deletes it once read.
+	rmSync(file);
+	return { code: ran.status, result, said: result.said.map(said => said.c) };
+}
+
+function access(path: string) {
+	return execFileSync("icacls.exe", [path], { encoding: "utf8" });
+}
+
+test.skipIf(!run)(
+	"setup installs the helper from bytes it checked in Program Files, and it serves its owner",
+	async () => {
+		let { code, result, said } = elevated({
+			action: "setup",
+			from: PROGRAMS!,
+			programs: programs(),
+		});
+		expect(result.failed).toBeNull();
+		expect(code).toBe(0);
+		expect(said).toEqual(["helper-installed", "projfs"]);
+		expect(await sessionHelper().status()).toBeString();
+		let acl = access(DIR);
+		expect(acl).not.toMatch(/BUILTIN\\Users:\(OI\)\(CI\)\((F|M)\)/);
+		expect(acl).toContain("NT AUTHORITY\\SYSTEM:(OI)(CI)(F)");
+		for (let name of NAMES) expect(existsSync(join(DIR, name))).toBe(true);
+	},
+	600_000,
+);
+
+test.skipIf(!run)(
+	"running it again repairs Program Files\\Chopin's access, and leaves a helper that runs alone",
+	() => {
+		execFileSync("icacls.exe", [DIR, "/grant", "*S-1-5-32-545:(OI)(CI)F", "/q"]);
+		writeFileSync(join(DIR, "planted.txt"), "x");
+		let { result, said } = elevated({ action: "setup", from: PROGRAMS!, programs: programs() });
+		expect(result.failed).toBeNull();
+		expect(said[0]).toBe("helper-running");
+		expect(access(DIR)).not.toMatch(/BUILTIN\\Users:\(OI\)\(CI\)\(F\)/);
+		expect(existsSync(join(DIR, "planted.txt"))).toBe(false);
+	},
+	600_000,
+);
+
+test.skipIf(!run)(
+	"a program that isn't the one chopin carries is installed by no one, and nothing changes",
+	async () => {
+		let from = join(work, "tampered");
+		execFileSync("cmd.exe", ["/d", "/c", "mkdir", from]);
+		for (let name of NAMES) copyFileSync(join(PROGRAMS!, name), join(from, name));
+		let before = programs();
+		writeFileSync(join(from, "chopin-session-helper.exe"), "not the helper");
+		let { code, result } = elevated({ action: "setup", from, programs: before });
+		expect(code).toBe(1);
+		expect(result.failed).toBe("stage");
+		expect(result.left).toEqual(["stage", "programs", "helper", "projfs"]);
+		expect(
+			createHash("sha256").update(readFileSync(join(DIR, "chopin-session-helper.exe"))).digest(
+				"hex",
+			),
+		)
+			.toBe(before[0]!.sha256);
+		expect(await sessionHelper().status()).toBeString();
+	},
+	600_000,
+);
+
+test.skipIf(!run)(
+	"--block-ntlm records the setting first, and allow-ntlm puts exactly that back",
+	() => {
+		let supported = powershell(
+			"[bool]((Get-SmbClientConfiguration).PSObject.Properties.Name -contains 'BlockNTLM')",
+		) === "True";
+		let { result, said } = elevated({
+			action: "setup",
+			blockNtlm: true,
+			from: PROGRAMS!,
+			programs: programs(),
+		});
+		expect(result.failed).toBeNull();
+		if (!supported) {
+			expect(said).toContain("ntlm-unsupported");
+			expect(existsSync(join(DIR, "ntlm-before.json"))).toBe(false);
+			return;
+		}
+		let before = JSON.parse(readFileSync(join(DIR, "ntlm-before.json"), "utf8"));
+		expect(powershell("(Get-SmbClientConfiguration).BlockNTLM")).toBe("True");
+		let added = elevated({ action: "smb-exception", change: "add", server: "nas.example.com" });
+		expect(added.said).toEqual(["exception-add"]);
+		// The record is the state before chopin's first change, never one after.
+		expect(JSON.parse(readFileSync(join(DIR, "ntlm-before.json"), "utf8"))).toEqual(before);
+		let restored = elevated({ action: "allow-ntlm" });
+		expect(restored.said).toEqual(["ntlm-restored"]);
+		expect(powershell("(Get-SmbClientConfiguration).BlockNTLM")).toBe(
+			before.blockNtlm ? "True" : "False",
+		);
+		expect(existsSync(join(DIR, "ntlm-before.json"))).toBe(false);
+		// Nothing recorded, nothing to put back.
+		expect(elevated({ action: "allow-ntlm" }).said).toEqual(["ntlm-unrecorded"]);
+	},
+	600_000,
+);
+
+test.skipIf(!run)(
+	"uninstall removes the helper and the programs, with the helper chopin checked",
+	async () => {
+		let { result, said } = elevated({ action: "uninstall", from: PROGRAMS!, programs: programs() });
+		expect(result.failed).toBeNull();
+		expect(said).toEqual(["uninstalled"]);
+		expect(spawnSync("sc.exe", ["query", "ChopinSessionHelper"]).status).not.toBe(0);
+		for (let name of NAMES) expect(existsSync(join(DIR, name))).toBe(false);
+		await expect(sessionHelper().status()).rejects.toThrow();
+	},
+	600_000,
+);

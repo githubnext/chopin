@@ -67,6 +67,7 @@ describe("the CLI release workflow", () => {
 	test("grants write access only to the publish job", () => {
 		expect(workflow.permissions).toEqual({});
 		expect(build.permissions).toEqual({ contents: "read" });
+		expect(workflow.jobs["session-helper"]!.permissions).toEqual({ contents: "read" });
 		expect(defender.permissions).toEqual({});
 		expect(sbom.permissions).toEqual({ contents: "read" });
 		expect(preflight.permissions).toEqual({ actions: "read" });
@@ -109,6 +110,9 @@ describe("the CLI release workflow", () => {
 		expect(scan).toContain("-SignatureUpdate");
 		expect(scan).toContain("MpCmdRun");
 		expect(scan).toContain("-Scan -ScanType 3 -File");
+		// The programs the Windows binary carries for its setup are scanned as the files they are too.
+		expect(defender.steps.some(step => step.with?.name === "windows-programs")).toBe(true);
+		expect(scan).toContain("$binaries += $programs");
 	});
 
 	test("publishes only from a tag, after the scan, the SBOMs, the preflight and a person's approval", () => {

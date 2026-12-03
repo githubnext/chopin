@@ -66,9 +66,34 @@ launch goes through.
   nothing and says why and how to fix it.
 - `chopin` running in the person's interactive sign-in, where Windows lets it make sessions.
 - The session helper and the checkout projection installed, and Windows' Projected File System
-  feature (`Client-ProjFS`) turned on. All three need an administrator once: run
-  `chopin windows setup`, and Windows asks for an administrator's approval. Your `chopin` carries
-  both programs. `chopin status` says whether the setup is done.
+  feature (`Client-ProjFS`) turned on. All three need an administrator once: see
+  [The one-time setup](#the-one-time-setup). `chopin status` says whether the setup is done.
+- MXC itself, which `chopin` installs on its first start. It downloads the `@microsoft/mxc-sdk`
+  package its release pins (`MXC_RELEASE` in `apps/connector/src/windows-mxc.ts`), checks the
+  package's SHA-256 and its `wxc-exec.exe`'s, and keeps it in `<base>\mxc\<version>`.
+
+## The one-time setup
+
+Run `chopin windows setup` from your own shell, not an elevated one: the session helper serves
+whoever runs it. Windows asks an administrator to approve it. If no one approves, nothing changes.
+Your `chopin` carries both programs, so nothing is downloaded.
+
+Once approved, the setup runs Windows' own PowerShell, which it finds where Windows says System32
+is. It does these steps, in order:
+
+1. It makes `C:\Program Files\Chopin` chopin's own: owned by the Administrators, and writable only
+   by SYSTEM and the Administrators. It removes links, anything another account owns, and anything
+   it didn't make there. Running it again repairs a broken install this way.
+2. It copies the two programs into a private folder there. It checks each copy's SHA-256 against
+   the one your `chopin` carries, then puts it in place. It never runs a file from a folder you
+   can write.
+3. It installs and starts the session helper for you, or leaves it alone when it already runs
+   these programs for you.
+4. It turns on the Projected File System.
+
+If a step fails, the setup says what it did and what is left. Running `chopin windows setup` again
+finishes it. One setup runs at a time on a machine. `chopin windows uninstall` removes the helper
+and the projection, and leaves the Projected File System on.
 
 ## File shares
 
@@ -85,12 +110,13 @@ changes for you:
   A launch can reach an excepted server too.
 - `chopin windows smb-exception list` shows them, and `remove` takes one out.
 
+The first time `chopin` changes this setting, it records how it was. `chopin windows allow-ntlm`
+puts exactly that back. If the setting was changed by hand since `chopin` last set it,
+`allow-ntlm` says what would change and does nothing. `chopin windows allow-ntlm --force` puts it
+back anyway. `chopin status` says when `chopin` made the change.
+
 Windows has this setting from Windows 11 24H2 on. On an older Windows, `chopin` changes nothing, and
 `chopin status` says the gap remains.
-
-- MXC itself, which `chopin` installs on its first start. It downloads the `@microsoft/mxc-sdk`
-  package its release pins (`MXC_RELEASE` in `apps/connector/src/windows-mxc.ts`), checks the
-  package's SHA-256 and its `wxc-exec.exe`'s, and keeps it in `<base>\mxc\<version>`.
 
 ## When a launch ends, or `chopin` dies
 

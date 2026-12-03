@@ -1,4 +1,5 @@
-import { statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { readFileSync, statSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
@@ -65,6 +66,19 @@ export function windowsPrograms(target: string): string[] {
 	);
 }
 
+/**
+ * The SHA-256 of each program `windowsPrograms` embeds, by name, which the binary carries
+ * (`CHOPIN_WINDOWS_PROGRAM_HASHES`): the elevated half of `chopin windows setup` checks each copy
+ * against it once it is where only administrators can write, before running it.
+ */
+export function windowsProgramHashes(programs: string[]): Record<string, string> {
+	return Object.fromEntries(
+		programs.map(
+			path => [basename(path), createHash("sha256").update(readFileSync(path)).digest("hex")],
+		),
+	);
+}
+
 export function hostTarget() {
 	return `bun-${process.platform === "win32" ? "windows" : process.platform}-${process.arch}`;
 }
@@ -81,7 +95,8 @@ export async function buildBinaries(
 	try {
 		for (let target of targets) {
 			let outfile = resolve(outdir, binaryName(target));
-			let embedded = [await bridgeBundle(scratch), ...windowsPrograms(target)];
+			let programs = windowsPrograms(target);
+			let embedded = [await bridgeBundle(scratch), ...programs];
 			let result = Bun.spawnSync([
 				process.execPath,
 				"build",
@@ -99,6 +114,14 @@ export async function buildBinaries(
 				`--target=${target}`,
 				"--define",
 				`CHOPIN_CLI_VERSION=${JSON.stringify(version)}`,
+				...programs.length
+					? [
+						"--define",
+						`CHOPIN_WINDOWS_PROGRAM_HASHES=${
+							JSON.stringify(JSON.stringify(windowsProgramHashes(programs)))
+						}`,
+					]
+					: [],
 				"--outfile",
 				outfile,
 			], { cwd: scratch, stdout: "pipe", stderr: "pipe" });
