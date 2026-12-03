@@ -887,10 +887,11 @@ people in a row, each on the AI accounts of whoever caused it. With `turn-launch
   model, as Chopin lists their models, and `thinkingLevel` only where their accounts offer it for
   that model. The client runs exactly that model on the session's own grants, whatever its own
   lists (the link's person's) hold, and never picks one from them in its place. Chat says which
-  model a turn runs, and why, where it isn't the document's choice. A `turn` with no `model` (the
-  link's own person's with nothing chosen, or one whose person's models Chopin couldn't list in
-  time) runs the default of its own session's grants, and its `stream-start` names the model that
-  ran as `provider/id`.
+  model a turn runs, and why, where it isn't the document's choice. Where Chopin can't list that
+  person's models in time and the document names none, no `turn` is sent: Chat tells them to try
+  again. Only the link's own person's `turn` may name no `model` (nothing chosen), and it runs the
+  default of its own session's grants; its `stream-start` names the model that ran as
+  `provider/id`.
 - Every request to Chopin's `/mcp` made in a session's work carries that session's launch in
   `x-chopin-launch`, and work that outlived its turn sends none (see above). A Planner's `/mcp`
   call is made as the person whose live launch it names, on the same machine and document, and

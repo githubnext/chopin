@@ -343,6 +343,32 @@ test("each member's turn runs a model of their own accounts, named to the client
 	]);
 });
 
+test("a member's turn whose own models can't be listed in time, with no model chosen in the document, is refused in their name, and no turn is sent without a model of theirs", async () => {
+	let r = await room();
+	let sol = { id: "github-copilot/gpt-6.1-sol", name: "GPT-6.1 Sol" };
+	let lists: Record<string, Wire.ModelCatalog | undefined> = {};
+	let deps: ModelChoiceDeps = {
+		catalog: async () => ({ models: [sol], default: { model: sol.id } }),
+		holder: () => "U_member",
+		accounts: async userId => lists[userId],
+		storage: r.storage,
+		lease: () => r.lease,
+	};
+	r.context.modelChoice = payer => turnModel(deps, r.channel.id, payer);
+	await r.send("rival", "@chopin draft the rollout");
+	await r.idle();
+	expect(r.ran).toEqual([]);
+	expect(r.said().at(-1)).toBe(
+		"chopin couldn't read the models of @rival's AI accounts in time, so this turn didn't start. "
+			+ "Try again in a moment.",
+	);
+	// Once they can be read, the turn runs their own default, named outright.
+	lists.U_rival = { models: [sol], default: { model: sol.id } };
+	await r.send("rival", "@chopin draft the rollout");
+	await r.idle();
+	expect(r.ran.map(turn => [turn.person, turn.model])).toEqual([["U_rival", sol.id]]);
+});
+
 test("on a machine whose Planner predates per-turn launches, another member's turn is refused in their name and never runs on the owner's account", async () => {
 	let r = await room({ turnLaunches: false });
 	await r.send("rival", "@chopin draft the rollout");

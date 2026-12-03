@@ -60,6 +60,21 @@ export function noAiAccountFor(handle: string): string {
 	return `${PLANNER_NAME} answers on the AI account of whoever asked, and @${handle} has none it can use, so it didn't start. @${handle} can add one in AI accounts, then try again.`;
 }
 
+/**
+ * A turn refused because its payer's own models couldn't be listed in time, and nothing names one
+ * for it: it runs only a model of theirs that Chopin names, never one a Planner picks from someone
+ * else's lists.
+ */
+export function modelsUnreadFor(handle: string): string {
+	return `${PLANNER_NAME} couldn't read the models of @${handle}'s AI accounts in time, so this turn didn't start. Try again in a moment.`;
+}
+
+/** A turn its payer's AI accounts can't be told a model for now (`modelsUnreadFor`). */
+export class ModelsUnreadError extends Error {
+	override name = "ModelsUnreadError";
+	readonly code = "models-unread" as const;
+}
+
 /** A turn refused because Copilot couldn't be asked about its payer's access. */
 export function aiAccountUncheckedFor(handle: string): string {
 	return `${PLANNER_NAME} couldn't finish checking @${handle}'s AI accounts, so it didn't start. Try again in a moment.`;

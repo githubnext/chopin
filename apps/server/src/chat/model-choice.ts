@@ -113,8 +113,12 @@ export const OWN_MODELS_UNAVAILABLE =
 export const PLANNER_OUTDATED =
 	"The machine needs an update to switch AI accounts, so this choice wasn't saved.";
 
-/** What a turn runs, and the words for a choice it could not honour. */
-export type TurnModel = { model?: string; thinkingLevel?: string; notice?: string };
+/**
+ * What a turn runs, and the words for a choice it could not honour. `unread` is set for a turn of a
+ * person whose own models couldn't be listed in time and whose document names no model: it isn't
+ * run, since nothing names a model of theirs to run (`modelsUnreadFor`).
+ */
+export type TurnModel = { model?: string; thinkingLevel?: string; notice?: string; unread?: true };
 
 /** A choice a turn's person's accounts don't offer: who they are, what was left out, their list. */
 export type TurnFallback = {
@@ -367,6 +371,7 @@ export async function turnModel(
 ): Promise<TurnModel> {
 	let { catalog, saved, resolved, own } = await resolveStored(deps, channelId, payer);
 	let unavailable = "unavailable" in resolved ? resolved.unavailable : undefined;
+	if (own && payer && resolved.model === undefined) return { unread: true };
 	let notice = !unavailable
 		? undefined
 		: own && catalog && payer && resolved.model !== undefined
