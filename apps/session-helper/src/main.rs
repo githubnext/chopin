@@ -5,6 +5,7 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
+mod endpoints;
 mod helper;
 mod request;
 #[cfg(windows)]

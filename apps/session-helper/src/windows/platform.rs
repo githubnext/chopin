@@ -259,6 +259,10 @@ impl Platform for WindowsPlatform {
 	fn delete_group(&self, name: &str) -> Result<(), String> {
 		super::groups::delete(name)
 	}
+
+	fn enforce_endpoints(&self, agents: &[crate::endpoints::Agent], gone: &[String]) -> Result<(), String> {
+		super::endpoints::enforce(agents, gone)
+	}
 }
 
 /// 128 random bits from the standard library's per-process random keys, if CoCreateGuid fails.
