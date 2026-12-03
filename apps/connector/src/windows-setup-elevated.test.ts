@@ -112,7 +112,8 @@ test("each action names its steps in order, so a failure can say what is left", 
 });
 
 test("the setup script never runs what a value says: no Invoke-Expression, no command strings", () => {
-	expect(SETUP_SCRIPT).not.toMatch(/Invoke-Expression|\biex\b|-Command|ScriptBlock|Add-Type/i);
+	let code = SETUP_SCRIPT.split("\n").filter(line => !line.trim().startsWith("#")).join("\n");
+	expect(code).not.toMatch(/Invoke-Expression|\biex\b|-Command|ScriptBlock|Add-Type|cmd\.exe|%/i);
 	// Programs it runs are System32's or ones it checked in Program Files\Chopin.
 	for (
 		let line of SETUP_SCRIPT.split("\n").filter(line =>

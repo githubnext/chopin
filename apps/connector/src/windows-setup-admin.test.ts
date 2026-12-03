@@ -4,9 +4,11 @@ import { createHash, randomBytes } from "node:crypto";
 import {
 	copyFileSync,
 	existsSync,
+	mkdirSync,
 	mkdtempSync,
 	readFileSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -52,25 +54,47 @@ function programs(from = PROGRAMS!) {
 	}));
 }
 
-/** Runs the elevated half as `chopin windows …` would have Windows run it, and reads its result. */
-function elevated(request: Partial<ElevatedRequest> & Pick<ElevatedRequest, "action">) {
-	let script = join(work, "setup.ps1");
+type Asked = Partial<ElevatedRequest> & Pick<ElevatedRequest, "action">;
+
+/** The request `chopin windows …` would make, with the setup script written where it says. */
+function request(asked: Asked): ElevatedRequest {
+	let nonce = randomBytes(16).toString("hex");
+	let script = join(work, `setup-${nonce}.ps1`);
 	writeFileSync(script, SETUP_SCRIPT, "utf8");
-	let full: ElevatedRequest = {
-		nonce: randomBytes(16).toString("hex"),
-		steps: elevatedSteps(request),
+	return {
+		nonce,
+		steps: elevatedSteps(asked),
 		system32: powershell("[Environment]::SystemDirectory"),
 		owner: me,
 		script,
-		...request,
+		...asked,
 	};
-	let parameters = elevatedParameters(full).split(" ");
-	let ran = spawnSync(windowsPowerShell(), parameters, { encoding: "utf8", timeout: 600_000 });
+}
+
+/** What the elevated half said it did. Only the person who asked reads it, and deletes it once read. */
+function answer(full: ElevatedRequest, code: number | null) {
 	let file = join(DIR, "setup", `${full.nonce}.json`);
 	let result = JSON.parse(readFileSync(file, "utf8")) as ElevatedResult;
-	// Only the person who asked reads it, and deletes it once read.
 	rmSync(file);
-	return { code: ran.status, result, said: result.said.map(said => said.c) };
+	return { code, result, said: result.said.map(said => said.c) };
+}
+
+/** Runs the elevated half as `chopin windows …` would have Windows run it, and reads its result. */
+function elevated(asked: Asked) {
+	let full = request(asked);
+	let parameters = elevatedParameters(full).split(" ");
+	let ran = spawnSync(windowsPowerShell(), parameters, { encoding: "utf8", timeout: 600_000 });
+	return answer(full, ran.status);
+}
+
+/** The same, without waiting for it: for runs that overlap. */
+async function started(asked: Asked) {
+	let full = request(asked);
+	let child = Bun.spawn([windowsPowerShell(), ...elevatedParameters(full).split(" ")], {
+		stdout: "ignore",
+		stderr: "ignore",
+	});
+	return answer(full, await child.exited);
 }
 
 function access(path: string) {
@@ -93,6 +117,48 @@ test.skipIf(!run)(
 		expect(acl).not.toMatch(/BUILTIN\\Users:\(OI\)\(CI\)\((F|M)\)/);
 		expect(acl).toContain("NT AUTHORITY\\SYSTEM:(OI)(CI)(F)");
 		for (let name of NAMES) expect(existsSync(join(DIR, name))).toBe(true);
+		// The lock that keeps runs apart is no one else's to open, so no one else can hold it.
+		let lock = access(join(DIR, "setup.lock"));
+		expect(lock).toContain("NT AUTHORITY\\SYSTEM:(F)");
+		expect(lock).toContain("BUILTIN\\Administrators:(F)");
+		expect(lock).not.toMatch(/Users|Everyone|Authenticated|\(I\)/);
+	},
+	600_000,
+);
+
+test.skipIf(!run)(
+	"runs at the same time take turns, and a run that died leaves the lock to the next",
+	async () => {
+		let both = await Promise.all(
+			[0, 1].map(() => started({ action: "setup", from: PROGRAMS!, programs: programs() })),
+		);
+		for (let one of both) {
+			expect(one.result.failed).toBeNull();
+			expect(one.code).toBe(0);
+		}
+		// A run that holds the lock and then dies, as a crash or a kill would end it.
+		let holder = Bun.spawn([
+			windowsPowerShell(),
+			"-NoProfile",
+			"-NonInteractive",
+			"-Command",
+			`$s = [IO.File]::Open('${
+				join(DIR, "setup.lock")
+			}', 'OpenOrCreate', 'ReadWrite', 'None'); 'held'; Start-Sleep 600`,
+		], { stdout: "pipe", stderr: "ignore" });
+		let reader = holder.stdout.getReader();
+		expect(new TextDecoder().decode((await reader.read()).value)).toContain("held");
+		let waiting = started({ action: "setup", from: PROGRAMS!, programs: programs() });
+		let first = await Promise.race([
+			waiting.then(() => "finished"),
+			Bun.sleep(15_000).then(() => "waiting"),
+		]);
+		expect(first).toBe("waiting");
+		holder.kill();
+		await holder.exited;
+		let { code, result } = await waiting;
+		expect(result.failed).toBeNull();
+		expect(code).toBe(0);
 	},
 	600_000,
 );
@@ -102,11 +168,21 @@ test.skipIf(!run)(
 	() => {
 		execFileSync("icacls.exe", [DIR, "/grant", "*S-1-5-32-545:(OI)(CI)F", "/q"]);
 		writeFileSync(join(DIR, "planted.txt"), "x");
+		// A folder holding a link to someone's files, and one whose name a shell would expand.
+		let victim = join(work, "victim");
+		mkdirSync(victim);
+		writeFileSync(join(victim, "keep.txt"), "keep");
+		mkdirSync(join(DIR, "planted"));
+		symlinkSync(victim, join(DIR, "planted", "link"), "junction");
+		mkdirSync(join(DIR, "%TEMP%"));
 		let { result, said } = elevated({ action: "setup", from: PROGRAMS!, programs: programs() });
 		expect(result.failed).toBeNull();
 		expect(said[0]).toBe("helper-running");
 		expect(access(DIR)).not.toMatch(/BUILTIN\\Users:\(OI\)\(CI\)\(F\)/);
-		expect(existsSync(join(DIR, "planted.txt"))).toBe(false);
+		for (let planted of ["planted.txt", "planted", "%TEMP%"]) {
+			expect(existsSync(join(DIR, planted))).toBe(false);
+		}
+		expect(readFileSync(join(victim, "keep.txt"), "utf8")).toBe("keep");
 	},
 	600_000,
 );
@@ -115,7 +191,7 @@ test.skipIf(!run)(
 	"a program that isn't the one chopin carries is installed by no one, and nothing changes",
 	async () => {
 		let from = join(work, "tampered");
-		execFileSync("cmd.exe", ["/d", "/c", "mkdir", from]);
+		mkdirSync(from);
 		for (let name of NAMES) copyFileSync(join(PROGRAMS!, name), join(from, name));
 		let before = programs();
 		writeFileSync(join(from, "chopin-session-helper.exe"), "not the helper");
@@ -158,6 +234,13 @@ test.skipIf(!run)(
 		expect(added.said).toEqual(["exception-add"]);
 		// The record is the state before chopin's first change, never one after.
 		expect(JSON.parse(readFileSync(join(DIR, "ntlm-before.json"), "utf8"))).toEqual(before);
+		// A change after an undo cut short keeps the record, which is no longer being put back.
+		writeFileSync(join(DIR, "ntlm-before.json"), JSON.stringify({ ...before, restoring: true }));
+		elevated({ action: "smb-exception", change: "add", server: "nas2.example.com" });
+		expect(JSON.parse(readFileSync(join(DIR, "ntlm-before.json"), "utf8"))).toEqual(before);
+		// An undo cut short, its record marked: the next one finishes it rather than refusing.
+		writeFileSync(join(DIR, "ntlm-before.json"), JSON.stringify({ ...before, restoring: true }));
+		powershell("Reset-SmbClientConfiguration -BlockNTLMServerExceptionList -Force");
 		let restored = elevated({ action: "allow-ntlm" });
 		expect(restored.said).toEqual(["ntlm-restored"]);
 		expect(powershell("(Get-SmbClientConfiguration).BlockNTLM")).toBe(

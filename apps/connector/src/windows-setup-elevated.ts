@@ -15,16 +15,19 @@ import { createHash } from "node:crypto";
  * `Program Files\Chopin` (found with the known-folder API, never a link, owned by the
  * Administrators, SYSTEM and the Administrators writing, everyone else reading), checks each copy's
  * link count and SHA-256 there, and only then puts it in place and runs it, one run at a time on
- * the machine (`Global\ChopinSetup`). It writes what it did, step by step, to
+ * the machine: each holds `Program Files\Chopin\setup.lock`, a file it makes that only SYSTEM and
+ * the Administrators can open, until its process ends. It removes nothing outside that folder, and
+ * a link there goes as the link, never what it leads to. It writes what it did, step by step, to
  * `Program Files\Chopin\setup\<nonce>.json`, which only the person who asked can read, and
  * delete once read; a failed step says what was done and what is left, and running the same
  * command again finishes it.
  *
- * The NTLM setting is changed only when asked. The first change records what it was, written
- * through to the disk and then moved into place, in `Program Files\Chopin\ntlm-before.json`, and
- * each change what chopin set (`ntlm-wrote.json`). `chopin windows allow-ntlm` puts exactly the
- * recorded state back, unless the setting was changed by hand since, which it undoes only with
- * `--force`.
+ * The NTLM setting is changed only when asked. The first change records what it was in
+ * `Program Files\Chopin\ntlm-before.json`, and each change what chopin set (`ntlm-wrote.json`),
+ * each written through to the disk and moved into place with `MoveFileEx`'s write-through.
+ * `chopin windows allow-ntlm` puts exactly the recorded state back, unless the setting was changed
+ * by hand since, which it undoes only with `--force`. It marks the record first, so an undo cut
+ * short is finished by the next one, never refused.
  */
 
 /** What the unelevated chopin asks of the elevated script. */
@@ -110,27 +113,39 @@ function Links($p) { @((Native (Join-Path $sys 'fsutil.exe') "hardlink list ""$p
 function Reset($p) { [void](Native $icacls """$p"" /reset /q") }
 function Private($p, $more) { $a = New-Object Security.AccessControl.DirectorySecurity; $a.SetSecurityDescriptorSddlForm("O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)$more"); $a }
 function Gone($p) {
+	# Only what is in Program Files\Chopin; a link goes as the link, never what it leads to.
+	if (-not $p.StartsWith("$dir\", [StringComparison]::OrdinalIgnoreCase)) { throw "$p isn't chopin's to remove." }
 	$i = Item $p
 	if (Link $p) { if ($i.PSIsContainer) { [IO.Directory]::Delete($p) } else { [IO.File]::Delete($p) } }
-	elseif ($i.PSIsContainer) { [void](Native (Join-Path $sys 'cmd.exe') "/d /c rmdir /s /q ""$p""") }
-	else { [IO.File]::Delete($p) }
+	elseif ($i.PSIsContainer) { foreach ($c in @(Get-ChildItem -LiteralPath $p -Force)) { Gone $c.FullName }; [IO.Directory]::Delete($p) }
+	else { if ($i.IsReadOnly -and (Links $p) -eq 1) { $i.IsReadOnly = $false }; [IO.File]::Delete($p) }
 }
 function Say($c, $more) { $o = @{ c = $c }; if ($more) { $o += $more }; $script:r.said += $o }
 function Did($s) { $script:r.done += $s }
 function Smb { $c = Get-SmbClientConfiguration; if ($c.PSObject.Properties.Name -notcontains 'BlockNTLM') { return $null }; $c }
 function List($c) { @(@($c.BlockNTLMServerExceptionList) | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
 function Servers($l) { foreach ($s in $l) { if ("$s" -cnotmatch $server) { throw "The servers excepted include $s, which isn't a server's name or address, so nothing changed." } } }
-function Save($to, $what, $replace) {
+# MoveFileEx, declared in memory: Add-Type would compile it through a temporary folder the person can write.
+$emit = [AppDomain]::CurrentDomain.DefineDynamicAssembly((New-Object Reflection.AssemblyName 'ChopinSetup'), 'Run').DefineDynamicModule('ChopinSetup').DefineType('Kernel32', 'Public, Class')
+$emit.DefinePInvokeMethod('MoveFileExW', 'kernel32.dll', 'Public, Static, PinvokeImpl', 'Standard', [bool], [Type[]]@([string], [string], [int]), 'Winapi', 'Unicode').SetImplementationFlags('PreserveSig')
+$kernel32 = $emit.CreateType()
+function Save($to, $what) {
 	$t = "$to.$($in.nonce).new"; $b = [Text.Encoding]::UTF8.GetBytes(($what | ConvertTo-Json -Compress))
 	$w = New-Object IO.FileStream($t, 'CreateNew', 'Write', 'None', 4096, 'WriteThrough'); $w.Write($b, 0, $b.Length); $w.Flush($true); $w.Close()
-	if ($replace -and (Test-Path -LiteralPath $to)) { [IO.File]::Replace($t, $to, [NullString]::Value) } else { [IO.File]::Move($t, $to) }
+	# MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH: in place, and on the disk, before it returns.
+	if (-not $kernel32::MoveFileExW($t, $to, 0x9)) { throw "Windows didn't put $to in place." }
 }
 function Now($c) { @{ blockNtlm = [bool]$c.BlockNTLM; exceptions = @(List $c) } }
-function Wrote { Save $wrote (Now (Smb)) $true }
+function Wrote { Save $wrote (Now (Smb)) }
 function Record($c) {
-	if (Test-Path -LiteralPath $record) { return }
+	if (Test-Path -LiteralPath $record) {
+		# A change after an undo cut short keeps the record, which is no longer being put back.
+		$b = $null; try { $b = [IO.File]::ReadAllText($record) | ConvertFrom-Json } catch {}
+		if ($b -and $b.restoring -eq $true) { Save $record @{ blockNtlm = $b.blockNtlm; exceptions = @($b.exceptions | Where-Object { $_ }) } }
+		return
+	}
 	$l = List $c; Servers $l
-	Save $record @{ blockNtlm = [bool]$c.BlockNTLM; exceptions = @($l) } $false
+	Save $record @{ blockNtlm = [bool]$c.BlockNTLM; exceptions = @($l) }
 }
 function Stage {
 	$script:step = 'stage'
@@ -197,7 +212,10 @@ function Restore {
 	if (-not $c) { throw 'This Windows has no NTLM setting for file shares any more.' }
 	# A change the person made since chopin last set it is undone only when they say so.
 	$n = Now $c; $w = $null; try { $w = [IO.File]::ReadAllText($wrote) | ConvertFrom-Json } catch {}
-	if (-not $in.force -and (-not $w -or $w.blockNtlm -ne $n.blockNtlm -or (@($w.exceptions) -join ',') -ne ($n.exceptions -join ','))) { Say 'ntlm-changed' @{ now = $n; was = @{ blockNtlm = $b.blockNtlm; exceptions = $l } }; Did 'ntlm'; return }
+	# An undo cut short (its record marked) is finished, never refused: the setting is half chopin's.
+	$going = $b.restoring -eq $true
+	if (-not $in.force -and -not $going -and (-not $w -or $w.blockNtlm -ne $n.blockNtlm -or (@($w.exceptions) -join ',') -ne ($n.exceptions -join ','))) { Say 'ntlm-changed' @{ now = $n; was = @{ blockNtlm = $b.blockNtlm; exceptions = $l } }; Did 'ntlm'; return }
+	if (-not $going) { Save $record @{ blockNtlm = $b.blockNtlm; exceptions = $l; restoring = $true } }
 	Set-SmbClientConfiguration -BlockNTLM $b.blockNtlm -Force
 	if ($l.Count) { Set-SmbClientConfiguration -BlockNTLMServerExceptionList ($l -join ',') -Force } else { Reset-SmbClientConfiguration -BlockNTLMServerExceptionList -Force }
 	[IO.File]::Delete($record); if (Test-Path -LiteralPath $wrote) { [IO.File]::Delete($wrote) }
@@ -225,7 +243,7 @@ function Uninstall {
 	Did 'helper'
 	$script:step = 'programs'
 	foreach ($c in @(Get-ChildItem -LiteralPath $dir -Force -File)) {
-		if ($c.Name -clike 'ntlm-*.json') { continue }
+		if ($c.Name -clike 'ntlm-*.json' -or $c.Name -ceq 'setup.lock') { continue }
 		try { [IO.File]::Delete($c.FullName) } catch { [IO.File]::Move($c.FullName, "$($c.FullName).$($in.nonce).old") }
 	}
 	Gone $stage
@@ -239,9 +257,6 @@ try {
 	if ($owner -cnotmatch '^S-1-5-21-\d+-\d+-\d+-\d+$' -or $owner -cne $in.owner) { throw "$($in.owner) isn't a person's SID." }
 	if ($in.server -and "$($in.server)" -cnotmatch $server) { throw "$($in.server) isn't a server's name or address." }
 	foreach ($p in @($in.programs | Where-Object { $_ })) { if ($names -cnotcontains $p.name -or "$($p.sha256)" -cnotmatch '^[0-9a-f]{64}$') { throw 'These are not the programs chopin installs.' } }
-	# One run at a time on this machine: a run another one interleaved with could undo it.
-	$mutex = New-Object Threading.Mutex($false, 'Global\ChopinSetup')
-	try { if (-not $mutex.WaitOne([TimeSpan]::FromMinutes(5))) { throw 'Another chopin windows setup has run for five minutes; try again once it ends.' } } catch [Threading.AbandonedMutexException] {}
 	Did 'check'
 	$step = 'folder'
 	$pf = [Environment]::GetFolderPath('ProgramFiles')
@@ -249,6 +264,18 @@ try {
 	$dir = Join-Path $pf 'Chopin'
 	if (Test-Path -LiteralPath $dir) { if (Link $dir) { throw "$dir is a link, which chopin never follows. Have an administrator remove it." } } else { [void][IO.Directory]::CreateDirectory($dir) }
 	[IO.Directory]::SetAccessControl($dir, (Private $dir '(A;OICI;0x1200a9;;;BU)'))
+	# One run at a time on this machine, by a file only administrators can make, held open alone until
+	# this process ends, however it ends: a run another one interleaved with could undo it.
+	# It is made afresh, opened by no one else: no one but SYSTEM and the Administrators can open it.
+	$hold = Join-Path $dir 'setup.lock'
+	$only = New-Object Security.AccessControl.FileSecurity; $only.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)')
+	$lock = $null
+	for ($i = 0; -not $lock; $i++) {
+		try {
+			if (Test-Path -LiteralPath $hold) { Gone $hold }
+			$lock = New-Object IO.FileStream($hold, 'CreateNew', 'ReadData, WriteData', 'None', 4096, 'None', $only)
+		} catch [IO.IOException] { if ($i -ge 120) { throw 'Another Chopin setup is running.' }; Start-Sleep -Milliseconds 500 }
+	}
 	$res = Join-Path $dir 'setup'
 	$record = Join-Path $dir 'ntlm-before.json'; $wrote = Join-Path $dir 'ntlm-wrote.json'
 	$oldHelper = $false
@@ -260,6 +287,7 @@ try {
 			foreach ($f in @(Get-ChildItem -LiteralPath $p -Force)) { if ((Link $f.FullName) -or -not (Mine $f.FullName) -or $f.PSIsContainer -or $f.LastWriteTimeUtc -lt [DateTime]::UtcNow.AddHours(-1)) { Gone $f.FullName } }
 			Reset $p; continue
 		}
+		if ($c.Name -ceq 'setup.lock' -and -not $c.PSIsContainer) { continue }
 		if (-not $c.PSIsContainer -and ($names + @('ntlm-before.json', 'ntlm-wrote.json')) -ccontains $c.Name -and (Links $p) -eq 1) { Reset $p; continue }
 		if (-not $c.PSIsContainer -and $c.Name -clike '*.exe.*.old') { try { [IO.File]::Delete($p) } catch { if ($c.Name -clike 'chopin-session-helper.exe.*') { $oldHelper = $true } }; continue }
 		Gone $p
