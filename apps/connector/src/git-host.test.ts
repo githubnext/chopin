@@ -360,6 +360,18 @@ test("a guest launch's git reads none of the person's or the system's configurat
 	for (let setting of ["extraheader", "insteadof", "the-owner-s-token", "filter.lfs", "autocrlf"]) {
 		expect({ setting, read: guest.includes(setting) }).toEqual({ setting, read: false });
 	}
+	// Nor what a `git -c` above the connector passed down in its environment.
+	let passed = String(
+		(await gitAsync(["config", "--list"], {
+			cwd: made.repo,
+			env: {
+				...env,
+				GIT_CONFIG_PARAMETERS: "'http.extraheader'='Authorization: Bearer passed-down'",
+			},
+			alone: true,
+		})).stdout,
+	);
+	expect(passed).not.toContain("passed-down");
 	// What is reset for every command of the connector's still is.
 	expect(guest).toContain("core.hookspath=/dev/null");
 	expect(hostGitEnvironment(env, undefined, [], true).GIT_CONFIG_NOSYSTEM).toBe("1");

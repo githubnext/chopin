@@ -186,6 +186,23 @@ function privateDirectory() {
 	return made;
 }
 
+/**
+ * What a guest launch's git (`alone`) takes nothing of from the connector's environment: settings
+ * a `git -c` above it passed down, and where a repository, its objects or its index are, which only
+ * the caller's own record of the repository says.
+ */
+const ALONE_UNSET = [
+	"GIT_CONFIG_PARAMETERS",
+	"GIT_CONFIG_SYSTEM",
+	"GIT_DIR",
+	"GIT_WORK_TREE",
+	"GIT_COMMON_DIR",
+	"GIT_INDEX_FILE",
+	"GIT_OBJECT_DIRECTORY",
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+	"GIT_NAMESPACE",
+];
+
 /** An empty configuration file of this process's own, which a guest launch's git reads as its global. */
 function emptyConfig() {
 	let file = join(privateDirectory(), "gitconfig-empty");
@@ -290,6 +307,9 @@ export function hostGitEnvironment(
 	let count = Number(env.GIT_CONFIG_COUNT ?? 0);
 	if (!Number.isInteger(count) || count < 0) count = 0;
 	let hardened: NodeJS.ProcessEnv = { ...env };
+	// Alone, nothing of the environment the connector runs in says where git's configuration,
+	// repository or objects are: `git -c` settings its parent passed down among them.
+	if (alone) { for (let name of ALONE_UNSET) delete hardened[name]; }
 	// Credential helpers any configuration named are reset first, and none is named again.
 	let entries: Array<[string, string]> = [["credential.helper", ""]];
 	for (let index = 0; index < count; index++) {
