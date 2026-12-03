@@ -1,3 +1,4 @@
+import { CAPABILITY_LABEL } from "@chopin/protocol/connector";
 import type { ActiveMemberRequest } from "../chat/service";
 /**
  * What the planner can do.
@@ -251,6 +252,11 @@ export type DocumentRoom = {
 	uploadImage?: (
 		image: { bytes: Uint8Array; mimeType: import("../images/format").ImageType; alt?: string },
 	) => Promise<{ path: string }>;
+	/**
+	 * Replace the capability labels this document needs of a teammate's or pool machine; what it
+	 * needs now. Only during a Planner turn of this document.
+	 */
+	setNeeds?: (needs: string[]) => Promise<string[]>;
 };
 const roomContext = z.object({
 	room: z.custom<DocumentRoom>(value =>
@@ -772,6 +778,35 @@ export const documentTools = {
 				if (result.ok) return { ok: true, graph: result.value, note: draftNote(context.plan) };
 				let message = GRAPH_REFUSALS[result.reason];
 				return { ok: false, reason: result.reason, ...(message ? { message } : {}) };
+			}),
+	}),
+
+	set_document_needs: tool({
+		contextSchema: roomContext,
+		description: "Say what a machine must have to run this document's work for someone on a "
+			+ "teammate's shared machine or on the pool: capability labels such as os:windows or "
+			+ "tool:verus, at most 16. The list replaces what it needed; an empty one needs nothing. A "
+			+ "pool launch needs os:linux unless this names another os: label.",
+		inputSchema: jsonSchema({
+			type: "object",
+			properties: {
+				needs: {
+					type: "array",
+					maxItems: 16,
+					items: { type: "string", pattern: CAPABILITY_LABEL.source },
+				},
+			},
+			required: ["needs"],
+			additionalProperties: false,
+		}),
+		execute: (raw, { context: { room: context } }) =>
+			answer("set_document_needs", async () => {
+				let asked = (raw as { needs?: unknown }).needs;
+				if (!Array.isArray(asked) || asked.some(value => typeof value !== "string")) {
+					return { ok: false, reason: "invalid-needs" };
+				}
+				if (!context.setNeeds) return { ok: false, reason: "unavailable" };
+				return { ok: true, needs: await context.setNeeds(asked as string[]) };
 			}),
 	}),
 
