@@ -26,8 +26,9 @@ import { createHash } from "node:crypto";
  * `Program Files\Chopin\ntlm-before.json`, and each change what chopin set (`ntlm-wrote.json`),
  * each written through to the disk and moved into place with `MoveFileEx`'s write-through.
  * `chopin windows allow-ntlm` puts exactly the recorded state back, unless the setting was changed
- * by hand since, which it undoes only with `--force`. It marks the record first, so an undo cut
- * short is finished by the next one, never refused.
+ * by hand since, which it undoes only with `--force`. Before each change, the record says what chopin
+ * is about to set, so a run cut short leaves a setting the next one can tell is chopin's own: an
+ * undo cut short is finished, never refused as a change by hand.
  */
 
 /** What the unelevated chopin asks of the elevated script. */
@@ -130,22 +131,35 @@ $emit = [AppDomain]::CurrentDomain.DefineDynamicAssembly((New-Object Reflection.
 $emit.DefinePInvokeMethod('MoveFileExW', 'kernel32.dll', 'Public, Static, PinvokeImpl', 'Standard', [bool], [Type[]]@([string], [string], [int]), 'Winapi', 'Unicode').SetImplementationFlags('PreserveSig')
 $kernel32 = $emit.CreateType()
 function Save($to, $what) {
-	$t = "$to.$($in.nonce).new"; $b = [Text.Encoding]::UTF8.GetBytes(($what | ConvertTo-Json -Compress))
+	$t = "$to.$($in.nonce).new"; $b = [Text.Encoding]::UTF8.GetBytes(($what | ConvertTo-Json -Compress -Depth 4))
 	$w = New-Object IO.FileStream($t, 'CreateNew', 'Write', 'None', 4096, 'WriteThrough'); $w.Write($b, 0, $b.Length); $w.Flush($true); $w.Close()
 	# MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH: in place, and on the disk, before it returns.
 	if (-not $kernel32::MoveFileExW($t, $to, 0x9)) { throw "Windows didn't put $to in place." }
 }
 function Now($c) { @{ blockNtlm = [bool]$c.BlockNTLM; exceptions = @(List $c) } }
 function Wrote { Save $wrote (Now (Smb)) }
-function Record($c) {
+function Recorded {
+	$b = $null; try { $b = [IO.File]::ReadAllText($record) | ConvertFrom-Json } catch {}
+	if (-not $b -or $b.blockNtlm -isnot [bool]) { return $null }
+	$l = @($b.exceptions | Where-Object { $_ }); Servers $l
+	@{ blockNtlm = $b.blockNtlm; exceptions = $l; intent = $b.intent }
+}
+# Before each change, the record says what chopin is about to set, beside how the setting was before
+# chopin first changed it: a run cut short between the two leaves a setting chopin can tell is its own.
+function Intend($c, $next) {
 	if (Test-Path -LiteralPath $record) {
-		# A change after an undo cut short keeps the record, which is no longer being put back.
-		$b = $null; try { $b = [IO.File]::ReadAllText($record) | ConvertFrom-Json } catch {}
-		if ($b -and $b.restoring -eq $true) { Save $record @{ blockNtlm = $b.blockNtlm; exceptions = @($b.exceptions | Where-Object { $_ }) } }
+		$b = Recorded
+		# What can't be read is left as it is; allow-ntlm refuses it.
+		if ($b) { Save $record @{ blockNtlm = $b.blockNtlm; exceptions = $b.exceptions; intent = $next } }
 		return
 	}
 	$l = List $c; Servers $l
-	Save $record @{ blockNtlm = [bool]$c.BlockNTLM; exceptions = @($l) }
+	Save $record @{ blockNtlm = [bool]$c.BlockNTLM; exceptions = @($l); intent = $next }
+}
+# Each part of the setting is what chopin last wrote, or what it was about to write.
+function Ours($n, $last, $intent) {
+	$same = { param($a, $b) (@($a) -join ',') -eq (@($b) -join ',') }
+	($n.blockNtlm -eq $last.blockNtlm -or ($intent -and $n.blockNtlm -eq $intent.blockNtlm)) -and ((& $same $n.exceptions $last.exceptions) -or ($intent -and (& $same $n.exceptions $intent.exceptions)))
 }
 function Stage {
 	$script:step = 'stage'
@@ -197,7 +211,7 @@ function Block {
 	$script:step = 'ntlm'
 	$c = Smb
 	if (-not $c) { Say 'ntlm-unsupported'; Did 'ntlm'; return }
-	Record $c
+	Intend $c @{ blockNtlm = $true; exceptions = @(List $c) }
 	Set-SmbClientConfiguration -BlockNTLM $true -Force; Wrote
 	Say 'ntlm-blocked'
 	Did 'ntlm'
@@ -205,17 +219,17 @@ function Block {
 function Restore {
 	$script:step = 'ntlm'
 	if (-not (Test-Path -LiteralPath $record)) { Say 'ntlm-unrecorded'; Did 'ntlm'; return }
-	$b = $null; try { $b = [IO.File]::ReadAllText($record) | ConvertFrom-Json } catch {}
-	if (-not $b -or $b.blockNtlm -isnot [bool]) { throw "What chopin recorded of the NTLM setting before it changed it can't be read, so nothing changed." }
-	$l = @($b.exceptions | Where-Object { $_ }); Servers $l
+	$b = Recorded
+	if (-not $b) { throw "What chopin recorded of the NTLM setting before it changed it can't be read, so nothing changed." }
+	$l = $b.exceptions
 	$c = Smb
 	if (-not $c) { throw 'This Windows has no NTLM setting for file shares any more.' }
-	# A change the person made since chopin last set it is undone only when they say so.
+	# A change the person made since chopin last set it is undone only when they say so. One chopin
+	# cut short, an undo too, is finished.
 	$n = Now $c; $w = $null; try { $w = [IO.File]::ReadAllText($wrote) | ConvertFrom-Json } catch {}
-	# An undo cut short (its record marked) is finished, never refused: the setting is half chopin's.
-	$going = $b.restoring -eq $true
-	if (-not $in.force -and -not $going -and (-not $w -or $w.blockNtlm -ne $n.blockNtlm -or (@($w.exceptions) -join ',') -ne ($n.exceptions -join ','))) { Say 'ntlm-changed' @{ now = $n; was = @{ blockNtlm = $b.blockNtlm; exceptions = $l } }; Did 'ntlm'; return }
-	if (-not $going) { Save $record @{ blockNtlm = $b.blockNtlm; exceptions = $l; restoring = $true } }
+	$last = if ($w) { $w } else { $b }
+	if (-not $in.force -and -not (Ours $n $last $b.intent)) { Say 'ntlm-changed' @{ now = $n; was = @{ blockNtlm = $b.blockNtlm; exceptions = $l } }; Did 'ntlm'; return }
+	Save $record @{ blockNtlm = $b.blockNtlm; exceptions = $l; intent = @{ blockNtlm = $b.blockNtlm; exceptions = $l } }
 	Set-SmbClientConfiguration -BlockNTLM $b.blockNtlm -Force
 	if ($l.Count) { Set-SmbClientConfiguration -BlockNTLMServerExceptionList ($l -join ',') -Force } else { Reset-SmbClientConfiguration -BlockNTLMServerExceptionList -Force }
 	[IO.File]::Delete($record); if (Test-Path -LiteralPath $wrote) { [IO.File]::Delete($wrote) }
@@ -226,11 +240,11 @@ function Exception {
 	$script:step = 'exception'
 	$c = Smb
 	if (-not $c) { Say 'ntlm-unsupported'; Did 'exception'; return }
-	Record $c
 	$l = List $c; Servers $l
 	$name = "$($in.server)"
 	$l = @($l | Where-Object { $_ -ne $name })
 	if ($in.change -ceq 'add') { $l += $name }
+	Intend $c @{ blockNtlm = [bool]$c.BlockNTLM; exceptions = @($l) }
 	if ($l.Count) { Set-SmbClientConfiguration -BlockNTLMServerExceptionList ($l -join ',') -Force } else { Reset-SmbClientConfiguration -BlockNTLMServerExceptionList -Force }
 	Wrote
 	Say "exception-$($in.change)" @{ server = $name; on = $c.BlockNTLM -eq $true }
@@ -274,7 +288,10 @@ try {
 		try {
 			if (Test-Path -LiteralPath $hold) { Gone $hold }
 			$lock = New-Object IO.FileStream($hold, 'CreateNew', 'ReadData, WriteData', 'None', 4096, 'None', $only)
-		} catch [IO.IOException] { if ($i -ge 120) { throw 'Another Chopin setup is running.' }; Start-Sleep -Milliseconds 500 }
+		} catch [IO.IOException], [Management.Automation.ItemNotFoundException] {
+			# Held by another run, or gone as this one looked: wait, then try again.
+			if ($i -ge 120) { throw 'Another Chopin setup is running.' }; Start-Sleep -Milliseconds 500
+		}
 	}
 	$res = Join-Path $dir 'setup'
 	$record = Join-Path $dir 'ntlm-before.json'; $wrote = Join-Path $dir 'ntlm-wrote.json'

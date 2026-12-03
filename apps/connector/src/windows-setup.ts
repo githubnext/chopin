@@ -75,8 +75,6 @@ type MachineInfo = {
 	projection: boolean;
 	projectedFileSystem: boolean;
 	ntlmRecorded: boolean;
-	/** What chopin last set the NTLM setting to, as it recorded it, if it did. */
-	ntlmWrote?: NtlmState | null;
 	smb:
 		| WindowsSetupReport["smbNtlm"]
 		| ({ state: "blocked" | "allowed" } & Pick<NtlmState, "exceptions">);
@@ -98,7 +96,6 @@ const MACHINE_INFO = [
 	+ "programFiles = $pf; projection = (Test-Path -LiteralPath (Join-Path $dir 'chopin-checkout-projection.exe')); "
 	+ "projectedFileSystem = [bool]($f -and $f.StartType -ne 'Disabled'); "
 	+ "ntlmRecorded = (Test-Path -LiteralPath (Join-Path $dir 'ntlm-before.json')); "
-	+ "ntlmWrote = $(try { [IO.File]::ReadAllText((Join-Path $dir 'ntlm-wrote.json')) | ConvertFrom-Json } catch { $null }); "
 	+ "smb = $smb } | ConvertTo-Json -Compress -Depth 4",
 ].join("; ");
 

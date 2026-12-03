@@ -55,6 +55,7 @@ function programs(from = PROGRAMS!) {
 }
 
 type Asked = Partial<ElevatedRequest> & Pick<ElevatedRequest, "action">;
+type NtlmState = { blockNtlm: boolean; exceptions: string[] };
 
 /** The request `chopin windows …` would make, with the setup script written where it says. */
 function request(asked: Asked): ElevatedRequest {
@@ -228,24 +229,49 @@ test.skipIf(!run)(
 			expect(existsSync(join(DIR, "ntlm-before.json"))).toBe(false);
 			return;
 		}
-		let before = JSON.parse(readFileSync(join(DIR, "ntlm-before.json"), "utf8"));
-		expect(powershell("(Get-SmbClientConfiguration).BlockNTLM")).toBe("True");
+		let recorded = () => JSON.parse(readFileSync(join(DIR, "ntlm-before.json"), "utf8"));
+		let was = (record: NtlmState) => ({
+			blockNtlm: record.blockNtlm,
+			exceptions: record.exceptions,
+		});
+		let setting = (): NtlmState =>
+			JSON.parse(powershell(
+				"$c = Get-SmbClientConfiguration; @{ blockNtlm = [bool]$c.BlockNTLM; exceptions = @(@($c.BlockNTLMServerExceptionList) | ForEach-Object { \"$_\" -split ',' } | Where-Object { $_ }) } | ConvertTo-Json -Compress",
+			));
+		let first = recorded();
+		let before = was(first);
+		// What chopin is about to set is recorded before it sets it.
+		expect(first.intent).toEqual({ blockNtlm: true, exceptions: before.exceptions });
+		expect(setting().blockNtlm).toBe(true);
 		let added = elevated({ action: "smb-exception", change: "add", server: "nas.example.com" });
 		expect(added.said).toEqual(["exception-add"]);
 		// The record is the state before chopin's first change, never one after.
-		expect(JSON.parse(readFileSync(join(DIR, "ntlm-before.json"), "utf8"))).toEqual(before);
-		// A change after an undo cut short keeps the record, which is no longer being put back.
-		writeFileSync(join(DIR, "ntlm-before.json"), JSON.stringify({ ...before, restoring: true }));
-		elevated({ action: "smb-exception", change: "add", server: "nas2.example.com" });
-		expect(JSON.parse(readFileSync(join(DIR, "ntlm-before.json"), "utf8"))).toEqual(before);
-		// An undo cut short, its record marked: the next one finishes it rather than refusing.
-		writeFileSync(join(DIR, "ntlm-before.json"), JSON.stringify({ ...before, restoring: true }));
-		powershell("Reset-SmbClientConfiguration -BlockNTLMServerExceptionList -Force");
-		let restored = elevated({ action: "allow-ntlm" });
-		expect(restored.said).toEqual(["ntlm-restored"]);
-		expect(powershell("(Get-SmbClientConfiguration).BlockNTLM")).toBe(
-			before.blockNtlm ? "True" : "False",
+		expect(was(recorded())).toEqual(before);
+		expect(recorded().intent).toEqual({
+			blockNtlm: true,
+			exceptions: [...before.exceptions, "nas.example.com"],
+		});
+		// A change by hand since chopin's is undone only with --force.
+		powershell(
+			"Set-SmbClientConfiguration -BlockNTLMServerExceptionList 'byhand.example.com' -Force",
 		);
+		expect(elevated({ action: "allow-ntlm" }).said).toEqual(["ntlm-changed"]);
+		// A change cut short before chopin wrote down what it set: the setting is what it intended, so it is chopin's.
+		elevated({ action: "smb-exception", change: "add", server: "nas2.example.com" });
+		writeFileSync(
+			join(DIR, "ntlm-wrote.json"),
+			JSON.stringify({ blockNtlm: true, exceptions: ["byhand.example.com"] }),
+		);
+		expect(elevated({ action: "allow-ntlm" }).said).toEqual(["ntlm-restored"]);
+		expect(setting()).toEqual(before);
+		expect(existsSync(join(DIR, "ntlm-before.json"))).toBe(false);
+		// An undo cut short between its two changes: the next one finishes it, never refuses it.
+		elevated({ action: "setup", blockNtlm: true, from: PROGRAMS!, programs: programs() });
+		elevated({ action: "smb-exception", change: "add", server: "nas3.example.com" });
+		writeFileSync(join(DIR, "ntlm-before.json"), JSON.stringify({ ...before, intent: before }));
+		powershell(`Set-SmbClientConfiguration -BlockNTLM $${before.blockNtlm} -Force`);
+		expect(elevated({ action: "allow-ntlm" }).said).toEqual(["ntlm-restored"]);
+		expect(setting()).toEqual(before);
 		expect(existsSync(join(DIR, "ntlm-before.json"))).toBe(false);
 		// Nothing recorded, nothing to put back.
 		expect(elevated({ action: "allow-ntlm" }).said).toEqual(["ntlm-unrecorded"]);
