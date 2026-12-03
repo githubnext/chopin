@@ -45,8 +45,8 @@ pub fn running() -> Result<Arc<Running>, String> {
 /// service manager; `console`, the same as the service in a terminal, for tests.
 pub fn main(args: Vec<String>) -> i32 {
 	let result = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-		// What a launch's programs are started by, as the launch's account: it reads its own command line.
-		["launch", ..] => return jobs::launch(),
+		// What a launch's programs are started by, as the launch's account.
+		["launch", job] => return jobs::launch(job),
 		["install", owner] => service::install(owner),
 		["uninstall"] => service::uninstall(),
 		["service"] => service::run(),

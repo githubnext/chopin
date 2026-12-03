@@ -6,35 +6,35 @@ use std::mem::size_of;
 use std::sync::Mutex;
 
 use windows::core::{BOOL, HSTRING, PWSTR};
+use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows::Win32::Foundation::{
-	CloseHandle, GetLastError, LocalFree, SetHandleInformation, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, HANDLE,
-	HANDLE_FLAG_INHERIT, HLOCAL, WAIT_OBJECT_0,
+	CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE, HLOCAL, NTSTATUS, OBJ_CASE_INSENSITIVE, OBJ_PERMANENT,
+	STATUS_OBJECT_NAME_COLLISION, UNICODE_STRING, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Authorization::{
 	ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
 };
 use windows::Win32::Security::{
-	GetTokenInformation, TokenSessionId, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
-	TOKEN_QUERY,
+	GetTokenInformation, TokenSessionId, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY,
 };
-use windows::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
-use windows::Win32::System::Environment::GetCommandLineW;
 use windows::Win32::System::JobObjects::{
-	AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectCpuRateControlInformation,
-	JobObjectExtendedLimitInformation, OpenJobObjectW, QueryInformationJobObject, SetInformationJobObject,
-	JOBOBJECTINFOCLASS, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-	JOB_OBJECT_CPU_RATE_CONTROL_ENABLE, JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT_JOB_MEMORY,
+	AssignProcessToJobObject, IsProcessInJob, JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation,
+	OpenJobObjectW, QueryInformationJobObject, SetInformationJobObject, JOBOBJECTINFOCLASS,
+	JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
+	JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT_JOB_MEMORY,
 };
 use windows::Win32::System::RemoteDesktop::{WTSEnumerateProcessesW, WTSFreeMemory, WTS_PROCESS_INFOW};
 use windows::Win32::System::Threading::{
-	CreateProcessW, GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken, TerminateProcess,
-	WaitForSingleObject, INFINITE, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-	PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, STARTF_USESTDHANDLES, STARTUPINFOW,
+	GetCurrentProcess, OpenProcess, OpenProcessToken, TerminateProcess, WaitForSingleObject,
+	PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
+
+windows::core::link!("ntdll.dll" "system" fn NtCreateJobObject(job: *mut HANDLE, access: u32, attributes: *const OBJECT_ATTRIBUTES) -> NTSTATUS);
+windows::core::link!("ntdll.dll" "system" fn NtMakeTemporaryObject(handle: HANDLE) -> NTSTATUS);
 
 use super::sid::{sid_string, token_user};
 use crate::helper::JobTarget;
-use crate::jobs::{launched, sweep, Job, Limits, Sweep};
+use crate::jobs::{is_job_name, launch_words, resolve, sweep, Job, Limits, Sweep, LAUNCH_ENV};
 
 /// `JOB_OBJECT_ASSIGN_PROCESS`, `JOB_OBJECT_QUERY` and `READ_CONTROL`: all a launch's account may do
 /// to its job, join it, read it, and read its owner and access.
@@ -77,6 +77,11 @@ impl Drop for Owned {
 /// included, may do anything to it.
 fn job_sddl(sid: &str) -> String {
 	format!("O:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x20005;;;{sid})S:(ML;;NW;;;ME)")
+}
+
+/// Where a job's name is in the kernel's namespace: `Global\` is `\BaseNamedObjects\`.
+fn kernel_name(name: &str) -> String {
+	format!("\\BaseNamedObjects\\{}", name.strip_prefix("Global\\").unwrap_or(name))
 }
 
 fn error(what: &str, err: windows::core::Error) -> String {
@@ -149,8 +154,10 @@ impl Jobs {
 		self.0.lock().unwrap_or_else(|e| e.into_inner())
 	}
 
-	/// Makes `job` for the account `sid`, held to `limits`. One of its name already there isn't the
-	/// helper's to take: it is refused.
+	/// Makes `job` for the account `sid`, held to `limits`. Its name is permanent: it stays with no
+	/// handle open, a helper's that died included, so a helper that starts again finds the job by it,
+	/// and no one else can take the name, until `release` lets go of it. One of its name already there
+	/// isn't the helper's to take: it is refused.
 	pub fn create(&self, job: &Job, sid: &str, limits: Limits) -> Result<(), String> {
 		let sddl = HSTRING::from(job_sddl(sid));
 		let mut descriptor = PSECURITY_DESCRIPTOR::default();
@@ -158,21 +165,33 @@ impl Jobs {
 			ConvertStringSecurityDescriptorToSecurityDescriptorW(&sddl, SDDL_REVISION_1, &mut descriptor, None)
 				.map_err(|e| error("read a job's security", e))?;
 		}
-		let attributes = SECURITY_ATTRIBUTES {
-			nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-			lpSecurityDescriptor: descriptor.0,
-			bInheritHandle: false.into(),
+		let mut name: Vec<u16> = kernel_name(&job.name).encode_utf16().collect();
+		let bytes = (name.len() * 2) as u16;
+		let object = UNICODE_STRING { Length: bytes, MaximumLength: bytes, Buffer: PWSTR(name.as_mut_ptr()) };
+		let attributes = OBJECT_ATTRIBUTES {
+			Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+			ObjectName: &object,
+			Attributes: OBJ_CASE_INSENSITIVE | OBJ_PERMANENT,
+			SecurityDescriptor: descriptor.0.cast(),
+			..Default::default()
 		};
-		let made = unsafe { CreateJobObjectW(Some(&attributes), &HSTRING::from(&job.name)) };
-		let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+		let mut made = HANDLE::default();
+		// LocalSystem holds the privilege a permanent name needs (SeCreatePermanentPrivilege).
+		let status = unsafe { NtCreateJobObject(&mut made, ALL, &attributes) };
 		unsafe {
 			let _ = LocalFree(Some(HLOCAL(descriptor.0)));
 		}
-		let handle = Owned(made.map_err(|e| error("make a launch's job", e))?);
-		if existed {
+		if status == STATUS_OBJECT_NAME_COLLISION {
 			return Err(format!("A job named {} was there before the helper made it.", job.name));
 		}
-		hold(handle.0, limits)?;
+		status.ok().map_err(|e| error("make a launch's job", e))?;
+		let handle = Owned(made);
+		if let Err(err) = hold(handle.0, limits) {
+			unsafe {
+				let _ = NtMakeTemporaryObject(handle.0);
+			}
+			return Err(err);
+		}
 		self.held().insert(job.name.clone(), handle);
 		Ok(())
 	}
@@ -200,6 +219,25 @@ impl Jobs {
 	/// Lets go of the job named `name`: it goes once its processes do, whose limits it keeps till then.
 	pub fn close(&self, name: &str) {
 		self.held().remove(name);
+	}
+
+	/// Lets go of the job named `name` for good, once nothing of its launch runs: its name goes now,
+	/// and the job with its last process and handle. Done already if there is none, or one SYSTEM
+	/// doesn't own, which isn't the helper's.
+	pub fn release(&self, name: &str) {
+		let held = self.held().remove(name);
+		let handle = match held {
+			Some(handle) => handle,
+			None => match unsafe { OpenJobObjectW(ALL, false, &HSTRING::from(name)) } {
+				Ok(found) => Owned(found),
+				Err(_) => return,
+			},
+		};
+		if owner_of(handle.0).as_deref() == Some(SYSTEM) {
+			unsafe {
+				let _ = NtMakeTemporaryObject(handle.0);
+			}
+		}
 	}
 
 	pub fn set_limits(&self, name: &str, limits: Limits) -> Result<(), String> {
@@ -363,23 +401,24 @@ fn processes() -> Vec<(u32, String)> {
 	found
 }
 
-/// `launch <job> -- <program> [arguments]`: what every program of a launch is started by, as the
-/// launch's account in its session. It joins the launch's job first, so the program, and everything
-/// it starts, is in it from its first instruction, and can't leave it; then starts the program,
-/// exactly as its command line was given, with its own standard handles, environment and folder,
-/// and ends as the program does. A job it can't join starts nothing.
-pub fn launch() -> i32 {
-	let line = unsafe { GetCommandLineW().to_string() }.unwrap_or_default();
-	let Some((program, name)) = launched(&line) else {
-		eprintln!("Usage: chopin-session-helper launch <job> -- <program> [arguments]");
-		return 2;
-	};
+/// `launch <job>`, with the program's words in `LAUNCH_ENV`: what every program of a launch is
+/// started by, as the launch's account in its session. It joins the launch's job first, so the
+/// program, and everything it starts, is in it from its first instruction, and can't leave it; then
+/// starts the program, found on the session's `Path` as cmd.exe finds it (`crate::jobs::resolve`),
+/// with its words as they were given, its own standard handles, environment (without `LAUNCH_ENV`)
+/// and folder, and ends as the program does. A job it can't join starts nothing.
+pub fn launch(name: &str) -> i32 {
 	let refuse = |why: String| {
 		eprintln!("chopin can't hold this launch to its share of the machine, so it starts nothing: {why}.");
 		1
 	};
-	// Its handle is held while its program runs, which keeps the job's name: Windows lets go of a
-	// name with its last handle, so a helper that started again finds the job by it.
+	let Some(words) = std::env::var(LAUNCH_ENV).ok().and_then(|value| launch_words(&value)) else {
+		return refuse(format!("it wasn't given its program in {LAUNCH_ENV}"));
+	};
+	if !is_job_name(name) {
+		return refuse(format!("{name} isn't a launch's job"));
+	}
+	// Its handle is held while its program runs, which keeps the job's name, whatever else does.
 	let job = match unsafe { OpenJobObjectW(ASSIGN | QUERY | READ_CONTROL, false, &HSTRING::from(name)) } {
 		Ok(job) => Owned(job),
 		Err(err) => return refuse(format!("Windows wouldn't let it open its job ({err})")),
@@ -394,51 +433,21 @@ pub fn launch() -> i32 {
 			return refuse(format!("Windows wouldn't let it join its job ({err})"));
 		}
 	}
-	let handles = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
-		.map(|which| unsafe { GetStdHandle(which) }.unwrap_or_default());
-	for handle in handles {
-		if !handle.is_invalid() && !handle.0.is_null() {
-			unsafe {
-				let _ = SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT);
-			}
+	let path = std::env::var("Path").or_else(|_| std::env::var("PATH")).unwrap_or_default();
+	let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+	let Some(program) = resolve(&words[0], &path, &pathext, |file| std::path::Path::new(file).is_file()) else {
+		eprintln!("{} isn't on this session's Path.", words[0]);
+		return 1;
+	};
+	let ran = std::process::Command::new(&program).args(&words[1..]).env_remove(LAUNCH_ENV).status();
+	drop(job);
+	match ran {
+		Ok(status) => status.code().unwrap_or(1),
+		Err(err) => {
+			eprintln!("Couldn't start {program}: {err}");
+			1
 		}
 	}
-	let startup = STARTUPINFOW {
-		cb: size_of::<STARTUPINFOW>() as u32,
-		dwFlags: STARTF_USESTDHANDLES,
-		hStdInput: handles[0],
-		hStdOutput: handles[1],
-		hStdError: handles[2],
-		..Default::default()
-	};
-	let mut command: Vec<u16> = program.encode_utf16().chain([0]).collect();
-	let mut started = PROCESS_INFORMATION::default();
-	if let Err(err) = unsafe {
-		CreateProcessW(
-			None,
-			Some(PWSTR(command.as_mut_ptr())),
-			None,
-			None,
-			true,
-			PROCESS_CREATION_FLAGS(0),
-			None,
-			None,
-			&startup,
-			&mut started,
-		)
-	} {
-		eprintln!("Couldn't start {program}: {err}");
-		return 1;
-	}
-	let process = Owned(started.hProcess);
-	drop(Owned(started.hThread));
-	let mut code = 1u32;
-	unsafe {
-		WaitForSingleObject(process.0, INFINITE);
-		let _ = GetExitCodeProcess(process.0, &mut code);
-	}
-	drop(job);
-	code as i32
 }
 
 #[cfg(test)]
@@ -449,12 +458,12 @@ mod tests {
 
 	use windows::core::PCWSTR;
 	use windows::Win32::Security::{
-		AdjustTokenPrivileges, ImpersonateLoggedOnUser, LogonUserW, LookupPrivilegeValueW, RevertToSelf,
-		LOGON32_LOGON_NETWORK, LOGON32_PROVIDER_DEFAULT, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME,
-		TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+		DuplicateTokenEx, ImpersonateLoggedOnUser, LogonUserW, RevertToSelf, SecurityImpersonation, TokenImpersonation,
+		LOGON32_LOGON_NETWORK, LOGON32_PROVIDER_DEFAULT, TOKEN_ALL_ACCESS, TOKEN_DUPLICATE,
 	};
 	use windows::Win32::System::JobObjects::{
-		JobObjectBasicAccountingInformation, TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+		CreateJobObjectW, JobObjectBasicAccountingInformation, TerminateJobObject,
+		JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
 	};
 	use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 	use windows::Win32::System::Threading::{GetActiveProcessorCount, ALL_PROCESSOR_GROUPS};
@@ -468,16 +477,44 @@ mod tests {
 		std::env::var_os("CHOPIN_TEST_WINDOWS_ADMIN").is_some()
 	}
 
-	/// An administrator may make an object owned by SYSTEM, as the helper does, with this privilege.
-	fn restore_privilege() {
+	/// Runs `f` as the helper does, as LocalSystem, whose privilege a job's permanent name needs: on
+	/// this thread, with the token of the machine's winlogon, which an administrator may borrow.
+	fn as_system<T>(f: impl FnOnce() -> T) -> T {
+		super::super::endpoints::enable_debug_privilege().unwrap();
+		let winlogon = processes()
+			.into_iter()
+			.filter(|(_, sid)| sid == SYSTEM)
+			.find_map(|(pid, _)| {
+				let process = Owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?);
+				let mut name = [0u16; 260];
+				let mut size = name.len() as u32;
+				unsafe {
+					windows::Win32::System::Threading::QueryFullProcessImageNameW(
+						process.0,
+						windows::Win32::System::Threading::PROCESS_NAME_WIN32,
+						PWSTR(name.as_mut_ptr()),
+						&mut size,
+					)
+				}
+				.ok()?;
+				String::from_utf16_lossy(&name[..size as usize])
+					.to_lowercase()
+					.ends_with("\\winlogon.exe")
+					.then_some(process)
+			})
+			.expect("no winlogon to borrow LocalSystem's token from");
 		unsafe {
 			let mut token = HANDLE::default();
-			OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token).unwrap();
+			OpenProcessToken(winlogon.0, TOKEN_DUPLICATE | TOKEN_QUERY, &mut token).unwrap();
 			let token = Owned(token);
-			let mut privileges = TOKEN_PRIVILEGES { PrivilegeCount: 1, Privileges: [LUID_AND_ATTRIBUTES::default()] };
-			LookupPrivilegeValueW(None, SE_RESTORE_NAME, &mut privileges.Privileges[0].Luid).unwrap();
-			privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-			AdjustTokenPrivileges(token.0, false, Some(&privileges), 0, None, None).unwrap();
+			let mut system = HANDLE::default();
+			DuplicateTokenEx(token.0, TOKEN_ALL_ACCESS, None, SecurityImpersonation, TokenImpersonation, &mut system)
+				.unwrap();
+			let system = Owned(system);
+			ImpersonateLoggedOnUser(system.0).unwrap();
+			let done = f();
+			RevertToSelf().unwrap();
+			done
 		}
 	}
 
@@ -503,7 +540,7 @@ mod tests {
 	fn job(jobs: &Jobs, sid: &str, memory_mib: u32, cpus: u32) -> Job {
 		let job = Job { name: job_name(random()), share: Share { memory_mib, cpus } };
 		let limits = Limits { memory: u64::from(memory_mib) * MIB, rate: rate_of(cpus, host()) };
-		jobs.create(&job, sid, limits).unwrap();
+		as_system(|| jobs.create(&job, sid, limits)).unwrap();
 		job
 	}
 
@@ -515,16 +552,20 @@ mod tests {
 		helper
 	}
 
+	/// The launcher, to start `program` in `job`, given it as the connector gives it.
+	fn launcher(job: &Job, program: &[&str]) -> Command {
+		let mut command = Command::new(helper());
+		command.args(["launch", &job.name]).env(LAUNCH_ENV, serde_json::to_string(program).unwrap());
+		command
+	}
+
 	/// Runs the PowerShell script `script` as a launch's program is run: through the launcher, in `job`.
 	fn launched(job: &Job, script: &str) -> String {
 		let file = std::env::temp_dir().join(format!("chopin-job-test-{:x}.ps1", random()));
 		std::fs::write(&file, script).unwrap();
-		let output = Command::new(helper())
-			.args(["launch", &job.name, "--", "powershell.exe", "-NoProfile", "-NonInteractive"])
-			.args(["-ExecutionPolicy", "Bypass", "-File"])
-			.arg(&file)
-			.output()
-			.unwrap();
+		let file = file.display().to_string();
+		let program = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", &file];
+		let output = launcher(job, &program).output().unwrap();
 		let _ = std::fs::remove_file(&file);
 		format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr))
 	}
@@ -558,7 +599,6 @@ mod tests {
 		if !admin() {
 			return;
 		}
-		restore_privilege();
 		let jobs = Jobs::new();
 		let job = job(&jobs, &me(), 512, 1);
 		// A memory hog stops at the launch's limit, and lives on.
@@ -609,6 +649,7 @@ public static class Leave {
 		assert!(said.contains("breakaway refused 5"), "{said}");
 		assert!(said.contains("nested"), "{said}");
 		assert!(stopped_at(&said, "hog") < 512, "{said}");
+		jobs.release(&job.name);
 	}
 
 	#[test]
@@ -616,7 +657,6 @@ public static class Leave {
 		if !admin() {
 			return;
 		}
-		restore_privilege();
 		let jobs = Jobs::new();
 		let job = job(&jobs, &me(), 2048, 1);
 		// Its own busy programs fill its one processor's share, while it reads the desktop's UI tree and
@@ -641,6 +681,7 @@ $burn | Stop-Process -Force
 			let ms: u64 = said[at..].split(" ms").next().unwrap().rsplit(' ').next().unwrap().parse().unwrap();
 			assert!(ms < 60_000, "{said}");
 		}
+		jobs.release(&job.name);
 	}
 
 	/// A local account of `name`, made for the test and deleted after it: its SID and password.
@@ -709,7 +750,6 @@ $burn | Stop-Process -Force
 		if !admin() {
 			return;
 		}
-		restore_privilege();
 		let first = Account::new("chopin-job-a");
 		let second = Account::new("chopin-job-b");
 		let jobs = Jobs::new();
@@ -740,6 +780,8 @@ $burn | Stop-Process -Force
 				assert!(open(&theirs.name, access).is_err(), "another launch's job let it in");
 			}
 		});
+		jobs.release(&mine.name);
+		jobs.release(&theirs.name);
 	}
 
 	fn wmi_process() -> u32 {
@@ -785,7 +827,6 @@ $burn | Stop-Process -Force
 		if !admin() {
 			return;
 		}
-		restore_privilege();
 		let me = me();
 		let jobs = Jobs::new();
 		let job = job(&jobs, &me, 1024, 1);
@@ -826,11 +867,40 @@ $burn | Stop-Process -Force
 		assert!(!ended(anothers) && !member(anothers, &job, &jobs));
 		stop(outside);
 		stop(anothers);
+		jobs.release(&job.name);
 	}
 
 	/// Starts `program` through the launcher in `job`, without waiting for it.
 	fn launching(job: &Job, program: &[&str]) -> std::process::Child {
-		Command::new(helper()).args(["launch", &job.name, "--"]).args(program).spawn().unwrap()
+		launcher(job, program).spawn().unwrap()
+	}
+
+	/// How many handles to the job named `name` are open, not counting the one this opens to count.
+	fn handles(name: &str) -> u32 {
+		windows::core::link!("ntdll.dll" "system" fn NtQueryObject(handle: HANDLE, class: i32, information: *mut core::ffi::c_void, length: u32, returned: *mut u32) -> NTSTATUS);
+		let job = Owned(unsafe { OpenJobObjectW(QUERY, false, &HSTRING::from(name)) }.unwrap());
+		// PUBLIC_OBJECT_BASIC_INFORMATION: attributes, granted access, handle count, pointer count, and more.
+		let mut basic = [0u32; 14];
+		let status = unsafe { NtQueryObject(job.0, 0, basic.as_mut_ptr().cast(), 56, std::ptr::null_mut()) };
+		status.ok().unwrap();
+		basic[2] - 1
+	}
+
+	/// The memory limit the job named `name` holds its processes to.
+	fn memory_limit(name: &str) -> usize {
+		let job = Owned(unsafe { OpenJobObjectW(QUERY, false, &HSTRING::from(name)) }.unwrap());
+		let mut extended = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+		unsafe {
+			QueryInformationJobObject(
+				Some(job.0),
+				JobObjectExtendedLimitInformation,
+				(&mut extended as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+				size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+				None,
+			)
+			.unwrap();
+		}
+		extended.JobMemoryLimit
 	}
 
 	/// Waits up to 10 s for process `pid` to be in `job`.
@@ -846,43 +916,50 @@ $burn | Stop-Process -Force
 	}
 
 	#[test]
-	fn a_job_outlives_the_helper_by_its_launcher_and_is_held_again_ending_nothing() {
+	fn a_helper_that_died_holds_its_jobs_again_by_name_and_ends_nothing_of_them() {
 		if !admin() {
 			return;
 		}
-		restore_privilege();
 		let me = me();
-		let limits = Limits { memory: 1 << 30, rate: 10_000 };
-		let job = {
-			let jobs = Jobs::new();
-			job(&jobs, &me, 1024, 1)
-		};
-		// The helper that made it ended, and its job with it, nothing being in it.
-		assert!(open(&job.name, ALL).is_err());
-		// A job's name goes with its last handle, even while a process keeps the job itself.
+		let limits = Limits { memory: 512 * MIB, rate: rate_of(1, host()) };
+		// What a launch left running with no launcher of it running, in its job, swept there.
 		let first = Jobs::new();
-		first.create(&job, &me, limits).unwrap();
-		let swept = wmi_process();
-		let launch = JobTarget { job: job.name.clone(), sid: me.clone(), session: session_of(swept), ending: false };
-		first.sweep_listed(std::slice::from_ref(&launch), &[(swept, me.clone())]);
-		assert!(member(swept, &job, &first));
+		let job = job(&first, &me, 512, 1);
+		let left = wmi_process();
+		let launch = JobTarget { job: job.name.clone(), sid: me.clone(), session: session_of(left), ending: false };
+		first.sweep_listed(std::slice::from_ref(&launch), &[(left, me.clone())]);
+		assert!(member(left, &job, &first));
+		// The helper dies: every handle of its goes, and the job's name stays.
 		drop(first);
-		assert!(open(&job.name, ALL).is_err());
-		assert!(!ended(swept));
-		stop(swept);
-		// The launcher holds it while its program runs, so the name stays: a helper started again holds
-		// the same job, and the program runs on.
-		let first = Jobs::new();
-		first.create(&job, &me, limits).unwrap();
-		let mut launcher = launching(&job, &["ping.exe", "-n", "60", "127.0.0.1"]);
-		assert!(joins(launcher.id(), &job, &first));
-		drop(first);
+		assert_eq!(handles(&job.name), 0);
+		// The helper started again holds the same job, still limited, and its next sweep ends nothing.
 		let again = Jobs::new();
-		again.adopt(&job, &me, limits).unwrap();
-		assert!(member(launcher.id(), &job, &again));
-		assert!(launcher.try_wait().unwrap().is_none());
-		unsafe { TerminateJobObject(again.held()[&job.name].0, 0) }.unwrap();
+		as_system(|| again.adopt(&job, &me, limits)).unwrap();
+		assert!(member(left, &job, &again));
+		assert_eq!(memory_limit(&job.name), 512 << 20);
+		again.sweep_listed(std::slice::from_ref(&launch), &[(left, me.clone())]);
+		assert!(!ended(left) && member(left, &job, &again));
+		// Let go of for good, once nothing of the launch runs: its name goes.
+		stop(left);
+		again.release(&job.name);
+		assert!(open(&job.name, QUERY).is_err());
+	}
+
+	#[test]
+	fn a_launcher_holds_its_job_while_its_program_runs() {
+		if !admin() {
+			return;
+		}
+		let jobs = Jobs::new();
+		let job = job(&jobs, &me(), 1024, 1);
+		let mut launcher = launching(&job, &["ping.exe", "-n", "60", "127.0.0.1"]);
+		assert!(joins(launcher.id(), &job, &jobs));
+		// The helper's handle, and the launcher's.
+		assert_eq!(handles(&job.name), 2);
+		unsafe { TerminateJobObject(jobs.held()[&job.name].0, 0) }.unwrap();
 		let _ = launcher.wait();
+		assert_eq!(handles(&job.name), 1);
+		jobs.release(&job.name);
 	}
 
 	#[test]
@@ -890,14 +967,13 @@ $burn | Stop-Process -Force
 		if !admin() {
 			return;
 		}
-		restore_privilege();
 		let me = me();
 		let limits = Limits { memory: 1 << 30, rate: 10_000 };
 		// Made by someone else first, as a launch's account could once the helper's job was gone.
 		let squatted = Job { name: job_name(random()), share: Share { memory_mib: 1024, cpus: 1 } };
 		let _theirs = Owned(unsafe { CreateJobObjectW(None, &HSTRING::from(&squatted.name)) }.unwrap());
-		assert!(Jobs::new().create(&squatted, &me, limits).is_err(), "made over one that was there");
-		assert!(Jobs::new().adopt(&squatted, &me, limits).is_err(), "held one SYSTEM doesn't own");
+		assert!(as_system(|| Jobs::new().create(&squatted, &me, limits)).is_err(), "made over one that was there");
+		assert!(as_system(|| Jobs::new().adopt(&squatted, &me, limits)).is_err(), "held one SYSTEM doesn't own");
 		let said = launched(&squatted, "'started anyway'");
 		assert!(said.contains("isn't the helper's") && !said.contains("started anyway"), "{said}");
 	}
@@ -907,16 +983,20 @@ $burn | Stop-Process -Force
 		if !admin() {
 			return;
 		}
-		restore_privilege();
 		let jobs = Jobs::new();
 		let job = job(&jobs, &me(), 1024, 1);
 		// A launcher started from within the job is in it before it joins it itself, as one the sweep
 		// put there first is.
 		let said = launched(
 			&job,
-			&format!("& '{}' launch {} -- cmd.exe /c echo inner started\n", helper().display(), job.name),
+			&format!(
+				"$env:{LAUNCH_ENV} = '[\"cmd.exe\", \"/c\", \"echo inner started\"]'; & '{}' launch {}\n",
+				helper().display(),
+				job.name
+			),
 		);
 		assert!(said.contains("inner started"), "{said}");
+		jobs.release(&job.name);
 	}
 
 	/// Runs `ping` as the account `account`, by a scheduled task of its own, in session 0 and in the
@@ -949,7 +1029,6 @@ Unregister-ScheduledTask -TaskName {name} -Confirm:$false",
 		if !admin() {
 			return;
 		}
-		restore_privilege();
 		// As the helper, LocalSystem, may open another account's processes.
 		super::super::endpoints::enable_debug_privilege().unwrap();
 		let account = Account::new("chopin-job-c");
@@ -977,5 +1056,6 @@ Unregister-ScheduledTask -TaskName {name} -Confirm:$false",
 			.map(|(pid, _)| pid)
 			.collect();
 		assert!(!agent_runs(&account.sid), "still running: {left:?}");
+		jobs.release(&job.name);
 	}
 }

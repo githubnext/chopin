@@ -418,6 +418,10 @@ impl Platform for WindowsPlatform {
 		self.jobs.close(name)
 	}
 
+	fn release_job(&self, name: &str) {
+		self.jobs.release(name)
+	}
+
 	fn set_job_limits(&self, name: &str, limits: Limits) -> Result<(), String> {
 		self.jobs.set_limits(name, limits)
 	}

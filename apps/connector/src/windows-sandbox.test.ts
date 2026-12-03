@@ -93,7 +93,12 @@ function fakeSessions(
 		) {
 			let there = existsSync(launch.cwd.replaceAll("\\", "/"));
 			log.push(`exec ${session.agentUserName} in ${launch.cwd}${there ? "" : " (missing)"}`);
-			log.push(`run ${launch.command.join(" ")}`);
+			let launched = launch.env.CHOPIN_LAUNCH;
+			log.push(
+				`run ${launch.command.join(" ")}${
+					launched ? ` with ${(JSON.parse(launched) as string[]).join(" ")}` : ""
+				}`,
+			);
 			let repository = launch.env.CHOPIN_GUEST_REPOSITORY;
 			if (repository) {
 				log.push(`prepare ${repository} from ${launch.env.CHOPIN_GUEST_SOURCE}`);
@@ -610,10 +615,10 @@ test("each program of a launch let in with a share joins the launch's job as it 
 	await sandbox.makeDisk!(launch.disk!);
 	await ran(sandbox, launch);
 	expect(log).toContain("attach A1-B1 at 4096 MiB 2 CPUs");
-	let inJob = `run ${LAUNCHER} launch Global\\chopin-launch-A1-B1 --`;
+	let inJob = `run ${LAUNCHER} launch Global\\chopin-launch-A1-B1 with`;
 	// Its repository's preparing, and its program: never a program of its outside the job.
 	expect(log.filter(line => line.startsWith("run "))).toEqual([
-		expect.stringMatching(/^run .* -- node\.exe .*prepare\.cjs$/),
+		expect.stringMatching(/^run .* with node\.exe .*prepare\.cjs$/),
 		`${inJob} atomic acp`,
 	]);
 	expect(log.filter(line => line.startsWith("run ")).every(line => line.startsWith(inJob))).toBe(
