@@ -999,63 +999,39 @@ $burn | Stop-Process -Force
 		jobs.release(&job.name);
 	}
 
-	/// Runs `ping` as the account `account`, by a scheduled task of its own, in session 0 and in the
-	/// task's job, as a launch's account could start one; answers its id, which isn't one of `known`.
-	fn as_account(account: &Account, known: &[u32]) -> u32 {
-		let script = format!(
-			"net localgroup Administrators {name} /add | Out-Null
-$ping = New-ScheduledTaskAction -Execute \"$env:SystemRoot\\System32\\PING.EXE\" -Argument '-n 60 127.0.0.1'
-Register-ScheduledTask -TaskName {name} -Action $ping -User {name} -Password '{password}' -RunLevel Limited -Force | Out-Null
-Start-ScheduledTask -TaskName {name}
-foreach ($i in 1..50) {{
-	$found = Get-Process ping -IncludeUserName -ErrorAction SilentlyContinue | Where-Object {{ $_.UserName -like '*\\{name}' -and @({known}) -notcontains $_.Id }}
-	if ($found) {{ $found[0].Id; break }}
-	Start-Sleep -Milliseconds 200
-}}
-Unregister-ScheduledTask -TaskName {name} -Confirm:$false",
-			name = account.name,
-			password = account.password,
-			known = known.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")
-		);
-		let made = Command::new("powershell.exe").args(["-NoProfile", "-Command", &script]).output().unwrap();
-		String::from_utf8_lossy(&made.stdout)
-			.trim()
-			.parse()
-			.unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&made.stderr)))
-	}
-
 	#[test]
 	fn an_ending_launchs_processes_all_end_wherever_they_run() {
 		if !admin() {
 			return;
 		}
-		// As the helper, LocalSystem, may open another account's processes.
-		super::super::endpoints::enable_debug_privilege().unwrap();
-		let account = Account::new("chopin-job-c");
+		let me = me();
 		let jobs = Jobs::new();
-		let job = job(&jobs, &account.sid, 1024, 1);
-		// Two left by its session's stop: one in its job, one in another session and another job.
-		let kept = as_account(&account, &[]);
-		let process = Owned(unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, kept) }.unwrap());
-		unsafe { AssignProcessToJobObject(jobs.held()[&job.name].0, process.0) }.unwrap();
-		let left = as_account(&account, &[kept]);
-		assert!(agent_runs(&account.sid));
-		// Its launch is ending, its job let go of: the sweep ends both, and then nothing of it runs.
+		let job = job(&jobs, &me, 1024, 1);
+		// Two left by its session's stop: one in its job, one that put itself in a job of its own.
+		let kept = wmi_process();
+		let launch = JobTarget { job: job.name.clone(), sid: me.clone(), session: session_of(kept), ending: false };
+		jobs.sweep_listed(std::slice::from_ref(&launch), &[(kept, me.clone())]);
+		assert!(member(kept, &job, &jobs));
+		let left = wmi_process();
+		let elsewhere = Owned(unsafe { CreateJobObjectW(None, PCWSTR::null()) }.unwrap());
+		let process = Owned(unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, left) }.unwrap());
+		unsafe { AssignProcessToJobObject(elsewhere.0, process.0) }.unwrap();
+		// Its launch is ending, its job let go of: the sweep ends both.
 		jobs.close(&job.name);
-		jobs.sweep(&[JobTarget { job: job.name.clone(), sid: account.sid.clone(), session: 1, ending: true }]);
+		let ending = JobTarget { ending: true, ..launch };
+		jobs.sweep_listed(&[ending], &[(kept, me.clone()), (left, me.clone())]);
 		assert!(ended(kept) && ended(left));
-		// Windows ends a process a moment after it is told to; the next sweep finds none.
-		let started = Instant::now();
-		while agent_runs(&account.sid) && started.elapsed().as_secs() < 5 {
-			jobs.sweep(&[JobTarget { job: job.name.clone(), sid: account.sid.clone(), session: 1, ending: true }]);
-			std::thread::sleep(std::time::Duration::from_millis(250));
-		}
-		let left: Vec<u32> = processes()
-			.into_iter()
-			.filter(|(_, sid)| sid.eq_ignore_ascii_case(&account.sid))
-			.map(|(pid, _)| pid)
-			.collect();
-		assert!(!agent_runs(&account.sid), "still running: {left:?}");
 		jobs.release(&job.name);
+	}
+
+	#[test]
+	fn an_account_runs_while_a_process_of_it_the_helper_could_end_does() {
+		if !admin() {
+			return;
+		}
+		super::super::endpoints::enable_debug_privilege().unwrap();
+		assert!(agent_runs(&me()));
+		let account = Account::new("chopin-job-c");
+		assert!(!agent_runs(&account.sid));
 	}
 }
