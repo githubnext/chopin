@@ -14,7 +14,8 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
+import { takeLock } from "./file-lock";
 import { packageSources, TOOLCHAIN_PACKAGES } from "./guest-packages";
 import {
 	buildScript,
@@ -75,6 +76,9 @@ const stepped: StartProbe = async () => ({ id: "ticks-100", at: Date.now() + 5_0
 
 /** Every process started at "now-<pid>". */
 const now: StartProbe = async pid => ({ id: `now-${pid}`, at: 0 });
+
+/** Where folder permissions can stand in for a file Windows holds: not on Windows, nor as root. */
+const noPermissions = process.platform === "win32" || process.getuid?.() === 0;
 
 /** Whether `promise` settles within `ms`. */
 function within(promise: Promise<unknown>, ms: number) {
@@ -524,20 +528,108 @@ describe("one build of an image at a time", () => {
 	test("a lock of a chopin that died is taken over at once, though its number was given again soon after", async () => {
 		let base = await state();
 		let key = imageKey(AGENT, LAYER, USER);
-		await mkdir(join(base, "images"), { recursive: true });
-		// It died half a second after taking the lock, and this process got its number.
-		let at = Date.now();
-		await writeFile(
-			join(base, "images", `${key}.lock`),
-			JSON.stringify({ pid: process.pid, started: at - 500, nonce: "died" }),
+		let lock = join(base, "images", `${key}.lock`);
+		let { builder, builds, started, release } = fakeBuilder(
+			{ "npm install -g agent": ["agent"] },
+			{ held: true },
 		);
-		let { builder, builds } = fakeBuilder({ "npm install -g agent": ["agent"] });
-		let made = ensureImages(new Map([["agent", AGENT]]), {
-			...options(base, builder),
-			probe: async () => ({ id: "this process", at }),
+		let recipes = new Map([["agent", AGENT]]);
+		let first = ensureImages(recipes, { ...options(base, builder), probe: now });
+		await started;
+		let held = JSON.parse(await readFile(lock, "utf8"));
+		release();
+		await first;
+		// Its holder died, and half a second after it took the lock another process got its number.
+		let other = running();
+		await writeFile(lock, JSON.stringify({ ...held, pid: other }));
+		let second = ensureImages(recipes, {
+			...options(await alias(base), builder),
+			probe: async pid =>
+				pid === other ? { id: "a later start", at: held.started + 500 } : now(pid),
 		});
-		expect(await within(made, 2_000)).toBe(true);
+		expect(await within(second, 2_000)).toBe(true);
 		expect(builds).toHaveLength(1);
+	});
+
+	test("a chopin whose lease went with its images leases them again before it uses one, and pruning keeps it", async () => {
+		let base = await state();
+		let images = join(base, "images");
+		let { builder, builds } = fakeBuilder({ "npm install -g agent": ["agent"] });
+		let store = await imageStore(new Map([["agent", AGENT]]), options(base, builder));
+		await store.ready();
+		// Its images are removed while it runs, and a launch makes its image again.
+		await rm(images, { recursive: true, force: true });
+		let made = await store.image("agent");
+		expect(builds).toHaveLength(2);
+		// Another chopin, which uses none of them, prunes.
+		await pruneImages(await alias(base), []);
+		expect(await readdir(images)).toContain(basename(made.layer.path));
+	});
+
+	test.skipIf(noPermissions)("pruning removes nothing while the leases can't be read", async () => {
+		let base = await state();
+		let images = join(base, "images");
+		let { builder } = fakeBuilder({ "npm install -g agent": ["agent"] });
+		let store = await imageStore(new Map([["agent", AGENT]]), options(await alias(base), builder));
+		await store.ready();
+		let before = (await readdir(images)).sort();
+		// The leases can be added to and removed from, but not listed, for a moment.
+		await chmod(join(images, "leases"), 0o300);
+		await pruneImages(base, []).finally(() => chmod(join(images, "leases"), 0o700));
+		expect((await readdir(images)).sort()).toEqual(before);
+	});
+
+	test.skipIf(noPermissions)(
+		"pruning keeps an image whose record can't be read for a moment, and its layer",
+		async () => {
+			let base = await state();
+			let images = join(base, "images");
+			let key = imageKey(AGENT, LAYER, USER);
+			let { builder } = fakeBuilder({ "npm install -g agent": ["agent"] });
+			await ensureImages(new Map([["agent", AGENT]]), options(base, builder));
+			let before = (await readdir(images)).sort();
+			let record = join(images, `${key}.json`);
+			await chmod(record, 0o000);
+			await pruneImages(base, [key]).finally(() => chmod(record, 0o600));
+			expect((await readdir(images)).sort()).toEqual(before);
+		},
+	);
+
+	test("pruning removes what chopins that died left of the leases' lock", async () => {
+		let base = await state();
+		let leases = join(base, "images", "leases");
+		await mkdir(leases, { recursive: true });
+		let dead = exited();
+		await writeFile(join(leases, `lock-${dead}-abcd`), JSON.stringify({ pid: dead, nonce: "h" }));
+		await writeFile(
+			join(leases, "lock.takeover-0123456789abcdef-1"),
+			JSON.stringify({ pid: dead, nonce: "g" }),
+		);
+		await pruneImages(base, []);
+		expect(await readdir(leases)).toEqual([]);
+	});
+
+	test("a lease says when it was written, so a dead chopin's is told from a process given its number later", async () => {
+		let base = await state();
+		let images = join(base, "images");
+		let leases = join(images, "leases");
+		let { builder } = fakeBuilder({ "npm install -g agent": ["agent"] });
+		// This chopin's start couldn't be read as it leased.
+		await ensureImages(new Map([["agent", AGENT]]), {
+			...options(base, builder),
+			probe: async () => undefined,
+		});
+		let name = (await readdir(leases)).find(name => name.endsWith(".json"))!;
+		let written = JSON.parse(await readFile(join(leases, name), "utf8"));
+		expect(written.pid).toBe(process.pid);
+		expect(typeof written.started).toBe("number");
+		// It died, and an hour later another process got its number.
+		let other = running();
+		await rm(join(leases, name));
+		await writeFile(join(leases, `${other}-left.json`), JSON.stringify({ ...written, pid: other }));
+		await pruneImages(base, [], async pid => ({ id: `s${pid}`, at: written.started + 3_600_000 }));
+		expect(await readdir(images)).toEqual(["leases"]);
+		expect(await readdir(leases)).toEqual([]);
 	});
 
 	test.skipIf(process.platform === "win32")(
@@ -551,17 +643,6 @@ describe("one build of an image at a time", () => {
 			await writeFile(lock, JSON.stringify({ pid: other, processStart: "a start long gone" }));
 			let looked = Promise.withResolvers<void>();
 			let carryOn = Promise.withResolvers<void>();
-			let { builder, builds, started, release } = fakeBuilder(
-				{ "npm install -g agent": ["agent"] },
-				{ held: true },
-			);
-			let recipes = new Map([["agent", AGENT]]);
-			// Another chopin, from before chopins said which images they use.
-			let store = await imageStore(recipes, { ...options(await alias(base), builder), probe: now });
-			let leases = join(base, "images", "leases");
-			for (let name of await readdir(leases).catch(() => [])) {
-				if (name.endsWith(".json")) await rm(join(leases, name));
-			}
 			// Pruning finds the dead chopin's lock and stops there a moment.
 			let pruning = pruneImages(base, [], async pid => {
 				if (pid === other) {
@@ -571,17 +652,14 @@ describe("one build of an image at a time", () => {
 				return now(pid);
 			});
 			await looked.promise;
-			// Meanwhile the other chopin takes it over and builds.
-			let first = store.ready();
-			await started;
+			// Meanwhile another chopin takes it over, as one from before leases would to build.
+			let theirs = join(await alias(base), "images", `${key}.lock`);
+			let release = await takeLock(theirs, { probe: now });
 			carryOn.resolve();
 			await pruning;
-			expect(await readdir(join(base, "images"))).toContain(`${key}.lock`);
-			let second = ensureImages(recipes, { ...options(base, builder), probe: now });
-			expect(await within(second, 300)).toBe(false);
-			release();
-			await Promise.all([first, second]);
-			expect(builds).toHaveLength(1);
+			expect(JSON.parse(await readFile(lock, "utf8")).pid).toBe(process.pid);
+			await release();
+			expect(await readdir(join(base, "images"))).not.toContain(`${key}.lock`);
 		},
 	);
 
@@ -701,7 +779,7 @@ describe("one build of an image at a time", () => {
 		});
 		await imageStore(new Map([["agent", AGENT]]), options(base, builder));
 		let leases = join(base, "images", "leases");
-		let [name] = (await readdir(leases)).filter(name => name.endsWith(".json"));
+		let name = (await readdir(leases)).find(name => name.endsWith(".json"));
 		// A disk that refuses the lease's next write for a moment.
 		await mkdir(join(leases, `${name}.tmp`));
 		let other: ImageRecipe = {

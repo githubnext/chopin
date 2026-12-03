@@ -172,3 +172,22 @@ test("a chopin that took a dead chopin's lock over leaves none of its guards, th
 	expect(inside).toEqual(["x.lock"]);
 	expect(readdirSync(here)).toEqual([]);
 });
+
+test("what's left of a lock goes: guards of locks gone and the files of chopins gone, but not a waiting one's", async () => {
+	let here = folder();
+	let lock = join(here, "x.lock");
+	// The guard of a lock that is gone, however live its taker.
+	writeFileSync(
+		join(here, "x.lock.takeover-0123456789abcdef-1"),
+		JSON.stringify({ pid: running() }),
+	);
+	let dead = spawnSync(process.execPath, ["-e", ""]).pid;
+	writeFileSync(join(here, `x.lock-${dead}-aaaa`), JSON.stringify({ pid: dead }));
+	let waiting = `x.lock-${running()}-bbbb`;
+	writeFileSync(
+		join(here, waiting),
+		JSON.stringify({ pid: Number.parseInt(waiting.split("-")[1]!) }),
+	);
+	await holdLock(lock, { probe }, () => clearLeftovers(lock, probe));
+	expect(readdirSync(here)).toEqual([waiting]);
+});

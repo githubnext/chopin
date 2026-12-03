@@ -77,6 +77,15 @@ function refused(error: unknown) {
 	return code === "EACCES" || code === "EPERM" || code === "EBUSY";
 }
 
+/** What `folder` holds, or nothing when it can't be listed now. */
+function names(folder: string) {
+	try {
+		return readdirSync(folder);
+	} catch {
+		return [];
+	}
+}
+
 /** What `path` holds: undefined when it's gone, null when it can't be read now. */
 function contents(path: string): string | null | undefined {
 	try {
@@ -203,7 +212,8 @@ async function takeOver(
 				await remove(guard);
 				return false;
 			}
-			for (let name of readdirSync(folder)) {
+			// Guards of a lock gone for good, which nobody takes over again: left if they can't be listed.
+			for (let name of names(folder)) {
 				if (name.startsWith(guards)) await remove(join(folder, name));
 			}
 			return true;
@@ -396,7 +406,7 @@ export async function clearLeftovers(file: string, probe: StartProbe) {
 	if (typeof lock !== "string") return;
 	let current = guardsOf(file, lock);
 	let name = basename(file);
-	for (let entry of readdirSync(folder)) {
+	for (let entry of names(folder)) {
 		let path = join(folder, entry);
 		if (entry === `${name}.takeover`) {
 			let text = contents(path);
