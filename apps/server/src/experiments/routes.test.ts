@@ -559,6 +559,11 @@ test("a pool machine pairs with its Azure VM's attestation once, ever, even afte
 	let first = raced.find(response => response.status === 200)!;
 	let machine = await context.auth.machines.authenticate((await first.json()).token);
 	expect(machine).toMatchObject({ owner: { kind: "pool" }, label: "pool-vm-1", resourceId: vm });
+	// The scaler's demand names the VM each machine is, so it knows which to retire and delete.
+	let demand = await send(context, "GET", "/api/pool/demand", { cookie: context.alice.cookie });
+	expect((await demand.json()).machines).toEqual([
+		expect.objectContaining({ id: machine.id, label: "pool-vm-1", resourceId: vm }),
+	]);
 	expect(await raced.find(response => response.status === 409)!.json()).toEqual({
 		error: "attestation-in-use",
 	});
