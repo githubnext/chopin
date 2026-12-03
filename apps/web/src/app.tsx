@@ -8,6 +8,12 @@ import { withEarlyRoom } from "./early-start";
 import { HostedApp, HostedFailure, HostedLoading, hostedRoute } from "./hosted";
 import { clearRepositoryCache } from "./repository-cache";
 
+// A document this reader opened before draws its first screen from this browser's copy at once.
+let firstScreen = hostedRoute(location.pathname).page === "document"
+	? import("./first-screen")
+	: undefined;
+void firstScreen?.then(screen => screen.begin(location.pathname), () => {});
+
 let loadHostedLogin = () => import("./hosted-login");
 let HostedLogin = lazy(() => loadHostedLogin().then(module => ({ default: module.HostedLogin })));
 let LocalLogin = lazy(() =>
@@ -31,6 +37,7 @@ export function App() {
 				rememberAvatars([{ login: user.login, avatarUrl: user.avatarUrl }]);
 				withEarlyRoom(early => early.signedIn(user.id));
 			} else withEarlyRoom(early => early.dropEarlyRoom());
+			void firstScreen?.then(screen => screen.signedIn(user?.id), () => {});
 			if (active) setSession(value);
 		}, reason => {
 			withEarlyRoom(early => early.dropEarlyRoom());

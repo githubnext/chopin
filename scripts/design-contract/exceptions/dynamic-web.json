@@ -18,7 +18,7 @@
 				1
 			]
 		],
-		"sourceHash": "254560fa352ed35fac836214cc9706339d689a71b2c19e365146ed81a0d1ab1c"
+		"sourceHash": "8fe658e94a15f2adf5d4a07ab8d1665e701b111e93f0bbcdf37e6878de03154f"
 	},
 	{
 		"file": "apps/web/src/document-rename.tsx",
@@ -558,5 +558,33 @@
 			]
 		],
 		"sourceHash": "95aefcb947eab31ec32ceb8f26897fec7bb4d3e77cd78ba47f52bd33fa600919"
+	},
+	{
+		"file": "apps/web/src/first-screen.ts",
+		"sourceHash": "f11e06902c178214fd2c2f19da79cb76f61f16c16fbf59b274456eddff0bf015",
+		"reason": "The first screen replays, inside its closed shadow root, the attributes the room's own elements carried when the copy was kept (their classes, data attributes and inline custom properties; event handlers dropped) and the page root's class, lang and data attributes (its theme and pointer marks), so the app's own style rules, kept with it, draw the picture as they drew the editor; and it pins the column on the colour the theme had computed behind it then. None is an authored design value: all were produced by this build's tokens and markup, and the picture is shown only on the same build and theme.",
+		"cases": [
+			[
+				"dynamic",
+				"*",
+				"value",
+				"DOM dynamic attribute > root.setAttribute(name) > picture",
+				1
+			],
+			[
+				"dynamic",
+				"*",
+				"value",
+				"DOM dynamic attribute > element.setAttribute(name) > picture",
+				1
+			],
+			[
+				"color",
+				"background-color",
+				"screen.background",
+				"style object > show",
+				1
+			]
+		]
 	}
 ]

@@ -155,7 +155,7 @@ Authorizing a GitHub App (signing in) and installing it on repositories are sepa
 
 The repository picker loads your available repositories for the current browser tab, refreshes stale pages efficiently on search, and clears its cache on logout, account change, or after changing App installations.
 
-Documents you opened are kept in the browser so they reopen at once (see [Documents kept in the browser](storage.md#documents-kept-in-the-browser)). Signing out, or any visit that finds nobody signed in, deletes every one of them; another account signed in to the same browser deletes yours when it opens its first document; and a document the server no longer lets you read is deleted when it refuses you.
+Documents you opened are kept in the browser so they reopen at once (see [Documents kept in the browser](storage.md#documents-kept-in-the-browser)). Signing out, or any visit that finds nobody signed in, deletes every one of them; another account signed in to the same browser deletes yours when it opens its first document; and a document the server no longer lets you read is deleted when it refuses you. A reopened document's first screen shows before the server has looked the document up again, so after losing access you may see your own earlier copy of its top until the server has said so: two lookups, as one asked as the page starts that fails is asked again by the page's own opening. The refusal takes it down.
 
 Two special credential paths work differently from browser sessions:
 

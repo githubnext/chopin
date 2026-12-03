@@ -324,6 +324,33 @@ test("a document refused at its channel address takes its copy with it", async (
 	await expect.poll(async () => (await kept(page)).length).toBe(0);
 });
 
+test("a document refused in one tab is kept again by no other tab", async ({ baseURL, join, page, room, seed }) => {
+	await seed("# Kept\n\nOpen in two tabs.\n");
+	await join("ana");
+	await expect.poll(async () => (await kept(page)).length).toBe(1);
+
+	// Another tab asks for the document and the server refuses it there first.
+	let other = await page.context().newPage();
+	await other.route(
+		"**/api/repositories/*/*/documents/*",
+		route => route.fulfill({ status: 403, json: { error: "forbidden" } }),
+	);
+	await other.goto(testChannelPath(room));
+	await expect.poll(async () => (await kept(page)).length).toBe(0);
+
+	// The first tab has not heard; someone's edit would have it keep the document a moment later.
+	let writer = await join("ben");
+	await content(writer).click();
+	await writer.keyboard.type("Written after the refusal.");
+	await expect.poll(() => readSource(Number(new URL(baseURL!).port), room)).toContain(
+		"Written after the refusal.",
+	);
+	await expect(content(page)).toContainText("Written after the refusal.");
+	await page.waitForTimeout(4_000);
+
+	expect(await kept(page)).toEqual([]);
+});
+
 test("a browser that keeps no site data still opens documents", async ({ join, page, seed }) => {
 	await page.addInitScript(() => {
 		Object.defineProperty(window, "indexedDB", {
