@@ -167,6 +167,9 @@ async function attachPlanner(room: string, forks: boolean) {
 			start(message) {
 				opened.push(message);
 			},
+			// It runs each turn on its own person's AI accounts (`ai-credentials` and `turn-launches`), so
+			// bo's turns on mona's machine run on bo's.
+			ai() {},
 			...(forks
 				? {
 					fork(message: ServerMessageOf<"fork">) {
@@ -256,7 +259,8 @@ for (let forks of [true, false]) {
 		await createChannel(PORT, room);
 		// The machine attaches as mona, who has signed in to Chopin in a browser.
 		let mona = await open(browser, "mona", room);
-		let bo = await open(browser, "bo", room);
+		// A teammate whose own Copilot lists models, which their turns on mona's machine run on.
+		let bo = await open(browser, "copilot-lister-bo", room);
 		let planner = await attachPlanner(room, forks);
 		try {
 			await say(main(mona), "@chopin Main question");

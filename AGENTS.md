@@ -308,8 +308,7 @@ durable.
   a new catalog launch (`onStaleCatalog`, once per launch); a launch that runs models reaches
   the person's accounts as they are when each request is sent. A session's launch is its turn's
   person's only for a client offering `turn-launches` (`#ownOnly` in `link.ts` refuses anyone
-  else's turn on an older one, and `#ownSetup` on one without `ai-credentials` wherever Chopin hands
-  out launches; `plannerRunsPerPerson` is `AgentLink.perPerson`), whose grants then name the person in `payer` (`personId`, an HMAC
+  else's turn on an older one, and `#ownSetup` on one without `ai-credentials`, which runs its machine's own models; `plannerRunsPerPerson` is `AgentLink.perPerson`), whose grants then name the person in `payer` (`personId`, an HMAC
   like `accountId`), and whose `/mcp` calls name the session's launch in `x-chopin-launch`
   (`sessionLaunch`, `mcpCaller`); a Planner's call no live session launch names is made as nobody
   (`HostedCaller.launch.unpaid`). A revision's `DocumentTarget.cause` is only ever what

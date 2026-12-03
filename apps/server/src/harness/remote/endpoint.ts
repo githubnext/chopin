@@ -136,6 +136,8 @@ export type AgentHooks = {
 	maxSilenceMs?: number;
 	/** Hands a client that offered `ai-credentials` what its sessions call models with. */
 	ai?: AgentAi;
+	/** See `LinkOptions.sharedSetup`: a test's, never a deployment's. */
+	sharedSetup?: true;
 	/** How soon a link's catalog launch is prepared again (see `LinkOptions.aiRetryMs`). */
 	aiRetryMs?: number;
 };
@@ -409,6 +411,7 @@ export function agentLink(
 		...(hooks.aiRetryMs === undefined ? {} : { aiRetryMs: hooks.aiRetryMs }),
 		features,
 		identity: { userId, ...(machineId ? { machineId } : {}) },
+		...(hooks.sharedSetup ? { sharedSetup: true as const } : {}),
 		catalogChanged: () => {
 			if (channelId) hooks.catalogChanged?.(channelId, { userId, catalog: link.catalog });
 		},

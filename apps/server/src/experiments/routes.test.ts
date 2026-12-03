@@ -3333,23 +3333,18 @@ test("a Planner's MCP call is made as the person whose live turn launch it carri
 	}
 	// The document's Planner moved to another machine whose client runs only its owner's turns: a
 	// call this machine's token still makes, out of any turn of its own, is nobody's, not the owner's.
-	// Nor is a call of a client that takes no launches, on a Chopin that hands them out, its owner's.
-	for (
-		let link of [
-			{ launchesAi: true, turnLaunches: false, machineId: "another-machine" },
-			{ launchesAi: false, turnLaunches: false, machineId: connection.machine },
-		]
-	) {
-		let detach = attachLink(documentId, link as AgentLink);
-		try {
-			expect((await caller())?.launch?.unpaid).toBe(true);
-		} finally {
-			detach();
-		}
+	let detach = attachLink(
+		documentId,
+		{ launchesAi: true, turnLaunches: false, machineId: "another-machine" } as AgentLink,
+	);
+	try {
+		expect((await caller())?.launch?.unpaid).toBe(true);
+	} finally {
+		detach();
 	}
 });
 
-test("on a Chopin that hands out no AI launches, a Planner's MCP call is its machine owner's, as all its work is", async () => {
+test("a Planner whose client runs its machine's own models, and so only its owner's turns, makes its MCP calls as its owner", async () => {
 	let { alice, documentId, request, pair, runtime, storage, auth } = await setup();
 	let connection = await pair(alice.cookie);
 	let credential = "chopin_p_" + "c".repeat(43);

@@ -185,7 +185,15 @@ function speak(context: Parameters<AgentHandlers["turn"]>[0], id: string, text: 
  */
 async function machine(
 	room: string,
-	options: { steers?: boolean; holdJob?: boolean } = { steers: true },
+	options: {
+		steers?: boolean;
+		holdJob?: boolean;
+		/**
+		 * Runs each turn on its own person's AI accounts (`ai-credentials` and `turn-launches`), so a
+		 * teammate's turns run on it too; without it only its owner's do.
+		 */
+		ownAccounts?: boolean;
+	} = { steers: true },
 ) {
 	let prompts: string[] = [];
 	/** When each prompt in `prompts` reached the machine. */
@@ -198,6 +206,7 @@ async function machine(
 	let arrived = Promise.withResolvers<void>();
 	let released = Promise.withResolvers<void>();
 	let handlers: AgentHandlers = {
+		...(options.ownAccounts ? { ai() {} } : {}),
 		async turn(context) {
 			// Chopin's own upkeep of the document runs through the same Planner; it is not a message.
 			// With `holdJob` the first one works until it is stopped, as a slow title would.
@@ -506,7 +515,7 @@ test("a reply in a thread from someone with no AI account is refused where only 
 test("a Retry refused because its sender no longer has an AI account keeps the failed reply, says why and points to AI accounts", async ({ browser, page }) => {
 	test.setTimeout(120_000);
 	let room = await open(page);
-	let planner = await machine(room);
+	let planner = await machine(room, { steers: true, ownAccounts: true });
 	let other = await teammate(browser, room, "no-copilot-ana");
 	let key = `${ORIGIN}/api/ai/credentials/openai`;
 	try {
@@ -731,31 +740,59 @@ test("chopin's note only one person sees stays at its own time, above what is sa
 	expect(noteFirst).toBe(true);
 });
 
-test("two people steer one turn: each message is in both Chats at once and the turn reads both, in the order they were sent", async ({ browser, page }) => {
+test("two people during one turn: the teammate's message is in both Chats at once, never reaches the turn that runs on another's accounts, and starts a turn of its own on theirs", async ({ browser, page }) => {
 	test.setTimeout(120_000);
 	let room = await open(page);
-	let planner = await machine(room);
-	let other = await teammate(browser, room, "hubot");
+	let planner = await machine(room, { steers: true, ownAccounts: true });
+	// A teammate whose own Copilot lists models, which their turn runs on.
+	let other = await teammate(browser, room, "copilot-lister-hubot");
 	try {
 		await say(page, "outline the plan");
 		await expect(READING(page)).toBeVisible();
 		await expect(READING(other)).toBeVisible();
 
 		await say(other, "keep it short");
-		// In both Chats at once, from the teammate, with nothing waiting on either.
+		// In both Chats at once, from the teammate, waiting in line rather than given to mona's turn.
 		for (let view of [page, other]) {
 			await expect(message(view, "keep it short")).toHaveCount(1);
 			await expect(message(view, "keep it short").locator("[data-chat-failed]")).toHaveCount(0);
-			await expect(chat(view).locator('[data-chat-state="queued"]')).toHaveCount(0);
 		}
-		await expect(chat(page).getByText("hubot", { exact: true }).first()).toBeVisible();
-
-		await expect(nextStep(page, "keep it short")).toHaveCount(1);
-		expect(planner.steered).toEqual(["@hubot: keep it short"]);
+		let waiting = message(other, "keep it short");
+		await expect(waiting.locator('[data-chat-queued="waiting"] [aria-hidden]')).toHaveText(
+			"Queued 1st in line",
+		);
+		await page.waitForTimeout(500);
+		expect(planner.steered).toEqual([]);
 		expect(planner.prompts).toHaveLength(1);
-		await expect(nextStep(other, "keep it short")).toHaveCount(1);
+
+		// Mona's turn ends; the teammate's message starts a turn of its own.
+		planner.release();
+		await expect.poll(() => planner.prompts.length).toBe(2);
+		expect(planner.prompts[1]).toContain("keep it short");
+		await expect(waiting.locator('[data-chat-queued="started"]')).toContainText("Started");
+		expect(planner.steered).toEqual([]);
 		await expect(chat(page).getByRole("button", { name: "Stop generating" })).toHaveCount(0);
-		await expect(chat(other).getByRole("button", { name: "Stop generating" })).toHaveCount(0);
+	} finally {
+		await planner.client.detach();
+	}
+});
+
+test("on a machine whose Planner runs its own models, a teammate's message starts nothing, and says why in their name", async ({ browser, page }) => {
+	test.setTimeout(120_000);
+	let room = await open(page);
+	let planner = await machine(room);
+	let other = await teammate(browser, room, "hubot");
+	try {
+		await say(other, "keep it short");
+		await expect(chat(other).locator('[data-slot="error-state"]')).toContainText(
+			"@hubot, this machine's Planner needs an update to run your turn on your own account, so it "
+				+ "didn't start. Its owner can update it, or you can run it on your own machine.",
+		);
+		expect(planner.prompts).toEqual([]);
+		// The machine's owner's own turn runs on it as ever.
+		await say(page, "outline the plan");
+		await expect(READING(page)).toBeVisible();
+		expect(planner.prompts).toHaveLength(1);
 	} finally {
 		await planner.client.detach();
 	}

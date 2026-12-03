@@ -1535,7 +1535,7 @@ for (
 	});
 }
 
-test("keeps the choice across a reload and shows it live to a second person", async ({ browser }) => {
+test("keeps the choice across a reload and shows it live in the person's other tab", async ({ browser }) => {
 	test.setTimeout(120_000);
 	let room = await newRoom();
 	let page = await open(browser, HANDLE, room, DESKTOP);
@@ -1552,18 +1552,19 @@ test("keeps the choice across a reload and shows it live to a second person", as
 	await ready(page);
 	await expect(trigger(page)).toHaveAccessibleName("Model: Large, reasoning high");
 
-	// Another person opening the document sees the document's choice, not a default of their own.
-	let teammate = await open(browser, "ana", room, DESKTOP);
-	await expect(trigger(teammate)).toHaveAccessibleName("Model: Large, reasoning high");
-	await openPicker(teammate);
-	await expect(option(teammate, "Large")).toHaveAttribute("aria-selected", "true");
-	await expect(level(teammate, "high")).toHaveAttribute("aria-checked", "true");
-	await teammate.keyboard.press("Escape");
+	// The person's other tab sees the document's choice too, live. (The machine's list is its
+	// person's alone: a teammate is shown their own accounts' models, as the test after this says.)
+	let elsewhere = await open(browser, HANDLE, room, DESKTOP);
+	await expect(trigger(elsewhere)).toHaveAccessibleName("Model: Large, reasoning high");
+	await openPicker(elsewhere);
+	await expect(option(elsewhere, "Large")).toHaveAttribute("aria-selected", "true");
+	await expect(level(elsewhere, "high")).toHaveAttribute("aria-checked", "true");
+	await elsewhere.keyboard.press("Escape");
 
-	// Their change reaches the first person without a reload, and the next turn runs it.
-	await openPicker(teammate);
-	await option(teammate, "Deep").click();
-	await expect(trigger(teammate)).toHaveAccessibleName("Model: Deep, reasoning high");
+	// A change there reaches this tab without a reload, and the next turn runs it.
+	await openPicker(elsewhere);
+	await option(elsewhere, "Deep").click();
+	await expect(trigger(elsewhere)).toHaveAccessibleName("Model: Deep, reasoning high");
 	await expect(trigger(page)).toHaveAccessibleName("Model: Deep, reasoning high");
 	await ask(page, "as the room chose", 1);
 	expect(turnFor(asked, "as the room chose")).toMatchObject({
@@ -1577,8 +1578,37 @@ test("keeps the choice across a reload and shows it live to a second person", as
 	await openPicker(page);
 	await expect(levels(page)).toHaveCount(0);
 	await page.keyboard.press("Escape");
-	await expect(trigger(teammate)).toHaveAccessibleName("Model: Small");
+	await expect(trigger(elsewhere)).toHaveAccessibleName("Model: Small");
 	await client.detach();
+});
+
+test("shows a teammate the models of their own accounts, never the machine's list, and a choice from them is the document's for everyone", async ({ browser }) => {
+	test.setTimeout(120_000);
+	let room = await newRoom();
+	let page = await open(browser, HANDLE, room, DESKTOP);
+	let { client } = await attachClient(room, CATALOG);
+	await expect(trigger(page)).toHaveAccessibleName("Model: Small");
+	// A teammate whose own Copilot lists its models: their turns run on those, so it is those they
+	// choose from.
+	let teammate = await open(
+		browser,
+		`copilot-lister-${crypto.randomUUID().slice(0, 8)}`,
+		room,
+		DESKTOP,
+	);
+	await openPicker(teammate);
+	await expect(option(teammate, "E2E Large")).toBeVisible();
+	await expect(option(teammate, "E2E Own")).toBeVisible();
+	for (let machines of ["Large", "Small", "Deep"]) {
+		await expect(option(teammate, machines)).toHaveCount(0);
+	}
+	// What they choose is the document's: the machine's own person is told of it too, and, their
+	// machine not offering it, that it isn't one of theirs.
+	await option(teammate, "E2E Own").click();
+	await expect(trigger(teammate)).toHaveAccessibleName(/^Model: E2E Own/);
+	await expect(notice(page)).toContainText("E2E Own");
+	await client.detach();
+	await teammate.context().close();
 });
 
 test("keeps a model chosen while it was the default when the client's default moves", async ({ browser }) => {
@@ -1597,10 +1627,10 @@ test("keeps a model chosen while it was the default when the client's default mo
 	await expect(option(page, "Large")).not.toContainText("Default");
 	await expect(option(page, "Small")).toHaveAttribute("aria-selected", "true");
 	await page.keyboard.press("Escape");
-	// The document's choice stands, for a person who opens it now too, with nothing said as lost.
+	// The document's choice stands, in a tab the person opens now too, with nothing said as lost.
 	await expect(trigger(page)).toHaveAccessibleName("Model: Small");
-	let teammate = await open(browser, "ana", room, DESKTOP);
-	await expect(trigger(teammate)).toHaveAccessibleName("Model: Small");
+	let elsewhere = await open(browser, HANDLE, room, DESKTOP);
+	await expect(trigger(elsewhere)).toHaveAccessibleName("Model: Small");
 	await expect(chat(page).getByText("no longer available")).toHaveCount(0);
 	await ask(page, "after the default moved", 1);
 	expect(turnFor(asked, "after the default moved").model).toBe("acme/small");
@@ -1737,9 +1767,10 @@ test("keeps each document's own model and level across switching documents, the 
 	await page.reload();
 	await ready(page);
 	await expect(trigger(page)).toHaveAccessibleName(FIRST);
-	let teammate = await open(browser, "ana", second, DESKTOP);
-	await expect(trigger(teammate)).toHaveAccessibleName(SECOND);
-	await ask(teammate, "after the restart", 1);
+	// The person's other tab: the machine's list is theirs alone, so it is theirs that shows it.
+	let elsewhere = await open(browser, HANDLE, second, DESKTOP);
+	await expect(trigger(elsewhere)).toHaveAccessibleName(SECOND);
+	await ask(elsewhere, "after the restart", 1);
 	expect(turnFor(clients[1]!.asked, "after the restart")).toMatchObject({
 		model: "beta/deep",
 		thinkingLevel: "medium",
@@ -1813,7 +1844,8 @@ test("says a saved choice has gone once a turn fell back for a client that offer
 	test.setTimeout(180_000);
 	let room = await newRoom();
 	let page = await open(browser, HANDLE, room, DESKTOP);
-	let teammate = await open(browser, "ana", room, DESKTOP);
+	// The person's other tab: the machine's list is theirs alone, so it is theirs that shows it.
+	let elsewhere = await open(browser, HANDLE, room, DESKTOP);
 	let readerContext = await browser.newContext(DESKTOP);
 	let reader = await readerContext.newPage();
 	await authenticate(reader, `score-reader-${room.slice(0, 8)}`, ORIGIN);
@@ -1826,15 +1858,17 @@ test("says a saved choice has gone once a turn fell back for a client that offer
 	await openPicker(page);
 	await level(page, "high").click();
 	await page.keyboard.press("Escape");
-	await expect(trigger(teammate)).toHaveAccessibleName("Model: Large, reasoning high");
+	await expect(trigger(elsewhere)).toHaveAccessibleName("Model: Large, reasoning high");
 	let gone = "Large is no longer available, so chopin used its default model.";
 
 	// Nobody is attached: the choice is neither gone nor honored, and nothing says it has gone.
 	await first.client.detach();
-	// The list is now the one from last time, marked as such, to this person alone.
+	// The list is now the one from last time, marked as such, to this person alone (in both their
+	// tabs), and to nobody else.
 	await expect(liveTrigger(page)).toHaveCount(0);
 	await expect(keptTrigger(page)).toBeVisible();
-	await expect(trigger(teammate)).toHaveCount(0);
+	await expect(keptTrigger(elsewhere)).toBeVisible();
+	await expect(trigger(reader)).toHaveCount(0);
 	await expect(notice(page).filter({ hasText: gone })).toHaveCount(0);
 
 	// A client that offers the catalog and has yet to report is the same: nothing is said yet.
@@ -1843,7 +1877,7 @@ test("says a saved choice has gone once a turn fell back for a client that offer
 	await page.waitForTimeout(500);
 	await expect(liveTrigger(page)).toHaveCount(0);
 	await expect(notice(page).filter({ hasText: gone })).toHaveCount(0);
-	await expect(notice(teammate).filter({ hasText: gone })).toHaveCount(0);
+	await expect(notice(elsewhere).filter({ hasText: gone })).toHaveCount(0);
 
 	// A turn runs the client's default and Chat records why once, including after a reload.
 	// The composer's duplicate notice goes; the reader has no composer notice either.
@@ -1852,7 +1886,7 @@ test("says a saved choice has gone once a turn fell back for a client that offer
 	expect(turnFor(silent.asked, "while it never reports").thinkingLevel).toBeUndefined();
 	await expect(chat(page).getByText(gone, { exact: true })).toHaveCount(1);
 	await expect(notice(page).filter({ hasText: gone })).toHaveCount(0);
-	await expect(notice(teammate).filter({ hasText: gone })).toHaveCount(0);
+	await expect(notice(elsewhere).filter({ hasText: gone })).toHaveCount(0);
 	await expect(trigger(page)).toHaveCount(0);
 	await expect(trigger(reader)).toHaveCount(0);
 	await expect(notice(reader).filter({ hasText: "no longer available" })).toHaveCount(0);
@@ -1866,7 +1900,7 @@ test("says a saved choice has gone once a turn fell back for a client that offer
 	silent.client.report(CATALOG);
 	await expect(trigger(page)).toHaveAccessibleName("Model: Large, reasoning high");
 	await expect(notice(page).filter({ hasText: gone })).toHaveCount(0);
-	await expect(notice(teammate).filter({ hasText: gone })).toHaveCount(0);
+	await expect(notice(elsewhere).filter({ hasText: gone })).toHaveCount(0);
 	await ask(page, "once it reports", 2);
 	expect(turnFor(silent.asked, "once it reports")).toMatchObject({
 		model: "acme/large",
@@ -1890,7 +1924,8 @@ test("keeps a saved choice's notice until Chat records the fallback when the cli
 	test.setTimeout(180_000);
 	let room = await newRoom();
 	let page = await open(browser, HANDLE, room, DESKTOP);
-	let teammate = await open(browser, "ana", room, DESKTOP);
+	// The person's other tab: the machine's list is theirs alone, so it is theirs that shows it.
+	let elsewhere = await open(browser, HANDLE, room, DESKTOP);
 	let readerContext = await browser.newContext(DESKTOP);
 	let reader = await readerContext.newPage();
 	await authenticate(reader, `score-reader-${room.slice(0, 8)}`, ORIGIN);
@@ -1904,7 +1939,7 @@ test("keeps a saved choice's notice until Chat records the fallback when the cli
 	await level(page, "high").click();
 	await page.keyboard.press("Escape");
 	await expect(trigger(page)).toHaveAccessibleName("Model: Large, reasoning high");
-	await expect(trigger(teammate)).toHaveAccessibleName("Model: Large, reasoning high");
+	await expect(trigger(elsewhere)).toHaveAccessibleName("Model: Large, reasoning high");
 	await expect(notice(page).filter({ hasText: "no longer available" })).toHaveCount(0);
 	let gone = "Large is no longer available, so chopin used its default model.";
 
@@ -1912,9 +1947,9 @@ test("keeps a saved choice's notice until Chat records the fallback when the cli
 	// everyone who can write, before any turn. Somebody who can only read sees neither.
 	client.report({ models: { available: [] } });
 	await expect(trigger(page)).toHaveCount(0);
-	await expect(trigger(teammate)).toHaveCount(0);
+	await expect(trigger(elsewhere)).toHaveCount(0);
 	await expect(notice(page).filter({ hasText: gone })).toBeVisible();
-	await expect(notice(teammate).filter({ hasText: gone })).toBeVisible();
+	await expect(notice(elsewhere).filter({ hasText: gone })).toBeVisible();
 	await expect(trigger(reader)).toHaveCount(0);
 	await expect(notice(reader).filter({ hasText: "no longer available" })).toHaveCount(0);
 	await shoot(chat(page), "model-picker-withdrawn-desktop");
@@ -1937,7 +1972,7 @@ test("keeps a saved choice's notice until Chat records the fallback when the cli
 	await expect(notice(page).filter({ hasText: gone })).toHaveCount(0);
 	let older = await attachClient(room);
 	await expect(notice(page).filter({ hasText: gone })).toHaveCount(0);
-	await expect(notice(teammate).filter({ hasText: gone })).toHaveCount(0);
+	await expect(notice(elsewhere).filter({ hasText: gone })).toHaveCount(0);
 	await expect(trigger(page)).toHaveCount(0);
 	await ask(page, "with an older client", 2);
 	expect(turnFor(older.asked, "with an older client").model).toBeUndefined();
@@ -1949,7 +1984,7 @@ test("keeps a saved choice's notice until Chat records the fallback when the cli
 	let back = await attachClient(room, CATALOG);
 	await expect(trigger(page)).toHaveAccessibleName("Model: Large, reasoning high");
 	await expect(notice(page).filter({ hasText: gone })).toHaveCount(0);
-	await expect(notice(teammate).filter({ hasText: gone })).toHaveCount(0);
+	await expect(notice(elsewhere).filter({ hasText: gone })).toHaveCount(0);
 	await ask(page, "restored", 3);
 	expect(turnFor(back.asked, "restored")).toMatchObject({
 		model: "acme/large",
@@ -1993,7 +2028,8 @@ test("says the default ran when a turn cannot read the document's model choice, 
 	test.setTimeout(120_000);
 	let room = await newRoom();
 	let page = await open(browser, HANDLE, room, DESKTOP);
-	let teammate = await open(browser, "ana", room, DESKTOP);
+	// The person's other tab: the machine's list is theirs alone, so it is theirs that shows it.
+	let elsewhere = await open(browser, HANDLE, room, DESKTOP);
 	let { client, asked } = await attachClient(room, CATALOG);
 	await expect(trigger(page)).toBeVisible();
 	await openPicker(page);
@@ -2002,7 +2038,7 @@ test("says the default ran when a turn cannot read the document's model choice, 
 	await level(page, "high").click();
 	await page.keyboard.press("Escape");
 	await expect(trigger(page)).toHaveAccessibleName("Model: Large, reasoning high");
-	await expect(trigger(teammate)).toHaveAccessibleName("Model: Large, reasoning high");
+	await expect(trigger(elsewhere)).toHaveAccessibleName("Model: Large, reasoning high");
 
 	// The server cannot read the stored choice: the turn runs the client's default, never silently.
 	let unread = "This document's model choice couldn't be read, so chopin used its default model.";
@@ -2013,7 +2049,7 @@ test("says the default ran when a turn cannot read the document's model choice, 
 		expect(turnFor(asked, "while it cannot be read").thinkingLevel).toBeUndefined();
 		// Every composer says so in its notice, and Chat says it once on the turn.
 		await expect(notice(page).filter({ hasText: unread })).toBeVisible();
-		await expect(notice(teammate).filter({ hasText: unread })).toBeVisible();
+		await expect(notice(elsewhere).filter({ hasText: unread })).toBeVisible();
 		await expect(chat(page).getByText(unread, { exact: true })).toHaveCount(2);
 		await shoot(chat(page), "model-picker-unreadable-desktop");
 	} finally {
@@ -2027,7 +2063,7 @@ test("says the default ran when a turn cannot read the document's model choice, 
 		thinkingLevel: "high",
 	});
 	await expect(notice(page).filter({ hasText: unread })).toHaveCount(0);
-	await expect(notice(teammate).filter({ hasText: unread })).toHaveCount(0);
+	await expect(notice(elsewhere).filter({ hasText: unread })).toHaveCount(0);
 	await expect(chat(page).getByText(unread, { exact: true })).toHaveCount(1);
 	await expect(trigger(page)).toHaveAccessibleName("Model: Large, reasoning high");
 	await client.detach();

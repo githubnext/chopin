@@ -1923,8 +1923,9 @@ test("a teammate's Planner finishes its reply after its machine stops being shar
 	let room = await remoteServer();
 	let owner = await open(browser, "mona", room, DESKTOP);
 	let studio = await machine(owner, "studio", true);
-	let page = await open(browser, "hubot", room, DESKTOP);
-	await createdBy(room, "hubot");
+	// A teammate whose own Copilot lists models: on studio, their turns run on those.
+	let page = await open(browser, "copilot-lister-hubot", room, DESKTOP);
+	await createdBy(room, "copilot-lister-hubot");
 	await owner.goto(`${ORIGIN}/machines`);
 	let sharing = owner.getByRole("switch", { name: "Share studio with teammates" });
 	await sharing.click();
@@ -1935,7 +1936,9 @@ test("a teammate's Planner finishes its reply after its machine stops being shar
 	expect((await studio.poll([])).planners).toHaveLength(1);
 	let replying = Promise.withResolvers<void>();
 	let started = Promise.withResolvers<void>();
+	// A backend that runs each turn on its own person's AI accounts, as one serving teammates must.
 	let link = await studio.backend(room, {
+		ai() {},
 		async turn() {
 			started.resolve();
 			await replying.promise;
@@ -3174,7 +3177,7 @@ const NOT_YET = "These are the models from last time, until the machine lists it
 const LOADING_AGAIN =
 	"These are the models from last time. The machine's current list is still loading.";
 
-test("the models listed last time show at once while the machine has yet to list them again, marked, to their own account alone, and the machine's list takes their place", async ({ browser }) => {
+test("the models listed last time show at once while the machine has yet to list them again, marked, to their own account alone, and the machine's list, its person's alone, takes their place", async ({ browser }) => {
 	test.setTimeout(150_000);
 	let room = await remoteServer();
 	let page = await open(browser, "mona", room, DESKTOP);
@@ -3223,22 +3226,21 @@ test("the models listed last time show at once while the machine has yet to list
 	await expect(lastKnownPill(teammate)).toHaveCount(0);
 
 	// The Planner comes back and has yet to list its models: the old list is still mona's, marked as
-	// loading, and the teammate waits for the machine's.
+	// loading. The machine is mona's alone, so the teammate is never shown its list either: theirs is
+	// their own accounts' (none Chopin can list here).
 	let late = await studio.backend(room, undefined, { capabilities: MODELS, silent: true });
 	await expect(kept).toHaveAccessibleName(`Model: Small. ${LOADING_AGAIN}`);
 	await expect(kept).toHaveAttribute("aria-busy", "true");
-	await expect(waitingPill(teammate)).toBeVisible();
 
-	// It lists them: they take the place of the old list, unmarked, for both, and a pick is saved.
+	// It lists them: they take the place of mona's old list, unmarked, and a pick is saved.
 	late.report(MODELS);
-	for (let viewer of [page, teammate]) {
-		await expect(modelPill(viewer)).toHaveAccessibleName("Model: Small");
-		await expect(modelPill(viewer)).not.toHaveAttribute("data-last-known");
-	}
+	await expect(modelPill(page)).toHaveAccessibleName("Model: Small");
+	await expect(modelPill(page)).not.toHaveAttribute("data-last-known");
 	await modelPill(page).click();
 	await dialog.getByRole("option", { name: /^Large/ }).click();
 	await expect(modelPill(page)).toHaveAccessibleName("Model: Large");
-	await expect(modelPill(teammate)).toHaveAccessibleName("Model: Large");
+	await expect(modelPill(teammate)).toHaveCount(0);
+	await expect(lastKnownPill(teammate)).toHaveCount(0);
 	await late.detach();
 });
 
