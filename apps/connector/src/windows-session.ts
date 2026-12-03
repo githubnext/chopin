@@ -1,19 +1,8 @@
 import { type ChildProcess, execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import {
-	closeSync,
-	fsyncSync,
-	linkSync,
-	mkdirSync,
-	openSync,
-	readdirSync,
-	readFileSync,
-	renameSync,
-	rmSync,
-	writeFileSync,
-	writeSync,
-} from "node:fs";
-import { basename, dirname, join, win32 } from "node:path";
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { join, win32 } from "node:path";
+import { holdLock, writeWhole } from "./file-lock";
 import { holds, processStart, type StartProbe } from "./workspace";
 
 /**
@@ -91,17 +80,6 @@ function sessionsFolder(state: string) {
 
 function controlFolder(state: string, id: string) {
 	return join(state, "windows", "control", id);
-}
-
-/** Writes `text` to `path` and onto the disk, so a machine stopped later still reads it whole. */
-function writeWhole(path: string, text: string) {
-	let handle = openSync(path, "w");
-	try {
-		writeSync(handle, text);
-		fsyncSync(handle);
-	} finally {
-		closeSync(handle);
-	}
 }
 
 function writeRecord(state: string, record: SessionRecord) {
@@ -396,144 +374,20 @@ export type WindowsSessions = ReturnType<typeof windowsSessions>;
 /** How long a provision or a sweep waits while another chopin holds the provision lock. */
 const LOCK_WAIT_MS = 10 * SESSION_STEP_MS;
 
-/** How often a lock found held is checked again while it is waited for. */
-const LOCK_CHECK_MS = 5_000;
-
-/** The provision locks this process takes, each by one provision or sweep at a time. */
-const locking = new Map<string, Promise<unknown>>();
-
-/** What this process's locks and takeovers under way hold: any other naming it was left behind. */
-const live = new Set<string>();
-
 /**
  * Hold the provision lock of `state` while `f` runs: in this process one caller at a time, and
- * across chopins a file made whole, naming its holder, and taken over when that holder has died.
+ * across chopins a lock file (see `file-lock.ts`), taken over when its holder has died.
  */
 export function withProvisionLock<T>(
 	state: string,
 	probe: StartProbe,
 	f: () => Promise<T>,
 ): Promise<T> {
-	let file = join(state, "windows", "provision.lock");
-	let turn = (locking.get(file) ?? Promise.resolve()).then(() =>
-		holdLock(file, answering(probe), f)
-	);
-	locking.set(file, turn.catch(() => {}));
-	return turn;
-}
-
-/** What `path` holds: undefined when it's gone, null when it can't be read now. */
-function contents(path: string): string | null | undefined {
-	try {
-		return readFileSync(path, "utf8");
-	} catch (error) {
-		return (error as NodeJS.ErrnoException).code === "ENOENT" ? undefined : null;
-	}
-}
-
-function remove(path: string) {
-	try {
-		rmSync(path, { force: true });
-	} catch { /* Left behind: once this process no longer holds it, it is taken over. */ }
-}
-
-/**
- * Whether the holder `text` names has died: its process is gone, or its number is another's, which
- * started after the lock was made. One whose start can't be read is held. One naming this process is
- * held only while this process still holds or takes it. A lock is written whole before it is made,
- * so one that doesn't name a holder was never one, as when a machine stopped as it was made.
- */
-async function abandoned(text: string, probe: StartProbe) {
-	let held: Record<string, unknown>;
-	try {
-		held = JSON.parse(text);
-	} catch {
-		return true;
-	}
-	if (!Number.isSafeInteger(held?.pid) || (held.pid as number) <= 0) return true;
-	if (held.pid === process.pid) return !live.has(text);
-	return !await holds(held, probe);
-}
-
-/**
- * Holds the lock at `file` while `f` runs. A lock is a file written whole and then linked, so nobody
- * reads one half made, and what it holds is never held by another. A lock whose holder died is taken
- * over through guards of its own, `<file>.takeover-<lock>-1`, `-2`, …, each made once and removed only
- * by the chopin that made it, once that lock is gone for good: two chopins never both take one lock
- * over, nor does one remove a lock another took meanwhile, and one that died taking it over stops
- * nobody. Letting go removes the lock only while it is this one's.
- */
-async function holdLock<T>(file: string, probe: StartProbe, f: () => Promise<T>): Promise<T> {
-	let folder = dirname(file);
-	mkdirSync(folder, { recursive: true });
-	let mine = JSON.stringify({
-		pid: process.pid,
-		started: Date.now(),
-		nonce: randomBytes(8).toString("hex"),
-	});
-	let holder = `${file}-${process.pid}-${randomBytes(4).toString("hex")}`;
-	// Whether `seen` was taken over, by this chopin or another; false while another takes it over.
-	let takeOver = async (seen: string) => {
-		let guards = `${basename(file)}.takeover-${
-			createHash("sha256").update(seen).digest("hex").slice(0, 16)
-		}-`;
-		for (let k = 1;; k++) {
-			let guard = join(folder, `${guards}${k}`);
-			try {
-				linkSync(holder, guard);
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-				let taker = contents(guard);
-				if (taker === undefined) return true;
-				if (taker !== null && await abandoned(taker, probe)) continue;
-				return false;
-			}
-			if (contents(file) === seen) remove(file);
-			if (contents(file) === seen) {
-				// Windows won't let it go yet: another may take it over meanwhile, and this one later.
-				remove(guard);
-				return false;
-			}
-			// Only once `seen` is gone, never to return: until then a guard says who may take it over.
-			for (let name of readdirSync(folder)) {
-				if (name.startsWith(guards)) remove(join(folder, name));
-			}
-			return true;
-		}
-	};
-	live.add(mine);
-	try {
-		writeWhole(holder, mine);
-		let deadline = Date.now() + LOCK_WAIT_MS;
-		let held: { seen: string; at: number } | undefined;
-		for (let wait = 50;; wait = Math.min(wait * 2, 1000)) {
-			try {
-				linkSync(holder, file);
-				break;
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-			}
-			let seen = contents(file);
-			let checked = held !== undefined && held.seen === seen
-				&& Date.now() - held.at < LOCK_CHECK_MS;
-			if (typeof seen === "string" && !checked) {
-				if (!await abandoned(seen, probe)) held = { seen, at: Date.now() };
-				else if (await takeOver(seen)) continue;
-			}
-			if (Date.now() > deadline) {
-				throw new SessionFailed("Another chopin has held the session lock for too long.");
-			}
-			await new Promise(resolve => setTimeout(resolve, wait));
-		}
-		try {
-			return await f();
-		} finally {
-			if (contents(file) === mine) remove(file);
-		}
-	} finally {
-		live.delete(mine);
-		remove(holder);
-	}
+	return holdLock(join(state, "windows", "provision.lock"), {
+		probe,
+		waitMs: LOCK_WAIT_MS,
+		tooLong: () => new SessionFailed("Another chopin has held the session lock for too long."),
+	}, f);
 }
 
 /** An agent account Windows recorded for a caller: its name, SID and the app it was made for. */
@@ -595,7 +449,7 @@ export async function recordedAgentUsers(read = execText): Promise<AgentUser[]> 
  * (a chopin died inside provision, or stopped waiting for one Windows made anyway). It holds the provision
  * lock throughout, so no session is being made meanwhile, and every one made is named in its record.
  * Nothing is ended on what can't be told: a record whose chopin may still run (its start can't be
- * read, or wasn't recorded) is kept, and while any record can't be read, accounts no record names
+ * read) is kept, and while any record can't be read, accounts no record names
  * wait for the next sweep, as it may name one. Accounts of other apps are never touched. Says which
  * accounts it ended: those Windows deprovisioned, or said were gone.
  */
@@ -630,7 +484,8 @@ export async function sweepSessions(options: {
 			let named = new Set(records.flatMap(record => record.agentUserName ?? []));
 			let ended: string[] = [];
 			for (let record of records) {
-				if (await holds({ pid: record.owner, processStart: record.ownerStart }, probe)) continue;
+				let owner = { pid: record.owner, processStart: record.ownerStart, started: record.at };
+				if (await holds(owner, probe)) continue;
 				// Its account, unless it is gone: Windows may give a deleted account's name, and so
 				// its id, to an account it makes later, which has a SID of its own.
 				let account = record.agentUserSid === undefined
