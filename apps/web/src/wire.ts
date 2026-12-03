@@ -249,7 +249,10 @@ export class Wire {
 	 * where it stands now. Frames stay held until `release`.
 	 */
 	adopt(callbacks: WireCallbacks): void {
-		this.#options = { ...this.#options, ...callbacks };
+		let target: WireTarget = "sidebar" in this.#options
+			? { sidebar: true }
+			: { channelId: this.#options.channelId };
+		this.#options = { ...target, ...callbacks };
 		callbacks.onStatus?.(this.status);
 	}
 
@@ -341,6 +344,7 @@ export class Wire {
 		this.#attempts = 0;
 		let previous = this.#socket;
 		this.#socket = undefined;
+		this.#ended();
 		this.#abandon("connection restarted");
 		previous?.close();
 		this.#connect();
@@ -393,14 +397,12 @@ export class Wire {
 			if (this.#socket !== socket) return;
 			this.#socket = undefined;
 			this.#serverOffset = undefined;
-			// An open asked ahead and never taken is for this connection alone: what arrived after
-			// its reply goes to the listeners now, before they hear of the loss.
-			this.#early = undefined;
-			this.#drain();
+			let deletion = this.#ended();
+			if (this.#terminal) return;
 			let loss = lossOf(event.code, this.#announced);
 			this.#announced = false;
-			if (loss === "deleted") {
-				this.#deleted();
+			if (deletion || loss === "deleted") {
+				this.#deleted(deletion?.by);
 				return;
 			}
 			this.#lostAt ??= Date.now();
@@ -454,6 +456,7 @@ export class Wire {
 	 * restart is quiet, and after that the ordinary ladder goes on from where it was.
 	 */
 	#restart(): void {
+		if (this.#disposed || this.#terminal) return;
 		this.#attempts++;
 		this.#timer = setTimeout(() => {
 			this.#timer = undefined;
@@ -540,6 +543,25 @@ export class Wire {
 		}
 		this.#queue.push(frame);
 		this.#drain();
+	}
+
+	/**
+	 * The connection is gone. An open asked ahead on it is for it alone, so nobody takes it now.
+	 * What arrived on it goes to the listeners before they hear of the loss; unless they have not
+	 * been released to yet, in which case nobody has heard anything from it and it goes with it,
+	 * but for a deletion it said, which is returned.
+	 */
+	#ended(): { by?: string } | undefined {
+		this.#early = undefined;
+		if (!this.#held) {
+			this.#drain();
+			return undefined;
+		}
+		let deleted = this.#queue.find(frame => frame.kind === "session:deleted");
+		this.#queue.length = 0;
+		if (!deleted) return undefined;
+		let by = (deleted as Partial<Session.Deleted>).by;
+		return typeof by === "string" ? { by } : {};
 	}
 
 	/** Hand queued frames to the listeners, in order, up to whatever still holds them. */
