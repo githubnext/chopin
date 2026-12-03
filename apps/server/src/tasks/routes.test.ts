@@ -22,6 +22,7 @@ import { POOL_OWNER } from "../experiments/connections";
 import { noCapableMessage } from "../experiments/routes";
 import { MACHINE_LOST } from "./build-reasons";
 import { CONNECTOR_CAPABILITIES_HEADER, POOL_CHOICE } from "@chopin/protocol/connector";
+import type { RepositoryStores } from "../machine-store/repositories";
 import type { GitHubApp } from "../github/app";
 import { machineUser } from "../storage/model";
 import { PROVIDER_SECRETS, providerWordsWithSecrets } from "../chat/provider-secrets.test-fixtures";
@@ -312,6 +313,8 @@ async function setup(
 		planStateChecking?: (channelId: string, revision: number) => boolean;
 		/** The GitHub App, which reads a repository for the pool. */
 		app?: GitHubApp;
+		/** Launches' logins to their repositories' databases, as a fake ends them. */
+		repositoryStores?: Pick<RepositoryStores, "endSlot" | "withdrawn">;
 	} = {},
 ) {
 	let context = await openPlan("# Launcher plan\n");
@@ -409,6 +412,9 @@ async function setup(
 			context: async () => ({ source: "# Launcher plan", revision: 0 }),
 			implementations: () => implementations,
 			...(options.app ? { app: options.app } : {}),
+			...(options.repositoryStores
+				? { repositoryStores: options.repositoryStores as RepositoryStores }
+				: {}),
 		});
 		experiments = current;
 		implementations = registerImplementationRoutes(router, auth, {
@@ -4438,6 +4444,51 @@ test("a pool machine that is lost hands back the build it hadn't claimed, and en
 		context.experiments.connections.revoke(second.connectionId);
 		let ended = await settled(context, build => build.state === "failed");
 		expect(ended).toMatchObject({ id: built.id, state: "failed", error: MACHINE_LOST });
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
+test("a lost pool machine's build goes back in line only once its copy there is ended", async () => {
+	// The database server is out of reach at first: the build's login there can't be ended.
+	let ends = 0;
+	let reachable = false;
+	let context = await setup({
+		github: { commits: new Set() },
+		app: readerApp,
+		repositoryStores: {
+			endSlot: async () => {
+				ends++;
+				if (!reachable) throw new Error("the database server is out of reach");
+			},
+			withdrawn: async () => {},
+		},
+	});
+	try {
+		await context.storage.users.put({
+			id: "U_test",
+			login: "test",
+			avatarUrl: "",
+			now: context.now,
+		});
+		let first = await poolMachine(context, "pool-1");
+		let built = await (await context.call(context.path, review)).json();
+		expect((await tool(context, first.token, "wait_for_work")).id).toBe(built.id);
+		context.experiments.connections.revoke(first.connectionId);
+		for (let tries = 0; tries < 100 && !ends; tries++) await Bun.sleep(10);
+		let queued = async () => (await (await context.call("/api/pool/demand")).json()).queued;
+		// Asked again before an admission, and still out of reach: it waits for no machine.
+		expect(await queued()).toBe(0);
+		expect(ends).toBe(2);
+		expect(context.plan.builds.at(-1)!.connectionId).not.toBe(POOL_CHOICE);
+		// Once its copy ends, it goes back in the pool's line at its place.
+		reachable = true;
+		expect(await queued()).toBe(1);
+		expect(context.plan.builds.at(-1)).toMatchObject({
+			id: built.id,
+			state: "queued",
+			connectionId: POOL_CHOICE,
+		});
 	} finally {
 		await Plan.close(context.plan);
 	}

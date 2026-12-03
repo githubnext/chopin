@@ -1290,7 +1290,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let id = plannerItem(channel.id);
 		let machineId = poolQueue.machineOf(id);
 		if (machineId && poolRunsPlanner(machineId, channel)) return machineId;
-		if (machineId) poolQueue.release(id);
+		if (machineId) {
+			// It moves: its copy there ends (`settlePool`) before it waits in line again.
+			let item = poolQueue.admittedTo(machineId).find(value => value.id === id);
+			poolQueue.release(id);
+			if (item) poolCopies.set(id, { machineId, item, lost: false });
+			connections.wakePool();
+		}
+		// Nor while the copy a machine it left holds isn't ended.
+		if (poolCopies.has(id)) return undefined;
 		if (!connections.pooled().length) return undefined;
 		poolQueue.enqueue({
 			id,
@@ -2077,7 +2085,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			documentId => documentId !== yielded.documentId,
 			yielded.documentId,
 		);
-		await endLaunchCopy(machineId, yielded);
+		await endPoolCopy(machineId, yielded, false);
 		return true;
 	}
 	/** Bind an item the pool admitted to a pool machine's connection; false when it no longer waits. */
@@ -2111,6 +2119,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * person's cap or its machine's room.
 	 */
 	async function settlePool() {
+		// What a machine left behind ends first, and only then may go anywhere again.
+		for (let { machineId, item, lost } of poolCopies.values()) {
+			if (!await endPoolCopy(machineId, item, lost)) continue;
+			if (lost) await poolItemLost(machineId, item);
+			// A Planner that moved waits in line again once its document is asked about.
+			else options.plannerStatus?.(item.documentId);
+		}
 		for (let item of [...poolQueue.admitted(), ...poolQueue.waiting()]) {
 			if (item.kind === "planner") {
 				let channel = await auth.storage.channels.get(item.documentId);
@@ -2145,38 +2160,65 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function poolMachineLost(machineId: string) {
 		await connections.locked("pool", async () => {
 			for (let item of poolQueue.machineLost(machineId)) {
-				// The copy it left there, should it run on unheard, holds only dead credentials before
-				// it may start anywhere again (G5).
-				await endLaunchCopy(machineId, item);
-				if (item.kind === "planner") {
-					// Its placement goes, and the hold of its link there with it, so the machine that
-					// takes it next can attach; it waits again in the pool's line, at its place.
-					if (defaults.get(item.documentId) === machineId) defaults.delete(item.documentId);
-					await options.attachments?.()?.stopMachine(item.documentId, machineId, poolLostReason);
-					poolIdle.delete(item.id);
-					let channel = await auth.storage.channels.get(item.documentId);
-					if (channel && wantsPoolPlanner(channel, item.userId)) poolQueue.enqueue(item);
-					continue;
-				}
-				let investigation = await service.store.get(item.id);
-				let requeued = false;
-				if (investigation) {
-					await service.mutate(item.id, value => {
-						if (value.state !== "queued" || value.connectionId === POOL_CHOICE) return;
-						value.connectionId = POOL_CHOICE;
-						requeued = true;
-					});
-				} else {
-					requeued = await options.implementations?.()?.lostPool(
-						item.documentId,
-						item.id,
-						machineId,
-					) === "requeued";
-				}
-				if (requeued) poolQueue.enqueue(item);
+				if (await endPoolCopy(machineId, item, true)) await poolItemLost(machineId, item);
 			}
 		});
 		connections.wakePool();
+	}
+	/**
+	 * The launches the pool took from a machine whose copy there Chopin couldn't end yet, by pool
+	 * item: the machine, the item, and whether its machine was lost (so it is put back in line or
+	 * reported once the copy ends). None of them is admitted anywhere meanwhile; `settlePool` asks
+	 * again before each admission.
+	 */
+	let poolCopies = new Map<string, { machineId: string; item: PoolItem; lost: boolean }>();
+	/**
+	 * End the copy a launch the pool took from a machine left there, should it run on unheard, so it
+	 * holds only dead credentials before it may start anywhere again (G5). True once it is ended;
+	 * false, with the item kept in `poolCopies`, while storage can't end it.
+	 */
+	async function endPoolCopy(machineId: string, item: PoolItem, lost: boolean) {
+		try {
+			await endLaunchCopy(machineId, item);
+		} catch (error) {
+			console.error("chopin: could not end a launch's copy on the pool machine it left -", error);
+			poolCopies.set(item.id, { machineId, item, lost });
+			return false;
+		}
+		poolCopies.delete(item.id);
+		return true;
+	}
+	/**
+	 * A launch the pool admitted to a machine that was lost, its copy there ended: it goes back in
+	 * the pool's line, or ends saying so if it had started.
+	 */
+	async function poolItemLost(machineId: string, item: PoolItem) {
+		if (item.kind === "planner") {
+			// Its placement goes, and the hold of its link there with it, so the machine that takes it
+			// next can attach; it waits again in the pool's line, at its place.
+			if (defaults.get(item.documentId) === machineId) defaults.delete(item.documentId);
+			await options.attachments?.()?.stopMachine(item.documentId, machineId, poolLostReason);
+			poolIdle.delete(item.id);
+			let channel = await auth.storage.channels.get(item.documentId);
+			if (channel && wantsPoolPlanner(channel, item.userId)) poolQueue.enqueue(item);
+			return;
+		}
+		let investigation = await service.store.get(item.id);
+		let requeued = false;
+		if (investigation) {
+			await service.mutate(item.id, value => {
+				if (value.state !== "queued" || value.connectionId === POOL_CHOICE) return;
+				value.connectionId = POOL_CHOICE;
+				requeued = true;
+			});
+		} else {
+			requeued = await options.implementations?.()?.lostPool(
+				item.documentId,
+				item.id,
+				machineId,
+			) === "requeued";
+		}
+		if (requeued) poolQueue.enqueue(item);
 	}
 	async function mutationAllowed(id: string) {
 		if (options.canMutate && !await options.canMutate(id)) fail("document-locked");
