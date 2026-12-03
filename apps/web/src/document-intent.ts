@@ -53,6 +53,8 @@ type Ahead = {
 	documentId?: string;
 	/** When the read started. */
 	at: number;
+	/** When the read started, by the wall clock, which dates what its answer says. */
+	asked: number;
 	/** When it was answered, once it has been. */
 	answeredAt?: number;
 	detail: Promise<Api.ChannelDetail>;
@@ -86,6 +88,7 @@ export function createDocumentIntent(read: Read, now: () => number = () => perfo
 			let ahead: Ahead = {
 				documentId,
 				at: now(),
+				asked: Date.now(),
 				detail: read(address.owner, address.repository, address.slug),
 			};
 			reads.set(id, ahead);
@@ -116,11 +119,13 @@ export function createDocumentIntent(read: Read, now: () => number = () => perfo
 		/**
 		 * What an opening reads: the read that was started on intent, if one is under way or was
 		 * answered a moment ago (each is handed out once), or its own read. If the one it waited on
-		 * fails, or its document changes while it waits, the opening's own is made then, once.
+		 * fails, or its document changes while it waits, the opening's own is made then, once. `dated`
+		 * is told when the read it is handed was asked, by the wall clock, if that was ahead of it.
 		 */
 		async read(
 			address: DocumentAddress,
 			own: () => Promise<Api.ChannelDetail>,
+			dated?: (asked: number) => void,
 		): Promise<Api.ChannelDetail> {
 			let id = key(address);
 			let ahead = reads.get(id);
@@ -146,7 +151,9 @@ export function createDocumentIntent(read: Read, now: () => number = () => perfo
 			} finally {
 				used.delete(waiting);
 			}
-			return changed ? own() : record ?? own();
+			if (changed || !record) return own();
+			dated?.(ahead.asked);
+			return record;
 		},
 	};
 }

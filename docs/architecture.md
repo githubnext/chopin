@@ -117,7 +117,7 @@ On startup, Chopin clears expired and metadata-only sessions and resets Planner 
 
 ### Browser state
 
-A reader's browser keeps a copy of each document they open (its Yjs state and epoch, in IndexedDB), so opening it again shows it at once, read-only, while `plan:open` asks the server only for what changed since. The copy is a cache, never an authority: it holds only what the server acknowledged, is never sent back as an edit, is dropped when the server's epoch differs, and is deleted when the reader signs out, when another account opens a document in that browser, or when the server refuses or deletes the document. See [Documents kept in the browser](storage.md#documents-kept-in-the-browser).
+A reader's browser keeps a copy of each document they open (its Yjs state and epoch, in IndexedDB, with a picture of its first screen), so opening it again shows that first screen as soon as the session names the same account (taken down, and the copy deleted, if the server then refuses the document) and the document itself, read-only, as soon as the editor is built, while `plan:open` asks the server only for what changed since. The copy is a cache, never an authority: it holds only what the server acknowledged, is never sent back as an edit, is dropped when the server's epoch differs, and is deleted when the reader signs out, when another account opens a document in that browser, or when the server refuses or deletes the document. See [Documents kept in the browser](storage.md#documents-kept-in-the-browser).
 
 ### Ephemeral state
 

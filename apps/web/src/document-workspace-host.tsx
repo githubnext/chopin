@@ -9,7 +9,8 @@ import {
 } from "./anchored-child-surface";
 import { readDocumentRecovery, rememberChannel } from "./channel-recovery";
 import { readChildMotionStyle } from "./child-motion-driver";
-import { forgetDocumentAt } from "./document-cache";
+import { confirmDocument, forgetDocumentAt } from "./document-cache";
+import { hide as hideFirstScreen } from "./first-screen";
 import { documentIntent } from "./document-intent";
 import { prepareDocumentLoad } from "./document-loader";
 import { updateDocumentMetadata } from "./document-actions";
@@ -197,7 +198,10 @@ export default function DocumentWorkspaceHost(
 				if (active) setRoomWorkspace(() => module.RoomWorkspace);
 			},
 			reason => {
-				if (active) setWorkspaceError(reason);
+				if (!active) return;
+				// The document cannot be drawn, so its first screen gives way to what the page says.
+				hideFirstScreen();
+				setWorkspaceError(reason);
 			},
 		);
 		return () => {
@@ -237,6 +241,8 @@ export default function DocumentWorkspaceHost(
 		let controller = new AbortController();
 		let requestedRoute = routeRef.current;
 		let requestedAt = performance.now();
+		// When the lookup was asked, which a refusal kept in this browser since outranks.
+		let asked = Date.now();
 		send({ type: "loading" });
 		let currentState = stateRef.current;
 		let current = currentState.status === "ready" ? currentState.loaded : undefined;
@@ -263,6 +269,8 @@ export default function DocumentWorkspaceHost(
 					documentIntent.read(
 						{ owner, repository, slug },
 						() => Api.document(owner, repository, slug, signal),
+						// A read started ahead was asked earlier, and says nothing of what happened since.
+						at => void (asked = Math.min(asked, at)),
 					),
 			},
 			requestedRoute.page === "child" && !current
@@ -285,6 +293,22 @@ export default function DocumentWorkspaceHost(
 			}
 			rememberChannel(user.id, parent.channel, parent.repository);
 			if (child) rememberChannel(user.id, child.channel, child.repository);
+			// Found for this reader, the child and its parent both, so a refusal kept against them
+			// before the lookup was asked no longer holds.
+			let canonical = (found: Api.ChannelDetail) =>
+				documentPath(found.repository.owner, found.repository.name, found.channel.slug);
+			void confirmDocument(user.id, (child ?? parent).channel.id, [
+				documentPath(address.owner, address.repository, address.slug),
+				canonical(child ?? parent),
+			], asked);
+			if (child) {
+				void confirmDocument(user.id, parent.channel.id, [
+					...(address.parentSlug
+						? [documentPath(address.owner, address.repository, address.parentSlug)]
+						: []),
+					canonical(parent),
+				], asked);
+			}
 			send({ child, parent, route: routeRef.current, type: "ready" });
 			let routeKey = child
 				? documentRouteIdentity({
@@ -330,7 +354,8 @@ export default function DocumentWorkspaceHost(
 			reveal();
 		}, reason => {
 			// Gone, or no longer this reader's to read: the copy kept of it goes too, and a child's
-			// parent's, as either of them may be the one refused.
+			// parent's, as either of them may be the one refused. Whatever went wrong, the first screen
+			// gives way to what the page says about it.
 			if (reason instanceof Api.ApiError && (reason.status === 403 || reason.status === 404)) {
 				void forgetDocumentAt(user.id, [
 					documentPath(address.owner, address.repository, address.slug),
@@ -339,6 +364,7 @@ export default function DocumentWorkspaceHost(
 						: []),
 				]);
 			}
+			hideFirstScreen();
 			if (active) {
 				send({ error: reason, type: "failed" });
 				onReady(layerKey);

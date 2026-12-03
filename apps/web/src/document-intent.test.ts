@@ -361,3 +361,19 @@ test("a read the reader asked for still reloads the page when the session has en
 	);
 	expect(session.reloads()).toBe(1);
 });
+
+test("an opening handed a read started ahead is told when that read was asked, by the wall clock", async () => {
+	let documents = intent();
+	let before = Date.now();
+	documents.start(address);
+	let after = Date.now();
+	let asked: number[] = [];
+	await documents.read(address, documents.ordinary(), at => asked.push(at));
+	expect(asked).toHaveLength(1);
+	expect(asked[0]).toBeGreaterThanOrEqual(before);
+	expect(asked[0]).toBeLessThanOrEqual(after);
+	// Its own read is asked when it is made, which the opening knows already.
+	asked.length = 0;
+	await documents.read(address, documents.ordinary(), at => asked.push(at));
+	expect(asked).toEqual([]);
+});

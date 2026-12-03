@@ -136,6 +136,7 @@ import { setDocumentFullWidth } from "./api";
 import { MenuSwitchItem } from "./menu-switch";
 import { DocumentContents } from "./document-contents";
 import { documentCache } from "./document-cache";
+import { hide as hideFirstScreen } from "./first-screen";
 import { APP_LINKS, useSectionLinks } from "./section-links";
 import {
 	DocumentHistoryPanel,
@@ -564,10 +565,6 @@ export function RoomWorkspace(
 		if (!archivedAt) rememberOpened(safeLocalStorage, userId, repository.id, room);
 	}, [archivedAt, repository.id, room, userId]);
 	let [status, setStatus] = useState<Status>("connecting");
-	// This reader's copy of the document from an earlier visit, read while the room connects.
-	let cachedAt = useRef("");
-	cachedAt.current = documentPath(repository.owner, repository.name, slug);
-	let cache = useMemo(() => documentCache(userId, room, () => cachedAt.current), [room, userId]);
 	// The room refused this reader before the server's answer arrived.
 	let [refusedRoom, setRefusedRoom] = useState<string>();
 	let [outage, setOutage] = useState<Outage>();
@@ -672,6 +669,14 @@ export function RoomWorkspace(
 	let metadataRef = useRef(metadata);
 	let repositoryRef = useRef(repository);
 	repositoryRef.current = repository;
+	// This reader's copy of the document from an earlier visit, read while the room connects, and
+	// kept at the address the room shows the document at, which follows a new name as it arrives.
+	let cachedAt = useRef("");
+	let shownAt = documentPath(repository.owner, repository.name, metadata.slug);
+	cachedAt.current = shownAt;
+	let cache = useMemo(() => documentCache(userId, room, () => cachedAt.current), [room, userId]);
+	// Each address the room shows the document at names it from then on.
+	useEffect(() => cache.at(shownAt), [cache, shownAt]);
 	let user = useMemo(() => ({ name: personName(handle), color: cursor(handle).color }), [handle]);
 	let { frame, mode, phone, space } = useWorkspaceLayout();
 	let workspaceIds = useWorkspaceIds();
@@ -942,6 +947,13 @@ export function RoomWorkspace(
 		metadataRef.current = metadata;
 		setMetadata(metadata);
 		let currentRepository = repositoryRef.current;
+		if (metadata.slug !== previous.slug) {
+			// A new name names the document before the address changes to it: a page left the moment
+			// it has would otherwise never record it.
+			let named = documentPath(currentRepository.owner, currentRepository.name, metadata.slug);
+			cachedAt.current = named;
+			cache.at(named);
+		}
 		rememberChannel(
 			userId,
 			{ id: room, title: metadata.title, slug: metadata.slug },
@@ -963,7 +975,7 @@ export function RoomWorkspace(
 		if (location.pathname !== path) {
 			history.replaceState(history.state, "", `${path}${location.search}${location.hash}`);
 		}
-	}, [onDocumentChanged, room, userId]);
+	}, [cache, onDocumentChanged, room, userId]);
 
 	// Focus alone never routes: only new decisions or new prose re-evaluate the opening.
 	useEffect(() => {
@@ -1568,6 +1580,11 @@ export function RoomWorkspace(
 	// A failed open says so instead; the lines would otherwise pulse beside it indefinitely.
 	// A copy kept from an earlier visit is the document, readable, while the server is asked.
 	let loading = !arrived && !planState.failed && !planState.restored;
+	// The first screen drawn from that copy stands in until the editor shows it, in the same frame.
+	useLayoutEffect(() => {
+		if (!loading) hideFirstScreen(room);
+	}, [loading, room]);
+	useEffect(() => () => hideFirstScreen(room), [room]);
 	// A child on a phone borrows its parent's tab bar (see child-phone-chrome.ts).
 	let childChrome = useContext(ChildPhoneChromeContext);
 	// Where this room's title goes when it is an open child, and where its own child's goes.

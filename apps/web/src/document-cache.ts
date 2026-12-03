@@ -5,7 +5,7 @@
  * Each copy is one person's (`user`) of one document (`channel`). Another account signed in to this
  * browser never reads it: the first document that account opens deletes every copy of anyone else's.
  * Signing out, or a visit that finds nobody signed in, deletes every copy, and a document the server
- * refuses or deletes takes its copy with it. What a copy holds is the editor's to decide
+ * refuses or deletes takes its copy with it, and is kept by no tab until the server finds it again. What a copy holds is the editor's to decide
  * (`PlanProvider` keeps only what the server acknowledged); this keeps it, bounds it and lets it go.
  *
  * A browser that won't keep site data, a private window that keeps it in memory only, a full disk
@@ -13,7 +13,10 @@
  * and the document opens from the server as it always did. Nothing is said to the person.
  */
 
+import { capture, hide } from "./first-screen";
+
 import type { CachedDocument, DocumentCache } from "@chopin/editor";
+import type { FirstScreen } from "./first-screen";
 
 const NAME = "chopin-documents";
 /**
@@ -21,7 +24,10 @@ const NAME = "chopin-documents";
  * store in it rather than reading it, and a newer one (a deploy rolled back) is not opened at all.
  */
 const SCHEMA = 1;
-/** The Yjs state of each document: `{ user, channel, epoch, state }`. */
+/**
+ * The Yjs state of each document, and the first screen drawn from it when it was kept:
+ * `{ user, channel, epoch, state, screen? }`.
+ */
 const STATES = "states";
 /**
  * What eviction reads without loading a state, and where the document was opened from:
@@ -42,6 +48,55 @@ const OWNER = "owner";
  * would otherwise keep that account's documents after its sign-out.
  */
 const CLEARED = "cleared";
+
+/**
+ * Under `META` too, a mark for each document the server refused this reader, by id and by address:
+ * another tab still showing it may keep it again before its own room hears of the refusal, and the
+ * next visit would show that copy's first screen before its lookup refused it in turn. While marked,
+ * nothing of the document is kept, read or shown; the server finding it for the reader again clears
+ * the mark (`confirmDocument`), but only an answer to a lookup asked after it was made: a mark holds
+ * the time it was made, as an answer that was already on its way says nothing of the refusal since.
+ */
+function refusal(user: string, kind: "channel" | "path", value: string): IDBValidKey {
+	return ["refused", user, kind, kind === "path" ? place(value) : value];
+}
+
+/**
+ * Under `META` as well, which document each address this reader reached it by named: each the server
+ * found it at (`confirmDocument`) and each its room showed it at (`at`), recorded as soon as it is,
+ * so that an address it later refuses (an old slug of a renamed document included) finds the copy to
+ * delete, and a visit to it finds the first screen to show.
+ */
+function address(user: string, path: string): IDBValidKey {
+	return ["at", user, place(path)];
+}
+
+/** The document `path` names for `user`, as the server last found it or as its copy was kept at. */
+async function named(
+	meta: IDBObjectStore,
+	entries: IDBObjectStore,
+	user: string,
+	path: string,
+): Promise<string | undefined> {
+	let [found, entry] = await Promise.all([
+		result(meta.get(address(user, path))),
+		result(entries.index("path").get([user, place(path)]) as IDBRequest<Entry | undefined>),
+	]);
+	return typeof found === "string" ? found : entry?.channel;
+}
+
+async function refused(
+	meta: IDBObjectStore,
+	user: string,
+	channel: string | undefined,
+	path: string | undefined,
+): Promise<boolean> {
+	let marks = await Promise.all([
+		channel === undefined ? undefined : result(meta.get(refusal(user, "channel", channel))),
+		path === undefined ? undefined : result(meta.get(refusal(user, "path", path))),
+	]);
+	return marks.some(Boolean);
+}
 
 /**
  * A state past the size at which the server compacts the document's history is not kept, as one
@@ -70,7 +125,13 @@ export function place(path: string): string {
 		index === 2 || index === 3 ? part.toLowerCase() : part
 	).join("/");
 }
-type State = { user: string; channel: string; epoch: string; state: Uint8Array };
+type State = {
+	user: string;
+	channel: string;
+	epoch: string;
+	state: Uint8Array;
+	screen?: FirstScreen;
+};
 type Entry = { user: string; channel: string; path: string; bytes: number; usedAt: number };
 
 let opening: Promise<IDBDatabase | undefined> | undefined;
@@ -186,7 +247,7 @@ async function read(user: string, channel: string): Promise<CachedDocument | und
 			result(states.get(key)),
 			result(entries.get(key) as IDBRequest<Entry | undefined>),
 		]);
-		if (owner !== user) return;
+		if (owner !== user || await refused(meta, user, channel, undefined)) return;
 		copy = stored(value, user, channel);
 		if (copy && entry) entries.put({ ...entry, usedAt: Date.now() } satisfies Entry);
 	});
@@ -198,20 +259,33 @@ async function write(
 	channel: string,
 	path: string,
 	copy: CachedDocument,
+	screen: FirstScreen | undefined,
 ): Promise<void> {
 	if (copy.state.byteLength > MAX_STATE) return remove(user, channel);
 	// Only while this account still holds the kept documents: a write that comes after signing out,
-	// or after another account claimed them, finds someone else or nobody, and keeps nothing.
+	// or after another account claimed them, finds someone else or nobody, and keeps nothing; nor
+	// after the server refused this reader the document.
 	let put = () =>
 		change(async ({ states, entries, meta }) => {
 			if (await result(meta.get(OWNER)) !== user) return;
-			states.put({ user, channel, epoch: copy.epoch, state: copy.state } satisfies State);
+			if (await refused(meta, user, channel, path)) return;
+			states.put(
+				{
+					user,
+					channel,
+					epoch: copy.epoch,
+					state: copy.state,
+					...(screen ? { screen } : {}),
+				} satisfies State,
+			);
 			entries.put(
 				{
 					user,
 					channel,
 					path: place(path),
-					bytes: copy.state.byteLength,
+					// The picture counts too, at the two bytes each character of its text takes.
+					bytes: copy.state.byteLength
+						+ (screen ? (screen.html.length + screen.css.length) * 2 : 0),
 					usedAt: Date.now(),
 				} satisfies Entry,
 			);
@@ -270,14 +344,25 @@ async function claimable(meta: IDBObjectStore): Promise<boolean> {
 	return typeof cleared !== "number" || cleared < Math.floor(performance.timeOrigin);
 }
 
-/** Hold the kept documents for `user`, deleting any other account's. */
+/** Hold the kept documents for `user`, deleting any other account's, and its marks. */
 function claim(user: string): Promise<void> {
 	return change(async stores => {
 		if (await result(stores.meta.get(OWNER)) === user) return;
-		if (!await claimable(stores.meta)) return;
-		sweep(stores, stores.entries.openCursor(), entry => entry.user !== user);
-		stores.meta.put(user, OWNER);
+		if (await claimable(stores.meta)) hold(stores, user);
 	}).catch(() => {});
+}
+
+/** In this transaction, give the kept documents to `user`, deleting any other account's. */
+function hold(stores: Stores, user: string): void {
+	sweep(stores, stores.entries.openCursor(), entry => entry.user !== user);
+	let marks = stores.meta.openCursor();
+	marks.addEventListener("success", () => {
+		let at = marks.result;
+		if (!at) return;
+		if (Array.isArray(at.key) && at.key[1] !== user) at.delete();
+		at.continue();
+	});
+	stores.meta.put(user, OWNER);
 }
 
 function within<T>(promise: Promise<T>, ms: number, otherwise: T): Promise<T> {
@@ -294,6 +379,8 @@ export type KeptDocument = DocumentCache & {
 	 * nothing more of it is kept from this page.
 	 */
 	refuse(): void;
+	/** The room shows the document at `path`, which names it from now on. */
+	at(path: string): void;
 };
 
 /**
@@ -311,8 +398,10 @@ export function documentCache(user: string, channel: string, path: () => string)
 	let reading: Promise<CachedDocument | undefined> | undefined = read(user, channel).catch(() =>
 		undefined
 	);
-	let refused = false;
-	// Writes and deletions of this copy land in the order they were asked for.
+	let gone = false;
+	// Writes and deletions of this copy land in the order they were asked for. Each one's transaction
+	// is made only once the one before it has committed, so a sign-out or a refusal asked for in
+	// between, here or in another tab, comes first and the write finds it and keeps nothing.
 	let queue = Promise.resolve();
 	let then = (run: () => Promise<void>) => {
 		queue = queue.then(run).catch(() => {});
@@ -324,17 +413,40 @@ export function documentCache(user: string, channel: string, path: () => string)
 			return pending ? within(pending, TAKE_MS, undefined) : Promise.resolve(undefined);
 		},
 		keep(copy) {
-			if (refused) return;
+			if (gone) return;
 			let at = path();
-			then(() => write(user, channel, at, copy));
+			// Drawn in the same task as the copy was taken, so it shows nothing the copy lacks.
+			let screen = capture(channel);
+			then(() => write(user, channel, at, copy, screen));
 		},
 		forget() {
 			reading = undefined;
 			then(() => remove(user, channel));
 		},
 		refuse() {
-			refused = true;
-			this.forget();
+			gone = true;
+			reading = undefined;
+			hide(channel);
+			let at = path();
+			then(() =>
+				change(async ({ states, entries, meta }) => {
+					states.delete([user, channel]);
+					entries.delete([user, channel]);
+					// Marked only while this account holds the store: after signing out nothing is.
+					if (await result(meta.get(OWNER)) !== user) return;
+					meta.put(Date.now(), refusal(user, "channel", channel));
+					meta.put(Date.now(), refusal(user, "path", at));
+				})
+			);
+		},
+		at(path) {
+			// At once, not with the next copy kept, which may never come: an address this page goes
+			// on to leave unkept is still one a refusal may arrive on.
+			then(() =>
+				change(async ({ meta }) => {
+					if (await result(meta.get(OWNER)) === user) meta.put(channel, address(user, path));
+				})
+			);
 		},
 	};
 }
@@ -369,18 +481,85 @@ export function clearDocumentCache(): Promise<void> {
  * deleted, or no longer theirs to read.
  */
 export function forgetDocumentAt(user: string, paths: string[]): Promise<void> {
-	return change(stores => {
+	hide();
+	return change(async ({ states, entries, meta }) => {
+		if (await result(meta.get(OWNER)) !== user) return;
 		for (let path of paths) {
-			sweep(
-				stores,
-				stores.entries.index("path").openCursor(IDBKeyRange.only([user, place(path)])),
-				() => true,
-			);
+			meta.put(Date.now(), refusal(user, "path", path));
+			let channel = await named(meta, entries, user, path);
+			if (channel === undefined) continue;
+			states.delete([user, channel]);
+			entries.delete([user, channel]);
+			meta.put(Date.now(), refusal(user, "channel", channel));
 		}
 	}).catch(() => {});
 }
 
 /** Delete this reader's copy of the document `channel`, which the server just refused them. */
 export function forgetDocument(user: string, channel: string): Promise<void> {
-	return remove(user, channel).catch(() => {});
+	hide(channel);
+	return change(async ({ states, entries, meta }) => {
+		if (await result(meta.get(OWNER)) !== user) return;
+		states.delete([user, channel]);
+		entries.delete([user, channel]);
+		meta.put(Date.now(), refusal(user, "channel", channel));
+	}).catch(() => {});
+}
+
+/**
+ * The server found the document `channel`, asked for at `paths` at the time `asked`, for this reader:
+ * a refusal marked before that time no longer holds, and each of those addresses names it from now
+ * on. The first document an account opens may be found before its room has claimed the kept
+ * documents, so this claims them too, once a page as the room would (`claim`): an address recorded
+ * only with a copy kept later would be lost with a page that keeps none. Where they are not this
+ * account's and may not be claimed, nothing is written.
+ */
+export function confirmDocument(
+	user: string,
+	channel: string,
+	paths: string[],
+	asked: number,
+): Promise<void> {
+	// One account's documents are kept at a time, and a page claims them once, as its rooms do.
+	let first = claimed !== user;
+	claimed = user;
+	return change(async stores => {
+		let { meta } = stores;
+		if (await result(meta.get(OWNER)) !== user) {
+			// Not again by a page that claimed them before, as they are someone else's since; nor by a
+			// page of a session that has ended since it started, which would keep that account's
+			// documents again after its sign-out, or delete the next account's.
+			if (!first || !await claimable(meta)) return;
+			hold(stores, user);
+		}
+		for (let path of paths) meta.put(channel, address(user, path));
+		let marks = [
+			refusal(user, "channel", channel),
+			...paths.map(path => refusal(user, "path", path)),
+		];
+		let made = await Promise.all(marks.map(mark => result(meta.get(mark))));
+		for (let [index, mark] of marks.entries()) {
+			let at = made[index];
+			if (typeof at !== "number" || at < asked) meta.delete(mark);
+		}
+	}).catch(() => {});
+}
+
+/**
+ * The first screen kept of the document at `path`, with whose copy it is and of which document, read
+ * before anyone is known to be signed in: `owner` must be the session's account before it is shown.
+ */
+export async function firstScreenAt(
+	path: string,
+): Promise<{ owner: string; channel: string; screen: FirstScreen } | undefined> {
+	let found: { owner: string; channel: string; screen: FirstScreen } | undefined;
+	await change(async ({ states, entries, meta }) => {
+		let owner = await result(meta.get(OWNER));
+		if (typeof owner !== "string") return;
+		let channel = await named(meta, entries, owner, path);
+		if (channel === undefined || await refused(meta, owner, channel, path)) return;
+		let value = await result(states.get([owner, channel]) as IDBRequest<State | undefined>);
+		if (value?.user === owner && value.screen) found = { owner, channel, screen: value.screen };
+	}).catch(() => {});
+	return found;
 }
