@@ -40,7 +40,7 @@ When creating a document, the coding agent is responsible for reading `baseBranc
 
 `create_document` and `update_document` check new passages for places where a diagram or table would clarify the plan. If the response returns visual `issues`, add the suggested visuals using the included syntax instructions and retry. A rejected write saves nothing, so you can reuse the same `idempotencyKey` after re-reading the current revision. Visual checks require the server's helper model even when `AGENT=off`.
 
-See [Local implementation builds](local-launcher.md) and [Experimental implementation lifecycle](implementation-lifecycle.md) for how approved plans run on connected machines.
+See [Experimental implementation lifecycle](implementation-lifecycle.md) for how approved plans run on connected machines.
 
 ## Hand an instruction to the Planner
 
@@ -270,7 +270,17 @@ Arguments:
 - `basedOn`: the `seq` of the plan state read with `read_document` (`planState.seq`), or 0 when the plan was never marked. Required for `ready` from a launch (agent) token; any other mark may pass it to be refused if the plan state moved.
 - `idempotencyKey`: 1 to 128 characters, fresh for each call and reused only to retry it. Required from a launch token; Chopin keeps the last 256 applied keys per document, and a key applied before changes nothing.
 
-A launch token's mark is recorded as the Planner's; a member's own token records the member and posts their mark in Chat. Success is `{ "recorded": true, "changed": true, "planState": { "state", "reason", "revision", "by", "at", "seq" } }` (`changed: false` for a replayed key, with the mark held now). Refusals (`isError: true`): `conflict` with the `planState` held now, `member-draft` with the member's mark (a launch token's `ready` while a member's **Convert to draft** holds: a member's draft stands until a member marks the plan ready, or asks the Planner to, which then marks it with its own tool; over `/mcp` an agent never lifts it), `building` with a `message` (a `draft`, from any token, while a build of the plan is queued, starting or running: the plan stays as it is until the build ends; a `ready` is never refused for it), `stale-revision` (a `ready` for an earlier revision, or any mark older than the one held) and `revision-conflict` (a revision the document has not reached), each with the current `revision`, `revision-required`, `based-on-required`, `idempotency-key-required`, `document-archived`, `document-unavailable`, `repository-forbidden`. `read_document` returns the plan state as `planState`, with `changedSince` once the plan changed after it was marked ready, and a `plan:` line in its text header. A server without the tool answers JSON-RPC error `-32601`.
+A launch token's mark is recorded as the Planner's; a member's own token records the member and posts their mark in Chat.
+
+Success returns `{ "recorded": true, "changed": true, "planState": { "state", "reason", "revision", "by", "at", "seq" } }` (`changed: false` for a replayed key). `read_document` returns the current mark as `planState` (with `changedSince` once edited after `ready`) and a `plan:` line in its text header.
+
+Common refusal codes (`isError: true`):
+
+- `conflict`: the plan state changed since `basedOn` (returns current `planState`).
+- `member-draft`: a launch token tried to mark `ready` while a member's **Convert to draft** holds (only a member or a member-initiated Planner turn can lift it).
+- `building`: converting to `draft` while a build is queued, starting, or running (`ready` is never blocked).
+- `stale-revision` / `revision-conflict`: revision is older than current or not yet reached.
+- `revision-required`, `based-on-required`, `idempotency-key-required`, `document-archived`, `document-unavailable`, `repository-forbidden`.
 
 ## Orchestrating created documents with `orchestrate`
 
@@ -279,11 +289,11 @@ A launch token's mark is recorded as the Planner's; a member's own token records
 Pass `id` (the umbrella document's UUID or URL), `operation`, and that operation's fields:
 
 - `open`: create up to 20 linked top-level documents (`documents`, each with `idempotencyKey`, `title`, `brief`, `document`, and optional `instruction`) and refresh any existing index table. Not allowed under a launch MCP token.
-- `list`: list created documents with `id`, `title`, `url`, `planner` (`working` | `idle` | `stopped`), `openDecisions`, `build` (`not built` | `building` | `built` | `failed` | `stopped`), and, once its plan was marked, `planState` (`state`, `reason`, `revision`, and `changedSince` when it changed after it was marked ready). Read access is enough.
-- `read`: read one created `target` document (by ID or URL) as the Planner reads a document: its `revision`, addressable `blocks`, `questions`, accepted `comments` and `source` in `structuredContent`, and the same as paged text in the result, with optional `offset`, `limit` and `column` and a `next:` call while more follows. It changes nothing. Read access is enough.
+- `list`: list created documents with `id`, `title`, `url`, `planner` (`working` | `idle` | `stopped`), `openDecisions`, and `build` (`not built` | `building` | `built` | `failed` | `stopped`). Once a plan is marked, it also includes `planState` (`state`, `reason`, `revision`, and `changedSince` after edits). Read access is enough.
+- `read`: read one created `target` document (by ID or URL) as the Planner reads a document, returning its `revision`, addressable `blocks`, `questions`, accepted `comments`, and `source` in `structuredContent`. The text result returns the same view paginated via `offset`, `limit`, `column`, and `next:`. Read-only; read access is enough.
 - `decisions`: read decisions across all or selected (`targets`) created documents, with optional `status` (default `"all"`) and `origin` filters. Read access is enough.
 - `answer`: settle one decision on a created `target` document (`target`, `decisionId`, `revision`, `idempotencyKey`, plus answer fields) using the same rules as `answer_decision`.
-- `instruct`: send an `instruction` (up to 64 KiB) to all or selected (`targets`) created documents as the person's message. An idle or stopped Planner starts on it; a running turn no person asked for in that document is stopped as Stop would stop it and the instruction starts next (`interrupted: true`); a person's own request there, or an earlier instruction from the same document, finishes first, with the instruction right behind it (`queued: true`); a stopped turn that has not ended within 30 seconds leaves the instruction in place to start as soon as it does (`pending: true`, `reason: "interrupt-pending"`). It is never steered into a running turn.
+- `instruct`: send an `instruction` (up to 64 KiB) to all or selected (`targets`) created documents as the person's message. An idle or stopped Planner starts immediately, and any running non-human turn stops like **Stop** so the instruction runs next (`interrupted: true`). A human request or an earlier instruction from the same document finishes first while the new instruction waits behind it (`queued: true`). If a stopped turn has not ended within 30 seconds, the instruction stays in place to start once it ends (`pending: true`, `reason: "interrupt-pending"`). Instructions are never steered into a running turn.
 - `build`: start builds for all or selected (`targets`) created documents (`draftIfNeeded`, `requireSettledDecisions`, `retry`, `rebuild`), returning per-document status (`started`, `queued` with `position` and `machine`, `drafting`, `already-building`, `rebuilding`, or `refused`, `not-ready` with `blockers` for a document whose plan is a draft) and refreshing any existing index table. Builds on one machine run up to its **Builds at once** together; the rest wait in line and start by themselves, so building many documents never needs a retry.
 - `index`: create or update the `## Documents created from this one` summary table inside the umbrella document. It gains a Plan column once any created document's plan was marked draft or ready.
 

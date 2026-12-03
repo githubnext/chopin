@@ -1,7 +1,5 @@
 # Use your own machine with Chopin
 
-## What it is
-
 The `chopin` CLI connects a computer or VM you control to your Chopin server. Builds, codebase investigations, and remote Planner sessions that you start in Chopin then run on your machine for any GitHub repository you can push to.
 
 Your machine makes only outbound requests to Chopin. The Chopin server never connects inward to your machine, and the browser never reads your local files directly.
@@ -10,10 +8,10 @@ Your machine makes only outbound requests to Chopin. The Chopin server never con
 
 `chopin connect` runs in your open terminal. Installing the background service runs the same connection automatically in the background so you do not need to keep a terminal or SSH session open. The **Machines** page sets up the service by default, which is the best choice for remote VMs and servers.
 
-| Mode               | How it behaves                                                                                                                                                                 | Best for                    |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------- |
-| `chopin connect`   | Runs in the foreground and stops when you close the terminal or SSH session.                                                                                                   | Trying it out locally       |
-| Background service | Runs in the background and restarts after reboots. Closing SSH does not stop it. On Linux it keeps running after logout; on macOS and Windows it runs while you are signed in. | Remote machines and servers |
+| Mode               | How it behaves                                                                                                                                                       | Best for                    |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------- |
+| `chopin connect`   | Runs in the foreground and stops when you close the terminal or SSH session.                                                                                         | Trying it out locally       |
+| Background service | Runs in the background and restarts after reboots. Closing SSH does not stop it. On Linux it keeps running after logout; on Windows it runs while you are signed in. | Remote machines and servers |
 
 `chopin service install` copies the settings from your last `chopin connect`. Passing `--install-service` to `chopin connect` connects once and installs the service automatically. See [Keep it running](#keep-it-running) for OS details.
 
@@ -207,8 +205,8 @@ chopin service install
 OS service notes:
 
 - **Linux:** Installs a `systemd` user service and enables user lingering so it runs after logout (never run `chopin` with `sudo`; if lingering requires an admin, `chopin` prints the `sudo loginctl enable-linger` command).
-- **macOS:** Installs a LaunchAgent (runs while signed in).
 - **Windows:** Installs a Task Scheduler task (runs while signed in; see [Start the Windows task at boot](chopin-cli-reference.md#start-the-windows-task-at-boot) for unattended boot startup).
+- **macOS:** Not supported for running microVMs (`chopin` refuses to pair or connect on macOS; `chopin service uninstall` can still remove a legacy LaunchAgent).
 
 ## Check on it
 
@@ -275,7 +273,7 @@ If a document's machine button displays a warning dot and **Can't connect to <ma
 
 Chopin retries automatically with backoff, so the warning clears on its own once fixed. Start by running `chopin status` on the machine and checking the **Log** path it prints (common causes are a missing program, an invalid `--env` setting, or a missing checkout), or switch the document to another machine.
 
-#### Share a machine with teammates
+## Share a machine with teammates
 
 Machine sharing is off by default. Turn it on when adding a machine (**Run teammates' work**) or anytime on the **Machines** page with the **Shared** toggle. Sharing lets teammates who can push to a repository you can also push to use your machine in three ways:
 
@@ -376,7 +374,7 @@ Jobs run using the AI accounts that the requesting person connected in Chopin (s
 - **Isolated agent state.** Each run gets its own private state folder (`runs/<run>.agent`, setting `ATOMIC_CODING_AGENT_DIR`, `ATOMIC_ACP_DIR`, `COPILOT_HOME`, `CLAUDE_CONFIG_DIR`, and `CODEX_HOME`). For Atomic, `chopin` generates `models.json` pointing at the relay and sets `ATOMIC_MODEL_CATALOG_URL` to Chopin. None of your host config folders (`~/.atomic`, `~/.copilot`, `~/.claude`) are exposed.
 - **Fail-closed when no AI account is connected.** If the requesting user has no Copilot seat or API key configured in Chopin, the job stops immediately with `chopin needs an AI account to run this, so it didn't start. Add one, then start it again.` Your host credentials are never substituted.
 - **Automatic cleanup.** Launch grants end automatically as soon as the job finishes, expires, or the machine is revoked.
-- **Renewed for as long as the run lasts.** A launch lasts some hours. Before each deadline, `chopin` asks Chopin for the next one with the run's credential and relays the agent's requests with it from then on, swapping the stand-in tokens the agent started with for the new ones, so nothing in the microVM changes. The launch it replaced ends two minutes later, once requests sent with it have finished. A renewal that fails for a reason that may pass is tried again, more slowly each time, and never ends the run; while the launch is past its deadline, the relay answers the agent 503 `launch-renewing` with `Retry-After`. A renewal that no longer gives a provider the agent started with is never used. Chopin being unable to finish checking the person's accounts is a reason that passes, and is asked again. If the person's AI account, or one of those providers, is gone for good, `chopin` keeps asking slowly in case it is connected again, and the run ends with that reason only if the launch it holds expires first. A provider missing from a renewal counts as gone unless Chopin says it couldn't finish checking that account, as when the account was removed. A renewal Chopin answers with no launch at all is asked for again. A refusal Chopin's clock gives shortly before the deadline by the connector's clock is taken as the deadline, not as the run's end, and so is any refusal for a launch a renewal has replaced since the request was sent: the agent is told to try again.
+- **Automatic renewal:** Launches renew automatically before each deadline for as long as the run lasts, swapping stand-in tokens transparently inside the relay without changing anything inside the microVM. Replaced launches stay live for a 2-minute grace window while in-flight requests finish. Transient renewal errors retry with backoff (returning `503 launch-renewing` with `Retry-After` if the old launch lapses meanwhile); if a required provider is permanently removed, the run ends only if its current launch expires before the account is reconnected.
 
 Example `CHOPIN_AI_PROVIDERS` value:
 
@@ -421,7 +419,7 @@ Key practical implications:
 
 - Branches created by a build or Planner appear in your local checkout only after you run `git fetch`.
 - Nothing an agent writes can modify your host checkout or `.git` folder.
-- A Planner's disk is removed automatically when Chopin reports the document is archived, deleted, or reset, after 30 days unused, or when you unpair the machine (giving `--planner-command` up to 2 minutes with `CHOPIN_FORGOTTEN_DOCUMENT=<id>` to clean up external state before removal).
+- A Planner's disk is removed automatically when Chopin reports the document is archived, deleted, or reset, after 30 days unused, or when you unpair the machine. When a document is archived or deleted (never on reset, 30-day expiry, or unpair), `chopin` first runs `--planner-command` for up to 2 minutes with `CHOPIN_FORGOTTEN_DOCUMENT=<id>` so the backend can clean up external state.
 - Walking a large host checkout over the read-only mount is slower than reading the guest's local clone, so Planners work primarily inside their own clone.
 
 ### What each system needs
@@ -435,7 +433,7 @@ Key practical implications:
 
 - **Package caches:** MicroVMs start without host package caches. Pass `--sandbox-write ~/.npm` (or another cache folder) to share one across runs. Never share a directory writable by other local users.
 - **HTTPS Git only:** Git inside microVMs always uses HTTPS with Chopin's short-lived token (SSH cannot leave the microVM). Local `file://` remotes require `--sandbox-write`.
-- **Machine resources:** Each agent's microVM gets, sized Auto, the machine's memory limit less 1 GiB as guest RAM, at most 16 GiB (roughly 200 to 330 MB of host RAM while idle), and the most of 1, 2, 4 and 8 vCPUs the CPU limit allows. The CPU and Memory limits are set on the machine's page in Chopin (unless saved, every processor and the memory less a reserve for the machine itself, at least 2 GiB), and so is the size of each Planner and each build, apart (Auto, Small, Medium, Large, X-Large or 2X-Large, as Codespaces offers machine types), held to the limits as each agent starts; all apply to agents started from then on, and `chopin connect` says what each Planner and build boots with when their sizes differ. On Linux, only the background service holds all agents to them together: run `chopin service install` (again, for a service installed before this release). On Windows only the CPU limit is held together for now. A launch waits while the agents' pool has too little memory free to boot it, 10 minutes at most, and `chopin status` lists those waiting. See [Machine resources](nvx-sandbox.md#machine-resources).
+- **Machine resources:** Configure **CPU limit**, **Memory limit**, per-kind **Planner** / **build** sizes (**Auto** or Small through 2X-Large), and **Builds at once** on the machine's page in Chopin. On Linux, the background `systemd` service holds all agents together in one cgroup; on Windows, a shared Job object caps CPU together while memory admission checks host RAM. Launches wait up to 10 minutes if the pool lacks ~1 GiB free headroom (and warm spares stop first). See [Machine resources](nvx-sandbox.md#machine-resources).
 - **Busy hosts:** If OpenVMM hits a transient startup failure under heavy load (`failed to set up io-uring`), `chopin` retries up to 3 times automatically before reporting an error.
 - **Credentials in `.git/config`:** Because runs read your checkout's `.git` directory, avoid storing plaintext tokens inside Git remote URLs or `.git` credential files.
 - **Proxy compliance:** `git`, `npm`, `curl`, and Node's `fetch` honor the microVM proxy automatically; tools that ignore `HTTP_PROXY`/`HTTPS_PROXY` cannot reach the network.
@@ -456,11 +454,10 @@ Variables provided inside each launch:
 
 Personal GitHub environment variables (`GH_TOKEN`, `GITHUB_TOKEN`, `GH_*`, `GIT_ASKPASS`, `SSH_AUTH_SOCK`, `GIT_SSH*`, `GIT_CONFIG_*`) are stripped from both the host environment and `--env`, and SSH is disabled (`GIT_SSH_COMMAND=false`).
 
-A build or rebuild has no time limit: nobody can tell beforehand how long its proofs take, so its agent works until it ends its turn, someone stops it (Stop in Chopin, or Ctrl-C at the terminal), or Chopin can't be reached for longer than the run's grace (ten minutes). An investigation's agent still stops after an hour, and Chopin stops a prototype 20 minutes after it starts. This takes `chopin` 0.0.56 or later on a Chopin that has it too: an older `chopin` still stops a build's agent after 4 hours, and an older Chopin ends a build about a minute after its heartbeat stops, network blip or not.
+**Run lifetimes and token renewal:**
 
-Every credential a build holds is renewed before it expires for as long as the build lasts: the GitHub token (from its file, which git's credential helper and `gh` read afresh), the token for Chopin's tools, and the run's AI launch (see [AI accounts through Chopin](#ai-accounts-through-chopin)). No renewal is asked sooner than its first retry's wait after the last one was answered, so one that arrives already expired, as when clocks disagree, isn't asked for again at once. A GitHub token renewal that fails for a reason that may pass never ends a build: the expired token is removed the moment it expires, so nothing pushes with it, and the renewal is tried again until a new one is written. The token for Chopin's tools is removed the moment it expires too. Only Chopin refusing a GitHub token for good, such as the person losing push access, ends the build, saying why.
-
-Once the agent exits, nothing is renewed and no heartbeat is sent, however long its last report takes to reach Chopin. A renewal still on its way is abandoned. Every GitHub token the run was handed that hasn't expired is revoked at GitHub (`DELETE /installation/token`), by `chopin` and by Chopin, which revokes each one it handed out once the run ends there (a Stop, a finish, a failure, or the machine being revoked), and tries again until GitHub answers or the token expires. Chopin keeps the tokens it must revoke in memory only, so one handed out before Chopin restarts that `chopin` can't revoke lapses within its hour instead. A Planner's token is revoked only when its machine is; otherwise it lapses within its hour after the Planner's command.
+- **No time limit on builds:** Builds and rebuilds run until finished, stopped, failed, or unreachable past `CHOPIN_BUILD_RESUME_MS` (default 10 minutes). Unlimited build time requires `chopin` 0.0.56 or later paired with a Chopin server that supports it: an older `chopin` stops a build's agent after 4 hours, and an older server ends a build about a minute after heartbeats stop. Investigations time out after 1 hour; prototypes after 20 minutes.
+- **Automatic renewal and revocation:** The connector renews the GitHub token file, MCP token file, and AI launch before expiry for the entire run. Expired tokens are deleted immediately so nothing pushes with stale credentials, while transient renewal failures retry without ending the run (only a permanent refusal, such as lost push access, ends a build). When a run exits, `chopin` revokes every unexpired GitHub installation token it held (`DELETE /installation/token`); Chopin's server also revokes run tokens it handed out when the run ends or its machine is revoked, retrying until GitHub answers or the token expires. Because the server keeps issued tokens in memory only, any token handed out before a server restart that `chopin` cannot revoke lapses within its 1-hour lifetime instead. A Planner's GitHub token is revoked only when its machine is revoked; otherwise it lapses within its hour.
 
 If Chopin refuses a token, the job never starts and prints the refusal reason (see [Refusals](github-app-identity.md#refusals)). `chopin status` checks access for every registered checkout without minting tokens:
 

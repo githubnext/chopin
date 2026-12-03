@@ -55,11 +55,14 @@ A repository administrator sets up the environment once in **Settings > Environm
 
 If a connector change breaks compatibility with deployed servers, bump `CONNECTOR_PROTOCOL` in `apps/connector/src/version.ts` and update the accepted range `CONNECTOR_PROTOCOLS` in `apps/server/src/experiments/routes.ts`. A server rejects connectors outside its range and tells the user to run `chopin update <version>`.
 
-| Protocol | What changed                                                                                  | Rollout order                                    |
-| -------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------ |
-| 2        | One-time machine pairing with a stored machine token (incompatible with protocol 1 clients)   | Release CLI (`cli-v0.0.1`+) before server deploy |
-| 4        | Planner polling (`wait_for_work`) for `--planner-command`; older servers reject it            | Deploy server first, then release CLI            |
-| 6        | Claimed document ID sent on build renewals and status reports; older servers reject the field | Deploy server first, then release CLI            |
+| Protocol | What changed                                                                                            | Rollout order                                    |
+| -------- | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
+| 2        | One-time machine pairing with a stored machine token (incompatible with protocol 1 clients)             | Release CLI (`cli-v0.0.1`+) before server deploy |
+| 4        | Planner polling (`wait_for_work`) for `--planner-command`; older servers reject it                      | Deploy server first, then release CLI            |
+| 5        | Connects the whole machine rather than one checkout (works across any pushable repository)              | Deploy server first, then release CLI            |
+| 6        | Claimed document ID sent on build renewals and status reports; older servers reject the field           | Deploy server first, then release CLI            |
+| 7        | Repository-scoped GitHub App installation tokens with bot/starter attribution (fails closed if missing) | Configure App key + deploy server, then CLI      |
+| 8        | Mandatory NVX microVMs (`chopin-connector-sandbox: nvx`); older connectors are refused new work         | Release CLI (`cli-v0.0.32`+) before server       |
 
 A running server recommends the CLI version listed in its own `apps/connector/package.json` (unless `CONNECTOR_VERSION` overrides it), and `chopin update` installs that recommended version. Publish a new CLI release before deploying a server whose `package.json` points to it, or set `CONNECTOR_VERSION` to an already published release in the meantime.
 
@@ -86,9 +89,3 @@ gh attestation verify chopin-linux-x64 -R githubnext/chopin
 If a run fails before the GitHub release is created, fix the issue, delete the remote tag (`git push origin :refs/tags/cli-v0.2.0`), and push the tag again on the fixed commit (or bump to the next version). Never replace assets on an already published release, because its checksums and attestations are tied to the original files.
 
 The binaries are not code-signed or notarized. Installing via `curl` or PowerShell `irm` does not add a browser download quarantine mark, so macOS Gatekeeper and Windows SmartScreen do not block them.
-
-## Notes for the next release
-
-- Build heartbeat retries cap their backoff at 10 seconds while Chopin is unreachable, so a restarted server hears from an active build well inside the default 10-minute resume window. No protocol bump is needed: protocol 6 connectors (`chopin` 0.0.16+) already include the document ID.
-- While Chopin is unreachable during a run, the terminal prints **Still trying to reach Chopin (attempt 4, 40 s, HTTP 502), the run keeps going.** at most every 10 seconds (showing only the HTTP status or error code), followed by **Back in contact with Chopin after 47 s.** once Chopin responds.
-- Development installs running as a background service must run `chopin connect` and then `chopin service install` again, because the service now runs from its own saved copy of the settings.

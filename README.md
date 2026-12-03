@@ -93,7 +93,7 @@ bun run migrate
 bun run dev
 ```
 
-`compose.local.yaml` exposes PostgreSQL on port 5432 of your machine, so use it only on a trusted development computer. For a network-facing deployment, follow [Self-hosting](docs/self-hosting.md).
+`compose.local.yaml` exposes PostgreSQL on port 5432 of your machine, so use it only on a trusted development computer. If port 5432 is already in use, start PostgreSQL on another loopback port (for example `docker run -d --name chopin-db -e POSTGRES_USER=chopin -e POSTGRES_PASSWORD=chopin -e POSTGRES_DB=chopin -p 127.0.0.1:5439:5432 postgres:17`) and update the port in `DATABASE_URL` inside `.env`; note that `bun run test:postgres` hard-codes `127.0.0.1:5432` in `package.json` and `bun run db:down` will not remove a container started by hand. For a network-facing deployment, follow [Self-hosting](docs/self-hosting.md).
 
 Press `Ctrl-C` to stop the local server. Run `bun run db:down` to stop and remove the Docker containers.
 
@@ -158,40 +158,66 @@ The **Machines** page (`/machines`) on your Chopin server generates a ready-to-r
 
 ## Documentation
 
+### Using Chopin
+
 | Topic                                      | Document                                                     |
 | ------------------------------------------ | ------------------------------------------------------------ |
-| Deploy and operate an instance             | [Self-hosting](docs/self-hosting.md)                         |
-| Deploy without anyone noticing             | [Deploys nobody can see](docs/zero-downtime-deploys.md)      |
-| Configure identity and access              | [Authentication](docs/authentication.md)                     |
-| Let machines push as Chopin's GitHub App   | [GitHub App identity](docs/github-app-identity.md)           |
-| Run Chopin's work on your own machine      | [chopin CLI](docs/chopin-cli.md)                             |
-| Run local investigations and prototypes    | [Local investigations](docs/local-experiments.md)            |
-| Connect an external coding agent           | [Local agent MCP](docs/local-agent-mcp.md)                   |
-| Run a document's Planner in your own agent | [Agent connection](docs/agent-connection.md)                 |
-| Understand the system                      | [Architecture](docs/architecture.md)                         |
-| Understand channel identity and access     | [Repository channels](docs/channels.md)                      |
-| Understand persistence                     | [Storage](docs/storage.md)                                   |
-| Capture and record open decisions          | [Decisions](docs/decisions.md)                               |
-| Review the hosted agent boundary           | [Hosted agent](docs/hosted-agent.md)                         |
-| Understand automatic participation in Chat | [Automatic participation](docs/conversation-initiative.md)   |
-| Understand research offers from Chat       | [Research offers from Chat](docs/conversation-research.md)   |
-| Register durable background jobs           | [Background jobs](docs/background-jobs.md)                   |
-| Review experimental implementation handoff | [Implementation lifecycle](docs/implementation-lifecycle.md) |
-| Run local implementation builds            | [Local implementation](docs/local-launcher.md)               |
-| Develop on exe.dev                         | [exe.dev development](docs/exe-dev.md)                       |
-| Test an authenticated pull request preview | [PR preview testing](docs/preview-testing.md)                |
-| Work on the repository                     | [Maintainer guide](AGENTS.md)                                |
+| Connect your own machine (`chopin` CLI)    | [Use your own machine with Chopin](docs/chopin-cli.md)       |
+| CLI file layout, service, and JSON output  | [chopin CLI reference](docs/chopin-cli-reference.md)         |
+| Capture and settle open decisions          | [Decisions](docs/decisions.md)                               |
+| Automatic participation in Chat            | [Automatic participation](docs/conversation-initiative.md)   |
+| Research offers from Chat                  | [Research offers from Chat](docs/conversation-research.md)   |
+| Run local codebase investigations & spikes | [Local investigations](docs/local-experiments.md)            |
+| Connect an external coding agent over MCP  | [Connect a local coding agent](docs/local-agent-mcp.md)      |
+| Turn plans into tracked builds             | [Implementation lifecycle](docs/implementation-lifecycle.md) |
+
+### Operating and deploying
+
+| Topic                                    | Document                                                |
+| ---------------------------------------- | ------------------------------------------------------- |
+| Deploy and operate a Chopin server       | [Self-hosting](docs/self-hosting.md)                    |
+| Overlap restarts with zero downtime      | [Deploys nobody can see](docs/zero-downtime-deploys.md) |
+| Configure GitHub sign-in and access      | [Authentication](docs/authentication.md)                |
+| Let paired machines push as Chopin's App | [GitHub App identity](docs/github-app-identity.md)      |
+
+### Architecture and reference
+
+| Topic                                       | Document                                               |
+| ------------------------------------------- | ------------------------------------------------------ |
+| System overview and trust boundaries        | [Architecture](docs/architecture.md)                   |
+| Channel identity, HTTP routes, and inbox    | [Repository channels](docs/channels.md)                |
+| PostgreSQL persistence and migrations       | [Storage and persistence](docs/storage.md)             |
+| Hosted Planner harnesses and AI credentials | [Hosted agent (Planner)](docs/hosted-agent.md)         |
+| Remote Planner WebSocket protocol           | [Agent connection](docs/agent-connection.md)           |
+| NVX microVM sandboxes and machine resources | [Agents in NVX microVMs](docs/nvx-sandbox.md)          |
+| Planned machine runner roadmap              | [Machine runner design](docs/machine-runner-design.md) |
+| Durable background jobs and workers         | [Background jobs and workers](docs/background-jobs.md) |
+
+### Contributing
+
+| Topic                                       | Document                                                    |
+| ------------------------------------------- | ----------------------------------------------------------- |
+| Repository layout, conventions, and testing | [Maintainer guide](AGENTS.md)                               |
+| Design tokens, contrast, and exceptions     | [Working with the design contract](docs/design-contract.md) |
+| Reusing standalone assistant-ui components  | [Adding an assistant-ui element](docs/assistant-ui.md)      |
+| Develop on a remote exe.dev VM              | [exe.dev remote development](docs/exe-dev.md)               |
+| Test authenticated PR previews              | [PR preview testing](docs/preview-testing.md)               |
+| Release the `chopin` CLI                    | [Releasing the chopin CLI](docs/releasing-cli.md)           |
 
 ## Development
 
+Follow [Run locally](#run-locally) above to install prerequisites, register a local GitHub App, configure `.env`, and start PostgreSQL. Then use these verification commands:
+
 ```bash
-bun test              # unit and in-memory adapter tests
-bun run test:postgres # PostgreSQL storage contract and lifecycle tests
-bun run e2e           # browser and system integration suite
-bun run types         # TypeScript checks across the workspace
-bun run ci            # formatting, lint, and token checks
+bun test                 # unit and in-memory adapter tests
+bun run test:postgres    # PostgreSQL storage contract and lifecycle tests
+bun run e2e              # browser and system integration suite
+bun run design:behavior  # Playwright design behavior and contrast suite
+bun run types            # TypeScript checks across the workspace
+bun run build            # build web client and chopin connector
+bun run ci               # formatting, lint, token, and design-contract checks
 ```
 
-Run `bun run e2e:browsers` once to install Chromium. The browser suite builds the web app and starts temporary PostgreSQL databases and Chopin servers automatically. See [AGENTS.md](AGENTS.md) for repository layout, test selection, and engineering rules.
+Run `bun run e2e:browsers` once to install Chromium. The browser suite builds the web app and starts temporary PostgreSQL databases and Chopin servers automatically. See [AGENTS.md](AGENTS.md) for the full command reference, repository map, testing strategy, and engineering invariants.
 
 Report security issues through [SECURITY.md](SECURITY.md). Participation follows the [Code of Conduct](CODE_OF_CONDUCT.md), and the source is under the [MIT License](LICENSE.md).

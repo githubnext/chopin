@@ -68,7 +68,7 @@ Card and access rules:
 ```sh
 bun test packages/experiment apps/connector apps/server/src/experiments
 bun run e2e experiments.e2e.ts connector.e2e.ts --project=chromium
-CHOPIN_TEST_ACP_COMMAND='["copilot","--acp","--no-auto-update"]' \
+CHOPIN_TEST_ACP_COMMAND='["copilot","--acp","--allow-all"]' \
   bun test apps/connector/src/acp.test.ts --test-name-pattern 'real ACP'
 ```
 
