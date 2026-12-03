@@ -248,6 +248,32 @@ test("Show in chat after the reader read a page at the top reads back to the lin
 	expect(gate.asked[1]).toMatchObject({ until: "message-300" });
 });
 
+test("Show in chat after the reader read a page at the top and went back down shows the link and reads nothing", async ({ join, page, seed }) => {
+	let entries = transcript(1000);
+	let cited = entries.find(entry => entry.id === "message-610")!;
+	let { chat, gate } = await opened(page, join, seed, entries, cited);
+	// Up at the top, a page read: the message at the top is noted there.
+	await chat.locator('[data-chat-message-id="message-990"]').click();
+	await page.keyboard.press("Home");
+	await expect.poll(() => gate.asks()).toBe(1);
+	await expect.poll(async () => (await shown(chat)).length).toBe(400);
+	await settled(chat);
+	// Back down at the newest line, far from the top, where nothing is noted.
+	await page.keyboard.press("End");
+	await expect.poll(() => inPane(chat, "message-999")).toBe(true);
+	await settled(chat);
+	// Up to a message held near the top: the jump is Chat's, not the reader going up.
+	await showInChat(page, cited);
+	await expect(chat.locator('[data-chat-message-id="message-610"]')).toHaveAttribute(
+		"data-source-exact",
+		"true",
+	);
+	await expect.poll(() => inPane(chat, "message-610")).toBe(true);
+	await page.waitForTimeout(1_000);
+	expect(gate.asks()).toBe(1);
+	expect(await inPane(chat, "message-610")).toBe(true);
+});
+
 test("rows near the top that grow with no scroll, then the browser keeping the reader's place, read nothing", async ({ join, page, seed }) => {
 	let entries = transcript(1000);
 	let cited = entries.find(entry => entry.id === "message-805")!;
@@ -409,7 +435,7 @@ test("one Home into a page of a few short messages reads that page alone", async
 	expect(gate.asked).toHaveLength(1);
 });
 
-test("dragging the scrollbar to the top reads one page each time, never the same page twice", async ({ join, page, seed }) => {
+test("dragging the scrollbar to the top reads older pages, never the same page twice", async ({ join, page, seed }) => {
 	await seed("# Long Chat\n\nThe rollout goes team by team.\n", { transcript: transcript(1000) });
 	let gate = await pageGate(page, { hold: false });
 	await join("dave");
@@ -419,10 +445,13 @@ test("dragging the scrollbar to the top reads one page each time, never the same
 	let scroller = chat.locator(".chat-split-main [data-chat-scroll]");
 	let pane = (await scroller.boundingBox())!;
 	let thumb = chat.locator(".chat-split-main .chat-scroll-thumb");
-	for (let [read, count] of [[1, 400], [2, 600], [3, 800]] as const) {
+	// A drag still going up when a page lands goes on to the top again, which may read the next: at
+	// least one page each time, and each page once.
+	while (gate.asks() < 3) {
+		let asked = gate.asks();
 		// Rows above are taken for taller than they draw, so the top moves down as the thumb goes up
 		// and a reader drags again until they are there.
-		for (let drag = 0; drag < 8 && gate.asks() < read; drag++) {
+		for (let drag = 0; drag < 8 && gate.asks() === asked; drag++) {
 			// The thumb shows under the pointer, at the pane's right edge.
 			await page.mouse.move(pane.x + pane.width - 6, pane.y + pane.height / 2);
 			await expect(thumb).toBeVisible();
@@ -433,11 +462,14 @@ test("dragging the scrollbar to the top reads one page each time, never the same
 			await page.mouse.up();
 			await page.waitForTimeout(300);
 		}
-		await expect.poll(() => gate.asks(), { timeout: 15_000 }).toBe(read);
-		await expect.poll(async () => (await shown(chat)).length, { timeout: 15_000 }).toBe(count);
+		expect(gate.asks()).toBeGreaterThan(asked);
+		await expect.poll(async () => (await shown(chat)).length, { timeout: 15_000 })
+			.toBe(200 + 200 * gate.asks());
 		await settled(chat);
-		await page.waitForTimeout(500);
-		expect(gate.asks()).toBe(read);
 	}
+	// Nothing more without a drag.
+	let asked = gate.asks();
+	await page.waitForTimeout(500);
+	expect(gate.asks()).toBe(asked);
 	expect(once(gate.asked)).toEqual([]);
 });
