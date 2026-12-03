@@ -1027,7 +1027,7 @@ export function implementationConnector(
 						takesRetryAt: true,
 						// Asked for by someone other than the machine's owner: its connector runs it apart from
 						// everything of the owner's.
-						...(picked.machineOwner !== undefined ? { guest: true as const } : {}),
+						...(picked.user !== connection.owner ? { guest: true as const } : {}),
 					});
 					// Its machine claimed it and the answer was lost: the same claim, on this connection.
 					if (build.state === "starting") {

@@ -2046,6 +2046,27 @@ test("a machine runs as many builds at once as its connector reports, and the re
 	expect(connections.take(id, "f", 6)).toBe("queued");
 });
 
+test("a machine that drains starts no build, and one it was given but hasn't claimed waits", () => {
+	let connections = new Connections(() => 0);
+	let connection = machineConnection(connections, "machine", 2);
+	let { id } = connection;
+	expect(connections.take(id, "a", 1)).toBe("held");
+	connections.hold(id, "a");
+	expect(connections.take(id, "b", 2)).toBe("held");
+	connection.about = { ...connection.about, draining: true };
+	connections.resized(id);
+	// The claimed build runs on; the other gives its slot back, and nothing new takes one.
+	expect(connections.heldBy(id)).toEqual(["a"]);
+	expect(connections.queued(id)).toEqual(["b"]);
+	expect(connections.take(id, "c", 3)).toBe("queued");
+	expect(connections.room(id)).toBe(false);
+	// It stops draining (its connector restarted): what waits starts again.
+	let { draining: _, ...about } = connection.about;
+	connection.about = about;
+	connections.resized(id);
+	expect(connections.heldBy(id)).toEqual(["a", "b"]);
+});
+
 test("a newer request waits behind older ones even while a slot is free", () => {
 	let connections = new Connections(() => 0);
 	let connection = machineConnection(connections, "machine", 1);

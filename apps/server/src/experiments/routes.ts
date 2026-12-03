@@ -789,15 +789,28 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/**
 	 * Nothing can take the work: `machine-offline`, naming the machine, when the person chose one,
 	 * `machine-unavailable` when it is a teammate's that is online but no longer takes their work,
-	 * else `no-workspace`; `machine-choice-unavailable` while their choice cannot be read. A chosen
-	 * machine is never silently replaced by another.
+	 * or one, theirs or chosen, that drains, else `no-workspace`; `machine-choice-unavailable` while
+	 * their choice cannot be read. A chosen machine is never silently replaced by another.
 	 */
 	async function refuseOffline(owner: string, documentId: string): Promise<never> {
 		await readChoices();
 		let chosen = connections.chosen(documentId, owner);
-		if (!chosen) fail("no-workspace");
+		if (!chosen) {
+			// Their own machines are all draining: say which, rather than that they have none.
+			let channel = await auth.storage.channels.get(documentId);
+			let draining = channel
+				&& connections.list(channel.repositoryId, owner).find(value => value.about?.draining);
+			if (draining) {
+				let label = (await auth.storage.machines.get(draining.machineId))?.label ?? draining.label;
+				fail("machine-unavailable", guestsRefusedMessage(label, true));
+			}
+			fail("no-workspace");
+		}
 		let machine = await auth.storage.machines.get(chosen);
 		let live = machine ? connections.machine(machine.id) : [];
+		if (machine && live.length && live.every(value => value.about?.draining)) {
+			fail("machine-unavailable", guestsRefusedMessage(machine.label, true));
+		}
 		if (machine && machine.userId !== owner && live.length) {
 			if (machine.shared && !live.some(takesGuests)) {
 				fail(
@@ -956,10 +969,20 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let finishes = !!finishing.get(machineId)?.documents.has(channel.id);
 		return connections.machine(machineId).some(value =>
 			serves(value, channel.repositoryId) && runsPlanners(value)
+			// A machine that drains takes no Planner, and keeps one only while it is busy there.
+			&& (!value.about?.draining || drainingKeeps(machineId, channel.id))
 			&& (value.owner === user || finishes
-				|| !!value.shared && takesGuests(value)
+				|| !!value.shared && !!value.about?.guests
 					&& !!reach.get(reachKey(machineId, channel.repositoryId))?.ok)
 		);
+	}
+	/**
+	 * Whether a draining machine keeps a document's Planner: it runs there now and is busy, replying
+	 * or waiting on a question it asked. Once it is idle, it moves.
+	 */
+	function drainingKeeps(machineId: string, documentId: string) {
+		let attached = options.attachments?.();
+		return attached?.holding(documentId)?.machineId === machineId && !!attached.busy(documentId);
 	}
 	/**
 	 * Stop the teammates' Planners a machine that is no longer shared kept while they were mid-work,
@@ -1269,7 +1292,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let holder = options.attachments?.()?.holding(documentId);
 			if (holder && holder.userId !== connection.owner) continue;
 			if (holder?.disconnected && holder.machineId !== connection.machineId) continue;
+			// A teammate's Planner held for the machine goes back to it only while it takes guests.
+			let owners = channel.createdBy === connection.owner
+				|| connections.chosen(documentId, connection.owner) === connection.machineId;
+			if (!owners && !takesGuests(connection)) continue;
 			await add(channel);
+		}
+		// A machine that drains starts no Planner, and keeps one only while it is busy there.
+		if (connection.about?.draining) {
+			documents = documents.filter(document => drainingKeeps(connection.machineId, document.id));
 		}
 		let told = new Map(dispatched.get(connection.machineId));
 		let wanted = new Set(documents.map(document => document.id));
@@ -3759,10 +3790,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					if (poll.busy || (await machineWork(connection, ["running", "publishing"])).length) {
 						return;
 					}
-					return (await work(connection, ["queued"])).map(item => ({
-						id: item.id,
-						kind: "experiment",
-					}))[0];
+					// A machine that drains starts nothing new, and a teammate's waits for a machine that
+					// may still take it.
+					if (connection.about?.draining) return;
+					for (let item of await work(connection, ["queued"])) {
+						if (await mayTake(connection, requesterOf(item), item.documentId)) {
+							return { id: item.id, kind: "experiment" };
+						}
+					}
 				};
 				let offered = await queued();
 				if (!offered && !untold(connection, machine)) {
@@ -3832,6 +3867,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					}
 					let offered = await service.store.get(id);
 					if (!offered || offered.connectionId !== connection.id) fail("connection-forbidden");
+					// A claim made already, its answer lost, carries on; a new one starts nothing on a machine
+					// that drains, nor a teammate's on a machine that no longer takes it.
+					if (offered.state === "queued") {
+						if (connection.about?.draining) fail("workspace-busy");
+						if (!await mayTake(connection, requesterOf(offered), offered.documentId)) {
+							await service.stop(
+								id,
+								"interrupted",
+								"This machine no longer takes your work. Choose another machine and run it again.",
+							);
+							fail("invalid-state");
+						}
+					}
 					let channel;
 					try {
 						channel = await target(caller, connection, offered.documentId);

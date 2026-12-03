@@ -673,7 +673,10 @@ export class Connections {
 		if (!this.#choicesRead && chosen !== null) return [];
 		let last = this.#used.get(documentId);
 		let favorite = chosen ? undefined : this.#favorites.get(owner);
-		return this.list(repositoryId, owner).filter(value => !chosen || value.machineId === chosen)
+		// A machine that drains takes nothing new.
+		return this.list(repositoryId, owner).filter(value =>
+			(!chosen || value.machineId === chosen) && !value.about?.draining
+		)
 			.sort((a, b) =>
 				Number(b.machineId === favorite) - Number(a.machineId === favorite)
 				|| Number(b.id === last) - Number(a.id === last)

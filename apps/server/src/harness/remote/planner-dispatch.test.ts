@@ -240,6 +240,17 @@ async function dispatchServer(
 			let text = result.content[0].text as string;
 			return result.isError ? { error: text } : JSON.parse(text);
 		}
+		/** One tool call on the connection, as its connector makes, with what it answered. */
+		async function call(name: string, args: Record<string, unknown> = {}) {
+			let response = await send("/connector/mcp", {
+				bearer: connection,
+				headers: { ...CONNECTOR, ...connector.headers },
+				body: { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name, arguments: args } },
+			}, AbortSignal.timeout(300));
+			let result = (await response.json()).result;
+			let text = result.content[0].text as string;
+			return result.isError ? { error: text } : JSON.parse(text);
+		}
 		/** The Planner credential the connector asks for before it starts a backend. */
 		async function credential(document = channel.id) {
 			let issued = await send("/api/connector/planner", {
@@ -284,6 +295,7 @@ async function dispatchServer(
 			token,
 			connectionId,
 			poll,
+			call,
 			credential,
 			backend,
 			report,
@@ -1829,10 +1841,11 @@ describe("a teammate's machine shared with teammates", () => {
 	});
 
 	/** rival's shared build-box runs the member's document's Planner, attached with a live session. */
-	async function sharedAndAttached() {
+	/** `headers`: what build-box's connector says on every request, which a test may change. */
+	async function sharedAndAttached(headers: Record<string, string> = {}) {
 		let dispatch = await dispatchServer();
 		let { machine, share, visit, channel, server } = dispatch;
-		let box = await machine("rival", "U_rival", "build-box");
+		let box = await machine("rival", "U_rival", "build-box", { headers });
 		await share("rival", box.id);
 		await visit();
 		await box.poll([]);
@@ -1906,6 +1919,25 @@ describe("a teammate's machine shared with teammates", () => {
 		await Bun.sleep(50);
 		expect(await stillRuns()).toBe(false);
 		expect(await link.next("refused")).toMatchObject({ code: "access-revoked" });
+	});
+
+	it("keeps a teammate's Planner through its reply when its machine drains, then stops it", async () => {
+		let headers: Record<string, string> = {};
+		let { link, session, stillRuns } = await sharedAndAttached(headers);
+		let turn = session.doPromptTurn({
+			prompt: "outline the plan",
+			skills: [],
+			tools: [],
+			emit: () => {},
+		});
+		let { turn: id } = await link.next("turn");
+		await turn;
+		// Its connector starts draining, which it says on every request from now on.
+		headers[CONNECTOR_DRAINING_HEADER] = "1";
+		expect(await stillRuns()).toBe(true);
+		link.send({ type: "turn-end", session: "planner-session", turn: id, status: "finished" });
+		await Bun.sleep(50);
+		expect(await stillRuns()).toBe(false);
 	});
 
 	it("keeps it through an open question when shared again meanwhile, and stops nothing later", async () => {
@@ -2842,6 +2874,69 @@ describe("choosing a teammate's shared machine for a document", () => {
 			message: unavailableMessage("build-box"),
 		});
 		expect((await runtime.service.store.get(unavailable.id))?.connectionId).toBeUndefined();
+	});
+
+	it("offers a teammate's investigation as a guest launch, and nothing once its machine drains", async () => {
+		let { machine, choose, send, channel } = await dispatchServer();
+		let headers: Record<string, string> = {};
+		let box = await machine("guest", "U_guest", "build-box", { bare: true, shared: true, headers });
+		await choose("member", box.id);
+		let run = async () => {
+			let id = crypto.randomUUID();
+			await send(`/api/documents/${channel.id}/experiments`, {
+				login: "member",
+				body: { id, brief: "Measure startup" },
+			});
+			let started = await send(`/api/documents/${channel.id}/experiments/${id}/run`, {
+				login: "member",
+				body: {},
+			});
+			expect(started.status).toBe(200);
+			return id;
+		};
+		let first = await run();
+		expect(await box.call("wait_for_work")).toMatchObject({ id: first, kind: "experiment" });
+		// member's, not the machine owner's: its connector runs it apart from the owner's.
+		expect(await box.call("claim_experiment", { id: first })).toMatchObject({ guest: true });
+		let cancelled = await send(`/api/documents/${channel.id}/experiments/${first}/cancel`, {
+			login: "member",
+			body: {},
+		});
+		expect(cancelled.status).toBe(200);
+		let second = await run();
+		// Its connector starts draining after that one was queued: it is neither offered nor claimed.
+		headers[CONNECTOR_DRAINING_HEADER] = "1";
+		expect(await box.call("wait_for_work")).toMatchObject({ waiting: true });
+		expect(await box.call("claim_experiment", { id: second }))
+			.toEqual({ error: "workspace-busy: workspace-busy" });
+	});
+
+	it("starts nothing of its owner's on a machine that drains, and says so", async () => {
+		let { machine, choose, send, channel } = await dispatchServer();
+		let laptop = await machine("member", "U_member", "laptop", {
+			headers: { [CONNECTOR_DRAINING_HEADER]: "1" },
+		});
+		let id = crypto.randomUUID();
+		await send(`/api/documents/${channel.id}/experiments`, {
+			login: "member",
+			body: { id, brief: "Measure startup" },
+		});
+		let run = () =>
+			send(`/api/documents/${channel.id}/experiments/${id}/run`, { login: "member", body: {} });
+		// On Default machine, and with the machine chosen, alike.
+		for (let chosen of [false, true]) {
+			if (chosen) {
+				let picked = await choose("member", laptop.id);
+				expect(picked.planner).toEqual({ state: "none", login: null, machine: null });
+			}
+			let refused = await run();
+			expect(refused.status).toBe(409);
+			expect(await refused.json()).toEqual({
+				error: "machine-unavailable",
+				message: guestsRefusedMessage("laptop", true),
+			});
+		}
+		expect(await laptop.poll([])).toEqual({ waiting: true });
 	});
 
 	it("runs no teammate's work on a shared machine whose chopin can't run it apart from its owner's, or that drains", async () => {
