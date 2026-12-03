@@ -1,4 +1,5 @@
 import { dlopen, FFIType, ptr } from "bun:ffi";
+import { spawn } from "node:child_process";
 
 /**
  * Running Windows' own PowerShell as an administrator, which Windows asks the person to allow:
@@ -99,4 +100,25 @@ export async function runAsAdministrator(
 	} finally {
 		k.CloseHandle(process as never);
 	}
+}
+
+/**
+ * Runs `file` with `parameters` from `directory`, hidden, with this process's own token, and answers
+ * its exit code: for a chopin that is an administrator's already, elevated or SYSTEM, which Windows
+ * asks nothing, as at a machine's provisioning, where no one could answer a prompt.
+ */
+export function runElevated(
+	file: string,
+	parameters: string,
+	directory: string,
+): Promise<{ declined: false; code: number }> {
+	return new Promise((resolve, reject) => {
+		let child = spawn(file, parameters.split(" "), {
+			cwd: directory,
+			stdio: "ignore",
+			windowsHide: true,
+		});
+		child.once("error", reject);
+		child.once("exit", code => resolve({ declined: false, code: code ?? 1 }));
+	});
 }
