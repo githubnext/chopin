@@ -11,6 +11,7 @@
 | 3 & 4 | Isolated runs (microVM / fallback)     | **Superseded and shipped via NVX microVMs** with no process-sandbox fallback (`nvx-sandbox.md`) |
 | 5     | `.chopin/blueprint.yaml` and snapshots | Planned (design below)                                                                          |
 | 6     | Desktop, Chrome, live view, recordings | Planned (design below)                                                                          |
+| 7     | Pool machines the server owns          | Shipped (design below; see [The pool](chopin-cli.md#the-pool))                                  |
 
 ## Goal
 
@@ -132,6 +133,16 @@ clone:
 - **Computer tools:** `chopin-machine` exposes `computer`, `browser`, and `desktop` tools running inside the guest.
 - **Live view and VS Code:** Using the connector's outbound connection (opening no inbound ports on the machine), Chopin relays a live **Desktop** VNC stream and **VS Code** tab into a **Machine** pane beside the run card. Clicking **Take over** pauses the agent's computer tool until control is handed back. Active viewers hold the machine non-idle for Stage 1 updates.
 - **"Test the app":** After opening PRs, a verification turn starts the app using the blueprint's `knowledge` commands, exercises it in Chrome, records video/screenshots with `ffmpeg`, and attaches evidence to the PR (via `gh pr comment --attach` or Chopin-hosted run artifacts).
+
+### Stage 7: pool machines and fair share
+
+**Outcome:** A deployment can run Planners, builds and investigations for people who own no machine, on machines the server owns.
+
+- **A machine kind the server owns.** A pool machine has no owner (`StoredMachine.owner` is `{ kind: "pool" }`) and no GitHub authorization or database login of its own. An operator (`CHOPIN_OPERATORS`) pairs each with a one-time key minted for its name; every admitted person may use the pool. Every launch on it is a guest launch, which runs as its requester with state of its own, as a teammate's does on a shared machine.
+- **Placement.** Work goes to the pool when its requester chose it, favors it, or has no machine connected that takes it; people with a machine keep it as their default. A launch needs what its document needs (capability labels such as `os:windows` or `tool:verus`, the pool adding its default OS), and is refused at once when no pool machine has it.
+- **One line, in turn, under caps.** The pool keeps one line for all its machines (`PoolQueue`), and a launch is bound to a machine only when one admits it, under the pool's lock, against the room its connector reports less what it holds itself. People take turns, the one served longest ago first; each person's own launches start oldest first; and each runs at most `POOL_PLANNERS_PER_USER` Planners and `POOL_RUNS_PER_USER` builds and investigations at once. Under weak fairness of admission, everyone under their cap with work waiting runs (a seeded test checks it, as does the TLA+ model of the whole scheme).
+- **On a person's own shared machine,** the same turns and caps apply to teammates, after the owner's own work. A slot that frees goes to the next teammate in the same step whenever the owner has nothing waiting, so teammates run under strong fairness of their admission.
+- **Lost machines and moves.** A pool machine with no connection left is lost: what it hadn't started goes back in line at its place, a build it ran ends saying so, and its Planners move to another pool machine, each Planner on one host at a time. A Planner idle 5 minutes gives its room to work waiting for one.
 
 ## Security and observability summary
 
