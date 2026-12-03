@@ -61,9 +61,10 @@ export type GitHubToken = {
 	/** Every token handed out so far, to mask wherever they might be printed. */
 	secrets(): string[];
 	/**
-	 * Stops renewing and deletes the file and gh's configuration. With `revoke`, every token handed
-	 * out that hasn't expired, and one a renewal on its way brings back within `REVOKE_MS` after,
-	 * which nothing waits for, is revoked meanwhile.
+	 * Stops renewing and deletes the file and gh's configuration; called again, it does nothing. With
+	 * `revoke`, every token handed out that hasn't expired, and one a renewal on its way brings back
+	 * within `REVOKE_MS` after, which nothing waits for, is revoked meanwhile; without, a renewal on
+	 * its way is aborted at once.
 	 */
 	stop(): Promise<void>;
 };
@@ -155,7 +156,8 @@ export async function githubToken(
 	};
 	/**
 	 * Aborted `REVOKE_MS` after `stop`: a renewal on its way when the run ends may already have had
-	 * Chopin mint a token, so its answer is waited for that long and the token in it revoked.
+	 * Chopin mint a token, so its answer is waited for that long and the token in it revoked. Without
+	 * `revoke`, aborted at once.
 	 */
 	let asking = new AbortController();
 	let ask = async () => {
@@ -308,12 +310,16 @@ export async function githubToken(
 		expired: lapsed.signal,
 		secrets: () => [...seen],
 		async stop() {
+			// A prototype's run stops its token before its agent starts, and again as it ends.
+			if (stopped) return;
 			stopped = true;
 			clearTimeout(timer);
 			clearTimeout(expiry);
 			// A renewal answered from now on revokes its token rather than writing it, and one that
 			// already wrote it has its write queued before the removal; nothing here waits for it.
-			setTimeout(() => asking.abort(), REVOKE_MS).unref?.();
+			// Without `revoke` (a Planner's), its answer would only be dropped: it is asked no more.
+			if (options.revoke) setTimeout(() => asking.abort(), REVOKE_MS).unref?.();
+			else asking.abort();
 			await remove();
 			for (let { token, expiresAt } of handed) {
 				if (Date.now() < expiresAt) void revoking(token, expiresAt);
