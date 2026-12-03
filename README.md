@@ -73,6 +73,8 @@ Issues:          Read-only
 Metadata:        Read-only (automatic)
 ```
 
+If you restrict sign-in with `GITHUB_ALLOWED_ORGANIZATIONS`, also grant **Organization permissions > Members: Read-only**, install the App on each allowed organization, and have an owner accept it (see [Organization admission](docs/authentication.md#organization-admission)).
+
 ### 2. Install dependencies and configure `.env`
 
 ```bash

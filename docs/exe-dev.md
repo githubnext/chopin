@@ -59,6 +59,7 @@ GITHUB_APP_SLUG=<app-slug>
 GITHUB_APP_CLIENT_ID=<client-id>
 GITHUB_APP_CLIENT_SECRET=<client-secret>
 # Optional: limit sign-in to members of a GitHub organization
+# (requires Members: Read-only on the App; see docs/authentication.md#organization-admission)
 GITHUB_ALLOWED_ORGANIZATIONS=githubnext
 ```
 

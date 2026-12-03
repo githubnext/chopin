@@ -23,7 +23,7 @@ Configure the App with these settings:
 - Enable **Redirect on update** when a Setup URL is set.
 - Disable webhooks.
 - Choose **Any account** so both personal accounts and organizations can install the App.
-- Prefer **Only select repositories** when installing.
+- Prefer **Only select repositories** when installing (see [Organization admission](#organization-admission) when installing on an organization).
 
 ### Repository permissions
 
@@ -48,13 +48,21 @@ Metadata:        Read-only (automatic)
 | Issues                     | Previewing linked GitHub issues. Without it, issue links appear as plain links.                      |
 | Metadata                   | Granted automatically to every GitHub App.                                                           |
 
+### Organization permissions
+
+Required only when `GITHUB_ALLOWED_ORGANIZATIONS` is set:
+
+```text
+Members:         Read-only
+```
+
+See [Organization admission](#organization-admission) for how to add the permission, accept it on each organization, and pick repositories.
+
 ### Who writes to repositories
 
 Chopin's server never pushes to a repository itself. Only work running on a paired machine pushes branches or opens pull requests, acting as the App's bot account. Before minting a one-hour, single-repository installation token with the App's private key, the server checks that the person requesting the work has push access to that repository. See [GitHub App identity](github-app-identity.md) to set this up.
 
-### Organization admission
-
-To admit users by GitHub organization membership, also grant the **Members: Read-only** organization permission and install the App on every allowed organization with an organization owner's approval.
+### User tokens and server configuration
 
 For browser users, Chopin acts with each person's own GitHub App user token so repository permissions and Copilot seats remain tied to their account. Chopin also passes that token to GitHub's Copilot MCP endpoint for the Planner's pull request tools and `/research` web search. GitHub does not document which self-registered Apps that endpoint accepts for web search; see [Troubleshooting](self-hosting.md#troubleshooting) if `/research` reports a refused login. The App's private key is used only to mint machine tokens, and no webhook secret is needed.
 
@@ -141,13 +149,42 @@ To run the automated collaboration rehearsal test, run `bun run e2e --project au
 
 ## Instance admission
 
-Use `GITHUB_ALLOWED_USERS` and `GITHUB_ALLOWED_ORGANIZATIONS` (comma-separated, case-insensitive) to restrict who can sign in to your Chopin server. If both are empty, any verified GitHub user can sign in. If either is set, a user is admitted if their username is listed or they are an active member of a listed organization. Listing explicit usernames also works as a fallback if organization membership checks are temporarily unavailable.
+Two optional environment variables (comma-separated, case-insensitive) restrict who can sign in to your Chopin server:
 
-- Organization checks inspect private memberships using the user's token (requiring the **Members: Read-only** permission on the App). Pending invites, outside collaborators, and non-member billing managers are not admitted.
+- **`GITHUB_ALLOWED_USERS`** lists GitHub usernames admitted by name. Chopin checks this list first and admits matching accounts immediately without querying GitHub for organization membership, so listed users stay unaffected if organization checks fail.
+- **`GITHUB_ALLOWED_ORGANIZATIONS`** lists GitHub organizations whose active members and admins are admitted. Pending invites, outside collaborators, and billing managers are not admitted.
+
+If both are empty, any authenticated GitHub user can sign in. If either is set, a user is admitted if they match `GITHUB_ALLOWED_USERS` or any listed organization.
+
 - Admission results are cached for 30 seconds and rechecked across browser requests, open WebSockets, MCP calls, and Planner tool calls.
 - Removing someone from the allowlist ends their active session, deletes their stored credentials, and releases any Planner ownership on the next check.
-- Temporary GitHub outages or rate limits block new sign-ins with `503` without signing out already-active browser sessions.
 - Changes to either list take effect after restarting Chopin; update the lists if a GitHub username or organization is renamed.
+
+### Organization admission
+
+Chopin checks organization membership by calling `GET /user/memberships/orgs/<org>` with the signed-in user's GitHub App user token. For browser sign-in to work with `GITHUB_ALLOWED_ORGANIZATIONS`:
+
+- the GitHub App must declare **Organization permissions > Members: Read-only**;
+- the App must be installed on every organization listed in `GITHUB_ALLOWED_ORGANIZATIONS`; and
+- an owner of each organization must accept the **Members: Read-only** permission on that organization's installation.
+
+**Add and accept the permission.** GitHub does not allow changing an App's permissions through the API, so an App manager edits them in GitHub's UI and each organization owner accepts the update:
+
+1. As an App owner or manager, open the App's settings (`https://github.com/settings/apps/<slug>` for a personal App, or `https://github.com/organizations/<org>/settings/apps/<slug>` for an organization App).
+2. Open **Permissions & events** > **Organization permissions**, set **Members** to **Read-only**, and click **Save changes**.
+3. For each organization in `GITHUB_ALLOWED_ORGANIZATIONS`:
+   - If the App is not yet installed there, an organization owner installs it at `https://github.com/apps/<slug>/installations/new`.
+   - If the App is already installed there, an organization owner opens the organization's **Settings > GitHub Apps**, selects the App, and clicks **Review request** to accept the updated permissions.
+
+**Choose repositories with least privilege.** Installing the App on an organization may require selecting repositories. Choose **Only select repositories** and pick as few as GitHub allows: the App can write to every selected repository, and those repositories appear in **Add project** for anyone with access to them.
+
+**Until it is accepted, and how an operator tells.** On `GET /user/memberships/orgs/<org>`, GitHub returns `404` when a user is not a member and `200` when they are. Any other GitHub error—such as `403` while the App lacks **Members: Read-only**, is not installed on that organization, or awaits an owner's approval—makes sign-in answer HTTP `503` with `"GitHub organization membership is temporarily unavailable"` whenever neither `GITHUB_ALLOWED_USERS` nor another listed organization admits the person. Users in `GITHUB_ALLOWED_USERS` are checked first and stay unaffected.
+
+To tell what is wrong:
+
+- Check the server's startup log (`auth: github (restricted: <N> users, <M> organizations)`) to confirm the lists reached the server.
+- If listed users sign in normally while organization-only members consistently get `"GitHub organization membership is temporarily unavailable"` when GitHub is healthy, check that **Organization permissions > Members: Read-only** is saved on the App, the App is installed on every listed organization, and each organization's **Settings > GitHub Apps** page has no pending **Review request**.
+- Temporary GitHub outages or rate limits produce the same `503` for new sign-ins without signing out already-active browser sessions.
 
 ## Authorization and installation
 

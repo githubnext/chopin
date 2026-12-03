@@ -17,9 +17,9 @@ This guide walks operators through access policies, choosing an AI harness, regi
 
 Every browser user signs in with GitHub. Two optional environment variables control who can enter your instance:
 
-- `GITHUB_ALLOWED_USERS`: comma-separated GitHub usernames.
-- `GITHUB_ALLOWED_ORGANIZATIONS`: comma-separated GitHub organizations whose active members are admitted.
-- Matching is case-insensitive and additive (a user matching either list is admitted). Leaving **both** empty lets any GitHub user sign in.
+- `GITHUB_ALLOWED_USERS`: comma-separated GitHub usernames, checked first.
+- `GITHUB_ALLOWED_ORGANIZATIONS`: comma-separated GitHub organizations whose active members and admins are admitted (requires the App's **Members: Read-only** permission, installed and accepted on each organization).
+- Matching is case-insensitive and additive; leaving **both** empty lets any GitHub user sign in. See [Instance admission](authentication.md#instance-admission) and [Organization admission](authentication.md#organization-admission) for setup and troubleshooting.
 
 Instance admission does not grant repository access:
 
@@ -129,7 +129,7 @@ Issues:          Read-only
 Metadata:        Read-only (automatic)
 ```
 
-If using `GITHUB_ALLOWED_ORGANIZATIONS`, also grant [Organization Members read access](authentication.md#organization-admission).
+If using `GITHUB_ALLOWED_ORGANIZATIONS`, also grant **Organization permissions > Members: Read-only**, install the App on each allowed organization, and have an organization owner accept it; see [Organization admission](authentication.md#organization-admission).
 
 7. To let paired machines push commits and open draft PRs as the App's bot, configure `GITHUB_APP_ID` and a private key following [GitHub App identity](github-app-identity.md).
 
@@ -149,8 +149,8 @@ Keep secrets in your platform's secret manager or a `0600` environment file outs
 | `GITHUB_APP_ID`                   | empty               | Numeric GitHub App ID for paired machines' repository-scoped tokens (requires private key below; see [GitHub App identity](github-app-identity.md)).                                                          |
 | `GITHUB_APP_PRIVATE_KEY_FILE`     | empty               | Path to mode-`0600` `.pem` private key file read at startup.                                                                                                                                                  |
 | `GITHUB_APP_PRIVATE_KEY`          | empty               | Inline PEM text with `\n` line breaks (do not set together with `GITHUB_APP_PRIVATE_KEY_FILE`).                                                                                                               |
-| `GITHUB_ALLOWED_USERS`            | empty               | Comma-separated allowed GitHub usernames.                                                                                                                                                                     |
-| `GITHUB_ALLOWED_ORGANIZATIONS`    | empty               | Comma-separated allowed GitHub organizations.                                                                                                                                                                 |
+| `GITHUB_ALLOWED_USERS`            | empty               | Comma-separated allowed GitHub usernames, checked first (see [Instance admission](authentication.md#instance-admission)).                                                                                     |
+| `GITHUB_ALLOWED_ORGANIZATIONS`    | empty               | Comma-separated allowed GitHub organizations; requires **Members: Read-only** accepted on each organization's installation (see [Organization admission](authentication.md#organization-admission)).          |
 | `SESSION_ENCRYPTION_KEY`          | required            | Exactly 64 hex characters; encrypts OAuth state and derives database encryption keys for hosted logins, AI keys, and machine stores. Keep constant across releases.                                           |
 | `MACHINE_STORE_URL`               | empty               | Passwordless `postgresql://` URL for an admin role on PostgreSQL 16+ for each machine and repository's Atomic sessions (see [Agent sessions database for machines](#agent-sessions-database-for-machines)).   |
 | `MACHINE_STORE_PASSWORD_FILE`     | empty               | Path to the machine-store admin password file (do not combine with `MACHINE_STORE_PASSWORD`).                                                                                                                 |
@@ -428,7 +428,7 @@ PostgreSQL holds one renewable `chopin:writer` lease (30-second TTL, renewed eve
 
 - **OAuth returns an error page:** Verify `APP_ORIGIN`, the GitHub App callback URL, and the browser URL match verbatim (no extra trailing slash or hostname mismatch).
 - **No repositories appear:** Confirm the GitHub App is installed on the target repositories, the user has access, and any updated permissions are approved by the org owner.
-- **Organization admission is temporarily unavailable:** Ensure the App has Organization Members read permission approved by the org and the user is an active member. GitHub outages and rate limits fail closed.
+- **Sign-in says "GitHub organization membership is temporarily unavailable":** Confirm the App has **Organization permissions > Members: Read-only**, is installed on every organization in `GITHUB_ALLOWED_ORGANIZATIONS`, and has no pending owner approval; also check the startup log's admission counts. See [Organization admission](authentication.md#organization-admission).
 - **Second process refuses to start:** Another process holds `chopin:writer`. Never run two active writers on one database; use `HANDOVER=wait` only for overlapping deploys.
 - **Startup fails with unknown-harness or auth-mode error:** Check `HARNESS` and `HARNESS_AUTH` (`auto` is allowed only on loopback `SERVER_HOST`). See [Choose and trust a harness](#choose-and-trust-a-harness).
 - **UI returns 404 while API works:** `apps/web/dist` was not built (`bun run build`) or `CLIENT_DIR` points to the wrong path.
