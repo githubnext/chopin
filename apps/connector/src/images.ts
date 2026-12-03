@@ -73,19 +73,35 @@ export function shellWord(value: string) {
 /**
  * The recipe of a built-in agent, by the program its ACP command starts: its npm packages at the
  * versions this release pins (`CodingAgent.image`). An image is rebuilt only when its recipe
- * changes, so a version moves only with a `chopin` release.
+ * changes, so a version moves only with a `chopin` release. For tools that run on Windows (`guest`
+ * `win32`), its commands are Windows PowerShell's, which a Windows tools directory is built with.
  */
-export function builtInRecipe(program: string): ImageRecipe | undefined {
+export function builtInRecipe(
+	program: string,
+	guest: NodeJS.Platform = "linux",
+): ImageRecipe | undefined {
 	let agent = AGENTS.find(item => item.acp[0] === program);
-	return agent
-		? {
-			name: agent.name,
-			install: agent.imageInstall
-				? [...agent.imageInstall]
-				: [["npm", "install", "-g", ...agent.image].map(shellWord).join(" ")],
-			programs: [...new Set([program, ...agent.imagePrograms ?? []])],
-		}
-		: undefined;
+	if (!agent) return undefined;
+	let windows = guest === "win32";
+	let custom = windows ? agent.imageInstallWindows : agent.imageInstall;
+	return {
+		name: agent.name,
+		install: custom
+			? [...custom]
+			: [
+				["npm", "install", "-g", ...agent.image].map(windows ? powershellWord : shellWord).join(
+					" ",
+				),
+			],
+		programs: [...new Set([program, ...agent.imagePrograms ?? []])],
+	};
+}
+
+/** A word as Windows PowerShell reads it back, quoted only when it has to be. */
+export function powershellWord(value: string) {
+	return /^[A-Za-z0-9_%+=:,./\\-][A-Za-z0-9_@%+=:,./\\-]*$/.test(value)
+		? value
+		: `'${value.replaceAll("'", "''")}'`;
 }
 
 const IMAGE = IMAGE_GUEST_PATH;
@@ -363,7 +379,7 @@ const FETCH_WAIT_MS = 3_000;
  * checked. A source can fail for a while (the archive's snapshot service answers 5xx under load),
  * so the sources are tried again, in order, a few times.
  */
-async function cached(
+export async function cached(
 	base: string,
 	urls: string | string[],
 	digest: string,
