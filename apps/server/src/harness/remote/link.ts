@@ -2155,6 +2155,19 @@ export class AgentLink {
 			&& this.#options.features?.includes(AGENT_FEATURES.turnLaunches) === true;
 	}
 
+	/**
+	 * Why a turn `payer` caused can't run on this link at all, asked before anything is opened or
+	 * read for it: a client that runs only its own person's turns (no `turn-launches`, or its own
+	 * models) refuses anyone else's in their name, as its sessions would (`#ownOnly`, `#ownSetup`).
+	 * Undefined where it can, and for a turn nobody caused, which its session refuses.
+	 */
+	refusal(payer: Payer | undefined): PlannerOutdatedError | undefined {
+		if (!payer || !this.perPerson || this.turnLaunches || payer.userId === this.account) {
+			return undefined;
+		}
+		return new PlannerOutdatedError(plannerOutdatedFor(payer.handle));
+	}
+
 	/** The person the link acts for, whose AI accounts its catalog lists. */
 	get account(): string | undefined {
 		return this.#options.identity?.userId;

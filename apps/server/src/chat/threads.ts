@@ -686,6 +686,7 @@ function buildThreadRoom(
 		steers: topContext.steers,
 		// A thread's turn runs on its own payer's accounts, and takes no one else's message mid-run.
 		perPerson: topContext.perPerson,
+		...(topContext.plannerRefusal ? { plannerRefusal: topContext.plannerRefusal } : {}),
 		// A thread's waiting message is its sender's request as much as one in Chat is.
 		writes: topContext.writes,
 		activeOwner: topContext.activeOwner,

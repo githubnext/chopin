@@ -1573,6 +1573,11 @@ export type Room = {
 	 */
 	perPerson?: () => boolean;
 	/**
+	 * Why the document's Planner can't run a turn of `payer`'s at all (a machine whose Planner runs
+	 * only its owner's turns), asked before the turn's model or anything else: undefined where it can.
+	 */
+	plannerRefusal?: (payer: Payer | undefined) => Error | undefined;
+	/**
 	 * Whether a person may still edit this document, asked as their message waiting in line is about
 	 * to start its turn: `false` lets it go, saying why. `undefined` where it could not be asked: the
 	 * sender's messages are held and asked about again later (`hold`), while everyone else's go on;
@@ -4824,8 +4829,11 @@ async function run(
 		if (context.config.harness === "remote") {
 			chat.payer ??= await namedPayer(context, about, jobTurn);
 		}
-		// What the turn runs, and whether it can run at all, before anything is opened or taken for
-		// it: a turn refused here leaves the session, its launch and what the room said as they were.
+		// Whether the turn can run at all, and what it runs, before anything is opened, read or taken
+		// for it: a turn refused here leaves the session, its launch and what the room said as they
+		// were. A machine that can't run their turn says so first: their models don't matter there.
+		let refusal = context.plannerRefusal?.(chat.payer);
+		if (refusal) throw refusal;
 		let choice = await turnChoice(context);
 		// A skill or a prompt template has to open the prompt, as a background job's header does, so
 		// their fresh sessions are told what the room said in their instructions instead.
