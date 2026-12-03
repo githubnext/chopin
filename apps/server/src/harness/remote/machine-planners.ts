@@ -144,14 +144,19 @@ export class MachinePlanners {
 	 * The machine as stored now, once it is still paired and authorized and whoever holds its
 	 * Planner still may: its owner, who still passes admission with the machine's own token, or a
 	 * teammate's Planner's requester, who still has a live sign-in here (which is rechecked for
-	 * admission as every sign-in is). Otherwise throws `MachineError`, or a terminal
+	 * admission as every sign-in is). A pool machine has no owner and no token of its own: only a
+	 * requester's Planner runs there. Otherwise throws `MachineError`, or a terminal
 	 * `GitHubTokenError` (401) when the requester has no sign-in.
 	 */
 	async current(holder: Holder): Promise<StoredMachine> {
 		let stored = await this.#auth.machines.current(holder.machine.id);
-		// The owner still passing admission keeps the machine paired, whoever's Planner it runs: the
-		// owner's own grant asks for the owner alone, never for the teammate.
-		await this.#auth.machines.access(stored);
+		if (machineUser(stored) === undefined) {
+			if (holder.requester === undefined) throw new MachineError("machine-revoked");
+		} else {
+			// The owner still passing admission keeps the machine paired, whoever's Planner it runs:
+			// the owner's own grant asks for the owner alone, never for the teammate.
+			await this.#auth.machines.access(stored);
+		}
 		if (holder.requester !== undefined) await this.#signIn(holder.requester);
 		return stored;
 	}
