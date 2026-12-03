@@ -1,5 +1,5 @@
-import { afterAll, describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
+import { afterAll, afterEach, describe, expect, test } from "bun:test";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	chmod,
@@ -10,6 +10,7 @@ import {
 	rm,
 	stat,
 	symlink,
+	utimes,
 	writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -34,6 +35,51 @@ import type { StartProbe } from "./workspace";
 
 let scratch = await mkdtemp(join(tmpdir(), "chopin-images-"));
 afterAll(() => rm(scratch, { recursive: true, force: true }));
+
+let children: ChildProcess[] = [];
+afterEach(() => {
+	for (let child of children.splice(0)) child.kill();
+});
+
+/** The number of a process that has exited. */
+function exited() {
+	return spawnSync(process.execPath, ["-e", ""]).pid!;
+}
+
+/** The number of another process, running until the test ends. */
+function running() {
+	let child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60_000)"], { stdio: "ignore" });
+	children.push(child);
+	return child.pid!;
+}
+
+/** The `k`th guard of a chopin taking the image lock of `key` over from the lock `lock`. */
+function guardOf(key: string, lock: string, k = 1) {
+	return `${key}.lock.takeover-${
+		createHash("sha256").update(lock).digest("hex").slice(0, 16)
+	}-${k}`;
+}
+
+/** `base` by another name, as another chopin may reach it: a chopin of its own here. */
+async function alias(base: string) {
+	let other = `${base}-${made++}`;
+	await symlink(base, other);
+	return other;
+}
+
+/** Every process started at tick 100, as Linux reads a start, `at` from the clock as it is now. */
+const ticks: StartProbe = async () => ({ id: "ticks-100", at: Date.now() });
+
+/** The same once the clock stepped 5 s forward: Linux then says each process started 5 s later. */
+const stepped: StartProbe = async () => ({ id: "ticks-100", at: Date.now() + 5_000 });
+
+/** Every process started at "now-<pid>". */
+const now: StartProbe = async pid => ({ id: `now-${pid}`, at: 0 });
+
+/** Whether `promise` settles within `ms`. */
+function within(promise: Promise<unknown>, ms: number) {
+	return Promise.race([promise.then(() => true), Bun.sleep(ms).then(() => false)]);
+}
 
 let made = 0;
 /** A folder of `files`, by path inside it, each with its content, and executable when it says. */
@@ -347,41 +393,21 @@ describe("one build of an image at a time", () => {
 		let base = await state();
 		let key = imageKey(AGENT, LAYER, USER);
 		await mkdir(join(base, "images"), { recursive: true });
-		// This process's number, from a start long gone: the chopin that held it died.
+		// A chopin whose number another process has now: the one that held the lock died.
 		await writeFile(
 			join(base, "images", `${key}.lock`),
-			JSON.stringify({ pid: process.pid, processStart: "a start long gone" }),
+			JSON.stringify({ pid: running(), processStart: "a start long gone" }),
 		);
-		// Both read the dead chopin's lock; the first takes it over, and the second decides it is
-		// stale once the first holds it.
-		let lock = join(base, "images", `${key}.lock`);
-		let asked = 0;
-		let second = Promise.withResolvers<void>();
-		let probe = async () => {
-			let call = ++asked;
-			if (call === 1) {
-				await second.promise;
-				return { id: "now", at: Date.now() };
-			}
-			if (call === 2) {
-				second.resolve();
-				while ((await readFile(lock, "utf8").catch(() => "")).includes("long gone")) {
-					await Bun.sleep(5);
-				}
-				return { id: "now", at: Date.now() };
-			}
-			return { id: "now", at: 0 };
-		};
-		let { builder, builds, release } = fakeBuilder(
+		let { builder, builds, started, release } = fakeBuilder(
 			{ "npm install -g agent": ["agent"] },
 			{ held: true },
 		);
 		let recipes = new Map([["agent", AGENT]]);
 		let images = Promise.all([
-			ensureImages(recipes, { ...options(base, builder), probe }),
-			ensureImages(recipes, { ...options(base, builder), probe }),
+			ensureImages(recipes, options(base, builder)),
+			ensureImages(recipes, options(await alias(base), builder)),
 		]);
-		await second.promise;
+		await started;
 		await Bun.sleep(200);
 		release();
 		let made = await images;
@@ -394,50 +420,188 @@ describe("one build of an image at a time", () => {
 		}
 	});
 
-	test("a chopin that died taking over a dead chopin's lock doesn't stop the next, and those taking it over at once build once", async () => {
+	test("a chopin that died taking over a dead chopin's lock doesn't stop those taking it over after, who build once", async () => {
 		let base = await state();
 		let key = imageKey(AGENT, LAYER, USER);
 		let images = join(base, "images");
 		await mkdir(images, { recursive: true });
-		// A dead chopin's lock, and the guard of a chopin that died taking it over, named for that lock.
-		let left = JSON.stringify({ pid: spawnSync("true").pid, nonce: "left" });
+		let left = JSON.stringify({ pid: exited(), nonce: "left" });
 		await writeFile(join(images, `${key}.lock`), left);
-		let guard = `${key}.lock.takeover-${
-			createHash("sha256").update(left).digest("hex").slice(0, 16)
-		}-1`;
-		await writeFile(join(images, guard), JSON.stringify({ pid: spawnSync("true").pid }));
-		let slow: StartProbe = async pid => {
-			await Bun.sleep(Math.random() * 30);
-			return pid === process.pid ? { id: "now", at: 0 } : undefined;
-		};
-		let { builder, builds } = fakeBuilder({ "npm install -g agent": ["agent"] });
-		let recipes = new Map([["agent", AGENT]]);
-		await Promise.all(
-			[1, 2, 3].map(() => ensureImages(recipes, { ...options(base, builder), probe: slow })),
+		await writeFile(join(images, guardOf(key, left)), JSON.stringify({ pid: exited() }));
+		let { builder, builds, started, release } = fakeBuilder(
+			{ "npm install -g agent": ["agent"] },
+			{ held: true },
 		);
+		let recipes = new Map([["agent", AGENT]]);
+		let elsewhere = await alias(base);
+		let all = Promise.all(
+			[base, elsewhere, base].map(path => ensureImages(recipes, options(path, builder))),
+		);
+		await started;
+		await Bun.sleep(200);
+		release();
+		await all;
 		expect(builds).toHaveLength(1);
 		expect((await readdir(images)).filter(name => name.includes(".lock"))).toEqual([]);
 	});
+
+	test("a lock a stopped machine never finished writing is taken over", async () => {
+		let base = await state();
+		let key = imageKey(AGENT, LAYER, USER);
+		await mkdir(join(base, "images"), { recursive: true });
+		await writeFile(join(base, "images", `${key}.lock`), Buffer.alloc(64));
+		let { builder, builds } = fakeBuilder({ "npm install -g agent": ["agent"] });
+		let made = ensureImages(new Map([["agent", AGENT]]), options(base, builder));
+		expect(await within(made, 2_000)).toBe(true);
+		expect(builds).toHaveLength(1);
+	});
+
+	test("a guard a stopped machine never finished writing doesn't stop a takeover", async () => {
+		let base = await state();
+		let key = imageKey(AGENT, LAYER, USER);
+		let images = join(base, "images");
+		await mkdir(images, { recursive: true });
+		let left = JSON.stringify({ pid: exited(), nonce: "left" });
+		await writeFile(join(images, `${key}.lock`), left);
+		await writeFile(join(images, guardOf(key, left)), Buffer.alloc(64));
+		let { builder, builds } = fakeBuilder({ "npm install -g agent": ["agent"] });
+		let made = ensureImages(new Map([["agent", AGENT]]), options(base, builder));
+		expect(await within(made, 2_000)).toBe(true);
+		expect(builds).toHaveLength(1);
+		expect((await readdir(images)).filter(name => name.includes(".lock"))).toEqual([]);
+	});
+
+	test("a guard this chopin left behind, as one it couldn't remove, stops neither it nor the next", async () => {
+		let base = await state();
+		let key = imageKey(AGENT, LAYER, USER);
+		let images = join(base, "images");
+		await mkdir(images, { recursive: true });
+		let left = JSON.stringify({ pid: exited(), nonce: "left" });
+		await writeFile(join(images, `${key}.lock`), left);
+		await writeFile(
+			join(images, guardOf(key, left)),
+			JSON.stringify({ pid: process.pid, started: Date.now(), nonce: "left behind" }),
+		);
+		let { builder, builds } = fakeBuilder({ "npm install -g agent": ["agent"] });
+		let made = ensureImages(new Map([["agent", AGENT]]), options(base, builder));
+		expect(await within(made, 2_000)).toBe(true);
+		expect(builds).toHaveLength(1);
+	});
+
+	test(
+		"a lock names when its holder started, so a clock that steps forward never takes it from a live chopin",
+		async () => {
+			let base = await state();
+			let key = imageKey(AGENT, LAYER, USER);
+			let lock = join(base, "images", `${key}.lock`);
+			let { builder, builds, started, release } = fakeBuilder(
+				{ "npm install -g agent": ["agent"] },
+				{ held: true },
+			);
+			let recipes = new Map([["agent", AGENT]]);
+			let first = ensureImages(recipes, { ...options(base, builder), probe: ticks });
+			await started;
+			// The lock as another chopin, a process of its own, would hold it.
+			let other = running();
+			let held = JSON.parse(await readFile(lock, "utf8"));
+			await writeFile(lock, JSON.stringify({ ...held, pid: other }));
+			// The clock steps 5 s forward.
+			let second = ensureImages(recipes, {
+				...options(await alias(base), builder),
+				probe: stepped,
+			});
+			expect(await within(second, 1_000)).toBe(false);
+			expect(builds).toHaveLength(1);
+			release();
+			await first;
+			children.splice(0).forEach(child => child.kill());
+			await second;
+			expect(builds).toHaveLength(1);
+		},
+		15_000,
+	);
+
+	test("a lock of a chopin that died is taken over at once, though its number was given again soon after", async () => {
+		let base = await state();
+		let key = imageKey(AGENT, LAYER, USER);
+		await mkdir(join(base, "images"), { recursive: true });
+		// It died half a second after taking the lock, and this process got its number.
+		let at = Date.now();
+		await writeFile(
+			join(base, "images", `${key}.lock`),
+			JSON.stringify({ pid: process.pid, started: at - 500, nonce: "died" }),
+		);
+		let { builder, builds } = fakeBuilder({ "npm install -g agent": ["agent"] });
+		let made = ensureImages(new Map([["agent", AGENT]]), {
+			...options(base, builder),
+			probe: async () => ({ id: "this process", at }),
+		});
+		expect(await within(made, 2_000)).toBe(true);
+		expect(builds).toHaveLength(1);
+	});
+
+	test.skipIf(process.platform === "win32")(
+		"pruning never removes the lock of a chopin that took it over while pruning looked at it",
+		async () => {
+			let base = await state();
+			let key = imageKey(AGENT, LAYER, USER);
+			await mkdir(join(base, "images"), { recursive: true });
+			let lock = join(base, "images", `${key}.lock`);
+			let other = running();
+			await writeFile(lock, JSON.stringify({ pid: other, processStart: "a start long gone" }));
+			let looked = Promise.withResolvers<void>();
+			let carryOn = Promise.withResolvers<void>();
+			let { builder, builds, started, release } = fakeBuilder(
+				{ "npm install -g agent": ["agent"] },
+				{ held: true },
+			);
+			let recipes = new Map([["agent", AGENT]]);
+			// Pruning finds the dead chopin's lock and stops there a moment.
+			let pruning = pruneImages(base, [], async pid => {
+				if (pid === other) {
+					looked.resolve();
+					await carryOn.promise;
+				}
+				return now(pid);
+			});
+			await looked.promise;
+			// Meanwhile another chopin takes it over and builds.
+			let first = ensureImages(recipes, { ...options(await alias(base), builder), probe: now });
+			await started;
+			carryOn.resolve();
+			await pruning;
+			expect(await readdir(join(base, "images"))).toContain(`${key}.lock`);
+			let second = ensureImages(recipes, { ...options(base, builder), probe: now });
+			expect(await within(second, 300)).toBe(false);
+			release();
+			await Promise.all([first, second]);
+			expect(builds).toHaveLength(1);
+		},
+	);
 
 	test("pruning leaves alone a key a live chopin is taking over the lock of", async () => {
 		let base = await state();
 		let images = join(base, "images");
 		await mkdir(images, { recursive: true });
-		let left = JSON.stringify({ pid: spawnSync("true").pid, nonce: "left" });
+		let left = JSON.stringify({ pid: exited(), nonce: "left" });
 		await writeFile(join(images, "e5.lock"), left);
-		await writeFile(
-			join(images, "e5.lock.takeover-0123456789abcdef-1"),
-			JSON.stringify({ pid: process.pid }),
-		);
-		await pruneImages(
-			base,
-			[],
-			async pid => pid === process.pid ? { id: "now", at: 0 } : undefined,
-		);
-		expect((await readdir(images)).sort()).toEqual([
-			"e5.lock",
-			"e5.lock.takeover-0123456789abcdef-1",
-		]);
+		await writeFile(join(images, guardOf("e5", left)), JSON.stringify({ pid: running() }));
+		await writeFile(join(images, "e5.json"), "{}");
+		await pruneImages(base, []);
+		expect((await readdir(images)).sort()).toEqual(["e5.json", "e5.lock", guardOf("e5", left)]);
+	});
+
+	test("pruning keeps the file of a chopin waiting for a key's lock, however long it waited", async () => {
+		let base = await state();
+		let images = join(base, "images");
+		await mkdir(images, { recursive: true });
+		let waiting = `f6.lock-${process.pid + 1}-abcd`;
+		await writeFile(join(images, waiting), JSON.stringify({ pid: running(), nonce: "waiting" }));
+		let long = new Date(Date.now() - 120_000);
+		await utimes(join(images, waiting), long, long);
+		await writeFile(join(images, "f6.json"), "{}");
+		await pruneImages(base, []);
+		expect(await readdir(images)).toEqual([waiting]);
 	});
 
 	test.skipIf(process.platform === "win32")(
@@ -459,8 +623,8 @@ describe("one build of an image at a time", () => {
 			}
 			// A record from before records named their layer: its layer is `<key>.erofs`.
 			await writeFile(join(images, "a1.json"), "{}");
-			await writeFile(join(images, "b2.lock"), JSON.stringify({ pid: process.pid }));
-			await writeFile(join(images, "d4.lock"), JSON.stringify({ pid: spawnSync("true").pid }));
+			await writeFile(join(images, "b2.lock"), JSON.stringify({ pid: running() }));
+			await writeFile(join(images, "d4.lock"), JSON.stringify({ pid: exited() }));
 			await pruneImages(base, ["a1"]);
 			expect((await readdir(images)).sort()).toEqual(
 				["a1.erofs", "a1.json", "b2.building-1234", "b2.lock", "cache"],

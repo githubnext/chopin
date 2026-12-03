@@ -2,7 +2,6 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
 	chmod,
 	copyFile,
-	link,
 	lstat,
 	mkdir,
 	readdir,
@@ -14,7 +13,7 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { readFileSync, statSync } from "node:fs";
-import { basename, dirname, join, sep } from "node:path";
+import { basename, join, sep } from "node:path";
 import { AGENTS } from "@chopin/protocol/agents";
 import {
 	BUILD_PACKAGES,
@@ -31,8 +30,9 @@ import {
 	NVX_RELEASE,
 	type VmSpec,
 } from "./nvx";
+import { clearLeftovers, takeLock, tryLock } from "./file-lock";
 import { HOST_NAME } from "./sandbox-policy";
-import { holds, processStart, staleLock, type StartProbe } from "./workspace";
+import { processStart, type StartProbe } from "./workspace";
 
 /** The Node.js every image runs its agent on: the 24 line, pinned by version and SHA-256. */
 export const NODE_RELEASE = {
@@ -606,11 +606,10 @@ async function ensureImage(
 	let name = imageName(recipes);
 	let images = join(options.base, "images");
 	await mkdir(images, { recursive: true, mode: 0o700 });
-	let release = await lockImage(
-		join(images, `${key}.lock`),
-		() => options.waiting?.(recipes),
-		options.probe ?? processStart(),
-	);
+	let release = await takeLock(join(images, `${key}.lock`), {
+		probe: options.probe ?? processStart(),
+		waiting: () => options.waiting?.(recipes),
+	});
 	try {
 		let found = recorded(options.base, key);
 		if (found) {
@@ -669,97 +668,6 @@ async function ensureImage(
 		return image;
 	} finally {
 		await release();
-	}
-}
-
-/** Whether the lock `text` was written by a process that is gone, or whose number another has. */
-async function abandoned(text: string | undefined, probe: StartProbe) {
-	let held: Record<string, unknown>;
-	try {
-		held = JSON.parse(text ?? "");
-	} catch {
-		return false;
-	}
-	return Number.isSafeInteger(held?.pid) && (held.pid as number) > 0 && !await holds(held, probe);
-}
-
-function read(path: string) {
-	return readFile(path, "utf8").catch(() => undefined);
-}
-
-/**
- * Takes the lock at `path` for this process, waiting while another chopin holds it (`waiting` hears
- * that once) and taking over one whose process is gone, or whose number a process started since
- * has. The lock is made whole, its holder in it, by linking a file already written, so no chopin
- * ever reads it half made, and what it holds never recurs (a nonce in it), so a chopin that read it
- * once knows it again.
- *
- * A lock found abandoned is taken over under a guard of that lock's own, a file
- * `<path>.takeover-<hash of the lock>-<k>` linked by the chopin taking it over: the first `k` whose
- * guard isn't there yet. A guard is never removed while the lock it guards is there, so two
- * chopins that found the same lock abandoned never both take it, nor does one remove a lock another
- * took meanwhile; a guard whose taker died is passed over for the next `k`, and every guard of a
- * lock goes only once that lock has. Letting go removes the lock only while it is this one's.
- */
-async function lockImage(path: string, waiting: () => void, probe: StartProbe) {
-	let folder = dirname(path);
-	let holder = `${path}-${process.pid}-${randomBytes(4).toString("hex")}`;
-	let mine = JSON.stringify({
-		pid: process.pid,
-		started: Date.now(),
-		nonce: randomBytes(8).toString("hex"),
-	});
-	await writeFile(holder, mine, { mode: 0o600 });
-	let said = false;
-	// Whether `seen` is gone, taken over by this chopin or another; false while another takes it over.
-	let take = async (seen: string) => {
-		let guards = `${basename(path)}.takeover-${
-			createHash("sha256").update(seen).digest("hex").slice(0, 16)
-		}-`;
-		for (let k = 1;; k++) {
-			let guard = join(folder, `${guards}${k}`);
-			try {
-				await link(holder, guard);
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-				let taker = await read(guard);
-				// Its guards go only once `seen` has.
-				if (taker === undefined) return true;
-				if (await abandoned(taker, probe)) continue;
-				return false;
-			}
-			if (await read(path) === seen) await rm(path, { force: true });
-			if (await read(path) === seen) {
-				// It couldn't go yet: another may take it over meanwhile, and this one later.
-				await rm(guard, { force: true });
-				return false;
-			}
-			for (let name of await readdir(folder)) {
-				if (name.startsWith(guards)) await rm(join(folder, name), { force: true });
-			}
-			return true;
-		}
-	};
-	try {
-		for (let wait = 50;; wait = Math.min(wait * 2, 1000)) {
-			try {
-				await link(holder, path);
-				return async () => {
-					if (await read(path) === mine) await rm(path, { force: true });
-				};
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-			}
-			let seen = await read(path);
-			if (seen !== undefined && await abandoned(seen, probe) && await take(seen)) continue;
-			if (!said) {
-				said = true;
-				waiting();
-			}
-			await Bun.sleep(wait);
-		}
-	} finally {
-		await rm(holder, { force: true });
 	}
 }
 
@@ -942,8 +850,11 @@ export function vmBuilder(options: {
 
 /**
  * Removes images and unfinished builds that no recipe's key in `keep` names, and of those it does,
- * every layer but the one its record names and every build left unfinished. It leaves alone a key
- * another chopin holds the lock of now: an image it is building or checking, beside this one.
+ * every layer but the one its record names and every build left unfinished. A key's files are
+ * removed only while this chopin holds its lock: a key another chopin holds the lock of now, or is
+ * taking that lock over, is left alone (an image it is building or checking, beside this one). A
+ * lock and the files of those taking it go only as `file-lock.ts` lets them: the lock as it is let
+ * go, guards once their lock is gone, and a waiting chopin's file once that chopin is.
  */
 export async function pruneImages(
 	base: string,
@@ -957,35 +868,33 @@ export async function pruneImages(
 	} catch {
 		return;
 	}
-	let held = new Set<string>();
-	for (let name of names) {
-		if (name.endsWith(".lock") && !await staleLock(join(folder, name), probe)) {
-			held.add(name.slice(0, -".lock".length));
-		}
-		// A chopin taking over a lock a dead one left holds the key too (see `lockImage`).
-		if (
-			name.includes(".lock.takeover-") && !await abandoned(await read(join(folder, name)), probe)
-		) {
-			held.add(name.split(".")[0]!);
-		}
-	}
 	let kept = new Set<string>();
 	for (let key of keep) {
-		let record = await read(join(folder, `${key}.json`));
+		let record = await readFile(join(folder, `${key}.json`), "utf8").catch(() => undefined);
 		kept.add(`${key}.json`);
 		try {
 			kept.add(layerName(key, JSON.parse(record ?? "")));
 		} catch { /* No record: nothing of it is kept. */ }
 	}
+	let keys = new Map<string, string[]>();
 	for (let name of names) {
+		if (name === "cache" || kept.has(name)) continue;
 		let key = name.split(".")[0]!;
-		if (name === "cache" || kept.has(name) || held.has(key)) continue;
-		// A lock or a record being written: its holder's file, renamed or linked a moment later.
-		if (name.includes(".lock-") || name.includes(".json-")) {
-			let made = await stat(join(folder, name)).then(info => info.mtimeMs, () => 0);
-			if (Date.now() - made < 60_000) continue;
+		keys.set(key, [...keys.get(key) ?? [], name]);
+	}
+	for (let [key, files] of keys) {
+		let lock = join(folder, `${key}.lock`);
+		let release = await tryLock(lock, probe);
+		if (!release) continue;
+		try {
+			await clearLeftovers(lock, probe);
+			for (let name of files) {
+				if (name.startsWith(`${key}.lock`)) continue;
+				// A layer a microVM of another chopin still runs may not go yet on Windows: it goes later.
+				await rm(join(folder, name), { recursive: true, force: true }).catch(() => {});
+			}
+		} finally {
+			await release();
 		}
-		// A layer a microVM of another chopin still runs may not go yet on Windows: it goes later.
-		await rm(join(folder, name), { recursive: true, force: true }).catch(() => {});
 	}
 }
