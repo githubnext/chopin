@@ -26,16 +26,23 @@ export function researchTranscript(
 		}
 		let messages: Message[] = [];
 		let continued = false;
+		// A group no offer splits is itself, so its memoized row is not drawn again for nothing.
+		let part = () =>
+			continued
+				? { ...group, messages, continued }
+				: messages.length === group.messages.length
+				? group
+				: { ...group, messages };
 		for (let message of group.messages) {
 			messages.push(message);
 			let following = byMessage.get(message.id);
 			if (!following) continue;
-			items.push({ ...group, messages, ...(continued ? { continued } : {}) });
+			items.push(part());
 			messages = [];
 			continued = true;
 			for (let offer of following) items.push({ kind: "research", offer });
 		}
-		if (messages.length) items.push({ ...group, messages, ...(continued ? { continued } : {}) });
+		if (messages.length) items.push(part());
 	}
 	return items;
 }

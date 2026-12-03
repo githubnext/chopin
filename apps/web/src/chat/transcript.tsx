@@ -50,6 +50,7 @@ import { MessageMarkers } from "../conversation-plan/markers";
 import type { ExcerptCorrectionAction } from "../conversation-plan/analysis-overview";
 import type { CardLink } from "../conversation-plan/links";
 import { displayText, group, workAnnouncement, workPhase } from "./model";
+import { makeGroupCache } from "./group-cache";
 import {
 	arrivedInBulk,
 	earlierRows,
@@ -350,7 +351,11 @@ import type { QueuedActions } from "./queued-actions";
 /** A leading @chopin is the Planner address; the prefix is drawn from `to`, so it is not shown twice. */
 let LEADING_MENTION = /^\s*@chopin\b[^\S\n]*/i;
 
-function MessageBody(
+/**
+ * Memoized: a group renders again when one of its messages changes, and its other messages, which
+ * `makeGroupCache` hands back as the same objects, are not drawn again with it.
+ */
+let MessageBody = memo(function MessageBody(
 	{
 		enter,
 		handle,
@@ -588,7 +593,7 @@ function MessageBody(
 			</MessageImages>
 		</ChatImageDocument>
 	);
-}
+});
 
 let MessageGroup = memo(function MessageGroup(
 	{
@@ -838,13 +843,15 @@ export let Transcript = memo(function Transcript(
 	let sourceOwner = useRef({});
 	let offers = researchOffers ? conversationPlan?.researchOffers : undefined;
 	// The same rows while the transcript does not change, so a row already mounted is not rendered
-	// again when older ones are mounted above it.
+	// again when older ones are mounted above it; and when it does change, the same objects for every
+	// message and group that did not, so only the rows that changed render (`group-cache.ts`).
 	let noteId = note?.id;
 	let noteTs = note?.ts;
+	let [grouped] = useState(() => makeGroupCache());
 	let groups = useMemo(
 		() =>
 			researchTranscript(
-				group(entries, working, completedWork, suspendedWork, [
+				grouped(entries, working, completedWork, suspendedWork, [
 					...local ?? [],
 					...noteId === undefined || noteTs === undefined
 						? []
@@ -852,7 +859,7 @@ export let Transcript = memo(function Transcript(
 				]),
 				offers ?? [],
 			),
-		[entries, working, completedWork, suspendedWork, offers, local, noteId, noteTs],
+		[grouped, entries, working, completedWork, suspendedWork, offers, local, noteId, noteTs],
 	);
 	let messages = groups.flatMap(item => item.kind === "messages" ? item.messages : []);
 	// A turn keeps one row from its placeholder through completion, so it enters once.

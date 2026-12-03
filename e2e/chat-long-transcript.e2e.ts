@@ -6,6 +6,7 @@
  * - scrolling under a resting pointer, and sweeping it, lays out nothing the page's own scripts ask
  *   for and restyles the rows the pointer leaves and reaches, tens of elements, not hundreds;
  * - a key typed in the composer renders none of the transcript's messages again;
+ * - a word streamed into a reply, a reaction or a tool call renders the one message it changes;
  * - a step of a Chat resize lays the page out a few times, not once for each message;
  * - opening it mounts the newest messages first, so the document and the newest line are not held
  *   back by the whole history, and the older ones follow.
@@ -291,4 +292,138 @@ test("opening a long Chat mounts its newest messages first and the older ones af
 	);
 	expect(ids).toEqual(transcript().map(entry => entry.id));
 	await expect(chat.locator(`[data-chat-message-id="message-${MESSAGES - 1}"]`)).toBeInViewport();
+});
+
+/** A page whose socket is scripted: the test sends frames as the server would, beside its own. */
+async function scripted(page: Page) {
+	let send: ((frame: Record<string, unknown>) => void) | undefined;
+	await page.routeWebSocket("**/ws?**", route => {
+		let server = route.connectToServer();
+		send = frame => route.send(JSON.stringify(frame));
+		route.onMessage(message => server.send(message));
+		server.onMessage(message => route.send(message));
+	});
+	return (frame: Record<string, unknown>) => send?.(frame);
+}
+
+/**
+ * The message rows each commit rendered, found as the DevTools find them: a message is the
+ * component given `message` and `headed`, and its group the one given `group` and `entering`.
+ * Mounted subtrees count whole; for the rest only fibers that differ from their alternate, since a
+ * subtree that bailed out keeps the flags of the last time it rendered.
+ */
+async function countRows(page: Page) {
+	await page.addInitScript(() => {
+		type Fiber = {
+			alternate: Fiber | null;
+			child: Fiber | null;
+			sibling: Fiber | null;
+			flags: number;
+			memoizedProps: Record<string, unknown> | null;
+		};
+		let rows: string[] = [];
+		Object.defineProperty(window, "__rows", { get: () => rows.splice(0) });
+		let count = (fiber: Fiber) => {
+			let props = fiber.memoizedProps;
+			if (!(fiber.flags & 1) || !props || typeof props !== "object") return;
+			if ("message" in props && "headed" in props) {
+				rows.push(`message ${(props["message"] as { id: string }).id}`);
+			} else if ("group" in props && "entering" in props) {
+				let messages = (props["group"] as { messages: { id: string }[] }).messages;
+				rows.push(`group ${messages.map(message => message.id).join(" ")}`);
+			}
+		};
+		let mounted = (fiber: Fiber) => {
+			count(fiber);
+			for (let child = fiber.child; child; child = child.sibling) mounted(child);
+		};
+		let visit = (next: Fiber, previous: Fiber) => {
+			count(next);
+			if (next.child === previous.child) return;
+			for (let child = next.child; child; child = child.sibling) {
+				if (child.alternate) visit(child, child.alternate);
+				else mounted(child);
+			}
+		};
+		Object.defineProperty(window, "__REACT_DEVTOOLS_GLOBAL_HOOK__", {
+			value: {
+				supportsFiber: true,
+				renderers: new Map(),
+				inject: () => 1,
+				onCommitFiberRoot: (_id: number, root: { current: Fiber }) => {
+					if (root.current.alternate) visit(root.current, root.current.alternate);
+					else mounted(root.current);
+				},
+				onCommitFiberUnmount() {},
+				onPostCommitFiberRoot() {},
+				checkDCE() {},
+			},
+		});
+	});
+	// Every row rendered since it was last asked, once nothing has rendered for a moment.
+	return async () => {
+		let rows: string[] = [];
+		for (let still = 0; still < 6;) {
+			await page.waitForTimeout(80);
+			let more = await page.evaluate(() => (window as unknown as { __rows: string[] }).__rows);
+			still = more.length ? 0 : still + 1;
+			rows.push(...more);
+		}
+		return [...new Set(rows)].sort();
+	};
+}
+
+test("a word streamed into a long Chat, a reaction and a tool call each render only the message they change", async ({ join, page, seed }) => {
+	await opened(seed);
+	let rendered = await countRows(page);
+	let send = await scripted(page);
+	await join("ana");
+	let chat = chatOf(page);
+	await expect(chat.locator(`[data-chat-message-id="message-${MESSAGES - 1}"]`)).toBeVisible();
+	await complete(chat);
+	let live = chat.locator('[data-chat-message-id="live"]');
+	let entry = {
+		id: "live",
+		author: { kind: "agent" },
+		text: "Looking at",
+		ts: 1_700_000_000 + MESSAGES * 120,
+		streaming: true,
+	};
+	await expect.poll(async () => {
+		send({ kind: "chat:message", ts: 0, entry });
+		return await live.count();
+	}).toBe(1);
+	await rendered();
+
+	// The reply joins the Planner's last row, which is all that renders for each word: before,
+	// every word rendered all 160 messages again.
+	let row = `group message-${MESSAGES - 1} live`;
+	for (let step = 1; step <= 4; step++) {
+		send({ kind: "chat:delta", ts: 0, id: "live", text: ` word${step}` });
+		await expect(live).toContainText(`word${step}`);
+		expect(await rendered(), `rows rendered for word ${step}`).toEqual([row, "message live"]);
+	}
+
+	// A reaction on an old message, and a tool call on the reply, show on their rows alone.
+	send({
+		kind: "chat:reactions",
+		ts: 0,
+		id: "message-10",
+		reactions: [{ emoji: "🎉", handles: ["ben"] }],
+		reactionsSeq: 1,
+	});
+	await expect(chat.locator('[data-chat-message-id="message-10"] [data-chat-reaction="🎉"]'))
+		.toBeVisible();
+	expect(await rendered(), "rows rendered for a reaction").toEqual([
+		"group message-10",
+		"message message-10",
+	]);
+	send({
+		kind: "chat:tool",
+		ts: 0,
+		entry: "live",
+		activity: { id: "call", name: "read_plan", status: "done", order: 0, rev: 1 },
+	});
+	await expect(live.locator(".chat-work")).toBeVisible();
+	expect(await rendered(), "rows rendered for a tool call").toEqual([row, "message live"]);
 });
