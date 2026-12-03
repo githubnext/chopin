@@ -83,10 +83,13 @@ export type ModelChoiceDeps = {
 	 * remote Planner whose client takes Chopin's launches): the person whose accounts `catalog`
 	 * lists, the one the client acts for. Everyone else is told, and has their choices and their
 	 * turns checked against, the models their own accounts offer (`accounts`), never the machine's.
-	 * The choice itself is the document's, everyone's. Absent, or undefined, where turns don't run
-	 * per person.
+	 * The choice itself is the document's, everyone's. Null where turns run per person and the
+	 * catalog is nobody's to be shown (a Copilot SDK Planner's, its owner's sign-in's): everyone is
+	 * told their own. Absent, or undefined, where turns don't run per person.
 	 */
-	holder?: (channelId: string) => string | undefined;
+	holder?: (channelId: string) => string | null | undefined;
+	/** Whether a person's own models (`accounts`) are their GitHub Copilot's, as Chat says so. */
+	copilot?: boolean;
 	storage: Pick<StorageAdapter, "plannerModelChoices">;
 	lease: () => Lease;
 	now?: () => Date;
@@ -126,6 +129,8 @@ export type TurnFallback = {
 	unavailable: Wire.ModelChoice;
 	catalog: Wire.ModelCatalog;
 	modelName?: string;
+	/** Where their models come from, when it is their GitHub Copilot rather than their AI accounts. */
+	copilot?: true;
 };
 
 /** How long a turn waits for its person's own list of models: past it, the choice goes as it is. */
@@ -138,15 +143,17 @@ export const TURN_LIST_WAIT_MS = 2_000;
 export function fallbackNotice(fallback: TurnFallback, ran: string): string {
 	let { handle, unavailable, catalog, modelName } = fallback;
 	let named = (id: string) => catalogModel(catalog, id)?.name || id;
+	let source = fallback.copilot ? "GitHub Copilot" : "AI accounts";
+	let lacks = fallback.copilot ? "it doesn't offer" : "they don't offer";
 	if (unavailable.model !== undefined) {
-		return `This turn runs ${
-			named(ran)
-		}, the default of @${handle}'s AI accounts: they don't offer ${
+		return `This turn runs ${named(ran)}, the default of @${handle}'s ${source}: ${lacks} ${
 			modelName || unavailable.model
 		}.`;
 	}
-	return `This turn runs ${named(ran)} at its own reasoning level: @${handle}'s AI accounts don't `
-		+ `offer ${levelLabel(unavailable.thinkingLevel ?? "")} reasoning for it.`;
+	return `This turn runs ${named(ran)} at its own reasoning level: @${handle}'s ${source} `
+		+ `${fallback.copilot ? "doesn't" : "don't"} offer ${
+			levelLabel(unavailable.thinkingLevel ?? "")
+		} reasoning for it.`;
 }
 
 /**
@@ -383,7 +390,9 @@ export async function turnModel(
 ): Promise<TurnModel> {
 	let { catalog, saved, resolved, own } = await resolveStored(deps, channelId, payer);
 	let unavailable = "unavailable" in resolved ? resolved.unavailable : undefined;
-	if (own && payer && resolved.model === undefined) return { unread: true };
+	// Under the Copilot SDK a turn that names none runs the adapter's own default, which the turn
+	// checks against their Copilot itself: only a remote client would be left to pick one.
+	if (own && payer && resolved.model === undefined && !deps.copilot) return { unread: true };
 	let notice = !unavailable
 		? undefined
 		: own && catalog && payer && resolved.model !== undefined
@@ -392,6 +401,7 @@ export async function turnModel(
 			unavailable,
 			catalog,
 			...(saved.modelName ? { modelName: saved.modelName } : {}),
+			...(deps.copilot ? { copilot: true as const } : {}),
 		}, resolved.model)
 		: unavailableNotice(catalog, unavailable, saved.modelName);
 	return {

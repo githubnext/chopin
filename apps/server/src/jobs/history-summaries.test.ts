@@ -6,7 +6,7 @@ import { JobService } from "./service";
 import { versionSummaryDefinition } from "./version-summary";
 import { MemoryStorage } from "../storage/memory/adapter";
 
-async function history(unpaid: Set<string>) {
+async function history(unpaid: Map<string, "no-ai-account" | "unavailable">) {
 	let storage = new MemoryStorage();
 	let channelId = crypto.randomUUID();
 	await storage.users.put({ id: "U_ana", login: "ana", avatarUrl: "", now: new Date() });
@@ -37,14 +37,14 @@ async function history(unpaid: Set<string>) {
 	let summaries = new HistorySummaries({
 		jobs,
 		perPerson: () => true,
-		unpaid: async userId => unpaid.has(userId),
+		unpaid: async userId => unpaid.get(userId),
 		wake: () => {},
 	});
 	return { storage, channelId, summaries };
 }
 
 it("writes History's summaries on the accounts of whoever asked first, and a viewer with no account waits for those already on their way", async () => {
-	let { storage, channelId, summaries } = await history(new Set(["U_cy"]));
+	let { storage, channelId, summaries } = await history(new Map([["U_cy", "no-ai-account"]]));
 	let versions = [{ id: "v1", sourceHash: "h1" }];
 	let ana = { userId: "U_ana", handle: "ana" };
 	let cy = { userId: "U_cy", handle: "cy" };
@@ -63,5 +63,15 @@ it("writes History's summaries on the accounts of whoever asked first, and a vie
 	expect(await summaries.ask(channelId, [{ id: "v2", sourceHash: "h2" }], cy)).toBe(
 		"no-ai-account",
 	);
+	await storage.close();
+});
+
+it("tells a viewer whose sign-in reaches no Copilot, under the Copilot SDK, that summaries are unavailable, and queues nothing on them", async () => {
+	let { storage, channelId, summaries } = await history(new Map([["U_cy", "unavailable"]]));
+	let versions = [{ id: "v1", sourceHash: "h1" }];
+	expect(await summaries.ask(channelId, versions, { userId: "U_cy", handle: "cy" })).toBe(
+		"unavailable",
+	);
+	expect((await storage.jobs.list(channelId, 10))!.jobs).toEqual([]);
 	await storage.close();
 });

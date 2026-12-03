@@ -105,10 +105,21 @@ export function signedOutFor(handle: string): string {
 	return `${PLANNER_NAME} answers on the GitHub Copilot of whoever asked, and @${handle} isn't signed in to Chopin now, so it didn't start. @${handle} can sign in again, then try again.`;
 }
 
-/** A turn its payer's AI accounts can't run: it runs on nobody else's, and says so in their name. */
+/**
+ * A turn refused under `HARNESS=copilot-sdk` because its payer's GitHub Copilot offers neither the
+ * document's model nor the default a turn runs in its place (`model`).
+ */
+export function copilotModelNotOfferedFor(handle: string, model: string): string {
+	return `${PLANNER_NAME} answers on the GitHub Copilot of whoever asked, and @${handle}'s Copilot doesn't offer ${model}, the model it runs when the document's isn't offered, so it didn't start. Choose a model @${handle}'s Copilot offers, then try again.`;
+}
+
+/**
+ * A turn its payer's GitHub sign-in or Copilot can't run under `HARNESS=copilot-sdk`: it runs on
+ * nobody else's, and says so in their name. It names no AI accounts, which that harness doesn't use.
+ */
 export class PayerRefusedError extends Error {
 	override name = "PayerRefusedError";
-	readonly code = "no-ai-account" as const;
+	readonly code = "payer-refused" as const;
 }
 
 /** A turn nobody caused, on a link that hands out AI launches: it runs no model (`NO_PAYER`). */

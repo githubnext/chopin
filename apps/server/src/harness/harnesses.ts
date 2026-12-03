@@ -183,13 +183,24 @@ type CopilotCatalog = (
 ) => Promise<Wire.ModelCatalog | undefined>;
 
 /**
+ * The models Copilot offers the account of `token`, as a Copilot SDK Planner lists them, with the
+ * default a turn that names none runs (`operatorModel`, else Copilot's own default) where it offers
+ * that: undefined where its list can't be read, or another harness runs.
+ */
+export async function copilotModels(
+	token: string,
+	operatorModel: string | undefined,
+): Promise<Wire.ModelCatalog | undefined> {
+	let copilot = selected as { catalog?: CopilotCatalog } | undefined;
+	return await copilot?.catalog?.(token, operatorModel).catch(() => undefined);
+}
+
+/**
  * Whether Copilot offers `model` to the account of `token`, as a Copilot SDK Planner lists models:
  * undefined where its list can't be read, or another harness runs.
  */
 export async function copilotOffers(token: string, model: string): Promise<boolean | undefined> {
-	let copilot = selected as { catalog?: CopilotCatalog } | undefined;
-	if (!copilot?.catalog) return undefined;
-	let listed = await copilot.catalog(token, undefined).catch(() => undefined);
+	let listed = await copilotModels(token, undefined);
 	return listed ? listed.models.some(entry => entry.id === model) : undefined;
 }
 

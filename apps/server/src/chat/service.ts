@@ -41,7 +41,7 @@ import { AI_ACCOUNT_UNCHECKED } from "../ai/account-check";
 import type { AiAccountRefusal } from "../ai/account-check";
 import {
 	aiAccountUncheckedFor,
-	modelNotOfferedFor,
+	copilotModelNotOfferedFor,
 	ModelsUnreadError,
 	modelsUnreadFor,
 	noAiAccountFor,
@@ -50,6 +50,7 @@ import {
 	PayerRefusedError,
 	signedOutFor,
 } from "../ai/payer";
+import { DEFAULT_COPILOT_MODEL } from "../harness/copilot-sdk/model";
 import type { Payer } from "../ai/payer";
 import type { ActiveOwnerBinding } from "../agent/active-owner";
 import type { DocumentRoom, ResearchWorkspaceRequest } from "../agent/tools";
@@ -4867,10 +4868,13 @@ async function run(
 		}
 		if (harness === "copilot-sdk") {
 			let token = chat.payerToken = await payerToken(context, claimantSessionId);
-			// A model the payer's Copilot doesn't offer is refused in their name, not run on another.
-			let model = (await context.modelChoice?.().catch(() => undefined))?.model;
-			if (model && await context.modelOffered?.(token, model) === false) {
-				throw new PayerRefusedError(modelNotOfferedFor(chat.payer!.handle, model));
+			// The document's model where the payer's Copilot offers it (`modelChoice`), else the
+			// default a turn that names none runs; one their Copilot offers neither of is refused in
+			// their name, never run on another's.
+			let named = (await context.modelChoice?.(chat.payer).catch(() => undefined))?.model;
+			let model = named ?? (context.config.model || DEFAULT_COPILOT_MODEL);
+			if (await context.modelOffered?.(token, model) === false) {
+				throw new PayerRefusedError(copilotModelNotOfferedFor(chat.payer!.handle, model));
 			}
 		}
 		// Whether the turn can run at all, and what it runs, before anything is opened, read or taken
