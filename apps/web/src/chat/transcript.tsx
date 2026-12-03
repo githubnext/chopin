@@ -59,6 +59,8 @@ import {
 } from "./newest-first";
 import { movedOffers, slideOffset } from "./offer-motion";
 import { WorkProgress } from "./work-progress";
+import { useSteadyWork } from "./steady-work";
+import type { ShownWork } from "./steady-work";
 import { AppRow, ResearchAvatar, SpeakerHead } from "./speaker";
 import { AgentAvatar } from "./presence";
 import { messageSpeaker, researchSpeaker } from "./speakers";
@@ -361,6 +363,7 @@ function MessageBody(
 		queue,
 		quietFailures,
 		room,
+		work,
 		...markers
 	}: {
 		enter: boolean;
@@ -374,6 +377,8 @@ function MessageBody(
 		queue?: QueuedActions;
 		quietFailures: boolean;
 		room?: string;
+		/** What the active turn's row says, on the message that holds it. */
+		work?: ShownWork;
 	} & PlanMarkers,
 ) {
 	let host = useRef<HTMLDivElement>(null);
@@ -476,8 +481,8 @@ function MessageBody(
 							decisions={markers.decisions}
 							active={!!message.working}
 							disconnected={!!message.workDisconnected}
-							responseSeen={!!message.workResponseSeen}
-							streaming={!!message.workStreaming || !!message.streaming}
+							fresh={!!work?.fresh}
+							phase={work?.phase}
 							tools={message.tools ?? []}
 						/>
 					)}
@@ -598,10 +603,13 @@ let MessageGroup = memo(function MessageGroup(
 		queue,
 		quietFailures,
 		room,
+		work,
 		...markers
 	}: {
 		/** The whole group entered; `entering` holds messages that joined it later. */
 		room?: string;
+		/** What the active turn's row says, for the group that holds it. */
+		work?: ShownWork;
 		enter: boolean;
 		entering: ReadonlySet<string>;
 		group: Extract<ResearchTranscriptItem, { kind: "messages" }>;
@@ -665,6 +673,7 @@ let MessageGroup = memo(function MessageGroup(
 						queue={queue}
 						quietFailures={quietFailures}
 						room={room}
+						work={message.working ? work : undefined}
 					/>
 				))}
 			</div>
@@ -942,16 +951,19 @@ export let Transcript = memo(function Transcript(
 	let readySlugs = useSyncExternalStore(readySubscribe, readySnapshot, readySnapshot);
 	let announced = new Set(readySlugs ? readySlugs.split("\n") : []);
 	let currentWork = messages.find(message => message.working);
-	let phase = currentWork
-		? workPhase(
-			currentWork.tools ?? [],
-			!!currentWork.workStreaming || !!currentWork.streaming,
-			true,
-			!!currentWork.workResponseSeen,
-		)
-		: undefined;
+	// One settled phase for the row and for what a screen reader hears of it, so the two agree.
+	let work = useSteadyWork(
+		currentWork
+			? workPhase(
+				currentWork.tools ?? [],
+				!!currentWork.workStreaming || !!currentWork.streaming,
+				true,
+				!!currentWork.workResponseSeen,
+			)
+			: undefined,
+	);
 	let announcement = "";
-	if (phase) announcement = workAnnouncement(phase);
+	if (work) announcement = workAnnouncement(work.phase);
 	else if (suspendedWork) {
 		let hasDetails = !!messages.find(message => message.id === suspendedWork.anchorId)?.tools
 			?.length;
@@ -1310,6 +1322,7 @@ export let Transcript = memo(function Transcript(
 								room={room}
 								sourceDestination={sourceDestination}
 								threads={threads}
+								work={currentWork && item.messages.includes(currentWork) ? work : undefined}
 							/>
 						);
 					return (

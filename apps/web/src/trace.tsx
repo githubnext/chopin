@@ -1,4 +1,4 @@
-import { createContext, useContext, useId, useState } from "react";
+import { createContext, useContext, useId, useLayoutEffect, useRef, useState } from "react";
 import { ChevronIcon, ScribbleIcon } from "@chopin/icons";
 import { MotionDisclosure } from "@chopin/editor";
 
@@ -52,16 +52,24 @@ export function TraceIcon({ children }: { children: ReactNode }) {
 	);
 }
 
-/** A pen line that writes itself and wipes away while work runs. */
+/**
+ * A pen line that writes itself and wipes away while work runs. Every one keeps the page's time,
+ * so one drawn again (as a turn's work moves to the message that holds its calls) carries on its
+ * stroke where it was rather than starting it over.
+ */
 export function TraceScribble() {
+	let host = useRef<HTMLSpanElement>(null);
+	useLayoutEffect(() => {
+		for (let animation of host.current!.getAnimations({ subtree: true })) animation.startTime = 0;
+	}, []);
 	return (
-		<span className="trace-scribble" data-slot="trace-scribble">
+		<span className="trace-scribble" data-slot="trace-scribble" ref={host}>
 			<ScribbleIcon size={16} />
 		</span>
 	);
 }
 
-/** `enter` plays a short rise when the title's `key` changes. */
+/** `enter` plays a short rise as the title is drawn, so when its `key` changes; only its first value counts. */
 export function TraceTitle(
 	{ children, enter = false, wrap = false }: {
 		children: ReactNode;
@@ -69,10 +77,11 @@ export function TraceTitle(
 		wrap?: boolean;
 	},
 ) {
+	let [entering] = useState(enter);
 	return (
 		<span
 			className="trace-title"
-			data-enter={enter || undefined}
+			data-enter={entering || undefined}
 			data-slot="trace-title"
 			data-wrap={wrap || undefined}
 		>

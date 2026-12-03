@@ -54,6 +54,7 @@ The tool list starts collapsed both during and after a turn. The summary row is 
 
 - The pen scribble draws and wipes every 2.4 seconds while active, and replaces the status icon on a running tool line. It stops as soon as the turn ends. With reduced motion enabled, it displays the finished stroke.
 - Each new phase label fades in with a slight vertical shift over about 180 ms. Text never shimmers continuously.
+- Phases change at a pace a person can read, and only to what the turn reports: a label stays at least 1.2 s, and **Reviewing the next step** or a wait for an answer is shown only once the turn has paused for 600 ms, so a burst of quick tool calls reads as one phase rather than flashing at every call. The turn starting, work resuming after an answer, and the turn ending clear or change the row at once. A tool line shows the scribble only once its call has run for 600 ms. See _chopin at work_ in [DESIGN.md](../apps/web/DESIGN.md).
 - The expandable panel follows Chopin's shared motion timing and stays within the narrow chat pane without pushing the message composer offscreen or changing responsive breakpoints.
 - Setting `prefers-reduced-motion: reduce` disables pulses and stage transitions. Status never relies on motion alone.
 
