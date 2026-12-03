@@ -5,6 +5,8 @@
  * socket implementation, and so a test can drive it with three functions.
  */
 
+import type { CachedDocument } from "./provider";
+
 export type Unsubscribe = () => void;
 
 export type Transport = {
@@ -30,11 +32,33 @@ export type Transport = {
 	readonly restarting?: boolean;
 	/**
 	 * The document's open, if the connection asked it before this provider existed (as the page does
-	 * at start): its reply, handed out once, and only on the connection that asked it. `done` is called
-	 * once the reply has been applied or given up; the connection holds the frames that arrived after
-	 * the reply until then, so none of them reaches a document that has not had it.
+	 * at start): handed out once, and only on the connection that asked it.
 	 */
-	takeOpen?<T>(): { reply: Promise<T>; done: () => void } | undefined;
+	takeOpen?<T>(): EarlyOpen<T> | undefined;
+};
+
+/**
+ * An open asked before the provider that applies it existed. The connection holds the frames that
+ * arrived after its reply until `done` or `again`, so none of them reaches a document that has not
+ * had it. Exactly one of the two is called for each time it is taken.
+ */
+export type EarlyOpen<T> = {
+	reply: Promise<T>;
+	/** The reply, when it has arrived already; never a refusal, which `reply` rejects with. */
+	arrived?: T;
+	/**
+	 * The copy kept from an earlier visit whose epoch and state vector the open sent, so the reply is
+	 * what that copy lacks. The document starts from this copy and no other.
+	 */
+	copy?: CachedDocument;
+	/** The reply has been applied or given up: nobody takes it again, and what followed it goes on. */
+	done(): void;
+	/**
+	 * The reply is the whole document of an epoch other than the copy's, which the document built
+	 * from that copy can't take: the next provider on this connection takes it instead, without a
+	 * copy.
+	 */
+	again(): void;
 };
 
 /** Mirrors the client's connection states, for read-only and status chrome. */

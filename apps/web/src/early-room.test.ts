@@ -14,6 +14,7 @@ import {
 	dropEarlyRoom,
 	keepEarlyRoom,
 	openEarlyRoom,
+	signedIn,
 	UNCLAIMED_MS,
 } from "./early-room";
 
@@ -28,10 +29,10 @@ let NativeWebSocket = globalThis.WebSocket;
 let slugs = 0;
 
 /**
- * Every socket the page opened, every one it closed itself, and every close it saw, counted before
- * the wire handles them.
+ * Every socket the page opened, every one that connected, every one it closed itself, and every
+ * close it saw, counted before the wire handles them.
  */
-let page = { sockets: 0, closed: 0, closes: 0 };
+let page = { sockets: 0, connected: 0, closed: 0, closes: 0 };
 
 class CountingWebSocket extends NativeWebSocket {
 	/** This test's counts: a socket an earlier test opened may still be closing. */
@@ -40,6 +41,7 @@ class CountingWebSocket extends NativeWebSocket {
 	constructor(url: string | URL, protocols?: string | string[]) {
 		super(url, protocols);
 		this.#counts.sockets++;
+		this.addEventListener("open", () => this.#counts.connected++);
 		this.addEventListener("close", () => this.#counts.closes++);
 	}
 
@@ -60,7 +62,14 @@ afterEach(() => {
 
 /** A room's endpoint, and what it saw of the connection the page opened. */
 function room({ admit = Promise.resolve() }: { admit?: Promise<void> } = {}) {
-	let seen = { joined: 0, left: 0, opens: 0, probes: 0 };
+	let seen = {
+		joined: 0,
+		left: 0,
+		opens: 0,
+		probes: 0,
+		/** What each open asked with. */
+		asked: [] as Array<{ epoch?: string; vector?: string }>,
+	};
 	let server = Bun.serve({
 		port: 0,
 		hostname: "127.0.0.1",
@@ -81,15 +90,21 @@ function room({ admit = Promise.resolve() }: { admit?: Promise<void> } = {}) {
 				seen.left++;
 			},
 			message(_socket, raw) {
-				let frame = JSON.parse(String(raw)) as { kind: string; rid?: string };
-				if (frame.kind === "plan:open") seen.opens++;
+				let { kind, epoch, vector } = JSON.parse(String(raw)) as {
+					kind: string;
+					epoch?: string;
+					vector?: string;
+				};
+				if (kind !== "plan:open") return;
+				seen.opens++;
+				seen.asked.push({ epoch, vector });
 			},
 		},
 	});
 	servers.push(server);
 	globalThis.location = { href: `http://127.0.0.1:${server.port}/`, protocol: "http:" } as Location;
 	globalThis.WebSocket = CountingWebSocket as typeof WebSocket;
-	page = { sockets: 0, closed: 0, closes: 0 };
+	page = { sockets: 0, connected: 0, closed: 0, closes: 0 };
 	return { seen, drop: () => server.stop(true) };
 }
 
@@ -140,6 +155,7 @@ describe("the room a page opens as it starts", () => {
 		let { path, slug } = address();
 		record(200, { slug });
 		openEarlyRoom(path, "");
+		signedIn("ana");
 		await until(() => seen.opens === 1, "the document asked for");
 
 		let statuses: Status[] = [];
@@ -169,6 +185,36 @@ describe("the room a page opens as it starts", () => {
 		admitted.resolve();
 		await until(() => statuses.includes("connected"), "connected");
 		// Asking for the document is the room's editor's to do now, as it is without a head start.
+		expect(seen.opens).toBe(0);
+		wire!.dispose();
+	});
+
+	it("asks for the document once the session says whose this page is, as the copy kept is theirs", async () => {
+		let { seen } = room();
+		let { path, slug } = address();
+		record(200, { slug });
+		openEarlyRoom(path, "");
+		await until(() => seen.joined === 1, "the connection");
+		await settle();
+		expect(seen.opens).toBe(0);
+
+		signedIn("ana");
+		await until(() => seen.opens === 1, "the document asked for");
+		// This browser keeps no copy here, so the document is asked for whole.
+		expect(seen.asked).toEqual([{}]);
+	});
+
+	it("asks nothing once the room has taken the connection while its copy was still being read", async () => {
+		let { seen } = room();
+		let { path, slug } = address();
+		record(200, { slug });
+		openEarlyRoom(path, "");
+		await until(() => page.connected === 1, "the connection");
+
+		signedIn("ana");
+		let wire = adoptEarlyRoom(CHANNEL, {});
+		await Bun.sleep(50);
+		// Its editor asks for itself.
 		expect(seen.opens).toBe(0);
 		wire!.dispose();
 	});
@@ -286,6 +332,7 @@ describe("the room a page opens as it starts", () => {
 		} finally {
 			globalThis.setTimeout = realSetTimeout;
 		}
+		signedIn("ana");
 		await until(() => seen.opens === 1, "the document asked for");
 		expect(page.closed).toBe(0);
 
@@ -300,6 +347,7 @@ describe("the room a page opens as it starts", () => {
 		let { path, slug } = address();
 		record(200, { slug });
 		openEarlyRoom(path, "");
+		signedIn("ana");
 		await until(() => service.seen.opens === 1, "the document asked for");
 
 		service.drop();

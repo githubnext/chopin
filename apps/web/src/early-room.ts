@@ -2,9 +2,11 @@ import { safeSessionStorage } from "@chopin/editor/browser-storage";
 import { parseDocumentPath } from "@chopin/protocol/document-url";
 
 import { activeActor, actorResolutionNeeded } from "./active-actor";
+import { keptCopy } from "./document-cache";
 import { documentIntent } from "./document-intent";
 import { Wire } from "./wire";
 
+import type { CachedDocument } from "@chopin/editor";
 import type { DocumentAddress } from "./document-intent";
 import type { WireCallbacks } from "./wire";
 
@@ -19,6 +21,11 @@ import type { WireCallbacks } from "./wire";
  * the shell are still loading. The room takes the connection over when it mounts (`adoptEarlyRoom`),
  * with every frame that arrived on it kept for it in order (`Wire`'s `held`), and the editor takes
  * the document's reply (`takeOpen`).
+ *
+ * A document this reader opened before is asked for from the copy this browser kept of it
+ * (`document-cache.ts`), with that copy's epoch and state vector, so that the reply is only what
+ * the copy lacks; the editor starts from that same copy. The copy is read once the session says
+ * whose this page is (`signedIn`), so it is never another account's.
  *
  * It is a head start and nothing else. It is made with the page's own cookies before the session
  * is known, so for a reader who is signed out, or may not read the document, its read fails or its
@@ -42,6 +49,8 @@ type Early = {
 	channelId?: string;
 	wire?: Wire;
 	timer: ReturnType<typeof setTimeout>;
+	/** The account the session names, once it has answered. */
+	account: PromiseWithResolvers<string>;
 };
 
 let early: Early | undefined;
@@ -60,6 +69,7 @@ export function openEarlyRoom(pathname: string, search: string): void {
 		addresses: [address],
 		actor: activeActor()?.id,
 		timer: setTimeout(dropEarlyRoom, UNCLAIMED_MS),
+		account: Promise.withResolvers(),
 	};
 	early = current;
 	detail.then(record => {
@@ -73,18 +83,47 @@ export function openEarlyRoom(pathname: string, search: string): void {
 			slug: record.channel.slug,
 		});
 		current.channelId = record.channel.id;
+		let channel = record.channel.id;
+		let from = current.account.promise.then(user => keptCopy(user, channel)).then(resumeFrom);
 		let wire = new Wire({
-			channelId: record.channel.id,
+			channelId: channel,
 			held: true,
 			onStatus: status => {
-				if (status === "connected") wire.openAhead();
-				else if (status !== "connecting") dropEarlyRoom();
+				if (status === "connected") {
+					void from.then(open => {
+						// Not once the room has taken the connection: its editor may have asked for itself.
+						if (early === current) wire.openAhead(open);
+					});
+				} else if (status !== "connecting") dropEarlyRoom();
 			},
 		});
 		current.wire = wire;
 	}, () => {
 		if (early === current) dropEarlyRoom();
 	});
+}
+
+/** The session answered, for `user`: the copy this browser kept for them can be read. */
+export function signedIn(user: string): void {
+	early?.account.resolve(user);
+}
+
+/**
+ * What the open sends for a kept copy: the copy, and its state vector in the wire's base64. Nothing
+ * without a copy, or for one Yjs can't read, which the open then goes without.
+ */
+async function resumeFrom(
+	copy: CachedDocument | undefined,
+): Promise<{ copy: CachedDocument; vector: string } | undefined> {
+	if (!copy) return undefined;
+	try {
+		let Y = await import("yjs");
+		let binary = "";
+		for (let byte of Y.encodeStateVectorFromUpdate(copy.state)) binary += String.fromCharCode(byte);
+		return { copy, vector: btoa(binary) };
+	} catch {
+		return undefined;
+	}
 }
 
 /**

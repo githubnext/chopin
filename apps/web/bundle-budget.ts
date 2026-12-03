@@ -53,8 +53,11 @@ export type StylesheetBudget = { gzip: number; raw: number };
 // allow about 400 B raw and 200 B gzip above the container build.
 // Asking for a document as its page starts, from a chunk only a document's page loads, measures
 // 264,674 B raw and 84,121 B gzip locally; allow about 400 B raw above the container build.
+// Signing out clearing the documents kept in the browser before the session ends, and the session
+// telling the page's early open whose copy to read, measure 264,876 B raw and 85,065 B gzip in the
+// container build (264,880 B raw and 84,221 B gzip locally); allow about 200 B gzip above that.
 export const INITIAL_JAVASCRIPT_BUDGET: JavaScriptBudget = {
-	gzip: 85_000,
+	gzip: 85_270,
 	raw: 265_110,
 };
 

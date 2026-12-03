@@ -26,7 +26,16 @@ import {
 	wordsOutsideBanner,
 } from "./banner";
 import { readSource } from "./database";
-import { authenticate, content, expect, ready, roomPath, status, test } from "./room";
+import {
+	authenticate,
+	content,
+	expect,
+	ready,
+	roomPath,
+	status,
+	test,
+	wholeDocument,
+} from "./room";
 import { expectInsideViewport, expectNoHorizontalOverflow } from "./responsive";
 
 import type { Plan } from "../packages/protocol/index";
@@ -351,7 +360,8 @@ test("edits made during a blip are dropped, and said to be, when the document wa
 	await ben.routeWebSocket("**/ws?**", socket => {
 		let server = socket.connectToServer();
 		benServer = server;
-		socket.onMessage(message => server.send(message));
+		// The reload's open answers with the whole document, which the test rebuilds below.
+		socket.onMessage(message => server.send(wholeDocument(message)));
 		server.onMessage(message => {
 			if (typeof message === "string") {
 				let frame = JSON.parse(message) as { kind: string };

@@ -42,7 +42,7 @@ import type { MotionDisclosureContract } from "./disclosure-motion";
 import type { Binding } from "@lexical/yjs";
 import type { MDXEditorMethods } from "@mdxeditor/editor";
 import type { Plan } from "@chopin/protocol";
-import type { PlanProvider } from "./provider";
+import type { DocumentCache, PlanProvider } from "./provider";
 import type { QuestionnaireStore } from "./questionnaires";
 import type { ThreadStore } from "./threads";
 import type { Connection, Transport } from "./transport";
@@ -84,6 +84,8 @@ export type PlanEditorProps = {
 	investigations?: import("./widget-options").InvestigationResources;
 	wire: Transport | undefined;
 	connection?: Connection;
+	/** This reader's copy of the document from an earlier visit, which it opens from first. */
+	cache?: DocumentCache;
 	/** How comment threads are presented by the surrounding workspace. */
 	commentPresentation?: CommentPresentation;
 	/** App-owned input policy for interactions that should settle without motion. */
@@ -149,6 +151,11 @@ export type PlanEditorProps = {
 export type PlanState = {
 	/** True once the shared document has been received. */
 	synced: boolean;
+	/**
+	 * True once the document shows the copy this browser kept from an earlier visit: readable, and
+	 * locked until `synced`.
+	 */
+	restored?: boolean;
 	/** Whether document edits are awaiting acknowledgement, read live from the provider. */
 	unsaved?: boolean;
 	/** Why the document was last replaced, if it was. */
@@ -175,6 +182,7 @@ const UNDO_NOTICE = 3000;
 export function PlanEditor(
 	{
 		busy,
+		cache,
 		experiments,
 		investigations,
 		className,
@@ -237,6 +245,7 @@ export function PlanEditor(
 		setState(prev => ({
 			...prev,
 			synced: false,
+			restored: false,
 			reset: reason,
 			failed: undefined,
 			lost: lost ? lostEdits.current : prev.lost,
@@ -374,6 +383,7 @@ export function PlanEditor(
 			setState(prev => ({ ...prev, failed: undefined }));
 			resume(value);
 		});
+		value.on("restored", () => setState(prev => ({ ...prev, restored: true })));
 		value.on("sync", synced => {
 			let editor = bindingRef.current?.editor;
 			let empty = synced && editor ? isEmpty(editor) : undefined;
@@ -506,6 +516,7 @@ export function PlanEditor(
 					 */
 					collaborationPlugin({
 						wire,
+						cache,
 						user,
 						onReset,
 						onProvider,
@@ -553,6 +564,7 @@ export function PlanEditor(
 		[
 			experiments,
 			wire,
+			cache,
 			user,
 			onReset,
 			onProvider,

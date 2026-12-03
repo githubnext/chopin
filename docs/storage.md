@@ -10,6 +10,8 @@ At a high level, PostgreSQL stores:
 
 Plaintext GitHub tokens, raw browser cookie secrets, open in-memory rooms, live cursor presence, and Copilot SDK sessions are never written to PostgreSQL. Encrypted credentials use `SESSION_ENCRYPTION_KEY`, which stays outside the database. See [Session boundary](authentication.md#session-boundary) for how sessions are encrypted and restored.
 
+Browsers keep a cache of the documents their reader opened, described in [Documents kept in the browser](#documents-kept-in-the-browser); PostgreSQL stays the only authority.
+
 ## State model
 
 Every document ("channel") has a versioned JSON snapshot called its **sidecar** stored alongside its collaborative Yjs document. The sidecar holds document revision counters, questions, comments, shared drafts, top-level Chat messages, parent/child links, MCP update replay records, implementation graphs, active build state, and lifecycle history.
@@ -138,6 +140,19 @@ When opening a document, PostgreSQL loads channel metadata, sidecar, checkpoint,
 5. Conservatively repairs any broken anchors before returning the open snapshot.
 
 Browser-created channels can exist with metadata alone until their first `plan:open`; MCP-created channels commit their initial checkpoint atomically with creation.
+
+## Documents kept in the browser
+
+A reader's browser keeps a copy of each document they open in IndexedDB (the `chopin-documents` database, `apps/web/src/document-cache.ts`), so opening it again shows it at once, read-only, while the server is asked only for what changed since.
+
+- **What a copy holds:** the document's Yjs state and epoch. The editor (`PlanProvider` in `packages/editor/src/provider.ts`) keeps it once the document has been quiet for 2 seconds, and again when the reader moves to another document in the app, and only while every edit made in that tab has been acknowledged. An edit still waiting for its acknowledgement is never kept: the outbox lives in memory, so a kept copy holding one would bring it back on the next visit as state the browser already has, which its state vector would never ask for and nothing would ever send.
+- **Opening from it:** `plan:open` carries the copy's epoch and state vector, so the server answers with only the difference, and the copy is applied as the server's own state is (under the provider's origin), so it is never sent back as an edit. The editor stays read-only until the answer arrives. A copy of another epoch (after compaction or a rebuild), or one that won't apply, is deleted, and the document is built again from the server alone.
+- **Opening as the page starts:** a page loaded at a document's address asks for it before the editor exists ([Real-time connection lifecycle](channels.md#real-time-connection-lifecycle)). It reads the copy once the session says who is signed in, so never another account's, waits at most 300 ms for it, and sends that copy's epoch and state vector; the editor then starts from that same copy, not from another read of the store, which another tab may have changed since. When the answer is of another epoch, the editor is built from the answer alone: at once if it has arrived, or, if the copy is already showing, by rebuilding the editor, which takes that answer rather than asking again.
+- **Whose it is:** copies are kept per account and document. The first document an account opens in a browser deletes every other account's copies; signing out deletes them all before the session ends (once it has, the open document's refused connection reloads the page, which could otherwise come first), and the sign-in page, shown whenever nobody is signed in, deletes them again. Every write checks, in the same transaction, that its account still holds the copies, so a write still on its way when someone signs out, from that tab or another, keeps nothing. Deleting them all records when, and a page that was open before then never claims the copies again: only a page started after it may, so a room that opens later in a page of the ended session keeps nothing.
+- **Refusals:** a document the server deletes, refuses to open, or no longer finds for its reader (a 403 or 404, by its address, by `/channels/<id>`, or as the parent of a child asked for) takes its copy with it, and a room refused before the server's answer builds its editor again without the copy it showed. Addresses are kept with the owner and repository in lower case and no trailing slash, so every way of writing one finds the copy.
+- **Limits:** a document past 4 MiB of Yjs state is not kept. Past 64 MiB or 100 documents in all, the copies opened least recently go first, and a browser that runs out of room drops the others to keep the newest.
+- **Schema:** the database's version changes with what a copy holds. An older version is dropped whole rather than read; a newer one, from a deploy that was rolled back, is not opened.
+- **No storage:** a browser that blocks site data, a damaged profile or a full disk keeps nothing, and documents open from the server as they always did. A private window keeps its copies only until it closes.
 
 ## Planner ownership and sessions
 

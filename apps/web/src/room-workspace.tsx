@@ -135,6 +135,7 @@ import { useDocumentWidth } from "./document-width";
 import { setDocumentFullWidth } from "./api";
 import { MenuSwitchItem } from "./menu-switch";
 import { DocumentContents } from "./document-contents";
+import { documentCache } from "./document-cache";
 import { APP_LINKS, useSectionLinks } from "./section-links";
 import {
 	DocumentHistoryPanel,
@@ -563,6 +564,12 @@ export function RoomWorkspace(
 		if (!archivedAt) rememberOpened(safeLocalStorage, userId, repository.id, room);
 	}, [archivedAt, repository.id, room, userId]);
 	let [status, setStatus] = useState<Status>("connecting");
+	// This reader's copy of the document from an earlier visit, read while the room connects.
+	let cachedAt = useRef("");
+	cachedAt.current = documentPath(repository.owner, repository.name, slug);
+	let cache = useMemo(() => documentCache(userId, room, () => cachedAt.current), [room, userId]);
+	// The room refused this reader before the server's answer arrived.
+	let [refusedRoom, setRefusedRoom] = useState<string>();
 	let [outage, setOutage] = useState<Outage>();
 	let [planState, setPlanState] = useState<PlanState>({ synced: false });
 	// Contents ticks sit in the document's margin. History slides over the views bar and document,
@@ -1363,6 +1370,7 @@ export function RoomWorkspace(
 			onAuthenticationRequired: () => location.reload(),
 			onOutage: setOutage,
 			onDeleted: by => {
+				cache.refuse();
 				setDeleted(true);
 				onDocumentDeleted(room, by);
 			},
@@ -1372,6 +1380,11 @@ export function RoomWorkspace(
 					cardMeta.listen(undefined);
 				}
 				if (next === "reconnecting") plannerView = plannerConnectionLost(plannerView);
+				// Refused: this reader may no longer read the document, so its copy goes.
+				if (next === "denied") {
+					cache.refuse();
+					setRefusedRoom(room);
+				}
 				setStatus(next);
 			},
 		};
@@ -1450,6 +1463,7 @@ export function RoomWorkspace(
 			setWire(undefined);
 		};
 	}, [
+		cache,
 		handle,
 		onDocumentDeleted,
 		onRepositoryAccessChanged,
@@ -1552,7 +1566,8 @@ export function RoomWorkspace(
 		if (opensEditing({ empty: planState.empty })) setEditing(true);
 	}, [arrived, planState.synced, planState.empty]);
 	// A failed open says so instead; the lines would otherwise pulse beside it indefinitely.
-	let loading = !arrived && !planState.failed;
+	// A copy kept from an earlier visit is the document, readable, while the server is asked.
+	let loading = !arrived && !planState.failed && !planState.restored;
 	// A child on a phone borrows its parent's tab bar (see child-phone-chrome.ts).
 	let childChrome = useContext(ChildPhoneChromeContext);
 	// Where this room's title goes when it is an open child, and where its own child's goes.
@@ -1843,6 +1858,7 @@ export function RoomWorkspace(
 	let plan = (
 		<GitHubReferencesProvider value={githubReferences}>
 			<PlanEditor
+				cache={cache}
 				experiments={experimentResources}
 				investigations={profile.research ? investigations : undefined}
 				cardMeta={cardMeta}
@@ -1855,7 +1871,10 @@ export function RoomWorkspace(
 				commentPlanner={agent && !plannerDetached}
 				commentPresentation={mode === "split" ? "popover" : "sheet"}
 				connection={status === "deleted" ? "closed" : status}
-				key={workspaceArchivedAt ? "archived" : "active"}
+				// A copy shown before a refusal goes with it: the editor is built again, without it.
+				key={`${workspaceArchivedAt ? "archived" : "active"}${
+					refusedRoom === room && !arrived ? ":refused" : ""
+				}`}
 				disclosureMotion={motionContract("collapse")}
 				editMode={editMode}
 				formatDock={docked ? childRoom ? childChrome?.formatDock : formatDock : undefined}

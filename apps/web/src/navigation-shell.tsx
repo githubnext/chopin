@@ -879,6 +879,10 @@ export function NavigationShell(
 
 	let signOut = async () => {
 		try {
+			// Every document kept in this browser goes before the session does: the room's connection,
+			// refused once it is, reloads the page, which can come before anything after this. The
+			// sign-in page clears again in case this one could not.
+			await import("./document-cache").then(cache => cache.clearDocumentCache(), () => {});
 			await Api.logout();
 			clearRepositoryCache(user.id);
 			location.assign("/");
