@@ -467,14 +467,14 @@ impl<P: Platform, S: Store> Helper<P, S> {
 	/// Whether a deleting record has nothing left to undo: its endpoints and namespace, and, for a
 	/// launch that had a job, every process of its account that the helper could end, which the sweep
 	/// ends until none is left (a stop can leave some, and they could start more outside any job). That
-	/// is known only from a look at the machine's `processes`, which the job watcher takes: without one,
-	/// a launch that had a job isn't done yet.
-	fn finished_locked(&self, record: &Record, processes: Option<&[(u32, String)]>) -> bool {
+	/// is known only from the job watcher's look at the machine's processes, which names the accounts
+	/// `idle` of which nothing ran: without one, a launch that had a job isn't done yet.
+	fn finished_locked(&self, record: &Record, idle: Option<&[String]>) -> bool {
 		if !record.endpoints_undone || !record.namespace_deleted {
 			return false;
 		}
-		match (&record.job, &record.sid, processes) {
-			(Some(_), Some(sid), Some(processes)) => !self.platform.agent_runs(sid, processes),
+		match (&record.job, &record.sid, idle) {
+			(Some(_), Some(sid), Some(idle)) => idle.iter().any(|s| s.eq_ignore_ascii_case(sid)),
 			(Some(_), Some(_), None) => false,
 			_ => true,
 		}
@@ -1096,12 +1096,18 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		if targets.is_empty() {
 			return;
 		}
+		// The ending launches of whose accounts nothing ran when the list was taken, decided before the
+		// sweep ends anything: one whose process the sweep ends now may have started another since, which
+		// only the next pass's list holds.
+		let idle: Vec<String> = targets
+			.iter()
+			.filter(|t| t.ending && !self.platform.agent_runs(&t.sid, &processes))
+			.map(|t| t.sid.clone())
+			.collect();
 		self.platform.sweep_jobs(&targets, &processes);
-		// What of an ending launch's account the list holds was ended just now, or before: the next
-		// pass's list, taken after, says whether any runs still.
 		let _guard = self.lock();
 		for record in self.store.records().iter().filter(|r| r.deleting && r.job.is_some()) {
-			if self.finished_locked(record, Some(&processes)) {
+			if self.finished_locked(record, Some(&idle)) {
 				self.remove_locked(record);
 			}
 		}
@@ -1352,6 +1358,8 @@ mod tests {
 		kept: BTreeMap<String, Limits>,
 		/// What a sweep waits at, once it has begun, as a long one would.
 		gate: Option<Arc<std::sync::Barrier>>,
+		/// A sweep of an ending launch ends what of its account runs, as Windows' does.
+		ends: bool,
 	}
 
 	#[derive(Default)]
@@ -1515,10 +1523,17 @@ mod tests {
 				.iter()
 				.map(|l| format!("{} {}@{}{}", l.job, l.sid, l.session, if l.ending { " ending" } else { "" }))
 				.collect();
+			{
+				let mut s = self.lock();
+				if s.ends {
+					s.running.retain(|sid| !launches.iter().any(|l| l.ending && l.sid == *sid));
+				}
+			}
 			self.lock().calls.push(format!("sweep {}", said.join(", ")));
 		}
 		fn agent_runs(&self, sid: &str, processes: &[(u32, String)]) -> bool {
-			processes.iter().any(|(_, s)| s == sid)
+			// Listed, and running still when it is looked at, as Windows tells.
+			processes.iter().any(|(_, s)| s == sid) && self.lock().running.iter().any(|s| s == sid)
 		}
 		fn host_processors(&self) -> u32 {
 			16
@@ -2641,5 +2656,25 @@ mod tests {
 		assert!(matches!(heard.recv_timeout(wait), Ok(Response::Pooled { .. })), "the pipe waited on the sweep");
 		gate.wait();
 		sweeping.join().unwrap();
+	}
+
+	#[test]
+	fn an_ending_launch_whose_processes_a_pass_ends_is_forgotten_only_once_a_later_look_finds_none() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		helper.handle(OWNER, launch("E3-M6", 4096, 2));
+		fake.lock().running.push("S-1-5-21-1-2-3-1006".into());
+		fake.lock().ends = true;
+		helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() });
+		// This pass ends what ran, which may have started more since the list was taken: kept.
+		helper.job_tick();
+		assert!(fake.lock().running.is_empty());
+		assert_eq!((&memory).records().len(), 1);
+		assert!(!fake.lock().calls.contains(&"release job1".to_string()));
+		// The next pass's list holds nothing of it: forgotten, and its job's name let go of.
+		helper.job_tick();
+		assert!((&memory).records().is_empty());
+		assert!(fake.lock().calls.contains(&"release job1".to_string()));
 	}
 }
