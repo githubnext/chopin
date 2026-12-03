@@ -31,6 +31,7 @@ Over `/mcp`, a coding agent can:
 - rename, archive, and restore documents without deleting their history;
 - upload PNG, JPEG, WebP, or GIF images (`upload_image`) for use in document Markdown;
 - mark a document's plan as a draft or ready to build (`set_plan_state`);
+- say what a machine must have to run a document's work, such as `os:windows` or `tool:verus` (`set_document_needs`);
 - start, draft-then-start, retry, or rebuild an implementation on a paired machine (`build_plan`);
 - coordinate groups of linked top-level documents created from a parent document (`orchestrate`);
 - read an approved task graph (`read_implementation`) and report task, pull request, blocker, revision, and verification updates; and
@@ -271,6 +272,19 @@ Arguments:
 - `idempotencyKey`: 1 to 128 characters, fresh for each call and reused only to retry it. Required from a launch token; Chopin keeps the last 256 applied keys per document, and a key applied before changes nothing.
 
 A launch token's mark is recorded as the Planner's; a member's own token records the member and posts their mark in Chat.
+
+## Saying what a document needs with `set_document_needs`
+
+`set_document_needs` sets the capability labels a machine must have to run a document's work for someone on a teammate's shared machine or on the pool (see [The pool](chopin-cli.md#the-pool)). It requires push or admin access to the repository; a Planner's launch token may set them only for its own document.
+
+```json
+{ "id": "/documents/octo-org/score/release-readiness", "needs": ["tool:verus"] }
+```
+
+- `id` (required): document UUID or canonical URL.
+- `needs` (required): up to 16 labels, each like `os:windows` or `tool:verus`. The list replaces what the document needed; an empty one needs nothing. A pool launch needs the pool's default `os:` label unless this names one.
+
+Success returns `{ "needs": [...] }`, the labels as saved, each once. Refusal codes (`isError: true`): `invalid-needs` (with a `message`), `document-archived`, `repository-forbidden`, `document-unavailable`.
 
 Success returns `{ "recorded": true, "changed": true, "planState": { "state", "reason", "revision", "by", "at", "seq" } }` (`changed: false` for a replayed key). `read_document` returns the current mark as `planState` (with `changedSince` once edited after `ready`) and a `plan:` line in its text header.
 

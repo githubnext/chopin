@@ -4525,12 +4525,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			id: channel.id,
 			needs: checkedNeeds(needs),
 		});
-		if (saved.changed) {
-			connections.wake(channel.repositoryId);
-			options.plannerStatus?.(channel.id);
-		}
+		if (saved.changed) needsChanged(saved.channel);
 		return json({ needs: saved.channel.needs ?? [] });
 	});
+	/**
+	 * A document's needs changed: its machines poll again, so a Planner on one that no longer has
+	 * them moves, and what its people are told of its Planner may have changed.
+	 */
+	function needsChanged(channel: ChannelRecord) {
+		connections.wake(channel.repositoryId);
+		options.plannerStatus?.(channel.id);
+	}
 	route("GET", "/api/documents/:id/experiments", async (request, params) => {
 		await access(await auth.sessions.authenticate(request), params.id, false);
 		let source = await service.store.published(params.id);
@@ -5492,6 +5497,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		plannerChanged,
 		plannerUsed,
 		plannerStarting,
+		needsChanged,
 		documentsDeleted: (deleted: ChannelRecord[], login: string) =>
 			void documentsDeleted(deleted, login).catch(err =>
 				console.error("chopin: could not stop a deleted document's Planner on its machine -", err)

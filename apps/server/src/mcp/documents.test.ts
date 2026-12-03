@@ -83,6 +83,7 @@ describe("the MCP document protocol", () => {
 			upload: { upload: unavailable },
 			planSources: { record: unavailable },
 			planStates: { mark: unavailable },
+			documentNeeds: { set: unavailable },
 			implementations: {
 				readImplementation: async () => undefined,
 				startImplementation: unavailable,

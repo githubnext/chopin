@@ -4570,6 +4570,7 @@ registerMcpRoutes(router, hostedAuth, {
 	archiveChannel,
 	isChannelDeleting: channelId => deletingChannels.has(channelId),
 	onChannelRenamed: announceChannel,
+	...(experiments ? { onNeedsChanged: experiments.needsChanged } : {}),
 	onChannelCreated: announceCatalogue,
 	onDocumentPersisted: documentPersisted,
 	onDecisionCommitted: opened => conversationRuntime.wake(opened),

@@ -6,6 +6,7 @@
  */
 
 import { isAbsolute } from "node:path";
+import { CAPABILITY_LABEL, DOCUMENT_NEEDS_MAX } from "@chopin/protocol/connector";
 import { MAX_MESSAGE_BYTES } from "./chat/limits";
 
 import {
@@ -269,6 +270,17 @@ export type RecordPlanSource<Caller> = {
 	>;
 };
 
+/** What `set_document_needs` asks: a document, and the labels it needs of a machine. */
+export type SetDocumentNeedsInput = { id: string; needs: string[] };
+
+export type SetDocumentNeeds<Caller> = {
+	set(caller: Caller, input: SetDocumentNeedsInput): Promise<
+		| { kind: "set"; needs: string[] }
+		| { kind: "invalid-needs"; message: string }
+		| { kind: "archived" | "forbidden" | "unavailable" }
+	>;
+};
+
 export type SetPlanStateInput = {
 	id: string;
 	revision?: number;
@@ -336,6 +348,7 @@ export type McpOptions<Caller> = {
 	upload?: UploadImage<Caller>;
 	planSources?: RecordPlanSource<Caller>;
 	planStates?: SetPlanState<Caller>;
+	documentNeeds?: SetDocumentNeeds<Caller>;
 	implementations?: Implementations<Caller>;
 	sessions?: McpSessions<Caller>;
 };
@@ -1079,6 +1092,52 @@ export const TOOLS: Tool[] = [
 		},
 	},
 	{
+		name: "set_document_needs",
+		description: "Say what a machine must have to run a document's work for someone on a "
+			+ "teammate's shared machine or on the pool: capability labels such as os:windows or "
+			+ `tool:verus, at most ${DOCUMENT_NEEDS_MAX}. The list replaces what it needed; an empty one `
+			+ "needs nothing. A pool launch needs the pool's default os: label unless this names one.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				id: {
+					type: "string",
+					minLength: 1,
+					maxLength: MAX_DOCUMENT_LOCATOR_LENGTH,
+					pattern: "\\S",
+				},
+				needs: {
+					type: "array",
+					maxItems: DOCUMENT_NEEDS_MAX,
+					items: { type: "string", pattern: CAPABILITY_LABEL.source },
+				},
+			},
+			required: ["id", "needs"],
+			additionalProperties: false,
+		},
+		outputSchema: {
+			type: "object",
+			oneOf: [
+				{
+					type: "object",
+					properties: { needs: { type: "array", items: { type: "string" } } },
+					required: ["needs"],
+					additionalProperties: false,
+				},
+				{
+					type: "object",
+					properties: {
+						code: { type: "string", const: "invalid-needs" },
+						message: { type: "string" },
+					},
+					required: ["code", "message"],
+					additionalProperties: false,
+				},
+				outcome(["document-archived", "document-unavailable", "repository-forbidden"]),
+			],
+		},
+	},
+	{
 		name: "set_plan_state",
 		description: SET_PLAN_STATE_DESCRIPTION,
 		inputSchema: {
@@ -1617,6 +1676,7 @@ export function handler<Caller>(
 		&& (tool.name !== "upload_image" || options.upload)
 		&& (tool.name !== "record_plan_source" || options.planSources)
 		&& (tool.name !== "set_plan_state" || options.planStates)
+		&& (tool.name !== "set_document_needs" || options.documentNeeds)
 		&& (!["read_implementation", "start_implementation"].includes(tool.name)
 			|| options.implementations)
 		&& (!isLifecycleTool(tool.name) || options.implementations?.reportLifecycle)
@@ -2051,6 +2111,29 @@ export function handler<Caller>(
 					let outcome = await options.upload.upload(caller, prepared.input);
 					if (outcome.kind === "uploaded") {
 						return respond(text({ path: outcome.path, markdown: `![](${outcome.path})` }));
+					}
+					return respond(text({
+						code: outcome.kind === "archived"
+							? "document-archived"
+							: outcome.kind === "forbidden"
+							? "repository-forbidden"
+							: "document-unavailable",
+					}, true));
+				}
+				if (tool.name === "set_document_needs" && options.documentNeeds) {
+					let { id, needs, ...extra } = tool.arguments;
+					if (
+						Object.keys(extra).length || !isLocator(id) || !Array.isArray(needs)
+						|| needs.some(value => typeof value !== "string")
+					) {
+						return notification
+							? undefined
+							: error(call.id, -32602, "set_document_needs requires an id and a list of needs");
+					}
+					let outcome = await options.documentNeeds.set(caller, { id, needs: needs as string[] });
+					if (outcome.kind === "set") return respond(text({ needs: outcome.needs }));
+					if (outcome.kind === "invalid-needs") {
+						return respond(text({ code: outcome.kind, message: outcome.message }, true));
 					}
 					return respond(text({
 						code: outcome.kind === "archived"
