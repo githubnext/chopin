@@ -1,4 +1,5 @@
 import { dlopen, FFIType, ptr } from "bun:ffi";
+import { resolve } from "node:path";
 
 /** `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: closing the job's last handle ends every process in it. */
 const KILL_ON_JOB_CLOSE = 0x2000;
@@ -110,14 +111,16 @@ export function sparseFile(path: string, bytes: number) {
 /**
  * Whether `path` itself carries `FILE_ATTRIBUTE_REPARSE_POINT` (junction, symlink, mount point,
  * AF_UNIX socket, or any other reparse tag), checked without following links via `\\?\`.
+ * Resolves relative paths and forward slashes first so `\\?\` never sees unnormalized segments.
  */
 export function isReparsePoint(path: string): boolean {
 	if (process.platform !== "win32") return false;
-	let extended = path.startsWith("\\\\?\\")
-		? path
-		: path.startsWith("\\\\")
-		? `\\\\?\\UNC\\${path.slice(2)}`
-		: `\\\\?\\${path}`;
+	let normalized = path.startsWith("\\\\?\\") ? path : resolve(path);
+	let extended = normalized.startsWith("\\\\?\\")
+		? normalized
+		: normalized.startsWith("\\\\")
+		? `\\\\?\\UNC\\${normalized.slice(2)}`
+		: `\\\\?\\${normalized}`;
 	let attributes = api().GetFileAttributesW(ptr(wide(extended)));
 	// INVALID_FILE_ATTRIBUTES (0xffffffff) means absent/unreadable; 0x0400 is FILE_ATTRIBUTE_REPARSE_POINT.
 	return attributes !== 0xffffffff && (attributes & 0x0400) !== 0;

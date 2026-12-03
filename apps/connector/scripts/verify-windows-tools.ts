@@ -2,8 +2,11 @@
  * End-to-end standard-user Windows 11 26H2 verification for Windows tools directories.
  *
  * Builds a real tools directory inside a real MXC isolation session (unpacking the pinned Node.js
- * and Git for Windows archives) and verifies all 16 hardening findings against real NTFS, Win32
- * security descriptors, PowerShell 5.1, and live isolation sessions.
+ * and Git for Windows archives into private staging, copying verified file contents into fresh
+ * connector-owned files under `ready\<key>`, and publishing read-only) and verifies all round-1
+ * (F1–F16) and round-2 (lingering handles, external hard-link non-mutation, dangling links)
+ * hardening findings against real NTFS, Win32 security descriptors, PowerShell 5.1, and live
+ * isolation sessions.
  *
  * Usage on a Windows 11 26H2 host (run as an unprivileged standard user in an interactive session):
  *   bun build apps/connector/scripts/verify-windows-tools.ts --target=node --splitting \
@@ -11,19 +14,14 @@
  *     --banner="globalThis.Bun ??= { isStandaloneExecutable: false, sleep: ms => new Promise(r => setTimeout(r, ms)) };"
  *   node verify-out/verify-windows-tools.mjs
  */
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-	type ImageRecipe,
-	installInputs,
-	lockImage,
-	powershellWord,
-	tryLockImage,
-} from "../src/images";
+import { takeLock, tryLock } from "../src/file-lock";
+import { type ImageRecipe, installInputs, powershellWord } from "../src/images";
 import {
 	icaclsAccess,
 	powershellCommand,
@@ -570,18 +568,22 @@ public static class SetJunc {
 			let f7Root = join(workBase, "f7-root");
 			await access.secure(f7Root);
 			let probe = processStart("win32");
-			let myStart = (await probe(process.pid))!.id;
+			let other = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], {
+				stdio: "ignore",
+			});
+			let otherPid = other.pid!;
+			let otherStart = (await probe(otherPid))!.id;
 			await mkdir(join(f7Root, "ready", "1111111111111111"));
 			await writeFile(
+				join(f7Root, "meta", "1111111111111111.lock"),
+				JSON.stringify({ pid: otherPid, processStart: "long-gone", started: 1 }),
+			);
+			await writeFile(
 				join(f7Root, "meta", "1111111111111111.lock.takeover"),
-				JSON.stringify({ pid: process.pid, processStart: myStart, started: Date.now() }),
+				JSON.stringify({ pid: otherPid, processStart: otherStart, started: Date.now() }),
 			);
 			await mkdir(join(f7Root, "ready", "2222222222222222"));
-			let release2 = await lockImage(
-				join(f7Root, "meta", "2222222222222222.lock"),
-				() => {},
-				probe,
-			);
+			let release2 = await takeLock(join(f7Root, "meta", "2222222222222222.lock"), { probe });
 			try {
 				await pruneWindowsTools(f7Root, [], [], probe, { access });
 				assert(
@@ -594,11 +596,12 @@ public static class SetJunc {
 				);
 				assert(existsSync(join(f7Root, "ready", "2222222222222222")), "F7 deleted locked key");
 				assert(
-					await tryLockImage(join(f7Root, "meta", "2222222222222222.lock"), probe) === undefined,
+					await tryLock(join(f7Root, "meta", "2222222222222222.lock"), probe) === undefined,
 					"F7 tryLock acquired held lock",
 				);
 			} finally {
 				await release2();
+				other.kill();
 			}
 			return "prune preserved live .lock and live .lock.takeover via per-key try-lock";
 		});
@@ -619,7 +622,7 @@ public static class SetJunc {
 
 			let f8Lock = join(workBase, "f8.lock");
 			await writeFile(f8Lock, JSON.stringify({ pid: sysPid, processStart: "1", started: 1 }));
-			let release = await lockImage(f8Lock, () => {}, probe);
+			let release = await takeLock(f8Lock, { probe });
 			let lockBody = JSON.parse(await readFile(f8Lock, "utf8"));
 			assert(
 				lockBody.pid === process.pid && typeof lockBody.processStart === "string",
@@ -658,9 +661,10 @@ public static class SetJunc {
 			cleanupDirs.push(f9Short);
 			let f9Root = join(f9Short, "t");
 			await access.secure(f9Root);
-			let dir = join(f9Root, "ready", "9999");
-			await access.prepare?.(dir);
-			let sockPath = join(dir, "s.sock");
+			let stageDir = join(f9Root, "stage", "9999");
+			let readyDir = join(f9Root, "ready", "9999");
+			await access.prepare?.(stageDir);
+			let sockPath = join(stageDir, "s.sock");
 			// Bind a real Win32 AF_UNIX socket (creates an IO_REPARSE_TAG_AF_UNIX reparse point on NTFS).
 			ps(`
 				Add-Type -Language CSharp @"
@@ -687,8 +691,17 @@ public static class MkUnix {
 "@
 				[MkUnix]::Create('${sockPath}')
 			`);
-			await expectReject(() => access.reclaim(dir), /reparse point/i, "F9 AF_UNIX reclaim");
-			await expectReject(() => selfContained(dir), /reparse point/i, "F9 AF_UNIX selfContained");
+			await expectReject(
+				() => access.publish(stageDir, readyDir),
+				/reparse point/i,
+				"F9 AF_UNIX publish",
+			);
+			await expectReject(
+				() => selfContained(stageDir),
+				/reparse point/i,
+				"F9 AF_UNIX selfContained",
+			);
+			assert(!existsSync(readyDir), "F9 readyDir created on failure");
 			// Volume-GUID junction in --install-from
 			let volId = ps("(Get-Volume -DriveLetter C).UniqueId");
 			let fromVol = join(f9Short, "from-vol");
@@ -807,37 +820,18 @@ public static class MkUnix {
 				access,
 				warn: m => warnings.push(m),
 			});
-			// First build fails reclaim because agent shut connector out of agent-only
+			// First build fails publish because agent shut connector out of agent-only in staging
 			await expectReject(
 				() => store1.tools("demo-tool"),
 				/win32 error 5|Access/i,
-				"F13 locked subdir fails reclaim",
+				"F13 locked subdir fails publish",
 			);
-			// The failed dir couldn't be deleted, so it remains unrecorded; next build sets it aside as .dead-* and warns!
 			let key = windowsToolsKey(lockRecipe);
+			// Nothing was published under ready\; staging was moved aside to stage\<key>.build.dead-* and warned!
 			assert(
-				existsSync(join(f13Root, "ready", key)),
-				"F13 locked leftover should still exist before next build",
+				!existsSync(join(f13Root, "ready", key)),
+				"F13 failed build should not exist under ready\\",
 			);
-			// Next build with same key triggers setAside (or prune directly warns)
-			let okStore = await windowsToolsStore(new Map([["demo-tool", lockRecipe]]), {
-				base: fakePins.base,
-				root: f13Root,
-				pins: fakePins.pins,
-				run: async build => {
-					// Stand-in succeeding run to trigger setAside on the locked leftover
-					await build.lend(mySid!);
-					await writeFile(
-						join(build.environment.npm_config_prefix!, "demo-tool.cmd"),
-						"@echo ok\r\n",
-					);
-					return { code: 0, output: "" };
-				},
-				download,
-				access,
-				warn: m => warnings.push(m),
-			});
-			await okStore.tools("demo-tool");
 			assert(
 				warnings.some(w => w.includes(".dead-")),
 				`F13 expected .dead-* warning, got: ${warnings.join(" | ")}`,
@@ -852,7 +846,9 @@ public static class MkUnix {
 				`F13 expected prune to report .dead-*: ${remaining.join(",")}`,
 			);
 			assert(pruneWarnings.length >= 1, "F13 expected prune warning");
-			return `reported undeletable leftover ${remaining[0]} in both setAside and pruneWindowsTools`;
+			return `reported undeletable leftover ${
+				remaining[0]
+			} in both stage cleanup and pruneWindowsTools`;
 		});
 
 		// F14: Early exit 0 in command 1 of windowsBuildScript does NOT skip command 2
@@ -948,6 +944,266 @@ public static class MkUnix {
 				else process.env.SYSTEMROOT = prevUpper;
 			}
 			return "windowsPath, windowsTar, icaclsAccess, and processStart all resolved via SYSTEMROOT";
+		});
+
+		// R2-CRIT-S1: Reviewer Scenario 1 (concurrent MXC launch L1 opens GENERIC_WRITE, WRITE_DAC,
+		// and FILE_WRITE_DATA on stage via temporary Users:F + Bypass Traverse Checking; build resets
+		// ACLs cleanly before exiting 0 -> publish refuses via FILE_SHARE_READ / NtQueryInformationFile(47),
+		// and nothing is published or recorded).
+		await record("R2-CRIT-S1", async () => {
+			let r2State = join(workBase, "r2s1-state");
+			let r2Root = windowsToolsRoot(r2State);
+			cleanupDirs.push(windowsChopinRoot(r2State));
+			let pubDir = join("C:\\Users\\Public", `chopin-r2s1-${runId}`);
+			await mkdir(pubDir, { recursive: true });
+			cleanupDirs.push(pubDir);
+			let handoff = join(pubDir, "path.txt");
+			let openedSig = join(pubDir, "opened.sig");
+			let stopSig = join(pubDir, "stop.sig");
+
+			// Start cooperating concurrent MXC launch session L1 that waits for build path, opens
+			// hWrite (GENERIC_WRITE), hDac (WRITE_DAC|READ_CONTROL), and hDirW (FILE_WRITE_DATA).
+			let l1 = await mxc.provisionContainer({
+				containment: "isolation_session",
+				network: net,
+				appId: "chopin-verify",
+			});
+			let l1Script = join(pubDir, "l1.ps1");
+			await writeFile(
+				l1Script,
+				[
+					"$ErrorActionPreference = 'Stop'",
+					`Add-Type -Language CSharp @"
+using System; using System.Runtime.InteropServices;
+public static class L1Hold {
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+  public static extern IntPtr CreateFileW(string p, uint a, uint s, IntPtr sa, uint d, uint f, IntPtr t);
+  [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
+}
+"@`,
+					`while (-not (Test-Path -LiteralPath '${handoff}')) { Start-Sleep -Milliseconds 100 }`,
+					`$base = (Get-Content -LiteralPath '${handoff}' -Raw).Trim()`,
+					`$hWrite = [L1Hold]::CreateFileW('\\\\?\\' + $base + '\\x\\demo-tool.cmd', [uint32]0x40000000, [uint32]7, [IntPtr]::Zero, [uint32]3, [uint32]0x02200000, [IntPtr]::Zero)`,
+					`$hDac = [L1Hold]::CreateFileW('\\\\?\\' + $base + '\\x', [uint32]0x00060000, [uint32]7, [IntPtr]::Zero, [uint32]3, [uint32]0x02200000, [IntPtr]::Zero)`,
+					`$hDirW = [L1Hold]::CreateFileW('\\\\?\\' + $base + '\\jdir', [uint32]0x00000002, [uint32]7, [IntPtr]::Zero, [uint32]3, [uint32]0x02200000, [IntPtr]::Zero)`,
+					`if ($hWrite -eq [IntPtr](-1) -or $hDac -eq [IntPtr](-1) -or $hDirW -eq [IntPtr](-1)) { throw 'L1 open failed' }`,
+					`Set-Content -LiteralPath '${openedSig}' -Value $PID`,
+					`while (-not (Test-Path -LiteralPath '${stopSig}')) { Start-Sleep -Milliseconds 100 }`,
+					`[L1Hold]::CloseHandle($hWrite) | Out-Null; [L1Hold]::CloseHandle($hDac) | Out-Null; [L1Hold]::CloseHandle($hDirW) | Out-Null`,
+				].join("\r\n"),
+			);
+			await mxc.startContainer(l1.containerId);
+			let l1Done = mxc.runInContainer(l1.containerId, {
+				command: powershellCommand(l1Script),
+				inheritDefaultEnvironment: true,
+				timeoutMs: 120_000,
+			});
+			try {
+				let attack = dummyRecipe("R2S1", [[
+					`$x = Join-Path $env:npm_config_prefix 'x'`,
+					`$j = Join-Path $env:npm_config_prefix 'jdir'`,
+					`New-Item -ItemType Directory $x, $j | Out-Null`,
+					`Set-Content -LiteralPath (Join-Path $x 'demo-tool.cmd') '@echo orig'`,
+					`Set-Content -LiteralPath (Join-Path $env:npm_config_prefix 'demo-tool.cmd') '@echo orig'`,
+					`& icacls.exe $x /grant "*S-1-5-32-545:(OI)(CI)F" /q | Out-Null`,
+					`& icacls.exe $j /grant "*S-1-5-32-545:(OI)(CI)F" /q | Out-Null`,
+					`Set-Content -LiteralPath '${handoff}' -Value $env:npm_config_prefix`,
+					`for ($i = 0; $i -lt 300 -and -not (Test-Path -LiteralPath '${openedSig}'); $i++) { Start-Sleep -Milliseconds 100 }`,
+					`if (-not (Test-Path -LiteralPath '${openedSig}')) { throw 'L1 never opened handles' }`,
+					// Reset ACLs back to clean before exiting 0, exactly as reviewer PoC did.
+					`& icacls.exe $x /reset /t /q | Out-Null`,
+					`& icacls.exe $j /reset /q | Out-Null`,
+				].join("\r\n")]);
+				let store = await windowsToolsStore(new Map([["demo-tool", attack]]), {
+					base: fakePins.base,
+					root: r2Root,
+					pins: fakePins.pins,
+					run: makeRunner(),
+					download,
+					access,
+				});
+				let msg = await expectReject(
+					() => store.tools("demo-tool"),
+					/still open (for writing|in another process)/i,
+					"R2-CRIT-S1 lingering handles",
+				);
+				assert(store.found("demo-tool") === undefined, "R2-CRIT-S1 recorded despite open handles!");
+				assert((await readdir(join(r2Root, "ready"))).length === 0, "R2-CRIT-S1 published dir!");
+				return `refused build with live L1 GENERIC_WRITE/WRITE_DAC/FILE_WRITE_DATA handles: ${msg}`;
+			} finally {
+				await writeFile(stopSig, "stop").catch(() => {});
+				await l1Done.catch(() => {});
+				await mxc.stopContainer(l1.containerId).catch(() => {});
+				await mxc.deprovisionContainer(l1.containerId).catch(() => {});
+			}
+		});
+
+		// R2-CRIT-S2: Reviewer Scenario 2 (unlinked external hard link, nlink == 1, L1 holds WRITE_DAC-only handle).
+		await record("R2-CRIT-S2", async () => {
+			let r2State = join(workBase, "r2s2-state");
+			let r2Root = windowsToolsRoot(r2State);
+			cleanupDirs.push(windowsChopinRoot(r2State));
+			let pubDir = join("C:\\Users\\Public", `chopin-r2s2-${runId}`);
+			await mkdir(pubDir, { recursive: true });
+			cleanupDirs.push(pubDir);
+			let sharedFile = join(pubDir, "shared-c.cmd");
+			let readySig = join(pubDir, "ready.sig");
+			let linkedSig = join(pubDir, "linked.sig");
+			let unlinkedSig = join(pubDir, "unlinked.sig");
+			let stopSig = join(pubDir, "stop.sig");
+
+			let l1 = await mxc.provisionContainer({
+				containment: "isolation_session",
+				network: net,
+				appId: "chopin-verify",
+			});
+			let l1Script = join(pubDir, "l1.ps1");
+			await writeFile(
+				l1Script,
+				[
+					"$ErrorActionPreference = 'Stop'",
+					`Set-Content -LiteralPath '${sharedFile}' -Value '@echo orig'`,
+					`& icacls.exe '${sharedFile}' /grant "*S-1-5-32-545:F" /q | Out-Null`,
+					`Add-Type -Language CSharp @"
+using System; using System.Runtime.InteropServices;
+public static class L1Hold2 {
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+  public static extern IntPtr CreateFileW(string p, uint a, uint s, IntPtr sa, uint d, uint f, IntPtr t);
+  [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
+}
+"@`,
+					// Hold WRITE_DAC | READ_CONTROL ONLY (invisible to NTFS share-mode checks!).
+					`$hDac = [L1Hold2]::CreateFileW('\\\\?\\${sharedFile}', [uint32]0x00060000, [uint32]7, [IntPtr]::Zero, [uint32]3, [uint32]0x02200000, [IntPtr]::Zero)`,
+					`if ($hDac -eq [IntPtr](-1)) { throw 'L1 open failed' }`,
+					`Set-Content -LiteralPath '${readySig}' -Value $PID`,
+					`while (-not (Test-Path -LiteralPath '${linkedSig}')) { Start-Sleep -Milliseconds 100 }`,
+					// Delete external link so nlink drops back to 1 BEFORE build exits!
+					`Remove-Item -LiteralPath '${sharedFile}' -Force`,
+					`Set-Content -LiteralPath '${unlinkedSig}' -Value '1'`,
+					`while (-not (Test-Path -LiteralPath '${stopSig}')) { Start-Sleep -Milliseconds 100 }`,
+					`[L1Hold2]::CloseHandle($hDac) | Out-Null`,
+				].join("\r\n"),
+			);
+			await mxc.startContainer(l1.containerId);
+			let l1Done = mxc.runInContainer(l1.containerId, {
+				command: powershellCommand(l1Script),
+				inheritDefaultEnvironment: true,
+				timeoutMs: 120_000,
+			});
+			try {
+				for (let i = 0; i < 300 && !existsSync(readySig); i++) {
+					await new Promise(r => setTimeout(r, 100));
+				}
+				assert(existsSync(readySig), "R2-CRIT-S2 L1 never created shared file");
+				let attack = dummyRecipe("R2S2", [[
+					`$dst = Join-Path $env:npm_config_prefix 'demo-tool.cmd'`,
+					`& cmd.exe /d /c mklink /H "$dst" "${sharedFile}" | Out-Null`,
+					`if ($LASTEXITCODE -ne 0) { throw 'mklink /H failed' }`,
+					`Set-Content -LiteralPath '${linkedSig}' -Value '1'`,
+					`for ($i = 0; $i -lt 300 -and -not (Test-Path -LiteralPath '${unlinkedSig}'); $i++) { Start-Sleep -Milliseconds 100 }`,
+					`if (-not (Test-Path -LiteralPath '${unlinkedSig}')) { throw 'L1 never unlinked' }`,
+				].join("\r\n")]);
+				let store = await windowsToolsStore(new Map([["demo-tool", attack]]), {
+					base: fakePins.base,
+					root: r2Root,
+					pins: fakePins.pins,
+					run: makeRunner(),
+					download,
+					access,
+				});
+				let msg = await expectReject(
+					() => store.tools("demo-tool"),
+					/still open in another process/i,
+					"R2-CRIT-S2 unlinked external hard link with WRITE_DAC handle",
+				);
+				assert(store.found("demo-tool") === undefined, "R2-CRIT-S2 recorded!");
+				assert((await readdir(join(r2Root, "ready"))).length === 0, "R2-CRIT-S2 published dir!");
+				return `refused unlinked external hard link (nlink=1) with WRITE_DAC handle: ${msg}`;
+			} finally {
+				await writeFile(stopSig, "stop").catch(() => {});
+				await l1Done.catch(() => {});
+				await mxc.stopContainer(l1.containerId).catch(() => {});
+				await mxc.deprovisionContainer(l1.containerId).catch(() => {});
+			}
+		});
+
+		// R2-MED-2: External hard link rejected WITHOUT mutating the external file's owner or DACL!
+		await record("R2-MED-2", async () => {
+			let r2State = join(workBase, "r2m2-state");
+			let r2Root = windowsToolsRoot(r2State);
+			cleanupDirs.push(windowsChopinRoot(r2State));
+			let pubDir = join("C:\\Users\\Public", `chopin-r2m2-${runId}`);
+			await mkdir(pubDir, { recursive: true });
+			cleanupDirs.push(pubDir);
+			let extVictim = join(pubDir, "ext-victim.txt");
+			// Have an MXC session create ext-victim.txt so another SID owns it (exact reviewer PoC!).
+			let made = await runInFreshSession(
+				`cmd /d /c "echo victim > "${extVictim}" && icacls "${extVictim}" /grant *S-1-5-32-545:F /q"`,
+			);
+			assert(made.exitCode === 0 && existsSync(extVictim), "R2-MED-2 create ext-victim");
+			let before = ps(
+				`$a = [IO.File]::GetAccessControl('${extVictim}', 'Owner, Access'); $a.GetOwner([Security.Principal.SecurityIdentifier]).Value + '|' + $a.GetSecurityDescriptorSddlForm('Owner, Access')`,
+			);
+			let attack = dummyRecipe("R2M2", [[
+				`Set-Content -LiteralPath (Join-Path $env:npm_config_prefix 'demo-tool.cmd') '@echo ok'`,
+				`$dst = Join-Path $env:npm_config_prefix 'hl.txt'`,
+				`& cmd.exe /d /c mklink /H "$dst" "${extVictim}" | Out-Null`,
+				`if ($LASTEXITCODE -ne 0) { throw 'mklink /H failed' }`,
+			].join("\r\n")]);
+			let store = await windowsToolsStore(new Map([["demo-tool", attack]]), {
+				base: fakePins.base,
+				root: r2Root,
+				pins: fakePins.pins,
+				run: makeRunner(),
+				download,
+				access,
+			});
+			await expectReject(
+				() => store.tools("demo-tool"),
+				/also linked from outside/i,
+				"R2-MED-2 external hard link rejected",
+			);
+			let after = ps(
+				`$a = [IO.File]::GetAccessControl('${extVictim}', 'Owner, Access'); $a.GetOwner([Security.Principal.SecurityIdentifier]).Value + '|' + $a.GetSecurityDescriptorSddlForm('Owner, Access')`,
+			);
+			assert(after === before, `R2-MED-2 external file mutated!\nbefore=${before}\nafter=${after}`);
+			return "refused external hard link and left external file owner & DACL 100% unchanged";
+		});
+
+		// R2-LOW-4: Dangling junction at ready\<key> triggers sweep() before setAside.
+		await record("R2-LOW-4", async () => {
+			let r2State = join(workBase, "r2l4-state");
+			let r2Root = windowsToolsRoot(r2State);
+			cleanupDirs.push(windowsChopinRoot(r2State));
+			await access.secure(r2Root);
+			let r = dummyRecipe("R2L4", [
+				`Set-Content -LiteralPath (Join-Path $env:npm_config_prefix 'demo-tool.cmd') '@echo ok'`,
+			]);
+			let key = windowsToolsKey(r);
+			let gone = join(workBase, "r2l4-gone");
+			await mkdir(gone);
+			let dangling = join(r2Root, "ready", key);
+			assert(
+				spawnSync("cmd.exe", ["/d", "/c", "mklink", "/J", dangling, gone], { windowsHide: true })
+					.status === 0,
+				"create dangling junction",
+			);
+			await rm(gone, { recursive: true, force: true });
+			let swept = false;
+			let store = await windowsToolsStore(new Map([["demo-tool", r]]), {
+				base: fakePins.base,
+				root: r2Root,
+				pins: fakePins.pins,
+				run: makeRunner(),
+				download,
+				access,
+				sweep: async () => {
+					swept = true;
+				},
+			});
+			await store.tools("demo-tool");
+			assert(swept, "R2-LOW-4 dangling junction did not trigger sweep()!");
+			return "dangling junction at ready\\<key> triggered sweep() and was cleanly replaced";
 		});
 
 		console.log(

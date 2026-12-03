@@ -1,9 +1,10 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
 	chmod,
+	cp,
 	link,
 	mkdir,
 	mkdtemp,
@@ -16,15 +17,10 @@ import {
 } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import {
-	builtInRecipe,
-	type ImageRecipe,
-	installInputs,
-	lockImage,
-	powershellWord,
-	tryLockImage,
-} from "./images";
+import { join, relative } from "node:path";
+import { takeLock, tryLock } from "./file-lock";
+import { builtInRecipe, type ImageRecipe, installInputs, powershellWord } from "./images";
+import { isReparsePoint } from "./windows-host";
 import { holds, processStart } from "./workspace";
 import {
 	type Command,
@@ -272,7 +268,7 @@ describe("readToolsDeclarations", () => {
 		await writeFile(join(root, ".chopin", "path.txt"), "elan\\bin\r\n\r\nbin\n");
 		await writeFile(
 			join(root, ".chopin", "env.json"),
-			JSON.stringify({ CHROME_PATH: "{image}\\chrome.exe" }),
+			JSON.stringify({ CHROME_PATH: "{image}\\chrome.exe", ELAN_HOME: "{image}\\elan" }),
 		);
 		await writeFile(
 			join(root, ".chopin", "homes.json"),
@@ -283,7 +279,7 @@ describe("readToolsDeclarations", () => {
 		);
 		expect(await readToolsDeclarations(root)).toEqual({
 			path: [join("elan", "bin"), "bin"],
-			environment: { CHROME_PATH: "{image}\\chrome.exe" },
+			environment: { CHROME_PATH: "{image}\\chrome.exe", ELAN_HOME: "{image}\\elan" },
 			homes: {
 				ELAN_HOME: { from: "elan", link: ["bin", join("toolchains", "*")] },
 				VERIFIERS_HOME: { from: "verifiers", link: [join("*", "*")] },
@@ -410,7 +406,7 @@ async function store(options: {
 	recipes?: Map<string, ImageRecipe>;
 	delay?: number;
 	download?: (url: string, path: string) => Promise<void>;
-	reclaim?: (folder: string, lentSid?: string) => Promise<void>;
+	publish?: (from: string, into: string) => Promise<void>;
 	secure?: (root: string) => Promise<void>;
 	/** What an unfinished build left in the root before this store opens. */
 	left?: (root: string) => Promise<void>;
@@ -436,9 +432,14 @@ async function store(options: {
 		},
 		lend: async (folders, sid, readOnly = []) =>
 			void events.push(`lend rw=${folders.join(",")} ro=${readOnly.join(",")} to ${sid}`),
-		reclaim: async (folder, lentSid) => {
-			events.push(`reclaim ${folder} (${lentSid ?? ""})`);
-			await options.reclaim?.(folder, lentSid);
+		publish: async (from, into) => {
+			events.push(`publish ${from} -> ${into}`);
+			if (options.publish) {
+				await options.publish(from, into);
+				return;
+			}
+			await selfContained(from);
+			await cp(from, into, { recursive: true });
 		},
 	};
 	let tools = await windowsToolsStore(options.recipes ?? new Map([["my-agent", recipe]]), {
@@ -491,9 +492,11 @@ async function installs(directory: string) {
 }
 
 describe("windowsToolsStore", () => {
-	test("builds in ready/<key> with private stage/meta layout, lends .in read-only, and reclaims before verification", async () => {
+	test("builds strictly in private stage/<key>.build, publishes a fresh copy into ready/<key>, and never exposes in-progress builds", async () => {
+		let readyDuringBuild: string[] = [];
 		let { tools, builds, events, root } = await store({
 			write: async directory => {
+				readyDuringBuild = await readdir(join(root, "ready"));
 				await installs(directory);
 				await mkdir(join(directory, ".chopin"));
 				await mkdir(join(directory, "bin"));
@@ -507,8 +510,12 @@ describe("windowsToolsStore", () => {
 		let made = await tools.tools("my-agent");
 		let key = windowsToolsKey(recipe);
 		let directory = join(root, "ready", key);
-		let scratchDir = join(root, "stage", `${key}.build`);
+		let stageBuild = join(root, "stage", `${key}.build`);
+		let stageOut = join(stageBuild, "out");
+		let stageWork = join(stageBuild, "work");
 		let inDir = join(root, "stage", `${key}.in`);
+		// Nothing in-progress ever lived under ready\ while the build ran.
+		expect(readyDuringBuild).toEqual([]);
 		expect(made).toEqual({
 			key,
 			root: directory,
@@ -526,18 +533,20 @@ describe("windowsToolsStore", () => {
 		let build = builds[0]!;
 		expect(events).toEqual([
 			`secure ${root}`,
-			`prepare ${directory}`,
-			`lend rw=${directory},${scratchDir} ro=${inDir} to ${agentSid}`,
+			`prepare ${stageBuild}`,
+			`lend rw=${stageBuild} ro=${inDir} to ${agentSid}`,
 			"build",
-			`reclaim ${directory} (${agentSid})`,
+			`publish ${stageOut} -> ${directory}`,
 		]);
-		expect(build.environment.npm_config_prefix).toBe(directory);
-		expect(build.environment.Path!.split(";")[0]).toBe(directory);
+		expect(build.cwd).toBe(stageWork);
+		expect(build.environment.npm_config_prefix).toBe(stageOut);
+		expect(build.environment.CHOPIN_BUILD).toBe(stageWork);
+		expect(build.environment.Path!.split(";")[0]).toBe(stageOut);
 		let names = Object.keys(build.environment).map(name => name.toUpperCase());
 		expect(new Set(names).size).toBe(names.length);
 		expect(build.environment.CHOPIN_INSTALL_FROM).toBeUndefined();
 		expect(decodePowershellCommand(build.commandLine).scriptPath).toBe(join(inDir, "build.ps1"));
-		// Stage is clean; ready holds the directory and meta holds its record.
+		// Stage is clean; ready holds the published directory and meta holds its record.
 		expect(await readdir(join(root, "ready"))).toEqual([key]);
 		expect(await readdir(join(root, "stage"))).toEqual([]);
 		expect(await readdir(join(root, "meta"))).toEqual([`${key}.json`]);
@@ -563,7 +572,7 @@ describe("windowsToolsStore", () => {
 						throw new Error("hijacked root");
 					},
 					lend: async () => {},
-					reclaim: async () => {},
+					publish: async () => {},
 				},
 			}),
 		).rejects.toThrow("hijacked root");
@@ -571,21 +580,21 @@ describe("windowsToolsStore", () => {
 		expect(existsSync(missingRoot)).toBe(false);
 	});
 
-	test("runs reclaim BEFORE selfContained so selfContained inspects the locked-down post-reclaim tree", async () => {
+	test("runs publish BEFORE selfContained so selfContained inspects the fresh published tree", async () => {
 		let order: string[] = [];
 		let outside = await fresh("outside");
 		let { tools } = await store({
 			write: async directory => {
 				await installs(directory);
 			},
-			reclaim: async folder => {
-				order.push("reclaim");
-				// Simulate a link surviving or appearing during reclaim: selfContained runs AFTER reclaim and catches it.
-				await symlink(outside, join(folder, "late"), "junction");
+			publish: async (from, into) => {
+				order.push("publish");
+				await cp(from, into, { recursive: true, verbatimSymlinks: true });
+				await symlink(outside, join(into, "late"), "junction");
 			},
 		});
 		await expect(tools.tools("my-agent")).rejects.toThrow("reparse point");
-		expect(order).toEqual(["reclaim"]);
+		expect(order).toEqual(["publish"]);
 	});
 
 	test("shares one build among every caller while it runs", async () => {
@@ -615,16 +624,14 @@ describe("windowsToolsStore", () => {
 		expect(await readdir(join(root, "meta"))).toEqual([]);
 	});
 
-	test("keeps nothing of a build it can't take back from its session", async () => {
+	test("keeps nothing of a build it can't publish from staging", async () => {
 		let { tools, root } = await store({
 			write: installs,
-			reclaim: async folder => {
-				throw new Error(
-					`Couldn't take ${folder} back from the session that built it: Access is denied.`,
-				);
+			publish: async (_from, into) => {
+				throw new Error(`Couldn't publish ${into}: Access is denied.`);
 			},
 		});
-		await expect(tools.tools("my-agent")).rejects.toThrow("Couldn't take");
+		await expect(tools.tools("my-agent")).rejects.toThrow("Couldn't publish");
 		expect(await readdir(join(root, "ready"))).toEqual([]);
 		expect(await readdir(join(root, "meta"))).toEqual([]);
 	});
@@ -662,7 +669,7 @@ describe("windowsToolsStore", () => {
 		}
 	});
 
-	test("ends sessions gone chopins left before clearing what their build left, and only then", async () => {
+	test("ends sessions gone chopins left before clearing what their build left, including dangling links", async () => {
 		let key = windowsToolsKey(recipe);
 		let freshStore = await store({ write: installs });
 		await freshStore.tools.tools("my-agent");
@@ -673,6 +680,16 @@ describe("windowsToolsStore", () => {
 		});
 		await resumed.tools.tools("my-agent");
 		expect(resumed.events).toContain("sweep");
+		// A dangling junction/symlink at ready/<key> must still trigger sweep before setAside (Low 4).
+		let goneTarget = join(scratch, `gone-target-${made++}`);
+		let dangling = await store({
+			write: installs,
+			left: async root => {
+				await symlink(goneTarget, join(root, "ready", key), "junction");
+			},
+		});
+		await dangling.tools.tools("my-agent");
+		expect(dangling.events).toContain("sweep");
 	});
 
 	test("refuses a build that contains any junction or link", async () => {
@@ -844,46 +861,56 @@ describe("pruneWindowsTools", () => {
 	test("leaves a key held by a live lock or active .lock.takeover, and acquires per-key locks before deleting", async () => {
 		let root = await fresh("prune-held");
 		for (let sub of ["ready", "stage", "meta"]) await mkdir(join(root, sub), { recursive: true });
-		let me = process.pid;
-		let probe = async (pid: number) => pid === me ? { id: "me", at: 1000 } : undefined;
-
-		// Key eeee has a live lock.
-		await mkdir(join(root, "ready", "eeee"));
-		await writeFile(
-			join(root, "meta", "eeee.lock"),
-			JSON.stringify({ pid: process.pid, processStart: "me", started: Date.now() }),
-		);
-		// Key ffff has an active .lock.takeover (even while ffff.lock is momentarily absent).
-		await mkdir(join(root, "ready", "ffff"));
-		await writeFile(
-			join(root, "meta", "ffff.lock.takeover"),
-			JSON.stringify({ pid: process.pid, processStart: "me", started: Date.now() }),
-		);
-		// Key gggg is initially unlocked, then locked by a concurrent chopin BEFORE prune reaches gggg.
-		await mkdir(join(root, "ready", "aaaa"));
-		await mkdir(join(root, "ready", "gggg"));
+		// A second live process (not this one, since file-lock tracks this process's own live locks).
+		let other = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60_000)"], {
+			stdio: "ignore",
+		});
+		let otherPid = other.pid!;
+		let live = new Set([process.pid, otherPid]);
+		let probe = async (pid: number) => live.has(pid) ? { id: `start-${pid}`, at: 1000 } : undefined;
 		let releaseG: (() => Promise<void>) | undefined;
-		let deleting = {
-			secure: async () => {},
-			lend: async () => {},
-			reclaim: async () => {},
-			remove: async (target: string) => {
-				if (target.endsWith("aaaa") && !releaseG) {
-					releaseG = await lockImage(join(root, "meta", "gggg.lock"), () => {}, probe);
-				}
-				await rm(target, { recursive: true, force: true });
-			},
-		};
 		try {
+			// Key eeee has a live lock held by another process.
+			await mkdir(join(root, "ready", "eeee"));
+			await writeFile(
+				join(root, "meta", "eeee.lock"),
+				JSON.stringify({ pid: otherPid, processStart: `start-${otherPid}`, started: Date.now() }),
+			);
+			// Key ffff has an abandoned lock currently being taken over by another process under .lock.takeover.
+			await mkdir(join(root, "ready", "ffff"));
+			await writeFile(
+				join(root, "meta", "ffff.lock"),
+				JSON.stringify({ pid: otherPid, processStart: "long-gone", started: 1 }),
+			);
+			await writeFile(
+				join(root, "meta", "ffff.lock.takeover"),
+				JSON.stringify({ pid: otherPid, processStart: `start-${otherPid}`, started: Date.now() }),
+			);
+			// Key gggg is initially unlocked, then locked by a concurrent chopin BEFORE prune reaches gggg.
+			await mkdir(join(root, "ready", "aaaa"));
+			await mkdir(join(root, "ready", "gggg"));
+			let deleting = {
+				secure: async () => {},
+				lend: async () => {},
+				publish: async () => {},
+				remove: async (target: string) => {
+					if (target.endsWith("aaaa") && !releaseG) {
+						releaseG = await takeLock(join(root, "meta", "gggg.lock"), { probe });
+					}
+					await rm(target, { recursive: true, force: true });
+				},
+			};
 			await pruneWindowsTools(root, [], [], probe, { access: deleting });
 			expect((await readdir(join(root, "ready"))).sort()).toEqual(["eeee", "ffff", "gggg"]);
 			expect((await readdir(join(root, "meta"))).sort()).toEqual([
 				"eeee.lock",
+				"ffff.lock",
 				"ffff.lock.takeover",
 				"gggg.lock",
 			]);
 		} finally {
 			await releaseG?.();
+			other.kill();
 		}
 	});
 
@@ -905,7 +932,7 @@ describe("pruneWindowsTools", () => {
 			access: {
 				secure: async () => {},
 				lend: async () => {},
-				reclaim: async () => {},
+				publish: async () => {},
 				remove: async () => {
 					throw new Error("Access is denied");
 				},
@@ -937,17 +964,18 @@ describe("icaclsAccess (mocked protocol and fallback tests)", () => {
 		let access = icaclsAccess(fake, "C:\\Windows");
 		let unicodeRoot =
 			"C:\\ProgramData\\chopin-0123abcd\\t\u00f6\u00f6ls-\u65e5\u672c\u8a9e-'\\tools";
+		let stageOut = "C:\\ProgramData\\chopin-0123abcd\\tools\\stage\\0123456789abcdef.build\\out";
 		await access.secure(unicodeRoot);
 		await access.prepare?.(key);
-		await access.lend([key, `${key}.build`], agentSid, [`${key}.in`]);
-		await access.reclaim(key, agentSid);
+		await access.lend([`${key}.build`], agentSid, [`${key}.in`]);
+		await access.publish(stageOut, key);
 		await access.remove?.(`${key}.dead-1`);
 
 		expect(seen.map(call => call.request)).toEqual([
 			{ op: "secure", root: unicodeRoot },
 			{ op: "prepare", directory: key },
-			{ op: "lend", write: [key, `${key}.build`], read: [`${key}.in`], sid: agentSid },
-			{ op: "reclaim", folder: key, lentSid: agentSid },
+			{ op: "lend", write: [`${key}.build`], read: [`${key}.in`], sid: agentSid },
+			{ op: "publish", from: stageOut, into: key },
 			{ op: "remove", path: `${key}.dead-1` },
 		]);
 	});
@@ -1050,36 +1078,39 @@ describe.if(process.platform === "win32")(
 			expect(sddlOf(join(realRoot, "ready"))).toContain("0x1200a9;;;S-1-15-2-2)");
 		});
 
-		test("I1/I2/I3: refuses <key> as junction, internal junctions, volume-GUID junctions, and AF_UNIX reparse points", async () => {
+		test("I1/I2/I3: refuses stage root as junction, internal junctions, volume-GUID junctions, and AF_UNIX reparse points", async () => {
 			let base = await fresh("win-i2");
 			let root = join(base, "chopin-2234abcd", "tools");
 			await access.secure(root);
 
-			// Finding 2: <key> itself turned into a junction to an outside folder.
+			// Finding 2: stage output root itself turned into a junction to an outside folder.
 			let outside = join(base, "outside-tools");
 			await mkdir(outside);
 			await writeFile(join(outside, "a.txt"), "x");
-			let keyAsLink = join(root, "ready", "1111111111111111");
+			let stageAsLink = join(root, "stage", "1111111111111111.out");
+			let readyDest1 = join(root, "ready", "1111111111111111");
 			expect(
-				spawnSync("cmd.exe", ["/d", "/c", "mklink", "/J", keyAsLink, outside], {
+				spawnSync("cmd.exe", ["/d", "/c", "mklink", "/J", stageAsLink, outside], {
 					windowsHide: true,
 				})
 					.status,
 			).toBe(0);
-			await expect(access.reclaim(keyAsLink)).rejects.toThrow("reparse point");
-			await expect(selfContained(keyAsLink)).rejects.toThrow("reparse point");
-			await access.remove?.(keyAsLink);
+			await expect(access.publish(stageAsLink, readyDest1)).rejects.toThrow("reparse point");
+			await expect(selfContained(stageAsLink)).rejects.toThrow("reparse point");
+			expect(existsSync(readyDest1)).toBe(false);
+			await access.remove?.(stageAsLink);
 			expect(existsSync(join(outside, "a.txt"))).toBe(true);
 
 			// Finding 3: internal junction with explicit Users:F on the junction itself.
-			let keyInternal = join(root, "ready", "2222222222222222");
-			await access.prepare?.(keyInternal);
-			await mkdir(join(keyInternal, "realbin"));
-			let internalJ = join(keyInternal, "j");
+			let stageInternal = join(root, "stage", "2222222222222222.out");
+			let readyDest2 = join(root, "ready", "2222222222222222");
+			await access.prepare?.(stageInternal);
+			await mkdir(join(stageInternal, "realbin"));
+			let internalJ = join(stageInternal, "j");
 			expect(
 				spawnSync(
 					"cmd.exe",
-					["/d", "/c", "mklink", "/J", internalJ, join(keyInternal, "realbin")],
+					["/d", "/c", "mklink", "/J", internalJ, join(stageInternal, "realbin")],
 					{
 						windowsHide: true,
 					},
@@ -1095,24 +1126,29 @@ describe.if(process.platform === "win32")(
 			], {
 				windowsHide: true,
 			});
-			await expect(access.reclaim(keyInternal)).rejects.toThrow("reparse point");
-			await expect(selfContained(keyInternal)).rejects.toThrow("reparse point");
-			await access.remove?.(keyInternal);
+			await expect(access.publish(stageInternal, readyDest2)).rejects.toThrow("reparse point");
+			await expect(selfContained(stageInternal)).rejects.toThrow("reparse point");
+			expect(existsSync(readyDest2)).toBe(false);
+			await access.remove?.(stageInternal);
 
-			// Finding 9: volume-GUID junction and AF_UNIX socket reparse point.
+			// Finding 9: volume-GUID junction and AF_UNIX socket reparse point (+ Medium 3 isReparsePoint normalization).
 			let volId = runPs("(Get-Volume -DriveLetter C).UniqueId").stdout.trim();
 			if (volId.startsWith("\\\\?\\Volume{")) {
-				let keyVol = join(root, "ready", "3333333333333333");
-				await access.prepare?.(keyVol);
-				let volLink = join(keyVol, "vol");
+				let stageVol = join(root, "stage", "3333333333333333.out");
+				let readyDest3 = join(root, "ready", "3333333333333333");
+				await access.prepare?.(stageVol);
+				let volLink = join(stageVol, "vol");
 				expect(
 					spawnSync("cmd.exe", ["/d", "/c", "mklink", "/J", volLink, volId], { windowsHide: true })
 						.status,
 				).toBe(0);
-				await expect(access.reclaim(keyVol)).rejects.toThrow("reparse point");
-				await expect(selfContained(keyVol)).rejects.toThrow("reparse point");
-				await expect(installInputs(keyVol)).rejects.toThrow("isn't a file or a folder");
-				await access.remove?.(keyVol);
+				expect(isReparsePoint(volLink)).toBe(true);
+				expect(isReparsePoint(volLink.replaceAll("\\", "/"))).toBe(true);
+				expect(isReparsePoint(relative(process.cwd(), volLink))).toBe(true);
+				await expect(access.publish(stageVol, readyDest3)).rejects.toThrow("reparse point");
+				await expect(selfContained(stageVol)).rejects.toThrow("reparse point");
+				await expect(installInputs(stageVol)).rejects.toThrow("isn't a file or a folder");
+				await access.remove?.(stageVol);
 			}
 
 			// AF_UNIX sockaddr_un.sun_path has a 108-byte limit on Windows, so keep the test path short.
@@ -1120,18 +1156,28 @@ describe.if(process.platform === "win32")(
 			try {
 				let shortRoot = join(shortScratch, "t");
 				await access.secure(shortRoot);
-				let keyUnix = join(shortRoot, "ready", "4444");
-				await access.prepare?.(keyUnix);
-				let sockPath = join(keyUnix, "a.sock");
+				let stageUnix = join(shortRoot, "stage", "4444");
+				let readyUnix = join(shortRoot, "ready", "4444");
+				await access.prepare?.(stageUnix);
+				let sockPath = join(stageUnix, "a.sock");
 				let server = createServer();
 				await new Promise<void>((resolve, reject) => {
 					server.once("error", reject);
 					server.listen(sockPath, () => resolve());
 				});
 				try {
-					await expect(access.reclaim(keyUnix)).rejects.toThrow("reparse point");
-					await expect(selfContained(keyUnix)).rejects.toThrow("reparse point");
-					await expect(installInputs(keyUnix)).rejects.toThrow("isn't a file or a folder");
+					expect(isReparsePoint(sockPath)).toBe(true);
+					expect(isReparsePoint(sockPath.replaceAll("\\", "/"))).toBe(true);
+					expect(isReparsePoint(relative(process.cwd(), sockPath))).toBe(true);
+					await expect(access.publish(stageUnix, readyUnix)).rejects.toThrow("reparse point");
+					await expect(selfContained(stageUnix)).rejects.toThrow("reparse point");
+					await expect(installInputs(stageUnix)).rejects.toThrow("isn't a file or a folder");
+					await expect(installInputs(stageUnix.replaceAll("\\", "/"))).rejects.toThrow(
+						"isn't a file or a folder",
+					);
+					await expect(installInputs(relative(process.cwd(), stageUnix))).rejects.toThrow(
+						"isn't a file or a folder",
+					);
 				} finally {
 					await new Promise<void>(resolve => server.close(() => resolve()));
 				}
@@ -1176,33 +1222,45 @@ describe.if(process.platform === "win32")(
 					],
 				] as const
 			) {
-				let keyDir = join(root, "ready", `555555555555${suffix}`);
-				await access.prepare?.(keyDir);
-				let created = runPs(setup(keyDir));
+				let stageDir = join(root, "stage", `555555555555${suffix}.out`);
+				let readyDir = join(root, "ready", `555555555555${suffix}`);
+				await access.prepare?.(stageDir);
+				let created = runPs(setup(stageDir));
 				expect(created.status).toBe(0);
-				await expect(access.reclaim(keyDir)).rejects.toThrow("round-trip");
-				await expect(selfContained(keyDir)).rejects.toThrow("round-trip");
-				await access.remove?.(keyDir);
-				expect(existsSync(keyDir)).toBe(false);
+				await expect(access.publish(stageDir, readyDir)).rejects.toThrow("round-trip");
+				await expect(selfContained(stageDir)).rejects.toThrow("round-trip");
+				expect(existsSync(readyDir)).toBe(false);
+				await access.remove?.(stageDir);
+				expect(existsSync(stageDir)).toBe(false);
 			}
 		});
 
-		test("I3/I7: reclaims >290-char long paths and Unicode paths with protected Users:F DACLs and verifies ownership", async () => {
+		test("I3/I7/fresh-copy: publishes >290-char long paths and Unicode trees as fresh files (no copied ACLs, no hard links, no ADS)", async () => {
 			let base = await fresh("win-i3-long");
 			let root = join(base, "chopin-4234abcd", "tools");
 			await access.secure(root);
-			let keyDir = join(root, "ready", "6666666666666666");
-			await access.prepare?.(keyDir);
+			let stageDir = join(root, "stage", "6666666666666666.out");
+			let readyDir = join(root, "ready", "6666666666666666");
+			await access.prepare?.(stageDir);
 
-			// Create a >290-char path and a Unicode folder with protected Users:F DACL.
-			let unicodeDir = join(keyDir, "t\u00f6\u00f6ls-\u65e5\u672c\u8a9e");
-			await mkdir(unicodeDir);
-			await writeFile(join(unicodeDir, "hello.txt"), "utf8");
+			// Create a Unicode dir with protected Users:F DACL, an internal hard link, an Alternate Data Stream, and a >290-char path.
+			let stageUnicode = join(stageDir, "t\u00f6\u00f6ls-\u65e5\u672c\u8a9e");
+			await mkdir(stageUnicode);
+			await writeFile(join(stageUnicode, "hello.txt"), "utf8-content");
+			await link(join(stageUnicode, "hello.txt"), join(stageUnicode, "hello-link.txt"));
+			// Attach an NTFS Alternate Data Stream to hello.txt; fresh publish must copy only the main data stream.
+			expect(
+				runPs(
+					`Set-Content -LiteralPath '${join(stageUnicode, "hello.txt")}:evil' -Value 'ads-secret'`,
+				)
+					.status,
+			).toBe(0);
 			spawnSync(
 				"icacls.exe",
-				[unicodeDir, "/inheritance:r", "/grant", "*S-1-5-32-545:(OI)(CI)F", "/q"],
+				[stageUnicode, "/inheritance:r", "/grant", "*S-1-5-32-545:(OI)(CI)F", "/q"],
 				{ windowsHide: true },
 			);
+			let stageUnicodeBefore = sddlOf(stageUnicode);
 			let deep = runPs(`
 			Add-Type -Language CSharp @"
 using System; using System.Runtime.InteropServices;
@@ -1212,7 +1270,7 @@ public class LongMk {
   [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
 }
 "@
-			$cur = '${keyDir}'
+			$cur = '${stageDir}'
 			for ($i = 0; $i -lt 7; $i++) {
 				$cur = "$cur\\seg_$($i)_0123456789012345678901234567890123456789"
 				if (-not [LongMk]::CreateDirectoryW("\\\\?\\$cur", [IntPtr]::Zero)) { throw "mkdir $i failed" }
@@ -1226,12 +1284,24 @@ public class LongMk {
 			expect(deep.status).toBe(0);
 			expect(Number(deep.stdout.trim())).toBeGreaterThan(290);
 
-			await access.reclaim(keyDir);
-			await selfContained(keyDir);
+			await access.publish(stageDir, readyDir);
+			await selfContained(readyDir);
+			// Stage ACL was never mutated during publish.
+			expect(sddlOf(stageUnicode)).toBe(stageUnicodeBefore);
+
+			let readyUnicode = join(readyDir, "t\u00f6\u00f6ls-\u65e5\u672c\u8a9e");
+			expect(await readFile(join(readyUnicode, "hello.txt"), "utf8")).toBe("utf8-content");
+			expect(await readFile(join(readyUnicode, "hello-link.txt"), "utf8")).toBe("utf8-content");
+			// Alternate Data Stream must NOT be copied to the published file.
+			let adsCheck = runPs(
+				`Test-Path -LiteralPath '${join(readyUnicode, "hello.txt")}:evil'`,
+			);
+			expect(adsCheck.status).toBe(0);
+			expect(adsCheck.stdout.trim()).toBe("False");
 
 			let verify = runPs(`
 			$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-			$acl = [IO.Directory]::GetAccessControl('${unicodeDir}', 'Owner, Access')
+			$acl = [IO.Directory]::GetAccessControl('${readyUnicode}', 'Owner, Access')
 			$owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
 			$exp = $acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]).Count
 			$inh = $acl.GetAccessRules($false, $true, [Security.Principal.SecurityIdentifier]).Count
@@ -1239,7 +1309,116 @@ public class LongMk {
 		`);
 			expect(verify.status).toBe(0);
 			expect(verify.stdout.trim()).toBe("True|False|0|6");
-			await access.remove?.(keyDir);
+			await access.remove?.(stageDir);
+			await access.remove?.(readyDir);
+		});
+
+		test("Re-review Critical + Medium 2: publish rejects lingering GENERIC_WRITE/FILE_WRITE_DATA/WRITE_DAC/unlinked-hardlink handles and never mutates external hard links", async () => {
+			let base = await fresh("win-handles");
+			let root = join(base, "chopin-5234abcd", "tools");
+			await access.secure(root);
+
+			// Medium 2: external hard-linked file must be rejected WITHOUT mutating its owner or DACL.
+			let extFile = join(base, "ext-victim.txt");
+			await writeFile(extFile, "external-data");
+			spawnSync("icacls.exe", [extFile, "/grant", "*S-1-1-0:RX", "/q"], { windowsHide: true });
+			let extBefore = runPs(
+				`$a = [IO.File]::GetAccessControl('${extFile}', 'Owner, Access'); $a.GetOwner([Security.Principal.SecurityIdentifier]).Value + '|' + $a.GetSecurityDescriptorSddlForm('Owner, Access')`,
+			).stdout.trim();
+			let stageExt = join(root, "stage", "7777777777777777.out");
+			let readyExt = join(root, "ready", "7777777777777777");
+			await access.prepare?.(stageExt);
+			await link(extFile, join(stageExt, "hl.txt"));
+			await expect(access.publish(stageExt, readyExt)).rejects.toThrow("linked from outside");
+			expect(existsSync(readyExt)).toBe(false);
+			let extAfter = runPs(
+				`$a = [IO.File]::GetAccessControl('${extFile}', 'Owner, Access'); $a.GetOwner([Security.Principal.SecurityIdentifier]).Value + '|' + $a.GetSecurityDescriptorSddlForm('Owner, Access')`,
+			).stdout.trim();
+			expect(extAfter).toBe(extBefore);
+			await access.remove?.(stageExt);
+
+			// Critical 1: child process holding GENERIC_WRITE, FILE_WRITE_DATA on dir, WRITE_DAC-only on dir,
+			// and WRITE_DAC-only on an unlinked external hard link (nlink == 1).
+			let stageH = join(root, "stage", "8888888888888888.out");
+			let readyH = join(root, "ready", "8888888888888888");
+			await access.prepare?.(stageH);
+			await mkdir(join(stageH, "sub"));
+			await writeFile(join(stageH, "sub", "tool.cmd"), "@echo ok\r\n");
+
+			let holdHandle = async (targetPath: string, accessHex: string, unlinkAfterOpen?: string) => {
+				let readySignal = join(base, `ready-${made++}.sig`);
+				let stopSignal = join(base, `stop-${made++}.sig`);
+				let holderPs = [
+					"$ErrorActionPreference = 'Stop'",
+					`Add-Type -Language CSharp @"
+using System; using System.Runtime.InteropServices;
+public static class HHold {
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+  public static extern IntPtr CreateFileW(string p, uint a, uint s, IntPtr sa, uint d, uint f, IntPtr t);
+  [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
+}
+"@`,
+					`$h = [HHold]::CreateFileW('\\\\?\\${targetPath}', [uint32]${accessHex}, [uint32]7, [IntPtr]::Zero, [uint32]3, [uint32]0x02200000, [IntPtr]::Zero)`,
+					`if ($h -eq [IntPtr](-1)) { throw ("open failed " + [Runtime.InteropServices.Marshal]::GetLastWin32Error()) }`,
+					...(unlinkAfterOpen
+						? [`Remove-Item -LiteralPath '${unlinkAfterOpen}' -Force`]
+						: []),
+					`Set-Content -LiteralPath '${readySignal}' -Value $PID`,
+					`while (-not (Test-Path -LiteralPath '${stopSignal}')) { Start-Sleep -Milliseconds 50 }`,
+					`[HHold]::CloseHandle($h) | Out-Null`,
+				].join("\n");
+				let encoded = Buffer.from(holderPs, "utf16le").toString("base64");
+				let child = spawn(
+					join(
+						process.env.SystemRoot || process.env.SYSTEMROOT || "C:\\Windows",
+						"System32",
+						"WindowsPowerShell",
+						"v1.0",
+						"powershell.exe",
+					),
+					["-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", encoded],
+					{ stdio: "ignore", windowsHide: true },
+				);
+				try {
+					for (let i = 0; i < 200 && !existsSync(readySignal); i++) await Bun.sleep(50);
+					expect(existsSync(readySignal)).toBe(true);
+					await expect(access.publish(stageH, readyH)).rejects.toThrow(
+						/still open (for writing|in another process)/i,
+					);
+					expect(existsSync(readyH)).toBe(false);
+				} finally {
+					await writeFile(stopSignal, "stop").catch(() => {});
+					await new Promise<void>(resolve => {
+						if (child.exitCode !== null) return resolve();
+						child.once("exit", () => resolve());
+						setTimeout(() => {
+							child.kill();
+							resolve();
+						}, 3000);
+					});
+				}
+			};
+
+			// 1) GENERIC_WRITE (0x40000000) on file
+			await holdHandle(join(stageH, "sub", "tool.cmd"), "0x40000000");
+			// 2) FILE_WRITE_DATA (0x00000002) on directory
+			await holdHandle(join(stageH, "sub"), "0x00000002");
+			// 3) WRITE_DAC | READ_CONTROL (0x00060000) metadata-only on directory (invisible to share checks, caught by NtQueryInformationFile(47))
+			await holdHandle(join(stageH, "sub"), "0x00060000");
+			// 4) Unlinked external hard link (nlink == 1) with lingering WRITE_DAC handle
+			let tempExt = join(base, "unlinked-ext.cmd");
+			await writeFile(tempExt, "@echo orig\r\n");
+			await link(tempExt, join(stageH, "unlinked.cmd"));
+			await holdHandle(tempExt, "0x00060000", tempExt);
+
+			// Once all lingering handles close, publish succeeds and creates brand-new files!
+			await access.publish(stageH, readyH);
+			expect(await readFile(join(readyH, "sub", "tool.cmd"), "utf8")).toBe("@echo ok\r\n");
+			// Mutating stage after publish cannot affect readyH (distinct NTFS inodes).
+			await writeFile(join(stageH, "sub", "tool.cmd"), "@echo STAGE_MUTATED\r\n");
+			expect(await readFile(join(readyH, "sub", "tool.cmd"), "utf8")).toBe("@echo ok\r\n");
+			await access.remove?.(stageH);
+			await access.remove?.(readyH);
 		});
 
 		test("I5/I6/F8/F15: locks record processStart, take over SYSTEM-reused PIDs, survive DELETE_PENDING, and retry concurrent record overwrites", async () => {
@@ -1252,11 +1431,11 @@ public class LongMk {
 			let lockPath = join(base, "k.lock");
 			// Stale lock whose PID was reused by SYSTEM (PID 4): must be taken over, never wedged.
 			await writeFile(lockPath, JSON.stringify({ pid: 4, processStart: "1", started: 1 }));
-			let release = await lockImage(lockPath, () => {}, probe);
+			let release = await takeLock(lockPath, { probe });
 			let body = JSON.parse(await readFile(lockPath, "utf8"));
 			expect(body.pid).toBe(process.pid);
 			expect(typeof body.processStart).toBe("string");
-			expect(await tryLockImage(lockPath, probe)).toBeUndefined();
+			expect(await tryLock(lockPath, probe)).toBeUndefined();
 			await release();
 			expect(existsSync(lockPath)).toBe(false);
 
@@ -1295,7 +1474,7 @@ public class LongMk {
 						access: {
 							secure: async () => {},
 							lend: async () => {},
-							reclaim: async () => {},
+							publish: async () => {},
 						},
 					},
 				);
