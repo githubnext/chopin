@@ -140,17 +140,34 @@ foreach ($f in @(
 	@('advapi32.dll', 'SetSecurityInfo', [int], @($handle, [int], [int], [byte[]], [byte[]], [byte[]], [byte[]])),
 	@('advapi32.dll', 'OpenProcessToken', [bool], @([IntPtr], [int], [IntPtr].MakeByRefType())),
 	@('advapi32.dll', 'LookupPrivilegeValueW', [bool], @([string], [string], [byte[]])),
-	@('advapi32.dll', 'AdjustTokenPrivileges', [bool], @([IntPtr], [bool], [byte[]], [int], [IntPtr], [IntPtr]))
-)) { [void]$emit.DefinePInvokeMethod($f[1], $f[0], 'Public, Static, PinvokeImpl', 'Standard', $f[2], [Type[]]$f[3], 'Winapi', 'Unicode').SetImplementationFlags('PreserveSig') }
+	@('advapi32.dll', 'AdjustTokenPrivileges', [bool], @([IntPtr], [bool], [byte[]], [int], [IntPtr], [IntPtr])),
+	@('kernel32.dll', 'CloseHandle', [bool], @([IntPtr]))
+)) {
+	# Each as DllImport(dll, SetLastError = true, CharSet = Unicode) would declare it.
+	$import = [Runtime.InteropServices.DllImportAttribute]
+	$method = $emit.DefineMethod($f[1], 'Public, Static, PinvokeImpl', $f[2], [Type[]]$f[3])
+	$method.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new($import.GetConstructor([Type[]]@([string])), [object[]]@($f[0]), [Reflection.FieldInfo[]]@($import.GetField('SetLastError'), $import.GetField('CharSet')), [object[]]@($true, [Runtime.InteropServices.CharSet]::Unicode)))
+	$method.SetImplementationFlags('PreserveSig')
+}
 $win32 = $emit.CreateType()
-# A privilege the Administrators' token holds, turned on.
-function Privilege($name) {
+# A privilege the Administrators' token holds, turned on or off.
+function Privilege($name, $on) {
 	$t = [IntPtr]::Zero
-	if (-not $win32::OpenProcessToken($win32::GetCurrentProcess(), 0x28, [ref]$t)) { throw "Windows wouldn't let chopin turn on $name." }
-	$l = [byte[]]::new(8); $b = [byte[]]::new(16)
-	if (-not $win32::LookupPrivilegeValueW($null, $name, $l)) { throw "Windows has no $name." }
-	[BitConverter]::GetBytes([int]1).CopyTo($b, 0); $l.CopyTo($b, 4); [BitConverter]::GetBytes([int]2).CopyTo($b, 12)
-	if (-not $win32::AdjustTokenPrivileges($t, $false, $b, 0, [IntPtr]::Zero, [IntPtr]::Zero)) { throw "Windows wouldn't let chopin turn on $name." }
+	if (-not $win32::OpenProcessToken($win32::GetCurrentProcess(), 0x28, [ref]$t)) { throw "Windows wouldn't let chopin change its privileges." }
+	try {
+		$l = [byte[]]::new(8); $b = [byte[]]::new(16)
+		if (-not $win32::LookupPrivilegeValueW($null, $name, $l)) { throw "Windows has no $name." }
+		[BitConverter]::GetBytes([int]1).CopyTo($b, 0); $l.CopyTo($b, 4); [BitConverter]::GetBytes([int]$(if ($on) { 2 } else { 0 })).CopyTo($b, 12)
+		# ERROR_NOT_ALL_ASSIGNED: the token doesn't hold it.
+		if (-not $win32::AdjustTokenPrivileges($t, $false, $b, 0, [IntPtr]::Zero, [IntPtr]::Zero) -or [Runtime.InteropServices.Marshal]::GetLastWin32Error() -eq 1300) { throw "Windows wouldn't let chopin use $name." }
+	} finally { [void]$win32::CloseHandle($t) }
+}
+# The backup, restore and take-ownership privileges, on only while chopin works through handles
+# (Seal, Keep, Gone): no program it starts, and nothing else it does, has them.
+function Privileged($work) {
+	$privileges = @('SeBackupPrivilege', 'SeRestorePrivilege', 'SeTakeOwnershipPrivilege')
+	try { foreach ($n in $privileges) { Privilege $n $true }; & $work }
+	finally { foreach ($n in $privileges) { Privilege $n $false } }
 }
 # A handle to the file or folder itself: a link is opened as the link, never what it leads to
 # (FILE_OPEN_REPARSE_POINT), and with the backup and restore privileges on, one that shuts the
@@ -179,7 +196,11 @@ function Open($under, $name, $access) {
 }
 function Handle($p, $access) { Open $null $p $access }
 # Where it really is, every link on the way followed.
-function Final($h) { $b = [Text.StringBuilder]::new(32768); if (-not $win32::GetFinalPathNameByHandleW($h, $b, 32768, 0)) { throw "Windows wouldn't say where a file chopin opened is." }; "$b" -replace '^\\\\\?\\', '' }
+function Final($h) {
+	$b = [Text.StringBuilder]::new(32768); $n = $win32::GetFinalPathNameByHandleW($h, $b, 32768, 0)
+	if ($n -le 0 -or $n -ge 32768) { throw "Windows wouldn't say where a file chopin opened is." }
+	"$b" -replace '^\\\\\?\\', ''
+}
 function Attributes($h) { $b = [byte[]]::new(40); if (-not $win32::GetFileInformationByHandleEx($h, 0, $b, 40)) { throw "Windows wouldn't say what a file chopin opened is." }; [BitConverter]::ToUInt32($b, 32) }
 # Owned by the Administrators, with exactly this access and none inherited.
 function Secure($h, $sddl) {
@@ -192,27 +213,31 @@ function Secure($h, $sddl) {
 }
 # A folder made SYSTEM's and the Administrators': never a link, and where its name says.
 function Seal($p, $more) {
-	$h = Handle $p 0xE0080
-	try {
-		if (((Attributes $h) -band 0x410) -ne 0x10 -or (Final $h) -ne $p) { throw "$p is a link, which chopin never follows." }
-		Secure $h "O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)$more"
-	} finally { $h.Dispose() }
+	Privileged {
+		$h = Handle $p 0xE0080
+		try {
+			if (((Attributes $h) -band 0x410) -ne 0x10 -or (Final $h) -ne $p) { throw "$p is a link, which chopin never follows." }
+			Secure $h "O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)$more"
+		} finally { $h.Dispose() }
+	}
 }
 # A file chopin keeps in Program Files\Chopin, with the folder's access: never a link, never a folder,
 # and where its name says.
 function Keep($p) {
-	$h = Handle $p 0xE0080
-	try {
-		if (((Attributes $h) -band 0x410) -or (Final $h) -ne $p) { throw "$p isn't a file chopin keeps." }
-		Secure $h 'O:BAG:BAD:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)'
-	} finally { $h.Dispose() }
+	Privileged {
+		$h = Handle $p 0xE0080
+		try {
+			if (((Attributes $h) -band 0x410) -or (Final $h) -ne $p) { throw "$p isn't a file chopin keeps." }
+			Secure $h 'O:BAG:BAD:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)'
+		} finally { $h.Dispose() }
+	}
 }
 # Removes what is in Program Files\Chopin and only that, by a handle to it: a link goes as the link,
 # never what it leads to. A folder is sealed before it is looked in, and each thing in it is opened
 # under the folder's own handle, so what is removed is what was looked at, wherever its name points by
 # then. Every handle must be exactly where its name says. A read-only file's flag, which its other
 # names share, is left as it is.
-function Gone($p) { Drop (Handle $p 0x1F00A1) $p }
+function Gone($p) { Privileged { Drop (Handle $p 0x1F00A1) $p } }
 function Drop($h, $p) {
 	try {
 		if (-not $p.StartsWith("$dir\", [StringComparison]::OrdinalIgnoreCase) -or (Final $h) -ne $p) { throw "$p isn't chopin's to remove." }
@@ -353,7 +378,7 @@ function Restore {
 	Save $record @{ blockNtlm = $b.blockNtlm; exceptions = $l; intent = @{ blockNtlm = $b.blockNtlm; exceptions = $l } }
 	SmbShare\Set-SmbClientConfiguration -BlockNTLM $b.blockNtlm -Force
 	if ($l.Count) { SmbShare\Set-SmbClientConfiguration -BlockNTLMServerExceptionList ($l -join ',') -Force } else { SmbShare\Reset-SmbClientConfiguration -BlockNTLMServerExceptionList -Force }
-	[IO.File]::Delete($record); [IO.File]::Delete($wrote)
+	Gone $record; if (Exists $wrote) { Gone $wrote }
 	Say 'ntlm-restored' @{ blockNtlm = $b.blockNtlm; exceptions = $l }
 	Did 'ntlm'
 }
@@ -381,7 +406,7 @@ function Uninstall {
 		$script:step = 'programs'
 		foreach ($c in @(Microsoft.PowerShell.Management\Get-ChildItem -LiteralPath $dir -Force -File)) {
 			if ($c.Name -clike 'ntlm-*.json' -or $c.Name -ceq 'setup.lock') { continue }
-			try { [IO.File]::Delete($c.FullName) } catch { [IO.File]::Move($c.FullName, "$($c.FullName).$($in.nonce).old") }
+			try { Gone $c.FullName } catch { [IO.File]::Move($c.FullName, "$($c.FullName).$($in.nonce).old") }
 		}
 	} finally { if (Exists $stage) { Gone $stage } }
 	Say 'uninstalled' @{ recorded = (Exists $record) }
@@ -400,7 +425,6 @@ try {
 	if (@('setup', 'uninstall') -ccontains $in.action -and ($programs.Count -ne $names.Count -or @(Unique ($programs | Microsoft.PowerShell.Core\ForEach-Object { $_.name })).Count -ne $names.Count)) { throw 'These are not the programs chopin installs.' }
 	Did 'check'
 	$step = 'lock'
-	foreach ($n in @('SeBackupPrivilege', 'SeRestorePrivilege', 'SeTakeOwnershipPrivilege')) { Privilege $n }
 	$pf = [Environment]::GetFolderPath('ProgramFiles')
 	if (Link $pf) { throw "$pf is a link, which chopin never follows." }
 	$dir = [IO.Path]::Combine($pf, 'Chopin')
@@ -450,7 +474,7 @@ try {
 		}
 		if ($c.Name -ceq 'setup.lock' -and -not $c.PSIsContainer) { continue }
 		if (-not $c.PSIsContainer -and ($names + @('ntlm-before.json', 'ntlm-wrote.json')) -ccontains $c.Name -and (Links $p) -eq 1) { Keep $p; continue }
-		if (-not $c.PSIsContainer -and $c.Name -clike '*.exe.*.old') { try { [IO.File]::Delete($p) } catch { if ($c.Name -clike 'chopin-session-helper.exe.*') { $oldHelper = $true } }; continue }
+		if (-not $c.PSIsContainer -and $c.Name -clike '*.exe.*.old') { try { Gone $p } catch { if ($c.Name -clike 'chopin-session-helper.exe.*') { $oldHelper = $true } }; continue }
 		Gone $p
 	}
 	# The temporary folder of this run and the programs it starts: theirs alone, and new.
