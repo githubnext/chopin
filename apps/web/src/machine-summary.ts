@@ -41,6 +41,19 @@ export type Machine = {
 	guestsUpdate?: boolean;
 	/** The CPUs and memory its agents may use; null until its connector says how big it is. */
 	resources?: MachineResources | null;
+	/** What runs on it now, and for whom, its teammates' work included; only its owner sees it. */
+	work?: MachineWork[];
+};
+
+/**
+ * One launch on the person's machine: a build, an investigation or a Planner, whom it runs for (null
+ * when Chopin doesn't know yet), its document, and, while it waits, its place in line from 1.
+ */
+export type MachineWork = {
+	kind: "build" | "investigation" | "planner";
+	login: string | null;
+	document: { id: string; title: string; url: string };
+	waiting?: number;
 };
 
 /**

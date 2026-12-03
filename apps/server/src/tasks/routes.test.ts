@@ -4325,6 +4325,32 @@ async function shared(
 }
 let review = { planRevision: 0, graphVersion: 1, graphRevision: 1 };
 
+test("the owner of a shared machine sees what runs on it, and for whom", async () => {
+	let context = await setup();
+	try {
+		let { theirs } = await shared(context);
+		let built = await (await context.call(context.path, review)).json();
+		expect(built.machineId).toBe(theirs.machine);
+		let listed = async (cookie: string) =>
+			(await (await context.call(
+				"/api/connector/machines",
+				undefined,
+				undefined,
+				undefined,
+				cookie,
+			))
+				.json()).machines as Array<{ id: string; work?: unknown }>;
+		let owners = await listed(context.otherCookie);
+		expect(owners.find(value => value.id === theirs.machine)?.work).toEqual([{
+			kind: "build",
+			login: "test",
+			document: { id: context.plan.id, title: expect.any(String), url: expect.any(String) },
+		}]);
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
 test("Build goes to the teammate's shared machine the person chose, and runs there on their behalf", async () => {
 	let context = await setup();
 	try {

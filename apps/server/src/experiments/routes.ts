@@ -155,6 +155,18 @@ type Options = {
 	caps?: Caps;
 };
 
+/**
+ * One launch on a machine as its owner sees it on the Machines page: what it is, whom it runs for
+ * (null when Chopin doesn't know, as for a Planner not attached yet), its document, and, while it
+ * waits, its place among the machine's waiting builds, or waiting investigations, from 1.
+ */
+export type MachineWork = {
+	kind: "build" | "investigation" | "planner";
+	login: string | null;
+	document: { id: string; title: string; url: string };
+	waiting?: number;
+};
+
 /** Whom an investigation runs for: whoever pressed Run, else whoever asked for it. */
 export function requesterOf(value: Pick<Investigation, "input" | "requester">) {
 	return value.input?.authorizer ?? value.requester;
@@ -3001,7 +3013,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let favorite = connections.choicesRead ? connections.favorite(session.user.id) : undefined;
 		return json({
 			machines: [
-				...machines.map(machine => ({
+				...await Promise.all(machines.map(async machine => ({
 					id: machine.id,
 					label: machine.label,
 					teammate: false,
@@ -3033,7 +3045,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					reauthorize: !!machine.reauthorizeAt,
 					store: machineStore(stores?.get(machine.id), connections.machine(machine.id)),
 					resources: resourcesShown(machine),
-				})),
+					work: await workOn(machine.id),
+				}))),
 				...await Promise.all(teammates.map(async ({ machine, repositories }) => ({
 					...await teammateFacts(machine),
 					repositories,
@@ -3046,6 +3059,68 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			],
 		});
 	});
+	/**
+	 * What runs on one of its owner's machines, and for whom, as only its owner sees it: the builds
+	 * holding its slots or waiting for one (with their place in line), the investigations bound to
+	 * it, and the documents whose Planner it runs. A teammate's work is in a repository its owner
+	 * can push to, so its document is one they may read.
+	 */
+	async function workOn(machineId: string): Promise<MachineWork[]> {
+		let found: Array<
+			Omit<MachineWork, "login" | "document"> & { user?: string; documentId: string }
+		> = [];
+		let newest = connections.newest(machineId);
+		let line = newest ? connections.queued(newest.id) : [];
+		let builds = await options.implementations?.()?.going(machineId).catch(() => []) ?? [];
+		for (let build of builds) {
+			let place = line.indexOf(build.id);
+			found.push({
+				kind: "build",
+				documentId: build.id,
+				user: build.user,
+				...(place >= 0 ? { waiting: place + 1 } : {}),
+			});
+		}
+		let live = new Set(connections.machine(machineId).map(value => value.id));
+		let investigations = (await service.store.active()).filter(item =>
+			!!item.connectionId && live.has(item.connectionId) && !item.spike
+			&& ["queued", "running", "publishing"].includes(item.state)
+		).sort((a, b) => a.createdAt - b.createdAt).map(item => ({
+			id: item.id,
+			documentId: item.documentId,
+			user: requesterOf(item),
+			queued: item.state === "queued",
+		}));
+		let waiting = connections.fairly(machineId, investigations.filter(item => item.queued));
+		for (let item of investigations) {
+			found.push({
+				kind: "investigation",
+				documentId: item.documentId,
+				user: item.user,
+				...(item.queued ? { waiting: waiting.indexOf(item) + 1 } : {}),
+			});
+		}
+		for (let documentId of dispatched.get(machineId)?.keys() ?? []) {
+			let holder = options.attachments?.()?.holding(documentId);
+			found.push({ kind: "planner", documentId, ...(holder ? { user: holder.userId } : {}) });
+		}
+		let shown: MachineWork[] = [];
+		for (let { user, documentId, ...work } of found) {
+			let channel = await auth.storage.channels.get(documentId);
+			if (!channel) continue;
+			let person = user ? await auth.storage.users.get(user) : undefined;
+			shown.push({
+				...work,
+				login: person?.login ?? null,
+				document: {
+					id: channel.id,
+					title: channel.title,
+					url: await documentUrl(channel, auth.storage.channels),
+				},
+			});
+		}
+		return shown;
+	}
 	/** The owner renames a machine: the name shown in Chopin and by `chopin status`. */
 	route("POST", "/api/connector/machines/:id/label", async (request, params) => {
 		let session = await auth.sessions.authenticate(request);

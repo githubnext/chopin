@@ -26,6 +26,7 @@ import {
 } from "@chopin/visuals";
 import { sandboxSummary } from "@chopin/protocol/connector";
 import { ago } from "../build-model";
+import { ordinal } from "../chat/delivery";
 import { FavoriteStar } from "../favorite-star";
 import { allMachines, isTeammate, updateAvailable } from "../machine-summary";
 import { motionImmediately } from "../motion-input";
@@ -34,7 +35,7 @@ import { DisconnectMachineDialog, goTo, MachinesLoading, MachinesProblem } from 
 import { pairCommand, UPDATE_COMMAND } from "./setup-commands";
 
 import type { MouseEvent, ReactNode } from "react";
-import type { Machine, TeammateMachine } from "../machine-summary";
+import type { Machine, MachineWork, TeammateMachine } from "../machine-summary";
 
 /** A row of the list: one of the person's own machines, or a teammate's shared with them. */
 type Listed = Machine | TeammateMachine;
@@ -249,6 +250,28 @@ function ShareSwitch(
  * What a machine that stopped being shared still does for teammates: their Planners keep going
  * until their current work finishes. Undefined once none does.
  */
+/** What runs on one of the person's machines: each launch's document, then what it is and for whom. */
+function WorkList({ work }: { work: MachineWork[] }) {
+	return (
+		<ul className="machines-work">
+			{work.map(item => (
+				<li key={`${item.kind}:${item.document.id}`}>
+					<a href={item.document.url}>{item.document.title || "Untitled"}</a>
+					<span className="machines-secondary">{workWords(item)}</span>
+				</li>
+			))}
+		</ul>
+	);
+}
+
+/** What a launch on the person's machine is, for whom, and its place in line while it waits. */
+export function workWords(item: Pick<MachineWork, "kind" | "login" | "waiting">): string {
+	let what = { build: "Build", investigation: "Investigation", planner: "Planner" }[item.kind];
+	let whom = item.login ? ` for ${item.login}` : "";
+	let place = item.waiting ? `, ${ordinal(item.waiting)} in line` : "";
+	return `${what}${whom}${place}`;
+}
+
 export function finishingWords(machine: Pick<Machine, "finishing">): string | undefined {
 	let count = machine.finishing ?? 0;
 	return count ? `Finishing ${count} teammate document${count === 1 ? "" : "s"}` : undefined;
@@ -653,6 +676,7 @@ export function MachineDetail(
 			),
 		],
 		["Sessions database", storeWords(own?.store)],
+		["Running", own?.work?.length ? <WorkList key="work" work={own.work} /> : undefined],
 		[
 			"Runs",
 			[

@@ -12,6 +12,7 @@ import {
 	SHARE_DETAIL,
 	statusWords,
 	storeWords,
+	workWords,
 	YourMachines,
 } from "./machine-list";
 
@@ -261,6 +262,26 @@ function actions(markup: string) {
 			.replace(/<[^>]+>/g, "").replaceAll("&#x27;", "'").trim()
 	);
 }
+
+test("a machine's page lists what runs on it, whose it is, and where each waits in line", () => {
+	expect(workWords({ kind: "build", login: "ana", waiting: 2 })).toBe("Build for ana, 2nd in line");
+	expect(workWords({ kind: "investigation", login: "bo" })).toBe("Investigation for bo");
+	expect(workWords({ kind: "planner", login: null })).toBe("Planner");
+	let busy: Machine = {
+		...base,
+		connected: true,
+		work: [{
+			kind: "build",
+			login: "ana",
+			document: { id: "d1", title: "Faster startup", url: "/octo/score/faster-startup" },
+		}],
+	};
+	let markup = detail("m1", [busy], []);
+	expect(markup).toContain('<a href="/octo/score/faster-startup">Faster startup</a>');
+	expect(markup).toContain("Build for ana");
+	// Nothing runs: no Running fact.
+	expect(detail("m1", [{ ...base, work: [] }], [])).not.toContain("Running");
+});
 
 test("a machine's page offers each action its row's menu did, in every state, beside its name and settings", () => {
 	// Up to date and paired: favorite, sharing and Disconnect.

@@ -843,6 +843,22 @@
 	}
 }
 
+/* What runs on a machine: each launch's document, with what it is and for whom beneath it. */
+.machines-work {
+	display: flex;
+	flex-direction: column;
+	gap: calc(var(--spacing) * 2);
+	margin: 0;
+	padding: 0;
+	list-style: none;
+
+	& li {
+		display: flex;
+		flex-direction: column;
+		gap: calc(var(--spacing) * 0.5);
+	}
+}
+
 /*
  * A machine's settings: its name, then the CPU and memory limits its agents share, set as Docker
  * Desktop's Resources settings set its VM, then the size of each kind of agent.
