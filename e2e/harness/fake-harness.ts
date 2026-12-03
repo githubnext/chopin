@@ -10,6 +10,7 @@ import type {
 	HarnessV1Session,
 	HarnessV1StartOptions,
 } from "../../apps/server/src/harness/harness-v1";
+import { ProviderFailure } from "../../apps/server/src/harness/turn-errors";
 import { HEADING_TOOL_NAMES } from "../../apps/server/src/harness/tool-names";
 import { sessionContextOf } from "../../apps/server/src/chat/session-context";
 import { nameDocument } from "./fake-heading";
@@ -67,17 +68,19 @@ const PROVISIONAL = "The first version remains provisional.";
 /**
  * A member message naming one way a reply ends without finishing: the model's own error, a
  * timeout, a tool the turn was not given, or a tool it was refused, or (`FAIL-WAIT-<seconds>`) a
- * wait its model's provider asked for that ends that many seconds later, failed as Atomic fails it.
+ * wait its model's provider asked for that ends that many seconds later, failed as the Atomic
+ * adapter fails it.
  * `FAIL-ONCE` fails as the model does the first time that exact message is asked and answers it
  * ordinarily after, so a Retry that re-sends the same turn can be seen to work.
  */
 const FAIL_PROMPT = /FAIL-(MODEL|TIMEOUT|TOOL|REFUSED|WAIT-(\d+))/;
 const FAIL_ONCE_PROMPT = "FAIL-ONCE";
 /**
- * `RETRY-CONTEXT-<n> <marker>` fails its first `n` turns as the model does, each after a partial
- * reply, and then answers with what that turn was given: how many times its marker is in the
- * instructions and the prompt together, and whether the failed attempts' partial reply or error
- * are, so a Retry can be seen to give the model the message once and nothing of a failed attempt.
+ * `RETRY-CONTEXT-<n> <marker>` fails its first `n` turns as the model's provider does, each after a
+ * partial reply and with its own HTTP status (503, then 504), and then answers with what that turn
+ * was given: how many times its marker is in the instructions and the prompt together, and whether
+ * the failed attempts' partial reply or error are, so a Retry can be seen to give the model the
+ * message once and nothing of a failed attempt.
  */
 const RETRY_CONTEXT_PROMPT = /RETRY-CONTEXT-(\d) (\S+)/;
 const RETRY_PARTIAL = "Partial draft before the failure.";
@@ -347,7 +350,9 @@ export function createFakeHarness(
 								if (attempt <= Number(failures)) {
 									turn.emit({ type: "text-delta", id, delta: RETRY_PARTIAL });
 									turn.emit({ type: "text-end", id });
-									let error = new Error(`${RETRY_ERROR} (attempt ${attempt})`);
+									let error = new ProviderFailure(`${RETRY_ERROR} (attempt ${attempt})`, {
+										status: 502 + attempt,
+									});
 									turn.emit({ type: "error", error });
 									settled.reject(error);
 									return;
@@ -400,13 +405,11 @@ export function createFakeHarness(
 									let error = how === "TIMEOUT"
 										? Object.assign(new Error("The request timed out."), { name: "TimeoutError" })
 										: wait
-										? Object.assign(
-											new Error(
-												`Provider rate limit reached (HTTP 429). The ${wait / 1000}s wait exceeds `
-													+ "the configured 60s retry limit. Switch models or try again after the "
-													+ "rate limit resets.",
-											),
-											{ retryAt: Date.now() + wait },
+										? new ProviderFailure(
+											`Provider rate limit reached (HTTP 429). The ${wait / 1000}s wait exceeds `
+												+ "the configured 60s retry limit. Switch models or try again after the "
+												+ "rate limit resets.",
+											{ status: 429, retryAt: Date.now() + wait },
 										)
 										: new Error("429 Too Many Requests");
 									turn.emit({ type: "error", error });

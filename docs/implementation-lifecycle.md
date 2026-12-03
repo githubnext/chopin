@@ -212,7 +212,7 @@ The provider's own words can hold a key or a URL's credentials. They stay on the
 
 When the provider said when to try again, the build also carries that time (`retryAt`), and it shows in three places:
 
-- **Build view and Chat:** the Build view's card and the build's Chat line say it on each reader's clock, and **Retry** stays off until then.
+- **Build view and Chat:** the Build view's card and the build's Chat line say it on each reader's clock, and **Retry** and **Build plan** stay off until then, whether the run had begun or not.
 - **Planner:** its handoff turn is told the time, so it can say a build started before then fails the same way.
 - **Older Chopin:** a server that doesn't take `retryAt` gets the time in the reason's words, with the machine's time zone.
 

@@ -12,8 +12,12 @@ test("tells a failed turn's kind by its HTTP status before anything it said", ()
 	expect(turnFailureKind({ status: 503 }, "Rate limit reached")).toBe("unavailable");
 	expect(turnFailureKind({ status: 529 }, said)).toBe("unavailable");
 	expect(turnFailureKind({ status: 408 }, said)).toBe("unavailable");
-	// A wait the provider asked for, with no status, is its rate limit.
+	// A refused key whose words say the account ran out is its quota.
+	expect(turnFailureKind({ status: 401 }, "insufficient_quota")).toBe("quota");
+	expect(turnFailureKind({ status: 403 }, "Your credit balance is too low")).toBe("quota");
+	// A wait the provider asked for, with no status, is its rate limit, or its quota where it says so.
 	expect(turnFailureKind({ retryAt: 1 }, said)).toBe("rate-limited");
+	expect(turnFailureKind({ retryAt: 1 }, "You've hit your usage limit")).toBe("quota");
 	// The agent's own end settles it.
 	expect(turnFailureKind({ kind: "refused", status: 429 }, said)).toBe("refused");
 });
@@ -45,5 +49,25 @@ test("tells Chopin a failure in its own words, with only a status and names of t
 		"Its AI provider refused the sign-in or key it was given (HTTP 401).",
 	);
 	// Nor is a status that is not one an HTTP answer can have.
-	expect(failureReason({ status: 4290 }, "")).toBe("Its agent's turn failed for another reason.");
+	for (let status of [99, 600, 4290, 429.5]) {
+		expect(failureReason({ status }, "")).toBe("Its agent's turn failed for another reason.");
+	}
+	expect(failureReason({ status: 100 }, "")).toBe(
+		"Its agent's turn failed for another reason (HTTP 100).",
+	);
+	expect(failureReason({ status: 599 }, "")).toBe(
+		"Its AI provider was unavailable or overloaded (HTTP 599).",
+	);
+});
+
+test("tells a Planner's failed reply in the same set's words, as Chat says them under the reply", () => {
+	expect(failureReason({ status: 429, provider: "limited", model: "model" }, "", "reply")).toBe(
+		"The AI provider's rate limit was reached (HTTP 429, limited/model).",
+	);
+	expect(failureReason({}, "Incorrect API key provided: sk-abc", "reply")).toBe(
+		"The AI provider refused the sign-in or key it was given.",
+	);
+	expect(failureReason({}, "terminated", "reply")).toBe(
+		"The model or its provider failed for another reason.",
+	);
 });

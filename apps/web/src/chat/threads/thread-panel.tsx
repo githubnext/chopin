@@ -8,9 +8,11 @@ import { formatForkedClock, isReplyEntry, replyCountLabel } from "@chopin/protoc
 import { WireLost, WireRefusal } from "../../wire";
 import { asksChopinKey, withChopinMention } from "../ask-chopin";
 import { ErrorState } from "../error-state";
+import { useNowUntil } from "../../now-until";
 import {
 	AI_ACCOUNTS_LINK,
 	failureBanner,
+	failureWait,
 	refusedRetryView,
 	retryRefusal,
 	sendFailureView,
@@ -451,8 +453,10 @@ export function ThreadPanel(
 		view.transcript.entries.filter(isReplyEntry).length,
 	);
 	let clocked = formatForkedClock(view.forkedAt);
-	// A failed reply in the thread is told, and run again, as in Chat: by its sender's Retry.
-	let failed = failureBanner(view.transcript.entries, view.transcript.turn, handle);
+	// A failed reply in the thread is told, and run again, as in Chat: by its sender's Retry, held
+	// while the wait its model's provider asked for lasts and free as that wait ends.
+	let now = useNowUntil(failureWait(view.transcript.entries));
+	let failed = failureBanner(view.transcript.entries, view.transcript.turn, handle, now);
 	// One's own message waiting in this thread's line: changed or taken out in the thread, and one
 	// that may not have been read sent again as a new reply to Chopin.
 	let queue = useMemo(() =>
@@ -493,7 +497,7 @@ export function ThreadPanel(
 				kind={failedView.kind}
 				link={failedView.link}
 				onRetry={retryTurn}
-				retryDisabled={!composerReady}
+				retryDisabled={!composerReady || failedView.retryAt !== undefined}
 				retrying={retried?.entry === failedView.entry && retried.refusal === undefined}
 				title={failedView.title}
 			/>

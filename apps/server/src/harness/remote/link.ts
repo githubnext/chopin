@@ -23,6 +23,7 @@ import {
 	plannerOutdatedFor,
 } from "../../ai/payer";
 import { READ_TOOLS } from "../../agent/job-scope";
+import { ChopinTurnError } from "../turn-errors";
 import { EDIT_SETTLE_MS } from "../../agent/document-ops";
 
 import type {
@@ -161,7 +162,7 @@ export type LinkAi = {
  * person who caused it has no AI account Chopin can use, or none that offers the model. Its turn
  * says so in these words, with `code`.
  */
-export class NoAiAccountError extends Error {
+export class NoAiAccountError extends ChopinTurnError {
 	override name = "NoAiAccountError";
 	readonly code = "no-ai-account" as const;
 }
@@ -170,7 +171,7 @@ export class NoAiAccountError extends Error {
  * A turn refused because the machine's Planner client runs every session on the link's own
  * person's AI accounts, and someone else caused it (`#ownOnly`).
  */
-export class PlannerOutdatedError extends Error {
+export class PlannerOutdatedError extends ChopinTurnError {
 	override name = "PlannerOutdatedError";
 	readonly code = "planner-outdated" as const;
 }
@@ -1227,7 +1228,7 @@ class RemoteSession {
 		if (turn) {
 			this.#finish(
 				turn,
-				turn.stopped ? undefined : new Error("The machine disconnected during the turn."),
+				turn.stopped ? undefined : new ChopinTurnError("The machine disconnected during the turn."),
 			);
 		}
 		// A turn the process before handed over cannot come back without its session.

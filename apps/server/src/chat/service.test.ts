@@ -903,12 +903,12 @@ describe("AI SDK stream projection", () => {
 		expect(chat.interruption).toContain("approval was denied");
 	});
 
-	it("projects stream errors as system entries", () => {
+	it("projects stream errors as system entries, in Chopin's words for their kind", () => {
 		let chat = create();
 		translate(room(chat).context, part({ type: "error", error: new Error("model unavailable") }));
 		expect(chat.entries[0]).toMatchObject({
 			author: { kind: "system" },
-			text: "model unavailable",
+			text: "The AI provider was unavailable or overloaded.",
 		});
 	});
 });

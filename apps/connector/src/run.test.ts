@@ -1102,7 +1102,7 @@ type Renewal = { answer?: Record<string, unknown>; refuse?: Error; delayMs?: num
  * `heartbeatMs` says otherwise; `expiresAt` sets when the launch is due for renewal.
  */
 async function launchEnded(options: {
-	build?: { kind?: "rebuild" };
+	build?: { kind?: "rebuild"; takesRetryAt?: true };
 	flags: string[];
 	renewal: Renewal;
 	heartbeatMs?: number;
@@ -1252,6 +1252,17 @@ test("a rebuild whose AI launch ended before its report landed fails, saying so,
 		expect(journal, name).toMatchObject({ outcome: { state: "failed", error: ENDED } });
 		expect(terminal.err(), name).toContain(`✗ Failed: ${ENDED}`);
 	}
+});
+
+test("a build whose AI launch ended says why, and nothing of a wait its agent's last turn ended on", async () => {
+	let { id, calls } = await launchEnded({
+		build: { takesRetryAt: true },
+		flags: ["--model-call", "--refused-wait"],
+		renewal: LANDED,
+	});
+	expect(reportsOf(calls)).toEqual([
+		["report_implementation_build", { id, state: "failed", error: ENDED }],
+	]);
 });
 
 test("a first build whose AI launch ends fails at once, asking Chopin nothing", async () => {
@@ -1484,6 +1495,15 @@ test("a failed build names the provider and model Chopin gave it, never those it
 		"Its AI provider's rate limit was reached (HTTP 429, github-copilot).",
 	);
 	expect(await failed({})).toStartWith("Its AI provider's rate limit was reached (HTTP 429).");
+});
+
+test("a build whose agent's model reached its output limit says so", async () => {
+	let { id, calls } = await run({}, ["--max-tokens"]);
+	expect(calls.at(-1)).toEqual(["report_implementation_build", {
+		id,
+		state: "failed",
+		error: "Its agent's model reached the most it may write in one reply.",
+	}]);
 });
 
 test("a build whose agent's model refused to go on says so", async () => {

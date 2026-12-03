@@ -73,6 +73,10 @@
 			"types": "./github-reference.ts",
 			"default": "./github-reference.ts"
 		},
+		"./agent-failure": {
+			"types": "./agent-failure.ts",
+			"default": "./agent-failure.ts"
+		},
 		"./agents": {
 			"types": "./agents.ts",
 			"default": "./agents.ts"

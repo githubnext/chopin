@@ -115,7 +115,7 @@ import { actor, alone, contributed } from "./initiative";
 import { checkPlannerReply, publishPlannerReplies } from "./reply-policy";
 import { withSessionContext } from "./session-context";
 import { isPlannerDisconnectedError } from "../harness/remote/link";
-import { failureText, TOOL_UNAVAILABLE, turnFailureOf } from "./turn-failure";
+import { failureText, loggedFailure, TOOL_UNAVAILABLE, turnFailureOf } from "./turn-failure";
 import { retryTarget } from "./retry";
 import { appendEntries, snapshotSeq, takeOut } from "./chronology";
 import { newestPage, pageBefore } from "./pages";
@@ -5075,7 +5075,7 @@ async function run(
 			);
 		}
 		// A job that gave way to a person's turn did not fail: it runs again later.
-		if (!jobTurn?.preempted) console.error("[chat] turn failed:", err);
+		if (!jobTurn?.preempted) console.error("[chat] turn failed:", loggedFailure(err));
 		// A stop the room asked for is not a failure; an interruption is.
 		failed = !turnController.signal.aborted || !!chat.interruption;
 		turnController.abort();
@@ -5129,7 +5129,7 @@ async function run(
 					: failure.kind === "tool"
 					? TOOL_UNAVAILABLE
 					: err instanceof Error
-					? failureText(failure, err)
+					? failureText(failure, err, chat.interruption)
 					: "The agent could not be reached.",
 				turnFailure: failure,
 				ts: now(),
@@ -5981,6 +5981,7 @@ export function translate(context: Room, part: TextStreamPart<ToolSet>): void {
 		case "error": {
 			chat.tooling = undefined;
 			let reported = part.error instanceof Error ? part.error : new Error(String(part.error));
+			console.error("[chat] a reply's stream failed:", loggedFailure(reported));
 			let failure = turnFailureOf({
 				error: reported,
 				suspended: false,

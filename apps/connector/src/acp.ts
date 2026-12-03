@@ -8,7 +8,7 @@ import type {
 } from "@agentclientprotocol/sdk";
 import type { Chat } from "@chopin/protocol";
 import { retryAtAfter } from "@chopin/protocol/provider-wait";
-import type { FailureFacts } from "./agent-failure";
+import type { FailureFacts } from "@chopin/protocol/agent-failure";
 import { buildLevel, buildModel, modelWords } from "./build-model";
 import { PROCESSES, stopBackend } from "./planner";
 import type { GuestRepository } from "./nvx";

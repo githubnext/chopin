@@ -11,11 +11,14 @@ import {
 	inputParts,
 	ownToolParts,
 	PLANNER_WITHHELD_TOOLS,
+	replyFailure,
 	resolveModel,
 	resultText,
 	turnSystemPrompt,
 	WRITING_TOOLS,
 } from "./adapter";
+
+import { ProviderFailure } from "../turn-errors";
 
 import type { AgentSessionEvent, ExtensionAPI } from "@bastani/atomic";
 import type { AtomicAuthMode, TurnPolicy } from "./adapter";
@@ -345,4 +348,48 @@ test("reads a tool result's text content, else its JSON", () => {
 		.toBe("one\ntwo");
 	expect(resultText({ details: { a: 1 } })).toBe('{"details":{"a":1}}');
 	expect(resultText("plain")).toBe("plain");
+});
+
+test("a reply its provider failed is told by Atomic's status, the Planner's own model and the wait's end; one Atomic aborted keeps no wait", () => {
+	let now = Date.UTC(2026, 11, 3, 15, 0);
+	let model = { provider: "limited", id: "model" };
+	let failed = replyFailure(
+		{
+			stopReason: "error",
+			errorMessage: "Provider rate limit reached (HTTP 429).",
+			retryAfterMs: 70_000,
+			diagnostics: [
+				{ type: "tool_failure", details: { status: 500 } },
+				{ type: "provider_response_failure", details: { status: 429 } },
+			],
+		},
+		model,
+		now,
+	);
+	expect(failed).toBeInstanceOf(ProviderFailure);
+	expect(failed.message).toBe("Provider rate limit reached (HTTP 429).");
+	expect((failed as ProviderFailure).facts).toEqual({
+		status: 429,
+		provider: "limited",
+		model: "model",
+		retryAt: now + 70_000,
+	});
+	// Its words, which logs keep, have the credentials a provider echoes masked.
+	let key = ["sk", "proj", "abcdefghijklmnop0123"].join("-");
+	let refused = replyFailure(
+		{ stopReason: "error", errorMessage: `401: Incorrect API key provided: ${key}` },
+		model,
+		now,
+	);
+	expect(refused.message).toStartWith("401: Incorrect API key provided:");
+	expect(refused.message).not.toContain(key);
+	// Atomic's own abort is no provider's failure, whatever wait its reply still carries.
+	let aborted = replyFailure(
+		{ stopReason: "aborted", errorMessage: "Request was aborted.", retryAfterMs: 70_000 },
+		model,
+		now,
+	);
+	expect(aborted).not.toBeInstanceOf(ProviderFailure);
+	expect(aborted.message).toBe("Request was aborted.");
+	expect(aborted).not.toHaveProperty("retryAt");
 });

@@ -284,10 +284,14 @@ A Planner turn has someone waiting for it, so it never waits on a model provider
 
 When the provider asks for a longer wait (a `429` or `503` with `Retry-After`), the turn fails at once, and its failure banner says:
 
-- why it failed, in the provider's words without the credentials they may echo, cut to one line;
+- why it failed, in Chopin's words: for example, "The AI provider's rate limit was reached (HTTP 429, openai/gpt-6-luna).";
 - when to try again, on the reader's own clock ("Try again at 3:45 PM"). It comes from the failure's `retryAt`.
 
-**Retry** stays off until then, and the server refuses `chat:retry` until then too. Atomic's words about its own "configured retry limit" are left out, since nobody in Chopin can change that setting.
+**Retry** stays off until then, in Chat and in a thread, and the server refuses `chat:retry` until then too.
+
+A reply that fails in any other way is told the same way. The provider's own words can echo a key or other credentials, so Chat never shows or keeps them. The banner, the transcript's line and the stored entry carry only a reason from the same fixed set builds use (see [Implementation lifecycle](implementation-lifecycle.md#when-a-model-provider-asks-to-wait)). Under `HARNESS=atomic`, the reason also gives the provider's HTTP status and the Planner's own provider and model. The words stay in the server's own log, with the credentials it recognizes masked.
+
+A Planner on a person's machine (`HARNESS=remote`) can't say when a wait ends. Its client sends Chopin only the words of a failure. So its banner gives a reason from those words, with no status, model or reset time, and **Retry** is offered at once. If the provider's wait hasn't ended, that Retry fails again the same way.
 
 Builds, investigations and prototypes wait longer (see [Implementation lifecycle](implementation-lifecycle.md#when-a-model-provider-asks-to-wait)).
 

@@ -1,8 +1,9 @@
 /**
  * A full Atomic Planner whose model's provider answers 429 with a Retry-After longer than a turn
  * waits (Atomic's 60 seconds): the turn fails at once, never waiting on the provider, says why in
- * the provider's words without Atomic's retry limit, and says when the wait ends, before which its
- * Retry is refused. Runs the real Atomic adapter against a local provider.
+ * Chopin's words with the status and the Planner's own model, and says when the wait ends, before
+ * which its Retry is refused. One whose provider refuses its key in words that echo credentials
+ * says so without any of them. Runs the real Atomic adapter against a local provider.
  */
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -17,6 +18,7 @@ import { openPlannerSession } from "../harness/session";
 import * as Plan from "../plan/service";
 import { linkAuth } from "../testing/agent-link";
 import { configured } from "../testing/config";
+import { PROVIDER_SECRETS, providerWordsWithSecrets } from "./provider-secrets.test-fixtures";
 import { retryTarget } from "./retry";
 import * as Chat from "./service";
 import * as Threads from "./threads";
@@ -46,6 +48,40 @@ let provider = Bun.serve({
 	},
 });
 
+/**
+ * Another provider, which refuses its key in words that echo credentials. Atomic holds back any
+ * request to the first while its wait lasts, so this one has its own address.
+ */
+let refusing = Bun.serve({
+	port: 0,
+	hostname: "127.0.0.1",
+	async fetch(request) {
+		await request.text();
+		return Response.json(
+			{ error: { message: providerWordsWithSecrets().all, type: "invalid_request_error" } },
+			{ status: 401 },
+		);
+	},
+});
+
+/** A model Atomic is given for a provider at `port`. */
+function providerAt(port: number) {
+	return {
+		baseUrl: `http://127.0.0.1:${port}/v1`,
+		apiKey: "limited",
+		api: "openai-completions" as const,
+		models: [{
+			id: "model",
+			name: "Model",
+			reasoning: false,
+			input: ["text" as const],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128_000,
+			maxTokens: 4096,
+		}],
+	};
+}
+
 let root = "";
 let previous: Record<string, string | undefined> = {};
 beforeAll(async () => {
@@ -62,6 +98,7 @@ beforeAll(async () => {
 });
 afterAll(async () => {
 	await provider.stop(true);
+	await refusing.stop(true);
 	for (let [name, value] of Object.entries(previous)) {
 		if (value === undefined) delete process.env[name];
 		else process.env[name] = value;
@@ -79,11 +116,16 @@ async function until(check: () => boolean, ms = 15_000) {
 	expect(check()).toBe(true);
 }
 
-/** A document's Chat served as `main.ts` serves it under `HARNESS=atomic`. */
-async function atomicRoom() {
+/** A document's Chat served as `main.ts` serves it under `HARNESS=atomic`, on `model`. */
+async function atomicRoom(model = "limited/model") {
 	let { auth, storage, channel, logins } = await linkAuth();
 	let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
-	let server = { publish() {} } as unknown as Server<SocketData>;
+	let published: string[] = [];
+	let server = {
+		publish(_topic: string, message: string) {
+			published.push(message);
+		},
+	} as unknown as Server<SocketData>;
 	let plan = await Plan.open(channel.id, {
 		storage,
 		lease: () => lease,
@@ -94,23 +136,8 @@ async function atomicRoom() {
 	let owners = new ActiveOwnerBindings(auth as unknown as HostedAuth);
 	let adapter = createAtomicAdapter({
 		auth: "ai-gateway",
-		model: "limited/model",
-		providers: {
-			limited: {
-				baseUrl: `http://127.0.0.1:${provider.port}/v1`,
-				apiKey: "limited",
-				api: "openai-completions",
-				models: [{
-					id: "model",
-					name: "Model",
-					reasoning: false,
-					input: ["text"],
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-					contextWindow: 128_000,
-					maxTokens: 4096,
-				}],
-			},
-		},
+		model,
+		providers: { limited: providerAt(provider.port!), refusing: providerAt(refusing.port!) },
 	});
 	let agent = createPlannerAgent(adapter);
 	let context = Threads.bindTopLevel({
@@ -121,7 +148,7 @@ async function atomicRoom() {
 		server,
 		auth: auth as unknown as HostedAuth,
 		repository: { id: "R_score", owner: "octo-org", name: "score", defaultBranch: "main" },
-		config: configured({ HARNESS: "atomic", MODEL: "limited/model", BACKGROUND_JOBS: "off" }),
+		config: configured({ HARNESS: "atomic", MODEL: model, BACKGROUND_JOBS: "off" }),
 		claimantSessionId: logins.get("member"),
 		activeOwner: () => owners.resolve(channel.id),
 		persist: () => Plan.persist(plan),
@@ -158,7 +185,7 @@ async function atomicRoom() {
 			text,
 			ts: 0,
 		} as never);
-	return { plan, send };
+	return { plan, send, published };
 }
 
 test(
@@ -178,9 +205,9 @@ test(
 		let failure = notice.turnFailure!;
 		expect(failure).toMatchObject({
 			kind: "error",
-			detail: "Provider rate limit reached (HTTP 429).",
+			detail: "The AI provider's rate limit was reached (HTTP 429, limited/model).",
 		});
-		expect(notice.text).toBe("Provider rate limit reached (HTTP 429).");
+		expect(notice.text).toBe(failure.detail!);
 		expect(failure.retryAt).toBeGreaterThanOrEqual(sent + 70_000);
 		expect(failure.retryAt).toBeLessThanOrEqual(failed + 70_000);
 		// Its Retry is refused until the wait ends, and runs the same message again after. The
@@ -195,6 +222,27 @@ test(
 			request: { id: failure.request },
 			failure,
 		});
+	},
+	30_000,
+);
+
+test(
+	"a Planner turn whose provider refuses its key in words that echo credentials says so in Chopin's words, with none of them",
+	async () => {
+		let room = await atomicRoom("refusing/model");
+		await room.send("@chopin hello");
+		await until(() =>
+			!room.plan.chat.busy && room.plan.chat.entries.some(entry => entry.turnFailure)
+		);
+		let notice = room.plan.chat.entries.find(entry => entry.turnFailure)!;
+		expect(notice.turnFailure).toMatchObject({
+			kind: "error",
+			detail: "The AI provider refused the sign-in or key it was given (HTTP 401, refusing/model).",
+		});
+		expect(notice.turnFailure).not.toHaveProperty("retryAt");
+		expect(notice.text).toBe(notice.turnFailure!.detail!);
+		let told = JSON.stringify(room.plan.chat.entries) + room.published.join("\n");
+		for (let secret of PROVIDER_SECRETS) expect(told).not.toContain(secret);
 	},
 	30_000,
 );

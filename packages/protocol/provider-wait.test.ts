@@ -17,6 +17,12 @@ test("keeps Atomic's words for a provider's wait without its retry limit or its 
 			"Server requested 900s retry delay (max: 600s). 503 Service Unavailable: overloaded",
 		),
 	).toBe("503 Service Unavailable: overloaded");
+	// As it words a request it refuses while an earlier server error's wait over the limit lasts.
+	expect(
+		withoutRetryLimit(
+			"503 Service Unavailable: An earlier server error asked to wait 70s more, longer than the configured 60s retry limit. Switch models or try again later.",
+		),
+	).toBe("503 Service Unavailable: An earlier server error asked to wait 70s more.");
 	expect(withoutRetryLimit("Connection reset by peer")).toBe("Connection reset by peer");
 });
 
