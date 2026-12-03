@@ -3,6 +3,7 @@ import { describe, expect, it } from "bun:test";
 import { contractId as id, openedStorage, testLease, userAndChannel } from "./contract-support";
 import { StorageError } from "./errors";
 import { machineUser } from "./model";
+import { POOL_CHOICE } from "@chopin/protocol/connector";
 
 import type { StorageFactory } from "./contract-support";
 import type { CreateMachine } from "./model";
@@ -655,6 +656,31 @@ export function machineContract(name: string, factory: StorageFactory) {
 				await storage.pool.setCaps({ userId: operator, planners: 1, runs: 4 });
 				expect((await storage.pool.caps()).filter(value => value.userId === operator))
 					.toEqual([{ userId: operator, planners: 1, runs: 4 }]);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("keeps the pool as a person's choice for a document and as their favorite", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { userId, channelId } = await userAndChannel(storage);
+				let now = new Date("2026-01-05T03:04:05.000Z");
+				await storage.machines.choose({ channelId, userId, machineId: POOL_CHOICE }, now);
+				await storage.machines.favor({ userId, machineId: POOL_CHOICE }, now);
+				expect((await storage.machines.choices()).filter(value => value.userId === userId))
+					.toEqual([{ channelId, userId, machineId: POOL_CHOICE }]);
+				expect((await storage.machines.favorites()).filter(value => value.userId === userId))
+					.toEqual([{ userId, machineId: POOL_CHOICE }]);
+				// A machine of their own replaces it, and back.
+				let input = machine(userId);
+				await storage.machines.create(input);
+				await storage.machines.choose({ channelId, userId, machineId: input.id }, now);
+				expect((await storage.machines.choices()).filter(value => value.userId === userId))
+					.toEqual([{ channelId, userId, machineId: input.id }]);
+				await storage.machines.choose({ channelId, userId }, now);
+				expect((await storage.machines.choices()).filter(value => value.userId === userId))
+					.toEqual([]);
 			} finally {
 				await storage.close();
 			}

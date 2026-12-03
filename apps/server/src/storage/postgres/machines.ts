@@ -1,4 +1,5 @@
 import type { SQL, TransactionSQL } from "bun";
+import { POOL_CHOICE } from "@chopin/protocol/connector";
 import type { ResourceLimits, ResourcesReport } from "@chopin/protocol/connector";
 import { conflict, missing } from "../errors";
 import { machineUser } from "../model";
@@ -288,9 +289,10 @@ export class PostgresMachineStore implements MachineStore {
 	choices() {
 		return this.run("list machine choices", async () => {
 			let rows = await this.sql<MachineChoice[]>`
-				SELECT c.channel_id AS "channelId", c.user_id AS "userId", c.machine_id AS "machineId"
-				FROM machine_choices c JOIN machines m ON m.id = c.machine_id
-				WHERE m.revoked_at IS NULL
+				SELECT c.channel_id AS "channelId", c.user_id AS "userId",
+					coalesce(c.machine_id, ${POOL_CHOICE}) AS "machineId"
+				FROM machine_choices c LEFT JOIN machines m ON m.id = c.machine_id
+				WHERE c.pool OR m.revoked_at IS NULL AND m.id IS NOT NULL
 			`;
 			return rows.map(row => ({ ...row }));
 		});
@@ -304,6 +306,15 @@ export class PostgresMachineStore implements MachineStore {
 				`;
 				return;
 			}
+			if (choice.machineId === POOL_CHOICE) {
+				await this.sql`
+					INSERT INTO machine_choices (channel_id, user_id, machine_id, pool, chosen_at)
+					VALUES (${choice.channelId}, ${choice.userId}, NULL, true, ${now})
+					ON CONFLICT (channel_id, user_id)
+					DO UPDATE SET machine_id = NULL, pool = true, chosen_at = EXCLUDED.chosen_at
+				`;
+				return;
+			}
 			// The person's own unrevoked machine, or one its owner shares with teammates; anything
 			// else is missing.
 			let inserted = await this.sql<{ machineId: string }[]>`
@@ -312,7 +323,7 @@ export class PostgresMachineStore implements MachineStore {
 				WHERE id = ${choice.machineId} AND (user_id = ${choice.userId} OR shared)
 					AND revoked_at IS NULL
 				ON CONFLICT (channel_id, user_id)
-				DO UPDATE SET machine_id = EXCLUDED.machine_id, chosen_at = EXCLUDED.chosen_at
+				DO UPDATE SET machine_id = EXCLUDED.machine_id, pool = false, chosen_at = EXCLUDED.chosen_at
 				RETURNING machine_id AS "machineId"
 			`;
 			if (!inserted.length) throw missing(`machine ${choice.machineId} is not the person's`);
@@ -321,9 +332,9 @@ export class PostgresMachineStore implements MachineStore {
 	favorites() {
 		return this.run("list favorite machines", async () => {
 			let rows = await this.sql<MachineFavorite[]>`
-				SELECT f.user_id AS "userId", f.machine_id AS "machineId"
-				FROM machine_favorites f JOIN machines m ON m.id = f.machine_id
-				WHERE m.revoked_at IS NULL
+				SELECT f.user_id AS "userId", coalesce(f.machine_id, ${POOL_CHOICE}) AS "machineId"
+				FROM machine_favorites f LEFT JOIN machines m ON m.id = f.machine_id
+				WHERE f.pool OR m.revoked_at IS NULL AND m.id IS NOT NULL
 			`;
 			return rows.map(row => ({ ...row }));
 		});
@@ -332,6 +343,15 @@ export class PostgresMachineStore implements MachineStore {
 		return this.run("choose a favorite machine", async () => {
 			if (!favorite.machineId) {
 				await this.sql`DELETE FROM machine_favorites WHERE user_id = ${favorite.userId}`;
+				return;
+			}
+			if (favorite.machineId === POOL_CHOICE) {
+				await this.sql`
+					INSERT INTO machine_favorites (user_id, machine_id, pool, chosen_at)
+					VALUES (${favorite.userId}, NULL, true, ${now})
+					ON CONFLICT (user_id)
+					DO UPDATE SET machine_id = NULL, pool = true, chosen_at = EXCLUDED.chosen_at
+				`;
 				return;
 			}
 			// The person's own unrevoked machine, or one its owner shares with teammates; anything
@@ -343,7 +363,7 @@ export class PostgresMachineStore implements MachineStore {
 					AND revoked_at IS NULL
 				FOR SHARE
 				ON CONFLICT (user_id)
-				DO UPDATE SET machine_id = EXCLUDED.machine_id, chosen_at = EXCLUDED.chosen_at
+				DO UPDATE SET machine_id = EXCLUDED.machine_id, pool = false, chosen_at = EXCLUDED.chosen_at
 				RETURNING machine_id AS "machineId"
 			`;
 			if (!inserted.length) throw missing(`machine ${favorite.machineId} is not the person's`);
