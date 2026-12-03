@@ -1163,7 +1163,8 @@ export async function connect(args: string[], injected: Injected = {}) {
 					output,
 					...(dispatched ? { planners: dispatched } : {}),
 					limits,
-					builds: () => pool.builds().count,
+					// Never into room a microVM it couldn't end still holds.
+					builds: () => Math.max(0, pool.builds().count - pool.held().builds),
 					draining: () => drainingSince !== undefined,
 					poke: poke => void (pokePolls = poke),
 					run: (api, kind, claim) => {

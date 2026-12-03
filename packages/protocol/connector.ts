@@ -193,6 +193,12 @@ export const CONNECTOR_AGENT_SIZES_HEADER = "chopin-connector-agent-sizes";
  * time, which is what Chopin holds it to.
  */
 export const CONNECTOR_BUILDS_HEADER = "chopin-connector-builds";
+/**
+ * What the connector still holds beyond the launches Chopin knows run there, such as a microVM it
+ * couldn't end: `<builds>,<planners>,<memory MiB>`. Chopin admits nothing into that room. Sent only
+ * when something is held.
+ */
+export const CONNECTOR_HELD_HEADER = "chopin-connector-held";
 
 /**
  * Why a connector can't hold its agents to the machine's limits together, each as a clause that
@@ -262,7 +268,14 @@ export type AppliedResources = Limits & {
 	uncapped?: UncappedReason;
 	sizes?: Record<AgentKind, AgentSize>;
 	builds?: number;
+	/** What it still holds beyond the launches it runs (see `CONNECTOR_HELD_HEADER`). */
+	held?: HeldResources;
 };
+/**
+ * Room a connector still holds beyond the launches it runs: builds and Planners it couldn't end, and
+ * the memory they boot with, in MiB.
+ */
+export type HeldResources = { builds: number; planners: number; memoryMib: number };
 /** What a connector reports of its machine's resources: its size, and what it applies. */
 export type ResourcesReport = { host: HostSize; applied?: AppliedResources };
 
@@ -493,12 +506,27 @@ export function parseResourcesReport(
 	let sizes = applied && agentSizes(header(CONNECTOR_AGENT_SIZES_HEADER));
 	let builds = count(header(CONNECTOR_BUILDS_HEADER));
 	let runs = applied && builds !== undefined && builds <= BUILDS_MAX ? builds : undefined;
+	let held = applied && heldResources(header(CONNECTOR_HELD_HEADER));
 	return {
 		host,
 		...(applied
-			? { applied: { ...applied, ...(sizes ? { sizes } : {}), ...(runs ? { builds: runs } : {}) } }
+			? {
+				applied: {
+					...applied,
+					...(sizes ? { sizes } : {}),
+					...(runs ? { builds: runs } : {}),
+					...(held ? { held } : {}),
+				},
+			}
 			: {}),
 	};
+}
+
+/** What `CONNECTOR_HELD_HEADER` says is held, or undefined where it holds nothing or is malformed. */
+function heldResources(value: string | undefined): HeldResources | undefined {
+	if (!value || !/^\d{1,8},\d{1,8},\d{1,8}$/.test(value)) return undefined;
+	let [builds, planners, memoryMib] = value.split(",").map(Number) as [number, number, number];
+	return builds || planners || memoryMib ? { builds, planners, memoryMib } : undefined;
 }
 
 /** The sizes in `CONNECTOR_AGENT_SIZES_HEADER`, or undefined where it isn't one of them each. */
@@ -543,6 +571,16 @@ export function resourcesHeaders(report: ResourcesReport): Record<string, string
 			}
 			: {}),
 		...(applied?.builds ? { [CONNECTOR_BUILDS_HEADER]: String(applied.builds) } : {}),
+		...(applied?.held
+				&& (applied.held.builds || applied.held.planners || applied.held.memoryMib)
+			? {
+				[CONNECTOR_HELD_HEADER]: [
+					applied.held.builds,
+					applied.held.planners,
+					applied.held.memoryMib,
+				].join(","),
+			}
+			: {}),
 	};
 }
 
