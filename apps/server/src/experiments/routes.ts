@@ -21,6 +21,7 @@ import { canonical as canonicalReport } from "../mcp/create";
 import { parse } from "@chopin/dialect";
 import {
 	AGENT_KINDS,
+	AGENT_MEMORY_RESERVE_MIB,
 	AGENT_SIZES,
 	agentSizeFits,
 	BUILDS_MAX,
@@ -44,6 +45,7 @@ import {
 	parseCapabilities,
 	parseResourcesReport,
 	parseSandboxReport,
+	POOL_CHOICE,
 	runsAgentsApart,
 	SANDBOX_TEXT_LIMIT,
 } from "@chopin/protocol/connector";
@@ -75,6 +77,7 @@ import {
 	checkoutOf,
 	connectionOwner,
 	Connections,
+	isPool,
 	NVX_PROTOCOL,
 	NVX_RELEASE,
 	POOL_LOGIN,
@@ -85,7 +88,9 @@ import {
 import { under } from "./fair-share";
 import type { Caps } from "./fair-share";
 import { launchRepository, withRepositoryReader } from "./launch-reader";
-import { checkedNeeds, lacking } from "./needs";
+import { checkedNeeds, lacking, poolNeeds } from "./needs";
+import { PoolQueue } from "./pool-queue";
+import type { PoolItem } from "./pool-queue";
 import { launchGitHubToken, machineGitHubToken } from "./machine-github";
 import type { Admitted, GitHubIdentity, LaunchRun, PlannerHolder } from "./machine-github";
 import { issuedTokens } from "./issued-tokens";
@@ -98,7 +103,7 @@ import type { HostedCaller } from "../mcp/hosted";
 import type { GitHubApp } from "../github/app";
 import type { About, Connection } from "./connections";
 import type { Source } from "@chopin/experiment";
-import type { PlanSource } from "@chopin/protocol/implementation";
+import type { BuildRequest, PlanSource } from "@chopin/protocol/implementation";
 import { PairingKeys } from "./pairing-keys";
 import { REPOSITORY_LOGIN } from "../machine-store/names";
 import { MachineStoreRefusal } from "../machine-store/server";
@@ -162,6 +167,8 @@ type Options = {
 	plannerStatus?: (documentId: string) => void;
 	/** What one person may run at once on a machine that isn't theirs; no cap unless set. */
 	caps?: Caps;
+	/** POOL_DEFAULT_NEEDS: what a pool launch needs of its OS when its document names none. */
+	poolDefaultNeeds?: string[];
 };
 
 /**
@@ -178,6 +185,24 @@ export type MachineWork = {
 	document?: { id: string; title: string; url: string };
 	waiting?: number;
 };
+
+/**
+ * What a connector holds of its own pool that Chopin didn't place there (a session it couldn't end,
+ * a copy being stopped), which leaves that much less room.
+ */
+type HeldResources = { held?: { builds?: number; planners?: number; memoryMib?: number } };
+
+/**
+ * Why no pool machine can take a launch whose document needs `needs`: it lacks `missing` (or has
+ * them only apart from each other), and how to go on.
+ */
+export function noCapableMessage(needs: readonly string[], missing: readonly string[]) {
+	let named = (labels: readonly string[]) => labels.join(" and ");
+	let extra = needs.filter(need => !missing.includes(need));
+	return `No pool machine has ${named(missing)}${extra.length ? ` for ${named(extra)}` : ""}. `
+		+ "Remove what this document doesn't need from its needs, or ask an operator for a machine "
+		+ "that has it.";
+}
 
 /** What a one-time pool pairing key and a pool status token start with. */
 export const POOL_KEY_PREFIX = "chopin_pk_";
@@ -651,6 +676,67 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		},
 		error => console.error("chopin: could not read the pool's caps -", error),
 	);
+	/**
+	 * The pool, as the place a launch is asked for until a pool machine admits it: no machine, so
+	 * nothing is offered to it and nothing reads GitHub as it.
+	 */
+	let poolPlace: Connection = {
+		id: POOL_CHOICE,
+		owner: POOL_OWNER,
+		login: POOL_LOGIN,
+		machineId: POOL_CHOICE,
+		label: POOL_LOGIN,
+		checkouts: [],
+		anyRepository: true,
+		expiresAt: Number.MAX_SAFE_INTEGER,
+		about: { guests: true },
+	};
+	/** Every pool machine's Planners, builds and investigations in one line (`PoolQueue`). */
+	let poolQueue = new PoolQueue({
+		room: (machineId, item, admitted) => poolRoom(machineId, item, admitted),
+		live: machineId =>
+			connections.machine(machineId).some(value => isPool(value) && takesGuests(value)),
+		capabilities: machineId => connections.newest(machineId)?.about?.capabilities,
+	}, userId => poolCaps.get(userId) ?? connections.caps);
+	/**
+	 * Whether a pool machine has room for `item` beside what it was admitted, as its connector
+	 * reports its own pool, less what it holds that Chopin didn't place there (`held`): an
+	 * investigation runs alone; a build takes one of its build slots; and every launch takes its
+	 * agent's memory and the reserve beside it within the machine's memory limit. The connector's
+	 * own admission still decides last.
+	 */
+	function poolRoom(machineId: string, item: PoolItem, admitted: readonly PoolItem[]) {
+		let applied = connections.newest(machineId)?.about?.resources?.applied;
+		let held = (applied as HeldResources | undefined)?.held;
+		let runs = admitted.filter(value => value.kind === "run");
+		if (item.kind === "run") {
+			if (item.alone ? runs.length > 0 : runs.some(value => value.alone)) return false;
+			if (!item.alone && runs.length + (held?.builds ?? 0) >= connections.capacity(machineId)) {
+				return false;
+			}
+		}
+		// A connector from before resources sizes nothing: one Planner and its build slots.
+		if (!applied) return item.kind === "run" || !admitted.some(value => value.kind === "planner");
+		let memory = (value: PoolItem) =>
+			(value.kind === "planner" ? applied.sizes?.planner : applied.sizes?.build)?.memoryMib
+				?? applied.agentMemoryMib;
+		let used = admitted.reduce((sum, value) => sum + memory(value) + AGENT_MEMORY_RESERVE_MIB, 0);
+		return used + (held?.memoryMib ?? 0) + memory(item) + AGENT_MEMORY_RESERVE_MIB
+			<= applied.memoryMib;
+	}
+	/** A build of a document as the pool's line holds it. */
+	async function buildItem(build: BuildRequest, documentId: string): Promise<PoolItem> {
+		let channel = await auth.storage.channels.get(documentId);
+		return {
+			id: build.id,
+			kind: "run",
+			userId: build.user,
+			documentId,
+			repositoryId: build.repositoryId,
+			at: Date.parse(build.createdAt),
+			needs: needsOnPool(channel?.needs),
+		};
+	}
 	/** What every refusal, the Machines page and `chopin update` name: never a release too old. */
 	let recommended = releaseToInstall(options.connectorVersion);
 	/**
@@ -812,6 +898,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	async function mayTake(connection: Connection, person: string, documentId: string) {
 		if (connection.owner === person) return true;
+		// A pool machine takes the work the pool admitted to it, while it takes guest launches and
+		// has what the work needs.
+		if (isPool(connection)) return takesGuests(connection) && await covers(connection, documentId);
 		return !!connection.shared && takesGuests(connection)
 			&& (connections.chosen(documentId, person) ?? connections.favorite(person))
 				=== connection.machineId
@@ -821,7 +910,42 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/** Whether a connection's machine has every capability a document needs. */
 	async function covers(connection: Connection, documentId: string) {
 		let channel = await auth.storage.channels.get(documentId);
-		return !!channel && !lacking(connection.about?.capabilities, channel.needs ?? []).length;
+		let needs = isPool(connection) ? needsOnPool(channel?.needs) : channel?.needs ?? [];
+		return !!channel && !lacking(connection.about?.capabilities, needs).length;
+	}
+	/** What a pool launch of a document with `needs` needs: theirs and the pool's default OS. */
+	function needsOnPool(needs: readonly string[] | undefined) {
+		return poolNeeds(needs, options.poolDefaultNeeds);
+	}
+	/**
+	 * Whether the work `owner` asks for on a document goes to the pool: they chose the pool for it,
+	 * or made the pool their favorite and chose no machine, or they chose none and have no machine
+	 * connected that takes it, of their own or the teammate's they favor (D2).
+	 */
+	function toPool(owner: string, repositoryId: string, documentId: string) {
+		let chosen = connections.chosen(documentId, owner);
+		if (chosen) return chosen === POOL_CHOICE;
+		if (connections.favorite(owner) === POOL_CHOICE) return true;
+		return !connections.candidates(repositoryId, owner, documentId).length
+			&& !connections.favoriteShared(repositoryId, owner, documentId).length;
+	}
+	/**
+	 * The pool for a document's launch, when a pool machine that is paired has every capability it
+	 * needs, connected or not, so it waits there for one; else refused up front with
+	 * `no-capable-machine`, naming what no pool machine has. None where there is no pool at all and
+	 * the person didn't ask for it (`quiet`): they have no machine anywhere.
+	 */
+	async function poolFor(documentId: string, quiet: boolean): Promise<Connection[]> {
+		let machines = await auth.storage.machines.pool();
+		if (!machines.length && quiet) return [];
+		let channel = await auth.storage.channels.get(documentId);
+		if (!channel) fail("not-found");
+		let needs = needsOnPool(channel.needs);
+		if (machines.some(machine => !lacking(machine.capabilities, needs).length)) return [poolPlace];
+		let missing = needs.filter(need =>
+			!machines.some(machine => machine.capabilities?.includes(need))
+		);
+		fail("no-capable-machine", noCapableMessage(needs, missing.length ? missing : needs));
 	}
 	/**
 	 * The live connections that may take the work `owner` asks for on a document: their own, and the
@@ -829,6 +953,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * teammate's machine.
 	 */
 	async function takers(owner: string, repositoryId: string, documentId: string) {
+		if (toPool(owner, repositoryId, documentId)) {
+			let chosen = connections.chosen(documentId, owner) ?? connections.favorite(owner);
+			let pool = await poolFor(documentId, chosen !== POOL_CHOICE);
+			if (pool.length) return pool;
+		}
 		let found: Connection[] = [];
 		for (let connection of connections.requested(repositoryId, owner, documentId)) {
 			if (await mayTake(connection, owner, documentId)) found.push(connection);
@@ -1791,7 +1920,96 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		).then(() => plannersMoved(connection.machineId, connection.owner, !!connection.shared)).catch(
 			error => console.error("chopin: could not stop a disconnected machine's Planner -", error),
 		);
+		// A pool machine with no connection left is lost: what the pool admitted there goes back in
+		// its line, or ends saying so.
+		if (isPool(connection) && !connections.machine(connection.machineId).length) {
+			void poolMachineLost(connection.machineId).catch(error =>
+				console.error("chopin: could not hand back a lost pool machine's work -", error)
+			);
+		}
 	};
+	/**
+	 * Admit to a pool machine what it can take now from the pool's line, one item at a time under
+	 * the pool's lock, each bound to it in storage before the next is admitted: a build or an
+	 * investigation moves from the pool to this connection. What no longer waits is let go.
+	 */
+	async function admitPool(connection: Connection) {
+		if (!isPool(connection) || !takesGuests(connection)) return;
+		await connections.locked("pool", async () => {
+			await settlePool();
+			for (
+				let item = poolQueue.admit(connection.machineId);
+				item;
+				item = poolQueue.admit(connection.machineId)
+			) {
+				if (!await bindPool(item, connection)) poolQueue.release(item.id);
+			}
+		});
+	}
+	/** Bind an item the pool admitted to a pool machine's connection; false when it no longer waits. */
+	async function bindPool(item: PoolItem, connection: Connection): Promise<boolean> {
+		if (item.kind === "planner") return false;
+		let investigation = await service.store.get(item.id);
+		if (investigation) {
+			let placed = false;
+			await service.mutate(item.id, value => {
+				if (value.state !== "queued" || value.connectionId !== POOL_CHOICE) return;
+				value.connectionId = connection.id;
+				placed = true;
+			});
+			if (placed) connections.wakeMachine(connection.machineId);
+			return placed;
+		}
+		return !!await options.implementations?.()?.placePool(item.documentId, item.id, connection);
+	}
+	/**
+	 * Let go of what the pool counts but no longer runs or waits: a build or investigation that
+	 * ended, or was stopped while it waited. Every way a launch ends passes here, so none keeps its
+	 * person's cap or its machine's room.
+	 */
+	async function settlePool() {
+		for (let item of [...poolQueue.admitted(), ...poolQueue.waiting()]) {
+			if (item.kind === "planner") continue;
+			let waits = poolQueue.machineOf(item.id) === undefined;
+			let investigation = await service.store.get(item.id);
+			let live = investigation
+				? (waits ? ["queued"] : ["queued", "running", "publishing"]).includes(investigation.state)
+					&& (!waits || investigation.connectionId === POOL_CHOICE)
+				: await options.implementations?.()?.poolBuild(item.documentId, item.id).then(build =>
+					!!build && (!waits || build.state === "queued" && build.connectionId === POOL_CHOICE)
+				);
+			if (!live) poolQueue.release(item.id);
+		}
+	}
+	/**
+	 * A pool machine is gone: what the pool admitted there goes back in its line ahead of what was
+	 * asked for after it, unless it had started, when it ends saying so: a build as `MACHINE_LOST`,
+	 * an investigation as interrupted (as any machine's disconnection ends one).
+	 */
+	async function poolMachineLost(machineId: string) {
+		await connections.locked("pool", async () => {
+			for (let item of poolQueue.machineLost(machineId)) {
+				if (item.kind === "planner") continue;
+				let investigation = await service.store.get(item.id);
+				let requeued = false;
+				if (investigation) {
+					await service.mutate(item.id, value => {
+						if (value.state !== "queued" || value.connectionId === POOL_CHOICE) return;
+						value.connectionId = POOL_CHOICE;
+						requeued = true;
+					});
+				} else {
+					requeued = await options.implementations?.()?.lostPool(
+						item.documentId,
+						item.id,
+						machineId,
+					) === "requeued";
+				}
+				if (requeued) poolQueue.enqueue(item);
+			}
+		});
+		connections.wakePool();
+	}
 	async function mutationAllowed(id: string) {
 		if (options.canMutate && !await options.canMutate(id)) fail("document-locked");
 	}
@@ -3925,7 +4143,20 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				?? await sourceFor(connection, channel.id, undefined, session.user.id),
 			context: `Document revision ${context.revision}\n${context.source}`,
 		});
-		connections.use(params.id, connection.id);
+		// On the pool it waits in the pool's line until a pool machine admits it.
+		if (connection === poolPlace) {
+			poolQueue.enqueue({
+				id: result.id,
+				kind: "run",
+				userId: session.user.id,
+				documentId: params.id,
+				repositoryId: channel.repositoryId,
+				at: Date.now(),
+				needs: needsOnPool(channel.needs),
+				alone: true,
+			});
+			connections.wakePool();
+		} else connections.use(params.id, connection.id);
 		return json(publicInvestigation(result));
 	});
 	route("POST", "/api/documents/:id/experiments/:experiment/retry", async (request, params) => {
@@ -4083,9 +4314,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (found.grant.run) {
 			await target(caller, found.connection, found.grant.run.documentId)
 				.catch(error => refused(error));
-		} else if (!single) {
+		} else if (!single && !isPool(found.connection)) {
 			// Its authorization is still renewed and its owner still admitted, as a repository check
-			// would, without asking GitHub about any repository.
+			// would, without asking GitHub about any repository. A pool machine has neither.
 			await caller.use(async () => {}).catch(error => refused(error));
 		}
 		if (!connections.get(found.connection.id)) fail("connection-unavailable");
@@ -4101,6 +4332,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * serves.
 	 */
 	async function target(caller: Caller, connection: Connection, documentId: string) {
+		// A pool machine reads GitHub as nobody: it reaches only what the pool placed on it, for
+		// people whose access was checked when they asked and is checked again at each token.
+		if (isPool(connection)) {
+			let channel = await auth.storage.channels.get(documentId);
+			if (!channel) fail("not-found");
+			if (channel.archivedAt) fail("document-archived");
+			return channel;
+		}
 		let { channel } = await documentAccess(caller, documentId, true);
 		if (!serves(connection, channel.repositoryId)) fail("repository-forbidden");
 		return channel;
@@ -4395,6 +4634,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				value = { ...control ?? { waiting: true }, ...told(connection, machine) };
 			} else if (name === "wait_for_work") {
 				let queued = async () => {
+					// A pool machine first takes from the pool's line what it can.
+					await admitPool(connection);
 					let poll = await implementation!.poll(connection);
 					// A build in an archived document is never offered; the sweep ends it.
 					for (let offered of poll.offers) {
@@ -4809,5 +5050,24 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		 */
 		runLive: async (runId: string, documentId: string | undefined) =>
 			(await launchRun(runId, documentId)) !== undefined,
+		/** The pool's line, as builds wait in it and run on pool machines (`tasks`). */
+		pool: {
+			/** A build asked for on the pool waits in its line: its place there. */
+			async asked(build: BuildRequest, documentId: string) {
+				let { position } = poolQueue.enqueue(await buildItem(build, documentId));
+				connections.wakePool();
+				return position;
+			},
+			/** A build the sweep finds waiting in the pool's line keeps its place, or takes it back. */
+			async waiting(build: BuildRequest, documentId: string) {
+				poolQueue.enqueue(await buildItem(build, documentId));
+			},
+			/** A build the sweep finds on a pool machine counts there, as after a restart. */
+			async running(build: BuildRequest, documentId: string) {
+				if (build.machineId) poolQueue.adopt(await buildItem(build, documentId), build.machineId);
+			},
+			/** Where a waiting pool launch stands in the pool's line, from 1. */
+			position: (id: string) => poolQueue.position(id),
+		},
 	};
 }

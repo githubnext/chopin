@@ -4128,6 +4128,7 @@ experiments = registerExperimentRoutes(router, hostedAuth, {
 	implementations: () => implementations,
 	connectorVersion: config.connectorVersion,
 	caps: config.caps,
+	poolDefaultNeeds: config.poolDefaultNeeds,
 	lease() {
 		if (!writerLease.held) throw new Error("storage writer lease is unavailable");
 		return writerLease.held;
@@ -4482,6 +4483,7 @@ implementations = registerImplementationRoutes(router, hostedAuth, {
 	refuseOffline: experiments.refuseOffline,
 	takers: experiments.takers,
 	mayTake: experiments.mayTake,
+	pool: experiments.pool,
 	identity: experiments.identity,
 	machineChoices: experiments.machineChoices,
 	sourceFor: experiments.sourceFor,

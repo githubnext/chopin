@@ -245,7 +245,8 @@ type BuildInput = {
 	user: string;
 	machineOwner?: string;
 	connectionId: string;
-	machineId: string;
+	/** None while it waits in the pool's line for a pool machine. */
+	machineId?: string;
 	machineService?: true;
 	repositoryId: string;
 	checkout: CheckoutContext;
@@ -667,6 +668,42 @@ export function rebindBuild(
 			...build,
 			connectionId: to,
 			expiresAt: Math.max(build.expiresAt, Date.now() + 60_000),
+		}];
+		try {
+			await persistExclusive(plan, true);
+		} catch (error) {
+			plan.builds = previous;
+			throw error;
+		}
+		announceImplementation(plan);
+		return true;
+	});
+}
+
+/**
+ * Move a queued build, not claimed yet, between the pool and one of its machines: to the
+ * connection of the pool machine that admitted it, or back to the pool (`POOL_CHOICE`, with no
+ * machine) when that machine was lost before claiming it. False when the build isn't queued on
+ * `from` any more.
+ */
+export function placeBuild(
+	plan: Plan,
+	id: string,
+	from: string,
+	to: { connectionId: string; machineId?: string },
+): Promise<boolean> {
+	return exclusive(plan, async () => {
+		let build = plan.builds.at(-1);
+		if (!build || build.id !== id || build.connectionId !== from || build.state !== "queued") {
+			return false;
+		}
+		let previous = plan.builds;
+		let { machineId: _machine, ...rest } = build;
+		plan.builds = [...previous.slice(0, -1), {
+			...rest,
+			connectionId: to.connectionId,
+			...(to.machineId ? { machineId: to.machineId } : {}),
+			expiresAt: Date.now() + 90_000,
 		}];
 		try {
 			await persistExclusive(plan, true);

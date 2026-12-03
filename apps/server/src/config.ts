@@ -12,6 +12,8 @@ import { delimiter, join } from "node:path";
 import { loadAuth } from "./auth/config";
 import { machineStoreConfig } from "./machine-store/config";
 import { setupAgents } from "./setup-agents";
+import { CAPABILITY_LABEL } from "@chopin/protocol/connector";
+import { POOL_DEFAULT_NEEDS } from "./experiments/needs";
 import type { Caps } from "./experiments/fair-share";
 import { DEFAULT_COPILOT_MODEL } from "./harness/copilot-sdk/model";
 import {
@@ -113,6 +115,12 @@ export type Config = {
 	 * teammate's shared machine). Unset: no cap.
 	 */
 	caps: Caps;
+	/**
+	 * POOL_DEFAULT_NEEDS: capability labels, separated by commas, a pool launch needs of a kind its
+	 * document names none of (`os:linux` by default): a launch goes to a Windows pool machine only
+	 * when its document needs `os:windows`.
+	 */
+	poolDefaultNeeds: string[];
 	/** CHOPIN_SETUP_AGENTS: setups the Machines page offers before the built-in agents. */
 	setupAgents: SetupAgent[];
 	/** Let the editor's local agent prototype uncertain passages before the first build. */
@@ -281,7 +289,17 @@ function handover(): Handover {
 	};
 }
 
-/** A duration setting, in whole milliseconds from 1 second to `max`, 10 minutes by default. */
+/** Capability labels separated by commas, or `fallback` when unset. */
+function labels(name: string, fallback: string[]): string[] {
+	let raw = process.env[name];
+	if (raw === undefined) return fallback;
+	let values = raw.split(",").map(value => value.trim()).filter(Boolean);
+	if (values.some(value => !CAPABILITY_LABEL.test(value))) {
+		throw new Error(`${name} must be capability labels separated by commas, such as os:linux`);
+	}
+	return values;
+}
+
 /** A cap from a whole number from 1 to 100 in `name`, as `key`; none when unset. */
 function counted<K extends keyof Caps>(name: string, key: K): Caps {
 	let raw = process.env[name];
@@ -298,6 +316,7 @@ function count(name: string, raw: string): number {
 	return value;
 }
 
+/** A duration setting, in whole milliseconds from 1 second to `max`, 10 minutes by default. */
 function milliseconds(name: string, fallback: number, max = 600_000): number {
 	let raw = process.env[name];
 	if (raw === undefined) return fallback;
@@ -476,6 +495,7 @@ export function load(): Config {
 			...counted("POOL_PLANNERS_PER_USER", "planners"),
 			...counted("POOL_RUNS_PER_USER", "runs"),
 		},
+		poolDefaultNeeds: labels("POOL_DEFAULT_NEEDS", POOL_DEFAULT_NEEDS),
 		setupAgents: setupAgents(process.env.CHOPIN_SETUP_AGENTS),
 		liveSpikes,
 		liveSpikesRegexJudge,

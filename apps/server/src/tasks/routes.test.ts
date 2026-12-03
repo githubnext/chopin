@@ -18,6 +18,11 @@ import { checkoutOf, serves } from "../experiments/connections";
 import { ExperimentError } from "@chopin/experiment";
 import { ARCHIVED, DISCONNECTED, MACHINE_GONE } from "./connector";
 import { testLease } from "../storage/contract-support";
+import { POOL_OWNER } from "../experiments/connections";
+import { noCapableMessage } from "../experiments/routes";
+import { MACHINE_LOST } from "./build-reasons";
+import { CONNECTOR_CAPABILITIES_HEADER, POOL_CHOICE } from "@chopin/protocol/connector";
+import type { GitHubApp } from "../github/app";
 import { machineUser } from "../storage/model";
 import { PROVIDER_SECRETS, providerWordsWithSecrets } from "../chat/provider-secrets.test-fixtures";
 import type { GitHub } from "../github/client";
@@ -305,6 +310,8 @@ async function setup(
 		github?: { commits: Set<string> };
 		planStateMarked?: (channelId: string, state: PlanState) => void;
 		planStateChecking?: (channelId: string, revision: number) => boolean;
+		/** The GitHub App, which reads a repository for the pool. */
+		app?: GitHubApp;
 	} = {},
 ) {
 	let context = await openPlan("# Launcher plan\n");
@@ -400,6 +407,7 @@ async function setup(
 			changed: () => {},
 			context: async () => ({ source: "# Launcher plan", revision: 0 }),
 			implementations: () => implementations,
+			...(options.app ? { app: options.app } : {}),
 		});
 		experiments = current;
 		implementations = registerImplementationRoutes(router, auth, {
@@ -411,6 +419,7 @@ async function setup(
 			refuseOffline: current.refuseOffline,
 			takers: current.takers,
 			mayTake: current.mayTake,
+			pool: current.pool,
 			machineChoices: current.machineChoices,
 			sourceFor: options.github ? current.sourceFor : async (
 				connection,
@@ -4325,6 +4334,122 @@ async function shared(
 	return { mine, theirs, choose, owner };
 }
 let review = { planRevision: 0, graphVersion: 1, graphRevision: 1 };
+
+/** The GitHub App, installed on every repository, minting a reader of one for the pool. */
+let readerApp = {
+	installation: async () => ({ id: 1, suspended: false, permissions: { contents: "read" } }),
+	token: async () => ({ token: "reader", expiresAt: Date.now() + 3_600_000, permissions: {} }),
+} as unknown as GitHubApp;
+
+test("Build goes to the pool for someone with no machine, and a pool machine runs it as a guest launch", async () => {
+	let context = await setup({ github: { commits: new Set() }, app: readerApp });
+	try {
+		// A pool machine nobody owns, connected; the person has no machine of their own.
+		let { token } = await context.auth.machines.pairPool("pool-1");
+		let pool = await (await context.call(
+			"/api/connector/connections",
+			{ label: "pool-1", checkouts: [] },
+			token,
+			undefined,
+			undefined,
+			undefined,
+			{ [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64" },
+		)).json();
+		let built = await (await context.call(context.path, review)).json();
+		expect(built).toMatchObject({
+			user: "U_test",
+			machineOwner: POOL_OWNER,
+			connectionId: POOL_CHOICE,
+			state: "queued",
+		});
+		expect(built.machineId).toBeUndefined();
+		let snapshot = await (await context.call(context.path)).json();
+		expect(snapshot.buildMachines[built.id]).toMatchObject({ label: "Chopin pool" });
+		// The pool machine's poll admits it there, offers it, and its claim says whose it is.
+		expect(await tool(context, pool.token, "wait_for_work")).toEqual({
+			id: built.id,
+			kind: "implementation",
+			documentId: context.plan.id,
+		});
+		expect(context.plan.builds.at(-1)).toMatchObject({
+			connectionId: pool.connection.id,
+			machineId: pool.machine,
+		});
+		let claim = await tool(context, pool.token, "claim_implementation_build", { id: built.id });
+		expect(claim.build).toMatchObject({ state: "starting", user: "U_test" });
+		expect(claim.guest).toBe(true);
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
+/** A pool machine, paired and connected, that has os:linux and `more`. */
+async function poolMachine(context: Awaited<ReturnType<typeof setup>>, label: string, more = "") {
+	let { token, machine } = await context.auth.machines.pairPool(label);
+	let opened = await (await context.call(
+		"/api/connector/connections",
+		{ label, checkouts: [] },
+		token,
+		undefined,
+		undefined,
+		undefined,
+		{ [CONNECTOR_CAPABILITIES_HEADER]: `os:linux,arch:x64${more ? `,${more}` : ""}` },
+	)).json();
+	return { id: machine.id, token: opened.token as string, connectionId: opened.connection.id };
+}
+
+/** Wait for the document's latest build to be as `done` says, as Chopin settles it meanwhile. */
+async function settled(
+	context: Awaited<ReturnType<typeof setup>>,
+	done: (build: Record<string, unknown>) => boolean,
+) {
+	for (let tries = 0; tries < 100 && !done(context.plan.builds.at(-1)!); tries++) {
+		await Bun.sleep(10);
+	}
+	return context.plan.builds.at(-1)!;
+}
+
+test("a pool machine that is lost hands back the build it hadn't claimed, and ends one it ran", async () => {
+	let context = await setup({ github: { commits: new Set() }, app: readerApp });
+	try {
+		let first = await poolMachine(context, "pool-1");
+		let built = await (await context.call(context.path, review)).json();
+		expect((await tool(context, first.token, "wait_for_work")).id).toBe(built.id);
+		// Lost before its connector claimed it: it goes back in the pool's line, for any machine.
+		context.experiments.connections.revoke(first.connectionId);
+		let back = await settled(context, build => build.connectionId === POOL_CHOICE);
+		expect(back).toMatchObject({ id: built.id, state: "queued", connectionId: POOL_CHOICE });
+		expect(back.machineId).toBeUndefined();
+		let second = await poolMachine(context, "pool-2");
+		expect((await tool(context, second.token, "wait_for_work")).id).toBe(built.id);
+		await tool(context, second.token, "claim_implementation_build", { id: built.id });
+		// Lost while running it: it ends saying so, never silently.
+		context.experiments.connections.revoke(second.connectionId);
+		let ended = await settled(context, build => build.state === "failed");
+		expect(ended).toMatchObject({ id: built.id, state: "failed", error: MACHINE_LOST });
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
+test("a build no pool machine could take is refused up front, naming what none has", async () => {
+	let context = await setup({ github: { commits: new Set() }, app: readerApp });
+	try {
+		await poolMachine(context, "pool-1");
+		await context.storage.channels.setNeeds({ id: context.plan.id, needs: ["tool:verus"] });
+		let refused = await context.call(context.path, review);
+		expect(refused.status).toBe(409);
+		expect(await refused.json()).toEqual({
+			error: "no-capable-machine",
+			message: noCapableMessage(["tool:verus", "os:linux"], ["tool:verus"]),
+		});
+		// A machine that has it, even while it is away, lets the build wait for it.
+		await poolMachine(context, "pool-verus", "tool:verus");
+		expect((await (await context.call(context.path, review)).json()).state).toBe("queued");
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
 
 test("the owner of a shared machine sees what runs on it, and for whom", async () => {
 	let context = await setup();

@@ -439,6 +439,12 @@ export class Connections {
 				- Number(this.#favorites.get(a.owner) === a.machineId)
 			);
 	}
+	/** Live connections of pool machines. */
+	pooled() {
+		return [...this.#connections.values()].filter(value =>
+			isPool(value) && value.expiresAt > this.now()
+		);
+	}
 	/** Live connections of one paired machine. */
 	machine(machineId: string) {
 		return [...this.#connections.values()].filter(value =>
@@ -1062,6 +1068,13 @@ export class Connections {
 	wakeMachine(machineId: string) {
 		this.#machineWakes.set(machineId, this.machineWakes(machineId) + 1);
 		for (let resolve of this.#waiters.get(machineKey(machineId)) ?? []) resolve();
+	}
+	/** The pool's line changed: every pool machine's polls are woken to admit what they can. */
+	wakePool() {
+		let machines = new Set(
+			[...this.#connections.values()].filter(isPool).map(value => value.machineId),
+		);
+		for (let machineId of machines) this.wakeMachine(machineId);
 	}
 	/**
 	 * How many times a machine's polls have been woken, read before a poll reads the machine: a

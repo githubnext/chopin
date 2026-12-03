@@ -11,6 +11,10 @@ export const UNRESPONSIVE = chopinWords("Your local agent stopped responding.");
 export const MACHINE_GONE = chopinWords(
 	"The machine this build waited for was disconnected from Chopin.",
 );
+/** A build a pool machine was running when it stopped: it may have pushed commits already. */
+export const MACHINE_LOST = chopinWords(
+	"The machine running this build stopped. Its branch may have commits; press Retry to continue.",
+);
 /** A queued build whose document was archived before it started. */
 export const ARCHIVED = chopinWords("The document was archived before this build started.");
 /** A queued build on a teammate's shared machine that stopped taking it. */
@@ -33,6 +37,7 @@ export const BUILD_REASONS: readonly RegExp[] = [
 		DISCONNECTED,
 		UNRESPONSIVE,
 		MACHINE_GONE,
+		MACHINE_LOST,
 		ARCHIVED,
 		WITHDRAWN,
 		STOPPED_IN_CHOPIN,
