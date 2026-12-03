@@ -77,6 +77,7 @@ A paired machine runs up to its configured **Builds at once** count (default **A
 - **Exclusivity with investigations and prototypes:** A machine runs an investigation or prototype only while zero build slots are occupied, and queues builds until it finishes.
 - **Lowering the limit:** Reducing **Builds at once** never stops a running build; excess unclaimed builds wait at the head of the queue.
 - **Wire protocol:** Connectors report concurrency in `chopin-connector-builds` (defaulting to `1` for older connectors; see [Machine resources](self-hosting.md#machine-resources)). `wait_for_work` offers a build once it holds a slot (`{ id, kind: "implementation", documentId }`), and multi-build connectors pass that `documentId` to `claim_implementation_build`. Idempotent re-claims for an already-starting build return the same claim; archived documents or lost push access end the build and free its slot.
+- **Teammates' builds (guest launches):** A build or investigation someone asks for on a machine that isn't theirs is a guest launch, and its claim answer says `guest: true`. Chopin places one only on a connector that sends `chopin-connector-guests: 1` on every request, which says it runs a guest launch apart from everything of the machine's owner's. A connector that sends `chopin-connector-draining: 1` takes no new build or investigation from anyone until it stops sending it.
 
 ## How long a build runs
 
