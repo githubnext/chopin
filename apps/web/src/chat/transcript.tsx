@@ -1413,10 +1413,11 @@ export let Transcript = memo(function Transcript(
 	// A size React changes near the top (rows, cards, the work row, the loader) can move the message
 	// noted there with no scroll, and a layout some task asks for can draw it before the observer
 	// answers: it is noted again as each commit is laid out, so the next scroll event, the browser's
-	// own included, compares against where it is now. Far from the top nothing is read.
+	// own included, compares against where it is now. Far from the top, or with no older page to read,
+	// nothing is read.
 	useLayoutEffect(() => {
 		let element = scroller.current;
-		if (element && noted.current && lastTop.current <= OLDER_MARGIN_PX) {
+		if (older && element && noted.current && lastTop.current <= OLDER_MARGIN_PX) {
 			noted.current = readingPlace(element);
 		}
 	});

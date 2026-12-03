@@ -274,6 +274,31 @@ test("Show in chat after the reader read a page at the top and went back down sh
 	expect(await inPane(chat, "message-610")).toBe(true);
 });
 
+test("with reduced motion, Home from the newest line after a jump to the top reads one page", async ({ join, page, seed }) => {
+	await page.emulateMedia({ reducedMotion: "reduce" });
+	let entries = transcript(1000);
+	let cited = entries.find(entry => entry.id === "message-800")!;
+	let { chat, gate } = await opened(page, join, seed, entries, cited);
+	await showInChat(page, cited);
+	await expect(chat.locator('[data-chat-message-id="message-800"]')).toHaveAttribute(
+		"data-source-exact",
+		"true",
+	);
+	await settled(chat);
+	await chat.locator(".chat-split-main [data-chat-scroll]").focus();
+	await page.keyboard.press("End");
+	await expect.poll(() => inPane(chat, "message-999")).toBe(true);
+	await settled(chat);
+	expect(gate.asks()).toBe(0);
+	// One press, however the browser moves for it.
+	await page.keyboard.press("Home");
+	await expect.poll(() => gate.asks()).toBe(1);
+	await expect.poll(async () => (await shown(chat)).length).toBe(400);
+	await settled(chat);
+	await page.waitForTimeout(1_000);
+	expect(gate.asks()).toBe(1);
+});
+
 test("rows near the top that grow with no scroll, then the browser keeping the reader's place, read nothing", async ({ join, page, seed }) => {
 	let entries = transcript(1000);
 	let cited = entries.find(entry => entry.id === "message-805")!;
