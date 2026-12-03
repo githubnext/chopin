@@ -873,11 +873,15 @@ export let Transcript = memo(function Transcript(
 	let follow = useRef(true);
 	// How far along the pane the reader last was: the scroll timeline's progress, taken for the offset
 	// and the height the frame has (the observer's range can be a layout behind just after Chat itself
-	// scrolled to the newest line), or the offset where there are no scroll timelines.
-	let scrolledTo = useRef(0);
-	// The message at the top of the pane as of the reader's last scroll near the top, or of Chat's own
-	// last scroll (a jump, the place kept).
+	// scrolled to the newest line), and the top, for a browser with no scroll timelines and the scrolls
+	// before the observer first answers. Each is compared only with its own kind.
+	let scrolledTo = useRef<{ progress?: number; top: number }>({ top: 0 });
+	// The message at the top of the pane as of the reader's last scroll near the top, a jump, or the
+	// last commit or change of size near the top; and how far down the pane last was. Keeping the
+	// reader's place scrolls by just the height put above them, which leaves every row below it where it
+	// was in the pane, so a note stays good through it.
 	let noted = useRef<ReadingPlace | undefined>(undefined);
+	let lastTop = useRef(Infinity);
 	// The messages are a stop for the keyboard while there is something to scroll, and while focused,
 	// so focus is not dropped mid-read: an empty Chat leaves Tab going on to the composer. Coming to
 	// them changes nothing, so it renders nothing. `scrollable` is how far they can scroll, from the
@@ -1081,7 +1085,7 @@ export let Transcript = memo(function Transcript(
 		let moved = movedSince(element, kept);
 		if (moved === undefined || Math.abs(moved) < 1) return;
 		element.scrollTop += moved;
-		noted.current = readingPlace(element);
+		lastTop.current = element.scrollTop;
 	});
 	useEffect(() => {
 		if (from === 0) return;
@@ -1292,7 +1296,9 @@ export let Transcript = memo(function Transcript(
 		active,
 		groups,
 		from,
+		lead,
 		older,
+		reactionIntents,
 		decisions,
 		conversationPlan,
 		conversationPlanJobs,
@@ -1404,6 +1410,16 @@ export let Transcript = memo(function Transcript(
 		};
 	}, [older]);
 	useEffect(() => olderNow.current(), [entries, mountedAll]);
+	// A size React changes near the top (rows, cards, the work row, the loader) can move the message
+	// noted there with no scroll, and a layout some task asks for can draw it before the observer
+	// answers: it is noted again as each commit is laid out, so the next scroll event, the browser's
+	// own included, compares against where it is now. Far from the top nothing is read.
+	useLayoutEffect(() => {
+		let element = scroller.current;
+		if (element && noted.current && lastTop.current <= OLDER_MARGIN_PX) {
+			noted.current = readingPlace(element);
+		}
+	});
 	// An ask that brought nothing to draw (a page of messages that draw nothing, or a reply not
 	// applied): the next is read as if the reader had asked again.
 	useEffect(() => {
@@ -1437,6 +1453,7 @@ export let Transcript = memo(function Transcript(
 		cancelAnimationFrame(pin.current);
 		message.scrollIntoView({ block: "center", inline: "nearest" });
 		noted.current = scroller.current ? readingPlace(scroller.current) : undefined;
+		lastTop.current = scroller.current?.scrollTop ?? Infinity;
 		let exact = highlightSource(sourceOwner.current, message, destination.source);
 		message.dataset.sourceExact = String(exact);
 		onSourceShown?.(destination.token);
@@ -1486,14 +1503,18 @@ export let Transcript = memo(function Transcript(
 				pinned.current = distance < 48;
 				flush.current = distance <= 2;
 				// Near the newest line is following it; moving up leaves it.
-				let along = progress ?? top;
+				let last = scrolledTo.current;
+				let up = progress !== undefined && last.progress !== undefined
+					? progress < last.progress
+					: top < last.top;
 				if (pinned.current) follow.current = true;
-				else if (along < scrolledTo.current) follow.current = false;
-				scrolledTo.current = along;
+				else if (up) follow.current = false;
+				scrolledTo.current = { progress, top };
 				// Near the top, the reader's own way up may read a page: it moves the message at the top of
 				// the pane down. The browser keeping their place as rows above are first drawn, a message
-				// growing below, and Chat's own scrolls (a jump, the place kept, noted again after each)
-				// move none.
+				// growing below, and Chat's own scrolls (a jump, after which it is noted again, and the place
+				// kept, which leaves the rows where they were) move none.
+				lastTop.current = top;
 				if (top <= OLDER_MARGIN_PX) {
 					let was = noted.current;
 					noted.current = readingPlace(element);
