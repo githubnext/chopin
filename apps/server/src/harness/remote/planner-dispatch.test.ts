@@ -14,6 +14,7 @@ import {
 	CONNECTOR_PROTOCOL_HEADER,
 	CONNECTOR_UPDATE_REQUIRED,
 	CONNECTOR_VERSION_HEADER,
+	POOL_CHOICE,
 	resourcesHeaders,
 } from "@chopin/protocol/connector";
 
@@ -2936,7 +2937,7 @@ describe("a teammate's shared machine, in a document's machine menu", () => {
 describe("the pool", () => {
 	/** Two pool machines, connected, and a document whose creator, member, has no machine. */
 	async function pooled(caps?: Caps) {
-		let dispatch = await dispatchServer(caps ? { caps } : {});
+		let dispatch = await dispatchServer({ app: teamApp().app, ...caps ? { caps } : {} });
 		let headers = { [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64" };
 		let first = await dispatch.machine("operator", "U_operator", "pool-1", {
 			bare: true,
@@ -2962,6 +2963,17 @@ describe("the pool", () => {
 		expect((await runtime.plannerStarting(channel.id))?.machineId).toBe(first.id);
 		// The other is never told to run it while the first can.
 		expect(await second.poll([])).toEqual({ waiting: true });
+	});
+
+	it("runs an editor's choice of the pool for that editor, never as the document's creator", async () => {
+		let { first, visit, channel, url, choose, server } = await pooled();
+		// rival edits member's document, which member left on Default machine.
+		await choose("rival", POOL_CHOICE);
+		await visit();
+		expect(await first.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
+		let link = await first.backend();
+		await link.next("attached");
+		expect(server.attachments.holder(channel.id)).toBe("rival");
 	});
 
 	it("moves a Planner to another pool machine once its machine is lost", async () => {

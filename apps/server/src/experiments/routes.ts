@@ -1300,17 +1300,36 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// Nor while the copy a machine it left holds isn't ended.
 		if (poolCopies.has(id)) return undefined;
 		if (!connections.pooled().length) return undefined;
+		// It waits for whoever places it now, at the place it had.
+		let placer = poolPlacer(channel, userId);
+		let waiting = poolQueue.waiting().find(value => value.id === id);
+		if (waiting && waiting.userId !== placer) poolQueue.cancel(id);
 		poolQueue.enqueue({
 			id,
 			kind: "planner",
-			userId,
+			userId: placer,
 			documentId: channel.id,
 			repositoryId: channel.repositoryId,
-			at: auth.clock().getTime(),
+			at: waiting?.at ?? auth.clock().getTime(),
 			needs: needsOnPool(channel.needs),
 		});
 		connections.wakePool();
 		return undefined;
+	}
+	/**
+	 * Whom a document's Planner on the pool runs for: the member whose choice of the pool places it
+	 * (`placesPlanner`; its creator, else the first by user id), else `userId`, who has it there by
+	 * Default machine.
+	 */
+	function poolPlacer(channel: ChannelRecord, userId: string) {
+		let placing = connections.choosing(POOL_CHOICE)
+			.filter(value => value.documentId === channel.id && placesPlanner(channel, value.owner))
+			.map(value => value.owner)
+			.sort((a, b) =>
+				Number(b === channel.createdBy) - Number(a === channel.createdBy)
+				|| (a < b ? -1 : a > b ? 1 : 0)
+			);
+		return placing[0] ?? userId;
 	}
 	/**
 	 * Whether a pool machine can run a document's Planner the pool admitted to it: connected, able
@@ -1536,13 +1555,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	let plannerWaiting = new Map<string, { machineId: string; place: number }>();
 	/**
 	 * The person a document's Planner on a machine runs for, its requester: whoever holds it there
-	 * now, else the member whose stored choice of the machine places it (see `placesPlanner`), else
-	 * its creator when Default machine gave it the machine. Undefined when the machine isn't asked to
+	 * now, else whoever the pool admitted it to a pool machine for, else the member whose stored
+	 * choice of the machine places it (see `placesPlanner`), else its creator when Default machine
+	 * gave it the machine. Undefined when the machine isn't asked to
 	 * run it. A requester who isn't the machine's owner makes it a guest launch.
 	 */
 	function plannerRequester(machineId: string, channel: ChannelRecord): string | undefined {
 		let holder = options.attachments?.()?.holding(channel.id);
 		if (holder?.machineId === machineId) return holder.userId;
+		// On a pool machine, whoever the pool admitted it there for: its choices are the pool's.
+		let pooled = poolQueue.admittedTo(machineId).find(value =>
+			value.id === plannerItem(channel.id)
+		);
+		if (pooled) return pooled.userId;
 		// Of the members whose choice of the machine places it and who it may run it for, the
 		// creator, else the machine's owner, else the first by user id: the same one every time.
 		let owner = connections.machine(machineId)[0]?.owner;
@@ -2642,11 +2667,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (!located) fail("not-found");
 			id = located.channel.id;
 		}
-		let { channel } = await documentAccess(await machineCaller(machine), id, true);
+		// A pool machine reads GitHub as nobody: it reaches only a document the pool placed on it,
+		// whose requester's own access is checked below.
+		let pooled = machineUser(machine) === undefined;
+		let channel = pooled
+			? await placedDocument(id)
+			: (await documentAccess(await machineCaller(machine), id, true)).channel;
 		// A teammate's Planner here (a guest launch) runs as the person whose request placed it, who
 		// must be able to write the document too, asked with their own live sign-in, never the
 		// owner's; the owner's own access above keeps the machine to repositories they can push to.
 		let requester = plannerRequester(machine.id, channel);
+		if (pooled && requester === undefined) {
+			fail("run-unknown", "Chopin no longer runs this document's Planner on this machine.");
+		}
 		let teammates = `${machine.id}\u0000${channel.id}`;
 		if (requester !== undefined) withdrawnGuests.delete(teammates);
 		else {
@@ -4854,14 +4887,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function target(caller: Caller, connection: Connection, documentId: string) {
 		// A pool machine reads GitHub as nobody: it reaches only what the pool placed on it, for
 		// people whose access was checked when they asked and is checked again at each token.
-		if (isPool(connection)) {
-			let channel = await auth.storage.channels.get(documentId);
-			if (!channel) fail("not-found");
-			if (channel.archivedAt) fail("document-archived");
-			return channel;
-		}
+		if (isPool(connection)) return placedDocument(documentId);
 		let { channel } = await documentAccess(caller, documentId, true);
 		if (!serves(connection, channel.repositoryId)) fail("repository-forbidden");
+		return channel;
+	}
+	/** A document as a pool machine reaches it: the document alone, live. */
+	async function placedDocument(documentId: string) {
+		let channel = await auth.storage.channels.get(documentId);
+		if (!channel) fail("not-found");
+		if (channel.archivedAt) fail("document-archived");
 		return channel;
 	}
 	/**
