@@ -2,6 +2,7 @@ import { instruction } from "@chopin/protocol/address";
 import { PLANNER_NAME } from "@chopin/editor/people";
 
 import { interleave, isNote } from "./chronology";
+import { plainTextOf } from "./message-copy";
 
 import type { Chat } from "@chopin/protocol";
 import type { Local } from "./chronology";
@@ -253,15 +254,27 @@ export function group(
 /**
  * Whether a message has anything for its row to draw. A turn files each tool call made after its
  * words on an entry of its own, which has nothing left once the turn's calls are drawn on its first
- * row, and a block of words can arrive empty or as whitespace. Such an entry is left out here, at
- * presentation, so the turn offsets that count the server's entries stay true: drawn, it was a row
- * of no height whose toolbar and time took the pointer in the gap between its neighbours.
+ * row, and a block of words can arrive empty, as whitespace, or as Markdown's marks alone (`---`,
+ * which Chat does not draw). Such an entry is left out here, at presentation, so the turn offsets
+ * that count the server's entries stay true: drawn, it was a row of no height whose toolbar and time
+ * took the pointer in the gap between its neighbours.
  */
 function shows(message: Message): boolean {
-	return message.author.kind !== "agent" || !!message.text.trim() || !!message.working
+	return message.author.kind !== "agent" || draws(message.text) || !!message.working
 		|| !!message.workDisconnected || !!message.tools?.length || !!message.images?.length
 		|| !!message.refusedImages?.length
 		|| !!message.attachments?.length || !!message.reactions?.length;
+}
+
+/** Letters or digits, which Chat draws whatever Markdown is around them. */
+const WORD = /[\p{L}\p{N}]/u;
+
+/**
+ * Whether Chat draws any of a message's text: text with no letter or digit is read as the page
+ * shows it, so it is parsed only for the rare block of marks and symbols.
+ */
+function draws(text: string): boolean {
+	return WORD.test(text) || !!plainTextOf(text).trim();
 }
 
 function append(result: Group[], message: Message): void {

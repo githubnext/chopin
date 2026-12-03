@@ -412,6 +412,19 @@ describe("transcript groups", () => {
 			expect(rowIds(groups)).toEqual([["m1", "m2"]]);
 		});
 
+		it("draws no row for a block of Markdown's marks alone, which Chat draws nothing of", () => {
+			let groups = group([
+				entry("probe", { kind: "agent" }, "Probe the associated-future-type design."),
+				...["---", "***", "** **", "#", "> ", "[]()"].map((marks, index) =>
+					entry(`marks-${index}`, { kind: "agent" }, marks)
+				),
+				entry("ellipsis", { kind: "agent" }, "..."),
+				entry("emoji", { kind: "agent" }, "🎉"),
+			]);
+
+			expect(rowIds(groups)).toEqual([["probe", "ellipsis", "emoji"]]);
+		});
+
 		it("keeps a row of no words that shows images, files or reactions", () => {
 			let image: Chat.Image = { src: "/images/cap.png", width: 640, height: 480 };
 			let attachment: Chat.Attachment = {

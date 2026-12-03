@@ -19,8 +19,8 @@ export const PULL_REQUESTS = [
 
 /**
  * What the scripted Planner writes between its tool steps for `TEXT-BLOCKS-ONE` and
- * `TEXT-BLOCKS-MANY`, a block after each step: an empty block and one of whitespace among the words,
- * as a long turn writes them.
+ * `TEXT-BLOCKS-MANY`, a block after each step: an empty block, one of whitespace and a rule, which
+ * Chat does not draw, among the words, as a long turn writes them.
  */
 export const TEXT_BLOCKS = {
 	ONE: ["Probe the associated-future-type design."],
@@ -29,6 +29,7 @@ export const TEXT_BLOCKS = {
 		"",
 		" \n\n",
 		"Now rerun the same edit script (spec unchanged otherwise).",
+		"---",
 		"Now the final mutation run with the robust check.",
 	],
 };

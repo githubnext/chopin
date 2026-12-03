@@ -81,7 +81,7 @@ async function expectedRows(page: Page, kind: Kind): Promise<Row[]> {
 	let work = all.find(row =>
 		row.shows.startsWith("Reviewing the next step") || row.shows.startsWith("Used")
 	);
-	let words = TEXT_BLOCKS[kind].filter(block => block.trim()).map(block =>
+	let words = TEXT_BLOCKS[kind].filter(block => /\w/.test(block)).map(block =>
 		all.find(row => row.shows === block)
 	);
 	expect(work, "the turn's work row").toBeDefined();
@@ -142,7 +142,7 @@ async function stop(page: Page): Promise<void> {
 for (let kind of ["ONE", "MANY"] as const) {
 	let blocks = kind === "ONE"
 		? "one block of words"
-		: "several blocks of words, an empty one and a blank one among them,";
+		: "several blocks of words, an empty one, a blank one and a rule among them,";
 
 	test(`with ${blocks} between tool steps, every row with a toolbar shows something, while chopin works and after it stops`, async ({ join, seed }) => {
 		await seed("# Turn rows\nThe harp needs new strings.\n");
