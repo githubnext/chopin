@@ -50,6 +50,14 @@ import type {
 	ResourcesReport,
 } from "@chopin/protocol/connector";
 import { chopinWords } from "@chopin/protocol/agent-failure";
+import { classifyIncoming } from "../incoming-reasons";
+import { textOutput } from "../chat/activity";
+import {
+	checkedHow,
+	isStartFailureKind,
+	startFailureKind,
+	startFailureSaid,
+} from "@chopin/protocol/planner-start";
 import { documentsPath } from "@chopin/protocol/document-url";
 import { documentUrl } from "../channels/document-url";
 import { isChannelId } from "../channels/id";
@@ -2022,7 +2030,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!failure) forgetStartFailure(documentId, machine.id);
 		else {
 			let now = auth.clock().getTime();
-			let reason = plainText(failure.reason ?? "") || plainText(failure.how);
+			// Only a kind from a fixed set and how it ended, in a checked shape: the line the backend
+			// printed can echo a provider's refusal with its key, and stays on the machine. A
+			// connector before 0.0.63 sends that line itself, which is told only by its kind.
+			let kind = isStartFailureKind(failure.reason)
+				? failure.reason
+				: startFailureKind(failure.how, failure.reason);
+			if (!isStartFailureKind(failure.reason) && failure.reason) {
+				console.warn(
+					"[planner] a start failure in words Chopin doesn't write, told only by its kind:",
+					textOutput(failure.reason),
+				);
+			}
+			let reason = startFailureSaid(kind, checkedHow(failure.how));
 			let known = startFailures.get(documentId) ?? new Map<string, StartFailure>();
 			// The time is the server's own: a connector's clock is its own.
 			known.set(machine.id, { attempts: failure.attempts, reason, at: now });
@@ -3819,11 +3839,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				} else if (name === "fail_experiment") {
 					// Checked inside the write, so a report retried after a lost answer lands once and a
 					// report delayed past a retry is refused rather than failing the next attempt.
+					// Kept only where it is exactly a reason Chopin writes; an older connector's agent's
+					// words are told by their kind (`classifyIncoming`).
 					value = await service.failClaim(
 						id,
 						connection.id,
 						generation,
-						z.string().max(2000).parse(args.error),
+						classifyIncoming(z.string().max(2000).parse(args.error), { from: "connector" }),
 					);
 					appTokens?.ended(id);
 				} else {

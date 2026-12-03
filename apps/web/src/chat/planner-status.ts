@@ -104,7 +104,8 @@ export function plannerStatus(
 		where,
 		login: planner.login,
 		title: `Can't connect to ${where}`,
-		// Exactly as the machine reported it: a path, a command or a code is not ours to tidy.
+		// Chopin's words for the kind of failure and how it ended (`startFailureSaid`): the line the
+		// machine printed stays in its log, which `chopin status` names, as it can echo a key.
 		reason: failure.reason,
 		// When, never how often: a person sees only that it connects or that it can't.
 		detail: failure.attempts === 0

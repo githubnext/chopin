@@ -1,0 +1,63 @@
+import { expect, test } from "bun:test";
+
+import {
+	checkedHow,
+	isStartFailureKind,
+	startFailureKind,
+	startFailureSaid,
+} from "./planner-start";
+
+test("says how a backend ended only as an exit code or a signal it knows", () => {
+	for (
+		let how of ["exit 0", "exit 1", "exit 127", "exit 255", "signal SIGKILL", "signal SIGTERM"]
+	) {
+		expect(checkedHow(how)).toBe(how);
+	}
+	for (
+		let how of [
+			"exit 256",
+			"exit -1",
+			"exit 1: sk-proj-abcdefghijklmnop0123",
+			"signal SIGNOPE",
+			"signal sigkill",
+			"spawn atomic-acp ENOENT",
+			"Couldn't get a GitHub token for org/repo from Chopin (fetch failed)",
+			"",
+		]
+	) {
+		expect({ how, checked: checkedHow(how) }).toEqual({ how, checked: undefined });
+	}
+});
+
+test("tells a failed start's kind from how it ended and the line it printed", () => {
+	let kinds: Array<[string, string | undefined, string]> = [
+		["exit 127", "/usr/bin/env: 'node': No such file or directory", "not-found"],
+		["exit 1", "bash: claude: command not found", "not-found"],
+		["spawn atomic-acp ENOENT", undefined, "not-found"],
+		["exit 1", "EACCES: permission denied, open '~/.config/claude'", "not-allowed"],
+		["exit 1", "Error: ENOENT: no such file or directory, open '~/plans/x.md'", "missing-path"],
+		["exit 1", "401: Incorrect API key provided: sk-proj-abcdefghijklmnop0123", "auth"],
+		["exit 1", "Provider rate limit reached (HTTP 429).", "rate-limited"],
+		["exit 1", "You exceeded your current quota", "quota"],
+		[
+			"exit 1",
+			"unsafe-checkout: ~/src/score's git configuration sets a credential helper",
+			"other",
+		],
+		["signal SIGKILL", undefined, "other"],
+	];
+	for (let [how, line, kind] of kinds) {
+		expect({ how, line, kind: startFailureKind(how, line) }).toEqual({ how, line, kind } as never);
+	}
+	expect(isStartFailureKind("not-found")).toBe(true);
+	expect(isStartFailureKind("401: Incorrect API key")).toBe(false);
+});
+
+test("says a failed start in Chopin's words, naming how it ended and where its owner reads why", () => {
+	expect(startFailureSaid("not-found", "exit 127")).toBe(
+		"Its program wasn't found (exit 127). The machine's log has the details",
+	);
+	expect(startFailureSaid("other")).toBe(
+		"It stopped before it connected. The machine's log has the details",
+	);
+});

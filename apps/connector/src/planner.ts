@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Readable } from "node:stream";
 import type { PlannerAssignment } from "@chopin/protocol/connector";
+import { checkedHow, startFailureKind } from "@chopin/protocol/planner-start";
 import { redacted } from "./connection";
 import {
 	classifyConnectorError,
@@ -309,6 +310,15 @@ export function dispatchedPlanners(options: {
 	};
 }
 
+/**
+ * What Chopin is told of a failed start, which it shows the document's people: how the backend
+ * ended where it is an exit code or a signal, and the kind of failure its last line tells. The line
+ * itself can echo a provider's refusal with its key, so it stays in this terminal and the log.
+ */
+function toldChopin(how: string, line?: string): Pick<PlannerStartFailure, "how" | "reason"> {
+	return { how: checkedHow(how) ?? "", reason: startFailureKind(how, line) };
+}
+
 async function servePlanner(options: {
 	url: string;
 	machine: string;
@@ -460,7 +470,7 @@ async function servePlanner(options: {
 					stopped: true,
 					at: Date.now(),
 				});
-				report(reportedAs, { attempts: 1, how: plain(ran.error.message), at: Date.now() });
+				report(reportedAs, { attempts: 1, ...toldChopin(ran.error.message), at: Date.now() });
 				await ran.tokens?.stop();
 				await ran.mcp?.stop();
 				return;
@@ -577,7 +587,7 @@ async function servePlanner(options: {
 						stopped: true,
 						at: Date.now(),
 					});
-					report(reportedAs, { attempts: 1, how: plain(error.message), at: Date.now() });
+					report(reportedAs, { attempts: 1, ...toldChopin(error.message), at: Date.now() });
 					return;
 				}
 				outcome = {
@@ -693,18 +703,13 @@ async function servePlanner(options: {
 			await failed(at, at + wait);
 			// What Chopin's people read in the document: why, and how often in a row.
 			reported = true;
-			report(reportedAs, {
-				attempts: streak,
-				how: plain(redacted(how, secrets)),
-				...(reason ? { reason: plain(redacted(reason, secrets)) } : {}),
-				at: ended,
-			});
+			report(reportedAs, { attempts: streak, ...toldChopin(how, reason), at: ended });
 		}
 		output.say(
 			output.style.dim(
-				`… Planner for ${document} exited (${redacted(how, secrets)}); starting it again in ${
-					Math.ceil(wait / 1000)
-				}s.`,
+				`… Planner for ${document} exited (${redacted(how, secrets)})${
+					reason ? `: ${plain(redacted(reason, secrets))}` : ""
+				}; starting it again in ${Math.ceil(wait / 1000)}s.`,
 			),
 		);
 		await pause(wait);

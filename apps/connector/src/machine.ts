@@ -452,9 +452,12 @@ export async function plannerAiManaged(url: string, signal?: AbortSignal): Promi
 export type PlannerStartFailure = {
 	/** How many launches in a row exited before staying up. */
 	attempts: number;
-	/** How the last one ended: `exit 1`, `signal SIGKILL`, or why it could not be started. */
+	/** How the last one ended, where it is `exit <code>` or `signal <name>` (`checkedHow`), else empty. */
 	how: string;
-	/** The last meaningful line it printed to stderr, with credentials masked. */
+	/**
+	 * The kind of failure the last meaningful line it printed tells (`startFailureKind`): the line
+	 * itself stays in this machine's terminal and log, as it can echo a provider's key.
+	 */
 	reason?: string;
 	/** When it exited (ms). */
 	at: number;

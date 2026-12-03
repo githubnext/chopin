@@ -5,9 +5,12 @@ import { deterministicChannelId } from "../../channels/id";
 import type { ExperimentStore, InvestigationChildInput } from "../experiments";
 import type { ChannelRecord, CreateChannel, Lease } from "../model";
 import { conflict, missing } from "../errors";
+import { restoredInvestigation } from "../../experiments/reasons";
 
 function decode(value: unknown): Investigation {
-	return investigationSchema.parse(typeof value === "string" ? JSON.parse(value) : value);
+	return restoredInvestigation(
+		investigationSchema.parse(typeof value === "string" ? JSON.parse(value) : value),
+	);
 }
 
 export class PostgresExperimentStore implements ExperimentStore {

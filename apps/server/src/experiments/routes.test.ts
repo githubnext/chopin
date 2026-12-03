@@ -32,6 +32,7 @@ import { CONNECTOR_PROTOCOLS, registerExperimentRoutes } from "./routes";
 import type { GitHubApp } from "../github/app";
 import { hosted, locateDocument } from "../mcp/hosted";
 import { credentialDigest } from "./mcp-token";
+import { PROVIDER_SECRETS, providerWordsWithSecrets } from "../chat/provider-secrets.test-fixtures";
 import { Connections } from "./connections";
 import { testLease } from "../storage/contract-support";
 import type { ImplementationConnector } from "../tasks/connector";
@@ -497,12 +498,12 @@ test("a failure report retried after its answer was lost lands once, and another
 	await request(`/api/documents/${documentId}/experiments`, { id, brief: "Measure" }, alice.cookie);
 	await request(`/api/documents/${documentId}/experiments/${id}/run`, {}, alice.cookie);
 	let claim = text(await tool(connection.token, "claim_experiment", { id }));
-	let report = { id, generation: claim.generation, error: "The agent stopped." };
+	let report = { id, generation: claim.generation, error: "Stopped from the connector terminal." };
 	expect(error(await tool(connection.token, "fail_experiment", report))).toBe("");
 	// The connector never saw that answer, so it sends the same report again.
 	expect(error(await tool(connection.token, "fail_experiment", report))).toBe("");
-	expect(error(await tool(connection.token, "fail_experiment", { ...report, error: "Other" })))
-		.toStartWith("stale-claim");
+	let other = { ...report, error: "Local work failed. Inspect the connector terminal." };
+	expect(error(await tool(connection.token, "fail_experiment", other))).toStartWith("stale-claim");
 	expect(
 		error(
 			await tool(connection.token, "complete_experiment", { id, generation: claim.generation }),
@@ -513,7 +514,77 @@ test("a failure report retried after its answer was lost lands once, and another
 		undefined,
 		alice.cookie,
 	);
-	expect(await stored.json()).toMatchObject({ state: "failed", progress: "The agent stopped." });
+	expect(await stored.json()).toMatchObject({
+		state: "failed",
+		progress: "Stopped from the connector terminal.",
+	});
+});
+
+test("a connector that reports its agent's words for a failed investigation, as one before 0.0.63 does, leaves Chopin only their kind", async () => {
+	let warn = spyOn(console, "warn").mockImplementation(() => {});
+	try {
+		for (let [shape, words] of Object.entries(providerWordsWithSecrets())) {
+			let { alice, documentId, request, tool, pair, storage } = await setup();
+			// What is written, as a store keeps it before anything reads it back.
+			let written: string[] = [];
+			let save = storage.experiments.save.bind(storage.experiments);
+			storage.experiments.save = async (value, revision, lease) => {
+				written.push(JSON.stringify(value));
+				return save(value, revision, lease);
+			};
+			let connection = await pair(alice.cookie);
+			let id = crypto.randomUUID();
+			let path = `/api/documents/${documentId}/experiments`;
+			await request(path, { id, brief: "Measure" }, alice.cookie);
+			await request(`${path}/${id}/run`, {}, alice.cookie);
+			let claim = text(await tool(connection.token, "claim_experiment", { id }));
+			expect(
+				error(
+					await tool(connection.token, "fail_experiment", {
+						id,
+						generation: claim.generation,
+						error: words,
+					}),
+				),
+			).toBe("");
+			let stored = await (await request(`${path}/${id}`, undefined, alice.cookie)).json();
+			expect({ shape, progress: stored.progress }).toEqual({
+				shape,
+				progress: "Its AI provider refused the sign-in or key it was given.",
+			});
+			let listed = JSON.stringify(await (await request(path, undefined, alice.cookie)).json());
+			let told = JSON.stringify(stored) + listed + written.join("\n");
+			for (let secret of PROVIDER_SECRETS) {
+				expect({ shape, leaked: told.includes(secret) }).toEqual({ shape, leaked: false });
+			}
+		}
+	} finally {
+		warn.mockRestore();
+	}
+});
+
+test("an investigation saved before Chopin checked a failure's words is read back with only their kind", async () => {
+	let warn = spyOn(console, "warn").mockImplementation(() => {});
+	try {
+		let { alice, documentId, request, storage, lease } = await setup();
+		let id = crypto.randomUUID();
+		let path = `/api/documents/${documentId}/experiments`;
+		await request(path, { id, brief: "Measure" }, alice.cookie);
+		let saved = (await storage.experiments.get(id))!;
+		let words = providerWordsWithSecrets().all.slice(0, 2000);
+		expect(
+			await storage.experiments.save(
+				{ ...saved, state: "failed", progress: words, revision: saved.revision + 1 },
+				saved.revision,
+				lease,
+			),
+		).toBe(true);
+		let stored = await (await request(`${path}/${id}`, undefined, alice.cookie)).json();
+		expect(stored.progress).toBe("Its AI provider refused the sign-in or key it was given.");
+		for (let secret of PROVIDER_SECRETS) expect(JSON.stringify(stored)).not.toContain(secret);
+	} finally {
+		warn.mockRestore();
+	}
 });
 
 test("new investigations use the connected checkout while retries retain their own source", async () => {

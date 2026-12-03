@@ -41,7 +41,7 @@ import { restoreState as restoreConversationPlan } from "../conversation-plan/do
 import { assertEventCapacity } from "../conversation-plan/events";
 import { assertOptionCapacity } from "../conversation-plan/option-capacity";
 import { type Effect, restoreEffectOutbox } from "../conversation-plan/effects";
-import * as Jobs from "../conversation-plan/jobs";
+import { savedJobs } from "../conversation-plan/job-reasons";
 import { restorePendingCardActions } from "../questions/card-actions";
 import { validateNotice, validateScopedNotices } from "./notice-validation";
 
@@ -856,7 +856,7 @@ function restoredState(
 		}
 	}
 	let conversationPlanRetries = restoreConversationPlanRetries(item.conversationPlanRetries);
-	let conversationPlanJobs = Jobs.restore(item.conversationPlanJobs);
+	let conversationPlanJobs = savedJobs(item.conversationPlanJobs);
 	let outbox = restoreEffectOutbox(
 		item.conversationPlanPendingEffects,
 		item.conversationPlanEffects,

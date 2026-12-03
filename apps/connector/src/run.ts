@@ -25,7 +25,12 @@ import { keepAiLaunch, type KeptAiLaunch } from "./ai-launch";
 import { agentAiEnvironment, managedEnvironment } from "./ai-agent";
 import { type McpTokenFile, mcpTokenFile } from "./mcp-token";
 import { AgentFailed, AgentTimedOut, runAgent, timedOut } from "./acp";
-import { type FailureFacts, type FailureKind, failureReason } from "@chopin/protocol/agent-failure";
+import {
+	type FailureFacts,
+	type FailureKind,
+	failureReason,
+	tryAgainAt,
+} from "@chopin/protocol/agent-failure";
 import type { AgentInfo } from "./acp";
 import { createOutput } from "./output";
 import { blockedText, endingOf } from "./ending";
@@ -133,6 +138,17 @@ const AI_END_MS = 10_000;
  */
 export const INVESTIGATION_LIMIT_MS = 60 * 60 * 1000;
 export const STOPPED = "Stopped from the connector terminal.";
+/** An investigation whose agent finished its turn without submitting its result. */
+export const NO_RESULT = "The local agent finished without submitting an investigation result.";
+/** What Chopin is told of a build that failed on this machine, whose terminal says why. */
+export const BUILD_FAILED = "Local implementation failed. Inspect the connector terminal.";
+/** What Chopin is told of an investigation or prototype that failed on this machine. */
+export const WORK_FAILED = "Local work failed. Inspect the connector terminal.";
+/** Chopin couldn't give the run its AI models for now. */
+export const AI_UNAVAILABLE =
+	"Chopin couldn't give this run its AI models now. Start it again in a moment.";
+/** What Chopin is told of a run it gave no AI models for any other reason, which it knows. */
+export const AI_REFUSED = "Chopin couldn't give this run its AI models, so it didn't start.";
 /** The longest an agent's own words for a failed turn are shown and kept. */
 const AGENT_WORDS_MAX = 500;
 
@@ -507,7 +523,7 @@ export async function runWork(
 			if (abort.signal.aborted || error instanceof NoAiAccount) throw error;
 			throw new AiLaunchFailed(
 				errorCode(error) === "unavailable"
-					? "Chopin couldn't give this run its AI models now. Start it again in a moment."
+					? AI_UNAVAILABLE
 					: `Chopin couldn't give this run its AI models: ${
 						(error instanceof ConnectorError ? error.said : undefined) ?? refusalMessage(error)
 							?? "it refused"
@@ -781,17 +797,15 @@ export async function runWork(
 			: ended
 			? ended
 			: missing
-			? "The local agent finished without submitting an investigation result."
-				+ (agentMessage.trim() ? `\n\n${agentMessage.trim()}` : "")
+			? NO_RESULT + (agentMessage.trim() ? `\n\n${agentMessage.trim()}` : "")
 			: failedTurn
 			? failureReason({ ...failedTurn.facts, ...given() }, failedTurn.message)
 			: error instanceof Error
 			? error.message
 			: "Local work failed";
 		if (ended || stopped) retryAt = undefined;
-		/** When to try again, on this machine's clock, and `zone` names its time zone for others. */
-		let again = (zone = false) =>
-			retryAt === undefined ? "" : ` Try again at ${clockTime(retryAt, now(), { zone })}.`;
+		/** When to try again, on this machine's clock. */
+		let again = () => retryAt === undefined ? "" : ` Try again at ${clockTime(retryAt, now())}.`;
 		/** The agent's own words for its failed turn, for this machine alone. */
 		let words = failedTurn && !failedTurn.facts.kind && !ended && !stopped
 			? ` Its agent said: ${
@@ -823,16 +837,25 @@ export async function runWork(
 		// After Ctrl-C, or out of reach for the whole grace period, the failure gets one bounded attempt.
 		let send = stopped || reports.expired() ? reports.final : reports.deliver;
 		if (!chopinStop) {
+			// Chopin is told only sentences it writes itself: any other words, such as an error's or
+			// an agent's, stay on this machine, and Chopin would tell them only by their kind.
+			let told = stopped || ended || late || failedTurn
+				? message
+				: missing
+				? NO_RESULT
+				: refused
+				? error instanceof AiLaunchFailed && message !== AI_UNAVAILABLE ? AI_REFUSED : message
+				: implementation
+				? BUILD_FAILED
+				: WORK_FAILED;
 			// Chopin shows a build's `retryAt` on each reader's own clock; any other failure, or a
-			// Chopin that takes none, gets the time in its words, with this machine's time zone.
+			// Chopin that takes none, gets the time in its words.
 			let timed = implementation && !!claim.takesRetryAt && retryAt !== undefined;
-			let said = redacted(message, secrets()) + (timed ? "" : again(true));
+			let when = retryAt === undefined || timed ? "" : tryAgainAt(retryAt);
 			await send(implementation ? "report_implementation_build" : "fail_experiment", {
 				...identity,
 				...(implementation ? { state: "failed", idempotencyKey: crypto.randomUUID() } : {}),
-				error: stopped || ended || late || refused || failedTurn || !implementation
-					? said.slice(0, 2000)
-					: "Local implementation failed. Inspect the connector terminal.",
+				error: (redacted(told, secrets()) + when).slice(0, 2000),
 				...(timed ? { retryAt } : {}),
 			}).catch(() => {});
 		}

@@ -6,6 +6,8 @@
  * failure it was, its HTTP status, and the provider and model, as Sentry sends no request bodies by default.
  */
 
+import { AI_ACCOUNT_UNCHECKED_RUN, NO_AI_ACCOUNT_RUN } from "./ai-credentials";
+
 declare const CLASSIFIED: unique symbol;
 
 /**
@@ -17,10 +19,10 @@ declare const CLASSIFIED: unique symbol;
 export type ClassifiedReason = string & { readonly [CLASSIFIED]: true };
 
 /**
- * `text` as a failure's reason, for words Chopin itself wrote: its own refusals, notices and
- * interruptions, a connector's report (Chopin's own words, its reason from `failureReason`), and
- * what was stored as one. Never a model's, provider's or agent's words; those go through
- * `failureReason`.
+ * `text` as a failure's reason, for words Chopin's own code writes here: its refusals, notices and
+ * interruptions. Never words that arrived from outside (a connector's report, a model's, provider's
+ * or agent's words) nor a saved row, which are told by their kind unless they are exactly a reason
+ * Chopin writes (`isFixedReason`, `isConnectorReason`).
  */
 export function chopinWords(text: string): ClassifiedReason {
 	return text as ClassifiedReason;
@@ -140,4 +142,77 @@ export function failureReason(
 	return chopinWords(
 		`${said[turnFailureKind(facts, text)]}${detail.length ? ` (${detail.join(", ")})` : ""}.`,
 	);
+}
+
+/** RegExp source matching `text` exactly as written. */
+function literal(text: string): string {
+	return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** A provider's or model's name as a reason Chopin wrote names it: never user info, a URL or a token. */
+const NAMED = String.raw`(?!(?:sk|gh[pousr]|github_pat|xox[a-z])[-_])[\w./-]{1,100}`;
+const FIXED = new RegExp(
+	`^(?:${[...Object.values(RUN), ...Object.values(REPLY)].map(literal).join("|")})`
+		+ String.raw`(?: \((?:HTTP [1-5]\d\d(?:, ${NAMED})?|${NAMED})\))?\.$`,
+);
+/** When to try again, as a machine says it to a Chopin that takes no `retryAt`. */
+const AGAIN = / Try again at (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z)\.$/;
+
+/** ` Try again at <ISO time>.`, as a reason sent where no `retryAt` can go says when. */
+export function tryAgainAt(retryAt: number): string {
+	return ` Try again at ${new Date(retryAt).toISOString()}.`;
+}
+
+/**
+ * Whether `text` is exactly a reason from the fixed set as `failureReason` writes it, a run's or a
+ * reply's, with or without when to try again (`tryAgainAt`).
+ */
+export function isFixedReason(text: string): boolean {
+	let again = AGAIN.exec(text);
+	if (again && Number.isNaN(Date.parse(again[1]!))) return false;
+	return FIXED.test(again ? text.slice(0, again.index) : text);
+}
+
+/** A repository as a connector's refusal names it: `owner/name`. */
+const REPOSITORY = String.raw`[\w.-]{1,100}/[\w.-]{1,100}`;
+
+/**
+ * Every sentence a connector says a run ended with besides the fixed set, as it writes them (see
+ * `apps/connector/src/run.ts`): stopped at its terminal or by Chopin, its time limit, refused a
+ * GitHub token or an AI account, or failed on the machine.
+ */
+const CONNECTOR = [
+	"Stopped from the connector terminal.",
+	"Chopin restarted, so it ended this run.",
+	"Chopin ended this run's access to its AI models.",
+	"The local agent finished without submitting an investigation result.",
+	"Local implementation failed. Inspect the connector terminal.",
+	"Local work failed. Inspect the connector terminal.",
+	"Chopin couldn't give this run its AI models now. Start it again in a moment.",
+	"Chopin couldn't give this run its AI models, so it didn't start.",
+	NO_AI_ACCOUNT_RUN,
+	AI_ACCOUNT_UNCHECKED_RUN,
+].map(literal).concat([
+	String.raw`Chopin ended this run \([a-z0-9-]{1,64}\)\.`,
+	String
+		.raw`Its agent ran for (?:less than a minute|\d{1,5} (?:hours?|minutes?)), so chopin stopped it\.`,
+	String
+		.raw`Chopin gave this machine no GitHub token for (${REPOSITORY}): its owner can't push there, so nothing ran\. Ask for write access to \1, or choose another machine\.`,
+	String
+		.raw`Chopin's GitHub App can't write to ${REPOSITORY}; it needs Contents and Pull requests write, which an admin of the repository must grant\. This machine won't use its own GitHub login, so nothing ran\.`,
+	String
+		.raw`Whoever started this can't push to (${REPOSITORY}), so Chopin gave it no GitHub token and nothing ran\. Ask for write access to \1, then start it again\.`,
+	String
+		.raw`Chopin no longer knows this work, so it gave no GitHub token for ${REPOSITORY} and nothing ran\.`,
+	String
+		.raw`This Chopin has no GitHub App to give this machine a token for ${REPOSITORY}, so nothing ran\. This machine won't use its own GitHub login\.`,
+	String
+		.raw`Chopin refused this machine a GitHub token for ${REPOSITORY} \([a-z0-9-]{1,64}\), so nothing ran\.`,
+	String
+		.raw`The GitHub token for ${REPOSITORY} expired and Chopin couldn't renew it, so this stopped\.`,
+]).map(source => new RegExp(`^${source}$`));
+
+/** Whether `text` is exactly one of the sentences a connector says a run ended with (`CONNECTOR`). */
+export function isConnectorReason(text: string): boolean {
+	return CONNECTOR.some(sentence => sentence.test(text));
 }

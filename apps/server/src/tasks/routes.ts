@@ -1,4 +1,4 @@
-import { chopinWords } from "@chopin/protocol/agent-failure";
+import { STOPPED_IN_CHOPIN } from "./build-reasons";
 import { documentPath } from "@chopin/protocol/document-url";
 import { z } from "zod";
 import { liveSnapshot, reportBuild, requestBuild, runner } from "./builds";
@@ -465,7 +465,7 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 					// A human interruption must not publish unfinished work as a delivered live build.
 					await reportBuild(plan, runner(build), build.connectionId, build.id, {
 						state: "failed",
-						error: chopinWords("Stopped in Chopin."),
+						error: STOPPED_IN_CHOPIN,
 						stoppedBy: session.user.login,
 					});
 					options.connections.release(id, build.machineId);

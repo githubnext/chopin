@@ -4,6 +4,12 @@ import { deterministicChannelId } from "../../channels/id";
 import type { ExperimentStore, InvestigationChildInput } from "../experiments";
 import type { ChannelRecord, CreateChannel, Lease } from "../model";
 import { conflict, missing } from "../errors";
+import { restoredInvestigation } from "../../experiments/reasons";
+
+/** A saved record as the store reads it back, as Postgres's does (`restoredInvestigation`). */
+function restored(value: Investigation): Investigation {
+	return restoredInvestigation(structuredClone(value));
+}
 
 export class MemoryExperimentStore implements ExperimentStore {
 	#records = new Map<string, Investigation>();
@@ -18,16 +24,16 @@ export class MemoryExperimentStore implements ExperimentStore {
 	) {}
 	async get(id: string) {
 		let value = this.#records.get(id);
-		return value && this.options.exists(value.documentId) ? structuredClone(value) : undefined;
+		return value && this.options.exists(value.documentId) ? restored(value) : undefined;
 	}
 	async list(documentId: string) {
 		if (!this.options.exists(documentId)) return [];
 		return [...this.#records.values()].filter(value => value.documentId === documentId)
-			.sort((a, b) => b.createdAt - a.createdAt).slice(0, 100).map(value => structuredClone(value));
+			.sort((a, b) => b.createdAt - a.createdAt).slice(0, 100).map(restored);
 	}
 	async published(childId: string) {
 		let value = [...this.#records.values()].find(item => item.childId === childId);
-		return value && this.options.exists(value.documentId) ? structuredClone(value) : undefined;
+		return value && this.options.exists(value.documentId) ? restored(value) : undefined;
 	}
 	/** Investigations of these documents, or that published one of them, go with them. */
 	deleteChannels(ids: ReadonlySet<string>) {
@@ -42,7 +48,7 @@ export class MemoryExperimentStore implements ExperimentStore {
 			this.options.exists(value.documentId)
 			&& ["queued", "running", "publishing"].includes(value.state)
 		)
-			.map(value => structuredClone(value));
+			.map(restored);
 	}
 	async save(value: Investigation, expected: number | undefined, lease: Lease) {
 		this.options.fence(lease);

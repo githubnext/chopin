@@ -14,7 +14,7 @@ test("a job refuses an inactive write even after its own tool recorded output", 
 	h.emitPart({ type: "tool-call", toolCallId: "bad", toolName: "edit_plan", input: {} });
 	expect<unknown>(await running).toEqual({
 		status: "failed",
-		reason: "Planner tool boundary failure: edit_plan",
+		reason: "Planner tool boundary failure.",
 	});
 	expect(h.chat.entries).toEqual([]);
 });

@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { activityText } from "@chopin/protocol/activity";
-import { chopinWords, type ClassifiedReason } from "@chopin/protocol/agent-failure";
+import { classifyIncoming } from "../incoming-reasons";
+import { BUILD_REASONS } from "./build-reasons";
+import type { ClassifiedReason } from "@chopin/protocol/agent-failure";
 import { changedBlocks } from "./changes";
 import { approveGraph, validate } from "./graphs";
 import { unapprovedContext } from "./open-decisions";
@@ -57,8 +59,13 @@ let buildSchema = z.object({
 	expiresAt: z.number().int().nonnegative(),
 	state: z.enum(["queued", "starting", "running", "stopped", "failed"]),
 	session: z.string().min(1).max(128).optional(),
-	/** Saved as a `ClassifiedReason`: Chopin's own words, or its connector's from the fixed set. */
-	error: z.string().max(2000).transform(chopinWords).optional(),
+	/**
+	 * Kept as it is only where it is exactly a reason Chopin writes on a build (`BUILD_REASONS`) or a
+	 * connector's: a build saved before Chopin checked what it kept may hold an agent's words.
+	 */
+	error: z.string().max(2000).transform(text =>
+		classifyIncoming(text, { from: "builds", known: BUILD_REASONS })
+	).optional(),
 	retryAt: z.number().int().positive().optional(),
 	stoppedAtRevision: z.number().int().nonnegative().optional(),
 	/** The login of the person who pressed Stop in Chopin. */
