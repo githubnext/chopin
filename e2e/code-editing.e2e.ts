@@ -456,22 +456,33 @@ test("what an editor's changes leave coloured is what the document is coloured a
 	await expect.poll(() => colours(ana)).toEqual(await colours(bo));
 });
 
-test("a code block drawn again without being changed is coloured again", async ({ join, seed }) => {
-	await seed("```ts\nconst a = 1;\n```\n");
-	let page = await join("ana");
+test("a code block in a list is coloured again when the list is drawn again as a numbered one", async ({ join, page, room, seed }) => {
+	await seed("- Item\n\n  ```ts\n  const a = 1;\n  ```\n\n- Next\n");
+	await join("ana");
 	await expect.poll(() => paintedText(page, "keyword")).toContain("const");
 	let before = await paintedText(page, "keyword");
+	let source = await content(page).locator(".planCode").elementHandle();
 
-	// As a remounted editable does: Lexical draws every block again and marks none of them changed.
+	// A list whose kind changes (here as a collaborator's change would set it) is drawn again whole,
+	// its code block with it, and the block itself is not marked as changed.
 	await page.evaluate(() => {
-		let root = document.querySelector<HTMLElement>(".plan-content")!;
-		let editor = (root as HTMLElement & {
-			__lexicalEditor: { setRootElement(element: HTMLElement | null): void };
-		}).__lexicalEditor;
-		editor.setRootElement(null);
-		editor.setRootElement(root);
+		let root = document.querySelector(".plan-content") as HTMLElement & {
+			__lexicalEditor: {
+				getEditorState(): { _nodeMap: Map<string, { __type: string }> };
+				update(change: () => void, options: { discrete: boolean }): void;
+			};
+		};
+		let editor = root.__lexicalEditor;
+		let list = [...editor.getEditorState()._nodeMap.values()].find(node => node.__type === "list")!;
+		editor.update(
+			() => (list as unknown as { setListType(type: string): void }).setListType("number"),
+			{
+				discrete: true,
+			},
+		);
 	});
-	await expect(content(page).locator(".planCode [data-plan-source]")).toHaveText("const a = 1;");
+	await written(page, room, /^1\. Item$/m);
+	expect(await source!.evaluate(element => element.isConnected)).toBe(false);
 	await expect.poll(() =>
 		page.evaluate(() =>
 			[...CSS.highlights.get("plan-code-keyword") ?? []].map(range =>
