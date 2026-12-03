@@ -609,12 +609,18 @@ async function ensureImage(
 	let name = imageName(recipes);
 	let images = join(options.base, "images");
 	await mkdir(images, { recursive: true, mode: 0o700 });
-	// Leased first, and again should its lease have gone with `images`: never used unleased.
-	await lease(options.base, [key], options.probe ?? startProbe);
-	let release = await takeLock(join(images, `${key}.lock`), {
-		probe: options.probe ?? startProbe,
-		waiting: () => options.waiting?.(recipes),
-	});
+	let release: () => Promise<void>;
+	for (;;) {
+		// Leased first, and again should its lease have gone with `images`: never used unleased.
+		await lease(options.base, [key], options.probe ?? startProbe);
+		release = await takeLock(join(images, `${key}.lock`), {
+			probe: options.probe ?? startProbe,
+			waiting: () => options.waiting?.(recipes),
+		});
+		// Its lease may have gone while it waited for the lock: it is written again, not under it.
+		if (leasing(options.base)) break;
+		await release();
+	}
 	try {
 		let found = recorded(options.base, key);
 		if (found) {

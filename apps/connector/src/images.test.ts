@@ -566,6 +566,28 @@ describe("one build of an image at a time", () => {
 		expect(await readdir(images)).toContain(basename(made.layer.path));
 	});
 
+	test("an image whose lease went while its chopin waited for its lock is leased again before it is used", async () => {
+		let base = await state();
+		let key = imageKey(AGENT, LAYER, USER);
+		let leases = join(base, "images", "leases");
+		let { builder } = fakeBuilder({ "npm install -g agent": ["agent"] });
+		// Another chopin holds the image's lock.
+		await mkdir(join(base, "images"), { recursive: true });
+		let theirs = await takeLock(join(await alias(base), "images", `${key}.lock`), { probe: now });
+		let heard = { waiting: [] as string[][] };
+		let made = ensureImages(new Map([["agent", AGENT]]), {
+			...options(base, builder, heard),
+			probe: now,
+		});
+		while (!heard.waiting.length) await Bun.sleep(10);
+		// The lease goes while this chopin waits, as with a folder removed under it.
+		let name = (await readdir(leases)).find(name => name.endsWith(".json"))!;
+		await rm(join(leases, name));
+		await theirs();
+		await made;
+		expect(await readdir(leases)).toContain(name);
+	});
+
 	test.skipIf(noPermissions)("pruning removes nothing while the leases can't be read", async () => {
 		let base = await state();
 		let images = join(base, "images");
