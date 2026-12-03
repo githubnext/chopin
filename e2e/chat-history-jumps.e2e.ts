@@ -2,9 +2,13 @@
  * A link to an old message (a decision's evidence, Show in chat) in a long Chat read a page at a
  * time: the message is read with what led to it, shown in the pane and marked, and the reader's place
  * is then kept, no more pages read until the reader goes on. A message that draws nothing is shown at
- * the row before it, read from an older page if need be. And a reader who jumps to the top reads one
- * older page, not every one, and stays where they jumped.
+ * the row before it, read from an older page if need be. A reader who jumps to the top reads one
+ * older page, not every one, and stays where they jumped; a reader on the keyboard alone reads a page
+ * each time they go up to the top; and a page that brings nothing to draw does not leave the reader
+ * waiting at the top.
  */
+
+import AxeBuilder from "@axe-core/playwright";
 
 import { initialState } from "../apps/server/src/conversation-plan/domain";
 import { storedQuestion } from "../apps/server/src/testing/plan";
@@ -214,4 +218,71 @@ test("a reader who jumps to the top reads one older page, and stays where they j
 	await page.waitForTimeout(1_500);
 	expect(gate.asks()).toBe(1);
 	expect(await topOf(chat, reading.id)).toBe(reading.top);
+});
+
+test("a reader on the keyboard alone reads one older page each time they go up to the top", async ({ join, page, seed }) => {
+	await seed("# Long Chat\n\nThe rollout goes team by team.\n", { transcript: transcript(1000) });
+	let gate = await pageGate(page, { hold: false });
+	await join("dave");
+	let chat = chatOf(page);
+	await expect(chat.locator(".chat-split-main [data-chat-message-id]")).toHaveCount(200);
+	await settled(chat);
+	let scroller = chat.locator(".chat-split-main [data-chat-scroll]");
+	// The messages are a region the keyboard reaches, and a click in them puts it there.
+	let found = await new AxeBuilder({ page }).include(".chat-split-main [data-chat-scroll]")
+		.withRules(["scrollable-region-focusable", "aria-prohibited-attr", "region"]).analyze();
+	expect(found.violations.map(violation => violation.id)).toEqual([]);
+	await chat.locator('[data-chat-message-id="message-990"]').click();
+	await expect(scroller).toBeFocused();
+	for (let [read, count] of [[1, 400], [2, 600], [3, 800], [4, 1000]] as const) {
+		await page.keyboard.press("Home");
+		await expect.poll(() => gate.asks()).toBe(read);
+		await expect.poll(async () => (await shown(chat)).length, { timeout: 15_000 }).toBe(count);
+		await settled(chat);
+		// Nothing more is read until the reader goes up again.
+		await page.waitForTimeout(500);
+		expect(gate.asks()).toBe(read);
+	}
+	await expect(chat.getByText("Loading earlier messages…", { exact: true })).not.toBeAttached();
+});
+
+test("a key that goes up from the very top reads the page above, as a jump left the reader there", async ({ join, page, seed }) => {
+	let entries = transcript(1000);
+	let cited = entries.find(entry => entry.id === "message-800")!;
+	let { chat, gate } = await opened(page, join, seed, entries, cited);
+	await showInChat(page, cited);
+	let scroller = chat.locator(".chat-split-main [data-chat-scroll]");
+	await expect(chat.locator('[data-chat-message-id="message-800"]')).toHaveAttribute(
+		"data-source-exact",
+		"true",
+	);
+	await settled(chat);
+	expect(gate.asks()).toBe(0);
+	await scroller.focus();
+	await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBe(0);
+	await page.keyboard.press("ArrowUp");
+	await expect.poll(() => gate.asks()).toBe(1);
+	await expect.poll(async () => (await shown(chat)).length).toBe(400);
+	await expect.poll(() => inPane(chat, "message-800")).toBe(true);
+});
+
+test("a page that brings nothing to draw is not where the reader waits: the next is read", async ({ join, page, seed }) => {
+	// 200 messages, then 200 of the Planner's that draw nothing, then the newest 200.
+	let entries = transcript(600).map((entry, index) =>
+		index >= 200 && index < 400
+			? { ...entry, author: { kind: "agent" as const }, text: "---" }
+			: entry
+	);
+	await seed("# Long Chat\n\nThe rollout goes team by team.\n", { transcript: entries });
+	let gate = await pageGate(page, { hold: false });
+	await join("dave");
+	let chat = chatOf(page);
+	await expect(chat.locator(".chat-split-main [data-chat-message-id]")).toHaveCount(200);
+	await settled(chat);
+	await chat.locator('[data-chat-message-id="message-590"]').click();
+	await page.keyboard.press("Home");
+	await expect.poll(() => gate.asks()).toBe(2);
+	await expect.poll(async () => (await shown(chat)).length, { timeout: 15_000 }).toBe(400);
+	await expect(chat.getByText("Loading earlier messages…", { exact: true })).not.toBeAttached();
+	expect((await shown(chat))[0]).toBe("message-0");
 });

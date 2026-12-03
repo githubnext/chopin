@@ -27,6 +27,7 @@ import {
 	DropdownMenuSeparator,
 	DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { usePopoverDismissal } from "@chopin/editor/popover-dismissal";
 import { useMenuDismissal } from "../../menu-dismissal";
 import { LongPress } from "../long-press";
 import { QUICK_REACTIONS } from "../reactions";
@@ -278,9 +279,13 @@ export let MessageToolbar = memo(function MessageToolbar(
 		if (restoreFocus) addButton.current?.focus();
 	};
 	useMenuDismissal(pickerOpen, [addButton, picker], closePicker);
-	useMenuDismissal(
+	// Focus that lands on the messages themselves (a press in one, as the messages are a region the
+	// keyboard reaches) goes to nothing else, so it keeps the bar.
+	usePopoverDismissal(
 		pinned && !menuOpen && !pickerOpen,
-		[host, picker],
+		target =>
+			!!host.current?.contains(target) || !!picker.current?.contains(target)
+			|| (target instanceof Element && target.matches("[data-chat-scroll]")),
 		() => setPinned(false),
 	);
 
