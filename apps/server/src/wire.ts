@@ -54,6 +54,8 @@ export type SocketData = Identity & {
 	/** Settles once the last frame this socket sent has started being handled (`receive`). */
 	intake?: Promise<void>;
 	closed?: boolean;
+	/** The browser asked for Chat's history in pages (`chatPages=1`): it is greeted with the newest. */
+	chatPages?: true;
 };
 
 export type Socket = ServerWebSocket<SocketData>;

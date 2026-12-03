@@ -13,7 +13,12 @@ import { expect, test } from "./room";
 import type { Chat } from "../packages/protocol/index";
 import type { Locator, Page } from "@playwright/test";
 
-const MESSAGES = 240;
+/**
+ * As many as Chat's history holds when a document opens (`HISTORY_PAGE`, `apps/server/src/chat/
+ * pages.ts`), so every message is held and mounted from the start: reading older pages is
+ * `chat-history-pages.e2e.ts`, which runs under the same containment.
+ */
+const MESSAGES = 200;
 
 test.use({ trace: "off", viewport: { width: 1440, height: 900 } });
 

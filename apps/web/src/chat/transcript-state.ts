@@ -9,7 +9,7 @@ export type TranscriptState = {
 	entries: Chat.Entry[];
 	turn?: Chat.Turn;
 	activeAnchorId?: string;
-	completedWork: CompletedWork[];
+	completedWork: Completed[];
 	/**
 	 * Entries a Retry took out, with their sequence once known. An entry's id is never used again, so
 	 * a copy of one that arrives late, or again, does not bring it back. One that a later history
@@ -23,9 +23,44 @@ export type TranscriptState = {
 	 * the text before it arrives.
 	 */
 	waiting?: Record<string, Waiting>;
+	/**
+	 * The server holds entries older than the first here, which only a page brings (`chat:page`).
+	 * Without it the transcript is the whole of Chat, as from a server that sends everything.
+	 */
+	older?: true;
+	/**
+	 * The place the pages have read back to: where the first entry of the latest history or page was,
+	 * by its time and sequence (`Chat.PageAsk`). It moves to each page's first entry, which the server
+	 * reads from before it: an entry taken out or moved to the end leaves it where it was. A live
+	 * message read before it is in a page not read yet, which brings it as it is then. Absent once the
+	 * first entry of Chat is held.
+	 */
+	low?: Place;
+	/**
+	 * How many of the first entries were held before the latest history and not read again since.
+	 * They stay where the reader sees them and are asked for again, so what changed or left while the
+	 * connection was away is brought up to date (`pageAsk`).
+	 */
+	stale?: number;
+	/** Counts the histories applied: a page asked for before the latest one is not applied. */
+	generation?: number;
+	/**
+	 * How many messages have arrived, said live or new in a history, and none a page of older ones
+	 * brought: what a returning connection counts as news, however much was paged meanwhile.
+	 */
+	arrived?: number;
 };
 
 type Removed = { id: string; seq?: number };
+
+type Place = { id: string; ts: number; seq?: number };
+
+/**
+ * A turn that ended. Its span is kept by the sequences it began and ended at (`Chat.Turn.startSeq`)
+ * where the server said them, since a transcript of the newest entries alone cannot count from the
+ * first; otherwise by offsets among every entry, which the server sends then.
+ */
+type Completed = CompletedWork & { startSeq?: number; endSeq?: number };
 
 type Piece = { at: number; text: string };
 
@@ -36,7 +71,25 @@ type Waiting = {
 };
 
 export type TranscriptAction =
-	| { kind: "history"; entries: Chat.Entry[]; turn?: Chat.Turn; seq?: number }
+	| {
+		kind: "history";
+		entries: Chat.Entry[];
+		turn?: Chat.Turn;
+		seq?: number;
+		/** Older entries were left out (`Chat.History.more`). */
+		more?: boolean;
+	}
+	/**
+	 * The entries read right before the place `before` named (`TranscriptState.low`), asked for under
+	 * `generation`.
+	 */
+	| {
+		kind: "page";
+		generation: number;
+		before: string;
+		entries: Chat.Entry[];
+		more: boolean;
+	}
 	| { kind: "message"; entry: Chat.Entry }
 	/** `at` is where in the entry's text it begins, when the server said. */
 	| { kind: "delta"; id: string; text: string; at?: number }
@@ -61,10 +114,14 @@ export function progressOf(
 ): { working?: Chat.Turn & WorkingTurn; suspended?: CompletedWork; settled?: CompletedWork } {
 	if (current || quiet) {
 		if (!state.turn?.quiet) {
+			if (!state.turn) return {};
+			let entryOffset = turnStart(state.entries, state.turn);
 			return {
-				working: state.turn && state.activeAnchorId
-					? { ...state.turn, anchorId: state.activeAnchorId }
-					: state.turn,
+				working: {
+					...state.turn,
+					entryOffset,
+					...(state.activeAnchorId ? { anchorId: state.activeAnchorId } : {}),
+				},
 			};
 		}
 		// Nothing left of a quiet turn is for people to watch: it is drawn as the turn that ended.
@@ -72,7 +129,7 @@ export function progressOf(
 		return {
 			settled: {
 				turnId: state.turn.id,
-				entryOffset: state.turn.entryOffset,
+				entryOffset: turnStart(state.entries, state.turn),
 				endOffset: state.entries.length,
 				anchorId: state.activeAnchorId,
 			},
@@ -82,11 +139,24 @@ export function progressOf(
 	return {
 		suspended: {
 			turnId: state.turn.id,
-			entryOffset: state.turn.entryOffset,
+			entryOffset: turnStart(state.entries, state.turn),
 			endOffset: state.entries.length,
 			anchorId: state.activeAnchorId,
 		},
 	};
+}
+
+/** Where the first entry after sequence `seq` is among `entries`; their end when none is. */
+function after(entries: readonly Chat.Entry[], seq: number): number {
+	let at = entries.findIndex(entry => entry.seq !== undefined && entry.seq > seq);
+	return at < 0 ? entries.length : at;
+}
+
+/** Where a turn's entries begin among those held: 0 for a turn that began before all of them. */
+function turnStart(entries: readonly Chat.Entry[], turn: Chat.Turn): number {
+	return turn.startSeq === undefined
+		? Math.min(entries.length, turn.entryOffset)
+		: after(entries, turn.startSeq);
 }
 
 /**
@@ -113,15 +183,56 @@ export function offersStop(busy: boolean, turn: Chat.Turn | undefined, refused: 
 	return busy && (!turn?.quiet || refused);
 }
 
-/** The ended turns to draw, the quiet one still running among them. */
-export function shownWork(completed: CompletedWork[], settled?: CompletedWork): CompletedWork[] {
-	return settled ? [...completed, settled] : completed;
+/**
+ * The ended turns to draw, the quiet one still running among them, with their offsets among the
+ * entries held: a turn the server gave sequences is placed by them.
+ */
+export function shownWork(state: TranscriptState, settled?: CompletedWork): CompletedWork[] {
+	let completed = state.completedWork;
+	let held = completed.some(work => work.startSeq !== undefined)
+		? completed.map(({ startSeq, endSeq, ...work }) =>
+			startSeq === undefined ? work : {
+				...work,
+				entryOffset: after(state.entries, startSeq),
+				endOffset: endSeq === undefined ? state.entries.length : after(state.entries, endSeq),
+			}
+		)
+		: completed;
+	return settled ? [...held, settled] : held;
 }
 
 export let initialTranscript: TranscriptState = { entries: [], completedWork: [] };
 
+/** Entries a page asks for, as many as the server greets with. */
+export const PAGE_ENTRIES = 200;
+/** The most one ask reads again after a reconnect; the rest is read by the next. */
+const MAX_REREAD = 500;
+
+/**
+ * What to ask the server for next (`Chat.PageAsk`), or nothing. Entries held from before the latest
+ * history are read again first, all of them, so they are brought up to date where the reader sees
+ * them. Otherwise, where the server holds older entries, the page before the first held is asked
+ * for when the reader `wants` it, back to `until` where that names a message not held.
+ */
+export function pageAsk(
+	state: TranscriptState,
+	wants: boolean,
+	until?: string,
+): Omit<Chat.PageAsk, "kind" | "ts"> | undefined {
+	let low = state.low;
+	if (!low) return undefined;
+	let place = { before: low.id, time: low.ts, ...(low.seq === undefined ? {} : { seq: low.seq }) };
+	let stale = state.stale ?? 0;
+	if (stale > 0) return { ...place, limit: Math.min(stale, MAX_REREAD) };
+	if (!state.older || !wants) return undefined;
+	let target = until !== undefined && !state.entries.some(entry => entry.id === until)
+		? { until }
+		: {};
+	return { ...place, limit: PAGE_ENTRIES, ...target };
+}
+
 function anchor(entries: Chat.Entry[], turn: Chat.Turn): string | undefined {
-	return entries.slice(turn.entryOffset).find(canAnchor)?.id;
+	return entries.slice(turnStart(entries, turn)).find(canAnchor)?.id;
 }
 
 function withAnchor(state: TranscriptState): TranscriptState {
@@ -129,11 +240,15 @@ function withAnchor(state: TranscriptState): TranscriptState {
 	return { ...state, activeAnchorId: anchor(state.entries, state.turn) };
 }
 
+/**
+ * The ended turns with the one running when `next` begins, where it showed work. It ends where
+ * `next` begins: at its sequence or offset, or at the last entry held where none begins.
+ */
 function finish(
 	state: TranscriptState,
-	endOffset: number,
+	next: Chat.Turn | undefined,
 	entries: Chat.Entry[] = state.entries,
-): CompletedWork[] {
+): Completed[] {
 	let existing = state.completedWork.filter(item =>
 		entries.some(entry => entry.id === item.anchorId)
 	);
@@ -141,12 +256,21 @@ function finish(
 		!state.turn || !state.activeAnchorId
 		|| !entries.some(entry => entry.id === state.activeAnchorId)
 	) return existing;
+	let last = state.entries.reduce((seq, entry) => Math.max(seq, entry.seq ?? 0), 0);
 	return [...existing, {
 		turnId: state.turn.id,
 		entryOffset: state.turn.entryOffset,
-		endOffset,
+		endOffset: next?.entryOffset ?? state.entries.length,
 		anchorId: state.activeAnchorId,
+		...(state.turn.startSeq === undefined
+			? {}
+			: { startSeq: state.turn.startSeq, endSeq: next?.startSeq ?? last }),
 	}].slice(-50);
+}
+
+/** Where an entry is, as a page names the place it reads back to. */
+function placed(entry: Chat.Entry): Place {
+	return { id: entry.id, ts: entry.ts, ...(entry.seq === undefined ? {} : { seq: entry.seq }) };
 }
 
 /** The longer of two texts of an entry still streaming: the server only adds to it. */
@@ -355,6 +479,7 @@ export function transcriptReducer(
 				let known = shown.get(entry.id);
 				return known ? merged(known, entry) : entry;
 			});
+			let arrived = (state.arrived ?? 0) + entries.filter(entry => !shown.has(entry.id)).length;
 			if (action.seq !== undefined) {
 				let listed = new Set(entries.map(entry => entry.id));
 				// What arrived after the history was taken is newer than it, not taken out.
@@ -365,10 +490,24 @@ export function transcriptReducer(
 			}
 			let caught = withWaiting(state, entries, entries.map(entry => entry.id));
 			entries = caught.entries;
+			// A history of the newest entries alone leaves those held before its first where the reader
+			// sees them, to be read again (`stale`); one that does not reach them leaves a gap, so they go.
+			let first = action.more ? action.entries[0] : undefined;
+			let at = first ? state.entries.findIndex(entry => entry.id === first.id) : -1;
+			let listed = new Set(entries.map(entry => entry.id));
+			let kept = at > 0
+				? state.entries.slice(0, at).filter(entry =>
+					!listed.has(entry.id) && !isRemoved(state, entry.id)
+				)
+				: [];
+			if (kept.length) entries = [...kept, ...entries];
+			// Whether the server holds entries older than its first is what it says, whatever was held.
+			let older = action.more;
+			let low = action.more && first ? placed(first) : undefined;
 			let sameTurn = state.turn?.id === action.turn?.id;
 			let completedWork = sameTurn
 				? state.completedWork.filter(item => entries.some(entry => entry.id === item.anchorId))
-				: finish(state, action.turn?.entryOffset ?? state.entries.length, entries);
+				: finish(state, action.turn, entries);
 			let snapshot = Math.max(state.snapshot ?? -Infinity, action.seq ?? -Infinity);
 			// A history that lacks an entry its sequence covers was taken after it was taken out.
 			let removed = state.removed?.filter(item =>
@@ -381,10 +520,72 @@ export function transcriptReducer(
 				...(removed?.length ? { removed } : {}),
 				...(Number.isFinite(snapshot) ? { snapshot } : {}),
 				...(caught.waiting ? { waiting: caught.waiting } : {}),
+				...(older ? { older: true as const } : {}),
+				...(low ? { low } : {}),
+				...(kept.length ? { stale: kept.length } : {}),
+				generation: (state.generation ?? 0) + 1,
+				arrived,
 				activeAnchorId: sameTurn && entries.some(entry => entry.id === state.activeAnchorId)
 					? state.activeAnchorId
 					: undefined,
 				completedWork,
+			});
+		}
+		case "page": {
+			// Asked for under an earlier history, or from a place pages have since read past.
+			if (action.generation !== (state.generation ?? 0) || state.low?.id !== action.before) {
+				return state;
+			}
+			let stale = state.stale ?? 0;
+			let page = action.entries.filter(entry => !isRemoved(state, entry.id));
+			let copies = new Map(page.map(entry => [entry.id, entry]));
+			// An entry of the place's second whose order is unknown may come again with the page: it is
+			// merged where it is held.
+			let fresh = state.entries.slice(stale).map(entry => {
+				let copy = copies.get(entry.id);
+				return copy ? merged(entry, copy) : entry;
+			});
+			let freshIds = new Set(fresh.map(entry => entry.id));
+			let older = state.entries.slice(0, stale);
+			let read = new Map(older.map(entry => [entry.id, entry]));
+			let added = page.filter(entry => !freshIds.has(entry.id)).map(entry => {
+				let held = read.get(entry.id);
+				return held ? merged(held, entry) : entry;
+			});
+			// Entries held from before the latest history that the page reaches over were read again:
+			// those it lacks were taken out while the connection was away. Those older than its first
+			// are read again next, unless nothing on the server is older.
+			let reached = added.length ? older.findIndex(entry => entry.id === added[0]!.id) : -1;
+			let still = !action.more
+				? []
+				: added.length === 0
+				? older
+				: reached >= 0
+				? older.slice(0, reached)
+				: [];
+			let entries = [...still, ...added, ...fresh];
+			let ids = new Set(entries.map(entry => entry.id));
+			let gone = new Set(state.entries.filter(entry => !ids.has(entry.id)).map(entry => entry.id));
+			let caught = withWaiting(state, entries, added.map(entry => entry.id));
+			let more = still.length ? state.older : action.more;
+			// The place moves to the page's first entry, even where the page brought nothing new (entries
+			// of one second said before sequences, read again): the next page is then read from before it,
+			// so no page is asked for twice.
+			let low = !more && !still.length ? undefined : page[0] ? placed(page[0]) : state.low;
+			let { older: _older, low: _low, stale: _stale, ...rest } = caught;
+			return withAnchor({
+				...rest,
+				...(more ? { older: true as const } : {}),
+				...(low ? { low } : {}),
+				...(still.length ? { stale: still.length } : {}),
+				...(gone.size
+					? {
+						completedWork: state.completedWork.filter(item => !gone.has(item.anchorId)),
+						...(state.activeAnchorId && gone.has(state.activeAnchorId)
+							? { activeAnchorId: undefined }
+							: {}),
+					}
+					: {}),
 			});
 		}
 		case "message": {
@@ -399,16 +600,36 @@ export function transcriptReducer(
 			}
 			let index = state.entries.findIndex(item => item.id === entry.id);
 			let entries: Chat.Entry[];
+			let stale = state.stale ?? 0;
 			if (index >= 0) {
 				entries = replaced(state.entries, index, merged(state.entries[index]!, entry));
+				// One held from before the latest history that moved to the end (its turn started) is read
+				// again with this copy, and leaves those still to be read.
+				if (index < stale && entries[index]?.id !== entry.id) {
+					let { stale: _stale, ...rest } = state;
+					return withAnchor(withWaiting(
+						stale > 1 ? { ...rest, stale: stale - 1 } : rest,
+						entries,
+						[entry.id],
+					));
+				}
 			} else if (
 				state.snapshot !== undefined && entry.seq !== undefined && entry.seq <= state.snapshot
 			) {
 				// Older than the history applied, which did not have it: it had been taken out.
 				return state;
+			} else if (state.low && readsAfter(state.low, entry)) {
+				// Read before the place the pages have reached: it is in a page not read yet, which brings
+				// it as it is then.
+				return state;
 			} else {
 				entries = [...state.entries];
 				entries.splice(placeOf(entries, entry), 0, entry);
+				return withAnchor(withWaiting(
+					{ ...state, arrived: (state.arrived ?? 0) + 1 },
+					entries,
+					[entry.id],
+				));
 			}
 			return withAnchor(withWaiting(state, entries, [entry.id]));
 		}
@@ -459,7 +680,7 @@ export function transcriptReducer(
 				// Completion and its tool projection commit together, preserving the open disclosure.
 				completedWork: sameTurn
 					? state.completedWork
-					: finish(state, action.turn?.entryOffset ?? state.entries.length),
+					: finish(state, action.turn),
 			});
 		}
 		case "reactions": {
@@ -502,8 +723,11 @@ export function transcriptReducer(
 			if (!state.entries.some(entry => gone.has(entry.id))) {
 				return added.length || dropped ? next : state;
 			}
+			let stale = state.entries.slice(0, state.stale ?? 0).filter(entry => !gone.has(entry.id));
+			let { stale: _stale, ...fresh } = next;
 			return {
-				...next,
+				...fresh,
+				...(stale.length ? { stale: stale.length } : {}),
 				entries: state.entries.filter(entry => !gone.has(entry.id)),
 				completedWork: state.completedWork.filter(item => !gone.has(item.anchorId)),
 				...(state.activeAnchorId && gone.has(state.activeAnchorId)

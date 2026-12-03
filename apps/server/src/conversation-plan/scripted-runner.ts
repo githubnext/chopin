@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { ulid } from "@chopin/dialect";
+import { snapshotSeq } from "../chat/chronology";
 import { type Call, calls, held, MAX_SCRIPT_BYTES, reason, substitute } from "./scripted-script";
 
 type Tool = {
@@ -44,6 +45,7 @@ export function scriptedRunner(
 			handle: "chopin",
 			started: Date.now(),
 			entryOffset: chat.entries.length,
+			startSeq: snapshotSeq(chat),
 			responded: false,
 		};
 		chat.busy = true;

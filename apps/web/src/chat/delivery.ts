@@ -237,7 +237,12 @@ export type OutboxAction =
 	/** Entries with these ids arrived: the server has them. */
 	| { kind: "seen"; ids: readonly string[] }
 	/** A whole transcript arrived: what is in it is no longer only ours, and what is not is gone. */
-	| { kind: "history"; ids: readonly string[] };
+	| { kind: "history"; ids: readonly string[] }
+	/**
+	 * Chat holds only what was said from `before` on (`TranscriptState.low`): a message the server has
+	 * that was said earlier is in a page not read, where it shows when read, and no longer here.
+	 */
+	| { kind: "older"; before: number };
 
 /** Whether `ids` hold this message: under the request id, or the id the server answered with. */
 function held(ids: ReadonlySet<string>, item: Outgoing): boolean {
@@ -289,6 +294,10 @@ export function outboxReducer(
 		case "history": {
 			let ids = new Set(action.ids);
 			return outbox.filter(item => !held(ids, item) && !item.acknowledged);
+		}
+		case "older": {
+			let kept = outbox.filter(item => !item.acknowledged || item.ts >= action.before);
+			return kept.length === outbox.length ? outbox : kept;
 		}
 	}
 }

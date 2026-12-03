@@ -94,7 +94,7 @@ export type ConnectionFacts = {
 	current: boolean;
 	/** The reply the transcript shows running. */
 	turn: string | undefined;
-	/** How many messages the transcript holds. */
+	/** How many messages have arrived in the transcript (`TranscriptState.arrived`). */
 	messages: number;
 	/** The Planner's own connection, as the page words it, where the banner tells it. */
 	planner: PlannerStatus | undefined;

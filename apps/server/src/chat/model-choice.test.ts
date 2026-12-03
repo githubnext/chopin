@@ -877,7 +877,7 @@ describe("a Planner turn", () => {
 			let frames: Array<{ kind: string; unreadable?: boolean }> = [];
 			Chat.greet(
 				opened.plan.chat,
-				{ send: (text: string) => frames.push(JSON.parse(text)) } as never,
+				{ data: {}, send: (text: string) => frames.push(JSON.parse(text)) } as never,
 			);
 			return frames.filter(frame => frame.kind.startsWith("chat:model")).map(frame => [
 				frame.kind,

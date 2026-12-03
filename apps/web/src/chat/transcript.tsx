@@ -52,11 +52,14 @@ import type { CardLink } from "../conversation-plan/links";
 import { displayText, group, rowsOf, workAnnouncement, workPhase } from "./model";
 import { makeGroupCache } from "./group-cache";
 import {
+	arrivals,
 	arrivedInBulk,
 	earlierRows,
 	FIRST_MESSAGES,
 	IDLE_WAIT_MS,
+	lastHeld,
 	newestRows,
+	rowHolding,
 } from "./newest-first";
 import { movedOffers, slideOffset } from "./offer-motion";
 import { WorkProgress } from "./work-progress";
@@ -129,6 +132,17 @@ export type TranscriptDecisions = {
 };
 
 let gutterFormat: Intl.DateTimeFormat | undefined;
+
+/** What a row holds, each by the key the transcript tells arrivals apart by. */
+function atomsOf(item: ResearchTranscriptItem): string[] {
+	if (item.kind === "messages") return item.messages.map(message => message.id);
+	if (item.kind === "research") return [`research:${item.offer.id}`];
+	if (item.kind === "note") return [`note:${item.id}`];
+	return [item.id];
+}
+
+/** How far above the top of the pane older messages are asked for: well before the reader gets there. */
+const OLDER_MARGIN_PX = 1200;
 
 /** The time a grouped message shows in the avatar's gutter: the hour and minute alone, as Slack's. */
 function clock(ts: number): string {
@@ -729,6 +743,20 @@ export function ThreadRoot(
  * Memoized: Chat renders again with every key typed in its composer, and a long transcript is
  * hundreds of messages that the key does not change.
  */
+type ReadingPlace = { id: string; top: number };
+
+/** The message at the top of the pane, and how far below the pane's top it starts. */
+function readingPlace(element: HTMLElement): ReadingPlace | undefined {
+	let pane = element.getBoundingClientRect();
+	if (!pane.height) return undefined;
+	let hit = element.ownerDocument.elementFromPoint(pane.left + pane.width / 2, pane.top + 1);
+	let row = hit?.closest<HTMLElement>("[data-chat-message-id]")
+		?? [...element.querySelectorAll<HTMLElement>("[data-chat-message-id]")]
+			.find(item => item.getBoundingClientRect().bottom > pane.top);
+	let id = row?.dataset.chatMessageId;
+	return row && id ? { id, top: row.getBoundingClientRect().top - pane.top } : undefined;
+}
+
 export let Transcript = memo(function Transcript(
 	{
 		active,
@@ -748,6 +776,8 @@ export let Transcript = memo(function Transcript(
 		local,
 		note,
 		live,
+		older = false,
+		onOlder,
 		onCardLink,
 		onAddExcerpt,
 		onOpenChild,
@@ -761,6 +791,7 @@ export let Transcript = memo(function Transcript(
 		onRetryAnalysis,
 		onRetryJob,
 		sourceDestination,
+		onSourceShown,
 		suspendedWork,
 		threads,
 		working,
@@ -796,6 +827,10 @@ export let Transcript = memo(function Transcript(
 		handle: string;
 		/** False until the current connection's history has arrived. */
 		live?: boolean;
+		/** Chat holds older messages than these, which a page brings (`history-pages.ts`). */
+		older?: boolean;
+		/** Asked for more of them: the reader is near the top, with every row mounted. */
+		onOlder?: () => void;
 		/** Drop a message the server refused. */
 		onDelete?: (id: string) => void;
 		onReact?: (id: string, emoji: string, on: boolean) => void;
@@ -809,6 +844,8 @@ export let Transcript = memo(function Transcript(
 		suspendedWork?: CompletedWork;
 		working?: WorkingTurn;
 		sourceDestination?: ChatDestination;
+		/** The message `sourceDestination` names is shown, scrolled to and marked. */
+		onSourceShown?: (token: number) => void;
 	},
 ) {
 	let scroller = useRef<HTMLDivElement>(null);
@@ -839,7 +876,9 @@ export let Transcript = memo(function Transcript(
 	};
 	// The animation frame in which the transcript next moves to its newest line.
 	let pin = useRef(0);
-	let previous = useRef<{ groups: Set<string>; atoms: Set<string>; planned: boolean }>(undefined);
+	let previous = useRef<
+		{ groups: Set<string>; atoms: Set<string>; planned: boolean; keys: Map<string, string> }
+	>(undefined);
 	let entered = useRef(new Set<string>());
 	let places = useRef(new Map<string, OfferPlace>());
 	let stamp = useRef(0);
@@ -921,29 +960,32 @@ export let Transcript = memo(function Transcript(
 				: sourceDestination,
 		[sourceDestination, sourceRow],
 	);
+	let before = previous.current;
+	let used = new Set<string>();
 	let keyed = groups.map(item => {
 		if (item.kind === "research") return { item, key: `research:${item.offer.id}` };
 		if (item.kind === "system") return { item, key: item.id };
 		if (item.kind === "note") return { item, key: `note:${item.id}` };
 		let first = item.messages[0]!;
 		let turn = first.working ? working?.id : turns.get(first.id);
-		return { item, key: turn ? `turn:${turn}` : `sent-${first.id}` };
+		if (turn) return { item, key: `turn:${turn}` };
+		// A row keeps its key when older messages of its speaker join it above (a page), so it is not
+		// mounted again under the reader.
+		let kept = item.messages.map(message => before?.keys.get(message.id))
+			.find(key => key?.startsWith("sent-") && !used.has(key));
+		let key = kept ?? `sent-${first.id}`;
+		while (used.has(key)) key += "'";
+		used.add(key);
+		return { item, key };
 	});
-	let atoms = new Set(
-		groups.flatMap(item =>
-			item.kind === "messages"
-				? item.messages.map(message => message.id)
-				: [
-					item.kind === "research"
-						? `research:${item.offer.id}`
-						: item.kind === "note"
-						? `note:${item.id}`
-						: item.id,
-				]
-		),
-	);
-	let before = previous.current;
-	let entering = new Set(before ? [...atoms].filter(atom => !before.atoms.has(atom)) : []);
+	let rowAtoms = keyed.map(({ item }) => atomsOf(item));
+	let flat = rowAtoms.flat();
+	let atoms = new Set(flat);
+	let entering = new Set(before ? flat.filter(atom => !before.atoms.has(atom)) : []);
+	// What was held, and what is new above it (a page) and after it (said since), one render may
+	// bring both.
+	let heldUntil = before ? lastHeld(flat, before.atoms) : -1;
+	let arrived = before ? arrivals(flat, before.atoms, entering) : { above: 0, after: atoms.size };
 	// History, reconnects and document switches arrive in bulk; only live arrivals move.
 	let animate = !!live && !!before && entering.size <= 3;
 	// Marks stay for the row's lifetime: dropping one on the next render would cut its fade short.
@@ -962,20 +1004,62 @@ export let Transcript = memo(function Transcript(
 	// The oldest rows not mounted yet (`newest-first.ts`). A transcript that arrives in bulk mounts
 	// its newest screenful with the document, and the rest in the steps below, once it has painted.
 	let sizes = keyed.map(({ item }) => item.kind === "messages" ? item.messages.length : 1);
-	let [mounting, setMounting] = useState<{ bulk?: Chat.Entry[]; from: number }>({ from: 0 });
-	let from = Math.min(mounting.from, keyed.length);
+	// The first row mounted is found by the message it holds (`first`), so rows a page puts above it
+	// leave every row mounted where it is: a page never unmounts a row.
+	let [mounting, setMounting] = useState<{ bulk?: Chat.Entry[]; from: number; first?: string }>({
+		from: 0,
+	});
+	let from = rowHolding(rowAtoms, mounting.first, mounting.from);
+	// The row a link's message is drawn at (`destination`): one that draws nothing has none of its own.
+	let target = destination?.source.messageId;
 	// Set once for each arrival, from the render that finds it; a live message changes nothing.
-	if (mounting.bulk !== entries && arrivedInBulk(before ? entering.size : atoms.size)) {
+	if (mounting.bulk !== entries && arrivedInBulk(arrived.after)) {
+		// A history, a reconnect's or another document's, mounts its newest rows first.
 		from = newestRows(sizes, FIRST_MESSAGES);
-		setMounting({ bulk: entries, from });
+		setMounting({ bulk: entries, from, first: rowAtoms[from]?.[0] });
+	} else if (mounting.bulk !== entries && arrived.above > 0) {
+		// Older messages a page brought go above the rows mounted, which stay mounted and where the
+		// reader sees them; the new rows mount in the steps below, down to a message a link waits for.
+		from = rowHolding(rowAtoms, mounting.first ?? flat.find(atom => before!.atoms.has(atom)), from);
+		// A screenful above it too, so it is shown in the middle of the pane, not at its very top.
+		let linked = target === undefined ? -1 : rowAtoms.findIndex(row => row.includes(target));
+		if (linked >= 0 && linked < from) {
+			from = newestRows(sizes.slice(0, linked + 1), FIRST_MESSAGES);
+		}
+		setMounting({ bulk: entries, from, first: rowAtoms[from]?.[0] });
 	}
+	// Where the reader is, taken before rows are put above them (a step mounting older rows, or a page
+	// whose messages join the first row), and kept after: the browser keeps it only while the pane is
+	// scrolled away from its very top, and not at all at the top, where a page lands.
+	let firstMounted = rowAtoms[from]?.[0];
+	let shownFirst = useRef<string | undefined>(undefined);
+	let place = useRef<ReadingPlace | undefined>(undefined);
+	if (
+		active && !place.current && scroller.current
+		&& (arrived.above > 0
+			|| (shownFirst.current !== undefined && firstMounted !== shownFirst.current))
+	) {
+		place.current = readingPlace(scroller.current);
+	}
+	useLayoutEffect(() => {
+		shownFirst.current = firstMounted;
+		let kept = place.current;
+		place.current = undefined;
+		let element = scroller.current;
+		if (!kept || !element) return;
+		let row = element.querySelector(`[data-chat-message-id="${CSS.escape(kept.id)}"]`);
+		if (!row) return;
+		let moved = row.getBoundingClientRect().top - element.getBoundingClientRect().top - kept.top;
+		if (Math.abs(moved) >= 1) element.scrollTop += moved;
+	});
 	useEffect(() => {
 		if (from === 0) return;
 		let idle: number | undefined;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		let step = () => {
 			startTransition(() => {
-				setMounting(current => ({ ...current, from: earlierRows(sizes, current.from) }));
+				let next = earlierRows(sizes, from);
+				setMounting(current => ({ ...current, from: next, first: rowAtoms[next]?.[0] }));
 			});
 		};
 		// After the frame that paints what is mounted, and then when the page is idle, so a step
@@ -991,8 +1075,8 @@ export let Transcript = memo(function Transcript(
 			if (idle !== undefined) cancelIdleCallback(idle);
 			clearTimeout(timer);
 		};
-		// `sizes` is new with each render and read only for the rows above `from`, which later
-		// messages do not change.
+		// `sizes` and `rowAtoms` are new with each render and read only for the rows above `from`,
+		// which later messages do not change; a page above changes `from`.
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [from]);
 	let readySubscribe = useCallback(
@@ -1047,11 +1131,13 @@ export let Transcript = memo(function Transcript(
 	}
 
 	useLayoutEffect(() => {
-		// Your own message always comes into view, wherever you had scrolled.
+		// Your own message always comes into view, wherever you had scrolled: one said now, after what
+		// was held, not one of yours a page of older messages brought above.
+		let position = new Map(flat.map((atom, index) => [atom, index]));
 		if (
 			messages.some(message =>
 				entering.has(message.id) && message.author.kind === "member"
-				&& message.author.handle === handle
+				&& message.author.handle === handle && (position.get(message.id) ?? -1) > heldUntil
 			)
 		) {
 			pinned.current = true;
@@ -1067,7 +1153,12 @@ export let Transcript = memo(function Transcript(
 			}
 		}
 		let rows = new Set(keyed.map(entry => entry.key));
-		previous.current = { groups: rows, atoms, planned: !!conversationPlan };
+		previous.current = {
+			groups: rows,
+			atoms,
+			planned: !!conversationPlan,
+			keys: new Map(keyed.flatMap(({ key }, index) => rowAtoms[index]!.map(atom => [atom, key]))),
+		};
 		for (let mark of entered.current) {
 			if (!atoms.has(mark) && !rows.has(mark.slice(4))) entered.current.delete(mark);
 		}
@@ -1214,6 +1305,51 @@ export let Transcript = memo(function Transcript(
 		return () => observer.disconnect();
 	}, [active, stampOffers]);
 
+	// Near the top of what is held, with every row mounted, the reader is shown older messages: asked
+	// for again after each page, for as long as the reader stays near the top.
+	let olderRow = useRef<HTMLParagraphElement>(null);
+	let nearTop = useRef(false);
+	let mountedAll = from === 0;
+	// At most one page for each thing the reader does (a turn of the wheel, a key, a drag): one that
+	// lands, its rows mounted above the reader, does not ask for the next by itself. A pane too short to
+	// scroll has nothing the reader can do, so it asks.
+	let armed = useRef(true);
+	let olderNow = useRef(() => {});
+	olderNow.current = () => {
+		if (!nearTop.current || !mountedAll || !older) return;
+		let element = scroller.current;
+		if (!armed.current && element && element.scrollHeight > element.clientHeight + 1) return;
+		armed.current = false;
+		onOlder?.();
+	};
+	let reached = () => {
+		armed.current = true;
+		olderNow.current();
+	};
+	useEffect(() => {
+		let row = olderRow.current;
+		let element = scroller.current;
+		if (!older || !row || !element) return;
+		let observer = new IntersectionObserver(found => {
+			nearTop.current = found.some(item => item.isIntersecting);
+			olderNow.current();
+		}, { root: element, rootMargin: `${OLDER_MARGIN_PX}px 0px 0px 0px` });
+		observer.observe(row);
+		return () => {
+			observer.disconnect();
+			nearTop.current = false;
+		};
+	}, [older]);
+	useEffect(() => olderNow.current(), [entries, mountedAll]);
+	// A link's message held but drawing nothing, with no row before it held: the row it is shown at is
+	// in an older page, read until it is here.
+	let unplaced = !!sourceDestination && rowOf.get(sourceDestination.source.messageId) === null;
+	useEffect(() => {
+		if (active && unplaced && older) onOlder?.();
+	}, [active, unplaced, older, entries, onOlder]);
+
+	let targetRow = target === undefined ? -1 : rowAtoms.findIndex(row => row.includes(target));
+	let targetMounted = targetRow >= 0 && targetRow >= from;
 	useEffect(() => {
 		if (!active || !destination) return;
 		let message = Array.from(
@@ -1224,16 +1360,20 @@ export let Transcript = memo(function Transcript(
 		pinned.current = false;
 		flush.current = false;
 		follow.current = false;
+		// The jump is not the reader reaching the top: it reads no older page by itself.
+		armed.current = false;
 		cancelAnimationFrame(pin.current);
 		message.scrollIntoView({ block: "center", inline: "nearest" });
 		let exact = highlightSource(sourceOwner.current, message, destination.source);
 		message.dataset.sourceExact = String(exact);
+		onSourceShown?.(destination.token);
 		return () => {
 			clearSourceHighlight(sourceOwner.current);
 			delete message.dataset.sourceExact;
 		};
-		// Again once every row is mounted, for a message older than the first ones mounted.
-	}, [active, destination, from === 0]);
+		// Again once the message's row is mounted (a page brought it, or the rows above the first
+		// mounted reached it), and only then.
+	}, [active, destination, targetMounted]);
 
 	let view = (
 		<div
@@ -1289,8 +1429,20 @@ export let Transcript = memo(function Transcript(
 				ref={stack}
 			>
 				{lead}
-				{compactions?.filter(item => !item.afterEntryId || rowOf.get(item.afterEntryId) === null)
-					.map(item => <CompactionDivider compaction={item} key={`compact:${item.id}`} />)}
+				{older && (
+					<p
+						className="px-1 text-left text-sm text-text-tertiary"
+						data-chat-older=""
+						ref={olderRow}
+					>
+						Loading earlier messages…
+					</p>
+				)}
+				{/* A compaction before every drawn row is drawn once the first message is here. */}
+				{!older
+					&& compactions?.filter(item =>
+						!item.afterEntryId || rowOf.get(item.afterEntryId) === null
+					).map(item => <CompactionDivider compaction={item} key={`compact:${item.id}`} />)}
 				{empty && (
 					<p
 						className="px-1 text-left text-sm text-text-tertiary"
@@ -1440,7 +1592,13 @@ export let Transcript = memo(function Transcript(
 	);
 
 	return (
-		<div className="chat-scroll-host flex min-h-0 min-w-0 flex-1 flex-col">
+		<div
+			className="chat-scroll-host flex min-h-0 min-w-0 flex-1 flex-col"
+			onWheel={reached}
+			onKeyDown={reached}
+			onPointerDown={reached}
+			onTouchStart={reached}
+		>
 			{view}
 			<OverlayScrollbar content={stack} scroller={scroller} />
 		</div>

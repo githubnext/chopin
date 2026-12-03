@@ -1137,14 +1137,17 @@ export function RoomWorkspace(
 	useEffect(() => {
 		setSourceDestination(undefined);
 	}, [room]);
+	// Marked for a moment once Chat shows the message, however many pages it read to reach it; one it
+	// never reaches (taken out) is let go in a while.
+	let [sourceShown, setSourceShown] = useState<number>();
 	useEffect(() => {
 		if (!sourceDestination) return;
 		let token = sourceDestination.token;
 		let timeout = window.setTimeout(() => {
 			setSourceDestination(current => current?.token === token ? undefined : current);
-		}, 3_000);
+		}, sourceShown === token ? 3_000 : 30_000);
 		return () => window.clearTimeout(timeout);
-	}, [sourceDestination]);
+	}, [sourceDestination, sourceShown]);
 
 	useEffect(() => {
 		let previous = priorConversation.current;
@@ -2272,6 +2275,7 @@ export function RoomWorkspace(
 								onRetryAnalysis={retryAnalysis}
 								onRetryJob={retryJob}
 								sourceDestination={sourceDestination}
+								onSourceShown={setSourceShown}
 								researchOffers={researchEnabled && conversation.enabled
 									? {
 										links: researchLinks.links,

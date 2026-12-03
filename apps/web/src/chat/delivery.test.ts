@@ -124,6 +124,18 @@ describe("the outbox", () => {
 		expect(outbox.map(entry => entry.payload.requestId)).toEqual([uuid(3), uuid(4)]);
 	});
 
+	test("a message the server acknowledged, said before every message Chat holds, is shown in its page", () => {
+		let outbox = build(item(1), item(5), item(9));
+		for (let n of [1, 5]) {
+			outbox = outboxReducer(outbox, { kind: "attempt", id: uuid(n) });
+			outbox = outboxReducer(outbox, { kind: "acknowledge", id: uuid(n) });
+		}
+		// Chat holds only what was said from 1_700_000_004 on: 1 is in an older page, not sending.
+		outbox = outboxReducer(outbox, { kind: "older", before: 1_700_000_004 });
+		expect(outbox.map(entry => entry.payload.requestId)).toEqual([uuid(5), uuid(9)]);
+		expect(outboxReducer(outbox, { kind: "older", before: 1_700_000_004 })).toBe(outbox);
+	});
+
 	test("deleting a message the server refused drops it from the browser, which is all that holds it", () => {
 		let outbox = build(item(1), item(2));
 		outbox = outboxReducer(outbox, { kind: "drop", id: uuid(1) });

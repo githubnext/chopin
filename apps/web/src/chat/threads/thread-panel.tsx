@@ -443,8 +443,8 @@ export function ThreadPanel(
 		[view.transcript, live],
 	);
 	let completedWork = useMemo(
-		() => shownWork(view.transcript.completedWork, settledWork),
-		[view.transcript.completedWork, settledWork],
+		() => shownWork(view.transcript, settledWork),
+		[view.transcript.completedWork, view.transcript.entries, settledWork],
 	);
 	let replyCount = Math.max(
 		summaryCount ?? 0,

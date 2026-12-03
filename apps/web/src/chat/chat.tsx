@@ -147,6 +147,7 @@ import { initialThreadsState, threadsReducer } from "./threads/thread-model";
 import { LiveFrames } from "./live-frames";
 import { Transcript } from "./transcript";
 import { queuedActions } from "./queued-actions";
+import { useHistoryPages } from "./history-pages";
 
 let LazyThreadPanel = lazy(() => import("./threads/thread-panel"));
 import {
@@ -226,6 +227,8 @@ export type ChatProps = {
 	decisions?: TranscriptDecisions;
 	researchOffers?: ResearchOfferControls;
 	sourceDestination?: ChatDestination;
+	/** The message `sourceDestination` names is shown, scrolled to and marked. */
+	onSourceShown?: (token: number) => void;
 	/** The document's running build, which Chat shows in a card under its transcript. */
 	build?: BuildRun;
 	/** Opens Build, where the running build's tasks are. */
@@ -336,6 +339,7 @@ export function Chat(
 		decisions,
 		researchOffers,
 		sourceDestination,
+		onSourceShown,
 		people = [],
 		notice,
 		emptyNotice,
@@ -558,15 +562,23 @@ export function Chat(
 	// the same Wire. Only that transcript makes this composer current.
 	if (!connected) synchronized.current = undefined;
 	let transcriptReady = connected && synchronized.current === wire;
+	// A message the server took, said before every one Chat holds, shows in its page once read.
+	let low = transcript.low?.ts;
+	useEffect(() => {
+		if (low !== undefined && outbox.some(item => item.acknowledged && item.ts < low)) {
+			dispatchOutbox({ kind: "older", before: low });
+		}
+	}, [low, outbox]);
 	let reportTranscript = useRef(onTranscript);
 	reportTranscript.current = onTranscript;
 	useEffect(() => {
+		// Messages that arrived, not those held: a page of older ones read meanwhile is no news.
 		reportTranscript.current?.({
 			turn: turn?.id,
-			messages: entries.length,
+			messages: transcript.arrived ?? 0,
 			current: transcriptReady,
 		});
-	}, [turn?.id, entries.length, transcriptReady]);
+	}, [turn?.id, transcript.arrived, transcriptReady]);
 	// The document says when the connection is lost; Chat only holds back what it cannot send.
 	let connectionNotice = useConnectionNotice(!connected, wire?.restarting);
 	let quietRestart = useRef(false);
@@ -697,8 +709,18 @@ export function Chat(
 		[transcript, transcriptReady, quiet],
 	);
 	let completedWork = useMemo(
-		() => shownWork(transcript.completedWork, settledWork),
-		[transcript.completedWork, settledWork],
+		() => shownWork(transcript, settledWork),
+		[transcript.completedWork, transcript.entries, settledWork],
+	);
+	// Chat's older entries, a page at a time: back to a message a decision cites, and as the reader
+	// nears the top of what is held.
+	let sourceTarget = sourceDestination?.source.messageId;
+	let readOlder = useHistoryPages(
+		wire,
+		transcript,
+		dispatchTranscript,
+		transcriptReady,
+		sourceTarget,
 	);
 	// `#` and `@` both open at the caret; the one typed nearer to it is the one being written.
 	let hashed = referencesEnabled && composerReady && !submitting
@@ -811,9 +833,11 @@ export function Chat(
 
 	useEffect(() => {
 		if (!wire) return;
-		// History seeds `seen`; only later message frames are arrivals.
+		// History seeds `seen`; only later message frames are arrivals. One the history's sequence
+		// covers was said before it, in an older page than it held.
 		let loaded = false;
 		let seen = new Set<string>();
+		let said: number | undefined;
 		let responded: TranscriptAction = { kind: "responded" };
 
 		// Streaming arrives as deltas against an entry already in the list, so
@@ -823,11 +847,13 @@ export function Chat(
 				loaded = true;
 				synchronized.current = wire;
 				seen = new Set(frame.entries.map(entry => entry.id));
+				said = frame.seq;
 				dispatchTranscript({
 					kind: "history",
 					entries: frame.entries,
 					turn: frame.turn,
 					...(frame.seq === undefined ? {} : { seq: frame.seq }),
+					...(frame.more ? { more: true } : {}),
 				});
 				dispatchOutbox({ kind: "history", ids: frame.entries.map(entry => entry.id) });
 				dispatchIntents({ kind: "history", entries: frame.entries, handle });
@@ -846,7 +872,9 @@ export function Chat(
 				});
 			}),
 			wire.on<Wire.Message>("chat:message", frame => {
-				if (loaded && !seen.has(frame.entry.id)) {
+				let earlier = said !== undefined && frame.entry.seq !== undefined
+					&& frame.entry.seq <= said;
+				if (loaded && !seen.has(frame.entry.id) && !earlier) {
 					activity.current?.({
 						type: "message",
 						busy: reportedBusy.current,
@@ -864,11 +892,14 @@ export function Chat(
 				dispatchTranscript({ kind: "removed", ids: frame.ids });
 			}),
 			wire.on<Wire.Reactions>("chat:reactions", frame => {
-				dispatchTranscript({
-					kind: "reactions",
+				let seq = frame.reactionsSeq === undefined ? {} : { reactionsSeq: frame.reactionsSeq };
+				dispatchTranscript({ kind: "reactions", id: frame.id, reactions: frame.reactions, ...seq });
+				// A thread open on a message older than the pages read shows them on its root too.
+				dispatchThreads({
+					kind: "root-reactions",
 					id: frame.id,
 					reactions: frame.reactions,
-					...(frame.reactionsSeq === undefined ? {} : { reactionsSeq: frame.reactionsSeq }),
+					...seq,
 				});
 				dispatchIntents({
 					kind: "settle",
@@ -1668,8 +1699,11 @@ export function Chat(
 				: undefined}
 			researchOffers={steadyResearchOffers}
 			sourceDestination={sourceDestination}
+			onSourceShown={onSourceShown}
 			threads={transcriptThreads}
 			entries={shownEntries}
+			older={!!transcript.older}
+			onOlder={readOlder}
 			onDelete={deleteMessage}
 			onReact={reactTo}
 			reactionIntents={intents}
