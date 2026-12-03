@@ -28,6 +28,17 @@ pub struct Record {
 	pub namespace: String,
 	pub session: u32,
 	pub compartment: Option<u32>,
+	/// Detached, its namespace being deleted: Windows deletes one only once every connection made in
+	/// it has left TIME_WAIT, which can take minutes, so the record stays until the deletion is done.
+	pub deleting: bool,
+}
+
+/// How a namespace's deletion went: done, or under way, its record to be forgotten by the platform
+/// once it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Deleted {
+	Now,
+	Later,
 }
 
 /// What the helper needs of Windows.
@@ -41,7 +52,9 @@ pub trait Platform {
 	fn new_namespace_id(&self) -> String;
 	/// Makes the network namespace `id`, with no adapter, and answers its compartment.
 	fn create_compartment(&self, id: &str) -> Result<u32, String>;
-	fn delete_compartment(&self, id: &str) -> Result<(), String>;
+	/// Deletes `record`'s namespace: at once, or, while Windows holds it, in the background,
+	/// forgetting `record` once it is gone. A deletion already under way is not started again.
+	fn delete_compartment(&self, record: &Record) -> Result<Deleted, String>;
 	fn set_session_compartment(&self, session: u32, compartment: u32) -> Result<(), String>;
 	/// Listens on 127.0.0.1:`port` in `compartment`; each connection is carried to the owner's proxy
 	/// on 127.0.0.1:`port` in the host's own compartment, opened with the launch's line.
@@ -126,7 +139,7 @@ pub fn admit_attach(
 /// Whether a record's session is gone: its account no longer recorded by Windows for its owner and
 /// app, or no longer signed in to the session it was given.
 pub fn swept(record: &Record, marker: Option<&Marker>, sessions: &[u32]) -> bool {
-	marker.is_none_or(|m| m.registration_id != record.app_id) || !sessions.contains(&record.session)
+	record.deleting || marker.is_none_or(|m| m.registration_id != record.app_id) || !sessions.contains(&record.session)
 }
 
 pub struct Helper<P: Platform, S: Store> {
@@ -193,13 +206,13 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			namespace: self.platform.new_namespace_id(),
 			session,
 			compartment: None,
+			deleting: false,
 		};
 		self.store.save(&record);
 		let compartment = match self.platform.create_compartment(&record.namespace) {
 			Ok(compartment) => compartment,
 			Err(error) => {
-				let _ = self.platform.delete_compartment(&record.namespace);
-				self.store.remove(agent);
+				let _ = self.forget(&record);
 				return Response::refused("compartment-failed", error);
 			}
 		};
@@ -211,8 +224,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				let _ = self.platform.set_session_compartment(session, 1);
 			}
 			self.platform.stop_relay(compartment);
-			let _ = self.platform.delete_compartment(&record.namespace);
-			self.store.remove(agent);
+			let _ = self.forget(&record);
 			Response::refused("compartment-failed", error)
 		};
 		if let Err(error) = self.platform.start_relay(compartment, proxy_port, secret, caller) {
@@ -225,17 +237,26 @@ impl<P: Platform, S: Store> Helper<P, S> {
 	}
 
 	/// Takes the session back to the host's compartment if it is still signed in, closes its relay,
-	/// deletes its namespace, and forgets it. The order is the one Windows needs: a namespace can't be
-	/// deleted while a session maps to it or a socket is open in it.
+	/// and deletes its namespace, forgetting it once that is done. The order is the one Windows needs:
+	/// a namespace can't be deleted while a session maps to it or a socket is open in it.
 	pub fn detach(&self, record: &Record) -> Result<(), String> {
-		if self.platform.sessions_of(&record.agent).contains(&record.session) {
+		if !record.deleting && self.platform.sessions_of(&record.agent).contains(&record.session) {
 			self.platform.set_session_compartment(record.session, 1)?;
 		}
 		if let Some(compartment) = record.compartment {
 			self.platform.stop_relay(compartment);
 		}
-		self.platform.delete_compartment(&record.namespace)?;
-		self.store.remove(&record.agent);
+		self.forget(record)
+	}
+
+	/// Deletes `record`'s namespace and forgets the record, now or once the deletion is done.
+	fn forget(&self, record: &Record) -> Result<(), String> {
+		let deleting = Record { deleting: true, ..record.clone() };
+		self.store.save(&deleting);
+		match self.platform.delete_compartment(&deleting)? {
+			Deleted::Now => self.store.remove(&record.agent),
+			Deleted::Later => {}
+		}
 		Ok(())
 	}
 
@@ -293,6 +314,7 @@ mod tests {
 		compartments: RefCell<u32>,
 		mapped: RefCell<BTreeMap<u32, u32>>,
 		fail_relay: bool,
+		slow_delete: bool,
 	}
 
 	impl Platform for &Fake {
@@ -318,9 +340,9 @@ mod tests {
 			self.calls.borrow_mut().push(format!("create {id} -> {c}"));
 			Ok(c)
 		}
-		fn delete_compartment(&self, id: &str) -> Result<(), String> {
-			self.calls.borrow_mut().push(format!("delete {id}"));
-			Ok(())
+		fn delete_compartment(&self, record: &Record) -> Result<Deleted, String> {
+			self.calls.borrow_mut().push(format!("delete {}", record.namespace));
+			Ok(if self.slow_delete { Deleted::Later } else { Deleted::Now })
 		}
 		fn set_session_compartment(&self, session: u32, compartment: u32) -> Result<(), String> {
 			self.calls.borrow_mut().push(format!("map {session} -> {compartment}"));
@@ -468,10 +490,28 @@ mod tests {
 			namespace: "ns-crashed".into(),
 			session: 9,
 			compartment: None,
+			deleting: false,
 		});
 		fake.calls.borrow_mut().clear();
 		helper.recover();
 		assert_eq!(*fake.calls.borrow(), ["relay 2 :53129 for S-1-5-21-1-2-3-1001", "delete ns-crashed"]);
 		assert_eq!((&memory).records().len(), 1);
+	}
+
+	#[test]
+	fn a_namespace_windows_still_holds_is_deleted_in_the_background_and_its_record_kept_until_then() {
+		let mut fake = fake();
+		fake.slow_delete = true;
+		let memory = Memory::default();
+		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
+		helper.handle(OWNER, attach("E3-M6"));
+		assert_eq!(helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() }), Response::Done { ok: true });
+		let kept = (&memory).records();
+		assert_eq!(kept.len(), 1);
+		assert!(kept[0].deleting);
+		// Swept again, as after a restart, its deletion is asked for again, and nothing else is done.
+		fake.calls.borrow_mut().clear();
+		helper.recover();
+		assert_eq!(*fake.calls.borrow(), ["stop relay 2", "delete ns-0"]);
 	}
 }
