@@ -1173,7 +1173,8 @@ export function researchEvidenceDefinition(options: ResearchEvidenceOptions): Jo
 			return parseResearchEvidenceArtifact({
 				...input,
 				...evidence,
-				model: workerModel(options.config.model),
+				// The model its payer's own accounts ran, as its stage named it (`runModel`).
+				model: workerModel(runModel(execution.credential, options.config.model)),
 			});
 		},
 	};
@@ -1247,7 +1248,7 @@ export function researchAnswerDefinition(options: ResearchAnswerOptions): JobDef
 					privateFindings: privateValue.findings,
 					documentRevision: input.document.revision,
 					documentSourceHash: input.document.sourceHash,
-					model: workerModel(options.config.model),
+					model: workerModel(runModel(execution.credential, options.config.model)),
 				});
 			}
 
@@ -1276,7 +1277,7 @@ export function researchAnswerDefinition(options: ResearchAnswerOptions): JobDef
 				sources: evidence.sources,
 				documentRevision: input.document.revision,
 				documentSourceHash: input.document.sourceHash,
-				model: workerModel(options.config.model),
+				model: workerModel(runModel(execution.credential, options.config.model)),
 			});
 		},
 	};

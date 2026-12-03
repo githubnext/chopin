@@ -7,6 +7,7 @@
 import { afterEach, expect, test } from "bun:test";
 
 import { ActiveOwnerBindings } from "../agent/active-owner";
+import { AI_ACCOUNT_UNCHECKED } from "../ai/account-check";
 import { AiLaunchRefused } from "../ai/launches";
 import { NO_PAYER } from "../ai/payer";
 import { createPlannerAgent } from "../harness/agents";
@@ -421,6 +422,33 @@ test("a turn of a member with no AI account, set off with no message of theirs, 
 	expect(r.asked).not.toContain("U_rival");
 	expect(r.context.chat.backscroll.map(said => said.text)).toEqual(["Keep the budget in mind"]);
 	expect(r.ran).toHaveLength(1);
+});
+
+test("a member whose AI accounts couldn't be checked, whose models can't be listed, has a turn of theirs refused saying the check couldn't finish, never that they have none", async () => {
+	let r = await room();
+	let sol = { id: "github-copilot/gpt-6.1-sol", name: "GPT-6.1 Sol" };
+	let deps: ModelChoiceDeps = {
+		catalog: async () => ({ models: [sol], default: { model: sol.id } }),
+		holder: () => "U_member",
+		accounts: async () => undefined,
+		storage: r.storage,
+		lease: () => r.lease,
+	};
+	r.context.modelChoice = payer => turnModel(deps, r.channel.id, payer);
+	// Copilot couldn't be asked about their access, and they hold no key. Their saved Decision
+	// answer sets off a turn of theirs, as no message of theirs is checked.
+	r.context.aiAccount = async () => ({ message: AI_ACCOUNT_UNCHECKED, code: "no-ai-account" });
+	await Chat.instruct(r.context, "chopin", "Apply the answer.", "Applying the answer", {
+		payer: { userId: "U_rival", handle: "rival" },
+	});
+	await r.idle();
+	let failure = r.context.chat.entries.at(-1)!;
+	expect(failure.text).toBe(
+		"chopin couldn't finish checking @rival's AI accounts, so it didn't start. Try again in a "
+			+ "moment.",
+	);
+	expect(failure.turnFailure).toMatchObject({ code: "no-ai-account" });
+	expect(r.ran).toEqual([]);
 });
 
 test("what the room said is kept for the next turn when a member's turn is refused at their launch, after it was drawn into the prompt", async () => {

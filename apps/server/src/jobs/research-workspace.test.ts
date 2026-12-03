@@ -644,6 +644,33 @@ describe("research workspace execution", () => {
 		expect(artifact).toMatchObject({ ...input, model: "research-model" });
 	});
 
+	it("records the model its payer's own accounts ran, never the operator's they lack", async () => {
+		let named = (configured: string) =>
+			configured === "research-model" ? "github-copilot/gpt-6.1-sol" : configured;
+		let paid = <T extends JobExecution>(run: T): T => ({
+			...run,
+			credential: { ...run.credential, model: named } as T["credential"],
+		});
+		let evidence = researchEvidenceDefinition({
+			config: { agent: true, model: "research-model" },
+			engine: async () => ({ findings: ["Public finding"], sources: [PUBLIC_SOURCE] }),
+		});
+		let found = await evidence.execute(paid(execution("research-evidence", {
+			workspaceId: WORKSPACE_ID,
+			turnId: TURN_ID,
+			query: QUERY,
+		})));
+		expect(found.model).toBe("github-copilot/gpt-6.1-sol");
+		let answers = researchAnswerDefinition({
+			config: { agent: true, model: "research-model" },
+			engines: answerEngines(),
+		});
+		for (let input of [initialInput(), followUpInput()]) {
+			let answered = await answers.execute(paid(execution("research-answer", input)));
+			expect(answered.model).toBe("github-copilot/gpt-6.1-sol");
+		}
+	});
+
 	it("takes the evidence attempt deadline from configuration", () => {
 		let definition = researchEvidenceDefinition({
 			config: { agent: true, model: "research-model", researchEvidenceTimeoutMs: 900_000 },
@@ -928,6 +955,7 @@ it("research artifacts record the attached client when the operator configured n
 	let artifact = await definition.execute({
 		job: { channelId: "channel" },
 		input,
+		credential: { kind: "active-planner", token: "ghu_owner", authorize: async () => true },
 		progress: async () => {},
 	} as unknown as JobExecution<ResearchEvidenceInput>);
 
