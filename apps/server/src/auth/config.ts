@@ -1,7 +1,10 @@
 import { createHash, createPrivateKey } from "node:crypto";
 import { readFileSync } from "node:fs";
 
+import { allowedResource } from "../experiments/pool-attestation";
+
 import type { KeyObject } from "node:crypto";
+import type { PoolAttestationConfig } from "../experiments/pool-attestation";
 
 /** The GitHub App's own identity, with which it mints installation tokens for paired machines. */
 export type AppCredentials = { id: string; privateKey: KeyObject };
@@ -25,6 +28,11 @@ export type AuthConfig = {
 	 * machines, read its status, revoke them and set caps. None: nobody manages a pool.
 	 */
 	operators?: ReadonlySet<string>;
+	/**
+	 * CHOPIN_POOL_ATTESTATION_*: how a pool machine pairs with its Azure managed identity's token
+	 * instead of an operator's key. None: no machine pairs so.
+	 */
+	poolAttestation?: PoolAttestationConfig;
 	local?: { installation: string; credentialsDir: string; port: number };
 	demoPersonas?: true;
 	/** GITHUB_APP_ID and its private key; without them no installation token is minted. */
@@ -246,5 +254,50 @@ export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0
 		),
 		allowedTeams,
 		operators: allowed("CHOPIN_OPERATORS", process.env.CHOPIN_OPERATORS, GITHUB_USER_LOGIN),
+		...poolAttestation(),
+	};
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
+ * CHOPIN_POOL_ATTESTATION_TENANT, _AUDIENCE and _RESOURCES, set together or not at all, and
+ * optionally _PRINCIPALS.
+ */
+function poolAttestation(): { poolAttestation?: PoolAttestationConfig } {
+	let tenant = process.env.CHOPIN_POOL_ATTESTATION_TENANT?.trim().toLowerCase();
+	let audience = process.env.CHOPIN_POOL_ATTESTATION_AUDIENCE?.trim();
+	let resources = process.env.CHOPIN_POOL_ATTESTATION_RESOURCES?.split(",")
+		.map(value => value.trim().toLowerCase()).filter(Boolean);
+	let principals = process.env.CHOPIN_POOL_ATTESTATION_PRINCIPALS?.split(",")
+		.map(value => value.trim().toLowerCase()).filter(Boolean);
+	if (!tenant && !audience && !resources?.length) {
+		if (principals?.length) {
+			throw new Error("CHOPIN_POOL_ATTESTATION_PRINCIPALS needs CHOPIN_POOL_ATTESTATION_TENANT");
+		}
+		return {};
+	}
+	if (!tenant || !audience || !resources?.length) {
+		throw new Error(
+			"Set CHOPIN_POOL_ATTESTATION_TENANT, CHOPIN_POOL_ATTESTATION_AUDIENCE and "
+				+ "CHOPIN_POOL_ATTESTATION_RESOURCES together",
+		);
+	}
+	if (!UUID.test(tenant)) throw new Error("CHOPIN_POOL_ATTESTATION_TENANT must be a tenant ID");
+	if (!resources.every(allowedResource)) {
+		throw new Error(
+			"CHOPIN_POOL_ATTESTATION_RESOURCES must list resource-group or scale set IDs",
+		);
+	}
+	if (principals?.some(value => !UUID.test(value))) {
+		throw new Error("CHOPIN_POOL_ATTESTATION_PRINCIPALS must list object IDs");
+	}
+	return {
+		poolAttestation: {
+			tenant,
+			audience,
+			resources,
+			...(principals?.length ? { principals: new Set(principals) } : {}),
+		},
 	};
 }

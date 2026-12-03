@@ -76,6 +76,7 @@ import type {
 	PlannerModelChoice,
 	PoolCaps,
 	PoolPairingKey,
+	PoolScalerToken,
 	PoolStatusToken,
 	PublishChannelDescription,
 	PublishChannelDescriptionResult,
@@ -157,7 +158,16 @@ export interface SessionStore {
 
 /** Paired local agents. Credentials rotate by revision and never outlive revocation. */
 export interface MachineStore {
+	/**
+	 * Throws a conflict for a machine of a `resourceId` that paired before, even as a machine since
+	 * revoked, or that was fenced: an Azure VM pairs by its attestation once.
+	 */
 	create(machine: CreateMachine): Promise<void>;
+	/**
+	 * Fence the Azure VM `resourceId` (lower-cased), so it never pairs by its attestation, unless a
+	 * machine paired as it already, whose id is returned. Fencing one fenced already is no change.
+	 */
+	fenceResource(resourceId: string, now: Date): Promise<{ machineId?: string }>;
 	get(id: string): Promise<StoredMachine | undefined>;
 	/** Revoked machines are returned too, so callers can tell revocation apart. */
 	byToken(tokenHash: Uint8Array): Promise<StoredMachine | undefined>;
@@ -167,6 +177,7 @@ export interface MachineStore {
 	shared(): Promise<StoredMachine[]>;
 	/** Every unrevoked pool machine, most recently paired first. */
 	pool(): Promise<StoredMachine[]>;
+
 	seen(id: string, now: Date): Promise<void>;
 	rotate(id: string, expectedRevision: number, credentials: MachineCredentials): Promise<boolean>;
 	/** Drop credentials GitHub refused at `expectedRevision`; the owner must pair again. */
@@ -260,6 +271,11 @@ export interface PoolStore {
 	revokeStatusToken(id: string, now: Date): Promise<boolean>;
 	/** The live token with this digest. */
 	statusToken(digest: Uint8Array): Promise<PoolStatusToken | undefined>;
+	createScalerToken(token: Omit<PoolScalerToken, "revokedAt">): Promise<void>;
+	/** True only for the call that revoked a live scaler token. */
+	revokeScalerToken(id: string, now: Date): Promise<boolean>;
+	/** The live scaler token with this digest. */
+	scalerToken(digest: Uint8Array): Promise<PoolScalerToken | undefined>;
 	/** Every person's caps an operator set. */
 	caps(): Promise<PoolCaps[]>;
 	/** Set one person's caps, replacing what was set. */

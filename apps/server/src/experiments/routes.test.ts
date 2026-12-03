@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { MICROVMS, WINDOWS_SESSIONS } from "../testing/microvms";
+import { generateKeyPairSync, sign } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -32,6 +33,7 @@ import { Router } from "../http/router";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { CONNECTOR_PROTOCOLS, registerExperimentRoutes } from "./routes";
 import type { GitHubApp } from "../github/app";
+import type { PoolAttestationConfig, TenantKeys } from "./pool-attestation";
 import { hosted, locateDocument } from "../mcp/hosted";
 import { credentialDigest } from "./mcp-token";
 import { PROVIDER_SECRETS, providerWordsWithSecrets } from "../chat/provider-secrets.test-fixtures";
@@ -103,6 +105,9 @@ async function setup(
 		 * refreshed or not.
 		 */
 		refusing?: Set<string>;
+		/** How pool machines pair with their Azure VM's attestation; not at all unless said. */
+		attestation?: PoolAttestationConfig;
+		tenantKeys?: Pick<TenantKeys, "key">;
 	} = {},
 ) {
 	let storage = shared?.storage ?? new MemoryStorage();
@@ -197,7 +202,7 @@ async function setup(
 		branchHead: async (_token: string, _owner: string, name: string) =>
 			(/^[a-f]/.test(name) ? name[0]! : "c").repeat(40),
 	} as unknown as GitHub;
-	let { allowed, operators, refusing: _refusing, ...rest } = extra;
+	let { allowed, operators, refusing: _refusing, attestation, ...rest } = extra;
 	let config = {
 		origin,
 		appSlug: "test",
@@ -208,6 +213,7 @@ async function setup(
 		...(allowed?.organizations ? { allowedOrganizations: new Set(allowed.organizations) } : {}),
 		...(allowed?.teams ? { allowedTeams: allowed.teams } : {}),
 		...(operators ? { operators: new Set(operators) } : {}),
+		...(attestation ? { poolAttestation: attestation } : {}),
 	};
 	let refresh = { refuse: false, count: 0 };
 	let clock = { offset: 0 };
@@ -515,6 +521,161 @@ test("a pool machine pairs once with an operator's key for its label, owned by n
 	});
 	expect(disabled.status).toBe(404);
 	expect((await disabled.json()).error).toBe("pool-disabled");
+});
+
+test("a pool machine pairs with its Azure VM's attestation once, ever, even after it was revoked", async () => {
+	let tenant = "11111111-2222-3333-4444-555555555555";
+	let audience = "api://chopin-pool";
+	let rg = "/subscriptions/sub-1/resourcegroups/pool-rg";
+	let signer = generateKeyPairSync("rsa", { modulusLength: 2048 });
+	let attestation = { tenant, audience, resources: [rg] };
+	let tenantKeys = { key: async (kid: string) => kid === "k" ? signer.publicKey : undefined };
+	let context = await setup(undefined, { operators: ["alice"], attestation, tenantKeys });
+	let now = Math.floor(Date.now() / 1000);
+	let vm = `${rg}/providers/microsoft.compute/virtualmachines/pool-vm-1`;
+	let token = (claims: Record<string, unknown> = {}) => {
+		let encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+		let signed = `${encode({ alg: "RS256", kid: "k" })}.${
+			encode({
+				iss: `https://sts.windows.net/${tenant}/`,
+				aud: audience,
+				tid: tenant,
+				iat: now - 60,
+				nbf: now - 60,
+				exp: now + 3600,
+				xms_mirid: vm,
+				...claims,
+			})
+		}`;
+		return `${signed}.${
+			sign("RSA-SHA256", Buffer.from(signed), signer.privateKey).toString("base64url")
+		}`;
+	};
+	let pair = (attestation: string) =>
+		context.request("/api/connector/pairings", { pool: true, attestation });
+	// Two at once: one pairs.
+	let raced = await Promise.all([pair(token()), pair(token())]);
+	expect(raced.map(response => response.status).sort()).toEqual([200, 409]);
+	let first = raced.find(response => response.status === 200)!;
+	let machine = await context.auth.machines.authenticate((await first.json()).token);
+	expect(machine).toMatchObject({ owner: { kind: "pool" }, label: "pool-vm-1", resourceId: vm });
+	expect(await raced.find(response => response.status === 409)!.json()).toEqual({
+		error: "attestation-in-use",
+	});
+	// Once it is revoked, even a token issued since pairs nothing: a VM pairs so once.
+	let revoked = await send(context, "POST", `/api/pool/machines/${machine.id}/revoke`, {
+		body: {},
+		cookie: context.alice.cookie,
+	});
+	expect(revoked.status).toBe(200);
+	let fresh = await pair(token({ iat: now + 1, nbf: now + 1 }));
+	expect(fresh.status).toBe(409);
+	expect(await fresh.json()).toEqual({ error: "attestation-in-use" });
+	// Something not a virtual machine, or not signed by the tenant, pairs nothing.
+	let scaleSet = await pair(
+		token({ xms_mirid: `${rg}/providers/microsoft.compute/virtualmachinescalesets/pool` }),
+	);
+	expect(scaleSet.status).toBe(403);
+	expect(await scaleSet.json()).toEqual({ error: "attestation-not-a-vm" });
+	let elsewhere = await pair(token({ aud: "api://elsewhere" }));
+	expect(elsewhere.status).toBe(403);
+	// Which check failed stays in the server's log.
+	expect(await elsewhere.json()).toEqual({ error: "attestation-invalid" });
+	// The scaler fences a VM that never paired before deleting it: it pairs nothing from then on,
+	// and of a fence and a pairing at once, one wins.
+	let scaler = (await (await send(context, "POST", "/api/pool/scaler-tokens", {
+		body: { name: "scaler" },
+		cookie: context.alice.cookie,
+	})).json()).token as string;
+	let fence = (resourceId: string) =>
+		send(context, "POST", "/api/pool/attestations/fence", { body: { resourceId }, token: scaler });
+	let unpaired = `${rg}/providers/microsoft.compute/virtualmachines/pool-vm-2`;
+	expect((await fence(unpaired.toUpperCase())).status).toBe(204);
+	expect((await fence(unpaired)).status).toBe(204);
+	let fencedPairing = await pair(token({ xms_mirid: unpaired }));
+	expect(fencedPairing.status).toBe(409);
+	let racing = `${rg}/providers/microsoft.compute/virtualmachines/pool-vm-3`;
+	let [paired, fenced] = await Promise.all([pair(token({ xms_mirid: racing })), fence(racing)]);
+	expect([paired.status, fenced.status].sort()).toEqual(
+		paired.status === 200 ? [200, 409] : [204, 409],
+	);
+	// A VM that paired is the scaler's to retire, never to fence.
+	let inUse = await fence(vm);
+	expect(inUse.status).toBe(409);
+	expect(await inUse.json()).toEqual({ error: "attestation-in-use", machine: machine.id });
+	// The tenant's keys out of reach: a retryable answer, never a refusal of the machine.
+	let unreachable = await setup(undefined, {
+		operators: ["alice"],
+		attestation,
+		tenantKeys: {
+			key: async () => {
+				throw new Error("the tenant's keys answered 503");
+			},
+		},
+	});
+	let later = await unreachable.request("/api/connector/pairings", {
+		pool: true,
+		attestation: token({
+			xms_mirid: `${rg}/providers/microsoft.compute/virtualmachines/pool-vm-4`,
+		}),
+	});
+	expect(later.status).toBe(503);
+	expect((await later.json()).error).toBe("unavailable");
+	// A Chopin not set up for it pairs no machine so.
+	let none = await setup(undefined, { operators: ["alice"] });
+	let disabled = await none.request("/api/connector/pairings", {
+		pool: true,
+		attestation: token(),
+	});
+	expect(disabled.status).toBe(404);
+	expect(await disabled.json()).toEqual({ error: "attestation-disabled" });
+});
+
+test("only an operator mints a pool scaler token, which reads demand and drains, undrains and retires pool machines until revoked", async () => {
+	let context = await setup(undefined, { operators: ["alice"] });
+	let { machine } = await context.auth.machines.pairPool("pool-linux-1");
+	let minted = await send(context, "POST", "/api/pool/scaler-tokens", {
+		body: { name: "scaler" },
+		cookie: context.alice.cookie,
+	});
+	expect(minted.status).toBe(201);
+	let { token, id } = await minted.json();
+	expect(token).toMatch(/^chopin_sc_[A-Za-z0-9_-]{43}$/);
+	expect(id).toEqual(expect.any(String));
+	let demand = await send(context, "GET", "/api/pool/demand", { token });
+	expect(demand.status).toBe(200);
+	expect((await demand.json()).machines).toEqual([
+		expect.objectContaining({ id: machine.id, draining: false }),
+	]);
+	let drain = `/api/pool/machines/${machine.id}/drain`;
+	expect((await send(context, "POST", drain, { body: {}, token })).status).toBe(204);
+	expect((await send(context, "DELETE", drain, { token })).status).toBe(204);
+	expect((await send(context, "POST", drain, { body: {}, token })).status).toBe(204);
+	expect(
+		(await send(context, "POST", `/api/pool/machines/${machine.id}/retire`, { body: {}, token }))
+			.status,
+	).toBe(204);
+	expect(await context.storage.machines.pool()).toEqual([]);
+	// It is good for nothing else: no status token, no operator, and nobody else mints one.
+	expect((await send(context, "GET", "/api/pool/machines", { token })).status).toBe(401);
+	expect(
+		(await send(context, "POST", "/api/pool/pairing-keys", { body: { label: "x" }, token }))
+			.status,
+	).toBe(401);
+	expect(
+		(await send(context, "POST", "/api/pool/scaler-tokens", {
+			body: { name: "mine" },
+			cookie: context.bob.cookie,
+		})).status,
+	).toBe(403);
+	expect(
+		(await send(context, "DELETE", `/api/pool/scaler-tokens/${id}`, {
+			cookie: context.alice.cookie,
+		})).status,
+	).toBe(200);
+	let revoked = await send(context, "GET", "/api/pool/demand", { token });
+	expect(revoked.status).toBe(401);
+	expect((await revoked.json()).error).toBe("authentication-required");
 });
 
 test("a pool status token reads the pool's machines and nothing else, until revoked", async () => {

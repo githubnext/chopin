@@ -323,6 +323,11 @@ export type StoredMachine = {
 	capabilities?: string[];
 	/** When the server marked this pool machine draining: it takes nothing new until the mark goes. */
 	drainingAt?: Date;
+	/**
+	 * The Azure virtual machine a pool machine is, lower-cased, where it paired with that VM's
+	 * attestation; a VM pairs so once, so no other machine, even a revoked one, has it.
+	 */
+	resourceId?: string;
 };
 export type CreateMachine = Omit<
 	StoredMachine,
@@ -358,6 +363,11 @@ export type PoolStatusToken = {
 	createdAt: Date;
 	revokedAt?: Date;
 };
+/**
+ * A token the pool's scaler holds: it reads the pool's demand and drains, undrains and retires pool
+ * machines, and nothing else; kept only as its SHA-256 digest.
+ */
+export type PoolScalerToken = PoolStatusToken;
 /** An operator's caps for one person on machines that aren't theirs, in place of the server's. */
 export type PoolCaps = { userId: string; planners: number; runs: number };
 

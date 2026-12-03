@@ -600,6 +600,89 @@ export function machineContract(name: string, factory: StorageFactory) {
 			}
 		});
 
+		it("pairs a machine of an attested Azure VM once, ever: none after it, revoked or not", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let userId = await owner(storage);
+				let resourceId = id(
+					"/subscriptions/s/resourcegroups/rg/providers/microsoft.compute/virtualmachines/vm",
+				)
+					.toLowerCase();
+				let attested = () => {
+					let input = machine(userId, {
+						owner: { kind: "pool" },
+						repositories: [],
+						autoRun: false,
+						resourceId,
+					});
+					delete input.credentials;
+					return input;
+				};
+				let first = attested();
+				// Of two at once, one.
+				let raced = await Promise.allSettled([
+					storage.machines.create(first),
+					storage.machines.create(attested()),
+				]);
+				expect(raced.map(value => value.status).sort()).toEqual(["fulfilled", "rejected"]);
+				let created = raced[0]!.status === "fulfilled" ? first.id : undefined;
+				let live = created
+					?? (await storage.machines.pool()).find(value => value.resourceId === resourceId)!.id;
+				expect(await storage.machines.get(live)).toMatchObject({ resourceId });
+				expect(
+					await storage.machines.revokePool(await testLease(storage), live, new Date()),
+				).toBe(true);
+				let again = await storage.machines.create(attested()).catch(caught => caught);
+				expect(again).toBeInstanceOf(StorageError);
+				expect((again as StorageError).failure).toBe("conflict");
+				// Fencing a VM that paired says which machine it is, and changes nothing.
+				expect(await storage.machines.fenceResource(resourceId, new Date())).toEqual({
+					machineId: live,
+				});
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("never pairs an Azure VM fenced before it paired, and of a fence and a pairing at once one wins", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let userId = await owner(storage);
+				let vm = () =>
+					id("/subscriptions/s/resourcegroups/rg/providers/microsoft.compute/virtualmachines/vm")
+						.toLowerCase();
+				let attested = (resourceId: string) => {
+					let input = machine(userId, {
+						owner: { kind: "pool" },
+						repositories: [],
+						autoRun: false,
+						resourceId,
+					});
+					delete input.credentials;
+					return input;
+				};
+				let fenced = vm();
+				expect(await storage.machines.fenceResource(fenced, new Date())).toEqual({});
+				expect(await storage.machines.fenceResource(fenced, new Date())).toEqual({});
+				let refused = await storage.machines.create(attested(fenced)).catch(caught => caught);
+				expect((refused as StorageError).failure).toBe("conflict");
+				let raced = vm();
+				let pairing = attested(raced);
+				let [paired, fence] = await Promise.allSettled([
+					storage.machines.create(pairing),
+					storage.machines.fenceResource(raced, new Date()),
+				]);
+				expect(fence.status).toBe("fulfilled");
+				let fenceWon = fence.status === "fulfilled" && fence.value.machineId === undefined;
+				expect(paired.status).toBe(fenceWon ? "rejected" : "fulfilled");
+				if (!fenceWon) {
+					expect(fence.status === "fulfilled" && fence.value.machineId).toBe(pairing.id);
+				}
+			} finally {
+				await storage.close();
+			}
+		});
+
 		it("spends a pool pairing key once, for its label, before it expires; a newer one replaces it", async () => {
 			let storage = await openedStorage(factory);
 			try {
@@ -636,6 +719,34 @@ export function machineContract(name: string, factory: StorageFactory) {
 				delete paired.credentials;
 				await storage.machines.create(paired);
 				await storage.pool.pairedWith(second.id, paired.id);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("keeps pool scaler tokens until revoked, apart from status tokens", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let operator = await owner(storage);
+				let at = new Date("2026-01-05T03:00:00.000Z");
+				let token = {
+					id: id("scaler"),
+					digest: bytes(32, 11),
+					name: "scaler",
+					createdBy: operator,
+					createdAt: at,
+				};
+				await storage.pool.createScalerToken(token);
+				expect(await storage.pool.scalerToken(token.digest)).toMatchObject({ id: token.id });
+				// Another with the same digest is refused.
+				let twin = await storage.pool.createScalerToken({ ...token, id: id("scaler") })
+					.catch(caught => caught);
+				expect((twin as StorageError).failure).toBe("conflict");
+				// A scaler token reads no status, nor a status token any scaling.
+				expect(await storage.pool.statusToken(token.digest)).toBeUndefined();
+				expect(await storage.pool.revokeScalerToken(token.id, at)).toBe(true);
+				expect(await storage.pool.revokeScalerToken(token.id, at)).toBe(false);
+				expect(await storage.pool.scalerToken(token.digest)).toBeUndefined();
 			} finally {
 				await storage.close();
 			}
