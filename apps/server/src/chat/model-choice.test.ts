@@ -1428,6 +1428,13 @@ describe("where each turn runs on the AI accounts of whoever caused it", () => {
 			notice: "This turn runs Large at its own reasoning level: @bo's AI accounts don't offer "
 				+ "high reasoning for it.",
 		});
+		// Nothing chosen and their list unread: nothing to name, so the turn runs nothing.
+		await opened.storage.plannerModelChoices.put(opened.lease, {
+			channelId: opened.channel.id,
+			userId: "U_test",
+			updatedAt: new Date(),
+		});
+		expect(await turnModel(deps, opened.channel.id, cy)).toEqual({ unread: true });
 		// Nothing chosen: their default, named outright; a list with no default, its first model.
 		await opened.storage.plannerModelChoices.put(opened.lease, {
 			channelId: opened.channel.id,

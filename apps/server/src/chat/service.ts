@@ -38,6 +38,7 @@ import { verifiedCheckout } from "../harness/atomic/checkout";
 import { rememberCheckout } from "../harness/atomic/workspace";
 import { plannerInstructions } from "../agent/planner";
 import type { AiAccountRefusal } from "../ai/account-check";
+import { ModelsUnreadError, modelsUnreadFor } from "../ai/payer";
 import type { Payer } from "../ai/payer";
 import type { ActiveOwnerBinding } from "../agent/active-owner";
 import type { DocumentRoom, ResearchWorkspaceRequest } from "../agent/tools";
@@ -4472,7 +4473,9 @@ async function turnChoice(context: Room): Promise<PlannerChoice> {
 		chat.modelUnreadable = unreadable;
 		broadcast(server, room, { kind: "chat:model-unreadable", ts: 0, unreadable });
 	}
-	let { notice: _, ...choice } = picked ?? {};
+	// A turn of a person whose own models couldn't be listed, with nothing naming one, runs none.
+	if (picked?.unread && chat.payer) throw new ModelsUnreadError(modelsUnreadFor(chat.payer.handle));
+	let { notice: _, unread: __, ...choice } = picked ?? {};
 	return choice;
 }
 
