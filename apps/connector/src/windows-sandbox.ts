@@ -923,6 +923,14 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 			writeFileSync(disk, `${tree.folder}\n`);
 			writeRecord(tree.record, { disk, granted: [] });
 		},
+		/**
+		 * A Planner leaving the machine, its disk removed: its folder and group go now, not at the next
+		 * start, so nothing of it is left for another launch here.
+		 */
+		async forgetDisk(disk) {
+			let tree = plannerTree(disk);
+			if (existsSync(tree.record)) await forgetPlanner(tree.id);
+		},
 		aiRelay,
 		bridge: { command: "node.exe", args: [bridge] },
 		work: WINDOWS_WORK,
