@@ -367,6 +367,32 @@ test("a Planner started afresh gets a new folder and group; a forgotten one's go
 	expect(existsSync(tree)).toBe(false);
 });
 
+test("a Planner that leaves the machine has its folder, its group and its group's grants go at once", async () => {
+	let log: Log = [];
+	let { sandbox, base, planners } = await sandboxFor(log);
+	let launch = plannerLaunch(base, join(base, "shop"));
+	await sandbox.makeDisk!(launch.disk!);
+	await ran(sandbox, launch);
+	let tree = readFileSync(launch.disk!, "utf8").trim();
+	let group = `chopin-0a1b2c3d-${tree.slice(-16)}`;
+	let tokens = join(base, "shop.tokens");
+	// Its disk removed as it leaves, its folder forgotten then, not at the next start.
+	rmSync(launch.disk!);
+	log.length = 0;
+	await sandbox.forgetDisk!(launch.disk!);
+	let at = (line: string) => log.indexOf(line);
+	expect(at(`take ${tokens} S-1-5-21-1-2-3-9000`)).toBeGreaterThan(-1);
+	expect(at(`take ${tree} S-1-5-21-1-2-3-9000`)).toBeGreaterThan(-1);
+	expect(at(`take ${tokens} S-1-5-21-1-2-3-9000`)).toBeLessThan(at(`drop ${group}`));
+	expect(existsSync(tree)).toBe(false);
+	expect(existsSync(join(planners, `${tree.slice(-16)}.json`))).toBe(false);
+	// Nothing is left for the next start, nor for a second forgetting.
+	log.length = 0;
+	await sandbox.forgetDisk!(launch.disk!);
+	await sandboxFor(log, { base });
+	expect(log).not.toContain(`drop ${group}`);
+});
+
 test("a Planner started afresh, or forgotten, has its group's grants taken back before the group goes", async () => {
 	let log: Log = [];
 	let { sandbox, base } = await sandboxFor(log);

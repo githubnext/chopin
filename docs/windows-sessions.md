@@ -29,7 +29,8 @@ launch goes through.
   folder is given once to a local group of that Planner's own. Each of its launches joins the group
   before its session signs in and leaves it at the end. Starting a Planner afresh (its reset) empties
   the folder and drops the group. Forgetting the Planner removes both the next time `chopin` starts.
-- **The person's checkout, read-only and live.** A Planner reads the person's own checkout,
+  A guest Planner's go as soon as it leaves the machine (see below).
+- **The person's checkout, read-only and live.** The owner's own Planner reads the owner's checkout,
   uncommitted files included, the way a Linux Planner reads its read-only share.
   `chopin-checkout-projection`, running as the person, shows the checkout inside the launch's folder
   with Windows' Projected File System.
@@ -103,6 +104,19 @@ launch goes through.
 - **Its tools.** Node, Git, the agent and the rest of its program's tools come from a read-only tools
   directory `chopin` builds for that program. Its program is named the way the tools' `Path` finds
   it, never by a path on the host.
+- **Nothing of the owner's, for a guest.** A guest launch is one for someone other than the
+  machine's owner, such as a teammate's on a Shared machine (see
+  [Guest launches](nvx-sandbox.md#guest-launches) for what the connector gives one on any machine).
+  On Windows:
+  - It is shown none of the owner's checkouts. Its repository's source, and what a guest Planner
+    reads as its checkout, is its own clone in `<base>\guests\<launch>`, which the host made with
+    that launch's own GitHub token. That folder holds its token folder and agent state too, and goes
+    when the launch ends.
+  - Each folder in it that the launch uses is lent to that launch's account alone, as any launch's
+    is, and taken back when it ends.
+  - When a guest Planner leaves the machine, its disk is removed. Its folder in
+    `C:\ProgramData\chopin-<id>\planners`, its group, and everything its group was given go then
+    too, not at the next start (`Sandbox.forgetDisk`).
 - **Folders made before anything else.** Before `chopin` makes, lists or removes anything under
   `C:\ProgramData\chopin-<id>`, it makes that folder its own. It also makes the launches and
   Planners folders inside reachable by only its own user, SYSTEM and administrators. It refuses a
@@ -233,7 +247,9 @@ start of `chopin` sweeps before it starts anything:
 2. It asks the helper to take back what those sessions held.
 3. It removes their folders, but only those whose session is gone. Another `chopin` sharing the state
    folder, and a session Windows wouldn't end, keep theirs.
-4. It removes the folders and groups of Planners whose disks are gone.
+4. It removes the folders and groups of Planners whose disks are gone. Every guest Planner's disk is
+   gone by then: `chopin connect` removes what guest launches a dead `chopin` left before it opens
+   Windows sessions, so those Planners' folders and groups go too.
 
 A launch a dead `chopin` left keeps what its account was given on folders outside its own, such as
 its agent home. Once the sweep deletes that account, those entries name an account that no longer
