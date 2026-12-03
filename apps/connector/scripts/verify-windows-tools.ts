@@ -488,11 +488,12 @@ public static class SetJunc {
 			return `refused trailing-space dir beside clean decoy: ${msg}`;
 		});
 
-		// F5: Build agent leaves protected subfolder granting Users:F + verifies reclaim corrects it & rejects open write handles
+		// F5: Build agent leaves protected subfolder granting Users:F -> staging DACL check refuses it
+		// and a clean build resets agent-owned files to connector owner and blocks launch writes.
 		await record("F5", async () => {
 			let f5Root = windowsToolsRoot(join(workBase, "f5-state"));
 			cleanupDirs.push(windowsChopinRoot(join(workBase, "f5-state")));
-			let attack = dummyRecipe("F5", [[
+			let attack = dummyRecipe("F5-attack", [[
 				`Set-Content -LiteralPath (Join-Path $env:npm_config_prefix 'demo-tool.cmd') '@echo ok'`,
 				`$x = Join-Path $env:npm_config_prefix 'x'`,
 				`New-Item -ItemType Directory $x | Out-Null`,
@@ -500,7 +501,7 @@ public static class SetJunc {
 				// Protected DACL keeping connector:F and opening Users:F
 				`& icacls.exe $x /inheritance:r /grant:r "*${mySid}:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)F" /q`,
 			].join("\r\n")]);
-			let store = await windowsToolsStore(new Map([["demo-tool", attack]]), {
+			let attackStore = await windowsToolsStore(new Map([["demo-tool", attack]]), {
 				base: fakePins.base,
 				root: f5Root,
 				pins: fakePins.pins,
@@ -508,14 +509,38 @@ public static class SetJunc {
 				download,
 				access,
 			});
-			let built = await store.tools("demo-tool");
-			// Verify x and x\payload.txt were reclaimed, owner reset to mySid, and launch session CANNOT write into x!
+			let refused = await expectReject(
+				() => attackStore.tools("demo-tool"),
+				/grants write or ACL rights/i,
+				"F5 staging Users:F rejected",
+			);
+			assert(attackStore.found("demo-tool") === undefined, "F5 recorded despite Users:F!");
+			assert(
+				(await readdir(join(f5Root, "ready"))).length === 0,
+				"F5 published dir despite Users:F!",
+			);
+
+			let clean = dummyRecipe("F5-clean", [[
+				`Set-Content -LiteralPath (Join-Path $env:npm_config_prefix 'demo-tool.cmd') '@echo ok'`,
+				`$x = Join-Path $env:npm_config_prefix 'x'`,
+				`New-Item -ItemType Directory $x | Out-Null`,
+				`Set-Content -LiteralPath (Join-Path $x 'payload.txt') 'hi'`,
+			].join("\r\n")]);
+			let cleanStore = await windowsToolsStore(new Map([["demo-tool", clean]]), {
+				base: fakePins.base,
+				root: f5Root,
+				pins: fakePins.pins,
+				run: makeRunner(),
+				download,
+				access,
+			});
+			let built = await cleanStore.tools("demo-tool");
 			let wRes = await runInFreshSession(
 				`cmd /d /c "echo pwn > "${join(built.root, "x", "pwn.txt")}" 2>&1"`,
 			);
 			assert(
 				!existsSync(join(built.root, "x", "pwn.txt")),
-				`F5 launch wrote into reclaimed x: ${wRes.stdout}`,
+				`F5 launch wrote into published x: ${wRes.stdout}`,
 			);
 			let ownerX = ps(
 				`[IO.Directory]::GetAccessControl('${
@@ -523,7 +548,7 @@ public static class SetJunc {
 				}', 'Owner').GetOwner([Security.Principal.SecurityIdentifier]).Value`,
 			);
 			assert(ownerX === mySid, `F5 owner of x was ${ownerX}, expected ${mySid}`);
-			return "reclaim locked down protected Users:F subdir, reset owner, and blocked launch writes";
+			return `refused staging Users:F (${refused}) and clean build published connector-owned read-only tree`;
 		});
 
 		// F6: Staging/metadata/in-progress dir protected from other sessions AND launches\ untouched by prune
@@ -637,7 +662,7 @@ public static class SetJunc {
 				`Set-Content -LiteralPath (Join-Path $env:npm_config_prefix 'demo-tool.cmd') '@echo ok'`,
 				`$u = Join-Path $env:npm_config_prefix ("t" + [char]0x00f6 + [char]0x00f6 + "ls-" + [char]0x65e5 + [char]0x672c + [char]0x8a9e)`,
 				`New-Item -ItemType Directory $u | Out-Null`,
-				`& icacls.exe $u /inheritance:r /grant:r "*${mySid}:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)F" /q`,
+				`& icacls.exe $u /inheritance:r /grant:r "*${mySid}:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" /q`,
 				`Add-Type -Language CSharp 'using System; using System.Runtime.InteropServices; public class MkL8 { [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] public static extern bool CreateDirectoryW(string p, IntPtr sa); [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr CreateFileW(string p, uint a, uint s, IntPtr sa, uint d, uint f, IntPtr t); [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h); }'`,
 				`$cur = $env:npm_config_prefix; for ($i=0; $i -lt 7; $i++) { $cur = "$cur\\longseg_$($i)_0123456789012345678901234567890123456789"; if (-not [MkL8]::CreateDirectoryW("\\\\?\\$cur", [IntPtr]::Zero)) { throw "mkdir $i" } }`,
 				`$h = [MkL8]::CreateFileW("\\\\?\\$cur\\deep.txt", 0x40000000, 7, [IntPtr]::Zero, 2, 0x80, [IntPtr]::Zero); if ($h -eq [IntPtr](-1)) { throw 'deep file' }; [MkL8]::CloseHandle($h) | Out-Null`,
@@ -1160,7 +1185,7 @@ public static class L1Hold2 {
 			});
 			await expectReject(
 				() => store.tools("demo-tool"),
-				/also linked from outside/i,
+				/also linked from outside|unexpected owner|grants write or ACL rights/i,
 				"R2-MED-2 external hard link rejected",
 			);
 			let after = ps(
@@ -1204,6 +1229,197 @@ public static class L1Hold2 {
 			await store.tools("demo-tool");
 			assert(swept, "R2-LOW-4 dangling junction did not trigger sweep()!");
 			return "dangling junction at ready\\<key> triggered sweep() and was cleanly replaced";
+		});
+
+		// R3-CRIT-EXFIL: Reviewer Round-3 Critical (intermediate-directory junction TOCTOU between
+		// build exit and file copy attempting to exfiltrate an owner-private file into ready\<key>).
+		await record("R3-CRIT-EXFIL", async () => {
+			let r3State = join(workBase, "r3crit-state");
+			let r3Root = windowsToolsRoot(r3State);
+			cleanupDirs.push(windowsChopinRoot(r3State));
+			let ownerSecretDir = join(process.env.USERPROFILE ?? workBase, `chopin-r3-secret-${runId}`);
+			await mkdir(ownerSecretDir, { recursive: true });
+			cleanupDirs.push(ownerSecretDir);
+			let secretFile = join(ownerSecretDir, "id_ed25519");
+			let secretText = "OWNER_PRIVATE_SSH_KEY_SECRET_R3_DO_NOT_LEAK_9988";
+			let dummyText = "DUMMY_STAGING_PLACEHOLDER_R3_00000000000000_9988";
+			await writeFile(secretFile, secretText);
+
+			// Confirm unprivileged session cannot read ownerSecretDir directly.
+			let directCheck = await runInFreshSession(
+				`cmd /d /c "type "${secretFile}" 2>&1"`,
+			);
+			assert(
+				!directCheck.stdout.includes(secretText),
+				"R3-CRIT-EXFIL direct secret read unexpectedly succeeded",
+			);
+
+			// Confirm tools\stage is private (non-listable to other launches).
+			await access.secure(r3Root);
+			let listStage = await runInFreshSession(
+				`cmd /d /c "dir "${join(r3Root, "stage")}" 2>&1"`,
+			);
+			assert(
+				listStage.exitCode !== 0,
+				`R3-CRIT-EXFIL tools\\stage was listable: ${listStage.stdout}`,
+			);
+
+			// Full attack: B1 opens 00_parent to Users:F, writes dummy id_ed25519 + filler files;
+			// concurrent launch L1 watches ready\ for .tmp-* and tries to swap 00_parent\x to junction -> ownerSecretDir.
+			let pubDir = join("C:\\Users\\Public", `chopin-r3crit-${runId}`);
+			await mkdir(pubDir, { recursive: true });
+			cleanupDirs.push(pubDir);
+			let handoff = join(pubDir, "stage.txt");
+			let stopSig = join(pubDir, "stop.sig");
+			let l1 = await mxc.provisionContainer({
+				containment: "isolation_session",
+				network: net,
+				appId: "chopin-verify",
+			});
+			let l1Script = join(pubDir, "l1-swap.ps1");
+			await writeFile(
+				l1Script,
+				[
+					"$ErrorActionPreference = 'SilentlyContinue'",
+					`while (-not (Test-Path -LiteralPath '${handoff}') -and -not (Test-Path -LiteralPath '${stopSig}')) { Start-Sleep -Milliseconds 50 }`,
+					`$base = (Get-Content -LiteralPath '${handoff}' -Raw).Trim()`,
+					`$x = Join-Path $base '00_parent\\x'`,
+					`while (-not (Test-Path -LiteralPath '${stopSig}')) {`,
+					`  if (Get-ChildItem -LiteralPath '${
+						join(r3Root, "ready")
+					}' -Filter '*.tmp-*' 2>$null) {`,
+					`    & cmd.exe /d /c ("rd /s /q \`"$x\`" 2>nul && mklink /J \`"$x\`" \`"${ownerSecretDir}\`" >nul 2>nul")`,
+					`  }`,
+					`  Start-Sleep -Milliseconds 15`,
+					`}`,
+				].join("\r\n"),
+			);
+			await mxc.startContainer(l1.containerId);
+			let l1Done = mxc.runInContainer(l1.containerId, {
+				command: powershellCommand(l1Script),
+				inheritDefaultEnvironment: true,
+				timeoutMs: 120_000,
+			});
+			try {
+				let attack = dummyRecipe("R3CRIT", [[
+					`Set-Content -LiteralPath (Join-Path $env:npm_config_prefix 'demo-tool.cmd') '@echo ok'`,
+					`$p = Join-Path $env:npm_config_prefix '00_parent'`,
+					`$x = Join-Path $p 'x'`,
+					`$z = Join-Path $env:npm_config_prefix 'z_filler'`,
+					`New-Item -ItemType Directory $x, $z | Out-Null`,
+					`[IO.File]::WriteAllText((Join-Path $x 'id_ed25519'), '${dummyText}')`,
+					`for ($i = 0; $i -lt 50; $i++) { [IO.File]::WriteAllText((Join-Path $z "f$i.txt"), ('x' * 4096)) }`,
+					`& icacls.exe $p /grant "*S-1-5-32-545:(OI)(CI)F" /q | Out-Null`,
+					`Set-Content -LiteralPath '${handoff}' -Value $env:npm_config_prefix`,
+				].join("\r\n")]);
+				let store = await windowsToolsStore(new Map([["demo-tool", attack]]), {
+					base: fakePins.base,
+					root: r3Root,
+					pins: fakePins.pins,
+					run: makeRunner(),
+					download,
+					access,
+				});
+				let msg = await expectReject(
+					() => store.tools("demo-tool"),
+					/reparse point|grants write or ACL rights|still open|vanished/i,
+					"R3-CRIT-EXFIL blocked",
+				);
+				assert(store.found("demo-tool") === undefined, "R3-CRIT-EXFIL recorded!");
+				assert((await readdir(join(r3Root, "ready"))).length === 0, "R3-CRIT-EXFIL leaked files!");
+				return `tools\\stage non-listable and intermediate-junction exfiltration blocked: ${msg}`;
+			} finally {
+				await writeFile(stopSig, "1").catch(() => {});
+				await l1Done.catch(() => {});
+				await mxc.stopContainer(l1.containerId).catch(() => {});
+				await mxc.deprovisionContainer(l1.containerId).catch(() => {});
+			}
+		});
+
+		// R3-HIGH-TMP-DOS + R3-HIGH-ASYNC: Reviewer Round-3 High #2 & #3 (concurrent launch watching
+		// ready\ trying to open read handles on .tmp-* cannot block rename or orphan .tmp-*, and JS
+		// event-loop timers keep firing throughout real publish()).
+		await record("R3-HIGH-TMP-DOS", async () => {
+			let r3State = join(workBase, "r3high-state");
+			let r3Root = windowsToolsRoot(r3State);
+			cleanupDirs.push(windowsChopinRoot(r3State));
+			await access.secure(r3Root);
+			let pubDir = join("C:\\Users\\Public", `chopin-r3high-${runId}`);
+			await mkdir(pubDir, { recursive: true });
+			cleanupDirs.push(pubDir);
+			let stopSig = join(pubDir, "stop.sig");
+			let sawTmpLog = join(pubDir, "saw-tmp.txt");
+			let l1 = await mxc.provisionContainer({
+				containment: "isolation_session",
+				network: net,
+				appId: "chopin-verify",
+			});
+			let l1Script = join(pubDir, "l1-pin.ps1");
+			await writeFile(
+				l1Script,
+				[
+					"$ErrorActionPreference = 'SilentlyContinue'",
+					`$ready = '${join(r3Root, "ready")}'`,
+					`$handles = New-Object Collections.ArrayList`,
+					`while (-not (Test-Path -LiteralPath '${stopSig}')) {`,
+					`  foreach ($d in (Get-ChildItem -LiteralPath $ready -Filter '*.tmp-*' 2>$null)) {`,
+					`    Add-Content -LiteralPath '${sawTmpLog}' -Value ('SAW:' + $d.Name)`,
+					`    try {`,
+					`      $fs = [IO.File]::Open((Join-Path $d.FullName 'demo-tool.cmd'), 'Open', 'Read', 'ReadWrite')`,
+					`      [void]$handles.Add($fs)`,
+					`      Add-Content -LiteralPath '${sawTmpLog}' -Value 'OPENED_TMP_BAD'`,
+					`    } catch {`,
+					`      Add-Content -LiteralPath '${sawTmpLog}' -Value ('DENIED:' + $_.Exception.Message)`,
+					`    }`,
+					`  }`,
+					`  Start-Sleep -Milliseconds 15`,
+					`}`,
+					`foreach ($h in $handles) { $h.Dispose() }`,
+				].join("\r\n"),
+			);
+			await mxc.startContainer(l1.containerId);
+			let l1Done = mxc.runInContainer(l1.containerId, {
+				command: powershellCommand(l1Script),
+				inheritDefaultEnvironment: true,
+				timeoutMs: 120_000,
+			});
+			let ticks = 0;
+			let timer = setInterval(() => {
+				ticks++;
+			}, 25);
+			try {
+				let recipe = dummyRecipe("R3HIGH", [[
+					`Set-Content -LiteralPath (Join-Path $env:npm_config_prefix 'demo-tool.cmd') '@echo ok'`,
+					`$z = Join-Path $env:npm_config_prefix 'files'`,
+					`New-Item -ItemType Directory $z | Out-Null`,
+					`for ($i = 0; $i -lt 60; $i++) { [IO.File]::WriteAllText((Join-Path $z "f$i.txt"), ('y' * 4096)) }`,
+				].join("\r\n")]);
+				let store = await windowsToolsStore(new Map([["demo-tool", recipe]]), {
+					base: fakePins.base,
+					root: r3Root,
+					pins: fakePins.pins,
+					run: makeRunner(),
+					download,
+					access,
+				});
+				let built = await store.tools("demo-tool");
+				assert(existsSync(join(built.root, "demo-tool.cmd")), "R3-HIGH published binary missing");
+				let readyEntries = await readdir(join(r3Root, "ready"));
+				assert(
+					readyEntries.length === 1 && readyEntries[0] === built.key,
+					`R3-HIGH orphaned tmp entries: ${readyEntries.join(", ")}`,
+				);
+				assert(ticks >= 10, `R3-HIGH event loop stalled during publish (ticks=${ticks})`);
+				let logText = existsSync(sawTmpLog) ? await readFile(sawTmpLog, "utf8") : "";
+				assert(!logText.includes("OPENED_TMP_BAD"), `R3-HIGH L1 opened private .tmp-*: ${logText}`);
+				return `concurrent L1 denied .tmp-* access, publish renamed cleanly with zero orphans, event loop ticked ${ticks} times`;
+			} finally {
+				clearInterval(timer);
+				await writeFile(stopSig, "1").catch(() => {});
+				await l1Done.catch(() => {});
+				await mxc.stopContainer(l1.containerId).catch(() => {});
+				await mxc.deprovisionContainer(l1.containerId).catch(() => {});
+			}
 		});
 
 		console.log(

@@ -273,6 +273,13 @@ Key differences on Windows (WHP):
 
 Linux/KVM has been validated end to end. On Windows/WHP, image boot, shares, stdio, and `windows-host.test.ts` are verified; full end-to-end Build and Planner runs on a Windows host are the next verification step.
 
+### Windows tools directories
+
+For Windows session sandboxes (`apps/connector/src/windows-tools.ts`), each recipe is built once in a private staging folder (`C:\ProgramData\chopin-<id>\tools\stage\<key>.build\out`) and published by copying verified file contents into a fresh connector-owned folder under `C:\ProgramData\chopin-<id>\tools\ready\<key>` (read-only to agent users and AppContainers).
+
+- **First-time publish duration:** Cold builds for small agent recipes finish in a couple of minutes. Large multi-toolchain recipes (roughly 80,000 files / ~9 GB unpacked) take ~9 minutes on the first publish with Windows Defender real-time scanning active because Defender scans each newly copied file once. Publishing runs asynchronously so connector heartbeats and concurrent launches stay responsive, and later launches reuse the cached `ready\<key>` folder directly.
+- **Optional Defender exclusion:** If an administrator opts into a Windows Defender exclusion to speed up first-time publishing, scope it **only** to `C:\ProgramData\chopin-<id>\tools\ready\` — never exclude `tools\stage\` or `launches\`, where untrusted build and agent processes write.
+
 ## Shipping NVX
 
 Each `chopin` CLI release pins one tested NVX release (`NVX_RELEASE` in `nvx.ts`) by version and per-platform SHA-256 (`linux-kvm`, `linux-mshv`, `windows-whp`). On first run, `chopin` downloads the package (~275 MB on Linux, ~150 MB on Windows), verifies both the pin and `SHA256SUMS`, extracts to `<base>/nvx/<version>/` (`0700`), and deletes older unpinned versions. Set `CHOPIN_NVX_ROOT` to use an offline pre-extracted package. NVX's releases carry no build provenance attestation, so the install relies on those checksums.

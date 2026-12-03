@@ -968,16 +968,37 @@ describe("icaclsAccess (mocked protocol and fallback tests)", () => {
 		await access.secure(unicodeRoot);
 		await access.prepare?.(key);
 		await access.lend([`${key}.build`], agentSid, [`${key}.in`]);
-		await access.publish(stageOut, key);
+		await access.publish(stageOut, key, agentSid);
 		await access.remove?.(`${key}.dead-1`);
 
 		expect(seen.map(call => call.request)).toEqual([
 			{ op: "secure", root: unicodeRoot },
 			{ op: "prepare", directory: key },
 			{ op: "lend", write: [`${key}.build`], read: [`${key}.in`], sid: agentSid },
-			{ op: "publish", from: stageOut, into: key },
+			{ op: "publish", from: stageOut, into: key, agentSid },
 			{ op: "remove", path: `${key}.dead-1` },
 		]);
+	});
+
+	test("runs asynchronously without blocking the event loop while waiting on child processes", async () => {
+		let ticks = 0;
+		let timer = setInterval(() => {
+			ticks++;
+		}, 15);
+		let delayMs = 120;
+		let slow: Command = () =>
+			new Promise(resolve =>
+				setTimeout(
+					() => resolve({ status: 0, stdout: '{"ok":true,"result":"ok"}\n', stderr: "" }),
+					delayMs,
+				)
+			);
+		try {
+			await icaclsAccess(slow, "C:\\Windows").publish("C:\\stage", key);
+			expect(ticks).toBeGreaterThanOrEqual(3);
+		} finally {
+			clearInterval(timer);
+		}
 	});
 
 	test("propagates helper JSON errors and uses SYSTEMROOT fallback when SystemRoot is unset", async () => {
@@ -1073,6 +1094,9 @@ describe.if(process.platform === "win32")(
 			expect(sddlOf(join(base, "chopin-1234abcd"))).not.toContain("(A;OICI;0x1200a9;;;BU)");
 			expect(sddlOf(join(realRoot, "meta"))).not.toContain(";;;BU)");
 			expect(sddlOf(join(realRoot, "meta"))).not.toContain("S-1-15-2-1");
+			expect(sddlOf(join(realRoot, "stage"))).toContain("D:P");
+			expect(sddlOf(join(realRoot, "stage"))).not.toContain(";;;BU)");
+			expect(sddlOf(join(realRoot, "stage"))).not.toContain(";;;AC)");
 			expect(sddlOf(join(realRoot, "ready"))).toContain("(A;OICI;0x1200a9;;;BU)");
 			expect(sddlOf(join(realRoot, "ready"))).toContain("0x1200a9;;;AC)");
 			expect(sddlOf(join(realRoot, "ready"))).toContain("0x1200a9;;;S-1-15-2-2)");
@@ -1243,7 +1267,7 @@ describe.if(process.platform === "win32")(
 			let readyDir = join(root, "ready", "6666666666666666");
 			await access.prepare?.(stageDir);
 
-			// Create a Unicode dir with protected Users:F DACL, an internal hard link, an Alternate Data Stream, and a >290-char path.
+			// Create a Unicode dir, an internal hard link, an Alternate Data Stream, and a >290-char path.
 			let stageUnicode = join(stageDir, "t\u00f6\u00f6ls-\u65e5\u672c\u8a9e");
 			await mkdir(stageUnicode);
 			await writeFile(join(stageUnicode, "hello.txt"), "utf8-content");
@@ -1255,9 +1279,35 @@ describe.if(process.platform === "win32")(
 				)
 					.status,
 			).toBe(0);
+			// Defense-in-depth: staging entry granting Users write/ACL rights must be REFUSED without mutating stage.
 			spawnSync(
 				"icacls.exe",
-				[stageUnicode, "/inheritance:r", "/grant", "*S-1-5-32-545:(OI)(CI)F", "/q"],
+				[stageUnicode, "/grant", "*S-1-5-32-545:(OI)(CI)F", "/q"],
+				{ windowsHide: true },
+			);
+			let badStageSddl = sddlOf(stageUnicode);
+			await expect(access.publish(stageDir, readyDir)).rejects.toThrow(
+				/grants write or ACL rights/i,
+			);
+			expect(existsSync(readyDir)).toBe(false);
+			expect(sddlOf(stageUnicode)).toBe(badStageSddl);
+
+			// Reset to a protected DACL granting only connector + read-only Users:RX (no write/ACL rights);
+			// fresh publish must succeed, leave stage ACL untouched, and produce clean inherited ready\ entries.
+			let mySid = runPs("[Security.Principal.WindowsIdentity]::GetCurrent().User.Value").stdout
+				.trim();
+			spawnSync(
+				"icacls.exe",
+				[
+					stageUnicode,
+					"/inheritance:r",
+					"/grant:r",
+					`*${mySid}:(OI)(CI)F`,
+					"*S-1-5-18:(OI)(CI)F",
+					"*S-1-5-32-544:(OI)(CI)F",
+					"*S-1-5-32-545:(OI)(CI)RX",
+					"/q",
+				],
 				{ windowsHide: true },
 			);
 			let stageUnicodeBefore = sddlOf(stageUnicode);
@@ -1419,6 +1469,149 @@ public static class HHold {
 			expect(await readFile(join(readyH, "sub", "tool.cmd"), "utf8")).toBe("@echo ok\r\n");
 			await access.remove?.(stageH);
 			await access.remove?.(readyH);
+		});
+
+		test("Round-3 Critical + High: handle-relative NtOpenFile blocks intermediate-junction exfiltration, publish keeps event loop alive, and tmpRoot stays private through rename", async () => {
+			let base = await fresh("win-r3");
+			let root = join(base, "chopin-6234abcd", "tools");
+			await access.secure(root);
+
+			// 1. Defense-in-depth staging DACL rejections: WRITE_DAC-only, WRITE_OWNER-only, and Write to Users.
+			for (let [tag, perm] of [["wdac", "(WDAC)"], ["wo", "(WO)"], ["w", "W"]] as const) {
+				let stageDacl = join(root, "stage", `dacl-${tag}.out`);
+				let readyDacl = join(root, "ready", `dacl-${tag}`);
+				await access.prepare?.(stageDacl);
+				await writeFile(join(stageDacl, "a.txt"), "x");
+				expect(
+					spawnSync("icacls.exe", [
+						join(stageDacl, "a.txt"),
+						"/grant",
+						`*S-1-5-32-545:${perm}`,
+						"/q",
+					], {
+						windowsHide: true,
+					}).status,
+				).toBe(0);
+				await expect(access.publish(stageDacl, readyDacl)).rejects.toThrow(
+					/grants write or ACL rights/i,
+				);
+				expect(existsSync(readyDacl)).toBe(false);
+				await access.remove?.(stageDacl);
+			}
+
+			// 2. Live intermediate-directory junction swap race during publish():
+			// Even a process running as the SAME user (bypassing private ACLs) trying continuously to
+			// delete/rename 00_parent\x and plant an NTFS junction to ownerSecret\ cannot make publish()
+			// copy a single byte of ownerSecret\id_ed25519 into ready\<key>.
+			let ownerSecretDir = join(base, "owner-secret-ssh");
+			await mkdir(ownerSecretDir);
+			let secretBytes = "OWNER_PRIVATE_SSH_KEY_SECRET_DO_NOT_LEAK_0123456789";
+			let dummyBytes = "DUMMY_STAGE_PLACEHOLDER_BYTES_0000000000_0123456789";
+			expect(secretBytes.length).toBe(dummyBytes.length);
+			await writeFile(join(ownerSecretDir, "id_ed25519"), secretBytes);
+
+			let stageRace = join(root, "stage", "9999999999999999.out");
+			let readyRace = join(root, "ready", "9999999999999999");
+			await access.prepare?.(stageRace);
+			let targetX = join(stageRace, "00_parent", "x");
+			await mkdir(targetX, { recursive: true });
+			await writeFile(join(targetX, "id_ed25519"), dummyBytes);
+			let fillerDir = join(stageRace, "z_filler");
+			await mkdir(fillerDir);
+			for (let i = 0; i < 40; i++) {
+				await writeFile(join(fillerDir, `f-${String(i).padStart(3, "0")}.txt`), "x".repeat(4096));
+			}
+
+			// Spawn a same-user racer that aggressively attempts to swap 00_parent\x -> junction to ownerSecretDir.
+			let stopRace = join(base, "stop-race.sig");
+			let racerReady = join(base, "racer-ready.sig");
+			let racerPs = [
+				"$ErrorActionPreference = 'SilentlyContinue'",
+				`Set-Content -LiteralPath '${racerReady}' -Value $PID`,
+				`while (-not (Test-Path -LiteralPath '${stopRace}')) {`,
+				`  if (Test-Path -LiteralPath '${targetX}') {`,
+				`    & cmd.exe /d /c 'rd /s /q "${targetX}" 2>nul && mklink /J "${targetX}" "${ownerSecretDir}" >nul 2>nul'`,
+				`  }`,
+				`  Start-Sleep -Milliseconds 10`,
+				`}`,
+			].join("\n");
+			let racer = spawn(
+				join(
+					process.env.SystemRoot || process.env.SYSTEMROOT || "C:\\Windows",
+					"System32",
+					"WindowsPowerShell",
+					"v1.0",
+					"powershell.exe",
+				),
+				[
+					"-NoProfile",
+					"-NonInteractive",
+					"-OutputFormat",
+					"Text",
+					"-EncodedCommand",
+					Buffer.from(racerPs, "utf16le").toString("base64"),
+				],
+				{ stdio: "ignore", windowsHide: true },
+			);
+			let ticks = 0;
+			let timer = setInterval(() => {
+				ticks++;
+			}, 25);
+			let publishOutcome: "ok" | "rejected" = "ok";
+			try {
+				for (let i = 0; i < 100 && !existsSync(racerReady); i++) await Bun.sleep(50);
+				expect(existsSync(racerReady)).toBe(true);
+				try {
+					await access.publish(stageRace, readyRace);
+				} catch {
+					publishOutcome = "rejected";
+				}
+			} finally {
+				clearInterval(timer);
+				await writeFile(stopRace, "1").catch(() => {});
+				await new Promise<void>(resolve => {
+					if (racer.exitCode !== null) return resolve();
+					racer.once("exit", () => resolve());
+					setTimeout(() => {
+						racer.kill();
+						resolve();
+					}, 3000);
+				});
+			}
+			// High #2: event loop kept ticking while async PowerShell publish ran.
+			expect(ticks).toBeGreaterThanOrEqual(5);
+			if (publishOutcome === "ok") {
+				// If publish succeeded, it MUST contain ONLY the original staging bytes, never ownerSecretDir!
+				expect(await readFile(join(readyRace, "00_parent", "x", "id_ed25519"), "utf8")).toBe(
+					dummyBytes,
+				);
+			} else {
+				// If racer beat the walker before 00_parent\x opened, publish MUST have rejected and left nothing in ready\.
+				expect(existsSync(readyRace)).toBe(false);
+				let leftovers = (await readdir(join(root, "ready"))).filter(name =>
+					name.startsWith("9999999999999999")
+				);
+				expect(leftovers).toEqual([]);
+			}
+			await access.remove?.(stageRace);
+			await access.remove?.(readyRace);
+
+			// 3. Also verify stage\<key>.build itself turned into a junction is refused (parent hop check).
+			let buildDir = join(root, "stage", "8888888888888888.build");
+			let readyBuild = join(root, "ready", "8888888888888888");
+			let fakeParentTarget = join(base, "fake-build-target");
+			await mkdir(join(fakeParentTarget, "out"), { recursive: true });
+			await writeFile(join(fakeParentTarget, "out", "a.txt"), "evil");
+			expect(
+				spawnSync("cmd.exe", ["/d", "/c", "mklink", "/J", buildDir, fakeParentTarget], {
+					windowsHide: true,
+				}).status,
+			).toBe(0);
+			await expect(access.publish(join(buildDir, "out"), readyBuild)).rejects.toThrow(
+				"reparse point",
+			);
+			expect(existsSync(readyBuild)).toBe(false);
+			await access.remove?.(buildDir);
 		});
 
 		test("I5/I6/F8/F15: locks record processStart, take over SYSTEM-reused PIDs, survive DELETE_PENDING, and retry concurrent record overwrites", async () => {
