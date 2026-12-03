@@ -198,6 +198,7 @@ Keep secrets in your platform's secret manager or a `0600` environment file outs
 | `CHOPIN_SETUP_AGENTS`             | unset               | JSON array of custom setup entries shown first on the Machines page (see [Setup agents](#setup-agents)).                                                                                                      |
 | `CHOPIN_BUILD_RESUME_MS`          | `600000`            | Time in ms a running build waits for its machine: after startup, to resume an interrupted build, and past a build's last heartbeat before it ends as disconnected or stopped responding (1000 to 3600000).    |
 | `POOL_RUNS_PER_USER`              | `2`                 | Builds and investigations one person may run at once on a machine that isn't theirs, such as a teammate's shared machine (1 to 100). The machine's owner has no cap on their own machine.                     |
+| `POOL_PLANNERS_PER_USER`          | `1`                 | Planners one person may run at once on a machine that isn't theirs (1 to 100). Another of theirs placed there waits until one of theirs leaves it.                                                            |
 
 [Automatic participation](conversation-initiative.md) is active whenever the Planner is enabled (solo replies bypass the classifier; group turn-taking uses the decisions model). Document writes from the Planner and MCP are validated strictly against the Markdown/component dialect with no extra server-side visual gate.
 

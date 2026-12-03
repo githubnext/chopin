@@ -1295,26 +1295,28 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * The documents whose Planner a connection should run, in the repositories it serves: those its
 	 * owner chose its machine for, and those Default machine gives it (its owner's, or a teammate's
 	 * when its owner shares it), except one whose Planner another account holds, which is never
-	 * taken over.
+	 * taken over, and a teammate's past their `caps.planners` there.
 	 */
 	async function plannerDocuments(connection: Connection): Promise<PlannerAssignment[]> {
 		if (!runsPlanners(connection)) return [];
 		await readChoices();
-		let documents: Array<PlannerAssignment & { repositoryId: string }> = [];
+		let documents: Array<PlannerAssignment & { repositoryId: string; requester: string }> = [];
 		let seen = new Set<string>();
-		let add = async (channel: ChannelRecord) => {
+		/** Ask for a document's Planner, placed here for `requester`: whose choice or Default it is. */
+		let add = async (channel: ChannelRecord, requester: string) => {
 			if (seen.has(channel.id)) return;
 			seen.add(channel.id);
 			// Whether it goes to this machine as a teammate's, so that withdrawing it before its first
 			// credential still keeps the owner from being given one for it.
 			let key = `${connection.machineId}\u0000${channel.id}`;
-			let requester = plannerRequester(connection.machineId, channel);
-			if (requester !== undefined && requester !== connection.owner) guestDispatched.add(key);
+			let placed = plannerRequester(connection.machineId, channel);
+			if (placed !== undefined && placed !== connection.owner) guestDispatched.add(key);
 			else guestDispatched.delete(key);
 			documents.push({
 				id: channel.id,
 				url: new URL(await documentUrl(channel, auth.storage.channels), auth.config.origin).href,
 				repositoryId: channel.repositoryId,
+				requester,
 			});
 		};
 		for (let { documentId, owner } of connections.choosing(connection.machineId)) {
@@ -1329,7 +1331,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (holder && holder.userId !== owner) continue;
 			// Nor one whose Planner dropped with its work kept on another machine, until it is back.
 			if (holder?.disconnected && holder.machineId !== connection.machineId) continue;
-			await add(channel);
+			await add(channel, owner);
 		}
 		for (let documentId of inUse.keys()) {
 			let channel = await auth.storage.channels.get(documentId);
@@ -1346,7 +1348,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					|| (holder.attached || holder.disconnected)
 						&& holder.machineId !== connection.machineId)
 			) continue;
-			await add(channel);
+			await add(channel, channel.createdBy);
 		}
 		for (let documentId of options.attachments?.()?.parkedForMachine(connection.machineId) ?? []) {
 			if (seen.has(documentId)) continue;
@@ -1364,13 +1366,26 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let owners = channel.createdBy === connection.owner
 				|| connections.chosen(documentId, connection.owner) === connection.machineId;
 			if (!owners && !takesGuests(connection)) continue;
-			await add(channel);
+			await add(channel, holder?.userId ?? channel.createdBy);
 		}
 		// A machine that drains starts no Planner, and keeps one only while it is busy there.
 		if (connection.about?.draining) {
 			documents = documents.filter(document => drainingKeeps(connection.machineId, document.id));
 		}
 		let told = new Map(dispatched.get(connection.machineId));
+		// A teammate runs at most `caps.planners` Planners on a machine that isn't theirs: those it runs
+		// already keep running, and another waits until one of theirs stops.
+		let placed = new Map<string, number>();
+		let capped = new Set<string>();
+		for (
+			let document of documents.toSorted((a, b) => Number(told.has(b.id)) - Number(told.has(a.id)))
+		) {
+			if (document.requester === connection.owner) continue;
+			let count = placed.get(document.requester) ?? 0;
+			if (count >= connections.caps.planners) capped.add(document.id);
+			else placed.set(document.requester, count + 1);
+		}
+		documents = documents.filter(document => !capped.has(document.id));
 		let wanted = new Set(documents.map(document => document.id));
 		for (let [documentId, repositoryId] of told) {
 			if (!serves(connection, repositoryId) || wanted.has(documentId)) continue;

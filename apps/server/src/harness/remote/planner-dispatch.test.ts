@@ -3169,6 +3169,32 @@ describe("choosing a teammate's shared machine for a document", () => {
 		});
 	});
 
+	it("runs one of a teammate's Planners at a time, and the next once that one leaves", async () => {
+		let { machine, choose, send, storage, channel, url } = await dispatchServer();
+		let box = await machine("guest", "U_guest", "build-box", { bare: true, shared: true });
+		let second = await storage.channels.create({
+			id: crypto.randomUUID(),
+			repositoryId: channel.repositoryId,
+			repositoryOwner: channel.repositoryOwner,
+			repositoryName: channel.repositoryName,
+			title: "Second document",
+			createdBy: "U_member",
+			now: new Date(),
+		});
+		await choose("member", box.id);
+		let chosen = await send(`/api/documents/${second.id}/machine`, {
+			login: "member",
+			body: { machine: box.id },
+		});
+		expect(chosen.status).toBe(200);
+		// member may run one Planner at a time on a machine that isn't theirs.
+		expect(await box.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
+		// The first goes back to Default machine, which places it nowhere: the second starts.
+		await choose("member", null);
+		let next = await box.poll([channel.id]);
+		expect(next.planners).toEqual([{ id: second.id, url }]);
+	});
+
 	it("takes the choice back when its owner stops sharing the machine, and stops its Planner", async () => {
 		let dispatch = await dispatchServer();
 		let { machine, choose, choice, share, channel, url } = dispatch;
