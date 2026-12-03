@@ -87,15 +87,18 @@ export async function workerCredential(
 	/**
 	 * The payer's own accounts' models, read now (`own` undefined where they couldn't be listed): the
 	 * model their worker runs is named from these. For the machine's own person (`linkOwn`), whose
-	 * client runs its own default for a turn that names none, a list that can't be read names none.
+	 * client runs its own default for a turn that names none, a list that can't be read names none;
+	 * under the Copilot SDK (`copilot`), the configured model goes as it is, as a Chat turn's does:
+	 * their own Copilot decides on their token, falling back to its default.
 	 */
-	models?: { own: Wire.ModelCatalog | undefined; linkOwn?: true },
+	models?: { own: Wire.ModelCatalog | undefined; linkOwn?: true; copilot?: true },
 ): Promise<Extract<JobExecutionCredential, { kind: "active-planner" }>> {
 	let signedIn = perPerson && payer ? await sessions.forUser(payer.userId) : undefined;
 	let named = models && ((configured: string) => {
 		let model = models.own && ownModel(models.own, configured || undefined);
 		if (model) return model;
 		if (models.linkOwn) return "";
+		if (models.copilot) return configured;
 		throw new JobExecutionError("models-unread");
 	});
 	return {

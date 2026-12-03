@@ -4280,7 +4280,10 @@ jobRunner = new JobRunner({
 			? undefined
 			: payer.userId === holder
 			? { own: await modelChoices.catalog(job.channelId), linkOwn: true as const }
-			: { own: await modelChoices.accounts?.(payer.userId, TURN_LIST_WAIT_MS) };
+			: {
+				own: await modelChoices.accounts?.(payer.userId, TURN_LIST_WAIT_MS),
+				...(config.harness === "copilot-sdk" ? { copilot: true as const } : {}),
+			};
 		let credential = await workerCredential(
 			binding,
 			payer,
