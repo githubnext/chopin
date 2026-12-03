@@ -26,6 +26,7 @@ import { connectors, git, lockWorkspace, startFailures } from "./workspace";
 import { ConnectorError, remote } from "./mcp";
 import { machineAiLaunch, register } from "./machine";
 import { AI_ACCOUNT_UNCHECKED_RUN, NO_AI_ACCOUNT_RUN } from "@chopin/protocol/ai-credentials";
+import { clockTime } from "@chopin/protocol/provider-wait";
 import { BOT, STARTER, testGitHubToken } from "./testing/github-grant";
 import { githubRefusal } from "./github-token";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -40,6 +41,8 @@ async function run(
 		live?: boolean;
 		/** As Chopin claims a build whose document has no choice unless given; undefined sends none. */
 		modelChoice?: { model?: string; thinkingLevel?: string } | undefined;
+		/** As a Chopin that takes a failed build's `retryAt` claims one. */
+		takesRetryAt?: true;
 	},
 	flags: string[],
 	respond: (name: string, args: Record<string, unknown>, signal?: AbortSignal) => unknown =
@@ -86,6 +89,7 @@ async function run(
 			...("modelChoice" in build
 				? build.modelChoice ? { modelChoice: build.modelChoice } : {}
 				: { modelChoice: {} }),
+			...(build.takesRetryAt ? { takesRetryAt: true } : {}),
 		}, {
 			sandbox: HOST_SANDBOX,
 			checkouts: checkouts({ directory: state, registered: { "org/repo": root } }),
@@ -1369,6 +1373,128 @@ test("a rebuild that ends while its relay still asks Chopin about its launch ask
 	}
 });
 
+const LIMITED = "Its AI provider's rate limit was reached (HTTP 429).";
+
+test("a build whose agent's provider asked for a longer wait than it makes tells Chopin only why and when, and its terminal the agent's words", async () => {
+	let terminal = captured();
+	let journal: { value?: Record<string, unknown> } = {};
+	let before = Date.now();
+	let { id, calls } = await run(
+		{ takesRetryAt: true },
+		["--rate-limited=1200"],
+		() => ({}),
+		undefined,
+		{ output: terminal.output },
+		journalOf(journal),
+	);
+	let report = calls.at(-1)!;
+	expect(report).toEqual(["report_implementation_build", {
+		id,
+		state: "failed",
+		error: LIMITED,
+		retryAt: expect.any(Number),
+	}]);
+	let retryAt = report[1].retryAt as number;
+	expect(retryAt).toBeGreaterThanOrEqual(before + 1_200_000);
+	expect(retryAt).toBeLessThanOrEqual(Date.now() + 1_200_000);
+	// The machine's terminal and journal say when, on its own clock, and what the agent said,
+	// without Atomic's retry limit, which nobody in Chopin can change.
+	let said = `${LIMITED} Try again at ${clockTime(retryAt, Date.now())}. `
+		+ "Its agent said: Provider rate limit reached (HTTP 429).";
+	expect(terminal.err()).toContain(`✗ Failed: ${said}`);
+	expect(journal.value).toMatchObject({ outcome: { state: "failed", error: said } });
+});
+
+test("a Chopin that takes no time for a failed build is told when to try again in its words, with the machine's time zone", async () => {
+	let { id, calls } = await run({}, ["--rate-limited=1200"]);
+	let error = calls.at(-1)![1].error as string;
+	expect(calls.at(-1)).toEqual(["report_implementation_build", { id, state: "failed", error }]);
+	expect(error).toStartWith(`${LIMITED} Try again at `);
+	expect(error).toMatch(/ [A-Z][A-Za-z0-9+:−-]+\.$/);
+});
+
+test("a provider's words for a failed turn never reach Chopin, whatever credentials they hold", async () => {
+	// Fakes, each in a shape a provider's error may echo: a key, Basic credentials, a token in
+	// escaped JSON and a private key.
+	let secrets = [
+		["sk", "proj", "abcdefghijklmnop0123"].join("-"),
+		"dXNlcjpteXNlY3JldA==",
+		"tokSecretNoDigits",
+		"MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC9",
+	];
+	let deploy = "deploy-secret-value-1234";
+	let terminal = captured();
+	let { id, calls, sent } = await run({}, ["--failed-with-secret"], () => ({}), undefined, {
+		env: { DEPLOY_KEY: deploy, CHOPIN_TEST_SECRETS: JSON.stringify(secrets) },
+		output: terminal.output,
+	});
+	expect(calls.at(-1)).toEqual(["report_implementation_build", {
+		id,
+		state: "failed",
+		error: "Its AI provider refused the sign-in or key it was given (HTTP 401).",
+	}]);
+	let payload = JSON.stringify(sent);
+	for (let secret of [...secrets, deploy]) expect(payload).not.toContain(secret);
+	// The agent's words stay on this machine, in its terminal, with what it knows to be secret masked.
+	expect(terminal.err()).toContain("Its agent said: 401: {");
+	expect(terminal.err()).not.toContain(deploy);
+});
+
+test("a failed build names the provider and model Chopin gave it, never those its agent names", async () => {
+	let failed = async (
+		modelChoice: { model?: string },
+		ai?: Partial<Parameters<typeof runWork>[3]>,
+	) => {
+		let { calls, sent } = await run({ modelChoice }, [], () => ({}), undefined, {
+			command: [
+				process.execPath,
+				new URL("./testing/fake-agent.ts", import.meta.url).pathname,
+				"--models",
+				"--rate-limited",
+			],
+			...ai,
+		});
+		let payload = JSON.stringify(sent);
+		expect(payload).not.toContain("agentPass999");
+		expect(payload).not.toContain("agent-named-model-secret");
+		return calls.at(-1)?.[1].error;
+	};
+	// The model chosen in the document's Chat, which the build ran.
+	expect(await failed({ model: "github-copilot/claude-opus-5.5" })).toStartWith(
+		"Its AI provider's rate limit was reached (HTTP 429, github-copilot/claude-opus-5.5).",
+	);
+	// The agent's own default: only the one provider the launch granted.
+	let granted = {
+		ai: {
+			launch: async () => ({
+				launch: "chopin_launch_run",
+				expiresAt: Date.now() + 3_600_000,
+				providers: [{
+					provider: "github-copilot" as const,
+					baseUrl: "http://127.0.0.1:9/api/v1/ai/github-copilot",
+					placeholder: "chopin_ai_run",
+					keyVariable: "COPILOT_GITHUB_TOKEN",
+				}],
+				withheld: [],
+			}),
+			end: async () => {},
+		},
+	};
+	expect(await failed({}, granted)).toStartWith(
+		"Its AI provider's rate limit was reached (HTTP 429, github-copilot).",
+	);
+	expect(await failed({})).toStartWith("Its AI provider's rate limit was reached (HTTP 429).");
+});
+
+test("a build whose agent's model refused to go on says so", async () => {
+	let { id, calls } = await run({}, ["--refusal"]);
+	expect(calls.at(-1)).toEqual(["report_implementation_build", {
+		id,
+		state: "failed",
+		error: "Its agent's model refused to go on.",
+	}]);
+});
+
 test("a build a person stopped in Chopin says who stopped it, as a stop and not a failure", async () => {
 	let terminal = captured();
 	let journal: { value?: Record<string, unknown> } = {};
@@ -2132,9 +2258,18 @@ test("a run on people's AI accounts keeps its agent's sessions in a login of its
 			});
 		},
 	});
+	// Named as Atomic's ACP command is, so the connector writes it Atomic's settings too.
+	let atomic = join(folder, "atomic-acp");
+	await writeFile(
+		atomic,
+		`#!/bin/sh\nexec ${process.execPath} ${
+			new URL("./testing/ai-agent.ts", import.meta.url).pathname
+		}\n`,
+	);
+	await chmod(atomic, 0o755);
 	try {
 		await run({}, [], undefined, undefined, {
-			command: [process.execPath, new URL("./testing/ai-agent.ts", import.meta.url).pathname],
+			command: [atomic],
 			env: { AI_AGENT_REPORT: report },
 			agentStore: new AgentStore(
 				{ url: "postgresql://m_1@db.example.com:5432/m_1", password: "the-machine-password" },
@@ -2160,8 +2295,9 @@ test("a run on people's AI accounts keeps its agent's sessions in a login of its
 			env: Record<string, string>;
 			state: Record<string, string>;
 		};
-		let atomic = env.ATOMIC_CODING_AGENT_DIR!;
-		let settings = JSON.parse(state[join(atomic, "settings.json")]!);
+		let settings = JSON.parse(state[join(env.ATOMIC_CODING_AGENT_DIR!, "settings.json")]!);
+		// The run's own wait on a provider's rate limit is kept beside its sessions' database.
+		expect(settings.retry).toEqual({ provider: { maxRetryDelayMs: 600_000 } });
 		expect(settings.storage.options.url).toBe(
 			`postgresql://${login}@db.example.com:5432/${database}?sslmode=verify-full`,
 		);

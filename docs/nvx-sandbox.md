@@ -98,7 +98,7 @@ Each image recipe combines:
 - Mozilla root certificates extracted from Node into `/opt/chopin/agent/ca-certificates.crt` (`SSL_CERT_FILE`, `GIT_SSL_CAINFO`, `CURL_CA_BUNDLE`).
 - Agent install commands:
   - **Built-in Copilot CLI:** `npm install -g @github/copilot@1.0.114`.
-  - **Built-in Atomic:** installs native `atomic@0.10.28` via Atomic's standalone `install.sh` (symlinked at `/opt/chopin/agent/bin/atomic`) plus `npm install -g @bastani/atomic-acp@0.0.26`.
+  - **Built-in Atomic:** installs native `atomic@0.10.28` via Atomic's standalone `install.sh` (symlinked at `/opt/chopin/agent/bin/atomic`) plus `npm install -g @bastani/atomic-acp@0.0.27`.
   - **Custom agents or Planners:** `--install` and `--planner-install` commands, plus hashed files from `--install-from`.
 - A matching user/group entry (`uid:gid`) and system `/etc/gitconfig` with `safe.directory = *`.
 

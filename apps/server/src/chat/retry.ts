@@ -13,14 +13,16 @@ export type RetryTarget = {
  * The failed turn of `message` that `handle` may run again, or why not. It is the latest Planner
  * turn's failure: no agent entry, Planner message or other failure comes after its notice, so the
  * attempt is the one Chat ends with. Only a turn a person began with a message to the Planner, a
- * failure that asking again can help, and the message's own sender qualify. Everything the agent
- * wrote between the message and the notice is the attempt's own: one turn runs at a time, and
- * what members said meanwhile, and system notices such as an opened decision, stay.
+ * failure that asking again can help (once the wait its model's provider asked for has ended), and
+ * the message's own sender qualify. Everything the agent wrote between the message and the notice
+ * is the attempt's own: one turn runs at a time, and what members said meanwhile, and system
+ * notices such as an opened decision, stay.
  */
 export function retryTarget(
 	entries: readonly Wire.Entry[],
 	message: string,
 	handle: string,
+	now = Date.now(),
 ): RetryTarget | { refusal: string } {
 	let at = entries.findIndex(entry => entry.id === message);
 	let request = entries[at];
@@ -42,6 +44,10 @@ export function retryTarget(
 	) return { refusal: "that reply did not fail, or another has run since" };
 	if (failure.kind === "refused" || failure.kind === "dropped") {
 		return { refusal: "asking again would end the same way" };
+	}
+	// Its model's provider said when it takes requests again; until then it ends the same way.
+	if (failure.retryAt !== undefined && now < failure.retryAt) {
+		return { refusal: "the AI provider asked to wait, and the time it gave hasn't come yet" };
 	}
 	let removed = entries.slice(at + 1, notice).filter(entry => entry.author.kind === "agent")
 		.map(entry => entry.id);

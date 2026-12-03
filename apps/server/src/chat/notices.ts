@@ -8,7 +8,12 @@ import type { SocketData } from "../wire";
 import type { Room } from "./service";
 
 export type Announcer = Pick<Room, "chat" | "plan" | "server" | "room">;
-export type NoticeInput = string | { text: string; decision?: NonNullable<Wire.Entry["decision"]> };
+export type NoticeInput = string | {
+	text: string;
+	decision?: NonNullable<Wire.Entry["decision"]>;
+	/** When the failed work it tells of can run again (see `Wire.Entry`). */
+	retryAt?: number;
+};
 
 export function createNotices({ now, announce }: {
 	now: () => number;
@@ -28,13 +33,14 @@ export function createNotices({ now, announce }: {
 			let existing = context.chat.entries.filter(entry => entry.id === id);
 			if (existing.length > 0) {
 				let entry = existing[0];
-				let { text, decision } = typeof input === "string"
-					? { text: input, decision: undefined }
+				let { text, decision, retryAt } = typeof input === "string"
+					? { text: input, decision: undefined, retryAt: undefined }
 					: input;
 				if (
 					existing.length !== 1
 					|| entry.author.kind !== "system"
 					|| entry.text !== text
+					|| entry.retryAt !== retryAt
 					|| Object.hasOwn(entry, "streaming")
 					|| Object.hasOwn(entry, "tools")
 					|| Object.hasOwn(entry, "references")
@@ -97,8 +103,8 @@ export function createNotices({ now, announce }: {
 		id: string,
 	): Promise<Wire.Entry> {
 		let { chat, room, server } = context;
-		let { text, decision } = typeof input === "string"
-			? { text: input, decision: undefined }
+		let { text, decision, retryAt } = typeof input === "string"
+			? { text: input, decision: undefined, retryAt: undefined }
 			: input;
 		let entry: Wire.Entry = {
 			id,
@@ -106,6 +112,7 @@ export function createNotices({ now, announce }: {
 			text,
 			ts: now(),
 			...(decision ? { decision: { ...decision } } : {}),
+			...(retryAt !== undefined ? { retryAt } : {}),
 		};
 		appendEntries(chat, entry);
 		try {

@@ -16,6 +16,33 @@ test("a model or harness failure carries the words it reported, and the turn it 
 	});
 });
 
+test("a provider's wait longer than a turn makes says when it ends, without Atomic's words for its retry limit", () => {
+	let error = Object.assign(
+		new Error(
+			"Provider rate limit reached (HTTP 429). The 120s wait exceeds the configured 60s retry limit. Switch models or try again after the rate limit resets.",
+		),
+		{ retryAt: 1_796_311_366_853 },
+	);
+	expect(turnFailureOf({ ...BASE, error })).toEqual({
+		kind: "error",
+		detail: "Provider rate limit reached (HTTP 429).",
+		retryAt: 1_796_311_366_853,
+		request: "req-1",
+		focus: "child-1",
+	});
+});
+
+test("a model's words that echo a credential are masked, and kept to their first line", () => {
+	let error = new Error(
+		'401: {"message":"Incorrect API key provided: sk-fake-secret-token-9999999999 (Authorization: Bearer gho_secretvalue1234567890abcdef)"}\n    at request (provider.ts:12)',
+	);
+	let detail = turnFailureOf({ ...BASE, error }).detail!;
+	expect(detail).not.toContain("sk-fake-secret");
+	expect(detail).not.toContain("gho_secretvalue");
+	expect(detail).toStartWith("401:");
+	expect(detail).not.toContain("provider.ts");
+});
+
 test("a failure that is not an error says the agent could not be reached, with no words of its own", () => {
 	expect(turnFailureOf({ ...BASE, error: "gone" })).toEqual({
 		kind: "unreachable",

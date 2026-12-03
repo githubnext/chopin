@@ -79,6 +79,21 @@ test("the Planner hears what stopped the build, in full, and what to do with it"
 		"It failed: Your local agent disconnected.",
 		"",
 	]);
+	// A build its model's provider asked to wait tells the Planner until when, in UTC.
+	let limited = handoffText({
+		buildId: "build-1",
+		kind: "failed",
+		reason: "Its AI provider's rate limit was reached (HTTP 429, github-copilot/claude-opus-5.5).",
+		pullRequests: [],
+		retryAt: Date.UTC(2026, 11, 3, 15, 45),
+	});
+	expect(limited.split("\n").slice(0, 3)).toEqual([
+		"This document's build stopped before it finished.",
+		"It failed: Its AI provider's rate limit was reached (HTTP 429, github-copilot/claude-opus-5.5).",
+		"Its model's provider asked it to wait until 2026-12-03T15:45:00.000Z: a build started before "
+		+ "then fails the same way. Chat shows the people here that time on their own clock, beside the "
+		+ "build's line.",
+	]);
 });
 
 test("a build left unfinished or returned for changes is told the same way, its second line saying which", async () => {

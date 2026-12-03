@@ -156,6 +156,28 @@ test("a finished build says how many tasks and links its pull requests; a stoppe
 				pullRequests: [],
 			},
 		}]);
+	// A build that failed on its model provider's wait says when it can run again, as its line's
+	// `retryAt` and to its Planner.
+	let retryAt = Date.UTC(2026, 11, 3, 15, 45);
+	let limited = {
+		...build,
+		state: "failed" as const,
+		error: "Its AI provider's rate limit was reached (HTTP 429).",
+		retryAt,
+	};
+	expect(buildNotices({ graph, lifecycle: { history: [] }, builds: [limited], live: undefined }))
+		.toEqual([{
+			id: "build-end:build-1",
+			text: "Build didn’t start: Its AI provider's rate limit was reached (HTTP 429).",
+			handoff: {
+				buildId: "build-1",
+				kind: "failed",
+				reason: "Its AI provider's rate limit was reached (HTTP 429).",
+				pullRequests: [],
+				retryAt,
+			},
+			retryAt,
+		}]);
 });
 
 /** A reason longer than a Chat line keeps, as a proof run's report often is. */

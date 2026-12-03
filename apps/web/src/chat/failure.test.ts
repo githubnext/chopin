@@ -2,9 +2,12 @@ import { expect, test } from "bun:test";
 
 import { INTERNAL_IN_STATUS } from "@chopin/protocol/plain-words";
 
+import { clockTime } from "@chopin/protocol/provider-wait";
+
 import {
 	failureBanner,
 	failureView,
+	failureWait,
 	refusedRetryView,
 	retryRefusal,
 	sendFailureView,
@@ -51,6 +54,35 @@ test("a model or harness error keeps the words it reported, exactly", () => {
 		retry: true,
 	});
 	expect(failureView({ kind: "error" })?.detail).toBeUndefined();
+});
+
+test("a reply its model's provider asked to wait on says when to try again on the reader's clock, and holds Retry until then", () => {
+	let now = Date.UTC(2026, 11, 3, 15, 0);
+	let retryAt = Date.UTC(2026, 11, 3, 15, 45);
+	let failure: Chat.TurnFailure = {
+		kind: "error",
+		detail: "Provider rate limit reached (HTTP 429).",
+		retryAt,
+		request: "ask",
+	};
+	expect(failureView(failure, now)).toEqual({
+		kind: "error",
+		title: "Couldn't finish the reply.",
+		detail: `Provider rate limit reached (HTTP 429). Try again at ${clockTime(retryAt, now)}.`,
+		retry: true,
+		retryAt,
+	});
+	// The banner holds the asker's Retry while the wait lasts, and frees it once the wait has ended.
+	let entries = [ASK, failed("f1", failure)];
+	expect(failureWait(entries)).toBe(retryAt);
+	expect(failureBanner(entries, undefined, "mona", now)).toMatchObject({
+		retry: true,
+		request: "ask",
+		retryAt,
+	});
+	let after = failureBanner(entries, undefined, "mona", retryAt);
+	expect(after).toMatchObject({ detail: "Provider rate limit reached (HTTP 429).", retry: true });
+	expect(after?.retryAt).toBeUndefined();
 });
 
 test("a timed-out, unreachable or tool-failed reply can be asked again; a refused one cannot help by repeating", () => {

@@ -77,6 +77,10 @@
 			"types": "./agents.ts",
 			"default": "./agents.ts"
 		},
+		"./provider-wait": {
+			"types": "./provider-wait.ts",
+			"default": "./provider-wait.ts"
+		},
 		"./plain-words": {
 			"types": "./plain-words.ts",
 			"default": "./plain-words.ts"

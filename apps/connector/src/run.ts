@@ -1,5 +1,6 @@
 import { requestSchema } from "@chopin/experiment";
 import { activityText } from "@chopin/protocol/activity";
+import { clockTime, withoutRetryLimit } from "@chopin/protocol/provider-wait";
 import type { BuildRequest } from "@chopin/protocol/implementation";
 import type { Chat } from "@chopin/protocol";
 import { ConnectorError, remote } from "./mcp";
@@ -23,7 +24,8 @@ import { type AiRelay, type RelayedLaunch, startAiRelay } from "./ai-relay";
 import { keepAiLaunch, type KeptAiLaunch } from "./ai-launch";
 import { agentAiEnvironment, managedEnvironment } from "./ai-agent";
 import { type McpTokenFile, mcpTokenFile } from "./mcp-token";
-import { AgentTimedOut, runAgent, timedOut } from "./acp";
+import { AgentFailed, AgentTimedOut, runAgent, timedOut } from "./acp";
+import { type FailureFacts, type FailureKind, failureReason } from "./agent-failure";
 import type { AgentInfo } from "./acp";
 import { createOutput } from "./output";
 import { blockedText, endingOf } from "./ending";
@@ -131,6 +133,22 @@ const AI_END_MS = 10_000;
  */
 export const INVESTIGATION_LIMIT_MS = 60 * 60 * 1000;
 export const STOPPED = "Stopped from the connector terminal.";
+/** The longest an agent's own words for a failed turn are shown and kept. */
+const AGENT_WORDS_MAX = 500;
+
+/** An agent's words for a failed turn: their first line that says anything, cut short. */
+function concise(text: string): string {
+	let line = text.split(/\r?\n/).map(part => part.trim()).find(Boolean);
+	if (!line) return "Its agent's turn failed.";
+	return line.length > AGENT_WORDS_MAX ? `${line.slice(0, AGENT_WORDS_MAX - 1)}…` : line;
+}
+
+/** Which failure an agent's turn that ended without finishing is, by its ACP stop reason. */
+const STOPPED_BY: Record<string, FailureKind> = {
+	refusal: "refused",
+	max_tokens: "output-limit",
+	max_turn_requests: "other",
+};
 /** A run out of reach says it is still trying at most this often. */
 const RETRY_SAID_MS = 10_000;
 
@@ -170,6 +188,8 @@ export async function runWork(
 		runToken: string;
 		/** A build's: the model and thinking level chosen in its document's Chat, if any. */
 		modelChoice?: Chat.ModelChoice;
+		/** This Chopin takes a failed build's `retryAt`, which it shows on each reader's own clock. */
+		takesRetryAt?: true;
 	};
 	let rebuild = implementation && claim.build.kind === "rebuild";
 	let input = implementation
@@ -395,6 +415,17 @@ export async function runWork(
 		...sessions?.secrets() ?? [],
 	];
 	let agentStop: string | undefined;
+	/** The model chosen in the build's document's Chat, once its session runs it. */
+	let ranChoice: string | undefined;
+	/**
+	 * The provider and model of the run as Chopin gave them, never as its agent names them: the
+	 * model chosen in Chat where the build runs it, else the one provider the launch granted.
+	 */
+	let given = (): Pick<FailureFacts, "provider" | "model"> => {
+		if (ranChoice) return { model: ranChoice };
+		let providers = [...new Set(launched?.providers.map(grant => grant.provider) ?? [])];
+		return providers.length === 1 ? { provider: providers[0] } : {};
+	};
 	/** How the run ended, for its journal; a run cut short before it ends says nothing. */
 	let outcome: RunOutcome | undefined;
 	let limit = implementation ? undefined : options.investigationLimitMs ?? INVESTIGATION_LIMIT_MS;
@@ -510,11 +541,13 @@ export async function runWork(
 			agentHome = agentFolder(path);
 			await rm(agentHome, { recursive: true, force: true });
 			await mkdir(agentHome, { recursive: true, mode: 0o700 });
+			// Every run here is a build's, an investigation's or a prototype's, which nobody watches.
 			agentAi = agentAiEnvironment({
 				command: options.command,
 				home: agentHome,
 				providers: launched.providers,
 				relayed,
+				unattended: true,
 			});
 			if (options.agentStore) {
 				let atomic = agentAi.ATOMIC_CODING_AGENT_DIR!;
@@ -548,6 +581,7 @@ export async function runWork(
 						choice: claim.modelChoice,
 						said: (text: string) => output.model(redacted(text, secrets())),
 						masked: (text: string) => redacted(text, secrets()),
+						chosen: (model: string) => void (ranChoice = model),
 					},
 				}
 				: {}),
@@ -704,7 +738,10 @@ export async function runWork(
 		await launchEnded;
 		if (!landed && (stop !== "end_turn" || abort.signal.aborted)) {
 			agentStop = stop;
-			throw new Error(`Agent stopped: ${stop}`);
+			let kind = abort.signal.aborted ? undefined : STOPPED_BY[stop];
+			throw kind
+				? new AgentFailed(`Its agent ended its turn: ${stop}.`, { kind })
+				: new Error(`Agent stopped: ${stop}`);
 		}
 		void release();
 		let answer = await reports.deliver(
@@ -732,6 +769,13 @@ export async function runWork(
 		// Chopin gave no GitHub token, or no AI account to run on, and its reason says what fixes it.
 		let refused = error instanceof GitHubRefused || error instanceof NoAiAccount
 			|| error instanceof AiLaunchFailed;
+		// The agent ended its turn in its own words, which say why, and, where its model's provider
+		// asked it to wait longer than it would, when that wait ends.
+		let failedTurn = error instanceof AgentFailed ? error : undefined;
+		let retryAt = failedTurn?.retryAt;
+		// Chopin hears only which kind of failure the agent's was, from a fixed set, with its HTTP
+		// status, provider and model: a provider's words can hold anything, a credential included, so
+		// they stay on this machine, in its terminal and the run's journal.
 		let message = stopped
 			? STOPPED
 			: ended
@@ -739,9 +783,26 @@ export async function runWork(
 			: missing
 			? "The local agent finished without submitting an investigation result."
 				+ (agentMessage.trim() ? `\n\n${agentMessage.trim()}` : "")
+			: failedTurn
+			? failureReason({ ...failedTurn.facts, ...given() }, failedTurn.message)
 			: error instanceof Error
 			? error.message
 			: "Local work failed";
+		if (ended || stopped) retryAt = undefined;
+		/** When to try again, on this machine's clock, and `zone` names its time zone for others. */
+		let again = (zone = false) =>
+			retryAt === undefined ? "" : ` Try again at ${clockTime(retryAt, now(), { zone })}.`;
+		/** The agent's own words for its failed turn, for this machine alone. */
+		let words = failedTurn && !failedTurn.facts.kind && !ended && !stopped
+			? ` Its agent said: ${
+				concise(
+					redacted(
+						retryAt === undefined ? failedTurn.message : withoutRetryLimit(failedTurn.message),
+						secrets(),
+					),
+				)
+			}`
+			: "";
 		// A person's Stop in Chopin ended the build there already: nothing failed, and nothing is
 		// left to report.
 		let chopinStop = !stopped && stoppedInChopin && ended === message;
@@ -749,12 +810,12 @@ export async function runWork(
 			? { state: "stopped" }
 			: chopinStop
 			? { state: "stopped", reason: message }
-			: { state: "failed", error: redacted(message, secrets()).slice(0, 2000) };
+			: { state: "failed", error: redacted(message + again() + words, secrets()).slice(0, 2000) };
 		if (stopped) output.stopped();
 		else if (chopinStop) output.stopped(message);
 		else {
 			output.failed(
-				redacted(message, secrets()),
+				redacted(message + again() + words, secrets()),
 				agentTail.map(line => redacted(line, secrets())),
 			);
 		}
@@ -762,12 +823,17 @@ export async function runWork(
 		// After Ctrl-C, or out of reach for the whole grace period, the failure gets one bounded attempt.
 		let send = stopped || reports.expired() ? reports.final : reports.deliver;
 		if (!chopinStop) {
+			// Chopin shows a build's `retryAt` on each reader's own clock; any other failure, or a
+			// Chopin that takes none, gets the time in its words, with this machine's time zone.
+			let timed = implementation && !!claim.takesRetryAt && retryAt !== undefined;
+			let said = redacted(message, secrets()) + (timed ? "" : again(true));
 			await send(implementation ? "report_implementation_build" : "fail_experiment", {
 				...identity,
 				...(implementation ? { state: "failed", idempotencyKey: crypto.randomUUID() } : {}),
-				error: stopped || ended || late || refused || !implementation
-					? message.slice(0, 2000)
+				error: stopped || ended || late || refused || failedTurn || !implementation
+					? said.slice(0, 2000)
 					: "Local implementation failed. Inspect the connector terminal.",
+				...(timed ? { retryAt } : {}),
 			}).catch(() => {});
 		}
 		// Retrying cannot reach a server that forgot this connection, so the connector stops too.

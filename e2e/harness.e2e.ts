@@ -634,6 +634,25 @@ test("only the person who asked is offered Retry; another member reads the same 
 	await expect(allBanners(ben)).toHaveCount(0);
 });
 
+test("a reply its model's provider asked to wait on says when to try again on the reader's clock, and frees Retry only once that time has come", async ({ join, seed }) => {
+	await seed("# Rate limited\nThe harp needs new strings.\n");
+	let ana = await join("ana");
+	await ask(ana, `FAIL-WAIT-6 ${crypto.randomUUID()} shorten the summary`);
+	let banner = chatBanner(ana, "error");
+	let line = banner.locator(".composer-notice-line");
+	// The provider's words without Atomic's retry limit, and the time on this reader's clock.
+	await expect(line).toHaveText(
+		/^Provider rate limit reached \(HTTP 429\)\. Try again at \d{1,2}:\d{2}(\s?[AP]M)?\.$/,
+		{ timeout: 20_000 },
+	);
+	let retry = banner.getByRole("button", { name: "Retry", exact: true });
+	await expect(retry).toBeDisabled();
+	// Once the time comes, the banner says why alone and Retry is free, with nothing else changing.
+	await expect(line).toHaveText("Provider rate limit reached (HTTP 429).", { timeout: 15_000 });
+	await expect(retry).toBeEnabled();
+	await expect(chatPane(ana)).not.toContainText("retry limit");
+});
+
 for (
 	let [shape, options] of [
 		["desktop", undefined],

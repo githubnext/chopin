@@ -115,7 +115,7 @@ import { actor, alone, contributed } from "./initiative";
 import { checkPlannerReply, publishPlannerReplies } from "./reply-policy";
 import { withSessionContext } from "./session-context";
 import { isPlannerDisconnectedError } from "../harness/remote/link";
-import { TOOL_UNAVAILABLE, turnFailureOf } from "./turn-failure";
+import { failureText, TOOL_UNAVAILABLE, turnFailureOf } from "./turn-failure";
 import { retryTarget } from "./retry";
 import { appendEntries, snapshotSeq, takeOut } from "./chronology";
 import { newestPage, pageBefore } from "./pages";
@@ -5129,7 +5129,7 @@ async function run(
 					: failure.kind === "tool"
 					? TOOL_UNAVAILABLE
 					: err instanceof Error
-					? err.message
+					? failureText(failure, err)
 					: "The agent could not be reached.",
 				turnFailure: failure,
 				ts: now(),
@@ -5990,7 +5990,7 @@ export function translate(context: Room, part: TextStreamPart<ToolSet>): void {
 			say(chat, server, room, {
 				id: ulid(),
 				author: { kind: "system" },
-				text: failure.kind === "tool" ? TOOL_UNAVAILABLE : reported.message,
+				text: failure.kind === "tool" ? TOOL_UNAVAILABLE : failureText(failure, reported),
 				turnFailure: failure,
 				ts: now(),
 			});

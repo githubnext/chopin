@@ -15,7 +15,8 @@ export type BuildEnding =
 	| { kind: "stopped"; by: string }
 	/** The agent blocked a task and ended its turn; `task` is its title when it is known. */
 	| { kind: "blocked"; task?: string; reason: string }
-	| { kind: "failed"; error: string }
+	/** `retryAt`: when the wait its agent's model provider asked for ends, where it asked for one. */
+	| { kind: "failed"; error: string; retryAt?: number }
 	| { kind: "finished"; pullRequests: string[]; tasks: number }
 	/** The agent or a reviewer returned the run for changes. */
 	| { kind: "returned"; reason: string }
@@ -75,7 +76,11 @@ export function buildEnding(state: LifecycleState, build: BuildRequest): BuildEn
 		if (blocked) return { kind: "blocked", ...blocked };
 	}
 	if (build.state === "failed") {
-		return { kind: "failed", error: build.error ?? "The build failed." };
+		return {
+			kind: "failed",
+			error: build.error ?? "The build failed.",
+			...(build.retryAt !== undefined ? { retryAt: build.retryAt } : {}),
+		};
 	}
 	if (ended?.outcome.kind === "revision_requested" && ended.outcome.reason !== UNFINISHED) {
 		return { kind: "returned", reason: ended.outcome.reason };

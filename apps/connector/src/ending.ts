@@ -3,7 +3,7 @@
 export type BuildEnding =
 	| { kind: "stopped"; by: string }
 	| { kind: "blocked"; task?: string; reason: string }
-	| { kind: "failed"; error: string }
+	| { kind: "failed"; error: string; retryAt?: number }
 	| { kind: "finished"; pullRequests: string[]; tasks: number }
 	| { kind: "returned"; reason: string }
 	| { kind: "unfinished" };

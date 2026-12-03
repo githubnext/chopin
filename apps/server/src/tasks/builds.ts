@@ -57,6 +57,7 @@ let buildSchema = z.object({
 	state: z.enum(["queued", "starting", "running", "stopped", "failed"]),
 	session: z.string().min(1).max(128).optional(),
 	error: z.string().max(2000).optional(),
+	retryAt: z.number().int().positive().optional(),
 	stoppedAtRevision: z.number().int().nonnegative().optional(),
 	/** The login of the person who pressed Stop in Chopin. */
 	stoppedBy: z.string().min(1).max(128).optional(),
@@ -667,6 +668,8 @@ export function reportBuild(
 		state: "starting" | "running" | "stopped" | "failed";
 		session?: string;
 		error?: string;
+		/** A failed build's: when its agent's model provider's wait ends. */
+		retryAt?: number;
 		expiresAt?: number;
 		reportKey?: string;
 		progress?: string;

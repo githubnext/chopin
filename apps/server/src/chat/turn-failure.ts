@@ -1,4 +1,6 @@
 import type { Chat as Wire } from "@chopin/protocol";
+import { withoutRetryLimit } from "@chopin/protocol/provider-wait";
+import { textOutput } from "./activity";
 
 import { isPlannerDisconnectedError } from "../harness/remote/link";
 import { isToolBoundaryError, PlannerReplyError, ReplyFailedError } from "./reply-policy";
@@ -47,12 +49,37 @@ export function turnFailureOf(input: Input): Wire.TurnFailure {
 	if ((error as { code?: unknown }).code === "no-ai-account") {
 		return { kind: "error", detail: error.message, code: "no-ai-account", ...turn };
 	}
+	// The model's provider asked to wait longer than a turn waits: its words, without what Atomic says
+	// of its own retry limit, and when the wait ends, which a client says on the reader's clock.
+	let retryAt = (error as { retryAt?: unknown }).retryAt;
+	if (typeof retryAt === "number" && Number.isFinite(retryAt)) {
+		let detail = failureWords(withoutRetryLimit(error.message));
+		return { kind: "error", ...detail ? { detail } : {}, retryAt, ...turn };
+	}
 	if (error.name === "TimeoutError" || TIMED_OUT.test(error.message)) {
 		return { kind: "timed-out", ...turn };
 	}
-	return {
-		kind: "error",
-		...error.message ? { detail: error.message } : {},
-		...turn,
-	};
+	let detail = failureWords(error.message);
+	return { kind: "error", ...detail ? { detail } : {}, ...turn };
+}
+
+/** The longest a failure's words are shown and kept. */
+const WORDS_MAX = 500;
+
+/**
+ * A model's or harness's words for a failure as people read them: any credential they echo masked
+ * (a provider's error can hold the key it was sent), their first line that says anything, cut short.
+ */
+export function failureWords(text: string): string | undefined {
+	let line = textOutput(text).split(/\r?\n/).map(part => part.trim()).find(Boolean);
+	if (!line) return undefined;
+	return line.length > WORDS_MAX ? `${line.slice(0, WORDS_MAX - 1)}…` : line;
+}
+
+/**
+ * What the transcript's line for a failed turn says: the failure's own words as people read them
+ * (`failureWords`), without Atomic's about its retry limit where the provider asked for a wait.
+ */
+export function failureText(failure: Wire.TurnFailure, error: Error): string {
+	return failure.detail ?? failureWords(error.message) ?? "The reply failed.";
 }

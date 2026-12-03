@@ -9,6 +9,7 @@
  */
 
 import { AI_ACCOUNTS_PATH } from "@chopin/protocol/ai-credentials";
+import { clockTime } from "@chopin/protocol/provider-wait";
 
 import type { Chat } from "@chopin/protocol";
 import type { SendFailure } from "./references";
@@ -23,6 +24,11 @@ export type FailureView = {
 	link?: { label: string; href: string };
 	/** Whether sending the same turn again can help. */
 	retry: boolean;
+	/**
+	 * Until when the model's provider asked to wait, while that wait lasts: the same turn fails
+	 * again before then, so Retry waits for it, and `detail` says when on the reader's clock.
+	 */
+	retryAt?: number;
 };
 
 const TITLE: Record<Exclude<Chat.TurnFailure["kind"], "dropped">, string> = {
@@ -42,14 +48,25 @@ const RETRYABLE: Record<Exclude<Chat.TurnFailure["kind"], "dropped">, boolean> =
 	unreachable: true,
 };
 
-export function failureView(failure: Chat.TurnFailure): FailureView | undefined {
+export function failureView(failure: Chat.TurnFailure, now = Date.now()): FailureView | undefined {
 	if (failure.kind === "dropped") return undefined;
+	let waiting = failure.retryAt !== undefined && now < failure.retryAt
+		? failure.retryAt
+		: undefined;
+	let wait = waiting === undefined ? undefined : `Try again at ${clockTime(waiting, now)}.`;
+	let detail = [failure.detail, wait].filter(Boolean).join(" ");
 	return {
 		kind: failure.kind,
 		title: TITLE[failure.kind],
-		...(failure.detail ? { detail: failure.detail } : {}),
+		...(detail ? { detail } : {}),
 		retry: RETRYABLE[failure.kind],
+		...(waiting !== undefined ? { retryAt: waiting } : {}),
 	};
+}
+
+/** When the latest failed reply's wait on its model's provider ends, which the banner waits for. */
+export function failureWait(entries: readonly Chat.Entry[]): number | undefined {
+	return entries.findLast(entry => entry.turnFailure)?.turnFailure?.retryAt;
 }
 
 /** Where a refusal for want of an AI account sends the person to add one. */
@@ -93,17 +110,19 @@ export type FailureBanner = FailureView & {
  * notice after it, such as a pause, does not end it. `retry` is also false unless this person
  * asked for the reply that failed, in a message that was sent to the Planner: nobody runs
  * another's message again. Retry runs that message's turn again (`chat:retry`); it sends nothing new.
+ * While the wait its model's provider asked for lasts (`retryAt`), Retry is there but held.
  */
 export function failureBanner(
 	entries: readonly Chat.Entry[],
 	turn: Chat.Turn | undefined,
 	handle: string,
+	now = Date.now(),
 ): FailureBanner | undefined {
 	if (turn) return undefined;
 	for (let index = entries.length - 1; index >= 0; index--) {
 		let entry = entries[index]!;
 		if (entry.turnFailure) {
-			let view = failureView(entry.turnFailure);
+			let view = failureView(entry.turnFailure, now);
 			if (!view) return undefined;
 			let asked = entry.turnFailure.request
 				? entries.find(candidate => candidate.id === entry.turnFailure!.request)

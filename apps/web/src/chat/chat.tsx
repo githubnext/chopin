@@ -58,6 +58,7 @@ import { refusedSentence } from "../machine-fix";
 import type { MachineFix } from "../machine-fix";
 import { silencesFailedSends } from "./connection-phase";
 import { ErrorState } from "./error-state";
+import { useNowUntil } from "../now-until";
 import { QuietNote } from "./quiet-note";
 import { navigateTo } from "./navigate";
 import { PlannerPresenceContext } from "./presence";
@@ -65,6 +66,7 @@ import { localRows } from "./chronology";
 import {
 	AI_ACCOUNTS_LINK,
 	failureBanner,
+	failureWait,
 	refusedRetryView,
 	retryRefusal,
 	sendFailureView,
@@ -590,7 +592,9 @@ export function Chat(
 	);
 	// The failure notice a Retry was pressed for, and the server's words when it refused one.
 	let [retried, setRetried] = useState<{ entry: string; refusal?: RetryRefusal }>();
-	let failed = failureBanner(entries, turn, handle);
+	// A reply whose model's provider asked to wait shows again as that wait ends, with Retry free.
+	let now = useNowUntil(failureWait(entries));
+	let failed = failureBanner(entries, turn, handle, now);
 	let sendBanner = shownSend ? sendFailureView(shownSend, shownSend.code) : undefined;
 	// Retry runs the same message's turn again: nothing new is sent, and the failed attempt leaves
 	// the transcript for everyone (`chat:removed`) as the turn starts.
@@ -1526,7 +1530,7 @@ export function Chat(
 				kind={failedView.kind}
 				link={failedView.link}
 				onRetry={retryTurn}
-				retryDisabled={!composerReady}
+				retryDisabled={!composerReady || failedView.retryAt !== undefined}
 				retrying={retrying}
 				title={failedView.title}
 			/>

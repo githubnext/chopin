@@ -50,6 +50,7 @@ export type Group =
 		decision?: Chat.Entry["decision"];
 		comment?: Chat.Entry["comment"];
 		document?: Chat.Entry["document"];
+		retryAt?: number;
 	}
 	/** chopin's note to this person alone (`Local`), where it falls in time. */
 	| { kind: "note"; id: string; ts: number };
@@ -250,6 +251,7 @@ export function group(
 				decision: notice.decision,
 				...(notice.comment ? { comment: notice.comment } : {}),
 				...(notice.document ? { document: notice.document } : {}),
+				...(notice.retryAt !== undefined ? { retryAt: notice.retryAt } : {}),
 			});
 			continue;
 		}

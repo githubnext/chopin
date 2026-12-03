@@ -1,4 +1,5 @@
 import { noAiAccountRun } from "@chopin/protocol/ai-credentials";
+import { clockTime } from "@chopin/protocol/provider-wait";
 import { PLANNER_NAME } from "@chopin/editor/people";
 import type {
 	BuildRequest,
@@ -217,11 +218,24 @@ function said(text: string): string {
 }
 
 /**
+ * A failed build's wait on its agent's model provider while it lasts: why it failed and when to try
+ * again, on the reader's clock. Before then a build fails the same way, so nothing offers Retry.
+ */
+export function providerWait(
+	build: { state?: string; error?: string; retryAt?: number } | undefined,
+	now = Date.now(),
+): string | undefined {
+	if (build?.state !== "failed" || build.retryAt === undefined || now >= build.retryAt) return;
+	let why = build.error ? `${said(build.error)} ` : "";
+	return `${why}Try again at ${clockTime(build.retryAt, now)}.`;
+}
+
+/**
  * The Build view's card for a first build whose run ended with it: who stopped it in Chopin and
  * when, the task its agent blocked and why, why it failed, or that its agent or a reviewer
  * returned it for changes. Each says what Chat's end line and the machine's terminal say.
  */
-export function endedCard(snapshot: Snapshot): { title: string; detail: string } {
+export function endedCard(snapshot: Snapshot, now = Date.now()): { title: string; detail: string } {
 	let build = snapshot.build;
 	let run = latestRun(snapshot);
 	if (build?.stoppedBy) {
@@ -241,7 +255,15 @@ export function endedCard(snapshot: Snapshot): { title: string; detail: string }
 		return { title: "Stopped from the connector terminal", detail: AGAIN };
 	}
 	if (build?.state === "failed") {
-		return { title: "Build failed", detail: build.error ? `${said(build.error)} ${AGAIN}` : AGAIN };
+		let waiting = providerWait(build, now);
+		return {
+			title: "Build failed",
+			detail: waiting
+				? `${waiting} ${AGAIN}`
+				: build.error
+				? `${said(build.error)} ${AGAIN}`
+				: AGAIN,
+		};
 	}
 	let reason = run?.outcome.kind === "revision_requested" ? run.outcome.reason : undefined;
 	if (!reason || reason === UNFINISHED) {
@@ -736,6 +758,8 @@ export type BuildContext = {
 	/** The Planner is attached to this document but its connection dropped; it must reconnect. */
 	plannerDisconnected?: boolean;
 	hasContent: boolean;
+	/** The time now, which a provider's wait on a failed build is held until (`providerWait`). */
+	now?: number;
 };
 
 /** Tasks of the current build that have a pull request, out of all of them. */
@@ -839,10 +863,11 @@ export function buildLook(snapshot: Snapshot | undefined, context: BuildContext)
 		let act = context.canEdit && context.connected;
 		let blocked = act ? blockerReason(snapshot) : undefined;
 		if (sync.reason === "failed") {
+			let waiting = providerWait(snapshot.live?.rebuild, context.now);
 			return {
 				kind: "failed",
-				tip: endedReason(snapshot.live?.rebuild) ?? "The last build didn’t finish",
-				retry: act,
+				tip: waiting ?? endedReason(snapshot.live?.rebuild) ?? "The last build didn’t finish",
+				retry: act && !waiting,
 				blocked,
 			};
 		}
@@ -931,10 +956,12 @@ export function buildLook(snapshot: Snapshot | undefined, context: BuildContext)
 		};
 	}
 	if (phase.kind === "failed") {
+		let waiting = providerWait(snapshot.build, context.now);
 		return {
 			kind: "stopped",
-			tip: endedReason(snapshot.build) ?? "The build stopped. Your agent may not be running.",
-			retry,
+			tip: waiting ?? endedReason(snapshot.build)
+				?? "The build stopped. Your agent may not be running.",
+			retry: retry && !waiting,
 		};
 	}
 	return { kind: "plan", blocked: planBlocker(snapshot, context) };

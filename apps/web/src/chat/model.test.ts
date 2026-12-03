@@ -151,6 +151,27 @@ describe("transcript groups", () => {
 		}]);
 	});
 
+	it("keeps when a build's line says it can run again, for the reader's clock", () => {
+		let retryAt = Date.UTC(2026, 11, 3, 15, 45);
+		expect(group([
+			{
+				...entry(
+					"end",
+					{ kind: "system" },
+					"Build failed: Its AI provider's rate limit was reached.",
+				),
+				retryAt,
+			},
+		])).toEqual([{
+			kind: "system",
+			id: "end",
+			text: "Build failed: Its AI provider's rate limit was reached.",
+			ts: 1_700_000_000,
+			decision: undefined,
+			retryAt,
+		}]);
+	});
+
 	it("omits routine decision activity without splitting a speaker's messages", () => {
 		let activity: Chat.Entry = {
 			...entry("activity", { kind: "system" }, "chopin updated the passage for Auth"),
