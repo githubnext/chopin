@@ -316,11 +316,11 @@ const WORD = /[\p{L}\p{N}]/u;
 
 /**
  * A reply that opens with what Chat draws whatever follows: a list item with something in it, a
- * link with words (not a character reference) whose address has begun (`[words](`, emphasised or
- * not), or code.
+ * link with words (not a character reference, and no escape, which could make its `]` text) whose
+ * address has begun (`[words](`, emphasised or not), or code.
  */
 const DRAWN_OPENING =
-	/^ {0,3}(?:[-+*][ \t]+[^\s*+_-]|[*_~]{0,3}\[[^[\]\n&]*[\p{L}\p{N}][^[\]\n&]*\]\(|`)/u;
+	/^ {0,3}(?:[-+*][ \t]+[^\s*+_-]|[*_~]{0,3}\[[^[\]\n&\\]*[\p{L}\p{N}][^[\]\n&\\]*\]\(|`)/u;
 
 /**
  * Whether a text draws something that no text appended to it can take out of view. Only a
