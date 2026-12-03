@@ -18,6 +18,7 @@ import { guestBridge } from "./bridge";
 import type { ImageRecipe } from "./images";
 import { guestProgram, programAt, SandboxRefused } from "./nvx";
 import { holdDisk } from "./planner-disks";
+import type { AgentKind } from "@chopin/protocol/connector";
 import type { Admission, ResourcePool } from "./resources";
 import { awaitingStart, type Launch, type Sandbox, type Spawned } from "./sandbox";
 import { allowedEntry, allowedHosts, HOST_NAME, type SandboxSettings } from "./sandbox-policy";
@@ -33,8 +34,10 @@ import {
 } from "./windows-helper";
 import {
 	type AgentUser,
+	orphanedSessions,
 	recordedSessionIds,
 	type Session,
+	type SessionRecord,
 	sweepSessions,
 	type WindowsSessions,
 	windowsSessions,
@@ -300,6 +303,8 @@ export type WindowsSandboxOptions = {
 	run?: WxcRun;
 	agentUsers?: () => Promise<AgentUser[]>;
 	probe?: StartProbe;
+	/** How often a session Windows didn't end is tried again (`UNENDED_RETRY_MS`); for tests. */
+	retryEndMs?: number;
 };
 
 /** What one launch holds while it runs, to be let go of once, however it ends. */
@@ -323,6 +328,11 @@ type Held = {
 	attached: boolean;
 	/** The job that holds its session to its share, which each of its programs joins as it starts. */
 	job?: Attached["job"];
+	/**
+	 * Its share of the machine's pool, which goes once its session has ended: a session Windows
+	 * didn't end may still run, and keeps it until a later try ends it.
+	 */
+	admission?: Admission;
 };
 
 /** The environment variable the launcher is given a launch's program in (the helper's `LAUNCH_ENV`). */
@@ -457,6 +467,32 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 			rmSync(join(launches, name), { recursive: true, force: true });
 		} catch { /* A file in it is still open; a later sweep removes it. */ }
 	}
+	/**
+	 * The sessions dead chopins left that the sweep couldn't end, by id, each holding its share of the
+	 * machine's pool at its kind's size until a later sweep ends it: it may still run, and nothing
+	 * started beside it may take more than the machine has.
+	 */
+	let orphans = new Map<string, Admission>();
+	/** Those the pool had no room for yet, each waiting until it does, or a sweep ends its session. */
+	let unadmitted = new Map<string, AbortController>();
+	/**
+	 * Lets `record`'s session into the pool, first in line: at once, before anything else is, where
+	 * there is room. One the pool turns away, as when it has no room in time, waits again, so it is
+	 * never left uncounted while it may run.
+	 */
+	let holdOrphan = (record: SessionRecord) => {
+		let waiting = new AbortController();
+		unadmitted.set(record.id, waiting);
+		options.pool.admit({ kind: record.kind ?? "build", what: UNENDED, signal: waiting.signal })
+			.then(admission => {
+				unadmitted.delete(record.id);
+				admission.booted();
+				orphans.set(record.id, admission);
+			}, () => {
+				if (!waiting.signal.aborted) holdOrphan(record);
+			});
+	};
+	for (let record of await orphanedSessions(directory, options.probe)) holdOrphan(record);
 	// A Planner whose disk is gone is forgotten, under its disk's hold (see `holdDisk`), which a chopin
 	// starting it afresh has from before it forgets the old one until its new launch ends: one held
 	// is left for the next start. One whose record can't be read is left too, as it can't be held.
@@ -514,9 +550,15 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 	 */
 	let prepare = async (
 		lend: (session: Session, held: Held) => Promise<void>,
-		size?: Admission["size"],
+		admission?: Admission,
+		kind?: AgentKind,
 	) => {
-		let session = await sessions.provision();
+		let size = admission?.size;
+		let session = await sessions.provision(kind).catch(error => {
+			// No session was made, so nothing of it runs.
+			admission?.ended();
+			throw error;
+		});
 		let secret = secrets.issue();
 		let held: Held = {
 			session,
@@ -527,6 +569,7 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 			projections: [],
 			homes: {},
 			attached: false,
+			...admission ? { admission } : {},
 		};
 		try {
 			await lend(session, held);
@@ -547,14 +590,37 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 		return held;
 	};
 	/**
-	 * Lets go of what a launch held, in the order Windows needs: its session stopped, then its
-	 * network and groups taken back, then its account deleted; then its secret, its views of the
-	 * person's folders (which nothing of the session holds open now), what was lent, and its folder.
+	 * Ends a launch's session, in the order Windows needs: its session stopped, then its network and
+	 * groups taken back, then its account deleted. Answers whether it ended.
+	 */
+	let endSession = (held: Held) =>
+		sessions.end(held.session, async () => {
+			if (!held.attached) return;
+			await helper.detach(held.session.agentUserName);
+			held.attached = false;
+		});
+	/** Its folder and its share of the pool, once its session has ended. */
+	let ended = (held: Held) => {
+		if (held.folder) {
+			try {
+				rmSync(held.folder, { recursive: true, force: true });
+			} catch { /* A file in it is still open; a later sweep removes it. */ }
+		}
+		held.admission?.ended();
+	};
+	/**
+	 * The launches whose sessions Windows didn't end, each tried again every `UNENDED_RETRY_MS`; what
+	 * one held goes once Windows ends it.
+	 */
+	let holding = new Set<Held>();
+	/**
+	 * Lets go of what a launch held: its session ended (`endSession`); then its secret, its views of
+	 * the person's folders (which nothing of the session holds open now), what was lent, its folder
+	 * and its share of the pool. A session Windows didn't end may still run: it keeps its record, its
+	 * folder and its share until a later try ends it.
 	 */
 	let release = async (held: Held, what = "a tools build") => {
-		let ended = await sessions.end(held.session, async () => {
-			if (held.attached) await helper.detach(held.session.agentUserName);
-		}).then(() => true, error => {
+		let done = await endSession(held).then(() => true, error => {
 			options.unended?.(what, error instanceof Error ? error.message : String(error));
 			return false;
 		});
@@ -563,14 +629,43 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 		for (let folder of held.lent) {
 			await folders.take(folder, held.session.agentUserSid).catch(() => {});
 		}
-		// A session Windows didn't end keeps its record and may hold its folder: the next sweep ends
-		// the one and removes the other.
-		if (ended && held.folder) {
-			try {
-				rmSync(held.folder, { recursive: true, force: true });
-			} catch { /* A file in it is still open; a later sweep removes it. */ }
-		}
+		if (done) ended(held);
+		else holding.add(held);
 	};
+	/**
+	 * Tries again to end what Windows didn't: each launch's session it didn't end, and the sessions
+	 * dead chopins left, by a sweep; each lets go of what it held once it ends. One try at a time.
+	 */
+	let trying: Promise<void> | undefined;
+	let retry = () =>
+		trying ??= (async () => {
+			for (let held of holding) {
+				if (!await endSession(held).then(() => true, () => false)) continue;
+				holding.delete(held);
+				ended(held);
+			}
+			if (!orphans.size && !unadmitted.size) return;
+			await sweep().catch(() => {});
+			let left = recordedSessionIds(directory);
+			if (!left) return;
+			for (let [id, waiting] of unadmitted) {
+				if (left.has(id)) continue;
+				unadmitted.delete(id);
+				waiting.abort();
+			}
+			for (let [id, admission] of orphans) {
+				if (left.has(id)) continue;
+				orphans.delete(id);
+				try {
+					rmSync(join(launches, id), { recursive: true, force: true });
+				} catch { /* A file in it is still open; a later sweep removes it. */ }
+				admission.ended();
+			}
+		})().finally(() => trying = undefined);
+	let retrying = setInterval(() => {
+		if (holding.size || orphans.size || unadmitted.size) void retry();
+	}, options.retryEndMs ?? UNENDED_RETRY_MS);
+	retrying.unref?.();
 	/**
 	 * Makes `launch`'s account a member of its Planner's group, the group given the Planner's folder
 	 * and its `own` folders (each once, recorded), and answers where the Planner's repositories are.
@@ -731,6 +826,8 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 		});
 		await tools.ready();
 	} catch (error) {
+		clearInterval(retrying);
+		for (let waiting of unadmitted.values()) waiting.abort();
 		await proxy.close();
 		await aiRelay.close();
 		throw error;
@@ -820,10 +917,7 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 		child.once("exit", (code, signal) => launched.emit("exit", code, signal));
 		child.once("close", (code, signal) => {
 			running.delete(agent);
-			void stop(0).finally(() => {
-				admission.ended();
-				launched.emit("close", code, signal);
-			});
+			void stop(0).finally(() => launched.emit("close", code, signal));
 		});
 		return launched as unknown as Spawned;
 	};
@@ -846,53 +940,61 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 				});
 				let held: Held | undefined;
 				try {
-					held = await prepare(async (session, held) => {
-						// The launch's folder is made the connector's, in the folder of launches, which is;
-						// the launch is lent what it uses in it, folder by folder, before its session signs
-						// in, so it can never put a link where a folder the connector uses is.
-						held.folder = join(launches, session.id);
-						await folders.own(held.folder);
-						// Each lent folder is noted as it is lent, so a failure takes back exactly what was given.
-						let lend = async (path: string, mode: "read" | "change") => {
-							await folders.lend(path, session.agentUserSid, mode);
-							held.lent.push(path);
-						};
-						for (let name of ["tmp", "homes", "reads"]) mkdirSync(join(held.folder, name));
-						await lend(join(held.folder, "tmp"), "change");
-						// Lent while empty, so what is seeded in it takes the access as it is made.
-						await lend(join(held.folder, "homes"), "change");
-						held.homes = await seedHomes(made, join(held.folder, "homes"));
-						if (launch.disk) {
-							held.work = await joinPlanner({ ...launch, disk: launch.disk }, session, held);
-						} else {
-							// Its working directory is in it, so it is there even for a launch with no
-							// repository to clone, which Windows won't start a program in otherwise.
-							held.work = join(held.folder, "work");
-							mkdirSync(held.work);
-							await lend(held.work, "change");
-							let writes = new Set([
-								...launch.writable ?? [],
-								...launch.agentHome ? [launch.agentHome] : [],
-							]);
-							for (let path of new Set([...launch.own ?? [], ...writes])) {
-								await lend(path, writes.has(path) ? "change" : "read");
+					held = await prepare(
+						async (session, held) => {
+							// The launch's folder is made the connector's, in the folder of launches, which is;
+							// the launch is lent what it uses in it, folder by folder, before its session signs
+							// in, so it can never put a link where a folder the connector uses is.
+							held.folder = join(launches, session.id);
+							await folders.own(held.folder);
+							// Each lent folder is noted as it is lent, so a failure takes back exactly what was given.
+							let lend = async (path: string, mode: "read" | "change") => {
+								await folders.lend(path, session.agentUserSid, mode);
+								held.lent.push(path);
+							};
+							for (let name of ["tmp", "homes", "reads"]) mkdirSync(join(held.folder, name));
+							await lend(join(held.folder, "tmp"), "change");
+							// Lent while empty, so what is seeded in it takes the access as it is made.
+							await lend(join(held.folder, "homes"), "change");
+							held.homes = await seedHomes(made, join(held.folder, "homes"));
+							if (launch.disk) {
+								held.work = await joinPlanner({ ...launch, disk: launch.disk }, session, held);
+							} else {
+								// Its working directory is in it, so it is there even for a launch with no
+								// repository to clone, which Windows won't start a program in otherwise.
+								held.work = join(held.folder, "work");
+								mkdirSync(held.work);
+								await lend(held.work, "change");
+								let writes = new Set([
+									...launch.writable ?? [],
+									...launch.agentHome ? [launch.agentHome] : [],
+								]);
+								for (let path of new Set([...launch.own ?? [], ...writes])) {
+									await lend(path, writes.has(path) ? "change" : "read");
+								}
 							}
-						}
-						for (let [index, path] of (launch.reads ?? []).entries()) {
-							held.projections.push(
-								await checkout(path, readsFolder(held, index), session.agentUserSid),
-							);
-						}
-						if (launch.repository) {
-							held.projections.push(
-								await checkout(launch.repository.source, sourceFolder(held), session.agentUserSid),
-							);
-						}
-					}, admission.size);
+							for (let [index, path] of (launch.reads ?? []).entries()) {
+								held.projections.push(
+									await checkout(path, readsFolder(held, index), session.agentUserSid),
+								);
+							}
+							if (launch.repository) {
+								held.projections.push(
+									await checkout(
+										launch.repository.source,
+										sourceFolder(held),
+										session.agentUserSid,
+									),
+								);
+							}
+						},
+						admission,
+						launch.kind,
+					);
 					if (launch.repository) await prepareRepository(launch, made, held, signal);
 				} catch (error) {
+					// One that failed to prepare let go of its share as it let go of the rest.
 					if (held) await release(held, launch.what ?? "an agent").catch(() => {});
-					admission.ended();
 					throw error;
 				}
 				let ready = held;
@@ -901,12 +1003,12 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 						try {
 							return begin(launch, made, ready, admission);
 						} catch (error) {
-							void release(ready, launch.what ?? "an agent").finally(admission.ended);
+							void release(ready, launch.what ?? "an agent");
 							throw error;
 						}
 					},
 					cancel: () => {
-						void release(ready, launch.what ?? "an agent").finally(admission.ended);
+						void release(ready, launch.what ?? "an agent");
 					},
 				};
 			});
@@ -947,6 +1049,8 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 		},
 		close: async () => {
 			clearInterval(watching);
+			clearInterval(retrying);
+			for (let waiting of unadmitted.values()) waiting.abort();
 			await proxy.close();
 			await aiRelay.close();
 		},
@@ -962,6 +1066,12 @@ function readsFolder(held: Pick<Held, "folder">, index: number) {
 function sourceFolder(held: Pick<Held, "folder">) {
 	return join(held.folder, "source");
 }
+
+/** How often chopin tries again to end a session Windows didn't. */
+export const UNENDED_RETRY_MS = 60_000;
+
+/** What a session a dead chopin left, which Windows didn't end, is called in the machine's pool. */
+const UNENDED = "a session Windows didn't end";
 
 /** How often a running launch's helper is asked whether it found a launch must end. */
 export const ENDED_EVERY_MS = 2_000;

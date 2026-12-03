@@ -237,10 +237,12 @@ A launch ends in the order Windows needs:
 4. Its view of the person's checkout stops, and its folder goes.
 
 If Windows won't stop a session, `chopin` says so. The session may still be running, so it keeps its
-network, its closed services and its account. `chopin` lets go of everything else, and the next
-start's sweep ends the session. If Windows stops a session but won't delete it, `chopin` says so
-and lets go of everything else. In both cases the session keeps its folder until `chopin` next
-starts.
+network, its closed services and its account. If Windows stops a session but won't delete it,
+`chopin` says so too. In both cases `chopin` lets go of everything else, but the session keeps its
+folder and its share of the machine's room for agents: something still running there may use it, so
+nothing new is let in on top of it. `chopin` tries again to end the session every minute, and once
+Windows ends it, its folder and its share go. If `chopin` stops first, the next start's sweep ends
+the session.
 
 Sessions outlive a `chopin` that dies: the agent account and its programs keep running. So each
 start of `chopin` sweeps before it starts anything:
@@ -251,7 +253,10 @@ start of `chopin` sweeps before it starts anything:
 3. It removes their folders, but only those whose session is gone. Another `chopin` sharing the state
    folder, and a session Windows wouldn't end, keep theirs.
 4. It removes the folders and groups of Planners whose disks are gone.
-5. Once the sessions are ended, so that none holds a file of theirs open, `chopin connect` removes
+5. A session it couldn't end holds its share of the machine's room for agents, at its kind's size,
+   before anything is let in. `chopin` sweeps again every minute until Windows ends the session,
+   then lets its share and its folder go.
+6. Once the sessions are ended, so that none holds a file of theirs open, `chopin connect` removes
    what guest launches a dead `chopin` left in `<base>\guests`, before it takes any work. For each
    guest Planner's disk it finds, the Planner's folder and group go too (`Sandbox.forgetDisk`). What
    a session Windows wouldn't end still holds open is left for the next start.
