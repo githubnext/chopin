@@ -216,7 +216,7 @@ test("typing in a long document's prose reads none of its code blocks", async ({
 	await page.keyboard.press("End");
 	await page.keyboard.type(" Typed.");
 	await settle(page);
-	// A walk of the document reads all forty.
+	// A walk of the document reads every one of its fifty.
 	expect(await codeReads(page)).toBe(0);
 });
 
@@ -239,7 +239,9 @@ test("a highlighter that cannot load does not walk the document on every keystro
 		await page.keyboard.type(letter);
 		await settle(page);
 	}
-	// At most one walk (forty reads) asks for it again, a second after it failed; not one a keystroke.
-	expect(await codeReads(page)).toBeLessThan(2 * 40);
+	// A walk reads every code block (the diagrams' too); one asks for it again a second after it
+	// failed, and another four seconds after that: never one a keystroke.
+	let blocks = await content(page).locator(".planCode").count();
+	expect(await codeReads(page)).toBeLessThanOrEqual(2 * blocks);
 	expect(await page.evaluate(() => CSS.highlights.get("plan-code-keyword")?.size ?? 0)).toBe(0);
 });
