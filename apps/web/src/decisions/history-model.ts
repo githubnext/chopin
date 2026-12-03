@@ -142,7 +142,8 @@ export function historyRead(
 			pages: state.read.pages + 1,
 		}
 		: { query: reading.query, cards, ...(next ? { next } : {}), pages: pages.length };
-	return follow({ ...rest, read, ...(reading.kind === "more" ? { moreFailed: false } : {}) });
+	// Whatever page failed before, these pages carry their own way on.
+	return follow({ ...rest, read, moreFailed: false });
 }
 
 /** A read failed. */
@@ -158,17 +159,27 @@ export function historyFailed(state: HistoryState, id: number): HistoryState {
 	return { ...rest, ...own, failed: reading.query, refreshWanted: false, moreWanted: false };
 }
 
-/** Repositories the person can no longer read take their past decisions with them. */
+/**
+ * Repositories the person can no longer read take their past decisions with them at once. Pages
+ * they leave empty offer no Show more after them and are read again, as are those of a read on
+ * its way when they leave, which may hold their rows.
+ */
 export function dropHistoryRepositories(
 	state: HistoryState,
 	repositoryIds: ReadonlySet<string>,
 ): HistoryState {
 	let read = state.read;
-	if (!read || !read.cards.some(card => repositoryIds.has(card.repositoryId))) return state;
-	return {
+	let held = !!read && read.cards.some(card => repositoryIds.has(card.repositoryId));
+	if (!held && !state.reading) return state;
+	if (!read || !held) return refreshHistory(state);
+	let { next, ...rest } = read;
+	let cards = read.cards.filter(card => !repositoryIds.has(card.repositoryId));
+	let emptied = cards.length === 0 && next !== undefined;
+	let dropped: HistoryState = {
 		...state,
-		read: { ...read, cards: read.cards.filter(card => !repositoryIds.has(card.repositoryId)) },
+		read: emptied ? { ...rest, cards } : { ...read, cards },
 	};
+	return emptied || state.reading ? refreshHistory(dropped) : dropped;
 }
 
 export type HistoryView = {
