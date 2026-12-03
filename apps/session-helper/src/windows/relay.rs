@@ -20,9 +20,13 @@ pub const LAUNCH_LINE: &str = "chopin-launch ";
 /// The host's own compartment.
 const HOST_COMPARTMENT: u32 = 1;
 
+/// The sockets of a relay's connections, by connection, held so a stop can close them all. Every one
+/// must be closed, its handle dropped, before Windows will delete the compartment it was made in.
+type Held = Arc<Mutex<HashMap<u64, Vec<TcpStream>>>>;
+
 struct Relay {
 	stopped: Arc<AtomicBool>,
-	connections: Arc<Mutex<Vec<TcpStream>>>,
+	connections: Held,
 }
 
 #[derive(Default)]
@@ -43,7 +47,7 @@ impl Relays {
 	pub fn start(&self, compartment: u32, port: u16, secret: &str, owner: &str) -> Result<(), String> {
 		self.stop(compartment);
 		let stopped = Arc::new(AtomicBool::new(false));
-		let connections = Arc::new(Mutex::new(Vec::<TcpStream>::new()));
+		let connections: Held = Arc::default();
 		let (bound, listening) = mpsc::channel();
 		let line = format!("{LAUNCH_LINE}{secret}\n");
 		let owner = owner.to_string();
@@ -65,11 +69,18 @@ impl Relays {
 					return;
 				}
 			};
+			let mut next = 0u64;
 			while !stop.load(Ordering::SeqCst) {
 				match listener.accept() {
 					Ok((inner, _)) => {
-						let (line, owner, held) = (line.clone(), owner.clone(), held.clone());
-						std::thread::spawn(move || carry(inner, port, &line, &owner, &held));
+						next += 1;
+						let (line, owner, held, id) = (line.clone(), owner.clone(), held.clone(), next);
+						std::thread::spawn(move || {
+							carry(inner, port, &line, &owner, &held, id);
+							if let Ok(mut held) = held.lock() {
+								held.remove(&id);
+							}
+						});
 					}
 					Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
 						std::thread::sleep(Duration::from_millis(20))
@@ -90,10 +101,11 @@ impl Relays {
 		let Ok(mut running) = self.running.lock() else { return };
 		if let Some(relay) = running.remove(&compartment) {
 			relay.stopped.store(true, Ordering::SeqCst);
-			if let Ok(connections) = relay.connections.lock() {
-				for stream in connections.iter() {
+			if let Ok(mut connections) = relay.connections.lock() {
+				for stream in connections.values().flatten() {
 					let _ = stream.shutdown(Shutdown::Both);
 				}
+				connections.clear();
 			}
 			// The accept loop sees the flag within its next poll, and drops the listener.
 			std::thread::sleep(Duration::from_millis(60));
@@ -102,7 +114,7 @@ impl Relays {
 }
 
 /// One connection out of the session: to the owner's proxy, which must still be the owner's.
-fn carry(inner: TcpStream, port: u16, line: &str, owner: &str, held: &Mutex<Vec<TcpStream>>) {
+fn carry(inner: TcpStream, port: u16, line: &str, owner: &str, held: &Mutex<HashMap<u64, Vec<TcpStream>>>, id: u64) {
 	let _ = inner.set_nonblocking(false);
 	if in_compartment(HOST_COMPARTMENT).is_err() {
 		return;
@@ -117,10 +129,8 @@ fn carry(inner: TcpStream, port: u16, line: &str, owner: &str, held: &Mutex<Vec<
 	}
 	let (Ok(inner_copy), Ok(outer_copy)) = (inner.try_clone(), outer.try_clone()) else { return };
 	if let Ok(mut held) = held.lock() {
-		held.retain(|s| s.peer_addr().is_ok());
 		if let (Ok(a), Ok(b)) = (inner.try_clone(), outer.try_clone()) {
-			held.push(a);
-			held.push(b);
+			held.insert(id, vec![a, b]);
 		}
 	}
 	let up = std::thread::spawn(move || pipe(inner_copy, outer_copy));
