@@ -24,6 +24,7 @@ import {
 	plannerCredential,
 	register,
 	runAgentsIn,
+	vmIdentity,
 } from "./machine";
 import { createOutput } from "./output";
 import { ConnectorError } from "./mcp";
@@ -354,6 +355,61 @@ test("a pool pairing key pairs the machine into the server's pool at once, which
 	// A person's machine isn't.
 	await quietPair(url, "laptop", home);
 	expect(await pairedAsPool(home, url)).toBe(false);
+});
+
+test("an Azure VM pairs into the pool with its managed identity's token from its metadata service, which is kept nowhere", async () => {
+	let home = await scratch("chopin-home-");
+	let jwt = `eyJhbGciOiJSUzI1NiJ9.${"e".repeat(40)}.${"s".repeat(40)}`;
+	let imds: Array<{ path: string; metadata: string | null }> = [];
+	let metadata = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch(request) {
+			let url = new URL(request.url);
+			imds.push({
+				path: `${url.pathname}${url.search}`,
+				metadata: request.headers.get("metadata"),
+			});
+			if (request.headers.get("metadata") !== "true") return new Response(null, { status: 400 });
+			return Response.json({ access_token: jwt, token_type: "Bearer" });
+		},
+	});
+	cleanup.push(() => metadata.stop(true));
+	let endpoint = `http://127.0.0.1:${metadata.port}`;
+	expect(await vmIdentity("api://chopin-pool", endpoint)).toBe(jwt);
+	expect(imds).toEqual([{
+		path: "/metadata/identity/oauth2/token?api-version=2018-02-01&resource=api%3A%2F%2Fchopin-pool",
+		metadata: "true",
+	}]);
+	// No metadata service, as off Azure: it says what it needs.
+	await expect(vmIdentity("api://chopin-pool", "http://127.0.0.1:1", 1_000)).rejects.toThrow(
+		"It needs an Azure VM with a managed identity.",
+	);
+	let asked: unknown[] = [];
+	let chopin = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(request) {
+			asked.push(await request.json());
+			return Response.json({ token: MACHINE_TOKEN });
+		},
+	});
+	cleanup.push(() => chopin.stop(true));
+	let url = `http://127.0.0.1:${chopin.port}`;
+	let sink = { write: () => true };
+	expect(
+		await pair({
+			url,
+			label: "ignored",
+			directory: home,
+			output: createOutput(sink, sink, {}),
+			signal: new AbortController().signal,
+			attestation: jwt,
+		}),
+	).toBe(MACHINE_TOKEN);
+	expect(asked).toEqual([{ pool: true, attestation: jwt }]);
+	expect(await pairedAsPool(home, url)).toBe(true);
+	expect(await readFile(machineFile(home), "utf8")).not.toContain(jwt);
 });
 
 test("two connectors pairing different servers at once both keep their tokens", async () => {

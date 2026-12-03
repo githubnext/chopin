@@ -312,7 +312,8 @@ A pool machine is a machine your Chopin server owns rather than a person: it run
 CHOPIN_POOL_KEY=chopin_pk_… chopin connect --pool --agent atomic --install-service
 ```
 
-- **The key:** `chopin` reads it from `CHOPIN_POOL_KEY` only, never the command line, sends it once with the machine's label (its hostname, or `--name`), and never saves it. Reconnecting uses the machine token, as any machine does. `chopin pair --pool` pairs without connecting.
+- **The key:** `chopin` reads it from `CHOPIN_POOL_KEY` only, never the command line, sends it once with the machine's label (its hostname, or `--name`), and never saves it. Reconnecting uses the machine token, as any machine does. `chopin pair --pool` pairs without connecting; a machine paired so connects as a pool machine from then on, whatever a later `chopin connect` says.
+- **Or its VM's identity:** on an Azure VM with a managed identity, `--pool --attest <audience>` pairs with that identity's token for the audience your server's operator set, which `chopin` asks the VM's instance metadata service for (never through a proxy), sends once, and keeps nowhere; Chopin names the machine after the VM. It is saved with the settings, so the service pairs the VM again itself once it is revoked. Give `--attest` or `CHOPIN_POOL_KEY`, not both.
 - **Every launch is a guest launch:** it runs as [a teammate's work does on a shared machine](#what-a-teammates-work-gets-on-your-machine), whatever Chopin's answer says: a folder of its own, a clone made with its own token, nothing kept after it.
 - **Nothing of one person's:** `--pool` refuses `--checkout` and `--sandbox-write`, keeps no spare Planners, and has no session database of its own: each launch's sessions go to its own login to its repository's database. Its `--env` values are the operator's settings for every launch, so never put a secret there.
 - **Capabilities:** `--capability <label>` (repeatable, such as `--capability tool:verus`) says what the machine has that a document may need; `chopin` adds its OS and architecture (`os:linux`, `arch:x64`) itself and reports them all on every request. Chopin places a document's work only on a machine that has everything it needs.
@@ -545,7 +546,7 @@ Revokes the machine in Chopin and deletes its local token. You can also click **
 | `chopin connect … --sandbox-write <dir>`                    | Share an extra host folder writable with microVMs (repeatable).                              |
 | `chopin connect … --sandbox-hide <path>`                    | Hide a file or subfolder inside a shared path (repeatable).                                  |
 | `chopin pair [--label <name>] [--key <key>]`                | Pair (or re-pair) this machine without staying connected.                                    |
-| `chopin pair --pool`                                        | Pair this machine into the server's pool with the pool pairing key in `CHOPIN_POOL_KEY`.     |
+| `chopin pair --pool [--attest <audience>]`                  | Pair this machine into the server's pool: with `CHOPIN_POOL_KEY`, or its Azure VM identity.  |
 | `chopin connect … --pool`                                   | Connect a [pool machine](#run-a-pool-machine), pairing it with `CHOPIN_POOL_KEY` if needed.  |
 | `chopin connect … --capability <label>`                     | Say what this machine has that a document may need, such as `tool:verus` (repeatable).       |
 | `chopin service drain [--wait [<seconds>]]`                 | Finish what runs and start nothing new until the service restarts, as before an update.      |

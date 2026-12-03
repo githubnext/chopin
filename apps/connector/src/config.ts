@@ -51,6 +51,11 @@ export type ConnectSettings = {
 	pool?: true;
 	/** `--capability`: what the machine has that a launch may need, beside its OS and architecture. */
 	capabilities?: string[];
+	/**
+	 * `--attest <audience>`: a pool machine pairs, and pairs again once revoked, with its Azure VM's
+	 * attested identity for this audience (see `vmIdentity`). The audience is no secret.
+	 */
+	attest?: string;
 };
 
 /**
