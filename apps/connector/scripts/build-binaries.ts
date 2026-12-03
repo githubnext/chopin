@@ -1,7 +1,7 @@
 import { statSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { EMBEDDED_BRIDGE } from "../src/bridge";
 
 /**
@@ -47,6 +47,24 @@ export async function bridgeBundle(into: string) {
 	return path;
 }
 
+/**
+ * The programs a Windows chopin carries for its one-time setup to install (see `windows-setup.ts`):
+ * the session helper and the checkout projection, from the folder `CHOPIN_WINDOWS_PROGRAMS` names,
+ * where CI puts what it built of `apps/session-helper`.
+ */
+export function windowsPrograms(target: string): string[] {
+	if (!target.includes("windows")) return [];
+	let from = process.env.CHOPIN_WINDOWS_PROGRAMS;
+	if (!from) {
+		throw new Error(
+			"A Windows chopin carries the session helper: set CHOPIN_WINDOWS_PROGRAMS to the folder that holds chopin-session-helper.exe and chopin-checkout-projection.exe (apps/session-helper's release build).",
+		);
+	}
+	return ["chopin-session-helper.exe", "chopin-checkout-projection.exe"].map(name =>
+		resolve(from, name)
+	);
+}
+
 export function hostTarget() {
 	return `bun-${process.platform === "win32" ? "windows" : process.platform}-${process.arch}`;
 }
@@ -63,7 +81,7 @@ export async function buildBinaries(
 	try {
 		for (let target of targets) {
 			let outfile = resolve(outdir, binaryName(target));
-			let embedded = [await bridgeBundle(scratch)];
+			let embedded = [await bridgeBundle(scratch), ...windowsPrograms(target)];
 			let result = Bun.spawnSync([
 				process.execPath,
 				"build",
@@ -91,6 +109,9 @@ export async function buildBinaries(
 			// and so would the map the embedded bridge gets.
 			await rm(`${outfile}.map`, { force: true });
 			await rm(join(dirname(outfile), `${EMBEDDED_BRIDGE}.js.map`), { force: true });
+			for (let program of windowsPrograms(target)) {
+				await rm(join(dirname(outfile), `${basename(program, ".exe")}.js.map`), { force: true });
+			}
 			built.push(outfile);
 		}
 	} finally {

@@ -24,7 +24,7 @@ export const HELPER_SERVICE = "ChopinSessionHelper";
 export const HELPER_PROGRAM = join(dirname(PROJECTION_PROGRAM), "chopin-session-helper.exe");
 
 /** What the person does about a session helper that isn't there, or isn't Chopin's. */
-const HELPER_FIX = "Run chopin's Windows setup as an administrator.";
+const HELPER_FIX = "Run `chopin windows setup` as an administrator.";
 
 /** How long a request waits for the helper's pipe to be free or to appear (its service starting). */
 const HELPER_WAIT_MS = 5_000;
@@ -168,7 +168,7 @@ function askSocket(
 					new HelperRefused(
 						"unreachable",
 						error.code === "ENOENT"
-							? "Chopin's session helper isn't running. Run chopin's Windows setup again to install it."
+							? `Chopin's session helper isn't running. ${HELPER_FIX}`
 							: `Chopin's session helper couldn't be reached (${error.code ?? error.message}).`,
 					),
 				);
