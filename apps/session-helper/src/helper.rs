@@ -201,7 +201,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				self.attach(caller, &agent, &app_id, proxy_port, &secret)
 			}
 			Request::Detach { agent } => {
-				self.leave(&agent);
+				self.leave(|name, _| name == agent);
 				if let Some(record) = self.store.records().into_iter().find(|r| r.agent == agent && r.owner == caller) {
 					if let Err(error) = self.detach(&record) {
 						return Response::refused("detach-failed", error);
@@ -351,7 +351,16 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		let Some(sid) = self.platform.group_sid(group) else {
 			return Response::refused("group-failed", format!("{group} has no SID."));
 		};
-		if !recorded.members.iter().any(|(name, _)| name == agent) {
+		if !recorded.members.iter().any(|(_, sid)| *sid == member) {
+			// Windows may give a deleted account's name to a new account: a member of this name with
+			// another SID was the deleted one, and comes out.
+			let (stale, staying): (Vec<_>, Vec<_>) = recorded.members.into_iter().partition(|(name, _)| name == agent);
+			recorded.members = staying;
+			for (name, sid) in stale {
+				if self.platform.remove_member(group, &sid).is_err() {
+					recorded.leaving.push((name, sid));
+				}
+			}
 			// A member again: a removal still pending from before would take it out.
 			let pending = recorded.leaving.len();
 			recorded.leaving.retain(|(_, sid)| *sid != member);
@@ -359,7 +368,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			recorded.members.push((agent.into(), member.clone()));
 			self.store.save_group(&recorded);
 			if let Err(error) = self.platform.add_member(group, &member) {
-				recorded.members.retain(|(name, _)| name != agent);
+				recorded.members.retain(|(_, sid)| *sid != member);
 				if was_leaving {
 					recorded.leaving.push((agent.into(), member));
 				}
@@ -370,12 +379,13 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		Response::Joined { ok: true, sid }
 	}
 
-	/// Takes `agent` out of every group the helper made it a member of. One Windows wouldn't take out
-	/// stays recorded as leaving, for `retry_leaving`.
-	fn leave(&self, agent: &str) {
+	/// Takes the members `gone` picks, by name and SID, out of every group the helper made them
+	/// members of. One Windows wouldn't take out stays recorded as leaving, for `retry_leaving`.
+	fn leave(&self, gone: impl Fn(&str, &str) -> bool) {
 		self.retry_leaving();
-		for mut group in self.store.groups().into_iter().filter(|g| g.members.iter().any(|(name, _)| name == agent)) {
-			let (going, staying): (Vec<_>, Vec<_>) = group.members.into_iter().partition(|(name, _)| name == agent);
+		for mut group in self.store.groups().into_iter().filter(|g| g.members.iter().any(|(name, sid)| gone(name, sid)))
+		{
+			let (going, staying): (Vec<_>, Vec<_>) = group.members.into_iter().partition(|(name, sid)| gone(name, sid));
 			group.members = staying;
 			for (name, sid) in going {
 				if self.platform.remove_member(&group.name, &sid).is_err() {
@@ -401,7 +411,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 	/// and deletes its namespace, forgetting it once that is done. The order is the one Windows needs:
 	/// a namespace can't be deleted while a session maps to it or a socket is open in it.
 	pub fn detach(&self, record: &Record) -> Result<(), String> {
-		self.leave(&record.agent);
+		self.leave(|name, _| name == record.agent);
 		// The mapping outlives the session, and Windows won't delete the namespace while it stands, so
 		// it is undone even for a session that has ended; but never under another session the helper
 		// gave a network since, which a reused session id would be.
@@ -444,9 +454,12 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		let mut removed = Vec::new();
 		self.retry_leaving();
 		for group in self.store.groups().into_iter().filter(|g| g.owner == owner) {
-			for (agent, _) in &group.members {
-				if self.platform.marker(owner, agent).is_none() {
-					self.leave(agent);
+			for (agent, sid) in &group.members {
+				// Gone, or its name now another account's: Windows may give a deleted account's name to a
+				// new one.
+				let now = self.platform.marker(owner, agent).and_then(|marker| marker.sid);
+				if now.as_ref() != Some(sid) {
+					self.leave(|name, member| name == agent && member == sid);
 				}
 			}
 		}
@@ -497,7 +510,7 @@ mod tests {
 
 	#[derive(Default)]
 	struct Fake {
-		markers: BTreeMap<String, Marker>,
+		markers: RefCell<BTreeMap<String, Marker>>,
 		sessions: RefCell<BTreeMap<String, Vec<u32>>>,
 		port_owner: Option<String>,
 		calls: RefCell<Vec<String>>,
@@ -514,7 +527,7 @@ mod tests {
 	impl Platform for &Fake {
 		fn marker(&self, owner: &str, agent: &str) -> Option<Marker> {
 			if owner == OWNER {
-				self.markers.get(agent).cloned()
+				self.markers.borrow().get(agent).cloned()
 			} else {
 				None
 			}
@@ -615,10 +628,10 @@ mod tests {
 
 	fn fake() -> Fake {
 		let fake = Fake { port_owner: Some(OWNER.into()), ..Default::default() };
-		let mut fake = fake;
 		fake.markers
+			.borrow_mut()
 			.insert("E3-M6".into(), Marker { registration_id: APP.into(), sid: Some("S-1-5-21-1-2-3-1006".into()) });
-		fake.markers.insert("Q1-Q1".into(), Marker { registration_id: "other-app".into(), sid: None });
+		fake.markers.borrow_mut().insert("Q1-Q1".into(), Marker { registration_id: "other-app".into(), sid: None });
 		fake.sessions.borrow_mut().insert("E3-M6".into(), vec![4]);
 		fake.sessions.borrow_mut().insert("Q1-Q1".into(), vec![5]);
 		fake
@@ -762,8 +775,8 @@ mod tests {
 
 	#[test]
 	fn a_session_id_windows_reused_for_a_later_launch_keeps_that_launchs_network() {
-		let mut fake = fake();
-		fake.markers.insert("K7-A8".into(), Marker { registration_id: APP.into(), sid: None });
+		let fake = fake();
+		fake.markers.borrow_mut().insert("K7-A8".into(), Marker { registration_id: APP.into(), sid: None });
 		let memory = Memory::default();
 		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
 		helper.handle(OWNER, attach("E3-M6"));
@@ -919,5 +932,45 @@ mod tests {
 		assert!(leaving.is_empty());
 		let removals = fake.calls.borrow().iter().filter(|c| c.starts_with("remove S-1-5-21-1-2-3-1006")).count();
 		assert_eq!(removals, 1);
+	}
+
+	#[test]
+	fn a_new_account_given_a_deleted_ones_name_joins_and_the_old_one_is_taken_out() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
+		let group = "chopin-0a1b2c3d-00112233445566ff";
+		let join =
+			|| helper.handle(OWNER, Request::Join { agent: "E3-M6".into(), app_id: APP.into(), group: group.into() });
+		join();
+		// Its account is deleted with no detach, and Windows gives the name to a new account.
+		fake.markers
+			.borrow_mut()
+			.insert("E3-M6".into(), Marker { registration_id: APP.into(), sid: Some("S-1-5-21-1-2-3-1009".into()) });
+		join();
+		let calls = fake.calls.borrow().clone();
+		assert!(calls.iter().any(|c| c == &format!("add S-1-5-21-1-2-3-1009 to {group}")), "{calls:?}");
+		assert!(calls.iter().any(|c| c == &format!("remove S-1-5-21-1-2-3-1006 from {group}")), "{calls:?}");
+		// The new account stays a member through a sweep, since Windows records its SID for the name.
+		helper.handle(OWNER, Request::Sweep);
+		assert!(!fake.calls.borrow().iter().any(|c| c.starts_with("remove S-1-5-21-1-2-3-1009")));
+		let found = memory.1.borrow()[group].clone();
+		assert_eq!(found.members, [("E3-M6".to_string(), "S-1-5-21-1-2-3-1009".to_string())]);
+	}
+
+	#[test]
+	fn a_sweep_takes_out_a_member_whose_name_windows_now_records_for_another_account() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
+		let group = "chopin-0a1b2c3d-00112233445566ff";
+		helper.handle(OWNER, Request::Join { agent: "E3-M6".into(), app_id: APP.into(), group: group.into() });
+		fake.markers
+			.borrow_mut()
+			.insert("E3-M6".into(), Marker { registration_id: APP.into(), sid: Some("S-1-5-21-1-2-3-1009".into()) });
+		helper.handle(OWNER, Request::Sweep);
+		assert!(fake.calls.borrow().iter().any(|c| c == &format!("remove S-1-5-21-1-2-3-1006 from {group}")));
+		let found = memory.1.borrow()[group].clone();
+		assert!(found.members.is_empty() && found.leaving.is_empty());
 	}
 }
