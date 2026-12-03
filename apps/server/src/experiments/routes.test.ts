@@ -423,6 +423,76 @@ test("only an operator mints a pool pairing key, signed in or with their own Git
 	expect((await disabled.json()).error).toBe("pool-disabled");
 });
 
+test("a pool machine pairs once with an operator's key for its label, owned by nobody, and replaces one of the same label", async () => {
+	let context = await setup(undefined, { operators: ["alice"] });
+	let mint = async (label: string) =>
+		(await (await send(context, "POST", "/api/pool/pairing-keys", {
+			body: { label },
+			cookie: context.alice.cookie,
+		})).json()).key as string;
+	let pair = (body: unknown) => context.request("/api/connector/pairings", body);
+	let key = await mint("pool-linux-1");
+	// Another label, another key's kind, or none at all: no machine.
+	for (
+		let body of [
+			{ label: "pool-linux-2", pool: true, key },
+			{ label: "pool-linux-1", pool: true, key: "chopin_k_" + "x".repeat(43) },
+			{ label: "pool-linux-1", pool: true },
+		]
+	) {
+		let refused = await pair(body);
+		expect(refused.status).toBe(403);
+		expect((await refused.json()).error).toBe("pool-key-invalid");
+	}
+	let paired = await pair({ label: "pool-linux-1", pool: true, key });
+	expect(paired.status).toBe(200);
+	let { token } = await paired.json();
+	let machine = await context.auth.machines.authenticate(token);
+	expect(machine).toMatchObject({
+		owner: { kind: "pool" },
+		label: "pool-linux-1",
+		repositories: [],
+	});
+	expect(machine.credentials).toBeUndefined();
+	// The key is spent.
+	expect((await pair({ label: "pool-linux-1", pool: true, key })).status).toBe(403);
+	// A fresh key for the label pairs a new machine, and the one before is revoked.
+	let again = await pair({ label: "pool-linux-1", pool: true, key: await mint("pool-linux-1") });
+	expect(again.status).toBe(200);
+	expect((await context.storage.machines.get(machine.id))?.revokedAt).toBeInstanceOf(Date);
+	await expect(context.auth.machines.authenticate(token)).rejects.toMatchObject({
+		code: "machine-revoked",
+	});
+	// It asks for GitHub tokens only for its launches: never for an owner's own, which it has none of.
+	let legacy = await context.request(
+		"/api/connector/github-token",
+		{ repository: "org/repo" },
+		undefined,
+		(await again.json()).token,
+	);
+	expect(legacy.status).toBe(409);
+	expect((await legacy.json()).error).toBe("invalid-request");
+	// A pool machine never has a checkout of its own.
+	expect(
+		(await pair({
+			label: "pool-linux-3",
+			pool: true,
+			key: await mint("pool-linux-3"),
+			repository: "org/repo",
+			commit: "a".repeat(40),
+		})).status,
+	).toBe(409);
+	// Without operators there is no pool to pair with.
+	let none = await setup();
+	let disabled = await none.request("/api/connector/pairings", {
+		label: "pool-linux-1",
+		pool: true,
+		key,
+	});
+	expect(disabled.status).toBe(404);
+	expect((await disabled.json()).error).toBe("pool-disabled");
+});
+
 test("a pool status token reads the pool's machines and nothing else, until revoked", async () => {
 	let context = await setup(undefined, { operators: ["alice"] });
 	let { machine } = await context.auth.machines.pairPool("pool-linux-1");
@@ -3875,7 +3945,7 @@ test("a Planner whose client runs its machine's own models, and so only its owne
 	}
 });
 
-async function storeSetup(origin?: string, operators?: string[]) {
+async function storeSetup(origin?: string) {
 	let storage = new MemoryStorage();
 	let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
 	let server = new FakeMachineStoreServer();
@@ -3888,7 +3958,6 @@ async function storeSetup(origin?: string, operators?: string[]) {
 	let context = await setup({ storage, lease }, {
 		machineStores,
 		...(origin ? { origin } : {}),
-		...(operators ? { operators } : {}),
 	});
 	return { ...context, server, machineStores };
 }
@@ -3913,6 +3982,18 @@ test("a paired machine asks for its own database login and gets the same one eac
 	let listed = await (await request("/api/connector/machines", undefined, alice.cookie)).json();
 	expect(listed.machines.find((value: { id: string }) => value.id === laptop.machine).store)
 		.toEqual({ state: "ready" });
+});
+
+test("a pool machine gets no database of its own, only the server its launches' logins name", async () => {
+	let { auth, request, server } = await storeSetup();
+	let { token } = await auth.machines.pairPool("pool-linux-1");
+	let answer = await request("/api/connector/machine-store", {}, undefined, token);
+	expect(answer.status).toBe(200);
+	expect(await answer.json()).toEqual({
+		url: "postgresql://db.example.com:5432/?sslmode=verify-full",
+		repositoriesOnly: true,
+	});
+	expect(server.passwords.size).toBe(0);
 });
 
 test("a failed login is said on the Machines page and pairing still works", async () => {
@@ -3967,28 +4048,38 @@ test("revoking or unpairing a machine turns its login off before Chopin answers"
 	expect(server.enabled.has(new URL(second.url).username)).toBe(false);
 });
 
-test("retiring a drained pool machine whose login stays on says so, and asking again finishes it", async () => {
-	let context = await storeSetup(undefined, ["alice"]);
-	let { machine, token } = await context.auth.machines.pairPool("pool-linux-1");
-	let ask = () => context.request("/api/connector/machine-store", {}, undefined, token);
-	let role = new URL((await (await ask()).json()).url).username;
-	expect(context.server.enabled.has(role)).toBe(true);
+test("retiring a drained pool machine whose launches' logins stay on says so, and asking again finishes it", async () => {
+	// A pool machine has no database login of its own: what can stay on is its launches'.
+	let refuse: string | undefined =
+		"Chopin couldn't reach the database server at db.example.com:5432";
+	let ended: string[] = [];
+	let context = await setup(undefined, {
+		operators: ["alice"],
+		repositoryStores: {
+			machineEnded: async (machineId: string) => {
+				if (refuse) throw new Error(refuse);
+				ended.push(machineId);
+			},
+		} as never,
+	});
+	let { machine } = await context.auth.machines.pairPool("pool-linux-1");
 	let manage = (action: string) =>
 		send(context, "POST", `/api/pool/machines/${machine.id}/${action}`, {
 			body: {},
 			cookie: context.alice.cookie,
 		});
 	expect((await manage("drain")).status).toBe(204);
-	context.server.refuse = "Chopin couldn't reach the database server at db.example.com:5432";
-	// Revoked, but its login is still on: the scaler must not delete the VM yet.
+	// Revoked, but a login of it is still on: the scaler must not delete the VM yet.
 	let refused = await manage("retire");
 	expect(refused.status).toBe(503);
-	expect((await refused.json()).error).toBe("machine-store-unavailable");
-	expect(context.server.enabled.has(role)).toBe(true);
+	let said = await refused.json();
+	expect(said.error).toBe("machine-store-unavailable");
+	expect(said.message).toContain("db.example.com:5432");
 	expect(await manage("retire")).toHaveProperty("status", 503);
-	context.server.refuse = undefined;
+	expect(ended).toEqual([]);
+	refuse = undefined;
 	expect((await manage("retire")).status).toBe(204);
-	expect(context.server.enabled.has(role)).toBe(false);
+	expect(ended).toEqual([machine.id]);
 });
 
 test("a revocation whose login stays on says so, and revoking again finishes it", async () => {
