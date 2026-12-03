@@ -73,11 +73,11 @@ export type JobExecutionCredential =
 		 */
 		readonly payer?: Payer;
 		/**
-		 * Where the work runs on the accounts of whoever asked and they aren't the machine's own
-		 * person: the model their worker runs, named to the client outright (`runModel`), from their
-		 * own accounts' models: `configured` where those offer it, else their default, else their
-		 * first. Throws `JobExecutionError` (`models-unread`) where their models couldn't be listed.
-		 * Absent where the client's own default serves.
+		 * Where the work runs on the accounts of whoever asked: the model their worker runs, named to
+		 * the client outright (`runModel`), from their own accounts' models: `configured` where those
+		 * offer it, else their default, else their first. Where their models couldn't be listed, it
+		 * throws `JobExecutionError` (`models-unread`), or, for the machine's own person, names none
+		 * (`""`), for the client to run its own default. Absent where `configured` goes as it is.
 		 */
 		readonly model?: (configured: string) => string;
 	};

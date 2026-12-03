@@ -1640,6 +1640,7 @@ class RemoteSession {
 				: {}),
 		});
 		if (!sent) throw new Error("The agent connection could not carry this turn.");
+		this.planner.sent?.();
 		this.planner.onRemoteTurn?.({ session: this.id, turn: turn.id });
 		this.planner.activeTools = hostNames;
 		this.#current = turn;
