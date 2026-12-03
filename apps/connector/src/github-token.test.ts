@@ -329,6 +329,75 @@ test("a renewal on its way when the build ends writes nothing", async () => {
 	}
 });
 
+test(
+	"a token that revokes nothing, as a Planner's, gives up a renewal on its way the moment it stops",
+	async () => {
+		let asked = Promise.withResolvers<void>();
+		let given = Promise.withResolvers<void>();
+		let calls = 0;
+		let server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				await request.json();
+				if (++calls === 1) return issued(`ghs_${"R".repeat(36)}`, Date.now() + 200)();
+				request.signal.addEventListener("abort", () => given.resolve());
+				asked.resolve();
+				await new Promise(() => {});
+				return new Response(null, { status: 500 });
+			},
+		});
+		let folder = await mkdtemp(join(tmpdir(), "chopin-github-planner-stop-"));
+		try {
+			let github = await githubToken({
+				url: `http://127.0.0.1:${server.port}`,
+				machine: MACHINE,
+				repository: "org/repo",
+				purpose: "planner",
+				document: "D_1",
+				folder,
+				renewBeforeMs: 100,
+			});
+			await asked.promise;
+			await github.stop();
+			let gave = await Promise.race([
+				given.promise.then(() => "given up"),
+				Bun.sleep(3000).then(() => "still asking"),
+			]);
+			expect(gave).toBe("given up");
+		} finally {
+			server.stop(true);
+			await rm(folder, { recursive: true, force: true });
+		}
+	},
+	30_000,
+);
+
+test("a token stopped twice, as a prototype's run stops it, revokes each token once", async () => {
+	let token = `ghs_${"S".repeat(36)}`;
+	let server = chopin([issued(token)]);
+	let folder = await mkdtemp(join(tmpdir(), "chopin-github-twice-"));
+	let revocation = ended("GitHub tokens weren't revoked");
+	try {
+		let github = await githubToken({
+			url: server.url,
+			machine: MACHINE,
+			repository: "org/repo",
+			purpose: "run",
+			run: "run-1",
+			folder,
+			keepTrying: true,
+			revoke: async value => revocation.add(value),
+		});
+		await github.stop();
+		await github.stop();
+		expect(revocation.values).toEqual([token]);
+	} finally {
+		server.stop();
+		await rm(folder, { recursive: true, force: true });
+	}
+});
+
 test("a launch inherits none of the machine's GitHub setup, and keeps everything else", () => {
 	let inherited = {
 		PATH: "/usr/bin",

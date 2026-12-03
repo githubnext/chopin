@@ -2677,6 +2677,66 @@ test(
 	30_000,
 );
 
+test(
+	"a build stopped while its AI launch is being renewed ends the launch Chopin hands out then, without waiting for it",
+	async () => {
+		let controller = new AbortController();
+		let renewing = Promise.withResolvers<void>();
+		let answer = Promise.withResolvers<void>();
+		let ends = ended("AI launches weren't ended");
+		let launch = (n: number) => ({
+			launch: `chopin_launch_${n}`,
+			// Renewed halfway through its life.
+			expiresAt: Date.now() + 600,
+			providers: [{
+				provider: "openai" as const,
+				baseUrl: "http://127.0.0.1:1/api/v1/ai/openai/v1",
+				placeholder: `chopin_ai_${n}`,
+				keyVariable: "OPENAI_API_KEY",
+			}],
+			withheld: [],
+		});
+		let asked = 0;
+		let running = run({}, ["--hang"], () => ({}), controller.signal, {
+			renewFloorMs: 0,
+			ai: {
+				launch: async (_run, signal) => {
+					if (asked++ === 0) return launch(0);
+					// Chopin hands the renewal's launch out at once, and is slow to send it; an abort drops
+					// the answer, as fetch does.
+					renewing.resolve();
+					await Promise.race([
+						answer.promise,
+						new Promise((_, reject) =>
+							signal.addEventListener("abort", () => reject(signal.reason))
+						),
+					]);
+					return launch(1);
+				},
+				end: async value => ends.add(value),
+			},
+		});
+		try {
+			await renewing.promise;
+			controller.abort();
+			// The build stops while Chopin has yet to answer, and the launch it held is ended.
+			let { id, calls } = await running;
+			expect(calls.at(-1)).toEqual(["report_implementation_build", {
+				id,
+				state: "failed",
+				error: STOPPED,
+			}]);
+			await ends.of(["chopin_launch_0"]);
+			// Chopin's answer comes after: the launch in it is ended too.
+			answer.resolve();
+			await ends.of(["chopin_launch_1"]);
+		} finally {
+			answer.resolve();
+		}
+	},
+	30_000,
+);
+
 test("a build whose agent has exited renews no credential and sends no heartbeat while its last report waits for Chopin", async () => {
 	let folder = await mkdtemp(join(tmpdir(), "chopin-exited-"));
 	let log: string[] = [];
