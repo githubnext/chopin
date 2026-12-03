@@ -65,6 +65,7 @@ import { documentUrl } from "../channels/document-url";
 import { isChannelId } from "../channels/id";
 import type { PlannerAttachments } from "../harness/remote/attachments";
 import { attachedLink } from "../harness/remote/registry";
+import { signedOut } from "../harness/remote/machine-planners";
 import type { MachinePlanners } from "../harness/remote/machine-planners";
 import {
 	ANY_REPOSITORY_PROTOCOL,
@@ -75,8 +76,9 @@ import {
 	serves,
 	takesGuests,
 } from "./connections";
+import { launchRepository, withRepositoryReader } from "./launch-reader";
 import { launchGitHubToken, machineGitHubToken } from "./machine-github";
-import type { GitHubIdentity, LaunchRun } from "./machine-github";
+import type { Admitted, GitHubIdentity, LaunchRun, PlannerHolder } from "./machine-github";
 import { issuedTokens } from "./issued-tokens";
 import { credentialDigest, liveMcpLaunch, liveRun, McpTokens, mintMcpToken } from "./mcp-token";
 import { AiCredentialError } from "../ai/credentials";
@@ -829,6 +831,18 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * every credential and releases every Planner.
 	 */
 	let dispatched = new Map<string, Map<string, string>>();
+	/**
+	 * The documents whose teammate's Planner Chopin withdrew from a machine, as `<machine>\0<document>`,
+	 * until Chopin places that Planner on the machine again: none of their credentials goes to the
+	 * machine's owner meanwhile. Forgotten with a restart.
+	 */
+	let withdrawnGuests = new Set<string>();
+	/**
+	 * The documents whose Planner a machine was last asked to run as a teammate's, as
+	 * `<machine>\0<document>`, whether or not its connector has asked for a credential yet.
+	 * Forgotten with a restart, as `dispatched` is.
+	 */
+	let guestDispatched = new Set<string>();
 	/** Why each machine stopped running a document's Planner, told to its connector once. */
 	let stopReasons = new Map<string, Map<string, string>>();
 	/**
@@ -1237,6 +1251,31 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			?? (userId === channel.createdBy ? defaultMachine(channel) : undefined);
 	}
 	/**
+	 * The person a document's Planner on a machine runs for, its requester: whoever holds it there
+	 * now, else the member whose stored choice of the machine places it (see `placesPlanner`), else
+	 * its creator when Default machine gave it the machine. Undefined when the machine isn't asked to
+	 * run it. A requester who isn't the machine's owner makes it a guest launch.
+	 */
+	function plannerRequester(machineId: string, channel: ChannelRecord): string | undefined {
+		let holder = options.attachments?.()?.holding(channel.id);
+		if (holder?.machineId === machineId) return holder.userId;
+		// Of the members whose choice of the machine places it and who it may run it for, the
+		// creator, else the machine's owner, else the first by user id: the same one every time.
+		let owner = connections.machine(machineId)[0]?.owner;
+		let placing = connections.choosing(machineId)
+			.filter(value =>
+				value.documentId === channel.id && placesPlanner(channel, value.owner)
+				&& readyFor(machineId, channel, value.owner)
+			)
+			.map(value => value.owner)
+			.sort((a, b) =>
+				Number(b === channel.createdBy) - Number(a === channel.createdBy)
+				|| Number(b === owner) - Number(a === owner) || (a < b ? -1 : a > b ? 1 : 0)
+			);
+		if (placing.length) return placing[0];
+		return defaults.get(channel.id) === machineId ? channel.createdBy : undefined;
+	}
+	/**
 	 * The documents whose Planner a connection should run, in the repositories it serves: those its
 	 * owner chose its machine for, and those Default machine gives it (its owner's, or a teammate's
 	 * when its owner shares it), except one whose Planner another account holds, which is never
@@ -1250,6 +1289,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let add = async (channel: ChannelRecord) => {
 			if (seen.has(channel.id)) return;
 			seen.add(channel.id);
+			// Whether it goes to this machine as a teammate's, so that withdrawing it before its first
+			// credential still keeps the owner from being given one for it.
+			let key = `${connection.machineId}\u0000${channel.id}`;
+			let requester = plannerRequester(connection.machineId, channel);
+			if (requester !== undefined && requester !== connection.owner) guestDispatched.add(key);
+			else guestDispatched.delete(key);
 			documents.push({
 				id: channel.id,
 				url: new URL(await documentUrl(channel, auth.storage.channels), auth.config.origin).href,
@@ -1263,8 +1308,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (owner !== connection.owner && !readyFor(connection.machineId, channel, owner)) continue;
 			// A member's choice yields to the creator's, which keeps its own machine asked instead.
 			if (!placesPlanner(channel, owner)) continue;
+			// It runs for whoever chose the machine: another account holding it is never taken over.
 			let holder = options.attachments?.()?.holding(documentId);
-			if (holder && holder.userId !== connection.owner) continue;
+			if (holder && holder.userId !== owner) continue;
 			// Nor one whose Planner dropped with its work kept on another machine, until it is back.
 			if (holder?.disconnected && holder.machineId !== connection.machineId) continue;
 			await add(channel);
@@ -1275,11 +1321,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				!channel || !serves(connection, channel.repositoryId)
 				|| defaultMachine(channel) !== connection.machineId
 			) continue;
-			// Nor one its owner's Planner is attached to elsewhere, until that one lets go.
+			// It runs for the creator: nor one another account holds, or the creator's Planner is
+			// attached to elsewhere, until that one lets go.
 			let holder = options.attachments?.()?.holding(documentId);
 			if (
 				holder
-				&& (holder.userId !== connection.owner
+				&& (holder.userId !== channel.createdBy
 					|| (holder.attached || holder.disconnected)
 						&& holder.machineId !== connection.machineId)
 			) continue;
@@ -1289,8 +1336,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (seen.has(documentId)) continue;
 			let channel = await auth.storage.channels.get(documentId);
 			if (!channel || channel.archivedAt || !serves(connection, channel.repositoryId)) continue;
+			// Held for this machine by its owner, or by the teammate it runs for there.
 			let holder = options.attachments?.()?.holding(documentId);
-			if (holder && holder.userId !== connection.owner) continue;
+			if (
+				holder && holder.userId !== connection.owner && holder.machineId !== connection.machineId
+			) {
+				continue;
+			}
 			if (holder?.disconnected && holder.machineId !== connection.machineId) continue;
 			// A teammate's Planner held for the machine goes back to it only while it takes guests.
 			let owners = channel.createdBy === connection.owner
@@ -1973,8 +2025,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	});
 	/**
 	 * `chopin connect --planner`: a short-lived credential with which the machine's Planner backend
-	 * attaches one document over `/api/v1/agent`, checked with the machine's own GitHub token. Under
-	 * AUTH_MODE=local machines hold no GitHub token, so there is no such credential to issue.
+	 * attaches one document over `/api/v1/agent`, checked with the machine's own GitHub token, and
+	 * for a teammate's Planner there also with its requester's own sign-in. Under AUTH_MODE=local
+	 * machines hold no GitHub token, so there is no such credential to issue.
 	 */
 	route("POST", "/api/connector/planner", async request => {
 		let planners = options.planners;
@@ -1989,15 +2042,43 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// `documentAccess` checks the machine can write it, through its token's installations.
 		let id = isChannelId(document) ? document : undefined;
 		if (!id) {
-			let located = await machineRefusal(() => planners.locate(machine, document));
+			let located = await machineRefusal(() => planners.locate({ machine }, document));
 			if (located === "forbidden") fail("repository-forbidden");
 			if (!located) fail("not-found");
 			id = located.channel.id;
 		}
 		let { channel } = await documentAccess(await machineCaller(machine), id, true);
+		// A teammate's Planner here (a guest launch) runs as the person whose request placed it, who
+		// must be able to write the document too, asked with their own live sign-in, never the
+		// owner's; the owner's own access above keeps the machine to repositories they can push to.
+		let requester = plannerRequester(machine.id, channel);
+		let teammates = `${machine.id}\u0000${channel.id}`;
+		if (requester !== undefined) withdrawnGuests.delete(teammates);
+		else {
+			// Not placed here now: the owner may still run it on their own machine, as `chopin connect
+			// --planner` does, but never in the place of a teammate's Planner that ran here, whose
+			// connector may still be renewing its credential as Chopin stops it.
+			let live = await auth.storage.plannerCredentials.forDocument(
+				machine.id,
+				channel.id,
+				auth.clock(),
+			);
+			if (withdrawnGuests.has(teammates) || live.some(value => value.requester !== undefined)) {
+				fail("run-unknown", "Chopin no longer runs this document's Planner on this machine.");
+			}
+		}
+		let guest = requester !== undefined && requester !== machine.userId ? requester : undefined;
+		if (guest !== undefined) {
+			let session = await auth.sessions.forUser(guest);
+			if (!session) {
+				let user = await auth.storage.users.get(guest);
+				fail("requester-sign-in-required", signedOut(user?.login ?? guest));
+			}
+			await documentAccess(browser(session), channel.id, true);
+		}
 		await auth.machines.seen(machine);
 		let url = new URL(await documentUrl(channel, auth.storage.channels), auth.config.origin).href;
-		let issued = await planners.issue(machine, channel.id);
+		let issued = await planners.issue(machine, channel.id, guest);
 		let reset = await auth.storage.channels.plannerReset(channel.id);
 		// Each launch of a backend asks for one, from every release. One asked while nothing attached
 		// is a launch Chopin can count whatever the connector can say of it; one asked while the
@@ -2014,8 +2095,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// sessions run on people's AI accounts in Chopin, handed over the agent connection: the
 		// connector starts its backend with nothing of the owner's agent setup. `reset` is when a
 		// writer last reset the Planner: a disk made before it goes, so the Planner starts afresh.
+		// `guest` says it is a teammate's: the connector runs it apart from everything of the owner's.
 		return json({
 			...issued,
+			...(guest !== undefined ? { guest: true } : {}),
 			document: {
 				id: channel.id,
 				url,
@@ -2082,7 +2165,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let documentId: string | undefined;
 		if (told?.has(document)) documentId = document;
 		else if (told?.size) {
-			let located = await machineRefusal(() => planners.locate(machine, document))
+			let located = await machineRefusal(() => planners.locate({ machine }, document))
 				.catch(() => undefined);
 			if (located && located !== "forbidden") documentId = located.channel.id;
 		}
@@ -2306,7 +2389,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			? await turnOf(launch, sessionLaunch)
 			: launch.userId;
 		let user = await auth.storage.users.get(paying ?? launch.userId);
-		if (!channel || !user) return undefined;
+		// A guest launch, one whose requester isn't the machine's owner, reads its repository as that
+		// requester may, with the App's reader for it, never with the owner's grant.
+		let guest = launch.userId !== machine.userId;
+		let requester = guest ? await auth.storage.users.get(launch.userId) : undefined;
+		if (!channel || !user || guest && !requester) return undefined;
 		if (launch.kind === "planner" && paying !== launch.userId) {
 			console.info(
 				`chopin: an MCP call of the Planner of document ${launch.documentId} on machine `
@@ -2323,8 +2410,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			user: { id: user.id, login: user.login, avatarUrl: user.avatarUrl },
 			launch: {
 				...(paying ? {} : { unpaid: true as const }),
-				// The repository is read with the machine's own grant, as its work is.
+				// An owner's launch reads the repository with the machine's own grant, as its work is.
 				repository: async (owner, name) => {
+					if (requester) {
+						return options.app && await launchRepository(options.app, owner, name, {
+							login: requester.login,
+							nodeId: requester.id,
+						});
+					}
 					try {
 						return await auth.machines.use(
 							machine,
@@ -2338,6 +2431,20 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				hasCommit: async (owner, name, sha) => {
 					let github = auth.github;
 					if (!github.hasCommit) return false;
+					if (requester) {
+						let app = options.app;
+						if (!app) return false;
+						let theirs = await launchRepository(app, owner, name, {
+							login: requester.login,
+							nodeId: requester.id,
+						});
+						return !!theirs?.permissions.pull && !!await withRepositoryReader(
+							app,
+							owner,
+							name,
+							token => github.hasCommit!(token, owner, name, sha),
+						);
+					}
 					try {
 						return await auth.machines.use(
 							machine,
@@ -2374,6 +2481,59 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			: undefined;
 	}
 
+	/**
+	 * Who a document's Planner on a machine runs for now: as the Planner credentials Chopin gave the
+	 * machine for it say (a connector renews them while the Planner runs), else as its placement
+	 * says. Nobody when neither names anyone, as once Chopin withdrew it: a renewal racing that gets
+	 * no token, never its owner's. Credentials naming two people are a move between them, asked about
+	 * again in a moment.
+	 */
+	async function plannerHolder(
+		machineId: string,
+		documentId: string,
+		repository: string,
+	): Promise<PlannerHolder> {
+		let channel = await auth.storage.channels.get(documentId);
+		let machine = await auth.storage.machines.get(machineId);
+		if (!channel || !machine) return { kind: "none" };
+		if (
+			`${channel.repositoryOwner}/${channel.repositoryName}`.toLowerCase()
+				!== repository.toLowerCase()
+		) {
+			fail("run-unknown", `This document's Planner doesn't work in ${repository}.`);
+		}
+		let live = await auth.storage.plannerCredentials.forDocument(
+			machineId,
+			documentId,
+			auth.clock(),
+		);
+		if (new Set(live.map(value => value.requester)).size > 1) {
+			fail("unavailable", "This document's Planner is moving between people on this machine.");
+		}
+		let requester = live.length
+			? live[0]!.requester ?? machine.userId
+			: plannerRequester(machineId, channel);
+		if (requester === undefined) return { kind: "none" };
+		return requester === machine.userId ? { kind: "owner" } : { kind: "guest", requester };
+	}
+	/**
+	 * Whether Chopin still admits the person a launch is for. A sign-in of theirs here is rechecked
+	 * as every sign-in is. Without one, a list of people says it, and an allowed organization through
+	 * the App where it may read the organization's members; where neither can, Chopin can't confirm
+	 * it, and they are asked to sign in again.
+	 */
+	async function stillAdmitted(user: { id: string; login: string }): Promise<Admitted> {
+		if (!auth.admission.restricted) return "admitted";
+		if (auth.config.allowedUsers?.has(user.login.toLowerCase())) return "admitted";
+		if (await auth.sessions.forUser(user.id)) return "admitted";
+		let unconfirmed = false;
+		for (let organization of auth.config.allowedOrganizations ?? []) {
+			let member = await options.app?.memberOf(organization, user.login).catch(() => undefined);
+			if (member) return "admitted";
+			if (member === undefined) unconfirmed = true;
+		}
+		return unconfirmed ? "unconfirmed" : "removed";
+	}
 	/**
 	 * A GitHub token for a paired machine's Planner or run. A connector that says what it is for
 	 * gets one of the App's installation tokens for the one repository, acting as the App's bot and
@@ -2422,6 +2582,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					user: id => auth.storage.users.get(id),
 					remember: (userId, identity) => identities.set(userId, identity),
 					...(appTokens ? { issued: appTokens } : {}),
+					planner: plannerHolder,
+					admitted: stillAdmitted,
 				},
 				machine,
 				{
@@ -2516,10 +2678,21 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	});
 	/**
 	 * A machine's Planner of a document Chopin no longer asks it to run: its credentials stop
-	 * working and its login to the repository's database ends.
+	 * working, the GitHub App tokens it was given there are revoked, and its login to the
+	 * repository's database ends.
 	 */
 	async function withdrawPlanner(machineId: string, documentId: string): Promise<void> {
+		let held = await auth.storage.plannerCredentials.forDocument(
+			machineId,
+			documentId,
+			new Date(0),
+		);
+		let key = `${machineId}\u0000${documentId}`;
+		if (guestDispatched.delete(key) || held.some(value => value.requester !== undefined)) {
+			withdrawnGuests.add(key);
+		}
 		await options.planners?.withdraw(machineId, documentId);
+		appTokens?.plannerEnded(machineId, documentId);
 		await options.repositoryStores?.withdrawn(machineId, documentId).catch(error => {
 			console.error(
 				"chopin: could not end a withdrawn Planner's database login -",
@@ -3333,7 +3506,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			requester: value.requester,
 			authorizer: session.user.id,
 			brief: value.brief,
-			source: value.input?.source ?? await sourceFor(connection, channel.id),
+			source: value.input?.source
+				?? await sourceFor(connection, channel.id, undefined, session.user.id),
 			context: `Document revision ${context.revision}\n${context.source}`,
 		});
 		connections.use(params.id, connection.id);
@@ -3521,12 +3695,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * Planner pushed the plan's files (`plan`), else the one the connection said it has of the
 	 * document's repository, else the head of the repository's default branch on GitHub. GitHub is
 	 * read with the machine's own authorization, as its connector clones or fetches; a plan source
-	 * it can't find there refuses the work with `plan-source-unavailable`.
+	 * it can't find there refuses the work with `plan-source-unavailable`. A teammate's work there
+	 * (`requester` isn't the machine's owner) never starts from the owner's own checkout, and reads
+	 * GitHub as the requester may, with the App's reader for the repository.
 	 */
 	async function sourceFor(
 		connection: Connection,
 		documentId: string,
 		plan?: PlanSource,
+		requester = connection.owner,
 	): Promise<Source> {
 		let channel = await auth.storage.channels.get(documentId);
 		if (!channel) fail("not-found");
@@ -3535,20 +3712,36 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			owner: channel.repositoryOwner,
 			name: channel.repositoryName,
 		};
-		let checkout = checkoutOf(connection, repository.id);
+		let guest = requester !== connection.owner;
+		let checkout = guest ? undefined : checkoutOf(connection, repository.id);
 		if (checkout && !plan) return checkout;
-		if (!checkout && !connection.anyRepository) fail("repository-forbidden");
-		let caller = await machineCaller(
-			await machineRefusal(() => auth.machines.current(connection.machineId)),
-		);
-		let found = await caller.use(token =>
-			auth.github.repositoryAccess(token, repository.owner, repository.name)
-		);
+		if (!checkout && !connection.anyRepository && !guest) fail("repository-forbidden");
+		let read: <T>(operation: (token: string) => Promise<T>) => Promise<T | undefined>;
+		let found;
+		if (guest) {
+			let app = options.app;
+			let person = await auth.storage.users.get(requester);
+			if (!app || !person) fail("repository-forbidden");
+			read = operation => withRepositoryReader(app, repository.owner, repository.name, operation);
+			found = await launchRepository(app, repository.owner, repository.name, {
+				login: person.login,
+				nodeId: person.id,
+			});
+			if (!found?.permissions.pull) found = undefined;
+		} else {
+			let caller = await machineCaller(
+				await machineRefusal(() => auth.machines.current(connection.machineId)),
+			);
+			read = caller.use;
+			found = await caller.use(token =>
+				auth.github.repositoryAccess(token, repository.owner, repository.name)
+			);
+		}
 		if (!found || found.id !== repository.id) fail("repository-forbidden");
 		let github = auth.github;
 		if (plan) {
 			let present = github.hasCommit
-				&& await caller.use(token =>
+				&& await read(token =>
 					github.hasCommit!(token, repository.owner, repository.name, plan.commit)
 				);
 			if (!present) {
@@ -3566,9 +3759,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			};
 		}
 		if (!github.branchHead) fail("no-workspace");
-		let commit = await caller.use(token =>
-			github.branchHead!(token, repository.owner, repository.name, found.defaultBranch)
+		let branch = found.defaultBranch;
+		let commit = await read(token =>
+			github.branchHead!(token, repository.owner, repository.name, branch)
 		);
+		if (!commit) fail("repository-forbidden");
 		return {
 			repositoryId: repository.id,
 			repository: found.fullName,
@@ -4161,6 +4356,23 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		/** Whether this server runs Planners on people's machines: HARNESS=remote, machines' own GitHub. */
 		plannerMachines: !!options.planners && auth.machines.durable,
 		sourceFor,
+		/**
+		 * One GitHub read of `owner/name` for a launch on a machine: with the machine's own grant for
+		 * its owner's, with the App's reader for a teammate's, never the owner's grant. Undefined where
+		 * it can't be read so.
+		 */
+		launchRead: async <T>(
+			machineId: string,
+			requester: string,
+			owner: string,
+			name: string,
+			operation: (token: string) => Promise<T>,
+		): Promise<T | undefined> => {
+			let machine = await auth.storage.machines.get(machineId);
+			if (!machine) return undefined;
+			if (machine.userId === requester) return auth.machines.use(machine, operation);
+			return options.app && withRepositoryReader(options.app, owner, name, operation);
+		},
 		/** The caller a launch's MCP token names at `/mcp`, while the launch lasts. */
 		mcpCaller,
 		/** The GitHub identity of a person a launch token was last issued for, to credit them. */

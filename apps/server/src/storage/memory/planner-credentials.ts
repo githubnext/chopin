@@ -17,6 +17,7 @@ export class MemoryPlannerCredentialStore implements PlannerCredentialStore {
 		private deps: {
 			machineExists: (id: string) => boolean;
 			channelExists: (id: string) => boolean;
+			userExists: (id: string) => boolean;
 		},
 	) {}
 	async put(credential: PlannerCredential) {
@@ -26,6 +27,9 @@ export class MemoryPlannerCredentialStore implements PlannerCredentialStore {
 		if (!this.deps.channelExists(credential.channelId)) {
 			throw missing(`channel ${credential.channelId} does not exist`);
 		}
+		if (credential.requester !== undefined && !this.deps.userExists(credential.requester)) {
+			throw missing(`user ${credential.requester} does not exist`);
+		}
 		let key = hex(credential.digest);
 		if (this.#credentials.has(key)) throw conflict("a Planner credential already has this digest");
 		this.#credentials.set(key, copy(credential));
@@ -33,6 +37,13 @@ export class MemoryPlannerCredentialStore implements PlannerCredentialStore {
 	async find(digest: Uint8Array, now: Date) {
 		let found = this.#credentials.get(hex(digest));
 		return found && found.expiresAt > now ? copy(found) : undefined;
+	}
+	async forDocument(machineId: string, channelId: string, now: Date) {
+		return [...this.#credentials.values()]
+			.filter(value =>
+				value.machineId === machineId && value.channelId === channelId && value.expiresAt > now
+			)
+			.map(copy);
 	}
 	async delete(digest: Uint8Array) {
 		return this.#credentials.delete(hex(digest));

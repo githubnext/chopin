@@ -162,6 +162,95 @@ describe("the GitHub App acting as itself", () => {
 		expect(calls.every(call => call.bearer === "ghs_x")).toBe(true);
 	});
 
+	it("reads a repository as one person may use it, with their own role, and nobody's whose login moved on", async () => {
+		let score = {
+			node_id: "R_score",
+			owner: { login: "octo-org", avatar_url: "https://avatars.test/octo-org" },
+			name: "score",
+			full_name: "octo-org/score",
+			private: true,
+			html_url: "https://github.test/octo-org/score",
+			default_branch: "main",
+		};
+		let { client, calls } = github({
+			"GET /repos/octo-org/score": [200, score],
+			"GET /repos/octo-org/score/collaborators/alice/permission": [200, {
+				permission: "write",
+				user: {
+					login: "alice",
+					node_id: "U_a",
+					permissions: { pull: true, push: true, admin: false },
+				},
+			}],
+			"GET /repos/octo-org/score/collaborators/bob/permission": [200, {
+				permission: "read",
+				user: { login: "bob", node_id: "U_b" },
+			}],
+		});
+		let alice = { login: "alice", nodeId: "U_a" };
+		expect(await client.repositoryFor("ghs_r", "octo-org", "score", alice)).toEqual({
+			id: "R_score",
+			owner: "octo-org",
+			ownerAvatarUrl: "https://avatars.test/octo-org",
+			name: "score",
+			fullName: "octo-org/score",
+			private: true,
+			url: "https://github.test/octo-org/score",
+			defaultBranch: "main",
+			permissions: { pull: true, push: true, admin: false },
+		});
+		expect(
+			(await client.repositoryFor("ghs_r", "octo-org", "score", { login: "bob", nodeId: "U_b" }))
+				?.permissions,
+		).toEqual({ pull: true, push: false, admin: false });
+		// Someone who isn't a collaborator has no role; a login that now names another account, none.
+		expect(
+			(await client.repositoryFor("ghs_r", "octo-org", "score", { login: "eve", nodeId: "U_e" }))
+				?.permissions,
+		).toEqual({ pull: false, push: false, admin: false });
+		expect(
+			await client.repositoryFor("ghs_r", "octo-org", "score", { login: "bob", nodeId: "U_old" }),
+		).toMatchObject({ permissions: { pull: false, push: false, admin: false } });
+		expect(await client.repositoryFor("ghs_r", "octo-org", "hidden", alice)).toBeUndefined();
+		expect(calls.every(call => call.bearer === "ghs_r")).toBe(true);
+	});
+
+	it("asks whether someone is an active member of an organization it may read the members of, and gives its token back", async () => {
+		let { client, calls } = github({
+			"GET /orgs/octo-org/installation": [200, {
+				id: 88,
+				suspended_at: null,
+				permissions: { members: "read", metadata: "read" },
+			}],
+			"POST /app/installations/88/access_tokens": [201, {
+				token: "ghs_members",
+				expires_at: "2026-11-12T13:00:00Z",
+				permissions: { members: "read" },
+			}],
+			"GET /orgs/octo-org/memberships/alice": [200, { state: "active", role: "member" }],
+			"GET /orgs/octo-org/memberships/bob": [200, { state: "pending", role: "member" }],
+			"DELETE /installation/token": [204],
+			"GET /orgs/no-members/installation": [200, {
+				id: 89,
+				suspended_at: null,
+				permissions: { contents: "read" },
+			}],
+		});
+		expect(await client.memberOf("octo-org", "alice")).toBe(true);
+		expect(await client.memberOf("octo-org", "bob")).toBe(false);
+		expect(await client.memberOf("octo-org", "eve")).toBe(false);
+		// Not installed there, or not let read its members: it can't say.
+		expect(await client.memberOf("elsewhere", "alice")).toBeUndefined();
+		expect(await client.memberOf("no-members", "alice")).toBeUndefined();
+		let mint = calls.find(call => call.path === "/app/installations/88/access_tokens");
+		expect(mint?.body).toEqual({ permissions: { members: "read" } });
+		expect(calls.filter(call => call.method === "DELETE").map(call => call.bearer)).toEqual([
+			"ghs_members",
+			"ghs_members",
+			"ghs_members",
+		]);
+	});
+
 	it("gives a token back, and throws what GitHub won't answer", async () => {
 		let { client, calls } = github({
 			"DELETE /installation/token": [204],

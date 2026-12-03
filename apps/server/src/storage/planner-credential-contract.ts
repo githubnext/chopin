@@ -19,7 +19,7 @@ function digest(): Uint8Array {
 }
 
 async function paired(storage: StorageAdapter) {
-	let { channelId } = await userAndChannel(storage);
+	let { channelId, userId } = await userAndChannel(storage);
 	let input = machine(await owner(storage));
 	await storage.machines.create(input);
 	let credential = (expiresAt: Date, overrides: Partial<PlannerCredential> = {}) => ({
@@ -29,7 +29,7 @@ async function paired(storage: StorageAdapter) {
 		expiresAt,
 		...overrides,
 	});
-	return { channelId, machineId: input.id, credential };
+	return { channelId, machineId: input.id, credential, userId };
 }
 
 export function plannerCredentialContract(name: string, factory: StorageFactory) {
@@ -95,6 +95,51 @@ export function plannerCredentialContract(name: string, factory: StorageFactory)
 				expect(await storage.plannerCredentials.deleteForMachine(machineId)).toBe(1);
 				expect(await storage.plannerCredentials.find(c.digest, AT)).toBeUndefined();
 				expect(await storage.plannerCredentials.deleteForMachine(machineId)).toBe(0);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("keeps who a teammate's Planner on the machine is for, and refuses someone it doesn't know", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { credential, userId } = await paired(storage);
+				let guest = credential(later(900), { requester: userId });
+				await storage.plannerCredentials.put(guest);
+				expect(await storage.plannerCredentials.find(guest.digest, AT)).toEqual(guest);
+				let own = credential(later(900));
+				await storage.plannerCredentials.put(own);
+				expect(await storage.plannerCredentials.find(own.digest, AT)).not.toHaveProperty(
+					"requester",
+				);
+				let error = await storage.plannerCredentials.put(
+					credential(later(900), { requester: id("nobody") }),
+				).catch(err => err);
+				expect((error as StorageError).failure).toBe("missing");
+			} finally {
+				await storage.close();
+			}
+		});
+
+		test("lists a machine's unexpired credentials for one document, and no other's", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { channelId, machineId, credential, userId } = await paired(storage);
+				let other = (await userAndChannel(storage)).channelId;
+				let guest = credential(later(900), { requester: userId });
+				let own = credential(later(600));
+				let expired = credential(later(10));
+				let elsewhere = credential(later(900), { channelId: other });
+				for (let stored of [guest, own, expired, elsewhere]) {
+					await storage.plannerCredentials.put(stored);
+				}
+				let listed = await storage.plannerCredentials.forDocument(machineId, channelId, later(10));
+				expect(listed.map(value => value.expiresAt.getTime()).sort()).toEqual(
+					[own, guest].map(value => value.expiresAt.getTime()),
+				);
+				expect(listed.find(value => value.requester)?.requester).toBe(userId);
+				expect(await storage.plannerCredentials.forDocument(id("nobody"), channelId, AT))
+					.toEqual([]);
 			} finally {
 				await storage.close();
 			}

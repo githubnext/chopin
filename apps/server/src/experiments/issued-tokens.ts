@@ -13,6 +13,10 @@ export type IssuedToken = {
 	run?: string;
 	/** The document of that run, when it is a build's. */
 	document?: string;
+	/** The document whose Planner it was for on that machine, when the Planner named it. */
+	planner?: string;
+	/** The requester of that Planner, when it is a teammate's: none for the machine's owner's own. */
+	requester?: string;
 };
 
 export type IssuedTokens = ReturnType<typeof issuedTokens>;
@@ -20,7 +24,8 @@ export type IssuedTokens = ReturnType<typeof issuedTokens>;
 /**
  * The GitHub App installation tokens this process handed paired machines that may still be valid,
  * each revoked at GitHub (with itself) as soon as what it was for is over: its run ended, as a
- * person's Stop, a finished build or a failed one ends it, or its machine was revoked. A revocation
+ * person's Stop, a finished build or a failed one ends it, its Planner left the machine, or its
+ * machine was revoked. A revocation
  * GitHub doesn't answer is tried again until the token expires. Tokens are kept in memory only:
  * one that outlives a restart lapses within the hour GitHub gives it, which is better than keeping
  * tokens where anything reading storage could use them.
@@ -58,10 +63,22 @@ export function issuedTokens(options: {
 	};
 	let ended = (run: string) => revokeAll(item => item.run === run);
 	let machineRevoked = (machineId: string) => revokeAll(item => item.machineId === machineId);
+	let plannerEnded = (machineId: string, documentId: string) =>
+		revokeAll(item => item.machineId === machineId && item.planner === documentId);
 	return {
-		/** Keeps a token just minted, at once, so an end that comes after it finds it. */
+		/**
+		 * Keeps a token just minted, at once, so an end that comes after it finds it. A Planner's token
+		 * for another requester than the one before on that machine revokes that one's: a Planner holds
+		 * only one requester's tokens on a machine at a time, its current requester's.
+		 */
 		add(item: IssuedToken) {
 			prune();
+			if (item.planner !== undefined) {
+				revokeAll(other =>
+					other.machineId === item.machineId && other.planner === item.planner
+					&& other.requester !== item.requester
+				);
+			}
 			held.set(item.token, item);
 		},
 		/** Revokes one token now, as one minted for a run that ended meanwhile. */
@@ -73,6 +90,8 @@ export function issuedTokens(options: {
 		ended,
 		/** Revokes every token issued to a machine that was revoked, its Planner's too. */
 		machineRevoked,
+		/** Revokes every token issued to a document's Planner on a machine it has left. */
+		plannerEnded,
 		/**
 		 * Asks whether each run tokens were issued for, of `document` when it is named, is still live,
 		 * and revokes the tokens of each that is not. Without `document`, also asks whether each

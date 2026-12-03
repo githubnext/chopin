@@ -213,6 +213,9 @@ const MIGRATIONS = [{
 	// No data step: a document's rows are written with its next sidecar, and read only once they are.
 	id: "062_chat_entries",
 	path: join(import.meta.dir, "migrations/062_chat_entries.sql"),
+}, {
+	id: "063_planner_credential_requester",
+	path: join(import.meta.dir, "migrations/063_planner_credential_requester.sql"),
 }] satisfies Migration[];
 
 /** Navigation shipped as 002 before document slugs claimed that number on main. */

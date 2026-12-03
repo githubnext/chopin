@@ -43,9 +43,11 @@ import {
 	startingMessage,
 } from "./attachments";
 import { MachinePlanners } from "./machine-planners";
+import { GUEST_PLANNER_OUTDATED } from "../../ai/payer";
 import { createDocument } from "../../mcp/hosted";
 import { createNewDocument } from "../../agent/new-documents";
 
+import type { GitHubApp } from "../../github/app";
 import type { RepositoryPage } from "../../github/client";
 import type { RemotePlanner } from "./registry";
 import type { AuthenticatedSession } from "../../auth/session";
@@ -72,7 +74,14 @@ async function dispatchServer(
 	 * `planners: false` is a server that runs no Planner on machines, as with AGENT=off; `ai` one that
 	 * hands Planner sessions launches on people's AI accounts.
 	 */
-	{ planners: runsPlanners = true, ai = false }: { planners?: boolean; ai?: boolean } = {},
+	{ planners: runsPlanners = true, ai = false, sharedSetup, app }: {
+		planners?: boolean;
+		ai?: boolean;
+		/** False: links that take no AI launches don't share their machine's setup, as a deployment's. */
+		sharedSetup?: false;
+		/** The GitHub App launches' tokens are minted with. */
+		app?: GitHubApp;
+	} = {},
 ) {
 	let linked = await linkAuth();
 	let { auth, storage, sessions, cookies, channel } = linked;
@@ -107,7 +116,15 @@ async function dispatchServer(
 			github: auth.github,
 			config: auth.config,
 		});
-		server = linkServer(auth, 2_000, undefined, 300, undefined, planners);
+		server = linkServer(
+			auth,
+			2_000,
+			undefined,
+			300,
+			undefined,
+			planners,
+			sharedSetup === false ? { sharedSetup } : {},
+		);
 		cleanups.push(server.stop);
 		router = new Router();
 		runtime = registerExperimentRoutes(
@@ -119,6 +136,7 @@ async function dispatchServer(
 				context: async () => ({ source: "# Context", revision: 0 }),
 				...runsPlanners ? { planners } : {},
 				...ai ? { ai: () => ({}) as never } : {},
+				...app ? { app } : {},
 				attachments: () => server.attachments,
 				documentOpen: id => open.has(id),
 				plannerStatus: id => announced.push(id),
@@ -140,6 +158,10 @@ async function dispatchServer(
 		server.attachments.onChange(channelId => runtime.plannerChanged(channelId));
 	}
 	start();
+	// As main.ts wires them: a login that ends releases what it holds, and a teammate's Planner held
+	// through a login delegated from a requester's sign-in ends with their last one.
+	linked.revocations.add(id => server.attachments.sessionRevoked(id));
+	linked.revocations.add(id => planners.signInEnded(id));
 	/** The server process ends and another starts: every machine connects again, as its connector does. */
 	async function restart() {
 		await server.stop();
@@ -366,6 +388,47 @@ async function dispatchServer(
 		visit,
 		url,
 	};
+}
+
+/**
+ * Chopin's GitHub App, installed on octo-org/score: it mints one token at a time, says everyone but
+ * the viewer can push there, and reads the repository as each person may.
+ */
+function teamApp() {
+	let minted: string[] = [];
+	let revoked: string[] = [];
+	let app: GitHubApp = {
+		installation: async (owner, name) =>
+			`${owner}/${name}` === "octo-org/score"
+				? {
+					id: "7",
+					suspended: false,
+					permissions: { contents: "write", pull_requests: "write", metadata: "read" },
+				}
+				: undefined,
+		token: async (_installation, _name, permissions) => {
+			minted.push(`ghs_${minted.length + 1}`);
+			return { token: minted.at(-1)!, expiresAt: Date.now() + 3_600_000, permissions };
+		},
+		revoke: async token => void revoked.push(token),
+		account: async (_token, login) =>
+			login.endsWith("[bot]")
+				? { login, id: 900, nodeId: "BOT" }
+				: { login, id: 1, nodeId: `U_${login}` },
+		canPush: async (_token, _owner, _name, login) => login !== "viewer",
+		repositoryFor: async (_token, owner, name, person) => ({
+			id: "R_score",
+			owner,
+			name,
+			fullName: `${owner}/${name}`,
+			private: true,
+			url: `https://github.test/${owner}/${name}`,
+			defaultBranch: "main",
+			permissions: { pull: true, push: person.login !== "viewer", admin: false },
+		}),
+		memberOf: async () => undefined,
+	};
+	return { app, minted, revoked };
 }
 
 /** The status an agent connection's upgrade gets with `credential`: 101 when it opens. */
@@ -1728,8 +1791,8 @@ describe("a document on Default machine", () => {
 });
 
 describe("a teammate's machine shared with teammates", () => {
-	it("runs the Planner of a document whose creator has no machine, as its owner", async () => {
-		let { machine, share, visit, choice, channel, runtime, url } = await dispatchServer();
+	it("runs the Planner of a document whose creator has no machine, for its creator, never as its owner", async () => {
+		let { machine, share, visit, choice, channel, runtime, server, url } = await dispatchServer();
 		// The creator's own machine can't run Planners, so it doesn't count as theirs here.
 		let plain = await machine("member", "U_member", "plain", { plannerCommand: false });
 		let box = await machine("rival", "U_rival", "build-box");
@@ -1751,8 +1814,126 @@ describe("a teammate's machine shared with teammates", () => {
 
 		let link = await box.backend();
 		await link.next("attached");
+		// A teammate's Planner on the machine is its requester's: the creator holds it, not rival.
+		expect(server.attachments.holder(channel.id)).toBe("member");
 		expect((await choice("member")).planner)
-			.toEqual({ state: "held", login: "rival", machine: null });
+			.toEqual({ state: "attached", login: "member", machine: null });
+	});
+
+	it("starts a teammate's Planner only while its requester is signed in to Chopin, as a guest launch", async () => {
+		let { machine, share, visit, channel, send, signOut } = await dispatchServer();
+		let box = await machine("rival", "U_rival", "build-box");
+		await share("rival", box.id);
+		await visit();
+		expect(await box.poll([])).toMatchObject({ kind: "planners" });
+		let ask = () =>
+			send("/api/connector/planner", {
+				bearer: box.token,
+				headers: CONNECTOR,
+				body: { document: channel.id },
+			});
+		// The connector runs it apart from everything of rival's.
+		expect(await (await ask()).json()).toMatchObject({ guest: true });
+		// Without member's own sign-in there is nothing to hold it with, and rival's is never used.
+		await signOut("member");
+		let refused = await ask();
+		expect(refused.status).toBe(409);
+		expect(await refused.json()).toEqual({
+			error: "requester-sign-in-required",
+			message: "@member isn't signed in to Chopin now, so their Planner can't run on this machine.",
+		});
+	});
+
+	it("gives a teammate's Planner tokens for its requester while it runs there, and none once it is withdrawn", async () => {
+		let { app, minted, revoked } = teamApp();
+		let { machine, share, visit, channel, send } = await dispatchServer({ app });
+		let box = await machine("rival", "U_rival", "build-box");
+		await share("rival", box.id);
+		await visit();
+		expect(await box.poll([])).toMatchObject({ kind: "planners" });
+		await box.credential();
+		let token = () =>
+			send("/api/connector/github-token", {
+				bearer: box.token,
+				headers: CONNECTOR,
+				body: { repository: "octo-org/score", purpose: "planner", document: channel.id },
+			});
+		expect(await (await token()).json()).toMatchObject({
+			token: "ghs_1",
+			starter: { login: "member" },
+		});
+		// rival stops sharing: build-box no longer runs it. A renewal racing its stop gets no token,
+		// and none of rival's in member's place.
+		expect(await share("rival", box.id, false)).toBe(200);
+		expect(await box.poll([channel.id])).toMatchObject({ planners: [] });
+		let renewed = await token();
+		expect(renewed.status).toBe(409);
+		expect(await renewed.json()).toMatchObject({ error: "run-unknown" });
+		// Nor does its connector get a credential for it as rival's own Planner meanwhile.
+		let credential = await send("/api/connector/planner", {
+			bearer: box.token,
+			headers: CONNECTOR,
+			body: { document: channel.id },
+		});
+		expect(credential.status).toBe(409);
+		expect(await credential.json()).toMatchObject({ error: "run-unknown" });
+		expect(minted).toEqual(["ghs_1"]);
+		for (let deadline = Date.now() + 2_000; !revoked.includes("ghs_1");) {
+			expect(Date.now()).toBeLessThan(deadline);
+			await Bun.sleep(20);
+		}
+	});
+
+	it("gives no credential for a teammate's Planner withdrawn before its connector asked for one, rival's least of all", async () => {
+		let { machine, share, visit, channel, send } = await dispatchServer();
+		let box = await machine("rival", "U_rival", "build-box");
+		await share("rival", box.id);
+		await visit();
+		expect(await box.poll([])).toMatchObject({ kind: "planners" });
+		// rival stops sharing before the connector's first credential request lands.
+		expect(await share("rival", box.id, false)).toBe(200);
+		expect(await box.poll([channel.id])).toMatchObject({ planners: [] });
+		let asked = await send("/api/connector/planner", {
+			bearer: box.token,
+			headers: CONNECTOR,
+			body: { document: channel.id },
+		});
+		expect(asked.status).toBe(409);
+		expect(await asked.json()).toMatchObject({ error: "run-unknown" });
+	});
+
+	it("ends a teammate's Planner with its requester's last sign-in, rather than hold their token", async () => {
+		let { machine, share, visit, channel, server, signOut, storage, sessions } =
+			await dispatchServer();
+		let box = await machine("rival", "U_rival", "build-box");
+		await share("rival", box.id);
+		await visit();
+		expect(await box.poll([])).toMatchObject({ kind: "planners" });
+		let link = await box.backend();
+		await link.next("attached");
+		expect(server.attachments.holding(channel.id)?.userId).toBe("U_member");
+		// The login member's Planner is held through, delegated from member's own sign-in.
+		let login = (await storage.channels.readAgent(channel.id, new Date()))?.agent?.ownerSessionId;
+		expect(login && sessions.isLive(login)).toBe(true);
+		await signOut("member");
+		expect(await link.next("refused")).toMatchObject({ code: expect.any(String) });
+		expect(sessions.isLive(login!)).toBe(false);
+		expect(server.attachments.holder(channel.id)).toBeUndefined();
+	});
+
+	it("never lets a teammate's Planner run on its machine's own AI setup", async () => {
+		let { machine, share, visit, server, channel } = await dispatchServer({ sharedSetup: false });
+		let box = await machine("rival", "U_rival", "build-box");
+		await share("rival", box.id);
+		await visit();
+		expect(await box.poll([])).toMatchObject({ kind: "planners" });
+		// A client that takes no launches would run every turn on rival's models or keys.
+		let link = await box.backend();
+		expect(await link.next("refused")).toMatchObject({
+			code: "unsupported-version",
+			message: GUEST_PLANNER_OUTDATED,
+		});
+		expect(server.attachments.holder(channel.id)).toBeUndefined();
 	});
 
 	it("takes a machine shared as it pairs, and finds it for a document opened before it connected", async () => {
@@ -1890,7 +2071,7 @@ describe("a teammate's machine shared with teammates", () => {
 		expect(await stillRuns()).toBe(true);
 		expect(await finishing()).toBe(1);
 		expect((await choice("member")).planner)
-			.toEqual({ state: "held", login: "rival", machine: null });
+			.toEqual({ state: "attached", login: "member", machine: null });
 
 		await room.answer(card!.id, [0]);
 		expect(await link.next("input-result")).toMatchObject({ status: "answered", value: true });
@@ -2689,13 +2870,13 @@ describe("a teammate's shared machine, in a document's machine menu", () => {
 describe("choosing a teammate's shared machine for a document", () => {
 	/** guest's shared build-box, with no checkout, for a document member created and rival edits. */
 	async function chosen() {
-		let dispatch = await dispatchServer();
+		let dispatch = await dispatchServer({ app: teamApp().app });
 		let box = await dispatch.machine("guest", "U_guest", "build-box", { bare: true, shared: true });
 		let path = `/api/documents/${dispatch.channel.id}/machine`;
 		return { ...dispatch, box, path };
 	}
 
-	it("lets anyone who can edit the document choose it, and runs the Planner there, as its owner", async () => {
+	it("lets anyone who can edit the document choose it, and runs the Planner there for them, never as its owner", async () => {
 		let { choose, choice, box, channel, server, url } = await chosen();
 		// rival neither created the document nor owns the machine.
 		let picked = await choose("rival", box.id);
@@ -2704,10 +2885,10 @@ describe("choosing a teammate's shared machine for a document", () => {
 		expect(await box.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
 		let link = await box.backend();
 		await link.next("attached");
-		expect(server.attachments.holder(channel.id)).toBe("guest");
+		expect(server.attachments.holder(channel.id)).toBe("rival");
 		expect((await choice("rival")).choice).toBe(box.id);
 		expect((await choice("rival")).planner)
-			.toEqual({ state: "held", login: "guest", machine: null });
+			.toEqual({ state: "attached", login: "rival", machine: null });
 	});
 
 	it("lets the document's creator choose it, and runs the Planner there", async () => {
@@ -2877,7 +3058,7 @@ describe("choosing a teammate's shared machine for a document", () => {
 	});
 
 	it("offers a teammate's investigation as a guest launch, and nothing once its machine drains", async () => {
-		let { machine, choose, send, channel } = await dispatchServer();
+		let { machine, choose, send, channel } = await dispatchServer({ app: teamApp().app });
 		let headers: Record<string, string> = {};
 		let box = await machine("guest", "U_guest", "build-box", { bare: true, shared: true, headers });
 		await choose("member", box.id);
@@ -3167,7 +3348,7 @@ describe("an editor's choice of a teammate's shared machine, on a document on De
 			.toEqual({ state: "starting", login: "guest", machine: box.id });
 		let theirs = await box.backend();
 		await theirs.next("attached");
-		expect(server.attachments.holder(channel.id)).toBe("guest");
+		expect(server.attachments.holder(channel.id)).toBe("rival");
 		expect((await choice("rival")).choice).toBe(box.id);
 	});
 

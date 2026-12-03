@@ -99,6 +99,13 @@ export function plannerOutdatedFor(handle: string): string {
 }
 
 /**
+ * A teammate's Planner refused on a machine whose Planner client can't run each turn on that turn's
+ * own person's AI accounts (`turn-launches`): it would run them on the machine's own setup.
+ */
+export const GUEST_PLANNER_OUTDATED =
+	`This machine's ${PLANNER_NAME} needs an update to run a teammate's document on each person's own AI accounts, so it didn't start there.`;
+
+/**
  * A turn refused under `HARNESS=copilot-sdk` because its payer has no login in this process: their
  * GitHub sign-in is what its Copilot calls run on.
  */

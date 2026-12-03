@@ -45,6 +45,64 @@ test("a revoked machine's tokens are all revoked, its Planner's too", async () =
 	expect(revoked.sort()).toEqual(["ghs_planner", "ghs_run"]);
 });
 
+test("a Planner leaving its machine revokes the tokens issued to it there, and no other launch's", async () => {
+	let { tokens, revoked } = registry();
+	tokens.add({ token: "ghs_p1", expiresAt: hour(), machineId: "M_1", planner: "D_1" });
+	tokens.add({ token: "ghs_p1_again", expiresAt: hour(), machineId: "M_1", planner: "D_1" });
+	tokens.add({ token: "ghs_p2", expiresAt: hour(), machineId: "M_1", planner: "D_2" });
+	tokens.add({ token: "ghs_elsewhere", expiresAt: hour(), machineId: "M_2", planner: "D_1" });
+	tokens.add({
+		token: "ghs_build",
+		expiresAt: hour(),
+		machineId: "M_1",
+		run: "A",
+		document: "D_1",
+	});
+	tokens.plannerEnded("M_1", "D_1");
+	await Bun.sleep(10);
+	expect(revoked.sort()).toEqual(["ghs_p1", "ghs_p1_again"]);
+});
+
+test("a Planner's token for a new requester revokes the one before's, on that machine only", async () => {
+	let { tokens, revoked } = registry();
+	tokens.add({
+		token: "ghs_alice",
+		expiresAt: hour(),
+		machineId: "M_1",
+		planner: "D_1",
+		requester: "alice",
+	});
+	tokens.add({
+		token: "ghs_alice_2",
+		expiresAt: hour(),
+		machineId: "M_1",
+		planner: "D_1",
+		requester: "alice",
+	});
+	tokens.add({
+		token: "ghs_other",
+		expiresAt: hour(),
+		machineId: "M_2",
+		planner: "D_1",
+		requester: "alice",
+	});
+	await Bun.sleep(10);
+	expect(revoked).toEqual([]);
+	tokens.add({
+		token: "ghs_bob",
+		expiresAt: hour(),
+		machineId: "M_1",
+		planner: "D_1",
+		requester: "bob",
+	});
+	await Bun.sleep(10);
+	expect(revoked.sort()).toEqual(["ghs_alice", "ghs_alice_2"]);
+	// The machine's owner's own Planner of it is another requester too.
+	tokens.add({ token: "ghs_owner", expiresAt: hour(), machineId: "M_1", planner: "D_1" });
+	await Bun.sleep(10);
+	expect(revoked).toContain("ghs_bob");
+});
+
 test("a revocation GitHub doesn't answer is tried again until it lands, and an expired token is left to lapse", async () => {
 	let { tokens, revoked, attempts } = registry(new Set(), 3);
 	tokens.add({ token: "ghs_valid", expiresAt: hour(), machineId: "M_1", run: "A" });

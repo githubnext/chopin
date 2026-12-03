@@ -33,7 +33,7 @@ export type McpLaunch =
 		documentId: string;
 		/** The SHA-256 of the Planner credential it was minted from, in base64url. */
 		credential: string;
-		/** Who it acts as: the machine's owner. */
+		/** Who it acts as: the machine's owner, or the requester of a teammate's Planner there. */
 		userId: string;
 		expiresAt: number;
 	}
@@ -114,7 +114,7 @@ export type McpTokenSources = {
 	now(): number;
 	/** The stored Planner credential with this digest while it is unexpired. */
 	plannerCredential(digest: Uint8Array): Promise<
-		{ machineId: string; channelId: string; expiresAt: Date } | undefined
+		{ machineId: string; channelId: string; expiresAt: Date; requester?: string } | undefined
 	>;
 	/** The run a run credential this server issued names, and the machine it was issued to. */
 	runCredential(
@@ -129,7 +129,8 @@ export type McpTokenSources = {
 /**
  * An MCP token for the launch a paired machine's own credential is for: `planner`, a Planner
  * credential issued to this machine, or `run`, a run credential of a run Chopin has on it now.
- * A Planner's token lasts as long as its credential; a run's an hour.
+ * A Planner's token lasts as long as its credential, and acts as the person the credential was
+ * issued for (a teammate's Planner's requester) or else the machine's owner; a run's lasts an hour.
  */
 export async function mintMcpToken(
 	sources: McpTokenSources,
@@ -149,7 +150,7 @@ export async function mintMcpToken(
 			machineId: machine.id,
 			documentId: issued.channelId,
 			credential: Buffer.from(digest).toString("base64url"),
-			userId: machine.userId,
+			userId: issued.requester ?? machine.userId,
 			expiresAt,
 		});
 		return { token, expiresAt };
