@@ -585,7 +585,14 @@ export default function DocumentWorkspaceHost(
 		)
 		: route.page === "child" && presentation === "open"
 		? error
-			? <Failure error={error} onRetry={retryFailure} />
+			? (
+				// The failure is loaded only when one happens. Without a boundary of its own it would
+				// suspend the parent's, hiding the parent's editor and putting its root back, which
+				// draws every block again and loses an edit still pending at that moment.
+				<Suspense fallback={<Loading label="Opening child document…" />}>
+					<Failure error={error} onRetry={retryFailure} />
+				</Suspense>
+			)
 			: <Loading label="Opening child document…" />
 		: undefined;
 	let layer = (

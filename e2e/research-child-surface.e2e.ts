@@ -941,6 +941,13 @@ test("a child load failure preserves its mounted parent through back and retry",
 	await join("ana");
 	let parent = page.locator(`[data-workspace-room="${room}"]`);
 	await parent.evaluate(element => element.setAttribute("data-mount-token", "preserved"));
+	// The parent's blocks, as its editor drew them: putting the editor's root back draws them anew.
+	let blocks = parent.locator(".plan-content").first().locator(":scope > *");
+	let drawn = await blocks.evaluateAll(elements => {
+		for (let element of elements) element.setAttribute("data-drawn-before", "");
+		return elements.length;
+	});
+	expect(drawn).toBeGreaterThan(30);
 	let attempts = 0;
 	await page.route(
 		`**/api/repositories/octo-org/score/documents/${child.slug}`,
@@ -963,6 +970,8 @@ test("a child load failure preserves its mounted parent through back and retry",
 	let surface = page.locator(".anchored-child-card");
 	await expect(surface).toContainText("Couldn't open this document");
 	await expect(parent).toHaveAttribute("data-mount-token", "preserved");
+	// The failure's own first load did not hide the parent's editor and draw its blocks again.
+	await expect(parent.locator(".plan-content [data-drawn-before]")).toHaveCount(drawn);
 	await expect(rootSheet(page, room).locator('[data-document-view="plan"]'))
 		.toHaveAttribute("inert", "");
 	await returnToRoot(page, room);
