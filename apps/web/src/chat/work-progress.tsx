@@ -5,7 +5,7 @@ import { AgentHandoff } from "@/components/assistant-ui/elements/agent-handoff";
 import { summarize, toolGlyph, waitingCards, waitingPrompts, waitingText } from "./model";
 import { AppAttachment, SpeakerTag } from "./speaker";
 import { plannerResearchHandoff, toolSpeaker, toolState } from "./speakers";
-import { useRunningDrawn } from "./steady-work";
+import { useCallStarts, useRunningDrawn } from "./steady-work";
 import { TOOL_ICONS, WorkSummary } from "./work-summary";
 import {
 	Trace,
@@ -40,12 +40,18 @@ function isOpen(value: Questionnaire): boolean {
 }
 
 function ToolCall(
-	{ active, disconnected, tool }: { active: boolean; disconnected: boolean; tool: Chat.Activity },
+	{ active, disconnected, since, tool }: {
+		active: boolean;
+		disconnected: boolean;
+		/** Since when the call has been seen running, kept while its line is folded away. */
+		since?: number;
+		tool: Chat.Activity;
+	},
 ) {
 	let hasDetails = tool.args !== undefined || tool.result !== undefined || tool.error !== undefined;
 	let { detail, status, toolStatus } = toolState(tool, { active, disconnected });
 	// A quick call is drawn straight as what it came to, so a burst of them never flashes a scribble.
-	let running = useRunningDrawn(status === "Running");
+	let running = useRunningDrawn(status === "Running" ? since : undefined);
 	let glyph = toolGlyph(tool.name);
 	let Icon = TOOL_ICONS[glyph];
 	// A tool speaks in its line as an app does in its row: its name, then the tag that says it is one.
@@ -137,6 +143,11 @@ export function WorkProgress(
 	);
 	let first = waiting?.ids[0];
 	let summary = summarize(tools, active || disconnected);
+	let starts = useCallStarts(
+		active && !disconnected
+			? tools.flatMap(tool => tool.status === "running" ? [tool.id] : [])
+			: [],
+	);
 	let handoff = plannerResearchHandoff(tools);
 	if (!active && !disconnected && !tools.length) return null;
 
@@ -194,6 +205,7 @@ export function WorkProgress(
 											active={active}
 											disconnected={disconnected}
 											key={tool.id}
+											since={starts.get(tool.id)}
 											tool={tool}
 										/>
 									))}
