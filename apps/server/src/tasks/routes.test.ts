@@ -978,6 +978,8 @@ test("a paired workspace claims a browser build once and reports through run-sco
 	let claim = await tool(context, connection.token, "claim_implementation_build", { id: built.id });
 	expect(claim.build.id).toBe(built.id);
 	expect(claim.live).toBe(false);
+	// The owner's own build is no guest.
+	expect(claim.guest).toBeUndefined();
 	// A claim whose answer was lost comes again: it gets the same claim, not a second run.
 	expect(await tool(context, connection.token, "claim_implementation_build", { id: built.id }))
 		.toEqual(claim);
@@ -4334,6 +4336,8 @@ test("Build goes to the teammate's shared machine the person chose, and runs the
 			user: "U_test",
 			machineOwner: "U_other",
 		});
+		// Not the owner's build, so its connector runs it apart from everything of the owner's.
+		expect(claim.guest).toBe(true);
 		expect(
 			(await tool(context, theirs.token, "report_implementation_build", {
 				id: built.id,

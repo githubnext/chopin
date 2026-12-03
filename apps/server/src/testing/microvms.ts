@@ -1,12 +1,17 @@
 import {
+	CONNECTOR_GUESTS_HEADER,
 	CONNECTOR_SANDBOX_HEADER,
 	CONNECTOR_SANDBOX_HYPERVISOR_HEADER,
 } from "@chopin/protocol/connector";
 
-/** What a connector whose agents each run in an NVX microVM says as it connects. */
+/**
+ * What a current connector says as it connects: its agents each run in an NVX microVM, and it runs
+ * a teammate's launch apart from everything of its owner's.
+ */
 export const MICROVMS = {
 	[CONNECTOR_SANDBOX_HEADER]: "nvx",
 	[CONNECTOR_SANDBOX_HYPERVISOR_HEADER]: "kvm",
+	[CONNECTOR_GUESTS_HEADER]: "1",
 };
 
 /** What a connector whose agents each run in a Windows session of their own says as it connects. */

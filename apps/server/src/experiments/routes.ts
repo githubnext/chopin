@@ -25,6 +25,8 @@ import {
 	BUILDS_MAX,
 	CONNECTOR_AGENT_HEADER,
 	CONNECTOR_AGENT_VERSION_HEADER,
+	CONNECTOR_DRAINING_HEADER,
+	CONNECTOR_GUESTS_HEADER,
 	CONNECTOR_HOST_HEADER,
 	CONNECTOR_PLANNER_COMMAND_HEADER,
 	CONNECTOR_PLANNER_HEADER,
@@ -71,6 +73,7 @@ import {
 	NVX_PROTOCOL,
 	NVX_RELEASE,
 	serves,
+	takesGuests,
 } from "./connections";
 import { launchGitHubToken, machineGitHubToken } from "./machine-github";
 import type { GitHubIdentity, LaunchRun } from "./machine-github";
@@ -147,6 +150,11 @@ type Options = {
 	plannerStatus?: (documentId: string) => void;
 };
 
+/** Whom an investigation runs for: whoever pressed Run, else whoever asked for it. */
+export function requesterOf(value: Pick<Investigation, "input" | "requester">) {
+	return value.input?.authorizer ?? value.requester;
+}
+
 /** What a person is told when the machine they chose for a document cannot take its work. */
 export function offlineMessage(label = "The machine you chose") {
 	return `${label} is offline. Start chopin connect on it, or choose another machine.`;
@@ -160,6 +168,17 @@ export function offlineMessage(label = "The machine you chose") {
 export function unavailableMessage(label: string) {
 	return `${label} no longer takes this work: its owner stopped sharing it or can't push to this `
 		+ "repository. Choose another machine.";
+}
+
+/**
+ * What a person is told when the teammate's shared machine they chose is connected but takes no
+ * teammate's work now: its chopin is older than guest launches, or it is draining.
+ */
+export function guestsRefusedMessage(label: string, draining: boolean) {
+	return draining
+		? `${label} is finishing its work and takes nothing new now. Choose another machine.`
+		: `${label} needs a newer chopin to run teammates' work apart from its owner's. Ask its owner `
+			+ "to update it, or choose another machine.";
 }
 
 /** What a person is told while their machine choices cannot be read; their work is refused. */
@@ -194,6 +213,8 @@ function aboutMachine(request: Request): About {
 		service: header(CONNECTOR_SERVICE_HEADER) === "1",
 		planner: header(CONNECTOR_PLANNER_HEADER) === "1",
 		plannerCommand: header(CONNECTOR_PLANNER_COMMAND_HEADER) === "1",
+		...(header(CONNECTOR_GUESTS_HEADER) === "1" ? { guests: true } : {}),
+		...(header(CONNECTOR_DRAINING_HEADER) === "1" ? { draining: true } : {}),
 		...(agent.success ? { agent: agent.data } : {}),
 		...(sandbox ? { sandbox } : {}),
 		...(storeProblem ? { storeProblem } : {}),
@@ -727,11 +748,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/**
 	 * Whether a connection may take `person`'s work on a document now: one of their own machines,
 	 * or the teammate's shared machine they chose, or made their favorite where they chose none,
-	 * while its owner still shares it and can push.
+	 * while its owner still shares it and can push and its connector takes guest launches.
 	 */
 	async function mayTake(connection: Connection, person: string, documentId: string) {
 		if (connection.owner === person) return true;
-		return !!connection.shared
+		return !!connection.shared && takesGuests(connection)
 			&& (connections.chosen(documentId, person) ?? connections.favorite(person))
 				=== connection.machineId
 			&& await sharedReaches(connection.machineId, documentId);
@@ -776,7 +797,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let chosen = connections.chosen(documentId, owner);
 		if (!chosen) fail("no-workspace");
 		let machine = await auth.storage.machines.get(chosen);
-		if (machine && machine.userId !== owner && connections.machine(machine.id).length) {
+		let live = machine ? connections.machine(machine.id) : [];
+		if (machine && machine.userId !== owner && live.length) {
+			if (machine.shared && !live.some(takesGuests)) {
+				fail(
+					"machine-unavailable",
+					guestsRefusedMessage(machine.label, live.some(value => value.about?.draining)),
+				);
+			}
 			fail("machine-unavailable", unavailableMessage(machine.label));
 		}
 		fail("machine-offline", offlineMessage(machine?.label));
@@ -921,15 +949,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/**
 	 * Whether a machine can run a document's Planner for `user` (its creator unless said): their
-	 * own, one shared with them, or one that stopped being shared while finishing this document's
-	 * work.
+	 * own, one shared with them whose connector takes guest launches, or one that stopped being
+	 * shared while finishing this document's work.
 	 */
 	function readyFor(machineId: string, channel: ChannelRecord, user = channel.createdBy) {
 		let finishes = !!finishing.get(machineId)?.documents.has(channel.id);
 		return connections.machine(machineId).some(value =>
 			serves(value, channel.repositoryId) && runsPlanners(value)
 			&& (value.owner === user || finishes
-				|| !!value.shared && !!reach.get(reachKey(machineId, channel.repositoryId))?.ok)
+				|| !!value.shared && takesGuests(value)
+					&& !!reach.get(reachKey(machineId, channel.repositoryId))?.ok)
 		);
 	}
 	/**
@@ -3355,6 +3384,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			connections.resized(connection.id);
 		});
 	}
+	/**
+	 * Its connector started draining, which it says on every request until it restarts: from then on
+	 * the machine takes nothing new, and what it was given but hasn't claimed goes back in line.
+	 */
+	async function reportedDraining(connection: Connection, request: Request) {
+		let draining = request.headers.get(CONNECTOR_DRAINING_HEADER) === "1";
+		if (draining === !!connection.about?.draining) return;
+		await connections.admitting(connection.machineId, async () => {
+			let { draining: _was, ...about } = connection.about ?? {};
+			connection.about = draining ? { ...about, draining: true } : about;
+			connections.resized(connection.id);
+		});
+	}
 	async function disconnect(connection: Connection) {
 		connections.revoke(connection.id);
 		await interrupt(connection);
@@ -3595,7 +3637,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let { connection, grant, caller, machine, wakes } = await connector(token);
 		// A run token is the coding agent's, which its guest can read: only the connector's own
 		// requests say what the machine has and applies.
-		if (!grant.run) await reportedResources(connection, request);
+		if (!grant.run) {
+			await reportedResources(connection, request);
+			await reportedDraining(connection, request);
+		}
 		let implementation = options.implementations?.();
 		let implementationRun = grant.run?.kind === "implementation" || grant.run?.kind === "rebuild";
 		let spikeRun = !!grant.run && !implementationRun
@@ -3810,6 +3855,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						generation: claimed.generation,
 						...(claimed.spike ? { spike: true, passage: claimed.spike.passage } : {}),
 						...(channel.title ? { title: channel.title } : {}),
+						// Started by someone other than the machine's owner: its connector runs it apart from
+						// everything of the owner's.
+						...(requesterOf(claimed) !== connection.owner ? { guest: true } : {}),
 						runToken: connections.runToken(
 							connection.id,
 							claimed.documentId,
