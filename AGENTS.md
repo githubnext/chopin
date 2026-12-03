@@ -295,6 +295,7 @@ Hover highlights all related blocks; click scrolls to the first and pins briefly
 - Include both MDXEditor's and Lexical's selected-cell classes when styling tables.
 - Use explicit CSS `transform` on fixed overlays when composing two axes (Tailwind transform utilities can overwrite each other).
 - Test geometry and scroll behavior in Playwright, not synthetic DOMs. Guard rapid route transitions with stable request IDs and discard stale responses.
+- A Chat message that streams is parsed in parts (`chat/streamed-blocks.ts`): each finished top-level block once, and only the block being written as text arrives. It is cut only where micromark reads the next block exactly as at the start of a text, which is narrower than CommonMark (after indented code it reads `7) x` as text), and not at all when a link definition or a picture makes blocks read together. A new remark plugin that reads across top-level blocks, or a parser upgrade, must keep `streamed-blocks.test.tsx` passing: it draws every prefix of generated streams both ways and compares them.
 
 ### Deployment and tests
 

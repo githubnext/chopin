@@ -372,7 +372,7 @@
 	},
 	{
 		"file": "apps/web/src/chat/markdown.tsx",
-		"reason": "Component forwards or combines caller class names; static call-site classes are scanned. Runtime/cross-module values require review at this exact component boundary.",
+		"reason": "Component forwards or combines caller class names; static call-site classes are scanned. MessageMarkdown hands its own props to MessageMarkdownText unchanged. Runtime/cross-module values require review at this exact component boundary.",
 		"cases": [
 			[
 				"dynamic",
@@ -385,7 +385,14 @@
 				"dynamic",
 				"class",
 				"[\"chat-markdown\", className].filter(Boolean)",
-				"class > MessageMarkdown > MessageMarkdown > body > <MarkdownText>",
+				"class > MessageMarkdownText > body > <MarkdownText>",
+				1
+			],
+			[
+				"dynamic",
+				"*",
+				"props",
+				"unresolved JSX props > MessageMarkdown > MessageMarkdown > <MessageMarkdownText>",
 				1
 			],
 			[
@@ -403,7 +410,7 @@
 				1
 			]
 		],
-		"sourceHash": "2b84961aa4bf74a8bceedbf0f56bff2722bada832daf00f79c609e975fd47923"
+		"sourceHash": "4ac7607eb49f4795a98957ff828a7c65db92125b181efd1c47902a8e188fd451"
 	},
 	{
 		"file": "apps/web/src/chat/assistant-ui/markdown-primitive.tsx",
@@ -536,7 +543,7 @@
 				1
 			]
 		],
-		"sourceHash": "17854ba1f1e12e412b0b653635d84ac5e995d43a8ea61c01b29f29456da49371"
+		"sourceHash": "0cac4479a455b1699fb6d36ae47340f9d0f4020250e4e750d17d8ad8fcd4929c"
 	},
 	{
 		"file": "apps/web/src/chat/assistant-ui/lucide.tsx",

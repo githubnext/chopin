@@ -9,6 +9,7 @@
  */
 
 import {
+	cloneElement,
 	createContext,
 	isValidElement,
 	memo,
@@ -25,6 +26,7 @@ import type {
 	ComponentType,
 	ElementType,
 	FC,
+	ReactElement,
 	ReactNode,
 } from "react";
 import type { ExtraProps, Options } from "react-markdown";
@@ -94,6 +96,11 @@ export type MarkdownTextPrimitiveProps =
 			| undefined;
 		componentsByLanguage?: ComponentsByLanguage | undefined;
 		defer?: boolean | undefined;
+		/**
+		 * The text cut into parts that each parse alone and draw as one (`streamed-blocks.ts`), in
+		 * place of `text`. A part that is the same as before is not parsed again.
+		 */
+		parts?: readonly string[] | undefined;
 	};
 
 function sameTreeValue(
@@ -413,6 +420,70 @@ function useStableOptions<T extends object>(options: T): T {
 	return held.current;
 }
 
+/** A part, its parse's elements, and those elements keyed in their place in the whole text. */
+type DrawnPart = { part: string; parsed: ReactNode[]; from: string; keyed: ReactNode[] };
+
+/** What react-markdown keys an element by among its siblings: its tag and how many came before. */
+let ELEMENT_KEY = /^(.*)-(\d+)$/;
+
+/**
+ * Draws `parts` as one parse of their whole text draws it. Each part is parsed alone, and only when
+ * it changes. Its elements are keyed as one parse keys those of the whole text (by tag, counting
+ * from the first part), and one line ending stands between two parts as between two blocks. So an
+ * element keeps its place, and what it holds, when the part it came from is cut in two.
+ */
+function useParts(
+	parts: readonly string[] | undefined,
+	components: Options["components"],
+	options: Omit<Options, "children" | "components">,
+): ReactNode[] | undefined {
+	let held = useRef<{ components: unknown; options: unknown; drawn: DrawnPart[] }>(undefined);
+	if (!parts) return undefined;
+	let previous = held.current;
+	let last = previous?.components === components && previous?.options === options
+		? previous.drawn
+		: [];
+	let drawn: DrawnPart[] = [];
+	let counts = new Map<string, number>();
+	for (let [index, part] of parts.entries()) {
+		let old = last[index]?.part === part ? last[index] : undefined;
+		let parsed = old?.parsed
+			?? childrenOf(ReactMarkdown({ ...options, components, children: part }));
+		let from = JSON.stringify([...counts]);
+		let keyed = old?.from === from ? old.keyed : parsed.map(child => {
+			let key = elementKey(child);
+			return key
+				? cloneElement(child as ReactElement, {
+					key: `${key.tag}-${(counts.get(key.tag) ?? 0) + key.index}`,
+				})
+				: child;
+		});
+		for (let child of parsed) {
+			let key = elementKey(child);
+			if (key) counts.set(key.tag, (counts.get(key.tag) ?? 0) + 1);
+		}
+		drawn.push({ part, parsed, from, keyed });
+	}
+	held.current = { components, options, drawn };
+	return drawn.flatMap(({ keyed }, index) => index > 0 ? ["\n", ...keyed] : keyed);
+}
+
+function elementKey(child: ReactNode): { tag: string; index: number } | undefined {
+	let key = isValidElement(child) && typeof child.key === "string"
+		? ELEMENT_KEY.exec(child.key)
+		: null;
+	return key ? { tag: key[1]!, index: Number(key[2]) } : undefined;
+}
+
+function childrenOf(element: ReactElement): ReactNode[] {
+	let children = (element.props as { children?: ReactNode }).children;
+	return children === undefined || children === null
+		? []
+		: Array.isArray(children)
+		? children
+		: [children];
+}
+
 export let MarkdownTextPrimitive: FC<MarkdownTextPrimitiveProps> = (
 	{
 		"data-slot": dataSlot,
@@ -423,6 +494,7 @@ export let MarkdownTextPrimitive: FC<MarkdownTextPrimitiveProps> = (
 		containerProps,
 		defer = false,
 		lead,
+		parts,
 		status,
 		text = "",
 		...options
@@ -459,6 +531,7 @@ export let MarkdownTextPrimitive: FC<MarkdownTextPrimitiveProps> = (
 	);
 
 	let stableOptions = useStableOptions(options);
+	let drawnParts = useParts(parts, components, stableOptions);
 	let Renderer = defer ? DeferredParsedMarkdown : ParsedMarkdown;
 	let statusValue = typeof status === "string" ? status : status?.type ?? "complete";
 	let { className: containerClass, ...attributes } = containerProps ?? {};
@@ -472,7 +545,7 @@ export let MarkdownTextPrimitive: FC<MarkdownTextPrimitiveProps> = (
 		<Container data-slot={dataSlot} data-status={statusValue} {...attributes} className={rootClass}>
 			{lead}
 			<CodeBlockConfigContext.Provider value={config}>
-				<Renderer components={components} text={text} {...stableOptions} />
+				{drawnParts ?? <Renderer components={components} text={text} {...stableOptions} />}
 			</CodeBlockConfigContext.Provider>
 		</Container>
 	);

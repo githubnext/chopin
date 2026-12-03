@@ -38,6 +38,7 @@ import { noHtmlRemarkPlugin } from "./no-html";
 import { orderedRunsRemarkPlugin } from "./ordered-runs";
 import { referenceRemarkPlugin } from "./reference-markdown";
 import { referenceRenderModel } from "./references";
+import { splittable, StreamedBlocks } from "./streamed-blocks";
 import "./markdown.css";
 
 import type { ComponentProps, ReactNode } from "react";
@@ -376,9 +377,14 @@ function useSame<T>(value: T): T {
 	return held.current;
 }
 
-/** The deliberately small Markdown dialect understood by Chat. */
-export const MessageMarkdown = memo(function MessageMarkdown(
-	{ className, mention, references, source, streaming }: MessageMarkdownProps,
+/**
+ * A message's Markdown. `streamed` holds the parts of a message being written here
+ * (`streamed-blocks.ts`): with it, each new piece of text parses only the block being written.
+ */
+export function MessageMarkdownText(
+	{ className, mention, references, source, streamed, streaming }: MessageMarkdownProps & {
+		streamed?: StreamedBlocks | undefined;
+	},
 ) {
 	// The text a parse reads and the plugins that know its references come from the same source, so
 	// the deferral is made here: MarkdownText's own would parse the previous text with the next
@@ -387,20 +393,26 @@ export const MessageMarkdown = memo(function MessageMarkdown(
 	let held = useSame(references);
 	let model = useMemo(() => referenceRenderModel(deferred, held), [deferred, held]);
 	let logins = useContext(MentionLogins);
-	let remarkPlugins = useMemo(() => {
-		let gfm = messageGfmRemarkPlugin(model.source);
-		return [
-			noHtmlRemarkPlugin,
-			...(gfm ? [gfm] : []),
-			[referenceRemarkPlugin, model],
-			[mentionRemarkPlugin, logins],
-			orderedRunsRemarkPlugin,
-			imagesOutOfLinksRemarkPlugin,
-			imageGalleriesRemarkPlugin,
-			imageBlocksRemarkPlugin,
-			emojiRemarkPlugin,
-		];
-	}, [model, logins]);
+	// A message being written here is drawn in parts while each top-level block reads alone, and
+	// as one part otherwise, so its elements stay the same ones either way.
+	let cut = !!streamed && model.references.length === 0 && splittable(model.source);
+	let parts = !streamed ? undefined : cut ? streamed.parts(model.source) : [model.source];
+	let gfm = messageGfmRemarkPlugin(model.source);
+	// Every part reads the same plugins, so a part drawn before is not parsed again. Parts that are
+	// cut have no references to draw.
+	let referenced = cut ? undefined : model;
+	let remarkPlugins = useMemo(() => [
+		...(streamed ? [streamed.plugin] : []),
+		noHtmlRemarkPlugin,
+		...(gfm ? [gfm] : []),
+		...(referenced ? [[referenceRemarkPlugin, referenced]] : []),
+		[mentionRemarkPlugin, logins],
+		orderedRunsRemarkPlugin,
+		imagesOutOfLinksRemarkPlugin,
+		imageGalleriesRemarkPlugin,
+		imageBlocksRemarkPlugin,
+		emojiRemarkPlugin,
+	], [streamed, gfm, referenced, logins]);
 	let host = useImageHost();
 	let body = (
 		<References.Provider value={model.references}>
@@ -422,6 +434,7 @@ export const MessageMarkdown = memo(function MessageMarkdown(
 					)
 					: undefined}
 				defer={false}
+				parts={parts}
 				remarkPlugins={remarkPlugins as MarkdownTextProps["remarkPlugins"]}
 				status={streaming ? "running" : "complete"}
 				text={model.source}
@@ -431,4 +444,15 @@ export const MessageMarkdown = memo(function MessageMarkdown(
 		</References.Provider>
 	);
 	return host ? body : <MessageImages>{body}</MessageImages>;
+}
+
+/**
+ * The deliberately small Markdown dialect understood by Chat. A message that streams here is drawn
+ * in parts until it unmounts: its finished text draws the same, and is not parsed again when it
+ * finishes.
+ */
+export const MessageMarkdown = memo(function MessageMarkdown(props: MessageMarkdownProps) {
+	let streamed = useRef<StreamedBlocks | undefined>(undefined);
+	if (props.streaming) streamed.current ??= new StreamedBlocks();
+	return <MessageMarkdownText {...props} streamed={streamed.current} />;
 }, sameMessageMarkdown);
