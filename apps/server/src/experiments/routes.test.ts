@@ -23,6 +23,8 @@ import { Admission } from "../auth/admission";
 import { Machines } from "../auth/machines";
 import { Sessions } from "../auth/session";
 import { GitHubTokenError } from "../github/client";
+import { attachLink } from "../harness/remote/registry";
+import type { AgentLink } from "../harness/remote/link";
 import type { GitHub } from "../github/client";
 import { Router } from "../http/router";
 import { MemoryStorage } from "../storage/memory/adapter";
@@ -3314,6 +3316,32 @@ test("a Planner's MCP call is made as the person whose live turn launch it carri
 	// Bob's launch ended as Alice's turn began: a late call of his turn is made as nobody.
 	sessions.delete("chopin_launch_bob");
 	expect((await caller("chopin_launch_bob"))?.launch?.unpaid).toBe(true);
+	// A client that runs only its owner's turns names no launch, and its calls are its owner's; one
+	// that runs each turn on its own person's is held to the launch it names.
+	for (let turnLaunches of [false, true]) {
+		let detach = attachLink(
+			documentId,
+			{ launchesAi: true, turnLaunches, machineId: connection.machine } as AgentLink,
+		);
+		try {
+			let made = await caller();
+			expect(made?.user.id).toBe("alice");
+			expect(made?.launch?.unpaid).toBe(turnLaunches ? true : undefined);
+		} finally {
+			detach();
+		}
+	}
+	// The document's Planner moved to another machine whose client runs only its owner's turns: a
+	// call this machine's token still makes, out of any turn of its own, is nobody's, not the owner's.
+	let detach = attachLink(
+		documentId,
+		{ launchesAi: true, turnLaunches: false, machineId: "another-machine" } as AgentLink,
+	);
+	try {
+		expect((await caller())?.launch?.unpaid).toBe(true);
+	} finally {
+		detach();
+	}
 });
 
 async function storeSetup(origin?: string) {

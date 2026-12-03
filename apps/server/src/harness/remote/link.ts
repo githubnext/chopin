@@ -2109,9 +2109,23 @@ export class AgentLink {
 		return this.#port.ai !== undefined;
 	}
 
+	/**
+	 * Whether its sessions run each turn on that turn's own person's launch (`turn-launches`); a link
+	 * without it runs only its own person's turns.
+	 */
+	get turnLaunches(): boolean {
+		return this.launchesAi
+			&& this.#options.features?.includes(AGENT_FEATURES.turnLaunches) === true;
+	}
+
 	/** The person the link acts for, whose AI accounts its catalog lists. */
 	get account(): string | undefined {
 		return this.#options.identity?.userId;
+	}
+
+	/** The paired machine the link's client runs on; undefined for a link from no paired machine. */
+	get machineId(): string | undefined {
+		return this.#options.identity?.machineId;
 	}
 
 	/**
