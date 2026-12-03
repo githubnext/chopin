@@ -44,6 +44,18 @@ export class MachineStores {
 		return this.#serial(machine.id, () => this.#login(machine));
 	}
 
+	/**
+	 * The database server a pool machine's launches log in to, as a URL with no login in it: a pool
+	 * machine gets no role or database of its own, only each launch's login to its repository's,
+	 * which names this same host and port.
+	 */
+	serverOnly(): { url: string; repositoriesOnly: true } {
+		let url = new URL(this.#options.server.loginUrl("chopin"));
+		url.username = "";
+		url.pathname = "/";
+		return { url: url.href, repositoriesOnly: true };
+	}
+
 	rotate(machine: StoredMachine): Promise<void> {
 		return this.#serial(machine.id, () => this.#rotate(machine));
 	}

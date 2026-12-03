@@ -361,7 +361,10 @@ const pairingSchema = z.object({
 	commit: sourceSchema.shape.commit.optional(),
 	branch: sourceSchema.shape.branch,
 	key: z.string().max(100).optional(),
-}).strict().refine(value => !value.repository === !value.commit, "invalid checkout");
+	/** A pool machine an operator's one-time key pairs, with no owner and no checkout. */
+	pool: z.literal(true).optional(),
+}).strict().refine(value => !value.repository === !value.commit, "invalid checkout")
+	.refine(value => !value.pool || !value.repository, "a pool machine has no checkout");
 const checkoutSchema = sourceSchema.omit({ repositoryId: true });
 /**
  * What a connector says as it connects: its machine's label and the checkouts it has. Protocol 5
@@ -2509,7 +2512,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}));
 	route("POST", "/api/connector/pairings", async request => {
 		compatible(request, auth.config.origin, recommended);
-		let { key, ...input } = pairingSchema.parse(await body(request));
+		let { key, pool, ...input } = pairingSchema.parse(await body(request));
+		if (pool) return json(await pooled(key, input.label));
 		if (key !== undefined) return json(await keyed(key, input));
 		let created = connections.create(input);
 		return json({ ...created, url: `${auth.config.origin}${MACHINES_PATH}?pairing=${created.id}` });
@@ -2573,6 +2577,42 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			...(spent.shared ? { shared: true } : {}),
 			...(spent.grant && auth.machines.durable ? { grant: spent.grant } : {}),
 		});
+		return { token };
+	}
+	/**
+	 * Pair a pool machine with an operator's one-time key (`chopin_pk_…`), minted for this label: the
+	 * key is spent in one fenced write, so of two pairings with it one gets through, and the machine
+	 * is paired with no owner, no GitHub authorization and no repositories of its own. A live pool
+	 * machine with the same label is revoked first, its launches ended or moved as any revoked
+	 * machine's are: the fresh key replaces it. `pool-disabled` where no operators are set, and
+	 * `pool-key-invalid` for a key that is unknown, spent, expired or for another label.
+	 */
+	async function pooled(key: string | undefined, label: string) {
+		if (!auth.config.operators?.size) fail("pool-disabled");
+		if (!key?.startsWith(POOL_KEY_PREFIX)) fail("pool-key-invalid");
+		let keyId = await auth.storage.pool.spendPairingKey(
+			options.lease(),
+			sha256(key),
+			label,
+			auth.clock(),
+		);
+		if (!keyId) fail("pool-key-invalid");
+		for (let older of await auth.storage.machines.pool()) {
+			if (older.label !== label || older.revokedAt) continue;
+			let revoked = await auth.machines.revokePool(older.id).catch((error: unknown) => {
+				if (error instanceof MachineCutoffError) return error;
+				throw error;
+			});
+			await disconnectMachine(older.id);
+			if (revoked instanceof MachineCutoffError) {
+				fail(
+					"unavailable",
+					`Chopin couldn't finish ending the pool machine ${label} paired before.`,
+				);
+			}
+		}
+		let { machine, token } = await auth.machines.pairPool(label);
+		await auth.storage.pool.pairedWith(keyId, machine.id);
 		return { token };
 	}
 	async function admitted(userId: string, token: string) {
@@ -2758,12 +2798,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			return opened;
 		});
 		await auth.machines.seen(machine);
-		await options.machineStores?.report(machine.id, about.storeProblem).catch((error: unknown) => {
-			console.error(
-				`chopin: could not note the database setup of machine ${machine.id} -`,
-				error instanceof Error ? error.message : "unknown error",
+		// A pool machine has no database of its own to note the setup of.
+		if (machine.owner.kind !== "pool") {
+			await options.machineStores?.report(machine.id, about.storeProblem).catch(
+				(error: unknown) => {
+					console.error(
+						`chopin: could not note the database setup of machine ${machine.id} -`,
+						error instanceof Error ? error.message : "unknown error",
+					);
+				},
 			);
-		});
+		}
 		// Remembered, so `chopin status` and the Machines page can say which checkouts it has.
 		for (let checkout of checkouts) {
 			if (machine.repositories.some(value => value.repositoryId === checkout.repositoryId)) {
@@ -3362,7 +3407,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			document: id.optional(),
 		}).strict().parse(await body(request));
 		if (!asked.purpose) {
-			if (asked.run || asked.document) fail("invalid-request");
+			// An older connector's ask for its owner's own token: a pool machine has no owner.
+			if (asked.run || asked.document || machine.owner.kind === "pool") fail("invalid-request");
 			let issued = await machineRefusal(() =>
 				machineGitHubToken(
 					{ machines: auth.machines, github: auth.github },
@@ -3488,6 +3534,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				message: "Chopin is served over plain HTTP, so it sends no database password",
 			}, 503);
 		}
+		// A pool machine has no database of its own: only the server its launches' logins name.
+		if (machine.owner.kind === "pool") return json(stores.serverOnly());
 		return machineStoreAnswer(async () => json(await stores.login(machine)));
 	});
 	/**
