@@ -894,7 +894,8 @@ people in a row, each on the AI accounts of whoever caused it. With `turn-launch
 
 A link without `turn-launches` runs every session on the link's own person's launch, as an
 earlier client did: a turn anyone else caused is refused in their name, saying the machine's
-Planner needs an update, and never runs on the link's person's accounts.
+Planner needs an update, and never runs on the link's person's accounts. Its Planner's `/mcp`
+calls, which name no launch, are its own person's, as all its work is.
 
 #### Listing models before a session
 
