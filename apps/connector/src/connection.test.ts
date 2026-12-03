@@ -660,6 +660,13 @@ test("a failure's kind is its HTTP status, server code or network code, however 
 	);
 });
 
+test("a VM's attested identity, a JSON web token, is masked wherever chopin prints text", () => {
+	let jwt = `eyJhbGciOiJSUzI1NiIsImtpZCI6IngifQ.${"eyJ0aWQiOiJ0In0".repeat(3)}.${
+		"Zx9_-".repeat(9)
+	}`;
+	expect(redacted(`pairing with ${jwt} failed`)).toBe("pairing with [redacted] failed");
+});
+
 test("machine, Planner, pairing key and build run tokens are masked wherever chopin prints text", () => {
 	for (
 		let prefix of [
@@ -667,8 +674,11 @@ test("machine, Planner, pairing key and build run tokens are masked wherever cho
 			"chopin_p_",
 			"chopin_k_",
 			"chopin_r_",
-			// A pool pairing key, a token for Chopin's tools and an AI launch's own credential.
+			// A pool pairing key, a pool status or scaler token, a token for Chopin's tools and an AI
+			// launch's own credential.
 			"chopin_pk_",
+			"chopin_ps_",
+			"chopin_sc_",
 			"chopin_mcp_",
 			"chopin_launch_",
 		]

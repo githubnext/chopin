@@ -33,6 +33,7 @@ import {
 	runAgentsIn,
 	SELF,
 	unpair,
+	vmIdentity,
 } from "./machine";
 import { createOutput } from "./output";
 import { permissionMemory } from "./permission";
@@ -211,15 +212,18 @@ function interruptible() {
  * made for its label: a machine the server owns, which runs anyone's work it places there.
  */
 async function pairCommand(args: string[], injected: Injected = {}) {
-	let parsed = parseArgs(args, { flags: ["pool"], options: ["label", "key"] });
+	let parsed = parseArgs(args, { flags: ["pool"], options: ["label", "key", "attest"] });
 	if (parsed.positional.length || parsed.rest) {
-		throw new Error(`Usage: ${SELF} pair [--label <name>] [--key <pairing key> | --pool]`);
+		throw new Error(
+			`Usage: ${SELF} pair [--label <name>] [--key <pairing key> | --pool [--attest <audience>]]`,
+		);
 	}
 	let joinsPool = parsed.flags.has("pool");
 	if (joinsPool && parsed.options.has("key")) throw new Error(POOL_AND_KEY);
+	let attest = attestedAs(joinsPool, parsed.options.get("attest"));
 	// A machine that can't run agents in microVMs is never paired: it could run no work.
 	let support = requireSupport(injected.support);
-	let pool = joinsPool ? poolKey() : undefined;
+	let pool = joinsPool && !attest ? poolKey() : undefined;
 	let key = joinsPool ? undefined : pairingKey(parsed.options.get("key"));
 	let output = createOutput();
 	let label = parsed.options.get("label") ?? hostname();
@@ -235,6 +239,7 @@ async function pairCommand(args: string[], injected: Injected = {}) {
 			signal: run.signal,
 			...key ? { key } : {},
 			...pool ? { pool } : {},
+			...attest ? { attestation: await vmIdentity(attest) } : {},
 		});
 		if (token) {
 			output.say(
@@ -258,6 +263,25 @@ async function pairCommand(args: string[], injected: Injected = {}) {
 		runAgentsIn(undefined);
 		run.done();
 	}
+}
+
+/**
+ * `--attest <audience>`, which pairs a pool machine with its Azure VM's attested identity rather
+ * than a pool pairing key: only with `--pool`, and never beside a key in CHOPIN_POOL_KEY.
+ */
+function attestedAs(pool: boolean, audience: string | undefined) {
+	if (audience === undefined) return undefined;
+	if (!pool) {
+		throw new UsageError("--attest pairs a pool machine with its VM's identity; add --pool.");
+	}
+	if (process.env.CHOPIN_POOL_KEY) {
+		delete process.env.CHOPIN_POOL_KEY;
+		throw new UsageError(
+			"--attest pairs with this VM's identity, and CHOPIN_POOL_KEY with a pool pairing key: give "
+				+ "one of them.",
+		);
+	}
+	return audience;
 }
 
 /** `--pool` with `--key`, which pair two different ways. */
@@ -464,7 +488,7 @@ export function refusalWords(host: string, port: number, why: string) {
 export async function connect(args: string[], injected: Injected = {}) {
 	let parsed = parseArgs(args, {
 		flags: ["service", "install-service", "skip-check", "no-planner-spare", "pool"],
-		options: ["planner-command", "key", "name", "keep-runs", "agent", "install-from"],
+		options: ["planner-command", "key", "name", "keep-runs", "agent", "install-from", "attest"],
 		lists: [
 			"planner",
 			"env",
@@ -486,6 +510,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 			|| parsed.options.has("planner-command") || parsed.options.has("key")
 			|| parsed.options.has("name") || parsed.options.has("keep-runs")
 			|| parsed.options.has("agent") || parsed.options.has("install-from")
+			|| parsed.options.has("attest")
 			|| parsed.flags.has("install-service") || parsed.flags.has("pool")
 			|| parsed.flags.has("skip-check") || parsed.flags.has("no-planner-spare"))
 	) {
@@ -517,8 +542,10 @@ export async function connect(args: string[], injected: Injected = {}) {
 	let capabilities = saved?.capabilities ?? checkCapabilities(parsed.lists.get("capability") ?? []);
 	// Read once and cleared from the environment, so neither the agent nor the service sees it.
 	let key = poolMachine ? undefined : pairingKey(parsed.options.get("key"));
+	/** `--attest`: the audience its VM's attested identity pairs it into the pool for, again if need be. */
+	let attest = saved ? saved.attest : attestedAs(poolMachine, parsed.options.get("attest"));
 	// The pool pairing key pairs once, and is never saved or handed on.
-	let poolPairing = poolMachine && process.env.CHOPIN_POOL_KEY ? poolKey() : undefined;
+	let poolPairing = poolMachine && !attest && process.env.CHOPIN_POOL_KEY ? poolKey() : undefined;
 	delete process.env.CHOPIN_POOL_KEY;
 	/** The machine's name in Chopin, used only if this connect pairs it. */
 	let name = parsed.options.get("name");
@@ -640,6 +667,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 				...(parsed.flags.has("no-planner-spare") ? { plannerSpare: false as const } : {}),
 				...(poolMachine ? { pool: true as const } : {}),
 				...(capabilities.length ? { capabilities } : {}),
+				...(attest === undefined ? {} : { attest }),
 			};
 		});
 	if (!service && (await connectors(directory)).some(item => item.service && item.running)) {
@@ -934,7 +962,8 @@ export async function connect(args: string[], injected: Injected = {}) {
 			// A machine paired once reconnects with its stored token; an unpaired one pairs first.
 			let stored = await machineToken(directory, url);
 			// The service has no terminal to pair on, so it stops rather than wait on a browser.
-			if (!stored && service && !(process.stdin.isTTY && process.stdout.isTTY)) {
+			// A pool machine with an attested identity pairs itself, the service too.
+			if (!stored && service && !attest && !(process.stdin.isTTY && process.stdout.isTTY)) {
 				throw new Error(
 					`This machine is not paired with ${url}. Run \`${SELF} pair\` at a terminal, then `
 						+ `\`${SELF} service restart\`.`,
@@ -952,8 +981,11 @@ export async function connect(args: string[], injected: Injected = {}) {
 						+ "on Chopin's Machines page and change its name there.",
 				);
 			}
-			// A pool machine pairs only with a pool pairing key: never through a browser, as a person's.
-			if (!stored && poolMachine && !poolPairing) poolKey();
+			// A pool machine pairs only with its VM's attested identity or a pool pairing key: never
+			// through a browser, as a person's.
+			if (!stored && poolMachine && !attest && !poolPairing) poolKey();
+			// Asked for each time it pairs, so it is held in memory no longer than that.
+			let attestation = !stored && attest ? await vmIdentity(attest) : undefined;
 			let machine = stored
 				?? await pair({
 					url,
@@ -963,6 +995,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 					signal: abort.signal,
 					...key ? { key } : {},
 					...poolPairing ? { pool: poolPairing } : {},
+					...attestation ? { attestation } : {},
 				});
 			if (!machine) return;
 			// A key pairs once; pairing again after a revocation goes by the browser.
@@ -1394,7 +1427,8 @@ const HELP = [
 	"      machine, with no browser; without one you approve the pairing in a browser.",
 	"      --pool pairs it into Chopin's pool, as a machine Chopin owns that runs anyone's work,",
 	"      with a one-time pool pairing key an operator made for its label, in CHOPIN_POOL_KEY",
-	"      (never on the command line).",
+	"      (never on the command line), or, on an Azure VM, with --attest <audience>: its managed",
+	"      identity's token for the audience Chopin's operator set, from the VM's metadata service.",
 	"  unpair",
 	"      Revoke this machine's token in Chopin and delete it here.",
 	"  connect [checkout] [--key <pairing key>] [--name <label>] --agent <id> [-- <arguments>]",

@@ -1,4 +1,5 @@
 import { chmod, mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { get as httpGet } from "node:http";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import {
@@ -59,6 +60,15 @@ const MESSAGES: Record<string, string> = {
 		+ "another label. Have an operator of this Chopin make a new one for this machine's label, "
 		+ "then run this command again with it in CHOPIN_POOL_KEY.",
 	"pool-disabled": "This Chopin has no pool machines: it has no operators.",
+	"attestation-invalid": "Chopin refused this VM's attested identity: it isn't one of the VMs its "
+		+ "operator lets into the pool, or the token's audience, tenant or time is wrong. Check --attest "
+		+ "names the audience Chopin's operator set.",
+	"attestation-not-a-vm": "Chopin refused this machine's attested identity: it names no single "
+		+ "VM, as a Uniform scale set's instances share one. Pair it from a VM of its own.",
+	"attestation-in-use": "Chopin already has a pool machine for this VM. Have an operator retire or "
+		+ "revoke it, then pair this VM again.",
+	"attestation-disabled": "This Chopin pairs no pool machines by attested identity: its operator "
+		+ "set none up. Pair with a pool pairing key in CHOPIN_POOL_KEY instead.",
 };
 
 const PAIRING_KEY = /^chopin_k_[A-Za-z0-9_-]{43}$/;
@@ -100,6 +110,43 @@ export function pairingKey(flag: string | undefined): string | undefined {
 		);
 	}
 	return key;
+}
+
+/** Where an Azure VM asks for a token of its own managed identity: its instance metadata service. */
+export const IMDS = "http://169.254.169.254";
+
+/**
+ * A token of this Azure VM's managed identity for `audience`, from its instance metadata service
+ * (`endpoint`): what the VM pairs into the pool with (`--attest`), which proves to Chopin which VM
+ * it is. Asked directly, never through a proxy, held only in memory, and never written or printed.
+ */
+export function vmIdentity(audience: string, endpoint = IMDS, timeoutMs = 10_000): Promise<string> {
+	let url = new URL("/metadata/identity/oauth2/token", endpoint);
+	url.searchParams.set("api-version", "2018-02-01");
+	url.searchParams.set("resource", audience);
+	let failed = (why: string) =>
+		new Error(
+			`--attest couldn't get this VM's identity for ${audience} from its instance metadata service `
+				+ `(${why}). It needs an Azure VM with a managed identity.`,
+		);
+	return new Promise((resolve, reject) => {
+		// node:http, which no proxy variable sends anywhere but the VM's own metadata service.
+		let request = httpGet(url, { headers: { Metadata: "true" }, timeout: timeoutMs }, response => {
+			let body = "";
+			response.setEncoding("utf8");
+			response.on("data", chunk => body += chunk);
+			response.on("end", () => {
+				let token: unknown;
+				try {
+					token = (JSON.parse(body) as { access_token?: unknown }).access_token;
+				} catch {}
+				if (response.statusCode === 200 && typeof token === "string" && token) resolve(token);
+				else reject(failed(`HTTP ${response.statusCode}`));
+			});
+		});
+		request.on("timeout", () => request.destroy(new Error("no answer")));
+		request.on("error", error => reject(failed(error.message)));
+	});
 }
 
 /** What a checkout tells Chopin when it connects. */
@@ -291,6 +338,11 @@ export async function pair(options: {
 	key?: string;
 	/** A pool pairing key: this machine joins the server's pool, which owns it, at once (no browser). */
 	pool?: string;
+	/**
+	 * An attested identity of this VM's (see `vmIdentity`), with which it joins the server's pool at
+	 * once, as a pool pairing key does: Chopin names the machine after the VM.
+	 */
+	attestation?: string;
 }) {
 	try {
 		return await pairOnce(options);
@@ -318,7 +370,16 @@ function pairingFailure(error: unknown, url: string) {
 
 async function pairOnce(options: Parameters<typeof pair>[0]) {
 	let token: string | undefined;
-	if (options.pool) {
+	if (options.attestation) {
+		let paired = await post(
+			options.url + "/api/connector/pairings",
+			{ pool: true, attestation: options.attestation },
+			undefined,
+			options.signal,
+		);
+		if (typeof paired.token !== "string") throw new Error("Missing machine token.");
+		token = paired.token;
+	} else if (options.pool) {
 		let paired = await post(
 			options.url + "/api/connector/pairings",
 			{ label: options.label, pool: true, key: options.pool },
@@ -366,7 +427,7 @@ async function pairOnce(options: Parameters<typeof pair>[0]) {
 			token: paired,
 			label: options.label,
 			// Paired into the pool, it connects as a pool machine whatever a later connect says.
-			...options.pool ? { pool: true as const } : {},
+			...options.pool || options.attestation ? { pool: true as const } : {},
 		};
 	});
 	return token;

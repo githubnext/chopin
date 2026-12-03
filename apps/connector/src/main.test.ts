@@ -261,9 +261,22 @@ test("connect --pool refuses a checkout or --sandbox-write, and pairs with nothi
 		CHOPIN_POOL_KEY: `chopin_k_${"K".repeat(43)}`,
 	});
 	expect(wrong.stderr).toContain("CHOPIN_POOL_KEY isn't a pool pairing key");
+	let attested = await connect(
+		"pairing",
+		["--pool", "--attest", "api://chopin-pool", "--", "agent"],
+		undefined,
+		{
+			CHOPIN_POOL_KEY: key,
+		},
+	);
+	expect(attested.stderr).toContain("give one of them");
+	let unpooled = await connect("pairing", ["--attest", "api://chopin-pool", "--", "agent"]);
+	expect(unpooled.stderr).toContain(
+		"--attest pairs a pool machine with its VM's identity; add --pool.",
+	);
 	let capability = await connect("pairing", ["--capability", "os:windows", "--", "agent"]);
 	expect(capability.stderr).toContain("chopin names this machine's OS");
-	for (let refused of [given, writes, none, wrong, capability]) {
+	for (let refused of [given, writes, none, wrong, attested, unpooled, capability]) {
 		expect(refused.requests).toEqual([]);
 	}
 });
