@@ -38,6 +38,7 @@ import type {
 	ChannelCursor,
 	ChannelDecisionCount,
 	ChannelDelete,
+	ChannelNeedsInput,
 	ChannelPage,
 	ChannelRecord,
 	ChannelScanCursor,
@@ -517,6 +518,7 @@ export class MemoryStorage implements StorageAdapter {
 		},
 		rename: input => this.#renameChannel(input),
 		setFullWidth: input => this.#setChannelWidth(input),
+		setNeeds: input => this.#setChannelNeeds(input),
 		markPlannerReset: (id, now) => this.#markPlannerReset(id, now),
 		plannerReset: async id => {
 			let at = this.#plannerResets.get(id);
@@ -815,6 +817,19 @@ export class MemoryStorage implements StorageAdapter {
 		let saved: ChannelRecord = input.fullWidth
 			? { ...rest, fullWidth: true, updatedAt }
 			: { ...rest, updatedAt };
+		this.#channels.set(saved.id, saved);
+		return { channel: channel(saved), changed: true };
+	}
+
+	async #setChannelNeeds(input: ChannelNeedsInput): Promise<RenameResult> {
+		let found = this.#channels.get(input.id);
+		if (!found) throw missing(`channel ${input.id} does not exist`);
+		if (found.archivedAt) throw conflict(`channel ${input.id} is archived`);
+		if ((found.needs ?? []).join(",") === input.needs.join(",")) {
+			return { channel: channel(found), changed: false };
+		}
+		let { needs: _, ...rest } = found;
+		let saved: ChannelRecord = input.needs.length ? { ...rest, needs: [...input.needs] } : rest;
 		this.#channels.set(saved.id, saved);
 		return { channel: channel(saved), changed: true };
 	}

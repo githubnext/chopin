@@ -148,7 +148,7 @@ if (url) {
 			let machineId = contractId("machine");
 			await first.machines.create({
 				id: machineId,
-				userId,
+				owner: { kind: "user", userId },
 				label: "laptop",
 				tokenHash: crypto.getRandomValues(new Uint8Array(32)),
 				repositories: [],

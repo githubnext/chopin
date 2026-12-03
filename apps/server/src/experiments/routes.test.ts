@@ -94,6 +94,8 @@ async function setup(
 		connectorVersion?: string | undefined;
 		/** Whom this Chopin admits: GitHub logins and organizations; everyone unless said. */
 		allowed?: { users?: string[]; organizations?: string[] };
+		/** The GitHub logins of the pool's operators (CHOPIN_OPERATORS); none unless said. */
+		operators?: string[];
 	} = {},
 ) {
 	let storage = shared?.storage ?? new MemoryStorage();
@@ -169,7 +171,7 @@ async function setup(
 		branchHead: async (_token: string, _owner: string, name: string) =>
 			(/^[a-f]/.test(name) ? name[0]! : "c").repeat(40),
 	} as unknown as GitHub;
-	let { allowed, ...rest } = extra;
+	let { allowed, operators, ...rest } = extra;
 	let config = {
 		origin,
 		appSlug: "test",
@@ -178,6 +180,7 @@ async function setup(
 		encryptionKey: new Uint8Array(32).fill(3),
 		...(allowed?.users ? { allowedUsers: new Set(allowed.users) } : {}),
 		...(allowed?.organizations ? { allowedOrganizations: new Set(allowed.organizations) } : {}),
+		...(operators ? { operators: new Set(operators) } : {}),
 	};
 	let refresh = { refuse: false, count: 0 };
 	let clock = { offset: 0 };
@@ -341,6 +344,135 @@ async function setup(
 		auth,
 	};
 }
+
+/** A request with any method, as a browser or a script sends one. */
+async function send(
+	context: Awaited<ReturnType<typeof setup>>,
+	method: string,
+	path: string,
+	options: { body?: unknown; cookie?: string; token?: string } = {},
+) {
+	return (await context.router.handle(
+		new Request(`https://chopin.test${path}`, {
+			method,
+			headers: {
+				"content-type": "application/json",
+				...(options.cookie
+					? { cookie: options.cookie.split(";")[0], origin: context.config.origin }
+					: {}),
+				...(options.token ? { authorization: `Bearer ${options.token}` } : {}),
+			},
+			...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
+		}),
+	))!;
+}
+
+test("only an operator mints a pool pairing key, signed in or with their own GitHub token", async () => {
+	let context = await setup(undefined, { operators: ["alice"] });
+	let minted = await send(context, "POST", "/api/pool/pairing-keys", {
+		body: { label: "pool-linux-1" },
+		cookie: context.alice.cookie,
+	});
+	expect(minted.status).toBe(201);
+	let { key, label, expiresAt } = await minted.json();
+	expect(key).toMatch(/^chopin_pk_[A-Za-z0-9_-]{43}$/);
+	expect(label).toBe("pool-linux-1");
+	expect(Date.parse(expiresAt) - Date.now()).toBeGreaterThan(14 * 60_000);
+	expect(Date.parse(expiresAt) - Date.now()).toBeLessThanOrEqual(15 * 60_000);
+	// Its digest, never the key, is what Chopin keeps; it pairs that label once.
+	let digest = new Uint8Array(new Bun.CryptoHasher("sha256").update(key).digest());
+	let lease = await testLease(context.storage);
+	expect(await context.storage.pool.spendPairingKey(lease, digest, "pool-linux-1", new Date()))
+		.toBeString();
+	expect(await context.storage.pool.spendPairingKey(lease, digest, "pool-linux-1", new Date()))
+		.toBeUndefined();
+	// The operator's own GitHub token, as a deploy script gets from gh auth token, works too.
+	let scripted = await send(context, "POST", "/api/pool/pairing-keys", {
+		body: { label: "pool-linux-2", ttlMinutes: 60 },
+		token: "token",
+	});
+	expect(scripted.status).toBe(201);
+	// Anyone else is refused, and so is a key's life past an hour.
+	let refused = await send(context, "POST", "/api/pool/pairing-keys", {
+		body: { label: "pool-linux-3" },
+		cookie: context.bob.cookie,
+	});
+	expect(refused.status).toBe(403);
+	expect((await refused.json()).error).toBe("operator-required");
+	expect(
+		(await send(context, "POST", "/api/pool/pairing-keys", {
+			body: { label: "pool-linux-3", ttlMinutes: 61 },
+			cookie: context.alice.cookie,
+		})).status,
+	).toBe(409);
+	// Without operators, there is no pool to manage.
+	let none = await setup();
+	let disabled = await send(none, "POST", "/api/pool/pairing-keys", {
+		body: { label: "pool-linux-1" },
+		cookie: none.alice.cookie,
+	});
+	expect(disabled.status).toBe(404);
+	expect((await disabled.json()).error).toBe("pool-disabled");
+});
+
+test("a pool status token reads the pool's machines and nothing else, until revoked", async () => {
+	let context = await setup(undefined, { operators: ["alice"] });
+	let { machine } = await context.auth.machines.pairPool("pool-linux-1");
+	let created = await send(context, "POST", "/api/pool/status-tokens", {
+		body: { name: "verify" },
+		cookie: context.alice.cookie,
+	});
+	expect(created.status).toBe(201);
+	let { token, id } = await created.json();
+	expect(token).toMatch(/^chopin_ps_[A-Za-z0-9_-]{43}$/);
+	let listed = await send(context, "GET", "/api/pool/machines", { token });
+	expect(listed.status).toBe(200);
+	expect(await listed.json()).toEqual([expect.objectContaining({
+		id: machine.id,
+		label: "pool-linux-1",
+		connected: false,
+		draining: false,
+		running: { planners: 0, runs: 0 },
+		queued: 0,
+	})]);
+	// It reads status alone: minting a pairing key with it is refused.
+	expect(
+		(await send(context, "POST", "/api/pool/pairing-keys", { body: { label: "x" }, token }))
+			.status,
+	).toBe(401);
+	expect(
+		(await send(context, "DELETE", `/api/pool/status-tokens/${id}`, {
+			cookie: context.alice.cookie,
+		})).status,
+	).toBe(200);
+	expect((await send(context, "GET", "/api/pool/machines", { token })).status).toBe(401);
+});
+
+test("an operator revokes a pool machine and sets a person's caps; its token is refused after", async () => {
+	let context = await setup(undefined, { operators: ["alice"] });
+	let { machine, token } = await context.auth.machines.pairPool("pool-linux-1");
+	let revoked = await send(context, "POST", `/api/pool/machines/${machine.id}/revoke`, {
+		body: {},
+		cookie: context.alice.cookie,
+	});
+	expect(revoked.status).toBe(200);
+	expect(await context.storage.machines.pool()).toEqual([]);
+	await expect(context.auth.machines.authenticate(token)).rejects.toThrow("machine-revoked");
+	// Nobody's own machine is the pool's to revoke.
+	let theirs = await context.pair(context.bob.cookie);
+	expect(
+		(await send(context, "POST", `/api/pool/machines/${theirs.machine}/revoke`, {
+			body: {},
+			cookie: context.alice.cookie,
+		})).status,
+	).toBe(404);
+	let caps = await send(context, "PUT", "/api/pool/caps/bob", {
+		body: { planners: 2, runs: 3 },
+		cookie: context.alice.cookie,
+	});
+	expect(caps.status).toBe(200);
+	expect(await context.storage.pool.caps()).toEqual([{ userId: "bob", planners: 2, runs: 3 }]);
+});
 
 test("work runs on the clicker's own connection; scoped claims publish", async () => {
 	let { alice, bob, documentId, request, lock, authorized, open } = await setup();

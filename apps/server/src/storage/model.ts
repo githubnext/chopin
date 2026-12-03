@@ -316,10 +316,15 @@ export type StoredMachine = {
 	 * connector from before machine resources.
 	 */
 	resourceReport?: ResourcesReport;
+	/**
+	 * The capability labels its connector last reported, such as `os:linux` and `tool:verus`; none
+	 * from a connector that reports none.
+	 */
+	capabilities?: string[];
 };
 export type CreateMachine = Omit<
 	StoredMachine,
-	"reauthorizeAt" | "revokedAt" | "vmProblem" | "resourceLimits" | "resourceReport"
+	"reauthorizeAt" | "revokedAt" | "vmProblem" | "resourceLimits" | "resourceReport" | "capabilities"
 >;
 /**
  * A one-time key an operator minted to pair one pool machine under `label`, kept only as its
@@ -390,6 +395,11 @@ export type ChannelRecord = {
 	description?: ChannelDescription;
 	/** Every block uses the sheet's full width, Notion's Full width. Absent: the readable column. */
 	fullWidth?: true;
+	/**
+	 * Capability labels a machine must have to take a teammate's or pool launch of this document,
+	 * such as `os:windows` or `tool:verus`. Absent: none.
+	 */
+	needs?: string[];
 	unansweredDecisions: number;
 };
 
@@ -412,6 +422,7 @@ export type CreateChannel =
 		| "archivedAt"
 		| "description"
 		| "fullWidth"
+		| "needs"
 		| "unansweredDecisions"
 	>
 	& {
@@ -434,6 +445,8 @@ export type ChannelWidthInput = {
 	fullWidth: boolean;
 	now: Date;
 };
+
+export type ChannelNeedsInput = { id: string; needs: string[] };
 
 export type RenameResult = {
 	channel: ChannelRecord;

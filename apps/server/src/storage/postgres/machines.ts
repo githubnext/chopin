@@ -32,13 +32,14 @@ type MachineRow = {
 	vmProblem: MachineVmProblem | string | null;
 	resourceLimits: ResourceLimits | string | null;
 	resourceReport: ResourcesReport | string | null;
+	capabilities: string[] | string | null;
 };
 
 const COLUMNS = `id, kind, user_id AS "userId", label, repositories, auto_run AS "autoRun", shared,
 	token_hash AS "tokenHash", credential_ciphertext AS ciphertext, credential_revision AS revision,
 	created_at AS "createdAt", last_seen_at AS "lastSeenAt", reauthorize_at AS "reauthorizeAt",
 	revoked_at AS "revokedAt", vm_problem AS "vmProblem", resource_limits AS "resourceLimits",
-	resource_report AS "resourceReport"`;
+	resource_report AS "resourceReport", capabilities`;
 
 /** A jsonb column, which the driver may hand back as text. */
 function parsed<T>(value: T | string): T {
@@ -72,6 +73,7 @@ function machine(row: MachineRow): StoredMachine {
 			: {}),
 		...(row.resourceLimits ? { resourceLimits: parsed(row.resourceLimits) } : {}),
 		...(row.resourceReport ? { resourceReport: parsed(row.resourceReport) } : {}),
+		...(row.capabilities ? { capabilities: parsed(row.capabilities) } : {}),
 	};
 }
 
@@ -208,6 +210,15 @@ export class PostgresMachineStore implements MachineStore {
 				RETURNING id
 			`;
 			return updated.length > 0;
+		});
+	}
+	reportCapabilities(id: string, capabilities?: string[]) {
+		return this.run("record machine capabilities", async () => {
+			await this.sql`
+				UPDATE machines
+				SET capabilities = ${capabilities ? JSON.stringify(capabilities) : null}::text::jsonb
+				WHERE id = ${id} AND revoked_at IS NULL
+			`;
 		});
 	}
 	reportResources(id: string, report?: ResourcesReport) {

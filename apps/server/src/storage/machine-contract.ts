@@ -660,6 +660,40 @@ export function machineContract(name: string, factory: StorageFactory) {
 			}
 		});
 
+		it("keeps the capabilities a machine reports, and what a document needs", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let { userId, channelId } = await userAndChannel(storage);
+				let input = machine(userId);
+				await storage.machines.create(input);
+				expect((await storage.machines.get(input.id))?.capabilities).toBeUndefined();
+				await storage.machines.reportCapabilities(input.id, ["os:linux", "tool:verus"]);
+				expect((await storage.machines.get(input.id))?.capabilities)
+					.toEqual(["os:linux", "tool:verus"]);
+				await storage.machines.reportCapabilities(input.id);
+				expect((await storage.machines.get(input.id))?.capabilities).toBeUndefined();
+				expect((await storage.channels.get(channelId))?.needs).toBeUndefined();
+				let set = await storage.channels.setNeeds({
+					id: channelId,
+					needs: ["os:windows", "tool:verus"],
+				});
+				expect(set.changed).toBe(true);
+				expect(set.channel.needs).toEqual(["os:windows", "tool:verus"]);
+				expect((await storage.channels.get(channelId))?.needs).toEqual([
+					"os:windows",
+					"tool:verus",
+				]);
+				expect(
+					(await storage.channels.setNeeds({ id: channelId, needs: ["os:windows", "tool:verus"] }))
+						.changed,
+				).toBe(false);
+				await storage.channels.setNeeds({ id: channelId, needs: [] });
+				expect((await storage.channels.get(channelId))?.needs).toBeUndefined();
+			} finally {
+				await storage.close();
+			}
+		});
+
 		it("remembers each repository a machine connects, once", async () => {
 			let storage = await openedStorage(factory);
 			try {
