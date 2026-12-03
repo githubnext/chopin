@@ -1,4 +1,5 @@
 import { installJobCleanup } from "./job.test-fixtures";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 import { expect, spyOn, test } from "bun:test";
 import * as Chat from "./service";
 import { runJobTool } from "../agent/job-scope";
@@ -75,8 +76,8 @@ test("archiving cancels a job queued behind a human turn without dropping human 
 	let queued = Chat.job(state.context, JOB, "job later", "session");
 	state.chat.waiting.push({ id: "human-later", handle: "ana", text: "Human later" });
 	expect(state.chat.waiting).toHaveLength(2);
-	Chat.cancelQueuedJobs(state.context, "This document was archived.");
-	expect(await queued).toEqual({
+	Chat.cancelQueuedJobs(state.context, chopinWords("This document was archived."));
+	expect<unknown>(await queued).toEqual({
 		status: "failed",
 		reason: "This document was archived.",
 	});
@@ -105,10 +106,15 @@ test("archive reset fences a job shifted out of the queue during persistence", a
 	state.emit("session.idle");
 	await entered.promise;
 	expect(state.chat.waiting).toEqual([]);
-	Chat.cancelQueuedJobs(state.context, "This document was archived.");
-	await Chat.resetAgent(state.chat, undefined, undefined, "This document was archived.");
+	Chat.cancelQueuedJobs(state.context, chopinWords("This document was archived."));
+	await Chat.resetAgent(
+		state.chat,
+		undefined,
+		undefined,
+		chopinWords("This document was archived."),
+	);
 	release.resolve();
-	expect(await queued).toEqual({
+	expect<unknown>(await queued).toEqual({
 		status: "failed",
 		reason: "This document was archived.",
 	});

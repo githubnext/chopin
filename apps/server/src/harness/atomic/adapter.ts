@@ -646,7 +646,9 @@ export function replyFailure(
 	let status = reply.diagnostics
 		?.filter(diagnostic => diagnostic.type.endsWith("_response_failure"))
 		.map(diagnostic => (diagnostic.details as { status?: unknown } | undefined)?.status)
-		.find(value => typeof value === "number");
+		.find(value =>
+			typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599
+		);
 	let retryAt = retryAtAfter(reply.retryAfterMs, now);
 	return new ProviderFailure(words, {
 		...typeof status === "number" ? { status } : {},

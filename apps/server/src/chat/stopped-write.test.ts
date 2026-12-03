@@ -4,6 +4,7 @@
  * applied, and its line in Chat says it was applied and what stopped the turn.
  */
 import { expect, test } from "bun:test";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 import { ulid } from "@chopin/dialect";
 
 import * as Chat from "./service";
@@ -144,7 +145,7 @@ const STOPS = {
 				ts: 0,
 			}),
 		stop: async (context: Chat.Room) =>
-			Chat.interrupt(context.chat, "A restart interrupted this reply."),
+			Chat.interrupt(context.chat, chopinWords("A restart interrupted this reply.")),
 	},
 	instruction: {
 		cause: "@bo's instruction from Whole app stopped the turn",

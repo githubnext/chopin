@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 
 import * as Jobs from "./jobs";
 import { AT, card } from "./jobs.test-fixtures";
@@ -7,7 +8,7 @@ describe("Planner job queue", () => {
 	test("restore converts an interrupted running job to a failed, non-replayed job", () => {
 		let running = Jobs.start(Jobs.enqueue([], card("m1"), AT), "refine:W1:m1", AT);
 		let restored = Jobs.restore(JSON.parse(JSON.stringify(running)));
-		expect(restored[0]).toEqual({
+		expect<unknown>(restored[0]).toEqual({
 			id: "refine:W1:m1",
 			kind: "refine",
 			target: "W1",
@@ -59,11 +60,11 @@ describe("Planner job queue", () => {
 		let done = Jobs.settle([running], running.id, { status: "done", output: "{}" }, AT)[0]!;
 		let failed = Jobs.settle([running], running.id, {
 			status: "failed",
-			reason: "Planner unavailable",
+			reason: chopinWords("Planner unavailable"),
 		}, AT)[0]!;
 		let skipped = Jobs.settle([running], running.id, {
 			status: "skipped",
-			reason: "AGENT=off",
+			reason: chopinWords("AGENT=off"),
 		}, AT)[0]!;
 		let cases: Array<[string, unknown]> = [
 			["pending reason", [{ ...pending, reason: "old" }]],

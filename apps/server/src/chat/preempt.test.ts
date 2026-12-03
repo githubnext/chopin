@@ -34,7 +34,10 @@ test("a message to the Planner while a background job runs starts the person's t
 
 	// Accepted, never refused, and the job's turn gives way to the person's.
 	expect(frames).toEqual([expect.objectContaining({ kind: "chat:send", id: ask.requestId })]);
-	expect(await job).toEqual({ status: "preempted", reason: "A person asked the Planner." });
+	expect<unknown>(await job).toEqual({
+		status: "preempted",
+		reason: "A person asked the Planner.",
+	});
 	await until(() => h.prompts.length === 2);
 	expect(h.prompts[1]).toContain("what is the plan?");
 	expect(h.chat.job).toBeUndefined();

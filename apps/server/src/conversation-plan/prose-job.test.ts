@@ -1,3 +1,4 @@
+import { chopinWords } from "@chopin/protocol/agent-failure";
 import { expect, test } from "bun:test";
 import {
 	appendProseEffect,
@@ -174,7 +175,7 @@ test("writeup projects only the current saved generation's unfinished prose job"
 
 test("a failed write-up says why in plain words, never naming a tool", () => {
 	let id = `prose:${CARD}:decided:${CARD}:1`;
-	let failed = (reason: string) => ({
+	let failed = (said: string) => ({
 		conversationPlanJobs: [{
 			id,
 			kind: "prose" as const,
@@ -182,12 +183,12 @@ test("a failed write-up says why in plain words, never naming a tool", () => {
 			trigger: `decided:${CARD}:1`,
 			status: "failed" as const,
 			attempts: 1,
-			reason,
+			reason: chopinWords(said),
 			at: "2026-10-07T00:00:00.000Z",
 		}],
 		conversationPlanPendingEffects: [],
 	});
-	expect(writeup(
+	expect<unknown>(writeup(
 		failed(
 			"The Planner's write_decision_prose failed twice: the document changed while it was being written.",
 		),
@@ -197,9 +198,11 @@ test("a failed write-up says why in plain words, never naming a tool", () => {
 		job: id,
 		reason: "Writing it failed twice: the document changed while it was being written.",
 	});
-	expect(writeup(failed("The Planner ended without calling write_decision_prose."), record()))
+	expect<unknown>(
+		writeup(failed("The Planner ended without calling write_decision_prose."), record()),
+	)
 		.toEqual({ status: "failed", job: id, reason: "chopin finished without writing it." });
-	expect(writeup(failed("The machine disconnected during the turn."), record()))
+	expect<unknown>(writeup(failed("The machine disconnected during the turn."), record()))
 		.toEqual({ status: "failed", job: id, reason: "The machine disconnected during the turn." });
 });
 

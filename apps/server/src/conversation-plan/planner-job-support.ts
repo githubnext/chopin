@@ -4,11 +4,7 @@ import type { PlannerJobDeps } from "./planner-job-types";
 import { isWhyTrigger, settleIntent } from "./prose-job";
 import { followupIntent } from "../questions/decision-followup";
 import { PLANNER_NAME } from "@chopin/protocol/address";
-
-export function reason(value: unknown, fallback: string): string {
-	let text = value instanceof Error ? value.message : String(value ?? "");
-	return text.trim().slice(0, 500) || fallback;
-}
+import { chopinWords } from "@chopin/protocol/agent-failure";
 
 export function outcome(value: JobOutcome): JobOutcome {
 	if (value?.status === "done") {
@@ -20,15 +16,20 @@ export function outcome(value: JobOutcome): JobOutcome {
 				return value;
 			} catch {}
 		}
-		return { status: "failed", reason: "Invalid Planner job output." };
+		return { status: "failed", reason: chopinWords("Invalid Planner job output.") };
 	}
 	if (
 		value?.status === "failed" || value?.status === "skipped" || value?.status === "deferred"
 		|| value?.status === "preempted"
 	) {
-		return { status: value.status, reason: reason(value.reason, "Planner job failed.") };
+		// A runner's reason is already one Chat may show; it is only kept to the length jobs keep.
+		let kept = typeof value.reason === "string" ? value.reason.trim().slice(0, 500) : "";
+		return {
+			status: value.status,
+			reason: kept ? chopinWords(kept) : chopinWords("Planner job failed."),
+		};
 	}
-	return { status: "failed", reason: "Invalid Planner job outcome." };
+	return { status: "failed", reason: chopinWords("Invalid Planner job outcome.") };
 }
 
 function title(plan: PlannerJobDeps["plan"], id: string): string {

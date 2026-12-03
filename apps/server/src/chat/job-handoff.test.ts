@@ -16,7 +16,10 @@ test("a queue handoff persist failure settles the shifted job", async () => {
 	await until(() => state.prompts.length === 1);
 	let queued = Chat.job(state.context, JOB, "later", "session");
 	state.emit("session.idle");
-	expect(await queued).toEqual({ status: "failed", reason: "handoff unavailable" });
+	expect<unknown>(await queued).toEqual({
+		status: "failed",
+		reason: "The Planner turn could not be saved.",
+	});
 	expect(state.prompts).toHaveLength(1);
 	expect(state.chat.busy).toBe(false);
 	expect(state.chat.waiting).toEqual([]);
@@ -43,5 +46,5 @@ test("closing during queue handoff settles a job already removed from waiting", 
 	let closing = Chat.close(state.chat);
 	release.resolve();
 	await closing;
-	expect(await queued).toEqual({ status: "failed", reason: "The document closed." });
+	expect<unknown>(await queued).toEqual({ status: "failed", reason: "The document closed." });
 });

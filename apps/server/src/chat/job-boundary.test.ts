@@ -12,7 +12,7 @@ test("a job refuses an inactive write even after its own tool recorded output", 
 	await until(() => h.prompts.length === 1);
 	await runJobTool(h.chat, "refine_decision", async () => ({ output: {} }));
 	h.emitPart({ type: "tool-call", toolCallId: "bad", toolName: "edit_plan", input: {} });
-	expect(await running).toEqual({
+	expect<unknown>(await running).toEqual({
 		status: "failed",
 		reason: "Planner tool boundary failure: edit_plan",
 	});
@@ -30,7 +30,7 @@ test("a job does not trust a result without its live call identity", async () =>
 		input: {},
 		output: '{"added":1}',
 	});
-	expect(await running).toEqual({
+	expect<unknown>(await running).toEqual({
 		status: "failed",
 		reason: "Planner tool boundary failure: unrecognized job tool result",
 	});
@@ -50,7 +50,7 @@ test("a tool result cannot replace output produced by the captured own-tool wrap
 		output: '{"added":1}',
 	});
 	h.emit("session.idle");
-	expect(await running).toEqual({
+	expect<unknown>(await running).toEqual({
 		status: "failed",
 		reason: "The Planner ended without calling refine_decision.",
 	});
@@ -62,7 +62,7 @@ test("a job aborts a permission refusal without publishing tool details", async 
 	await until(() => h.prompts.length === 1);
 	h.emitPart({ type: "tool-call", toolCallId: "own", toolName: "refine_decision", input: {} });
 	h.emitPart({ type: "tool-output-denied", toolCallId: "own", toolName: "refine_decision" });
-	expect(await running).toEqual({
+	expect<unknown>(await running).toEqual({
 		status: "failed",
 		reason: "Planner tool permission was denied.",
 	});

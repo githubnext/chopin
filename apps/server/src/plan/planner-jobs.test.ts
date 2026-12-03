@@ -21,7 +21,7 @@ test("restart durably records an interrupted Planner job before opening", async 
 	};
 	let opened = await Service.open(context.channel.id, context.backend, context.server);
 	try {
-		expect(opened.conversationPlanJobs.map(job => [job.status, job.reason])).toEqual([
+		expect<unknown>(opened.conversationPlanJobs.map(job => [job.status, job.reason])).toEqual([
 			["failed", "interrupted"],
 			["done", undefined],
 		]);

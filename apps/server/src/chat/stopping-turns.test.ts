@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 
 import { createPlannerAgent } from "../harness/agents";
 import { openPlannerSession } from "../harness/session";
@@ -178,7 +179,7 @@ test("a running turn that is cut off says so in the Chat, once, and the process 
 	try {
 		await send("a long one");
 		await until(() => turns.length === 1, "the turn to start");
-		Chat.interrupt(opened.plan.chat, "A restart interrupted this reply.");
+		Chat.interrupt(opened.plan.chat, chopinWords("A restart interrupted this reply."));
 		await Chat.settled(opened.plan.chat);
 		let notices = opened.plan.chat.entries.filter(entry =>
 			entry.author.kind === "system" && entry.text === "A restart interrupted this reply."
@@ -199,7 +200,7 @@ for (let where of ["Chat", "a thread"] as const) {
 			let ended = false;
 			let draining = finishTurns({
 				busy: () => Chat.busyChats(opened.plan.chat),
-				interrupt: busy => Chat.interrupt(busy, "A restart interrupted this reply."),
+				interrupt: busy => Chat.interrupt(busy, chopinWords("A restart interrupted this reply.")),
 				settled: Chat.settled,
 				beforeInterrupt() {},
 			}, { waitMs: 600 }).finally(() => ended = true);

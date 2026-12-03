@@ -1,3 +1,4 @@
+import type { ClassifiedReason } from "./agent-failure";
 import type { Frame, Request } from "./index";
 import type { Plan } from "./plan";
 
@@ -37,7 +38,7 @@ export type BuildRequest = {
 	expiresAt: number;
 	state: "queued" | "starting" | "running" | "stopped" | "failed";
 	session?: string;
-	error?: string;
+	error?: ClassifiedReason;
 	/**
 	 * A failed build's: when the wait its agent's model provider asked for ends, in milliseconds since
 	 * the epoch. A build started before then fails the same way, so Retry waits for it.

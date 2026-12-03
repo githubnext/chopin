@@ -12,21 +12,21 @@ test("closing resolves queued and active jobs, and the queue has a bound", async
 	let waiting = Chat.job(queued.context, JOB, "prompt", "session");
 	expect(queued.chat.waiting).toHaveLength(1);
 	await Chat.close(queued.chat);
-	expect(await waiting).toEqual({ status: "failed", reason: "The document closed." });
+	expect<unknown>(await waiting).toEqual({ status: "failed", reason: "The document closed." });
 	expect(queued.chat.waiting).toEqual([]);
 
 	let active = harness();
 	let running = Chat.job(active.context, JOB, "prompt", "session");
 	await until(() => active.prompts.length === 1);
 	await Chat.close(active.chat);
-	expect(await running).toEqual({ status: "failed", reason: "The document closed." });
+	expect<unknown>(await running).toEqual({ status: "failed", reason: "The document closed." });
 
 	let full = harness();
 	full.chat.busy = true;
 	for (let index = 0; index < 20; index++) {
 		full.chat.waiting.push({ id: `w${index}`, handle: "ana", text: "human" });
 	}
-	expect(await Chat.job(full.context, JOB, "prompt", "session")).toEqual({
+	expect<unknown>(await Chat.job(full.context, JOB, "prompt", "session")).toEqual({
 		status: "skipped",
 		reason: "The Planner queue is full.",
 	});
@@ -47,7 +47,7 @@ test("an ephemeral state broadcast failure cannot strand a job, and a job waitin
 	let waiting = Chat.job(queued.context, JOB, "prompt", "session");
 	expect(queued.chat.waiting).toHaveLength(1);
 	await Chat.close(queued.chat);
-	expect(await waiting).toEqual({ status: "failed", reason: "The document closed." });
+	expect<unknown>(await waiting).toEqual({ status: "failed", reason: "The document closed." });
 });
 
 test("a final persist failure settles the job and releases the queue", async () => {
@@ -67,7 +67,7 @@ test("a final persist failure settles the job and releases the queue", async () 
 		}),
 	]);
 	expect(outcome.status).toBe("failed");
-	expect(await queued).toEqual({
+	expect<unknown>(await queued).toEqual({
 		status: "failed",
 		reason: "The Planner turn could not be saved.",
 	});

@@ -8,7 +8,7 @@ installJobCleanup();
 
 test("job skips disabled and unavailable Planner sessions without transcript entries", async () => {
 	let off = harness(false);
-	expect(await Chat.job(off.context, JOB, "exact prompt", "session")).toEqual({
+	expect<unknown>(await Chat.job(off.context, JOB, "exact prompt", "session")).toEqual({
 		status: "skipped",
 		reason: "The Planner is off (AGENT=off).",
 	});
@@ -26,9 +26,9 @@ test("job skips disabled and unavailable Planner sessions without transcript ent
 		async () => {
 			throw new Error("credential expired");
 		};
-	expect(await Chat.job(credentials.context, JOB, "prompt", "session")).toEqual({
+	expect<unknown>(await Chat.job(credentials.context, JOB, "prompt", "session")).toEqual({
 		status: "skipped",
-		reason: "credential expired",
+		reason: "The AI provider refused the sign-in or key it was given.",
 	});
 });
 
@@ -63,9 +63,10 @@ test("job sends its prompt verbatim and keeps backscroll while suppressing model
 test("job fails on SDK send error, session error after tool output, and a tool-less idle", async () => {
 	let send = harness();
 	send.setSendError(new Error("send unavailable"));
-	expect(await Chat.job(send.context, JOB, "prompt", "session")).toEqual({
+	// The words of what failed go to the server's log; the job says only their kind.
+	expect<unknown>(await Chat.job(send.context, JOB, "prompt", "session")).toEqual({
 		status: "failed",
-		reason: "send unavailable",
+		reason: "The AI provider was unavailable or overloaded.",
 	});
 	expect(send.chat.entries).toEqual([]);
 
@@ -74,14 +75,17 @@ test("job fails on SDK send error, session error after tool output, and a tool-l
 	await until(() => crashed.prompts.length === 1);
 	await runJobTool(crashed.chat, "refine_decision", async () => ({ output: { added: 1 } }));
 	crashed.emit("session.error", { message: "model failed after the write" });
-	expect(await work).toEqual({ status: "failed", reason: "model failed after the write" });
+	expect<unknown>(await work).toEqual({
+		status: "failed",
+		reason: "The model or its provider failed for another reason.",
+	});
 	expect(crashed.chat.entries).toEqual([]);
 
 	let idle = harness();
 	let empty = Chat.job(idle.context, JOB, "prompt", "session");
 	await until(() => idle.prompts.length === 1);
 	idle.emit("session.idle");
-	expect(await empty).toEqual({
+	expect<unknown>(await empty).toEqual({
 		status: "failed",
 		reason: "The Planner ended without calling refine_decision.",
 	});
@@ -91,5 +95,5 @@ test("job fails on SDK send error, session error after tool output, and a tool-l
 	let bounded = await Chat.job(long.context, JOB, "prompt", "session");
 	expect(bounded.status).toBe("failed");
 	if (bounded.status === "done") throw new Error("a failed send completed the job");
-	expect(bounded.reason).toHaveLength(500);
+	expect<unknown>(bounded.reason).toBe("The model or its provider failed for another reason.");
 });

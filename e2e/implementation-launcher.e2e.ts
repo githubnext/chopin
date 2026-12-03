@@ -1,3 +1,4 @@
+import { chopinWords } from "../packages/protocol/agent-failure";
 import { content, expect, roomPath, test } from "./room";
 import { execFileSync, spawn } from "node:child_process";
 import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -1175,7 +1176,7 @@ test("a build whose agent was stopped at its time limit after every task reads a
 	built.builds = built.builds.map(build => ({
 		...build,
 		state: "failed",
-		error: "Its agent ran for 4 hours, so chopin stopped it.",
+		error: chopinWords("Its agent ran for 4 hours, so chopin stopped it."),
 	}));
 	await seed("# Long build\n\nIts agent kept going after the last task.\n", built);
 	let page = await enter("ana");

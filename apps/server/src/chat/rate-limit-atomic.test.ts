@@ -17,6 +17,7 @@ import { createAtomicAdapter } from "../harness/atomic/adapter";
 import { openPlannerSession } from "../harness/session";
 import * as Plan from "../plan/service";
 import { linkAuth } from "../testing/agent-link";
+import { JOB } from "./job.test-fixtures";
 import { configured } from "../testing/config";
 import { PROVIDER_SECRETS, providerWordsWithSecrets } from "./provider-secrets.test-fixtures";
 import { retryTarget } from "./retry";
@@ -185,7 +186,7 @@ async function atomicRoom(model = "limited/model") {
 			text,
 			ts: 0,
 		} as never);
-	return { plan, send, published };
+	return { plan, send, published, context, member: logins.get("member") };
 }
 
 test(
@@ -243,6 +244,14 @@ test(
 		expect(notice.text).toBe(notice.turnFailure!.detail!);
 		let told = JSON.stringify(room.plan.chat.entries) + room.published.join("\n");
 		for (let secret of PROVIDER_SECRETS) expect(told).not.toContain(secret);
+		// A background job on the same Planner is told the same, and so is the room.
+		let job = await Chat.job(room.context, JOB, "Refine the decision.", room.member);
+		expect<unknown>(job).toEqual({
+			status: "failed",
+			reason: "The AI provider refused the sign-in or key it was given (HTTP 401, refusing/model).",
+		});
+		let jobTold = JSON.stringify(job) + room.published.join("\n");
+		for (let secret of PROVIDER_SECRETS) expect(jobTold).not.toContain(secret);
 	},
 	30_000,
 );

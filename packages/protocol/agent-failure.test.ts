@@ -37,37 +37,44 @@ test("reads a failed turn's words only where its status tells nothing, and knows
 });
 
 test("tells Chopin a failure in its own words, with only a status and names of the agent's", () => {
-	expect(failureReason({ status: 429, provider: "openai", model: "gpt-6-luna" }, "")).toBe(
+	expect<unknown>(failureReason({ status: 429, provider: "openai", model: "gpt-6-luna" }, "")).toBe(
 		"Its AI provider's rate limit was reached (HTTP 429, openai/gpt-6-luna).",
 	);
-	expect(failureReason({ status: 401, provider: "anthropic", model: "anthropic/claude" }, "")).toBe(
+	expect<unknown>(
+		failureReason({ status: 401, provider: "anthropic", model: "anthropic/claude" }, ""),
+	).toBe(
 		"Its AI provider refused the sign-in or key it was given (HTTP 401, anthropic/claude).",
 	);
-	expect(failureReason({}, "terminated")).toBe("Its agent's turn failed for another reason.");
+	expect<unknown>(failureReason({}, "terminated")).toBe(
+		"Its agent's turn failed for another reason.",
+	);
 	// A name that is not one, as words an agent could put there would be, is left out.
-	expect(failureReason({ status: 401, provider: "sk-a b", model: "x\ny" }, "")).toBe(
+	expect<unknown>(failureReason({ status: 401, provider: "sk-a b", model: "x\ny" }, "")).toBe(
 		"Its AI provider refused the sign-in or key it was given (HTTP 401).",
 	);
 	// Nor is a status that is not one an HTTP answer can have.
 	for (let status of [99, 600, 4290, 429.5]) {
-		expect(failureReason({ status }, "")).toBe("Its agent's turn failed for another reason.");
+		expect<unknown>(failureReason({ status }, "")).toBe(
+			"Its agent's turn failed for another reason.",
+		);
 	}
-	expect(failureReason({ status: 100 }, "")).toBe(
+	expect<unknown>(failureReason({ status: 100 }, "")).toBe(
 		"Its agent's turn failed for another reason (HTTP 100).",
 	);
-	expect(failureReason({ status: 599 }, "")).toBe(
+	expect<unknown>(failureReason({ status: 599 }, "")).toBe(
 		"Its AI provider was unavailable or overloaded (HTTP 599).",
 	);
 });
 
 test("tells a Planner's failed reply in the same set's words, as Chat says them under the reply", () => {
-	expect(failureReason({ status: 429, provider: "limited", model: "model" }, "", "reply")).toBe(
-		"The AI provider's rate limit was reached (HTTP 429, limited/model).",
-	);
-	expect(failureReason({}, "Incorrect API key provided: sk-abc", "reply")).toBe(
+	expect<unknown>(failureReason({ status: 429, provider: "limited", model: "model" }, "", "reply"))
+		.toBe(
+			"The AI provider's rate limit was reached (HTTP 429, limited/model).",
+		);
+	expect<unknown>(failureReason({}, "Incorrect API key provided: sk-abc", "reply")).toBe(
 		"The AI provider refused the sign-in or key it was given.",
 	);
-	expect(failureReason({}, "terminated", "reply")).toBe(
+	expect<unknown>(failureReason({}, "terminated", "reply")).toBe(
 		"The model or its provider failed for another reason.",
 	);
 });

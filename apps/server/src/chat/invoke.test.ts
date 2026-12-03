@@ -1180,7 +1180,7 @@ test("a failed turn's notice says why it ended, for the member message and child
 	await context.chat.running;
 	let notice = context.chat.entries.at(-1)!;
 	expect(notice.text).toBe("The AI provider's rate limit was reached.");
-	expect(notice.turnFailure).toEqual({
+	expect<unknown>(notice.turnFailure).toEqual({
 		kind: "error",
 		detail: "The AI provider's rate limit was reached.",
 		request: requestId,

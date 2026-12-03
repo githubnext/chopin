@@ -1,4 +1,7 @@
+import { chopinWords } from "@chopin/protocol/agent-failure";
 import { JOB_TOOLS, WRITE_TOOLS } from "../agent/job-scope";
+import { loggedFailure, reasonOf } from "./turn-failure";
+import type { ClassifiedReason } from "@chopin/protocol/agent-failure";
 import type { TextStreamPart, ToolSet } from "ai";
 import type { Room } from "./service";
 
@@ -8,7 +11,7 @@ export function translateJob(context: Room, part: TextStreamPart<ToolSet>): void
 	let job = chat.job;
 	if (!job) return;
 	let own = JOB_TOOLS[job.kind];
-	function interrupt(reason: string) {
+	function interrupt(reason: ClassifiedReason) {
 		chat.interruption ??= reason;
 		chat.turnController?.abort();
 	}
@@ -20,7 +23,7 @@ export function translateJob(context: Room, part: TextStreamPart<ToolSet>): void
 				|| chat.jobCalls?.has(part.toolCallId)
 			) {
 				console.error(`[chat] boundary failure: inactive job tool ${part.toolName}`);
-				interrupt(`Planner tool boundary failure: ${part.toolName}`);
+				interrupt(chopinWords(`Planner tool boundary failure: ${part.toolName}`));
 				return;
 			}
 			chat.jobCalls?.set(part.toolCallId, part.toolName);
@@ -32,11 +35,11 @@ export function translateJob(context: Room, part: TextStreamPart<ToolSet>): void
 			let name = chat.jobCalls?.get(part.toolCallId);
 			chat.jobCalls?.delete(part.toolCallId);
 			if (!name || "toolName" in part && part.toolName !== name) {
-				interrupt("Planner tool boundary failure: unrecognized job tool result");
+				interrupt(chopinWords("Planner tool boundary failure: unrecognized job tool result"));
 				return;
 			}
 			if (part.type === "tool-output-denied") {
-				interrupt("Planner tool permission was denied.");
+				interrupt(chopinWords("Planner tool permission was denied."));
 				return;
 			}
 			if (name !== own) return;
@@ -51,18 +54,20 @@ export function translateJob(context: Room, part: TextStreamPart<ToolSet>): void
 				chat.jobFailures = (chat.jobFailures ?? 0) + 1;
 				if (chat.jobFailures >= 2) {
 					let why = cause(content);
-					interrupt(
+					interrupt(chopinWords(
 						chat.jobFailureCode ?? `The Planner's ${own} failed twice${why ? `: ${why}` : ""}.`,
-					);
+					));
 				}
 			}
 			return;
 		}
 		case "tool-approval-request":
-			interrupt("Planner tool approval was denied.");
+			interrupt(chopinWords("Planner tool approval was denied."));
 			return;
 		case "error":
-			interrupt(part.error instanceof Error ? part.error.message : String(part.error));
+			// The model's or harness's words go to the server's log; the job says only their kind.
+			console.error("[chat] a Planner job's stream failed:", loggedFailure(part.error));
+			interrupt(reasonOf(part.error));
 			return;
 		default:
 			return;

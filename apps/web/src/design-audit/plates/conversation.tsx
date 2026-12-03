@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { failureReason } from "@chopin/protocol/agent-failure";
 import type { ReactNode } from "react";
 
 import { withChopinMention } from "../../chat/ask-chopin";
@@ -246,7 +247,12 @@ let NOTES: { label: string; node: ReactNode }[] = [
 let BANNERS: { label: string; node: ReactNode }[] = [
 	{
 		label: "Reply failed, Retry",
-		node: <FailureSpecimen failure={{ kind: "error", detail: "429 Too Many Requests" }} retry />,
+		node: (
+			<FailureSpecimen
+				failure={{ kind: "error", detail: failureReason({ status: 429 }, "", "reply") }}
+				retry
+			/>
+		),
 	},
 	{
 		label: "Retrying",

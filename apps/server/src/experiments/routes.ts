@@ -49,6 +49,7 @@ import type {
 	ResourceLimits,
 	ResourcesReport,
 } from "@chopin/protocol/connector";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 import { documentsPath } from "@chopin/protocol/document-url";
 import { documentUrl } from "../channels/document-url";
 import { isChannelId } from "../channels/id";
@@ -3726,9 +3727,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					// machine's slot, offered first, forever.
 					if (error.code === "repository-forbidden" && id) {
 						let gone = await auth.storage.channels.get(documentId);
-						let why = gone
-							? `This machine's owner can no longer push to ${gone.repositoryOwner}/${gone.repositoryName}.`
-							: "This machine's owner can no longer push to this repository.";
+						let why = chopinWords(
+							gone
+								? `This machine's owner can no longer push to ${gone.repositoryOwner}/${gone.repositoryName}.`
+								: "This machine's owner can no longer push to this repository.",
+						);
 						await implementation.refused(documentId, id, "forbidden", why);
 						fail("invalid-state", why);
 					}

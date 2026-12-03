@@ -1,4 +1,5 @@
 /** Connects durable conversation processing to the current authenticated Chat runtime. */
+import { chopinWords } from "@chopin/protocol/agent-failure";
 import * as Chat from "../chat/service";
 import * as Plan from "../plan/service";
 import * as Questions from "../questions/service";
@@ -137,7 +138,9 @@ export function createConversationRuntime(deps: RuntimeDeps) {
 			exclusive: action => Plan.exclusive(opened, action),
 			persist: () => Plan.persistExclusive(opened),
 			runner: async (job, prompt, signal) => {
-				if (!active()) return { status: "skipped", reason: "The document is unavailable." };
+				if (!active()) {
+					return { status: "skipped", reason: chopinWords("The document is unavailable.") };
+				}
 				if (job.kind === "decision-followup") {
 					let record = opened.records.get(job.target);
 					if (record && record.followUp?.appliedGeneration === decisionGeneration(record)) {
@@ -147,7 +150,7 @@ export function createConversationRuntime(deps: RuntimeDeps) {
 				if (!deps.config.agent) {
 					return {
 						status: job.threadId ? "failed" : "skipped",
-						reason: "The Planner is off (AGENT=off).",
+						reason: chopinWords("The Planner is off (AGENT=off)."),
 					};
 				}
 				let claim = contexts.claim(opened, job);
@@ -162,7 +165,9 @@ export function createConversationRuntime(deps: RuntimeDeps) {
 					)
 					: {
 						status: job.threadId ? "failed" : "skipped",
-						reason: "No signed-in member is available to supply the Planner credential.",
+						reason: chopinWords(
+							"No signed-in member is available to supply the Planner credential.",
+						),
 					};
 			},
 			prompt: job => PROMPT_FOR[job.kind]?.(opened, job),

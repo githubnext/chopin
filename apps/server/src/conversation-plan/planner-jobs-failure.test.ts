@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 import * as Jobs from "./jobs";
 import { AT, harness, interrupt } from "./planner-jobs.test-fixtures";
 
@@ -10,7 +11,7 @@ describe("createPlannerJobs", () => {
 			await new Promise<void>(resolve =>
 				signal?.addEventListener("abort", () => resolve(), { once: true })
 			);
-			return { status: "failed", reason: "stopped" };
+			return { status: "failed", reason: chopinWords("stopped") };
 		}, { failPersist: attempt => attempt === 3 });
 		await h.service.enqueue({ kind: "refine", target: "W1", trigger: "m1" });
 		await entered.promise;

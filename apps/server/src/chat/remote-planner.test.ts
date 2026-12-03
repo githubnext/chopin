@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 
 import { ActiveOwnerBindings } from "../agent/active-owner";
 import { createPlannerAgent } from "../harness/agents";
@@ -1602,7 +1603,7 @@ test("a restart that cuts a turn off while its edit's input is still streaming s
 	await streaming.promise;
 	await until(() => context.chat.entries.some(entry => entry.tools?.length));
 	let before = Plan.source(context.plan);
-	Chat.interrupt(context.chat, "A restart interrupted this reply.");
+	Chat.interrupt(context.chat, chopinWords("A restart interrupted this reply."));
 	await context.chat.running;
 
 	expect(Plan.source(context.plan)).toBe(before);
@@ -1699,8 +1700,9 @@ for (
 		await holding.promise;
 		let running = context.chat.running;
 		if (how === "a Stop") await Chat.abort(context, room.ws);
-		else if (how === "a restart") Chat.interrupt(context.chat, "A restart interrupted this reply.");
-		else for (let socket of server.sockets) socket.close(1001, "network failed");
+		else if (how === "a restart") {
+			Chat.interrupt(context.chat, chopinWords("A restart interrupted this reply."));
+		} else for (let socket of server.sockets) socket.close(1001, "network failed");
 		await Bun.sleep(20);
 		gate.resolve();
 		await running;
@@ -2405,7 +2407,7 @@ for (let where of ["Chat", "a thread"] as const) {
 		expect(
 			await finishTurns({
 				busy: () => Chat.busyChats(context.chat),
-				interrupt: busy => Chat.interrupt(busy, "A restart interrupted this reply."),
+				interrupt: busy => Chat.interrupt(busy, chopinWords("A restart interrupted this reply.")),
 				settled: Chat.settled,
 				beforeInterrupt: () => server.attachments.shutdown(),
 			}, { waitMs: 0 }),
@@ -2621,13 +2623,20 @@ test("rebinds a running remote Planner turn across consecutive GitHub credential
 			plan.chat,
 			sessionId,
 			revision,
-			"GitHub credentials refreshed, so chopin's session was restarted. Ask it to continue.",
+			chopinWords(
+				"GitHub credentials refreshed, so chopin's session was restarted. Ask it to continue.",
+			),
 		);
 	});
 	revocations.add(async sessionId => {
 		owners.revokeSession(sessionId);
 		server.attachments.sessionRevoked(sessionId);
-		await Chat.resetAgent(plan.chat, sessionId, undefined, "Your GitHub sign-in ended.");
+		await Chat.resetAgent(
+			plan.chat,
+			sessionId,
+			undefined,
+			chopinWords("Your GitHub sign-in ended."),
+		);
 	});
 
 	let repoTokens: string[] = [];
@@ -2889,7 +2898,9 @@ test("keeps host tools working through a delegated machine-token rotation before
 			plan.chat,
 			sessionId,
 			revision,
-			"GitHub credentials refreshed, so chopin's session was restarted. Ask it to continue.",
+			chopinWords(
+				"GitHub credentials refreshed, so chopin's session was restarted. Ask it to continue.",
+			),
 		);
 	});
 
@@ -3054,7 +3065,9 @@ test("keeps a retained session alive when its credential finishes rebinding betw
 			plan.chat,
 			sessionId,
 			rev,
-			"GitHub credentials refreshed, so chopin's session was restarted. Ask it to continue.",
+			chopinWords(
+				"GitHub credentials refreshed, so chopin's session was restarted. Ask it to continue.",
+			),
 		);
 	});
 	let agent = createPlannerAgent(createRemoteAdapter());

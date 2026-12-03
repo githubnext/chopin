@@ -1,3 +1,4 @@
+import { chopinWords } from "../packages/protocol/agent-failure";
 import type { BuildRequest } from "../packages/protocol/implementation";
 import type { Graph, Run } from "../apps/server/src/tasks/graphs";
 import { type Lifecycle, transition } from "../apps/server/src/tasks/lifecycle";
@@ -17,7 +18,7 @@ export function failedBuild(graph: Graph): BuildRequest {
 		createdAt: new Date().toISOString(),
 		expiresAt: 0,
 		state: "failed",
-		error: "The agent did not start.",
+		error: chopinWords("The agent did not start."),
 	};
 }
 
@@ -58,7 +59,7 @@ export function stoppedClaimedBuild(
 		graph: started.state.graph,
 		builds: [{
 			...build,
-			error: "Stopped in Chopin.",
+			error: chopinWords("Stopped in Chopin."),
 			stoppedAtRevision: version.planRevision,
 			finishedAt: new Date().toISOString(),
 		}],

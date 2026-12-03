@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 
 import { Admission } from "../auth/admission";
 import { Machines } from "../auth/machines";
@@ -709,7 +710,7 @@ describe("MCP build_plan and shared build starter", () => {
 			"U_alice",
 			firstBuild.connectionId,
 			firstBuild.id,
-			{ state: "failed", error: "network" },
+			{ state: "failed", error: chopinWords("network") },
 		);
 		ctx.connections.release(ctx.channel.id);
 
@@ -735,7 +736,7 @@ describe("MCP build_plan and shared build starter", () => {
 			"U_alice",
 			secondBuild.connectionId,
 			secondBuild.id,
-			{ state: "failed", error: "done" },
+			{ state: "failed", error: chopinWords("done") },
 		);
 		ctx.connections.release(ctx.channel.id);
 		ctx.opened.plan.live = {

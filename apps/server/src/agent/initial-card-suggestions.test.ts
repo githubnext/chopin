@@ -82,7 +82,7 @@ test("a failed initial suggestion leaves the created card intact and can retry t
 	await jobs.idle();
 	let failed = jobs.jobs().find(job => job.kind === "suggest")!;
 	expect(failed).toMatchObject({ status: "failed", target: h.intent.target });
-	expect(failed.reason).toContain("Planner suggestion unavailable");
+	expect<unknown>(failed.reason).toBe("The AI provider was unavailable or overloaded.");
 	expect(h.plan.records.size).toBe(1);
 	expect(room.project(h.plan.document)).toBe(before);
 	expect(h.plan.conversationPlan.threads[0]?.questionnaireId).toBe(h.intent.target);

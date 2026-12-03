@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 
 import * as Jobs from "./jobs";
 import { AT, card } from "./jobs.test-fixtures";
@@ -102,7 +103,7 @@ describe("Planner job queue", () => {
 			jobs = Jobs.start(jobs, Jobs.jobId(intent), AT);
 			jobs = Jobs.settle(jobs, Jobs.jobId(intent), {
 				status: "skipped",
-				reason: "The Planner is off (AGENT=off).",
+				reason: chopinWords("The Planner is off (AGENT=off)."),
 			}, AT);
 		}
 		let next = Jobs.enqueue(jobs, card("m128"), AT);
@@ -118,7 +119,7 @@ describe("Planner job queue", () => {
 		jobs = Jobs.start(jobs, Jobs.jobId(failedIntent), AT);
 		jobs = Jobs.settle(jobs, Jobs.jobId(failedIntent), {
 			status: "failed",
-			reason: "The Planner could not be reached.",
+			reason: chopinWords("The Planner could not be reached."),
 		}, AT);
 		for (let index = 0; index < Jobs.MAX_JOBS - 1; index++) {
 			let intent = card(`skipped-${index}`);
@@ -126,7 +127,7 @@ describe("Planner job queue", () => {
 			jobs = Jobs.start(jobs, Jobs.jobId(intent), AT);
 			jobs = Jobs.settle(jobs, Jobs.jobId(intent), {
 				status: "skipped",
-				reason: "The Planner is off (AGENT=off).",
+				reason: chopinWords("The Planner is off (AGENT=off)."),
 			}, AT);
 		}
 		let next = Jobs.enqueue(jobs, { kind: "suggest", target: "W2", trigger: "new" }, AT);
@@ -142,7 +143,7 @@ describe("Planner job queue", () => {
 		expect(Jobs.retry(jobs, "refine:W1:m1", AT)).toBe(jobs);
 		jobs = Jobs.settle(jobs, "refine:W1:m1", {
 			status: "failed",
-			reason: "Planner unavailable",
+			reason: chopinWords("Planner unavailable"),
 		}, AT);
 		expect(jobs[0]).toMatchObject({ status: "failed", reason: "Planner unavailable", attempts: 1 });
 		expect(Jobs.next(jobs)).toBeUndefined();
@@ -152,7 +153,7 @@ describe("Planner job queue", () => {
 		expect(Jobs.retry(retried, "refine:W1:m1", AT)).toBe(retried);
 		let skipped = Jobs.settle(Jobs.start(retried, "refine:W1:m1", AT), "refine:W1:m1", {
 			status: "skipped",
-			reason: "AGENT=off",
+			reason: chopinWords("AGENT=off"),
 		}, AT);
 		expect(skipped[0]).toMatchObject({ status: "skipped", attempts: 2 });
 		expect(Jobs.retry(skipped, "refine:W1:m1", AT)).toBe(skipped);

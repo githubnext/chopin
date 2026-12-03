@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 import * as Service from "../plan/service";
 import * as Questions from "../questions/service";
 import * as room from "../plan/room";
@@ -41,7 +42,7 @@ test("failed card commit publishes no record, draft, projection, or link and ret
 	await jobs.idle();
 	let failed = jobs.jobs()[0]!;
 	expect(failed.status).toBe("failed");
-	expect(failed.reason).toContain("card commit rejected");
+	expect<unknown>(failed.reason).toBe("The model or its provider failed for another reason.");
 	expect(h.plan.records.size).toBe(0);
 	expect(h.plan.questions.open.size).toBe(0);
 	expect(h.plan.conversationPlan.threads[0]?.questionnaireId).toBeUndefined();
@@ -110,7 +111,7 @@ test("live Planner queue capacity rejection remains retryable with the same rese
 	let h = await fixture();
 	let full = true;
 	let jobs = h.start(async job => {
-		if (full) return { status: "skipped", reason: "The Planner queue is full." };
+		if (full) return { status: "skipped", reason: chopinWords("The Planner queue is full.") };
 		let result = await h.generate(job);
 		return { status: "done", output: JSON.stringify(result.output) };
 	});

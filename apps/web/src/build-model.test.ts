@@ -1,4 +1,5 @@
 import { AI_ACCOUNT_UNCHECKED_RUN, NO_AI_ACCOUNT_RUN } from "@chopin/protocol/ai-credentials";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 import { describe, expect, it } from "bun:test";
 
 import {
@@ -142,7 +143,12 @@ describe("endedCard", () => {
 		let at = "2026-10-10T17:54:55.000Z";
 		let time = new Date(at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 		expect(returned(
-			{ ...build("failed"), error: "Stopped in Chopin.", stoppedBy: "ana", finishedAt: at },
+			{
+				...build("failed"),
+				error: chopinWords("Stopped in Chopin."),
+				stoppedBy: "ana",
+				finishedAt: at,
+			},
 			"Stopped in Chopin by @ana.",
 		)).toEqual({ title: "Stopped by @ana", detail: `At ${time}. Build plan builds it again.` });
 	});
@@ -160,14 +166,14 @@ describe("endedCard", () => {
 
 	it("says a build failed, and why", () => {
 		expect(returned(
-			{ ...build("failed"), error: "Your local agent disconnected." },
+			{ ...build("failed"), error: chopinWords("Your local agent disconnected.") },
 			"Your local agent disconnected.",
 		)).toEqual({
 			title: "Build failed",
 			detail: "Your local agent disconnected. Build plan builds it again.",
 		});
 		expect(returned(
-			{ ...build("failed"), error: "Stopped from the connector terminal." },
+			{ ...build("failed"), error: chopinWords("Stopped from the connector terminal.") },
 			"Stopped from the connector terminal.",
 		)).toEqual({
 			title: "Stopped from the connector terminal",
@@ -180,7 +186,7 @@ describe("endedCard", () => {
 		let retryAt = Date.UTC(2026, 11, 3, 15, 20);
 		let limited = {
 			...build("failed"),
-			error: "Provider rate limit reached (HTTP 429).",
+			error: chopinWords("Provider rate limit reached (HTTP 429)."),
 			retryAt,
 		};
 		expect(endedCard(snapshot({ build: limited }), now)).toEqual({
@@ -1004,7 +1010,7 @@ describe("build status", () => {
 		expect(retryAction(failed)).toBe("Retry");
 		// A Ctrl-C'd build still holds its tasks: only Return to planning, so no Retry to name.
 		let held = look(snapshot({
-			build: { ...build("stopped"), error: "Stopped from the connector terminal." },
+			build: { ...build("stopped"), error: chopinWords("Stopped from the connector terminal.") },
 			lifecycle: { execution: { state: "active" }, history: [] },
 		}));
 		expect(held).toMatchObject({ kind: "stopped", retry: false });
@@ -1017,7 +1023,11 @@ describe("build status", () => {
 		let now = Date.UTC(2026, 11, 3, 15, 0);
 		let retryAt = Date.UTC(2026, 11, 3, 15, 20);
 		let limited = snapshot({
-			build: { ...build("failed"), error: "Provider rate limit reached (HTTP 429).", retryAt },
+			build: {
+				...build("failed"),
+				error: chopinWords("Provider rate limit reached (HTTP 429)."),
+				retryAt,
+			},
 		});
 		let waiting = look(limited, { now });
 		expect(waiting).toEqual({
@@ -1030,7 +1040,11 @@ describe("build status", () => {
 		// A living document's rebuild holds its Retry the same way.
 		let rebuilt = live({
 			outOfSync: true,
-			rebuild: { ...rebuild("failed"), error: "Provider rate limit reached (HTTP 429).", retryAt },
+			rebuild: {
+				...rebuild("failed"),
+				error: chopinWords("Provider rate limit reached (HTTP 429)."),
+				retryAt,
+			},
 		});
 		expect(look(rebuilt, { now })).toMatchObject({
 			kind: "failed",
@@ -1043,8 +1057,9 @@ describe("build status", () => {
 	it("holds Build plan on a first build its model provider's wait failed once its run began, which the server returns to planning", () => {
 		let now = Date.UTC(2026, 11, 3, 15, 0);
 		let retryAt = Date.UTC(2026, 11, 3, 15, 20);
-		let error =
-			"Its AI provider's rate limit was reached (HTTP 429, github-copilot/claude-opus-5.5).";
+		let error = chopinWords(
+			"Its AI provider's rate limit was reached (HTTP 429, github-copilot/claude-opus-5.5).",
+		);
 		// As the server's releaseEndedRun leaves it: the run returned with the build's reason.
 		let returned = snapshot({
 			build: { ...build("failed"), error, retryAt },
@@ -1210,7 +1225,7 @@ describe("endedReason", () => {
 });
 
 describe("an agent stopped at its time limit", () => {
-	const SAID = "Its agent ran for 4 hours, so chopin stopped it.";
+	const SAID = chopinWords("Its agent ran for 4 hours, so chopin stopped it.");
 
 	it("is named when it ends a build short of its tasks", () => {
 		expect(endedReason({ error: SAID })).toBe("Build stopped — its agent ran for 4 hours.");

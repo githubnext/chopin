@@ -6,6 +6,7 @@
  */
 import { expect, test } from "bun:test";
 import { ulid } from "@chopin/dialect";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 
 import * as Chat from "./service";
 import {
@@ -24,8 +25,9 @@ import type { Socket } from "../wire";
 installJobCleanup();
 
 const STOPPED = "@bo's instruction from Whole app stopped the turn.";
-const RESTART =
-	"A restart interrupted this reply, and it was not run again. Ask again if you still want it.";
+const RESTART = chopinWords(
+	"A restart interrupted this reply, and it was not run again. Ask again if you still want it.",
+);
 
 /** Whether Chat says a message was not read. */
 function unread(h: ReturnType<typeof harness>): boolean {
@@ -523,7 +525,10 @@ test("a background job gives way to the instruction, as to a person's message", 
 	await until(() => h.prompts.length === 1);
 	let { placed } = await instruct(h, "Add rate limiting.");
 	expect(placed).toMatchObject({ kind: "next", interrupted: false });
-	expect(await job).toEqual({ status: "preempted", reason: "A person asked the Planner." });
+	expect<unknown>(await job).toEqual({
+		status: "preempted",
+		reason: "A person asked the Planner.",
+	});
 	await until(() => h.prompts.length === 2);
 	expect(h.prompts[1]).toBe("@bo: Add rate limiting.");
 	expect(h.chat.entries.map(entry => entry.text)).not.toContain(STOPPED);

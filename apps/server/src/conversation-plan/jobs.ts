@@ -1,7 +1,9 @@
 /** Pure transitions for the durable Planner job queue. */
 
 import { ULID } from "@chopin/dialect";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 import type { ConversationPlan } from "@chopin/protocol";
+import type { ClassifiedReason } from "@chopin/protocol/agent-failure";
 import type { JobIntent } from "./effects";
 
 export type Job = ConversationPlan.Job;
@@ -11,7 +13,7 @@ export type Job = ConversationPlan.Job;
  */
 export type JobOutcome =
 	| { status: "done"; output: string }
-	| { status: "failed" | "skipped" | "deferred" | "preempted"; reason: string };
+	| { status: "failed" | "skipped" | "deferred" | "preempted"; reason: ClassifiedReason };
 
 export const MAX_JOBS = 128;
 const MAX_TARGET = 200;
@@ -136,7 +138,7 @@ export function settle(jobs: Job[], id: string, outcome: JobOutcome, at: string)
 			return { ...rest, status: "pending", at };
 		}
 		if (outcome.status === "preempted") {
-			let reason = "A newer request replaced it.";
+			let reason = chopinWords("A newer request replaced it.");
 			return { ...rest, status: "skipped", attempts: job.attempts + 1, reason, at };
 		}
 		return outcome.status === "done"
@@ -237,7 +239,7 @@ export function restore(value: unknown): Job[] {
 		job.status === "running"
 			? job.kind === "decision-followup"
 				? { ...job, status: "pending" }
-				: { ...job, status: "failed", reason: "interrupted" }
+				: { ...job, status: "failed", reason: chopinWords("interrupted") }
 			: job
 	);
 }

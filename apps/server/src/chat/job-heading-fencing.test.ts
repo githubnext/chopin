@@ -1,4 +1,5 @@
 import { installJobCleanup } from "./job.test-fixtures";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 import { expect, spyOn, test } from "bun:test";
 import * as Chat from "./service";
 import * as Plan from "../plan/service";
@@ -67,7 +68,7 @@ test("detaching during a held naming tool fences its write and returning does no
 	let { h, release, held } = await suspendHeading(false);
 	try {
 		h.context.plannerNotAttached = async () => "Attach the Planner";
-		await Chat.resetAgent(h.plan.chat, undefined, undefined, "The Planner detached.");
+		await Chat.resetAgent(h.plan.chat, undefined, undefined, chopinWords("The Planner detached."));
 		expect(h.plan.chat.job).toBeUndefined();
 		release.resolve();
 		await until(() => h.plan.conversationPlanJobs[0]?.status === "failed");
@@ -90,7 +91,12 @@ test("detaching during a held naming tool fences its write and returning does no
 test("credential reset invalidates a held actual heading tool before its staged mutation can commit", async () => {
 	let { h, release, held } = await suspendHeading();
 	try {
-		await Chat.resetAgent(h.plan.chat, h.sessionId, 1, "Planner credentials were revoked.");
+		await Chat.resetAgent(
+			h.plan.chat,
+			h.sessionId,
+			1,
+			chopinWords("Planner credentials were revoked."),
+		);
 		expect(h.plan.chat.job).toBeUndefined();
 		release.resolve();
 		await until(() => h.plan.conversationPlanJobs[0]?.status === "failed");

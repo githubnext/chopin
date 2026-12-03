@@ -368,7 +368,7 @@ describe("design audit specimens", () => {
 		expect(chat).not.toContain("Back. The reply kept going.");
 		expect(chat).toContain(">Reconnect</button>");
 		expect(chat).toContain("Couldn't finish the reply.");
-		expect(chat).toContain("429 Too Many Requests");
+		expect(chat).toContain("rate limit was reached (HTTP 429).");
 		expect(chat).toContain("Retrying");
 		expect(chat).toContain('data-error-banner=""');
 		expect(chat).toContain('data-quiet-note=""');

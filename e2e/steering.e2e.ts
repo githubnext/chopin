@@ -526,7 +526,8 @@ test("a Retry refused because its sender no longer has an AI account keeps the f
 		expect(added.ok()).toBe(true);
 		await say(other, "FAIL the outline");
 		let failure = chat(other).locator('[data-slot="error-state"]');
-		await expect(failure).toContainText("The provider went away.");
+		// The machine's words for the failure are told by their kind, never as written.
+		await expect(failure).toContainText("The model or its provider failed for another reason.");
 		let retry = failure.getByRole("button", { name: "Retry", exact: true });
 		await expect(retry).toBeVisible();
 

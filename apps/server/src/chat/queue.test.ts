@@ -7,6 +7,7 @@
  */
 
 import { afterEach, describe, expect, it } from "bun:test";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 import { ulid } from "@chopin/dialect";
 
 import { ChatReferenceError } from "./references";
@@ -895,13 +896,13 @@ describe("a process that is stopping", () => {
 		let { chat } = room({ busy: true });
 		chat.turnController = new AbortController();
 
-		Chat.interrupt(chat, "A restart interrupted this reply.");
+		Chat.interrupt(chat, chopinWords("A restart interrupted this reply."));
 
 		expect(chat.turnController.signal.aborted).toBe(true);
-		expect(chat.interruption).toBe("A restart interrupted this reply.");
+		expect<unknown>(chat.interruption).toBe("A restart interrupted this reply.");
 		let idle = room().chat;
 		idle.turnController = new AbortController();
-		Chat.interrupt(idle, "unused");
+		Chat.interrupt(idle, chopinWords("unused"));
 		expect(idle.turnController.signal.aborted).toBe(false);
 		expect(idle.interruption).toBeUndefined();
 	});

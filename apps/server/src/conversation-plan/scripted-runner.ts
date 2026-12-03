@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { ulid } from "@chopin/dialect";
+import { chopinWords, type ClassifiedReason } from "@chopin/protocol/agent-failure";
 import { snapshotSeq } from "../chat/chronology";
 import { type Call, calls, held, MAX_SCRIPT_BYTES, reason, substitute } from "./scripted-script";
 
@@ -31,14 +32,14 @@ export function scriptedRunner(
 			script = calls(JSON.parse(data));
 		} catch (error) {
 			return (error as NodeJS.ErrnoException).code === "ENOENT"
-				? { status: "skipped", reason: `no script for ${job.kind}` }
+				? { status: "skipped", reason: chopinWords(`no script for ${job.kind}`) }
 				: { status: "failed", reason: reason(error) };
 		}
 		if (activeSignal?.aborted || chat.closed) {
-			return { status: "skipped", reason: "The scripted Planner job stopped." };
+			return { status: "skipped", reason: chopinWords("The scripted Planner job stopped.") };
 		}
 		if (chat.busy || chat.turn || chat.job) {
-			return { status: "failed", reason: "Another Planner turn is active." };
+			return { status: "failed", reason: chopinWords("Another Planner turn is active.") };
 		}
 		let turn: NonNullable<Chat["turn"]> = {
 			id: ulid(),
@@ -57,22 +58,24 @@ export function scriptedRunner(
 		try {
 			let gate = await held(dir, job.kind, activeSignal);
 			if (gate === "timed-out") {
-				return { status: "failed", reason: "Scripted Planner job hold timed out." };
+				return { status: "failed", reason: chopinWords("Scripted Planner job hold timed out.") };
 			}
 			if (
 				gate !== "released" || activeSignal?.aborted || chat.closed
 				|| chat.job !== job || chat.turn !== turn
 			) {
-				return { status: "skipped", reason: "The scripted Planner job stopped." };
+				return { status: "skipped", reason: chopinWords("The scripted Planner job stopped.") };
 			}
 			let available = tools(job);
-			let failed: string | undefined;
+			let failed: ClassifiedReason | undefined;
 			for (let call of script) {
 				if (activeSignal?.aborted || chat.closed || chat.job !== job || chat.turn !== turn) {
-					return { status: "skipped", reason: "The scripted Planner job stopped." };
+					return { status: "skipped", reason: chopinWords("The scripted Planner job stopped.") };
 				}
 				let tool = available.find(item => item.name === call.tool);
-				if (!tool?.handler) return { status: "failed", reason: `no tool ${call.tool}` };
+				if (!tool?.handler) {
+					return { status: "failed", reason: chopinWords(`no tool ${call.tool}`) };
+				}
 				try {
 					let result = await tool.handler(
 						substitute(call.args, revision(), job.target) as never,
@@ -91,11 +94,14 @@ export function scriptedRunner(
 					failed = reason(error);
 				}
 				if (activeSignal?.aborted || chat.closed || chat.job !== job || chat.turn !== turn) {
-					return { status: "skipped", reason: "The scripted Planner job stopped." };
+					return { status: "skipped", reason: chopinWords("The scripted Planner job stopped.") };
 				}
 			}
 			return chat.jobOutput === undefined
-				? { status: "failed", reason: failed ?? "The script called no job tool successfully." }
+				? {
+					status: "failed",
+					reason: failed ?? chopinWords("The script called no job tool successfully."),
+				}
 				: { status: "done", output: chat.jobOutput };
 		} catch (error) {
 			return { status: "failed", reason: reason(error) };
