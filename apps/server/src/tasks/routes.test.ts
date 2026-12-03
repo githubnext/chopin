@@ -4449,6 +4449,46 @@ test("a pool machine that is lost hands back the build it hadn't claimed, and en
 	}
 });
 
+test("a pool machine an operator revokes hands back the build it hadn't claimed, and ends one it ran as lost", async () => {
+	let context = await setup({ github: { commits: new Set() }, app: readerApp });
+	try {
+		await context.storage.users.put({
+			id: "U_test",
+			login: "test",
+			avatarUrl: "",
+			now: context.now,
+		});
+		let revoke = async (id: string) =>
+			(await context.router.handle(
+				new Request(`https://chopin.test/api/pool/machines/${id}/revoke`, {
+					method: "POST",
+					headers: { cookie: context.cookie.split(";")[0]!, origin: "https://chopin.test" },
+					body: "{}",
+				}),
+			))!;
+		let first = await poolMachine(context, "pool-1");
+		let built = await (await context.call(context.path, review)).json();
+		expect((await tool(context, first.token, "wait_for_work")).id).toBe(built.id);
+		expect((await revoke(first.id)).status).toBe(200);
+		expect(await settled(context, build => build.connectionId === POOL_CHOICE)).toMatchObject({
+			id: built.id,
+			state: "queued",
+			connectionId: POOL_CHOICE,
+		});
+		let second = await poolMachine(context, "pool-2");
+		expect((await tool(context, second.token, "wait_for_work")).id).toBe(built.id);
+		await tool(context, second.token, "claim_implementation_build", { id: built.id });
+		expect((await revoke(second.id)).status).toBe(200);
+		expect(await settled(context, build => build.state === "failed")).toMatchObject({
+			id: built.id,
+			state: "failed",
+			error: MACHINE_LOST,
+		});
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
 test("a lost pool machine's build goes back in line only once its copy there is ended", async () => {
 	// The database server is out of reach at first: the build's login there can't be ended.
 	let ends = 0;
