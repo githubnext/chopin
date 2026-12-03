@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { rmSync, writeFileSync } from "node:fs";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, delimiter, join } from "node:path";
@@ -929,6 +929,48 @@ test("a connect whose agent fails its start check lets go of its microVMs and th
 		expect({ opened, closed }).toEqual({ opened: 1, closed: 1 });
 		// Nothing holds the base dir: another connector takes it.
 		await (await lockWorkspace(directory, directory))();
+	} finally {
+		process.exitCode = 0;
+		for (
+			let [name, value] of [["CHOPIN_CONNECTOR_STATE_DIR", before.state], [
+				"CHOPIN_URL",
+				before.url,
+			]]
+		) {
+			if (value === undefined) delete process.env[name!];
+			else process.env[name!] = value;
+		}
+	}
+});
+
+test("a connect removes what guest launches of a connector that crashed left before it opens its microVMs or takes any work", async () => {
+	let root = await realpath(await checkout());
+	let directory = await mkdtemp(join(scratch, "state-"));
+	// What a connector killed mid-launch left: a guest run's folder, with its token, and a guest
+	// Planner's disk.
+	let left = join(directory, "guests", "run-1-0123456789ab");
+	await mkdir(join(left, "launch.tokens"), { recursive: true });
+	await writeFile(join(left, "launch.tokens", "github"), `ghs_${"L".repeat(36)}`);
+	await mkdir(join(directory, "guests", "planners"), { recursive: true });
+	await writeFile(join(directory, "guests", "planners", "D_1.disk"), "");
+	let before = { state: process.env.CHOPIN_CONNECTOR_STATE_DIR, url: process.env.CHOPIN_URL };
+	process.env.CHOPIN_CONNECTOR_STATE_DIR = directory;
+	process.env.CHOPIN_URL = "http://127.0.0.1:9";
+	let leftAsItOpened: boolean | undefined;
+	try {
+		await runCli(
+			["connect", root, "--install-service", "--install", "true", "--", "no-such-agent"],
+			{
+				executable: process.execPath,
+				support: SUPPORTED_HOST,
+				recipes: hostRecipes,
+				openSandbox: async options => {
+					leftAsItOpened = existsSync(join(directory, "guests"));
+					return hostSandbox({ work: join(options.directory, "work") });
+				},
+			},
+		);
+		expect(leftAsItOpened).toBe(false);
 	} finally {
 		process.exitCode = 0;
 		for (

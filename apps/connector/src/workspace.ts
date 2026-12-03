@@ -813,7 +813,8 @@ export function noPushEnvironment(more: Array<[string, string]> = []): Record<st
  * worktree is made on the host: the agent works in its guest's clone and pushes what it keeps. The
  * journal names this process, so retention never removes a run still going. `path` names the run's
  * own folders beside it (its tokens, its agent's state); `source` is the git directory its guest
- * reads, by the connector's record of the checkout, never a file in it.
+ * reads, by the connector's record of the checkout, never a file in it. A guest launch's journal is
+ * in its own folder (`journal`, see `guests.ts`), which goes with it, rather than among the runs kept.
  */
 export async function prepareWorkspace(
 	root: string,
@@ -823,6 +824,7 @@ export async function prepareWorkspace(
 	probe: StartProbe = processStart(),
 	/** Credential configuration for git, through the environment, to fetch the run's commit. */
 	env: Record<string, string> = {},
+	journal?: string,
 ) {
 	// A `commondir` made in the checkout's git directory by an agent of an earlier release would
 	// send git to configuration it wrote. The connector's git doesn't look at it, but nothing else
@@ -840,19 +842,19 @@ export async function prepareWorkspace(
 	if (current.repository.toLowerCase() !== input.source.repository.toLowerCase()) {
 		throw new Error("Repository differs from the authorized run.");
 	}
-	await mkdir(join(directory, "runs"), { recursive: true, mode: 0o700 });
 	let attempt = runAttempt(input.id, generation);
-	let journalPath = join(directory, "runs", `${attempt}.json`);
-	let journal;
+	let journalPath = journal ?? join(directory, "runs", `${attempt}.json`);
+	await mkdir(dirname(journalPath), { recursive: true, mode: 0o700 });
+	let file;
 	try {
-		journal = await open(journalPath, "wx", 0o600);
+		file = await open(journalPath, "wx", 0o600);
 	} catch {
 		throw new Error(
 			"This run was already accepted locally. Reconcile it instead of executing it again.",
 		);
 	}
 	let started = await probe(process.pid);
-	await journal.writeFile(
+	await file.writeFile(
 		JSON.stringify({
 			id: input.id,
 			generation,
@@ -864,8 +866,8 @@ export async function prepareWorkspace(
 			accepted: Date.now(),
 		}),
 	);
-	await journal.sync();
-	await journal.close();
+	await file.sync();
+	await file.close();
 	try {
 		git(root, "cat-file", "-e", `${input.source.commit}^{commit}`);
 	} catch {

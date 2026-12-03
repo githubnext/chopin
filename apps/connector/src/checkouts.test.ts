@@ -3,7 +3,7 @@ import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { checkouts, clonePath, clones, noCheckout, registerCheckouts, sshCause } from "./checkouts";
 import { gitCredentials, githubEnvironment, GitHubRefused, type GitHubToken } from "./github-token";
 import { githubRefusal } from "./told-chopin";
@@ -173,6 +173,50 @@ test.skipIf(process.platform === "win32")(
 		let after = (await fixture.log()).slice(before);
 		expect(after.map(line => line.split(" ")[0])).toEqual(["fetch"]);
 		expect(await clones(base)).toEqual([{ repository: "org/other", path: cloned.root }]);
+	},
+);
+
+test.skipIf(process.platform === "win32")(
+	"a guest launch clones its repository with its own token into its own folder, never using the registered checkout or the machine's clones",
+	async () => {
+		await using fixture = await localGitHub();
+		let local = await repository(join(fixture.scratch, "work"), "score", "org/repo");
+		let base = join(fixture.scratch, "base");
+		let machine = checkouts({ directory: base, registered: { "org/repo": local } });
+		// The machine's own clone of another repository, which a guest launch never reads.
+		await machine.resolve("org/other", async () => fixture.token);
+		let before = (await fixture.log()).length;
+		let launchToken = { ...fixture.token, file: join(fixture.scratch, "launch-token") };
+		await writeFile(launchToken.file, `${TOKEN}\n`, { mode: 0o600 });
+		let folder = join(base, "guests", "run-1-0123456789ab");
+		for (let repository of ["org/repo", "org/other"]) {
+			let path = join(folder, repository.split("/")[1]!);
+			let guest = await machine.guest(repository, async () => launchToken, path);
+			expect(guest.root).toBe(await realpath(path));
+			expect(guest.env).toEqual(gitCredentials(launchToken.file, repository));
+			// A run's microVM reads only its git directory: nothing is checked out.
+			expect(git(path, "ls-tree", "-r", "--name-only", "HEAD")).toBe("README.md");
+			expect(existsSync(join(path, "README.md"))).toBe(false);
+			expect(git(path, "config", "--get", "remote.origin.url")).toBe(
+				`https://github.com/${repository}.git`,
+			);
+		}
+		// Each cloned anew from GitHub, with the launch's token through the environment alone.
+		let after = (await fixture.log()).slice(before);
+		let cloned = after.filter(line => line.startsWith("clone "));
+		expect(cloned).toHaveLength(2);
+		expect(after.some(line => line.startsWith("fetch "))).toBe(false);
+		for (let line of cloned) {
+			expect(line).toContain("https://github.com/org/");
+			expect(line.split("\t").slice(1)).toEqual(["credential.https://github.com.helper", "0"]);
+		}
+		expect(after.join("\n")).not.toContain(TOKEN);
+		expect(after.join("\n")).not.toContain(local);
+		expect(after.join("\n")).not.toContain(join(base, "repos"));
+		// A Planner's checkout has its files, which it reads.
+		let planner = join(folder, "planner");
+		await machine.guest("org/repo", async () => launchToken, planner, true);
+		expect(await readFile(join(planner, "README.md"), "utf8")).toBe("org/repo\n");
 	},
 );
 

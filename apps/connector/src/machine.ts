@@ -427,6 +427,8 @@ export async function plannerCredential(
 		...(Number.isSafeInteger(value.reset) && (value.reset as number) >= 0
 			? { reset: value.reset as number }
 			: {}),
+		// It runs for someone other than the machine's owner: a guest launch (see `guests.ts`).
+		...(value.guest === true ? { guest: true as const } : {}),
 	};
 }
 
@@ -866,9 +868,14 @@ export type Classify = (error: unknown) => ErrorClass;
 
 /**
  * Codes a restarting or briefly overloaded server answers with. `owner-sign-in-required` clears
- * once the owner signs in to Chopin again in a browser.
+ * once the owner signs in to Chopin again in a browser, and `requester-sign-in-required`, for a
+ * guest Planner, once the person it runs for does, or Chopin places it elsewhere.
  */
-const RETRY_CODES = new Set(["unavailable", "owner-sign-in-required"]);
+const RETRY_CODES = new Set([
+	"unavailable",
+	"owner-sign-in-required",
+	"requester-sign-in-required",
+]);
 /** Codes for a connection token Chopin no longer knows. */
 const FORGOTTEN_CODES = new Set(["connection-unavailable", "authentication-required"]);
 const REVOKED_CODES = new Set(["machine-revoked", "machine-reauthorize"]);

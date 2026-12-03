@@ -934,3 +934,50 @@ describe.skipIf(process.platform === "win32")("the machine's pool of agents", ()
 		}
 	});
 });
+
+describe.skipIf(process.platform === "win32")("a guest launch's microVM", () => {
+	test(
+		"is given none of the owner's --sandbox-write folders, which the owner's own launches get",
+		async () => {
+			let vm = machine(["run"]);
+			// The owner's cache, which every launch of theirs may write.
+			let cache = mkdtempSync(join(scratch, "owner-cache-"));
+			let sandbox = await createSandbox({
+				directory: vm.base,
+				server: "http://127.0.0.1:9",
+				setup: SETUP,
+				pool: resourcePool({
+					host: { processors: 8, memoryMib: 65_536, multiVcpu: false },
+					available: () => 64 * 1024 ** 3,
+				}),
+				recipes: new Map([["my-planner", PLANNER]]),
+				settings: { writable: [cache] },
+				start: vm.start,
+				builder: heldBuilder().builder,
+			});
+			try {
+				let launch = (guest: boolean) => {
+					let folder = join(vm.base, "guests", guest ? "guest-launch" : "owner-launch");
+					mkdirSync(folder, { recursive: true });
+					return ended(sandbox.spawn({
+						kind: "build",
+						command: ["my-planner"],
+						cwd: folder,
+						env: {},
+						stdin: "ignore",
+						...guest ? { guest: true } : {},
+					}));
+				};
+				await launch(false);
+				await launch(true);
+				let mounts = vm.words.map(words => words.filter(word => word.startsWith("--mount=")));
+				let real = realpathSync(cache);
+				expect(mounts[0]!.some(word => word.includes(`,${real},rw`))).toBe(true);
+				expect(mounts[1]!.some(word => word.includes(real))).toBe(false);
+			} finally {
+				await sandbox.close();
+			}
+		},
+		30_000,
+	);
+});

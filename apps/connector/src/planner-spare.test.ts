@@ -214,6 +214,7 @@ async function machine(options: {
 						return { root: await realpath(clonePath(directory, repository)), env: {} };
 					},
 					serially: <T>(_repository: string, action: () => Promise<T>) => action(),
+					guest: () => Promise.reject(new Error("No guest launches here.")),
 				}
 				: checkouts({ directory, registered }),
 			directory,

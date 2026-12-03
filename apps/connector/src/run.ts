@@ -20,6 +20,7 @@ import {
 	NO_RESULT,
 	outOfReach,
 	RESTARTED,
+	SESSIONS_UNAVAILABLE,
 	STOPPED,
 	STOPPED_IN_CHOPIN,
 	timedOut,
@@ -60,6 +61,7 @@ import { ask, describePermission, permissionMemory } from "./permission";
 import type { Sandbox } from "./sandbox";
 import {
 	type AgentStore,
+	GuestStoreUnavailable,
 	keepSessionsIn,
 	launchStore,
 	type SessionStore,
@@ -75,6 +77,7 @@ import {
 	tokenFolder,
 } from "./workspace";
 import type { Checkouts } from "./checkouts";
+import { endGuestLaunch, type GuestFolder, guestFolder, makeGuestFolder } from "./guests";
 import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { RunOutcome } from "./workspace";
@@ -117,6 +120,11 @@ type Options = {
 	failures?: StartFailures;
 	/** The `--env` variables connect saved, for the agent. */
 	env?: Record<string, string>;
+	/**
+	 * What a guest launch's agent gets of `env`: the built-in agent's own variables, none of the
+	 * owner's, which may hold their keys (see `guests.ts`).
+	 */
+	agentEnv?: Record<string, string>;
 	/** The machine token, to ask Chopin for the GitHub token every run needs. */
 	machine?: string;
 	/**
@@ -172,6 +180,8 @@ const STOPPED_BY: Record<string, FailureKind> = {
 	max_tokens: "output-limit",
 	max_turn_requests: "other",
 };
+/** How a guest launch's journal says it ended blocked: which task, and why, stays in Chopin. */
+const GUEST_BLOCKED = "Its agent blocked a task.";
 /** A run out of reach says it is still trying at most this often. */
 const RETRY_SAID_MS = 10_000;
 
@@ -206,6 +216,11 @@ export async function runWork(
 		modelChoice?: Chat.ModelChoice;
 		/** This Chopin takes a failed build's `retryAt`, which it shows on each reader's own clock. */
 		takesRetryAt?: true;
+		/**
+		 * Its requester isn't the machine's owner: a teammate's build or investigation on a Shared
+		 * machine. A Chopin from before says nothing.
+		 */
+		guest?: true;
 	};
 	let rebuild = implementation && claim.build.kind === "rebuild";
 	let input = implementation
@@ -214,8 +229,19 @@ export async function runWork(
 			source: { ...claim.build.checkout, repositoryId: claim.build.repositoryId },
 		}
 		: requestSchema.parse(claim.input);
+	/**
+	 * A guest launch, for someone other than the machine's owner: none of the owner's checkouts,
+	 * clones or session database, a folder of its own for what it leaves on the host, removed when it
+	 * ends, and nothing of what it is about or what its agent said in this terminal, the machine's log
+	 * or the run's journal: only what it is, by id, and how it ended, in Chopin's words.
+	 */
+	let guest: GuestFolder | undefined = claim.guest === true
+		? guestFolder(options.directory, runAttempt(input.id, implementation ? 1 : claim.generation))
+		: undefined;
 	/** What the terminal calls the run: its document, or its prototype's passage or brief. */
-	let name = implementation
+	let name = guest
+		? input.id
+		: implementation
 		? claim.title ?? input.id
 		: claim.spike && claim.passage
 		? claim.passage
@@ -343,9 +369,11 @@ export async function runWork(
 	 */
 	let issued: Promise<GitHubToken> | undefined;
 	let github: GitHubToken | undefined;
-	let tokens = tokenFolder(
-		join(options.directory, "runs", runAttempt(input.id, implementation ? 1 : claim.generation)),
-	);
+	let tokens = guest
+		? tokenFolder(guest.slot)
+		: tokenFolder(
+			join(options.directory, "runs", runAttempt(input.id, implementation ? 1 : claim.generation)),
+		);
 	let repository = input.source.repository;
 	let request: GitHubGrantRequest & { folder: string } = {
 		repository,
@@ -355,7 +383,9 @@ export async function runWork(
 		folder: tokens,
 	};
 	let token = () =>
-		issued ??= mkdir(tokens, { recursive: true, mode: 0o700 }).then(() =>
+		issued ??= (guest ? makeGuestFolder(guest) : Promise.resolve()).then(() =>
+			mkdir(tokens, { recursive: true, mode: 0o700 })
+		).then(() =>
 			options.github
 				? options.github(request)
 				: options.machine
@@ -467,7 +497,9 @@ export async function runWork(
 			]);
 		})();
 	try {
-		let checkout = await options.checkouts.resolve(repository, token);
+		let checkout = guest
+			? await options.checkouts.guest(repository, token, guest.repo)
+			: await options.checkouts.resolve(repository, token);
 		// A registered checkout needs no token to be found, but fetching the run's commit into it
 		// takes one, as an agent's push does: the connector's git runs no credential helper of the
 		// person's, so a prototype's fetch gets the machine's token too, in this command's
@@ -475,19 +507,19 @@ export async function runWork(
 		let credentials = Object.keys(checkout.env).length > 0
 			? checkout.env
 			: gitCredentials((await token()).file, repository);
-		// Runs that go side by side in one repository fetch their commits into it one at a time.
-		prepared = await options.checkouts.serially(
-			repository,
-			() =>
-				prepareWorkspace(
-					checkout.root,
-					options.directory,
-					input,
-					implementation ? undefined : claim.generation,
-					undefined,
-					credentials,
-				),
-		);
+		let prepare = () =>
+			prepareWorkspace(
+				checkout.root,
+				options.directory,
+				input,
+				implementation ? undefined : claim.generation,
+				undefined,
+				credentials,
+				guest?.journal,
+			);
+		// Runs that go side by side in one repository fetch their commits into it one at a time; a
+		// guest launch's clone is its own.
+		prepared = guest ? await prepare() : await options.checkouts.serially(repository, prepare);
 		// A prototype never pushes and its agent is given no token, in its environment or on disk
 		// where it could read it: the one that fetched its commit is gone before the agent starts.
 		if (claim.spike) await issued?.then(value => value.stop()).catch(() => {});
@@ -532,6 +564,14 @@ export async function runWork(
 				{ cause: error },
 			);
 		}
+		// A guest launch never runs on the machine owner's own models or environment: only on its
+		// requester's AI accounts, which Chopin gives as a launch.
+		if (guest && !launched) {
+			throw new AiLaunchFailed(
+				"Chopin gave this run no AI models of the person who asked for it, and it never runs on "
+					+ "the machine owner's own.",
+			);
+		}
 		let agentHome: string | undefined;
 		let agentAi: Record<string, string> = {};
 		if (launched) {
@@ -555,7 +595,7 @@ export async function runWork(
 				lost: aiEnded,
 				...(options.renewFloorMs !== undefined ? { floorMs: options.renewFloorMs } : {}),
 			});
-			agentHome = agentFolder(path);
+			agentHome = agentFolder(guest?.slot ?? path);
 			await rm(agentHome, { recursive: true, force: true });
 			await mkdir(agentHome, { recursive: true, mode: 0o700 });
 			// Every run here is a build's, an investigation's or a prototype's, which nobody watches.
@@ -571,6 +611,7 @@ export async function runWork(
 				sessions = await launchStore(options.agentStore, { run: claim.runToken }, atomic, {
 					output,
 					signal: abort.signal,
+					...guest ? { guest: true } : {},
 				});
 				if (sessions) keepSessionsIn(sessions, atomic, output);
 			}
@@ -582,7 +623,7 @@ export async function runWork(
 			: claim.spike
 			? "spike"
 			: "investigation";
-		output.job(kind, name, path);
+		output.job(kind, name, guest?.folder ?? path);
 		/** When its agent began to start: its start clears no failure that came after that. */
 		let starting = Date.now();
 		// A sandboxed agent can't reach this process's loopback bridge, and it may not honor the proxy
@@ -603,7 +644,7 @@ export async function runWork(
 				}
 				: {}),
 			sandbox: options.sandbox,
-			own: [tokenFolder(path), ...agentHome ? [agentHome] : []],
+			own: [tokens, ...agentHome ? [agentHome] : []],
 			...(agentHome ? { agentHome } : {}),
 			repository: {
 				source: prepared.source,
@@ -614,9 +655,11 @@ export async function runWork(
 			},
 			command: options.command,
 			cwd: work,
+			...guest ? { guest: true } : {},
 			env: {
+				// A guest launch gets none of an owner's `--env`, which they chose for their own agents.
 				...(agentHome
-					? managedEnvironment({}, options.env)
+					? managedEnvironment({}, guest ? options.agentEnv : options.env)
 					: withoutGitHub(options.env ?? {})),
 				...agentAi,
 				...(github ? githubEnvironment(github, repository) : {}),
@@ -636,7 +679,13 @@ export async function runWork(
 			onStart: failure =>
 				void (failure
 					? options.failures?.failed(
-						{ kind: "agent", ...failure, run: input.id, at: Date.now() },
+						// A guest launch's agent's own words stay out of the machine's records.
+						{
+							kind: "agent",
+							...guest ? { how: failure.how } : failure,
+							run: input.id,
+							at: Date.now(),
+						},
 						secrets(),
 					)
 					: options.failures?.ran(starting)),
@@ -710,6 +759,8 @@ export async function runWork(
 				}
 			},
 			async permission(request) {
+				// The owner never answers for a guest launch's agent, nor shows what it asks.
+				if (guest) return undefined;
 				let remembered = permissions.remembered(request);
 				if (remembered) return remembered;
 				if (!process.stdin.isTTY) return undefined;
@@ -743,6 +794,7 @@ export async function runWork(
 				}
 			},
 			stderr(text) {
+				if (guest) return;
 				agentTail = [...agentTail, ...text.split("\n").filter(Boolean)].slice(-10);
 				output.agent(redacted(text, secrets()));
 			},
@@ -770,9 +822,10 @@ export async function runWork(
 		);
 		// Chopin says how the build ended: blocked on a task, or the pull requests it opened.
 		let ending = endingOf(answer);
-		output.ended(ending);
+		// What a guest launch's tasks and pull requests were stays in Chopin.
+		output.ended(guest ? undefined : ending);
 		outcome = ending?.kind === "blocked"
-			? { state: "blocked", reason: blockedText(ending) }
+			? { state: "blocked", reason: guest ? GUEST_BLOCKED : blockedText(ending) }
 			: { state: "finished" };
 	} catch (error) {
 		// Ctrl-C reports why before the connector disconnects, so Chopin knows at once. An agent
@@ -820,6 +873,36 @@ export async function runWork(
 				)
 			}`
 			: "";
+		// Chopin is told only sentences it keeps as they are, its fixed set's or `told-chopin.ts`'s:
+		// any other words, such as an error's or an agent's, stay on this machine. Where Chopin gave
+		// no GitHub token or AI account, or couldn't give AI models, its reason says what fixes it.
+		let told: Told | ClassifiedReason = stopped
+			? STOPPED
+			: ended
+			? ended
+			: missing
+			? NO_RESULT
+			: turnReason
+			? turnReason
+			: late !== undefined
+			? timedOut(late)
+			: error instanceof GitHubRefused
+			? githubRefusal(error.code, error.repository)
+			: error instanceof NoAiAccount
+			? error.unchecked ? AI_ACCOUNT_UNCHECKED : NO_AI_ACCOUNT
+			: error instanceof AiLaunchFailed
+			? error.message === AI_UNAVAILABLE ? AI_UNAVAILABLE : AI_REFUSED
+			: error instanceof GuestStoreUnavailable
+			? SESSIONS_UNAVAILABLE
+			: implementation
+			? BUILD_FAILED
+			: WORK_FAILED;
+		/**
+		 * How the run failed, for this terminal and its journal: what the error and its agent said, or,
+		 * for a guest launch, only what Chopin is told, since an error's or an agent's words can quote
+		 * what the person's work holds.
+		 */
+		let said = guest ? told + again() : message + again() + words;
 		// A person's Stop in Chopin ended the build there already: nothing failed, and nothing is
 		// left to report.
 		let chopinStop = stopped ? undefined : stoppedInChopin;
@@ -827,12 +910,12 @@ export async function runWork(
 			? { state: "stopped" }
 			: chopinStop !== undefined
 			? { state: "stopped", reason: chopinStop }
-			: { state: "failed", error: redacted(message + again() + words, secrets()).slice(0, 2000) };
+			: { state: "failed", error: redacted(said, secrets()).slice(0, 2000) };
 		if (stopped) output.stopped();
 		else if (chopinStop !== undefined) output.stopped(chopinStop);
 		else {
 			output.failed(
-				redacted(message + again() + words, secrets()),
+				redacted(said, secrets()),
 				agentTail.map(line => redacted(line, secrets())),
 			);
 		}
@@ -840,28 +923,6 @@ export async function runWork(
 		// After Ctrl-C, or out of reach for the whole grace period, the failure gets one bounded attempt.
 		let send = stopped || reports.expired() ? reports.final : reports.deliver;
 		if (chopinStop === undefined) {
-			// Chopin is told only sentences it keeps as they are, its fixed set's or `told-chopin.ts`'s:
-			// any other words, such as an error's or an agent's, stay on this machine. Where Chopin gave
-			// no GitHub token or AI account, or couldn't give AI models, its reason says what fixes it.
-			let told: Told | ClassifiedReason = stopped
-				? STOPPED
-				: ended
-				? ended
-				: missing
-				? NO_RESULT
-				: turnReason
-				? turnReason
-				: late !== undefined
-				? timedOut(late)
-				: error instanceof GitHubRefused
-				? githubRefusal(error.code, error.repository)
-				: error instanceof NoAiAccount
-				? error.unchecked ? AI_ACCOUNT_UNCHECKED : NO_AI_ACCOUNT
-				: error instanceof AiLaunchFailed
-				? error.message === AI_UNAVAILABLE ? AI_UNAVAILABLE : AI_REFUSED
-				: implementation
-				? BUILD_FAILED
-				: WORK_FAILED;
 			// Chopin shows a build's `retryAt` on each reader's own clock; any other failure, or a
 			// Chopin that takes none, gets the time in its words.
 			let timed = implementation && !!claim.takesRetryAt && retryAt !== undefined;
@@ -878,6 +939,8 @@ export async function runWork(
 	} finally {
 		await release();
 		if (prepared) await endWorkspace(prepared, outcome).catch(() => {});
+		// Its tokens were revoked and its microVM is gone: what it left on the host goes too.
+		if (guest) await endGuestLaunch(guest);
 		await heartbeat;
 		// Its question to Chopin, if its launch ended meanwhile, is over before the run's reports.
 		await launchEnded;

@@ -225,6 +225,7 @@ const CONNECTOR = [
 	"Local work failed. Inspect the connector terminal.",
 	"Chopin couldn't give this run its AI models now. Start it again in a moment.",
 	"Chopin couldn't give this run its AI models, so it didn't start.",
+	"Chopin couldn't give this run a login to its repository's session database now, so it didn't start. Start it again in a moment.",
 	NO_AI_ACCOUNT_RUN,
 	AI_ACCOUNT_UNCHECKED_RUN,
 ].map(literal).concat([
