@@ -197,6 +197,33 @@ for (
 	});
 }
 
+test("Show in chat to a message that draws nothing, with nothing drawn before it in the page it comes in, reads on to the row before it", async ({ join, page, seed }) => {
+	// The page back to rule-650 brings 600 to 799, where nothing before it draws: the row it is
+	// shown at is message-559's, a page further back.
+	let entries = transcript(1000).map((entry, index) =>
+		index >= 560 && index <= 650
+			? {
+				...entry,
+				...(index === 650 ? { id: "rule-650" } : {}),
+				author: { kind: "agent" as const },
+				text: "---",
+			}
+			: entry
+	);
+	let cited = entries[650]!;
+	let { chat, gate } = await opened(page, join, seed, entries, cited);
+	await showInChat(page, cited);
+	let row = chat.locator('[data-chat-message-id="message-559"]');
+	await expect(row).toHaveAttribute("data-chat-source", /./, { timeout: 15_000 });
+	await expect.poll(() => inPane(chat, "message-559")).toBe(true);
+	await settled(chat);
+	await page.waitForTimeout(1_000);
+	expect(await inPane(chat, "message-559")).toBe(true);
+	expect(gate.asked).toHaveLength(2);
+	expect(gate.asked[0]).toMatchObject({ until: "rule-650" });
+	expect(once(gate.asked)).toEqual([]);
+});
+
 test("a reader who jumps to the top reads one older page, and stays where they jumped", async ({ join, page, seed }) => {
 	await seed("# Long Chat\n\nThe rollout goes team by team.\n", { transcript: transcript(1000) });
 	let gate = await pageGate(page);
@@ -258,19 +285,59 @@ test("a key that goes up from the very top reads the page above, as a jump left 
 	);
 	await settled(chat);
 	expect(gate.asks()).toBe(0);
+	// Coming to the messages reads nothing; the key does.
 	await scroller.focus();
 	await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBe(0);
+	await page.waitForTimeout(500);
+	expect(gate.asks()).toBe(0);
 	await page.keyboard.press("ArrowUp");
 	await expect.poll(() => gate.asks()).toBe(1);
+	await page.waitForTimeout(1_000);
+	expect(gate.asks()).toBe(1);
 	await expect.poll(async () => (await shown(chat)).length).toBe(400);
 	await expect.poll(() => inPane(chat, "message-800")).toBe(true);
 });
 
-test("a page that brings nothing to draw is not where the reader waits: the next is read", async ({ join, page, seed }) => {
-	// 200 messages, then 200 of the Planner's that draw nothing, then the newest 200.
+/** No page asked for twice from the same place. */
+function once(asked: Array<{ before: string }>): string[] {
+	return asked.map(ask => ask.before).filter((before, index, all) => all.indexOf(before) !== index);
+}
+
+for (let empty of [1, 2]) {
+	test(`${empty} page${empty > 1 ? "s" : ""} bringing nothing to draw ${empty > 1 ? "are" : "is"} not where the reader waits: the next is read, each once`, async ({ join, page, seed }) => {
+		// 200 messages, then 200 of the Planner's that draw nothing for each empty page, then the
+		// newest 200.
+		let count = 400 + empty * 200;
+		let entries = transcript(count).map((entry, index) =>
+			index >= 200 && index < 200 + empty * 200
+				? { ...entry, author: { kind: "agent" as const }, text: "---" }
+				: entry
+		);
+		await seed("# Long Chat\n\nThe rollout goes team by team.\n", { transcript: entries });
+		let gate = await pageGate(page, { hold: false });
+		await join("dave");
+		let chat = chatOf(page);
+		await expect(chat.locator(".chat-split-main [data-chat-message-id]")).toHaveCount(200);
+		await settled(chat);
+		await chat.locator(`[data-chat-message-id="message-${count - 10}"]`).click();
+		// Home scrolls smoothly up: its last frames come as the first page lands.
+		await page.keyboard.press("Home");
+		await expect.poll(() => gate.asks(), { timeout: 15_000 }).toBe(empty + 1);
+		await expect.poll(async () => (await shown(chat)).length, { timeout: 15_000 }).toBe(400);
+		await expect(chat.getByText("Loading earlier messages…", { exact: true })).not.toBeAttached();
+		expect((await shown(chat))[0]).toBe("message-0");
+		expect(once(gate.asked)).toEqual([]);
+	});
+}
+
+test("one Home into a page of a few short messages reads that page alone", async ({ join, page, seed }) => {
+	// The page before the newest is 195 messages that draw nothing and 5 short ones: drawn, the rows
+	// above the reader shrink from what they were taken for, and the browser moves the reader with them.
 	let entries = transcript(600).map((entry, index) =>
-		index >= 200 && index < 400
+		index >= 200 && index < 395
 			? { ...entry, author: { kind: "agent" as const }, text: "---" }
+			: index >= 395 && index < 400
+			? { ...entry, text: "ok" }
 			: entry
 	);
 	await seed("# Long Chat\n\nThe rollout goes team by team.\n", { transcript: entries });
@@ -281,8 +348,41 @@ test("a page that brings nothing to draw is not where the reader waits: the next
 	await settled(chat);
 	await chat.locator('[data-chat-message-id="message-590"]').click();
 	await page.keyboard.press("Home");
-	await expect.poll(() => gate.asks()).toBe(2);
-	await expect.poll(async () => (await shown(chat)).length, { timeout: 15_000 }).toBe(400);
-	await expect(chat.getByText("Loading earlier messages…", { exact: true })).not.toBeAttached();
-	expect((await shown(chat))[0]).toBe("message-0");
+	await expect.poll(async () => (await shown(chat)).length).toBe(205);
+	await settled(chat);
+	await page.waitForTimeout(2_000);
+	expect(gate.asked).toHaveLength(1);
+});
+
+test("dragging the scrollbar to the top reads one page each time, never the same page twice", async ({ join, page, seed }) => {
+	await seed("# Long Chat\n\nThe rollout goes team by team.\n", { transcript: transcript(1000) });
+	let gate = await pageGate(page, { hold: false });
+	await join("dave");
+	let chat = chatOf(page);
+	await expect(chat.locator(".chat-split-main [data-chat-message-id]")).toHaveCount(200);
+	await settled(chat);
+	let scroller = chat.locator(".chat-split-main [data-chat-scroll]");
+	let pane = (await scroller.boundingBox())!;
+	let thumb = chat.locator(".chat-split-main .chat-scroll-thumb");
+	for (let [read, count] of [[1, 400], [2, 600], [3, 800]] as const) {
+		// Rows above are taken for taller than they draw, so the top moves down as the thumb goes up
+		// and a reader drags again until they are there.
+		for (let drag = 0; drag < 8 && gate.asks() < read; drag++) {
+			// The thumb shows under the pointer, at the pane's right edge.
+			await page.mouse.move(pane.x + pane.width - 6, pane.y + pane.height / 2);
+			await expect(thumb).toBeVisible();
+			let box = (await thumb.boundingBox())!;
+			await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+			await page.mouse.down();
+			await page.mouse.move(box.x + box.width / 2, pane.y + 2, { steps: 12 });
+			await page.mouse.up();
+			await page.waitForTimeout(300);
+		}
+		await expect.poll(() => gate.asks(), { timeout: 15_000 }).toBe(read);
+		await expect.poll(async () => (await shown(chat)).length, { timeout: 15_000 }).toBe(count);
+		await settled(chat);
+		await page.waitForTimeout(500);
+		expect(gate.asks()).toBe(read);
+	}
+	expect(once(gate.asked)).toEqual([]);
 });

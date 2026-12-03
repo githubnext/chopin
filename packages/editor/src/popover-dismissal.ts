@@ -7,7 +7,7 @@ import { useEffect, useEffectEvent } from "react";
  */
 export function usePopoverDismissal(
 	open: boolean,
-	inside: (target: Node) => boolean | undefined,
+	inside: (target: Node, event: Event) => boolean | undefined,
 	onDismiss: (restoreFocus: boolean) => void,
 ): void {
 	let listener = useEffectEvent((event: Event) => {
@@ -22,7 +22,7 @@ export function usePopoverDismissal(
 			onDismiss(true);
 			return;
 		}
-		if (!inside(event.target as Node)) onDismiss(false);
+		if (!inside(event.target as Node, event)) onDismiss(false);
 	});
 
 	useEffect(() => {

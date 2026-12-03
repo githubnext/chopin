@@ -599,6 +599,7 @@ export function ThreadPanel(
 
 			<ImagePlace.Provider value={place}>
 				<Transcript
+					label="Thread messages"
 					active
 					canEdit={composerReady}
 					compacting={view.compacting}
