@@ -644,6 +644,78 @@ describe("one build of an image at a time", () => {
 		);
 	});
 
+	test("pruning keeps the layer an image's record names as pruning takes its lock, though a build ended meanwhile", async () => {
+		let base = await state();
+		let key = imageKey(AGENT, LAYER, USER);
+		let images = join(base, "images");
+		let checking = Promise.withResolvers<void>();
+		let checked = Promise.withResolvers<void>();
+		let { builder: made } = fakeBuilder({ "npm install -g agent": ["agent"] });
+		// A build that has made its layer and is checking it, its record not written yet.
+		let builder: ImageBuilder = {
+			build: made.build,
+			async missing() {
+				checking.resolve();
+				await checked.promise;
+				return [];
+			},
+		};
+		let other = running();
+		let store = await imageStore(new Map([["agent", AGENT]]), {
+			...options(await alias(base), builder),
+			probe: now,
+		});
+		let ready = store.ready();
+		await checking.promise;
+		// Its lock as that of another chopin, a process of its own.
+		let lock = join(images, `${key}.lock`);
+		await writeFile(
+			lock,
+			JSON.stringify({ ...JSON.parse(await readFile(lock, "utf8")), pid: other }),
+		);
+		let looked = Promise.withResolvers<void>();
+		let carryOn = Promise.withResolvers<void>();
+		let pruning = pruneImages(base, [], async pid => {
+			if (pid === other) {
+				looked.resolve();
+				await carryOn.promise;
+			}
+			return now(pid);
+		});
+		await looked.promise;
+		// The build ends, and that chopin lets its lock go.
+		checked.resolve();
+		await ready;
+		await rm(lock);
+		carryOn.resolve();
+		await pruning;
+		let record = JSON.parse(await readFile(join(images, `${key}.json`), "utf8"));
+		expect(await readdir(images)).toContain(record.layer);
+	});
+
+	test("a lease that couldn't be written is written the next time, before its images are used", async () => {
+		let base = await state();
+		let { builder } = fakeBuilder({
+			"npm install -g agent": ["agent"],
+			"npm install -g other": ["other"],
+		});
+		await imageStore(new Map([["agent", AGENT]]), options(base, builder));
+		let leases = join(base, "images", "leases");
+		let [name] = (await readdir(leases)).filter(name => name.endsWith(".json"));
+		// A disk that refuses the lease's next write for a moment.
+		await mkdir(join(leases, `${name}.tmp`));
+		let other: ImageRecipe = {
+			name: "other",
+			install: ["npm install -g other"],
+			programs: ["other"],
+		};
+		await expect(imageStore(new Map([["other", other]]), options(base, builder))).rejects.toThrow();
+		await rm(join(leases, `${name}.tmp`), { recursive: true });
+		let store = await imageStore(new Map([["other", other]]), options(base, builder));
+		let leased = JSON.parse(await readFile(join(leases, name!), "utf8"));
+		expect(leased.keys).toEqual(expect.arrayContaining(store.keys()));
+	});
+
 	test("pruning keeps what a chopin still running leases, and forgets the leases of those gone", async () => {
 		let base = await state();
 		let images = join(base, "images");

@@ -872,7 +872,6 @@ async function lease(base: string, keys: Iterable<string>, probe: StartProbe) {
 	if (!added.length) return;
 	let { folder, lock } = leasesOf(base);
 	await holdLock(lock, { probe }, async () => {
-		for (let key of added) mine.keys.add(key);
 		let start = (await probe(process.pid).catch(() => undefined))?.id;
 		let file = join(folder, mine.name);
 		writeWhole(
@@ -880,10 +879,12 @@ async function lease(base: string, keys: Iterable<string>, probe: StartProbe) {
 			JSON.stringify({
 				pid: process.pid,
 				...start === undefined ? {} : { processStart: start },
-				keys: [...mine.keys],
+				keys: [...new Set([...mine.keys, ...added])],
 			}),
 		);
 		await rename(`${file}.tmp`, file);
+		// Only once they are leased on disk: a lease that failed is written again next time.
+		for (let key of added) mine.keys.add(key);
 	});
 }
 
@@ -897,6 +898,8 @@ async function leased(base: string, probe: StartProbe) {
 	let ours = new Set([...leases.values()].map(lease => lease.name));
 	let used = new Set<string>();
 	for (let name of await readdir(folder).catch(() => [])) {
+		// Under the leases' lock, nobody is writing one: what is left was left by a lease that failed.
+		if (name.endsWith(".json.tmp")) await rm(join(folder, name), { force: true }).catch(() => {});
 		if (!name.endsWith(".json")) continue;
 		let text = await readFile(join(folder, name), "utf8").catch(() => undefined);
 		if (text === undefined) return undefined;
@@ -939,31 +942,38 @@ export async function pruneImages(
 	await holdLock(leasesOf(base).lock, { probe }, async () => {
 		let used = await leased(base, probe);
 		if (!used) return;
-		let names = await readdir(folder);
-		let kept = new Set<string>();
-		for (let key of [...keep, ...used]) {
+		let wanted = new Set([...keep, ...used]);
+		/** What of `key` stays: for a key in use, its record and the layer it names now. */
+		let keptOf = async (key: string) => {
+			if (!wanted.has(key)) return new Set<string>();
 			let record = await readFile(join(folder, `${key}.json`), "utf8").catch(() => undefined);
-			kept.add(`${key}.json`);
 			try {
-				kept.add(layerName(key, JSON.parse(record ?? "")));
-			} catch { /* No record: nothing of it is kept. */ }
-		}
-		let keys = new Map<string, string[]>();
-		for (let name of names) {
-			if (name === "cache" || name === "leases" || kept.has(name)) continue;
-			let key = name.split(".")[0]!;
-			keys.set(key, [...keys.get(key) ?? [], name]);
-		}
-		for (let [key, files] of keys) {
+				return new Set([`${key}.json`, layerName(key, JSON.parse(record ?? ""))]);
+			} catch {
+				return new Set([`${key}.json`]);
+			}
+		};
+		let ours = (name: string) => name !== "cache" && name !== "leases";
+		let filesOf = (names: string[], key: string) =>
+			names.filter(name => ours(name) && name.split(".")[0] === key);
+		let names = await readdir(folder);
+		for (let key of new Set(names.filter(ours).map(name => name.split(".")[0]!))) {
+			// Nothing of it would go, as it looks without its lock: no need to take it.
+			let kept = await keptOf(key);
+			if (filesOf(names, key).every(name => kept.has(name))) continue;
 			let lock = join(folder, `${key}.lock`);
 			let release = await tryLock(lock, probe);
 			if (!release) continue;
 			try {
 				await clearLeftovers(lock, probe);
-				// The record first: an image whose record is there always has its layer.
+				// What stays is decided under the lock: a build that ended meanwhile named another layer.
+				kept = await keptOf(key);
 				let record = `${key}.json`;
-				for (let name of [...files].sort((a, b) => Number(b === record) - Number(a === record))) {
-					if (name.startsWith(`${key}.lock`)) continue;
+				let files = filesOf(await readdir(folder), key)
+					.filter(name => !kept.has(name) && !name.startsWith(`${key}.lock`))
+					// The record first: an image whose record is there always has its layer.
+					.sort((a, b) => Number(b === record) - Number(a === record));
+				for (let name of files) {
 					// A layer a microVM of another chopin still runs may not go yet on Windows: it goes later.
 					await rm(join(folder, name), { recursive: true, force: true }).catch(() => {});
 				}
