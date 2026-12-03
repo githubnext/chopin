@@ -279,13 +279,13 @@ export let MessageToolbar = memo(function MessageToolbar(
 		if (restoreFocus) addButton.current?.focus();
 	};
 	useMenuDismissal(pickerOpen, [addButton, picker], closePicker);
-	// Focus that lands on the messages themselves (a press in one, as the messages are a region the
-	// keyboard reaches) goes to nothing else, so it keeps the bar.
+	// Focus that lands on this message's own transcript (a press in the message, as the messages are a
+	// region the keyboard reaches) goes to nothing else, so it keeps the bar; a press elsewhere does not.
 	usePopoverDismissal(
 		pinned && !menuOpen && !pickerOpen,
-		target =>
+		(target, event) =>
 			!!host.current?.contains(target) || !!picker.current?.contains(target)
-			|| (target instanceof Element && target.matches("[data-chat-scroll]")),
+			|| (event.type === "focusin" && target === host.current?.closest("[data-chat-scroll]")),
 		() => setPinned(false),
 	);
 

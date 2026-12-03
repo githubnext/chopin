@@ -638,6 +638,34 @@ test("on a phone the toolbar comes from a long press, sits above the message, an
 		.toBeLessThanOrEqual(390);
 });
 
+test("on a phone a press outside the message puts its toolbar away, on the space around the messages too", async ({ join, seed }) => {
+	await seed("# Actions\n", { transcript: transcript() });
+	let page = await join("ana", PHONE);
+	await page.getByRole("navigation", { name: "Workspace view" })
+		.getByRole("button", { name: /^Chat/ }).click();
+	await expect.poll(async () => (await chatOf(page).boundingBox())?.x).toBe(0);
+	let target = message(page, PERSON.id);
+	let bar = toolbar(target);
+	await longPress(page, target);
+	await expect(bar).toBeVisible();
+	// The messages' own space, right above the first, under the top bar: the pane itself, not a message.
+	let point = await chatOf(page).locator("[data-chat-scroll]").first().evaluate(pane => {
+		let box = pane.getBoundingClientRect();
+		return {
+			x: box.left + box.width / 2,
+			y: box.top + parseFloat(getComputedStyle(pane).paddingTop) - 2,
+		};
+	});
+	expect(
+		await page.evaluate(
+			({ x, y }) => document.elementFromPoint(x, y)?.matches("[data-chat-scroll]"),
+			point,
+		),
+	).toBe(true);
+	await page.touchscreen.tap(point.x, point.y);
+	await expect(bar).toBeHidden();
+});
+
 test("on a phone a message's text stays selectable, and a long press on it still brings up the toolbar", async ({ join, seed }) => {
 	await seed("# Actions\n", { transcript: transcript() });
 	let page = await join("ana", PHONE);

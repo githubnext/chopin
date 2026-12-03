@@ -104,6 +104,9 @@ test("opens a thread, syncs replies and summary rows to a second collaborator, p
 		.exclude(".composer-draft-input")
 		.analyze();
 	expect(axe.violations.map(v => `${v.id}: ${v.help}`)).toEqual([]);
+	// Chat's messages and the thread's are two regions, each named for what it holds.
+	await expect(ana.getByRole("region", { name: "Messages", exact: true })).toHaveCount(1);
+	await expect(panel.getByRole("region", { name: "Thread messages", exact: true })).toHaveCount(1);
 
 	// Escape closes the thread panel and restores focus to the root message's thread control/summary.
 	await chatInput(panel).focus();

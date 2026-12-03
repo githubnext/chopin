@@ -715,7 +715,7 @@ export function Chat(
 	// Chat's older entries, a page at a time: back to a message a decision cites, and as the reader
 	// nears the top of what is held.
 	let sourceTarget = sourceDestination?.source.messageId;
-	let readOlder = useHistoryPages(
+	let pages = useHistoryPages(
 		wire,
 		transcript,
 		dispatchTranscript,
@@ -1703,8 +1703,8 @@ export function Chat(
 			threads={transcriptThreads}
 			entries={shownEntries}
 			older={!!transcript.older}
-			paged={transcript.low?.id}
-			onOlder={readOlder}
+			settled={pages.settled}
+			onOlder={pages.older}
 			onDelete={deleteMessage}
 			onReact={reactTo}
 			reactionIntents={intents}

@@ -143,11 +143,6 @@ function atomsOf(item: ResearchTranscriptItem): string[] {
 
 /** How far above the top of the pane older messages are asked for: well before the reader gets there. */
 const OLDER_MARGIN_PX = 1200;
-/**
- * How long after the reader last did something that scrolls (a key's smooth scroll, a flick's
- * momentum) a scroll up is still theirs.
- */
-const READER_MOVES_MS = 1_500;
 
 /** The time a grouped message shows in the avatar's gutter: the hour and minute alone, as Slack's. */
 function clock(ts: number): string {
@@ -762,6 +757,14 @@ function readingPlace(element: HTMLElement): ReadingPlace | undefined {
 	return row && id ? { id, top: row.getBoundingClientRect().top - pane.top } : undefined;
 }
 
+/** How far down the pane the message at `place` has moved since it was there, if it still is. */
+function movedSince(element: HTMLElement, place: ReadingPlace): number | undefined {
+	let row = element.querySelector(`[data-chat-message-id="${CSS.escape(place.id)}"]`);
+	return row
+		? row.getBoundingClientRect().top - element.getBoundingClientRect().top - place.top
+		: undefined;
+}
+
 export let Transcript = memo(function Transcript(
 	{
 		active,
@@ -783,7 +786,8 @@ export let Transcript = memo(function Transcript(
 		live,
 		older = false,
 		onOlder,
-		paged,
+		settled,
+		label = "Messages",
 		onCardLink,
 		onAddExcerpt,
 		onOpenChild,
@@ -837,8 +841,10 @@ export let Transcript = memo(function Transcript(
 		older?: boolean;
 		/** Asked for more of them: the reader is near the top, with every row mounted. */
 		onOlder?: () => void;
-		/** Where the pages have read back to (`TranscriptState.low`): it moves as each one is applied. */
-		paged?: string;
+		/** How many asks for older messages are over, each applied or turned away (`useHistoryPages`). */
+		settled?: number;
+		/** What the messages are called as a region: a thread's are its own. */
+		label?: string;
 		/** Drop a message the server refused. */
 		onDelete?: (id: string) => void;
 		onReact?: (id: string, emoji: string, on: boolean) => void;
@@ -866,8 +872,24 @@ export let Transcript = memo(function Transcript(
 	// distance without their having moved.
 	let follow = useRef(true);
 	let scrolledTo = useRef(0);
-	// Where Chat itself last scrolled to (a jump, the place kept): that scroll is not the reader's.
-	let scripted = useRef<number | undefined>(undefined);
+	// The message at the top of the pane as of the reader's last scroll near the top, or of Chat's own
+	// last scroll (a jump, the place kept).
+	let noted = useRef<ReadingPlace | undefined>(undefined);
+	// The messages are a stop for the keyboard while there is something to scroll, and while focused,
+	// so focus is not dropped mid-read: an empty Chat leaves Tab going on to the composer.
+	let [scrollable, setScrollable] = useState(false);
+	let [focused, setFocused] = useState(false);
+	useLayoutEffect(() => {
+		let element = scroller.current;
+		let inner = stack.current;
+		if (!element || !inner) return;
+		let observer = new ResizeObserver(() =>
+			setScrollable(element.scrollHeight > element.clientHeight + 1)
+		);
+		observer.observe(element);
+		observer.observe(inner);
+		return () => observer.disconnect();
+	}, []);
 	// How far the transcript can scroll, from its resize observer, and how far it has, from its scroll
 	// timeline; undefined until the observer has answered, or where there are no scroll timelines.
 	let scrollRange = useRef<number>(undefined);
@@ -1062,12 +1084,10 @@ export let Transcript = memo(function Transcript(
 		commits.current++;
 		let element = scroller.current;
 		if (!kept || !element) return;
-		let row = element.querySelector(`[data-chat-message-id="${CSS.escape(kept.id)}"]`);
-		if (!row) return;
-		let moved = row.getBoundingClientRect().top - element.getBoundingClientRect().top - kept.top;
-		if (Math.abs(moved) < 1) return;
+		let moved = movedSince(element, kept);
+		if (moved === undefined || Math.abs(moved) < 1) return;
 		element.scrollTop += moved;
-		scripted.current = element.scrollTop;
+		noted.current = readingPlace(element);
 	});
 	useEffect(() => {
 		if (from === 0) return;
@@ -1350,29 +1370,9 @@ export let Transcript = memo(function Transcript(
 		armed.current = true;
 		olderNow.current();
 	};
-	// When the reader last did something that scrolls (a key, the wheel, a press, a touch), and
-	// whether a press is held (a drag of the scrollbar): the browser's own moves (keeping its place
-	// as rows above are first drawn) come with none.
-	let handled = useRef(-Infinity);
-	let pressing = useRef(false);
-	let handling = () => {
-		handled.current = performance.now();
-	};
-	useEffect(() => {
-		let up = () => {
-			pressing.current = false;
-			handling();
-		};
-		window.addEventListener("pointerup", up);
-		window.addEventListener("pointercancel", up);
-		return () => {
-			window.removeEventListener("pointerup", up);
-			window.removeEventListener("pointercancel", up);
-		};
-	}, []);
-	// A key that would go up, or a focus that moves, at the very top, where it scrolls nothing.
-	let atTop = (event: { key?: string }) => {
-		if (event.key !== undefined && !["Home", "PageUp", "ArrowUp"].includes(event.key)) return;
+	// A key that would go up, at the very top, where it scrolls nothing.
+	let atTop = (key: string) => {
+		if (!["Home", "PageUp", "ArrowUp"].includes(key)) return;
 		if ((scroller.current?.scrollTop ?? 1) <= 1) reached();
 	};
 	useEffect(() => {
@@ -1390,14 +1390,15 @@ export let Transcript = memo(function Transcript(
 		};
 	}, [older]);
 	useEffect(() => olderNow.current(), [entries, mountedAll]);
-	// A page that brought nothing to draw: the next is read as if the reader had asked again.
+	// An ask that brought nothing to draw (a page of messages that draw nothing, or a reply not
+	// applied): the next is read as if the reader had asked again.
 	useEffect(() => {
 		let asked = askedFirst.current;
 		askedFirst.current = undefined;
 		if (asked !== undefined && flat[0] === asked) reached();
-		// Once each page applied (`paged`), against what was first when it was asked for.
+		// Once each ask is over (`settled`), against what was first when it was made.
 		// eslint-disable-next-line react-hooks/exhaustive-deps
-	}, [paged]);
+	}, [settled]);
 	// A link's message held but drawing nothing, with no row before it held: the row it is shown at is
 	// in an older page, read until it is here.
 	let unplaced = !!sourceDestination && rowOf.get(sourceDestination.source.messageId) === null;
@@ -1421,7 +1422,7 @@ export let Transcript = memo(function Transcript(
 		armed.current = false;
 		cancelAnimationFrame(pin.current);
 		message.scrollIntoView({ block: "center", inline: "nearest" });
-		scripted.current = scroller.current?.scrollTop;
+		noted.current = scroller.current ? readingPlace(scroller.current) : undefined;
 		let exact = highlightSource(sourceOwner.current, message, destination.source);
 		message.dataset.sourceExact = String(exact);
 		onSourceShown?.(destination.token);
@@ -1435,14 +1436,14 @@ export let Transcript = memo(function Transcript(
 
 	let view = (
 		<div
-			aria-label="Messages"
+			aria-label={label}
 			className="chat-scroll flex min-h-0 min-w-0 flex-1 flex-col overflow-auto pt-3 text-left"
 			data-chat-scroll=""
 			data-focus-boundary=""
 			ref={scroller}
 			role="region"
-			// Reachable by the keyboard, so its keys scroll it and go up to older pages.
-			tabIndex={0}
+			// Reachable by the keyboard while it scrolls, so its keys scroll it and go up to older pages.
+			tabIndex={scrollable || focused ? 0 : undefined}
 			onPointerOver={event => {
 				pointing.current = !!(event.target as Element).closest(
 					".chat-message-body, [data-chat-head]",
@@ -1453,8 +1454,14 @@ export let Transcript = memo(function Transcript(
 				pointing.current = false;
 				markPointing(event.currentTarget);
 			}}
-			onFocus={event => markPointing(event.currentTarget)}
-			onBlur={event => markPointing(event.currentTarget)}
+			onFocus={event => {
+				markPointing(event.currentTarget);
+				if (event.target === event.currentTarget) setFocused(true);
+			}}
+			onBlur={event => {
+				markPointing(event.currentTarget);
+				if (event.target === event.currentTarget) setFocused(false);
+			}}
 			onScroll={event => {
 				let element = event.currentTarget;
 				// How far it can scroll comes from the resize observer and how far it has from the scroll
@@ -1470,14 +1477,16 @@ export let Transcript = memo(function Transcript(
 				// Near the newest line is following it; moving up leaves it.
 				if (pinned.current) follow.current = true;
 				else if (top < scrolledTo.current) follow.current = false;
-				// The reader's own way up may read a page: not Chat's (a jump, the place kept, which go no
-				// higher than where they set it), nor the browser's, which comes with nothing the reader did.
-				let ours = scripted.current !== undefined && top >= scripted.current - 0.5;
-				scripted.current = undefined;
-				let theirs = pressing.current || performance.now() - handled.current < READER_MOVES_MS;
-				let up = top < scrolledTo.current - 0.5;
 				scrolledTo.current = top;
-				if (up && !ours && theirs) reached();
+				// Near the top, the reader's own way up may read a page: it moves the message at the top of
+				// the pane down. The browser keeping their place as rows above are first drawn, a message
+				// growing below, and Chat's own scrolls (a jump, the place kept, noted again after each)
+				// move none.
+				if (top <= OLDER_MARGIN_PX) {
+					let was = noted.current;
+					noted.current = readingPlace(element);
+					if (was && (movedSince(element, was) ?? 0) > 1) reached();
+				}
 			}}
 		>
 			<span
@@ -1663,26 +1672,10 @@ export let Transcript = memo(function Transcript(
 	return (
 		<div
 			className="chat-scroll-host flex min-h-0 min-w-0 flex-1 flex-col"
-			onWheel={() => {
-				handling();
-				reached();
-			}}
-			onKeyDown={event => {
-				handling();
-				atTop(event);
-			}}
-			onFocus={() => atTop({})}
-			onPointerDown={() => {
-				pressing.current = true;
-				handling();
-				reached();
-			}}
-			onTouchStart={() => {
-				handling();
-				reached();
-			}}
-			onTouchMove={handling}
-			onTouchEnd={handling}
+			onWheel={reached}
+			onKeyDown={event => atTop(event.key)}
+			onPointerDown={reached}
+			onTouchStart={reached}
 		>
 			{view}
 			<OverlayScrollbar content={stack} scroller={scroller} />
