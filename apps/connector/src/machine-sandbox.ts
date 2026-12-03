@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createWriteStream } from "node:fs";
-import { basename } from "node:path";
+import { basename, join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { builtInRecipe, imageName, type ImageRecipe, incompleteCommand } from "./images";
@@ -21,8 +21,12 @@ import {
 	type Sandbox,
 	systemSupportHost,
 	type Unsupported,
+	WINDOWS_UNSUPPORTED_LEAD,
 } from "./sandbox";
 import type { SandboxSettings } from "./sandbox-policy";
+import { sessionHelper } from "./windows-helper";
+import { ensureMxc, MXC_RELEASE, probeMxc } from "./windows-mxc";
+import { createWindowsSandbox } from "./windows-sandbox";
 
 /** A command chopin can't make an image of: nothing starts, and the words say what to add. */
 export class NoRecipe extends Error {
@@ -55,10 +59,11 @@ export function recipeFor(
 	if (install?.length) {
 		return [program, { name: program, install, programs: [program], ...from ? { from } : {} }];
 	}
-	let recipe = builtInRecipe(program);
+	let recipe = builtInRecipe(program, process.platform);
 	if (recipe) return [program, recipe];
+	let where = process.platform === "win32" ? "a Windows session" : "a microVM";
 	throw new NoRecipe(
-		`chopin runs ${program} in a microVM of its own and doesn't know how to install it there. Add ${option} '<the command that installs it>', such as ${option} 'npm install -g ${program}', then run this command again.`,
+		`chopin runs ${program} in ${where} of its own and doesn't know how to install it there. Add ${option} '<the command that installs it>', such as ${option} 'npm install -g ${program}', then run this command again.`,
 	);
 }
 
@@ -102,19 +107,35 @@ export function machineRecipes(options: {
  * What `chopin connect` says as it builds an image, which takes a minute or two once: whose it is,
  * and for the Planner's, that it is built now so the first document's Planner starts at once.
  */
-export function buildingWords(recipes: ImageRecipe[]): string {
+export function buildingWords(
+	recipes: ImageRecipe[],
+	platform: NodeJS.Platform = process.platform,
+): string {
 	let agents = [
 		...new Set(
 			recipes.filter(item => !item.runs || item.runs.includes("agent")).map(item => item.name),
 		),
 	];
 	let planner = recipes.find(item => item.runs?.includes("planner"))?.name;
-	if (!planner) return `Building ${imageName(recipes)} for its microVMs (a minute or two, once).`;
+	let windows = platform === "win32";
+	let made = builtName(recipes, platform);
+	let its = windows ? "its Windows sessions" : "its microVMs";
+	let their = windows ? "their Windows sessions" : "their microVMs";
+	if (!planner) return `Building ${made} for ${its} (a minute or two, once).`;
 	let why = "(a minute or two, once, so the first document's Planner starts at once)";
 	return agents.length
-		? `Building one image for ${agents.join(" and ")} and the Planner (${planner}), whose installs `
-			+ `are the same, for their microVMs ${why}.`
-		: `Building the Planner's image (${planner}) for its microVMs ${why}.`;
+		? `Building one ${windows ? "tools directory" : "image"} for ${agents.join(" and ")} and the `
+			+ `Planner (${planner}), whose installs are the same, for ${their} ${why}.`
+		: `Building the Planner's ${windows ? "tools" : "image"} (${planner}) for ${its} ${why}.`;
+}
+
+/** What is built for `recipes`: an image for microVMs, or on Windows a tools directory, for Windows sessions. */
+function builtName(recipes: ImageRecipe[], platform: NodeJS.Platform) {
+	if (platform !== "win32") return imageName(recipes);
+	let names = [...new Set(recipes.map(item => item.name))];
+	return names.length === 1
+		? `${names[0]}'s tools`
+		: `the tools ${names.slice(0, -1).join(", ")} and ${names.at(-1)} share`;
 }
 
 /** Fetches `url` into `path`, saying how much is in as it goes. */
@@ -129,10 +150,16 @@ async function download(url: string, path: string, progress?: (bytes: number) =>
 	await pipeline(counted, createWriteStream(path, { mode: 0o600 }));
 }
 
-/** Unpacks an NVX package with `tar`, which reads `.zip` too on Windows 10 and later. */
+/**
+ * Unpacks a package with `tar`, which reads `.zip` too on Windows 10 and later: Windows' own there,
+ * never one a folder on the PATH has first, such as Git's GNU tar, which reads `C:` as a host.
+ */
 function unpack(archive: string, into: string) {
+	let tar = process.platform === "win32"
+		? join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe")
+		: "tar";
 	return new Promise<void>((resolve, reject) => {
-		let child = spawn("tar", [archive.endsWith(".zip") ? "-xf" : "-xzf", archive, "-C", into], {
+		let child = spawn(tar, [archive.endsWith(".zip") ? "-xf" : "-xzf", archive, "-C", into], {
 			stdio: ["ignore", "ignore", "pipe"],
 			windowsHide: true,
 		});
@@ -174,6 +201,9 @@ export async function openMachineSandbox(options: {
 	 */
 	pool?: ResourcePool;
 }): Promise<Sandbox> {
+	if ((options.host ?? systemSupportHost()).platform === "win32") {
+		return openWindowsSandbox(options);
+	}
 	let support = nvxSupport(options.host ?? systemSupportHost());
 	if (!support.supported) throw new MachineUnsupported(support);
 	let { output, recipes } = options;
@@ -233,6 +263,79 @@ export async function openMachineSandbox(options: {
 							basename(disk)
 						} (${why}); its next start tries again.`,
 				),
+			),
+	});
+}
+
+/**
+ * The machine's Windows sessions, ready to start agents: MXC installed, this Windows asked whether
+ * it can make isolation sessions, the session helper asked whether it is there, and every tools
+ * directory a launch here needs built. One that can't throws `MachineUnsupported` saying why.
+ */
+async function openWindowsSandbox(
+	options: Parameters<typeof openMachineSandbox>[0],
+): Promise<Sandbox> {
+	let { output, recipes } = options;
+	let host = options.host ?? systemSupportHost();
+	let arch = host.arch === "x64" || host.arch === "arm64"
+		? host.arch as "x64" | "arm64"
+		: undefined;
+	let unsupported = (reason: string, fix?: string) =>
+		new MachineUnsupported({
+			supported: false,
+			lead: WINDOWS_UNSUPPORTED_LEAD,
+			reason,
+			...fix ? { fix } : {},
+		});
+	if (!arch) throw unsupported(`This machine is ${host.arch}.`);
+	let wxcExec = await ensureMxc(options.directory, arch, download, unpack, {
+		installing: () =>
+			output.say(
+				output.style.dim(
+					`… Installing MXC ${MXC_RELEASE.version}, which runs each agent in a Windows session of its own (about 40 MB, once).`,
+				),
+			),
+	});
+	let probe = await probeMxc(wxcExec);
+	if (!probe.isolationSessions) {
+		throw unsupported(
+			`Windows says it can't make isolation sessions here${
+				probe.error ? ` (${probe.error})` : ""
+			}.`,
+			"Update to Windows 11 26H2, build 26300.9550 or later, then run chopin's Windows setup as an administrator.",
+		);
+	}
+	try {
+		await sessionHelper().status();
+	} catch (error) {
+		// What the helper said already says what to do.
+		throw unsupported(error instanceof Error ? error.message : String(error));
+	}
+	let pool = options.pool ?? resourcePool({
+		host: hostSize(),
+		saved: await savedLimits(options.directory, options.server),
+	});
+	return createWindowsSandbox({
+		directory: options.directory,
+		server: options.server,
+		...options.settings ? { settings: options.settings } : {},
+		recipes,
+		pool,
+		wxcExec,
+		download,
+		building: recipes => output.say(output.style.dim(`… ${buildingWords(recipes, "win32")}`)),
+		waiting: recipes =>
+			output.say(
+				output.style.dim(
+					`… Waiting for another chopin on this machine to finish building ${
+						builtName(recipes, "win32")
+					}.`,
+				),
+			),
+		...options.refused ? { refused: options.refused } : {},
+		unended: (what, why) =>
+			output.error(
+				`Windows didn't end the session of ${what}: ${why}. chopin ends it the next time it starts.`,
 			),
 	});
 }

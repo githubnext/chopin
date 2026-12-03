@@ -203,7 +203,7 @@ async function pairCommand(args: string[], injected: Injected = {}) {
 	let label = parsed.options.get("label") ?? hostname();
 	let run = interruptible();
 	try {
-		runAgentsIn({ engine: "nvx", hypervisor: support.hypervisor });
+		runAgentsIn(support);
 		let url = await server();
 		let token = await pair({
 			url,

@@ -626,15 +626,50 @@ test("the connector's git runs nothing named by a submodule whose .git an agent 
 	expect(made.fired()).toEqual([]);
 });
 
+/**
+ * Files whose git isn't the host's, by why. `windows-prepare.ts` is the script a Windows launch's
+ * session runs as the launch's account, before its program: never on the host (see the next test).
+ */
+const NOT_ON_THE_HOST = new Map([
+	[
+		"windows-prepare.ts",
+		"runs as the launch's account inside its Windows session, never on the host",
+	],
+]);
+
 test("no git command the connector runs on the host bypasses the hardened helper", () => {
 	let directory = import.meta.dir;
 	let spawning = /\b(spawn|spawnSync|execFile|execFileSync|exec)\(\s*(\[\s*)?["'`]git["'`]/;
 	let bare = /Bun\.(spawn|spawnSync)\(\s*\[\s*["'`]git["'`]/;
 	let offenders = readdirSync(directory).filter(name =>
 		name.endsWith(".ts") && !name.endsWith(".test.ts") && name !== "git-host.ts"
+		&& !NOT_ON_THE_HOST.has(name)
 	).filter(name => {
 		let text = readFileSync(join(directory, name), "utf8");
 		return spawning.test(text) || bare.test(text);
 	});
 	expect(offenders).toEqual([]);
+});
+
+test("the script a Windows launch's session runs is only ever run through sessions.exec", () => {
+	let directory = import.meta.dir;
+	// Only the Windows sandbox has it, which writes it to prepare.cjs and runs that nowhere but in a
+	// session: one `sessions.exec` whose program is node.exe with prepare.cjs, and no other use.
+	let importers = readdirSync(directory).filter(name =>
+		name.endsWith(".ts") && !name.endsWith(".test.ts")
+		&& readFileSync(join(directory, name), "utf8").includes('from "./windows-prepare"')
+	);
+	expect(importers).toEqual(["windows-sandbox.ts"]);
+	// Its code, without what its comments say.
+	let sandbox = readFileSync(join(directory, "windows-sandbox.ts"), "utf8")
+		.replace(/\/\*[\s\S]*?\*\//g, "")
+		.replace(/\/\/.*$/gm, "");
+	expect(sandbox.match(/\bWINDOWS_PREPARE\b/g)?.length).toBe(2);
+	expect(sandbox).toMatch(
+		/let prepareScript = await shared\("prepare\.cjs", path => writeFileSync\(path, WINDOWS_PREPARE\)\);/,
+	);
+	expect(sandbox.match(/\bprepareScript\b/g)?.length).toBe(2);
+	expect(sandbox).toMatch(
+		/sessions\.exec\(held\.session, \{\s*command: \["node\.exe", prepareScript\],/,
+	);
 });

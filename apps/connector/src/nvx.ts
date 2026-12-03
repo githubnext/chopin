@@ -36,13 +36,13 @@ export type NvxPackage = keyof typeof NVX_RELEASE.packages;
 export type Hypervisor = "kvm" | "mshv" | "whp";
 
 /** What every refusal of a machine that can't run NVX starts with. */
-export const UNSUPPORTED_LEAD = "This machine can't run Chopin's work: Chopin runs each agent in "
-	+ "its own microVM, which needs Linux or Windows on x86_64 with hardware virtualization.";
+export const UNSUPPORTED_LEAD = "This machine can't run Chopin's work: Chopin runs each agent "
+	+ "apart, which needs Linux on x86_64 with hardware virtualization, or Windows 11 26H2 or later.";
 
 /** Whether this machine can run NVX, and if not why, with the one fix where there is one. */
 export type NvxSupport =
 	| { supported: true; hypervisor: Hypervisor; package: NvxPackage }
-	| { supported: false; reason: string; fix?: string };
+	| { supported: false; reason: string; fix?: string; lead?: string };
 
 /** What the support check reads of the machine; tests give it a made-up one. */
 export type SupportHost = {
@@ -65,7 +65,10 @@ export type SupportHost = {
 
 /** The words for a machine that can't run NVX, as `chopin pair`, `connect` and status say them. */
 export function unsupportedWords(support: Extract<NvxSupport, { supported: false }>): string[] {
-	return [`${UNSUPPORTED_LEAD} ${support.reason}`, ...support.fix ? [`Fix: ${support.fix}`] : []];
+	return [
+		`${support.lead ?? UNSUPPORTED_LEAD} ${support.reason}`,
+		...support.fix ? [`Fix: ${support.fix}`] : [],
+	];
 }
 
 /**

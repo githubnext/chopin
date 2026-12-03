@@ -369,10 +369,44 @@ test("a session MXC says is gone counts as ended, in any language, and one Windo
 		}).run,
 	});
 	let kept = await unfound.provision();
+	await unfound.start(kept);
 	await expect(unfound.end(kept)).rejects.toThrow(
 		"Windows couldn't stop the agent's session: Element not found.",
 	);
 	expect(sessionRecords(base).map(record => record.id)).toEqual([kept.id]);
+});
+
+test("a session never started is deprovisioned without being stopped, so a refused stop can't keep its account", async () => {
+	let base = state();
+	// Measured with MXC 1.1.0 on Windows 11 26H2 (26300), as a standard user: `stop` of a session
+	// provisioned and never started answered success (exit 0, `{"result":{}}`), twice, and
+	// `deprovision` then removed its account. Nothing of such a session runs, so it isn't stopped at
+	// all, and a stop that fails, on any build, can't keep its account and record.
+	let wxc = fakeWxc({
+		answer: operation =>
+			operation === "stop"
+				? {
+					code: 1,
+					stdout: JSON.stringify({ error: { code: "backend_error", message: "Not now." } }),
+					stderr: "",
+				}
+				: undefined,
+	});
+	let sessions = windowsSessions({ state: base, wxcExec: "w", probe: probe(), run: wxc.run });
+	let session = await sessions.provision();
+	let between = 0;
+	await sessions.end(session, async () => void between++);
+	expect(wxc.calls).toEqual(["provision", `deprovision ${session.sandboxId}`]);
+	expect(between).toBe(1);
+	expect([...wxc.accounts]).toEqual([]);
+	expect(sessionRecords(base)).toEqual([]);
+	// One asked to start is stopped first, even where its start failed.
+	let started = await sessions.provision();
+	await sessions.start(started);
+	await expect(sessions.end(started)).rejects.toThrow(
+		"Windows couldn't stop the agent's session: Not now.",
+	);
+	expect([...wxc.accounts]).toEqual([started.agentUserName]);
 });
 
 test("a session whose network can't be taken away first keeps its account and its record", async () => {
@@ -380,10 +414,15 @@ test("a session whose network can't be taken away first keeps its account and it
 	let wxc = fakeWxc();
 	let sessions = windowsSessions({ state: base, wxcExec: "w", probe: probe(), run: wxc.run });
 	let session = await sessions.provision();
+	await sessions.start(session);
 	await expect(sessions.end(session, async () => {
 		throw new Error("The compartment is still in use.");
 	})).rejects.toThrow("The compartment is still in use.");
-	expect(wxc.calls).toEqual(["provision", `stop ${session.sandboxId}`]);
+	expect(wxc.calls).toEqual([
+		"provision",
+		`start ${session.sandboxId}`,
+		`stop ${session.sandboxId}`,
+	]);
 	expect([...wxc.accounts]).toEqual([session.agentUserName]);
 	expect(sessionRecords(base).map(record => record.id)).toEqual([session.id]);
 });

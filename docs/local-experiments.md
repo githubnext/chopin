@@ -14,7 +14,7 @@ Every Chopin server also serves a single-file script at `GET /connector.js` if y
 
 ## Run chopin as a service
 
-To keep a machine connected in the background (and optionally start the Windows task at boot), see [Keep it running](chopin-cli.md#keep-it-running) and [Start the Windows task at boot](chopin-cli-reference.md#start-the-windows-task-at-boot).
+To keep a machine connected in the background, see [Keep it running](chopin-cli.md#keep-it-running). On Windows the task runs in your sign-in (see [The Windows task runs in your sign-in](chopin-cli-reference.md#the-windows-task-runs-in-your-sign-in)).
 
 ## Run and inspect work
 

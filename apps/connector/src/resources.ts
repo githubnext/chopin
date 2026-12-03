@@ -622,13 +622,17 @@ export function jobCap(
 	};
 }
 
-/** How this machine holds its agents together, or why it can't; `service` as `cgroupCap` takes it. */
+/**
+ * How this machine holds its agents together, or why it can't; `service` as `cgroupCap` takes it.
+ * On Windows each agent runs in a Windows session of its own, whose processes Windows starts
+ * outside chopin's own, so nothing holds them together yet: the pool still sizes and lets in each
+ * launch by the limits.
+ */
 export function machineCap(
-	host: HostSize,
+	_host: HostSize,
 	service: boolean,
 	platform: NodeJS.Platform = process.platform,
 ): PoolCap | NoCap {
 	if (platform === "linux") return cgroupCap({ service });
-	if (platform === "win32") return jobCap(host);
 	return { reason: "unsupported-os" };
 }

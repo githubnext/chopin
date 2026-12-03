@@ -127,6 +127,21 @@ export function sessionRecords(state: string): SessionRecord[] {
 	return readRecords(state).records;
 }
 
+/**
+ * The ids of `state`'s session records, by their files' names, whether or not each can be read: a
+ * record is renamed over itself when it is rewritten, and can't be read for that moment, but its
+ * file is there throughout. Undefined if the records' folder can't be listed.
+ */
+export function recordedSessionIds(state: string): Set<string> | undefined {
+	try {
+		return new Set(
+			readdirSync(sessionsFolder(state)).flatMap(name => /^(.+)\.json$/.exec(name)?.[1] ?? []),
+		);
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "ENOENT" ? new Set() : undefined;
+	}
+}
+
 /** The error MXC printed last, on stdout or stderr: `{ code, message, remediation, nativeCode }`. */
 function wxcEnvelope(stdout: string, stderr: string): Record<string, unknown> | undefined {
 	for (let text of [stdout, stderr]) {
@@ -253,6 +268,8 @@ export function windowsSessions(options: SessionsOptions) {
 	let appId = appIdFor(state);
 	// When this process started, which its records name; asked again until it can be read.
 	let ownerStart: string | undefined;
+	// The sessions Windows was asked to start, whether or not it did: only those are stopped.
+	let begun = new Set<string>();
 	let request = (id: string, name: string, value: unknown) => {
 		let folder = controlFolder(state, id);
 		mkdirSync(folder, { recursive: true });
@@ -321,7 +338,10 @@ export function windowsSessions(options: SessionsOptions) {
 				throw error;
 			}
 		},
-		start: (session: Session) => step(session, "start"),
+		start: (session: Session) => {
+			begun.add(session.id);
+			return step(session, "start");
+		},
 		/**
 		 * Runs `command` in the session as its agent account, with live stdio. `env` is laid over the
 		 * account's own.
@@ -357,12 +377,14 @@ export function windowsSessions(options: SessionsOptions) {
 		/**
 		 * Stops every process of the session, runs `stopped` (what must go before the account does,
 		 * such as the session's network, which Windows won't delete while a process of the session
-		 * holds it), then deletes its account; then its record.
+		 * holds it), then deletes its account; then its record. A session never asked to start runs
+		 * nothing, and isn't stopped.
 		 */
 		async end(session: Session, stopped?: () => Promise<void>) {
-			await step(session, "stop");
+			if (begun.has(session.id)) await step(session, "stop");
 			await stopped?.();
 			await step(session, "deprovision");
+			begun.delete(session.id);
 			rmSync(controlFolder(state, session.id), { recursive: true, force: true });
 			rmSync(join(sessionsFolder(state), `${session.id}.json`), { force: true });
 		},
@@ -468,7 +490,8 @@ export async function sweepSessions(options: {
 			mkdirSync(folder, { recursive: true });
 			let life = join(folder, "life.json");
 			writeFileSync(life, JSON.stringify({ version: "1.0.0" }));
-			// A session never started can't be stopped; deprovision says whether it is gone.
+			// Stopped whether or not it ever started, which MXC answers with success; what stop says
+			// isn't needed, as deprovision says whether it is gone.
 			let end = async (sandboxId: string) => {
 				await run([life, "--operation", "stop", "--container-id", sandboxId], SESSION_STEP_MS);
 				let done = await run(
