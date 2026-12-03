@@ -150,11 +150,12 @@ test("a session is recorded before Windows is asked for it, and named once it is
 		},
 	]);
 	await sessions.start(session);
-	await sessions.end(session);
+	await sessions.end(session, async () => void wxc.calls.push("between"));
 	expect(wxc.calls).toEqual([
 		"provision",
 		`start ${session.sandboxId}`,
 		`stop ${session.sandboxId}`,
+		"between",
 		`deprovision ${session.sandboxId}`,
 	]);
 	expect(sessionRecords(base)).toEqual([]);
