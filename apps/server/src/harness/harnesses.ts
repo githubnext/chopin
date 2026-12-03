@@ -195,15 +195,6 @@ export async function copilotModels(
 	return await copilot?.catalog?.(token, operatorModel).catch(() => undefined);
 }
 
-/**
- * Whether Copilot offers `model` to the account of `token`, as a Copilot SDK Planner lists models:
- * undefined where its list can't be read, or another harness runs.
- */
-export async function copilotOffers(token: string, model: string): Promise<boolean | undefined> {
-	let listed = await copilotModels(token, undefined);
-	return listed ? listed.models.some(entry => entry.id === model) : undefined;
-}
-
 const OWNER_CATALOG_HELD_MS = 60_000;
 /**
  * Each document's Copilot SDK catalog as last read for its Planner owner: when, the read, and once

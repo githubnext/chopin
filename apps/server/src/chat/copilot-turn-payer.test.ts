@@ -101,7 +101,7 @@ test("a Copilot SDK turn of a member not signed in here, or one nobody caused, r
 	expect(h.chat.entries.at(-1)?.text).toBe(NO_PAYER);
 });
 
-test("each Copilot SDK turn runs a model the sender's own Copilot offers: the document's, else their default, even with an operator MODEL they lack; one whose Copilot can't be listed and lacks the default is refused in their name, in Chat and in a thread", async () => {
+test("each Copilot SDK turn runs a model the sender's own Copilot offers: the document's, else their default, even with an operator MODEL they lack; one whose Copilot list can't be read for a moment runs on their own token and is never refused on a second read, in Chat and in a thread", async () => {
 	let { h, ran, models, finish } = copilot();
 	let opus = { id: "claude-opus-5.5", name: "Claude Opus 5.5" };
 	let sol = { id: DEFAULT_COPILOT_MODEL, name: "GPT-6.1 Sol" };
@@ -110,12 +110,22 @@ test("each Copilot SDK turn runs a model the sender's own Copilot offers: the do
 		U_ana: copilotCatalog([opus, sol], undefined),
 		U_bo: copilotCatalog([sol], undefined),
 	};
+	/** How many of bo's next reads of his list fail, as a moment's trouble reaching Copilot does. */
+	let blips = 0;
+	let reads = 0;
 	let choice: { model?: string; modelName?: string } = { model: opus.id, modelName: opus.name };
 	let deps: ModelChoiceDeps = {
 		catalog: async () => undefined,
 		holder: () => null,
 		copilot: true,
-		accounts: async userId => lists[userId],
+		accounts: async userId => {
+			reads++;
+			if (userId === "U_bo" && blips > 0) {
+				blips--;
+				return undefined;
+			}
+			return lists[userId];
+		},
 		storage: {
 			plannerModelChoices: {
 				get: async () => ({ channelId: "doc", ...choice, userId: "U_ana", updatedAt: new Date() }),
@@ -124,8 +134,6 @@ test("each Copilot SDK turn runs a model the sender's own Copilot offers: the do
 		lease: () => ({}) as never,
 	};
 	h.context.modelChoice = payer => turnModel(deps, "doc", payer);
-	let offers = (token: string) => lists[`U_${token.slice(4)}`]?.models.map(model => model.id);
-	h.context.modelOffered = async (token, model) => offers(token)?.includes(model) ?? false;
 	await Chat.send(h.context, speaking("bo"), member("@chopin draft the rollout"));
 	await finish(1);
 	await Chat.send(h.context, speaking("ana"), member("@chopin and the budget"));
@@ -142,28 +150,29 @@ test("each Copilot SDK turn runs a model the sender's own Copilot offers: the do
 	await Chat.send(h.context, speaking("bo"), member("@chopin and the rollback"));
 	await finish(3);
 	expect(models.at(-1)).toBe(sol.id);
-	// Bo's Copilot can't be listed now, and doesn't offer the operator's MODEL a turn would run.
-	lists.U_bo = undefined;
-	h.context.modelOffered = async (token, model) => token === "gho_bo" ? model === sol.id : true;
+	// Bo's Copilot can't be listed for a moment. His turn reads his list once: it names nothing,
+	// so his Copilot runs its own default on his token, and no second read refuses him.
+	blips = 1;
+	reads = 0;
 	await Chat.send(h.context, speaking("bo"), member("@chopin draft the rollout"));
-	await until(() => !h.chat.busy);
-	expect(ran).toHaveLength(3);
-	let refused = "chopin answers on the GitHub Copilot of whoever asked, and @bo's Copilot doesn't "
-		+ "offer claude-opus-5.5, the model it runs when the document's isn't offered, so it didn't "
-		+ "start. Choose a model @bo's Copilot offers, then try again.";
-	expect(h.chat.entries.at(-1)?.text).toBe(refused);
-	expect(h.chat.entries.at(-1)?.turnFailure).not.toMatchObject({ code: "no-ai-account" });
-	// The same in a thread, whose turns are checked the same way.
+	await finish(4);
+	expect(ran.at(-1)).toBe("gho_bo");
+	expect(models.at(-1)).toBeUndefined();
+	expect(reads).toBe(1);
+	expect(h.chat.entries.at(-1)?.turnFailure).toBeUndefined();
+	// The same in a thread, whose turns run the same way.
 	let root = crypto.randomUUID();
 	await Threads.sendMessage(h.context, speaking("bo"), {
 		...member("Thread root"),
 		requestId: root,
 		to: "room",
 	} as never);
+	blips = 1;
 	await Threads.sendMessage(h.context, speaking("bo"), {
 		...member("@chopin draft in the thread"),
 		thread: root,
 	} as never);
-	await until(() => h.chat.childChats?.get(root)?.entries.at(-1)?.text === refused);
-	expect(ran).toHaveLength(3);
+	await until(() => ran.length === 5);
+	expect(ran.at(-1)).toBe("gho_bo");
+	expect(models.at(-1)).toBeUndefined();
 });

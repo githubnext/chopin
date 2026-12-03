@@ -18,7 +18,6 @@ import { displayTitle, parse, ulid } from "@chopin/dialect";
 
 import {
 	copilotModels,
-	copilotOffers,
 	harnessFor,
 	plannerCatalog,
 	plannerCommands,
@@ -164,7 +163,7 @@ import { aiAccountRefusal } from "./ai/account-check";
 import { accountModels } from "./ai/account-models";
 import { modelCatalog } from "./ai/model-catalog";
 import { aiProxy } from "./ai/proxy";
-import { copilotTokenCheck } from "./ai/copilot";
+import { copilotTokenCheck, heldCopilotRefusals } from "./ai/copilot";
 import { githubSignIn, registerAiRoutes } from "./ai/routes";
 import { AiUsage } from "./ai/usage";
 import {
@@ -1043,7 +1042,6 @@ function conversation(
 		...(config.harness === "remote"
 			? { plannerRefusal: (payer: Payer | undefined) => attachedLink(room.id)?.refusal(payer) }
 			: {}),
-		...(config.harness === "copilot-sdk" ? { modelOffered: copilotOffers } : {}),
 		writes: (userId, sessionId, handle) => memberWrites(repository, userId, sessionId, handle),
 		persist: chat => Service.persist(opened, chat),
 		...(room.parentChannelId
@@ -4619,15 +4617,10 @@ function catalogLaunchLine(
  */
 async function copilotless(userId: string): Promise<boolean> {
 	let login = await hostedAuth.sessions.forUser(userId);
-	if (!login) return true;
-	try {
-		return await copilotAccess(login.access.token) === undefined;
-	} catch {
-		return false;
-	}
+	return !login || await copilotRefuses(login.access.token);
 }
 
-let copilotAccess = copilotTokenCheck();
+let copilotRefuses = heldCopilotRefusals(copilotTokenCheck());
 
 /**
  * The documents whose background work waits for each person to sign in again (under the Copilot SDK,

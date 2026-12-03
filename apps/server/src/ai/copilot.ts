@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import {
 	COPILOT_API_VERSION,
 	copilotClientHeaders,
@@ -212,5 +214,32 @@ export function copilotTokenCheck(
 		} else await response.body?.cancel();
 		if (response.status === 401) throw new CopilotTokenRefused(answered);
 		throw new CopilotUnavailable(answered, retryAt(response, clock()));
+	};
+}
+
+/**
+ * Whether Copilot says the account of a GitHub token can't use Copilot (`check` answering none),
+ * asked once for every caller at a time and held for `COPILOT_ANSWER_MS`, as Copilot's other answers
+ * about a token are, by a digest of the token: Copilot isn't asked each time someone opens History.
+ * A question Copilot couldn't answer says nothing (false) and isn't held.
+ */
+export function heldCopilotRefusals(
+	check: CopilotTokenCheck,
+	clock: () => number = Date.now,
+): (githubToken: string) => Promise<boolean> {
+	let held = new Map<string, { until: number; refused: Promise<boolean> }>();
+	return githubToken => {
+		let key = createHash("sha256").update(githubToken).digest("hex");
+		let now = clock();
+		let entry = held.get(key);
+		if (entry && now < entry.until) return entry.refused;
+		for (let [other, old] of held) if (old.until <= now) held.delete(other);
+		let asked = { until: now + COPILOT_ANSWER_MS, refused: Promise.resolve(false) };
+		asked.refused = check(githubToken).then(token => token === undefined, () => {
+			if (held.get(key) === asked) held.delete(key);
+			return false;
+		});
+		held.set(key, asked);
+		return asked.refused;
 	};
 }
