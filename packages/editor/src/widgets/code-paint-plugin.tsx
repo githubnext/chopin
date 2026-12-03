@@ -6,25 +6,35 @@
  * or its element changed, and synchronously after the update that changed it, so the colours never
  * trail the caret by a frame. A browser without Custom Highlights shows the code uncoloured,
  * and still editable.
+ *
+ * The document is walked once as the plugin starts and once as each grammar arrives, never per
+ * block or per update: an update looks only at the code blocks Lexical marked dirty, the blocks
+ * whose element it drew again without marking them (a remounted editable draws every block again),
+ * and the few it could not paint yet. An update whose marks do not cover what it changed
+ * (`setEditorState`), and the first update after a grammar failed to load, walk the document again.
  */
 
 import { useEffect } from "react";
 import { useLexicalComposerContext } from "@lexical/react/LexicalComposerContext";
-import { $getRoot, $isElementNode } from "lexical";
+import { $getNodeByKey, $getRoot, $isElementNode } from "lexical";
 import { $isCodeBlockNode } from "@chopin/dialect";
 
 import { paintShared } from "../marks";
+import { trustsMarks } from "../trusts-marks";
 import { kindOf } from "./code";
 import { pieces, ranges, spans } from "./code-paint";
 import { colour, loadedTokenizer, loadTokenizer } from "./code-tokens";
 
-import type { ElementNode, LexicalEditor } from "lexical";
+import type { CodeBlockNode } from "@chopin/dialect";
+import type { ElementNode, LexicalEditor, UpdateListenerPayload } from "lexical";
 import type { Coloured } from "./code-tokens";
 
 /** The roles' highlights are named for them: `::highlight(plan-code-keyword)`. */
 const PREFIX = "plan-code-";
 
 type Painted = {
+	/** The block's own element: Lexical draws a new one without marking the block dirty. */
+	block: HTMLElement;
 	element: HTMLElement;
 	source: string;
 	language: string;
@@ -40,17 +50,22 @@ function available(): boolean {
 	return typeof CSS !== "undefined" && !!CSS.highlights && typeof Highlight === "function";
 }
 
-/** The code blocks a highlighter can colour, with their text and language. */
+/** A code block's text and language, if it names a language a highlighter can colour. */
+function read(node: CodeBlockNode): Block | undefined {
+	let language = node.getLanguage().toLowerCase();
+	if (kindOf(language) !== "code") return undefined;
+	return { key: node.getKey(), source: node.getTextContent(), language };
+}
+
+/** Every code block a highlighter can colour, with its text and language: a walk of the document. */
 function named(editor: LexicalEditor): Block[] {
 	let found: Block[] = [];
 	editor.getEditorState().read(() => {
 		let walk = (node: ElementNode) => {
 			for (let child of node.getChildren()) {
 				if ($isCodeBlockNode(child)) {
-					let language = child.getLanguage().toLowerCase();
-					if (kindOf(language) === "code") {
-						found.push({ key: child.getKey(), source: child.getTextContent(), language });
-					}
+					let block = read(child);
+					if (block) found.push(block);
 				} else if ($isElementNode(child)) walk(child);
 			}
 		};
@@ -65,6 +80,13 @@ export function CodePaintPlugin() {
 	useEffect(() => {
 		if (!available()) return;
 		let painted = new Map<string, Painted>();
+		// Blocks whose grammar has loaded but whose text the page did not hold yet.
+		let unready = new Set<string>();
+		// Languages this editor asked the highlighter for and has not heard back about: each grammar
+		// is asked for once, and its arrival repaints once, however many blocks wait for it.
+		let waiting = new Set<string>();
+		// A grammar failed to load: the blocks that waited for it are asked for again at the next update.
+		let retry = false;
 		let roles = new Set<string>();
 		let live = true;
 
@@ -82,9 +104,7 @@ export function CodePaintPlugin() {
 		};
 
 		let styled = false;
-		let paint = () => {
-			if (!live) return;
-			let blocks = named(editor);
+		let paint = (blocks: Block[], gone: Iterable<string>) => {
 			// The colours and the code's lane arrive with the first block that names a language, as
 			// the highlighter does: a document without code pays for neither.
 			if (blocks.length && !styled) {
@@ -92,37 +112,35 @@ export function CodePaintPlugin() {
 				void import("./code-paint.css");
 			}
 			let changed = false;
-			let seen = new Set<string>();
+			for (let key of gone) {
+				unready.delete(key);
+				if (painted.delete(key)) changed = true;
+			}
 			for (let block of blocks) {
-				seen.add(block.key);
-				let element = editor.getElementByKey(block.key)?.querySelector<HTMLElement>(
-					"[data-plan-source]",
-				);
+				let outer = editor.getElementByKey(block.key);
 				let before = painted.get(block.key);
 				if (
-					before && element === before.element && before.source === block.source
+					before && outer === before.block && before.source === block.source
 					&& before.language === block.language && before.nodes.every(node => node.isConnected)
 				) {
 					continue;
 				}
+				let element = outer?.querySelector<HTMLElement>("[data-plan-source]");
 				let tokenize = loadedTokenizer(block.language);
 				let text = element && tokenize ? pieces(element, block.source) : undefined;
-				if (!element || !tokenize || !text) {
-					if (before) {
-						painted.delete(block.key);
-						changed = true;
-					}
-					// The grammar arrives later and paints the block then.
-					if (!tokenize) {
-						void loadTokenizer(block.language).then(found => {
-							if (found) paint();
-						}, () => {});
+				if (!outer || !element || !tokenize || !text) {
+					if (painted.delete(block.key)) changed = true;
+					if (tokenize) unready.add(block.key);
+					else {
+						unready.delete(block.key);
+						ask(block.language);
 					}
 					continue;
 				}
 				let held = before?.language === block.language ? before.held : undefined;
 				let coloured = colour(tokenize, block.source, held);
 				painted.set(block.key, {
+					block: outer,
 					element,
 					source: block.source,
 					language: block.language,
@@ -130,18 +148,66 @@ export function CodePaintPlugin() {
 					nodes: text.map(piece => piece.node),
 					byRole: ranges(text, spans(coloured.lines)),
 				});
-				changed = true;
-			}
-			for (let key of painted.keys()) {
-				if (seen.has(key)) continue;
-				painted.delete(key);
+				unready.delete(block.key);
 				changed = true;
 			}
 			if (changed) publish();
 		};
 
-		paint();
-		let off = editor.registerUpdateListener(paint);
+		let everything = () => {
+			if (!live) return;
+			let blocks = named(editor);
+			let seen = new Set(blocks.map(block => block.key));
+			paint(blocks, [...painted.keys(), ...unready].filter(key => !seen.has(key)));
+		};
+
+		let ask = (language: string) => {
+			if (waiting.has(language)) return;
+			waiting.add(language);
+			void loadTokenizer(language).then(found => {
+				waiting.delete(language);
+				if (found) everything();
+			}, () => {
+				waiting.delete(language);
+				retry = true;
+			});
+		};
+
+		let changed = (update: UpdateListenerPayload) => {
+			if (retry || !trustsMarks(update)) {
+				retry = false;
+				everything();
+				return;
+			}
+			let { dirtyElements, editorState } = update;
+			let keys = new Set(unready);
+			for (let [key, block] of painted) {
+				if (
+					editor.getElementByKey(key) !== block.block
+					|| !block.nodes.every(node => node.isConnected)
+				) {
+					keys.add(key);
+				}
+			}
+			let blocks: Block[] = [];
+			let gone: string[] = [];
+			editorState.read(() => {
+				// A block's text changing marks the block dirty too: Lexical marks every ancestor.
+				for (let key of dirtyElements.keys()) {
+					if ($isCodeBlockNode($getNodeByKey(key))) keys.add(key);
+				}
+				for (let key of keys) {
+					let node = $getNodeByKey(key);
+					let block = $isCodeBlockNode(node) ? read(node) : undefined;
+					if (block) blocks.push(block);
+					else gone.push(key);
+				}
+			});
+			if (blocks.length || gone.length) paint(blocks, gone);
+		};
+
+		everything();
+		let off = editor.registerUpdateListener(changed);
 		return () => {
 			live = false;
 			off();
