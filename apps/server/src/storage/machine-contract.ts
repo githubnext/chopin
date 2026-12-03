@@ -629,16 +629,18 @@ export function machineContract(name: string, factory: StorageFactory) {
 				let live = created
 					?? (await storage.machines.pool()).find(value => value.resourceId === resourceId)!.id;
 				expect(await storage.machines.get(live)).toMatchObject({ resourceId });
-				expect(
-					await storage.machines.revokePool(await testLease(storage), live, new Date()),
-				).toBe(true);
-				let again = await storage.machines.create(attested()).catch(caught => caught);
-				expect(again).toBeInstanceOf(StorageError);
-				expect((again as StorageError).failure).toBe("conflict");
-				// Fencing a VM that paired says which machine it is, and changes nothing.
+				// Fencing a VM whose machine is live says which machine it is, and changes nothing.
 				expect(await storage.machines.fenceResource(resourceId, new Date())).toEqual({
 					machineId: live,
 				});
+				expect(
+					await storage.machines.revokePool(await testLease(storage), live, new Date()),
+				).toBe(true);
+				// Once that machine is revoked or retired, nothing live has the VM: it is fenced.
+				expect(await storage.machines.fenceResource(resourceId, new Date())).toEqual({});
+				let again = await storage.machines.create(attested()).catch(caught => caught);
+				expect(again).toBeInstanceOf(StorageError);
+				expect((again as StorageError).failure).toBe("conflict");
 			} finally {
 				await storage.close();
 			}

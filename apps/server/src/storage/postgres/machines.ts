@@ -125,10 +125,13 @@ export class PostgresMachineStore implements MachineStore {
 				INSERT INTO pool_attestations (resource_id, fenced_at) VALUES (${resourceId}, ${now})
 				ON CONFLICT (resource_id) DO NOTHING
 			`;
-			let [row] = await this.sql<{ machineId: string | null }[]>`
-				SELECT machine_id AS "machineId" FROM pool_attestations WHERE resource_id = ${resourceId}
+			// Only a live machine has the VM: one revoked or retired never pairs again either.
+			let [row] = await this.sql<{ machineId: string }[]>`
+				SELECT a.machine_id AS "machineId"
+				FROM pool_attestations a JOIN machines m ON m.id = a.machine_id
+				WHERE a.resource_id = ${resourceId} AND m.revoked_at IS NULL
 			`;
-			return row?.machineId ? { machineId: row.machineId } : {};
+			return row ? { machineId: row.machineId } : {};
 		});
 	}
 	get(id: string) {

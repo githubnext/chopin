@@ -150,6 +150,37 @@ describe("a pool machine's attestation", () => {
 		}
 	});
 
+	it("tells apart a Flexible scale set's VMs that share one user-assigned identity, which alone may pair", async () => {
+		let { keys } = jwks();
+		let oid = "aaaaaaaa-0000-0000-0000-000000000001";
+		let config = {
+			...CONFIG,
+			resources: [`${RG}/providers/Microsoft.Compute/virtualMachineScaleSets/pool`.toLowerCase()],
+			principals: new Set([oid]),
+		};
+		let identity = `${RG}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/pool-id`;
+		let members = ["pool_0a1b2c3d", "pool_4e5f6a7b"].map(name =>
+			`${RG}/providers/Microsoft.Compute/virtualMachines/${name}`
+		);
+		let attested = [];
+		for (let member of members) {
+			let claims = { oid, xms_mirid: identity, xms_az_rid: member };
+			attested.push((await attestedMachine(config, keys, token(claims), NOW)).resourceId);
+		}
+		expect(attested).toEqual(members.map(member => member.toLowerCase()));
+		let stranger = await refused(attestedMachine(
+			config,
+			keys,
+			token({
+				oid: "bbbbbbbb-0000-0000-0000-000000000002",
+				xms_mirid: identity,
+				xms_az_rid: members[0],
+			}),
+			NOW,
+		));
+		expect(stranger.check).toBe("principal");
+	});
+
 	it("refuses a token anything about which is wrong, saying only that it is invalid", async () => {
 		let { keys } = jwks();
 		let cases: Array<[string, string]> = [
