@@ -5,7 +5,7 @@ import { type ConnectSettings, readConfig } from "./config";
 import { machineGitHubCheck, machineLabel, machineToken, SELF } from "./machine";
 import { CONNECTOR_HEADERS, jsonObject, refusal } from "./mcp";
 import { logPath, type ServiceHost, type ServiceStatus, serviceStatus } from "./service";
-import { githubRefusal } from "./github-token";
+import { githubRefusal } from "./told-chopin";
 import { CONNECTOR_PROTOCOL, VERSION } from "./version";
 import { clones } from "./checkouts";
 import { IMAGE_BUILD } from "./images";

@@ -16,10 +16,10 @@ import {
 	CONNECT_TIMEOUT_MS,
 	delay,
 	FORGET_MS,
-	forgottenMessage,
 	HEALTHY_MS,
 	transient,
 } from "./reconnect";
+import { forgottenMessage } from "./told-chopin";
 
 type Api = Awaited<ReturnType<typeof remote>>;
 /** The calls a run makes; they go to whichever connection is current. */

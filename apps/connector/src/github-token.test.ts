@@ -6,14 +6,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	githubEnvironment,
-	githubExpired,
-	githubRefusal,
 	GitHubRefused,
 	githubToken,
-	githubWithdrawn,
 	inheritsGitHub,
 	withoutGitHub,
 } from "./github-token";
+import { githubExpired, githubRefusal, githubWithdrawn } from "./told-chopin";
 import { BOT, STARTER } from "./testing/github-grant";
 
 const MACHINE = `chopin_m_${"M".repeat(43)}`;

@@ -5,13 +5,8 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { checkouts, clonePath, clones, noCheckout, registerCheckouts, sshCause } from "./checkouts";
-import {
-	gitCredentials,
-	githubEnvironment,
-	githubRefusal,
-	GitHubRefused,
-	type GitHubToken,
-} from "./github-token";
+import { gitCredentials, githubEnvironment, GitHubRefused, type GitHubToken } from "./github-token";
+import { githubRefusal } from "./told-chopin";
 import { BOT } from "./testing/github-grant";
 import { git } from "./workspace";
 

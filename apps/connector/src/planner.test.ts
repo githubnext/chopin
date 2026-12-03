@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { answerTokens, BOT, STARTER } from "./testing/github-grant";
-import { githubRefusal } from "./github-token";
+import { githubRefusal } from "./told-chopin";
 import { existsSync } from "node:fs";
 import { forgettablePlanners, machineFile } from "./machine";
 import { createOutput } from "./output";

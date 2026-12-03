@@ -49,15 +49,6 @@ export function cancelled(signal?: AbortSignal) {
 		&& (signal.reason as { name?: unknown } | undefined)?.name !== "TimeoutError";
 }
 
-/** The message for a connection Chopin forgot: connecting again registers it anew. */
-export function forgottenMessage() {
-	return "Chopin no longer recognizes this connection (it may have restarted). " + (
-		typeof Bun !== "undefined" && Bun.isStandaloneExecutable
-			? "Run `chopin connect` again."
-			: "Run the connect command again."
-	);
-}
-
 /** How long one attempt to connect or register may go unanswered before it counts as failed. */
 export const CONNECT_TIMEOUT_MS = 15_000;
 

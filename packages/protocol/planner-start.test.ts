@@ -17,6 +17,8 @@ test("says how a backend ended only as an exit code or a signal it knows", () =>
 		let how of [
 			"exit 256",
 			"exit -1",
+			"exit 01",
+			"exit 000",
 			"exit 1: sk-proj-abcdefghijklmnop0123",
 			"signal SIGNOPE",
 			"signal sigkill",

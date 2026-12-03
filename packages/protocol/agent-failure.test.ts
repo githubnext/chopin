@@ -93,6 +93,8 @@ test("knows a reason from the fixed set only exactly as it is written, with or w
 		failureReason({ status: 429, provider: "github-copilot", model: "claude-opus-5.5" }, ""),
 		failureReason({ provider: "openai" }, "rate limit"),
 		failureReason({ status: 401 }, "", "reply"),
+		failureReason({ status: 429, provider: "ollama", model: "llama3:8b" }, ""),
+		failureReason({ status: 429, model: "vertex/claude@20241022" }, ""),
 	];
 	for (let reason of reasons) {
 		expect({ reason, known: isFixedReason(reason) }).toEqual({ reason, known: true });
@@ -109,9 +111,15 @@ test("knows a reason from the fixed set only exactly as it is written, with or w
 			"Its AI provider's rate limit was reached (HTTP 600).",
 			"Its AI provider's rate limit was reached (HTTP 429, sk-proj-abcdefghijklmnop0123).",
 			"Its AI provider's rate limit was reached (HTTP 429, user:secret@host).",
+			"Its AI provider's rate limit was reached (HTTP 429, https://alice@host).",
+			"Its AI provider's rate limit was reached (HTTP 401, a/sk-proj-abcdefghijklmnop0123).",
+			"Its AI provider's rate limit was reached (HTTP 401, a.ghp_secretvalue1234567890).",
+			"Its AI provider's rate limit was reached (a@github_pat_11ABCDEFG0123456789).",
 			"Its AI provider's rate limit was reached (HTTP 429, a b).",
 			"Its AI provider's rate limit was reached. Try again at 3:45 PM EST.",
 			"Its AI provider's rate limit was reached. Try again at 2026-13-45T99:99:99.000Z.",
+			"Its AI provider's rate limit was reached. Try again at 2026-02-31T00:00:00.000Z.",
+			"Its AI provider's rate limit was reached. Try again at 2026-12-03T15:20:00Z.",
 			"Its AI provider's rate limit was reached. Try again at 2026-12-03T15:20:00.000Z. sk-a",
 			"Its AI provider's rate limit was reached.\nAuthorization: Basic dXNlcjpteXNlY3JldA==",
 			"Stopped from the connector terminal.",
@@ -138,6 +146,10 @@ test("knows a connector's own sentences only exactly as it writes them", () => {
 			AI_ACCOUNT_UNCHECKED_RUN,
 			"Chopin refused this machine a GitHub token for org/repo (run-unknown), so nothing ran.",
 			"The GitHub token for org/repo expired and Chopin couldn't renew it, so this stopped.",
+			"Chopin no longer gives this run openai and claude, which its agent started with, so it "
+			+ "stopped. Connect the account again, then start it again.",
+			"This machine was disconnected from Chopin, so the GitHub token for org/repo can't be "
+			+ "renewed and this build stopped.",
 		]
 	) {
 		expect({ sentence, known: isConnectorReason(sentence) }).toEqual({ sentence, known: true });
@@ -153,10 +165,59 @@ test("knows a connector's own sentences only exactly as it writes them", () => {
 			"Local work failed: ENOENT /home/ana/.ssh/id_rsa",
 			"Chopin couldn't give this run its AI models: Bearer gho_secret",
 			"Chopin refused this machine a GitHub token for org/repo (run unknown), so nothing ran.",
+			"Chopin ended this run (sk-proj-abcdefghijklmnop0123).",
+			"Chopin refused this machine a GitHub token for org/ghp_secretvalue1234 (run-unknown), so "
+			+ "nothing ran.",
+			"The GitHub token for org/repo.sk-proj-abcdef expired and Chopin couldn't renew it, so this "
+			+ "stopped.",
+			"Chopin no longer gives this run sk-proj-abcdef, which its agent started with, so it "
+			+ "stopped. Connect the account again, then start it again.",
 			"Chopin gave this machine no GitHub token for org/repo: its owner can't push there, so "
 			+ "nothing ran. Ask for write access to org/other, or choose another machine.",
 		]
 	) {
 		expect({ near, known: isConnectorReason(near) }).toEqual({ near, known: false });
+	}
+});
+
+/** A small deterministic random source, so a failing case is found again. */
+function random(seed: number) {
+	return () => (seed = (seed * 1_103_515_245 + 12_345) % 2 ** 31) / 2 ** 31;
+}
+
+test("every reason failureReason writes is one Chopin keeps as it is, whatever names and status it is given", () => {
+	let next = random(7);
+	let pick = <T>(items: readonly T[]) => items[Math.floor(next() * items.length)]!;
+	let parts = [
+		"openai",
+		"gpt-6-luna",
+		"llama3:8b",
+		"claude@2024",
+		"a",
+		"sk-proj-x",
+		"ghp_secret",
+		"x",
+	];
+	let joins = ["/", ":", "@", ".", "-", "", "://", " ", ","];
+	let name = () =>
+		Array.from({ length: 1 + Math.floor(next() * 3) }, () => pick(parts)).join(pick(joins));
+	let statuses = [undefined, 0, 99, 100, 401, 429, 503, 599, 600, 4290, 429.5];
+	for (let run = 0; run < 3_000; run++) {
+		let facts = {
+			...next() < 0.8 ? { status: pick(statuses) } : {},
+			...next() < 0.7 ? { provider: name() } : {},
+			...next() < 0.7 ? { model: name() } : {},
+			...next() < 0.2 ? { retryAt: 1 } : {},
+		};
+		for (let  of of["run", "reply"] as const) {
+			let reason = failureReason(facts, pick(["", "rate limit", "401", "quota"]), of);
+			expect({ facts, reason, kept: isFixedReason(reason) }).toEqual({ facts, reason, kept: true });
+			// Its names hold no user info, URL or token.
+			let named = /\(([^()]*)\)\.$/.exec(reason)?.[1] ?? "";
+			expect({ named, credential: /:\/\/|:[^@]*@|(?:^|[\s/.:@])(?:sk-|ghp_)/.test(named) })
+				.toEqual({ named, credential: false });
+			let timed = reason + tryAgainAt(Date.UTC(2026, 11, 3, 15, 20));
+			expect({ timed, kept: isFixedReason(timed) }).toEqual({ timed, kept: true });
+		}
 	}
 });
