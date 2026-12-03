@@ -5557,7 +5557,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				);
 				continue;
 			}
-			if (value.connectionId && !connections.get(value.connectionId)) {
+			// One waiting in the pool's line (`POOL_CHOICE`) has no connection until a machine admits it.
+			if (
+				value.connectionId && value.connectionId !== POOL_CHOICE
+				&& !connections.get(value.connectionId)
+			) {
 				await service.stop(
 					value.id,
 					"interrupted",
