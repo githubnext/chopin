@@ -17,8 +17,12 @@ export type HistorySummariesDeps = {
 	jobs: Pick<JobService, "enqueueScheduler" | "get">;
 	/** Whether the document's work runs on the AI accounts of whoever caused it. */
 	perPerson: (channelId: string) => boolean;
-	/** Whether `userId` has no AI account their summaries could be written on. */
-	unpaid: (userId: string) => Promise<boolean>;
+	/**
+	 * Why `userId` has nothing their summaries could be written on, or undefined where they have:
+	 * `no-ai-account`, which tells them to add an AI account, or `unavailable` where that wouldn't
+	 * help (under the Copilot SDK, a sign-in without Copilot).
+	 */
+	unpaid: (userId: string) => Promise<"no-ai-account" | "unavailable" | undefined>;
 	wake: () => void;
 };
 
@@ -41,7 +45,8 @@ export class HistorySummaries {
 			let asked = this.#asked.get(key);
 			let running = asked && await this.#deps.jobs.get(channelId, asked);
 			if (running && ["pending", "running"].includes(running.job.state)) return "pending";
-			if (await this.#deps.unpaid(by.userId)) return "no-ai-account";
+			let unpaid = await this.#deps.unpaid(by.userId);
+			if (unpaid) return unpaid;
 		}
 		let { job, repeated } = await this.#deps.jobs.enqueueScheduler({
 			channelId,

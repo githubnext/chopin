@@ -195,6 +195,21 @@ async function complete(
 }
 
 describe("hosted authentication routes", () => {
+	it("says who signed in once their sign-in is issued, so work that waited for it can go on", async () => {
+		let signedIn: string[] = [];
+		let router = new Router();
+		registerAuthRoutes(router, {
+			config: CONFIG,
+			storage: new MemoryStorage(),
+			github: new FakeGitHub(),
+			onSignedIn: userId => signedIn.push(userId),
+		});
+		expect(signedIn).toEqual([]);
+		let response = await callback(router);
+		expect(response.status).toBe(303);
+		expect(signedIn).toEqual([(await new FakeGitHub().user("token")).id]);
+	});
+
 	it("rechecks identity and current admission when restoring a persisted login", async () => {
 		for (let reason of ["identity", "policy", "unavailable"]) {
 			let storage = new MemoryStorage();

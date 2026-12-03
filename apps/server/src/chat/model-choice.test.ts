@@ -1359,6 +1359,21 @@ describe("where each turn runs on the AI accounts of whoever caused it", () => {
 		expect(told.get("U_cy")!.choice).toEqual({ model: "acme/large" });
 	});
 
+	test("where the catalog is nobody's to show, as a Copilot SDK Planner's, tells everyone their own", async () => {
+		let { opened, deps } = await perPerson({ U_owner: own, U_bo: own });
+		deps.holder = () => null;
+		let told = new Map<string, Wire.ModelState>();
+		await publishModelState(deps, opened.channel.id, async (_room, personal) => {
+			for (let viewer of ["U_owner", "U_bo", "U_cy"]) told.set(viewer, await personal!(viewer));
+		});
+		expect(told.get("U_owner")!.catalog).toEqual(own);
+		expect(told.get("U_bo")!.catalog).toEqual(own);
+		expect(told.get("U_cy")!.catalog).toBeUndefined();
+		// Nothing chosen: the owner's own default, named outright, as for everyone.
+		expect(await turnModel(deps, opened.channel.id, { userId: "U_owner", handle: "owner" }))
+			.toEqual({ model: "other/medium" });
+	});
+
 	test("checks a member's choice against their own accounts, and it is the document's for everyone", async () => {
 		let { opened, deps, replies, broadcasts } = await perPerson({ U_test: own });
 		let announced = 0;

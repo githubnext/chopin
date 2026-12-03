@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { displayTitle, parse, ulid } from "@chopin/dialect";
 
 import {
+	copilotModels,
 	copilotOffers,
 	harnessFor,
 	plannerCatalog,
@@ -1663,9 +1664,19 @@ const modelChoices: ModelChoiceDeps = {
 		config.agent && config.harness === "remote"
 			? keptList(storage, channelId, userId, accountsChangedAt.get(userId))
 			: undefined,
-	accounts: async (userId, waitMs = ACCOUNT_LIST_WAIT_MS) => accountLists?.read(userId, waitMs),
-	// Where each turn runs on its own person's AI accounts, the machine's list is its person's.
+	// Under the Copilot SDK, a person's own models are those Copilot offers their GitHub sign-in.
+	accounts: async (userId, waitMs = ACCOUNT_LIST_WAIT_MS) => {
+		if (config.harness !== "copilot-sdk") return accountLists?.read(userId, waitMs);
+		if (!config.agent) return undefined;
+		let login = await hostedAuth.sessions.forUser(userId);
+		return login ? copilotModels(login.access.token, config.model || undefined) : undefined;
+	},
+	// Where each turn runs on its own person's AI accounts, the machine's list is its person's; a
+	// Copilot SDK Planner's, its owner's sign-in's, is nobody else's either.
+	copilot: config.harness === "copilot-sdk",
 	holder: channelId => {
+		if (!config.agent) return undefined;
+		if (config.harness === "copilot-sdk") return null;
 		let link = config.harness === "remote" ? attachedLink(channelId) : undefined;
 		return link?.perPerson ? link.account : undefined;
 	},
@@ -3976,6 +3987,16 @@ let hostedAuth = registerAuthRoutes(router, {
 			await repositoryStores?.machineEnded(id);
 		}
 	},
+	// Background work that waited for its payer to sign in goes on.
+	onSignedIn: userId => {
+		let channels = signedOutWork.get(userId);
+		signedOutWork.delete(userId);
+		for (let channelId of channels ?? []) {
+			void ownerAvailable(channelId).catch(err =>
+				console.error("chopin: could not wake a document's waiting work -", err)
+			);
+		}
+	},
 });
 // A paired machine's Planner backend attaches with a credential from the connector routes.
 let machinePlanners = config.agent && config.harness === "remote"
@@ -4144,9 +4165,20 @@ let jobService = new JobService({
 // accounts of whoever opened History and asked first; one with none is told so.
 let historySummaries = new HistorySummaries({
 	jobs: jobService,
-	perPerson: channelId => !!aiCredentials && plannerRunsPerPerson(config.harness, channelId),
-	unpaid: async userId =>
-		!!aiCredentials && (await aiAccountRefusal(aiCredentials, userId))?.code === "no-ai-account",
+	perPerson: channelId =>
+		(config.harness === "copilot-sdk" || !!aiCredentials)
+		&& plannerRunsPerPerson(config.harness, channelId),
+	// Under the Copilot SDK they are written on the viewer's own Copilot, through their GitHub
+	// sign-in, which AI accounts don't change.
+	unpaid: async userId => {
+		if (config.harness === "copilot-sdk") {
+			return await copilotless(userId)
+				? "unavailable"
+				: undefined;
+		}
+		let refusal = aiCredentials && await aiAccountRefusal(aiCredentials, userId);
+		return refusal?.code === "no-ai-account" ? "no-ai-account" : undefined;
+	},
 	wake: () => jobRunner?.wake(),
 });
 if (config.agent && config.backgroundJobs) researchBriefJobs = jobService;
@@ -4266,6 +4298,7 @@ jobRunner = new JobRunner({
 			&& (!payer || (config.harness === "copilot-sdk" && !credential.token));
 		if (waits) {
 			binding.release();
+			if (payer) waitForSignIn(payer.userId, job.channelId);
 			if (!unpaidJobs.has(job.id)) {
 				unpaidJobs.add(job.id);
 				for (let oldest of unpaidJobs) {
@@ -4578,6 +4611,39 @@ function catalogLaunchLine(
 		+ ` checked ${Math.round(steps.checked)} ms, ${steps.attempts} attempt${
 			steps.attempts === 1 ? "" : "s"
 		})`;
+}
+
+/**
+ * Whether `userId` has no Copilot their own GitHub sign-in reaches: none in this process, or Copilot
+ * refusing the account. Copilot that can't be asked now says nothing of it.
+ */
+async function copilotless(userId: string): Promise<boolean> {
+	let login = await hostedAuth.sessions.forUser(userId);
+	if (!login) return true;
+	try {
+		return await copilotAccess(login.access.token) === undefined;
+	} catch {
+		return false;
+	}
+}
+
+let copilotAccess = copilotTokenCheck();
+
+/**
+ * The documents whose background work waits for each person to sign in again (under the Copilot SDK,
+ * whose models run on their payer's own GitHub sign-in), woken once they do (`onSignedIn`).
+ */
+let signedOutWork = new Map<string, Set<string>>();
+
+function waitForSignIn(userId: string, channelId: string): void {
+	let channels = signedOutWork.get(userId) ?? new Set();
+	channels.add(channelId);
+	signedOutWork.delete(userId);
+	signedOutWork.set(userId, channels);
+	for (let oldest of signedOutWork.keys()) {
+		if (signedOutWork.size <= 1_000) break;
+		signedOutWork.delete(oldest);
+	}
 }
 
 /** Whose AI accounts a background job's worker runs on under the remote harness (`jobPayer`). */

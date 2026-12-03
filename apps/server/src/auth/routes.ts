@@ -41,6 +41,8 @@ type Dependencies = {
 	/** The writer lease this process holds, which revoking a machine is written under. */
 	lease?: () => Lease;
 	onMachineRevoked?: (machineId: string) => Promise<void>;
+	/** A person signed in in this process: work that waited for their sign-in can go on. */
+	onSignedIn?: (userId: string) => void;
 };
 
 export type HostedAuth = {
@@ -418,6 +420,7 @@ export function registerAuthRoutes(
 					return redirected(await complete(stored.pairing, profile.id, grant), 303, [clear]);
 				}
 				let session = await sessions.issue(profile.id, grant);
+				dependencies.onSignedIn?.(profile.id);
 				return redirected(stored.returnPath ?? "/", 303, [clear, session.cookie]);
 			} catch (err) {
 				let response = failure(err);
