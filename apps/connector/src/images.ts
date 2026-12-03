@@ -14,7 +14,7 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { readFileSync, statSync } from "node:fs";
-import { basename, join, sep } from "node:path";
+import { basename, dirname, join, sep } from "node:path";
 import { AGENTS } from "@chopin/protocol/agents";
 import {
 	BUILD_PACKAGES,
@@ -691,34 +691,54 @@ function read(path: string) {
  * Takes the lock at `path` for this process, waiting while another chopin holds it (`waiting` hears
  * that once) and taking over one whose process is gone, or whose number a process started since
  * has. The lock is made whole, its holder in it, by linking a file already written, so no chopin
- * ever reads it half made. A lock is taken over only under `<path>.takeover`, and only while it is
- * still the one found abandoned: two chopins that found it so never both take it, nor one take a
- * lock another took meanwhile. Letting go removes the lock only while it is this one's.
+ * ever reads it half made, and what it holds never recurs (a nonce in it), so a chopin that read it
+ * once knows it again.
+ *
+ * A lock found abandoned is taken over under a guard of that lock's own, a file
+ * `<path>.takeover-<hash of the lock>-<k>` linked by the chopin taking it over: the first `k` whose
+ * guard isn't there yet. A guard is never removed while the lock it guards is there, so two
+ * chopins that found the same lock abandoned never both take it, nor does one remove a lock another
+ * took meanwhile; a guard whose taker died is passed over for the next `k`, and every guard of a
+ * lock goes only once that lock has. Letting go removes the lock only while it is this one's.
  */
 async function lockImage(path: string, waiting: () => void, probe: StartProbe) {
+	let folder = dirname(path);
 	let holder = `${path}-${process.pid}-${randomBytes(4).toString("hex")}`;
-	let mine = JSON.stringify({ pid: process.pid, started: Date.now() });
+	let mine = JSON.stringify({
+		pid: process.pid,
+		started: Date.now(),
+		nonce: randomBytes(8).toString("hex"),
+	});
 	await writeFile(holder, mine, { mode: 0o600 });
 	let said = false;
+	// Whether `seen` is gone, taken over by this chopin or another; false while another takes it over.
 	let take = async (seen: string) => {
-		let guard = `${path}.takeover`;
-		try {
-			await link(holder, guard);
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-			// Another is taking it over; one that died in its few steps doing so leaves its guard.
-			let left = await read(guard);
-			if (await abandoned(left, probe) && await read(guard) === left) {
-				await rm(guard, { force: true });
+		let guards = `${basename(path)}.takeover-${
+			createHash("sha256").update(seen).digest("hex").slice(0, 16)
+		}-`;
+		for (let k = 1;; k++) {
+			let guard = join(folder, `${guards}${k}`);
+			try {
+				await link(holder, guard);
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+				let taker = await read(guard);
+				// Its guards go only once `seen` has.
+				if (taker === undefined) return true;
+				if (await abandoned(taker, probe)) continue;
+				return false;
 			}
-			return false;
-		}
-		try {
 			if (await read(path) === seen) await rm(path, { force: true });
-		} finally {
-			await rm(guard, { force: true });
+			if (await read(path) === seen) {
+				// It couldn't go yet: another may take it over meanwhile, and this one later.
+				await rm(guard, { force: true });
+				return false;
+			}
+			for (let name of await readdir(folder)) {
+				if (name.startsWith(guards)) await rm(join(folder, name), { force: true });
+			}
+			return true;
 		}
-		return true;
 	};
 	try {
 		for (let wait = 50;; wait = Math.min(wait * 2, 1000)) {
@@ -941,6 +961,12 @@ export async function pruneImages(
 	for (let name of names) {
 		if (name.endsWith(".lock") && !await staleLock(join(folder, name), probe)) {
 			held.add(name.slice(0, -".lock".length));
+		}
+		// A chopin taking over a lock a dead one left holds the key too (see `lockImage`).
+		if (
+			name.includes(".lock.takeover-") && !await abandoned(await read(join(folder, name)), probe)
+		) {
+			held.add(name.split(".")[0]!);
 		}
 	}
 	let kept = new Set<string>();
