@@ -207,6 +207,13 @@ export async function runWork(
 	let forgotten = false;
 	/** A person stopped the build in Chopin, which says who: a stop, not a failure. */
 	let stoppedInChopin = false;
+	/**
+	 * Chopin answered that this rebuild's report landed: it stopped the build, which is done, and its
+	 * agent is only finishing its turn.
+	 */
+	let landed = false;
+	/** What the run does once its AI launch ended, which a rebuild first asks Chopin about. */
+	let launchEnded: Promise<void> | undefined;
 	let now = options.now ?? Date.now;
 	/** When the terminal last said Chopin is out of reach, so retries say so at most every 10 s. */
 	let saidAt = 0;
@@ -262,7 +269,10 @@ export async function runWork(
 				);
 				failures = 0;
 				// A rebuild stops once its report lands; the agent may still be finishing its turn.
-				if ((result as { state?: string } | undefined)?.state === "stopped") return;
+				if ((result as { state?: string } | undefined)?.state === "stopped") {
+					landed = true;
+					return;
+				}
 			} catch (error) {
 				// Ended from here: the run is over, or the grace period stopped the agent.
 				if (beat.aborted) return;
@@ -327,6 +337,26 @@ export async function runWork(
 	let lapsed = () => {
 		ended ??= (github?.expired.reason as Error | undefined)?.message;
 		abort.abort();
+	};
+	/**
+	 * The run's AI launch ended, which stops its agent. Chopin ends a rebuild's as its report lands,
+	 * while the agent still finishes its turn: once that report landed, as the heartbeat heard or Chopin
+	 * answers when asked once now, the agent's turn is cancelled and the rebuild ends as it would have.
+	 * Any other end stops the run with `reason`.
+	 */
+	let aiEnded = (reason: string) => {
+		launchEnded ??= (async () => {
+			if (rebuild && !landed) {
+				let answer = await reports.attempt(
+					"renew_implementation_build",
+					{ ...identity, progress: latestProgress },
+					AbortSignal.any([options.signal, reports.signal]),
+				).catch(() => undefined);
+				if ((answer as { state?: string } | undefined)?.state === "stopped") landed = true;
+			}
+			if (!landed) ended ??= reason;
+			abort.abort();
+		})();
 	};
 	/** The token the agent's backend shows Chopin's own tools, minted from the run's credential. */
 	let mcp: McpTokenFile | undefined;
@@ -450,10 +480,12 @@ export async function runWork(
 		let agentAi: Record<string, string> = {};
 		if (launched) {
 			let relay = options.sandbox.aiRelay ?? (ownRelay = startAiRelay());
-			relayed = relay.open(launched.launch, launched.providers, () => {
-				ended ??= "Chopin ended this run's access to its AI models.";
-				abort.abort();
-			}, launched.expiresAt);
+			relayed = relay.open(
+				launched.launch,
+				launched.providers,
+				() => aiEnded("Chopin ended this run's access to its AI models."),
+				launched.expiresAt,
+			);
 			let open = relayed;
 			let launcher = ai!;
 			// However long the run works, its launch is renewed before each deadline; a renewal
@@ -464,10 +496,7 @@ export async function runWork(
 					await launcher.launch(claim.runToken, AbortSignal.any([signal, abort.signal])),
 				end: launch => launcher.end(launch),
 				replaced: next => open.replace(next.launch, next.providers, next.expiresAt),
-				lost: reason => {
-					ended ??= reason;
-					abort.abort();
-				},
+				lost: aiEnded,
 				...(options.renewFloorMs !== undefined ? { floorMs: options.renewFloorMs } : {}),
 			});
 			agentHome = agentFolder(path);
@@ -658,8 +687,14 @@ export async function runWork(
 				agentTail = [...agentTail, ...text.split("\n").filter(Boolean)].slice(-10);
 				output.agent(redacted(text, secrets()));
 			},
+		}).catch(async error => {
+			// A landed rebuild is done, whatever became of the turn its launch's end cut short.
+			await launchEnded;
+			if (landed) return "cancelled";
+			throw error;
 		});
-		if (stop !== "end_turn" || abort.signal.aborted) {
+		await launchEnded;
+		if (!landed && (stop !== "end_turn" || abort.signal.aborted)) {
 			agentStop = stop;
 			throw new Error(`Agent stopped: ${stop}`);
 		}
