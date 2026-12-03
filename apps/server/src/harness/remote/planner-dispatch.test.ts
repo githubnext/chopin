@@ -2935,8 +2935,8 @@ describe("a teammate's shared machine, in a document's machine menu", () => {
 
 describe("the pool", () => {
 	/** Two pool machines, connected, and a document whose creator, member, has no machine. */
-	async function pooled() {
-		let dispatch = await dispatchServer();
+	async function pooled(caps?: Caps) {
+		let dispatch = await dispatchServer(caps ? { caps } : {});
 		let headers = { [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64" };
 		let first = await dispatch.machine("operator", "U_operator", "pool-1", {
 			bare: true,
@@ -2979,8 +2979,8 @@ describe("the pool", () => {
 		});
 	});
 
-	it("runs one Planner of a person's at a time on the pool", async () => {
-		let { first, second, visit, channel, storage, url } = await pooled();
+	it("runs one Planner of a person's at a time on the pool where the server caps them", async () => {
+		let { first, second, visit, channel, storage, url } = await pooled({ planners: 1 });
 		let notes = await storage.channels.create({
 			id: crypto.randomUUID(),
 			repositoryId: channel.repositoryId,
@@ -2997,6 +2997,26 @@ describe("the pool", () => {
 		expect(asked).toEqual([{ kind: "planners", planners: [{ id: channel.id, url }] }, {
 			waiting: true,
 		}]);
+	});
+
+	it("runs each of a person's Planners on the pool at once while it has room, with no cap set", async () => {
+		let { first, second, visit, channel, storage, url } = await pooled();
+		let notes = await storage.channels.create({
+			id: crypto.randomUUID(),
+			repositoryId: channel.repositoryId,
+			repositoryOwner: channel.repositoryOwner,
+			repositoryName: channel.repositoryName,
+			title: "Notes document",
+			createdBy: "U_member",
+			now: new Date(),
+		});
+		await visit();
+		await visit(notes.id);
+		let asked = [await first.poll([]), await second.poll([])];
+		expect(asked).toEqual([
+			{ kind: "planners", planners: [{ id: channel.id, url }] },
+			{ kind: "planners", planners: [{ id: notes.id, url }] },
+		]);
 	});
 });
 

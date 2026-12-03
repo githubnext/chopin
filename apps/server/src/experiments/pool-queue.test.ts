@@ -1,12 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import { PoolQueue } from "./pool-queue";
+import type { Caps } from "./fair-share";
 import type { PoolItem } from "./pool-queue";
 
 /**
  * Pool machines that each run `runs` runs and `planners` Planners at once and have `has`
- * (os:linux unless said).
+ * (os:linux unless said), with everyone under `caps` (none unless said).
  */
-function pool(sizes: Record<string, { runs: number; planners: number; has?: string[] }>) {
+function pool(
+	sizes: Record<string, { runs: number; planners: number; has?: string[] }>,
+	caps: Caps = {},
+) {
 	let down = new Set<string>();
 	let queue = new PoolQueue({
 		room: (machineId, item, admitted) =>
@@ -14,9 +18,12 @@ function pool(sizes: Record<string, { runs: number; planners: number; has?: stri
 				< (item.kind === "run" ? sizes[machineId]!.runs : sizes[machineId]!.planners),
 		live: machineId => machineId in sizes && !down.has(machineId),
 		capabilities: machineId => sizes[machineId]?.has ?? ["os:linux"],
-	});
+	}, () => caps);
 	return { queue, down };
 }
+
+/** The caps an operator might set: one Planner and two runs each. */
+const CAPPED: Caps = { planners: 1, runs: 2 };
 
 let run = (userId: string, at: number, id = `${userId}-${at}`, needs = ["os:linux"]): PoolItem => ({
 	id,
@@ -40,7 +47,7 @@ let planner = (userId: string, at: number, affinity?: string): PoolItem => ({
 
 describe("PoolQueue", () => {
 	test("serves people in turn, each under their cap, and says where each item stands", () => {
-		let { queue } = pool({ a: { runs: 4, planners: 0 } });
+		let { queue } = pool({ a: { runs: 4, planners: 0 } }, CAPPED);
 		for (let at of [1, 2, 3, 4]) queue.enqueue(run("ann", at));
 		queue.enqueue(run("bob", 5));
 		expect(queue.enqueue(run("cat", 6))).toEqual({ position: 3 });
@@ -56,6 +63,37 @@ describe("PoolQueue", () => {
 		expect(queue.admit("a")).toBeUndefined();
 		queue.release("ann-1");
 		expect(queue.admit("a")?.id).toBe("ann-3");
+	});
+
+	test("with no cap, admits everything that fits, and takes turns only once room runs out", () => {
+		let { queue } = pool({ a: { runs: 4, planners: 0 } });
+		for (let at of [1, 2, 3, 4, 5]) queue.enqueue(run("ann", at));
+		queue.enqueue(run("bob", 6));
+		let admitted = [];
+		for (let item = queue.admit("a"); item; item = queue.admit("a")) admitted.push(item.id);
+		// Everyone's first goes in turn; the room left goes to Ann's next, oldest first.
+		expect(admitted).toEqual(["ann-1", "bob-6", "ann-2", "ann-3"]);
+		expect(queue.position("ann-4")).toBe(1);
+		// Cat asks now: she was never served, so the next room is hers, ahead of Ann's.
+		queue.enqueue(run("cat", 7));
+		expect(queue.position("cat-7")).toBe(1);
+		queue.release("bob-6");
+		expect(queue.admit("a")?.id).toBe("cat-7");
+	});
+
+	test("shows a person their cap holds back after everyone who can start", () => {
+		let { queue } = pool({ a: { runs: 3, planners: 0 } }, { runs: 1 });
+		queue.enqueue(run("ann", 1));
+		expect(queue.admit("a")?.id).toBe("ann-1");
+		queue.enqueue(run("bob", 2));
+		expect(queue.admit("a")?.id).toBe("bob-2");
+		queue.release("bob-2");
+		// Ann was served longest ago, but she runs her cap already: Bob's goes first.
+		queue.enqueue(run("ann", 3));
+		queue.enqueue(run("bob", 4));
+		expect(queue.position("bob-4")).toBe(1);
+		expect(queue.position("ann-3")).toBe(2);
+		expect(queue.admit("a")?.id).toBe("bob-4");
 	});
 
 	test("is idempotent on an item's id", () => {
@@ -78,7 +116,7 @@ describe("PoolQueue", () => {
 	});
 
 	test("caps Planners apart from runs, and fits each kind to the machine's room", () => {
-		let { queue } = pool({ a: { runs: 1, planners: 2 } });
+		let { queue } = pool({ a: { runs: 1, planners: 2 } }, CAPPED);
 		queue.enqueue(planner("ann", 1));
 		queue.enqueue(planner("ann", 2));
 		queue.enqueue(run("ann", 3));
@@ -178,12 +216,15 @@ describe("fair share over time", () => {
 		};
 	}
 
-	for (let seed of [1, 7, 42, 1_234, 99_991]) {
-		test(`seed ${seed}: everyone under their cap with work waiting runs`, () => {
+	let cases = [1, 7, 42, 1_234, 99_991].flatMap(seed =>
+		[{}, CAPPED].map(caps => ({ seed, caps: caps as Caps }))
+	);
+	for (let { seed, caps } of cases) {
+		test(`seed ${seed}, ${caps.runs ? "capped" : "no cap"}: everyone under their cap with work waiting runs`, () => {
 			let next = random(seed);
 			let people = ["ann", "bob", "cat", "dan", "eve"];
 			let sizes = { a: { runs: 2, planners: 1 }, b: { runs: 1, planners: 1 } };
-			let { queue } = pool(sizes);
+			let { queue } = pool(sizes, caps);
 			let admissions = 0;
 			/**
 			 * For each person under their cap with work waiting, how many admissions there had been
@@ -191,7 +232,7 @@ describe("fair share over time", () => {
 			 */
 			let since = new Map<string, number>();
 			let eligible = (person: string) =>
-				queue.running(person, "run") < 2
+				(caps.runs === undefined || queue.running(person, "run") < caps.runs)
 				&& queue.waiting().some(item => item.userId === person);
 			for (let step = 0; step < 2_000; step++) {
 				// Someone asks for more; the busiest ask most.
@@ -209,7 +250,7 @@ describe("fair share over time", () => {
 					for (let item = queue.admit(machineId); item; item = queue.admit(machineId)) {
 						admissions++;
 						since.delete(item.userId);
-						expect(queue.running(item.userId, "run")).toBeLessThanOrEqual(2);
+						expect(queue.running(item.userId, "run")).toBeLessThanOrEqual(caps.runs ?? Infinity);
 					}
 					expect(queue.admittedTo(machineId).length)
 						.toBeLessThanOrEqual(sizes[machineId as "a" | "b"].runs);
@@ -249,7 +290,7 @@ describe("fair share with capabilities", () => {
 			let { queue } = pool({
 				plain: { runs: 2, planners: 0 },
 				verus: { runs: 1, planners: 0, has: ["os:linux", "tool:verus"] },
-			});
+			}, CAPPED);
 			let started = new Map<string, number[]>();
 			let step = 0;
 			let admitAll = () => {
