@@ -243,6 +243,8 @@ export function linkServer(
 		catalogChanged?: AgentHooks["catalogChanged"];
 		ai?: AgentAi;
 		aiRetryMs?: number;
+		/** False: a server without `ai` whose links still don't share their setup, as a deployment's. */
+		sharedSetup?: false;
 	} = {},
 ) {
 	let links: AgentLink[] = [];
@@ -270,7 +272,13 @@ export function linkServer(
 					revalidateEveryMs,
 					...liveness,
 					catalogChanged: holds.catalogChanged,
-					...(holds.ai ? { ai: holds.ai } : {}),
+					// A server that hands out no launches: its links share their machine's setup, as before
+					// turns ran on each person's accounts, which no deployment does.
+					...(holds.ai
+						? { ai: holds.ai }
+						: holds.sharedSetup === false
+						? {}
+						: { sharedSetup: true as const }),
 					...(holds.aiRetryMs === undefined ? {} : { aiRetryMs: holds.aiRetryMs }),
 					register(_channelId, link) {
 						links.push(link);

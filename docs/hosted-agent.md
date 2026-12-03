@@ -1510,7 +1510,6 @@ its level, runs their own default (at its own level), and Chat says which model 
 machine whose Planner client predates per-turn launches (`turn-launches`), or takes no launches at
 all and runs its own model setup (such as a Planner bridge started without `ai-credentials`), runs
 only its own person's turns: anyone else's is refused in their name, saying it needs an update.
-Where Chopin hands out no launches at all, a machine's own setup serves every member, as before.
 A revision nobody caused (an edit made as nobody, a turn nobody caused, a change Chopin made on
 its own) sets off no description on anyone's accounts: the old one stays, and the log says so. A turn nobody caused runs no model, and Chat says so: "chopin
 answers on the AI account of whoever asked, and nobody asked for this, so it ran no model." A

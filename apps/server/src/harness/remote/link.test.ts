@@ -3033,7 +3033,7 @@ describe("Agent connection AI launches", () => {
 		await raw.closed;
 	});
 
-	it("on a Chopin that hands out launches, a client that takes none runs only its own person's turns on its machine's setup, and on one that hands out none, everyone's", async () => {
+	it("a client that takes no launches runs only its own person's turns on its machine's setup, and a turn nobody caused not at all, whether or not its server hands out launches", async () => {
 		for (let handsOut of [true, false]) {
 			let { auth, channel } = await linkAuth();
 			let made = launches();
@@ -3044,7 +3044,7 @@ describe("Agent connection AI launches", () => {
 				2_000,
 				undefined,
 				undefined,
-				handsOut ? { ai: made.ai } : undefined,
+				handsOut ? { ai: made.ai } : { sharedSetup: false },
 			);
 			cleanups.push(server.stop);
 			// As a bridge that runs the machine's own models does: no ai-credentials.
@@ -3052,7 +3052,7 @@ describe("Agent connection AI launches", () => {
 			raw.send({ type: "attach", version: 1, document: channel.id });
 			await raw.next("attached");
 			let link = attachedLink(channel.id)!;
-			expect([link.launchesAi, link.perPerson]).toEqual([false, handsOut]);
+			expect([link.launchesAi, link.perPerson]).toEqual([false, true]);
 			let start = async (by: Payer | undefined) => {
 				let opening = adapterFor(server, {
 					channelId: channel.id,
@@ -3069,10 +3069,8 @@ describe("Agent connection AI launches", () => {
 				await opening;
 				return undefined;
 			};
-			let rivals = await start(RIVAL);
-			if (handsOut) expect(rivals).toMatchObject({ code: "planner-outdated" });
-			else expect(rivals).toBeUndefined();
-			if (handsOut) expect(await start(undefined)).toBeInstanceOf(NoPayerError);
+			expect(await start(RIVAL)).toMatchObject({ code: "planner-outdated" });
+			expect(await start(undefined)).toBeInstanceOf(NoPayerError);
 			expect(await start(MEMBER)).toBeUndefined();
 			expect(made.asked).toEqual([]);
 			raw.send({ type: "detach" });

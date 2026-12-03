@@ -186,6 +186,13 @@ function refusedFor(payer: Payer, error: unknown): unknown {
 }
 
 export type LinkOptions = {
+	/**
+	 * Lets a client that takes no AI launches serve every person's turns on its machine's own model
+	 * setup, as it did before turns ran on each person's accounts: what a test of a server that hands
+	 * out no launches asks for, and nothing else. Without it such a client serves only its own
+	 * person's turns (`#ownSetup`), whether or not Chopin hands the link launches.
+	 */
+	sharedSetup?: true;
 	/** Resolves the document the client asked for and takes its Planner, or refuses. */
 	attach(message: ClientMessageOf<"attach">): Promise<AttachOutcome>;
 	/** Rechecks the caller's access; false closes the link. */
@@ -377,6 +384,8 @@ type Port = {
 	defaultModel?: () => string | undefined;
 	/** The person the link acts for: on a client without `turn-launches`, the only one with turns. */
 	account?: string;
+	/** See `LinkOptions.sharedSetup`. */
+	sharedSetup?: true;
 };
 
 type Turn = {
@@ -994,13 +1003,12 @@ class RemoteSession {
 
 	/**
 	 * A client that takes no AI launches (no `ai-credentials`) runs every turn on its machine's own
-	 * model setup, its person's keys or sign-in. Where Chopin hands out launches (`endAi`), so each
-	 * member has accounts of their own a turn could run on, that setup is its person's alone: a turn
-	 * anyone else caused is refused in their name (`#ownOnly`), and one nobody caused runs no model.
-	 * Where Chopin hands out none, the machine's setup serves every turn, as it always did.
+	 * model setup, its person's keys or sign-in, which is its person's alone: a turn anyone else
+	 * caused is refused in their name (`#ownOnly`), and one nobody caused runs no model. Only a link
+	 * built to share its setup (`LinkOptions.sharedSetup`, a test's) serves every turn on it.
 	 */
 	#ownSetup(payer: Payer | undefined): void {
-		if (!this.#port.endAi) return;
+		if (this.#port.sharedSetup) return;
 		if (!payer) throw new NoPayerError();
 		this.#ownOnly(payer);
 	}
@@ -1894,6 +1902,7 @@ export class AgentLink {
 				: {}),
 			defaultModel: () => this.#catalog?.models?.default?.id,
 			...(options.identity ? { account: options.identity.userId } : {}),
+			...(options.sharedSetup ? { sharedSetup: true as const } : {}),
 		};
 	}
 
@@ -2129,12 +2138,12 @@ export class AgentLink {
 	}
 
 	/**
-	 * Whether Chopin hands out AI launches to it, whatever its client offers: each turn on it is then
-	 * its own person's to pay for, on a launch of theirs, or refused where the client can't run it so
-	 * (see `#ownSetup`).
+	 * Whether each turn on it is its own person's to pay for, on a launch of theirs, or refused where
+	 * its client can't run it so (see `#ownSetup`): every link but one built to share its machine's
+	 * setup (`LinkOptions.sharedSetup`, a test's).
 	 */
 	get perPerson(): boolean {
-		return this.#options.ai !== undefined;
+		return this.#options.sharedSetup !== true;
 	}
 
 	/**

@@ -861,8 +861,8 @@ by an `ai` message before a turn another person caused:
   start with the reason, which can be tried again.
 
 A client that does not offer the feature is sent none of this and uses its own
-models, as before; on a Chopin that hands out launches it then serves only its own person's turns
-(see [One session, many people](#one-session-many-people)).
+models, as before, and serves only its own person's turns (see
+[One session, many people](#one-session-many-people)).
 
 #### One session, many people
 
@@ -900,15 +900,14 @@ people in a row, each on the AI accounts of whoever caused it. With `turn-launch
   anyone's accounts, but the tools that start a model or a build (`build_plan`, `invoke_planner`,
   `answer_decision`, and `orchestrate` `build`, `instruct` and `answer`) answer `turn-required`.
 
-On a Chopin that hands out AI launches, a link without `turn-launches` serves only its own
-person's turns, whether it offers `ai-credentials` or not: with them it runs every session on its
-person's launch, as an earlier client did, and without them on the machine's own model setup,
-which is that person's keys or sign-in. A turn anyone else caused is refused in their name, saying
-the machine's Planner needs an update to run their turn on their own account, and never runs on
-the link's person's accounts; a turn nobody caused runs no model. A link with `ai-credentials`
-calls `/mcp` as its own person, as all its work is; one without them names no launch, and its
-calls are made as nobody. On a Chopin that hands out no launches, nobody has accounts of their
-own there, and the machine's setup serves every member's turns and calls, as it always did.
+A link without `turn-launches` serves only its own person's turns, whether it offers
+`ai-credentials` or not: with them it runs every session on its person's launch, as an earlier
+client did, and without them on the machine's own model setup, which is that person's keys or
+sign-in (a Planner bridge that runs the machine's own models is such a link). A turn anyone else
+caused is refused in their name, saying the machine's Planner needs an update to run their turn on
+their own account, and never runs on the link's person's accounts; a turn nobody caused runs no
+model, and no one else's message reaches its person's running turn. Its Planner's `/mcp` calls,
+which name no launch, are its own person's, as all its work is.
 
 #### Listing models before a session
 
