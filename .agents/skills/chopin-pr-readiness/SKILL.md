@@ -21,9 +21,9 @@ commands, CI shards, and merge rules.
    branch name, base commit, and `git rev-parse HEAD` so every verification result ties to a known
    revision.
 2. **Keep history linear.** Fetch before checking whether the base branch moved and review the diff
-   against the intended base to spot shared files or cross-PR dependencies. Chopin merges via
-   rebase only, so keep commits clean and linear; use `gh-stack` when managing a stack of dependent
-   PRs.
+   against the intended base to spot shared files or cross-PR dependencies. Chopin merges through
+   a merge queue that rebases, so keep commits clean and linear; use `gh-stack` when managing a
+   stack of dependent PRs.
 3. **Run formatting, design contracts, and typechecks.** After code or doc edits, run
    `bun run fix` and inspect what it changed. Then run **`bun run ci`** and **`bun run types`** on
    the final source. Do not rely on standalone `dprint` or `oxlint` runs—only `bun run ci` checks
@@ -76,6 +76,9 @@ summary before pushing another commit:
   confirm its contents, schema, and recorded commit SHA match the completed job.
 - Respect the merge-approval boundary: keep the PR ready and green, and wait for explicit user
   authorization before merging unless the user already authorized merging.
+- To merge, use **Merge when ready** (`gh pr merge <number> --rebase --auto`). It adds the PR to
+  the merge queue, which tests it on top of `main` and merges it. The PR need not be up to date
+  with `main` first. A PR that fails in the queue leaves it, so watch it until it lands on `main`.
 
 ### Handoff template
 
