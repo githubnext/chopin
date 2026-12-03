@@ -603,6 +603,7 @@ describe("transcript groups", () => {
 			["a definition", "[x]: http://a"],
 			["a character reference", "&nbsp;"],
 			["what may yet be a rule", "- -"],
+			["a link label that escapes its bracket", "[a\\]("],
 		])(
 			"waits for a reply that opens with %s to settle before drawing the work on it",
 			(_, text) => {
