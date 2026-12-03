@@ -95,14 +95,17 @@ export class StreamedBlocks {
 		this.#parsed = { text, cuts };
 	};
 
+	/** The last text split: a cut holds for any text that goes on from it, and only for those. */
+	#text = "";
 	/** The texts last asked for and the parts they were given, newest last. */
 	#given: { text: string; parts: string[] }[] = [];
 
 	/**
 	 * `text` in parts that join to it: those cut before, which never change, then the rest. A text
 	 * asked for again gets the parts it got before: a deferred value draws the text it last drew
-	 * while a newer one is still being drawn, and a render can be dropped before it is drawn. Any
-	 * other text that does not go on from the parts cut before starts again from nothing.
+	 * while a newer one is still being drawn, and a render can be dropped before it is drawn. A text
+	 * that does not go on from the last one (cut short, or written over, as an edit or a finished copy
+	 * that differs can be) is one part, parsed whole, and is where cutting starts again.
 	 */
 	parts(text: string): string[] {
 		let given = this.#given.find(item => item.text === text);
@@ -113,10 +116,12 @@ export class StreamedBlocks {
 	}
 
 	#split(text: string): string[] {
-		if (!text.startsWith(this.#joined)) {
+		if (!text.startsWith(this.#text)) {
 			this.#settled = [];
 			this.#joined = "";
+			this.#parsed = undefined;
 		}
+		this.#text = text;
 		let rest = text.slice(this.#joined.length);
 		let parsed = this.#parsed;
 		if (parsed && rest.startsWith(parsed.text)) {
