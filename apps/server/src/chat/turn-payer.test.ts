@@ -122,6 +122,7 @@ async function room(
 		// As `main.ts` asks the selected harness.
 		steers: () => attachedLink(channel.id)?.steers === true,
 		perPerson: () => plannerRunsPerPerson("remote", channel.id),
+		plannerRefusal: payer => attachedLink(channel.id)?.refusal(payer),
 		activeOwner: () => owners.resolve(channel.id),
 		persist: () => Plan.persist(plan),
 		openPlannerSession: (binding, opening) =>
@@ -434,8 +435,28 @@ test("what the room said is kept for the next turn when a member's turn is refus
 	expect(r.ran.at(-1)?.prompt).toContain("Keep the budget in mind");
 });
 
+/**
+ * The model choice as `main.ts` reads it: the machine's person's list for them, every other
+ * member's own (here the rival's can't be listed).
+ */
+function ownLists(r: Awaited<ReturnType<typeof room>>) {
+	let sol = { id: "github-copilot/gpt-6.1-sol", name: "GPT-6.1 Sol" };
+	let deps: ModelChoiceDeps = {
+		catalog: async () => ({ models: [sol], default: { model: sol.id } }),
+		holder: channelId => {
+			let link = attachedLink(channelId);
+			return link?.perPerson ? link.account : undefined;
+		},
+		accounts: async userId => userId === "U_rival" ? undefined : { models: [sol] },
+		storage: r.storage,
+		lease: () => r.lease,
+	};
+	r.context.modelChoice = payer => turnModel(deps, r.channel.id, payer);
+}
+
 test("on a machine whose Planner predates per-turn launches, another member's turn is refused in their name and never runs on the owner's account", async () => {
 	let r = await room({ turnLaunches: false });
+	ownLists(r);
 	await r.send("rival", "@chopin draft the rollout");
 	await r.idle();
 	expect(r.ran).toEqual([]);
@@ -451,6 +472,7 @@ test("on a machine whose Planner predates per-turn launches, another member's tu
 
 test("on a Chopin that hands out launches, a machine whose Planner runs its own models serves only its owner's turns, and gives no one else's message to them", async () => {
 	let r = await room({ ownModels: true, steers: true });
+	ownLists(r);
 	await r.send("rival", "@chopin draft the rollout");
 	await r.idle();
 	expect(r.ran).toEqual([]);

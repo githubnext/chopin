@@ -1038,6 +1038,9 @@ function conversation(
 		// only its own person's where each turn runs on its person's AI accounts.
 		steers: () => plannerSteers(room.id),
 		perPerson: () => plannerRunsPerPerson(config.harness, room.id),
+		...(config.harness === "remote"
+			? { plannerRefusal: (payer: Payer | undefined) => attachedLink(room.id)?.refusal(payer) }
+			: {}),
 		writes: (userId, sessionId, handle) => memberWrites(repository, userId, sessionId, handle),
 		persist: chat => Service.persist(opened, chat),
 		...(room.parentChannelId
