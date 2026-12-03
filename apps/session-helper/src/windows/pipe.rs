@@ -110,13 +110,13 @@ pub fn serve(helper: &Running, stop: &dyn Fn() -> bool) -> Result<(), String> {
 		let connected = unsafe { ConnectNamedPipe(pipe, None) };
 		if connected.is_ok() || connected.as_ref().is_err_and(|e| e.code() == ERROR_PIPE_CONNECTED.to_hresult()) {
 			if !stop() {
-				let response = match caller(pipe) {
-					None => Response::refused("not-owner", "The helper couldn't tell who asked."),
-					Some(who) => match read_line(pipe).map(|line| parse(&line)) {
-						None => Response::refused("malformed", "The request didn't arrive whole."),
-						Some(Err(refused)) => refused,
-						Some(Ok(request)) => helper.handle(&who, request),
-					},
+				// Windows lets a pipe's server take its client's identity only once it has read from it.
+				let line = read_line(pipe);
+				let response = match (caller(pipe), line.map(|line| parse(&line))) {
+					(None, _) => Response::refused("not-owner", "The helper couldn't tell who asked."),
+					(_, None) => Response::refused("malformed", "The request didn't arrive whole."),
+					(_, Some(Err(refused))) => refused,
+					(Some(who), Some(Ok(request))) => helper.handle(&who, request),
 				};
 				answer(pipe, &response);
 			}
