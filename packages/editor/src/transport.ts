@@ -28,6 +28,13 @@ export type Transport = {
 	 * about such a loss waits longer; what acts on the connection reads `connected`.
 	 */
 	readonly restarting?: boolean;
+	/**
+	 * The document's open, if the connection asked it before this provider existed (as the page does
+	 * at start): its reply, handed out once, and only on the connection that asked it. `done` is called
+	 * once the reply has been applied or given up; the connection holds the frames that arrived after
+	 * the reply until then, so none of them reaches a document that has not had it.
+	 */
+	takeOpen?<T>(): { reply: Promise<T>; done: () => void } | undefined;
 };
 
 /** Mirrors the client's connection states, for read-only and status chrome. */

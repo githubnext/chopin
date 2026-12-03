@@ -164,6 +164,7 @@ import {
 import { ResearchRequestStore } from "./research-requests";
 import { GitHubReferenceCache } from "./github-references";
 import { Wire } from "./wire";
+import { adoptEarlyRoom } from "./early-room";
 import { readsConnected } from "./wire-loss";
 import { ExperimentStore } from "./experiments/store";
 import { InvestigationReference, removableInvestigation } from "./experiments/card";
@@ -188,7 +189,7 @@ import type { TitleEdit } from "./title-edit";
 import type { HostedWorkspaceProps } from "./hosted";
 import type { ReactNode } from "react";
 import type { QuestionPageRoot } from "./question-page";
-import type { Outage, Status } from "./wire";
+import type { Outage, Status, WireCallbacks } from "./wire";
 import type { ChatDestination } from "./conversation-plan/source";
 import type { SourceDestination } from "./conversation-plan/card-parts";
 import type { WorkspaceDocumentView } from "./workspace-model";
@@ -1358,8 +1359,7 @@ export function RoomWorkspace(
 		cardMeta.listen(undefined);
 		setOutage(undefined);
 		let plannerView: PlannerView = "unknown";
-		let socket = new Wire({
-			channelId: room,
+		let callbacks: WireCallbacks = {
 			onAuthenticationRequired: () => location.reload(),
 			onOutage: setOutage,
 			onDeleted: by => {
@@ -1374,7 +1374,10 @@ export function RoomWorkspace(
 				if (next === "reconnecting") plannerView = plannerConnectionLost(plannerView);
 				setStatus(next);
 			},
-		});
+		};
+		// The page may have opened this document's connection as it started; what arrived on it waits
+		// for the effect below.
+		let socket = adoptEarlyRoom(room, callbacks) ?? new Wire({ channelId: room, ...callbacks });
 		setWire(socket);
 
 		let off = [
@@ -1622,6 +1625,9 @@ export function RoomWorkspace(
 		}),
 		[formatDock, planVisible, reportChildEdit],
 	);
+	// Last of this room's effects, and after its children's, so a connection opened as the page
+	// started hands what arrived on it to every listener it has by then, in order.
+	useEffect(() => wire?.release(), [wire]);
 	let investigationsEditable = !!workspaceCanEdit && shownConnected;
 	// Read through a ref so the editor keeps one stable set of resources while people come and go.
 	let pageRequest = useRef(0);

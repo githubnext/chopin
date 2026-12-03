@@ -339,6 +339,68 @@ describe("opening the plan", () => {
 		expect(transport.sent).toEqual(["plan:open"]);
 	});
 
+	/*
+	 * The page asks for its document as it starts, before any editor exists, and the connection holds
+	 * whatever arrives after the reply until the editor has applied it.
+	 */
+	it("takes the open asked before it existed, and lets what followed it through once applied", async () => {
+		let transport = wire();
+		let events: string[] = [];
+		let early: ReturnType<NonNullable<Transport["takeOpen"]>> | undefined = {
+			reply: Promise.resolve(reply() as never),
+			done: () => events.push("done"),
+		};
+		transport.takeOpen = <T>() => {
+			let taken = early as { reply: Promise<T>; done: () => void } | undefined;
+			early = undefined;
+			return taken;
+		};
+		let provider = new PlanProvider({ wire: transport, doc: new Y.Doc() });
+		provider.on("sync", synced => events.push(synced ? "synced" : "unsynced"));
+
+		await provider.connect();
+
+		expect(transport.sent).not.toContain("plan:open");
+		expect(events).toEqual(["synced", "done"]);
+	});
+
+	it("lets what followed an early reply through when a reset made it give the reply up", async () => {
+		let transport = wire();
+		let answer = Promise.withResolvers<Plan.Open.Reply>();
+		let done = 0;
+		let early: ReturnType<NonNullable<Transport["takeOpen"]>> | undefined = {
+			reply: answer.promise as Promise<never>,
+			done: () => done++,
+		};
+		transport.takeOpen = <T>() => {
+			let taken = early as { reply: Promise<T>; done: () => void } | undefined;
+			early = undefined;
+			return taken;
+		};
+		let resets: string[] = [];
+		let provider = new PlanProvider({
+			wire: transport,
+			doc: new Y.Doc(),
+			onReset: reason => resets.push(reason),
+		});
+
+		let opening = provider.connect();
+		// The room was rebuilt before the reply was read.
+		transport.emit("plan:reset", { kind: "plan:reset", ts: 0, epoch: EPOCH, reason: "replaced" });
+		answer.resolve(reply());
+		await opening;
+
+		expect(resets).toEqual(["replaced"]);
+		expect(done).toBe(1);
+		expect(provider.synced).toBe(false);
+		expect(transport.sent).not.toContain("plan:open");
+
+		// What opens it next asks for itself.
+		await provider.resume();
+		expect(transport.sent).toEqual(["plan:open"]);
+		expect(provider.synced).toBe(true);
+	});
+
 	it("can be told it failed, so the chrome does not say loading forever", () => {
 		let states: Array<{ status: string; message?: string }> = [];
 		let provider = new PlanProvider({ wire: wire(), doc: new Y.Doc() });

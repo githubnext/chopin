@@ -355,11 +355,22 @@ export class PlanProvider implements Provider {
 	 * the whole document is fetched instead.
 	 */
 	async #open(generation: number): Promise<void> {
+		// Asked already, for the whole document, before this provider existed; the frames after its
+		// reply wait for `done`.
+		let early = this.#wire.takeOpen<Plan.Open.Reply>?.();
+		try {
+			await this.#join(generation, early?.reply);
+		} finally {
+			early?.done();
+		}
+	}
+
+	async #join(generation: number, early: Promise<Plan.Open.Reply> | undefined): Promise<void> {
 		let resume = this.#epoch
 			? { epoch: this.#epoch, vector: encode(Y.encodeStateVector(this.#doc)) }
 			: {};
 
-		let reply = await this.#wire.ask<Plan.Open.Reply>("plan:open", { ...resume });
+		let reply = await (early ?? this.#wire.ask<Plan.Open.Reply>("plan:open", { ...resume }));
 		if (!this.#connected || generation !== this.#generation) return;
 
 		/*

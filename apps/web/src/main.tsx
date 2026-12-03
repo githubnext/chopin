@@ -6,6 +6,7 @@ import { usePointerCapabilities } from "@chopin/editor/pointer";
 import { App } from "./app";
 import { isDesignAuditRoute } from "./design-audit/route";
 import { isDiagramGalleryRoute } from "./diagram-gallery/route";
+import { startEarlyRoom } from "./early-start";
 import { useFocusInput } from "./focus-input";
 import { useMotionInput } from "./motion-input";
 import { watchPreloadErrors } from "./preload-recovery";
@@ -31,6 +32,8 @@ let root = document.getElementById("root");
 if (!root) throw new Error("missing #root");
 watchScrollbarStyle();
 watchPreloadErrors();
+// Before the session and the shell: a document's page asks for the document now.
+startEarlyRoom(location.pathname, location.search);
 
 function Root() {
 	useFocusInput();
