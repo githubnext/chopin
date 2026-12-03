@@ -3,7 +3,12 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
-import { runAsAdministrator, systemDirectory, windowsPowerShell } from "./windows-elevate";
+import {
+	runAsAdministrator,
+	runElevated,
+	systemDirectory,
+	windowsPowerShell,
+} from "./windows-elevate";
 import { sessionHelper } from "./windows-helper";
 import {
 	elevatedParameters,
@@ -45,12 +50,25 @@ export type WindowsSetupReport = {
 		| { state: "unreadable"; error: string };
 };
 
-/** Windows PowerShell's answer to `script`, a constant, printed as JSON; run as this user. */
-function powershellJson<T>(script: string): Promise<T> {
+/**
+ * Windows PowerShell's answer to `script`, a constant, printed as JSON; run as this user. `given`
+ * reaches it as `$in`, decoded from one base64 literal, which no quote can be in: never as code.
+ */
+function powershellJson<T>(script: string, given?: unknown): Promise<T> {
+	let values = given === undefined
+		? ""
+		: `$in = ConvertFrom-Json ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${
+			Buffer.from(JSON.stringify(given), "utf8").toString("base64")
+		}'))); `;
 	return new Promise((resolve, reject) =>
 		execFile(
 			windowsPowerShell(),
-			["-NoProfile", "-NonInteractive", "-Command", `$ErrorActionPreference = 'Stop'; ${script}`],
+			[
+				"-NoProfile",
+				"-NonInteractive",
+				"-Command",
+				`$ErrorActionPreference = 'Stop'; ${values}${script}`,
+			],
 			{ windowsHide: true, timeout: 120_000 },
 			(error, stdout, stderr) => {
 				if (error) return reject(new Error(String(stderr).trim() || error.message));
@@ -177,16 +195,29 @@ export function windowsSetupWords(report: WindowsSetupReport): string[] {
 	];
 }
 
+/**
+ * A local account's name, as `--for` takes one: `<name>`, `.\<name>` or `<computer>\<name>`, the
+ * name as Windows allows one (at most 20 characters, none of `"/\[]:;|=,+*?<>@`), never an option.
+ */
+const LOCAL_USER =
+	/^(?:(?:\.|[A-Za-z0-9_][A-Za-z0-9._-]{0,14})\\)?(?![-. ]+$|-)[^"/\\[\]:;|=,+*?<>@\p{Cc}]{1,20}$/u;
+
 /** What `chopin windows …` was asked, its arguments checked. */
 export type WindowsCommand =
-	| { action: "setup"; blockNtlm: boolean; devPrograms?: string }
+	| {
+		action: "setup";
+		blockNtlm: boolean;
+		devPrograms?: string;
+		/** `--for <user>`: an administrator sets it up for that local user, with no prompt. */
+		forUser?: string;
+	}
 	| { action: "allow-ntlm"; force: boolean }
 	| { action: "uninstall"; devPrograms?: string }
 	| { action: "smb-exception"; change: "add" | "remove"; server: string }
 	| { action: "smb-exception-list" };
 
 export const WINDOWS_USAGE =
-	"Usage: chopin windows setup [--block-ntlm] | allow-ntlm [--force] | uninstall | smb-exception add <server> | smb-exception remove <server> | smb-exception list";
+	"Usage: chopin windows setup [--block-ntlm] [--for <local user>] | allow-ntlm [--force] | uninstall | smb-exception add <server> | smb-exception remove <server> | smb-exception list";
 
 /** Reads `chopin windows …`'s arguments, refusing any it doesn't take, or takes twice. */
 export function parseWindowsCommand(args: string[]): WindowsCommand {
@@ -204,9 +235,27 @@ export function parseWindowsCommand(args: string[]): WindowsCommand {
 		rest = rest.filter((_, index) => index !== at && index !== at + 1);
 	}
 	if (action === "setup") {
+		let forUser: string | undefined;
+		let named = rest.indexOf("--for");
+		if (named >= 0) {
+			let user = rest[named + 1];
+			if (user === undefined || rest.lastIndexOf("--for") !== named) throw usage();
+			if (!LOCAL_USER.test(user)) {
+				throw new Error(
+					`${user} isn't a local account's name: give it as <name>, .\\<name> or <computer>\\<name>.`,
+				);
+			}
+			forUser = user;
+			rest = rest.filter((_, index) => index !== named && index !== named + 1);
+		}
 		let blockNtlm = rest.length === 1 && rest[0] === "--block-ntlm";
 		if (rest.length && !blockNtlm) throw usage();
-		return { action, blockNtlm, ...devPrograms ? { devPrograms } : {} };
+		return {
+			action,
+			blockNtlm,
+			...devPrograms ? { devPrograms } : {},
+			...forUser === undefined ? {} : { forUser },
+		};
 	}
 	if (action === "allow-ntlm" && (!rest.length || rest.length === 1 && rest[0] === "--force")) {
 		return { action, force: rest.length === 1 };
@@ -316,12 +365,14 @@ function ntlmWords(state: NtlmState) {
 export function saidWords(
 	said: ElevatedResult["said"][number],
 	action: ElevatedRequest["action"],
+	/** Whom the helper serves: the person who asked, or the user `--for` named. */
+	who = "you",
 ): { line: string; refused?: boolean } {
 	switch (said.c) {
 		case "helper-installed":
-			return { line: "Installed and started the session helper, for you." };
+			return { line: `Installed and started the session helper, for ${who}.` };
 		case "helper-running":
-			return { line: "The session helper was already installed and running, for you." };
+			return { line: `The session helper was already installed and running, for ${who}.` };
 		case "projfs":
 			return {
 				line: `Turned on the Projected File System${
@@ -386,16 +437,65 @@ export function saidWords(
 	}
 }
 
+/** A local account `--for` named, as Windows has it. */
+type LocalAccount =
+	| { local: false }
+	| { local: true; found: false }
+	| { local: true; found: true; name: string; sid: string; admin: boolean };
+
+/**
+ * The local account `user` names (`<name>`, `.\<name>` or `<computer>\<name>`): its name, its SID,
+ * and whether it is in the Administrators group, as Windows' account manager says.
+ */
+function localAccount(user: string) {
+	return powershellJson<LocalAccount>(
+		[
+			"Add-Type -AssemblyName System.DirectoryServices.AccountManagement",
+			"$n = \"$($in.user)\"; $parts = $n -split '\\\\', 2",
+			"if ($parts.Count -eq 2) { if ($parts[0] -ne '.' -and $parts[0] -ne [Environment]::MachineName) { @{ local = $false } | ConvertTo-Json -Compress; return }; $n = $parts[1] }",
+			"$c = [DirectoryServices.AccountManagement.PrincipalContext]::new([DirectoryServices.AccountManagement.ContextType]::Machine)",
+			"$u = [DirectoryServices.AccountManagement.UserPrincipal]::FindByIdentity($c, [DirectoryServices.AccountManagement.IdentityType]::SamAccountName, $n)",
+			"if (-not $u) { @{ local = $true; found = $false } | ConvertTo-Json -Compress; return }",
+			"@{ local = $true; found = $true; name = $u.SamAccountName; sid = $u.Sid.Value; "
+			+ "admin = [bool](@($u.GetGroups() | ForEach-Object { $_.Sid.Value }) -contains 'S-1-5-32-544') } | ConvertTo-Json -Compress",
+		].join("; "),
+		{ user },
+	);
+}
+
+/**
+ * The user `--for` names, refused unless it is a local account of this computer and not an
+ * administrator: the session helper serves it, and a pool machine runs chopin as it.
+ */
+async function forAccount(user: string) {
+	let account = await localAccount(user);
+	if (!account.local) {
+		throw new Error(
+			`${user} isn't a local account of this computer. chopin windows setup --for sets chopin up for a local user of its own: give that user's name.`,
+		);
+	}
+	if (!account.found) throw new Error(`This computer has no local account named ${user}.`);
+	if (account.admin) {
+		throw new Error(
+			`${account.name} is an administrator of this computer. chopin runs as a local user that isn't one: take ${account.name} out of the Administrators group, or give another user.`,
+		);
+	}
+	return { name: account.name, sid: account.sid };
+}
+
 /** `ERROR_CANCELLED`'s exit, for a person who said no to Windows' prompt. */
 export const DECLINED_EXIT = 2;
 
 /**
  * Asks Windows to run the elevated step for `request` (see `windows-setup-elevated.ts`), which the
- * person allows or not, and says what it did. Answers the exit code.
+ * person allows or not, and says what it did; a chopin elevated already runs it itself, with no
+ * prompt. The session helper serves `owner`: the person who asked, unless `--for` named another.
+ * Answers the exit code.
  */
 async function elevate(
 	request: Omit<ElevatedRequest, "nonce" | "steps" | "system32" | "owner">,
 	info: MachineInfo,
+	owner: { sid: string; name?: string } = { sid: info.sid },
 ): Promise<number> {
 	let system32 = systemDirectory();
 	let full: ElevatedRequest = {
@@ -403,9 +503,9 @@ async function elevate(
 		nonce: randomBytes(16).toString("hex"),
 		steps: elevatedSteps(request),
 		system32,
-		owner: info.sid,
+		owner: owner.sid,
 	};
-	let ran = await runAsAdministrator(
+	let ran = await (info.elevated ? runElevated : runAsAdministrator)(
 		windowsPowerShell(system32),
 		elevatedParameters(full),
 		system32,
@@ -450,7 +550,7 @@ async function elevate(
 	}
 	let refused = false;
 	for (let said of result.said) {
-		let words = saidWords(said, request.action);
+		let words = saidWords(said, request.action, owner.name);
 		if (words.refused) {
 			refused = true;
 			console.error(words.line);
@@ -497,11 +597,19 @@ export async function windowsCommand(args: string[]): Promise<void> {
 		process.exitCode = 1;
 		return;
 	}
-	if (command.action === "setup" && info.elevated) {
+	let forUser = command.action === "setup" ? command.forUser : undefined;
+	if (command.action === "setup" && forUser === undefined && info.elevated) {
 		throw new Error(
-			"Run chopin windows setup from your own shell, not an elevated one: the session helper serves whoever runs it, and Windows asks an administrator to approve the setup.",
+			"Run chopin windows setup from your own shell, not an elevated one: the session helper serves whoever runs it, and Windows asks an administrator to approve the setup. To set it up for a local user of chopin's own from an administrator's shell, give --for <user>.",
 		);
 	}
+	if (forUser !== undefined && !info.elevated) {
+		throw new Error(
+			"chopin windows setup --for <user> runs in an administrator's elevated shell, or as SYSTEM, where Windows asks nothing. Run it there, or run chopin windows setup from that user's own shell.",
+		);
+	}
+	// Before anything is written or asked of Windows.
+	let owner = forUser === undefined ? undefined : await forAccount(forUser);
 	let withPrograms = command.action === "setup" || command.action === "uninstall";
 	let files = await given(
 		withPrograms,
@@ -522,6 +630,7 @@ export async function windowsCommand(args: string[]): Promise<void> {
 				? { ...base, action: "allow-ntlm", ...command.force ? { force: true } : {} }
 				: { ...base, action: "smb-exception", change: command.change, server: command.server },
 			info,
+			owner,
 		);
 	} finally {
 		files.done();

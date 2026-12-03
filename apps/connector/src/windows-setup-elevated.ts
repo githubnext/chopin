@@ -45,7 +45,10 @@ export type ElevatedRequest = {
 	steps: string[];
 	/** Windows' System32, as the unelevated side found it; the script checks it is its own. */
 	system32: string;
-	/** The person who asked, by SID: whom the helper serves, and who may read the result. */
+	/**
+	 * Whom the helper serves, by SID, who may read the result too: the person who asked, or the local
+	 * user an administrator's `--for` named.
+	 */
 	owner: string;
 	/** Where the unelevated chopin wrote `SETUP_SCRIPT`, which the bootstrap checks before running. */
 	script: string;

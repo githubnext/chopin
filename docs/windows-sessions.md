@@ -65,6 +65,15 @@ launch goes through.
   sessions. `chopin` asks Windows (`wxc-exec --probe`) as it connects. If it can't, `chopin` runs
   nothing and says why and how to fix it.
 - `chopin` running in the person's interactive sign-in, where Windows lets it make sessions.
+  `chopin service install` starts it each time they sign in.
+- On a machine no one signs in to, such as one a server provisions: a local user of `chopin`'s own,
+  not an administrator, whom Windows signs in by itself at boot (auto-logon), so that `chopin` runs
+  in that user's interactive sign-in. Set it up for that user with
+  [`chopin windows setup --for`](#setting-up-a-machine-no-one-signs-in-to), and run
+  `chopin service install` as that user. Keep the user's password as the LSA secret Windows reads
+  for auto-logon (`LsaStorePrivateData`, which Sysinternals Autologon uses), never in Winlogon's
+  `DefaultPassword` registry value: every account on the machine can read that key, each launch's
+  included, and the user it signs in can read every launch's folders.
 - The session helper and the checkout projection installed, and Windows' Projected File System
   feature (`Client-ProjFS`) turned on. All three need an administrator once: see
   [The one-time setup](#the-one-time-setup). `chopin status` says whether the setup is done.
@@ -75,7 +84,8 @@ launch goes through.
 ## The one-time setup
 
 Run `chopin windows setup` from your own shell, not an elevated one: the session helper serves
-whoever runs it. Windows asks an administrator to approve it. If no one approves, nothing changes.
+whoever runs it. On a machine no one signs in to, an administrator uses `--for` instead (see
+[Setting up a machine no one signs in to](#setting-up-a-machine-no-one-signs-in-to)). Windows asks an administrator to approve it. If no one approves, nothing changes.
 Your `chopin` carries both programs, so nothing is downloaded.
 
 Once approved, the setup runs Windows' own PowerShell, which it finds where Windows says System32
@@ -95,6 +105,25 @@ temporary folder, so nothing of yours runs as an administrator. It does these st
 If a step fails, the setup says what it did and what is left. Running `chopin windows setup` again
 finishes it. One setup runs at a time on a machine. `chopin windows uninstall` removes the helper
 and the projection, and leaves the Projected File System on.
+
+### Setting up a machine no one signs in to
+
+On a machine no person uses, such as one a server provisions, an administrator sets `chopin` up for
+the local user it will run as:
+
+```text
+chopin windows setup --for <user> [--block-ntlm]
+```
+
+It runs from an elevated administrator's shell, or as SYSTEM, where Windows asks nothing, so it
+needs no one at the screen. It does the same steps as above, for `<user>`: the session helper serves
+that user, not whoever ran the command. `<user>` is a local account of this computer, given as
+`<name>`, `.\<name>` or `<computer>\<name>`, and it must not be an administrator. `chopin` refuses
+anything else before it changes anything: a domain or Microsoft account, an account this computer
+doesn't have, or a member of the Administrators group. It takes no password; signing that user in at
+boot is up to the machine's own provisioning (see [What the machine needs](#what-the-machine-needs)). It
+exits 0 once everything is done, and 1 if it refused or a step failed, saying which step and what's
+left. Run the same command again to finish it.
 
 Windows starts that PowerShell with your environment and your registry settings, before chopin's
 script runs, when you approve your own elevation (UAC's usual setting). .NET reads its `COR_*` and

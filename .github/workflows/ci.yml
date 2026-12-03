@@ -625,6 +625,13 @@ jobs:
         env:
           CHOPIN_TEST_WINDOWS_PROGRAMS: ${{ github.workspace }}\windows-programs
 
+      # `chopin windows setup --for <user>` as a pool machine's provisioning runs it: an
+      # administrator's chopin, with no prompt, for a local user the test makes and removes.
+      - name: chopin windows setup --for a local user, as an administrator
+        run: bun test --timeout 600000 apps/connector/src/windows-setup-for-admin.test.ts
+        env:
+          CHOPIN_TEST_WINDOWS_PROGRAMS: ${{ github.workspace }}\windows-programs
+
   # The session helper, a small Rust Windows service Chopin's Windows setup installs: format, lint,
   # tests, its dependencies' licenses and advisories, and a release build, on Windows with the
   # pinned toolchain. Its binary is kept for the run, for trying it on a machine.

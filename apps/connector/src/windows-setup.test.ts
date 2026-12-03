@@ -79,6 +79,19 @@ test("chopin windows takes each command whole, and refuses an argument it doesn'
 		force: true,
 	});
 	expect(parseWindowsCommand(["uninstall"])).toEqual({ action: "uninstall" });
+	// An administrator sets it up for a local user of its own, as a pool machine is set up.
+	expect(parseWindowsCommand(["setup", "--for", "chopin", "--block-ntlm"])).toEqual({
+		action: "setup",
+		blockNtlm: true,
+		forUser: "chopin",
+	});
+	for (let user of [".\\chopin", "VM1\\chopin", "chopin pool"]) {
+		expect(parseWindowsCommand(["setup", "--for", user])).toEqual({
+			action: "setup",
+			blockNtlm: false,
+			forUser: user,
+		});
+	}
 	expect(parseWindowsCommand(["smb-exception", "add", "nas.example.com"])).toEqual({
 		action: "smb-exception",
 		change: "add",
@@ -97,9 +110,18 @@ test("chopin windows takes each command whole, and refuses an argument it doesn'
 			["smb-exception", "list", "extra"],
 			["smb-exception", "remove"],
 			["uninstall", "--block-ntlm"],
+			["setup", "--for"],
+			["setup", "--for", "a", "--for", "b"],
+			["uninstall", "--for", "chopin"],
+			["allow-ntlm", "--for", "chopin"],
 		]
 	) {
 		expect(() => parseWindowsCommand(args)).toThrow(WINDOWS_USAGE);
+	}
+	for (let user of ["--block-ntlm", "a/b", "a\\b\\c", "x".repeat(21), "", "a@b", 'a"b']) {
+		expect(() => parseWindowsCommand(["setup", "--for", user])).toThrow(
+			"isn't a local account's name",
+		);
 	}
 	expect(() => parseWindowsCommand(["setup", "--dev-programs"])).toThrow("--dev-programs takes");
 	expect(() => parseWindowsCommand(["setup", "--dev-programs", "relative"])).toThrow(
@@ -127,6 +149,12 @@ test("what the elevated step did is said in words, and a refusal is one", () => 
 		"`chopin windows allow-ntlm --force` makes them allowed, except to nas.example.com again",
 	);
 	expect(saidWords({ c: "ntlm-unrecorded" }, "allow-ntlm").refused).toBe(true);
+	expect(saidWords({ c: "helper-installed" }, "setup").line).toBe(
+		"Installed and started the session helper, for you.",
+	);
+	expect(saidWords({ c: "helper-running" }, "setup", "chopin").line).toBe(
+		"The session helper was already installed and running, for chopin.",
+	);
 	expect(saidWords({ c: "exception-remove", server: "nas", on: false }, "smb-exception").line)
 		.toContain(
 			"aren't refused on this Windows",
