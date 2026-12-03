@@ -270,7 +270,7 @@ export async function runWork(
 				failures = 0;
 				// A rebuild stops once its report lands; the agent may still be finishing its turn.
 				if ((result as { state?: string } | undefined)?.state === "stopped") {
-					landed = true;
+					if (rebuild) landed = true;
 					return;
 				}
 			} catch (error) {
@@ -342,16 +342,24 @@ export async function runWork(
 	 * The run's AI launch ended, which stops its agent. Chopin ends a rebuild's as its report lands,
 	 * while the agent still finishes its turn: once that report landed, as the heartbeat heard or Chopin
 	 * answers when asked once now, the agent's turn is cancelled and the rebuild ends as it would have.
-	 * Any other end stops the run with `reason`.
+	 * A person's Stop in Chopin, heard in that answer, ends it as the heartbeat would. Any other end
+	 * stops the run with `reason`. Once the run has given up its credentials (`beat` aborts), Chopin
+	 * is asked nothing more.
 	 */
 	let aiEnded = (reason: string) => {
 		launchEnded ??= (async () => {
-			if (rebuild && !landed) {
+			if (rebuild && !landed && !beat.aborted) {
 				let answer = await reports.attempt(
 					"renew_implementation_build",
 					{ ...identity, progress: latestProgress },
-					AbortSignal.any([options.signal, reports.signal]),
-				).catch(() => undefined);
+					beat,
+				).catch(error => {
+					if (errorCode(error) === "build-stopped" && ended === undefined) {
+						stoppedInChopin = true;
+						ended = refusalMessage(error) ?? "Stopped in Chopin.";
+					}
+					return undefined;
+				});
 				if ((answer as { state?: string } | undefined)?.state === "stopped") landed = true;
 			}
 			if (!landed) ended ??= reason;
@@ -768,6 +776,8 @@ export async function runWork(
 		await release();
 		if (prepared) await endWorkspace(prepared, outcome).catch(() => {});
 		await heartbeat;
+		// Its question to Chopin, if its launch ended meanwhile, is over before the run's reports.
+		await launchEnded;
 		reports.close();
 		options.signal.removeEventListener("abort", cancel);
 	}

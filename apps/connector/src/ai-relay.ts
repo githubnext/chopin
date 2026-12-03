@@ -296,7 +296,11 @@ export function startAiRelay(options: { fetch?: typeof fetch; reachedAs?: string
 					if (nextExpiresAt === undefined) delete held.expiresAt;
 					else held.expiresAt = nextExpiresAt;
 				},
-				close: () => void launches.delete(key),
+				// A request still asking Chopin about the launch tells the run nothing once it is closed.
+				close: () => {
+					held.told = true;
+					launches.delete(key);
+				},
 			};
 		},
 		close: async () => {

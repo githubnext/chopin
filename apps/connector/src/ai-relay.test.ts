@@ -165,6 +165,29 @@ test("says once that the launch ended when Chopin's proxy refuses it and Chopin 
 	}
 });
 
+test("a launch closed while Chopin is asked whether it ended tells its run nothing", async () => {
+	let asked = Promise.withResolvers<void>();
+	let answer = Promise.withResolvers<void>();
+	let upstream = chopin(async path => {
+		if (path !== "/api/v1/ai/launch") return refused("launch-ended");
+		asked.resolve();
+		await answer.promise;
+		return Response.json({ state: "ended" });
+	});
+	let ended = 0;
+	let relayed = relay().open(LAUNCH, grants(upstream.origin), () => ended++);
+	let request = fetch(`${relayed.baseUrls.openai}/chat/completions`, {
+		method: "POST",
+		body: "{}",
+	});
+	await asked.promise;
+	// The run has ended and given up its launch before Chopin answers.
+	relayed.close();
+	answer.resolve();
+	await (await request).body?.cancel();
+	expect(ended).toBe(0);
+});
+
 test("ends nothing for a provider's own refusal, or a stand-in its agent got wrong on a live launch", async () => {
 	let upstream = chopin(path =>
 		path === "/api/v1/ai/launch"

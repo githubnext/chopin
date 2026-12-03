@@ -21,6 +21,7 @@ import { processesIn } from "./processes";
 import { checkouts } from "./checkouts";
 import { runWork, STOPPED } from "./run";
 import { AgentStore } from "./machine-store";
+import { startAiRelay } from "./ai-relay";
 import { connectors, git, lockWorkspace, startFailures } from "./workspace";
 import { ConnectorError, remote } from "./mcp";
 import { machineAiLaunch, register } from "./machine";
@@ -1087,13 +1088,24 @@ function journalOf(into: { value?: Record<string, unknown> }) {
 	};
 }
 
+/** How Chopin answers a renewal of the run: at once, or after `delayMs`, or by refusing. */
+type Renewal = { answer?: Record<string, unknown>; refuse?: Error; delayMs?: number };
+
 /**
- * A rebuild whose agent calls its model once more after report_rebuild, as every agent does to finish
- * its turn, through Chopin's proxy, which refuses the call as one for an ended launch once
- * `reported` says the report landed. Chopin answers a renewal with the build stopped only once it
- * landed, and the heartbeat is too slow to have heard it first.
+ * A build whose agent calls its model, as every agent does to finish its turn (a rebuild after
+ * report_rebuild), through Chopin's proxy, which refuses the call as one for an ended launch. Chopin
+ * answers each renewal of the run as `renewal` says. The heartbeat is too slow to ask first unless
+ * `heartbeatMs` says otherwise; `expiresAt` sets when the launch is due for renewal.
  */
-async function lastModelCall(flags: string[], reported: boolean) {
+async function launchEnded(options: {
+	build?: { kind?: "rebuild" };
+	flags: string[];
+	renewal: Renewal;
+	heartbeatMs?: number;
+	expiresInMs?: number;
+	/** Each later launch the run asks for, as the renewal of the first one. */
+	renewLaunch?: () => Promise<never>;
+}) {
 	let terminal = captured();
 	let journal: { value?: Record<string, unknown> } = {};
 	let refused = 0;
@@ -1110,24 +1122,226 @@ async function lastModelCall(flags: string[], reported: boolean) {
 			});
 		},
 	});
+	let launches = 0;
 	try {
 		let { id, calls } = await run(
-			{ kind: "rebuild" },
-			["--rebuild", "--last-model-call", ...flags],
-			name =>
-				name === "renew_implementation_build" && reported
-					? { accepted: true, state: "stopped" }
-					: name === "renew_implementation_build" || name === "report_implementation_build"
-					? { accepted: true }
-					: {},
+			options.build ?? { kind: "rebuild" },
+			options.flags,
+			async name => {
+				if (name !== "renew_implementation_build") return { accepted: true };
+				let { answer, refuse, delayMs } = options.renewal;
+				if (delayMs) await Bun.sleep(delayMs);
+				if (refuse) throw refuse;
+				return answer;
+			},
 			undefined,
 			{
 				output: terminal.output,
+				heartbeatMs: options.heartbeatMs ?? 60_000,
+				renewFloorMs: 0,
+				ai: {
+					launch: async () => {
+						if (launches++ && options.renewLaunch) return await options.renewLaunch();
+						return {
+							launch: `chopin_launch_${launches}`,
+							// Far from its deadline unless said, so its end is no renewal.
+							expiresAt: Date.now() + (options.expiresInMs ?? 3_600_000),
+							providers: [{
+								provider: "openai",
+								baseUrl: `http://127.0.0.1:${chopin.port}/api/v1/ai/openai/v1`,
+								placeholder: "chopin_ai_run",
+								keyVariable: "OPENAI_API_KEY",
+							}],
+							withheld: [],
+						};
+					},
+					end: async () => {},
+				},
+			},
+			journalOf(journal),
+		);
+		return { id, calls, terminal, journal: journal.value, refused };
+	} finally {
+		await chopin.stop(true);
+	}
+}
+
+const LANDED = { answer: { accepted: true, state: "stopped" } };
+const ENDED = "Chopin ended this run's access to its AI models.";
+
+/** A run's reports and renewals, but for the first report that it is running. */
+function reportsOf(calls: Array<[string, Record<string, unknown>]>) {
+	return calls.filter(([, args]) => args.state !== "running");
+}
+
+test("a rebuild whose AI launch ended as its report landed finishes, however the agent's last turn ended", async () => {
+	// An agent whose refused model call fails its turn, one that ends it as usual, and Chopin
+	// answering the question slowly, after the agent's turn failed.
+	for (
+		let [flags, renewal] of [
+			[[], LANDED],
+			[["--end-turn"], LANDED],
+			[[], { ...LANDED, delayMs: 150 }],
+		] as Array<[string[], Renewal]>
+	) {
+		let name = `${flags} ${renewal.delayMs ?? 0}`;
+		let { id, calls, terminal, journal, refused } = await launchEnded({
+			flags: ["--rebuild", "--last-model-call", ...flags],
+			renewal,
+		});
+		expect(refused, name).toBe(1);
+		expect(reportsOf(calls), name).toEqual([
+			["renew_implementation_build", { id, progress: "Preparing checkout" }],
+			["report_implementation_build", { id, state: "stopped" }],
+		]);
+		expect(journal, name).toMatchObject({ outcome: { state: "finished" } });
+		expect(terminal.out(), name).toContain("  ✓ Finished\n");
+		expect(terminal.err(), name).toBe("");
+	}
+});
+
+test("a landed rebuild's agent still at its turn is cancelled, and the rebuild finishes", async () => {
+	let { id, calls, journal } = await launchEnded({
+		flags: ["--rebuild", "--last-model-call", "--wait-after-call"],
+		renewal: LANDED,
+	});
+	expect(reportsOf(calls).at(-1)).toEqual(["report_implementation_build", {
+		id,
+		state: "stopped",
+	}]);
+	expect(journal).toMatchObject({ outcome: { state: "finished" } });
+});
+
+test("a rebuild whose landing the heartbeat heard first asks Chopin nothing more when its launch ends", async () => {
+	let { id, calls, journal } = await launchEnded({
+		flags: ["--rebuild", "--slow", "--last-model-call"],
+		renewal: LANDED,
+		heartbeatMs: 20,
+	});
+	expect(reportsOf(calls)).toEqual([
+		["renew_implementation_build", { id, progress: "Preparing checkout" }],
+		["report_implementation_build", { id, state: "stopped" }],
+	]);
+	expect(journal).toMatchObject({ outcome: { state: "finished" } });
+});
+
+test("a rebuild whose AI launch ended before its report landed fails, saying so, however Chopin answers and the turn ends", async () => {
+	for (
+		let [flags, renewal] of [
+			[[], { answer: { accepted: true } }],
+			// Chopin answers only after the agent's turn ended as usual, or refuses, or can't be reached.
+			[["--end-turn"], { answer: { accepted: true }, delayMs: 150 }],
+			[["--end-turn"], { refuse: new ConnectorError("build-inactive", "build-inactive: gone") }],
+			[["--end-turn"], { refuse: new TypeError("fetch failed"), delayMs: 150 }],
+		] as Array<[string[], Renewal]>
+	) {
+		let name = `${flags} ${JSON.stringify(renewal)}`;
+		let { id, calls, terminal, journal } = await launchEnded({
+			flags: ["--rebuild", "--last-model-call", ...flags],
+			renewal,
+		});
+		expect(calls.at(-1), name).toEqual(["report_implementation_build", {
+			id,
+			state: "failed",
+			error: ENDED,
+		}]);
+		expect(journal, name).toMatchObject({ outcome: { state: "failed", error: ENDED } });
+		expect(terminal.err(), name).toContain(`✗ Failed: ${ENDED}`);
+	}
+});
+
+test("a first build whose AI launch ends fails at once, asking Chopin nothing", async () => {
+	let { id, calls } = await launchEnded({
+		build: {},
+		flags: ["--model-call", "--end-turn"],
+		renewal: LANDED,
+	});
+	expect(reportsOf(calls)).toEqual([
+		["report_implementation_build", { id, state: "failed", error: ENDED }],
+	]);
+	// Only a rebuild lands by its report: a first build's heartbeat that heard otherwise changes nothing.
+	let heard = await launchEnded({
+		build: {},
+		flags: ["--model-call", "--slow", "--end-turn"],
+		renewal: LANDED,
+		heartbeatMs: 20,
+	});
+	expect(heard.calls.at(-1)).toEqual(["report_implementation_build", {
+		id: heard.id,
+		state: "failed",
+		error: ENDED,
+	}]);
+});
+
+test("a rebuild whose launch Chopin refused to renew, after its report landed, finishes", async () => {
+	let { id, calls, journal } = await launchEnded({
+		flags: ["--hang"],
+		renewal: LANDED,
+		// Due for renewal at once, which Chopin refuses for good: the launch ended with the run.
+		expiresInMs: 200,
+		renewLaunch: () => Promise.reject(new ConnectorError("launch-ended", "launch-ended: ended")),
+	});
+	expect(reportsOf(calls)).toEqual([
+		["renew_implementation_build", { id, progress: "Preparing checkout" }],
+		["report_implementation_build", { id, state: "stopped" }],
+	]);
+	expect(journal).toMatchObject({ outcome: { state: "finished" } });
+});
+
+test("a rebuild a person stopped in Chopin, heard as its launch ends, reads as stopped", async () => {
+	let { calls, terminal, journal } = await launchEnded({
+		flags: ["--rebuild", "--last-model-call"],
+		renewal: {
+			refuse: new ConnectorError("build-stopped", "build-stopped: Stopped in Chopin by @ana."),
+		},
+	});
+	expect(terminal.out()).toContain("  ✗ Stopped in Chopin by @ana.\n");
+	expect(terminal.err()).toBe("");
+	expect(journal).toMatchObject({
+		outcome: { state: "stopped", reason: "Stopped in Chopin by @ana." },
+	});
+	// Chopin ended the build itself, so there is nothing to report back.
+	expect(calls.at(-1)?.[0]).toBe("renew_implementation_build");
+});
+
+test("a rebuild that ends while its relay still asks Chopin about its launch asks nothing more once it has ended", async () => {
+	// The machine's relay, shared by its runs, outlives this one.
+	let shared = startAiRelay();
+	let asked = Promise.withResolvers<void>();
+	let answer = Promise.withResolvers<void>();
+	let chopin = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(request) {
+			if (new URL(request.url).pathname !== "/api/v1/ai/launch") {
+				return Response.json({ error: { type: "chopin_proxy", code: "launch-ended" } }, {
+					status: 401,
+				});
+			}
+			asked.resolve();
+			await answer.promise;
+			return Response.json({ state: "ended" });
+		},
+	});
+	let terminal = captured();
+	let ended = false;
+	let late: string[] = [];
+	try {
+		await run(
+			{ kind: "rebuild" },
+			["--abandon-model-call"],
+			name => {
+				if (ended) late.push(name);
+				return { accepted: true };
+			},
+			undefined,
+			{
+				sandbox: { ...HOST_SANDBOX, aiRelay: shared },
 				heartbeatMs: 60_000,
+				output: terminal.output,
 				ai: {
 					launch: async () => ({
 						launch: "chopin_launch_run",
-						// Far from its deadline, so its end is no renewal.
 						expiresAt: Date.now() + 3_600_000,
 						providers: [{
 							provider: "openai",
@@ -1140,45 +1354,19 @@ async function lastModelCall(flags: string[], reported: boolean) {
 					end: async () => {},
 				},
 			},
-			journalOf(journal),
 		);
-		expect(refused).toBe(1);
-		return { id, calls, terminal, journal: journal.value };
+		ended = true;
+		let said = terminal.out();
+		await asked.promise;
+		answer.resolve();
+		await Bun.sleep(200);
+		expect(late).toEqual([]);
+		expect(terminal.out()).toBe(said);
 	} finally {
+		answer.resolve();
+		await shared.close();
 		await chopin.stop(true);
 	}
-}
-
-test("a rebuild whose AI launch ended as its report landed finishes, however the agent's last turn ended", async () => {
-	// An agent whose refused model call fails its turn, and one that ends it as usual.
-	for (let flags of [[], ["--end-turn"]]) {
-		let { id, calls, terminal, journal } = await lastModelCall(flags, true);
-		expect(calls, `${flags}`).toEqual([
-			["report_implementation_build", {
-				id,
-				state: "running",
-				session: "implementation-acp-session",
-			}],
-			["renew_implementation_build", { id, progress: "Preparing checkout" }],
-			["report_implementation_build", { id, state: "stopped" }],
-		]);
-		expect(journal, `${flags}`).toMatchObject({ outcome: { state: "finished" } });
-		expect(terminal.out(), `${flags}`).toContain("  ✓ Finished\n");
-		expect(terminal.err(), `${flags}`).toBe("");
-	}
-});
-
-test("a rebuild whose AI launch ended before its report landed fails, saying so", async () => {
-	let { id, calls, terminal, journal } = await lastModelCall([], false);
-	expect(calls.at(-1)).toEqual(["report_implementation_build", {
-		id,
-		state: "failed",
-		error: "Chopin ended this run's access to its AI models.",
-	}]);
-	expect(journal).toMatchObject({
-		outcome: { state: "failed", error: "Chopin ended this run's access to its AI models." },
-	});
-	expect(terminal.err()).toContain("✗ Failed: Chopin ended this run's access to its AI models.");
 });
 
 test("a build a person stopped in Chopin says who stopped it, as a stop and not a failure", async () => {
