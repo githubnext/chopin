@@ -390,6 +390,8 @@ type Port = {
 
 type Turn = {
 	id: string;
+	/** Whether the client sent a frame of it: it has the turn, where the socket taking it said less. */
+	acknowledged?: true;
 	emit: (part: HarnessV1StreamPart) => void;
 	hostNames: Set<string>;
 	own: Set<string>;
@@ -1256,6 +1258,12 @@ class RemoteSession {
 			turn.waiting.push(message);
 			return;
 		}
+		// Its first frame says the client has the turn, and so its prompt (`PlannerChannel.sent`): a
+		// `turn` the socket took can still be lost with the link.
+		if (!turn.acknowledged) {
+			turn.acknowledged = true;
+			this.planner.sent?.();
+		}
 		if (turn.suspended && !(turn.cutting && message.type === "turn-end")) return;
 		if (message.seq !== undefined && !turn.cutting) {
 			// Applied once, in order: a frame sent again is dropped, and one that skips a frame fails
@@ -1640,7 +1648,6 @@ class RemoteSession {
 				: {}),
 		});
 		if (!sent) throw new Error("The agent connection could not carry this turn.");
-		this.planner.sent?.();
 		this.planner.onRemoteTurn?.({ session: this.id, turn: turn.id });
 		this.planner.activeTools = hostNames;
 		this.#current = turn;

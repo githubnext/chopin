@@ -95,8 +95,8 @@ test("Retry runs the same message's turn again: one message, the failed attempt 
 	let retried = h.given[1]!;
 	expect(retried.message).toEqual({ id: ask.requestId, retry: true });
 	let context = `${retried.instructions}\n${retried.prompt}`;
-	// What the room said before is still the turn's context; only the attempt is gone.
-	expect(context).toContain("the room's earlier note");
+	// What the room said before is still the turn's context, once; only the attempt is gone.
+	expect(context.split("the room's earlier note")).toHaveLength(2);
 	expect(context.split("hello there")).toHaveLength(2);
 	expect(context).not.toContain("Partial draft.");
 	expect(context).not.toContain("503 Service Unavailable");
@@ -110,6 +110,22 @@ test("Retry runs the same message's turn again: one message, the failed attempt 
 		["member", "hello there"],
 		["agent", "Hello, ana."],
 	]);
+});
+
+test("what a fresh session's transcript gives is not given again by a Retry", () => {
+	let h = recording();
+	h.chat.backscroll = [{ entryId: "e3", handle: "bo", text: "said since" }];
+	h.chat.givenBackscroll = {
+		entryId: "e9",
+		said: [
+			{ entryId: "e1", handle: "bo", text: "in the transcript" },
+			{ entryId: "e2", handle: "bo", text: "not in it" },
+		],
+	};
+	h.chat.bootstrapEntries = new Set(["e1", "e3"]);
+	Chat.consumeBootstrapBackscroll(h.chat);
+	expect(h.chat.backscroll).toEqual([]);
+	expect(h.chat.givenBackscroll.said.map(said => said.text)).toEqual(["not in it"]);
 });
 
 test("a Retry that fails again leaves one failure, the new one, after the same message", async () => {

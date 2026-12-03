@@ -59,7 +59,7 @@ export type RemotePlanner =
 		forkedNatively?: boolean;
 		/** Reports `{ session, turn }` as each remote turn starts, so a thread can fork from it. */
 		onRemoteTurn?: (point: { session: string; turn: string }) => void;
-		/** Hears that a turn was sent to the client: its prompt went out (`PlannerChannel.sent`). */
+		/** Hears that the client has a turn, as it sends its first frame (`PlannerChannel.sent`). */
 		sent?: () => void;
 		/**
 		 * A session a restart rebuilt, which no turn of this process opened: how what its client

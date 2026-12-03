@@ -92,8 +92,8 @@ export type PlannerChannel = {
 	 */
 	payer?: () => Payer | undefined;
 	/**
-	 * Hears that a turn's prompt went to the machine that runs its model, under `HARNESS=remote`: as
-	 * its `turn` is sent (`RemotePlanner.sent`), once its payer's launch is the session's.
+	 * Hears that the machine that runs a turn's model has its prompt, under `HARNESS=remote`: as its
+	 * client sends the turn's first frame (`RemotePlanner.sent`), not as the socket takes the `turn`.
 	 */
 	sent?: () => void;
 	/**
@@ -159,8 +159,9 @@ export type PlannerSession = {
 	 */
 	suspended?: () => boolean;
 	/**
-	 * A remote Planner's: a turn's prompt goes out only as its `turn` is sent, which
-	 * `PlannerChannel.sent` hears, not as `stream` is called, when a harness of this process has it.
+	 * A remote Planner's: a turn's prompt reaches its machine only once its client has the turn,
+	 * which `PlannerChannel.sent` hears, not as `stream` is called, when a harness of this process
+	 * has it.
 	 */
 	sendsLater?: true;
 	/** Whether the server is going down, so what its links close says nothing about the client. */
@@ -460,6 +461,7 @@ export async function openPlannerSession(
 					return planner?.activeTools ?? remote?.activeTools ?? fixedTools;
 				},
 				...(planner || remote && !isolated ? { inputs } : {}),
+				...(remote ? { sendsLater: true as const } : {}),
 				...(remote && !isolated
 					? {
 						rebind: (renewed: ActiveOwnerBinding) => {
@@ -481,7 +483,6 @@ export async function openPlannerSession(
 							});
 							pendingRebind = tracked;
 						},
-						sendsLater: true as const,
 						suspended: () => remote.suspended === true,
 						shuttingDown: () => remote.stopping === true,
 						withdrawInputs: () => remote.withdrawInputs?.(),

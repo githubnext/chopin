@@ -148,6 +148,7 @@ async function room(
 	/** Whose launch each turn ran on, by its prompt, and the model it was told to run. */
 	let ran: Array<{ prompt: string; person: string | undefined; model?: string }> = [];
 	let held = new Set<string>();
+	let failed = new Set<string>();
 	let release = new Map<string, () => void>();
 	/** Each message given to a running turn, and whose launch that turn's session held. */
 	let steered: Array<{ prompt: string; person: string | undefined }> = [];
@@ -164,13 +165,20 @@ async function room(
 			let { session, prompt, model } = turn.message;
 			let launch = grants.get(session)?.launch;
 			ran.push({ prompt, person: launch && made.person.get(launch), ...(model ? { model } : {}) });
+			// The link drops before the client takes the turn in: it never had it.
+			if (prompt.endsWith("(lost)")) {
+				void client.detach();
+				return new Promise<void>(() => {});
+			}
 			// As a client with `turn-launches` names the model that ran: the one named, else its own.
 			turn.emit({ type: "stream-start", modelId: model ?? "github-copilot/gpt-6.1-sol" });
-			// A machine that had the prompt, whose model then failed.
-			if (prompt.endsWith("(fail)")) {
+			// A machine that had the prompt, whose model then failed: the first time only, for `(once)`.
+			if (prompt.endsWith("(fail)") || prompt.endsWith("(once)") && !failed.has(prompt)) {
+				failed.add(prompt);
 				turn.end("failed", "The model is overloaded.");
 				return;
 			}
+
 			if (prompt.endsWith("(hold)")) {
 				held.add(prompt);
 				await new Promise<void>(resolve => release.set(prompt, resolve));
@@ -237,6 +245,7 @@ async function room(
 		...made,
 		context,
 		ran,
+		sockets,
 		send,
 		idle,
 		said,
@@ -469,6 +478,48 @@ test("a turn the machine was sent, which then fails, gives nothing back: the mac
 	expect(r.context.chat.entries.at(-1)?.turnFailure).toBeDefined();
 	expect(r.ran.at(-1)?.prompt).toContain("Keep the budget in mind");
 	expect(r.context.chat.backscroll).toEqual([]);
+});
+
+test("a turn whose link drops before the machine took it in gives back what the room said: the socket taking it is not the machine having it", async () => {
+	let r = await room();
+	await r.send("member", "@chopin draft the rollout");
+	await r.idle();
+	r.context.chat.backscroll.push({ handle: "rival", text: "Keep the budget in mind" });
+	await r.send("member", "@chopin and the rollback (lost)");
+	await r.idle();
+	expect(r.context.chat.entries.at(-1)?.turnFailure).toBeDefined();
+	expect(r.ran.at(-1)?.prompt).toContain("Keep the budget in mind");
+	expect(r.context.chat.backscroll.map(said => said.text)).toEqual(["Keep the budget in mind"]);
+});
+
+test("a Retry is given again, once, what the room said that its failed attempt took, on the session it rewinds", async () => {
+	let r = await room();
+	await r.send("member", "@chopin draft the rollout");
+	await r.idle();
+	r.context.chat.backscroll.push({ handle: "rival", text: "Keep the budget in mind" });
+	let requestId = crypto.randomUUID();
+	await r.send("member", "@chopin and the rollback (once)", { requestId });
+	await r.idle();
+	expect(r.context.chat.entries.at(-1)?.turnFailure).toBeDefined();
+	expect(r.context.chat.backscroll).toEqual([]);
+	let attempts = r.ran.length;
+	await Chat.retry(r.context, r.sockets.member, {
+		kind: "chat:retry",
+		rid: crypto.randomUUID(),
+		ts: 0,
+		message: requestId,
+	} as never);
+	await r.idle();
+	expect(r.ran).toHaveLength(attempts + 1);
+	let retried = r.ran.at(-1)!.prompt;
+	expect(retried.match(/Keep the budget in mind/g)).toHaveLength(1);
+	expect(r.context.chat.entries.at(-1)?.turnFailure).toBeUndefined();
+	// Another message's turn takes only what was said since.
+	r.context.chat.backscroll.push({ handle: "rival", text: "And the rollback window" });
+	await r.send("member", "@chopin and the timeline");
+	await r.idle();
+	expect(r.ran.at(-1)!.prompt).not.toContain("Keep the budget in mind");
+	expect(r.ran.at(-1)!.prompt).toContain("And the rollback window");
 });
 
 test("on a machine whose Planner predates per-turn launches, another member's turn is refused in their name and never runs on the owner's account", async () => {
