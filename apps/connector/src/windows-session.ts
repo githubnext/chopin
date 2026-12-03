@@ -633,9 +633,11 @@ export async function sweepSessions(options: {
 				if (await holds({ pid: record.owner, processStart: record.ownerStart }, probe)) continue;
 				// Its account, unless it is gone: Windows may give a deleted account's name, and so
 				// its id, to an account it makes later, which has a SID of its own.
-				let account = users.find(user =>
-					user.name === record.agentUserName && user.sid === record.agentUserSid
-				);
+				let account = record.agentUserSid === undefined
+					? undefined
+					: users.find(user =>
+						user.name === record.agentUserName && user.sid === record.agentUserSid
+					);
 				if (account && record.sandboxId) {
 					// One Windows didn't end keeps its record, for the next sweep.
 					if (!await end(record.sandboxId)) continue;

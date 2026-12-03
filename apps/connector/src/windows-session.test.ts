@@ -578,6 +578,19 @@ test("an account Windows made again with a dead chopin's account's name is never
 	expect(ended).toEqual([]);
 	expect([...wxc.accounts]).toEqual([live.agentUserName]);
 	expect(sessionRecords(base).map(record => record.id)).toEqual([live.id]);
+	// Nor for a record that doesn't say which account it was, whatever Windows says of the name.
+	let { agentUserSid: _sid, ...sidless } = JSON.parse(deadRecord) as SessionRecord;
+	writeFileSync(join(base, "windows", "sessions", `${gone.id}.json`), JSON.stringify(sidless));
+	expect(
+		await sweepSessions({
+			state: base,
+			run: wxc.run,
+			probe: probe(),
+			agentUsers: async () => [{ name: live.agentUserName, registrationId: appIdFor(base) }],
+		}),
+	).toEqual([]);
+	expect([...wxc.accounts]).toEqual([live.agentUserName]);
+	expect(sessionRecords(base).map(record => record.id)).toEqual([live.id]);
 });
 
 test("a session a live chopin makes while a sweep runs is never ended by it", async () => {
