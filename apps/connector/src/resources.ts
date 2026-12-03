@@ -21,7 +21,6 @@ import {
 } from "@chopin/protocol/connector";
 import { NVX_RELEASE } from "./nvx";
 import { CONNECTOR_CGROUP, UNIT } from "./service";
-import { type PoolJob, poolJob } from "./windows-host";
 
 /**
  * A machine's resources, as Docker Desktop shares its VM: its owner sets a CPU limit and a memory
@@ -594,31 +593,6 @@ export function cgroupCap(
 				return undefined;
 			}
 		},
-	};
-}
-
-/**
- * The pool as one Windows Job object, which each launch's `nvx.exe` is put in before its own (see
- * `killJob`), with a hard cap on its share of the processors' cycles. It holds no memory limit, and
- * what its agents use isn't read, until what a job counts of an OpenVMM's guest memory is checked
- * on real Windows: the pool lets launches in by the host's memory available instead.
- */
-export function jobCap(
-	host: Pick<HostSize, "processors">,
-	job: PoolJob | undefined = poolJob(),
-): PoolCap | NoCap {
-	if (!job) return { reason: "job-failed" };
-	return {
-		cpu: true,
-		noMemory: "windows-memory-unverified",
-		join: { adopt: pid => job.adopt(pid) },
-		set(_memoryBytes, cpus) {
-			let rate = cpus === undefined
-				? undefined
-				: Math.min(10_000, Math.max(1, Math.ceil(cpus * 10_000 / host.processors)));
-			if (!job.limit(rate)) throw new Error("the job object refused its CPU limit");
-		},
-		used: () => undefined,
 	};
 }
 

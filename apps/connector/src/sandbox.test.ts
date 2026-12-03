@@ -122,11 +122,11 @@ test("a launch that never starts leaves nothing of its environment, its tokens, 
 			uuid: "0".repeat(8) + "-0000-0000-0000-" + "0".repeat(12),
 		},
 	};
-	// As on Windows when its kill-on-close job object can't be made.
+	// A start that is refused, as one of a launch the sandbox can't give a microVM.
 	let refuse = () => {
-		throw new SandboxRefused("Not run: Windows couldn't make the job that ends this microVM.");
+		throw new SandboxRefused("Not run: this launch can't have a microVM.");
 	};
-	expect(() => startVm(spec, { artifacts, hypervisor: "whp" }, base, "pipe", { start: refuse }))
+	expect(() => startVm(spec, { artifacts, hypervisor: "kvm" }, base, "pipe", { start: refuse }))
 		.toThrow(SandboxRefused);
 	expect(readdirSync(join(base, "nvx", "launches"))).toEqual([]);
 });
