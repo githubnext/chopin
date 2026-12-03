@@ -30,9 +30,9 @@ import {
 	NVX_RELEASE,
 	type VmSpec,
 } from "./nvx";
-import { clearLeftovers, takeLock, tryLock } from "./file-lock";
+import { clearLeftovers, holdLock, takeLock, tryLock, writeWhole } from "./file-lock";
 import { HOST_NAME } from "./sandbox-policy";
-import { processStart, type StartProbe } from "./workspace";
+import { holds, processStart, type StartProbe } from "./workspace";
 
 /** The Node.js every image runs its agent on: the 24 line, pinned by version and SHA-256. */
 export const NODE_RELEASE = {
@@ -545,6 +545,7 @@ export async function imageStore(
 		group.programs.push(program);
 		groups.set(key, group);
 	}
+	await lease(options.base, groups.keys(), options.probe ?? processStart());
 	let keyOf = new Map(
 		[...groups].flatMap(([key, group]) => group.programs.map(program => [program, key] as const)),
 	);
@@ -848,13 +849,85 @@ export function vmBuilder(options: {
 	};
 }
 
+/** The leases this process holds, by state directory: their files' names, and the keys they name. */
+const leases = new Map<string, { name: string; keys: Set<string> }>();
+
+/** The folder of the leases, by which chopins say which images they use, and the lock they take. */
+function leasesOf(base: string) {
+	let folder = join(base, "images", "leases");
+	return { folder, lock: join(folder, "lock") };
+}
+
 /**
- * Removes images and unfinished builds that no recipe's key in `keep` names, and of those it does,
- * every layer but the one its record names and every build left unfinished. A key's files are
- * removed only while this chopin holds its lock: a key another chopin holds the lock of now, or is
- * taking that lock over, is left alone (an image it is building or checking, beside this one). A
- * lock and the files of those taking it go only as `file-lock.ts` lets them: the lock as it is let
- * go, guards once their lock is gone, and a waiting chopin's file once that chopin is.
+ * Says, in `<base>/images/leases/`, that this process uses the images of `keys`, so a chopin pruning
+ * keeps them while it runs (see `pruneImages`). Written under the leases' lock, which pruning holds
+ * throughout: a key leased before a prune reads the leases is kept, and one leased after finds what
+ * the prune removed gone, and builds it again.
+ */
+async function lease(base: string, keys: Iterable<string>, probe: StartProbe) {
+	let mine = leases.get(base)
+		?? { name: `${process.pid}-${randomBytes(4).toString("hex")}.json`, keys: new Set<string>() };
+	leases.set(base, mine);
+	let added = [...keys].filter(key => !mine.keys.has(key));
+	if (!added.length) return;
+	let { folder, lock } = leasesOf(base);
+	await holdLock(lock, { probe }, async () => {
+		for (let key of added) mine.keys.add(key);
+		let start = (await probe(process.pid).catch(() => undefined))?.id;
+		let file = join(folder, mine.name);
+		writeWhole(
+			`${file}.tmp`,
+			JSON.stringify({
+				pid: process.pid,
+				...start === undefined ? {} : { processStart: start },
+				keys: [...mine.keys],
+			}),
+		);
+		await rename(`${file}.tmp`, file);
+	});
+}
+
+/**
+ * The keys the chopins still running lease, removing the leases of those gone; undefined when a lease
+ * can't be read now, as it may name any key. A lease naming this process that it doesn't hold is
+ * one an earlier process with its number left.
+ */
+async function leased(base: string, probe: StartProbe) {
+	let { folder } = leasesOf(base);
+	let ours = new Set([...leases.values()].map(lease => lease.name));
+	let used = new Set<string>();
+	for (let name of await readdir(folder).catch(() => [])) {
+		if (!name.endsWith(".json")) continue;
+		let text = await readFile(join(folder, name), "utf8").catch(() => undefined);
+		if (text === undefined) return undefined;
+		let held: { pid?: unknown; keys?: unknown };
+		try {
+			held = JSON.parse(text);
+		} catch {
+			// Written whole and renamed into place: one that doesn't parse was never a lease.
+			held = {};
+		}
+		let live = Number.isSafeInteger(held.pid) && (held.pid as number) > 0
+			&& Array.isArray(held.keys) && (held.pid === process.pid
+				? ours.has(name)
+				: await holds(held, pid => probe(pid).catch(() => undefined)));
+		if (!live) {
+			await rm(join(folder, name), { force: true }).catch(() => {});
+			continue;
+		}
+		for (let key of held.keys as unknown[]) if (typeof key === "string") used.add(key);
+	}
+	return used;
+}
+
+/**
+ * Removes images and unfinished builds that no recipe's key in `keep` names, nor any key another
+ * chopin still running leases (see `lease`), and of those it does, every layer but the one its
+ * record names and every build left unfinished. A key's files are removed only while this chopin
+ * holds its lock: a key another chopin holds the lock of now, or is taking that lock over, is left
+ * alone (an image it is building or checking, beside this one). A lock and the files of those taking
+ * it go only as `file-lock.ts` lets them: the lock as it is let go, guards once their lock is gone,
+ * and a waiting chopin's file once that chopin is. Nothing is removed while a lease can't be read.
  */
 export async function pruneImages(
 	base: string,
@@ -862,39 +935,41 @@ export async function pruneImages(
 	probe: StartProbe = processStart(),
 ) {
 	let folder = join(base, "images");
-	let names: string[];
-	try {
-		names = await readdir(folder);
-	} catch {
-		return;
-	}
-	let kept = new Set<string>();
-	for (let key of keep) {
-		let record = await readFile(join(folder, `${key}.json`), "utf8").catch(() => undefined);
-		kept.add(`${key}.json`);
-		try {
-			kept.add(layerName(key, JSON.parse(record ?? "")));
-		} catch { /* No record: nothing of it is kept. */ }
-	}
-	let keys = new Map<string, string[]>();
-	for (let name of names) {
-		if (name === "cache" || kept.has(name)) continue;
-		let key = name.split(".")[0]!;
-		keys.set(key, [...keys.get(key) ?? [], name]);
-	}
-	for (let [key, files] of keys) {
-		let lock = join(folder, `${key}.lock`);
-		let release = await tryLock(lock, probe);
-		if (!release) continue;
-		try {
-			await clearLeftovers(lock, probe);
-			for (let name of files) {
-				if (name.startsWith(`${key}.lock`)) continue;
-				// A layer a microVM of another chopin still runs may not go yet on Windows: it goes later.
-				await rm(join(folder, name), { recursive: true, force: true }).catch(() => {});
-			}
-		} finally {
-			await release();
+	if (!await stat(folder).then(() => true, () => false)) return;
+	await holdLock(leasesOf(base).lock, { probe }, async () => {
+		let used = await leased(base, probe);
+		if (!used) return;
+		let names = await readdir(folder);
+		let kept = new Set<string>();
+		for (let key of [...keep, ...used]) {
+			let record = await readFile(join(folder, `${key}.json`), "utf8").catch(() => undefined);
+			kept.add(`${key}.json`);
+			try {
+				kept.add(layerName(key, JSON.parse(record ?? "")));
+			} catch { /* No record: nothing of it is kept. */ }
 		}
-	}
+		let keys = new Map<string, string[]>();
+		for (let name of names) {
+			if (name === "cache" || name === "leases" || kept.has(name)) continue;
+			let key = name.split(".")[0]!;
+			keys.set(key, [...keys.get(key) ?? [], name]);
+		}
+		for (let [key, files] of keys) {
+			let lock = join(folder, `${key}.lock`);
+			let release = await tryLock(lock, probe);
+			if (!release) continue;
+			try {
+				await clearLeftovers(lock, probe);
+				// The record first: an image whose record is there always has its layer.
+				let record = `${key}.json`;
+				for (let name of [...files].sort((a, b) => Number(b === record) - Number(a === record))) {
+					if (name.startsWith(`${key}.lock`)) continue;
+					// A layer a microVM of another chopin still runs may not go yet on Windows: it goes later.
+					await rm(join(folder, name), { recursive: true, force: true }).catch(() => {});
+				}
+			} finally {
+				await release();
+			}
+		}
+	});
 }

@@ -102,7 +102,7 @@ Each image recipe combines:
   - **Custom agents or Planners:** `--install` and `--planner-install` commands, plus hashed files from `--install-from`.
 - A matching user/group entry (`uid:gid`) and system `/etc/gitconfig` with `safe.directory = *`.
 
-Once unpacked, image files under `/opt/chopin` are built with `umask 022` (read-only to the agent), while `/work` and `/home/agent` remain writable (`1777`). The image key is the SHA-256 of all inputs; identical agent and Planner recipes share one image, and unused images are pruned on connector start.
+Once unpacked, image files under `/opt/chopin` are built with `umask 022` (read-only to the agent), while `/work` and `/home/agent` remain writable (`1777`). The image key is the SHA-256 of all inputs; identical agent and Planner recipes share one image, and unused images are pruned on connector start. An image another running `chopin` on the same state directory uses is kept: each one lists the keys it uses in a lease under `<base>/images/leases/`, and pruning ignores the leases of processes that have exited.
 
 ### When images are built
 
