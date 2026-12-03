@@ -116,7 +116,7 @@ const CASES: Array<{
 		name: "this machine can't run microVMs",
 		run: () => connect({ kvm: "denied" }),
 		says: [
-			"This machine can't run Chopin's work: Chopin runs each agent in its own microVM",
+			"This machine can't run Chopin's work: Chopin runs each agent apart, which needs Linux on x86_64",
 			"Your user can't read and write /dev/kvm.",
 			"Fix: sudo usermod -aG kvm $USER",
 		],

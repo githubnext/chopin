@@ -1,0 +1,108 @@
+# Agents in Windows sessions
+
+On a Windows machine, `chopin` runs every Planner, build and coding agent in a Windows session of its
+own. Each launch gets its own Windows account, desktop and network, which go when it ends. A Windows
+machine never runs microVMs; a Linux machine runs [NVX microVMs](nvx-sandbox.md).
+
+The sessions are Windows isolation sessions, which `chopin` makes with Microsoft eXecution Container
+(MXC). The code is `apps/connector/src/windows-sandbox.ts`, behind the same `Sandbox.spawn` every
+launch goes through.
+
+## What a launch gets
+
+- **Its own account and desktop.** Windows makes an agent account for the launch and deletes it at
+  the end. The launch's programs run in that account's own session, so computer use works on a
+  desktop of its own: agent-desktop reads its UI tree and takes its screenshots. Nothing of the
+  person's desktop, clipboard or windows is in reach.
+- **Its own folder.** `C:\ProgramData\chopin-<id>\launches\<session>` holds its temporary files, its
+  tools' homes and its repository clone. `chopin` makes it with access for only its own user,
+  SYSTEM and administrators, in the same step that creates it. Then it lends the launch's account each
+  folder inside that the launch uses, one by one, so the launch can never swap one of them for a link.
+  Nothing the launch makes there can shut `chopin` out: an owner may change what it makes, but never
+  who can reach it.
+- **Its repository, made in its session.** The launch's own git clones its repository, from a
+  read-only view of the repository's source, before its program starts. A relaunched Planner checks
+  out its branch the same way. The host never runs git in a folder a launch writes, and never follows
+  a path there.
+- **The Planner's clone, kept.** A Planner's repository lives in
+  `C:\ProgramData\chopin-<id>\planners\<id>` and outlives each launch, as its disk does on Linux. That
+  folder is given once to a local group of that Planner's own. Each of its launches joins the group
+  before its session signs in and leaves it at the end. Starting a Planner afresh (its reset) empties
+  the folder and drops the group. Forgetting the Planner removes both the next time `chopin` starts.
+- **The person's checkout, read-only and live.** A Planner reads the person's own checkout,
+  uncommitted files included, the way a Linux Planner reads its read-only share.
+  `chopin-checkout-projection`, running as the person, shows the checkout inside the launch's folder
+  with Windows' Projected File System.
+  - Edits, new and deleted files, atomic saves and folder renames show on the launch's next read.
+  - The launch can't write there.
+  - A link that leads out of the checkout isn't shown.
+  - The checkout's own permissions never change.
+- **Only the helper hears it.** Before `chopin` sends the session helper anything, it checks who
+  serves the helper's pipe: the helper's service, run by the service manager as LocalSystem from
+  `C:\Program Files\Chopin`, on a pipe LocalSystem owns. A pipe anyone else makes under that name,
+  as another user could while the helper restarts, is sent nothing, and `chopin` says so.
+- **Its own network.** The session helper (`apps/session-helper`) gives each session a network
+  compartment of its own. The only way out of it is `chopin`'s allow-list proxy, reached through a
+  relay that adds a secret only that launch has. The launch's `localhost` is its own, so a server it
+  starts doesn't clash with the person's or another launch's.
+- **No back doors through the machine's services or desktops.** The helper also closes, to the
+  launch's account alone, the services that would act for it beyond its network: the DNS Client,
+  WinHTTP's auto-proxy service and the print spooler. It closes every other session's desktop too:
+  text input, composition and shell. If the DNS Client restarts, the helper closes it again within
+  milliseconds. A launch that reached it in that moment keeps the connection while it runs, so
+  `chopin` ends it, and its error says why.
+- **Its tools.** Node, Git, the agent and the rest of its program's tools come from a read-only tools
+  directory `chopin` builds for that program. Its program is named the way the tools' `Path` finds
+  it, never by a path on the host.
+- **Folders made before anything else.** Before `chopin` makes, lists or removes anything under
+  `C:\ProgramData\chopin-<id>`, it makes that folder its own. It also makes the launches and
+  Planners folders inside reachable by only its own user, SYSTEM and administrators. It refuses a
+  link or another user's folder in their place.
+
+## What the machine needs
+
+- Windows 11 26H2, build 26300.9550 or later, on x64 or Arm64, where Windows can make isolation
+  sessions. `chopin` asks Windows (`wxc-exec --probe`) as it connects. If it can't, `chopin` runs
+  nothing and says why and how to fix it.
+- `chopin` running in the person's interactive sign-in, where Windows lets it make sessions.
+- The session helper and the checkout projection installed, and Windows' Projected File System
+  feature (`Client-ProjFS`) turned on. All three need an administrator, once.
+- MXC itself, which `chopin` installs on its first start. It downloads the `@microsoft/mxc-sdk`
+  package its release pins (`MXC_RELEASE` in `apps/connector/src/windows-mxc.ts`), checks the
+  package's SHA-256 and its `wxc-exec.exe`'s, and keeps it in `<base>\mxc\<version>`.
+
+## When a launch ends, or `chopin` dies
+
+A launch ends in the order Windows needs:
+
+1. Its session stops. A session that never started runs nothing, so it isn't stopped.
+2. The helper takes back its network and its group memberships.
+3. Windows deletes its account.
+4. Its view of the person's checkout stops, and its folder goes.
+
+If Windows won't stop a session, `chopin` says so. The session may still be running, so it keeps its
+network, its closed services and its account. `chopin` lets go of everything else, and the next
+start's sweep ends the session. If Windows stops a session but won't delete it, `chopin` says so
+and lets go of everything else. In both cases the session keeps its folder until `chopin` next
+starts.
+
+Sessions outlive a `chopin` that dies: the agent account and its programs keep running. So each
+start of `chopin` sweeps before it starts anything:
+
+1. It ends the sessions a dead `chopin` left, which its records and Windows' own list of agent
+   accounts name.
+2. It asks the helper to take back what those sessions held.
+3. It removes their folders, but only those whose session is gone. Another `chopin` sharing the state
+   folder, and a session Windows wouldn't end, keep theirs.
+4. It removes the folders and groups of Planners whose disks are gone.
+
+A launch a dead `chopin` left keeps what its account was given on folders outside its own, such as
+its agent home. Once the sweep deletes that account, those entries name an account that no longer
+exists. Windows never gives its SID to another account, so they let no one in.
+
+A Planner's group is different while it still exists. A launch a dead `chopin` left, not yet swept,
+keeps the group in its sign-in token even after the group is deleted. So when a Planner starts
+afresh or is forgotten, `chopin` first takes back everything its group was given, outside the
+Planner's folder too, and only then deletes the group.
+
+A view of the person's checkout never outlives `chopin`: its program ends when `chopin` does.

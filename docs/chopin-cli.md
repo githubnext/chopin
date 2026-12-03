@@ -24,7 +24,7 @@ In Chopin, open **Machines** and click **Add machine**. You have two options:
 
 Copy the generated command and run it from any folder on that machine. The command downloads and installs `chopin`, then immediately runs `chopin connect`. If installation fails, it stops and prints why without running anything further.
 
-Your machine needs **Linux or Windows on x86_64 with hardware virtualization** (KVM or MSHV on Linux, or Windows Hypervisor Platform on Windows). You do not need to install or sign in to a coding agent on the host machine because `chopin` runs every agent, Planner, and build inside its own isolated lightweight Linux virtual machine (an NVX microVM). Windows works as a host, but Windows guests are not supported: builds cannot run or test Windows desktop apps or anything that needs Windows inside the microVM (official Windows guest support may come later). See [Coding agents](#coding-agents) and [Sandbox](#sandbox). macOS and Arm machines can install `chopin`, but they cannot run Chopin jobs. Your server may also display custom [setup agents](self-hosting.md#setup-agents) with their own install steps.
+Your machine needs **Linux on x86_64 with hardware virtualization** (KVM or MSHV), or **Windows 11 26H2 or later**. You do not need to install or sign in to a coding agent on the host machine because `chopin` runs every agent, Planner, and build apart: on Linux, inside its own lightweight Linux virtual machine (an NVX microVM); on Windows, in a Windows session of its own, with its own account, desktop and network (see [Agents in Windows sessions](windows-sessions.md)). See [Coding agents](#coding-agents) and [Sandbox](#sandbox). A Mac, and Linux on Arm, can install `chopin`, but they cannot run Chopin jobs. Your server may also display custom [setup agents](self-hosting.md#setup-agents) with their own install steps.
 
 ### Local
 
@@ -205,7 +205,7 @@ chopin service install
 OS service notes:
 
 - **Linux:** Installs a `systemd` user service and enables user lingering so it runs after logout (never run `chopin` with `sudo`; if lingering requires an admin, `chopin` prints the `sudo loginctl enable-linger` command).
-- **Windows:** Installs a Task Scheduler task (runs while signed in; see [Start the Windows task at boot](chopin-cli-reference.md#start-the-windows-task-at-boot) for unattended boot startup).
+- **Windows:** Installs a Task Scheduler task that runs while you are signed in, which it must (see [The Windows task runs in your sign-in](chopin-cli-reference.md#the-windows-task-runs-in-your-sign-in)).
 - **macOS:** Not supported for running microVMs (`chopin` refuses to pair or connect on macOS; `chopin service uninstall` can still remove a legacy LaunchAgent).
 
 ## Check on it
@@ -308,14 +308,14 @@ Because runs execute inside microVMs, no extra worktree folders or leftover temp
 
 ## Sandbox
 
-`chopin connect` runs every coding agent and Planner command inside its own lightweight Linux virtual machine (an [NVX](https://github.com/microsoft/nvx) microVM) using your system's hardware hypervisor (KVM on Linux, Windows Hypervisor Platform on Windows). A mistaken or malicious prompt in a document can touch only what that single microVM was explicitly given. Your home folder, SSH keys, other checkouts, and personal agent logins are never mounted inside it. See [Agents in NVX microVMs](nvx-sandbox.md) for the full architecture.
+On Linux, `chopin connect` runs every coding agent and Planner command inside its own lightweight Linux virtual machine (an [NVX](https://github.com/microsoft/nvx) microVM) using your system's hardware hypervisor (KVM or MSHV). A mistaken or malicious prompt in a document can touch only what that single microVM was explicitly given. Your home folder, SSH keys, other checkouts, and personal agent logins are never mounted inside it. See [Agents in NVX microVMs](nvx-sandbox.md) for the full architecture. On Windows, each runs in a Windows session of its own instead: see [Agents in Windows sessions](windows-sessions.md).
 
-MicroVMs are mandatory. If your machine cannot run them (macOS, Arm, or missing hypervisor permissions), `chopin` refuses to pair or connect and prints the exact fix:
+Running agents apart is mandatory: in microVMs on Linux, in Windows sessions on Windows. If your machine can do neither (macOS, Linux on Arm, a Windows older than Windows 11 26H2, or missing hypervisor permissions), `chopin` refuses to pair or connect and prints the exact fix:
 
 ```text
-This machine can't run Chopin's work: Chopin runs each agent in its own microVM,
-which needs Linux or Windows on x86_64 with hardware virtualization. Your user can't
-read and write /dev/kvm.
+This machine can't run Chopin's work: Chopin runs each agent apart, which needs
+Linux on x86_64 with hardware virtualization, or Windows 11 26H2 or later. Your user
+can't read and write /dev/kvm.
 Fix: sudo usermod -aG kvm $USER, then log out and back in (for the chopin service,
 restart the machine). Or have an administrator add a udev rule, such as
 KERNEL=="kvm", GROUP="kvm", MODE="0660", RUN+="/usr/bin/setfacl -m u:<user>:rw /dev/kvm"
@@ -324,7 +324,7 @@ KERNEL=="kvm", GROUP="kvm", MODE="0660", RUN+="/usr/bin/setfacl -m u:<user>:rw /
 
 `chopin status` and the **Machines** page show the active virtualization engine (`NVX on KVM`) or the reason and fix if unavailable. If hypervisor access is lost while connected, `chopin` disconnects, reports why, and reconnects automatically once access returns (checking every 30 seconds).
 
-The first `chopin connect` downloads NVX (about 275 MB on Linux, 150 MB on Windows, SHA-256 verified) and builds your agent and Planner microVM images once (taking a minute or two). After that, microVMs boot in under a second.
+On Linux, the first `chopin connect` downloads NVX (about 275 MB, SHA-256 verified) and builds your agent and Planner microVM images once (taking a minute or two). After that, microVMs boot in under a second.
 
 ### What an agent can and can't do
 
@@ -425,15 +425,15 @@ Key practical implications:
 ### What each system needs
 
 - **Linux host (x86_64):** Read/write access to `/dev/kvm` (or `/dev/mshv` on Microsoft Hypervisor). Add yourself to the `kvm` group with `sudo usermod -aG kvm $USER`, then sign out and back in (reboot so a lingering `systemd` user service picks up the new group; avoid restarting `user@$(id -u).service`, which closes all your active sessions). On cloud VMs, pick an instance type that supports nested virtualization.
-- **Windows host (x86_64):** Turn on Windows Hypervisor Platform (`Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform`, then restart). Windows works as a host for Linux microVMs; see [Agents in NVX microVMs](nvx-sandbox.md#windows) for Windows host details and current verification status.
-- **macOS and Arm hosts:** Cannot run NVX x86_64 microVMs. `chopin` can install there, but refuses to pair or connect.
-- **Guest OS (Linux only):** On every supported host, `chopin` runs every agent, Planner, and build inside an x86_64 Linux microVM. Windows guests are not supported, so builds cannot run or test Windows desktop apps or anything that needs Windows inside the microVM (official Windows guest support may come later).
+- **Windows host:** Windows 11 26H2 or later, on x64 or Arm64. Each agent runs in a Windows session of its own, never a microVM; see [Agents in Windows sessions](windows-sessions.md) for what the machine needs.
+- **macOS, and Linux on Arm:** Can't run Chopin's work. `chopin` can install there, but refuses to pair or connect.
+- **Guest OS:** A Linux machine runs every agent, Planner, and build inside an x86_64 Linux microVM; a Windows machine runs each in a Windows session, on Windows itself.
 
 ### Things to know
 
 - **Package caches:** MicroVMs start without host package caches. Pass `--sandbox-write ~/.npm` (or another cache folder) to share one across runs. Never share a directory writable by other local users.
 - **HTTPS Git only:** Git inside microVMs always uses HTTPS with Chopin's short-lived token (SSH cannot leave the microVM). Local `file://` remotes require `--sandbox-write`.
-- **Machine resources:** Configure **CPU limit**, **Memory limit**, per-kind **Planner** / **build** sizes (**Auto** or Small through 2X-Large), and **Builds at once** on the machine's page in Chopin. On Linux, the background `systemd` service holds all agents together in one cgroup; on Windows, a shared Job object caps CPU together while memory admission checks host RAM. Launches wait up to 10 minutes if the pool lacks ~1 GiB free headroom (and warm spares stop first). See [Machine resources](nvx-sandbox.md#machine-resources).
+- **Machine resources:** Configure **CPU limit**, **Memory limit**, per-kind **Planner** / **build** sizes (**Auto** or Small through 2X-Large), and **Builds at once** on the machine's page in Chopin. On Linux, the background `systemd` service holds all agents together in one cgroup; on Windows, where each agent runs in a Windows session of its own, nothing holds them to the limits together yet, though each is still sized and let in by them. Launches wait up to 10 minutes if the pool lacks ~1 GiB free headroom (and warm spares stop first). See [Machine resources](nvx-sandbox.md#machine-resources).
 - **Busy hosts:** If OpenVMM hits a transient startup failure under heavy load (`failed to set up io-uring`), `chopin` retries up to 3 times automatically before reporting an error.
 - **Credentials in `.git/config`:** Because runs read your checkout's `.git` directory, avoid storing plaintext tokens inside Git remote URLs or `.git` credential files.
 - **Proxy compliance:** `git`, `npm`, `curl`, and Node's `fetch` honor the microVM proxy automatically; tools that ignore `HTTP_PROXY`/`HTTPS_PROXY` cannot reach the network.
@@ -519,30 +519,30 @@ Start by running `chopin status` and inspecting the **Log** file it names. For b
 
 Quick reference by error message:
 
-| Message starts with                                 | What to do                                                                                                                                                       |
-| --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `curl or wget is required`                          | Install `curl` (for example `sudo apt install curl`), then rerun the command.                                                                                    |
-| `could not download`                                | Check your internet connection and proxy settings (`HTTPS_PROXY`), then retry.                                                                                   |
-| `… isn't writable by you`                           | Fix ownership (`sudo chown -R "$(id -un)" "$HOME/.local"`), then retry.                                                                                          |
-| `… is not on your PATH`                             | Add the printed `PATH` line to your shell profile.                                                                                                               |
-| `This machine can't run Chopin's work`              | Follow the printed `Fix:` line (such as joining the `kvm` group), then retry. macOS and Arm machines cannot run Chopin microVMs; use Linux or Windows on x86_64. |
-| `chopin runs … in a microVM of its own`             | Add `--install '<install command>'` (or `--planner-install` for a Planner command), then retry.                                                                  |
-| `… isn't inside a git checkout`                     | Pass a GitHub clone folder to `--checkout`, or omit `--checkout` to clone on demand.                                                                             |
-| `… isn't a github.com repository`                   | Check `git remote -v`; Chopin connects only `github.com` repositories.                                                                                           |
-| `Can't reach Chopin at …`                           | Check `CHOPIN_URL`, network connectivity, and any proxy, then retry.                                                                                             |
-| `Chopin refused the pairing key`                    | Generate a fresh script from **Machines** > **Add machine** > **Cloud** and run it.                                                                              |
-| `… pairing key isn't allowed to use this Chopin`    | Ask your Chopin administrator to add your GitHub user or organization to the allowlist, then generate a new script.                                              |
-| `You can't push to … on GitHub`                     | Ask a repository admin for write access, or drop that `--checkout`.                                                                                              |
-| `This machine has no checkout of …`                 | Your server does not issue GitHub clone tokens; rerun with `--checkout <path>` pointing to a local clone.                                                        |
-| `… speaks connector protocol …`                     | Run the `chopin update` command shown in the message.                                                                                                            |
-| `… didn't answer ACP initialize`                    | The agent failed to start inside its microVM. Check its `--install` commands and printed error line, then retry.                                                 |
-| `The microVM didn't start`                          | Fix the issue named in OpenVMM's log (such as enabling Windows Hypervisor Platform) and retry. `after 3 tries` means the host was overloaded.                    |
-| `Couldn't build …`                                  | The image install command failed. Fix your `--install`, `--planner-install`, or `--install-from` folder and retry.                                               |
-| `… has no …`                                        | Your install command did not put the expected binary on `PATH` inside the image. Fix `--install` or `--planner-install` and retry.                               |
-| `… asks for permission in the terminal`             | Run without `--install-service` and keep the terminal open, or pass your agent's auto-approval flag.                                                             |
-| `This machine is already paired with …`             | Run `chopin unpair` to switch accounts, then pair again.                                                                                                         |
-| `This machine is no longer paired with Chopin`      | Run `chopin pair`, then connect again.                                                                                                                           |
-| `The service has to keep running after you log out` | Have an admin run `sudo loginctl enable-linger "$(id -un)"`, then retry.                                                                                         |
+| Message starts with                                 | What to do                                                                                                                                                              |
+| --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `curl or wget is required`                          | Install `curl` (for example `sudo apt install curl`), then rerun the command.                                                                                           |
+| `could not download`                                | Check your internet connection and proxy settings (`HTTPS_PROXY`), then retry.                                                                                          |
+| `… isn't writable by you`                           | Fix ownership (`sudo chown -R "$(id -un)" "$HOME/.local"`), then retry.                                                                                                 |
+| `… is not on your PATH`                             | Add the printed `PATH` line to your shell profile.                                                                                                                      |
+| `This machine can't run Chopin's work`              | Follow the printed `Fix:` line (such as joining the `kvm` group), then retry. A Mac, and Linux on Arm, can't run Chopin's work; use Linux on x86_64 or Windows 11 26H2. |
+| `chopin runs … in a microVM of its own`             | Add `--install '<install command>'` (or `--planner-install` for a Planner command), then retry.                                                                         |
+| `… isn't inside a git checkout`                     | Pass a GitHub clone folder to `--checkout`, or omit `--checkout` to clone on demand.                                                                                    |
+| `… isn't a github.com repository`                   | Check `git remote -v`; Chopin connects only `github.com` repositories.                                                                                                  |
+| `Can't reach Chopin at …`                           | Check `CHOPIN_URL`, network connectivity, and any proxy, then retry.                                                                                                    |
+| `Chopin refused the pairing key`                    | Generate a fresh script from **Machines** > **Add machine** > **Cloud** and run it.                                                                                     |
+| `… pairing key isn't allowed to use this Chopin`    | Ask your Chopin administrator to add your GitHub user or organization to the allowlist, then generate a new script.                                                     |
+| `You can't push to … on GitHub`                     | Ask a repository admin for write access, or drop that `--checkout`.                                                                                                     |
+| `This machine has no checkout of …`                 | Your server does not issue GitHub clone tokens; rerun with `--checkout <path>` pointing to a local clone.                                                               |
+| `… speaks connector protocol …`                     | Run the `chopin update` command shown in the message.                                                                                                                   |
+| `… didn't answer ACP initialize`                    | The agent failed to start inside its microVM. Check its `--install` commands and printed error line, then retry.                                                        |
+| `The microVM didn't start`                          | Fix the issue named in OpenVMM's log and retry. `after 3 tries` means the host was overloaded.                                                                          |
+| `Couldn't build …`                                  | The image install command failed. Fix your `--install`, `--planner-install`, or `--install-from` folder and retry.                                                      |
+| `… has no …`                                        | Your install command did not put the expected binary on `PATH` inside the image. Fix `--install` or `--planner-install` and retry.                                      |
+| `… asks for permission in the terminal`             | Run without `--install-service` and keep the terminal open, or pass your agent's auto-approval flag.                                                                    |
+| `This machine is already paired with …`             | Run `chopin unpair` to switch accounts, then pair again.                                                                                                                |
+| `This machine is no longer paired with Chopin`      | Run `chopin pair`, then connect again.                                                                                                                                  |
+| `The service has to keep running after you log out` | Have an admin run `sudo loginctl enable-linger "$(id -un)"`, then retry.                                                                                                |
 
 Other common messages:
 
@@ -553,4 +553,4 @@ Other common messages:
 - **"chopin can't reach your systemd user manager."** Run `chopin` inside a real login session for that user, not through `su` or `sudo -u`.
 - **"… is already locked by a running connector."** Only one connector runs per state folder. Stop the other process, or if `chopin status` shows nothing running, delete the `.lock` file named in the error.
 
-For file layouts, version flags, service details, Windows boot tasks, and `chopin status --json` fields, see the [chopin CLI reference](chopin-cli-reference.md).
+For file layouts, version flags, service details, the Windows task, and `chopin status --json` fields, see the [chopin CLI reference](chopin-cli-reference.md).

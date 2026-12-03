@@ -1,0 +1,654 @@
+import { afterEach, expect, test } from "bun:test";
+import { EventEmitter } from "node:events";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, win32 } from "node:path";
+import { PassThrough } from "node:stream";
+import type { Downloader } from "./images";
+import type { ResourcePool } from "./resources";
+import type { Launch, Sandbox } from "./sandbox";
+import type { SessionHelper } from "./windows-helper";
+import { createWindowsSandbox, relocate } from "./windows-sandbox";
+import type { Session, WindowsSessions } from "./windows-session";
+import { windowsChopinRoot, type WindowsToolsStore } from "./windows-tools";
+
+const moves: Array<[string, string]> = [
+	["C:\\chopin-work", "C:\\ProgramData\\chopin-1\\launches\\ab\\work"],
+	["C:\\Users\\ada\\src\\shop", "C:\\ProgramData\\chopin-1\\launches\\ab\\reads\\0"],
+];
+
+test("a launch's command and environment name its folders where the launch has them", () => {
+	expect(relocate("C:\\chopin-work\\shop", moves)).toBe(
+		"C:\\ProgramData\\chopin-1\\launches\\ab\\work\\shop",
+	);
+	expect(relocate("c:/chopin-work/shop/src", moves)).toBe(
+		"C:\\ProgramData\\chopin-1\\launches\\ab\\work\\shop\\src",
+	);
+	expect(relocate("C:\\Users\\ada\\src\\shop", moves)).toBe(
+		"C:\\ProgramData\\chopin-1\\launches\\ab\\reads\\0",
+	);
+	expect(relocate("--cwd=C:\\chopin-work\\shop --checkout C:\\Users\\ada\\src\\shop\\.git", moves))
+		.toBe(
+			"--cwd=C:\\ProgramData\\chopin-1\\launches\\ab\\work\\shop --checkout C:\\ProgramData\\chopin-1\\launches\\ab\\reads\\0\\.git",
+		);
+});
+
+test("a folder whose name only starts the same, and other values, stay as they are", () => {
+	expect(relocate("C:\\Users\\ada\\src\\shopping\\x", moves)).toBe(
+		"C:\\Users\\ada\\src\\shopping\\x",
+	);
+	expect(relocate("C:\\chopin-workers", moves)).toBe("C:\\chopin-workers");
+	expect(relocate("https://github.com/acme/shop.git", moves)).toBe(
+		"https://github.com/acme/shop.git",
+	);
+	expect(relocate("", moves)).toBe("");
+});
+
+type Log = string[];
+
+function fakeSessions(
+	log: Log,
+	ends: {
+		fail?: string;
+		failStop?: string;
+		running?: boolean;
+		/** What a launch's repository's preparing in its session says as it fails. */
+		prepareFails?: string;
+		/** Windows refuses to run the launch's own program at once. */
+		execThrows?: string;
+		/** A launch's repository's preparing never ends, as a hung git would. */
+		prepareHangs?: boolean;
+	} = {},
+) {
+	let made = 0;
+	let alive = new Map<string, () => void>();
+	return {
+		appId: "chopin-0a1b2c3d",
+		async provision() {
+			made++;
+			let session = {
+				id: made.toString(16).padStart(16, "0"),
+				sandboxId: `iso:${made}`,
+				agentUserName: `A${made}-B${made}`,
+				agentUserSid: `S-1-5-21-1-2-3-${1000 + made}`,
+			};
+			log.push(`provision ${session.agentUserName}`);
+			return session;
+		},
+		async start(session: Session) {
+			log.push(`start ${session.agentUserName}`);
+		},
+		exec(
+			session: Session,
+			launch: { command: string[]; cwd: string; env: Record<string, string | undefined> },
+		) {
+			let there = existsSync(launch.cwd.replaceAll("\\", "/"));
+			log.push(`exec ${session.agentUserName} in ${launch.cwd}${there ? "" : " (missing)"}`);
+			log.push(`run ${launch.command.join(" ")}`);
+			let repository = launch.env.CHOPIN_GUEST_REPOSITORY;
+			if (repository) {
+				log.push(`prepare ${repository} from ${launch.env.CHOPIN_GUEST_SOURCE}`);
+				// As the session's git would, unless it fails.
+				if (!ends.prepareFails) mkdirSync(repository.replaceAll("\\", "/"), { recursive: true });
+			} else {
+				log.push(`env CHOPIN_CHECKOUT=${launch.env.CHOPIN_CHECKOUT}`);
+				if (ends.execThrows) throw new Error(ends.execThrows);
+			}
+			let failing = !!repository && !!ends.prepareFails;
+			let child = Object.assign(new EventEmitter(), {
+				stdin: null,
+				stdout: new PassThrough(),
+				stderr: new PassThrough(),
+				pid: 1,
+				exitCode: null as number | null,
+				signalCode: null,
+				kill: () => {
+					log.push(`kill ${launch.command.join(" ")}`);
+					return true;
+				},
+			});
+			let exit = () => {
+				let code = failing ? 1 : 0;
+				if (failing) child.stderr.write(`${ends.prepareFails}\n`);
+				child.exitCode = code;
+				child.emit("exit", code, null);
+				child.stdout.end();
+				child.stderr.end();
+				child.emit("close", code, null);
+			};
+			setTimeout(() => {
+				child.emit("spawn");
+				// One that runs until its session stops, or one that ends at once.
+				if (ends.running && !repository) alive.set(session.agentUserName, exit);
+				else if (!(repository && ends.prepareHangs)) exit();
+			}, 5);
+			return child;
+		},
+		async end(session: Session, stopped?: () => Promise<void>) {
+			log.push(`stop ${session.agentUserName}`);
+			// As the real one: a session Windows won't stop goes no further.
+			if (ends.failStop) throw new Error(ends.failStop);
+			alive.get(session.agentUserName)?.();
+			alive.delete(session.agentUserName);
+			await stopped?.();
+			if (ends.fail) throw new Error(ends.fail);
+			log.push(`deprovision ${session.agentUserName}`);
+		},
+	} as unknown as WindowsSessions;
+}
+
+function fakeHelper(log: Log, ended = new Map<string, string>()): SessionHelper {
+	return {
+		async ended() {
+			return ended;
+		},
+		async attach(request) {
+			log.push(`attach ${request.agentUserName}`);
+			return 2;
+		},
+		async join(request) {
+			log.push(`join ${request.agentUserName} ${request.group}`);
+			return "S-1-5-21-1-2-3-9000";
+		},
+		async drop(group) {
+			log.push(`drop ${group}`);
+		},
+		async detach(agentUserName) {
+			log.push(`detach ${agentUserName}`);
+		},
+		async sweep() {
+			return [];
+		},
+		async status() {
+			return "test";
+		},
+	};
+}
+
+let made: string[] = [];
+let sandboxes: Sandbox[] = [];
+afterEach(async () => {
+	for (let sandbox of sandboxes.splice(0)) await sandbox.close();
+	for (let folder of made.splice(0)) rmSync(folder, { recursive: true, force: true });
+});
+
+/** A sandbox on this machine's temporary folder, every Windows part of it a stand-in that logs. */
+async function sandboxFor(
+	log: Log,
+	options: {
+		fail?: string;
+		failStop?: string;
+		running?: boolean;
+		prepareFails?: string;
+		execThrows?: string;
+		prepareHangs?: boolean;
+		ended?: Map<string, string>;
+		unended?: (what: string, why: string) => void;
+		base?: string;
+		/** Folders whose next lend fails, as one cut short would. */
+		lendFails?: Set<string>;
+	} = {},
+) {
+	let base = options.base ?? mkdtempSync(join(tmpdir(), "chopin-windows-sandbox-"));
+	made.push(base);
+	let directory = join(base, "state");
+	let programData = join(base, "ProgramData");
+	let tools = {
+		ready: async () => new Map(),
+		has: () => true,
+		found: () => undefined,
+		tools: async () => ({ key: "k", root: base, path: [], environment: {}, homes: {} }),
+		keys: () => [],
+	} as unknown as WindowsToolsStore;
+	let sandbox = await createWindowsSandbox({
+		directory,
+		server: "https://chopin.example",
+		recipes: new Map(),
+		pool: { admit: async () => ({ booted() {}, ended() {} }) } as unknown as ResourcePool,
+		wxcExec: "wxc-exec.exe",
+		download: (() => {}) as unknown as Downloader,
+		helper: fakeHelper(log, options.ended),
+		sessions: fakeSessions(log, options),
+		tools,
+		folders: {
+			async own(folder, there) {
+				log.push(`own ${folder}${there ? " (may be there)" : ""}`);
+				if (!there && existsSync(folder)) throw new Error(`${folder} is there already`);
+				mkdirSync(folder, { recursive: true });
+			},
+			async lend(folder, sid, mode) {
+				log.push(`lend ${folder} ${sid} ${mode}`);
+				if (options.lendFails?.delete(folder)) throw new Error(`icacls ${folder} failed`);
+			},
+			async take(folder, sid) {
+				log.push(`take ${folder} ${sid}`);
+			},
+		},
+		checkout: async (folder, at) => {
+			log.push(`project ${folder}`);
+			mkdirSync(at, { recursive: true });
+			return {
+				async stop() {
+					log.push(`unproject ${folder}`);
+					rmSync(at, { recursive: true, force: true });
+				},
+			};
+		},
+		programData,
+		run: async () => ({ code: 0, stdout: "", stderr: "" }),
+		agentUsers: async () => [],
+		probe: async pid => pid === process.pid ? { id: "this chopin", at: 0 } : undefined,
+		...options.unended ? { unended: options.unended } : {},
+	});
+	sandboxes.push(sandbox);
+	let root = windowsChopinRoot(directory, programData);
+	return {
+		sandbox,
+		base,
+		directory,
+		launches: join(root, "launches"),
+		planners: join(root, "planners"),
+	};
+}
+
+function plannerLaunch(base: string, checkout: string): Launch {
+	return {
+		kind: "planner",
+		what: "the Planner of Shop",
+		command: ["atomic", "acp"],
+		cwd: "C:\\chopin-work\\shop",
+		env: { CHOPIN_CHECKOUT: checkout },
+		stdin: "ignore",
+		reads: [checkout],
+		repository: { source: join(checkout, ".git"), path: "C:\\chopin-work\\shop", dissociate: true },
+		own: [join(base, "shop.tokens")],
+		disk: join(base, "shop.disk"),
+	};
+}
+
+function ran(sandbox: Sandbox, launch: Launch) {
+	let spawned = sandbox.spawn(launch);
+	return new Promise<void>(resolve => spawned.once("close", () => resolve()));
+}
+
+test("a Planner's launches join its group before they sign in, and its folder is given to the group once", async () => {
+	let log: Log = [];
+	let { sandbox, base, planners } = await sandboxFor(log);
+	let checkout = join(base, "Users", "ada", "shop");
+	let launch = plannerLaunch(base, checkout);
+	await sandbox.makeDisk!(launch.disk!);
+	await ran(sandbox, launch);
+	await ran(sandbox, launch);
+	for (let account of ["A1-B1", "A2-B2"]) {
+		let at = (line: string) => log.indexOf(line);
+		expect(
+			at(`join ${account} chopin-0a1b2c3d-${readFileSync(launch.disk!, "utf8").trim().slice(-16)}`),
+		)
+			.toBeLessThan(at(`start ${account}`));
+		// Its session stops, then the helper takes back its network and groups, then its account goes,
+		// and only then its view of the person's checkout.
+		expect(at(`stop ${account}`)).toBeLessThan(at(`detach ${account}`));
+		expect(at(`detach ${account}`)).toBeLessThan(at(`deprovision ${account}`));
+	}
+	expect(log.lastIndexOf(`unproject ${checkout}`)).toBeGreaterThan(
+		log.indexOf("deprovision A2-B2"),
+	);
+	let tree = readFileSync(launch.disk!, "utf8").trim();
+	expect(tree.startsWith(planners)).toBe(true);
+	expect(log.filter(line => line === `lend ${tree} S-1-5-21-1-2-3-9000 change`)).toHaveLength(1);
+	expect(log.filter(line => line === `lend ${join(base, "shop.tokens")} S-1-5-21-1-2-3-9000 read`))
+		.toHaveLength(1);
+	// The launch reads the checkout where it is shown to it, and works in the Planner's folder.
+	expect(log).toContain(`exec A1-B1 in ${win32.join(tree, "work", "shop")}`);
+	expect(log.find(line => line.startsWith("env CHOPIN_CHECKOUT="))).toMatch(
+		/launches[\\/]0+1[\\/]reads[\\/]0$/,
+	);
+});
+
+test("a Planner started afresh gets a new folder and group; a forgotten one's go at the next start", async () => {
+	let log: Log = [];
+	let { sandbox, base } = await sandboxFor(log);
+	let launch = plannerLaunch(base, join(base, "shop"));
+	await sandbox.makeDisk!(launch.disk!);
+	await ran(sandbox, launch);
+	let tree = readFileSync(launch.disk!, "utf8").trim();
+	let group = `chopin-0a1b2c3d-${tree.slice(-16)}`;
+	expect(existsSync(tree)).toBe(true);
+	// Its disk made again: what its folder held, and its group, go first.
+	rmSync(launch.disk!);
+	await sandbox.makeDisk!(launch.disk!);
+	expect(log.filter(line => line === `drop ${group}`)).toHaveLength(1);
+	expect(existsSync(tree)).toBe(false);
+	await sandbox.makeDisk!(launch.disk!);
+	expect(log.filter(line => line === `drop ${group}`)).toHaveLength(1);
+	await ran(sandbox, launch);
+	expect(existsSync(tree)).toBe(true);
+	// Its disk gone, as when its Planner is forgotten: the next chopin to start drops both.
+	rmSync(launch.disk!);
+	log.length = 0;
+	await sandboxFor(log, { base });
+	expect(log).toContain(`drop ${group}`);
+	expect(existsSync(tree)).toBe(false);
+});
+
+test("a Planner started afresh, or forgotten, has its group's grants taken back before the group goes", async () => {
+	let log: Log = [];
+	let { sandbox, base } = await sandboxFor(log);
+	let launch = plannerLaunch(base, join(base, "shop"));
+	await sandbox.makeDisk!(launch.disk!);
+	await ran(sandbox, launch);
+	let tree = readFileSync(launch.disk!, "utf8").trim();
+	let group = `chopin-0a1b2c3d-${tree.slice(-16)}`;
+	let tokens = join(base, "shop.tokens");
+	// A launch of it a dead chopin left, not swept yet, still holds the group in its token: what the
+	// group was given outside the Planner's folder is taken from it before the group is deleted.
+	let taken = () => {
+		let at = (line: string) => log.indexOf(line);
+		expect(at(`take ${tokens} S-1-5-21-1-2-3-9000`)).toBeGreaterThan(-1);
+		expect(at(`take ${tree} S-1-5-21-1-2-3-9000`)).toBeGreaterThan(-1);
+		expect(at(`take ${tokens} S-1-5-21-1-2-3-9000`)).toBeLessThan(at(`drop ${group}`));
+	};
+	rmSync(launch.disk!);
+	log.length = 0;
+	await sandbox.makeDisk!(launch.disk!);
+	taken();
+	await ran(sandbox, launch);
+	rmSync(launch.disk!);
+	log.length = 0;
+	await sandboxFor(log, { base });
+	taken();
+});
+
+test("what a Planner's group is given is recorded before it is given, and given again if that was cut short", async () => {
+	for (let afresh of [true, false]) {
+		let log: Log = [];
+		let { base } = await sandboxFor(log);
+		let tokens = join(base, "shop.tokens");
+		let { sandbox } = await sandboxFor(log, { base, lendFails: new Set([tokens]) });
+		let launch = plannerLaunch(base, join(base, "shop"));
+		await sandbox.makeDisk!(launch.disk!);
+		// Cut short, as by a chopin that died giving it.
+		await ran(sandbox, launch);
+		if (afresh) {
+			// Started afresh, the group has it taken back anyway.
+			rmSync(launch.disk!);
+			await sandbox.makeDisk!(launch.disk!);
+			expect(log).toContain(`take ${tokens} S-1-5-21-1-2-3-9000`);
+		} else {
+			// The next launch gives it again.
+			await ran(sandbox, launch);
+			expect(log.filter(line => line === `lend ${tokens} S-1-5-21-1-2-3-9000 read`)).toHaveLength(
+				2,
+			);
+		}
+	}
+});
+
+test("a starting chopin forgets no Planner whose disk another chopin holds, nor one whose record it can't read", async () => {
+	let log: Log = [];
+	let { sandbox, base, planners } = await sandboxFor(log);
+	let launch = plannerLaunch(base, join(base, "shop"));
+	await sandbox.makeDisk!(launch.disk!);
+	await ran(sandbox, launch);
+	let tree = readFileSync(launch.disk!, "utf8").trim();
+	let group = `chopin-0a1b2c3d-${tree.slice(-16)}`;
+	// Another chopin is resetting this Planner: it holds its disk, and has removed it for the moment.
+	rmSync(launch.disk!);
+	writeFileSync(`${launch.disk!}.held`, String(process.ppid));
+	log.length = 0;
+	await sandboxFor(log, { base });
+	expect(log).not.toContain(`drop ${group}`);
+	expect(existsSync(tree)).toBe(true);
+	// Nor one whose record is being written, which can't be read for the moment.
+	rmSync(`${launch.disk!}.held`);
+	writeFileSync(join(planners, `${tree.slice(-16)}.json`), '{"disk":');
+	await sandboxFor(log, { base });
+	expect(log).not.toContain(`drop ${group}`);
+	// Once no chopin holds its disk and its record says the disk is gone, it is forgotten.
+	writeFileSync(
+		join(planners, `${tree.slice(-16)}.json`),
+		JSON.stringify({ disk: launch.disk, granted: [] }),
+	);
+	await sandboxFor(log, { base });
+	expect(log).toContain(`drop ${group}`);
+	expect(existsSync(tree)).toBe(false);
+});
+
+test("a chopin that starts removes only the folders of launches recorded as ended", async () => {
+	let log: Log = [];
+	let { base, directory, launches } = await sandboxFor(log);
+	let gone = join(launches, "00000000000000aa");
+	let live = join(launches, "00000000000000bb");
+	mkdirSync(join(gone, "tmp"), { recursive: true });
+	mkdirSync(join(live, "tmp"), { recursive: true });
+	// The session of `live` belongs to a chopin that still runs, sharing this state directory.
+	mkdirSync(join(directory, "windows", "sessions"), { recursive: true });
+	writeFileSync(
+		join(directory, "windows", "sessions", "00000000000000bb.json"),
+		JSON.stringify({
+			id: "00000000000000bb",
+			owner: process.pid,
+			ownerStart: "this chopin",
+			appId: "x",
+			at: 1,
+		}),
+	);
+	// One it can't remove, as one a process of a session Windows didn't end still holds a file in.
+	let stuck = join(launches, "00000000000000cc", "held");
+	mkdirSync(stuck, { recursive: true });
+	writeFileSync(join(stuck, "file"), "x");
+	chmodSync(stuck, 0o500);
+	try {
+		await sandboxFor(log, { base });
+		expect(existsSync(gone)).toBe(false);
+		expect(existsSync(live)).toBe(true);
+		expect(existsSync(join(stuck, "file"))).toBe(true);
+	} finally {
+		chmodSync(stuck, 0o700);
+	}
+});
+
+test("a chopin that starts keeps the folder of a launch whose record is being rewritten", async () => {
+	let log: Log = [];
+	let { base, directory, launches } = await sandboxFor(log);
+	let live = join(launches, "00000000000000dd");
+	mkdirSync(join(live, "tmp"), { recursive: true });
+	// A sibling chopin is renaming the launch's record over itself, naming its account: for that
+	// moment the record can't be read, but its file is there.
+	mkdirSync(join(directory, "windows", "sessions"), { recursive: true });
+	writeFileSync(join(directory, "windows", "sessions", "00000000000000dd.json"), '{"id":"00000');
+	await sandboxFor(log, { base });
+	expect(existsSync(live)).toBe(true);
+});
+
+test("chopin's folders are made with its access before anything in them is made, listed or removed", async () => {
+	let log: Log = [];
+	let { sandbox, launches, planners } = await sandboxFor(log);
+	expect(log.slice(0, 2)).toEqual([
+		`own ${launches} (may be there)`,
+		`own ${planners} (may be there)`,
+	]);
+	await ran(sandbox, {
+		kind: "build",
+		command: ["node", "-e", "0"],
+		cwd: "C:\\chopin-work",
+		env: {},
+		stdin: "ignore",
+	});
+	// A launch's own folder is made, never found; what it may change in it is lent folder by folder,
+	// so it can never put a link where a folder the connector uses was.
+	let folder = join(launches, "0000000000000001");
+	expect(log).toContain(`own ${folder}`);
+	expect(log.some(line => line.startsWith(`lend ${folder} `))).toBe(false);
+	for (let name of ["tmp", "homes", "work"]) {
+		expect(log).toContain(`lend ${join(folder, name)} S-1-5-21-1-2-3-1001 change`);
+	}
+});
+
+test("the host runs no git for a launch: its session's own makes its repository ready, from a read-only view of its source", async () => {
+	let log: Log = [];
+	let { sandbox, base, launches } = await sandboxFor(log);
+	let checkout = join(base, "Users", "ada", "shop");
+	let launch = plannerLaunch(base, checkout);
+	await sandbox.makeDisk!(launch.disk!);
+	await ran(sandbox, launch);
+	let tree = readFileSync(launch.disk!, "utf8").trim();
+	let folder = join(launches, "0000000000000001");
+	let repository = win32.join(tree, "work", "shop");
+	let at = (line: string) => log.indexOf(line);
+	expect(at(`project ${join(checkout, ".git")}`)).toBeGreaterThan(-1);
+	let prepared = at(`prepare ${repository} from ${join(folder, "source")}`);
+	expect(prepared).toBeGreaterThan(at("start A1-B1"));
+	expect(prepared).toBeLessThan(at(`exec A1-B1 in ${repository}`));
+	expect(log[prepared - 1]).toMatch(/^run node\.exe .*prepare\.cjs$/);
+});
+
+test("a launch whose repository can't be made ready lets go of all it held, saying why", async () => {
+	let log: Log = [];
+	let { sandbox, base, launches } = await sandboxFor(log, {
+		prepareFails: "fatal: repository not found",
+	});
+	let checkout = join(base, "shop");
+	let launch = plannerLaunch(base, checkout);
+	await sandbox.makeDisk!(launch.disk!);
+	let spawned = sandbox.spawn(launch);
+	let said = "";
+	spawned.stderr.on("data", chunk => said += chunk);
+	let code = await new Promise(resolve => spawned.once("close", resolve));
+	expect(code).toBe(1);
+	expect(said).toContain("fatal: repository not found");
+	expect(log).toContain("deprovision A1-B1");
+	expect(log).toContain(`unproject ${checkout}`);
+	expect(existsSync(join(launches, "0000000000000001"))).toBe(false);
+});
+
+test("a launch stopped while its repository is being made ready is let go of at once", async () => {
+	let log: Log = [];
+	let { sandbox, base } = await sandboxFor(log, { prepareHangs: true });
+	let launch = plannerLaunch(base, join(base, "shop"));
+	await sandbox.makeDisk!(launch.disk!);
+	let spawned = sandbox.spawn(launch);
+	let closed = new Promise(resolve => spawned.once("close", resolve));
+	while (!log.some(line => line.startsWith("prepare "))) {
+		await new Promise(resolve => setTimeout(resolve, 5));
+	}
+	spawned.kill("SIGTERM");
+	await closed;
+	await new Promise(resolve => setTimeout(resolve, 20));
+	expect(log).toContain("deprovision A1-B1");
+});
+
+test("a launch whose program Windows won't start lets go of all it held", async () => {
+	let log: Log = [];
+	let { sandbox } = await sandboxFor(log, {
+		execThrows: "The system cannot find the file specified.",
+	});
+	let spawned = sandbox.spawn({
+		kind: "build",
+		command: ["node", "-e", "0"],
+		cwd: "C:\\chopin-work",
+		env: {},
+		stdin: "ignore",
+	});
+	let said = "";
+	spawned.stderr.on("data", chunk => said += chunk);
+	let code = await new Promise(resolve => spawned.once("close", resolve));
+	expect(code).toBe(1);
+	expect(said).toContain("The system cannot find the file specified.");
+	await new Promise(resolve => setTimeout(resolve, 20));
+	expect(log).toContain("deprovision A1-B1");
+});
+
+test("a launch's program runs by the name its tools' PATH has, never the host's path to it", async () => {
+	let log: Log = [];
+	let { sandbox } = await sandboxFor(log);
+	await ran(sandbox, {
+		kind: "build",
+		command: ["C:\\Users\\ada\\AppData\\Roaming\\npm\\atomic.cmd", "acp"],
+		cwd: "C:\\chopin-work",
+		env: {},
+		stdin: "ignore",
+	});
+	expect(log).toContain("run atomic acp");
+});
+
+test("a launch whose session Windows won't stop keeps its network, account and folder for the sweep", async () => {
+	let log: Log = [];
+	let unended: string[] = [];
+	let { sandbox, base, launches } = await sandboxFor(log, {
+		failStop: "Windows couldn't stop the agent's session: 0x8007054F",
+		unended: (what, why) => unended.push(`${what}: ${why}`),
+	});
+	await ran(sandbox, plannerLaunch(base, join(base, "shop")));
+	expect(unended).toEqual([
+		"the Planner of Shop: Windows couldn't stop the agent's session: 0x8007054F",
+	]);
+	// Still running, so its network and denies stay until the sweep ends it.
+	expect(log).not.toContain("detach A1-B1");
+	expect(log).not.toContain("deprovision A1-B1");
+	expect(existsSync(join(launches, "0000000000000001"))).toBe(true);
+});
+
+test("a launch whose session Windows won't end still lets go of the rest, and says so", async () => {
+	let log: Log = [];
+	let unended: string[] = [];
+	let { sandbox, base, launches } = await sandboxFor(log, {
+		fail: "Windows didn't end the session in 60 s",
+		unended: (what, why) => unended.push(`${what}: ${why}`),
+	});
+	let checkout = join(base, "shop");
+	await ran(sandbox, plannerLaunch(base, checkout));
+	expect(unended).toEqual(["the Planner of Shop: Windows didn't end the session in 60 s"]);
+	expect(log).toContain(`unproject ${checkout}`);
+	expect(log).toContain("detach A1-B1");
+	expect(log).not.toContain("deprovision A1-B1");
+	// Its folder, which its session may still hold, waits for the sweep that ends the session.
+	expect(existsSync(join(launches, "0000000000000001"))).toBe(true);
+});
+
+test("a launch with no repository starts in a working directory that is there", async () => {
+	let log: Log = [];
+	let { sandbox, launches } = await sandboxFor(log);
+	await ran(sandbox, {
+		kind: "build",
+		command: ["node", "-e", "0"],
+		cwd: "C:\\chopin-work",
+		env: {},
+		stdin: "ignore",
+	});
+	expect(log).toContain(`exec A1-B1 in ${win32.join(launches, "0000000000000001", "work")}`);
+});
+
+test("a launch the helper found must end is ended, saying why on its stderr", async () => {
+	let log: Log = [];
+	let ended = new Map<string, string>();
+	let { sandbox } = await sandboxFor(log, { running: true, ended });
+	let spawned = sandbox.spawn({
+		kind: "build",
+		command: ["node", "-e", "0"],
+		cwd: "C:\\chopin-work",
+		env: {},
+		stdin: "ignore",
+	});
+	let said = "";
+	spawned.stderr.on("data", chunk => said += chunk);
+	let closed = new Promise<void>(resolve => spawned.once("close", () => resolve()));
+	await new Promise(resolve => spawned.once("workload", resolve));
+	ended.set(
+		"A1-B1",
+		"The machine's DNS service restarted while this launch was starting a lookup.",
+	);
+	await closed;
+	expect(said).toContain(
+		"The machine's DNS service restarted while this launch was starting a lookup.",
+	);
+	expect(log).toContain("deprovision A1-B1");
+}, 10_000);

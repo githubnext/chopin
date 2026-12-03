@@ -1,8 +1,8 @@
 # Agents in NVX microVMs
 
-Every coding agent and Planner process started by the `chopin` CLI on a paired machine runs inside its own lightweight Linux virtual machine (microVM) powered by [NVX](https://github.com/microsoft/nvx) and OpenVMM. That includes Builds, Runs, Retries, investigations, prototypes, cold and spare Planner backends, agent health checks, and agent image builds.
+On a Linux machine, every coding agent and Planner process started by the `chopin` CLI runs inside its own lightweight Linux virtual machine (microVM) powered by [NVX](https://github.com/microsoft/nvx) and OpenVMM. A Windows machine runs each in a Windows session of its own instead, never a microVM: see [Agents in Windows sessions](windows-sessions.md). That includes Builds, Runs, Retries, investigations, prototypes, cold and spare Planner backends, agent health checks, and agent image builds.
 
-**How it works in plain words:** Instead of running agents directly on your OS with a fragile allow/deny filter, `chopin` boots an isolated x86_64 Linux microVM using your machine's hardware virtualization (KVM or MSHV on Linux; Windows Hypervisor Platform on Windows). The microVM can see only the exact folders shared with it and can reach the internet only through `chopin`'s allow-listed HTTP proxy.
+**How it works in plain words:** Instead of running agents directly on your OS with a fragile allow/deny filter, `chopin` boots an isolated x86_64 Linux microVM using your machine's hardware virtualization (KVM or MSHV). The microVM can see only the exact folders shared with it and can reach the internet only through `chopin`'s allow-listed HTTP proxy.
 
 There is no fallback to an unsandboxed mode or an older process sandbox. Machines that cannot run NVX cannot be paired or connected, and `chopin` tells you why before changing anything. For day-to-day CLI setup and usage, see [Use your own machine](chopin-cli.md).
 
@@ -22,19 +22,19 @@ A microVM reverses the security model:
 | Host                         | Requirement                                                                     | Guest          |
 | ---------------------------- | ------------------------------------------------------------------------------- | -------------- |
 | Linux (x86_64)               | Read and write access to `/dev/kvm` (KVM) or `/dev/mshv` (Microsoft Hypervisor) | Linux (x86_64) |
-| Windows (x86_64)             | Windows Hypervisor Platform (WHP) enabled                                       | Linux (x86_64) |
+| Windows                      | Runs no microVMs: see [Agents in Windows sessions](windows-sessions.md)         | None           |
 | macOS, Arm64 hosts, or other | Not supported (refused during `chopin pair` and `chopin connect`)               | None           |
 
-On every supported host, NVX boots x86_64 Linux guests only (and has no macOS hypervisor backend). Windows works as a host, but Windows guests are not supported: builds cannot run or test Windows desktop apps or anything that needs Windows inside the microVM (official Windows guest support may come later). `nvxSupport` (`apps/connector/src/nvx.ts`) checks OS, CPU architecture, and device permissions up front. On Windows x86_64, disabled WHP is detected and reported on the first microVM launch.
+NVX boots x86_64 Linux guests only (and has no macOS hypervisor backend). `nvxSupport` (`apps/connector/src/nvx.ts`) checks OS, CPU architecture, and device permissions up front.
 
 ### Refusing unsupported machines
 
 - **Up-front refusal:** `chopin pair` and `chopin connect` check virtualization support before opening a browser or consuming a pairing key, printing the exact fix:
 
   ```text
-  This machine can't run Chopin's work: Chopin runs each agent in its own microVM,
-  which needs Linux or Windows on x86_64 with hardware virtualization. Your user
-  can't read and write /dev/kvm.
+  This machine can't run Chopin's work: Chopin runs each agent apart, which needs
+  Linux on x86_64 with hardware virtualization, or Windows 11 26H2 or later. Your
+  user can't read and write /dev/kvm.
   Fix: sudo usermod -aG kvm $USER, then log out and back in (for the chopin service,
   restart the machine). Or have an administrator add a udev rule, such as
   KERNEL=="kvm", GROUP="kvm", MODE="0660", RUN+="/usr/bin/setfacl -m u:<user>:rw /dev/kvm"
@@ -43,7 +43,7 @@ On every supported host, NVX boots x86_64 Linux guests only (and has no macOS hy
 
   If you already added yourself to `kvm` after your current login or systemd user session started, `chopin` detects that via `id -G` and tells you to log out and back in (or reboot for the background service) without ever recommending `systemctl restart user@$(id -u)` (which kills all user sessions). `chopin status` displays the same message in its `Agents` row.
 - **Reporting capability to Chopin:** If a previously paired machine can no longer run microVMs, `chopin connect` reports the reason once to `POST /api/connector/capability` so the **Machines** page displays it (`machines.vm_problem`, migration 051) until a valid microVM connection clears it.
-- **Server enforcement (protocol 8):** Chopin servers issue work, Planner credentials, GitHub tokens, MCP tokens, AI launches, and database logins only to protocol 8 connectors that say they run each agent apart: `chopin-connector-sandbox: nvx` (a microVM each) or `windows` (a Windows session each, which no connector reports yet). Older connectors receive `connector-update-required` with the recommended `chopin update` release (at least `0.0.32`), while still allowing pairing and update checks.
+- **Server enforcement (protocol 8):** Chopin servers issue work, Planner credentials, GitHub tokens, MCP tokens, AI launches, and database logins only to protocol 8 connectors that say they run each agent apart: `chopin-connector-sandbox: nvx` (a microVM each) or `windows` (a Windows session each). Older connectors receive `connector-update-required` with the recommended `chopin update` release (at least `0.0.32`), while still allowing pairing and update checks.
 - **Losing access at runtime:** If a machine loses `/dev/kvm` or `/dev/mshv` access while connected (for instance after a desktop logind session change), OpenVMM logs `Permission denied`, the connector reports the failure to Chopin, stops Planners and disconnects once active runs finish, and polls every 30 seconds until access returns before reconnecting automatically.
 
 ## The launch seam
@@ -250,7 +250,7 @@ A machine's agents share one resource pool configured on the machine's **Machine
 How the pool enforces shared caps:
 
 - **Linux (`systemd` user service):** Uses one cgroup v2 exclusively under `chopin`'s own `systemd` user service (`Delegate=yes`, `DelegateSubgroup=connector`)—never dividing any other unit's cgroup, even another delegated one. `chopin` runs in the `connector` subgroup while every agent's `nvx` joins an `agents` subgroup enforcing `memory.max` and `cpu.max` (no `memory.high`, since anonymous guest RAM cannot reclaim without swap). Foreground `chopin connect` sizes each VM individually and reports `not-service`. A service installed by an older `chopin` without `Delegate=yes` reports `old-service`; run `chopin service install` again to enable shared caps.
-- **Windows:** Joins every `nvx.exe` into a shared Job object capping aggregate CPU cycles (memory admission relies on available host RAM, reported as `windows-memory-unverified`).
+- **Windows:** runs no microVMs. Each agent runs in a Windows session of its own, which Windows starts outside the connector's processes, so nothing holds them to the limits together yet: the connector reports `capped=0` with `unsupported-os`, and still sizes and lets in each launch by the limits.
 
 ### Leftover worktrees from older releases
 
@@ -260,18 +260,7 @@ For planned machine-runner stages not yet implemented (automatic idle-gated upda
 
 ## Windows
 
-Key differences on Windows (WHP):
-
-- **POSIX guest paths:** Windows paths (`C:\Users\me\repo`) mount at `/mnt/c/Users/me/repo`, translated automatically across environment variables and arguments.
-- **Permissions and shares:** NTFS shares appear as `0:0` mode `777` and do not support POSIX `chmod` or hard links (`npm install` fails in an NTFS share, which is avoided because repos live inside the guest).
-- **Hidden `.git` directories:** Git for Windows sets the Windows Hidden attribute on `.git`, blocking guest reads inside a shared checkout. Before starting a Planner on Windows, `chopin` clears the Hidden attribute on `.git` (`unhide` in `windows-host.ts`), affecting only File Explorer visibility.
-- **Sparse disks:** NTFS does not grow files sparsely from guest writes, so `chopin` marks Planner disks sparse on the host first (`FSCTL_SET_SPARSE` + `SetEndOfFile`) and formats without discards. Disks grow up to 32 GiB until removed.
-- **Machine resources:** each `nvx.exe` joins the pool's Job object, which holds every agent to the machine's CPU limit together, before its own (see [Machine resources](#machine-resources)). It holds no memory limit yet, and the pool lets launches in by the host's memory available.
-- **Clean termination:** `chopin` wraps each `nvx.exe` inside a Windows Job Object (`killJob`) with a 1-year `nvx` timeout, stops gracefully by closing stdin and waiting for the workload, and closes the job only after the grace period (reporting if OpenVMM still holds memory 10 seconds later).
-- **Temp cleanup:** Leftover `%TEMP%\nvx-sandbox-run-*` folders are retried briefly while OpenVMM closes its log file.
-- **Background service:** Runs via Task Scheduler under the user's account (no Administrator privilege required once WHP is enabled).
-
-Linux/KVM has been validated end to end. On Windows/WHP, image boot, shares, stdio, and `windows-host.test.ts` are verified; full end-to-end Build and Planner runs on a Windows host are the next verification step.
+A Windows machine runs no NVX microVMs: each of its agents runs in a Windows session of its own. See [Agents in Windows sessions](windows-sessions.md).
 
 ### Windows tools directories
 

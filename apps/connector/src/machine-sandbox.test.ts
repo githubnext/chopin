@@ -43,6 +43,27 @@ test("connect says each image it builds, and that the Planner's is built now so 
 	);
 });
 
+test("on Windows, what connect builds is named as tools for Windows sessions, never as an image for microVMs", () => {
+	let [agent, planner] = machineRecipes({
+		command: ["my-agent", "--acp"],
+		install: ["npm install -g my-agent"],
+		plannerCommand: ["my-planner"],
+		plannerInstall: ["npm install -g my-planner"],
+	}).values();
+	expect(buildingWords([agent!], "win32")).toBe(
+		"Building my-agent's tools for its Windows sessions (a minute or two, once).",
+	);
+	expect(buildingWords([planner!], "win32")).toBe(
+		"Building the Planner's tools (my-planner) for its Windows sessions (a minute or two, once, so "
+			+ "the first document's Planner starts at once).",
+	);
+	expect(buildingWords([agent!, planner!], "win32")).toBe(
+		"Building one tools directory for my-agent and the Planner (my-planner), whose installs are the "
+			+ "same, for their Windows sessions (a minute or two, once, so the first document's Planner "
+			+ "starts at once).",
+	);
+});
+
 test("an --install or --planner-install that isn't a whole command is refused before anything is built, naming it and why", () => {
 	expect(() =>
 		machineRecipes({ command: ["my-agent"], install: ["curl -fsSL https://example.com/a.sh |"] })

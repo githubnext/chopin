@@ -85,17 +85,20 @@ export function shellPlace(shell: SetupShell) {
 }
 
 /**
- * What a machine of `system` needs to run Chopin's work, which runs each agent in a microVM of its
- * own: a Mac can't, and Linux or Windows on x86_64 needs its hypervisor. chopin installs a built-in
- * agent there itself; a setup agent's own steps say how it is installed.
+ * What a machine of `system` needs to run Chopin's work, which runs each agent apart: in a microVM
+ * of its own on Linux on x86_64, which needs its hypervisor, or a Windows session of its own on
+ * Windows 11 26H2 or later; a Mac can't. chopin installs a built-in agent there itself; a setup
+ * agent's own steps say how it is installed.
  */
 function platformNeeds(system: SetupSystem, agent: string, installs: boolean): string {
 	return system === "macos"
-		? "A Mac can't run Chopin's work: chopin runs each agent in a microVM of its own, which "
-			+ "needs Linux or Windows on x86_64 with hardware virtualization."
-		: `Needs ${
-			system === "windows" ? "the Windows Hypervisor Platform turned on" : "KVM"
-		}, on x86_64: chopin runs ${agent} in a microVM of its own${
+		? "A Mac can't run Chopin's work: chopin runs each agent apart, which needs Linux on x86_64 "
+			+ "with hardware virtualization, or Windows 11 26H2 or later."
+		: system === "windows"
+		? `Needs Windows 11 26H2 or later: chopin runs ${agent} in a Windows session of its own${
+			installs ? " and installs it there" : ""
+		}.`
+		: `Needs KVM, on x86_64: chopin runs ${agent} in a microVM of its own${
 			installs ? " and installs it there" : ""
 		}.`;
 }

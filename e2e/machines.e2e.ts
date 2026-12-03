@@ -231,13 +231,13 @@ test("your computer: one copied command installs chopin, which pairs only a mach
 	// What the machine needs reads as one line: chopin installs the agent in its microVMs, and a
 	// Mac can't run them.
 	await expect(dialog.locator(".machines-needs")).toHaveText(
-		"A Mac can't run Chopin's work: chopin runs each agent in a microVM of its own, which needs "
-			+ "Linux or Windows on x86_64 with hardware virtualization.",
+		"A Mac can't run Chopin's work: chopin runs each agent apart, which needs Linux on x86_64 "
+			+ "with hardware virtualization, or Windows 11 26H2 or later.",
 	);
 	await dialog.getByRole("button", { name: "Windows", exact: true }).click();
 	await expect(dialog.locator(".machines-needs")).toHaveText(
-		"Needs the Windows Hypervisor Platform turned on, on x86_64: chopin runs GitHub Copilot CLI "
-			+ "in a microVM of its own and installs it there.",
+		"Needs Windows 11 26H2 or later: chopin runs GitHub Copilot CLI in a Windows session of its "
+			+ "own and installs it there.",
 	);
 	await dialog.getByRole("button", { name: "Linux", exact: true }).click();
 	await expect(dialog.locator(".machines-needs")).toHaveText(
@@ -258,7 +258,7 @@ test("your computer: one copied command installs chopin, which pairs only a mach
 		let exited = laptop.run(await command());
 		expect(await exited, laptop.output()).not.toBe(0);
 		expect(laptop.output()).toContain(
-			"This machine can't run Chopin's work: Chopin runs each agent in its own microVM",
+			"This machine can't run Chopin's work: Chopin runs each agent apart, which needs Linux on x86_64",
 		);
 		expect(laptop.output()).not.toMatch(PAIRING_LINK);
 		expect(minted).toEqual([]);
@@ -354,7 +354,7 @@ test("server or VM: a generated script with its single-use key, which pairs only
 		expect(await server.run(command), server.output()).not.toBe(0);
 		expect(server.output()).not.toContain(key!);
 		expect(server.output()).toContain(
-			"This machine can't run Chopin's work: Chopin runs each agent in its own microVM",
+			"This machine can't run Chopin's work: Chopin runs each agent apart, which needs Linux on x86_64",
 		);
 		expect(
 			await page.evaluate(async () =>

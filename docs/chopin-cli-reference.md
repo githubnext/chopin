@@ -102,19 +102,9 @@ On Linux, `chopin service uninstall` leaves systemd user lingering enabled. Turn
 
 Because systemd rejects executable paths that contain quotes or backslashes, copy `chopin` to a plain path like `/usr/local/bin` and install the service from there if your path includes them.
 
-## Start the Windows task at boot
+## The Windows task runs in your sign-in
 
-By default, the Windows scheduled task starts when you sign in. To start it at system boot even before anyone signs in, convert it to a Services-for-User (S4U) task in an Administrator PowerShell window while signed in as that same user:
-
-```powershell
-$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-$name = 'chopin-' + $env:USERNAME   # as `chopin service status` shows it
-Set-ScheduledTask -TaskName $name -TaskPath '\' `
-  -Principal (New-ScheduledTaskPrincipal -UserId $user -LogonType S4U -RunLevel Limited) `
-  -Trigger (New-ScheduledTaskTrigger -AtStartup)
-```
-
-An S4U task cannot access password-protected network shares. Running `chopin service install` later resets the task back to starting at sign-in. If Task Scheduler refuses `restart` or `uninstall` afterward, run those commands as Administrator as well.
+The Windows scheduled task starts when you sign in, and it has to: Windows makes the sessions agents run in (see [Agents in Windows sessions](windows-sessions.md)) only for a program running in an interactive sign-in. A task changed to start at boot, before anyone signs in, or to run whether you are signed in or not, starts no agent. Running `chopin service install` again puts the task back to starting at sign-in.
 
 ## Status JSON
 

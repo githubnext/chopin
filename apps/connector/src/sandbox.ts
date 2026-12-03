@@ -1486,15 +1486,46 @@ export function installedArtifacts(
  * or why it can't, with the fix.
  */
 export function machineReport(host: SupportHost = systemSupportHost()): SandboxReport {
-	let support = nvxSupport(host);
+	let support = machineSupport(host);
 	return support.supported
-		? { engine: "nvx", hypervisor: support.hypervisor }
+		? support.report
 		: { engine: "none", reason: support.reason, ...support.fix ? { fix: support.fix } : {} };
 }
 
-/** Whether this machine can run NVX, or why not; throws `MachineUnsupported` when it can't. */
-export function requireSupport(host: SupportHost = systemSupportHost()) {
+/** What every refusal of a Windows machine that can't run Chopin's work starts with. */
+export const WINDOWS_UNSUPPORTED_LEAD =
+	"This machine can't run Chopin's work: Chopin runs each agent "
+	+ "in a Windows session of its own, which needs Windows 11 26H2 or later.";
+
+/**
+ * Whether this machine can run Chopin's work, and how: on Linux in NVX microVMs, on Windows in a
+ * Windows session of its own for each agent (whether this Windows can make them is asked of it
+ * once its tools are installed, see `openMachineSandbox`).
+ */
+export function machineSupport(
+	host: SupportHost,
+):
+	| { supported: true; report: Exclude<SandboxReport, { engine: "none" }> }
+	| Extract<NvxSupport, { supported: false }>
+{
+	if (host.platform === "win32") {
+		return host.arch === "x64" || host.arch === "arm64"
+			? { supported: true, report: { engine: "windows" } }
+			: {
+				supported: false,
+				lead: WINDOWS_UNSUPPORTED_LEAD,
+				reason: `This machine is ${host.arch}.`,
+			};
+	}
 	let support = nvxSupport(host);
+	return support.supported
+		? { supported: true, report: { engine: "nvx", hypervisor: support.hypervisor } }
+		: support;
+}
+
+/** How this machine runs agents; throws `MachineUnsupported` when it can't. */
+export function requireSupport(host: SupportHost = systemSupportHost()) {
+	let support = machineSupport(host);
 	if (!support.supported) throw new MachineUnsupported(support);
-	return support;
+	return support.report;
 }
