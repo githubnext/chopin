@@ -428,6 +428,10 @@ export function decisionInboxContract(name: string, factory: StorageFactory) {
 					expect({ word, found: keys(await search([word])) }).toEqual({ word, found: [] });
 				}
 				expect(await search(["what"], 50, [])).toEqual([]);
+				// No words lists every settled card the inbox lists a document for, as one every card
+				// matches does.
+				expect(keys(await search([]))).toEqual(keys(all));
+				expect(await search([], 50, [])).toEqual([]);
 
 				let pages: string[] = [];
 				let after: { askedAt: number; cardId: string; channelId: string } | undefined;
@@ -469,13 +473,14 @@ export function decisionInboxContract(name: string, factory: StorageFactory) {
 						),
 					);
 				}
+				let words = ["what"];
 				let search = (
 					limit: number,
 					after?: { askedAt: number; cardId: string; channelId: string },
 				) =>
 					storage.decisionInbox.history({
 						repositoryIds: [repositoryId],
-						words: ["what"],
+						words,
 						limit,
 						...(after ? { after } : {}),
 					});
@@ -489,7 +494,9 @@ export function decisionInboxContract(name: string, factory: StorageFactory) {
 					...order("a"),
 					...order("undated"),
 				]);
-				for (let limit of [1, 2, 5]) {
+				// With a search and with none, as the inbox lists every settled card.
+				for (let [limit, searched] of [[1, ["what"]], [2, []], [5, ["what"]], [5, []]] as const) {
+					words = [...searched];
 					let pages: string[] = [];
 					let after: { askedAt: number; cardId: string; channelId: string } | undefined;
 					while (true) {
@@ -503,7 +510,7 @@ export function decisionInboxContract(name: string, factory: StorageFactory) {
 							channelId: last.channel.id,
 						};
 					}
-					expect({ limit, pages }).toEqual({ limit, pages: all });
+					expect({ limit, words, pages }).toEqual({ limit, words, pages: all });
 				}
 			} finally {
 				await storage.close();

@@ -17,11 +17,14 @@
  * - `POST /api/decisions/<channelId>/<cardId>/answer` takes a `DecisionInboxAnswer` and answers a
  *   `DecisionInboxAnswered`, or a `DecisionInboxRefusal` (400 or 409).
  * - `POST /api/decisions/seen` takes a `DecisionInboxSeen` and answers 204.
- * - `GET /api/decisions/history?q=…[&cursor=…]` answers a `DecisionHistoryPage`: the settled
- *   decisions (answered, discarded, cancelled, expired) of the same documents whose title, first
- *   prompt, answer, project or document holds every word of `q`, newest asked first, a page at a
- *   time. `q` holds at most `DECISION_SEARCH_LIMIT` characters and `DECISION_SEARCH_WORDS` words;
- *   a longer one is refused (400).
+ * - `GET /api/decisions/history[?q=…][&cursor=…]` answers a `DecisionHistoryPage`: the settled
+ *   decisions (answered, discarded, cancelled, expired) of the same documents, newest asked first,
+ *   a page at a time; with `q`, only those whose title, first prompt, answer, project or document
+ *   holds every word of it. `q` holds at most `DECISION_SEARCH_LIMIT` characters and
+ *   `DECISION_SEARCH_WORDS` words; a longer one, or one with no words, is refused (400).
+ * - `GET /api/decisions/history/<channelId>/<cardId>` answers a `DecisionHistoryDetail`: one
+ *   settled decision of those documents, to read, or 404 once it is open again or not readable.
+ *   Nothing answers it: the answer route refuses a settled card (`already-settled`).
  *
  * Reading or answering a card joins no document and starts no Planner. A saved answer reaches the
  * document's Planner as a Save in the document does.
@@ -195,7 +198,7 @@ export type DecisionInboxRefusal =
 	| { ok: false; code: "document-unavailable" }
 	| { ok: false; code: "invalid-answer"; message: string };
 
-/** A settled decision a search found, opened in its document's Decisions view. */
+/** A settled decision, listed under the open ones and opened read-only in the inbox. */
 export type DecisionHistoryCard = {
 	id: string;
 	channelId: string;
@@ -221,17 +224,28 @@ export type DecisionHistoryCard = {
 };
 
 /**
- * Settled decisions a search found, in the open list's order: newest asked first, those with no
- * `askedAt` last, ties by decision id, then document id, both descending.
+ * Settled decisions, or those a search found, in the open list's order: newest asked first, those
+ * with no `askedAt` last, ties by decision id, then document id, both descending.
  */
 export type DecisionHistoryPage = {
 	cards: DecisionHistoryCard[];
-	/** Pass as `cursor`, with the same `q`, for the next page; absent on the last. */
+	/** Pass as `cursor`, with the same `q` or none, for the next page; absent on the last. */
 	next?: string;
 	/** Sidebar repositories GitHub could not be asked about just now; their decisions are left out. */
 	unavailable: string[];
 	/** Sidebar repositories GitHub refused to show the person just now; their decisions are left out. */
 	refused: string[];
+};
+
+/**
+ * One settled decision as its document shows it, to read: the card with its answers, and its
+ * meta, which says who settled it and when.
+ */
+export type DecisionHistoryDetail = {
+	card: DecisionHistoryCard;
+	/** The card's projection; a cancelled card, which its document no longer holds, has no status. */
+	value: DecisionCardValue;
+	meta: Question.CardMeta;
 };
 
 /** Cards the person has seen, each at the generation shown. */

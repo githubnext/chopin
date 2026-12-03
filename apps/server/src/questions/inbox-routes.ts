@@ -1,8 +1,9 @@
 /**
  * The Decisions inbox's HTTP routes (`@chopin/protocol/decision-inbox`): every open decision card
  * across the documents of the projects in a person's sidebar, read and answered without opening
- * a document. Each repository is checked against GitHub on every request, as `/api/navigation`
- * checks it; answering needs what saving in the document needs.
+ * a document, and the settled ones of the same documents, to read. Each repository is checked
+ * against GitHub on every request, as `/api/navigation` checks it; answering needs what saving in
+ * the document needs.
  */
 
 import {
@@ -21,6 +22,7 @@ import { searchWords } from "./decision-search";
 
 import type {
 	DecisionHistoryCard,
+	DecisionHistoryDetail,
 	DecisionHistoryPage,
 	DecisionInboxAnswer,
 	DecisionInboxAnswered,
@@ -43,7 +45,7 @@ import type {
 	DecisionInboxRow,
 	UserProject,
 } from "../storage/model";
-import type { InboxCardState } from "./inbox-card";
+import type { InboxCardState, PastCardState } from "./inbox-card";
 
 const ID_LIMIT = 128;
 const ANSWER_BODY_LIMIT = 256 * 1024;
@@ -68,6 +70,8 @@ export type InboxAnswerOutcome =
 export type DecisionInboxOptions = {
 	/** The card's full state, from its live room or from storage; nothing once it is not open. */
 	readCard: (channelId: string, cardId: string) => Promise<InboxCardState | undefined>;
+	/** A settled card, read as `readCard` reads an open one; nothing while it is open. */
+	readPast: (channelId: string, cardId: string) => Promise<PastCardState | undefined>;
 	/**
 	 * Saves an answer through the document's own server-side path, fenced by `revision`, and hands
 	 * it to the document's Planner as a Save in the document does. It joins no room.
@@ -420,8 +424,9 @@ export function registerDecisionInboxRoutes(
 		try {
 			let session = await auth.sessions.authenticate(request);
 			if (!session) return json({ error: "authentication required" }, 401);
+			// No query lists every settled decision; one with no words, or too many, is refused.
 			let query = single(url, "q");
-			let words = typeof query === "string" ? searchWords(query) : undefined;
+			let words = query === null ? [] : query === false ? undefined : searchWords(query);
 			let cursor = decodedCursor(single(url, "cursor") || null);
 			if (!words || cursor === false) return json({ error: "invalid decisions search" }, 400);
 			// The same projects, checked against GitHub the same way, as the open list reads.
@@ -440,6 +445,47 @@ export function registerDecisionInboxRoutes(
 				refused: found.refused,
 			};
 			return json(page);
+		} catch (err) {
+			return failure(err, auth);
+		}
+	});
+
+	// Before the open card's route, which a settled card's address would otherwise not reach.
+	router.on("GET", "/api/decisions/history/:channelId/:cardId", async (request, _url, params) => {
+		try {
+			let session = await auth.sessions.authenticate(request);
+			if (!session) return json({ error: "authentication required" }, 401);
+			let channelId = params.channelId!;
+			let cardId = params.cardId!;
+			let gone = json({ error: "decision not found" }, 404);
+			if (!isChannelId(channelId) || !isCardId(cardId)) return gone;
+			let channel = await storage.channels.get(channelId);
+			if (!channel) return gone;
+			// The open list's rule: a sidebar project GitHub lets the person read now, and a listed
+			// document of it.
+			let projects = (await storage.navigation.snapshot(session.user.id)).projects;
+			let project = projects.find(item => item.repositoryId === channel.repositoryId);
+			if (!project) return gone;
+			let repository = await access(auth, session, project);
+			if (repository === "unavailable") {
+				return json({ error: "GitHub is unavailable; try again shortly" }, 503);
+			}
+			if (repository === "denied" || !await listed(auth, channel)) return gone;
+			let state = await options.readPast(channelId, cardId);
+			if (!state) return gone;
+			let parent = channel.parentChannelId
+				? await storage.channels.get(channel.parentChannelId)
+				: undefined;
+			let detail: DecisionHistoryDetail = {
+				card: historyWire({
+					channel,
+					...(parent ? { parent: { id: parent.id, title: parent.title, slug: parent.slug } } : {}),
+					card: state.card,
+				}),
+				value: state.value,
+				meta: state.meta,
+			};
+			return json(detail);
 		} catch (err) {
 			return failure(err, auth);
 		}

@@ -1,7 +1,8 @@
 /**
- * One open card as the Decisions inbox renders it: its projection in the document, its definition,
- * its shared draft and its meta, read from a live room under its exclusive queue or from storage.
- * Reading joins nothing and changes nothing.
+ * One card as the Decisions inbox renders it, read from a live room under its exclusive queue or
+ * from storage: an open one with its projection in the document, its definition, its shared draft
+ * and its meta, or a settled one with its projection and meta, to read. Reading joins nothing and
+ * changes nothing.
  */
 
 import * as Question from "@chopin/question";
@@ -11,6 +12,7 @@ import * as Service from "../plan/service";
 import * as Store from "./store";
 import { meta } from "./card-notifications";
 import { isCardDraftUntouched } from "./read-decisions";
+import { sidecarSettledCards } from "./settled-cards";
 import { recordUnanswered } from "./unanswered";
 
 import type { DecisionCardValue } from "@chopin/protocol/decision-inbox";
@@ -19,6 +21,7 @@ import type { Plan } from "../plan/service";
 import type { StoredChannel } from "../storage/model";
 import type { MetaSource } from "./card-notifications";
 import type { Record } from "./records";
+import type { SettledCard } from "./settled-cards";
 
 export type InboxCardSource = MetaSource & Pick<Plan, "records" | "document">;
 
@@ -31,29 +34,79 @@ export type InboxCardState = {
 	meta: Wire.CardMeta;
 };
 
+export type PastCardState = {
+	/** What the list shows of it, as a search reads it. */
+	card: SettledCard;
+	value: DecisionCardValue;
+	meta: Wire.CardMeta;
+};
+
+/** The card's questions as the document asked them. */
+function questions(record: Record): DecisionCardValue["questions"] {
+	return record.definition.questions.map(question => ({
+		id: question.id,
+		header: question.header,
+		prompt: question.question,
+		...(question.description === undefined ? {} : { description: question.description }),
+		...(question.response ? { response: question.response } : {}),
+		multiple: question.multiple,
+		options: question.options.map(option => ({
+			id: option.id,
+			label: option.label,
+			...(option.description ? { description: option.description } : {}),
+			...(option.preview ? { preview: option.preview } : {}),
+		})),
+		...(question.criteria
+			? { criteria: question.criteria.map(({ id, label }) => ({ id, label })) }
+			: {}),
+	}));
+}
+
 /** The card as the document asked it, for a record whose projection is missing. */
 function asked(record: Record): DecisionCardValue {
 	return {
 		id: record.id,
 		...(record.threadId ? { thread: record.threadId } : {}),
 		status: record.status === "reopened" ? "reopened" : "open",
-		questions: record.definition.questions.map(question => ({
-			id: question.id,
-			header: question.header,
-			prompt: question.question,
-			...(question.description === undefined ? {} : { description: question.description }),
-			...(question.response ? { response: question.response } : {}),
-			multiple: question.multiple,
-			options: question.options.map(option => ({
-				id: option.id,
-				label: option.label,
-				...(option.description ? { description: option.description } : {}),
-				...(option.preview ? { preview: option.preview } : {}),
-			})),
-			...(question.criteria
-				? { criteria: question.criteria.map(({ id, label }) => ({ id, label })) }
-				: {}),
-		})),
+		questions: questions(record),
+	};
+}
+
+const SETTLED = { answered: "decided", discarded: "discarded", expired: "expired" } as const;
+
+/**
+ * The card as its record has it settled, for a record whose projection is gone or says otherwise:
+ * always a cancelled one, which its document no longer holds and which has no `status` of the
+ * document's to show.
+ */
+function settled(record: Record, status: DecisionCardValue["status"]): DecisionCardValue {
+	let chosen = new Set(record.choices ?? []);
+	return {
+		id: record.id,
+		...(record.threadId ? { thread: record.threadId } : {}),
+		...(status ? { status } : {}),
+		...(record.resolver ? { by: record.resolver } : {}),
+		...(record.at !== undefined ? { at: new Date(record.at * 1_000).toISOString() } : {}),
+		questions: questions(record).map(question => {
+			let answer = record.status === "answered" ? record.answers?.[question.id] : undefined;
+			if (answer === undefined) return question;
+			let choices = question.options.flatMap(option => chosen.has(option.id) ? [option.id] : []);
+			return { ...question, answer, ...(choices.length > 0 ? { choices } : {}) };
+		}),
+	};
+}
+
+/** The card once it is settled (answered, discarded, cancelled or expired), else nothing. */
+export function readPastCard(source: InboxCardSource, cardId: string): PastCardState | undefined {
+	let record = source.records.get(cardId);
+	let card = record && sidecarSettledCards({ questions: [record] })[0];
+	if (!record || !card) return undefined;
+	let status = card.status === "cancelled" ? undefined : SETTLED[card.status];
+	let projected = room.questionnaireProjections(source.document).find(value => value.id === cardId);
+	return {
+		card,
+		value: status && projected?.status === status ? projected : settled(record, status),
+		meta: meta(source, record),
 	};
 }
 
@@ -191,19 +244,31 @@ export type CardReading = {
  * An open card for the Decisions inbox, from the document's live room under its queue, or else
  * from storage without opening it: reading joins nothing, starts nothing and writes nothing.
  */
-export async function readOpenCard(
+export function readOpenCard(
 	reading: CardReading,
 	channelId: string,
 	cardId: string,
 ): Promise<InboxCardState | undefined> {
+	return readCard(reading, channelId, source => readInboxCard(source, cardId));
+}
+
+/** A settled card for the Decisions inbox to show, read as an open one is. */
+export function readSettledCard(
+	reading: CardReading,
+	channelId: string,
+	cardId: string,
+): Promise<PastCardState | undefined> {
+	return readCard(reading, channelId, source => readPastCard(source, cardId));
+}
+
+async function readCard<T>(
+	reading: CardReading,
+	channelId: string,
+	read: (source: InboxCardSource) => T | undefined,
+): Promise<T | undefined> {
 	let live = reading.live(channelId);
-	if (live) return Service.exclusive(live, async () => readInboxCard(live, cardId));
+	if (live) return Service.exclusive(live, async () => read(live));
 	let revision = await reading.revision(channelId);
 	if (revision === undefined) return undefined;
-	return reading.stored.read(
-		channelId,
-		revision,
-		() => reading.load(channelId),
-		state => readInboxCard(state, cardId),
-	);
+	return reading.stored.read(channelId, revision, () => reading.load(channelId), read);
 }
