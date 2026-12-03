@@ -247,16 +247,17 @@ function ShareSwitch(
 }
 
 /**
- * What a machine that stopped being shared still does for teammates: their Planners keep going
- * until their current work finishes. Undefined once none does.
+ * What runs on one of the person's machines: each launch's document, then what it is and for whom.
+ * A teammate's document in a repository the person can no longer push to goes unnamed.
  */
-/** What runs on one of the person's machines: each launch's document, then what it is and for whom. */
 function WorkList({ work }: { work: MachineWork[] }) {
 	return (
 		<ul className="machines-work">
 			{work.map(item => (
-				<li key={`${item.kind}:${item.document.id}`}>
-					<a href={item.document.url}>{item.document.title || "Untitled"}</a>
+				<li key={`${item.kind}:${item.id}`}>
+					{item.document
+						? <a href={item.document.url}>{item.document.title || "Untitled"}</a>
+						: <span>A teammate's document</span>}
 					<span className="machines-secondary">{workWords(item)}</span>
 				</li>
 			))}
@@ -272,6 +273,10 @@ export function workWords(item: Pick<MachineWork, "kind" | "login" | "waiting">)
 	return `${what}${whom}${place}`;
 }
 
+/**
+ * What a machine that stopped being shared still does for teammates: their Planners keep going
+ * until their current work finishes. Undefined once none does.
+ */
 export function finishingWords(machine: Pick<Machine, "finishing">): string | undefined {
 	let count = machine.finishing ?? 0;
 	return count ? `Finishing ${count} teammate document${count === 1 ? "" : "s"}` : undefined;

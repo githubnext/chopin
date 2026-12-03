@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { configured } from "./config-conversation.test-fixtures";
 
-test("caps default to one Planner and two builds or investigations at once", () => {
-	expect(configured().caps).toEqual({ planners: 1, runs: 2 });
+test("caps are none unless the operator sets them", () => {
+	expect(configured().caps).toEqual({});
 	expect(configured({ POOL_PLANNERS_PER_USER: "3", POOL_RUNS_PER_USER: "5" }).caps)
 		.toEqual({ planners: 3, runs: 5 });
 });

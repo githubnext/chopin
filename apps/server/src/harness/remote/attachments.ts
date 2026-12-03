@@ -195,7 +195,15 @@ export function reconnectingMessage(login: string | undefined): string {
  * that it can't connect and why, as the machine reported it. It speaks of the machine, as the
  * document's machine button does, and names only its owner's login, never the machine.
  */
-export function startingMessage(login: string, failure?: Session.PlannerStartFailure): string {
+export function startingMessage(
+	login: string,
+	failure?: Session.PlannerStartFailure,
+	waiting?: number,
+): string {
+	if (waiting !== undefined) {
+		return `This document waits its turn on @${login}'s machine, which runs only so many of one `
+			+ "person's documents at once. It starts there once another of them stops.";
+	}
 	// What was tried is never counted for a person: it connects, or it can't, and why.
 	if (failure) {
 		return `Can't connect to @${login}'s machine: ${failure.reason}. Try again once that is fixed.`;

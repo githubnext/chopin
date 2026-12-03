@@ -61,6 +61,13 @@ test("names whose machine it is when it is not the viewer's, never the machine i
 	});
 });
 
+test("says a Planner waits its turn on a machine, with its place, rather than connecting", () => {
+	expect(plannerStatus({ state: "starting", login: "mona", waiting: 2 })).toEqual({
+		kind: "starting",
+		text: "Waiting for @mona's machine, 2nd in line",
+	});
+});
+
 test("says why a Planner that keeps failing cannot start, and what has been tried", () => {
 	expect(plannerStatus(failing(), "Build box")).toEqual({
 		kind: "cant-start",

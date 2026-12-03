@@ -4331,6 +4331,7 @@ test("the owner of a shared machine sees what runs on it, and for whom", async (
 		let { theirs } = await shared(context);
 		let built = await (await context.call(context.path, review)).json();
 		expect(built.machineId).toBe(theirs.machine);
+		expect(built.id).toEqual(expect.any(String));
 		let listed = async (cookie: string) =>
 			(await (await context.call(
 				"/api/connector/machines",
@@ -4343,8 +4344,22 @@ test("the owner of a shared machine sees what runs on it, and for whom", async (
 		let owners = await listed(context.otherCookie);
 		expect(owners.find(value => value.id === theirs.machine)?.work).toEqual([{
 			kind: "build",
+			id: built.id,
 			login: "test",
 			document: { id: context.plan.id, title: expect.any(String), url: expect.any(String) },
+		}]);
+		// Once its owner can no longer push to the repository, as GitHub says when next asked, the
+		// teammate's document goes unnamed.
+		let github = context.auth.github;
+		let asked = github.repositoryAccess;
+		github.repositoryAccess = async (token, owner, name) =>
+			token === "other" ? undefined : asked(token, owner, name);
+		context.now.setTime(context.now.getTime() + 11 * 60_000);
+		owners = await listed(context.otherCookie);
+		expect(owners.find(value => value.id === theirs.machine)?.work).toEqual([{
+			kind: "build",
+			id: built.id,
+			login: "test",
 		}]);
 	} finally {
 		await Plan.close(context.plan);

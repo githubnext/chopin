@@ -1,16 +1,22 @@
 /**
  * How many launches one person may have at once on machines that aren't their own: a teammate's
- * shared machine, or the pool. The operator sets them; a machine's owner is never held to them on
- * their own machine.
+ * shared machine, or the pool. None unless the operator sets them; a machine's owner is never held
+ * to them on their own machine. Turns decide who goes next whatever they are.
  */
 export type Caps = {
-	/** Planners whose host is a machine that isn't the person's own. */
-	planners: number;
-	/** Builds and investigations together. */
-	runs: number;
+	/** Planners whose host is a machine that isn't the person's own; none unless set. */
+	planners?: number;
+	/** Builds and investigations together; none unless set. */
+	runs?: number;
 };
 
-export const DEFAULT_CAPS: Caps = { planners: 1, runs: 2 };
+/** No cap: turns alone decide who goes next. */
+export const DEFAULT_CAPS: Caps = {};
+
+/** Whether `count` more launches of a kind keep a person under `cap`; always with none. */
+export function under(cap: number | undefined, count: number) {
+	return cap === undefined || count < cap;
+}
 
 /** One admission: the person's turn before it and the one it gave them. */
 export type Turn = { before: number; after: number };

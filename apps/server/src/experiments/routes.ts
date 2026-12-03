@@ -76,6 +76,7 @@ import {
 	serves,
 	takesGuests,
 } from "./connections";
+import { under } from "./fair-share";
 import type { Caps } from "./fair-share";
 import { launchRepository, withRepositoryReader } from "./launch-reader";
 import { launchGitHubToken, machineGitHubToken } from "./machine-github";
@@ -151,19 +152,22 @@ type Options = {
 	documentOpen?: (documentId: string) => boolean;
 	/** Who may start a document's Planner changed, so what Chat says about it may have. */
 	plannerStatus?: (documentId: string) => void;
-	/** What one person may run at once on a machine that isn't theirs; DEFAULT_CAPS unless set. */
+	/** What one person may run at once on a machine that isn't theirs; no cap unless set. */
 	caps?: Caps;
 };
 
 /**
- * One launch on a machine as its owner sees it on the Machines page: what it is, whom it runs for
- * (null when Chopin doesn't know, as for a Planner not attached yet), its document, and, while it
- * waits, its place among the machine's waiting builds, or waiting investigations, from 1.
+ * One launch on a machine as its owner sees it on the Machines page: what it is and its own id (a
+ * build's, an investigation's, or a Planner's document's), whom it runs for (null when Chopin
+ * doesn't know), its document, and, while it waits, its place among the machine's waiting builds,
+ * or waiting investigations, from 1. A teammate's document is named only while the owner can push
+ * to its repository; otherwise `document` is absent.
  */
 export type MachineWork = {
 	kind: "build" | "investigation" | "planner";
+	id: string;
 	login: string | null;
-	document: { id: string; title: string; url: string };
+	document?: { id: string; title: string; url: string };
 	waiting?: number;
 };
 
@@ -1267,6 +1271,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			?? (userId === channel.createdBy ? defaultMachine(channel) : undefined);
 	}
 	/**
+	 * The documents whose Planner waits on a machine because a cap holds its person back there, by
+	 * document: the machine, and its place among that person's that wait there.
+	 */
+	let plannerWaiting = new Map<string, { machineId: string; place: number }>();
+	/**
 	 * The person a document's Planner on a machine runs for, its requester: whoever holds it there
 	 * now, else the member whose stored choice of the machine places it (see `placesPlanner`), else
 	 * its creator when Default machine gave it the machine. Undefined when the machine isn't asked to
@@ -1295,7 +1304,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * The documents whose Planner a connection should run, in the repositories it serves: those its
 	 * owner chose its machine for, and those Default machine gives it (its owner's, or a teammate's
 	 * when its owner shares it), except one whose Planner another account holds, which is never
-	 * taken over, and a teammate's past their `caps.planners` there.
+	 * taken over, and a teammate's past their `caps.planners` there, where that is set.
 	 */
 	async function plannerDocuments(connection: Connection): Promise<PlannerAssignment[]> {
 		if (!runsPlanners(connection)) return [];
@@ -1306,17 +1315,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let add = async (channel: ChannelRecord, requester: string) => {
 			if (seen.has(channel.id)) return;
 			seen.add(channel.id);
-			// Whether it goes to this machine as a teammate's, so that withdrawing it before its first
-			// credential still keeps the owner from being given one for it.
-			let key = `${connection.machineId}\u0000${channel.id}`;
-			let placed = plannerRequester(connection.machineId, channel);
-			if (placed !== undefined && placed !== connection.owner) guestDispatched.add(key);
-			else guestDispatched.delete(key);
 			documents.push({
 				id: channel.id,
 				url: new URL(await documentUrl(channel, auth.storage.channels), auth.config.origin).href,
 				repositoryId: channel.repositoryId,
-				requester,
+				// Whose it is here, as its credentials will say.
+				requester: plannerRequester(connection.machineId, channel) ?? requester,
 			});
 		};
 		for (let { documentId, owner } of connections.choosing(connection.machineId)) {
@@ -1373,19 +1377,46 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			documents = documents.filter(document => drainingKeeps(connection.machineId, document.id));
 		}
 		let told = new Map(dispatched.get(connection.machineId));
-		// A teammate runs at most `caps.planners` Planners on a machine that isn't theirs: those it runs
-		// already keep running, and another waits until one of theirs stops.
+		// Where `caps.planners` is set, a teammate runs at most that many Planners on a machine that
+		// isn't theirs: those it runs already keep running, and another waits, told its place among
+		// theirs (`plannerWaiting`), until one of theirs stops.
 		let placed = new Map<string, number>();
-		let capped = new Set<string>();
+		let held = new Map<string, number>();
+		let capped = new Map<string, number>();
 		for (
 			let document of documents.toSorted((a, b) => Number(told.has(b.id)) - Number(told.has(a.id)))
 		) {
 			if (document.requester === connection.owner) continue;
 			let count = placed.get(document.requester) ?? 0;
-			if (count >= connections.caps.planners) capped.add(document.id);
-			else placed.set(document.requester, count + 1);
+			if (under(connections.caps.planners, count)) {
+				placed.set(document.requester, count + 1);
+				continue;
+			}
+			// Its place among that person's that wait here.
+			let place = (held.get(document.requester) ?? 0) + 1;
+			held.set(document.requester, place);
+			capped.set(document.id, place);
+		}
+		// Those whose place in line changed are told so.
+		for (let [documentId, waiting] of plannerWaiting) {
+			if (waiting.machineId !== connection.machineId || capped.has(documentId)) continue;
+			plannerWaiting.delete(documentId);
+			options.plannerStatus?.(documentId);
+		}
+		for (let [documentId, place] of capped) {
+			let was = plannerWaiting.get(documentId);
+			if (was?.machineId === connection.machineId && was.place === place) continue;
+			plannerWaiting.set(documentId, { machineId: connection.machineId, place });
+			options.plannerStatus?.(documentId);
 		}
 		documents = documents.filter(document => !capped.has(document.id));
+		// Whether each goes to this machine as a teammate's, so that withdrawing it before its first
+		// credential still keeps the owner from being given one for it.
+		for (let document of documents) {
+			let key = `${connection.machineId}\u0000${document.id}`;
+			if (document.requester !== connection.owner) guestDispatched.add(key);
+			else guestDispatched.delete(key);
+		}
 		let wanted = new Set(documents.map(document => document.id));
 		for (let [documentId, repositoryId] of told) {
 			if (!serves(connection, repositoryId) || wanted.has(documentId)) continue;
@@ -1436,8 +1467,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * Whose machine is about to run a document's Planner, when nothing holds it yet: one chosen for
 	 * it, or Default machine's, that can run Planners now, which launch it waits on once one has
 	 * exited before attaching (`attempt`, one more than the launches in a row that did), and why its
-	 * backend keeps failing to start once it has more than once in a row. Undefined when no machine
-	 * will.
+	 * backend keeps failing to start once it has more than once in a row; or, while a cap holds its
+	 * person back there (`caps.planners`), its place among theirs that wait there (`waiting`), and
+	 * nothing of launches, as none is tried. Undefined when no machine will.
 	 */
 	async function plannerStarting(
 		documentId: string,
@@ -1447,6 +1479,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			machineId: string;
 			attempt?: number;
 			failure?: Session.PlannerStartFailure;
+			waiting?: number;
 		} | undefined
 	> {
 		if (!options.planners || !auth.machines.durable) return undefined;
@@ -1461,6 +1494,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				serves(value, channel.repositoryId) && runsPlanners(value)
 			);
 			if (!live) continue;
+			let waiting = plannerWaiting.get(documentId);
+			if (waiting?.machineId === machineId) {
+				return { login: live.login, machineId, waiting: waiting.place };
+			}
 			// What the connector said, else what Chopin saw: the launches that ended without attaching,
 			// and the time that has passed, which a connector that never answers cannot report.
 			let trail = startTrail(documentId, machineId);
@@ -3060,7 +3097,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					reauthorize: !!machine.reauthorizeAt,
 					store: machineStore(stores?.get(machine.id), connections.machine(machine.id)),
 					resources: resourcesShown(machine),
-					work: await workOn(machine.id),
+					work: await workOn(machine.id, machine.userId),
 				}))),
 				...await Promise.all(teammates.map(async ({ machine, repositories }) => ({
 					...await teammateFacts(machine),
@@ -3077,10 +3114,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/**
 	 * What runs on one of its owner's machines, and for whom, as only its owner sees it: the builds
 	 * holding its slots or waiting for one (with their place in line), the investigations bound to
-	 * it, and the documents whose Planner it runs. A teammate's work is in a repository its owner
-	 * can push to, so its document is one they may read.
+	 * it, and the documents whose Planner it runs, each for whom its credentials say. A teammate's
+	 * document is named only while the owner can push to its repository, as GitHub last said.
 	 */
-	async function workOn(machineId: string): Promise<MachineWork[]> {
+	async function workOn(machineId: string, owner: string): Promise<MachineWork[]> {
 		let found: Array<
 			Omit<MachineWork, "login" | "document"> & { user?: string; documentId: string }
 		> = [];
@@ -3091,6 +3128,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let place = line.indexOf(build.id);
 			found.push({
 				kind: "build",
+				id: build.build,
 				documentId: build.id,
 				user: build.user,
 				...(place >= 0 ? { waiting: place + 1 } : {}),
@@ -3110,28 +3148,39 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		for (let item of investigations) {
 			found.push({
 				kind: "investigation",
+				id: item.id,
 				documentId: item.documentId,
 				user: item.user,
 				...(item.queued ? { waiting: waiting.indexOf(item) + 1 } : {}),
 			});
 		}
 		for (let documentId of dispatched.get(machineId)?.keys() ?? []) {
-			let holder = options.attachments?.()?.holding(documentId);
-			found.push({ kind: "planner", documentId, ...(holder ? { user: holder.userId } : {}) });
+			let channel = await auth.storage.channels.get(documentId);
+			let user = channel && plannerRequester(machineId, channel);
+			found.push({ kind: "planner", id: documentId, documentId, ...(user ? { user } : {}) });
 		}
 		let shown: MachineWork[] = [];
 		for (let { user, documentId, ...work } of found) {
 			let channel = await auth.storage.channels.get(documentId);
 			if (!channel) continue;
 			let person = user ? await auth.storage.users.get(user) : undefined;
+			let named = user === owner || await ownerReaches(machineId, {
+				id: channel.repositoryId,
+				owner: channel.repositoryOwner,
+				name: channel.repositoryName,
+			});
 			shown.push({
 				...work,
 				login: person?.login ?? null,
-				document: {
-					id: channel.id,
-					title: channel.title,
-					url: await documentUrl(channel, auth.storage.channels),
-				},
+				...named
+					? {
+						document: {
+							id: channel.id,
+							title: channel.title,
+							url: await documentUrl(channel, auth.storage.channels),
+						},
+					}
+					: {},
 			});
 		}
 		return shown;

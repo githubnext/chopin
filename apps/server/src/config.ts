@@ -12,7 +12,6 @@ import { delimiter, join } from "node:path";
 import { loadAuth } from "./auth/config";
 import { machineStoreConfig } from "./machine-store/config";
 import { setupAgents } from "./setup-agents";
-import { DEFAULT_CAPS } from "./experiments/fair-share";
 import type { Caps } from "./experiments/fair-share";
 import { DEFAULT_COPILOT_MODEL } from "./harness/copilot-sdk/model";
 import {
@@ -111,7 +110,7 @@ export type Config = {
 	/**
 	 * POOL_PLANNERS_PER_USER and POOL_RUNS_PER_USER: how many Planners, and builds and
 	 * investigations together, one person may run at once on a machine that isn't theirs (a
-	 * teammate's shared machine). 1 and 2 by default.
+	 * teammate's shared machine). Unset: no cap.
 	 */
 	caps: Caps;
 	/** CHOPIN_SETUP_AGENTS: setups the Machines page offers before the built-in agents. */
@@ -283,10 +282,15 @@ function handover(): Handover {
 }
 
 /** A duration setting, in whole milliseconds from 1 second to `max`, 10 minutes by default. */
-/** A whole number from 1 to 100, or `fallback` when unset. */
-function count(name: string, fallback: number): number {
+/** A cap from a whole number from 1 to 100 in `name`, as `key`; none when unset. */
+function counted<K extends keyof Caps>(name: string, key: K): Caps {
 	let raw = process.env[name];
-	if (raw === undefined) return fallback;
+	if (raw === undefined) return {};
+	return { [key]: count(name, raw) };
+}
+
+/** A whole number from 1 to 100, as `name` says it. */
+function count(name: string, raw: string): number {
 	let value = Number(raw);
 	if (!/^\d+$/.test(raw) || value < 1 || value > 100) {
 		throw new Error(`${name} must be a whole number from 1 to 100`);
@@ -469,8 +473,8 @@ export function load(): Config {
 		liveBuild,
 		buildResumeMs: milliseconds("CHOPIN_BUILD_RESUME_MS", 600_000, 3_600_000),
 		caps: {
-			planners: count("POOL_PLANNERS_PER_USER", DEFAULT_CAPS.planners),
-			runs: count("POOL_RUNS_PER_USER", DEFAULT_CAPS.runs),
+			...counted("POOL_PLANNERS_PER_USER", "planners"),
+			...counted("POOL_RUNS_PER_USER", "runs"),
 		},
 		setupAgents: setupAgents(process.env.CHOPIN_SETUP_AGENTS),
 		liveSpikes,

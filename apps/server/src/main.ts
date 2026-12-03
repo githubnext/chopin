@@ -1597,7 +1597,7 @@ async function plannerNotAttached(channelId: string, url: string, repository: st
 	let unavailable = plannerAttachments?.unavailable(channelId);
 	if (unavailable) return unavailable;
 	let starting = await experiments?.plannerStarting(channelId);
-	if (starting) return startingMessage(starting.login, starting.failure);
+	if (starting) return startingMessage(starting.login, starting.failure, starting.waiting);
 	return notAttachedMessage(url, repository, !!experiments?.plannerMachines);
 }
 
@@ -1610,7 +1610,9 @@ async function plannerStarting(channelId: string): Promise<void> {
 	if (!plannerAttachments || plannerAttachments.attached(channelId) || !experiments) return;
 	if (plannerAttachments.status(channelId).state === "attached") return;
 	await experiments.plannerUsed(channelId);
-	if (await experiments.plannerStarting(channelId)) {
+	let starting = await experiments.plannerStarting(channelId);
+	// One that waits its turn on the machine isn't started by asking, so nothing waits for it.
+	if (starting && starting.waiting === undefined) {
 		void plannerAiReady(channelId);
 		await plannerAttachments.attachedWithin(channelId, PLANNER_START_MS);
 	}

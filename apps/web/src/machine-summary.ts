@@ -46,13 +46,15 @@ export type Machine = {
 };
 
 /**
- * One launch on the person's machine: a build, an investigation or a Planner, whom it runs for (null
- * when Chopin doesn't know yet), its document, and, while it waits, its place in line from 1.
+ * One launch on the person's machine: a build, an investigation or a Planner, and its own id, whom
+ * it runs for (null when Chopin doesn't know), its document, absent for a teammate's in a repository
+ * the person can no longer push to, and, while it waits, its place in line from 1.
  */
 export type MachineWork = {
 	kind: "build" | "investigation" | "planner";
+	id: string;
 	login: string | null;
-	document: { id: string; title: string; url: string };
+	document?: { id: string; title: string; url: string };
 	waiting?: number;
 };
 

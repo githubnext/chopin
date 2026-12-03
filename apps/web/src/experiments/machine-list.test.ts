@@ -272,13 +272,21 @@ test("a machine's page lists what runs on it, whose it is, and where each waits 
 		connected: true,
 		work: [{
 			kind: "build",
+			id: "b1",
 			login: "ana",
 			document: { id: "d1", title: "Faster startup", url: "/octo/score/faster-startup" },
+		}, {
+			// A teammate's, in a repository the owner can no longer push to: not named.
+			kind: "investigation",
+			id: "i1",
+			login: "bo",
 		}],
 	};
 	let markup = detail("m1", [busy], []);
 	expect(markup).toContain('<a href="/octo/score/faster-startup">Faster startup</a>');
 	expect(markup).toContain("Build for ana");
+	expect(markup).toContain("A teammate&#x27;s document");
+	expect(markup).toContain("Investigation for bo");
 	// Nothing runs: no Running fact.
 	expect(detail("m1", [{ ...base, work: [] }], [])).not.toContain("Running");
 });

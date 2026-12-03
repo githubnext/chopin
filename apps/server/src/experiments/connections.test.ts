@@ -86,3 +86,33 @@ test("a slot given back before its build is claimed gives back its turn too", ()
 	connections.release("carol-1");
 	expect(connections.heldBy(id)).toEqual(["bob-1"]);
 });
+
+test("a teammate held back by their cap is shown, and started, after one who isn't", () => {
+	let connections = new Connections(() => 0);
+	connections.caps = { runs: 1 };
+	let { id } = shared(connections, 2);
+	connections.take(id, "bob-1", 1, false, "bob");
+	connections.take(id, "carol-1", 2, false, "carol");
+	connections.release("carol-1");
+	connections.take(id, "alice-1", 3, false, "alice");
+	connections.take(id, "bob-2", 4, false, "bob");
+	connections.take(id, "carol-2", 5, false, "carol");
+	// Bob was served longest ago, but he holds a slot already, which is his cap.
+	expect(connections.queued(id)).toEqual(["carol-2", "bob-2"]);
+	expect(connections.place(id, "carol-2")).toMatchObject({ ahead: 0 });
+	connections.release("alice-1");
+	expect(connections.heldBy(id)).toEqual(["bob-1", "carol-2"]);
+	expect(connections.queued(id)).toEqual(["bob-2"]);
+});
+
+test("a machine that runs fewer builds at once gives back a teammate's slot before its owner's", () => {
+	let connections = new Connections(() => 0);
+	let connection = shared(connections, 2);
+	let { id } = connection;
+	connections.take(id, "bob-1", 1, false, "bob");
+	connections.take(id, "alice-1", 2, false, "alice");
+	connection.about!.resources!.applied!.builds = 1;
+	connections.resized(id);
+	expect(connections.heldBy(id)).toEqual(["alice-1"]);
+	expect(connections.queued(id)).toEqual(["bob-1"]);
+});
