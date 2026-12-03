@@ -226,6 +226,9 @@ class HarnessSummaryEngine {
 		if (materials.length * 2 - 1 > MAX_AI_CREDITS) {
 			throw new Error("Document description requires too many bounded worker turns.");
 		}
+		// Named before anything is opened, the deadline's timer included: a payer whose models can't be
+		// listed opens nothing, and leaves nothing to reject unheard once the deadline passes.
+		let model = runModel(credential, this.#config.model);
 		let abortSignal = AbortSignal.any([
 			execution.signal,
 			...(credential.signal ? [credential.signal] : []),
@@ -236,8 +239,6 @@ class HarnessSummaryEngine {
 			if (abortSignal.aborted) stop();
 			else abortSignal.addEventListener("abort", stop, { once: true });
 		});
-		// Named before anything is opened: a payer whose models can't be listed opens nothing.
-		let model = runModel(credential, this.#config.model);
 		let worker = await openWorkerSession(summaryAgent, {
 			channelId: execution.job.channelId,
 			token: () => credential.token,

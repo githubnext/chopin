@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 
 import { DocumentDescriptionProjector } from "./document-description";
 import { documentSummaryDefinition, StaleDocumentSummaryError } from "./document-summary";
-import { JobRegistry } from "./registry";
+import { JobExecutionError, JobRegistry } from "./registry";
 import { JobService } from "./service";
 import { jobPayer } from "./worker-payer";
 import { DocumentSummaryCoordinator } from "./summary-coordinator";
@@ -235,6 +235,37 @@ describe("document summary definition", () => {
 			description: "Empty document",
 		});
 		expect(called).toBe(false);
+	});
+
+	it("fails where its payer's models can't be listed, leaving nothing to reject once its deadline passes", async () => {
+		let current = target();
+		let definition = documentSummaryDefinition({
+			config: { agent: true, model: "summary-model" },
+			current: async () => current,
+			refresh: async () => {},
+			commitCurrent,
+		});
+		let given = execution(current);
+		let unheard: unknown[] = [];
+		let hear = (reason: unknown) => unheard.push(reason);
+		process.on("unhandledRejection", hear);
+		try {
+			let unread = await definition.execute({
+				...given,
+				credential: {
+					...given.credential,
+					model: () => {
+						throw new JobExecutionError("models-unread");
+					},
+				},
+				deadline: new Date(Date.now() + 10),
+			} as JobExecution<DocumentSummaryInput>).then(() => undefined, error => error);
+			expect(unread).toMatchObject({ progressReason: "models-unread" });
+			await Bun.sleep(100);
+			expect(unheard).toEqual([]);
+		} finally {
+			process.off("unhandledRejection", hear);
+		}
 	});
 
 	it("refreshes and refuses stale execution and publication", async () => {
