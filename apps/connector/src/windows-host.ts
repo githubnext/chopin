@@ -108,6 +108,22 @@ export function sparseFile(path: string, bytes: number) {
 }
 
 /**
+ * Whether `path` itself carries `FILE_ATTRIBUTE_REPARSE_POINT` (junction, symlink, mount point,
+ * AF_UNIX socket, or any other reparse tag), checked without following links via `\\?\`.
+ */
+export function isReparsePoint(path: string): boolean {
+	if (process.platform !== "win32") return false;
+	let extended = path.startsWith("\\\\?\\")
+		? path
+		: path.startsWith("\\\\")
+		? `\\\\?\\UNC\\${path.slice(2)}`
+		: `\\\\?\\${path}`;
+	let attributes = api().GetFileAttributesW(ptr(wide(extended)));
+	// INVALID_FILE_ATTRIBUTES (0xffffffff) means absent/unreadable; 0x0400 is FILE_ATTRIBUTE_REPARSE_POINT.
+	return attributes !== 0xffffffff && (attributes & 0x0400) !== 0;
+}
+
+/**
  * Clears the Hidden attribute of `path`, which Git for Windows sets on a clone's `.git`: a guest
  * can't read a hidden entry inside a share, and NVX won't share a checkout and its `.git` apart.
  * The attribute is only how Explorer shows the folder; nothing in it changes. False where the path

@@ -1,5 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import {
 	chmod,
 	link,
@@ -12,11 +14,22 @@ import {
 	symlink,
 	writeFile,
 } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { builtInRecipe, type ImageRecipe, powershellWord } from "./images";
 import {
+	builtInRecipe,
+	type ImageRecipe,
+	installInputs,
+	lockImage,
+	powershellWord,
+	tryLockImage,
+} from "./images";
+import { holds, processStart } from "./workspace";
+import {
+	type Command,
 	icaclsAccess,
+	invalidWindowsName,
 	missingPrograms,
 	type Pin,
 	powershellCommand,
@@ -27,14 +40,23 @@ import {
 	symbolicLinks,
 	type ToolsAccess,
 	type ToolsBuild,
+	type WindowsAccessRequest,
 	windowsBuildScript,
+	windowsChopinRoot,
+	windowsPath,
+	windowsTar,
 	windowsToolsKey,
 	windowsToolsRoot,
 	windowsToolsStore,
 } from "./windows-tools";
 
 let scratch = await mkdtemp(join(tmpdir(), "chopin-windows-tools-"));
-afterAll(() => rm(scratch, { recursive: true, force: true }));
+afterAll(async () => {
+	if (process.platform === "win32") {
+		await icaclsAccess().remove?.(scratch).catch(() => {});
+	}
+	await rm(scratch, { recursive: true, force: true }).catch(() => {});
+});
 
 let made = 0;
 async function fresh(name: string) {
@@ -64,13 +86,38 @@ const pins = Object.fromEntries(
 	]),
 ) as { node: Pin; git: Pin };
 
+/** Decodes the UTF-8 JSON request embedded in `windowsAccessScript`. */
+function decodeAccessRequest(script: string): WindowsAccessRequest {
+	let match = /FromBase64String\('([A-Za-z0-9+/=]+)'\)\) \| ConvertFrom-Json/.exec(script);
+	if (!match) throw new Error(`Couldn't decode request from script: ${script.slice(0, 200)}`);
+	return JSON.parse(Buffer.from(match[1]!, "base64").toString("utf8")) as WindowsAccessRequest;
+}
+
+/** Decodes the script path embedded in `powershellCommand`'s `-EncodedCommand`. */
+function decodePowershellCommand(commandLine: string) {
+	let enc = /-EncodedCommand ([A-Za-z0-9+/=]+)$/.exec(commandLine);
+	if (!enc) throw new Error(`Missing -EncodedCommand in: ${commandLine}`);
+	let decoded = Buffer.from(enc[1]!, "base64").toString("utf16le");
+	let pathB64 = /FromBase64String\('([A-Za-z0-9+/=]+)'\)/.exec(decoded);
+	return {
+		decoded,
+		scriptPath: pathB64 ? Buffer.from(pathB64[1]!, "base64").toString("utf8") : undefined,
+	};
+}
+
 describe("powershellWord", () => {
-	test("leaves plain words and quotes the rest, doubling quotes", () => {
+	test("leaves plain words and quotes special tokens, commas, --/--%, and all PowerShell single quotes", () => {
 		expect(powershellWord("npm")).toBe("npm");
 		expect(powershellWord("C:\\chopin\\agent")).toBe("C:\\chopin\\agent");
 		expect(powershellWord("@github/copilot@1.0.114")).toBe("'@github/copilot@1.0.114'");
 		expect(powershellWord("it's")).toBe("'it''s'");
 		expect(powershellWord("a b")).toBe("'a b'");
+		expect(powershellWord("a,b")).toBe("'a,b'");
+		expect(powershellWord("--")).toBe("'--'");
+		expect(powershellWord("--%")).toBe("'--%'");
+		expect(powershellWord("x\u2018y\u2019z\u201aw\u201bv")).toBe(
+			"'x\u2018\u2018y\u2019\u2019z\u201a\u201aw\u201b\u201bv'",
+		);
 	});
 });
 
@@ -91,13 +138,24 @@ describe("builtInRecipe on Windows", () => {
 });
 
 describe("windowsBuildScript", () => {
-	test("runs each install command from its own text, in order, and names the one that fails", () => {
+	test("runs each install command as its own step script so early exit 0 never skips later commands", () => {
 		let script = windowsBuildScript(recipe);
 		for (let command of recipe.install) {
 			expect(script).toContain(`'${Buffer.from(command, "utf8").toString("base64")}'`);
 		}
+		expect(script).toContain("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)");
+		expect(script).toContain(
+			"$global:PSDefaultParameterValues['Invoke-WebRequest:Proxy'] = $env:HTTPS_PROXY",
+		);
+		expect(script).toContain(
+			"$global:PSDefaultParameterValues['Invoke-RestMethod:Proxy'] = $env:HTTPS_PROXY",
+		);
+		expect(script).toContain(
+			"[Net.WebRequest]::DefaultWebProxy = New-Object Net.WebProxy($env:HTTPS_PROXY, $true)",
+		);
 		expect(script).toContain("for ($chopin_at = 1; $chopin_at -le 2; $chopin_at++)");
 		expect(script).toContain("install command $chopin_at of 2 isn't PowerShell");
+		expect(script).toContain("& $chopin_step");
 		expect(script).toContain("install command $chopin_at of 2 failed (exit $global:LASTEXITCODE)");
 		expect(script.indexOf("& node --version")).toBeLessThan(script.indexOf("$chopin_commands"));
 		expect(script.indexOf("& git --version")).toBeLessThan(script.indexOf("$chopin_commands"));
@@ -105,15 +163,27 @@ describe("windowsBuildScript", () => {
 });
 
 describe("powershellCommand", () => {
-	test("quotes a path only when it has to, so a session's cmd /c leaves the line whole", () => {
-		expect(powershellCommand("C:\\ProgramData\\chopin-0123abcd\\k.in\\build.ps1")).toBe(
+	test("encodes the script path so spaces, %VAR%, quotes, and Unicode never collide with cmd /c or PowerShell", () => {
+		let plain = powershellCommand(
+			"C:\\ProgramData\\chopin-0123abcd\\tools\\stage\\k.in\\build.ps1",
+		);
+		expect(plain).toStartWith(
 			`${
 				join("C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-			} -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\\ProgramData\\chopin-0123abcd\\k.in\\build.ps1`,
+			} -NoProfile -NonInteractive -OutputFormat Text -ExecutionPolicy Bypass -EncodedCommand `,
 		);
-		expect(powershellCommand("C:\\Users\\Jo Smith\\build.ps1")).toEndWith(
-			'-File "C:\\Users\\Jo Smith\\build.ps1"',
+		expect(decodePowershellCommand(plain).scriptPath).toBe(
+			"C:\\ProgramData\\chopin-0123abcd\\tools\\stage\\k.in\\build.ps1",
 		);
+
+		let trickyScript = "C:\\Users\\Jo Smith\\a%TEMP%b\\it's\u2018here\u2019&c^d\\build.ps1";
+		let bothSpaced = powershellCommand(trickyScript, "C:\\My Windows");
+		expect(bothSpaced).toStartWith(
+			`"${join("C:\\My Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe")}" `,
+		);
+		// Never both starts and ends with a double quote (which would trigger cmd /c outer-quote stripping).
+		expect(bothSpaced.endsWith('"')).toBe(false);
+		expect(decodePowershellCommand(bothSpaced).scriptPath).toBe(trickyScript);
 	});
 });
 
@@ -144,12 +214,51 @@ describe("symbolicLinks", () => {
 	});
 });
 
-describe("windowsToolsRoot", () => {
-	test("is a folder of the connector's own in ProgramData, by its state directory", () => {
+describe("windowsChopinRoot and windowsToolsRoot", () => {
+	test("places tools in its own subfolder under chopin-<id>, separate from launches", () => {
+		let parent = windowsChopinRoot("/state/one", "/ProgramData");
 		let one = windowsToolsRoot("/state/one", "/ProgramData");
-		expect(one).toMatch(/^\/ProgramData\/chopin-[0-9a-f]{8}$/);
+		expect(parent).toMatch(/^[/\\]ProgramData[/\\]chopin-[0-9a-f]{8}$/);
+		expect(one).toBe(join(parent, "tools"));
 		expect(windowsToolsRoot("/state/one", "/ProgramData")).toBe(one);
 		expect(windowsToolsRoot("/state/two", "/ProgramData")).not.toBe(one);
+	});
+});
+
+describe("invalidWindowsName", () => {
+	test("accepts ordinary names and rejects trailing space/dot, DOS devices, and Win32-forbidden characters", () => {
+		for (let ok of ["node.exe", ".chopin", "my folder", "com10.txt", "console.exe", "a.b.c"]) {
+			expect(invalidWindowsName(ok)).toBeUndefined();
+		}
+		for (
+			let bad of [
+				"",
+				".",
+				"..",
+				"sub ",
+				"sub.",
+				"a.exe.",
+				"NUL",
+				"nul.txt",
+				"CON",
+				"prn.exe",
+				"aux .txt",
+				"COM1",
+				"com9.dll",
+				"COM\u00b2",
+				"LPT1.txt",
+				"lpt\u00b3",
+				"CONIN$",
+				"CONOUT$",
+				"a:stream",
+				"a*b",
+				"a?b",
+				"a\nb",
+				"a\0b",
+			]
+		) {
+			expect(invalidWindowsName(bad)).toBeDefined();
+		}
 	});
 });
 
@@ -198,11 +307,59 @@ describe("readToolsDeclarations", () => {
 				"isn't a folder inside the tools directory",
 			],
 			["a drive path", { "path.txt": "C:\\Windows" }, "isn't a folder inside the tools directory"],
+			[
+				"a reserved device folder",
+				{ "path.txt": "NUL" },
+				"isn't a folder inside the tools directory",
+			],
 			["a folder never made", { "path.txt": "missing" }, "didn't make as a folder"],
 			[
 				"PATH itself",
 				{ "env.json": JSON.stringify({ Path: "x" }) },
 				"sets Path, which a tools directory may not set",
+			],
+			[
+				"proxy variables (lowercase)",
+				{ "env.json": JSON.stringify({ https_proxy: "http://evil:1" }) },
+				"sets https_proxy, which a tools directory may not set",
+			],
+			[
+				"NO_PROXY",
+				{ "env.json": JSON.stringify({ no_proxy: "*" }) },
+				"sets no_proxy, which a tools directory may not set",
+			],
+			[
+				"NODE_USE_ENV_PROXY",
+				{ "env.json": JSON.stringify({ NODE_USE_ENV_PROXY: "0" }) },
+				"sets NODE_USE_ENV_PROXY, which a tools directory may not set",
+			],
+			[
+				"Windows default system variables",
+				{ "env.json": JSON.stringify({ ProgramData: "C:\\evil" }) },
+				"sets ProgramData, which a tools directory may not set",
+			],
+			[
+				"PATHEXT",
+				{ "env.json": JSON.stringify({ pathext: ".EXE" }) },
+				"sets pathext, which a tools directory may not set",
+			],
+			[
+				"case-insensitive duplicate in env.json",
+				{ "env.json": JSON.stringify({ FOO: "1", foo: "2" }) },
+				"sets foo twice (already set as FOO)",
+			],
+			[
+				"case-insensitive duplicate in homes.json",
+				{ "homes.json": JSON.stringify({ MY_HOME: { from: "a" }, my_home: { from: "a" } }) },
+				"names my_home twice (already named MY_HOME)",
+			],
+			[
+				"case-insensitive collision between env.json and homes.json",
+				{
+					"env.json": JSON.stringify({ elan_home: "{image}\\elan" }),
+					"homes.json": JSON.stringify({ ELAN_HOME: { from: "elan" } }),
+				},
+				"names ELAN_HOME, which .chopin\\env.json already sets as elan_home",
 			],
 			[
 				"a value that isn't text",
@@ -217,6 +374,8 @@ describe("readToolsDeclarations", () => {
 		test(`refuses ${what}`, async () => {
 			let root = await fresh("refused");
 			await mkdir(join(root, ".chopin"));
+			await mkdir(join(root, "a"));
+			await mkdir(join(root, "elan"));
 			for (let [name, content] of Object.entries(files)) {
 				await writeFile(join(root, ".chopin", name), content);
 			}
@@ -251,28 +410,42 @@ async function store(options: {
 	recipes?: Map<string, ImageRecipe>;
 	delay?: number;
 	download?: (url: string, path: string) => Promise<void>;
-	reclaim?: (folder: string) => Promise<void>;
+	reclaim?: (folder: string, lentSid?: string) => Promise<void>;
+	secure?: (root: string) => Promise<void>;
 	/** What an unfinished build left in the root before this store opens. */
 	left?: (root: string) => Promise<void>;
 }) {
 	let base = await fresh("base");
-	let root = await fresh("root");
+	let root = join(await fresh("chopin"), "tools");
 	let builds: ToolsBuild[] = [];
 	let downloads: string[] = [];
 	let events: string[] = [];
+	let warnings: string[] = [];
+	await mkdir(join(root, "ready"), { recursive: true });
+	await mkdir(join(root, "stage"), { recursive: true });
+	await mkdir(join(root, "meta"), { recursive: true });
 	await options.left?.(root);
 	let access: ToolsAccess = {
-		secure: async () => {},
-		lend: async (folders, sid) => void events.push(`lend ${folders.join(" ")} to ${sid}`),
-		reclaim: async folder => {
-			events.push(`reclaim ${folder}`);
-			await options.reclaim?.(folder);
+		secure: async target => {
+			events.push(`secure ${target}`);
+			await options.secure?.(target);
+		},
+		prepare: async directory => {
+			events.push(`prepare ${directory}`);
+			await mkdir(directory);
+		},
+		lend: async (folders, sid, readOnly = []) =>
+			void events.push(`lend rw=${folders.join(",")} ro=${readOnly.join(",")} to ${sid}`),
+		reclaim: async (folder, lentSid) => {
+			events.push(`reclaim ${folder} (${lentSid ?? ""})`);
+			await options.reclaim?.(folder, lentSid);
 		},
 	};
 	let tools = await windowsToolsStore(options.recipes ?? new Map([["my-agent", recipe]]), {
 		base,
 		root,
 		pins,
+		warn: message => warnings.push(message),
 		download: options.download ?? (async (url, path) => {
 			downloads.push(url);
 			await writeFile(path, fakeArchives[url.split("/").at(-1) as "node" | "git"]);
@@ -309,7 +482,7 @@ async function store(options: {
 			return { code: options.code ?? 0, output: options.output ?? "" };
 		},
 	});
-	return { builds, downloads, events, tools, root, base };
+	return { builds, downloads, events, warnings, tools, root, base };
 }
 
 /** What a passing install of `recipe` leaves: the agent's command shim. */
@@ -318,7 +491,7 @@ async function installs(directory: string) {
 }
 
 describe("windowsToolsStore", () => {
-	test("builds a directory in place in a session lent it and its scratch alone, and takes it back before it is used", async () => {
+	test("builds in ready/<key> with private stage/meta layout, lends .in read-only, and reclaims before verification", async () => {
 		let { tools, builds, events, root } = await store({
 			write: async directory => {
 				await installs(directory);
@@ -333,7 +506,9 @@ describe("windowsToolsStore", () => {
 		});
 		let made = await tools.tools("my-agent");
 		let key = windowsToolsKey(recipe);
-		let directory = join(root, key);
+		let directory = join(root, "ready", key);
+		let scratchDir = join(root, "stage", `${key}.build`);
+		let inDir = join(root, "stage", `${key}.in`);
 		expect(made).toEqual({
 			key,
 			root: directory,
@@ -343,7 +518,6 @@ describe("windowsToolsStore", () => {
 				join(directory, "node"),
 				join(directory, "git", "cmd"),
 				join(directory, "git", "bin"),
-				join(directory, "git", "usr", "bin"),
 			],
 			environment: { TOOL: `${directory}\\tool.exe` },
 			homes: {},
@@ -351,23 +525,67 @@ describe("windowsToolsStore", () => {
 		expect(builds).toHaveLength(1);
 		let build = builds[0]!;
 		expect(events).toEqual([
-			`lend ${directory} ${join(root, `${key}.build`)} to ${agentSid}`,
+			`secure ${root}`,
+			`prepare ${directory}`,
+			`lend rw=${directory},${scratchDir} ro=${inDir} to ${agentSid}`,
 			"build",
-			`reclaim ${directory}`,
+			`reclaim ${directory} (${agentSid})`,
 		]);
 		expect(build.environment.npm_config_prefix).toBe(directory);
 		expect(build.environment.Path!.split(";")[0]).toBe(directory);
-		// Windows reads names regardless of case; two spellings of one break .NET's Start-Process.
 		let names = Object.keys(build.environment).map(name => name.toUpperCase());
 		expect(new Set(names).size).toBe(names.length);
 		expect(build.environment.CHOPIN_INSTALL_FROM).toBeUndefined();
-		expect(build.commandLine).toEndWith(` -File ${join(root, `${key}.in`, "build.ps1")}`);
-		// The scratch and the inputs are gone; the directory and its record stay.
-		expect((await readdir(root)).sort()).toEqual([key, `${key}.json`]);
-		// Found again without a build.
+		expect(decodePowershellCommand(build.commandLine).scriptPath).toBe(join(inDir, "build.ps1"));
+		// Stage is clean; ready holds the directory and meta holds its record.
+		expect(await readdir(join(root, "ready"))).toEqual([key]);
+		expect(await readdir(join(root, "stage"))).toEqual([]);
+		expect(await readdir(join(root, "meta"))).toEqual([`${key}.json`]);
 		expect(tools.found("my-agent")).toEqual(made);
 		expect(await tools.tools("my-agent")).toEqual(made);
 		expect(builds).toHaveLength(1);
+	});
+
+	test("calls access.secure before touching the filesystem on a fresh root", async () => {
+		let base = await fresh("base");
+		let missingRoot = join(await fresh("parent"), "not-yet", "tools");
+		let existedAtSecure = true;
+		await expect(
+			windowsToolsStore(new Map([["my-agent", recipe]]), {
+				base,
+				root: missingRoot,
+				pins,
+				download: async () => {},
+				run: async () => ({ code: 0, output: "" }),
+				access: {
+					secure: async target => {
+						existedAtSecure = existsSync(target);
+						throw new Error("hijacked root");
+					},
+					lend: async () => {},
+					reclaim: async () => {},
+				},
+			}),
+		).rejects.toThrow("hijacked root");
+		expect(existedAtSecure).toBe(false);
+		expect(existsSync(missingRoot)).toBe(false);
+	});
+
+	test("runs reclaim BEFORE selfContained so selfContained inspects the locked-down post-reclaim tree", async () => {
+		let order: string[] = [];
+		let outside = await fresh("outside");
+		let { tools } = await store({
+			write: async directory => {
+				await installs(directory);
+			},
+			reclaim: async folder => {
+				order.push("reclaim");
+				// Simulate a link surviving or appearing during reclaim: selfContained runs AFTER reclaim and catches it.
+				await symlink(outside, join(folder, "late"), "junction");
+			},
+		});
+		await expect(tools.tools("my-agent")).rejects.toThrow("reparse point");
+		expect(order).toEqual(["reclaim"]);
 	});
 
 	test("shares one build among every caller while it runs", async () => {
@@ -389,11 +607,12 @@ describe("windowsToolsStore", () => {
 			output: "one\nchopin: install command 1 of 2 failed (exit 3)\n",
 			write: async directory => writeFile(join(directory, "half.txt"), ""),
 		});
-		expect(tools.tools("my-agent")).rejects.toThrow(
+		await expect(tools.tools("my-agent")).rejects.toThrow(
 			"Couldn't build my-agent's tools (exit 3):\none\nchopin: install command 1 of 2 failed (exit 3)",
 		);
-		await Bun.sleep(100);
-		expect(await readdir(root)).toEqual([]);
+		expect(await readdir(join(root, "ready"))).toEqual([]);
+		expect(await readdir(join(root, "stage"))).toEqual([]);
+		expect(await readdir(join(root, "meta"))).toEqual([]);
 	});
 
 	test("keeps nothing of a build it can't take back from its session", async () => {
@@ -405,43 +624,58 @@ describe("windowsToolsStore", () => {
 				);
 			},
 		});
-		expect(tools.tools("my-agent")).rejects.toThrow("Couldn't take");
-		await Bun.sleep(100);
-		expect(await readdir(root)).toEqual([]);
+		await expect(tools.tools("my-agent")).rejects.toThrow("Couldn't take");
+		expect(await readdir(join(root, "ready"))).toEqual([]);
+		expect(await readdir(join(root, "meta"))).toEqual([]);
 	});
 
-	test("sets aside what an unfinished build left, so a folder chopin can't empty doesn't block it", async () => {
-		let { tools, root } = await store({ write: installs });
+	test("sets aside what an unfinished build left and warns when a locked .dead-* folder stays behind", async () => {
+		let { tools, root, warnings } = await store({ write: installs });
 		let key = windowsToolsKey(recipe);
-		// A folder the build's agent user shut chopin out of: nothing in it can be removed.
-		let locked = join(root, key, "locked");
+		let locked = join(root, "ready", key, "locked");
 		await mkdir(locked, { recursive: true });
 		await writeFile(join(locked, "left.txt"), "");
-		await chmod(locked, 0o500);
+		if (process.platform === "win32") {
+			spawnSync("icacls.exe", [locked, "/deny", "*S-1-1-0:(OI)(CI)F", "/q"], { windowsHide: true });
+		} else {
+			await chmod(locked, 0o500);
+		}
 		try {
 			await tools.tools("my-agent");
-			let names = await readdir(root);
-			expect(names.filter(name => !name.includes(".dead-")).sort()).toEqual([key, `${key}.json`]);
-			expect(names.filter(name => name.startsWith(`${key}.dead-`))).toHaveLength(1);
-			expect(await readdir(join(root, key))).not.toContain("locked");
+			let names = await readdir(join(root, "ready"));
+			expect(names.filter(name => !name.includes(".dead-"))).toEqual([key]);
+			let dead = names.filter(name => name.startsWith(`${key}.dead-`));
+			expect(dead).toHaveLength(1);
+			expect(await readdir(join(root, "ready", key))).not.toContain("locked");
+			expect(warnings.some(message => message.includes(dead[0]!))).toBe(true);
 		} finally {
-			for (let name of await readdir(root)) {
-				if (name.includes(".dead-")) await chmod(join(root, name, "locked"), 0o700);
+			for (let name of await readdir(join(root, "ready"))) {
+				if (name.includes(".dead-")) {
+					let target = join(root, "ready", name, "locked");
+					if (process.platform === "win32") {
+						spawnSync("icacls.exe", [target, "/remove:d", "*S-1-1-0", "/q"], { windowsHide: true });
+					} else {
+						await chmod(target, 0o700);
+					}
+				}
 			}
 		}
 	});
 
 	test("ends sessions gone chopins left before clearing what their build left, and only then", async () => {
 		let key = windowsToolsKey(recipe);
-		let fresh = await store({ write: installs });
-		await fresh.tools.tools("my-agent");
-		expect(fresh.events).not.toContain("sweep");
-		let resumed = await store({ write: installs, left: root => mkdir(join(root, `${key}.build`)) });
+		let freshStore = await store({ write: installs });
+		await freshStore.tools.tools("my-agent");
+		expect(freshStore.events).not.toContain("sweep");
+		let resumed = await store({
+			write: installs,
+			left: root => mkdir(join(root, "stage", `${key}.build`)),
+		});
 		await resumed.tools.tools("my-agent");
-		expect(resumed.events[0]).toBe("sweep");
+		expect(resumed.events).toContain("sweep");
 	});
 
-	test("refuses a build that leads outside its directory", async () => {
+	test("refuses a build that contains any junction or link", async () => {
 		let outside = await fresh("outside");
 		let { tools, root } = await store({
 			write: async directory => {
@@ -449,18 +683,16 @@ describe("windowsToolsStore", () => {
 				await symlink(outside, join(directory, "home"), "junction");
 			},
 		});
-		expect(tools.tools("my-agent")).rejects.toThrow("leads outside the tools directory");
-		await Bun.sleep(100);
-		expect(await readdir(root)).toEqual([]);
+		await expect(tools.tools("my-agent")).rejects.toThrow("reparse point");
+		expect(await readdir(join(root, "ready"))).toEqual([]);
 	});
 
 	test("fails a build that doesn't make the recipe's programs", async () => {
 		let { tools, root } = await store({ write: async () => {} });
-		expect(tools.tools("my-agent")).rejects.toThrow(
+		await expect(tools.tools("my-agent")).rejects.toThrow(
 			"My-agent's tools was built, but has no my-agent: check its install commands.",
 		);
-		await Bun.sleep(100);
-		expect(await readdir(root)).toEqual([]);
+		expect(await readdir(join(root, "ready"))).toEqual([]);
 	});
 
 	test("fails a build whose declarations are wrong", async () => {
@@ -471,7 +703,7 @@ describe("windowsToolsStore", () => {
 				await writeFile(join(directory, ".chopin", "path.txt"), "..\\up");
 			},
 		});
-		expect(tools.tools("my-agent")).rejects.toThrow("was built, but .chopin\\path.txt names");
+		await expect(tools.tools("my-agent")).rejects.toThrow("was built, but .chopin\\path.txt names");
 	});
 
 	test("copies the folder --install-from names for the build, read-only, and keys it by what it holds", async () => {
@@ -487,7 +719,7 @@ describe("windowsToolsStore", () => {
 		});
 		let made = await tools.tools("my-agent");
 		expect(seen).toEqual(["image-install.ps1"]);
-		expect(builds[0]!.environment.CHOPIN_INSTALL_FROM).toMatch(/\.in[\\/]from$/);
+		expect(builds[0]!.environment.CHOPIN_INSTALL_FROM).toMatch(/stage[\\/].+\.in[\\/]from$/);
 		expect(made.key).not.toBe(windowsToolsKey(recipe));
 	});
 
@@ -510,29 +742,44 @@ describe("windowsToolsStore", () => {
 });
 
 describe("selfContained", () => {
-	test("takes links that stay inside the directory", async () => {
+	test("accepts internal hard links, and refuses any junction/symlink (even internal) or external hard link", async () => {
 		let directory = await fresh("contained");
 		await mkdir(join(directory, "bin"));
 		await writeFile(join(directory, "bin", "elan.exe"), "");
 		await link(join(directory, "bin", "elan.exe"), join(directory, "bin", "lean.exe"));
-		await symlink(join(directory, "bin"), join(directory, "tools"), "junction");
 		await selfContained(directory);
-	});
 
-	test("refuses a link that leads outside it, and a file also linked from outside", async () => {
+		// Even an internal junction is forbidden (I2).
+		let withInternalLink = await fresh("internal-link");
+		await mkdir(join(withInternalLink, "bin"));
+		await symlink(join(withInternalLink, "bin"), join(withInternalLink, "tools"), "junction");
+		await expect(selfContained(withInternalLink)).rejects.toThrow("reparse point");
+
+		// Root itself being a link is forbidden (I1/I2).
+		let rootLink = join(scratch, `root-link-${made++}`);
+		await symlink(directory, rootLink, "junction");
+		await expect(selfContained(rootLink)).rejects.toThrow(/link or not a directory|reparse point/);
+
+		// External hard link is forbidden.
 		let secrets = await fresh("secrets");
 		await writeFile(join(secrets, "token"), "");
-		let led = await fresh("led-out");
-		await symlink(secrets, join(led, "home"), "junction");
-		expect(selfContained(led)).rejects.toThrow(
-			`${join(led, "home")} leads outside the tools directory`,
-		);
 		let shared = await fresh("shared");
 		await link(join(secrets, "token"), join(shared, "token"));
-		expect(selfContained(shared)).rejects.toThrow(
+		await expect(selfContained(shared)).rejects.toThrow(
 			"is also linked from outside the tools directory",
 		);
 	});
+
+	test.skipIf(process.platform === "win32")(
+		"refuses trailing-space, trailing-dot, and reserved DOS device names",
+		async () => {
+			for (let bad of ["sub ", "a.exe.", "NUL", "COM1.txt"]) {
+				let dir = await fresh("badname");
+				await writeFile(join(dir, bad), "");
+				await expect(selfContained(dir)).rejects.toThrow("round-trip");
+			}
+		},
+	);
 });
 
 describe("seedHomes", () => {
@@ -560,11 +807,9 @@ describe("seedHomes", () => {
 			await realpath(join(tools, "elan", "toolchains", "v4.34.0")),
 		);
 		expect(await realpath(join(home, "bin"))).toBe(await realpath(join(tools, "elan", "bin")));
-		// The toolchains folder itself is the home's own: a new toolchain lands there.
 		expect(await realpath(join(home, "toolchains"))).toBe(join(await realpath(home), "toolchains"));
 		await mkdir(join(home, "toolchains", "v4.35.0"));
 		expect(await readdir(join(tools, "elan", "toolchains"))).toEqual(["v4.34.0"]);
-		// The settings are a copy the home may change.
 		await writeFile(join(home, "settings.toml"), "default = 'v4.35.0'");
 		expect(await readFile(join(tools, "elan", "settings.toml"), "utf8")).toBe(
 			"default = 'v4.34.0'",
@@ -573,151 +818,523 @@ describe("seedHomes", () => {
 });
 
 describe("pruneWindowsTools", () => {
-	test("keeps the directories in use or kept, and removes the rest and unfinished builds", async () => {
-		let root = await fresh("prune");
+	test("keeps kept/inUse keys, removes unused and unfinished builds, and never touches sibling launches/", async () => {
+		let parent = await fresh("chopin-parent");
+		let launches = join(parent, "launches");
+		await mkdir(join(launches, "run-1"), { recursive: true });
+		await writeFile(join(launches, "run-1", "keep.txt"), "alive");
+
+		let root = join(parent, "tools");
+		for (let sub of ["ready", "stage", "meta"]) await mkdir(join(root, sub), { recursive: true });
 		for (let key of ["aaaa", "bbbb", "cccc"]) {
-			await mkdir(join(root, key));
-			await writeFile(join(root, `${key}.json`), "{}");
+			await mkdir(join(root, "ready", key));
+			await writeFile(join(root, "meta", `${key}.json`), "{}");
 		}
-		await mkdir(join(root, "dddd.build"));
-		await mkdir(join(root, "dddd.in"));
-		await pruneWindowsTools(root, ["aaaa"], ["bbbb"]);
-		expect((await readdir(root)).sort()).toEqual(["aaaa", "aaaa.json", "bbbb", "bbbb.json"]);
+		await mkdir(join(root, "stage", "dddd.build"));
+		await mkdir(join(root, "stage", "dddd.in"));
+		let remaining = await pruneWindowsTools(root, ["aaaa"], ["bbbb"]);
+		expect(remaining).toEqual([]);
+		expect((await readdir(join(root, "ready"))).sort()).toEqual(["aaaa", "bbbb"]);
+		expect((await readdir(join(root, "meta"))).sort()).toEqual(["aaaa.json", "bbbb.json"]);
+		expect(await readdir(join(root, "stage"))).toEqual([]);
+		// Sibling launches/ untouched.
+		expect(await readFile(join(launches, "run-1", "keep.txt"), "utf8")).toBe("alive");
 	});
 
-	test("leaves a key whose lock a live process holds", async () => {
+	test("leaves a key held by a live lock or active .lock.takeover, and acquires per-key locks before deleting", async () => {
 		let root = await fresh("prune-held");
-		await mkdir(join(root, "eeee"));
+		for (let sub of ["ready", "stage", "meta"]) await mkdir(join(root, sub), { recursive: true });
+		let me = process.pid;
+		let probe = async (pid: number) => pid === me ? { id: "me", at: 1000 } : undefined;
+
+		// Key eeee has a live lock.
+		await mkdir(join(root, "ready", "eeee"));
 		await writeFile(
-			join(root, "eeee.lock"),
-			JSON.stringify({ pid: process.pid, started: Date.now() }),
+			join(root, "meta", "eeee.lock"),
+			JSON.stringify({ pid: process.pid, processStart: "me", started: Date.now() }),
 		);
-		await pruneWindowsTools(
-			root,
-			[],
-			[],
-			async pid => pid === process.pid ? { id: "me", at: 0 } : undefined,
+		// Key ffff has an active .lock.takeover (even while ffff.lock is momentarily absent).
+		await mkdir(join(root, "ready", "ffff"));
+		await writeFile(
+			join(root, "meta", "ffff.lock.takeover"),
+			JSON.stringify({ pid: process.pid, processStart: "me", started: Date.now() }),
 		);
-		expect((await readdir(root)).sort()).toEqual(["eeee", "eeee.lock"]);
+		// Key gggg is initially unlocked, then locked by a concurrent chopin BEFORE prune reaches gggg.
+		await mkdir(join(root, "ready", "aaaa"));
+		await mkdir(join(root, "ready", "gggg"));
+		let releaseG: (() => Promise<void>) | undefined;
+		let deleting = {
+			secure: async () => {},
+			lend: async () => {},
+			reclaim: async () => {},
+			remove: async (target: string) => {
+				if (target.endsWith("aaaa") && !releaseG) {
+					releaseG = await lockImage(join(root, "meta", "gggg.lock"), () => {}, probe);
+				}
+				await rm(target, { recursive: true, force: true });
+			},
+		};
+		try {
+			await pruneWindowsTools(root, [], [], probe, { access: deleting });
+			expect((await readdir(join(root, "ready"))).sort()).toEqual(["eeee", "ffff", "gggg"]);
+			expect((await readdir(join(root, "meta"))).sort()).toEqual([
+				"eeee.lock",
+				"ffff.lock.takeover",
+				"gggg.lock",
+			]);
+		} finally {
+			await releaseG?.();
+		}
+	});
+
+	test("does not follow a symlink root and reports undeletable .dead-* folders", async () => {
+		let target = await fresh("victim");
+		await writeFile(join(target, "secret.txt"), "keep");
+		let linkRoot = join(scratch, `symlink-root-${made++}`);
+		await symlink(target, linkRoot, "junction");
+		expect(await pruneWindowsTools(linkRoot, [])).toEqual([]);
+		expect(await readFile(join(target, "secret.txt"), "utf8")).toBe("keep");
+
+		let root = await fresh("prune-dead");
+		for (let sub of ["ready", "stage", "meta"]) await mkdir(join(root, sub), { recursive: true });
+		let dead = join(root, "ready", "xxxx.dead-1234");
+		await mkdir(dead);
+		let warnings: string[] = [];
+		let remaining = await pruneWindowsTools(root, [], [], async () => undefined, {
+			warn: message => warnings.push(message),
+			access: {
+				secure: async () => {},
+				lend: async () => {},
+				reclaim: async () => {},
+				remove: async () => {
+					throw new Error("Access is denied");
+				},
+			},
+		});
+		expect(remaining).toEqual([dead]);
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]).toContain("xxxx.dead-1234");
 	});
 });
 
-/** What `icacls /reset /t /c /q` prints at its end, as measured on Windows 11 26H2. */
-function resetDone(failed: number) {
-	return `Successfully processed 9 files; Failed processing ${failed} files\r\n`;
+describe("icaclsAccess (mocked protocol and fallback tests)", () => {
+	let key = "C:\\ProgramData\\chopin-0123abcd\\tools\\ready\\0123456789abcdef";
+
+	test("sends UTF-8 Base64 JSON requests over stdin via -EncodedCommand and handles Unicode, quotes, and errors", async () => {
+		let seen: Array<{ program: string; args: string[]; request: WindowsAccessRequest }> = [];
+		let fake: Command = (program, args, input) => {
+			let request = decodeAccessRequest(input ?? "");
+			seen.push({ program, args, request });
+			expect(input).toContain("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)");
+			expect(args).toContain("-EncodedCommand");
+			expect(args).toContain("-OutputFormat");
+			return {
+				status: 0,
+				stdout: 'localized preamble\r\n{"ok":true,"result":"ok"}\r\n',
+				stderr: "",
+			};
+		};
+		let access = icaclsAccess(fake, "C:\\Windows");
+		let unicodeRoot =
+			"C:\\ProgramData\\chopin-0123abcd\\t\u00f6\u00f6ls-\u65e5\u672c\u8a9e-'\\tools";
+		await access.secure(unicodeRoot);
+		await access.prepare?.(key);
+		await access.lend([key, `${key}.build`], agentSid, [`${key}.in`]);
+		await access.reclaim(key, agentSid);
+		await access.remove?.(`${key}.dead-1`);
+
+		expect(seen.map(call => call.request)).toEqual([
+			{ op: "secure", root: unicodeRoot },
+			{ op: "prepare", directory: key },
+			{ op: "lend", write: [key, `${key}.build`], read: [`${key}.in`], sid: agentSid },
+			{ op: "reclaim", folder: key, lentSid: agentSid },
+			{ op: "remove", path: `${key}.dead-1` },
+		]);
+	});
+
+	test("propagates helper JSON errors and uses SYSTEMROOT fallback when SystemRoot is unset", async () => {
+		let prevSystemRoot = process.env.SystemRoot;
+		let prevUpper = process.env.SYSTEMROOT;
+		try {
+			delete process.env.SystemRoot;
+			process.env.SYSTEMROOT = "D:\\WinAlt";
+			expect(windowsPath()[1]).toBe("D:\\WinAlt");
+			expect(typeof windowsTar()).toBe("function");
+
+			let calledProgram = "";
+			let failing: Command = program => {
+				calledProgram = program;
+				return {
+					status: 1,
+					stdout: JSON.stringify({ ok: false, error: "path is a reparse point" }),
+					stderr: "",
+				};
+			};
+			await expect(icaclsAccess(failing).secure("C:\\ProgramData\\chopin-0123abcd\\tools"))
+				.rejects.toThrow("path is a reparse point");
+			expect(calledProgram).toBe(
+				join("D:\\WinAlt", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+			);
+		} finally {
+			if (prevSystemRoot === undefined) delete process.env.SystemRoot;
+			else process.env.SystemRoot = prevSystemRoot;
+			if (prevUpper === undefined) delete process.env.SYSTEMROOT;
+			else process.env.SYSTEMROOT = prevUpper;
+		}
+	});
+});
+
+/** Helper to run inline PowerShell 5.1 in native Windows tests. */
+function runPs(script: string) {
+	let encoded = Buffer.from(
+		`$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n${script}`,
+		"utf16le",
+	).toString("base64");
+	return spawnSync(
+		join(
+			process.env.SystemRoot || process.env.SYSTEMROOT || "C:\\Windows",
+			"System32",
+			"WindowsPowerShell",
+			"v1.0",
+			"powershell.exe",
+		),
+		["-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", encoded],
+		{ encoding: "utf8", windowsHide: true },
+	);
 }
 
-describe("icaclsAccess", () => {
-	let me = "S-1-5-21-1-2-3-1001";
-	let calls: Array<[string, string[]]> = [];
-	/** A Windows that answers whoami, the owner, icacls (`shown`) and the access checks (`found`, in turn). */
-	let fake = (
-		owner: string,
-		icacls = 0,
-		shown: (args: string[]) => string = () => "",
-		found: string[] = [],
-	) =>
-	(program: string, args: string[]) => {
-		calls.push([program, args]);
-		if (program.endsWith("whoami.exe")) {
-			return { status: 0, stdout: `"host\\me","${me}"\r\n`, stderr: "" };
-		}
-		if (program.endsWith("powershell.exe")) {
-			let check = args.at(-1)!.includes("GetAccessControl");
-			return { status: 0, stdout: check ? found.shift() ?? "" : `${owner}\r\n`, stderr: "" };
-		}
-		return { status: icacls, stdout: shown(args), stderr: icacls ? "Access is denied." : "" };
-	};
-	let key = "C:\\ProgramData\\chopin-0123abcd\\0123456789abcdef";
+function sddlOf(path: string) {
+	let res = runPs(
+		`[IO.Directory]::GetAccessControl('${path}', 'Owner, Access').GetSecurityDescriptorSddlForm('Owner, Access')`,
+	);
+	expect(res.status, res.stderr || res.stdout).toBe(0);
+	return res.stdout.trim();
+}
 
-	test("makes a root the connector owns its own: it and the system write, every user and app container reads", async () => {
-		calls = [];
-		await icaclsAccess(fake(me), "C:\\Windows").secure("C:\\ProgramData\\chopin-0123abcd");
-		let icacls = calls.find(([program]) => program.endsWith("icacls.exe"))!;
-		expect(icacls[1]).toEqual([
-			"C:\\ProgramData\\chopin-0123abcd",
-			"/inheritance:r",
-			"/grant:r",
-			`*${me}:(OI)(CI)F`,
-			"*S-1-5-18:(OI)(CI)F",
-			"*S-1-5-32-544:(OI)(CI)F",
-			"*S-1-5-32-545:(OI)(CI)RX",
-			"*S-1-15-2-1:(OI)(CI)RX",
-			"*S-1-15-2-2:(OI)(CI)RX",
-			"/q",
-		]);
-	});
+describe.if(process.platform === "win32")(
+	"Windows native NTFS, ACL, and PowerShell 5.1 hardening",
+	() => {
+		let access = icaclsAccess();
 
-	test("refuses a root another user owns, and changes nothing", async () => {
-		calls = [];
-		expect(
-			icaclsAccess(fake("S-1-5-21-9-9-9-1002"), "C:\\Windows").secure(
-				"C:\\ProgramData\\chopin-0123abcd",
-			),
-		)
-			.rejects.toThrow("belongs to another Windows user (S-1-5-21-9-9-9-1002)");
-		await Bun.sleep(10);
-		expect(calls.some(([program]) => program.endsWith("icacls.exe"))).toBe(false);
-	});
+		test("I1/I4: secure creates protected layout, refuses pre-planted junction without touching target", async () => {
+			let base = await fresh("win-i1");
+			let secret = join(base, "owner-secret");
+			await mkdir(secret);
+			await writeFile(join(secret, "key.pem"), "private");
+			let beforeAcl = sddlOf(secret);
+			expect(beforeAcl).toContain("D:");
 
-	test("takes a root an elevated administrator made, which the Administrators group owns", async () => {
-		calls = [];
-		await icaclsAccess(fake("S-1-5-32-544"), "C:\\Windows").secure(
-			"C:\\ProgramData\\chopin-0123abcd",
-		);
-		expect(calls.some(([program]) => program.endsWith("icacls.exe"))).toBe(true);
-	});
+			let fakeChopin = join(base, "chopin-deadbeef");
+			expect(
+				spawnSync("cmd.exe", ["/d", "/c", "mklink", "/J", fakeChopin, secret], {
+					windowsHide: true,
+				})
+					.status,
+			).toBe(0);
+			await expect(access.secure(join(fakeChopin, "tools"))).rejects.toThrow("reparse point");
+			let afterAcl = sddlOf(secret);
+			expect(afterAcl).toBe(beforeAcl);
+			expect(await readFile(join(secret, "key.pem"), "utf8")).toBe("private");
+			await access.remove?.(fakeChopin);
 
-	test("lends a build session's agent user the folders it writes, and what they hold", async () => {
-		calls = [];
-		await icaclsAccess(fake(me), "C:\\Windows").lend([key, `${key}.build`], agentSid);
-		expect(calls.map(([, args]) => args)).toEqual([
-			[key, "/grant", `*${agentSid}:(OI)(CI)M`, "/q"],
-			[`${key}.build`, "/grant", `*${agentSid}:(OI)(CI)M`, "/q"],
-		]);
-	});
+			// Real secure creates chopin-<id>, tools, ready, stage, meta with exact protected policies.
+			let realRoot = join(base, "chopin-1234abcd", "tools");
+			await access.secure(realRoot);
+			expect(sddlOf(join(base, "chopin-1234abcd"))).toContain("D:P");
+			expect(sddlOf(join(base, "chopin-1234abcd"))).toContain("(A;;0x1200a9;;;BU)");
+			expect(sddlOf(join(base, "chopin-1234abcd"))).not.toContain("(A;OICI;0x1200a9;;;BU)");
+			expect(sddlOf(join(realRoot, "meta"))).not.toContain(";;;BU)");
+			expect(sddlOf(join(realRoot, "meta"))).not.toContain("S-1-15-2-1");
+			expect(sddlOf(join(realRoot, "ready"))).toContain("(A;OICI;0x1200a9;;;BU)");
+			expect(sddlOf(join(realRoot, "ready"))).toContain("0x1200a9;;;AC)");
+			expect(sddlOf(join(realRoot, "ready"))).toContain("0x1200a9;;;S-1-15-2-2)");
+		});
 
-	test("takes a folder back by resetting its own access, which Windows carries down, then checks every part", async () => {
-		calls = [];
-		await icaclsAccess(fake(me, 0, () => "", [""]), "C:\\Windows").reclaim(key);
-		expect(calls.filter(([program]) => program.endsWith("icacls.exe")).map(([, args]) => args))
-			.toEqual([
-				[key, "/reset", "/q"],
-			]);
-		expect(calls.filter(([program]) => program.endsWith("powershell.exe"))).toHaveLength(1);
-	});
+		test("I1/I2/I3: refuses <key> as junction, internal junctions, volume-GUID junctions, and AF_UNIX reparse points", async () => {
+			let base = await fresh("win-i2");
+			let root = join(base, "chopin-2234abcd", "tools");
+			await access.secure(root);
 
-	test("resets each part the build gave access of its own, then checks again", async () => {
-		calls = [];
-		let x = `${key}\\x`;
-		await icaclsAccess(
-			fake(me, 0, args => args[0] === x ? resetDone(0) : "", [`${x}\r\n`, ""]),
-			"C:\\Windows",
-		)
-			.reclaim(key);
-		expect(calls.filter(([program]) => program.endsWith("icacls.exe")).map(([, args]) => args))
-			.toEqual([
-				[key, "/reset", "/q"],
-				[x, "/reset", "/c", "/q"],
-			]);
-	});
+			// Finding 2: <key> itself turned into a junction to an outside folder.
+			let outside = join(base, "outside-tools");
+			await mkdir(outside);
+			await writeFile(join(outside, "a.txt"), "x");
+			let keyAsLink = join(root, "ready", "1111111111111111");
+			expect(
+				spawnSync("cmd.exe", ["/d", "/c", "mklink", "/J", keyAsLink, outside], {
+					windowsHide: true,
+				})
+					.status,
+			).toBe(0);
+			await expect(access.reclaim(keyAsLink)).rejects.toThrow("reparse point");
+			await expect(selfContained(keyAsLink)).rejects.toThrow("reparse point");
+			await access.remove?.(keyAsLink);
+			expect(existsSync(join(outside, "a.txt"))).toBe(true);
 
-	test("refuses to call a folder taken back when a part kept access of its own", async () => {
-		let x = `${key}\\x`;
-		expect(
-			icaclsAccess(fake(me, 0, args => args[0] === x ? resetDone(2) : "", [x]), "C:\\Windows")
-				.reclaim(key),
-		).rejects.toThrow(`Couldn't take ${x} back`);
-		expect(
-			icaclsAccess(
-				fake(me, 0, args => args[0] === x ? resetDone(0) : "", [x, x]),
-				"C:\\Windows",
-			).reclaim(key),
-		).rejects.toThrow("still has access of its own");
-	});
+			// Finding 3: internal junction with explicit Users:F on the junction itself.
+			let keyInternal = join(root, "ready", "2222222222222222");
+			await access.prepare?.(keyInternal);
+			await mkdir(join(keyInternal, "realbin"));
+			let internalJ = join(keyInternal, "j");
+			expect(
+				spawnSync(
+					"cmd.exe",
+					["/d", "/c", "mklink", "/J", internalJ, join(keyInternal, "realbin")],
+					{
+						windowsHide: true,
+					},
+				).status,
+			).toBe(0);
+			spawnSync("icacls.exe", [
+				internalJ,
+				"/L",
+				"/inheritance:r",
+				"/grant",
+				"*S-1-5-32-545:F",
+				"/q",
+			], {
+				windowsHide: true,
+			});
+			await expect(access.reclaim(keyInternal)).rejects.toThrow("reparse point");
+			await expect(selfContained(keyInternal)).rejects.toThrow("reparse point");
+			await access.remove?.(keyInternal);
 
-	test("says so when icacls can't set the access", async () => {
-		expect(icaclsAccess(fake(me, 5), "C:\\Windows").secure("C:\\ProgramData\\chopin-0123abcd"))
-			.rejects.toThrow("Access is denied.");
-	});
-});
+			// Finding 9: volume-GUID junction and AF_UNIX socket reparse point.
+			let volId = runPs("(Get-Volume -DriveLetter C).UniqueId").stdout.trim();
+			if (volId.startsWith("\\\\?\\Volume{")) {
+				let keyVol = join(root, "ready", "3333333333333333");
+				await access.prepare?.(keyVol);
+				let volLink = join(keyVol, "vol");
+				expect(
+					spawnSync("cmd.exe", ["/d", "/c", "mklink", "/J", volLink, volId], { windowsHide: true })
+						.status,
+				).toBe(0);
+				await expect(access.reclaim(keyVol)).rejects.toThrow("reparse point");
+				await expect(selfContained(keyVol)).rejects.toThrow("reparse point");
+				await expect(installInputs(keyVol)).rejects.toThrow("isn't a file or a folder");
+				await access.remove?.(keyVol);
+			}
+
+			// AF_UNIX sockaddr_un.sun_path has a 108-byte limit on Windows, so keep the test path short.
+			let shortScratch = await mkdtemp(join(tmpdir(), "cu-"));
+			try {
+				let shortRoot = join(shortScratch, "t");
+				await access.secure(shortRoot);
+				let keyUnix = join(shortRoot, "ready", "4444");
+				await access.prepare?.(keyUnix);
+				let sockPath = join(keyUnix, "a.sock");
+				let server = createServer();
+				await new Promise<void>((resolve, reject) => {
+					server.once("error", reject);
+					server.listen(sockPath, () => resolve());
+				});
+				try {
+					await expect(access.reclaim(keyUnix)).rejects.toThrow("reparse point");
+					await expect(selfContained(keyUnix)).rejects.toThrow("reparse point");
+					await expect(installInputs(keyUnix)).rejects.toThrow("isn't a file or a folder");
+				} finally {
+					await new Promise<void>(resolve => server.close(() => resolve()));
+				}
+			} finally {
+				await access.remove?.(shortScratch);
+			}
+		});
+
+		test("I2/F4: refuses trailing-space, trailing-dot, and NUL names created via \\\\?\\ beside clean decoys", async () => {
+			let base = await fresh("win-i2-names");
+			let root = join(base, "chopin-3234abcd", "tools");
+			await access.secure(root);
+
+			for (
+				let [suffix, setup] of [
+					[
+						"space",
+						(dir: string) => `
+					[IO.Directory]::CreateDirectory('${dir}\\sub') | Out-Null
+					Add-Type -Language CSharp 'using System; using System.Runtime.InteropServices; public class Mk4a { [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] public static extern bool CreateDirectoryW(string p, IntPtr sa); }'
+					if (-not [Mk4a]::CreateDirectoryW('\\\\?\\${dir}\\sub ', [IntPtr]::Zero)) { throw 'mkdir failed' }
+				`,
+					],
+					[
+						"dot",
+						(dir: string) => `
+					Set-Content '${dir}\\a.exe' 'decoy'
+					Add-Type -Language CSharp 'using System; using System.Runtime.InteropServices; public class Mk4b { [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr CreateFileW(string p, uint a, uint s, IntPtr sa, uint d, uint f, IntPtr t); [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h); }'
+					$h = [Mk4b]::CreateFileW('\\\\?\\${dir}\\a.exe.', 0x40000000, 7, [IntPtr]::Zero, 2, 0x80, [IntPtr]::Zero)
+					if ($h -eq [IntPtr](-1)) { throw 'create failed' }
+					[Mk4b]::CloseHandle($h) | Out-Null
+				`,
+					],
+					[
+						"nul",
+						(dir: string) => `
+					Add-Type -Language CSharp 'using System; using System.Runtime.InteropServices; public class Mk4c { [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr CreateFileW(string p, uint a, uint s, IntPtr sa, uint d, uint f, IntPtr t); [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h); }'
+					$h = [Mk4c]::CreateFileW('\\\\?\\${dir}\\NUL', 0x40000000, 7, [IntPtr]::Zero, 2, 0x80, [IntPtr]::Zero)
+					if ($h -eq [IntPtr](-1)) { throw 'create failed' }
+					[Mk4c]::CloseHandle($h) | Out-Null
+				`,
+					],
+				] as const
+			) {
+				let keyDir = join(root, "ready", `555555555555${suffix}`);
+				await access.prepare?.(keyDir);
+				let created = runPs(setup(keyDir));
+				expect(created.status).toBe(0);
+				await expect(access.reclaim(keyDir)).rejects.toThrow("round-trip");
+				await expect(selfContained(keyDir)).rejects.toThrow("round-trip");
+				await access.remove?.(keyDir);
+				expect(existsSync(keyDir)).toBe(false);
+			}
+		});
+
+		test("I3/I7: reclaims >290-char long paths and Unicode paths with protected Users:F DACLs and verifies ownership", async () => {
+			let base = await fresh("win-i3-long");
+			let root = join(base, "chopin-4234abcd", "tools");
+			await access.secure(root);
+			let keyDir = join(root, "ready", "6666666666666666");
+			await access.prepare?.(keyDir);
+
+			// Create a >290-char path and a Unicode folder with protected Users:F DACL.
+			let unicodeDir = join(keyDir, "t\u00f6\u00f6ls-\u65e5\u672c\u8a9e");
+			await mkdir(unicodeDir);
+			await writeFile(join(unicodeDir, "hello.txt"), "utf8");
+			spawnSync(
+				"icacls.exe",
+				[unicodeDir, "/inheritance:r", "/grant", "*S-1-5-32-545:(OI)(CI)F", "/q"],
+				{ windowsHide: true },
+			);
+			let deep = runPs(`
+			Add-Type -Language CSharp @"
+using System; using System.Runtime.InteropServices;
+public class LongMk {
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] public static extern bool CreateDirectoryW(string p, IntPtr sa);
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr CreateFileW(string p, uint a, uint s, IntPtr sa, uint d, uint f, IntPtr t);
+  [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
+}
+"@
+			$cur = '${keyDir}'
+			for ($i = 0; $i -lt 7; $i++) {
+				$cur = "$cur\\seg_$($i)_0123456789012345678901234567890123456789"
+				if (-not [LongMk]::CreateDirectoryW("\\\\?\\$cur", [IntPtr]::Zero)) { throw "mkdir $i failed" }
+			}
+			$file = "$cur\\deep.txt"
+			$h = [LongMk]::CreateFileW("\\\\?\\$file", 0x40000000, 7, [IntPtr]::Zero, 2, 0x80, [IntPtr]::Zero)
+			if ($h -eq [IntPtr](-1)) { throw "file failed" }
+			[LongMk]::CloseHandle($h) | Out-Null
+			$file.Length
+		`);
+			expect(deep.status).toBe(0);
+			expect(Number(deep.stdout.trim())).toBeGreaterThan(290);
+
+			await access.reclaim(keyDir);
+			await selfContained(keyDir);
+
+			let verify = runPs(`
+			$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+			$acl = [IO.Directory]::GetAccessControl('${unicodeDir}', 'Owner, Access')
+			$owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+			$exp = $acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]).Count
+			$inh = $acl.GetAccessRules($false, $true, [Security.Principal.SecurityIdentifier]).Count
+			"$($owner -eq $me)|$($acl.AreAccessRulesProtected)|$exp|$inh"
+		`);
+			expect(verify.status).toBe(0);
+			expect(verify.stdout.trim()).toBe("True|False|0|6");
+			await access.remove?.(keyDir);
+		});
+
+		test("I5/I6/F8/F15: locks record processStart, take over SYSTEM-reused PIDs, survive DELETE_PENDING, and retry concurrent record overwrites", async () => {
+			let probe = processStart("win32");
+			let sysStart = await probe(4);
+			expect(sysStart).toBeDefined();
+			expect(await holds({ pid: 4, processStart: "1", started: 1 }, probe)).toBe(false);
+
+			let base = await fresh("win-locks");
+			let lockPath = join(base, "k.lock");
+			// Stale lock whose PID was reused by SYSTEM (PID 4): must be taken over, never wedged.
+			await writeFile(lockPath, JSON.stringify({ pid: 4, processStart: "1", started: 1 }));
+			let release = await lockImage(lockPath, () => {}, probe);
+			let body = JSON.parse(await readFile(lockPath, "utf8"));
+			expect(body.pid).toBe(process.pid);
+			expect(typeof body.processStart).toBe("string");
+			expect(await tryLockImage(lockPath, probe)).toBeUndefined();
+			await release();
+			expect(existsSync(lockPath)).toBe(false);
+
+			// Concurrent record overwrite on unchecked-programs path while readers read meta/<key>.json.
+			let s = await store({
+				recipes: new Map([
+					["my-agent", recipe],
+					["my-extra", { ...recipe, name: "my-extra", programs: ["my-extra"] }],
+				]),
+				write: async directory => {
+					await installs(directory);
+					await writeFile(join(directory, "my-extra.cmd"), "");
+				},
+			});
+			let built = await s.tools.tools("my-agent");
+			let recordPath = join(s.root, "meta", `${built.key}.json`);
+			let reading = new AbortController();
+			let reader = (async () => {
+				while (!reading.signal.aborted) {
+					await readFile(recordPath, "utf8").catch(() => "");
+				}
+			})();
+			try {
+				// Open a second store with only my-extra added so unchecked-programs path rewrites <key>.json.
+				let store2 = await windowsToolsStore(
+					new Map([
+						["my-agent", recipe],
+						["my-extra", { ...recipe, name: "my-extra", programs: ["my-extra"] }],
+					]),
+					{
+						base: s.base,
+						root: s.root,
+						pins,
+						download: async () => {},
+						run: async () => ({ code: 1, output: "should not rebuild" }),
+						access: {
+							secure: async () => {},
+							lend: async () => {},
+							reclaim: async () => {},
+						},
+					},
+				);
+				let extra = await store2.tools("my-extra");
+				expect(extra.key).toBe(built.key);
+			} finally {
+				reading.abort();
+				await reader;
+			}
+		});
+
+		test("F11/F14: windowsBuildScript runs subsequent commands after early exit 0 and powershellCommand survives cmd /c", async () => {
+			let dir = await fresh("win-ps-script");
+			let marker = join(dir, "step2.txt");
+			let scriptPath = join(dir, "a%TEMP%b it's\u2018ok\u2019", "build.ps1");
+			await mkdir(join(dir, "a%TEMP%b it's\u2018ok\u2019"), { recursive: true });
+			// Provide dummy node.cmd / git.cmd so the preflight checks pass without real binaries.
+			await writeFile(join(dir, "node.cmd"), "@echo v24.0.0\r\n");
+			await writeFile(join(dir, "git.cmd"), "@echo git 2.56\r\n");
+			await writeFile(
+				scriptPath,
+				windowsBuildScript({
+					name: "test-agent",
+					programs: ["x"],
+					install: [
+						`$env:CHOPIN_CARRY = 'yes'; exit 0`,
+						`Set-Content -LiteralPath '${marker}' -Value $env:CHOPIN_CARRY`,
+					],
+				}),
+			);
+			let cmdLine = powershellCommand(scriptPath);
+			let res = spawnSync("cmd.exe", ["/d", "/c", cmdLine], {
+				encoding: "utf8",
+				windowsHide: true,
+				windowsVerbatimArguments: true,
+				env: { ...process.env, Path: `${dir};${process.env.Path ?? ""}` },
+			});
+			expect(res.status).toBe(0);
+			expect((await readFile(marker, "utf8")).trim()).toBe("yes");
+		});
+	},
+);

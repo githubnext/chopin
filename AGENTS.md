@@ -56,7 +56,7 @@ bun run docker:down         # tear down the local Compose project
 
 - **Gate `format, lint, types, tests`:** `format, lint, and types`, unit tests in 3 shards (`.github/bun-test-timings.json`), and `PostgreSQL contract`.
 - **Gate `e2e`:** browser integration in 32 shards (`e2e/shard-timings.json`), browser design in 8 shards (`e2e/design/shard-timings.json`; shard 1 also runs development startup checks), and `browser diagrams`.
-- **Independent jobs (outside those two gates):** `container` (Docker image build), `chopin CLI` (compiled binary smoke test) followed by `chopin CLI (Windows)` (`.exe` startup + `install.ps1` test), `conversation plan` in 6 shards of its sealed image (`e2e/conversation-plan.Dockerfile`, `e2e/conversation-plan.shard-timings.json`), and `microVMs (KVM)`.
+- **Independent jobs (outside those two gates):** `container` (Docker image build), `chopin CLI` (compiled binary smoke test) followed by `chopin CLI (Windows)` (`.exe` startup, `install.ps1`, and Windows tools directory tests), `conversation plan` in 6 shards of its sealed image (`e2e/conversation-plan.Dockerfile`, `e2e/conversation-plan.shard-timings.json`), and `microVMs (KVM)`.
 
 `e2e/shard-balance.ts` assigns whole files and splits files longer than a worker's share of a shard into runs of consecutive tests unless the file runs in `serial` mode. Timings files only balance shards; a missing or stale entry never drops a test. Refresh timings with:
 
