@@ -200,9 +200,20 @@ test(
 		await expect(specimen.getByRole("heading", { name: "Past decisions" })).toBeVisible();
 		let past = specimen.locator("[data-decision-past]");
 		await expect(past).toHaveCount(4);
-		await expect(past.first()).toHaveAttribute("aria-current", "page");
+		let current = past.nth(2);
+		await expect(current).toHaveAttribute("aria-current", "page");
+		await expect(current).toContainText("Discarded");
 		await expect(specimen.locator('[aria-current="page"]')).toHaveCount(1);
 		await expect(past.nth(3)).toContainText("Expired");
+		// On the row on screen, how it closed steps up to the secondary ink, as its place does.
+		let ink = (selector: string) =>
+			current.locator(selector).evaluate(element => getComputedStyle(element).color);
+		expect(await ink(".decision-row-outcome")).toBe(await ink(".decision-row-place"));
+		expect(
+			await past.nth(3).locator(".decision-row-outcome").evaluate(element =>
+				getComputedStyle(element).color
+			),
+		).not.toBe(await ink(".decision-row-place"));
 		await expect(specimen.getByRole("button", { name: "Show more past decisions" })).toBeVisible();
 		await expect(grid.getByRole("status").filter({ hasText: "Loading past decisions…" }))
 			.toBeVisible();
@@ -216,47 +227,73 @@ test(
 	},
 );
 
-test("a past decision shows to read: the answer chosen, who answered, nothing to answer or step to", async ({ page }) => {
-	let audit = plate(page, "decisions-inbox");
-	let answered = audit.getByRole("group", { name: "Past decision, answered" });
-	await answered.scrollIntoViewIfNeeded();
-	await expect(answered.locator(".decisions-inbox-position")).toHaveText("Past decision");
-	let card = answered.locator("[data-past-card]");
-	await expect(card.getByRole("heading", { name: "Sidebar density?" })).toBeVisible();
-	await expect(card.locator(".question-option[data-selected]")).toHaveText(
-		/Compact rows, comfortable section spacing/,
-	);
-	await expect(card.locator(".question-option")).toHaveCount(3);
-	await expect(card).toContainText(/Answered by @olivia/);
-	await expect(answered.getByRole("link", { name: "Open in document" })).toHaveAttribute(
-		"href",
-		"/documents/octo-org/chopin/decisions-sidebar?decision=past-density",
-	);
-	await expect(answered.getByRole("link", { name: "Decisions sidebar" })).toBeVisible();
-	// Nothing answers it, and K and J have nothing to step to.
-	await expect(card.getByRole("radio")).toHaveCount(0);
-	await expect(card.getByRole("checkbox")).toHaveCount(0);
-	await expect(card.getByRole("textbox")).toHaveCount(0);
-	await expect(answered.getByRole("button", { name: /^(Save|Reopen|Discard)/ })).toHaveCount(0);
-	await expect(answered.getByRole("button", { name: /decision$/ })).toHaveCount(0);
-	await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
-	await page.keyboard.press("j");
-	await page.keyboard.press("k");
-	await expect(card.locator(".question-option[data-selected]")).toHaveText(
-		/Compact rows, comfortable section spacing/,
-	);
+test(
+	"a past decision shows to read: the answer chosen, who answered, nothing to answer or step to",
+	async ({ page }, info) => {
+		let audit = plate(page, "decisions-inbox");
+		let answered = audit.getByRole("group", { name: "Past decision, answered" });
+		await answered.scrollIntoViewIfNeeded();
+		await expect(answered.locator(".decisions-inbox-position")).toHaveText("Past decision");
+		let card = answered.locator("[data-past-card]");
+		await expect(card.getByRole("heading", { name: "Sidebar density?" })).toBeVisible();
+		await expect(card.locator(".question-option[data-selected]")).toHaveText(
+			/Compact rows, comfortable section spacing/,
+		);
+		await expect(card.locator(".question-option")).toHaveCount(3);
+		await expect(card).toContainText(/Answered by @olivia/);
+		await expect(answered.getByRole("link", { name: "Open in document" })).toHaveAttribute(
+			"href",
+			"/documents/octo-org/chopin/decisions-sidebar?decision=past-density",
+		);
+		await expect(answered.getByRole("link", { name: "Decisions sidebar" })).toBeVisible();
+		// Nothing answers it, and K and J have nothing to step to.
+		await expect(card.getByRole("radio")).toHaveCount(0);
+		await expect(card.getByRole("checkbox")).toHaveCount(0);
+		await expect(card.getByRole("textbox")).toHaveCount(0);
+		await expect(answered.getByRole("button", { name: /^(Save|Reopen|Discard)/ })).toHaveCount(0);
+		await expect(answered.getByRole("button", { name: /decision$/ })).toHaveCount(0);
+		await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+		await page.keyboard.press("j");
+		await page.keyboard.press("k");
+		await expect(card.locator(".question-option[data-selected]")).toHaveText(
+			/Compact rows, comfortable section spacing/,
+		);
 
-	let two = audit.getByRole("group", { name: "Past decision, two questions" });
-	await expect(two.locator(".question-option[data-selected]")).toHaveText([/Comfortable/, /44px/]);
-	let discarded = audit.getByRole("group", { name: "Past decision, discarded" });
-	await expect(discarded.locator("[data-past-card]")).toContainText("Discarded by @olivia");
-	let expired = audit.getByRole("group", { name: "Past decision, expired" });
-	await expect(expired.locator("[data-past-card]")).toContainText("Nobody answered this question");
-	let cancelled = audit.getByRole("group", { name: "Past decision, cancelled" });
-	await expect(cancelled.locator("[data-past-card]")).toContainText("Machine list density?");
-	await expect(cancelled.locator("[data-past-card]")).toContainText("Cancelled by @olivia");
-	let missing = audit.getByRole("group", { name: "Past decision, not found" });
-	await expect(missing.getByRole("heading", { name: "This decision can't be found" }))
-		.toBeVisible();
-	await expect(missing.getByRole("link", { name: "Open in document" })).toHaveCount(0);
+		let two = audit.getByRole("group", { name: "Past decision, two questions" });
+		await expect(two.locator(".question-option[data-selected]")).toHaveText([
+			/Comfortable/,
+			/44px/,
+		]);
+		let discarded = audit.getByRole("group", { name: "Past decision, discarded" });
+		await expect(discarded.locator("[data-past-card]")).toContainText("Discarded by @olivia");
+		let expired = audit.getByRole("group", { name: "Past decision, expired" });
+		await expect(expired.locator("[data-past-card]")).toContainText(
+			"Nobody answered this question",
+		);
+		let cancelled = audit.getByRole("group", { name: "Past decision, cancelled" });
+		await expect(cancelled.locator("[data-past-card]")).toContainText("Machine list density?");
+		await expect(cancelled.locator("[data-past-card]")).toContainText("Cancelled by @olivia");
+		let missing = audit.getByRole("group", { name: "Past decision, not found" });
+		await expect(missing.getByRole("heading", { name: "This decision can't be found" }))
+			.toBeVisible();
+		await expect(missing.getByRole("link", { name: "Open in document" })).toHaveCount(0);
+		await scan(
+			page,
+			info,
+			"decisions-inbox-past-cards",
+			'[data-audit-item="decisions-inbox"] .design-audit-inbox-frame:has([data-past-card])',
+		);
+	},
+);
+
+test("a past row whose decision was opened again since goes to its open address", async ({ page }) => {
+	let reopened = plate(page, "decisions-inbox").getByRole("group", {
+		name: "Past decision, opened again",
+	});
+	await reopened.scrollIntoViewIfNeeded();
+	// Its own read finds nothing; its document is read again, and it is open there.
+	await expect(reopened.locator(".decisions-inbox-position")).toHaveText("13 of 13");
+	await expect(reopened.getByRole("heading", { name: "This decision can't be found" }))
+		.toHaveCount(0);
+	await expect(reopened.locator("[data-inbox-card]")).toBeVisible();
 });
