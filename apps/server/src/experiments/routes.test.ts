@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
-import { MICROVMS } from "../testing/microvms";
+import { MICROVMS, WINDOWS_SESSIONS } from "../testing/microvms";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -3602,13 +3602,28 @@ const OLDER = {
 	[CONNECTOR_PROTOCOL_HEADER]: "7",
 	...MICROVMS,
 };
+/** chopin 0.0.30 saying its agents each run in a Windows session of their own. */
+const OLDER_WINDOWS = {
+	[CONNECTOR_VERSION_HEADER]: "0.0.30",
+	[CONNECTOR_PROTOCOL_HEADER]: "7",
+	...WINDOWS_SESSIONS,
+};
 /** A current connector that doesn't say where its agents run. */
 const UNSAID = {
 	[CONNECTOR_VERSION_HEADER]: "dev",
 	[CONNECTOR_PROTOCOL_HEADER]: String(CONNECTOR_PROTOCOLS.max),
 };
+/** A current connector whose agents each run in a Windows session of their own. */
+const WINDOWS = {
+	[CONNECTOR_VERSION_HEADER]: "dev",
+	[CONNECTOR_PROTOCOL_HEADER]: String(CONNECTOR_PROTOCOLS.max),
+	...WINDOWS_SESSIONS,
+};
 
-/** `ask` from an older connector is told to update, and from one that doesn't say, refused. */
+/**
+ * `ask` from an older connector is told to update, whatever it says of its agents, and from one that
+ * doesn't say, refused.
+ */
 async function repositoryStoreSetup() {
 	let storage = new MemoryStorage();
 	let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
@@ -3769,19 +3784,24 @@ test("a connector that would run agents outside a microVM gets no login to a rep
 		ask(laptop.machineToken, { planner: credential }, headers)
 	);
 	expect(server.logins.size).toBe(0);
+	// A current Windows connector runs each agent apart too, in a session of its own.
+	expect((await ask(laptop.machineToken, { planner: credential }, WINDOWS)).status).toBe(200);
+	expect(server.logins.size).toBe(1);
 });
 
 async function refusedOutsideMicrovms(ask: (headers: Record<string, string>) => Promise<Response>) {
-	let older = await ask(OLDER);
-	expect(older.status).toBe(409);
-	let told = await older.json();
-	expect(told).toEqual({
-		error: CONNECTOR_UPDATE_REQUIRED,
-		message: "chopin 0.0.30 runs agents outside a microVM, and https://chopin.test runs each "
-			+ "agent in its own NVX microVM. Run `chopin update 0.1.3`, then connect again.",
-		protocol: CONNECTOR_PROTOCOLS,
-		version: "0.1.3",
-	});
+	for (let headers of [OLDER, OLDER_WINDOWS]) {
+		let older = await ask(headers);
+		expect(older.status).toBe(409);
+		let told = await older.json();
+		expect(told).toEqual({
+			error: CONNECTOR_UPDATE_REQUIRED,
+			message: "chopin 0.0.30 runs agents outside a microVM, and https://chopin.test runs each "
+				+ "agent in its own NVX microVM. Run `chopin update 0.1.3`, then connect again.",
+			protocol: CONNECTOR_PROTOCOLS,
+			version: "0.1.3",
+		});
+	}
 	let unsaid = await ask(UNSAID);
 	expect(unsaid.status).toBe(409);
 	expect(await unsaid.json()).toEqual({
@@ -3809,6 +3829,9 @@ test("a connector that would run agents outside a microVM gets no GitHub token",
 	expect((await ask({ repository: "org/repo", purpose: "run", run: id })(CURRENT)).status)
 		.toBe(200);
 	expect(minted).toHaveLength(1);
+	expect((await ask({ repository: "org/repo", purpose: "run", run: id })(WINDOWS)).status)
+		.toBe(200);
+	expect(minted).toHaveLength(2);
 });
 
 test("a connector that would run agents outside a microVM gets no MCP token", async () => {
@@ -3831,6 +3854,7 @@ test("a connector that would run agents outside a microVM gets no MCP token", as
 		);
 	await refusedOutsideMicrovms(ask);
 	expect((await (await ask(CURRENT)).json()).token).toStartWith("chopin_mcp_");
+	expect((await (await ask(WINDOWS)).json()).token).toStartWith("chopin_mcp_");
 });
 
 test("a connector that would run agents outside a microVM is handed no AI launch", async () => {
@@ -3866,6 +3890,8 @@ test("a connector that would run agents outside a microVM is handed no AI launch
 	expect(launched).toEqual([]);
 	await ask(CURRENT);
 	expect(launched).toHaveLength(1);
+	await ask(WINDOWS);
+	expect(launched).toHaveLength(2);
 });
 
 test("a connector that would run agents outside a microVM is handed no database login", async () => {
@@ -3886,4 +3912,5 @@ test("a connector that would run agents outside a microVM is handed no database 
 	expect(problem.status).toBe(200);
 	expect((await ask(CURRENT)).status).toBe(200);
 	expect(server.passwords.size).toBe(1);
+	expect((await ask(WINDOWS)).status).toBe(200);
 });

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
-import { MICROVMS } from "../../testing/microvms";
+import { MICROVMS, WINDOWS_SESSIONS } from "../../testing/microvms";
 import { testLease } from "../../storage/contract-support";
 import { AGENT_VERSION, LINK_CLOSE } from "@chopin/agent-link";
 import {
@@ -1206,6 +1206,13 @@ describe("choosing a machine for a document", () => {
 		let told = await older.json();
 		expect(told.error).toBe(CONNECTOR_UPDATE_REQUIRED);
 		expect(told.message).toStartWith("chopin 0.0.30 runs agents outside a microVM");
+		let olderWindows = await ask({
+			[CONNECTOR_VERSION_HEADER]: "0.0.30",
+			[CONNECTOR_PROTOCOL_HEADER]: "7",
+			...WINDOWS_SESSIONS,
+		});
+		expect(olderWindows.status).toBe(409);
+		expect((await olderWindows.json()).error).toBe(CONNECTOR_UPDATE_REQUIRED);
 		// A current one that doesn't say its agents run in microVMs is refused.
 		let unsaid = await ask({
 			[CONNECTOR_VERSION_HEADER]: "dev",
@@ -1216,6 +1223,14 @@ describe("choosing a machine for a document", () => {
 		expect(issue).not.toHaveBeenCalled();
 		expect((await ask(CONNECTOR)).status).toBe(200);
 		expect(issue).toHaveBeenCalledTimes(1);
+		// A current Windows connector runs each agent apart too, in a session of its own.
+		let windows = await ask({
+			[CONNECTOR_VERSION_HEADER]: "dev",
+			[CONNECTOR_PROTOCOL_HEADER]: String(CONNECTOR_PROTOCOLS.max),
+			...WINDOWS_SESSIONS,
+		});
+		expect(windows.status).toBe(200);
+		expect(issue).toHaveBeenCalledTimes(2);
 	});
 
 	it("stops the Planner when the chosen machine disconnects or is revoked, and gives it no credential once its owner can't push", async () => {
