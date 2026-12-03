@@ -33,13 +33,24 @@ function listener(name: string) {
 	return (server.address() as { port: number }).port;
 }
 
-/** Ask the proxy `head`, then give it `after` once it has answered; resolves with everything it said. */
-function ask(proxy: Proxy, head: string, after?: string): Promise<string> {
-	return new Promise(done => {
+/**
+ * Ask the proxy `head`, a list of pieces written one at a time, then give it `after` once it has
+ * answered; resolves with everything it said once it closes the connection, and fails if it hasn't
+ * within 2 s.
+ */
+function ask(proxy: Proxy, head: string | string[], after?: string): Promise<string> {
+	return new Promise((done, fail) => {
 		let socket = connect(proxy.port, "127.0.0.1");
 		let said = "";
 		socket.setEncoding("latin1");
-		socket.on("connect", () => socket.write(head));
+		socket.on("connect", async () => {
+			for (let [index, piece] of [head].flat().entries()) {
+				if (index) await Bun.sleep(20);
+				if (!socket.destroyed) socket.write(piece);
+			}
+		});
+		// A connection the proxy resets is closed as well.
+		socket.on("error", () => {});
 		socket.on("data", chunk => {
 			said += chunk;
 			if (after && said.includes("\r\n\r\n") && !said.includes("sent")) {
@@ -47,8 +58,14 @@ function ask(proxy: Proxy, head: string, after?: string): Promise<string> {
 				said += "sent";
 			}
 		});
-		socket.on("close", () => done(said));
-		setTimeout(() => socket.destroy(), 2000);
+		let timer = setTimeout(() => {
+			socket.destroy();
+			fail(new Error(`the proxy kept the connection open; it said ${JSON.stringify(said)}`));
+		}, 2000);
+		socket.on("close", () => {
+			clearTimeout(timer);
+			done(said);
+		});
 	});
 }
 
@@ -377,20 +394,208 @@ test("a proxy that serves launches tunnels only connections that open with a liv
 	let tunnelled = await ask(proxy, `${LAUNCH_LINE}${secret}\n${connect}`, "hello");
 	expect(tunnelled).toContain("HTTP/1.1 200 Connection Established");
 	expect(tunnelled).toContain("echo:hello");
-	// The line may come in pieces, and a plain request follows it as well as a CONNECT does.
-	let plain = await ask(
-		proxy,
-		`${LAUNCH_LINE}${secret}\r\nGET http://host.chopin.internal:${port}/ HTTP/1.1\r\nhost: x\r\n\r\n`,
-	);
+	// The line may come in pieces, split between its `\r` and `\n` too, and a plain request follows
+	// it as well as a CONNECT does.
+	let plain = await ask(proxy, [
+		LAUNCH_LINE,
+		secret.slice(0, 20),
+		`${secret.slice(20)}\r`,
+		`\nGET http://host.chopin.internal:${port}/ HTTP/1.1\r\nhost: x\r\n\r\n`,
+	]);
 	expect(plain).toContain("HTTP/1.1 200 OK");
-	// Without the line, with another launch's secret, or with one that ended: closed, and nothing
-	// said, not even what was wrong.
+	// Without the line, with a secret of the same shape this proxy never issued while one it did is
+	// live, with a live one and more after it, or with one that ended: closed, and nothing said, not
+	// even what was wrong.
 	expect(await ask(proxy, connect)).toBe("");
-	expect(await ask(proxy, `${LAUNCH_LINE}${launches.issue()}x\n${connect}`)).toBe("");
+	let unissued = launchSecrets().issue();
+	expect(unissued).toHaveLength(secret.length);
+	expect(launches.live(secret)).toBe(true);
+	expect(await ask(proxy, `${LAUNCH_LINE}${unissued}\n${connect}`)).toBe("");
+	expect(await ask(proxy, `${LAUNCH_LINE}${secret}x\n${connect}`)).toBe("");
 	launches.end(secret);
 	expect(await ask(proxy, `${LAUNCH_LINE}${secret}\n${connect}`)).toBe("");
-	// A line that never ends is not waited for.
+});
+
+/**
+ * A server on loopback that echoes what each connection sends, for as long as it stays open, and
+ * counts the connections it took and those still open.
+ */
+function echoer() {
+	let taken = 0;
+	let open = 0;
+	let server = createServer(socket => {
+		taken++;
+		open++;
+		socket.once("close", () => open--);
+		socket.on("error", () => {});
+		socket.on("data", data => socket.write(`echo:${data}`));
+	}).listen(0, "127.0.0.1");
+	servers.push(server);
+	return {
+		port: (server.address() as { port: number }).port,
+		taken: () => taken,
+		open: () => open,
+	};
+}
+
+/** Waits until `check` holds; fails if it doesn't within 2 s. */
+async function until(check: () => boolean, what: string) {
+	for (let waited = 0; !check(); waited += 10) {
+		if (waited >= 2000) throw new Error(`waited 2 s for ${what}`);
+		await Bun.sleep(10);
+	}
+}
+
+/** A connection to the proxy, and what it has said on it so far. */
+async function connection(proxy: Proxy) {
+	let socket = connect(proxy.port, "127.0.0.1");
+	let said = "";
+	let closed = false;
+	socket.setEncoding("latin1");
+	socket.on("data", chunk => (said += chunk));
+	socket.on("error", () => {});
+	socket.once("close", () => (closed = true));
+	await new Promise(done => socket.once("connect", done));
+	return {
+		socket,
+		said: () => said,
+		hears: (text: string) => until(() => said.includes(text), `the proxy to say ${text}`),
+		closes: () => until(() => closed, "the proxy to close the connection"),
+	};
+}
+
+test("a launch's line longer than its limit is closed at once, and never compared", async () => {
+	let launches = launchSecrets();
+	let compared: number[] = [];
+	let proxy = await startProxy({
+		hosts: [],
+		launches: {
+			...launches,
+			live(secret) {
+				compared.push(secret.length);
+				return launches.live(secret);
+			},
+			hold(secret, socket) {
+				compared.push(secret.length);
+				return launches.hold(secret, socket);
+			},
+		},
+	});
+	proxies.push(proxy);
+	launches.issue();
+	// One that never ends is not waited for, and one that ends past the limit is not read.
 	expect(await ask(proxy, `${LAUNCH_LINE}${"a".repeat(200)}`)).toBe("");
+	expect(await ask(proxy, `${LAUNCH_LINE}${"a".repeat(50_000)}\n`)).toBe("");
+	expect(compared).toEqual([]);
+});
+
+test("a launch's connections waiting for their request close as it ends", async () => {
+	let launches = launchSecrets();
+	let held = Promise.withResolvers<void>();
+	let proxy = await startProxy({
+		hosts: [],
+		launches: {
+			...launches,
+			hold(secret, socket) {
+				let live = launches.hold(secret, socket);
+				held.resolve();
+				return live;
+			},
+		},
+	});
+	proxies.push(proxy);
+	let secret = launches.issue();
+	// The relay writes the line as a program in the launch connects, before the program says anything.
+	let idle = await connection(proxy);
+	idle.socket.write(`${LAUNCH_LINE}${secret}\n`);
+	await held.promise;
+	launches.end(secret);
+	await idle.closes();
+	expect(idle.said()).toBe("");
+});
+
+test("a launch that ends while its destination is looked up is connected nowhere", async () => {
+	let destination = echoer();
+	let launches = launchSecrets();
+	let looking = Promise.withResolvers<void>();
+	let found = Promise.withResolvers<void>();
+	let proxy = await startProxy({
+		hosts: [`registry.corp.example:${destination.port}`],
+		launches,
+		resolve: async () => {
+			looking.resolve();
+			await found.promise;
+			return ["127.0.0.1"];
+		},
+	});
+	proxies.push(proxy);
+	let secret = launches.issue();
+	let client = await connection(proxy);
+	client.socket.write(
+		`${LAUNCH_LINE}${secret}\nCONNECT registry.corp.example:${destination.port} HTTP/1.1\r\n\r\n`,
+	);
+	await looking.promise;
+	launches.end(secret);
+	found.resolve();
+	await client.closes();
+	expect(client.said()).toBe("");
+	// A connection the proxy made would have reached the destination by now.
+	await Bun.sleep(100);
+	expect(destination.taken()).toBe(0);
+});
+
+test("a launch's tunnels and upgraded connections close as it ends, and another launch's stay", async () => {
+	let destination = echoer();
+	let launches = launchSecrets();
+	let proxy = await startProxy({ hosts: [`127.0.0.1:${destination.port}`], launches });
+	proxies.push(proxy);
+	let [ending, staying] = [launches.issue(), launches.issue()];
+	let connect = `CONNECT host.chopin.internal:${destination.port} HTTP/1.1\r\n\r\n`;
+	let tunnel = await connection(proxy);
+	tunnel.socket.write(`${LAUNCH_LINE}${ending}\n${connect}`);
+	await tunnel.hears("200 Connection Established");
+	tunnel.socket.write("one");
+	await tunnel.hears("echo:one");
+	let upgraded = await connection(proxy);
+	upgraded.socket.write(
+		`${LAUNCH_LINE}${ending}\nGET http://host.chopin.internal:${destination.port}/ HTTP/1.1\r\n`
+			+ "upgrade: websocket\r\nconnection: Upgrade\r\n\r\n",
+	);
+	await upgraded.hears("echo:GET / HTTP/1.1");
+	let other = await connection(proxy);
+	other.socket.write(`${LAUNCH_LINE}${staying}\n${connect}`);
+	await other.hears("200 Connection Established");
+	await until(() => destination.open() === 3, "three connections at the destination");
+	launches.end(ending);
+	await tunnel.closes();
+	await upgraded.closes();
+	await until(() => destination.open() === 1, "the ended launch's connections to close there");
+	other.socket.write("two");
+	await other.hears("echo:two");
+	other.socket.destroy();
+});
+
+test("a connection of a launch that doesn't send its request in time is closed, and a tunnel opened in time is not", async () => {
+	let destination = echoer();
+	let launches = launchSecrets();
+	let proxy = await startProxy({
+		hosts: [`127.0.0.1:${destination.port}`],
+		launches,
+		headTimeout: 200,
+	});
+	proxies.push(proxy);
+	let secret = launches.issue();
+	let connect = `CONNECT host.chopin.internal:${destination.port} HTTP/1.1\r\n\r\n`;
+	// Neither one that sends nothing, nor one that sends its line and not all of its request.
+	expect(await ask(proxy, "")).toBe("");
+	expect(await ask(proxy, `${LAUNCH_LINE}${secret}\n${connect.slice(0, 20)}`)).toBe("");
+	let tunnel = await connection(proxy);
+	tunnel.socket.write(`${LAUNCH_LINE}${secret}\n${connect}`);
+	await tunnel.hears("200 Connection Established");
+	await Bun.sleep(400);
+	tunnel.socket.write("later");
+	await tunnel.hears("echo:later");
+	tunnel.socket.destroy();
 });
 
 test("a launch left running by a connector that died is refused by the next connector's proxy", async () => {
