@@ -89,7 +89,12 @@ import {
 import { under } from "./fair-share";
 import type { Caps } from "./fair-share";
 import { launchRepository, withRepositoryReader } from "./launch-reader";
-import { AttestationRefused, attestedMachine, TenantKeys } from "./pool-attestation";
+import {
+	AttestationRefused,
+	attestedMachine,
+	TenantKeys,
+	virtualMachine,
+} from "./pool-attestation";
 import { checkedNeeds, lacking, poolNeeds } from "./needs";
 import { plannerItem, PoolQueue } from "./pool-queue";
 import type { PoolItem } from "./pool-queue";
@@ -2665,7 +2670,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			console.warn(`chopin: a pool machine's attestation was refused: ${error.check}`);
 			fail(error.code);
 		}
-		// The machine's own row is the gate: storage refuses a second of one VM, however close.
+		// Its row of pool attestations, written with the machine's, is the gate: storage refuses a
+		// second pairing of one VM, however close, and one of a fenced VM.
 		let paired = await auth.machines.pairPool(vm.name, vm.resourceId).catch((error: unknown) => {
 			if (error instanceof StorageError && error.failure === "conflict") fail("attestation-in-use");
 			throw error;
@@ -4237,17 +4243,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/**
 	 * The pool's scaler fences an Azure VM that never paired before deleting it, so it can't pair in
 	 * between and be given work: `204` once fenced (now or before), `409` `attestation-in-use` with
-	 * the machine that paired as it, which the scaler must retire first.
+	 * the machine that paired as it, which the scaler must retire first. The ID is read as pairing
+	 * reads it, so `invalid-request` for one that names no virtual machine, which would fence none.
 	 */
 	route("POST", "/api/pool/attestations/fence", async request => {
 		await scalerOrOperator(request);
 		let { resourceId } = z.object({ resourceId: z.string().min(1).max(1024) }).strict().parse(
 			await body(request),
 		);
-		let fenced = await auth.storage.machines.fenceResource(
-			resourceId.toLowerCase(),
-			auth.clock(),
-		);
+		let vm = virtualMachine(resourceId);
+		if (!vm) fail("invalid-request");
+		let fenced = await auth.storage.machines.fenceResource(vm.resourceId, auth.clock());
 		if (fenced.machineId) {
 			return json({ error: "attestation-in-use", machine: fenced.machineId }, 409);
 		}

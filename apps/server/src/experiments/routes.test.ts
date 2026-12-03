@@ -590,6 +590,13 @@ test("a pool machine pairs with its Azure VM's attestation once, ever, even afte
 	let fence = (resourceId: string) =>
 		send(context, "POST", "/api/pool/attestations/fence", { body: { resourceId }, token: scaler });
 	let unpaired = `${rg}/providers/microsoft.compute/virtualmachines/pool-vm-2`;
+	// Only a virtual machine's ID, as pairing reads it, fences one: anything else fences nothing.
+	let odds = ["pool-vm-2", `${unpaired} `, `${rg}/providers/microsoft.compute/virtualmachines/a b`];
+	for (let odd of odds) {
+		let refused = await fence(odd);
+		expect(refused.status, odd).toBe(409);
+		expect((await refused.json()).error, odd).toBe("invalid-request");
+	}
 	expect((await fence(unpaired.toUpperCase())).status).toBe(204);
 	expect((await fence(unpaired)).status).toBe(204);
 	let fencedPairing = await pair(token({ xms_mirid: unpaired }));
