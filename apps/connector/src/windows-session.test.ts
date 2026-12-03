@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
 	chmodSync,
@@ -593,6 +594,30 @@ test("an account Windows made again with a dead chopin's account's name is never
 	expect(sessionRecords(base).map(record => record.id)).toEqual([live.id]);
 });
 
+test("the sweep ends the session of a chopin that recorded no start, once its number is another's", async () => {
+	let base = state();
+	let wxc = fakeWxc();
+	// Its start couldn't be read as it provisioned.
+	let sessions = windowsSessions({
+		state: base,
+		wxcExec: "w",
+		probe: probe([process.pid]),
+		run: wxc.run,
+	});
+	let session = await sessions.provision();
+	let other = running();
+	rewrite(base, session, record => ({ ...record, owner: other, at: Date.now() - 3_600_000 }));
+	// The process with its number now started a minute ago, long after the record was written.
+	let ended = await sweepSessions({
+		state: base,
+		run: wxc.run,
+		probe: async pid => ({ id: `s${pid}`, at: Date.now() - 60_000 }),
+		agentUsers: registry(base, wxc),
+	});
+	expect(ended).toEqual([session.agentUserName]);
+	expect(wxc.accounts.size).toBe(0);
+});
+
 test("a session a live chopin makes while a sweep runs is never ended by it", async () => {
 	let base = state();
 	let wxc = fakeWxc();
@@ -902,6 +927,77 @@ test("chopins taking over a dead chopin's lock at once never both hold it", asyn
 	]);
 	expect(most).toBe(1);
 	expect(readdirSync(join(base, "windows"))).toEqual([]);
+});
+
+test("a lock names when its holder started, so a process given its number soon after is told apart", async () => {
+	let base = state();
+	let lock = join(base, "windows", "provision.lock");
+	let held = "";
+	await withProvisionLock(base, probe(), async () => {
+		held = readFileSync(lock, "utf8");
+	});
+	expect(JSON.parse(held)).toMatchObject({ pid: process.pid, processStart: `s${process.pid}` });
+	// Its holder died, and half a second after it took the lock, another process got its number.
+	let other = running();
+	let { started } = JSON.parse(held);
+	writeFileSync(lock, JSON.stringify({ ...JSON.parse(held), pid: other }));
+	let ran = withProvisionLock(
+		base,
+		async pid => pid === other ? { id: "another start", at: started + 500 } : probe()(pid),
+		async () => "ran",
+	);
+	let first = await Promise.race([
+		ran,
+		new Promise(resolve => setTimeout(resolve, 2_000, "waited")),
+	]);
+	rmSync(lock, { force: true });
+	await ran;
+	expect(first).toBe("ran");
+});
+
+test("a lock Windows won't let go of at once is let go a moment later", async () => {
+	if (process.getuid?.() === 0) return;
+	let base = state();
+	let folder = join(base, "windows");
+	await withProvisionLock(base, probe(), async () => {
+		// As while another chopin reads it.
+		chmodSync(folder, 0o500);
+		setTimeout(() => chmodSync(folder, 0o700), 150);
+	});
+	expect(readdirSync(folder)).toEqual([]);
+});
+
+test("a lock that can't be read as it is taken over keeps the guards of those taking it over", async () => {
+	if (process.getuid?.() === 0) return;
+	let base = state();
+	let folder = join(base, "windows");
+	mkdirSync(folder, { recursive: true });
+	let lock = join(folder, "provision.lock");
+	// A chopin whose number another process has now, and one that died taking its lock over.
+	let other = running();
+	let left = JSON.stringify({
+		pid: other,
+		processStart: "a start long gone",
+		started: 0,
+		nonce: "n",
+	});
+	writeFileSync(lock, left);
+	let guard = join(
+		folder,
+		`provision.lock.takeover-${createHash("sha256").update(left).digest("hex").slice(0, 16)}-1`,
+	);
+	writeFileSync(guard, JSON.stringify({ pid: exited(), nonce: "taker" }));
+	let asked = 0;
+	let ran = withProvisionLock(base, async pid => {
+		// Windows won't let the lock be read for a moment.
+		if (pid === other && asked++ === 0) chmodSync(lock, 0o000);
+		return probe()(pid);
+	}, async () => "ran");
+	await new Promise(resolve => setTimeout(resolve, 300));
+	expect(existsSync(guard)).toBe(true);
+	chmodSync(lock, 0o600);
+	expect(await ran).toBe("ran");
+	expect(readdirSync(folder)).toEqual([]);
 });
 
 test("letting the lock go removes only this chopin's own, and never fails what ran under it", async () => {
