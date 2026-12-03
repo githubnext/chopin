@@ -25,22 +25,26 @@ export type ProxyOptions = {
 	/**
 	 * The launches it serves, where a launch can outlive the connector that started it: each
 	 * connection must then open with its launch's line (see `LaunchSecrets`) before anything else is
-	 * read of it, and one without a live launch's is closed unanswered. A launch left running by a
-	 * connector that died is so refused by a later connector's proxy, whatever port that one listens
-	 * on.
+	 * read of it, and one without a live launch's is closed unanswered, as is one that hasn't sent its
+	 * request within a minute. A launch left running by a connector that died is so refused by a
+	 * later connector's proxy, whatever port that one listens on.
 	 */
 	launches?: LaunchSecrets;
 	/** Hears each connection it refuses, once per host and port, with why. */
 	refused?: (host: string, port: number, why: string) => void;
 	/** Resolves a name; for tests. */
 	resolve?: (host: string) => Promise<string[]>;
+	/** How long a connection of a launch may take to send its request, in ms; for tests. */
+	headTimeout?: number;
 };
 
 const HEAD_LIMIT = 16 * 1024;
 const HEAD_END = Buffer.from("\r\n\r\n");
+const HEAD_TIMEOUT = 60_000;
 
 /** What a connection of a launch opens with, before its request: `chopin-launch <secret>\n`. */
 export const LAUNCH_LINE = "chopin-launch ";
+/** The most a launch's line may take, its end included: a longer one is closed undecoded. */
 const LAUNCH_LINE_LIMIT = 128;
 
 /**
@@ -52,30 +56,53 @@ const LAUNCH_LINE_LIMIT = 128;
 export type LaunchSecrets = {
 	/** A new launch's secret: what its connections open with is `${LAUNCH_LINE}${secret}\n`. */
 	issue(): string;
-	/** The launch has ended: connections that open with its secret are refused from now on. */
+	/**
+	 * The launch has ended: before this returns, every connection of it is closed, whether it waits
+	 * for its request, waits for its destination or carries a tunnel or an upgraded connection, and
+	 * from now on connections that open with its secret are refused. A destination being connected
+	 * for it then is connected nowhere, or closed as it answers.
+	 */
 	end(secret: string): void;
 	/** Whether `secret` is a live launch's. */
 	live(secret: string): boolean;
+	/**
+	 * Holds `socket` as one of the live launch's whose secret is `secret`, for `end` to close; false,
+	 * holding nothing, when no live launch's secret is `secret`.
+	 */
+	hold(secret: string, socket: Socket): boolean;
 };
 
 export function launchSecrets(): LaunchSecrets {
-	let live = new Set<string>();
+	// Each live launch's secret, and the connections held for it.
+	let live = new Map<string, Set<Socket>>();
+	let find = (secret: string) => {
+		let given = Buffer.from(secret);
+		let found: Set<Socket> | undefined;
+		// Every live secret is compared in full, so how long the answer takes says nothing of them.
+		for (let [known, sockets] of live) {
+			let expected = Buffer.from(known);
+			if (expected.length === given.length && timingSafeEqual(expected, given)) found = sockets;
+		}
+		return found;
+	};
 	return {
 		issue() {
 			let secret = randomBytes(32).toString("base64url");
-			live.add(secret);
+			live.set(secret, new Set());
 			return secret;
 		},
-		end: secret => void live.delete(secret),
-		live(secret) {
-			let given = Buffer.from(secret);
-			let found = false;
-			// Every live secret is compared in full, so how long the answer takes says nothing of them.
-			for (let known of live) {
-				let expected = Buffer.from(known);
-				if (expected.length === given.length && timingSafeEqual(expected, given)) found = true;
-			}
-			return found;
+		end(secret) {
+			let sockets = live.get(secret);
+			live.delete(secret);
+			for (let socket of sockets ?? []) socket.destroy();
+		},
+		live: secret => find(secret) !== undefined,
+		hold(secret, socket) {
+			let sockets = find(secret);
+			if (!sockets) return false;
+			sockets.add(socket);
+			socket.once("close", () => sockets.delete(socket));
+			return true;
 		},
 	};
 }
@@ -184,6 +211,8 @@ export async function startProxy(options: ProxyOptions): Promise<Proxy> {
 			client.end("HTTP/1.1 502 Bad Gateway\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
 			return undefined;
 		}
+		// A client that left while the name was looked up, or whose launch ended, is connected nowhere.
+		if (client.destroyed) return undefined;
 		let safe = entries.some(ownerEntry)
 			? addresses
 			: addresses.filter(address => !privateAddress(address));
@@ -205,29 +234,37 @@ export async function startProxy(options: ProxyOptions): Promise<Proxy> {
 		client.once("close", () => sockets.delete(client));
 		client.on("error", () => client.destroy());
 		let buffered = Buffer.alloc(0);
-		let admitted = !options.launches;
+		let launches = options.launches;
+		// The secret of the launch the connection is of, once its line has been read.
+		let secret: string | undefined;
+		let drop = () => {
+			client.off("data", onData);
+			client.destroy();
+		};
+		let waiting = launches && setTimeout(drop, options.headTimeout ?? HEAD_TIMEOUT);
+		client.once("close", () => clearTimeout(waiting));
 		let onData = async (chunk: Buffer) => {
 			buffered = Buffer.concat([buffered, chunk]);
-			if (!admitted) {
-				let newline = buffered.indexOf(0x0a);
+			if (launches && secret === undefined) {
+				let newline = buffered.subarray(0, LAUNCH_LINE_LIMIT).indexOf(0x0a);
 				if (newline < 0) {
-					if (buffered.length > LAUNCH_LINE_LIMIT) client.destroy();
+					if (buffered.length >= LAUNCH_LINE_LIMIT) drop();
 					return;
 				}
 				let line = buffered.subarray(0, newline).toString("latin1").replace(/\r$/, "");
-				if (
-					!line.startsWith(LAUNCH_LINE) || !options.launches!.live(line.slice(LAUNCH_LINE.length))
-				) {
-					return void client.destroy();
-				}
-				admitted = true;
+				let given = line.slice(LAUNCH_LINE.length);
+				if (!line.startsWith(LAUNCH_LINE) || !launches.hold(given, client)) return drop();
+				secret = given;
 				buffered = buffered.subarray(newline + 1);
 			}
 			let end = buffered.indexOf(HEAD_END);
 			if (end < 0) {
-				if (buffered.length > HEAD_LIMIT) client.destroy();
+				if (buffered.length > HEAD_LIMIT) drop();
 				return;
 			}
+			// A launch that ended while its request came is not served it.
+			if (launches && !launches.live(secret!)) return drop();
+			clearTimeout(waiting);
 			client.off("data", onData);
 			client.pause();
 			let head = buffered.subarray(0, end).toString("latin1");
@@ -275,6 +312,11 @@ export async function startProxy(options: ProxyOptions): Promise<Proxy> {
 			}
 			let upstream = await open(client, host, port);
 			if (!upstream) return;
+			// The client may have gone, or its launch ended, while its destination was connected.
+			if (client.destroyed || launches && !launches.hold(secret!, upstream)) {
+				upstream.destroy();
+				return void client.destroy();
+			}
 			sockets.add(upstream);
 			upstream.once("close", () => sockets.delete(upstream));
 			upstream.on("error", () => client.destroy());
