@@ -822,6 +822,38 @@ test("the service's connect, started again after its token was forgotten, stops 
 	expect(chopin.calls.map(call => call.path)).toEqual(["/api/connector/connections"]);
 });
 
+test("a pool machine Chopin revoked stops and stays stopped, its service never pairing itself again by its VM's identity", async () => {
+	let home = await scratch("chopin-home-");
+	let chopin = fakeChopin();
+	await revokedMachine(home, chopin.url);
+	await updateConfig(home, value => {
+		value.service = {
+			executable: "/opt/chopin",
+			directory: home,
+			version: "0.0.1",
+			installedAt: 1,
+			settings: {
+				server: chopin.url,
+				checkouts: {},
+				command: ["agent"],
+				planners: [],
+				plannerCommand: [],
+				pool: true,
+				attest: "api://chopin-pool",
+			},
+		};
+	});
+	let revoked = cli(["connect", "--service"], home, chopin.url);
+	expect(await revoked.exited).toBe(1);
+	expect(await revoked.output).toContain("no longer paired");
+	// Started again by the service manager: it asks nothing of the VM's identity and pairs nothing.
+	let again = cli(["connect", "--service"], home, chopin.url);
+	expect(await Promise.race([again.exited, Bun.sleep(5000).then(() => "still running")]))
+		.toBe(1);
+	expect(await again.output).toContain(`This machine is not paired with ${chopin.url}.`);
+	expect(chopin.calls.map(call => call.path)).toEqual(["/api/connector/connections"]);
+});
+
 test("on a terminal, connect with a revoked token forgets it and pairs again", async () => {
 	let home = await scratch("chopin-home-");
 	let root = await checkout();
