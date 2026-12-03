@@ -513,56 +513,62 @@ test.skipIf(!run)(
 		let password = `Aa1!${randomBytes(12).toString("hex")}`;
 		execFileSync("net.exe", ["user", user, password, "/add", "/y"]);
 		try {
-			let aside = join(work, "aside");
-			mkdirSync(aside);
-			execFileSync("icacls.exe", [aside, "/grant", `${user}:(OI)(CI)F`, "/c", "/q"]);
-			// A broken install: Program Files\Chopin open to everyone.
-			execFileSync("icacls.exe", [DIR, "/grant", "*S-1-5-32-545:(OI)(CI)F", "/c", "/q"]);
 			let racer = join(work, "race.ps1");
 			writeFileSync(racer, RACE, "utf8");
-			let person = Bun.spawn([
-				windowsPowerShell(),
-				"-NoProfile",
-				"-ExecutionPolicy",
-				"Bypass",
-				"-File",
-				racer,
-				user,
-				password,
-				join(DIR, "planted"),
-				aside,
-				DIR,
-			], { stdout: "pipe", stderr: "pipe" });
-			let reader = person.stdout.getReader();
-			let said = "";
-			while (!said.includes("ready")) {
-				let { value, done } = await reader.read();
-				if (done) break;
-				said += new TextDecoder().decode(value);
+			// One race: the person sets it up, then setup runs.
+			let race = async (attempt: number) => {
+				let aside = join(work, `aside-${attempt}`);
+				mkdirSync(aside);
+				execFileSync("icacls.exe", [aside, "/grant", `${user}:(OI)(CI)F`, "/c", "/q"]);
+				// A broken install: Program Files\Chopin open to everyone.
+				execFileSync("icacls.exe", [DIR, "/grant", "*S-1-5-32-545:(OI)(CI)F", "/c", "/q"]);
+				let person = Bun.spawn([
+					windowsPowerShell(),
+					"-NoProfile",
+					"-ExecutionPolicy",
+					"Bypass",
+					"-File",
+					racer,
+					user,
+					password,
+					join(DIR, "planted"),
+					aside,
+					DIR,
+				], { stdout: "pipe", stderr: "pipe" });
+				let reader = person.stdout.getReader();
+				let said = "";
+				while (!said.includes("ready")) {
+					let { value, done } = await reader.read();
+					if (done) break;
+					said += new TextDecoder().decode(value);
+				}
+				expect(said).toContain("ready");
+				let started = Date.now();
+				let { result } = elevated({ action: "setup", from: PROGRAMS!, programs: programs() });
+				for (;;) {
+					let { value, done } = await reader.read();
+					if (done) break;
+					said += new TextDecoder().decode(value);
+				}
+				await person.exited;
+				console.log(
+					`race: ${said.trim().replace(/\s+/g, " ")}; setup: ${result.failed ?? "ok"} ${
+						result.error ?? ""
+					}`,
+				);
+				return { said, started, broken: Number(/broken at (\d+)/.exec(said)?.[1]) };
+			};
+			// Something else opening a.txt first, such as a virus scan, breaks the oplock before setup
+			// starts, and proves nothing: race again.
+			let raced = await race(0);
+			for (let attempt = 1; attempt < 4 && !(raced.broken >= raced.started); attempt++) {
+				raced = await race(attempt);
 			}
-			expect(said).toContain("ready");
-			let started = Date.now();
-			let { result } = elevated({ action: "setup", from: PROGRAMS!, programs: programs() });
-			for (;;) {
-				let { value, done } = await reader.read();
-				if (done) break;
-				said += new TextDecoder().decode(value);
-			}
-			await person.exited;
-			console.log(
-				`race: ${said.trim().replace(/\s+/g, " ")}; setup: ${result.failed ?? "ok"} ${
-					result.error ?? ""
-				}`,
-			);
-			let broken = Number(/broken at (\d+)/.exec(said)?.[1]);
-			expect(broken).toBeGreaterThan(0);
 			// Setup sealed the folder before it looked in it, so once it was looking (its open broke the
-			// oplock), the handles opened before could neither move sub nor add a name. (Something else
-			// opening a.txt first, such as a virus scan, breaks it before setup starts, and proves nothing.)
-			if (broken >= started) {
-				expect(said).toContain("rename refused");
-				expect(said).toContain("create new refused");
-			}
+			// oplock), the handles opened before could neither move sub nor add a name.
+			expect(raced.broken).toBeGreaterThanOrEqual(raced.started);
+			expect(raced.said).toContain("rename refused (error 5)");
+			expect(raced.said).toContain("create new refused (0xC0000022)");
 			// Whatever the person managed, what chopin keeps is as it was.
 			expect(programs()).toEqual(kept);
 			// And the next run, with no one racing it, finishes the repair.
@@ -622,6 +628,43 @@ test.skipIf(!run)(
 		expect(readFileSync(elsewhere, "utf8")).toBe("keep");
 		expect(powershell(`[IO.FileInfo]::new('${elsewhere}').IsReadOnly`)).toBe("True");
 		powershell(`[IO.FileInfo]::new('${elsewhere}').IsReadOnly = $false`);
+	},
+	600_000,
+);
+
+test.skipIf(!run)(
+	"programs setup starts have none of the privileges it turns on for its own work",
+	() => {
+		// A helper that says what privileges it was started with, installed as setup installs one.
+		let from = join(work, "privileges");
+		mkdirSync(from);
+		copyFileSync(
+			join(PROGRAMS!, "chopin-checkout-projection.exe"),
+			join(from, "chopin-checkout-projection.exe"),
+		);
+		let said = join(work, "privileges.txt");
+		let source = join(work, "privileges.cs");
+		writeFileSync(
+			source,
+			`class Helper { static void Main() { var p = new System.Diagnostics.Process(); p.StartInfo.FileName = System.Environment.SystemDirectory + @"\\whoami.exe"; p.StartInfo.Arguments = "/priv"; p.StartInfo.UseShellExecute = false; p.StartInfo.RedirectStandardOutput = true; p.Start(); System.IO.File.WriteAllText(@"${said}", p.StandardOutput.ReadToEnd()); p.WaitForExit(); } }`,
+		);
+		execFileSync("C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe", [
+			"/nologo",
+			`/out:${join(from, "chopin-session-helper.exe")}`,
+			source,
+		]);
+		let { result } = elevated({ action: "setup", from, programs: programs(from) }, {
+			unprivileged: true,
+		});
+		expect({ failed: result.failed, error: result.error }).toEqual({ failed: null, error: null });
+		let privileges = readFileSync(said, "utf8");
+		for (let privilege of ["SeBackupPrivilege", "SeRestorePrivilege", "SeTakeOwnershipPrivilege"]) {
+			expect(privileges).toMatch(new RegExp(`${privilege}\\s.*\\sDisabled`));
+		}
+		// The helper chopin carries, back in place.
+		expect(elevated({ action: "setup", from: PROGRAMS!, programs: programs() }).said[0]).toBe(
+			"helper-installed",
+		);
 	},
 	600_000,
 );
