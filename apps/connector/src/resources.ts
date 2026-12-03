@@ -21,6 +21,7 @@ import {
 } from "@chopin/protocol/connector";
 import { NVX_RELEASE } from "./nvx";
 import { CONNECTOR_CGROUP, UNIT } from "./service";
+import { type SessionHelper, sessionHelper } from "./windows-helper";
 
 /**
  * A machine's resources, as Docker Desktop shares its VM: its owner sets a CPU limit and a memory
@@ -60,7 +61,7 @@ export function hostSize(): HostSize {
  */
 export type PoolJoin = { procs: string };
 
-/** How the machine holds its agents' microVMs to the limits together. */
+/** How the machine holds its agents to the limits together: their microVMs, or their sessions. */
 export type PoolCap = {
 	/**
 	 * Holds the pool to `memoryBytes`, and to `cpus` processors where given. Throws where it can't.
@@ -70,7 +71,8 @@ export type PoolCap = {
 	used(): number | undefined;
 	/** Whether it holds the pool to a CPU limit too. */
 	cpu: boolean;
-	join: PoolJoin;
+	/** How a launch's `nvx` joins the pool, where it does so itself. */
+	join?: PoolJoin;
 };
 
 /** Why nothing holds the machine's agents together, and, for a person, what went wrong. */
@@ -374,7 +376,7 @@ export function resourcePool(options: {
 			available: Math.max(0, free()),
 			waiting: queue.length,
 		}),
-		...cap ? { join: cap.join } : {},
+		...cap?.join ? { join: cap.join } : {},
 		waiting: () => queue.length,
 	};
 }
@@ -592,16 +594,79 @@ export function cgroupCap(
 	};
 }
 
+/** How often the session helper is told the pool's limits again, and asked what its launches use. */
+export const POOL_EVERY_MS = 2_000;
+
 /**
- * How this machine holds its agents together, or why it can't; `service` as `cgroupCap` takes it.
- * On Windows each agent runs in a Windows session of its own, whose processes Windows starts
- * outside chopin's own, so nothing holds them together yet: the pool still sizes and lets in each
- * launch by the limits.
+ * The pool on Windows, where each agent runs in a Windows session of its own, whose processes
+ * Windows starts outside chopin's: the session helper holds each launch's session to its share by a
+ * job object it makes as the launch attaches, which every process of the session is in, and holds
+ * the launches of the Chopin of `appId` to the limits together by their jobs' limits, which never
+ * pass them together (`apps/session-helper/src/jobs.rs`). `set` tells the helper the limits, and
+ * they are told it again every `everyMs`, so a helper that started again knows them; what the
+ * launches use is what their jobs commit, as the helper last said. `set` throws, after telling it,
+ * where the helper refused the last time it was told.
+ */
+export function windowsCap(
+	appId: string,
+	helper: Pick<SessionHelper, "pool"> = sessionHelper(),
+	everyMs = POOL_EVERY_MS,
+): PoolCap {
+	let wanted: { appId: string; memoryMib: number; cpus?: number } | undefined;
+	let used: number | undefined;
+	let failure: unknown;
+	// One request at a time, the latest limits last: never an older one after a newer.
+	let telling: Promise<void> | undefined;
+	let again = false;
+	let tell = () => {
+		if (!wanted) return;
+		if (telling) {
+			again = true;
+			return;
+		}
+		telling = (async () => {
+			do {
+				again = false;
+				try {
+					used = (await helper.pool(wanted)).memoryUsed;
+					failure = undefined;
+				} catch (error) {
+					used = undefined;
+					failure = error;
+				}
+			} while (again);
+			telling = undefined;
+		})();
+	};
+	let timer = setInterval(tell, everyMs);
+	timer.unref?.();
+	return {
+		set(memoryBytes, cpus) {
+			wanted = {
+				appId,
+				memoryMib: Math.floor(memoryBytes / MIB),
+				...cpus === undefined ? {} : { cpus },
+			};
+			let failed = failure;
+			tell();
+			if (failed !== undefined) throw failed;
+		},
+		used: () => used,
+		cpu: true,
+	};
+}
+
+/**
+ * How this machine holds its agents together, or why it can't: on Linux by one cgroup (`service`
+ * as `cgroupCap` takes it), on Windows by the session helper's jobs, for the Chopin of `appId`
+ * (`windowsCap`).
  */
 export function machineCap(
 	service: boolean,
+	appId: string,
 	platform: NodeJS.Platform = process.platform,
 ): PoolCap | NoCap {
 	if (platform === "linux") return cgroupCap({ service });
+	if (platform === "win32") return windowsCap(appId);
 	return { reason: "unsupported-os" };
 }

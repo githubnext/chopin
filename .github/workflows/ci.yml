@@ -652,7 +652,14 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       # The checkout projection's tests project folders, which needs Windows' Projected File System.
       - run: Enable-WindowsOptionalFeature -Online -FeatureName Client-ProjFS -NoRestart
+      # The launch jobs' tests run the helper's own program as a launch's launcher, so it is built
+      # first. GitHub's Windows runners run as an administrator, so they make SYSTEM's jobs and local
+      # accounts for real: a launch held to its memory and CPU, computer use under a full CPU share,
+      # nothing leaving its job, only its own account joining it, the sweep, and a helper restart.
+      - run: cargo build --locked
       - run: cargo test --locked
+        env:
+          CHOPIN_TEST_WINDOWS_ADMIN: "1"
       - run: cargo deny check
       - run: cargo build --locked --release
 

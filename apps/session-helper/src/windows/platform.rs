@@ -24,10 +24,12 @@ use windows::Win32::System::RemoteDesktop::{
 	WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW,
 };
 
+use super::jobs::Jobs;
 use super::relay::Relays;
 use super::sid::{process_user, token_user};
 use super::store::read_registry_text;
-use crate::helper::{Deleted, Marker, Platform, Record};
+use crate::helper::{Deleted, JobTarget, Marker, Platform, Record};
+use crate::jobs::{job_name, Job, Limits};
 
 /// Where Windows records, under the caller's SID, the agent accounts it made and for which app.
 const AGENT_USERS: &str = "SYSTEM\\CurrentControlSet\\Services\\IsolationSession\\Data2\\Users";
@@ -55,6 +57,8 @@ pub struct WindowsPlatform {
 	/// returns `Err` on timeout (keeping the record for retry) instead of returning `Deleted::Later`
 	/// or blocking forever.
 	blocking_timeout: Option<Duration>,
+	/// The launches' jobs the helper holds.
+	jobs: Arc<Jobs>,
 }
 
 impl WindowsPlatform {
@@ -64,6 +68,7 @@ impl WindowsPlatform {
 			deleting: Arc::default(),
 			on_deleted: Arc::default(),
 			blocking_timeout: None,
+			jobs: Arc::new(Jobs::new()),
 		}
 	}
 
@@ -394,6 +399,48 @@ impl Platform for WindowsPlatform {
 		gone: &[String],
 	) -> Result<Vec<String>, String> {
 		super::endpoints::enforce_service(service, agents, gone)
+	}
+
+	fn new_job_name(&self) -> String {
+		let id = unsafe { CoCreateGuid() }.unwrap_or_else(|_| GUID::from_u128(random_u128()));
+		job_name(id.to_u128())
+	}
+
+	fn create_job(&self, job: &Job, sid: &str, limits: Limits) -> Result<(), String> {
+		self.jobs.create(job, sid, limits)
+	}
+
+	fn adopt_job(&self, job: &Job, sid: &str, limits: Limits) -> Result<(), String> {
+		self.jobs.adopt(job, sid, limits)
+	}
+
+	fn close_job(&self, name: &str) {
+		self.jobs.close(name)
+	}
+
+	fn set_job_limits(&self, name: &str, limits: Limits) -> Result<(), String> {
+		self.jobs.set_limits(name, limits)
+	}
+
+	fn job_memory(&self, name: &str) -> Option<u64> {
+		self.jobs.memory(name)
+	}
+
+	fn sweep_jobs(&self, launches: &[JobTarget]) {
+		self.jobs.sweep(launches)
+	}
+
+	fn host_processors(&self) -> u32 {
+		unsafe {
+			windows::Win32::System::Threading::GetActiveProcessorCount(
+				windows::Win32::System::Threading::ALL_PROCESSOR_GROUPS,
+			)
+		}
+		.max(1)
+	}
+
+	fn launcher(&self) -> Option<String> {
+		std::env::current_exe().ok().and_then(|path| path.to_str().map(String::from))
 	}
 }
 

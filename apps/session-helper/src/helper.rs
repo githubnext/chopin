@@ -3,10 +3,12 @@
 //! that touches Windows is behind the two traits, and one lock guards every store mutation and
 //! endpoint DACL edit together so watchers, detaches, and background deletions never race.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use crate::endpoints::Agent;
+use crate::jobs::{cpu_rates, lowered, memory_limits, rate_of, Job, Limits, Pool, Share, MIB};
 use crate::request::{chopin_app_id, planner_group, Ended, Leaving, Request, Response};
 
 /// At most this many sessions of one owner hold a compartment at once.
@@ -49,6 +51,17 @@ pub struct Record {
 	pub endpoints_undone: bool,
 	/// True once Windows confirmed the HNS namespace is deleted (or not found).
 	pub namespace_deleted: bool,
+	/// The job that holds the launch's session to its share, made before the record is (see
+	/// `crate::jobs`); none for a launch given no share, such as a tools build.
+	pub job: Option<Job>,
+}
+
+/// A live launch whose job the sweep keeps every process of its account's in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobTarget {
+	pub job: String,
+	pub sid: String,
+	pub session: u32,
 }
 
 /// How a namespace's deletion went: done, or under way, its record to be completed via
@@ -103,6 +116,42 @@ pub trait Platform {
 	/// the ports that were successfully enforced.
 	fn enforce_service(&self, _service: &str, _agents: &[Agent], _gone: &[String]) -> Result<Vec<String>, String> {
 		Ok(Vec::new())
+	}
+	/// A new job's name, random (`crate::jobs::job_name`).
+	fn new_job_name(&self) -> String {
+		String::new()
+	}
+	/// Makes the job `job`, held to `limits`, which only processes of the account `sid` may join of
+	/// their own (by the launcher), and none may leave.
+	fn create_job(&self, _job: &Job, _sid: &str, _limits: Limits) -> Result<(), String> {
+		Err("This helper can't hold a launch to its share.".into())
+	}
+	/// Holds `job` again, after the helper started again: the job itself where its processes kept it,
+	/// with the limits it has, else a new one of its name held to `limits`, which the sweep fills
+	/// again. Never ends a process.
+	fn adopt_job(&self, _job: &Job, _sid: &str, _limits: Limits) -> Result<(), String> {
+		Err("This helper can't hold a launch to its share.".into())
+	}
+	/// Lets go of the job named `name`, which goes once its processes do. Done already if it isn't held.
+	fn close_job(&self, _name: &str) {}
+	/// Holds the job named `name` to `limits` from now on.
+	fn set_job_limits(&self, _name: &str, _limits: Limits) -> Result<(), String> {
+		Ok(())
+	}
+	/// What the processes of the job named `name` commit now, in bytes.
+	fn job_memory(&self, _name: &str) -> Option<u64> {
+		None
+	}
+	/// Every process of each launch's account joins its job, or ends where it can't
+	/// (`crate::jobs::sweep`).
+	fn sweep_jobs(&self, _launches: &[JobTarget]) {}
+	/// How many logical processors the machine has.
+	fn host_processors(&self) -> u32 {
+		1
+	}
+	/// The program a launch's programs are started by, which joins them to their job first.
+	fn launcher(&self) -> Option<String> {
+		None
 	}
 }
 
@@ -263,11 +312,24 @@ pub struct Helper<P: Platform, S: Store> {
 	/// Set atomically under `lock` by `try_stop_if_idle` once zero live sessions exist so no new
 	/// attach or join can start while the service stops for uninstall.
 	stopping: AtomicBool,
+	/// Each Chopin's limits for its launches together, by app id, as its connector last said (it says
+	/// them again every few seconds, so a helper that started again soon knows them again).
+	pools: Mutex<BTreeMap<String, Pool>>,
+	/// The limits each held job was last set to, by name.
+	applied: Mutex<BTreeMap<String, Limits>>,
 }
 
 impl<P: Platform, S: Store> Helper<P, S> {
 	pub fn new(platform: P, store: S, owner: String) -> Self {
-		Self { platform, store, owner, lock: Mutex::new(()), stopping: AtomicBool::new(false) }
+		Self {
+			platform,
+			store,
+			owner,
+			lock: Mutex::new(()),
+			stopping: AtomicBool::new(false),
+			pools: Mutex::new(BTreeMap::new()),
+			applied: Mutex::new(BTreeMap::new()),
+		}
 	}
 
 	fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -280,8 +342,22 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			return Response::refused("not-owner", "Only the person this helper was installed for may ask it.");
 		}
 		match request {
-			Request::Attach { agent, app_id, proxy_port, secret } => {
-				self.attach(caller, &agent, &app_id, proxy_port, &secret)
+			Request::Attach { agent, app_id, proxy_port, secret, share } => {
+				self.attach(caller, &agent, &app_id, proxy_port, &secret, share)
+			}
+			Request::Pool { app_id, pool } => {
+				let _guard = self.lock();
+				self.pools.lock().unwrap_or_else(|e| e.into_inner()).insert(app_id.clone(), pool);
+				if let Err(error) = self.pool_apply_locked(&app_id, None) {
+					return Response::refused("pool-failed", error);
+				}
+				let members: Vec<Record> =
+					self.pool_members_locked(&app_id).into_iter().filter(|r| r.owner == caller).collect();
+				let memory_used = members
+					.iter()
+					.filter_map(|r| r.job.as_ref().and_then(|job| self.platform.job_memory(&job.name)))
+					.sum();
+				Response::Pooled { ok: true, memory_used, launches: members.len() }
 			}
 			Request::Detach { agent } => {
 				let record = {
@@ -456,7 +532,15 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		}
 	}
 
-	fn attach(&self, caller: &str, agent: &str, app_id: &str, proxy_port: u16, secret: &str) -> Response {
+	fn attach(
+		&self,
+		caller: &str,
+		agent: &str,
+		app_id: &str,
+		proxy_port: u16,
+		secret: &str,
+		share: Option<Share>,
+	) -> Response {
 		let rollback_ns: Option<(Record, &'static str, String)>;
 		{
 			let _guard = self.lock();
@@ -479,10 +563,24 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				records.iter().filter(|r| r.owner == caller).count(),
 				(agent, proxy_port, secret),
 			) {
-				Ok(Admitted::Same { compartment }) => return Response::Attached { ok: true, compartment },
+				Ok(Admitted::Same { compartment }) => {
+					let job = existing.and_then(|r| r.job.as_ref()).map(|job| job.name.clone());
+					let launcher = job.as_ref().and_then(|_| self.platform.launcher());
+					return Response::Attached { ok: true, compartment, job, launcher };
+				}
 				Ok(Admitted::New { session, sid }) => (session, sid),
 				Err(refused) => return refused,
 			};
+
+			// The job before the record that names it: one made by a helper that dies before the
+			// record is written holds no process, and goes with the helper's handle. The other launches
+			// of its Chopin make room for it first, so their limits together never pass the pool.
+			let job = share.map(|share| Job { name: self.platform.new_job_name(), share });
+			if let Some(job) = &job {
+				if let Err(error) = self.pool_apply_locked(app_id, Some((job, &sid))) {
+					return Response::refused("job-failed", error);
+				}
+			}
 
 			let mut record = Record {
 				agent: agent.into(),
@@ -499,8 +597,12 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				deleting: false,
 				endpoints_undone: true,
 				namespace_deleted: false,
+				job: job.clone(),
 			};
 			if let Err(error) = self.store.create(&record) {
+				if let Some(job) = &job {
+					self.forget_job(&job.name);
+				}
 				return Response::refused("compartment-failed", error);
 			}
 
@@ -592,7 +694,97 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				return self.finish_attach_rollback(Some((record, "compartment-failed", error)), _guard);
 			}
 			self.settle_gone_locked(&gone);
-			Response::Attached { ok: true, compartment }
+			// What already runs in the session joins its job now.
+			if let Some(job) = &job {
+				self.platform.sweep_jobs(&[JobTarget { job: job.name.clone(), sid: sid.clone(), session }]);
+			}
+			let launcher = job.as_ref().and_then(|_| self.platform.launcher());
+			Response::Attached { ok: true, compartment, job: job.map(|job| job.name), launcher }
+		}
+	}
+
+	/// Lets go of the job named `name`, which goes once its processes do.
+	fn forget_job(&self, name: &str) {
+		self.platform.close_job(name);
+		self.applied.lock().unwrap_or_else(|e| e.into_inner()).remove(name);
+	}
+
+	/// The live launches of the Chopin of `app_id` that have a job. Caller must hold `self.lock`.
+	fn pool_members_locked(&self, app_id: &str) -> Vec<Record> {
+		self.store
+			.records()
+			.into_iter()
+			.filter(|r| r.app_id == app_id && r.attached && !r.deleting && r.job.is_some())
+			.collect()
+	}
+
+	/// Sets each job of the Chopin of `app_id` to the limits its pool gives it now, `joining` (a job
+	/// for the account of the given SID, about to be made) among them, using nothing yet: every limit
+	/// that falls first, then the new job made, then those that rise, so that together they never
+	/// pass the pool on the way. A pool the helper wasn't told yet (it started again since) changes
+	/// no job: each keeps the limits it has, and one joining is made at its share. Caller must hold
+	/// `self.lock`.
+	fn pool_apply_locked(&self, app_id: &str, joining: Option<(&Job, &str)>) -> Result<(), String> {
+		let Some(pool) = self.pools.lock().unwrap_or_else(|e| e.into_inner()).get(app_id).copied() else {
+			if let Some((job, sid)) = joining {
+				let limits = Limits {
+					memory: u64::from(job.share.memory_mib) * MIB,
+					rate: rate_of(job.share.cpus, self.platform.host_processors()),
+				};
+				self.platform.create_job(job, sid, limits)?;
+				self.applied.lock().unwrap_or_else(|e| e.into_inner()).insert(job.name.clone(), limits);
+			}
+			return Ok(());
+		};
+		let members = self.pool_members_locked(app_id);
+		let jobs: Vec<&Job> = members.iter().filter_map(|r| r.job.as_ref()).collect();
+		let mut wanted: Vec<(u64, u64)> = jobs
+			.iter()
+			.map(|job| (u64::from(job.share.memory_mib) * MIB, self.platform.job_memory(&job.name).unwrap_or(0)))
+			.collect();
+		let mut cpus: Vec<u32> = jobs.iter().map(|job| job.share.cpus).collect();
+		if let Some((job, _)) = joining {
+			wanted.push((u64::from(job.share.memory_mib) * MIB, 0));
+			cpus.push(job.share.cpus);
+		}
+		let memory = memory_limits(u64::from(pool.memory_mib) * MIB, &wanted);
+		let rates = cpu_rates(self.platform.host_processors(), pool.cpus, &cpus);
+		let new: Vec<Limits> = memory.into_iter().zip(rates).map(|(memory, rate)| Limits { memory, rate }).collect();
+		let mut applied = self.applied.lock().unwrap_or_else(|e| e.into_inner());
+		// A job never set since the helper started was set to its share as it was made or adopted.
+		let old: Vec<Limits> = jobs
+			.iter()
+			.map(|job| {
+				applied.get(&job.name).copied().unwrap_or(Limits {
+					memory: u64::from(job.share.memory_mib) * MIB,
+					rate: rate_of(job.share.cpus, self.platform.host_processors()),
+				})
+			})
+			.collect();
+		let mut errors = Vec::new();
+		for (step, limits) in [lowered(&old, &new[..jobs.len()]), new[..jobs.len()].to_vec()].iter().enumerate() {
+			if step == 1 {
+				if let Some((job, sid)) = joining {
+					self.platform.create_job(job, sid, new[jobs.len()])?;
+					applied.insert(job.name.clone(), new[jobs.len()]);
+				}
+			}
+			for (job, limits) in jobs.iter().zip(limits) {
+				if applied.get(&job.name) == Some(limits) {
+					continue;
+				}
+				match self.platform.set_job_limits(&job.name, *limits) {
+					Ok(()) => {
+						applied.insert(job.name.clone(), *limits);
+					}
+					Err(error) => errors.push(error),
+				}
+			}
+		}
+		if errors.is_empty() {
+			Ok(())
+		} else {
+			Err(errors.join("; "))
 		}
 	}
 
@@ -605,6 +797,9 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		let Some((record, code, error)) = rollback else {
 			return Response::refused("compartment-failed", "Attach failed.");
 		};
+		if let Some(job) = &record.job {
+			self.forget_job(&job.name);
+		}
 		let _ = self.delete_and_complete(&record);
 		Response::refused(code, error)
 	}
@@ -736,6 +931,10 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				}
 				self.store.update_if_match(&current.agent, &current.namespace, &current)?;
 			}
+			// The session was stopped before it was detached; its job goes once anything left of it does.
+			if let Some(job) = &current.job {
+				self.forget_job(&job.name);
+			}
 
 			let mut reset_err: Option<String> = None;
 			if !current.namespace_deleted {
@@ -824,6 +1023,41 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		self.platform.enforce_ui(&live, &gone, processes);
 	}
 
+	/// Job watcher pass, a quarter second apart: every process of each live launch's account joins its
+	/// launch's job, or ends where it can't (`crate::jobs::sweep`).
+	pub fn job_tick(&self) {
+		let _guard = self.lock();
+		let targets: Vec<JobTarget> = self
+			.store
+			.records()
+			.into_iter()
+			.filter(|r| r.attached && !r.deleting)
+			.filter_map(|r| Some(JobTarget { job: r.job?.name, sid: r.sid?, session: r.session }))
+			.collect();
+		if !targets.is_empty() {
+			self.platform.sweep_jobs(&targets);
+		}
+	}
+
+	/// Pool watcher pass, a second apart: each Chopin's launches' limits again, from what each uses
+	/// now (`crate::jobs::memory_limits`), where the helper was told its pool.
+	pub fn pool_tick(&self) {
+		let _guard = self.lock();
+		let pools = self.pools.lock().unwrap_or_else(|e| e.into_inner()).clone();
+		let apps: std::collections::BTreeSet<String> = self
+			.store
+			.records()
+			.into_iter()
+			.filter(|r| r.attached && !r.deleting && r.job.is_some() && pools.contains_key(&r.app_id))
+			.map(|r| r.app_id)
+			.collect();
+		for app in apps {
+			if let Err(error) = self.pool_apply_locked(&app, None) {
+				eprintln!("Couldn't hold {app}'s launches to its limits: {error}");
+			}
+		}
+	}
+
 	/// Service-restart watcher pass: re-reads state under `self.lock`, enforces `service`'s ports
 	/// for live and pending-undo launches, and returns the enforced port names plus the live launches
 	/// to inspect for connections made during the restart window.
@@ -908,7 +1142,24 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			let live = !swept(&record, marker.as_ref(), &sessions);
 			match record.compartment {
 				Some(compartment) if live && record.owner == self.owner && record.sid.is_some() => {
-					if self.platform.start_relay(compartment, record.proxy_port, &record.secret, &record.owner).is_err()
+					// Its job outlived the helper with its processes, keeping its limits until the helper
+					// is told its pool again, or is made again at its share for the sweep to fill; never
+					// a process ended for it.
+					let adopted = match (&record.job, &record.sid) {
+						(Some(job), Some(sid)) => {
+							let limits = Limits {
+								memory: u64::from(job.share.memory_mib) * MIB,
+								rate: rate_of(job.share.cpus, self.platform.host_processors()),
+							};
+							self.platform.adopt_job(job, sid, limits)
+						}
+						_ => Ok(()),
+					};
+					if adopted.is_err()
+						|| self
+							.platform
+							.start_relay(compartment, record.proxy_port, &record.secret, &record.owner)
+							.is_err()
 					{
 						let _ = self.detach(&record);
 					}
@@ -1006,6 +1257,9 @@ mod tests {
 		fail_endpoints: bool,
 		fail_endpoints_once: bool,
 		refuse_removal: bool,
+		jobs: usize,
+		job_memory: BTreeMap<String, u64>,
+		fail_job: bool,
 	}
 
 	#[derive(Default)]
@@ -1121,6 +1375,47 @@ mod tests {
 			s.endpoints.push(format!("svc {service} deny [{}] gone [{}]", agents.join(" "), gone.join(" ")));
 			Ok(vec![crate::endpoints::DNS_PORT.into()])
 		}
+		fn new_job_name(&self) -> String {
+			let mut s = self.lock();
+			s.jobs += 1;
+			format!("job{}", s.jobs)
+		}
+		fn create_job(&self, job: &Job, sid: &str, limits: Limits) -> Result<(), String> {
+			let mut s = self.lock();
+			s.calls.push(format!("make {} for {sid} at {} MiB {}", job.name, limits.memory / MIB, limits.rate));
+			if s.fail_job {
+				return Err("no jobs".into());
+			}
+			Ok(())
+		}
+		fn adopt_job(&self, job: &Job, sid: &str, limits: Limits) -> Result<(), String> {
+			let mut s = self.lock();
+			s.calls.push(format!("adopt {} for {sid} at {} MiB {}", job.name, limits.memory / MIB, limits.rate));
+			if s.fail_job {
+				return Err("no jobs".into());
+			}
+			Ok(())
+		}
+		fn close_job(&self, name: &str) {
+			self.lock().calls.push(format!("close {name}"));
+		}
+		fn set_job_limits(&self, name: &str, limits: Limits) -> Result<(), String> {
+			self.lock().calls.push(format!("hold {name} to {} MiB {}", limits.memory / MIB, limits.rate));
+			Ok(())
+		}
+		fn job_memory(&self, name: &str) -> Option<u64> {
+			self.lock().job_memory.get(name).copied()
+		}
+		fn sweep_jobs(&self, launches: &[JobTarget]) {
+			let said: Vec<String> = launches.iter().map(|l| format!("{} {}@{}", l.job, l.sid, l.session)).collect();
+			self.lock().calls.push(format!("sweep {}", said.join(", ")));
+		}
+		fn host_processors(&self) -> u32 {
+			16
+		}
+		fn launcher(&self) -> Option<String> {
+			Some("C:\\Program Files\\Chopin\\chopin-session-helper.exe".into())
+		}
 	}
 
 	impl Platform for Arc<Fake> {
@@ -1174,6 +1469,33 @@ mod tests {
 		}
 		fn enforce_service(&self, service: &str, agents: &[Agent], gone: &[String]) -> Result<Vec<String>, String> {
 			(&**self).enforce_service(service, agents, gone)
+		}
+		fn new_job_name(&self) -> String {
+			(&**self).new_job_name()
+		}
+		fn create_job(&self, job: &Job, sid: &str, limits: Limits) -> Result<(), String> {
+			(&**self).create_job(job, sid, limits)
+		}
+		fn adopt_job(&self, job: &Job, sid: &str, limits: Limits) -> Result<(), String> {
+			(&**self).adopt_job(job, sid, limits)
+		}
+		fn close_job(&self, name: &str) {
+			(&**self).close_job(name)
+		}
+		fn set_job_limits(&self, name: &str, limits: Limits) -> Result<(), String> {
+			(&**self).set_job_limits(name, limits)
+		}
+		fn job_memory(&self, name: &str) -> Option<u64> {
+			(&**self).job_memory(name)
+		}
+		fn sweep_jobs(&self, launches: &[JobTarget]) {
+			(&**self).sweep_jobs(launches)
+		}
+		fn host_processors(&self) -> u32 {
+			(&**self).host_processors()
+		}
+		fn launcher(&self) -> Option<String> {
+			(&**self).launcher()
 		}
 	}
 
@@ -1253,7 +1575,13 @@ mod tests {
 	}
 
 	fn attach(agent: &str) -> Request {
-		Request::Attach { agent: agent.into(), app_id: APP.into(), proxy_port: 53129, secret: SECRET.into() }
+		Request::Attach {
+			agent: agent.into(),
+			app_id: APP.into(),
+			proxy_port: 53129,
+			secret: SECRET.into(),
+			share: None,
+		}
 	}
 
 	#[test]
@@ -1261,15 +1589,26 @@ mod tests {
 		let fake = fake();
 		let memory = Memory::default();
 		let helper = Helper::new(&fake, &memory, OWNER.into());
-		assert_eq!(helper.handle(OWNER, attach("E3-M6")), Response::Attached { ok: true, compartment: 2 });
+		assert_eq!(
+			helper.handle(OWNER, attach("E3-M6")),
+			Response::Attached { ok: true, compartment: 2, job: None, launcher: None }
+		);
 		assert_eq!(
 			fake.lock().calls,
 			["create ns-0 -> 2", format!("relay 2 :53129 for {OWNER}").as_str(), "map 4 -> 2"]
 		);
-		assert_eq!(helper.handle(OWNER, attach("E3-M6")), Response::Attached { ok: true, compartment: 2 });
+		assert_eq!(
+			helper.handle(OWNER, attach("E3-M6")),
+			Response::Attached { ok: true, compartment: 2, job: None, launcher: None }
+		);
 		assert_eq!(fake.lock().calls.len(), 3);
-		let other =
-			Request::Attach { agent: "E3-M6".into(), app_id: APP.into(), proxy_port: 53130, secret: SECRET.into() };
+		let other = Request::Attach {
+			agent: "E3-M6".into(),
+			app_id: APP.into(),
+			proxy_port: 53130,
+			secret: SECRET.into(),
+			share: None,
+		};
 		assert!(matches!(helper.handle(OWNER, other), Response::Refused { code: "attached", .. }));
 	}
 
@@ -1310,7 +1649,10 @@ mod tests {
 		fake.lock().slow_delete = true;
 		let memory = Memory::default();
 		let helper = Helper::new(&fake, &memory, OWNER.into());
-		assert_eq!(helper.handle(OWNER, attach("E3-M6")), Response::Attached { ok: true, compartment: 2 });
+		assert_eq!(
+			helper.handle(OWNER, attach("E3-M6")),
+			Response::Attached { ok: true, compartment: 2, job: None, launcher: None }
+		);
 		assert_eq!(helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() }), Response::Done { ok: true });
 		// Record is still present with deleting=true while HNS namespace deletes in TIME_WAIT.
 		assert!(matches!(helper.handle(OWNER, attach("E3-M6")), Response::Refused { code: "attached", .. }));
@@ -1390,6 +1732,7 @@ mod tests {
 				deleting: false,
 				endpoints_undone: true,
 				namespace_deleted: false,
+				job: None,
 			})
 			.unwrap();
 		fake.lock().calls.clear();
@@ -1518,7 +1861,10 @@ mod tests {
 		fake.lock().slow_delete = false;
 		fake.lock().sessions.insert("E3-M6".into(), vec![]);
 		fake.lock().sessions.insert("K7-A8".into(), vec![4]);
-		assert_eq!(helper.handle(OWNER, attach("K7-A8")), Response::Attached { ok: true, compartment: 3 });
+		assert_eq!(
+			helper.handle(OWNER, attach("K7-A8")),
+			Response::Attached { ok: true, compartment: 3, job: None, launcher: None }
+		);
 		fake.lock().calls.clear();
 		assert_eq!(helper.handle(OWNER, Request::Detach { agent: "K7-A8".into() }), Response::Done { ok: true });
 		// Launch 1's deleting record must NOT suppress resetting session 4 back to compartment 1.
@@ -1570,7 +1916,10 @@ mod tests {
 		fake.lock().sessions.insert("E3-M6".into(), vec![]);
 		// K7-A8 reuses session 4 and attaches (comp 3).
 		fake.lock().sessions.insert("K7-A8".into(), vec![4]);
-		assert_eq!(helper.handle(OWNER, attach("K7-A8")), Response::Attached { ok: true, compartment: 3 });
+		assert_eq!(
+			helper.handle(OWNER, attach("K7-A8")),
+			Response::Attached { ok: true, compartment: 3, job: None, launcher: None }
+		);
 		// Detaching K7-A8 sees GetSessionCompartmentId(4) == 3 == K7-A8's compartment, so it resets
 		// session 4 -> 1 cleanly despite E3-M6's stale !deleting record.
 		fake.lock().calls.clear();
@@ -1589,7 +1938,10 @@ mod tests {
 		// Refuses while E3-M6 is signed in.
 		assert_eq!(helper.try_stop_if_idle(), Err(vec!["E3-M6".to_string()]));
 		// Normal requests keep working after a refusal.
-		assert_eq!(helper.handle(OWNER, attach("E3-M6")), Response::Attached { ok: true, compartment: 2 });
+		assert_eq!(
+			helper.handle(OWNER, attach("E3-M6")),
+			Response::Attached { ok: true, compartment: 2, job: None, launcher: None }
+		);
 
 		// Even a deleting record whose session is still signed in (e.g. failed reset) blocks stop-if-idle.
 		fake.lock().fail_reset_mapping = true;
@@ -1879,7 +2231,10 @@ mod tests {
 		let helper = Arc::new(Helper::new(fake.clone(), memory.clone(), OWNER.into()));
 
 		for round in 0..40 {
-			assert_eq!(helper.handle(OWNER, attach("E3-M6")), Response::Attached { ok: true, compartment: 2 + round });
+			assert_eq!(
+				helper.handle(OWNER, attach("E3-M6")),
+				Response::Attached { ok: true, compartment: 2 + round, job: None, launcher: None }
+			);
 			let h_watch = helper.clone();
 			let h_detach = helper.clone();
 			let t1 = std::thread::spawn(move || {
@@ -1906,5 +2261,126 @@ mod tests {
 			);
 			fake.lock().endpoints.clear();
 		}
+	}
+
+	fn launch(agent: &str, memory_mib: u32, cpus: u32) -> Request {
+		Request::Attach {
+			agent: agent.into(),
+			app_id: APP.into(),
+			proxy_port: 53129,
+			secret: SECRET.into(),
+			share: Some(Share { memory_mib, cpus }),
+		}
+	}
+
+	const LAUNCHER: &str = "C:\\Program Files\\Chopin\\chopin-session-helper.exe";
+
+	/// A second account of the owner's Chopin, signed in to session 6.
+	fn another(fake: &Fake) {
+		let mut s = fake.lock();
+		s.markers
+			.insert("K7-A8".into(), Marker { registration_id: APP.into(), sid: Some("S-1-5-21-1-2-3-1007".into()) });
+		s.sessions.insert("K7-A8".into(), vec![6]);
+	}
+
+	#[test]
+	fn a_launch_given_a_share_has_a_job_before_its_record_and_what_its_session_runs_joins_it() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		let attached =
+			Response::Attached { ok: true, compartment: 2, job: Some("job1".into()), launcher: Some(LAUNCHER.into()) };
+		assert_eq!(helper.handle(OWNER, launch("E3-M6", 4096, 2)), attached);
+		{
+			let calls = &fake.lock().calls;
+			assert_eq!(calls[0], "make job1 for S-1-5-21-1-2-3-1006 at 4096 MiB 1250");
+			assert_eq!(calls[1], "create ns-1 -> 2");
+			assert_eq!(calls.last().unwrap(), "sweep job1 S-1-5-21-1-2-3-1006@4");
+		}
+		assert_eq!(
+			(&memory).records()[0].job,
+			Some(Job { name: "job1".into(), share: Share { memory_mib: 4096, cpus: 2 } })
+		);
+		// The same request again answers the same job, and makes none.
+		assert_eq!(helper.handle(OWNER, launch("E3-M6", 4096, 2)), attached);
+		assert_eq!(fake.lock().calls.iter().filter(|c| c.starts_with("make")).count(), 1);
+		// The sweep keeps its session in it, until it is detached, which lets go of it.
+		helper.job_tick();
+		assert_eq!(fake.lock().calls.last().unwrap(), "sweep job1 S-1-5-21-1-2-3-1006@4");
+		assert_eq!(helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() }), Response::Done { ok: true });
+		assert!(fake.lock().calls.contains(&"close job1".to_string()));
+		let swept = fake.lock().calls.len();
+		helper.job_tick();
+		assert_eq!(fake.lock().calls.len(), swept, "a detached launch is swept no more");
+	}
+
+	#[test]
+	fn a_launch_whose_job_cant_be_made_or_whose_attach_fails_has_none_left() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		fake.lock().fail_job = true;
+		assert!(matches!(helper.handle(OWNER, launch("E3-M6", 4096, 2)), Response::Refused { code: "job-failed", .. }));
+		assert!((&memory).records().is_empty(), "no record names a job that wasn't made");
+		fake.lock().fail_job = false;
+		fake.lock().fail_relay = true;
+		assert!(matches!(helper.handle(OWNER, launch("E3-M6", 4096, 2)), Response::Refused { .. }));
+		assert!(fake.lock().calls.contains(&"close job2".to_string()));
+	}
+
+	#[test]
+	fn a_chopins_launches_are_held_to_its_pool_together_and_make_room_before_another_joins() {
+		let fake = fake();
+		another(&fake);
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		let pool = Request::Pool { app_id: APP.into(), pool: Pool { memory_mib: 6144, cpus: Some(4) } };
+		assert_eq!(helper.handle(OWNER, pool.clone()), Response::Pooled { ok: true, memory_used: 0, launches: 0 });
+		helper.handle(OWNER, launch("E3-M6", 4096, 2));
+		fake.lock().job_memory.insert("job1".into(), 1024 * MIB);
+		fake.lock().calls.clear();
+		helper.handle(OWNER, launch("K7-A8", 4096, 2));
+		// Of the pool's 6 GiB, 1 is used: the 5 left go 2.5 to each, so the first launch is lowered to
+		// 3.5 GiB before the second's job is made at 2.5.
+		{
+			let calls = &fake.lock().calls;
+			assert_eq!(calls[0], "hold job1 to 3584 MiB 1250");
+			assert_eq!(calls[1], "make job2 for S-1-5-21-1-2-3-1007 at 2560 MiB 1250");
+		}
+		assert_eq!(helper.handle(OWNER, pool), Response::Pooled { ok: true, memory_used: 1024 * MIB, launches: 2 });
+		// One leaving gives its room back to the other, at the next pool pass.
+		helper.handle(OWNER, Request::Detach { agent: "K7-A8".into() });
+		fake.lock().calls.clear();
+		helper.pool_tick();
+		assert_eq!(fake.lock().calls, ["hold job1 to 4096 MiB 1250"]);
+		// A pool of fewer processors than the launches' shares scales them down alike.
+		helper.handle(OWNER, Request::Pool { app_id: APP.into(), pool: Pool { memory_mib: 6144, cpus: Some(1) } });
+		assert_eq!(fake.lock().calls.last().unwrap(), "hold job1 to 4096 MiB 625");
+	}
+
+	#[test]
+	fn a_helper_that_started_again_holds_live_launches_jobs_again_and_ends_none() {
+		let fake = fake();
+		let memory = Memory::default();
+		Helper::new(&fake, &memory, OWNER.into()).handle(OWNER, launch("E3-M6", 4096, 2));
+		fake.lock().calls.clear();
+		let again = Helper::new(&fake, &memory, OWNER.into());
+		again.recover();
+		{
+			let calls = &fake.lock().calls;
+			assert_eq!(calls[0], "adopt job1 for S-1-5-21-1-2-3-1006 at 4096 MiB 1250");
+			assert!(!calls.iter().any(|c| c.starts_with("close")), "{calls:?}");
+		}
+		// Its job keeps the limits its pool gave it until the helper is told the pool again.
+		fake.lock().calls.clear();
+		again.pool_tick();
+		assert!(fake.lock().calls.is_empty());
+		again.handle(OWNER, Request::Pool { app_id: APP.into(), pool: Pool { memory_mib: 3072, cpus: None } });
+		assert_eq!(fake.lock().calls, ["hold job1 to 3072 MiB 1250"]);
+		// One whose job can't be held again is detached, as one whose relay can't start is.
+		fake.lock().fail_job = true;
+		fake.lock().calls.clear();
+		Helper::new(&fake, &memory, OWNER.into()).recover();
+		assert!(fake.lock().calls.contains(&"close job1".to_string()));
 	}
 }

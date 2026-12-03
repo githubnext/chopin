@@ -18,14 +18,19 @@ import { guestBridge } from "./bridge";
 import type { ImageRecipe } from "./images";
 import { guestProgram, programAt, SandboxRefused } from "./nvx";
 import { holdDisk } from "./planner-disks";
-import type { ResourcePool } from "./resources";
+import type { Admission, ResourcePool } from "./resources";
 import { awaitingStart, type Launch, type Sandbox, type Spawned } from "./sandbox";
 import { allowedEntry, allowedHosts, HOST_NAME, type SandboxSettings } from "./sandbox-policy";
 import { launchSecrets, startProxy } from "./sandbox-proxy";
 import { hostLoopbackInGuest } from "./nvx";
 import { checkOwnFolder, makePrivateFolder } from "./windows-acl";
 import { WINDOWS_PREPARE } from "./windows-prepare";
-import { PROJECTION_PROGRAM, type SessionHelper, sessionHelper } from "./windows-helper";
+import {
+	type Attached,
+	PROJECTION_PROGRAM,
+	type SessionHelper,
+	sessionHelper,
+} from "./windows-helper";
 import {
 	type AgentUser,
 	recordedSessionIds,
@@ -310,7 +315,23 @@ type Held = {
 	homes: Record<string, string>;
 	/** Whether its account has a network, or a Planner's group, for the helper to take back. */
 	attached: boolean;
+	/** The job that holds its session to its share, which each of its programs joins as it starts. */
+	job?: Attached["job"];
 };
+
+/**
+ * `command` as it runs in a launch's session: through the launcher, which joins it to the launch's
+ * `job` before it starts it, so it and everything it starts are held to the launch's share from
+ * their first instruction (`chopin-session-helper launch`); as it is, for a launch with no job.
+ */
+export function inJob(
+	job: Attached["job"],
+	command: string[] | { commandLine: string },
+): string[] | { commandLine: string } {
+	if (!job) return command;
+	if (Array.isArray(command)) return [job.launcher, "launch", job.name, "--", ...command];
+	return { commandLine: `"${job.launcher}" launch ${job.name} -- ${command.commandLine}` };
+}
 
 /**
  * What the sandbox records of a Planner's folder: whose disk it is, its group's SID (recorded before
@@ -473,10 +494,14 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 	});
 	/**
 	 * Makes a session ready to run: provisioned, given what its account may reach (`lend`, before it
-	 * signs in, which a group's membership must come before), started, and given its network. Undone
-	 * if any step fails.
+	 * signs in, which a group's membership must come before), started, and given its network, and,
+	 * given the `size` its launch was let in with, the job that holds it to that share. Undone if any
+	 * step fails.
 	 */
-	let prepare = async (lend: (session: Session, held: Held) => Promise<void>) => {
+	let prepare = async (
+		lend: (session: Session, held: Held) => Promise<void>,
+		size?: Admission["size"],
+	) => {
 		let session = await sessions.provision();
 		let secret = secrets.issue();
 		let held: Held = {
@@ -493,12 +518,14 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 			await lend(session, held);
 			await sessions.start(session);
 			held.attached = true;
-			await helper.attach({
+			let attached = await helper.attach({
 				agentUserName: session.agentUserName,
 				appId: sessions.appId,
 				proxyPort: proxy.port,
 				secret,
+				...size ? { memoryMib: size.memoryMib, cpus: size.processors } : {},
 			});
+			if (attached.job) held.job = attached.job;
 		} catch (error) {
 			await release(held).catch(() => {});
 			throw error;
@@ -591,7 +618,7 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 		let repository = launch.repository!;
 		let moves = movesOf(launch, held);
 		let child = sessions.exec(held.session, {
-			command: ["node.exe", prepareScript],
+			command: inJob(held.job, ["node.exe", prepareScript]),
 			cwd: join(held.folder, "tmp"),
 			env: {
 				...launchEnvironment(launch, made, {
@@ -697,14 +724,20 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 		}, () => {});
 	}, ENDED_EVERY_MS);
 	watching.unref?.();
-	/** Starts `launch` in its prepared session: its program, with live stdio, until it ends. */
-	let begin = (launch: Launch, made: WindowsTools, held: Held, ended: () => void): Spawned => {
+	/**
+	 * Starts `launch` in its prepared session: its program, with live stdio, until it ends. What it
+	 * uses is in its pool's count once it starts (`Admission.booted`).
+	 */
+	let begin = (launch: Launch, made: WindowsTools, held: Held, admission: Admission): Spawned => {
 		let moves = movesOf(launch, held);
 		let at = programAt(launch.command);
 		// The program by the name its session finds it by on the tools' PATH, never the host's path to it.
 		let child = sessions.exec(held.session, {
-			command: launch.command.map((word, index) =>
-				index === at ? guestProgram(word, "win32") : relocate(word, moves)
+			command: inJob(
+				held.job,
+				launch.command.map((word, index) =>
+					index === at ? guestProgram(word, "win32") : relocate(word, moves)
+				),
 			),
 			cwd: relocate(launch.cwd, moves),
 			env: launchEnvironment(launch, made, {
@@ -758,13 +791,16 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 			},
 			stopMicrovm: stop,
 		});
-		child.once("spawn", () => launched.emit("workload"));
+		child.once("spawn", () => {
+			admission.booted();
+			launched.emit("workload");
+		});
 		child.once("error", error => launched.emit("error", error));
 		child.once("exit", (code, signal) => launched.emit("exit", code, signal));
 		child.once("close", (code, signal) => {
 			running.delete(agent);
 			void stop(0).finally(() => {
-				ended();
+				admission.ended();
 				launched.emit("close", code, signal);
 			});
 		});
@@ -831,7 +867,7 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 								await checkout(launch.repository.source, sourceFolder(held), session.agentUserSid),
 							);
 						}
-					});
+					}, admission.size);
 					if (launch.repository) await prepareRepository(launch, made, held, signal);
 				} catch (error) {
 					if (held) await release(held, launch.what ?? "an agent").catch(() => {});
@@ -842,7 +878,7 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 				return {
 					start: () => {
 						try {
-							return begin(launch, made, ready, admission.ended);
+							return begin(launch, made, ready, admission);
 						} catch (error) {
 							void release(ready, launch.what ?? "an agent").finally(admission.ended);
 							throw error;

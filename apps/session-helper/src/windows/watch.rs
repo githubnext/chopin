@@ -1,4 +1,6 @@
-//! Keeps the machine's endpoints denying the attached launches' accounts while the helper runs: a
+//! Keeps every process of an attached launch's account in its launch's job, a quarter second at most
+//! after it starts, and each Chopin's launches held to its limits together, every second (see
+//! `crate::jobs`). Keeps the machine's endpoints denying the attached launches' accounts while the helper runs: a
 //! session's process started since the last look, a quarter second at most after it starts; every
 //! endpoint again each second, for UI ports a process made later; and each watched service
 //! (`Dnscache`, `WinHttpAutoProxySvc`, `Spooler`) the moment it starts or restarts, which creates
@@ -139,9 +141,13 @@ pub fn start(helper: Arc<Running>, stop: Arc<AtomicBool>) -> Watchers {
 			if periodic_stop.load(Ordering::Acquire) {
 				break;
 			}
+			// Every process of a launch's account joins its job, a quarter second at most after it starts.
+			periodic_helper.job_tick();
 			let processes = interactive_processes();
 			if (tick & 3) == 0 {
 				periodic_helper.watch_tick();
+				// Each Chopin's launches' limits, from what each uses now, once a second.
+				periodic_helper.pool_tick();
 			} else {
 				let new: Vec<(u32, u32)> = processes.iter().copied().filter(|(pid, _)| !seen.contains(pid)).collect();
 				if !new.is_empty() {

@@ -27,6 +27,28 @@ export const HELPER_PROGRAM = join(dirname(PROJECTION_PROGRAM), "chopin-session-
 const HELPER_FIX =
 	"Run `chopin windows setup` from your own shell; Windows asks an administrator to approve it.";
 
+/**
+ * The least version of the helper this chopin works with: the first that holds each launch's session
+ * to its share of the machine (`attach` with a share, and `pool`).
+ */
+export const HELPER_VERSION = "0.2.0";
+
+/** A version's numbers, major first, or undefined if it isn't one. */
+function versionParts(text: string) {
+	return /^\d+\.\d+\.\d+$/.test(text) ? text.split(".").map(Number) : undefined;
+}
+
+/** Whether the helper of `version` is older than `HELPER_VERSION`, or of a version no helper has. */
+export function helperTooOld(version: string) {
+	let have = versionParts(version);
+	let least = versionParts(HELPER_VERSION)!;
+	if (!have) return true;
+	for (let i = 0; i < least.length; i++) {
+		if (have[i] !== least[i]) return have[i]! < least[i]!;
+	}
+	return false;
+}
+
 /** How long a request waits for the helper's pipe to be free or to appear (its service starting). */
 const HELPER_WAIT_MS = 5_000;
 
@@ -34,6 +56,10 @@ export type HelperAnswer =
 	| {
 		ok: true;
 		compartment?: number;
+		job?: string;
+		launcher?: string;
+		memoryUsed?: number;
+		launches?: number;
 		sid?: string;
 		removed?: string[];
 		records?: number;
@@ -50,17 +76,35 @@ export class HelperRefused extends Error {
 	}
 }
 
+/**
+ * What an attach gave a launch's session: its network's compartment, and, where it was given a
+ * share, the job that holds every process of the session to it, which each program of the launch
+ * joins by being started through `launcher` (`<launcher> launch <job> -- <program> ...`).
+ */
+export type Attached = { compartment: number; job?: { name: string; launcher: string } };
+
 export type SessionHelper = {
 	/**
 	 * Gives the session of `agentUserName` a network of its own whose only way out is the proxy on
-	 * `proxyPort`, each connection opened with `secret`; answers its compartment.
+	 * `proxyPort`, each connection opened with `secret`, and, given its `memoryMib` and `cpus`, a job
+	 * that holds the session to that share of the machine.
 	 */
 	attach(request: {
 		agentUserName: string;
 		appId: string;
 		proxyPort: number;
 		secret: string;
-	}): Promise<number>;
+		memoryMib?: number;
+		cpus?: number;
+	}): Promise<Attached>;
+	/**
+	 * Holds the launches of the Chopin of `appId` to `memoryMib` and, where given, `cpus` together
+	 * from now on; answers what they commit together now, in bytes.
+	 */
+	pool(request: { appId: string; memoryMib: number; cpus?: number }): Promise<{
+		memoryUsed: number;
+		launches: number;
+	}>;
 	/**
 	 * Makes `agentUserName` a member of `group`, a group of this Chopin's for one Planner, made if it
 	 * isn't there yet; answers the group's SID. It must come before the session signs in, since
@@ -191,11 +235,28 @@ export function sessionHelper(
 	let ask = (request: Record<string, unknown>) => askHelper(request, pipe, connect).then(answered);
 	return {
 		async attach(request) {
-			let { compartment } = await ask({ op: "attach", ...request });
+			let { compartment, job, launcher } = await ask({ op: "attach", ...request });
 			if (typeof compartment !== "number") {
 				throw new HelperRefused("malformed", "The session helper gave the session no network.");
 			}
-			return compartment;
+			if (request.memoryMib === undefined) return { compartment };
+			if (typeof job !== "string" || typeof launcher !== "string") {
+				throw new HelperRefused(
+					"malformed",
+					"The session helper gave the session no job to hold it to its share.",
+				);
+			}
+			return { compartment, job: { name: job, launcher } };
+		},
+		async pool(request) {
+			let { memoryUsed, launches } = await ask({ op: "pool", ...request });
+			if (typeof memoryUsed !== "number" || typeof launches !== "number") {
+				throw new HelperRefused(
+					"malformed",
+					"The session helper didn't say what the launches use.",
+				);
+			}
+			return { memoryUsed, launches };
 		},
 		async join(request) {
 			let { sid } = await ask({ op: "join", ...request });

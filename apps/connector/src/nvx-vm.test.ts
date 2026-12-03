@@ -720,7 +720,7 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 	test.skipIf("reason" in cap)(
 		"runs in the pool's one cgroup, OpenVMM and all, held to the machine's memory limit",
 		async () => {
-			let procs = !("reason" in cap) && "procs" in cap.join ? cap.join.procs : "";
+			let procs = !("reason" in cap) && cap.join ? cap.join.procs : "";
 			let agents = procs.replace(/\/cgroup\.procs$/, "");
 			let tokens = join(base, "runs", "vm-pool.tokens");
 			mkdirSync(tokens, { recursive: true });
@@ -760,7 +760,7 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 	test.skipIf("reason" in cap)(
 		"an agent that fills its memory under the least memory limit isn't stopped by the limit",
 		async () => {
-			if ("reason" in cap || !("procs" in cap.join)) return;
+			if ("reason" in cap || !cap.join) return;
 			let agents = cap.join.procs.replace(/\/cgroup\.procs$/, "");
 			let tokens = join(base, "runs", "vm-fill.tokens");
 			mkdirSync(tokens, { recursive: true });

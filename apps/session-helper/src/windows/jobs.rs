@@ -1,0 +1,800 @@
+//! Launch jobs on Windows (see `crate::jobs`): made, held to their limits, swept, let go of; and the
+//! launcher, which every program of a launch is started by.
+
+use std::collections::HashMap;
+use std::mem::size_of;
+use std::sync::Mutex;
+
+use windows::core::{BOOL, HSTRING, PWSTR};
+use windows::Win32::Foundation::{
+	CloseHandle, GetLastError, LocalFree, SetHandleInformation, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, HANDLE,
+	HANDLE_FLAG_INHERIT, HLOCAL,
+};
+use windows::Win32::Security::Authorization::{
+	ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
+};
+use windows::Win32::Security::{
+	GetTokenInformation, TokenSessionId, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+	TOKEN_QUERY,
+};
+use windows::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+use windows::Win32::System::Environment::GetCommandLineW;
+use windows::Win32::System::JobObjects::{
+	AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectCpuRateControlInformation,
+	JobObjectExtendedLimitInformation, OpenJobObjectW, QueryInformationJobObject, SetInformationJobObject,
+	JOBOBJECTINFOCLASS, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+	JOB_OBJECT_CPU_RATE_CONTROL_ENABLE, JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT_JOB_MEMORY,
+};
+use windows::Win32::System::RemoteDesktop::{WTSEnumerateProcessesW, WTSFreeMemory, WTS_PROCESS_INFOW};
+use windows::Win32::System::Threading::{
+	CreateProcessW, GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken, TerminateProcess,
+	WaitForSingleObject, INFINITE, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+	PROCESS_SET_QUOTA, PROCESS_TERMINATE, STARTF_USESTDHANDLES, STARTUPINFOW,
+};
+
+use super::sid::{sid_string, token_user};
+use crate::helper::JobTarget;
+use crate::jobs::{launched, sweep, Job, Limits, Sweep};
+
+/// `JOB_OBJECT_ASSIGN_PROCESS`, all a launch's account may do to its job: join it.
+const ASSIGN: u32 = 0x0001;
+/// `JOB_OBJECT_ALL_ACCESS`.
+const ALL: u32 = 0x001F_001F;
+/// `JobObjectMemoryUsageInformation`: what a job's processes commit now, and at most since it began.
+const MEMORY_USAGE: JOBOBJECTINFOCLASS = JOBOBJECTINFOCLASS(28);
+/// What the process that makes a job owns it as: the helper, LocalSystem. No one else can make a job
+/// with this owner, so a job of a launch's name owned otherwise isn't the helper's.
+const SYSTEM: &str = "S-1-5-18";
+
+#[repr(C)]
+#[derive(Default)]
+struct MemoryUsage {
+	job_memory: u64,
+	peak_job_memory: u64,
+}
+
+struct Owned(HANDLE);
+// A job handle is a kernel handle, used from the watcher and the pipe's threads under `Jobs`' lock.
+unsafe impl Send for Owned {}
+impl Drop for Owned {
+	fn drop(&mut self) {
+		if !self.0.is_invalid() {
+			unsafe {
+				let _ = CloseHandle(self.0);
+			}
+		}
+	}
+}
+
+/// A job's security: SYSTEM owns it; SYSTEM and the Administrators may do anything to it; the launch's
+/// own account may only join it and read it (`JOB_OBJECT_ASSIGN_PROCESS | JOB_OBJECT_QUERY`), never
+/// change its limits, its security or end it, and, with the medium label, may do that from its
+/// medium token (a job a SYSTEM process makes is labelled for SYSTEM otherwise). No other account,
+/// another launch's included, may do anything to it.
+fn job_sddl(sid: &str) -> String {
+	format!("O:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x5;;;{sid})S:(ML;;NW;;;ME)")
+}
+
+fn error(what: &str, err: windows::core::Error) -> String {
+	format!("Windows wouldn't {what}: {err}")
+}
+
+/// Holds `job` to `limits`: the memory its processes may commit together, and a hard cap on the CPU
+/// they use together. Nothing else: no process may leave it (no breakaway), and letting go of it
+/// ends nothing (no kill on close).
+fn hold(job: HANDLE, limits: Limits) -> Result<(), String> {
+	let mut extended = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+	extended.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_JOB_MEMORY;
+	extended.JobMemoryLimit = limits.memory as usize;
+	let mut rate = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
+		ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+		..Default::default()
+	};
+	rate.Anonymous.CpuRate = limits.rate;
+	unsafe {
+		SetInformationJobObject(
+			job,
+			JobObjectExtendedLimitInformation,
+			(&extended as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+			size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+		)
+		.map_err(|e| error("set a launch's memory limit", e))?;
+		SetInformationJobObject(
+			job,
+			JobObjectCpuRateControlInformation,
+			(&rate as *const JOBOBJECT_CPU_RATE_CONTROL_INFORMATION).cast(),
+			size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>() as u32,
+		)
+		.map_err(|e| error("set a launch's CPU limit", e))
+	}
+}
+
+/// The SID that owns the kernel object `handle`.
+fn owner_of(handle: HANDLE) -> Option<String> {
+	let mut owner = PSID::default();
+	let mut descriptor = PSECURITY_DESCRIPTOR::default();
+	unsafe {
+		let done = GetSecurityInfo(
+			handle,
+			SE_KERNEL_OBJECT,
+			OWNER_SECURITY_INFORMATION,
+			Some(&mut owner),
+			None,
+			None,
+			None,
+			Some(&mut descriptor),
+		);
+		if done != ERROR_SUCCESS {
+			return None;
+		}
+		let sid = sid_string(owner);
+		let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+		sid
+	}
+}
+
+/// The jobs the helper holds, by name.
+pub struct Jobs(Mutex<HashMap<String, Owned>>);
+
+impl Jobs {
+	pub fn new() -> Self {
+		Self(Mutex::new(HashMap::new()))
+	}
+
+	fn held(&self) -> std::sync::MutexGuard<'_, HashMap<String, Owned>> {
+		self.0.lock().unwrap_or_else(|e| e.into_inner())
+	}
+
+	/// Makes `job` for the account `sid`, held to `limits`. One of its name already there isn't the
+	/// helper's to take: it is refused.
+	pub fn create(&self, job: &Job, sid: &str, limits: Limits) -> Result<(), String> {
+		let sddl = HSTRING::from(job_sddl(sid));
+		let mut descriptor = PSECURITY_DESCRIPTOR::default();
+		unsafe {
+			ConvertStringSecurityDescriptorToSecurityDescriptorW(&sddl, SDDL_REVISION_1, &mut descriptor, None)
+				.map_err(|e| error("read a job's security", e))?;
+		}
+		let attributes = SECURITY_ATTRIBUTES {
+			nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+			lpSecurityDescriptor: descriptor.0,
+			bInheritHandle: false.into(),
+		};
+		let made = unsafe { CreateJobObjectW(Some(&attributes), &HSTRING::from(&job.name)) };
+		let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+		unsafe {
+			let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+		}
+		let handle = Owned(made.map_err(|e| error("make a launch's job", e))?);
+		if existed {
+			return Err(format!("A job named {} was there before the helper made it.", job.name));
+		}
+		hold(handle.0, limits)?;
+		self.held().insert(job.name.clone(), handle);
+		Ok(())
+	}
+
+	/// Holds `job` again after the helper started again: the job itself, where its processes kept it
+	/// and SYSTEM owns it, with the limits it has (the helper's pool sets them again once it is told
+	/// the pool); else a new one held to `limits`, which the sweep fills again. Ends nothing.
+	pub fn adopt(&self, job: &Job, sid: &str, limits: Limits) -> Result<(), String> {
+		if self.held().contains_key(&job.name) {
+			return Ok(());
+		}
+		match unsafe { OpenJobObjectW(ALL, false, &HSTRING::from(&job.name)) } {
+			Ok(found) => {
+				let handle = Owned(found);
+				if owner_of(handle.0).as_deref() != Some(SYSTEM) {
+					return Err(format!("The job named {} isn't the helper's.", job.name));
+				}
+				self.held().insert(job.name.clone(), handle);
+				Ok(())
+			}
+			Err(_) => self.create(job, sid, limits),
+		}
+	}
+
+	/// Lets go of the job named `name`: it goes once its processes do, whose limits it keeps till then.
+	pub fn close(&self, name: &str) {
+		self.held().remove(name);
+	}
+
+	pub fn set_limits(&self, name: &str, limits: Limits) -> Result<(), String> {
+		match self.held().get(name) {
+			Some(handle) => hold(handle.0, limits),
+			None => Err(format!("The helper holds no job named {name}.")),
+		}
+	}
+
+	/// What the job's processes commit now, in bytes.
+	pub fn memory(&self, name: &str) -> Option<u64> {
+		let held = self.held();
+		let handle = held.get(name)?;
+		let mut usage = MemoryUsage::default();
+		unsafe {
+			QueryInformationJobObject(
+				Some(handle.0),
+				MEMORY_USAGE,
+				(&mut usage as *mut MemoryUsage).cast(),
+				size_of::<MemoryUsage>() as u32,
+				None,
+			)
+			.ok()?;
+		}
+		Some(usage.job_memory)
+	}
+
+	/// Every process of each launch's account joins its launch's job, or ends where it can't: in another
+	/// session, or in a job of another hierarchy (`crate::jobs::sweep`). One Windows won't open
+	/// (a protected process Windows itself runs for the account) is left.
+	pub fn sweep(&self, launches: &[JobTarget]) {
+		if launches.is_empty() {
+			return;
+		}
+		self.sweep_listed(launches, &processes());
+	}
+
+	/// The sweep of the processes `listed`, by id and user, as `processes` lists them.
+	fn sweep_listed(&self, launches: &[JobTarget], listed: &[(u32, String)]) {
+		let held = self.held();
+		for (pid, sid) in listed.iter().cloned() {
+			let Some(launch) = launches.iter().find(|l| l.sid.eq_ignore_ascii_case(&sid)) else { continue };
+			let Some(job) = held.get(&launch.job) else { continue };
+			let Ok(process) = (unsafe {
+				OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid)
+			}) else {
+				continue;
+			};
+			let process = Owned(process);
+			// The handle pins the process: what it is is read from it, never from the list, whose pid
+			// may be another process's by now.
+			let Some((user, session)) = identity(process.0) else { continue };
+			if !user.eq_ignore_ascii_case(&launch.sid) {
+				continue;
+			}
+			let mut in_launch = BOOL::default();
+			let mut in_any = BOOL::default();
+			unsafe {
+				if IsProcessInJob(process.0, Some(job.0), &mut in_launch).is_err()
+					|| IsProcessInJob(process.0, None, &mut in_any).is_err()
+				{
+					continue;
+				}
+			}
+			match sweep(session, launch.session, in_launch.as_bool(), in_any.as_bool()) {
+				Sweep::Keep => {}
+				Sweep::Assign => {
+					// Into a job of its own since it was looked at: it ends.
+					if unsafe { AssignProcessToJobObject(job.0, process.0) }.is_err() {
+						end(process.0, pid, launch);
+					}
+				}
+				Sweep::End => end(process.0, pid, launch),
+			}
+		}
+	}
+}
+
+fn end(process: HANDLE, pid: u32, launch: &JobTarget) {
+	if unsafe { TerminateProcess(process, 1) }.is_ok() {
+		eprintln!(
+			"Ended process {pid} of {}: it ran outside its launch's job, where chopin can't hold it to the launch's share.",
+			launch.sid
+		);
+	}
+}
+
+/// The user and the Windows session of the process `process`.
+fn identity(process: HANDLE) -> Option<(String, u32)> {
+	let mut token = HANDLE::default();
+	unsafe {
+		OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
+		let token = Owned(token);
+		let user = token_user(token.0)?;
+		let mut session = 0u32;
+		let mut size = 0u32;
+		GetTokenInformation(
+			token.0,
+			TokenSessionId,
+			Some((&mut session as *mut u32).cast()),
+			size_of::<u32>() as u32,
+			&mut size,
+		)
+		.ok()?;
+		Some((user, session))
+	}
+}
+
+/// Every process of the machine with a user, by its id and its user's SID.
+fn processes() -> Vec<(u32, String)> {
+	let mut found = Vec::new();
+	unsafe {
+		let mut list: *mut WTS_PROCESS_INFOW = std::ptr::null_mut();
+		let mut count = 0u32;
+		if WTSEnumerateProcessesW(None, 0, 1, &mut list, &mut count).is_err() {
+			return found;
+		}
+		for process in std::slice::from_raw_parts(list, count as usize) {
+			if process.pUserSid.is_invalid() {
+				continue;
+			}
+			if let Some(sid) = sid_string(process.pUserSid) {
+				found.push((process.ProcessId, sid));
+			}
+		}
+		WTSFreeMemory(list.cast());
+	}
+	found
+}
+
+/// `launch <job> -- <program> [arguments]`: what every program of a launch is started by, as the
+/// launch's account in its session. It joins the launch's job first, so the program, and everything
+/// it starts, is in it from its first instruction, and can't leave it; then starts the program,
+/// exactly as its command line was given, with its own standard handles, environment and folder,
+/// and ends as the program does. A job it can't join starts nothing.
+pub fn launch() -> i32 {
+	let line = unsafe { GetCommandLineW().to_string() }.unwrap_or_default();
+	let Some((program, name)) = launched(&line) else {
+		eprintln!("Usage: chopin-session-helper launch <job> -- <program> [arguments]");
+		return 2;
+	};
+	let joined = unsafe {
+		OpenJobObjectW(ASSIGN, false, &HSTRING::from(name)).and_then(|job| {
+			let job = Owned(job);
+			AssignProcessToJobObject(job.0, GetCurrentProcess())
+		})
+	};
+	if let Err(err) = joined {
+		eprintln!("chopin can't hold this launch to its share of the machine, so it starts nothing: Windows wouldn't let it join its job ({err}).");
+		return 1;
+	}
+	let handles = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
+		.map(|which| unsafe { GetStdHandle(which) }.unwrap_or_default());
+	for handle in handles {
+		if !handle.is_invalid() && !handle.0.is_null() {
+			unsafe {
+				let _ = SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT);
+			}
+		}
+	}
+	let startup = STARTUPINFOW {
+		cb: size_of::<STARTUPINFOW>() as u32,
+		dwFlags: STARTF_USESTDHANDLES,
+		hStdInput: handles[0],
+		hStdOutput: handles[1],
+		hStdError: handles[2],
+		..Default::default()
+	};
+	let mut command: Vec<u16> = program.encode_utf16().chain([0]).collect();
+	let mut started = PROCESS_INFORMATION::default();
+	if let Err(err) = unsafe {
+		CreateProcessW(
+			None,
+			Some(PWSTR(command.as_mut_ptr())),
+			None,
+			None,
+			true,
+			PROCESS_CREATION_FLAGS(0),
+			None,
+			None,
+			&startup,
+			&mut started,
+		)
+	} {
+		eprintln!("Couldn't start {program}: {err}");
+		return 1;
+	}
+	let process = Owned(started.hProcess);
+	drop(Owned(started.hThread));
+	let mut code = 1u32;
+	unsafe {
+		WaitForSingleObject(process.0, INFINITE);
+		let _ = GetExitCodeProcess(process.0, &mut code);
+	}
+	code as i32
+}
+
+#[cfg(test)]
+mod tests {
+	use std::path::PathBuf;
+	use std::process::Command;
+	use std::time::Instant;
+
+	use windows::core::PCWSTR;
+	use windows::Win32::Foundation::WAIT_OBJECT_0;
+	use windows::Win32::Security::{
+		AdjustTokenPrivileges, ImpersonateLoggedOnUser, LogonUserW, LookupPrivilegeValueW, RevertToSelf,
+		LOGON32_LOGON_NETWORK, LOGON32_PROVIDER_DEFAULT, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME,
+		TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+	};
+	use windows::Win32::System::JobObjects::{
+		JobObjectBasicAccountingInformation, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+	};
+	use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+	use windows::Win32::System::Threading::{GetActiveProcessorCount, ALL_PROCESSOR_GROUPS, PROCESS_SYNCHRONIZE};
+
+	use super::*;
+	use crate::jobs::{job_name, rate_of, Share, MIB};
+
+	/// These run as an administrator, as CI's Windows runner does: they make jobs owned by SYSTEM, and
+	/// local accounts.
+	fn admin() -> bool {
+		std::env::var_os("CHOPIN_TEST_WINDOWS_ADMIN").is_some()
+	}
+
+	/// An administrator may make an object owned by SYSTEM, as the helper does, with this privilege.
+	fn restore_privilege() {
+		unsafe {
+			let mut token = HANDLE::default();
+			OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token).unwrap();
+			let token = Owned(token);
+			let mut privileges = TOKEN_PRIVILEGES { PrivilegeCount: 1, Privileges: [LUID_AND_ATTRIBUTES::default()] };
+			LookupPrivilegeValueW(None, SE_RESTORE_NAME, &mut privileges.Privileges[0].Luid).unwrap();
+			privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+			AdjustTokenPrivileges(token.0, false, Some(&privileges), 0, None, None).unwrap();
+		}
+	}
+
+	fn me() -> String {
+		unsafe {
+			let mut token = HANDLE::default();
+			OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).unwrap();
+			let token = Owned(token);
+			token_user(token.0).unwrap()
+		}
+	}
+
+	fn host() -> u32 {
+		unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }
+	}
+
+	fn random() -> u128 {
+		use std::hash::{BuildHasher, RandomState};
+		(RandomState::new().hash_one(1) as u128) << 64 | RandomState::new().hash_one(2) as u128
+	}
+
+	/// A launch's job for `sid`, of `memory_mib` and `cpus`.
+	fn job(jobs: &Jobs, sid: &str, memory_mib: u32, cpus: u32) -> Job {
+		let job = Job { name: job_name(random()), share: Share { memory_mib, cpus } };
+		let limits = Limits { memory: u64::from(memory_mib) * MIB, rate: rate_of(cpus, host()) };
+		jobs.create(&job, sid, limits).unwrap();
+		job
+	}
+
+	/// The helper's own program, built beside the tests (`cargo build` before `cargo test`).
+	fn helper() -> PathBuf {
+		let tests = std::env::current_exe().unwrap();
+		let helper = tests.parent().unwrap().parent().unwrap().join("chopin-session-helper.exe");
+		assert!(helper.exists(), "{} isn't built: run cargo build first.", helper.display());
+		helper
+	}
+
+	/// Runs the PowerShell script `script` as a launch's program is run: through the launcher, in `job`.
+	fn launched(job: &Job, script: &str) -> String {
+		let file = std::env::temp_dir().join(format!("chopin-job-test-{:x}.ps1", random()));
+		std::fs::write(&file, script).unwrap();
+		let output = Command::new(helper())
+			.args(["launch", &job.name, "--", "powershell.exe", "-NoProfile", "-NonInteractive"])
+			.args(["-ExecutionPolicy", "Bypass", "-File"])
+			.arg(&file)
+			.output()
+			.unwrap();
+		let _ = std::fs::remove_file(&file);
+		format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr))
+	}
+
+	fn cpu_seconds(jobs: &Jobs, name: &str) -> f64 {
+		let held = jobs.held();
+		let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+		unsafe {
+			QueryInformationJobObject(
+				Some(held[name].0),
+				JobObjectBasicAccountingInformation,
+				(&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+				size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+				None,
+			)
+			.unwrap();
+		}
+		(accounting.TotalUserTime + accounting.TotalKernelTime) as f64 / 1e7
+	}
+
+	/// How many MiB a memory hog got to before Windows refused it more: `<what> stopped at <n> MiB`.
+	fn stopped_at(said: &str, what: &str) -> u64 {
+		let at = said.find(&format!("{what} stopped at ")).unwrap_or_else(|| panic!("{said}")) + what.len() + 12;
+		said[at..].split(' ').next().unwrap().parse().unwrap()
+	}
+
+	const HOG: &str = "$held = New-Object Collections.ArrayList; $mb = 0\ntry { while ($true) { [void]$held.Add([byte[]]::new(16MB)); $mb += 16 } } catch { \"hog stopped at $mb MiB: $($_.Exception.InnerException.GetType().Name)\" }\n$held.Clear(); 'still running'\n";
+
+	#[test]
+	fn a_launchs_programs_are_held_to_its_memory_and_cpu_and_none_leaves_its_job() {
+		if !admin() {
+			return;
+		}
+		restore_privilege();
+		let jobs = Jobs::new();
+		let job = job(&jobs, &me(), 512, 1);
+		// A memory hog stops at the launch's limit, and lives on.
+		let said = launched(&job, HOG);
+		assert!(said.contains("OutOfMemoryException") && said.contains("still running"), "{said}");
+		assert!((16..512).contains(&stopped_at(&said, "hog")), "{said}");
+		// Four busy programs use about the one processor that is its share, not one each.
+		let before = cpu_seconds(&jobs, &job.name);
+		let started = Instant::now();
+		launched(
+			&job,
+			"1..4 | ForEach-Object { Start-Process powershell.exe -WindowStyle Hidden -ArgumentList '-NoProfile', '-Command', '$end = [DateTime]::Now.AddSeconds(6); while ([DateTime]::Now -lt $end) {}' }\nStart-Sleep 7\n",
+		);
+		let used = (cpu_seconds(&jobs, &job.name) - before) / started.elapsed().as_secs_f64();
+		assert!((0.5..=1.3).contains(&used), "the launch used {used} of 1 processor's share");
+		// Nothing leaves it: a breakaway is refused, and a job a program makes of its own, with room
+		// for 4 GiB, is held to the launch's 512 MiB still.
+		let said = launched(
+			&job,
+			&format!(
+				"{}\n[Leave]::Breakaway()\n[Leave]::Nest()\n{}",
+				r#"Add-Type @'
+using System; using System.Runtime.InteropServices;
+public static class Leave {
+	[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct SI { public int cb; public string r, d, t; public int x, y, xs, ys, xc, yc, fill, flags; public short show, r2; public IntPtr r3, i, o, e; }
+	[StructLayout(LayoutKind.Sequential)] struct PI { public IntPtr P, T; public int Pid, Tid; }
+	[DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool CreateProcessW(string a, System.Text.StringBuilder c, IntPtr pa, IntPtr ta, bool i, uint f, IntPtr e, string d, ref SI s, out PI p);
+	[DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr CreateJobObjectW(IntPtr a, string n);
+	[DllImport("kernel32.dll", SetLastError = true)] static extern bool SetInformationJobObject(IntPtr j, int c, byte[] b, int l);
+	[DllImport("kernel32.dll", SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr j, IntPtr p);
+	[DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+	public static string Breakaway() {
+		SI s = new SI(); s.cb = Marshal.SizeOf(s); PI p;
+		var c = new System.Text.StringBuilder(Environment.SystemDirectory + "\\cmd.exe /c exit");
+		return CreateProcessW(null, c, IntPtr.Zero, IntPtr.Zero, false, 0x01000000 | 0x08000000, IntPtr.Zero, null, ref s, out p) ? "breakaway allowed" : "breakaway refused " + Marshal.GetLastWin32Error();
+	}
+	public static string Nest() {
+		IntPtr j = CreateJobObjectW(IntPtr.Zero, null); byte[] b = new byte[144];
+		BitConverter.GetBytes(0x200u).CopyTo(b, 16); BitConverter.GetBytes(4UL << 30).CopyTo(b, 120);
+		if (!SetInformationJobObject(j, 9, b, 144)) return "nest set refused " + Marshal.GetLastWin32Error();
+		return AssignProcessToJobObject(j, GetCurrentProcess()) ? "nested" : "nest refused " + Marshal.GetLastWin32Error();
+	}
+}
+'@"#,
+				HOG
+			),
+		);
+		assert!(said.contains("breakaway refused 5"), "{said}");
+		assert!(said.contains("nested"), "{said}");
+		assert!(stopped_at(&said, "hog") < 512, "{said}");
+	}
+
+	#[test]
+	fn computer_use_still_answers_in_a_launch_whose_cpu_share_is_full() {
+		if !admin() {
+			return;
+		}
+		restore_privilege();
+		let jobs = Jobs::new();
+		let job = job(&jobs, &me(), 2048, 1);
+		// Its own busy programs fill its one processor's share, while it reads the desktop's UI tree and
+		// takes a screenshot, as agent-desktop does.
+		let said = launched(
+			&job,
+			r#"$burn = 1..4 | ForEach-Object { Start-Process powershell.exe -WindowStyle Hidden -PassThru -ArgumentList '-NoProfile', '-Command', '$end = [DateTime]::Now.AddSeconds(120); while ([DateTime]::Now -lt $end) {}' }
+Start-Sleep 3
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing
+$t = [Diagnostics.Stopwatch]::StartNew()
+$n = [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children, [Windows.Automation.Condition]::TrueCondition).Count
+"ui tree of $n windows in $($t.ElapsedMilliseconds) ms"
+$t.Restart()
+$shot = New-Object Drawing.Bitmap 320, 200
+[Drawing.Graphics]::FromImage($shot).CopyFromScreen(0, 0, 0, 0, $shot.Size)
+"screenshot in $($t.ElapsedMilliseconds) ms"
+$burn | Stop-Process -Force
+"#,
+		);
+		for what in ["ui tree of", "screenshot in"] {
+			let at = said.find(what).unwrap_or_else(|| panic!("{said}"));
+			let ms: u64 = said[at..].split(" ms").next().unwrap().rsplit(' ').next().unwrap().parse().unwrap();
+			assert!(ms < 60_000, "{said}");
+		}
+	}
+
+	/// A local account of `name`, made for the test and deleted after it: its SID and password.
+	struct Account {
+		name: String,
+		sid: String,
+		password: String,
+	}
+
+	impl Account {
+		fn new(name: &str) -> Account {
+			let password = format!("Aa1!{:x}", random());
+			// One a test that failed before left.
+			let _ = Command::new("net.exe").args(["user", name, "/delete", "/y"]).output();
+			let made = Command::new("net.exe").args(["user", name, &password, "/add", "/y"]).output().unwrap();
+			assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+			let sid = Command::new("powershell.exe")
+				.args(["-NoProfile", "-Command"])
+				.arg(format!(
+					"(New-Object Security.Principal.NTAccount('{name}')).Translate([Security.Principal.SecurityIdentifier]).Value"
+				))
+				.output()
+				.unwrap();
+			let sid = String::from_utf8_lossy(&sid.stdout).trim().to_string();
+			assert!(sid.starts_with("S-1-5-21-"), "{name} has no SID: {sid}");
+			Account { name: name.into(), sid, password }
+		}
+
+		/// Runs `f` as this account, as a launch's account runs: signed in over the network, so a
+		/// medium token.
+		fn acting<T>(&self, f: impl FnOnce() -> T) -> T {
+			unsafe {
+				let mut token = HANDLE::default();
+				LogonUserW(
+					&HSTRING::from(&self.name),
+					&HSTRING::from("."),
+					&HSTRING::from(&self.password),
+					LOGON32_LOGON_NETWORK,
+					LOGON32_PROVIDER_DEFAULT,
+					&mut token,
+				)
+				.unwrap();
+				let token = Owned(token);
+				ImpersonateLoggedOnUser(token.0).unwrap();
+				let done = f();
+				RevertToSelf().unwrap();
+				done
+			}
+		}
+	}
+
+	impl Drop for Account {
+		fn drop(&mut self) {
+			let _ = Command::new("net.exe").args(["user", &self.name, "/delete", "/y"]).output();
+		}
+	}
+
+	fn open(name: &str, access: u32) -> Result<(), String> {
+		unsafe { OpenJobObjectW(access, false, &HSTRING::from(name)) }
+			.map(|h| drop(Owned(h)))
+			.map_err(|e| e.to_string())
+	}
+
+	#[test]
+	fn a_launchs_account_may_only_join_and_read_its_own_job() {
+		if !admin() {
+			return;
+		}
+		restore_privilege();
+		let first = Account::new("chopin-job-a");
+		let second = Account::new("chopin-job-b");
+		let jobs = Jobs::new();
+		let mine = job(&jobs, &first.sid, 1024, 1);
+		let theirs = job(&jobs, &second.sid, 1024, 1);
+		first.acting(|| {
+			assert_eq!(open(&mine.name, ASSIGN), Ok(()));
+			assert_eq!(open(&mine.name, 0x0004), Ok(()), "it may read its own job");
+			// Never change its limits, its security, nor end it.
+			for (access, what) in [
+				(0x0002, "SET_ATTRIBUTES"),
+				(0x0002 | 0x0004, "SET_ATTRIBUTES and QUERY"),
+				(0x0008, "TERMINATE"),
+				(0x0010, "SET_SECURITY_ATTRIBUTES"),
+				(0x0001_0000, "DELETE"),
+				(0x0004_0000, "WRITE_DAC"),
+				(0x0008_0000, "WRITE_OWNER"),
+				(ALL, "ALL_ACCESS"),
+			] {
+				assert!(open(&mine.name, access).is_err(), "{what} was let through");
+			}
+			// And its handle to join and read can't set its limits either.
+			let handle = Owned(unsafe { OpenJobObjectW(ASSIGN | 0x0004, false, &HSTRING::from(&mine.name)) }.unwrap());
+			assert!(hold(handle.0, Limits { memory: 64 << 30, rate: 10_000 }).is_err(), "it raised its own limits");
+			// Another launch's job: nothing at all.
+			for access in [ASSIGN, 0x0004] {
+				assert!(open(&theirs.name, access).is_err(), "another launch's job let it in");
+			}
+		});
+	}
+
+	fn wmi_process() -> u32 {
+		let made = Command::new("powershell.exe")
+			.args(["-NoProfile", "-Command"])
+			.arg("(Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = 'ping.exe -n 120 127.0.0.1' }).ProcessId")
+			.output()
+			.unwrap();
+		String::from_utf8_lossy(&made.stdout).trim().parse().unwrap()
+	}
+
+	fn session_of(pid: u32) -> u32 {
+		let mut session = 0;
+		unsafe { ProcessIdToSessionId(pid, &mut session) }.unwrap();
+		session
+	}
+
+	fn in_job(pid: u32, job: &Job, jobs: &Jobs) -> bool {
+		let held = jobs.held();
+		let process = Owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.unwrap());
+		let mut inside = BOOL::default();
+		unsafe { IsProcessInJob(process.0, Some(held[&job.name].0), &mut inside) }.unwrap();
+		inside.as_bool()
+	}
+
+	fn ended(pid: u32) -> bool {
+		match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+			Ok(process) => (unsafe { WaitForSingleObject(Owned(process).0, 5_000) }) == WAIT_OBJECT_0,
+			Err(_) => true,
+		}
+	}
+
+	fn stop(pid: u32) {
+		if let Ok(process) = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) } {
+			unsafe {
+				let _ = TerminateProcess(Owned(process).0, 0);
+			}
+		}
+	}
+
+	#[test]
+	fn the_sweep_takes_in_what_started_outside_the_launch_and_ends_what_cant_join() {
+		if !admin() {
+			return;
+		}
+		restore_privilege();
+		let me = me();
+		let jobs = Jobs::new();
+		let job = job(&jobs, &me, 1024, 1);
+		// Started through WMI, out of anyone's tree, as a COM-started program is: it joins.
+		let outside = wmi_process();
+		let launch = JobTarget { job: job.name.clone(), sid: me.clone(), session: session_of(outside) };
+		jobs.sweep_listed(std::slice::from_ref(&launch), &[(outside, me.clone())]);
+		assert!(in_job(outside, &job, &jobs));
+		// In a job of its own, it can't join: it ends.
+		let own = wmi_process();
+		let other = Owned(unsafe { CreateJobObjectW(None, PCWSTR::null()) }.unwrap());
+		let process = Owned(unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, own) }.unwrap());
+		unsafe { AssignProcessToJobObject(other.0, process.0) }.unwrap();
+		jobs.sweep_listed(std::slice::from_ref(&launch), &[(own, me.clone())]);
+		assert!(ended(own));
+		// In another session than its launch's, it can't join either: it ends.
+		let elsewhere = wmi_process();
+		let wrong = JobTarget { session: launch.session + 1, ..launch.clone() };
+		jobs.sweep_listed(&[wrong], &[(elsewhere, me.clone())]);
+		assert!(ended(elsewhere));
+		// A process of another account is never touched, whatever the list says it is.
+		let anothers = wmi_process();
+		let stranger = JobTarget { sid: "S-1-5-21-1-2-3-4".into(), ..launch.clone() };
+		jobs.sweep_listed(&[stranger], &[(anothers, "S-1-5-21-1-2-3-4".into())]);
+		assert!(!ended(anothers) && !in_job(anothers, &job, &jobs));
+		stop(outside);
+		stop(anothers);
+	}
+
+	#[test]
+	fn a_job_outlives_the_helper_with_its_processes_and_is_held_again_ending_nothing() {
+		if !admin() {
+			return;
+		}
+		restore_privilege();
+		let me = me();
+		let job = {
+			let jobs = Jobs::new();
+			job(&jobs, &me, 1024, 1)
+		};
+		// The helper that made it ended, and its job with it, nothing being in it.
+		assert!(open(&job.name, ALL).is_err());
+		let first = Jobs::new();
+		first.create(&job, &me, Limits { memory: 1 << 30, rate: 10_000 }).unwrap();
+		let pid = wmi_process();
+		let launch = JobTarget { job: job.name.clone(), sid: me.clone(), session: session_of(pid) };
+		first.sweep_listed(std::slice::from_ref(&launch), &[(pid, me.clone())]);
+		drop(first);
+		// Its process kept it: a helper started again holds the same job, and the process runs on.
+		let again = Jobs::new();
+		again.adopt(&job, &me, Limits { memory: 1 << 30, rate: 10_000 }).unwrap();
+		assert!(in_job(pid, &job, &again));
+		assert!(!ended(pid));
+		stop(pid);
+		// A job of a launch's name that SYSTEM doesn't own isn't the helper's to hold.
+		let squatted = Job { name: job_name(random()), share: job.share };
+		let _theirs = Owned(unsafe { CreateJobObjectW(None, &HSTRING::from(&squatted.name)) }.unwrap());
+		assert!(Jobs::new().adopt(&squatted, &me, Limits { memory: 1 << 30, rate: 10_000 }).is_err());
+	}
+}

@@ -5,6 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::jobs::{Pool, Share};
+
 /// The longest request line the helper reads.
 pub const REQUEST_LIMIT: usize = 64 * 1024;
 
@@ -12,8 +14,9 @@ pub const REQUEST_LIMIT: usize = 64 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
 	/// Give the session of `agent` a network compartment of its own, whose only way out is a relay
-	/// to the owner's proxy on `proxy_port`, which opens each connection with `secret`.
-	Attach { agent: String, app_id: String, proxy_port: u16, secret: String },
+	/// to the owner's proxy on `proxy_port`, which opens each connection with `secret`; and, given
+	/// its `share`, a job that holds every process of the session to it.
+	Attach { agent: String, app_id: String, proxy_port: u16, secret: String, share: Option<Share> },
 	/// Take the compartment back from the session of `agent`, and delete it.
 	Detach { agent: String },
 	/// Before the session of `agent` signs in, make it a member of `group`, the local group of one
@@ -25,6 +28,9 @@ pub enum Request {
 	Sweep,
 	/// Whether the helper answers, and how many sessions of the owner's it holds.
 	Status,
+	/// Hold the launches of the Chopin of `app_id` to `pool` together, from now on; and say what
+	/// they use.
+	Pool { app_id: String, pool: Pool },
 }
 
 #[derive(Deserialize)]
@@ -39,18 +45,54 @@ struct Wire {
 	proxy_port: Option<u32>,
 	secret: Option<String>,
 	group: Option<String>,
+	#[serde(rename = "memoryMib")]
+	memory_mib: Option<u32>,
+	cpus: Option<u32>,
 }
 
 /// The helper's answer: `ok`, with what was asked for, or a refusal with a code and words.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum Response {
-	Attached { ok: bool, compartment: u32 },
-	Joined { ok: bool, sid: String },
-	Swept { ok: bool, removed: Vec<String> },
-	Status { ok: bool, version: &'static str, records: usize, leaving: Vec<Leaving>, ended: Vec<Ended> },
-	Done { ok: bool },
-	Refused { ok: bool, code: &'static str, message: String },
+	Attached {
+		ok: bool,
+		compartment: u32,
+		/// The job the launch's programs join, by the launcher at `launcher`, where it was given a share.
+		#[serde(skip_serializing_if = "Option::is_none")]
+		job: Option<String>,
+		#[serde(skip_serializing_if = "Option::is_none")]
+		launcher: Option<String>,
+	},
+	/// What the pool's launches commit together now, in bytes, and how many there are.
+	Pooled {
+		ok: bool,
+		#[serde(rename = "memoryUsed")]
+		memory_used: u64,
+		launches: usize,
+	},
+	Joined {
+		ok: bool,
+		sid: String,
+	},
+	Swept {
+		ok: bool,
+		removed: Vec<String>,
+	},
+	Status {
+		ok: bool,
+		version: &'static str,
+		records: usize,
+		leaving: Vec<Leaving>,
+		ended: Vec<Ended>,
+	},
+	Done {
+		ok: bool,
+	},
+	Refused {
+		ok: bool,
+		code: &'static str,
+		message: String,
+	},
 }
 
 /// A launch the helper found must end, and why, as `status` lists them: the connector ends it and
@@ -132,15 +174,30 @@ pub fn parse(line: &str) -> Result<Request, Response> {
 			("proxyPort", wire.proxy_port.is_some()),
 			("secret", wire.secret.is_some()),
 			("group", wire.group.is_some()),
+			("memoryMib", wire.memory_mib.is_some()),
+			("cpus", wire.cpus.is_some()),
 		];
 		match given.iter().find(|(name, set)| *set && !allowed.contains(name)) {
 			Some((name, _)) => Err(malformed(&format!("{name} doesn't belong in this request."))),
 			None => Ok(()),
 		}
 	};
+	let app_id = || match &wire.app_id {
+		Some(id) if chopin_app_id(id) => Ok(id.clone()),
+		_ => Err(malformed("appId isn't a Chopin app id.")),
+	};
+	// A share or a pool: at least 1 GiB, at most a machine's 1 PiB; at least one processor.
+	let memory = || match wire.memory_mib {
+		Some(mib) if (1024..=1 << 30).contains(&mib) => Ok(mib),
+		_ => Err(malformed("memoryMib isn't a memory size from 1 GiB.")),
+	};
+	let cpus = || match wire.cpus {
+		Some(cpus) if (1..=65_536).contains(&cpus) => Ok(cpus),
+		_ => Err(malformed("cpus isn't a number of processors.")),
+	};
 	match wire.op.as_str() {
 		"attach" => {
-			none_but(&["agentUserName", "appId", "proxyPort", "secret"])?;
+			none_but(&["agentUserName", "appId", "proxyPort", "secret", "memoryMib", "cpus"])?;
 			let agent = agent()?;
 			let app_id = match &wire.app_id {
 				Some(id) if chopin_app_id(id) => id.clone(),
@@ -154,7 +211,12 @@ pub fn parse(line: &str) -> Result<Request, Response> {
 				Some(secret) if launch_secret(secret) => secret.clone(),
 				_ => return Err(malformed("secret isn't a launch's secret.")),
 			};
-			Ok(Request::Attach { agent, app_id, proxy_port, secret })
+			// A share is both, or neither: a tools build has none.
+			let share = match (wire.memory_mib, wire.cpus) {
+				(None, None) => None,
+				_ => Some(Share { memory_mib: memory()?, cpus: cpus()? }),
+			};
+			Ok(Request::Attach { agent, app_id, proxy_port, secret, share })
 		}
 		"join" => {
 			none_but(&["agentUserName", "appId", "group"])?;
@@ -189,7 +251,12 @@ pub fn parse(line: &str) -> Result<Request, Response> {
 			none_but(&[])?;
 			Ok(Request::Status)
 		}
-		_ => Err(malformed("op isn't attach, detach, join, drop, sweep or status.")),
+		"pool" => {
+			none_but(&["appId", "memoryMib", "cpus"])?;
+			let cpus = if wire.cpus.is_some() { Some(cpus()?) } else { None };
+			Ok(Request::Pool { app_id: app_id()?, pool: Pool { memory_mib: memory()?, cpus } })
+		}
+		_ => Err(malformed("op isn't attach, detach, join, drop, sweep, status or pool.")),
 	}
 }
 
@@ -210,7 +277,8 @@ mod tests {
 				agent: "E3-M6".into(),
 				app_id: "chopin-0a1b2c3d".into(),
 				proxy_port: 53129,
-				secret: SECRET.into()
+				secret: SECRET.into(),
+				share: None,
 			})
 		);
 		for bad in [
@@ -237,6 +305,43 @@ mod tests {
 			}
 			let line = format!(r#"{{"op":"attach",{}}}"#, fields.join(","));
 			assert!(matches!(parse(&line), Err(Response::Refused { code: "malformed", .. })), "{line}");
+		}
+	}
+
+	#[test]
+	fn an_attach_may_give_the_launchs_share_whole() {
+		let line = |more: &str| {
+			format!(
+				r#"{{"op":"attach","agentUserName":"E3-M6","appId":"chopin-0a1b2c3d","proxyPort":53129,"secret":"{SECRET}"{more}}}"#
+			)
+		};
+		assert!(matches!(
+			parse(&line(r#","memoryMib":4096,"cpus":2"#)),
+			Ok(Request::Attach { share: Some(Share { memory_mib: 4096, cpus: 2 }), .. })
+		));
+		for bad in
+			[r#","memoryMib":4096"#, r#","cpus":2"#, r#","memoryMib":512,"cpus":2"#, r#","memoryMib":4096,"cpus":0"#]
+		{
+			assert!(matches!(parse(&line(bad)), Err(Response::Refused { code: "malformed", .. })), "{bad}");
+		}
+	}
+
+	#[test]
+	fn a_pool_names_its_chopin_and_its_limits() {
+		assert_eq!(
+			parse(r#"{"op":"pool","appId":"chopin-0a1b2c3d","memoryMib":59392,"cpus":8}"#),
+			Ok(Request::Pool { app_id: "chopin-0a1b2c3d".into(), pool: Pool { memory_mib: 59392, cpus: Some(8) } })
+		);
+		assert_eq!(
+			parse(r#"{"op":"pool","appId":"chopin-0a1b2c3d","memoryMib":59392}"#),
+			Ok(Request::Pool { app_id: "chopin-0a1b2c3d".into(), pool: Pool { memory_mib: 59392, cpus: None } })
+		);
+		for bad in [
+			r#"{"op":"pool","memoryMib":59392}"#,
+			r#"{"op":"pool","appId":"chopin-0a1b2c3d"}"#,
+			r#"{"op":"pool","appId":"chopin-0a1b2c3d","memoryMib":59392,"agentUserName":"E3-M6"}"#,
+		] {
+			assert!(matches!(parse(bad), Err(Response::Refused { code: "malformed", .. })), "{bad}");
 		}
 	}
 
@@ -289,7 +394,23 @@ mod tests {
 	#[test]
 	fn answers_are_one_json_object() {
 		let said = |r: Response| serde_json::to_string(&r).unwrap();
-		assert_eq!(said(Response::Attached { ok: true, compartment: 7 }), r#"{"ok":true,"compartment":7}"#);
+		assert_eq!(
+			said(Response::Attached { ok: true, compartment: 7, job: None, launcher: None }),
+			r#"{"ok":true,"compartment":7}"#
+		);
+		assert_eq!(
+			said(Response::Attached {
+				ok: true,
+				compartment: 7,
+				job: Some("Global\\chopin-launch-0".into()),
+				launcher: Some("C:\\h.exe".into())
+			}),
+			r#"{"ok":true,"compartment":7,"job":"Global\\chopin-launch-0","launcher":"C:\\h.exe"}"#
+		);
+		assert_eq!(
+			said(Response::Pooled { ok: true, memory_used: 5, launches: 1 }),
+			r#"{"ok":true,"memoryUsed":5,"launches":1}"#
+		);
 		assert_eq!(said(Response::refused("not-yours", "No.")), r#"{"ok":false,"code":"not-yours","message":"No."}"#);
 	}
 }
