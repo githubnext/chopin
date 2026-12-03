@@ -438,3 +438,25 @@ async function testLeaseOf(storage: MemoryStorage): Promise<() => Lease> {
 	let lease = await testLease(storage);
 	return () => lease;
 }
+
+test("a Planner session's live launch names its person and session, and no longer once it ended or was replaced; a run's or a link's names nobody", async () => {
+	let { credentials, launch, sessions, machine, channel } = await owned();
+	let held = await launch({ owner: "session:session-1" });
+	sessions.add(held.launchId);
+	expect(await credentials.sessionLaunch(held.launchToken)).toEqual({
+		userId: "U_mona",
+		sessionId: "session-1",
+		machineId: machine.id,
+		channelId: channel.id,
+	});
+	let run = await launch({ owner: "run:run-1" });
+	expect(await credentials.sessionLaunch(run.launchToken)).toBeUndefined();
+	let catalog = await launch({ owner: "link:link-1" });
+	sessions.add(catalog.launchId);
+	expect(await credentials.sessionLaunch(catalog.launchToken)).toBeUndefined();
+	expect(await credentials.sessionLaunch("chopin_launch_unknown")).toBeUndefined();
+	// Another person's turn begins: the session no longer holds it, and its end is asked.
+	sessions.delete(held.launchId);
+	endLaunch(credentials, held.launchId);
+	expect(await credentials.sessionLaunch(held.launchToken)).toBeUndefined();
+});

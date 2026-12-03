@@ -263,8 +263,11 @@ type Persistence = Backend & {
 	editor?: string;
 	/** The person an MCP rewrite is committing for; credited in history but not an editor. */
 	author?: string;
-	/** Who caused the Planner turn whose edit is committing, credited nowhere (`publish`). */
-	cause?: string;
+	/**
+	 * Who caused the Planner turn whose edit is committing, credited nowhere (`publish`); null when
+	 * nobody did, not even a turn running meanwhile (`turnCause`).
+	 */
+	cause?: string | null;
 	/** The committing rewrite is a restore, which history keeps as its own session. */
 	newSession?: boolean;
 };
@@ -1105,7 +1108,8 @@ async function commitHosted(
 		}
 		if (update && sourceChanged && notifyDocumentPersisted && durable.onDocumentPersisted) {
 			try {
-				let cause = durable.editor ?? durable.author ?? durable.cause ?? turnCause(plan);
+				let cause = durable.editor ?? durable.author
+					?? (durable.cause === null ? undefined : durable.cause ?? turnCause(plan));
 				durable.onDocumentPersisted({
 					channelId: durable.channelId,
 					revision: captured.revision,
@@ -2071,8 +2075,11 @@ export async function publish(
 	server: Server<SocketData>,
 	roomId: string,
 	mutation: { update: Uint8Array; source: string },
-	/** `cause`: who caused the Planner turn that wrote it (`DocumentTarget.cause`). */
-	options?: { agent?: boolean; cause?: string },
+	/**
+	 * `cause`: who caused the Planner turn that wrote it (`DocumentTarget.cause`); null for a turn
+	 * nobody caused.
+	 */
+	options?: { agent?: boolean; cause?: string | null },
 ): Promise<void> {
 	if (implementationActive(plan)) throw new Error("implementation is active");
 	if (plan.persistence.documentTitles && plan.document.titleKey === undefined) {
@@ -2202,8 +2209,11 @@ export async function rewrite(
 	nextSource: string,
 	/** An MCP rewrite's idempotency record; a restore from history has none. */
 	record: ((source: string, revision: number) => McpUpdateRecord) | undefined,
-	/** The person whose MCP client sent the rewrite, so history can credit them. */
-	author?: string,
+	/**
+	 * The person whose MCP client sent the rewrite, so history can credit them; null for one made as
+	 * nobody (a Planner's call in no live turn), which nobody caused, a turn running meanwhile included.
+	 */
+	author?: string | null,
 ): Promise<edit.Result> {
 	if (implementationActive(plan)) throw new Error("implementation is active");
 	let before = room.project(plan.document);
@@ -2257,12 +2267,14 @@ export async function rewrite(
 			...capture(candidate),
 			finalizeTitleReceipt: recorded !== undefined && candidate.document.titleKey !== undefined,
 		};
-		plan.persistence.author = author;
+		plan.persistence.author = author ?? undefined;
+		plan.persistence.cause = author === null ? null : undefined;
 		plan.persistence.newSession = record === undefined;
 		try {
 			await commitHosted(plan, outcome.mutation?.update, operationId, captured);
 		} finally {
 			plan.persistence.author = undefined;
+			plan.persistence.cause = undefined;
 			plan.persistence.newSession = undefined;
 		}
 		if (recorded && captured.finalizeTitleReceipt) {

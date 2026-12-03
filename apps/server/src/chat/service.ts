@@ -3869,7 +3869,7 @@ function causedBy(children: ChildDocuments, chat: Chat): ChildDocuments {
 					publish: mutation =>
 						Service.publish(child.plan, child.server, child.id, mutation, {
 							agent: true,
-							...(chat.payer ? { cause: chat.payer.userId } : {}),
+							cause: chat.payer?.userId ?? null,
 						}),
 				})),
 	};
@@ -3886,7 +3886,7 @@ export function documentRoom(context: Room): DocumentRoom {
 		publish: mutation =>
 			Service.publish(plan, server, room, mutation, {
 				agent: true,
-				...(chat.payer ? { cause: chat.payer.userId } : {}),
+				cause: chat.payer?.userId ?? null,
 			}),
 		persist: () => Promise.resolve(context.persist()).then(() => {}),
 		exclusive: action => Service.exclusive(plan, action),

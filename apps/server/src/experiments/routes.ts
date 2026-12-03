@@ -52,6 +52,7 @@ import { documentsPath } from "@chopin/protocol/document-url";
 import { documentUrl } from "../channels/document-url";
 import { isChannelId } from "../channels/id";
 import type { PlannerAttachments } from "../harness/remote/attachments";
+import { attachedLink } from "../harness/remote/registry";
 import type { MachinePlanners } from "../harness/remote/machine-planners";
 import {
 	ANY_REPOSITORY_PROTOCOL,
@@ -2192,7 +2193,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return json({ ended: await credentials.endHeld(launch, machine.id) });
 	});
 	/** The `/mcp` caller an MCP token names, while its launch and its machine are live. */
-	async function mcpCaller(token: string): Promise<HostedCaller | undefined> {
+	async function mcpCaller(
+		token: string,
+		sessionLaunch?: string,
+	): Promise<HostedCaller | undefined> {
 		if (!auth.machines.durable) return undefined;
 		let launch = await liveMcpLaunch(mcpSources, token);
 		if (!launch) return undefined;
@@ -2204,13 +2208,32 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			throw error;
 		}
 		let channel = await auth.storage.channels.get(launch.documentId);
-		let user = await auth.storage.users.get(launch.userId);
+		// A run's call is its starter's. A Planner's is made as the person whose live launch the
+		// session that made it holds, on this machine and for this document: a turn's own person,
+		// never the machine's owner for them, and nobody once that launch has ended.
+		// A Planner whose client runs on its machine's own models, not on Chopin's launches, is its
+		// owner's, as all its turns are.
+		let paying = launch.kind === "planner" && attachedLink(launch.documentId)?.launchesAi !== false
+			? await turnOf(launch, sessionLaunch)
+			: launch.userId;
+		let user = await auth.storage.users.get(paying ?? launch.userId);
 		if (!channel || !user) return undefined;
+		if (launch.kind === "planner" && paying !== launch.userId) {
+			console.info(
+				`chopin: an MCP call of the Planner of document ${launch.documentId} on machine `
+					+ `${launch.machineId} is made ${
+						paying
+							? `as @${user.login} (${user.id}), whose turn made it`
+							: "as nobody: no live turn's launch names it"
+					}`,
+			);
+		}
 		let documentId = launch.documentId;
 		return {
 			oauthToken: "",
 			user: { id: user.id, login: user.login, avatarUrl: user.avatarUrl },
 			launch: {
+				...(paying ? {} : { unpaid: true as const }),
 				// The repository is read with the machine's own grant, as its work is.
 				repository: async (owner, name) => {
 					try {
@@ -2247,6 +2270,21 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			},
 		};
 	}
+	/**
+	 * Whose turn a Planner's MCP call was made in: the person of the live session launch
+	 * `sessionLaunch` is the credential of, where it was handed to the call's machine for its
+	 * document. Undefined where none is, and where Chopin hands out no launches at all.
+	 */
+	async function turnOf(
+		launch: { machineId: string; documentId: string },
+		sessionLaunch: string | undefined,
+	): Promise<string | undefined> {
+		let held = sessionLaunch ? await options.ai?.()?.sessionLaunch(sessionLaunch) : undefined;
+		return held && held.machineId === launch.machineId && held.channelId === launch.documentId
+			? held.userId
+			: undefined;
+	}
+
 	/**
 	 * A GitHub token for a paired machine's Planner or run. A connector that says what it is for
 	 * gets one of the App's installation tokens for the one repository, acting as the App's bot and

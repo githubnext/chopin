@@ -1,5 +1,6 @@
 import { displayTitle, documentTitleText, parse } from "@chopin/dialect";
 import { createHash } from "node:crypto";
+import { AI_LAUNCH_HEADER } from "@chopin/protocol/ai-credentials";
 
 import {
 	documentPath,
@@ -90,6 +91,12 @@ export type HostedCaller = {
 	 * repository's access is read (with the machine's own grant) instead of `oauthToken`.
 	 */
 	launch?: {
+		/**
+		 * A Planner's call made outside any live turn of its session (`AI_LAUNCH_HEADER` names no live
+		 * launch of one): it is made as nobody, so it reads, and starts nothing that runs a model or a
+		 * build (`TURN_REQUIRED`), and an edit it makes is credited to nobody.
+		 */
+		unpaid?: true;
 		repository(owner: string, name: string): Promise<GitHubRepository | undefined>;
 		/** Whether the repository on GitHub has the commit, read with the machine's own grant. */
 		hasCommit(owner: string, name: string, sha: string): Promise<boolean>;
@@ -125,8 +132,12 @@ export type HostedCallbacks = {
 	onChannelCreated?: (channel: ChannelRecord) => void;
 	onDocumentPersisted?: (target: Plan.DocumentTarget) => void;
 	invokePlanner?: (input: PlannerInvocation) => Promise<InvokePlannerError | undefined>;
-	/** The caller an MCP token names while its launch is live; see `experiments/mcp-token.ts`. */
-	launchCaller?: (token: string) => Promise<HostedCaller | undefined>;
+	/**
+	 * The caller an MCP token names while its launch is live; see `experiments/mcp-token.ts`.
+	 * `sessionLaunch` is the credential of the Planner session's AI launch the call was made in
+	 * (`AI_LAUNCH_HEADER`), whose person a Planner's call is made as.
+	 */
+	launchCaller?: (token: string, sessionLaunch?: string) => Promise<HostedCaller | undefined>;
 	/** What `planner-not-attached` says for a document, at its URL; how to attach one by default. */
 	plannerNotAttached?: (channelId: string, url: string, repository: string) => Promise<string>;
 	/** Notified after a decision answer commits (for waking background prose follow-ups). */
@@ -760,12 +771,17 @@ export function hosted(
 				},
 			}
 			: undefined,
+		unpaid: caller => !!caller.launch?.unpaid,
 		async caller(request) {
 			let match = request.headers.get("authorization")?.match(BEARER);
 			if (!match) return undefined;
 			let oauthToken = match[1]!;
 			if (claimsMcpToken(oauthToken)) {
-				let caller = await callbacks.launchCaller?.(oauthToken);
+				// A Planner's call names the launch of the session whose work made it.
+				let caller = await callbacks.launchCaller?.(
+					oauthToken,
+					request.headers.get(AI_LAUNCH_HEADER) ?? undefined,
+				);
 				return caller && { ...caller, signal: request.signal };
 			}
 			// A GitHub App installation token reaches GitHub only, never Chopin's tools; a launch's own
@@ -1057,7 +1073,7 @@ export function hosted(
 										? { description: channel.description.value }
 										: {}),
 								},
-							}), caller.user.id);
+							}), caller.launch?.unpaid ? null : caller.user.id);
 							if (!outcome.ok) {
 								return outcome.reason === "stale"
 									? {
