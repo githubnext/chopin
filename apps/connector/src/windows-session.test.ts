@@ -1,13 +1,26 @@
 import { afterEach, expect, test } from "bun:test";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	agentUsersOf,
 	appIdFor,
 	BUSY,
+	recordedAgentUsers,
 	sandboxIdOf,
+	type Session,
 	SESSION_STEP_MS,
 	SessionFailed,
 	type SessionRecord,
@@ -19,11 +32,17 @@ import {
 	withProvisionLock,
 	wxcError,
 	type WxcRun,
+	wxcRunner,
 } from "./windows-session";
 
 let folders: string[] = [];
+let children: ChildProcess[] = [];
 afterEach(() => {
-	for (let folder of folders.splice(0)) rmSync(folder, { recursive: true, force: true });
+	for (let child of children.splice(0)) child.kill();
+	for (let folder of folders.splice(0)) {
+		spawnSync("chmod", ["-R", "u+rwx", folder]);
+		rmSync(folder, { recursive: true, force: true });
+	}
 });
 
 function state() {
@@ -32,18 +51,40 @@ function state() {
 	return folder;
 }
 
-/** Every process is alive and started at "s<pid>"; `dead` ones are gone. */
-function probe(dead: number[] = []) {
-	return async (pid: number) => dead.includes(pid) ? undefined : { id: `s${pid}`, at: 0 };
+/** Every process started at "s<pid>"; `unreadable` ones' starts can't be read. */
+function probe(unreadable: number[] = []) {
+	return async (pid: number) => unreadable.includes(pid) ? undefined : { id: `s${pid}`, at: 0 };
+}
+
+/** The number of a process that has exited. */
+function exited() {
+	return spawnSync("true").pid!;
+}
+
+/** The number of another process, running until the test ends. */
+function running() {
+	let child = spawn("sleep", ["60"]);
+	children.push(child);
+	return child.pid!;
 }
 
 /**
  * A stand-in for `wxc-exec.exe`: provisions agent accounts named A1-B1, A2-B2, … for the app its
- * request names, and says what it was asked, in order.
+ * request names, and says what it was asked, in order. `answer` answers an operation instead.
  */
-function fakeWxc(options: { busyFirst?: number; failWith?: string; hang?: boolean } = {}) {
+function fakeWxc(
+	options: {
+		busyFirst?: number;
+		failWith?: string;
+		hang?: boolean;
+		/** The names of the accounts it makes, in order, before A1-B1, A2-B2, …. */
+		names?: string[];
+		answer?: (operation: string) => Awaited<ReturnType<WxcRun>> | undefined;
+	} = {},
+) {
 	let calls: string[] = [];
 	let accounts = new Set<string>();
+	let sids = new Map<string, string>();
 	let made = 0;
 	let busy = options.busyFirst ?? 0;
 	let running = 0;
@@ -52,6 +93,8 @@ function fakeWxc(options: { busyFirst?: number; failWith?: string; hang?: boolea
 		let operation = args[args.indexOf("--operation") + 1]!;
 		let id = args[args.indexOf("--container-id") + 1];
 		calls.push(id && args.includes("--container-id") ? `${operation} ${id}` : operation);
+		let answer = options.answer?.(operation);
+		if (answer) return answer;
 		if (operation === "provision") {
 			running++;
 			most = Math.max(most, running);
@@ -75,8 +118,9 @@ function fakeWxc(options: { busyFirst?: number; failWith?: string; hang?: boolea
 			}
 			let appId = JSON.parse(readFileSync(args[0]!, "utf8")).isolationSession.provision.appId;
 			made++;
-			let name = `A${made}-B${made}`;
+			let name = options.names?.shift() ?? `A${made}-B${made}`;
 			accounts.add(name);
+			sids.set(name, `S-1-5-21-1-2-3-${1000 + made}`);
 			return {
 				code: 0,
 				stdout: JSON.stringify({
@@ -105,7 +149,29 @@ function fakeWxc(options: { busyFirst?: number; failWith?: string; hang?: boolea
 		if (operation === "deprovision") accounts.delete(name);
 		return { code: 0, stdout: JSON.stringify({ result: {} }), stderr: "" };
 	};
-	return { run, calls, accounts, most: () => most };
+	return { run, calls, accounts, sids, most: () => most };
+}
+
+/** Windows' record of `wxc`'s accounts, all made for the app of `base`. */
+function registry(base: string, wxc: ReturnType<typeof fakeWxc>) {
+	return async () =>
+		[...wxc.accounts].map(name => ({
+			name,
+			sid: wxc.sids.get(name),
+			registrationId: appIdFor(base),
+		}));
+}
+
+/** Rewrites the record of `session` in `base` as `change` says. */
+function rewrite(base: string, session: Session, change: (record: SessionRecord) => SessionRecord) {
+	let file = join(base, "windows", "sessions", `${session.id}.json`);
+	writeFileSync(file, JSON.stringify(change(JSON.parse(readFileSync(file, "utf8")))));
+}
+
+/** A record without what Windows said of its session, as one its chopin died inside provision. */
+function unnamed(record: SessionRecord): SessionRecord {
+	let { sandboxId: _s, agentUserName: _n, agentUserSid: _i, ...rest } = record;
+	return rest;
 }
 
 test("a session's id is MXC's own, rebuilt from the account's name and the app", () => {
@@ -176,7 +242,18 @@ test("provisions run one at a time, and one Windows refuses as busy is tried aga
 	expect(wxc.calls.filter(call => call === "provision")).toHaveLength(5);
 });
 
-test("a provision Windows refuses, or never answers, fails with why, and leaves no record", async () => {
+test("a provision Windows keeps refusing as busy fails after three tries, saying so", async () => {
+	let wxc = fakeWxc({ busyFirst: 3 });
+	let base = state();
+	let sessions = windowsSessions({ state: base, wxcExec: "w", probe: probe(), run: wxc.run });
+	await expect(sessions.provision()).rejects.toThrow(
+		new SessionFailed(`Windows couldn't create the agent's session: AddUserAsync2 failed ${BUSY}`),
+	);
+	expect(wxc.calls).toEqual(["provision", "provision", "provision"]);
+	expect(sessionRecords(base)).toEqual([]);
+});
+
+test("a provision Windows refuses, or never answers, fails with why, and leaves nothing behind", async () => {
 	let base = state();
 	let refused = windowsSessions({
 		state: base,
@@ -190,7 +267,6 @@ test("a provision Windows refuses, or never answers, fails with why, and leaves 
 		),
 	);
 	await refused.provision().catch(() => {});
-	expect(sessionRecords(base)).toEqual([]);
 	let hung = windowsSessions({
 		state: base,
 		wxcExec: "wxc-exec.exe",
@@ -200,6 +276,115 @@ test("a provision Windows refuses, or never answers, fails with why, and leaves 
 	await expect(hung.provision()).rejects.toThrow(
 		`Windows didn't create the agent's session within ${SESSION_STEP_MS / 1000} s.`,
 	);
+	expect(sessionRecords(base)).toEqual([]);
+	// Nor the requests each provision gave wxc-exec.
+	expect(readdirSync(join(base, "windows", "control"))).toEqual([]);
+});
+
+test("a provision whose answer can't be read fails with what wxc-exec printed", async () => {
+	let base = state();
+	let sessions = windowsSessions({
+		state: base,
+		wxcExec: "w",
+		probe: probe(),
+		run: async () => ({ code: 0, stdout: "Provisioned.\r\n", stderr: "" }),
+	});
+	await expect(sessions.provision()).rejects.toThrow(
+		new SessionFailed(
+			"Windows created the agent's session, but wxc-exec's answer couldn't be read: Provisioned.",
+		),
+	);
+	expect(sessionRecords(base)).toEqual([]);
+});
+
+test("wxc-exec that can't be run says why at once, and one that runs out of time says nothing failed", async () => {
+	let missing = await wxcRunner("/nonexistent/wxc-exec.exe")(["--probe"], SESSION_STEP_MS);
+	expect(missing).toMatchObject({ code: null, failed: expect.stringContaining("ENOENT") });
+	let base = state();
+	let script = join(base, "wxc-exec.exe");
+	writeFileSync(script, "#!/bin/sh\n");
+	chmodSync(script, 0o644);
+	let blocked = await wxcRunner(script)(["--probe"], SESSION_STEP_MS);
+	expect(blocked).toMatchObject({ code: null, failed: expect.stringContaining("EACCES") });
+	let slow = await wxcRunner("sleep")(["5"], 100);
+	expect(slow).toEqual({ code: null, stdout: "", stderr: "" });
+	expect(await wxcRunner("sh")(["-c", "echo out; exit 3"], SESSION_STEP_MS)).toEqual({
+		code: 3,
+		stdout: "out\n",
+		stderr: "",
+	});
+	let sessions = windowsSessions({
+		state: base,
+		wxcExec: "/nonexistent/wxc-exec.exe",
+		probe: probe(),
+	});
+	let started = Date.now();
+	let failed = await sessions.provision().catch(error => error);
+	expect(failed).toBeInstanceOf(SessionFailed);
+	expect(failed.message).toStartWith(
+		"Windows couldn't create the agent's session: wxc-exec didn't run (ENOENT",
+	);
+	expect(Date.now() - started).toBeLessThan(5_000);
+});
+
+test("a session MXC says is gone counts as ended, in any language, and one Windows merely didn't find doesn't", async () => {
+	let base = state();
+	let gone = { code: "stale_id", message: "Element nicht gefunden.", nativeCode: "0x80070490" };
+	let stale = windowsSessions({
+		state: base,
+		wxcExec: "w",
+		probe: probe(),
+		run: fakeWxc({
+			answer: operation =>
+				operation === "provision" ? undefined : {
+					code: 1,
+					stdout: JSON.stringify({ error: gone }),
+					stderr: "",
+				},
+		}).run,
+	});
+	let session = await stale.provision();
+	await stale.end(session);
+	expect(sessionRecords(base)).toEqual([]);
+	// Starting one that is gone is no start.
+	await expect(stale.start(session)).rejects.toThrow(
+		"Windows couldn't start the agent's session: Element nicht gefunden. 0x80070490",
+	);
+	let unfound = windowsSessions({
+		state: base,
+		wxcExec: "w",
+		probe: probe(),
+		run: fakeWxc({
+			answer: operation =>
+				operation === "stop"
+					? {
+						code: 1,
+						stdout: JSON.stringify({
+							error: { code: "backend_error", message: "Element not found." },
+						}),
+						stderr: "",
+					}
+					: undefined,
+		}).run,
+	});
+	let kept = await unfound.provision();
+	await expect(unfound.end(kept)).rejects.toThrow(
+		"Windows couldn't stop the agent's session: Element not found.",
+	);
+	expect(sessionRecords(base).map(record => record.id)).toEqual([kept.id]);
+});
+
+test("a session whose network can't be taken away first keeps its account and its record", async () => {
+	let base = state();
+	let wxc = fakeWxc();
+	let sessions = windowsSessions({ state: base, wxcExec: "w", probe: probe(), run: wxc.run });
+	let session = await sessions.provision();
+	await expect(sessions.end(session, async () => {
+		throw new Error("The compartment is still in use.");
+	})).rejects.toThrow("The compartment is still in use.");
+	expect(wxc.calls).toEqual(["provision", `stop ${session.sandboxId}`]);
+	expect([...wxc.accounts]).toEqual([session.agentUserName]);
+	expect(sessionRecords(base).map(record => record.id)).toEqual([session.id]);
 });
 
 test("a session's program gets each variable once, in Windows' own way, with live stdio", async () => {
@@ -293,45 +478,55 @@ test("the agent accounts Windows recorded, and for which app, are read from the 
 		"HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\IsolationSession\\Data2\\Users\\S-1-5-21-9-500\\AgentUsers\\A5-X7",
 		"    RegistrationId    REG_SZ    other-app",
 		"",
+		// A key under an account's holds none of the account's values.
+		"HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\IsolationSession\\Data2\\Users\\S-1-5-21-9-500\\AgentUsers\\A5-X7\\Extra",
+		"    RegistrationId    REG_SZ    chopin-0a1b2c3d",
+		"",
 	].join("\r\n");
 	expect(agentUsersOf(shown)).toEqual([
 		{ name: "Z9-T5", sid: "S-1-5-21-9-1033", registrationId: "chopin-0a1b2c3d" },
 		{ name: "A5-X7", registrationId: "other-app" },
 	]);
-	expect(sidOf('"win-vmm\\chopinuser","S-1-5-21-2759721941-2096544666-1513421812-1001"\r\n')).toBe(
-		"S-1-5-21-2759721941-2096544666-1513421812-1001",
+	expect(sidOf('"workstation\\ada","S-1-5-21-1111111111-2222222222-3333333333-1001"\r\n')).toBe(
+		"S-1-5-21-1111111111-2222222222-3333333333-1001",
 	);
 	expect(sidOf("")).toBeUndefined();
+});
+
+test("the registry is read with Windows' own whoami and reg, never ones found on PATH", async () => {
+	let asked: string[] = [];
+	let users = await recordedAgentUsers(async (file, args) => {
+		asked.push([file, ...args].join(" "));
+		return file.endsWith("whoami.exe")
+			? '"workstation\\ada","S-1-5-21-1-2-3-1001"\r\n'
+			: "HKEY_LOCAL_MACHINE\\X\\AgentUsers\\Z9-T5\r\n    RegistrationId    REG_SZ    chopin-1\r\n";
+	});
+	let windows = process.env.SystemRoot ?? "C:\\Windows";
+	expect(asked).toEqual([
+		`${windows}\\System32\\whoami.exe /user /fo csv /nh`,
+		`${windows}\\System32\\reg.exe query HKLM\\SYSTEM\\CurrentControlSet\\Services\\IsolationSession\\Data2\\Users\\S-1-5-21-1-2-3-1001\\AgentUsers /s`,
+	]);
+	expect(users).toEqual([{ name: "Z9-T5", registrationId: "chopin-1" }]);
 });
 
 test("the sweep ends what a dead chopin left, and nothing of a live one's or another app's", async () => {
 	let base = state();
 	let wxc = fakeWxc();
-	let appId = appIdFor(base);
-	// A dead chopin (pid 7) made two sessions, the second still unnamed (it died inside provision,
-	// after Windows made the account); a live one (pid 8) runs one.
-	let dead = windowsSessions({ state: base, wxcExec: "w", probe: probe(), run: wxc.run });
-	let one = await dead.provision();
-	let two = await dead.provision();
-	let three = await dead.provision();
-	let records = sessionRecords(base);
-	let folder = join(base, "windows", "sessions");
-	let rewrite = (record: SessionRecord) =>
-		writeFileSync(join(folder, `${record.id}.json`), JSON.stringify(record));
-	for (let record of records) {
-		let { sandboxId: _s, agentUserName: _n, agentUserSid: _i, ...unnamed } = record;
-		if (record.id === one.id) rewrite({ ...record, owner: 7, ownerStart: "s7" });
-		if (record.id === two.id) rewrite({ ...unnamed, owner: 7, ownerStart: "s7" });
-		if (record.id === three.id) rewrite({ ...record, owner: 8, ownerStart: "s8" });
-	}
+	// A dead chopin made two sessions, the second still unnamed (it died inside provision, after
+	// Windows made the account); this one, still running, made a third.
+	let sessions = windowsSessions({ state: base, wxcExec: "w", probe: probe(), run: wxc.run });
+	let one = await sessions.provision();
+	let two = await sessions.provision();
+	let three = await sessions.provision();
+	let dead = exited();
+	rewrite(base, one, record => ({ ...record, owner: dead, ownerStart: `s${dead}` }));
+	rewrite(base, two, record => ({ ...unnamed(record), owner: dead, ownerStart: `s${dead}` }));
 	let ended = await sweepSessions({
 		state: base,
 		run: wxc.run,
-		probe: probe([7]),
+		probe: probe(),
 		agentUsers: async () => [
-			{ name: one.agentUserName, registrationId: appId },
-			{ name: two.agentUserName, registrationId: appId },
-			{ name: three.agentUserName, registrationId: appId },
+			...await registry(base, wxc)(),
 			{ name: "Q1-Q1", registrationId: "another-app" },
 		],
 	});
@@ -339,34 +534,256 @@ test("the sweep ends what a dead chopin left, and nothing of a live one's or ano
 	expect([...wxc.accounts]).toEqual([three.agentUserName]);
 	expect(sessionRecords(base).map(record => record.id)).toEqual([three.id]);
 	expect(wxc.calls).not.toContain(`stop ${sandboxIdOf("Q1-Q1", "another-app")}`);
+	expect(readdirSync(join(base, "windows", "control"))).toEqual([three.id]);
 });
 
-test("while a live chopin is mid-provision, an account no record names is left for the next sweep", async () => {
+test("the sweep ends the session of a chopin whose number another process now has", async () => {
 	let base = state();
 	let wxc = fakeWxc();
+	let sessions = windowsSessions({ state: base, wxcExec: "w", probe: probe(), run: wxc.run });
+	let session = await sessions.provision();
+	rewrite(base, session, record => ({ ...record, ownerStart: "a start long gone" }));
+	expect(
+		await sweepSessions({
+			state: base,
+			run: wxc.run,
+			probe: probe(),
+			agentUsers: registry(base, wxc),
+		}),
+	).toEqual([session.agentUserName]);
+	expect(wxc.accounts.size).toBe(0);
+});
+
+test("an account Windows made again with a dead chopin's account's name is never ended for it", async () => {
+	let base = state();
+	let wxc = fakeWxc({ names: ["N1-N1", "N1-N1"] });
+	let sessions = windowsSessions({ state: base, wxcExec: "w", probe: probe(), run: wxc.run });
+	// A chopin ended its session and died before removing its record; Windows then gave the
+	// account's name to this chopin's next session.
+	let gone = await sessions.provision();
+	let owner = exited();
+	rewrite(base, gone, record => ({ ...record, owner }));
+	let deadRecord = readFileSync(join(base, "windows", "sessions", `${gone.id}.json`), "utf8");
+	await sessions.end(gone);
+	writeFileSync(join(base, "windows", "sessions", `${gone.id}.json`), deadRecord);
+	let live = await sessions.provision();
+	expect(live.agentUserName).toBe(gone.agentUserName);
+	expect(live.agentUserSid).not.toBe(gone.agentUserSid);
+	let ended = await sweepSessions({
+		state: base,
+		run: wxc.run,
+		probe: probe(),
+		agentUsers: registry(base, wxc),
+	});
+	expect(ended).toEqual([]);
+	expect([...wxc.accounts]).toEqual([live.agentUserName]);
+	expect(sessionRecords(base).map(record => record.id)).toEqual([live.id]);
+});
+
+test("a session a live chopin makes while a sweep runs is never ended by it", async () => {
+	let base = state();
+	let wxc = fakeWxc();
+	let sessions = windowsSessions({ state: base, wxcExec: "w", probe: probe(), run: wxc.run });
+	let made: Promise<Session> | undefined;
+	let ended = await sweepSessions({
+		state: base,
+		run: wxc.run,
+		probe: probe(),
+		agentUsers: async () => {
+			// Windows' accounts are read as a provision starts.
+			made = sessions.provision();
+			await Promise.race([made, new Promise(resolve => setTimeout(resolve, 100))]);
+			return registry(base, wxc)();
+		},
+	});
+	let session = await made!;
+	expect(ended).toEqual([]);
+	expect([...wxc.accounts]).toEqual([session.agentUserName]);
+	expect(sessionRecords(base).map(record => record.agentUserName)).toEqual([
+		session.agentUserName,
+	]);
+});
+
+test("while a chopin waits to provision, an account no record names is ended, as none is being made", async () => {
+	let base = state();
+	let wxc = fakeWxc();
+	let sessions = windowsSessions({ state: base, wxcExec: "w", probe: probe(), run: wxc.run });
+	let left = await sessions.provision();
+	rmSync(join(base, "windows", "sessions", `${left.id}.json`));
 	mkdirSync(join(base, "windows", "sessions"), { recursive: true });
 	writeFileSync(
 		join(base, "windows", "sessions", "aaaa.json"),
-		JSON.stringify({ id: "aaaa", owner: 8, ownerStart: "s8", appId: appIdFor(base), at: 0 }),
+		JSON.stringify({
+			id: "aaaa",
+			owner: process.pid,
+			ownerStart: `s${process.pid}`,
+			appId: appIdFor(base),
+			at: 0,
+		}),
 	);
 	let ended = await sweepSessions({
 		state: base,
 		run: wxc.run,
 		probe: probe(),
-		agentUsers: async () => [{ name: "M1-M1", registrationId: appIdFor(base) }],
+		agentUsers: registry(base, wxc),
 	});
-	expect(ended).toEqual([]);
-	expect(wxc.calls).toEqual([]);
+	expect(ended).toEqual([left.agentUserName]);
+	expect(sessionRecords(base).map(record => record.id)).toEqual(["aaaa"]);
+});
+
+test("a sweep keeps a live chopin's sessions when it can't tell when that chopin started", async () => {
+	let base = state();
+	let wxc = fakeWxc();
+	// This chopin's start couldn't be read as it recorded its first session, nor as the sweep looks.
+	let sessions = windowsSessions({
+		state: base,
+		wxcExec: "w",
+		probe: probe([process.pid]),
+		run: wxc.run,
+	});
+	let unrecorded = await sessions.provision();
+	expect(sessionRecords(base)[0]!.ownerStart).toBeUndefined();
+	let recorded = await windowsSessions({ state: base, wxcExec: "w", probe: probe(), run: wxc.run })
+		.provision();
+	for (let unreadable of [[], [process.pid]]) {
+		let ended = await sweepSessions({
+			state: base,
+			run: wxc.run,
+			probe: probe(unreadable),
+			agentUsers: registry(base, wxc),
+		});
+		expect(ended).toEqual([]);
+	}
+	expect([...wxc.accounts].sort()).toEqual(
+		[unrecorded.agentUserName, recorded.agentUserName].sort(),
+	);
+	// Once that chopin is gone, they are ended, start or none.
+	let dead = exited();
+	for (let session of [unrecorded, recorded]) {
+		rewrite(base, session, record => ({ ...record, owner: dead }));
+	}
+	let ended = await sweepSessions({
+		state: base,
+		run: wxc.run,
+		probe: probe([dead]),
+		agentUsers: registry(base, wxc),
+	});
+	expect(ended.sort()).toEqual([unrecorded.agentUserName, recorded.agentUserName].sort());
+});
+
+test("a chopin whose start can't be read yet still provisions, and records its start once it can", async () => {
+	let base = state();
+	let asked = 0;
+	let sessions = windowsSessions({
+		state: base,
+		wxcExec: "w",
+		probe: async pid => {
+			if (asked++ === 0) throw new Error("PowerShell didn't answer.");
+			return { id: `s${pid}`, at: 0 };
+		},
+		run: fakeWxc().run,
+	});
+	let first = await sessions.provision();
+	let second = await sessions.provision();
+	let starts = Object.fromEntries(
+		sessionRecords(base).map(record => [record.id, record.ownerStart]),
+	);
+	expect(starts).toEqual({ [first.id]: undefined, [second.id]: `s${process.pid}` });
+});
+
+test("while a record can't be read, accounts no record names are left for the next sweep", async () => {
+	let base = state();
+	let wxc = fakeWxc();
+	let sessions = windowsSessions({ state: base, wxcExec: "w", probe: probe(), run: wxc.run });
+	let live = await sessions.provision();
+	let dead = await sessions.provision();
+	let owner = exited();
+	rewrite(base, dead, record => ({ ...record, owner }));
+	// As a record being replaced reads on Windows for a moment, whichever session it names.
+	writeFileSync(join(base, "windows", "sessions", `${live.id}.json`), "{");
+	let ended = await sweepSessions({
+		state: base,
+		run: wxc.run,
+		probe: probe(),
+		agentUsers: registry(base, wxc),
+	});
+	expect(ended).toEqual([dead.agentUserName]);
+	expect([...wxc.accounts]).toEqual([live.agentUserName]);
+});
+
+test("a sweep counts a session ended only once Windows ended it, and keeps the record of one it didn't", async () => {
+	let base = state();
+	let refusing = true;
+	let wxc = fakeWxc({
+		answer: operation =>
+			refusing && operation !== "provision"
+				? {
+					code: 1,
+					stdout: JSON.stringify({ error: { code: "backend_error", message: "Access denied" } }),
+					stderr: "",
+				}
+				: undefined,
+	});
+	let sessions = windowsSessions({ state: base, wxcExec: "w", probe: probe(), run: wxc.run });
+	let recorded = await sessions.provision();
+	let unrecorded = await sessions.provision();
+	let owner = exited();
+	rewrite(base, recorded, record => ({ ...record, owner }));
+	rmSync(join(base, "windows", "sessions", `${unrecorded.id}.json`));
+	let sweep = () =>
+		sweepSessions({ state: base, run: wxc.run, probe: probe(), agentUsers: registry(base, wxc) });
+	expect(await sweep()).toEqual([]);
+	expect(sessionRecords(base).map(record => record.id)).toEqual([recorded.id]);
+	refusing = false;
+	expect((await sweep()).sort()).toEqual(
+		[recorded.agentUserName, unrecorded.agentUserName].sort(),
+	);
+	expect(sessionRecords(base)).toEqual([]);
+	expect(wxc.accounts.size).toBe(0);
+});
+
+test("sweeps at once each give wxc-exec a request of their own, and leave none behind", async () => {
+	let base = state();
+	let missing: string[] = [];
+	let wxc = fakeWxc();
+	let run: WxcRun = async (args, timeout) => {
+		if (!existsSync(args[0]!)) missing.push(args.join(" "));
+		return wxc.run(args, timeout);
+	};
+	let sessions = windowsSessions({ state: base, wxcExec: "w", probe: probe(), run: wxc.run });
+	let left = await sessions.provision();
+	rmSync(join(base, "windows", "sessions", `${left.id}.json`));
+	rmSync(join(base, "windows", "control", left.id), { recursive: true });
+	let slowly = async () => {
+		await new Promise(resolve => setTimeout(resolve, 50));
+		return [{ name: left.agentUserName, registrationId: appIdFor(base) }];
+	};
+	let both = await Promise.all([
+		sweepSessions({ state: base, run, probe: probe(), agentUsers: registry(base, wxc) }),
+		sweepSessions({ state: base, run, probe: probe(), agentUsers: slowly }),
+	]);
+	expect(both.flat()).toEqual([left.agentUserName, left.agentUserName]);
+	expect(missing).toEqual([]);
+	await expect(sweepSessions({
+		state: base,
+		run,
+		probe: probe(),
+		agentUsers: async () => {
+			throw new Error("reg.exe failed");
+		},
+	})).rejects.toThrow("reg.exe failed");
+	expect(readdirSync(join(base, "windows", "control"))).toEqual([]);
 });
 
 test("the provision lock is taken over from a chopin that died holding it, and waited for from a live one", async () => {
 	let base = state();
 	mkdirSync(join(base, "windows"), { recursive: true });
 	let lock = join(base, "windows", "provision.lock");
-	writeFileSync(lock, JSON.stringify({ pid: 7, start: "s7" }));
-	expect(await withProvisionLock(base, probe([7]), async () => "ran")).toBe("ran");
-	expect(existsSync(lock)).toBe(false);
-	writeFileSync(lock, JSON.stringify({ pid: 8, start: "s8" }));
+	let dead = exited();
+	writeFileSync(lock, JSON.stringify({ pid: dead, processStart: `s${dead}` }));
+	expect(await withProvisionLock(base, probe(), async () => "ran")).toBe("ran");
+	expect(readdirSync(join(base, "windows"))).toEqual([]);
+	writeFileSync(lock, JSON.stringify({ pid: running(), started: Date.now() }));
 	let order: string[] = [];
 	let waiting = withProvisionLock(base, probe(), async () => order.push("second"));
 	await new Promise(resolve => setTimeout(resolve, 300));
@@ -374,4 +791,133 @@ test("the provision lock is taken over from a chopin that died holding it, and w
 	rmSync(lock);
 	await waiting;
 	expect(order).toEqual(["first released", "second"]);
+});
+
+test("a lock left by a chopin that died is taken over, whatever it recorded of when it started", async () => {
+	let base = state();
+	mkdirSync(join(base, "windows"), { recursive: true });
+	let lock = join(base, "windows", "provision.lock");
+	let dead = exited();
+	writeFileSync(lock, JSON.stringify({ pid: dead }));
+	let ran = withProvisionLock(base, probe([dead]), async () => "ran");
+	let first = await Promise.race([
+		ran,
+		new Promise(resolve => setTimeout(resolve, 2_000, "waited")),
+	]);
+	rmSync(lock, { force: true });
+	await ran;
+	expect(first).toBe("ran");
+});
+
+test("a lock a stopped machine never finished writing is taken over", async () => {
+	let base = state();
+	mkdirSync(join(base, "windows"), { recursive: true });
+	writeFileSync(join(base, "windows", "provision.lock"), Buffer.alloc(64));
+	let ran = withProvisionLock(base, probe(), async () => "ran");
+	let first = await Promise.race([
+		ran,
+		new Promise(resolve => setTimeout(resolve, 2_000, "waited")),
+	]);
+	await ran;
+	expect(first).toBe("ran");
+}, 15_000);
+
+test("a live chopin's lock is never taken from it, even when its start can't be read", async () => {
+	let base = state();
+	mkdirSync(join(base, "windows"), { recursive: true });
+	let lock = join(base, "windows", "provision.lock");
+	let holder = running();
+	writeFileSync(lock, JSON.stringify({ pid: holder, start: `s${holder}` }));
+	let ran = false;
+	let waiting = withProvisionLock(base, probe([holder]), async () => {
+		ran = true;
+	});
+	await new Promise(resolve => setTimeout(resolve, 1_500));
+	expect(ran).toBe(false);
+	// Once it is gone, its lock is.
+	children.splice(0).forEach(child => child.kill());
+	await waiting;
+	expect(ran).toBe(true);
+}, 15_000);
+
+test("waiting on a live chopin's lock asks when it started now and then, not each moment", async () => {
+	let base = state();
+	mkdirSync(join(base, "windows"), { recursive: true });
+	let lock = join(base, "windows", "provision.lock");
+	let holder = running();
+	writeFileSync(lock, JSON.stringify({ pid: holder, started: Date.now() }));
+	let asked = 0;
+	let counting = async (pid: number) => {
+		asked++;
+		return probe()(pid);
+	};
+	let waiting = withProvisionLock(base, counting, async () => {});
+	await new Promise(resolve => setTimeout(resolve, 1_500));
+	rmSync(lock);
+	await waiting;
+	expect(asked).toBeLessThanOrEqual(2);
+});
+
+test("chopins taking over a dead chopin's lock at once never both hold it", async () => {
+	let base = state();
+	mkdirSync(join(base, "windows"), { recursive: true });
+	// The same state directory by another name, as another chopin might find it.
+	let other = `${base}-link`;
+	symlinkSync(base, other);
+	folders.push(other);
+	let dead = exited();
+	writeFileSync(
+		join(base, "windows", "provision.lock"),
+		JSON.stringify({ pid: dead, processStart: `s${dead}` }),
+	);
+	let slow = async (pid: number) => {
+		await new Promise(resolve => setTimeout(resolve, 50));
+		return probe()(pid);
+	};
+	let holding = 0;
+	let most = 0;
+	let hold = async () => {
+		holding++;
+		most = Math.max(most, holding);
+		await new Promise(resolve => setTimeout(resolve, 150));
+		holding--;
+	};
+	await Promise.all([
+		withProvisionLock(base, slow, hold),
+		withProvisionLock(other, slow, hold),
+		withProvisionLock(base, slow, hold),
+	]);
+	expect(most).toBe(1);
+	expect(readdirSync(join(base, "windows"))).toEqual([]);
+});
+
+test("letting the lock go removes only this chopin's own, and never fails what ran under it", async () => {
+	let base = state();
+	let lock = join(base, "windows", "provision.lock");
+	let theirs = JSON.stringify({ pid: running(), started: Date.now() });
+	await withProvisionLock(base, probe(), async () => {
+		writeFileSync(lock, theirs);
+	});
+	expect(readFileSync(lock, "utf8")).toBe(theirs);
+	rmSync(lock);
+	if (process.getuid?.() === 0) return;
+	// A lock Windows won't let go of yet, as one being read elsewhere.
+	let wxc = fakeWxc();
+	let sessions = windowsSessions({
+		state: base,
+		wxcExec: "w",
+		probe: probe(),
+		run: async (args, timeout) => {
+			let done = await wxc.run(args, timeout);
+			if (args.includes("provision")) chmodSync(join(base, "windows"), 0o500);
+			return done;
+		},
+	});
+	let session = await sessions.provision();
+	chmodSync(join(base, "windows"), 0o700);
+	expect(sessionRecords(base).map(record => record.agentUserName)).toEqual([
+		session.agentUserName,
+	]);
+	// It is taken back from this chopin as it provisions again.
+	expect((await sessions.provision()).agentUserName).toBe("A2-B2");
 });
