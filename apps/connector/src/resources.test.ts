@@ -2,12 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
-import { toArrayBuffer } from "bun:ffi";
 import {
 	type Admission,
 	cgroupCap,
 	type CgroupFiles,
-	jobCap,
 	keepLimits,
 	type PoolCap,
 	resourcePool,
@@ -15,7 +13,6 @@ import {
 	savedLimits,
 } from "./resources";
 import type { UncappedReason } from "@chopin/protocol/connector";
-import { type JobCalls, poolJob } from "./windows-host";
 
 const GIB = 1024 ** 3;
 const HOST = { processors: 12, memoryMib: 64 * 1024, multiVcpu: false };
@@ -35,11 +32,6 @@ function recorder(options: { cpu?: boolean; used?: () => number | undefined } = 
 		},
 	};
 	return { cap, sets, last: () => sets.at(-1) };
-}
-
-/** The fields of a structure Windows was given. */
-function fields(data: Uint8Array) {
-	return new DataView(data.buffer);
 }
 
 /** Whether `promise` has settled, without waiting for it. */
@@ -747,81 +739,5 @@ describe("one cgroup for the pool, on Linux", () => {
 			}]);
 			expect(each.writes).toEqual([]);
 		}
-	});
-});
-
-describe("one Job object for the pool, on Windows", () => {
-	/** kernel32 as the pool's job calls it, reading back what each call was given. */
-	function kernel32(refuse = false) {
-		let calls: unknown[][] = [];
-		let fake = {
-			CreateJobObjectW: () => 7,
-			SetInformationJobObject: (_job: unknown, kind: number, data: number, length: number) => {
-				calls.push(["set", kind, new Uint8Array(toArrayBuffer(data, 0, length)).slice()]);
-				return refuse ? 0 : 1;
-			},
-			OpenProcess: (_access: number, _inherit: number, pid: number) => {
-				calls.push(["open", pid]);
-				return pid === 1 ? 0 : 9;
-			},
-			AssignProcessToJobObject: (job: number, process: number) => {
-				calls.push(["assign", job, process]);
-				return 1;
-			},
-			CloseHandle: (handle: number) => {
-				calls.push(["close", handle]);
-				return 1;
-			},
-		};
-		return { calls, fake: fake as unknown as JobCalls };
-	}
-
-	test("holds its agents' cycles to the CPU limit's share of every processor, and not yet their memory", () => {
-		let { calls, fake } = kernel32();
-		let cap = jobCap({ processors: 12 }, poolJob(fake));
-		if ("reason" in cap) throw new Error(cap.reason);
-		cap.set(8 * GIB, 4);
-		let [rate] = calls as Array<[string, number, Uint8Array]>;
-		expect(calls).toHaveLength(1);
-		expect(rate![1]).toBe(15);
-		// Enabled and a hard cap: 4 of 12 processors is 3,334 cycles in 10,000.
-		expect(fields(rate![2]).getUint32(0, true)).toBe(0x5);
-		expect(fields(rate![2]).getUint32(4, true)).toBe(3334);
-		calls.length = 0;
-		cap.set(8 * GIB, undefined);
-		expect(calls.map(call => call[1])).toEqual([15]);
-		expect(fields((calls[0] as [string, number, Uint8Array])[2]).getUint32(0, true)).toBe(0);
-		// Launches are let in by the host's memory available, never by the job's count.
-		expect(cap.used()).toBeUndefined();
-		let pool = resourcePool({
-			host: { ...HOST, processors: 12 },
-			saved: { cpus: 4 },
-			cap,
-			available: () => 64 * GIB,
-		});
-		expect(pool.applied()).toMatchObject({ capped: false, uncapped: "windows-memory-unverified" });
-		expect(pool.headers()["chopin-connector-resources"]).toBe(
-			"4,59392,0,1,16384,windows-memory-unverified",
-		);
-	});
-
-	test("a pool whose CPU limit is every processor never turns rate control on", () => {
-		let { calls, fake } = kernel32();
-		let cap = jobCap({ processors: 12 }, poolJob(fake));
-		if ("reason" in cap) throw new Error(cap.reason);
-		cap.set(4 * GIB, undefined);
-		expect(calls).toEqual([]);
-	});
-
-	test("each launch's nvx.exe goes in the pool's job, and a refusal is said", () => {
-		let { calls, fake } = kernel32(true);
-		let cap = jobCap({ processors: 12 }, poolJob(fake));
-		if ("reason" in cap) throw new Error(cap.reason);
-		if (!("adopt" in cap.join)) throw new Error("no job");
-		expect(cap.join.adopt(4242)).toBe(true);
-		expect(cap.join.adopt(1)).toBe(false);
-		expect(calls).toEqual([["open", 4242], ["assign", 7, 9], ["close", 9], ["open", 1]]);
-		expect(() => cap.set(GIB, 2)).toThrow("refused");
-		expect(jobCap({ processors: 12 }, undefined)).toEqual({ reason: "job-failed" });
 	});
 });

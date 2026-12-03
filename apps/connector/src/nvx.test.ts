@@ -54,17 +54,10 @@ describe("which machines can run NVX", () => {
 		});
 	});
 
-	test("Windows on x86_64 with the Windows Hypervisor Platform runs it, and without it is told how to turn it on", () => {
-		expect(nvxSupport(host({ platform: "win32", devices: { [WHP]: false } }))).toEqual({
-			supported: true,
-			hypervisor: "whp",
-			package: "windows-whp",
-		});
-		expect(nvxSupport(host({ platform: "win32" }))).toEqual({
+	test("Windows never runs it: a Windows machine runs each agent in a Windows session of its own", () => {
+		expect(nvxSupport(host({ platform: "win32", devices: { [WHP]: true } }))).toEqual({
 			supported: false,
-			reason: "The Windows Hypervisor Platform is off.",
-			fix: "In an administrator PowerShell: Enable-WindowsOptionalFeature -Online -FeatureName "
-				+ "HypervisorPlatform -All, then restart",
+			reason: "NVX doesn't run on win32.",
 		});
 	});
 

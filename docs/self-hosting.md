@@ -377,9 +377,9 @@ Credentials automatically re-encrypt under `APP_ORIGIN` on first use. Once machi
 
 ### Machines and their microVMs
 
-Paired machines run every agent and Planner inside an NVX microVM (see [Agents in NVX microVMs](nvx-sandbox.md) and [Sandbox](chopin-cli.md#sandbox)):
+Paired machines run every agent and Planner apart: on Linux inside an NVX microVM, on Windows in a Windows session of its own (see [Agents in NVX microVMs](nvx-sandbox.md), [Agents in Windows sessions](windows-sessions.md) and [Sandbox](chopin-cli.md#sandbox)):
 
-- Machines require x86_64 Linux (KVM or MSHV) or x86_64 Windows (Windows Hypervisor Platform). macOS and Arm hosts cannot run Chopin work.
+- Machines require x86_64 Linux (KVM or MSHV) or Windows 11 26H2 or later. A Mac, and Linux on Arm, can't run Chopin work.
 - Servers enforce connector protocol 8 and reject older connectors with `connector-update-required` (instructing users to run `chopin update`). Unsupported machine problems display on the **Machines** page (`machines.vm_problem`, migration 051).
 - On first connect, a machine downloads NVX (~275 MB Linux / ~150 MB Windows, SHA-256 verified), Node.js, pinned Ubuntu packages (`git`, `curl`, and TLS libraries), and builds its agent image (for `--agent atomic`: native Atomic `0.10.28` installed via `curl`/`install.sh` plus `@bastani/atomic-acp@0.0.26`; for `--agent copilot`: `@github/copilot@1.0.114`).
 - To let sandboxed agents reach internal registries or Git mirrors, pass `--sandbox-host <host>` to `chopin connect` (and re-run `chopin service install` for services).

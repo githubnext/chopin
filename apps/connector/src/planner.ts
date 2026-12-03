@@ -39,7 +39,6 @@ import {
 import type { Checkouts } from "./checkouts";
 import { type Sandbox, SandboxRefused, spawnIn } from "./sandbox";
 import { gitSync, repositoryAt } from "./git-host";
-import { unhide } from "./windows-host";
 import { guestRepositoryPath } from "./nvx";
 import { type PlannerSpares, type Spare, SPARE_PROTOCOL } from "./planner-spare";
 import type { LaunchGate } from "./launch-gate";
@@ -1218,14 +1217,6 @@ export function plannerGuest(
 ) {
 	let source = repositoryAt(checkout)?.commonDir;
 	if (!source) throw new SandboxRefused(`Not run: ${checkout} is not a git checkout.`);
-	// Shared inside the checkout, a `.git` Git for Windows hid can't be read in the guest.
-	if (process.platform === "win32" && !unhide(join(checkout, ".git"))) {
-		throw new SandboxRefused(
-			`Not run: ${
-				join(checkout, ".git")
-			} is hidden, which a microVM can't read, and its Hidden attribute couldn't be cleared.`,
-		);
-	}
 	// A new clone starts where the checkout is, which a linked worktree of the person's may be apart
 	// from the repository's own HEAD.
 	let head = gitSync(["rev-parse", "--verify", "HEAD"], { cwd: checkout }).stdout?.trim();

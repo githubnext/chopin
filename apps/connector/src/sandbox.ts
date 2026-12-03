@@ -68,7 +68,6 @@ import {
 import { allowedEntry, allowedHosts, HOST_NAME, type SandboxSettings } from "./sandbox-policy";
 import type { Admission, PoolJoin, ResourcePool } from "./resources";
 import { type Proxy, startProxy } from "./sandbox-proxy";
-import { killJob, sparseFile } from "./windows-host";
 import { diskImage, processStart, type StartProbe } from "./workspace";
 
 export { SandboxRefused } from "./nvx";
@@ -1012,15 +1011,11 @@ export async function makeDisk(
 	mkdirSync(work, { recursive: true });
 	let made = join(work, "disk.ext4");
 	try {
-		let bytes = DISK_GIB * 1024 ** 3;
-		if (process.platform === "win32") sparseFile(made, bytes);
-		else {
-			writeFileSync(made, "");
-			truncateSync(made, bytes);
-			// The guest that formats it is the layer's own `nobody`.
-			chmodSync(work, 0o777);
-			chmodSync(made, 0o666);
-		}
+		writeFileSync(made, "");
+		truncateSync(made, DISK_GIB * 1024 ** 3);
+		// The guest that formats it is the layer's own `nobody`.
+		chmodSync(work, 0o777);
+		chmodSync(made, 0o666);
 		let result = await runVm(
 			{
 				shares: [{ host: work, guest: "/out", mode: "rw" }],
@@ -1262,63 +1257,12 @@ export function startNvx(program: string, words: string[], launch: StartOptions)
 	let launcher = `${launch.delayMs ? `sleep ${launch.delayMs / 1000}; ` : ""}${
 		procs ? JOIN_POOL : ""
 	}${launch.open ? OPEN_NVX_LAUNCHER : NVX_LAUNCHER}`;
-	let [command, args] = process.platform === "win32"
-		? [program, words]
-		: ["/bin/sh", ["-c", launcher, program, ...procs ? [procs] : [], ...words]];
-	let child = spawn(command, args, {
+	return spawn("/bin/sh", ["-c", launcher, program, ...procs ? [procs] : [], ...words], {
 		stdio: [launch.stdin, "pipe", "pipe"],
 		// Its own process group, with OpenVMM in it, so ending the launch ends the microVM.
-		detached: process.platform !== "win32",
+		detached: true,
 		windowsHide: true,
 	}) as Spawned;
-	if (process.platform === "win32" && child.pid) windowsStop(child, launch.wedged, launch.pool);
-	return child;
-}
-
-/**
- * How a microVM ends on Windows, where killing `nvx.exe` leaves OpenVMM running and a VM killed in
- * the middle of share I/O can wedge until Windows restarts. `nvx.exe` goes in a job that ends
- * OpenVMM with it. Stopping first ends its stdin and waits `graceMs` for the workload, and so the
- * VM, to end by itself; only then is the job killed. A VM still running 10 seconds after that is
- * reported as wedged rather than taken for gone.
- */
-function windowsStop(child: Spawned, wedged?: (detail: string) => void, pool?: PoolJoin) {
-	// In the pool's job first, so its own job is nested in it. Both only once it runs, before it
-	// starts OpenVMM but not surely so (see `killJob`).
-	if (pool && "adopt" in pool && !pool.adopt(child.pid!)) {
-		child.kill();
-		throw new SandboxRefused(
-			"Not run: chopin couldn't put the microVM in the job object that holds this machine's "
-				+ "agents to its limits.",
-		);
-	}
-	let job = killJob(child.pid!);
-	// Without its job a VM would outlive its stop and chopin itself: it never runs.
-	if (!job) {
-		child.kill();
-		throw new SandboxRefused(
-			"Not run: chopin couldn't put the microVM in a job object, which ends it with chopin.",
-		);
-	}
-	let exited = new Promise<void>(resolve => child.once("exit", () => resolve()));
-	let ended = (ms: number) =>
-		Promise.race([exited.then(() => true), Bun.sleep(ms).then(() => false)]);
-	child.once("close", () => job.close());
-	let stopping: Promise<void> | undefined;
-	child.stopMicrovm = graceMs =>
-		stopping ??= (async () => {
-			if (child.exitCode !== null || child.signalCode !== null) return;
-			try {
-				child.stdin?.end();
-			} catch { /* Already closed. */ }
-			if (await ended(graceMs)) return;
-			job.kill();
-			if (await ended(10_000) && !job.active()) return;
-			wedged?.(
-				`A microVM (nvx.exe ${child.pid}) didn't end when it was stopped, so OpenVMM may still `
-					+ "hold its memory until Windows restarts.",
-			);
-		})();
 }
 
 /**

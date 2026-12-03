@@ -25,15 +25,11 @@ export const NVX_RELEASE = {
 			file: "nvx-0.1.0-linux-mshv.tar.gz",
 			sha256: "4d20f4181349ea23fb7857997b71575c0ca3acf3c02820f9e2cbabc2667042df",
 		},
-		"windows-whp": {
-			file: "nvx-0.1.0-windows-whp.zip",
-			sha256: "39cfe91eab8ca705cfb2f51969ff70e521a31f7455d5a4273800d8e271044ce8",
-		},
 	},
 } as const;
 
 export type NvxPackage = keyof typeof NVX_RELEASE.packages;
-export type Hypervisor = "kvm" | "mshv" | "whp";
+export type Hypervisor = "kvm" | "mshv";
 
 /** What every refusal of a machine that can't run NVX starts with. */
 export const UNSUPPORTED_LEAD = "This machine can't run Chopin's work: Chopin runs each agent "
@@ -50,7 +46,7 @@ export type SupportHost = {
 	arch: string;
 	/** The user it runs as; a root one can't be a microVM's workload user. */
 	uid?: number;
-	/** Windows' own folder (`%SystemRoot%`), where the Windows Hypervisor Platform's library is. */
+	/** Windows' own folder (`%SystemRoot%`). */
 	systemRoot?: string;
 	exists(path: string): boolean;
 	/** Whether this process may read and write the device at `path`. */
@@ -72,10 +68,8 @@ export function unsupportedWords(support: Extract<NvxSupport, { supported: false
 }
 
 /**
- * Whether NVX can run here, from the platform and the hypervisor's device. A Linux machine needs
- * read and write access to `/dev/kvm` (or `/dev/mshv`, under the Microsoft Hypervisor); Windows
- * needs the Windows Hypervisor Platform, which only a VM's start shows, so a Windows machine on
- * x86_64 passes here and is checked by starting one (see `NvxSandbox`).
+ * Whether NVX can run here, from the platform and the hypervisor's device: Linux on x86_64, with
+ * read and write access to `/dev/kvm` (or `/dev/mshv`, under the Microsoft Hypervisor).
  */
 export function nvxSupport(host: SupportHost): NvxSupport {
 	if (host.platform === "darwin") {
@@ -84,7 +78,9 @@ export function nvxSupport(host: SupportHost): NvxSupport {
 			reason: "macOS has no hypervisor NVX can use, so a Mac can't be one of Chopin's machines.",
 		};
 	}
-	if (host.platform !== "linux" && host.platform !== "win32") {
+	// A Windows machine runs each agent in a Windows session of its own (see `machineSupport`), never
+	// a microVM.
+	if (host.platform !== "linux") {
 		return { supported: false, reason: `NVX doesn't run on ${host.platform}.` };
 	}
 	if (host.arch !== "x64") {
@@ -92,19 +88,6 @@ export function nvxSupport(host: SupportHost): NvxSupport {
 			supported: false,
 			reason: `NVX boots x86_64 guests only, and this machine is ${host.arch}.`,
 		};
-	}
-	if (host.platform === "win32") {
-		// The library is there only with the Windows Hypervisor Platform turned on.
-		let library = `${host.systemRoot ?? "C:\\Windows"}\\System32\\WinHvPlatform.dll`;
-		if (!host.exists(library)) {
-			return {
-				supported: false,
-				reason: "The Windows Hypervisor Platform is off.",
-				fix: "In an administrator PowerShell: Enable-WindowsOptionalFeature -Online -FeatureName "
-					+ "HypervisorPlatform -All, then restart",
-			};
-		}
-		return { supported: true, hypervisor: "whp", package: "windows-whp" };
 	}
 	if (host.uid === 0) {
 		return {

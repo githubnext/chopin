@@ -68,7 +68,7 @@ type Launch = {
 `vmSpec()` (`apps/connector/src/nvx.ts`) translates a `Launch` into an `nvx sandbox run` invocation:
 
 ```text
-nvx sandbox run --hypervisor=<kvm|mshv|whp>
+nvx sandbox run --hypervisor=<kvm|mshv>
   --layer=distro,<image layer>,<uuid>
   --upper=ram   or   --upper=scratch --scratch=<disk>
   --memory-mib=<agent RAM> [--processors=<vCPUs>] --hostname=chopin-<hash>
@@ -271,7 +271,7 @@ For Windows session sandboxes (`apps/connector/src/windows-tools.ts`), each reci
 
 ## Shipping NVX
 
-Each `chopin` CLI release pins one tested NVX release (`NVX_RELEASE` in `nvx.ts`) by version and per-platform SHA-256 (`linux-kvm`, `linux-mshv`, `windows-whp`). On first run, `chopin` downloads the package (~275 MB on Linux, ~150 MB on Windows), verifies both the pin and `SHA256SUMS`, extracts to `<base>/nvx/<version>/` (`0700`), and deletes older unpinned versions. Set `CHOPIN_NVX_ROOT` to use an offline pre-extracted package. NVX's releases carry no build provenance attestation, so the install relies on those checksums.
+Each `chopin` CLI release pins one tested NVX release (`NVX_RELEASE` in `nvx.ts`) by version and per-platform SHA-256 (`linux-kvm`, `linux-mshv`). On first run, `chopin` downloads the package (~275 MB), verifies both the pin and `SHA256SUMS`, extracts to `<base>/nvx/<version>/` (`0700`), and deletes older unpinned versions. Set `CHOPIN_NVX_ROOT` to use an offline pre-extracted package. NVX's releases carry no build provenance attestation, so the install relies on those checksums.
 
 ## Invariants
 
@@ -302,14 +302,14 @@ Core security and reliability properties verified by unit tests and real-KVM tes
 
 Measured on a Linux KVM host (AMD, 1 vCPU per guest, warm host cache):
 
-| Workload                            | Over a virtio-fs share       | Inside the guest filesystem   | On the host |
-| ----------------------------------- | ---------------------------- | ----------------------------- | ----------- |
-| Load Atomic (34,000 files)          | 36 to 46 s (read-only share) | 1.6 to 2.5 s (image layer)    | 1.2 s       |
-| `git status` (3,555-file worktree)  | 1.7 to 11 s                  | 32 to 35 ms (RAM clone)       | 21 to 43 ms |
-| `git status` (80,000-file checkout) | 7.4 to 8.7 s                 |                               | 17 ms       |
-| `npm install express` (warm cache)  | 1.7 s                        | 0.84 s (RAM)                  | 0.91 s      |
-| Cold VM boot to first output        |                              | 0.73 to 0.80 s (1.9 s on WHP) |             |
-| First Copilot CLI image build       |                              | 39 s (once)                   |             |
+| Workload                            | Over a virtio-fs share       | Inside the guest filesystem | On the host |
+| ----------------------------------- | ---------------------------- | --------------------------- | ----------- |
+| Load Atomic (34,000 files)          | 36 to 46 s (read-only share) | 1.6 to 2.5 s (image layer)  | 1.2 s       |
+| `git status` (3,555-file worktree)  | 1.7 to 11 s                  | 32 to 35 ms (RAM clone)     | 21 to 43 ms |
+| `git status` (80,000-file checkout) | 7.4 to 8.7 s                 |                             | 17 ms       |
+| `npm install express` (warm cache)  | 1.7 s                        | 0.84 s (RAM)                | 0.91 s      |
+| Cold VM boot to first output        |                              | 0.73 to 0.80 s              |             |
+| First Copilot CLI image build       |                              | 39 s (once)                 |             |
 
 Time from creating a new document to its remote Planner attaching (cloned repo on the same KVM host):
 
