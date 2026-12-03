@@ -30,7 +30,14 @@ function what(handoff: BuildHandoff): string {
 				handoff.task ? ` on the task “${handoff.task}”` : ""
 			}: ${handoff.reason}`;
 		case "failed":
-			return `It failed: ${handoff.reason}`;
+			return `It failed: ${handoff.reason}${
+				handoff.retryAt === undefined
+					? ""
+					: `\nIts model's provider asked it to wait until ${
+						new Date(handoff.retryAt).toISOString()
+					}: a build started before then fails the same way. Chat shows the people here that time `
+						+ "on their own clock, beside the build's line."
+			}`;
 		case "unfinished":
 			return handoff.tasksLeft?.length
 				? `It stopped before it finished, with these tasks left: ${named(handoff.tasksLeft)}.`

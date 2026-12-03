@@ -59,7 +59,7 @@ Requirements and behavior for `HARNESS=atomic`:
 - **`MODEL` is required** and must be an exact `provider/model` ID from Atomic's catalog (for example `vercel-ai-gateway/anthropic/claude-sonnet-4.6` or `github-copilot/gpt-6-luna`). Invalid IDs fail fast before calling any model.
 - **Operational caveats:**
   - Sessions are kept only in memory and do not resume across server restarts.
-  - Provider 429 rate limits share one process-wide cooldown (up to 60 seconds or `Retry-After`) across all Atomic sessions in the server.
+  - Provider 429 rate limits share one process-wide cooldown (up to 60 seconds or `Retry-After`) across all Atomic sessions in the server. A Planner turn whose provider asks to wait longer fails at once. Chat says why, and when it can run again on each reader's clock, and holds **Retry** until then.
   - Under `auto`, in-memory OAuth token refreshes can rotate the CLI's stored refresh token (requiring a fresh CLI login later), and `!command` entries in `auth.json` execute locally.
   - Atomic does not enforce Copilot's per-session `maxAiCredits` budget; set spend limits at your model provider.
   - `@bastani/atomic` adds >200 MB of dependencies on Linux x64. Mount a persistent volume at `/var/lib/chopin` (where the Docker image sets `XDG_STATE_HOME`) to keep per-document Planner folders across container restarts.
@@ -381,7 +381,7 @@ Paired machines run every agent and Planner apart: on Linux inside an NVX microV
 
 - Machines require x86_64 Linux (KVM or MSHV) or Windows 11 26H2 or later. A Mac, and Linux on Arm, can't run Chopin work.
 - Servers enforce connector protocol 8 and reject older connectors with `connector-update-required` (instructing users to run `chopin update`). Unsupported machine problems display on the **Machines** page (`machines.vm_problem`, migration 051).
-- On first connect, a Linux machine downloads NVX (~275 MB, SHA-256 verified), Node.js, pinned Ubuntu packages (`git`, `curl`, and TLS libraries), and builds its agent image (for `--agent atomic`: native Atomic `0.10.28` installed via `curl`/`install.sh` plus `@bastani/atomic-acp@0.0.26`; for `--agent copilot`: `@github/copilot@1.0.114`). A Windows machine installs MXC instead and builds a tools directory for its agent (see [Agents in Windows sessions](windows-sessions.md)).
+- On first connect, a Linux machine downloads NVX (~275 MB, SHA-256 verified), Node.js, pinned Ubuntu packages (`git`, `curl`, and TLS libraries), and builds its agent image (for `--agent atomic`: native Atomic `0.10.28` installed via `curl`/`install.sh` plus `@bastani/atomic-acp@0.0.27`; for `--agent copilot`: `@github/copilot@1.0.114`). A Windows machine installs MXC instead and builds a tools directory for its agent (see [Agents in Windows sessions](windows-sessions.md)).
 - To let sandboxed agents reach internal registries or Git mirrors, pass `--sandbox-host <host>` to `chopin connect` (and re-run `chopin service install` for services).
 
 ### Machine resources

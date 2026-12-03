@@ -632,6 +632,41 @@ test("a person's Stop names who stopped the build to its machine, its run record
 	}
 });
 
+test("a build that failed on its model provider's wait keeps when it can run again, wherever it ends", async () => {
+	let context = await setup();
+	try {
+		let { connection, built, claim } = await running(context);
+		// The claim says this Chopin takes the time, so a connector sends it apart from its words.
+		expect(claim.takesRetryAt).toBe(true);
+		let retryAt = Date.now() + 1_200_000;
+		let error =
+			"Its AI provider's rate limit was reached (HTTP 429, github-copilot/claude-opus-5.5).";
+		// Only a failed build has a time to try again.
+		let refused = await tool(context, connection.token, "report_implementation_build", {
+			id: built.id,
+			state: "stopped",
+			retryAt,
+		});
+		expect(refused.isError).toBe(true);
+		let ended = await tool(context, connection.token, "report_implementation_build", {
+			id: built.id,
+			state: "failed",
+			error,
+			retryAt,
+		});
+		expect(ended).toEqual({ accepted: true, ending: { kind: "failed", error, retryAt } });
+		let snapshot = await (await context.call(context.path)).json();
+		expect(snapshot.build).toMatchObject({ state: "failed", error, retryAt });
+		expect(buildNotices(context.plan).at(-1)).toMatchObject({
+			text: `Build failed: ${error.replace(/\.$/, "")}.`,
+			retryAt,
+			handoff: { kind: "failed", reason: error, retryAt },
+		});
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
 test("a build whose agent blocked a task ends blocked, with its reason, wherever it shows", async () => {
 	let context = await setup();
 	try {

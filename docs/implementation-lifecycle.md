@@ -191,6 +191,31 @@ When `LIVE_BUILD=on` is set on the server, any document with a completed build a
 - **A rebuild ends when its report lands:** Chopin records `report_rebuild`, stops the build, and ends its AI launch while the agent may still be finishing its turn. When that ends the agent's last model call, `chopin` asks Chopin once whether the report landed; if it did, the agent's turn is cancelled and the rebuild ends as finished on the machine too. A launch that ends before the report lands still fails the run, and a person's Stop in Chopin heard then ends it as stopped. Once the run has ended, its relay tells it of no launch's end and it asks Chopin nothing more.
 - **Restart-safe tokens:** Rebuild runs receive a scoped token limited to `read_rebuild` and `report_rebuild`, signed under `SESSION_ENCRYPTION_KEY` so rebuilds survive server restarts. Chopin keeps the 100 most recent build/rebuild entries per document.
 
+## When a model provider asks to wait
+
+Builds, rebuilds, investigations and prototypes run with nobody watching. So each agent on Chopin's AI accounts waits out a provider's `Retry-After` for up to 10 minutes, which is Atomic's own limit for a held request (`httpIdleTimeoutMs`).
+
+A longer wait, or any other failure of the agent's turn, ends the run straight away. The machine then sends Chopin only the reason, from a fixed set, with the HTTP status and the provider and model as Chopin gave them (the model chosen in Chat where the build runs it, else the one provider the run's launch granted):
+
+- the rate limit was reached;
+- a quota or usage limit was reached;
+- the sign-in or key was refused;
+- the provider was unavailable;
+- the request was too large;
+- the model reached its output limit;
+- the model refused;
+- it failed for another reason.
+
+For example: "Its AI provider's rate limit was reached (HTTP 429, openai/gpt-6-luna)."
+
+The provider's own words can hold a key or a URL's credentials. They stay on the machine, in the connector's terminal and the run's journal.
+
+When the provider said when to try again, the build also carries that time (`retryAt`), and it shows in three places:
+
+- **Build view and Chat:** the Build view's card and the build's Chat line say it on each reader's clock, and **Retry** stays off until then.
+- **Planner:** its handoff turn is told the time, so it can say a build started before then fails the same way.
+- **Older Chopin:** a server that doesn't take `retryAt` gets the time in the reason's words, with the machine's time zone.
+
 ## Verification
 
 ```sh

@@ -90,6 +90,16 @@ let app = new AgentApp()
 		if (process.env.CHOPIN_TEST_RAN) {
 			await writeFile(process.env.CHOPIN_TEST_RAN, JSON.stringify(running));
 		}
+		// A turn its model's provider rate-limited, failed as atomic-acp fails one, with error data
+		// naming a provider and model as only an agent could: credentials in them.
+		if (process.argv.includes("--rate-limited")) {
+			throw new RequestError(-32603, "Provider rate limit reached (HTTP 429).", {
+				retryAfterMs: 1_200_000,
+				status: 429,
+				provider: "https://alice:agentPass999@proxy.internal/v1",
+				model: "agent-named-model-secret",
+			});
+		}
 		let stopped = new Promise<void>(resolve => {
 			release = resolve;
 		});

@@ -22,10 +22,16 @@ export type BuildHandoff = {
 	/** For `unfinished`: the titles of the tasks it left, in graph order. */
 	tasksLeft?: string[];
 	pullRequests: string[];
+	/** For `failed`: when the wait its agent's model provider asked for ends (see `BuildRequest`). */
+	retryAt?: number;
 };
 
-/** A line for Chat; `handoff` when the build stopped before it finished and its Planner is told. */
-export type BuildNotice = { id: string; text: string; handoff?: BuildHandoff };
+/**
+ * A line for Chat; `handoff` when the build stopped before it finished and its Planner is told, and
+ * `retryAt` when it failed on a wait its agent's model provider asked for, which Chat says on each
+ * reader's clock.
+ */
+export type BuildNotice = { id: string; text: string; handoff?: BuildHandoff; retryAt?: number };
 
 /** A person's Ctrl-C at the machine's terminal: a stop, not a failure. */
 const STOPPED_HERE = "Stopped from the connector terminal.";
@@ -62,7 +68,18 @@ function failure(
 	if (build.state !== "failed" || build.stoppedBy || !build.error || build.error === STOPPED_HERE) {
 		return;
 	}
-	return { buildId: build.id, kind: "failed", reason: build.error, pullRequests };
+	return {
+		buildId: build.id,
+		kind: "failed",
+		reason: build.error,
+		pullRequests,
+		...(build.retryAt !== undefined ? { retryAt: build.retryAt } : {}),
+	};
+}
+
+/** When a failed build can run again, for its Chat line. */
+function waits(build: State["builds"][number]): { retryAt?: number } {
+	return build.state === "failed" && build.retryAt !== undefined ? { retryAt: build.retryAt } : {};
 }
 
 function sentence(text: string): string {
@@ -125,6 +142,7 @@ export function buildNotices(state: State): BuildNotice[] {
 					? `Build failed${build.error ? `: ${sentence(build.error)}` : ""}.`
 					: `Build stopped${build.error ? `: ${sentence(build.error)}` : ""}.`,
 				...(handoff ? { handoff } : {}),
+				...(updated.length || unchanged ? {} : waits(build)),
 			});
 			continue;
 		}
@@ -184,6 +202,7 @@ export function buildNotices(state: State): BuildNotice[] {
 					? "Build stopped before it finished."
 					: `Build stopped: ${reason}.`,
 				...(handoff ? { handoff } : {}),
+				...(blocked ? {} : waits(build)),
 			});
 		} else if (run?.id === build.id) {
 			// Stopped while its run still holds the tasks: Build offers what to do next.
@@ -194,6 +213,7 @@ export function buildNotices(state: State): BuildNotice[] {
 					build.error ? `: ${sentence(build.error)}` : ""
 				}. Open Build to retry or return it for changes.`,
 				...(handoff ? { handoff } : {}),
+				...waits(build),
 			});
 		} else {
 			let handoff = failure(build, []);
@@ -203,6 +223,7 @@ export function buildNotices(state: State): BuildNotice[] {
 					? `Build didn’t start${build.error ? `: ${sentence(build.error)}` : ""}.`
 					: `Build stopped${build.error ? `: ${sentence(build.error)}` : ""}.`,
 				...(handoff ? { handoff } : {}),
+				...waits(build),
 			});
 		}
 	}

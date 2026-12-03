@@ -3741,12 +3741,18 @@ function announceResearchTerminal(channelId: string, id: string, text: string): 
  */
 function announceBuildNotice(
 	channelId: string,
-	notice: { id: string; text: string },
+	notice: { id: string; text: string; retryAt?: number },
 ): Promise<void> {
 	if (cutting) return Promise.resolve();
 	return withDocumentLock(channelId, async () => {
 		let post = (plan: Service.Plan) =>
-			Chat.noticeOnce({ chat: plan.chat, plan, server, room: channelId }, notice.id, notice.text);
+			Chat.noticeOnce(
+				{ chat: plan.chat, plan, server, room: channelId },
+				notice.id,
+				notice.retryAt === undefined
+					? notice.text
+					: { text: notice.text, retryAt: notice.retryAt },
+			);
 		let active = Rooms.get(channelId)?.plan;
 		if (active) {
 			await post(active);

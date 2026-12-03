@@ -26,6 +26,7 @@ import {
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { retryAtAfter } from "@chopin/protocol/provider-wait";
 import { fullPlanner } from "./full";
 import { atomicThinkingLevels, contextLabel } from "../catalog";
 import { THREAD_NOTE_TOOL_NAME } from "../tool-names";
@@ -619,6 +620,8 @@ type Run = {
 	last?: {
 		stopReason: string;
 		errorMessage?: string;
+		/** How long the model's provider asked Atomic to wait (`Retry-After`), where it did. */
+		retryAfterMs?: number;
 		usage?: {
 			input?: number;
 			output?: number;
@@ -1141,7 +1144,15 @@ export function createAtomicAdapter(
 							if (run.failure) throw run.failure;
 							if (run.stopped) return;
 							if (run.last?.stopReason === "error" || run.last?.stopReason === "aborted") {
-								throw new Error(run.last.errorMessage ?? "Atomic turn failed.");
+								// A wait the provider asked for, longer than Atomic makes at a turn: the failure
+								// says when it ends (`turnFailureOf`).
+								let retryAt = run.last.stopReason === "error"
+									? retryAtAfter(run.last.retryAfterMs, Date.now())
+									: undefined;
+								throw Object.assign(
+									new Error(run.last.errorMessage ?? "Atomic turn failed."),
+									retryAt === undefined ? {} : { retryAt },
+								);
 							}
 							if (structured) {
 								if (!policy.result) {

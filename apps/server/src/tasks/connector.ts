@@ -83,9 +83,14 @@ export function implementationSchemas(
 				state: z.enum(["running", "stopped", "failed"]),
 				session: z.string().min(1).max(128).optional(),
 				error: z.string().max(2000).optional(),
+				/** A failed build's: when its agent's model provider's wait ends (see `BuildRequest`). */
+				retryAt: z.number().int().positive().optional(),
 				/** Kept across the connector's retries of one report, so a repeat is recognized. */
 				idempotencyKey: z.string().uuid().optional(),
-			}).strict(),
+			}).strict().refine(
+				report => report.retryAt === undefined || report.state === "failed",
+				"only a failed build has a time to try again",
+			),
 		};
 	}
 	if (rebuild) {
@@ -1008,6 +1013,8 @@ export function implementationConnector(
 							picked.kind === "rebuild" ? "rebuild" : "implementation",
 						),
 						...(modelChoice ? { modelChoice } : {}),
+						// Its connector may say when a failed build can run again (`retryAt`).
+						takesRetryAt: true,
 					});
 					// Its machine claimed it and the answer was lost: the same claim, on this connection.
 					if (build.state === "starting") {
@@ -1074,6 +1081,7 @@ export function implementationConnector(
 						state: "running" | "stopped" | "failed";
 						session?: string;
 						error?: string;
+						retryAt?: number;
 						idempotencyKey?: string;
 					};
 					let report: typeof sent & { reportKey?: string } = { ...sent, reportKey };

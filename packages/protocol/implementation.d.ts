@@ -38,6 +38,11 @@ export type BuildRequest = {
 	state: "queued" | "starting" | "running" | "stopped" | "failed";
 	session?: string;
 	error?: string;
+	/**
+	 * A failed build's: when the wait its agent's model provider asked for ends, in milliseconds since
+	 * the epoch. A build started before then fails the same way, so Retry waits for it.
+	 */
+	retryAt?: number;
 	/** Latest coding-agent activity; `at` changes when its description changes. */
 	activity?: { text: string; at: string };
 	/** A human Stop suppresses automatic work for edits up through this document revision. */

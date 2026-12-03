@@ -39,6 +39,7 @@ import {
 	unfinishedReason,
 } from "./build-model";
 import { inlineText } from "./chat/inline-text";
+import { clockTime } from "@chopin/protocol/provider-wait";
 
 import type {
 	BuildRequest,
@@ -171,6 +172,26 @@ describe("endedCard", () => {
 		)).toEqual({
 			title: "Stopped from the connector terminal",
 			detail: "Build plan builds it again.",
+		});
+	});
+
+	it("says a build that failed on its model provider's wait when to try again, until then", () => {
+		let now = Date.UTC(2026, 11, 3, 15, 0);
+		let retryAt = Date.UTC(2026, 11, 3, 15, 20);
+		let limited = {
+			...build("failed"),
+			error: "Provider rate limit reached (HTTP 429).",
+			retryAt,
+		};
+		expect(endedCard(snapshot({ build: limited }), now)).toEqual({
+			title: "Build failed",
+			detail: `Provider rate limit reached (HTTP 429). Try again at ${
+				clockTime(retryAt, now)
+			}. Build plan builds it again.`,
+		});
+		expect(endedCard(snapshot({ build: limited }), retryAt)).toEqual({
+			title: "Build failed",
+			detail: "Provider rate limit reached (HTTP 429). Build plan builds it again.",
 		});
 	});
 
@@ -990,6 +1011,33 @@ describe("build status", () => {
 		expect(retryAction(held)).toBeUndefined();
 		let refused = look(snapshot(), { state: { stage: "failed", message: "Answer first." } });
 		expect(refused).toMatchObject({ kind: "stopped", tip: "Answer first." });
+	});
+
+	it("holds Retry on a build that failed on its model provider's wait until the wait ends, saying when", () => {
+		let now = Date.UTC(2026, 11, 3, 15, 0);
+		let retryAt = Date.UTC(2026, 11, 3, 15, 20);
+		let limited = snapshot({
+			build: { ...build("failed"), error: "Provider rate limit reached (HTTP 429).", retryAt },
+		});
+		let waiting = look(limited, { now });
+		expect(waiting).toEqual({
+			kind: "stopped",
+			tip: `Provider rate limit reached (HTTP 429). Try again at ${clockTime(retryAt, now)}.`,
+			retry: false,
+		});
+		expect(retryAction(waiting)).toBeUndefined();
+		expect(look(limited, { now: retryAt })).toMatchObject({ kind: "stopped", retry: true });
+		// A living document's rebuild holds its Retry the same way.
+		let rebuilt = live({
+			outOfSync: true,
+			rebuild: { ...rebuild("failed"), error: "Provider rate limit reached (HTTP 429).", retryAt },
+		});
+		expect(look(rebuilt, { now })).toMatchObject({
+			kind: "failed",
+			tip: `Provider rate limit reached (HTTP 429). Try again at ${clockTime(retryAt, now)}.`,
+			retry: false,
+		});
+		expect(look(rebuilt, { now: retryAt })).toMatchObject({ kind: "failed", retry: true });
 	});
 
 	it("counts changes to build since the last build, and waits for edits to settle when live", () => {

@@ -27,6 +27,7 @@ import {
 import { ApiError } from "./api";
 import { cancelBuildRequest, rebuildChanges, startBuild } from "./build-start";
 import { useImplementationSnapshot } from "./implementation-snapshot";
+import { useNowUntil } from "./now-until";
 import { BuildBlockerGlyph } from "./build-blocker-glyph";
 import { buildBlockerSummary } from "./build-blockers";
 
@@ -222,6 +223,8 @@ export function useBuildPlan(
 		});
 	}, [step.next, snapshot?.revision, canEdit]);
 
+	// A build that failed on its model provider's wait offers Retry again once the wait has ended.
+	let now = useNowUntil(snapshot?.build?.retryAt ?? snapshot?.live?.rebuild?.retryAt);
 	let look: BuildLook = enabled
 		? buildLook(snapshot, {
 			state,
@@ -233,6 +236,7 @@ export function useBuildPlan(
 			plannerDetached,
 			plannerDisconnected,
 			hasContent,
+			now,
 		})
 		: { kind: "plan" as const, blocked: "A child document is never built" };
 	// A refusal stands until the next press, or until a build of the changes is under way or done.

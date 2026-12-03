@@ -162,6 +162,39 @@ test("gives a ChatGPT or Claude sign-in Atomic's subscription providers, ahead o
 	expect(signedIn.ANTHROPIC_BASE_URL).toBe(relayed.baseUrls.claude);
 });
 
+test("has an unattended Atomic agent wait out a provider's rate limit up to Atomic's idle timeout, and no other agent", () => {
+	let read = (home: string) =>
+		JSON.parse(readFileSync(join(home, "atomic", "settings.json"), "utf8"));
+	let unattended = join(scratch, "unattended.agent");
+	agentAiEnvironment({
+		command: ["atomic-acp"],
+		home: unattended,
+		providers: PROVIDERS,
+		relayed: RELAYED,
+		unattended: true,
+	});
+	// 600000 ms is Atomic's httpIdleTimeoutMs: a longer limit fails at once instead of holding the request.
+	expect(read(unattended)).toEqual({ retry: { provider: { maxRetryDelayMs: 600_000 } } });
+	// Anyone watching, as at a Planner's turn, keeps Atomic's own limit, as does an agent that isn't Atomic.
+	let watched = join(scratch, "watched.agent");
+	agentAiEnvironment({
+		command: ["atomic-acp"],
+		home: watched,
+		providers: PROVIDERS,
+		relayed: RELAYED,
+	});
+	expect(existsSync(join(watched, "atomic", "settings.json"))).toBe(false);
+	let other = join(scratch, "other-unattended.agent");
+	agentAiEnvironment({
+		command: ["copilot", "--acp"],
+		home: other,
+		providers: PROVIDERS,
+		relayed: RELAYED,
+		unattended: true,
+	});
+	expect(existsSync(join(other, "atomic", "settings.json"))).toBe(false);
+});
+
 test("writes no models.json for an agent that is not Atomic, and still moves its state", () => {
 	let home = join(scratch, "copilot-run.agent");
 	let env = agentAiEnvironment({

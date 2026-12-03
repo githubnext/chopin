@@ -309,6 +309,12 @@ export declare namespace Chat {
 		 * `path` is the document's address when it was created, which still opens it after a rename.
 		 */
 		document?: { channelId: string; title: string; path: string };
+		/**
+		 * A system notice about work that failed on a wait its model's provider asked for: when that
+		 * wait ends, in milliseconds since the epoch, which Chat says on the reader's own clock. A
+		 * client that predates it shows the text alone.
+		 */
+		retryAt?: number;
 		/** True while the agent is still writing this one. */
 		streaming?: boolean;
 		tools?: Activity[];
@@ -374,6 +380,11 @@ export declare namespace Chat {
 		request?: string;
 		focus?: string;
 		code?: "no-ai-account";
+		/**
+		 * When the wait the model's provider asked for ends, in milliseconds since the epoch: the turn
+		 * fails the same way before then, so Retry waits for it. Absent on any other failure.
+		 */
+		retryAt?: number;
 	};
 
 	/** One emoji on a message and everyone who used it. The emoji is kept exactly as sent. */

@@ -66,11 +66,12 @@ const GENERATED = [
 const PROVISIONAL = "The first version remains provisional.";
 /**
  * A member message naming one way a reply ends without finishing: the model's own error, a
- * timeout, a tool the turn was not given, or a tool it was refused.  `FAIL-ONCE` fails as the model does
- * the first time that exact message is asked and answers it ordinarily after, so a Retry that
- * re-sends the same turn can be seen to work.
+ * timeout, a tool the turn was not given, or a tool it was refused, or (`FAIL-WAIT-<seconds>`) a
+ * wait its model's provider asked for that ends that many seconds later, failed as Atomic fails it.
+ * `FAIL-ONCE` fails as the model does the first time that exact message is asked and answers it
+ * ordinarily after, so a Retry that re-sends the same turn can be seen to work.
  */
-const FAIL_PROMPT = /FAIL-(MODEL|TIMEOUT|TOOL|REFUSED)/;
+const FAIL_PROMPT = /FAIL-(MODEL|TIMEOUT|TOOL|REFUSED|WAIT-(\d+))/;
 const FAIL_ONCE_PROMPT = "FAIL-ONCE";
 /**
  * `RETRY-CONTEXT-<n> <marker>` fails its first `n` turns as the model does, each after a partial
@@ -395,8 +396,18 @@ export function createFakeHarness(
 									});
 									await settled.promise;
 								} else {
+									let wait = Number(FAIL_PROMPT.exec(requested)?.[2] ?? 0) * 1000;
 									let error = how === "TIMEOUT"
 										? Object.assign(new Error("The request timed out."), { name: "TimeoutError" })
+										: wait
+										? Object.assign(
+											new Error(
+												`Provider rate limit reached (HTTP 429). The ${wait / 1000}s wait exceeds `
+													+ "the configured 60s retry limit. Switch models or try again after the "
+													+ "rate limit resets.",
+											),
+											{ retryAt: Date.now() + wait },
+										)
 										: new Error("429 Too Many Requests");
 									turn.emit({ type: "error", error });
 									settled.reject(error);

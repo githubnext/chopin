@@ -7,6 +7,8 @@ import type {
 	SessionNotification,
 } from "@agentclientprotocol/sdk";
 import type { Chat } from "@chopin/protocol";
+import { retryAtAfter } from "@chopin/protocol/provider-wait";
+import type { FailureFacts } from "./agent-failure";
 import { buildLevel, buildModel, modelWords } from "./build-model";
 import { PROCESSES, stopBackend } from "./planner";
 import type { GuestRepository } from "./nvx";
@@ -47,6 +49,8 @@ export type AgentOptions = {
 		choice: Chat.ModelChoice | undefined;
 		said: (text: string) => void;
 		masked?: (text: string) => string;
+		/** Hears the chosen model once the session runs it, Chopin's choice and not the agent's own. */
+		chosen?: (model: string) => void;
 	};
 	/** Where the agent starts: a microVM of its own. */
 	sandbox: Sandbox;
@@ -72,6 +76,37 @@ export class AgentTimedOut extends Error {
 	constructor(readonly limitMs: number) {
 		super(timedOut(limitMs));
 	}
+}
+
+/**
+ * The agent refused a request of the run's, or failed its turn, and said why: in its JSON-RPC
+ * error's words, which stay on the machine, and with what its error's data tells of the failure
+ * (`facts`): when its model's provider said to try again (from atomic-acp's `data.retryAfterMs`)
+ * and the provider's HTTP status. Its data's provider and model are never taken: an agent can name
+ * a provider anything, credentials included, so the run names them from Chopin's own launch.
+ */
+export class AgentFailed extends Error {
+	constructor(message: string, readonly facts: FailureFacts = {}) {
+		super(message);
+	}
+
+	get retryAt(): number | undefined {
+		return this.facts.retryAt;
+	}
+}
+
+/** An agent's own JSON-RPC error as an `AgentFailed`; any other error as it is. */
+function agentFailure(error: unknown, now: number): unknown {
+	if (!(error instanceof RequestError) || !error.message) return error;
+	let data = (error.data ?? {}) as Record<string, unknown>;
+	let retryAt = retryAtAfter(data.retryAfterMs, now);
+	let status = data.status;
+	return new AgentFailed(error.message, {
+		...retryAt !== undefined ? { retryAt } : {},
+		...typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599
+			? { status }
+			: {},
+	});
 }
 
 /** The words for an agent stopped after `ms`, which Chopin shows as they are. */
@@ -306,7 +341,7 @@ async function useChoice(
 	connection: ReturnType<ClientApp["connect"]>,
 	sessionId: string,
 	configOptions: SessionConfigOption[] | null | undefined,
-	{ choice: sent, masked }: NonNullable<AgentOptions["model"]>,
+	{ choice: sent, masked, chosen }: NonNullable<AgentOptions["model"]>,
 ): Promise<string> {
 	let set = async (configId: string, value: string) =>
 		(await connection.agent.request("session/set_config_option", { sessionId, configId, value }))
@@ -339,6 +374,7 @@ async function useChoice(
 			level = levels.current;
 		}
 	}
+	if (why === "chosen" && sent?.model !== undefined) chosen?.(sent.model);
 	return modelWords(sent, { model, level, why }, refused, masked);
 }
 
@@ -444,7 +480,7 @@ export async function runAgent(options: AgentOptions): Promise<string> {
 		if (!sessionId && !options.signal.aborted && options.onStart) {
 			options.onStart(await agent.failure(error));
 		}
-		throw error;
+		throw agentFailure(error, Date.now());
 	} finally {
 		finished = true;
 		options.signal.removeEventListener("abort", cancel);

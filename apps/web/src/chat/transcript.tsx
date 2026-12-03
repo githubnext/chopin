@@ -23,6 +23,7 @@ import {
 	WrenchIcon,
 } from "@chopin/icons";
 import { parseChildDocumentPath } from "@chopin/protocol/document-url";
+import { clockTime } from "@chopin/protocol/provider-wait";
 
 import { ChopinMark, Face, openCommentThread, PLANNER_NAME, useCardMeta } from "@chopin/editor";
 import { EmptyState } from "@chopin/visuals";
@@ -225,6 +226,8 @@ function SystemEntry(
 							</a>
 						)
 				)}
+				{/* Work that failed on its model provider's wait says when it ends, on this reader's clock. */}
+				{item.retryAt !== undefined && ` Try again at ${clockTime(item.retryAt, Date.now())}.`}
 			</p>
 		</div>
 	);

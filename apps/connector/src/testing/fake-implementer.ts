@@ -1,4 +1,4 @@
-import { AgentApp, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
+import { AgentApp, ndJsonStream, PROTOCOL_VERSION, RequestError } from "@agentclientprotocol/sdk";
 import type { McpServer } from "@agentclientprotocol/sdk";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -155,6 +155,34 @@ let app = new AgentApp()
 		}
 		// The agent's own turn interrupted, as when Ctrl-C reaches it with the connector.
 		if (process.argv.includes("--self-cancel")) return { stopReason: "cancelled" as const };
+		if (process.argv.includes("--refusal")) return { stopReason: "refusal" as const };
+		// A turn that failed in words that hold a credential of the run's, over several lines.
+		// A turn that failed in a provider's words holding credentials in several shapes (each from
+		// CHOPIN_TEST_SECRETS, a JSON list), with atomic-acp's data about the failure.
+		if (process.argv.includes("--failed-with-secret")) {
+			let [key, basic, escaped, pem] = JSON.parse(
+				process.env.CHOPIN_TEST_SECRETS ?? "[]",
+			) as string[];
+			throw new RequestError(
+				-32603,
+				`401: {"message":"Incorrect API key provided: ${key}","headers":"Authorization: Basic ${basic}",`
+					+ `"body":"{\\"token\\":\\"${escaped}\\"}","key":"-----BEGIN PRIVATE KEY-----\\n${pem}`
+					+ `\\n-----END PRIVATE KEY-----"} ${process.env.DEPLOY_KEY}\n    at request (provider.ts:12)`,
+				{ status: 401, provider: "openai", model: "gpt-6-luna" },
+			);
+		}
+		// A turn its model's provider asked to wait longer than the agent waits, failed as atomic-acp
+		// fails one: in Atomic's words, with the wait the provider asked for.
+		let limited = process.argv.find(arg => arg.startsWith("--rate-limited="));
+		if (limited) {
+			let seconds = Number(limited.slice("--rate-limited=".length));
+			throw new RequestError(
+				-32603,
+				`Provider rate limit reached (HTTP 429). The ${seconds}s wait exceeds the configured 600s `
+					+ "retry limit. Switch models or try again after the rate limit resets.",
+				{ retryAfterMs: seconds * 1000, status: 429, provider: "openai", model: "gpt-6-luna" },
+			);
+		}
 		if (process.argv.includes("--hang")) {
 			if (process.argv.includes("--activity")) {
 				await ownerClient.notify("session/update", {

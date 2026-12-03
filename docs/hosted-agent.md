@@ -278,6 +278,19 @@ People can keep sending messages to the Planner while a turn is running:
 
 Legacy `planner_deferred_turns` rows from older releases are retired automatically at startup (see [Storage](storage.md#a-live-database-from-an-earlier-release)).
 
+## When the model's provider asks to wait
+
+A Planner turn has someone waiting for it, so it never waits on a model provider for more than Atomic's 60 seconds.
+
+When the provider asks for a longer wait (a `429` or `503` with `Retry-After`), the turn fails at once, and its failure banner says:
+
+- why it failed, in the provider's words without the credentials they may echo, cut to one line;
+- when to try again, on the reader's own clock ("Try again at 3:45 PM"). It comes from the failure's `retryAt`.
+
+**Retry** stays off until then, and the server refuses `chat:retry` until then too. Atomic's words about its own "configured retry limit" are left out, since nobody in Chopin can change that setting.
+
+Builds, investigations and prototypes wait longer (see [Implementation lifecycle](implementation-lifecycle.md#when-a-model-provider-asks-to-wait)).
+
 ## Session lifecycle
 
 Harness sessions are disposable unless they hold an open question or an unacknowledged answer:
