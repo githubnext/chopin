@@ -489,6 +489,10 @@ test("a run's reports reach a restarted server through a fresh connection", asyn
 		connect: () => remote(first.url, `token-${++connects}`),
 		signal: abort.signal,
 		output: terminal().output,
+		// The work poll the restart broke waits out its whole backoff, so the run ends first: with a
+		// short one, it could ask the new connection for work before the run's last report, which is
+		// right, but not what this looks at.
+		random: () => 0.999,
 		async run(api) {
 			await first.server.stop(true);
 			second = chopin({ renew_experiment: () => ({ accepted: true }) }, port, "token-2");
