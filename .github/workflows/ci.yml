@@ -621,6 +621,8 @@ jobs:
 
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
+      # The checkout projection's tests project folders, which needs Windows' Projected File System.
+      - run: Enable-WindowsOptionalFeature -Online -FeatureName Client-ProjFS -NoRestart
       - run: cargo test --locked
       - run: cargo deny check
       - run: cargo build --locked --release
