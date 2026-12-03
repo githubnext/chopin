@@ -23,21 +23,25 @@ use windows::Win32::System::RemoteDesktop::{
 
 use super::relay::Relays;
 use super::sid::process_user;
-use crate::helper::{Marker, Platform};
+use super::store::RegistryStore;
+use crate::helper::{Deleted, Marker, Platform, Record, Store};
 
 /// Where Windows records, under the caller's SID, the agent accounts it made and for which app.
 const AGENT_USERS: &str = "SYSTEM\\CurrentControlSet\\Services\\IsolationSession\\Data2\\Users";
 
-/// How long a namespace's deletion may take: Windows blocks it while anything still holds it.
-const DELETE_MS: u64 = 10_000;
+/// How long a detach waits for a namespace's deletion before leaving it to the background: Windows
+/// blocks it until every connection made in the namespace has left TIME_WAIT, minutes at most.
+const DELETE_WAIT_MS: u64 = 2_000;
 
 pub struct WindowsPlatform {
 	relays: Relays,
+	/// Namespaces being deleted in the background.
+	deleting: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 impl WindowsPlatform {
 	pub fn new() -> WindowsPlatform {
-		WindowsPlatform { relays: Relays::default() }
+		WindowsPlatform { relays: Relays::default(), deleting: Default::default() }
 	}
 }
 
@@ -177,21 +181,45 @@ impl Platform for WindowsPlatform {
 		}
 	}
 
-	fn delete_compartment(&self, id: &str) -> Result<(), String> {
-		let id = guid(id)?;
+	fn delete_compartment(&self, record: &Record) -> Result<Deleted, String> {
+		let id = guid(&record.namespace)?;
+		{
+			let Ok(mut deleting) = self.deleting.lock() else { return Err("The helper's lock is broken.".into()) };
+			if !deleting.insert(record.namespace.clone()) {
+				return Ok(Deleted::Later);
+			}
+		}
 		let (done, waited) = mpsc::channel();
-		// Windows blocks a deletion while anything holds the namespace, so it is given a deadline.
+		let late = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+		let (record, deleting, gave_up) = (record.clone(), self.deleting.clone(), late.clone());
 		std::thread::spawn(move || {
-			let mut record = PWSTR::null();
-			let result = unsafe { HcnDeleteNamespace(&id, Some(&mut record)) }.map_err(|e| hcn_error(e, record));
-			let _ = done.send(result);
-		});
-		match waited.recv_timeout(Duration::from_millis(DELETE_MS)) {
-			Ok(Ok(())) => Ok(()),
+			let mut said = PWSTR::null();
+			let result = unsafe { HcnDeleteNamespace(&id, Some(&mut said)) }.map_err(|e| hcn_error(e, said));
 			// A namespace already gone is as good as deleted.
-			Ok(Err(error)) if error.contains("0x803B0011") || error.to_lowercase().contains("not found") => Ok(()),
+			let deleted = result
+				.as_ref()
+				.map_or_else(|e| e.contains("0x803B0011") || e.to_lowercase().contains("not found"), |()| true);
+			if let Ok(mut deleting) = deleting.lock() {
+				deleting.remove(&record.namespace);
+			}
+			let still_waited = done.send(result).is_ok() && !gave_up.load(std::sync::atomic::Ordering::SeqCst);
+			if deleted && !still_waited {
+				let current = RegistryStore.records().into_iter().find(|r| r.agent == record.agent);
+				if current.is_some_and(|r| r.namespace == record.namespace) {
+					RegistryStore.remove(&record.agent);
+				}
+			}
+		});
+		match waited.recv_timeout(Duration::from_millis(DELETE_WAIT_MS)) {
+			Ok(Ok(())) => Ok(Deleted::Now),
+			Ok(Err(error)) if error.contains("0x803B0011") || error.to_lowercase().contains("not found") => {
+				Ok(Deleted::Now)
+			}
 			Ok(Err(error)) => Err(error),
-			Err(_) => Err(format!("Windows didn't delete the network namespace within {} s.", DELETE_MS / 1000)),
+			Err(_) => {
+				late.store(true, std::sync::atomic::Ordering::SeqCst);
+				Ok(Deleted::Later)
+			}
 		}
 	}
 

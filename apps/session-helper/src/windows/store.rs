@@ -122,6 +122,7 @@ impl Store for RegistryStore {
 					namespace: text(&key, "Namespace")?,
 					session: number("Session")?,
 					compartment: number("Compartment"),
+					deleting: text(&key, "Deleting").is_some_and(|v| v == "1"),
 					agent,
 				})
 			})
@@ -140,6 +141,9 @@ impl Store for RegistryStore {
 		];
 		if let Some(compartment) = record.compartment {
 			values.push(("Compartment", compartment.to_string()));
+		}
+		if record.deleting {
+			values.push(("Deleting", "1".to_string()));
 		}
 		let _ = write(&key, &values);
 	}
