@@ -28,6 +28,11 @@ export type DecisionInbox = {
 	/** Every open card, newest asked first. */
 	cards: readonly DecisionInboxCard[];
 	status: DecisionInboxStatus;
+	/**
+	 * Rises each time a read of the list, or of a document, is taken in: a card that left the list
+	 * may be among the past decisions now.
+	 */
+	reads: number;
 	/** Read the whole list again. */
 	reload: () => void;
 	/** The socket says a document's cards changed: read that document again. */
@@ -63,6 +68,7 @@ export function useDecisionInbox(enabled: boolean): DecisionInbox {
 	let [state, setState] = useState<InboxState>(EMPTY_INBOX);
 	let [status, setStatus] = useState<DecisionInboxStatus>("loading");
 	let [shown, setShown] = useState<ReadonlySet<string>>(() => new Set());
+	let [reads, setReads] = useState(0);
 	let current = useRef(state);
 	let commit = useCallback((update: (state: InboxState) => InboxState) => {
 		let next = update(current.current);
@@ -101,6 +107,7 @@ export function useDecisionInbox(enabled: boolean): DecisionInbox {
 			({ cards, refused, unavailable }) => {
 				if (!live.current) return;
 				commit(state => applyWholeRead(state, cards, request.sent, unavailable));
+				setReads(value => value + 1);
 				read.at = Date.now();
 				setStatus("ready");
 				// GitHub's answer can pass, either way: both are asked about again.
@@ -138,6 +145,7 @@ export function useDecisionInbox(enabled: boolean): DecisionInbox {
 				commit(state =>
 					applyDocumentRead(state, channelId, request.sent, result.channelRevision, result.cards)
 				);
+				setReads(value => value + 1);
 			},
 			() => {
 				// Its cards stay as they were until a read succeeds.
@@ -226,10 +234,11 @@ export function useDecisionInbox(enabled: boolean): DecisionInbox {
 		cards,
 		documentChanged,
 		dropRepositories,
+		reads,
 		reload,
 		saved,
 		seen,
 		status,
 		unseen,
-	}), [cards, documentChanged, dropRepositories, reload, saved, seen, status, unseen]);
+	}), [cards, documentChanged, dropRepositories, reads, reload, saved, seen, status, unseen]);
 }

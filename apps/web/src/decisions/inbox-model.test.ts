@@ -10,6 +10,7 @@ import {
 	EMPTY_INBOX,
 	filterCards,
 	historyQuery,
+	historyRequest,
 	inboxCards,
 	inboxView,
 	nextAfter,
@@ -21,6 +22,8 @@ import {
 	withoutCard,
 	withoutRepositories,
 } from "./inbox-model";
+
+import { decisionPath, parseDecisionPath, pastDecisionPath } from "./inbox-path";
 
 import type { DecisionHistoryCard, DecisionInboxCard } from "@chopin/protocol/decision-inbox";
 
@@ -204,6 +207,73 @@ describe("search", () => {
 			({ id, channelId, status: "answered" }) as DecisionHistoryCard;
 		let found = [settled("one"), settled("two"), settled("one"), settled("one", "doc-b")];
 		expect(pastCards(found, [card("two")]).map(cardKey)).toEqual(["doc-a/one", "doc-b/one"]);
+	});
+
+	test("asks for every past decision with nothing typed, else the search as sent", () => {
+		expect(historyRequest("")).toBe("");
+		expect(historyRequest(" \t")).toBe("");
+		expect(historyRequest("  weekly ")).toBe("weekly");
+		expect(historyRequest("a".repeat(201))).toBeUndefined();
+		expect(historyRequest("yes\0no")).toBeUndefined();
+	});
+
+	test("a card answered while the page is open is never in both lists, and is past once read", () => {
+		let settled = (id: string, channelId = "doc-a") =>
+			({ id, channelId, status: "answered" }) as DecisionHistoryCard;
+		let answered = card("answered", { askedAt: minutesAgo(30) });
+		let waiting = card("waiting", { channelId: "doc-b", askedAt: minutesAgo(10) });
+		let first = sendRead(EMPTY_INBOX);
+		let open = applyWholeRead(first.state, [answered, waiting], first.sent);
+		let both = (state: typeof open, found: DecisionHistoryCard[]) => [
+			...inboxCards(state).map(cardKey),
+			...pastCards(found, inboxCards(state)).map(cardKey),
+		];
+		let before = [settled("older")];
+		expect(both(open, before)).toEqual(["doc-b/waiting", "doc-a/answered", "doc-a/older"]);
+
+		// Past decisions read again first, while the open list still holds it: it shows once, open.
+		let refreshed = [settled("answered"), settled("older")];
+		expect(both(open, refreshed)).toEqual(["doc-b/waiting", "doc-a/answered", "doc-a/older"]);
+
+		// Its document read without it, at the answer's revision: it is past, once.
+		let read = sendRead(open, "doc-a");
+		let taken = applyDocumentRead(read.state, "doc-a", read.sent, 2, []);
+		expect(both(taken, refreshed)).toEqual(["doc-b/waiting", "doc-a/answered", "doc-a/older"]);
+		expect(inboxCards(taken).map(cardKey)).toEqual(["doc-b/waiting"]);
+
+		// Saved from this browser: it leaves the open list at once, and is past once read again.
+		let saved = withoutCard(open, cardKey(answered), 2);
+		expect(both(saved, refreshed).filter(key => key === "doc-a/answered")).toHaveLength(1);
+		for (let state of [open, taken, saved]) {
+			for (let found of [before, refreshed]) {
+				let keys = both(state, found);
+				expect(new Set(keys).size).toBe(keys.length);
+			}
+		}
+	});
+});
+
+describe("addresses", () => {
+	test("an open card's and a past card's are told apart, and read back", () => {
+		let value = { channelId: "doc/a", id: "card 1" };
+		expect(decisionPath(value)).toBe("/decisions/doc%2Fa/card%201");
+		expect(pastDecisionPath(value)).toBe("/decisions/past/doc%2Fa/card%201");
+		expect(parseDecisionPath(decisionPath(value))).toEqual({
+			channelId: "doc/a",
+			cardId: "card 1",
+		});
+		expect(parseDecisionPath(pastDecisionPath(value))).toEqual({
+			channelId: "doc/a",
+			cardId: "card 1",
+			past: true,
+		});
+		// A document named "past" keeps its open cards' addresses.
+		expect(parseDecisionPath("/decisions/past/card")).toEqual({
+			channelId: "past",
+			cardId: "card",
+		});
+		expect(parseDecisionPath("/decisions")).toEqual({});
+		expect(parseDecisionPath("/decisions/past/a/b/c")).toBeUndefined();
 	});
 });
 

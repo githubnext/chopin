@@ -426,6 +426,7 @@ export function DocumentsSheet(
 											<DecisionRows
 												cards={filterCards(decisions.cards, decisions.query)}
 												currentKey={decisions.currentKey}
+												currentPastKey={decisions.currentPastKey}
 												history={decisions.history}
 												onOpen={onNavigate}
 												onPages={decisions.onPages}

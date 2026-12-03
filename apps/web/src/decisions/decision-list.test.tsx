@@ -268,8 +268,8 @@ describe("past decisions in a search", () => {
 		expect(shown).toContain("Past decisions Past cadence 3d Weekly score Release plan 2");
 		expect(shown).toContain("Weekly names Discarded score Release plan");
 		expect(shown).toContain("Weekly tokens Expired score Release plan");
-		// Each opens in its document's Decisions view, and says what it is to a screen reader.
-		expect(html).toContain('href="/documents/octo-org/score/release-plan?decision=cadence"');
+		// Each opens in the inbox to read, and says what it is to a screen reader.
+		expect(html).toContain('href="/decisions/past/doc-r/cadence"');
 		expect(html).toContain(
 			'aria-label="Past cadence. Answered: Weekly. score, Release plan. 2 questions"',
 		);
@@ -313,13 +313,45 @@ describe("past decisions in a search", () => {
 		expect(text(over)).not.toContain("No decisions match");
 	});
 
-	test("are searched even with no open decisions, and are not shown without a search", () => {
+	test("are searched even with no open decisions", () => {
 		let shown = text(rows({ cards: [], history: found(settled), query: "weekly" }));
 		expect(shown).not.toContain("No open decisions");
 		expect(shown).not.toContain("match");
 		expect(shown).toContain("Past decisions");
-		let idle = text(rows({ cards: [], history: found(settled) }));
-		expect(idle).toContain("No open decisions");
-		expect(idle).not.toContain("Past decisions");
+	});
+});
+
+describe("past decisions with nothing typed", () => {
+	let settled = [
+		past("cadence", { askedAt: ago(60 * 24 * 3) }),
+		past("names", { status: "cancelled", answer: undefined, title: "Weekly names" }),
+	];
+
+	test("are listed under the open ones, the one on screen current, each opening to read", () => {
+		let html = rows({
+			cards: [card("open", { askedAt: ago(5) })],
+			currentPastKey: "doc-r/names",
+			history: found(settled),
+		});
+		let shown = text(html);
+		expect(shown).toContain("1 open in 1 project");
+		expect(shown.indexOf("Title open")).toBeLessThan(shown.indexOf("Past decisions"));
+		expect(shown).toContain("Past decisions Past cadence 3d Weekly score Release plan");
+		expect(shown).toContain("Weekly names Cancelled score Release plan");
+		expect(html).toContain('href="/decisions/past/doc-r/cadence"');
+		expect(html).toMatch(/aria-current="page"[^>]*data-decision-past="doc-r\/names"/);
+		expect(html.match(/aria-current=/g)).toHaveLength(1);
+	});
+
+	test("follow an empty open list, and say when they are loading or could not be read", () => {
+		let empty = text(rows({ cards: [], history: found(settled) }));
+		expect(empty).toContain("No open decisions");
+		expect(empty.indexOf("No open decisions")).toBeLessThan(empty.indexOf("Past decisions"));
+		let loading = text(rows({ cards: [], history: found([], { status: "loading" }) }));
+		expect(loading).toContain("Loading past decisions…");
+		let failed = text(rows({ cards: [], history: found([], { status: "error" }) }));
+		expect(failed).toContain("Couldn't load past decisions. Try again");
+		// None at all: no section.
+		expect(text(rows({ cards: [], history: found([]) }))).not.toContain("Past decisions");
 	});
 });

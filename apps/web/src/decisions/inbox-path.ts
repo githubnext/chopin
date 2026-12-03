@@ -1,6 +1,9 @@
-/** The inbox's own address: `/decisions`, and `/decisions/<document>/<card>` for one card. */
+/**
+ * The inbox's own address: `/decisions`, `/decisions/<document>/<card>` for one open card, and
+ * `/decisions/past/<document>/<card>` for one settled card, to read.
+ */
 
-export type DecisionRoute = { channelId?: string; cardId?: string };
+export type DecisionRoute = { channelId?: string; cardId?: string; past?: true };
 
 export const DECISIONS_PATH = "/decisions";
 
@@ -13,14 +16,22 @@ export function decisionPath(card: { channelId: string; id: string }): string {
 	return `${DECISIONS_PATH}/${encodeURIComponent(card.channelId)}/${encodeURIComponent(card.id)}`;
 }
 
+/** A settled card's address, where the inbox shows it to read. */
+export function pastDecisionPath(card: { channelId: string; id: string }): string {
+	return `${DECISIONS_PATH}/past/${encodeURIComponent(card.channelId)}/${
+		encodeURIComponent(card.id)
+	}`;
+}
+
 export function parseDecisionPath(pathname: string): DecisionRoute | undefined {
 	if (/^\/decisions\/?$/.test(pathname)) return {};
-	let match = /^\/decisions\/([^/]+)\/([^/]+)\/?$/.exec(pathname);
+	let match = /^\/decisions\/(past\/)?([^/]+)\/([^/]+)\/?$/.exec(pathname);
 	if (!match) return undefined;
 	try {
-		let channelId = decodeURIComponent(match[1]!);
-		let cardId = decodeURIComponent(match[2]!);
-		return channelId && cardId ? { channelId, cardId } : undefined;
+		let channelId = decodeURIComponent(match[2]!);
+		let cardId = decodeURIComponent(match[3]!);
+		if (!channelId || !cardId) return undefined;
+		return match[1] ? { channelId, cardId, past: true } : { channelId, cardId };
 	} catch {
 		return undefined;
 	}

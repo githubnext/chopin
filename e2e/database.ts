@@ -27,7 +27,8 @@ export function registerTestDatabase(port: number, databaseUrl: string): void {
 	ownDatabases.set(port, databaseUrl);
 }
 
-function url(port: number): string {
+/** The database of the server on `port`. */
+export function databaseUrl(port: number): string {
 	let own = ownDatabases.get(port);
 	if (own) return own;
 	let index = port === e2ePort(8792) ? 2 : port === e2ePort(8789) ? 1 : 0;
@@ -35,7 +36,7 @@ function url(port: number): string {
 }
 
 async function sql<T>(port: number, action: (database: SQL) => Promise<T>): Promise<T> {
-	let database = new SQL(url(port));
+	let database = new SQL(databaseUrl(port));
 	try {
 		return await action(database);
 	} finally {

@@ -606,14 +606,14 @@ export function ProjectSidebar(
 			</kbd>
 		</button>
 	);
-	let primaryActions = (
+	// Decisions mode has no actions of its own: its list's search is the field above it, and the
+	// documents' search is still ⌘K.
+	let primaryActions = !decisionsMode && (
 		<div
 			className="project-sidebar-primary-actions"
 			ref={actionsRef}
 		>
-			{decisionsMode
-				? searchButton
-				: archiveMode
+			{archiveMode
 				? (
 					<>
 						<button
@@ -739,6 +739,7 @@ export function ProjectSidebar(
 									<DecisionRows
 										cards={filterCards(decisions.cards, decisions.query)}
 										currentKey={decisions.currentKey}
+										currentPastKey={decisions.currentPastKey}
 										history={decisions.history}
 										onPages={decisions.onPages}
 										onRetry={decisions.onRetry}
