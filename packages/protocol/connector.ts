@@ -21,6 +21,18 @@ export const CONNECTOR_PLANNER_HEADER = "chopin-connector-planner";
  * document its owner chose it for (connector protocol 4).
  */
 export const CONNECTOR_PLANNER_COMMAND_HEADER = "chopin-connector-planner-command";
+/**
+ * `1` when the connector runs a launch Chopin marks `guest` (one whose requester isn't the
+ * machine's owner) apart from its owner: in its own folder, with the requester's credentials alone,
+ * and none of the owner's checkouts, settings or databases. Chopin places no guest launch on a
+ * connection that doesn't say so.
+ */
+export const CONNECTOR_GUESTS_HEADER = "chopin-connector-guests";
+/**
+ * `1` while the connector is draining: it finishes what runs and takes nothing new, so Chopin places
+ * no launch on it.
+ */
+export const CONNECTOR_DRAINING_HEADER = "chopin-connector-draining";
 
 /** A document whose Planner Chopin asks a connector to run, by id and by URL. */
 export type PlannerAssignment = { id: string; url: string };

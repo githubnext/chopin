@@ -53,6 +53,13 @@ export type About = {
 	planner?: boolean;
 	/** It has a Planner command, so it can run the Planner of a document it is chosen for. */
 	plannerCommand?: boolean;
+	/**
+	 * It runs a guest launch (one whose requester isn't the machine's owner) apart from its owner, so
+	 * Chopin may place one there.
+	 */
+	guests?: boolean;
+	/** It is draining: it finishes what runs and takes nothing new. */
+	draining?: boolean;
 	agent?: { name: string; version?: string };
 	/** Whether the connector runs each agent in an NVX microVM, and if not, why. */
 	sandbox?: SandboxReport;
@@ -129,6 +136,14 @@ const SIGNATURE_LENGTH = 43;
 export function serves(connection: Connection, repositoryId: string) {
 	return connection.anyRepository
 		|| connection.checkouts.some(value => value.repositoryId === repositoryId);
+}
+
+/**
+ * Whether a connection may take a guest launch, one whose requester isn't its machine's owner: its
+ * connector said it runs one apart from everything of the owner's, and it isn't draining.
+ */
+export function takesGuests(connection: Connection) {
+	return !!connection.about?.guests && !connection.about.draining;
 }
 
 /** The checkout a connection said it has of a repository, if any. */
@@ -372,10 +387,13 @@ export class Connections {
 	}
 	/**
 	 * Live connections of machines their owners share with teammates, other than `owner`'s, that
-	 * serve a repository: each owner's favorite first, then the most recently heard from.
+	 * serve a repository and take guest launches: each owner's favorite first, then the most
+	 * recently heard from.
 	 */
 	shared(repositoryId: string, owner: string) {
-		return this.list(repositoryId).filter(value => value.shared && value.owner !== owner)
+		return this.list(repositoryId).filter(value =>
+			value.shared && value.owner !== owner && takesGuests(value)
+		)
 			.sort((a, b) =>
 				Number(this.#favorites.get(b.owner) === b.machineId)
 				- Number(this.#favorites.get(a.owner) === a.machineId)
@@ -597,10 +615,13 @@ export class Connections {
 			holding,
 		};
 	}
-	/** How many builds a machine runs at once, as the connection its connector polls on reports. */
+	/**
+	 * How many builds a machine runs at once, as the connection its connector polls on reports; none
+	 * while it drains.
+	 */
 	capacity(machineId: string) {
 		let newest = this.newest(machineId);
-		return newest ? this.slots(newest.id) : 0;
+		return newest && !newest.about?.draining ? this.slots(newest.id) : 0;
 	}
 	/**
 	 * Fit what holds a machine's slots to how many builds it runs at once: past it, the latest
@@ -667,6 +688,7 @@ export class Connections {
 			? []
 			: this.list(repositoryId).filter(value =>
 				value.machineId === machineId && value.owner !== owner && value.shared
+				&& takesGuests(value)
 			);
 	}
 	/** The live connections of the teammate's shared machine `owner` chose for `documentId`. */
@@ -705,7 +727,7 @@ export class Connections {
 		let chosen = this.chosen(documentId, person);
 		return connection.owner === person
 			? chosen === undefined || connection.machineId === chosen
-			: connection.machineId === (chosen ?? this.#favorites.get(person));
+			: connection.machineId === (chosen ?? this.#favorites.get(person)) && takesGuests(connection);
 	}
 	/**
 	 * Whether the stored choices have been read. Until they are, no connection takes anyone's

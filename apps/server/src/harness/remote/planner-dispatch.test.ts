@@ -7,6 +7,8 @@ import {
 } from "../../chat/provider-secrets.test-fixtures";
 import { AGENT_VERSION, LINK_CLOSE } from "@chopin/agent-link";
 import {
+	CONNECTOR_DRAINING_HEADER,
+	CONNECTOR_GUESTS_HEADER,
 	CONNECTOR_PLANNER_COMMAND_HEADER,
 	CONNECTOR_PROTOCOL_HEADER,
 	CONNECTOR_UPDATE_REQUIRED,
@@ -17,6 +19,7 @@ import {
 import { Machines } from "../../auth/machines";
 import {
 	CONNECTOR_PROTOCOLS,
+	guestsRefusedMessage,
 	offlineMessage,
 	PLANNER_IDLE_MS,
 	PLANNER_PATIENCE_MS,
@@ -2839,6 +2842,53 @@ describe("choosing a teammate's shared machine for a document", () => {
 			message: unavailableMessage("build-box"),
 		});
 		expect((await runtime.service.store.get(unavailable.id))?.connectionId).toBeUndefined();
+	});
+
+	it("runs no teammate's work on a shared machine whose chopin can't run it apart from its owner's, or that drains", async () => {
+		let dispatch = await dispatchServer();
+		let { machine, choose, send, channel, runtime } = dispatch;
+		let run = async () => {
+			let id = crypto.randomUUID();
+			await send(`/api/documents/${channel.id}/experiments`, {
+				login: "member",
+				body: { id, brief: "Measure startup" },
+			});
+			let started = await send(`/api/documents/${channel.id}/experiments/${id}/run`, {
+				login: "member",
+				body: {},
+			});
+			return { id, started };
+		};
+		// Its chopin is from before guest launches: it would hand the teammate the owner's checkout.
+		let older = await machine("guest", "U_guest", "build-box", {
+			bare: true,
+			shared: true,
+			headers: { [CONNECTOR_GUESTS_HEADER]: "0" },
+		});
+		let picked = await choose("member", older.id);
+		expect(picked.choice).toBe(older.id);
+		expect(picked.planner).toEqual({ state: "none", login: null, machine: null });
+		expect(await older.poll([])).toEqual({ waiting: true });
+		let refused = await run();
+		expect(refused.started.status).toBe(409);
+		expect(await refused.started.json()).toEqual({
+			error: "machine-unavailable",
+			message: guestsRefusedMessage("build-box", false),
+		});
+		expect((await runtime.service.store.get(refused.id))?.connectionId).toBeUndefined();
+		// A current chopin that is draining takes nothing new either.
+		let draining = await machine("guest", "U_guest", "drain-box", {
+			bare: true,
+			shared: true,
+			headers: { [CONNECTOR_DRAINING_HEADER]: "1" },
+		});
+		expect((await choose("member", draining.id)).planner)
+			.toEqual({ state: "none", login: null, machine: null });
+		expect(await draining.poll([])).toEqual({ waiting: true });
+		expect(await (await run()).started.json()).toEqual({
+			error: "machine-unavailable",
+			message: guestsRefusedMessage("drain-box", true),
+		});
 	});
 
 	it("takes the choice back when its owner stops sharing the machine, and stops its Planner", async () => {
