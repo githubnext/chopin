@@ -472,6 +472,11 @@ export type ChannelSnapshot = {
 	source: string;
 	sourceHash: string;
 	document: Uint8Array;
+	/**
+	 * The sidecar as checkpointed. Where the transcript's rows held it at that revision, PostgreSQL
+	 * keeps it without its transcript, and a load gives it so: it is read only for a document whose
+	 * own sidecar was never saved, which it keeps whole.
+	 */
 	sidecar: JsonValue;
 	createdAt: Date;
 };

@@ -15,7 +15,13 @@ import { PostgresChatQueueStore } from "./chat-queue";
 import { PostgresImageStore } from "./images";
 import { PostgresDecisionAnswerStore } from "./decision-answers";
 import { historyRows, writeHistory } from "./decision-history";
-import { readTranscript, transcriptCore, transcriptRows, writeTranscript } from "./chat-entries";
+import {
+	readTranscript,
+	storedSidecar,
+	transcriptCore,
+	transcriptRows,
+	writeTranscript,
+} from "./chat-entries";
 import { PostgresDecisionInboxStore } from "./decision-inbox";
 import { PostgresDocumentVersionStore } from "./versions";
 import { PostgresMachineStore } from "./machines";
@@ -1096,7 +1102,11 @@ export class PostgresStorage implements StorageAdapter {
 			)
 			VALUES (
 				${input.id},
-				${input.initial ? JSON.stringify(input.initial.sidecar) : "null"}::jsonb,
+				${
+			input.initial
+				? storedSidecar(input.initial.sidecar, transcriptRows(input.initial.sidecar))
+				: "null"
+		}::jsonb,
 				${sidecarUnansweredDecisions(input.initial?.sidecar)},
 				${JSON.stringify(sidecarOpenCards(input.initial?.sidecar))}::text::jsonb,
 				0,
@@ -1716,12 +1726,19 @@ export class PostgresStorage implements StorageAdapter {
 					if (!rows) throw corrupt(`channel ${channelId} has no sidecar state`);
 					// The transcript's rows, where they are true at the channel's revision, stand for the
 					// sidecar's copy, which a lean load then does not read.
-					let transcriptRows = lean && rows.core !== null && rows.revision !== null
+					let current = rows.core !== null && rows.revision !== null
 						&& integer(rows.revision, "transcript revision")
 							=== integer(channelRow.revision, "channel revision");
+					let transcriptRows = lean && current;
 					let sidecar: JsonValue;
 					if (transcriptRows) sidecar = json(rows.core, "channel sidecar core");
-					else {
+					// A whole load reads the transcript from the rows that hold it.
+					else if (current) {
+						sidecar = {
+							...json(rows.core, "channel sidecar core") as Record<string, JsonValue>,
+							transcript: await readTranscript(transaction, channelId),
+						};
+					} else {
 						let [state] = await transaction<{ sidecar: unknown }[]>`
 					SELECT sidecar FROM channel_state WHERE channel_id = ${channelId}
 				`;
@@ -1947,10 +1964,11 @@ export class PostgresStorage implements StorageAdapter {
 				}
 				if (input.sidecar !== undefined) {
 					let cards = input.openCards ?? sidecarOpenCards(input.sidecar);
+					let transcript = transcriptRows(input.sidecar);
 					await transaction`
 					UPDATE channel_state
 					SET
-						sidecar = ${JSON.stringify(input.sidecar)}::jsonb,
+						sidecar = ${storedSidecar(input.sidecar, transcript)}::jsonb,
 						unanswered_decisions = ${sidecarUnansweredDecisions(input.sidecar)},
 						open_cards = ${JSON.stringify(cards)}::text::jsonb,
 						open_cards_revision = ${revision},
@@ -1958,12 +1976,7 @@ export class PostgresStorage implements StorageAdapter {
 					WHERE channel_id = ${input.channelId}
 				`;
 					await writeHistory(transaction, input.channelId, historyRows(input.sidecar));
-					await writeTranscript(
-						transaction,
-						input.channelId,
-						transcriptRows(input.sidecar),
-						revision,
-					);
+					await writeTranscript(transaction, input.channelId, transcript, revision);
 				} else {
 					// The sidecar is as it was: a summary true at the last revision is true at this one.
 					await transaction`
@@ -2012,11 +2025,12 @@ export class PostgresStorage implements StorageAdapter {
 					: undefined;
 				if (sidecar !== undefined) {
 					// The receipt is outside the transcript, so the rows written above stay; only the core moves.
+					let core = transcriptCore(sidecar);
 					await transaction`
 					UPDATE channel_state
 					SET
-						sidecar = ${JSON.stringify(sidecar)}::jsonb,
-						sidecar_core = ${transcriptCore(sidecar) ?? null}::jsonb
+						sidecar = ${core ?? JSON.stringify(sidecar)}::jsonb,
+						sidecar_core = ${core ?? null}::jsonb
 					WHERE channel_id = ${input.channelId}
 				`;
 				}
@@ -2066,7 +2080,12 @@ export class PostgresStorage implements StorageAdapter {
 				) VALUES (
 					${input.channelId}, ${input.generation}, ${input.revision},
 					${input.throughSequence}, ${input.epoch}, ${input.source}, ${input.sourceHash},
-					${input.document}, ${JSON.stringify(input.sidecar)}::jsonb, ${input.createdAt}
+					${input.document}, ${await this.#checkpointSidecar(
+					transaction,
+					input.channelId,
+					input.sidecar,
+					revision,
+				)}::jsonb, ${input.createdAt}
 				)
 				ON CONFLICT (channel_id) DO UPDATE SET
 					generation = EXCLUDED.generation,
@@ -2086,6 +2105,25 @@ export class PostgresStorage implements StorageAdapter {
 			}));
 	}
 
+	/**
+	 * A checkpoint's copy of a sidecar: less its transcript where the rows hold it at the revision
+	 * checkpointed. It is read only for a document whose own sidecar was never saved.
+	 */
+	async #checkpointSidecar(
+		transaction: TransactionSQL,
+		channelId: string,
+		sidecar: JsonValue,
+		revision: number,
+	): Promise<string> {
+		let [row] = await transaction<{ revision: Integer | null; held: boolean }[]>`
+			SELECT transcript_revision AS revision, sidecar_core IS NOT NULL AS held
+			FROM channel_state WHERE channel_id = ${channelId}
+		`;
+		let current = !!row?.held && row.revision !== null
+			&& integer(row.revision, "transcript revision") === revision;
+		return (current ? transcriptCore(sidecar) : undefined) ?? JSON.stringify(sidecar);
+	}
+
 	#dropChildConversations(lease: Lease): Promise<{ cleared: string[]; kept: string[] }> {
 		return this.#run("drop child conversations", () =>
 			this.#sql.begin(async transaction => {
@@ -2097,6 +2135,7 @@ export class PostgresStorage implements StorageAdapter {
 						checkpointed: unknown;
 						revision: Integer;
 						transcriptRevision: Integer | null;
+						held: boolean;
 					}[]
 				>`
 					SELECT
@@ -2104,7 +2143,8 @@ export class PostgresStorage implements StorageAdapter {
 						channel_state.sidecar AS current,
 						channel_snapshots.sidecar AS checkpointed,
 						channels.revision,
-						channel_state.transcript_revision AS "transcriptRevision"
+						channel_state.transcript_revision AS "transcriptRevision",
+						channel_state.sidecar_core IS NOT NULL AS held
 					FROM channel_state
 					JOIN channels ON channels.id = channel_state.channel_id
 					LEFT JOIN channel_snapshots
@@ -2116,7 +2156,17 @@ export class PostgresStorage implements StorageAdapter {
 				let cleared: string[] = [];
 				let kept: string[] = [];
 				for (let row of rows) {
-					let current = childSidecarWithoutConversation(row.current);
+					let revision = integer(row.revision, "channel revision");
+					let rowsCurrent = row.held && row.transcriptRevision !== null
+						&& integer(row.transcriptRevision, "transcript revision") === revision;
+					// Where the rows hold the transcript, the sidecar is read whole with them.
+					let whole = rowsCurrent && row.current !== null
+						? {
+							...json(row.current, "channel sidecar") as Record<string, JsonValue>,
+							transcript: await readTranscript(transaction, row.channelId),
+						}
+						: row.current;
+					let current = childSidecarWithoutConversation(whole);
 					let checkpointed = childSidecarWithoutConversation(row.checkpointed);
 					if (current === "kept" || checkpointed === "kept") {
 						kept.push(row.channelId);
@@ -2124,18 +2174,16 @@ export class PostgresStorage implements StorageAdapter {
 					}
 					if (current === "unchanged" && checkpointed === "unchanged") continue;
 					if (current !== "unchanged") {
+						// Rows true at the document's revision stay so; rows behind it stay behind, and the
+						// sidecar then keeps its transcript.
+						let transcript = rowsCurrent ? transcriptRows(current) : undefined;
 						await transaction`
 							UPDATE channel_state
-							SET sidecar = ${JSON.stringify(current)}::jsonb
+							SET sidecar = ${storedSidecar(current, transcript)}::jsonb
 							WHERE channel_id = ${row.channelId}
 						`;
-						// Rows true at the document's revision stay so; rows behind it stay behind.
-						let revision = integer(row.revision, "channel revision");
-						if (
-							row.transcriptRevision !== null
-							&& integer(row.transcriptRevision, "transcript revision") === revision
-						) {
-							await writeTranscript(transaction, row.channelId, transcriptRows(current), revision);
+						if (rowsCurrent) {
+							await writeTranscript(transaction, row.channelId, transcript, revision);
 						}
 					}
 					if (checkpointed !== "unchanged") {
@@ -2196,10 +2244,11 @@ export class PostgresStorage implements StorageAdapter {
 					INSERT INTO channel_operations (channel_id, operation_id, sequence, revision)
 					VALUES (${input.channelId}, ${input.operationId}, ${sequence}, ${revision})
 				`;
+				let transcript = transcriptRows(input.sidecar);
 				await transaction`
 					UPDATE channel_state
 					SET
-						sidecar = ${JSON.stringify(input.sidecar)}::jsonb,
+						sidecar = ${storedSidecar(input.sidecar, transcript)}::jsonb,
 						unanswered_decisions = ${sidecarUnansweredDecisions(input.sidecar)},
 						open_cards = ${
 					JSON.stringify(input.openCards ?? sidecarOpenCards(input.sidecar))
@@ -2209,12 +2258,7 @@ export class PostgresStorage implements StorageAdapter {
 					WHERE channel_id = ${input.channelId}
 				`;
 				await writeHistory(transaction, input.channelId, historyRows(input.sidecar));
-				await writeTranscript(
-					transaction,
-					input.channelId,
-					transcriptRows(input.sidecar),
-					revision,
-				);
+				await writeTranscript(transaction, input.channelId, transcript, revision);
 				await transaction`
 					INSERT INTO channel_snapshots (
 						channel_id, generation, revision, through_sequence, epoch, source,
@@ -2222,7 +2266,7 @@ export class PostgresStorage implements StorageAdapter {
 					) VALUES (
 						${input.channelId}, ${input.generation}, ${revision}, ${sequence},
 						${input.epoch}, ${input.source}, ${input.sourceHash}, ${input.document},
-						${JSON.stringify(input.sidecar)}::jsonb, ${input.now}
+						${storedSidecar(input.sidecar, transcript)}::jsonb, ${input.now}
 					)
 					ON CONFLICT (channel_id) DO UPDATE SET
 						generation = EXCLUDED.generation,

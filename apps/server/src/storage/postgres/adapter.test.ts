@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { documentSlug } from "../../channels/slug";
 import { storageContract } from "../contract";
 import { ResearchProjectionConflict } from "../model";
+import type { JsonValue } from "../model";
 import { contractId, testLease, userAndChannel } from "../contract-support";
 import { PostgresStorage } from "./adapter";
 import { PostgresPlannerModelChoiceStore } from "./planner-model-choices";
@@ -45,6 +46,11 @@ async function rollbackPast062(): Promise<string> {
 	let block = /```sql\n([\s\S]*?)```/.exec(section);
 	if (!block) throw new Error("docs/storage.md gives no SQL to roll back past migration 062");
 	return block[1]!;
+}
+
+/** A Chat message of mona's, as a transcript keeps it. */
+function said(id: string, text = id) {
+	return { id, author: { kind: "member", handle: "mona" }, text, ts: 1 };
 }
 
 /** A database of its own, for a test that changes its schema, dropped after `run`. */
@@ -472,58 +478,176 @@ if (url) {
 		}
 	});
 
-	it("rolls back past 062 as the docs say, losing nothing, and migrates forward again", async () => {
+	it("rolls back past 062 as the docs say, putting back each transcript and replacing nothing newer", async () => {
 		await ownDatabase(async own => {
 			let storage = new PostgresStorage(own);
 			// One connection, as an operator's session is: the SQL runs its own transaction.
 			let sql = new SQL({ url: own, max: 1 });
 			try {
 				await storage.migrate();
-				let { channelId, lease } = await userAndChannel(storage);
+				let { userId, repositoryId, channelId, lease } = await userAndChannel(storage);
+				let another = async (title: string) =>
+					(await storage.channels.create({
+						id: crypto.randomUUID(),
+						repositoryId,
+						repositoryOwner: "octo-org",
+						repositoryName: "score",
+						title,
+						createdBy: userId,
+						now: new Date("2026-01-06T03:04:05.000Z"),
+					})).id;
+				let save = (id: string, sidecar: JsonValue) =>
+					storage.collaboration.commit({
+						channelId: id,
+						lease,
+						expectedRevision: 0,
+						operationId: contractId("rollback"),
+						epoch: "epoch-rollback",
+						sidecar,
+						events: [],
+						now: new Date("2026-01-06T03:04:05.000Z"),
+					});
 				let odd = "a\u0000b\uD800c";
-				let sidecar = {
+				// Saved here, its strings odd; one that is only a Chat; one an earlier release wrote to
+				// since, so its rows are behind; and one whose entries share an id.
+				let saved = { version: 1, plannerTitle: odd, transcript: [said("m1", odd), said("m2")] };
+				let chatOnly = { transcript: [said("c1")] };
+				let newer = {
 					version: 1,
-					plannerTitle: odd,
-					transcript: [
-						{ id: "m1", author: { kind: "member", handle: "mona" }, text: odd, ts: 1 },
-						{ id: "m2", author: { kind: "member", handle: "mona" }, text: "two", ts: 2 },
-					],
+					transcript: [said("n1"), said("n2", "said under the earlier release")],
 				};
-				await storage.collaboration.commit({
-					channelId,
-					lease,
-					expectedRevision: 0,
-					operationId: contractId("rollback"),
-					epoch: "epoch-rollback",
-					sidecar,
-					events: [],
-					now: new Date("2026-01-06T03:04:05.000Z"),
-				});
+				let shared = { version: 1, transcript: [said("same", "one"), said("same", "two")] };
+				let ids = {
+					saved: channelId,
+					chatOnly: await another("Chat only"),
+					newer: await another("Newer"),
+					shared: await another("Shared ids"),
+				};
+				await save(ids.saved, saved);
+				await save(ids.chatOnly, chatOnly);
+				await save(ids.newer, { version: 1, transcript: [said("n1")] });
+				await save(ids.shared, shared);
+				await sql`
+					UPDATE channel_state SET sidecar = ${JSON.stringify(newer)}::jsonb
+					WHERE channel_id = ${ids.newer}
+				`;
+				await sql`UPDATE channels SET revision = revision + 1 WHERE id = ${ids.newer}`;
 				await storage.leases.release(lease);
 				await storage.close();
 
 				await sql.unsafe(await rollbackPast062());
 				// What a release before 062 reads: the sidecar alone, whole.
-				let [row] = await sql<{ sidecar: string }[]>`
-					SELECT sidecar #>> '{}' AS sidecar FROM channel_state WHERE channel_id = ${channelId}
-				`;
-				expect(JSON.parse(row!.sidecar)).toEqual(sidecar);
+				let read = async (id: string) => {
+					let [row] = await sql<{ sidecar: string }[]>`
+						SELECT sidecar #>> '{}' AS sidecar FROM channel_state WHERE channel_id = ${id}
+					`;
+					return JSON.parse(row!.sidecar) as unknown;
+				};
+				expect(await read(ids.saved)).toEqual(saved);
+				expect(await read(ids.chatOnly)).toEqual(chatOnly);
+				expect(await read(ids.newer)).toEqual(newer);
+				expect(await read(ids.shared)).toEqual(shared);
 				let [left] = await sql<{ count: number }[]>`
 					SELECT count(*)::int AS count FROM chopin_migrations WHERE id = '062_chat_entries'
 				`;
 				expect(left!.count).toBe(0);
 
-				// Forward again: 062 runs again, and the document is read from its sidecar.
+				// Forward again: 062 runs again, and each document is read from its sidecar.
 				storage = new PostgresStorage(own);
 				await storage.migrate();
-				let lean = await storage.collaboration.load(channelId, new Date(), true);
+				let lean = await storage.collaboration.load(ids.saved, new Date(), true);
 				expect(lean?.transcriptRows).toBeUndefined();
-				expect(lean?.sidecar).toEqual(sidecar);
+				expect(lean?.sidecar).toEqual(saved);
 			} finally {
 				await storage.close();
 				await sql.close();
 			}
 		});
+	});
+
+	it("keeps a sidecar without its transcript, which a whole load reads from the rows", async () => {
+		let storage = new PostgresStorage(url);
+		await storage.migrate();
+		let sql = new SQL(url);
+		try {
+			let { channelId, lease } = await userAndChannel(storage);
+			let sidecar = { version: 1, questions: [], transcript: ["a", "b", "c"].map(id => said(id)) };
+			await storage.collaboration.commit({
+				channelId,
+				lease,
+				expectedRevision: 0,
+				operationId: contractId("rows"),
+				epoch: "epoch-rows",
+				sidecar,
+				events: [],
+				now: new Date("2026-01-06T03:04:05.000Z"),
+			});
+			let [kept] = await sql<{ text: string }[]>`
+				SELECT sidecar #>> '{}' AS text FROM channel_state WHERE channel_id = ${channelId}
+			`;
+			expect(JSON.parse(kept!.text)).toEqual({ version: 1, questions: [] });
+			expect((await storage.collaboration.load(channelId, new Date()))!.sidecar).toEqual(sidecar);
+			// A checkpoint at that revision keeps its copy without the transcript as well.
+			await storage.collaboration.checkpoint({
+				channelId,
+				lease,
+				expectedRevision: 1,
+				generation: contractId("generation"),
+				revision: 1,
+				throughSequence: 1,
+				epoch: "epoch-rows",
+				source: "# Plan\n",
+				sourceHash: "hash-1",
+				document: new Uint8Array([2, 3]),
+				sidecar,
+				createdAt: new Date("2026-01-06T03:05:05.000Z"),
+			});
+			let [checkpointed] = await sql<{ text: string }[]>`
+				SELECT sidecar #>> '{}' AS text FROM channel_snapshots WHERE channel_id = ${channelId}
+			`;
+			expect(JSON.parse(checkpointed!.text)).toEqual({ version: 1, questions: [] });
+		} finally {
+			await sql.close();
+			await storage.close();
+		}
+	});
+
+	it("clears a child's old Chat that its sidecar keeps itself, its entries sharing an id", async () => {
+		let storage = new PostgresStorage(url);
+		await storage.migrate();
+		try {
+			let { userId, channelId, repositoryId, lease } = await userAndChannel(storage);
+			let entries = ["one", "two"].map(text => ({
+				id: "same",
+				author: { kind: "member", handle: "mona" },
+				text,
+				ts: 1,
+			}));
+			let child = await storage.channels.create({
+				id: crypto.randomUUID(),
+				repositoryId,
+				repositoryOwner: "octo-org",
+				repositoryName: "score",
+				title: `Child ${contractId("child")}`,
+				createdBy: userId,
+				parentChannelId: channelId,
+				now: new Date("2026-01-06T03:04:05.000Z"),
+				initial: {
+					generation: contractId("generation"),
+					epoch: contractId("epoch"),
+					source: "# Child\n",
+					sourceHash: "sha256:child",
+					document: new Uint8Array([1]),
+					sidecar: { version: 1, questions: [], transcript: entries },
+				},
+			});
+			let dropped = await storage.collaboration.dropChildConversations(lease);
+			expect(dropped.cleared).toContain(child.id);
+			let loaded = await storage.collaboration.load(child.id, new Date());
+			expect((loaded!.sidecar as { transcript: unknown[] }).transcript).toEqual([]);
+		} finally {
+			await storage.close();
+		}
 	});
 
 	it("writes a message as the rows that changed, not the whole transcript", async () => {
