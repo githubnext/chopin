@@ -352,6 +352,35 @@ describe("a machine's database login on the connector", () => {
 		expect(savedMachineStore(directory)).toBeUndefined();
 	});
 
+	test("a pool machine's answer is the database server alone: no login of its own is saved or ever given to a launch", async () => {
+		let directory = folder();
+		// A login an earlier pairing left goes.
+		saveMachineStore(directory, LOGIN);
+		let ready = await provideMachineStore({
+			url: "https://chopin.example",
+			token: "chopin_m_token",
+			directory,
+			install: fakeInstall,
+			ask: async () => ({ url: LOGIN.url, repositoriesOnly: true as const }),
+		});
+		if (ready.state !== "ready") throw new Error(`Not ready: ${JSON.stringify(ready)}`);
+		expect(ready.store.repositoriesOnly).toBe(true);
+		expect(ready.store.host).toBe("db.example.com:5432");
+		expect(ready.store.secrets()).toEqual([]);
+		expect(savedMachineStore(directory)).toBeUndefined();
+		expect(storeReport(ready)).toEqual({
+			failed: false,
+			line:
+				"Agents here keep their sessions in their repository's database at db.example.com:5432.",
+		});
+		let atomic = join(folder(), "launch.agent", "atomic");
+		// A launch whose repository's login Chopin doesn't give gets no machine login in its place.
+		expect(await launchStore(ready.store, { run: "a" }, atomic, { ask: async () => undefined }))
+			.toBeUndefined();
+		expect(() => ready.store.write(atomic)).toThrow("no database login of its own");
+		expect(existsSync(join(atomic, "storage-password"))).toBe(false);
+	});
+
 	test("says plainly why it couldn't, and never fails the pairing", async () => {
 		let directory = folder();
 		let refused = await provideMachineStore({

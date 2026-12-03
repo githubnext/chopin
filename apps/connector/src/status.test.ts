@@ -119,6 +119,13 @@ test("status reports a paired machine Chopin accepts, its connectors, a stale lo
 			{ pid: gone.pid, checkout: "/work/old", running: false, service: false },
 			{ pid: process.pid, checkout: "/work/reused", running: false, service: false },
 		],
+		pool: false,
+		draining: false,
+		// Its OS and architecture, as chopin names them, where nothing else was given.
+		capabilities: [
+			`os:${process.platform === "win32" ? "windows" : "linux"}`,
+			`arch:${process.arch}`,
+		],
 		service: {
 			state: "not-installed",
 			manager: "systemd",
@@ -156,6 +163,52 @@ test("status reports a paired machine Chopin accepts, its connectors, a stale lo
 		`Base dir:   ${directory}`,
 	]);
 	expect(text.join("\n")).not.toContain(TOKEN);
+});
+
+test("status says a pool machine's connector drains, and what it still runs, and the capabilities it reports", async () => {
+	let { directory, host } = await machine();
+	let lock = `${"e".repeat(64)}`;
+	await writeFile(
+		join(directory, `${lock}.lock`),
+		JSON.stringify({ pid: process.pid, checkouts: {}, pool: true }),
+	);
+	let since = Date.now() - 2 * 60_000;
+	await writeFile(
+		join(directory, `${lock}.draining.json`),
+		JSON.stringify({ since, runs: 1, planners: 2 }),
+	);
+	await writeFile(
+		join(directory, "config.json"),
+		JSON.stringify({
+			connect: {
+				server: "https://x",
+				command: ["agent"],
+				planners: [],
+				plannerCommand: [],
+				pool: true,
+				capabilities: ["tool:verus"],
+			},
+		}),
+	);
+	let report = await collectStatus({ directory, server: "https://x", source: "config", host });
+	expect(report.pool).toBe(true);
+	expect(report.draining).toBe(true);
+	expect(report.capabilities).toEqual([
+		`os:${process.platform === "win32" ? "windows" : "linux"}`,
+		`arch:${process.arch}`,
+		"tool:verus",
+	]);
+	expect(report.connectors[0]).toMatchObject({
+		pool: true,
+		draining: { since: new Date(since).toISOString(), runs: 1, planners: 2 },
+	});
+	let text = formatStatus(report);
+	expect(text).toContain(
+		"              A pool machine: it runs the work Chopin places here, for anyone it lets in",
+	);
+	expect(text).toContain(
+		"              Draining since 2 min ago: it starts nothing new; 1 run and 2 Planners still running",
+	);
 });
 
 test("status shows each repository's spare Planner under its connector, and a spare's slot under the document it became the worktree of", async () => {

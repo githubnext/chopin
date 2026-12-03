@@ -26,6 +26,9 @@ type Api = Awaited<ReturnType<typeof remote>>;
 export type Link = Pick<Api, "call">;
 export type WorkKind = "experiment" | "implementation";
 
+/** How often a machine that starts no new Planner (it drains) asks Chopin again about its Planners. */
+const PAUSED_POLL_MS = 5_000;
+
 /** Retries announced one by one; after these the connector stays quiet until it reconnects. */
 const ANNOUNCED = 3;
 
@@ -191,6 +194,11 @@ export async function serveWork(options: {
 	limits?: (saved: ResourceLimits) => boolean;
 	/** How many builds may run at once now; one if not said. */
 	builds?: () => number;
+	/**
+	 * Whether the machine drains (`chopin service drain`): what runs goes on, and nothing more is
+	 * claimed; work Chopin still offers is left for it to place elsewhere.
+	 */
+	draining?: () => boolean;
 }) {
 	let { signal, output } = options;
 	let classify = options.classify ?? classifyConnectorError;
@@ -360,6 +368,7 @@ export async function serveWork(options: {
 				start: (kind, claim) => start(link, kind, claim),
 				room,
 				busy: () => running.size > 0,
+				draining: options.draining ?? (() => false),
 				reconnected,
 				pause,
 				ending: () => !!failed,
@@ -445,6 +454,11 @@ export type Planners = {
 	assign(planners: PlannerAssignment[], stopped?: Record<string, string>, retry?: string[]): void;
 	/** Chopin answered a poll that named `asked` without a change, so it wants exactly those. */
 	unchanged?(asked: string[]): void;
+	/**
+	 * Whether it starts no new Planner now, as a machine that drains: a Chopin that still names one
+	 * is asked again only every few seconds, rather than at once, as it answers.
+	 */
+	paused?(): boolean;
 };
 
 /**
@@ -458,6 +472,8 @@ async function serveBoth(
 		room: () => boolean;
 		/** Whether any run is going. */
 		busy: () => boolean;
+		/** Whether the machine drains, and claims nothing more. */
+		draining: () => boolean;
 		reconnected: (signal: AbortSignal) => Promise<void>;
 		pause: (ms: number, signal: AbortSignal) => Promise<void>;
 		/** Whether a run failed so serving ends, which both polls look at before each next step. */
@@ -486,6 +502,7 @@ async function serveBoth(
 		start: options.start,
 		room: options.room,
 		busy: options.busy,
+		draining: options.draining,
 		reconnected: options.reconnected,
 		pause: options.pause,
 		ending: options.ending,
@@ -561,6 +578,7 @@ async function pollPlanners(
 				? answer.retry.filter((id): id is string => typeof id === "string")
 				: undefined;
 			planners.assign(answer.planners, stopped, retry);
+			if (planners.paused?.()) await delay(PAUSED_POLL_MS, signal);
 		} else planners.unchanged?.(asked);
 	}
 }
@@ -609,6 +627,7 @@ async function serve(
 		start: (kind: WorkKind, claim: unknown) => void;
 		room: () => boolean;
 		busy: () => boolean;
+		draining: () => boolean;
 		reconnected: (signal: AbortSignal) => Promise<void>;
 		pause: (ms: number, signal: AbortSignal) => Promise<void>;
 		ending: () => boolean;
@@ -653,7 +672,8 @@ async function serve(
 			return;
 		}
 		if (options.ending()) return;
-		if (kind === "implementation" ? !options.room() : options.busy()) {
+		// A machine that drains claims nothing more; Chopin places the work elsewhere.
+		if (options.draining() || (kind === "implementation" ? !options.room() : options.busy())) {
 			await wait();
 			return;
 		}

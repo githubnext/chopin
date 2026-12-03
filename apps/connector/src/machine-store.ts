@@ -278,13 +278,15 @@ function hostOf(url: string) {
 /**
  * This machine's login to its own database, and the adapter its agents reach a database with.
  * With `chopin`, each managed launch asks Chopin for a login of its own to its repository's
- * database instead (`launchStore`), on the same server.
+ * database instead (`launchStore`), on the same server. A pool machine has no login of its own
+ * (`repositoriesOnly`): only the server, where its launches ask theirs, so none is ever written.
  */
 export class AgentStore implements SessionStore {
 	constructor(
 		readonly login: MachineStoreLogin,
 		readonly adapter: string,
 		readonly chopin?: { url: string; machine: string },
+		readonly repositoriesOnly = false,
 	) {}
 
 	get host(): string {
@@ -292,11 +294,12 @@ export class AgentStore implements SessionStore {
 	}
 
 	write(atomicDirectory: string) {
+		if (this.repositoriesOnly) throw new Error("This machine has no database login of its own.");
 		writeStore(atomicDirectory, this.adapter, this.login);
 	}
 
 	secrets() {
-		return [this.login.password];
+		return this.login.password ? [this.login.password] : [];
 	}
 }
 
@@ -535,7 +538,7 @@ export async function launchStore(
 	} = {},
 ): Promise<SessionStore | undefined> {
 	/** What it has where Chopin keeps no repository databases: the machine's, but never a guest's. */
-	let machineOwn = options.guest ? undefined : store;
+	let machineOwn = options.guest || store?.repositoriesOnly ? undefined : store;
 	if (!store?.chopin) return machineOwn;
 	let ask = options.ask ?? repositoryStoreLogin;
 	let login: RepositoryStoreLogin | undefined;
@@ -642,8 +645,15 @@ export async function provideMachineStore(options: {
 	let ask = options.ask ?? machineStoreLogin;
 	let login: MachineStoreLogin | undefined;
 	let saved = false;
+	let repositoriesOnly = false;
 	try {
-		login = await ask(options.url, options.token, options.signal);
+		let answer = await ask(options.url, options.token, options.signal);
+		if (answer && "repositoriesOnly" in answer) {
+			// A pool machine's: no login of its own to save, only the server its launches ask theirs on.
+			forgetMachineStore(options.directory);
+			repositoriesOnly = true;
+			login = { url: answer.url, password: "" };
+		} else login = answer;
 	} catch (error) {
 		if (error instanceof ConnectorError && error.code === "machine-store-unavailable") {
 			return { state: "failed", reason: error.said ?? "Chopin couldn't make it" };
@@ -669,11 +679,16 @@ export async function provideMachineStore(options: {
 		return { state: "off" };
 	}
 	try {
-		if (!saved) saveMachineStore(options.directory, login);
+		if (!saved && !repositoriesOnly) saveMachineStore(options.directory, login);
 		let adapter = await storeAdapter(options.directory, options.install, options.signal);
 		return {
 			state: "ready",
-			store: new AgentStore(login, adapter, { url: options.url, machine: options.token }),
+			store: new AgentStore(
+				login,
+				adapter,
+				{ url: options.url, machine: options.token },
+				repositoriesOnly,
+			),
 			...saved ? { saved: true } : {},
 		};
 	} catch (error) {
@@ -690,6 +705,13 @@ export function storeReport(
 	outcome: MachineStoreOutcome,
 ): { line: string; failed: boolean } | undefined {
 	if (outcome.state === "off") return undefined;
+	if (outcome.state === "ready" && outcome.store.repositoriesOnly) {
+		return {
+			failed: false,
+			line:
+				`Agents here keep their sessions in their repository's database at ${outcome.store.host}.`,
+		};
+	}
 	if (outcome.state === "ready") {
 		return {
 			failed: false,

@@ -121,10 +121,16 @@ type Options = {
 	/** The `--env` variables connect saved, for the agent. */
 	env?: Record<string, string>;
 	/**
-	 * What a guest launch's agent gets of `env`: the built-in agent's own variables, none of the
-	 * owner's, which may hold their keys (see `guests.ts`).
+	 * What a guest launch's agent gets of `env` on a machine a person owns: the built-in agent's own
+	 * variables, none of the owner's, which may hold their keys (see `guests.ts`). A pool machine's
+	 * `env` is its operator's, the same for every launch, and holds no secret.
 	 */
 	agentEnv?: Record<string, string>;
+	/**
+	 * The machine is a pool machine, which the server owns: every run on it is a guest launch,
+	 * whatever its claim says.
+	 */
+	pool?: boolean;
 	/** The machine token, to ask Chopin for the GitHub token every run needs. */
 	machine?: string;
 	/**
@@ -235,7 +241,7 @@ export async function runWork(
 	 * ends, and nothing of what it is about or what its agent said in this terminal, the machine's log
 	 * or the run's journal: only what it is, by id, and how it ended, in Chopin's words.
 	 */
-	let guest: GuestFolder | undefined = claim.guest === true
+	let guest: GuestFolder | undefined = options.pool || claim.guest === true
 		? guestFolder(options.directory, runAttempt(input.id, implementation ? 1 : claim.generation))
 		: undefined;
 	/** What the terminal calls the run: its document, or its prototype's passage or brief. */
@@ -659,7 +665,7 @@ export async function runWork(
 			env: {
 				// A guest launch gets none of an owner's `--env`, which they chose for their own agents.
 				...(agentHome
-					? managedEnvironment({}, guest ? options.agentEnv : options.env)
+					? managedEnvironment({}, guest && !options.pool ? options.agentEnv : options.env)
 					: withoutGitHub(options.env ?? {})),
 				...agentAi,
 				...(github ? githubEnvironment(github, repository) : {}),

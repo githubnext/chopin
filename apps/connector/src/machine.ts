@@ -8,6 +8,7 @@ import {
 	CONNECTOR_PLANNER_COMMAND_HEADER,
 	CONNECTOR_PLANNER_HEADER,
 	CONNECTOR_PLATFORM_HEADER,
+	CONNECTOR_POOL_HEADER,
 	CONNECTOR_SANDBOX_FIX_HEADER,
 	CONNECTOR_SANDBOX_HEADER,
 	CONNECTOR_SANDBOX_HYPERVISOR_HEADER,
@@ -54,9 +55,36 @@ const MESSAGES: Record<string, string> = {
 	"pairing-account-forbidden": "The account that made the pairing key isn't allowed to use this "
 		+ "Chopin any more. Ask whoever runs it to let your GitHub account or organization in, then "
 		+ "copy a new command from Machines → Add a machine.",
+	"pool-key-invalid": "Chopin refused the pool pairing key: it was used, expired, or made for "
+		+ "another label. Have an operator of this Chopin make a new one for this machine's label, "
+		+ "then run this command again with it in CHOPIN_POOL_KEY.",
+	"pool-disabled": "This Chopin has no pool machines: it has no operators.",
 };
 
 const PAIRING_KEY = /^chopin_k_[A-Za-z0-9_-]{43}$/;
+const POOL_KEY = /^chopin_pk_[A-Za-z0-9_-]{43}$/;
+
+/**
+ * The pool pairing key from CHOPIN_POOL_KEY, which pairs a pool machine once (`--pool`), then cleared
+ * so no process this one starts inherits it. It is never taken from the command line, where other
+ * users of the machine could read it, and never saved. Something that isn't one is refused before
+ * Chopin is asked.
+ */
+export function poolKey(): string {
+	let key = process.env.CHOPIN_POOL_KEY || undefined;
+	delete process.env.CHOPIN_POOL_KEY;
+	if (key === undefined) {
+		throw new Error(
+			"--pool pairs this machine into Chopin's pool with a pool pairing key in CHOPIN_POOL_KEY, "
+				+ "which isn't set. Have an operator of this Chopin make one for this machine's label, "
+				+ "then run this command again with it there.",
+		);
+	}
+	if (!POOL_KEY.test(key)) {
+		throw new Error("CHOPIN_POOL_KEY isn't a pool pairing key, which starts chopin_pk_.");
+	}
+	return key;
+}
 
 /**
  * The pairing key from `--key`, else CHOPIN_PAIRING_KEY, which is then cleared so no process this
@@ -255,6 +283,8 @@ export async function pair(options: {
 	output: Output;
 	signal: AbortSignal;
 	key?: string;
+	/** A pool pairing key: this machine joins the server's pool, which owns it, at once (no browser). */
+	pool?: string;
 }) {
 	try {
 		return await pairOnce(options);
@@ -282,7 +312,16 @@ function pairingFailure(error: unknown, url: string) {
 
 async function pairOnce(options: Parameters<typeof pair>[0]) {
 	let token: string | undefined;
-	if (options.key) {
+	if (options.pool) {
+		let paired = await post(
+			options.url + "/api/connector/pairings",
+			{ label: options.label, pool: true, key: options.pool },
+			undefined,
+			options.signal,
+		);
+		if (typeof paired.token !== "string") throw new Error("Missing machine token.");
+		token = paired.token;
+	} else if (options.key) {
 		let paired = await post(
 			options.url + "/api/connector/pairings",
 			{ label: options.label, key: options.key },
@@ -332,6 +371,8 @@ export type About = {
 	/** Its agents run in NVX microVMs, on which hypervisor; or why they can't, and the fix. */
 	sandbox?: SandboxReport;
 	storeProblem?: string;
+	/** It is a pool machine, which the server owns (see `CONNECTOR_POOL_HEADER`). */
+	pool?: boolean;
 };
 
 /** `about` and this machine's hostname and platform, as headers; a value headers can't carry goes. */
@@ -342,6 +383,7 @@ function aboutHeaders(about: About): Record<string, string> {
 		...(about.service ? { [CONNECTOR_SERVICE_HEADER]: "1" } : {}),
 		...(about.planner ? { [CONNECTOR_PLANNER_HEADER]: "1" } : {}),
 		...(about.plannerCommand ? { [CONNECTOR_PLANNER_COMMAND_HEADER]: "1" } : {}),
+		...(about.pool ? { [CONNECTOR_POOL_HEADER]: "1" } : {}),
 		[CONNECTOR_AGENT_HEADER]: about.agent?.name,
 		[CONNECTOR_AGENT_VERSION_HEADER]: about.agent?.version,
 		[CONNECTOR_SANDBOX_HEADER]: about.sandbox?.engine,
@@ -694,7 +736,7 @@ export async function machineStoreLogin(
 	url: string,
 	token: string,
 	signal?: AbortSignal,
-): Promise<MachineStoreLogin | undefined> {
+): Promise<MachineStoreAnswer | undefined> {
 	let value: Record<string, unknown>;
 	try {
 		value = await post(url + "/api/connector/machine-store", {}, token, signal);
@@ -704,11 +746,22 @@ export async function machineStoreLogin(
 		}
 		throw error;
 	}
+	// A pool machine's: the database server alone, where its launches ask logins of their own.
+	if (value.repositoriesOnly === true && passwordlessStoreUrl(value.url)) {
+		return { url: value.url, repositoriesOnly: true };
+	}
 	if (!passwordlessStoreUrl(value.url) || typeof value.password !== "string" || !value.password) {
 		throw new Error(UNUSABLE_STORE_LOGIN);
 	}
 	return { url: value.url, password: value.password };
 }
+
+/**
+ * What Chopin answers a machine about its database for agent sessions: a login of the machine's own,
+ * or, for a pool machine, which has none, the database server alone (`repositoriesOnly`), where
+ * each launch asks a login of its own to its repository's database.
+ */
+export type MachineStoreAnswer = MachineStoreLogin | { url: string; repositoriesOnly: true };
 
 /**
  * What a launch shows Chopin for its login to its repository's database: its Planner credential

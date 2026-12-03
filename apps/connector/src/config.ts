@@ -44,6 +44,13 @@ export type ConnectSettings = {
 	installFrom?: string;
 	/** `--no-planner-spare`: false, and no spare Planners start; absent runs them. */
 	plannerSpare?: false;
+	/**
+	 * `--pool`: a pool machine, which the server owns and shares with every person it admits. Every
+	 * launch on it is a guest launch (see `guests.ts`).
+	 */
+	pool?: true;
+	/** `--capability`: what the machine has that a launch may need, beside its OS and architecture. */
+	capabilities?: string[];
 };
 
 /**

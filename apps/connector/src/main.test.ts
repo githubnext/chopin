@@ -7,7 +7,9 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import {
+	CONNECTOR_CAPABILITIES_HEADER,
 	CONNECTOR_GUESTS_HEADER,
+	CONNECTOR_POOL_HEADER,
 	CONNECTOR_PROTOCOL_HEADER,
 	CONNECTOR_UPDATE_REQUIRED,
 	CONNECTOR_VERSION_HEADER,
@@ -66,8 +68,8 @@ async function connect(
 	let requests: Array<[string, string | null, string | null]> = [];
 	/** What each registration and pairing sent. */
 	let bodies: Array<[string, unknown]> = [];
-	/** Whether each registration said the connector runs guest launches apart. */
-	let guests: Array<string | null> = [];
+	/** What each registration said of the machine: a pool's, its guest launches, its capabilities. */
+	let about: Array<Record<string, string | null>> = [];
 	let interrupted = false;
 	let chopin = Bun.serve({
 		hostname: "127.0.0.1",
@@ -91,7 +93,18 @@ async function connect(
 				bodies.push([path, await request.clone().json()]);
 			}
 			if (path === "/api/connector/connections") {
-				guests.push(request.headers.get(CONNECTOR_GUESTS_HEADER));
+				about.push(Object.fromEntries(
+					[CONNECTOR_POOL_HEADER, CONNECTOR_GUESTS_HEADER, CONNECTOR_CAPABILITIES_HEADER].map(
+						name => [name, request.headers.get(name)],
+					),
+				));
+			}
+			// A pool machine pairs at once with its pool pairing key.
+			if (
+				path === "/api/connector/pairings"
+				&& (await request.clone().json() as { pool?: unknown }).pool === true
+			) {
+				return Response.json({ token: `chopin_m_${"P".repeat(43)}` });
 			}
 			if (path === "/api/connector/pairings") {
 				return Response.json({ id: "pairing", secret: "secret", url: "http://x", code: "AB" });
@@ -155,7 +168,7 @@ async function connect(
 			stderr: await new Response(connector.stderr).text(),
 			requests,
 			bodies,
-			guests,
+			about,
 			directory,
 			url,
 		};
@@ -164,6 +177,62 @@ async function connect(
 		await chopin.stop(true);
 	}
 }
+
+test("connect --pool pairs with the pool pairing key from its environment, never a browser, saves no key, and says on every request what the machine is", async () => {
+	let key = `chopin_pk_${"K".repeat(43)}`;
+	let started = await connect(
+		"nothing",
+		["--pool", "--capability", "tool:verus", "--", "agent"],
+		undefined,
+		{ CHOPIN_POOL_KEY: key },
+	);
+	expect(started.code, started.stderr).toBe(0);
+	expect(started.stdout).toContain("✓ Connected.");
+	expect(started.stdout).not.toContain("Open this link");
+	expect(started.bodies[0]).toEqual(["/api/connector/pairings", {
+		label: expect.any(String),
+		pool: true,
+		key,
+	}]);
+	expect(started.about[0]).toEqual({
+		[CONNECTOR_POOL_HEADER]: "1",
+		[CONNECTOR_GUESTS_HEADER]: "1",
+		[CONNECTOR_CAPABILITIES_HEADER]: `os:${
+			process.platform === "win32" ? "windows" : "linux"
+		},arch:${process.arch},tool:verus`,
+	});
+	let config = await readFile(join(started.directory, "config.json"), "utf8");
+	expect(JSON.parse(config).connect).toMatchObject({ pool: true, capabilities: ["tool:verus"] });
+	expect(config).not.toContain(key);
+});
+
+test("connect --pool refuses a checkout or --sandbox-write, and pairs with nothing but a pool pairing key, before it asks Chopin anything", async () => {
+	let key = `chopin_pk_${"K".repeat(43)}`;
+	let given = await connect("pairing", ["--pool", await checkout(), "--", "agent"], undefined, {
+		CHOPIN_POOL_KEY: key,
+	});
+	expect(given.code).toBe(1);
+	expect(given.stderr).toContain("--pool takes no --checkout");
+	let writes = await connect(
+		"pairing",
+		["--pool", "--sandbox-write", scratch, "--", "agent"],
+		undefined,
+		{ CHOPIN_POOL_KEY: key },
+	);
+	expect(writes.stderr).toContain("--pool takes no --sandbox-write");
+	let none = await connect("pairing", ["--pool", "--", "agent"]);
+	expect(none.code).toBe(1);
+	expect(none.stderr).toContain("pool pairing key in CHOPIN_POOL_KEY, which isn't set");
+	let wrong = await connect("pairing", ["--pool", "--", "agent"], undefined, {
+		CHOPIN_POOL_KEY: `chopin_k_${"K".repeat(43)}`,
+	});
+	expect(wrong.stderr).toContain("CHOPIN_POOL_KEY isn't a pool pairing key");
+	let capability = await connect("pairing", ["--capability", "os:windows", "--", "agent"]);
+	expect(capability.stderr).toContain("chopin names this machine's OS");
+	for (let refused of [given, writes, none, wrong, capability]) {
+		expect(refused.requests).toEqual([]);
+	}
+});
 
 test("a refused host is told with how to allow it, the host's loopback as its port there, and a microVM's own loopback with where it is reached instead", () => {
 	let listed = refusalWords("registry.corp.example", 443, "not listed");
@@ -256,7 +325,7 @@ test("connect outside any checkout connects the machine with no checkout of its 
 	expect(started.code, started.stderr).toBe(0);
 	expect(started.stdout).toContain("It clones each repository the first time work needs it.");
 	// Its microVMs run a teammate's work apart from everything of its owner's, which it says.
-	expect(started.guests).toEqual(["1"]);
+	expect(started.about.map(said => said[CONNECTOR_GUESTS_HEADER])).toEqual(["1"]);
 	// Pairing names no repository; the connection names no checkout.
 	expect(started.bodies.map(([path, body]) => [path, Object.keys(body as object).sort()])).toEqual([
 		["/api/connector/pairings", ["label"]],

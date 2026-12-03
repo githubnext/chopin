@@ -144,6 +144,8 @@ export async function servePlanners(options: {
 	spares?: PlannerSpares;
 	/** How many Planner microVMs boot at once; a cold launch waits for a slot (see `launchGate`). */
 	gate?: LaunchGate;
+	/** A pool machine, which the server owns: every Planner on it is a guest launch (see `guests.ts`). */
+	pool?: boolean;
 }) {
 	await Promise.all(options.documents.map(document => servePlanner({ ...options, document })));
 }
@@ -187,6 +189,10 @@ export function dispatchedPlanners(options: {
 	agentStore?: AgentStore;
 	spares?: PlannerSpares;
 	gate?: LaunchGate;
+	/** A pool machine: every Planner on it is a guest launch (see `guests.ts`). */
+	pool?: boolean;
+	/** Whether the machine drains: the Planners it runs go on, and it starts no new one. */
+	draining?: () => boolean;
 	/**
 	 * A Planner Chopin stopped asking for has exited and let go of its disk: its document's id, so
 	 * the machine asks Chopin now (`planner/kept`) whether to forget that disk, as when its document
@@ -253,7 +259,7 @@ export function dispatchedPlanners(options: {
 				backend.exited?.(true);
 			}
 			for (let [id, planner] of wanted) {
-				if (running.has(id) || options.signal.aborted) continue;
+				if (running.has(id) || options.signal.aborted || options.draining?.()) continue;
 				let stop = new AbortController();
 				let mine = own.has(id) || own.has(planner.url);
 				let backend: Backend = { url: planner.url, own: mine, stop, served: Promise.resolve() };
@@ -308,6 +314,8 @@ export function dispatchedPlanners(options: {
 			}
 			record();
 		},
+		/** Whether it starts no new Planner now: the machine drains. */
+		paused: () => options.draining?.() === true,
 		/** Chopin answered a Planner poll naming `asked` with no change: it wants exactly those. */
 		unchanged(asked: string[]) {
 			let wanted = new Set(asked);
@@ -362,6 +370,8 @@ type ServedPlanner = {
 	agentStore?: AgentStore;
 	spares?: PlannerSpares;
 	gate?: LaunchGate;
+	/** A pool machine: every Planner on it is a guest launch (see `guests.ts`). */
+	pool?: boolean;
 	/**
 	 * For a dispatched Planner: once the backend exits by itself, whether Chopin still asks for it,
 	 * so it starts again. Without it, a backend that exits is always started again.
@@ -501,7 +511,8 @@ async function runPlanner(options: ServedPlanner, place: GuestPlace) {
 		 * clones, spares, environment or session database; its tokens, agent state and disk in its own
 		 * folder (see `guests.ts`), and nothing it prints in the machine's log.
 		 */
-		let guest = credential.guest === true;
+		// On a pool machine every Planner is a guest's, whatever the credential says.
+		let guest = options.pool === true || credential.guest === true;
 		/**
 		 * What this machine's terminal, log and records call the document: its id for a guest's, whose
 		 * address names its title; its address otherwise.
@@ -760,8 +771,9 @@ async function runPlanner(options: ServedPlanner, place: GuestPlace) {
 						shownAs: shown,
 						cwd: checkout,
 						signal: AbortSignal.any([signal, lapsed, ...ended ? [ended] : []]),
-						// A guest gets none of the owner's `--env`, which may hold their keys.
-						...guest ? { env: {} } : {},
+						// A guest gets none of an owner's `--env`, which may hold their keys; a pool machine's
+						// is its operator's, the same for every launch.
+						...guest && !options.pool ? { env: {} } : {},
 						managed,
 						...own ? { guest: own } : {},
 						booted,
