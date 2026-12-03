@@ -570,3 +570,73 @@ test.skipIf(process.platform === "win32")(
 	},
 	60_000,
 );
+
+test.skipIf(process.platform === "win32")(
+	"on a pool machine every Planner is a guest's, whatever its credential says: its own clone and folder, its disk in guests",
+	async () => {
+		let state = await mkdtemp(join(scratch, "state-"));
+		let repos = await repositories();
+		let chopin = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				let answered = await answerTokens(request);
+				if (answered) return answered;
+				if (new URL(request.url).pathname === "/api/connector/planner") {
+					// No `guest`, as a Chopin from before, or a mistaken one, would answer.
+					return Response.json({
+						token: `chopin_p_${"P".repeat(43)}`,
+						expiresAt: Date.now() + 15 * 60_000,
+						document: { id: "D_1", repository: "org/repo" },
+						ai: "chopin",
+					});
+				}
+				return Response.json({ error: "not-found" }, { status: 404 });
+			},
+		});
+		let log = join(state, "backend.jsonl");
+		let script = join(state, "backend.mjs");
+		await writeFile(script, BACKEND);
+		let launches: Launch[] = [];
+		let sandbox = hostSandbox({}, {
+			heard: (event, launch) => void (event === "boot" && launches.push(launch)),
+		});
+		let machine = machineCheckouts(state, repos.owner, repos.upstream);
+		let quiet = { write: () => true };
+		let out = spyOn(process.stdout, "write").mockImplementation(() => true);
+		let err = spyOn(process.stderr, "write").mockImplementation(() => true);
+		let abort = new AbortController();
+		try {
+			let serving = servePlanners({
+				url: `http://127.0.0.1:${chopin.port}`,
+				machine: `chopin_m_${"M".repeat(43)}`,
+				documents: ["D_1"],
+				command: [process.execPath, script, log],
+				checkouts: machine.checkouts,
+				directory: state,
+				output: createOutput(quiet, quiet, {}),
+				signal: abort.signal,
+				sandbox,
+				pool: true,
+			});
+			for (let deadline = Date.now() + 20_000; !launches.length;) {
+				if (Date.now() > deadline) throw new Error("The backend never started.");
+				await Bun.sleep(50);
+			}
+			let [launch] = launches;
+			expect(machine.resolved).toEqual([]);
+			expect(machine.cloned).toHaveLength(1);
+			expect(launch!.guest).toBe(true);
+			expect(launch!.disk).toBe(join(state, "guests", "planners", "D_1.disk"));
+			abort.abort();
+			await serving;
+		} finally {
+			abort.abort();
+			out.mockRestore();
+			err.mockRestore();
+			await chopin.stop(true);
+		}
+		expect(existsSync(join(state, "guests", "planners", "D_1.disk"))).toBe(false);
+	},
+	60_000,
+);

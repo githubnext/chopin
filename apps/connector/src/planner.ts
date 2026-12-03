@@ -216,6 +216,11 @@ export function dispatchedPlanners(options: {
 	};
 	let running = new Map<string, Backend>();
 	let own = new Set(options.documents);
+	/**
+	 * Backends not yet over, withdrawn ones that are still stopping and letting go of their disks
+	 * among them, which a drain waits for.
+	 */
+	let serving = new Set<Promise<void>>();
 	let withdraw = (id: string, backend: Backend, reason?: string) => {
 		running.delete(id);
 		backend.stop.abort();
@@ -310,10 +315,17 @@ export function dispatchedPlanners(options: {
 							}),
 					});
 				}
+				if (!mine) {
+					let served = backend.served;
+					serving.add(served);
+					void served.catch(() => {}).finally(() => serving.delete(served));
+				}
 				running.set(id, backend);
 			}
 			record();
 		},
+		/** How many of its backends are not yet over, as a drain counts them. */
+		serving: () => serving.size,
 		/** Whether it starts no new Planner now: the machine drains. */
 		paused: () => options.draining?.() === true,
 		/** Chopin answered a Planner poll naming `asked` with no change: it wants exactly those. */
@@ -1464,9 +1476,11 @@ export async function forgetPlannerDocument(options: {
 	timeoutMs?: number;
 }): Promise<void> {
 	if (!options.command.length) return;
+	// A pool machine's store holds no login of its own to clean up with.
+	let store = options.agentStore?.repositoriesOnly ? undefined : options.agentStore;
 	let secrets = [
 		...Object.values(options.env ?? {}),
-		...options.agentStore ? [options.agentStore.login.password] : [],
+		...store ? [store.login.password] : [],
 	];
 	let fail = (detail: string) => {
 		let line = redacted(detail, secrets).replace(/\s+/g, " ").trim();
@@ -1477,13 +1491,7 @@ export async function forgetPlannerDocument(options: {
 		);
 	};
 	let home = agentFolder(options.slot);
-	let inherited = plannerEnvironment(
-		true,
-		options.slot,
-		options.env,
-		options.agentStore,
-		options.output,
-	);
+	let inherited = plannerEnvironment(true, options.slot, options.env, store, options.output);
 	let env: Record<string, string | undefined> = Object.fromEntries(
 		Object.entries(withoutSpare(inherited)).filter(([name]) =>
 			name === "CHOPIN_AI" || !name.toUpperCase().startsWith("CHOPIN_")

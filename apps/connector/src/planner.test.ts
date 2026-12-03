@@ -2625,3 +2625,56 @@ test.skipIf(process.platform === "win32")(
 	},
 	30_000,
 );
+
+test("a machine that drains starts no Planner Chopin newly asks for, and counts one Chopin stopped asking for until it is over", async () => {
+	let asked = 0;
+	let chopin = serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		// Chopin takes its time to give a credential, as one under load does.
+		fetch: async () => {
+			asked++;
+			await Bun.sleep(30_000);
+			return Response.json({ error: "not-found" }, { status: 404 });
+		},
+	});
+	let directory = await mkdtemp(join(scratch, "draining-"));
+	let abort = new AbortController();
+	let sink = { write: () => true };
+	let draining = true;
+	try {
+		let planners = dispatchedPlanners({
+			sandbox: HOST_SANDBOX,
+			url: `http://127.0.0.1:${chopin.port}`,
+			machine: MACHINE,
+			documents: [],
+			command: ["planner"],
+			checkouts: checkouts({ directory, registered: {} }),
+			directory,
+			output: createOutput(sink, sink, {}),
+			signal: abort.signal,
+			draining: () => draining,
+		});
+		planners.assign([{ id: "D_1", url: "http://x/plan" }]);
+		await Bun.sleep(100);
+		// Nothing started: no credential was asked for, and nothing runs or is still stopping.
+		expect(asked).toBe(0);
+		expect(planners.running()).toEqual([]);
+		expect(planners.serving()).toBe(0);
+		expect(planners.paused()).toBe(true);
+		draining = false;
+		expect(planners.paused()).toBe(false);
+		// One it runs, then is no longer asked for: it isn't running, but a drain still waits for it
+		// to be over.
+		planners.assign([{ id: "D_2", url: "http://x/other" }]);
+		await until(async () => asked === 1, 5_000);
+		expect(planners.serving()).toBe(1);
+		planners.assign([]);
+		expect(planners.running()).toEqual([]);
+		expect(planners.serving()).toBe(1);
+		await until(async () => planners.serving() === 0, 5_000);
+	} finally {
+		abort.abort();
+		await chopin.stop(true);
+	}
+});
