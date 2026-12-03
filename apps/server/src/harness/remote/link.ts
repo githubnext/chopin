@@ -883,7 +883,10 @@ class RemoteSession {
 	 */
 	async #launch(): Promise<AiGrants | undefined> {
 		let ai = this.#port.ai;
-		if (!ai) return undefined;
+		if (!ai) {
+			this.#ownSetup(this.planner.payer?.());
+			return undefined;
+		}
 		let payer = this.planner.payer?.();
 		if (!payer) throw new NoPayerError();
 		this.#ownOnly(payer);
@@ -931,7 +934,10 @@ class RemoteSession {
 	 */
 	async #payFor(payer: Payer | undefined): Promise<void> {
 		let ai = this.#port.ai;
-		if (!ai) return;
+		if (!ai) {
+			this.#ownSetup(payer);
+			return;
+		}
 		let work = this.#renewing.then(async () => {
 			let step = launchStep(
 				{ person: this.#person, launch: this.#launchId, replaced: [...this.#replaced.keys()] },
@@ -981,9 +987,22 @@ class RemoteSession {
 	 * anyone else's would run on the link's person's, or leave their accounts on the machine.
 	 */
 	#ownOnly(payer: Payer): void {
-		if (this.#port.features?.includes(AGENT_FEATURES.turnLaunches)) return;
+		if (this.#port.ai && this.#port.features?.includes(AGENT_FEATURES.turnLaunches)) return;
 		if (payer.userId === this.#port.account) return;
 		throw new PlannerOutdatedError(plannerOutdatedFor(payer.handle));
+	}
+
+	/**
+	 * A client that takes no AI launches (no `ai-credentials`) runs every turn on its machine's own
+	 * model setup, its person's keys or sign-in. Where Chopin hands out launches (`endAi`), so each
+	 * member has accounts of their own a turn could run on, that setup is its person's alone: a turn
+	 * anyone else caused is refused in their name (`#ownOnly`), and one nobody caused runs no model.
+	 * Where Chopin hands out none, the machine's setup serves every turn, as it always did.
+	 */
+	#ownSetup(payer: Payer | undefined): void {
+		if (!this.#port.endAi) return;
+		if (!payer) throw new NoPayerError();
+		this.#ownOnly(payer);
 	}
 
 	/**
@@ -2107,6 +2126,15 @@ export class AgentLink {
 	/** Whether its sessions run on Chopin's AI launches, each turn on its own person's. */
 	get launchesAi(): boolean {
 		return this.#port.ai !== undefined;
+	}
+
+	/**
+	 * Whether Chopin hands out AI launches to it, whatever its client offers: each turn on it is then
+	 * its own person's to pay for, on a launch of theirs, or refused where the client can't run it so
+	 * (see `#ownSetup`).
+	 */
+	get perPerson(): boolean {
+		return this.#options.ai !== undefined;
 	}
 
 	/**

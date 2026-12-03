@@ -2211,15 +2211,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// A run's call is its starter's. A Planner's is made as the person whose live launch the
 		// session that made it holds, on this machine and for this document: a turn's own person,
 		// never the machine's owner for them, and nobody once that launch has ended.
-		// A Planner whose client runs only its owner's turns (on its machine's own models, or on
-		// Chopin's launches without `turn-launches`, which refuses anyone else's) is its owner's, as
-		// all its work is: the document's link must be this very machine's to say so, since a token
-		// outlives a Planner that moved to another machine. A client that runs each turn on its own
+		// A Planner whose client runs only its owner's turns (on Chopin's launches without
+		// `turn-launches`, which refuses anyone else's), or of a Chopin that hands out no launches, is
+		// its owner's, as all its work is: the document's link must be this very machine's to say so,
+		// since a token outlives a Planner that moved to another machine. A client that runs each turn on its own
 		// person's names the turn's launch; a call that names none is out of any turn, or outlived its
 		// own, and may be anyone's.
 		let link = attachedLink(launch.documentId);
 		let ownersOnly = link !== undefined && link.machineId === launch.machineId
-			&& !link.turnLaunches;
+			&& !link.turnLaunches && (link.launchesAi || !options.ai?.());
 		let paying = launch.kind === "planner" && !ownersOnly
 			? await turnOf(launch, sessionLaunch)
 			: launch.userId;

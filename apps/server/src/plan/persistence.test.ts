@@ -108,6 +108,7 @@ describe("hosted plan persistence", () => {
 			revision: 1,
 			source: Service.source(plan),
 			sourceHash: Service.sourceHash(Service.source(plan)),
+			cause: null,
 		}]);
 		Service.submit(plan, ws, { ...message, rid: "request-2", id: "update-2" });
 		await Bun.sleep(10);
@@ -157,10 +158,18 @@ describe("hosted plan persistence", () => {
 		let targets: Service.DocumentTarget[] = [];
 		context.backend.onDocumentPersisted = target => targets.push(target);
 		let plan = await Service.open(context.channel.id, context.backend, context.server);
+		// As a Planner session's tools write, through the room it was given.
+		let room = Chat.documentRoom({
+			chat: plan.chat,
+			plan,
+			room: plan.id,
+			server: context.server,
+			persist: () => {},
+		} as unknown as Chat.Room);
 		let write = async (text: string) => {
 			let outcome = Edit.replace(plan, plan.revision, `# Plan\n\n${text}\n`);
 			if (!outcome.ok || !outcome.mutation) throw new Error("the edit failed");
-			await Service.publish(plan, context.server, plan.id, outcome.mutation);
+			await room.publish(outcome.mutation);
 		};
 		plan.chat.busy = true;
 		plan.chat.payer = { userId: "U_bo", handle: "bo" };
@@ -170,7 +179,7 @@ describe("hosted plan persistence", () => {
 		await write("Written by nobody's turn.");
 		expect(targets.map(target => [target.author, target.cause])).toEqual([
 			[undefined, "U_bo"],
-			[undefined, undefined],
+			[undefined, null],
 		]);
 		await Service.close(plan);
 	});
@@ -220,9 +229,57 @@ describe("hosted plan persistence", () => {
 		plan.chat.busy = false;
 		plan.chat.payer = undefined;
 		expect(targets.map(target => [target.author, target.cause])).toEqual([
-			[undefined, undefined],
+			[undefined, null],
 			["U_bo", "U_bo"],
 		]);
+		await Service.close(plan);
+	});
+
+	it("credits a revision Chopin wrote while turns of two people run, one in Chat and one in a thread, to nobody rather than either", async () => {
+		let context = await hosted();
+		let targets: Service.DocumentTarget[] = [];
+		context.backend.onDocumentPersisted = target => targets.push(target);
+		let plan = await Service.open(context.channel.id, context.backend, context.server);
+		plan.chat.busy = true;
+		plan.chat.payer = { userId: "U_ana", handle: "ana" };
+		let thread = { ...plan.chat, busy: true, payer: { userId: "U_bo", handle: "bo" } };
+		plan.chat.childChats = new Map([["thread", thread as typeof plan.chat]]);
+		let outcome = Edit.replace(plan, plan.revision, "# Plan\n\nWritten by one of them.\n");
+		if (!outcome.ok || !outcome.mutation) throw new Error("the edit failed");
+		// Published as no Chat's room would: nothing says whose turn wrote it.
+		await Service.publish(plan, context.server, plan.id, outcome.mutation);
+		plan.chat.busy = false;
+		plan.chat.payer = undefined;
+		plan.chat.childChats = undefined;
+		expect(targets.map(target => target.cause)).toEqual([null]);
+		await Service.close(plan);
+	});
+
+	it("credits what a turn's tool writes to that turn's person, though it commits after the next person's turn began", async () => {
+		let context = await hosted();
+		let targets: Service.DocumentTarget[] = [];
+		context.backend.onDocumentPersisted = target => targets.push(target);
+		let plan = await Service.open(context.channel.id, context.backend, context.server);
+		let room = Chat.documentRoom({
+			chat: plan.chat,
+			plan,
+			room: plan.id,
+			server: context.server,
+			persist: () => {},
+		} as unknown as Chat.Room);
+		plan.chat.busy = true;
+		plan.chat.payer = { userId: "U_bo", handle: "bo" };
+		// Bo's turn starts, and its tools write through the room it was given then.
+		let bos = room.turn!();
+		// Bo's turn is stopped, and Ana's starts before Bo's tool commits.
+		plan.chat.payer = { userId: "U_ana", handle: "ana" };
+		let outcome = Edit.replace(plan, plan.revision, "# Plan\n\nWritten by Bo's tool.\n");
+		if (!outcome.ok || !outcome.mutation) throw new Error("the edit failed");
+		await bos.publish(outcome.mutation);
+		expect(bos.cause?.()).toBe("U_bo");
+		plan.chat.busy = false;
+		plan.chat.payer = undefined;
+		expect(targets.map(target => target.cause)).toEqual(["U_bo"]);
 		await Service.close(plan);
 	});
 

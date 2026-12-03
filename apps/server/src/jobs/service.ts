@@ -40,10 +40,10 @@ export type EnqueueJob = {
 	availableAt?: Date;
 	/**
 	 * Who caused the work, whose AI accounts it runs on: kept in its input as `payerId`, so a restart
-	 * still knows, and never part of what makes two requests the same. A repeated request keeps the
-	 * first one's.
+	 * still knows, and never part of what makes two requests the same; null for work nobody caused,
+	 * which runs on nobody's. A repeated request keeps the first one's.
 	 */
-	payerId?: string;
+	payerId?: string | null;
 };
 
 export type JobMutation = {

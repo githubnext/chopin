@@ -3333,12 +3333,51 @@ test("a Planner's MCP call is made as the person whose live turn launch it carri
 	}
 	// The document's Planner moved to another machine whose client runs only its owner's turns: a
 	// call this machine's token still makes, out of any turn of its own, is nobody's, not the owner's.
+	// Nor is a call of a client that takes no launches, on a Chopin that hands them out, its owner's.
+	for (
+		let link of [
+			{ launchesAi: true, turnLaunches: false, machineId: "another-machine" },
+			{ launchesAi: false, turnLaunches: false, machineId: connection.machine },
+		]
+	) {
+		let detach = attachLink(documentId, link as AgentLink);
+		try {
+			expect((await caller())?.launch?.unpaid).toBe(true);
+		} finally {
+			detach();
+		}
+	}
+});
+
+test("on a Chopin that hands out no AI launches, a Planner's MCP call is its machine owner's, as all its work is", async () => {
+	let { alice, documentId, request, pair, runtime, storage, auth } = await setup();
+	let connection = await pair(alice.cookie);
+	let credential = "chopin_p_" + "c".repeat(43);
+	await storage.plannerCredentials.put({
+		digest: credentialDigest(credential),
+		machineId: connection.machine,
+		channelId: documentId,
+		expiresAt: new Date(Date.now() + 900_000),
+	});
+	let minted = await (await request(
+		"/api/connector/mcp-token",
+		{ planner: credential },
+		undefined,
+		connection.machineToken,
+	)).json();
+	let adapter = hosted(auth as never, undefined, { launchCaller: runtime.mcpCaller });
 	let detach = attachLink(
 		documentId,
-		{ launchesAi: true, turnLaunches: false, machineId: "another-machine" } as AgentLink,
+		{ launchesAi: false, turnLaunches: false, machineId: connection.machine } as AgentLink,
 	);
 	try {
-		expect((await caller())?.launch?.unpaid).toBe(true);
+		let made = await adapter.caller(
+			new Request("https://chopin.test/mcp", {
+				headers: { authorization: `Bearer ${minted.token}` },
+			}),
+		);
+		expect(made?.user.id).toBe("alice");
+		expect(made?.launch?.unpaid).toBeUndefined();
 	} finally {
 		detach();
 	}

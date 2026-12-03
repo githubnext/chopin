@@ -46,12 +46,11 @@ import type { NewDocumentRequest, NewDocumentResult } from "../agent/new-documen
 import type { OrchestrateRequest, OrchestrateResult } from "../agent/orchestrate";
 import type { ChildDocuments } from "./children";
 import type { TellChat } from "./thread-notes";
-import type { TurnFallback, TurnModel } from "./model-choice";
+import type { TurnModel } from "./model-choice";
 import * as Service from "../plan/service";
 import { instruction, PLANNER_NAME } from "@chopin/protocol/address";
 import { checkMessageAttachments, refusalText } from "@chopin/protocol/attachment";
 import { UNREADABLE_NOTICE } from "@chopin/protocol/model-choice";
-import { fallbackNotice } from "./model-choice";
 
 import { attachmentLimits } from "../attachments/limits";
 import { wireAttachment } from "../attachments/wire";
@@ -935,11 +934,6 @@ export type Chat = {
 	steering?: Steering;
 	/** The fallback notice the transcript last said, so a choice that stays gone is said once. */
 	modelNotice?: string;
-	/**
-	 * The running turn's person's accounts don't offer the document's choice: said once its first
-	 * step names the model that ran (`fallbackNotice`).
-	 */
-	modelFallback?: TurnFallback;
 	/** Whether the composers were last told the choice could not be read, so only a change is sent. */
 	modelUnreadable?: boolean;
 	/** Per-turn owner for revocation and credential rotation fencing. */
@@ -3868,7 +3862,7 @@ function turnRequestedAt(chat: Chat): number | undefined {
 }
 
 /** A root's children as a turn of `chat` edits them: what it writes is its payer's doing. */
-function causedBy(children: ChildDocuments, chat: Chat): ChildDocuments {
+function causedBy(children: ChildDocuments, cause: () => string | null): ChildDocuments {
 	return {
 		...children,
 		open: (childId, action) =>
@@ -3878,31 +3872,46 @@ function causedBy(children: ChildDocuments, chat: Chat): ChildDocuments {
 					publish: mutation =>
 						Service.publish(child.plan, child.server, child.id, mutation, {
 							agent: true,
-							cause: chat.payer?.userId ?? null,
+							cause: cause(),
 						}),
+					cause,
 				})),
 	};
 }
 
+/**
+ * The document as a Planner session of `context`'s Chat writes to it. What it writes is the doing of
+ * whoever caused the turn writing it (`DocumentTarget.cause`), whichever Chat (root or thread) it
+ * runs in: `turn` gives the room a turn's tools write through, with that person fixed as the turn
+ * starts, so a tool of a turn that has ended and committed late is never credited to the next one's.
+ */
 export function documentRoom(context: Room): DocumentRoom {
+	let payer = () => context.chat.payer?.userId ?? null;
+	return {
+		...causedRoom(context, payer),
+		turn: () => {
+			let cause = payer();
+			return causedRoom(context, () => cause);
+		},
+	};
+}
+
+function causedRoom(context: Room, cause: () => string | null): DocumentRoom {
 	let { chat, plan, room, server } = context;
 	return {
 		investigations: context.investigations,
 		id: room,
 		plan,
 		server,
-		// What the turn writes is its payer's doing, whichever Chat (root or thread) it runs in.
 		publish: mutation =>
-			Service.publish(plan, server, room, mutation, {
-				agent: true,
-				cause: chat.payer?.userId ?? null,
-			}),
+			Service.publish(plan, server, room, mutation, { agent: true, cause: cause() }),
+		cause,
 		persist: () => Promise.resolve(context.persist()).then(() => {}),
 		exclusive: action => Service.exclusive(plan, action),
 		anchors: () => Service.anchors(plan, server, room),
 		changes: found => Service.changes(plan, server, room, found),
 		jobs: context.jobs,
-		...(context.children ? { children: causedBy(context.children, chat) } : {}),
+		...(context.children ? { children: causedBy(context.children, cause) } : {}),
 		turnSignal: () => chat.turnController?.signal,
 		...(context.threadAsked && { decisionsAsked: context.threadAsked }),
 		...(context.unsentDecisions && { unsentDecisions: context.unsentDecisions }),
@@ -4463,10 +4472,7 @@ async function turnChoice(context: Room): Promise<PlannerChoice> {
 		chat.modelUnreadable = unreadable;
 		broadcast(server, room, { kind: "chat:model-unreadable", ts: 0, unreadable });
 	}
-	let { notice: _, fallback, ...choice } = picked ?? {};
-	// Its person's accounts don't offer the document's choice: their default runs, and Chat says
-	// which once the turn's first step names it.
-	chat.modelFallback = fallback;
+	let { notice: _, ...choice } = picked ?? {};
 	return choice;
 }
 
@@ -5672,16 +5678,9 @@ export function translate(context: Room, part: TextStreamPart<ToolSet>): void {
 			}
 			return;
 		}
-		case "finish-step": {
+		case "finish-step":
 			recordUsage(context, part.usage);
-			let fallback = chat.modelFallback;
-			chat.modelFallback = undefined;
-			let said = fallback && fallbackNotice(fallback, part.response?.modelId);
-			if (said) {
-				say(chat, server, room, { id: ulid(), author: { kind: "system" }, text: said, ts: now() });
-			}
 			return;
-		}
 		case "finish":
 			chat.tooling = undefined;
 			recordUsage(context, part.totalUsage);

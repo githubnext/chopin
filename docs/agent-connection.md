@@ -861,7 +861,8 @@ by an `ai` message before a turn another person caused:
   start with the reason, which can be tried again.
 
 A client that does not offer the feature is sent none of this and uses its own
-models, as before.
+models, as before; on a Chopin that hands out launches it then serves only its own person's turns
+(see [One session, many people](#one-session-many-people)).
 
 #### One session, many people
 
@@ -881,21 +882,32 @@ people in a row, each on the AI accounts of whoever caused it. With `turn-launch
   a turn began that is still running once the session's grants name another person, or none (a
   turn Chopin gave up on whose tool still runs, a sub-agent it left running), sends nothing more:
   no model request, and no `/mcp` call. A renewal for the same person keeps it going.
-- A `turn` with no `model` runs the default of its own session's grants, and its `stream-start`
-  names the model that ran as `provider/id`. Chopin leaves out the document's choice where the
-  turn's person's accounts don't offer it (the model, or its level for that model), and Chat says
-  which model ran and why.
+- A `turn` for anyone but the link's own person names its `model` outright: the document's
+  choice where that person's own accounts offer it, else their accounts' default, else their first
+  model, as Chopin lists their models, and `thinkingLevel` only where their accounts offer it for
+  that model. The client runs exactly that model on the session's own grants, whatever its own
+  lists (the link's person's) hold, and never picks one from them in its place. Chat says which
+  model a turn runs, and why, where it isn't the document's choice. A `turn` with no `model` (the
+  link's own person's with nothing chosen, or one whose person's models Chopin couldn't list in
+  time) runs the default of its own session's grants, and its `stream-start` names the model that
+  ran as `provider/id`.
 - Every request to Chopin's `/mcp` made in a session's work carries that session's launch in
-  `x-chopin-launch`. A Planner's `/mcp` call is made as the person whose live launch it names,
-  on the same machine and document, and as nobody otherwise: such a call may read, and its edits
-  are credited to nobody, but the tools that start a model or a build (`build_plan`,
-  `invoke_planner`, `answer_decision`, and `orchestrate` `build`, `instruct` and `answer`) answer
-  `turn-required`.
+  `x-chopin-launch`, and work that outlived its turn sends none (see above). A Planner's `/mcp`
+  call is made as the person whose live launch it names, on the same machine and document, and
+  as nobody otherwise, such as a sub-agent in a process of its own that holds only the Planner's
+  MCP token: such a call may read, and its edits are credited to nobody and set off no work on
+  anyone's accounts, but the tools that start a model or a build (`build_plan`, `invoke_planner`,
+  `answer_decision`, and `orchestrate` `build`, `instruct` and `answer`) answer `turn-required`.
 
-A link without `turn-launches` runs every session on the link's own person's launch, as an
-earlier client did: a turn anyone else caused is refused in their name, saying the machine's
-Planner needs an update, and never runs on the link's person's accounts. Its Planner's `/mcp`
-calls, which name no launch, are its own person's, as all its work is.
+On a Chopin that hands out AI launches, a link without `turn-launches` serves only its own
+person's turns, whether it offers `ai-credentials` or not: with them it runs every session on its
+person's launch, as an earlier client did, and without them on the machine's own model setup,
+which is that person's keys or sign-in. A turn anyone else caused is refused in their name, saying
+the machine's Planner needs an update to run their turn on their own account, and never runs on
+the link's person's accounts; a turn nobody caused runs no model. A link with `ai-credentials`
+calls `/mcp` as its own person, as all its work is; one without them names no launch, and its
+calls are made as nobody. On a Chopin that hands out no launches, nobody has accounts of their
+own there, and the machine's setup serves every member's turns and calls, as it always did.
 
 #### Listing models before a session
 

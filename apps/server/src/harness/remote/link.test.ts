@@ -56,8 +56,9 @@ import { plannerCatalog, plannerOffered, plannerOfferKnown } from "../harnesses"
 import { createRemoteAdapter } from "./adapter";
 import { admitAgent } from "./endpoint";
 import type { AgentAi, AgentHooks } from "./endpoint";
+import { NoPayerError } from "../../ai/payer";
 import type { Payer } from "../../ai/payer";
-import { remotePlanner } from "./registry";
+import { attachedLink, remotePlanner } from "./registry";
 import { testLease } from "../../storage/contract-support";
 import { AiCredentials } from "../../ai/credentials";
 import {
@@ -3030,6 +3031,53 @@ describe("Agent connection AI launches", () => {
 		expect(asked.map(input => input.userId)).toEqual(["U_member"]);
 		raw.send({ type: "detach" });
 		await raw.closed;
+	});
+
+	it("on a Chopin that hands out launches, a client that takes none runs only its own person's turns on its machine's setup, and on one that hands out none, everyone's", async () => {
+		for (let handsOut of [true, false]) {
+			let { auth, channel } = await linkAuth();
+			let made = launches();
+			let server = linkServer(
+				auth,
+				2_000,
+				undefined,
+				2_000,
+				undefined,
+				undefined,
+				handsOut ? { ai: made.ai } : undefined,
+			);
+			cleanups.push(server.stop);
+			// As a bridge that runs the machine's own models does: no ai-credentials.
+			let raw = await rawLink(server.url, undefined, "");
+			raw.send({ type: "attach", version: 1, document: channel.id });
+			await raw.next("attached");
+			let link = attachedLink(channel.id)!;
+			expect([link.launchesAi, link.perPerson]).toEqual([false, handsOut]);
+			let start = async (by: Payer | undefined) => {
+				let opening = adapterFor(server, {
+					channelId: channel.id,
+					isolated: false,
+					payer: () => by,
+				}).doStart({ sessionId: crypto.randomUUID(), sandboxSession, sessionWorkDir: "/tmp" });
+				let starts = () => raw.messages.filter(message => message.type === "start");
+				let before = starts().length;
+				let settled: { error?: unknown } | undefined;
+				void opening.then(() => {}, error => void (settled = { error }));
+				await until(() => settled !== undefined || starts().length > before, 2_000);
+				if (settled) return settled.error;
+				raw.send({ type: "started", session: starts().at(-1).session });
+				await opening;
+				return undefined;
+			};
+			let rivals = await start(RIVAL);
+			if (handsOut) expect(rivals).toMatchObject({ code: "planner-outdated" });
+			else expect(rivals).toBeUndefined();
+			if (handsOut) expect(await start(undefined)).toBeInstanceOf(NoPayerError);
+			expect(await start(MEMBER)).toBeUndefined();
+			expect(made.asked).toEqual([]);
+			raw.send({ type: "detach" });
+			await raw.closed;
+		}
 	});
 
 	it("runs no model for a turn nobody caused: no session starts for it, and no turn is sent on a session that has one", async () => {

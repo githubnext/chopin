@@ -268,12 +268,13 @@ export function plannerSteers(channelId: string): boolean {
 }
 
 /**
- * Whether the document's Planner runs each turn on the AI accounts of the person who caused it: a
- * remote Planner whose client takes Chopin's AI launches (`ai-credentials`). Such a turn takes no
- * other person's message while it runs.
+ * Whether the document's Planner runs each turn on the AI accounts of the person who caused it, or
+ * refuses it: a remote Planner of a Chopin that hands out AI launches, whatever its client offers
+ * (one that takes no launches runs only its own person's turns). Such a turn takes no other person's
+ * message while it runs.
  */
 export function plannerRunsPerPerson(harness: string, channelId: string): boolean {
-	return harness === "remote" && attachedLink(channelId)?.launchesAi === true;
+	return harness === "remote" && attachedLink(channelId)?.perPerson === true;
 }
 
 /**

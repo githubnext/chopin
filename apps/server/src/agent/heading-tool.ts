@@ -137,6 +137,7 @@ export async function draftHeading(
 			if (!active()) throw new Error("background Planner job changed before its tool completed");
 			await Service.publishStaged(plan, context.server, context.room, candidate, result.mutation, {
 				agent: true,
+				cause: context.cause?.() ?? null,
 			});
 			context.changes(result.changes);
 			context.anchors();

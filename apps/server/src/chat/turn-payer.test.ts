@@ -18,15 +18,18 @@ import * as Plan from "../plan/service";
 import { decideReplying } from "../conversation-plan/decisions.test-fixtures";
 import { attach, finishTurn, linkAuth, linkServer } from "../testing/agent-link";
 import { configured } from "../testing/config";
+import { turnModel } from "./model-choice";
 import * as Chat from "./service";
 import * as Threads from "./threads";
 
 import type { Server } from "bun";
+import type { Chat as Wire } from "@chopin/protocol";
 import type { AgentClient, AgentHandlers } from "@chopin/agent-link/client";
 import type { AiGrants } from "@chopin/agent-link";
 import type { HostedAuth } from "../auth/routes";
 import type { AgentAi } from "../harness/remote/endpoint";
 import type { Socket, SocketData } from "../wire";
+import type { ModelChoiceDeps } from "./model-choice";
 
 let cleanups: Array<() => unknown> = [];
 afterEach(async () => {
@@ -81,7 +84,14 @@ function launches() {
  * `member`'s machine attached as its Planner. Its client keeps each session's grants as a client
  * does, and records, for every turn, whose launch the session held as the turn began.
  */
-async function room(options: { steers?: boolean; turnLaunches?: boolean } = {}) {
+async function room(
+	options: {
+		steers?: boolean;
+		turnLaunches?: boolean;
+		/** A client that takes no launches, running its machine's own models. */
+		ownModels?: boolean;
+	} = {},
+) {
 	let { auth, storage, channel, logins } = await linkAuth();
 	let made = launches();
 	let server = linkServer(auth, 2_000, undefined, 2_000, undefined, undefined, { ai: made.ai });
@@ -144,9 +154,11 @@ async function room(options: { steers?: boolean; turnLaunches?: boolean } = {}) 
 		start(message) {
 			if (message.ai) grants.set(message.session, message.ai);
 		},
-		ai(message) {
-			grants.set(message.session, message.ai);
-		},
+		...(options.ownModels ? {} : {
+			ai(message: Parameters<NonNullable<AgentHandlers["ai"]>>[0]) {
+				grants.set(message.session, message.ai);
+			},
+		}),
 		async turn(turn) {
 			let { session, prompt, model } = turn.message;
 			let launch = grants.get(session)?.launch;
@@ -215,7 +227,21 @@ async function room(options: { steers?: boolean; turnLaunches?: boolean } = {}) 
 		held.delete(prompt);
 		release.get(prompt)!();
 	};
-	return { ...made, context, ran, send, idle, said, held, release, releaseHeld, steered };
+	return {
+		...made,
+		context,
+		ran,
+		send,
+		idle,
+		said,
+		held,
+		release,
+		releaseHeld,
+		steered,
+		storage,
+		lease,
+		channel,
+	};
 }
 
 test("a Planner turn @rival starts on @member's machine runs on @rival's launch, and turns alternating between them each run on their sender's own", async () => {
@@ -276,33 +302,45 @@ test("a turn of a member with no AI account Chopin can use is refused in their n
 	expect(r.ended).toContain("launch-1");
 });
 
-test("a turn whose model the sender's AI accounts don't offer runs on their own default, and Chat says which model ran and why, while the machine owner's runs the choice", async () => {
+test("each member's turn runs a model of their own accounts, named to the client outright: the document's choice where they offer it, else their own default, and Chat says so", async () => {
 	let r = await room();
-	let chosen = "github-copilot/claude-opus-5.5";
-	// As `turnModel` answers where each turn runs on its own person's accounts.
-	r.context.modelChoice = async payer =>
-		payer?.userId === "U_rival"
-			? {
-				fallback: {
-					handle: "rival",
-					unavailable: { model: chosen },
-					catalog: { models: [{ id: "github-copilot/gpt-6.1-sol", name: "GPT-6.1 Sol" }] },
-					modelName: "Claude Opus 5.5",
-				},
-			}
-			: { model: chosen };
+	let opus = { id: "github-copilot/claude-opus-5.5", name: "Claude Opus 5.5" };
+	let sol = { id: "github-copilot/gpt-6.1-sol", name: "GPT-6.1 Sol" };
+	// One provider, two plans: the machine's person has both models, the rival only Sol.
+	let lists: Record<string, Wire.ModelCatalog> = {
+		U_rival: { models: [sol], default: { model: sol.id } },
+	};
+	let deps: ModelChoiceDeps = {
+		catalog: async () => ({ models: [opus, sol], default: { model: opus.id } }),
+		holder: () => "U_member",
+		accounts: async userId => lists[userId],
+		storage: r.storage,
+		lease: () => r.lease,
+	};
+	r.context.modelChoice = payer => turnModel(deps, r.channel.id, payer);
+	await r.storage.plannerModelChoices.put(r.lease, {
+		channelId: r.channel.id,
+		model: opus.id,
+		modelName: opus.name,
+		userId: "U_member",
+		updatedAt: new Date(),
+	});
 	await r.send("rival", "@chopin draft the rollout");
 	await r.idle();
 	await r.send("member", "@chopin and the budget");
 	await r.idle();
+	// The rival's plan gains the model: their next turn runs the document's choice.
+	lists.U_rival = { models: [opus, sol], default: { model: sol.id } };
+	await r.send("rival", "@chopin and the rollback");
+	await r.idle();
 	expect(r.ran.map(turn => [turn.person, turn.model])).toEqual([
-		["U_rival", undefined],
-		["U_member", chosen],
+		["U_rival", sol.id],
+		["U_member", opus.id],
+		["U_rival", opus.id],
 	]);
-	expect(r.said()).toContain(
+	expect(r.said().filter(text => text.startsWith("This turn runs"))).toEqual([
 		"This turn runs GPT-6.1 Sol, the default of @rival's AI accounts: they don't offer Claude Opus 5.5.",
-	);
-	expect(r.said().filter(text => text.startsWith("This turn runs"))).toHaveLength(1);
+	]);
 });
 
 test("on a machine whose Planner predates per-turn launches, another member's turn is refused in their name and never runs on the owner's account", async () => {
@@ -318,6 +356,26 @@ test("on a machine whose Planner predates per-turn launches, another member's tu
 	await r.send("member", "@chopin draft the rollout");
 	await r.idle();
 	expect(r.ran.map(turn => turn.person)).toEqual(["U_member"]);
+});
+
+test("on a Chopin that hands out launches, a machine whose Planner runs its own models serves only its owner's turns, and gives no one else's message to them", async () => {
+	let r = await room({ ownModels: true, steers: true });
+	await r.send("rival", "@chopin draft the rollout");
+	await r.idle();
+	expect(r.ran).toEqual([]);
+	expect(r.said().at(-1)).toBe(
+		"@rival, this machine's Planner needs an update to run your turn on your own account, so it "
+			+ "didn't start. Its owner can update it, or you can run it on your own machine.",
+	);
+	await r.send("member", "@chopin plan it (hold)");
+	await until(() => r.held.size === 1);
+	await r.send("rival", "@chopin and cover the rollback");
+	await Bun.sleep(30);
+	expect(r.steered).toEqual([]);
+	r.releaseHeld("plan it (hold)");
+	await r.idle();
+	expect(r.ran.map(turn => turn.prompt.endsWith("plan it (hold)"))).toEqual([true]);
+	expect(r.asked).toEqual([]);
 });
 
 test("a turn nobody caused runs no model and Chat says so, while one an instruction names its payer for runs on theirs", async () => {

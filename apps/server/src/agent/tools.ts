@@ -178,6 +178,17 @@ export type DocumentRoom = {
 	server: Server<SocketData>;
 	/** Relays a server-authored change to everyone in the room. */
 	publish: (mutation: { update: Uint8Array; source: string }) => Promise<void>;
+	/**
+	 * Who caused the Planner turn writing through this room, whose change what it writes is (null for
+	 * a turn nobody caused): what a change staged here and committed with `publishStaged` says
+	 * (`DocumentTarget.cause`). Absent where no turn writes.
+	 */
+	cause?: () => string | null;
+	/**
+	 * This room as the turn starting now writes through it: its `cause` and `publish` name that
+	 * turn's person, fixed as it starts, however late a tool of it commits.
+	 */
+	turn?: () => DocumentRoom;
 	/** Persists sidecar-only relationship changes before exposing them. */
 	persist: () => Promise<void>;
 	/** Runs a complete server mutation in the same queue as client batches. */

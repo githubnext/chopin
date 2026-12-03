@@ -116,6 +116,7 @@ export async function write(
 			}
 			await Service.publishStaged(plan, context.server, context.room, candidate, mutation, {
 				agent: true,
+				cause: context.cause?.() ?? null,
 			});
 			try {
 				context.changes([{
