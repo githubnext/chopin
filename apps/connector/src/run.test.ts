@@ -29,6 +29,7 @@ import { AI_ACCOUNT_UNCHECKED_RUN, NO_AI_ACCOUNT_RUN } from "@chopin/protocol/ai
 import { clockTime } from "@chopin/protocol/provider-wait";
 import { isFixedReason } from "@chopin/protocol/agent-failure";
 import { BOT, STARTER, testGitHubToken } from "./testing/github-grant";
+import { ended } from "./testing/ended";
 import { githubRefusal, STOPPED } from "./told-chopin";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
@@ -2532,134 +2533,149 @@ test("an agent that reads no provider's variables lists each granted provider's 
 	}
 });
 
-test("a long build keeps pushing, calling its model and Chopin's tools across many renewals of every credential it holds", async () => {
-	let folder = await mkdtemp(join(tmpdir(), "chopin-long-build-"));
-	let report = join(folder, "report.json");
-	/** How long each credential Chopin hands out lasts: a few of the agent's rounds. */
-	let life = 600;
-	let issued = { github: new Map<string, number>(), mcp: new Map<string, number>() };
-	let launches = new Map<string, { expiresAt: number; placeholder: string; ended: boolean }>();
-	let counts = { github: 0, mcp: 0, launch: 0 };
-	let revoked: string[] = [];
-	let origin = "";
-	let chopin = Bun.serve({
-		hostname: "127.0.0.1",
-		port: 0,
-		async fetch(request): Promise<Response> {
-			let { pathname } = new URL(request.url);
-			let good = (map: Map<string, number>, value: string) => (map.get(value) ?? 0) > Date.now();
-			if (pathname === "/api/connector/github-token") {
-				let token = `ghs_${String(++counts.github).padStart(36, "0")}`;
-				issued.github.set(token, Date.now() + life);
-				return Response.json({
-					token,
-					expiresAt: issued.github.get(token),
-					kind: "installation",
-					permissions: { contents: "write", pull_requests: "write", metadata: "read" },
-					identity: BOT,
-					starter: STARTER,
-				});
-			}
-			if (pathname === "/api/connector/mcp-token") {
-				let token = `chopin_mcp_${++counts.mcp}`;
-				issued.mcp.set(token, Date.now() + life);
-				return Response.json({ token, expiresAt: issued.mcp.get(token) });
-			}
-			if (pathname === "/api/connector/ai-launch") {
-				let n = ++counts.launch;
-				let launch = { expiresAt: Date.now() + life, placeholder: `chopin_ai_${n}`, ended: false };
-				launches.set(`launch_${n}`, launch);
-				return Response.json({
-					launch: `launch_${n}`,
-					expiresAt: launch.expiresAt,
-					providers: [{
-						provider: "openai",
-						baseUrl: `${origin}/api/v1/ai/openai/v1`,
-						placeholder: launch.placeholder,
-						keyVariable: "OPENAI_API_KEY",
-					}],
-					withheld: [],
-				});
-			}
-			if (pathname === "/api/connector/ai-launch/end") {
-				let { launch } = await request.json() as { launch: string };
-				let held = launches.get(launch);
-				if (held) held.ended = true;
-				return Response.json({ ended: !!held });
-			}
-			if (pathname === "/api/v1/ai/openai/v1/chat/completions") {
-				let held = launches.get(request.headers.get("x-chopin-launch") ?? "");
-				let live = held && !held.ended && held.expiresAt > Date.now()
-					&& request.headers.get("authorization") === `Bearer ${held.placeholder}`;
-				return live
-					? Response.json({ choices: [{ message: { content: "ok" } }] })
-					: Response.json({ error: { type: "chopin_proxy", code: "launch-ended" } }, {
-						status: 401,
+test(
+	"a long build keeps pushing, calling its model and Chopin's tools across many renewals of every credential it holds",
+	async () => {
+		let folder = await mkdtemp(join(tmpdir(), "chopin-long-build-"));
+		let report = join(folder, "report.json");
+		/** How long each credential Chopin hands out lasts: a few of the agent's rounds. */
+		let life = 600;
+		let issued = { github: new Map<string, number>(), mcp: new Map<string, number>() };
+		let launches = new Map<string, { expiresAt: number; placeholder: string; ended: boolean }>();
+		let counts = { github: 0, mcp: 0, launch: 0 };
+		let revocation = ended("GitHub tokens weren't revoked");
+		let launchEnds = ended("AI launches weren't ended");
+		let origin = "";
+		let chopin = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request): Promise<Response> {
+				let { pathname } = new URL(request.url);
+				let good = (map: Map<string, number>, value: string) => (map.get(value) ?? 0) > Date.now();
+				if (pathname === "/api/connector/github-token") {
+					let token = `ghs_${String(++counts.github).padStart(36, "0")}`;
+					issued.github.set(token, Date.now() + life);
+					return Response.json({
+						token,
+						expiresAt: issued.github.get(token),
+						kind: "installation",
+						permissions: { contents: "write", pull_requests: "write", metadata: "read" },
+						identity: BOT,
+						starter: STARTER,
 					});
-			}
-			if (pathname === "/push") {
-				let token = (request.headers.get("authorization") ?? "").replace(/^token /, "");
-				return new Response(null, { status: good(issued.github, token) ? 200 : 401 });
-			}
-			if (pathname === "/tools") {
-				let token = (request.headers.get("authorization") ?? "").replace(/^Bearer /, "");
-				return new Response(null, { status: good(issued.mcp, token) ? 200 : 401 });
-			}
-			return new Response(null, { status: 404 });
-		},
-	});
-	origin = `http://127.0.0.1:${chopin.port}`;
-	try {
-		let { calls } = await run({}, [], undefined, undefined, {
-			command: [
-				process.execPath,
-				new URL("./testing/long-build-agent.ts", import.meta.url).pathname,
-			],
-			env: {
-				LONG_BUILD_REPORT: report,
-				LONG_BUILD_CHECK: origin,
-				LONG_BUILD_ROUNDS: "25",
-				LONG_BUILD_EVERY: "100",
-			},
-			url: origin,
-			machine: "chopin_m_machine",
-			github: undefined,
-			revokeGitHub: async token => void revoked.push(token),
-			renewFloorMs: 0,
-			ai: {
-				launch: (runToken, signal) => machineAiLaunch(origin, "chopin_m_machine", runToken, signal),
-				end: async launch => {
-					await fetch(`${origin}/api/connector/ai-launch/end`, {
-						method: "POST",
-						body: JSON.stringify({ launch }),
+				}
+				if (pathname === "/api/connector/mcp-token") {
+					let token = `chopin_mcp_${++counts.mcp}`;
+					issued.mcp.set(token, Date.now() + life);
+					return Response.json({ token, expiresAt: issued.mcp.get(token) });
+				}
+				if (pathname === "/api/connector/ai-launch") {
+					let n = ++counts.launch;
+					let launch = {
+						expiresAt: Date.now() + life,
+						placeholder: `chopin_ai_${n}`,
+						ended: false,
+					};
+					launches.set(`launch_${n}`, launch);
+					return Response.json({
+						launch: `launch_${n}`,
+						expiresAt: launch.expiresAt,
+						providers: [{
+							provider: "openai",
+							baseUrl: `${origin}/api/v1/ai/openai/v1`,
+							placeholder: launch.placeholder,
+							keyVariable: "OPENAI_API_KEY",
+						}],
+						withheld: [],
 					});
-				},
+				}
+				if (pathname === "/api/connector/ai-launch/end") {
+					let { launch } = await request.json() as { launch: string };
+					let held = launches.get(launch);
+					if (held) {
+						held.ended = true;
+						launchEnds.add(launch);
+					}
+					return Response.json({ ended: !!held });
+				}
+				if (pathname === "/api/v1/ai/openai/v1/chat/completions") {
+					let held = launches.get(request.headers.get("x-chopin-launch") ?? "");
+					let live = held && !held.ended && held.expiresAt > Date.now()
+						&& request.headers.get("authorization") === `Bearer ${held.placeholder}`;
+					return live
+						? Response.json({ choices: [{ message: { content: "ok" } }] })
+						: Response.json({ error: { type: "chopin_proxy", code: "launch-ended" } }, {
+							status: 401,
+						});
+				}
+				if (pathname === "/push") {
+					let token = (request.headers.get("authorization") ?? "").replace(/^token /, "");
+					return new Response(null, { status: good(issued.github, token) ? 200 : 401 });
+				}
+				if (pathname === "/tools") {
+					let token = (request.headers.get("authorization") ?? "").replace(/^Bearer /, "");
+					return new Response(null, { status: good(issued.mcp, token) ? 200 : 401 });
+				}
+				return new Response(null, { status: 404 });
 			},
 		});
-		let rounds = JSON.parse(await readFile(report, "utf8")) as Array<Record<string, number>>;
-		// Every round of a build that outlived each credential several times over succeeded.
-		expect(rounds).toHaveLength(25);
-		expect(rounds.filter(round => round.push !== 200 || round.model !== 200 || round.tools !== 200))
-			.toEqual([]);
-		expect(counts.github).toBeGreaterThanOrEqual(4);
-		expect(counts.mcp).toBeGreaterThanOrEqual(4);
-		expect(counts.launch).toBeGreaterThanOrEqual(4);
-		expect(calls.filter(([name]) => name === "report_implementation_build").at(-1)?.[1])
-			.toMatchObject({ state: "stopped" });
-		// Nothing is renewed once the build has ended, every launch it was handed is ended, and every
-		// GitHub token still valid then is revoked.
-		let valid = [...issued.github].filter(([, expiresAt]) => expiresAt > Date.now() + 100);
-		for (let i = 0; i < 50 && revoked.length < valid.length; i++) await Bun.sleep(10);
-		expect(revoked).toEqual(expect.arrayContaining(valid.map(([token]) => token)));
-		let after = { ...counts };
-		await Bun.sleep(life * 2);
-		expect(counts).toEqual(after);
-		expect([...launches.values()].every(launch => launch.ended)).toBe(true);
-	} finally {
-		await chopin.stop(true);
-		await rm(folder, { recursive: true, force: true });
-	}
-});
+		origin = `http://127.0.0.1:${chopin.port}`;
+		try {
+			let { calls } = await run({}, [], undefined, undefined, {
+				command: [
+					process.execPath,
+					new URL("./testing/long-build-agent.ts", import.meta.url).pathname,
+				],
+				env: {
+					LONG_BUILD_REPORT: report,
+					LONG_BUILD_CHECK: origin,
+					LONG_BUILD_ROUNDS: "25",
+					LONG_BUILD_EVERY: "100",
+				},
+				url: origin,
+				machine: "chopin_m_machine",
+				github: undefined,
+				revokeGitHub: async token => revocation.add(token),
+				renewFloorMs: 0,
+				ai: {
+					launch: (runToken, signal) =>
+						machineAiLaunch(origin, "chopin_m_machine", runToken, signal),
+					end: async launch => {
+						await fetch(`${origin}/api/connector/ai-launch/end`, {
+							method: "POST",
+							body: JSON.stringify({ launch }),
+						});
+					},
+				},
+			});
+			let rounds = JSON.parse(await readFile(report, "utf8")) as Array<Record<string, number>>;
+			// Every round of a build that outlived each credential several times over succeeded.
+			expect(rounds).toHaveLength(25);
+			expect(
+				rounds.filter(round => round.push !== 200 || round.model !== 200 || round.tools !== 200),
+			)
+				.toEqual([]);
+			expect(counts.github).toBeGreaterThanOrEqual(4);
+			expect(counts.mcp).toBeGreaterThanOrEqual(4);
+			expect(counts.launch).toBeGreaterThanOrEqual(4);
+			expect(calls.filter(([name]) => name === "report_implementation_build").at(-1)?.[1])
+				.toMatchObject({ state: "stopped" });
+			// Every GitHub token Chopin minted for the build that is still valid is revoked, and every AI
+			// launch it handed out is ended: those a renewal on its way as the build ended brought back
+			// too, which nothing waits for. Nothing is renewed after.
+			let valid = [...issued.github].filter(([, expiresAt]) => expiresAt > Date.now() + 100);
+			await revocation.of(valid.map(([token]) => token));
+			await launchEnds.of([...launches.keys()]);
+			let after = { ...counts };
+			await Bun.sleep(life * 2);
+			expect(counts).toEqual(after);
+		} finally {
+			await chopin.stop(true);
+			await rm(folder, { recursive: true, force: true });
+		}
+	},
+	30_000,
+);
 
 test("a build whose agent has exited renews no credential and sends no heartbeat while its last report waits for Chopin", async () => {
 	let folder = await mkdtemp(join(tmpdir(), "chopin-exited-"));

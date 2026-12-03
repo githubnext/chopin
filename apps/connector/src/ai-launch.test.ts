@@ -3,6 +3,7 @@ import { NO_AI_ACCOUNT_RUN } from "@chopin/protocol/ai-credentials";
 import { keepAiLaunch, type KeptAiLaunch } from "./ai-launch";
 import { ConnectorError } from "./mcp";
 import { NoAiAccount, type RunAiLaunch } from "./machine";
+import { ended } from "./testing/ended";
 
 let kept: KeptAiLaunch[] = [];
 afterEach(async () => {
@@ -220,3 +221,43 @@ test("a launch that arrives already expired, as when clocks disagree, is never a
 	expect(log.asked).toBeLessThanOrEqual(15);
 	expect(log.lost).toEqual([]);
 });
+
+test(
+	"a renewal on its way when the run stops has its launch ended once Chopin answers, and the stop doesn't wait for it",
+	async () => {
+		let asked = Promise.withResolvers<void>();
+		let answer = Promise.withResolvers<void>();
+		let ends = ended("AI launches weren't ended");
+		let held = keepAiLaunch({
+			first: launch(0, 200),
+			// Chopin hands the renewal's launch out at once, and is slow to send it; an abort drops the
+			// answer, as fetch does.
+			renew: async signal => {
+				asked.resolve();
+				await Promise.race([
+					answer.promise,
+					new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason))),
+				]);
+				return launch(1, 200);
+			},
+			end: async value => ends.add(value),
+			replaced: () => {},
+			lost: () => {},
+			retryMs: 20,
+		});
+		try {
+			await asked.promise;
+			let stopping = await Promise.race([
+				held.stop().then(() => "stopped"),
+				Bun.sleep(2000).then(() => "waiting"),
+			]);
+			expect(stopping).toBe("stopped");
+			await ends.of(["launch_0"]);
+			answer.resolve();
+			await ends.of(["launch_1"]);
+		} finally {
+			answer.resolve();
+		}
+	},
+	30_000,
+);

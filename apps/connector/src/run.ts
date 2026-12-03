@@ -41,7 +41,7 @@ import {
 import type { GitHubGrantRequest, RunAiLaunch } from "./machine";
 import { endMachineAiLaunch, machineAiLaunch, NoAiAccount } from "./machine";
 import { type AiRelay, type RelayedLaunch, startAiRelay } from "./ai-relay";
-import { keepAiLaunch, type KeptAiLaunch } from "./ai-launch";
+import { AI_END_MS, keepAiLaunch, type KeptAiLaunch } from "./ai-launch";
 import { agentAiEnvironment, managedEnvironment } from "./ai-agent";
 import { type McpTokenFile, mcpTokenFile } from "./mcp-token";
 import { AgentFailed, AgentTimedOut, runAgent } from "./acp";
@@ -150,8 +150,6 @@ class AiLaunchFailed extends Error {
 	override name = "AiLaunchFailed";
 }
 
-/** How long the end of a run's AI launch may take before it is left to its deadline. */
-const AI_END_MS = 10_000;
 /**
  * How long an investigation's or prototype's agent may work before it is stopped. A build's or
  * rebuild's has no limit: nobody can tell beforehand how long its proofs take, so it works until it
@@ -547,11 +545,11 @@ export async function runWork(
 			let open = relayed;
 			let launcher = ai!;
 			// However long the run works, its launch is renewed before each deadline; a renewal
-			// Chopin refuses for good ends the run, and one that fails for now never does.
+			// Chopin refuses for good ends the run, and one that fails for now never does. One on its
+			// way as the run stops is left to `kept.stop`, which ends the launch it brings back.
 			kept = keepAiLaunch({
 				first: launched,
-				renew: async signal =>
-					await launcher.launch(claim.runToken, AbortSignal.any([signal, abort.signal])),
+				renew: async signal => await launcher.launch(claim.runToken, signal),
 				end: launch => launcher.end(launch),
 				replaced: next => open.replace(next.launch, next.providers, next.expiresAt),
 				lost: aiEnded,

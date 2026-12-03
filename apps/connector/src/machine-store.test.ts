@@ -39,6 +39,7 @@ import {
 } from "./machine-store";
 import { ConnectorError } from "./mcp";
 import { plannerEnvironment } from "./planner";
+import { ended } from "./testing/ended";
 
 import type { AdapterInstaller } from "./machine-store";
 import type { RepositoryStoreLogin } from "@chopin/protocol/machine-store";
@@ -634,6 +635,50 @@ describe("a launch's own login to its repository's database on the connector", (
 		expect(chopin.ended[0]).not.toBe(store.login);
 		await store.stop();
 	});
+
+	test(
+		"ends the login an ask on its way brings back once the launch has stopped, without waiting for it",
+		async () => {
+			let chopin = repositoryChopin();
+			let atomic = join(folder(), "run.agent", "atomic");
+			let asked = Promise.withResolvers<string>();
+			let answer = Promise.withResolvers<void>();
+			let ends = ended("database logins weren't ended");
+			let store = (await launchStore(await machineStore(), { run: "a-run" }, atomic, {
+				...chopin,
+				ask: async (url, token, credential, signal) => {
+					let made = await chopin.ask(url, token, credential);
+					if (!("run" in credential) || credential.run === "a-run") return made;
+					// Chopin makes the login at once, and is slow to send it; an abort drops the answer, as
+					// fetch does.
+					asked.resolve(made.login);
+					await Promise.race([
+						answer.promise,
+						new Promise((_, reject) =>
+							signal?.addEventListener("abort", () => reject(signal.reason))
+						),
+					]);
+					return made;
+				},
+				end: async (_url, _token, login) => ends.add(login),
+			})) as LaunchStore;
+			try {
+				void store.renew({ run: "a-other" });
+				let other = await asked.promise;
+				let stopping = await Promise.race([
+					store.stop().then(() => "stopped"),
+					Bun.sleep(2000).then(() => "waiting"),
+				]);
+				expect(stopping).toBe("stopped");
+				expect(ends.values).toEqual([store.login]);
+				answer.resolve();
+				await ends.of([other]);
+			} finally {
+				answer.resolve();
+			}
+		},
+		30_000,
+	);
 
 	test("keeps the machine's own store from a Chopin with no repository databases, and none when refused", async () => {
 		let store = await machineStore();
