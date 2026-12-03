@@ -2614,7 +2614,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				fail("run-unknown", "Chopin no longer runs this document's Planner on this machine.");
 			}
 		}
-		let guest = requester !== undefined && requester !== machineUser(machine) ? requester : undefined;
+		let guest = requester !== undefined && requester !== machineUser(machine)
+			? requester
+			: undefined;
 		if (guest !== undefined) {
 			let session = await auth.sessions.forUser(guest);
 			if (!session) {
@@ -4031,6 +4033,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function machineChoice(userId: string, channel: ChannelRecord, canPush: boolean) {
 		let { id: documentId, repositoryId } = channel;
 		await readChoices();
+		let pool = await poolShown(channel);
 		let serving = await auth.machines.list(userId);
 		let chosen = connections.chosen(documentId, userId);
 		let others = canPush ? await sharedByOthers(userId) : [];
@@ -4082,7 +4085,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			 * who chose it: how many of its machines have what the document needs, and how many of
 			 * those are connected now. Null where there is no pool, or none of its machines would do.
 			 */
-			pool: await poolShown(channel),
+			pool,
 			/** The caller's favorite machine, theirs or a teammate's, which Automatic prefers where it serves the repository. */
 			favorite: favorite ?? null,
 			planner: plannerState(userId, channel, serving),
@@ -4124,6 +4127,21 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						|| backed(machine.id),
 					runsPlanners: capable(machine.id),
 				}))),
+				// The pool, chosen as a whole: any of its machines that has what the document needs.
+				...pool
+					? [{
+						id: POOL_CHOICE,
+						label: pool.label,
+						teammate: false,
+						pool: true,
+						connected: pool.connected > 0,
+						createdAt: 0,
+						lastSeenAt: 0,
+						version: null,
+						service: true,
+						runsPlanners: !!options.planners && auth.machines.durable,
+					}]
+					: [],
 			],
 		};
 	}

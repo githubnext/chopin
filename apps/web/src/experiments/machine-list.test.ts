@@ -9,6 +9,7 @@ import {
 	machineMatches,
 	machineState,
 	platformName,
+	poolWords,
 	SHARE_DETAIL,
 	statusWords,
 	storeWords,
@@ -262,6 +263,13 @@ function actions(markup: string) {
 			.replace(/<[^>]+>/g, "").replaceAll("&#x27;", "'").trim()
 	);
 }
+
+test("the pool says how many of its machines are connected, and when it runs the person's work", () => {
+	expect(poolWords({ machines: 3, connected: 2 })).toBe(
+		"2 of 3 machines connected. Your work runs here when you have no machine of your own, or choose it.",
+	);
+	expect(poolWords({ machines: 1, connected: 0 })).toMatch(/^0 of 1 machine connected\./);
+});
 
 test("a machine's page lists what runs on it, whose it is, and where each waits in line", () => {
 	expect(workWords({ kind: "build", login: "ana", waiting: 2 })).toBe("Build for ana, 2nd in line");

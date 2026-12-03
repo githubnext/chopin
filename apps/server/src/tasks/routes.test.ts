@@ -4339,6 +4339,16 @@ let review = { planRevision: 0, graphVersion: 1, graphRevision: 1 };
 let readerApp = {
 	installation: async () => ({ id: 1, suspended: false, permissions: { contents: "read" } }),
 	token: async () => ({ token: "reader", expiresAt: Date.now() + 3_600_000, permissions: {} }),
+	repositoryFor: async (_token: string, owner: string, name: string) => ({
+		id: "R_test",
+		owner,
+		name,
+		fullName: checkout.repository,
+		defaultBranch: "main",
+		private: true,
+		url: "https://github.test",
+		permissions: { pull: true, push: true, admin: false },
+	}),
 } as unknown as GitHubApp;
 
 test("Build goes to the pool for someone with no machine, and a pool machine runs it as a guest launch", async () => {

@@ -34,6 +34,8 @@ export type ChoosableMachine = {
 	runsPlanners?: boolean;
 	/** A teammate's machine: its owner shares it, and only they change it. */
 	teammate?: boolean;
+	/** The server's pool, chosen as a whole: any of its machines that has what the document needs. */
+	pool?: boolean;
 	owner?: { login: string; avatarUrl: string };
 };
 
@@ -64,6 +66,8 @@ export type MachineChoiceState = {
 	 * person chooses: their choice runs their own builds and runs. Absent for the creator.
 	 */
 	creatorDecides?: boolean;
+	/** What a teammate's or pool machine must have to take the document's work, such as os:windows. */
+	needs?: string[];
 };
 
 export type MachineState = "connected" | "offline" | "reauthorize";
@@ -100,13 +104,15 @@ function automaticLabel(state: MachineChoiceState) {
 /**
  * Whether a document offers the machine choice: its button left of Build plan. Once the person
  * has added a machine, connected or not, and whatever repositories its checkouts are of, or the
- * document lists a teammate's shared machine; before that the Machines page is the way to add one.
+ * document lists a teammate's shared machine or the pool; before that the Machines page is the way
+ * to add one.
  */
 export function showsMachineChoice(
 	machines: readonly Pick<Machine, "id">[] | undefined,
 	state?: MachineChoiceState,
 ): boolean {
-	return !!machines?.length || !!state?.machines.some(machine => machine.teammate);
+	return !!machines?.length
+		|| !!state?.machines.some(machine => machine.teammate || machine.pool);
 }
 
 /** Why Build can't start: the chosen machine, the person's or a teammate's, is offline. Named. Automatic never is. */
