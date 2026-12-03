@@ -108,6 +108,15 @@ describe("reads, one at a time", () => {
 		expect(historyFailed(state, more.id)).toBe(state);
 	});
 
+	test("a refresh that lands clears a Show more that failed before it", () => {
+		let state = moreHistory(shown());
+		state = historyFailed(state, reading(state).id);
+		expect(historyView(state).moreStatus).toBe("error");
+		state = refreshHistory(state);
+		state = historyRead(state, reading(state).id, [page(["new", "a"], "p2b")]);
+		expect(historyView(state)).toMatchObject({ status: "ready", more: true, moreStatus: "idle" });
+	});
+
 	test("a page that could not be read says so, and is asked for again", () => {
 		let state = moreHistory(shown());
 		state = historyFailed(state, reading(state).id);
@@ -183,6 +192,33 @@ describe("cards are their query's", () => {
 
 	test("a search past the limits says so and shows nothing", () => {
 		expect(historyView(shown(), true)).toMatchObject({ status: "over-limit", cards: [] });
+	});
+
+	test("a refused repository that held the whole page shown offers no Show more, and reads again", () => {
+		let state = startHistory(wantHistory(EMPTY_HISTORY, ""));
+		state = historyRead(state, reading(state).id, [{
+			cards: [card("g1", "R_gone"), card("g2", "R_gone")],
+			next: "p2",
+			unavailable: [],
+			refused: [],
+		}]);
+		state = dropHistoryRepositories(state, new Set(["R_gone"]));
+		expect(historyView(state)).toMatchObject({ cards: [], more: false });
+		// What follows the page it held is read again from the first, without the repository.
+		expect(reading(state)).toMatchObject({ kind: "refresh", pages: 1 });
+	});
+
+	test("a refused repository during a read reads again once it lands, as it may hold its rows", () => {
+		let state = refreshHistory(shown());
+		let refresh = reading(state);
+		state = dropHistoryRepositories(state, new Set(["R_gone"]));
+		expect(state.reading).toBe(refresh);
+		state = historyRead(state, refresh.id, [{
+			cards: [card("a"), card("g1", "R_gone")],
+			unavailable: [],
+			refused: [],
+		}]);
+		expect(reading(state)).toMatchObject({ kind: "refresh", pages: 1 });
 	});
 
 	test("repositories the person can no longer read take their past decisions with them", () => {
