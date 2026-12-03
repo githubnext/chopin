@@ -3,12 +3,12 @@
  * sidecar less its transcript (`channel_state.sidecar_core`), so a document opens without reading
  * its whole Chat and a message is written as the entries that changed.
  *
- * Every write of a sidecar here writes them too, in its transaction, and sets
- * `channel_state.transcript_revision` to the revision they are true at; a commit that leaves the
- * sidecar as it was keeps them and moves that revision with the document's. A release that predates
- * them writes the sidecar alone, which leaves them behind the document's revision: they are read
- * only while they are not, and the sidecar is read instead until the next write here. A sidecar
- * whose transcript the rows can't hold keeps no core and no revision, so it is read whole.
+ * Every write of a sidecar here writes them, in its transaction, and the sidecar itself without its
+ * transcript, and sets `channel_state.transcript_revision` to the revision they are true at; a commit
+ * that leaves the sidecar as it was keeps them and moves that revision with the document's. A
+ * document no release since 062 has written keeps its transcript in its sidecar, and its rows are
+ * behind its revision: it is read from its sidecar until its next write here. A sidecar whose
+ * transcript the rows can't hold keeps it itself, with no core and no revision, so it is read whole.
  *
  * The core is kept as the sidecar is, JSON text in a `jsonb` string: a `jsonb` object refuses a NUL
  * or a lone surrogate, which a sidecar's strings may hold (`docs/storage.md`). An entry is text.
@@ -65,6 +65,11 @@ export function transcriptRows(sidecar: unknown): TranscriptRows | undefined {
 			};
 		}),
 	};
+}
+
+/** The sidecar as `channel_state.sidecar` keeps it: less its transcript where its rows hold it. */
+export function storedSidecar(sidecar: unknown, transcript: TranscriptRows | undefined): string {
+	return transcript ? transcript.core : JSON.stringify(sidecar);
 }
 
 /**

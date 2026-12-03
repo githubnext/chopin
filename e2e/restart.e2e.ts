@@ -421,8 +421,18 @@ test("a restart that outlasts its quiet period is then told as any other lost co
 async function stored(database: string, room: string, text: string): Promise<number> {
 	let connection = new SQL(database);
 	try {
+		// The Chat is in its rows where they are true at the document's revision, and the sidecar then
+		// holds the rest; otherwise the sidecar holds it all.
 		let [row] = await connection<{ body: string }[]>`
-			SELECT sidecar::text AS body FROM channel_state WHERE channel_id = ${room}
+			SELECT channel_state.sidecar::text || CASE
+				WHEN channel_state.transcript_revision = channels.revision THEN coalesce((
+					SELECT string_agg(entry, '' ORDER BY ord) FROM chat_entries
+					WHERE chat_entries.channel_id = channel_state.channel_id
+				), '')
+				ELSE ''
+			END AS body
+			FROM channel_state JOIN channels ON channels.id = channel_state.channel_id
+			WHERE channel_state.channel_id = ${room}
 		`;
 		return row ? row.body.split(text).length - 1 : 0;
 	} finally {

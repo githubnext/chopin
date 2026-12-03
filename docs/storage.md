@@ -14,7 +14,7 @@ Browsers keep a cache of the documents their reader opened, described in [Docume
 
 ## State model
 
-Every document ("channel") has a versioned JSON snapshot called its **sidecar** stored alongside its collaborative Yjs document. The sidecar holds document revision counters, questions, comments, shared drafts, top-level Chat messages, parent/child links, MCP update replay records, implementation graphs, active build state, and lifecycle history.
+Every document ("channel") has a versioned JSON snapshot called its **sidecar** stored alongside its collaborative Yjs document. The sidecar holds document revision counters, questions, comments, shared drafts, top-level Chat messages, parent/child links, MCP update replay records, implementation graphs, active build state, and lifecycle history. PostgreSQL keeps the top-level Chat messages in rows of their own (`chat_entries`) and saves the sidecar without them; a load puts them back.
 
 Key properties of the sidecar:
 
@@ -88,7 +88,7 @@ Additional schema rules worth knowing:
 
 - **Unanswered decision count:** JavaScript maintains `channel_state.unanswered_decisions` directly rather than using a SQL generated column, because sidecar JSON text can contain escaped NULs or unpaired UTF-16 surrogates that PostgreSQL `JSONB` rejects.
 - **Open decision cards (`channel_state.open_cards`):** Computed on every commit alongside `unanswered_decisions` (storing card summaries without volatile draft revisions, sanitizing NULs and lone surrogates for `JSONB`) so the Decisions inbox lists cards without reading sidecars. Migration 058 adds the columns cleanly without locking on data backfill; the lease holder backfills stale rows in batches (`decisionInbox.backfill`), and inbox reads refresh stale rows on demand.
-- **Chat transcript rows (`chat_entries`):** Written transactionally on every sidecar write: only the entries whose place or SHA-256 digest changed, with the sidecar less its transcript (`channel_state.sidecar_core`, JSON text in a `JSONB` string as the sidecar is, since its strings may hold NULs and lone surrogates) and `channel_state.transcript_revision` set to the revision written; a commit that leaves the sidecar as it was moves that revision with the document's, if it was current. A sidecar whose transcript the rows cannot hold (none, or entries not each told apart by an id) is kept whole, with no core and no revision, so the rows are current only where both are set and the revision is the document's. `(channel_id, ord)` is unique, checked at commit so entries can change places in one write. The sidecar still holds the transcript too, so an earlier release reads every document as before. Rows are stale when `transcript_revision` is not the document's revision (a document not written since migration 062, or one an earlier release committed), and such a document is read from its sidecar until its next write. Every reader of a stored document goes through `loadStored` (`plan/service.ts`). Rolling back past 062 loses nothing, since every sidecar still holds its transcript: see [Rolling back past migration 062](#rolling-back-past-migration-062).
+- **Chat transcript rows (`chat_entries`):** Written transactionally on every sidecar write: only the entries whose place or SHA-256 digest changed, with `channel_state.transcript_revision` set to the revision written; a commit that leaves the sidecar as it was moves that revision with the document's, if it was current. The sidecar itself is saved without its transcript (`channel_state.sidecar`, `sidecar_core`, and a checkpoint taken at that revision), so a Chat message and the checkpoint after it write a few rows and a small sidecar; a whole load puts the rows back. `sidecar_core` is JSON text in a `JSONB` string, as the sidecar is, since its strings may hold NULs and lone surrogates. A sidecar whose transcript the rows cannot hold (none, or entries not each told apart by an id) keeps its transcript itself, with no core and no revision, so the rows are current only where both are set and the revision is the document's. `(channel_id, ord)` is unique, checked at commit so entries can change places in one write. Rows are stale when `transcript_revision` is not the document's revision (a document not written since migration 062), and such a document is read from its sidecar, which still holds its transcript, until its next write. Every reader of a stored document goes through `loadStored` (`plan/service.ts`). Rolling back goes to the release that added 062, which reads the rows where they are current; a release before 062 cannot open a document this one wrote until its transcript is put back into its sidecar: see [Rolling back past migration 062](#rolling-back-past-migration-062).
 - **Settled decision cards (`decision_history`):** Updated transactionally on every sidecar write whenever the settled-card digest (`channel_state.history_digest`) changes. Migration 061 adds the table and columns without a blocking backfill; the lease holder backfills stale documents one at a time under row locks (`decisionInbox.backfillHistory`). Searches filter readable documents first, then seek each document's newest-first index.
 - **Parent/child links:** `channels.parent_channel_id` enforces one-level nesting within the same repository (no grandchildren, no cross-repo parents). `research_workspaces.published_channel_id` restricts deletion so published research links stay intact.
 - **Archive generations:** `channels.archive_generation` increments on every archive and never decreases on restore. Archiving locks the document row so any AI launch prepared before the archive cannot write new placeholders afterward.
@@ -191,18 +191,33 @@ The Docker image runs migrations automatically before starting the server; overr
 
 ## Rolling back past migration 062
 
-A release before migration 062 (`chat_entries`) refuses to start on a database 062 has run on, including one it served while a release with 062 started beside it. To go back to it, stop every server and run this in one transaction:
+A release before migration 062 (`chat_entries`) refuses to start on a database 062 has run on, including one it served while a release with 062 started beside it, and cannot open a document whose sidecar this release saved without its transcript. To go back to it, stop every server and run this in one transaction. It puts each transcript the rows hold back into its sidecar, only where the rows are true at the document's revision (a sidecar written since by an earlier release is newer, and already whole), building the JSON as text so that NULs and lone surrogates are kept; then it undoes 062:
 
 ```sql
 BEGIN;
 LOCK TABLE channels, channel_state, chat_entries IN ACCESS EXCLUSIVE MODE;
+UPDATE channel_state
+SET sidecar = to_jsonb(
+	left(channel_state.sidecar_core #>> '{}', -1)
+	|| CASE WHEN channel_state.sidecar_core #>> '{}' = '{}' THEN '' ELSE ',' END
+	|| '"transcript":['
+	|| coalesce((
+		SELECT string_agg(chat_entries.entry, ',' ORDER BY chat_entries.ord)
+		FROM chat_entries WHERE chat_entries.channel_id = channel_state.channel_id
+	), '')
+	|| ']}'
+)
+FROM channels
+WHERE channels.id = channel_state.channel_id
+	AND channel_state.sidecar_core IS NOT NULL
+	AND channel_state.transcript_revision = channels.revision;
 DROP TABLE chat_entries;
 ALTER TABLE channel_state DROP COLUMN sidecar_core, DROP COLUMN transcript_revision;
 DELETE FROM chopin_migrations WHERE id = '062_chat_entries';
 COMMIT;
 ```
 
-It loses nothing: every sidecar still holds its whole transcript. A release with 062 started again runs it again, and reads each document from its sidecar until its next write.
+A checkpoint's copy of a sidecar is read only for a document whose own sidecar was never saved, which this release keeps whole, so checkpoints need nothing. A release with 062 started again runs it again, and reads each document from its sidecar until its next write.
 
 ## A live database from an earlier release
 
