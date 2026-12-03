@@ -134,6 +134,28 @@ describe("greeting a socket that opens a document", () => {
 		}
 	});
 
+	test("sends an opener answered as the document was restored only the rest, once", async () => {
+		let { plan } = await openPlan("# Release\n\nBody.\n");
+		appendEntries(plan.chat, said("Ready to ship."));
+		let opener = socket();
+		let gone = socket(undefined, "ben");
+		try {
+			expect(await greetJoinedPlan(plan, opener.ws, OPEN, true, () => true, undefined, true))
+				.toBe(true);
+			expect(opener.kinds()).toEqual([
+				"comment:sync",
+				"chat:history",
+				"conversation-plan:snapshot",
+			]);
+			// One that left since its answer hears of it through its own close.
+			expect(await greetJoinedPlan(plan, gone.ws, OPEN, true, () => false, undefined, true))
+				.toBe(false);
+			expect(gone.frames).toEqual([]);
+		} finally {
+			await Service.close(plan);
+		}
+	});
+
 	test("sends what the one-step greeting sent, when nothing changes in between", async () => {
 		let value = Questions.identify({
 			questions: [{

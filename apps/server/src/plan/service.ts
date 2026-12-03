@@ -115,8 +115,8 @@ const INVALID_WINDOW_MS = 10 * 60 * 1_000;
 /** Close code for a client that keeps sending updates the document rejects. */
 const ABUSIVE = 4003;
 
-/** Close code for a client that keeps sending updates faster than the limit. */
-const TOO_FAST = 4429;
+/** Close code for a client that keeps sending updates, or frames, faster than the limit. */
+export const TOO_FAST = 4429;
 
 type Queued = {
 	ws: Socket;
@@ -362,6 +362,11 @@ export type Plan = {
 	flushing: Promise<void>;
 	meters: WeakMap<Socket, Meter>;
 	persistence: Persistence;
+	/**
+	 * Set while the document is open but its Chat transcript is still being read from its own rows
+	 * (`open`): its Chat is not the stored one yet, so nothing of it may be saved.
+	 */
+	transcriptPending?: true;
 };
 
 function decode(value: string): Uint8Array {
@@ -467,13 +472,19 @@ function jsonState(plan: Plan, chat?: ChatView): { value: JsonValue; text: strin
 }
 
 /** `projected`, when given, is the canonical MDX of the document as it is now. */
-function capture(plan: Plan, chat?: ChatView, projected?: string): Captured {
+/**
+ * What a plan would store now. `opening` is what an opening takes as stored: it is checked as an
+ * open always checked it, and carries no title, which nothing it is used for reads.
+ */
+function capture(plan: Plan, chat?: ChatView, projected?: string, opening = false): Captured {
+	// Saving a Chat that has not been read yet would store it empty.
+	if (plan.transcriptPending) throw new Error(`${plan.id}'s Chat is still being read`);
 	assertEventCapacity(plan.conversationPlan, plan.pendingCardActions.length);
-	if (plan.persistence) assertOptionCapacity(plan);
+	if (plan.persistence && !opening) assertOptionCapacity(plan);
 	let sidecar = jsonState(plan, chat);
 	let source = projected ?? room.project(plan.document);
 	return {
-		...(plan.document.titleKey !== undefined
+		...(plan.document.titleKey !== undefined && !opening
 			? { title: displayTitle(documentTitleText(parse(source)) ?? "") }
 			: {}),
 		revision: plan.revision,
@@ -595,10 +606,17 @@ function definitionShape(value: Question.Definition) {
 	]);
 }
 
+/**
+ * A stored sidecar, checked, as a document opens with it. `later` restores one whose transcript is
+ * read after the document's reply (its own rows, `chat_entries`): it has none yet, and what can only
+ * be checked against the transcript (sources, notices, the analysis's messages) is checked when it
+ * is restored again with it.
+ */
 function restoredState(
 	value: JsonValue,
 	pristine: boolean,
 	scope?: { channelId: string; repositoryId: string },
+	later = false,
 ): Sidecar {
 	if (value === null && pristine) {
 		return {
@@ -614,7 +632,9 @@ function restoredState(
 	if (!value || typeof value !== "object" || Array.isArray(value)) {
 		throw new Error("hosted channel has an invalid sidecar");
 	}
-	let item = value as Record<string, JsonValue>;
+	let item = later
+		? { ...value, transcript: [] } as Record<string, JsonValue>
+		: value as Record<string, JsonValue>;
 	let keys = Object.keys(item).sort();
 	let legacy = item.creation === undefined
 		&& (item.brief !== undefined || item.origin !== undefined);
@@ -739,7 +759,7 @@ function restoredState(
 	}
 	let transcript = objects(item.transcript, "transcript entry");
 	let savedMessages = new Map(transcript.map(entry => [entry.id, entry]));
-	for (let record of records) {
+	for (let record of later ? [] : records) {
 		for (let origin of Object.values(record.optionOrigins)) {
 			if (!origin.source) continue;
 			let message = savedMessages.get(origin.source.messageId);
@@ -794,9 +814,11 @@ function restoredState(
 	let mcpUpdates = restoreMcpUpdates(item.mcpUpdates);
 	let conversationPlan = restoreConversationPlan(
 		item.conversationPlan,
-		transcript as unknown as Chat.Chat["entries"],
+		later ? undefined : transcript as unknown as Chat.Chat["entries"],
 	);
-	validateScopedNotices(transcript as unknown as Chat.Chat["entries"], conversationPlan, records);
+	if (!later) {
+		validateScopedNotices(transcript as unknown as Chat.Chat["entries"], conversationPlan, records);
+	}
 	for (let record of records) {
 		for (let [optionId, origin] of Object.entries(record.optionOrigins)) {
 			if (
@@ -842,9 +864,11 @@ function restoredState(
 	let pendingCardActions = restorePendingCardActions(item.pendingCardActions);
 	let messageIds = new Set(transcript.map(entry => entry.id as string));
 	if (
-		conversationPlan.queue.some(entry => !messageIds.has(entry.messageId))
-		|| conversationPlan.analysis.some(entry => !messageIds.has(entry.messageId))
-		|| conversationPlanRetries.some(entry => !messageIds.has(entry.messageId))
+		!later && (
+			conversationPlan.queue.some(entry => !messageIds.has(entry.messageId))
+			|| conversationPlan.analysis.some(entry => !messageIds.has(entry.messageId))
+			|| conversationPlanRetries.some(entry => !messageIds.has(entry.messageId))
+		)
 	) throw new Error("hosted channel has conversation analysis without a source message");
 	return {
 		version: 1,
@@ -1518,6 +1542,7 @@ async function restoreHosted(id: string, loaded: StoredChannel): Promise<Restore
 		persistedSidecar,
 		pristine,
 		{ channelId: loaded.channel.id, repositoryId: loaded.channel.repositoryId },
+		!!loaded.transcriptRows,
 	);
 	let persistedJobs = persistedSidecar && typeof persistedSidecar === "object"
 			&& !Array.isArray(persistedSidecar)
@@ -1694,20 +1719,66 @@ export function openingTitle(
 }
 
 /** Restore one durable channel into its authoritative in-memory document. */
+/**
+ * A channel's stored state with its whole sidecar, its Chat transcript included: from the
+ * transcript's own rows where they are current (`chat_entries`), and from the sidecar's copy where
+ * an earlier release wrote past them. Every reader of a stored document reads it so.
+ */
+export async function loadStored(
+	storage: Pick<StorageAdapter, "collaboration">,
+	id: string,
+	now: Date,
+): Promise<StoredChannel | undefined> {
+	for (let attempt = 0; attempt < 2; attempt++) {
+		let loaded = await storage.collaboration.load(id, now, true);
+		if (!loaded?.transcriptRows) return loaded;
+		let transcript = await storage.collaboration.transcript(id, loaded.channel.revision);
+		if (transcript) return withTranscript(loaded, transcript);
+	}
+	// Written again between its two reads, twice over: read whole, in one.
+	return storage.collaboration.load(id, now);
+}
+
+function withTranscript(loaded: StoredChannel, transcript: JsonValue[]): StoredChannel {
+	let { transcriptRows: _rows, ...rest } = loaded;
+	return { ...rest, sidecar: { ...loaded.sidecar as Record<string, JsonValue>, transcript } };
+}
+
+/**
+ * Open a stored document. Where its Chat transcript is kept in its own rows, they are read beside
+ * the document, and `ready`, when given, is called with the document as soon as it is restored and
+ * its anchors carried, before its transcript is in: the browser that opened it is answered then. The
+ * plan is returned, and anything of it saved, only once the transcript is in; a save the opening
+ * itself makes (a title, interrupted jobs, a first checkpoint) waits for it.
+ */
 export async function open(
 	id: string,
 	backend: Backend,
 	server: Server<SocketData>,
+	ready?: (plan: Plan) => void,
 ): Promise<Plan> {
 	// The checkpoint's copy of the sidecar is read only where the channel's own is unsaved.
 	let loaded = await backend.storage.collaboration.load(id, new Date(), true);
 	if (!loaded) throw new Error(`channel ${id} does not exist`);
-	let { document, source, needsInitialCheckpoint, sidecar, persistedSidecar, interruptedJobs } =
-		await restoreHosted(id, loaded);
+	// The transcript's rows, true at this revision, are read while the document is restored.
+	let reading = loaded.transcriptRows
+		? backend.storage.collaboration.transcript(id, loaded.channel.revision)
+		: undefined;
+	// Read even if the open fails before it is waited on, so it never rejects unheard.
+	reading?.catch(() => {});
+	let restored = await restoreHosted(id, loaded);
+	let { document, source, needsInitialCheckpoint, interruptedJobs } = restored;
+	let { sidecar, persistedSidecar } = restored;
 	// What Chat's waiting messages need is kept apart from their entries (`chat/message-queue.ts`).
 	let line = loaded.channel.parentChannelId
 		? []
 		: await backend.storage.chatQueue?.list(id) ?? [];
+	let chat = () =>
+		Chat.restore(sidecar.transcript, sidecar.initiativePaused, line, "", {
+			...(sidecar.transcriptSeq !== undefined ? { lastSeq: sidecar.transcriptSeq } : {}),
+			// A turn the process before handed over is the root's alone: a child has no Chat.
+			...(loaded.channel.parentChannelId ? {} : { handed: handedTurn(id) }),
+		});
 
 	let plan: Plan = {
 		id,
@@ -1723,11 +1794,8 @@ export async function open(
 		presence: presence.create(),
 		questions: Questions.restore(sidecar.openQuestions),
 		comments: Comments.create(),
-		// A turn the process before handed over is the root's alone: a child has no Chat.
-		chat: Chat.restore(sidecar.transcript, sidecar.initiativePaused, line, "", {
-			...(sidecar.transcriptSeq !== undefined ? { lastSeq: sidecar.transcriptSeq } : {}),
-			...(loaded.channel.parentChannelId ? {} : { handed: handedTurn(id) }),
-		}),
+		// Until the transcript is in, a Chat of nothing, which nothing reads or saves.
+		chat: reading ? Chat.restore([]) : chat(),
 		conversationPlan: sidecar.conversationPlan ?? restoreConversationPlan(undefined),
 		conversationPlanRetries: sidecar.conversationPlanRetries ?? [],
 		conversationPlanJobs: sidecar.conversationPlanJobs ?? [],
@@ -1755,37 +1823,74 @@ export async function open(
 		flushing: Promise.resolve(),
 		meters: new WeakMap(),
 		persistence: undefined as unknown as Persistence,
+		...(reading ? { transcriptPending: true as const } : {}),
 	};
 
-	let committed = capture(plan, undefined, source);
-	plan.persistence = {
+	let close = () => {
+		// An opener answered with this document is then refused, not sent what is destroyed here.
+		if (plan.persistence) plan.persistence.closing = true;
+		if (plan.persistence?.checkpointTimer) clearTimeout(plan.persistence.checkpointTimer);
+		Questions.shutdown(plan.questions);
+		presence.destroy(plan.presence);
+		plan.document.doc.destroy();
+	};
+	// The transcript from its rows, checked with the sidecar as a whole as an open always checks it,
+	// and Chat restored with it. Rows written past since the load are not this revision's.
+	let read = async () => {
+		if (!reading) return;
+		let transcript = await reading;
+		reading = undefined;
+		if (!transcript) throw new Error(`${id} was written to while it opened`);
+		persistedSidecar = { ...persistedSidecar as Record<string, JsonValue>, transcript };
+		let whole = restoredState(persistedSidecar, false, {
+			channelId: loaded.channel.id,
+			repositoryId: loaded.channel.repositoryId,
+		});
+		sidecar = { ...sidecar, transcript: whole.transcript };
+		plan.conversationPlan = whole.conversationPlan ?? restoreConversationPlan(undefined);
+		plan.chat = chat();
+		delete plan.transcriptPending;
+	};
+	// What storage holds, as of the load: the sidecar's half once the transcript is in.
+	let stored = {
 		...backend,
 		channelId: id,
 		repositoryId: loaded.channel.repositoryId,
-		committedUnanswered: sidecarUnansweredDecisions(committed.sidecar),
-		committedOpenCards: JSON.stringify(sidecarOpenCards(persistedSidecar)),
 		committedTitle: loaded.channel.title,
 		revision: loaded.channel.revision,
 		sequence: loaded.latestSequence,
-		lastSidecar: committed.sidecarText,
 		checkpointTimer: undefined,
-		committedEpoch: committed.epoch,
-		committedSource: committed.source,
-		committedDocument: committed.document,
-		committedSidecar: committed.sidecar,
 		closing: false,
 	};
-	if (interruptedJobs) {
-		plan.persistence.lastSidecar = JSON.stringify(persistedSidecar);
-		plan.persistence.committedSidecar = persistedSidecar;
-	}
+	let persisted = (projected: string) => {
+		let committed = capture(plan, undefined, projected, true);
+		plan.persistence = {
+			...stored,
+			committedUnanswered: sidecarUnansweredDecisions(committed.sidecar),
+			committedOpenCards: JSON.stringify(sidecarOpenCards(persistedSidecar)),
+			lastSidecar: committed.sidecarText,
+			committedEpoch: committed.epoch,
+			committedSource: committed.source,
+			committedDocument: committed.document,
+			committedSidecar: committed.sidecar,
+		};
+		if (interruptedJobs) {
+			plan.persistence.lastSidecar = JSON.stringify(persistedSidecar);
+			plan.persistence.committedSidecar = persistedSidecar;
+		}
+	};
 	try {
-		if (interruptedJobs) await persistExclusive(plan, true);
 		let opening = openingTitle(document, source, {
 			titles: !!backend.documentTitles,
 			title: loaded.channel.title,
 			active: !implementationActive(plan) && !loaded.channel.archivedAt,
 		});
+		// What the opening saves carries the transcript, so it waits for it.
+		if (interruptedJobs || opening.rewrite || needsInitialCheckpoint) {
+			await read();
+			persisted(source);
+		}
+		if (interruptedJobs) await persistExclusive(plan, true);
 		if (opening.rewrite) {
 			if (opening.revised) plan.revision++;
 			await replaceHosted(
@@ -1796,13 +1901,13 @@ export async function open(
 			announceTitle(plan);
 		} else if (needsInitialCheckpoint) await checkpointHosted(plan);
 	} catch (error) {
-		if (plan.persistence.checkpointTimer) clearTimeout(plan.persistence.checkpointTimer);
-		Questions.shutdown(plan.questions);
-		presence.destroy(plan.presence);
-		plan.document.doc.destroy();
+		close();
 		throw error;
 	}
 
+	// What was stored, as an opening always took it: before its anchors are carried, so that the
+	// first save writes what carrying them changed.
+	let uncarried = { records: new Map(plan.records), threads: new Map(plan.threads) };
 	// Guarded because this is the last thing between a channel and being open. A
 	// plan whose highlights are stale is worth having; one that refuses to open
 	// because a decision could not be placed is not.
@@ -1813,6 +1918,35 @@ export async function open(
 		console.error(`[plan] could not carry anchors into ${id}:`, err);
 	}
 
+	if (!plan.persistence) {
+		if (ready) {
+			// Answered with the document as storage holds it; nothing is saved before `persisted`.
+			plan.persistence = {
+				...stored,
+				committedUnanswered: 0,
+				committedOpenCards: "",
+				lastSidecar: "",
+				committedEpoch: document.epoch,
+				committedSource: source,
+				committedDocument: new Uint8Array(),
+				committedSidecar: null,
+			};
+			ready(plan);
+		}
+		try {
+			await read();
+			let carried = { records: plan.records, threads: plan.threads };
+			Object.assign(plan, uncarried);
+			try {
+				persisted(source);
+			} finally {
+				Object.assign(plan, carried);
+			}
+		} catch (error) {
+			close();
+			throw error;
+		}
+	}
 	rememberImplementationLock(plan);
 	backend.rejoinPlannerQuestions?.(plan, server);
 	return plan;

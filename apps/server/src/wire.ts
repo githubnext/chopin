@@ -51,6 +51,8 @@ export type SocketData = Identity & {
 	accessCheckedAt: number;
 	authorizationTimer?: ReturnType<typeof setTimeout>;
 	authorizationRefresh?: Promise<AuthorizationResult>;
+	/** Settles once the last frame this socket sent has started being handled (`receive`). */
+	intake?: Promise<void>;
 	closed?: boolean;
 };
 

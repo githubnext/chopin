@@ -457,13 +457,20 @@ if (database) {
 			// Simulate a durable lifecycle release while this server has no open room.
 			let sql = new SQL(database);
 			try {
+				// The sidecar less its Chat, which a document opens from, is released with it.
 				await sql`
 					UPDATE channel_state
-					SET sidecar = to_jsonb(jsonb_set(
-						(sidecar #>> '{}')::jsonb - 'execution',
-						'{graph,versions,0,state}',
-						'"approved"'::jsonb
-					)::text)
+					SET
+						sidecar = to_jsonb(jsonb_set(
+							(sidecar #>> '{}')::jsonb - 'execution',
+							'{graph,versions,0,state}',
+							'"approved"'::jsonb
+						)::text),
+						sidecar_core = to_jsonb(jsonb_set(
+							(sidecar_core #>> '{}')::jsonb - 'execution',
+							'{graph,versions,0,state}',
+							'"approved"'::jsonb
+						)::text)
 					WHERE channel_id = ${channelId}
 				`;
 			} finally {

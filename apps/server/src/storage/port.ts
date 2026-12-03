@@ -53,6 +53,7 @@ import type {
 	DocumentVersion,
 	EnqueueBackgroundJob,
 	FailBackgroundJob,
+	JsonValue,
 	Lease,
 	LeasePeek,
 	LinkResearchTurnJob,
@@ -441,6 +442,13 @@ export interface CollaborationStore {
 	 * it otherwise: a sidecar holds the whole Chat, so reading both copies doubles what an open waits on.
 	 */
 	load(channelId: string, now: Date, lean?: boolean): Promise<StoredChannel | undefined>;
+	/**
+	 * A document's Chat transcript from its own rows, in order, as they are at `revision`: nothing
+	 * where the document has moved past it or its rows are behind it (an earlier release wrote its
+	 * sidecar alone), and its sidecar's transcript is then the one to read. A lean load that found its
+	 * rows current (`StoredChannel.transcriptRows`) reads them with this.
+	 */
+	transcript(channelId: string, revision: number): Promise<JsonValue[] | undefined>;
 	commit(input: CommitChannel): Promise<CommitResult>;
 	replace(input: ReplaceChannel): Promise<CommitResult>;
 	checkpoint(input: SaveCheckpoint): Promise<void>;

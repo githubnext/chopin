@@ -88,11 +88,20 @@ import { createConversationRuntime } from "./conversation-plan/runtime";
 import { createEditingUnlocked } from "./plan/editing-unlocked";
 import { researchBriefDefinition } from "./jobs/research-brief";
 import {
+	admitFrame,
+	answerOpen,
+	answerWhenRestored,
+	FLEETING,
 	greetJoinedPlan,
+	inTurn,
+	letIn,
 	prepareOpenedPlan,
 	readyPlan,
 	recoverAttachedPlan,
+	restoring,
+	stopAnswering,
 } from "./conversation-plan/service-opening";
+import type { Admitting } from "./conversation-plan/service-opening";
 import { handleConversationCommand } from "./conversation-plan/commands";
 import { handleResearchCommand } from "./conversation-plan/research-commands";
 import { startAcceptedResearch } from "./conversation-plan/accepted-research";
@@ -187,7 +196,7 @@ import { decisionGeneration } from "./questions/card-actions";
 import { createHumanInput, rejoinInput } from "./harness/atomic/human-input";
 import type { RejoinHost } from "./harness/remote/link";
 import { deterministicChannelId } from "./channels/id";
-import type { Research as ResearchWire } from "@chopin/protocol";
+import type { Incoming, Research as ResearchWire } from "@chopin/protocol";
 import { investigationFinding } from "./experiments/document";
 import { backfillPlannerAskThreads } from "./questions/backfill";
 import { registerResearchWorkspaceRoutes } from "./research/routes";
@@ -838,10 +847,21 @@ function scheduleResearchRecovery(deferred: number): void {
  * Two clients opening at the same moment must not build two documents, so the
  * first stores its promise and the second waits on it.
  */
-async function plan(room: Rooms.Room, server: Server<SocketData>): Promise<Service.Plan> {
+/**
+ * The room's plan, opened if it is not. `restored`, when given, is called with the document as soon
+ * as it is restored, while its Chat is still being read from storage (`Service.open`), so its opener
+ * is answered first; it is not called where the plan is opened whole first (an open that saves) or
+ * was already open.
+ */
+async function plan(
+	room: Rooms.Room,
+	server: Server<SocketData>,
+	restored?: (document: Service.Plan) => void,
+): Promise<Service.Plan> {
 	if (room.closing) await room.closing;
 	if (deletingChannels.has(room.id)) throw new Error("document is unavailable");
 	if (room.opening) {
+		if (restored) answerWhenRestored(room, restored);
 		let opened = await room.opening;
 		conversationRuntime.wake(opened);
 		return opened;
@@ -851,10 +871,13 @@ async function plan(room: Rooms.Room, server: Server<SocketData>): Promise<Servi
 		return room.plan;
 	}
 	let backend = documentBackend();
+	let ready = restoring(room, restored);
 	let opening = room.opening ??= withDocumentLock(room.id, async () => {
 		if (deletingChannels.has(room.id)) throw new Error("document is unavailable");
 		if (room.plan) return room.plan;
-		let opened = await Service.open(room.id, backend, server);
+		let opened = await Service.open(room.id, backend, server, ready).finally(() =>
+			stopAnswering(room)
+		);
 		let channel: ChannelRecord | undefined;
 		await prepareOpenedPlan(room, opened, async () => {
 			channel = await storage.channels.get(room.id);
@@ -902,7 +925,10 @@ async function plan(room: Rooms.Room, server: Server<SocketData>): Promise<Servi
 		}
 		return opened;
 	} finally {
-		if (room.opening === opening) room.opening = undefined;
+		if (room.opening === opening) {
+			room.opening = undefined;
+			stopAnswering(room);
+		}
 	}
 }
 
@@ -1804,45 +1830,58 @@ async function plannerWritable(
 	return true;
 }
 
+/** What letting a frame into its room reads of this process (`admitFrame`). */
+const admitting: Admitting = {
+	cutting: () => cutting,
+	rooms: id => Rooms.get(id),
+	deleting: id => deletingChannels.has(id),
+	viewer: kind => VIEWER_ALLOWED.has(kind),
+	access: refreshAccess,
+	fail,
+};
+
 async function receive(ws: Socket, raw: string): Promise<void> {
 	let frame = incomingFrame(raw);
 	if (!frame) return;
-	// The cut has begun: an edit, a message or a request is neither applied nor answered. The
-	// client keeps what it sent until a server acknowledges it, and sends it to the next one.
-	if (cutting && frame.kind !== "session:ping") return;
-
-	let room = Rooms.get(ws.data.room);
-	if (!room) return;
-	if (deletingChannels.has(room.id)) {
-		if (frame.rid) fail(ws, frame.rid, "document is unavailable");
+	let incoming = frame;
+	// Checked again as it is handled, with nothing awaited between: what changed while it waited counts.
+	let enter = (room: Rooms.Room) =>
+		letIn(ws, incoming, room, admitting) ? handle(ws, incoming, room) : Promise.resolve();
+	// A ping, who is typing and where a cursor is change nothing of the document, so they wait for no
+	// other frame.
+	if (frame.kind === "session:ping" || FLEETING.has(frame.kind)) {
+		let room = await admitFrame(ws, frame, admitting);
+		if (room) await enter(room);
 		return;
 	}
-	if (!VIEWER_ALLOWED.has(frame.kind)) {
-		// A typing report shows its writer to the room at once, so it is taken on the socket's current
-		// grant, not the one cached since its last check.
-		let access = await refreshAccess(ws, frame.kind === "chat:typing");
-		if (access === "unavailable") {
-			if (frame.rid) fail(ws, frame.rid, "authorization is temporarily unavailable", PASSING);
-			return;
-		}
-		if (access === "denied") {
-			if (frame.rid) fail(ws, frame.rid, "authorization expired");
-			ws.close(4403, "authorization expired");
-			return;
-		}
-	}
-	if (!ws.data.canEdit && !VIEWER_ALLOWED.has(frame.kind)) {
-		if (frame.rid) fail(ws, frame.rid, "repository write access is required");
-		return;
-	}
+	let taken = await inTurn(ws.data, raw.length, () => admitFrame(ws, incoming, admitting), enter);
+	// More waiting to be let in than any client sends while a document opens.
+	if (!taken && !ws.data.closed) ws.close(Service.TOO_FAST, "frames too fast");
+}
 
+/** A frame let into its room (`admitFrame`, `letIn`), handled there. */
+async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<void> {
 	switch (frame.kind) {
 		case "session:ping":
 			return tell(ws, { kind: "session:ping", ts: 0, rid: frame.rid });
 
 		case "plan:open": {
+			// Answered with the document once it is restored, ahead of its Chat, which is still read.
+			let answered: Promise<void> | undefined;
+			let here = () =>
+				Rooms.get(room.id) === room && !room.closing && !deletingChannels.has(room.id)
+				&& !ws.data.closed && ws.data.room === room.id && room.members.get(ws.data.client) === ws;
 			try {
-				let opened = await plan(room, server);
+				let opened = await plan(room, server, document => {
+					answered = answerOpen(document, ws, frame, here, async () => {
+						let people = await pictures(storage.users, {
+							logins: named(document),
+							ids: builders(document),
+						}).catch(() => []);
+						if (here()) present(ws, people);
+					});
+				});
+				await answered;
 				let currentChannel = await storage.channels.get(room.id);
 				if (currentChannel) applyChannelAccess(ws, currentChannel, ws.data.canManage);
 				announceAlone(room);
@@ -1871,6 +1910,7 @@ async function receive(ws: Socket, raw: string): Promise<void> {
 					parent
 						? { working: thread => Chat.workingFor(Rooms.get(parent)?.plan?.chat, thread, room.id) }
 						: undefined,
+					!!answered,
 				);
 				// A socket or room gone while the greeting waited is sent nothing more.
 				if (!greeted) return;
@@ -1899,11 +1939,14 @@ async function receive(ws: Socket, raw: string): Promise<void> {
 				}
 			} catch (err) {
 				fail(ws, frame.rid, err instanceof Error ? err.message : "cannot open plan");
+				// Answered with a document that could not then open: it opens again from the start.
+				if (answered && !ws.data.closed) ws.close(1011, "cannot open document");
 			}
 			return;
 		}
 
 		case "plan:update":
+			// One made while the document still opened has waited for it (`admitFrame`).
 			if (room.plan) Service.submit(room.plan, ws, frame);
 			return;
 
@@ -3102,7 +3145,7 @@ function plannerDocuments(): NewDocumentDeps {
 		},
 		origin: async channelId => Rooms.get(channelId)?.plan?.creation?.origin,
 		created: async channelId => {
-			let stored = await storage.collaboration.load(channelId, hostedAuth.clock());
+			let stored = await Service.loadStored(storage, channelId, hostedAuth.clock());
 			return stored ? (await Service.readStored(stored)).creation?.origin : undefined;
 		},
 		create: (creator, input, instructed) =>
@@ -3189,7 +3232,7 @@ async function readDocumentDecisions(
 				Questions.readDecisions(live.records, live.questions, live.conversationPlan, filter),
 		);
 	}
-	let stored = await storage.collaboration.load(channelId, hostedAuth.clock());
+	let stored = await Service.loadStored(storage, channelId, hostedAuth.clock());
 	if (!stored) return Questions.readDecisions([], undefined, undefined, filter);
 	let projected = await Service.readStored(stored);
 	return Questions.readDecisions(
@@ -3210,7 +3253,7 @@ function createdDocuments(): OrchestrateDeps {
 		build: async channelId => {
 			let plan = Rooms.get(channelId)?.plan;
 			if (plan) return buildState(plan);
-			let stored = await storage.collaboration.load(channelId, hostedAuth.clock());
+			let stored = await Service.loadStored(storage, channelId, hostedAuth.clock());
 			let sidecar = stored?.sidecar as { builds?: unknown; live?: unknown } | null | undefined;
 			let builds = Array.isArray(sidecar?.builds) ? sidecar.builds as BuildRequest[] : [];
 			return buildState({ builds, live: sidecar?.live });
@@ -3219,7 +3262,7 @@ function createdDocuments(): OrchestrateDeps {
 			let plan = Rooms.get(channelId)?.plan;
 			if (plan) return createdPlanState(plan.planState, plan.revision);
 			let stored = storedPlanState(
-				(await storage.collaboration.load(channelId, hostedAuth.clock()))?.sidecar,
+				(await Service.loadStored(storage, channelId, hostedAuth.clock()))?.sidecar,
 			);
 			return stored && createdPlanState(stored.state, stored.revision);
 		},
@@ -3470,7 +3513,7 @@ async function buildingAny(ids: string[]): Promise<string | undefined> {
 		let active = Rooms.get(id)?.plan;
 		let state = active
 			? { claiming: active.claiming, execution: active.execution, builds: active.builds }
-			: (await storage.collaboration.load(id, new Date()))?.sidecar as
+			: (await Service.loadStored(storage, id, new Date()))?.sidecar as
 				| { claiming?: boolean; execution?: unknown; builds?: Array<{ state: string }> }
 				| null
 				| undefined;
@@ -3686,7 +3729,7 @@ async function readPlanStateForWake(
 		return { ...(opened.planState ? { state: opened.planState } : {}), revision: opened.revision };
 	}
 	return storedPlanState(
-		(await storage.collaboration.load(channelId, hostedAuth.clock()))?.sidecar,
+		(await Service.loadStored(storage, channelId, hostedAuth.clock()))?.sidecar,
 	);
 }
 
@@ -3820,7 +3863,7 @@ async function spikesChanged(documentId: string): Promise<void> {
 			}
 		}
 	} else {
-		let stored = await storage.collaboration.load(documentId, new Date());
+		let stored = await Service.loadStored(storage, documentId, new Date());
 		running = runningFindingRefs(stored?.sidecar as { questions?: unknown } | undefined, "spike");
 	}
 	if (running.size === 0) return;
@@ -3892,7 +3935,7 @@ async function currentDocumentTarget(
 	let active = Rooms.get(channelId);
 	if (active?.opening) await active.opening.catch(() => undefined);
 	if (active?.plan) return Service.readCurrentDocument(active.plan);
-	let stored = await storage.collaboration.load(channelId, new Date());
+	let stored = await Service.loadStored(storage, channelId, new Date());
 	if (!stored) return undefined;
 	let projected = await Service.readStored(stored);
 	active = Rooms.get(channelId);
@@ -3925,7 +3968,7 @@ async function commitCurrentSummary(
 				return true;
 			});
 		}
-		let stored = await storage.collaboration.load(channelId, new Date());
+		let stored = await Service.loadStored(storage, channelId, new Date());
 		if (!stored) return false;
 		let projected = await Service.readStored(stored);
 		if (
@@ -4053,7 +4096,7 @@ experiments = registerExperimentRoutes(router, hostedAuth, {
 	async canMutate(id) {
 		let active = Rooms.get(id)?.plan;
 		if (active) return !Service.implementationActive(active);
-		let stored = await storage.collaboration.load(id, new Date());
+		let stored = await Service.loadStored(storage, id, new Date());
 		let sidecar = stored?.sidecar as
 			| { execution?: unknown; builds?: Array<{ state: string; kind?: string }> }
 			| undefined;
@@ -4557,7 +4600,7 @@ const storedCards = new Questions.StoredCards();
 const cardReading: Questions.CardReading = {
 	live: id => Rooms.get(id)?.plan,
 	revision: async id => (await storage.channels.get(id))?.revision,
-	load: id => storage.collaboration.load(id, hostedAuth.clock()),
+	load: id => Service.loadStored(storage, id, hostedAuth.clock()),
 	stored: storedCards,
 };
 registerDecisionInboxRoutes(router, hostedAuth, {

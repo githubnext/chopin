@@ -2098,6 +2098,231 @@ export function storageContract(name: string, factory: Factory): void {
 			}
 		});
 
+		it("loads lean exactly what it loads whole, less the copies it reads later or never", async () => {
+			let storage = await opened(factory);
+			try {
+				let { channelId, lease } = await userAndChannel(storage);
+				let at = new Date("2026-01-04T03:04:05.000Z");
+				let message = { id: "m1", author: { kind: "member", handle: "mona" }, text: "Hi", ts: 1 };
+				// Revision 0, checkpointed and never saved: the checkpoint's sidecar is the one to read.
+				await storage.collaboration.checkpoint({
+					channelId,
+					lease,
+					expectedRevision: 0,
+					generation: id("generation"),
+					revision: 0,
+					throughSequence: 0,
+					epoch: "epoch-1",
+					source: "# Plan\n",
+					sourceHash: "hash-0",
+					document: new Uint8Array([1]),
+					sidecar: { version: 1, transcript: [message] },
+					createdAt: at,
+				});
+				let pristine = await storage.collaboration.load(channelId, at, true);
+				expect(pristine).toEqual(await storage.collaboration.load(channelId, at));
+
+				// Saved since, with updates and events past the checkpoint.
+				let saves: Array<[number, JsonValue | undefined]> = [
+					[0, { version: 1, transcript: [message] }],
+					[1, undefined],
+				];
+				for (let [revision, sidecar] of saves) {
+					await storage.collaboration.commit({
+						channelId,
+						lease,
+						expectedRevision: revision,
+						operationId: id("operation"),
+						epoch: "epoch-1",
+						update: new Uint8Array([revision + 2]),
+						...(sidecar ? { sidecar } : {}),
+						events: [{ id: id("event"), kind: "edit", payload: { revision }, createdAt: at }],
+						now: at,
+					});
+				}
+				let lean = (await storage.collaboration.load(channelId, at, true))!;
+				let whole = (await storage.collaboration.load(channelId, at))!;
+				let { transcript, ...core } = whole.sidecar as Record<string, JsonValue>;
+				expect(lean.updates).toHaveLength(2);
+				expect(lean.events).toHaveLength(2);
+				expect(lean).toEqual({
+					...whole,
+					sidecar: core,
+					snapshot: { ...whole.snapshot!, sidecar: null },
+					transcriptRows: true,
+				});
+				expect(await storage.collaboration.transcript(channelId, lean.channel.revision))
+					.toEqual(transcript as JsonValue[]);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("keeps a document's Chat in its own rows, read lean at the revision they are true at", async () => {
+			let storage = await opened(factory);
+			try {
+				let { channelId, lease } = await userAndChannel(storage);
+				let said = (id: string, text: string, more: Record<string, JsonValue> = {}) => ({
+					id,
+					author: { kind: "member", handle: "mona" },
+					text,
+					ts: 1,
+					...more,
+				});
+				let sidecar = (transcript: JsonValue[]) => ({ version: 1, revision: 1, transcript });
+				let commit = (expectedRevision: number, value?: JsonValue) =>
+					storage.collaboration.commit({
+						channelId,
+						lease,
+						expectedRevision,
+						operationId: id("operation"),
+						epoch: "epoch-1",
+						update: new Uint8Array([expectedRevision + 1]),
+						...(value === undefined ? {} : { sidecar: value }),
+						events: [],
+						now: new Date("2026-01-04T03:04:05.000Z"),
+					});
+				let both = async () => {
+					let lean = (await storage.collaboration.load(channelId, new Date(), true))!;
+					let whole = (await storage.collaboration.load(channelId, new Date()))!;
+					let { transcript, ...core } = whole.sidecar as Record<string, JsonValue>;
+					expect(lean.transcriptRows).toBe(true);
+					expect(lean.sidecar).toEqual(core);
+					let rows = await storage.collaboration.transcript(channelId, whole.channel.revision);
+					expect(rows).toEqual(transcript as JsonValue[]);
+					return rows;
+				};
+
+				await commit(0, sidecar([said("a", "first"), said("b", "second")]));
+				expect(await both()).toHaveLength(2);
+				// A commit of the document alone keeps the rows true at its revision.
+				await commit(1);
+				expect(await both()).toHaveLength(2);
+				// An edit, a reaction, a removal, an addition and a move are all row changes.
+				await commit(
+					2,
+					sidecar([
+						said("c", "third"),
+						said("a", "first, edited", { reactions: [{ emoji: "👍", handles: ["ana"] }] }),
+					]),
+				);
+				expect((await both())!.map(entry => (entry as { id: string }).id)).toEqual(["c", "a"]);
+				expect(await storage.collaboration.transcript(channelId, 2)).toBeUndefined();
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("keeps every string a sidecar holds, NULs and lone surrogates too, in its rows and beside them", async () => {
+			let storage = await opened(factory);
+			try {
+				let { channelId, lease } = await userAndChannel(storage);
+				let odd = "a\u0000b\uD800c\uDFFFd";
+				let sidecar = {
+					version: 1,
+					revision: 1,
+					plannerTitle: `Title ${odd}`,
+					openQuestions: [{ id: "q", prompt: odd }],
+					transcript: [
+						{ id: "m1", author: { kind: "member", handle: "mona" }, text: odd, ts: 1 },
+						{ id: "m2", author: { kind: "agent", handle: "planner" }, text: "plain", ts: 2 },
+					],
+				};
+				let saved = (at: number, value: JsonValue) =>
+					storage.collaboration.commit({
+						channelId,
+						lease,
+						expectedRevision: at,
+						operationId: id("operation"),
+						epoch: "epoch-1",
+						update: new Uint8Array([at + 1]),
+						sidecar: value,
+						events: [],
+						now: new Date("2026-01-04T03:04:05.000Z"),
+					});
+				await saved(0, sidecar);
+				let whole = (await storage.collaboration.load(channelId, new Date()))!;
+				expect(whole.sidecar).toEqual(sidecar);
+				let lean = (await storage.collaboration.load(channelId, new Date(), true))!;
+				let { transcript, ...core } = sidecar;
+				expect(lean.transcriptRows).toBe(true);
+				expect(lean.sidecar).toEqual(core);
+				expect(await storage.collaboration.transcript(channelId, 1)).toEqual(transcript);
+				// And again over what is stored, as every later save is.
+				let edited = { ...sidecar, plannerTitle: odd, transcript: transcript.toReversed() };
+				await saved(1, edited);
+				expect((await storage.collaboration.load(channelId, new Date()))!.sidecar).toEqual(edited);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("loads lean the title receipt a commit finalized, with the Chat its rows hold", async () => {
+			let storage = await opened(factory);
+			try {
+				let { channelId, lease } = await userAndChannel(storage);
+				let transcript = [{
+					id: "m1",
+					author: { kind: "member", handle: "mona" },
+					text: "Hi",
+					ts: 1,
+				}];
+				let sidecar = {
+					version: 1,
+					mcpUpdates: [{ document: { title: "Draft", url: "https://chopin.test/d/draft" } }],
+					transcript,
+				};
+				await storage.collaboration.commit({
+					channelId,
+					lease,
+					expectedRevision: 0,
+					operationId: id("operation"),
+					epoch: "epoch-1",
+					update: new Uint8Array([1]),
+					sidecar,
+					title: "Shipped plan",
+					finalizeTitleReceipt: true,
+					events: [],
+					now: new Date("2026-01-04T03:04:05.000Z"),
+				});
+				let whole = (await storage.collaboration.load(channelId, new Date()))!;
+				let lean = (await storage.collaboration.load(channelId, new Date(), true))!;
+				let receipt = (whole.sidecar as typeof sidecar).mcpUpdates[0]!.document;
+				expect(receipt.title).toBe("Shipped plan");
+				let { transcript: _transcript, ...core } = whole.sidecar as typeof sidecar;
+				expect(lean.sidecar).toEqual(core);
+				expect(await storage.collaboration.transcript(channelId, 1)).toEqual(transcript);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("has no rows to read for a document never saved, or saved without a transcript", async () => {
+			let storage = await opened(factory);
+			try {
+				let { channelId, lease } = await userAndChannel(storage);
+				expect(await storage.collaboration.transcript(channelId, 0)).toBeUndefined();
+				let sidecar = { version: 1, revision: 1 };
+				await storage.collaboration.commit({
+					channelId,
+					lease,
+					expectedRevision: 0,
+					operationId: id("operation"),
+					epoch: "epoch-1",
+					update: new Uint8Array([1]),
+					sidecar,
+					events: [],
+					now: new Date("2026-01-04T03:04:05.000Z"),
+				});
+				expect(await storage.collaboration.transcript(channelId, 1)).toBeUndefined();
+				let lean = (await storage.collaboration.load(channelId, new Date(), true))!;
+				expect(lean.transcriptRows).toBeUndefined();
+				expect(lean.sidecar).toEqual(sidecar);
+			} finally {
+				await storage.close();
+			}
+		});
+
 		it("replaces an epoch and its sidecar atomically", async () => {
 			let storage = await opened(factory);
 			try {

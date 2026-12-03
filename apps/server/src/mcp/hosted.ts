@@ -408,7 +408,7 @@ export async function createDocument(
 			}),
 		};
 	};
-	let stored = await auth.storage.collaboration.load(id, auth.clock());
+	let stored = await Plan.loadStored(auth.storage, id, auth.clock());
 	if (stored) return replay(stored);
 	if (signal?.aborted) return { kind: "unavailable" };
 	await auth.storage.users.put({
@@ -438,7 +438,7 @@ export async function createDocument(
 	} catch (err) {
 		if (!(err instanceof StorageError) || err.failure !== "conflict") throw err;
 		if (callbacks.isChannelDeleting?.(id)) return { kind: "unavailable" };
-		let stored = await auth.storage.collaboration.load(id, auth.clock());
+		let stored = await Plan.loadStored(auth.storage, id, auth.clock());
 		// Nothing stored under this key's id: the repository already has a document with this title.
 		if (!stored) return { kind: "title-taken" };
 		return replay(stored);
@@ -577,7 +577,7 @@ export function hosted(
 				async () => readDecisions(live.records, live.questions, live.conversationPlan, filter),
 			);
 		}
-		let stored = await auth.storage.collaboration.load(channelId, auth.clock());
+		let stored = await Plan.loadStored(auth.storage, channelId, auth.clock());
 		if (!stored) return readDecisions([], undefined, undefined, filter);
 		let projected = await Plan.readStored(stored);
 		return readDecisions(
@@ -672,7 +672,7 @@ export function hosted(
 		let plan = Rooms.get(channelId)?.plan;
 		if (plan) return createdPlanState(plan.planState, plan.revision);
 		let stored = storedPlanState(
-			(await auth.storage.collaboration.load(channelId, auth.clock()))?.sidecar,
+			(await Plan.loadStored(auth.storage, channelId, auth.clock()))?.sidecar,
 		);
 		return stored && createdPlanState(stored.state, stored.revision);
 	}
@@ -680,7 +680,7 @@ export function hosted(
 	async function buildStateOf(channelId: string) {
 		let plan = Rooms.get(channelId)?.plan;
 		if (plan) return buildState(plan);
-		let stored = await auth.storage.collaboration.load(channelId, auth.clock());
+		let stored = await Plan.loadStored(auth.storage, channelId, auth.clock());
 		let sidecar = stored?.sidecar as { builds?: unknown; live?: unknown } | null | undefined;
 		let builds = Array.isArray(sidecar?.builds) ? sidecar.builds as BuildRequest[] : [];
 		return buildState({ builds, live: sidecar?.live });
@@ -868,7 +868,7 @@ export function hosted(
 					}
 				}
 
-				let stored = await auth.storage.collaboration.load(channel.id, auth.clock());
+				let stored = await Plan.loadStored(auth.storage, channel.id, auth.clock());
 				if (
 					!stored
 					|| stored.channel.id !== channel.id
@@ -1301,7 +1301,7 @@ export function hosted(
 							let loadOrigin = async (channelId: string) => {
 								let live = Rooms.get(channelId)?.plan;
 								if (live) return live.creation?.origin;
-								let stored = await auth.storage.collaboration.load(channelId, auth.clock());
+								let stored = await Plan.loadStored(auth.storage, channelId, auth.clock());
 								return stored ? (await Plan.readStored(stored)).creation?.origin : undefined;
 							};
 							let earlier = await loadOrigin(earlierId);
@@ -1618,7 +1618,7 @@ export function hosted(
 									planSources: live.planSources,
 								}));
 						}
-						let stored = await auth.storage.collaboration.load(channel.id, auth.clock());
+						let stored = await Plan.loadStored(auth.storage, channel.id, auth.clock());
 						return stored ? exposed(channel, await Plan.readStored(stored)) : undefined;
 					},
 					async startImplementation(caller: HostedCaller, input: ImplementationInput) {
@@ -1647,7 +1647,7 @@ export function hosted(
 								if (callbacks.isChannelDeleting?.(input.id)) {
 									return { kind: "unavailable" as const };
 								}
-								let stored = await auth.storage.collaboration.load(input.id, auth.clock());
+								let stored = await Plan.loadStored(auth.storage, input.id, auth.clock());
 								if (!stored) return { kind: "unavailable" as const };
 								if (stored.channel.archivedAt) {
 									return { kind: "refused" as const, reason: "document-archived" };
@@ -1705,7 +1705,7 @@ export function hosted(
 								if (callbacks.isChannelDeleting?.(input.id)) {
 									return { kind: "unavailable" as const };
 								}
-								let stored = await auth.storage.collaboration.load(input.id, auth.clock());
+								let stored = await Plan.loadStored(auth.storage, input.id, auth.clock());
 								if (!stored) return { kind: "unavailable" as const };
 								if (!stored.snapshot) return { kind: "refused" as const, reason: "inactive" };
 								let prepared = Plan.lifecycleStored(stored, event);

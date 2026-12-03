@@ -209,6 +209,10 @@ const MIGRATIONS = [{
 	// No data step: the writer lease's holder fills each document's rows after it.
 	id: "061_decision_history",
 	path: join(import.meta.dir, "migrations/061_decision_history.sql"),
+}, {
+	// No data step: a document's rows are written with its next sidecar, and read only once they are.
+	id: "062_chat_entries",
+	path: join(import.meta.dir, "migrations/062_chat_entries.sql"),
 }] satisfies Migration[];
 
 /** Navigation shipped as 002 before document slugs claimed that number on main. */
