@@ -106,7 +106,7 @@ Runtime workspace packages do not depend on an application. E2E and skill contra
 
 ### Admission, GitHub App, and MCP
 
-- **Admission is not authorization.** Optional user and organization lists admit an identity; browser routes, sockets, and Planner tools separately recheck the App installation and repository role.
+- **Admission is not authorization.** `GITHUB_ALLOWED_USERS` is checked first, then active membership in `GITHUB_ALLOWED_ORGANIZATIONS` via `GET /user/memberships/orgs/<org>` (requiring **Organization permissions > Members: Read-only** installed and accepted on each organization; non-404 GitHub errors fail closed with `503`; see [Organization admission](docs/authentication.md#organization-admission)). Browser routes, sockets, and Planner tools separately recheck the App installation and repository role.
 - **MCP credential boundary.** `/mcp` checks a caller-supplied GitHub bearer directly without requiring the App installation and allows mutations (`answer_decision`, `build_plan`, `orchestrate`) for callers with push or admin access. Paired-machine work instead presents a launch-scoped MCP token (`apps/server/src/experiments/mcp-token.ts`): a Planner launch token reaches its document, direct children, and direct same-repo top-level `createdFrom` documents (non-transitive; cannot create new documents over `/mcp`), while a run token reaches its own document alone. `/mcp` never accepts a GitHub App installation token or a launch's Planner or run credential.
 
 ### AI credentials and proxy

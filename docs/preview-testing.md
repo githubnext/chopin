@@ -58,7 +58,7 @@ SESSION_ENCRYPTION_KEY=<preview-only-64-hex-character-key>
 
 Important notes for Coolify previews:
 
-- `GITHUB_ALLOWED_USERS` must be set as a runtime variable (it combines with any configured `GITHUB_ALLOWED_ORGANIZATIONS`).
+- `GITHUB_ALLOWED_USERS` must be set as a runtime variable (it is checked ahead of any configured `GITHUB_ALLOWED_ORGANIZATIONS`).
 - Generate a dedicated preview `SESSION_ENCRYPTION_KEY` with `openssl rand -hex 32`; never share the production key with PR code.
 - Coolify builds the container from the PR branch, but expands `compose.yaml` using the production branch. Keep preview-overridable variables in `compose.yaml` as direct `${NAME}` references (not `${NAME:-default}`), and merge Compose changes before testing a PR that depends on them.
 - Confirm the preview server's startup log prints at least one admitted user:
@@ -221,7 +221,7 @@ If you see the raw key name as a literal string instead, stop without submitting
 - **Playwright connects, but the browser worker sees no tools:** Check that `codemode: false` is set on the Playwright MCP server, reload config, and wait for MCP initialization to finish.
 - **Browser worker has coding or Chopin MCP tools:** Verify its permissions start with deny-all and explicitly allow only `testing-pr-previews` and the safe Playwright tools.
 - **GitHub prompts for device verification:** Complete the one-time challenge; the persistent profile preserves the GitHub session afterward.
-- **Callback says organization membership is temporarily unavailable:** `GITHUB_ALLOWED_USERS` did not reach the preview container (startup log shows `0 users`). Check Coolify's Preview runtime env and ensure `compose.yaml` on the production branch uses direct `${GITHUB_ALLOWED_USERS}` references.
+- **Callback says organization membership is temporarily unavailable:** `GITHUB_ALLOWED_USERS` did not reach the preview container (startup log shows `0 users`). Check Coolify's Preview runtime env and ensure `compose.yaml` on the production branch uses direct `${GITHUB_ALLOWED_USERS}` references. See [Organization admission](authentication.md#organization-admission).
 - **Preview asks to sign in again after a redeploy:** Sessions persist across deploys only when the preview database, `SESSION_ENCRYPTION_KEY`, `APP_ORIGIN`, and App client ID stay unchanged.
 - **More than one repository appears:** Stop immediately and restrict the test account and App installation back to the single sandbox repository.
 - **Browser profile is locked:** Close the competing browser process or configure a separate `--user-data-dir` per concurrent harness.
