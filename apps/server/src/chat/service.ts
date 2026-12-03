@@ -41,7 +41,6 @@ import { AI_ACCOUNT_UNCHECKED } from "../ai/account-check";
 import type { AiAccountRefusal } from "../ai/account-check";
 import {
 	aiAccountUncheckedFor,
-	copilotModelNotOfferedFor,
 	ModelsUnreadError,
 	modelsUnreadFor,
 	noAiAccountFor,
@@ -50,7 +49,6 @@ import {
 	PayerRefusedError,
 	signedOutFor,
 } from "../ai/payer";
-import { DEFAULT_COPILOT_MODEL } from "../harness/copilot-sdk/model";
 import type { Payer } from "../ai/payer";
 import type { ActiveOwnerBinding } from "../agent/active-owner";
 import type { DocumentRoom, ResearchWorkspaceRequest } from "../agent/tools";
@@ -1599,11 +1597,6 @@ export type Room = {
 	 * only its owner's turns), asked before the turn's model or anything else: undefined where it can.
 	 */
 	plannerRefusal?: (payer: Payer | undefined) => Error | undefined;
-	/**
-	 * Under `HARNESS=copilot-sdk`, whether Copilot offers `model` to the account of `token`, a turn's
-	 * payer's: undefined where that can't be told, and the turn goes ahead.
-	 */
-	modelOffered?: (token: string, model: string) => Promise<boolean | undefined>;
 	/**
 	 * Whether a person may still edit this document, asked as their message waiting in line is about
 	 * to start its turn: `false` lets it go, saying why. `undefined` where it could not be asked: the
@@ -4867,21 +4860,15 @@ async function run(
 			chat.payer ??= await namedPayer(context, about, jobTurn);
 		}
 		if (harness === "copilot-sdk") {
-			let token = chat.payerToken = await payerToken(context, claimantSessionId);
-			// The document's model where the payer's Copilot offers it (`modelChoice`), else the
-			// default a turn that names none runs; one their Copilot offers neither of is refused in
-			// their name, never run on another's.
-			let named = (await context.modelChoice?.(chat.payer).catch(() => undefined))?.model;
-			let model = named ?? (context.config.model || DEFAULT_COPILOT_MODEL);
-			if (await context.modelOffered?.(token, model) === false) {
-				throw new PayerRefusedError(copilotModelNotOfferedFor(chat.payer!.handle, model));
-			}
+			chat.payerToken = await payerToken(context, claimantSessionId);
 		}
 		// Whether the turn can run at all, and what it runs, before anything is opened, read or taken
 		// for it: a turn refused here leaves the session, its launch and what the room said as they
 		// were. A machine that can't run their turn says so first: their models don't matter there.
 		let refusal = context.plannerRefusal?.(chat.payer);
 		if (refusal) throw refusal;
+		// Under the Copilot SDK this reads the payer's Copilot list once: a model it names is one their
+		// Copilot offers, and where the list can't be read, their Copilot decides on their own token.
 		let choice = await turnChoice(context);
 		// A skill or a prompt template has to open the prompt, as a background job's header does, so
 		// their fresh sessions are told what the room said in their instructions instead.

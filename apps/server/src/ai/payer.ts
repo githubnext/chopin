@@ -106,14 +106,6 @@ export function signedOutFor(handle: string): string {
 }
 
 /**
- * A turn refused under `HARNESS=copilot-sdk` because its payer's GitHub Copilot offers neither the
- * document's model nor the default a turn runs in its place (`model`).
- */
-export function copilotModelNotOfferedFor(handle: string, model: string): string {
-	return `${PLANNER_NAME} answers on the GitHub Copilot of whoever asked, and @${handle}'s Copilot doesn't offer ${model}, the model it runs when the document's isn't offered, so it didn't start. Choose a model @${handle}'s Copilot offers, then try again.`;
-}
-
-/**
  * A turn its payer's GitHub sign-in or Copilot can't run under `HARNESS=copilot-sdk`: it runs on
  * nobody else's, and says so in their name. It names no AI accounts, which that harness doesn't use.
  */

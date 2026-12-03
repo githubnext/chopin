@@ -8,6 +8,7 @@ import {
 	copilotTokenCheck,
 	CopilotTokenRefused,
 	CopilotUnavailable,
+	heldCopilotRefusals,
 } from "./copilot";
 
 let servers: Array<{ stop: (force: boolean) => void }> = [];
@@ -167,6 +168,43 @@ describe("Copilot's answer about a GitHub token", () => {
 		expect(answer(403, { "retry-after": "60" })).toBe(false);
 		expect(answer(403, { "x-ratelimit-remaining": "0" })).toBe(false);
 		for (let status of [200, 400, 404, 429, 500]) expect(answer(status)).toBe(false);
+	});
+});
+
+describe("whether Copilot refuses an account, as History asks it", () => {
+	it("asks Copilot once for every caller and holds its answer as long as Copilot's answers are relied on", async () => {
+		let now = NOW;
+		let asked: string[] = [];
+		let answers: Record<string, boolean> = { ghu_bo: true, ghu_cy: false };
+		let refuses = heldCopilotRefusals(async token => {
+			asked.push(token);
+			return answers[token] ? { token, expiresAt: now + COPILOT_ANSWER_MS, raw: true } : undefined;
+		}, () => now);
+		expect(await Promise.all([refuses("ghu_bo"), refuses("ghu_bo"), refuses("ghu_cy")])).toEqual([
+			false,
+			false,
+			true,
+		]);
+		now += COPILOT_ANSWER_MS - 1;
+		expect([await refuses("ghu_bo"), await refuses("ghu_cy")]).toEqual([false, true]);
+		expect(asked).toEqual(["ghu_bo", "ghu_cy"]);
+		// Once Copilot's answer lapses, it is asked again.
+		now += 1;
+		answers.ghu_cy = true;
+		expect(await refuses("ghu_cy")).toBe(false);
+		expect(asked).toEqual(["ghu_bo", "ghu_cy", "ghu_cy"]);
+	});
+
+	it("says nothing of an account Copilot couldn't answer for, and asks again next time", async () => {
+		let asked = 0;
+		let refuses = heldCopilotRefusals(async () => {
+			asked++;
+			if (asked === 1) throw new CopilotUnavailable("Copilot's model API can't be reached");
+			return undefined;
+		}, () => NOW);
+		expect(await refuses("ghu_bo")).toBe(false);
+		expect(await refuses("ghu_bo")).toBe(true);
+		expect(asked).toBe(2);
 	});
 });
 
