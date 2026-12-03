@@ -52,7 +52,11 @@ the checkout through:
 - the launch reads the checkout live: an edit, a new file or a deletion shows on its next read;
 - the launch can't write there, because its account may only read that folder;
 - the checkout's own access never changes;
-- it shows only what resolves inside the checkout: a link that leads elsewhere isn't shown;
+- it shows only what resolves inside the checkout: a link that leads elsewhere isn't shown, and
+  every answer comes from the file it opened and checked, so a link changed meanwhile can't lead it
+  out;
+- a link inside the checkout shows what it leads to, and follows that file's changes;
+- when Windows drops some of the checkout's changes, it checks everything projected so far again;
 - it stops when its standard input closes, as when the connector ends the launch or dies.
 
 It needs the Projected File System feature (`Client-ProjFS`), which Chopin's Windows setup turns
