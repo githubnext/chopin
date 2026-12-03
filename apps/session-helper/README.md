@@ -77,4 +77,5 @@ need the Projected File System feature on there too:
 administrator.
 
 CI builds and tests it on Windows with the pinned toolchain, and checks its dependencies with
-`cargo deny`.
+`cargo deny`. Both programs link the C runtime in (`.cargo/config.toml`), so they run on a Windows
+with no Visual C++ runtime installed, as a fresh Windows 11 has none.
