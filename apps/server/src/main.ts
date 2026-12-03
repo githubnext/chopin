@@ -1857,7 +1857,7 @@ async function receive(ws: Socket, raw: string): Promise<void> {
 					return [];
 				});
 				if (!ws.data.closed && room.members.get(ws.data.client) === ws) present(ws, people);
-				await greetJoinedPlan(
+				let greeted = await greetJoinedPlan(
 					opened,
 					ws,
 					frame,
@@ -1872,6 +1872,8 @@ async function receive(ws: Socket, raw: string): Promise<void> {
 						? { working: thread => Chat.workingFor(Rooms.get(parent)?.plan?.chat, thread, room.id) }
 						: undefined,
 				);
+				// A socket or room gone while the greeting waited is sent nothing more.
+				if (!greeted) return;
 				// Thread summaries and session context/compaction state follow the history.
 				if (
 					!parent && !ws.data.closed && room.members.get(ws.data.client) === ws
