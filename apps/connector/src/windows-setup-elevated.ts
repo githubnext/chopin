@@ -144,17 +144,26 @@ function Recorded {
 	$l = @($b.exceptions | Where-Object { $_ }); Servers $l
 	@{ blockNtlm = $b.blockNtlm; exceptions = $l; intent = $b.intent }
 }
+# What chopin last wrote: ntlm-wrote.json, or before it wrote anything, the setting it found.
+function Last($b) { $w = $null; try { $w = [IO.File]::ReadAllText($wrote) | ConvertFrom-Json } catch {}; if ($w) { $w } else { $b } }
 # Before each change, the record says what chopin is about to set, beside how the setting was before
 # chopin first changed it: a run cut short between the two leaves a setting chopin can tell is its own.
+# A setting that is chopin's (Ours), or one with no record, is written down as chopin's first, so an
+# intent never hides what an earlier run cut short had set.
 function Intend($c, $next) {
+	$n = Now $c
 	if (Test-Path -LiteralPath $record) {
 		$b = Recorded
 		# What can't be read is left as it is; allow-ntlm refuses it.
-		if ($b) { Save $record @{ blockNtlm = $b.blockNtlm; exceptions = $b.exceptions; intent = $next } }
-		return
+		if (-not $b) { return }
+		if (Ours $n (Last $b) $b.intent) { Save $wrote $n }
+	} else {
+		Servers $n.exceptions
+		$b = @{ blockNtlm = $n.blockNtlm; exceptions = $n.exceptions }
+		# An ntlm-wrote.json without a record is left from an undo.
+		Save $wrote $n
 	}
-	$l = List $c; Servers $l
-	Save $record @{ blockNtlm = [bool]$c.BlockNTLM; exceptions = @($l); intent = $next }
+	Save $record @{ blockNtlm = $b.blockNtlm; exceptions = $b.exceptions; intent = $next }
 }
 # Each part of the setting is what chopin last wrote, or what it was about to write.
 function Ours($n, $last, $intent) {
@@ -226,9 +235,9 @@ function Restore {
 	if (-not $c) { throw 'This Windows has no NTLM setting for file shares any more.' }
 	# A change the person made since chopin last set it is undone only when they say so. One chopin
 	# cut short, an undo too, is finished.
-	$n = Now $c; $w = $null; try { $w = [IO.File]::ReadAllText($wrote) | ConvertFrom-Json } catch {}
-	$last = if ($w) { $w } else { $b }
-	if (-not $in.force -and -not (Ours $n $last $b.intent)) { Say 'ntlm-changed' @{ now = $n; was = @{ blockNtlm = $b.blockNtlm; exceptions = $l } }; Did 'ntlm'; return }
+	$n = Now $c
+	if (Ours $n (Last $b) $b.intent) { Save $wrote $n }
+	elseif (-not $in.force) { Say 'ntlm-changed' @{ now = $n; was = @{ blockNtlm = $b.blockNtlm; exceptions = $l } }; Did 'ntlm'; return }
 	Save $record @{ blockNtlm = $b.blockNtlm; exceptions = $l; intent = @{ blockNtlm = $b.blockNtlm; exceptions = $l } }
 	Set-SmbClientConfiguration -BlockNTLM $b.blockNtlm -Force
 	if ($l.Count) { Set-SmbClientConfiguration -BlockNTLMServerExceptionList ($l -join ',') -Force } else { Reset-SmbClientConfiguration -BlockNTLMServerExceptionList -Force }
