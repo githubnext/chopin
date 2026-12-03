@@ -9,6 +9,7 @@ import {
 	completeDocumentPage,
 	failDocumentLoad,
 	newestDocument,
+	onlyDocumentTimeChanged,
 	projectDocuments,
 	removeLoadedDocument,
 	replaceLoadedDocument,
@@ -241,6 +242,8 @@ export function useProjectDocuments(
 				.find(value => value.id === channel.id);
 			accepted = existing ? newestDocument(existing, accepted) : accepted;
 			latestDocuments.current.set(channel.id, accepted);
+			// A save moves only the time, which the list does not show: the newest is kept above.
+			if (existing && onlyDocumentTimeChanged(existing, accepted)) return current;
 			let documents = accepted.archivedAt && !accepted.parentChannelId
 					&& !includeArchivedRef.current
 				? removeLoadedDocument(current.documents, accepted.id)
@@ -263,6 +266,7 @@ export function useProjectDocuments(
 			let known = latestDocuments.current.get(documentId);
 			if (known) accepted = newestDocument(known, accepted);
 			latestDocuments.current.set(documentId, accepted);
+			if (onlyDocumentTimeChanged(existing, accepted)) return current;
 			let documents = accepted.archivedAt && !accepted.parentChannelId
 					&& !includeArchivedRef.current
 				? removeLoadedDocument(current.documents, documentId)

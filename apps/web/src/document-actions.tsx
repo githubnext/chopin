@@ -111,9 +111,45 @@ function sameMetadata(current: DocumentMetadata, replacement: DocumentMetadata):
 		&& current.slug === replacement.slug
 		&& current.updatedAt === replacement.updatedAt
 		&& current.archivedAt === replacement.archivedAt
+		// Full width is written only when on: off and absent are the same.
 		&& !!current.fullWidth === !!replacement.fullWidth
 		&& current.descriptionRevision === replacement.descriptionRevision
 		&& current.description === replacement.description;
+}
+
+type Uncompared<Fields extends never> = Fields;
+/**
+ * The metadata's fields `sameMetadata` does not compare, which must be none: a field added to the
+ * metadata fails to compile here until it is compared there too.
+ */
+export type MetadataFieldsUncompared = Uncompared<
+	Exclude<
+		keyof DocumentMetadata,
+		| "title"
+		| "slug"
+		| "updatedAt"
+		| "archivedAt"
+		| "fullWidth"
+		| "descriptionRevision"
+		| "description"
+	>
+>;
+
+/**
+ * Whether two copies of a document's metadata differ in nothing but when it last changed. Every save
+ * moves that time, and nothing shows it: it only says which copy is the newer.
+ */
+export function onlyTimeChanged(current: DocumentMetadata, replacement: DocumentMetadata): boolean {
+	return sameMetadata(current, { ...replacement, updatedAt: current.updatedAt });
+}
+
+/**
+ * The same for a whole document as the sidebar holds it, its decision counts included. Fields told
+ * in another order count as changed, which only costs a render.
+ */
+export function onlyDocumentTimeChanged(current: Api.Channel, replacement: Api.Channel): boolean {
+	return JSON.stringify({ ...current, updatedAt: 0 })
+		=== JSON.stringify({ ...replacement, updatedAt: 0 });
 }
 
 export function newestDocumentMetadata(

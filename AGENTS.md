@@ -304,6 +304,7 @@ Hover highlights all related blocks; click scrolls to the first and pins briefly
 - Use explicit CSS `transform` on fixed overlays when composing two axes (Tailwind transform utilities can overwrite each other).
 - Test geometry and scroll behavior in Playwright, not synthetic DOMs. Guard rapid route transitions with stable request IDs and discard stale responses.
 - A Chat message that streams is parsed in parts (`chat/streamed-blocks.ts`): each finished top-level block once, and only the block being written as text arrives. It is cut only where micromark reads the next block exactly as at the start of a text, which is narrower than CommonMark (after indented code it reads `7) x` as text), and not at all when a link definition or a picture makes blocks read together. A new remark plugin that reads across top-level blocks, or a parser upgrade, must keep `streamed-blocks.test.tsx` passing: it draws every prefix of generated streams both ways and compares them.
+- A document's `updatedAt` moves with every save and arrives in `session:channel` every few keystrokes; nothing shows it, and the room's, its host's and the sidebar's copies only compare it to keep the newest. Each copy keeps the newest time in a ref ahead of its state (set wherever the state is, never from it during render) and renders only when something shown changed (`onlyTimeChanged`, `onlyDocumentTimeChanged`); the room still tells the host and sidebar every frame, so an older read landing later loses to it (`e2e/save-time.e2e.ts`).
 
 ### Deployment and tests
 
