@@ -14,7 +14,7 @@
 import { content, expect, test } from "./room";
 
 import type { Chat } from "../packages/protocol/index";
-import type { Page } from "@playwright/test";
+import type { Page, Route } from "@playwright/test";
 
 test.use({ trace: "off", viewport: { width: 1440, height: 900 } });
 
@@ -129,4 +129,47 @@ test("selecting a passage and pressing Escape restyle a part of the page", async
 		await settle(page);
 	});
 	expect(most).toBeLessThan(total / 2);
+});
+
+test("a grammar's arrival walks the document once, however many blocks wait for it", async ({ join, page, seed }) => {
+	// Hold the TypeScript grammar until the walks are counted: the forty blocks all wait for it.
+	let held: Route[] = [];
+	await page.route(/\/assets\/typescript-[^/]+\.js$/, route => {
+		held.push(route);
+	});
+	await seed(document(), { transcript: transcript() });
+	await join("ana");
+	await expect(content(page).getByRole("heading", { name: "Section 39" })).toBeAttached();
+	await expect.poll(() => held.length).toBe(1);
+	await settle(page);
+
+	// A walk of the document starts by reading the root's children.
+	await page.evaluate(() => {
+		let root = window.document.querySelector(".plan-content") as
+			& HTMLElement
+			& { __lexicalEditor: { getEditorState(): { _nodeMap: Map<string, object> } } };
+		let node = root.__lexicalEditor.getEditorState()._nodeMap.get("root")!;
+		let owner = node;
+		while (!Object.hasOwn(owner, "getChildren")) owner = Object.getPrototypeOf(owner);
+		let children = (owner as { getChildren: (...args: unknown[]) => unknown }).getChildren;
+		let counted = window as unknown as { walks: number };
+		counted.walks = 0;
+		Object.defineProperty(owner, "getChildren", {
+			configurable: true,
+			value(this: { __key: string }, ...args: unknown[]) {
+				if (this.__key === "root") counted.walks++;
+				return children.apply(this, args);
+			},
+		});
+	});
+	await held[0]!.continue();
+	await expect.poll(() =>
+		page.evaluate(() =>
+			[...CSS.highlights.get("plan-code-keyword") ?? []].filter(range =>
+				range.toString() === "export"
+			).length
+		)
+	).toBe(40);
+	await settle(page);
+	expect(await page.evaluate(() => (window as unknown as { walks: number }).walks)).toBe(1);
 });

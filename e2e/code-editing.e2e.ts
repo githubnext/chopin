@@ -31,11 +31,37 @@ async function paintedText(page: Page, role: string): Promise<string[]> {
 }
 
 /**
+ * Every coloured run in the document, as where it is (which block, how far into its text), its text
+ * and its role, in one order whatever order the page painted them in.
+ */
+async function colours(page: Page): Promise<string[]> {
+	return await page.evaluate(() => {
+		let sources = [...document.querySelectorAll(".plan-content [data-plan-source]")];
+		let found: string[] = [];
+		for (let [name, highlight] of CSS.highlights) {
+			if (!name.startsWith("plan-code-")) continue;
+			for (let range of highlight) {
+				if (!(range instanceof Range)) continue;
+				let source = range.startContainer.parentElement?.closest("[data-plan-source]");
+				if (!source || !sources.includes(source)) continue;
+				let before = document.createRange();
+				before.setStart(source, 0);
+				before.setEnd(range.startContainer, range.startOffset);
+				found.push(
+					`${sources.indexOf(source)}:${before.toString().length}:${name}:${range.toString()}`,
+				);
+			}
+		}
+		return found.sort();
+	});
+}
+
+/**
  * Put the caret just after `text` in the code, and wait for the editor to have it there: a click
  * lands wherever the line's box puts it, and the keys after it need to know where they start.
  */
 async function caretAfter(page: Page, text: string) {
-	await content(page).locator(".planCode [data-plan-source]").evaluate((source, find) => {
+	await content(page).locator(".planCode [data-plan-source]").first().evaluate((source, find) => {
 		let walker = document.createTreeWalker(source, NodeFilter.SHOW_TEXT);
 		for (let node = walker.nextNode(); node; node = walker.nextNode()) {
 			let at = node.textContent!.indexOf(find);
@@ -388,4 +414,69 @@ test("keys in code or an open rendered source right after a press act on the blo
 	await phone.keyboard.press("Enter");
 	await expect(content(phone)).toBeFocused();
 	await written(phone, room, /^\t\nlet a = 1;$/m);
+});
+
+test("what an editor's changes leave coloured is what the document is coloured as when opened", async ({ join, room, seed }) => {
+	await seed(
+		'```ts\nconst a = 1;\n```\n\nBetween.\n\n```ts\nlet b = "two";\n```\n\n'
+			+ "```typescript\ndef run(): pass\n```\n\n```python\nimport os\n```\n",
+	);
+	let ana = await join("ana");
+	let blocks = content(ana).locator(".planCode");
+	await expect.poll(() => paintedText(ana, "keyword")).toEqual(
+		expect.arrayContaining(["const", "let", "import"]),
+	);
+
+	// Text typed into one block, a block added, and another block's language changed.
+	await blocks.nth(0).getByText("const a").click();
+	await caretAfter(ana, "1;");
+	await ana.keyboard.press("Enter");
+	await ana.keyboard.type("function added() { return null; }");
+	await written(ana, room, /^function added\(\) \{ return null; \}$/m);
+	await content(ana).getByText("Between.").click();
+	await ana.keyboard.press("End");
+	await ana.keyboard.press("Enter");
+	await ana.keyboard.type("```ts");
+	await ana.keyboard.press("Enter");
+	await ana.keyboard.type("export const fresh = 2;");
+	let typescript = blocks.filter({ hasText: "def run" });
+	await typescript.hover();
+	await typescript.getByRole("button", { name: "Code language: TypeScript" }).click();
+	await ana.getByRole("option", { name: "Python", exact: true }).click();
+	await written(ana, room, /^export const fresh = 2;$/m);
+	await written(ana, room, /^```python\ndef run\(\): pass$/m);
+	await expect.poll(() => paintedText(ana, "keyword")).toEqual(
+		expect.arrayContaining(["function", "return", "export", "def"]),
+	);
+
+	let bo = await join("bo");
+	await expect.poll(() => paintedText(bo, "keyword")).toEqual(
+		expect.arrayContaining(["function", "return", "export", "def", "import"]),
+	);
+	await expect.poll(() => colours(ana)).toEqual(await colours(bo));
+});
+
+test("a code block drawn again without being changed is coloured again", async ({ join, seed }) => {
+	await seed("```ts\nconst a = 1;\n```\n");
+	let page = await join("ana");
+	await expect.poll(() => paintedText(page, "keyword")).toContain("const");
+	let before = await paintedText(page, "keyword");
+
+	// As a remounted editable does: Lexical draws every block again and marks none of them changed.
+	await page.evaluate(() => {
+		let root = document.querySelector<HTMLElement>(".plan-content")!;
+		let editor = (root as HTMLElement & {
+			__lexicalEditor: { setRootElement(element: HTMLElement | null): void };
+		}).__lexicalEditor;
+		editor.setRootElement(null);
+		editor.setRootElement(root);
+	});
+	await expect(content(page).locator(".planCode [data-plan-source]")).toHaveText("const a = 1;");
+	await expect.poll(() =>
+		page.evaluate(() =>
+			[...CSS.highlights.get("plan-code-keyword") ?? []].map(range =>
+				range.startContainer.isConnected ? range.toString() : "(gone)"
+			)
+		)
+	).toEqual(before);
 });
