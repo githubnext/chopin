@@ -52,18 +52,27 @@ export function TraceIcon({ children }: { children: ReactNode }) {
 	);
 }
 
+/** Counts `host`'s stroke from the page's own start, so every scribble keeps the page's time. */
+function keepPageTime(host: Element) {
+	for (let animation of host.getAnimations({ subtree: true })) animation.startTime = 0;
+}
+
 /**
  * A pen line that writes itself and wipes away while work runs. Every one keeps the page's time,
  * so one drawn again (as a turn's work moves to the message that holds its calls) carries on its
- * stroke where it was rather than starting it over.
+ * stroke where it was rather than starting it over. One drawn in a pane that is hidden has no
+ * stroke yet; it takes the page's time as its stroke starts, once the pane is shown.
  */
 export function TraceScribble() {
 	let host = useRef<HTMLSpanElement>(null);
-	useLayoutEffect(() => {
-		for (let animation of host.current!.getAnimations({ subtree: true })) animation.startTime = 0;
-	}, []);
+	useLayoutEffect(() => keepPageTime(host.current!), []);
 	return (
-		<span className="trace-scribble" data-slot="trace-scribble" ref={host}>
+		<span
+			className="trace-scribble"
+			data-slot="trace-scribble"
+			onAnimationStart={event => keepPageTime(event.currentTarget)}
+			ref={host}
+		>
 			<ScribbleIcon size={16} />
 		</span>
 	);

@@ -1,9 +1,9 @@
 /**
  * A burst of quick tool calls is one stretch of work: chopin's working row keeps its pen scribble
- * and its words steady through it rather than flashing at every call, and the turn ending still
- * clears it at once. A scripted Planner sends each burst on a fixed clock (20 calls, one every
- * 30ms, each running for 15ms); the page records the row at every change to the document and at
- * every frame, and the counts are of what it drew.
+ * and its words steady through it rather than flashing at every call, while a turn starting, a
+ * question to the person and the turn ending are still said at once. A scripted Planner sends each
+ * burst on a fixed clock (20 calls, one every 30ms, each running for 15ms); the page records the
+ * row at every change to the document and at every frame, and the counts are of what it drew.
  */
 
 import AxeBuilder from "@axe-core/playwright";
@@ -19,9 +19,6 @@ function chatPane(page: Page) {
 }
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-
-/** How long a pass of the scribble's stroke takes (`--duration-linger` four times). */
-const STROKE_MS = 2_400;
 
 async function scriptPlanner(page: Page) {
 	let send: ((frame: Record<string, unknown>) => void) | undefined;
@@ -78,6 +75,24 @@ async function scriptPlanner(page: Page) {
 
 	return {
 		started: started.promise,
+		/** A call that runs until the test is done with it. */
+		call(name: string, args = "{}") {
+			tool({ id: `call-${++calls}`, name, status: "running", args });
+		},
+		/**
+		 * The next turn, straight after this one, as a message waiting in line starts it: the server
+		 * says the new turn without saying first that none runs.
+		 */
+		next() {
+			let turn: Chat.Turn = {
+				id: "turn-2",
+				handle: "ana",
+				started: 1_700_000_003,
+				entryOffset: 2,
+				responded: false,
+			};
+			send?.({ kind: "chat:state", ts: 0, busy: true, turn });
+		},
 		/** `count` calls, one every `every` ms, each running for `runs` ms. */
 		async burst(count = 20, every = 30, runs = 15) {
 			for (let index = 0; index < count; index++) {
@@ -110,8 +125,8 @@ type Window = {
 	frames: number;
 	/** What the polite live region said, each time it changed. */
 	spoken: string[];
-	/** Times, on the page's clock, at which the headline scribble's stroke went back to its start. */
-	restarts: number[];
+	/** Where on the page's clock each headline scribble's stroke started its passes. */
+	starts: number[];
 };
 
 /** Records chopin's working row on every change to the page and every frame, from now on. */
@@ -130,10 +145,9 @@ async function record(page: Page) {
 			faint: 0,
 			frames: 0,
 			spoken: [] as string[],
-			restarts: [] as number[],
+			starts: [] as number[],
 		};
 		let seen = { entered: new Set<number>(), rowScribbles: new Set<number>() };
-		let stroke: number | undefined;
 		let sample = (framed: boolean) => {
 			let work = document.querySelector(".chat-work[data-work-active='true']");
 			let row = work?.querySelector(".chat-work-row");
@@ -166,13 +180,10 @@ async function record(page: Page) {
 					}
 				}
 			}
-			let path = scribble?.querySelector("path");
-			let offset = path ? Number.parseFloat(getComputedStyle(path).strokeDashoffset) : undefined;
-			// The stroke runs from 1 (nothing drawn) to -1 (wiped): going back up is a new pass.
-			if (offset !== undefined && stroke !== undefined && offset > stroke + 0.5) {
-				window_.restarts.push(performance.now());
+			for (let animation of scribble?.getAnimations({ subtree: true }) ?? []) {
+				let start = Number(animation.startTime);
+				if (!window_.starts.includes(start)) window_.starts.push(start);
 			}
-			stroke = offset;
 		};
 		sample(false);
 		new MutationObserver(() => sample(false)).observe(document.body, {
@@ -198,7 +209,7 @@ async function record(page: Page) {
 			window_.faint = 0;
 			window_.frames = 0;
 			window_.spoken = window_.spoken.slice(-1);
-			window_.restarts = [];
+			window_.starts = [];
 			return read;
 		};
 	});
@@ -267,11 +278,10 @@ test("a burst of quick tool calls keeps chopin's working row and its scribble st
 	let second = await read();
 	expectSteady(second);
 
-	// Every scribble keeps the page's time: each pass of its stroke starts on the page's beat, never
-	// over again from the start as its row is drawn anew.
-	let passes = [...first.restarts, ...second.restarts];
-	expect(passes.length).toBeGreaterThanOrEqual(2);
-	for (let at of passes) expect(at % STROKE_MS).toBeLessThan(100);
+	// Every scribble keeps the page's time, its passes counted from the page's own start, so its
+	// stroke never starts over as its row is drawn anew at the first call.
+	expect(first.starts).toEqual([0]);
+	expect(second.starts).toEqual([0]);
 
 	// A real end of the turn clears the row at once, the words of the burst still within their dwell.
 	await planner.burst(5);
@@ -308,7 +318,68 @@ test("under reduced motion a burst changes nothing that moves, and the same few 
 	let window = await read();
 	expectSteady(window);
 	expect(window.faint).toBe(0);
-	expect(window.restarts).toEqual([]);
+	expect(window.starts).toEqual([]);
 	planner.end();
 	await expect(work).toHaveCount(0, { timeout: 500 });
+});
+
+test("a question to the person is said at once, inside the words' dwell", async ({ join, page }) => {
+	let { chat, planner, work } = await startTurn(page, join);
+	let spoken = chat.locator("[data-chat-work-announcer]");
+	planner.call("read_plan");
+	planner.call("ask", JSON.stringify({ questions: [{ question: "Which database?" }] }));
+
+	// "Getting oriented" was said moments ago: the question does not wait out its dwell.
+	let row = work.locator(".chat-work-row");
+	await expect(row).toContainText("Waiting on your decision", { timeout: 400 });
+	await expect(row.locator("[data-slot='trace-scribble']")).toHaveCount(0);
+	await expect(spoken).toHaveText("chopin needs an answer.");
+	planner.end();
+	await expect(work).toHaveCount(0, { timeout: 500 });
+});
+
+test("a turn that starts straight after another says its own start at once", async ({ join, page }) => {
+	let { chat, planner, work } = await startTurn(page, join);
+	let spoken = chat.locator("[data-chat-work-announcer]");
+	await sleep(1_300);
+	planner.call("edit_plan");
+	await expect(work).toContainText("Making changes");
+
+	// The next message in line starts its turn as this one ends, the words just changed.
+	planner.next();
+	await expect(work).toHaveCount(1);
+	await expect(work).toContainText("Getting oriented", { timeout: 400 });
+	await expect(spoken).toHaveText("chopin has started.");
+	planner.end();
+	await expect(work).toHaveCount(0, { timeout: 500 });
+});
+
+test("opening the list of calls draws a call that has run past the hold running at once", async ({ join, page }) => {
+	let { planner, work } = await startTurn(page, join);
+	planner.call("read_plan");
+	await sleep(1_000);
+	await work.getByRole("button", { name: /Gathering context/ }).click();
+
+	let line = work.getByRole("listitem").filter({ hasText: "Read plan" });
+	await expect(line.locator("[data-slot='trace-scribble']")).toHaveCount(1, { timeout: 300 });
+	planner.end();
+	await expect(work).toHaveCount(0, { timeout: 500 });
+});
+
+test("a scribble hidden with its pane takes the page's time again when shown", async ({ join, page }) => {
+	let { work } = await startTurn(page, join);
+	let row = work.locator(".chat-work-row");
+	// As the phone's Chat tab is while the document is shown: nothing of the stroke runs.
+	await row.evaluate(element => {
+		(element as HTMLElement).style.display = "none";
+	});
+	await sleep(500);
+	await row.evaluate(element => {
+		(element as HTMLElement).style.display = "";
+	});
+	await expect.poll(() =>
+		row.locator("[data-slot='trace-scribble']").evaluate(element =>
+			element.getAnimations({ subtree: true }).map(animation => animation.startTime)
+		)
+	).toEqual([0]);
 });

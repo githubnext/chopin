@@ -951,17 +951,16 @@ export let Transcript = memo(function Transcript(
 	let readySlugs = useSyncExternalStore(readySubscribe, readySnapshot, readySnapshot);
 	let announced = new Set(readySlugs ? readySlugs.split("\n") : []);
 	let currentWork = messages.find(message => message.working);
+	let reported = currentWork
+		? workPhase(
+			currentWork.tools ?? [],
+			!!currentWork.workStreaming || !!currentWork.streaming,
+			true,
+			!!currentWork.workResponseSeen,
+		)
+		: undefined;
 	// One settled phase for the row and for what a screen reader hears of it, so the two agree.
-	let work = useSteadyWork(
-		currentWork
-			? workPhase(
-				currentWork.tools ?? [],
-				!!currentWork.workStreaming || !!currentWork.streaming,
-				true,
-				!!currentWork.workResponseSeen,
-			)
-			: undefined,
-	);
+	let work = useSteadyWork(working && reported ? { turn: working.id, phase: reported } : undefined);
 	let announcement = "";
 	if (work) announcement = workAnnouncement(work.phase);
 	else if (suspendedWork) {

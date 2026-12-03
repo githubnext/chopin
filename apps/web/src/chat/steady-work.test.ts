@@ -5,7 +5,7 @@ import { runningDrawn, settleWork, WORK_DWELL_MS, WORK_HOLD_MS } from "./steady-
 
 import type { Chat } from "@chopin/protocol";
 import type { WorkPhase } from "./model";
-import type { SteadyWork } from "./steady-work";
+import type { SteadyWork, WorkReport } from "./steady-work";
 
 beforeEach(() => jest.useFakeTimers());
 afterEach(() => jest.useRealTimers());
@@ -13,31 +13,32 @@ afterEach(() => jest.useRealTimers());
 type Drawn = { at: number; phase: WorkPhase | undefined };
 
 /**
- * A turn reported to the row as `useSteadyWork` reports it: each report settles at once, and a
- * timer asks again when words wait, with whatever was last reported. `drawn` is every change to
- * what the row draws, timed from the start.
+ * The active turn reported to the row as `useSteadyWork` reports it: each report settles at once,
+ * and a timer asks again when words wait, with whatever was last reported. `drawn` is every change
+ * to what the row draws, timed from the start.
  */
 function row() {
 	let start = performance.now();
 	let state: SteadyWork | undefined;
-	let latest: WorkPhase | undefined;
+	let latest: WorkReport | undefined;
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let drawn: Drawn[] = [];
 	let ask = () => {
 		clearTimeout(timer);
 		timer = undefined;
 		let now = performance.now();
+		let before = state;
 		let next = settleWork(state, latest, now);
 		state = next.state;
-		if (drawn.at(-1)?.phase !== state?.shown || !drawn.length) {
+		if (!drawn.length || before?.shown !== state?.shown || before?.turn !== state?.turn) {
 			drawn.push({ at: now - start, phase: state?.shown });
 		}
 		if (next.wake !== undefined) timer = setTimeout(ask, next.wake - now);
 	};
 	return {
 		drawn,
-		report(phase: WorkPhase | undefined) {
-			latest = phase;
+		report(report: WorkReport | undefined) {
+			latest = report;
 			ask();
 		},
 		wait(ms: number) {
@@ -47,17 +48,16 @@ function row() {
 }
 
 /** A turn's calls, reported through `workPhase` as Chat reads them from its tool frames. */
-function turn() {
-	let view = row();
+function turn(view = row(), id = "turn-1") {
 	let tools: Chat.Activity[] = [];
-	let report = () => view.report(workPhase(tools, false, true, false));
+	let report = () => view.report({ turn: id, phase: workPhase(tools, false, true, false)! });
 	report();
 	let call = (name: string, runs: number, status: "done" | "failed" = "done") => {
-		let id = `call-${tools.length + 1}`;
-		tools = [...tools, { id, name, status: "running" }];
+		let call = `call-${tools.length + 1}`;
+		tools = [...tools, { id: call, name, status: "running" }];
 		report();
 		view.wait(runs);
-		tools = tools.map(tool => tool.id === id ? { ...tool, status } : tool);
+		tools = tools.map(tool => tool.id === call ? { ...tool, status } : tool);
 		report();
 	};
 	return {
@@ -69,6 +69,10 @@ function turn() {
 				call(names[index % names.length]!, runs);
 				view.wait(every - runs);
 			}
+		},
+		/** The next turn, straight after this one, as a message waiting in line starts it. */
+		next(id: string) {
+			return turn(view, id);
 		},
 		end() {
 			view.report(undefined);
@@ -148,37 +152,59 @@ describe("the working row through a burst of quick calls", () => {
 	});
 });
 
-describe("the scribble while a turn waits on a person", () => {
-	test("stays when a wait ends within the hold", () => {
+describe("a wait on a person", () => {
+	test("is said the moment the turn asks, inside the dwell, and the scribble returns at the answer", () => {
 		let work = turn();
 		work.wait(2_000);
-		work.call("ask", WORK_HOLD_MS - 1);
-
-		expect(work.drawn.map(item => item.phase)).not.toContain("Waiting for an answer");
-	});
-
-	test("gives way to the decision once the wait has lasted the hold, and returns at the answer", () => {
-		let work = turn();
-		work.wait(2_000);
+		work.call("read_plan", 15);
 		work.call("ask", 5_000);
 
 		expect(work.drawn).toEqual([
 			{ at: 0, phase: "Getting oriented" },
-			{ at: 2_000 + WORK_HOLD_MS, phase: "Waiting for an answer" },
+			{ at: 2_000, phase: "Gathering context" },
+			// Asked 15ms after the words changed: said at once all the same.
+			{ at: 2_015, phase: "Waiting for an answer" },
 			// The answer, then nothing running yet: busy again, at once.
-			{ at: 7_000, phase: "Reviewing the next step" },
+			{ at: 7_015, phase: "Reviewing the next step" },
 		]);
 	});
 
-	test("is drawn for the dwell before a wait takes its place", () => {
+	test("is said at once as the turn starts asking", () => {
 		let work = turn();
 		work.call("ask", 5_000);
 
-		expect(work.drawn[1]).toEqual({ at: WORK_DWELL_MS, phase: "Waiting for an answer" });
+		expect(work.drawn[1]).toEqual({ at: 0, phase: "Waiting for an answer" });
 	});
 });
 
-describe("the end of the turn", () => {
+describe("the start and end of a turn", () => {
+	test("a turn that follows another directly says its own start at once", () => {
+		let first = turn();
+		first.wait(2_000);
+		first.call("read_plan", 15);
+		first.wait(75);
+		first.next("turn-2");
+
+		// The first turn's words changed 90ms before; the second turn is not made to wait them out.
+		expect(first.drawn.slice(-2)).toEqual([
+			{ at: 2_000, phase: "Gathering context" },
+			{ at: 2_090, phase: "Getting oriented" },
+		]);
+	});
+
+	test("a turn that follows another directly and asks at once says so at once", () => {
+		let first = turn();
+		first.wait(2_000);
+		first.call("edit_plan", 15);
+		first.next("turn-2").call("ask", 1_000);
+
+		expect(first.drawn.slice(-3)).toEqual([
+			{ at: 2_015, phase: "Getting oriented" },
+			{ at: 2_015, phase: "Waiting for an answer" },
+			{ at: 3_015, phase: "Reviewing the next step" },
+		]);
+	});
+
 	test("clears the row at once, inside the dwell and the hold, and leaves no timer", () => {
 		let work = turn();
 		work.wait(2_000);
@@ -194,7 +220,7 @@ describe("the end of the turn", () => {
 		let work = turn();
 		work.burst(5);
 		work.end();
-		work.report("Getting oriented");
+		work.next("turn-2");
 
 		expect(work.drawn.slice(-2)).toEqual([
 			{ at: 150, phase: undefined },
@@ -226,16 +252,27 @@ function waits(phase: WorkPhase | undefined): boolean {
 	return phase === "Waiting for an answer";
 }
 
+/** A random report: now and then no turn, now and then the next turn, else a random phase. */
+function reporting(next: () => number) {
+	let turns = 1;
+	return (): WorkReport | undefined => {
+		if (next() < 0.02) return undefined;
+		if (next() < 0.02) turns++;
+		return { turn: `turn-${turns}`, phase: PHASES[Math.floor(next() * PHASES.length)]! };
+	};
+}
+
 describe("settleWork", () => {
 	test("asked twice at the same moment says the same thing", () => {
 		let next = random(7);
+		let report = reporting(next);
 		let state: SteadyWork | undefined;
 		let now = 0;
 		for (let step = 0; step < 2_000; step++) {
 			now += Math.floor(next() * 400);
-			let phase = next() < 0.05 ? undefined : PHASES[Math.floor(next() * PHASES.length)];
-			let once = settleWork(state, phase, now);
-			expect(settleWork(once.state, phase, now)).toEqual(once);
+			let reported = report();
+			let once = settleWork(state, reported, now);
+			expect(settleWork(once.state, reported, now)).toEqual(once);
 			state = once.state;
 		}
 	});
@@ -243,37 +280,40 @@ describe("settleWork", () => {
 	test("holds its rules over any order of reports", () => {
 		for (let seed = 1; seed <= 50; seed++) {
 			let next = random(seed);
+			let report = reporting(next);
 			let state: SteadyWork | undefined;
 			let now = 0;
-			let raw: WorkPhase | undefined;
-			// Since when the turn has reported, without a break, that it waits on a person.
-			let waitingSince: number | undefined;
+			let raw: WorkReport | undefined;
+			// Since when the turn has reported, without a break, that it sits between steps.
+			let reviewingSince: number | undefined;
 			let check = (after: SteadyWork | undefined) => {
 				let before = state;
 				state = after;
 				// No turn: nothing drawn, at once.
 				if (raw === undefined) return expect(after).toBeUndefined();
-				expect(after).toBeDefined();
-				// A drawn wait is the turn's own: the scribble comes back as soon as it is busy again.
-				if (waits(after!.shown)) expect(raw).toBe("Waiting for an answer");
-				// Once drawn, the scribble gives way only to a wait that has lasted the hold.
-				if (before && !waits(before.shown) && waits(after!.shown)) {
-					expect(now - waitingSince!).toBeGreaterThanOrEqual(WORK_HOLD_MS);
-				}
-				// Words change only to what the turn reports, and no sooner than the dwell, but for the
-				// scribble coming back once the turn is busy again.
-				if (before && after!.shown !== before.shown) {
-					expect(after!.shown).toBe(raw);
-					if (!waits(before.shown)) {
+				expect(after!.turn).toBe(raw.turn);
+				// The scribble is drawn exactly while the turn is busy: a wait is said at once, and
+				// so is work after it.
+				expect(waits(after!.shown)).toBe(waits(raw.phase));
+				// A new turn says what it reports at once.
+				if (before?.turn !== raw.turn) expect(after!.shown).toBe(raw.phase);
+				if (before?.turn === raw.turn && after!.shown !== before.shown) {
+					// Words change only to what the turn reports, no sooner than the dwell but for a
+					// wait coming or going, and to a pause only once it has lasted the hold.
+					expect(after!.shown).toBe(raw.phase);
+					if (!waits(before.shown) && !waits(after!.shown)) {
 						expect(now - before.shownAt).toBeGreaterThanOrEqual(WORK_DWELL_MS);
+					}
+					if (after!.shown === "Reviewing the next step" && !waits(before.shown)) {
+						expect(now - reviewingSince!).toBeGreaterThanOrEqual(WORK_HOLD_MS);
 					}
 				}
 				// What the turn has reported for the dwell is what is drawn.
-				if (now - after!.latestAt >= WORK_DWELL_MS) expect(after!.shown).toBe(raw);
+				if (now - after!.latestAt >= WORK_DWELL_MS) expect(after!.shown).toBe(raw.phase);
 			};
 			for (let step = 0; step < 400; step++) {
 				let gap = next() < 0.8 ? Math.floor(next() * 40) : Math.floor(next() * 2_000);
-				let phase = next() < 0.02 ? undefined : PHASES[Math.floor(next() * PHASES.length)];
+				let reported = report();
 				// The row's timer asks again at each wake it was given before the next report.
 				for (let wake = settleWork(state, raw, now).wake; wake !== undefined;) {
 					expect(wake).toBeGreaterThan(now);
@@ -286,8 +326,11 @@ describe("settleWork", () => {
 					wake = settled.wake;
 				}
 				now += gap;
-				waitingSince = !waits(phase) ? undefined : waits(raw) ? waitingSince : now;
-				raw = phase;
+				let between = reported?.phase === "Reviewing the next step";
+				let still = between && raw?.phase === "Reviewing the next step"
+					&& raw.turn === reported!.turn;
+				reviewingSince = !between ? undefined : still ? reviewingSince : now;
+				raw = reported;
 				check(settleWork(state, raw, now).state);
 			}
 		}
