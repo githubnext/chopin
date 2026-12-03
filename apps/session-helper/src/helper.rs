@@ -134,8 +134,10 @@ pub trait Platform {
 	fn adopt_job(&self, _job: &Job, _sid: &str, _limits: Limits) -> Result<(), String> {
 		Err("This helper can't hold a launch to its share.".into())
 	}
-	/// Lets go of the job named `name`, which goes once its processes do. Done already if it isn't held.
+	/// Closes the helper's handle to the job named `name`; its name stays. Done already if it isn't held.
 	fn close_job(&self, _name: &str) {}
+	/// Lets go of the job named `name` for good: its name goes now, the job with its last process.
+	fn release_job(&self, _name: &str) {}
 	/// Holds the job named `name` to `limits` from now on.
 	fn set_job_limits(&self, _name: &str, _limits: Limits) -> Result<(), String> {
 		Ok(())
@@ -438,12 +440,21 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			{
 				record.endpoints_undone = true;
 				if self.finished_locked(&record) {
-					self.store.remove(&record.agent);
+					self.remove_locked(&record);
 				} else {
 					let _ = self.store.update_if_match(&record.agent, &record.namespace, &record);
 				}
 			}
 		}
+	}
+
+	/// Forgets a deleting record with nothing left to undo, letting go of its job's name first: the
+	/// record is what names it to a helper that starts again. Caller must hold `self.lock`.
+	fn remove_locked(&self, record: &Record) {
+		if let Some(job) = &record.job {
+			self.platform.release_job(&job.name);
+		}
+		self.store.remove(&record.agent);
 	}
 
 	/// Whether a deleting record has nothing left to undo: its endpoints and namespace, and, for a
@@ -542,7 +553,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		};
 		record.namespace_deleted = true;
 		if self.finished_locked(&record) {
-			self.store.remove(&record.agent);
+			self.remove_locked(&record);
 		} else {
 			let _ = self.store.update_if_match(&record.agent, &record.namespace, &record);
 		}
@@ -588,16 +599,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				Err(refused) => return refused,
 			};
 
-			// The job before the record that names it: one made by a helper that dies before the
-			// record is written holds no process, and goes with the helper's handle. The other launches
-			// of its Chopin make room for it first, so their limits together never pass the pool.
 			let job = share.map(|share| Job { name: self.platform.new_job_name(), share });
-			if let Some(job) = &job {
-				if let Err(error) = self.pool_apply_locked(app_id, Some((job, &sid))) {
-					return Response::refused("job-failed", error);
-				}
-			}
-
 			let mut record = Record {
 				agent: agent.into(),
 				owner: caller.into(),
@@ -616,10 +618,19 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				job: job.clone(),
 			};
 			if let Err(error) = self.store.create(&record) {
-				if let Some(job) = &job {
-					self.forget_job(&job.name);
-				}
 				return Response::refused("compartment-failed", error);
+			}
+
+			// The job after the record that names it: a job's name outlives the helper, so a helper
+			// that dies between the two leaves a record that recovery undoes, never a job no record
+			// names. The other launches of its Chopin make room for it first, so their limits together
+			// never pass the pool.
+			if let Some(job) = &job {
+				if let Err(error) = self.pool_apply_locked(app_id, Some((job, &sid))) {
+					record.deleting = true;
+					let _ = self.store.update_if_match(&record.agent, &record.namespace, &record);
+					return self.finish_attach_rollback(Some((record, "job-failed", error)), _guard);
+				}
 			}
 
 			let compartment = match self.platform.create_compartment(&record.namespace) {
@@ -724,7 +735,8 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		}
 	}
 
-	/// Lets go of the job named `name`, which goes once its processes do.
+	/// Closes the helper's handle to the job named `name`, its launch detached: its name stays until
+	/// its record goes (`remove_locked`), once nothing of the launch runs.
 	fn forget_job(&self, name: &str) {
 		self.platform.close_job(name);
 		self.applied.lock().unwrap_or_else(|e| e.into_inner()).remove(name);
@@ -997,7 +1009,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			}
 
 			if reset_err.is_none() && self.finished_locked(&current) {
-				self.store.remove(&current.agent);
+				self.remove_locked(&current);
 				return Ok(());
 			}
 			let need_ns = reset_err.is_none() && !current.namespace_deleted;
@@ -1072,7 +1084,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		self.platform.sweep_jobs(&targets);
 		for record in records.iter().filter(|r| r.deleting && r.job.is_some()) {
 			if self.finished_locked(record) {
-				self.store.remove(&record.agent);
+				self.remove_locked(record);
 			}
 		}
 	}
@@ -1441,6 +1453,9 @@ mod tests {
 		fn close_job(&self, name: &str) {
 			self.lock().calls.push(format!("close {name}"));
 		}
+		fn release_job(&self, name: &str) {
+			self.lock().calls.push(format!("release {name}"));
+		}
 		fn set_job_limits(&self, name: &str, limits: Limits) -> Result<(), String> {
 			self.lock().calls.push(format!("hold {name} to {} MiB {}", limits.memory / MIB, limits.rate));
 			Ok(())
@@ -1529,6 +1544,9 @@ mod tests {
 		}
 		fn close_job(&self, name: &str) {
 			(&**self).close_job(name)
+		}
+		fn release_job(&self, name: &str) {
+			(&**self).release_job(name)
 		}
 		fn set_job_limits(&self, name: &str, limits: Limits) -> Result<(), String> {
 			(&**self).set_job_limits(name, limits)
@@ -2335,7 +2353,7 @@ mod tests {
 	}
 
 	#[test]
-	fn a_launch_given_a_share_has_a_job_before_its_record_and_what_its_session_runs_joins_it() {
+	fn a_launch_given_a_share_has_a_job_its_record_names_and_what_its_session_runs_joins_it() {
 		let fake = fake();
 		let memory = Memory::default();
 		let helper = Helper::new(&fake, &memory, OWNER.into());
@@ -2345,7 +2363,7 @@ mod tests {
 		{
 			let calls = &fake.lock().calls;
 			assert_eq!(calls[0], "make job1 for S-1-5-21-1-2-3-1006 at 4096 MiB 1250");
-			assert_eq!(calls[1], "create ns-1 -> 2");
+			assert_eq!(calls[1], "create ns-0 -> 2");
 			assert_eq!(calls.last().unwrap(), "sweep job1 S-1-5-21-1-2-3-1006@4");
 		}
 		assert_eq!(
@@ -2359,7 +2377,9 @@ mod tests {
 		helper.job_tick();
 		assert_eq!(fake.lock().calls.last().unwrap(), "sweep job1 S-1-5-21-1-2-3-1006@4");
 		assert_eq!(helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() }), Response::Done { ok: true });
+		// Its handle closed, and, its record gone with nothing of it running, its name let go of.
 		assert!(fake.lock().calls.contains(&"close job1".to_string()));
+		assert!(fake.lock().calls.contains(&"release job1".to_string()));
 		let swept = fake.lock().calls.len();
 		helper.job_tick();
 		assert_eq!(fake.lock().calls.len(), swept, "a detached launch is swept no more");
@@ -2448,16 +2468,46 @@ mod tests {
 		// Every sweep ends what of its account runs, wherever it runs, its job let go of.
 		fake.lock().calls.clear();
 		helper.job_tick();
-		assert_eq!(fake.lock().calls, ["sweep job1 S-1-5-21-1-2-3-1006@4 ending"]);
+		assert_eq!(fake.lock().calls, ["sweep job1 S-1-5-21-1-2-3-1006@4 ending"], "its job's name is kept");
 		// A helper that started again keeps it, and goes on ending what runs.
 		Helper::new(&fake, &memory, OWNER.into()).recover();
 		assert_eq!((&memory).records().len(), 1);
-		// Once nothing of it runs, the next sweep removes it.
+		// Once nothing of it runs, the next sweep removes it, and lets go of its job's name.
 		fake.lock().running.clear();
 		helper.job_tick();
 		assert!((&memory).records().is_empty());
+		assert!(fake.lock().calls.contains(&"release job1".to_string()));
 		fake.lock().calls.clear();
 		helper.job_tick();
 		assert!(fake.lock().calls.is_empty());
+	}
+
+	#[test]
+	fn a_helper_that_died_between_a_launchs_record_and_its_job_leaves_no_job_unnamed() {
+		let fake = fake();
+		let memory = Memory::default();
+		// Recorded with its job's name, the job perhaps made, the attach never finished.
+		(&memory)
+			.create(&Record {
+				agent: "E3-M6".into(),
+				owner: OWNER.into(),
+				app_id: APP.into(),
+				proxy_port: 53129,
+				secret: SECRET.into(),
+				namespace: "ns-9".into(),
+				session: 4,
+				sid: Some("S-1-5-21-1-2-3-1006".into()),
+				compartment: None,
+				ended: None,
+				attached: false,
+				deleting: false,
+				endpoints_undone: true,
+				namespace_deleted: false,
+				job: Some(Job { name: "job9".into(), share: Share { memory_mib: 4096, cpus: 2 } }),
+			})
+			.unwrap();
+		Helper::new(&fake, &memory, OWNER.into()).recover();
+		assert!((&memory).records().is_empty());
+		assert!(fake.lock().calls.contains(&"release job9".to_string()), "{:?}", fake.lock().calls);
 	}
 }

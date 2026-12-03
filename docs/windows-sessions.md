@@ -55,7 +55,10 @@ launch goes through.
   - **Every process of the session is in the job.** `chopin` starts each of the launch's programs
     through the helper's own program, `chopin-session-helper launch`, which joins the job before it
     starts the program. So the program, and everything it starts, is in the job from its first
-    instruction. No process can leave the job: Windows refuses a breakaway, and a job a program
+    instruction. The launcher finds the program on the launch's tools' `Path` as cmd.exe finds it, an
+    npm `.cmd` shim included, and never in the working directory, which a repository fills. The
+    program's words reach it in an environment variable, never on its own command line, which the
+    session's runner hands to cmd.exe. No process can leave the job: Windows refuses a breakaway, and a job a program
     makes of its own nests inside the launch's, still held to the launch's limits.
   - **Programs started any other way are swept in.** Every 250 ms the helper puts each process of
     the launch's account that isn't in the job into it. That catches a program Windows started for
@@ -81,10 +84,12 @@ launch goes through.
 
     The pool reads what the launches use from their jobs, as it reads its cgroup's
     `memory.current` on Linux.
-  - **A helper that restarts ends nothing.** A job outlives the helper while its processes run, but
-    Windows keeps its name only while a handle to it is open. So each launcher holds one for as long
-    as its program runs. A helper that starts again holds the same job again by its name, with the
-    limits it has until `chopin` tells it the machine's limits again, and ends no process of it.
+  - **A helper that restarts ends nothing.** A job outlives the helper while its processes run, and
+    its name is permanent: Windows keeps it with no handle open, until the helper lets go of it once
+    nothing of the launch runs. So no one else can take the name, and a helper that starts again holds
+    the same job again by it, with the limits the job has until `chopin` tells it the machine's limits
+    again, and ends no process of it, launcher running or not. Each launcher also holds a handle to
+    its job while its program runs.
 - **No back doors through the machine's services or desktops.** The helper also closes, to the
   launch's account alone, the services that would act for it beyond its network: the DNS Client,
   WinHTTP's auto-proxy service and the print spooler. It closes every other session's desktop too:
@@ -176,7 +181,8 @@ A launch ends in the order Windows needs:
 2. The helper takes back its network and its group memberships, and lets go of its job. Until
    nothing of the launch's account runs, it keeps ending the account's processes every 250 ms,
    wherever they run: a stop can leave some, which could start more outside any job. Only then does
-   it forget the launch.
+   it forget the launch and let go of its job's name. A helper that started again in the meantime
+   goes on with it the same way.
 3. Windows deletes its account.
 4. Its view of the person's checkout stops, and its folder goes.
 

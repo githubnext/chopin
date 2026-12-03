@@ -319,18 +319,26 @@ type Held = {
 	job?: Attached["job"];
 };
 
+/** The environment variable the launcher is given a launch's program in (the helper's `LAUNCH_ENV`). */
+export const LAUNCH_ENV = "CHOPIN_LAUNCH";
+
 /**
- * `command` as it runs in a launch's session: through the launcher, which joins it to the launch's
- * `job` before it starts it, so it and everything it starts are held to the launch's share from
- * their first instruction (`chopin-session-helper launch`); as it is, for a launch with no job.
+ * `command`, with `env`, as it runs in a launch's session: through the launcher, which joins it to
+ * the launch's `job` before it starts it, so it and everything it starts are held to the launch's
+ * share from their first instruction (`chopin-session-helper launch`); as it is, for a launch with
+ * no job. The program's words go to the launcher in `LAUNCH_ENV`, never on its command line, which
+ * the session's runner may hand to cmd.exe, whose quoting would change them.
  */
 export function inJob(
 	job: Attached["job"],
-	command: string[] | { commandLine: string },
-): string[] | { commandLine: string } {
-	if (!job) return command;
-	if (Array.isArray(command)) return [job.launcher, "launch", job.name, "--", ...command];
-	return { commandLine: `"${job.launcher}" launch ${job.name} -- ${command.commandLine}` };
+	command: string[],
+	env: Record<string, string | undefined>,
+): { command: string[]; env: Record<string, string | undefined> } {
+	if (!job) return { command, env };
+	return {
+		command: [job.launcher, "launch", job.name],
+		env: { ...env, [LAUNCH_ENV]: JSON.stringify(command) },
+	};
 }
 
 /**
@@ -604,6 +612,16 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 		}
 		return join(tree.folder, "work");
 	};
+	/** Runs `launch` in `held`'s session: in its job, through the launcher, where it has one (`inJob`). */
+	let execIn = (
+		held: Held,
+		launch: {
+			command: string[];
+			cwd: string;
+			env: Record<string, string | undefined>;
+			stdin: "pipe" | "ignore";
+		},
+	) => sessions.exec(held.session, { ...launch, ...inJob(held.job, launch.command, launch.env) });
 	/**
 	 * Makes `launch`'s repository ready in its session (`WINDOWS_PREPARE`), from its session's view of
 	 * the repository's source, before its program runs; throws, saying what git said, where it can't,
@@ -617,8 +635,8 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 	) => {
 		let repository = launch.repository!;
 		let moves = movesOf(launch, held);
-		let child = sessions.exec(held.session, {
-			command: inJob(held.job, ["node.exe", prepareScript]),
+		let child = execIn(held, {
+			command: ["node.exe", prepareScript],
 			cwd: join(held.folder, "tmp"),
 			env: {
 				...launchEnvironment(launch, made, {
@@ -732,12 +750,9 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 		let moves = movesOf(launch, held);
 		let at = programAt(launch.command);
 		// The program by the name its session finds it by on the tools' PATH, never the host's path to it.
-		let child = sessions.exec(held.session, {
-			command: inJob(
-				held.job,
-				launch.command.map((word, index) =>
-					index === at ? guestProgram(word, "win32") : relocate(word, moves)
-				),
+		let child = execIn(held, {
+			command: launch.command.map((word, index) =>
+				index === at ? guestProgram(word, "win32") : relocate(word, moves)
 			),
 			cwd: relocate(launch.cwd, moves),
 			env: launchEnvironment(launch, made, {

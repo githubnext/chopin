@@ -137,57 +137,34 @@ pub fn sweep(session: u32, launch_session: u32, in_launch_job: bool, in_a_job: b
 	}
 }
 
-/// Where the program the launcher starts begins in its own command line, as Windows reads command
-/// lines: past its own path, `launch`, the job's name and `--`. Answers that program's command line,
-/// exactly as the connector's was given to the session, and the job's name; or `None` where the line
-/// isn't one the launcher reads.
-pub fn launched(line: &str) -> Option<(&str, &str)> {
-	let rest = skip_program(line);
-	let (word, rest) = next_word(rest)?;
-	if word != "launch" {
-		return None;
-	}
-	let (job, rest) = next_word(rest)?;
-	if !is_job_name(job) {
-		return None;
-	}
-	let (dashes, rest) = next_word(rest)?;
-	if dashes != "--" {
-		return None;
-	}
-	let program = rest.trim_start_matches([' ', '\t']);
-	(!program.is_empty()).then_some((program, job))
+/// The environment variable a launch's program is given to the launcher in, as a JSON array of its
+/// words: never on the launcher's own command line, which the session's runner may hand to cmd.exe,
+/// whose quoting would change it. The launcher takes it out of the program's environment.
+pub const LAUNCH_ENV: &str = "CHOPIN_LAUNCH";
+
+/// A launch's program and its arguments, from `LAUNCH_ENV`'s value; `None` if it isn't a JSON array
+/// of strings, the first not empty.
+pub fn launch_words(value: &str) -> Option<Vec<String>> {
+	let words: Vec<String> = serde_json::from_str(value).ok()?;
+	words.first().is_some_and(|program| !program.is_empty()).then_some(words)
 }
 
-/// `line` past its first word, which Windows reads as a program's path: quoted up to the next quote,
-/// or else up to the first space or tab.
-fn skip_program(line: &str) -> &str {
-	match line.strip_prefix('"') {
-		Some(quoted) => quoted.find('"').map_or("", |end| &quoted[end + 1..]),
-		None => line.find([' ', '\t']).map_or("", |end| &line[end..]),
+/// Where `program` is, as a launch's session finds it: a path as it is; a name on `path` (the
+/// session's `Path`), in its folders in order, as it is if it has an extension, else with each of
+/// `pathext`'s, as cmd.exe finds an npm `.cmd` shim. Never in the working directory, which a
+/// repository fills: a launch's programs are its tools'. `exists` says whether a file is there.
+pub fn resolve(program: &str, path: &str, pathext: &str, exists: impl Fn(&str) -> bool) -> Option<String> {
+	let has_extension = program.rsplit(['\\', '/']).next().is_some_and(|name| name.contains('.'));
+	let extensions: Vec<&str> =
+		if has_extension { vec![""] } else { pathext.split(';').filter(|ext| ext.starts_with('.')).collect() };
+	let candidates = |base: String| extensions.iter().map(move |ext| format!("{base}{ext}"));
+	if program.contains(['\\', '/', ':']) {
+		return candidates(program.to_string()).find(|candidate| exists(candidate));
 	}
-}
-
-/// The next word of `line`, which has no quote in it (as no word before the program has), whether
-/// or not it was quoted, and what follows it.
-fn next_word(line: &str) -> Option<(&str, &str)> {
-	let line = line.trim_start_matches([' ', '\t']);
-	let (word, rest) = match line.strip_prefix('"') {
-		Some(quoted) => {
-			let end = quoted.find('"')?;
-			let rest = &quoted[end + 1..];
-			// A quoted word ends where its quote does.
-			if !(rest.is_empty() || rest.starts_with([' ', '\t'])) {
-				return None;
-			}
-			(&quoted[..end], rest)
-		}
-		None => {
-			let end = line.find([' ', '\t']).unwrap_or(line.len());
-			(&line[..end], &line[end..])
-		}
-	};
-	(!word.is_empty() && !word.contains('"')).then_some((word, rest))
+	path.split(';')
+		.filter(|folder| !folder.is_empty())
+		.flat_map(|folder| candidates(format!("{}\\{program}", folder.trim_end_matches(['\\', '/']))))
+		.find(|candidate| exists(candidate))
 }
 
 #[cfg(test)]
@@ -288,27 +265,34 @@ mod tests {
 	}
 
 	#[test]
-	fn the_launcher_starts_its_programs_command_line_as_it_was_given() {
-		let job = "Global\\chopin-launch-0123456789abcdef0011223344556677";
-		let line = format!(
-			r#""C:\Program Files\Chopin\chopin-session-helper.exe" launch {job} -- "C:\tools\node\node.exe" "a b" c\"d"#
+	fn the_launcher_reads_its_programs_words_whole() {
+		assert_eq!(
+			launch_words(r#"["atomic","-p","a \"quoted\" (task) [x] & y"]"#),
+			Some(vec!["atomic".into(), "-p".into(), r#"a "quoted" (task) [x] & y"#.into()])
 		);
-		assert_eq!(launched(&line), Some((r#""C:\tools\node\node.exe" "a b" c\"d"#, job)));
-		// Unquoted, with tabs and runs of spaces.
-		let line = format!("C:\\Chopin\\helper.exe\tlaunch  {job}\t--  node.exe   x");
-		assert_eq!(launched(&line), Some(("node.exe   x", job)));
-		// Every word quoted, as a program that quotes them all writes it.
-		let line = format!(r#""C:\Chopin\helper.exe" "launch" "{job}" "--" "node.exe" x"#);
-		assert_eq!(launched(&line), Some((r#""node.exe" x"#, job)));
-		for bad in [
-			format!("helper.exe launch {job} node.exe"),
-			format!("helper.exe launch {job} --"),
-			format!("helper.exe run {job} -- node.exe"),
-			"helper.exe launch Global\\other -- node.exe".to_string(),
-			format!("helper.exe launch \"{job}\"x -- node.exe"),
-			format!("helper.exe launch \"{job} -- node.exe"),
-		] {
-			assert_eq!(launched(&bad), None, "{bad}");
+		for bad in ["", "[]", r#"[""]"#, r#"["node", 1]"#, r#""node""#, "node"] {
+			assert_eq!(launch_words(bad), None, "{bad}");
 		}
+	}
+
+	#[test]
+	fn a_launchs_program_is_found_on_its_path_as_cmd_finds_it_and_never_in_its_folder() {
+		let there =
+			["C:\\tools\\a\\node.exe", "C:\\tools\\b\\atomic.cmd", "C:\\tools\\b\\node.exe", "C:\\x y\\run.bat"];
+		let exists = |path: &str| there.iter().any(|t| t.eq_ignore_ascii_case(path));
+		let path = "C:\\tools\\a;;C:\\tools\\b\\;C:\\x y";
+		let pathext = ".COM;.EXE;.BAT;.CMD";
+		let found = |program: &str| resolve(program, path, pathext, exists);
+		// The first folder that has it, with the first extension that fits.
+		assert_eq!(found("node").as_deref(), Some("C:\\tools\\a\\node.EXE"));
+		assert_eq!(found("atomic").as_deref(), Some("C:\\tools\\b\\atomic.CMD"));
+		assert_eq!(found("node.exe").as_deref(), Some("C:\\tools\\a\\node.exe"));
+		assert_eq!(found("run").as_deref(), Some("C:\\x y\\run.BAT"));
+		// A path is taken as it is.
+		assert_eq!(found("C:\\tools\\b\\node.exe").as_deref(), Some("C:\\tools\\b\\node.exe"));
+		assert_eq!(found("C:\\tools\\b\\atomic").as_deref(), Some("C:\\tools\\b\\atomic.CMD"));
+		// Not on the path: not found, never looked for in the working directory.
+		assert_eq!(found("git"), None);
+		assert_eq!(resolve("node", "", pathext, |_| true), None);
 	}
 }
