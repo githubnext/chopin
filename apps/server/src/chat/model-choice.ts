@@ -6,6 +6,7 @@
 
 import {
 	catalogModel,
+	levelLabel,
 	modelReadsImages,
 	refusedChoice,
 	resolveChoice,
@@ -16,6 +17,7 @@ import { broadcast, fail, reply } from "../wire";
 
 import type { Chat as Wire, Request } from "@chopin/protocol";
 import type { Server, ServerWebSocket } from "bun";
+import type { Payer } from "../ai/payer";
 import type { Lease } from "../storage/model";
 import type { StorageAdapter } from "../storage/port";
 import type { SocketData } from "../wire";
@@ -74,7 +76,16 @@ export type ModelChoiceDeps = {
 	 * person alone while what the harness offers is not known, ahead of `lastKnown`. Absent, or
 	 * undefined, means none.
 	 */
-	accounts?: (userId: string) => Promise<Wire.ModelCatalog | undefined>;
+	accounts?: (userId: string, waitMs?: number) => Promise<Wire.ModelCatalog | undefined>;
+	/**
+	 * Where each turn of the document's Planner runs on the AI accounts of whoever caused it (a
+	 * remote Planner whose client takes Chopin's launches): the person whose accounts `catalog`
+	 * lists, the one the client acts for. Everyone else is told, and has their choices and their
+	 * turns checked against, the models their own accounts offer (`accounts`), never the machine's.
+	 * The choice itself is the document's, everyone's. Absent, or undefined, where turns don't run
+	 * per person.
+	 */
+	holder?: (channelId: string) => string | undefined;
 	storage: Pick<StorageAdapter, "plannerModelChoices">;
 	lease: () => Lease;
 	now?: () => Date;
@@ -88,14 +99,85 @@ export const MODELS_LOADING =
 	"The machine's models are still loading, so this choice wasn't saved. Choose again once they're in.";
 
 /**
+ * Why a choice wasn't saved where it is checked against the chooser's own AI accounts, and their
+ * models can't be listed now.
+ */
+export const OWN_MODELS_UNAVAILABLE =
+	"Your AI accounts' models couldn't be listed just now, so this choice wasn't saved. Try again.";
+
+/**
  * Why a choice wasn't saved while the document's Planner can't list the models of the AI accounts it
  * runs on as they are now (`ModelChoiceDeps.outdated`).
  */
 export const PLANNER_OUTDATED =
 	"The machine needs an update to switch AI accounts, so this choice wasn't saved.";
 
-/** What a turn runs, and the words for a choice it could not honour. */
-export type TurnModel = { model?: string; thinkingLevel?: string; notice?: string };
+/**
+ * What a turn runs, and the words for a choice it could not honour. `fallback` is set where the
+ * document's choice is left out because the AI accounts of the person the turn runs on don't offer
+ * it: Chat says so once the model that ran is known (`fallbackNotice`).
+ */
+export type TurnModel = {
+	model?: string;
+	thinkingLevel?: string;
+	notice?: string;
+	fallback?: TurnFallback;
+};
+
+/** A choice a turn's person's accounts don't offer: who they are, what was left out, their list. */
+export type TurnFallback = {
+	handle: string;
+	unavailable: Wire.ModelChoice;
+	catalog: Wire.ModelCatalog;
+	modelName?: string;
+};
+
+/** How long a turn waits for its person's own list of models: past it, the choice goes as it is. */
+const TURN_LIST_WAIT_MS = 2_000;
+
+/**
+ * What Chat says once a turn whose person's accounts don't offer the document's choice has run:
+ * which model ran, as its client named it (`ran`), and why. Undefined where the client named none.
+ */
+export function fallbackNotice(
+	fallback: TurnFallback,
+	ran: string | undefined,
+): string | undefined {
+	if (!ran) return undefined;
+	let { handle, unavailable, catalog, modelName } = fallback;
+	let named = (id: string) => catalogModel(catalog, id)?.name || id;
+	if (unavailable.model !== undefined) {
+		return `This turn runs ${
+			named(ran)
+		}, the default of @${handle}'s AI accounts: they don't offer ${
+			modelName || unavailable.model
+		}.`;
+	}
+	return `This turn runs ${named(ran)} at its own reasoning level: @${handle}'s AI accounts don't `
+		+ `offer ${levelLabel(unavailable.thinkingLevel ?? "")} reasoning for it.`;
+}
+
+/**
+ * The models `userId` chooses from and runs on: the catalog the document's harness reports, or,
+ * where turns run per person and they are not the person it lists (`holder`), their own accounts'
+ * (`own`), undefined where those can't be listed now.
+ */
+async function catalogFor(
+	deps: ModelChoiceDeps,
+	channelId: string,
+	userId: string | undefined,
+	waitMs?: number,
+): Promise<{ catalog: Wire.ModelCatalog | undefined; own: boolean }> {
+	let holder = deps.holder?.(channelId);
+	if (holder === undefined || userId === undefined || userId === holder) {
+		return { catalog: await deps.catalog(channelId), own: false };
+	}
+	let catalog = await deps.accounts?.(userId, waitMs).catch((error): undefined => {
+		console.error("[chat] could not list a person's models from their AI accounts:", error);
+		return undefined;
+	});
+	return { catalog: catalog?.models.length ? catalog : undefined, own: true };
+}
 
 async function stored(
 	deps: ModelChoiceDeps,
@@ -121,7 +203,11 @@ async function stored(
 async function roomState(
 	deps: ModelChoiceDeps,
 	channelId: string,
-): Promise<{ state: Wire.ModelState; known: boolean }> {
+): Promise<{
+	state: Wire.ModelState;
+	known: boolean;
+	saved: { choice?: Wire.ModelChoice; modelName?: string };
+}> {
 	let [catalog, saved, commands] = await Promise.all([
 		deps.catalog(channelId),
 		stored(deps, channelId),
@@ -151,12 +237,16 @@ async function roomState(
 			}),
 		...(commands?.length ? { commands } : {}),
 	};
-	return { state, known };
+	return { state, known, saved };
 }
 
-/** Whether the room's state may differ by person: while what the harness offers is not known. */
-function personal(deps: ModelChoiceDeps, room: { known: boolean }): boolean {
-	return !room.known && (!!deps.lastKnown || !!deps.accounts);
+/**
+ * Whether the room's state may differ by person: while what the harness offers is not known, and
+ * wherever turns run on each person's own AI accounts (`holder`).
+ */
+function personal(deps: ModelChoiceDeps, channelId: string, room: { known: boolean }): boolean {
+	return deps.holder?.(channelId) !== undefined
+		|| (!room.known && (!!deps.lastKnown || !!deps.accounts));
 }
 
 /**
@@ -169,10 +259,24 @@ function personal(deps: ModelChoiceDeps, room: { known: boolean }): boolean {
 async function viewerState(
 	deps: ModelChoiceDeps,
 	channelId: string,
-	room: { state: Wire.ModelState; known: boolean },
+	room: Awaited<ReturnType<typeof roomState>>,
 	viewer: string,
 ): Promise<Wire.ModelState> {
-	if (!personal(deps, room)) return room.state;
+	if (!personal(deps, channelId, room)) return room.state;
+	let holder = deps.holder?.(channelId);
+	if (holder !== undefined && viewer !== holder) {
+		// Their own accounts' models, the ones their turns run on, and the document's choice; never
+		// the machine's list, which is its person's.
+		let { catalog } = await catalogFor(deps, channelId, viewer, undefined);
+		let { catalog: _machine, waiting: _waiting, ...shared } = room.state;
+		let { choice, modelName } = room.saved;
+		return {
+			...shared,
+			...(catalog ? { catalog } : {}),
+			...(choice ? { choice, ...(modelName ? { modelName } : {}) } : {}),
+		};
+	}
+	if (room.known) return room.state;
 	let [accounts, saved] = await Promise.all([
 		deps.accounts?.(viewer).catch((error): undefined => {
 			console.error("[chat] could not list a person's models from their AI accounts:", error);
@@ -218,15 +322,24 @@ export async function modelState(
  * it offers, it waits for that first (`offered`), unless nothing is stored to check. A choice nothing
  * could check, because the harness never said, is run as the default, and `fellBack` is told so.
  */
-async function resolveStored(deps: ModelChoiceDeps, channelId: string) {
+async function resolveStored(deps: ModelChoiceDeps, channelId: string, payer?: Payer) {
 	let saved = await stored(deps, channelId);
-	if (saved.choice && deps.known?.(channelId) === false) await deps.offered?.(channelId);
-	let catalog = await deps.catalog(channelId);
+	let { catalog, own } = await catalogFor(deps, channelId, payer?.userId, TURN_LIST_WAIT_MS);
+	if (own) {
+		// Their own list, which can't be told now: the choice goes as it is, and their provider
+		// decides. Where it is told, what it lacks is left out, and their own default runs.
+		let resolved = catalog ? resolveChoice(catalog, saved.choice) : { ...saved.choice };
+		return { catalog, saved, resolved, own };
+	}
+	if (saved.choice && deps.known?.(channelId) === false) {
+		await deps.offered?.(channelId);
+		catalog = await deps.catalog(channelId);
+	}
 	let resolved = resolveChoice(catalog, saved.choice);
 	if (resolved.unavailable && !catalog && deps.known?.(channelId) === false) {
 		deps.fellBack?.(channelId);
 	}
-	return { catalog, saved, resolved };
+	return { catalog, saved, resolved, own };
 }
 
 /**
@@ -236,13 +349,27 @@ async function resolveStored(deps: ModelChoiceDeps, channelId: string) {
  * restart, a reset, a link that could not resume) runs the stored choice from its first turn. Where
  * the harness has yet to say what it offers, the turn waits for it first (`offered`).
  */
-export async function turnModel(deps: ModelChoiceDeps, channelId: string): Promise<TurnModel> {
-	let { catalog, saved, resolved } = await resolveStored(deps, channelId);
+export async function turnModel(
+	deps: ModelChoiceDeps,
+	channelId: string,
+	payer?: Payer,
+): Promise<TurnModel> {
+	let { catalog, saved, resolved, own } = await resolveStored(deps, channelId, payer);
+	let unavailable = "unavailable" in resolved ? resolved.unavailable : undefined;
 	return {
 		...(resolved.model !== undefined ? { model: resolved.model } : {}),
 		...(resolved.thinkingLevel !== undefined ? { thinkingLevel: resolved.thinkingLevel } : {}),
-		...(resolved.unavailable
-			? { notice: unavailableNotice(catalog, resolved.unavailable, saved.modelName) }
+		...(unavailable && own && catalog && payer
+			? {
+				fallback: {
+					handle: payer.handle,
+					unavailable,
+					catalog,
+					...(saved.modelName ? { modelName: saved.modelName } : {}),
+				},
+			}
+			: unavailable
+			? { notice: unavailableNotice(catalog, unavailable, saved.modelName) }
 			: {}),
 	};
 }
@@ -258,8 +385,9 @@ export async function turnModel(deps: ModelChoiceDeps, channelId: string): Promi
 export async function sessionModel(
 	deps: ModelChoiceDeps,
 	channelId: string,
+	payer?: Payer,
 ): Promise<{ model?: string; thinkingLevel?: string }> {
-	let { resolved } = await resolveStored(deps, channelId);
+	let { resolved } = await resolveStored(deps, channelId, payer);
 	return {
 		...(resolved.model !== undefined ? { model: resolved.model } : {}),
 		...(resolved.thinkingLevel !== undefined ? { thinkingLevel: resolved.thinkingLevel } : {}),
@@ -270,8 +398,15 @@ export async function sessionModel(
  * Whether the model the next turn would run reads images: the stored choice, checked against the
  * catalog as it is now, or the harness's default. False where no catalog says so.
  */
-export async function turnReadsImages(deps: ModelChoiceDeps, channelId: string): Promise<boolean> {
-	let [catalog, saved] = await Promise.all([deps.catalog(channelId), stored(deps, channelId)]);
+export async function turnReadsImages(
+	deps: ModelChoiceDeps,
+	channelId: string,
+	userId?: string,
+): Promise<boolean> {
+	let [{ catalog }, saved] = await Promise.all([
+		catalogFor(deps, channelId, userId, TURN_LIST_WAIT_MS),
+		stored(deps, channelId),
+	]);
 	return modelReadsImages(catalog, saved.choice);
 }
 
@@ -327,7 +462,7 @@ export function publishModelState(
 ): Promise<void> {
 	return inOrder(channelId, async () => {
 		let room = await roomState(deps, channelId);
-		if (!personal(deps, room)) return deliver(room.state);
+		if (!personal(deps, channelId, room)) return deliver(room.state);
 		let told = new Map<string, Promise<Wire.ModelState>>();
 		return deliver(room.state, viewer => {
 			let state = told.get(viewer) ?? viewerState(deps, channelId, room, viewer);
@@ -350,6 +485,8 @@ export function chooseModel(
 		userId: string;
 		/** A child document has no Chat, so its root's choice is the only one. */
 		child: boolean;
+		/** Tells everyone else in the room their own state, where each person's may differ. */
+		announce?: () => void;
 	},
 	frame: Request<Wire.SetModel>,
 ): Promise<void> {
@@ -360,12 +497,17 @@ export function chooseModel(
 			if (!choice) return fail(ws, frame.rid, "That is not a model choice.");
 			if (context.child) return fail(ws, frame.rid, "A child document uses its parent's model.");
 			// A choice is checked against what the Planner offers now, never a list it reported
-			// before: a client that has yet to report is waited for, as a turn waits for it.
-			if (deps.known?.(channelId) === false) await deps.offered?.(channelId);
-			let catalog = await deps.catalog(channelId);
-			if (!catalog && deps.known?.(channelId) === false) {
+			// before: a client that has yet to report is waited for, as a turn waits for it. Where
+			// each turn runs on its own person's accounts, it is checked against the chooser's.
+			let { catalog, own } = await catalogFor(deps, channelId, context.userId);
+			if (!own && !catalog && deps.known?.(channelId) === false) {
+				await deps.offered?.(channelId);
+				catalog = await deps.catalog(channelId);
+			}
+			if (!own && !catalog && deps.known?.(channelId) === false) {
 				return fail(ws, frame.rid, deps.outdated?.(channelId) ? PLANNER_OUTDATED : MODELS_LOADING);
 			}
+			if (own && !catalog) return fail(ws, frame.rid, OWN_MODELS_UNAVAILABLE);
 			let refusal = refusedChoice(catalog, choice);
 			if (refusal) return fail(ws, frame.rid, refusal);
 			let modelName = catalogModel(catalog, choice.model)?.name;
@@ -376,9 +518,14 @@ export function chooseModel(
 				userId: context.userId,
 				updatedAt: (deps.now ?? (() => new Date()))(),
 			});
-			let state = await modelState(deps, channelId);
-			reply(ws, frame.rid, state);
-			broadcast(context.server, channelId, state);
+			let room = await roomState(deps, channelId);
+			if (personal(deps, channelId, room) && context.announce) {
+				reply(ws, frame.rid, await viewerState(deps, channelId, room, context.userId));
+				context.announce();
+				return;
+			}
+			reply(ws, frame.rid, room.state);
+			broadcast(context.server, channelId, room.state);
 		} catch (error) {
 			console.error("[chat] could not save a model choice:", error);
 			fail(

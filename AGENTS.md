@@ -306,7 +306,12 @@ durable.
   so it only ever lists the models of the connections it names (one stored before 056 names none
   and is served as before), and the first such refusal of the launch a link holds hands that link
   a new catalog launch (`onStaleCatalog`, once per launch); a launch that runs models reaches
-  the person's accounts as they are when each request is sent.
+  the person's accounts as they are when each request is sent. A session's launch is its turn's
+  person's only for a client offering `turn-launches` (`#ownOnly` in `link.ts` refuses anyone
+  else's turn on an older one), whose grants then name the person in `payer` (`personId`, an HMAC
+  like `accountId`), and whose `/mcp` calls name the session's launch in `x-chopin-launch`
+  (`sessionLaunch`, `mcpCaller`); a Planner's call no live session launch names is made as nobody
+  (`HostedCaller.launch.unpaid`).
   An end or a session's close is in force in the
   process the moment it is asked, before storage deletes the rows (`#ending`), while a
   session launch replaced by renewal stays live for a two-minute grace period

@@ -9,6 +9,7 @@ import { broadcast, tell } from "../wire";
 import { authenticatedMemory } from "./job-authenticated-memory.test-fixtures";
 import {
 	chooseModel,
+	fallbackNotice,
 	modelState,
 	publishModelState,
 	sessionModel,
@@ -1319,5 +1320,116 @@ describe("the models a person's own AI accounts offer, while the Planner has yet
 			"The machine's models are still loading, so this choice wasn't saved. Choose again once they're in.",
 		]);
 		expect(await opened.storage.plannerModelChoices.get(opened.channel.id)).toBeUndefined();
+	});
+});
+
+describe("where each turn runs on the AI accounts of whoever caused it", () => {
+	let own: Wire.ModelCatalog = {
+		models: [
+			{ id: "other/medium", name: "Medium", thinkingLevels: ["low", "high"] },
+			{ id: "acme/large", name: "Large", thinkingLevels: ["low"] },
+		],
+		default: { model: "other/medium" },
+	};
+	async function perPerson(lists: Record<string, Wire.ModelCatalog | undefined>) {
+		let made = await sets();
+		made.deps.holder = () => "U_owner";
+		made.deps.accounts = async userId => lists[userId];
+		return made;
+	}
+
+	test("tells each member the models of their own accounts and the document's choice, and only the machine's person the machine's list", async () => {
+		let { opened, deps } = await perPerson({ U_bo: own });
+		await opened.storage.plannerModelChoices.put(opened.lease, {
+			channelId: opened.channel.id,
+			model: "acme/large",
+			modelName: "Large",
+			userId: "U_test",
+			updatedAt: new Date(),
+		});
+		let told = new Map<string, Wire.ModelState>();
+		await publishModelState(deps, opened.channel.id, async (_room, personal) => {
+			expect(personal).toBeDefined();
+			for (let viewer of ["U_owner", "U_bo", "U_cy"]) told.set(viewer, await personal!(viewer));
+		});
+		expect(told.get("U_owner")!.catalog).toEqual(catalog);
+		expect(told.get("U_bo")!.catalog).toEqual(own);
+		expect(told.get("U_bo")!.choice).toEqual({ model: "acme/large" });
+		// Someone whose accounts list nothing is told no list, and never the machine's.
+		expect(told.get("U_cy")!.catalog).toBeUndefined();
+		expect(told.get("U_cy")!.choice).toEqual({ model: "acme/large" });
+	});
+
+	test("checks a member's choice against their own accounts, and it is the document's for everyone", async () => {
+		let { opened, deps, replies, broadcasts } = await perPerson({ U_test: own });
+		let announced = 0;
+		let chooseAs = (fields: Record<string, unknown>) =>
+			chooseModel(deps, {
+				server: opened.server,
+				ws: { send: (text: string) => (replies.push(JSON.parse(text)), text.length) },
+				channelId: opened.channel.id,
+				userId: "U_test",
+				child: false,
+				announce: () => announced++,
+			}, { kind: "chat:model", rid: crypto.randomUUID(), ts: 0, ...fields } as never);
+		// The machine's list offers it; this member's accounts don't.
+		await chooseAs({ model: "acme/small" });
+		expect(await opened.storage.plannerModelChoices.get(opened.channel.id)).toBeUndefined();
+		expect(replies.at(-1)).toMatchObject({ kind: "session:error" });
+		await chooseAs({ model: "other/medium", thinkingLevel: "high" });
+		expect(await opened.storage.plannerModelChoices.get(opened.channel.id)).toMatchObject({
+			model: "other/medium",
+			thinkingLevel: "high",
+		});
+		// The chooser hears their own state; everyone else hears theirs, never one broadcast.
+		expect(replies.at(-1)).toMatchObject({ catalog: own, choice: { model: "other/medium" } });
+		expect(announced).toBe(1);
+		expect(broadcasts()).toEqual([]);
+	});
+
+	test("runs a turn on the choice where its person's accounts offer it, and on their default, saying why, where they don't", async () => {
+		let { opened, deps } = await perPerson({ U_bo: own, U_cy: undefined });
+		await opened.storage.plannerModelChoices.put(opened.lease, {
+			channelId: opened.channel.id,
+			model: "acme/small",
+			thinkingLevel: "high",
+			modelName: "Small",
+			userId: "U_test",
+			updatedAt: new Date(),
+		});
+		let owner = { userId: "U_owner", handle: "owner" };
+		let bo = { userId: "U_bo", handle: "bo" };
+		let cy = { userId: "U_cy", handle: "cy" };
+		// The machine's person: checked against the machine's list, as before.
+		expect(await turnModel(deps, opened.channel.id, owner)).toEqual({
+			model: "acme/small",
+			notice: "high reasoning is no longer available for this model, so chopin used its default.",
+		});
+		let fellBack = await turnModel(deps, opened.channel.id, bo);
+		expect(fellBack.model).toBeUndefined();
+		expect(fellBack.thinkingLevel).toBeUndefined();
+		expect(fellBack.notice).toBeUndefined();
+		expect(fallbackNotice(fellBack.fallback!, "other/medium")).toBe(
+			"This turn runs Medium, the default of @bo's AI accounts: they don't offer Small.",
+		);
+		// A list that can't be told now: the choice goes as it is, and their provider decides.
+		expect(await turnModel(deps, opened.channel.id, cy)).toEqual({
+			model: "acme/small",
+			thinkingLevel: "high",
+		});
+		// A level their accounts don't offer for the model: the model runs at its own level.
+		await opened.storage.plannerModelChoices.put(opened.lease, {
+			channelId: opened.channel.id,
+			model: "acme/large",
+			thinkingLevel: "high",
+			userId: "U_test",
+			updatedAt: new Date(),
+		});
+		let level = await turnModel(deps, opened.channel.id, bo);
+		expect(level).toMatchObject({ model: "acme/large" });
+		expect(level.thinkingLevel).toBeUndefined();
+		expect(fallbackNotice(level.fallback!, "acme/large")).toBe(
+			"This turn runs Large at its own reasoning level: @bo's AI accounts don't offer high reasoning for it.",
+		);
 	});
 });

@@ -65,9 +65,12 @@ export function aiAccountUncheckedFor(handle: string): string {
 	return `${PLANNER_NAME} couldn't finish checking @${handle}'s AI accounts, so it didn't start. Try again in a moment.`;
 }
 
-/** A turn refused because its payer's AI accounts don't offer the model it would run. */
-export function modelNotOfferedFor(handle: string, model: string): string {
-	return `${PLANNER_NAME} answers on the AI account of whoever asked, and @${handle}'s accounts don't offer ${model}, so it didn't start. Choose another model, or @${handle} can connect an account that offers it in AI accounts.`;
+/**
+ * A turn refused because the machine's Planner runs every turn on its own person's AI accounts, and
+ * `handle` caused it: an update lets it run each turn on its own person's.
+ */
+export function plannerOutdatedFor(handle: string): string {
+	return `@${handle}, this machine's Planner needs an update to run your turn on your own account, so it didn't start. Its owner can update it, or you can run it on your own machine.`;
 }
 
 /** A turn nobody caused, on a link that hands out AI launches: it runs no model (`NO_PAYER`). */

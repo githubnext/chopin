@@ -52,6 +52,7 @@ import {
 } from "./harness/remote/attachments";
 import type { PlannerAttachment } from "./harness/remote/attachments";
 import { MachinePlanners } from "./harness/remote/machine-planners";
+import { attachedLink } from "./harness/remote/registry";
 import { documentUrl } from "./channels/document-url";
 import { ActiveOwnerBindings } from "./agent/active-owner";
 import { registerAuthRoutes } from "./auth/routes";
@@ -157,7 +158,7 @@ import { registerDecisionInboxRoutes } from "./questions/inbox-routes";
 import { AI_PROXY_PATH } from "@chopin/protocol/ai-credentials";
 import { AiCredentials, launchSteps } from "./ai/credentials";
 import { aiAccountRefusal } from "./ai/account-check";
-import { accountModels, offersModel } from "./ai/account-models";
+import { accountModels } from "./ai/account-models";
 import { modelCatalog } from "./ai/model-catalog";
 import { aiProxy } from "./ai/proxy";
 import { copilotTokenCheck } from "./ai/copilot";
@@ -1052,11 +1053,11 @@ function conversation(
 					withChildPlan: withHeldPlan,
 				}),
 			}),
-		modelChoice: () => turnModel(modelChoices, room.id),
-		sessionChoice: () => sessionModel(modelChoices, room.id),
+		modelChoice: payer => turnModel(modelChoices, room.id, payer),
+		sessionChoice: payer => sessionModel(modelChoices, room.id, payer),
 		commands: () => modelChoices.commands?.(room.id) ?? Promise.resolve(undefined),
 		fileExists: (path, sessionId) => repositoryFiles.has(room.id, repository, sessionId, path),
-		readsImages: () => turnReadsImages(modelChoices, room.id),
+		readsImages: userId => turnReadsImages(modelChoices, room.id, userId),
 		activeOwner: () => ownerBindings!.resolve(room.id),
 		ownerAvailable: () => ownerAvailable(room.id),
 		unsentDecisions: decisions => unsentPlannerDecisions(opened, decisions),
@@ -1656,7 +1657,12 @@ const modelChoices: ModelChoiceDeps = {
 		config.agent && config.harness === "remote"
 			? keptList(storage, channelId, userId, accountsChangedAt.get(userId))
 			: undefined,
-	accounts: async userId => accountLists?.read(userId, ACCOUNT_LIST_WAIT_MS),
+	accounts: async (userId, waitMs = ACCOUNT_LIST_WAIT_MS) => accountLists?.read(userId, waitMs),
+	// Where each turn runs on its own person's AI accounts, the machine's list is its person's.
+	holder: channelId => {
+		let link = config.harness === "remote" ? attachedLink(channelId) : undefined;
+		return link?.launchesAi ? link.account : undefined;
+	},
 	storage,
 	lease: () => {
 		if (!writerLease.held) throw new Error("storage writer lease is unavailable");
@@ -1687,12 +1693,6 @@ function announceModel(channelId: string): void {
  * computed; one that takes longer is told when it is ready (`announceModels`).
  */
 const ACCOUNT_LIST_WAIT_MS = 400;
-
-/**
- * How long a turn waits for the list of its payer's own models, to check its model against: past
- * it, the turn goes ahead and their provider decides.
- */
-const TURN_MODEL_LIST_WAIT_MS = 2_000;
 
 /** Tell each document a person has open what its Planner can be set to run, as they see it now. */
 function announceModels(userId: string): void {
@@ -1935,6 +1935,7 @@ async function receive(ws: Socket, raw: string): Promise<void> {
 				channelId: room.id,
 				userId: ws.data.principalId,
 				child: !!room.plan?.parentChannelId,
+				announce: () => announceModel(room.id),
 			}, frame);
 			return;
 
@@ -4628,9 +4629,7 @@ plannerAi = {
 		if (holding) heldPlannerLaunches.add(launchId);
 		else heldPlannerLaunches.delete(launchId);
 	},
-	// A turn's model is checked against the list of its payer's own accounts, waited for briefly.
-	offers: async (userId, model) =>
-		offersModel(await accountLists?.read(userId, TURN_MODEL_LIST_WAIT_MS), model),
+	person: userId => connectedAi.personId(userId),
 };
 hostedAuth.machines.onEnded(machineId => {
 	void connectedAi.machineEnded(machineId).catch(err =>

@@ -161,6 +161,19 @@ export const AGENT_FEATURES = {
 	 * feature no frame carries `seq`, and a restart ends a running turn as before.
 	 */
 	turnHandover: "turn-handover",
+	/**
+	 * With `ai-credentials`: a session's grants are the person's who caused its turn, and change from
+	 * one turn to the next. Per session, the client applies each `start`, `fork` and `ai` that
+	 * arrived before a `turn` before it runs that turn: the grant taken, `models.json` written and
+	 * the model-list refresh it set off settled. A session's grants route that session's requests
+	 * alone; the link's catalog grants (`ai-catalog`) alone say which accounts the client remembers
+	 * and what it reports in `capabilities`. A `turn` that names no `model` runs the default of its
+	 * own session's grants, and its `stream-start` names the model that ran as `provider/id`. Inside
+	 * a session's work, each request to Chopin's `/mcp` carries that session's launch in
+	 * `AI_LAUNCH_HEADER`. Without the feature, a session's grants are only ever the link's own
+	 * person's: a turn anyone else caused is refused in their name.
+	 */
+	turnLaunches: "turn-launches",
 } as const;
 
 /**
@@ -537,6 +550,13 @@ export const aiGrantsSchema = z.strictObject({
 		account: z.string().regex(/^[A-Za-z0-9_-]{1,43}$/).optional(),
 	})).max(16),
 	withheld: z.array(z.strictObject({ provider: identifier, reason: identifier })).max(16),
+	/**
+	 * With `turn-launches`, on a session's grants: an opaque id of the person they are for, the same
+	 * for them in every grant and no credential. Absent on a grant that is nobody's. A session whose
+	 * grants name another person, or none, from one `ai` to the next has changed hands: work its
+	 * earlier person's turn began, still running, sends nothing more on it.
+	 */
+	payer: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/).optional(),
 });
 
 /** Every message a client sends. */

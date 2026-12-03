@@ -39,6 +39,7 @@ export const WIRE = {
 	catalogLaunches: "catalog-launches",
 	accountIds: "account-ids",
 	turnHandover: "turn-handover",
+	turnLaunches: "turn-launches",
 	/** The header a runner sends the launch's own credential in, to Chopin's credential proxy. */
 	aiLaunchHeader: "x-chopin-launch",
 	/** How often a client retries a `resume` refused with `retry`, after a `restarting` notice. */
@@ -187,6 +188,11 @@ export type AgentOptions = {
 	 * what it reads.
 	 */
 	accountIds?: boolean;
+	/**
+	 * With an `ai` handler: offer `turn-launches`, so a session's grants are each turn's own person's
+	 * and name them (`payer`). True unless said, where the handler is given.
+	 */
+	turnLaunches?: boolean;
 };
 
 /** A question this client asked and still waits on, which a later link may carry on. */
@@ -312,6 +318,7 @@ export function linkSocket(
 	aiCatalog = false,
 	catalogLaunches = false,
 	accountIds = false,
+	turnLaunches = false,
 ): WebSocket {
 	return new (WebSocket as unknown as HeaderWebSocket)(url, {
 		headers: {
@@ -329,6 +336,7 @@ export function linkSocket(
 				...(aiCredentials && aiCatalog ? [WIRE.aiCatalog] : []),
 				...(aiCredentials && aiCatalog && catalogLaunches ? [WIRE.catalogLaunches] : []),
 				...(aiCredentials && accountIds ? [WIRE.accountIds] : []),
+				...(aiCredentials && turnLaunches ? [WIRE.turnLaunches] : []),
 			].join(", "),
 		},
 		protocols: [WIRE.subprotocol],
@@ -607,6 +615,7 @@ export function connectAgent(options: AgentOptions): Promise<AgentClient> {
 		options.handlers.aiCatalog !== undefined,
 		options.catalogLaunches === true,
 		options.accountIds === true,
+		options.turnLaunches !== false,
 	);
 	let asks = new Map<string, PendingAsk>();
 	let sessions = new Set<string>();

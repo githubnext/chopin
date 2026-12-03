@@ -122,6 +122,7 @@ client must then use none of them.
 | `catalog-launches`         | With `ai-catalog`, each `ai-catalog`'s `catalogLaunch`, and a `capabilities` report naming the one it was [listed through](#when-the-persons-accounts-change)                 |
 | `account-ids`              | With `ai-credentials`, each granted provider's [`account`](#models-through-chopin): which of the person's connections of it the grant stands for                              |
 | `turn-handover`            | With `resumable-sessions`, numbered turn frames (`seq`), and a running turn [handed to the next process](#a-turn-across-a-restart) when the server restarts                   |
+| `turn-launches`            | With `ai-credentials`, a session's grants for [each turn's own person](#one-session-many-people), naming them in `payer`; without it only the link's person's turns run       |
 
 ### Pings
 
@@ -832,8 +833,10 @@ by an `ai` message before a turn another person caused:
   launch of theirs still in its grace, has already ended: a request sent on it is refused
   `launch-ended`, never served. A client that applies `ai` as it arrives, before the `turn`
   behind it, never sends one turn's request on another person's launch. Where that person has
-  no AI account Chopin can use, or none that offers the turn's model, no `turn` is sent, and an
-  `ai` with an empty `providers` says the session holds no grant now.
+  no AI account Chopin can use, no `turn` is sent, and an `ai` with an empty `providers` says
+  the session holds no grant now. This needs `turn-launches` (see
+  [One session, many people](#one-session-many-people)); on a link without it, only the link's
+  own person's turns run.
 - An `ai` message replaces the session's grants whole: when what a launch for the
   person may be given changes (they connect, replace or remove a provider, a provider
   refuses one of their keys as invalid, or GitHub confirms their Copilot seat lost or
@@ -859,6 +862,39 @@ by an `ai` message before a turn another person caused:
 
 A client that does not offer the feature is sent none of this and uses its own
 models, as before.
+
+#### One session, many people
+
+A machine's Planner serves every member of the document, so one session runs turns of several
+people in a row, each on the AI accounts of whoever caused it. With `turn-launches`, beside
+`ai-credentials`, the client promises:
+
+- Per session, a `turn` runs only once every `start`, `fork` and `ai` of that session that
+  arrived before it is applied: the grant taken, the models it names written, and the model-list
+  refresh it set off settled. Another session's `ai` never holds it up.
+- A session's grants route that session's requests alone. The link's catalog grants
+  (`ai-catalog`) alone say which accounts the client remembers and what it reports in
+  `capabilities`, so one person's turn never changes the models the document's composer shows.
+- Each session grant names its person in `payer`: 1 to 64 characters of `A`–`Z`, `a`–`z`, `0`–`9`,
+  `_` and `-`, the same for that person in every grant of a deployment, and no credential. A
+  grant that is nobody's (an empty one sent when a person's launch is refused) names none. Work
+  a turn began that is still running once the session's grants name another person, or none (a
+  turn Chopin gave up on whose tool still runs, a sub-agent it left running), sends nothing more:
+  no model request, and no `/mcp` call. A renewal for the same person keeps it going.
+- A `turn` with no `model` runs the default of its own session's grants, and its `stream-start`
+  names the model that ran as `provider/id`. Chopin leaves out the document's choice where the
+  turn's person's accounts don't offer it (the model, or its level for that model), and Chat says
+  which model ran and why.
+- Every request to Chopin's `/mcp` made in a session's work carries that session's launch in
+  `x-chopin-launch`. A Planner's `/mcp` call is made as the person whose live launch it names,
+  on the same machine and document, and as nobody otherwise: such a call may read, and its edits
+  are credited to nobody, but the tools that start a model or a build (`build_plan`,
+  `invoke_planner`, `answer_decision`, and `orchestrate` `build`, `instruct` and `answer`) answer
+  `turn-required`.
+
+A link without `turn-launches` runs every session on the link's own person's launch, as an
+earlier client did: a turn anyone else caused is refused in their name, saying the machine's
+Planner needs an update, and never runs on the link's person's accounts.
 
 #### Listing models before a session
 
