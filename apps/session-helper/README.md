@@ -47,6 +47,9 @@ Everything else Chopin does on Windows runs unelevated, as the signed-in owner.
   installed helper) before it sends anything.
 - **A member Windows wouldn't take out of a Planner's group** stays recorded as leaving. The
   helper tries again at every detach, start and sweep, and `status` lists it until it's out.
+- **A deleted account's name given to a new account**, as Windows may: members are known by
+  SID, so the new account joins as itself, and the old one is taken out at that join or at the
+  next sweep.
 - **A launch that outlives its connector** keeps a relay only until the helper's sweep. Even with
   one, a later connector's proxy never issued its secret, so it refuses the connection.
 - **A crash of the helper** leaves sessions with their compartment and no relay, so no way out. On
