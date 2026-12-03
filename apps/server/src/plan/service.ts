@@ -1657,7 +1657,8 @@ export async function open(
 	backend: Backend,
 	server: Server<SocketData>,
 ): Promise<Plan> {
-	let loaded = await backend.storage.collaboration.load(id, new Date());
+	// The checkpoint's copy of the sidecar is read only where the channel's own is unsaved.
+	let loaded = await backend.storage.collaboration.load(id, new Date(), true);
 	if (!loaded) throw new Error(`channel ${id} does not exist`);
 	let { document, needsInitialCheckpoint, sidecar, persistedSidecar, interruptedJobs } =
 		await restoreHosted(id, loaded);

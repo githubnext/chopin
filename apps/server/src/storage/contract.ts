@@ -2045,6 +2045,59 @@ export function storageContract(name: string, factory: Factory): void {
 			}
 		});
 
+		it("reads a checkpoint's sidecar on a lean load only where the channel's own is unsaved", async () => {
+			let storage = await opened(factory);
+			try {
+				let { channelId, lease } = await userAndChannel(storage);
+				await storage.collaboration.commit({
+					channelId,
+					lease,
+					expectedRevision: 0,
+					operationId: id("operation"),
+					epoch: "epoch-1",
+					update: new Uint8Array([1]),
+					events: [],
+					now: new Date("2026-01-04T03:04:05.000Z"),
+				});
+				await storage.collaboration.checkpoint({
+					channelId,
+					lease,
+					expectedRevision: 1,
+					generation: id("generation"),
+					revision: 1,
+					throughSequence: 1,
+					epoch: "epoch-1",
+					source: "# Plan\n",
+					sourceHash: "hash-1",
+					document: new Uint8Array([2, 3]),
+					sidecar: { checkpointed: true },
+					createdAt: new Date("2026-01-04T03:05:05.000Z"),
+				});
+				let unsaved = await storage.collaboration.load(channelId, new Date(), true);
+				expect(unsaved!.sidecar).toBeNull();
+				expect(unsaved!.snapshot!.sidecar).toEqual({ checkpointed: true });
+
+				await storage.collaboration.commit({
+					channelId,
+					lease,
+					expectedRevision: 1,
+					operationId: id("operation"),
+					epoch: "epoch-1",
+					sidecar: { saved: true },
+					events: [],
+					now: new Date("2026-01-04T03:06:05.000Z"),
+				});
+				let lean = await storage.collaboration.load(channelId, new Date(), true);
+				expect(lean!.sidecar).toEqual({ saved: true });
+				expect(lean!.snapshot!.sidecar).toBeNull();
+				expect([...lean!.snapshot!.document]).toEqual([2, 3]);
+				let whole = await storage.collaboration.load(channelId, new Date());
+				expect(whole!.snapshot!.sidecar).toEqual({ checkpointed: true });
+			} finally {
+				await storage.close();
+			}
+		});
+
 		it("replaces an epoch and its sidecar atomically", async () => {
 			let storage = await opened(factory);
 			try {

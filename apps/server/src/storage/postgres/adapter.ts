@@ -215,9 +215,14 @@ function validJson(value: unknown): value is JsonValue {
 }
 
 function json(value: unknown, field: string): JsonValue {
-	let parsed = typeof value === "string" ? parseJson(value, field) : value;
-	if (!validJson(parsed)) throw corrupt(`storage returned invalid JSON for ${field}`);
-	return structuredClone(parsed);
+	// What was just parsed from text is nobody else's; only a value the driver handed over is copied.
+	if (typeof value === "string") {
+		let parsed = parseJson(value, field);
+		if (!validJson(parsed)) throw corrupt(`storage returned invalid JSON for ${field}`);
+		return parsed;
+	}
+	if (!validJson(value)) throw corrupt(`storage returned invalid JSON for ${field}`);
+	return structuredClone(value);
 }
 
 function parseJson(value: string, field: string): unknown {
@@ -471,6 +476,9 @@ const SNAPSHOT_COLUMNS = `
 	sidecar,
 	created_at AS "createdAt"
 `;
+
+/** A checkpoint without its sidecar, which a lean load reads only where it is used. */
+const SNAPSHOT_COLUMNS_LEAN = SNAPSHOT_COLUMNS.replace("sidecar,", "NULL AS sidecar,");
 
 const UPDATE_COLUMNS = `
 	channel_id AS "channelId",
@@ -959,7 +967,7 @@ export class PostgresStorage implements StorageAdapter {
 	};
 
 	readonly collaboration: CollaborationStore = {
-		load: (channelId, now) => this.#load(channelId, now),
+		load: (channelId, now, lean) => this.#load(channelId, now, lean),
 		commit: input => this.#commit(input),
 		replace: input => this.#replace(input),
 		checkpoint: input => this.#checkpoint(input),
@@ -1669,7 +1677,7 @@ export class PostgresStorage implements StorageAdapter {
 		});
 	}
 
-	#load(channelId: string, now: Date): Promise<StoredChannel | undefined> {
+	#load(channelId: string, now: Date, lean = false): Promise<StoredChannel | undefined> {
 		return this.#run(
 			"load channel",
 			() =>
@@ -1680,7 +1688,7 @@ export class PostgresStorage implements StorageAdapter {
 			`;
 					if (!channelRow) return undefined;
 					let [snapshotRow] = await transaction<SnapshotRow[]>`
-				SELECT ${transaction.unsafe(SNAPSHOT_COLUMNS)}
+				SELECT ${transaction.unsafe(lean ? SNAPSHOT_COLUMNS_LEAN : SNAPSHOT_COLUMNS)}
 				FROM channel_snapshots WHERE channel_id = ${channelId}
 			`;
 					let through = snapshotRow
@@ -1702,6 +1710,14 @@ export class PostgresStorage implements StorageAdapter {
 				SELECT sidecar FROM channel_state WHERE channel_id = ${channelId}
 			`;
 					if (!state) throw corrupt(`channel ${channelId} has no sidecar state`);
+					let sidecar = json(state.sidecar, "channel sidecar");
+					// A channel whose own sidecar is unsaved opens from its checkpoint's.
+					if (lean && snapshotRow && sidecar === null) {
+						let [checkpointed] = await transaction<{ sidecar: unknown }[]>`
+					SELECT sidecar FROM channel_snapshots WHERE channel_id = ${channelId}
+				`;
+						snapshotRow.sidecar = checkpointed?.sidecar ?? null;
+					}
 					let [agentRow] = await transaction<AgentRow[]>`
 				SELECT ${transaction.unsafe(AGENT_COLUMNS)}
 				FROM agent_state WHERE channel_id = ${channelId}
@@ -1728,7 +1744,7 @@ export class PostgresStorage implements StorageAdapter {
 						snapshot: snapshotRow ? snapshot(snapshotRow) : undefined,
 						updates: updateRows.map(update),
 						events: eventRows.map(event),
-						sidecar: json(state.sidecar, "channel sidecar"),
+						sidecar,
 						agent: storedAgent,
 					};
 				}),
