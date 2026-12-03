@@ -16,6 +16,9 @@ export function researchFailureMessage(reason: string | undefined): string {
 			+ "The server log has the details.",
 		"web-search-not-offered":
 			"GitHub did not offer public web search to this sign-in. The server log has the details.",
+		"models-unread":
+			"The models of the AI accounts of whoever asked couldn't be listed just now. Ask again in a "
+			+ "moment.",
 		"web-search-signed-out":
 			"Public web search runs on the GitHub sign-in of whoever asked, and they aren't signed in "
 			+ "right now. Sign in, then ask again.",

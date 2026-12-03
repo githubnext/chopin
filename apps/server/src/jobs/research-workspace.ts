@@ -4,7 +4,7 @@ import * as limits from "@chopin/dialect/limits";
 import { NAMES_AS_WRITTEN } from "../agent/identity";
 import { WEB_SEARCH_MAX_CALLS, WebSearchTimeoutError, webSearchTool } from "../harness/web-search";
 import { JobExecutionError } from "./registry";
-import { openWorkerSession, workerModel, type WorkerSession } from "./worker-session";
+import { openWorkerSession, runModel, workerModel, type WorkerSession } from "./worker-session";
 import type { SearchCredential, WebSearchFailureDiagnostic } from "../harness/web-search";
 import type { researchAgent } from "../harness/agents";
 import type { Config } from "../config";
@@ -921,6 +921,8 @@ async function stage(
 	let worker: WorkerSession<Awaited<ReturnType<typeof researchAgent.createSession>>> | undefined;
 	try {
 		await authorize();
+		// Named before anything opens: a payer whose models can't be listed opens nothing.
+		let model = runModel(credential, config.model);
 		// Reference parsing reaches this module during plan startup; agents load only for a job.
 		let { researchAgent, researchPrivateAgent, researchReportAgent, researchAnswerAgent } =
 			await import("../harness/agents");
@@ -1000,7 +1002,7 @@ async function stage(
 				prompt: stagePrompt,
 				abortSignal,
 				options: {
-					model: config.model,
+					model,
 					// A stage whose words a person reads (a report, an answer) names people as Chat does.
 					instructions: publicWeb ? instructions : `${instructions} ${NAMES_AS_WRITTEN}`,
 					...(web?.ok && searching

@@ -382,11 +382,13 @@ describe("document summary coordinator", () => {
 			let page = await value.storage.jobs.list(value.channelId, 10);
 			expect(page!.jobs[0]).toMatchObject({ targetGeneration: 1, state: "pending" });
 			let stored = (await value.storage.jobs.get(value.channelId, page!.jobs[0]!.id))!.job;
+			// Nothing said who caused it: it names nobody, rather than leave someone to be guessed.
 			expect(stored.input).toEqual({
 				revision: 4,
 				sourceHash: second.sourceHash,
 				generatorVersion: 1,
 				output: "description",
+				payerId: null,
 			});
 			expect(stored.idempotencyKey).toBe(`description-v1:4:${second.sourceHash}`);
 			await coordinator.ensure(value.channelId);
@@ -483,6 +485,44 @@ describe("document summary coordinator", () => {
 			expect(definition.input.parse(stored.input)).toMatchObject({ revision: 3 });
 			expect(await jobPayer(stored, value.storage)).toBeUndefined();
 			coordinator.close();
+		} finally {
+			await value.storage.close();
+		}
+	});
+
+	it("names nobody for a revision whose cause this process never heard, as after a crash before its job was queued", async () => {
+		let current = target();
+		let definition = documentSummaryDefinition({
+			config: { agent: true, model: "summary-model" },
+			current: async () => current,
+			refresh: async () => {},
+			commitCurrent,
+			engine: async () => ({ description: "Plan for testing", model: "summary-model" }),
+		});
+		let value = await serviceContext(definition);
+		try {
+			await value.storage.users.put({ id: "U_ana", login: "ana", avatarUrl: "", now: new Date() });
+			await value.storage.versions.record({
+				channelId: value.channelId,
+				authorId: "U_ana",
+				revision: 2,
+				source: "# Plan\n",
+				sourceHash: "sha256:" + "a".repeat(64),
+				now: new Date(),
+				idleMs: 1,
+			});
+			// A process that starts and finds the document ahead of its description.
+			let restarted = new DocumentSummaryCoordinator({
+				service: value.service,
+				current: async channelId => ({ ...current, channelId }),
+				after: () => () => {},
+			});
+			await restarted.ensure(value.channelId);
+			let page = await value.storage.jobs.list(value.channelId, 10);
+			let stored = (await value.storage.jobs.get(value.channelId, page!.jobs[0]!.id))!.job;
+			expect(stored.input).toMatchObject({ payerId: null });
+			expect(await jobPayer(stored, value.storage)).toBeUndefined();
+			restarted.close();
 		} finally {
 			await value.storage.close();
 		}

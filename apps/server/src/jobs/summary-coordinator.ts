@@ -123,8 +123,9 @@ export class DocumentSummaryCoordinator {
 					generatorVersion: 1,
 					output: "description",
 				},
-				// Nobody (null) is said too, so no one is guessed for a revision nobody caused.
-				...(cause !== undefined ? { payerId: cause } : {}),
+				// Nobody (null) is said too, so no one is guessed for a revision nobody caused, nor for one
+				// whose cause this process never heard (it restarted before the job was queued).
+				payerId: cause ?? null,
 			});
 			if (result.job.state === "completed") await this.#options.completed?.(result.job);
 		});

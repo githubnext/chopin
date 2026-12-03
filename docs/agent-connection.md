@@ -878,7 +878,9 @@ people in a row, each on the AI accounts of whoever caused it. With `turn-launch
   `capabilities`, so one person's turn never changes the models the document's composer shows.
 - Each session grant names its person in `payer`: 1 to 64 characters of `A`–`Z`, `a`–`z`, `0`–`9`,
   `_` and `-`, the same for that person in every grant of a deployment, and no credential. A
-  grant that is nobody's (an empty one sent when a person's launch is refused) names none. Work
+  grant that is nobody's (an empty one sent when a person's launch is refused) names none.
+  `attached` names the link's own person the same way, in its own `payer`, before any session:
+  a session whose grants name that id is that person's, whatever accounts they hold. Work
   a turn began that is still running once the session's grants name another person, or none (a
   turn Chopin gave up on whose tool still runs, a sub-agent it left running), sends nothing more:
   no model request, and no `/mcp` call. A renewal for the same person keeps it going.
@@ -889,8 +891,11 @@ people in a row, each on the AI accounts of whoever caused it. With `turn-launch
   lists (the link's person's) hold, and never picks one from them in its place. Chat says which
   model a turn runs, and why, where it isn't the document's choice. Where Chopin can't list that
   person's models in time and the document names none, no `turn` is sent: Chat tells them to try
-  again. Only the link's own person's `turn` may name no `model` (nothing chosen), and it runs the
-  default of its own session's grants; its `stream-start` names the model that ran as
+  again. A background worker's turn (a description, History's summaries, research) names its
+  model the same way, from the operator's `MODEL` or `HISTORY_MODEL` where that person's accounts
+  offer it; where their models can't be listed, the work fails and is tried again later, and no
+  `turn` is sent. Only the link's own person's `turn` may name no `model` (nothing chosen), and it
+  runs the default of its own session's grants; its `stream-start` names the model that ran as
   `provider/id`.
 - Every request to Chopin's `/mcp` made in a session's work carries that session's launch in
   `x-chopin-launch`, and work that outlived its turn sends none (see above). A Planner's `/mcp`

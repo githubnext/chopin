@@ -513,6 +513,18 @@ describe("Agent connection messages", () => {
 		}
 		let nobody: ServerMessage = { type: "ai", session: "s", ai: { providers: [], withheld: [] } };
 		expect(parseServerMessage(encodeMessage(nobody))).toEqual({ ok: true, message: nobody });
+		// `attached` names the link's own person the same way.
+		let attached: ServerMessage = {
+			type: "attached",
+			version: 1,
+			document: { id: "d", title: "Plan", repository: "octo/app" },
+			features: ["turn-launches"],
+			payer: "Qm9_-hY2Zz1wQ2xx3Ae0Lw",
+		};
+		expect(parseServerMessage(encodeMessage(attached))).toEqual({ ok: true, message: attached });
+		expect(parseServerMessage(JSON.stringify({ ...attached, payer: "a+b" }))).toMatchObject({
+			ok: false,
+		});
 	});
 
 	it("names the Chat message a turn answers, and a retry of it as `true` or nothing", () => {

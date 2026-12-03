@@ -369,6 +369,71 @@ test("a member's turn whose own models can't be listed in time, with no model ch
 	expect(r.ran.map(turn => [turn.person, turn.model])).toEqual([["U_rival", sol.id]]);
 });
 
+test("a turn of a member with no AI account, set off with no message of theirs, is refused in their name before anything is opened or taken for it", async () => {
+	let r = await room();
+	let sol = { id: "github-copilot/gpt-6.1-sol", name: "GPT-6.1 Sol" };
+	let deps: ModelChoiceDeps = {
+		catalog: async () => ({ models: [sol], default: { model: sol.id } }),
+		holder: () => "U_member",
+		// The rival has no AI account, so no list of theirs can be read.
+		accounts: async userId => userId === "U_rival" ? undefined : { models: [sol] },
+		storage: r.storage,
+		lease: () => r.lease,
+	};
+	r.context.modelChoice = payer => turnModel(deps, r.channel.id, payer);
+	r.context.aiAccount = async userId =>
+		userId === "U_rival"
+			? { message: "no account", code: "no-ai-account" as const }
+			: undefined;
+	r.refused.add("U_rival");
+	await r.send("member", "@chopin draft the rollout");
+	await r.idle();
+	expect(r.ran.map(turn => turn.person)).toEqual(["U_member"]);
+	// What the room said since waits for the next turn that runs.
+	r.context.chat.backscroll.push({ handle: "member", text: "Keep the budget in mind" });
+	// Their saved Decision answer sets off a turn of theirs, as no message of theirs is checked.
+	await Chat.instruct(r.context, "chopin", "Apply the answer.", "Applying the answer", {
+		payer: { userId: "U_rival", handle: "rival" },
+	});
+	await r.idle();
+	let failure = r.context.chat.entries.at(-1)!;
+	expect(failure.text).toBe(
+		"chopin answers on the AI account of whoever asked, and @rival has none it can use, so it "
+			+ "didn't start. @rival can add one in AI accounts, then try again.",
+	);
+	expect(failure.turnFailure).toMatchObject({ code: "no-ai-account" });
+	// No launch was asked for them, and nothing the room said was spent on a turn that never ran.
+	expect(r.asked).not.toContain("U_rival");
+	expect(r.context.chat.backscroll.map(said => said.text)).toEqual(["Keep the budget in mind"]);
+	expect(r.ran).toHaveLength(1);
+});
+
+test("what the room said is kept for the next turn when a member's turn is refused at their launch, after it was drawn into the prompt", async () => {
+	let r = await room();
+	let sol = { id: "github-copilot/gpt-6.1-sol", name: "GPT-6.1 Sol" };
+	let deps: ModelChoiceDeps = {
+		catalog: async () => ({ models: [sol], default: { model: sol.id } }),
+		holder: () => "U_member",
+		accounts: async () => ({ models: [sol] }),
+		storage: r.storage,
+		lease: () => r.lease,
+	};
+	r.context.modelChoice = payer => turnModel(deps, r.channel.id, payer);
+	await r.send("member", "@chopin draft the rollout");
+	await r.idle();
+	r.context.chat.backscroll.push({ handle: "member", text: "Keep the budget in mind" });
+	// Their list still reads, but their accounts were removed: Chopin refuses their launch.
+	r.refused.add("U_rival");
+	await r.send("rival", "@chopin and the rollback");
+	await r.idle();
+	expect(r.context.chat.entries.at(-1)?.turnFailure).toMatchObject({ code: "no-ai-account" });
+	expect(r.context.chat.backscroll.map(said => said.text)).toEqual(["Keep the budget in mind"]);
+	// The next turn that runs reads it.
+	await r.send("member", "@chopin and the budget");
+	await r.idle();
+	expect(r.ran.at(-1)?.prompt).toContain("Keep the budget in mind");
+});
+
 test("on a machine whose Planner predates per-turn launches, another member's turn is refused in their name and never runs on the owner's account", async () => {
 	let r = await room({ turnLaunches: false });
 	await r.send("rival", "@chopin draft the rollout");

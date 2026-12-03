@@ -444,11 +444,13 @@ export async function createDocument(
 		return replay(stored);
 	}
 	callbacks.onChannelCreated?.(created);
+	// Its first revision is its creator's doing, whose AI accounts its description runs on.
 	callbacks.onDocumentPersisted?.({
 		channelId: id,
 		revision: 0,
 		source: initial.source,
 		sourceHash: initial.sourceHash,
+		cause: user.id,
 	});
 	return {
 		kind: "created",
