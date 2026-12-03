@@ -66,6 +66,7 @@ import { documentUrl } from "../channels/document-url";
 import { documentPath } from "@chopin/protocol/document-url";
 
 import type { Server } from "bun";
+import type { Root } from "mdast";
 import type { ConversationPlan, Plan as Wire, Request, Sidebar } from "@chopin/protocol";
 import type { Socket, SocketData } from "../wire";
 import type { Presence } from "./presence";
@@ -465,11 +466,12 @@ function jsonState(plan: Plan, chat?: ChatView): { value: JsonValue; text: strin
 	return { value: JSON.parse(text) as JsonValue, text };
 }
 
-function capture(plan: Plan, chat?: ChatView): Captured {
+/** `projected`, when given, is the canonical MDX of the document as it is now. */
+function capture(plan: Plan, chat?: ChatView, projected?: string): Captured {
 	assertEventCapacity(plan.conversationPlan, plan.pendingCardActions.length);
 	if (plan.persistence) assertOptionCapacity(plan);
 	let sidecar = jsonState(plan, chat);
-	let source = room.project(plan.document);
+	let source = projected ?? room.project(plan.document);
 	return {
 		...(plan.document.titleKey !== undefined
 			? { title: displayTitle(documentTitleText(parse(source)) ?? "") }
@@ -1425,6 +1427,8 @@ export function persistExclusive(plan: Plan, allowArchived = false): Promise<voi
 
 type RestoredHosted = {
 	document: Document;
+	/** Canonical MDX of `document` as restored, after its last journal update. */
+	source: string;
 	needsInitialCheckpoint: boolean;
 	sidecar: Sidecar;
 	/** Exact saved sidecar, before interrupted jobs are normalized in memory. */
@@ -1501,6 +1505,7 @@ export function lifecycleStored(
 
 async function restoreHosted(id: string, loaded: StoredChannel): Promise<RestoredHosted> {
 	let document: Document;
+	let source: string;
 	let needsInitialCheckpoint = false;
 	let pristine = loaded.channel.revision === 0
 		&& loaded.latestSequence === 0
@@ -1538,21 +1543,22 @@ async function restoreHosted(id: string, loaded: StoredChannel): Promise<Restore
 		if (sourceHash(loaded.snapshot.source) !== loaded.snapshot.sourceHash) {
 			throw new Error(`channel ${id} has a corrupt source hash`);
 		}
-		document = await room.restore(
+		({ document, source } = await room.restoreProjected(
 			loaded.snapshot.epoch,
 			loaded.snapshot.document,
 			loaded.snapshot.source,
 			loaded.updates.map(update => ({ epoch: update.epoch, update: update.update })),
-		);
+		));
 	} else {
 		if (loaded.updates.length > 0) {
 			throw new Error(`channel ${id} has updates without a checkpoint`);
 		}
 		document = await room.create();
+		source = room.project(document);
 		needsInitialCheckpoint = true;
 	}
 	document.seq = sidecar.documentSeq;
-	return { document, needsInitialCheckpoint, sidecar, persistedSidecar, interruptedJobs };
+	return { document, source, needsInitialCheckpoint, sidecar, persistedSidecar, interruptedJobs };
 }
 
 /** Project a closed channel without attaching it to the live room registry. */
@@ -1576,7 +1582,7 @@ export async function readStored(
 	try {
 		Questions.shutdown(Questions.restore(restored.sidecar.openQuestions));
 		return {
-			source: room.project(restored.document),
+			source: restored.source,
 			revision: restored.sidecar.revision,
 			...(restored.sidecar.questions.length > 0 ? { records: restored.sidecar.questions } : {}),
 			...(restored.sidecar.openQuestions.length > 0
@@ -1651,6 +1657,42 @@ export async function readStoredDecisions<T>(
 	}
 }
 
+export type OpeningTitle = {
+	/** Title mode is on: the document's H1 is its title from now on. */
+	titled: boolean;
+	/** What turning title mode on changed in the document, if anything. */
+	normalized?: room.Mutation;
+	/** Opening writes the document back with its title settled, before anyone is served. */
+	rewrite: boolean;
+	/** That write changes the document's MDX, so it is a new revision. */
+	revised: boolean;
+};
+
+/**
+ * Turn title mode on where it applies to a document being opened, and say whether opening must
+ * write it back. `source` is the document's canonical MDX as restored. It is parsed at most once,
+ * and only when the answer depends on it: an archived document, or one an implementation holds,
+ * keeps title mode only if its title is already the channel's; an active one gets title mode
+ * anyway, and is written back if that changed it or its title is not the channel's.
+ */
+export function openingTitle(
+	document: Document,
+	source: string,
+	channel: { titles: boolean; title: string; active: boolean },
+): OpeningTitle {
+	let tree: Root | undefined;
+	let title = () => displayTitle(documentTitleText(tree ??= parse(source)) ?? "");
+	let titled = channel.titles
+		&& (channel.active
+			|| title() === channel.title
+				&& serialize(normalizeDocumentTitleTree(tree!, channel.title)) === source);
+	let normalized = titled ? room.enableTitle(document, channel.title) : undefined;
+	// Nothing changed when title mode found nothing to normalize, so `source` is still the document.
+	let rewrite = titled && channel.active && (!!normalized || title() !== channel.title);
+	let revised = rewrite && !!normalized && normalized.source !== source;
+	return { titled, ...(normalized ? { normalized } : {}), rewrite, revised };
+}
+
 /** Restore one durable channel into its authoritative in-memory document. */
 export async function open(
 	id: string,
@@ -1660,7 +1702,7 @@ export async function open(
 	// The checkpoint's copy of the sidecar is read only where the channel's own is unsaved.
 	let loaded = await backend.storage.collaboration.load(id, new Date(), true);
 	if (!loaded) throw new Error(`channel ${id} does not exist`);
-	let { document, needsInitialCheckpoint, sidecar, persistedSidecar, interruptedJobs } =
+	let { document, source, needsInitialCheckpoint, sidecar, persistedSidecar, interruptedJobs } =
 		await restoreHosted(id, loaded);
 	// What Chat's waiting messages need is kept apart from their entries (`chat/message-queue.ts`).
 	let line = loaded.channel.parentChannelId
@@ -1715,7 +1757,7 @@ export async function open(
 		persistence: undefined as unknown as Persistence,
 	};
 
-	let committed = capture(plan);
+	let committed = capture(plan, undefined, source);
 	plan.persistence = {
 		...backend,
 		channelId: id,
@@ -1739,21 +1781,18 @@ export async function open(
 	}
 	try {
 		if (interruptedJobs) await persistExclusive(plan, true);
-		let sourceBefore = room.project(document);
-		let alreadyNormalized =
-			serialize(normalizeDocumentTitleTree(parse(sourceBefore), loaded.channel.title))
-				=== sourceBefore
-			&& displayTitle(documentTitleText(parse(sourceBefore)) ?? "") === loaded.channel.title;
-		let titleMode = backend.documentTitles
-			&& (!implementationActive(plan) && !loaded.channel.archivedAt || alreadyNormalized);
-		let normalized = titleMode ? room.enableTitle(document, loaded.channel.title) : undefined;
-		let title = displayTitle(documentTitleText(parse(room.project(document))) ?? "");
-		if (
-			titleMode && !loaded.channel.archivedAt && !implementationActive(plan)
-			&& (normalized || title !== loaded.channel.title)
-		) {
-			if (sourceBefore !== room.project(document)) plan.revision++;
-			await replaceHosted(plan, `title-init:${crypto.randomUUID()}`, capture(plan));
+		let opening = openingTitle(document, source, {
+			titles: !!backend.documentTitles,
+			title: loaded.channel.title,
+			active: !implementationActive(plan) && !loaded.channel.archivedAt,
+		});
+		if (opening.rewrite) {
+			if (opening.revised) plan.revision++;
+			await replaceHosted(
+				plan,
+				`title-init:${crypto.randomUUID()}`,
+				capture(plan, undefined, opening.normalized?.source ?? source),
+			);
 			announceTitle(plan);
 		} else if (needsInitialCheckpoint) await checkpointHosted(plan);
 	} catch (error) {
