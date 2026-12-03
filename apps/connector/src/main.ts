@@ -542,8 +542,13 @@ export async function connect(args: string[], injected: Injected = {}) {
 	let capabilities = saved?.capabilities ?? checkCapabilities(parsed.lists.get("capability") ?? []);
 	// Read once and cleared from the environment, so neither the agent nor the service sees it.
 	let key = poolMachine ? undefined : pairingKey(parsed.options.get("key"));
-	/** `--attest`: the audience its VM's attested identity pairs it into the pool for, again if need be. */
+	/** `--attest`: the audience its VM's attested identity pairs it into the pool for, kept for status. */
 	let attest = saved ? saved.attest : attestedAs(poolMachine, parsed.options.get("attest"));
+	/**
+	 * Pairs it with that identity, once: only a connect given `--attest` does, as a VM's first boot
+	 * runs it, never the service nor a machine Chopin revoked or retired, which stays stopped.
+	 */
+	let attestPairing = saved ? undefined : attest;
 	// The pool pairing key pairs once, and is never saved or handed on.
 	let poolPairing = poolMachine && !attest && process.env.CHOPIN_POOL_KEY ? poolKey() : undefined;
 	delete process.env.CHOPIN_POOL_KEY;
@@ -962,8 +967,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 			// A machine paired once reconnects with its stored token; an unpaired one pairs first.
 			let stored = await machineToken(directory, url);
 			// The service has no terminal to pair on, so it stops rather than wait on a browser.
-			// A pool machine with an attested identity pairs itself, the service too.
-			if (!stored && service && !attest && !(process.stdin.isTTY && process.stdout.isTTY)) {
+			if (!stored && service && !(process.stdin.isTTY && process.stdout.isTTY)) {
 				throw new Error(
 					`This machine is not paired with ${url}. Run \`${SELF} pair\` at a terminal, then `
 						+ `\`${SELF} service restart\`.`,
@@ -983,9 +987,9 @@ export async function connect(args: string[], injected: Injected = {}) {
 			}
 			// A pool machine pairs only with its VM's attested identity or a pool pairing key: never
 			// through a browser, as a person's.
-			if (!stored && poolMachine && !attest && !poolPairing) poolKey();
-			// Asked for each time it pairs, so it is held in memory no longer than that.
-			let attestation = !stored && attest ? await vmIdentity(attest) : undefined;
+			if (!stored && poolMachine && !attestPairing && !poolPairing) poolKey();
+			// Asked for as it pairs, so it is held in memory no longer than that.
+			let attestation = !stored && attestPairing ? await vmIdentity(attestPairing) : undefined;
 			let machine = stored
 				?? await pair({
 					url,
@@ -1001,6 +1005,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 			// A key pairs once; pairing again after a revocation goes by the browser.
 			key = undefined;
 			poolPairing = undefined;
+			attestPairing = undefined;
 			name = undefined;
 			let store = await provideMachineStore({
 				url,
@@ -1195,9 +1200,12 @@ export async function connect(args: string[], injected: Injected = {}) {
 				forgetMachineStore(directory);
 				revoked = true;
 				// A stored token refused at the start pairs again at once on a terminal, as if none were
-				// stored. A service stops rather than wait on a browser, and a machine disconnected while
-				// it was connected stays stopped.
-				if (!stored || announced || !process.stdin.isTTY || !process.stdout.isTTY) throw error;
+				// stored. A service stops rather than wait on a browser, a machine disconnected while it
+				// was connected stays stopped, and so does a pool machine revoked or retired, which never
+				// pairs itself again: only its first boot or an operator's key pairs it.
+				if (
+					!stored || announced || poolMachine || !process.stdin.isTTY || !process.stdout.isTTY
+				) throw error;
 				output.say("This machine needs pairing with Chopin again.");
 			} finally {
 				planners.abort();
