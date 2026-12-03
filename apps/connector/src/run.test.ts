@@ -37,7 +37,8 @@ async function run(
 	build: {
 		kind?: "rebuild";
 		live?: boolean;
-		modelChoice?: { model?: string; thinkingLevel?: string };
+		/** As Chopin claims a build whose document has no choice unless given; undefined sends none. */
+		modelChoice?: { model?: string; thinkingLevel?: string } | undefined;
 	},
 	flags: string[],
 	respond: (name: string, args: Record<string, unknown>, signal?: AbortSignal) => unknown =
@@ -81,7 +82,9 @@ async function run(
 			live: build.live,
 			title: "Margin landing page",
 			runToken: "token",
-			...(build.modelChoice ? { modelChoice: build.modelChoice } : {}),
+			...("modelChoice" in build
+				? build.modelChoice ? { modelChoice: build.modelChoice } : {}
+				: { modelChoice: {} }),
 		}, {
 			sandbox: HOST_SANDBOX,
 			checkouts: checkouts({ directory: state, registered: { "org/repo": root } }),
@@ -472,7 +475,7 @@ async function modelBuild(
 	let ran = join(dir, "ran.json");
 	let terminal = captured();
 	try {
-		await run(modelChoice ? { modelChoice } : {}, [], () => ({}), undefined, {
+		await run({ modelChoice }, [], () => ({}), undefined, {
 			output: terminal.output,
 			command: [
 				process.execPath,
