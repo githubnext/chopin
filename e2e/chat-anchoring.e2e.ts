@@ -42,9 +42,26 @@ test("a long transcript follows a growing row only for a reader at the bottom", 
 	await expect.poll(() => gap(scroller)).toBeLessThanOrEqual(2);
 
 	await scroller.evaluate(element => element.scrollTop -= 300);
-	let reading = await scroller.evaluate(element => element.scrollTop);
+	// What the reader sees: the message at the top of the pane, and where it is. The rows the scroll
+	// brings near are drawn in the frames after it, and the browser keeps the reader's place as they
+	// take their height, which moves `scrollTop` but not what they read.
+	let reading = await scroller.evaluate(async element => {
+		await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+		let top = element.getBoundingClientRect().top;
+		let first = [...element.querySelectorAll<HTMLElement>("[data-chat-message-id]")]
+			.find(item => item.getBoundingClientRect().top >= top)!;
+		return { id: first.dataset.chatMessageId!, top: first.getBoundingClientRect().top - top };
+	});
 	await growLastRow(scroller);
 	await page.waitForTimeout(200);
-	expect(await scroller.evaluate(element => element.scrollTop)).toBe(reading);
+	let now = await scroller.evaluate(
+		(element, id) =>
+			element.querySelector<HTMLElement>(`[data-chat-message-id="${id}"]`)!
+				.getBoundingClientRect().top - element.getBoundingClientRect().top,
+		reading.id,
+	);
+	// Within a pixel: the browser keeps the place by moving the scroll offset, in whole pixels.
+	expect(Math.abs(now - reading.top), `${reading.id} stays where the reader had it`)
+		.toBeLessThanOrEqual(1);
 	expect(await gap(scroller)).toBeGreaterThan(300);
 });

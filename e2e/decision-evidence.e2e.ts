@@ -158,6 +158,36 @@ test("source navigation yields scrolling to the reader and expires its highlight
 		.toBe(0);
 });
 
+test("source navigation reaches a message far up Chat that the browser has not drawn yet", async ({ join, room }) => {
+	let ana = await join("ana", { viewport: { width: 1440, height: 900 } });
+	let bo = await join("bo");
+	let reason = await discuss(ana, bo, room);
+	// Enough after it that its row is far from the pane, where the browser leaves a row out of layout
+	// and paint (`content-visibility: auto`) until the reader comes near it.
+	for (let part = 1; part <= 4; part++) {
+		await sendChat(
+			bo,
+			Array.from({ length: 30 }, (_, line) => `Later note ${part}.${line} keeps the room talking.`)
+				.join("\n\n"),
+		);
+	}
+	let message = ana.locator(`[data-chat-message-id="${reason}"]`);
+	await expect.poll(() =>
+		message.evaluate(element => element.checkVisibility({ contentVisibilityAuto: true }))
+	).toBe(false);
+
+	let panel = await openEvidence(ana);
+	await panel.getByRole("button", { name: `Show “${REASON}” in chat`, exact: true }).click();
+	await expect(message).toHaveAttribute("data-source-exact", "true");
+	await expect(message).toHaveAttribute("data-chat-source", "true");
+	await expect(message).toBeInViewport();
+	await expect.poll(() => ana.evaluate(() => CSS.highlights.get("conversation-source")?.size ?? 0))
+		.toBe(1);
+	// It stays where it landed while the rows around it are drawn and take their height.
+	await ana.waitForTimeout(500);
+	await expect(message).toBeInViewport({ ratio: 1 });
+});
+
 test("a narrow panel closes without stale hover after Source or Escape", async ({ join, room }) => {
 	let ana = await join("ana", { viewport: { width: 775, height: 863 } });
 	let bo = await join("bo");

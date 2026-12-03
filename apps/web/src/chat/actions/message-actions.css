@@ -73,9 +73,10 @@
 	--chat-fade: calc(var(--duration-fast) * 2 / 3);
 	isolation: isolate;
 	/*
-	 * The shown row is drawn over the other rows, so its toolbar, standing over the end of the row
-	 * before it, is whole and is what the pointer meets there. Names and avatars (2), the pane's top fade (3) and
-	 * its scrollbar (4) stay over it.
+	 * The shown row is drawn over the other rows of its group, and each group over the groups before
+	 * it (a row of the transcript is drawn on its own, `content-visibility: auto`), so its toolbar,
+	 * standing over the end of the row before it, is whole and is what the pointer meets there. Its own
+	 * group's name and avatar (2), the pane's top fade (3) and its scrollbar (4) stay over it.
 	 */
 	z-index: var(--chat-shown);
 }

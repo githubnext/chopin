@@ -52,6 +52,13 @@
 	overflow-clip-margin: 4rem;
 }
 
+/* A printout has no pane to be near: every row is drawn. */
+@media print {
+	[data-chat-stack] > [data-chat-entry] {
+		content-visibility: visible;
+	}
+}
+
 .chat-scroll-track {
 	position: absolute;
 	z-index: 4;
