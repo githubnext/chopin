@@ -28,6 +28,8 @@ const ORIGIN = `http://${HOST}:${PORT}`;
 const DATABASE = e2eDatabaseName("chopin_connection_slots");
 const HANDLE = "mona";
 const RATE_LIMITED = "The model service answered 429: too many requests.";
+/** What the failure says of the machine's words: their kind in Chopin's words, never the words. */
+const RATE_LIMITED_SAID = "The AI provider's rate limit was reached.";
 const PLANNER_HELD =
 	/^@mona's machine stepped away\. Your work is kept until \d{1,2}:\d{2}[^.]*\.$/;
 const NO_MACHINE = "No machine is connected.";
@@ -260,7 +262,7 @@ test("a failed reply keeps its banner and Retry when the machine drops after it,
 		let failure = failureBanner(page);
 		await expect(failure).toHaveAttribute("data-kind", "error");
 		await expect(failure).toContainText("Couldn't finish the reply.");
-		await expect(failure.locator(".composer-notice-line")).toHaveText(RATE_LIMITED);
+		await expect(failure.locator(".composer-notice-line")).toHaveText(RATE_LIMITED_SAID);
 		await expect(failure.getByRole("button", { name: "Retry", exact: true })).toBeVisible();
 		await expect(connectionBanner(page)).toHaveCount(0);
 		await expect(allBanners(page)).toHaveCount(1);
@@ -280,7 +282,7 @@ test("a failed reply keeps its banner and Retry when the machine drops after it,
 		await expect(phaseVoice(page)).toHaveText(PLANNER_HELD);
 		await expect(bar).toHaveCount(0);
 		await expect(failure).toHaveAttribute("data-kind", "error");
-		await expect(failure.locator(".composer-notice-line")).toHaveText(RATE_LIMITED);
+		await expect(failure.locator(".composer-notice-line")).toHaveText(RATE_LIMITED_SAID);
 		await expect(failure.getByRole("button", { name: "Retry", exact: true })).toBeVisible();
 		await expect(allBanners(page)).toHaveCount(1);
 
@@ -294,7 +296,7 @@ test("a failed reply keeps its banner and Retry when the machine drops after it,
 		// It comes back: the bar goes, and the failure that remains is told again.
 		await socket.back();
 		await expect(bar).toHaveCount(0, { timeout: 30_000 });
-		await expect(failure.locator(".composer-notice-line")).toHaveText(RATE_LIMITED);
+		await expect(failure.locator(".composer-notice-line")).toHaveText(RATE_LIMITED_SAID);
 		await expect(failure.getByRole("button", { name: "Retry", exact: true })).toBeVisible();
 		await expect(allBanners(page)).toHaveCount(1);
 
