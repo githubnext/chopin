@@ -88,8 +88,8 @@ function contents(path: string): string | null | undefined {
 
 /**
  * Removes `path`, trying again for a moment while Windows won't let it go (as while another chopin
- * reads it). Says whether it is gone. A lock this process couldn't remove is held for as long as the
- * process runs, and taken back by it the next time it takes the lock.
+ * reads it). Says whether it is gone. A lock, or the older guard, this process still couldn't remove
+ * is held for as long as the process runs, and taken back by it the next time it takes the lock.
  */
 async function remove(path: string) {
 	for (let tries = 0;; tries++) {
@@ -301,13 +301,26 @@ async function acquire(file: string, options: LockOptions, once: boolean) {
 		taken = await take(file, holder, mine, options, once);
 	} finally {
 		await remove(holder);
-		if (!taken) live.delete(mine);
+		if (!taken) {
+			await letOlderGo(file, mine);
+			live.delete(mine);
+		}
 	}
 	if (!taken) return undefined;
 	return async () => {
 		if (contents(file) === mine) await remove(file);
+		await letOlderGo(file, mine);
 		live.delete(mine);
 	};
+}
+
+/**
+ * Removes the older guard of `file` if it still holds `mine`, as when a takeover couldn't remove it:
+ * once this process's lock is let go, every other chopin would otherwise wait on it.
+ */
+async function letOlderGo(file: string, mine: string) {
+	let older = `${file}.takeover`;
+	if (contents(older) === mine) await remove(older);
 }
 
 /**
