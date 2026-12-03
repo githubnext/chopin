@@ -2839,6 +2839,22 @@
 	padding-inline-start: 1.5em;
 }
 
+/*
+ * While a document opens (plan-editor.tsx), its blocks far from the reader are left out of layout
+ * and paint, so the task that draws it lays out only what is near; the rest is laid out the frame
+ * after its first content is painted, when this is lifted. Only while opening: a block left out has
+ * an estimated height until it is drawn, and the browser does not keep the reader's place as the
+ * estimates turn into real heights.
+ *
+ * Nothing on the first screen changes as it is lifted. The first forty blocks, more than any screen
+ * holds, are left alone: containment draws a block on whole pixels, which moves its text by a
+ * fraction of one. So are lists, whose items' margins would stop collapsing through them.
+ */
+.plan [data-plan-opening] .plan-content > :nth-child(n+41):not(ul, ol) {
+	content-visibility: auto;
+	contain-intrinsic-block-size: auto 120px;
+}
+
 .plan-content ul {
 	list-style: disc;
 }

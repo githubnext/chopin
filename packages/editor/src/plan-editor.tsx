@@ -7,6 +7,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { markdownShortcutPlugin, MDXEditor } from "@mdxeditor/editor";
 import {
 	$getNearestNodeFromDOMNode,
@@ -409,6 +410,44 @@ export function PlanEditor(
 		if (presence) resume(presence);
 	}, [presence, connection]);
 
+	/*
+	 * Opening: until the document's first content has been painted, blocks far from the reader are
+	 * left out of layout (`data-plan-opening` in styles.css), so the task that draws a long document
+	 * lays out only what is near the reader. Lifted the frame after, when the rest is laid out, or at
+	 * once if anything scrolls the document meanwhile.
+	 *
+	 * Only a document opened at its top: the browser does not keep the reader's place in a block left
+	 * out, so one opened at a place in it (a link to a section, or to a decision) would land
+	 * wherever the blocks above it moved to as they were drawn.
+	 */
+	let [opening, setOpening] = useState(() => !location.hash && !location.search);
+	useEffect(() => {
+		let element = scroller.current;
+		if (!opening || !element) return;
+		// The blocks left out had an estimated height, and the browser does not keep the reader's
+		// place as they take their real ones: the first block in view is kept where it is.
+		let lift = () => {
+			let top = element.getBoundingClientRect().top;
+			let anchor = [...element.querySelectorAll(".plan-content > *")]
+				.find(block => block.getBoundingClientRect().top >= top);
+			let before = anchor?.getBoundingClientRect().top ?? 0;
+			flushSync(() => setOpening(false));
+			if (anchor) element.scrollTop += anchor.getBoundingClientRect().top - before;
+		};
+		// Only the browser's: a preface that changes height announces a scroll of its own.
+		let scrolled = (event: Event) => {
+			if (event.isTrusted) lift();
+		};
+		element.addEventListener("scroll", scrolled);
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		let frame = state.synced ? requestAnimationFrame(() => (timer = setTimeout(lift))) : 0;
+		return () => {
+			element.removeEventListener("scroll", scrolled);
+			cancelAnimationFrame(frame);
+			clearTimeout(timer);
+		};
+	}, [opening, state.synced]);
+
 	// Locking waits out a blip, and edits made meanwhile wait in the outbox.
 	let offline = useConnectionNotice(
 		connection !== undefined && connection !== "connected",
@@ -629,6 +668,7 @@ export function PlanEditor(
 						className="h-full min-h-0 overflow-auto"
 						data-focus-boundary=""
 						data-plan-scroll=""
+						data-plan-opening={opening || undefined}
 						data-plan-synced={state.synced || undefined}
 					>
 						{hasPreface && <div className="plan-preface">{preface}</div>}
