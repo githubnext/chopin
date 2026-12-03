@@ -20,6 +20,7 @@ import {
 	createSandbox,
 	endOrphans,
 	fetchTo,
+	holdOrphans,
 	nvxTemporary,
 	runFolderOf,
 	type Spawned,
@@ -98,6 +99,65 @@ test.skipIf(process.platform !== "linux")(
 		} finally {
 			await launch.stop();
 			await owner.stop();
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"a dead connector's microVM recorded before its start was is ended when its command line is this state directory's nvx",
+	async () => {
+		let base = mkdtempSync(join(scratch, "state-"));
+		// As the launcher of this state directory's nvx runs, which names it.
+		let nvx = spawn("/bin/sh", ["-c", "sleep 60", join(base, "nvx", "0.1.0", "bin", "nvx")], {
+			detached: true,
+			stdio: "ignore",
+		});
+		let gone = new Promise(resolve => nvx.once("exit", resolve));
+		try {
+			let left = record(base, "left", { pid: nvx.pid, owner: 999_999_999 });
+			expect(await endOrphans(base)).toEqual([]);
+			await gone;
+			expect(existsSync(left)).toBe(false);
+		} finally {
+			nvx.kill("SIGKILL");
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"a microVM a dead connector left that wasn't ended keeps its room held, as Chopin hears, until it is gone",
+	async () => {
+		let base = mkdtempSync(join(scratch, "state-"));
+		let orphan = detached();
+		let pool = resourcePool({
+			host: { processors: 8, memoryMib: 65_536, multiVcpu: false },
+			available: () => 64 * 1024 ** 3,
+		});
+		let start = (await processStart()(orphan.pid))!.id;
+		let left = record(base, "left", { pid: orphan.pid, start, kind: "build", memoryMib: 8192 });
+		let stop = holdOrphans(
+			[{ record: left, pid: orphan.pid, start, kind: "build", memoryMib: 8192 }],
+			pool,
+			processStart(),
+			20,
+		);
+		try {
+			expect(pool.held()).toEqual({ builds: 1, planners: 0, memoryMib: 8192 });
+			expect(pool.applied().held).toEqual({ builds: 1, planners: 0, memoryMib: 8192 });
+			expect(pool.headers()["chopin-connector-held"]).toBe("1,0,8192");
+			await Bun.sleep(100);
+			// Still running: still held, its record kept.
+			expect(pool.held().builds).toBe(1);
+			expect(existsSync(left)).toBe(true);
+			await orphan.stop();
+			for (let tries = 0; tries < 100 && pool.held().builds; tries++) await Bun.sleep(20);
+			expect(pool.held()).toEqual({ builds: 0, planners: 0, memoryMib: 0 });
+			expect(pool.applied().held).toBeUndefined();
+			expect(pool.headers()).not.toHaveProperty("chopin-connector-held");
+			expect(existsSync(left)).toBe(false);
+		} finally {
+			stop();
+			await orphan.stop().catch(() => {});
 		}
 	},
 );
@@ -791,6 +851,11 @@ describe.skipIf(process.platform === "win32")("a Planner's disk and the image it
 				JSON.parse(readFileSync(join(vm.base, "nvx", "launches", name, "launch.json"), "utf8"))
 			);
 			expect(records.map(record => record.disk)).toContain(realpathSync(disk));
+			// And what it was let in as, which a later connector that can't end it holds.
+			expect(records.map(({ kind, memoryMib }) => ({ kind, memoryMib }))).toContainEqual({
+				kind: "planner",
+				memoryMib: expect.any(Number),
+			});
 			await ended(child);
 		} finally {
 			await sandbox.close();

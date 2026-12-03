@@ -10,6 +10,7 @@ import {
 	agentSize,
 	type AppliedResources,
 	buildsAtOnce,
+	type HeldResources,
 	type HostSize,
 	type Limits,
 	limitsInForce,
@@ -131,6 +132,15 @@ export type ResourcePool = {
 	join?: PoolJoin;
 	/** How many launches wait for room. */
 	waiting(): number;
+	/**
+	 * Holds the room of an agent of `kind` booted with `memoryMib` that runs outside this pool's
+	 * launches, as a microVM a connector that died left and this one couldn't end (see
+	 * `endOrphans`), until the returned function releases it. Chopin hears it is held
+	 * (`AppliedResources.held`) and admits nothing into it, and the pool counts it as taken.
+	 */
+	hold(kind: AgentKind, memoryMib: number): () => void;
+	/** What is held now (see `hold`). */
+	held(): HeldResources;
 };
 
 /**
@@ -181,6 +191,16 @@ export function resourcePool(options: {
 	let running = new Set<Running>();
 	type Waiter = WaitingLaunch & { kind: AgentKind; grant(admission: Admission): void };
 	let queue: Waiter[] = [];
+	/** Agents held outside the pool's launches (see `hold`). */
+	let holding = new Set<{ kind: AgentKind; memoryMib: number }>();
+	let held = (): HeldResources => {
+		let entries = [...holding];
+		return {
+			builds: entries.filter(entry => entry.kind === "build").length,
+			planners: entries.filter(entry => entry.kind === "planner").length,
+			memoryMib: entries.reduce((total, entry) => total + entry.memoryMib, 0),
+		};
+	};
 	let told = () => options.waiting?.(queue.map(({ what, since }) => ({ what, since })));
 	let timer: ReturnType<typeof setInterval> | undefined;
 	/** The memory cap last set, in bytes, and whether the last change to it failed. */
@@ -200,15 +220,17 @@ export function resourcePool(options: {
 	/** How many builds run at once: as saved, or Auto, as many as fit side by side. */
 	let builds = () => buildsAtOnce(bounds(), size("build"), saved.builds);
 	/**
-	 * Room for another launch. A pool with no launch in it has the host's memory available: what the
-	 * kernel still counts of the agents that left (its own structures) never keeps one out.
+	 * Room for another launch. A pool with no launch in it, and nothing held, has the host's memory
+	 * available: what the kernel still counts of the agents that left (its own structures) never
+	 * keeps one out. An agent held outside its launches counts as taking what it booted with, as
+	 * what measures the pool may not see it.
 	 */
 	let free = () => {
 		let room = available();
-		if (!running.size) return room;
+		if (!running.size && !holding.size) return room;
 		let used = cap?.used();
 		if (used !== undefined) room = Math.min(room, ceiling() - used);
-		return room - booting() * BOOT_MIB * MIB;
+		return room - booting() * BOOT_MIB * MIB - held().memoryMib * MIB;
 	};
 	let reconcile = () => {
 		if (!cap) return;
@@ -318,6 +340,7 @@ export function resourcePool(options: {
 				AgentSize
 			>,
 			builds: builds(),
+			...holding.size ? { held: held() } : {},
 		};
 	};
 	reconcile();
@@ -380,6 +403,14 @@ export function resourcePool(options: {
 		}),
 		...cap?.join ? { join: cap.join } : {},
 		waiting: () => queue.length,
+		hold(kind, memoryMib) {
+			let entry = { kind, memoryMib };
+			holding.add(entry);
+			return () => {
+				if (holding.delete(entry)) pump();
+			};
+		},
+		held,
 	};
 }
 

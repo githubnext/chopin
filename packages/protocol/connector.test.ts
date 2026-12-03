@@ -7,6 +7,7 @@ import {
 	buildsAtOnce,
 	CONNECTOR_AGENT_SIZES_HEADER,
 	CONNECTOR_BUILDS_HEADER,
+	CONNECTOR_HELD_HEADER,
 	CONNECTOR_HOST_MEMORY_HEADER,
 	CONNECTOR_HOST_PROCESSORS_HEADER,
 	CONNECTOR_MULTI_VCPU_HEADER,
@@ -230,6 +231,33 @@ test("a connector's resources round-trip through its headers", () => {
 		[CONNECTOR_HOST_MEMORY_HEADER]: "8000",
 	});
 	expect(parseResourcesReport(headers(resourcesHeaders(unsized)))).toEqual(unsized);
+});
+
+test("what a connector still holds round-trips with its resources, and anything else reads as nothing held", () => {
+	let report = {
+		host: { processors: 16, memoryMib: 64_000, multiVcpu: true },
+		applied: {
+			cpus: 8,
+			memoryMib: 16_384,
+			capped: true,
+			agentProcessors: 8,
+			agentMemoryMib: 16_384,
+			held: { builds: 1, planners: 2, memoryMib: 12_288 },
+		},
+	};
+	let sent = resourcesHeaders(report);
+	expect(sent[CONNECTOR_HELD_HEADER]).toBe("1,2,12288");
+	expect(parseResourcesReport(headers(sent))).toEqual(report);
+	// Nothing held sends nothing.
+	let none = {
+		...report,
+		applied: { ...report.applied, held: { builds: 0, planners: 0, memoryMib: 0 } },
+	};
+	expect(resourcesHeaders(none)).not.toHaveProperty(CONNECTOR_HELD_HEADER);
+	for (let value of ["0,0,0", "1", "1,2,3,4", "-1,0,0", "a,1,0", "1,1,123456789"]) {
+		let read = parseResourcesReport(headers({ ...sent, [CONNECTOR_HELD_HEADER]: value }));
+		expect({ value, held: read?.applied?.held }).toEqual({ value, held: undefined });
+	}
 });
 
 test("a connector that can't hold its agents together says why", () => {

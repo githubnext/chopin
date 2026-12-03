@@ -240,6 +240,11 @@ export type VmOptions = {
 	host?: Pick<SupportHost, "joinedLater">;
 	/** The pool an agent's microVM joins, where the machine holds them to its limits together. */
 	pool?: PoolJoin;
+	/**
+	 * What it was let in as, which its record keeps with what it boots with, so a later connector
+	 * that can't end it holds that room (see `endOrphans`).
+	 */
+	kind?: AgentKind;
 };
 
 /** What a microVM is built from: NVX and the hypervisor. */
@@ -295,25 +300,68 @@ function launchesFolder(base: string) {
 }
 
 /**
+ * A microVM a connector that died left, which `endOrphans` couldn't end: its record, its process
+ * group, and what it was let in as, where its record says (an older one doesn't).
+ */
+export type Orphan = {
+	record: string;
+	pid: number;
+	start?: string;
+	kind?: AgentKind;
+	memoryMib?: number;
+	run?: string;
+};
+
+/** Whether any process is left in process group `pgid`. */
+function groupLeft(pgid: number) {
+	try {
+		process.kill(-pgid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "EPERM";
+	}
+}
+
+/**
+ * Whether process `pid` is this state directory's `nvx`, as its command line says (its launcher
+ * names the `nvx` in `<base>/nvx`): a record from before its start was kept is known by that.
+ */
+function runsNvxOf(pid: number, base: string) {
+	try {
+		return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0")
+			.some(word => word.startsWith(`${join(base, "nvx")}/`));
+	} catch {
+		return false;
+	}
+}
+
+/**
  * Ends what a connector that died left running: each recorded `nvx` process group, OpenVMM in it,
  * whose connector is gone, and removes the records with the folder each `nvx` kept in the temporary
  * directory. A process is ended only while it is still the one recorded (`processStart`'s id,
- * recorded as it started): a number reused since, after a restart or days later, is never
- * signalled, and a record without one ends nothing. A launch of a chopin still running beside this
- * one on the state directory (the service, while a terminal's `service install` checks the agent) is
- * left alone.
+ * recorded as it started), or, for a record from before its start was kept, while its command line
+ * is this state directory's `nvx`: a number reused since, after a restart or days later, is never
+ * signalled. A launch of a chopin still running beside this one on the state directory (the
+ * service, while a terminal's `service install` checks the agent) is left alone. Resolves with the
+ * microVMs it couldn't end, still running `endedWithinMs` after it ended them, whose records it
+ * keeps: the room they take is held (see `ResourcePool.hold`) until they are gone.
  */
-export async function endOrphans(base: string, probe: StartProbe = processStart()) {
+export async function endOrphans(
+	base: string,
+	probe: StartProbe = processStart(),
+	endedWithinMs = 5_000,
+): Promise<Orphan[]> {
 	let folder = launchesFolder(base);
 	let names: string[];
 	try {
 		names = readdirSync(folder);
 	} catch {
-		return;
+		return [];
 	}
 	let same = async (pid: unknown, start: unknown) =>
 		typeof pid === "number" && pid > 1 && typeof start === "string"
 		&& (await probe(pid).catch(() => undefined))?.id === start;
+	let left: Orphan[] = [];
 	for (let name of names) {
 		let record = join(folder, name, "launch.json");
 		let launch: {
@@ -322,6 +370,8 @@ export async function endOrphans(base: string, probe: StartProbe = processStart(
 			owner?: unknown;
 			ownerStart?: unknown;
 			run?: unknown;
+			kind?: unknown;
+			memoryMib?: unknown;
 		};
 		try {
 			launch = JSON.parse(readFileSync(record, "utf8"));
@@ -339,16 +389,84 @@ export async function endOrphans(base: string, probe: StartProbe = processStart(
 				continue;
 			}
 		}
-		if (await same(launch.pid, launch.start)) {
+		let pid = launch.pid;
+		let ours = typeof pid === "number" && pid > 1
+			&& (launch.start === undefined
+				? groupLeft(pid) && runsNvxOf(pid, base)
+				: await same(pid, launch.start));
+		if (ours) {
 			try {
-				process.kill(-(launch.pid as number), "SIGKILL");
+				process.kill(-(pid as number), "SIGKILL");
 			} catch { /* Gone already. */ }
+			for (let until = Date.now() + endedWithinMs; groupLeft(pid as number);) {
+				if (Date.now() >= until) break;
+				await new Promise(resolve => setTimeout(resolve, 50));
+			}
+			if (groupLeft(pid as number)) {
+				left.push({
+					record: join(folder, name),
+					pid: pid as number,
+					...typeof launch.start === "string" ? { start: launch.start } : {},
+					...launch.kind === "build" || launch.kind === "planner" ? { kind: launch.kind } : {},
+					...typeof launch.memoryMib === "number" && launch.memoryMib > 0
+						? { memoryMib: launch.memoryMib }
+						: {},
+					...typeof launch.run === "string" ? { run: launch.run } : {},
+				});
+				continue;
+			}
 		}
 		if (typeof launch.run === "string" && RUN_FOLDER.test(basename(launch.run))) {
 			removeRunFolder(launch.run);
 		}
 		rmSync(join(folder, name), { recursive: true, force: true });
 	}
+	return left;
+}
+
+/** How often a microVM `endOrphans` couldn't end is looked at again, to give its room back. */
+const ORPHAN_CHECK_MS = 10_000;
+
+/**
+ * Holds the room of each microVM `endOrphans` couldn't end in `pool`, by what it was let in as (else
+ * a build of the size one boots with now), until a look every `everyMs` finds it gone, when its
+ * record and run folder go too. Returns a function that stops looking.
+ */
+export function holdOrphans(
+	orphans: Orphan[],
+	pool: Pick<ResourcePool, "hold" | "applied">,
+	probe: StartProbe = processStart(),
+	everyMs = ORPHAN_CHECK_MS,
+) {
+	if (!orphans.length) return () => {};
+	let held = orphans.map(orphan => {
+		let kind = orphan.kind ?? "build";
+		let memoryMib = orphan.memoryMib ?? pool.applied().sizes?.[kind].memoryMib ?? 0;
+		return { orphan, release: pool.hold(kind, memoryMib) };
+	});
+	let looking = false;
+	let timer = setInterval(async () => {
+		if (looking) return;
+		looking = true;
+		let still: typeof held = [];
+		for (let entry of held) {
+			let { orphan } = entry;
+			let there = groupLeft(orphan.pid) && (orphan.start === undefined
+				|| (await probe(orphan.pid).catch(() => undefined))?.id === orphan.start);
+			if (there) {
+				still.push(entry);
+				continue;
+			}
+			entry.release();
+			if (orphan.run && RUN_FOLDER.test(basename(orphan.run))) removeRunFolder(orphan.run);
+			rmSync(orphan.record, { recursive: true, force: true });
+		}
+		held = still;
+		looking = false;
+		if (!held.length) clearInterval(timer);
+	}, everyMs);
+	timer.unref?.();
+	return () => clearInterval(timer);
 }
 
 /** What `nvx sandbox run` calls the folder it keeps in the temporary directory for one run. */
@@ -695,7 +813,13 @@ export function startVm(
 		current = attempt;
 		if (child.pid) {
 			let pid = child.pid;
-			record = { pid, owner: process.pid, ...spec.disk ? { disk: spec.disk } : {} };
+			record = {
+				pid,
+				owner: process.pid,
+				memoryMib: spec.memoryMib,
+				...options.kind ? { kind: options.kind } : {},
+				...spec.disk ? { disk: spec.disk } : {},
+			};
 			save(attempt, {});
 			// What identifies it and this process, so a later connector ends only this process.
 			let probe = processStart();
@@ -1219,7 +1343,8 @@ export async function createSandbox(options: SandboxOptions): Promise<Sandbox> {
 	mkdirSync(directory, { recursive: true, mode: 0o700 });
 	// The state directory keeps what guests may write from the host's other users.
 	chmodSync(directory, statSync(directory).mode & 0o700);
-	await endOrphans(directory);
+	// What a connector that died left and couldn't be ended keeps its room until it is gone.
+	let stopHolding = holdOrphans(await endOrphans(directory), options.pool);
 	await sweepRunFolders(directory);
 	// Before anything is started that would have to be stopped again were it to fail.
 	let bridge = await guestBridge(directory);
@@ -1257,6 +1382,7 @@ export async function createSandbox(options: SandboxOptions): Promise<Sandbox> {
 		await images.ready();
 		if (options.prune !== false) await pruneImages(directory, images.keys());
 	} catch (error) {
+		stopHolding();
 		await proxy.close();
 		await aiRelay.close();
 		throw error;
@@ -1293,7 +1419,7 @@ export async function createSandbox(options: SandboxOptions): Promise<Sandbox> {
 						setup,
 						directory,
 						launch.stdin,
-						{ ...vm, ...pool.join ? { pool: pool.join } : {} },
+						{ ...vm, ...pool.join ? { pool: pool.join } : {}, kind: launch.kind },
 					);
 				} catch (error) {
 					admission.ended();
@@ -1347,6 +1473,7 @@ export async function createSandbox(options: SandboxOptions): Promise<Sandbox> {
 			if (allowed && !hosts.includes(allowed)) hosts.push(allowed);
 		},
 		close: async () => {
+			stopHolding();
 			await proxy.close();
 			await aiRelay.close();
 		},
