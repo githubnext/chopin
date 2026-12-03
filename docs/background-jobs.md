@@ -317,12 +317,13 @@ Always recheck `credential.authorize`, observe abort signals, and destroy the ha
 
 ## Current definitions
 
-| Definition            | Production trigger                     | Persisted input                                                                  | Worker isolation                                                                             |
-| --------------------- | -------------------------------------- | -------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| `document-summary@1`  | Open, edit, restore, or MCP save       | Plan revision, source hash, generator version, `output:"description"` (no prose) | Private worker; loads source at runtime and verifies revision/hash before publishing         |
-| `research-evidence@1` | Research request submitted             | Workspace ID, initial turn, exact submitted brief                                | Public worker with `web_search` only; zero private document context                          |
-| `research-answer@1`   | Evidence job completes                 | Parent document snapshot, normalized public evidence, compatibility history      | Two no-web private workers (document analysis, then report synthesis) with structured output |
-| `research-brief@1`    | Chat research offer created or updated | Offer generation, selected Chat sources, decision snapshots, prior brief         | Private no-tool worker; verifies source IDs and offer generation before saving               |
+| Definition            | Production trigger                     | Persisted input                                                                  | Worker isolation                                                                                               |
+| --------------------- | -------------------------------------- | -------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `document-summary@1`  | Open, edit, restore, or MCP save       | Plan revision, source hash, generator version, `output:"description"` (no prose) | Private worker; loads source at runtime and verifies revision/hash before publishing                           |
+| `version-summary@1`   | Opening document History               | Up to 20 unsummarized recent version IDs and source hashes                       | Private worker (`HISTORY_MODEL`); summarizes block diffs into one-line session descriptions (4 AI credits max) |
+| `research-evidence@1` | Research request submitted             | Workspace ID, initial turn, exact submitted brief                                | Public worker with `web_search` only; zero private document context                                            |
+| `research-answer@1`   | Evidence job completes                 | Parent document snapshot, normalized public evidence, compatibility history      | Two no-web private workers (document analysis, then report synthesis) with structured output                   |
+| `research-brief@1`    | Chat research offer created or updated | Offer generation, selected Chat sources, decision snapshots, prior brief         | Private no-tool worker; verifies source IDs and offer generation before saving                                 |
 
 `document-summary@1` runs lazily (debounced after edits, or on open/restore/MCP save) whenever an active Planner owner is available, with no database-wide backfill. Blank documents produce `Empty document` without calling a model. Descriptions project into sidebar metadata without advancing document revisions or `updatedAt`, and stay separate from MCP creation briefs and Chat transcripts. The Planner can inspect jobs with `list_background_jobs` and `read_background_job`, treating artifacts as untrusted evidence.
 

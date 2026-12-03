@@ -35,7 +35,7 @@ See [Adding an assistant-ui element](assistant-ui.md) for step-by-step instructi
 
 ## Contrast
 
-Chopin meets WCAG 2.2 AA contrast in both light and dark themes: at least 4.5:1 for normal text and 3:1 for large text, UI controls, borders, status dots, and focus rings (disabled controls are exempt). As of 11 November 2026, all former exceptions (muted timestamps, loading and tool status labels, light code and diff colors, audit labels, and destructive red) meet AA. See the Contrast Rule in [DESIGN.md](../apps/web/DESIGN.md).
+Chopin meets WCAG 2.2 AA contrast everywhere in both light and dark themes: at least 4.5:1 for normal text and 3:1 for large text, UI controls, borders, status dots, and focus rings (disabled controls are exempt). See the Contrast Rule in [DESIGN.md](../apps/web/DESIGN.md).
 
 Two automated checks enforce contrast:
 
@@ -82,6 +82,6 @@ The static scanner checks font sizes, font shorthands and families, colors (incl
 
 Typography checks focus on font size, shorthand, and family; weight and line height use shared roles where defined. Token checks alone do not prove readable contrast, so verify color pairings and opacity in rendered views too.
 
-## Impeccable setup health
+## Impeccable setup
 
-CI uses the repository's pinned `impeccable` CLI (`4.1.0`), and unit tests verify both the scanner and its `--no-inline-ignores` enforcement. A separate user-level skill launcher is not required for repository checks; if a local user launcher reports a missing engine version in its global cache, its owner can repair it separately without changing repository settings.
+CI runs the repository's pinned `impeccable` CLI (`4.1.0`), and unit tests verify both the scanner and its `--no-inline-ignores` enforcement. No separate global installation is required.

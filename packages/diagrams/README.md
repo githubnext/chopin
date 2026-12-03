@@ -1,9 +1,6 @@
 # `@chopin/diagrams`
 
-SeeCode-derived diagram rendering for resolved, declarative specifications. `renderDiagram(input)`
-returns either a deterministic SVG fragment, geometry, motion and graph metadata, or structured
-problems. It does not load files, fetch URLs, or create an SVG element. The React adapter wraps and
-scopes the fragment for the browser.
+Declarative diagram renderer for Chopin documents, derived from SeeCode. `renderDiagram(input)` validates a JSON specification and returns either a deterministic SVG fragment with geometry/motion metadata or structured errors—performing no file I/O, network requests, or DOM mutation. `@chopin/diagrams/react` wraps the output for browser viewing.
 
 ```ts
 import { renderDiagram } from "@chopin/diagrams";

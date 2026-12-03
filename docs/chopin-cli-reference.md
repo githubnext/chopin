@@ -1,6 +1,6 @@
 # chopin CLI reference
 
-Reference details for [Use your own machine with Chopin](chopin-cli.md).
+Reference for the `chopin` CLI's server URL rules, local files, versioned installs, background services, and `chopin status --json` output. For setup and everyday use, see [Use your own machine with Chopin](chopin-cli.md).
 
 ## Which server chopin uses
 
@@ -95,8 +95,8 @@ If a newer version of `chopin` installed the current service, `chopin service in
 | OS      | Service definition                                                          | Behavior                                                                                                                            |
 | ------- | --------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
 | Linux   | `~/.config/systemd/user/chopin.service` (under `$XDG_CONFIG_HOME` when set) | Restarts automatically after any exit. On stop, gives the connector 90 seconds to report running jobs as stopped.                   |
-| macOS   | `~/Library/LaunchAgents/com.github.chopin.plist`                            | Stays running while you are signed in. If installed over SSH with no active desktop session, it starts at next sign-in.             |
 | Windows | Task `\chopin-<your user name>` in Task Scheduler's root folder             | Starts at sign-in, restarts one minute after a failure, and has no execution time limit. `PATH` entries containing `%` are omitted. |
+| macOS   | `~/Library/LaunchAgents/com.github.chopin.plist`                            | Unsupported for NVX microVMs (`service install` refuses on macOS; `service uninstall` can still clean up a legacy LaunchAgent).     |
 
 On Linux, `chopin service uninstall` leaves systemd user lingering enabled. Turn it off with `sudo loginctl disable-linger "$(id -un)"` if nothing else needs background user services after logout.
 

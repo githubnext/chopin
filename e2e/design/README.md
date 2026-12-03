@@ -1,26 +1,14 @@
 # Rendered design checks
 
-`bun run design:browser` builds and runs a disposable Linux amd64 container with
-Bun 1.4.5 and a digest-pinned Playwright 1.62.1 Noble image. It installs from the
-frozen lockfile, starts the real `/design-audit` development route and runs Chromium.
-Docker is required. No database, GitHub login, API key, host port or paid agent is used.
-This is an optional visual review command. Screenshot differences and exact
-contrast-report baselines do not block PRs while Chopin's interface is evolving.
+This suite tests Chopin's rendered web UI on the development `/design-audit` route using Playwright and Chromium—with no database, GitHub login, API key, or paid model calls.
 
-The required **e2e** CI job instead runs `bun run design:behavior` with its already
-installed Chromium, without building a design container. This runs 118 checks across
-both widths for keyboard navigation, focus, form errors, reduced motion, text
-reflow, usable scrolling, WCAG AA contrast and the geometry of copied assistant-ui elements (their
-pixels against their own Tailwind classes, under a fine and a forced coarse pointer;
-see [Adding an assistant-ui element](../../docs/assistant-ui.md)). It performs no
-screenshot comparisons or axe scans.
-Static token and design-record checks remain required through `bun run ci`.
+## Required vs. optional checks
 
-For local behaviour checks, run `bun run design:behavior`. `bun run design:test`
-includes visual comparisons using your installed Chromium
-and Vite on port 5422 (`DESIGN_PORT=5423` changes it). It refuses to reuse an existing
-server. Host screenshots and contrast detection are **not** canonical baselines; use the Linux command for
-visual comparisons and updates.
+- **Required in CI (`bun run design:behavior`):** Runs the 14 behavioral and contrast specs listed in [`behavior.config.ts`](behavior.config.ts) across desktop (1440 × 1000) and mobile (390 × 844) widths. They check keyboard navigation, focus, form errors, reduced motion, text reflow, scrolling, WCAG 2.2 AA contrast, and copied assistant-ui element geometry (see [Adding an assistant-ui element](../../docs/assistant-ui.md)), with no screenshot diffs or axe scans.
+- **Optional visual review (`bun run design:browser`):** Builds and runs a disposable Linux amd64 container (Bun 1.4.5 + digest-pinned Playwright 1.62.1 Noble) for deterministic screenshot diffs and axe accessibility scans. Requires Docker.
+- **Local visual run (`bun run design:test`):** Runs visual checks against your host Chromium and Vite on port 5422 (`DESIGN_PORT` overrides it). Host screenshots are **not** canonical baselines; always use `bun run design:browser` to compare or update baselines.
+
+Static token and design-record checks remain required via `bun run ci`.
 
 ## Coverage
 
@@ -69,8 +57,4 @@ The optional visual suite runs 38 interface checks across the two viewport sizes
 
 ## Contrast
 
-Chopin meets WCAG 2.2 AA everywhere, in light and dark (the Contrast Rule in `apps/web/DESIGN.md`, decided on 11 November 2026; until then the Delete red, quiet timestamps and metadata, loading and tool status, the pierre-light code palette and the audit-page labels were recorded exceptions).
-
-[`contrast.e2e.ts`](contrast.e2e.ts), part of `bun run design:behavior`, holds it. [`contrast.ts`](contrast.ts) walks every visible text node, generated text and placeholder, and every icon in a control, status icon, field, composer and checkbox edge, status dot and focus ring (each control focused as a keyboard would), and measures each against the colour actually composited behind it: the ancestors' backgrounds and every group's opacity, through shadow roots. It fails any pair below 4.5:1 for text, 3:1 for large text and non-text parts, except disabled controls. Dark is the dark theme as the default System choice draws it when the system turns dark while the page is open (`drawTheme` in [`fixture.ts`](fixture.ts)).
-
-The optional visual suite's axe scans expect no findings: there are no approved contrast records any more.
+Chopin enforces WCAG 2.2 AA contrast everywhere in both light and dark themes (see the Contrast Rule in `apps/web/DESIGN.md`). [`contrast.e2e.ts`](contrast.e2e.ts) (run by `bun run design:behavior`) walks every visible text node, icon, control edge, status dot, and keyboard focus ring through shadow roots and ancestor opacity, failing any non-disabled pair below 4.5:1 for normal text or 3:1 for large text and UI elements. Visual-suite axe scans also expect zero contrast findings.
