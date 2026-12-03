@@ -89,7 +89,7 @@ import { under } from "./fair-share";
 import type { Caps } from "./fair-share";
 import { launchRepository, withRepositoryReader } from "./launch-reader";
 import { checkedNeeds, lacking, poolNeeds } from "./needs";
-import { PoolQueue } from "./pool-queue";
+import { plannerItem, PoolQueue } from "./pool-queue";
 import type { PoolItem } from "./pool-queue";
 import { launchGitHubToken, machineGitHubToken } from "./machine-github";
 import type { Admitted, GitHubIdentity, LaunchRun, PlannerHolder } from "./machine-github";
@@ -416,6 +416,11 @@ export const MAX_INVESTIGATION_IMAGES = 3;
  * it: it is open in Chopin, its Planner waits on a question, or either was so within this long.
  */
 export const PLANNER_IDLE_MS = 30 * 60_000;
+/**
+ * How long a Planner the pool placed must have been idle (no turn running, no question it waits
+ * on) before it gives its room to work waiting for a pool machine.
+ */
+export const POOL_PLANNER_YIELD_MS = 5 * 60_000;
 /**
  * How long a check that a shared machine's owner can push to a document's repository holds: a
  * pass for this long, a refusal for a minute, before Default machine asks GitHub again.
@@ -1179,6 +1184,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			// A machine that drains takes no Planner, and keeps one only while it is busy there.
 			&& (!value.about?.draining || drainingKeeps(machineId, channel.id))
 			&& (value.owner === user || finishes
+				|| isPool(value) && poolQueue.machineOf(plannerItem(channel.id)) === machineId
+					&& poolRunsPlanner(machineId, channel)
 				|| !!value.shared && !!value.about?.guests
 					&& !!reach.get(reachKey(machineId, channel.repositoryId))?.ok)
 		);
@@ -1240,10 +1247,74 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let teammates = connections.machine(kept)[0]?.owner !== channel.createdBy;
 			if (!teammates || !own || options.attachments?.()?.holding(channel.id)) return kept;
 		}
-		let next = favoritePlannerMachine(channel) ?? own ?? sharedPlannerMachine(channel);
+		// A creator who favors the pool, or has no machine that can run it, has it on the pool.
+		let favorsPool = connections.favorite(channel.createdBy) === POOL_CHOICE;
+		let next = favorsPool
+			? poolPlannerMachine(channel, channel.createdBy)
+			: favoritePlannerMachine(channel) ?? own ?? sharedPlannerMachine(channel)
+				?? poolPlannerMachine(channel, channel.createdBy);
 		if (next) defaults.set(channel.id, next);
 		else defaults.delete(channel.id);
 		return next;
+	}
+	/**
+	 * Whether a document's Planner runs on the pool for `userId`: they chose the pool for it, and
+	 * their choice places it; or it is in use on Default machine and its creator favors the pool, or
+	 * has no machine, of their own or a teammate's, that can run it.
+	 */
+	function wantsPoolPlanner(channel: ChannelRecord, userId: string) {
+		if (channel.archivedAt || channel.parentChannelId) return false;
+		let chosen = connections.chosen(channel.id, userId);
+		if (chosen) return chosen === POOL_CHOICE && placesPlanner(channel, userId);
+		if (userId !== channel.createdBy || !inUse.has(channel.id) || placesElsewhere(channel)) {
+			return false;
+		}
+		return connections.favorite(userId) === POOL_CHOICE
+			|| !favoritePlannerMachine(channel) && !ownPlannerMachine(channel)
+				&& !sharedPlannerMachine(channel);
+	}
+	/** Why a Planner stopped on a pool machine that was lost. */
+	const poolLostReason =
+		"The pool machine running this document's Planner stopped; another takes it.";
+	/**
+	 * Since when each Planner the pool placed has been idle (no turn running, no question it waits
+	 * on), by pool item, so one idle `POOL_PLANNER_YIELD_MS` may give its room to what waits.
+	 */
+	let poolIdle = new Map<string, number>();
+	/**
+	 * The pool machine running a document's Planner for `userId`, its requester: the one the pool
+	 * admitted it to, while it can run it there. Otherwise it waits in the pool's line, asked for
+	 * now, where there are pool machines, for the next pool machine with room, and none runs it yet.
+	 */
+	function poolPlannerMachine(channel: ChannelRecord, userId: string): string | undefined {
+		let id = plannerItem(channel.id);
+		let machineId = poolQueue.machineOf(id);
+		if (machineId && poolRunsPlanner(machineId, channel)) return machineId;
+		if (machineId) poolQueue.release(id);
+		if (!connections.pooled().length) return undefined;
+		poolQueue.enqueue({
+			id,
+			kind: "planner",
+			userId,
+			documentId: channel.id,
+			repositoryId: channel.repositoryId,
+			at: auth.clock().getTime(),
+			needs: needsOnPool(channel.needs),
+		});
+		connections.wakePool();
+		return undefined;
+	}
+	/**
+	 * Whether a pool machine can run a document's Planner the pool admitted to it: connected, able
+	 * to run Planners, taking guest launches (or draining, while it keeps a busy one), and with every
+	 * capability the document needs.
+	 */
+	function poolRunsPlanner(machineId: string, channel: ChannelRecord) {
+		return connections.machine(machineId).some(value =>
+			isPool(value) && runsPlanners(value) && !!value.about?.guests
+			&& (!value.about.draining || drainingKeeps(machineId, channel.id))
+			&& !lacking(value.about.capabilities, needsOnPool(channel.needs)).length
+		);
 	}
 	/**
 	 * What GitHub last said of `key`'s push check (the repository as it names it, when they can),
@@ -1441,8 +1512,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/** The machine that runs a document's Planner for `userId`: the one they chose, else Default's. */
 	function plannerMachine(channel: ChannelRecord, userId: string) {
 		if (!placesPlanner(channel, userId)) return undefined;
-		return connections.chosen(channel.id, userId)
-			?? (userId === channel.createdBy ? defaultMachine(channel) : undefined);
+		let chosen = connections.chosen(channel.id, userId);
+		// The pool, chosen, runs it on whichever pool machine admitted it.
+		if (chosen === POOL_CHOICE) {
+			let machineId = poolPlannerMachine(channel, userId);
+			if (machineId) defaults.set(channel.id, machineId);
+			return machineId;
+		}
+		return chosen ?? (userId === channel.createdBy ? defaultMachine(channel) : undefined);
 	}
 	/**
 	 * The documents whose Planner waits on a machine because a cap holds its person back there, by
@@ -1527,6 +1604,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						&& holder.machineId !== connection.machineId)
 			) continue;
 			await add(channel, channel.createdBy);
+		}
+		// A pool machine runs the Planners the pool admitted to it, for whoever placed each.
+		for (let item of isPool(connection) ? poolQueue.admittedTo(connection.machineId) : []) {
+			if (item.kind !== "planner") continue;
+			let channel = await auth.storage.channels.get(item.documentId);
+			if (!channel || plannerMachine(channel, item.userId) !== connection.machineId) continue;
+			let holder = options.attachments?.()?.holding(item.documentId);
+			if (holder && (holder.userId !== item.userId || holder.machineId !== connection.machineId)) {
+				continue;
+			}
+			await add(channel, item.userId);
 		}
 		for (let documentId of options.attachments?.()?.parkedForMachine(connection.machineId) ?? []) {
 			if (seen.has(documentId)) continue;
@@ -1933,22 +2021,76 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * the pool's lock, each bound to it in storage before the next is admitted: a build or an
 	 * investigation moves from the pool to this connection. What no longer waits is let go.
 	 */
-	async function admitPool(connection: Connection) {
-		if (!isPool(connection) || !takesGuests(connection)) return;
+	async function admitPool(connection: Connection): Promise<boolean> {
+		if (!isPool(connection) || !takesGuests(connection)) return false;
+		let admitted = false;
 		await connections.locked("pool", async () => {
 			await settlePool();
-			for (
-				let item = poolQueue.admit(connection.machineId);
-				item;
-				item = poolQueue.admit(connection.machineId)
-			) {
-				if (!await bindPool(item, connection)) poolQueue.release(item.id);
-			}
+			let admitAll = async () => {
+				for (
+					let item = poolQueue.admit(connection.machineId);
+					item;
+					item = poolQueue.admit(connection.machineId)
+				) {
+					if (await bindPool(item, connection)) admitted = true;
+					else poolQueue.release(item.id);
+				}
+			};
+			await admitAll();
+			// What still waits may take the room of a Planner idle here long enough (G1).
+			if (await yieldIdlePlanner(connection)) await admitAll();
 		});
+		return admitted;
+	}
+	/**
+	 * Stop one Planner the pool placed on this machine that has been idle `POOL_PLANNER_YIELD_MS`,
+	 * when its room is what the oldest item waiting that this machine could otherwise take needs:
+	 * without it, idle Planners would fill the pool and work waiting behind them never run. Its
+	 * placement goes, so it no longer counts against its person's cap; it is placed again, on any
+	 * pool machine with room, when it is next used, and resumes from its session store.
+	 */
+	async function yieldIdlePlanner(connection: Connection) {
+		let machineId = connection.machineId;
+		let now = auth.clock().getTime();
+		let here = poolQueue.admittedTo(machineId);
+		let idle = here.filter(item =>
+			item.kind === "planner" && now - (poolIdle.get(item.id) ?? now) >= POOL_PLANNER_YIELD_MS
+		);
+		if (!idle.length) return false;
+		let has = connection.about?.capabilities;
+		let waiting = poolQueue.waiting().find(item =>
+			!lacking(has, item.needs).length && !poolRoom(machineId, item, here)
+		);
+		let yielded = waiting
+			&& idle.find(item =>
+				poolRoom(machineId, waiting, here.filter(value => value.id !== item.id))
+			);
+		if (!yielded) return false;
+		poolQueue.release(yielded.id);
+		poolIdle.delete(yielded.id);
+		if (defaults.get(yielded.documentId) === machineId) defaults.delete(yielded.documentId);
+		await stopPlanners(
+			machineId,
+			label =>
+				`Nobody used this document's Planner for a while, so ${label} let someone else's work `
+				+ "run in its place. It starts again on the pool the next time it's used.",
+			documentId => documentId !== yielded.documentId,
+			yielded.documentId,
+		);
+		return true;
 	}
 	/** Bind an item the pool admitted to a pool machine's connection; false when it no longer waits. */
 	async function bindPool(item: PoolItem, connection: Connection): Promise<boolean> {
-		if (item.kind === "planner") return false;
+		if (item.kind === "planner") {
+			let channel = await auth.storage.channels.get(item.documentId);
+			if (!channel || !wantsPoolPlanner(channel, item.userId)) return false;
+			// Placed here, before the machine's next Planner poll asks for it.
+			defaults.set(channel.id, connection.machineId);
+			poolIdle.delete(item.id);
+			connections.wakeMachine(connection.machineId);
+			options.plannerStatus?.(channel.id);
+			return true;
+		}
 		let investigation = await service.store.get(item.id);
 		if (investigation) {
 			let placed = false;
@@ -1969,7 +2111,20 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	async function settlePool() {
 		for (let item of [...poolQueue.admitted(), ...poolQueue.waiting()]) {
-			if (item.kind === "planner") continue;
+			if (item.kind === "planner") {
+				let channel = await auth.storage.channels.get(item.documentId);
+				if (!channel || !wantsPoolPlanner(channel, item.userId)) {
+					poolQueue.release(item.id);
+					poolIdle.delete(item.id);
+				} else if (poolQueue.machineOf(item.id) !== undefined) {
+					// Since when it has neither replied nor waited on a question.
+					let attached = options.attachments?.();
+					if (attached?.busy(item.documentId) || attached?.waiting(item.documentId)) {
+						poolIdle.delete(item.id);
+					} else if (!poolIdle.has(item.id)) poolIdle.set(item.id, auth.clock().getTime());
+				}
+				continue;
+			}
 			let waits = poolQueue.machineOf(item.id) === undefined;
 			let investigation = await service.store.get(item.id);
 			let live = investigation
@@ -1989,7 +2144,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function poolMachineLost(machineId: string) {
 		await connections.locked("pool", async () => {
 			for (let item of poolQueue.machineLost(machineId)) {
-				if (item.kind === "planner") continue;
+				if (item.kind === "planner") {
+					// Its placement goes, and the hold of its link there with it, so the machine that
+					// takes it next can attach; it waits again in the pool's line, at its place.
+					if (defaults.get(item.documentId) === machineId) defaults.delete(item.documentId);
+					await options.attachments?.()?.stopMachine(item.documentId, machineId, poolLostReason);
+					poolIdle.delete(item.id);
+					let channel = await auth.storage.channels.get(item.documentId);
+					if (channel && wantsPoolPlanner(channel, item.userId)) poolQueue.enqueue(item);
+					continue;
+				}
 				let investigation = await service.store.get(item.id);
 				let requeued = false;
 				if (investigation) {
@@ -3385,7 +3549,21 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// The star shows only once the favorite is known; the list itself never waits on it.
 		await readChoices().catch(() => {});
 		let favorite = connections.choicesRead ? connections.favorite(session.user.id) : undefined;
+		let pool = await auth.storage.machines.pool();
 		return json({
+			// The server's pool, which every admitted person may use: how big it is, and what of the
+			// viewer's own runs or waits there.
+			...pool.length
+				? {
+					pool: {
+						label: POOL_LOGIN,
+						machines: pool.length,
+						connected: pool.filter(machine => connections.machine(machine.id).length).length,
+						favorite: favorite === POOL_CHOICE,
+						work: await poolWorkOf(session.user.id),
+					},
+				}
+				: {},
 			machines: [
 				...await Promise.all(machines.map(async machine => ({
 					id: machine.id,
@@ -3727,7 +3905,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// Replacing the favorite needs the stored one known first.
 		await readChoices();
 		let own = (await auth.machines.list(userId)).some(machine => machine.id === params.id);
-		let listed = own || (favorite
+		// The pool, `POOL_CHOICE`, may be anyone's favorite while it has machines.
+		let pool = params.id === POOL_CHOICE
+			&& (!favorite || (await auth.storage.machines.pool()).length > 0);
+		let listed = own || pool || (favorite
 			? (await listedTo(
 				session,
 				(await sharedByOthers(userId)).filter(machine => machine.id === params.id),
@@ -3896,6 +4077,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			choice: chosen ?? null,
 			/** What a machine must have to take a teammate's or pool launch of the document. */
 			needs: channel.needs ?? [],
+			/**
+			 * The pool, which takes the document's work for someone with no machine of their own, or
+			 * who chose it: how many of its machines have what the document needs, and how many of
+			 * those are connected now. Null where there is no pool, or none of its machines would do.
+			 */
+			pool: await poolShown(channel),
 			/** The caller's favorite machine, theirs or a teammate's, which Automatic prefers where it serves the repository. */
 			favorite: favorite ?? null,
 			planner: plannerState(userId, channel, serving),
@@ -3904,7 +4091,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			...(userId !== channel.createdBy && connections.chosen(documentId, channel.createdBy)
 				? { creatorDecides: true as const }
 				: {}),
-			automatic: automaticId
+			// Automatic is the pool for someone who favors it, or has no machine that takes the work.
+			automatic: (favorite === POOL_CHOICE || !automaticId) && await poolShown(channel)
+				? { id: POOL_CHOICE, label: POOL_LOGIN, favorite: favorite === POOL_CHOICE }
+				: automaticId
 				? { id: automaticId, label: label(automaticId), favorite: automaticId === favorite }
 				: null,
 			machines: [
@@ -3935,6 +4125,50 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					runsPlanners: capable(machine.id),
 				}))),
 			],
+		};
+	}
+	/**
+	 * What of `userId`'s runs or waits on the pool, as the Machines page shows it: each launch's
+	 * document, what it is, and its place in the pool's line while it waits.
+	 */
+	async function poolWorkOf(userId: string): Promise<MachineWork[]> {
+		let found: MachineWork[] = [];
+		let login = (await auth.storage.users.get(userId))?.login ?? null;
+		for (let item of [...poolQueue.admitted(), ...poolQueue.waiting()]) {
+			if (item.userId !== userId) continue;
+			let channel = await auth.storage.channels.get(item.documentId);
+			if (!channel) continue;
+			let position = poolQueue.position(item.id);
+			found.push({
+				kind: item.kind === "planner"
+					? "planner"
+					: await service.store.get(item.id)
+					? "investigation"
+					: "build",
+				id: item.id,
+				login,
+				document: {
+					id: channel.id,
+					title: channel.title,
+					url: await documentUrl(channel, auth.storage.channels),
+				},
+				...(position ? { waiting: position } : {}),
+			});
+		}
+		return found;
+	}
+	/** The pool as a document's machine menu shows it: its machines that would do, connected or not. */
+	async function poolShown(channel: ChannelRecord) {
+		let needs = needsOnPool(channel.needs);
+		let capable = (await auth.storage.machines.pool()).filter(machine =>
+			!lacking(machine.capabilities, needs).length
+		);
+		if (!capable.length) return null;
+		return {
+			label: POOL_LOGIN,
+			machines: capable.length,
+			connected:
+				capable.filter(machine => connections.machine(machine.id).some(takesGuests)).length,
 		};
 	}
 	/**
@@ -3997,7 +4231,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		await readChoices();
 		if (machine !== null) {
 			let current = await machineChoice(userId, channel, true);
-			if (!current.machines.some(value => value.id === machine)) {
+			if (
+				machine === POOL_CHOICE
+					? !current.pool
+					: !current.machines.some(value => value.id === machine)
+			) {
 				let owned = (await auth.machines.list(userId)).some(value => value.id === machine);
 				fail(owned ? "repository-unserved" : "not-found");
 			}
@@ -4594,7 +4832,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				// it runs. Never work, which its own poll without `planners` waits for.
 				let running = new Set(args.planners as string[]);
 				let changed = async (): Promise<PlannerControl | undefined> => {
+					// A pool machine takes what it can from the pool's line, the Planners it asks for
+					// placed as it asks.
+					await admitPool(connection);
 					let planners = await plannerDocuments(connection);
+					if (await admitPool(connection)) planners = await plannerDocuments(connection);
 					let told = toldUrls.get(connection.id) ?? new Map<string, string>();
 					toldUrls.set(connection.id, told);
 					// A document renamed since this connection was told about it is a change too.

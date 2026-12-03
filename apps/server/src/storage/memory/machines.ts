@@ -1,3 +1,4 @@
+import { POOL_CHOICE } from "@chopin/protocol/connector";
 import type { ResourceLimits, ResourcesReport } from "@chopin/protocol/connector";
 import { conflict, missing } from "../errors";
 
@@ -196,7 +197,10 @@ export class MemoryMachineStore implements MachineStore {
 			return;
 		}
 		let found = this.#machines.get(choice.machineId);
-		if (!found || found.revokedAt || machineUser(found) !== choice.userId && !found.shared) {
+		if (
+			choice.machineId !== POOL_CHOICE
+			&& (!found || found.revokedAt || machineUser(found) !== choice.userId && !found.shared)
+		) {
 			throw missing(`machine ${choice.machineId} is not the person's`);
 		}
 		if (!this.channelExists(choice.channelId)) {
@@ -217,7 +221,10 @@ export class MemoryMachineStore implements MachineStore {
 			return;
 		}
 		let found = this.#machines.get(favorite.machineId);
-		if (!found || found.revokedAt || machineUser(found) !== favorite.userId && !found.shared) {
+		if (
+			favorite.machineId !== POOL_CHOICE
+			&& (!found || found.revokedAt || machineUser(found) !== favorite.userId && !found.shared)
+		) {
 			throw missing(`machine ${favorite.machineId} is not the person's`);
 		}
 		this.#favorites.set(favorite.userId, favorite.machineId);

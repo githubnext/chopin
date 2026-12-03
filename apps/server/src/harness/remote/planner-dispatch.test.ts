@@ -7,6 +7,7 @@ import {
 } from "../../chat/provider-secrets.test-fixtures";
 import { AGENT_VERSION, LINK_CLOSE } from "@chopin/agent-link";
 import {
+	CONNECTOR_CAPABILITIES_HEADER,
 	CONNECTOR_DRAINING_HEADER,
 	CONNECTOR_GUESTS_HEADER,
 	CONNECTOR_PLANNER_COMMAND_HEADER,
@@ -212,21 +213,25 @@ async function dispatchServer(
 			version?: string;
 			/** What else it says on every request, such as its host's size. */
 			headers?: Record<string, string>;
+			/** A pool machine an operator paired, which `login` and `userId` don't own. */
+			pool?: boolean;
 		} = {},
 	) {
-		let { machine, token } = await machines.pair({
-			userId,
-			label,
-			repositories: [],
-			autoRun: false,
-			...(connector.shared ? { shared: true } : {}),
-			grant: {
-				accessToken: machineToken(login),
-				accessExpiresIn: 28_800,
-				refreshToken: `${login}-${label}-refresh`,
-				refreshExpiresIn: 15_897_600,
-			},
-		});
+		let { machine, token } = connector.pool
+			? await machines.pairPool(label)
+			: await machines.pair({
+				userId,
+				label,
+				repositories: [],
+				autoRun: false,
+				...(connector.shared ? { shared: true } : {}),
+				grant: {
+					accessToken: machineToken(login),
+					accessExpiresIn: 28_800,
+					refreshToken: `${login}-${label}-refresh`,
+					refreshExpiresIn: 15_897_600,
+				},
+			});
 		/** `chopin connect` on the machine: a connection of its own, as after a restart. */
 		async function connect() {
 			let opened = await send("/api/connector/connections", {
@@ -2925,6 +2930,73 @@ describe("a teammate's shared machine, in a document's machine menu", () => {
 		let read = await choice("viewer");
 		expect(teammate(read.machines, box.id)).toBeUndefined();
 		expect(read.machines).toEqual([]);
+	});
+});
+
+describe("the pool", () => {
+	/** Two pool machines, connected, and a document whose creator, member, has no machine. */
+	async function pooled() {
+		let dispatch = await dispatchServer();
+		let headers = { [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64" };
+		let first = await dispatch.machine("operator", "U_operator", "pool-1", {
+			bare: true,
+			pool: true,
+			headers,
+		});
+		let second = await dispatch.machine("operator", "U_operator", "pool-2", {
+			bare: true,
+			pool: true,
+			headers,
+		});
+		return { ...dispatch, first, second };
+	}
+
+	it("runs the Planner of a document whose creator has no machine on one pool machine at a time", async () => {
+		let { first, second, visit, channel, url, runtime } = await pooled();
+		await visit();
+		let asked = [await first.poll([]), await second.poll([])];
+		// Exactly one pool machine was given it: whichever polled first.
+		expect(asked).toEqual([{ kind: "planners", planners: [{ id: channel.id, url }] }, {
+			waiting: true,
+		}]);
+		expect((await runtime.plannerStarting(channel.id))?.machineId).toBe(first.id);
+		// The other is never told to run it while the first can.
+		expect(await second.poll([])).toEqual({ waiting: true });
+	});
+
+	it("moves a Planner to another pool machine once its machine is lost", async () => {
+		let { first, second, visit, channel, url, runtime } = await pooled();
+		await visit();
+		expect(await first.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
+		await first.disconnect();
+		for (let tries = 0; tries < 50; tries++) {
+			if ((await runtime.plannerStarting(channel.id))?.machineId === second.id) break;
+			await second.poll([], 50);
+		}
+		expect(await second.poll([], 300)).toMatchObject({
+			kind: "planners",
+			planners: [{ id: channel.id, url }],
+		});
+	});
+
+	it("runs one Planner of a person's at a time on the pool", async () => {
+		let { first, second, visit, channel, storage, url } = await pooled();
+		let notes = await storage.channels.create({
+			id: crypto.randomUUID(),
+			repositoryId: channel.repositoryId,
+			repositoryOwner: channel.repositoryOwner,
+			repositoryName: channel.repositoryName,
+			title: "Notes document",
+			createdBy: "U_member",
+			now: new Date(),
+		});
+		await visit();
+		await visit(notes.id);
+		let asked = [await first.poll([]), await second.poll([])];
+		// member's cap is one Planner: the other document waits, though a machine is free.
+		expect(asked).toEqual([{ kind: "planners", planners: [{ id: channel.id, url }] }, {
+			waiting: true,
+		}]);
 	});
 });
 
