@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import {
@@ -437,14 +437,15 @@ export type ToolsAccess = {
 	 */
 	lend(folders: string[], sid: string, readOnly?: string[]): Promise<void>;
 	/**
-	 * Inspects `from` without modifying it (refusing reparse points, unroundtrippable Win32 names,
-	 * external hard links, and foreign open handles), copies file contents (main data stream only,
-	 * no hard links, no copied ACLs) into a fresh private temporary directory beside `into`, verifies
-	 * sizes and SHA-256 hashes, applies `ready\`'s inherited read-only policy and connector
-	 * ownership, verifies descriptors, and atomically renames into `into`. Throws, saying why, when
-	 * it can't.
+	 * Inspects `from` handle-relatively without modifying it (refusing reparse points,
+	 * unroundtrippable Win32 names, unexpected staging write/ACL grants, external hard links, and
+	 * foreign open handles), copies file contents (main data stream only, no hard links, no copied
+	 * ACLs) into a fresh private temporary directory beside `into`, verifies sizes and SHA-256
+	 * hashes, normalizes ownership, atomically renames into `into` while still private (retrying
+	 * transient scanner locks), unprotects `into` to inherit `ready\`'s read-only policy, and
+	 * verifies every published entry's descriptor. Throws, saying why, when it can't.
 	 */
-	publish(from: string, into: string): Promise<void>;
+	publish(from: string, into: string, agentSid?: string): Promise<void>;
 	/** Removes `path` recursively without following links, supporting extended-length `\\?\` paths. */
 	remove?(path: string): Promise<void>;
 };
@@ -651,12 +652,16 @@ async function ensureNonLinkDir(path: string) {
 
 /**
  * The tools directory each program of `recipes` runs with: one per key, so recipes with the same
- * install share one, built once and checked for all their programs. A directory is found where it
- * was built before, and checked for any program it wasn't checked for then; otherwise it is built
- * at `<root>\ready\<key>`, in place, since Windows tools keep the paths they were installed at,
- * private during the build and published read-only only after reclaim verifies every entry's own
- * descriptor and owner. One build of a key runs at a time: in this process every caller shares the
- * one under way, and across chopins on a root one holds `<root>\meta\<key>.lock`.
+ * install share one, built once and checked for all their programs. A directory is found at
+ * `<root>\ready\<key>` if it was built before, and checked for any program it wasn't checked for
+ * then; otherwise it is built inside private staging (`<root>\stage\<key>.build\out`) and
+ * published by copying verified file contents into fresh connector-owned files under
+ * `<root>\ready\<key>.tmp-*`, atomically renaming into `<root>\ready\<key>` while private,
+ * unprotecting to inherit `ready\`'s read-only policy, and verifying every published entry before
+ * writing `<root>\meta\<key>.json` (so recipes should stay relocatable or reference `{image}` in
+ * `.chopin\env.json` rather than baking `$env:npm_config_prefix`). One build of a key runs at a
+ * time: in this process every caller shares the one under way, and across chopins on a root one
+ * holds `<root>\meta\<key>.lock`.
  */
 export async function windowsToolsStore(
 	recipes: Map<string, ImageRecipe>,
@@ -881,22 +886,25 @@ async function ensureTools(
 			npm_config_audit: "false",
 			CHOPIN_BUILD: stageWork,
 		});
+		let buildAgentSid: string | undefined;
 		let result = await options.run({
 			commandLine: powershellCommand(script, systemRoot),
 			cwd: stageWork,
 			environment,
 			lend: async sid => {
+				buildAgentSid = sid;
 				await options.access.lend([stageBuild], sid, [given]);
 			},
 		});
 		if (result.code !== 0) {
 			throw new Error(`Couldn't build ${name} (exit ${result.code}):\n${lastLines(result.output)}`);
 		}
-		// Never publish the build's own files: inspect `stageOut` read-only (refusing reparse points,
-		// unroundtrippable names, external hard links, and lingering foreign handles), copy main data
-		// streams into a fresh connector-owned `ready\<key>.tmp-*`, verify sizes and SHA-256 hashes,
-		// apply `ready\`'s read-only policy, and atomically rename into `ready\<key>`.
-		await options.access.publish(stageOut, directory);
+		// Never publish the build's own files: walk `stageOut` handle-relatively without mutating
+		// staging (refusing reparse points, unroundtrippable names, unexpected staging write/ACL
+		// grants, external hard links, and lingering foreign handles), copy main data streams into a
+		// fresh private `ready\<key>.tmp-*`, verify sizes and SHA-256 hashes, atomically rename into
+		// `ready\<key>` while still private, then unprotect and verify every published entry.
+		await options.access.publish(stageOut, directory, buildAgentSid);
 		await selfContained(directory);
 		let declared = await readToolsDeclarations(directory).catch(error => {
 			throw new Error(
@@ -989,7 +997,7 @@ export async function selfContained(
 	options: { run?: Command; systemRoot?: string } = {},
 ) {
 	if (process.platform === "win32" && !options.run) {
-		let result = runWindowsAccess(command, options.systemRoot ?? defaultSystemRoot(), {
+		let result = await runWindowsAccess(command, options.systemRoot ?? defaultSystemRoot(), {
 			op: "inspect",
 			folder: directory,
 		});
@@ -997,7 +1005,7 @@ export async function selfContained(
 		return;
 	}
 	if (options.run) {
-		let result = runWindowsAccess(options.run, options.systemRoot ?? defaultSystemRoot(), {
+		let result = await runWindowsAccess(options.run, options.systemRoot ?? defaultSystemRoot(), {
 			op: "inspect",
 			folder: directory,
 		});
@@ -1033,6 +1041,7 @@ export async function selfContained(
 				if (info.nlink > 1n) {
 					let id = `${info.dev}:${info.ino}`;
 					let link = links.get(id) ?? { nlink: info.nlink, seen: 0n, path };
+					if (info.nlink > link.nlink) link.nlink = info.nlink;
 					link.seen++;
 					links.set(id, link);
 				}
@@ -1110,10 +1119,11 @@ async function copyTree(from: string, to: string) {
 
 /**
  * Removes tools directories and unfinished builds under `root` (`ready/`, `stage/`, `meta/`) that
- * no key in `keep` or `inUse` names. Acquires a per-key try-lock (`tryLockImage`) before removing
- * any key's artifacts and respects `.lock.takeover`, so pruning never races a concurrent build or
- * stale-lock takeover. Never follows reparse points at `root` or its subfolders. Reports and
- * returns any leftover paths (such as locked `.dead-*` folders) that could not be removed.
+ * no key in `keep` or `inUse` names. Acquires a per-key try-lock (`tryLock` from `file-lock.ts`)
+ * before removing any key's artifacts and respects `.lock.takeover`, so pruning never races a
+ * concurrent build or stale-lock takeover. Never follows reparse points at `root` or its
+ * subfolders. Reports and returns any leftover paths (such as locked `.dead-*` folders) that could
+ * not be removed.
  */
 export async function pruneWindowsTools(
 	root: string,
@@ -1205,43 +1215,69 @@ export async function pruneWindowsTools(
 	return remaining;
 }
 
+export type CommandResult = { status: number | null; stdout: string; stderr: string };
+
 /** Runs a Windows program and answers what it printed. */
 export type Command = (
 	program: string,
 	args: string[],
 	input?: string,
-) => { status: number | null; stdout: string; stderr: string };
+) => CommandResult | Promise<CommandResult>;
 
-const command: Command = (program, args, input) => {
-	let result = spawnSync(program, args, {
-		encoding: "utf8",
-		windowsHide: true,
-		...(input === undefined ? {} : { input }),
+const command: Command = (program, args, input) =>
+	new Promise<CommandResult>(resolve => {
+		let child = spawn(program, args, {
+			stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+			windowsHide: true,
+		});
+		let stdout = "";
+		let stderr = "";
+		child.stdout?.setEncoding("utf8");
+		child.stderr?.setEncoding("utf8");
+		child.stdout?.on("data", chunk => {
+			stdout += chunk;
+		});
+		child.stderr?.on("data", chunk => {
+			stderr += chunk;
+		});
+		let settled = false;
+		let finish = (result: CommandResult) => {
+			if (settled) return;
+			settled = true;
+			resolve(result);
+		};
+		child.once("error", error => {
+			finish({ status: null, stdout, stderr: stderr || error.message });
+		});
+		child.once("close", code => {
+			finish({ status: code, stdout, stderr });
+		});
+		if (input !== undefined && child.stdin) {
+			child.stdin.on("error", () => {});
+			child.stdin.end(input, "utf8");
+		}
 	});
-	return {
-		status: result.status,
-		stdout: result.stdout ?? "",
-		stderr: result.stderr ?? (result.error?.message ?? ""),
-	};
-};
 
 /** Request sent to the Win32 C# access helper. */
 export type WindowsAccessRequest =
 	| { op: "secure"; root: string }
 	| { op: "prepare"; directory: string }
 	| { op: "lend"; write: string[]; read: string[]; sid: string }
-	| { op: "publish"; from: string; into: string }
+	| { op: "publish"; from: string; into: string; agentSid?: string }
 	| { op: "inspect"; folder: string }
 	| { op: "remove"; path: string };
 
 /**
  * Native Win32 helper compiled inside Windows PowerShell 5.1. Every path uses the `\\?\`
  * extended-length prefix (no 260-char MAX_PATH limit, no trailing-space/dot stripping, no DOS
- * device translation), every open passes `FILE_FLAG_OPEN_REPARSE_POINT` (never follows junctions,
- * symlinks, or mount points), every ACL check inspects binary ACEs via `GetSecurityInfo` +
- * `GetAclInformation` + `GetAce` (zero localized tool output parsing), and `Publish` copies only
- * verified main-data-stream bytes from read-only staging into fresh connector-owned files under
- * `ready\<key>.tmp-*` before publishing the inherited read-only policy and atomically renaming.
+ * device translation), every open passes `FILE_FLAG_OPEN_REPARSE_POINT` / `FILE_OPEN_REPARSE_POINT`
+ * (never follows junctions, symlinks, or mount points), every ACL check inspects binary ACEs via
+ * `GetSecurityInfo` + `GetAclInformation` + `GetAce` (zero localized tool output parsing), and
+ * `Publish` walks and copies handle-relatively via `GetFileInformationByHandleEx(FileFullDirectoryInfo)`
+ * and `NtOpenFile(RootDirectory = hParent)` (keeping each verified directory handle open until its
+ * children are opened), copying only verified main-data-stream bytes into fresh connector-owned
+ * files under private `ready\<key>.tmp-*`, atomically renaming into `ready\<key>` while private
+ * (retrying transient scanner locks), then unprotecting and verifying every published entry.
  */
 const WIN32_TOOLS_CS = String.raw`
 using System;
@@ -1250,6 +1286,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Principal;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 
@@ -1264,15 +1301,22 @@ public static class ChopinWinTools {
 	const uint CREATE_NEW = 1u;
 	const uint OPEN_EXISTING = 3u;
 	const uint NO_FOLLOW = 0x02200000u; // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
-	const uint FILE_FLAG_SEQUENTIAL_SCAN = 0x08000000u;
 	const uint FILE_READ_DATA = 0x00000001u;
 	const uint FILE_READ_ATTRIBUTES = 0x00000080u;
 	const uint READ_CONTROL = 0x00020000u;
 	const uint WRITE_DAC = 0x00040000u;
 	const uint WRITE_OWNER = 0x00080000u;
+	const uint SYNCHRONIZE = 0x00100000u;
 	const uint GENERIC_READ_WRITE = 0xC0000000u;
 	const uint READ_METADATA = FILE_READ_ATTRIBUTES | READ_CONTROL;
 	const uint READ_INSPECT = FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL;
+	const uint FILE_SEQUENTIAL_ONLY = 0x00000004u;
+	const uint FILE_SYNCHRONOUS_IO_NONALERT = 0x00000020u;
+	const uint FILE_OPEN_FOR_BACKUP_INTENT = 0x00004000u;
+	const uint FILE_OPEN_REPARSE_POINT = 0x00200000u;
+	const uint NT_OPEN_DIR_OPTS = FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT | FILE_SYNCHRONOUS_IO_NONALERT;
+	const uint NT_OPEN_FILE_OPTS = NT_OPEN_DIR_OPTS | FILE_SEQUENTIAL_ONLY;
+	const int FILE_FULL_DIRECTORY_INFO = 14;
 	const uint OWNER_SECURITY_INFORMATION = 0x00000001u;
 	const uint DACL_SECURITY_INFORMATION = 0x00000004u;
 	const uint PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000u;
@@ -1280,18 +1324,25 @@ public static class ChopinWinTools {
 	const int SE_FILE_OBJECT = 1;
 	const ushort SE_DACL_PROTECTED = 0x1000;
 	const byte ACCESS_ALLOWED_ACE_TYPE = 0;
+	const byte ACCESS_DENIED_ACE_TYPE = 1;
 	const byte OBJECT_INHERIT_ACE = 0x01;
 	const byte CONTAINER_INHERIT_ACE = 0x02;
 	const byte INHERITED_ACE = 0x10;
 	const uint RIGHTS_FULL = 0x001F01FFu;
 	const uint RIGHTS_RX = 0x001200A9u;
-	const uint RIGHTS_MODIFY = 0x001301BFu;
+	// FILE_WRITE_DATA|FILE_APPEND_DATA|FILE_WRITE_EA|FILE_DELETE_CHILD|FILE_WRITE_ATTRIBUTES|
+	// DELETE|WRITE_DAC|WRITE_OWNER|GENERIC_ALL|GENERIC_WRITE
+	const uint WRITE_OR_ACL_MASK = 0x500D0156u;
 	const int ERROR_FILE_NOT_FOUND = 2;
 	const int ERROR_PATH_NOT_FOUND = 3;
 	const int ERROR_ACCESS_DENIED = 5;
 	const int ERROR_NO_MORE_FILES = 18;
 	const int ERROR_SHARING_VIOLATION = 32;
 	const int ERROR_ALREADY_EXISTS = 183;
+	const int STATUS_ACCESS_DENIED = unchecked((int)0xC0000022);
+	const int STATUS_OBJECT_NAME_NOT_FOUND = unchecked((int)0xC0000034);
+	const int STATUS_SHARING_VIOLATION = unchecked((int)0xC0000043);
+	const int STATUS_DELETE_PENDING = unchecked((int)0xC0000056);
 	const int FIND_FIRST_EX_LARGE_FETCH = 2;
 	static readonly IntPtr INVALID_HANDLE = new IntPtr(-1);
 
@@ -1361,11 +1412,31 @@ public static class ChopinWinTools {
 		public IntPtr Information;
 	}
 
+	[StructLayout(LayoutKind.Sequential)]
+	struct UNICODE_STRING {
+		public ushort Length;
+		public ushort MaximumLength;
+		public IntPtr Buffer;
+	}
+
+	[StructLayout(LayoutKind.Sequential)]
+	struct OBJECT_ATTRIBUTES {
+		public int Length;
+		public IntPtr RootDirectory;
+		public IntPtr ObjectName;
+		public uint Attributes;
+		public IntPtr SecurityDescriptor;
+		public IntPtr SecurityQualityOfService;
+	}
+
 	[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
 	static extern IntPtr CreateFileW(string path, uint access, uint share, IntPtr sa, uint disp, uint flags, IntPtr tmpl);
 
 	[DllImport("kernel32.dll", SetLastError = true)]
 	static extern bool GetFileInformationByHandle(IntPtr h, out BY_HANDLE_FILE_INFORMATION info);
+
+	[DllImport("kernel32.dll", SetLastError = true)]
+	static extern bool GetFileInformationByHandleEx(IntPtr h, int infoClass, IntPtr buf, uint bufLen);
 
 	[DllImport("kernel32.dll", SetLastError = true)]
 	static extern bool ReadFile(IntPtr h, byte[] buf, uint toRead, out uint read, IntPtr overlapped);
@@ -1411,6 +1482,9 @@ public static class ChopinWinTools {
 
 	[DllImport("ntdll.dll")]
 	static extern int NtQueryInformationFile(IntPtr h, out IO_STATUS_BLOCK iosb, IntPtr info, uint len, int infoClass);
+
+	[DllImport("ntdll.dll")]
+	static extern int NtOpenFile(out IntPtr fileHandle, uint desiredAccess, ref OBJECT_ATTRIBUTES objectAttributes, out IO_STATUS_BLOCK iosb, uint shareAccess, uint openOptions);
 
 	[DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
 	static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl, uint rev, out IntPtr sd, out uint sz);
@@ -1707,7 +1781,7 @@ public static class ChopinWinTools {
 		}
 		EnsureOwnedDir(root, ListableProtectedSddl(meSid), meSid, true);
 		EnsureOwnedDir(root + @"\ready", ReadyProtectedSddl(meSid), meSid, true);
-		EnsureOwnedDir(root + @"\stage", ListableProtectedSddl(meSid), meSid, true);
+		EnsureOwnedDir(root + @"\stage", PrivateProtectedSddl(meSid), meSid, true);
 		EnsureOwnedDir(root + @"\meta", PrivateProtectedSddl(meSid), meSid, true);
 		return meSid;
 	}
@@ -1808,15 +1882,145 @@ public static class ChopinWinTools {
 		public string Path;
 	}
 
+	struct DirEntry {
+		public string Name;
+		public uint Attrs;
+		public long Size;
+		public uint EaSize;
+	}
+
+	class DirNode {
+		public IntPtr Handle;
+		public string SrcPath;
+		public string RelPath;
+		public int RefCount;
+	}
+
 	class FileCopyJob {
-		public string Src;
+		public DirNode Parent;
+		public string Name;
+		public string SrcDisplay;
 		public string Dst;
 		public long ExpectedSize;
 	}
 
-	class DirPair {
-		public string Src;
-		public string Dst;
+	static void ReleaseDir(DirNode node) {
+		if (node == null) return;
+		if (Interlocked.Decrement(ref node.RefCount) == 0) {
+			IntPtr h = Interlocked.Exchange(ref node.Handle, INVALID_HANDLE);
+			if (h != INVALID_HANDLE) CloseHandle(h);
+		}
+	}
+
+	static IntPtr OpenChildNoFollow(
+		IntPtr rootDir,
+		string singleName,
+		string displayPath,
+		uint desiredAccess,
+		uint shareAccess,
+		uint openOptions,
+		out BY_HANDLE_FILE_INFORMATION info
+	) {
+		if (string.IsNullOrEmpty(singleName) || singleName == "." || singleName == ".."
+			|| singleName.IndexOf('\\') >= 0 || singleName.IndexOf('/') >= 0 || singleName.IndexOf('\0') >= 0) {
+			throw new Exception("Refused non-single-component relative name: " + displayPath);
+		}
+		byte[] nameBytes = Encoding.Unicode.GetBytes(singleName);
+		if (nameBytes.Length > 65534) {
+			throw new Exception("Name too long: " + displayPath);
+		}
+		IntPtr pBuf = Marshal.AllocHGlobal(nameBytes.Length);
+		IntPtr pUni = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(UNICODE_STRING)));
+		IntPtr h = INVALID_HANDLE;
+		try {
+			Marshal.Copy(nameBytes, 0, pBuf, nameBytes.Length);
+			var uni = new UNICODE_STRING {
+				Length = (ushort)nameBytes.Length,
+				MaximumLength = (ushort)nameBytes.Length,
+				Buffer = pBuf
+			};
+			Marshal.StructureToPtr(uni, pUni, false);
+			var oa = new OBJECT_ATTRIBUTES {
+				Length = Marshal.SizeOf(typeof(OBJECT_ATTRIBUTES)),
+				RootDirectory = rootDir,
+				ObjectName = pUni,
+				Attributes = 0u,
+				SecurityDescriptor = IntPtr.Zero,
+				SecurityQualityOfService = IntPtr.Zero
+			};
+			IO_STATUS_BLOCK iosb;
+			int st = NtOpenFile(out h, desiredAccess, ref oa, out iosb, shareAccess, openOptions);
+			if (st < 0) {
+				if (st == STATUS_ACCESS_DENIED) {
+					throw new Exception("Access denied opening " + displayPath + " (ntstatus 0xC0000022).");
+				}
+				if (st == STATUS_SHARING_VIOLATION) {
+					throw new Exception(displayPath + " is still open for writing by another process.");
+				}
+				if (st == STATUS_DELETE_PENDING) {
+					throw new Exception(displayPath + " is being deleted by another process.");
+				}
+				if (st == STATUS_OBJECT_NAME_NOT_FOUND) {
+					throw new Exception(displayPath + " vanished during publish.");
+				}
+				throw new Exception("Couldn't open " + displayPath + " (ntstatus 0x" + st.ToString("X8") + ").");
+			}
+			if (!GetFileInformationByHandle(h, out info)) {
+				int err = Marshal.GetLastWin32Error();
+				CloseHandle(h);
+				throw new Exception("Couldn't stat " + displayPath + " (win32 error " + err + ").");
+			}
+			return h;
+		} finally {
+			Marshal.FreeHGlobal(pUni);
+			Marshal.FreeHGlobal(pBuf);
+		}
+	}
+
+	static List<DirEntry> EnumerateDirHandle(IntPtr hDir, string displayPath, IntPtr buf, uint bufSize) {
+		var entries = new List<DirEntry>();
+		while (GetFileInformationByHandleEx(hDir, FILE_FULL_DIRECTORY_INFO, buf, bufSize)) {
+			int off = 0;
+			while (true) {
+				int next = Marshal.ReadInt32(buf, off);
+				long eof = Marshal.ReadInt64(buf, off + 40);
+				uint attrs = (uint)Marshal.ReadInt32(buf, off + 56);
+				int nameLen = Marshal.ReadInt32(buf, off + 60);
+				uint ea = (uint)Marshal.ReadInt32(buf, off + 64);
+				string name = Marshal.PtrToStringUni(new IntPtr(buf.ToInt64() + off + 68), nameLen / 2);
+				if (name != "." && name != "..") {
+					entries.Add(new DirEntry { Name = name, Attrs = attrs, Size = eof, EaSize = ea });
+				}
+				if (next == 0) break;
+				off += next;
+			}
+		}
+		int endErr = Marshal.GetLastWin32Error();
+		if (endErr != ERROR_NO_MORE_FILES && endErr != ERROR_FILE_NOT_FOUND) {
+			throw new Exception("Couldn't read " + displayPath + " (win32 error " + endErr + ").");
+		}
+		return entries;
+	}
+
+	static void VerifyStagingDescriptor(IntPtr h, string path, List<string> allowedWriteSids) {
+		var desc = ReadDescriptor(h, path);
+		if (!ContainsSid(allowedWriteSids, desc.Owner)) {
+			throw new Exception(path + " in build stage belongs to unexpected owner " + desc.Owner + ".");
+		}
+		if (!desc.DaclPresent) {
+			throw new Exception(path + " in build stage has a null DACL (world-writable).");
+		}
+		foreach (var ace in desc.Aces) {
+			if (ace.Type == ACCESS_DENIED_ACE_TYPE) continue;
+			if (ace.Type != ACCESS_ALLOWED_ACE_TYPE) {
+				throw new Exception(path + " in build stage carries an unsupported ACE type (" + ace.Type + ").");
+			}
+			if ((ace.Mask & WRITE_OR_ACL_MASK) != 0 && !ContainsSid(allowedWriteSids, ace.Sid)) {
+				throw new Exception(
+					path + " in build stage grants write or ACL rights (0x" + ace.Mask.ToString("X8") + ") to unexpected SID " + ace.Sid + "."
+				);
+			}
+		}
 	}
 
 	static long FindForeignProcessId(IntPtr h, string path, long myPid, IntPtr reuseBuf, int reuseSize) {
@@ -1944,106 +2148,87 @@ public static class ChopinWinTools {
 	}
 
 	static void InspectTree(string folder) {
-		var files = new List<string>();
-		var stack = new Stack<string>();
-		{
-			BY_HANDLE_FILE_INFORMATION info; int err;
-			IntPtr h = OpenNoFollow(folder, READ_METADATA, FILE_SHARE_ALL, out info, out err);
-			if (h == INVALID_HANDLE) {
-				throw new Exception("Couldn't inspect " + folder + " (win32 error " + err + ").");
+		var links = new Dictionary<string, LinkTracker>();
+		var stack = new Stack<DirNode>();
+		IntPtr enumBuf = Marshal.AllocHGlobal(65536);
+		try {
+			BY_HANDLE_FILE_INFORMATION rInfo; int rErr;
+			IntPtr hRoot = OpenNoFollow(folder, READ_INSPECT | SYNCHRONIZE, FILE_SHARE_ALL, out rInfo, out rErr);
+			if (hRoot == INVALID_HANDLE) {
+				throw new Exception("Couldn't inspect " + folder + " (win32 error " + rErr + ").");
 			}
-			try {
-				if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-					throw new Exception(folder + " is a reparse point, which a tools directory may not be.");
-				}
-				if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-					throw new Exception(folder + " is not a directory.");
-				}
-			} finally { CloseHandle(h); }
-		}
+			if ((rInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+				CloseHandle(hRoot);
+				throw new Exception(folder + " is a reparse point, which a tools directory may not be.");
+			}
+			if ((rInfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+				CloseHandle(hRoot);
+				throw new Exception(folder + " is not a directory.");
+			}
+			stack.Push(new DirNode { Handle = hRoot, SrcPath = folder, RelPath = "", RefCount = 1 });
 
-		stack.Push(folder);
-		while (stack.Count > 0) {
-			string dir = stack.Pop();
-			WIN32_FIND_DATAW fd;
-			IntPtr hf = FindFirstFileExW(ToExtended(dir) + @"\*", 1, out fd, 0, IntPtr.Zero, FIND_FIRST_EX_LARGE_FETCH);
-			if (hf == INVALID_HANDLE) {
-				int err = Marshal.GetLastWin32Error();
-				if (err == ERROR_FILE_NOT_FOUND || err == ERROR_NO_MORE_FILES) continue;
-				throw new Exception("Couldn't look through " + dir + " (win32 error " + err + ").");
-			}
-			try {
-				do {
-					string name = fd.cFileName;
-					if (name == "." || name == "..") continue;
-					string entry = dir + @"\" + name;
-					string bad = InvalidName(name);
-					if (bad != null) {
-						throw new Exception(entry + " has a name Windows can't round-trip (" + bad + ").");
-					}
-					if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-						throw new Exception(entry + " is a reparse point (tag 0x" + fd.dwReserved0.ToString("X8") + "), which a tools directory may not hold.");
-					}
-					if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-						BY_HANDLE_FILE_INFORMATION info; int err;
-						IntPtr h = OpenNoFollow(entry, READ_METADATA, FILE_SHARE_ALL, out info, out err);
-						if (h == INVALID_HANDLE) {
-							throw new Exception("Couldn't inspect " + entry + " (win32 error " + err + ").");
+			while (stack.Count > 0) {
+				var dir = stack.Pop();
+				try {
+					var entries = EnumerateDirHandle(dir.Handle, dir.SrcPath, enumBuf, 65536);
+					foreach (var e in entries) {
+						string entry = dir.SrcPath + @"\" + e.Name;
+						string bad = InvalidName(e.Name);
+						if (bad != null) {
+							throw new Exception(entry + " has a name Windows can't round-trip (" + bad + ").");
 						}
-						try {
-							if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+						if ((e.Attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+							throw new Exception(entry + " is a reparse point (tag 0x" + e.EaSize.ToString("X8") + "), which a tools directory may not hold.");
+						}
+						if ((e.Attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+							BY_HANDLE_FILE_INFORMATION cInfo;
+							IntPtr hChild = OpenChildNoFollow(dir.Handle, e.Name, entry, READ_INSPECT | SYNCHRONIZE, FILE_SHARE_ALL, NT_OPEN_DIR_OPTS, out cInfo);
+							if ((cInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+								CloseHandle(hChild);
 								throw new Exception(entry + " is a reparse point, which a tools directory may not hold.");
 							}
-							if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+							if ((cInfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+								CloseHandle(hChild);
 								throw new Exception(entry + " changed type during verification.");
 							}
-						} finally { CloseHandle(h); }
-						stack.Push(entry);
-					} else {
-						files.Add(entry);
-					}
-				} while (FindNextFileW(hf, out fd));
-				int nextErr = Marshal.GetLastWin32Error();
-				if (nextErr != ERROR_NO_MORE_FILES) {
-					throw new Exception("Couldn't finish reading " + dir + " (win32 error " + nextErr + ").");
-				}
-			} finally { FindClose(hf); }
-		}
-
-		var links = new Dictionary<string, LinkTracker>();
-		object linksGate = new object();
-		RunParallel(files.Count, idx => {
-			string entry = files[idx];
-			BY_HANDLE_FILE_INFORMATION info; int err;
-			IntPtr h = OpenNoFollow(entry, READ_METADATA, FILE_SHARE_ALL, out info, out err);
-			if (h == INVALID_HANDLE) {
-				throw new Exception("Couldn't inspect " + entry + " (win32 error " + err + ").");
-			}
-			try {
-				if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-					throw new Exception(entry + " is a reparse point, which a tools directory may not hold.");
-				}
-				if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-					throw new Exception(entry + " changed type during verification.");
-				}
-				if (info.nNumberOfLinks > 1) {
-					string fid = info.dwVolumeSerialNumber + ":" + info.nFileIndexHigh + ":" + info.nFileIndexLow;
-					lock (linksGate) {
-						LinkTracker tr;
-						if (!links.TryGetValue(fid, out tr)) {
-							tr = new LinkTracker { Nlink = info.nNumberOfLinks, Seen = 0, Path = entry };
-							links[fid] = tr;
+							stack.Push(new DirNode { Handle = hChild, SrcPath = entry, RelPath = "", RefCount = 1 });
+						} else {
+							BY_HANDLE_FILE_INFORMATION fInfo;
+							IntPtr hFile = OpenChildNoFollow(dir.Handle, e.Name, entry, READ_METADATA | SYNCHRONIZE, FILE_SHARE_ALL, NT_OPEN_FILE_OPTS, out fInfo);
+							try {
+								if ((fInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+									throw new Exception(entry + " is a reparse point, which a tools directory may not hold.");
+								}
+								if ((fInfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+									throw new Exception(entry + " changed type during verification.");
+								}
+								if (fInfo.nNumberOfLinks > 1) {
+									string fid = fInfo.dwVolumeSerialNumber + ":" + fInfo.nFileIndexHigh + ":" + fInfo.nFileIndexLow;
+									LinkTracker tr;
+									if (!links.TryGetValue(fid, out tr)) {
+										tr = new LinkTracker { Nlink = fInfo.nNumberOfLinks, Seen = 0, Path = entry };
+										links[fid] = tr;
+									} else if (fInfo.nNumberOfLinks > tr.Nlink) {
+										tr.Nlink = fInfo.nNumberOfLinks;
+									}
+									tr.Seen++;
+								}
+							} finally { CloseHandle(hFile); }
 						}
-						tr.Seen++;
 					}
+				} finally {
+					ReleaseDir(dir);
 				}
-			} finally { CloseHandle(h); }
-		});
-
-		foreach (var tr in links.Values) {
-			if (tr.Seen < tr.Nlink) {
-				throw new Exception(tr.Path + " is also linked from outside the tools directory.");
 			}
+
+			foreach (var tr in links.Values) {
+				if (tr.Seen < tr.Nlink) {
+					throw new Exception(tr.Path + " is also linked from outside the tools directory.");
+				}
+			}
+		} finally {
+			while (stack.Count > 0) ReleaseDir(stack.Pop());
+			Marshal.FreeHGlobal(enumBuf);
 		}
 	}
 
@@ -2053,13 +2238,20 @@ public static class ChopinWinTools {
 		return "ok";
 	}
 
-	public static string Publish(string rawFrom, string rawInto) {
+	public static string Publish(string rawFrom, string rawInto, string agentSid) {
 		string srcRoot = NormalizePath(rawFrom);
 		string dstRoot = NormalizePath(rawInto);
 		string meSid = CurrentUserSid();
 		long myPid = Process.GetCurrentProcess().Id;
 		List<string> fullSids = FullSids(meSid);
 		List<string> rxSids = new List<string> { SID_USERS, SID_APP_PACKAGES, SID_RESTRICTED_APP_PACKAGES };
+		List<string> allowedWriteSids = FullSids(meSid);
+		if (!string.IsNullOrEmpty(agentSid)) {
+			if (!Regex.IsMatch(agentSid, @"^S-1-[0-9-]+$")) {
+				throw new Exception("Invalid Windows SID: " + agentSid);
+			}
+			if (!ContainsSid(allowedWriteSids, agentSid)) allowedWriteSids.Add(agentSid);
+		}
 
 		// Verify destination parent (ready) is a real directory with the expected read-only policy.
 		string readyParent = ParentOf(dstRoot);
@@ -2094,30 +2286,57 @@ public static class ChopinWinTools {
 		}
 
 		IntPtr mainNtBuf = Marshal.AllocHGlobal(4096);
+		IntPtr enumBuf = Marshal.AllocHGlobal(65536);
 		string tmpRoot = dstRoot + ".tmp-" + Guid.NewGuid().ToString("N").Substring(0, 8);
 		bool renamed = false;
+		bool verified = false;
 		IntPtr pMeSid = IntPtr.Zero;
 		IntPtr sdEmpty = IntPtr.Zero;
+		var dirStack = new Stack<DirNode>();
+		var jobQueue = new Queue<FileCopyJob>();
 		try {
-			// Verify stage root read-only without mutating anything in stage.
+			// Open stage root handle-relatively from its verified parent (no reparse point on
+			// stage, <key>.build, or out\), keeping hSrcRoot open for the handle-relative walk.
+			IntPtr hSrcRoot;
 			{
-				BY_HANDLE_FILE_INFORMATION sInfo; int sErr;
-				IntPtr hs = OpenNoFollow(srcRoot, READ_INSPECT, FILE_SHARE_READ, out sInfo, out sErr);
-				if (hs == INVALID_HANDLE) {
-					throw new Exception(sErr == ERROR_SHARING_VIOLATION
-						? srcRoot + " is still open for writing by another process."
-						: "Couldn't open staging directory " + srcRoot + " (win32 error " + sErr + ").");
+				string srcParent = ParentOf(srcRoot);
+				if (srcParent == null) throw new Exception(srcRoot + " has no parent directory.");
+				string srcGrand = ParentOf(srcParent);
+				bool parentIsBuildDir = srcGrand != null && string.Equals(LeafOf(srcGrand), "stage", StringComparison.OrdinalIgnoreCase);
+				if (parentIsBuildDir) VerifyExistingNotReparseDir(srcGrand);
+				BY_HANDLE_FILE_INFORMATION spInfo; int spErr;
+				IntPtr hParent = OpenNoFollow(srcParent, READ_INSPECT | SYNCHRONIZE, FILE_SHARE_ALL, out spInfo, out spErr);
+				if (hParent == INVALID_HANDLE) {
+					throw new Exception("Couldn't open staging parent " + srcParent + " (win32 error " + spErr + ").");
 				}
 				try {
-					if ((sInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-						throw new Exception(srcRoot + " is a reparse point, which a tools directory may not be.");
+					if ((spInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+						throw new Exception(srcParent + " is a reparse point, which a tools directory may not be.");
 					}
-					if ((sInfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-						throw new Exception(srcRoot + " is not a directory.");
+					if ((spInfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+						throw new Exception(srcParent + " is not a directory.");
 					}
-					AssertNoForeignHandles(hs, srcRoot, myPid, mainNtBuf, 4096);
-				} finally { CloseHandle(hs); }
+					if (parentIsBuildDir) {
+						VerifyStagingDescriptor(hParent, srcParent, allowedWriteSids);
+					}
+					BY_HANDLE_FILE_INFORMATION sInfo;
+					hSrcRoot = OpenChildNoFollow(hParent, LeafOf(srcRoot), srcRoot, READ_INSPECT | SYNCHRONIZE, FILE_SHARE_READ, NT_OPEN_DIR_OPTS, out sInfo);
+					try {
+						if ((sInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+							throw new Exception(srcRoot + " is a reparse point, which a tools directory may not be.");
+						}
+						if ((sInfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+							throw new Exception(srcRoot + " is not a directory.");
+						}
+						AssertNoForeignHandles(hSrcRoot, srcRoot, myPid, mainNtBuf, 4096);
+						VerifyStagingDescriptor(hSrcRoot, srcRoot, allowedWriteSids);
+					} catch {
+						CloseHandle(hSrcRoot);
+						throw;
+					}
+				} finally { CloseHandle(hParent); }
 			}
+			dirStack.Push(new DirNode { Handle = hSrcRoot, SrcPath = srcRoot, RelPath = "", RefCount = 1 });
 
 			if (!ConvertStringSidToSidW(meSid, out pMeSid)) {
 				throw new Exception("Couldn't convert user SID (win32 error " + Marshal.GetLastWin32Error() + ").");
@@ -2129,251 +2348,250 @@ public static class ChopinWinTools {
 			}
 
 			// Create brand-new temporary directory in ready\ with private protected ACL.
+			// It stays private through the atomic rename to dstRoot so no other launch can open
+			// read handles on it to block MoveFileExW.
 			EnsureOwnedDir(tmpRoot, PrivateProtectedSddl(meSid), meSid, false);
 
-			// Step 1: Read-only walk of stage root (never mutating stage), refusing reparse points
-			// and invalid Win32 names, creating fresh directories under tmpRoot, and collecting
-			// directories & files. Directory open-handle assertions run in parallel right after.
-			var srcDirs = new List<string>();
-			var createdDirs = new List<string>();
-			createdDirs.Add(tmpRoot);
-			var jobs = new List<FileCopyJob>();
-			var stack = new Stack<DirPair>();
-			stack.Push(new DirPair { Src = srcRoot, Dst = tmpRoot });
-			while (stack.Count > 0) {
-				var pair = stack.Pop();
-				WIN32_FIND_DATAW fd;
-				IntPtr hf = FindFirstFileExW(ToExtended(pair.Src) + @"\*", 1, out fd, 0, IntPtr.Zero, FIND_FIRST_EX_LARGE_FETCH);
-				if (hf == INVALID_HANDLE) {
-					int err = Marshal.GetLastWin32Error();
-					if (err == ERROR_FILE_NOT_FOUND || err == ERROR_NO_MORE_FILES) continue;
-					throw new Exception("Couldn't read " + pair.Src + " from build stage (win32 error " + err + ").");
-				}
-				try {
-					do {
-						string name = fd.cFileName;
-						if (name == "." || name == "..") continue;
-						string srcEntry = pair.Src + @"\" + name;
-						string dstEntry = pair.Dst + @"\" + name;
-						string bad = InvalidName(name);
-						if (bad != null) {
-							throw new Exception(srcEntry + " has a name Windows can't round-trip (" + bad + ").");
-						}
-						if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-							throw new Exception(srcEntry + " is a reparse point (tag 0x" + fd.dwReserved0.ToString("X8") + "), which a tools directory may not hold.");
-						}
-						if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-							if (!CreateDirectoryW(ToExtended(dstEntry), IntPtr.Zero)) {
-								throw new Exception("Couldn't create " + dstEntry + " (win32 error " + Marshal.GetLastWin32Error() + ").");
-							}
-							srcDirs.Add(srcEntry);
-							createdDirs.Add(dstEntry);
-							stack.Push(new DirPair { Src = srcEntry, Dst = dstEntry });
-						} else {
-							long expectedSize = ((long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
-							jobs.Add(new FileCopyJob { Src = srcEntry, Dst = dstEntry, ExpectedSize = expectedSize });
-						}
-					} while (FindNextFileW(hf, out fd));
-					int nextErr = Marshal.GetLastWin32Error();
-					if (nextErr != ERROR_NO_MORE_FILES) {
-						throw new Exception("Couldn't finish reading " + pair.Src + " (win32 error " + nextErr + ").");
-					}
-				} finally { FindClose(hf); }
-			}
-			// Check every staging directory non-following + no foreign open handles in parallel.
-			if (srcDirs.Count > 0) {
-				int dirWorkers = Math.Min(srcDirs.Count, Math.Min(Math.Max(Environment.ProcessorCount, 8), 16));
-				int nextDir = -1;
-				Exception dirError = null;
-				var dirThreads = new Thread[dirWorkers];
-				for (int w = 0; w < dirWorkers; w++) {
-					dirThreads[w] = new Thread(() => {
-						IntPtr tBuf = Marshal.AllocHGlobal(4096);
-						try {
-							while (true) {
-								if (Volatile.Read(ref dirError) != null) return;
-								int idx = Interlocked.Increment(ref nextDir);
-								if (idx >= srcDirs.Count) return;
-								string srcEntry = srcDirs[idx];
-								try {
-									BY_HANDLE_FILE_INFORMATION info; int err;
-									IntPtr h = OpenNoFollow(srcEntry, READ_INSPECT, FILE_SHARE_READ, out info, out err);
-									if (h == INVALID_HANDLE) {
-										throw new Exception(err == ERROR_SHARING_VIOLATION
-											? srcEntry + " is still open for writing by another process."
-											: "Couldn't read " + srcEntry + " from build stage (win32 error " + err + ").");
-									}
-									try {
-										if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-											throw new Exception(srcEntry + " is a reparse point, which a tools directory may not hold.");
-										}
-										if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-											throw new Exception(srcEntry + " changed type during stage walk.");
-										}
-										AssertNoForeignHandles(h, srcEntry, myPid, tBuf, 4096);
-									} finally { CloseHandle(h); }
-								} catch (Exception ex) {
-									Interlocked.CompareExchange(ref dirError, ex, null);
-									return;
-								}
-							}
-						} finally { Marshal.FreeHGlobal(tBuf); }
-					});
-					dirThreads[w].IsBackground = true;
-					dirThreads[w].Start();
-				}
-				for (int w = 0; w < dirWorkers; w++) dirThreads[w].Join();
-				if (dirError != null) throw dirError;
-			}
-
-			// Step 2: Copy main data stream bytes into brand-new exclusive files in parallel, checking
-			// reparse points, foreign handles, external hard links, and verifying sizes + SHA-256 hashes.
+			// Steps 1 & 2 (overlapped, strictly handle-relative):
+			// Walk stage root using GetFileInformationByHandleEx(FileFullDirectoryInfo) and
+			// NtOpenFile(RootDirectory = hParent, singleName, FILE_OPEN_REPARSE_POINT). Each
+			// verified directory handle stays open (FILE_SHARE_READ) until every direct child
+			// directory and file has been opened relative to it, eliminating intermediate-junction
+			// path re-resolution by construction.
+			var relDirs = new List<string> { "" };
+			var relFiles = new List<string>();
 			var links = new Dictionary<string, LinkTracker>();
 			object linksGate = new object();
-			if (jobs.Count > 0) {
-				int workers = Math.Min(jobs.Count, Math.Min(Math.Max(Environment.ProcessorCount, 8), 16));
-				int nextJob = -1;
-				Exception copyError = null;
-				byte[] emptyBytes = new byte[0];
-				var threads = new Thread[workers];
-				for (int w = 0; w < workers; w++) {
-					threads[w] = new Thread(() => {
-						byte[] buf = new byte[256 * 1024];
-						IntPtr tNtBuf = Marshal.AllocHGlobal(4096);
-						var localLinks = new Dictionary<string, LinkTracker>();
-						try {
-							using (SHA256 shaSrc = SHA256.Create())
-							using (SHA256 shaDst = SHA256.Create()) {
-								while (true) {
-									if (Volatile.Read(ref copyError) != null) return;
-									int idx = Interlocked.Increment(ref nextJob);
-									if (idx >= jobs.Count) break;
-									var job = jobs[idx];
+			object queueGate = new object();
+			const int MAX_QUEUED_JOBS = 4096;
+			bool walkDone = false;
+			Exception firstError = null;
+			byte[] emptyBytes = new byte[0];
+			int workers = Math.Min(Math.Max(Environment.ProcessorCount, 8), 16);
+			var threads = new Thread[workers];
+			for (int w = 0; w < workers; w++) {
+				threads[w] = new Thread(() => {
+					byte[] buf = new byte[256 * 1024];
+					IntPtr tNtBuf = Marshal.AllocHGlobal(4096);
+					var localLinks = new Dictionary<string, LinkTracker>();
+					try {
+						using (SHA256 shaSrc = SHA256.Create())
+						using (SHA256 shaDst = SHA256.Create()) {
+							while (true) {
+								FileCopyJob job;
+								lock (queueGate) {
+									while (jobQueue.Count == 0 && !walkDone && Volatile.Read(ref firstError) == null) {
+										Monitor.Wait(queueGate);
+									}
+									if (Volatile.Read(ref firstError) != null) break;
+									if (jobQueue.Count == 0) break;
+									job = jobQueue.Dequeue();
+									if (jobQueue.Count < MAX_QUEUED_JOBS) Monitor.PulseAll(queueGate);
+								}
+								IntPtr hSrc = INVALID_HANDLE;
+								IntPtr hDst = INVALID_HANDLE;
+								try {
+									BY_HANDLE_FILE_INFORMATION sInfo;
 									try {
-										IntPtr hSrc = CreateFileW(ToExtended(job.Src), READ_INSPECT, FILE_SHARE_READ, IntPtr.Zero, OPEN_EXISTING, NO_FOLLOW | FILE_FLAG_SEQUENTIAL_SCAN, IntPtr.Zero);
-										if (hSrc == INVALID_HANDLE) {
-											int sErr = Marshal.GetLastWin32Error();
-											throw new Exception(sErr == ERROR_SHARING_VIOLATION
-												? job.Src + " is still open for writing by another process."
-												: "Couldn't open " + job.Src + " to copy (win32 error " + sErr + ").");
+										hSrc = OpenChildNoFollow(
+											job.Parent.Handle,
+											job.Name,
+											job.SrcDisplay,
+											READ_INSPECT | SYNCHRONIZE,
+											FILE_SHARE_READ,
+											NT_OPEN_FILE_OPTS,
+											out sInfo
+										);
+									} finally {
+										ReleaseDir(job.Parent);
+									}
+									if ((sInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+										throw new Exception(job.SrcDisplay + " is a reparse point, which a tools directory may not hold.");
+									}
+									if ((sInfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+										throw new Exception(job.SrcDisplay + " changed type before copy.");
+									}
+									AssertNoForeignHandles(hSrc, job.SrcDisplay, myPid, tNtBuf, 4096);
+									VerifyStagingDescriptor(hSrc, job.SrcDisplay, allowedWriteSids);
+									if (sInfo.nNumberOfLinks > 1) {
+										string fid = sInfo.dwVolumeSerialNumber + ":" + sInfo.nFileIndexHigh + ":" + sInfo.nFileIndexLow;
+										LinkTracker tr;
+										if (!localLinks.TryGetValue(fid, out tr)) {
+											tr = new LinkTracker { Nlink = sInfo.nNumberOfLinks, Seen = 0, Path = job.SrcDisplay };
+											localLinks[fid] = tr;
+										} else if (sInfo.nNumberOfLinks > tr.Nlink) {
+											tr.Nlink = sInfo.nNumberOfLinks;
 										}
-										IntPtr hDst = INVALID_HANDLE;
-										try {
-											BY_HANDLE_FILE_INFORMATION sInfo;
-											if (!GetFileInformationByHandle(hSrc, out sInfo)) {
-												throw new Exception("Couldn't stat " + job.Src + " (win32 error " + Marshal.GetLastWin32Error() + ").");
-											}
-											if ((sInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-												throw new Exception(job.Src + " is a reparse point, which a tools directory may not hold.");
-											}
-											if ((sInfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-												throw new Exception(job.Src + " changed type before copy.");
-											}
-											AssertNoForeignHandles(hSrc, job.Src, myPid, tNtBuf, 4096);
-											if (sInfo.nNumberOfLinks > 1) {
-												string fid = sInfo.dwVolumeSerialNumber + ":" + sInfo.nFileIndexHigh + ":" + sInfo.nFileIndexLow;
-												LinkTracker tr;
-												if (!localLinks.TryGetValue(fid, out tr)) {
-													tr = new LinkTracker { Nlink = sInfo.nNumberOfLinks, Seen = 0, Path = job.Src };
-													localLinks[fid] = tr;
+										tr.Seen++;
+									}
+									long actualSize = ((long)sInfo.nFileSizeHigh << 32) | sInfo.nFileSizeLow;
+									if (actualSize != job.ExpectedSize) {
+										throw new Exception(job.SrcDisplay + " changed size before copy.");
+									}
+									hDst = CreateFileW(ToExtended(job.Dst), GENERIC_READ_WRITE, FILE_SHARE_NONE, IntPtr.Zero, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+									if (hDst == INVALID_HANDLE) {
+										throw new Exception("Couldn't create " + job.Dst + " (win32 error " + Marshal.GetLastWin32Error() + ").");
+									}
+									shaSrc.Initialize();
+									long totalRead = 0;
+									while (true) {
+										uint got;
+										if (!ReadFile(hSrc, buf, (uint)buf.Length, out got, IntPtr.Zero)) {
+											throw new Exception("Couldn't read " + job.SrcDisplay + " (win32 error " + Marshal.GetLastWin32Error() + ").");
+										}
+										if (got == 0) break;
+										shaSrc.TransformBlock(buf, 0, (int)got, null, 0);
+										uint writtenTotal = 0;
+										while (writtenTotal < got) {
+											uint wrote;
+											if (writtenTotal == 0) {
+												if (!WriteFile(hDst, buf, got, out wrote, IntPtr.Zero)) {
+													throw new Exception("Couldn't write " + job.Dst + " (win32 error " + Marshal.GetLastWin32Error() + ").");
 												}
-												tr.Seen++;
-											}
-											long actualSize = ((long)sInfo.nFileSizeHigh << 32) | sInfo.nFileSizeLow;
-											if (actualSize != job.ExpectedSize) {
-												throw new Exception(job.Src + " changed size before copy.");
-											}
-											hDst = CreateFileW(ToExtended(job.Dst), GENERIC_READ_WRITE, FILE_SHARE_NONE, IntPtr.Zero, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
-											if (hDst == INVALID_HANDLE) {
-												throw new Exception("Couldn't create " + job.Dst + " (win32 error " + Marshal.GetLastWin32Error() + ").");
-											}
-											shaSrc.Initialize();
-											long totalRead = 0;
-											while (true) {
-												uint got;
-												if (!ReadFile(hSrc, buf, (uint)buf.Length, out got, IntPtr.Zero)) {
-													throw new Exception("Couldn't read " + job.Src + " (win32 error " + Marshal.GetLastWin32Error() + ").");
+											} else {
+												byte[] rem = new byte[got - writtenTotal];
+												Buffer.BlockCopy(buf, (int)writtenTotal, rem, 0, rem.Length);
+												if (!WriteFile(hDst, rem, (uint)rem.Length, out wrote, IntPtr.Zero)) {
+													throw new Exception("Couldn't write " + job.Dst + " (win32 error " + Marshal.GetLastWin32Error() + ").");
 												}
-												if (got == 0) break;
-												shaSrc.TransformBlock(buf, 0, (int)got, null, 0);
-												uint writtenTotal = 0;
-												while (writtenTotal < got) {
-													uint wrote;
-													if (writtenTotal == 0) {
-														if (!WriteFile(hDst, buf, got, out wrote, IntPtr.Zero)) {
-															throw new Exception("Couldn't write " + job.Dst + " (win32 error " + Marshal.GetLastWin32Error() + ").");
-														}
-													} else {
-														byte[] rem = new byte[got - writtenTotal];
-														Buffer.BlockCopy(buf, (int)writtenTotal, rem, 0, rem.Length);
-														if (!WriteFile(hDst, rem, (uint)rem.Length, out wrote, IntPtr.Zero)) {
-															throw new Exception("Couldn't write " + job.Dst + " (win32 error " + Marshal.GetLastWin32Error() + ").");
-														}
-													}
-													if (wrote == 0) throw new Exception("Short write to " + job.Dst + ".");
-													writtenTotal += wrote;
-												}
-												totalRead += got;
 											}
-											shaSrc.TransformFinalBlock(emptyBytes, 0, 0);
-											if (totalRead != actualSize) {
-												throw new Exception(job.Src + " changed size while copying.");
-											}
-											byte[] srcHash = shaSrc.Hash;
-											CloseHandle(hSrc);
-											hSrc = INVALID_HANDLE;
+											if (wrote == 0) throw new Exception("Short write to " + job.Dst + ".");
+											writtenTotal += wrote;
+										}
+										totalRead += got;
+									}
+									shaSrc.TransformFinalBlock(emptyBytes, 0, 0);
+									if (totalRead != actualSize) {
+										throw new Exception(job.SrcDisplay + " changed size while copying.");
+									}
+									byte[] srcHash = shaSrc.Hash;
+									CloseHandle(hSrc);
+									hSrc = INVALID_HANDLE;
 
-											long rewound;
-											if (!SetFilePointerEx(hDst, 0, out rewound, 0) || rewound != 0) {
-												throw new Exception("Couldn't rewind " + job.Dst + " for hash verification.");
-											}
-											shaDst.Initialize();
-											long totalVerify = 0;
-											while (true) {
-												uint got;
-												if (!ReadFile(hDst, buf, (uint)buf.Length, out got, IntPtr.Zero)) {
-													throw new Exception("Couldn't verify " + job.Dst + " (win32 error " + Marshal.GetLastWin32Error() + ").");
-												}
-												if (got == 0) break;
-												shaDst.TransformBlock(buf, 0, (int)got, null, 0);
-												totalVerify += got;
-											}
-											shaDst.TransformFinalBlock(emptyBytes, 0, 0);
-											if (totalVerify != totalRead || !BytesEqual(srcHash, shaDst.Hash)) {
-												throw new Exception(job.Dst + " failed size/hash verification after copy.");
-											}
-										} finally {
-											if (hSrc != INVALID_HANDLE) CloseHandle(hSrc);
-											if (hDst != INVALID_HANDLE) CloseHandle(hDst);
-										}
-									} catch (Exception ex) {
-										Interlocked.CompareExchange(ref copyError, ex, null);
-										return;
+									long rewound;
+									if (!SetFilePointerEx(hDst, 0, out rewound, 0) || rewound != 0) {
+										throw new Exception("Couldn't rewind " + job.Dst + " for hash verification.");
 									}
+									shaDst.Initialize();
+									long totalVerify = 0;
+									while (true) {
+										uint got;
+										if (!ReadFile(hDst, buf, (uint)buf.Length, out got, IntPtr.Zero)) {
+											throw new Exception("Couldn't verify " + job.Dst + " (win32 error " + Marshal.GetLastWin32Error() + ").");
+										}
+										if (got == 0) break;
+										shaDst.TransformBlock(buf, 0, (int)got, null, 0);
+										totalVerify += got;
+									}
+									shaDst.TransformFinalBlock(emptyBytes, 0, 0);
+									if (totalVerify != totalRead || !BytesEqual(srcHash, shaDst.Hash)) {
+										throw new Exception(job.Dst + " failed size/hash verification after copy.");
+									}
+								} catch (Exception ex) {
+									Interlocked.CompareExchange(ref firstError, ex, null);
+									lock (queueGate) { Monitor.PulseAll(queueGate); }
+									return;
+								} finally {
+									if (hSrc != INVALID_HANDLE) CloseHandle(hSrc);
+									if (hDst != INVALID_HANDLE) CloseHandle(hDst);
 								}
 							}
-							if (localLinks.Count > 0) {
-								lock (linksGate) {
-									foreach (var kv in localLinks) {
-										LinkTracker existing;
-										if (links.TryGetValue(kv.Key, out existing)) {
-											existing.Seen += kv.Value.Seen;
-										} else {
-											links[kv.Key] = kv.Value;
-										}
-									}
-								}
-							}
-						} finally {
-							Marshal.FreeHGlobal(tNtBuf);
 						}
-					});
-					threads[w].IsBackground = true;
-					threads[w].Start();
+						if (Volatile.Read(ref firstError) == null && localLinks.Count > 0) {
+							lock (linksGate) {
+								foreach (var kv in localLinks) {
+									LinkTracker existing;
+									if (links.TryGetValue(kv.Key, out existing)) {
+										existing.Seen += kv.Value.Seen;
+										if (kv.Value.Nlink > existing.Nlink) existing.Nlink = kv.Value.Nlink;
+									} else {
+										links[kv.Key] = kv.Value;
+									}
+								}
+							}
+						}
+					} finally {
+						Marshal.FreeHGlobal(tNtBuf);
+					}
+				});
+				threads[w].IsBackground = true;
+				threads[w].Start();
+			}
+
+			try {
+				while (dirStack.Count > 0 && Volatile.Read(ref firstError) == null) {
+					var dir = dirStack.Pop();
+					try {
+						var entries = EnumerateDirHandle(dir.Handle, dir.SrcPath, enumBuf, 65536);
+						foreach (var e in entries) {
+							if (Volatile.Read(ref firstError) != null) break;
+							string srcEntry = dir.SrcPath + @"\" + e.Name;
+							string relEntry = dir.RelPath.Length == 0 ? e.Name : dir.RelPath + @"\" + e.Name;
+							string dstEntry = tmpRoot + @"\" + relEntry;
+							string bad = InvalidName(e.Name);
+							if (bad != null) {
+								throw new Exception(srcEntry + " has a name Windows can't round-trip (" + bad + ").");
+							}
+							if ((e.Attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+								throw new Exception(srcEntry + " is a reparse point (tag 0x" + e.EaSize.ToString("X8") + "), which a tools directory may not hold.");
+							}
+							if ((e.Attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+								BY_HANDLE_FILE_INFORMATION cInfo;
+								IntPtr hChild = OpenChildNoFollow(dir.Handle, e.Name, srcEntry, READ_INSPECT | SYNCHRONIZE, FILE_SHARE_READ, NT_OPEN_DIR_OPTS, out cInfo);
+								try {
+									if ((cInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+										throw new Exception(srcEntry + " is a reparse point, which a tools directory may not hold.");
+									}
+									if ((cInfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+										throw new Exception(srcEntry + " changed type during stage walk.");
+									}
+									AssertNoForeignHandles(hChild, srcEntry, myPid, mainNtBuf, 4096);
+									VerifyStagingDescriptor(hChild, srcEntry, allowedWriteSids);
+									if (!CreateDirectoryW(ToExtended(dstEntry), IntPtr.Zero)) {
+										throw new Exception("Couldn't create " + dstEntry + " (win32 error " + Marshal.GetLastWin32Error() + ").");
+									}
+								} catch {
+									CloseHandle(hChild);
+									throw;
+								}
+								relDirs.Add(relEntry);
+								dirStack.Push(new DirNode { Handle = hChild, SrcPath = srcEntry, RelPath = relEntry, RefCount = 1 });
+							} else {
+								var job = new FileCopyJob {
+									Parent = dir,
+									Name = e.Name,
+									SrcDisplay = srcEntry,
+									Dst = dstEntry,
+									ExpectedSize = e.Size
+								};
+								lock (queueGate) {
+									while (jobQueue.Count >= MAX_QUEUED_JOBS && Volatile.Read(ref firstError) == null) {
+										Monitor.Wait(queueGate);
+									}
+									if (Volatile.Read(ref firstError) != null) break;
+									Interlocked.Increment(ref dir.RefCount);
+									jobQueue.Enqueue(job);
+									Monitor.Pulse(queueGate);
+								}
+								relFiles.Add(relEntry);
+							}
+						}
+					} finally {
+						ReleaseDir(dir);
+					}
+				}
+			} catch (Exception ex) {
+				Interlocked.CompareExchange(ref firstError, ex, null);
+			} finally {
+				lock (queueGate) {
+					walkDone = true;
+					Monitor.PulseAll(queueGate);
 				}
 				for (int w = 0; w < workers; w++) threads[w].Join();
-				if (copyError != null) throw copyError;
+				while (jobQueue.Count > 0) ReleaseDir(jobQueue.Dequeue().Parent);
+				while (dirStack.Count > 0) ReleaseDir(dirStack.Pop());
 			}
+			if (firstError != null) throw firstError;
 
 			// Refuse external hard links (stage was never mutated, and tmpRoot is deleted in finally).
 			foreach (var tr in links.Values) {
@@ -2383,7 +2601,8 @@ public static class ChopinWinTools {
 			}
 
 			// Step 3: When elevated, Windows defaults new objects' owner to Administrators (S-1-5-32-544);
-			// normalize owner to meSid in parallel. Standard users already own every fresh object (0 work).
+			// normalize owner to meSid in parallel while tmpRoot is still private. Standard users already
+			// own every fresh object (0 work).
 			bool needOwnerReset;
 			{
 				BY_HANDLE_FILE_INFORMATION tInfo; int tErr;
@@ -2394,9 +2613,10 @@ public static class ChopinWinTools {
 				} finally { CloseHandle(ht); }
 			}
 			if (needOwnerReset) {
-				int totalEntries = createdDirs.Count + jobs.Count;
+				int totalEntries = relDirs.Count + relFiles.Count;
 				RunParallel(totalEntries, idx => {
-					string entry = idx < createdDirs.Count ? createdDirs[idx] : jobs[idx - createdDirs.Count].Dst;
+					string rel = idx < relDirs.Count ? relDirs[idx] : relFiles[idx - relDirs.Count];
+					string entry = rel.Length == 0 ? tmpRoot : tmpRoot + @"\" + rel;
 					BY_HANDLE_FILE_INFORMATION oInfo; int oErr;
 					IntPtr ho = OpenNoFollow(entry, READ_CONTROL | WRITE_OWNER, FILE_SHARE_ALL, out oInfo, out oErr);
 					if (ho == INVALID_HANDLE) throw new Exception("Couldn't open " + entry + " to set owner (win32 error " + oErr + ").");
@@ -2406,38 +2626,54 @@ public static class ChopinWinTools {
 				});
 			}
 
-			// Step 4: Unprotect tmpRoot so ready's exact 6 inherited read-only ACEs propagate to every fresh entry.
+			// Step 4: Atomic rename ready\<key>.tmp-* -> ready\<key> WHILE STILL PRIVATE, retrying
+			// transient win32 errors 5/32 (e.g. Windows Defender real-time scanner finishing on new files).
+			int[] renameDelaysMs = new int[] { 25, 50, 100, 200, 400, 800, 1500, 3000 };
+			for (int attempt = 0; attempt <= renameDelaysMs.Length; attempt++) {
+				if (MoveFileExW(ToExtended(tmpRoot), ToExtended(dstRoot), 0)) {
+					renamed = true;
+					break;
+				}
+				int moveErr = Marshal.GetLastWin32Error();
+				if ((moveErr != ERROR_ACCESS_DENIED && moveErr != ERROR_SHARING_VIOLATION) || attempt == renameDelaysMs.Length) {
+					throw new Exception("Couldn't move published tools into " + dstRoot + " (win32 error " + moveErr + ").");
+				}
+				Thread.Sleep(renameDelaysMs[attempt]);
+			}
+
+			// Step 5: Unprotect dstRoot so ready's exact 6 inherited read-only ACEs propagate to every entry.
 			{
 				BY_HANDLE_FILE_INFORMATION tInfo; int tErr;
-				IntPtr ht = OpenNoFollow(tmpRoot, READ_CONTROL | WRITE_DAC, FILE_SHARE_ALL, out tInfo, out tErr);
-				if (ht == INVALID_HANDLE) throw new Exception("Couldn't publish " + tmpRoot + " (win32 error " + tErr + ").");
+				IntPtr ht = OpenNoFollow(dstRoot, READ_CONTROL | WRITE_DAC, FILE_SHARE_ALL, out tInfo, out tErr);
+				if (ht == INVALID_HANDLE) throw new Exception("Couldn't publish " + dstRoot + " (win32 error " + tErr + ").");
 				try {
 					if ((tInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-						throw new Exception(tmpRoot + " became a reparse point.");
+						throw new Exception(dstRoot + " became a reparse point.");
 					}
 					uint pubErr = SetSecurityInfo(ht, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION, IntPtr.Zero, IntPtr.Zero, pEmptyDacl, IntPtr.Zero);
-					if (pubErr != 0) throw new Exception("Couldn't publish " + tmpRoot + " (win32 error " + pubErr + ").");
+					if (pubErr != 0) throw new Exception("Couldn't publish " + dstRoot + " (win32 error " + pubErr + ").");
 				} finally { CloseHandle(ht); }
 			}
 
-			// Step 5: Verify every fresh directory and file carries the exact inherited read-only policy,
-			// connector ownership, zero reparse points, and nlink == 1.
-			RunParallel(createdDirs.Count + jobs.Count, idx => {
-				bool isDir = idx < createdDirs.Count;
-				string entry = isDir ? createdDirs[idx] : jobs[idx - createdDirs.Count].Dst;
+			// Step 6: Verify every fresh directory and file at its final path carries the exact inherited
+			// read-only policy, connector ownership, zero reparse points, and nlink == 1.
+			RunParallel(relDirs.Count + relFiles.Count, idx => {
+				bool isDir = idx < relDirs.Count;
+				string rel = isDir ? relDirs[idx] : relFiles[idx - relDirs.Count];
+				string entry = rel.Length == 0 ? dstRoot : dstRoot + @"\" + rel;
 				VerifyPublishedEntry(entry, isDir, meSid, fullSids, rxSids);
 			});
-
-			// Step 6: Atomic rename ready\<key>.tmp-* -> ready\<key>.
-			if (!MoveFileExW(ToExtended(tmpRoot), ToExtended(dstRoot), 0)) {
-				throw new Exception("Couldn't move published tools into " + dstRoot + " (win32 error " + Marshal.GetLastWin32Error() + ").");
-			}
-			renamed = true;
+			verified = true;
 			return "ok";
 		} finally {
+			while (jobQueue.Count > 0) ReleaseDir(jobQueue.Dequeue().Parent);
+			while (dirStack.Count > 0) ReleaseDir(dirStack.Pop());
+			Marshal.FreeHGlobal(enumBuf);
 			Marshal.FreeHGlobal(mainNtBuf);
 			if (!renamed) {
 				try { RemovePathRecursive(tmpRoot); } catch {}
+			} else if (!verified) {
+				try { RemovePathRecursive(dstRoot); } catch {}
 			}
 			if (pMeSid != IntPtr.Zero) LocalFree(pMeSid);
 			if (sdEmpty != IntPtr.Zero) LocalFree(sdEmpty);
@@ -2555,7 +2791,7 @@ export function windowsAccessScript(request: WindowsAccessRequest): string {
 		"\t\t'secure'  { [ChopinWinTools]::Secure([string]$req.root) }",
 		"\t\t'prepare' { [ChopinWinTools]::Prepare([string]$req.directory) }",
 		"\t\t'lend'    { [ChopinWinTools]::Lend([string[]]@($req.write), [string[]]@($req.read), [string]$req.sid) }",
-		"\t\t'publish' { [ChopinWinTools]::Publish([string]$req.from, [string]$req.into) }",
+		"\t\t'publish' { [ChopinWinTools]::Publish([string]$req.from, [string]$req.into, [string]$req.agentSid) }",
 		"\t\t'inspect' { [ChopinWinTools]::Inspect([string]$req.folder) }",
 		"\t\t'remove'  { [ChopinWinTools]::Remove([string]$req.path) }",
 		"\t\tdefault   { throw ('Unknown operation: ' + $req.op) }",
@@ -2575,13 +2811,13 @@ const STDIN_RUNNER_ENCODED = Buffer.from(
 	"utf16le",
 ).toString("base64");
 
-function runWindowsAccess(
+async function runWindowsAccess(
 	run: Command,
 	systemRoot: string,
 	request: WindowsAccessRequest,
-): { ok: true; result?: string } | { ok: false; error: string } {
+): Promise<{ ok: true; result?: string } | { ok: false; error: string }> {
 	let script = windowsAccessScript(request);
-	let out = run(
+	let out = await run(
 		join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
 		[
 			"-NoProfile",
@@ -2612,39 +2848,39 @@ function runWindowsAccess(
 
 /**
  * The root's owner and access, made and checked with native Win32 security APIs through Windows
- * PowerShell 5.1 (`ChopinWinTools`): non-following handle opens (`FILE_FLAG_OPEN_REPARSE_POINT`),
- * `\\?\` extended-length paths, UTF-8 JSON output, and numeric Win32 error checks (no localized
- * tool-output parsing).
+ * PowerShell 5.1 (`ChopinWinTools`): non-following handle opens (`FILE_FLAG_OPEN_REPARSE_POINT` /
+ * `FILE_OPEN_REPARSE_POINT`), `\\?\` extended-length paths, UTF-8 JSON output, and numeric Win32
+ * error checks (no localized tool-output parsing).
  */
 export function icaclsAccess(
 	run: Command = command,
 	systemRoot = defaultSystemRoot(),
 ): ToolsAccess {
-	let call = (request: WindowsAccessRequest, context: string) => {
-		let result = runWindowsAccess(run, systemRoot, request);
+	let call = async (request: WindowsAccessRequest, context: string) => {
+		let result = await runWindowsAccess(run, systemRoot, request);
 		if (!result.ok) throw new Error(result.error || context);
 	};
 	return {
 		async secure(root) {
-			call({ op: "secure", root }, `Couldn't make ${root} chopin's own.`);
+			await call({ op: "secure", root }, `Couldn't make ${root} chopin's own.`);
 		},
 		async prepare(directory) {
-			call({ op: "prepare", directory }, `Couldn't prepare ${directory}.`);
+			await call({ op: "prepare", directory }, `Couldn't prepare ${directory}.`);
 		},
 		async lend(folders, sid, readOnly = []) {
-			call(
+			await call(
 				{ op: "lend", write: folders, read: readOnly, sid },
 				`Couldn't let the build access ${[...folders, ...readOnly].join(", ")}.`,
 			);
 		},
-		async publish(from, into) {
-			call(
-				{ op: "publish", from, into },
+		async publish(from, into, agentSid) {
+			await call(
+				{ op: "publish", from, into, ...(agentSid ? { agentSid } : {}) },
 				`Couldn't publish ${into} from ${from}.`,
 			);
 		},
 		async remove(path) {
-			call({ op: "remove", path }, `Couldn't remove ${path}.`);
+			await call({ op: "remove", path }, `Couldn't remove ${path}.`);
 		},
 	};
 }
