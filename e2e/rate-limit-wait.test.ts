@@ -56,8 +56,12 @@ afterEach(async () => {
 	for (let cleanup of cleanups.splice(0)) await cleanup();
 });
 
-/** Atomic as a run's agent starts, `unattended` or not, given one prompt; its events in order. */
-async function atomicTurn(unattended: boolean, until: (event: Record<string, unknown>) => boolean) {
+/**
+ * Atomic as a run's agent starts, `unattended` or not, given one prompt: its events until the first
+ * of type `until`, which is given apart, as others may come with it or right after. Fails if none
+ * comes within `withinMs`, naming the events that came.
+ */
+async function atomicTurn(unattended: boolean, until: string, withinMs = 25_000) {
 	requests = 0;
 	let home = await mkdtemp(join(tmpdir(), "chopin-rate-limit-wait-"));
 	cleanups.push(() => rm(home, { recursive: true, force: true }));
@@ -104,20 +108,30 @@ async function atomicTurn(unattended: boolean, until: (event: Record<string, unk
 	});
 	cleanups.push(async () => void child.kill("SIGKILL"));
 	let events: Array<Record<string, unknown>> = [];
-	let done = new Promise<void>((resolve, reject) => {
-		child.once("exit", code => reject(new Error(`Atomic exited (${code})`)));
+	let sent = () => events.map(event => event.type).join(", ") || "nothing";
+	let picked = new Promise<Record<string, unknown>>((resolve, reject) => {
+		let timer = setTimeout(
+			() =>
+				reject(new Error(`Atomic sent no ${until} within ${withinMs / 1000} s; it sent ${sent()}`)),
+			withinMs,
+		);
+		cleanups.push(async () => clearTimeout(timer));
+		child.once(
+			"exit",
+			code => reject(new Error(`Atomic exited (${code}) before ${until}; it sent ${sent()}`)),
+		);
 		createInterface({ input: child.stdout! }).on("line", line => {
 			if (!line.trim()) return;
 			let event = JSON.parse(line) as Record<string, unknown>;
 			events.push(event);
-			if (until(event)) resolve();
+			if (event.type === until) resolve(event);
 		});
 	});
 	child.stdin!.write(
 		`${JSON.stringify({ id: "1", type: "prompt", message: "Build the plan." })}\n`,
 	);
-	await done;
-	return events;
+	let event = await picked;
+	return { events, event };
 }
 
 /** The assistant replies Atomic ended, with how each ended. */
@@ -131,12 +145,12 @@ function replies(events: Array<Record<string, unknown>>) {
 test(
 	"an unattended run's agent waits out a 70-second rate limit that an attended one fails on at once",
 	async () => {
-		let attended = await atomicTurn(false, event => event.type === "agent_settled");
-		expect(replies(attended).map(reply => reply.stopReason)).toEqual(["error"]);
+		let attended = await atomicTurn(false, "agent_settled");
+		expect(replies(attended.events).map(reply => reply.stopReason)).toEqual(["error"]);
 		expect(requests).toBe(1);
 		// The run's own settings let Atomic wait the provider's 70 seconds instead.
-		let unattended = await atomicTurn(true, event => event.type === "auto_retry_start");
-		expect(unattended.at(-1)).toMatchObject({ type: "auto_retry_start", delayMs: 70_000 });
+		let unattended = await atomicTurn(true, "auto_retry_start");
+		expect(unattended.event).toMatchObject({ delayMs: 70_000 });
 	},
 	60_000,
 );
@@ -144,7 +158,7 @@ test(
 test.skipIf(process.env.CHOPIN_TEST_SLOW !== "1")(
 	"an unattended run's agent replies once the provider's 70 seconds have passed",
 	async () => {
-		let events = await atomicTurn(true, event => event.type === "agent_settled");
+		let { events } = await atomicTurn(true, "agent_settled", 150_000);
 		expect(replies(events).map(reply => reply.stopReason)).toEqual(["error", "stop"]);
 		expect(requests).toBe(2);
 	},
