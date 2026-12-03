@@ -30,6 +30,7 @@ import {
 	installCommands,
 	installInputs,
 	layerGlibcCheck,
+	powershellWord,
 	pruneImages,
 } from "./images";
 import type { StartProbe } from "./workspace";
@@ -1152,5 +1153,16 @@ describe("builtInRecipe and buildScript for curl-installed Atomic", () => {
 		expect(recipe!.install[2]).toBe("npm install -g @bastani/atomic-acp@0.0.25");
 		let script = buildScript(recipe!, USER, LAYER);
 		expect(script).toContain('CURL_CA_BUNDLE="$A/ca-certificates.crt"');
+	});
+});
+
+describe("powershellWord quoting", () => {
+	test("powershellWord quotes commas, --, --%, and Unicode single quotes", () => {
+		expect(powershellWord("a,b")).toBe("'a,b'");
+		expect(powershellWord("--")).toBe("'--'");
+		expect(powershellWord("--%")).toBe("'--%'");
+		expect(powershellWord("a\u2018b\u2019c\u201ad\u201be")).toBe(
+			"'a\u2018\u2018b\u2019\u2019c\u201a\u201ad\u201b\u201be'",
+		);
 	});
 });

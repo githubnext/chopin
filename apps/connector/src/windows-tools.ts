@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import {
 	appendFile,
 	copyFile,
@@ -8,14 +8,13 @@ import {
 	mkdir,
 	readdir,
 	readFile,
-	readlink,
 	rename,
 	rm,
 	stat,
 	symlink,
 	writeFile,
 } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, join, sep } from "node:path";
 import {
 	cached,
 	type Downloader,
@@ -24,8 +23,9 @@ import {
 	installInputs,
 	lockImage,
 	NODE_RELEASE,
+	tryLockImage,
 } from "./images";
-import { processStart, staleLock, type StartProbe } from "./workspace";
+import { processStart, type StartProbe } from "./workspace";
 
 /** The Node.js every Windows tools directory runs its agent on: the Linux images' version, for Windows. */
 export const NODE_WINDOWS_RELEASE = {
@@ -45,24 +45,69 @@ export const GIT_WINDOWS_RELEASE = {
 	sha256: "72af905d9b890c0d3f9d5107dad790cc9a6218d9fd66514556cb790e5ea91875",
 } as const;
 
+function defaultSystemRoot() {
+	return process.env.SystemRoot || process.env.SYSTEMROOT || "C:\\Windows";
+}
+
+function defaultProgramData() {
+	return process.env.ProgramData || process.env.PROGRAMDATA || "C:\\ProgramData";
+}
+
 /**
- * Where a connector keeps its Windows tools directories: a folder of its own in ProgramData, named by
- * its state directory. Not under the user's profile, which the separate account an isolation
- * session runs as can't read.
+ * A connector's shared folder in ProgramData, named by its state directory: holds `tools\` beside
+ * per-launch folders (`launches\`, `planners\`). Not under the user's profile, which the separate
+ * account an isolation session runs as can't read.
  */
-export function windowsToolsRoot(
-	base: string,
-	programData = process.env.ProgramData || process.env.PROGRAMDATA || "C:\\ProgramData",
-) {
+export function windowsChopinRoot(base: string, programData = defaultProgramData()) {
 	return join(programData, `chopin-${createHash("sha256").update(base).digest("hex").slice(0, 8)}`);
+}
+
+/**
+ * Where a connector keeps its Windows tools directories: its own `tools` subfolder under
+ * `windowsChopinRoot(base)`, separate from `launches\` and other connector data so pruning and ACL
+ * changes on tools never touch anything else.
+ */
+export function windowsToolsRoot(base: string, programData = defaultProgramData()) {
+	return join(windowsChopinRoot(base, programData), "tools");
+}
+
+/** Subfolders inside a Windows tools root: finished directories, build staging, and connector metadata. */
+function layoutOf(root: string) {
+	return {
+		ready: join(root, "ready"),
+		stage: join(root, "stage"),
+		meta: join(root, "meta"),
+	};
+}
+
+/**
+ * Why `name` is not a path component Windows Win32 APIs can round-trip without `\\?\`, or undefined
+ * when it is valid. Rejects trailing ASCII spaces or dots, reserved DOS device names (bare or with
+ * extensions), control characters, and reserved Win32 characters.
+ */
+export function invalidWindowsName(name: string): string | undefined {
+	if (!name || name === "." || name === "..") return "empty or relative component";
+	if (name.endsWith(" ")) return "ends with a space";
+	if (name.endsWith(".")) return "ends with a dot";
+	for (let index = 0; index < name.length; index++) {
+		let code = name.charCodeAt(index);
+		if (code < 0x20) return "contains a control character";
+	}
+	if (/[<>:"/\\|?*]/.test(name)) return "contains a character Windows forbids in filenames";
+	let stem = name.split(".")[0]!.replace(/ +$/, "").toUpperCase();
+	if (/^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(COM|LPT)[1-9\u00b9\u00b2\u00b3])$/.test(stem)) {
+		return "is a reserved Windows device name";
+	}
+	return undefined;
 }
 
 /**
  * The build that makes `recipe`'s tools directory, run by Windows PowerShell 5.1 in a session of
  * its own whose agent user may write the directory and its scratch, once the connector has unpacked
- * Node and Git for Windows into it. It runs the install commands one after another in the same
- * session, each read on its own so one that doesn't parse is named, stopping at the first that
- * throws or leaves a nonzero exit code, and says which.
+ * Node and Git for Windows into it. Each install command is checked as PowerShell, then invoked as
+ * its own step script (`& $chopin_step`) so an `exit 0` ends only that command instead of silently
+ * skipping later commands, while environment variables and working directory persist and a throw or
+ * nonzero exit stops the build naming the command.
  */
 export function windowsBuildScript(recipe: ImageRecipe): string {
 	let count = recipe.install.length;
@@ -72,6 +117,12 @@ export function windowsBuildScript(recipe: ImageRecipe): string {
 	return [
 		"$ErrorActionPreference = 'Stop'",
 		"$ProgressPreference = 'SilentlyContinue'",
+		"[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)",
+		"if ($env:HTTPS_PROXY) {",
+		"\t$global:PSDefaultParameterValues['Invoke-WebRequest:Proxy'] = $env:HTTPS_PROXY",
+		"\t$global:PSDefaultParameterValues['Invoke-RestMethod:Proxy'] = $env:HTTPS_PROXY",
+		"\t[Net.WebRequest]::DefaultWebProxy = New-Object Net.WebProxy($env:HTTPS_PROXY, $true)",
+		"}",
 		'function chopin-fail([string]$words, [int]$code = 1) { [Console]::Error.WriteLine("chopin: $words"); exit $code }',
 		"& node --version",
 		'if ($LASTEXITCODE -ne 0) { chopin-fail "Node doesn\'t run (exit $LASTEXITCODE)" }',
@@ -80,9 +131,14 @@ export function windowsBuildScript(recipe: ImageRecipe): string {
 		`$chopin_commands = @(${commands.join(", ")})`,
 		`for ($chopin_at = 1; $chopin_at -le ${count}; $chopin_at++) {`,
 		"\t$chopin_source = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($chopin_commands[$chopin_at - 1]))",
-		`\ttry { $chopin_block = [scriptblock]::Create($chopin_source) } catch { chopin-fail "install command $chopin_at of ${count} isn't PowerShell: $($_.Exception.Message)" }`,
+		`\ttry { [void][scriptblock]::Create($chopin_source) } catch { chopin-fail "install command $chopin_at of ${count} isn't PowerShell: $($_.Exception.Message)" }`,
+		"\t$chopin_step = Join-Path $env:TEMP (\"chopin-step-$chopin_at-\" + [guid]::NewGuid().ToString('N') + '.ps1')",
+		"\t[IO.File]::WriteAllText($chopin_step, $chopin_source, [Text.UTF8Encoding]::new($true))",
 		"\t$global:LASTEXITCODE = 0",
-		`\ttry { . $chopin_block } catch { chopin-fail "install command $chopin_at of ${count} failed: $($_.Exception.Message)" }`,
+		"\ttry {",
+		"\t\t& $chopin_step",
+		`\t} catch { chopin-fail "install command $chopin_at of ${count} failed: $($_.Exception.Message)" }`,
+		"\tfinally { Remove-Item -LiteralPath $chopin_step -Force -ErrorAction SilentlyContinue }",
 		`\tif ($global:LASTEXITCODE -ne 0) { chopin-fail "install command $chopin_at of ${count} failed (exit $global:LASTEXITCODE)" $global:LASTEXITCODE }`,
 		"}",
 		"exit 0",
@@ -125,7 +181,7 @@ export type WindowsTools = {
 /** A writable home: the folder of the directory it is seeded from, and its parts linked, not copied. */
 export type Home = { from: string; link: string[] };
 
-/** What the build of a tools directory recorded in `<root>\<key>.json`. */
+/** What the build of a tools directory recorded in `<root>\meta\<key>.json`. */
 type ToolsRecord = {
 	key: string;
 	path: string[];
@@ -137,13 +193,26 @@ type ToolsRecord = {
 	git?: string;
 };
 
-/** The variables the directory may not set: the session's own. */
+/** The variables the directory may not set: the session's own, Windows defaults, and proxy rules. */
 const RESERVED = new Set([
 	"PATH",
+	"PATHEXT",
 	"COMSPEC",
 	"SYSTEMROOT",
+	"SYSTEMDRIVE",
 	"WINDIR",
+	"PROGRAMDATA",
+	"PROGRAMFILES",
+	"COMMONPROGRAMFILES",
+	"ALLUSERSPROFILE",
+	"PUBLIC",
 	"USERPROFILE",
+	"USERNAME",
+	"USERDOMAIN",
+	"USERDOMAIN_ROAMINGPROFILE",
+	"COMPUTERNAME",
+	"OS",
+	"PSMODULEPATH",
 	"APPDATA",
 	"LOCALAPPDATA",
 	"TEMP",
@@ -151,6 +220,11 @@ const RESERVED = new Set([
 	"HOME",
 	"HOMEDRIVE",
 	"HOMEPATH",
+	"HTTPS_PROXY",
+	"HTTP_PROXY",
+	"NO_PROXY",
+	"ALL_PROXY",
+	"NODE_USE_ENV_PROXY",
 ]);
 
 const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -162,7 +236,9 @@ const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 function inside(value: string, what: string, glob = false): string {
 	let parts = value.split(/[\\/]+/).filter(part => part !== "" && part !== ".");
 	let wrong = !parts.length || /^[A-Za-z]:/.test(value) || /^[\\/]/.test(value)
-		|| parts.some(part => part === ".." || (!(glob && part === "*") && /[:*?"<>|]/.test(part)));
+		|| parts.some(part =>
+			part === ".." || (!(glob && part === "*") && invalidWindowsName(part) !== undefined)
+		);
 	if (wrong) {
 		throw new Error(
 			`${what} names ${JSON.stringify(value)}, which isn't a folder inside the tools directory.`,
@@ -180,8 +256,8 @@ function inside(value: string, what: string, glob = false): string {
 export async function readToolsDeclarations(root: string) {
 	let read = (name: string) => readFile(join(root, ".chopin", name), "utf8").catch(() => undefined);
 	let folder = async (path: string, what: string) => {
-		let info = await stat(join(root, path)).catch(() => undefined);
-		if (!info?.isDirectory()) {
+		let info = await lstat(join(root, path)).catch(() => undefined);
+		if (!info?.isDirectory() || info.isSymbolicLink()) {
 			throw new Error(`${what} names ${path}, which the install didn't make as a folder.`);
 		}
 		return path;
@@ -193,6 +269,7 @@ export async function readToolsDeclarations(root: string) {
 		}
 	}
 	let environment: Record<string, string> = {};
+	let envNames = new Map<string, string>();
 	let env = await read("env.json");
 	if (env !== undefined) {
 		let parsed: unknown;
@@ -205,16 +282,23 @@ export async function readToolsDeclarations(root: string) {
 			throw new Error(".chopin\\env.json isn't an object of variables.");
 		}
 		for (let [name, value] of Object.entries(parsed)) {
-			if (!NAME.test(name) || RESERVED.has(name.toUpperCase())) {
+			let upper = name.toUpperCase();
+			if (!NAME.test(name) || RESERVED.has(upper)) {
 				throw new Error(`.chopin\\env.json sets ${name}, which a tools directory may not set.`);
+			}
+			let earlier = envNames.get(upper);
+			if (earlier !== undefined) {
+				throw new Error(`.chopin\\env.json sets ${name} twice (already set as ${earlier}).`);
 			}
 			if (typeof value !== "string") {
 				throw new Error(`.chopin\\env.json gives ${name} a value that isn't text.`);
 			}
+			envNames.set(upper, name);
 			environment[name] = value;
 		}
 	}
 	let homes: Record<string, Home> = {};
+	let homeNames = new Map<string, string>();
 	let homesText = await read("homes.json");
 	if (homesText !== undefined) {
 		let parsed: unknown;
@@ -227,8 +311,19 @@ export async function readToolsDeclarations(root: string) {
 			throw new Error(".chopin\\homes.json isn't an object of homes.");
 		}
 		for (let [name, value] of Object.entries(parsed)) {
-			if (!NAME.test(name) || RESERVED.has(name.toUpperCase())) {
+			let upper = name.toUpperCase();
+			if (!NAME.test(name) || RESERVED.has(upper)) {
 				throw new Error(`.chopin\\homes.json names ${name}, which a tools directory may not set.`);
+			}
+			let earlier = homeNames.get(upper);
+			if (earlier !== undefined) {
+				throw new Error(`.chopin\\homes.json names ${name} twice (already named ${earlier}).`);
+			}
+			let conflict = envNames.get(upper);
+			if (conflict !== undefined) {
+				throw new Error(
+					`.chopin\\homes.json names ${name}, which .chopin\\env.json already sets as ${conflict}.`,
+				);
 			}
 			let home = value as { from?: unknown; link?: unknown };
 			if (!home || typeof home.from !== "string") {
@@ -242,6 +337,7 @@ export async function readToolsDeclarations(root: string) {
 				inside(home.from, `.chopin\\homes.json's ${name}`),
 				`.chopin\\homes.json's ${name}`,
 			);
+			homeNames.set(upper, name);
 			homes[name] = {
 				from,
 				link: (link as string[]).map(item =>
@@ -253,7 +349,11 @@ export async function readToolsDeclarations(root: string) {
 	return { path, environment, homes };
 }
 
-/** What a session's PATH starts with for the directory at `root` that declares `path`. */
+/**
+ * What a session's PATH starts with for the directory at `root` that declares `path`. Leaves
+ * `git\usr\bin` off the Windows PATH so MSYS2 `tar`/`find`/`sort` don't shadow Windows' own in
+ * System32; `git\bin\bash.exe` prepends `/usr/bin` inside Git Bash on its own.
+ */
 export function toolsPath(root: string, path: readonly string[]) {
 	return [
 		...path.map(item => join(root, item)),
@@ -261,7 +361,6 @@ export function toolsPath(root: string, path: readonly string[]) {
 		join(root, "node"),
 		join(root, "git", "cmd"),
 		join(root, "git", "bin"),
-		join(root, "git", "usr", "bin"),
 	];
 }
 
@@ -290,9 +389,7 @@ export async function missingPrograms(folders: readonly string[], programs: read
 }
 
 /** Windows' own folders a session's PATH ends with. */
-export function windowsPath(
-	systemRoot = process.env.SystemRoot || process.env.SYSTEMROOT || "C:\\Windows",
-) {
+export function windowsPath(systemRoot = defaultSystemRoot()) {
 	return [
 		join(systemRoot, "System32"),
 		systemRoot,
@@ -324,18 +421,32 @@ export type ToolsRunner = (build: ToolsBuild) => Promise<{ code: number | null; 
 /** How the root's owner and access are made and checked (`icaclsAccess` on Windows). */
 export type ToolsAccess = {
 	/**
-	 * Makes `root` the connector's own: it alone, SYSTEM and Administrators may change it, and every
-	 * user and app container may read it, everything in it inheriting that. Throws, saying why, for
-	 * a root another user owns.
+	 * Creates `root` (and its `ready`, `stage`, and `meta` layout, plus its `chopin-<id>` parent
+	 * when applicable) without following links, verifies no path is a reparse point or owned by
+	 * another user, and sets their protected ACLs. Throws, saying why, for a hijacked or
+	 * foreign-owned path.
 	 */
 	secure(root: string): Promise<void>;
-	/** Lets the agent user `sid` change `folders` and everything in them. */
-	lend(folders: string[], sid: string): Promise<void>;
 	/**
-	 * Takes `folder` back once its build's session has ended: everything in it gets the root's access
-	 * again, which lets no agent user change anything. Throws, saying why, when it can't.
+	 * Creates `directory` atomically with a protected private ACL (connector, SYSTEM, Administrators
+	 * only — never readable by Users or app containers while building).
 	 */
-	reclaim(folder: string): Promise<void>;
+	prepare?(directory: string): Promise<void>;
+	/**
+	 * Lets the agent user `sid` change `folders` (Modify) and read `readOnly` folders (RX), without
+	 * following links.
+	 */
+	lend(folders: string[], sid: string, readOnly?: string[]): Promise<void>;
+	/**
+	 * Takes `folder` back once its build's session has ended: locks down to private without following
+	 * links, refuses any reparse point or unroundtrippable Win32 name or external hard link, resets
+	 * every owner to the connector account, unprotects `folder` to inherit the read-only policy of
+	 * `ready\`, and verifies every entry's own security descriptor matches that policy while no other
+	 * session can write there. Throws, saying why, when it can't.
+	 */
+	reclaim(folder: string, lentSid?: string): Promise<void>;
+	/** Removes `path` recursively without following links, supporting extended-length `\\?\` paths. */
+	remove?(path: string): Promise<void>;
 };
 
 export type WindowsToolsOptions = {
@@ -350,6 +461,8 @@ export type WindowsToolsOptions = {
 	building?: (recipes: ImageRecipe[]) => void;
 	/** Hears that another chopin is building or checking one, and waits for it. */
 	waiting?: (recipes: ImageRecipe[]) => void;
+	/** Hears about non-fatal warnings, such as a locked `.dead-*` leftover an admin must clean up. */
+	warn?: (message: string) => void;
 	/** How a lock's process is read (`processStart`). */
 	probe?: StartProbe;
 	/** Windows' own folder; the host's unless said. */
@@ -370,7 +483,7 @@ export type Unpacker = (archive: string, into: string) => Promise<void>;
  * Symbolic links are left out: making one takes a privilege a standard user doesn't have, and the
  * ones Git for Windows carries (`dev/fd`, `etc/mtab`) name POSIX paths its runtime emulates.
  */
-export function windowsTar(systemRoot = process.env.SystemRoot || "C:\\Windows"): Unpacker {
+export function windowsTar(systemRoot = defaultSystemRoot()): Unpacker {
 	let tar = join(systemRoot, "System32", "tar.exe");
 	return async (archive, into) => {
 		let links = symbolicLinks(await runTar(tar, ["-tvf", archive], archive));
@@ -439,15 +552,45 @@ function sentence(text: string) {
 	return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
-/** Writes `<key>.json` whole: a chopin reads the record before it or after it, never half. */
-async function writeRecord(root: string, key: string, record: ToolsRecord) {
-	let temporary = join(root, `${key}.json-${process.pid}-${randomBytes(4).toString("hex")}`);
+function isRetryableWindowsFsError(error: unknown) {
+	let code = (error as NodeJS.ErrnoException | undefined)?.code;
+	return code === "EPERM" || code === "EACCES" || code === "EBUSY";
+}
+
+/**
+ * Writes `<root>\meta\<key>.json` whole: a chopin reads the record before it or after it, never
+ * half. Retries Windows sharing collisions (`EPERM`/`EACCES`/`EBUSY`) when overwriting a record
+ * another chopin concurrently reads.
+ */
+async function writeRecord(
+	root: string,
+	key: string,
+	record: ToolsRecord,
+	ops: { rename?: typeof rename } = {},
+) {
+	let renameFile = ops.rename ?? rename;
+	let meta = layoutOf(root).meta;
+	let temporary = join(meta, `${key}.json-${process.pid}-${randomBytes(4).toString("hex")}`);
+	let destination = join(meta, `${key}.json`);
 	await writeFile(temporary, JSON.stringify(record));
-	await rename(temporary, join(root, `${key}.json`));
+	try {
+		for (let attempt = 0;; attempt++) {
+			try {
+				await renameFile(temporary, destination);
+				return;
+			} catch (error) {
+				if (!isRetryableWindowsFsError(error) || attempt >= 10) throw error;
+				await new Promise(resolve => setTimeout(resolve, Math.min(10 * 2 ** attempt, 250)));
+			}
+		}
+	} catch (error) {
+		await rm(temporary, { force: true }).catch(() => {});
+		throw error;
+	}
 }
 
 function toolsOf(root: string, record: ToolsRecord): WindowsTools {
-	let directory = join(root, record.key);
+	let directory = join(layoutOf(root).ready, record.key);
 	return {
 		key: record.key,
 		root: directory,
@@ -461,17 +604,41 @@ function toolsOf(root: string, record: ToolsRecord): WindowsTools {
 	};
 }
 
-/** The directory `<root>\<key>`, as its build recorded it. */
+/** The directory `<root>\ready\<key>`, as its build recorded it in `<root>\meta\<key>.json`. */
 function recorded(root: string, key: string): ToolsRecord | undefined {
 	try {
-		let record = JSON.parse(readFileSync(join(root, `${key}.json`), "utf8")) as ToolsRecord;
+		let { meta, ready } = layoutOf(root);
+		let record = JSON.parse(readFileSync(join(meta, `${key}.json`), "utf8")) as ToolsRecord;
 		if (record.key !== key || !Array.isArray(record.path) || !Array.isArray(record.programs)) {
 			return undefined;
 		}
-		if (!statSync(join(root, key)).isDirectory()) return undefined;
+		let info = lstatSync(join(ready, key));
+		if (!info.isDirectory() || info.isSymbolicLink()) return undefined;
 		return { ...record, environment: record.environment ?? {}, homes: record.homes ?? {} };
 	} catch {
 		return undefined;
+	}
+}
+
+let reparseCheck: Promise<((path: string) => boolean) | undefined> | undefined;
+
+function windowsReparseCheck() {
+	if (process.platform !== "win32" || typeof Bun === "undefined") return Promise.resolve(undefined);
+	return reparseCheck ??= import("./windows-host").then(mod => mod.isReparsePoint, () => undefined);
+}
+
+/** Ensures a directory exists without following a symlink or Windows reparse point at `path`. */
+async function ensureNonLinkDir(path: string) {
+	let isReparse = await windowsReparseCheck();
+	if (isReparse?.(path)) throw new Error(`${path} is a reparse point, not a real directory.`);
+	try {
+		let info = await lstat(path);
+		if (info.isSymbolicLink() || !info.isDirectory()) {
+			throw new Error(`${path} is not a real directory.`);
+		}
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		await mkdir(path, { recursive: true });
 	}
 }
 
@@ -479,17 +646,21 @@ function recorded(root: string, key: string): ToolsRecord | undefined {
  * The tools directory each program of `recipes` runs with: one per key, so recipes with the same
  * install share one, built once and checked for all their programs. A directory is found where it
  * was built before, and checked for any program it wasn't checked for then; otherwise it is built
- * at `<root>\<key>`, in place, since Windows tools keep the paths they were installed at, and
- * recorded in `<root>\<key>.json` once it passed. One build of a key runs at a time: in this
- * process every caller shares the one under way, and across the chopins on a root one holds
- * `<key>.lock` while another waits for it and finds the directory made.
+ * at `<root>\ready\<key>`, in place, since Windows tools keep the paths they were installed at,
+ * private during the build and published read-only only after reclaim verifies every entry's own
+ * descriptor and owner. One build of a key runs at a time: in this process every caller shares the
+ * one under way, and across chopins on a root one holds `<root>\meta\<key>.lock`.
  */
 export async function windowsToolsStore(
 	recipes: Map<string, ImageRecipe>,
 	options: WindowsToolsOptions,
 ): Promise<WindowsToolsStore> {
-	await mkdir(options.root, { recursive: true });
+	// Secure creates and verifies the root (and parent/subfolders) BEFORE any filesystem call on it.
 	await options.access.secure(options.root);
+	let layout = layoutOf(options.root);
+	for (let folder of [options.root, layout.ready, layout.stage, layout.meta]) {
+		await ensureNonLinkDir(folder);
+	}
 	let groups = new Map<string, { recipes: ImageRecipe[]; programs: string[]; inputs?: string }>();
 	for (let [program, recipe] of recipes) {
 		let inputs = recipe.from === undefined
@@ -556,20 +727,38 @@ function lastLines(output: string) {
 	return output.trim().split(/\r?\n/).slice(-12).join("\n");
 }
 
-/** The command line Windows PowerShell runs `script` with, read from a file. */
+/**
+ * The command line Windows PowerShell runs `script` with, passed via `-EncodedCommand` so `script`
+ * is immune to `cmd /c` outer-quote stripping, `%VAR%` expansion, spaces, ampersands, and
+ * PowerShell 5.1 Unicode quote delimiters whether invoked directly or through `cmd /c`.
+ */
 export function powershellCommand(script: string, systemRoot = "C:\\Windows") {
 	let powershell = join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-	return `${commandWord(powershell)} -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ${
-		commandWord(script)
-	}`;
+	let scriptB64 = Buffer.from(script, "utf8").toString("base64");
+	let runner = [
+		"$ProgressPreference = 'SilentlyContinue'",
+		"$ErrorActionPreference = 'Stop'",
+		"$global:LASTEXITCODE = 0",
+		`& ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${scriptB64}')))`,
+		"exit $global:LASTEXITCODE",
+	].join("; ");
+	let encoded = Buffer.from(runner, "utf16le").toString("base64");
+	return `${
+		commandWord(powershell)
+	} -NoProfile -NonInteractive -OutputFormat Text -ExecutionPolicy Bypass -EncodedCommand ${encoded}`;
 }
 
-/**
- * A path as a session's `cmd /c` passes it on: quoted only when it has to be, since `cmd /c` drops
- * the first and last quote of a line that starts with one.
- */
+/** Quotes an executable path only when needed; `-EncodedCommand` ensures the line never ends in `"`. */
 function commandWord(path: string) {
 	return /^[^\s"&|<>^()%!,;=]+$/.test(path) ? path : `"${path}"`;
+}
+
+async function removeTree(path: string, access?: ToolsAccess) {
+	if (access?.remove) {
+		await access.remove(path);
+		return;
+	}
+	await rm(path, { recursive: true, force: true });
 }
 
 async function ensureTools(
@@ -581,16 +770,17 @@ async function ensureTools(
 	let programs = [...new Set(recipes.flatMap(recipe => recipe.programs))];
 	let name = imageName(recipes).replace(/image/g, "tools");
 	let root = options.root;
-	let systemRoot = options.systemRoot ?? process.env.SystemRoot ?? process.env.SYSTEMROOT
-		?? "C:\\Windows";
+	let { ready, stage, meta } = layoutOf(root);
+	let systemRoot = options.systemRoot ?? defaultSystemRoot();
+	let warn = options.warn ?? ((message: string) => console.warn(message));
 	let release = await lockImage(
-		join(root, `${key}.lock`),
+		join(meta, `${key}.lock`),
 		() => options.waiting?.(recipes),
 		options.probe ?? processStart(),
 	);
-	let directory = join(root, key);
-	let scratch = join(root, `${key}.build`);
-	let given = join(root, `${key}.in`);
+	let directory = join(ready, key);
+	let scratch = join(stage, `${key}.build`);
+	let given = join(stage, `${key}.in`);
 	try {
 		let found = recorded(root, key);
 		if (found) {
@@ -611,8 +801,9 @@ async function ensureTools(
 		// session may have outlived its chopin and still hold it, so such sessions end first.
 		let left = [directory, scratch, given];
 		if (left.some(path => existsSync(path))) await options.sweep?.();
-		for (let path of left) await setAside(path);
-		await mkdir(directory);
+		for (let path of left) await setAside(path, options.access, warn);
+		if (options.access.prepare) await options.access.prepare(directory);
+		else await mkdir(directory);
 		await mkdir(scratch);
 		await mkdir(given);
 		let recipe = recipes[0]!;
@@ -629,7 +820,7 @@ async function ensureTools(
 			throw new Error("The Node.js archive isn't one folder, as the pinned one is.");
 		}
 		await rename(join(unpacked, top), join(directory, "node"));
-		await rm(unpacked, { recursive: true, force: true });
+		await removeTree(unpacked, options.access);
 		let git = await cached(options.base, pins.git.url, pins.git.sha256, options.download);
 		await mkdir(join(directory, "git"));
 		await unpack(git, join(directory, "git"));
@@ -667,19 +858,25 @@ async function ensureTools(
 			npm_config_audit: "false",
 			CHOPIN_BUILD: scratch,
 		});
+		let lentSid: string | undefined;
 		let result = await options.run({
 			commandLine: powershellCommand(script, systemRoot),
 			cwd: scratch,
 			environment,
-			lend: sid => options.access.lend([directory, scratch], sid),
+			lend: async sid => {
+				lentSid = sid;
+				await options.access.lend([directory, scratch], sid, [given]);
+			},
 		});
 		if (result.code !== 0) {
 			throw new Error(`Couldn't build ${name} (exit ${result.code}):\n${lastLines(result.output)}`);
 		}
-		// Its session has ended, so nothing changes it from here on: it must lead nowhere outside
-		// itself, and then no agent user may change anything in it.
+		// Reclaim FIRST (locks down to private without following links, resets every owner and DACL,
+		// rejects reparse points / invalid Win32 names / external hard links, publishes read-only, and
+		// verifies every entry's own descriptor), THEN check selfContained while no other session can
+		// write anywhere in the directory.
+		await options.access.reclaim(directory, lentSid);
 		await selfContained(directory);
-		await options.access.reclaim(directory);
 		let declared = await readToolsDeclarations(directory).catch(error => {
 			throw new Error(
 				`${sentence(name)} was built, but ${
@@ -709,11 +906,13 @@ async function ensureTools(
 		await writeRecord(root, key, record);
 		return toolsOf(root, record);
 	} catch (error) {
-		if (!recorded(root, key)) await rm(directory, { recursive: true, force: true }).catch(() => {});
+		if (!recorded(root, key)) {
+			await removeTree(directory, options.access).catch(() => {});
+		}
 		throw error;
 	} finally {
-		await rm(scratch, { recursive: true, force: true }).catch(() => {});
-		await rm(given, { recursive: true, force: true }).catch(() => {});
+		await removeTree(scratch, options.access).catch(() => {});
+		await removeTree(given, options.access).catch(() => {});
 		await release();
 	}
 }
@@ -721,9 +920,10 @@ async function ensureTools(
 /**
  * Moves what an unfinished build left out of the way, then removes it if it can. A session's agent
  * user owns what it made and may have shut the connector out of a folder in it, which only an
- * administrator can then remove; moving the whole aside needs no access to what is inside.
+ * administrator can then remove; moving the whole aside needs no access to what is inside. When
+ * removal fails, warns so an administrator knows to clean up the `.dead-*` folder.
  */
-async function setAside(path: string) {
+async function setAside(path: string, access: ToolsAccess, warn: (message: string) => void) {
 	let aside = `${path}.dead-${randomBytes(4).toString("hex")}`;
 	try {
 		await rename(path, aside);
@@ -736,39 +936,79 @@ async function setAside(path: string) {
 			{ cause: error },
 		);
 	}
-	await rm(aside, { recursive: true, force: true }).catch(() => {});
+	try {
+		await removeTree(aside, access);
+	} catch (error) {
+		warn(
+			`Couldn't remove leftover ${aside} (${
+				error instanceof Error ? error.message : String(error)
+			}). Have an administrator remove it to reclaim disk space.`,
+		);
+	}
 }
 
 /**
- * Refuses a built directory that leads outside itself: a junction or symbolic link to elsewhere,
- * or a file also linked from elsewhere. Its build's agent user made all of it, and neither chopin,
- * which reads and copies from it, nor a session may be led past it.
+ * Refuses a built directory that contains any reparse point (junction, symlink, mount point,
+ * AF_UNIX socket, or any other tag — including on `directory` itself), any entry whose name Win32
+ * cannot round-trip (trailing space or dot, reserved DOS device name, `\\?\`-only characters), or
+ * any file also linked from outside the directory. On Windows, runs a Win32 `\\?\` non-following
+ * walk so long paths, trailing spaces/dots, and arbitrary reparse tags are never hidden by Win32
+ * path normalization or `lstat`.
  */
-export async function selfContained(directory: string) {
-	let links = new Map<bigint, { nlink: bigint; seen: bigint; path: string }>();
+export async function selfContained(
+	directory: string,
+	options: { run?: Command; systemRoot?: string } = {},
+) {
+	if (process.platform === "win32" && !options.run) {
+		let result = runWindowsAccess(command, options.systemRoot ?? defaultSystemRoot(), {
+			op: "inspect",
+			folder: directory,
+		});
+		if (!result.ok) throw new Error(result.error);
+		return;
+	}
+	if (options.run) {
+		let result = runWindowsAccess(options.run, options.systemRoot ?? defaultSystemRoot(), {
+			op: "inspect",
+			folder: directory,
+		});
+		if (!result.ok) throw new Error(result.error);
+		return;
+	}
+	let rootInfo = await lstat(directory).catch(error => {
+		throw new Error(`Couldn't inspect ${directory}, which its build made: ${error.message}`);
+	});
+	if (rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) {
+		throw new Error(`${directory} is a link or not a directory.`);
+	}
+	let links = new Map<string, { nlink: bigint; seen: bigint; path: string }>();
 	let walk = async (folder: string) => {
 		let entries = await readdir(folder, { withFileTypes: true }).catch(error => {
 			throw new Error(`Couldn't look through ${folder}, which its build made: ${error.message}`);
 		});
-		// The entry's own type, not lstat's alone: Bun's lstat reads a junction to a volume path
-		// (`\\?\Volume{…}\…`) as the folder it leads to, while the entry knows it is a link.
 		for (let entry of entries) {
 			let path = join(folder, entry.name);
+			let badName = invalidWindowsName(entry.name);
+			if (badName) {
+				throw new Error(`${path} has a name Windows can't round-trip (${badName}).`);
+			}
 			let info = await lstat(path, { bigint: true });
 			if (entry.isSymbolicLink() || info.isSymbolicLink()) {
-				let target = await readlink(path).then(to => resolve(dirname(path), to), () => undefined);
-				let inside = target === undefined ? ".." : relative(directory, target);
-				if (inside.startsWith("..") || isAbsolute(inside)) {
-					throw new Error(
-						`${path} leads outside the tools directory${target ? `, to ${target}` : ""}.`,
-					);
-				}
-			} else if (info.isDirectory()) {
+				throw new Error(
+					`${path} is a link or reparse point, which a tools directory may not hold.`,
+				);
+			}
+			if (info.isDirectory()) {
 				await walk(path);
-			} else if (info.nlink > 1n) {
-				let link = links.get(info.ino) ?? { nlink: info.nlink, seen: 0n, path };
-				link.seen++;
-				links.set(info.ino, link);
+			} else if (info.isFile()) {
+				if (info.nlink > 1n) {
+					let id = `${info.dev}:${info.ino}`;
+					let link = links.get(id) ?? { nlink: info.nlink, seen: 0n, path };
+					link.seen++;
+					links.set(id, link);
+				}
+			} else {
+				throw new Error(`${path} is neither a regular file nor a directory.`);
 			}
 		}
 	};
@@ -840,82 +1080,109 @@ async function copyTree(from: string, to: string) {
 }
 
 /**
- * Removes the tools directories and unfinished builds no key in `keep` or `inUse` (the keys live
- * sessions run with) names, and leaves a key another chopin holds the lock of. A directory Windows
- * still holds a file of goes on a later prune.
+ * Removes tools directories and unfinished builds under `root` (`ready/`, `stage/`, `meta/`) that
+ * no key in `keep` or `inUse` names. Acquires a per-key try-lock (`tryLockImage`) before removing
+ * any key's artifacts and respects `.lock.takeover`, so pruning never races a concurrent build or
+ * stale-lock takeover. Never follows reparse points at `root` or its subfolders. Reports and
+ * returns any leftover paths (such as locked `.dead-*` folders) that could not be removed.
  */
 export async function pruneWindowsTools(
 	root: string,
 	keep: readonly string[],
 	inUse: readonly string[] = [],
 	probe: StartProbe = processStart(),
-) {
-	let names: string[];
-	try {
-		names = await readdir(root);
-	} catch {
-		return;
+	options: { access?: ToolsAccess; warn?: (message: string) => void } = {},
+): Promise<string[]> {
+	let isReparse = await windowsReparseCheck();
+	if (isReparse?.(root)) return [];
+	let rootInfo = await lstat(root).catch(() => undefined);
+	if (!rootInfo || rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) return [];
+	let layout = layoutOf(root);
+	for (let sub of [layout.ready, layout.stage, layout.meta]) {
+		if (isReparse?.(sub)) return [];
+		let info = await lstat(sub).catch(() => undefined);
+		if (info && (info.isSymbolicLink() || !info.isDirectory())) return [];
 	}
-	let held = new Set<string>();
-	for (let name of names) {
-		if (name.endsWith(".lock") && !await staleLock(join(root, name), probe)) {
-			held.add(name.slice(0, -".lock".length));
-		}
+	let list = (dir: string) => readdir(dir).catch(() => [] as string[]);
+	let [readyNames, stageNames, metaNames] = await Promise.all([
+		list(layout.ready),
+		list(layout.stage),
+		list(layout.meta),
+	]);
+	let keys = new Set<string>();
+	for (let name of [...readyNames, ...stageNames, ...metaNames]) {
+		let key = basename(name).split(".")[0];
+		if (key) keys.add(key);
 	}
 	let kept = new Set([...keep, ...inUse]);
-	for (let name of names) {
-		let key = basename(name).split(".")[0]!;
-		if (held.has(key)) continue;
-		if (kept.has(key) && (name === key || name === `${key}.json`)) continue;
-		if (name.includes(".lock-") || name.includes(".json-")) {
-			let made = await stat(join(root, name)).then(info => info.mtimeMs, () => 0);
-			if (Date.now() - made < 60_000) continue;
+	let warn = options.warn ?? ((message: string) => console.warn(message));
+	let remaining: string[] = [];
+	let tryDelete = async (path: string) => {
+		try {
+			await removeTree(path, options.access);
+		} catch (error) {
+			remaining.push(path);
+			warn(
+				`Couldn't remove ${path} while pruning Windows tools (${
+					error instanceof Error ? error.message : String(error)
+				}). Have an administrator remove it if it persists.`,
+			);
 		}
-		await rm(join(root, name), { recursive: true, force: true }).catch(() => {});
+	};
+	let metaExists = existsSync(layout.meta);
+	for (let key of keys) {
+		if (!metaExists) await mkdir(layout.meta, { recursive: true }).catch(() => {});
+		let release = await tryLockImage(join(layout.meta, `${key}.lock`), probe);
+		if (!release) continue;
+		try {
+			let [curReady, curStage, curMeta] = await Promise.all([
+				list(layout.ready),
+				list(layout.stage),
+				list(layout.meta),
+			]);
+			let isKey = (name: string) => basename(name).split(".")[0] === key;
+			if (!kept.has(key)) {
+				// Remove record first so no reader sees a directory being removed as recorded.
+				if (curMeta.includes(`${key}.json`)) {
+					await tryDelete(join(layout.meta, `${key}.json`));
+				}
+			}
+			for (let name of curReady.filter(isKey)) {
+				if (kept.has(key) && name === key) continue;
+				await tryDelete(join(layout.ready, name));
+			}
+			for (let name of curStage.filter(isKey)) {
+				await tryDelete(join(layout.stage, name));
+			}
+			for (let name of curMeta.filter(isKey)) {
+				if (name === `${key}.lock` || name === `${key}.lock.takeover`) continue;
+				if (kept.has(key) && name === `${key}.json`) continue;
+				if (name.includes(".lock-") || name.includes(".json-")) {
+					let made = await lstat(join(layout.meta, name)).then(info => info.mtimeMs, () => 0);
+					if (Date.now() - made < 60_000) continue;
+				}
+				await tryDelete(join(layout.meta, name));
+			}
+		} finally {
+			await release();
+		}
 	}
+	return remaining;
 }
 
-/**
- * A Windows PowerShell script that prints, a line each, the parts of `folder`, it included, whose
- * access isn't all inherited: protected from what their folder gives, holding entries of their
- * own, or unreadable. It looks at links but doesn't follow them. It reads 90,000 in 5 s, where
- * `icacls /t` takes 90.
- */
-export function ownAccessScript(folder: string) {
-	return `
-$ErrorActionPreference = 'Stop'
-$sid = [Security.Principal.SecurityIdentifier]
-$own = New-Object Collections.Generic.List[string]
-function check([string]$path, [bool]$folder) {
-	try {
-		$acl = if ($folder) { [IO.Directory]::GetAccessControl($path, 'Access') } else { [IO.File]::GetAccessControl($path, 'Access') }
-		if ($acl.AreAccessRulesProtected -or $acl.GetAccessRules($true, $false, $sid).Count) { $own.Add($path) }
-	} catch { $own.Add($path) }
-}
-$folders = New-Object Collections.Generic.Stack[string]
-$folders.Push('${folder.replaceAll("'", "''")}')
-check $folders.Peek() $true
-while ($folders.Count) {
-	$at = $folders.Pop()
-	try { $entries = [IO.Directory]::GetFileSystemEntries($at) } catch { $own.Add($at); continue }
-	foreach ($entry in $entries) {
-		$attributes = [IO.File]::GetAttributes($entry)
-		$isFolder = [bool]($attributes -band [IO.FileAttributes]::Directory)
-		check $entry $isFolder
-		if ($isFolder -and -not ($attributes -band [IO.FileAttributes]::ReparsePoint)) { $folders.Push($entry) }
-	}
-}
-$own`;
-}
-
-/** Runs a Windows program and answers what it printed, or throws with its words. */
-type Command = (
+/** Runs a Windows program and answers what it printed. */
+export type Command = (
 	program: string,
 	args: string[],
+	input?: string,
 ) => { status: number | null; stdout: string; stderr: string };
 
-const command: Command = (program, args) => {
-	let result = spawnSync(program, args, { encoding: "utf8", windowsHide: true });
+const command: Command = (program, args, input) => {
+	let result = spawnSync(program, args, {
+		encoding: "utf8",
+		windowsHide: true,
+		...(input === undefined ? {} : { input }),
+	});
 	return {
 		status: result.status,
 		stdout: result.stdout ?? "",
@@ -923,115 +1190,1036 @@ const command: Command = (program, args) => {
 	};
 };
 
+/** Request sent to the Win32 C# access helper. */
+export type WindowsAccessRequest =
+	| { op: "secure"; root: string }
+	| { op: "prepare"; directory: string }
+	| { op: "lend"; write: string[]; read: string[]; sid: string }
+	| { op: "reclaim"; folder: string; lentSid?: string }
+	| { op: "inspect"; folder: string }
+	| { op: "remove"; path: string };
+
 /**
- * The root's owner and access, made and checked with Windows' own tools: `whoami` names the
- * connector's user, PowerShell reads the root's owner, and `icacls` sets its access. A root another
- * user owns is refused rather than taken: what is in it may be theirs. One the Administrators group or
- * SYSTEM owns is the connector's to use, as everything is theirs anyway.
+ * Native Win32 helper compiled inside Windows PowerShell 5.1. Every path uses the `\\?\`
+ * extended-length prefix (no 260-char MAX_PATH limit, no trailing-space/dot stripping, no DOS
+ * device translation), every open passes `FILE_FLAG_OPEN_REPARSE_POINT` (never follows junctions,
+ * symlinks, or mount points), every ACL check inspects binary ACEs via `GetSecurityInfo` +
+ * `GetAclInformation` + `GetAce` (zero localized tool output parsing), and every lockdown writes
+ * strictly to the single open handle via `SetKernelObjectSecurity` before publishing via
+ * `SetSecurityInfo`.
+ */
+const WIN32_TOOLS_CS = String.raw`
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Text.RegularExpressions;
+
+public static class ChopinWinTools {
+	const uint FILE_ATTRIBUTE_READONLY = 0x00000001u;
+	const uint FILE_ATTRIBUTE_DIRECTORY = 0x00000010u;
+	const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400u;
+	const uint FILE_SHARE_READ = 0x00000001u;
+	const uint FILE_SHARE_ALL = 0x00000007u;
+	const uint OPEN_EXISTING = 3u;
+	const uint NO_FOLLOW = 0x02200000u; // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+	const uint READ_CONTROL = 0x00020000u;
+	const uint WRITE_DAC = 0x00040000u;
+	const uint WRITE_OWNER = 0x00080000u;
+	const uint OWNER_SECURITY_INFORMATION = 0x00000001u;
+	const uint DACL_SECURITY_INFORMATION = 0x00000004u;
+	const uint PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000u;
+	const uint UNPROTECTED_DACL_SECURITY_INFORMATION = 0x20000000u;
+	const int SE_FILE_OBJECT = 1;
+	const ushort SE_DACL_PROTECTED = 0x1000;
+	const byte ACCESS_ALLOWED_ACE_TYPE = 0;
+	const byte OBJECT_INHERIT_ACE = 0x01;
+	const byte CONTAINER_INHERIT_ACE = 0x02;
+	const byte INHERITED_ACE = 0x10;
+	const uint RIGHTS_FULL = 0x001F01FFu;
+	const uint RIGHTS_RX = 0x001200A9u;
+	const uint RIGHTS_MODIFY = 0x001301BFu;
+	const int ERROR_FILE_NOT_FOUND = 2;
+	const int ERROR_PATH_NOT_FOUND = 3;
+	const int ERROR_ACCESS_DENIED = 5;
+	const int ERROR_NO_MORE_FILES = 18;
+	const int ERROR_SHARING_VIOLATION = 32;
+	const int ERROR_ALREADY_EXISTS = 183;
+	const int FIND_FIRST_EX_LARGE_FETCH = 2;
+	static readonly IntPtr INVALID_HANDLE = new IntPtr(-1);
+
+	const string SID_SYSTEM = "S-1-5-18";
+	const string SID_ADMINS = "S-1-5-32-544";
+	const string SID_USERS = "S-1-5-32-545";
+	const string SID_APP_PACKAGES = "S-1-15-2-1";
+	const string SID_RESTRICTED_APP_PACKAGES = "S-1-15-2-2";
+
+	[StructLayout(LayoutKind.Sequential)]
+	struct SECURITY_ATTRIBUTES {
+		public int nLength;
+		public IntPtr lpSecurityDescriptor;
+		public bool bInheritHandle;
+	}
+
+	[StructLayout(LayoutKind.Sequential)]
+	struct FILETIME { public uint Low; public uint High; }
+
+	[StructLayout(LayoutKind.Sequential)]
+	struct BY_HANDLE_FILE_INFORMATION {
+		public uint dwFileAttributes;
+		public FILETIME ftCreationTime;
+		public FILETIME ftLastAccessTime;
+		public FILETIME ftLastWriteTime;
+		public uint dwVolumeSerialNumber;
+		public uint nFileSizeHigh;
+		public uint nFileSizeLow;
+		public uint nNumberOfLinks;
+		public uint nFileIndexHigh;
+		public uint nFileIndexLow;
+	}
+
+	[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+	struct WIN32_FIND_DATAW {
+		public uint dwFileAttributes;
+		public FILETIME ftCreationTime;
+		public FILETIME ftLastAccessTime;
+		public FILETIME ftLastWriteTime;
+		public uint nFileSizeHigh;
+		public uint nFileSizeLow;
+		public uint dwReserved0;
+		public uint dwReserved1;
+		[MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+		public string cFileName;
+		[MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+		public string cAlternateFileName;
+	}
+
+	[StructLayout(LayoutKind.Sequential)]
+	struct ACL_SIZE_INFORMATION {
+		public uint AceCount;
+		public uint AceBytesInUse;
+		public uint AceBytesFree;
+	}
+
+	[StructLayout(LayoutKind.Sequential)]
+	struct ACE_HEADER {
+		public byte AceType;
+		public byte AceFlags;
+		public ushort AceSize;
+	}
+
+	[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+	static extern IntPtr CreateFileW(string path, uint access, uint share, IntPtr sa, uint disp, uint flags, IntPtr tmpl);
+
+	[DllImport("kernel32.dll", SetLastError = true)]
+	static extern bool GetFileInformationByHandle(IntPtr h, out BY_HANDLE_FILE_INFORMATION info);
+
+	[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+	static extern bool CreateDirectoryW(string path, ref SECURITY_ATTRIBUTES sa);
+
+	[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+	static extern bool RemoveDirectoryW(string path);
+
+	[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+	static extern bool DeleteFileW(string path);
+
+	[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+	static extern bool SetFileAttributesW(string path, uint attrs);
+
+	[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+	static extern IntPtr FindFirstFileExW(string path, int infoLevel, out WIN32_FIND_DATAW data, int searchOp, IntPtr filter, int flags);
+
+	[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+	static extern bool FindNextFileW(IntPtr h, out WIN32_FIND_DATAW data);
+
+	[DllImport("kernel32.dll", SetLastError = true)]
+	static extern bool FindClose(IntPtr h);
+
+	[DllImport("kernel32.dll", SetLastError = true)]
+	static extern bool CloseHandle(IntPtr h);
+
+	[DllImport("kernel32.dll")]
+	static extern IntPtr LocalFree(IntPtr h);
+
+	[DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+	static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl, uint rev, out IntPtr sd, out uint sz);
+
+	[DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+	static extern bool ConvertStringSidToSidW(string sid, out IntPtr pSid);
+
+	[DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+	static extern bool ConvertSidToStringSidW(IntPtr pSid, out IntPtr str);
+
+	[DllImport("advapi32.dll", SetLastError = true)]
+	static extern bool GetSecurityDescriptorDacl(IntPtr sd, out bool present, out IntPtr dacl, out bool defaulted);
+
+	[DllImport("advapi32.dll", SetLastError = true)]
+	static extern bool GetSecurityDescriptorControl(IntPtr sd, out ushort control, out uint rev);
+
+	[DllImport("advapi32.dll", SetLastError = true)]
+	static extern uint GetSecurityInfo(IntPtr h, int objType, uint secInfo, out IntPtr owner, out IntPtr group, out IntPtr dacl, out IntPtr sacl, out IntPtr sd);
+
+	[DllImport("advapi32.dll", SetLastError = true)]
+	static extern uint SetSecurityInfo(IntPtr h, int objType, uint secInfo, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl);
+
+	[DllImport("advapi32.dll", SetLastError = true)]
+	static extern bool SetKernelObjectSecurity(IntPtr h, uint secInfo, IntPtr sd);
+
+	[DllImport("advapi32.dll", SetLastError = true)]
+	static extern bool GetAclInformation(IntPtr dacl, out ACL_SIZE_INFORMATION info, uint len, int infoClass);
+
+	[DllImport("advapi32.dll", SetLastError = true)]
+	static extern bool GetAce(IntPtr dacl, uint index, out IntPtr ace);
+
+	static string CurrentUserSid() {
+		return WindowsIdentity.GetCurrent().User.Value;
+	}
+
+	static string NormalizePath(string raw) {
+		if (string.IsNullOrEmpty(raw)) throw new Exception("Empty Windows path.");
+		string p = raw.Replace('/', '\\');
+		if (p.StartsWith(@"\\?\")) p = p.Substring(4);
+		while (p.Length > 3 && p.EndsWith(@"\") && !(p.Length == 3 && p[1] == ':')) {
+			p = p.Substring(0, p.Length - 1);
+		}
+		if (!Regex.IsMatch(p, @"^[A-Za-z]:\\") && !p.StartsWith(@"\\")) {
+			throw new Exception("Path is not absolute: " + raw);
+		}
+		string[] parts = p.Substring(p.StartsWith(@"\\") ? 2 : 3).Split('\\');
+		foreach (string part in parts) {
+			if (part == "." || part == "..") throw new Exception("Path contains relative segments: " + raw);
+		}
+		return p;
+	}
+
+	static string ToExtended(string p) {
+		if (p.StartsWith(@"\\?\")) return p;
+		if (p.StartsWith(@"\\")) return @"\\?\UNC\" + p.Substring(2);
+		return @"\\?\" + p;
+	}
+
+	static string ParentOf(string p) {
+		int idx = p.LastIndexOf('\\');
+		if (idx <= 2) return idx == 2 && p[1] == ':' ? p.Substring(0, 3) : null;
+		return p.Substring(0, idx);
+	}
+
+	static string LeafOf(string p) {
+		int idx = p.LastIndexOf('\\');
+		return idx < 0 ? p : p.Substring(idx + 1);
+	}
+
+	static readonly Regex ReservedDevice = new Regex(
+		@"^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(COM|LPT)[1-9\u00b9\u00b2\u00b3])$",
+		RegexOptions.IgnoreCase | RegexOptions.CultureInvariant
+	);
+
+	static string InvalidName(string name) {
+		if (string.IsNullOrEmpty(name) || name == "." || name == "..") return "empty or relative component";
+		if (name.EndsWith(" ")) return "ends with a space";
+		if (name.EndsWith(".")) return "ends with a dot";
+		for (int i = 0; i < name.Length; i++) {
+			char c = name[i];
+			if (c < 0x20) return "contains a control character";
+			if (c == '<' || c == '>' || c == ':' || c == '"' || c == '/' || c == '\\' || c == '|' || c == '?' || c == '*') {
+				return "contains a character Windows forbids in filenames";
+			}
+		}
+		int dot = name.IndexOf('.');
+		string stem = (dot >= 0 ? name.Substring(0, dot) : name).TrimEnd(' ');
+		if (ReservedDevice.IsMatch(stem)) return "is a reserved Windows device name";
+		return null;
+	}
+
+	static List<string> FullSids(string meSid) {
+		var list = new List<string> { meSid };
+		if (!string.Equals(meSid, SID_SYSTEM, StringComparison.OrdinalIgnoreCase)) list.Add(SID_SYSTEM);
+		if (!string.Equals(meSid, SID_ADMINS, StringComparison.OrdinalIgnoreCase)) list.Add(SID_ADMINS);
+		return list;
+	}
+
+	static string BuildSddl(string header, List<string> fullSids, string fullFlags, List<string> rxSids, string rxFlags, string extra = "") {
+		string s = header;
+		foreach (string sid in fullSids) s += "(A;" + fullFlags + ";FA;;;" + sid + ")";
+		foreach (string sid in rxSids) s += "(A;" + rxFlags + ";0x1200a9;;;" + sid + ")";
+		return s + extra;
+	}
+
+	static string PrivateProtectedSddl(string meSid) {
+		return BuildSddl("D:P", FullSids(meSid), "OICI", new List<string>(), "");
+	}
+
+	static string ListableProtectedSddl(string meSid) {
+		return BuildSddl("D:P", FullSids(meSid), "OICI", new List<string> { SID_USERS }, "");
+	}
+
+	static string ReadyProtectedSddl(string meSid) {
+		return BuildSddl("D:P", FullSids(meSid), "OICI", new List<string> { SID_USERS, SID_APP_PACKAGES, SID_RESTRICTED_APP_PACKAGES }, "OICI");
+	}
+
+	static string PrivateInheritedSddl(string meSid, bool isDir) {
+		return BuildSddl("D:AI", FullSids(meSid), isDir ? "OICIID" : "ID", new List<string>(), "");
+	}
+
+	static IntPtr MakeSd(string sddl) {
+		IntPtr sd; uint sz;
+		if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, out sd, out sz)) {
+			throw new Exception("Couldn't build Windows security descriptor (win32 error " + Marshal.GetLastWin32Error() + ").");
+		}
+		return sd;
+	}
+
+	static IntPtr OpenNoFollow(string path, uint access, uint share, out BY_HANDLE_FILE_INFORMATION info, out int err) {
+		IntPtr h = CreateFileW(ToExtended(path), access, share, IntPtr.Zero, OPEN_EXISTING, NO_FOLLOW, IntPtr.Zero);
+		if (h == INVALID_HANDLE) {
+			err = Marshal.GetLastWin32Error();
+			info = default(BY_HANDLE_FILE_INFORMATION);
+			return INVALID_HANDLE;
+		}
+		if (!GetFileInformationByHandle(h, out info)) {
+			err = Marshal.GetLastWin32Error();
+			CloseHandle(h);
+			return INVALID_HANDLE;
+		}
+		err = 0;
+		return h;
+	}
+
+	static string SidToString(IntPtr pSid) {
+		IntPtr str;
+		if (!ConvertSidToStringSidW(pSid, out str)) {
+			throw new Exception("Couldn't format SID (win32 error " + Marshal.GetLastWin32Error() + ").");
+		}
+		try { return Marshal.PtrToStringUni(str); }
+		finally { LocalFree(str); }
+	}
+
+	struct AceInfo {
+		public byte Type;
+		public byte Flags;
+		public uint Mask;
+		public string Sid;
+	}
+
+	struct DescriptorInfo {
+		public string Owner;
+		public bool Protected;
+		public bool DaclPresent;
+		public List<AceInfo> Aces;
+	}
+
+	static DescriptorInfo ReadDescriptor(IntPtr h, string path) {
+		IntPtr pOwner, pGroup, pDacl, pSacl, pSd;
+		uint err = GetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, out pOwner, out pGroup, out pDacl, out pSacl, out pSd);
+		if (err != 0) throw new Exception("Couldn't read security descriptor of " + path + " (win32 error " + err + ").");
+		try {
+			ushort control; uint rev;
+			if (!GetSecurityDescriptorControl(pSd, out control, out rev)) {
+				throw new Exception("Couldn't read descriptor control of " + path + " (win32 error " + Marshal.GetLastWin32Error() + ").");
+			}
+			var result = new DescriptorInfo {
+				Owner = SidToString(pOwner),
+				Protected = (control & SE_DACL_PROTECTED) != 0,
+				DaclPresent = pDacl != IntPtr.Zero,
+				Aces = new List<AceInfo>()
+			};
+			if (pDacl != IntPtr.Zero) {
+				ACL_SIZE_INFORMATION aclInfo;
+				if (!GetAclInformation(pDacl, out aclInfo, (uint)Marshal.SizeOf(typeof(ACL_SIZE_INFORMATION)), 2)) {
+					throw new Exception("Couldn't read ACL of " + path + " (win32 error " + Marshal.GetLastWin32Error() + ").");
+				}
+				for (uint i = 0; i < aclInfo.AceCount; i++) {
+					IntPtr pAce;
+					if (!GetAce(pDacl, i, out pAce)) {
+						throw new Exception("Couldn't read ACE of " + path + " (win32 error " + Marshal.GetLastWin32Error() + ").");
+					}
+					var hdr = (ACE_HEADER)Marshal.PtrToStructure(pAce, typeof(ACE_HEADER));
+					uint mask = (uint)Marshal.ReadInt32(pAce, 4);
+					string sid = hdr.AceType <= 1 ? SidToString(new IntPtr(pAce.ToInt64() + 8)) : "";
+					result.Aces.Add(new AceInfo { Type = hdr.AceType, Flags = hdr.AceFlags, Mask = mask, Sid = sid });
+				}
+			}
+			return result;
+		} finally {
+			LocalFree(pSd);
+		}
+	}
+
+	static bool IsTrustedOwner(string owner, string meSid) {
+		return string.Equals(owner, meSid, StringComparison.OrdinalIgnoreCase)
+			|| string.Equals(owner, SID_ADMINS, StringComparison.OrdinalIgnoreCase)
+			|| string.Equals(owner, SID_SYSTEM, StringComparison.OrdinalIgnoreCase);
+	}
+
+	static void VerifyExistingNotReparseDir(string path) {
+		BY_HANDLE_FILE_INFORMATION info; int err;
+		IntPtr h = OpenNoFollow(path, READ_CONTROL, FILE_SHARE_ALL, out info, out err);
+		if (h == INVALID_HANDLE) throw new Exception("Couldn't open " + path + " (win32 error " + err + ").");
+		try {
+			if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+				throw new Exception(path + " is a reparse point, which chopin refuses to follow.");
+			}
+			if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+				throw new Exception(path + " is not a directory.");
+			}
+		} finally { CloseHandle(h); }
+	}
+
+	static void EnsureOwnedDir(string path, string sddl, string meSid, bool allowExisting) {
+		IntPtr sd = MakeSd(sddl);
+		try {
+			var sa = new SECURITY_ATTRIBUTES {
+				nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)),
+				lpSecurityDescriptor = sd,
+				bInheritHandle = false
+			};
+			if (CreateDirectoryW(ToExtended(path), ref sa)) {
+				VerifyExistingNotReparseDir(path);
+				return;
+			}
+			int mkErr = Marshal.GetLastWin32Error();
+			if (mkErr != ERROR_ALREADY_EXISTS) {
+				throw new Exception("Couldn't create " + path + " (win32 error " + mkErr + ").");
+			}
+			if (!allowExisting) {
+				throw new Exception(path + " already exists.");
+			}
+			BY_HANDLE_FILE_INFORMATION info; int err;
+			IntPtr h = OpenNoFollow(path, READ_CONTROL | WRITE_DAC, FILE_SHARE_ALL, out info, out err);
+			if (h == INVALID_HANDLE) {
+				if (err == ERROR_ACCESS_DENIED) {
+					IntPtr hr = OpenNoFollow(path, READ_CONTROL, FILE_SHARE_ALL, out info, out err);
+					if (hr != INVALID_HANDLE) {
+						try {
+							if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+								throw new Exception(path + " is a reparse point, which chopin refuses to follow.");
+							}
+							if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+								throw new Exception(path + " is not a directory.");
+							}
+							var d = ReadDescriptor(hr, path);
+							if (!IsTrustedOwner(d.Owner, meSid)) {
+								throw new Exception(path + ", where chopin keeps the tools its Windows sessions run, belongs to another Windows user (" + d.Owner + "). Have an administrator remove it, then run chopin again.");
+							}
+						} finally { CloseHandle(hr); }
+					}
+					throw new Exception("Couldn't open " + path + " to secure it: Access is denied (win32 error 5).");
+				}
+				throw new Exception("Couldn't open " + path + " (win32 error " + err + ").");
+			}
+			try {
+				if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+					throw new Exception(path + " is a reparse point, which chopin refuses to follow.");
+				}
+				if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+					throw new Exception(path + " is not a directory.");
+				}
+				var desc = ReadDescriptor(h, path);
+				if (!IsTrustedOwner(desc.Owner, meSid)) {
+					throw new Exception(path + ", where chopin keeps the tools its Windows sessions run, belongs to another Windows user (" + desc.Owner + "). Have an administrator remove it, then run chopin again.");
+				}
+				if (!SetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION, sd)) {
+					throw new Exception("Couldn't make " + path + " chopin's own (win32 error " + Marshal.GetLastWin32Error() + ").");
+				}
+			} finally { CloseHandle(h); }
+		} finally { LocalFree(sd); }
+	}
+
+	public static string Secure(string rawRoot) {
+		string root = NormalizePath(rawRoot);
+		string meSid = CurrentUserSid();
+		string parent = ParentOf(root);
+		if (parent != null) {
+			string grand = ParentOf(parent);
+			if (grand != null && Regex.IsMatch(LeafOf(parent), @"^chopin-[0-9a-f]{8}$", RegexOptions.IgnoreCase)) {
+				VerifyExistingNotReparseDir(grand);
+				EnsureOwnedDir(parent, ListableProtectedSddl(meSid), meSid, true);
+			} else {
+				VerifyExistingNotReparseDir(parent);
+			}
+		}
+		EnsureOwnedDir(root, ListableProtectedSddl(meSid), meSid, true);
+		EnsureOwnedDir(root + @"\ready", ReadyProtectedSddl(meSid), meSid, true);
+		EnsureOwnedDir(root + @"\stage", ListableProtectedSddl(meSid), meSid, true);
+		EnsureOwnedDir(root + @"\meta", PrivateProtectedSddl(meSid), meSid, true);
+		return meSid;
+	}
+
+	public static string Prepare(string rawDir) {
+		string dir = NormalizePath(rawDir);
+		string meSid = CurrentUserSid();
+		string parent = ParentOf(dir);
+		if (parent != null) VerifyExistingNotReparseDir(parent);
+		EnsureOwnedDir(dir, PrivateProtectedSddl(meSid), meSid, false);
+		return dir;
+	}
+
+	static void ApplyProtectedWithAgent(string rawFolder, string meSid, string agentSid, string agentRights) {
+		string folder = NormalizePath(rawFolder);
+		string sddl = BuildSddl("D:P", FullSids(meSid), "OICI", new List<string>(), "", "(A;OICI;" + agentRights + ";;;" + agentSid + ")");
+		IntPtr sd = MakeSd(sddl);
+		try {
+			bool pres, def; IntPtr pDacl;
+			if (!GetSecurityDescriptorDacl(sd, out pres, out pDacl, out def)) {
+				throw new Exception("Couldn't extract DACL for " + folder + ".");
+			}
+			BY_HANDLE_FILE_INFORMATION info; int err;
+			IntPtr h = OpenNoFollow(folder, READ_CONTROL | WRITE_DAC, FILE_SHARE_ALL, out info, out err);
+			if (h == INVALID_HANDLE) throw new Exception("Couldn't let the build access " + folder + " (win32 error " + err + ").");
+			try {
+				if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+					throw new Exception(folder + " is a reparse point, which chopin refuses to lend.");
+				}
+				if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+					throw new Exception(folder + " is not a directory.");
+				}
+				var desc = ReadDescriptor(h, folder);
+				if (!IsTrustedOwner(desc.Owner, meSid)) {
+					throw new Exception(folder + " belongs to another Windows user (" + desc.Owner + ").");
+				}
+				uint setErr = SetSecurityInfo(h, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, IntPtr.Zero, IntPtr.Zero, pDacl, IntPtr.Zero);
+				if (setErr != 0) {
+					throw new Exception("Couldn't let the build access " + folder + " (win32 error " + setErr + ").");
+				}
+			} finally { CloseHandle(h); }
+		} finally { LocalFree(sd); }
+	}
+
+	public static string Lend(string[] writeFolders, string[] readFolders, string agentSid) {
+		if (string.IsNullOrEmpty(agentSid) || !Regex.IsMatch(agentSid, @"^S-1-[0-9-]+$")) {
+			throw new Exception("Invalid Windows SID: " + agentSid);
+		}
+		string meSid = CurrentUserSid();
+		if (writeFolders != null) {
+			foreach (string f in writeFolders) {
+				if (!string.IsNullOrEmpty(f)) ApplyProtectedWithAgent(f, meSid, agentSid, "0x1301bf");
+			}
+		}
+		if (readFolders != null) {
+			foreach (string f in readFolders) {
+				if (!string.IsNullOrEmpty(f)) ApplyProtectedWithAgent(f, meSid, agentSid, "0x1200a9");
+			}
+		}
+		return agentSid;
+	}
+
+	static bool ContainsSid(List<string> sids, string sid) {
+		foreach (string item in sids) {
+			if (string.Equals(item, sid, StringComparison.OrdinalIgnoreCase)) return true;
+		}
+		return false;
+	}
+
+	static bool MatchesExpectedAces(List<AceInfo> aces, List<string> fullSids, List<string> rxSids, byte expectedFlags) {
+		int expectedCount = fullSids.Count + rxSids.Count;
+		if (aces.Count != expectedCount) return false;
+		var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+		foreach (var ace in aces) {
+			if (ace.Type != ACCESS_ALLOWED_ACE_TYPE) return false;
+			if (ace.Flags != expectedFlags) return false;
+			bool isFull = ContainsSid(fullSids, ace.Sid);
+			bool isRx = ContainsSid(rxSids, ace.Sid);
+			if (isFull && ace.Mask == RIGHTS_FULL) {
+				if (!seen.Add("F:" + ace.Sid)) return false;
+			} else if (isRx && ace.Mask == RIGHTS_RX) {
+				if (!seen.Add("R:" + ace.Sid)) return false;
+			} else {
+				return false;
+			}
+		}
+		return seen.Count == expectedCount;
+	}
+
+	static bool NeedsPhase1DaclLockdown(DescriptorInfo desc, List<string> fullSids, string lentSid) {
+		if (desc.Protected || !desc.DaclPresent) return true;
+		foreach (var ace in desc.Aces) {
+			if (ace.Type != ACCESS_ALLOWED_ACE_TYPE) return true;
+			if ((ace.Flags & INHERITED_ACE) == 0) return true;
+			bool allowedSid = ContainsSid(fullSids, ace.Sid)
+				|| (!string.IsNullOrEmpty(lentSid) && string.Equals(ace.Sid, lentSid, StringComparison.OrdinalIgnoreCase));
+			if (!allowedSid) return true;
+		}
+		return false;
+	}
+
+	static void SetOwnerTo(IntPtr h, IntPtr pMeSid, string path) {
+		uint err = SetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, pMeSid, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+		if (err != 0) throw new Exception("Couldn't reset owner of " + path + " (win32 error " + err + ").");
+	}
+
+	class LinkTracker {
+		public uint Nlink;
+		public uint Seen;
+		public string Path;
+	}
+
+	static void InspectTree(string folder, bool verifyPolicy, string meSid) {
+		List<string> fullSids = verifyPolicy ? FullSids(meSid) : null;
+		List<string> rxSids = verifyPolicy ? new List<string> { SID_USERS, SID_APP_PACKAGES, SID_RESTRICTED_APP_PACKAGES } : null;
+		var links = new Dictionary<string, LinkTracker>();
+		var stack = new Stack<string>();
+
+		// Check root folder itself first (non-following!).
+		{
+			BY_HANDLE_FILE_INFORMATION info; int err;
+			IntPtr h = OpenNoFollow(folder, READ_CONTROL, verifyPolicy ? FILE_SHARE_READ : FILE_SHARE_ALL, out info, out err);
+			if (h == INVALID_HANDLE) {
+				throw new Exception(err == ERROR_SHARING_VIOLATION
+					? folder + " is still open for writing by another process."
+					: "Couldn't inspect " + folder + " (win32 error " + err + ").");
+			}
+			try {
+				if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+					throw new Exception(folder + " is a reparse point, which a tools directory may not be.");
+				}
+				if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+					throw new Exception(folder + " is not a directory.");
+				}
+				if (verifyPolicy) {
+					var desc = ReadDescriptor(h, folder);
+					if (!string.Equals(desc.Owner, meSid, StringComparison.OrdinalIgnoreCase)) {
+						throw new Exception(folder + " is still owned by " + desc.Owner + " after reclaim.");
+					}
+					if (desc.Protected || !desc.DaclPresent || !MatchesExpectedAces(desc.Aces, fullSids, rxSids, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE | INHERITED_ACE)) {
+						throw new Exception(folder + " still has access of its own or does not match the read-only policy after reclaim.");
+					}
+				}
+			} finally { CloseHandle(h); }
+		}
+
+		stack.Push(folder);
+		while (stack.Count > 0) {
+			string dir = stack.Pop();
+			WIN32_FIND_DATAW fd;
+			IntPtr hf = FindFirstFileExW(ToExtended(dir) + @"\*", 1, out fd, 0, IntPtr.Zero, FIND_FIRST_EX_LARGE_FETCH);
+			if (hf == INVALID_HANDLE) {
+				int err = Marshal.GetLastWin32Error();
+				if (err == ERROR_FILE_NOT_FOUND || err == ERROR_NO_MORE_FILES) continue;
+				throw new Exception("Couldn't look through " + dir + " (win32 error " + err + ").");
+			}
+			try {
+				do {
+					string name = fd.cFileName;
+					if (name == "." || name == "..") continue;
+					string entry = dir + @"\" + name;
+					string bad = InvalidName(name);
+					if (bad != null) {
+						throw new Exception(entry + " has a name Windows can't round-trip (" + bad + ").");
+					}
+					if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+						throw new Exception(entry + " is a reparse point (tag 0x" + fd.dwReserved0.ToString("X8") + "), which a tools directory may not hold.");
+					}
+					bool isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+					BY_HANDLE_FILE_INFORMATION info; int err;
+					IntPtr h = OpenNoFollow(entry, READ_CONTROL, verifyPolicy ? FILE_SHARE_READ : FILE_SHARE_ALL, out info, out err);
+					if (h == INVALID_HANDLE) {
+						throw new Exception(err == ERROR_SHARING_VIOLATION
+							? entry + " is still open for writing by another process."
+							: "Couldn't inspect " + entry + " (win32 error " + err + ").");
+					}
+					try {
+						if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+							throw new Exception(entry + " is a reparse point, which a tools directory may not hold.");
+						}
+						bool hIsDir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+						if (hIsDir != isDir) throw new Exception(entry + " changed type during verification.");
+						if (verifyPolicy) {
+							var desc = ReadDescriptor(h, entry);
+							if (!string.Equals(desc.Owner, meSid, StringComparison.OrdinalIgnoreCase)) {
+								throw new Exception(entry + " is still owned by " + desc.Owner + " after reclaim.");
+							}
+							byte expectedFlags = isDir ? (byte)(OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE | INHERITED_ACE) : INHERITED_ACE;
+							if (desc.Protected || !desc.DaclPresent || !MatchesExpectedAces(desc.Aces, fullSids, rxSids, expectedFlags)) {
+								throw new Exception(entry + " still has access of its own or does not match the read-only policy after reclaim.");
+							}
+						}
+						if (!isDir && info.nNumberOfLinks > 1) {
+							string fid = info.dwVolumeSerialNumber + ":" + info.nFileIndexHigh + ":" + info.nFileIndexLow;
+							LinkTracker tr;
+							if (!links.TryGetValue(fid, out tr)) {
+								tr = new LinkTracker { Nlink = info.nNumberOfLinks, Seen = 0, Path = entry };
+								links[fid] = tr;
+							}
+							tr.Seen++;
+						}
+					} finally { CloseHandle(h); }
+					if (isDir) stack.Push(entry);
+				} while (FindNextFileW(hf, out fd));
+				int nextErr = Marshal.GetLastWin32Error();
+				if (nextErr != ERROR_NO_MORE_FILES) {
+					throw new Exception("Couldn't finish reading " + dir + " (win32 error " + nextErr + ").");
+				}
+			} finally { FindClose(hf); }
+		}
+
+		foreach (var tr in links.Values) {
+			if (tr.Seen < tr.Nlink) {
+				throw new Exception(tr.Path + " is also linked from outside the tools directory.");
+			}
+		}
+	}
+
+	public static string Inspect(string rawFolder) {
+		string folder = NormalizePath(rawFolder);
+		InspectTree(folder, false, null);
+		return "ok";
+	}
+
+	public static string Reclaim(string rawFolder, string lentSid) {
+		string folder = NormalizePath(rawFolder);
+		string meSid = CurrentUserSid();
+		List<string> fullSids = FullSids(meSid);
+		List<string> rxSids = new List<string> { SID_USERS, SID_APP_PACKAGES, SID_RESTRICTED_APP_PACKAGES };
+
+		// Verify parent (ready) is a real directory with the expected read-only policy.
+		string parent = ParentOf(folder);
+		if (parent == null) throw new Exception(folder + " has no parent directory.");
+		{
+			BY_HANDLE_FILE_INFORMATION pInfo; int pErr;
+			IntPtr hp = OpenNoFollow(parent, READ_CONTROL, FILE_SHARE_ALL, out pInfo, out pErr);
+			if (hp == INVALID_HANDLE) throw new Exception("Couldn't open parent " + parent + " (win32 error " + pErr + ").");
+			try {
+				if ((pInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (pInfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+					throw new Exception(parent + " is not a real directory.");
+				}
+				var pDesc = ReadDescriptor(hp, parent);
+				if (!IsTrustedOwner(pDesc.Owner, meSid) || !pDesc.Protected || !pDesc.DaclPresent
+					|| !MatchesExpectedAces(pDesc.Aces, fullSids, rxSids, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)) {
+					throw new Exception(parent + " does not carry chopin's protected read-only policy.");
+				}
+			} finally { CloseHandle(hp); }
+		}
+
+		IntPtr pMeSid;
+		if (!ConvertStringSidToSidW(meSid, out pMeSid)) {
+			throw new Exception("Couldn't convert user SID (win32 error " + Marshal.GetLastWin32Error() + ").");
+		}
+		IntPtr sdPrivProtected = MakeSd(PrivateProtectedSddl(meSid));
+		IntPtr sdPrivInhDir = MakeSd(PrivateInheritedSddl(meSid, true));
+		IntPtr sdPrivInhFile = MakeSd(PrivateInheritedSddl(meSid, false));
+		IntPtr sdEmpty = MakeSd("D:");
+		try {
+			bool pres, def; IntPtr pEmptyDacl;
+			if (!GetSecurityDescriptorDacl(sdEmpty, out pres, out pEmptyDacl, out def)) {
+				throw new Exception("Couldn't build empty DACL.");
+			}
+
+			// Phase 1a: Lock folder itself to private protected (single handle, zero tree walk) and reset its owner.
+			{
+				BY_HANDLE_FILE_INFORMATION info; int err;
+				IntPtr h = OpenNoFollow(folder, READ_CONTROL | WRITE_DAC, FILE_SHARE_ALL, out info, out err);
+				if (h == INVALID_HANDLE) throw new Exception("Couldn't take " + folder + " back from the session that built it (win32 error " + err + ").");
+				bool needOwner;
+				try {
+					if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+						throw new Exception(folder + " is a reparse point, which a tools directory may not be.");
+					}
+					if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+						throw new Exception(folder + " is not a directory.");
+					}
+					var desc = ReadDescriptor(h, folder);
+					needOwner = !string.Equals(desc.Owner, meSid, StringComparison.OrdinalIgnoreCase);
+					if (!SetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION, sdPrivProtected)) {
+						throw new Exception("Couldn't lock " + folder + " before reclaim (win32 error " + Marshal.GetLastWin32Error() + ").");
+					}
+				} finally { CloseHandle(h); }
+				if (needOwner) {
+					IntPtr ho = OpenNoFollow(folder, READ_CONTROL | WRITE_OWNER, FILE_SHARE_ALL, out info, out err);
+					if (ho == INVALID_HANDLE) throw new Exception("Couldn't open " + folder + " to reset owner (win32 error " + err + ").");
+					try {
+						if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) throw new Exception(folder + " became a reparse point.");
+						SetOwnerTo(ho, pMeSid, folder);
+					} finally { CloseHandle(ho); }
+				}
+			}
+
+			// Phase 1b: Top-down non-following walk under private lockdown.
+			// Locks any protected/explicit/non-private entry on its single handle via SetKernelObjectSecurity
+			// (zero tree walk, zero link following), rejects any reparse point or invalid Win32 name,
+			// and resets every entry's owner to meSid.
+			var stack = new Stack<string>();
+			stack.Push(folder);
+			while (stack.Count > 0) {
+				string dir = stack.Pop();
+				WIN32_FIND_DATAW fd;
+				IntPtr hf = FindFirstFileExW(ToExtended(dir) + @"\*", 1, out fd, 0, IntPtr.Zero, FIND_FIRST_EX_LARGE_FETCH);
+				if (hf == INVALID_HANDLE) {
+					int err = Marshal.GetLastWin32Error();
+					if (err == ERROR_FILE_NOT_FOUND || err == ERROR_NO_MORE_FILES) continue;
+					throw new Exception("Couldn't take " + dir + " back from the session that built it (win32 error " + err + ").");
+				}
+				try {
+					do {
+						string name = fd.cFileName;
+						if (name == "." || name == "..") continue;
+						string entry = dir + @"\" + name;
+						string bad = InvalidName(name);
+						if (bad != null) {
+							throw new Exception(entry + " has a name Windows can't round-trip (" + bad + ").");
+						}
+						if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+							throw new Exception(entry + " is a reparse point (tag 0x" + fd.dwReserved0.ToString("X8") + "), which a tools directory may not hold.");
+						}
+						bool isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+						BY_HANDLE_FILE_INFORMATION info; int err;
+						IntPtr h = OpenNoFollow(entry, READ_CONTROL, FILE_SHARE_ALL, out info, out err);
+						if (h == INVALID_HANDLE) {
+							throw new Exception("Couldn't take " + entry + " back from the session that built it (win32 error " + err + ").");
+						}
+						bool needDacl;
+						bool needOwner;
+						try {
+							if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+								throw new Exception(entry + " is a reparse point, which a tools directory may not hold.");
+							}
+							var desc = ReadDescriptor(h, entry);
+							needDacl = NeedsPhase1DaclLockdown(desc, fullSids, lentSid);
+							needOwner = !string.Equals(desc.Owner, meSid, StringComparison.OrdinalIgnoreCase);
+						} finally { CloseHandle(h); }
+
+						if (needDacl) {
+							IntPtr hd = OpenNoFollow(entry, READ_CONTROL | WRITE_DAC, FILE_SHARE_ALL, out info, out err);
+							if (hd == INVALID_HANDLE) {
+								throw new Exception("Couldn't take " + entry + " back from the session that built it (win32 error " + err + ").");
+							}
+							try {
+								if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+									throw new Exception(entry + " is a reparse point, which a tools directory may not hold.");
+								}
+								if (!SetKernelObjectSecurity(hd, DACL_SECURITY_INFORMATION, isDir ? sdPrivInhDir : sdPrivInhFile)) {
+									throw new Exception("Couldn't take " + entry + " back from the session that built it (win32 error " + Marshal.GetLastWin32Error() + ").");
+								}
+							} finally { CloseHandle(hd); }
+						}
+
+						if (needOwner) {
+							IntPtr ho = OpenNoFollow(entry, READ_CONTROL | WRITE_OWNER, FILE_SHARE_ALL, out info, out err);
+							if (ho == INVALID_HANDLE) {
+								throw new Exception("Couldn't reset owner of " + entry + " (win32 error " + err + ").");
+							}
+							try {
+								if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+									throw new Exception(entry + " is a reparse point, which a tools directory may not hold.");
+								}
+								SetOwnerTo(ho, pMeSid, entry);
+							} finally { CloseHandle(ho); }
+						}
+
+						if (isDir) stack.Push(entry);
+					} while (FindNextFileW(hf, out fd));
+					int nextErr = Marshal.GetLastWin32Error();
+					if (nextErr != ERROR_NO_MORE_FILES) {
+						throw new Exception("Couldn't finish reading " + dir + " (win32 error " + nextErr + ").");
+					}
+				} finally { FindClose(hf); }
+			}
+
+			// Phase 2: Publish folder by unprotecting its DACL so it inherits ready's read-only
+			// policy and Windows propagates that policy to every inheriting entry (including >260 char paths).
+			{
+				BY_HANDLE_FILE_INFORMATION info; int err;
+				IntPtr h = OpenNoFollow(folder, READ_CONTROL | WRITE_DAC, FILE_SHARE_ALL, out info, out err);
+				if (h == INVALID_HANDLE) throw new Exception("Couldn't publish " + folder + " (win32 error " + err + ").");
+				try {
+					if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+						throw new Exception(folder + " is a reparse point, which a tools directory may not be.");
+					}
+					uint pubErr = SetSecurityInfo(h, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION, IntPtr.Zero, IntPtr.Zero, pEmptyDacl, IntPtr.Zero);
+					if (pubErr != 0) throw new Exception("Couldn't publish " + folder + " (win32 error " + pubErr + ").");
+				} finally { CloseHandle(h); }
+			}
+
+			// Phase 3: Post-reclaim verification while no other session can write anywhere inside folder.
+			InspectTree(folder, true, meSid);
+			return "ok";
+		} finally {
+			LocalFree(pMeSid);
+			LocalFree(sdPrivProtected);
+			LocalFree(sdPrivInhDir);
+			LocalFree(sdPrivInhFile);
+			LocalFree(sdEmpty);
+		}
+	}
+
+	static void RemovePathRecursive(string path) {
+		string ext = ToExtended(path);
+		BY_HANDLE_FILE_INFORMATION info; int err;
+		IntPtr h = OpenNoFollow(path, READ_CONTROL, FILE_SHARE_ALL, out info, out err);
+		if (h == INVALID_HANDLE) {
+			if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return;
+			// Fall back to direct delete attempt when metadata open is denied.
+			if (DeleteFileW(ext) || RemoveDirectoryW(ext)) return;
+			throw new Exception("Couldn't remove " + path + " (win32 error " + err + ").");
+		}
+		uint attrs = info.dwFileAttributes;
+		CloseHandle(h);
+		if ((attrs & FILE_ATTRIBUTE_READONLY) != 0) {
+			SetFileAttributesW(ext, attrs & ~FILE_ATTRIBUTE_READONLY);
+		}
+		if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+			// Remove the reparse point itself without ever entering or touching its target.
+			bool ok = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 ? RemoveDirectoryW(ext) : DeleteFileW(ext);
+			if (!ok) {
+				int derr = Marshal.GetLastWin32Error();
+				if (derr != ERROR_FILE_NOT_FOUND && derr != ERROR_PATH_NOT_FOUND) {
+					throw new Exception("Couldn't remove link " + path + " (win32 error " + derr + ").");
+				}
+			}
+			return;
+		}
+		if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+			if (!DeleteFileW(ext)) {
+				int derr = Marshal.GetLastWin32Error();
+				if (derr != ERROR_FILE_NOT_FOUND && derr != ERROR_PATH_NOT_FOUND) {
+					throw new Exception("Couldn't remove " + path + " (win32 error " + derr + ").");
+				}
+			}
+			return;
+		}
+		WIN32_FIND_DATAW fd;
+		IntPtr hf = FindFirstFileExW(ext + @"\*", 1, out fd, 0, IntPtr.Zero, FIND_FIRST_EX_LARGE_FETCH);
+		if (hf != INVALID_HANDLE) {
+			try {
+				do {
+					string name = fd.cFileName;
+					if (name == "." || name == "..") continue;
+					RemovePathRecursive(path + @"\" + name);
+				} while (FindNextFileW(hf, out fd));
+			} finally { FindClose(hf); }
+		} else {
+			int ferr = Marshal.GetLastWin32Error();
+			if (ferr != ERROR_FILE_NOT_FOUND && ferr != ERROR_NO_MORE_FILES) {
+				throw new Exception("Couldn't read " + path + " while removing it (win32 error " + ferr + ").");
+			}
+		}
+		if (!RemoveDirectoryW(ext)) {
+			int rerr = Marshal.GetLastWin32Error();
+			if (rerr != ERROR_FILE_NOT_FOUND && rerr != ERROR_PATH_NOT_FOUND) {
+				throw new Exception("Couldn't remove " + path + " (win32 error " + rerr + ").");
+			}
+		}
+	}
+
+	public static string Remove(string rawPath) {
+		string path = NormalizePath(rawPath);
+		RemovePathRecursive(path);
+		return "ok";
+	}
+}
+`;
+
+const WIN32_TOOLS_CS_B64 = Buffer.from(WIN32_TOOLS_CS, "utf8").toString("base64");
+
+/**
+ * Builds the PowerShell 5.1 script that runs one `WindowsAccessRequest` via `ChopinWinTools` and
+ * emits a single UTF-8 JSON line (`{ ok: true }` or `{ ok: false, error: "..." }`). Both the C#
+ * source and the request payload travel as Base64 so paths containing quotes, Unicode quote
+ * delimiters, `%VAR%`, spaces, or non-ASCII characters never undergo shell parsing or OEM code-page
+ * conversion.
+ */
+export function windowsAccessScript(request: WindowsAccessRequest): string {
+	let reqB64 = Buffer.from(JSON.stringify(request), "utf8").toString("base64");
+	return [
+		"$ErrorActionPreference = 'Stop'",
+		"$ProgressPreference = 'SilentlyContinue'",
+		"[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)",
+		`$req = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${reqB64}')) | ConvertFrom-Json`,
+		`Add-Type -Language CSharp -TypeDefinition ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${WIN32_TOOLS_CS_B64}')))`,
+		"try {",
+		"\t$res = switch ($req.op) {",
+		"\t\t'secure'  { [ChopinWinTools]::Secure([string]$req.root) }",
+		"\t\t'prepare' { [ChopinWinTools]::Prepare([string]$req.directory) }",
+		"\t\t'lend'    { [ChopinWinTools]::Lend([string[]]@($req.write), [string[]]@($req.read), [string]$req.sid) }",
+		"\t\t'reclaim' { [ChopinWinTools]::Reclaim([string]$req.folder, [string]$req.lentSid) }",
+		"\t\t'inspect' { [ChopinWinTools]::Inspect([string]$req.folder) }",
+		"\t\t'remove'  { [ChopinWinTools]::Remove([string]$req.path) }",
+		"\t\tdefault   { throw ('Unknown operation: ' + $req.op) }",
+		"\t}",
+		"\t[Console]::Out.WriteLine((@{ ok = $true; result = $res } | ConvertTo-Json -Compress -Depth 4))",
+		"} catch {",
+		"\t$msg = if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message }",
+		"\t[Console]::Out.WriteLine((@{ ok = $false; error = $msg } | ConvertTo-Json -Compress))",
+		"\texit 1",
+		"}",
+	].join("\n");
+}
+
+/** Tiny ASCII bootstrap passed via `-EncodedCommand` that executes the full pure-ASCII script from stdin. */
+const STDIN_RUNNER_ENCODED = Buffer.from(
+	"$ProgressPreference = 'SilentlyContinue'; $ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); & ([scriptblock]::Create([Console]::In.ReadToEnd()))",
+	"utf16le",
+).toString("base64");
+
+function runWindowsAccess(
+	run: Command,
+	systemRoot: string,
+	request: WindowsAccessRequest,
+): { ok: true; result?: string } | { ok: false; error: string } {
+	let script = windowsAccessScript(request);
+	let out = run(
+		join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+		[
+			"-NoProfile",
+			"-NonInteractive",
+			"-OutputFormat",
+			"Text",
+			"-EncodedCommand",
+			STDIN_RUNNER_ENCODED,
+		],
+		script,
+	);
+	let lines = out.stdout.split(/\r?\n/).filter(line => line.length > 0);
+	let last = lines.at(-1);
+	if (last) {
+		try {
+			let parsed = JSON.parse(last) as { ok?: unknown; result?: string; error?: string };
+			if (parsed.ok === true && out.status === 0) return { ok: true, result: parsed.result };
+			if (parsed.ok === false && typeof parsed.error === "string") {
+				return { ok: false, error: parsed.error };
+			}
+		} catch { /* Fall through to raw stderr/stdout. */ }
+	}
+	return {
+		ok: false,
+		error: (out.stderr || out.stdout || `exit ${out.status}`).trim(),
+	};
+}
+
+/**
+ * The root's owner and access, made and checked with native Win32 security APIs through Windows
+ * PowerShell 5.1 (`ChopinWinTools`): non-following handle opens (`FILE_FLAG_OPEN_REPARSE_POINT`),
+ * `\\?\` extended-length paths, UTF-8 JSON output, and numeric Win32 error checks (no localized
+ * tool-output parsing).
  */
 export function icaclsAccess(
 	run: Command = command,
-	systemRoot = process.env.SystemRoot || "C:\\Windows",
+	systemRoot = defaultSystemRoot(),
 ): ToolsAccess {
-	let tool = (name: string) => join(systemRoot, "System32", name);
-	let ownAccess = (folder: string) => {
-		let found = run(tool("WindowsPowerShell\\v1.0\\powershell.exe"), [
-			"-NoProfile",
-			"-NonInteractive",
-			"-Command",
-			ownAccessScript(folder),
-		]);
-		if (found.status !== 0) {
-			throw new Error(
-				`Couldn't read who may change ${folder}: ${(found.stderr || found.stdout).trim()}`,
-			);
-		}
-		return found.stdout.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+	let call = (request: WindowsAccessRequest, context: string) => {
+		let result = runWindowsAccess(run, systemRoot, request);
+		if (!result.ok) throw new Error(result.error || context);
 	};
 	return {
 		async secure(root) {
-			let me = run(tool("whoami.exe"), ["/user", "/fo", "csv", "/nh"]);
-			let sid = /"(S-1-[0-9-]+)"/.exec(me.stdout)?.[1];
-			if (me.status !== 0 || !sid) {
-				throw new Error(
-					`Couldn't tell which Windows user chopin runs as: ${(me.stderr || me.stdout).trim()}`,
-				);
-			}
-			let owner = run(tool("WindowsPowerShell\\v1.0\\powershell.exe"), [
-				"-NoProfile",
-				"-NonInteractive",
-				"-Command",
-				`(Get-Acl -LiteralPath '${
-					root.replaceAll("'", "''")
-				}').GetOwner([Security.Principal.SecurityIdentifier]).Value`,
-			]);
-			let found = owner.stdout.trim();
-			if (owner.status !== 0 || !/^S-1-[0-9-]+$/.test(found)) {
-				throw new Error(`Couldn't read who owns ${root}: ${(owner.stderr || owner.stdout).trim()}`);
-			}
-			// What an elevated administrator makes, the Administrators group owns: as trusted as SYSTEM.
-			if (found !== sid && found !== "S-1-5-32-544" && found !== "S-1-5-18") {
-				throw new Error(
-					`${root}, where chopin keeps the tools its Windows sessions run, belongs to another Windows user (${found}). Have an administrator remove it, then run chopin again.`,
-				);
-			}
-			let set = run(tool("icacls.exe"), [
-				root,
-				"/inheritance:r",
-				"/grant:r",
-				`*${sid}:(OI)(CI)F`,
-				"*S-1-5-18:(OI)(CI)F",
-				"*S-1-5-32-544:(OI)(CI)F",
-				"*S-1-5-32-545:(OI)(CI)RX",
-				// As Program Files does: the app containers a tool starts (Chrome's renderers) read it too.
-				"*S-1-15-2-1:(OI)(CI)RX",
-				"*S-1-15-2-2:(OI)(CI)RX",
-				"/q",
-			]);
-			if (set.status !== 0) {
-				throw new Error(`Couldn't make ${root} chopin's own: ${(set.stderr || set.stdout).trim()}`);
-			}
+			call({ op: "secure", root }, `Couldn't make ${root} chopin's own.`);
 		},
-		async lend(folders, sid) {
-			for (let folder of folders) {
-				let lent = run(tool("icacls.exe"), [folder, "/grant", `*${sid}:(OI)(CI)M`, "/q"]);
-				if (lent.status !== 0) {
-					throw new Error(
-						`Couldn't let the build write ${folder}: ${(lent.stderr || lent.stdout).trim()}`,
-					);
-				}
-			}
+		async prepare(directory) {
+			call({ op: "prepare", directory }, `Couldn't prepare ${directory}.`);
 		},
-		async reclaim(folder) {
-			// The folder's own access goes back to what the root gives, which Windows carries down to
-			// everything that inherits it (16 s for 90,000 files, where resetting each takes 130 s).
-			let reset = run(tool("icacls.exe"), [folder, "/reset", "/q"]);
-			if (reset.status !== 0) {
-				throw new Error(
-					`Couldn't take ${folder} back from the session that built it: ${
-						(reset.stderr || reset.stdout).trim()
-					}`,
-				);
-			}
-			// What the build's agent user made is its own, so it may have given parts of it access
-			// of their own; those are reset one by one, each alone (`/t` would follow junctions, and
-			// for a file search every folder below), and then nothing may have any left.
-			let own = ownAccess(folder);
-			for (let path of own) {
-				let fixed = run(tool("icacls.exe"), [path, "/reset", "/c", "/q"]);
-				let failed = Number(/Failed processing (\d+) files/.exec(fixed.stdout)?.[1] ?? NaN);
-				if (fixed.status !== 0 || failed !== 0) {
-					throw new Error(
-						`Couldn't take ${path} back from the session that built it: ${
-							(fixed.stderr || fixed.stdout).trim()
-						}`,
-					);
-				}
-			}
-			let left = own.length ? ownAccess(folder) : [];
-			if (left.length) {
-				throw new Error(`${left.join(", ")} still has access of its own after its build.`);
-			}
+		async lend(folders, sid, readOnly = []) {
+			call(
+				{ op: "lend", write: folders, read: readOnly, sid },
+				`Couldn't let the build access ${[...folders, ...readOnly].join(", ")}.`,
+			);
+		},
+		async reclaim(folder, lentSid) {
+			call(
+				{ op: "reclaim", folder, ...lentSid ? { lentSid } : {} },
+				`Couldn't take ${folder} back from the session that built it.`,
+			);
+		},
+		async remove(path) {
+			call({ op: "remove", path }, `Couldn't remove ${path}.`);
 		},
 	};
 }

@@ -99,9 +99,14 @@ export function builtInRecipe(
 
 /** A word as Windows PowerShell reads it back, quoted only when it has to be. */
 export function powershellWord(value: string) {
-	return /^[A-Za-z0-9_%+=:,./\\-][A-Za-z0-9_@%+=:,./\\-]*$/.test(value)
-		? value
-		: `'${value.replaceAll("'", "''")}'`;
+	if (
+		value !== "--"
+		&& value !== "--%"
+		&& /^[A-Za-z0-9_%+=:./\\-][A-Za-z0-9_@%+=:./\\-]*$/.test(value)
+	) {
+		return value;
+	}
+	return `'${value.replace(/['\u2018\u2019\u201a\u201b]/g, quote => quote + quote)}'`;
 }
 
 const IMAGE = IMAGE_GUEST_PATH;
@@ -154,6 +159,13 @@ export function imageKey(
 		.slice(0, 32);
 }
 
+let reparseCheck: Promise<((path: string) => boolean) | undefined> | undefined;
+
+function windowsReparseCheck() {
+	if (process.platform !== "win32" || typeof Bun === "undefined") return Promise.resolve(undefined);
+	return reparseCheck ??= import("./windows-host").then(mod => mod.isReparsePoint, () => undefined);
+}
+
 /**
  * The digest of what the folder `from` holds: each file's path in it, content and whether it is
  * executable, and each folder's path, but not where the folder is or who owns what. With `into`,
@@ -164,10 +176,24 @@ export function imageKey(
 export async function installInputs(from: string, into?: string): Promise<string> {
 	let digest = createHash("sha256");
 	let writable = process.platform !== "win32";
+	let isReparse = await windowsReparseCheck();
 	let walk = async (relative: string) => {
-		for (let name of (await readdir(join(from, relative))).sort()) {
-			let path = join(relative, name);
-			let info = await lstat(join(from, path));
+		let entries = (await readdir(join(from, relative), { withFileTypes: true }))
+			.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+		for (let entry of entries) {
+			let path = join(relative, entry.name);
+			let full = join(from, path);
+			if (entry.isSymbolicLink() || isReparse?.(full)) {
+				throw new Error(
+					`${full} isn't a file or a folder, and an image's build is given only those.`,
+				);
+			}
+			let info = await lstat(full);
+			if (info.isSymbolicLink()) {
+				throw new Error(
+					`${full} isn't a file or a folder, and an image's build is given only those.`,
+				);
+			}
 			let shown = JSON.stringify(path.split(sep).join("/"));
 			if (info.isDirectory()) {
 				digest.update(`folder ${shown}\n`);
@@ -177,7 +203,7 @@ export async function installInputs(from: string, into?: string): Promise<string
 				}
 				await walk(path);
 			} else if (info.isFile()) {
-				let content = await readFile(join(from, path));
+				let content = await readFile(full);
 				let executable = (info.mode & 0o111) !== 0;
 				let hash = createHash("sha256").update(content).digest("hex");
 				digest.update(`file ${shown} ${executable ? "executable" : "plain"} ${hash}\n`);
@@ -187,7 +213,7 @@ export async function installInputs(from: string, into?: string): Promise<string
 				}
 			} else {
 				throw new Error(
-					`${join(from, path)} isn't a file or a folder, and an image's build is given only those.`,
+					`${full} isn't a file or a folder, and an image's build is given only those.`,
 				);
 			}
 		}
