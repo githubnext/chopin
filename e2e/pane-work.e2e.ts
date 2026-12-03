@@ -122,6 +122,39 @@ test("a step of a Chat resize beside replies taller than the pane lays the page 
 	await page.mouse.up();
 });
 
+test("a press in a message the reader scrolled up to leaves them where they are", async ({ join, page, seed }) => {
+	let chat = await open(page, seed, join);
+	let scroller = chat.locator("[data-chat-scroll]").first();
+	let message = chat.locator(`[data-chat-message-id="message-${MESSAGES - 2}"]`);
+	await message.hover();
+	await settle(page);
+	let read = await scroller.evaluate(element => element.scrollTop);
+	// The press puts focus on the messages, which draws nothing new.
+	await message.getByText(`Message ${MESSAGES - 2}:`).click();
+	await expect(scroller).toBeFocused();
+	await settle(page);
+	expect(Math.abs(await scroller.evaluate(element => element.scrollTop) - read))
+		.toBeLessThanOrEqual(1);
+});
+
+test("a reader who went up once, the first move since Chat opened, stays there as a message arrives", async ({ join, page, seed }) => {
+	let chat = await open(page, seed, join);
+	let ben = await join("ben");
+	let scroller = chat.locator("[data-chat-scroll]").first();
+	// One step up, the first since Chat took the reader to the newest line as its rows took their height.
+	await chat.locator(`[data-chat-message-id="message-${MESSAGES - 2}"]`).hover();
+	await settle(page);
+	let read = await scroller.evaluate(element => element.scrollTop);
+	let input = ben.getByRole("complementary", { name: "Chat", exact: true })
+		.getByRole("combobox", { name: "Message" });
+	await input.fill("Ben is here.");
+	await input.press("Enter");
+	await expect(chat.getByText("Ben is here.")).toBeAttached();
+	await settle(page);
+	expect(Math.abs(await scroller.evaluate(element => element.scrollTop) - read))
+		.toBeLessThanOrEqual(1);
+});
+
 test("opening and closing a thread restyles part of the page, not all of it", async ({ join, page, seed }) => {
 	let chat = await open(page, seed, join);
 	let elements = await page.evaluate(() => window.document.querySelectorAll("*").length);

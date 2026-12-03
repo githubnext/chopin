@@ -871,25 +871,19 @@ export let Transcript = memo(function Transcript(
 	// scroll up. Unlike `pinned` it does not give way when a row grows under them, which lengthens the
 	// distance without their having moved.
 	let follow = useRef(true);
+	// How far along the pane the reader last was: the scroll timeline's progress, taken for the offset
+	// and the height the frame has (the observer's range can be a layout behind just after Chat itself
+	// scrolled to the newest line), or the offset where there are no scroll timelines.
 	let scrolledTo = useRef(0);
 	// The message at the top of the pane as of the reader's last scroll near the top, or of Chat's own
 	// last scroll (a jump, the place kept).
 	let noted = useRef<ReadingPlace | undefined>(undefined);
 	// The messages are a stop for the keyboard while there is something to scroll, and while focused,
-	// so focus is not dropped mid-read: an empty Chat leaves Tab going on to the composer.
-	let [scrollable, setScrollable] = useState(false);
-	let [focused, setFocused] = useState(false);
-	useLayoutEffect(() => {
-		let element = scroller.current;
-		let inner = stack.current;
-		if (!element || !inner) return;
-		let observer = new ResizeObserver(() =>
-			setScrollable(element.scrollHeight > element.clientHeight + 1)
-		);
-		observer.observe(element);
-		observer.observe(inner);
-		return () => observer.disconnect();
-	}, []);
+	// so focus is not dropped mid-read: an empty Chat leaves Tab going on to the composer. Coming to
+	// them changes nothing, so it renders nothing. `scrollable` is how far they can scroll, from the
+	// observer below.
+	let [tabStop, setTabStop] = useState(false);
+	let scrollable = useRef(0);
 	// How far the transcript can scroll, from its resize observer, and how far it has, from its scroll
 	// timeline; undefined until the observer has answered, or where there are no scroll timelines.
 	let scrollRange = useRef<number>(undefined);
@@ -1279,12 +1273,14 @@ export let Transcript = memo(function Transcript(
 		return () => cancelAnimationFrame(stamp.current);
 	}, [active, offerPlacements, stampOffers]);
 
-	// Any render may grow a row, so every render keeps a reader near the bottom on the newest line.
-	// Whether the reader is following is decided here, before the render's growth can move them; the
-	// move waits for the animation frame. `scrollHeight` asks the browser to lay the page out, and
-	// read in the commit that has just changed the transcript it made the layout twice for a render
-	// that came after another in the same task: once for the read, once for the frame. In the frame
-	// one render or twenty make it once, and the frame's own layout serves it.
+	// A render that changes what is drawn (the rows, the work row, cards, the loader, a divider) may
+	// grow a row, so it keeps a reader near the bottom on the newest line; one that changes nothing
+	// drawn (a tab stop) moves nobody. Whether the reader is following is decided here, before the
+	// render's growth can move them; the move waits for the animation frame. `scrollHeight` asks the
+	// browser to lay the page out, and read in the commit that has just changed the transcript it made
+	// the layout twice for a render that came after another in the same task: once for the read, once
+	// for the frame. In the frame one render or twenty make it once, and the frame's own layout serves
+	// it.
 	useLayoutEffect(() => {
 		if (!active || !follow.current) return;
 		cancelAnimationFrame(pin.current);
@@ -1292,17 +1288,31 @@ export let Transcript = memo(function Transcript(
 			let element = scroller.current;
 			if (element && follow.current) element.scrollTop = element.scrollHeight;
 		});
-	});
+	}, [
+		active,
+		groups,
+		from,
+		older,
+		decisions,
+		conversationPlan,
+		conversationPlanJobs,
+		compactions,
+		compacting,
+		empty,
+		quietFailures,
+	]);
 	useEffect(() => () => cancelAnimationFrame(pin.current), []);
 
 	// How far the transcript can scroll: its stack and its padding past what shows of it, from the
 	// observer's entries, as the overlay scrollbar counts it, so a scroll step asks for no layout.
+	// Whether the messages are a tab stop follows it. Near the top, a size that changed may have moved
+	// the message noted there with no scroll (a row above it grown at the very top, where the browser
+	// keeps no place), so it is noted again, as laid out now.
 	useLayoutEffect(() => {
 		let element = scroller.current;
 		let inner = stack.current;
 		if (!element || !inner) return;
 		scrollProgressOf.current = scrollProgress(element);
-		if (!scrollProgressOf.current) return;
 		let shown: number | undefined;
 		let padding = 0;
 		let content: number | undefined;
@@ -1314,8 +1324,12 @@ export let Transcript = memo(function Transcript(
 					padding = block - (entry.contentBoxSize[0]?.blockSize ?? entry.contentRect.height);
 				} else content = block;
 			}
-			if (shown !== undefined && content !== undefined) {
-				scrollRange.current = Math.max(0, Math.round(padding + content - shown));
+			if (shown === undefined || content === undefined) return;
+			scrollable.current = Math.max(0, Math.round(padding + content - shown));
+			if (scrollProgressOf.current) scrollRange.current = scrollable.current;
+			setTabStop(scrollable.current > 1 || element.ownerDocument.activeElement === element);
+			if (noted.current && element.scrollTop <= OLDER_MARGIN_PX) {
+				noted.current = readingPlace(element);
 			}
 		});
 		observer.observe(element, { box: "border-box" });
@@ -1443,7 +1457,7 @@ export let Transcript = memo(function Transcript(
 			ref={scroller}
 			role="region"
 			// Reachable by the keyboard while it scrolls, so its keys scroll it and go up to older pages.
-			tabIndex={scrollable || focused ? 0 : undefined}
+			tabIndex={tabStop ? 0 : undefined}
 			onPointerOver={event => {
 				pointing.current = !!(event.target as Element).closest(
 					".chat-message-body, [data-chat-head]",
@@ -1454,13 +1468,10 @@ export let Transcript = memo(function Transcript(
 				pointing.current = false;
 				markPointing(event.currentTarget);
 			}}
-			onFocus={event => {
-				markPointing(event.currentTarget);
-				if (event.target === event.currentTarget) setFocused(true);
-			}}
+			onFocus={event => markPointing(event.currentTarget)}
 			onBlur={event => {
 				markPointing(event.currentTarget);
-				if (event.target === event.currentTarget) setFocused(false);
+				if (event.target === event.currentTarget) setTabStop(scrollable.current > 1);
 			}}
 			onScroll={event => {
 				let element = event.currentTarget;
@@ -1475,9 +1486,10 @@ export let Transcript = memo(function Transcript(
 				pinned.current = distance < 48;
 				flush.current = distance <= 2;
 				// Near the newest line is following it; moving up leaves it.
+				let along = progress ?? top;
 				if (pinned.current) follow.current = true;
-				else if (top < scrolledTo.current) follow.current = false;
-				scrolledTo.current = top;
+				else if (along < scrolledTo.current) follow.current = false;
+				scrolledTo.current = along;
 				// Near the top, the reader's own way up may read a page: it moves the message at the top of
 				// the pane down. The browser keeping their place as rows above are first drawn, a message
 				// growing below, and Chat's own scrolls (a jump, the place kept, noted again after each)
