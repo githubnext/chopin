@@ -4576,6 +4576,11 @@ test("a drained pool machine takes nothing new, and is retired only once it hold
 		expect(await context.storage.machines.pool()).toEqual([]);
 		// Again, as a scaler that lost the answer asks: retired already.
 		expect((await manage("POST", `/api/pool/machines/${pool.id}/retire`))!.status).toBe(204);
+		// One drained before a restart and away since: the mark stored is the server's word.
+		let { machine: away } = await context.auth.machines.pairPool("pool-away");
+		await context.storage.machines.drain(away.id, context.now);
+		expect((await manage("POST", `/api/pool/machines/${away.id}/retire`))!.status).toBe(204);
+		expect(await context.storage.machines.pool()).toEqual([]);
 	} finally {
 		await Plan.close(context.plan);
 	}

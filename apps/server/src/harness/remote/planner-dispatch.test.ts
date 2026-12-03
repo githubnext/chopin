@@ -77,7 +77,7 @@ async function dispatchServer(
 	 * `planners: false` is a server that runs no Planner on machines, as with AGENT=off; `ai` one that
 	 * hands Planner sessions launches on people's AI accounts.
 	 */
-	{ planners: runsPlanners = true, ai = false, sharedSetup, app, caps, graceMs = 300 }: {
+	{ planners: runsPlanners = true, ai = false, sharedSetup, app, caps, graceMs = 300, operators }: {
 		planners?: boolean;
 		ai?: boolean;
 		/** How long a Planner that detached cleanly keeps its hold (PLANNER_ATTACH_GRACE_MS). */
@@ -88,6 +88,8 @@ async function dispatchServer(
 		app?: GitHubApp;
 		/** What one person may run at once on a machine that isn't theirs; none unless said. */
 		caps?: Caps;
+		/** The logins of the people who manage the pool (CHOPIN_OPERATORS). */
+		operators?: string[];
 	} = {},
 ) {
 	let linked = await linkAuth();
@@ -136,7 +138,13 @@ async function dispatchServer(
 		router = new Router();
 		runtime = registerExperimentRoutes(
 			router,
-			{ ...auth, clock, machines, pairings: {} } as never,
+			{
+				...auth,
+				clock,
+				machines,
+				pairings: {},
+				...operators ? { config: { ...auth.config, operators: new Set(operators) } } : {},
+			} as never,
 			{
 				lease: () => lease,
 				changed: () => {},
@@ -2937,7 +2945,11 @@ describe("a teammate's shared machine, in a document's machine menu", () => {
 describe("the pool", () => {
 	/** Two pool machines, connected, and a document whose creator, member, has no machine. */
 	async function pooled(caps?: Caps) {
-		let dispatch = await dispatchServer({ app: teamApp().app, ...caps ? { caps } : {} });
+		let dispatch = await dispatchServer({
+			app: teamApp().app,
+			operators: ["member"],
+			...caps ? { caps } : {},
+		});
 		let headers = { [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64" };
 		let first = await dispatch.machine("operator", "U_operator", "pool-1", {
 			bare: true,
@@ -2974,6 +2986,21 @@ describe("the pool", () => {
 		let link = await first.backend();
 		await link.next("attached");
 		expect(server.attachments.holder(channel.id)).toBe("rival");
+	});
+
+	it("moves an idle Planner off a pool machine that drains, so that machine retires", async () => {
+		let { first, second, visit, channel, url, send } = await pooled();
+		await visit();
+		expect(await first.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
+		let manage = (action: string) =>
+			send(`/api/pool/machines/${first.id}/${action}`, { login: "member", body: {} });
+		expect((await manage("drain")).status).toBe(204);
+		// Its Planner is idle: it leaves, so the machine holds nothing and is retired.
+		expect((await manage("retire")).status).toBe(204);
+		expect(await second.poll([], 300)).toMatchObject({
+			kind: "planners",
+			planners: [{ id: channel.id, url }],
+		});
 	});
 
 	it("moves a Planner to another pool machine once its machine is lost", async () => {

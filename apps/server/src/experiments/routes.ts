@@ -1290,13 +1290,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let id = plannerItem(channel.id);
 		let machineId = poolQueue.machineOf(id);
 		if (machineId && poolRunsPlanner(machineId, channel)) return machineId;
-		if (machineId) {
-			// It moves: its copy there ends (`settlePool`) before it waits in line again.
-			let item = poolQueue.admittedTo(machineId).find(value => value.id === id);
-			poolQueue.release(id);
-			if (item) poolCopies.set(id, { machineId, item, lost: false });
-			connections.wakePool();
-		}
+		let admitted = machineId && poolQueue.admittedTo(machineId).find(value => value.id === id);
+		if (machineId && admitted) movePoolPlanner(admitted, machineId);
 		// Nor while the copy a machine it left holds isn't ended.
 		if (poolCopies.has(id)) return undefined;
 		if (!connections.pooled().length) return undefined;
@@ -1315,6 +1310,18 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		});
 		connections.wakePool();
 		return undefined;
+	}
+	/**
+	 * A Planner the pool admitted to a machine that can no longer run it (it drains and the Planner
+	 * is idle, it lacks what the document now needs, or takes no guest launches) leaves it: its
+	 * copy there ends (`settlePool`) before it waits in line again, for another machine.
+	 */
+	function movePoolPlanner(item: PoolItem, machineId: string) {
+		poolQueue.release(item.id);
+		poolIdle.delete(item.id);
+		if (defaults.get(item.documentId) === machineId) defaults.delete(item.documentId);
+		poolCopies.set(item.id, { machineId, item, lost: false });
+		connections.wakePool();
 	}
 	/**
 	 * Whom a document's Planner on the pool runs for: the member whose choice of the pool places it
@@ -2154,10 +2161,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		for (let item of [...poolQueue.admitted(), ...poolQueue.waiting()]) {
 			if (item.kind === "planner") {
 				let channel = await auth.storage.channels.get(item.documentId);
+				let machineId = poolQueue.machineOf(item.id);
 				if (!channel || !wantsPoolPlanner(channel, item.userId)) {
 					poolQueue.release(item.id);
 					poolIdle.delete(item.id);
-				} else if (poolQueue.machineOf(item.id) !== undefined) {
+				} else if (machineId !== undefined && !poolRunsPlanner(machineId, channel)) {
+					// Its machine can no longer run it, as one that drains while it is idle: it moves, so
+					// it never holds that machine, and its room, for nothing.
+					movePoolPlanner(item, machineId);
+					if (await endPoolCopy(machineId, item, false)) options.plannerStatus?.(item.documentId);
+				} else if (machineId !== undefined) {
 					// Since when it has neither replied nor waited on a question.
 					let attached = options.attachments?.();
 					if (attached?.busy(item.documentId) || attached?.waiting(item.documentId)) {
@@ -3881,7 +3894,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 								: {}),
 						}
 						: null,
-					draining: !!newest?.about?.draining,
+					draining: !!machine.drainingAt || !!newest?.about?.draining,
 					capabilities: machine.capabilities ?? [],
 					running: {
 						planners: work.filter(item => item.kind === "planner").length,
@@ -4009,24 +4022,40 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	route("POST", "/api/pool/machines/:id/retire", async (request, params) => {
 		await poolManager(request);
 		let machine = await auth.storage.machines.get(params.id);
-		if (!machine || machine.revokedAt || machine.owner.kind !== "pool") {
-			return new Response(null, { status: 204 });
+		if (!machine || machine.owner.kind !== "pool") return new Response(null, { status: 204 });
+		let cutoff = (error: unknown) => {
+			if (error instanceof MachineCutoffError) return error;
+			throw error;
+		};
+		if (machine.revokedAt) {
+			// Retired already: its cutoff runs again, so a scaler asking again learns when it's done.
+			let again = await auth.machines.revokePool(machine.id).catch(cutoff);
+			return again instanceof MachineCutoffError
+				? cutoffIncomplete(again, "retire it again")
+				: new Response(null, { status: 204 });
 		}
 		let busy = await connections.locked("pool", async () => {
 			// What ended lets go of the machine first.
 			await settlePool();
 			return connections.admitting(params.id, async () => {
-				let draining = connections.drained(params.id)
+				// The server's mark, kept across a restart, or its connector's word.
+				let draining = !!machine.drainingAt || connections.drained(params.id)
 					|| connections.machine(params.id).some(value => value.about?.draining);
 				let running = await poolHeld(params.id);
 				if (!draining || running.planners || running.runs) return { draining, running };
-				let revoked = await auth.machines.revokePool(params.id).catch((error: unknown) => {
-					if (error instanceof MachineCutoffError) return true;
-					throw error;
-				});
-				return revoked ? undefined : { draining, running };
+				let revoked = await auth.machines.revokePool(params.id).catch(cutoff);
+				return revoked instanceof MachineCutoffError ? revoked : revoked ? undefined : {
+					draining,
+					running,
+				};
 			});
 		});
+		if (busy instanceof MachineCutoffError) {
+			// Revoked, but not every AI launch of it is known to have ended: the scaler keeps the VM
+			// and asks again, which ends the rest.
+			await disconnectMachine(params.id);
+			return cutoffIncomplete(busy, "retire it again");
+		}
 		if (busy) {
 			return json({
 				error: "machine-busy",

@@ -3817,7 +3817,7 @@ test("a Planner whose client runs its machine's own models, and so only its owne
 	}
 });
 
-async function storeSetup(origin?: string) {
+async function storeSetup(origin?: string, operators?: string[]) {
 	let storage = new MemoryStorage();
 	let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
 	let server = new FakeMachineStoreServer();
@@ -3827,7 +3827,11 @@ async function storeSetup(origin?: string) {
 		key: new Uint8Array(32).fill(5),
 		clock: () => new Date(),
 	});
-	let context = await setup({ storage, lease }, { machineStores, ...(origin ? { origin } : {}) });
+	let context = await setup({ storage, lease }, {
+		machineStores,
+		...(origin ? { origin } : {}),
+		...(operators ? { operators } : {}),
+	});
 	return { ...context, server, machineStores };
 }
 
@@ -3903,6 +3907,30 @@ test("revoking or unpairing a machine turns its login off before Chopin answers"
 	let unpaired = await request("/api/connector/machine/revoke", {}, undefined, desk.machineToken);
 	expect(unpaired.status).toBe(200);
 	expect(server.enabled.has(new URL(second.url).username)).toBe(false);
+});
+
+test("retiring a drained pool machine whose login stays on says so, and asking again finishes it", async () => {
+	let context = await storeSetup(undefined, ["alice"]);
+	let { machine, token } = await context.auth.machines.pairPool("pool-linux-1");
+	let ask = () => context.request("/api/connector/machine-store", {}, undefined, token);
+	let role = new URL((await (await ask()).json()).url).username;
+	expect(context.server.enabled.has(role)).toBe(true);
+	let manage = (action: string) =>
+		send(context, "POST", `/api/pool/machines/${machine.id}/${action}`, {
+			body: {},
+			cookie: context.alice.cookie,
+		});
+	expect((await manage("drain")).status).toBe(204);
+	context.server.refuse = "Chopin couldn't reach the database server at db.example.com:5432";
+	// Revoked, but its login is still on: the scaler must not delete the VM yet.
+	let refused = await manage("retire");
+	expect(refused.status).toBe(503);
+	expect((await refused.json()).error).toBe("machine-store-unavailable");
+	expect(context.server.enabled.has(role)).toBe(true);
+	expect(await manage("retire")).toHaveProperty("status", 503);
+	context.server.refuse = undefined;
+	expect((await manage("retire")).status).toBe(204);
+	expect(context.server.enabled.has(role)).toBe(false);
 });
 
 test("a revocation whose login stays on says so, and revoking again finishes it", async () => {
