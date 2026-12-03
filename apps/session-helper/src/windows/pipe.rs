@@ -94,7 +94,10 @@ fn caller(pipe: HANDLE) -> Option<String> {
 		ImpersonateNamedPipeClient(pipe).ok()?;
 		let mut token = HANDLE::default();
 		let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token);
-		let _ = RevertToSelf();
+		if RevertToSelf().is_err() {
+			// Continuing after a failed RevertToSelf leaves this thread impersonating the client.
+			std::process::abort();
+		}
 		opened.ok()?;
 		let token = OwnedHandle(token);
 		(identifies(token.0) && !token_has_group(token.0, AGENT_USERS)).then(|| token_user(token.0)).flatten()
@@ -356,6 +359,9 @@ mod tests {
 		}
 		fn set_session_compartment(&self, _: u32, _: u32) -> Result<(), String> {
 			Ok(())
+		}
+		fn session_compartment(&self, _: u32) -> Option<u32> {
+			Some(1)
 		}
 		fn start_relay(&self, _: u32, _: u16, _: &str, _: &str) -> Result<(), String> {
 			Ok(())

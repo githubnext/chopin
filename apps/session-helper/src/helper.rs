@@ -3,6 +3,7 @@
 //! that touches Windows is behind the two traits, and one lock guards every store mutation and
 //! endpoint DACL edit together so watchers, detaches, and background deletions never race.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use crate::endpoints::Agent;
@@ -74,6 +75,9 @@ pub trait Platform {
 	/// not started again.
 	fn delete_compartment(&self, record: &Record) -> Result<Deleted, String>;
 	fn set_session_compartment(&self, session: u32, compartment: u32) -> Result<(), String>;
+	/// The compartment id Windows currently maps `session` to (`GetSessionCompartmentId`), or
+	/// `None` if unspecified/unavailable.
+	fn session_compartment(&self, session: u32) -> Option<u32>;
 	/// Listens on 127.0.0.1:`port` in `compartment`; each connection is carried to the owner's proxy
 	/// on 127.0.0.1:`port` in the host's own compartment, opened with the launch's line.
 	fn start_relay(&self, compartment: u32, port: u16, secret: &str, owner: &str) -> Result<(), String>;
@@ -254,13 +258,16 @@ pub struct Helper<P: Platform, S: Store> {
 	/// The SID of the person the helper was installed for.
 	pub owner: String,
 	/// Guards all store record/group mutations and endpoint DACL edits together so watchers,
-	/// detaches, attaches, and async namespace completions never observe stale state.
+	/// detaches, attaches, stop-if-idle checks, and async namespace completions never race.
 	lock: Mutex<()>,
+	/// Set atomically under `lock` by `try_stop_if_idle` once zero live sessions exist so no new
+	/// attach or join can start while the service stops for uninstall.
+	stopping: AtomicBool,
 }
 
 impl<P: Platform, S: Store> Helper<P, S> {
 	pub fn new(platform: P, store: S, owner: String) -> Self {
-		Self { platform, store, owner, lock: Mutex::new(()) }
+		Self { platform, store, owner, lock: Mutex::new(()), stopping: AtomicBool::new(false) }
 	}
 
 	fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -356,10 +363,69 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		}
 	}
 
-	/// Checks whether any other non-deleting record currently owns `session` (R4). Caller must hold
-	/// `self.lock`.
+	/// Checks whether any other non-deleting record currently owns `session` (fallback when the
+	/// kernel compartment id is unavailable). Caller must hold `self.lock`.
 	fn session_reused_locked(&self, agent: &str, session: u32) -> bool {
 		self.store.records().iter().any(|other| !other.deleting && other.agent != agent && other.session == session)
+	}
+
+	/// Returns true when `session` should be reset to compartment 1 for `record`: exact check
+	/// `GetSessionCompartmentId(session) == record.compartment` when both are known, falling back to
+	/// `!session_reused_locked` otherwise. Caller must hold `self.lock`.
+	fn should_reset_session_locked(&self, record: &Record) -> bool {
+		match (record.compartment, self.platform.session_compartment(record.session)) {
+			(Some(comp), Some(current)) => current == comp,
+			_ => !self.session_reused_locked(&record.agent, record.session),
+		}
+	}
+
+	/// Computes the accounts that endpoints must deny right now: every live attached launch, plus
+	/// any deleting launch whose session is still signed in and still mapped to its compartment
+	/// (keeping denies in place if a compartment reset failed or crashed before completing). Caller
+	/// must hold `self.lock`.
+	fn live_agents_locked(&self, records: &[Record]) -> Vec<Agent> {
+		let mut live = agents_of(records);
+		for record in records {
+			if record.deleting && !record.endpoints_undone {
+				if let (Some(sid), Some(comp)) = (&record.sid, record.compartment) {
+					if self.platform.session_compartment(record.session) == Some(comp)
+						&& self.platform.sessions_of(&record.agent, Some(sid)).contains(&record.session)
+						&& !live.iter().any(|a| a.sid.eq_ignore_ascii_case(sid))
+					{
+						live.push(Agent { sid: sid.clone(), session: record.session });
+					}
+				}
+			}
+		}
+		live
+	}
+
+	fn live_sessions_locked(&self) -> Vec<String> {
+		self.store
+			.records()
+			.into_iter()
+			.filter(|r| self.platform.sessions_of(&r.agent, r.sid.as_deref()).contains(&r.session))
+			.map(|r| r.agent)
+			.collect()
+	}
+
+	/// Atomically checks under `self.lock` whether any recorded launch still has a signed-in session.
+	/// If none is live, marks the helper as stopping (refusing any subsequent `attach` or `join`) and
+	/// returns `Ok(())`; otherwise leaves the helper running and returns `Err(live_agents)`.
+	pub fn try_stop_if_idle(&self) -> Result<(), Vec<String>> {
+		let _guard = self.lock();
+		let live = self.live_sessions_locked();
+		if !live.is_empty() {
+			return Err(live);
+		}
+		self.stopping.store(true, Ordering::SeqCst);
+		Ok(())
+	}
+
+	/// Returns the agent names of all recorded launches whose Windows session is still signed in.
+	pub fn live_sessions(&self) -> Vec<String> {
+		let _guard = self.lock();
+		self.live_sessions_locked()
 	}
 
 	/// Deletes `record`'s namespace outside `self.lock`, then settles `namespace_deleted` under
@@ -394,6 +460,9 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		let rollback_ns: Option<(Record, &'static str, String)>;
 		{
 			let _guard = self.lock();
+			if self.stopping.load(Ordering::Acquire) {
+				return Response::refused("stopping", "The helper service is stopping.");
+			}
 			let records = self.store.records();
 			let existing = records.iter().find(|r| r.agent == agent);
 			let marker = self.platform.marker(caller, agent);
@@ -459,7 +528,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			}
 
 			if let Err(error) = self.platform.set_session_compartment(session, compartment) {
-				if !self.session_reused_locked(&record.agent, session) {
+				if self.should_reset_session_locked(&record) {
 					let _ = self.platform.set_session_compartment(session, 1);
 				}
 				self.platform.stop_relay(compartment);
@@ -472,7 +541,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			// `enforce_endpoints` knows partial deny ACEs may need removal on recovery.
 			record.endpoints_undone = false;
 			if let Err(error) = self.store.update_if_match(&record.agent, &record.namespace, &record) {
-				if !self.session_reused_locked(&record.agent, session) {
+				if self.should_reset_session_locked(&record) {
 					let _ = self.platform.set_session_compartment(session, 1);
 				}
 				self.platform.stop_relay(compartment);
@@ -483,12 +552,12 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			}
 
 			let records = self.store.records();
-			let mut live = agents_of(&records);
+			let mut live = self.live_agents_locked(&records);
 			live.push(Agent { sid: sid.clone(), session });
 			let gone = pending_gone(&records, &live);
 			if let Err(error) = self.platform.enforce_endpoints(&live, &gone) {
 				// Undo session mapping, relay, and any partial deny ACEs added before the failure.
-				if !self.session_reused_locked(&record.agent, session) {
+				if self.should_reset_session_locked(&record) {
 					let _ = self.platform.set_session_compartment(session, 1);
 				}
 				self.platform.stop_relay(compartment);
@@ -497,7 +566,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				record.endpoints_undone = false;
 				let _ = self.store.update_if_match(&record.agent, &record.namespace, &record);
 				let records = self.store.records();
-				let live = agents_of(&records);
+				let live = self.live_agents_locked(&records);
 				let undo_gone = pending_gone(&records, &live);
 				if self.platform.enforce_endpoints(&live, &undo_gone).is_ok() {
 					self.settle_gone_locked(&undo_gone);
@@ -507,7 +576,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 
 			record.attached = true;
 			if let Err(error) = self.store.update_if_match(&record.agent, &record.namespace, &record) {
-				if !self.session_reused_locked(&record.agent, session) {
+				if self.should_reset_session_locked(&record) {
 					let _ = self.platform.set_session_compartment(session, 1);
 				}
 				self.platform.stop_relay(compartment);
@@ -515,7 +584,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				record.attached = false;
 				let _ = self.store.update_if_match(&record.agent, &record.namespace, &record);
 				let records = self.store.records();
-				let live = agents_of(&records);
+				let live = self.live_agents_locked(&records);
 				let undo_gone = pending_gone(&records, &live);
 				if self.platform.enforce_endpoints(&live, &undo_gone).is_ok() {
 					self.settle_gone_locked(&undo_gone);
@@ -547,6 +616,9 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			return Response::refused("not-chopin", "That isn't one of this Chopin's Planner groups.");
 		}
 		let _guard = self.lock();
+		if self.stopping.load(Ordering::Acquire) {
+			return Response::refused("stopping", "The helper service is stopping.");
+		}
 		let Some(marker) = self.platform.marker(caller, agent).filter(|m| m.registration_id == app_id) else {
 			return Response::refused(
 				"not-yours",
@@ -668,10 +740,10 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			let mut reset_err: Option<String> = None;
 			if !current.namespace_deleted {
 				// The mapping outlives the session, and Windows won't delete the namespace while it
-				// stands, so it is undone even for a session that has ended; but never under another
-				// non-deleting session the helper gave a network since.
-				let reused = self.session_reused_locked(&current.agent, current.session);
-				if !reused {
+				// stands, so it is undone even for a session that has ended; but only when Windows
+				// still maps that session to this launch's own compartment (so a reused session id
+				// keeps its new launch's compartment).
+				if self.should_reset_session_locked(&current) {
 					if let Err(err) = self.platform.set_session_compartment(current.session, 1) {
 						if self.platform.sessions_of(&current.agent, current.sid.as_deref()).contains(&current.session)
 						{
@@ -685,14 +757,16 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			}
 
 			let mut endpoint_err: Option<String> = None;
-			if !current.endpoints_undone {
+			if reset_err.is_none() && !current.endpoints_undone {
 				let records = self.store.records();
-				let live = agents_of(&records);
+				let live = self.live_agents_locked(&records);
 				let gone = pending_gone(&records, &live);
 				match self.platform.enforce_endpoints(&live, &gone) {
 					Ok(()) => {
 						self.settle_gone_locked(&gone);
-						current.endpoints_undone = true;
+						if !live.iter().any(|a| current.sid.as_deref().is_some_and(|s| a.sid.eq_ignore_ascii_case(s))) {
+							current.endpoints_undone = true;
+						}
 					}
 					Err(err) => endpoint_err = Some(err),
 				}
@@ -724,7 +798,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 	pub fn watch_tick(&self) {
 		let _guard = self.lock();
 		let records = self.store.records();
-		let live = agents_of(&records);
+		let live = self.live_agents_locked(&records);
 		let gone = pending_gone(&records, &live);
 		if live.is_empty() && gone.is_empty() {
 			return;
@@ -742,7 +816,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		}
 		let _guard = self.lock();
 		let records = self.store.records();
-		let live = agents_of(&records);
+		let live = self.live_agents_locked(&records);
 		let gone = pending_gone(&records, &live);
 		if live.is_empty() && gone.is_empty() {
 			return;
@@ -756,7 +830,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 	pub fn enforce_service_for_restart(&self, service: &str) -> Result<(Vec<String>, Vec<LiveTarget>), String> {
 		let _guard = self.lock();
 		let records = self.store.records();
-		let live = agents_of(&records);
+		let live = self.live_agents_locked(&records);
 		let gone = pending_gone(&records, &live);
 		let targets: Vec<LiveTarget> = records
 			.iter()
@@ -848,11 +922,59 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		self.retry_leaving_locked();
 		// A service that restarted while the helper didn't run made its ports again without them.
 		let records = self.store.records();
-		let live = agents_of(&records);
+		let live = self.live_agents_locked(&records);
 		let gone = pending_gone(&records, &live);
 		if (!live.is_empty() || !gone.is_empty()) && self.platform.enforce_endpoints(&live, &gone).is_ok() {
 			self.settle_gone_locked(&gone);
 		}
+	}
+
+	/// Undoes every recorded launch across the entire store (regardless of owner) and deletes all
+	/// recorded Planner groups only once every record has been undone and removed. Refuses if any
+	/// recorded launch still has a live session, and leaves remaining records/groups intact on error
+	/// for retry.
+	pub fn uninstall_cleanup(&self) -> Result<(), String> {
+		let live = self.live_sessions();
+		if !live.is_empty() {
+			return Err(format!(
+				"Chopin launches are still running ({}). Stop all running launches before uninstalling.",
+				live.join(", ")
+			));
+		}
+		let records = {
+			let _guard = self.lock();
+			self.store.records()
+		};
+		let mut errors = Vec::new();
+		for record in records {
+			if let Err(err) = self.detach(&record) {
+				errors.push(format!("record {}: {err}", record.agent));
+			}
+		}
+		if !errors.is_empty() {
+			return Err(errors.join("; "));
+		}
+		let remaining_records = {
+			let _guard = self.lock();
+			self.store.records()
+		};
+		if !remaining_records.is_empty() {
+			return Err(format!("{} recorded launch(es) still pending undo", remaining_records.len()));
+		}
+		let groups = {
+			let _guard = self.lock();
+			self.store.groups()
+		};
+		for group in groups {
+			match self.platform.delete_group(&group.name) {
+				Ok(()) => self.store.remove_group(&group.name),
+				Err(err) => errors.push(format!("group {}: {err}", group.name)),
+			}
+		}
+		if !errors.is_empty() {
+			return Err(errors.join("; "));
+		}
+		Ok(())
 	}
 }
 
@@ -878,6 +1000,7 @@ mod tests {
 		fail_relay: bool,
 		fail_reset_mapping: bool,
 		slow_delete: bool,
+		fail_delete: bool,
 		groups: BTreeMap<String, String>,
 		endpoints: Vec<String>,
 		fail_endpoints: bool,
@@ -921,6 +1044,9 @@ mod tests {
 		fn delete_compartment(&self, record: &Record) -> Result<Deleted, String> {
 			let mut s = self.lock();
 			s.calls.push(format!("delete {}", record.namespace));
+			if s.fail_delete {
+				return Err("timed out deleting namespace".into());
+			}
 			Ok(if s.slow_delete { Deleted::Later } else { Deleted::Now })
 		}
 		fn set_session_compartment(&self, session: u32, compartment: u32) -> Result<(), String> {
@@ -931,6 +1057,9 @@ mod tests {
 			}
 			s.mapped.insert(session, compartment);
 			Ok(())
+		}
+		fn session_compartment(&self, session: u32) -> Option<u32> {
+			self.lock().mapped.get(&session).copied()
 		}
 		fn start_relay(&self, compartment: u32, port: u16, _secret: &str, owner: &str) -> Result<(), String> {
 			let mut s = self.lock();
@@ -1015,6 +1144,9 @@ mod tests {
 		}
 		fn set_session_compartment(&self, session: u32, compartment: u32) -> Result<(), String> {
 			(&**self).set_session_compartment(session, compartment)
+		}
+		fn session_compartment(&self, session: u32) -> Option<u32> {
+			(&**self).session_compartment(session)
 		}
 		fn start_relay(&self, compartment: u32, port: u16, secret: &str, owner: &str) -> Result<(), String> {
 			(&**self).start_relay(compartment, port, secret, owner)
@@ -1279,10 +1411,11 @@ mod tests {
 		assert!(kept[0].deleting);
 		assert!(kept[0].endpoints_undone);
 		assert!(!kept[0].namespace_deleted);
-		// Swept again, as after a restart, its deletion is asked for again.
+		// Swept again, as after a restart, its deletion is asked for again (without redundantly
+		// remapping session 4 since Windows already reports it in compartment 1).
 		fake.lock().calls.clear();
 		helper.recover();
-		assert_eq!(fake.lock().calls, ["map 4 -> 1", "stop relay 2", "delete ns-0"]);
+		assert_eq!(fake.lock().calls, ["stop relay 2", "delete ns-0"]);
 		// Once background HcnDeleteNamespace finishes, complete_namespace_delete removes the record.
 		helper.complete_namespace_delete("E3-M6", "ns-0");
 		assert!((&memory).records().is_empty());
@@ -1361,6 +1494,7 @@ mod tests {
 		later.sid = Some("S-1-5-21-1-2-3-1008".into());
 		later.compartment = Some(9);
 		(&memory).create(&later).unwrap();
+		fake.lock().mapped.insert(4, 9);
 		fake.lock().calls.clear();
 		assert_eq!(helper.handle(OWNER, Request::Sweep), Response::Swept { ok: true, removed: vec!["E3-M6".into()] });
 		assert_eq!(fake.lock().calls, ["stop relay 2", "delete ns-0"]);
@@ -1392,11 +1526,12 @@ mod tests {
 	}
 
 	#[test]
-	fn detach_persists_deleting_before_resetting_session_compartment_so_failed_reset_never_leaves_live() {
+	fn detach_persists_deleting_before_resetting_session_compartment_and_keeps_denies_while_mapped() {
 		let fake = fake();
 		let memory = Memory::default();
 		let helper = Helper::new(&fake, &memory, OWNER.into());
 		helper.handle(OWNER, attach("E3-M6"));
+		fake.lock().endpoints.clear();
 		fake.lock().fail_reset_mapping = true;
 		assert!(matches!(
 			helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() }),
@@ -1404,12 +1539,107 @@ mod tests {
 		));
 		let kept = (&memory).records();
 		assert_eq!(kept.len(), 1);
-		assert!(kept[0].deleting && !kept[0].attached && !kept[0].namespace_deleted);
-		// Re-attaching must be refused, and recovery/sweep finishes deleting once reset succeeds.
+		assert!(kept[0].deleting && !kept[0].attached && !kept[0].endpoints_undone && !kept[0].namespace_deleted);
+		// Failed reset must NOT have stripped endpoint denies during detach.
+		assert!(fake.lock().endpoints.is_empty());
+
+		// Subsequent watcher ticks and recovery MUST keep E3-M6 denied while its session is still
+		// signed in and still mapped to compartment 2 (`InCompartmentDenied`).
+		helper.watch_tick();
+		assert_eq!(fake.lock().endpoints.last().map(String::as_str), Some("deny [S-1-5-21-1-2-3-1006@4] gone []"));
+
+		// Re-attaching must be refused, and once reset succeeds, sweep resets mapping, strips
+		// denies, deletes namespace, and removes the record.
 		assert!(matches!(helper.handle(OWNER, attach("E3-M6")), Response::Refused { code: "attached", .. }));
 		fake.lock().fail_reset_mapping = false;
 		assert_eq!(helper.handle(OWNER, Request::Sweep), Response::Swept { ok: true, removed: vec!["E3-M6".into()] });
+		assert_eq!(fake.lock().endpoints.last().map(String::as_str), Some("deny [] gone [S-1-5-21-1-2-3-1006]"));
 		assert!((&memory).records().is_empty());
+	}
+
+	#[test]
+	fn exact_session_compartment_check_resets_live_launch_even_with_stale_signed_out_record_on_same_session() {
+		let fake = fake();
+		fake.lock()
+			.markers
+			.insert("K7-A8".into(), Marker { registration_id: APP.into(), sid: Some("S-1-5-21-1-2-3-1008".into()) });
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		// E3-M6 attaches on session 4 (comp 2), then signs out without detaching (stale !deleting record).
+		helper.handle(OWNER, attach("E3-M6"));
+		fake.lock().sessions.insert("E3-M6".into(), vec![]);
+		// K7-A8 reuses session 4 and attaches (comp 3).
+		fake.lock().sessions.insert("K7-A8".into(), vec![4]);
+		assert_eq!(helper.handle(OWNER, attach("K7-A8")), Response::Attached { ok: true, compartment: 3 });
+		// Detaching K7-A8 sees GetSessionCompartmentId(4) == 3 == K7-A8's compartment, so it resets
+		// session 4 -> 1 cleanly despite E3-M6's stale !deleting record.
+		fake.lock().calls.clear();
+		assert_eq!(helper.handle(OWNER, Request::Detach { agent: "K7-A8".into() }), Response::Done { ok: true });
+		assert_eq!(fake.lock().calls, ["map 4 -> 1", "stop relay 3", "delete ns-3"]);
+		assert_eq!(fake.lock().mapped.get(&4), Some(&1));
+	}
+
+	#[test]
+	fn stop_if_idle_refuses_live_sessions_and_blocks_new_attaches_once_accepted() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		helper.handle(OWNER, attach("E3-M6"));
+
+		// Refuses while E3-M6 is signed in.
+		assert_eq!(helper.try_stop_if_idle(), Err(vec!["E3-M6".to_string()]));
+		// Normal requests keep working after a refusal.
+		assert_eq!(helper.handle(OWNER, attach("E3-M6")), Response::Attached { ok: true, compartment: 2 });
+
+		// Even a deleting record whose session is still signed in (e.g. failed reset) blocks stop-if-idle.
+		fake.lock().fail_reset_mapping = true;
+		let _ = helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() });
+		assert_eq!(helper.try_stop_if_idle(), Err(vec!["E3-M6".to_string()]));
+
+		// Once E3-M6 signs out, stop-if-idle succeeds and blocks all future attaches and joins.
+		fake.lock().sessions.insert("E3-M6".into(), vec![]);
+		assert_eq!(helper.try_stop_if_idle(), Ok(()));
+		fake.lock()
+			.markers
+			.insert("K7-A8".into(), Marker { registration_id: APP.into(), sid: Some("S-1-5-21-1-2-3-1008".into()) });
+		fake.lock().sessions.insert("K7-A8".into(), vec![5]);
+		assert!(matches!(helper.handle(OWNER, attach("K7-A8")), Response::Refused { code: "stopping", .. }));
+		assert!(matches!(
+			helper.handle(OWNER, Request::Join { agent: "K7-A8".into(), app_id: APP.into(), group: GROUP.into() }),
+			Response::Refused { code: "stopping", .. }
+		));
+	}
+
+	#[test]
+	fn uninstall_cleanup_refuses_live_sessions_retains_state_on_timeout_and_cleans_orphans_and_groups() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		helper.handle(OWNER, Request::Join { agent: "E3-M6".into(), app_id: APP.into(), group: GROUP.into() });
+		helper.handle(OWNER, attach("E3-M6"));
+
+		// Live session: refused without touching compartment, endpoints, or Planner group.
+		fake.lock().calls.clear();
+		assert!(helper.uninstall_cleanup().is_err());
+		assert!(fake.lock().calls.is_empty());
+		assert_eq!((&memory).records().len(), 1);
+		assert_eq!((&memory).groups().len(), 1);
+
+		// Session signs out (orphan); bounded namespace delete times out -> keeps record & group for retry.
+		fake.lock().sessions.insert("E3-M6".into(), vec![]);
+		fake.lock().fail_delete = true;
+		assert!(helper.uninstall_cleanup().is_err());
+		let kept = (&memory).records();
+		assert_eq!(kept.len(), 1);
+		assert!(kept[0].deleting && !kept[0].namespace_deleted);
+		assert_eq!((&memory).groups().len(), 1);
+
+		// Retry once namespace deletion succeeds -> removes record and deletes SAM local group.
+		fake.lock().fail_delete = false;
+		assert_eq!(helper.uninstall_cleanup(), Ok(()));
+		assert!((&memory).records().is_empty());
+		assert!((&memory).groups().is_empty());
+		assert!(fake.lock().calls.iter().any(|c| c == &format!("delete group {GROUP}")));
 	}
 
 	#[test]

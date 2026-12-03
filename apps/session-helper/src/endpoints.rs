@@ -123,6 +123,9 @@ const TRUSTED_INSTALLER_SID: &str = "S-1-5-80-956008885-3418522649-1831038044-18
 /// | FILE_WRITE_ATTRIBUTES (0x100) | DELETE (0x10000) | WRITE_DAC (0x40000) | WRITE_OWNER (0x80000)
 /// | GENERIC_ALL (0x10000000) | GENERIC_WRITE (0x40000000).
 const FILE_MODIFY_MASK: u32 = 0x500D_0156;
+/// On a Windows volume root (`C:\`), Authenticated Users hold `FILE_ADD_SUBDIRECTORY` (`LC` = 0x4)
+/// to create new top-level folders, without rights to delete, rename, or alter existing directories.
+const VOLUME_ROOT_MODIFY_MASK: u32 = FILE_MODIFY_MASK & !0x0000_0004;
 
 fn is_admin_trustee(trustee: &str) -> bool {
 	trustee.eq_ignore_ascii_case("SY")
@@ -132,12 +135,13 @@ fn is_admin_trustee(trustee: &str) -> bool {
 		|| trustee.eq_ignore_ascii_case(TRUSTED_INSTALLER_SID)
 }
 
-fn sddl_rights_allow_modify(rights: &str) -> bool {
+fn sddl_rights_allow_modify(rights: &str, allow_append_subdir: bool) -> bool {
+	let forbidden_mask = if allow_append_subdir { VOLUME_ROOT_MODIFY_MASK } else { FILE_MODIFY_MASK };
 	if let Some(hex) = rights.strip_prefix("0x").or_else(|| rights.strip_prefix("0X")) {
-		return u32::from_str_radix(hex, 16).map_or(true, |mask| (mask & FILE_MODIFY_MASK) != 0);
+		return u32::from_str_radix(hex, 16).map_or(true, |mask| (mask & forbidden_mask) != 0);
 	}
-	// Two-letter SDDL access-right tokens; anything granting write, delete, DAC/owner, or all rights
-	// lets a non-administrator replace the service binary.
+	// Two-letter SDDL access-right tokens; only standard read/execute tokens are safe for non-admins
+	// (plus `LC` = 0x4 `FILE_ADD_SUBDIRECTORY` on a volume root).
 	if (rights.len() & 1) != 0 {
 		return true;
 	}
@@ -145,9 +149,8 @@ fn sddl_rights_allow_modify(rights: &str) -> bool {
 	while i + 2 <= rights.len() {
 		let token = &rights[i..i + 2];
 		match token {
-			// Read-only / execute-only / traverse tokens: safe for non-admins.
-			"FR" | "FX" | "GR" | "GX" | "RC" | "RP" | "LC" | "LO" => {}
-			// Anything else (FA, FW, GA, GW, SD, WD, WO, WP, CC, DC, SW, KA, etc.) can modify.
+			"FR" | "FX" | "GR" | "GX" | "RC" => {}
+			"LC" if allow_append_subdir => {}
 			_ => return true,
 		}
 		i += 2;
@@ -155,10 +158,7 @@ fn sddl_rights_allow_modify(rights: &str) -> bool {
 	false
 }
 
-/// Checks an SDDL string (`O:...D:...`) for an executable or its parent directory to verify that
-/// only SYSTEM, Administrators, or TrustedInstaller own or can modify it. Installing a LocalSystem
-/// service from a user-writable location enables local privilege escalation.
-pub fn install_path_safe(sddl: &str) -> Result<(), String> {
+fn check_path_sddl(sddl: &str, allow_append_subdir: bool) -> Result<(), String> {
 	// Extract owner (`O:<sid>`) up to the next section (`G:`, `D:`, `S:`).
 	let owner = sddl
 		.strip_prefix("O:")
@@ -194,11 +194,24 @@ pub fn install_path_safe(sddl: &str) -> Result<(), String> {
 		if ace_flags.contains("IO") {
 			continue;
 		}
-		if !is_admin_trustee(trustee) && sddl_rights_allow_modify(rights) {
+		if !is_admin_trustee(trustee) && sddl_rights_allow_modify(rights, allow_append_subdir) {
 			return Err(format!("grants write or modify access ({rights}) to non-administrator {trustee}"));
 		}
 	}
 	Ok(())
+}
+
+/// Checks an SDDL string (`O:...D:...`) for an executable or any non-root ancestor directory to
+/// verify that only SYSTEM, Administrators, or TrustedInstaller own or can modify it.
+pub fn install_path_safe(sddl: &str) -> Result<(), String> {
+	check_path_sddl(sddl, false)
+}
+
+/// Checks an SDDL string for a volume root (such as `C:\`): requires an admin owner and refuses
+/// delete/write/DAC/owner rights for non-administrators, while allowing Windows' default
+/// `FILE_ADD_SUBDIRECTORY` (`LC` = 0x4) create-folder right for Authenticated Users.
+pub fn install_volume_root_safe(sddl: &str) -> Result<(), String> {
+	check_path_sddl(sddl, true)
 }
 
 #[cfg(test)]
@@ -298,7 +311,31 @@ mod tests {
 		assert!(install_path_safe("O:BAG:SYD:AI(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1301bf;;;AU)").is_err());
 		// Builtin Users with generic write.
 		assert!(install_path_safe("O:BAG:SYD:AI(A;;FA;;;SY)(A;;FA;;;BA)(A;;GW;;;BU)").is_err());
+		// LC (0x4 = FILE_ADD_SUBDIRECTORY) and RP (0x10 = FILE_WRITE_EA) are refused on non-root paths.
+		assert!(install_path_safe("O:BAG:SYD:AI(A;;FA;;;SY)(A;;FA;;;BA)(A;;LC;;;AU)").is_err());
+		assert!(install_path_safe("O:BAG:SYD:AI(A;;FA;;;SY)(A;;FA;;;BA)(A;;RP;;;AU)").is_err());
 		// Null DACL.
 		assert!(install_path_safe("O:BAG:SYD:NO_ACCESS_CONTROL").is_err());
+
+		// Real Windows 11 SDDL for C:\ (allows Authenticated Users LC=0x4 only on the volume root,
+		// while still rejecting delete/write-data/RP on the volume root).
+		let root_sddl = concat!(
+			"O:S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464G:SY",
+			"D:(A;OICIIO;SDGXGWGR;;;AU)(A;;LC;;;AU)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+			"(A;OICI;0x1200a9;;;BU)(A;;0x1000a1;;;S-1-15-3-65536-1888954469-739942743-1668119174-2468466756-4239452838-1296943325-355587736-700089176)"
+		);
+		let program_files_sddl = concat!(
+			"O:S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+			"G:S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+			"D:PAI(A;OICIIO;GA;;;CO)(A;OICIIO;GA;;;SY)(A;;0x1301bf;;;SY)(A;OICIIO;GA;;;BA)(A;;0x1301bf;;;BA)",
+			"(A;OICIIO;GXGR;;;BU)(A;;0x1200a9;;;BU)(A;CIIO;GA;;;S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)",
+			"(A;;FA;;;S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)",
+			"(A;;0x1200a9;;;AC)(A;OICIIO;GXGR;;;AC)(A;;0x1200a9;;;S-1-15-2-2)(A;OICIIO;GXGR;;;S-1-15-2-2)"
+		);
+		assert_eq!(install_volume_root_safe(root_sddl), Ok(()));
+		assert_eq!(install_path_safe(program_files_sddl), Ok(()));
+		assert!(install_volume_root_safe("O:BAG:SYD:(A;;FA;;;SY)(A;;SD;;;AU)").is_err());
+		assert!(install_volume_root_safe("O:BAG:SYD:(A;;FA;;;SY)(A;;RP;;;AU)").is_err());
+		assert!(install_volume_root_safe("O:BAG:SYD:(A;;FA;;;SY)(A;;0x40;;;AU)").is_err());
 	}
 }

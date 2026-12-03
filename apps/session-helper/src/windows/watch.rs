@@ -10,13 +10,14 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows::core::HSTRING;
-use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, WAIT_IO_COMPLETION, WAIT_OBJECT_0};
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Services::{
-	CloseServiceHandle, NotifyServiceStatusChangeW, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT,
+	CloseServiceHandle, NotifyServiceStatusChangeW, OpenSCManagerW, OpenServiceW, SC_HANDLE, SC_MANAGER_CONNECT,
 	SERVICE_NOTIFY_2W, SERVICE_NOTIFY_RUNNING, SERVICE_NOTIFY_STATUS_CHANGE, SERVICE_QUERY_STATUS,
 };
 use windows::Win32::System::Threading::{OpenProcess, SleepEx, WaitForSingleObject, PROCESS_SYNCHRONIZE};
@@ -52,11 +53,85 @@ impl Drop for OwnedHandle {
 	}
 }
 
+struct ScHandle(SC_HANDLE);
+impl Drop for ScHandle {
+	fn drop(&mut self) {
+		unsafe {
+			let _ = CloseServiceHandle(self.0);
+		}
+	}
+}
+
+/// Heap-pinned `NotifyServiceStatusChangeW` registration. On drop, ALWAYS closes the service handle
+/// first (stopping SCM from queuing any new APC) and then drains every already-queued APC on this
+/// thread with `SleepEx(0, true)` before `notify` and `fired` are freed, so a queued APC can never
+/// dereference freed memory or a dead stack frame.
+struct PendingNotify {
+	svc: Option<ScHandle>,
+	_mgr: ScHandle,
+	notify: Box<SERVICE_NOTIFY_2W>,
+	fired: Box<AtomicBool>,
+}
+
+impl PendingNotify {
+	fn register(service: &str) -> Option<Self> {
+		let mgr = ScHandle(unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }.ok()?);
+		let svc = ScHandle(unsafe { OpenServiceW(mgr.0, &HSTRING::from(service), SERVICE_QUERY_STATUS) }.ok()?);
+		let fired = Box::new(AtomicBool::new(false));
+		let mut notify = Box::new(SERVICE_NOTIFY_2W {
+			dwVersion: SERVICE_NOTIFY_STATUS_CHANGE,
+			pfnNotifyCallback: Some(notify_callback),
+			pContext: (&*fired as *const AtomicBool).cast_mut().cast(),
+			..Default::default()
+		});
+		// Windows mutates `notify` in place when SCM delivers the notification.
+		let status = unsafe {
+			NotifyServiceStatusChangeW(
+				svc.0,
+				SERVICE_NOTIFY_RUNNING,
+				(&mut *notify as *mut SERVICE_NOTIFY_2W).cast_const(),
+			)
+		};
+		if status != ERROR_SUCCESS.0 {
+			return None;
+		}
+		Some(Self { svc: Some(svc), _mgr: mgr, notify, fired })
+	}
+
+	fn is_fired(&self) -> bool {
+		self.fired.load(Ordering::Acquire)
+	}
+}
+
+impl Drop for PendingNotify {
+	fn drop(&mut self) {
+		// 1. Close the service handle so SCM cannot queue any new APCs.
+		self.svc.take();
+		// 2. Drain any APC SCM already queued to this thread while `notify` and `fired` are still
+		//    alive on the heap.
+		while unsafe { SleepEx(0, true) } == WAIT_IO_COMPLETION.0 {}
+		let _ = &self.notify;
+	}
+}
+
+/// Handles for all running watcher threads so service shutdown can join them cleanly before
+/// reporting `SERVICE_STOPPED`.
+pub struct Watchers(Vec<JoinHandle<()>>);
+
+impl Watchers {
+	pub fn join(self) {
+		for handle in self.0 {
+			let _ = handle.join();
+		}
+	}
+}
+
 /// Starts the periodic UI/endpoint watcher and one start/restart watcher per watched service.
-pub fn start(helper: Arc<Running>, stop: Arc<AtomicBool>) {
+pub fn start(helper: Arc<Running>, stop: Arc<AtomicBool>) -> Watchers {
+	let mut handles = Vec::new();
 	let periodic_helper = helper.clone();
 	let periodic_stop = stop.clone();
-	if let Err(err) = std::thread::Builder::new().name("endpoint-watch".into()).spawn(move || {
+	match std::thread::Builder::new().name("endpoint-watch".into()).spawn(move || {
 		let mut seen = BTreeSet::new();
 		let mut tick = 0u64;
 		while !periodic_stop.load(Ordering::Acquire) {
@@ -77,19 +152,22 @@ pub fn start(helper: Arc<Running>, stop: Arc<AtomicBool>) {
 			tick = tick.wrapping_add(1);
 		}
 	}) {
-		eprintln!("Couldn't start periodic endpoint watcher: {err}");
+		Ok(handle) => handles.push(handle),
+		Err(err) => eprintln!("Couldn't start periodic endpoint watcher: {err}"),
 	}
 
 	for service in SERVICES {
 		let svc_helper = helper.clone();
 		let svc_stop = stop.clone();
-		if let Err(err) = std::thread::Builder::new()
+		match std::thread::Builder::new()
 			.name(format!("watch-{service}"))
 			.spawn(move || watch_service(svc_helper, svc_stop, service))
 		{
-			eprintln!("Couldn't start watcher for {service}: {err}");
+			Ok(handle) => handles.push(handle),
+			Err(err) => eprintln!("Couldn't start watcher for {service}: {err}"),
 		}
 	}
+	Watchers(handles)
 }
 
 /// Checks each live launch for an ALPC client port connected to `server_pid` (outside `Helper`'s
@@ -118,65 +196,25 @@ unsafe extern "system" fn notify_callback(param: *const core::ffi::c_void) {
 /// Waits until `service` enters `SERVICE_RUNNING` (using `NotifyServiceStatusChangeW` for immediate
 /// wakeups on demand-start services like `WinHttpAutoProxySvc`) or `stop` is set.
 fn wait_until_running(service: &str, stop: &AtomicBool, old_pid: Option<u32>) -> Option<u32> {
-	let manager = unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }.ok();
-	let svc_handle = manager.and_then(|mgr| {
-		unsafe { OpenServiceW(mgr, &HSTRING::from(service), SERVICE_QUERY_STATUS) }.ok().map(|s| (mgr, s))
-	});
-
-	if let Some((mgr, svc)) = svc_handle {
-		while !stop.load(Ordering::Acquire) {
-			if let Some(pid) = service_pid(service).filter(|&p| Some(p) != old_pid) {
-				unsafe {
-					let _ = CloseServiceHandle(svc);
-					let _ = CloseServiceHandle(mgr);
-				}
-				return Some(pid);
-			}
-			let fired = AtomicBool::new(false);
-			let mut notify = SERVICE_NOTIFY_2W {
-				dwVersion: SERVICE_NOTIFY_STATUS_CHANGE,
-				pfnNotifyCallback: Some(notify_callback),
-				pContext: (&fired as *const AtomicBool).cast_mut().cast(),
-				..Default::default()
-			};
-			// Windows mutates `notify` in place when SCM delivers the notification.
-			let status = unsafe {
-				NotifyServiceStatusChangeW(
-					svc,
-					SERVICE_NOTIFY_RUNNING,
-					(&mut notify as *mut SERVICE_NOTIFY_2W).cast_const(),
-				)
-			};
-			if status == ERROR_SUCCESS.0 {
-				// Alertable wait lets SCM deliver `notify_callback` immediately when the service starts.
-				while !fired.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
-					unsafe {
-						let _ = SleepEx(500, true);
-					}
-					if let Some(pid) = service_pid(service).filter(|&p| Some(p) != old_pid) {
-						unsafe {
-							let _ = CloseServiceHandle(svc);
-							let _ = CloseServiceHandle(mgr);
-						}
-						return Some(pid);
-					}
-				}
-			} else {
-				std::thread::sleep(Duration::from_millis(100));
-			}
-		}
-		unsafe {
-			let _ = CloseServiceHandle(svc);
-			let _ = CloseServiceHandle(mgr);
-		}
-		return None;
-	}
-
 	while !stop.load(Ordering::Acquire) {
 		if let Some(pid) = service_pid(service).filter(|&p| Some(p) != old_pid) {
 			return Some(pid);
 		}
-		std::thread::sleep(Duration::from_millis(100));
+		if let Some(pending) = PendingNotify::register(service) {
+			// Alertable wait lets SCM deliver `notify_callback` immediately when the service starts.
+			// Dropping `pending` on any early exit closes `svc` and drains any already-queued APC
+			// before freeing `notify` and `fired`.
+			while !pending.is_fired() && !stop.load(Ordering::Acquire) {
+				unsafe {
+					let _ = SleepEx(500, true);
+				}
+				if let Some(pid) = service_pid(service).filter(|&p| Some(p) != old_pid) {
+					return Some(pid);
+				}
+			}
+		} else {
+			std::thread::sleep(Duration::from_millis(100));
+		}
 	}
 	None
 }
@@ -289,6 +327,26 @@ fn enforce_after_start(
 	if let Some(targets) = checked_targets {
 		if let Some(now) = service_pid(service) {
 			end_connected(helper, &targets, now, reason);
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn pending_notify_drop_drains_queued_apc_before_freeing_state() {
+		// Register SERVICE_NOTIFY_RUNNING against an already-running Windows service (Dnscache),
+		// causing SCM to immediately queue an APC on this thread, then drop `PendingNotify`
+		// WITHOUT waiting for it first — reproducing the early-return scenario. Subsequent
+		// alertable waits must find zero queued APCs referencing freed memory.
+		for _ in 0..20 {
+			let pending = PendingNotify::register(DNS_SERVICE).expect("Dnscache should be queryable");
+			drop(pending);
+			// If `Drop` failed to drain the queued APC, this alertable wait would execute
+			// `notify_callback` against freed heap memory.
+			assert_eq!(unsafe { SleepEx(0, true) }, 0);
 		}
 	}
 }

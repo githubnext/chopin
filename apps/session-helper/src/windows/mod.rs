@@ -55,9 +55,10 @@ pub fn main(args: Vec<String>) -> i32 {
 				let stop_flag = Arc::new(AtomicBool::new(false));
 				let stop_event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
 					.map_err(|e| format!("Couldn't make console stop event: {e}"))?;
-				watch::start(helper.clone(), stop_flag.clone());
+				let watchers = watch::start(helper.clone(), stop_flag.clone());
 				let served = pipe::serve(&helper, stop_event, false, || {});
 				stop_flag.store(true, Ordering::SeqCst);
+				watchers.join();
 				helper.platform.stop_all_relays();
 				unsafe {
 					let _ = CloseHandle(stop_event);

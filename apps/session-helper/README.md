@@ -41,12 +41,17 @@ Everything else Chopin does on Windows runs unelevated, as the signed-in owner.
 - `detach` and `sweep` act only on the sessions the helper itself recorded for the owner. They
   never touch another application's network namespaces, and a record is never dropped until both its
   endpoint deny ACEs and its HNS namespace have been undone cleanly.
-- `install <owner SID>` refuses to install from any directory or executable writable by
-  non-administrators (it expects an admin-only path such as `C:\Program Files\Chopin`), configures
-  SCM restart recovery for both crashes and non-zero exits, and updates and restarts an existing
-  installation. `uninstall` waits for the service to reach `SERVICE_STOPPED`, enables
-  `SeDebugPrivilege`, synchronously undoes every recorded session, endpoint deny ACE, HNS namespace,
-  and `chopin-*` local group, and clears the registry state only once every undo succeeds.
+- `install <owner SID>` refuses to install from any executable or ancestor directory writable by
+  non-administrators up to the volume root (it expects an admin-only path such as
+  `C:\Program Files\Chopin`), configures SCM restart recovery for both crashes and non-zero exits,
+  and updates and restarts an existing installation. `uninstall` sends an admin-only stop-if-idle
+  service control that checks under the helper's state lock for any live session — refusing without
+  stopping if any launch is still signed in, or latching stopping (refusing new attaches and joins
+  until the process exits) and waiting for `SERVICE_STOPPED` (with watcher threads joined) if idle —
+  then enables `SeDebugPrivilege`, undoes every remaining recorded session, endpoint deny ACE, and
+  HNS namespace with a bounded deletion timeout, deletes all recorded `chopin-*` local groups, and
+  deletes the service and registry state only once every undo succeeds (restarting the service for
+  retry if any undo times out).
 
 ## Threats it is built against
 
