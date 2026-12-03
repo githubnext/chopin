@@ -226,6 +226,8 @@ function CalloutTitle(
 			}}
 			onPaste={event => {
 				event.preventDefault();
+				// A paste can reach a locked title, which takes nothing: not even into what it shows.
+				if (disabledRef.current) return;
 				setTitle(pastePlainTitle(event.currentTarget, event.clipboardData.getData("text/plain")));
 			}}
 			ref={elementRef}

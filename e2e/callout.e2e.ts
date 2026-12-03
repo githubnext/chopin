@@ -1,6 +1,6 @@
 /** Browser-owned callout behavior: focus, composition and a live editor lock. */
 
-import { content, expect, test, written } from "./room";
+import { authenticate, content, edit, expect, ready, roomPath, test, written } from "./room";
 
 import type { WebSocketRoute } from "@playwright/test";
 
@@ -195,4 +195,94 @@ After the callout.`);
 	await content(page).getByText("After the callout.").click();
 	await expect(callout).toHaveAttribute("data-fold-state", "folded");
 	await expect(callout.getByText("Typed into the folded part.")).toBeHidden();
+});
+
+test("a callout title is editable only where the person may write: not for a reader, not while a phone reads", async ({ baseURL, browser, join, room, seed }) => {
+	await seed(CALLOUT);
+	let writer = await join("ana");
+	await expect(content(writer).getByRole("textbox", { name: "Callout title" })).toHaveAttribute(
+		"contenteditable",
+		"true",
+	);
+
+	let context = await browser.newContext({ baseURL });
+	let reader = await context.newPage();
+	await authenticate(reader, `score-reader-${room.slice(0, 8)}`, baseURL!);
+	await reader.goto(roomPath(room));
+	let title = reader.locator(".plan-callout-title");
+	await expect(title).toHaveText("Note");
+	await expect(reader.locator(".plan [data-plan-synced]")).toBeAttached();
+	await expect(title).toHaveAttribute("contenteditable", "false");
+	await expect(title).not.toHaveAttribute("role");
+
+	let phone = await join("bo", {
+		hasTouch: true,
+		isMobile: true,
+		viewport: { width: 390, height: 844 },
+	});
+	let phoneTitle = phone.locator(".plan-callout-title");
+	await expect(phoneTitle).toHaveAttribute("contenteditable", "false");
+	await edit(phone);
+	await expect(phoneTitle).toHaveAttribute("contenteditable", "true");
+});
+
+test("a callout title takes no paste while the document is locked", async ({ context, join, page, room, seed }) => {
+	let sockets: WebSocketRoute[] = [];
+	let offline = false;
+	await page.routeWebSocket("**/ws?**", route => {
+		if (offline) return route.close();
+		route.connectToServer();
+		sockets.push(route);
+	});
+	await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+	await seed(CALLOUT);
+	await join("ana");
+	let title = content(page).locator(".plan-callout-title");
+	await page.evaluate(() => navigator.clipboard.writeText(" pasted"));
+
+	offline = true;
+	await sockets.at(-1)!.close();
+	await expect(content(page)).toHaveAttribute("contenteditable", "false");
+	await expect(title).toHaveAttribute("contenteditable", "false");
+	await title.click();
+	await page.keyboard.press("ControlOrMeta+V");
+	await expect(title).toHaveText("Note");
+
+	offline = false;
+	await ready(page);
+	await expect(title).toHaveText("Note");
+	await written(page, room, /title="Note"/);
+});
+
+test("a callout title renamed by someone else while one was offline shows their name on reconnect, and takes typing after it", async ({ join, page, room, seed }) => {
+	let sockets: WebSocketRoute[] = [];
+	let offline = false;
+	await page.routeWebSocket("**/ws?**", route => {
+		if (offline) return route.close();
+		route.connectToServer();
+		sockets.push(route);
+	});
+	await seed(CALLOUT);
+	await join("ana");
+	let title = content(page).getByRole("textbox", { name: "Callout title" });
+	await title.click();
+
+	offline = true;
+	await sockets.at(-1)!.close();
+	await expect(content(page)).toHaveAttribute("contenteditable", "false");
+
+	let bo = await join("bo");
+	let peer = content(bo).getByRole("textbox", { name: "Callout title" });
+	await peer.fill("Renamed while away");
+	await peer.blur();
+	await written(bo, room, /title="Renamed while away"/);
+
+	offline = false;
+	await ready(page);
+	await expect(title).toHaveText("Renamed while away");
+	await title.click();
+	await page.keyboard.press("End");
+	await page.keyboard.type(" too");
+	await written(page, room, /title="Renamed while away too"/);
+	await expect(peer).toHaveText("Renamed while away too");
 });
