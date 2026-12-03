@@ -28,6 +28,13 @@ export type Room = {
 	plan?: Plan;
 	/** In flight while the first opener is building it, so the second waits. */
 	opening?: Promise<Plan>;
+	/**
+	 * While it opens, its document once restored, before its Chat is read: what an opener is answered
+	 * with (`plan:open`). Nothing of it is saved, and nothing but that answer reads it.
+	 */
+	restored?: Plan;
+	/** Openers to answer once the document is restored. */
+	answering?: Set<(restored: Plan) => void>;
 	/** Final persistence is in flight; reopening waits for it to finish. */
 	closing?: Promise<void>;
 	/** Pending eviction, cancelled if somebody comes back. */

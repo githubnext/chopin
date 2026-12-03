@@ -10,15 +10,24 @@ import * as Chat from "../chat/service";
 import * as Service from "../plan/service";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { openPlan } from "../testing/plan";
+import type { Room } from "../rooms";
 import type { Socket, SocketData } from "../wire";
 import { createProcessor, type Processor } from "./service";
 import * as Jobs from "./jobs";
 import { initialState } from "./domain";
 import {
+	admitFrame,
+	answerOpen,
+	answerWhenRestored,
 	greetJoinedPlan,
+	INTAKE_FRAMES,
+	inTurn,
+	letIn,
 	publishOpenedPlan,
 	readyPlan,
 	recoverOpenedPlan,
+	restoring,
+	stopAnswering,
 } from "./service-opening";
 
 function deferred() {
@@ -149,6 +158,223 @@ describe("conversation-plan open and join ordering", () => {
 		expect(joiner.frames.find(frame => frame.kind === "conversation-plan:snapshot"))
 			.toMatchObject({ state: initialState(), jobs: [] });
 		await Service.close(plan);
+	});
+
+	test("answers an opener with the restored document only while its open is under way", async () => {
+		let { plan } = await openPlan("# Restored\n");
+		try {
+			let room: Parameters<typeof restoring>[0] = {};
+			let answered: string[] = [];
+			let opener = (name: string) => () => answered.push(name);
+			// The first opener starts the open; a second joins before the document is restored.
+			let ready = restoring(room, opener("first"));
+			answerWhenRestored(room, opener("second"));
+			ready(plan);
+			// A third joins after it is restored, while the Chat is read: answered at once.
+			answerWhenRestored(room, opener("third"));
+			expect(answered).toEqual(["first", "second", "third"]);
+			// Once the open has settled, an opener is greeted in full instead, and nothing is kept.
+			stopAnswering(room);
+			answerWhenRestored(room, opener("late"));
+			expect(answered).toEqual(["first", "second", "third"]);
+			expect(room).toEqual({});
+			// An open that failed before its document was restored leaves no one to answer the next.
+			restoring(room, opener("failed"));
+			stopAnswering(room);
+			restoring(room, opener("next"))(plan);
+			expect(answered).toEqual(["first", "second", "third", "next"]);
+		} finally {
+			await Service.close(plan);
+		}
+	});
+
+	test("a frame that waited for its document to open is dropped if the socket lost its place meanwhile", async () => {
+		let setting = () => {
+			let opening = deferred();
+			let ws = {
+				data: { client: "c", room: "r", canEdit: true },
+				close() {},
+			} as unknown as Socket;
+			let room = {
+				id: "r",
+				members: new Map([["c", ws]]),
+				opening: opening.promise,
+			} as unknown as Room;
+			let refused: string[] = [];
+			let world = { cutting: false, rooms: new Map([["r", room]]), deleting: new Set<string>() };
+			let at = {
+				cutting: () => world.cutting,
+				rooms: (id: string) => world.rooms.get(id),
+				deleting: (id: string) => world.deleting.has(id),
+				viewer: (kind: string) => kind === "chat:react",
+				access: async () => "allowed" as const,
+				fail: (_ws: Socket, _rid: string, message: string) => void refused.push(message),
+			};
+			// Let in after its waits, and checked again as it is handled.
+			let edit = async (kind = "plan:update") => {
+				let frame = { kind, rid: "x" };
+				let room = await admitFrame(ws, frame, at);
+				return room && letIn(ws, frame, room, at) ? room : undefined;
+			};
+			return { opening, ws, room, world, edit, refused };
+		};
+		// Nothing changed while it waited: it is let in once the document is open.
+		let same = setting();
+		let waiting = same.edit();
+		same.room.opening = undefined;
+		same.opening.resolve();
+		expect(await waiting).toBe(same.room);
+		// Demoted to reading while it waited: refused, as a reader's edit is.
+		let demoted = setting();
+		waiting = demoted.edit();
+		demoted.ws.data.canEdit = false;
+		demoted.opening.resolve();
+		expect(await waiting).toBeUndefined();
+		expect(demoted.refused).toEqual(["repository write access is required"]);
+		// A reader's frame (a reaction) is still let in.
+		let reader = setting();
+		reader.ws.data.canEdit = false;
+		waiting = reader.edit("chat:react");
+		reader.opening.resolve();
+		expect(await waiting).toBe(reader.room);
+		// The cut began or the socket closed: dropped, nothing said, as it is sent again to what serves
+		// next. The room was replaced, or the socket left it: refused, so nothing waits on it.
+		for (
+			let [change, refused] of [
+				[(it: ReturnType<typeof setting>) => it.world.cutting = true, []],
+				[(it: ReturnType<typeof setting>) => it.ws.data.closed = true, []],
+				[
+					(it: ReturnType<typeof setting>) => it.world.rooms.set("r", { ...it.room } as Room),
+					["document is unavailable"],
+				],
+				[(it: ReturnType<typeof setting>) => it.room.members.delete("c"), [
+					"document is unavailable",
+				]],
+			] as Array<[(it: ReturnType<typeof setting>) => unknown, string[]]>
+		) {
+			let it = setting();
+			waiting = it.edit();
+			change(it);
+			it.opening.resolve();
+			expect(await waiting).toBeUndefined();
+			expect(it.refused).toEqual(refused);
+		}
+		// Who is typing, and where a cursor is, sent while the document opens: dropped at once.
+		let fleeting = setting();
+		expect(await fleeting.edit("plan:awareness")).toBeUndefined();
+		expect(await fleeting.edit("chat:typing")).toBeUndefined();
+		// Deleted while it waited: refused as at its arrival.
+		let deleted = setting();
+		waiting = deleted.edit();
+		deleted.world.deleting.add("r");
+		deleted.opening.resolve();
+		expect(await waiting).toBeUndefined();
+		expect(deleted.refused).toEqual(["document is unavailable"]);
+		// A closed socket's frame is not even looked at.
+		let closed = setting();
+		closed.ws.data.closed = true;
+		expect(await closed.edit("chat:react")).toBeUndefined();
+	});
+
+	test("a socket may have only so many frames waiting to be let in", async () => {
+		let holder: { intake?: Promise<void>; waiting?: number; waitingBytes?: number } = {};
+		let gate = deferred();
+		let take = (size = 10) =>
+			inTurn(holder, size, async () => {
+				await gate.promise;
+				return 1;
+			}, async () => {});
+		let taken = Array.from({ length: INTAKE_FRAMES }, () => take());
+		expect(await take()).toBe(false);
+		gate.resolve();
+		expect(await Promise.all(taken)).toEqual(taken.map(() => true));
+		expect(holder.waiting).toBe(0);
+		// And so many bytes of them.
+		let big = deferred();
+		let first = inTurn(holder, 15 * 1024 * 1024, async () => {
+			await big.promise;
+			return 1;
+		}, async () => {});
+		expect(await take(2 * 1024 * 1024)).toBe(false);
+		big.resolve();
+		expect(await first).toBe(true);
+		expect(await take()).toBe(true);
+	});
+
+	test("a socket's frames are handled in the order they came, however long each waited to be let in", async () => {
+		let holder: { intake?: Promise<void> } = {};
+		let events: string[] = [];
+		let late = deferred();
+		let frame = (name: string, wait?: Promise<void>, admit = true) =>
+			inTurn(
+				holder,
+				1,
+				async () => {
+					await wait;
+					events.push(`admitted ${name}`);
+					if (name === "broken") throw new Error("access check failed");
+					return admit ? name : undefined;
+				},
+				async value => {
+					events.push(`handling ${value}`);
+					await Bun.sleep(5);
+					events.push(`handled ${value}`);
+				},
+			);
+		// The first waits longest (a document still opening), the rest not at all.
+		let all = [
+			frame("first", late.promise),
+			frame("refused", undefined, false),
+			frame("broken").catch(() => {}),
+			frame("second"),
+			frame("third"),
+		];
+		await Bun.sleep(5);
+		expect(events).toEqual([]);
+		late.resolve();
+		await Promise.all(all);
+		// Each is let in after the one before has started being handled, and a frame turned away, or
+		// whose check failed, holds up nothing.
+		expect(events.filter(event => !event.startsWith("handled"))).toEqual([
+			"admitted first",
+			"handling first",
+			"admitted refused",
+			"admitted broken",
+			"admitted second",
+			"handling second",
+			"admitted third",
+			"handling third",
+		]);
+	});
+
+	test("an opener gone before its answer is refused where the answer is awaited, never unhandled", async () => {
+		let { plan } = await openPlan("# Answered\n");
+		let unhandled: unknown[] = [];
+		let note = (reason: unknown) => unhandled.push(reason);
+		process.on("unhandledRejection", note);
+		try {
+			let opener = socket();
+			let presented = false;
+			// The opener leaves while its Chat is still read: the answer is refused before the plan opens,
+			// which is when the answer is awaited.
+			let answer = answerOpen(
+				plan,
+				opener.ws,
+				{ kind: "plan:open", ts: 0, rid: "open-gone" },
+				() => false,
+				async () => {
+					presented = true;
+				},
+			);
+			await Bun.sleep(10);
+			expect(unhandled).toEqual([]);
+			expect(presented).toBe(true);
+			await expect(answer).rejects.toThrow("document is unavailable");
+			expect(opener.frames).toEqual([]);
+		} finally {
+			process.off("unhandledRejection", note);
+			await Service.close(plan);
+		}
 	});
 
 	test("a send during deferred open waits for processor attachment and commits its pending ID", async () => {

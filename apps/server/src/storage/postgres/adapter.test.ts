@@ -38,6 +38,30 @@ async function lockWaiters(sql: SQL, expected: number): Promise<void> {
 	throw new Error(`expected ${expected} sessions waiting for a lock`);
 }
 
+/** The SQL `docs/storage.md` gives for rolling a database back past migration 062. */
+async function rollbackPast062(): Promise<string> {
+	let docs = await Bun.file(join(import.meta.dir, "../../../../../docs/storage.md")).text();
+	let section = docs.slice(docs.indexOf("## Rolling back past migration 062"));
+	let block = /```sql\n([\s\S]*?)```/.exec(section);
+	if (!block) throw new Error("docs/storage.md gives no SQL to roll back past migration 062");
+	return block[1]!;
+}
+
+/** A database of its own, for a test that changes its schema, dropped after `run`. */
+async function ownDatabase(run: (url: string) => Promise<void>): Promise<void> {
+	let admin = new SQL(url!);
+	let name = `rollback_${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
+	await admin.unsafe(`CREATE DATABASE ${name}`);
+	try {
+		let own = new URL(url!);
+		own.pathname = `/${name}`;
+		await run(own.toString());
+	} finally {
+		await admin.unsafe(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
+		await admin.close();
+	}
+}
+
 function within<T>(promise: Promise<T>, ms: number): Promise<T | "still waiting"> {
 	return Promise.race([promise, Bun.sleep(ms).then(() => "still waiting" as const)]);
 }
@@ -288,6 +312,259 @@ if (url) {
 				cards: [],
 			});
 			expect(await ids()).toEqual([]);
+		} finally {
+			await sql.close();
+			await storage.close();
+		}
+	});
+
+	it("reads the sidecar's transcript once a release before 062 has written past the rows, until the next write", async () => {
+		let storage = new PostgresStorage(url);
+		await storage.migrate();
+		let sql = new SQL(url);
+		try {
+			let { channelId, lease } = await userAndChannel(storage);
+			let said = (id: string) => ({
+				id,
+				author: { kind: "member", handle: "mona" },
+				text: id,
+				ts: 1,
+			});
+			let sidecar = (...ids: string[]) => ({ version: 1, transcript: ids.map(said) });
+			let committed = await storage.collaboration.commit({
+				channelId,
+				lease,
+				expectedRevision: 0,
+				operationId: contractId("rows"),
+				epoch: "epoch-rows",
+				sidecar: sidecar("a", "b"),
+				events: [],
+				now: new Date("2026-01-06T03:04:05.000Z"),
+			});
+			// The earlier release says more in Chat, writing its sidecar alone.
+			await sql`
+				UPDATE channel_state SET sidecar = ${JSON.stringify(sidecar("a", "b", "c"))}::text::jsonb
+				WHERE channel_id = ${channelId}
+			`;
+			await sql`UPDATE channels SET revision = revision + 1 WHERE id = ${channelId}`;
+			let behind = (await storage.collaboration.load(channelId, new Date(), true))!;
+			expect(behind.transcriptRows).toBeUndefined();
+			expect(behind.sidecar).toEqual(sidecar("a", "b", "c"));
+			expect(await storage.collaboration.transcript(channelId, committed.revision + 1))
+				.toBeUndefined();
+
+			// This release's next write brings the rows to its own sidecar's transcript.
+			let next = await storage.collaboration.commit({
+				channelId,
+				lease,
+				expectedRevision: committed.revision + 1,
+				operationId: contractId("rows"),
+				epoch: "epoch-rows",
+				sidecar: sidecar("a", "b", "c", "d"),
+				events: [],
+				now: new Date("2026-01-06T03:04:05.000Z"),
+			});
+			let current = (await storage.collaboration.load(channelId, new Date(), true))!;
+			expect(current.transcriptRows).toBe(true);
+			expect(await storage.collaboration.transcript(channelId, next.revision))
+				.toEqual(sidecar("a", "b", "c", "d").transcript);
+		} finally {
+			await sql.close();
+			await storage.close();
+		}
+	});
+
+	it("opens a saved document without reading either copy of its sidecar's transcript", async () => {
+		let storage = new PostgresStorage(url);
+		await storage.migrate();
+		let sql = new SQL(url);
+		let role = `lean_${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
+		let reader: PostgresStorage | undefined;
+		try {
+			let { channelId, lease } = await userAndChannel(storage);
+			let said = { id: "m1", author: { kind: "member", handle: "mona" }, text: "Hi", ts: 1 };
+			await storage.collaboration.commit({
+				channelId,
+				lease,
+				expectedRevision: 0,
+				operationId: contractId("rows"),
+				epoch: "epoch-rows",
+				sidecar: { version: 1, transcript: [said] },
+				events: [],
+				now: new Date("2026-01-06T03:04:05.000Z"),
+			});
+			await storage.collaboration.checkpoint({
+				channelId,
+				lease,
+				expectedRevision: 1,
+				generation: contractId("generation"),
+				revision: 1,
+				throughSequence: 1,
+				epoch: "epoch-rows",
+				source: "# Plan\n",
+				sourceHash: "hash-1",
+				document: new Uint8Array([2]),
+				sidecar: { version: 1, transcript: [said] },
+				createdAt: new Date("2026-01-06T03:05:05.000Z"),
+			});
+			// A login that may read every column but the two sidecars a lean load must leave alone.
+			await sql.unsafe(`CREATE ROLE ${role} LOGIN PASSWORD 'lean'`);
+			await sql.unsafe(`GRANT USAGE ON SCHEMA public TO ${role}`);
+			await sql.unsafe(`GRANT SELECT ON ALL TABLES IN SCHEMA public TO ${role}`);
+			for (let table of ["channel_state", "channel_snapshots"]) {
+				let columns = (await sql<{ name: string }[]>`
+					SELECT column_name AS name FROM information_schema.columns
+					WHERE table_schema = 'public' AND table_name = ${table} AND column_name <> 'sidecar'
+				`).map(row => row.name);
+				await sql.unsafe(`REVOKE SELECT ON ${table} FROM ${role}`);
+				await sql.unsafe(`GRANT SELECT (${columns.join(", ")}) ON ${table} TO ${role}`);
+			}
+			let login = new URL(url);
+			login.username = role;
+			login.password = "lean";
+			reader = new PostgresStorage(login.toString());
+			let lean = await reader.collaboration.load(channelId, new Date(), true);
+			expect(lean?.transcriptRows).toBe(true);
+			expect(await reader.collaboration.transcript(channelId, lean!.channel.revision)).toEqual([
+				said,
+			]);
+			// The login does bite: a whole load reads a sidecar.
+			await expect(reader.collaboration.load(channelId, new Date())).rejects.toThrow();
+		} finally {
+			await reader?.close();
+			await sql.unsafe(`DROP OWNED BY ${role}`).catch(() => {});
+			await sql.unsafe(`DROP ROLE IF EXISTS ${role}`).catch(() => {});
+			await sql.close();
+			await storage.close();
+		}
+	});
+
+	it("keeps a transcript whose entries share an id in the sidecar alone, with no rows read as current", async () => {
+		let storage = new PostgresStorage(url);
+		await storage.migrate();
+		try {
+			let { channelId, lease } = await userAndChannel(storage);
+			let sidecar = {
+				version: 1,
+				transcript: ["one", "two"].map(text => ({
+					id: "same",
+					author: { kind: "member", handle: "mona" },
+					text,
+					ts: 1,
+				})),
+			};
+			await storage.collaboration.commit({
+				channelId,
+				lease,
+				expectedRevision: 0,
+				operationId: contractId("shared"),
+				epoch: "epoch-shared",
+				sidecar,
+				events: [],
+				now: new Date("2026-01-06T03:04:05.000Z"),
+			});
+			expect(await storage.collaboration.transcript(channelId, 1)).toBeUndefined();
+			let lean = await storage.collaboration.load(channelId, new Date(), true);
+			expect(lean?.transcriptRows).toBeUndefined();
+			expect(lean?.sidecar).toEqual(sidecar);
+		} finally {
+			await storage.close();
+		}
+	});
+
+	it("rolls back past 062 as the docs say, losing nothing, and migrates forward again", async () => {
+		await ownDatabase(async own => {
+			let storage = new PostgresStorage(own);
+			// One connection, as an operator's session is: the SQL runs its own transaction.
+			let sql = new SQL({ url: own, max: 1 });
+			try {
+				await storage.migrate();
+				let { channelId, lease } = await userAndChannel(storage);
+				let odd = "a\u0000b\uD800c";
+				let sidecar = {
+					version: 1,
+					plannerTitle: odd,
+					transcript: [
+						{ id: "m1", author: { kind: "member", handle: "mona" }, text: odd, ts: 1 },
+						{ id: "m2", author: { kind: "member", handle: "mona" }, text: "two", ts: 2 },
+					],
+				};
+				await storage.collaboration.commit({
+					channelId,
+					lease,
+					expectedRevision: 0,
+					operationId: contractId("rollback"),
+					epoch: "epoch-rollback",
+					sidecar,
+					events: [],
+					now: new Date("2026-01-06T03:04:05.000Z"),
+				});
+				await storage.leases.release(lease);
+				await storage.close();
+
+				await sql.unsafe(await rollbackPast062());
+				// What a release before 062 reads: the sidecar alone, whole.
+				let [row] = await sql<{ sidecar: string }[]>`
+					SELECT sidecar #>> '{}' AS sidecar FROM channel_state WHERE channel_id = ${channelId}
+				`;
+				expect(JSON.parse(row!.sidecar)).toEqual(sidecar);
+				let [left] = await sql<{ count: number }[]>`
+					SELECT count(*)::int AS count FROM chopin_migrations WHERE id = '062_chat_entries'
+				`;
+				expect(left!.count).toBe(0);
+
+				// Forward again: 062 runs again, and the document is read from its sidecar.
+				storage = new PostgresStorage(own);
+				await storage.migrate();
+				let lean = await storage.collaboration.load(channelId, new Date(), true);
+				expect(lean?.transcriptRows).toBeUndefined();
+				expect(lean?.sidecar).toEqual(sidecar);
+			} finally {
+				await storage.close();
+				await sql.close();
+			}
+		});
+	});
+
+	it("writes a message as the rows that changed, not the whole transcript", async () => {
+		let storage = new PostgresStorage(url);
+		await storage.migrate();
+		let sql = new SQL(url);
+		try {
+			let { channelId, lease } = await userAndChannel(storage);
+			let said = (index: number, text = `Message ${index}`) => ({
+				id: `m${index}`,
+				author: { kind: "member", handle: "mona" },
+				text,
+				ts: index,
+			});
+			let transcript = Array.from({ length: 50 }, (_, index) => said(index));
+			let commit = (expectedRevision: number, entries: unknown[]) =>
+				storage.collaboration.commit({
+					channelId,
+					lease,
+					expectedRevision,
+					operationId: contractId("rows"),
+					epoch: "epoch-rows",
+					sidecar: { version: 1, transcript: entries } as never,
+					events: [],
+					now: new Date("2026-01-06T03:04:05.000Z"),
+				});
+			// Each row's place on disk changes only when the row is written again.
+			let places = async () =>
+				new Map(
+					(await sql<{ id: string; place: string }[]>`
+						SELECT id, ctid::text AS place FROM chat_entries WHERE channel_id = ${channelId}
+					`).map(row => [row.id, row.place]),
+				);
+			let first = await commit(0, transcript);
+			let before = await places();
+			await commit(first.revision, [...transcript.slice(0, 49), said(49, "Edited"), said(50)]);
+			let after = await places();
+			let rewritten = [...after].filter(([id, place]) => before.get(id) !== place).map(([id]) =>
+				id
+			);
+			expect(rewritten.sort()).toEqual(["m49", "m50"]);
 		} finally {
 			await sql.close();
 			await storage.close();
@@ -1329,6 +1606,7 @@ if (url) {
 				"059_chat_queue",
 				"060_repository_logins",
 				"061_decision_history",
+				"062_chat_entries",
 			]);
 			expect([
 				...await sql<{ table: string | null }[]>`SELECT to_regclass('channel_slugs') AS table`,

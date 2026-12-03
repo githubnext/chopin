@@ -832,7 +832,7 @@ export function registerChannelRoutes(
 			) return json({ error: "repository write access is required" }, 403);
 			// Kept first, so a machine whose Planner of it starts again starts afresh (its disk goes).
 			await auth.storage.channels.markPlannerReset(channel.id, auth.clock());
-			let stored = await auth.storage.collaboration.load(channel.id, auth.clock());
+			let stored = await Plan.loadStored(auth.storage, channel.id, auth.clock());
 			let owner = stored?.agent;
 			if (owner?.ownerSessionId) {
 				await auth.storage.channels.clearAgentOwner(

@@ -15,6 +15,7 @@ import { PostgresChatQueueStore } from "./chat-queue";
 import { PostgresImageStore } from "./images";
 import { PostgresDecisionAnswerStore } from "./decision-answers";
 import { historyRows, writeHistory } from "./decision-history";
+import { readTranscript, transcriptCore, transcriptRows, writeTranscript } from "./chat-entries";
 import { PostgresDecisionInboxStore } from "./decision-inbox";
 import { PostgresDocumentVersionStore } from "./versions";
 import { PostgresMachineStore } from "./machines";
@@ -968,6 +969,7 @@ export class PostgresStorage implements StorageAdapter {
 
 	readonly collaboration: CollaborationStore = {
 		load: (channelId, now, lean) => this.#load(channelId, now, lean),
+		transcript: (channelId, revision) => this.#transcript(channelId, revision),
 		commit: input => this.#commit(input),
 		replace: input => this.#replace(input),
 		checkpoint: input => this.#checkpoint(input),
@@ -1102,6 +1104,7 @@ export class PostgresStorage implements StorageAdapter {
 			)
 		`;
 		await writeHistory(transaction, input.id, historyRows(input.initial?.sidecar));
+		await writeTranscript(transaction, input.id, transcriptRows(input.initial?.sidecar), 0);
 		if (input.initial) {
 			await transaction`
 				INSERT INTO channel_snapshots (
@@ -1706,11 +1709,24 @@ export class PostgresStorage implements StorageAdapter {
 				WHERE channel_id = ${channelId}
 				ORDER BY sequence ASC, ordinal ASC
 			`;
-					let [state] = await transaction<{ sidecar: unknown }[]>`
-				SELECT sidecar FROM channel_state WHERE channel_id = ${channelId}
+					let [rows] = await transaction<{ core: unknown; revision: Integer | null }[]>`
+				SELECT sidecar_core AS core, transcript_revision AS revision
+				FROM channel_state WHERE channel_id = ${channelId}
 			`;
-					if (!state) throw corrupt(`channel ${channelId} has no sidecar state`);
-					let sidecar = json(state.sidecar, "channel sidecar");
+					if (!rows) throw corrupt(`channel ${channelId} has no sidecar state`);
+					// The transcript's rows, where they are true at the channel's revision, stand for the
+					// sidecar's copy, which a lean load then does not read.
+					let transcriptRows = lean && rows.core !== null && rows.revision !== null
+						&& integer(rows.revision, "transcript revision")
+							=== integer(channelRow.revision, "channel revision");
+					let sidecar: JsonValue;
+					if (transcriptRows) sidecar = json(rows.core, "channel sidecar core");
+					else {
+						let [state] = await transaction<{ sidecar: unknown }[]>`
+					SELECT sidecar FROM channel_state WHERE channel_id = ${channelId}
+				`;
+						sidecar = json(state!.sidecar, "channel sidecar");
+					}
 					// A channel whose own sidecar is unsaved opens from its checkpoint's.
 					if (lean && snapshotRow && sidecar === null) {
 						let [checkpointed] = await transaction<{ sidecar: unknown }[]>`
@@ -1746,7 +1762,30 @@ export class PostgresStorage implements StorageAdapter {
 						events: eventRows.map(event),
 						sidecar,
 						agent: storedAgent,
+						...(transcriptRows ? { transcriptRows: true as const } : {}),
 					};
+				}),
+		);
+	}
+
+	#transcript(channelId: string, revision: number): Promise<JsonValue[] | undefined> {
+		return this.#run(
+			"read a transcript",
+			() =>
+				this.#sql.begin("isolation level repeatable read read only", async transaction => {
+					let [row] = await transaction<
+						{ revision: Integer; transcriptRevision: Integer | null }[]
+					>`
+				SELECT channels.revision, channel_state.transcript_revision AS "transcriptRevision"
+				FROM channels JOIN channel_state ON channel_state.channel_id = channels.id
+				WHERE channels.id = ${channelId} AND channel_state.sidecar_core IS NOT NULL
+			`;
+					if (
+						!row || row.transcriptRevision === null
+						|| integer(row.revision, "channel revision") !== revision
+						|| integer(row.transcriptRevision, "transcript revision") !== revision
+					) return undefined;
+					return readTranscript(transaction, channelId);
 				}),
 		);
 	}
@@ -1919,6 +1958,12 @@ export class PostgresStorage implements StorageAdapter {
 					WHERE channel_id = ${input.channelId}
 				`;
 					await writeHistory(transaction, input.channelId, historyRows(input.sidecar));
+					await writeTranscript(
+						transaction,
+						input.channelId,
+						transcriptRows(input.sidecar),
+						revision,
+					);
 				} else {
 					// The sidecar is as it was: a summary true at the last revision is true at this one.
 					await transaction`
@@ -1931,9 +1976,16 @@ export class PostgresStorage implements StorageAdapter {
 						history_revision = CASE
 							WHEN history_revision = ${current} THEN ${revision}
 							ELSE history_revision
+						END,
+						transcript_revision = CASE
+							WHEN transcript_revision = ${current} THEN ${revision}
+							ELSE transcript_revision
 						END
 					WHERE channel_id = ${input.channelId}
-						AND (open_cards_revision = ${current} OR history_revision = ${current})
+						AND (
+							open_cards_revision = ${current} OR history_revision = ${current}
+							OR transcript_revision = ${current}
+						)
 				`;
 				}
 				for (let [ordinal, item] of input.events.entries()) {
@@ -1959,8 +2011,12 @@ export class PostgresStorage implements StorageAdapter {
 					? finalizeTitleReceipt(input.sidecar, saved)
 					: undefined;
 				if (sidecar !== undefined) {
+					// The receipt is outside the transcript, so the rows written above stay; only the core moves.
 					await transaction`
-					UPDATE channel_state SET sidecar = ${JSON.stringify(sidecar)}::jsonb
+					UPDATE channel_state
+					SET
+						sidecar = ${JSON.stringify(sidecar)}::jsonb,
+						sidecar_core = ${transcriptCore(sidecar) ?? null}::jsonb
 					WHERE channel_id = ${input.channelId}
 				`;
 				}
@@ -2035,12 +2091,20 @@ export class PostgresStorage implements StorageAdapter {
 			this.#sql.begin(async transaction => {
 				await this.#assertLease(transaction, lease);
 				let rows = await transaction<
-					{ channelId: string; current: unknown; checkpointed: unknown }[]
+					{
+						channelId: string;
+						current: unknown;
+						checkpointed: unknown;
+						revision: Integer;
+						transcriptRevision: Integer | null;
+					}[]
 				>`
 					SELECT
 						channel_state.channel_id AS "channelId",
 						channel_state.sidecar AS current,
-						channel_snapshots.sidecar AS checkpointed
+						channel_snapshots.sidecar AS checkpointed,
+						channels.revision,
+						channel_state.transcript_revision AS "transcriptRevision"
 					FROM channel_state
 					JOIN channels ON channels.id = channel_state.channel_id
 					LEFT JOIN channel_snapshots
@@ -2065,6 +2129,14 @@ export class PostgresStorage implements StorageAdapter {
 							SET sidecar = ${JSON.stringify(current)}::jsonb
 							WHERE channel_id = ${row.channelId}
 						`;
+						// Rows true at the document's revision stay so; rows behind it stay behind.
+						let revision = integer(row.revision, "channel revision");
+						if (
+							row.transcriptRevision !== null
+							&& integer(row.transcriptRevision, "transcript revision") === revision
+						) {
+							await writeTranscript(transaction, row.channelId, transcriptRows(current), revision);
+						}
 					}
 					if (checkpointed !== "unchanged") {
 						await transaction`
@@ -2137,6 +2209,12 @@ export class PostgresStorage implements StorageAdapter {
 					WHERE channel_id = ${input.channelId}
 				`;
 				await writeHistory(transaction, input.channelId, historyRows(input.sidecar));
+				await writeTranscript(
+					transaction,
+					input.channelId,
+					transcriptRows(input.sidecar),
+					revision,
+				);
 				await transaction`
 					INSERT INTO channel_snapshots (
 						channel_id, generation, revision, through_sequence, epoch, source,

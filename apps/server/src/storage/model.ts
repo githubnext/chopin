@@ -519,8 +519,14 @@ export type StoredChannel = {
 	snapshot: ChannelSnapshot | undefined;
 	updates: ChannelUpdate[];
 	events: StoredEvent[];
+	/** The sidecar; without its `transcript` where `transcriptRows` says the rows hold it. */
 	sidecar: JsonValue;
 	agent: AgentState | undefined;
+	/**
+	 * A lean load found the transcript's own rows current: `sidecar` is the sidecar less its
+	 * transcript, which `collaboration.transcript` reads at the channel's revision.
+	 */
+	transcriptRows?: true;
 };
 
 export type CommitChannel = {

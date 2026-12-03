@@ -554,6 +554,7 @@ export class MemoryStorage implements StorageAdapter {
 
 	readonly collaboration: CollaborationStore = {
 		load: (channelId, now, lean) => this.#load(channelId, now, lean),
+		transcript: (channelId, revision) => this.#transcript(channelId, revision),
 		commit: input => this.#commit(input),
 		replace: input => this.#replace(input),
 		checkpoint: input => this.#checkpoint(input),
@@ -1148,9 +1149,36 @@ export class MemoryStorage implements StorageAdapter {
 				payload: json(value.payload),
 				createdAt: new Date(value.createdAt),
 			})),
-			sidecar: json(this.#sidecars.get(channelId) ?? null),
+			...this.#leanSidecar(channelId, lean),
 			agent: storedAgent,
 		});
+	}
+
+	/**
+	 * The sidecar a load returns: less its transcript, which `transcript` reads, for a lean load of a
+	 * saved one. This store writes the transcript with every sidecar, so its rows are never behind.
+	 */
+	#leanSidecar(
+		channelId: string,
+		lean: boolean,
+	): Pick<StoredChannel, "sidecar" | "transcriptRows"> {
+		let sidecar = json(this.#sidecars.get(channelId) ?? null);
+		if (!lean || !sidecar || typeof sidecar !== "object" || Array.isArray(sidecar)) {
+			return { sidecar };
+		}
+		let { transcript, ...core } = sidecar;
+		if (!Array.isArray(transcript)) return { sidecar };
+		return { sidecar: core, transcriptRows: true };
+	}
+
+	#transcript(channelId: string, revision: number): Promise<JsonValue[] | undefined> {
+		let found = this.#channels.get(channelId);
+		let sidecar = this.#sidecars.get(channelId);
+		if (!found || found.revision !== revision || !sidecar || typeof sidecar !== "object") {
+			return Promise.resolve(undefined);
+		}
+		let transcript = (sidecar as Record<string, JsonValue>).transcript;
+		return Promise.resolve(Array.isArray(transcript) ? json(transcript) as JsonValue[] : undefined);
 	}
 
 	async #commit(input: CommitChannel): Promise<CommitResult> {

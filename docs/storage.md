@@ -74,6 +74,7 @@ Core application tables beyond the base channel, snapshot, update, event, operat
 | `mcp_invocations`        | Idempotency records for `invoke_planner` calls (caller, document, key, request fingerprint, posted Chat entry ID, cached result, invoked/uncertain state). Swept after 7 days; stores no instruction text.                                                                                                                                                                                                                            |
 | `decision_seen`          | Per-person seen marks for the Decisions inbox: user, document, card, and the card generation seen (a reopened card has a higher one, so it reads as new again), migration 058. Kept only for an open card of a document the person can read. Deleted with the document or user.                                                                                                                                                       |
 | `decision_history`       | One row per settled decision card (answered, discarded, cancelled, expired) of a document, for the Decisions inbox's search: the card's summary (`sidecarSettledCards`: id, status, title, first prompt, question count, first answer, `askedAt`, origin, asker) and its lowercased search text, migration 061. Written with the sidecar it comes from, read per document newest asked first by its index. Deleted with the document. |
+| `chat_entries`           | One row per entry of a document's top-level Chat transcript, migration 062: its id, its place in the transcript (`ord`), a digest of its JSON and the JSON itself. Written with the sidecar it comes from, only the entries that changed, and read in order when the document opens. Deleted with the document.                                                                                                                       |
 | `decision_answers`       | Pending and delivered answers for Planner-opened Decision cards, keyed by document and decision generation so answers run at most once and newer answers replace older ones.                                                                                                                                                                                                                                                          |
 | `chat_attachments`       | Uploaded Chat images (PNG, JPEG, WebP, GIF) and plain-text files (never HTML or SVG), storing validated bytes, sniffed type, name, size, and optional original dimensions when resized by the browser (`original_size`, `original_width`, `original_height`, migration 040). Unsent uploads expire after 1 day.                                                                                                                       |
 | `chat_threads`           | One row per Chat thread (`channel_id`, `root_id`) storing the root snapshot, replies, `last_seq`, compactions, context usage, fork metadata, thread-asked Decision cards, and writer fence. Kept outside the sidecar so older releases still read sidecars cleanly.                                                                                                                                                                   |
@@ -85,6 +86,7 @@ Additional schema rules worth knowing:
 
 - **Unanswered decision count:** JavaScript maintains `channel_state.unanswered_decisions` directly rather than using a SQL generated column, because sidecar JSON text can contain escaped NULs or unpaired UTF-16 surrogates that PostgreSQL `JSONB` rejects.
 - **Open decision cards (`channel_state.open_cards`):** Computed on every commit alongside `unanswered_decisions` (storing card summaries without volatile draft revisions, sanitizing NULs and lone surrogates for `JSONB`) so the Decisions inbox lists cards without reading sidecars. Migration 058 adds the columns cleanly without locking on data backfill; the lease holder backfills stale rows in batches (`decisionInbox.backfill`), and inbox reads refresh stale rows on demand.
+- **Chat transcript rows (`chat_entries`):** Written transactionally on every sidecar write: only the entries whose place or SHA-256 digest changed, with the sidecar less its transcript (`channel_state.sidecar_core`, JSON text in a `JSONB` string as the sidecar is, since its strings may hold NULs and lone surrogates) and `channel_state.transcript_revision` set to the revision written; a commit that leaves the sidecar as it was moves that revision with the document's, if it was current. A sidecar whose transcript the rows cannot hold (none, or entries not each told apart by an id) is kept whole, with no core and no revision, so the rows are current only where both are set and the revision is the document's. `(channel_id, ord)` is unique, checked at commit so entries can change places in one write. The sidecar still holds the transcript too, so an earlier release reads every document as before. Rows are stale when `transcript_revision` is not the document's revision (a document not written since migration 062, or one an earlier release committed), and such a document is read from its sidecar until its next write. Every reader of a stored document goes through `loadStored` (`plan/service.ts`). Rolling back past 062 loses nothing, since every sidecar still holds its transcript: see [Rolling back past migration 062](#rolling-back-past-migration-062).
 - **Settled decision cards (`decision_history`):** Updated transactionally on every sidecar write whenever the settled-card digest (`channel_state.history_digest`) changes. Migration 061 adds the table and columns without a blocking backfill; the lease holder backfills stale documents one at a time under row locks (`decisionInbox.backfillHistory`). Searches filter readable documents first, then seek each document's newest-first index.
 - **Parent/child links:** `channels.parent_channel_id` enforces one-level nesting within the same repository (no grandchildren, no cross-repo parents). `research_workspaces.published_channel_id` restricts deletion so published research links stay intact.
 - **Archive generations:** `channels.archive_generation` increments on every archive and never decreases on restore. Archiving locks the document row so any AI launch prepared before the archive cannot write new placeholders afterward.
@@ -98,7 +100,7 @@ Additional schema rules worth knowing:
 
 - **Listing and lookup:** Channel lists and scans skip archived documents unless `includeArchived` is set. Direct UUID and slug lookups still open archived documents and their old aliases.
 - **Archive and restore:** Lock and update the channel row; repeating the same state is a harmless no-op.
-- **Permanent deletion (`channels.delete`):** Unlike archiving, deletion erases every trace of a document and its children in one fenced transaction (and counts as an AI cutoff). You can delete only a top-level document (children are deleted with their parent). To respect `ON DELETE RESTRICT` foreign keys, the transaction deletes published research requests and investigations first, then child channels, then the parent channel, letting cascading foreign keys remove sidecars, snapshots, updates, events, operations, Planner holds, AI placeholders, machine choices, threads, attachments, images, history, MCP records, build state, slugs, and jobs.
+- **Permanent deletion (`channels.delete`):** Unlike archiving, deletion erases every trace of a document and its children in one fenced transaction (and counts as an AI cutoff). You can delete only a top-level document (children are deleted with their parent). To respect `ON DELETE RESTRICT` foreign keys, the transaction deletes published research requests and investigations first, then child channels, then the parent channel, letting cascading foreign keys remove sidecars, Chat transcript rows, snapshots, updates, events, operations, Planner holds, AI placeholders, machine choices, threads, attachments, images, history, MCP records, build state, slugs, and jobs.
 - **After deletion:** No tombstone row stays in PostgreSQL; the server caches deleted IDs in memory for 10 minutes solely to make duplicate delete calls idempotent. Former slugs and MCP creation keys become free for reuse. Live deletion does not erase prior operator database backups.
 
 ## Commit and acknowledgement
@@ -123,7 +125,7 @@ Important retention caveats for operators:
 
 ## Recovery
 
-When opening a document, PostgreSQL loads channel metadata, sidecar, checkpoint, journal updates, events, and Planner state from one `REPEATABLE READ` snapshot. The checkpoint's own copy of the sidecar is read only for a channel whose sidecar has never been saved, the one case opening uses it: a sidecar holds the whole Chat transcript, so reading both copies doubled what an open waited on. The room then:
+When opening a document, PostgreSQL loads channel metadata, sidecar, checkpoint, journal updates, events, and Planner state from one `REPEATABLE READ` snapshot. The checkpoint's own copy of the sidecar is read only for a channel whose sidecar has never been saved, the one case opening uses it: a sidecar holds the whole Chat transcript, so reading both copies doubled what an open waited on. Where the transcript's rows are current, the sidecar is read without it and the rows are read while the document is restored; its opener is answered (`plan:open`) as soon as the document is restored, and the rows are then awaited and checked with the rest of the sidecar; nothing of the document is saved, and nothing but that answer reads it, until they are in. An opening that saves (settling the title, interrupted jobs, a first checkpoint) reads them first. The room then:
 
 1. Validates the sidecar and checkpoint metadata.
 2. Loads the Yjs document and checks that it matches the stored canonical MDX and source hash.
@@ -170,6 +172,21 @@ bun run migrate
 ```
 
 The Docker image runs migrations automatically before starting the server; overriding the container command skips automatic migrations. Because the migration runner loads the full app configuration, all required GitHub and OAuth environment variables must be set when running migrations standalone.
+
+## Rolling back past migration 062
+
+A release before migration 062 (`chat_entries`) refuses to start on a database 062 has run on, including one it served while a release with 062 started beside it. To go back to it, stop every server and run this in one transaction:
+
+```sql
+BEGIN;
+LOCK TABLE channels, channel_state, chat_entries IN ACCESS EXCLUSIVE MODE;
+DROP TABLE chat_entries;
+ALTER TABLE channel_state DROP COLUMN sidecar_core, DROP COLUMN transcript_revision;
+DELETE FROM chopin_migrations WHERE id = '062_chat_entries';
+COMMIT;
+```
+
+It loses nothing: every sidecar still holds its whole transcript. A release with 062 started again runs it again, and reads each document from its sidecar until its next write.
 
 ## A live database from an earlier release
 
