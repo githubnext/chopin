@@ -308,8 +308,11 @@ export class PostgresAiPlaceholderStore implements AiPlaceholderStore {
 	}
 	owned(now: Date) {
 		return this.run("list owned AI launches", async () => {
-			let rows = await this.sql<{ launchId: string; owner: string; channelId: string | null }[]>`
-				SELECT DISTINCT ON (launch_id) launch_id AS "launchId", owner, channel_id AS "channelId"
+			let rows = await this.sql<
+				{ launchId: string; owner: string; channelId: string | null; machineId: string | null }[]
+			>`
+				SELECT DISTINCT ON (launch_id) launch_id AS "launchId", owner, channel_id AS "channelId",
+					machine_id AS "machineId"
 				FROM ai_placeholders
 				WHERE owner IS NOT NULL AND expires_at > ${now}
 				ORDER BY launch_id
@@ -318,6 +321,7 @@ export class PostgresAiPlaceholderStore implements AiPlaceholderStore {
 				launchId: row.launchId,
 				owner: row.owner,
 				...(row.channelId ? { channelId: row.channelId } : {}),
+				...(row.machineId ? { machineId: row.machineId } : {}),
 			}));
 		});
 	}

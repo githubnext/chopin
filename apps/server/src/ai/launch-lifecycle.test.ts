@@ -378,6 +378,31 @@ test("a run that ended without its end reaching Chopin sends nothing more, and i
 	expect(await storage.aiPlaceholders.owned(new Date())).toEqual([]);
 });
 
+test("a run taken from its machine ends its launches there, and none it was given on another since", async () => {
+	let { credentials, launch, proxy, storage, runs } = await owned();
+	runs.add("run:run-2");
+	runs.add("run:run-3");
+	let elsewhere = machine("U_mona");
+	await storage.machines.create(elsewhere);
+	let old = await launch({ owner: "run:run-1" });
+	let moved = await launch({ owner: "run:run-1", machineId: elsewhere.id });
+	let other = await launch({ owner: "run:run-2" });
+	let from = (await storage.aiPlaceholders.owned(new Date()))
+		.find(value => value.launchId === old.launchId)!.machineId!;
+	expect(await credentials.endOwnedBy("run:run-1", from)).toBe(1);
+	expect((await ask(proxy, old, "openai")).status).toBe(401);
+	expect((await ask(proxy, moved, "openai")).status).toBe(200);
+	expect((await ask(proxy, other, "openai")).status).toBe(200);
+	// One storage refuses to end is refused to the caller, and admits nothing here meanwhile.
+	let again = await launch({ owner: "run:run-3" });
+	let store = storage.aiPlaceholders;
+	store.deleteLaunch = async () => {
+		throw new Error("connection reset");
+	};
+	await expect(credentials.endOwnedBy("run:run-3", from)).rejects.toThrow("connection reset");
+	expect((await ask(proxy, again, "openai")).status).toBe(401);
+});
+
 test("an end storage refuses leaves the launch ended in this process, and is tried again", async () => {
 	let { credentials, launch, proxy, submitted, storage } = await owned();
 	let launched = await launch({ owner: "run:run-1" });

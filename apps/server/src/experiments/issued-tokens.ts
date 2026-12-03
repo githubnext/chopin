@@ -62,6 +62,8 @@ export function issuedTokens(options: {
 		for (let item of held.values()) if (which(item)) void revoking(item);
 	};
 	let ended = (run: string) => revokeAll(item => item.run === run);
+	let endedOn = (run: string, machineId: string) =>
+		revokeAll(item => item.run === run && item.machineId === machineId);
 	let machineRevoked = (machineId: string) => revokeAll(item => item.machineId === machineId);
 	let plannerEnded = (machineId: string, documentId: string) =>
 		revokeAll(item => item.machineId === machineId && item.planner === documentId);
@@ -88,6 +90,8 @@ export function issuedTokens(options: {
 		},
 		/** Revokes every token issued for `run`, which has ended. */
 		ended,
+		/** Revokes the tokens issued for `run` on a machine it was taken from, and no other's. */
+		endedOn,
 		/** Revokes every token issued to a machine that was revoked, its Planner's too. */
 		machineRevoked,
 		/** Revokes every token issued to a document's Planner on a machine it has left. */

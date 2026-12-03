@@ -756,9 +756,12 @@ export interface AiPlaceholderStore {
 	findLaunch(launchDigest: Uint8Array, now: Date): Promise<AiPlaceholder | undefined>;
 	/**
 	 * Each launch with an owner whose placeholders have not expired at `now`, once: its id, its
-	 * owner, and its document, so the writer lease's holder can end those nothing owns now.
+	 * owner, its document and its machine, so the writer lease's holder can end those nothing owns
+	 * now.
 	 */
-	owned(now: Date): Promise<Array<Pick<AiPlaceholder, "launchId" | "owner" | "channelId">>>;
+	owned(
+		now: Date,
+	): Promise<Array<Pick<AiPlaceholder, "launchId" | "owner" | "channelId" | "machineId">>>;
 	/** Ends a launch: its placeholders stop working. Returns how many there were. */
 	deleteLaunch(lease: Lease, launchId: string): Promise<number>;
 	/**

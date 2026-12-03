@@ -1662,6 +1662,50 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (told && !told.size) dispatched.delete(machineId);
 	}
 	/**
+	 * Ends the copy of a launch a machine had, in the step Chopin takes the launch from that machine
+	 * (re-queues a run, or moves or clears a Planner), before it may start anywhere again: a copy
+	 * that runs on there, as in a microVM whose connector no longer answers, holds only dead
+	 * credentials. A run's GitHub App tokens there are revoked, its AI launches there end and its
+	 * repository login there is dropped; its run and MCP credentials stop with the claim the caller
+	 * takes from it. A Planner is withdrawn from the machine (its credentials, App tokens and
+	 * repository login) and its hold there ends, attached, parked or in its grace period, which ends
+	 * its sessions' AI launches. Only that machine's copy: the same run on the machine it went to
+	 * since is left alone. Rejects when storage can't end something now: the caller must not admit
+	 * the launch anywhere until a call succeeds (this process admits nothing more for an AI launch
+	 * whose end it asked meanwhile).
+	 */
+	async function endLaunchCopy(
+		machineId: string,
+		item: { kind: "planner" | "run"; id: string; documentId: string },
+	): Promise<void> {
+		let ended: Array<Promise<unknown> | undefined>;
+		if (item.kind === "run") {
+			appTokens?.endedOn(item.id, machineId);
+			ended = [
+				options.ai?.()?.endOwnedBy(`run:${item.id}`, machineId),
+				options.repositoryStores?.endSlot(machineId, {
+					kind: "run",
+					documentId: item.documentId,
+					runId: item.id,
+				}),
+			];
+		} else {
+			let label = (await auth.storage.machines.get(machineId))?.label ?? "The machine";
+			let reason = `Chopin moved this document's Planner off ${label}.`;
+			// What the machine was told, and its link there: best effort, as any stopped Planner's.
+			await stopPlanners(machineId, () => reason, id => id !== item.documentId);
+			appTokens?.plannerEnded(machineId, item.documentId);
+			ended = [
+				options.planners?.withdraw(machineId, item.documentId),
+				options.repositoryStores?.withdrawn(machineId, item.documentId),
+				options.attachments?.()?.endMachine(item.documentId, machineId, reason),
+			];
+		}
+		let settled = await Promise.allSettled(ended);
+		let refused = settled.find(result => result.status === "rejected");
+		if (refused) throw refused.reason;
+	}
+	/**
 	 * One of `owner`'s machines connected, disconnected, or was shared or no longer: the documents
 	 * it may run the Planner of, chosen for it or on Default machine (any in use when it is
 	 * `shared`), are asked again and say who starts their Planner now.
@@ -4509,6 +4553,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		/** Whether this server runs Planners on people's machines: HARNESS=remote, machines' own GitHub. */
 		plannerMachines: !!options.planners && auth.machines.durable,
 		sourceFor,
+		endLaunchCopy,
 		/**
 		 * One GitHub read of `owner/name` for a launch on a machine: with the machine's own grant for
 		 * its owner's, with the App's reader for a teammate's, never the owner's grant. Undefined where

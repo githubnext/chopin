@@ -169,13 +169,17 @@ export class MemoryAiPlaceholderStore implements AiPlaceholderStore {
 		return undefined;
 	}
 	async owned(now: Date) {
-		let launches = new Map<string, Pick<AiPlaceholder, "launchId" | "owner" | "channelId">>();
+		let launches = new Map<
+			string,
+			Pick<AiPlaceholder, "launchId" | "owner" | "channelId" | "machineId">
+		>();
 		for (let value of this.#placeholders.values()) {
 			if (!value.owner || value.expiresAt <= now || launches.has(value.launchId)) continue;
 			launches.set(value.launchId, {
 				launchId: value.launchId,
 				owner: value.owner,
 				...(value.channelId ? { channelId: value.channelId } : {}),
+				...(value.machineId ? { machineId: value.machineId } : {}),
 			});
 		}
 		return [...launches.values()];
