@@ -115,6 +115,26 @@ describe("PoolQueue", () => {
 		expect(queue.admit("a")?.id).toBe("ann-1");
 	});
 
+	test("an idle Planner gives its room only to what admission would take next there", () => {
+		let { queue } = pool({ a: { runs: 0, planners: 1 }, b: { runs: 0, planners: 1 } }, {
+			planners: 1,
+		});
+		queue.enqueue(planner("ann", 1));
+		queue.enqueue(planner("bob", 2));
+		expect(queue.admit("a")?.id).toBe("planner:doc-ann-1");
+		expect(queue.admit("b")?.id).toBe("planner:doc-bob-2");
+		let idle = queue.admittedTo("a");
+		// Bob runs his one Planner already: his next can't start, so Ann's idle one stays.
+		queue.enqueue(planner("bob", 3));
+		expect(queue.yieldFor("a", idle)).toBeUndefined();
+		// Cat's can start once there is room: Ann's idle one gives it.
+		queue.enqueue(planner("cat", 4));
+		expect(queue.yieldFor("a", idle)?.id).toBe("planner:doc-ann-1");
+		// Nothing gives way while what comes next fits already.
+		queue.release("planner:doc-bob-2");
+		expect(queue.yieldFor("b", queue.admittedTo("b"))).toBeUndefined();
+	});
+
 	test("caps Planners apart from runs, and fits each kind to the machine's room", () => {
 		let { queue } = pool({ a: { runs: 1, planners: 2 } }, CAPPED);
 		queue.enqueue(planner("ann", 1));

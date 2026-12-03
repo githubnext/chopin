@@ -2084,7 +2084,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/**
 	 * Stop one Planner the pool placed on this machine that has been idle `POOL_PLANNER_YIELD_MS`,
-	 * when its room is what the oldest item waiting that this machine could otherwise take needs:
+	 * when its room is what the item admission would take next here needs (`PoolQueue.yieldFor`):
 	 * without it, idle Planners would fill the pool and work waiting behind them never run. Its
 	 * placement goes, so it no longer counts against its person's cap; it is placed again, on any
 	 * pool machine with room, when it is next used, and resumes from its session store.
@@ -2097,14 +2097,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			item.kind === "planner" && now - (poolIdle.get(item.id) ?? now) >= POOL_PLANNER_YIELD_MS
 		);
 		if (!idle.length) return false;
-		let has = connection.about?.capabilities;
-		let waiting = poolQueue.waiting().find(item =>
-			!lacking(has, item.needs).length && !poolRoom(machineId, item, here)
-		);
-		let yielded = waiting
-			&& idle.find(item =>
-				poolRoom(machineId, waiting, here.filter(value => value.id !== item.id))
-			);
+		// Only for what admission would take next here: never for someone their cap holds back.
+		let yielded = poolQueue.yieldFor(machineId, idle);
 		if (!yielded) return false;
 		poolQueue.release(yielded.id);
 		poolIdle.delete(yielded.id);

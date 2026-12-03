@@ -165,6 +165,35 @@ export class PoolQueue {
 	}
 
 	/**
+	 * Of `idle`, items admitted to `machineId` that may give their room, the one whose leaving lets
+	 * what admission would take next there fit: the oldest of each person's oldest items, in turn,
+	 * of a person under their cap, that the machine has every capability for and lacks only room.
+	 * None while what comes next fits already, or nothing waiting could start there.
+	 */
+	yieldFor(machineId: string, idle: readonly PoolItem[]): PoolItem | undefined {
+		let here = this.admittedTo(machineId);
+		let has = this.machines.capabilities(machineId);
+		let next = (["planner", "run"] as const)
+			.flatMap(kind => {
+				let seen = new Set<string>();
+				return this.#order(kind).filter(item => {
+					if (seen.has(item.userId)) return false;
+					seen.add(item.userId);
+					let cap = kind === "planner"
+						? this.caps(item.userId).planners
+						: this.caps(item.userId).runs;
+					return under(cap, this.running(item.userId, kind)) && !lacking(has, item.needs).length
+						&& !this.#elsewhere(item, machineId);
+				});
+			})
+			.toSorted((a, b) => a.at - b.at)[0];
+		if (!next || this.machines.room(machineId, next, here)) return undefined;
+		return idle.find(item =>
+			this.machines.room(machineId, next, here.filter(value => value.id !== item.id))
+		);
+	}
+
+	/**
 	 * A pool machine is gone (its connection expired, or it was revoked): every item admitted there
 	 * and not released leaves it, with the turn it took, for the caller to put back in line, where
 	 * it goes ahead of what was asked for after it, or to report.
