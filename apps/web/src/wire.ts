@@ -74,7 +74,8 @@ type WireTarget = { channelId: string } | { sidebar: true };
 /** A connection that was lost and is being re-established, and how many attempts have failed. */
 export type Outage = { failures: number };
 
-export type WireOptions = WireTarget & {
+/** What the room tells a connection it takes over (`adopt`): everything but where it goes. */
+export type WireCallbacks = {
 	onStatus?: (status: Status, reason?: string) => void;
 	/**
 	 * Told when an outage begins, each time an attempt in it fails, and, with `undefined`, when the
@@ -89,6 +90,30 @@ export type WireOptions = WireTarget & {
 	onAuthenticationRequired?: () => void;
 	/** The document was deleted; `by` is who deleted it, when the server said. */
 	onDeleted?: (by?: string) => void;
+};
+
+export type WireOptions = WireTarget & WireCallbacks & {
+	/**
+	 * Keep every frame that arrives until `release`, for a connection opened before anything that
+	 * listens to it exists (`early-room.ts`).
+	 */
+	held?: boolean;
+};
+
+/**
+ * The document's open, asked before the provider that applies it existed (`openAhead`).
+ *
+ * Its reply is answered the moment it arrives, but every frame from it on waits until the provider
+ * has applied it (`takeOpen`): an update relayed after the reply means nothing to a document that
+ * has not had the reply yet.
+ */
+type EarlyOpen = {
+	rid: string;
+	reply: Promise<never>;
+	/** Handed to a provider already, which says when it has applied it. */
+	taken: boolean;
+	/** The reply's frame, once it has arrived: it and every frame after it are held. */
+	arrived?: Frame;
 };
 
 type Refusal = { reason: string; authentication: boolean };
@@ -168,9 +193,15 @@ export class Wire {
 	#connectionGeneration = 0;
 	/** The server's clock less this one's, as the open socket's hello set it. */
 	#serverOffset: number | undefined;
+	/** Frames received and not yet handed to listeners, in the order they arrived. */
+	#queue: Frame[] = [];
+	#held: boolean;
+	#draining = false;
+	#early: EarlyOpen | undefined;
 
 	constructor(options: WireOptions) {
 		this.#options = options;
+		this.#held = options.held === true;
 		addEventListener("online", this.#wake);
 		addEventListener("focus", this.#wake);
 		globalThis.document?.addEventListener("visibilitychange", this.#wake);
@@ -211,6 +242,57 @@ export class Wire {
 
 	get status(): Status {
 		return this.#status ?? "connecting";
+	}
+
+	/**
+	 * Take over a connection that something else opened, with the room's own callbacks, and be told
+	 * where it stands now. Frames stay held until `release`.
+	 */
+	adopt(callbacks: WireCallbacks): void {
+		this.#options = { ...this.#options, ...callbacks };
+		callbacks.onStatus?.(this.status);
+	}
+
+	/**
+	 * Hand the frames held since this connection opened to the listeners there are now, in the order
+	 * they arrived, and every later one as it arrives. Those from the open's reply on still wait for
+	 * the provider to apply it.
+	 */
+	release(): void {
+		this.#held = false;
+		this.#drain();
+	}
+
+	/**
+	 * Open the document now, before the provider that will apply it exists. Its reply is kept for the
+	 * first provider to `takeOpen` it on this connection; a loss of the connection drops it.
+	 */
+	openAhead(): void {
+		if (this.#early) return;
+		let request = this.#request<never>("plan:open", {});
+		if (!request) return;
+		// Nobody may be waiting on it yet; whoever takes it is told how it ended.
+		request.reply.catch(() => {});
+		this.#early = { ...request, taken: false };
+	}
+
+	/**
+	 * The document's open asked by `openAhead`, once, while its connection lasts: its reply, and
+	 * `done`, to be called once the reply has been applied or given up, which lets through the frames
+	 * that arrived after it.
+	 */
+	takeOpen<T>(): { reply: Promise<T>; done: () => void } | undefined {
+		let early = this.#early;
+		if (!early || early.taken) return undefined;
+		early.taken = true;
+		return {
+			reply: early.reply,
+			done: () => {
+				if (this.#early !== early) return;
+				this.#early = undefined;
+				this.#drain();
+			},
+		};
 	}
 
 	/**
@@ -311,6 +393,10 @@ export class Wire {
 			if (this.#socket !== socket) return;
 			this.#socket = undefined;
 			this.#serverOffset = undefined;
+			// An open asked ahead and never taken is for this connection alone: what arrived after
+			// its reply goes to the listeners now, before they hear of the loss.
+			this.#early = undefined;
+			this.#drain();
 			let loss = lossOf(event.code, this.#announced);
 			this.#announced = false;
 			if (loss === "deleted") {
@@ -446,19 +532,50 @@ export class Wire {
 			let now = (frame as { now?: unknown }).now;
 			if (typeof now === "number" && Number.isFinite(now)) this.#serverOffset = now - Date.now();
 		}
-
-		if (frame.rid) {
-			let waiting = this.#pending.get(frame.rid);
-			if (waiting) {
-				this.#pending.delete(frame.rid);
-				if (frame.kind === "session:error") {
-					let failure = frame as Partial<Session.Failure>;
-					waiting.reject(new WireRefusal(String(failure.message), failure.code));
-				} else {
-					waiting.resolve(frame as never);
-				}
-			}
+		if (frame.kind === "session:restarting") this.#announced = true;
+		let early = this.#early;
+		if (early && frame.rid === early.rid) {
+			early.arrived = frame;
+			this.#answer(frame);
 		}
+		this.#queue.push(frame);
+		this.#drain();
+	}
+
+	/** Hand queued frames to the listeners, in order, up to whatever still holds them. */
+	#drain(): void {
+		if (this.#draining) return;
+		this.#draining = true;
+		let next = 0;
+		try {
+			while (!this.#held && next < this.#queue.length) {
+				let frame = this.#queue[next]!;
+				if (frame === this.#early?.arrived) break;
+				next++;
+				this.#dispatch(frame);
+			}
+		} finally {
+			this.#queue.splice(0, next);
+			this.#draining = false;
+		}
+	}
+
+	/** Settle the request a frame answers, if one is waiting. */
+	#answer(frame: Frame): void {
+		if (!frame.rid) return;
+		let waiting = this.#pending.get(frame.rid);
+		if (!waiting) return;
+		this.#pending.delete(frame.rid);
+		if (frame.kind === "session:error") {
+			let failure = frame as Partial<Session.Failure>;
+			waiting.reject(new WireRefusal(String(failure.message), failure.code));
+		} else {
+			waiting.resolve(frame as never);
+		}
+	}
+
+	#dispatch(frame: Frame): void {
+		this.#answer(frame);
 
 		/*
 		 * One listener at a time.
@@ -479,7 +596,6 @@ export class Wire {
 			let by = (frame as Partial<Session.Deleted>).by;
 			this.#deleted(typeof by === "string" ? by : undefined);
 		}
-		if (frame.kind === "session:restarting") this.#announced = true;
 	}
 
 	#deleted(by?: string): void {
@@ -493,6 +609,8 @@ export class Wire {
 		let socket = this.#socket;
 		this.#socket = undefined;
 		this.#serverOffset = undefined;
+		this.#early = undefined;
+		this.#queue.length = 0;
 		this.#abandon("document deleted");
 		this.#set("deleted", "document deleted");
 		socket?.close();
@@ -523,9 +641,15 @@ export class Wire {
 	}
 
 	ask<T>(kind: string, payload: Record<string, unknown> = {}): Promise<T> {
-		if (this.#socket?.readyState !== WebSocket.OPEN) {
-			return Promise.reject(new Error("not connected"));
-		}
+		return this.#request<T>(kind, payload)?.reply
+			?? Promise.reject(new Error("not connected"));
+	}
+
+	#request<T>(
+		kind: string,
+		payload: Record<string, unknown>,
+	): { rid: string; reply: Promise<T> } | undefined {
+		if (this.#socket?.readyState !== WebSocket.OPEN) return undefined;
 		let id = rid();
 		let task = Promise.withResolvers<T>();
 		this.#pending.set(id, task as unknown as Pending);
@@ -535,7 +659,7 @@ export class Wire {
 			ts: Math.floor(Date.now() / 1000),
 			rid: id,
 		}));
-		return task.promise;
+		return { rid: id, reply: task.promise };
 	}
 
 	dispose(): void {
@@ -544,6 +668,8 @@ export class Wire {
 		if (this.#timer) clearTimeout(this.#timer);
 		clearTimeout(this.#quietTimer);
 		this.#quietTimer = undefined;
+		this.#early = undefined;
+		this.#queue.length = 0;
 		this.#abandon("disposed");
 		this.#socket?.close();
 		this.#socket = undefined;

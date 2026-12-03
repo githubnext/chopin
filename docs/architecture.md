@@ -284,6 +284,7 @@ Current prototype limitations to keep in mind:
 ## Main implementation points
 
 - Browser collaboration: `packages/editor/src/collaboration.tsx`, `packages/editor/src/provider.ts`
+- Opening a document as its page loads: `apps/web/src/early-room.ts`, `apps/web/src/wire.ts` (`held`, `takeOpen`)
 - Protocol types: `packages/protocol/*.d.ts`
 - Server rooms and persistence: `apps/server/src/plan/room.ts`, `apps/server/src/plan/service.ts`
 - Planner tools and block edits: `apps/server/src/agent/tools.ts`, `apps/server/src/plan/edit.ts`

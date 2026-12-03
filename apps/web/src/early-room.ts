@@ -1,0 +1,116 @@
+import { safeSessionStorage } from "@chopin/editor/browser-storage";
+import { parseDocumentPath } from "@chopin/protocol/document-url";
+
+import { activeActor, actorResolutionNeeded } from "./active-actor";
+import { documentIntent } from "./document-intent";
+import { Wire } from "./wire";
+
+import type { DocumentAddress } from "./document-intent";
+import type { WireCallbacks } from "./wire";
+
+/**
+ * The document a page opens on, asked for as the page starts.
+ *
+ * Opening a document used to wait on a chain: the session, then the shell, then the document's
+ * record (which names its channel), then the room's connection, then the editor, which asked for
+ * the document last. Little of that is work; most of it is each step waiting for the one before.
+ * A page whose address is a document now reads the record as its code starts, and once that names
+ * the channel opens the room's connection and asks for the document on it, while the session and
+ * the shell are still loading. The room takes the connection over when it mounts (`adoptEarlyRoom`),
+ * with every frame that arrived on it kept for it in order (`Wire`'s `held`), and the editor takes
+ * the document's reply (`takeOpen`).
+ *
+ * It is a head start and nothing else. It is made with the page's own cookies before the session
+ * is known, so for a reader who is signed out, or may not read the document, its read fails or its
+ * connection is refused, and it is dropped without a word: the room makes its own, and says what
+ * that says. A connection lost before the room takes it is dropped too, rather than handed over
+ * with a gap in it. It is only for the address the page opened on, and only for the room that shows
+ * that document as the same person: another route, another document's room, or a demo collaborator
+ * not settled yet drops it, and so does a room that has not taken it within `UNCLAIMED_MS`.
+ */
+
+/** How long a connection opened at the start waits for its room before it is closed. */
+export const UNCLAIMED_MS = 30_000;
+
+type Early = {
+	address: DocumentAddress;
+	/** The demo collaborator the connection speaks as, if any. */
+	actor?: string;
+	channelId?: string;
+	wire?: Wire;
+	timer: ReturnType<typeof setTimeout>;
+};
+
+let early: Early | undefined;
+
+/** Start reading the document `pathname` names, and then open its room, if it names one. */
+export function openEarlyRoom(pathname: string, search: string): void {
+	let route = parseDocumentPath(pathname);
+	// A child opens with its parent, which is read another way.
+	if (!route?.slug || early) return;
+	// Who the page speaks as is only settled with the session.
+	if (actorResolutionNeeded(search, 0, safeSessionStorage)) return;
+	let address = { owner: route.owner, repository: route.repository, slug: route.slug };
+	let detail = documentIntent.start(address);
+	if (!detail) return;
+	let current: Early = {
+		address,
+		actor: activeActor()?.id,
+		timer: setTimeout(dropEarlyRoom, UNCLAIMED_MS),
+	};
+	early = current;
+	detail.then(record => {
+		if (early !== current) return;
+		current.channelId = record.channel.id;
+		let wire = new Wire({
+			channelId: record.channel.id,
+			held: true,
+			onStatus: status => {
+				if (status === "connected") wire.openAhead();
+				else if (status !== "connecting") dropEarlyRoom();
+			},
+		});
+		current.wire = wire;
+	}, () => {
+		if (early === current) dropEarlyRoom();
+	});
+}
+
+/**
+ * The connection opened at the start, for the room that shows `channelId`, with that room's own
+ * callbacks; nothing if there is none, or it is for another document or another collaborator. Asked
+ * once: whatever the answer, the connection is the room's or closed afterwards.
+ */
+export function adoptEarlyRoom(channelId: string, callbacks: WireCallbacks): Wire | undefined {
+	let current = early;
+	early = undefined;
+	if (!current) return undefined;
+	clearTimeout(current.timer);
+	let wire = current.wire;
+	if (wire && current.channelId === channelId && current.actor === activeActor()?.id) {
+		wire.adopt(callbacks);
+		return wire;
+	}
+	wire?.dispose();
+	return undefined;
+}
+
+/** Close the connection opened at the start unless the page still shows the document it is for. */
+export function keepEarlyRoom(
+	route: { page: string; owner?: string; repository?: string; slug?: string },
+): void {
+	let address = early?.address;
+	if (
+		address && route.page === "document" && route.owner === address.owner
+		&& route.repository === address.repository && route.slug === address.slug
+	) return;
+	dropEarlyRoom();
+}
+
+export function dropEarlyRoom(): void {
+	let current = early;
+	early = undefined;
+	if (!current) return;
+	clearTimeout(current.timer);
+	current.wire?.dispose();
+}

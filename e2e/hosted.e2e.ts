@@ -226,7 +226,13 @@ test("a stale document resolution cannot canonicalize while another document is 
 		},
 	);
 	await authenticate(page, "stale-document-route", baseURL!);
-	await page.goto(stalePath);
+	// Opened from inside the app, as the next one is: a page loaded at a document's address reads it
+	// as it starts, before the document's view exists to wait for it.
+	await page.goto("/");
+	await page.evaluate(path => {
+		history.pushState(null, "", path);
+		dispatchEvent(new PopStateEvent("popstate"));
+	}, stalePath);
 	await staleCaptured.promise;
 	await page.evaluate(path => {
 		history.pushState(null, "", path);
@@ -371,7 +377,9 @@ test("a transient channel failure retries the safe read", async ({ baseURL, page
 		"**/api/repositories/octo-org/score/documents/release-readiness",
 		async route => {
 			attempts++;
-			if (attempts === 1) {
+			// The page reads the document as it starts, and a failure of that is not shown: the opening
+			// reads for itself, and it is that read's failure the reader sees.
+			if (attempts <= 2) {
 				await route.fulfill({ status: 503, json: { error: "storage is unavailable" } });
 				return;
 			}
@@ -386,7 +394,7 @@ test("a transient channel failure retries the safe read", async ({ baseURL, page
 	await page.getByRole("button", { name: "Try again" }).click();
 	await expect(page.getByLabel(`Document: ${recoveryChannel.title}`))
 		.toBeVisible();
-	expect(attempts).toBe(2);
+	expect(attempts).toBe(3);
 });
 
 test("an unknown direct channel link stays privacy-safe", async ({ baseURL, page }) => {

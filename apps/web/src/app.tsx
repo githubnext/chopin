@@ -4,6 +4,7 @@ import { lazy, Suspense, useEffect, useState } from "react";
 
 import * as Api from "./api";
 import { actorResolutionNeeded } from "./active-actor";
+import { withEarlyRoom } from "./early-start";
 import { HostedApp, HostedFailure, HostedLoading, hostedRoute } from "./hosted";
 import { clearRepositoryCache } from "./repository-cache";
 
@@ -27,9 +28,10 @@ export function App() {
 			// The picture GitHub's API returned at sign-in is every face for this person's.
 			if (value.user) {
 				rememberAvatars([{ login: value.user.login, avatarUrl: value.user.avatarUrl }]);
-			}
+			} else withEarlyRoom(early => early.dropEarlyRoom());
 			if (active) setSession(value);
 		}, reason => {
+			withEarlyRoom(early => early.dropEarlyRoom());
 			if (active) setError(reason);
 		});
 		return () => {

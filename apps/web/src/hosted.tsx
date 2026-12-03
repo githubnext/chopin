@@ -6,6 +6,7 @@ import * as Api from "./api";
 import { childCloseAction, childFocusTransition, childHistoryState } from "./child-history";
 import { rememberOriginRect } from "./child-origin";
 import { WorkspaceNotice } from "./workspace-notice";
+import { withEarlyRoom } from "./early-start";
 import { parseDecisionPath } from "./decisions/inbox-path";
 import { NavigationShell } from "./navigation-shell";
 import { PhoneDocumentSkeleton } from "./phone-skeleton";
@@ -286,6 +287,8 @@ export function HostedApp(
 				?? childFocus.current.attempt?.opener?.current ?? undefined,
 		[],
 	);
+
+	useEffect(() => withEarlyRoom(early => early.keepEarlyRoom(route)), [route]);
 
 	useEffect(() => {
 		let changed = () => {

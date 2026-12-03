@@ -51,9 +51,11 @@ export type StylesheetBudget = { gzip: number; raw: number };
 // the inbox's address, with the inbox's list, rows and page loaded after first paint, measure
 // 264,059 B raw and 84,800 B gzip in the container build (264,025 B raw and 83,931 B gzip locally);
 // allow about 400 B raw and 200 B gzip above the container build.
+// Asking for a document as its page starts, from a chunk only a document's page loads, measures
+// 264,674 B raw and 84,121 B gzip locally; allow about 400 B raw above the container build.
 export const INITIAL_JAVASCRIPT_BUDGET: JavaScriptBudget = {
 	gzip: 85_000,
-	raw: 264_460,
+	raw: 265_110,
 };
 
 // With copied assistant-ui elements' utilities, geometry layer and animations split into their own
