@@ -60,6 +60,30 @@ function open() {
 			args: [FFIType.ptr, FFIType.u32, FFIType.ptr],
 			returns: FFIType.i32,
 		},
+		GetKernelObjectSecurity: {
+			args: [FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.u32, FFIType.ptr],
+			returns: FFIType.i32,
+		},
+		GetSecurityDescriptorDacl: {
+			args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr],
+			returns: FFIType.i32,
+		},
+		GetAce: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.i32 },
+		DeleteAce: { args: [FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
+		EqualSid: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+		ConvertStringSidToSidW: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+		LookupAccountSidW: {
+			args: [
+				FFIType.ptr,
+				FFIType.ptr,
+				FFIType.ptr,
+				FFIType.ptr,
+				FFIType.ptr,
+				FFIType.ptr,
+				FFIType.ptr,
+			],
+			returns: FFIType.i32,
+		},
 		OpenProcessToken: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.i32 },
 		GetTokenInformation: {
 			args: [FFIType.ptr, FFIType.i32, FFIType.ptr, FFIType.u32, FFIType.ptr],
@@ -243,4 +267,96 @@ export function makePrivateFolder(path: string, there = false) {
 			}
 		});
 	});
+}
+
+/** The SID `sid` as Windows takes one, for as long as `f` runs. */
+function withSid<T>(sid: string, f: (sid: number) => T): T {
+	let k = api();
+	let at = new BigUint64Array(1);
+	let text = wide(sid);
+	if (!k.ConvertStringSidToSidW(ptr(text), ptr(at))) {
+		throw new Error(`${sid} isn't a SID (Windows error ${k.GetLastError()}).`);
+	}
+	try {
+		return f(Number(at[0]));
+	} finally {
+		k.LocalFree(Number(at[0]) as never);
+	}
+}
+
+/**
+ * Whether Windows still knows `sid` as an account's or a group's. A group deleted since it was lent
+ * a folder isn't (`ERROR_NONE_MAPPED`); Windows never gives its SID to another.
+ */
+export function sidKnown(sid: string) {
+	let k = api();
+	return withSid(sid, at => {
+		let name = new Uint16Array(256);
+		let domain = new Uint16Array(256);
+		let sizes = new Uint32Array([256, 256]);
+		let use = new Uint32Array(1);
+		if (
+			k.LookupAccountSidW(
+				null,
+				at as never,
+				ptr(name),
+				ptr(sizes),
+				ptr(domain),
+				ptr(sizes, 4),
+				ptr(use),
+			)
+		) {
+			return true;
+		}
+		// ERROR_NONE_MAPPED: no account or group has it. Any other answer leaves it known.
+		return k.GetLastError() !== 1332;
+	});
+}
+
+/**
+ * Takes every entry naming `sid` out of `path`'s own access, through a handle to the folder itself
+ * (never what a link in its place leads to), as `lend` gave it: for a SID Windows no longer knows,
+ * which icacls can't name. Answers how many went. What the folder holds keeps the entries it
+ * inherited of them, which name no one once Windows no longer knows the SID.
+ */
+export function takeSid(path: string, sid: string) {
+	let k = api();
+	return withSid(sid, at =>
+		// READ_CONTROL | WRITE_DAC; DACL_SECURITY_INFORMATION, read and set on this handle alone.
+		asOwnFolder(path, 0x20000 | 0x40000, handle => {
+			let size = new Uint32Array(1);
+			k.GetKernelObjectSecurity(handle as never, 0x4, null, 0, ptr(size));
+			let descriptor = new Uint8Array(size[0]!);
+			if (
+				!k.GetKernelObjectSecurity(handle as never, 0x4, ptr(descriptor), size[0]!, ptr(size))
+			) {
+				throw new Error(`Couldn't read ${path}'s access (Windows error ${k.GetLastError()}).`);
+			}
+			let present = new Int32Array(1);
+			let acl = new BigUint64Array(1);
+			let defaulted = new Int32Array(1);
+			if (!k.GetSecurityDescriptorDacl(ptr(descriptor), ptr(present), ptr(acl), ptr(defaulted))) {
+				throw new Error(`Couldn't read ${path}'s access (Windows error ${k.GetLastError()}).`);
+			}
+			if (!present[0] || !acl[0]) return 0;
+			let list = Number(acl[0]);
+			let removed = 0;
+			// ACL: its revision, a byte, its size, then how many entries it holds.
+			for (let index = read.u16(list as never, 4) - 1; index >= 0; index--) {
+				let entry = new BigUint64Array(1);
+				if (!k.GetAce(list as never, index, ptr(entry))) continue;
+				let ace = Number(entry[0]);
+				// ACCESS_ALLOWED_ACE or ACCESS_DENIED_ACE, not inherited: its header, its mask, its SID.
+				let type = read.u8(ace as never, 0);
+				let inherited = read.u8(ace as never, 1) & 0x10;
+				if ((type !== 0 && type !== 1) || inherited) continue;
+				if (
+					k.EqualSid((ace + 8) as never, at as never) && k.DeleteAce(list as never, index)
+				) removed++;
+			}
+			if (removed && !k.SetKernelObjectSecurity(handle as never, 0x4, ptr(descriptor))) {
+				throw new Error(`Couldn't change ${path}'s access (Windows error ${k.GetLastError()}).`);
+			}
+			return removed;
+		}));
 }

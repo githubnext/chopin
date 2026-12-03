@@ -23,7 +23,7 @@ import { awaitingStart, type Launch, type Sandbox, type Spawned } from "./sandbo
 import { allowedEntry, allowedHosts, HOST_NAME, type SandboxSettings } from "./sandbox-policy";
 import { launchSecrets, startProxy } from "./sandbox-proxy";
 import { hostLoopbackInGuest } from "./nvx";
-import { checkOwnFolder, makePrivateFolder } from "./windows-acl";
+import { checkOwnFolder, makePrivateFolder, sidKnown, takeSid } from "./windows-acl";
 import { WINDOWS_PREPARE } from "./windows-prepare";
 import {
 	type Attached,
@@ -117,6 +117,12 @@ export function icaclsFolders(systemRoot = process.env.SystemRoot || "C:\\Window
 		},
 		async take(folder, sid) {
 			checkOwnFolder(folder);
+			// A group deleted since it was lent the folder, as an uninstall deletes every group the helper
+			// made, is one icacls can't name: its entries are taken out of the folder by its SID.
+			if (!sidKnown(sid)) {
+				takeSid(folder, sid);
+				return;
+			}
 			await run(icacls, [folder, "/remove:g", `*${sid}`, "/q"]);
 		},
 	};
