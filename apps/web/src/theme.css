@@ -1257,8 +1257,17 @@ body {
 	transition-duration: var(--page-slide-dur);
 }
 
+/*
+ * One cell, the stack's own size, that each layer fills. A row sized to its content (`auto`) had the
+ * browser measure the layers' content whenever any of it changed, so a keystroke in a long document
+ * laid the whole document out again to size a row that comes out the stack's height anyway, and
+ * recalculated the styles of the container-query roots inside it in the middle of that layout. A
+ * stack whose height is its content's, such as a decision's question steps, still takes its tallest
+ * layer.
+ */
 .content-swap-stack {
 	display: grid;
+	grid-template-rows: minmax(0, 1fr);
 }
 
 .content-swap-stack > :is(.motion-content-swap, .motion-route-swap) {
