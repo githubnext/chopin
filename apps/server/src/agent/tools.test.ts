@@ -98,6 +98,7 @@ test("document tool names and schemas remain available to the Planner", async ()
 		"ask",
 		"read_implementation_graph",
 		"edit_implementation_graph",
+		"set_document_needs",
 		"set_plan_state",
 		"anchor_plan",
 		"reply_comment",
@@ -1572,4 +1573,38 @@ test("graph refusals explain how to correct the batch", async () => {
 		message: "An operation or dependsOn names a task id that is not in the graph.",
 	});
 	expect(plan.graph).toBeUndefined();
+});
+
+test("the Planner says what a machine must have to run its document's work for someone else", async () => {
+	let saved: string[][] = [];
+	let room = {
+		id: "doc",
+		plan: {},
+		setNeeds: async (needs: string[]) => {
+			saved.push(needs);
+			return needs;
+		},
+	};
+	let call = async (needs: unknown) =>
+		JSON.parse(
+			await documentTools.set_document_needs.execute!(
+				{ needs } as never,
+				{ context: { room }, toolCallId: "needs", messages: [] } as never,
+			) as string,
+		);
+	expect(await call(["os:windows", "tool:verus"])).toEqual({
+		ok: true,
+		needs: ["os:windows", "tool:verus"],
+	});
+	expect(saved).toEqual([["os:windows", "tool:verus"]]);
+	expect(await call([1])).toEqual({ ok: false, reason: "invalid-needs" });
+	// Where nothing can save it, such as outside a turn of the document's own.
+	expect(
+		JSON.parse(
+			await documentTools.set_document_needs.execute!(
+				{ needs: [] } as never,
+				{ context: { room: { id: "doc", plan: {} } }, toolCallId: "needs", messages: [] } as never,
+			) as string,
+		),
+	).toEqual({ ok: false, reason: "unavailable" });
 });

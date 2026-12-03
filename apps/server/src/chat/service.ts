@@ -21,6 +21,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { checkedNeeds } from "../experiments/needs";
 import { imagePath, imageSize } from "../images/format";
 import { fitImage, headerRefusal, inspectImages, STORE_REFUSAL, toolRowOutput } from "./images";
 import type { ToolImage } from "./images";
@@ -4022,6 +4023,19 @@ function causedRoom(context: Room, cause: () => string | null): DocumentRoom {
 		currentMemberRequest: () => currentMemberRequest(chat),
 		memberRequestedAt: () => turnRequestedAt(chat),
 		...(!chat.job && {
+			setNeeds: async needs => {
+				if (
+					chat.closed || !chat.busy || !chat.turnController?.signal
+					|| chat.turnController.signal.aborted
+				) {
+					throw new Error("a document's needs can be set only during a Planner turn");
+				}
+				let saved = await context.auth.storage.channels.setNeeds({
+					id: room,
+					needs: checkedNeeds(needs),
+				});
+				return saved.channel.needs ?? [];
+			},
 			uploadImage: async ({ alt, bytes, mimeType }) => {
 				if (
 					chat.closed || !chat.busy || !chat.turnController || chat.turnController.signal.aborted
