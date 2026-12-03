@@ -4426,6 +4426,37 @@ async function settled(
 	return context.plan.builds.at(-1)!;
 }
 
+test("an investigation waiting in the pool's line outlasts the sweep, and runs once a machine has room", async () => {
+	let context = await setup({ github: { commits: new Set() }, app: readerApp });
+	try {
+		let pool = await poolMachine(context, "pool-1");
+		// The pool machine runs a build, so an investigation, which runs alone, waits.
+		let built = await (await context.call(context.path, review)).json();
+		expect((await tool(context, pool.token, "wait_for_work")).id).toBe(built.id);
+		await tool(context, pool.token, "claim_implementation_build", { id: built.id });
+		let id = crypto.randomUUID();
+		let experiments = `/api/documents/${context.plan.id}/experiments`;
+		expect((await context.call(experiments, { id, brief: "Measure startup" })).status).toBe(200);
+		expect((await context.call(`${experiments}/${id}/run`, {})).status).toBe(200);
+		await context.experiments.sweep();
+		expect(await context.experiments.service.store.get(id)).toMatchObject({
+			state: "queued",
+			connectionId: POOL_CHOICE,
+		});
+		await tool(context, pool.token, "report_implementation_build", {
+			id: built.id,
+			state: "failed",
+			error: "Stopped in Chopin.",
+		});
+		expect(await tool(context, pool.token, "wait_for_work")).toMatchObject({
+			id,
+			kind: "experiment",
+		});
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
 test("a pool machine that is lost hands back the build it hadn't claimed, and ends one it ran", async () => {
 	let context = await setup({ github: { commits: new Set() }, app: readerApp });
 	try {
