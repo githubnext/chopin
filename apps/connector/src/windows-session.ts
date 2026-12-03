@@ -2,6 +2,7 @@ import { type ChildProcess, execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, win32 } from "node:path";
+import type { AgentKind } from "@chopin/protocol/connector";
 import { holdLock, writeWhole } from "./file-lock";
 import { holds, processStart, type StartProbe } from "./workspace";
 
@@ -40,6 +41,8 @@ export type SessionRecord = {
 	ownerStart?: string;
 	appId: string;
 	at: number;
+	/** What kind of launch it is for, which sizes its share of the machine's pool. */
+	kind?: AgentKind;
 	sandboxId?: string;
 	agentUserName?: string;
 	agentUserSid?: string;
@@ -313,7 +316,7 @@ export function windowsSessions(options: SessionsOptions) {
 		 * A new session, recorded before Windows is asked for it, and again once made: whatever the
 		 * connector dies in, the next one finds it.
 		 */
-		async provision(): Promise<Session> {
+		async provision(kind?: AgentKind): Promise<Session> {
 			let id = randomBytes(8).toString("hex");
 			ownerStart ??= (await probe(process.pid))?.id;
 			let record: SessionRecord = {
@@ -322,6 +325,7 @@ export function windowsSessions(options: SessionsOptions) {
 				...ownerStart ? { ownerStart } : {},
 				appId,
 				at: Date.now(),
+				...kind ? { kind } : {},
 			};
 			writeRecord(state, record);
 			try {
@@ -410,6 +414,23 @@ export function withProvisionLock<T>(
 		waitMs: LOCK_WAIT_MS,
 		tooLong: () => new SessionFailed("Another chopin has held the session lock for too long."),
 	}, f);
+}
+
+/**
+ * The sessions of `state` whose chopin is gone that a sweep left: ones Windows wouldn't end, which may
+ * still run, and ones whose record couldn't be read as a sweep read it.
+ */
+export async function orphanedSessions(
+	state: string,
+	probe: StartProbe = processStart(),
+): Promise<SessionRecord[]> {
+	let asked = answering(probe);
+	let found: SessionRecord[] = [];
+	for (let record of sessionRecords(state)) {
+		let owner = { pid: record.owner, processStart: record.ownerStart, started: record.at };
+		if (!await holds(owner, asked)) found.push(record);
+	}
+	return found;
 }
 
 /** An agent account Windows recorded for a caller: its name, SID and the app it was made for. */

@@ -18,7 +18,13 @@ import type { ResourcePool } from "./resources";
 import type { Launch, Sandbox } from "./sandbox";
 import type { SessionHelper } from "./windows-helper";
 import { createWindowsSandbox, relocate } from "./windows-sandbox";
-import type { Session, WindowsSessions } from "./windows-session";
+import {
+	type AgentUser,
+	appIdFor,
+	type Session,
+	type WindowsSessions,
+	type WxcRun,
+} from "./windows-session";
 import { windowsChopinRoot, type WindowsToolsStore } from "./windows-tools";
 
 const moves: Array<[string, string]> = [
@@ -215,6 +221,13 @@ async function sandboxFor(
 		lendFails?: Set<string>;
 		/** The size the pool lets each launch in with, as the real one does; none, as a stand-in. */
 		size?: AgentSize;
+		/** What `wxc-exec` answers a sweep; success unless said. */
+		run?: WxcRun;
+		agentUsers?: () => Promise<AgentUser[]>;
+		/** How often a session Windows didn't end is tried again; a minute unless said. */
+		retryEndMs?: number;
+		/** How many launches the pool turns away first, as one with no room in time would. */
+		turnedAway?: number;
 	} = {},
 ) {
 	let base = options.base ?? mkdtempSync(join(tmpdir(), "chopin-windows-sandbox-"));
@@ -233,13 +246,22 @@ async function sandboxFor(
 		server: "https://chopin.example",
 		recipes: new Map(),
 		pool: {
-			admit: async () => ({
-				...options.size ? { size: options.size } : {},
-				booted() {
-					log.push("booted");
-				},
-				ended() {},
-			}),
+			admit: async ({ kind, what }: { kind: string; what?: string }) => {
+				log.push(`admit ${kind} ${what}`);
+				if (options.turnedAway) {
+					options.turnedAway--;
+					throw new Error("Not run: for 10 minutes this machine had no room for another agent.");
+				}
+				return {
+					...options.size ? { size: options.size } : {},
+					booted() {
+						log.push("booted");
+					},
+					ended() {
+						log.push(`share of ${what} ended`);
+					},
+				};
+			},
 		} as unknown as ResourcePool,
 		wxcExec: "wxc-exec.exe",
 		download: (() => {}) as unknown as Downloader,
@@ -271,8 +293,9 @@ async function sandboxFor(
 			};
 		},
 		programData,
-		run: async () => ({ code: 0, stdout: "", stderr: "" }),
-		agentUsers: async () => [],
+		run: options.run ?? (async () => ({ code: 0, stdout: "", stderr: "" })),
+		agentUsers: options.agentUsers ?? (async () => []),
+		...options.retryEndMs ? { retryEndMs: options.retryEndMs } : {},
 		probe: async pid => pid === process.pid ? { id: "this chopin", at: 0 } : undefined,
 		...options.unended ? { unended: options.unended } : {},
 	});
@@ -686,6 +709,103 @@ test("a launch whose session Windows won't end still lets go of the rest, and sa
 	expect(log).not.toContain("deprovision A1-B1");
 	// Its folder, which its session may still hold, waits for the sweep that ends the session.
 	expect(existsSync(join(launches, "0000000000000001"))).toBe(true);
+});
+
+test("a launch whose session Windows won't end keeps its share of the pool until a later try ends it", async () => {
+	let log: Log = [];
+	let ends: Parameters<typeof sandboxFor>[1] = {
+		failStop: "Windows couldn't stop the agent's session: 0x8007054F",
+		retryEndMs: 20,
+	};
+	let { sandbox, base, launches } = await sandboxFor(log, ends);
+	await ran(sandbox, plannerLaunch(base, join(base, "shop")));
+	// It may still run, so what it takes of the machine is still counted.
+	await Bun.sleep(100);
+	expect(log).not.toContain("share of the Planner of Shop ended");
+	expect(log.filter(line => line === "stop A1-B1").length).toBeGreaterThan(1);
+	// Once Windows ends it, its share, network, account and folder go.
+	delete ends.failStop;
+	await Bun.sleep(100);
+	let at = (line: string) => log.indexOf(line);
+	expect(at("deprovision A1-B1")).toBeGreaterThan(-1);
+	expect(at("detach A1-B1")).toBeLessThan(at("deprovision A1-B1"));
+	expect(at("share of the Planner of Shop ended")).toBeGreaterThan(at("deprovision A1-B1"));
+	expect(log.filter(line => line === "share of the Planner of Shop ended")).toHaveLength(1);
+	expect(existsSync(join(launches, "0000000000000001"))).toBe(false);
+	// And it isn't tried again.
+	let stops = log.filter(line => line === "stop A1-B1").length;
+	await Bun.sleep(100);
+	expect(log.filter(line => line === "stop A1-B1")).toHaveLength(stops);
+});
+
+test("a launch whose program Windows won't start, and whose session it won't end, keeps its share too", async () => {
+	let log: Log = [];
+	let ends: Parameters<typeof sandboxFor>[1] = {
+		execThrows: "wxc-exec couldn't start",
+		failStop: "Windows couldn't stop the agent's session: 0x8007054F",
+		retryEndMs: 20,
+	};
+	let { sandbox } = await sandboxFor(log, ends);
+	let spawned = sandbox.spawn({
+		kind: "build",
+		what: "the build of Shop",
+		command: ["node", "-e", "0"],
+		cwd: "C:\\chopin-work",
+		env: {},
+		stdin: "ignore",
+	});
+	await new Promise(resolve => spawned.once("close", resolve));
+	await Bun.sleep(100);
+	expect(log).not.toContain("share of the build of Shop ended");
+	delete ends.failStop;
+	await Bun.sleep(100);
+	expect(log).toContain("share of the build of Shop ended");
+});
+
+test("a session a dead chopin left that the start's sweep can't end holds its share of the pool until a later sweep ends it", async () => {
+	let log: Log = [];
+	let { base, directory } = await sandboxFor(log);
+	await Promise.all(sandboxes.splice(0).map(sandbox => sandbox.close()));
+	// A Planner's session, recorded by a chopin that died.
+	mkdirSync(join(directory, "windows", "sessions"), { recursive: true });
+	writeFileSync(
+		join(directory, "windows", "sessions", "00000000000000dd.json"),
+		JSON.stringify({
+			id: "00000000000000dd",
+			owner: 2 ** 22 + 17,
+			appId: appIdFor(directory),
+			at: 1,
+			kind: "planner",
+			sandboxId: "iso:dd",
+			agentUserName: "C3-C9",
+			agentUserSid: "S-1-5-21-1-2-3-1047",
+		}),
+	);
+	let deprovision = 1;
+	let options: Parameters<typeof sandboxFor>[1] = {
+		base,
+		retryEndMs: 20,
+		// The pool has no room for it in time at first: it waits again rather than go uncounted.
+		turnedAway: 1,
+		agentUsers: async () => [
+			{ name: "C3-C9", sid: "S-1-5-21-1-2-3-1047", registrationId: appIdFor(directory) },
+		],
+		run: async args => ({
+			code: args.includes("deprovision") ? deprovision : 0,
+			stdout: "",
+			stderr: "",
+		}),
+	};
+	log.length = 0;
+	await sandboxFor(log, options);
+	await Bun.sleep(100);
+	expect(log.filter(line => line === "admit planner a session Windows didn't end")).toHaveLength(2);
+	expect(log).not.toContain("share of a session Windows didn't end ended");
+	// Windows ends it at a later try.
+	deprovision = 0;
+	await Bun.sleep(100);
+	expect(log).toContain("share of a session Windows didn't end ended");
+	expect(existsSync(join(directory, "windows", "sessions", "00000000000000dd.json"))).toBe(false);
 });
 
 test("a launch with no repository starts in a working directory that is there", async () => {
