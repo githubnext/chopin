@@ -199,7 +199,12 @@ export function startingMessage(
 	login: string,
 	failure?: Session.PlannerStartFailure,
 	waiting?: number,
+	pool = false,
 ): string {
+	if (waiting !== undefined && pool) {
+		return `This document waits for a pool machine with room, number ${waiting} in line. `
+			+ "It starts as soon as one has room.";
+	}
 	if (waiting !== undefined) {
 		return `This document waits its turn on @${login}'s machine, which runs only so many of one `
 			+ "person's documents at once. It starts there once another of them stops.";
