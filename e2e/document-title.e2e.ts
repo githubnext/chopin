@@ -290,17 +290,28 @@ test("manual rename accepts 50 Unicode characters and projects the authored titl
 
 for (let entry of ["header", "sidebar"] as const) {
 	test(`clearing a manual title through the ${entry} persists Untitled without changing body prose`, async ({ join, seed, room }) => {
-		await seed("# Original title\n\nBody prose.\n\n# Ordinary body heading\n");
+		// A title no other document has: every test's document is in the one repository, so its row
+		// shares the Projects sidebar with theirs.
+		let named = `Cleared through the ${entry}`;
+		await seed(`# ${named}\n\nBody prose.\n\n# Ordinary body heading\n`);
 		let page = await join("ana");
 		let original = page.url();
 		if (entry === "header") {
-			await page.getByRole("group", { name: "Document: Original title", exact: true })
-				.getByRole("button", { name: "Rename Original title", exact: true }).click();
+			await page.getByRole("group", { name: `Document: ${named}`, exact: true })
+				.getByRole("button", { name: `Rename ${named}`, exact: true }).click();
 		} else {
-			await page.getByRole("complementary", { name: "Projects" })
-				.locator('[aria-current="page"]').hover();
-			await page.getByRole("complementary", { name: "Projects" })
-				.getByRole("button", { name: "Actions for Original title", exact: true }).click();
+			// This document's own row, wherever the list puts it. The sidebar lists the repository's
+			// documents by when they last changed, so a test beside this one that renames its document
+			// moves the rows, and this one can leave the pointer between the hover that shows its actions
+			// and the click on them. Each try hovers the row and clicks its own actions; a row that moved
+			// has hidden them, and is hovered again.
+			let row = page.getByRole("complementary", { name: "Projects" })
+				.locator(`li[data-document-id="${room}"]`);
+			await expect(async () => {
+				await row.hover();
+				await row.getByRole("button", { name: `Actions for ${named}`, exact: true })
+					.click({ timeout: 2_000 });
+			}).toPass();
 			await page.getByRole("menuitem", { name: "Rename", exact: true }).click();
 		}
 		let field = page.getByRole("textbox", { name: "Document title", exact: true });
