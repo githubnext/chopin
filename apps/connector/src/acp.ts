@@ -130,7 +130,7 @@ function startAgent(
 	let kill = (signal: NodeJS.Signals = "SIGTERM") => {
 		try {
 			if (process.platform !== "win32" && child.pid) process.kill(-child.pid, signal);
-			// Killing nvx.exe alone would leave its OpenVMM running.
+			// A launch in a Windows session ends with its session.
 			else if (child.stopMicrovm) {
 				void child.stopMicrovm(signal === "SIGKILL" ? 0 : AGENT_STOP.graceMs);
 			} else child.kill(signal);

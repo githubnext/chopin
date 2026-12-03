@@ -371,7 +371,6 @@ writeFileSync(${JSON.stringify(record)}, JSON.stringify({
 	expect(launches).toHaveLength(1);
 	let spec = vmSpec(launches[0]!, {
 		base: it.directory,
-		platform: "linux",
 		proxyPort: 9000,
 		image: {
 			layer: { path: "/tmp/layer.erofs", uuid: "00000000-0000-4000-8000-000000000000" },

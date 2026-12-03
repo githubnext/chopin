@@ -126,7 +126,7 @@ Chat messages also keep blank or auto-generated document titles up to date witho
 
 The `chopin` CLI connects a computer or VM you control to your Chopin server. Builds, local investigations, and remote Planner sessions then run on your machine for any repository you can push to.
 
-Your machine needs Linux on x86_64 with KVM or MSHV, or Windows on x86_64 with the Windows Hypervisor Platform enabled. `chopin` runs every agent, Planner, and build inside its own lightweight Linux virtual machine (an [NVX](https://github.com/microsoft/nvx) microVM) with the agent pre-installed inside that image, so you do not need to install or sign in to the agent on the host machine. Windows works as a host, but Windows guests are not supported: builds cannot run or test Windows desktop apps or anything that needs Windows inside the microVM (official Windows guest support may come later). Install `chopin` and connect from any folder, pointing `CHOPIN_URL` at your server:
+Your machine needs Linux on x86_64 with KVM or MSHV, or Windows 11 26H2 or later. `chopin` runs every agent, Planner, and build apart, with the agent installed for it, so you do not need to install or sign in to the agent on the host machine: on Linux, inside its own lightweight Linux virtual machine (an [NVX](https://github.com/microsoft/nvx) microVM); on Windows, in a Windows session of its own, never a microVM (see [Agents in Windows sessions](docs/windows-sessions.md)). Install `chopin` and connect from any folder, pointing `CHOPIN_URL` at your server:
 
 ```bash
 curl -fsSL https://github.com/githubnext/chopin/releases/latest/download/install.sh | sh

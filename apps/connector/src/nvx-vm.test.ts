@@ -65,7 +65,7 @@ function kvm() {
 	}
 }
 let artifacts = process.env.CHOPIN_NVX_ROOT
-	? artifactsAt(process.env.CHOPIN_NVX_ROOT, "linux")
+	? artifactsAt(process.env.CHOPIN_NVX_ROOT)
 	: undefined;
 let usable = process.platform === "linux" && kvm() && !!artifacts;
 if (!usable) {

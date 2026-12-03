@@ -218,7 +218,6 @@ export async function openMachineSandbox(options: {
 		artifacts = await installNvx(
 			options.directory,
 			support.package,
-			process.platform,
 			download,
 			unpack,
 			bytes => {
@@ -252,7 +251,6 @@ export async function openMachineSandbox(options: {
 		...options.unsupported ? { unsupported: options.unsupported } : {},
 		...options.host ? { host: options.host } : {},
 		...options.prune === false ? { prune: false } : {},
-		wedged: detail => output.error(detail),
 		retrying: detail => output.say(output.style.dim(`… ${detail}`)),
 		refreshing: (disk, why) =>
 			output.say(

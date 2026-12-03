@@ -7,7 +7,6 @@ import { managedEnvironment, privateAgentState } from "./ai-agent";
 import { githubPaths } from "./github-token";
 import {
 	type AgentImage,
-	guestPath,
 	hostLoopbackInGuest,
 	LAUNCHER,
 	nvxArguments,
@@ -35,8 +34,6 @@ function host(values: Partial<SupportHost> & { devices?: Record<string, boolean>
 	};
 }
 
-const WHP = "C:\\Windows\\System32\\WinHvPlatform.dll";
-
 describe("which machines can run NVX", () => {
 	test("Linux on x86_64 with read and write access to /dev/kvm runs it on KVM", () => {
 		expect(nvxSupport(host({ devices: { "/dev/kvm": true } }))).toEqual({
@@ -55,7 +52,7 @@ describe("which machines can run NVX", () => {
 	});
 
 	test("Windows never runs it: a Windows machine runs each agent in a Windows session of its own", () => {
-		expect(nvxSupport(host({ platform: "win32", devices: { [WHP]: true } }))).toEqual({
+		expect(nvxSupport(host({ platform: "win32" }))).toEqual({
 			supported: false,
 			reason: "NVX doesn't run on win32.",
 		});
@@ -125,7 +122,6 @@ const IMAGE: AgentImage = {
 	environment: { GIT_EXEC_PATH: "/opt/chopin/agent/sys/usr/lib/git-core" },
 };
 const CONTEXT: VmContext = {
-	platform: "linux",
 	base: BASE,
 	image: IMAGE,
 	proxyPort: 41234,
@@ -292,7 +288,7 @@ describe("what a launch's microVM is given", () => {
 				...(given.own ?? []).filter(path => path !== given.agentHome),
 			];
 			for (let share of spec.shares.filter(share => share.mode === "rw")) {
-				for (let path of readOnly) expect(within(path, share.host, "linux")).toBe(false);
+				for (let path of readOnly) expect(within(path, share.host)).toBe(false);
 			}
 		}
 	});
@@ -546,7 +542,6 @@ describe.skipIf(process.platform === "win32")("a base dir reached through a link
 			agentHome: agent,
 			repository: { source, path: "/work/app", dissociate: true },
 		}, {
-			platform: "linux",
 			base,
 			image: IMAGE,
 			proxyPort: 41234,
@@ -590,7 +585,6 @@ describe.skipIf(process.platform === "win32")("a base dir reached through a link
 		let check = join(base, "nvx", "check");
 		mkdirSync(check, { recursive: true });
 		let spec = vmSpec({ command: ["atomic-acp"], cwd: check, env: {} }, {
-			platform: "linux",
 			base,
 			image: IMAGE,
 			proxyPort: 41234,
@@ -601,56 +595,10 @@ describe.skipIf(process.platform === "win32")("a base dir reached through a link
 	});
 });
 
-describe("paths in a guest on Windows", () => {
-	test("a drive's paths are under /mnt", () => {
-		expect(guestPath("C:\\Users\\mona\\repo", "win32")).toBe("/mnt/c/Users/mona/repo");
-		expect(guestPath("D:/work", "win32")).toBe("/mnt/d/work");
-		expect(() => guestPath("\\\\server\\share", "win32")).toThrow(SandboxRefused);
-	});
-
-	test("a launch's environment names its shares as the guest sees them", () => {
-		let base = "C:\\Users\\mona\\AppData\\Local\\chopin";
-		let tokens = `${base}\\runs\\r1.tokens`;
-		let spec = vmSpec({
-			command: ["C:\\Program Files\\nodejs\\copilot.cmd", "--acp"],
-			cwd: "/work/app",
-			env: {
-				CHOPIN_MCP_TOKEN_FILE: `${tokens}\\mcp`,
-				OTHER: "C:\\elsewhere",
-			},
-			own: [tokens],
-			repository: { source: "C:\\src\\app\\.git", path: "/work/app" },
-		}, { ...CONTEXT, platform: "win32", base });
-		expect(spec.environment.CHOPIN_MCP_TOKEN_FILE).toBe(
-			"/mnt/c/Users/mona/AppData/Local/chopin/runs/r1.tokens/mcp",
-		);
-		expect(spec.environment.CHOPIN_GUEST_SOURCE).toBe("/mnt/c/src/app/.git");
-		expect(spec.environment.OTHER).toBe("C:\\elsewhere");
-		expect(spec.command.slice(3)).toEqual(["chopin-launch", "copilot", "--acp"]);
-	});
-
-	test("a run's git credential helper reads its token where the guest has it", () => {
-		let base = "C:\\Users\\mona\\.local\\state\\chopin\\connector";
-		let tokens = `${base}\\runs\\r1.tokens`;
-		let spec = vmSpec({
-			command: ["copilot", "--acp"],
-			cwd: "/work/app",
-			env: githubPaths(`${tokens}\\github`, `${tokens}\\gh`, "octo-org/app"),
-			own: [tokens],
-			repository: { source: "C:\\src\\app\\.git", path: "/work/app" },
-		}, { ...CONTEXT, platform: "win32", base });
-		expect(spec.environment.CHOPIN_GITHUB_TOKEN_FILE).toBe(
-			"/mnt/c/Users/mona/.local/state/chopin/connector/runs/r1.tokens/github",
-		);
-		// No host path is left in the guest's environment, its git configuration included.
-		expect(Object.entries(spec.environment).filter(([, value]) => value.includes("C:\\")))
-			.toEqual([]);
-	});
-
-	test("no variable only Windows has reaches a guest, from the connector's environment or one a launch is given", () => {
-		// What a Windows connector's own environment holds, as an agent's launch passes it on.
+describe("a guest's environment", () => {
+	test("no variable only Windows sets reaches a guest, from the connector's environment or one a launch is given", () => {
+		// Names only Windows sets, which a connector's own environment, or an owner's --env, may hold.
 		let windows = {
-			Path: "C:\\Windows\\system32;C:\\Program Files\\nodejs",
 			PATHEXT: ".COM;.EXE;.BAT;.CMD",
 			APPDATA: "C:\\Users\\mona\\AppData\\Roaming",
 			LOCALAPPDATA: "C:\\Users\\mona\\AppData\\Local",
@@ -687,32 +635,21 @@ describe("paths in a guest on Windows", () => {
 			DriverData: "C:\\Windows\\System32\\Drivers\\DriverData",
 			NVM_HOME: "C:\\Users\\mona\\AppData\\Roaming\\nvm",
 			NVM_SYMLINK: "C:\\Program Files\\nodejs",
-			SHELL: "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
 		};
 		for (let env of [windows, managedEnvironment(windows)]) {
 			let spec = vmSpec({
 				command: ["copilot", "--acp"],
 				cwd: "/work/app",
-				env: { ...env, FOO: "1" },
-				repository: { source: "C:\\src\\app\\.git", path: "/work/app" },
-			}, {
-				...CONTEXT,
-				platform: "win32",
-				base: "C:\\Users\\mona\\.local\\state\\chopin\\connector",
-			});
+				env: { ...env, FOO: "1", SHELL: "/bin/bash" },
+				repository: { source: "/src/app/.git", path: "/work/app" },
+			}, CONTEXT);
 			let names = Object.keys(spec.environment);
 			expect(names.filter(name => Object.hasOwn(windows, name))).toEqual([]);
 			expect(Object.values(spec.environment).filter(value => /[A-Z]:\\|\\\\/.test(value)))
 				.toEqual([]);
 			expect(spec.environment.PATH).toStartWith("/");
+			// The owner's own variable is kept, and the connector's SHELL too.
+			expect(spec.environment).toMatchObject({ FOO: "1", SHELL: "/bin/bash" });
 		}
-		// The owner's own variable is kept, and a Linux connector's SHELL too.
-		let linux = vmSpec({
-			command: ["copilot"],
-			cwd: "/work/app",
-			env: { FOO: "1", SHELL: "/bin/bash" },
-			repository: { source: "/src/app/.git", path: "/work/app" },
-		}, CONTEXT);
-		expect(linux.environment).toMatchObject({ FOO: "1", SHELL: "/bin/bash" });
 	});
 });

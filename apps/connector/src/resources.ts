@@ -30,10 +30,10 @@ import { CONNECTOR_CGROUP, UNIT } from "./service";
  * limits; or, sized Auto, with the memory limit less 1 GiB (16 GiB at most), the 1 GiB being what
  * running its microVM costs the host, which the pool counts too, and, where the pinned NVX can boot
  * more than one, as many vCPUs of 1, 2, 4 and 8 as the CPU limit allows. The pool holds them to the
- * limits together where the machine can (one cgroup on Linux; on Windows, one Job object, to the
- * CPU limit only), and a launch waits while the pool is too full to boot it, `ADMIT_WAIT_MS` at
- * most. A change applies to agents started after it: a running agent keeps the pool it started in,
- * which shrinks to a lower limit as the agents started before it exit.
+ * limits together where the machine can (one cgroup on Linux), and a launch waits while the pool is
+ * too full to boot it, `ADMIT_WAIT_MS` at most. A change applies to agents started after it: a
+ * running agent keeps the pool it started in, which shrinks to a lower limit as the agents started
+ * before it exit.
  */
 
 const MIB = 1024 * 1024;
@@ -56,23 +56,20 @@ export function hostSize(): HostSize {
 
 /**
  * How a launch's `nvx` joins the pool: by writing its process into a cgroup's `cgroup.procs`
- * before it starts anything (Linux), or by being put in the pool's job (Windows).
+ * before it starts anything.
  */
-export type PoolJoin = { procs: string } | { adopt(pid: number): boolean };
+export type PoolJoin = { procs: string };
 
 /** How the machine holds its agents' microVMs to the limits together. */
 export type PoolCap = {
 	/**
-	 * Holds the pool to `memoryBytes`, unless it holds no memory, and to `cpus` processors where
-	 * given. Throws where it can't.
+	 * Holds the pool to `memoryBytes`, and to `cpus` processors where given. Throws where it can't.
 	 */
 	set(memoryBytes: number, cpus?: number): void;
 	/** What its agents use now, in bytes, without what the kernel can take back; undefined if unknown. */
 	used(): number | undefined;
 	/** Whether it holds the pool to a CPU limit too. */
 	cpu: boolean;
-	/** Why it holds the pool to no memory limit, where it holds only the CPU limit. */
-	noMemory?: UncappedReason;
 	join: PoolJoin;
 };
 
@@ -300,7 +297,6 @@ export function resourcePool(options: {
 	let reason = (now: Limits): UncappedReason | undefined => {
 		if (!cap) return options.uncapped;
 		if (failing) return "cap-failed";
-		if (cap.noMemory) return cap.noMemory;
 		return cap.cpu || now.cpus >= host.processors ? undefined : "no-cpu-controller";
 	};
 	let applied = (): AppliedResources => {
@@ -603,7 +599,6 @@ export function cgroupCap(
  * launch by the limits.
  */
 export function machineCap(
-	_host: HostSize,
 	service: boolean,
 	platform: NodeJS.Platform = process.platform,
 ): PoolCap | NoCap {

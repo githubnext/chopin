@@ -83,7 +83,7 @@ nvx sandbox run --hypervisor=<kvm|mshv>
 
 Environment variables pass through a private `0600` file under `<base>/nvx/launches/<id>/` (removed when the launch ends) so secrets never appear on host command lines. The seam strips both `nvx`'s OpenVMM startup line and the guest's `>> chopin: the workload starts` marker from stdout before handing the stream to ACP.
 
-No production code path runs agents outside NVX. Host-execution stand-ins (`host-sandbox.ts`, `chopin-on-host.ts`) exist strictly for automated tests and are excluded from the compiled `chopin` binary.
+No production code path runs agents outside NVX on Linux, or outside a Windows session of its own on Windows. Host-execution stand-ins (`host-sandbox.ts`, `chopin-on-host.ts`) exist strictly for automated tests and are excluded from the compiled `chopin` binary.
 
 ## Images
 
@@ -194,7 +194,7 @@ A guest receives only the scoped credentials for its specific launch:
 - Its own Planner credential, MCP token, and single-repository short-lived GitHub token.
 - The machine's per-machine session database login (when enabled), written into its private agent state.
 
-A guest never sees the machine token, the owner's GitHub sign-in, raw AI API keys, another launch's tokens, or Windows host variables (`APPDATA`, `USERPROFILE`, `Path`, `SHELL`). Note that because Planners mount the checkout read-only and runs mount `.git` read-only, avoid storing raw tokens inside `.git/config` remote URLs.
+A guest never sees the machine token, the owner's GitHub sign-in, raw AI API keys, another launch's tokens, or any variable only Windows sets (`APPDATA`, `USERPROFILE`, `USERNAME`), whatever the connector's own environment or an owner's `--env` holds. Note that because Planners mount the checkout read-only and runs mount `.git` read-only, avoid storing raw tokens inside `.git/config` remote URLs.
 
 ## Planner backends, cold and spare
 
@@ -228,7 +228,7 @@ On Linux, each `nvx` launch runs in its own process group (including OpenVMM) re
 
 ### What a launch leaves
 
-`nvx sandbox run` creates a temporary run folder (`nvx-sandbox-run-<id>` under `$TMPDIR` or `%TEMP%`) for OpenVMM logs and reports, and leaves it behind if terminated forcefully. `chopin` parses `--microvm-report` from `nvx`'s startup line, records the folder path, deletes it whenever the launch exits, and runs `sweepRunFolders` at startup to remove orphaned folders not owned by any live process.
+`nvx sandbox run` creates a temporary run folder (`nvx-sandbox-run-<id>` under `$TMPDIR`, or `/tmp` without it) for OpenVMM logs and reports, and leaves it behind if terminated forcefully. `chopin` parses `--microvm-report` from `nvx`'s startup line, records the folder path, deletes it whenever the launch exits, and runs `sweepRunFolders` at startup to remove orphaned folders not owned by any live process.
 
 Connector scratch files (temporary Git configs under `<base>/git/<pid>/` and the empty check directory `<base>/nvx/check`) stay inside `<base>`, never in the shared system temp folder.
 
@@ -289,7 +289,7 @@ Core security and reliability properties verified by unit tests and real-KVM tes
 | Warm spares                   | Spares exist only for pushable repos within count/memory caps, start empty of document state, and serve at most one document.                                                                                                   | `planner-spare.test.ts`, `nvx-vm.test.ts`                                                                                       |
 | Burst handling                | Concurrent new documents boot in order ahead of spares up to the CPU gate, sharing one repo fetch.                                                                                                                              | `launch-gate.test.ts`, `planner-spare.test.ts`, `checkouts.test.ts`, `nvx-vm.test.ts`                                           |
 | Clean teardown                | Ending, revoking, or unpairing stops OpenVMM and deletes temp run folders; dead connectors' orphans clean up on next start.                                                                                                     | `nvx-vm.test.ts`, `sandbox.test.ts` (`endOrphans`, `sweepRunFolders`)                                                           |
-| Machine resources             | Agents boot with their kind's size held to the limits in force when let in, share one cgroup or job, wait for room, and a lower limit never stops one.                                                                          | `resources.test.ts`, `sandbox.test.ts`, `connection.test.ts`, `nvx-vm.test.ts`                                                  |
+| Machine resources             | Agents boot with their kind's size held to the limits in force when let in, share one cgroup, wait for room, and a lower limit never stops one.                                                                                 | `resources.test.ts`, `sandbox.test.ts`, `connection.test.ts`, `nvx-vm.test.ts`                                                  |
 | Single workload start         | Retries happen only for OpenVMM `io-uring` errors before the workload starts, buffering stdin until boot succeeds.                                                                                                              | `sandbox.test.ts`, `nvx-vm.test.ts`                                                                                             |
 | Active disk safety            | A Planner disk is never deleted while in use; deletion removes its tokens and state together.                                                                                                                                   | `planner-disks.test.ts`                                                                                                         |
 | Disks follow the image        | A Planner disk last booted on another image loses only its copies of the image's paths before it boots; one a running microVM has is never changed.                                                                             | `disk-refresh.test.ts`, `sandbox.test.ts`, `nvx-vm.test.ts`                                                                     |

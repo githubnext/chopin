@@ -1,4 +1,4 @@
-import { type ChildProcess, execFile, spawn, spawnSync } from "node:child_process";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
@@ -23,7 +23,7 @@ import {
 } from "node:fs";
 import { readdir, readFile, rm } from "node:fs/promises";
 import { arch, userInfo } from "node:os";
-import { basename, join, posix, win32 } from "node:path";
+import { basename, join, posix } from "node:path";
 import { PassThrough, type Readable, Writable } from "node:stream";
 import type { AgentKind, SandboxReport } from "@chopin/protocol/connector";
 import { type AiRelay, startAiRelay } from "./ai-relay";
@@ -112,9 +112,9 @@ export type Launch = {
 /**
  * A started process: its stdout and stderr are always pipes. A microVM's is its launch, which may
  * start `nvx` more than once (see `startVm`): its `pid` is its current start's, and its process
- * group. It emits `workload` once its guest has booted and starts the agent (`STARTED_LINE`). On
- * Windows it carries `stopMicrovm`, which ends it as `nvx` and OpenVMM need there (see
- * `startNvx`).
+ * group. It emits `workload` once its guest has booted and starts the agent (`STARTED_LINE`). A
+ * launch in a Windows session carries `stopMicrovm`, which ends it with its session (see
+ * `createWindowsSandbox`).
  */
 export type Spawned = ChildProcess & {
 	stdout: Readable;
@@ -168,7 +168,6 @@ export function systemSupportHost(): SupportHost {
 		platform: process.platform,
 		arch: arch(),
 		...process.getuid ? { uid: process.getuid() } : {},
-		...process.env.SystemRoot ? { systemRoot: process.env.SystemRoot } : {},
 		exists: existsSync,
 		readWrite(path) {
 			try {
@@ -199,13 +198,12 @@ export function systemSupportHost(): SupportHost {
 }
 
 /**
- * How `nvx` is started: with a stdin or not, for a guest that owns nothing shared, who hears of a
- * microVM that outlived its stop (on Windows), and how long it waits first (a start tried again).
+ * How `nvx` is started: with a stdin or not, for a guest that owns nothing shared, and how long it
+ * waits first (a start tried again).
  */
 export type StartOptions = {
 	stdin: "pipe" | "ignore";
 	open?: boolean;
-	wedged?: (detail: string) => void;
 	delayMs?: number;
 	/** The pool it joins before it starts anything: an agent's (see `resourcePool`). */
 	pool?: PoolJoin;
@@ -218,8 +216,6 @@ export type Unsupported = Extract<NvxSupport, { supported: false }>;
 export type VmOptions = {
 	/** Stands in for `nvx` in tests: what starts the command line. */
 	start?: (program: string, words: string[], launch: StartOptions) => Spawned;
-	/** Hears of a microVM that outlived its stop (on Windows). */
-	wedged?: (detail: string) => void;
 	/** Hears of a microVM that didn't start and is started again. */
 	retrying?: (detail: string) => void;
 	/**
@@ -259,8 +255,6 @@ export type SandboxOptions = {
 	waiting?: (recipes: ImageRecipe[]) => void;
 	/** Hears each host the proxy refuses, once, with why (see `proxyRoute`). */
 	refused?: (host: string, port: number, why: string) => void;
-	/** Hears of a microVM that outlived its stop (on Windows), which a restart may be needed to end. */
-	wedged?: (detail: string) => void;
 	/** Hears of a microVM that didn't start and is started again. */
 	retrying?: (detail: string) => void;
 	/**
@@ -295,8 +289,7 @@ function launchesFolder(base: string) {
  * recorded as it started): a number reused since, after a restart or days later, is never
  * signalled, and a record without one ends nothing. A launch of a chopin still running beside this
  * one on the state directory (the service, while a terminal's `service install` checks the agent) is
- * left alone. On Windows a connector's job objects ended its microVMs as it died (see
- * `windowsStop`), so only the records and folders go.
+ * left alone.
  */
 export async function endOrphans(base: string, probe: StartProbe = processStart()) {
 	let folder = launchesFolder(base);
@@ -334,7 +327,7 @@ export async function endOrphans(base: string, probe: StartProbe = processStart(
 				continue;
 			}
 		}
-		if (process.platform !== "win32" && await same(launch.pid, launch.start)) {
+		if (await same(launch.pid, launch.start)) {
 			try {
 				process.kill(-(launch.pid as number), "SIGKILL");
 			} catch { /* Gone already. */ }
@@ -354,18 +347,17 @@ const RUN_FOLDER = /^nvx-sandbox-run-[0-9a-f]+$/;
  * OpenVMM's report and log are: `--microvm-report <folder>/outcome.json`. Undefined for a line that
  * names none.
  */
-export function runFolderOf(line: string, platform: NodeJS.Platform = process.platform) {
+export function runFolderOf(line: string) {
 	let match = /--microvm-report[ =](?:"([^"]+)"|'([^']+)'|(\S+))/.exec(line);
 	let report = match?.[1] ?? match?.[2] ?? match?.[3];
 	if (!report) return undefined;
-	let paths = platform === "win32" ? win32 : posix;
-	let folder = paths.dirname(report);
-	return RUN_FOLDER.test(paths.basename(folder)) ? folder : undefined;
+	let folder = posix.dirname(report);
+	return RUN_FOLDER.test(posix.basename(folder)) ? folder : undefined;
 }
 
 /**
- * Removes a run's folder of `nvx`'s. On Windows OpenVMM may hold its log a moment after `nvx`
- * ended, and it is tried again for a few seconds; one that still can't go is left to the next sweep.
+ * Removes a run's folder of `nvx`'s. One that can't go at once is tried again for a few seconds;
+ * one that still can't is left to the next sweep.
  */
 function removeRunFolder(path: string) {
 	try {
@@ -377,15 +369,10 @@ function removeRunFolder(path: string) {
 
 /**
  * Where `nvx` keeps its runs' folders: the temporary directory as Rust finds it (`std::env::temp_dir`),
- * which on Linux is `TMPDIR` alone, where Node's would read `TMP` and `TEMP` too, and on Windows is
- * `GetTempPath`'s.
+ * which is `TMPDIR` alone, where Node's would read `TMP` and `TEMP` too.
  */
-export function nvxTemporary(
-	env: Record<string, string | undefined> = process.env,
-	platform: NodeJS.Platform = process.platform,
-) {
-	if (platform !== "win32") return env.TMPDIR || "/tmp";
-	return env.TMP || env.TEMP || env.USERPROFILE || env.SystemRoot || "C:\\Windows";
+export function nvxTemporary(env: Record<string, string | undefined> = process.env) {
+	return env.TMPDIR || "/tmp";
 }
 
 /** The command lines of the processes running on this machine; undefined where they can't be read. */
@@ -399,21 +386,6 @@ async function commandLines(): Promise<string[] | undefined> {
 			),
 		);
 		return lines.filter(Boolean);
-	}
-	if (process.platform === "win32") {
-		return new Promise(resolve =>
-			execFile(
-				"powershell.exe",
-				[
-					"-NoProfile",
-					"-NonInteractive",
-					"-Command",
-					"Get-CimInstance Win32_Process | ForEach-Object { $_.CommandLine }",
-				],
-				{ timeout: 30_000, maxBuffer: 64 * 1024 * 1024, windowsHide: true },
-				(error, stdout) => resolve(error ? undefined : stdout.split(/\r?\n/).filter(Boolean)),
-			)
-		);
 	}
 	return undefined;
 }
@@ -576,9 +548,8 @@ function logTail(fd: number | undefined): string {
  * caller, so an agent never sees two starts. A start that fails for good says why on stderr, with
  * the end of OpenVMM's log, which `nvx` ends its own error with too.
  *
- * On Linux the wait before a new start is in that start's own process group (`delayMs`), so a
- * caller that ends the launch's process group meanwhile ends it. On Windows, where a caller stops a
- * launch through `stopMicrovm`, the launch waits, and a stop meanwhile ends it.
+ * The wait before a new start is in that start's own process group (`delayMs`), so a caller that
+ * ends the launch's process group meanwhile ends it.
  */
 export function startVm(
 	spec: VmSpec,
@@ -598,8 +569,6 @@ export function startVm(
 	let starts = 0;
 	let stopped = false;
 	let settled = false;
-	/** A start waiting to be tried again, on Windows. */
-	let waiting: ReturnType<typeof setTimeout> | undefined;
 	/** What the launch's stdin was given before its workload started, and whether it was ended. */
 	let queue: Buffer[] = [];
 	let ending = false;
@@ -631,20 +600,10 @@ export function startVm(
 		signalCode: null as NodeJS.Signals | null,
 		kill(signal?: NodeJS.Signals | number) {
 			stopped = true;
-			if (waiting) return giveUp();
 			return current?.child.kill(signal) ?? false;
 		},
 	});
 	Object.defineProperty(launch, "pid", { enumerable: true, get: () => current?.child.pid });
-	if (process.platform === "win32") {
-		Object.assign(launch, {
-			stopMicrovm(graceMs: number) {
-				stopped = true;
-				if (waiting) giveUp();
-				return current?.child.stopMicrovm?.(graceMs) ?? Promise.resolve();
-			},
-		});
-	}
 	let release = (attempt: Attempt) => {
 		if (attempt.log !== undefined) {
 			try {
@@ -697,18 +656,10 @@ export function startVm(
 		launch.stderr.end();
 		launch.emit("close", attempt.code, attempt.signal);
 	};
-	/** A launch stopped while it waited to start again ends with the start that failed. */
-	let giveUp = () => {
-		clearTimeout(waiting);
-		waiting = undefined;
-		if (current) void settle(current);
-		return true;
-	};
 	let begin = (delayMs: number) => {
 		let child = start(setup.artifacts.nvx, words, {
 			stdin,
 			open: !spec.image,
-			...options.wedged ? { wedged: options.wedged } : {},
 			...delayMs ? { delayMs } : {},
 			...options.pool ? { pool: options.pool } : {},
 		});
@@ -801,21 +752,11 @@ export function startVm(
 					starts + 1
 				} of ${VM_STARTS}).`,
 			);
-			let wait = START_AGAIN_MS[starts - 1] ?? 0;
-			let next = () => {
-				try {
-					begin(process.platform === "win32" ? 0 : wait);
-				} catch (error) {
-					launch.emit("error", error);
-					void settle(attempt, true);
-				}
-			};
-			if (process.platform !== "win32") next();
-			else {
-				waiting = setTimeout(() => {
-					waiting = undefined;
-					next();
-				}, wait);
+			try {
+				begin(START_AGAIN_MS[starts - 1] ?? 0);
+			} catch (error) {
+				launch.emit("error", error);
+				void settle(attempt, true);
 			}
 		});
 		child.once("error", error => {
@@ -827,7 +768,7 @@ export function startVm(
 	try {
 		begin(0);
 	} catch (error) {
-		// A launch that never started, as on Windows without its job object, leaves no tokens.
+		// A launch that never started leaves no tokens.
 		rmSync(folder, { recursive: true, force: true });
 		throw error;
 	}
@@ -975,14 +916,9 @@ export function runVm(
 	});
 }
 
-/**
- * The guest's user: the connector's own on Linux, so it owns what is shared with it. Windows
- * reports every shared file as everyone's, so any account would do; the image's is 1000.
- */
+/** The guest's user: the connector's own, so it owns what is shared with it. */
 export function guestUser(): GuestUser {
-	return process.getuid && process.getgid
-		? { uid: process.getuid(), gid: process.getgid() }
-		: { uid: 1000, gid: 1000 };
+	return { uid: process.getuid!(), gid: process.getgid!() };
 }
 
 /**
@@ -993,11 +929,10 @@ export const DISK_GIB = 32;
 
 /**
  * Makes a sparse ext4 image at `path`: the file made sparse on the host, which takes on disk only
- * what is written to it (on Windows NTFS fills a file a guest grows), then formatted in a microVM of
- * the release's own layer, whose `mkfs.ext4` needs nothing of the host's, without discards, which
- * NTFS doesn't take. A new sparse file reads as zeros, which `mkfs.ext4` is told, so the guest's
- * kernel never writes zeros over its inode tables (half a GiB at 32 GiB). One that is there already
- * is kept.
+ * what is written to it, then formatted in a microVM of the release's own layer, whose `mkfs.ext4`
+ * needs nothing of the host's, without discards (a new sparse file has nothing to discard). A new
+ * sparse file reads as zeros, which `mkfs.ext4` is told, so the guest's kernel never writes zeros
+ * over its inode tables (half a GiB at 32 GiB). One that is there already is kept.
  */
 export async function makeDisk(
 	path: string,
@@ -1047,7 +982,7 @@ export async function makeDisk(
 				}`,
 			);
 		}
-		if (process.platform !== "win32") chmodSync(made, 0o600);
+		chmodSync(made, 0o600);
 		renameSync(made, path);
 		// No microVM has used it yet: any image may be the first it boots (see `refreshDisk`).
 		writeFileSync(diskImage(path), `${FRESH_DISK}\n`, { mode: 0o600 });
@@ -1183,10 +1118,8 @@ export async function refreshDisk(
 	try {
 		linkSync(disk, linked);
 		// The guest that mends it is the layer's own `nobody`.
-		if (process.platform !== "win32") {
-			chmodSync(work, 0o777);
-			chmodSync(linked, 0o666);
-		}
+		chmodSync(work, 0o777);
+		chmodSync(linked, 0o666);
 		let result = await run({
 			shares: [{ host: work, guest: "/out", mode: "rw" }],
 			proxyPort,
@@ -1208,11 +1141,9 @@ export async function refreshDisk(
 	} catch (error) {
 		return { ready: false, why: error instanceof Error ? error.message : String(error) };
 	} finally {
-		if (process.platform !== "win32") {
-			try {
-				chmodSync(disk, 0o600);
-			} catch { /* Gone, or never linked. */ }
-		}
+		try {
+			chmodSync(disk, 0o600);
+		} catch { /* Gone, or never linked. */ }
 		rmSync(work, { recursive: true, force: true });
 	}
 }
@@ -1249,11 +1180,10 @@ export async function fetchTo(url: string, path: string) {
 
 /**
  * The guest starts nothing but `nvx`'s own command line, with the environment in a private file.
- * A start that waits first waits in its own process group (see `startVm`); on Windows the launch
- * waits instead.
+ * A start that waits first waits in its own process group (see `startVm`).
  */
 export function startNvx(program: string, words: string[], launch: StartOptions): Spawned {
-	let procs = launch.pool && "procs" in launch.pool ? launch.pool.procs : undefined;
+	let procs = launch.pool?.procs;
 	let launcher = `${launch.delayMs ? `sleep ${launch.delayMs / 1000}; ` : ""}${
 		procs ? JOIN_POOL : ""
 	}${launch.open ? OPEN_NVX_LAUNCHER : NVX_LAUNCHER}`;
@@ -1261,7 +1191,6 @@ export function startNvx(program: string, words: string[], launch: StartOptions)
 		stdio: [launch.stdin, "pipe", "pipe"],
 		// Its own process group, with OpenVMM in it, so ending the launch ends the microVM.
 		detached: true,
-		windowsHide: true,
 	}) as Spawned;
 }
 
@@ -1274,7 +1203,7 @@ export async function createSandbox(options: SandboxOptions): Promise<Sandbox> {
 	let { setup, directory } = options;
 	mkdirSync(directory, { recursive: true, mode: 0o700 });
 	// The state directory keeps what guests may write from the host's other users.
-	if (process.platform !== "win32") chmodSync(directory, statSync(directory).mode & 0o700);
+	chmodSync(directory, statSync(directory).mode & 0o700);
 	await endOrphans(directory);
 	await sweepRunFolders(directory);
 	// Before anything is started that would have to be stopped again were it to fail.
@@ -1287,7 +1216,6 @@ export async function createSandbox(options: SandboxOptions): Promise<Sandbox> {
 	});
 	let vm: VmOptions = {
 		...options.start ? { start: options.start } : {},
-		...options.wedged ? { wedged: options.wedged } : {},
 		...options.retrying ? { retrying: options.retrying } : {},
 		...options.unsupported ? { unsupported: options.unsupported } : {},
 		...options.host ? { host: options.host } : {},
@@ -1337,7 +1265,6 @@ export async function createSandbox(options: SandboxOptions): Promise<Sandbox> {
 				try {
 					child = startVm(
 						vmSpec(launch, {
-							platform: process.platform,
 							base: directory,
 							image,
 							proxyPort: proxy.port,
@@ -1417,12 +1344,11 @@ export async function createSandbox(options: SandboxOptions): Promise<Sandbox> {
 export function installedArtifacts(
 	directory: string,
 	env: Record<string, string | undefined> = process.env,
-	platform = process.platform,
 ): NvxArtifacts | undefined {
 	let root = env.CHOPIN_NVX_ROOT;
-	if (root) return artifactsAt(root, platform);
+	if (root) return artifactsAt(root);
 	let at = nvxDirectory(directory);
-	return existsSync(join(at, ".verified")) ? artifactsAt(at, platform) : undefined;
+	return existsSync(join(at, ".verified")) ? artifactsAt(at) : undefined;
 }
 
 /**

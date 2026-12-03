@@ -381,7 +381,7 @@ Paired machines run every agent and Planner apart: on Linux inside an NVX microV
 
 - Machines require x86_64 Linux (KVM or MSHV) or Windows 11 26H2 or later. A Mac, and Linux on Arm, can't run Chopin work.
 - Servers enforce connector protocol 8 and reject older connectors with `connector-update-required` (instructing users to run `chopin update`). Unsupported machine problems display on the **Machines** page (`machines.vm_problem`, migration 051).
-- On first connect, a machine downloads NVX (~275 MB Linux / ~150 MB Windows, SHA-256 verified), Node.js, pinned Ubuntu packages (`git`, `curl`, and TLS libraries), and builds its agent image (for `--agent atomic`: native Atomic `0.10.28` installed via `curl`/`install.sh` plus `@bastani/atomic-acp@0.0.26`; for `--agent copilot`: `@github/copilot@1.0.114`).
+- On first connect, a Linux machine downloads NVX (~275 MB, SHA-256 verified), Node.js, pinned Ubuntu packages (`git`, `curl`, and TLS libraries), and builds its agent image (for `--agent atomic`: native Atomic `0.10.28` installed via `curl`/`install.sh` plus `@bastani/atomic-acp@0.0.26`; for `--agent copilot`: `@github/copilot@1.0.114`). A Windows machine installs MXC instead and builds a tools directory for its agent (see [Agents in Windows sessions](windows-sessions.md)).
 - To let sandboxed agents reach internal registries or Git mirrors, pass `--sandbox-host <host>` to `chopin connect` (and re-run `chopin service install` for services).
 
 ### Machine resources
@@ -395,7 +395,7 @@ A machine's owner configures resource limits in **Settings** on the machine's pa
 
 Changes save via `POST /api/connector/machines/<id>/resources` (owner only; teammates see settings read-only) and apply to newly started agents without interrupting running ones. When the connector cannot enforce the shared pool cap (for example, running in a terminal instead of the systemd service with `Delegate=yes`), the page displays the reason and offers `chopin service install`.
 
-Connectors report host capacity and active limits on every request (`chopin-connector-host-processors`, `chopin-connector-host-memory-mib`, `chopin-connector-resources`, `chopin-connector-agent-sizes`, `chopin-connector-builds`), and Chopin returns saved overrides in `wait_for_work`. See [Machine resources](nvx-sandbox.md#machine-resources) for cgroup/Job-object enforcement and admission details.
+Connectors report host capacity and active limits on every request (`chopin-connector-host-processors`, `chopin-connector-host-memory-mib`, `chopin-connector-resources`, `chopin-connector-agent-sizes`, `chopin-connector-builds`), and Chopin returns saved overrides in `wait_for_work`. See [Machine resources](nvx-sandbox.md#machine-resources) for cgroup enforcement and admission details.
 
 ### Agent sessions database for machines
 

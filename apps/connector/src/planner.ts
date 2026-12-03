@@ -1412,7 +1412,7 @@ export async function stopBackend(
 	processes: Processes = PROCESSES,
 ): Promise<void> {
 	let pid = child.pid;
-	// A microVM on Windows ends as `startNvx` arranged: gracefully, then with its job.
+	// A launch in a Windows session ends with its session: gracefully, then by ending the session.
 	if (processes.platform === "win32" && child.stopMicrovm) {
 		return child.stopMicrovm(processes.graceMs);
 	}
