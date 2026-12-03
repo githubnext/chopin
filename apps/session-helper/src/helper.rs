@@ -240,8 +240,16 @@ impl<P: Platform, S: Store> Helper<P, S> {
 	/// and deletes its namespace, forgetting it once that is done. The order is the one Windows needs:
 	/// a namespace can't be deleted while a session maps to it or a socket is open in it.
 	pub fn detach(&self, record: &Record) -> Result<(), String> {
-		if !record.deleting && self.platform.sessions_of(&record.agent).contains(&record.session) {
-			self.platform.set_session_compartment(record.session, 1)?;
+		// The mapping outlives the session, and Windows won't delete the namespace while it stands, so
+		// it is undone even for a session that has ended; but never under another session the helper
+		// gave a network since, which a reused session id would be.
+		let reused =
+			self.store.records().iter().any(|other| other.agent != record.agent && other.session == record.session);
+		if !reused {
+			let undone = self.platform.set_session_compartment(record.session, 1);
+			if undone.is_err() && self.platform.sessions_of(&record.agent).contains(&record.session) {
+				return undone;
+			}
 		}
 		if let Some(compartment) = record.compartment {
 			self.platform.stop_relay(compartment);
@@ -471,8 +479,13 @@ mod tests {
 		assert_eq!(helper.handle(OWNER, Request::Sweep), Response::Swept { ok: true, removed: vec![] });
 		fake.sessions.borrow_mut().insert("E3-M6".into(), vec![]);
 		assert_eq!(helper.handle(OWNER, Request::Sweep), Response::Swept { ok: true, removed: vec!["E3-M6".into()] });
-		// A session gone means no mapping to undo: only the relay and the namespace.
-		assert!(fake.calls.borrow().ends_with(&["stop relay 2".to_string(), "delete ns-0".to_string()]));
+		// A session gone still has its mapping undone, which Windows keeps and which would hold the
+		// namespace.
+		assert!(fake.calls.borrow().ends_with(&[
+			"map 4 -> 1".to_string(),
+			"stop relay 2".to_string(),
+			"delete ns-0".to_string()
+		]));
 	}
 
 	#[test]
@@ -494,7 +507,7 @@ mod tests {
 		});
 		fake.calls.borrow_mut().clear();
 		helper.recover();
-		assert_eq!(*fake.calls.borrow(), ["relay 2 :53129 for S-1-5-21-1-2-3-1001", "delete ns-crashed"]);
+		assert_eq!(*fake.calls.borrow(), ["relay 2 :53129 for S-1-5-21-1-2-3-1001", "map 9 -> 1", "delete ns-crashed"]);
 		assert_eq!((&memory).records().len(), 1);
 	}
 
@@ -512,6 +525,26 @@ mod tests {
 		// Swept again, as after a restart, its deletion is asked for again, and nothing else is done.
 		fake.calls.borrow_mut().clear();
 		helper.recover();
+		assert_eq!(*fake.calls.borrow(), ["map 4 -> 1", "stop relay 2", "delete ns-0"]);
+	}
+
+	#[test]
+	fn a_session_id_windows_reused_for_a_later_launch_keeps_that_launchs_network() {
+		let mut fake = fake();
+		fake.markers.insert("K7-A8".into(), Marker { registration_id: APP.into(), sid: None });
+		let memory = Memory::default();
+		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
+		helper.handle(OWNER, attach("E3-M6"));
+		// E3-M6's session ended without a detach; Windows gave its id, 4, to K7-A8, attached since.
+		fake.sessions.borrow_mut().insert("E3-M6".into(), vec![]);
+		fake.sessions.borrow_mut().insert("K7-A8".into(), vec![4]);
+		let mut later = (&memory).records()[0].clone();
+		later.agent = "K7-A8".into();
+		later.namespace = "ns-later".into();
+		later.compartment = Some(9);
+		(&memory).save(&later);
+		fake.calls.borrow_mut().clear();
+		assert_eq!(helper.handle(OWNER, Request::Sweep), Response::Swept { ok: true, removed: vec!["E3-M6".into()] });
 		assert_eq!(*fake.calls.borrow(), ["stop relay 2", "delete ns-0"]);
 	}
 }
