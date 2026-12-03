@@ -356,8 +356,17 @@ export async function queueBuild(plan: Plan, input: BuildInput): Promise<BuildRe
 export type RebuildConnections = {
 	get: (id: string) => Connection | undefined;
 	list: (repositoryId: string, owner?: string) => Connection[];
-	/** Give a connection the document's build: it holds a slot on its machine or waits for one. */
-	take: (connectionId: string, documentId: string, at: number) => unknown;
+	/**
+	 * Give a connection the document's build, asked for by `user`: it holds a slot on its machine or
+	 * waits for one. A rebuild is new, never one that `existed`.
+	 */
+	take: (
+		connectionId: string,
+		documentId: string,
+		at: number,
+		existed: false,
+		user: string,
+	) => unknown;
 	/** Whether a connection's machine has a slot for another build. */
 	room: (connectionId: string) => boolean;
 	holding: (connectionId: string, documentId: string) => boolean;
@@ -529,7 +538,7 @@ export async function queueRebuild(
 			Object.assign(plan, previous);
 			throw error;
 		}
-		connections.take(connection.id, plan.id, Date.parse(build.createdAt));
+		connections.take(connection.id, plan.id, Date.parse(build.createdAt), false, owner);
 		announceImplementation(plan);
 		return { kind: "queued", build: structuredClone(build) };
 	});

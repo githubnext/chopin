@@ -380,7 +380,7 @@ export function implementationConnector(
 	 * holding or waiting for its slots, and those a starting process found bound to it.
 	 */
 	let buildsOn = async (machineId: string) => {
-		let found: Array<{ id: string; build: string; at: number; state: string }> = [];
+		let found: Array<{ id: string; build: string; at: number; state: string; user: string }> = [];
 		let ids = new Set(connections.machineDocuments(machineId));
 		for (let [id, bindTo] of bound) if (bindTo === machineId) ids.add(id);
 		for (let id of ids) {
@@ -390,7 +390,13 @@ export function implementationConnector(
 			).catch(() => undefined);
 			if (build && ACTIVE.has(build.state) && build.machineId === machineId) {
 				tracked.add(id);
-				found.push({ id, build: build.id, at: Date.parse(build.createdAt), state: build.state });
+				found.push({
+					id,
+					build: build.id,
+					at: Date.parse(build.createdAt),
+					state: build.state,
+					user: build.user,
+				});
 			} else if (bound.get(id) === machineId) bound.delete(id);
 		}
 		return found.sort((a, b) => a.at - b.at);
@@ -414,7 +420,7 @@ export function implementationConnector(
 			if (target) {
 				if (!await rebindBuild(plan, build.id, from, target.id)) return;
 				// The machine is the same: one holding a slot keeps it, one waiting keeps its place.
-				connections.take(target.id, id, Date.parse(build.createdAt), true);
+				connections.take(target.id, id, Date.parse(build.createdAt), true, build.user);
 				connections.wakeMachine(target.machineId);
 				console.info(
 					`chopin: queued build ${build.id} of document ${id} moved from connection ${from} to `
@@ -477,7 +483,7 @@ export function implementationConnector(
 				}
 				// It waits for a slot, or holds one its connector claims once it has room: its
 				// connection is live, so it keeps its place whatever it waits for.
-				connections.take(build.connectionId, id, Date.parse(build.createdAt), true);
+				connections.take(build.connectionId, id, Date.parse(build.createdAt), true, build.user);
 				await renewQueued(plan, build.id);
 				return;
 			}
@@ -544,7 +550,7 @@ export function implementationConnector(
 				if (connections.get(build.connectionId)) {
 					connections.adopt(token, build.connectionId, run);
 					if (["starting", "running"].includes(build.state)) {
-						connections.hold(build.connectionId, plan.id);
+						connections.hold(build.connectionId, plan.id, undefined, build.user);
 					}
 					return;
 				}
@@ -640,7 +646,7 @@ export function implementationConnector(
 		 */
 		async place(
 			connection: Connection,
-			builds: Array<{ id: string; build: string; at: number; state: string }>,
+			builds: Array<{ id: string; build: string; at: number; state: string; user: string }>,
 		) {
 			let still = async ({ id, build }: { id: string; build: string }) =>
 				await documentExists(id).catch(() => false) && await withPlan(id, async plan => {
@@ -650,12 +656,12 @@ export function implementationConnector(
 				}).catch(() => false);
 			for (let row of builds) {
 				if (row.state !== "queued" && await still(row)) {
-					connections.hold(connection.id, row.id, row.at);
+					connections.hold(connection.id, row.id, row.at, row.user);
 				}
 			}
 			for (let row of builds) {
 				if (row.state === "queued" && await still(row)) {
-					connections.take(connection.id, row.id, row.at, true);
+					connections.take(connection.id, row.id, row.at, true, row.user);
 				}
 			}
 		},
@@ -941,7 +947,9 @@ export function implementationConnector(
 					|| build.id !== (grant.run?.id ?? args.id)
 				) refuse("build-forbidden", build);
 				// A build that runs holds a slot on its machine, even after a restart forgot it.
-				if (["starting", "running"].includes(build.state)) connections.hold(connection.id, plan.id);
+				if (["starting", "running"].includes(build.state)) {
+					connections.hold(connection.id, plan.id, undefined, build.user);
+				}
 				if (grant.run) {
 					let rebuild = build.kind === "rebuild";
 					if (
@@ -1063,7 +1071,7 @@ export function implementationConnector(
 						connections.durable && (connection.protocol ?? 1) >= RESUME_PROTOCOL,
 					);
 					if (!picked) fail("build-already-claimed");
-					connections.hold(connection.id, plan.id, Date.parse(picked.createdAt));
+					connections.hold(connection.id, plan.id, Date.parse(picked.createdAt), picked.user);
 					return claimed(picked);
 				}
 				// A report whose answer was lost comes again with the same key; the build already shows it.

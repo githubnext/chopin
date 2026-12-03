@@ -363,7 +363,7 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 					// between them would forget it and leave it in line with nobody to move it.
 					deps.connector.track(id, connection.machineId);
 					// It holds a slot on the machine, or waits in line until a build there finishes.
-					deps.connections.take(connection.id, id, Date.parse(build.createdAt));
+					deps.connections.take(connection.id, id, Date.parse(build.createdAt), false, userId);
 					deps.connections.use(id, connection.id);
 					deps.connections.wakeMachine(connection.machineId);
 					let place = await waiting(connection, id);
@@ -406,9 +406,9 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 							...owner ? deps.connections.chosenShared(repoId, owner, id) : [],
 						].filter(item => ids.has(item.id)),
 					// Watched from its commit, as a build is, before it takes a place.
-					take: (connectionId, documentId, at) => {
+					take: (connectionId, documentId, at, existed, user) => {
 						deps.connector.track(documentId, deps.connections.get(connectionId)?.machineId);
-						return deps.connections.take(connectionId, documentId, at);
+						return deps.connections.take(connectionId, documentId, at, existed, user);
 					},
 					room: connectionId => deps.connections.room(connectionId),
 					holding: (connectionId, documentId) => deps.connections.holding(connectionId, documentId),

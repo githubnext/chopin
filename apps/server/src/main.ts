@@ -4123,6 +4123,7 @@ experiments = registerExperimentRoutes(router, hostedAuth, {
 	plannerStatus: announcePlanner,
 	implementations: () => implementations,
 	connectorVersion: config.connectorVersion,
+	caps: config.caps,
 	lease() {
 		if (!writerLease.held) throw new Error("storage writer lease is unavailable");
 		return writerLease.held;

@@ -76,6 +76,7 @@ import {
 	serves,
 	takesGuests,
 } from "./connections";
+import type { Caps } from "./fair-share";
 import { launchRepository, withRepositoryReader } from "./launch-reader";
 import { launchGitHubToken, machineGitHubToken } from "./machine-github";
 import type { Admitted, GitHubIdentity, LaunchRun, PlannerHolder } from "./machine-github";
@@ -150,6 +151,8 @@ type Options = {
 	documentOpen?: (documentId: string) => boolean;
 	/** Who may start a document's Planner changed, so what Chat says about it may have. */
 	plannerStatus?: (documentId: string) => void;
+	/** What one person may run at once on a machine that isn't theirs; DEFAULT_CAPS unless set. */
+	caps?: Caps;
 };
 
 /** Whom an investigation runs for: whoever pressed Run, else whoever asked for it. */
@@ -600,6 +603,7 @@ function described(live: Connection[], machine?: Pick<StoredMachine, "vmProblem"
 
 export function registerExperimentRoutes(router: Router, auth: HostedAuth, options: Options) {
 	let connections = new Connections(undefined, auth.config.encryptionKey);
+	if (options.caps) connections.caps = options.caps;
 	/** What every refusal, the Machines page and `chopin update` name: never a release too old. */
 	let recommended = releaseToInstall(options.connectorVersion);
 	/**
@@ -3991,11 +3995,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					if (poll.busy || (await machineWork(connection, ["running", "publishing"])).length) {
 						return;
 					}
-					// A machine that drains starts nothing new, and a teammate's waits for a machine that
-					// may still take it.
+					// A machine that drains starts nothing new. Its owner's first, then everyone else's in
+					// turn, each under their cap and while the machine may still take it.
 					if (connection.about?.draining) return;
-					for (let item of await work(connection, ["queued"])) {
-						if (await mayTake(connection, requesterOf(item), item.documentId)) {
+					let waiting = (await work(connection, ["queued"])).map(item => ({
+						id: item.id,
+						user: requesterOf(item),
+						documentId: item.documentId,
+					}));
+					for (let item of connections.fairly(connection.machineId, waiting)) {
+						if (!connections.underCap(connection.machineId, item.user)) continue;
+						if (await mayTake(connection, item.user, item.documentId)) {
 							return { id: item.id, kind: "experiment" };
 						}
 					}
@@ -4099,6 +4109,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						fail("invalid-state");
 					}
 					let claimed = await service.claim(id, connection.id);
+					// A claim repeated after its answer was lost was its turn already.
+					if (offered.state === "queued") {
+						connections.served(connection.machineId, requesterOf(claimed));
+					}
 					return {
 						input: claimed.input,
 						generation: claimed.generation,
