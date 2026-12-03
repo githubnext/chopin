@@ -4,7 +4,7 @@ import { serialize } from "@chopin/dialect/serialize";
 
 import { NAMES_AS_WRITTEN } from "../agent/identity";
 import { historySummaryAgent } from "../harness/agents";
-import { openWorkerSession, workerModel } from "./worker-session";
+import { openWorkerSession, runModel, workerModel } from "./worker-session";
 import type { Config } from "../config";
 import type { JsonValue, StoredDocumentVersion, SummarizeDocumentVersion } from "../storage/model";
 import type { JobDefinition, JobExecution } from "./registry";
@@ -212,6 +212,8 @@ class HarnessVersionSummaryEngine {
 			if (abortSignal.aborted) stop();
 			else abortSignal.addEventListener("abort", stop, { once: true });
 		});
+		// Named before anything is opened: a payer whose models can't be listed opens nothing.
+		let model = runModel(credential, this.#config.historyModel);
 		let worker = await openWorkerSession(historySummaryAgent, {
 			channelId: execution.job.channelId,
 			token: () => credential.token,
@@ -226,12 +228,12 @@ class HarnessVersionSummaryEngine {
 					session: worker.session,
 					prompt,
 					abortSignal,
-					options: { model: this.#config.historyModel, instructions: INSTRUCTIONS },
+					options: { model, instructions: INSTRUCTIONS },
 				}),
 				aborted,
 			]);
 			let output = result.output as { summaries: { id: string; summary: string }[] };
-			return { summaries: output.summaries, model: workerModel(this.#config.historyModel) };
+			return { summaries: output.summaries, model: workerModel(model) };
 		} finally {
 			await worker.close();
 		}

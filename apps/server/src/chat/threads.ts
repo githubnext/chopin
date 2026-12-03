@@ -65,6 +65,8 @@ type ChannelThreads = {
 	notedQuestions: Set<string>;
 	/** The notes the Chat's last turn was given, for a Retry of that turn to be given again. */
 	given?: { entryId: string; notes: ChatThreadNote[] };
+	/** The notes the turn under way took, given back should it be refused before a model reads them. */
+	taken?: ChatThreadNote[];
 	/** The session state's saves and the turns' taking of notes, one after another. */
 	sessionQueue: Promise<unknown>;
 };
@@ -575,7 +577,18 @@ export function bindTopLevel(
 					if (!notes.length) return undefined;
 					state.notes = [];
 					state.given = currentEntryId ? { entryId: currentEntryId, notes } : undefined;
+					state.taken = notes;
 					return threadNotesContext(notes);
+				});
+			},
+			returnNotes() {
+				return inSessionQueue(state, async () => {
+					let taken = state.taken;
+					state.taken = undefined;
+					if (!taken?.length) return;
+					// Back where the next turn takes them, and not given again by a Retry as well.
+					state.notes = [...taken, ...state.notes];
+					state.given = undefined;
 				});
 			},
 			async finishTurn(requestEntryId, turnEntries) {

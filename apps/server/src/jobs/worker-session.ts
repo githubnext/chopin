@@ -4,6 +4,7 @@ import { registerCredential } from "../harness/harnesses";
 import { registerRemotePlanner } from "../harness/remote/registry";
 
 import type { Payer } from "../ai/payer";
+import type { JobExecutionCredential } from "./registry";
 
 export type WorkerSandbox = Awaited<ReturnType<typeof createJustBashNetworkSandboxSession>>;
 type Destroyable = { destroy(): PromiseLike<void> };
@@ -20,6 +21,16 @@ export type WorkerSession<Session> = { session: Session; close(): Promise<void> 
  */
 export function workerModel(configured: string): string {
 	return configured || "attached-client";
+}
+
+/**
+ * The model a worker asks its session for: the one its payer's own accounts run (`model` on its
+ * credential), where it runs on someone's other than the machine's own person, else `configured`.
+ */
+export function runModel(credential: JobExecutionCredential, configured: string): string {
+	return credential.kind === "active-planner" && credential.model
+		? credential.model(configured)
+		: configured;
 }
 
 async function openAbortable<T extends Destroyable>(

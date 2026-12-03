@@ -96,6 +96,8 @@ async function fixture(options: {
 	let unsavedLines = options.unsavedLines ?? 0;
 	let access = "access" in options ? options.access : repository();
 	let session = "session" in options ? options.session : login();
+	/** Each revision stored, and who caused it, as descriptions are scheduled from. */
+	let persisted: Plan.DocumentTarget[] = [];
 	let deps: NewDocumentDeps = {
 		channel: id => storage.channels.get(id),
 		deleting: () => false,
@@ -118,6 +120,7 @@ async function fixture(options: {
 						events.push(`sidebar:${instructed ? "in-use" : "listed"}`);
 						created.push(channel.id);
 					},
+					onDocumentPersisted: target => persisted.push(target),
 				},
 				creator,
 				input,
@@ -165,6 +168,7 @@ async function fixture(options: {
 		storage,
 		source,
 		deps,
+		persisted,
 		events,
 		invocations,
 		announced,
@@ -230,6 +234,10 @@ describe("createNewDocument", () => {
 		expect(context.invocations[0]!.system).toBeUndefined();
 		let stored = await context.storage.collaboration.load(channel!.id, NOW);
 		expect(stored).toBeDefined();
+		// Its first revision is its creator's doing, so its description runs on their accounts.
+		expect(context.persisted.map(target => [target.revision, target.cause])).toEqual([
+			[0, "U_mona"],
+		]);
 	});
 
 	test("keeps the creating document's recorded base", async () => {

@@ -69,6 +69,15 @@ export function modelsUnreadFor(handle: string): string {
 	return `${PLANNER_NAME} couldn't read the models of @${handle}'s AI accounts in time, so this turn didn't start. Try again in a moment.`;
 }
 
+/**
+ * A turn refused because its payer has no AI account Chopin can use (`noAiAccountFor`), found before
+ * anything was opened for it: Chat points them to AI accounts, as it does a message of theirs.
+ */
+export class NoAiAccountTurnError extends Error {
+	override name = "NoAiAccountTurnError";
+	readonly code = "no-ai-account" as const;
+}
+
 /** A turn its payer's AI accounts can't be told a model for now (`modelsUnreadFor`). */
 export class ModelsUnreadError extends Error {
 	override name = "ModelsUnreadError";

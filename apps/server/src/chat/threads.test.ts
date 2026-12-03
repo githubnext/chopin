@@ -1132,6 +1132,25 @@ describe("Chat threads server", () => {
 		store.putSessionState = put;
 	});
 
+	test("notes a turn took and gave back, as one refused before any model read them, reach the next turn once", async () => {
+		let w = await buildWorld(ATOMIC);
+		let alice = w.makeSocket("alice", "U_alice");
+		let tell = await threadTeller(w, alice.ws);
+		let forks = w.context.sessionForks!;
+		await tell({ decision: "Ship on Friday.", decidedBy: ["alice"] });
+		// An instruction's turn, which names no message, takes them and is refused.
+		expect(await forks.takeNotes!()).toContain('"Ship on Friday."');
+		await forks.returnNotes!();
+		let next = await forks.takeNotes!("entry-2");
+		expect(next).toContain('"Ship on Friday."');
+		expect(next!.match(/Ship on Friday/g)).toHaveLength(1);
+		// Each take is given back at most once: a second give-back adds nothing.
+		await forks.returnNotes!();
+		await forks.returnNotes!();
+		expect(await forks.takeNotes!("entry-3")).toContain('"Ship on Friday."');
+		expect(await forks.takeNotes!("entry-4")).toBeUndefined();
+	});
+
 	test("a Retry after a restart is given the threads' notes the failed turn was given", async () => {
 		let w = await buildWorld(ATOMIC);
 		let alice = w.makeSocket("alice", "U_alice");

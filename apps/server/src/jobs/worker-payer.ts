@@ -1,8 +1,12 @@
+import { ownModel } from "../chat/model-choice";
+import { JobExecutionError } from "./registry";
+
 import type { ActiveOwnerBinding } from "../agent/active-owner";
 import type { Payer } from "../ai/payer";
 import type { Sessions } from "../auth/session";
 import type { JsonValue } from "../storage/model";
 import type { StorageAdapter } from "../storage/port";
+import type { Chat as Wire } from "@chopin/protocol";
 import type { JobExecutionCredential } from "./registry";
 
 /** How far back a document's History is read for who last edited it. */
@@ -80,8 +84,18 @@ export async function workerCredential(
 	payer: Payer | undefined,
 	perPerson: boolean,
 	sessions: Pick<Sessions, "forUser" | "isLive">,
+	/**
+	 * Where the payer isn't the machine's own person, their own accounts' models, read now (`own`
+	 * undefined where they couldn't be listed): the model their worker runs is named from these.
+	 */
+	models?: { own: Wire.ModelCatalog | undefined },
 ): Promise<Extract<JobExecutionCredential, { kind: "active-planner" }>> {
 	let signedIn = perPerson && payer ? await sessions.forUser(payer.userId) : undefined;
+	let named = models && ((configured: string) => {
+		let model = models.own && ownModel(models.own, configured || undefined);
+		if (!model) throw new JobExecutionError("models-unread");
+		return model;
+	});
 	return {
 		kind: "active-planner",
 		token: perPerson ? signedIn?.access.token : binding.token,
@@ -93,5 +107,6 @@ export async function workerCredential(
 		authorize: async () =>
 			await binding.revalidate() && (!signedIn || sessions.isLive(signedIn.session.id)),
 		...(payer ? { payer } : {}),
+		...(named ? { model: named } : {}),
 	};
 }

@@ -2956,11 +2956,16 @@ export class AgentLink {
 		this.#channelId = outcome.document.id;
 		this.#state = "attached";
 		let features = this.#options.features;
+		// A client that runs each turn on its own person's launch is told which person is its own.
+		let ai = this.#options.ai;
+		let person = this.#options.identity?.userId;
+		let payer = this.turnLaunches && ai?.person && person ? ai.person(person) : undefined;
 		this.#send({
 			type: "attached",
 			version: AGENT_VERSION,
 			document: outcome.document,
 			...(features ? { features } : {}),
+			...(payer ? { payer } : {}),
 		});
 		if (outcome.takeover) {
 			this.#takeover = outcome.takeover;

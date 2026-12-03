@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 
 import { MemoryStorage } from "../storage/memory/adapter";
+import { JobExecutionError } from "./registry";
 import { jobPayer, workerCredential } from "./worker-payer";
 
 import type { AuthenticatedSession } from "../auth/session";
@@ -134,5 +135,39 @@ describe("whose GitHub sign-in a worker's GitHub calls run on", () => {
 			sessions({ U_bo: "ghu_bo" }).sessions,
 		);
 		expect(credential.token).toBe("ghu_owner");
+	});
+});
+
+describe("the model a worker of anyone but the machine's own person runs", () => {
+	let binding = {
+		token: "ghu_owner",
+		ownerSessionId: "owner-session",
+		ownerGeneration: 1,
+		credentialRevision: 1,
+		expiresAt: new Date(NOW.getTime() + 60_000),
+		signal: new AbortController().signal,
+		revalidate: async () => true,
+	};
+	let sessions = { forUser: async () => undefined, isLive: () => false };
+	let bo = { userId: "U_bo", handle: "bo" };
+	let opus = { id: "github-copilot/claude-opus-5.5", name: "Claude Opus 5.5" };
+	let sol = { id: "github-copilot/gpt-6.1-sol", name: "GPT-6.1 Sol" };
+
+	it("is the operator's where their accounts offer it, else their default, else their first", async () => {
+		let named = async (own: Parameters<typeof workerCredential>[4]) =>
+			(await workerCredential(binding, bo, true, sessions, own)).model!;
+		expect((await named({ own: { models: [opus, sol] } }))(opus.id)).toBe(opus.id);
+		expect((await named({ own: { models: [opus, sol], default: { model: sol.id } } }))(""))
+			.toBe(sol.id);
+		expect((await named({ own: { models: [sol], default: { model: sol.id } } }))(opus.id))
+			.toBe(sol.id);
+		expect((await named({ own: { models: [sol, opus] } }))("github-copilot/unlisted")).toBe(sol.id);
+	});
+
+	it("fails the work cleanly where their models can't be listed, and names none for the machine's own person", async () => {
+		let unread = await workerCredential(binding, bo, true, sessions, { own: undefined });
+		expect(() => unread.model!("")).toThrow(JobExecutionError);
+		expect(() => unread.model!("")).toThrow("models-unread");
+		expect((await workerCredential(binding, bo, true, sessions)).model).toBeUndefined();
 	});
 });

@@ -129,7 +129,7 @@ export type TurnFallback = {
 };
 
 /** How long a turn waits for its person's own list of models: past it, the choice goes as it is. */
-const TURN_LIST_WAIT_MS = 2_000;
+export const TURN_LIST_WAIT_MS = 2_000;
 
 /**
  * What Chat says of a turn whose person's accounts don't offer the document's choice: the model it
@@ -335,6 +335,18 @@ async function resolveStored(deps: ModelChoiceDeps, channelId: string, payer?: P
 }
 
 /**
+ * The model a person's own list (`catalog`) runs for `wanted`: it where the list offers it, else the
+ * list's default, else its first model; undefined where it lists none.
+ */
+export function ownModel(
+	catalog: Wire.ModelCatalog,
+	wanted: string | undefined,
+): string | undefined {
+	if (wanted !== undefined && catalogModel(catalog, wanted)) return wanted;
+	return catalog.default?.model ?? catalog.models[0]?.id;
+}
+
+/**
  * What a turn of a person runs on their own list (`catalog`), which the client is told outright,
  * never left to pick from a list of someone else's: the chosen model where their list offers it,
  * else their list's default, else its first model; the chosen level where the model that runs offers
@@ -346,7 +358,7 @@ function ownChoice(
 	choice: Wire.ModelChoice | undefined,
 ): { model?: string; thinkingLevel?: string; unavailable?: Wire.ModelChoice } {
 	let resolved = resolveChoice(catalog, choice);
-	let model = resolved.model ?? catalog.default?.model ?? catalog.models[0]?.id;
+	let model = resolved.model ?? ownModel(catalog, undefined);
 	let level = choice?.thinkingLevel;
 	let carried = level !== undefined && resolved.unavailable?.model === undefined
 		&& modelLevels(catalog, model).includes(level);

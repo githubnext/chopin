@@ -5,7 +5,7 @@ import { serialize } from "@chopin/dialect/serialize";
 import { assert } from "@chopin/dialect/validate";
 
 import { summaryAgent } from "../harness/agents";
-import { openWorkerSession, workerModel } from "./worker-session";
+import { openWorkerSession, runModel, workerModel } from "./worker-session";
 import type { Config } from "../config";
 import type { DocumentTarget } from "../plan/service";
 import type { JsonValue } from "../storage/model";
@@ -236,6 +236,8 @@ class HarnessSummaryEngine {
 			if (abortSignal.aborted) stop();
 			else abortSignal.addEventListener("abort", stop, { once: true });
 		});
+		// Named before anything is opened: a payer whose models can't be listed opens nothing.
+		let model = runModel(credential, this.#config.model);
 		let worker = await openWorkerSession(summaryAgent, {
 			channelId: execution.job.channelId,
 			token: () => credential.token,
@@ -259,7 +261,7 @@ class HarnessSummaryEngine {
 						prompt,
 						abortSignal,
 						options: {
-							model: this.#config.model,
+							model,
 							instructions: [
 								"Identify what each supplied document is, using its type, purpose, and subject.",
 								"Return one concise plain-text noun phrase such as 'PRD for XYZ',",
@@ -303,7 +305,7 @@ class HarnessSummaryEngine {
 				}
 				partials = reduced;
 			}
-			return { description: partials[0]!, model: workerModel(this.#config.model) };
+			return { description: partials[0]!, model: workerModel(model) };
 		} finally {
 			await worker.close();
 		}

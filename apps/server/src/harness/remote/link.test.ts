@@ -2811,7 +2811,7 @@ describe("Agent connection AI launches", () => {
 		cleanups.push(server.stop);
 		let raw = await rawLink(server.url, undefined, features);
 		raw.send({ type: "attach", version: 1, document: channel.id });
-		await raw.next("attached");
+		let attached = await raw.next("attached");
 		let opening = adapterFor(server, {
 			channelId: channel.id,
 			isolated: false,
@@ -2846,7 +2846,7 @@ describe("Agent connection AI launches", () => {
 			await (await running).done.then(() => {}, () => {});
 			return { order, ended, grants, sent };
 		};
-		return { ...made, raw, start, session, turn, channel };
+		return { ...made, raw, start, session, turn, channel, attached };
 	}
 
 	it("runs each turn on the launch of the member who caused it, alternating in one session, never on the one before", async () => {
@@ -2983,7 +2983,10 @@ describe("Agent connection AI launches", () => {
 		let made = launches();
 		made.ai.person = userId => `person-${userId}`;
 		let caused: { by: Payer | undefined } = { by: MEMBER };
-		let { turn, raw, start } = await paying(made, caused);
+		let { turn, raw, start, attached } = await paying(made, caused);
+		// The link's own person is named as it attaches, before any session: the client tells its own
+		// person's sessions by it.
+		expect(attached.payer).toBe("person-U_member");
 		expect(start.ai).toMatchObject({ launch: "chopin_launch_1", payer: "person-U_member" });
 		caused.by = RIVAL;
 		expect((await turn()).grants).toMatchObject({
@@ -3013,9 +3016,10 @@ describe("Agent connection AI launches", () => {
 		let made = launches();
 		made.ai.person = userId => `person-${userId}`;
 		let caused: { by: Payer | undefined } = { by: MEMBER };
-		let { turn, raw, start, asked } = await paying(made, caused, "ai-credentials");
-		// Its grants name nobody: it would not know the field.
+		let { turn, raw, start, asked, attached } = await paying(made, caused, "ai-credentials");
+		// Its grants name nobody, nor does `attached`: it would not know the field.
 		expect(start.ai).not.toHaveProperty("payer");
+		expect(attached).not.toHaveProperty("payer");
 		caused.by = RIVAL;
 		let { refused, order } = await turn();
 		expect(refused).toMatchObject({

@@ -2,6 +2,7 @@ import { describe, expect, it, spyOn } from "bun:test";
 
 import { NAMES_AS_WRITTEN } from "../agent/identity";
 import { historySummaryAgent } from "../harness/agents";
+import { JobExecutionError } from "./registry";
 import * as Worker from "./worker-session";
 
 import {
@@ -146,6 +147,54 @@ describe("history summaries", () => {
 				credential: { kind: "active-planner", token: "fixture-only", authorize: async () => true },
 			} as JobExecution<VersionSummaryInput>);
 			expect(instructions).toContain(NAMES_AS_WRITTEN);
+		} finally {
+			generating.mockRestore();
+			opening.mockRestore();
+		}
+	});
+
+	it("asks for the model its payer's own accounts run, never the operator's they lack, and opens nothing where their models can't be listed", async () => {
+		let opening = spyOn(Worker, "openWorkerSession").mockResolvedValue({
+			session: {} as never,
+			close: async () => {},
+		});
+		let models: unknown[] = [];
+		let generating = spyOn(historySummaryAgent, "generate").mockImplementation(async call => {
+			models.push(call.options?.model);
+			return { output: { summaries: [{ id: "b", summary: "Rewrote the opening" }] } } as never;
+		});
+		try {
+			let versions = new Map([["b", stored("b", "# Plan\n\nNew text.\n", "hb")]]);
+			let definition = versionSummaryDefinition({
+				config: { agent: true, historyModel: "github-copilot/claude-opus-5.5" },
+				versions: {
+					get: async (_channel, id) => versions.get(id),
+					previous: async () => undefined,
+					summarize: async () => true,
+				},
+			});
+			let run = (model: (configured: string) => string) =>
+				definition.execute({
+					...execution({ generatorVersion: 1, versions: [{ id: "b", sourceHash: "hb" }] }),
+					credential: {
+						kind: "active-planner",
+						token: "fixture-only",
+						authorize: async () => true,
+						model,
+					},
+				} as JobExecution<VersionSummaryInput>);
+			let artifact = await run(configured =>
+				configured === "github-copilot/claude-opus-5.5" ? "github-copilot/gpt-6.1-sol" : configured
+			);
+			expect(models).toEqual(["github-copilot/gpt-6.1-sol"]);
+			expect(artifact.model).toBe("github-copilot/gpt-6.1-sol");
+			opening.mockClear();
+			let unread = await run(() => {
+				throw new JobExecutionError("models-unread");
+			}).then(() => undefined, error => error);
+			expect(unread).toMatchObject({ progressReason: "models-unread" });
+			expect(opening).not.toHaveBeenCalled();
+			expect(models).toHaveLength(1);
 		} finally {
 			generating.mockRestore();
 			opening.mockRestore();

@@ -716,6 +716,11 @@ export const serverMessageSchema = z.discriminatedUnion("type", [
 			url: z.string().max(2_048).optional(),
 		}),
 		features: z.array(identifier).max(16).optional(),
+		/**
+		 * With `turn-launches`: the opaque id the link's own person's grants name them by (`payer`), so
+		 * the client tells its own person's sessions from everyone else's without comparing accounts.
+		 */
+		payer: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/).optional(),
 	}),
 	z.strictObject({
 		type: z.literal("refused"),

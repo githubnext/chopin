@@ -72,6 +72,14 @@ export type JobExecutionCredential =
 		 * `HARNESS=remote`; none for work nobody asked for, which runs no model there.
 		 */
 		readonly payer?: Payer;
+		/**
+		 * Where the work runs on the accounts of whoever asked and they aren't the machine's own
+		 * person: the model their worker runs, named to the client outright (`runModel`), from their
+		 * own accounts' models: `configured` where those offer it, else their default, else their
+		 * first. Throws `JobExecutionError` (`models-unread`) where their models couldn't be listed.
+		 * Absent where the client's own default serves.
+		 */
+		readonly model?: (configured: string) => string;
 	};
 
 export type JobExecution<Input extends JsonValue = JsonValue> = {
