@@ -654,7 +654,8 @@ test("no git command the connector runs on the host bypasses the hardened helper
 test("the script a Windows launch's session runs is only ever run through sessions.exec", () => {
 	let directory = import.meta.dir;
 	// Only the Windows sandbox has it, which writes it to prepare.cjs and runs that nowhere but in a
-	// session: one `sessions.exec` whose program is node.exe with prepare.cjs, and no other use.
+	// session: one `sessions.exec` whose program is node.exe with prepare.cjs, started in the launch's
+	// job by its launcher where it has one (`inJob`), and no other use.
 	let importers = readdirSync(directory).filter(name =>
 		name.endsWith(".ts") && !name.endsWith(".test.ts")
 		&& readFileSync(join(directory, name), "utf8").includes('from "./windows-prepare"')
@@ -670,6 +671,6 @@ test("the script a Windows launch's session runs is only ever run through sessio
 	);
 	expect(sandbox.match(/\bprepareScript\b/g)?.length).toBe(2);
 	expect(sandbox).toMatch(
-		/sessions\.exec\(held\.session, \{\s*command: \["node\.exe", prepareScript\],/,
+		/sessions\.exec\(held\.session, \{\s*command: inJob\(held\.job, \["node\.exe", prepareScript\]\),/,
 	);
 });

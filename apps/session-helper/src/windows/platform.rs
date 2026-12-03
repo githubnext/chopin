@@ -430,6 +430,10 @@ impl Platform for WindowsPlatform {
 		self.jobs.sweep(launches)
 	}
 
+	fn agent_runs(&self, sid: &str) -> bool {
+		super::jobs::agent_runs(sid)
+	}
+
 	fn host_processors(&self) -> u32 {
 		unsafe {
 			windows::Win32::System::Threading::GetActiveProcessorCount(

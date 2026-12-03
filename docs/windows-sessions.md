@@ -65,9 +65,11 @@ launch goes through.
   - **What is outside it.** A program started some way other than `chopin`'s launcher runs outside
     the job for up to 250 ms, until the next sweep. Protected processes Windows itself runs for the
     account, such as Defender's session helper, can't be opened by the helper and stay outside.
+    While the helper itself isn't running, nothing is swept.
   - **Only the launch may join its own job.** The job is SYSTEM's. The launch's account may only
-    join it and read it, never change its limits or its access, nor end it. No other launch's
-    account can open it.
+    join it, read it and read who owns it, never change its limits or its access, nor end it. No
+    other launch's account can open it. The launcher joins only a job SYSTEM owns, so a job a launch
+    made itself under its job's name is never joined, nor held by the helper.
   - **The pool's limits together.** A job holds the processes of one Windows session only, and each
     launch has a session of its own, so no one job can hold the pool the way one cgroup does on
     Linux. Instead the helper holds each Chopin's launches to the machine's limits together through
@@ -79,8 +81,10 @@ launch goes through.
 
     The pool reads what the launches use from their jobs, as it reads its cgroup's
     `memory.current` on Linux.
-  - **A helper that restarts ends nothing.** A job outlives the helper while its processes run. A
-    helper that starts again holds the same job again, by its name, and ends no process of it.
+  - **A helper that restarts ends nothing.** A job outlives the helper while its processes run, but
+    Windows keeps its name only while a handle to it is open. So each launcher holds one for as long
+    as its program runs. A helper that starts again holds the same job again by its name, with the
+    limits it has until `chopin` tells it the machine's limits again, and ends no process of it.
 - **No back doors through the machine's services or desktops.** The helper also closes, to the
   launch's account alone, the services that would act for it beyond its network: the DNS Client,
   WinHTTP's auto-proxy service and the print spooler. It closes every other session's desktop too:
@@ -169,8 +173,10 @@ Windows has this setting from Windows 11 24H2 on. On an older Windows, `chopin` 
 A launch ends in the order Windows needs:
 
 1. Its session stops. A session that never started runs nothing, so it isn't stopped.
-2. The helper takes back its network and its group memberships, and lets go of its job, which goes
-   once anything left of the session does.
+2. The helper takes back its network and its group memberships, and lets go of its job. Until
+   nothing of the launch's account runs, it keeps ending the account's processes every 250 ms,
+   wherever they run: a stop can leave some, which could start more outside any job. Only then does
+   it forget the launch.
 3. Windows deletes its account.
 4. Its view of the person's checkout stops, and its folder goes.
 

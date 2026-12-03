@@ -123,9 +123,12 @@ pub enum Sweep {
 }
 
 /// What the sweep does with a process, from where it is: its session, the launch's, and whether it
-/// is in the launch's job, or in a job at all.
-pub fn sweep(session: u32, launch_session: u32, in_launch_job: bool, in_a_job: bool) -> Sweep {
-	if in_launch_job {
+/// is in the launch's job, or in a job at all; and whether its launch is ending, whose processes all
+/// end, in its job or not (a stop can leave some, which could start more outside any job).
+pub fn sweep(session: u32, launch_session: u32, in_launch_job: bool, in_a_job: bool, ending: bool) -> Sweep {
+	if ending {
+		Sweep::End
+	} else if in_launch_job {
 		Sweep::Keep
 	} else if session != launch_session || in_a_job {
 		Sweep::End
@@ -257,12 +260,16 @@ mod tests {
 
 	#[test]
 	fn the_sweep_lets_in_or_ends_what_runs_outside_its_launchs_job() {
-		assert_eq!(sweep(3, 3, true, true), Sweep::Keep);
-		assert_eq!(sweep(3, 3, false, false), Sweep::Assign);
+		assert_eq!(sweep(3, 3, true, true, false), Sweep::Keep);
+		assert_eq!(sweep(3, 3, false, false, false), Sweep::Assign);
 		// A job of its own, or a scheduled task's: it can't join, so it ends.
-		assert_eq!(sweep(3, 3, false, true), Sweep::End);
+		assert_eq!(sweep(3, 3, false, true, false), Sweep::End);
 		// The account's process in another session, as a scheduled task can start one.
-		assert_eq!(sweep(0, 3, false, false), Sweep::End);
+		assert_eq!(sweep(0, 3, false, false, false), Sweep::End);
+		// An ending launch's processes all end, even in its job.
+		for (session, in_launch, in_any) in [(3, true, true), (3, false, false), (0, false, true)] {
+			assert_eq!(sweep(session, 3, in_launch, in_any, true), Sweep::End);
+		}
 	}
 
 	#[test]
