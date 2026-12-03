@@ -152,9 +152,9 @@ export type Sandbox = {
 	 */
 	makeDisk?(path: string): Promise<void>;
 	/**
-	 * Lets go of what the sandbox keeps of the disk at `path` beside the file itself, once a guest
-	 * Planner left the machine and its disk was removed (see `endGuestLaunch`); called while the disk
-	 * is held (see `holdDisk`). A sandbox that keeps nothing beside it has none.
+	 * Lets go of what the sandbox keeps for the Planner disk at `path` outside it, once the disk is
+	 * removed and while it is held (see `holdDisk`): a guest Planner leaving the machine. A sandbox
+	 * that keeps nothing beside a disk has none.
 	 */
 	forgetDisk?(path: string): Promise<void>;
 	allow?(entry: string): void;
