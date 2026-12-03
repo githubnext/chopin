@@ -222,7 +222,9 @@ test("a drag leaves the far blocks of the document and of Chat out of layout, an
 	expect(during.dragging).toBe(true);
 	expect(during.farMarked).toBe(true);
 	expect(during.farLaidOut).toBe(false);
-	expect(during.rowFarMarked).toBe(true);
+	// Chat's far message rows are left out whether or not a drag is on (`content-visibility: auto`),
+	// so the drag has nothing to mark there.
+	expect(during.rowFarMarked).toBe(false);
 	expect(during.rowFarLaidOut).toBe(false);
 	// ...at the height they had, so nothing moves around them; the ones the reader sees are laid out as ever.
 	expect(during.farHeight).toBeCloseTo(heights[0]!, 0);

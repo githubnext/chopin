@@ -42,6 +42,27 @@ async function gap(scroller: Locator): Promise<number> {
 	);
 }
 
+/** The message at the top of the pane and where it is, once the frames after a scroll are past. */
+function reader(scroller: Locator): Promise<{ id: string; top: number }> {
+	return scroller.evaluate(async element => {
+		await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+		let top = element.getBoundingClientRect().top;
+		let first = [...element.querySelectorAll<HTMLElement>("[data-chat-message-id]")]
+			.find(item => item.getBoundingClientRect().top >= top)!;
+		return { id: first.dataset.chatMessageId!, top: first.getBoundingClientRect().top - top };
+	});
+}
+
+/** Where a message is in the pane. */
+function placeOf(scroller: Locator, id: string): Promise<number> {
+	return scroller.evaluate(
+		(element, which) =>
+			element.querySelector<HTMLElement>(`[data-chat-message-id="${which}"]`)!
+				.getBoundingClientRect().top - element.getBoundingClientRect().top,
+		id,
+	);
+}
+
 async function say(page: Page, text: string) {
 	let input = chatInput(chatOf(page));
 	await input.fill(text);
@@ -61,18 +82,20 @@ test("a transcript follows a reader at the bottom to a new message and leaves on
 	await expect(chatOf(ana).getByText("First thing ben adds.")).toBeVisible();
 	await expect.poll(() => gap(scroller)).toBeLessThanOrEqual(2);
 
-	// Scrolled up: it arrives, and the reader is not moved. The rows the scroll brings near are drawn
-	// in the frames after it, and the browser keeps the reader's place as they take their height,
-	// which moves `scrollTop`; where they read is taken once those frames are past.
+	// Scrolled up: it arrives, and the reader is not moved. What is checked is what they read: the
+	// message at the top of the pane stays where it is. (The rows the scroll brings near are drawn in
+	// the frames after it, and the browser keeps the reader's place as they take their height, which
+	// moves `scrollTop` but not what they read.)
 	await scroller.evaluate(element => element.scrollTop -= 400);
-	await scroller.evaluate(() =>
-		new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
-	);
-	let reading = await scroller.evaluate(element => element.scrollTop);
+	let reading = await reader(scroller);
 	await say(ben, "Second thing ben adds.");
 	await expect(chatOf(ana).getByText("Second thing ben adds.")).toBeAttached();
 	await ana.waitForTimeout(300);
-	expect(await scroller.evaluate(element => element.scrollTop)).toBe(reading);
+	// Within a pixel: the browser keeps the place by moving the scroll offset, in whole pixels.
+	expect(
+		Math.abs(await placeOf(scroller, reading.id) - reading.top),
+		`${reading.id} stays where the reader had it`,
+	).toBeLessThanOrEqual(1);
 	expect(await gap(scroller)).toBeGreaterThan(300);
 
 	// Their own message always comes into view, wherever they had scrolled.

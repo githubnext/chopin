@@ -3,9 +3,9 @@
  * on each row), and a person sees nothing of it: the reader on the newest line stays on it while
  * the older rows mount and while a reply streams in, a reader scrolled up keeps their place while the
  * rows above them are drawn for the first time, find in page reaches words in a row the browser
- * never drew, and a jump to such a row, as a source link makes, lands on it and stays. That a row's
- * shade, toolbar and hit area are whole under the containment this brings is
- * `chat-row-edges.e2e.ts`, `chat-hover-contrast.e2e.ts` and `message-actions.e2e.ts`.
+ * never drew, and a scroll to such a row lands on it and stays. That a row's shade, toolbar and hit
+ * area are whole under the containment this brings is `chat-row-edges.e2e.ts`,
+ * `chat-hover-contrast.e2e.ts` and `message-actions.e2e.ts`.
  */
 
 import { expect, test } from "./room";
@@ -202,13 +202,14 @@ test("find in page reaches words in a row the browser never drew, and draws it",
 	await expect.poll(() => drawn(first)).toBe(true);
 });
 
-test("a jump to a row never drawn, as a source link makes, lands on it and keeps it in view", async ({ join, page, seed }) => {
+test("a row never drawn, scrolled to the middle of the pane, lands there and stays, and its toolbar and menu work", async ({ join, page, seed }) => {
 	await seed("# Far rows\n", { transcript: transcript() });
 	await opened(page, join);
 	let target = message(page, 40);
 	expect(await drawn(target)).toBe(false);
 
-	// What the transcript does for a source link (`Transcript`'s source effect).
+	// The scroll a source link ends in (`Transcript`'s source effect; the whole path, from a decision's
+	// evidence, is `decision-evidence.e2e.ts`).
 	await target.evaluate(element => element.scrollIntoView({ block: "center", inline: "nearest" }));
 	await settle(page);
 	await expect(target).toBeInViewport();

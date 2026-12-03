@@ -233,14 +233,15 @@ function pitches(scroller: Locator): Promise<string[]> {
 			avatars: avatar.left + avatar.width / 2,
 			text: first.left + 4,
 		};
-		// Below what runs under a phone's top bar. The two pixels either side of a boundary are either
-		// row's: a row's hit area is snapped to whole pixels, and a row the browser contains (each row,
-		// `content-visibility: auto`) from its own offset, which can put a boundary a pixel and a bit
-		// from where its fraction lies.
+		// Below what runs under a phone's top bar; the pixel either side of a boundary is either row's.
+		// A row the browser contains (each row, `content-visibility: auto`) has its hit area snapped from
+		// its own offset, which can put a boundary a pixel and a bit from where its fraction lies, so the
+		// pixel next to that one may also be the neighbour's: never no message's.
 		let from = frame.top + (Number.parseFloat(getComputedStyle(view).scrollPaddingTop) || 0);
 		for (let [line, x] of Object.entries(lines)) {
 			for (let y = Math.ceil(from) + 1; y < frame.bottom - 1; y++) {
-				let owner = owners.find(owner => y >= owner.top + 2 && y < owner.bottom - 2);
+				let index = owners.findIndex(owner => y >= owner.top + 1 && y < owner.bottom - 1);
+				let owner = owners[index];
 				if (!owner) continue;
 				let hit = document.elementFromPoint(x, y);
 				// What is drawn over the transcript (a resize grip at its edge, a bar over its top) is not
@@ -250,6 +251,12 @@ function pitches(scroller: Locator): Promise<string[]> {
 					?? hit.closest("[data-chat-head]")?.nextElementSibling as HTMLElement | null
 					?? undefined;
 				if (found && found !== owner.body && hit.closest("button")) continue;
+				let neighbour = y < owner.top + 2
+					? owners[index - 1]
+					: y >= owner.bottom - 2
+					? owners[index + 1]
+					: undefined;
+				if (found && found === neighbour?.body) continue;
 				if (found !== owner.body) {
 					wrong.push(
 						`at ${line} ${Math.round(y - frame.top)}px down the pointer finds ${

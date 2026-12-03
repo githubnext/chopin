@@ -27,12 +27,15 @@ export const DRAG_SKIP_SIZE = "--drag-skip-size";
 
 /**
  * The blocks worth leaving out: a document's tables and its code and diagram blocks, which are most
- * of its layout, and each row of Chat. A block is marked only when it is far from the window, so
- * the containment `content-visibility: auto` implies cannot clip anything the reader sees; one
- * that comes into view during the drag is drawn by the browser as it arrives. The document's prose
- * is cheap and is left as it is.
+ * of its layout, and Chat's rows that are not messages (notices, offer cards). Chat's message rows
+ * are always left out when far (`content-visibility: auto` in `chat/overlay-scrollbar.css`), drag or
+ * no drag. A block is marked only when it is far from the window, so the containment
+ * `content-visibility: auto` implies cannot clip anything the reader sees; one that comes into view
+ * during the drag is drawn by the browser as it arrives. The document's prose is cheap and is left as
+ * it is.
  */
-export const SKIPPABLE_BLOCKS = ".plan-content > :is(table, .planCode), [data-chat-stack] > *";
+export const SKIPPABLE_BLOCKS =
+	".plan-content > :is(table, .planCode), [data-chat-stack] > :not([data-chat-entry])";
 
 /** How far from the window a block may be and still be left alone, as a share of the window's height. */
 export const NEAR = 0.5;
