@@ -4,6 +4,7 @@ import {
 	displayText,
 	duration,
 	group,
+	rowsOf,
 	summarize,
 	toolGlyph,
 	toolKind,
@@ -448,6 +449,131 @@ describe("transcript groups", () => {
 			]);
 
 			expect(rowIds(groups)).toEqual([["pictured", "refused", "filed", "reacted"]]);
+		});
+
+		it("reads a block as Chat's Markdown draws it: definitions draw nothing, and code, tables, lists and images draw", () => {
+			let blocks = {
+				definition: "[foo]: https://example.com",
+				label: "[^1]: https://example.com",
+				"empty-reference": "[][b]\n\n[b]: https://example.com",
+				"blank-link": "[ ](https://example.com)",
+				fence: "```\n```",
+				"blank-fence": "```\n   \n```",
+				"blank-code": "` `",
+				table: "| |\n| - |",
+				image: "![](/) ",
+				"emoji-image": "![🎉](/)",
+				bullet: "-",
+				star: "* ",
+				task: "- [ ] []()",
+			};
+			let groups = group(
+				Object.entries(blocks).map(([id, text]) => entry(id, { kind: "agent" }, text)),
+			);
+
+			expect(rowIds(groups)).toEqual([[
+				"fence",
+				"blank-fence",
+				"blank-code",
+				"table",
+				"image",
+				"emoji-image",
+				"bullet",
+				"star",
+				"task",
+			]]);
+		});
+
+		it("decides that blank text draws nothing without reading it as Markdown", () => {
+			// Every step a turn files after its words is a blank entry, and grouping runs on each
+			// streamed delta, so blank text costs no more than words do.
+			let entries = (text: string) =>
+				Array.from({ length: 4_000 }, (_, index) => entry(`e${index}`, { kind: "agent" }, text));
+			let fastest = (text: string) => {
+				let rows = entries(text);
+				let best = Infinity;
+				for (let run = 0; run < 3; run++) {
+					let start = performance.now();
+					group(rows);
+					best = Math.min(best, performance.now() - start);
+				}
+				return best;
+			};
+			let words = fastest("words");
+			expect(fastest("")).toBeLessThan(words * 4 + 5);
+			expect(fastest(" \n\n")).toBeLessThan(words * 4 + 5);
+		});
+	});
+
+	describe("what points into the transcript", () => {
+		it("draws a thread's root, whatever its text, with the row its summary is on", () => {
+			let entries = [
+				entry("probe", { kind: "agent" }, "Probe the associated-future-type design."),
+				entry("root", { kind: "agent" }, "\n"),
+				entry("rule", { kind: "agent" }, "---"),
+			];
+
+			expect(rowIds(group(entries, undefined, [], undefined, [], {
+				threads: new Set(["root", "rule"]),
+			}))).toEqual([["probe", "root", "rule"]]);
+			expect(rowIds(group(entries))).toEqual([["probe"]]);
+		});
+
+		it("draws a row of no words by the reactions this browser shows on it, pending ones included", () => {
+			let entries = [
+				entry("probe", { kind: "agent" }, "Probe the associated-future-type design."),
+				{
+					...entry("taken-back", { kind: "agent" }, ""),
+					reactions: [{ emoji: "✅", handles: ["ana"] }],
+				},
+				entry("reacting", { kind: "agent" }, ""),
+			];
+
+			expect(rowIds(group(entries, undefined, [], undefined, [], {
+				reactions: new Map([["taken-back", false], ["reacting", true]]),
+			}))).toEqual([["probe", "reacting"]]);
+		});
+
+		it("finds the row each entry is drawn at: its own, or the nearest drawn one before it", () => {
+			let entries = [
+				entry("blank-first", { kind: "agent" }, ""),
+				entry("prompt", { kind: "member", handle: "ana" }, "@chopin probe it"),
+				{ ...entry("first-read", { kind: "agent" }, ""), tools: read("read-1") },
+				entry("probe", { kind: "agent" }, "Probe the associated-future-type design."),
+				{ ...entry("second-read", { kind: "agent" }, ""), tools: read("read-2") },
+				entry("rule", { kind: "agent" }, "---"),
+				entry("joined", { kind: "system" }, "@sam joined"),
+			];
+			let completed = [{
+				turnId: "turn-1",
+				entryOffset: 2,
+				endOffset: 6,
+				anchorId: "first-read",
+			}];
+			let rows = rowsOf(entries, group(entries, undefined, completed));
+
+			expect(Object.fromEntries(rows)).toEqual({
+				"blank-first": null,
+				prompt: "prompt",
+				"first-read": "first-read",
+				probe: "probe",
+				"second-read": "probe",
+				rule: "probe",
+				joined: "probe",
+			});
+		});
+
+		it("draws a turn's work on the entry that holds its tools, not on a blank or ruled block before it", () => {
+			let entries = [
+				entry("prompt", { kind: "member", handle: "ana" }, "@chopin probe it"),
+				{ ...entry("blank", { kind: "agent" }, "\n"), streaming: true },
+				{ ...entry("rule", { kind: "agent" }, "---"), ts: 1_700_000_001 },
+				{ ...entry("first-read", { kind: "agent" }, ""), tools: read("read-1") },
+			];
+			let groups = group(entries, working());
+
+			expect(rowIds(groups)).toEqual([["prompt"], ["first-read"]]);
+			expect(groups[1]).toMatchObject({ messages: [{ id: "first-read", working: true }] });
 		});
 	});
 

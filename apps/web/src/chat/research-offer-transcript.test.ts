@@ -134,6 +134,18 @@ test("the speaker's messages after an offer card continue without a repeated hea
 	expect(markup.match(/>ana<\/span>/g)).toHaveLength(1);
 });
 
+test("an offer whose message draws no row follows the row that message is drawn at", () => {
+	let [offer] = offerState("offered").researchOffers!;
+	let groups = researchTranscript(
+		[{ kind: "messages", author: { kind: "member", handle: "ana" }, messages }],
+		[{ ...offer!, source: { ...offer!.source, messageId: "blank" } }],
+		new Map([["source-1", "source-1"], ["source-2", "source-2"], ["blank", "source-2"]]),
+	);
+
+	expect(groups.map(item => item.kind === "messages" ? item.messages.map(m => m.id) : item.kind))
+		.toEqual([["source-1", "source-2"], "research"]);
+});
+
 test("a ready request linked from a visible offer card announces itself only on the card", () => {
 	let path = "/documents/octo-org/score/parent/children/vps-costs";
 	let render = (slug: string) =>

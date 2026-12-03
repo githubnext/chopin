@@ -10,7 +10,7 @@ import {
 	useRef,
 	useState,
 } from "react";
-import { defaultUrlTransform } from "react-markdown";
+import Markdown, { defaultUrlTransform } from "react-markdown";
 import { useLinkHref } from "@chopin/editor";
 import { CheckIcon, CopyIcon, WarningIcon } from "@chopin/icons";
 
@@ -378,6 +378,63 @@ function useSame<T>(value: T): T {
 }
 
 /**
+ * How a message's Markdown is read: its plugins, the elements it may draw, anything else unwrapped,
+ * and its images' addresses. `MessageMarkdownText` draws with these, and `drawsMarkdown` reads with
+ * them. A message being written here also reads `streamed`'s plugin first, which changes nothing it
+ * draws, and parts cut from it read no references, which they never hold.
+ */
+function messageOptions(
+	gfm: ReturnType<typeof messageGfmRemarkPlugin>,
+	references: ReferenceRenderModel | undefined,
+	logins: ReadonlySet<string>,
+	streamed?: StreamedBlocks,
+) {
+	return {
+		allowedElements: MESSAGE_ELEMENTS,
+		remarkPlugins: [
+			...(streamed ? [streamed.plugin] : []),
+			noHtmlRemarkPlugin,
+			...(gfm ? [gfm] : []),
+			...(references ? [[referenceRemarkPlugin, references]] : []),
+			[mentionRemarkPlugin, logins],
+			orderedRunsRemarkPlugin,
+			imagesOutOfLinksRemarkPlugin,
+			imageGalleriesRemarkPlugin,
+			imageBlocksRemarkPlugin,
+			emojiRemarkPlugin,
+		] as MarkdownTextProps["remarkPlugins"],
+		unwrapDisallowed: true,
+		urlTransform: imageUrl,
+	};
+}
+
+/** What a message draws something of when it holds nothing: a picture, a box, a pill or a mark. */
+const DRAWN_EMPTY = new Set(["code", "img", "input", "li", "pre", "table"]);
+
+const NO_LOGINS: ReadonlySet<string> = new Set();
+
+/**
+ * Whether a message's Markdown draws anything, read as `MessageMarkdownText` reads it whole. A rule
+ * (`---`), a definition, an empty heading or link, or marks around nothing draw nothing; a code
+ * block, inline code, a table, a list item or a picture draws something even when it holds no
+ * words. A message drawn in parts as it streams draws what it draws whole (`streamed-blocks.ts`).
+ */
+export function drawsMarkdown(source: string): boolean {
+	let model = referenceRenderModel(source);
+	let options = messageOptions(messageGfmRemarkPlugin(model.source), model, NO_LOGINS);
+	return shown(Markdown({ ...options, children: model.source }));
+}
+
+function shown(node: ReactNode): boolean {
+	if (typeof node === "string") return !!node.trim();
+	if (typeof node === "number") return true;
+	if (Array.isArray(node)) return node.some(shown);
+	if (!isValidElement<{ children?: ReactNode }>(node)) return false;
+	return (typeof node.type === "string" && DRAWN_EMPTY.has(node.type))
+		|| shown(node.props.children);
+}
+
+/**
  * A message's Markdown. `streamed` holds the parts of a message being written here
  * (`streamed-blocks.ts`): with it, each new piece of text parses only the block being written.
  */
@@ -401,23 +458,15 @@ export function MessageMarkdownText(
 	// Every part reads the same plugins, so a part drawn before is not parsed again. Parts that are
 	// cut have no references to draw.
 	let referenced = cut ? undefined : model;
-	let remarkPlugins = useMemo(() => [
-		...(streamed ? [streamed.plugin] : []),
-		noHtmlRemarkPlugin,
-		...(gfm ? [gfm] : []),
-		...(referenced ? [[referenceRemarkPlugin, referenced]] : []),
-		[mentionRemarkPlugin, logins],
-		orderedRunsRemarkPlugin,
-		imagesOutOfLinksRemarkPlugin,
-		imageGalleriesRemarkPlugin,
-		imageBlocksRemarkPlugin,
-		emojiRemarkPlugin,
-	], [streamed, gfm, referenced, logins]);
+	let options = useMemo(
+		() => messageOptions(gfm, referenced, logins, streamed),
+		[streamed, gfm, referenced, logins],
+	);
 	let host = useImageHost();
 	let body = (
 		<References.Provider value={model.references}>
 			<MarkdownText
-				allowedElements={MESSAGE_ELEMENTS}
+				allowedElements={options.allowedElements}
 				className={["chat-markdown", className].filter(Boolean).join(" ")}
 				components={MESSAGE_COMPONENTS}
 				containerProps={{
@@ -435,11 +484,11 @@ export function MessageMarkdownText(
 					: undefined}
 				defer={false}
 				parts={parts}
-				remarkPlugins={remarkPlugins as MarkdownTextProps["remarkPlugins"]}
+				remarkPlugins={options.remarkPlugins}
 				status={streaming ? "running" : "complete"}
 				text={model.source}
-				unwrapDisallowed
-				urlTransform={imageUrl}
+				unwrapDisallowed={options.unwrapDisallowed}
+				urlTransform={options.urlTransform}
 			/>
 		</References.Provider>
 	);

@@ -1,10 +1,10 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
 import { rememberAvatars } from "@chopin/editor/people";
 import { markdownClass } from "./assistant-ui/markdown-classes.test-fixtures";
-import { systemParts, Transcript } from "./transcript";
+import { systemParts, ThreadRoot, Transcript } from "./transcript";
 import { childDocumentPath } from "@chopin/protocol/document-url";
 import {
 	answerArtifact,
@@ -341,4 +341,137 @@ test("a build's line links its pull requests and nothing else", () => {
 	} as never));
 	expect(markup).toContain(`href="${url}"`);
 	expect(markup).toContain(">#12</a> for “A”.");
+});
+
+function read(id: string): Chat.Activity[] {
+	return [{ id, name: "read_plan", status: "done" }];
+}
+
+function compaction(id: string, afterEntryId: string): Chat.CompactionRecord {
+	return {
+		id,
+		afterEntryId,
+		summary: "Earlier work.",
+		messagesSummarized: 3,
+		trigger: "auto",
+		ts: 1_700_000_010,
+	};
+}
+
+describe("what points at an entry that draws no row", () => {
+	let agent = { kind: "agent" as const };
+
+	test("a compaction after it is drawn after the row before it, while the turn runs, after it, and on reload", () => {
+		let entries: Chat.Entry[] = [
+			{
+				id: "prompt",
+				author: { kind: "member", handle: "ana" },
+				text: "@chopin probe it",
+				ts: 1_700_000_000,
+				to: "planner",
+			},
+			{ id: "first-read", author: agent, text: "", ts: 1_700_000_001, tools: read("read-1") },
+			{
+				id: "probe",
+				author: agent,
+				text: "Probe the associated-future-type design.",
+				ts: 1_700_000_002,
+			},
+			{ id: "second-read", author: agent, text: "", ts: 1_700_000_003, tools: read("read-2") },
+			{ id: "rule", author: agent, text: "---", ts: 1_700_000_004 },
+		];
+		let compactions = [compaction("after-read", "second-read"), compaction("after-rule", "rule")];
+		let draw = (turn: Partial<Parameters<typeof Transcript>[0]>) =>
+			renderToStaticMarkup(
+				createElement(Transcript, { active: true, compactions, entries, handle: "ana", ...turn }),
+			);
+		let span = { entryOffset: 1, endOffset: entries.length, anchorId: "first-read" };
+
+		for (
+			let markup of [
+				draw({ working: { id: "turn-1", started: 1_700_000_001, ...span } }),
+				draw({ completedWork: [{ turnId: "turn-1", ...span }] }),
+				draw({}),
+			]
+		) {
+			let probe = markup.indexOf("Probe the associated-future-type design.");
+			expect(probe).toBeGreaterThan(-1);
+			expect(markup.indexOf('data-chat-compaction="after-read"')).toBeGreaterThan(probe);
+			expect(markup.indexOf('data-chat-compaction="after-rule"')).toBeGreaterThan(probe);
+		}
+	});
+
+	test("a thread rooted on it keeps its row, with the thread's summary, in Chat and in the thread's panel", () => {
+		let root: Chat.Entry = { id: "root", author: agent, text: "\n", ts: 1_700_000_001 };
+		let entries: Chat.Entry[] = [
+			{
+				id: "prompt",
+				author: { kind: "member", handle: "ana" },
+				text: "@chopin probe it",
+				ts: 1_700_000_000,
+				to: "planner",
+			},
+			root,
+			{ id: "first-read", author: agent, text: "", ts: 1_700_000_002, tools: read("read-1") },
+		];
+		let chat = renderToStaticMarkup(createElement(Transcript, {
+			active: true,
+			entries,
+			handle: "ana",
+			threads: {
+				summaries: {
+					root: {
+						rootId: "root",
+						replyCount: 2,
+						participants: [agent],
+						lastReplyTs: 1_700_000_020,
+						forkedAt: 1_700_000_001,
+					},
+				},
+				canStart: true,
+				onOpen: () => {},
+			},
+		}));
+		let panel = renderToStaticMarkup(createElement(ThreadRoot, {
+			entry: root,
+			handle: "ana",
+			intents: [],
+			onReact: () => {},
+			room: "room",
+		}));
+
+		expect(chat).toContain('data-chat-message-id="root"');
+		expect(chat).toContain('data-thread-summary="root"');
+		expect(panel).toContain('data-chat-message-id="root"');
+	});
+
+	test("reactions it holds keep its row as this browser shows them, its own pending ones counted", () => {
+		let entries: Chat.Entry[] = [
+			{ id: "probe", author: agent, text: "Probe the design.", ts: 1_700_000_000 },
+			{
+				id: "taken-back",
+				author: agent,
+				text: "",
+				ts: 1_700_000_001,
+				reactions: [{ emoji: "\u2705", handles: ["ana"] }],
+			},
+			{ id: "reacting", author: agent, text: "", ts: 1_700_000_002 },
+			{ id: "refused", author: agent, text: "", ts: 1_700_000_003 },
+		];
+		let markup = renderToStaticMarkup(createElement(Transcript, {
+			active: true,
+			entries,
+			handle: "ana",
+			onReact: () => {},
+			reactionIntents: [
+				{ id: "taken-back", emoji: "\u2705", on: false },
+				{ id: "reacting", emoji: "\u2753", on: true },
+				{ id: "refused", emoji: "\u{1F44E}", on: true, refused: "Too many reactions." },
+			],
+		}));
+
+		expect(markup).not.toContain('data-chat-message-id="taken-back"');
+		expect(markup).toContain('data-chat-message-id="reacting"');
+		expect(markup).toContain('data-chat-message-id="refused"');
+	});
 });

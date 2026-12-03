@@ -1,4 +1,5 @@
 import { placeOf, readsAfter } from "./chronology";
+import { canAnchor } from "./model";
 import { withReactions } from "./reactions";
 
 import type { Chat } from "@chopin/protocol";
@@ -120,10 +121,7 @@ export function shownWork(completed: CompletedWork[], settled?: CompletedWork): 
 export let initialTranscript: TranscriptState = { entries: [], completedWork: [] };
 
 function anchor(entries: Chat.Entry[], turn: Chat.Turn): string | undefined {
-	return entries.slice(turn.entryOffset).find(entry =>
-		entry.author.kind === "agent"
-		&& (!!entry.tools?.length || !!entry.text.trim() || !!entry.streaming)
-	)?.id;
+	return entries.slice(turn.entryOffset).find(canAnchor)?.id;
 }
 
 function withAnchor(state: TranscriptState): TranscriptState {

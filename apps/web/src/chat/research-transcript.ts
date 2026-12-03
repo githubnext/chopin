@@ -7,15 +7,20 @@ export type ResearchTranscriptItem = (Group & { continued?: boolean }) | {
 	offer: ConversationPlan.ResearchOffer;
 };
 
-/** Keep offer keys at one React parent while positioning them after their latest source. */
+/**
+ * Keep offer keys at one React parent while positioning them after their latest source, at the row
+ * that message is drawn at (`rowsOf`).
+ */
 export function researchTranscript(
 	groups: Group[],
 	offers: readonly ConversationPlan.ResearchOffer[],
+	rows?: ReadonlyMap<string, string | null>,
 ): ResearchTranscriptItem[] {
 	let byMessage = new Map<string, ConversationPlan.ResearchOffer[]>();
 	for (let offer of offers) {
 		if (offer.workflow && !offer.workflow.published) continue;
-		let id = offer.workflow?.placementMessageId ?? offer.source.messageId;
+		let placed = offer.workflow?.placementMessageId ?? offer.source.messageId;
+		let id = rows?.get(placed) ?? placed;
 		byMessage.set(id, [...byMessage.get(id) ?? [], offer]);
 	}
 	let items: ResearchTranscriptItem[] = [];
