@@ -51,7 +51,11 @@ launch goes through.
   makes the launch's job. The job's memory limit is the launch's memory, and a hard cap on CPU holds
   it to its processors' share of the machine: 2 of 16 processors is 12.5% of the machine's time,
   however many threads the launch runs. A program that asks for more memory than the job has left
-  gets an out-of-memory error, and the rest of the launch runs on.
+  gets an out-of-memory error, and the rest of the launch runs on. The job also holds at most 1,024
+  processes at once: a browser with eight pages beside sixteen parallel jobs peaked at 46, and a
+  program that starts processes without end is stopped there. An administrator can set another
+  number, from 16 to 65,536, as the DWORD `JobProcessLimit` under
+  `HKLM\SOFTWARE\Chopin\SessionHelper`.
   - **Every process of the session is in the job.** `chopin` starts each of the launch's programs
     through the helper's own program, `chopin-session-helper launch`, which joins the job before it
     starts the program. So the program, and everything it starts, is in the job from its first

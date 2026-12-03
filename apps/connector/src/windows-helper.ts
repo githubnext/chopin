@@ -79,7 +79,7 @@ export class HelperRefused extends Error {
 /**
  * What an attach gave a launch's session: its network's compartment, and, where it was given a
  * share, the job that holds every process of the session to it, which each program of the launch
- * joins by being started through `launcher` (`<launcher> launch <job> -- <program> ...`).
+ * joins by being started through `launcher` (`<launcher> launch <job>`, its words in `CHOPIN_LAUNCH`).
  */
 export type Attached = { compartment: number; job?: { name: string; launcher: string } };
 

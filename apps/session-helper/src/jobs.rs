@@ -149,20 +149,41 @@ pub fn launch_words(value: &str) -> Option<Vec<String>> {
 	words.first().is_some_and(|program| !program.is_empty()).then_some(words)
 }
 
-/// Where `program` is, as a launch's session finds it: a path as it is; a name on `path` (the
-/// session's `Path`), in its folders in order, as it is if it has an extension, else with each of
-/// `pathext`'s, as cmd.exe finds an npm `.cmd` shim. Never in the working directory, which a
-/// repository fills: a launch's programs are its tools'. `exists` says whether a file is there.
+/// The extensions of the programs Windows starts: what `PATHEXT` may add, whatever else it names.
+pub const RUNNABLE: [&str; 4] = [".COM", ".EXE", ".BAT", ".CMD"];
+
+/// Whether `path` is absolute: from a drive's root (`C:\\`) or a share (`\\\\server\\share`), never
+/// from the working directory or a drive's.
+fn absolute(path: &str) -> bool {
+	let bytes = path.as_bytes();
+	path.starts_with("\\\\")
+		|| (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/'))
+}
+
+/// Whether `name` ends in one of `RUNNABLE`'s extensions.
+fn runnable(name: &str) -> bool {
+	RUNNABLE.iter().any(|ext| name.len() > ext.len() && name[name.len() - ext.len()..].eq_ignore_ascii_case(ext))
+}
+
+/// Where `program` is, as a launch's session finds it: an absolute path as it is; a name on `path`
+/// (the session's `Path`), in its folders in order; as it is where it ends in a runnable extension,
+/// else with each of `pathext`'s runnable ones (`RUNNABLE`), as cmd.exe finds an npm `.cmd` shim.
+/// Never in the working directory, which a repository fills: a relative path, and a folder of `path`
+/// that isn't absolute, are passed over. `exists` says whether a file is there.
 pub fn resolve(program: &str, path: &str, pathext: &str, exists: impl Fn(&str) -> bool) -> Option<String> {
-	let has_extension = program.rsplit(['\\', '/']).next().is_some_and(|name| name.contains('.'));
-	let extensions: Vec<&str> =
-		if has_extension { vec![""] } else { pathext.split(';').filter(|ext| ext.starts_with('.')).collect() };
+	let mut extensions: Vec<&str> = if runnable(program) { vec![""] } else { Vec::new() };
+	extensions
+		.extend(pathext.split(';').map(str::trim).filter(|ext| RUNNABLE.iter().any(|r| r.eq_ignore_ascii_case(ext))));
 	let candidates = |base: String| extensions.iter().map(move |ext| format!("{base}{ext}"));
 	if program.contains(['\\', '/', ':']) {
+		if !absolute(program) {
+			return None;
+		}
 		return candidates(program.to_string()).find(|candidate| exists(candidate));
 	}
 	path.split(';')
-		.filter(|folder| !folder.is_empty())
+		.map(|folder| folder.trim().trim_matches('"'))
+		.filter(|folder| absolute(folder))
 		.flat_map(|folder| candidates(format!("{}\\{program}", folder.trim_end_matches(['\\', '/']))))
 		.find(|candidate| exists(candidate))
 }
@@ -277,21 +298,39 @@ mod tests {
 
 	#[test]
 	fn a_launchs_program_is_found_on_its_path_as_cmd_finds_it_and_never_in_its_folder() {
-		let there =
-			["C:\\tools\\a\\node.exe", "C:\\tools\\b\\atomic.cmd", "C:\\tools\\b\\node.exe", "C:\\x y\\run.bat"];
+		let there = [
+			"C:\\tools\\a\\node.exe",
+			"C:\\tools\\b\\atomic.cmd",
+			"C:\\tools\\b\\node.exe",
+			"C:\\x y\\run.bat",
+			"C:\\tools\\b\\python3.12.exe",
+			"C:\\tools\\b\\notes.txt",
+			"C:\\tools\\b\\evil.vbs",
+			"bin\\tool.exe",
+			".\\tool.exe",
+		];
 		let exists = |path: &str| there.iter().any(|t| t.eq_ignore_ascii_case(path));
-		let path = "C:\\tools\\a;;C:\\tools\\b\\;C:\\x y";
-		let pathext = ".COM;.EXE;.BAT;.CMD";
+		let path = "C:\\tools\\a;;.;bin;C:\\tools\\b\\;\"C:\\x y\"";
+		let pathext = ".COM;.EXE;.BAT;.CMD;.VBS;.\\..\\evil.exe";
 		let found = |program: &str| resolve(program, path, pathext, exists);
-		// The first folder that has it, with the first extension that fits.
+		// The first folder that has it, with the first runnable extension that fits; a quoted folder too.
 		assert_eq!(found("node").as_deref(), Some("C:\\tools\\a\\node.EXE"));
 		assert_eq!(found("atomic").as_deref(), Some("C:\\tools\\b\\atomic.CMD"));
 		assert_eq!(found("node.exe").as_deref(), Some("C:\\tools\\a\\node.exe"));
 		assert_eq!(found("run").as_deref(), Some("C:\\x y\\run.BAT"));
-		// A path is taken as it is.
+		// A name with a dot in it that isn't a runnable extension gets one.
+		assert_eq!(found("python3.12").as_deref(), Some("C:\\tools\\b\\python3.12.EXE"));
+		// Never a file Windows wouldn't start, whatever PATHEXT says.
+		assert_eq!(found("notes.txt"), None);
+		assert_eq!(found("evil"), None);
+		// An absolute path is taken as it is; a relative one, the working directory's, never.
 		assert_eq!(found("C:\\tools\\b\\node.exe").as_deref(), Some("C:\\tools\\b\\node.exe"));
 		assert_eq!(found("C:\\tools\\b\\atomic").as_deref(), Some("C:\\tools\\b\\atomic.CMD"));
-		// Not on the path: not found, never looked for in the working directory.
+		for relative in ["bin\\tool", ".\\tool", "bin\\tool.exe", "C:tool.exe"] {
+			assert_eq!(found(relative), None, "{relative}");
+		}
+		// Not on the path's absolute folders: not found, never looked for in the working directory.
+		assert_eq!(found("tool"), None);
 		assert_eq!(found("git"), None);
 		assert_eq!(resolve("node", "", pathext, |_| true), None);
 	}

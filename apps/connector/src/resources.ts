@@ -73,6 +73,8 @@ export type PoolCap = {
 	cpu: boolean;
 	/** How a launch's `nvx` joins the pool, where it does so itself. */
 	join?: PoolJoin;
+	/** Stops what it does in the background, where it does anything: as chopin stops. */
+	close?(): void;
 };
 
 /** Why nothing holds the machine's agents together, and, for a person, what went wrong. */
@@ -605,13 +607,18 @@ export const POOL_EVERY_MS = 2_000;
  * pass them together (`apps/session-helper/src/jobs.rs`). `set` tells the helper the limits, and
  * they are told it again every `everyMs`, so a helper that started again knows them; what the
  * launches use is what their jobs commit, as the helper last said. `set` throws, after telling it,
- * where the helper refused the last time it was told.
+ * where the helper refused the last time it was told; `failed` hears it at once, each time the
+ * helper refuses after it had answered.
  */
 export function windowsCap(
 	appId: string,
-	helper: Pick<SessionHelper, "pool"> = sessionHelper(),
-	everyMs = POOL_EVERY_MS,
+	options: {
+		helper?: Pick<SessionHelper, "pool">;
+		everyMs?: number;
+		failed?: (error: unknown) => void;
+	} = {},
 ): PoolCap {
+	let helper = options.helper ?? sessionHelper();
 	let wanted: { appId: string; memoryMib: number; cpus?: number } | undefined;
 	let used: number | undefined;
 	let failure: unknown;
@@ -631,6 +638,7 @@ export function windowsCap(
 					used = (await helper.pool(wanted)).memoryUsed;
 					failure = undefined;
 				} catch (error) {
+					if (failure === undefined) options.failed?.(error);
 					used = undefined;
 					failure = error;
 				}
@@ -638,7 +646,7 @@ export function windowsCap(
 			telling = undefined;
 		})();
 	};
-	let timer = setInterval(tell, everyMs);
+	let timer = setInterval(tell, options.everyMs ?? POOL_EVERY_MS);
 	timer.unref?.();
 	return {
 		set(memoryBytes, cpus) {
@@ -653,6 +661,7 @@ export function windowsCap(
 		},
 		used: () => used,
 		cpu: true,
+		close: () => clearInterval(timer),
 	};
 }
 
@@ -664,9 +673,12 @@ export function windowsCap(
 export function machineCap(
 	service: boolean,
 	appId: string,
-	platform: NodeJS.Platform = process.platform,
+	options: { platform?: NodeJS.Platform; failed?: (error: unknown) => void } = {},
 ): PoolCap | NoCap {
+	let platform = options.platform ?? process.platform;
 	if (platform === "linux") return cgroupCap({ service });
-	if (platform === "win32") return windowsCap(appId);
+	if (platform === "win32") {
+		return windowsCap(appId, options.failed ? { failed: options.failed } : {});
+	}
 	return { reason: "unsupported-os" };
 }

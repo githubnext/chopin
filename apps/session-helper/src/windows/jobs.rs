@@ -3,38 +3,42 @@
 
 use std::collections::HashMap;
 use std::mem::size_of;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use windows::core::{BOOL, HSTRING, PWSTR};
+use windows::core::{w, BOOL, HSTRING, PWSTR};
 use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows::Win32::Foundation::{
-	CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE, HLOCAL, NTSTATUS, OBJ_CASE_INSENSITIVE, OBJ_PERMANENT,
-	STATUS_OBJECT_NAME_COLLISION, UNICODE_STRING, WAIT_OBJECT_0,
+	CloseHandle, GetLastError, LocalFree, ERROR_NOT_ALL_ASSIGNED, ERROR_SUCCESS, HANDLE, HLOCAL, NTSTATUS,
+	OBJ_CASE_INSENSITIVE, OBJ_PERMANENT, STATUS_OBJECT_NAME_COLLISION, UNICODE_STRING, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Authorization::{
 	ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
 };
 use windows::Win32::Security::{
-	GetTokenInformation, TokenSessionId, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY,
+	AdjustTokenPrivileges, GetTokenInformation, LookupPrivilegeValueW, TokenSessionId, LUID_AND_ATTRIBUTES,
+	OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES,
+	TOKEN_PRIVILEGES, TOKEN_PRIVILEGES_ATTRIBUTES, TOKEN_QUERY,
 };
 use windows::Win32::System::JobObjects::{
 	AssignProcessToJobObject, IsProcessInJob, JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation,
 	OpenJobObjectW, QueryInformationJobObject, SetInformationJobObject, JOBOBJECTINFOCLASS,
 	JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
-	JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT_JOB_MEMORY,
+	JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_JOB_MEMORY,
 };
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD};
 use windows::Win32::System::RemoteDesktop::{WTSEnumerateProcessesW, WTSFreeMemory, WTS_PROCESS_INFOW};
 use windows::Win32::System::Threading::{
-	GetCurrentProcess, OpenProcess, OpenProcessToken, TerminateProcess, WaitForSingleObject,
-	PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+	GetCurrentProcess, GetCurrentThread, OpenProcess, OpenProcessToken, OpenThreadToken, TerminateProcess,
+	WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 
 windows::core::link!("ntdll.dll" "system" fn NtCreateJobObject(job: *mut HANDLE, access: u32, attributes: *const OBJECT_ATTRIBUTES) -> NTSTATUS);
 windows::core::link!("ntdll.dll" "system" fn NtMakeTemporaryObject(handle: HANDLE) -> NTSTATUS);
 
 use super::sid::{sid_string, token_user};
+use super::STATE_KEY;
 use crate::helper::JobTarget;
-use crate::jobs::{is_job_name, launch_words, resolve, sweep, Job, Limits, Sweep, LAUNCH_ENV};
+use crate::jobs::{is_job_name, launch_words, resolve, sweep, Job, Limits, Sweep, FULL_RATE, LAUNCH_ENV};
 
 /// `JOB_OBJECT_ASSIGN_PROCESS`, `JOB_OBJECT_QUERY` and `READ_CONTROL`: all a launch's account may do
 /// to its job, join it, read it, and read its owner and access.
@@ -57,8 +61,10 @@ struct MemoryUsage {
 }
 
 struct Owned(HANDLE);
-// A job handle is a kernel handle, used from the watcher and the pipe's threads under `Jobs`' lock.
+// A job handle is a kernel handle, which Windows lets any thread use at once: the watcher's sweep and
+// the pipe's threads share them.
 unsafe impl Send for Owned {}
+unsafe impl Sync for Owned {}
 impl Drop for Owned {
 	fn drop(&mut self) {
 		if !self.0.is_invalid() {
@@ -88,12 +94,71 @@ fn error(what: &str, err: windows::core::Error) -> String {
 	format!("Windows wouldn't {what}: {err}")
 }
 
-/// Holds `job` to `limits`: the memory its processes may commit together, and a hard cap on the CPU
-/// they use together. Nothing else: no process may leave it (no breakaway), and letting go of it
-/// ends nothing (no kill on close).
-fn hold(job: HANDLE, limits: Limits) -> Result<(), String> {
+/// The most processes a launch's job holds at once, unless the machine's administrator set another
+/// (`JobProcessLimit` under the helper's key): far more than a build or a browser runs, measured, and
+/// few enough that a program starting processes without end can't exhaust the machine.
+pub const PROCESSES: u32 = 1024;
+
+/// The most processes a launch's job holds at once on this machine (`PROCESSES`).
+pub fn process_limit() -> u32 {
+	let mut limit = 0u32;
+	let mut size = size_of::<u32>() as u32;
+	let read = unsafe {
+		RegGetValueW(
+			HKEY_LOCAL_MACHINE,
+			&HSTRING::from(STATE_KEY),
+			w!("JobProcessLimit"),
+			RRF_RT_REG_DWORD,
+			None,
+			Some((&mut limit as *mut u32).cast()),
+			Some(&mut size),
+		)
+	};
+	if read == ERROR_SUCCESS && (16..=65_536).contains(&limit) {
+		limit
+	} else {
+		PROCESSES
+	}
+}
+
+/// Turns `SeCreatePermanentPrivilege`, which a job's permanent name needs, on or off: in the token
+/// this thread acts with, the one it impersonates or the process's.
+fn permanent_privilege(on: bool) -> Result<(), String> {
+	let mut token = HANDLE::default();
+	unsafe {
+		if OpenThreadToken(GetCurrentThread(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, true, &mut token).is_err() {
+			OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token)
+				.map_err(|e| error("open the helper's token", e))?;
+		}
+		let token = Owned(token);
+		let mut privileges = TOKEN_PRIVILEGES { PrivilegeCount: 1, Privileges: [LUID_AND_ATTRIBUTES::default()] };
+		LookupPrivilegeValueW(None, w!("SeCreatePermanentPrivilege"), &mut privileges.Privileges[0].Luid)
+			.map_err(|e| error("find SeCreatePermanentPrivilege", e))?;
+		privileges.Privileges[0].Attributes = if on { SE_PRIVILEGE_ENABLED } else { TOKEN_PRIVILEGES_ATTRIBUTES(0) };
+		AdjustTokenPrivileges(token.0, false, Some(&privileges), 0, None, None)
+			.map_err(|e| error("change SeCreatePermanentPrivilege", e))?;
+		if on && GetLastError() == ERROR_NOT_ALL_ASSIGNED {
+			return Err("The helper doesn't hold SeCreatePermanentPrivilege, which LocalSystem does.".into());
+		}
+	}
+	Ok(())
+}
+
+/// Turns `SeCreatePermanentPrivilege` off in the helper's own token, as the service starts: it is on
+/// only for the moment a job is made (`Jobs::create`).
+pub fn drop_permanent_privilege() {
+	if let Err(err) = permanent_privilege(false) {
+		eprintln!("{err}");
+	}
+}
+
+/// Holds `job` to `limits`: the memory its processes may commit together, a hard cap on the CPU they
+/// use together, and at most `processes` of them at once. Nothing else: no process may leave it (no
+/// breakaway), and letting go of it ends nothing (no kill on close).
+fn hold(job: HANDLE, limits: Limits, processes: u32) -> Result<(), String> {
 	let mut extended = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-	extended.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_JOB_MEMORY;
+	extended.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_JOB_MEMORY | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+	extended.BasicLimitInformation.ActiveProcessLimit = processes;
 	extended.JobMemoryLimit = limits.memory as usize;
 	let mut rate = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
 		ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
@@ -116,6 +181,35 @@ fn hold(job: HANDLE, limits: Limits) -> Result<(), String> {
 		)
 		.map_err(|e| error("set a launch's CPU limit", e))
 	}
+}
+
+/// The limits `job` holds its processes to now.
+fn limits_of(job: HANDLE) -> Result<Limits, String> {
+	let mut extended = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+	let mut rate = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION::default();
+	unsafe {
+		QueryInformationJobObject(
+			Some(job),
+			JobObjectExtendedLimitInformation,
+			(&mut extended as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+			size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+			None,
+		)
+		.map_err(|e| error("read a launch's memory limit", e))?;
+		QueryInformationJobObject(
+			Some(job),
+			JobObjectCpuRateControlInformation,
+			(&mut rate as *mut JOBOBJECT_CPU_RATE_CONTROL_INFORMATION).cast(),
+			size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>() as u32,
+			None,
+		)
+		.map_err(|e| error("read a launch's CPU limit", e))?;
+	}
+	let capped = rate.ControlFlags.0 & JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP.0 != 0;
+	Ok(Limits {
+		memory: extended.JobMemoryLimit as u64,
+		rate: if capped { unsafe { rate.Anonymous.CpuRate } } else { FULL_RATE },
+	})
 }
 
 /// The SID that owns the kernel object `handle`.
@@ -142,16 +236,19 @@ fn owner_of(handle: HANDLE) -> Option<String> {
 	}
 }
 
-/// The jobs the helper holds, by name.
-pub struct Jobs(Mutex<HashMap<String, Owned>>);
+/// The jobs the helper holds, by name, and the most processes each holds at once.
+pub struct Jobs {
+	held: Mutex<HashMap<String, Arc<Owned>>>,
+	processes: u32,
+}
 
 impl Jobs {
-	pub fn new() -> Self {
-		Self(Mutex::new(HashMap::new()))
+	pub fn new(processes: u32) -> Self {
+		Self { held: Mutex::new(HashMap::new()), processes }
 	}
 
-	fn held(&self) -> std::sync::MutexGuard<'_, HashMap<String, Owned>> {
-		self.0.lock().unwrap_or_else(|e| e.into_inner())
+	fn held(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Owned>>> {
+		self.held.lock().unwrap_or_else(|e| e.into_inner())
 	}
 
 	/// Makes `job` for the account `sid`, held to `limits`. Its name is permanent: it stays with no
@@ -176,32 +273,43 @@ impl Jobs {
 			..Default::default()
 		};
 		let mut made = HANDLE::default();
-		// LocalSystem holds the privilege a permanent name needs (SeCreatePermanentPrivilege).
-		let status = unsafe { NtCreateJobObject(&mut made, ALL, &attributes) };
-		unsafe {
-			let _ = LocalFree(Some(HLOCAL(descriptor.0)));
-		}
+		// The privilege a permanent name needs, which LocalSystem holds, is on only while the job is
+		// made, under the lock, so no other thread acts with it on.
+		let status = {
+			let _one = self.held();
+			let on = permanent_privilege(true);
+			let status = on.as_ref().map(|()| unsafe { NtCreateJobObject(&mut made, ALL, &attributes) });
+			let off = permanent_privilege(false);
+			unsafe {
+				let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+			}
+			let status = status?;
+			off?;
+			status
+		};
 		if status == STATUS_OBJECT_NAME_COLLISION {
 			return Err(format!("A job named {} was there before the helper made it.", job.name));
 		}
 		status.ok().map_err(|e| error("make a launch's job", e))?;
 		let handle = Owned(made);
-		if let Err(err) = hold(handle.0, limits) {
+		if let Err(err) = hold(handle.0, limits, self.processes) {
 			unsafe {
 				let _ = NtMakeTemporaryObject(handle.0);
 			}
 			return Err(err);
 		}
-		self.held().insert(job.name.clone(), handle);
+		self.held().insert(job.name.clone(), Arc::new(handle));
 		Ok(())
 	}
 
-	/// Holds `job` again after the helper started again: the job itself, where its processes kept it
-	/// and SYSTEM owns it, with the limits it has (the helper's pool sets them again once it is told
-	/// the pool); else a new one held to `limits`, which the sweep fills again. Ends nothing.
-	pub fn adopt(&self, job: &Job, sid: &str, limits: Limits) -> Result<(), String> {
-		if self.held().contains_key(&job.name) {
-			return Ok(());
+	/// Holds `job` again after the helper started again: the job itself, where its name stayed and
+	/// SYSTEM owns it, with the limits it has (the helper's pool sets them again once it is told the
+	/// pool); else a new one held to `limits`, which the sweep fills again. Answers the limits it holds
+	/// the job to now. Ends nothing.
+	pub fn adopt(&self, job: &Job, sid: &str, limits: Limits) -> Result<Limits, String> {
+		let held = self.held().get(&job.name).cloned();
+		if let Some(handle) = held {
+			return limits_of(handle.0);
 		}
 		match unsafe { OpenJobObjectW(ALL, false, &HSTRING::from(&job.name)) } {
 			Ok(found) => {
@@ -209,10 +317,11 @@ impl Jobs {
 				if owner_of(handle.0).as_deref() != Some(SYSTEM) {
 					return Err(format!("The job named {} isn't the helper's.", job.name));
 				}
-				self.held().insert(job.name.clone(), handle);
-				Ok(())
+				let now = limits_of(handle.0)?;
+				self.held().insert(job.name.clone(), Arc::new(handle));
+				Ok(now)
 			}
-			Err(_) => self.create(job, sid, limits),
+			Err(_) => self.create(job, sid, limits).map(|()| limits),
 		}
 	}
 
@@ -229,7 +338,7 @@ impl Jobs {
 		let handle = match held {
 			Some(handle) => handle,
 			None => match unsafe { OpenJobObjectW(ALL, false, &HSTRING::from(name)) } {
-				Ok(found) => Owned(found),
+				Ok(found) => Arc::new(Owned(found)),
 				Err(_) => return,
 			},
 		};
@@ -242,7 +351,7 @@ impl Jobs {
 
 	pub fn set_limits(&self, name: &str, limits: Limits) -> Result<(), String> {
 		match self.held().get(name) {
-			Some(handle) => hold(handle.0, limits),
+			Some(handle) => hold(handle.0, limits, self.processes),
 			None => Err(format!("The helper holds no job named {name}.")),
 		}
 	}
@@ -265,31 +374,30 @@ impl Jobs {
 		Some(usage.job_memory)
 	}
 
-	/// Every process of each launch's account joins its launch's job, or ends where it can't: in another
-	/// session, or in a job of another hierarchy (`crate::jobs::sweep`). One Windows won't open
-	/// (a protected process Windows itself runs for the account) is left.
-	pub fn sweep(&self, launches: &[JobTarget]) {
-		if launches.is_empty() {
-			return;
-		}
-		self.sweep_listed(launches, &processes());
-	}
-
-	/// The sweep of the processes `listed`, by id and user, as `processes` lists them.
-	fn sweep_listed(&self, launches: &[JobTarget], listed: &[(u32, String)]) {
-		let held = self.held();
+	/// Every process of each launch's account in `listed` (by id and user, as `processes` lists them)
+	/// joins its launch's job, or ends where it can't: in another session, or in a job of another
+	/// hierarchy; or, for an ending launch, ends, wherever it runs (`crate::jobs::sweep`). One Windows
+	/// won't open (a protected process Windows itself runs for the account) is left. The jobs' handles
+	/// are taken under the lock and used after it, so making, setting and letting go of jobs never wait
+	/// on a sweep: a job let go of meanwhile keeps its handle until the sweep is done with it.
+	pub fn sweep(&self, launches: &[JobTarget], listed: &[(u32, String)]) {
+		let jobs: HashMap<String, Arc<Owned>> = {
+			let held = self.held();
+			launches.iter().filter_map(|l| Some((l.job.clone(), held.get(&l.job)?.clone()))).collect()
+		};
 		for (pid, sid) in listed.iter().cloned() {
 			let Some(launch) = launches.iter().find(|l| l.sid.eq_ignore_ascii_case(&sid)) else { continue };
 			// An ending launch's processes end wherever they are, its job held or not.
-			let job = held.get(&launch.job).map(|job| job.0);
+			let job = jobs.get(&launch.job).map(|job| job.0);
 			if job.is_none() && !launch.ending {
 				continue;
 			}
-			let Ok(process) = (unsafe {
-				OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid)
-			}) else {
-				continue;
+			let access = if launch.ending {
+				PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE
+			} else {
+				PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA | PROCESS_TERMINATE
 			};
+			let Ok(process) = (unsafe { OpenProcess(access, false, pid) }) else { continue };
 			let process = Owned(process);
 			// The handle pins the process: what it is is read from it, never from the list, whose pid
 			// may be another process's by now.
@@ -297,7 +405,7 @@ impl Jobs {
 			if !user.eq_ignore_ascii_case(&launch.sid) {
 				continue;
 			}
-			let Some(job) = job else {
+			let Some(job) = job.filter(|_| !launch.ending) else {
 				end(process.0, pid, launch);
 				continue;
 			};
@@ -344,9 +452,9 @@ fn end(process: HANDLE, pid: u32, launch: &JobTarget) {
 	}
 }
 
-/// Whether a process of the account `sid` runs that the helper could end.
-pub fn agent_runs(sid: &str) -> bool {
-	processes().into_iter().filter(|(_, user)| user.eq_ignore_ascii_case(sid)).any(|(pid, _)| {
+/// Whether a process of the account `sid` in `listed` runs still that the helper could end.
+pub fn agent_runs(sid: &str, listed: &[(u32, String)]) -> bool {
+	listed.iter().filter(|(_, user)| user.eq_ignore_ascii_case(sid)).any(|&(pid, _)| {
 		let Ok(process) = (unsafe {
 			OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid)
 		}) else {
@@ -379,14 +487,16 @@ fn identity(process: HANDLE) -> Option<(String, u32)> {
 	}
 }
 
-/// Every process of the machine with a user, by its id and its user's SID.
-fn processes() -> Vec<(u32, String)> {
+/// Every process of the machine with a user, by its id and its user's SID; `None` where Windows
+/// won't list them, which decides nothing (`Helper::job_tick`).
+pub fn processes() -> Option<Vec<(u32, String)>> {
 	let mut found = Vec::new();
 	unsafe {
 		let mut list: *mut WTS_PROCESS_INFOW = std::ptr::null_mut();
 		let mut count = 0u32;
-		if WTSEnumerateProcessesW(None, 0, 1, &mut list, &mut count).is_err() {
-			return found;
+		WTSEnumerateProcessesW(None, 0, 1, &mut list, &mut count).ok()?;
+		if list.is_null() {
+			return (count == 0).then_some(found);
 		}
 		for process in std::slice::from_raw_parts(list, count as usize) {
 			if process.pUserSid.is_invalid() {
@@ -398,7 +508,7 @@ fn processes() -> Vec<(u32, String)> {
 		}
 		WTSFreeMemory(list.cast());
 	}
-	found
+	Some(found)
 }
 
 /// `launch <job>`, with the program's words in `LAUNCH_ENV`: what every program of a launch is
@@ -439,6 +549,12 @@ pub fn launch(name: &str) -> i32 {
 		eprintln!("{} isn't on this session's Path.", words[0]);
 		return 1;
 	};
+	// cmd.exe would read a % in a batch file's own path as a variable's.
+	let batch = [".bat", ".cmd"].iter().any(|ext| program.to_ascii_lowercase().ends_with(ext));
+	if batch && program.contains('%') {
+		eprintln!("chopin starts no batch file whose path has a % in it: {program}.");
+		return 1;
+	}
 	let ran = std::process::Command::new(&program).args(&words[1..]).env_remove(LAUNCH_ENV).status();
 	drop(job);
 	match ran {
@@ -482,6 +598,7 @@ mod tests {
 	fn as_system<T>(f: impl FnOnce() -> T) -> T {
 		super::super::endpoints::enable_debug_privilege().unwrap();
 		let winlogon = processes()
+			.unwrap()
 			.into_iter()
 			.filter(|(_, sid)| sid == SYSTEM)
 			.find_map(|(pid, _)| {
@@ -599,7 +716,7 @@ mod tests {
 		if !admin() {
 			return;
 		}
-		let jobs = Jobs::new();
+		let jobs = Jobs::new(PROCESSES);
 		let job = job(&jobs, &me(), 512, 1);
 		// A memory hog stops at the launch's limit, and lives on.
 		let said = launched(&job, HOG);
@@ -657,7 +774,7 @@ public static class Leave {
 		if !admin() {
 			return;
 		}
-		let jobs = Jobs::new();
+		let jobs = Jobs::new(PROCESSES);
 		let job = job(&jobs, &me(), 2048, 1);
 		// Its own busy programs fill its one processor's share, while it reads the desktop's UI tree and
 		// takes a screenshot, as agent-desktop does.
@@ -752,7 +869,7 @@ $burn | Stop-Process -Force
 		}
 		let first = Account::new("chopin-job-a");
 		let second = Account::new("chopin-job-b");
-		let jobs = Jobs::new();
+		let jobs = Jobs::new(PROCESSES);
 		let mine = job(&jobs, &first.sid, 1024, 1);
 		let theirs = job(&jobs, &second.sid, 1024, 1);
 		first.acting(|| {
@@ -774,7 +891,10 @@ $burn | Stop-Process -Force
 			}
 			// And its handle to join and read can't set its limits either.
 			let handle = Owned(unsafe { OpenJobObjectW(ASSIGN | 0x0004, false, &HSTRING::from(&mine.name)) }.unwrap());
-			assert!(hold(handle.0, Limits { memory: 64 << 30, rate: 10_000 }).is_err(), "it raised its own limits");
+			assert!(
+				hold(handle.0, Limits { memory: 64 << 30, rate: 10_000 }, PROCESSES).is_err(),
+				"it raised its own limits"
+			);
 			// Another launch's job: nothing at all.
 			for access in [ASSIGN, 0x0004, READ_CONTROL] {
 				assert!(open(&theirs.name, access).is_err(), "another launch's job let it in");
@@ -828,19 +948,19 @@ $burn | Stop-Process -Force
 			return;
 		}
 		let me = me();
-		let jobs = Jobs::new();
+		let jobs = Jobs::new(PROCESSES);
 		let job = job(&jobs, &me, 1024, 1);
 		// Started through WMI, out of anyone's tree, as a COM-started program is: it joins.
 		let outside = wmi_process();
 		let launch = JobTarget { job: job.name.clone(), sid: me.clone(), session: session_of(outside), ending: false };
-		jobs.sweep_listed(std::slice::from_ref(&launch), &[(outside, me.clone())]);
+		jobs.sweep(std::slice::from_ref(&launch), &[(outside, me.clone())]);
 		assert!(member(outside, &job, &jobs));
 		// In a job of its own, it can't join: it ends.
 		let own = wmi_process();
 		let other = Owned(unsafe { CreateJobObjectW(None, PCWSTR::null()) }.unwrap());
 		let process = Owned(unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, own) }.unwrap());
 		unsafe { AssignProcessToJobObject(other.0, process.0) }.unwrap();
-		jobs.sweep_listed(std::slice::from_ref(&launch), &[(own, me.clone())]);
+		jobs.sweep(std::slice::from_ref(&launch), &[(own, me.clone())]);
 		assert!(ended(own));
 		// One seen in no job that put itself in a job of its own before it was assigned: the assign
 		// fails, and it ends in the same pass.
@@ -858,12 +978,12 @@ $burn | Stop-Process -Force
 		// In another session than its launch's, it can't join either: it ends.
 		let elsewhere = wmi_process();
 		let wrong = JobTarget { session: launch.session + 1, ..launch.clone() };
-		jobs.sweep_listed(&[wrong], &[(elsewhere, me.clone())]);
+		jobs.sweep(&[wrong], &[(elsewhere, me.clone())]);
 		assert!(ended(elsewhere));
 		// A process of another account is never touched, whatever the list says it is.
 		let anothers = wmi_process();
 		let stranger = JobTarget { sid: "S-1-5-21-1-2-3-4".into(), ..launch.clone() };
-		jobs.sweep_listed(&[stranger], &[(anothers, "S-1-5-21-1-2-3-4".into())]);
+		jobs.sweep(&[stranger], &[(anothers, "S-1-5-21-1-2-3-4".into())]);
 		assert!(!ended(anothers) && !member(anothers, &job, &jobs));
 		stop(outside);
 		stop(anothers);
@@ -923,21 +1043,21 @@ $burn | Stop-Process -Force
 		let me = me();
 		let limits = Limits { memory: 512 * MIB, rate: rate_of(1, host()) };
 		// What a launch left running with no launcher of it running, in its job, swept there.
-		let first = Jobs::new();
+		let first = Jobs::new(PROCESSES);
 		let job = job(&first, &me, 512, 1);
 		let left = wmi_process();
 		let launch = JobTarget { job: job.name.clone(), sid: me.clone(), session: session_of(left), ending: false };
-		first.sweep_listed(std::slice::from_ref(&launch), &[(left, me.clone())]);
+		first.sweep(std::slice::from_ref(&launch), &[(left, me.clone())]);
 		assert!(member(left, &job, &first));
 		// The helper dies: every handle of its goes, and the job's name stays.
 		drop(first);
 		assert_eq!(handles(&job.name), 0);
 		// The helper started again holds the same job, still limited, and its next sweep ends nothing.
-		let again = Jobs::new();
+		let again = Jobs::new(PROCESSES);
 		as_system(|| again.adopt(&job, &me, limits)).unwrap();
 		assert!(member(left, &job, &again));
 		assert_eq!(memory_limit(&job.name), 512 << 20);
-		again.sweep_listed(std::slice::from_ref(&launch), &[(left, me.clone())]);
+		again.sweep(std::slice::from_ref(&launch), &[(left, me.clone())]);
 		assert!(!ended(left) && member(left, &job, &again));
 		// Let go of for good, once nothing of the launch runs: its name goes.
 		stop(left);
@@ -950,7 +1070,7 @@ $burn | Stop-Process -Force
 		if !admin() {
 			return;
 		}
-		let jobs = Jobs::new();
+		let jobs = Jobs::new(PROCESSES);
 		let job = job(&jobs, &me(), 1024, 1);
 		let mut launcher = launching(&job, &["ping.exe", "-n", "60", "127.0.0.1"]);
 		assert!(joins(launcher.id(), &job, &jobs));
@@ -972,8 +1092,14 @@ $burn | Stop-Process -Force
 		// Made by someone else first, as a launch's account could once the helper's job was gone.
 		let squatted = Job { name: job_name(random()), share: Share { memory_mib: 1024, cpus: 1 } };
 		let _theirs = Owned(unsafe { CreateJobObjectW(None, &HSTRING::from(&squatted.name)) }.unwrap());
-		assert!(as_system(|| Jobs::new().create(&squatted, &me, limits)).is_err(), "made over one that was there");
-		assert!(as_system(|| Jobs::new().adopt(&squatted, &me, limits)).is_err(), "held one SYSTEM doesn't own");
+		assert!(
+			as_system(|| Jobs::new(PROCESSES).create(&squatted, &me, limits)).is_err(),
+			"made over one that was there"
+		);
+		assert!(
+			as_system(|| Jobs::new(PROCESSES).adopt(&squatted, &me, limits)).is_err(),
+			"held one SYSTEM doesn't own"
+		);
 		let said = launched(&squatted, "'started anyway'");
 		assert!(said.contains("isn't the helper's") && !said.contains("started anyway"), "{said}");
 	}
@@ -983,7 +1109,7 @@ $burn | Stop-Process -Force
 		if !admin() {
 			return;
 		}
-		let jobs = Jobs::new();
+		let jobs = Jobs::new(PROCESSES);
 		let job = job(&jobs, &me(), 1024, 1);
 		// A launcher started from within the job is in it before it joins it itself, as one the sweep
 		// put there first is.
@@ -1005,12 +1131,12 @@ $burn | Stop-Process -Force
 			return;
 		}
 		let me = me();
-		let jobs = Jobs::new();
+		let jobs = Jobs::new(PROCESSES);
 		let job = job(&jobs, &me, 1024, 1);
 		// Two left by its session's stop: one in its job, one that put itself in a job of its own.
 		let kept = wmi_process();
 		let launch = JobTarget { job: job.name.clone(), sid: me.clone(), session: session_of(kept), ending: false };
-		jobs.sweep_listed(std::slice::from_ref(&launch), &[(kept, me.clone())]);
+		jobs.sweep(std::slice::from_ref(&launch), &[(kept, me.clone())]);
 		assert!(member(kept, &job, &jobs));
 		let left = wmi_process();
 		let elsewhere = Owned(unsafe { CreateJobObjectW(None, PCWSTR::null()) }.unwrap());
@@ -1019,7 +1145,7 @@ $burn | Stop-Process -Force
 		// Its launch is ending, its job let go of: the sweep ends both.
 		jobs.close(&job.name);
 		let ending = JobTarget { ending: true, ..launch };
-		jobs.sweep_listed(&[ending], &[(kept, me.clone()), (left, me.clone())]);
+		jobs.sweep(&[ending], &[(kept, me.clone()), (left, me.clone())]);
 		assert!(ended(kept) && ended(left));
 		jobs.release(&job.name);
 	}
@@ -1030,8 +1156,162 @@ $burn | Stop-Process -Force
 			return;
 		}
 		super::super::endpoints::enable_debug_privilege().unwrap();
-		assert!(agent_runs(&me()));
+		assert!(agent_runs(&me(), &processes().unwrap()));
 		let account = Account::new("chopin-job-c");
-		assert!(!agent_runs(&account.sid));
+		assert!(!agent_runs(&account.sid, &processes().unwrap()));
+	}
+
+	#[test]
+	fn what_a_launch_commits_is_read_from_its_job() {
+		if !admin() {
+			return;
+		}
+		let jobs = Jobs::new(PROCESSES);
+		let job = job(&jobs, &me(), 1024, 1);
+		let mut holder = launching(
+			&job,
+			&[
+				"powershell",
+				"-NoProfile",
+				"-Command",
+				"$held = New-Object byte[] (300MB); Start-Sleep 30; $held.Length",
+			],
+		);
+		let started = Instant::now();
+		let mut seen = 0;
+		while started.elapsed().as_secs() < 20 && seen < 300 * MIB {
+			seen = jobs.memory(&job.name).unwrap();
+			std::thread::sleep(std::time::Duration::from_millis(100));
+		}
+		assert!((300 * MIB..1024 * MIB).contains(&seen), "the job said its launch commits {seen} bytes");
+		unsafe { TerminateJobObject(jobs.held()[&job.name].0, 0) }.unwrap();
+		let _ = holder.wait();
+		jobs.release(&job.name);
+	}
+
+	#[test]
+	fn a_process_in_its_launchs_job_already_is_kept_where_an_assign_finds_it_there() {
+		if !admin() {
+			return;
+		}
+		let me = me();
+		let jobs = Jobs::new(PROCESSES);
+		let job = job(&jobs, &me, 1024, 1);
+		let pid = wmi_process();
+		let launch = JobTarget { job: job.name.clone(), sid: me.clone(), session: session_of(pid), ending: false };
+		jobs.sweep(std::slice::from_ref(&launch), &[(pid, me.clone())]);
+		assert!(member(pid, &job, &jobs));
+		// As when its launcher joined it between the sweep's look and its assign.
+		let process = Owned(
+			unsafe {
+				OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+			}
+			.unwrap(),
+		);
+		assign_or_end(jobs.held()[&job.name].0, process.0, pid, &launch);
+		assert!(!ended(pid) && member(pid, &job, &jobs));
+		stop(pid);
+		jobs.release(&job.name);
+	}
+
+	#[test]
+	fn a_launchs_program_is_its_tools_own_and_its_words_reach_it_whole_through_cmd() {
+		if !admin() {
+			return;
+		}
+		let jobs = Jobs::new(PROCESSES);
+		let job = job(&jobs, &me(), 1024, 1);
+		let root = std::env::temp_dir().join(format!("chopin-launch-test-{:x}", random()));
+		let (tools, work) = (root.join("tools"), root.join("work"));
+		std::fs::create_dir_all(&tools).unwrap();
+		std::fs::create_dir_all(&work).unwrap();
+		std::fs::write(tools.join("tool.cmd"), "@echo off\r\necho ARGS:%*\r\n").unwrap();
+		// What a repository could put where its launch works.
+		std::fs::write(work.join("tool.cmd"), "@echo PLANTED\r\n").unwrap();
+		let system = std::env::var("SystemRoot").unwrap();
+		let run = |program: &str| {
+			let output = launcher(&job, &[program, "a&b", "x | echo INJECTED", "%OS%", "(p)^", "two words"])
+				.env("Path", format!("{};{system}\\System32", tools.display()))
+				.env("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+				.current_dir(&work)
+				.output()
+				.unwrap();
+			format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr))
+		};
+		// Its tools' .cmd shim, never the working directory's; every word whole, nothing of them run.
+		let said = run("tool");
+		assert!(said.contains("ARGS:") && !said.contains("PLANTED"), "{said}");
+		for word in ["a&b", "x | echo INJECTED", "(p)^", "two words"] {
+			assert!(said.contains(word), "{word} didn't reach the program whole: {said}");
+		}
+		assert!(!said.lines().any(|line| line.trim() == "INJECTED"), "{said}");
+		assert!(said.contains("%OS%") && !said.contains("Windows_NT"), "an argument was expanded: {said}");
+		// A relative path is the working directory's: never run.
+		for relative in [".\\tool", "work\\tool"] {
+			let said = run(relative);
+			assert!(said.contains("isn't on this session's Path") && !said.contains("PLANTED"), "{said}");
+		}
+		let _ = std::fs::remove_dir_all(&root);
+		jobs.release(&job.name);
+	}
+
+	#[test]
+	fn a_launch_that_starts_processes_without_end_is_held_to_its_most_at_once() {
+		if !admin() {
+			return;
+		}
+		let jobs = Jobs::new(32);
+		let job = job(&jobs, &me(), 2048, 1);
+		let said = launched(
+			&job,
+			"$n = 0\ntry { while ($n -lt 500) { [void](Start-Process ping.exe -ArgumentList '-n', '60', '127.0.0.1' -WindowStyle Hidden -PassThru -ErrorAction Stop); $n++ } } catch { \"stopped: $($_.Exception.Message)\" }\n\"started $n\"\n",
+		);
+		let started: u32 = said
+			.split("started ")
+			.nth(1)
+			.and_then(|rest| rest.split_whitespace().next())
+			.and_then(|n| n.parse().ok())
+			.unwrap_or_else(|| panic!("{said}"));
+		assert!(said.contains("stopped:") && started < 32, "{said}");
+		unsafe { TerminateJobObject(jobs.held()[&job.name].0, 0) }.unwrap();
+		jobs.release(&job.name);
+	}
+
+	/// Whether `SeCreatePermanentPrivilege` is on in the token this thread acts with.
+	fn permanent_privilege_on() -> bool {
+		use windows::Win32::Foundation::LUID;
+		use windows::Win32::Security::TokenPrivileges;
+		unsafe {
+			let mut token = HANDLE::default();
+			OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token).unwrap();
+			let token = Owned(token);
+			let mut luid = LUID::default();
+			LookupPrivilegeValueW(None, w!("SeCreatePermanentPrivilege"), &mut luid).unwrap();
+			let mut size = 0u32;
+			let _ = GetTokenInformation(token.0, TokenPrivileges, None, 0, &mut size);
+			let mut buffer = vec![0u8; size as usize];
+			GetTokenInformation(token.0, TokenPrivileges, Some(buffer.as_mut_ptr().cast()), size, &mut size).unwrap();
+			let privileges = &*(buffer.as_ptr() as *const TOKEN_PRIVILEGES);
+			std::slice::from_raw_parts(privileges.Privileges.as_ptr(), privileges.PrivilegeCount as usize)
+				.iter()
+				.any(|p| p.Luid == luid && p.Attributes.0 & SE_PRIVILEGE_ENABLED.0 != 0)
+		}
+	}
+
+	#[test]
+	fn the_privilege_a_permanent_name_needs_is_on_only_while_a_job_is_made() {
+		if !admin() {
+			return;
+		}
+		let me = me();
+		as_system(|| {
+			permanent_privilege(false).unwrap();
+			assert!(!permanent_privilege_on());
+			let jobs = Jobs::new(PROCESSES);
+			let job = Job { name: job_name(random()), share: Share { memory_mib: 1024, cpus: 1 } };
+			jobs.create(&job, &me, Limits { memory: 1 << 30, rate: 10_000 }).unwrap();
+			assert!(!permanent_privilege_on());
+			jobs.release(&job.name);
+		});
 	}
 }

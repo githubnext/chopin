@@ -608,6 +608,8 @@ export async function connect(args: string[], injected: Injected = {}) {
 	let uncapped: string | undefined;
 	/** Lets the spare Planners' room go to launches waiting for it, while there are spares. */
 	let crowded: (() => void) | undefined;
+	/** Stops what the machine's cap does in the background, as chopin stops. */
+	let closeCap: (() => void) | undefined;
 	let release: (() => Promise<void>) | undefined;
 	try {
 		requireSupport(injected.support);
@@ -624,8 +626,15 @@ export async function connect(args: string[], injected: Injected = {}) {
 		// answers, held together by one cgroup where the machine can, or on Windows by the session
 		// helper's jobs.
 		let host = hostSize();
-		let cap = machineCap(service, appIdFor(directory));
+		let capFailed = (error: unknown) =>
+			output.error(
+				`chopin can no longer hold its agents to this machine's limits together (${
+					error instanceof Error ? error.message : String(error)
+				}).`,
+			);
+		let cap = machineCap(service, appIdFor(directory), { failed: capFailed });
 		if ("reason" in cap) uncapped = cap.detail;
+		else closeCap = cap.close;
 		let waiting = waitingLaunches(directory, directory);
 		pool = resourcePool({
 			host,
@@ -636,12 +645,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 				void waiting.record(launches);
 				if (launches.length) crowded?.();
 			},
-			failed: error =>
-				output.error(
-					`chopin can no longer hold its agents to this machine's limits together (${
-						error instanceof Error ? error.message : String(error)
-					}).`,
-				),
+			failed: capFailed,
 		});
 		sandbox = await (injected.openSandbox ?? openMachineSandbox)({
 			directory,
@@ -754,6 +758,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 			}
 		}
 	} catch (error) {
+		closeCap?.();
 		await sandbox.close();
 		await release();
 		throw error;
@@ -1069,6 +1074,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 		process.removeListener("SIGINT", stop);
 		process.removeListener("SIGTERM", stop);
 		unwatch();
+		closeCap?.();
 		await sandbox.close();
 		await release();
 	}
