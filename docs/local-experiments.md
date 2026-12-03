@@ -22,7 +22,7 @@ To start an investigation from a document:
 
 1. On any blank line, type `/` and choose **Investigate** (next to **Research**).
 2. Enter your investigation brief and click **Propose investigation**. Chopin inserts an investigation card marked **Ready to run**. (The Planner can also propose investigations beside relevant sections; either way, a person must click **Run** to start it.)
-3. Click **Run**. Chopin sends the job to your own connected machine (or to a teammate's shared machine if you selected one for the document), preferring whichever connection last worked on this document or an idle connection. If all eligible machines are busy, the job waits in queue until one is free. If none is connected, the card shows the connect command to run.
+3. Click **Run**. Chopin sends the job to your own connected machine (or to a teammate's shared machine if you selected one for the document), preferring whichever connection last worked on this document or an idle connection. If all eligible machines are busy, the job waits in queue until one is free. On a teammate's shared machine, its owner's work goes first and teammates take turns, as [builds on a busy machine](implementation-lifecycle.md#builds-on-a-busy-machine) do. If none is connected, the card shows the connect command to run.
 4. Progress updates appear directly inside the card. When finished, Chopin publishes the report as a child document and turns the card into a compact link to it.
 
 Card and access rules:

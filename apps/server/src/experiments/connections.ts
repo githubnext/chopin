@@ -1,6 +1,8 @@
 import { createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Source } from "@chopin/experiment";
 import type { ResourcesReport, SandboxReport } from "@chopin/protocol/connector";
+import { admit, DEFAULT_CAPS, fairOrder, Turns } from "./fair-share";
+import type { Caps, Turn } from "./fair-share";
 import { fail, fingerprint } from "./service";
 
 /** What a connector says about itself when it asks to pair; a checkout is optional. */
@@ -92,10 +94,16 @@ export type Grant = {
 	run?: { id: string; documentId: string; generation: number; kind?: "implementation" | "rebuild" };
 };
 
-/** A document whose build waits for a slot, and when the build was asked for, in milliseconds. */
-type Waiting = { documentId: string; at: number };
-/** A document whose build holds a slot, and whether its connector has claimed it yet. */
-type Held = Waiting & { claimed: boolean };
+/**
+ * A document whose build waits for a slot, when the build was asked for, in milliseconds, and who
+ * asked for it.
+ */
+type Waiting = { documentId: string; at: number; user: string };
+/**
+ * A document whose build holds a slot, whether its connector has claimed it yet, and the turn its
+ * slot gave the person who asked, undone if the slot is given back before it is claimed.
+ */
+type Held = Waiting & { claimed: boolean; turn?: Turn };
 
 /** A connector that stops polling is forgotten this long after it was last heard from. */
 const CONNECTION_MS = 90_000;
@@ -206,6 +214,16 @@ export class Connections {
 	 * Which of the machine's connections a build is bound to is the build's own `connectionId`.
 	 */
 	#slots = new Map<string, { held: Held[]; waiting: Waiting[] }>();
+	/**
+	 * Whose turn it is on each machine that takes several people's builds, by machine: its owner's
+	 * go first, and everyone else's in turn.
+	 */
+	#turns = new Map<string, Turns>();
+	/**
+	 * How many builds one person may have holding slots at once on a machine that isn't theirs, and
+	 * how many Planners there; the operator sets them.
+	 */
+	caps: Caps = DEFAULT_CAPS;
 	/**
 	 * Until a starting process has found the builds an earlier one left waiting, nothing starts: a
 	 * build asked for now waits in line, and those found join it by when they were asked for.
@@ -471,7 +489,57 @@ export class Connections {
 	}
 	/** Documents whose builds wait for a slot on a connection's machine, in the order they start. */
 	queued(connectionId: string): string[] {
-		return (this.#machineSlots(connectionId)?.waiting ?? []).map(waiting => waiting.documentId);
+		let machineId = this.#connections.get(connectionId)?.machineId;
+		return machineId === undefined
+			? []
+			: this.#order(machineId).map(waiting => waiting.documentId);
+	}
+	/**
+	 * The builds waiting on a machine in the order they start: its owner's first, in line, then the
+	 * others' in turn (`fairOrder`).
+	 */
+	#order(machineId: string) {
+		let turns = this.#turnsOn(machineId);
+		return fairOrder(
+			this.#slots.get(machineId)?.waiting ?? [],
+			this.newest(machineId)?.owner,
+			user => turns.last(user),
+			waiting => waiting.user,
+		);
+	}
+	#turnsOn(machineId: string) {
+		let turns = this.#turns.get(machineId) ?? new Turns();
+		this.#turns.set(machineId, turns);
+		return turns;
+	}
+	/** How many builds `user` asked for hold slots on a machine. */
+	#working(machineId: string, user: string) {
+		return (this.#slots.get(machineId)?.held ?? []).filter(held => held.user === user).length;
+	}
+	/**
+	 * Other work waiting on a machine (its investigations), in the order it starts there: its
+	 * owner's first, then everyone else's in the same turns as its builds.
+	 */
+	fairly<T extends { user: string }>(machineId: string, waiting: readonly T[]): T[] {
+		let turns = this.#turnsOn(machineId);
+		return fairOrder(
+			waiting,
+			this.newest(machineId)?.owner,
+			user => turns.last(user),
+			value => value.user,
+		);
+	}
+	/**
+	 * Whether `user` may start one more piece of work on a machine now, beside `running` of theirs
+	 * that holds no build slot: always on their own machine, else while under `caps.runs`.
+	 */
+	underCap(machineId: string, user: string, running = 0) {
+		return this.newest(machineId)?.owner === user
+			|| this.#working(machineId, user) + running < this.caps.runs;
+	}
+	/** Work of `user`'s other than a build started on a machine: it was their turn. */
+	served(machineId: string, user: string) {
+		this.#turnsOn(machineId).served(user);
 	}
 	/** Whether a live connection's machine has a slot for another build. */
 	room(connectionId: string) {
@@ -488,13 +556,16 @@ export class Connections {
 	 * so a build asked for after the restart may start before an older one that comes back later.
 	 * One that `existed` before (given back after a restart, or moved to its machine's new connection)
 	 * was asked for before any build asked for in the same millisecond since: it goes ahead of them,
-	 * whether they wait or hold a slot not claimed yet.
+	 * whether they wait or hold a slot not claimed yet. `user` asked for it (its owner, unless said):
+	 * the owner's builds start first, and everyone else's in turn, each while they hold fewer slots
+	 * than `caps.runs`.
 	 */
 	take(
 		connectionId: string,
 		documentId: string,
 		at = this.now(),
 		existed = false,
+		user?: string,
 	): "held" | "queued" | undefined {
 		let connection = this.get(connectionId);
 		if (!connection) return undefined;
@@ -505,27 +576,44 @@ export class Connections {
 				// Builds not claimed yet that it was asked for no later than give their slots back first,
 				// so it lands ahead of them in line.
 				for (let value of slots.held.filter(value => !value.claimed && value.at >= at)) {
-					slots.held = slots.held.filter(item => item !== value);
-					line(slots.waiting, { documentId: value.documentId, at: value.at }, true);
+					this.#giveBack(connection.machineId, value);
 				}
 			}
-			line(slots.waiting, { documentId, at }, existed);
+			line(slots.waiting, { documentId, at, user: user ?? connection.owner }, existed);
 			this.#promote(connection.machineId);
 		}
 		return held() ? "held" : "queued";
 	}
+	/** A slot not claimed yet goes back to the head of its machine's line, with its turn. */
+	#giveBack(machineId: string, value: Held) {
+		let slots = this.#slots.get(machineId)!;
+		slots.held = slots.held.filter(item => item !== value);
+		if (value.turn) this.#turnsOn(machineId).undo(value.user, value.turn);
+		line(slots.waiting, { documentId: value.documentId, at: value.at, user: value.user }, true);
+	}
 	/**
 	 * A build its connector claimed holds a slot on the machine, whatever the count, as it runs: on
-	 * its claim, and on its renewals after a restart forgot every slot.
+	 * its claim, and on its renewals after a restart forgot every slot. `user` asked for it, as for
+	 * `take`.
 	 */
-	hold(connectionId: string, documentId: string, at = this.now()) {
+	hold(connectionId: string, documentId: string, at = this.now(), user?: string) {
 		let connection = this.#connections.get(connectionId);
 		if (!connection) return;
 		let slots = this.#placed(documentId, connection.machineId);
+		let waited = slots.waiting.find(waiting => waiting.documentId === documentId);
 		slots.waiting = slots.waiting.filter(waiting => waiting.documentId !== documentId);
 		let held = slots.held.find(value => value.documentId === documentId);
 		if (held) held.claimed = true;
-		else slots.held.push({ documentId, at, claimed: true });
+		else {
+			let who = user ?? waited?.user ?? connection.owner;
+			slots.held.push({
+				documentId,
+				at,
+				user: who,
+				claimed: true,
+				turn: this.#turnsOn(connection.machineId).served(who),
+			});
+		}
 		// One more claimed build may leave a slot too many reserved for one not claimed yet.
 		this.#promote(connection.machineId);
 	}
@@ -607,7 +695,7 @@ export class Connections {
 	 */
 	place(connectionId: string, documentId: string) {
 		let slots = this.#machineSlots(connectionId);
-		let ahead = slots?.waiting.findIndex(waiting => waiting.documentId === documentId) ?? -1;
+		let ahead = this.queued(connectionId).indexOf(documentId);
 		let holding = (slots?.held ?? []).map(held => held.documentId);
 		return {
 			held: holding.includes(documentId),
@@ -626,8 +714,9 @@ export class Connections {
 	/**
 	 * Fit what holds a machine's slots to how many builds it runs at once: past it, the latest
 	 * asked for of the builds not claimed yet go back into line by when they were asked for, which
-	 * puts them at its head; below it, what waits starts, earliest asked for first. A claimed build
-	 * keeps its slot, whatever the count.
+	 * puts them at its head; below it, what waits starts in `fairOrder`: the machine owner's builds
+	 * first, earliest asked for first, then everyone else's in turn, skipping a person who already
+	 * holds `caps.runs` slots there. A claimed build keeps its slot, whatever the count.
 	 */
 	#promote(machineId: string) {
 		let slots = this.#slots.get(machineId);
@@ -639,15 +728,21 @@ export class Connections {
 				undefined,
 			);
 			if (!latest) break;
-			slots.held = slots.held.filter(value => value !== latest);
-			line(slots.waiting, { documentId: latest.documentId, at: latest.at }, true);
+			this.#giveBack(machineId, latest);
 		}
-		let started = false;
-		while (slots.held.length < capacity && slots.waiting.length) {
-			slots.held.push({ ...slots.waiting.shift()!, claimed: false });
-			started = true;
+		let owner = this.newest(machineId)?.owner;
+		let turns = this.#turnsOn(machineId);
+		let starting = admit(
+			this.#order(machineId),
+			owner,
+			capacity - slots.held.length,
+			(user, more) => this.#working(machineId, user) + more < this.caps.runs,
+		);
+		for (let entry of starting) {
+			slots.waiting = slots.waiting.filter(value => value !== entry);
+			slots.held.push({ ...entry, claimed: false, turn: turns.served(entry.user) });
 		}
-		if (started) this.wakeMachine(machineId);
+		if (starting.length) this.wakeMachine(machineId);
 	}
 	/** Remember the connection that last ran work for a document, to prefer it next time. */
 	use(documentId: string, connectionId: string) {

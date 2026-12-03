@@ -12,6 +12,8 @@ import { delimiter, join } from "node:path";
 import { loadAuth } from "./auth/config";
 import { machineStoreConfig } from "./machine-store/config";
 import { setupAgents } from "./setup-agents";
+import { DEFAULT_CAPS } from "./experiments/fair-share";
+import type { Caps } from "./experiments/fair-share";
 import { DEFAULT_COPILOT_MODEL } from "./harness/copilot-sdk/model";
 import {
 	DEFAULT_STORED_IMAGE_BYTES,
@@ -106,6 +108,11 @@ export type Config = {
 	 * and carry on with a build it was running before the restart. Ten minutes by default.
 	 */
 	buildResumeMs: number;
+	/**
+	 * POOL_RUNS_PER_USER: how many builds and investigations together one person may run at once on
+	 * a machine that isn't theirs (a teammate's shared machine), 2 by default.
+	 */
+	caps: Caps;
 	/** CHOPIN_SETUP_AGENTS: setups the Machines page offers before the built-in agents. */
 	setupAgents: SetupAgent[];
 	/** Let the editor's local agent prototype uncertain passages before the first build. */
@@ -275,6 +282,17 @@ function handover(): Handover {
 }
 
 /** A duration setting, in whole milliseconds from 1 second to `max`, 10 minutes by default. */
+/** A whole number from 1 to 100, or `fallback` when unset. */
+function count(name: string, fallback: number): number {
+	let raw = process.env[name];
+	if (raw === undefined) return fallback;
+	let value = Number(raw);
+	if (!/^\d+$/.test(raw) || value < 1 || value > 100) {
+		throw new Error(`${name} must be a whole number from 1 to 100`);
+	}
+	return value;
+}
+
 function milliseconds(name: string, fallback: number, max = 600_000): number {
 	let raw = process.env[name];
 	if (raw === undefined) return fallback;
@@ -449,6 +467,7 @@ export function load(): Config {
 		connectorVersion: connectorVersion(),
 		liveBuild,
 		buildResumeMs: milliseconds("CHOPIN_BUILD_RESUME_MS", 600_000, 3_600_000),
+		caps: { ...DEFAULT_CAPS, runs: count("POOL_RUNS_PER_USER", DEFAULT_CAPS.runs) },
 		setupAgents: setupAgents(process.env.CHOPIN_SETUP_AGENTS),
 		liveSpikes,
 		liveSpikesRegexJudge,
