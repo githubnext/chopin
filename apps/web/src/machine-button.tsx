@@ -311,6 +311,9 @@ export function MachineButton(
 		<>
 			{planner && <PlannerNote fix={fix} onNavigate={navigate} status={planner} />}
 			{state?.creatorDecides && <CreatorNote />}
+			{!!state?.needs?.length && (
+				<p className="machine-menu-label">Needs {state.needs.join(", ")}</p>
+			)}
 			{group("Local", rows.filter(row => !row.cloud), sheet)}
 			{group("Cloud", rows.filter(row => row.cloud), sheet)}
 			{rows.length > 0 && <div className="app-menu-separator" role="separator" />}

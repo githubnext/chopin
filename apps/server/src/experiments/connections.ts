@@ -866,8 +866,9 @@ export class Connections {
 	allows(documentId: string, connection: Connection, person = connection.owner) {
 		if (!this.#choicesRead) return false;
 		let chosen = this.chosen(documentId, person);
+		// A machine that drains takes nothing new of anyone's, its owner's rebuilds included.
 		return connection.owner === person
-			? chosen === undefined || connection.machineId === chosen
+			? (chosen === undefined || connection.machineId === chosen) && !connection.about?.draining
 			: connection.machineId === (chosen ?? this.#favorites.get(person)) && takesGuests(connection);
 	}
 	/**

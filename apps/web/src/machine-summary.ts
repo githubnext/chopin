@@ -97,13 +97,27 @@ export type TeammateMachine = {
 /** How many machines the person can run work on, their own and teammates' shared ones, and how many are connected now. */
 export type MachineSummary = { total: number; connected: number };
 
-export async function listMachines(
-	signal?: AbortSignal,
-): Promise<Array<Machine | TeammateMachine>> {
+/**
+ * The server's pool, which every admitted person may use, as the Machines page lists it: how many
+ * machines it has and how many are connected, whether it is the person's favorite, and what of
+ * theirs runs or waits there.
+ */
+export type PoolGroup = {
+	label: string;
+	machines: number;
+	connected: number;
+	favorite: boolean;
+	work: MachineWork[];
+};
+
+/** What the Machines page lists: the person's and teammates' machines, and the pool if there is one. */
+export type ListedMachines = { machines: Array<Machine | TeammateMachine>; pool?: PoolGroup };
+
+export async function listMachines(signal?: AbortSignal): Promise<ListedMachines> {
 	let response = await fetch("/api/connector/machines", { signal });
 	let result = await response.json();
 	if (!response.ok) throw new Error(result.error ?? "Could not load your machines");
-	return result.machines;
+	return { machines: result.machines, ...(result.pool ? { pool: result.pool } : {}) };
 }
 
 export function summarizeMachines(machines: readonly Pick<Machine, "connected">[]): MachineSummary {
@@ -201,6 +215,8 @@ export type LiveMachines = {
 	machines?: Machine[];
 	/** Teammates' machines shared with them; undefined until the first answer. */
 	teammates?: TeammateMachine[];
+	/** The server's pool, where it has one. */
+	pool?: PoolGroup;
 	/** The server's code for the last failed answer; empty after a good one. */
 	error: string;
 };
@@ -214,7 +230,7 @@ export type LiveMachines = {
  * offline or coming back shows within seconds; otherwise it is asked on `load` alone.
  */
 export function machineFeed(
-	list: (signal: AbortSignal) => Promise<Array<Machine | TeammateMachine>>,
+	list: (signal: AbortSignal) => Promise<Array<Machine | TeammateMachine> | ListedMachines>,
 	{ interval = LIVE_MS, visible = () => true }: { interval?: number; visible?: () => boolean } = {},
 ) {
 	let current: LiveMachines = { error: "" };
@@ -236,11 +252,15 @@ export function machineFeed(
 			abort?.abort();
 			let mine = abort = new AbortController();
 			try {
-				let listed = await list(mine.signal);
+				let answered = await list(mine.signal);
 				if (mine.signal.aborted) return;
-				let answer = {
+				let { machines: listed, pool } = Array.isArray(answered)
+					? { machines: answered, pool: undefined }
+					: answered;
+				let answer: LiveMachines = {
 					machines: listed.filter(isOwn),
 					teammates: listed.filter(isTeammate),
+					...(pool ? { pool } : {}),
 					error: "",
 				};
 				if (!sameJson(current, answer)) set(answer);

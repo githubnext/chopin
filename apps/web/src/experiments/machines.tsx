@@ -19,7 +19,7 @@ import type { NavigationDialogMotion } from "../navigation-dialog";
  * sidebar's count shares the same list.
  */
 export function useMachines() {
-	let { machines, teammates, error } = useLiveMachines(true);
+	let { machines, teammates, pool, error } = useLiveMachines(true);
 	let [recommended, setRecommended] = useState<string | null>(null);
 	useEffect(() => {
 		let abort = new AbortController();
@@ -53,7 +53,7 @@ export function useMachines() {
 			void liveMachines.load();
 		}
 	};
-	return { machines, teammates, error, recommended, forget, retry, favor, share };
+	return { machines, teammates, pool, error, recommended, forget, retry, favor, share };
 }
 
 /**

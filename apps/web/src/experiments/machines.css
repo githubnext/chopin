@@ -843,6 +843,24 @@
 	}
 }
 
+/* The server's pool, above the person's own machines: its size, then what of theirs runs there. */
+.machines-pool {
+	display: flex;
+	flex-direction: column;
+	gap: calc(var(--spacing) * 2);
+	border-radius: var(--radius-lg);
+	background: var(--color-page);
+	box-shadow: var(--shadow-resting);
+	padding: calc(var(--spacing) * 4);
+	font-size: var(--text-sm);
+}
+
+.machines-pool-title {
+	margin: 0;
+	font-size: var(--text-base);
+	font-weight: 600;
+}
+
 /* What runs on a machine: each launch's document, with what it is and for whom beneath it. */
 .machines-work {
 	display: flex;

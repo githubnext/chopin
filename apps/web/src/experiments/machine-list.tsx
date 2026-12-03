@@ -35,7 +35,7 @@ import { DisconnectMachineDialog, goTo, MachinesLoading, MachinesProblem } from 
 import { pairCommand, UPDATE_COMMAND } from "./setup-commands";
 
 import type { MouseEvent, ReactNode } from "react";
-import type { Machine, MachineWork, TeammateMachine } from "../machine-summary";
+import type { Machine, MachineWork, PoolGroup, TeammateMachine } from "../machine-summary";
 
 /** A row of the list: one of the person's own machines, or a teammate's shared with them. */
 type Listed = Machine | TeammateMachine;
@@ -244,6 +244,27 @@ function ShareSwitch(
 			{note && <span className="machines-secondary" id={finishingId}>{note}</span>}
 		</span>
 	);
+}
+
+/**
+ * The server's pool, which every admitted person may use: how many of its machines are connected,
+ * and what of the person's runs or waits there, with each one's place in the pool's line.
+ */
+export function PoolSection({ pool }: { pool: PoolGroup }) {
+	let headingId = useId();
+	return (
+		<section aria-labelledby={headingId} className="machines-pool">
+			<h2 className="machines-pool-title" id={headingId}>{pool.label}</h2>
+			<p className="machines-secondary">{poolWords(pool)}</p>
+			{pool.work.length > 0 && <WorkList work={pool.work} />}
+		</section>
+	);
+}
+
+/** What the pool is, in a sentence: how many of its machines are connected, and when it runs yours. */
+export function poolWords(pool: Pick<PoolGroup, "machines" | "connected">): string {
+	return `${pool.connected} of ${pool.machines} machine${pool.machines === 1 ? "" : "s"} `
+		+ "connected. Your work runs here when you have no machine of your own, or choose it.";
 }
 
 /**
@@ -583,37 +604,41 @@ export function YourMachines(
 			? <MachinesProblem code={machines.error} onRetry={machines.retry} />
 			: <MachinesLoading />;
 	}
+	let pool = machines.pool && <PoolSection pool={machines.pool} />;
 	if (!all.length) {
 		return machines.error
 			? <MachinesProblem code={machines.error} onRetry={machines.retry} />
-			: null;
+			: pool ?? null;
 	}
 	let list = all.filter(machine => machineMatches(machine, query, owner?.login));
 	return (
-		<section aria-labelledby={headingId} className="machines-section">
-			<h2 className="sr-only" id={headingId}>Your machines</h2>
-			{machines.error && <MachinesProblem code={machines.error} onRetry={machines.retry} />}
-			<label className="machines-search">
-				<SearchIcon aria-hidden="true" className="machines-search-icon" size={16} />
-				<span className="sr-only">Search machines</span>
-				<input
-					className="field"
-					onChange={event => setQuery(event.currentTarget.value)}
-					placeholder={phone ? "Search" : "Search by name, owner, host, version, agent…"}
-					type="search"
-					value={query}
-				/>
-			</label>
-			{!phone && (
-				<span className="machines-count">
-					{query ? `${list.length} of ${all.length}` : all.length}{" "}
-					machine{all.length === 1 ? "" : "s"}
-				</span>
-			)}
-			{phone
-				? <MachineRows list={list} machines={machines} owner={owner} />
-				: <MachineTable labelledBy={headingId} list={list} machines={machines} owner={owner} />}
-		</section>
+		<>
+			{pool}
+			<section aria-labelledby={headingId} className="machines-section">
+				<h2 className="sr-only" id={headingId}>Your machines</h2>
+				{machines.error && <MachinesProblem code={machines.error} onRetry={machines.retry} />}
+				<label className="machines-search">
+					<SearchIcon aria-hidden="true" className="machines-search-icon" size={16} />
+					<span className="sr-only">Search machines</span>
+					<input
+						className="field"
+						onChange={event => setQuery(event.currentTarget.value)}
+						placeholder={phone ? "Search" : "Search by name, owner, host, version, agent…"}
+						type="search"
+						value={query}
+					/>
+				</label>
+				{!phone && (
+					<span className="machines-count">
+						{query ? `${list.length} of ${all.length}` : all.length}{" "}
+						machine{all.length === 1 ? "" : "s"}
+					</span>
+				)}
+				{phone
+					? <MachineRows list={list} machines={machines} owner={owner} />
+					: <MachineTable labelledBy={headingId} list={list} machines={machines} owner={owner} />}
+			</section>
+		</>
 	);
 }
 
