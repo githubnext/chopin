@@ -17,6 +17,13 @@ import {
 	elevatedSteps,
 	SETUP_SCRIPT,
 } from "./windows-setup-elevated";
+import {
+	poolSignInWords,
+	SIGN_IN_FACTS,
+	type SignInFacts,
+	signInOf,
+	type WindowsSignIn,
+} from "./windows-signin";
 
 /** The programs' SHA-256 by name, as `scripts/build-binaries.ts` embeds them in a release. */
 declare const CHOPIN_WINDOWS_PROGRAM_HASHES: string | undefined;
@@ -48,6 +55,8 @@ export type WindowsSetupReport = {
 		| { state: "blocked" | "allowed"; exceptions: string[]; changedByChopin: boolean }
 		| { state: "unsupported" }
 		| { state: "unreadable"; error: string };
+	/** The sign-in `chopin status` runs in, which a pool machine's chopin runs in too (see `windows-signin.ts`). */
+	signIn?: WindowsSignIn;
 };
 
 /**
@@ -93,6 +102,7 @@ type MachineInfo = {
 	projection: boolean;
 	projectedFileSystem: boolean;
 	ntlmRecorded: boolean;
+	signIn: SignInFacts;
 	smb:
 		| WindowsSetupReport["smbNtlm"]
 		| ({ state: "blocked" | "allowed" } & Pick<NtlmState, "exceptions">);
@@ -116,11 +126,20 @@ const MACHINE_INFO = [
 	+ "programFiles = $pf; projection = (Test-Path -LiteralPath (Join-Path $dir 'chopin-checkout-projection.exe')); "
 	+ "projectedFileSystem = [bool]($f -and $f.StartType -ne 'Disabled'); "
 	+ "ntlmRecorded = (Test-Path -LiteralPath (Join-Path $dir 'ntlm-before.json')); "
-	+ "smb = $smb } | ConvertTo-Json -Compress -Depth 4",
+	+ `signIn = ${SIGN_IN_FACTS}; smb = $smb } | ConvertTo-Json -Compress -Depth 4`,
 ].join("; ");
 
 function machineInfo() {
 	return powershellJson<MachineInfo>(MACHINE_INFO);
+}
+
+/** The Windows sign-in this chopin runs in (see `windows-signin.ts`). */
+export async function windowsSignIn(): Promise<WindowsSignIn> {
+	return signInOf(
+		await powershellJson<SignInFacts>(
+			`$id = [Security.Principal.WindowsIdentity]::GetCurrent(); ${SIGN_IN_FACTS} | ConvertTo-Json -Compress`,
+		),
+	);
 }
 
 /** Reads what the setup did, as `chopin status` says it. */
@@ -151,6 +170,7 @@ export async function windowsSetupReport(): Promise<WindowsSetupReport> {
 		helper,
 		projection: info.projection,
 		projectedFileSystem: info.projectedFileSystem,
+		signIn: signInOf(info.signIn),
 		smbNtlm: smb.state === "blocked" || smb.state === "allowed"
 			? { state: smb.state, exceptions: smb.exceptions, changedByChopin: info.ntlmRecorded }
 			: smb.state === "unreadable"
@@ -159,8 +179,14 @@ export async function windowsSetupReport(): Promise<WindowsSetupReport> {
 	};
 }
 
-/** The lines `chopin status` says of the Windows setup. */
-export function windowsSetupWords(report: WindowsSetupReport): string[] {
+/**
+ * The lines `chopin status` says of the Windows setup, and on a pool machine of the sign-in its
+ * chopin runs in.
+ */
+export function windowsSetupWords(
+	report: WindowsSetupReport,
+	machine: { pool?: boolean } = {},
+): string[] {
 	let smb = report.smbNtlm;
 	let ntlm = smb.state === "unsupported"
 		? "this Windows can't refuse NTLM sign-ins to file shares (it needs Windows 11 24H2 or later), so a launch could write files to a share somewhere"
@@ -192,6 +218,14 @@ export function windowsSetupWords(report: WindowsSetupReport): string[] {
 				: "off, so a Planner can't read your checkout. Run `chopin windows setup`."
 		}`,
 		`NTLM sign-ins to file shares: ${ntlm}`,
+		...machine.pool && report.signIn
+			? [
+				`Sign-in: ${
+					poolSignInWords(report.signIn).join(" ")
+					|| `${report.signIn.account}, a local account Windows signs in by itself when it starts`
+				}`,
+			]
+			: [],
 	];
 }
 

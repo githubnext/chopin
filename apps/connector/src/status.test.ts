@@ -808,3 +808,32 @@ test("status says, on Windows, what chopin windows setup did", async () => {
 	let elsewhere = await collectStatus({ directory, server: "https://x", source: "config", host });
 	expect(formatStatus(elsewhere).join("\n")).not.toContain("Session helper");
 });
+
+/** What the Windows setup says of a machine whose chopin Windows signs no one in for at boot. */
+const NO_AUTO_LOGON = async () => ({
+	helper: { running: true as const, version: "0.1.0" },
+	projection: true,
+	projectedFileSystem: true,
+	smbNtlm: { state: "blocked" as const, exceptions: [], changedByChopin: false },
+	signIn: { account: "VM1\\chopin", computer: "VM1", session: 1 },
+});
+
+test("a Windows pool machine's status says when chopin's sign-in isn't Windows' own at boot", async () => {
+	let { directory, host } = await machine();
+	let windows = NO_AUTO_LOGON;
+	let text = async () =>
+		formatStatus(
+			await collectStatus({ directory, server: "https://x", source: "config", host, windows }),
+		).join("\n");
+	// A person's own machine: they sign in themselves.
+	expect(await text()).not.toContain("Sign-in:");
+	await writeFile(
+		join(directory, "config.json"),
+		JSON.stringify({
+			connect: { server: "https://x", command: ["agent"], planners: [], pool: true },
+		}),
+	);
+	expect(await text()).toContain(
+		"Sign-in: Windows signs no one in by itself when it starts, so after a restart this pool machine runs nothing until someone signs in as VM1\\chopin.",
+	);
+});

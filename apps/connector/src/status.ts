@@ -556,7 +556,9 @@ export function formatStatus(report: StatusReport, now = Date.now()) {
 				...service.notes.map(more),
 			]),
 		...(report.sandbox ? sandboxRows(report.sandbox) : []),
-		...(report.windows ? windowsSetupWords(report.windows).map(line => more(line)) : []),
+		...(report.windows
+			? windowsSetupWords(report.windows, { pool: report.pool }).map(line => more(line))
+			: []),
 		...(kept.kept || kept.running
 			? [
 				row(

@@ -200,6 +200,25 @@ sets PATH to System32, PATHEXT to `.EXE`, the module path to System32's, and the
 one only SYSTEM and the Administrators can open, and turns the module analysis cache and module
 autoloading off.
 
+## Pool machines
+
+A pool machine is one the server owns and lends to everyone it lets in (`chopin connect --pool`):
+every launch on it is a guest launch, and no person signs in to it. It is set up as
+[a machine no one signs in to](#setting-up-a-machine-no-one-signs-in-to): a local user of `chopin`'s
+own, not an administrator, whom Windows signs in by itself when it starts (auto-logon), so that after
+a restart it runs agents again without anyone signing in.
+
+`chopin` checks its sign-in as it connects, and `chopin status` says it on its `Sign-in` line:
+
+- On any Windows machine, `chopin` refuses to start in Windows' session 0, where services run, and
+  says why: Windows makes isolation sessions only for a program in a sign-in.
+- A pool machine's `chopin` says so when it runs as an account that isn't the computer's own (a
+  domain or Microsoft account), and when Windows signs no one, or someone else, in at boot. It runs
+  anyway: it is already in a sign-in, and only a restart would stop it.
+- It also says so when Winlogon's registry key holds the auto-logon password (`DefaultPassword`),
+  which every account on the machine can read (see [What the machine needs](#what-the-machine-needs)).
+  It reads only whether the value is there, never the value.
+
 ## File shares
 
 A launch's network leads nowhere but the proxy, but Windows' file sharing client works below it.

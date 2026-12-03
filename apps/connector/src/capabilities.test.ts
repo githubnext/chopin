@@ -25,3 +25,12 @@ test("--capability takes only labels, never the OS or architecture, and at most 
 	expect(() => checkCapabilities(many)).toThrow("at most 64 capabilities");
 	expect(checkCapabilities(many.slice(0, 62))).toHaveLength(62);
 });
+
+// GitHub's Windows runners are x64: what a Windows chopin there says of itself, by default.
+test.skipIf(process.platform !== "win32")(
+	"a Windows chopin names itself os:windows and its architecture as Windows runs it",
+	() => {
+		expect(ownCapabilities()).toEqual(["os:windows", `arch:${process.arch}`]);
+		expect(process.arch).toBe("x64");
+	},
+);

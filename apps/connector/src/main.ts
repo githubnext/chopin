@@ -758,6 +758,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 			pool,
 			recipes,
 			output,
+			...(poolMachine ? { poolMachine: true } : {}),
 			...(injected.support ? { host: injected.support } : {}),
 			unsupported(problem) {
 				if (lost) return;
@@ -1313,6 +1314,7 @@ async function installCommand(options: {
 				...(settings.installFrom ? { installFrom: settings.installFrom } : {}),
 			}),
 			output,
+			...(settings.pool ? { poolMachine: true } : {}),
 		});
 		try {
 			return options.check
