@@ -575,6 +575,44 @@ describe("transcript groups", () => {
 			expect(rowIds(groups)).toEqual([["prompt"], ["first-read"]]);
 			expect(groups[1]).toMatchObject({ messages: [{ id: "first-read", working: true }] });
 		});
+
+		let streamed = (text: string) =>
+			group([
+				entry("prompt", { kind: "member", handle: "ana" }, "@chopin explain it"),
+				{ ...entry("reply", { kind: "agent" }, text), streaming: true },
+			], working());
+
+		it.each([
+			["a link", "[model.ts](apps/web/src/chat/model.ts) now drops"],
+			["a bold link", "**[PR #1089](https://github.com/githubnext/chopin/pull/1089) fixes"],
+			["a task list", "- [x] First item\n- [ ] Second"],
+			["code holding brackets", "`[a, b]` is a tuple"],
+			["an angle-bracketed type", "<Questionnaire> renders"],
+		])(
+			"draws a turn's work on a reply that opens with %s as it streams in, on one row",
+			(_, text) => {
+				let groups = streamed(text);
+
+				expect(rowIds(groups)).toEqual([["prompt"], ["reply"]]);
+				expect(groups[1]).toMatchObject({ messages: [{ id: "reply", working: true }] });
+			},
+		);
+
+		it.each([
+			["a link whose address has not begun", "[model.ts"],
+			["a definition", "[x]: http://a"],
+			["a character reference", "&nbsp;"],
+			["what may yet be a rule", "- -"],
+		])(
+			"waits for a reply that opens with %s to settle before drawing the work on it",
+			(_, text) => {
+				let working = streamed(text).flatMap(item =>
+					item.kind === "messages" ? item.messages.filter(message => message.working) : []
+				);
+
+				expect(working.map(message => message.id)).toEqual(["turn-1"]);
+			},
+		);
 	});
 
 	it("keeps one inspectable work anchor while its connection is offline", () => {

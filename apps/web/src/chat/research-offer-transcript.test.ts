@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { Transcript } from "./transcript";
 import { researchTranscript } from "./research-transcript";
 import type { ConversationPlan } from "@chopin/protocol";
+import type { Group } from "./model";
 import type { ResearchRequestStore } from "../research-requests";
 
 // Exact archive446a9779a937fa5be7cd3eb52fd7f3023d691ed2, apps/web/src/chat/research-offer.test.ts.
@@ -144,6 +145,24 @@ test("an offer whose message draws no row follows the row that message is drawn 
 
 	expect(groups.map(item => item.kind === "messages" ? item.messages.map(m => m.id) : item.kind))
 		.toEqual([["source-1", "source-2"], "research"]);
+});
+
+test("an offer whose message has no drawn row before it comes first, and one drawn at a notice follows the notice", () => {
+	let [offer] = offerState("offered").researchOffers!;
+	let at = (messageId: string) => ({ ...offer!, source: { ...offer!.source, messageId } });
+	let notice: Group = { kind: "system", id: "notice", text: "chopin connected.", ts: 1 };
+	let groups = researchTranscript(
+		[notice, { kind: "messages", author: { kind: "member", handle: "ana" }, messages }],
+		[{ ...at("first"), id: "offer-top" }, { ...at("after-notice"), id: "offer-notice" }],
+		new Map([["first", null], ["after-notice", "notice"]]),
+	);
+
+	expect(groups.map(item => item.kind === "research" ? item.offer.id : item.kind)).toEqual([
+		"offer-top",
+		"system",
+		"offer-notice",
+		"messages",
+	]);
 });
 
 test("a ready request linked from a visible offer card announces itself only on the card", () => {
