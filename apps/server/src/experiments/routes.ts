@@ -4242,9 +4242,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	});
 	/**
 	 * The pool's scaler fences an Azure VM that never paired before deleting it, so it can't pair in
-	 * between and be given work: `204` once fenced (now or before), `409` `attestation-in-use` with
-	 * the machine that paired as it, which the scaler must retire first. The ID is read as pairing
-	 * reads it, so `invalid-request` for one that names no virtual machine, which would fence none.
+	 * between and be given work: `204` once fenced (now or before), or once the machine that paired
+	 * as it is revoked or retired, as it never pairs again; `409` `attestation-in-use` with the live
+	 * machine that paired as it, which the scaler must retire first. The ID is read as pairing reads
+	 * it, so `invalid-request` for one that names no virtual machine, which would fence none.
 	 */
 	route("POST", "/api/pool/attestations/fence", async request => {
 		await scalerOrOperator(request);

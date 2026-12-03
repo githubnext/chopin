@@ -553,6 +553,12 @@ test("a pool machine pairs with its Azure VM's attestation once, ever, even afte
 	};
 	let pair = (attestation: string) =>
 		context.request("/api/connector/pairings", { pool: true, attestation });
+	let scaler = (await (await send(context, "POST", "/api/pool/scaler-tokens", {
+		body: { name: "scaler" },
+		cookie: context.alice.cookie,
+	})).json()).token as string;
+	let fence = (resourceId: string) =>
+		send(context, "POST", "/api/pool/attestations/fence", { body: { resourceId }, token: scaler });
 	// Two at once: one pairs.
 	let raced = await Promise.all([pair(token()), pair(token())]);
 	expect(raced.map(response => response.status).sort()).toEqual([200, 409]);
@@ -567,6 +573,10 @@ test("a pool machine pairs with its Azure VM's attestation once, ever, even afte
 	expect(await raced.find(response => response.status === 409)!.json()).toEqual({
 		error: "attestation-in-use",
 	});
+	// A VM a live machine paired as is the scaler's to retire, never to fence.
+	let inUse = await fence(vm);
+	expect(inUse.status).toBe(409);
+	expect(await inUse.json()).toEqual({ error: "attestation-in-use", machine: machine.id });
 	// Once it is revoked, even a token issued since pairs nothing: a VM pairs so once.
 	let revoked = await send(context, "POST", `/api/pool/machines/${machine.id}/revoke`, {
 		body: {},
@@ -576,6 +586,10 @@ test("a pool machine pairs with its Azure VM's attestation once, ever, even afte
 	let fresh = await pair(token({ iat: now + 1, nbf: now + 1 }));
 	expect(fresh.status).toBe(409);
 	expect(await fresh.json()).toEqual({ error: "attestation-in-use" });
+	// Nothing live has it now, so a scaler that finds the VM still there fences it, and it still
+	// pairs nothing.
+	expect((await fence(vm)).status).toBe(204);
+	expect((await pair(token({ iat: now + 2, nbf: now + 2 }))).status).toBe(409);
 	// Something not a virtual machine, or not signed by the tenant, pairs nothing.
 	let scaleSet = await pair(
 		token({ xms_mirid: `${rg}/providers/microsoft.compute/virtualmachinescalesets/pool` }),
@@ -588,12 +602,6 @@ test("a pool machine pairs with its Azure VM's attestation once, ever, even afte
 	expect(await elsewhere.json()).toEqual({ error: "attestation-invalid" });
 	// The scaler fences a VM that never paired before deleting it: it pairs nothing from then on,
 	// and of a fence and a pairing at once, one wins.
-	let scaler = (await (await send(context, "POST", "/api/pool/scaler-tokens", {
-		body: { name: "scaler" },
-		cookie: context.alice.cookie,
-	})).json()).token as string;
-	let fence = (resourceId: string) =>
-		send(context, "POST", "/api/pool/attestations/fence", { body: { resourceId }, token: scaler });
 	let unpaired = `${rg}/providers/microsoft.compute/virtualmachines/pool-vm-2`;
 	// Only a virtual machine's ID, as pairing reads it, fences one: anything else fences nothing.
 	let odds = ["pool-vm-2", `${unpaired} `, `${rg}/providers/microsoft.compute/virtualmachines/a b`];
@@ -611,10 +619,39 @@ test("a pool machine pairs with its Azure VM's attestation once, ever, even afte
 	expect([paired.status, fenced.status].sort()).toEqual(
 		paired.status === 200 ? [200, 409] : [204, 409],
 	);
-	// A VM that paired is the scaler's to retire, never to fence.
-	let inUse = await fence(vm);
-	expect(inUse.status).toBe(409);
-	expect(await inUse.json()).toEqual({ error: "attestation-in-use", machine: machine.id });
+	// A VM whose machine the scaler retired, and whose deletion then failed, is fenced when the
+	// scaler finds it again, never stuck in use.
+	let retiring = `${rg}/providers/microsoft.compute/virtualmachines/pool-vm-5`;
+	let pairedRetiring = await pair(token({ xms_mirid: retiring }));
+	expect(pairedRetiring.status).toBe(200);
+	let retired = await context.auth.machines.authenticate((await pairedRetiring.json()).token);
+	expect((await fence(retiring)).status).toBe(409);
+	let manage = (action: string) =>
+		send(context, "POST", `/api/pool/machines/${retired.id}/${action}`, {
+			body: {},
+			token: scaler,
+		});
+	expect((await manage("drain")).status).toBe(204);
+	expect((await manage("retire")).status).toBe(204);
+	expect((await fence(retiring)).status).toBe(204);
+	let afterRetire = await pair(token({ xms_mirid: retiring, iat: now + 1, nbf: now + 1 }));
+	expect(afterRetire.status).toBe(409);
+	expect(await afterRetire.json()).toEqual({ error: "attestation-in-use" });
+	// A Flexible scale set's VMs share one user-assigned identity: each pairs as the VM its token
+	// names.
+	let identity = `${rg}/providers/microsoft.managedidentity/userassignedidentities/pool-id`;
+	let members = ["pool-vm-6", "pool-vm-7"].map(name =>
+		`${rg}/providers/microsoft.compute/virtualmachines/${name}`
+	);
+	let pairedMembers = [];
+	for (let member of members) {
+		let answer = await pair(token({ xms_mirid: identity, xms_az_rid: member }));
+		expect(answer.status, member).toBe(200);
+		pairedMembers.push(
+			(await context.auth.machines.authenticate((await answer.json()).token)).resourceId,
+		);
+	}
+	expect(pairedMembers).toEqual(members);
 	// The tenant's keys out of reach: a retryable answer, never a refusal of the machine.
 	let unreachable = await setup(undefined, {
 		operators: ["alice"],

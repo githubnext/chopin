@@ -165,7 +165,8 @@ export interface MachineStore {
 	create(machine: CreateMachine): Promise<void>;
 	/**
 	 * Fence the Azure VM `resourceId` (lower-cased), so it never pairs by its attestation, unless a
-	 * machine paired as it already, whose id is returned. Fencing one fenced already is no change.
+	 * live machine paired as it, whose id is returned. One whose machine was revoked or retired
+	 * never pairs again either, and reads as fenced. Fencing one fenced already is no change.
 	 */
 	fenceResource(resourceId: string, now: Date): Promise<{ machineId?: string }>;
 	get(id: string): Promise<StoredMachine | undefined>;

@@ -61,7 +61,8 @@ export class MemoryMachineStore implements MachineStore {
 	async fenceResource(resourceId: string, _now: Date) {
 		let found = this.#attestations.get(resourceId);
 		if (!found) this.#attestations.set(resourceId, {});
-		return found?.machineId === undefined ? {} : { machineId: found.machineId };
+		let paired = found?.machineId === undefined ? undefined : this.#machines.get(found.machineId);
+		return paired && !paired.revokedAt ? { machineId: paired.id } : {};
 	}
 	has(id: string): boolean {
 		return this.#machines.has(id);
