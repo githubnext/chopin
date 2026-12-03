@@ -21,8 +21,19 @@ import type { Page } from "@playwright/test";
  * block that is left out of layout makes the browser lay that block out again for the read: with
  * tables scrolled sideways and a drag in progress, a snapshot took seconds, and each action takes
  * two. No reader of the page does that; only the trace does, so these tests run without one.
+ *
+ * Chromium paints only the part of a tile that changed onto what the tile already held, and a
+ * rounded corner drawn through that clip can come out a shade apart from the same corner drawn
+ * whole: the Chat composer's corners, 13 pixels off by one level. Which parts a drag repaints is not
+ * what a keyboard step repaints, so the two pictures below differed in half the runs of the same
+ * page for the Projects sidebar's edge, and now and then for Chat's. Whole tiles are painted each
+ * time instead, so a picture depends only on what the page shows.
  */
-test.use({ trace: "off", viewport: { width: 1440, height: 900 } });
+test.use({
+	trace: "off",
+	viewport: { width: 1440, height: 900 },
+	launchOptions: { args: ["--disable-partial-raster"] },
+});
 
 const SECTIONS = 14;
 const PARAGRAPH = "The rollout of the token service goes team by team, and each team signs off "
