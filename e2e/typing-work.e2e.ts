@@ -20,16 +20,18 @@ test.use({ trace: "off", viewport: { width: 1440, height: 900 } });
 
 const SECTIONS = 40;
 
-function document(): string {
-	let decision = (index: number) =>
-		`<Questionnaire id="01K0N4TR8K7JGM4R1J7PW4R${String(index).padStart(3, "0")}">\n`
-		+ `<Question id="01K0N4V4E7Y6P4MJ5WD8XZF${String(index).padStart(3, "0")}" header="Rollout" `
+/** A one-question decision card, its ids numbered from `index`. */
+function decision(index: number): string {
+	let n = String(index).padStart(3, "0");
+	return `<Questionnaire id="01K0N4TR8K7JGM4R1J7PW4R${n}">\n`
+		+ `<Question id="01K0N4V4E7Y6P4MJ5WD8XZF${n}" header="Rollout" `
 		+ `prompt="How should we **deploy** step ${index}?" multiple="false">\n`
-		+ `<Option id="01K0N4W3B7P27CBAEC7A8C8${String(index).padStart(3, "0")}" label="Canary" />\n`
-		+ `<Option id="01K0N4W3B7P27CBAEC7A8D8${
-			String(index).padStart(3, "0")
-		}" label="All at once" />\n`
+		+ `<Option id="01K0N4W3B7P27CBAEC7A8C8${n}" label="Canary" />\n`
+		+ `<Option id="01K0N4W3B7P27CBAEC7A8D8${n}" label="All at once" />\n`
 		+ "</Question>\n</Questionnaire>\n\n";
+}
+
+function document(): string {
 	let sections = Array.from(
 		{ length: SECTIONS },
 		(_, index) =>

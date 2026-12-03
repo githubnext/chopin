@@ -11,6 +11,7 @@
 
 import { describe, expect, it } from "bun:test";
 import { createHeadlessEditor } from "@lexical/headless";
+import { $createLinkNode, $isLinkNode } from "@lexical/link";
 import { createYjsBinding, syncLexicalUpdateToYjs, syncYjsChangesToLexical } from "@lexical/yjs";
 import {
 	$createParagraphNode,
@@ -45,9 +46,13 @@ import {
 	registry,
 } from "@chopin/dialect";
 
+import { registerDocumentTitle } from "./document-title";
 import { registerPlanHistory } from "./history";
 import { registerNodeList } from "./node-list";
 import { collectPlanState, QuestionnaireStore } from "./questionnaires";
+import { registerLinkGuard } from "./toolbar/link-guard";
+import { compactCardGaps } from "./widgets/card-gap";
+import { registerCalloutNormalization } from "./widgets/callout-shape";
 
 import type { Binding, Provider } from "@lexical/yjs";
 import type { EditorState, ElementNode, LexicalEditor, LexicalNode } from "lexical";
@@ -181,37 +186,8 @@ function document(sections: number): string {
 	return parts.join("\n");
 }
 
-/** A browser's editor in a room: edits go to Yjs, and undo comes back from it. */
-async function browser(source: string) {
-	let seed = createHeadlessEditor({
-		nodes: REGISTRY.nodes,
-		onError(err) {
-			throw err;
-		},
-	});
-	let seedDoc = new Y.Doc();
-	let seedBinding = createYjsBinding({
-		editor: seed,
-		id: "plan",
-		doc: seedDoc,
-		docMap: new Map([["plan", seedDoc]]),
-	});
-	seed.registerUpdateListener((
-		{ dirtyElements, dirtyLeaves, editorState, normalizedNodes, prevEditorState, tags },
-	) =>
-		syncLexicalUpdateToYjs(
-			seedBinding,
-			PROVIDER,
-			prevEditorState,
-			editorState,
-			dirtyElements,
-			dirtyLeaves,
-			normalizedNodes,
-			tags,
-		)
-	);
-	importPlan(seed, source, { registry: REGISTRY });
-
+/** A headless editor bound to its own Y.Doc, as `collaboration.tsx` binds the browser's. */
+function bound() {
 	let editor = createHeadlessEditor({
 		nodes: REGISTRY.nodes,
 		onError(err) {
@@ -238,16 +214,52 @@ async function browser(source: string) {
 				tags,
 			),
 	);
+	return { editor, doc, binding };
+}
+
+/** The transforms the browser's editor runs, as `PlanEditor`'s plugins register them. */
+function transforms(editor: LexicalEditor) {
+	registerLinkGuard(editor);
+	registerCalloutNormalization(editor);
+	registerDocumentTitle(editor);
+	editor.registerNodeTransform(RootNode, () => void compactCardGaps());
+}
+
+/**
+ * A browser's editor in a room, with a peer: edits go to Yjs, undo comes back from it, and the
+ * peer's edits arrive as remote changes. Both run the browser's transforms.
+ */
+async function browser(source: string) {
+	let peer = bound();
+	transforms(peer.editor);
+	importPlan(peer.editor, source, { registry: REGISTRY });
+
+	let { editor, doc, binding } = bound();
+	transforms(editor);
 	let history = registerPlanHistory(editor, binding, { captureTimeout: 0 });
 	binding.root.getSharedType().observeDeep((events, transaction) => {
 		if (transaction.origin === binding) return;
 		syncYjsChangesToLexical(binding, PROVIDER, events, transaction.origin instanceof Y.UndoManager);
 		history.react();
 	});
-	Y.applyUpdate(doc, Y.encodeStateAsUpdate(seedDoc), REMOTE);
+	peer.binding.root.getSharedType().observeDeep((events, transaction) => {
+		if (transaction.origin === peer.binding) return;
+		syncYjsChangesToLexical(peer.binding, PROVIDER, events, false);
+	});
+	Y.applyUpdate(doc, Y.encodeStateAsUpdate(peer.doc), REMOTE);
+	doc.on("update", (update: Uint8Array, origin: unknown) => {
+		if (origin !== REMOTE) Y.applyUpdate(peer.doc, update, REMOTE);
+	});
+	peer.doc.on("update", (update: Uint8Array, origin: unknown) => {
+		if (origin !== REMOTE) Y.applyUpdate(doc, update, REMOTE);
+	});
 	// Lexical commits a change from Yjs in a microtask.
-	await new Promise(resolve => setTimeout(resolve, 0));
-	return { editor, history };
+	await settle();
+	return { editor, history, peer: peer.editor };
+}
+
+function settle(): Promise<void> {
+	return new Promise(resolve => setTimeout(resolve, 0));
 }
 
 /** Follows one list and checks it against the whole walk after every update. */
@@ -428,19 +440,56 @@ const EDITS: Record<string, Edit> = {
 			pickOne($blocks(), next)?.insertAfter($createCodeBlockNode("rust", "fn batched() {}"));
 		}, { discrete: true });
 	},
+	/**
+	 * A pasted link whose address the link guard puts right. The guard's transform writes the link,
+	 * which marks the block around it again as a mere ancestor, though this update wrote the block.
+	 */
+	link(editor, next) {
+		editor.update(() => {
+			let blocks = $blocks().filter(node =>
+				node.getType() === "paragraph" || node.getType() === "heading"
+			);
+			// An empty line half the time, where the link is what makes it prose.
+			let empty = blocks.filter(node => node.getChildrenSize() === 0);
+			let block = pickOne(empty.length && next() < 0.5 ? empty : blocks, next);
+			let link = $createLinkNode(next() < 0.5 ? "example.com" : " https://example.com/a ");
+			link.append($createTextNode("Docs"));
+			if (block && next() < 0.5) block.append(link);
+			else block?.insertAfter($createParagraphNode().append(link));
+		}, { discrete: true });
+	},
+	/** A selection across several blocks, removed: the blocks between go, the two ends merge. */
+	cut(editor, next) {
+		editor.update(() => {
+			let texts = $all().filter($isTextNode);
+			if (texts.length < 4) return;
+			let from = Math.floor(next() * (texts.length - 3));
+			let to = from + 1 + Math.floor(next() * Math.min(12, texts.length - from - 1));
+			let selection = $createRangeSelection();
+			selection.anchor.set(
+				texts[from]!.getKey(),
+				Math.floor(texts[from]!.getTextContentSize() / 2),
+				"text",
+			);
+			selection.focus.set(
+				texts[to]!.getKey(),
+				Math.floor(texts[to]!.getTextContentSize() / 2),
+				"text",
+			);
+			$setSelection(selection);
+			selection.removeText();
+		}, { discrete: true });
+	},
 	undo(editor) {
 		editor.dispatchCommand(UNDO_COMMAND, undefined);
 	},
 	redo(editor) {
 		editor.dispatchCommand(REDO_COMMAND, undefined);
 	},
-	/** A state read back from JSON: every node is new. */
-	parsed(editor) {
-		editor.setEditorState(
-			editor.parseEditorState(JSON.stringify(editor.getEditorState().toJSON())),
-		);
-	},
 };
+
+/** The edits a peer makes: everything but undo and redo, which are this editor's own. */
+const LOCAL = Object.keys(EDITS).filter(name => !["undo", "redo"].includes(name));
 
 let decisions = 0;
 
@@ -457,6 +506,13 @@ function decision(prompt: string) {
 			options: [{ id: `${id}O`, label: "Canary" }],
 		}],
 	};
+}
+
+/** A one-question decision card in the document's own syntax, its ids numbered `n`. */
+function card(n: string): string {
+	return `<Questionnaire id="01K0N4TR8K7JGM4R1J7PW4R${n}">\n`
+		+ `<Question id="01K0N4V4E7Y6P4MJ5WD8XZF${n}" header="Rollout" prompt="Which way?" multiple="false">\n`
+		+ `<Option id="01K0N4W3B7P27CBAEC7A8C8${n}" label="Canary" />\n</Question>\n</Questionnaire>\n`;
 }
 
 const DECISIONS: Record<string, Edit> = {
@@ -514,15 +570,7 @@ describe("node list", () => {
 		async () => {
 			for (let seed = 1; seed <= 10; seed++) {
 				let next = random(seed);
-				let { editor } = await browser(document(12));
-				// A transform that writes a node while a whole state is put back, so the state's own marks
-				// are not all there is: whatever it marks, the nodes the state changed stay unmarked.
-				let putting = false;
-				editor.registerNodeTransform(RootNode, root => {
-					if (!putting) return;
-					putting = false;
-					root.getLastChild()?.markDirty();
-				});
+				let { editor, peer } = await browser(document(12));
 				let lists = [follow(editor, $block), follow(editor, $callout), follow(editor, $topLevel)];
 				// Code, formulas and callouts from the start, so each list has something to keep.
 				for (let list of lists) expect(list.lists.at(-1)!.length).toBeGreaterThan(3);
@@ -530,17 +578,19 @@ describe("node list", () => {
 					for (let list of lists) list.check();
 				};
 				check();
-				let names = Object.keys(EDITS);
-				let earlier: EditorState[] = [];
+				let names = [...Object.keys(EDITS), "remote", "remote"];
 				for (let step = 0; step < 150; step++) {
 					let name = pickOne(names, next)!;
 					try {
-						EDITS[name]!(editor, next);
+						if (name === "remote") {
+							name = `the peer's ${pickOne(LOCAL, next)}`;
+							EDITS[name.slice("the peer's ".length)]!(peer, next);
+						} else EDITS[name]!(editor, next);
 					} catch (err) {
 						throw new Error(`seed ${seed}, step ${step}, ${name}: ${String(err)}`, { cause: err });
 					}
-					// Undo arrives from Yjs a microtask later.
-					await Promise.resolve();
+					// Undo and the peer's edits arrive from Yjs, and Lexical commits them in a microtask.
+					await settle();
 					try {
 						check();
 					} catch (err) {
@@ -548,19 +598,68 @@ describe("node list", () => {
 							cause: err,
 						});
 					}
-					earlier.push(editor.getEditorState());
-					if (next() < 0.03 && earlier.length > 5) {
-						// A state from a few steps back, put back whole without being parsed.
-						putting = true;
-						editor.setEditorState(earlier.at(-5)!);
-						putting = false;
-						check();
-					}
 				}
 				for (let list of lists) {
 					expect(list.checked()).toBeGreaterThan(150);
 					list.stop();
 				}
+			}
+		},
+		60_000,
+	);
+
+	it(
+		"reads a whole state put back, read back from JSON or from a few edits ago, from the top",
+		async () => {
+			for (let seed = 1; seed <= 6; seed++) {
+				let next = random(50 + seed);
+				// No Yjs here: a state put back whole is not a change the binding could send.
+				let editor = createHeadlessEditor({
+					nodes: REGISTRY.nodes,
+					onError(err) {
+						throw err;
+					},
+				});
+				transforms(editor);
+				importPlan(editor, document(12), { registry: REGISTRY });
+				// A transform that writes a node while a state is put back, so the state's own marks are
+				// not all there is: whatever it marks, the nodes the state changed stay unmarked.
+				let putting = false;
+				editor.registerNodeTransform(RootNode, root => {
+					if (!putting) return;
+					putting = false;
+					root.getLastChild()?.markDirty();
+				});
+				let lists = [follow(editor, $block), follow(editor, $callout), follow(editor, $topLevel)];
+				let earlier: EditorState[] = [];
+				let puts = 0;
+				for (let step = 0; step < 120; step++) {
+					let name = pickOne(LOCAL, next)!;
+					let choice = next();
+					if (choice < 0.1 && earlier.length > 5) {
+						name = "a state from five edits ago";
+						putting = true;
+						editor.setEditorState(earlier.at(-5)!);
+						putting = false;
+						puts++;
+					} else if (choice < 0.15) {
+						name = "a state read back from JSON";
+						editor.setEditorState(
+							editor.parseEditorState(JSON.stringify(editor.getEditorState().toJSON())),
+						);
+						puts++;
+					} else EDITS[name]!(editor, next);
+					try {
+						for (let list of lists) list.check();
+					} catch (err) {
+						throw new Error(`seed ${seed}, step ${step}, after ${name}: ${String(err)}`, {
+							cause: err,
+						});
+					}
+					earlier.push(editor.getEditorState());
+				}
+				expect(puts).toBeGreaterThan(5);
+				for (let list of lists) list.stop();
 			}
 		},
 		60_000,
@@ -615,7 +714,7 @@ describe("node list", () => {
 		async () => {
 			for (let seed = 1; seed <= 8; seed++) {
 				let next = random(100 + seed);
-				let { editor } = await browser(document(8));
+				let { editor, peer } = await browser(document(8));
 				let store = new QuestionnaireStore();
 				store.attach(editor);
 				store.setDocumentSynced(true);
@@ -623,19 +722,22 @@ describe("node list", () => {
 				// As QuestionnaireObserver wires it.
 				store.readDocument(editor);
 				editor.registerUpdateListener(update => store.readDocument(editor, update));
-				let edits = { ...EDITS, ...DECISIONS };
-				// Decisions' own edits as often as all the rest together.
-				let names = [...Object.keys(EDITS), ...Array(4).fill(Object.keys(DECISIONS)).flat()];
-				let earlier: EditorState[] = [];
+				let edits: Record<string, Edit> = { ...EDITS, ...DECISIONS };
+				// Decisions' own edits as often as all the rest together, and some of each by the peer.
+				let names = [
+					...Object.keys(EDITS),
+					...Array(4).fill(Object.keys(DECISIONS)).flat(),
+					"remote",
+					"remote",
+				];
 				for (let step = 0; step < 150; step++) {
 					let name = pickOne(names, next)!;
-					edits[name]!(editor, next);
-					await Promise.resolve();
-					earlier.push(editor.getEditorState());
-					if (next() < 0.05 && earlier.length > 5) {
-						name = "a state put back";
-						editor.setEditorState(earlier.at(-5)!);
-					}
+					if (name === "remote") {
+						let local = pickOne([...LOCAL, ...Object.keys(DECISIONS)], next)!;
+						name = `the peer's ${local}`;
+						edits[local]!(peer, next);
+					} else edits[name]!(editor, next);
+					await settle();
 					let expected = editor.getEditorState().read(collectPlanState);
 					try {
 						expect(store.snapshot()).toEqual(expected.entries);
@@ -680,6 +782,38 @@ describe("node list", () => {
 		DECISIONS.reword!(editor, random(1));
 		expect(reads).toBe(1);
 		expect(store.snapshot()[0]!.value.questions[0]!.prompt).toBe("How should we deploy??");
+	});
+
+	it("sees a block written by a transform's edit below it, as a pasted link's address put right", async () => {
+		let { editor } = await browser(`# Decks\n\n${card("201")}\n${card("202")}`);
+		let store = new QuestionnaireStore();
+		store.attach(editor);
+		store.setDocumentSynced(true);
+		await settle();
+		store.readDocument(editor);
+		editor.registerUpdateListener(update => store.readDocument(editor, update));
+		editor.update(() => {
+			let first = $all().find($isQuestionnaireNode)!;
+			first.insertAfter($createParagraphNode());
+		}, { discrete: true });
+		await settle();
+		// Two decisions with an empty line between them are one deck, and the document has no prose.
+		expect(store.runOf("01K0N4TR8K7JGM4R1J7PW4R201")).toHaveLength(2);
+		expect(store.contentSnapshot()).toBe(false);
+
+		editor.update(() => {
+			let empty = $getRoot().getChildren().find(node => node.getType() === "paragraph")!;
+			(empty as ElementNode).append($createLinkNode("example.com").append($createTextNode("Docs")));
+		}, { discrete: true });
+		await settle();
+		let url = editor.getEditorState().read(() => {
+			let link = $all().find($isLinkNode);
+			return $isLinkNode(link) ? link.getURL() : undefined;
+		});
+		expect(url).toBe("https://example.com");
+		// The link is prose between them: the deck splits, and the document holds content.
+		expect(store.runOf("01K0N4TR8K7JGM4R1J7PW4R201")).toBeUndefined();
+		expect(store.contentSnapshot()).toBe(true);
 	});
 
 	it("sees the last block of the top level go", async () => {

@@ -75,18 +75,26 @@ type Read = {
  * Whether an update can have changed what `collectPlanState` reads: a questionnaire written, added
  * or gone, wherever it sits, or the top level's blocks. A questionnaire is a decorator holding its
  * whole value in its own field, and what the top level is read for is each block's own fields (its
- * type, a heading's tag, a paragraph's count of children, its place), so writing one of those
- * writes that node. A block added, moved or replaced there is written itself, and one removed
- * writes its neighbours or leaves the count different. Typing in a paragraph writes its text and
- * only marks the paragraph, so it is not. (Lexical writes the root on every edit, so the root
- * being written says nothing.)
+ * type, a heading's tag, a paragraph's count of children, its place), so changing one of those
+ * makes that node a new object. A block added, moved or replaced there is a new object itself, and
+ * one removed changes its neighbours or the count. Typing in a paragraph changes its text and only
+ * marks the paragraph, so it is not.
+ *
+ * Written is read from the node map, not from the dirty mark's flag: a transform that writes below
+ * a block (a pasted link's address put right) marks the block again as a mere ancestor, though the
+ * update wrote the block itself. (Lexical writes the root on every edit, so the root says nothing.)
  */
-function $touchesPlanState({ dirtyElements, dirtyLeaves }: DocumentUpdate, read: Read): boolean {
+function $touchesPlanState(
+	{ dirtyElements, dirtyLeaves, prevEditorState }: DocumentUpdate,
+	read: Read,
+): boolean {
+	let before = prevEditorState._nodeMap;
 	let written = (key: NodeKey) => {
 		let node = $getNodeByKey(key);
-		return !!node && ($isQuestionnaireNode(node) || $isRootNode(node.getParent()));
+		return !!node && before.get(key) !== node
+			&& ($isQuestionnaireNode(node) || $isRootNode(node.getParent()));
 	};
-	for (let [key, intended] of dirtyElements) if (intended && written(key)) return true;
+	for (let key of dirtyElements.keys()) if (written(key)) return true;
 	for (let key of dirtyLeaves) if (written(key)) return true;
 	return $getRoot().getChildrenSize() !== read.blocks
 		|| read.questionnaires.some(key => !$getNodeByKey(key));

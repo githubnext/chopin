@@ -384,7 +384,7 @@ function Toggle({ collapsed, onToggle }: { collapsed: boolean; onToggle: () => v
 const Preview = memo(function Preview(
 	{ block, element, editor, collapsed, disabled, editing, onToggle, onHidable, reading }: {
 		block: Block;
-		/** The block's element. Lexical makes a new one when the block moves to another parent. */
+		/** The block's element, which Lexical draws anew when it reconciles everything again. */
 		element: HTMLElement | null;
 		editor: LexicalEditor;
 		collapsed: boolean;
@@ -508,7 +508,7 @@ const Preview = memo(function Preview(
 	 *
 	 * Rewritten on every commit rather than only when it changes. Lexical
 	 * replaces the element whenever `updateDOM` returns true (math flipping
-	 * inline) or the block moves to another parent, which would drop the
+	 * inline) or it reconciles everything again, which would drop the
 	 * attribute while this still believed it had been set; a new element is a
 	 * new prop, so it commits again.
 	 *

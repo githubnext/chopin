@@ -412,7 +412,7 @@ export function TabsPlugin() {
 	let [editor] = useLexicalComposerContext();
 	let disabled = useCellValue(readOnly$);
 	let groups = useNodeList(editor, $group, sameGroup);
-	// A panel's `hidden` is on its element, which Lexical makes anew when the group moves.
+	// A panel's `hidden` is on its element, which Lexical draws anew when it reconciles everything.
 	let elements = useElements(
 		editor,
 		useMemo(() => groups.flatMap(group => [group.key, ...group.tabs.map(tab => tab.key)]), [
