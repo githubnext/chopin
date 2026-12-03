@@ -224,6 +224,61 @@ test("Show in chat to a message that draws nothing, with nothing drawn before it
 	expect(once(gate.asked)).toEqual([]);
 });
 
+test("Show in chat after the reader read a page at the top reads back to the link, and no page past it", async ({ join, page, seed }) => {
+	let entries = transcript(1000);
+	let cited = entries.find(entry => entry.id === "message-300")!;
+	let { chat, gate } = await opened(page, join, seed, entries, cited);
+	// Up at the top, a page read: where the reader was is noted there, and the jump goes from it.
+	await chat.locator('[data-chat-message-id="message-990"]').click();
+	await page.keyboard.press("Home");
+	await expect.poll(() => gate.asks()).toBe(1);
+	await expect.poll(async () => (await shown(chat)).length).toBe(400);
+	await settled(chat);
+	await showInChat(page, cited);
+	await expect(chat.locator('[data-chat-message-id="message-300"]')).toHaveAttribute(
+		"data-source-exact",
+		"true",
+	);
+	await expect.poll(() => inPane(chat, "message-300")).toBe(true);
+	// The jump up to it is not the reader going up: nothing more is read.
+	await settled(chat);
+	await page.waitForTimeout(1_000);
+	expect(await inPane(chat, "message-300")).toBe(true);
+	expect(gate.asked).toHaveLength(2);
+	expect(gate.asked[1]).toMatchObject({ until: "message-300" });
+});
+
+test("rows near the top that grow with no scroll, then the browser keeping the reader's place, read nothing", async ({ join, page, seed }) => {
+	let entries = transcript(1000);
+	let cited = entries.find(entry => entry.id === "message-805")!;
+	let { chat, gate } = await opened(page, join, seed, entries, cited);
+	await showInChat(page, cited);
+	await expect(chat.locator('[data-chat-message-id="message-805"]')).toHaveAttribute(
+		"data-source-exact",
+		"true",
+	);
+	await settled(chat);
+	let grow = (id: string, height: number) =>
+		chat.locator(`[data-chat-message-id="${id}"]`).evaluate((row, height) => {
+			let block = row.ownerDocument.createElement("div");
+			block.style.height = `${height}px`;
+			block.dataset.grown = "";
+			row.append(block);
+		}, height);
+	// Something in a row above the reader takes its height (an image), then something in the row at
+	// the pane's top edge, which moves the rows below it with no scroll; then the first goes, and the
+	// browser keeps the reader's place.
+	await grow("message-801", 400);
+	await page.waitForTimeout(400);
+	await grow("message-802", 200);
+	await page.waitForTimeout(400);
+	await chat.locator('[data-chat-message-id="message-801"] [data-grown]').evaluate(block =>
+		block.remove()
+	);
+	await page.waitForTimeout(1_000);
+	expect(gate.asks()).toBe(0);
+});
+
 test("a reader who jumps to the top reads one older page, and stays where they jumped", async ({ join, page, seed }) => {
 	await seed("# Long Chat\n\nThe rollout goes team by team.\n", { transcript: transcript(1000) });
 	let gate = await pageGate(page);
