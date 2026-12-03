@@ -10,9 +10,9 @@ import type { PlanStateView } from "@chopin/protocol/implementation";
 import type { BuildPlan } from "../../build-plan-button";
 
 let noop = () => {};
-/** Placed just before now, so each mark's age reads as minutes. */
-let at = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
 let now = Date.now();
+/** Whole minutes before `now`, the one reading every age here is told from. */
+let at = (minutes: number) => new Date(now - minutes * 60_000).toISOString();
 const REVISION = 14;
 
 const DRAFT: PlanStateView = {
