@@ -37,8 +37,10 @@ import type {
 import { verifiedCheckout } from "../harness/atomic/checkout";
 import { rememberCheckout } from "../harness/atomic/workspace";
 import { plannerInstructions } from "../agent/planner";
+import { AI_ACCOUNT_UNCHECKED } from "../ai/account-check";
 import type { AiAccountRefusal } from "../ai/account-check";
 import {
+	aiAccountUncheckedFor,
 	ModelsUnreadError,
 	modelsUnreadFor,
 	noAiAccountFor,
@@ -4510,7 +4512,12 @@ async function turnChoice(context: Room): Promise<PlannerChoice> {
 	if (picked?.unread && chat.payer) {
 		let refusal = await context.aiAccount?.(chat.payer.userId);
 		if (refusal?.code === "no-ai-account") {
-			throw new NoAiAccountTurnError(noAiAccountFor(chat.payer.handle));
+			// Never "has none" where Copilot couldn't be asked whether they have one.
+			throw new NoAiAccountTurnError(
+				refusal.message === AI_ACCOUNT_UNCHECKED
+					? aiAccountUncheckedFor(chat.payer.handle)
+					: noAiAccountFor(chat.payer.handle),
+			);
 		}
 		throw new ModelsUnreadError(modelsUnreadFor(chat.payer.handle));
 	}
