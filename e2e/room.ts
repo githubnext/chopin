@@ -141,6 +141,18 @@ export const test = base.extend<Fixtures>({
 export { expect };
 export { testChannelPath as roomPath } from "./database";
 
+/**
+ * A browser's message with its `plan:open` asking for the whole document, as a test that rebuilds
+ * the document from the answer needs, rather than only for what the copy the browser kept lacks.
+ */
+export function wholeDocument(message: string | Buffer): string | Buffer {
+	if (typeof message !== "string") return message;
+	let frame = JSON.parse(message) as { kind?: string; epoch?: unknown; vector?: unknown };
+	if (frame.kind !== "plan:open") return message;
+	let { epoch: _epoch, vector: _vector, ...whole } = frame;
+	return JSON.stringify(whole);
+}
+
 /** The editable surface. */
 export function content(page: Page) {
 	return page.getByRole("textbox", { name: "editable markdown" });

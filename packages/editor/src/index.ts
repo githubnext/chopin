@@ -57,7 +57,7 @@ export { isPhone, usePhone, usePointerCapabilities } from "./pointer";
 export { usePopoverDismissal } from "./popover-dismissal";
 export { MAX_FACES, PresenceFaces } from "./presence-faces";
 export { PlanProvider } from "./provider";
-export type { PlanProviderOptions } from "./provider";
+export type { CachedDocument, DocumentCache, PlanProviderOptions } from "./provider";
 export {
 	QuestionnaireObserver,
 	QuestionnaireStore,
@@ -98,7 +98,7 @@ export {
 } from "./toolbar/surface";
 export { presenceClass, transitionPresence, useTransitionPresence } from "./transition-presence";
 export type { PresenceAction, PresencePhase, TransitionPresence } from "./transition-presence";
-export type { Connection, Transport, Unsubscribe } from "./transport";
+export type { Connection, EarlyOpen, Transport, Unsubscribe } from "./transport";
 export type {
 	CommentPresentation,
 	ExperimentResources,

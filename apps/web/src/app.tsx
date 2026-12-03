@@ -25,9 +25,11 @@ export function App() {
 		// a second round trip; it stays out of the initial bundle.
 		void loadHostedLogin().catch(() => {});
 		Api.session().then(value => {
+			let user = value.user;
 			// The picture GitHub's API returned at sign-in is every face for this person's.
-			if (value.user) {
-				rememberAvatars([{ login: value.user.login, avatarUrl: value.user.avatarUrl }]);
+			if (user) {
+				rememberAvatars([{ login: user.login, avatarUrl: user.avatarUrl }]);
+				withEarlyRoom(early => early.signedIn(user.id));
 			} else withEarlyRoom(early => early.dropEarlyRoom());
 			if (active) setSession(value);
 		}, reason => {

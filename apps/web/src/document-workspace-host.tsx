@@ -9,6 +9,7 @@ import {
 } from "./anchored-child-surface";
 import { readDocumentRecovery, rememberChannel } from "./channel-recovery";
 import { readChildMotionStyle } from "./child-motion-driver";
+import { forgetDocumentAt } from "./document-cache";
 import { documentIntent } from "./document-intent";
 import { prepareDocumentLoad } from "./document-loader";
 import { updateDocumentMetadata } from "./document-actions";
@@ -328,6 +329,16 @@ export default function DocumentWorkspaceHost(
 			};
 			reveal();
 		}, reason => {
+			// Gone, or no longer this reader's to read: the copy kept of it goes too, and a child's
+			// parent's, as either of them may be the one refused.
+			if (reason instanceof Api.ApiError && (reason.status === 403 || reason.status === 404)) {
+				void forgetDocumentAt(user.id, [
+					documentPath(address.owner, address.repository, address.slug),
+					...(address.parentSlug
+						? [documentPath(address.owner, address.repository, address.parentSlug)]
+						: []),
+				]);
+			}
 			if (active) {
 				send({ error: reason, type: "failed" });
 				onReady(layerKey);

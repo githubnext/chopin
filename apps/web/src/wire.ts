@@ -23,6 +23,7 @@ import {
 } from "./wire-loss";
 
 import type { Session } from "@chopin/protocol";
+import type { CachedDocument, EarlyOpen } from "@chopin/editor";
 
 export type Status =
 	| "connecting"
@@ -107,9 +108,11 @@ export type WireOptions = WireTarget & WireCallbacks & {
  * has applied it (`takeOpen`): an update relayed after the reply means nothing to a document that
  * has not had the reply yet.
  */
-type EarlyOpen = {
+type OpenAhead = {
 	rid: string;
 	reply: Promise<never>;
+	/** The copy kept from an earlier visit whose epoch and state vector the open sent. */
+	copy?: CachedDocument;
 	/** Handed to a provider already, which says when it has applied it. */
 	taken: boolean;
 	/** The reply's frame, once it has arrived: it and every frame after it are held. */
@@ -197,7 +200,7 @@ export class Wire {
 	#queue: Frame[] = [];
 	#held: boolean;
 	#draining = false;
-	#early: EarlyOpen | undefined;
+	#early: OpenAhead | undefined;
 
 	constructor(options: WireOptions) {
 		this.#options = options;
@@ -267,33 +270,47 @@ export class Wire {
 	}
 
 	/**
-	 * Open the document now, before the provider that will apply it exists. Its reply is kept for the
+	 * Open the document now, before the provider that will apply it exists, from the copy kept of it
+	 * on an earlier visit when there is one: with that copy's epoch and state vector (`vector`), so
+	 * that the server answers with only what the copy lacks. The reply, with the copy, is kept for the
 	 * first provider to `takeOpen` it on this connection; a loss of the connection drops it.
 	 */
-	openAhead(): void {
+	openAhead(from?: { copy: CachedDocument; vector: string }): void {
 		if (this.#early) return;
-		let request = this.#request<never>("plan:open", {});
+		let request = this.#request<never>(
+			"plan:open",
+			from ? { epoch: from.copy.epoch, vector: from.vector } : {},
+		);
 		if (!request) return;
 		// Nobody may be waiting on it yet; whoever takes it is told how it ended.
 		request.reply.catch(() => {});
-		this.#early = { ...request, taken: false };
+		this.#early = { ...request, copy: from?.copy, taken: false };
 	}
 
 	/**
-	 * The document's open asked by `openAhead`, once, while its connection lasts: its reply, and
-	 * `done`, to be called once the reply has been applied or given up, which lets through the frames
-	 * that arrived after it.
+	 * The document's open asked by `openAhead`, once, while its connection lasts, unless the provider
+	 * that took it offers it `again`.
 	 */
-	takeOpen<T>(): { reply: Promise<T>; done: () => void } | undefined {
+	takeOpen<T>(): EarlyOpen<T> | undefined {
 		let early = this.#early;
 		if (!early || early.taken) return undefined;
 		early.taken = true;
+		let arrived = early.arrived;
 		return {
 			reply: early.reply,
+			// A refusal is never a reply: `reply` rejects with it.
+			arrived: arrived && arrived.kind !== "session:error" ? arrived as T : undefined,
+			copy: early.copy,
 			done: () => {
 				if (this.#early !== early) return;
 				this.#early = undefined;
 				this.#drain();
+			},
+			again: () => {
+				if (this.#early !== early) return;
+				// For a document rebuilt without the copy, which is the one the reply is not for.
+				early.taken = false;
+				early.copy = undefined;
 			},
 		};
 	}

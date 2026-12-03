@@ -1,6 +1,7 @@
 import { useEffect, useReducer, useRef } from "react";
 
 import * as DeviceAuthorization from "./device-authorization";
+import { clearDocumentCache } from "./document-cache";
 import { LocalLoginView } from "./local-login-view";
 import { copyAndOpen, localSignInReducer } from "./local-sign-in";
 
@@ -47,6 +48,8 @@ function statusEvent(
  */
 export function LocalLogin() {
 	let [state, dispatch] = useReducer(localSignInReducer, { status: "idle" });
+	// Nobody is signed in, so no document kept in this browser is anyone's to read.
+	useEffect(() => void clearDocumentCache(), []);
 	let pollTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 	let completing = useRef(false);
 	let began = useRef(false);

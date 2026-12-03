@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 
+import * as Api from "./api";
 import { readChannelRecovery, rememberChannel } from "./channel-recovery";
 import { documentRouteIdentity } from "./document-route-swap";
 
-import type * as Api from "./api";
 import type { DocumentRouteIdentity } from "./document-route-swap";
 import type { ChannelSource, HostedFailure, HostedLoading } from "./hosted";
 
@@ -38,6 +38,10 @@ export default function ChannelWorkspace(
 			rememberChannel(user.id, detail.channel, detail.repository);
 			onResolved(routeKey, pathname);
 		}, reason => {
+			// Gone, or no longer this reader's to read: the copy kept of it goes too.
+			if (reason instanceof Api.ApiError && (reason.status === 403 || reason.status === 404)) {
+				void import("./document-cache").then(cache => cache.forgetDocument(user.id, id));
+			}
 			if (!active) return;
 			setError(reason);
 			onReady(routeKey);

@@ -155,6 +155,8 @@ Authorizing a GitHub App (signing in) and installing it on repositories are sepa
 
 The repository picker loads your available repositories for the current browser tab, refreshes stale pages efficiently on search, and clears its cache on logout, account change, or after changing App installations.
 
+Documents you opened are kept in the browser so they reopen at once (see [Documents kept in the browser](storage.md#documents-kept-in-the-browser)). Signing out, or any visit that finds nobody signed in, deletes every one of them; another account signed in to the same browser deletes yours when it opens its first document; and a document the server no longer lets you read is deleted when it refuses you.
+
 Two special credential paths work differently from browser sessions:
 
 - **External MCP (`/mcp`).** External coding agents pass their own GitHub bearer token. Chopin checks repository permissions directly against GitHub without requiring the App to be installed. However, an MCP-created document on a repository without the App installed will stay hidden in the browser and hosted Planner until the App is installed on that repository. See [Local agent MCP](local-agent-mcp.md).

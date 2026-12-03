@@ -18,7 +18,7 @@ import * as Y from "yjs";
 import { PlanProvider } from "./provider";
 
 import type { Plan } from "@chopin/protocol";
-import type { Transport, Unsubscribe } from "./transport";
+import type { EarlyOpen, Transport, Unsubscribe } from "./transport";
 
 /** base64 of an empty Yjs update, which is what an empty plan opens with. */
 function emptyUpdate(): string {
@@ -346,12 +346,13 @@ describe("opening the plan", () => {
 	it("takes the open asked before it existed, and lets what followed it through once applied", async () => {
 		let transport = wire();
 		let events: string[] = [];
-		let early: ReturnType<NonNullable<Transport["takeOpen"]>> | undefined = {
+		let early: EarlyOpen<never> | undefined = {
 			reply: Promise.resolve(reply() as never),
 			done: () => events.push("done"),
+			again: () => events.push("again"),
 		};
 		transport.takeOpen = <T>() => {
-			let taken = early as { reply: Promise<T>; done: () => void } | undefined;
+			let taken = early as EarlyOpen<T> | undefined;
 			early = undefined;
 			return taken;
 		};
@@ -368,12 +369,15 @@ describe("opening the plan", () => {
 		let transport = wire();
 		let answer = Promise.withResolvers<Plan.Open.Reply>();
 		let done = 0;
-		let early: ReturnType<NonNullable<Transport["takeOpen"]>> | undefined = {
+		let early: EarlyOpen<never> | undefined = {
 			reply: answer.promise as Promise<never>,
 			done: () => done++,
+			again: () => {
+				throw new Error("offered again");
+			},
 		};
 		transport.takeOpen = <T>() => {
-			let taken = early as { reply: Promise<T>; done: () => void } | undefined;
+			let taken = early as EarlyOpen<T> | undefined;
 			early = undefined;
 			return taken;
 		};

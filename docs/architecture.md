@@ -115,6 +115,10 @@ Memory inside the running Bun process holds cookie verifiers, decrypted GitHub a
 
 On startup, Chopin clears expired and metadata-only sessions and resets Planner owners (except remote Planner holds saved for zero-downtime handover). Hosted browser sessions restore automatically from cookies and encrypted rows in PostgreSQL.
 
+### Browser state
+
+A reader's browser keeps a copy of each document they open (its Yjs state and epoch, in IndexedDB), so opening it again shows it at once, read-only, while `plan:open` asks the server only for what changed since. The copy is a cache, never an authority: it holds only what the server acknowledged, is never sent back as an edit, is dropped when the server's epoch differs, and is deleted when the reader signs out, when another account opens a document in that browser, or when the server refuses or deletes the document. See [Documents kept in the browser](storage.md#documents-kept-in-the-browser).
+
 ### Ephemeral state
 
 Live user cursors, text selections, and the active Planner cursor travel through Yjs Awareness without being stored. Recent Planner edit highlights are also browser-only (up to 50 unseen marks per tab until viewed or cleared).

@@ -16,12 +16,14 @@ import * as Y from "yjs";
 import { trackPendingWork } from "@chopin/protocol/pending-work";
 import type { Plan } from "@chopin/protocol";
 import type { Provider } from "@lexical/yjs";
-import type { Transport } from "./transport";
+import type { EarlyOpen, Transport } from "./transport";
 
 type Listener<T> = (value: T) => void;
 
 type Events = {
 	sync: boolean;
+	/** The document now shows the copy kept from an earlier visit, until the server answers. */
+	restored: true;
 	unsaved: boolean;
 	status: { status: string; message?: string };
 	update: unknown;
@@ -42,9 +44,27 @@ function decode(value: string): Uint8Array {
 	return out;
 }
 
+/** A copy of the document this browser kept from an earlier visit: the server's state, and its epoch. */
+export type CachedDocument = { epoch: string; state: Uint8Array };
+
+/** Where the reader's copy of this document is kept between visits. */
+export type DocumentCache = {
+	/** The copy kept from an earlier visit, if there is one. */
+	take(): Promise<CachedDocument | undefined>;
+	/** Keep this copy in place of the last. */
+	keep(copy: CachedDocument): void;
+	/** The kept copy can't be used again. */
+	forget(): void;
+};
+
 export type PlanProviderOptions = {
 	wire: Transport;
 	doc: Y.Doc;
+	/**
+	 * This reader's copy of the document from an earlier visit, which the document starts from
+	 * before the server answers, and which is kept again as the document changes.
+	 */
+	cache?: DocumentCache;
 	/**
 	 * Told when the server rotates the epoch and local state must be discarded.
 	 *
@@ -115,6 +135,12 @@ const MAX_RESEND_MS = 30_000;
 const MAX_SENDS = 5;
 /** Merged updates stay far below the server's per-update limit. */
 const MERGE_BYTES = 64 * 1024;
+/**
+ * How long the document stays quiet before it is kept for the next visit. Encoding a long
+ * document takes a few milliseconds, so it is kept once a burst of typing or of the Planner's
+ * edits has settled, not after each.
+ */
+const CACHE_MS = 2_000;
 
 export class PlanProvider implements Provider {
 	/**
@@ -144,10 +170,20 @@ export class PlanProvider implements Provider {
 	#resending: ReturnType<typeof setTimeout> | undefined;
 
 	#epoch: string | undefined;
+	/** The copy kept from an earlier visit, taken but not yet applied. */
+	#copy: CachedDocument | undefined;
+	/** The epoch of the kept copy the document started from, until the server has answered. */
+	#cachedEpoch: string | undefined;
+	/** The document changed since it was last kept. */
+	#uncached = false;
+	#caching: ReturnType<typeof setTimeout> | undefined;
 	#synced = false;
 	#connected = false;
-	/** An open is in flight, so a second `resume` would ask for it twice. */
-	#opening = false;
+	/**
+	 * The open in flight, so a second `resume` would ask for it twice; each clears only its own, as a
+	 * reconnection may have started another.
+	 */
+	#opening: object | undefined;
 	#counter = 0;
 	#generation = 0;
 
@@ -271,11 +307,12 @@ export class PlanProvider implements Provider {
 		if (!this.#connected || this.#opening) return;
 		if (this.#wire.connected === false) return;
 
-		this.#opening = true;
+		let opening = {};
+		this.#opening = opening;
 		try {
 			await this.#open(this.#generation);
 		} finally {
-			this.#opening = false;
+			if (this.#opening === opening) this.#opening = undefined;
 		}
 	}
 
@@ -310,9 +347,70 @@ export class PlanProvider implements Provider {
 		);
 
 		this.#doc.on("update", this.#local);
+		this.#doc.on("update", this.#changed);
 		this.awareness.on("update", this.#announce);
 
+		// Held as an open in flight, so a `resume` the connection asks for meanwhile waits for the
+		// kept copy rather than opening without it.
+		let generation = this.#generation;
+		let opening = {};
+		this.#opening = opening;
+		let copy: CachedDocument | undefined;
+		try {
+			let early = this.#wire.takeOpen<Plan.Open.Reply>?.();
+			if (early) {
+				// The copy this room read for its first open is spent unread: the document starts from
+				// the one the early open was asked with, and one rebuilt later opens from the server
+				// alone, as it would have.
+				void this.#options.cache?.take();
+				return await this.#openEarly(generation, early);
+			}
+			copy = await this.#options.cache?.take();
+		} finally {
+			if (this.#opening === opening) this.#opening = undefined;
+		}
+		if (!this.#connected || generation !== this.#generation) return;
+		this.#copy = copy;
+		// A connection that can't carry the open yet shows the copy now; otherwise `#open` asks first
+		// and shows it while the server answers.
+		if (this.#wire.connected === false && !this.#restore()) return;
 		await this.resume();
+	}
+
+	/**
+	 * Start from the copy of the document this browser kept on an earlier visit, so the reader sees
+	 * it before the server answers.
+	 *
+	 * Applied as the provider, as the server's state is, because it is the server's state from that
+	 * visit: under any other origin `#local` would send it all back as one edit. The copy holds
+	 * only what the server acknowledged (`#cache`), so the open's state vector asks for exactly what
+	 * it lacks. Its epoch goes with the open, and `#open` drops it if the server has another.
+	 *
+	 * False when the copy would not apply, which leaves the document in no state to keep: it is
+	 * rebuilt without the copy, as a reset rebuilds it.
+	 */
+	#restore(): boolean {
+		let copy = this.#copy;
+		this.#copy = undefined;
+		if (!copy) return true;
+		try {
+			Y.applyUpdate(this.#doc, copy.state, this);
+		} catch {
+			this.#unusable();
+			return false;
+		}
+		this.#cachedEpoch = copy.epoch;
+		// The document is the copy kept, so there is nothing new to keep until something changes.
+		this.#uncached = false;
+		this.#emit("restored", true);
+		return true;
+	}
+
+	/** The kept copy is of another history, or unreadable: it goes, and the document is rebuilt. */
+	#unusable(): void {
+		this.#options.cache?.forget();
+		// Nothing of the reader's goes with it: the document takes no edits before its first open.
+		this.#discard("replaced", false);
 	}
 
 	/**
@@ -328,6 +426,8 @@ export class PlanProvider implements Provider {
 	}
 
 	disconnect(): void {
+		// Leaving the document keeps what it has come to, while it is still synced.
+		this.#cache();
 		this.#connected = false;
 		this.#generation++;
 		this.#synced = false;
@@ -336,6 +436,7 @@ export class PlanProvider implements Provider {
 		this.#offs.length = 0;
 
 		this.#doc.off("update", this.#local);
+		this.#doc.off("update", this.#changed);
 		this.awareness.off("update", this.#announce);
 		this.awareness.destroy();
 		this.#stopTimers();
@@ -355,22 +456,25 @@ export class PlanProvider implements Provider {
 	 * the whole document is fetched instead.
 	 */
 	async #open(generation: number): Promise<void> {
-		// Asked already, for the whole document, before this provider existed; the frames after its
-		// reply wait for `done`.
-		let early = this.#wire.takeOpen<Plan.Open.Reply>?.();
+		// A kept copy not yet shown is asked for by its own state vector, which is the document's
+		// once it is applied, and applied while the server answers.
+		let copy = this.#copy;
+		let epoch = this.#epoch ?? this.#cachedEpoch ?? copy?.epoch;
+		let vector: Uint8Array | undefined;
 		try {
-			await this.#join(generation, early?.reply);
-		} finally {
-			early?.done();
+			vector = copy
+				? Y.encodeStateVectorFromUpdate(copy.state)
+				: epoch
+				? Y.encodeStateVector(this.#doc)
+				: undefined;
+		} catch {
+			return this.#unusable();
 		}
-	}
+		let resume = epoch && vector ? { epoch, vector: encode(vector) } : {};
 
-	async #join(generation: number, early: Promise<Plan.Open.Reply> | undefined): Promise<void> {
-		let resume = this.#epoch
-			? { epoch: this.#epoch, vector: encode(Y.encodeStateVector(this.#doc)) }
-			: {};
-
-		let reply = await (early ?? this.#wire.ask<Plan.Open.Reply>("plan:open", { ...resume }));
+		let asking = this.#wire.ask<Plan.Open.Reply>("plan:open", { ...resume });
+		if (copy && !this.#restore()) return void asking.catch(() => {});
+		let reply = await asking;
 		if (!this.#connected || generation !== this.#generation) return;
 
 		/*
@@ -379,12 +483,67 @@ export class PlanProvider implements Provider {
 		 * exists: merging the new state into it keeps edits nobody else has,
 		 * and every later edit is acknowledged but never applies, because it
 		 * builds on them. Rebuild from the server instead, as a reset would.
+		 *
+		 * The same holds for a kept copy of another epoch, which goes for good.
 		 */
-		if (this.#epoch !== undefined && this.#epoch !== reply.epoch) {
-			this.#discard("replaced");
+		if (epoch !== undefined && epoch !== reply.epoch) {
+			if (this.#epoch === undefined) this.#unusable();
+			else this.#discard("replaced");
 			return;
 		}
+		this.#join(reply);
+	}
+
+	/**
+	 * Open the document with the open the page asked as it started, before this provider existed.
+	 *
+	 * That open sent the epoch and state vector of the copy the page read then (`early.copy`), so its
+	 * reply is what that copy lacks, and the document starts from that copy and no other: another
+	 * tab may have kept a newer one since, which the reply would not fit.
+	 *
+	 * A reply of another epoch is the whole document of another history. In hand already, it is seen
+	 * before anything is applied, and the document is built from it alone. Arriving while the copy is
+	 * shown, it can't be applied over that copy: it is offered to the next provider on this
+	 * connection (`again`) before the document is rebuilt, so that the rebuilt document takes it,
+	 * without a copy, rather than asking a second time.
+	 *
+	 * A copy that will not apply leaves a reply that may be what that copy lacked, which nothing else
+	 * can use: it is given up, and the rebuilt document asks for itself.
+	 *
+	 * Nothing is applied while the editor is still mounting, as `connect` is called from its effect:
+	 * the editor would draw a document applied then only after everything its mounting set off had
+	 * rendered, which is later than a reply that arrives a moment after.
+	 */
+	async #openEarly(generation: number, early: EarlyOpen<Plan.Open.Reply>): Promise<void> {
+		let offered = false;
+		try {
+			let copy = early.copy;
+			if (copy && early.arrived && early.arrived.epoch !== copy.epoch) {
+				this.#options.cache?.forget();
+				copy = undefined;
+			}
+			await Promise.resolve();
+			if (!this.#connected || generation !== this.#generation) return;
+			this.#copy = copy;
+			if (!this.#restore()) return;
+			let reply = early.arrived ?? await early.reply;
+			if (!this.#connected || generation !== this.#generation) return;
+			if (copy && copy.epoch !== reply.epoch) {
+				early.again();
+				offered = true;
+				this.#unusable();
+				return;
+			}
+			this.#join(reply);
+		} finally {
+			if (!offered) early.done();
+		}
+	}
+
+	/** Apply the server's answer to an open, which makes the document the server's. */
+	#join(reply: Plan.Open.Reply): void {
 		this.#epoch = reply.epoch;
+		this.#cachedEpoch = undefined;
 
 		// Server state never originates locally, so it must not be echoed back.
 		Y.applyUpdate(this.#doc, decode(reply.update), this);
@@ -398,6 +557,7 @@ export class PlanProvider implements Provider {
 		this.#synced = true;
 		this.#emit("status", { status: "connected" });
 		this.#emit("sync", true);
+		this.#holdCache();
 
 		// After the document is open, never before it.
 		//
@@ -510,8 +670,10 @@ export class PlanProvider implements Provider {
 	#stopTimers(): void {
 		clearTimeout(this.#pacing);
 		clearTimeout(this.#resending);
+		clearTimeout(this.#caching);
 		this.#pacing = undefined;
 		this.#resending = undefined;
+		this.#caching = undefined;
 		this.#unsent.clear();
 		this.#overdue.clear();
 		this.#sends.clear();
@@ -543,7 +705,46 @@ export class PlanProvider implements Provider {
 		this.#sends.delete(id);
 		// The server is accepting again, so the next resend need not wait long.
 		this.#resendDelay = RESEND_MS;
-		if (!this.unsaved) this.#emit("unsaved", false);
+		if (!this.unsaved) {
+			this.#emit("unsaved", false);
+			this.#holdCache();
+		}
+	}
+
+	// -- the kept copy -------------------------------------------------------
+
+	#changed = (): void => {
+		if (!this.#options.cache) return;
+		this.#uncached = true;
+		this.#holdCache();
+	};
+
+	/** Keep the document once it has been quiet for a moment. */
+	#holdCache(): void {
+		if (!this.#options.cache || !this.#connected) return;
+		clearTimeout(this.#caching);
+		this.#caching = setTimeout(() => this.#cache(), CACHE_MS);
+	}
+
+	/**
+	 * Keep the document for the next visit, only while the server has acknowledged every edit
+	 * made here.
+	 *
+	 * The outbox lives in memory and goes with the page. A copy that held an edit still in it
+	 * would bring that edit back on the next visit as state this client already has, so the open's
+	 * state vector would never ask for it and nothing would ever send it: the reader would see it
+	 * and nobody else ever would. Synced, on the epoch the server answered, with an empty outbox,
+	 * the document holds only what the server has, and the copy is encoded in the same task. An
+	 * acknowledgement that empties the outbox, or the next change, asks again.
+	 */
+	#cache(): void {
+		clearTimeout(this.#caching);
+		this.#caching = undefined;
+		let cache = this.#options.cache;
+		if (!cache || !this.#uncached) return;
+		if (!this.#connected || !this.#synced || !this.#epoch || this.#outbox.size > 0) return;
+		this.#uncached = false;
+		cache.keep({ epoch: this.#epoch, state: Y.encodeStateAsUpdate(this.#doc) });
 	}
 
 	#remote(event: Plan.Update): void {
@@ -590,13 +791,14 @@ export class PlanProvider implements Provider {
 		this.#discard(event.reason);
 	}
 
-	#discard(reason: Plan.Reset["reason"]): void {
-		let lost = this.#outbox.size > 0;
+	#discard(reason: Plan.Reset["reason"], lost = this.#outbox.size > 0): void {
 		this.#outbox.clear();
 		this.#stopTimers();
 		this.#generation++;
 		this.#outboxBytes = 0;
 		this.#epoch = undefined;
+		this.#copy = undefined;
+		this.#cachedEpoch = undefined;
 		this.#synced = false;
 
 		this.#emit("sync", false);
