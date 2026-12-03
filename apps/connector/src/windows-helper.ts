@@ -24,7 +24,8 @@ export const HELPER_SERVICE = "ChopinSessionHelper";
 export const HELPER_PROGRAM = join(dirname(PROJECTION_PROGRAM), "chopin-session-helper.exe");
 
 /** What the person does about a session helper that isn't there, or isn't Chopin's. */
-const HELPER_FIX = "Run `chopin windows setup` as an administrator.";
+const HELPER_FIX =
+	"Run `chopin windows setup` from your own shell; Windows asks an administrator to approve it.";
 
 /** How long a request waits for the helper's pipe to be free or to appear (its service starting). */
 const HELPER_WAIT_MS = 5_000;

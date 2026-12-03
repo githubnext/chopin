@@ -1,47 +1,131 @@
 import { expect, test } from "bun:test";
-import { windowsSetupWords } from "./windows-setup";
+import { parseWindowsCommand, saidWords, WINDOWS_USAGE, windowsSetupWords } from "./windows-setup";
 
 test("status says what the Windows setup did, and what to run where it didn't", () => {
 	expect(windowsSetupWords({
 		helper: { running: true, version: "0.1.0" },
+		projection: true,
 		projectedFileSystem: true,
-		smbNtlm: { state: "blocked", exceptions: ["nas.example.com", "10.0.0.5"] },
+		smbNtlm: {
+			state: "blocked",
+			exceptions: ["nas.example.com", "10.0.0.5"],
+			changedByChopin: true,
+		},
 	})).toEqual([
 		"Session helper: running (0.1.0)",
+		"Checkout projection: installed",
 		"Projected File System: on",
-		"NTLM sign-ins to file shares: refused, except to nas.example.com, 10.0.0.5",
+		"NTLM sign-ins to file shares: refused, except to nas.example.com, 10.0.0.5; chopin windows setup --block-ntlm did this, and `chopin windows allow-ntlm` puts back what was there before",
 	]);
 	let missing = windowsSetupWords({
 		helper: { running: false, detail: "Chopin's session helper isn't running." },
+		projection: false,
 		projectedFileSystem: false,
 		smbNtlm: { state: "unsupported" },
 	});
 	expect(missing[0]).toBe(
 		"Session helper: Chopin's session helper isn't running. Run `chopin windows setup`.",
 	);
-	expect(missing[1]).toContain("off, so a Planner can't read your checkout");
-	// What the helper said already names the command once.
-	expect(
-		windowsSetupWords({
-			helper: {
-				running: false,
-				detail:
-					"Chopin's session helper isn't running. Run `chopin windows setup` as an administrator.",
-			},
-			projectedFileSystem: true,
-			smbNtlm: { state: "unsupported" },
-		})[0],
-	).toBe(
-		"Session helper: Chopin's session helper isn't running. Run `chopin windows setup` as an administrator.",
-	);
+	expect(missing[1]).toContain("not installed, so a Planner can't read your checkout");
+	expect(missing[2]).toContain("off, so a Planner can't read your checkout");
 	// Where Windows can't refuse them, status says the gap stays.
-	expect(missing[2]).toContain("needs Windows 11 24H2 or later");
-	expect(missing[2]).toContain("a launch could write files to a share somewhere");
+	expect(missing[3]).toContain("needs Windows 11 24H2 or later");
+	expect(missing[3]).toContain("a launch could write files to a share somewhere");
+	// What the helper said already names the command once; a setting it couldn't read is said so.
+	let unread = windowsSetupWords({
+		helper: {
+			running: false,
+			detail:
+				"Chopin's session helper isn't running. Run `chopin windows setup`; Windows asks an administrator to approve it.",
+		},
+		projection: true,
+		projectedFileSystem: true,
+		smbNtlm: { state: "unreadable", error: "The service is starting." },
+	});
+	expect(unread[0].match(/chopin windows setup/g)).toHaveLength(1);
+	expect(unread[3]).toBe(
+		"NTLM sign-ins to file shares: couldn't be read (The service is starting.)",
+	);
 	expect(
 		windowsSetupWords({
 			helper: { running: true, version: "0.1.0" },
+			projection: true,
 			projectedFileSystem: true,
-			smbNtlm: { state: "allowed", exceptions: [] },
-		})[2],
+			smbNtlm: { state: "allowed", exceptions: [], changedByChopin: false },
+		})[3],
 	).toContain("chopin windows setup --block-ntlm");
+});
+
+test("chopin windows takes each command whole, and refuses an argument it doesn't take or one left hanging", () => {
+	expect(parseWindowsCommand(["setup"])).toEqual({ action: "setup", blockNtlm: false });
+	expect(parseWindowsCommand(["setup", "--block-ntlm"])).toEqual({
+		action: "setup",
+		blockNtlm: true,
+	});
+	expect(parseWindowsCommand(["setup", "--dev-programs", "C:\\build"])).toEqual({
+		action: "setup",
+		blockNtlm: false,
+		devPrograms: "C:\\build",
+	});
+	expect(parseWindowsCommand(["allow-ntlm"])).toEqual({ action: "allow-ntlm", force: false });
+	expect(parseWindowsCommand(["allow-ntlm", "--force"])).toEqual({
+		action: "allow-ntlm",
+		force: true,
+	});
+	expect(parseWindowsCommand(["uninstall"])).toEqual({ action: "uninstall" });
+	expect(parseWindowsCommand(["smb-exception", "add", "nas.example.com"])).toEqual({
+		action: "smb-exception",
+		change: "add",
+		server: "nas.example.com",
+	});
+	expect(parseWindowsCommand(["smb-exception", "list"])).toEqual({ action: "smb-exception-list" });
+	for (
+		let args of [
+			[],
+			["setup", "--block-ntlm", "--block-ntlm"],
+			["setup", "--owner", "S-1-5-21-1-2-3-4"],
+			["setup", "--said", "C:\\x"],
+			["allow-ntlm", "now"],
+			["smb-exception", "add"],
+			["smb-exception", "add", "a.example.com", "b.example.com"],
+			["smb-exception", "list", "extra"],
+			["smb-exception", "remove"],
+			["uninstall", "--block-ntlm"],
+		]
+	) {
+		expect(() => parseWindowsCommand(args)).toThrow(WINDOWS_USAGE);
+	}
+	expect(() => parseWindowsCommand(["setup", "--dev-programs"])).toThrow("--dev-programs takes");
+	expect(() => parseWindowsCommand(["setup", "--dev-programs", "relative"])).toThrow(
+		"--dev-programs takes",
+	);
+	for (let server of ["*.example.com", "a b", "'; calc", "", "-x", "x".repeat(254)]) {
+		expect(() => parseWindowsCommand(["smb-exception", "add", server])).toThrow(
+			"isn't a server's name or address",
+		);
+	}
+});
+
+test("what the elevated step did is said in words, and a refusal is one", () => {
+	expect(saidWords({ c: "projfs", restart: true }, "setup").line).toBe(
+		"Turned on the Projected File System; it works after Windows restarts.",
+	);
+	let changed = saidWords({
+		c: "ntlm-changed",
+		now: { blockNtlm: false, exceptions: [] },
+		was: { blockNtlm: false, exceptions: ["nas.example.com"] },
+	}, "allow-ntlm");
+	expect(changed.refused).toBe(true);
+	expect(changed.line).toContain("they are allowed now");
+	expect(changed.line).toContain(
+		"`chopin windows allow-ntlm --force` makes them allowed, except to nas.example.com again",
+	);
+	expect(saidWords({ c: "ntlm-unrecorded" }, "allow-ntlm").refused).toBe(true);
+	expect(saidWords({ c: "exception-remove", server: "nas", on: false }, "smb-exception").line)
+		.toContain(
+			"aren't refused on this Windows",
+		);
+	expect(saidWords({ c: "ntlm-unsupported" }, "smb-exception").line).toBe(
+		"This Windows has no NTLM setting for file shares to change, so nothing changed.",
+	);
 });

@@ -302,7 +302,7 @@ async function openWindowsSandbox(
 			`Windows says it can't make isolation sessions here${
 				probe.error ? ` (${probe.error})` : ""
 			}.`,
-			"Update to Windows 11 26H2, build 26300.9550 or later, then run `chopin windows setup` as an administrator.",
+			"Update to Windows 11 26H2, build 26300.9550 or later, then run `chopin windows setup` from your own shell; Windows asks an administrator to approve it.",
 		);
 	}
 	try {
