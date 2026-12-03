@@ -321,10 +321,18 @@ export type StoredMachine = {
 	 * from a connector that reports none.
 	 */
 	capabilities?: string[];
+	/** When the server marked this pool machine draining: it takes nothing new until the mark goes. */
+	drainingAt?: Date;
 };
 export type CreateMachine = Omit<
 	StoredMachine,
-	"reauthorizeAt" | "revokedAt" | "vmProblem" | "resourceLimits" | "resourceReport" | "capabilities"
+	| "reauthorizeAt"
+	| "revokedAt"
+	| "vmProblem"
+	| "resourceLimits"
+	| "resourceReport"
+	| "capabilities"
+	| "drainingAt"
 >;
 /**
  * A one-time key an operator minted to pair one pool machine under `label`, kept only as its

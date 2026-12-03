@@ -34,13 +34,14 @@ type MachineRow = {
 	resourceLimits: ResourceLimits | string | null;
 	resourceReport: ResourcesReport | string | null;
 	capabilities: string[] | string | null;
+	drainingAt: Date | string | null;
 };
 
 const COLUMNS = `id, kind, user_id AS "userId", label, repositories, auto_run AS "autoRun", shared,
 	token_hash AS "tokenHash", credential_ciphertext AS ciphertext, credential_revision AS revision,
 	created_at AS "createdAt", last_seen_at AS "lastSeenAt", reauthorize_at AS "reauthorizeAt",
 	revoked_at AS "revokedAt", vm_problem AS "vmProblem", resource_limits AS "resourceLimits",
-	resource_report AS "resourceReport", capabilities`;
+	resource_report AS "resourceReport", capabilities, draining_at AS "drainingAt"`;
 
 /** A jsonb column, which the driver may hand back as text. */
 function parsed<T>(value: T | string): T {
@@ -75,6 +76,7 @@ function machine(row: MachineRow): StoredMachine {
 		...(row.resourceLimits ? { resourceLimits: parsed(row.resourceLimits) } : {}),
 		...(row.resourceReport ? { resourceReport: parsed(row.resourceReport) } : {}),
 		...(row.capabilities ? { capabilities: parsed(row.capabilities) } : {}),
+		...(row.drainingAt ? { drainingAt: new Date(row.drainingAt) } : {}),
 	};
 }
 
@@ -208,6 +210,16 @@ export class PostgresMachineStore implements MachineStore {
 			let updated = await this.sql<{ id: string }[]>`
 				UPDATE machines SET resource_limits = ${saved}::text::jsonb
 				WHERE id = ${id} AND user_id = ${userId} AND revoked_at IS NULL
+				RETURNING id
+			`;
+			return updated.length > 0;
+		});
+	}
+	drain(id: string, at?: Date) {
+		return this.run("mark pool machine draining", async () => {
+			let updated = await this.sql<{ id: string }[]>`
+				UPDATE machines SET draining_at = ${at ?? null}
+				WHERE id = ${id} AND kind = 'pool' AND revoked_at IS NULL
 				RETURNING id
 			`;
 			return updated.length > 0;

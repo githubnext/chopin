@@ -204,6 +204,11 @@ export interface MachineStore {
 	 * revoked machine keeps what it had.
 	 */
 	reportCapabilities(id: string, capabilities?: string[]): Promise<void>;
+	/**
+	 * Mark a live pool machine draining from `at`, or with none lift the mark; false for anything
+	 * else.
+	 */
+	drain(id: string, at?: Date): Promise<boolean>;
 	/** Add a repository the machine connected a checkout of, unless it already serves it. */
 	serve(id: string, repository: MachineRepository): Promise<void>;
 	/** The owner shares one of their machines with teammates, or stops; false when it isn't theirs. */

@@ -734,15 +734,17 @@ export function implementationConnector(
 		},
 		/**
 		 * The pool machine running a document's build `buildId` was lost: one it hadn't claimed goes
-		 * back to the pool's line (`requeued`); one it was running ends saying so (`reported`).
+		 * back to the pool's line (`requeued`); one it was running ends saying so (`reported`). With
+		 * `unclaimedOnly`, as when the machine drains, one it runs is left to finish.
 		 */
-		async lostPool(documentId: string, buildId: string, machineId: string) {
+		async lostPool(documentId: string, buildId: string, machineId: string, unclaimedOnly = false) {
 			if (!await documentExists(documentId).catch(() => false)) return undefined;
 			return withPlan(documentId, async plan => {
 				let build = plan.builds.at(-1);
 				if (build?.id !== buildId || !ACTIVE.has(build.state) || build.machineId !== machineId) {
 					return undefined;
 				}
+				if (unclaimedOnly && build.state !== "queued") return undefined;
 				connections.release(documentId, machineId);
 				bound.delete(documentId);
 				if (

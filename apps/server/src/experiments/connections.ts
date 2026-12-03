@@ -407,7 +407,7 @@ export class Connections {
 			...(machine.shared ? { shared: true } : {}),
 			...(machine.version ? { version: machine.version } : {}),
 			...(machine.protocol !== undefined ? { protocol: machine.protocol } : {}),
-			about,
+			about: this.#drained.has(machine.id) ? { ...about, draining: true } : about,
 		};
 		let token = randomBytes(32).toString("base64url");
 		this.#connections.set(connection.id, connection);
@@ -1069,6 +1069,27 @@ export class Connections {
 	wakeMachine(machineId: string) {
 		this.#machineWakes.set(machineId, this.machineWakes(machineId) + 1);
 		for (let resolve of this.#waiters.get(machineKey(machineId)) ?? []) resolve();
+	}
+	/** Pool machines the server marked draining, whatever their connectors say. */
+	#drained = new Set<string>();
+	/**
+	 * The server marked a pool machine draining, or lifted the mark: its live connections take
+	 * nothing new while it stands, and one that opens later starts draining. Lifting it leaves a
+	 * connector that says it drains draining, as its next request says again.
+	 */
+	drain(machineId: string, on: boolean) {
+		if (on) this.#drained.add(machineId);
+		else this.#drained.delete(machineId);
+		for (let connection of this.machine(machineId)) {
+			let { draining: _was, ...about } = connection.about ?? {};
+			connection.about = on ? { ...about, draining: true } : about;
+		}
+		this.#promote(machineId);
+		this.wakeMachine(machineId);
+	}
+	/** Whether the server marked a machine draining. */
+	drained(machineId: string) {
+		return this.#drained.has(machineId);
 	}
 	/** The pool's line changed: every pool machine's polls are woken to admit what they can. */
 	wakePool() {
