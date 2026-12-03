@@ -813,6 +813,10 @@ function planBlocker(snapshot: Snapshot | undefined, context: BuildContext): str
 	let phase = buildPhase(snapshot);
 	let reason = blockerReason(snapshot);
 	if (reason) return reason;
+	// The last build failed on its model provider's wait: one built before that wait ends fails the
+	// same way, whether its run was returned to planning or never began.
+	let waiting = providerWait(snapshot.build, context.now);
+	if (waiting) return waiting;
 	if (phase.kind === "blocked") return "This document can’t be built yet";
 	if (phase.kind === "drafting" && !context.planner) {
 		return PLANNER_OFF;

@@ -17,8 +17,9 @@ if (process.argv.includes("--fail-start")) process.exit(1);
 
 /**
  * One call to its model, as an agent finishing its turn makes. A refused call fails its turn, as
- * atomic-acp fails one; with --end-turn the turn ends all the same, and with --wait-after-call the
- * agent goes on with its turn until it is cancelled.
+ * atomic-acp fails one, with --refused-wait as one whose answer asked it to wait 20 minutes; with
+ * --end-turn the turn ends all the same, and with --wait-after-call the agent goes on with its turn
+ * until it is cancelled.
  */
 async function lastModelCall() {
 	let response = await fetch(`${process.env.OPENAI_BASE_URL}/chat/completions`, {
@@ -33,6 +34,12 @@ async function lastModelCall() {
 	if (process.argv.includes("--wait-after-call")) {
 		await new Promise<void>(resolve => cancelled = resolve);
 		return { stopReason: "cancelled" as const };
+	}
+	if (!response.ok && process.argv.includes("--refused-wait")) {
+		throw new RequestError(-32603, `${response.status} ${text}`, {
+			retryAfterMs: 1_200_000,
+			status: response.status,
+		});
 	}
 	if (!response.ok && !process.argv.includes("--end-turn")) {
 		throw new Error(`${response.status} ${text}`);
@@ -156,6 +163,7 @@ let app = new AgentApp()
 		// The agent's own turn interrupted, as when Ctrl-C reaches it with the connector.
 		if (process.argv.includes("--self-cancel")) return { stopReason: "cancelled" as const };
 		if (process.argv.includes("--refusal")) return { stopReason: "refusal" as const };
+		if (process.argv.includes("--max-tokens")) return { stopReason: "max_tokens" as const };
 		// A turn that failed in words that hold a credential of the run's, over several lines.
 		// A turn that failed in a provider's words holding credentials in several shapes (each from
 		// CHOPIN_TEST_SECRETS, a JSON list), with atomic-acp's data about the failure.

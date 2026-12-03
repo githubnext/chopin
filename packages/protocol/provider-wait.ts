@@ -6,15 +6,21 @@
 
 /**
  * `text` without Atomic's sentences about its retry limit and about trying again, as its rate-limit
- * guidance and its provider retry word them (Atomic 0.10.28): "The 120s wait exceeds the configured
- * 60s retry limit.", "Switch models or try again after the rate limit resets." and "Server requested
- * 900s retry delay (max: 60s).". Anything else is kept as it is.
+ * guidance, its provider retry and its refusal while an earlier server error's wait lasts word them
+ * (Atomic 0.10.28): "The 120s wait exceeds the configured 60s retry limit.", "Switch models or try
+ * again after the rate limit resets.", "Server requested 900s retry delay (max: 60s)." and "…asked to
+ * wait 70s more, longer than the configured 60s retry limit. Switch models or try again later.".
+ * Anything else is kept as it is.
  */
 export function withoutRetryLimit(text: string): string {
 	let kept = text
 		.replace(/^Server requested \d+s retry delay \(max: \d+m?s\)\.\s*/, "")
 		.replace(/\s*The \d+s wait exceeds the configured \d+m?s retry limit\./, "")
-		.replace(/\s*Switch models or try again (?:in \d+s|after the rate limit resets)\./, "")
+		.replace(/, longer than the configured \d+m?s retry limit\./, ".")
+		.replace(
+			/\s*Switch models or try again (?:in \d+s|after the rate limit resets|later)\./,
+			"",
+		)
 		.trim();
 	return kept || text;
 }

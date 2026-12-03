@@ -141,7 +141,7 @@ test("a Retry that fails again leaves one failure, the new one, after the same m
 	expect(h.chat.entries.map(entry => [entry.author.kind, entry.text])).toEqual([
 		["member", "outline it"],
 		["agent", "Partial draft."],
-		["system", "503 (attempt 2)"],
+		["system", "The AI provider was unavailable or overloaded."],
 	]);
 	expect(h.chat.entries[2]!.turnFailure).toMatchObject({ kind: "error", request: ask.requestId });
 });

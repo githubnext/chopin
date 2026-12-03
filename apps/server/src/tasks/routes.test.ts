@@ -657,6 +657,13 @@ test("a build that failed on its model provider's wait keeps when it can run aga
 		expect(ended).toEqual({ accepted: true, ending: { kind: "failed", error, retryAt } });
 		let snapshot = await (await context.call(context.path)).json();
 		expect(snapshot.build).toMatchObject({ state: "failed", error, retryAt });
+		// Its run, which began, is returned to planning with the build's reason: the shape the web's
+		// Build plan holds on until the wait ends (`planBlocker`).
+		expect(snapshot.lifecycle.execution).toEqual({ state: "idle" });
+		expect(snapshot.lifecycle.history.at(-1)).toMatchObject({
+			run: { id: built.id },
+			outcome: { kind: "revision_requested", reason: error },
+		});
 		expect(buildNotices(context.plan).at(-1)).toMatchObject({
 			text: `Build failed: ${error.replace(/\.$/, "")}.`,
 			retryAt,

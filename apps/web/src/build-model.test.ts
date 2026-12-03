@@ -1040,6 +1040,29 @@ describe("build status", () => {
 		expect(look(rebuilt, { now: retryAt })).toMatchObject({ kind: "failed", retry: true });
 	});
 
+	it("holds Build plan on a first build its model provider's wait failed once its run began, which the server returns to planning", () => {
+		let now = Date.UTC(2026, 11, 3, 15, 0);
+		let retryAt = Date.UTC(2026, 11, 3, 15, 20);
+		let error =
+			"Its AI provider's rate limit was reached (HTTP 429, github-copilot/claude-opus-5.5).";
+		// As the server's releaseEndedRun leaves it: the run returned with the build's reason.
+		let returned = snapshot({
+			build: { ...build("failed"), error, retryAt },
+			lifecycle: {
+				execution: { state: "idle" },
+				history: [run({ kind: "revision_requested", reason: error })],
+			},
+		});
+		expect(buildPhase(returned)).toEqual({ kind: "drafting", draft: "returned" });
+		let held = `${error} Try again at ${clockTime(retryAt, now)}.`;
+		expect(look(returned, { now })).toEqual({ kind: "plan", blocked: held });
+		expect(endedCard(returned, now)).toEqual({
+			title: "Build failed",
+			detail: `${held} Build plan builds it again.`,
+		});
+		expect(look(returned, { now: retryAt })).toEqual({ kind: "plan", blocked: undefined });
+	});
+
 	it("counts changes to build since the last build, and waits for edits to settle when live", () => {
 		let stale = live({ outOfSync: true, changes: 3, rebuild: rebuild("stopped") });
 		let manual = look(stale);

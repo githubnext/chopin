@@ -1,46 +1,81 @@
 import { expect, test } from "bun:test";
 
 import { ToolBoundaryError as AtomicToolBoundaryError } from "../harness/atomic/adapter";
+import { ProviderFailure } from "../harness/turn-errors";
 import { PlannerDisconnectedError, ToolBoundaryError } from "../harness/remote/link";
-import { PlannerReplyError } from "./reply-policy";
-import { turnFailureOf } from "./turn-failure";
+import { PlannerReplyError, ReplyFailedError } from "./reply-policy";
+import { failureText, loggedFailure, turnFailureOf } from "./turn-failure";
+import { PROVIDER_SECRETS, providerWordsWithSecrets } from "./provider-secrets.test-fixtures";
 
 const BASE = { suspended: false, request: "req-1", focus: "child-1" };
 
-test("a model or harness failure carries the words it reported, and the turn it ended", () => {
+test("a model or harness failure is told by its kind in Chopin's words, never its own, with the turn it ended", () => {
 	expect(turnFailureOf({ ...BASE, error: new Error("429 Too Many Requests") })).toEqual({
 		kind: "error",
-		detail: "429 Too Many Requests",
+		detail: "The AI provider's rate limit was reached.",
 		request: "req-1",
 		focus: "child-1",
 	});
 });
 
-test("a provider's wait longer than a turn makes says when it ends, without Atomic's words for its retry limit", () => {
-	let error = Object.assign(
-		new Error(
-			"Provider rate limit reached (HTTP 429). The 120s wait exceeds the configured 60s retry limit. Switch models or try again after the rate limit resets.",
-		),
-		{ retryAt: 1_796_311_366_853 },
+test("a provider's wait longer than a turn makes says when it ends, with the status and the Planner's own model", () => {
+	let error = new ProviderFailure(
+		"Provider rate limit reached (HTTP 429). The 120s wait exceeds the configured 60s retry limit. Switch models or try again after the rate limit resets.",
+		{ status: 429, provider: "limited", model: "model", retryAt: 1_796_311_366_853 },
 	);
-	expect(turnFailureOf({ ...BASE, error })).toEqual({
+	let failure = turnFailureOf({ ...BASE, error });
+	expect(failure).toEqual({
 		kind: "error",
-		detail: "Provider rate limit reached (HTTP 429).",
+		detail: "The AI provider's rate limit was reached (HTTP 429, limited/model).",
 		retryAt: 1_796_311_366_853,
 		request: "req-1",
 		focus: "child-1",
 	});
+	expect(failureText(failure, error)).toBe(failure.detail!);
+	// Only Chopin's own adapter says when a wait ends: a time on any other error is not one.
+	expect(
+		turnFailureOf({
+			...BASE,
+			error: Object.assign(new Error("429"), { retryAt: 1_796_311_366_853 }),
+		}),
+	).not.toHaveProperty("retryAt");
 });
 
-test("a model's words that echo a credential are masked, and kept to their first line", () => {
-	let error = new Error(
-		'401: {"message":"Incorrect API key provided: sk-fake-secret-token-9999999999 (Authorization: Bearer gho_secretvalue1234567890abcdef)"}\n    at request (provider.ts:12)',
+test("no credential a provider's words echo reaches what the room is told, in any shape it takes", () => {
+	for (let [shape, words] of Object.entries(providerWordsWithSecrets())) {
+		for (
+			let error of [
+				new Error(words),
+				new ProviderFailure(words, { status: 401, provider: "limited", model: "model" }),
+			]
+		) {
+			let failure = turnFailureOf({ ...BASE, error });
+			let told = JSON.stringify(failure) + failureText(failure, error);
+			for (let secret of PROVIDER_SECRETS) {
+				expect({ shape, leaked: told.includes(secret) }).toEqual({ shape, leaked: false });
+			}
+			expect(failure.detail).toStartWith("The AI provider refused the sign-in or key it was given");
+		}
+	}
+});
+
+test("a failed turn's own line is Chopin's words where nothing else says why, and the server's log keeps the provider's, masked", () => {
+	let timeout = new Error(
+		"Request timed out: Authorization: Bearer gho_secretvalue1234567890abcdef",
 	);
-	let detail = turnFailureOf({ ...BASE, error }).detail!;
-	expect(detail).not.toContain("sk-fake-secret");
-	expect(detail).not.toContain("gho_secretvalue");
-	expect(detail).toStartWith("401:");
-	expect(detail).not.toContain("provider.ts");
+	let timedOut = turnFailureOf({ ...BASE, error: timeout });
+	expect(timedOut).toEqual({ kind: "timed-out", request: "req-1", focus: "child-1" });
+	expect(failureText(timedOut, timeout)).toBe("The reply took too long.");
+	let unchecked = new ReplyFailedError();
+	expect(failureText(turnFailureOf({ ...BASE, error: unchecked }), unchecked)).toBe(
+		unchecked.message,
+	);
+	let interruption = "Chopin's tool approval was denied.";
+	let refused = turnFailureOf({ ...BASE, error: new Error("aborted"), interruption });
+	expect(failureText(refused, new Error("aborted"), interruption)).toBe(interruption);
+	let logged = loggedFailure(timeout);
+	expect(logged).toContain("Request timed out");
+	expect(logged).not.toContain("gho_secretvalue");
 });
 
 test("a failure that is not an error says the agent could not be reached, with no words of its own", () => {
@@ -98,7 +133,7 @@ test("a reply the check could not verify says nothing in the server's words", ()
 test("a turn nobody typed has no request or focus to retry", () => {
 	expect(turnFailureOf({ suspended: false, error: new Error("boom") })).toEqual({
 		kind: "error",
-		detail: "boom",
+		detail: "The model or its provider failed for another reason.",
 	});
 });
 

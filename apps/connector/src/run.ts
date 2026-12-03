@@ -25,7 +25,7 @@ import { keepAiLaunch, type KeptAiLaunch } from "./ai-launch";
 import { agentAiEnvironment, managedEnvironment } from "./ai-agent";
 import { type McpTokenFile, mcpTokenFile } from "./mcp-token";
 import { AgentFailed, AgentTimedOut, runAgent, timedOut } from "./acp";
-import { type FailureFacts, type FailureKind, failureReason } from "./agent-failure";
+import { type FailureFacts, type FailureKind, failureReason } from "@chopin/protocol/agent-failure";
 import type { AgentInfo } from "./acp";
 import { createOutput } from "./output";
 import { blockedText, endingOf } from "./ending";

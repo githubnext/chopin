@@ -65,6 +65,21 @@ test("a stable notice rejects divergent content without changing the transcript"
 	await Service.close(context.plan);
 });
 
+test("a stable notice of failed work is the same one only with the same time to try again", async () => {
+	let context = await hosted();
+	let id = "build-ended:build-1";
+	let text = "Build failed: Its AI provider's rate limit was reached (HTTP 429).";
+	let retryAt = Date.UTC(2026, 11, 3, 15, 20);
+	let first = await Chat.noticeOnce(context.announcer, id, { text, retryAt });
+	expect(await Chat.noticeOnce(context.announcer, id, { text, retryAt })).toBe(first);
+	await expect(Chat.noticeOnce(context.announcer, id, { text, retryAt: retryAt + 60_000 }))
+		.rejects.toThrow("conflicts with an existing entry");
+	await expect(Chat.noticeOnce(context.announcer, id, text))
+		.rejects.toThrow("conflicts with an existing entry");
+	expect(context.plan.chat.entries).toEqual([first]);
+	await Service.close(context.plan);
+});
+
 test("a failed stable notice commit can be retried with the same ID", async () => {
 	let context = await hosted();
 	let original = context.storage.collaboration.commit;

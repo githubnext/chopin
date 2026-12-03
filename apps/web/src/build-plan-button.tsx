@@ -224,7 +224,7 @@ export function useBuildPlan(
 	}, [step.next, snapshot?.revision, canEdit]);
 
 	// A build that failed on its model provider's wait offers Retry again once the wait has ended.
-	let now = useNowUntil(snapshot?.build?.retryAt ?? snapshot?.live?.rebuild?.retryAt);
+	let now = useNowUntil(snapshot?.live?.rebuild?.retryAt ?? snapshot?.build?.retryAt);
 	let look: BuildLook = enabled
 		? buildLook(snapshot, {
 			state,

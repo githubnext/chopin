@@ -1,9 +1,9 @@
 /**
- * Why a run's agent failed its turn, in words of Chopin's own from a fixed set: what leaves the machine for Chopin
- * and the people in its Chat. A provider's own words for a failure can echo the key it was sent, a URL's credentials
- * or anything else, and no redaction can know every shape a credential takes, so they stay on the machine (its
- * terminal and its run's journal), and Chopin hears only which kind of failure it was, its HTTP status, and the
- * provider and model, as Sentry sends no request bodies by default.
+ * Why a run's agent or a Planner's reply failed its turn, in words of Chopin's own from a fixed set: what reaches
+ * Chopin and the people in its Chat. A provider's own words for a failure can echo the key it was sent, a URL's
+ * credentials or anything else, and no redaction can know every shape a credential takes, so they stay where the
+ * turn ran (a machine's terminal and its run's journal, or the server's own log), and Chat hears only which kind of
+ * failure it was, its HTTP status, and the provider and model, as Sentry sends no request bodies by default.
  */
 
 /** The kinds of failure Chopin is told about. */
@@ -17,8 +17,8 @@ export type FailureKind =
 	| "refused"
 	| "other";
 
-/** What Chopin is told for each kind. */
-const SAID: Record<FailureKind, string> = {
+/** What Chopin is told for each kind of a run's failure. */
+const RUN: Record<FailureKind, string> = {
 	"rate-limited": "Its AI provider's rate limit was reached",
 	quota: "Its AI provider's quota or usage limit was reached",
 	auth: "Its AI provider refused the sign-in or key it was given",
@@ -27,6 +27,18 @@ const SAID: Record<FailureKind, string> = {
 	"output-limit": "Its agent's model reached the most it may write in one reply",
 	refused: "Its agent's model refused to go on",
 	other: "Its agent's turn failed for another reason",
+};
+
+/** And of a Planner reply's, which Chat tells under "Couldn't finish the reply." */
+const REPLY: Record<FailureKind, string> = {
+	"rate-limited": "The AI provider's rate limit was reached",
+	quota: "The AI provider's quota or usage limit was reached",
+	auth: "The AI provider refused the sign-in or key it was given",
+	unavailable: "The AI provider was unavailable or overloaded",
+	"too-large": "The request was too large for the model",
+	"output-limit": "The model reached the most it may write in one reply",
+	refused: "The model refused to go on",
+	other: "The model or its provider failed for another reason",
 };
 
 /** What an agent told of its failed turn besides its words: atomic-acp's JSON-RPC error data. */
@@ -87,9 +99,14 @@ export function turnFailureKind(facts: FailureFacts, text: string): FailureKind 
 
 /**
  * What Chopin is told of a failed turn: its kind in Chopin's words, with its HTTP status and the provider and model
- * where the agent gave them, as "Its AI provider's rate limit was reached (HTTP 429, openai/gpt-6-luna)."
+ * where they are known, as "Its AI provider's rate limit was reached (HTTP 429, openai/gpt-6-luna)." for a run, or
+ * "The AI provider's rate limit was reached (HTTP 429, openai/gpt-6-luna)." for a Planner's `reply`.
  */
-export function failureReason(facts: FailureFacts, text: string): string {
+export function failureReason(
+	facts: FailureFacts,
+	text: string,
+	of: "run" | "reply" = "run",
+): string {
 	let provider = facts.provider && NAME.test(facts.provider) ? facts.provider : undefined;
 	let model = facts.model && NAME.test(facts.model) ? facts.model : undefined;
 	let named = provider && model
@@ -99,5 +116,6 @@ export function failureReason(facts: FailureFacts, text: string): string {
 		httpStatus(facts.status) === undefined ? undefined : `HTTP ${facts.status}`,
 		named,
 	].filter(Boolean);
-	return `${SAID[turnFailureKind(facts, text)]}${detail.length ? ` (${detail.join(", ")})` : ""}.`;
+	let said = of === "run" ? RUN : REPLY;
+	return `${said[turnFailureKind(facts, text)]}${detail.length ? ` (${detail.join(", ")})` : ""}.`;
 }

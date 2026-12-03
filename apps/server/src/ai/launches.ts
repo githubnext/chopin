@@ -1,3 +1,5 @@
+import { ChopinTurnError } from "../harness/turn-errors";
+
 import type { AiGrants } from "@chopin/agent-link";
 import type { AiCredentials, AiLaunch, LaunchSteps } from "./credentials";
 
@@ -52,7 +54,7 @@ export function copilotUnanswered(withheld: AiGrants["withheld"]): boolean {
  * ended before it was handed out (`launch-ended`: its document archived, its machine revoked or
  * its grants taken back with the machine's, or its deadline passed).
  */
-export class AiLaunchRefused extends Error {
+export class AiLaunchRefused extends ChopinTurnError {
 	override name = "AiLaunchRefused";
 	constructor(
 		readonly code: "no-ai-account" | "launch-ended",

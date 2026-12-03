@@ -1,5 +1,6 @@
 import { ATOMIC_AI_PROVIDERS } from "@chopin/protocol/ai-credentials";
 import { PLANNER_NAME } from "@chopin/protocol/planner-name";
+import { ChopinTurnError } from "../harness/turn-errors";
 
 /**
  * The person whose AI accounts a Planner turn's models run on: whoever caused the turn. The
@@ -73,13 +74,13 @@ export function modelsUnreadFor(handle: string): string {
  * A turn refused because its payer has no AI account Chopin can use (`noAiAccountFor`), found before
  * anything was opened for it: Chat points them to AI accounts, as it does a message of theirs.
  */
-export class NoAiAccountTurnError extends Error {
+export class NoAiAccountTurnError extends ChopinTurnError {
 	override name = "NoAiAccountTurnError";
 	readonly code = "no-ai-account" as const;
 }
 
 /** A turn its payer's AI accounts can't be told a model for now (`modelsUnreadFor`). */
-export class ModelsUnreadError extends Error {
+export class ModelsUnreadError extends ChopinTurnError {
 	override name = "ModelsUnreadError";
 	readonly code = "models-unread" as const;
 }
@@ -109,13 +110,13 @@ export function signedOutFor(handle: string): string {
  * A turn its payer's GitHub sign-in or Copilot can't run under `HARNESS=copilot-sdk`: it runs on
  * nobody else's, and says so in their name. It names no AI accounts, which that harness doesn't use.
  */
-export class PayerRefusedError extends Error {
+export class PayerRefusedError extends ChopinTurnError {
 	override name = "PayerRefusedError";
 	readonly code = "payer-refused" as const;
 }
 
 /** A turn nobody caused, on a link that hands out AI launches: it runs no model (`NO_PAYER`). */
-export class NoPayerError extends Error {
+export class NoPayerError extends ChopinTurnError {
 	override name = "NoPayerError";
 	readonly code = "no-payer" as const;
 	constructor() {

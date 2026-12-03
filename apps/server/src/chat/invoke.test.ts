@@ -10,6 +10,7 @@ import { decideReplying } from "../conversation-plan/decisions.test-fixtures";
 import { Admission } from "../auth/admission";
 import { Sessions } from "../auth/session";
 import { fullPlanner } from "../harness/atomic/full";
+import { ProviderFailure } from "../harness/turn-errors";
 import { ToolBoundaryError } from "../harness/remote/link";
 import { createHumanInput, PendingInputs } from "../harness/atomic/human-input";
 import { forgetWorkspaces } from "../harness/atomic/workspace";
@@ -19,6 +20,7 @@ import * as Questions from "../questions/service";
 import { member } from "../questions/text-response.test-fixtures";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { configured, LOCAL } from "../testing/config";
+import { PROVIDER_SECRETS, providerWordsWithSecrets } from "./provider-secrets.test-fixtures";
 import * as Chat from "./service";
 
 import type { Server } from "bun";
@@ -728,7 +730,9 @@ test("a failed foreground turn aborts late work and keeps a Planner that waits o
 	expect(planner.calls).toEqual([]);
 	expect(context.chat.retained?.session).toBe(planner.session as never);
 	expect(context.chat.busy).toBe(false);
-	expect(context.chat.entries.at(-1)?.text).toBe("The reply could not be verified.");
+	expect(context.chat.entries.at(-1)?.text).toBe(
+		"The model or its provider failed for another reason.",
+	);
 	planner.settle();
 	await until(() => context.chat.retained === undefined);
 	expect(planner.calls).toEqual(["destroy"]);
@@ -1175,10 +1179,10 @@ test("a failed turn's notice says why it ended, for the member message and child
 	} as never);
 	await context.chat.running;
 	let notice = context.chat.entries.at(-1)!;
-	expect(notice.text).toBe("429 Too Many Requests");
+	expect(notice.text).toBe("The AI provider's rate limit was reached.");
 	expect(notice.turnFailure).toEqual({
 		kind: "error",
-		detail: "429 Too Many Requests",
+		detail: "The AI provider's rate limit was reached.",
 		request: requestId,
 		focus: child,
 	});
@@ -1256,7 +1260,7 @@ test("a tool the remote Planner used without declaring it ends the turn as a too
 	}
 });
 
-test("an error the model's stream reports ends the turn with the words it gave, in one entry, not Chopin's own generic line", async () => {
+test("an error the model's stream reports ends the turn with the kind its words tell, in one entry, not Chopin's own generic line", async () => {
 	let { context, user } = await setup(configured(ATOMIC));
 	failingMemberTurn(context, async function*() {
 		yield { type: "text-delta", id: "m", text: "Which" };
@@ -1266,8 +1270,59 @@ test("an error the model's stream reports ends the turn with the words it gave, 
 	await context.chat.running;
 	let failed = context.chat.entries.filter(entry => entry.turnFailure);
 	expect(failed).toHaveLength(1);
-	expect(failed[0]!.text).toBe("429 Too Many Requests");
-	expect(failed[0]!.turnFailure).toMatchObject({ kind: "error", detail: "429 Too Many Requests" });
+	expect(failed[0]!.text).toBe("The AI provider's rate limit was reached.");
+	expect(failed[0]!.turnFailure).toMatchObject({
+		kind: "error",
+		detail: "The AI provider's rate limit was reached.",
+	});
+});
+
+test("no credential a provider's failure echoes reaches the room, its broadcast or the stored Chat, in any shape, thrown or streamed", async () => {
+	for (let [shape, words] of Object.entries(providerWordsWithSecrets())) {
+		for (
+			let failing of [
+				async () => {
+					throw new ProviderFailure(words, { status: 401, provider: "limited", model: "model" });
+				},
+				async function*() {
+					yield { type: "text-delta", id: "m", text: "Which" };
+					yield { type: "error", error: new Error(words) };
+				},
+				async function*() {
+					yield { type: "error", error: words };
+				},
+			]
+		) {
+			let { context, user, events, backend } = await setup(configured(ATOMIC));
+			let logged: unknown[] = [];
+			let log = console.error;
+			console.error = (...args: unknown[]) => void logged.push(args);
+			try {
+				failingMemberTurn(context, failing as never);
+				await Chat.invoke(context, user, "Shorten the summary");
+				await context.chat.running;
+			} finally {
+				console.error = log;
+			}
+			let failed = context.chat.entries.filter(entry => entry.turnFailure);
+			expect(failed).toHaveLength(1);
+			expect(failed[0]!.turnFailure!.detail).toStartWith(
+				"The AI provider refused the sign-in or key it was given",
+			);
+			await context.persist();
+			let reopened = await Plan.open(context.room, backend, context.server);
+			try {
+				let told = JSON.stringify([context.chat.entries, events, reopened.chat.entries]);
+				for (let secret of PROVIDER_SECRETS) {
+					expect({ shape, leaked: told.includes(secret) }).toEqual({ shape, leaked: false });
+				}
+				// The server's own log keeps the provider's words, through its redaction.
+				expect(JSON.stringify(logged)).toContain("401");
+			} finally {
+				await Plan.close(reopened);
+			}
+		}
+	}
 });
 
 test("a stream that timed out ends the turn as timed out, however the harness names it, with none of its words", async () => {
