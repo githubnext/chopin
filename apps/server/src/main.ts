@@ -169,6 +169,7 @@ import { registerNavigationRoutes } from "./navigation/routes";
 import { answerFromInbox, InboxHolds } from "./questions/inbox-answer";
 import { registerDecisionInboxRoutes } from "./questions/inbox-routes";
 import { AI_PROXY_PATH } from "@chopin/protocol/ai-credentials";
+import { POOL_CHOICE } from "@chopin/protocol/connector";
 import { chopinWords, type ClassifiedReason } from "@chopin/protocol/agent-failure";
 import { AiCredentials, launchSteps } from "./ai/credentials";
 import { aiAccountRefusal } from "./ai/account-check";
@@ -1598,7 +1599,14 @@ async function plannerNotAttached(channelId: string, url: string, repository: st
 	let unavailable = plannerAttachments?.unavailable(channelId);
 	if (unavailable) return unavailable;
 	let starting = await experiments?.plannerStarting(channelId);
-	if (starting) return startingMessage(starting.login, starting.failure, starting.waiting);
+	if (starting) {
+		return startingMessage(
+			starting.login,
+			starting.failure,
+			starting.waiting,
+			starting.machineId === POOL_CHOICE,
+		);
+	}
 	return notAttachedMessage(url, repository, !!experiments?.plannerMachines);
 }
 

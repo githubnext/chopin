@@ -3019,7 +3019,7 @@ describe("the pool", () => {
 	});
 
 	it("runs one Planner of a person's at a time on the pool where the server caps them", async () => {
-		let { first, second, visit, channel, storage, url } = await pooled({ planners: 1 });
+		let { first, second, visit, channel, storage, url, runtime } = await pooled({ planners: 1 });
 		let notes = await storage.channels.create({
 			id: crypto.randomUUID(),
 			repositoryId: channel.repositoryId,
@@ -3036,6 +3036,13 @@ describe("the pool", () => {
 		expect(asked).toEqual([{ kind: "planners", planners: [{ id: channel.id, url }] }, {
 			waiting: true,
 		}]);
+		// Its people are told it waits in the pool's line, and where.
+		let starting = await runtime.plannerStarting(notes.id);
+		expect(starting).toEqual({ login: "Chopin pool", machineId: POOL_CHOICE, waiting: 1 });
+		expect(startingMessage(starting!.login, undefined, starting!.waiting, true)).toBe(
+			"This document waits for a pool machine with room, number 1 in line. It starts as soon as "
+				+ "one has room.",
+		);
 	});
 
 	it("runs each of a person's Planners on the pool at once while it has room, with no cap set", async () => {

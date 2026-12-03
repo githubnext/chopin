@@ -1771,7 +1771,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * exited before attaching (`attempt`, one more than the launches in a row that did), and why its
 	 * backend keeps failing to start once it has more than once in a row; or, while a cap holds its
 	 * person back there (`caps.planners`), its place among theirs that wait there (`waiting`), and
-	 * nothing of launches, as none is tried. Undefined when no machine will.
+	 * nothing of launches, as none is tried; or, while it waits in the pool's line for a pool machine
+	 * with room, the pool (`POOL_CHOICE`) and its place in that line. Undefined when no machine will.
 	 */
 	async function plannerStarting(
 		documentId: string,
@@ -1822,6 +1823,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					}
 					: {}),
 			};
+		}
+		// Waiting in the pool's line for a pool machine with room: its place there.
+		let position = poolQueue.position(plannerItem(documentId));
+		if (position !== undefined) {
+			return { login: POOL_LOGIN, machineId: POOL_CHOICE, waiting: position };
 		}
 		return undefined;
 	}
