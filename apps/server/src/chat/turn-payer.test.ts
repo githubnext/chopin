@@ -166,6 +166,11 @@ async function room(
 			ran.push({ prompt, person: launch && made.person.get(launch), ...(model ? { model } : {}) });
 			// As a client with `turn-launches` names the model that ran: the one named, else its own.
 			turn.emit({ type: "stream-start", modelId: model ?? "github-copilot/gpt-6.1-sol" });
+			// A machine that had the prompt, whose model then failed.
+			if (prompt.endsWith("(fail)")) {
+				turn.end("failed", "The model is overloaded.");
+				return;
+			}
 			if (prompt.endsWith("(hold)")) {
 				held.add(prompt);
 				await new Promise<void>(resolve => release.set(prompt, resolve));
@@ -453,6 +458,18 @@ function ownLists(r: Awaited<ReturnType<typeof room>>) {
 	};
 	r.context.modelChoice = payer => turnModel(deps, r.channel.id, payer);
 }
+
+test("a turn the machine was sent, which then fails, gives nothing back: the machine had what the room said", async () => {
+	let r = await room();
+	await r.send("member", "@chopin draft the rollout");
+	await r.idle();
+	r.context.chat.backscroll.push({ handle: "rival", text: "Keep the budget in mind" });
+	await r.send("member", "@chopin and the rollback (fail)");
+	await r.idle();
+	expect(r.context.chat.entries.at(-1)?.turnFailure).toBeDefined();
+	expect(r.ran.at(-1)?.prompt).toContain("Keep the budget in mind");
+	expect(r.context.chat.backscroll).toEqual([]);
+});
 
 test("on a machine whose Planner predates per-turn launches, another member's turn is refused in their name and never runs on the owner's account", async () => {
 	let r = await room({ turnLaunches: false });

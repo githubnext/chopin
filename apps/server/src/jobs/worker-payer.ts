@@ -85,16 +85,18 @@ export async function workerCredential(
 	perPerson: boolean,
 	sessions: Pick<Sessions, "forUser" | "isLive">,
 	/**
-	 * Where the payer isn't the machine's own person, their own accounts' models, read now (`own`
-	 * undefined where they couldn't be listed): the model their worker runs is named from these.
+	 * The payer's own accounts' models, read now (`own` undefined where they couldn't be listed): the
+	 * model their worker runs is named from these. For the machine's own person (`linkOwn`), whose
+	 * client runs its own default for a turn that names none, a list that can't be read names none.
 	 */
-	models?: { own: Wire.ModelCatalog | undefined },
+	models?: { own: Wire.ModelCatalog | undefined; linkOwn?: true },
 ): Promise<Extract<JobExecutionCredential, { kind: "active-planner" }>> {
 	let signedIn = perPerson && payer ? await sessions.forUser(payer.userId) : undefined;
 	let named = models && ((configured: string) => {
 		let model = models.own && ownModel(models.own, configured || undefined);
-		if (!model) throw new JobExecutionError("models-unread");
-		return model;
+		if (model) return model;
+		if (models.linkOwn) return "";
+		throw new JobExecutionError("models-unread");
 	});
 	return {
 		kind: "active-planner",

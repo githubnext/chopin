@@ -4258,12 +4258,14 @@ jobRunner = new JobRunner({
 			}
 			return undefined;
 		}
-		// A worker of anyone but the machine's own person runs a model of their own accounts, named
-		// to the client outright.
+		// A worker runs a model of its payer's own accounts, named to the client outright: the
+		// machine's own person's are its catalog, which a worker of theirs may leave to its default.
 		let holder = modelChoices.holder?.(job.channelId);
-		let models = perPerson && payer && holder !== undefined && payer.userId !== holder
-			? { own: await modelChoices.accounts?.(payer.userId, TURN_LIST_WAIT_MS) }
-			: undefined;
+		let models = !perPerson || !payer || holder === undefined
+			? undefined
+			: payer.userId === holder
+			? { own: await modelChoices.catalog(job.channelId), linkOwn: true as const }
+			: { own: await modelChoices.accounts?.(payer.userId, TURN_LIST_WAIT_MS) };
 		return {
 			credential: await workerCredential(binding, payer, perPerson, hostedAuth.sessions, models),
 			ownerKey: binding.ownerSessionId,

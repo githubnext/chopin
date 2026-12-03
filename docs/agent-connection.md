@@ -894,9 +894,11 @@ people in a row, each on the AI accounts of whoever caused it. With `turn-launch
   again. A background worker's turn (a description, History's summaries, research) names its
   model the same way, from the operator's `MODEL` or `HISTORY_MODEL` where that person's accounts
   offer it; where their models can't be listed, the work fails and is tried again later, and no
-  `turn` is sent. Only the link's own person's `turn` may name no `model` (nothing chosen), and it
-  runs the default of its own session's grants; its `stream-start` names the model that ran as
-  `provider/id`.
+  `turn` is sent. The link's own person's worker names its model from the client's own catalog by
+  the same rule, so an operator model the client doesn't offer is never sent, and names none while
+  that catalog isn't known. Only the link's own person's `turn` may name no `model` (nothing
+  chosen), and it runs the default of its own session's grants; its `stream-start` names the model
+  that ran as `provider/id`.
 - Every request to Chopin's `/mcp` made in a session's work carries that session's launch in
   `x-chopin-launch`, and work that outlived its turn sends none (see above). A Planner's `/mcp`
   call is made as the person whose live launch it names, on the same machine and document, and

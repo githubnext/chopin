@@ -973,6 +973,11 @@ export type Chat = {
 	 * messages are given to it while it runs.
 	 */
 	payer?: Payer;
+	/**
+	 * Hears that the running turn's prompt went to the machine that runs its model, as its `turn` is
+	 * sent (`PlannerChannel.sent`), where its session sends it later than it is asked to.
+	 */
+	sent?: () => void;
 	/** The document whose orchestration sent the instruction the running turn was started for. */
 	instructedFrom?: string;
 	/**
@@ -1708,7 +1713,7 @@ export type Room = {
 		 * `retry`: the notes the failed attempt of `currentEntryId` was given come first, again.
 		 */
 		takeNotes?: (currentEntryId?: string, retry?: boolean) => Promise<string | undefined>;
-		/** Gives back the notes the turn under way took, which no model read (it was refused). */
+		/** Gives back the notes the turn under way took, whose prompt never went out. */
 		returnNotes?: () => Promise<void>;
 	};
 	/** Called when harness-reported context usage or compactions change. */
@@ -4411,6 +4416,7 @@ async function repositorySession(
 			...(adopt ? { adopt: { sessionId: adopt } } : {}),
 			// Read as each turn of the session starts: the session serves turns of several people.
 			payer: () => chat.payer,
+			sent: () => chat.sent?.(),
 		});
 		if (!result.ok) {
 			if (binding.signal.aborted) {
@@ -4498,29 +4504,6 @@ async function turnChoice(context: Room): Promise<PlannerChoice> {
 	let { notice: _, unread: __, ...choice } = picked ?? {};
 	return choice;
 }
-
-/**
- * The codes of a turn refused for its person (no AI account, a machine whose Planner can't run their
- * turn, nobody caused it, their models unread, their own Copilot), before any model ran.
- */
-const REFUSALS = new Set<string>([
-	"no-ai-account",
-	"planner-outdated",
-	"no-payer",
-	"models-unread",
-	"payer-refused",
-]);
-
-/** Parts of a turn's stream that only a model that read its prompt sends. */
-const MODEL_PARTS = new Set<string>([
-	"text-delta",
-	"reasoning-delta",
-	"tool-input-start",
-	"tool-call",
-	"tool-result",
-	"tool-error",
-	"finish-step",
-]);
 
 /** The login that may claim Planner ownership for the room; none where only an attachment may. */
 function claimant(context: Room): string | undefined {
@@ -4708,12 +4691,12 @@ async function run(
 	// The turn a failure notice names, kept past `finally`, which clears the live fields.
 	let began: { request?: string; focus?: string } = {};
 	let skipped = false;
-	// What the room said that this turn's prompt took, and whether a model read it: a turn refused
-	// before one did (its payer's launch, its machine's Planner, a client that ran no model) gives it
-	// back for the next turn.
+	// What the room said that this turn's prompt took, and whether its prompt went out: a turn that
+	// failed before it did (refused for its payer, a link that dropped, a stop) gives it back for the
+	// next turn.
 	let drained: Said[] = [];
 	let noted = false;
-	let reached = false;
+	let delivered = false;
 	let reader = !!about?.reader;
 	let isolated = reader || !!jobTurn;
 	chat.backgroundTurn = jobTurn;
@@ -4913,6 +4896,9 @@ async function run(
 			}
 		}
 		sendStarted = true;
+		chat.sent = () => {
+			delivered = true;
+		};
 		if (!jobTurn) {
 			chat.toolFinished = (id, output, success) =>
 				finished(context, id, output, success, turnController.signal.aborted);
@@ -4941,6 +4927,8 @@ async function run(
 						retrying = false;
 						let context = turnContext;
 						turnContext = undefined;
+						// A harness of this process has the prompt as it is asked; a machine, once sent.
+						if (!session.sendsLater) delivered = true;
 						let result = await session.stream(
 							withBootstrap(text),
 							abort,
@@ -4973,11 +4961,7 @@ async function run(
 						existingDecisions.has(record.id) && chat.captured?.has(record.id)
 						&& record.origin === "planner" && !!record.followUp && holdsQuestion(record.status)
 					).length,
-				publish: part => {
-					// The model has read the prompt once it says or does anything.
-					if (MODEL_PARTS.has(part.type)) reached = true;
-					translate(context, part);
-				},
+				publish: part => translate(context, part),
 				quiet: quiet => quieten(chat, server, room, quiet),
 				beginAttempt: () => {
 					chat.toolEntries = new Map();
@@ -4998,13 +4982,12 @@ async function run(
 				: { status: "done", output: chat.jobOutput };
 		}
 	} catch (err) {
-		// A turn refused for whoever caused it, before a model read its prompt, read nothing the room
-		// said, nor what threads told it: the next one does.
-		let refused = !reached && REFUSALS.has(String((err as { code?: unknown } | undefined)?.code));
-		if (refused && drained.length) chat.backscroll = [...drained, ...chat.backscroll];
-		if (refused && noted) {
+		// A turn whose prompt never went out read nothing the room said, nor what threads told it:
+		// the next one does.
+		if (!delivered && drained.length) chat.backscroll = [...drained, ...chat.backscroll];
+		if (!delivered && noted) {
 			void context.sessionForks?.returnNotes?.().catch(error =>
-				console.error("[chat] could not give back a refused turn's thread notes:", error)
+				console.error("[chat] could not give back an unsent turn's thread notes:", error)
 			);
 		}
 		// A job that gave way to a person's turn did not fail: it runs again later.
@@ -5080,6 +5063,7 @@ async function run(
 		chat.savedRequest = undefined;
 		chat.answering = undefined;
 		chat.payer = undefined;
+		chat.sent = undefined;
 		chat.instructedFrom = undefined;
 		chat.focus = undefined;
 		chat.readiness = undefined;

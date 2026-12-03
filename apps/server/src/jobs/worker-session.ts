@@ -25,7 +25,7 @@ export function workerModel(configured: string): string {
 
 /**
  * The model a worker asks its session for: the one its payer's own accounts run (`model` on its
- * credential), where it runs on someone's other than the machine's own person, else `configured`.
+ * credential), where it runs on a person's accounts, else `configured`.
  */
 export function runModel(credential: JobExecutionCredential, configured: string): string {
 	return credential.kind === "active-planner" && credential.model

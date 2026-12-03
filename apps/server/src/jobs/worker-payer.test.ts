@@ -4,6 +4,7 @@ import { MemoryStorage } from "../storage/memory/adapter";
 import { JobExecutionError } from "./registry";
 import { jobPayer, workerCredential } from "./worker-payer";
 
+import type { Chat as Wire } from "@chopin/protocol";
 import type { AuthenticatedSession } from "../auth/session";
 
 const NOW = new Date("2026-12-01T12:00:00.000Z");
@@ -138,7 +139,7 @@ describe("whose GitHub sign-in a worker's GitHub calls run on", () => {
 	});
 });
 
-describe("the model a worker of anyone but the machine's own person runs", () => {
+describe("the model a worker runs, from its payer's own accounts", () => {
 	let binding = {
 		token: "ghu_owner",
 		ownerSessionId: "owner-session",
@@ -164,10 +165,21 @@ describe("the model a worker of anyone but the machine's own person runs", () =>
 		expect((await named({ own: { models: [sol, opus] } }))("github-copilot/unlisted")).toBe(sol.id);
 	});
 
-	it("fails the work cleanly where their models can't be listed, and names none for the machine's own person", async () => {
+	it("fails the work cleanly where their models can't be listed", async () => {
 		let unread = await workerCredential(binding, bo, true, sessions, { own: undefined });
 		expect(() => unread.model!("")).toThrow(JobExecutionError);
 		expect(() => unread.model!("")).toThrow("models-unread");
 		expect((await workerCredential(binding, bo, true, sessions)).model).toBeUndefined();
+	});
+
+	it("is, for the machine's own person, the operator's only where their catalog offers it, else their default, and none where it can't be read", async () => {
+		let named = async (own: Wire.ModelCatalog | undefined) =>
+			(await workerCredential(binding, bo, true, sessions, { own, linkOwn: true })).model!;
+		// An operator model on a provider they don't hold is never sent: their own default runs.
+		expect((await named({ models: [sol], default: { model: sol.id } }))(opus.id)).toBe(sol.id);
+		expect((await named({ models: [opus, sol], default: { model: sol.id } }))(opus.id))
+			.toBe(opus.id);
+		// Their client runs its own default for a turn that names none.
+		expect((await named(undefined))(opus.id)).toBe("");
 	});
 });

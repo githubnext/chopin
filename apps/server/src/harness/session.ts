@@ -92,6 +92,11 @@ export type PlannerChannel = {
 	 */
 	payer?: () => Payer | undefined;
 	/**
+	 * Hears that a turn's prompt went to the machine that runs its model, under `HARNESS=remote`: as
+	 * its `turn` is sent (`RemotePlanner.sent`), once its payer's launch is the session's.
+	 */
+	sent?: () => void;
+	/**
 	 * A remote session the process before handed over a running turn of (`turn-handover`), whose
 	 * client resumed it: the session is taken as it is, under its own id, never started again.
 	 */
@@ -153,6 +158,11 @@ export type PlannerSession = {
 	 * does or something explicit ends it.
 	 */
 	suspended?: () => boolean;
+	/**
+	 * A remote Planner's: a turn's prompt goes out only as its `turn` is sent, which
+	 * `PlannerChannel.sent` hears, not as `stream` is called, when a harness of this process has it.
+	 */
+	sendsLater?: true;
 	/** Whether the server is going down, so what its links close says nothing about the client. */
 	shuttingDown?: () => boolean;
 	/** Takes the binding of the owner's renewed credential in place of one that ended. */
@@ -374,6 +384,7 @@ export async function openPlannerSession(
 				channelId: channel.room.id,
 				isolated,
 				...(channel.payer ? { payer: channel.payer } : {}),
+				...(channel.sent ? { sent: channel.sent } : {}),
 				...(opensOn.model || opensOn.thinkingLevel ? { choice: opensOn } : {}),
 				...(channel.fork?.remoteFrom ? { forkFrom: { ...channel.fork.remoteFrom } } : {}),
 				...(channel.fork?.onRemoteTurn ? { onRemoteTurn: channel.fork.onRemoteTurn } : {}),
@@ -470,6 +481,7 @@ export async function openPlannerSession(
 							});
 							pendingRebind = tracked;
 						},
+						sendsLater: true as const,
 						suspended: () => remote.suspended === true,
 						shuttingDown: () => remote.stopping === true,
 						withdrawInputs: () => remote.withdrawInputs?.(),
