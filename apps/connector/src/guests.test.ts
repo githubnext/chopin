@@ -13,6 +13,8 @@ import { hostSandbox } from "./testing/host-sandbox";
 import { answerTokens, testGitHubToken } from "./testing/github-grant";
 import { git } from "./workspace";
 import type { remote } from "./mcp";
+import { AgentStore } from "./machine-store";
+import { runsGuestLaunches } from "./guests";
 
 let scratch = await realpath(await mkdtemp(join(tmpdir(), "chopin-guests-")));
 afterAll(() => rm(scratch, { recursive: true, force: true }));
@@ -94,7 +96,7 @@ async function build(
 	state: string,
 	repos: Awaited<ReturnType<typeof repositories>>,
 	guest: boolean,
-	options: { ai?: boolean } = {},
+	options: { ai?: boolean; agentStore?: AgentStore } = {},
 ) {
 	let launches: Launch[] = [];
 	/** What each launch's own folders held as its microVM booted. */
@@ -150,6 +152,7 @@ async function build(
 		github: request => testGitHubToken(request.folder),
 		env: { OWNER_SETTING: "the-owner-s-own-value" },
 		agentEnv: { ATOMIC_ACP_HEADLESS: "1" },
+		...options.agentStore ? { agentStore: options.agentStore } : {},
 		...options.ai === false ? {} : {
 			ai: { launch: async () => structuredClone(LAUNCH), end: async () => {} },
 		},
@@ -197,9 +200,12 @@ test.skipIf(process.platform === "win32")(
 		expect(launch!.reads ?? []).toEqual([]);
 		expect(launch!.guest).toBe(true);
 		expect(ran.present).toEqual([true]);
-		// None of the owner's --env, only the built-in agent's own variables.
+		// None of the owner's --env, only the built-in agent's own variables, and nothing of the
+		// machine's environment: its paths and names are its owner's.
 		expect(launch!.env.OWNER_SETTING).toBeUndefined();
 		expect(launch!.env.ATOMIC_ACP_HEADLESS).toBe("1");
+		expect(launch!.env.USER).toBeUndefined();
+		expect(launch!.env.LOGNAME).toBeUndefined();
 		// What it left goes as it ends: its clone, tokens, agent state and journal; no run is kept.
 		expect(await readdir(guests)).toEqual([]);
 		expect(await readdir(join(state, "runs")).catch(() => [])).toEqual([]);
@@ -282,12 +288,16 @@ test("a guest launch's folder is private, and what a crashed connector left is s
 	await mkdir(join(left.slot + ".tokens"), { recursive: true });
 	await writeFile(join(left.slot + ".tokens", "github"), "ghs_left_behind");
 	await makeGuestPlannerFolder(state);
-	await writeFile(`${guestPlannerSlot(state, "D_1")}.disk`, "");
+	let disk = `${guestPlannerSlot(state, "D_1")}.disk`;
+	await writeFile(disk, "");
 	let mode = (await import("node:fs/promises")).stat;
 	expect((await mode(left.folder)).mode & 0o777).toBe(0o700);
 	expect((await mode(join(state, "guests"))).mode & 0o777).toBe(0o700);
-	await sweepGuests(state);
+	let forgotten: string[] = [];
+	await sweepGuests(state, async path => void forgotten.push(path));
 	expect(existsSync(join(state, "guests"))).toBe(false);
+	// The sandbox lets go of what it kept of each guest Planner's disk.
+	expect(forgotten).toEqual([disk]);
 });
 
 /**
@@ -299,7 +309,9 @@ import { appendFileSync } from "node:fs";
 appendFileSync(process.argv[2], JSON.stringify({
 	checkout: process.env.CHOPIN_CHECKOUT,
 	worktree: process.env.CHOPIN_WORKTREE,
+	document: process.env.CHOPIN_DOCUMENT,
 	owner: process.env.OWNER_SETTING ?? null,
+	user: process.env.USER ?? null,
 }) + "\\n");
 console.log("words of the requester's document");
 console.error("more words of the requester's document");
@@ -350,17 +362,25 @@ test.skipIf(process.platform === "win32")(
 			return true;
 		});
 		let abort = new AbortController();
-		let quiet = { write: () => true };
+		let said = "";
+		let terminal = {
+			write: (text: string) => {
+				said += text;
+				return true;
+			},
+		};
 		let disk = join(state, "guests", "planners", "D_1.disk");
+		// Its address names its title, which this machine's terminal and records never do.
+		let address = "https://chopin.example/octo/the-requester-s-secret-plan";
 		try {
 			let serving = servePlanners({
 				url: `http://127.0.0.1:${chopin.port}`,
 				machine: `chopin_m_${"M".repeat(43)}`,
-				documents: ["D_1"],
+				documents: [address],
 				command: [process.execPath, script, log],
 				checkouts: machine.checkouts,
 				directory: state,
-				output: createOutput(quiet, quiet, {}),
+				output: createOutput(terminal, terminal, {}),
 				signal: abort.signal,
 				sandbox,
 				env: { OWNER_SETTING: "the-owner-s-own-value" },
@@ -382,6 +402,11 @@ test.skipIf(process.platform === "win32")(
 			expect(launch!.reads).toEqual([clone!.path]);
 			expect(given.checkout).toBe(clone!.path);
 			expect(given.owner).toBeNull();
+			expect(given.user).toBeNull();
+			// The backend is told its document's address; the machine's terminal says only its id.
+			expect(given.document).toBe(address);
+			expect(said).toContain("Planner for D_1 started");
+			expect(launch!.what).toBe("the Planner of D_1");
 			for (let place of [launch!.repository!.source, ...launch!.own ?? [], launch!.agentHome!]) {
 				expect({ place, inside: inside(place, folder) }).toEqual({ place, inside: true });
 			}
@@ -401,6 +426,128 @@ test.skipIf(process.platform === "win32")(
 		expect(await readdir(join(state, "guests", "planners"))).toEqual([]);
 		expect((await readdir(join(state, "guests"))).filter(name => name !== "planners")).toEqual([]);
 		expect(printed.join("")).not.toContain("requester's document");
+		expect(said).not.toContain("secret-plan");
+	},
+	60_000,
+);
+
+/**
+ * A machine's session database whose Chopin keeps repository databases but answers every launch's
+ * ask for its own login with `refusal`, and the Chopin itself, stopped by `stop`.
+ */
+function refusingStore(refusal = { status: 403, error: "repository-forbidden" }) {
+	let asked = 0;
+	let server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch(request) {
+			if (new URL(request.url).pathname === "/api/connector/repository-store") asked++;
+			return Response.json({ error: refusal.error }, { status: refusal.status });
+		},
+	});
+	let store = new AgentStore(
+		{ url: "postgresql://m_machine@db.example.com:5432/m_machine", password: "machine-password" },
+		join(scratch, "no-adapter"),
+		{ url: `http://127.0.0.1:${server.port}`, machine: `chopin_m_${"M".repeat(43)}` },
+	);
+	return { store, asked: () => asked, stop: () => server.stop(true) };
+}
+
+test.skipIf(process.platform === "win32")(
+	"a guest build Chopin can't give its own login to its repository's database doesn't start, rather than keep its sessions in the machine's",
+	async () => {
+		let state = await mkdtemp(join(scratch, "state-"));
+		let repos = await repositories();
+		let chopin = refusingStore();
+		try {
+			let ran = await build(state, repos, true, { agentStore: chopin.store });
+			expect(chopin.asked()).toBe(1);
+			expect(ran.launches).toEqual([]);
+			expect(ran.calls.at(-1)).toEqual([
+				"report_implementation_build",
+				expect.objectContaining({
+					state: "failed",
+					error:
+						"Chopin couldn't give this run a login to its repository's session database now, so it didn't start. Start it again in a moment.",
+				}),
+			]);
+			expect(await readdir(join(state, "guests"))).toEqual([]);
+		} finally {
+			chopin.stop();
+		}
+	},
+	60_000,
+);
+
+test("only a sandbox that runs guest launches apart says so to Chopin", () => {
+	expect(runsGuestLaunches({ engine: "nvx", hypervisor: "kvm" })).toBe(true);
+	expect(runsGuestLaunches({ engine: "windows" })).toBe(false);
+	expect(runsGuestLaunches({ engine: "none", reason: "no /dev/kvm" })).toBe(false);
+});
+
+test.skipIf(process.platform === "win32")(
+	"a guest Planner Chopin can't give its own login to its repository's database doesn't start, rather than keep its sessions in the machine's",
+	async () => {
+		let state = await mkdtemp(join(scratch, "state-"));
+		let repos = await repositories();
+		let store = refusingStore();
+		let chopin = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				let answered = await answerTokens(request);
+				if (answered) return answered;
+				if (new URL(request.url).pathname === "/api/connector/planner") {
+					return Response.json({
+						token: `chopin_p_${"P".repeat(43)}`,
+						expiresAt: Date.now() + 15 * 60_000,
+						document: { id: "D_1", repository: "org/repo" },
+						ai: "chopin",
+						guest: true,
+					});
+				}
+				return Response.json({ error: "not-found" }, { status: 404 });
+			},
+		});
+		let log = join(state, "backend.jsonl");
+		let script = join(state, "backend.mjs");
+		await writeFile(script, BACKEND);
+		let said = "";
+		let terminal = {
+			write: (text: string) => {
+				said += text;
+				return true;
+			},
+		};
+		let abort = new AbortController();
+		try {
+			let serving = servePlanners({
+				url: `http://127.0.0.1:${chopin.port}`,
+				machine: `chopin_m_${"M".repeat(43)}`,
+				documents: ["D_1"],
+				command: [process.execPath, script, log],
+				checkouts: machineCheckouts(state, repos.owner, repos.upstream).checkouts,
+				directory: state,
+				output: createOutput(terminal, terminal, {}),
+				signal: abort.signal,
+				sandbox: hostSandbox(),
+				agentStore: store.store,
+			});
+			for (let deadline = Date.now() + 20_000; !said.includes("Can't start the Planner");) {
+				if (Date.now() > deadline) throw new Error(`It never said so: ${said}`);
+				await Bun.sleep(50);
+			}
+			expect(said).toContain(
+				"Can't start the Planner for D_1: Chopin couldn't give this launch a login to its repository's database",
+			);
+			expect(await Bun.file(log).exists()).toBe(false);
+			abort.abort();
+			await serving;
+		} finally {
+			abort.abort();
+			store.stop();
+			await chopin.stop(true);
+		}
 	},
 	60_000,
 );

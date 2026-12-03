@@ -220,6 +220,41 @@ test.skipIf(process.platform === "win32")(
 	},
 );
 
+/**
+ * A rewrite of `name`'s whole URL to one carrying a token of the person's, which is longer, so
+ * stronger, than any rule of chopin's own for it.
+ */
+function ownerRewrite(name: string) {
+	return `[url "https://owner:ghp_owner0123456789@github.com/${name}.git"]\n`
+		+ `\tinsteadOf = https://github.com/${name}.git\n`;
+}
+
+test.skipIf(process.platform === "win32")(
+	"a guest launch's clone uses none of the machine owner's git configuration: not their URL rewrite with a token, nor their headers",
+	async () => {
+		// A token of the owner's in a rewrite of each repository's whole URL (see `ownerRewrite`).
+		await using fixture = await localGitHub(
+			ownerRewrite("org/other") + ownerRewrite("org/repo")
+				+ "[http]\n\textraHeader = Authorization: Bearer the-owner-s-token\n",
+		);
+		let base = join(fixture.scratch, "base");
+		let machine = checkouts({ directory: base, registered: {} });
+		let token = async () => fixture.token;
+		// The owner's own clone goes where their configuration sends it.
+		await machine.resolve("org/other", token).catch(() => {});
+		let owner = await fixture.urls();
+		expect(owner.some(([, used]) => used.includes("ghp_owner"))).toBe(true);
+		let before = owner.length;
+		let path = join(base, "guests", "run-1-0123456789ab", "repo");
+		await machine.guest("org/repo", token, path);
+		let guest = (await fixture.urls()).slice(before);
+		expect(guest).toEqual([["https://github.com/org/repo.git", "https://github.com/org/repo.git"]]);
+		expect(git(path, "config", "--get", "remote.origin.url")).toBe(
+			"https://github.com/org/repo.git",
+		);
+	},
+);
+
 test.skipIf(process.platform === "win32")(
 	"one repository is cloned once while work for it arrives at the same time",
 	async () => {

@@ -9,7 +9,7 @@ import { withoutGitHub } from "./github-token";
 import type { AgentInfo } from "./acp";
 import { ConnectorStopped, redacted, serveWork } from "./connection";
 import { remote, reportOnRequests } from "./mcp";
-import { sweepGuests } from "./guests";
+import { runsGuestLaunches, sweepGuests } from "./guests";
 import { parseArgs } from "./args";
 import {
 	connectorMessage,
@@ -619,9 +619,6 @@ export async function connect(args: string[], injected: Injected = {}) {
 			checkouts: registered,
 		});
 		sweepGitFolders(directory);
-		// What guest launches of a connector that crashed left goes before anything starts: no later
-		// launch may read it. Before the sandbox opens, which lets go of what it kept of their disks.
-		await sweepGuests(directory);
 		// Its agents' pool: the limits its owner last saved in Chopin, kept for this start until Chopin
 		// answers, held together by one cgroup where the machine can.
 		let host = hostSize();
@@ -669,6 +666,11 @@ export async function connect(args: string[], injected: Injected = {}) {
 				output.say(output.style.dim(`  ${refusalWords(host, port, why)}`));
 			},
 		});
+		// What guest launches of a connector that died left goes before any work is taken: no later
+		// launch may read it. Once the sandbox has ended what that connector left running (its
+		// microVMs, or Windows sessions holding the folders open), and lets go of what it kept of
+		// each guest Planner's disk.
+		await sweepGuests(directory, sandbox.forgetDisk?.bind(sandbox));
 	} catch (error) {
 		await release?.();
 		if (error instanceof MachineUnsupported) {
@@ -803,8 +805,12 @@ export async function connect(args: string[], injected: Injected = {}) {
 	};
 	try {
 		if (runsAgentsApart(report)) runAgentsIn(report);
-		// Every request says this connector runs guest launches apart (see `guests.ts`).
-		reportOnRequests(() => ({ ...pool.headers(), [CONNECTOR_GUESTS_HEADER]: "1" }));
+		// Every request says this connector runs guest launches apart (see `guests.ts`), where its
+		// sandbox does.
+		reportOnRequests(() => ({
+			...pool.headers(),
+			...runsGuestLaunches(report) ? { [CONNECTOR_GUESTS_HEADER]: "1" } : {},
+		}));
 		for (;;) {
 			if (lost) {
 				// Checked again until its user can use the hypervisor's device, then it connects again.
@@ -1048,6 +1054,8 @@ export async function connect(args: string[], injected: Injected = {}) {
 						everything: "Chopin no longer accepts this machine",
 					})
 						.catch(() => {});
+					// And what its guest launches left, now that none runs.
+					await sweepGuests(directory, sandbox.forgetDisk?.bind(sandbox));
 				}
 			}
 		}

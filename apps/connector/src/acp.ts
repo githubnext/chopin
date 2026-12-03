@@ -396,8 +396,13 @@ export async function runAgent(options: AgentOptions): Promise<string> {
 		// Nothing of the machine's GitHub setup reaches a run's agent; its own comes in `env`. One
 		// with a state directory of its own, which runs on Chopin's AI accounts, gets only what is
 		// permitted of the connector's environment, and so nothing of the owner's agent setup either.
+		// A guest launch's starts from none of it: the machine's paths and names are its owner's.
 		{
-			...(options.agentHome ? managedEnvironment(process.env) : withoutGitHub(process.env)),
+			...(options.guest
+				? {}
+				: options.agentHome
+				? managedEnvironment(process.env)
+				: withoutGitHub(process.env)),
 			...options.env,
 		},
 		options.stderr,

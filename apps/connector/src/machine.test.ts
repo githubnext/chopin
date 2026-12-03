@@ -805,6 +805,9 @@ test("connector errors are classified so a reconnect loop stops on revocation", 
 		.toBe("forgotten");
 	expect(classifyConnectorError(new ConnectorError("owner-sign-in-required", "sign in")))
 		.toBe("retry");
+	// A guest Planner whose requester isn't signed in to Chopin now: Chopin places it again.
+	expect(classifyConnectorError(new ConnectorError("requester-sign-in-required", "sign in", 409)))
+		.toBe("retry");
 	expect(classifyConnectorError(new ConnectorError("repository-forbidden", "no"))).toBe("fatal");
 	expect(classifyConnectorError(new TypeError("fetch failed"))).toBe("retry");
 	expect(

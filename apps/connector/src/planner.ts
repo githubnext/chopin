@@ -148,6 +148,11 @@ export async function servePlanners(options: {
 	await Promise.all(options.documents.map(document => servePlanner({ ...options, document })));
 }
 
+/** What the terminal and the records call a backend's document: a guest's by its id. */
+function named(backend: { url: string; guest?: string }) {
+	return backend.guest ?? backend.url;
+}
+
 /**
  * The Planners Chopin asks this machine to run, for documents its owner chose it for: `assign`
  * starts a backend, as `servePlanners` does, for each document new to the list and stops each
@@ -200,6 +205,8 @@ export function dispatchedPlanners(options: {
 		hurry?: () => void;
 		/** A person asked for it again while it waited on Chopin's answer: skip the next backoff. */
 		hurried?: boolean;
+		/** Its document's id where its Planner runs as a guest's, whose address names its title. */
+		guest?: string;
 	};
 	let running = new Map<string, Backend>();
 	let own = new Set(options.documents);
@@ -213,7 +220,7 @@ export function dispatchedPlanners(options: {
 		}
 		if (!backend.own && !options.signal.aborted) {
 			options.output.say(
-				`Stopped the Planner for ${backend.url}: ${
+				`Stopped the Planner for ${named(backend)}: ${
 					typeof reason === "string" && reason.trim()
 						? reason.trim()
 						: "Chopin no longer asks this machine to run it."
@@ -223,7 +230,7 @@ export function dispatchedPlanners(options: {
 	};
 	let record = () =>
 		void options.chosen?.record(
-			[...running.values()].filter(backend => !backend.own).map(backend => backend.url),
+			[...running.values()].filter(backend => !backend.own).map(named),
 		);
 	return {
 		running: () => [...running].filter(([, backend]) => !backend.exited).map(([id]) => id),
@@ -258,11 +265,16 @@ export function dispatchedPlanners(options: {
 						address: () => backend.url,
 						id: planner.id,
 						signal,
+						heardGuest: guest => {
+							let was = backend.guest;
+							backend.guest = guest ? planner.id : undefined;
+							if (was !== backend.guest) record();
+						},
 						pause: async (ms: number) => {
 							let now = () =>
 								options.output.say(
 									options.output.style.dim(
-										`… Starting the Planner for ${backend.url} again now, as someone asked.`,
+										`… Starting the Planner for ${named(backend)} again now, as someone asked.`,
 									),
 								);
 							if (backend.hurried) {
@@ -357,6 +369,8 @@ type ServedPlanner = {
 	again?: () => Promise<boolean>;
 	/** Waits out a backoff before starting again, which a person's asking may cut short. */
 	pause?: (ms: number) => Promise<void>;
+	/** Hears whether each of its launches is a guest's, as its credential says. */
+	heardGuest?: (guest: boolean) => void;
 };
 
 /**
@@ -488,6 +502,12 @@ async function runPlanner(options: ServedPlanner, place: GuestPlace) {
 		 * folder (see `guests.ts`), and nothing it prints in the machine's log.
 		 */
 		let guest = credential.guest === true;
+		/**
+		 * What this machine's terminal, log and records call the document: its id for a guest's, whose
+		 * address names its title; its address otherwise.
+		 */
+		let shown = guest ? id : document;
+		options.heardGuest?.(guest);
 		/** A guest launch's own folder: its clone, its tokens and its agent state (see `guests.ts`). */
 		let own: GuestFolder | undefined;
 		if (guest) {
@@ -502,9 +522,10 @@ async function runPlanner(options: ServedPlanner, place: GuestPlace) {
 		// A guest Planner runs on its people's AI accounts in Chopin, never on the owner's own.
 		let managed = guest || credential.ai === true;
 		// A writer reset this Planner in Chopin since its disk was made: it starts afresh here too.
-		await forgetResetDisk(worktree, credential.reset, { document, repository, output }).catch(
-			() => {},
-		);
+		await forgetResetDisk(worktree, credential.reset, { document: shown, repository, output })
+			.catch(
+				() => {},
+			);
 		let launched = Date.now();
 		let tokens: PlannerTokenFile | undefined;
 		let mcp: McpTokenFile | undefined;
@@ -623,7 +644,7 @@ async function runPlanner(options: ServedPlanner, place: GuestPlace) {
 					let making = await options.gate?.acquire("document", signal).catch(() => undefined);
 					if (options.gate && !making) return;
 					try {
-						await prepareDisk(options, document, worktree, credential.reset);
+						await prepareDisk(options, shown, worktree, credential.reset);
 					} finally {
 						making?.();
 					}
@@ -666,10 +687,10 @@ async function runPlanner(options: ServedPlanner, place: GuestPlace) {
 				if (signal.aborted) return;
 				if (error instanceof GitHubRefused) {
 					options.spares?.refused(repository);
-					output.error(`Stopped the Planner for ${document}: ${error.message}`);
+					output.error(`Stopped the Planner for ${shown}: ${error.message}`);
 					await options.failures?.failed({
 						kind: "planner",
-						document,
+						document: shown,
 						how: error.message,
 						stopped: true,
 						at: Date.now(),
@@ -713,12 +734,12 @@ async function runPlanner(options: ServedPlanner, place: GuestPlace) {
 				}
 			}
 			if (checkout) {
-				output.say(`› Planner for ${document} started.`);
+				output.say(`› Planner for ${shown} started.`);
 				// Its repository, cloned or registered, keeps a spare for the next new document; a guest's
 				// is no reason for the machine to keep one.
 				if (!guest) options.spares?.served(repository, tokenAsked);
 				let healthy = setTimeout(() => {
-					void options.failures?.started(document);
+					void options.failures?.started(shown);
 					// Once it stays up, what was told to Chopin about its failing is no longer true.
 					if (reported) {
 						reported = false;
@@ -736,6 +757,7 @@ async function runPlanner(options: ServedPlanner, place: GuestPlace) {
 					{
 						...options,
 						document,
+						shownAs: shown,
 						cwd: checkout,
 						signal: AbortSignal.any([signal, lapsed, ...ended ? [ended] : []]),
 						// A guest gets none of the owner's `--env`, which may hold their keys.
@@ -763,7 +785,7 @@ async function runPlanner(options: ServedPlanner, place: GuestPlace) {
 				await stopLaunchStore(store);
 				clearTimeout(healthy);
 			} else {
-				output.error(`Can't start the Planner for ${document}: ${outcome!.how}`);
+				output.error(`Can't start the Planner for ${shown}: ${outcome!.how}`);
 			}
 		}
 		let { how, stderr, reason } = outcome!;
@@ -778,10 +800,11 @@ async function runPlanner(options: ServedPlanner, place: GuestPlace) {
 		// What a guest's backend printed stays out of the machine's records and log; Chopin hears only
 		// the kind of failure it tells (see `toldChopin`), as of anyone's.
 		if (guest) stderr = undefined;
-		let shown = guest ? undefined : reason;
+		let why = guest ? undefined : reason;
 		if (signal.aborted) return;
 		// Renamed while it ran: say so by its new address.
 		document = current();
+		if (!guest) shown = document;
 		// What the backend printed may hold its credential, a GitHub token or an --env value.
 		let secrets = [
 			credential.token,
@@ -797,7 +820,7 @@ async function runPlanner(options: ServedPlanner, place: GuestPlace) {
 		let failed = (at: number, retryAt?: number) =>
 			options.failures?.failed({
 				kind: "planner",
-				document,
+				document: shown,
 				how,
 				...(stderr ? { stderr } : {}),
 				at,
@@ -808,6 +831,7 @@ async function runPlanner(options: ServedPlanner, place: GuestPlace) {
 			if (early) await failed(ended);
 			if (!(await options.again())) return;
 			document = current();
+			if (!guest) shown = document;
 		}
 		if (ended - started >= HEALTHY_MS) attempt = 0;
 		let wait = backoff(attempt++);
@@ -820,8 +844,8 @@ async function runPlanner(options: ServedPlanner, place: GuestPlace) {
 		}
 		output.say(
 			output.style.dim(
-				`… Planner for ${document} exited (${redacted(how, secrets)})${
-					shown ? `: ${plain(redacted(shown, secrets))}` : ""
+				`… Planner for ${shown} exited (${redacted(how, secrets)})${
+					why ? `: ${plain(redacted(why, secrets))}` : ""
 				}; starting it again in ${Math.ceil(wait / 1000)}s.`,
 			),
 		);
@@ -1188,13 +1212,15 @@ export function plannerEnvironment(
 	output?: Output,
 	/** Its agents' state, where it isn't `<worktree>.agent`: a guest launch's own (see `guests.ts`). */
 	agent = agentFolder(worktree),
+	/** What of the connector's environment it may start from: none of it for a guest launch. */
+	host: Record<string, string | undefined> = process.env,
 ): Record<string, string | undefined> {
-	if (!managed) return withoutGitHub({ ...process.env, ...env });
+	if (!managed) return withoutGitHub({ ...host, ...env });
 	let places = privateAgentState(agent);
 	if (store) keepSessionsIn(store, places.ATOMIC_CODING_AGENT_DIR, output);
 	else forgetAgentStore(places.ATOMIC_CODING_AGENT_DIR);
 	return {
-		...managedEnvironment(process.env, env),
+		...managedEnvironment(host, env),
 		...places,
 		CHOPIN_AI: "chopin",
 	};
@@ -1220,6 +1246,8 @@ async function launch(
 		agentStore?: SessionStore;
 		output?: Output;
 		managed?: boolean;
+		/** What the machine's records call the document, where not its address: a guest's id. */
+		shownAs?: string;
 		/**
 		 * A guest launch's own folder (see `guests.ts`): its tokens and agent state are there, and
 		 * nothing it prints reaches the machine's log.
@@ -1238,7 +1266,7 @@ async function launch(
 	let child;
 	try {
 		child = spawnIn(options.sandbox, {
-			what: `the Planner of ${options.document}`,
+			what: `the Planner of ${options.shownAs ?? options.document}`,
 			kind: "planner",
 			command: options.command,
 			env: {
@@ -1252,7 +1280,10 @@ async function launch(
 						options.env,
 						options.agentStore,
 						options.output,
-						...options.guest ? [agentFolder(options.guest.slot)] : [],
+						// A guest's, in a folder of its own, from none of the connector's environment: the
+						// machine's paths and names are its owner's.
+						options.guest ? agentFolder(options.guest.slot) : agentFolder(worktree),
+						options.guest ? {} : process.env,
 					),
 				),
 				...githubEnvironment(github, repository),

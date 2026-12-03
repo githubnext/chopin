@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
+import type { SandboxReport } from "@chopin/protocol/connector";
 import { plannerDisk, segment } from "./workspace";
 import { removePlannerSlot } from "./planner-disks";
 
@@ -59,7 +60,7 @@ export async function makeGuestFolder(guest: GuestFolder) {
  * journal. Links in it are removed, never followed.
  */
 export async function endGuestLaunch(guest: GuestFolder) {
-	await rm(guest.folder, { recursive: true, force: true });
+	await rm(guest.folder, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 }
 
 /**
@@ -91,11 +92,33 @@ export async function forgetGuestPlanner(
 }
 
 /**
- * Removes every guest launch's folder and every guest Planner's disk in `<base>/guests`. Run as
- * the connector starts, holding the state directory's lock and before its sandbox opens, so no
- * launch of its own is going yet: what is there is what a connector that crashed, or was killed,
- * left, which no later launch may read.
+ * Removes every guest launch's folder and every guest Planner's disk in `<base>/guests`, letting the
+ * sandbox go of what it keeps of each disk (`forgetDisk`). Run as the connector starts, holding the
+ * state directory's lock, once its sandbox has ended what a connector that died left running and
+ * before it takes any work, and again once a revoked machine's launches have stopped: what is there
+ * is what nothing runs now, which no later launch may read. What can't be removed now (a file
+ * Windows still holds open) is left for the next sweep; nothing reads it meanwhile.
  */
-export async function sweepGuests(directory: string) {
-	await rm(join(directory, GUESTS), { recursive: true, force: true });
+export async function sweepGuests(
+	directory: string,
+	forgetDisk?: (disk: string) => Promise<void>,
+) {
+	let planners = join(directory, GUESTS, "planners");
+	for (let name of await readdir(planners).catch(() => [] as string[])) {
+		if (name.endsWith(".disk")) await forgetDisk?.(join(planners, name)).catch(() => {});
+	}
+	await rm(join(directory, GUESTS), {
+		recursive: true,
+		force: true,
+		maxRetries: 5,
+		retryDelay: 200,
+	}).catch(() => {});
+}
+
+/**
+ * Whether this machine's sandbox runs guest launches apart, so its connector says so to Chopin
+ * (`CONNECTOR_GUESTS_HEADER`) and Chopin may place them here: NVX microVMs, for now.
+ */
+export function runsGuestLaunches(report: SandboxReport) {
+	return report.engine === "nvx";
 }
