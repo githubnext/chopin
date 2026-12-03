@@ -61,8 +61,13 @@ test("a transcript follows a reader at the bottom to a new message and leaves on
 	await expect(chatOf(ana).getByText("First thing ben adds.")).toBeVisible();
 	await expect.poll(() => gap(scroller)).toBeLessThanOrEqual(2);
 
-	// Scrolled up: it arrives, and the reader is not moved.
+	// Scrolled up: it arrives, and the reader is not moved. The rows the scroll brings near are drawn
+	// in the frames after it, and the browser keeps the reader's place as they take their height,
+	// which moves `scrollTop`; where they read is taken once those frames are past.
 	await scroller.evaluate(element => element.scrollTop -= 400);
+	await scroller.evaluate(() =>
+		new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+	);
 	let reading = await scroller.evaluate(element => element.scrollTop);
 	await say(ben, "Second thing ben adds.");
 	await expect(chatOf(ana).getByText("Second thing ben adds.")).toBeAttached();

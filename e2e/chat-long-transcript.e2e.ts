@@ -127,6 +127,19 @@ test("scrolling a long Chat under the pointer and sweeping it forces no layout a
 	await complete(chat);
 	await sidebarReady(page);
 	let scroller = chat.locator(".chat-split-main [data-chat-scroll]");
+	// A row is drawn the first time the reader comes near it (`content-visibility: auto`), which styles
+	// and lays it out once. What is counted is a scroll over rows the reader has already been near.
+	await scroller.evaluate(async node => {
+		let frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+		let bottom = node.scrollTop;
+		for (let step = 0; step < 24; step++) {
+			node.scrollTop -= 90;
+			await frame();
+			await frame();
+		}
+		node.scrollTop = bottom;
+		await frame();
+	});
 	let box = (await scroller.boundingBox())!;
 	let x = box.x + box.width / 2;
 	await page.mouse.move(x, box.y + box.height / 2);

@@ -33,6 +33,25 @@
 	overflow-x: clip;
 }
 
+/*
+ * A message row far from the pane is neither laid out nor painted until the reader comes near it, so
+ * a frame of a long Chat (a streamed word, a step of the wheel, a key in the composer) costs what is
+ * on screen and not the whole history. A row not drawn yet counts as 120px; once drawn it keeps the
+ * height it had. Its text stays in the page: find in page, focus and links reach it, and the browser
+ * draws it as they do.
+ *
+ * Skipping a row also clips what it paints and where it takes the pointer to its own box. A row
+ * paints past it: its shade and the pointer's hit area reach the pane's gutters and halfway across
+ * the gap to each neighbour, and its toolbar stands over the row before. The clip is let out by more
+ * than all of these, so nothing a row draws is cut. Its menu and emoji picker are drawn outside it.
+ */
+[data-chat-stack] > [data-chat-entry] {
+	content-visibility: auto;
+	contain-intrinsic-block-size: auto calc(var(--spacing) * 30);
+	/* A length: Chromium drops a calc() here, leaving no margin at all. */
+	overflow-clip-margin: 4rem;
+}
+
 .chat-scroll-track {
 	position: absolute;
 	z-index: 4;
