@@ -167,7 +167,8 @@ function Intend($c, $next) {
 }
 # Each part of the setting is what chopin last wrote, or what it was about to write.
 function Ours($n, $last, $intent) {
-	$same = { param($a, $b) (@($a) -join ',') -eq (@($b) -join ',') }
+	# The same servers, in any order or case.
+	$same = { param($a, $b) (@(@($a) | Sort-Object) -join ',') -eq (@(@($b) | Sort-Object) -join ',') }
 	($n.blockNtlm -eq $last.blockNtlm -or ($intent -and $n.blockNtlm -eq $intent.blockNtlm)) -and ((& $same $n.exceptions $last.exceptions) -or ($intent -and (& $same $n.exceptions $intent.exceptions)))
 }
 function Stage {
