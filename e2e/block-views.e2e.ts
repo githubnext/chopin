@@ -4,7 +4,9 @@
  * A block moved into or out of a container keeps its element. When Lexical reconciles everything
  * again, as it does when the editor's root element is put back, it draws every block anew though no
  * value changed, and a kept view has to follow the new element (`useElements` in
- * `packages/editor/src/node-list.ts`) or it stays in the old one, off the page.
+ * `packages/editor/src/node-list.ts`) or it stays in the old one, off the page. That commit is
+ * measured against an empty state and carries no dirty marks, even when it also commits a change
+ * still pending, so a list that trusted its marks there would keep the value from before.
  */
 
 import { content, expect, test, written } from "./room";
@@ -13,7 +15,13 @@ import type { Locator, Page } from "@playwright/test";
 
 /** Lexical's editor, which its root element carries, as Lexical's own developer tools read it. */
 type Rooted = HTMLElement & {
-	__lexicalEditor: { setRootElement(root: HTMLElement | null): void };
+	__lexicalEditor: {
+		setRootElement(root: HTMLElement | null): void;
+		update(change: () => void): void;
+		getEditorState(): {
+			_nodeMap: Map<string, { __type: string; setLanguage?(value: string): void }>;
+		};
+	};
 };
 
 const COLUMNS = `<Columns id="01K0N4W3B7P27CBAEC7A8C8WEA">
@@ -133,4 +141,43 @@ test("every block keeps its controls, drawing and heading when the editor draws 
 	await drawn(code);
 	await expect(content(page).locator(".planMath .katex")).toBeVisible();
 	await expect(callout.getByRole("combobox", { name: "Change callout type: Note" })).toBeVisible();
+});
+
+test("a change committed as the editor draws it all anew is drawn, and so is the next edit", async ({ join, seed }) => {
+	await seed(`${CALLOUT}\n$$\nx^2\n$$\n`);
+	let page = await join("ana", { viewport: { width: 1440, height: 900 } });
+	let code = content(page).locator(".planCode");
+	let callout = content(page).locator("aside[data-plan-type]");
+	await drawn(code);
+	await expect(callout.getByRole("combobox", { name: "Change callout type: Note" })).toBeVisible();
+
+	await page.evaluate(() => {
+		let root = [...document.querySelectorAll<HTMLElement>("[data-lexical-editor]")]
+			.find(element =>
+				(element as Rooted).__lexicalEditor && element.querySelector(".planCode")
+			) as Rooted;
+		let editor = root.__lexicalEditor;
+		// The change is still pending when the root is put back, so it is committed with that
+		// commit, against an empty state and with its marks cleared.
+		editor.update(() => {
+			for (let node of editor.getEditorState()._nodeMap.values()) {
+				if (node.__type === "plan-code") node.setLanguage!("python");
+			}
+		});
+		editor.setRootElement(null);
+		editor.setRootElement(root);
+	});
+	await expect(code.getByRole("button", { name: "Code language: Python", exact: true }))
+		.toBeAttached();
+	await expect(code.getByRole("button", { name: "Copy code" })).toBeAttached();
+
+	// An ordinary edit after it is read from its marks again, against what that commit drew.
+	await callout.getByRole("combobox", { name: "Change callout type: Note" }).click();
+	await page.getByRole("option", { name: "Warning" }).click();
+	await expect(callout).toHaveAttribute("data-plan-type", "warning");
+	await expect(callout.getByRole("combobox", { name: "Change callout type: Warning" }))
+		.toBeVisible();
+	await expect(code.getByRole("button", { name: "Code language: Python", exact: true }))
+		.toBeAttached();
+	await expect(content(page).locator(".planMath .katex")).toBeVisible();
 });
