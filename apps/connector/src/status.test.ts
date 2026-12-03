@@ -701,6 +701,16 @@ test("status says where agents run, and for a machine that can't run them why an
 	// And that its images are built on a disk of their own, which tools with large installs look for.
 	expect(running.report.sandbox).toEqual({ engine: "nvx", hypervisor: "kvm", imageBuild: "disk" });
 	expect(running.text).toContain("Agents:     Each agent in its own microVM (NVX on KVM)");
+	// A Windows machine's say the OS they run, which tools hand their Windows installs by.
+	let windows = await status({ engine: "windows" });
+	expect(windows.report.sandbox).toEqual({
+		engine: "windows",
+		imageBuild: "disk",
+		guest: "windows",
+	});
+	expect(windows.text).toContain(
+		"Agents:     Each agent in its own Windows session, with its own desktop and network",
+	);
 	let none: SandboxReport = {
 		engine: "none",
 		reason: "Your user can't read and write /dev/kvm.",

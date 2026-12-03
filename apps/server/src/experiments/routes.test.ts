@@ -1386,6 +1386,9 @@ test("only a connector whose agents run in microVMs connects, and one that can't
 	let [running] = await listed();
 	expect(running.sandbox).toEqual({ engine: "nvx", hypervisor: "kvm" });
 	expect((await storageOf(paired.machine))?.vmProblem).toBeUndefined();
+	// So does a Windows machine's, which runs each agent in a Windows session of its own.
+	expect((await connect({ ...current, [CONNECTOR_SANDBOX_HEADER]: "windows" })).status).toBe(200);
+	expect((await listed())[0].sandbox).toEqual({ engine: "windows" });
 
 	// A paired machine whose connector finds it can't run them tells Chopin before it exits.
 	let capability = (body: unknown, token = paired.machineToken) =>
@@ -3783,8 +3786,9 @@ async function refusedOutsideMicrovms(ask: (headers: Record<string, string>) => 
 	expect(unsaid.status).toBe(409);
 	expect(await unsaid.json()).toEqual({
 		error: "microvm-required",
-		message: "This machine can't run Chopin's work: Chopin runs each agent in its own microVM. "
-			+ "Its connector didn't say it runs them.",
+		message:
+			"This machine can't run Chopin's work: Chopin runs each agent apart, in a sandbox of its "
+			+ "own. Its connector didn't say it runs them.",
 	});
 }
 
