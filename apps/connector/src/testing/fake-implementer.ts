@@ -209,6 +209,25 @@ let app = new AgentApp()
 			if (branch.stdout.trim()) throw new Error(`Rebuild started on a branch: ${branch.stdout}`);
 			// Outlive a heartbeat, as an agent finishing its turn after report_rebuild does.
 			if (process.argv.includes("--slow")) await new Promise(resolve => setTimeout(resolve, 200));
+			// Call its model once more to finish its turn after report_rebuild, as every agent does. A
+			// refused call fails its turn, as atomic-acp fails one, or with --end-turn ends it all the same.
+			if (process.argv.includes("--last-model-call")) {
+				let response = await fetch(`${process.env.OPENAI_BASE_URL}/chat/completions`, {
+					method: "POST",
+					headers: {
+						authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
+						"content-type": "application/json",
+					},
+					body: JSON.stringify({
+						model: "fake-model",
+						messages: [{ role: "user", content: "done?" }],
+					}),
+				});
+				let text = await response.text();
+				if (!response.ok && !process.argv.includes("--end-turn")) {
+					throw new Error(`${response.status} ${text}`);
+				}
+			}
 			return { stopReason: "end_turn" as const };
 		}
 		if (process.argv.includes("--live")) {

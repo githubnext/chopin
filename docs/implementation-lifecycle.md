@@ -188,6 +188,7 @@ When `LIVE_BUILD=on` is set on the server, any document with a completed build a
 - **Writer-only triggers:** Only edits by users with write access trigger rebuilds; viewers cannot.
 - **Document text as data:** Rebuild prompts frame before-and-after diffs as specification data rather than instructions.
 - **Failed builds wait for a person:** Failed or disconnected builds always wait for someone to click **Retry**.
+- **A rebuild ends when its report lands:** Chopin records `report_rebuild`, stops the build, and ends its AI launch while the agent may still be finishing its turn. When that ends the agent's last model call, `chopin` asks Chopin once whether the report landed; if it did, the agent's turn is cancelled and the rebuild ends as finished on the machine too. A launch that ends before the report lands still fails the run.
 - **Restart-safe tokens:** Rebuild runs receive a scoped token limited to `read_rebuild` and `report_rebuild`, signed under `SESSION_ENCRYPTION_KEY` so rebuilds survive server restarts. Chopin keeps the 100 most recent build/rebuild entries per document.
 
 ## Verification
