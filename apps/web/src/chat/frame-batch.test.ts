@@ -1,40 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import { FrameBatch } from "./frame-batch";
-
-import type { FrameClock } from "./frame-batch";
-
-/** Runs, and forgets, every callback that is due. */
-function fire(pending: Map<number, () => void>) {
-	let due = [...pending.values()];
-	pending.clear();
-	for (let run of due) run();
-}
-
-/** A clock the test moves by hand: the next animation frame and the timer run only when told. */
-function manualClock() {
-	let frames = new Map<number, () => void>();
-	let timers = new Map<number, () => void>();
-	let next = 0;
-	let clock: FrameClock = {
-		frame: run => {
-			let id = ++next;
-			frames.set(id, run);
-			return () => frames.delete(id);
-		},
-		after: run => {
-			let id = ++next;
-			timers.set(id, run);
-			return () => timers.delete(id);
-		},
-	};
-	return {
-		clock,
-		frame: () => fire(frames),
-		timer: () => fire(timers),
-		pending: () => frames.size + timers.size,
-	};
-}
+import { manualClock, random } from "./frame-batch.test-fixtures";
 
 describe("FrameBatch", () => {
 	test("frames that arrive between two animation frames are applied together, in order, at the next", () => {
@@ -104,14 +71,14 @@ describe("FrameBatch", () => {
 	test("over any interleaving, every frame is applied once, in arrival order, and the batch stays bounded", () => {
 		let limit = 4;
 		for (let seed = 1; seed <= 200; seed++) {
-			let random = mulberry32(seed);
+			let next = random(seed);
 			let time = manualClock();
 			let batch = new FrameBatch(time.clock, limit);
 			let applied: number[] = [];
 			let arrived = 0;
 			let held = 0;
 			for (let step = 0; step < 300; step++) {
-				let roll = random();
+				let roll = next();
 				if (roll < 0.55) {
 					let frame = ++arrived;
 					batch.later(() => {
@@ -135,13 +102,3 @@ describe("FrameBatch", () => {
 		}
 	});
 });
-
-function mulberry32(seed: number): () => number {
-	let state = seed;
-	return () => {
-		state = (state + 0x6d2b79f5) | 0;
-		let mixed = Math.imul(state ^ (state >>> 15), 1 | state);
-		mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
-		return ((mixed ^ (mixed >>> 14)) >>> 0) / 4294967296;
-	};
-}

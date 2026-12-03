@@ -99,6 +99,8 @@ export type ThreadPanelProps = {
 	decisions?: TranscriptDecisions;
 	onAlsoToChatChange: (checked: boolean) => void;
 	onClose: (options?: { restoreFocus?: boolean }) => void;
+	/** Stops the thread's turn: Chat draws what arrived first, then sends it. */
+	onStop: () => void;
 	/** Who else is writing in this thread (`typingWords`), under its composer. */
 	typing?: string;
 	wire?: Socket;
@@ -128,6 +130,7 @@ export function ThreadPanel(
 		decisions,
 		onAlsoToChatChange,
 		onClose,
+		onStop,
 		typing,
 		wire,
 	}: ThreadPanelProps,
@@ -811,7 +814,7 @@ export function ThreadPanel(
 					? {
 						action: "stop",
 						disabled: !composerReady,
-						onClick: () => wire?.send("chat:abort", { thread: view.rootId }),
+						onClick: onStop,
 					}
 					: undefined}
 				sendDisabled={!draftable || submitting || !draft.text.trim() || !composerReady}
