@@ -27,6 +27,8 @@ import type { SandboxSettings } from "./sandbox-policy";
 import { HELPER_VERSION, helperTooOld, sessionHelper } from "./windows-helper";
 import { ensureMxc, MXC_RELEASE, probeMxc } from "./windows-mxc";
 import { createWindowsSandbox } from "./windows-sandbox";
+import { windowsSignIn } from "./windows-setup";
+import { poolSignInWords, signInRefusal, type WindowsSignIn } from "./windows-signin";
 
 /** A command chopin can't make an image of: nothing starts, and the words say what to add. */
 export class NoRecipe extends Error {
@@ -200,6 +202,13 @@ export async function openMachineSandbox(options: {
 	 * saved, held together by nothing, as a check beside the running connector has them.
 	 */
 	pool?: ResourcePool;
+	/**
+	 * Whether this is a pool machine, which the server owns and no person signs in to: on Windows it
+	 * says when its sign-in isn't one Windows makes by itself at boot, of a local user.
+	 */
+	poolMachine?: boolean;
+	/** What Windows says of the sign-in chopin runs in; asked of Windows unless a test says. */
+	signIn?: () => Promise<WindowsSignIn>;
 }): Promise<Sandbox> {
 	if ((options.host ?? systemSupportHost()).platform === "win32") {
 		return openWindowsSandbox(options);
@@ -278,14 +287,21 @@ async function openWindowsSandbox(
 	let arch = host.arch === "x64" || host.arch === "arm64"
 		? host.arch as "x64" | "arm64"
 		: undefined;
-	let unsupported = (reason: string, fix?: string) =>
+	let unsupported = (reason: string, fix?: string, lead = WINDOWS_UNSUPPORTED_LEAD) =>
 		new MachineUnsupported({
 			supported: false,
-			lead: WINDOWS_UNSUPPORTED_LEAD,
+			lead,
 			reason,
 			...fix ? { fix } : {},
 		});
 	if (!arch) throw unsupported(`This machine is ${host.arch}.`);
+	// Before anything is downloaded: Windows makes isolation sessions only for a program in a sign-in.
+	let signIn = await (options.signIn ?? windowsSignIn)().catch(() => undefined);
+	let refusal = signIn && signInRefusal(signIn);
+	if (refusal) throw unsupported(refusal.reason, refusal.fix, refusal.lead);
+	if (signIn && options.poolMachine) {
+		for (let line of poolSignInWords(signIn)) output.error(line);
+	}
 	let wxcExec = await ensureMxc(options.directory, arch, download, unpack, {
 		installing: () =>
 			output.say(

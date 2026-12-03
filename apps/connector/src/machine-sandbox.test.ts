@@ -1,5 +1,11 @@
 import { expect, test } from "bun:test";
-import { buildingWords, machineRecipes } from "./machine-sandbox";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { buildingWords, machineRecipes, openMachineSandbox } from "./machine-sandbox";
+import { createOutput } from "./output";
+import { MachineUnsupported } from "./sandbox";
 
 test("connect says each image it builds, and that the Planner's is built now so the first document's Planner starts at once", () => {
 	let recipes = (plannerInstall?: string) => [
@@ -82,4 +88,29 @@ test("an --install or --planner-install that isn't a whole command is refused be
 	).toThrow(
 		'--planner-install "cat > /tmp/p <<EOF" isn\'t a whole command: it starts a here-document',
 	);
+});
+
+test("a Windows chopin in the services' session is refused before anything is downloaded, saying why", async () => {
+	let directory = mkdtempSync(join(tmpdir(), "chopin-machine-sandbox-"));
+	try {
+		let opened = openMachineSandbox({
+			directory,
+			server: "https://chopin.example",
+			recipes: new Map(),
+			output: createOutput(new PassThrough(), new PassThrough(), {}),
+			host: { platform: "win32", arch: "x64", exists: () => false, readWrite: () => false },
+			signIn: async () => ({ account: "VM1\\pool", computer: "VM1", session: 0 }),
+		});
+		let refused = await opened.then(() => undefined, (error: unknown) => error);
+		expect(refused).toBeInstanceOf(MachineUnsupported);
+		expect((refused as MachineUnsupported).message).toBe(
+			"chopin can't run Chopin's work from here: Windows makes the session each agent runs in only for a program in a sign-in. This chopin runs in Windows' session 0, where services run.\nFix: Run chopin in a Windows sign-in: `chopin service install` starts it each time you sign in. On a machine no one signs in to, have Windows sign a local user of chopin's own in at boot (auto-logon), and install the service as that user.",
+		);
+		expect((refused as MachineUnsupported).message).toContain(
+			"Fix: Run chopin in a Windows sign-in",
+		);
+		expect(existsSync(join(directory, "mxc"))).toBe(false);
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
 });

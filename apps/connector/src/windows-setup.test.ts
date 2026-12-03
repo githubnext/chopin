@@ -62,6 +62,25 @@ test("status says what the Windows setup did, and what to run where it didn't", 
 	).toContain("chopin windows setup --block-ntlm");
 });
 
+test("a pool machine's status says whether chopin's sign-in is an auto-logon one of a local user", () => {
+	let report = {
+		helper: { running: true as const, version: "0.1.0" },
+		projection: true,
+		projectedFileSystem: true,
+		smbNtlm: { state: "blocked" as const, exceptions: [], changedByChopin: false },
+		signIn: { account: "VM1\\pool", computer: "VM1", session: 1, autoLogon: "VM1\\pool" },
+	};
+	expect(windowsSetupWords(report, { pool: true }).at(-1)).toBe(
+		"Sign-in: VM1\\pool, a local account Windows signs in by itself when it starts",
+	);
+	let { autoLogon: _, ...manual } = report.signIn;
+	expect(windowsSetupWords({ ...report, signIn: manual }, { pool: true }).at(-1)).toBe(
+		"Sign-in: Windows signs no one in by itself when it starts, so after a restart this pool machine runs nothing until someone signs in as VM1\\pool. Turn on auto-logon for VM1\\pool (see docs/windows-sessions.md).",
+	);
+	// A machine of a person's own says nothing of it: they sign in themselves.
+	expect(windowsSetupWords({ ...report, signIn: manual })).toHaveLength(4);
+});
+
 test("chopin windows takes each command whole, and refuses an argument it doesn't take or one left hanging", () => {
 	expect(parseWindowsCommand(["setup"])).toEqual({ action: "setup", blockNtlm: false });
 	expect(parseWindowsCommand(["setup", "--block-ntlm"])).toEqual({

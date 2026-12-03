@@ -620,6 +620,14 @@ jobs:
         env:
           CHOPIN_TEST_WINDOWS_ADMIN: "1"
 
+      # The sign-in chopin runs in, as Windows' own programs say it, the auto-logon an
+      # administrator sets for its user read back, then put back as it was, and the OS and
+      # architecture chopin names itself by.
+      - name: chopin's Windows sign-in, auto-logon and capabilities, as an administrator
+        run: bun test --timeout 60000 apps/connector/src/windows-signin.test.ts apps/connector/src/capabilities.test.ts
+        env:
+          CHOPIN_TEST_WINDOWS_ADMIN: "1"
+
       - uses: actions/download-artifact@v8
         with:
           name: chopin-session-helper-windows-x64
