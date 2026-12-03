@@ -352,10 +352,17 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			return Response::refused("group-failed", format!("{group} has no SID."));
 		};
 		if !recorded.members.iter().any(|(name, _)| name == agent) {
+			// A member again: a removal still pending from before would take it out.
+			let pending = recorded.leaving.len();
+			recorded.leaving.retain(|(_, sid)| *sid != member);
+			let was_leaving = recorded.leaving.len() != pending;
 			recorded.members.push((agent.into(), member.clone()));
 			self.store.save_group(&recorded);
 			if let Err(error) = self.platform.add_member(group, &member) {
 				recorded.members.retain(|(name, _)| name != agent);
+				if was_leaving {
+					recorded.leaving.push((agent.into(), member));
+				}
 				self.store.save_group(&recorded);
 				return Response::refused("group-failed", error);
 			}
@@ -366,6 +373,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 	/// Takes `agent` out of every group the helper made it a member of. One Windows wouldn't take out
 	/// stays recorded as leaving, for `retry_leaving`.
 	fn leave(&self, agent: &str) {
+		self.retry_leaving();
 		for mut group in self.store.groups().into_iter().filter(|g| g.members.iter().any(|(name, _)| name == agent)) {
 			let (going, staying): (Vec<_>, Vec<_>) = group.members.into_iter().partition(|(name, _)| name == agent);
 			group.members = staying;
@@ -376,7 +384,6 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			}
 			self.store.save_group(&group);
 		}
-		self.retry_leaving();
 	}
 
 	/// Tries again to take out of their groups the members Windows wouldn't take out before.
@@ -891,6 +898,26 @@ mod tests {
 		let Response::Status { leaving: listed, .. } = helper.handle(OWNER, Request::Status) else { panic!() };
 		assert!(listed.is_empty());
 		let removals = fake.calls.borrow().iter().filter(|c| c.starts_with("remove S-1-5-21-1-2-3-1006")).count();
-		assert_eq!(removals, 4);
+		assert_eq!(removals, 3);
+	}
+
+	#[test]
+	fn a_member_joining_again_isnt_taken_out_by_its_earlier_refused_removal() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
+		let group = "chopin-0a1b2c3d-00112233445566ff";
+		let join =
+			|| helper.handle(OWNER, Request::Join { agent: "E3-M6".into(), app_id: APP.into(), group: group.into() });
+		join();
+		*fake.refuse_removal.borrow_mut() = true;
+		helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() });
+		*fake.refuse_removal.borrow_mut() = false;
+		join();
+		helper.handle(OWNER, Request::Sweep);
+		let Response::Status { leaving, .. } = helper.handle(OWNER, Request::Status) else { panic!() };
+		assert!(leaving.is_empty());
+		let removals = fake.calls.borrow().iter().filter(|c| c.starts_with("remove S-1-5-21-1-2-3-1006")).count();
+		assert_eq!(removals, 1);
 	}
 }
