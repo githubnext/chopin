@@ -1510,6 +1510,19 @@ its level, runs their own default (at its own level), and Chat says which model 
 machine whose Planner client predates per-turn launches (`turn-launches`), or takes no launches at
 all and runs its own model setup (such as a Planner bridge started without `ai-credentials`), runs
 only its own person's turns: anyone else's is refused in their name, saying it needs an update.
+Before a turn opens anything or takes what the room said, Chopin checks it can run. A machine
+that runs only its owner's turns refuses anyone else's first. Then the turn's model is named from
+its person's own list. Where that list can't be read and the document names no model, someone
+with no AI account is told so, with a link to AI accounts; someone whose accounts couldn't be
+checked is told the check couldn't finish; anyone else is asked to try again in a moment. A turn
+that fails before its prompt reaches its model gives what the room said and what threads told the
+Planner to the next turn. On a remote Planner that means before its client sends a frame of the
+turn. A Retry is given again, first, what its failed attempt's prompt took, so nothing is lost
+and nothing is read twice. Background workers (descriptions, History's summaries, research) name
+their model from their payer's own accounts by the same rule, the operator's `MODEL` or
+`HISTORY_MODEL` only where those accounts offer it. The machine's own person's workers use the
+machine's catalog, which stops counting the moment their accounts change, and name no model
+while it isn't known, so the machine runs its default. Research records the model that ran.
 A revision nobody caused (an edit made as nobody, a turn nobody caused, a change Chopin made on
 its own) sets off no description on anyone's accounts: the old one stays, and the log says so. A turn nobody caused runs no model, and Chat says so: "chopin
 answers on the AI account of whoever asked, and nobody asked for this, so it ran no model." A

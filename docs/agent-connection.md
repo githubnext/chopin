@@ -448,6 +448,9 @@ how `invoke_planner` returns it. Once a client is attached, both arrive as
   carried images or files (see [Images and files in a turn](#images-and-files-in-a-turn)).
   `message` and `retry` are sent only with `retry-turn` (see
   [Retrying a failed turn](#retrying-a-failed-turn)).
+  Chopin counts a turn as received once the client sends a frame of it (`part`, `tools`,
+  `host-tool-call` or `turn-end`). If the link drops before that, Chopin gives what the turn's
+  prompt carried (what the room said, what threads told the Planner) to the next turn instead.
   `responseFormat` is `{ "type": "text" }` or
   `{ "type": "json", "schema?": {}, "name?": "", "description?": "" }`; for
   `json`, the turn's text must be that JSON.
@@ -743,7 +746,10 @@ With `retry-turn`, every `turn` that a person's Chat message began names it:
   instruction Chopin wrote). When Chopin asks the same session to repair a reply that asked for
   input in Chat, that second `turn` carries the same `message`, without `retry`.
 - **`retry: true`** says this turn runs `message` again after an earlier turn for it failed. Its
-  `prompt` is the message as it was first given, and its `attachments` the same files. Before
+  `prompt` is the message as it was first given, with what the room said that the earlier prompt
+  carried first again (then anything said since), and its `attachments` the same files. Where a
+  fresh session's `instructions` already carry those room messages, the prompt leaves them out,
+  so the model reads each once. Before
   running it, the client drops from whatever it keeps across sessions or turns everything the
   earlier turns for `message` added: their prompt, the model's partial reply and reasoning, their
   tool calls and results, and the error. It then runs the prompt as that message's only turn. A

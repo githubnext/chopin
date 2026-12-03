@@ -119,7 +119,7 @@ Important retention caveats for operators:
 - Checkpointing does **not** prune `channel_operations`, `channel_events`, or MCP update replay records inside the sidecar; those remain until the document is deleted or cleaned up manually.
 - The Yjs update journal is a crash-recovery store, not a keystroke audit log.
 - **Activity history (`document_versions`)** is recorded separately after each source-changing commit. Edits by the same author within 10 minutes extend their current history session; another author, Chopin, or a longer gap starts a new session. Recording runs outside the critical commit path so a history write failure never blocks an edit. Restoring a past version commits a normal fenced rewrite while preserving current decision, questionnaire, research, and investigation cards.
-- Opening History triggers a `version-summary` background job (using `HISTORY_MODEL` and the active Planner owner) to write one-line summaries for up to 20 unsummarized recent sessions, keyed by source hash so growing sessions are re-summarized automatically.
+- Opening History triggers a `version-summary` background job (on the AI accounts of whoever opened History and asked first, running `HISTORY_MODEL` where those accounts offer it, else their default) to write one-line summaries for up to 20 unsummarized recent sessions, keyed by source hash so growing sessions are re-summarized automatically.
 
 ## Recovery
 
