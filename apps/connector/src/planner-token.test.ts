@@ -229,3 +229,59 @@ test("keeps the credential file private even when a temporary file of the same n
 	expect(await read(file)).toBe(token(0));
 	await tokens!.stop();
 });
+
+test("a guest Planner's credential renewed as anyone else's launch is never handed to it: the file goes and the backend stops", async () => {
+	// Chopin answers the renewal without `guest`, as for the owner's own Planner.
+	let remote = await chopin();
+	let tokens = await plannerTokenFile({
+		url: remote.url,
+		machine: "machine-token",
+		document: "D_1",
+		file: remote.file,
+		first: { token: token(0), expiresAt: Date.now() + 15 * MINUTE, guest: true },
+		renewBeforeMs: 15 * MINUTE - 20,
+		floorMs: 0,
+	});
+	cleanups.push(() => tokens?.stop());
+	await until(() => tokens!.ended.aborted);
+	expect(remote.asked).toHaveLength(1);
+	expect(await Bun.file(remote.file).exists()).toBe(false);
+	expect(tokens!.secrets()).toEqual([token(0)]);
+	expect((tokens!.ended.reason as Error).message).toContain("for whoever it started for");
+});
+
+test("an owner's Planner's credential renewed as a guest's stops it too, and a guest's refused for good stops it", async () => {
+	let guest = await chopin(() =>
+		Response.json({
+			token: token(9),
+			expiresAt: Date.now() + 15 * MINUTE,
+			document: { id: "D_1", repository: "octo-org/score" },
+			guest: true,
+		})
+	);
+	let owner = await plannerTokenFile({
+		url: guest.url,
+		machine: "machine-token",
+		document: "D_1",
+		file: guest.file,
+		first: { token: token(0), expiresAt: Date.now() + 15 * MINUTE },
+		renewBeforeMs: 15 * MINUTE - 20,
+		floorMs: 0,
+	});
+	cleanups.push(() => owner?.stop());
+	await until(() => owner!.ended.aborted);
+	expect(owner!.secrets()).toEqual([token(0)]);
+	let refusing = await chopin(() => Response.json({ error: "run-unknown" }, { status: 409 }));
+	let refused = await plannerTokenFile({
+		url: refusing.url,
+		machine: "machine-token",
+		document: "D_1",
+		file: refusing.file,
+		first: { token: token(0), expiresAt: Date.now() + 15 * MINUTE, guest: true },
+		renewBeforeMs: 15 * MINUTE - 20,
+		floorMs: 0,
+	});
+	cleanups.push(() => refused?.stop());
+	await until(() => refused!.ended.aborted);
+	expect(await Bun.file(refusing.file).exists()).toBe(false);
+});
