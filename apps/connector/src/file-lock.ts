@@ -23,8 +23,9 @@ import { holds, type StartProbe } from "./workspace";
  * lock's own, `<file>.takeover-<lock>-1`, `-2`, …: each is made once, by linking, and removed only by
  * the chopin that made it, or by anyone once that lock is gone for good. So two chopins never both
  * take a lock over, nor does one remove a lock another took meanwhile, and one that died taking it
- * over stops nobody. A lock whose content doesn't name a holder was never written whole, so it is
- * taken over too. A holder whose start can't be read is held. Letting go removes the lock only while
+ * over stops nobody. While it takes a lock over, a chopin also holds the one guard chopins from
+ * before took a lock over under, `<file>.takeover`, so none of them takes it over at the same time.
+ * A lock whose content doesn't name a holder was never written whole, so it is taken over too. A holder whose start can't be read is held. Letting go removes the lock only while
  * it is this one's. In this process, one caller holds or waits for a lock at a time.
  */
 
@@ -187,18 +188,51 @@ async function takeOver(
 				return false;
 			}
 		}
-		if (contents(file) === seen) await remove(file);
-		let now = contents(file);
-		if (now === seen || now === null) {
-			// It couldn't go yet, or can't be told: another may take it over meanwhile, and this one later.
+		// Chopins from before take a lock over under one guard, `<file>.takeover`: this one holds it too
+		// while it takes the lock over, so none of them takes it over at the same time.
+		let older = `${file}.takeover`;
+		if (!await holdOlder(older, holder, mine, probe)) {
 			await remove(guard);
 			return false;
 		}
-		for (let name of readdirSync(folder)) {
-			if (name.startsWith(guards)) await remove(join(folder, name));
+		try {
+			if (contents(file) === seen) await remove(file);
+			let now = contents(file);
+			if (now === seen || now === null) {
+				// It couldn't go yet, or can't be told: another may take it over meanwhile, and this one later.
+				await remove(guard);
+				return false;
+			}
+			for (let name of readdirSync(folder)) {
+				if (name.startsWith(guards)) await remove(join(folder, name));
+			}
+			return true;
+		} finally {
+			if (contents(older) === mine) await remove(older);
 		}
-		return true;
 	}
+}
+
+/**
+ * Links the holder file `holder` (whose content is `mine`) as the one guard chopins from before take
+ * a lock over under: says whether it did. False while one of them holds it; one whose taker died is
+ * removed first, as they do.
+ */
+async function holdOlder(older: string, holder: string, mine: string, probe: StartProbe) {
+	for (let tries = 0; tries < 2; tries++) {
+		try {
+			linkSync(holder, older);
+			return true;
+		} catch (error) {
+			if (refused(error)) return false;
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+		}
+		let taker = contents(older);
+		if (taker === mine) return true;
+		if (taker === null || (taker !== undefined && !await abandoned(taker, probe))) return false;
+		if (taker !== undefined && contents(older) === taker) await remove(older);
+	}
+	return false;
 }
 
 /**
