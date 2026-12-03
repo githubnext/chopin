@@ -3,7 +3,7 @@
 //! that touches Windows is behind the two traits, so the order of each operation is tested here.
 
 use crate::endpoints::Agent;
-use crate::request::{chopin_app_id, planner_group, Request, Response};
+use crate::request::{chopin_app_id, planner_group, Ended, Request, Response};
 
 /// At most this many sessions of one owner hold a compartment at once.
 pub const RECORDS_PER_OWNER: usize = 64;
@@ -31,6 +31,8 @@ pub struct Record {
 	/// The agent account's SID, which the machine's endpoints deny (see `crate::endpoints`).
 	pub sid: Option<String>,
 	pub compartment: Option<u32>,
+	/// Why the launch must end, once the helper found it must (see `Ended`).
+	pub ended: Option<String>,
 	/// Detached, its namespace being deleted: Windows deletes one only once every connection made in
 	/// it has left TIME_WAIT, which can take minutes, so the record stays until the deletion is done.
 	pub deleting: bool,
@@ -220,11 +222,19 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				}
 			}
 			Request::Sweep => Response::Swept { ok: true, removed: self.sweep(caller) },
-			Request::Status => Response::Status {
-				ok: true,
-				version: env!("CARGO_PKG_VERSION"),
-				records: self.store.records().iter().filter(|r| r.owner == caller).count(),
-			},
+			Request::Status => {
+				let records: Vec<Record> = self.store.records().into_iter().filter(|r| r.owner == caller).collect();
+				Response::Status {
+					ok: true,
+					version: env!("CARGO_PKG_VERSION"),
+					records: records.len(),
+					ended: records
+						.into_iter()
+						.filter(|r| !r.deleting)
+						.filter_map(|r| Some(Ended { agent: r.agent, reason: r.ended? }))
+						.collect(),
+				}
+			}
 		}
 	}
 
@@ -259,6 +269,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			session,
 			sid: marker.as_ref().and_then(|m| m.sid.clone()),
 			compartment: None,
+			ended: None,
 			deleting: false,
 		};
 		self.store.save(&record);
@@ -682,6 +693,7 @@ mod tests {
 			session: 9,
 			sid: None,
 			compartment: None,
+			ended: None,
 			deleting: false,
 		});
 		fake.calls.borrow_mut().clear();
@@ -802,5 +814,24 @@ mod tests {
 			]
 		);
 		assert!((&memory).records().is_empty());
+	}
+
+	#[test]
+	fn status_lists_the_launches_the_helper_found_must_end_and_why() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
+		helper.handle(OWNER, attach("E3-M6"));
+		let record = (&memory).records().pop().unwrap();
+		(&memory).save(&Record { ended: Some("The DNS service restarted.".into()), ..record });
+		assert_eq!(
+			helper.handle(OWNER, Request::Status),
+			Response::Status {
+				ok: true,
+				version: env!("CARGO_PKG_VERSION"),
+				records: 1,
+				ended: vec![Ended { agent: "E3-M6".into(), reason: "The DNS service restarted.".into() }],
+			}
+		);
 	}
 }

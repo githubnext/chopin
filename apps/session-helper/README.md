@@ -48,7 +48,10 @@ Everything else Chopin does on Windows runs unelevated, as the signed-in owner.
   endpoints deny the running ones again.
 - **A service that restarts** makes its ports anew, without the ACEs. The helper watches the DNS
   Client's process, and the moment it is running again (a 1 ms timer while it waits) denies the
-  launches again: measured, a launch's lookups were still refused right after a restart. Every
+  launches again: measured, a launch's lookups were still refused right after a restart. A process
+  that connected to it in that moment keeps the connection while it runs, so the helper then looks
+  through each launch's processes for a port connected to the DNS Client's new process, and notes
+  any launch with one as ended; `status` lists it with why, and the connector ends it. Every
   endpoint is checked again each second, and a process that starts in an interactive session
   within a quarter second, for the UI ports a session makes as it goes.
 
