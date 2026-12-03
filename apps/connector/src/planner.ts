@@ -729,13 +729,15 @@ async function runPlanner(options: ServedPlanner, place: GuestPlace) {
 				await prepared;
 				// A token that lapsed without a renewal stops the backend, which starts again with a new one.
 				let lapsed = github!.expired;
+				// Chopin renewed its credential as another kind of launch, or a guest's for good no more.
+				let ended = tokens?.ended;
 				let store = await sessions;
 				outcome = await launch(
 					{
 						...options,
 						document,
 						cwd: checkout,
-						signal: AbortSignal.any([signal, lapsed]),
+						signal: AbortSignal.any([signal, lapsed, ...ended ? [ended] : []]),
 						// A guest gets none of the owner's `--env`, which may hold their keys.
 						...guest ? { env: {} } : {},
 						managed,
@@ -753,6 +755,8 @@ async function runPlanner(options: ServedPlanner, place: GuestPlace) {
 				);
 				if (lapsed.aborted && !signal.aborted) {
 					outcome = { how: (lapsed.reason as Error).message };
+				} else if (ended?.aborted && !signal.aborted) {
+					outcome = { how: (ended.reason as Error).message };
 				}
 				await tokens?.stop();
 				await mcp?.stop();

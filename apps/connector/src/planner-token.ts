@@ -22,6 +22,12 @@ export type PlannerTokenFile = {
 	secrets(): string[];
 	/** Stops renewing and deletes the file. */
 	stop(): Promise<void>;
+	/**
+	 * Aborts once the backend must stop: Chopin renewed it as another kind of launch than it
+	 * started as (a guest's, for someone other than the machine's owner, or the owner's), or, for a
+	 * guest's, refused its renewal for good.
+	 */
+	ended: AbortSignal;
 };
 
 /**
@@ -31,14 +37,16 @@ export type PlannerTokenFile = {
  * (mode 0600) before each expires and the backend reads it again whenever Chopin refuses its
  * upgrade. A renewal that fails for want of a connection is tried again and leaves the old file,
  * as a sleeping machine wakes to it; one Chopin refuses for good, such as a revoked machine or
- * a document it no longer lets this machine run, deletes the file and stops renewing.
+ * a document it no longer lets this machine run, deletes the file and stops renewing. A renewal
+ * for another kind of launch than the backend started as (`guest`) is never handed to it: the file
+ * goes and `ended` aborts, as it does when a guest's renewal is refused for good.
  */
 export async function plannerTokenFile(options: {
 	url: string;
 	machine: string;
 	document: string;
 	file: string;
-	first: { token: string; expiresAt: number };
+	first: { token: string; expiresAt: number; guest?: true };
 	/** Hears each renewed credential once it is in the file, as what is minted from it is renewed. */
 	renewed?: (token: string) => Promise<void>;
 	/** How long before it expires a credential is replaced, and how soon a failed renewal is retried; for tests. */
@@ -64,6 +72,8 @@ export async function plannerTokenFile(options: {
 	let renewing: Promise<void> | undefined;
 	let stopped = false;
 	let asking = new AbortController();
+	let ending = new AbortController();
+	let guest = options.first.guest === true;
 	let schedule = (expiresAt: number, delay?: number, floor = options.floorMs ?? FLOOR_MS) => {
 		if (stopped) return;
 		// The expiry is on Chopin's clock; a machine's clock that is ahead must not make the next
@@ -85,6 +95,19 @@ export async function plannerTokenFile(options: {
 				AbortSignal.any([asking.signal, AbortSignal.timeout(REQUEST_MS)]),
 			);
 			if (stopped) return;
+			if ((next.guest === true) !== guest) {
+				stopped = true;
+				await rm(file, { force: true });
+				ending.abort(
+					new Error(
+						guest
+							? "Chopin no longer runs this Planner here for whoever it started for, so it stopped."
+							: "Chopin now runs this Planner here for someone other than this machine's owner, so it "
+								+ "stopped and starts again as theirs.",
+					),
+				);
+				return;
+			}
 			seen.push(next.token);
 			if (seen.length > REMEMBERED) seen.shift();
 			await save(next.token);
@@ -97,6 +120,9 @@ export async function plannerTokenFile(options: {
 			} else {
 				stopped = true;
 				await rm(file, { force: true });
+				if (guest) {
+					ending.abort(new Error("Chopin no longer runs this Planner here, so it stopped."));
+				}
 			}
 		}
 	};
@@ -104,6 +130,7 @@ export async function plannerTokenFile(options: {
 	schedule(options.first.expiresAt, undefined, 0);
 	return {
 		file,
+		ended: ending.signal,
 		secrets: () => [...seen],
 		async stop() {
 			stopped = true;
