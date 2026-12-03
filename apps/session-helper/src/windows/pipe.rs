@@ -21,9 +21,10 @@ use crate::request::{parse, Response, REQUEST_LIMIT};
 
 pub const PIPE: &str = r"\\.\pipe\chopin-session-helper";
 
-/// Read and write, but not make an instance: `FILE_GENERIC_READ | FILE_WRITE_DATA |
-/// FILE_WRITE_ATTRIBUTES`. Making one (`FILE_CREATE_PIPE_INSTANCE`) would let a caller squat the name.
-const CLIENT_RIGHTS: &str = "0x12018B";
+/// Read and write (`FILE_GENERIC_READ | FILE_GENERIC_WRITE`), as clients open a pipe. That holds
+/// the right to make an instance too, which only matters while the helper isn't running: it makes its
+/// own first instance with `FILE_FLAG_FIRST_PIPE_INSTANCE`, so it never serves on one someone else made.
+const CLIENT_RIGHTS: &str = "0x12019F";
 
 /// The person the helper was installed for, by the token of the client at the other end of `pipe`:
 /// one that can be identified, and not an agent account.
