@@ -284,6 +284,12 @@ describe("motion contracts", () => {
 		);
 	});
 
+	it("sizes a content swap stack's row by the stack, not by its layers' content", () => {
+		expect(THEME).toMatch(
+			/\.content-swap-stack\s*{[^}]*grid-template-rows:\s*minmax\(0,\s*1fr\);/s,
+		);
+	});
+
 	it("settles content swaps under reduced motion", () => {
 		expect(THEME).toMatch(
 			/@media \(prefers-reduced-motion: reduce\)\s*{[\s\S]*?\.motion-content-swap[\s\S]*?transition:\s*none;[\s\S]*?}/,
