@@ -418,11 +418,14 @@ export async function lockWorkspace(
 		planners = [],
 		plannerCommand = false,
 		checkouts,
+		pool = false,
 		probe = processStart(),
 	}: {
 		service?: boolean;
 		planners?: string[];
 		plannerCommand?: boolean;
+		/** It is a pool machine's connector (`--pool`). */
+		pool?: boolean;
 		/** The checkouts a machine's connector registered, by repository. */
 		checkouts?: Record<string, string>;
 		probe?: StartProbe;
@@ -459,6 +462,7 @@ export async function lockWorkspace(
 		...(service ? { service } : {}),
 		...(planners.length ? { planners } : {}),
 		...(plannerCommand ? { plannerCommand } : {}),
+		...(pool ? { pool } : {}),
 	}));
 	return async () => {
 		await file.close();
@@ -469,6 +473,7 @@ export async function lockWorkspace(
 		await rm(path.replace(/\.lock$/, ".spares.json"), { force: true });
 		await rm(path.replace(/\.lock$/, ".waiting.json"), { force: true });
 		await rm(path.replace(/\.lock$/, ".builds.json"), { force: true });
+		await rm(path.replace(/\.lock$/, ".draining.json"), { force: true });
 	};
 }
 
@@ -633,6 +638,28 @@ export function buildsAtOnceRecord(directory: string, root: string) {
 	};
 }
 
+/**
+ * A connector that drains (`chopin service drain`): since when, and how many runs and Planner
+ * backends it still runs; it takes no new ones.
+ */
+export type Draining = { since: number; runs: number; planners: number };
+
+/**
+ * Whether a connector drains, and what it still runs, kept for `chopin status` and `chopin service
+ * drain --wait` in a file beside its lock. `record` replaces it.
+ */
+export function drainingRecord(directory: string, root: string) {
+	let path = join(directory, `${lockId(root)}.draining.json`);
+	let writing: Promise<unknown> = rm(path, { force: true }).catch(() => {});
+	return {
+		record(draining: Draining) {
+			writing = writing.then(() => writeFile(path, JSON.stringify(draining), { mode: 0o600 }))
+				.catch(() => {});
+			return writing;
+		},
+	};
+}
+
 /** Whether no process `pid` exists; EPERM means it exists but belongs to someone else. */
 function gone(pid: number) {
 	try {
@@ -703,6 +730,10 @@ export type RunningConnector = {
 	waiting?: WaitingLaunch[];
 	/** How many builds it runs at once, and whether its owner saved that count, while it runs. */
 	builds?: BuildsAtOnce;
+	/** It drains, and what it still runs, while it runs. */
+	draining?: Draining;
+	/** It is a pool machine's connector, which the server owns. */
+	pool?: boolean;
 };
 
 /**
@@ -757,6 +788,11 @@ export async function connectors(
 				.then(text => JSON.parse(text) as Partial<BuildsAtOnce>)
 				.catch(() => undefined)
 			: undefined;
+		let draining = running
+			? await readFile(join(directory, name.replace(/\.lock$/, ".draining.json")), "utf8")
+				.then(text => JSON.parse(text) as Partial<Draining>)
+				.catch(() => undefined)
+			: undefined;
 		found.push({
 			pid: pid as number,
 			...(typeof root === "string" ? { root } : {}),
@@ -781,6 +817,16 @@ export async function connectors(
 			...(Number.isSafeInteger(builds?.count) && typeof builds?.saved === "boolean"
 				? { builds: { count: builds.count!, saved: builds.saved } }
 				: {}),
+			...([draining?.since, draining?.runs, draining?.planners].every(Number.isSafeInteger)
+				? {
+					draining: {
+						since: draining!.since!,
+						runs: draining!.runs!,
+						planners: draining!.planners!,
+					},
+				}
+				: {}),
+			...(held.pool === true ? { pool: true } : {}),
 		});
 	}
 	return found;

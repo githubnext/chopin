@@ -304,6 +304,22 @@ A teammate's Planner, build or investigation on your machine (a guest launch: on
 - **Nothing left behind:** the folder goes when the launch ends, and a teammate's Planner's disk (`guests/planners/<document>.disk`) goes when the Planner stops running on your machine: when Chopin moves it, sharing is turned off, or `chopin` stops. Its unpushed commits go with it; its sessions stay in its repository's database, so it carries on elsewhere. Whatever a `chopin` that stopped abruptly left in `guests/` is removed when `chopin connect` starts, before anything runs. No teammate's run is kept among your finished runs.
 - **Only metadata in your terminal and log:** `chopin` names a teammate's run, and a teammate's Planner's document, by its id, never its title, and never shows what its agent or Planner printed or said, even with `CHOPIN_DEBUG=1`, nor asks you to approve its agent's requests.
 
+## Run a pool machine
+
+A pool machine is a machine your Chopin server owns rather than a person: it runs any admitted person's Planners, builds and investigations that Chopin places on it, each with that person's own GitHub token and AI accounts. An operator of the server (`CHOPIN_OPERATORS`) makes a one-time pool pairing key for the machine's label, and the machine pairs with it once:
+
+```sh
+CHOPIN_POOL_KEY=chopin_pk_… chopin connect --pool --agent atomic --install-service
+```
+
+- **The key:** `chopin` reads it from `CHOPIN_POOL_KEY` only, never the command line, sends it once with the machine's label (its hostname, or `--name`), and never saves it. Reconnecting uses the machine token, as any machine does. `chopin pair --pool` pairs without connecting.
+- **Every launch is a guest launch:** it runs as [a teammate's work does on a shared machine](#what-a-teammates-work-gets-on-your-machine), whatever Chopin's answer says: a folder of its own, a clone made with its own token, nothing kept after it.
+- **Nothing of one person's:** `--pool` refuses `--checkout` and `--sandbox-write`, keeps no spare Planners, and has no session database of its own: each launch's sessions go to its own login to its repository's database. Its `--env` values are the operator's settings for every launch, so never put a secret there.
+- **Capabilities:** `--capability <label>` (repeatable, such as `--capability tool:verus`) says what the machine has that a document may need; `chopin` adds its OS and architecture (`os:linux`, `arch:x64`) itself and reports them all on every request. Chopin places a document's work only on a machine that has everything it needs.
+- **Updates:** drain it first (`chopin service drain --wait`, see [Update](#update)).
+
+`chopin status` shows `A pool machine` under its connector, and `chopin status --json` adds `pool`, `draining` and `capabilities`.
+
 ## Where things live on this machine
 
 `chopin connect` stores all runtime data inside its state folder (`~/.local/state/chopin/connector` by default), never inside your repository checkouts. See [Where chopin keeps its files](chopin-cli-reference.md#where-chopin-keeps-its-files) for the full list.
@@ -495,6 +511,14 @@ chopin update
 
 Installs the version recommended by your Chopin server (verifying checksums and attestations) and automatically restarts the background service if it is running.
 
+To update without cutting short what runs, drain the service first: it finishes its running builds, investigations and Planners and starts nothing new, while Chopin places new work elsewhere and moves idle Planners off it.
+
+```sh
+chopin service drain --wait 3600 && chopin update
+```
+
+`--wait` returns `0` once nothing runs, or exits `75` when the time (in seconds; none waits as long as it takes) runs out first, and the drain goes on. A drain lasts until the service restarts, as `chopin update` and `chopin service restart` restart it. `chopin status` shows it (`Draining since …`), with what still runs.
+
 ## Disconnect
 
 ```sh
@@ -521,6 +545,10 @@ Revokes the machine in Chopin and deletes its local token. You can also click **
 | `chopin connect … --sandbox-write <dir>`                    | Share an extra host folder writable with microVMs (repeatable).                              |
 | `chopin connect … --sandbox-hide <path>`                    | Hide a file or subfolder inside a shared path (repeatable).                                  |
 | `chopin pair [--label <name>] [--key <key>]`                | Pair (or re-pair) this machine without staying connected.                                    |
+| `chopin pair --pool`                                        | Pair this machine into the server's pool with the pool pairing key in `CHOPIN_POOL_KEY`.     |
+| `chopin connect … --pool`                                   | Connect a [pool machine](#run-a-pool-machine), pairing it with `CHOPIN_POOL_KEY` if needed.  |
+| `chopin connect … --capability <label>`                     | Say what this machine has that a document may need, such as `tool:verus` (repeatable).       |
+| `chopin service drain [--wait [<seconds>]]`                 | Finish what runs and start nothing new until the service restarts, as before an update.      |
 | `chopin status [--json]`                                    | Show server, pairing, connector, service, sandbox, checkouts, clones, and log path.          |
 | `chopin service install [--allow-downgrade] [--skip-check]` | Install or update the background service using your last `chopin connect` settings.          |
 | `chopin service status`                                     | Print `running`, `stopped`, `restart-pending`, or `not-installed`.                           |

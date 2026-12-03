@@ -28,11 +28,29 @@ export const CONNECTOR_PLANNER_COMMAND_HEADER = "chopin-connector-planner-comman
  * connection that doesn't say so.
  */
 export const CONNECTOR_GUESTS_HEADER = "chopin-connector-guests";
+/** `1` when the machine is a pool machine, which the server owns and every admitted person uses. */
+export const CONNECTOR_POOL_HEADER = "chopin-connector-pool";
 /**
  * `1` while the connector is draining: it finishes what runs and takes nothing new, so Chopin places
  * no launch on it.
  */
 export const CONNECTOR_DRAINING_HEADER = "chopin-connector-draining";
+/**
+ * The machine choice and favorite that mean any pool machine. No real machine has this id: theirs
+ * are UUIDs.
+ */
+export const POOL_CHOICE = "pool";
+/**
+ * What a machine has, as labels separated by commas: `os:linux` or `os:windows` and `arch:x64`,
+ * which the connector adds itself, and each `--capability` its owner gave. A teammate's or pool
+ * launch goes only to a machine that has every label its document needs.
+ */
+export const CONNECTOR_CAPABILITIES_HEADER = "chopin-connector-capabilities";
+/** A capability label: a kind and a value, such as `os:windows` or `tool:verus`. */
+export const CAPABILITY_LABEL = /^[a-z0-9][a-z0-9._-]{0,31}:[a-z0-9][a-z0-9._-]{0,63}$/;
+/** At most this many labels a machine reports, and a document needs. */
+export const MACHINE_CAPABILITIES_MAX = 64;
+export const DOCUMENT_NEEDS_MAX = 16;
 
 /** A document whose Planner Chopin asks a connector to run, by id and by URL. */
 export type PlannerAssignment = { id: string; url: string };

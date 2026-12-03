@@ -96,7 +96,7 @@ async function build(
 	state: string,
 	repos: Awaited<ReturnType<typeof repositories>>,
 	guest: boolean,
-	options: { ai?: boolean; agentStore?: AgentStore } = {},
+	options: { ai?: boolean; agentStore?: AgentStore; pool?: boolean } = {},
 ) {
 	let launches: Launch[] = [];
 	/** What each launch's own folders held as its microVM booted. */
@@ -153,6 +153,7 @@ async function build(
 		env: { OWNER_SETTING: "the-owner-s-own-value" },
 		agentEnv: { ATOMIC_ACP_HEADLESS: "1" },
 		...options.agentStore ? { agentStore: options.agentStore } : {},
+		...options.pool ? { pool: true } : {},
 		...options.ai === false ? {} : {
 			ai: { launch: async () => structuredClone(LAUNCH), end: async () => {} },
 		},
@@ -236,6 +237,24 @@ test.skipIf(process.platform === "win32")(
 		expect((await readdir(join(state, "runs"))).filter(name => name.endsWith(".json"))).toEqual([
 			`${ran.id}.json`,
 		]);
+	},
+	60_000,
+);
+
+test.skipIf(process.platform === "win32")(
+	"on a pool machine every build is a guest's, whatever its claim says, and gets the operator's --env",
+	async () => {
+		let state = await mkdtemp(join(scratch, "state-"));
+		let repos = await repositories();
+		let ran = await build(state, repos, false, { pool: true });
+		let [launch] = ran.launches;
+		expect(ran.resolved).toEqual([]);
+		expect(ran.cloned).toHaveLength(1);
+		expect(launch!.guest).toBe(true);
+		expect(inside(launch!.repository!.source, join(state, "guests"))).toBe(true);
+		// A pool machine's --env is its operator's, the same for every launch.
+		expect(launch!.env.OWNER_SETTING).toBe("the-owner-s-own-value");
+		expect(await readdir(join(state, "guests"))).toEqual([]);
 	},
 	60_000,
 );

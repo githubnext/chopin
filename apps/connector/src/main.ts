@@ -1,6 +1,7 @@
 import { appIdFor } from "./windows-session";
 import { windowsCommand, windowsSetupReport } from "./windows-setup";
 import { appendFileSync, statSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { hostname } from "node:os";
 import { basename, resolve } from "node:path";
 import { acpCommand, AGENTS } from "@chopin/protocol/agents";
@@ -10,7 +11,9 @@ import { withoutGitHub } from "./github-token";
 import type { AgentInfo } from "./acp";
 import { ConnectorStopped, redacted, serveWork } from "./connection";
 import { remote, reportOnRequests } from "./mcp";
+import { DRAIN_TIMED_OUT, drainFile, onDrainRequest, requestDrain } from "./drain";
 import { runsGuestLaunches, sweepGuests } from "./guests";
+import { checkCapabilities, machineCapabilities } from "./capabilities";
 import { parseArgs } from "./args";
 import {
 	connectorMessage,
@@ -21,6 +24,7 @@ import {
 	pair,
 	pairingKey,
 	plannerAiManaged,
+	poolKey,
 	register,
 	reportAgent,
 	reportCapability,
@@ -71,7 +75,14 @@ import { GATEWAY, nvxSupport, type SupportHost, unsupportedWords } from "./nvx";
 import { forgetMachineStore, provideMachineStore, storeReport } from "./machine-store";
 import type { MachineStoreOutcome } from "./machine-store";
 import { HOST_NAME, loopbackName, type SandboxSettings, validHostEntry } from "./sandbox-policy";
-import { CONNECTOR_GUESTS_HEADER, runsAgentsApart, sandboxLabel } from "@chopin/protocol/connector";
+import {
+	CONNECTOR_CAPABILITIES_HEADER,
+	CONNECTOR_DRAINING_HEADER,
+	CONNECTOR_GUESTS_HEADER,
+	CONNECTOR_POOL_HEADER,
+	runsAgentsApart,
+	sandboxLabel,
+} from "@chopin/protocol/connector";
 import {
 	hostSize,
 	keepLimits,
@@ -85,6 +96,7 @@ import {
 	buildsAtOnceRecord,
 	chosenPlanners,
 	connectors,
+	drainingRecord,
 	lockWorkspace,
 	pruneRuns,
 	spareStates,
@@ -192,17 +204,22 @@ function interruptible() {
 }
 
 /**
- * `pair [--label <name>] [--key <key>]`: pair this machine and store its token, replacing any
- * earlier one. With a pairing key (or CHOPIN_PAIRING_KEY) it needs no browser.
+ * `pair [--label <name>] [--key <key> | --pool]`: pair this machine and store its token, replacing
+ * any earlier one. With a pairing key (or CHOPIN_PAIRING_KEY) it needs no browser. `--pool` pairs it
+ * into the server's pool with the one-time pool pairing key in CHOPIN_POOL_KEY, which an operator
+ * made for its label: a machine the server owns, which runs anyone's work it places there.
  */
 async function pairCommand(args: string[], injected: Injected = {}) {
-	let parsed = parseArgs(args, { options: ["label", "key"] });
+	let parsed = parseArgs(args, { flags: ["pool"], options: ["label", "key"] });
 	if (parsed.positional.length || parsed.rest) {
-		throw new Error(`Usage: ${SELF} pair [--label <name>] [--key <pairing key>]`);
+		throw new Error(`Usage: ${SELF} pair [--label <name>] [--key <pairing key> | --pool]`);
 	}
+	let joinsPool = parsed.flags.has("pool");
+	if (joinsPool && parsed.options.has("key")) throw new Error(POOL_AND_KEY);
 	// A machine that can't run agents in microVMs is never paired: it could run no work.
 	let support = requireSupport(injected.support);
-	let key = pairingKey(parsed.options.get("key"));
+	let pool = joinsPool ? poolKey() : undefined;
+	let key = joinsPool ? undefined : pairingKey(parsed.options.get("key"));
 	let output = createOutput();
 	let label = parsed.options.get("label") ?? hostname();
 	let run = interruptible();
@@ -215,10 +232,15 @@ async function pairCommand(args: string[], injected: Injected = {}) {
 			directory: stateDirectory(),
 			output,
 			signal: run.signal,
-			key,
+			...key ? { key } : {},
+			...pool ? { pool } : {},
 		});
 		if (token) {
-			output.say(`${output.style.green("✓ Paired.")} This machine is ${label} in Chopin.`);
+			output.say(
+				`${output.style.green("✓ Paired.")} This machine is ${label} in Chopin${
+					pool ? "'s pool" : ""
+				}.`,
+			);
 			let store = await provideMachineStore({
 				url,
 				token,
@@ -236,6 +258,11 @@ async function pairCommand(args: string[], injected: Injected = {}) {
 		run.done();
 	}
 }
+
+/** `--pool` with `--key`, which pair two different ways. */
+const POOL_AND_KEY =
+	"--pool pairs with the pool pairing key in CHOPIN_POOL_KEY; leave out --key, a "
+	+ "person's pairing key, which pairs a machine of theirs.";
 
 function sayStore(output: ReturnType<typeof createOutput>, outcome: MachineStoreOutcome) {
 	let report = storeReport(outcome);
@@ -435,7 +462,7 @@ export function refusalWords(host: string, port: number, why: string) {
 
 export async function connect(args: string[], injected: Injected = {}) {
 	let parsed = parseArgs(args, {
-		flags: ["service", "install-service", "skip-check", "no-planner-spare"],
+		flags: ["service", "install-service", "skip-check", "no-planner-spare", "pool"],
 		options: ["planner-command", "key", "name", "keep-runs", "agent", "install-from"],
 		lists: [
 			"planner",
@@ -446,6 +473,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 			"sandbox-hide",
 			"install",
 			"planner-install",
+			"capability",
 		],
 	});
 	let service = parsed.flags.has("service");
@@ -457,7 +485,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 			|| parsed.options.has("planner-command") || parsed.options.has("key")
 			|| parsed.options.has("name") || parsed.options.has("keep-runs")
 			|| parsed.options.has("agent") || parsed.options.has("install-from")
-			|| parsed.flags.has("install-service")
+			|| parsed.flags.has("install-service") || parsed.flags.has("pool")
 			|| parsed.flags.has("skip-check") || parsed.flags.has("no-planner-spare"))
 	) {
 		throw new Error(
@@ -465,8 +493,32 @@ export async function connect(args: string[], injected: Injected = {}) {
 		);
 	}
 	if (service && !saved) throw new Error(CONNECT_FIRST);
+	/**
+	 * A pool machine (`--pool`), which the server owns and shares with every person it admits: every
+	 * launch on it is a guest launch, and it keeps nothing of one person's.
+	 */
+	let poolMachine = saved ? saved.pool === true : parsed.flags.has("pool");
+	if (poolMachine && !saved) {
+		if (parsed.options.has("key")) throw new Error(POOL_AND_KEY);
+		let refused = [
+			...parsed.positional.length || parsed.lists.has("checkout") ? ["--checkout"] : [],
+			...parsed.lists.has("sandbox-write") ? ["--sandbox-write"] : [],
+		];
+		if (refused.length) {
+			throw new Error(
+				`A pool machine runs everyone's work and keeps nothing of one person's, so --pool takes no ${
+					refused.join(" or ")
+				}.`,
+			);
+		}
+	}
+	/** `--capability`: what this machine has that a launch may need, besides its OS and architecture. */
+	let capabilities = saved?.capabilities ?? checkCapabilities(parsed.lists.get("capability") ?? []);
 	// Read once and cleared from the environment, so neither the agent nor the service sees it.
-	let key = pairingKey(parsed.options.get("key"));
+	let key = poolMachine ? undefined : pairingKey(parsed.options.get("key"));
+	// The pool pairing key pairs once, and is never saved or handed on.
+	let poolPairing = poolMachine && process.env.CHOPIN_POOL_KEY ? poolKey() : undefined;
+	delete process.env.CHOPIN_POOL_KEY;
 	/** The machine's name in Chopin, used only if this connect pairs it. */
 	let name = parsed.options.get("name");
 	let installing = parsed.flags.has("install-service");
@@ -506,8 +558,9 @@ export async function connect(args: string[], injected: Injected = {}) {
 	let agentEnv = environment(AGENTS.find(item => item.id === agentId)?.env ?? []);
 	let keepRuns = saved ? saved.keepRuns : runsToKeep(parsed.options.get("keep-runs"));
 	// `--no-planner-spare`, or CHOPIN_PLANNER_SPARE=0 in chopin's own environment: no spare Planners.
+	// A pool machine keeps none: a spare boots for a repository before anyone's launch asks.
 	let spareOff = (saved ? saved.plannerSpare === false : parsed.flags.has("no-planner-spare"))
-		|| process.env.CHOPIN_PLANNER_SPARE === "0";
+		|| process.env.CHOPIN_PLANNER_SPARE === "0" || poolMachine;
 	let sandboxSettings: SandboxSettings = saved
 		? sandboxSaved(saved.sandbox)
 		: sandboxChoice(
@@ -572,6 +625,8 @@ export async function connect(args: string[], injected: Injected = {}) {
 				...(plannerInstall?.length ? { plannerInstall } : {}),
 				...(installFrom === undefined ? {} : { installFrom }),
 				...(parsed.flags.has("no-planner-spare") ? { plannerSpare: false as const } : {}),
+				...(poolMachine ? { pool: true as const } : {}),
+				...(capabilities.length ? { capabilities } : {}),
 			};
 		});
 	if (!service && (await connectors(directory)).some(item => item.service && item.running)) {
@@ -620,8 +675,11 @@ export async function connect(args: string[], injected: Injected = {}) {
 			planners: plannerDocuments,
 			plannerCommand: plannerCommand.length > 0,
 			checkouts: registered,
+			pool: poolMachine,
 		});
 		sweepGitFolders(directory);
+		// A drain asked of an earlier connector ended with it.
+		await rm(drainFile(directory), { force: true });
 		// Its agents' pool: the limits its owner last saved in Chopin, kept for this start until Chopin
 		// answers, held together by one cgroup where the machine can, or on Windows by the session
 		// helper's jobs.
@@ -779,6 +837,30 @@ export async function connect(args: string[], injected: Injected = {}) {
 	let spareStatus = spareStates(directory, directory);
 	let checkouts = machineCheckouts({ directory, registered });
 	let abort = new AbortController();
+	/**
+	 * Since when the machine drains (`chopin service drain`), once asked: what runs goes on, nothing
+	 * new starts, and Chopin hears it on every request, until this connector stops.
+	 */
+	let drainingSince: number | undefined;
+	let drainRecord = drainingRecord(directory, directory);
+	/** The Planners Chopin asked this connection to run, for what a drain waits on. */
+	let dispatchedNow: { running(): string[] } | undefined;
+	let recordDrain = () =>
+		drainingSince === undefined ? undefined : drainRecord.record({
+			since: drainingSince,
+			runs: going,
+			planners: plannerDocuments.length + (dispatchedNow?.running().length ?? 0),
+		});
+	let drainTimer: ReturnType<typeof setInterval> | undefined;
+	let unwatchDrain = onDrainRequest(directory, () => {
+		drainingSince = Date.now();
+		output.say(
+			"Draining: chopin finishes what runs here and starts nothing new, until it restarts.",
+		);
+		void recordDrain();
+		drainTimer = setInterval(() => void recordDrain(), 1000);
+		drainTimer.unref?.();
+	});
 	// The first Ctrl-C reports running work as stopped, then disconnects; a second forces exit.
 	let stop = () => {
 		if (abort.signal.aborted) process.exit(130);
@@ -812,11 +894,16 @@ export async function connect(args: string[], injected: Injected = {}) {
 	};
 	try {
 		if (runsAgentsApart(report)) runAgentsIn(report);
-		// Every request says this connector runs guest launches apart (see `guests.ts`), where its
-		// sandbox does.
+		// Every request says this connector runs guest launches apart (see `guests.ts`) where its
+		// sandbox does, what the machine has that a launch may need, whether it is a pool machine's,
+		// and whether it drains.
+		let reported = machineCapabilities(capabilities).join(",");
 		reportOnRequests(() => ({
 			...pool.headers(),
 			...runsGuestLaunches(report) ? { [CONNECTOR_GUESTS_HEADER]: "1" } : {},
+			[CONNECTOR_CAPABILITIES_HEADER]: reported,
+			...poolMachine ? { [CONNECTOR_POOL_HEADER]: "1" } : {},
+			...drainingSince === undefined ? {} : { [CONNECTOR_DRAINING_HEADER]: "1" },
 		}));
 		for (;;) {
 			if (lost) {
@@ -849,6 +936,8 @@ export async function connect(args: string[], injected: Injected = {}) {
 						+ "on Chopin's Machines page and change its name there.",
 				);
 			}
+			// A pool machine pairs only with a pool pairing key: never through a browser, as a person's.
+			if (!stored && poolMachine && !poolPairing) poolKey();
 			let machine = stored
 				?? await pair({
 					url,
@@ -856,11 +945,13 @@ export async function connect(args: string[], injected: Injected = {}) {
 					directory,
 					output,
 					signal: abort.signal,
-					key,
+					...key ? { key } : {},
+					...poolPairing ? { pool: poolPairing } : {},
 				});
 			if (!machine) return;
 			// A key pairs once; pairing again after a revocation goes by the browser.
 			key = undefined;
+			poolPairing = undefined;
 			name = undefined;
 			let store = await provideMachineStore({
 				url,
@@ -926,6 +1017,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 				...(agentStore ? { agentStore } : {}),
 				...(spares ? { spares } : {}),
 				gate,
+				...(poolMachine ? { pool: true } : {}),
 			};
 			let planning = servePlanners(backends);
 			// Planner disks of documents Chopin no longer has, or no Planner ran on for long, go when
@@ -956,8 +1048,14 @@ export async function connect(args: string[], injected: Injected = {}) {
 				}).catch(() => {});
 			// The Planners Chopin asks for, of documents this machine's owner chose it for.
 			let dispatched = plannerCommand.length
-				? dispatchedPlanners({ ...backends, chosen, withdrawn: sweep })
+				? dispatchedPlanners({
+					...backends,
+					chosen,
+					withdrawn: sweep,
+					draining: () => drainingSince !== undefined,
+				})
 				: undefined;
+			dispatchedNow = dispatched;
 			try {
 				await serveWork({
 					// Every connection registers anew with the machine token: a connection token lasts only
@@ -975,6 +1073,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 								agent: (await readConfig(directory)).agents?.[program],
 								sandbox: report,
 								...(storeProblem ? { storeProblem } : {}),
+								...(poolMachine ? { pool: true } : {}),
 							},
 						);
 						connectionToken = registration.token;
@@ -1010,6 +1109,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 					...(dispatched ? { planners: dispatched } : {}),
 					limits,
 					builds: () => pool.builds().count,
+					draining: () => drainingSince !== undefined,
 					run: (api, kind, claim) => {
 						going++;
 						return runWork(api, kind, claim, {
@@ -1025,6 +1125,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 							failures,
 							env,
 							agentEnv,
+							...(poolMachine ? { pool: true } : {}),
 							machine,
 							sandbox,
 							...(agentStore ? { agentStore } : {}),
@@ -1075,6 +1176,8 @@ export async function connect(args: string[], injected: Injected = {}) {
 		process.removeListener("SIGTERM", stop);
 		unwatch();
 		closeCap?.();
+		unwatchDrain();
+		clearInterval(drainTimer);
 		await sandbox.close();
 		await release();
 	}
@@ -1183,15 +1286,38 @@ async function installCommand(options: {
 }
 
 const SERVICE_USAGE = `Usage: ${SELF} service install [--allow-downgrade] [--skip-check] | `
-	+ `${SELF} service status | restart | uninstall`;
+	+ `${SELF} service status | restart | uninstall | drain [--wait [<seconds>]]`;
 
 /** `service install|status|restart|uninstall`: run `connect` as this user's background service. */
 async function serviceCommand(args: string[], injected: Injected = {}) {
 	let [action, ...rest] = args;
 	let parsed = parseArgs(
 		rest,
-		action === "install" ? { flags: ["allow-downgrade", "skip-check"] } : {},
+		action === "install"
+			? { flags: ["allow-downgrade", "skip-check"] }
+			: action === "drain"
+			? { flags: ["wait"] }
+			: {},
 	);
+	if (action === "drain") {
+		// `--wait` alone waits as long as it takes; `--wait <seconds>` that long at most.
+		let [seconds, ...more] = parsed.positional;
+		if (
+			parsed.rest || more.length
+			|| seconds !== undefined && (!parsed.flags.has("wait") || !/^\d{1,9}$/.test(seconds))
+		) {
+			throw new Error(SERVICE_USAGE);
+		}
+		let output = createOutput();
+		let code = await requestDrain(stateDirectory(), {
+			...parsed.flags.has("wait")
+				? { waitMs: seconds === undefined ? Infinity : Number(seconds) * 1000 }
+				: {},
+			say: line => output.say(line),
+		});
+		if (code === DRAIN_TIMED_OUT) process.exitCode = DRAIN_TIMED_OUT;
+		return;
+	}
 	if (parsed.positional.length || parsed.rest) throw new Error(SERVICE_USAGE);
 	let directory = stateDirectory();
 	let host = injected.host ?? systemHost();
@@ -1236,18 +1362,21 @@ const USAGE =
 	`Usage: CHOPIN_URL=https://your-instance ${SELF} connect [checkout] [--key <pairing key>] `
 	+ "[--name <label>] "
 	+ "[--planner <document URL>]... [--planner-command <command>] [--env KEY=VALUE]... "
-	+ "[--keep-runs <n>] [--no-planner-spare] "
+	+ "[--keep-runs <n>] [--no-planner-spare] [--pool] "
 	+ "[--install-service [--skip-check]] (--agent <id> [-- <extra arguments>] | -- <ACP command>)";
 
 const HELP = [
 	`Usage: ${SELF} <command> [--base-dir <dir>]`,
 	"",
 	"Commands:",
-	"  pair [--label <name>] [--key <pairing key>]",
+	"  pair [--label <name>] [--key <pairing key> | --pool]",
 	"      Pair this machine with Chopin (once) and store its token. Pairing again replaces it.",
 	"      --label names the machine in Chopin (default: this computer's hostname).",
 	"      --key (or CHOPIN_PAIRING_KEY) pairs at once with a single-use key from Machines → Add a",
 	"      machine, with no browser; without one you approve the pairing in a browser.",
+	"      --pool pairs it into Chopin's pool, as a machine Chopin owns that runs anyone's work,",
+	"      with a one-time pool pairing key an operator made for its label, in CHOPIN_POOL_KEY",
+	"      (never on the command line).",
 	"  unpair",
 	"      Revoke this machine's token in Chopin and delete it here.",
 	"  connect [checkout] [--key <pairing key>] [--name <label>] --agent <id> [-- <arguments>]",
@@ -1284,6 +1413,11 @@ const HELP = [
 	"      asked for.",
 	"      --install-service connects once, then stops and runs service install, so one command",
 	"      sets up the service. --skip-check passes on to it.",
+	"      --pool connects a pool machine, paired as pair --pool does: every launch on it is a",
+	"      guest launch, and it takes no --checkout or --sandbox-write and keeps no spare",
+	"      Planners. Its --env values reach every launch, so never put a secret there.",
+	"      --capability <label> (repeatable) says what this machine has that a document may need,",
+	"      such as tool:verus; chopin adds its OS and architecture (os:linux, arch:x64) itself.",
 	"      Work for someone other than this machine's owner (a guest launch) clones its",
 	"      repository with its own token into a folder of its own, which goes when it ends; it gets",
 	"      none of the owner's checkouts, --env, --sandbox-write folders or session database.",
@@ -1302,6 +1436,10 @@ const HELP = [
 	"  service status | restart | uninstall",
 	"      Show whether it is running, stopped, restart-pending or not-installed; restart it;",
 	"      or stop and remove it, keeping the pairing, config and runs.",
+	"  service drain [--wait [<seconds>]]",
+	"      Ask the running connector to finish what runs and start nothing new, until it",
+	"      restarts (as chopin update restarts it). --wait waits until nothing runs, exiting 0,",
+	"      or exits 75 once <seconds> pass with something still running.",
 	"  update [version] [--allow-downgrade] [--yes]",
 	"      Replace this chopin with a verified release: by default the one your Chopin instance",
 	"      recommends, or else the newest. An older release needs --allow-downgrade; --yes skips",

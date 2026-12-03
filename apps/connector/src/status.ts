@@ -1,3 +1,4 @@
+import { machineCapabilities } from "./capabilities";
 import type { SandboxReport } from "@chopin/protocol/connector";
 import { type WindowsSetupReport, windowsSetupWords } from "./windows-setup";
 import { sandboxLabel } from "@chopin/protocol/connector";
@@ -106,7 +107,26 @@ export type StatusReport = {
 		 * Chopin or it is Auto, as many as the machine's limits hold side by side.
 		 */
 		builds?: { count: number; saved: boolean };
+		/**
+		 * It drains (`chopin service drain`): `since` when (ISO 8601), and how many `runs` and Planner
+		 * backends (`planners`) it still runs; it starts nothing new.
+		 */
+		draining?: { since: string; runs: number; planners: number };
+		/** It is a pool machine's connector, which the server owns. */
+		pool?: true;
 	}>;
+	/**
+	 * Whether this is a pool machine, which the server owns and shares with every person it admits:
+	 * as its running connector says, else as the service or the last connect runs it.
+	 */
+	pool: boolean;
+	/** Whether its running connector drains, taking no new launches (see `connectors[].draining`). */
+	draining: boolean;
+	/**
+	 * What the machine has that a launch may need, as it tells Chopin: its OS and architecture, and
+	 * each `--capability` the service, or else the last connect, runs with.
+	 */
+	capabilities: string[];
 	service: ServiceStatus | { state: "unknown"; detail: string };
 	/**
 	 * Where agents run here (NVX microVMs, or Windows sessions), and if they can't, why and the one
@@ -269,7 +289,21 @@ export async function collectStatus(options: {
 				}
 				: {}),
 			...(item.builds ? { builds: item.builds } : {}),
+			...(item.draining
+				? {
+					draining: {
+						since: new Date(item.draining.since).toISOString(),
+						runs: item.draining.runs,
+						planners: item.draining.planners,
+					},
+				}
+				: {}),
+			...(item.pool ? { pool: true as const } : {}),
 		})),
+		pool: held.find(item => item.running)?.pool
+			?? (config.service?.settings ?? config.connect)?.pool === true,
+		draining: held.some(item => item.running && item.draining),
+		capabilities: machineCapabilities((config.service?.settings ?? config.connect)?.capabilities),
 		service,
 		...(options.sandbox
 			? {
@@ -437,6 +471,20 @@ export function formatStatus(report: StatusReport, now = Date.now()) {
 								? `Runs up to ${item.builds.count} builds at once`
 								: "Runs one build at a time"
 						} (${item.builds.saved ? "as saved in Chopin" : "Auto"})`,
+					]
+					: []),
+				...(item.pool
+					? ["  A pool machine: it runs the work Chopin places here, for anyone it lets in"]
+					: []),
+				...(item.draining
+					? [
+						`  Draining since ${
+							ago(item.draining.since, now)
+						}: it starts nothing new; ${item.draining.runs} ${
+							item.draining.runs === 1 ? "run" : "runs"
+						} and ${item.draining.planners} ${
+							item.draining.planners === 1 ? "Planner" : "Planners"
+						} still running`,
 					]
 					: []),
 				...(item.canRunPlanners
