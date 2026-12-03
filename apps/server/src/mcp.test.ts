@@ -692,3 +692,81 @@ describe("the MCP read protocol", () => {
 		expect(accepted.status).toBe(200);
 	});
 });
+
+describe("a call made as nobody", () => {
+	it("starts no model and no build, and still reads and edits, as a sub-agent with the Planner's token alone does", async () => {
+		let started: string[] = [];
+		let mcp = handler<string>({
+			caller: request => request.headers.get("authorization")!.slice("Bearer ".length),
+			unpaid: caller => caller === "nobody",
+			documents: {
+				list: async () => [{ id: document.id, title: document.title }],
+				read: async (_caller, id) => id === document.id ? document : undefined,
+			},
+			update: {
+				update: async (_caller, input) => (started.push("update_document"), {
+					kind: "updated" as const,
+					document: { ...document, source: input.plan, revision: input.revision + 1 },
+				}),
+			},
+			buildPlan: {
+				build: async () => (started.push("build_plan"), { status: "started" }) as never,
+			},
+			invoke: {
+				invoke: async () => (started.push("invoke_planner"), { kind: "invoked" }) as never,
+			},
+			answerDecision: {
+				answer: async () => (started.push("answer_decision"), { kind: "answered" }) as never,
+			},
+			orchestrate: {
+				orchestrate: async (_caller, input) =>
+					(
+						started.push(`orchestrate ${input.arguments.operation}`), { ok: true }
+					) as never,
+			},
+		});
+		let call = async (as: string, name: string, arguments_: Record<string, unknown>) =>
+			((await json(
+				await mcp(request({
+					jsonrpc: "2.0",
+					id: 1,
+					method: "tools/call",
+					params: { name, arguments: arguments_ },
+				}, { headers: { authorization: `Bearer ${as}` } })),
+			)).result as { structuredContent?: { code?: string; [key: string]: unknown } })
+				.structuredContent;
+		let calls: Array<[string, Record<string, unknown>]> = [
+			["build_plan", { id: document.id }],
+			["invoke_planner", { id: document.id, instruction: "Plan it." }],
+			[
+				"answer_decision",
+				{ id: document.id, decisionId: "d", revision: 1, idempotencyKey: "k", text: "Yes" },
+			],
+			["orchestrate", { id: document.id, operation: "build" }],
+			["orchestrate", { id: document.id, operation: "instruct", instruction: "Plan it." }],
+			["orchestrate", { id: document.id, operation: "answer", target: "t", text: "Yes" }],
+		];
+		for (let [name, arguments_] of calls) {
+			expect((await call("nobody", name, arguments_))?.code).toBe("turn-required");
+		}
+		expect(started).toEqual([]);
+		// Reads, and an edit (credited to nobody by the host), go through.
+		expect(await call("nobody", "list_documents", { repository: "githubnext/chopin" })).toEqual({
+			documents: [{ id: document.id, title: document.title }],
+		});
+		expect(await call("nobody", "read_document", { id: document.id })).toMatchObject({
+			id: document.id,
+		});
+		await call("nobody", "orchestrate", { id: document.id, operation: "list" });
+		await call("nobody", "orchestrate", { id: document.id, operation: "read", target: "t" });
+		await call("nobody", "update_document", {
+			id: document.id,
+			revision: 4,
+			plan: "# Revised\n\nUpdated prose.\n",
+			idempotencyKey: "update-plan-1",
+		});
+		expect(started).toEqual(["orchestrate list", "orchestrate read", "update_document"]);
+		await call("octocat", "build_plan", { id: document.id });
+		expect(started.at(-1)).toBe("build_plan");
+	});
+});

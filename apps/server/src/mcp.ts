@@ -318,6 +318,11 @@ export type McpSessions<Caller> = {
 export type McpOptions<Caller> = {
 	/** The host owns authentication; MCP only receives its result. */
 	caller(request: Request): Promise<Caller | undefined> | Caller | undefined;
+	/**
+	 * Whether `caller` acts for nobody whose AI accounts could pay (a Planner's call made in no live
+	 * turn): it may read and edit, and is refused every tool that starts a model or a build.
+	 */
+	unpaid?: (caller: Caller) => boolean;
 	documents: DocumentReader<Caller>;
 	create?: CreateDocument<Caller>;
 	update?: UpdateDocument<Caller>;
@@ -1505,6 +1510,22 @@ function acceptsEvents(request: Request): boolean {
 	return (selected?.quality ?? 0) > 0;
 }
 
+/**
+ * What a Planner's call made outside any live turn of its session is told, for a tool that starts a
+ * model or a build: they run on the accounts of the person whose turn asks for them.
+ */
+export const TURN_REQUIRED =
+	"This call wasn't made in a Planner turn Chopin can name a person for, "
+	+ "so it starts nothing: builds, Planner turns and answers run on the AI accounts of the person "
+	+ "whose turn asks for them. Make it from within a turn.";
+
+/** Whether a tool call starts a model or a build, on somebody's AI accounts. */
+function startsWork(tool: { name: string; arguments: Record<string, unknown> }): boolean {
+	if (["build_plan", "invoke_planner", "answer_decision"].includes(tool.name)) return true;
+	return tool.name === "orchestrate"
+		&& ["build", "instruct", "answer"].includes(String(tool.arguments.operation));
+}
+
 function serviceInstructions(tools: Tool[]): string | undefined {
 	let documentMutations = tools.filter(tool =>
 		tool.name === "create_document"
@@ -1647,6 +1668,10 @@ export function handler<Caller>(
 					return notification
 						? undefined
 						: error(call.id, -32602, "invalid tool arguments");
+				}
+				// A Planner's call made in no live turn is made as nobody: whose account would pay?
+				if (options.unpaid?.(caller) && startsWork(tool)) {
+					return respond(text({ code: "turn-required", message: TURN_REQUIRED }, true));
 				}
 				if (tool.name === "list_documents") {
 					let input = listArguments(tool.arguments);

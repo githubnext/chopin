@@ -199,6 +199,33 @@ describe("hosted plan persistence", () => {
 		await Service.close(plan);
 	});
 
+	it("credits a rewrite made as nobody to nobody, though another person's turn runs meanwhile", async () => {
+		let context = await hosted();
+		let targets: Service.DocumentTarget[] = [];
+		context.backend.onDocumentPersisted = target => targets.push(target);
+		let plan = await Service.open(context.channel.id, context.backend, context.server);
+		plan.chat.busy = true;
+		plan.chat.payer = { userId: "U_ana", handle: "ana" };
+		let record = (source: string, revision: number) => ({
+			idempotencyKey: `key-${revision}`,
+			fingerprint: `print-${revision}`,
+			fromRevision: revision - 1,
+			client: { name: "test", version: "1" },
+			document: { source, revision, title: "Plan", url: "/plan" },
+		});
+		expect((await Service.rewrite(plan, "# Plan\n\nBy nobody.\n", record as never, null)).ok)
+			.toBe(true);
+		expect((await Service.rewrite(plan, "# Plan\n\nBy bo.\n", record as never, "U_bo")).ok)
+			.toBe(true);
+		plan.chat.busy = false;
+		plan.chat.payer = undefined;
+		expect(targets.map(target => [target.author, target.cause])).toEqual([
+			[undefined, undefined],
+			["U_bo", "U_bo"],
+		]);
+		await Service.close(plan);
+	});
+
 	it("restores sidecar-only transcript changes", async () => {
 		let context = await hosted();
 		let targets: Service.DocumentTarget[] = [];

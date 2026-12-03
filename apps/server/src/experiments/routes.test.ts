@@ -33,7 +33,7 @@ import { credentialDigest } from "./mcp-token";
 import { Connections } from "./connections";
 import { testLease } from "../storage/contract-support";
 import type { ImplementationConnector } from "../tasks/connector";
-import type { AiCredentials, AiLaunch, AiLaunchGrants } from "../ai/credentials";
+import type { AiCredentials, AiLaunch, AiLaunchGrants, SessionLaunch } from "../ai/credentials";
 import { AI_ACCOUNT_UNCHECKED_RUN, NO_AI_ACCOUNT_RUN } from "@chopin/protocol/ai-credentials";
 import { MachineStores } from "../machine-store/service";
 import { FakeMachineStoreServer } from "../machine-store/fake-server.test-fixtures";
@@ -3255,6 +3255,65 @@ test("a build's MCP token acts as whoever asked for it, on the build's machine, 
 	expect((await caller())?.user).toMatchObject({ id: "bob", login: "bob" });
 	builds.delete(`${documentId} ${id}`);
 	expect(await caller()).toBeUndefined();
+});
+
+test("a Planner's MCP call is made as the person whose live turn launch it carries, on its machine and document, and as nobody otherwise", async () => {
+	let sessions = new Map<string, SessionLaunch>();
+	let credentials = {
+		sessionLaunch: async (token: string) => sessions.get(token),
+	} as unknown as AiCredentials;
+	let { alice, documentId, request, pair, runtime, storage, auth } = await setup(undefined, {
+		ai: () => credentials,
+	});
+	let connection = await pair(alice.cookie);
+	let credential = "chopin_p_" + "b".repeat(43);
+	await storage.plannerCredentials.put({
+		digest: credentialDigest(credential),
+		machineId: connection.machine,
+		channelId: documentId,
+		expiresAt: new Date(Date.now() + 900_000),
+	});
+	let minted = await (await request(
+		"/api/connector/mcp-token",
+		{ planner: credential },
+		undefined,
+		connection.machineToken,
+	)).json();
+	let adapter = hosted(auth as never, undefined, { launchCaller: runtime.mcpCaller });
+	let caller = (launch?: string) =>
+		adapter.caller(
+			new Request("https://chopin.test/mcp", {
+				headers: {
+					authorization: `Bearer ${minted.token}`,
+					...(launch ? { "x-chopin-launch": launch } : {}),
+				},
+			}),
+		);
+	sessions.set("chopin_launch_bob", {
+		userId: "bob",
+		sessionId: "session-1",
+		machineId: connection.machine,
+		channelId: documentId,
+	});
+	sessions.set("chopin_launch_elsewhere", {
+		userId: "bob",
+		sessionId: "session-2",
+		machineId: "another-machine",
+		channelId: documentId,
+	});
+	// Bob's turn on Alice's machine: made as Bob, whose account pays for what it starts.
+	let bobs = await caller("chopin_launch_bob");
+	expect(bobs?.user).toMatchObject({ id: "bob", login: "bob" });
+	expect(bobs?.launch?.unpaid).toBeUndefined();
+	// No launch named (an older client), one that has ended, or another machine's: made as nobody.
+	for (let launch of [undefined, "chopin_launch_ended", "chopin_launch_elsewhere"]) {
+		let nobody = await caller(launch);
+		expect(nobody?.launch?.unpaid).toBe(true);
+		expect(nobody?.user.id).toBe("alice");
+	}
+	// Bob's launch ended as Alice's turn began: a late call of his turn is made as nobody.
+	sessions.delete("chopin_launch_bob");
+	expect((await caller("chopin_launch_bob"))?.launch?.unpaid).toBe(true);
 });
 
 async function storeSetup(origin?: string) {

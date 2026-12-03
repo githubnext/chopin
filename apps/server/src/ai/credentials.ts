@@ -154,6 +154,14 @@ export type AiAuthorized = {
 export type AiLaunchGrant = AiProviderGrant & { account: string };
 
 /** What a launch is handed: `launchToken` stays with its runner, `grants` go to its agent. */
+/** A Planner session's live launch, as `sessionLaunch` reads it. */
+export type SessionLaunch = {
+	userId: string;
+	sessionId: string;
+	machineId?: string;
+	channelId?: string;
+};
+
 export type AiLaunchGrants = {
 	launchId: string;
 	/** The launch's own credential, sent by its runner in `AI_LAUNCH_HEADER`; never its agent's. */
@@ -1331,6 +1339,28 @@ export class AiCredentials {
 		let live = await this.#launchLive(found);
 		if (!this.#writer()) return "restarting";
 		return live && !this.#ending.has(found.launchId) ? "live" : "ended";
+	}
+
+	/**
+	 * The person and Planner session whose live launch `launchToken` is the credential of: whose
+	 * call a request carrying it is, made in that session's work (the `/mcp` calls of a Planner's
+	 * tools, `x-chopin-launch`). Undefined once the launch ended, however that was, for a credential
+	 * of no session's launch (a run's, or a link's catalog launch), and from a process that no longer
+	 * holds the writer lease, which can't tell.
+	 */
+	async sessionLaunch(launchToken: string): Promise<SessionLaunch | undefined> {
+		if (!launchToken.startsWith(LAUNCH_PREFIX)) return undefined;
+		let found = await this.#storage.aiPlaceholders.findLaunch(digest(launchToken), this.#clock());
+		let sessionId = found?.owner?.startsWith("session:") ? found.owner.slice(8) : undefined;
+		if (!found || !sessionId || this.#ending.has(found.launchId)) return undefined;
+		let live = await this.#launchLive(found);
+		if (!live || !this.#writer() || this.#ending.has(found.launchId)) return undefined;
+		return {
+			userId: found.userId,
+			sessionId,
+			...(found.machineId ? { machineId: found.machineId } : {}),
+			...(found.channelId ? { channelId: found.channelId } : {}),
+		};
 	}
 
 	/**
