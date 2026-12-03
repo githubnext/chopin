@@ -107,7 +107,10 @@ launch goes through.
 - **Nothing of the owner's, for a guest.** A guest launch is one for someone other than the
   machine's owner, such as a teammate's on a Shared machine (see
   [Guest launches](nvx-sandbox.md#guest-launches) for what the connector gives one on any machine).
-  On Windows:
+  A Windows machine doesn't take guest launches yet: it doesn't say `chopin-connector-guests: 1`, so
+  Chopin places none there. A launch's account can still reach a folder the machine lets every
+  account read or write, and until that's closed, a teammate's work stays off the owner's machine.
+  What a guest launch gets on Windows once it does:
   - It is shown none of the owner's checkouts. Its repository's source, and what a guest Planner
     reads as its checkout, is its own clone in `<base>\guests\<launch>`, which the host made with
     that launch's own GitHub token. That folder holds its token folder and agent state too, and goes
@@ -247,9 +250,11 @@ start of `chopin` sweeps before it starts anything:
 2. It asks the helper to take back what those sessions held.
 3. It removes their folders, but only those whose session is gone. Another `chopin` sharing the state
    folder, and a session Windows wouldn't end, keep theirs.
-4. It removes the folders and groups of Planners whose disks are gone. Every guest Planner's disk is
-   gone by then: `chopin connect` removes what guest launches a dead `chopin` left before it opens
-   Windows sessions, so those Planners' folders and groups go too.
+4. It removes the folders and groups of Planners whose disks are gone.
+5. Once the sessions are ended, so that none holds a file of theirs open, `chopin connect` removes
+   what guest launches a dead `chopin` left in `<base>\guests`, before it takes any work. For each
+   guest Planner's disk it finds, the Planner's folder and group go too (`Sandbox.forgetDisk`). What
+   a session Windows wouldn't end still holds open is left for the next start.
 
 A launch a dead `chopin` left keeps what its account was given on folders outside its own, such as
 its agent home. Once the sweep deletes that account, those entries name an account that no longer

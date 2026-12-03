@@ -612,6 +612,14 @@ jobs:
       - name: Windows tools directories, folders and the helper's pipe (NTFS, ACLs, PowerShell 5.1)
         run: bun test --timeout 60000 apps/connector/src/windows-tools.test.ts apps/connector/src/windows-pipe.test.ts apps/connector/src/windows-acl.test.ts
 
+      # A guest launch's host git reads none of the owner's configuration, nor the machine's: the
+      # test writes Git's system configuration and ProgramData's as an administrator, then puts
+      # them back.
+      - name: A guest launch's host git, as an administrator
+        run: bun test --timeout 60000 apps/connector/src/git-host-windows.test.ts
+        env:
+          CHOPIN_TEST_WINDOWS_ADMIN: "1"
+
       - uses: actions/download-artifact@v8
         with:
           name: chopin-session-helper-windows-x64
