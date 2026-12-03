@@ -49,7 +49,7 @@ import type { Intent } from "./pending-reactions";
 import { MessageMarkers } from "../conversation-plan/markers";
 import type { ExcerptCorrectionAction } from "../conversation-plan/analysis-overview";
 import type { CardLink } from "../conversation-plan/links";
-import { displayText, group, workAnnouncement, workPhase } from "./model";
+import { displayText, group, rowsOf, workAnnouncement, workPhase } from "./model";
 import { makeGroupCache } from "./group-cache";
 import {
 	arrivedInBulk,
@@ -78,7 +78,7 @@ let MessageFiles = lazy(() => import("./attachments/message-files"));
 const ANALYSIS = import.meta.env.DEV || import.meta.env.VITE_MESSAGE_ANALYSIS === "on";
 
 import type { Chat, ConversationPlan } from "@chopin/protocol";
-import type { CompletedWork, Group, Message, WorkingTurn } from "./model";
+import type { CompletedWork, Group, Message, RowMarks, WorkingTurn } from "./model";
 import type { Local } from "./chronology";
 import type { OfferPlace } from "./offer-motion";
 import type { CardMetaStore, QuestionnaireStore } from "@chopin/editor";
@@ -703,7 +703,11 @@ export function ThreadRoot(
 		room: string;
 	},
 ) {
-	let item = useMemo(() => group([entry])[0], [entry]);
+	// The thread's own root is always drawn here, whatever it says.
+	let item = useMemo(
+		() => group([entry], undefined, [], undefined, [], { threads: new Set([entry.id]) })[0],
+		[entry],
+	);
 	if (item?.kind !== "messages") return null;
 	return (
 		<MessageGroup
@@ -847,27 +851,75 @@ export let Transcript = memo(function Transcript(
 	// message and group that did not, so only the rows that changed render (`group-cache.ts`).
 	let noteId = note?.id;
 	let noteTs = note?.ts;
-	let [grouped] = useState(() => makeGroupCache());
-	let groups = useMemo(
-		() =>
-			researchTranscript(
-				grouped(entries, working, completedWork, suspendedWork, [
-					...local ?? [],
-					...noteId === undefined || noteTs === undefined
-						? []
-						: [{ kind: "note" as const, id: noteId, ts: noteTs }],
-				]),
-				offers ?? [],
-			),
-		[grouped, entries, working, completedWork, suspendedWork, offers, local, noteId, noteTs],
-	);
+	// What a row draws besides its message: its thread, and the reactions this browser holds for it.
+	// Kept as text, so the rows are grouped again only when one of these changes.
+	let threadRoots = threads
+		? [
+			...new Set([
+				...Object.keys(threads.summaries),
+				...Object.keys(threads.replying ?? {}),
+				...threads.openRootId === undefined ? [] : [threads.openRootId],
+			]),
+		].sort().join("\n")
+		: "";
+	let reacted = [...new Set(reactionIntents.map(intent => intent.id))].map(id => {
+		let shown = withIntents(
+			entries.find(item => item.id === id)?.reactions,
+			reactionIntents,
+			id,
+			handle,
+		);
+		return `${id}\t${shown.reactions.length > 0 || !!shown.refusal}`;
+	}).join("\n");
+	let marks = useMemo<RowMarks>(() => ({
+		threads: new Set(threadRoots ? threadRoots.split("\n") : []),
+		reactions: new Map(
+			reacted
+				? reacted.split("\n").map(line => {
+					let [id, shows] = line.split("\t");
+					return [id!, shows === "true"];
+				})
+				: [],
+		),
+	}), [threadRoots, reacted]);
+	let [groupCached] = useState(() => makeGroupCache());
+	let { groups, rowOf } = useMemo(() => {
+		let grouped = groupCached(entries, working, completedWork, suspendedWork, [
+			...local ?? [],
+			...noteId === undefined || noteTs === undefined
+				? []
+				: [{ kind: "note" as const, id: noteId, ts: noteTs }],
+		], marks);
+		let rows = rowsOf(entries, grouped);
+		return { groups: researchTranscript(grouped, offers ?? [], rows), rowOf: rows };
+	}, [
+		groupCached,
+		entries,
+		working,
+		completedWork,
+		suspendedWork,
+		offers,
+		local,
+		noteId,
+		noteTs,
+		marks,
+	]);
 	let messages = groups.flatMap(item => item.kind === "messages" ? item.messages : []);
 	// A turn keeps one row from its placeholder through completion, so it enters once.
 	let turns = new Map(
 		[...completedWork ?? [], ...suspendedWork ? [suspendedWork] : []].map(work => [
-			work.anchorId,
+			rowOf.get(work.anchorId) ?? work.anchorId,
 			work.turnId,
 		]),
+	);
+	// A source jumped to is shown at its message's row, or the row before it if it draws none.
+	let sourceRow = sourceDestination && rowOf.get(sourceDestination.source.messageId);
+	let destination = useMemo(
+		() =>
+			sourceDestination && sourceRow && sourceRow !== sourceDestination.source.messageId
+				? { ...sourceDestination, source: { ...sourceDestination.source, messageId: sourceRow } }
+				: sourceDestination,
+		[sourceDestination, sourceRow],
 	);
 	let keyed = groups.map(item => {
 		if (item.kind === "research") return { item, key: `research:${item.offer.id}` };
@@ -971,13 +1023,13 @@ export let Transcript = memo(function Transcript(
 	let announcement = "";
 	if (work) announcement = workAnnouncement(work.phase);
 	else if (suspendedWork) {
-		let hasDetails = !!messages.find(message => message.id === suspendedWork.anchorId)?.tools
-			?.length;
+		let anchorId = rowOf.get(suspendedWork.anchorId);
+		let hasDetails = !!messages.find(message => message.id === anchorId)?.tools?.length;
 		announcement = hasDetails
 			? `${PLANNER_NAME} connection lost. Work details remain available.`
 			: `${PLANNER_NAME} connection lost.`;
 	} else if (completedWork?.length) {
-		let anchorId = completedWork.at(-1)?.anchorId;
+		let anchorId = rowOf.get(completedWork.at(-1)!.anchorId);
 		let hasDetails = !!messages.find(message => message.id === anchorId)?.tools?.length;
 		announcement = hasDetails
 			? `${PLANNER_NAME} turn ended. Work details remain available.`
@@ -1163,25 +1215,25 @@ export let Transcript = memo(function Transcript(
 	}, [active, stampOffers]);
 
 	useEffect(() => {
-		if (!active || !sourceDestination) return;
+		if (!active || !destination) return;
 		let message = Array.from(
 			scroller.current?.querySelectorAll<HTMLElement>("[data-chat-message-id]") ?? [],
 		)
-			.find(element => element.dataset.chatMessageId === sourceDestination.source.messageId);
+			.find(element => element.dataset.chatMessageId === destination.source.messageId);
 		if (!message) return;
 		pinned.current = false;
 		flush.current = false;
 		follow.current = false;
 		cancelAnimationFrame(pin.current);
 		message.scrollIntoView({ block: "center", inline: "nearest" });
-		let exact = highlightSource(sourceOwner.current, message, sourceDestination.source);
+		let exact = highlightSource(sourceOwner.current, message, destination.source);
 		message.dataset.sourceExact = String(exact);
 		return () => {
 			clearSourceHighlight(sourceOwner.current);
 			delete message.dataset.sourceExact;
 		};
 		// Again once every row is mounted, for a message older than the first ones mounted.
-	}, [active, sourceDestination, from === 0]);
+	}, [active, destination, from === 0]);
 
 	let view = (
 		<div
@@ -1237,9 +1289,8 @@ export let Transcript = memo(function Transcript(
 				ref={stack}
 			>
 				{lead}
-				{compactions?.filter(item => !item.afterEntryId).map(item => (
-					<CompactionDivider compaction={item} key={`compact:${item.id}`} />
-				))}
+				{compactions?.filter(item => !item.afterEntryId || rowOf.get(item.afterEntryId) === null)
+					.map(item => <CompactionDivider compaction={item} key={`compact:${item.id}`} />)}
 				{empty && (
 					<p
 						className="px-1 text-left text-sm text-text-tertiary"
@@ -1252,9 +1303,10 @@ export let Transcript = memo(function Transcript(
 					let groupIds = item.kind === "messages"
 						? new Set(item.messages.map(message => message.id))
 						: new Set([item.kind === "system" ? item.id : ""]);
-					let afterCompactions = compactions?.filter(
-						compaction => compaction.afterEntryId && groupIds.has(compaction.afterEntryId),
-					) ?? [];
+					let afterCompactions = compactions?.filter(compaction => {
+						let row = compaction.afterEntryId && rowOf.get(compaction.afterEntryId);
+						return !!row && groupIds.has(row);
+					}) ?? [];
 					let node = item.kind === "note"
 						? note?.row
 						: item.kind === "research"
@@ -1326,7 +1378,7 @@ export let Transcript = memo(function Transcript(
 								queue={queue}
 								quietFailures={quietFailures}
 								room={room}
-								sourceDestination={sourceDestination}
+								sourceDestination={destination}
 								threads={threads}
 								work={currentWork && item.messages.includes(currentWork) ? work : undefined}
 							/>

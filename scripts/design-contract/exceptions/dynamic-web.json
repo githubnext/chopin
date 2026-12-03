@@ -410,7 +410,7 @@
 				1
 			]
 		],
-		"sourceHash": "4ac7607eb49f4795a98957ff828a7c65db92125b181efd1c47902a8e188fd451"
+		"sourceHash": "b19bb242d7f9352ede3ef2c0a82652d12a2fe5b0ce1282de470f2054f9a7d290"
 	},
 	{
 		"file": "apps/web/src/chat/assistant-ui/markdown-primitive.tsx",

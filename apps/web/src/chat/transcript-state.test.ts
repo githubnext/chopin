@@ -176,6 +176,80 @@ describe("transcript work retention", () => {
 	});
 });
 
+describe("the entry a turn's work is drawn on", () => {
+	it("is the entry that holds its tools, not a blank or ruled block written before them", () => {
+		let state = transcriptReducer(initialTranscript, {
+			kind: "history",
+			entries: [entry("prompt", { kind: "member", handle: "ana" }, "@chopin probe it")],
+			turn,
+		});
+		state = transcriptReducer(state, {
+			kind: "message",
+			entry: { ...entry("blank", { kind: "agent" }, "\n"), streaming: true },
+		});
+		state = transcriptReducer(state, {
+			kind: "message",
+			entry: entry("rule", { kind: "agent" }, "---"),
+		});
+		expect(state.activeAnchorId).toBeUndefined();
+		state = transcriptReducer(state, {
+			kind: "message",
+			entry: entry("first-read", { kind: "agent" }),
+		});
+		state = transcriptReducer(state, {
+			kind: "tool",
+			entryId: "first-read",
+			activity: { id: "read", name: "read_plan", status: "running" },
+		});
+
+		expect(state.activeAnchorId).toBe("first-read");
+	});
+
+	it("is a block of words as soon as it streams in", () => {
+		let state = transcriptReducer(initialTranscript, {
+			kind: "history",
+			entries: [entry("prompt", { kind: "member", handle: "ana" }, "@chopin probe it")],
+			turn,
+		});
+		state = transcriptReducer(state, {
+			kind: "message",
+			entry: { ...entry("prose", { kind: "agent" }, "I'll look"), streaming: true },
+		});
+
+		expect(state.activeAnchorId).toBe("prose");
+	});
+
+	it("waits for a block of marks to settle, since more of it can make it draw nothing", () => {
+		let state = transcriptReducer(initialTranscript, {
+			kind: "history",
+			entries: [entry("prompt", { kind: "member", handle: "ana" }, "@chopin probe it")],
+			turn,
+		});
+		state = transcriptReducer(state, {
+			kind: "message",
+			entry: { ...entry("rule", { kind: "agent" }, "--"), streaming: true },
+		});
+		expect(state.activeAnchorId).toBeUndefined();
+		state = transcriptReducer(state, { kind: "delta", id: "rule", text: "-", at: 2 });
+		expect(state.activeAnchorId).toBeUndefined();
+		state = transcriptReducer(state, {
+			kind: "message",
+			entry: entry("rule", { kind: "agent" }, "---"),
+		});
+		expect(state.activeAnchorId).toBeUndefined();
+		state = transcriptReducer(state, {
+			kind: "message",
+			entry: { ...entry("dashes", { kind: "agent" }, "--"), streaming: true },
+		});
+		state = transcriptReducer(state, {
+			kind: "message",
+			entry: entry("dashes", { kind: "agent" }, "--"),
+		});
+
+		expect(state.activeAnchorId).toBe("dashes");
+	});
+});
+
 describe("how a turn in progress is shown while its connection is lost", () => {
 	function working() {
 		let state = transcriptReducer(initialTranscript, {

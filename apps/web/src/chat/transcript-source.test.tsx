@@ -42,6 +42,20 @@ test("only the destination message is marked, without a repeated caption", () =>
 	expect(missing).not.toContain("data-chat-source");
 });
 
+test("a destination whose message draws no row marks the row that message is drawn at", () => {
+	let result = renderToStaticMarkup(createElement(Transcript, {
+		active: true,
+		entries: [
+			{ id: "saved", author: { kind: "agent" }, text: "A\u{1F9EA} pilot", ts: 1 },
+			{ id: "rule", author: { kind: "agent" }, text: "---", ts: 2 },
+		],
+		handle: "ana",
+		sourceDestination: { ...destination, source: { ...destination.source, messageId: "rule" } },
+	}));
+
+	expect(result).toMatch(/data-chat-source="true"[^>]*data-chat-message-id="saved"/);
+});
+
 test("source metadata preserves current Markdown rendering instead of flattening text", () => {
 	let result = markup(destination, "**A\u{1F9EA} pilot**");
 	expect(result).toContain('data-chat-raw="**A\u{1F9EA} pilot**"');
