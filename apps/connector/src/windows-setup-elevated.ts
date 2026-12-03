@@ -8,7 +8,11 @@ import { createHash } from "node:crypto";
  * the meantime runs nothing. (The setup script itself, encoded, would leave no room in Windows'
  * 32,767-character command line.)
  *
- * Nothing the person, their environment or their files say ever reaches PowerShell as code: the
+ * Nothing the person, their environment or their files say ever reaches PowerShell as code, and
+ * nothing is found by a name they control: before any command runs, the bootstrap sets PATH to
+ * System32, PATHEXT to .EXE, the module path to System32's, the temporary folder to one only SYSTEM
+ * and the Administrators can open, and turns module autoloading off. It loads each module by its
+ * full path, names every command with its module, and runs every program by its full path. The
  * script reads the request with `ConvertFrom-Json`, checks every value, and hands each to a cmdlet
  * or .NET call as a value. It runs only bytes it checked where only administrators can write: it
  * copies the programs from the person's folder into a private staging folder in
@@ -28,7 +32,8 @@ import { createHash } from "node:crypto";
  * `chopin windows allow-ntlm` puts exactly the recorded state back, unless the setting was changed
  * by hand since, which it undoes only with `--force`. Before each change, the record says what chopin
  * is about to set, so a run cut short leaves a setting the next one can tell is chopin's own: an
- * undo cut short is finished, never refused as a change by hand.
+ * undo cut short is finished, never refused as a change by hand. A change writes down only the part
+ * of the setting it changed, so a part changed by hand stays one chopin didn't write.
  */
 
 /** What the unelevated chopin asks of the elevated script. */
@@ -69,6 +74,7 @@ export function elevatedSteps(request: Pick<ElevatedRequest, "action" | "blockNt
 		case "setup":
 			return [
 				"check",
+				"lock",
 				"folder",
 				"stage",
 				"programs",
@@ -77,11 +83,11 @@ export function elevatedSteps(request: Pick<ElevatedRequest, "action" | "blockNt
 				...request.blockNtlm ? ["ntlm"] : [],
 			];
 		case "allow-ntlm":
-			return ["check", "folder", "ntlm"];
+			return ["check", "lock", "folder", "ntlm"];
 		case "smb-exception":
-			return ["check", "folder", "exception"];
+			return ["check", "lock", "folder", "exception"];
 		case "uninstall":
-			return ["check", "folder", "stage", "helper", "programs"];
+			return ["check", "lock", "folder", "stage", "helper", "programs"];
 	}
 }
 
@@ -94,69 +100,114 @@ $r = [ordered]@{ done = @(); said = @(); failed = $null; error = $null; left = @
 $all = @($in.steps)
 $step = 'check'
 $res = $null
-$icacls = Join-Path $sys 'icacls.exe'
+$modules = [IO.Path]::Combine($sys, 'WindowsPowerShell\v1.0\Modules')
+$fsutil = [IO.Path]::Combine($sys, 'fsutil.exe')
+$icacls = [IO.Path]::Combine($sys, 'icacls.exe')
+$takeown = [IO.Path]::Combine($sys, 'takeown.exe')
 $trusted = @('S-1-5-18', 'S-1-5-32-544')
 $server = '^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$'
 $names = @('chopin-session-helper.exe', 'chopin-checkout-projection.exe')
-function Item($p) { Get-Item -LiteralPath $p -Force }
+# Every command is named with its module, every program by its full path: nothing is found by a name
+# the person's PATH or modules could answer.
+function Item($p) { Microsoft.PowerShell.Management\Get-Item -LiteralPath $p -Force }
+function Exists($p) { Microsoft.PowerShell.Management\Test-Path -LiteralPath $p }
 function Link($p) { ((Item $p).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 }
-function Mine($p) { $trusted -contains (Get-Acl -LiteralPath $p).GetOwner([Security.Principal.SecurityIdentifier]).Value }
-function Hash($p) { (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() }
+function Mine($p) { try { $trusted -contains (Microsoft.PowerShell.Security\Get-Acl -LiteralPath $p).GetOwner([Security.Principal.SecurityIdentifier]).Value } catch { $false } }
+function Hash($p) { (Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() }
 function Native($exe, $words) {
-	$i = New-Object Diagnostics.ProcessStartInfo $exe
+	$i = [Diagnostics.ProcessStartInfo]::new($exe)
 	$i.Arguments = $words; $i.UseShellExecute = $false; $i.CreateNoWindow = $true
 	$i.RedirectStandardOutput = $true; $i.RedirectStandardError = $true
-	$p = [Diagnostics.Process]::Start($i); $o = $p.StandardOutput.ReadToEnd(); $e = $p.StandardError.ReadToEnd(); $p.WaitForExit()
-	if ($p.ExitCode -ne 0) { throw "$(Split-Path $exe -Leaf) $words failed ($($p.ExitCode)): $(($e + $o).Trim())" }
+	$p = [Diagnostics.Process]::Start($i)
+	# Both streams are read at once, so a full pipe never stops the program.
+	$e = $p.StandardError.ReadToEndAsync(); $o = $p.StandardOutput.ReadToEnd(); $p.WaitForExit()
+	if ($p.ExitCode -ne 0) { throw "$([IO.Path]::GetFileName($exe)) $words failed ($($p.ExitCode)): $(($e.Result + $o).Trim())" }
 	$o
 }
-function Links($p) { @((Native (Join-Path $sys 'fsutil.exe') "hardlink list ""$p""") -split "\r?\n" | Where-Object { $_ }).Count }
+# Every name a file has on its volume.
+function Names($p) { $v = [IO.Path]::GetPathRoot($p).TrimEnd('\'); @((Native $fsutil "hardlink list ""$p""") -split "\r?\n" | Microsoft.PowerShell.Core\Where-Object { $_ } | Microsoft.PowerShell.Core\ForEach-Object { $v + $_.Trim() }) }
+function Links($p) { @(Names $p).Count }
 function Reset($p) { [void](Native $icacls """$p"" /reset /q") }
-function Private($p, $more) { $a = New-Object Security.AccessControl.DirectorySecurity; $a.SetSecurityDescriptorSddlForm("O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)$more"); $a }
+function Private($more) { $a = [Security.AccessControl.DirectorySecurity]::new(); $a.SetSecurityDescriptorSddlForm("O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)$more"); $a }
+# A folder made SYSTEM's and the Administrators', owned by them. One that shuts the Administrators out
+# is taken as theirs first: takeown turns on the privilege that needs, and the owner may then write
+# its access.
+function Seal($p, $more) {
+	try { [IO.Directory]::SetAccessControl($p, (Private $more)) }
+	catch [UnauthorizedAccessException] {
+		[void](Native $takeown "/f ""$p"" /a")
+		$d = [Security.AccessControl.DirectorySecurity]::new(); $d.SetSecurityDescriptorSddlForm("D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)$more")
+		[IO.Directory]::SetAccessControl($p, $d)
+		[IO.Directory]::SetAccessControl($p, (Private $more))
+	}
+}
 function Gone($p) {
 	# Only what is in Program Files\Chopin; a link goes as the link, never what it leads to.
 	if (-not $p.StartsWith("$dir\", [StringComparison]::OrdinalIgnoreCase)) { throw "$p isn't chopin's to remove." }
 	$i = Item $p
-	if (Link $p) { if ($i.PSIsContainer) { [IO.Directory]::Delete($p) } else { [IO.File]::Delete($p) } }
-	elseif ($i.PSIsContainer) { foreach ($c in @(Get-ChildItem -LiteralPath $p -Force)) { Gone $c.FullName }; [IO.Directory]::Delete($p) }
-	else { if ($i.IsReadOnly -and (Links $p) -eq 1) { $i.IsReadOnly = $false }; [IO.File]::Delete($p) }
+	if (Link $p) { if ($i.PSIsContainer) { [IO.Directory]::Delete($p) } else { [IO.File]::Delete($p) }; return }
+	if ($i.PSIsContainer) {
+		$kids = $null
+		try { $kids = @(Microsoft.PowerShell.Management\Get-ChildItem -LiteralPath $p -Force) }
+		catch [UnauthorizedAccessException] { Seal $p ''; $kids = @(Microsoft.PowerShell.Management\Get-ChildItem -LiteralPath $p -Force) }
+		foreach ($c in $kids) { Gone $c.FullName }
+		[IO.Directory]::Delete($p); return
+	}
+	if (-not $i.IsReadOnly) { [IO.File]::Delete($p); return }
+	# Read-only is the file's, not this name's: it is cleared to remove this name, then set again on the
+	# file's other names. A file with other names is never taken as the Administrators'.
+	$others = @(Names $p | Microsoft.PowerShell.Core\Where-Object { $_ -ne $p })
+	try { $i.IsReadOnly = $false }
+	catch [UnauthorizedAccessException] {
+		if ($others.Count) { throw "$p is read-only, and also named $($others[0]), so chopin won't change it. Have an administrator remove it." }
+		[void](Native $takeown "/f ""$p"" /a")
+		$f = [Security.AccessControl.FileSecurity]::new(); $f.SetSecurityDescriptorSddlForm('D:P(A;;FA;;;SY)(A;;FA;;;BA)')
+		[IO.File]::SetAccessControl($p, $f)
+		(Item $p).IsReadOnly = $false
+	}
+	[IO.File]::Delete($p)
+	if ($others.Count) { (Item $others[0]).IsReadOnly = $true }
 }
 function Say($c, $more) { $o = @{ c = $c }; if ($more) { $o += $more }; $script:r.said += $o }
 function Did($s) { $script:r.done += $s }
-function Smb { $c = Get-SmbClientConfiguration; if ($c.PSObject.Properties.Name -notcontains 'BlockNTLM') { return $null }; $c }
+function Smb { $c = SmbShare\Get-SmbClientConfiguration; if ($c.PSObject.Properties.Name -notcontains 'BlockNTLM') { return $null }; $c }
 # The servers excepted are a set, of names Windows matches whatever their case: sorted, once each.
-function List($c) { @(@($c.BlockNTLMServerExceptionList) | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Sort-Object -Unique) }
+function Unique($l) { @($l | Microsoft.PowerShell.Core\ForEach-Object { "$_".Trim() } | Microsoft.PowerShell.Core\Where-Object { $_ } | Microsoft.PowerShell.Utility\Sort-Object -Unique) }
+function List($c) { Unique (@($c.BlockNTLMServerExceptionList) | Microsoft.PowerShell.Core\ForEach-Object { "$_" -split ',' }) }
 function Servers($l) { foreach ($s in $l) { if ("$s" -cnotmatch $server) { throw "The servers excepted include $s, which isn't a server's name or address, so nothing changed." } } }
-# MoveFileEx, declared in memory: Add-Type would compile it through a temporary folder the person can write.
-$emit = [AppDomain]::CurrentDomain.DefineDynamicAssembly((New-Object Reflection.AssemblyName 'ChopinSetup'), 'Run').DefineDynamicModule('ChopinSetup').DefineType('Kernel32', 'Public, Class')
-$emit.DefinePInvokeMethod('MoveFileExW', 'kernel32.dll', 'Public, Static, PinvokeImpl', 'Standard', [bool], [Type[]]@([string], [string], [int]), 'Winapi', 'Unicode').SetImplementationFlags('PreserveSig')
+# MoveFileEx, declared in memory: Add-Type would compile it through a temporary folder.
+$emit = [AppDomain]::CurrentDomain.DefineDynamicAssembly([Reflection.AssemblyName]::new('ChopinSetup'), 'Run').DefineDynamicModule('ChopinSetup').DefineType('Kernel32', 'Public, Class')
+[void]$emit.DefinePInvokeMethod('MoveFileExW', 'kernel32.dll', 'Public, Static, PinvokeImpl', 'Standard', [bool], [Type[]]@([string], [string], [int]), 'Winapi', 'Unicode').SetImplementationFlags('PreserveSig')
 $kernel32 = $emit.CreateType()
 function Save($to, $what) {
-	$t = "$to.$($in.nonce).new"; $b = [Text.Encoding]::UTF8.GetBytes(($what | ConvertTo-Json -Compress -Depth 4))
-	$w = New-Object IO.FileStream($t, 'CreateNew', 'Write', 'None', 4096, 'WriteThrough'); $w.Write($b, 0, $b.Length); $w.Flush($true); $w.Close()
+	$t = "$to.$($in.nonce).new"; $b = [Text.Encoding]::UTF8.GetBytes((Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject $what -Compress -Depth 4))
+	$w = [IO.FileStream]::new($t, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None, 4096, [IO.FileOptions]::WriteThrough); $w.Write($b, 0, $b.Length); $w.Flush($true); $w.Close()
 	# MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH: in place, and on the disk, before it returns.
 	if (-not $kernel32::MoveFileExW($t, $to, 0x9)) { throw "Windows didn't put $to in place." }
 }
+function Read($p) { try { Microsoft.PowerShell.Utility\ConvertFrom-Json ([IO.File]::ReadAllText($p)) } catch { $null } }
 function Now($c) { @{ blockNtlm = [bool]$c.BlockNTLM; exceptions = @(List $c) } }
-function Wrote { Save $wrote (Now (Smb)) }
 function Recorded {
-	$b = $null; try { $b = [IO.File]::ReadAllText($record) | ConvertFrom-Json } catch {}
-	if (-not $b -or $b.blockNtlm -isnot [bool]) { return $null }
-	$l = @($b.exceptions | Where-Object { $_ } | Sort-Object -Unique); Servers $l
+	$b = Read $record
+	if (-not $b -or $b.blockNtlm -isnot [bool]) { throw "What chopin recorded of the NTLM setting before it changed it ($record) can't be read, so nothing changed." }
+	$l = @(Unique $b.exceptions); Servers $l
 	@{ blockNtlm = $b.blockNtlm; exceptions = $l; intent = $b.intent }
 }
-# What chopin last wrote: ntlm-wrote.json, or before it wrote anything, the setting it found.
-function Last($b) { $w = $null; try { $w = [IO.File]::ReadAllText($wrote) | ConvertFrom-Json } catch {}; if ($w) { $w } else { $b } }
-# Before each change, the record says what chopin is about to set, beside how the setting was before
-# chopin first changed it: a run cut short between the two leaves a setting chopin can tell is its own.
-# A setting that is chopin's (Ours), or one with no record, is written down as chopin's first, so an
-# intent never hides what an earlier run cut short had set.
-function Intend($c, $next) {
+# What chopin last wrote of each part: ntlm-wrote.json, or before it wrote anything, the setting it found.
+function Last($b) {
+	$w = Read $wrote
+	if ($w -and $w.blockNtlm -is [bool]) { return @{ blockNtlm = $w.blockNtlm; exceptions = @(Unique $w.exceptions) } }
+	@{ blockNtlm = $b.blockNtlm; exceptions = @($b.exceptions) }
+}
+# Before chopin changes one part of the setting, the record says what it is about to set: that part as
+# the change makes it, the other as chopin last wrote it. A run cut short between the two leaves a
+# setting chopin can tell is its own, and a part changed by hand stays one chopin didn't write. The
+# setting as it is is written down as chopin's first when it is chopin's (Ours), or there is no record,
+# so an intent never hides what a run cut short had set. Answers the intent.
+function Intend($c, $part, $value) {
 	$n = Now $c
-	if (Test-Path -LiteralPath $record) {
+	if (Exists $record) {
 		$b = Recorded
-		# What can't be read is left as it is; allow-ntlm refuses it.
-		if (-not $b) { return }
 		if (Ours $n (Last $b) $b.intent) { Save $wrote $n }
 	} else {
 		Servers $n.exceptions
@@ -164,23 +215,24 @@ function Intend($c, $next) {
 		# An ntlm-wrote.json without a record is left from an undo.
 		Save $wrote $n
 	}
+	$next = Last $b; $next[$part] = $value
 	Save $record @{ blockNtlm = $b.blockNtlm; exceptions = $b.exceptions; intent = $next }
+	$next
 }
 # Each part of the setting is what chopin last wrote, or what it was about to write.
 function Ours($n, $last, $intent) {
-	# The same servers, in any order or case.
-	$same = { param($a, $b) (@(@($a) | Sort-Object -Unique) -join ',') -eq (@(@($b) | Sort-Object -Unique) -join ',') }
+	$same = { param($a, $b) (@(Unique $a) -join ',') -eq (@(Unique $b) -join ',') }
 	($n.blockNtlm -eq $last.blockNtlm -or ($intent -and $n.blockNtlm -eq $intent.blockNtlm)) -and ((& $same $n.exceptions $last.exceptions) -or ($intent -and (& $same $n.exceptions $intent.exceptions)))
 }
 function Stage {
 	$script:step = 'stage'
 	$from = "$($in.from)"
-	if (-not [IO.Path]::IsPathRooted($from) -or -not (Test-Path -LiteralPath $from -PathType Container)) { throw "$from isn't a folder." }
-	$script:stage = Join-Path $dir "stage-$($in.nonce)"
-	[void][IO.Directory]::CreateDirectory($stage, (Private $stage ''))
+	if (-not [IO.Path]::IsPathRooted($from) -or -not (Microsoft.PowerShell.Management\Test-Path -LiteralPath $from -PathType Container)) { throw "$from isn't a folder." }
+	$script:stage = [IO.Path]::Combine($dir, "stage-$($in.nonce)")
+	[void][IO.Directory]::CreateDirectory($stage, (Private ''))
 	try {
-		foreach ($p in @($in.programs | Where-Object { $_ })) {
-			$to = Join-Path $stage $p.name; $src = Join-Path $from $p.name
+		foreach ($p in $programs) {
+			$to = [IO.Path]::Combine($stage, $p.name); $src = [IO.Path]::Combine($from, $p.name)
 			if (Link $src) { throw "$src is a link." }
 			[IO.File]::Copy($src, $to, $false)
 			if ((Links $to) -ne 1 -or (Hash $to) -cne $p.sha256) { throw "$($p.name) isn't the program this chopin carries, so nothing was installed." }
@@ -192,28 +244,30 @@ function Install {
 	Stage
 	$script:step = 'programs'
 	$changed = $false
-	foreach ($p in @($in.programs | Where-Object { $_ })) {
-		$at = Join-Path $dir $p.name
-		if ((Test-Path -LiteralPath $at) -and (Hash $at) -ceq $p.sha256) { continue }
-		if (Test-Path -LiteralPath $at) { [IO.File]::Move($at, "$at.$($in.nonce).old") }
-		[IO.File]::Move((Join-Path $stage $p.name), $at); Reset $at; $changed = $true
+	foreach ($p in $programs) {
+		$at = [IO.Path]::Combine($dir, $p.name)
+		if ((Exists $at) -and (Hash $at) -ceq $p.sha256) { continue }
+		if (Exists $at) { [IO.File]::Move($at, "$at.$($in.nonce).old") }
+		[IO.File]::Move([IO.Path]::Combine($stage, $p.name), $at); Reset $at; $changed = $true
 	}
 	Gone $stage
 	Did 'programs'
 	$script:step = 'helper'
-	$helper = Join-Path $dir 'chopin-session-helper.exe'
-	$svc = Get-CimInstance Win32_Service -Filter "Name='ChopinSessionHelper'"
-	$was = (Get-ItemProperty 'HKLM:\SOFTWARE\Chopin\SessionHelper' -ErrorAction SilentlyContinue).Owner
-	$image = $null; if ($svc -and $svc.ProcessId) { $image = (Get-Process -Id $svc.ProcessId -ErrorAction SilentlyContinue).Path }
-	if ($changed -or $oldHelper -or -not $svc -or $svc.State -ne 'Running' -or $image -ne $helper -or $was -cne $owner) {
-		$want = (@($in.programs | Where-Object { $_ }) | Where-Object { $_.name -ceq 'chopin-session-helper.exe' }).sha256
+	$helper = [IO.Path]::Combine($dir, 'chopin-session-helper.exe')
+	$svc = CimCmdlets\Get-CimInstance -ClassName Win32_Service -Filter "Name='ChopinSessionHelper'"
+	$was = (Microsoft.PowerShell.Management\Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Chopin\SessionHelper' -ErrorAction SilentlyContinue).Owner
+	$image = $null; if ($svc -and $svc.ProcessId) { $image = (Microsoft.PowerShell.Management\Get-Process -Id $svc.ProcessId -ErrorAction SilentlyContinue).Path }
+	# Running, but configured otherwise than the helper's install makes it, is installed again.
+	$as = $svc -and $svc.StartMode -ceq 'Auto' -and $svc.StartName -eq 'LocalSystem' -and $svc.PathName -eq """$helper"" service"
+	if ($changed -or $oldHelper -or -not $as -or $svc.State -ne 'Running' -or $image -ne $helper -or $was -cne $owner) {
+		$want = ($programs | Microsoft.PowerShell.Core\Where-Object { $_.name -ceq 'chopin-session-helper.exe' }).sha256
 		if ((Links $helper) -ne 1 -or (Hash $helper) -cne $want) { throw 'The session helper in place is not the one chopin checked.' }
 		[void](Native $helper "install $owner")
 		Say 'helper-installed'
 	} else { Say 'helper-running' }
 	Did 'helper'
 	$script:step = 'projfs'
-	$f = Enable-WindowsOptionalFeature -Online -FeatureName Client-ProjFS -NoRestart -WarningAction SilentlyContinue
+	$f = Dism\Enable-WindowsOptionalFeature -Online -FeatureName Client-ProjFS -NoRestart -WarningAction SilentlyContinue
 	Say 'projfs' @{ restart = [bool]$f.RestartNeeded }
 	Did 'projfs'
 	if ($in.blockNtlm -eq $true) { Block }
@@ -222,16 +276,16 @@ function Block {
 	$script:step = 'ntlm'
 	$c = Smb
 	if (-not $c) { Say 'ntlm-unsupported'; Did 'ntlm'; return }
-	Intend $c @{ blockNtlm = $true; exceptions = @(List $c) }
-	Set-SmbClientConfiguration -BlockNTLM $true -Force; Wrote
+	$next = Intend $c 'blockNtlm' $true
+	SmbShare\Set-SmbClientConfiguration -BlockNTLM $true -Force
+	Save $wrote $next
 	Say 'ntlm-blocked'
 	Did 'ntlm'
 }
 function Restore {
 	$script:step = 'ntlm'
-	if (-not (Test-Path -LiteralPath $record)) { Say 'ntlm-unrecorded'; Did 'ntlm'; return }
+	if (-not (Exists $record)) { Say 'ntlm-unrecorded'; Did 'ntlm'; return }
 	$b = Recorded
-	if (-not $b) { throw "What chopin recorded of the NTLM setting before it changed it can't be read, so nothing changed." }
 	$l = $b.exceptions
 	$c = Smb
 	if (-not $c) { throw 'This Windows has no NTLM setting for file shares any more.' }
@@ -241,9 +295,9 @@ function Restore {
 	if (Ours $n (Last $b) $b.intent) { Save $wrote $n }
 	elseif (-not $in.force) { Say 'ntlm-changed' @{ now = $n; was = @{ blockNtlm = $b.blockNtlm; exceptions = $l } }; Did 'ntlm'; return }
 	Save $record @{ blockNtlm = $b.blockNtlm; exceptions = $l; intent = @{ blockNtlm = $b.blockNtlm; exceptions = $l } }
-	Set-SmbClientConfiguration -BlockNTLM $b.blockNtlm -Force
-	if ($l.Count) { Set-SmbClientConfiguration -BlockNTLMServerExceptionList ($l -join ',') -Force } else { Reset-SmbClientConfiguration -BlockNTLMServerExceptionList -Force }
-	[IO.File]::Delete($record); if (Test-Path -LiteralPath $wrote) { [IO.File]::Delete($wrote) }
+	SmbShare\Set-SmbClientConfiguration -BlockNTLM $b.blockNtlm -Force
+	if ($l.Count) { SmbShare\Set-SmbClientConfiguration -BlockNTLMServerExceptionList ($l -join ',') -Force } else { SmbShare\Reset-SmbClientConfiguration -BlockNTLMServerExceptionList -Force }
+	[IO.File]::Delete($record); [IO.File]::Delete($wrote)
 	Say 'ntlm-restored' @{ blockNtlm = $b.blockNtlm; exceptions = $l }
 	Did 'ntlm'
 }
@@ -253,76 +307,89 @@ function Exception {
 	if (-not $c) { Say 'ntlm-unsupported'; Did 'exception'; return }
 	$l = List $c; Servers $l
 	$name = "$($in.server)"
-	$l = @($l | Where-Object { $_ -ne $name })
+	$l = @($l | Microsoft.PowerShell.Core\Where-Object { $_ -ne $name })
 	if ($in.change -ceq 'add') { $l += $name }
-	$l = @($l | Sort-Object -Unique)
-	Intend $c @{ blockNtlm = [bool]$c.BlockNTLM; exceptions = @($l) }
-	if ($l.Count) { Set-SmbClientConfiguration -BlockNTLMServerExceptionList ($l -join ',') -Force } else { Reset-SmbClientConfiguration -BlockNTLMServerExceptionList -Force }
-	Wrote
+	$l = @(Unique $l)
+	$next = Intend $c 'exceptions' $l
+	if ($l.Count) { SmbShare\Set-SmbClientConfiguration -BlockNTLMServerExceptionList ($l -join ',') -Force } else { SmbShare\Reset-SmbClientConfiguration -BlockNTLMServerExceptionList -Force }
+	Save $wrote $next
 	Say "exception-$($in.change)" @{ server = $name; on = $c.BlockNTLM -eq $true }
 	Did 'exception'
 }
 function Uninstall {
 	Stage
-	$script:step = 'helper'
-	[void](Native (Join-Path $stage 'chopin-session-helper.exe') 'uninstall')
-	Did 'helper'
-	$script:step = 'programs'
-	foreach ($c in @(Get-ChildItem -LiteralPath $dir -Force -File)) {
-		if ($c.Name -clike 'ntlm-*.json' -or $c.Name -ceq 'setup.lock') { continue }
-		try { [IO.File]::Delete($c.FullName) } catch { [IO.File]::Move($c.FullName, "$($c.FullName).$($in.nonce).old") }
-	}
-	Gone $stage
-	Say 'uninstalled' @{ recorded = (Test-Path -LiteralPath $record) }
+	try {
+		$script:step = 'helper'
+		[void](Native ([IO.Path]::Combine($stage, 'chopin-session-helper.exe')) 'uninstall')
+		Did 'helper'
+		$script:step = 'programs'
+		foreach ($c in @(Microsoft.PowerShell.Management\Get-ChildItem -LiteralPath $dir -Force -File)) {
+			if ($c.Name -clike 'ntlm-*.json' -or $c.Name -ceq 'setup.lock') { continue }
+			try { [IO.File]::Delete($c.FullName) } catch { [IO.File]::Move($c.FullName, "$($c.FullName).$($in.nonce).old") }
+		}
+	} finally { if (Exists $stage) { Gone $stage } }
+	Say 'uninstalled' @{ recorded = (Exists $record) }
 	Did 'programs'
 }
 try {
-	$ps = Join-Path $sys 'WindowsPowerShell\v1.0\powershell.exe'
+	foreach ($m in @('Microsoft.PowerShell.Management', 'Microsoft.PowerShell.Security', 'CimCmdlets', 'Dism', 'SmbShare')) { Microsoft.PowerShell.Core\Import-Module -Name ([IO.Path]::Combine($modules, $m, "$m.psd1")) }
+	$ps = [IO.Path]::Combine($sys, 'WindowsPowerShell\v1.0\powershell.exe')
 	if ("$($in.system32)" -cne $sys -or [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName -ne $ps) { throw "This isn't Windows' own PowerShell, so chopin did nothing." }
-	$owner = (New-Object Security.Principal.SecurityIdentifier("$($in.owner)")).Value
+	$owner = [Security.Principal.SecurityIdentifier]::new("$($in.owner)").Value
 	if ($owner -cnotmatch '^S-1-5-21-\d+-\d+-\d+-\d+$' -or $owner -cne $in.owner) { throw "$($in.owner) isn't a person's SID." }
 	if ($in.server -and "$($in.server)" -cnotmatch $server) { throw "$($in.server) isn't a server's name or address." }
-	foreach ($p in @($in.programs | Where-Object { $_ })) { if ($names -cnotcontains $p.name -or "$($p.sha256)" -cnotmatch '^[0-9a-f]{64}$') { throw 'These are not the programs chopin installs.' } }
+	$programs = @($in.programs | Microsoft.PowerShell.Core\Where-Object { $_ })
+	foreach ($p in $programs) { if ($names -cnotcontains $p.name -or "$($p.sha256)" -cnotmatch '^[0-9a-f]{64}$') { throw 'These are not the programs chopin installs.' } }
+	# Setup and uninstall are given both programs, once each.
+	if (@('setup', 'uninstall') -ccontains $in.action -and ($programs.Count -ne $names.Count -or @(Unique ($programs | Microsoft.PowerShell.Core\ForEach-Object { $_.name })).Count -ne $names.Count)) { throw 'These are not the programs chopin installs.' }
 	Did 'check'
-	$step = 'folder'
+	$step = 'lock'
 	$pf = [Environment]::GetFolderPath('ProgramFiles')
 	if (Link $pf) { throw "$pf is a link, which chopin never follows." }
-	$dir = Join-Path $pf 'Chopin'
-	if (Test-Path -LiteralPath $dir) { if (Link $dir) { throw "$dir is a link, which chopin never follows. Have an administrator remove it." } } else { [void][IO.Directory]::CreateDirectory($dir) }
-	[IO.Directory]::SetAccessControl($dir, (Private $dir '(A;OICI;0x1200a9;;;BU)'))
+	$dir = [IO.Path]::Combine($pf, 'Chopin')
+	if (Exists $dir) { if (Link $dir) { throw "$dir is a link, which chopin never follows. Have an administrator remove it." } } else { [void][IO.Directory]::CreateDirectory($dir, (Private '(A;OICI;0x1200a9;;;BU)')) }
+	Seal $dir '(A;OICI;0x1200a9;;;BU)'
+	# Where it says what it did, readable by no one else, made before anything else can go wrong.
+	$at = [IO.Path]::Combine($dir, 'setup')
+	if ((Exists $at) -and ((Link $at) -or -not (Mine $at) -or -not (Item $at).PSIsContainer)) { Gone $at }
+	if (Exists $at) { Seal $at '' } else { [void][IO.Directory]::CreateDirectory($at, (Private '')) }
+	$res = $at
 	# One run at a time on this machine, by a file only administrators can make, held open alone until
-	# this process ends, however it ends: a run another one interleaved with could undo it.
-	# It is made afresh, opened by no one else: no one but SYSTEM and the Administrators can open it.
-	$hold = Join-Path $dir 'setup.lock'
-	$only = New-Object Security.AccessControl.FileSecurity; $only.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)')
+	# this process ends, however it ends: a run another one interleaved with could undo it. It is made
+	# afresh, so no one but SYSTEM and the Administrators can open it.
+	$hold = [IO.Path]::Combine($dir, 'setup.lock')
+	$only = [Security.AccessControl.FileSecurity]::new(); $only.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)')
 	$lock = $null
 	for ($i = 0; -not $lock; $i++) {
 		try {
-			if (Test-Path -LiteralPath $hold) { Gone $hold }
-			$lock = New-Object IO.FileStream($hold, 'CreateNew', 'ReadData, WriteData', 'None', 4096, 'None', $only)
+			if (Exists $hold) { Gone $hold }
+			$lock = [IO.FileStream]::new($hold, [IO.FileMode]::CreateNew, [Security.AccessControl.FileSystemRights]'ReadData, WriteData', [IO.FileShare]::None, 4096, [IO.FileOptions]::None, $only)
 		} catch [IO.IOException], [Management.Automation.ItemNotFoundException] {
 			# Held by another run, or gone as this one looked: wait, then try again.
-			if ($i -ge 120) { throw 'Another Chopin setup is running.' }; Start-Sleep -Milliseconds 500
+			if ($i -ge 120) { throw 'Another Chopin setup is running.' }; [Threading.Thread]::Sleep(500)
 		}
 	}
-	$res = Join-Path $dir 'setup'
-	$record = Join-Path $dir 'ntlm-before.json'; $wrote = Join-Path $dir 'ntlm-wrote.json'
+	Did 'lock'
+	$step = 'folder'
+	$record = [IO.Path]::Combine($dir, 'ntlm-before.json'); $wrote = [IO.Path]::Combine($dir, 'ntlm-wrote.json')
+	$tmp = [IO.Path]::Combine($dir, 'temp')
 	$oldHelper = $false
 	# What an earlier run or a broken install left: links, what anyone else owns, and anything chopin didn't make go; what is kept takes the folder's access.
-	foreach ($c in @(Get-ChildItem -LiteralPath $dir -Force)) {
+	foreach ($c in @(Microsoft.PowerShell.Management\Get-ChildItem -LiteralPath $dir -Force)) {
 		$p = $c.FullName
 		if ((Link $p) -or -not (Mine $p)) { Gone $p; continue }
 		if ($c.PSIsContainer -and $c.Name -ceq 'setup') {
-			foreach ($f in @(Get-ChildItem -LiteralPath $p -Force)) { if ((Link $f.FullName) -or -not (Mine $f.FullName) -or $f.PSIsContainer -or $f.LastWriteTimeUtc -lt [DateTime]::UtcNow.AddHours(-1)) { Gone $f.FullName } }
-			Reset $p; continue
+			foreach ($f in @(Microsoft.PowerShell.Management\Get-ChildItem -LiteralPath $p -Force)) { if ((Link $f.FullName) -or -not (Mine $f.FullName) -or $f.PSIsContainer -or $f.LastWriteTimeUtc -lt [DateTime]::UtcNow.AddHours(-1)) { Gone $f.FullName } }
+			continue
 		}
 		if ($c.Name -ceq 'setup.lock' -and -not $c.PSIsContainer) { continue }
 		if (-not $c.PSIsContainer -and ($names + @('ntlm-before.json', 'ntlm-wrote.json')) -ccontains $c.Name -and (Links $p) -eq 1) { Reset $p; continue }
 		if (-not $c.PSIsContainer -and $c.Name -clike '*.exe.*.old') { try { [IO.File]::Delete($p) } catch { if ($c.Name -clike 'chopin-session-helper.exe.*') { $oldHelper = $true } }; continue }
 		Gone $p
 	}
-	if (-not (Test-Path -LiteralPath $res)) { [void][IO.Directory]::CreateDirectory($res) }
-	[IO.Directory]::SetAccessControl($res, (Private $res ''))
+	# The temporary folder of this run and the programs it starts: theirs alone, and empty.
+	[void][IO.Directory]::CreateDirectory($tmp, (Private ''))
+	$env:TEMP = $tmp; $env:TMP = $tmp
 	Did 'folder'
 	switch ("$($in.action)") {
 		'setup' { Install }
@@ -333,14 +400,14 @@ try {
 	}
 } catch {
 	$r.failed = $step; $r.error = $_.Exception.Message
-	$i = [Array]::IndexOf($all, $step); if ($i -ge 0) { $r.left = @($all | Select-Object -Skip $i) }
+	$i = [Array]::IndexOf($all, $step); if ($i -ge 0) { $r.left = @($all[$i..($all.Count - 1)]) }
 }
-# Only the person who asked reads it, and deletes it once read.
-if ($res -and $owner -and (Test-Path -LiteralPath $res)) {
-	$a = New-Object Security.AccessControl.FileSecurity; $a.SetSecurityDescriptorSddlForm("O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRSD;;;$owner)")
-	$b = [Text.Encoding]::UTF8.GetBytes(($r | ConvertTo-Json -Compress -Depth 4))
-	$w = [IO.File]::Create((Join-Path $res "$($in.nonce).json"), 4096, 'None', $a); $w.Write($b, 0, $b.Length); $w.Close()
-}
+# Only the person who asked reads it, and deletes it once read. Before there is a folder for it to
+# be in, the exit code says which step stopped: 5, checking what was asked; 6, making the folder chopin's.
+if (-not $res) { if ($r.failed -ceq 'check') { exit 5 }; exit 6 }
+$a = [Security.AccessControl.FileSecurity]::new(); $a.SetSecurityDescriptorSddlForm("O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRSD;;;$owner)")
+$b = [Text.Encoding]::UTF8.GetBytes((Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject $r -Compress -Depth 4))
+$w = [IO.File]::Create([IO.Path]::Combine($res, "$($in.nonce).json"), 4096, [IO.FileOptions]::None, $a); $w.Write($b, 0, $b.Length); $w.Close()
 if ($r.failed) { exit 1 }
 exit 0
 `;
@@ -359,14 +426,22 @@ const HASH = "@HASH@";
  * the bytes it checked, the request decoded from its one literal.
  */
 export const BOOTSTRAP = [
+	// Before any command runs: nothing the person's environment says is looked in for a program or a
+	// module, and the modules are loaded by their full paths, never found by name.
 	"$ErrorActionPreference = 'Stop'",
 	"$ProgressPreference = 'SilentlyContinue'",
+	"$PSModuleAutoLoadingPreference = 'None'",
 	"$sys = [Environment]::SystemDirectory",
-	"$env:PSModulePath = Join-Path $sys 'WindowsPowerShell\\v1.0\\Modules'",
-	`$in = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${REQUEST}')) | ConvertFrom-Json`,
+	"$env:PATH = $sys",
+	"$env:PATHEXT = '.EXE'",
+	"$env:PSModulePath = [IO.Path]::Combine($sys, 'WindowsPowerShell\\v1.0\\Modules')",
+	"$env:PSModuleAnalysisCachePath = 'nul'",
+	// Program Files\Chopin\temp, which the setup script makes SYSTEM's and the Administrators' alone.
+	"$env:TEMP = $env:TMP = [IO.Path]::Combine([Environment]::GetFolderPath('ProgramFiles'), 'Chopin', 'temp')",
+	"Microsoft.PowerShell.Core\\Import-Module -Name ([IO.Path]::Combine($env:PSModulePath, 'Microsoft.PowerShell.Utility', 'Microsoft.PowerShell.Utility.psd1'))",
+	`$in = Microsoft.PowerShell.Utility\\ConvertFrom-Json ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${REQUEST}')))`,
 	'$bytes = [IO.File]::ReadAllBytes("$($in.script)")',
-	"$sha = [Security.Cryptography.SHA256]::Create()",
-	`if (-join ($sha.ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') }) -cne '${HASH}') { exit 4 }`,
+	`if ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($bytes)).Replace('-', '').ToLowerInvariant() -cne '${HASH}') { exit 4 }`,
 	". ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString($bytes)))",
 ].join("\n");
 
