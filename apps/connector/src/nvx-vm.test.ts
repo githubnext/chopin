@@ -1213,7 +1213,9 @@ describe.skipIf(!usable)("chopin connect with a Planner command", () => {
 				async fetch(request) {
 					let path = new URL(request.url).pathname;
 					if (path === "/api/connector/connections") {
-						atConnection ??= readdirSync(join(state, "images")).filter(name => name !== "cache");
+						atConnection ??= readdirSync(join(state, "images")).filter(name =>
+							name !== "cache" && name !== "leases"
+						);
 						return Response.json({ token: "connection" });
 					}
 					if (path !== "/connector/mcp") return new Response(null, { status: 404 });

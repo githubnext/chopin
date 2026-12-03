@@ -135,3 +135,40 @@ test("an earlier chopin's guard goes only once the chopin taking the lock over w
 	await holdLock(lock, { probe }, () => clearLeftovers(lock, probe));
 	expect(readdirSync(here)).toEqual([]);
 });
+
+test("a dead chopin's lock that a chopin from before is taking over is left to it", async () => {
+	let here = folder();
+	let lock = join(here, "x.lock");
+	writeFileSync(lock, JSON.stringify({ pid: spawnSync(process.execPath, ["-e", ""]).pid }));
+	// A chopin from before, taking the lock over under its one guard, a process of its own.
+	let older = running();
+	writeFileSync(`${lock}.takeover`, JSON.stringify({ pid: older, started: Date.now() }));
+	expect(await tryLock(lock, probe)).toBeUndefined();
+	let ran = false;
+	let waiting = holdLock(lock, { probe }, async () => {
+		ran = true;
+	});
+	await Bun.sleep(300);
+	expect(ran).toBe(false);
+	// It takes the lock, lets its guard go, and later the lock.
+	writeFileSync(lock, JSON.stringify({ pid: older, started: Date.now() }));
+	rmSync(`${lock}.takeover`);
+	await Bun.sleep(300);
+	expect(ran).toBe(false);
+	rmSync(lock);
+	await waiting;
+	expect(ran).toBe(true);
+	expect(readdirSync(here)).toEqual([]);
+});
+
+test("a chopin that took a dead chopin's lock over leaves none of its guards, the older one included", async () => {
+	let here = folder();
+	let lock = join(here, "x.lock");
+	writeFileSync(lock, JSON.stringify({ pid: running(), processStart: "a start long gone" }));
+	let inside: string[] = [];
+	await holdLock(lock, { probe }, async () => {
+		inside = readdirSync(here);
+	});
+	expect(inside).toEqual(["x.lock"]);
+	expect(readdirSync(here)).toEqual([]);
+});
