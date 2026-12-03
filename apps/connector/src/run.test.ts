@@ -520,13 +520,35 @@ test("a build's model line shows a chosen name on one line, without terminal esc
 	expect(out).toContain(
 		"  The build runs github-copilot/gpt-6.1-sol at thinking level medium, its agent's default: "
 			+ `planner/model [redacted] Injected line ${
-				"x".repeat(149)
+				"x".repeat(160)
 			}…, chosen in its document's Chat, `
 			+ "isn't one of the models its agent offers on this run's AI accounts.\n",
 	);
 	expect(out).not.toContain(secret);
 	expect(out).not.toContain("\u001b");
 	expect(out).not.toContain("\r");
+});
+
+/** The model line of a build whose chosen model, shown as `field`, its agent doesn't offer. */
+function unoffered(field: string) {
+	return "  The build runs github-copilot/gpt-6.1-sol at thinking level medium, its agent's default: "
+		+ `${field}, chosen in its document's Chat, isn't one of the models its agent offers on this `
+		+ "run's AI accounts.\n";
+}
+
+test("a secret in a chosen name is masked before the name is cut short, even across the cut or split by terminal escapes", async () => {
+	let secret = "SECRETVALUE-0123456789";
+	// Characters 196 to 217: cut first, its first four would show.
+	let across = await modelBuild({ model: `${"a".repeat(195)}${secret}` }, { DEPLOY_KEY: secret });
+	expect(across.out).toContain(unoffered(`${"a".repeat(195)}[red…`));
+	expect(across.out).not.toContain("SECR");
+	// Split by an escape the name loses, at the same place.
+	let split = await modelBuild(
+		{ model: `${"a".repeat(195)}SECRET\u001b[0mVALUE-0123456789` },
+		{ DEPLOY_KEY: secret },
+	);
+	expect(split.out).toContain(unoffered(`${"a".repeat(195)}[red…`));
+	expect(split.out).not.toContain("SECR");
 });
 
 test("Ctrl-C prints that the run stopped from the connector terminal, not a failure", async () => {

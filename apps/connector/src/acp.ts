@@ -40,9 +40,14 @@ export type AgentOptions = {
 	/**
 	 * A build's: the model and thinking level chosen in its document's Chat (`choice`, undefined
 	 * where Chopin sent none), which its session runs where the agent offers them (see
-	 * `build-model.ts`). `said` hears what it runs and why.
+	 * `build-model.ts`). `said` hears what it runs and why, each name and reason in it `masked`
+	 * before it is cut short.
 	 */
-	model?: { choice: Chat.ModelChoice | undefined; said: (text: string) => void };
+	model?: {
+		choice: Chat.ModelChoice | undefined;
+		said: (text: string) => void;
+		masked?: (text: string) => string;
+	};
 	/** Where the agent starts: a microVM of its own. */
 	sandbox: Sandbox;
 	/** What it may write beside its worktree, and its own files in the connector's state directory. */
@@ -301,7 +306,7 @@ async function useChoice(
 	connection: ReturnType<ClientApp["connect"]>,
 	sessionId: string,
 	configOptions: SessionConfigOption[] | null | undefined,
-	sent: Chat.ModelChoice | undefined,
+	{ choice: sent, masked }: NonNullable<AgentOptions["model"]>,
 ): Promise<string> {
 	let set = async (configId: string, value: string) =>
 		(await connection.agent.request("session/set_config_option", { sessionId, configId, value }))
@@ -334,7 +339,7 @@ async function useChoice(
 			level = levels.current;
 		}
 	}
-	return modelWords(sent, { model, level, why }, refused);
+	return modelWords(sent, { model, level, why }, refused, masked);
 }
 
 /** One protocol implementation; agent-specific launch arguments belong to local configuration. */
@@ -416,7 +421,7 @@ export async function runAgent(options: AgentOptions): Promise<string> {
 		sessionId = session.sessionId;
 		options.onStart?.();
 		let said = options.model
-			&& await useChoice(connection, sessionId, session.configOptions, options.model.choice);
+			&& await useChoice(connection, sessionId, session.configOptions, options.model);
 		// A run stopped meanwhile says nothing of the session, and Chopin never hears it running.
 		if (options.signal.aborted) throw new Error("Investigation cancelled.");
 		if (said) options.model?.said(said);

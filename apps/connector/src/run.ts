@@ -510,6 +510,7 @@ export async function runWork(
 					model: {
 						choice: claim.modelChoice,
 						said: (text: string) => output.model(redacted(text, secrets())),
+						masked: (text: string) => redacted(text, secrets()),
 					},
 				}
 				: {}),
