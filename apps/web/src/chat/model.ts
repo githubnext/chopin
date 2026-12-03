@@ -231,7 +231,7 @@ export function group(
 		if (row.author.kind === "system") {
 			let notice = row as Chat.Entry;
 			// Filter at presentation time so saved turn offsets and comment references stay intact. A
-			// notice someone started a thread on stays, so its thread can be reached.
+			// notice a thread is rooted on is never filtered.
 			let threaded = !!marks.threads?.has(notice.id);
 			if (
 				!threaded && notice.decision?.kind === "activity"
@@ -263,8 +263,8 @@ export function group(
 /**
  * The row each entry is drawn at: its own, or, for one `group()` leaves out, the nearest drawn row
  * before it, or `null` when no row comes before it. Whatever points into the transcript by an
- * entry's id (a compaction's place, a research offer's message, a jump to a source, a turn's
- * anchor) is drawn at that row.
+ * entry's id (a compaction's place, a research offer's message, a jump to a source) is drawn at
+ * that row. A turn's anchor needs none of this: `canAnchor` only takes an entry that is drawn.
  */
 export function rowsOf(
 	entries: readonly Chat.Entry[],
@@ -308,19 +308,28 @@ function shows(message: Message, marks: RowMarks): boolean {
  */
 export function canAnchor(entry: Chat.Entry): boolean {
 	return entry.author.kind === "agent"
-		&& (!!entry.tools?.length || (entry.streaming ? wordsAhead(entry.text) : draws(entry.text)));
+		&& (!!entry.tools?.length || (entry.streaming ? staysDrawn(entry.text) : draws(entry.text)));
 }
 
 /** Letters or digits, which Chat draws whatever Markdown is around them. */
 const WORD = /[\p{L}\p{N}]/u;
 
 /**
- * Whether a text has a letter or digit before anything that could take text after it out of view:
- * a link or definition (`[`), a character reference (`&`) or a tag or autolink (`<`). Such a word
- * is drawn, and stays drawn however much more text follows it.
+ * A reply that opens with what Chat draws whatever follows: a list item with something in it, a
+ * link with words (not a character reference) whose address has begun (`[words](`, emphasised or
+ * not), or code.
  */
-function wordsAhead(text: string): boolean {
-	return WORD.test(text.split(/[[&<]/, 1)[0]!);
+const DRAWN_OPENING =
+	/^ {0,3}(?:[-+*][ \t]+[^\s*+_-]|[*_~]{0,3}\[[^[\]\n&]*[\p{L}\p{N}][^[\]\n&]*\]\(|`)/u;
+
+/**
+ * Whether a text draws something that no text appended to it can take out of view. Only a
+ * definition (`[x]: …`), a link's address and a character reference (`&amp;`) hide what is written
+ * into them, and Chat reads no HTML, so a letter or digit before any `[` or `&` stays drawn, and so
+ * does `DRAWN_OPENING`.
+ */
+function staysDrawn(text: string): boolean {
+	return WORD.test(text.split(/[[&]/, 1)[0]!) || DRAWN_OPENING.test(text);
 }
 
 /** What `draws` has read, by text: a streamed text is read again only when it has changed. */
@@ -328,12 +337,12 @@ let read = new Map<string, boolean>();
 
 /**
  * Whether Chat draws any of a message's text, read by the Markdown Chat draws it with
- * (`drawsMarkdown`). Blank text, and text with a word before any markup that could hide it, are
- * decided without reading it.
+ * (`drawsMarkdown`). Blank text, and text that stays drawn whatever follows it, are decided without
+ * reading it.
  */
 function draws(text: string): boolean {
 	if (!text.trim()) return false;
-	if (wordsAhead(text)) return true;
+	if (staysDrawn(text)) return true;
 	let drawn = read.get(text);
 	if (drawn === undefined) {
 		if (read.size >= 500) read.clear();

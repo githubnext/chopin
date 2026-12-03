@@ -908,7 +908,7 @@ export let Transcript = memo(function Transcript(
 	// A turn keeps one row from its placeholder through completion, so it enters once.
 	let turns = new Map(
 		[...completedWork ?? [], ...suspendedWork ? [suspendedWork] : []].map(work => [
-			rowOf.get(work.anchorId) ?? work.anchorId,
+			work.anchorId,
 			work.turnId,
 		]),
 	);
@@ -1023,13 +1023,13 @@ export let Transcript = memo(function Transcript(
 	let announcement = "";
 	if (work) announcement = workAnnouncement(work.phase);
 	else if (suspendedWork) {
-		let anchorId = rowOf.get(suspendedWork.anchorId);
-		let hasDetails = !!messages.find(message => message.id === anchorId)?.tools?.length;
+		let hasDetails = !!messages.find(message => message.id === suspendedWork.anchorId)?.tools
+			?.length;
 		announcement = hasDetails
 			? `${PLANNER_NAME} connection lost. Work details remain available.`
 			: `${PLANNER_NAME} connection lost.`;
 	} else if (completedWork?.length) {
-		let anchorId = rowOf.get(completedWork.at(-1)!.anchorId);
+		let anchorId = completedWork.at(-1)?.anchorId;
 		let hasDetails = !!messages.find(message => message.id === anchorId)?.tools?.length;
 		announcement = hasDetails
 			? `${PLANNER_NAME} turn ended. Work details remain available.`
