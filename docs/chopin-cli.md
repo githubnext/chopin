@@ -425,7 +425,7 @@ Key practical implications:
 ### What each system needs
 
 - **Linux host (x86_64):** Read/write access to `/dev/kvm` (or `/dev/mshv` on Microsoft Hypervisor). Add yourself to the `kvm` group with `sudo usermod -aG kvm $USER`, then sign out and back in (reboot so a lingering `systemd` user service picks up the new group; avoid restarting `user@$(id -u).service`, which closes all your active sessions). On cloud VMs, pick an instance type that supports nested virtualization.
-- **Windows host:** Windows 11 26H2 or later, on x64 or Arm64. Each agent runs in a Windows session of its own, never a microVM; see [Agents in Windows sessions](windows-sessions.md) for what the machine needs.
+- **Windows host:** Windows 11 26H2 or later, on x64 or Arm64. Each agent runs in a Windows session of its own, never a microVM. Run `chopin windows setup` once (Windows asks for an administrator's approval) to install the session helper and turn on the Projected File System; add `--block-ntlm` to keep launches from writing to file shares. See [Agents in Windows sessions](windows-sessions.md).
 - **macOS, and Linux on Arm:** Can't run Chopin's work. `chopin` can install there, but refuses to pair or connect.
 - **Guest OS:** A Linux machine runs every agent, Planner, and build inside an x86_64 Linux microVM; a Windows machine runs each in a Windows session, on Windows itself.
 

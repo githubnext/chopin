@@ -494,8 +494,15 @@ jobs:
   cli:
     name: chopin CLI
     runs-on: ubuntu-latest
+    # A Windows chopin carries the session helper and the checkout projection for its setup.
+    needs: session-helper
     steps:
       - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: chopin-session-helper-windows-x64
+          path: windows-programs
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -504,6 +511,8 @@ jobs:
       - run: bun install --frozen-lockfile
 
       - run: bun run --cwd apps/connector build:binaries bun-linux-x64 bun-windows-x64
+        env:
+          CHOPIN_WINDOWS_PROGRAMS: ${{ github.workspace }}/windows-programs
 
       - run: ./dist/chopin-linux-x64 --version
         working-directory: apps/connector

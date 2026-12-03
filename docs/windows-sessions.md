@@ -66,7 +66,28 @@ launch goes through.
   nothing and says why and how to fix it.
 - `chopin` running in the person's interactive sign-in, where Windows lets it make sessions.
 - The session helper and the checkout projection installed, and Windows' Projected File System
-  feature (`Client-ProjFS`) turned on. All three need an administrator, once.
+  feature (`Client-ProjFS`) turned on. All three need an administrator once: run
+  `chopin windows setup`, and Windows asks for an administrator's approval. Your `chopin` carries
+  both programs. `chopin status` says whether the setup is done.
+
+## File shares
+
+A launch's network leads nowhere but the proxy, but Windows' file sharing client works below it.
+On its own, a launch could write files to a share on some server that accepts its account's
+sign-in. Windows can only change that for the whole machine: `chopin windows setup --block-ntlm`
+refuses NTLM sign-ins to file shares (`Set-SmbClientConfiguration -BlockNTLM`). Here is what
+changes for you:
+
+- Shares you reach with your domain sign-in, by name, keep working: they use Kerberos.
+- Shares by IP address, Azure Files with a storage account key, and a NAS with its own local
+  accounts stop working, until you add each one to the exceptions:
+  `chopin windows smb-exception add <server>`. Use exact names or addresses; wildcards don't match.
+  A launch can reach an excepted server too.
+- `chopin windows smb-exception list` shows them, and `remove` takes one out.
+
+Windows has this setting from Windows 11 24H2 on. On an older Windows, `chopin` changes nothing, and
+`chopin status` says the gap remains.
+
 - MXC itself, which `chopin` installs on its first start. It downloads the `@microsoft/mxc-sdk`
   package its release pins (`MXC_RELEASE` in `apps/connector/src/windows-mxc.ts`), checks the
   package's SHA-256 and its `wxc-exec.exe`'s, and keeps it in `<base>\mxc\<version>`.

@@ -1,4 +1,5 @@
 import type { SandboxReport } from "@chopin/protocol/connector";
+import { type WindowsSetupReport, windowsSetupWords } from "./windows-setup";
 import { sandboxLabel } from "@chopin/protocol/connector";
 import { type ConnectSettings, readConfig } from "./config";
 import { machineGitHubCheck, machineLabel, machineToken, SELF } from "./machine";
@@ -113,6 +114,8 @@ export type StatusReport = {
 	 * they run (`guest`), for tools that hand chopin large installs.
 	 */
 	sandbox?: SandboxReport & { imageBuild?: typeof IMAGE_BUILD; guest?: "windows" };
+	/** On Windows, what the one-time setup (`chopin windows setup`) did (see `windows-setup.ts`). */
+	windows?: WindowsSetupReport;
 	log: string;
 	baseDir: string;
 	/** What the installed service runs, as `chopin service install` copied it. */
@@ -196,6 +199,8 @@ export async function collectStatus(options: {
 	host: ServiceHost;
 	timeoutMs?: number;
 	sandbox?: SandboxReport;
+	/** What the Windows setup did, read on Windows only. */
+	windows?: () => Promise<WindowsSetupReport>;
 }): Promise<StatusReport> {
 	let { directory, server, host } = options;
 	let token = await machineToken(directory, server);
@@ -277,6 +282,7 @@ export async function collectStatus(options: {
 				},
 			}
 			: {}),
+		...(options.windows ? { windows: await options.windows() } : {}),
 		log: logPath(host.platform, directory),
 		baseDir: directory,
 		serviceRuns: config.service?.settings ?? null,
@@ -502,6 +508,7 @@ export function formatStatus(report: StatusReport, now = Date.now()) {
 				...service.notes.map(more),
 			]),
 		...(report.sandbox ? sandboxRows(report.sandbox) : []),
+		...(report.windows ? windowsSetupWords(report.windows).map(line => more(line)) : []),
 		...(kept.kept || kept.running
 			? [
 				row(

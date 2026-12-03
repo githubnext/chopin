@@ -1,6 +1,6 @@
 # Releasing the chopin CLI
 
-The `chopin` command-line tool (`apps/connector`) is compiled into five standalone executables (Linux x64/arm64, macOS x64/arm64, and Windows x64). Pushing a `cli-v<version>` Git tag triggers [`.github/workflows/release-cli.yml`](../.github/workflows/release-cli.yml), which builds and scans the binaries, waits for human approval, and publishes them as GitHub release assets alongside the install scripts from `apps/connector/install`.
+The `chopin` command-line tool (`apps/connector`) is compiled into five standalone executables (Linux x64/arm64, macOS x64/arm64, and Windows x64). Pushing a `cli-v<version>` Git tag triggers [`.github/workflows/release-cli.yml`](../.github/workflows/release-cli.yml), which builds the session helper and the checkout projection on Windows (`apps/session-helper`, carried inside the Windows binary for `chopin windows setup`), builds and scans the binaries, waits for human approval, and publishes them as GitHub release assets alongside the install scripts from `apps/connector/install`.
 
 For how end users install and run the CLI, see [Use your own machine with Chopin](chopin-cli.md).
 

@@ -1,3 +1,4 @@
+import { windowsCommand, windowsSetupReport } from "./windows-setup";
 import { appendFileSync, statSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, resolve } from "node:path";
@@ -151,6 +152,7 @@ async function statusCommand(args: string[], injected: Injected = {}) {
 		source: chosen.source,
 		host: systemHost(),
 		sandbox: machineReport(injected.support),
+		...process.platform === "win32" ? { windows: windowsSetupReport } : {},
 	});
 	if (parsed.flags.has("json")) console.log(JSON.stringify(report, null, 2));
 	else createOutput().say(...formatStatus(report));
@@ -1272,6 +1274,12 @@ const HELP = [
 	"      Replace this chopin with a verified release: by default the one your Chopin instance",
 	"      recommends, or else the newest. An older release needs --allow-downgrade; --yes skips",
 	"      the question asked on a terminal. A running service on this chopin restarts.",
+	"  windows setup [--block-ntlm]",
+	"      On Windows, once, as an administrator (Windows asks): install the session helper and",
+	"      the checkout projection, and turn on the Projected File System. --block-ntlm also",
+	"      refuses NTLM sign-ins to file shares, so a launch can't write files to a share.",
+	"  windows smb-exception add|remove <server> | list",
+	"      The file-share servers NTLM sign-ins are still allowed to (exact names or addresses).",
 	"  version    Print the CLI version.",
 	"  help       Show this help.",
 	"",
@@ -1303,6 +1311,7 @@ export async function runCli(argv: string[], injected: Injected = {}) {
 		else if (mode === "status") await statusCommand(args, injected);
 		else if (mode === "pair") await pairCommand(args, injected);
 		else if (mode === "unpair") await unpairCommand(args);
+		else if (mode === "windows") await windowsCommand(args);
 		else if (mode === "version" || mode === "--version" || mode === "-v") {
 			console.log(`chopin ${VERSION}`);
 		} else if (mode === "help" || mode === "--help" || mode === "-h") console.log(HELP);
