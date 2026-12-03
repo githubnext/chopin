@@ -40,6 +40,8 @@ export class AttestationRefused extends Error {
 const SKEW_S = 5 * 60;
 /** The least time between two reads of the tenant's keys, for a key nobody has seen. */
 const REFRESH_MS = 60_000;
+/** How long the tenant's keys are taken as read: a key it removed is trusted no longer than this. */
+const MAX_AGE_MS = 24 * 60 * 60_000;
 const REQUEST_TIMEOUT_MS = 15_000;
 
 const RESOURCE_GROUP = /^\/subscriptions\/[^/]+\/resourcegroups\/[^/]+$/;
@@ -57,8 +59,8 @@ export function allowedResource(id: string): boolean {
 type Fetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 /**
- * The tenant's signing keys, read from its key set and kept: a token signed with a key not among
- * them reads the set again, at most once a minute, however many such tokens come.
+ * The tenant's signing keys, read from its key set and kept for a day: a token signed with a key
+ * not among them reads the set again, at most once a minute, however many such tokens come.
  */
 export class TenantKeys {
 	readonly #url: string;
@@ -79,10 +81,11 @@ export class TenantKeys {
 	}
 
 	async key(kid: string): Promise<KeyObject | undefined> {
-		let known = this.#keys.get(kid);
+		let age = this.#readAt === undefined ? Infinity : this.#clock() - this.#readAt;
+		let known = age < MAX_AGE_MS ? this.#keys.get(kid) : undefined;
 		if (known) return known;
 		if (!this.#reading) {
-			if (this.#readAt !== undefined && this.#clock() - this.#readAt < REFRESH_MS) return undefined;
+			if (age < REFRESH_MS) return undefined;
 			// Only a read that answered counts: one that failed is tried again by the next token.
 			let reading = this.#read().then(() => void (this.#readAt = this.#clock()));
 			this.#reading = reading.finally(() => this.#reading = undefined);
@@ -100,9 +103,18 @@ export class TenantKeys {
 		let body = await response.json() as { keys?: unknown };
 		let keys = new Map<string, KeyObject>();
 		for (let jwk of Array.isArray(body.keys) ? body.keys : []) {
-			let { kid, kty, use } = (jwk ?? {}) as { kid?: unknown; kty?: unknown; use?: unknown };
+			let { kid, kty, use, key_ops: operations } = (jwk ?? {}) as {
+				kid?: unknown;
+				kty?: unknown;
+				use?: unknown;
+				key_ops?: unknown;
+			};
 			// Only signing keys: one the tenant publishes for encryption signs nothing.
-			if (typeof kid !== "string" || kty !== "RSA" || (use !== undefined && use !== "sig")) {
+			if (
+				typeof kid !== "string" || kty !== "RSA" || (use !== undefined && use !== "sig")
+				|| (operations !== undefined
+					&& !(Array.isArray(operations) && operations.includes("verify")))
+			) {
 				continue;
 			}
 			try {
@@ -111,6 +123,8 @@ export class TenantKeys {
 				// A key Node can't read signs nothing Chopin accepts.
 			}
 		}
+		// A set with nothing to sign with is a read that failed: the keys Chopin has stay.
+		if (!keys.size) throw new Error("the tenant's key set holds no signing key");
 		this.#keys = keys;
 	}
 }
