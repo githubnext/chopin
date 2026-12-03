@@ -4510,6 +4510,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			return {
 				id: machine.id,
 				label: machine.label,
+				...(machine.resourceId ? { resourceId: machine.resourceId } : {}),
 				connected,
 				draining,
 				capabilities: machine.capabilities ?? [],
