@@ -24,6 +24,7 @@ import {
 } from "./chat-entries";
 import { PostgresDecisionInboxStore } from "./decision-inbox";
 import { PostgresDocumentVersionStore } from "./versions";
+import { PostgresPoolStore } from "./pool";
 import { PostgresMachineStore } from "./machines";
 import { PostgresDeferredTurnStore } from "./deferred-turns";
 import { PostgresMcpInvocationStore } from "./mcp-invocations";
@@ -611,6 +612,11 @@ export class PostgresStorage implements StorageAdapter {
 			(transaction, lease) => this.#assertLease(transaction, lease),
 			() => this.#aiCutoffs.cut(),
 		);
+		this.pool = new PostgresPoolStore(
+			this.#sql,
+			(action, execute) => this.#run(action, execute),
+			(transaction, lease) => this.#assertLease(transaction, lease),
+		);
 		this.plannerHolds = new PostgresPlannerLinkHoldStore(
 			this.#sql,
 			(action, execute) => this.#run(action, execute),
@@ -851,6 +857,7 @@ export class PostgresStorage implements StorageAdapter {
 	readonly decisionInbox: PostgresDecisionInboxStore;
 	readonly versions: PostgresDocumentVersionStore;
 	readonly machines: PostgresMachineStore;
+	readonly pool: PostgresPoolStore;
 	readonly plannerHolds: PostgresPlannerLinkHoldStore;
 	readonly plannerModelChoices: PostgresPlannerModelChoiceStore;
 	readonly plannerCatalogs: PostgresPlannerCatalogStore;

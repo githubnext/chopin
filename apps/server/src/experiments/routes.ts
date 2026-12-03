@@ -13,6 +13,7 @@ import type {
 	Repository,
 	RepositoryPage,
 } from "../github/client";
+import { machineUser } from "../storage/model";
 import type { ChannelRecord, StoredMachine } from "../storage/model";
 import type { AuthenticatedSession } from "../auth/session";
 import type { Router } from "../http/router";
@@ -70,9 +71,12 @@ import type { MachinePlanners } from "../harness/remote/machine-planners";
 import {
 	ANY_REPOSITORY_PROTOCOL,
 	checkoutOf,
+	connectionOwner,
 	Connections,
 	NVX_PROTOCOL,
 	NVX_RELEASE,
+	POOL_LOGIN,
+	POOL_OWNER,
 	serves,
 	takesGuests,
 } from "./connections";
@@ -708,16 +712,22 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/**
 	 * A paired machine checks repositories with its own GitHub authorization. Under
-	 * AUTH_MODE=local machines hold none, so they borrow the owner's live login.
+	 * AUTH_MODE=local machines hold none, so they borrow the owner's live login. A pool machine has
+	 * neither: nothing is read as it, and what reads a repository for one of its launches reads it
+	 * with the App's reader (`poolTarget`, `sourceFor`).
 	 */
 	async function machineCaller(machine: StoredMachine): Promise<Caller> {
+		let owner = machineUser(machine);
+		if (owner === undefined) {
+			return { userId: POOL_OWNER, use: () => fail("repository-forbidden") };
+		}
 		if (auth.machines.durable) {
 			return {
-				userId: machine.userId,
+				userId: owner,
 				use: operation => machineRefusal(() => auth.machines.use(machine, operation)),
 			};
 		}
-		let session = await auth.sessions.forUser(machine.userId);
+		let session = await auth.sessions.forUser(owner);
 		if (!session) fail("owner-sign-in-required");
 		return browser(session);
 	}
@@ -833,7 +843,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (machine && live.length && live.every(value => value.about?.draining)) {
 			fail("machine-unavailable", guestsRefusedMessage(machine.label, true));
 		}
-		if (machine && machine.userId !== owner && live.length) {
+		if (machine && machineUser(machine) !== owner && live.length) {
 			if (machine.shared && !live.some(takesGuests)) {
 				fail(
 					"machine-unavailable",
@@ -1158,7 +1168,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	async function sharedByOthers(viewer: string) {
 		return (await auth.machines.shared()).filter(machine =>
-			machine.userId !== viewer && !machine.reauthorizeAt
+			machineUser(machine) !== viewer && !machine.reauthorizeAt
 		);
 	}
 	/**
@@ -1214,12 +1224,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	async function teammateFacts(machine: StoredMachine) {
 		let live = connections.machine(machine.id);
-		let owner = await auth.storage.users.get(machine.userId);
+		let ownerId = connectionOwner(machine);
+		let owner = await auth.storage.users.get(ownerId);
 		return {
 			id: machine.id,
 			label: machine.label,
 			teammate: true as const,
-			owner: { login: owner?.login ?? machine.userId, avatarUrl: owner?.avatarUrl ?? "" },
+			owner: { login: owner?.login ?? ownerId, avatarUrl: owner?.avatarUrl ?? "" },
 			createdAt: machine.createdAt.getTime(),
 			lastSeenAt: machine.lastSeenAt.getTime(),
 			version: live.find(value => value.version)?.version ?? null,
@@ -2049,7 +2060,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (checkouts.some(value => value.repositoryId === repository.id)) continue;
 			checkouts.push({ ...checkout, repositoryId: repository.id });
 		}
-		let user = await auth.storage.users.get(machine.userId);
+		let owner = machineUser(machine);
+		let user = owner === undefined ? undefined : await auth.storage.users.get(owner);
 		// Builds still going on the machine get their slots and places back as the connection opens,
 		// before anyone's new request can take one.
 		let implementation = options.implementations?.();
@@ -2063,8 +2075,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let opened = connections.open(
 				{
 					id: machine.id,
-					owner: machine.userId,
-					login: user?.login ?? machine.userId,
+					owner: connectionOwner(machine),
+					login: owner === undefined ? POOL_LOGIN : user?.login ?? owner,
 					autoRun: machine.autoRun,
 					...(machine.shared ? { shared: true } : {}),
 					version: releaseVersion(request),
@@ -2109,10 +2121,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			console.error(`chopin: could not move the queued builds of machine ${machine.id} -`, error);
 		}
 		connections.wakeConnection(connection);
-		options.connected?.(anyRepository ? undefined : checkouts[0]!.repositoryId, machine.userId);
+		if (owner !== undefined) {
+			options.connected?.(anyRepository ? undefined : checkouts[0]!.repositoryId, owner);
+		}
 		// A machine that can run Planners may be the one to start a document's now.
 		if (runsPlanners(connection)) {
-			void plannersMoved(machine.id, machine.userId, !!machine.shared).catch(error =>
+			void plannersMoved(machine.id, connection.owner, !!machine.shared).catch(error =>
 				console.error("chopin: could not ask a connected machine for Planners -", error)
 			);
 		}
@@ -2179,7 +2193,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				fail("run-unknown", "Chopin no longer runs this document's Planner on this machine.");
 			}
 		}
-		let guest = requester !== undefined && requester !== machine.userId ? requester : undefined;
+		let guest = requester !== undefined && requester !== machineUser(machine) ? requester : undefined;
 		if (guest !== undefined) {
 			let session = await auth.sessions.forUser(guest);
 			if (!session) {
@@ -2503,7 +2517,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let user = await auth.storage.users.get(paying ?? launch.userId);
 		// A guest launch, one whose requester isn't the machine's owner, reads its repository as that
 		// requester may, with the App's reader for it, never with the owner's grant.
-		let guest = launch.userId !== machine.userId;
+		let guest = launch.userId !== machineUser(machine);
 		let requester = guest ? await auth.storage.users.get(launch.userId) : undefined;
 		if (!channel || !user || guest && !requester) return undefined;
 		if (launch.kind === "planner" && paying !== launch.userId) {
@@ -2623,10 +2637,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			fail("unavailable", "This document's Planner is moving between people on this machine.");
 		}
 		let requester = live.length
-			? live[0]!.requester ?? machine.userId
+			? live[0]!.requester ?? machineUser(machine)
 			: plannerRequester(machineId, channel);
 		if (requester === undefined) return { kind: "none" };
-		return requester === machine.userId ? { kind: "owner" } : { kind: "guest", requester };
+		return requester === machineUser(machine) ? { kind: "owner" } : { kind: "guest", requester };
 	}
 	/**
 	 * Whether Chopin still admits the person a launch is for. A sign-in of theirs here is rechecked
@@ -2716,7 +2730,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	route("GET", "/api/connector/machine", async request => {
 		compatible(request, auth.config.origin, recommended);
 		let machine = await machineRefusal(() => auth.machines.authenticate(bearer(request)));
-		let user = await auth.storage.users.get(machine.userId);
+		let owner = machineUser(machine);
+		let user = owner === undefined ? undefined : await auth.storage.users.get(owner);
 		return json({ id: machine.id, label: machine.label, login: user?.login ?? null });
 	});
 	/** `chopin unpair`: the machine revokes itself with its own token. */
@@ -2726,7 +2741,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			new Uint8Array(createHash("sha256").update(bearer(request)).digest()),
 		);
 		if (!machine) fail("machine-revoked");
-		let revoked = await revokeMachine(machine.id, machine.userId);
+		let owner = machineUser(machine);
+		let revoked = owner === undefined
+			? await auth.machines.revokePool(machine.id).catch((error: unknown) => {
+				if (error instanceof MachineCutoffError) return error;
+				throw error;
+			})
+			: await revokeMachine(machine.id, owner);
 		await disconnectMachine(machine.id);
 		if (revoked instanceof MachineCutoffError) {
 			return cutoffIncomplete(revoked, "run `chopin unpair` again");
@@ -3027,7 +3048,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	function ownerRepositories(machine: StoredMachine) {
 		return pushableRepositories(
-			`owner:${machine.userId}`,
+			`owner:${connectionOwner(machine)}`,
 			SHARED_REACH_MS,
 			() => machineCaller(machine),
 		);
@@ -3141,7 +3162,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					reauthorize: !!machine.reauthorizeAt,
 					store: machineStore(stores?.get(machine.id), connections.machine(machine.id)),
 					resources: resourcesShown(machine),
-					work: await workOn(machine.id, machine.userId),
+					work: await workOn(machine.id, machineUser(machine)),
 				}))),
 				...await Promise.all(teammates.map(async ({ machine, repositories }) => ({
 					...await teammateFacts(machine),
@@ -3159,9 +3180,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * What runs on one of its owner's machines, and for whom, as only its owner sees it: the builds
 	 * holding its slots or waiting for one (with their place in line), the investigations bound to
 	 * it, and the documents whose Planner it runs, each for whom its credentials say. A teammate's
-	 * document is named only while the owner can push to its repository, as GitHub last said.
+	 * document is named only while the owner can push to its repository, as GitHub last said; on a
+	 * pool machine, which no person owns, none is.
 	 */
-	async function workOn(machineId: string, owner: string): Promise<MachineWork[]> {
+	async function workOn(machineId: string, owner?: string): Promise<MachineWork[]> {
 		let found: Array<
 			Omit<MachineWork, "login" | "document"> & { user?: string; documentId: string }
 		> = [];
@@ -3208,11 +3230,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			let channel = await auth.storage.channels.get(documentId);
 			if (!channel) continue;
 			let person = user ? await auth.storage.users.get(user) : undefined;
-			let named = user === owner || await ownerReaches(machineId, {
+			let named = owner !== undefined && (user === owner || await ownerReaches(machineId, {
 				id: channel.repositoryId,
 				owner: channel.repositoryOwner,
 				name: channel.repositoryName,
-			});
+			}));
 			shown.push({
 				...work,
 				login: person?.login ?? null,
@@ -4568,7 +4590,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		): Promise<T | undefined> => {
 			let machine = await auth.storage.machines.get(machineId);
 			if (!machine) return undefined;
-			if (machine.userId === requester) return auth.machines.use(machine, operation);
+			if (machineUser(machine) === requester) return auth.machines.use(machine, operation);
 			return options.app && withRepositoryReader(options.app, owner, name, operation);
 		},
 		/** The caller a launch's MCP token names at `/mcp`, while the launch lasts. */

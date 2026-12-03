@@ -1,6 +1,7 @@
 import type { ResourceLimits, ResourcesReport } from "@chopin/protocol/connector";
 import { conflict, missing } from "../errors";
 
+import { machineUser } from "../model";
 import type {
 	CreateMachine,
 	Lease,
@@ -36,7 +37,10 @@ export class MemoryMachineStore implements MachineStore {
 		private revoked: () => void,
 	) {}
 	async create(input: CreateMachine) {
-		if (!this.userExists(input.userId)) throw missing(`user ${input.userId} does not exist`);
+		let userId = machineUser(input);
+		if (userId !== undefined && !this.userExists(userId)) {
+			throw missing(`user ${userId} does not exist`);
+		}
 		if (this.#machines.has(input.id) || this.#tokens.has(hex(input.tokenHash))) {
 			throw conflict(`machine ${input.id} already exists`);
 		}
@@ -61,7 +65,7 @@ export class MemoryMachineStore implements MachineStore {
 	}
 	async list(userId: string) {
 		return [...this.#machines.values()]
-			.filter(value => value.userId === userId && !value.revokedAt)
+			.filter(value => machineUser(value) === userId && !value.revokedAt)
 			.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
 			.map(copy);
 	}
@@ -97,7 +101,7 @@ export class MemoryMachineStore implements MachineStore {
 	}
 	async rename(id: string, userId: string, label: string) {
 		let found = this.#machines.get(id);
-		if (!found || found.userId !== userId || found.revokedAt) return false;
+		if (!found || machineUser(found) !== userId || found.revokedAt) return false;
 		found.label = label;
 		return true;
 	}
@@ -109,7 +113,7 @@ export class MemoryMachineStore implements MachineStore {
 	}
 	async limitResources(id: string, userId: string, limits: ResourceLimits) {
 		let found = this.#machines.get(id);
-		if (!found || found.userId !== userId || found.revokedAt) return false;
+		if (!found || machineUser(found) !== userId || found.revokedAt) return false;
 		if (!Object.keys(limits).length) delete found.resourceLimits;
 		else found.resourceLimits = structuredClone(limits);
 		return true;
@@ -122,7 +126,7 @@ export class MemoryMachineStore implements MachineStore {
 	}
 	async share(id: string, userId: string, shared: boolean) {
 		let found = this.#machines.get(id);
-		if (!found || found.userId !== userId || found.revokedAt) return false;
+		if (!found || machineUser(found) !== userId || found.revokedAt) return false;
 		if (shared) found.shared = true;
 		else {
 			delete found.shared;
@@ -130,10 +134,26 @@ export class MemoryMachineStore implements MachineStore {
 		}
 		return true;
 	}
+	async pool() {
+		return [...this.#machines.values()]
+			.filter(value => value.owner.kind === "pool" && !value.revokedAt)
+			.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+			.map(copy);
+	}
 	async revoke(lease: Lease, id: string, userId: string, now: Date) {
 		this.assertLease(lease);
 		let found = this.#machines.get(id);
-		if (!found || found.userId !== userId || found.revokedAt) return false;
+		if (!found || machineUser(found) !== userId || found.revokedAt) return false;
+		return this.#revoke(found, now);
+	}
+	async revokePool(lease: Lease, id: string, now: Date) {
+		this.assertLease(lease);
+		let found = this.#machines.get(id);
+		if (!found || found.owner.kind !== "pool" || found.revokedAt) return false;
+		return this.#revoke(found, now);
+	}
+	#revoke(found: StoredMachine, now: Date) {
+		let id = found.id;
 		delete found.credentials;
 		found.revokedAt = new Date(now);
 		for (let [key, choice] of this.#choices) if (choice.machineId === id) this.#choices.delete(key);
@@ -170,7 +190,7 @@ export class MemoryMachineStore implements MachineStore {
 			return;
 		}
 		let found = this.#machines.get(choice.machineId);
-		if (!found || found.revokedAt || found.userId !== choice.userId && !found.shared) {
+		if (!found || found.revokedAt || machineUser(found) !== choice.userId && !found.shared) {
 			throw missing(`machine ${choice.machineId} is not the person's`);
 		}
 		if (!this.channelExists(choice.channelId)) {
@@ -191,7 +211,7 @@ export class MemoryMachineStore implements MachineStore {
 			return;
 		}
 		let found = this.#machines.get(favorite.machineId);
-		if (!found || found.revokedAt || found.userId !== favorite.userId && !found.shared) {
+		if (!found || found.revokedAt || machineUser(found) !== favorite.userId && !found.shared) {
 			throw missing(`machine ${favorite.machineId} is not the person's`);
 		}
 		this.#favorites.set(favorite.userId, favorite.machineId);

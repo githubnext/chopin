@@ -6,6 +6,7 @@ import {
 
 import { ownOrigin } from "../auth/config";
 import { StorageError } from "../storage/errors";
+import { machineUser } from "../storage/model";
 import { AiCredentialError } from "./credentials";
 
 import type {
@@ -83,7 +84,7 @@ export function githubSignIn(auth: HostedAuth) {
 	): Promise<string | undefined> => {
 		if (launch.machineId && auth.machines.durable) {
 			let machine = await auth.storage.machines.get(launch.machineId);
-			if (machine && !machine.revokedAt && machine.userId === launch.userId) {
+			if (machine && !machine.revokedAt && machineUser(machine) === launch.userId) {
 				let access = await auth.machines.access(machine).catch(() => undefined);
 				if (access) return access.token;
 			}

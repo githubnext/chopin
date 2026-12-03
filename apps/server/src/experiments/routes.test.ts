@@ -35,6 +35,7 @@ import { credentialDigest } from "./mcp-token";
 import { PROVIDER_SECRETS, providerWordsWithSecrets } from "../chat/provider-secrets.test-fixtures";
 import { Connections } from "./connections";
 import { testLease } from "../storage/contract-support";
+import { machineUser } from "../storage/model";
 import type { ImplementationConnector } from "../tasks/connector";
 import type { AiCredentials, AiLaunch, AiLaunchGrants, SessionLaunch } from "../ai/credentials";
 import { AI_ACCOUNT_UNCHECKED_RUN, NO_AI_ACCOUNT_RUN } from "@chopin/protocol/ai-credentials";
@@ -3021,7 +3022,7 @@ test("a machine Chopin revokes by itself has every GitHub token it was handed re
 	expect(handed.every(Boolean)).toBe(true);
 	// As when its owner is no longer admitted: no request of theirs disconnects it.
 	let machine = await storage.machines.get(connection.machine);
-	await auth.machines.revoke(connection.machine, machine!.userId);
+	await auth.machines.revoke(connection.machine, machineUser(machine!)!);
 	expect(await revokedSoon(revoked, handed)).toEqual([...handed].sort());
 });
 

@@ -268,12 +268,23 @@ export type MachineCredentials = {
 };
 
 /**
- * A local agent paired once by its owner. Storage holds a hash of its bearer token, never the
- * token, and its GitHub credentials only as ciphertext.
+ * Who a machine belongs to: the person who paired it, or the server, for a pool machine an operator
+ * paired, which every admitted person may use and nobody owns.
+ */
+export type MachineOwner = { kind: "user"; userId: string } | { kind: "pool" };
+
+/** The person a machine belongs to; none for a pool machine, which nobody owns. */
+export function machineUser(machine: { owner: MachineOwner }): string | undefined {
+	return machine.owner.kind === "user" ? machine.owner.userId : undefined;
+}
+
+/**
+ * A local agent paired once by its owner, or a pool machine. Storage holds a hash of its bearer
+ * token, never the token, and its GitHub credentials only as ciphertext; a pool machine has none.
  */
 export type StoredMachine = {
 	id: string;
-	userId: string;
+	owner: MachineOwner;
 	label: string;
 	repositories: MachineRepository[];
 	autoRun: boolean;
@@ -310,6 +321,33 @@ export type CreateMachine = Omit<
 	StoredMachine,
 	"reauthorizeAt" | "revokedAt" | "vmProblem" | "resourceLimits" | "resourceReport"
 >;
+/**
+ * A one-time key an operator minted to pair one pool machine under `label`, kept only as its
+ * SHA-256 digest: spent by the pairing it lets through, and dead once expired or replaced.
+ */
+export type PoolPairingKey = {
+	id: string;
+	digest: Uint8Array;
+	label: string;
+	createdBy: string;
+	createdAt: Date;
+	expiresAt: Date;
+	usedAt?: Date;
+	/** The pool machine it paired. */
+	machineId?: string;
+};
+/** A token that reads the pool's status and nothing else, kept only as its SHA-256 digest. */
+export type PoolStatusToken = {
+	id: string;
+	digest: Uint8Array;
+	name: string;
+	createdBy: string;
+	createdAt: Date;
+	revokedAt?: Date;
+};
+/** An operator's caps for one person on machines that aren't theirs, in place of the server's. */
+export type PoolCaps = { userId: string; planners: number; runs: number };
+
 /** What a connector said a machine lacks to run agents in microVMs, in its own words. */
 export type MachineVmProblem = { reason: string; fix?: string };
 

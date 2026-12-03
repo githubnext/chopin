@@ -72,6 +72,9 @@ import type {
 	PlannerCredential,
 	PlannerLinkHold,
 	PlannerModelChoice,
+	PoolCaps,
+	PoolPairingKey,
+	PoolStatusToken,
 	PublishChannelDescription,
 	PublishChannelDescriptionResult,
 	PublishInitialResearchReport,
@@ -160,6 +163,8 @@ export interface MachineStore {
 	list(userId: string): Promise<StoredMachine[]>;
 	/** Every unrevoked machine its owner shares with teammates, most recently paired first. */
 	shared(): Promise<StoredMachine[]>;
+	/** Every unrevoked pool machine, most recently paired first. */
+	pool(): Promise<StoredMachine[]>;
 	seen(id: string, now: Date): Promise<void>;
 	rotate(id: string, expectedRevision: number, credentials: MachineCredentials): Promise<boolean>;
 	/** Drop credentials GitHub refused at `expectedRevision`; the owner must pair again. */
@@ -170,6 +175,11 @@ export interface MachineStore {
 	 * in the same transaction: a process that no longer holds it is refused with a conflict.
 	 */
 	revoke(lease: Lease, id: string, userId: string, now: Date): Promise<boolean>;
+	/**
+	 * True only for the call that revoked a live pool machine, as an operator does; written under
+	 * `lease`, as `revoke` is. Nobody's own `revoke` reaches a pool machine.
+	 */
+	revokePool(lease: Lease, id: string, now: Date): Promise<boolean>;
 	/** Rename the owner's live machine; false for anyone else's, or a revoked one. */
 	rename(id: string, userId: string, label: string): Promise<boolean>;
 	/**
@@ -212,6 +222,36 @@ export interface MachineStore {
 		favorite: Omit<MachineFavorite, "machineId"> & { machineId?: string },
 		now: Date,
 	): Promise<void>;
+}
+
+/** What operators keep for the pool: pairing keys, status tokens and per-person caps. */
+export interface PoolStore {
+	/**
+	 * Keep a new pairing key, written under `lease`. Any unused key minted for the same label goes:
+	 * only the newest pairs.
+	 */
+	mintPairingKey(lease: Lease, key: Omit<PoolPairingKey, "usedAt" | "machineId">): Promise<void>;
+	/**
+	 * Spend the key with this digest, written under `lease`: its id only for the call that found it
+	 * unused, unexpired at `now` and minted for `label`, so of two pairings at once one gets through.
+	 */
+	spendPairingKey(
+		lease: Lease,
+		digest: Uint8Array,
+		label: string,
+		now: Date,
+	): Promise<string | undefined>;
+	/** Record the pool machine a spent key paired. */
+	pairedWith(keyId: string, machineId: string): Promise<void>;
+	createStatusToken(token: Omit<PoolStatusToken, "revokedAt">): Promise<void>;
+	/** True only for the call that revoked a live token. */
+	revokeStatusToken(id: string, now: Date): Promise<boolean>;
+	/** The live token with this digest. */
+	statusToken(digest: Uint8Array): Promise<PoolStatusToken | undefined>;
+	/** Every person's caps an operator set. */
+	caps(): Promise<PoolCaps[]>;
+	/** Set one person's caps, replacing what was set. */
+	setCaps(caps: PoolCaps): Promise<void>;
 }
 
 export interface ImageStore {
@@ -905,6 +945,7 @@ export interface StorageAdapter {
 	readonly decisionInbox: DecisionInboxStore;
 	readonly versions: DocumentVersionStore;
 	readonly machines: MachineStore;
+	readonly pool: PoolStore;
 	readonly plannerHolds: PlannerLinkHoldStore;
 	readonly plannerModelChoices: PlannerModelChoiceStore;
 	readonly plannerCatalogs: PlannerCatalogStore;

@@ -1,6 +1,7 @@
 import type { SQL, TransactionSQL } from "bun";
 import type { ResourceLimits, ResourcesReport } from "@chopin/protocol/connector";
 import { conflict, missing } from "../errors";
+import { machineUser } from "../model";
 import type {
 	CreateMachine,
 	Lease,
@@ -15,7 +16,8 @@ import type { MachineStore } from "../port";
 
 type MachineRow = {
 	id: string;
-	userId: string;
+	kind: "user" | "pool";
+	userId: string | null;
 	label: string;
 	repositories: MachineRepository[] | string;
 	autoRun: boolean;
@@ -32,7 +34,7 @@ type MachineRow = {
 	resourceReport: ResourcesReport | string | null;
 };
 
-const COLUMNS = `id, user_id AS "userId", label, repositories, auto_run AS "autoRun", shared,
+const COLUMNS = `id, kind, user_id AS "userId", label, repositories, auto_run AS "autoRun", shared,
 	token_hash AS "tokenHash", credential_ciphertext AS ciphertext, credential_revision AS revision,
 	created_at AS "createdAt", last_seen_at AS "lastSeenAt", reauthorize_at AS "reauthorizeAt",
 	revoked_at AS "revokedAt", vm_problem AS "vmProblem", resource_limits AS "resourceLimits",
@@ -46,7 +48,9 @@ function parsed<T>(value: T | string): T {
 function machine(row: MachineRow): StoredMachine {
 	return {
 		id: row.id,
-		userId: row.userId,
+		owner: row.kind === "pool" || row.userId === null
+			? { kind: "pool" }
+			: { kind: "user", userId: row.userId },
 		label: row.label,
 		repositories: typeof row.repositories === "string"
 			? JSON.parse(row.repositories)
@@ -84,10 +88,10 @@ export class PostgresMachineStore implements MachineStore {
 		return this.run("pair machine", async () => {
 			await this.sql`
 				INSERT INTO machines (
-					id, user_id, label, repositories, auto_run, shared, token_hash, credential_ciphertext,
-					credential_revision, created_at, last_seen_at
+					id, kind, user_id, label, repositories, auto_run, shared, token_hash,
+					credential_ciphertext, credential_revision, created_at, last_seen_at
 				) VALUES (
-					${input.id}, ${input.userId}, ${input.label}, ${
+					${input.id}, ${input.owner.kind}, ${machineUser(input) ?? null}, ${input.label}, ${
 				JSON.stringify(input.repositories)
 			}::text::jsonb,
 					${input.autoRun}, ${input.shared ?? false}, ${input.tokenHash}, ${
@@ -119,6 +123,16 @@ export class PostgresMachineStore implements MachineStore {
 			let rows = await this.sql<MachineRow[]>`
 				SELECT ${this.sql.unsafe(COLUMNS)} FROM machines
 				WHERE user_id = ${userId} AND revoked_at IS NULL
+				ORDER BY created_at DESC, id
+			`;
+			return rows.map(machine);
+		});
+	}
+	pool() {
+		return this.run("list pool machines", async () => {
+			let rows = await this.sql<MachineRow[]>`
+				SELECT ${this.sql.unsafe(COLUMNS)} FROM machines
+				WHERE kind = 'pool' AND revoked_at IS NULL
 				ORDER BY created_at DESC, id
 			`;
 			return rows.map(machine);
@@ -205,13 +219,24 @@ export class PostgresMachineStore implements MachineStore {
 		});
 	}
 	revoke(lease: Lease, id: string, userId: string, now: Date) {
+		return this.#revoke(lease, id, now, userId);
+	}
+	revokePool(lease: Lease, id: string, now: Date) {
+		return this.#revoke(lease, id, now, null);
+	}
+	/**
+	 * Revoke a live machine of `userId`'s, or a pool machine for null, with its choices and
+	 * favorites, under `lease`.
+	 */
+	#revoke(lease: Lease, id: string, now: Date, userId: string | null) {
 		return this.run("revoke machine", () =>
 			this.sql.begin(async transaction => {
 				await this.fence(transaction, lease);
 				let updated = await transaction<{ id: string }[]>`
 					UPDATE machines
 					SET credential_ciphertext = NULL, credential_revision = NULL, revoked_at = ${now}
-					WHERE id = ${id} AND user_id = ${userId} AND revoked_at IS NULL
+					WHERE id = ${id} AND revoked_at IS NULL AND kind = ${userId === null ? "pool" : "user"}
+						AND user_id IS NOT DISTINCT FROM ${userId}
 					RETURNING id
 				`;
 				if (updated.length) {

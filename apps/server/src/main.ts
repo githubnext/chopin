@@ -225,6 +225,7 @@ import {
 import { OpenSockets } from "./socket/open-sockets";
 import { SessionSockets } from "./socket/session-sockets";
 import { StorageError } from "./storage/errors";
+import { machineUser } from "./storage/model";
 import { createStorage } from "./storage/registry";
 import { WriterLease } from "./storage/writer-lease";
 import {
@@ -1629,7 +1630,8 @@ async function plannerAiReady(channelId: string): Promise<void> {
 		let starting = await experiments?.plannerStarting(channelId);
 		if (!starting || !aiCredentials) return;
 		let machine = await storage.machines.get(starting.machineId);
-		if (machine && !machine.revokedAt) await aiCredentials.available(machine.userId, machine.id);
+		let owner = machine && !machine.revokedAt ? machineUser(machine) : undefined;
+		if (owner !== undefined) await aiCredentials.available(owner, machine!.id);
 	} catch {
 		// Nothing is kept from a question that failed; the launch asks again.
 	}
