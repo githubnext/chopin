@@ -1,7 +1,13 @@
 import { z } from "zod";
 import type { ClassifiedReason } from "@chopin/protocol/agent-failure";
 import { classifyIncoming } from "../incoming-reasons";
-import { APP_TOKEN_PROTOCOL, RESUME_PROTOCOL, serves } from "../experiments/connections";
+import {
+	APP_TOKEN_PROTOCOL,
+	POOL_OWNER,
+	RESUME_PROTOCOL,
+	serves,
+} from "../experiments/connections";
+import { POOL_CHOICE } from "@chopin/protocol/connector";
 import type { Connection, Connections, DurableRun, Grant } from "../experiments/connections";
 import { ExperimentError } from "@chopin/experiment";
 import { fail } from "../experiments/service";
@@ -14,6 +20,7 @@ import type { Chat as Wire } from "@chopin/protocol";
 import { claimImplementation, reportImplementationLifecycle } from "./plan-graphs";
 import {
 	pickBuild,
+	placeBuild,
 	readRebuild,
 	rebindBuild,
 	rebuildReportSchema,
@@ -30,13 +37,14 @@ import {
 	ARCHIVED,
 	DISCONNECTED,
 	MACHINE_GONE,
+	MACHINE_LOST,
 	REBUILD_UNREPORTED,
 	RESTARTED,
 	UNRESPONSIVE,
 	WITHDRAWN,
 } from "./build-reasons";
 
-export { ARCHIVED, DISCONNECTED, MACHINE_GONE, RESTARTED, UNRESPONSIVE, WITHDRAWN };
+export { ARCHIVED, DISCONNECTED, MACHINE_GONE, MACHINE_LOST, RESTARTED, UNRESPONSIVE, WITHDRAWN };
 export const RESUMING =
 	"Chopin restarted and is waiting for this machine's connector to come back. Retry in a few seconds.";
 /**
@@ -225,6 +233,16 @@ export function implementationConnector(
 		 * accounts offer them. Undefined where nobody chose.
 		 */
 		modelChoice?: (id: string) => Promise<Wire.ModelChoice | undefined>;
+		/**
+		 * The pool's line, which a build asked for on the pool waits in (`connectionId` is
+		 * `POOL_CHOICE` until a pool machine admits it), told of each such build the sweep finds:
+		 * one that waits, or one bound to the pool machine that runs it, so a restart builds the line
+		 * back.
+		 */
+		pool?: {
+			waiting(build: BuildRequest, documentId: string): Promise<void>;
+			running(build: BuildRequest, documentId: string): Promise<void>;
+		};
 	} = {},
 ) {
 	let mayTake = options.mayTake
@@ -475,6 +493,13 @@ export function implementationConnector(
 				await withdraw(plan, build);
 				return;
 			}
+			// One that waits in the pool's line keeps its place there until a pool machine admits it.
+			if (build.state === "queued" && build.connectionId === POOL_CHOICE) {
+				await renewQueued(plan, build.id);
+				await options.pool?.waiting(build, id);
+				return;
+			}
+			if (build.machineOwner === POOL_OWNER) await options.pool?.running(build, id);
 			if (build.state === "queued") {
 				let newest = build.machineId ? connections.newest(build.machineId) : undefined;
 				if (!connected || newest && newest.id !== build.connectionId) {
@@ -670,6 +695,68 @@ export function implementationConnector(
 		 * build of it ends at once, and its slot with it: those that waited for it, and those it was
 		 * running, whatever their connection was doing, as one a blip had ended.
 		 */
+		/**
+		 * A pool machine admitted the pool's build of a document: it moves from the pool to the
+		 * machine's connection and takes its place in the machine's line. False when the build no
+		 * longer waits in the pool.
+		 */
+		async placePool(documentId: string, buildId: string, connection: Connection) {
+			if (!await documentExists(documentId)) return false;
+			return withPlan(documentId, async plan => {
+				let build = plan.builds.at(-1);
+				if (build?.id !== buildId) return false;
+				let to = { connectionId: connection.id, machineId: connection.machineId };
+				if (!await placeBuild(plan, buildId, POOL_CHOICE, to)) return false;
+				tracked.add(documentId);
+				bound.set(documentId, connection.machineId);
+				await connections.admitting(connection.machineId, async () => {
+					connections.take(
+						connection.id,
+						documentId,
+						Date.parse(build.createdAt),
+						false,
+						build.user,
+					);
+				});
+				connections.wakeMachine(connection.machineId);
+				return true;
+			});
+		},
+		/** A document's build `buildId`, while it is the latest and still queued or running. */
+		async poolBuild(documentId: string, buildId: string) {
+			if (!await documentExists(documentId).catch(() => false)) return undefined;
+			return withPlan(documentId, async plan => {
+				let build = plan.builds.at(-1);
+				return build?.id === buildId && ACTIVE.has(build.state)
+					? structuredClone(build)
+					: undefined;
+			});
+		},
+		/**
+		 * The pool machine running a document's build `buildId` was lost: one it hadn't claimed goes
+		 * back to the pool's line (`requeued`); one it was running ends saying so (`reported`).
+		 */
+		async lostPool(documentId: string, buildId: string, machineId: string) {
+			if (!await documentExists(documentId).catch(() => false)) return undefined;
+			return withPlan(documentId, async plan => {
+				let build = plan.builds.at(-1);
+				if (build?.id !== buildId || !ACTIVE.has(build.state) || build.machineId !== machineId) {
+					return undefined;
+				}
+				connections.release(documentId, machineId);
+				bound.delete(documentId);
+				if (
+					build.state === "queued"
+					&& await placeBuild(plan, buildId, build.connectionId, { connectionId: POOL_CHOICE })
+				) return "requeued" as const;
+				await reportBuild(plan, runner(build), build.connectionId, build.id, {
+					state: "failed",
+					error: MACHINE_LOST,
+				});
+				forget(documentId);
+				return "reported" as const;
+			});
+		},
 		async revoked(machineId: string) {
 			let ids = new Set([...(await buildsOn(machineId)).map(row => row.id), ...tracked]);
 			for (let id of ids) {

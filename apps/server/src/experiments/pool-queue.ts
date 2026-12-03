@@ -1,0 +1,210 @@
+import { DEFAULT_CAPS, fairOrder, Turns, under } from "./fair-share";
+import { lacking } from "./needs";
+import type { Caps, Turn } from "./fair-share";
+
+/** A Planner, or a build, rebuild or investigation (a run), waiting for a pool machine or on one. */
+export type PoolItem = {
+	/** A run's id, or `planner:<documentId>` for a document's Planner. */
+	id: string;
+	kind: "planner" | "run";
+	/** Whom it runs for. */
+	userId: string;
+	documentId: string;
+	repositoryId: string;
+	/** When it was asked for, in milliseconds. */
+	at: number;
+	/** The capability labels a machine must have to take it, the pool's default OS included. */
+	needs: string[];
+	/** The pool machine holding this Planner's disk, if one does. */
+	affinity?: string;
+	/** It runs alone on its machine, as an investigation does. */
+	alone?: true;
+};
+
+export type PoolMachines = {
+	/** Whether a pool machine has room for `item` beside `admitted` already there. */
+	room(machineId: string, item: PoolItem, admitted: readonly PoolItem[]): boolean;
+	/** Whether a pool machine is connected, takes guest launches and isn't draining. */
+	live(machineId: string): boolean;
+	/** The capability labels a pool machine has. */
+	capabilities(machineId: string): readonly string[] | undefined;
+};
+
+/** The id of a document's Planner as a pool item. */
+export function plannerItem(documentId: string) {
+	return `planner:${documentId}`;
+}
+
+/**
+ * Every pool machine's work in one line, which the server keeps in memory and rebuilds as it
+ * starts from what it stored. An item is bound to a machine only once that machine admits it. Each
+ * kind is served in turn by person, the one served longest ago first, each while they run fewer of
+ * that kind than their cap, and each person's own items oldest first: a newer one never takes their
+ * cap while their older one waits for a machine that can serve it. A machine admits only what fits
+ * the room it reports and has every capability the item needs, and leaves a Planner whose disk
+ * another live machine with room holds for that machine.
+ */
+export class PoolQueue {
+	#waiting: PoolItem[] = [];
+	/** Each admitted item, its machine, and the turn admitting it gave its person, if it took one. */
+	#admitted = new Map<string, { item: PoolItem; machineId: string; turn?: Turn }>();
+	#turns = { planner: new Turns(), run: new Turns() };
+
+	constructor(
+		private machines: PoolMachines,
+		/** The caps of one person: the operator's for them, else the server's. */
+		private caps: (userId: string) => Caps = () => DEFAULT_CAPS,
+	) {}
+
+	/**
+	 * Put an item in line by when it was asked for, after those asked for at the same time: one
+	 * asked for again, such as one whose machine was lost, goes ahead of everything asked for after
+	 * it. Nothing changes for an item already in line or admitted.
+	 */
+	enqueue(item: PoolItem): { position: number | undefined } {
+		if (!this.#admitted.has(item.id) && !this.#waiting.some(value => value.id === item.id)) {
+			let after = this.#waiting.findIndex(value => value.at > item.at);
+			if (after < 0) this.#waiting.push(item);
+			else this.#waiting.splice(after, 0, item);
+		}
+		return { position: this.position(item.id) };
+	}
+
+	/**
+	 * Bind an item to the pool machine it already runs on, as a starting server finds it there: it
+	 * counts against its person's cap and the machine's room, and takes no turn.
+	 */
+	adopt(item: PoolItem, machineId: string) {
+		this.#waiting = this.#waiting.filter(value => value.id !== item.id);
+		if (this.#admitted.get(item.id)?.machineId === machineId) return;
+		this.#admitted.set(item.id, { item, machineId });
+	}
+
+	/** An item that waits leaves the line, and one admitted gives back its room. */
+	cancel(id: string) {
+		this.#waiting = this.#waiting.filter(value => value.id !== id);
+		this.#admitted.delete(id);
+	}
+
+	/** A launch ended: its person's cap and its machine's room are free again. */
+	release(id: string) {
+		this.cancel(id);
+	}
+
+	/** Where a waiting item stands among the items of its kind, from 1; none once admitted. */
+	position(id: string): number | undefined {
+		let item = this.#waiting.find(value => value.id === id);
+		if (!item) return undefined;
+		return this.#order(item.kind).indexOf(item) + 1;
+	}
+
+	/** The pool machine an item was admitted to, if it was. */
+	machineOf(id: string): string | undefined {
+		return this.#admitted.get(id)?.machineId;
+	}
+
+	/** The items admitted to a pool machine and not yet released, in the order they were. */
+	admittedTo(machineId: string): PoolItem[] {
+		return [...this.#admitted.values()].filter(value => value.machineId === machineId)
+			.map(value => value.item);
+	}
+
+	/** Every item admitted and not yet released. */
+	admitted(): PoolItem[] {
+		return [...this.#admitted.values()].map(value => value.item);
+	}
+
+	/** The items that wait, in the order they were asked for. */
+	waiting(): PoolItem[] {
+		return [...this.#waiting];
+	}
+
+	/** How many items of `kind` a person runs on the pool. */
+	running(userId: string, kind: PoolItem["kind"]) {
+		return [...this.#admitted.values()].filter(value =>
+			value.item.userId === userId && value.item.kind === kind
+		).length;
+	}
+
+	/**
+	 * The next item `machineId` can take now, admitted to it, or none: of each kind, in turn by
+	 * person, the oldest item of the first person under their cap whose oldest item this machine can
+	 * take (it has room and every capability the item needs, and no other live machine with room
+	 * holds its Planner's disk); and of those the one asked for first.
+	 */
+	admit(machineId: string): PoolItem | undefined {
+		if (!this.machines.live(machineId)) return undefined;
+		let here = this.admittedTo(machineId);
+		let has = this.machines.capabilities(machineId);
+		let candidates = (["planner", "run"] as const).flatMap(kind => {
+			let seen = new Set<string>();
+			let found = this.#order(kind).find(item => {
+				// Each person's oldest item only: their newer ones wait behind it.
+				if (seen.has(item.userId)) return false;
+				seen.add(item.userId);
+				let cap = kind === "planner"
+					? this.caps(item.userId).planners
+					: this.caps(item.userId).runs;
+				return under(cap, this.running(item.userId, kind)) && !lacking(has, item.needs).length
+					&& this.machines.room(machineId, item, here) && !this.#elsewhere(item, machineId);
+			});
+			return found ? [found] : [];
+		});
+		let next = candidates.reduce<PoolItem | undefined>(
+			(first, item) => !first || item.at < first.at ? item : first,
+			undefined,
+		);
+		if (!next) return undefined;
+		this.#waiting = this.#waiting.filter(value => value !== next);
+		this.#admitted.set(next.id, {
+			item: next,
+			machineId,
+			turn: this.#turns[next.kind].served(next.userId),
+		});
+		return next;
+	}
+
+	/**
+	 * A pool machine is gone (its connection expired, or it was revoked): every item admitted there
+	 * and not released leaves it, with the turn it took, for the caller to put back in line, where
+	 * it goes ahead of what was asked for after it, or to report.
+	 */
+	machineLost(machineId: string): PoolItem[] {
+		let lost = [...this.#admitted.values()].filter(value => value.machineId === machineId);
+		for (let { item, turn } of lost) {
+			this.#admitted.delete(item.id);
+			if (turn) this.#turns[item.kind].undo(item.userId, turn);
+		}
+		return lost.map(value => value.item);
+	}
+
+	/**
+	 * An admitted item goes back in line at its place, with its turn, as when its machine said it
+	 * had no room for it after all.
+	 */
+	requeue(id: string) {
+		let admitted = this.#admitted.get(id);
+		if (!admitted) return;
+		this.#admitted.delete(id);
+		if (admitted.turn) this.#turns[admitted.item.kind].undo(admitted.item.userId, admitted.turn);
+		this.enqueue(admitted.item);
+	}
+
+	#order(kind: PoolItem["kind"]) {
+		let turns = this.#turns[kind];
+		return fairOrder(
+			this.#waiting.filter(item => item.kind === kind),
+			undefined,
+			user => turns.last(user),
+			item => item.userId,
+		);
+	}
+
+	/** A Planner whose disk is on another live machine with room for it waits for that machine. */
+	#elsewhere(item: PoolItem, machineId: string) {
+		let other = item.affinity;
+		return !!other && other !== machineId && this.machines.live(other)
+			&& !lacking(this.machines.capabilities(other), item.needs).length
+			&& this.machines.room(other, item, this.admittedTo(other));
+	}
+}

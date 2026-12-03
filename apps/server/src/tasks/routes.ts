@@ -1,11 +1,12 @@
 import { STOPPED_IN_CHOPIN } from "./build-reasons";
 import { documentPath } from "@chopin/protocol/document-url";
+import { POOL_CHOICE } from "@chopin/protocol/connector";
 import { z } from "zod";
 import { liveSnapshot, reportBuild, requestBuild, runner } from "./builds";
 import { implementationLifecycle } from "./lifecycle";
 import { applyPlanState, planningReadiness, reportImplementationLifecycle } from "./plan-graphs";
 import { PLAN_STATE_BUILDING, PLAN_STATE_REASON_MAX, planStateView } from "./plan-state";
-import { createBuildStarter, MachineRefused } from "./start-build";
+import { createBuildStarter, MachineRefused, POOL_LABEL } from "./start-build";
 import type { DraftBuildStarter } from "./start-build";
 import { drain, exclusive } from "../plan/service";
 import { GitHubError } from "../github/client";
@@ -83,6 +84,13 @@ type Options = {
 	planStateChecking?: (channelId: string, revision: number) => boolean;
 	/** A member marked the plan draft or ready: Chat says so. */
 	planStateMarked?: (channelId: string, state: PlanState, about: PlanStateMarked) => void;
+	/** The pool's line, which a build asked for on the pool waits in. */
+	pool?: {
+		asked(build: BuildRequest, documentId: string): Promise<number | undefined>;
+		waiting(build: BuildRequest, documentId: string): Promise<void>;
+		running(build: BuildRequest, documentId: string): Promise<void>;
+		position(id: string): number | undefined;
+	};
 };
 let planStateSchema = z.object({
 	state: z.enum(["draft", "ready"]),
@@ -196,6 +204,7 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 				);
 			},
 			pullRequestStates: (build, urls) => pullRequestStates(auth, build, urls, options.launchRead),
+			...options.pool ? { pool: options.pool } : {},
 			archived: async id => !!(await auth.storage.channels.get(id))?.archivedAt,
 			modelChoice: async id => {
 				let stored = await auth.storage.plannerModelChoices.get(id);
@@ -219,6 +228,7 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 		sourceFor: options.sourceFor,
 		draftBuild: options.draftBuild,
 		refusedNotice: options.refusedNotice,
+		...options.pool ? { pool: options.pool } : {},
 	});
 	let safe = (handler: RouteHandler): RouteHandler => async (request, url, params) => {
 		try {
@@ -257,10 +267,17 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 			let localAgent = options.connections.list(channel.repositoryId, session.user.id).length > 0
 				|| options.connections.chosenShared(channel.repositoryId, session.user.id, id).length > 0
 				|| options.connections.favoriteShared(channel.repositoryId, session.user.id, id).length
-					> 0;
+					> 0
+				// A connected pool machine takes the build of someone with no machine of their own.
+				|| !!options.pool && options.connections.pooled().length > 0;
 			// Read before the plan lock; the experiment store has its own.
 			let queued = await options.withPlan(id, async plan => plan.builds.at(-1));
-			let place = queued?.state === "queued"
+			let pooled = queued?.state === "queued" && queued.connectionId === POOL_CHOICE
+				? options.pool?.position(queued.id)
+				: undefined;
+			let place = pooled !== undefined
+				? { held: false, ahead: pooled - 1, holding: [] as string[] }
+				: queued?.state === "queued"
 				? options.connections.place(queued.connectionId, id)
 				: undefined;
 			let behind = place?.ahead !== undefined ? place : undefined;
@@ -331,6 +348,11 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 			let builder = current.snapshot.live
 				&& (await auth.storage.users.get(current.snapshot.live.user))?.login;
 			let buildMachines: Record<string, BuildMachine> = {};
+			// One waiting in the pool's line runs on the pool, on no machine yet.
+			let pooledBuild = current.snapshot.build;
+			if (pooledBuild?.connectionId === POOL_CHOICE && pooledBuild.state === "queued") {
+				buildMachines[pooledBuild.id] = { label: POOL_LABEL, service: true };
+			}
 			for (let build of current.named) {
 				let machine = await auth.storage.machines.get(build.machineId!);
 				if (!machine) continue;

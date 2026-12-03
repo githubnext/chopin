@@ -9,10 +9,10 @@ export function implementationEndpoint(room: string): string {
 export async function implementationResponse<T>(result: Response): Promise<T> {
 	let value = await result.json();
 	if (!result.ok) {
-		// A machine the person chose is offline or no longer takes their work, or their choice
-		// cannot be read: the server's sentence.
+		// A machine the person chose is offline or no longer takes their work, their choice cannot
+		// be read, or no machine has what the document needs: the server's sentence.
 		let sentence = value.error === "machine-offline" || value.error === "machine-unavailable"
-			|| value.error === "machine-choice-unavailable";
+			|| value.error === "machine-choice-unavailable" || value.error === "no-capable-machine";
 		let message = sentence && value.message ? value.message : value.error;
 		throw new ApiError(message ?? "Build is unavailable", result.status);
 	}

@@ -25,6 +25,7 @@ import { exclusive } from "../plan/service";
 import { checkoutOf, serves } from "../experiments/connections";
 
 import type { Source } from "@chopin/experiment";
+import { POOL_CHOICE } from "@chopin/protocol/connector";
 import type { BuildRequest, PlanSource } from "@chopin/protocol/implementation";
 import type { HostedRepository } from "../agent/repository";
 import type { AuthenticatedSession } from "../auth/session";
@@ -61,6 +62,7 @@ export type BuildPlanRefusalCode =
 	| "no-workspace"
 	| "machine-offline"
 	| "machine-unavailable"
+	| "no-capable-machine"
 	| "machine-choice-unavailable"
 	| "plan-source-unavailable"
 	| "planner-not-attached"
@@ -142,7 +144,17 @@ export type BuildStarterDeps = {
 	draftBuild?: DraftBuildStarter;
 	/** Says in the document's Chat why a one-click Build its draft led to didn't start. */
 	refusedNotice?: (channelId: string, text: string) => Promise<void>;
+	/**
+	 * The pool, which `takers` gives as a connection with `POOL_CHOICE` for its id: a build asked
+	 * for there waits in the pool's line until a pool machine admits it; its place in that line.
+	 */
+	pool?: {
+		asked(build: BuildRequest, documentId: string): Promise<number | undefined>;
+	};
 };
+
+/** What a build waiting for a pool machine says its machine is. */
+export const POOL_LABEL = "Chopin pool";
 
 export type ExplicitBuildInput = {
 	documentId: string;
@@ -256,7 +268,7 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 			let code = (error as { code?: unknown } | undefined)?.code;
 			if (
 				code === "machine-offline" || code === "machine-unavailable"
-				|| code === "machine-choice-unavailable"
+				|| code === "machine-choice-unavailable" || code === "no-capable-machine"
 			) {
 				let message = (error as Error).message;
 				throw new MachineRefused(code, message, code === "machine-choice-unavailable" ? 503 : 409);
@@ -273,7 +285,8 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 			if (error instanceof MachineRefused) {
 				let machineRefused = error.code === "machine-offline"
 					|| error.code === "machine-unavailable"
-					|| error.code === "machine-choice-unavailable";
+					|| error.code === "machine-choice-unavailable"
+					|| error.code === "no-capable-machine";
 				return {
 					ok: false as const,
 					code: error.code as BuildPlanRefusalCode,
@@ -327,10 +340,12 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 			commit: source.commit,
 			...(source.branch ? { branch: source.branch } : {}),
 		};
+		// On the pool it waits in the pool's line, for no machine yet.
+		let pool = connection.id === POOL_CHOICE;
 		// Under the machine's admission, so its slots, a claim, a new limit or its disconnection never
 		// cross this build taking its place.
 		return deps.connections.admitting(connection.machineId, async () => {
-			if (!deps.connections.get(connection.id)) {
+			if (!pool && !deps.connections.get(connection.id)) {
 				return {
 					ok: false as const,
 					code: "no-workspace" as BuildPlanRefusalCode,
@@ -348,7 +363,7 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 						user: userId,
 						...(connection.owner !== userId ? { machineOwner: connection.owner } : {}),
 						connectionId: connection.id,
-						machineId: connection.machineId,
+						...(pool ? {} : { machineId: connection.machineId }),
 						...(connection.about?.service ? { machineService: true as const } : {}),
 						repositoryId,
 						checkout,
@@ -359,6 +374,15 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 							? { requireBuildRequestedBy: input.requireBuildRequestedBy }
 							: {}),
 					});
+					if (pool) {
+						deps.connector.track(id);
+						let position = await deps.pool?.asked(build, id);
+						return {
+							ok: true as const,
+							build,
+							...(position ? { waiting: { position, machine: POOL_LABEL } } : {}),
+						};
+					}
 					// Watched from its commit, under the document's lock, before it takes a place: a sweep
 					// between them would forget it and leave it in line with nobody to move it.
 					deps.connector.track(id, connection.machineId);
