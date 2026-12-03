@@ -202,6 +202,9 @@ class HarnessVersionSummaryEngine {
 		}
 		let credential = execution.credential;
 		let prompt = summaryPrompt(changes);
+		// Named before anything is opened, the deadline's timer included: a payer whose models can't be
+		// listed opens nothing, and leaves nothing to reject unheard once the deadline passes.
+		let model = runModel(credential, this.#config.historyModel);
 		let abortSignal = AbortSignal.any([
 			execution.signal,
 			...(credential.signal ? [credential.signal] : []),
@@ -212,8 +215,6 @@ class HarnessVersionSummaryEngine {
 			if (abortSignal.aborted) stop();
 			else abortSignal.addEventListener("abort", stop, { once: true });
 		});
-		// Named before anything is opened: a payer whose models can't be listed opens nothing.
-		let model = runModel(credential, this.#config.historyModel);
 		let worker = await openWorkerSession(historySummaryAgent, {
 			channelId: execution.job.channelId,
 			token: () => credential.token,

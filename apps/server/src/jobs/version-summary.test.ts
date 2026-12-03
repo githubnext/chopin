@@ -173,9 +173,10 @@ describe("history summaries", () => {
 					summarize: async () => true,
 				},
 			});
-			let run = (model: (configured: string) => string) =>
+			let run = (model: (configured: string) => string, deadline = new Date(Date.now() + 60_000)) =>
 				definition.execute({
 					...execution({ generatorVersion: 1, versions: [{ id: "b", sourceHash: "hb" }] }),
+					deadline,
 					credential: {
 						kind: "active-planner",
 						token: "fixture-only",
@@ -189,12 +190,22 @@ describe("history summaries", () => {
 			expect(models).toEqual(["github-copilot/gpt-6.1-sol"]);
 			expect(artifact.model).toBe("github-copilot/gpt-6.1-sol");
 			opening.mockClear();
-			let unread = await run(() => {
-				throw new JobExecutionError("models-unread");
-			}).then(() => undefined, error => error);
-			expect(unread).toMatchObject({ progressReason: "models-unread" });
-			expect(opening).not.toHaveBeenCalled();
-			expect(models).toHaveLength(1);
+			// Nor anything that rejects once its deadline passes, with nobody left to hear it.
+			let unheard: unknown[] = [];
+			let hear = (reason: unknown) => unheard.push(reason);
+			process.on("unhandledRejection", hear);
+			try {
+				let unread = await run(() => {
+					throw new JobExecutionError("models-unread");
+				}, new Date(Date.now() + 10)).then(() => undefined, error => error);
+				expect(unread).toMatchObject({ progressReason: "models-unread" });
+				expect(opening).not.toHaveBeenCalled();
+				expect(models).toHaveLength(1);
+				await Bun.sleep(100);
+				expect(unheard).toEqual([]);
+			} finally {
+				process.off("unhandledRejection", hear);
+			}
 		} finally {
 			generating.mockRestore();
 			opening.mockRestore();
