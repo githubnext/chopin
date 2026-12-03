@@ -23,6 +23,8 @@ function hex(value: Uint8Array): string {
 }
 
 export class MemoryMachineStore implements MachineStore {
+	/** Each Azure VM that paired by its attestation, with its machine, or was fenced. */
+	#attestations = new Map<string, { machineId?: string }>();
 	#machines = new Map<string, StoredMachine>();
 	#tokens = new Map<string, string>();
 	/** Keyed by document and person. */
@@ -45,10 +47,21 @@ export class MemoryMachineStore implements MachineStore {
 		if (this.#machines.has(input.id) || this.#tokens.has(hex(input.tokenHash))) {
 			throw conflict(`machine ${input.id} already exists`);
 		}
+		if (input.resourceId !== undefined && this.#attestations.has(input.resourceId)) {
+			throw conflict(`${input.resourceId} paired or was fenced already`);
+		}
 		let stored = copy(input);
 		if (!stored.shared) delete stored.shared;
 		this.#machines.set(input.id, stored);
 		this.#tokens.set(hex(input.tokenHash), input.id);
+		if (input.resourceId !== undefined) {
+			this.#attestations.set(input.resourceId, { machineId: input.id });
+		}
+	}
+	async fenceResource(resourceId: string, _now: Date) {
+		let found = this.#attestations.get(resourceId);
+		if (!found) this.#attestations.set(resourceId, {});
+		return found?.machineId === undefined ? {} : { machineId: found.machineId };
 	}
 	has(id: string): boolean {
 		return this.#machines.has(id);

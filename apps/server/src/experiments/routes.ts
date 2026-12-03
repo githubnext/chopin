@@ -89,6 +89,7 @@ import {
 import { under } from "./fair-share";
 import type { Caps } from "./fair-share";
 import { launchRepository, withRepositoryReader } from "./launch-reader";
+import { AttestationRefused, attestedMachine, TenantKeys } from "./pool-attestation";
 import { checkedNeeds, lacking, poolNeeds } from "./needs";
 import { plannerItem, PoolQueue } from "./pool-queue";
 import type { PoolItem } from "./pool-queue";
@@ -108,6 +109,7 @@ import type { BuildRequest, PlanSource } from "@chopin/protocol/implementation";
 import { PairingKeys } from "./pairing-keys";
 import { REPOSITORY_LOGIN } from "../machine-store/names";
 import { MachineStoreRefusal } from "../machine-store/server";
+import { StorageError } from "../storage/errors";
 import type { MachineStores } from "../machine-store/service";
 import type { RepositoryLaunch, RepositoryStores } from "../machine-store/repositories";
 import {
@@ -156,6 +158,8 @@ type Options = {
 	connectorVersion?: string;
 	/** Planner credentials for paired machines; set only under HARNESS=remote with AGENT on. */
 	planners?: MachinePlanners;
+	/** The Entra tenant's signing keys pool machines' attestations are checked with; read from it unless given. */
+	tenantKeys?: Pick<TenantKeys, "key">;
 	/** The GitHub App acting as itself, when the server has its key: it mints machines' tokens. */
 	app?: GitHubApp;
 	/** Who holds each document's Planner under HARNESS=remote, which a chosen machine's backend joins. */
@@ -208,6 +212,7 @@ export function noCapableMessage(needs: readonly string[], missing: readonly str
 /** What a one-time pool pairing key and a pool status token start with. */
 export const POOL_KEY_PREFIX = "chopin_pk_";
 export const POOL_STATUS_PREFIX = "chopin_ps_";
+export const POOL_SCALER_PREFIX = "chopin_sc_";
 
 function sha256(value: string): Uint8Array {
 	return new Uint8Array(createHash("sha256").update(value).digest());
@@ -365,6 +370,12 @@ const pairingSchema = z.object({
 	pool: z.literal(true).optional(),
 }).strict().refine(value => !value.repository === !value.commit, "invalid checkout")
 	.refine(value => !value.pool || !value.repository, "a pool machine has no checkout");
+/** A pool machine pairing with its Azure managed identity's token, its label the VM's name. */
+const attestedPairingSchema = z.object({
+	pool: z.literal(true),
+	attestation: z.string().min(1).max(16_384),
+	label: label.optional(),
+}).strict();
 const checkoutSchema = sourceSchema.omit({ repositoryId: true });
 /**
  * What a connector says as it connects: its machine's label and the checkouts it has. Protocol 5
@@ -1061,6 +1072,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * Forgotten with a restart, as `dispatched` is.
 	 */
 	let guestDispatched = new Set<string>();
+	/** The tenant's keys pool machines' attestations are checked with, read once asked for. */
+	let tenantKeys: Pick<TenantKeys, "key"> | undefined;
 	/** Why each machine stopped running a document's Planner, told to its connector once. */
 	let stopReasons = new Map<string, Map<string, string>>();
 	/**
@@ -2494,8 +2507,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						? 401
 						: code.includes("forbidden") || code === "pairing-key-invalid"
 								|| code === "pool-key-invalid" || code === "operator-required"
+								|| code === "attestation-invalid" || code === "attestation-not-a-vm"
 						? 403
-						: code === "not-found" || code === "pool-disabled"
+						: code === "not-found" || code === "pool-disabled" || code === "attestation-disabled"
 						? 404
 						: code === "pairing-key-rate-limited"
 						? 429
@@ -2517,7 +2531,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}));
 	route("POST", "/api/connector/pairings", async request => {
 		compatible(request, auth.config.origin, recommended);
-		let { key, pool, ...input } = pairingSchema.parse(await body(request));
+		let asked = await body(request);
+		if (asked && typeof asked === "object" && "attestation" in asked) {
+			return json(await attested(attestedPairingSchema.parse(asked).attestation));
+		}
+		let { key, pool, ...input } = pairingSchema.parse(asked);
 		if (pool) return json(await pooled(key, input.label));
 		if (key !== undefined) return json(await keyed(key, input));
 		let created = connections.create(input);
@@ -2619,6 +2637,41 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let { machine, token } = await auth.machines.pairPool(label);
 		await auth.storage.pool.pairedWith(keyId, machine.id);
 		return { token };
+	}
+	/**
+	 * Pair a pool machine with its Azure managed identity's attestation (see `pool-attestation.ts`),
+	 * labelled by its VM's name, with the VM's resource ID kept. A VM pairs so once, ever: another
+	 * pairing of it, at the same time or after its machine was revoked or retired, is refused with
+	 * `attestation-in-use`, so a retired VM not yet deleted can't come back for work. An operator's
+	 * one-time key pairs a VM that was reimaged. `attestation-disabled` where Chopin isn't set up
+	 * for attestation. Which check failed is logged, never told.
+	 */
+	async function attested(token: string) {
+		let config = auth.config.poolAttestation;
+		if (!config) fail("attestation-disabled");
+		let keys = tenantKeys ??= options.tenantKeys ?? new TenantKeys(config.tenant);
+		let vm;
+		try {
+			vm = await attestedMachine(config, keys, token, auth.clock().getTime());
+		} catch (error) {
+			if (!(error instanceof AttestationRefused)) {
+				// The tenant's keys couldn't be read: no refusal of the machine, which asks again.
+				console.warn(
+					"chopin: a pool machine's attestation couldn't be checked -",
+					error instanceof Error ? error.message : "unknown error",
+				);
+				fail("unavailable", "Chopin couldn't read the tenant's keys. Try again in a moment.");
+			}
+			console.warn(`chopin: a pool machine's attestation was refused: ${error.check}`);
+			fail(error.code);
+		}
+		// The machine's own row is the gate: storage refuses a second of one VM, however close.
+		let paired = await auth.machines.pairPool(vm.name, vm.resourceId).catch((error: unknown) => {
+			if (error instanceof StorageError && error.failure === "conflict") fail("attestation-in-use");
+			throw error;
+		});
+		console.info(`chopin: pool machine ${paired.machine.id} paired as ${vm.resourceId}`);
+		return { token: paired.token };
 	}
 	async function admitted(userId: string, token: string) {
 		try {
@@ -4092,6 +4145,23 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (!operators.some(user => user.id === who.id)) fail("operator-required");
 		return { id: who.id, login: who.login };
 	}
+	/**
+	 * A pool scaler token's or an operator's request: either may read the pool's demand, drain,
+	 * undrain and retire pool machines, and fence a VM that never paired, and a scaler token nothing
+	 * else. Refused as `operator` refuses.
+	 */
+	async function scalerOrOperator(
+		request: Request,
+	): Promise<{ kind: "operator"; id: string; login: string } | { kind: "scaler"; id: string }> {
+		let token = bearer(request);
+		if (token.startsWith(POOL_SCALER_PREFIX)) {
+			if (!auth.config.operators?.size) fail("pool-disabled");
+			let found = await auth.storage.pool.scalerToken(sha256(token));
+			if (!found) fail("authentication-required");
+			return { kind: "scaler", id: found.id };
+		}
+		return { kind: "operator", ...await operator(request) };
+	}
 	/** A pool status token's or an operator's request: either may read the pool's status. */
 	async function poolReader(request: Request) {
 		let token = bearer(request);
@@ -4142,6 +4212,51 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			createdAt: auth.clock(),
 		});
 		return json({ token, id }, 201);
+	});
+	/**
+	 * An operator mints a token for the pool's scaler: it reads the pool's demand and drains,
+	 * undrains and retires pool machines, and nothing else.
+	 */
+	route("POST", "/api/pool/scaler-tokens", async request => {
+		let who = await operator(request);
+		let { name } = z.object({ name: z.string().trim().min(1).max(100) }).strict().parse(
+			await body(request),
+		);
+		let token = `${POOL_SCALER_PREFIX}${randomBytes(32).toString("base64url")}`;
+		let id = crypto.randomUUID();
+		await auth.storage.pool.createScalerToken({
+			id,
+			digest: sha256(token),
+			name,
+			createdBy: who.id,
+			createdAt: auth.clock(),
+		});
+		console.info(`chopin: ${who.login} minted pool scaler token ${id}`);
+		return json({ token, id }, 201);
+	});
+	/**
+	 * The pool's scaler fences an Azure VM that never paired before deleting it, so it can't pair in
+	 * between and be given work: `204` once fenced (now or before), `409` `attestation-in-use` with
+	 * the machine that paired as it, which the scaler must retire first.
+	 */
+	route("POST", "/api/pool/attestations/fence", async request => {
+		await scalerOrOperator(request);
+		let { resourceId } = z.object({ resourceId: z.string().min(1).max(1024) }).strict().parse(
+			await body(request),
+		);
+		let fenced = await auth.storage.machines.fenceResource(
+			resourceId.toLowerCase(),
+			auth.clock(),
+		);
+		if (fenced.machineId) {
+			return json({ error: "attestation-in-use", machine: fenced.machineId }, 409);
+		}
+		return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
+	});
+	route("DELETE", "/api/pool/scaler-tokens/:id", async (request, params) => {
+		await operator(request);
+		if (!await auth.storage.pool.revokeScalerToken(params.id, auth.clock())) fail("not-found");
+		return json({ revoked: true });
 	});
 	route("DELETE", "/api/pool/status-tokens/:id", async (request, params) => {
 		await operator(request);
@@ -4202,13 +4317,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return json({ revoked: true });
 	});
 	/**
-	 * Who may drain, undrain and retire pool machines, and read the pool's demand: an operator, or
-	 * the scaler with its own token.
-	 */
-	async function poolManager(request: Request) {
-		return operator(request);
-	}
-	/**
 	 * What a pool machine holds now: the launches the pool admitted to it, the builds holding or
 	 * waiting for its slots, the Planners it was told to run, and the investigations bound to it.
 	 */
@@ -4256,7 +4364,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * running launches finish, and its idle Planners move off. The mark outlives a restart.
 	 */
 	route("POST", "/api/pool/machines/:id/drain", async (request, params) => {
-		await poolManager(request);
+		await scalerOrOperator(request);
 		let found = await connections.admitting(params.id, async () => {
 			if (!await auth.storage.machines.drain(params.id, auth.clock())) return false;
 			connections.drain(params.id, true);
@@ -4296,7 +4404,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/** The mark goes, as when demand returns before the machine is retired. */
 	route("DELETE", "/api/pool/machines/:id/drain", async (request, params) => {
-		await poolManager(request);
+		await scalerOrOperator(request);
 		let found = await connections.admitting(params.id, async () => {
 			if (!await auth.storage.machines.drain(params.id)) return false;
 			connections.drain(params.id, false);
@@ -4313,7 +4421,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * retired machine answers as retired, so the scaler may ask again.
 	 */
 	route("POST", "/api/pool/machines/:id/retire", async (request, params) => {
-		await poolManager(request);
+		await scalerOrOperator(request);
 		let machine = await auth.storage.machines.get(params.id);
 		if (!machine || machine.owner.kind !== "pool") return new Response(null, { status: 204 });
 		let cutoff = (error: unknown) => {
@@ -4372,7 +4480,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	route("GET", "/api/pool/demand", async request => {
 		let token = bearer(request);
 		if (token.startsWith(POOL_STATUS_PREFIX)) await poolReader(request);
-		else await poolManager(request);
+		else await scalerOrOperator(request);
 		await connections.locked("pool", () => settlePool());
 		let now = auth.clock().getTime();
 		let machines = await auth.storage.machines.pool();

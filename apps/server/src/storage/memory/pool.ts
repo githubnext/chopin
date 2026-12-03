@@ -1,6 +1,6 @@
 import { conflict, missing } from "../errors";
 
-import type { Lease, PoolCaps, PoolPairingKey, PoolStatusToken } from "../model";
+import type { Lease, PoolCaps, PoolPairingKey, PoolScalerToken, PoolStatusToken } from "../model";
 import type { PoolStore } from "../port";
 
 function hex(value: Uint8Array): string {
@@ -11,6 +11,7 @@ export class MemoryPoolStore implements PoolStore {
 	/** By digest, in hex. */
 	#keys = new Map<string, PoolPairingKey>();
 	#tokens = new Map<string, PoolStatusToken>();
+	#scalerTokens = new Map<string, PoolScalerToken>();
 	#caps = new Map<string, PoolCaps>();
 	constructor(
 		private userExists: (id: string) => boolean,
@@ -56,6 +57,26 @@ export class MemoryPoolStore implements PoolStore {
 	}
 	async statusToken(digest: Uint8Array) {
 		let found = [...this.#tokens.values()].find(value =>
+			!value.revokedAt && hex(value.digest) === hex(digest)
+		);
+		return found && structuredClone(found);
+	}
+	async createScalerToken(token: Omit<PoolScalerToken, "revokedAt">) {
+		if (!this.userExists(token.createdBy)) throw missing(`user ${token.createdBy} does not exist`);
+		if (
+			this.#scalerTokens.has(token.id)
+			|| [...this.#scalerTokens.values()].some(value => hex(value.digest) === hex(token.digest))
+		) throw conflict("scaler token already exists");
+		this.#scalerTokens.set(token.id, structuredClone(token));
+	}
+	async revokeScalerToken(id: string, now: Date) {
+		let found = this.#scalerTokens.get(id);
+		if (!found || found.revokedAt) return false;
+		found.revokedAt = new Date(now);
+		return true;
+	}
+	async scalerToken(digest: Uint8Array) {
+		let found = [...this.#scalerTokens.values()].find(value =>
 			!value.revokedAt && hex(value.digest) === hex(digest)
 		);
 		return found && structuredClone(found);

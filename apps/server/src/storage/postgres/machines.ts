@@ -35,13 +35,15 @@ type MachineRow = {
 	resourceReport: ResourcesReport | string | null;
 	capabilities: string[] | string | null;
 	drainingAt: Date | string | null;
+	resourceId: string | null;
 };
 
 const COLUMNS = `id, kind, user_id AS "userId", label, repositories, auto_run AS "autoRun", shared,
 	token_hash AS "tokenHash", credential_ciphertext AS ciphertext, credential_revision AS revision,
 	created_at AS "createdAt", last_seen_at AS "lastSeenAt", reauthorize_at AS "reauthorizeAt",
 	revoked_at AS "revokedAt", vm_problem AS "vmProblem", resource_limits AS "resourceLimits",
-	resource_report AS "resourceReport", capabilities, draining_at AS "drainingAt"`;
+	resource_report AS "resourceReport", capabilities, draining_at AS "drainingAt",
+	resource_id AS "resourceId"`;
 
 /** A jsonb column, which the driver may hand back as text. */
 function parsed<T>(value: T | string): T {
@@ -77,6 +79,7 @@ function machine(row: MachineRow): StoredMachine {
 		...(row.resourceReport ? { resourceReport: parsed(row.resourceReport) } : {}),
 		...(row.capabilities ? { capabilities: parsed(row.capabilities) } : {}),
 		...(row.drainingAt ? { drainingAt: new Date(row.drainingAt) } : {}),
+		...(row.resourceId ? { resourceId: row.resourceId } : {}),
 	};
 }
 
@@ -90,21 +93,42 @@ export class PostgresMachineStore implements MachineStore {
 		private revoked: () => void,
 	) {}
 	create(input: CreateMachine) {
-		return this.run("pair machine", async () => {
-			await this.sql`
+		return this.run("pair machine", () =>
+			this.sql.begin(async transaction => {
+				await transaction`
 				INSERT INTO machines (
 					id, kind, user_id, label, repositories, auto_run, shared, token_hash,
-					credential_ciphertext, credential_revision, created_at, last_seen_at
+					credential_ciphertext, credential_revision, created_at, last_seen_at, resource_id
 				) VALUES (
 					${input.id}, ${input.owner.kind}, ${machineUser(input) ?? null}, ${input.label}, ${
-				JSON.stringify(input.repositories)
-			}::text::jsonb,
+					JSON.stringify(input.repositories)
+				}::text::jsonb,
 					${input.autoRun}, ${input.shared ?? false}, ${input.tokenHash}, ${
-				input.credentials?.ciphertext ?? null
-			},
-					${input.credentials?.revision ?? null}, ${input.createdAt}, ${input.lastSeenAt}
+					input.credentials?.ciphertext ?? null
+				},
+					${input.credentials?.revision ?? null}, ${input.createdAt}, ${input.lastSeenAt},
+					${input.resourceId ?? null}
 				)
 			`;
+				// The VM's row is the gate: one that paired or was fenced before refuses this one.
+				if (input.resourceId !== undefined) {
+					await transaction`
+					INSERT INTO pool_attestations (resource_id, machine_id, paired_at)
+					VALUES (${input.resourceId}, ${input.id}, ${input.createdAt})
+				`;
+				}
+			}));
+	}
+	fenceResource(resourceId: string, now: Date) {
+		return this.run("fence an Azure VM", async () => {
+			await this.sql`
+				INSERT INTO pool_attestations (resource_id, fenced_at) VALUES (${resourceId}, ${now})
+				ON CONFLICT (resource_id) DO NOTHING
+			`;
+			let [row] = await this.sql<{ machineId: string | null }[]>`
+				SELECT machine_id AS "machineId" FROM pool_attestations WHERE resource_id = ${resourceId}
+			`;
+			return row?.machineId ? { machineId: row.machineId } : {};
 		});
 	}
 	get(id: string) {

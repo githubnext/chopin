@@ -118,3 +118,45 @@ describe("the GitHub App's own key", () => {
 		}
 	});
 });
+
+describe("pool machines' Azure attestation", () => {
+	const TENANT = "11111111-2222-3333-4444-555555555555";
+	const RG = "/subscriptions/sub-1/resourceGroups/Pool-RG";
+
+	test("is off unless its tenant, audience and resources are all set, and then lower-cases them", () => {
+		expect(loadAuth(8787, "127.0.0.1").poolAttestation).toBeUndefined();
+		base({
+			CHOPIN_POOL_ATTESTATION_TENANT: TENANT.toUpperCase(),
+			CHOPIN_POOL_ATTESTATION_AUDIENCE: "api://chopin-pool",
+			CHOPIN_POOL_ATTESTATION_RESOURCES:
+				`${RG}, ${RG}/providers/Microsoft.Compute/virtualMachineScaleSets/pool`,
+		});
+		expect(loadAuth(8787, "127.0.0.1").poolAttestation).toEqual({
+			tenant: TENANT,
+			audience: "api://chopin-pool",
+			resources: [
+				RG.toLowerCase(),
+				`${RG}/providers/Microsoft.Compute/virtualMachineScaleSets/pool`.toLowerCase(),
+			],
+		});
+	});
+
+	test("refuses a partial or malformed setting rather than run without it", () => {
+		base({ CHOPIN_POOL_ATTESTATION_TENANT: TENANT });
+		expect(() => loadAuth(8787, "127.0.0.1")).toThrow("together");
+		let full = {
+			CHOPIN_POOL_ATTESTATION_TENANT: TENANT,
+			CHOPIN_POOL_ATTESTATION_AUDIENCE: "api://chopin-pool",
+			CHOPIN_POOL_ATTESTATION_RESOURCES: RG,
+		};
+		base({ ...full, CHOPIN_POOL_ATTESTATION_TENANT: "contoso" });
+		expect(() => loadAuth(8787, "127.0.0.1")).toThrow("tenant ID");
+		base({
+			...full,
+			CHOPIN_POOL_ATTESTATION_RESOURCES: `${RG}/providers/Microsoft.Compute/virtualMachines/a`,
+		});
+		expect(() => loadAuth(8787, "127.0.0.1")).toThrow("resource-group or scale set IDs");
+		base({ ...full, CHOPIN_POOL_ATTESTATION_PRINCIPALS: "someone" });
+		expect(() => loadAuth(8787, "127.0.0.1")).toThrow("object IDs");
+	});
+});

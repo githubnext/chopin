@@ -1736,6 +1736,7 @@ if (url) {
 				"065_pool_operators",
 				"066_capabilities_needs",
 				"067_pool_choices",
+				"068_pool_attestation_scaler",
 				"069_pool_draining",
 				"072_allowed_teams",
 				"073_github_refusals",

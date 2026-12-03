@@ -140,10 +140,14 @@ export class Machines {
 	}
 
 	/**
-	 * Pair a pool machine, which an operator's one-time key let pair: the server owns it, so it has
-	 * no owner, no repositories of its own, no automatic work and no GitHub authorization.
+	 * Pair a pool machine, which an operator's one-time key, or the Azure VM `resourceId`'s own
+	 * attestation, let pair: the server owns it, so it has no owner, no repositories of its own, no
+	 * automatic work and no GitHub authorization. Storage refuses a second live machine of one VM.
 	 */
-	async pairPool(label: string): Promise<{ machine: StoredMachine; token: string }> {
+	async pairPool(
+		label: string,
+		resourceId?: string,
+	): Promise<{ machine: StoredMachine; token: string }> {
 		let token = TOKEN_PREFIX + randomBytes(32).toString("base64url");
 		let now = this.#clock();
 		let machine: StoredMachine = {
@@ -155,6 +159,7 @@ export class Machines {
 			tokenHash: digest(token),
 			createdAt: now,
 			lastSeenAt: now,
+			...(resourceId === undefined ? {} : { resourceId }),
 		};
 		await this.#storage.machines.create(machine);
 		return { machine, token };

@@ -1,6 +1,6 @@
 import type { SQL, TransactionSQL } from "bun";
 
-import type { Lease, PoolCaps, PoolPairingKey, PoolStatusToken } from "../model";
+import type { Lease, PoolCaps, PoolPairingKey, PoolScalerToken, PoolStatusToken } from "../model";
 import type { PoolStore } from "../port";
 
 type TokenRow = {
@@ -76,6 +76,40 @@ export class PostgresPoolStore implements PoolStore {
 				SELECT id, digest, name, created_by AS "createdBy", created_at AS "createdAt",
 					revoked_at AS "revokedAt"
 				FROM pool_status_tokens WHERE digest = ${digest} AND revoked_at IS NULL
+			`;
+			return row && {
+				id: row.id,
+				digest: new Uint8Array(row.digest),
+				name: row.name,
+				createdBy: row.createdBy,
+				createdAt: new Date(row.createdAt),
+			};
+		});
+	}
+	createScalerToken(token: Omit<PoolScalerToken, "revokedAt">) {
+		return this.run("create pool scaler token", async () => {
+			await this.sql`
+				INSERT INTO pool_scaler_tokens (id, digest, name, created_by, created_at)
+				VALUES (${token.id}, ${token.digest}, ${token.name}, ${token.createdBy}, ${token.createdAt})
+			`;
+		});
+	}
+	revokeScalerToken(id: string, now: Date) {
+		return this.run("revoke pool scaler token", async () => {
+			let updated = await this.sql<{ id: string }[]>`
+				UPDATE pool_scaler_tokens SET revoked_at = ${now}
+				WHERE id = ${id} AND revoked_at IS NULL
+				RETURNING id
+			`;
+			return updated.length > 0;
+		});
+	}
+	scalerToken(digest: Uint8Array) {
+		return this.run("read pool scaler token", async () => {
+			let [row] = await this.sql<TokenRow[]>`
+				SELECT id, digest, name, created_by AS "createdBy", created_at AS "createdAt",
+					revoked_at AS "revokedAt"
+				FROM pool_scaler_tokens WHERE digest = ${digest} AND revoked_at IS NULL
 			`;
 			return row && {
 				id: row.id,
