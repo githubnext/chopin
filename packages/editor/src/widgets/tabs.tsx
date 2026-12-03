@@ -7,19 +7,20 @@
  * alongside the panels and toggles their DOM, leaving the model untouched.
  */
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useLexicalComposerContext } from "@lexical/react/LexicalComposerContext";
 import { CloseIcon, PlusIcon } from "@chopin/icons";
 import { readOnly$ } from "@mdxeditor/editor";
 import { useCellValue } from "@mdxeditor/gurx";
-import { $createParagraphNode, $getNodeByKey, $getRoot, $isElementNode } from "lexical";
+import { $createParagraphNode, $getNodeByKey } from "lexical";
 import { $createTabNode, $isTabNode, $isTabsNode, limits, ulid } from "@chopin/dialect";
 
+import { useElements, useNodeList } from "../node-list";
 import { newTabLabel, stripKey, successor, tabLabel } from "./tab-authoring";
 import { edgeMask, revealDelta, scrollEdges } from "./tab-edges";
 
-import type { ElementNode, LexicalEditor } from "lexical";
+import type { LexicalNode } from "lexical";
 
 type Group = {
 	id: string;
@@ -43,31 +44,27 @@ function shown(group: Group, chosen: string | undefined): string | undefined {
 	return group.tabs.some(tab => tab.key === chosen) ? chosen : group.tabs[0]?.key;
 }
 
-/** Read the tab structure out of the document. */
-function collect(editor: LexicalEditor): Group[] {
-	let groups: Group[] = [];
+/** A tab group's structure, read out of the document. */
+function $group(node: LexicalNode): Group | undefined {
+	if (!$isTabsNode(node)) return undefined;
+	return {
+		id: node.getId(),
+		key: node.getKey(),
+		tabs: node.getChildren().filter($isTabNode).map(tab => ({
+			id: tab.getId(),
+			key: tab.getKey(),
+			label: tab.getLabel(),
+		})),
+	};
+}
 
-	editor.getEditorState().read(() => {
-		let walk = (node: ElementNode) => {
-			for (let child of node.getChildren()) {
-				if ($isTabsNode(child)) {
-					groups.push({
-						id: child.getId(),
-						key: child.getKey(),
-						tabs: child.getChildren().filter($isTabNode).map(tab => ({
-							id: tab.getId(),
-							key: tab.getKey(),
-							label: tab.getLabel(),
-						})),
-					});
-				}
-				if ($isElementNode(child)) walk(child);
-			}
-		};
-		walk($getRoot());
-	});
-
-	return groups;
+function sameGroup(before: Group, after: Group): boolean {
+	return before.id === after.id && before.key === after.key
+		&& before.tabs.length === after.tabs.length
+		&& before.tabs.every((tab, index) => {
+			let other = after.tabs[index]!;
+			return tab.id === other.id && tab.key === other.key && tab.label === other.label;
+		});
 }
 
 /** How long a touch holds a tab before it offers removal. */
@@ -414,15 +411,16 @@ function Strip(
 export function TabsPlugin() {
 	let [editor] = useLexicalComposerContext();
 	let disabled = useCellValue(readOnly$);
-	let [groups, setGroups] = useState<Group[]>([]);
+	let groups = useNodeList(editor, $group, sameGroup);
+	// A panel's `hidden` is on its element, which Lexical makes anew when the group moves.
+	let elements = useElements(
+		editor,
+		useMemo(() => groups.flatMap(group => [group.key, ...group.tabs.map(tab => tab.key)]), [
+			groups,
+		]),
+	);
 	/** Active tab per group, by node key. Local to this viewer. */
 	let [active, setActive] = useState<Record<string, string>>({});
-
-	useEffect(() => {
-		let update = () => setGroups(collect(editor));
-		update();
-		return editor.registerUpdateListener(update);
-	}, [editor]);
 
 	let select = useCallback((group: string, key: string) => {
 		setActive(prev => ({ ...prev, [group]: key }));
@@ -433,21 +431,21 @@ export function TabsPlugin() {
 		for (let group of groups) {
 			let chosen = shown(group, active[group.key]);
 			for (let tab of group.tabs) {
-				let element = editor.getElementByKey(tab.key);
+				let element = elements.get(tab.key);
 				if (!element) continue;
 				element.hidden = tab.key !== chosen;
 				element.setAttribute("id", `ace-panel-${tab.key}`);
 				element.setAttribute("aria-labelledby", `ace-tab-${tab.key}`);
 			}
 		}
-	}, [editor, groups, active]);
+	}, [elements, groups, active]);
 
 	return (
 		<>
 			{groups.map(group => {
 				// The node reserves an unmanaged container for exactly this, so
 				// the strip can live inside the node without Lexical removing it.
-				let host = editor.getElementByKey(group.key)
+				let host = elements.get(group.key)
 					?.querySelector<HTMLElement>("[data-plan-chrome='tabs']");
 				if (!host) return null;
 				return createPortal(

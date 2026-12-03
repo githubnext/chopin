@@ -1145,10 +1145,12 @@ export function RoomWorkspace(
 		if (entry && question) showPlan(entry.id, question);
 	};
 
-	let setDesktopChatOpen = (open: boolean) => {
+	// Stable, so the callbacks built on it, which the document hands its decision cards, stay
+	// stable too: one that changed on every render drew every card again whenever the room rendered.
+	let setDesktopChatOpen = useCallback((open: boolean) => {
 		dispatch({ type: "set-desktop-chat", open });
 		if (!open) dispatch({ type: "set-chat", open: false });
-	};
+	}, [dispatch]);
 
 	let showSource = useCallback((destination: SourceDestination) => {
 		setSourceDestination({ ...destination, token: ++sourceToken.current });

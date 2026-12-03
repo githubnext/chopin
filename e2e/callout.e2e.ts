@@ -169,3 +169,30 @@ test("a focused callout title reconciles a peer edit on blur", async ({ join, se
 	await title.blur();
 	await expect(title).toHaveText("Changed elsewhere");
 });
+
+test("the caret opens a folded callout where it goes, and leaving folds it again", async ({ join, seed }) => {
+	await seed(`<Callout id="01K0N4W3B7P27CBAEC7A8C8WEA" type="note" title="Note" fold="1">
+
+The lead stays in view.
+
+Only a reader who opens it sees this.
+
+</Callout>
+
+After the callout.`);
+	let page = await join("ana");
+	let callout = content(page).locator("aside[data-plan-type]");
+	await expect(callout).toHaveAttribute("data-fold-state", "folded");
+	await expect(callout.getByText("Only a reader who opens it sees this.")).toBeHidden();
+
+	await callout.getByText("The lead stays in view.").click();
+	await page.keyboard.press("End");
+	await page.keyboard.press("Enter");
+	await page.keyboard.type("Typed into the folded part.");
+	await expect(callout).toHaveAttribute("data-fold-state", "open");
+	await expect(callout.getByText("Typed into the folded part.")).toBeVisible();
+
+	await content(page).getByText("After the callout.").click();
+	await expect(callout).toHaveAttribute("data-fold-state", "folded");
+	await expect(callout.getByText("Typed into the folded part.")).toBeHidden();
+});

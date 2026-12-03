@@ -21,6 +21,7 @@
 
 import {
 	lazy,
+	memo,
 	Suspense,
 	useCallback,
 	useEffect,
@@ -36,7 +37,6 @@ import { useCellValue } from "@mdxeditor/gurx";
 import {
 	$getNearestNodeFromDOMNode,
 	$getNodeByKey,
-	$getRoot,
 	$getSelection,
 	$isDecoratorNode,
 	$isElementNode,
@@ -63,6 +63,7 @@ import { $isCodeBlockNode, $isMathNode, codeWraps, withCodeWrap } from "@chopin/
 
 import { enclosing, remember } from "../collapse";
 import { $liveRangeSelection } from "../live-selection";
+import { useElements, useNodeList } from "../node-list";
 import { widgets$ } from "../widget-options";
 import { describeDiagramError, kindOf, languageOptions, plainText, titleOf } from "./code";
 import { CodeView } from "./code-view";
@@ -191,39 +192,28 @@ function renders(
 	return block.kind === "diff";
 }
 
-function collect(editor: LexicalEditor): Block[] {
-	let blocks: Block[] = [];
-
-	editor.getEditorState().read(() => {
-		let walk = (node: ElementNode) => {
-			for (let child of node.getChildren()) {
-				if ($isMathNode(child)) {
-					blocks.push({
-						key: child.getKey(),
-						kind: "math",
-						inline: child.isInlineMath(),
-						source: child.getTextContent(),
-						language: "",
-						meta: child.getMeta(),
-					});
-				} else if ($isCodeBlockNode(child)) {
-					let language = child.getLanguage();
-					blocks.push({
-						key: child.getKey(),
-						kind: kindOf(language),
-						inline: false,
-						source: child.getTextContent(),
-						language,
-						meta: child.getMeta(),
-					});
-				}
-				if ($isElementNode(child)) walk(child);
-			}
+/** What a block that renders says: its source, and what to read it as. */
+function $block(node: LexicalNode): Block | undefined {
+	if ($isMathNode(node)) {
+		return {
+			key: node.getKey(),
+			kind: "math",
+			inline: node.isInlineMath(),
+			source: node.getTextContent(),
+			language: "",
+			meta: node.getMeta(),
 		};
-		walk($getRoot());
-	});
-
-	return blocks;
+	}
+	if (!$isCodeBlockNode(node)) return undefined;
+	let language = node.getLanguage();
+	return {
+		key: node.getKey(),
+		kind: kindOf(language),
+		inline: false,
+		source: node.getTextContent(),
+		language,
+		meta: node.getMeta(),
+	};
 }
 
 async function renderMath(source: string, inline: boolean): Promise<string> {
@@ -384,10 +374,18 @@ function Toggle({ collapsed, onToggle }: { collapsed: boolean; onToggle: () => v
 	);
 }
 
-/** Attaches a preview element beside a block's source, keyed to its content. */
-function Preview(
-	{ block, editor, collapsed, disabled, editing, onToggle, onHidable, reading }: {
+/**
+ * Attaches a preview element beside a block's source, keyed to its content.
+ *
+ * Rendered again only when what it shows changes: its block's value (the same object while it says
+ * the same thing, `node-list.ts`), its element, or how this reader is looking at it. A keystroke
+ * elsewhere in the document renders none of them.
+ */
+const Preview = memo(function Preview(
+	{ block, element, editor, collapsed, disabled, editing, onToggle, onHidable, reading }: {
 		block: Block;
+		/** The block's element. Lexical makes a new one when the block moves to another parent. */
+		element: HTMLElement | null;
 		editor: LexicalEditor;
 		collapsed: boolean;
 		disabled?: boolean;
@@ -395,7 +393,7 @@ function Preview(
 		reading?: boolean;
 		/** The caret is in this block's source and the editor has focus. */
 		editing: boolean;
-		onToggle: () => void;
+		onToggle: (key: string) => void;
 		onHidable: (key: string, hidable: boolean) => void;
 	},
 ) {
@@ -417,7 +415,6 @@ function Preview(
 	 */
 	let page = useTheme();
 	let theme: Theme | undefined = block.kind === "mermaid" ? page : undefined;
-	let element = editor.getElementByKey(block.key);
 	let near = useNearViewport(element, block.kind === "mermaid", theme);
 
 	useEffect(() => {
@@ -510,9 +507,10 @@ function Preview(
 	 * there, still synchronised, still someone else's to edit.
 	 *
 	 * Rewritten on every commit rather than only when it changes. Lexical
-	 * replaces the element whenever `updateDOM` returns true — a code block
-	 * changing language, math flipping inline — which would drop the attribute
-	 * while this still believed it had been set.
+	 * replaces the element whenever `updateDOM` returns true (math flipping
+	 * inline) or the block moves to another parent, which would drop the
+	 * attribute while this still believed it had been set; a new element is a
+	 * new prop, so it commits again.
 	 *
 	 * A layout effect, because opening a block and putting the caret in its
 	 * source happen in one gesture, and a caret cannot land in a hidden box.
@@ -539,7 +537,6 @@ function Preview(
 		if (broken && collapsed && drawing) setDrawing(undefined);
 	}, [broken, collapsed, drawing]);
 	useLayoutEffect(() => {
-		let element = editor.getElementByKey(block.key);
 		if (!element) return;
 		if (hide) element.dataset.planCollapsed = "";
 		else delete element.dataset.planCollapsed;
@@ -631,7 +628,12 @@ function Preview(
 						)
 					}
 					{wrappable && <Wrap block={block} editor={editor} />}
-					{hidable && !reading && <Toggle collapsed={collapsed} onToggle={onToggle} />}
+					{hidable && !reading && (
+						<Toggle
+							collapsed={collapsed}
+							onToggle={() => onToggle(block.key)}
+						/>
+					)}
 					{named && <CopyCode source={block.source} />}
 					{title && <span className="plan-code-title">{title}</span>}
 					{named && <Language block={block} editor={editor} disabled={disabled} />}
@@ -641,7 +643,7 @@ function Preview(
 			)}
 		</>
 	);
-}
+});
 
 /**
  * Not a live region: the diagram re-renders on every keystroke, and each
@@ -675,8 +677,9 @@ function sidesOf(element: HTMLElement): ReturnType<typeof hiddenSides> {
  * The object a block's markup is given to React as. React 19 compares `dangerouslySetInnerHTML` by
  * identity and sets `innerHTML` again for any other object: the whole drawing is parsed and
  * replaced, and the editor's mutation observer reads the page's layout, though the markup is the
- * very string it was. The previews render again on every editor update, so a new object each time
- * redrew every diagram and formula for every keystroke anywhere in the document.
+ * very string it was. A preview renders again whenever anything about its block or the reader's
+ * view of it changes, a keystroke in its source included, so a new object each time would redraw
+ * the drawing for every one of them.
  */
 function useInnerHtml(html: string) {
 	return useMemo(() => ({ __html: html }), [html]);
@@ -1062,17 +1065,30 @@ export function PreviewPlugin() {
 	let [editor] = useLexicalComposerContext();
 	let disabled = useCellValue(readOnly$);
 	let reading = useCellValue(widgets$).editMode === "reading";
-	let [blocks, setBlocks] = useState<Block[]>([]);
+	let blocks = useNodeList(editor, $block);
+	let elements = useElements(editor, useMemo(() => blocks.map(block => block.key), [blocks]));
 	/** Blocks whose source this viewer is looking at, and why. */
-	let [shown, setShown] = useState<Record<string, Shown>>({});
+	let [shown, setShownState] = useState<Record<string, Shown>>({});
+	/**
+	 * What `shown` is with every change made so far, rendered or not. Read by listeners that must
+	 * not re-register whenever one is toggled, and by the caret's listener to tell, before it reads
+	 * the page's selection, whether this update can open or close anything.
+	 */
+	let current = useRef(shown);
+	let setShown = useCallback(
+		(change: (prev: Record<string, Shown>) => Record<string, Shown>) => {
+			let next = change(current.current);
+			if (next === current.current) return;
+			current.current = next;
+			setShownState(next);
+		},
+		[],
+	);
 	/** Blocks that currently have a rendered preview. */
 	let [hidable, setHidable] = useState<ReadonlySet<string>>(() => new Set());
 
 	/** The code block holding the caret while the editor has focus. */
 	let [editing, setEditing] = useState<string>();
-	/** Read by listeners that must not re-register whenever one is toggled. */
-	let current = useRef(shown);
-	current.current = shown;
 	/** A press that began on a preview, until its click has decided what it was. */
 	let pressing = useRef(false);
 	let latest = useRef({ blocks, hidable, disabled });
@@ -1087,12 +1103,6 @@ export function PreviewPlugin() {
 			return next;
 		});
 	}, []);
-
-	useEffect(() => {
-		let update = () => setBlocks(collect(editor));
-		update();
-		return editor.registerUpdateListener(update);
-	}, [editor]);
 
 	// The painter of remote cursors cannot see React state, and needs this.
 	useEffect(() => {
@@ -1123,9 +1133,6 @@ export function PreviewPlugin() {
 			// While the press lasts the browser may report the selection in the
 			// hidden source, so the press itself is what is checked first.
 			if (pressing.current) return;
-			let anchor = editor.getRootElement()?.ownerDocument.getSelection()?.anchorNode;
-			let at = anchor instanceof Element ? anchor : anchor?.parentElement;
-			if (at?.closest("[data-plan-preview]")) return;
 			let key = editor.getEditorState().read(() => {
 				let selection = $getSelection();
 				if (!$isRangeSelection(selection)) return undefined;
@@ -1134,6 +1141,15 @@ export function PreviewPlugin() {
 			// No caret is not somewhere else: the reader may be on a preview
 			// or a control of the block they were editing.
 			if (key === undefined) return;
+			// Most updates are typing where nothing is open, or in the block the caret opened. Asking
+			// the page where its selection is can make the browser lay the page out, so it is only
+			// asked when the answer could open or close something.
+			let open = Object.entries(current.current);
+			let opens = key !== "" && !current.current[key];
+			if (!opens && open.every(([other, why]) => why !== "editing" || other === key)) return;
+			let anchor = editor.getRootElement()?.ownerDocument.getSelection()?.anchorNode;
+			let at = anchor instanceof Element ? anchor : anchor?.parentElement;
+			if (at?.closest("[data-plan-preview]")) return;
 			// A wireframe folded on blur stays folded until someone is back in
 			// the editor, whatever else updates the document meanwhile.
 			let root = editor.getRootElement();
@@ -1493,12 +1509,13 @@ export function PreviewPlugin() {
 				<Preview
 					key={block.key}
 					block={block}
+					element={elements.get(block.key) ?? null}
 					editor={editor}
 					collapsed={!shown[block.key] || reading}
 					disabled={disabled}
 					reading={reading}
 					editing={editing === block.key}
-					onToggle={() => toggle(block.key)}
+					onToggle={toggle}
 					onHidable={reportHidable}
 				/>
 			))}
