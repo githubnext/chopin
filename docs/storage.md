@@ -128,7 +128,11 @@ When opening a document, PostgreSQL loads channel metadata, sidecar, checkpoint,
 1. Validates the sidecar and checkpoint metadata.
 2. Loads the Yjs document and checks that it matches the stored canonical MDX and source hash.
 3. Replays ordered journal updates from the matching epoch.
-4. Projects and validates the resulting document.
+4. Projects the resulting document to canonical MDX once, which validates it. Opening uses that
+   projection and does not convert the document again, and parses it only when the document's
+   title decides something: whether an active document is written back with its channel's title,
+   or whether an archived document, or one a build holds, keeps its title in step with the
+   channel's.
 5. Conservatively repairs any broken anchors before returning the open snapshot.
 
 Browser-created channels can exist with metadata alone until their first `plan:open`; MCP-created channels commit their initial checkpoint atomically with creation.

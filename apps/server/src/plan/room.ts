@@ -310,6 +310,19 @@ export async function restore(
 	source: string,
 	journal: RestoredUpdate[],
 ): Promise<Document> {
+	return (await restoreProjected(epoch, checkpoint, source, journal)).document;
+}
+
+/**
+ * `restore`, with the canonical MDX of what it restored: the state after the last journal update,
+ * so whoever opens the document need not convert it again.
+ */
+export async function restoreProjected(
+	epoch: string,
+	checkpoint: Uint8Array,
+	source: string,
+	journal: RestoredUpdate[],
+): Promise<{ document: Document; source: string }> {
 	let restored = build(epoch);
 	try {
 		Y.applyUpdate(restored.doc, checkpoint, REMOTE);
@@ -326,11 +339,13 @@ export async function restore(
 			}
 			Y.applyUpdate(restored.doc, item.update, REMOTE);
 			await settle();
-			project(restored);
 		}
 		await settle();
+		// The room projected and validated each update before committing it; what they end in is
+		// projected once, and must still be valid.
+		if (journal.length > 0) projected = project(restored);
 		restored.checkpoint = Y.encodeStateAsUpdate(restored.doc);
-		return restored;
+		return { document: restored, source: projected };
 	} catch (err) {
 		restored.doc.destroy();
 		throw err;
