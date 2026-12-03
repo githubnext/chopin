@@ -143,6 +143,11 @@ function atomsOf(item: ResearchTranscriptItem): string[] {
 
 /** How far above the top of the pane older messages are asked for: well before the reader gets there. */
 const OLDER_MARGIN_PX = 1200;
+/**
+ * How long after the reader last did something that scrolls (a key's smooth scroll, a flick's
+ * momentum) a scroll up is still theirs.
+ */
+const READER_MOVES_MS = 1_500;
 
 /** The time a grouped message shows in the avatar's gutter: the hour and minute alone, as Slack's. */
 function clock(ts: number): string {
@@ -778,6 +783,7 @@ export let Transcript = memo(function Transcript(
 		live,
 		older = false,
 		onOlder,
+		paged,
 		onCardLink,
 		onAddExcerpt,
 		onOpenChild,
@@ -831,6 +837,8 @@ export let Transcript = memo(function Transcript(
 		older?: boolean;
 		/** Asked for more of them: the reader is near the top, with every row mounted. */
 		onOlder?: () => void;
+		/** Where the pages have read back to (`TranscriptState.low`): it moves as each one is applied. */
+		paged?: string;
 		/** Drop a message the server refused. */
 		onDelete?: (id: string) => void;
 		onReact?: (id: string, emoji: string, on: boolean) => void;
@@ -858,6 +866,8 @@ export let Transcript = memo(function Transcript(
 	// distance without their having moved.
 	let follow = useRef(true);
 	let scrolledTo = useRef(0);
+	// Where Chat itself last scrolled to (a jump, the place kept): that scroll is not the reader's.
+	let scripted = useRef<number | undefined>(undefined);
 	// How far the transcript can scroll, from its resize observer, and how far it has, from its scroll
 	// timeline; undefined until the observer has answered, or where there are no scroll timelines.
 	let scrollRange = useRef<number>(undefined);
@@ -1031,26 +1041,33 @@ export let Transcript = memo(function Transcript(
 	// Where the reader is, taken before rows are put above them (a step mounting older rows, or a page
 	// whose messages join the first row), and kept after: the browser keeps it only while the pane is
 	// scrolled away from its very top, and not at all at the top, where a page lands.
+	// The place is read from the rows on screen, so it is kept only for the commit that follows them
+	// (`commits` counts what is on screen): one read in a render that was dropped is not used later.
 	let firstMounted = rowAtoms[from]?.[0];
 	let shownFirst = useRef<string | undefined>(undefined);
-	let place = useRef<ReadingPlace | undefined>(undefined);
+	let commits = useRef(0);
+	let place = useRef<(ReadingPlace & { commit: number }) | undefined>(undefined);
 	if (
-		active && !place.current && scroller.current
+		active && scroller.current && place.current?.commit !== commits.current
 		&& (arrived.above > 0
 			|| (shownFirst.current !== undefined && firstMounted !== shownFirst.current))
 	) {
-		place.current = readingPlace(scroller.current);
+		let read = readingPlace(scroller.current);
+		place.current = read && { ...read, commit: commits.current };
 	}
 	useLayoutEffect(() => {
 		shownFirst.current = firstMounted;
-		let kept = place.current;
+		let kept = place.current?.commit === commits.current ? place.current : undefined;
 		place.current = undefined;
+		commits.current++;
 		let element = scroller.current;
 		if (!kept || !element) return;
 		let row = element.querySelector(`[data-chat-message-id="${CSS.escape(kept.id)}"]`);
 		if (!row) return;
 		let moved = row.getBoundingClientRect().top - element.getBoundingClientRect().top - kept.top;
-		if (Math.abs(moved) >= 1) element.scrollTop += moved;
+		if (Math.abs(moved) < 1) return;
+		element.scrollTop += moved;
+		scripted.current = element.scrollTop;
 	});
 	useEffect(() => {
 		if (from === 0) return;
@@ -1310,21 +1327,53 @@ export let Transcript = memo(function Transcript(
 	let olderRow = useRef<HTMLParagraphElement>(null);
 	let nearTop = useRef(false);
 	let mountedAll = from === 0;
-	// At most one page for each thing the reader does (a turn of the wheel, a key, a drag): one that
-	// lands, its rows mounted above the reader, does not ask for the next by itself. A pane too short to
-	// scroll has nothing the reader can do, so it asks.
+	// At most one page for each thing the reader does to go up (a scroll up of their own, a turn of the
+	// wheel, a press, a touch, or a key that goes up from the very top): one that lands, its rows put
+	// above the reader, does not ask for the next by itself. A page that brought nothing to draw is
+	// not one, and a pane too short to scroll, where the reader can do nothing, asks.
 	let armed = useRef(true);
+	let askedFirst = useRef<string | undefined>(undefined);
 	let olderNow = useRef(() => {});
 	olderNow.current = () => {
 		if (!nearTop.current || !mountedAll || !older) return;
 		let element = scroller.current;
 		if (!armed.current && element && element.scrollHeight > element.clientHeight + 1) return;
+		// The observer says so a frame late: rows put above since may have taken the reader away.
+		let row = olderRow.current?.getBoundingClientRect();
+		let pane = element?.getBoundingClientRect();
+		if (row && pane && row.bottom < pane.top - OLDER_MARGIN_PX) return;
 		armed.current = false;
+		askedFirst.current = flat[0];
 		onOlder?.();
 	};
 	let reached = () => {
 		armed.current = true;
 		olderNow.current();
+	};
+	// When the reader last did something that scrolls (a key, the wheel, a press, a touch), and
+	// whether a press is held (a drag of the scrollbar): the browser's own moves (keeping its place
+	// as rows above are first drawn) come with none.
+	let handled = useRef(-Infinity);
+	let pressing = useRef(false);
+	let handling = () => {
+		handled.current = performance.now();
+	};
+	useEffect(() => {
+		let up = () => {
+			pressing.current = false;
+			handling();
+		};
+		window.addEventListener("pointerup", up);
+		window.addEventListener("pointercancel", up);
+		return () => {
+			window.removeEventListener("pointerup", up);
+			window.removeEventListener("pointercancel", up);
+		};
+	}, []);
+	// A key that would go up, or a focus that moves, at the very top, where it scrolls nothing.
+	let atTop = (event: { key?: string }) => {
+		if (event.key !== undefined && !["Home", "PageUp", "ArrowUp"].includes(event.key)) return;
+		if ((scroller.current?.scrollTop ?? 1) <= 1) reached();
 	};
 	useEffect(() => {
 		let row = olderRow.current;
@@ -1341,6 +1390,14 @@ export let Transcript = memo(function Transcript(
 		};
 	}, [older]);
 	useEffect(() => olderNow.current(), [entries, mountedAll]);
+	// A page that brought nothing to draw: the next is read as if the reader had asked again.
+	useEffect(() => {
+		let asked = askedFirst.current;
+		askedFirst.current = undefined;
+		if (asked !== undefined && flat[0] === asked) reached();
+		// Once each page applied (`paged`), against what was first when it was asked for.
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, [paged]);
 	// A link's message held but drawing nothing, with no row before it held: the row it is shown at is
 	// in an older page, read until it is here.
 	let unplaced = !!sourceDestination && rowOf.get(sourceDestination.source.messageId) === null;
@@ -1360,10 +1417,11 @@ export let Transcript = memo(function Transcript(
 		pinned.current = false;
 		flush.current = false;
 		follow.current = false;
-		// The jump is not the reader reaching the top: it reads no older page by itself.
+		// The jump is not the reader going up: it reads no older page by itself.
 		armed.current = false;
 		cancelAnimationFrame(pin.current);
 		message.scrollIntoView({ block: "center", inline: "nearest" });
+		scripted.current = scroller.current?.scrollTop;
 		let exact = highlightSource(sourceOwner.current, message, destination.source);
 		message.dataset.sourceExact = String(exact);
 		onSourceShown?.(destination.token);
@@ -1377,10 +1435,14 @@ export let Transcript = memo(function Transcript(
 
 	let view = (
 		<div
+			aria-label="Messages"
 			className="chat-scroll flex min-h-0 min-w-0 flex-1 flex-col overflow-auto pt-3 text-left"
 			data-chat-scroll=""
 			data-focus-boundary=""
 			ref={scroller}
+			role="region"
+			// Reachable by the keyboard, so its keys scroll it and go up to older pages.
+			tabIndex={0}
 			onPointerOver={event => {
 				pointing.current = !!(event.target as Element).closest(
 					".chat-message-body, [data-chat-head]",
@@ -1408,7 +1470,14 @@ export let Transcript = memo(function Transcript(
 				// Near the newest line is following it; moving up leaves it.
 				if (pinned.current) follow.current = true;
 				else if (top < scrolledTo.current) follow.current = false;
+				// The reader's own way up may read a page: not Chat's (a jump, the place kept, which go no
+				// higher than where they set it), nor the browser's, which comes with nothing the reader did.
+				let ours = scripted.current !== undefined && top >= scripted.current - 0.5;
+				scripted.current = undefined;
+				let theirs = pressing.current || performance.now() - handled.current < READER_MOVES_MS;
+				let up = top < scrolledTo.current - 0.5;
 				scrolledTo.current = top;
+				if (up && !ours && theirs) reached();
 			}}
 		>
 			<span
@@ -1594,10 +1663,26 @@ export let Transcript = memo(function Transcript(
 	return (
 		<div
 			className="chat-scroll-host flex min-h-0 min-w-0 flex-1 flex-col"
-			onWheel={reached}
-			onKeyDown={reached}
-			onPointerDown={reached}
-			onTouchStart={reached}
+			onWheel={() => {
+				handling();
+				reached();
+			}}
+			onKeyDown={event => {
+				handling();
+				atTop(event);
+			}}
+			onFocus={() => atTop({})}
+			onPointerDown={() => {
+				pressing.current = true;
+				handling();
+				reached();
+			}}
+			onTouchStart={() => {
+				handling();
+				reached();
+			}}
+			onTouchMove={handling}
+			onTouchEnd={handling}
 		>
 			{view}
 			<OverlayScrollbar content={stack} scroller={scroller} />

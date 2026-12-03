@@ -1703,6 +1703,7 @@ export function Chat(
 			threads={transcriptThreads}
 			entries={shownEntries}
 			older={!!transcript.older}
+			paged={transcript.low?.id}
 			onOlder={readOlder}
 			onDelete={deleteMessage}
 			onReact={reactTo}
