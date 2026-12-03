@@ -1,5 +1,7 @@
 import type { Session } from "@chopin/protocol";
 
+import { ordinal } from "./delivery";
+
 /** Where a machine that cannot be connected to is explained, and what to do about it. */
 export const PLANNER_HOW_TO_FIX =
 	"https://github.com/githubnext/chopin/blob/main/docs/chopin-cli.md#cant-connect-to-a-machine";
@@ -12,6 +14,7 @@ export const PLANNER_HOW_TO_FIX =
  *
  * Plain words, with none of Chopin's own terms (no Planner, attach, hold or Decisions, and no
  * mention of Chopin) and a machine, not a Planner, as the subject: `starting` is connecting to it,
+ * or waiting its turn there, with its place, while a cap on one person's holds it back,
  * `cant-start` is not being able to, with why as the machine reported it (or, from one that cannot
  * say, what Chopin saw of it) and when it was last tried, never how often (`attempt` and
  * `attempts` are for the rules, not the words);
@@ -90,6 +93,9 @@ export function plannerStatus(
 			login: planner.login,
 			...(seen ? { seen } : {}),
 		};
+	}
+	if (planner.waiting !== undefined) {
+		return { kind: "starting", text: `Waiting for ${where}, ${ordinal(planner.waiting)} in line` };
 	}
 	let failure = planner.failure;
 	if (!failure) {

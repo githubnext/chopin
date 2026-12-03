@@ -186,6 +186,12 @@ export declare namespace Session {
 			machine?: string;
 			failure?: PlannerStartFailure;
 			attempt?: number;
+			/**
+			 * Its place among its person's Planners that wait on that machine, from 1, while the
+			 * server's cap on how many Planners one person runs at once on a machine that isn't theirs
+			 * holds it back: the machine isn't asked to start it until one of theirs there stops.
+			 */
+			waiting?: number;
 		}
 		| { state: "none" };
 

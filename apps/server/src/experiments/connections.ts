@@ -1,7 +1,7 @@
 import { createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Source } from "@chopin/experiment";
 import type { ResourcesReport, SandboxReport } from "@chopin/protocol/connector";
-import { admit, DEFAULT_CAPS, fairOrder, Turns } from "./fair-share";
+import { admit, DEFAULT_CAPS, fairOrder, Turns, under } from "./fair-share";
 import type { Caps, Turn } from "./fair-share";
 import { fail, fingerprint } from "./service";
 
@@ -495,17 +495,25 @@ export class Connections {
 			: this.#order(machineId).map(waiting => waiting.documentId);
 	}
 	/**
-	 * The builds waiting on a machine in the order they start: its owner's first, in line, then the
-	 * others' in turn (`fairOrder`).
+	 * The builds waiting on a machine in the order they start, as admission takes them: its owner's
+	 * first, in line, then the others' in turn (`fairOrder`); and after all of those, a person's
+	 * that their cap holds back until one of theirs ends.
 	 */
 	#order(machineId: string) {
 		let turns = this.#turnsOn(machineId);
-		return fairOrder(
+		let owner = this.newest(machineId)?.owner;
+		let fair = fairOrder(
 			this.#slots.get(machineId)?.waiting ?? [],
-			this.newest(machineId)?.owner,
+			owner,
 			user => turns.last(user),
 			waiting => waiting.user,
 		);
+		let free = admit(fair, owner, Infinity, (user, more) => this.#underCap(machineId, user, more));
+		return [...free, ...fair.filter(entry => !free.includes(entry))];
+	}
+	/** Whether `user` may hold `more` slots on a machine beside those they hold now. */
+	#underCap(machineId: string, user: string, more: number) {
+		return under(this.caps.runs, this.#working(machineId, user) + more);
 	}
 	#turnsOn(machineId: string) {
 		let turns = this.#turns.get(machineId) ?? new Turns();
@@ -534,8 +542,7 @@ export class Connections {
 	 * that holds no build slot: always on their own machine, else while under `caps.runs`.
 	 */
 	underCap(machineId: string, user: string, running = 0) {
-		return this.newest(machineId)?.owner === user
-			|| this.#working(machineId, user) + running < this.caps.runs;
+		return this.newest(machineId)?.owner === user || this.#underCap(machineId, user, running);
 	}
 	/** Work of `user`'s other than a build started on a machine: it was their turn. */
 	served(machineId: string, user: string) {
@@ -714,29 +721,37 @@ export class Connections {
 	/**
 	 * Fit what holds a machine's slots to how many builds it runs at once: past it, the latest
 	 * asked for of the builds not claimed yet go back into line by when they were asked for, which
-	 * puts them at its head; below it, what waits starts in `fairOrder`: the machine owner's builds
-	 * first, earliest asked for first, then everyone else's in turn, skipping a person who already
-	 * holds `caps.runs` slots there. A claimed build keeps its slot, whatever the count.
+	 * puts them at its head, others' before its owner's; below it, what waits starts in `#order`:
+	 * the machine owner's builds first, earliest asked for first, then everyone else's in turn,
+	 * skipping a person who already holds `caps.runs` slots there, where that is set. A claimed build
+	 * keeps its slot, whatever the count.
 	 */
 	#promote(machineId: string) {
 		let slots = this.#slots.get(machineId);
 		if (!slots || this.#recovering) return;
 		let capacity = this.capacity(machineId);
-		while (slots.held.length > capacity) {
-			let latest = slots.held.reduce<Held | undefined>(
-				(found, value) => !value.claimed && (!found || value.at >= found.at) ? value : found,
-				undefined,
-			);
-			if (!latest) break;
-			this.#giveBack(machineId, latest);
-		}
 		let owner = this.newest(machineId)?.owner;
+		while (slots.held.length > capacity) {
+			// Others' slots go back before its owner's, so the owner's work still goes first.
+			let latest = (others: boolean) =>
+				slots.held.reduce<Held | undefined>(
+					(found, value) =>
+						!value.claimed && (value.user !== owner) === others
+							&& (!found || value.at >= found.at)
+							? value
+							: found,
+					undefined,
+				);
+			let back = latest(true) ?? latest(false);
+			if (!back) break;
+			this.#giveBack(machineId, back);
+		}
 		let turns = this.#turnsOn(machineId);
 		let starting = admit(
 			this.#order(machineId),
 			owner,
 			capacity - slots.held.length,
-			(user, more) => this.#working(machineId, user) + more < this.caps.runs,
+			(user, more) => this.#underCap(machineId, user, more),
 		);
 		for (let entry of starting) {
 			slots.waiting = slots.waiting.filter(value => value !== entry);

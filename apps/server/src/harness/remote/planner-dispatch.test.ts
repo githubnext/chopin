@@ -47,6 +47,7 @@ import { GUEST_PLANNER_OUTDATED } from "../../ai/payer";
 import { createDocument } from "../../mcp/hosted";
 import { createNewDocument } from "../../agent/new-documents";
 
+import type { Caps } from "../../experiments/fair-share";
 import type { GitHubApp } from "../../github/app";
 import type { RepositoryPage } from "../../github/client";
 import type { RemotePlanner } from "./registry";
@@ -74,13 +75,15 @@ async function dispatchServer(
 	 * `planners: false` is a server that runs no Planner on machines, as with AGENT=off; `ai` one that
 	 * hands Planner sessions launches on people's AI accounts.
 	 */
-	{ planners: runsPlanners = true, ai = false, sharedSetup, app }: {
+	{ planners: runsPlanners = true, ai = false, sharedSetup, app, caps }: {
 		planners?: boolean;
 		ai?: boolean;
 		/** False: links that take no AI launches don't share their machine's setup, as a deployment's. */
 		sharedSetup?: false;
 		/** The GitHub App launches' tokens are minted with. */
 		app?: GitHubApp;
+		/** What one person may run at once on a machine that isn't theirs; none unless said. */
+		caps?: Caps;
 	} = {},
 ) {
 	let linked = await linkAuth();
@@ -137,6 +140,7 @@ async function dispatchServer(
 				...runsPlanners ? { planners } : {},
 				...ai ? { ai: () => ({}) as never } : {},
 				...app ? { app } : {},
+				...caps ? { caps } : {},
 				attachments: () => server.attachments,
 				documentOpen: id => open.has(id),
 				plannerStatus: id => announced.push(id),
@@ -3092,6 +3096,43 @@ describe("choosing a teammate's shared machine for a document", () => {
 			.toEqual({ error: "workspace-busy: workspace-busy" });
 	});
 
+	it("offers teammates' investigations in turn: whoever started one longest ago goes first", async () => {
+		let { machine, choose, send, channel } = await dispatchServer({ app: teamApp().app });
+		let box = await machine("guest", "U_guest", "build-box", { bare: true, shared: true });
+		await choose("member", box.id);
+		await choose("rival", box.id);
+		let queue = async (login: string) => {
+			let id = crypto.randomUUID();
+			await send(`/api/documents/${channel.id}/experiments`, {
+				login,
+				body: { id, brief: "Measure startup" },
+			});
+			let started = await send(`/api/documents/${channel.id}/experiments/${id}/run`, {
+				login,
+				body: {},
+			});
+			expect(started.status).toBe(200);
+			return id;
+		};
+		let first = await queue("member");
+		expect(await box.call("wait_for_work")).toMatchObject({ id: first, kind: "experiment" });
+		expect(await box.call("claim_experiment", { id: first })).toMatchObject({ guest: true });
+		await send(`/api/documents/${channel.id}/experiments/${first}/cancel`, {
+			login: "member",
+			body: {},
+		});
+		// member asked first, but their turn was taken by the claim: rival's goes next.
+		let again = await queue("member");
+		let rivals = await queue("rival");
+		expect(await box.call("wait_for_work")).toMatchObject({ id: rivals, kind: "experiment" });
+		expect(await box.call("claim_experiment", { id: rivals })).toMatchObject({ guest: true });
+		await send(`/api/documents/${channel.id}/experiments/${rivals}/cancel`, {
+			login: "rival",
+			body: {},
+		});
+		expect(await box.call("wait_for_work")).toMatchObject({ id: again, kind: "experiment" });
+	});
+
 	it("starts nothing of its owner's on a machine that drains, and says so", async () => {
 		let { machine, choose, send, channel } = await dispatchServer();
 		let laptop = await machine("member", "U_member", "laptop", {
@@ -3169,9 +3210,10 @@ describe("choosing a teammate's shared machine for a document", () => {
 		});
 	});
 
-	it("runs one of a teammate's Planners at a time, and the next once that one leaves", async () => {
-		let { machine, choose, send, storage, channel, url } = await dispatchServer();
-		let box = await machine("guest", "U_guest", "build-box", { bare: true, shared: true });
+	it("runs one of a teammate's Planners at a time where the server caps them, and the next once that one leaves", async () => {
+		let { machine, choose, send, storage, channel, url, runtime, announced, listing } =
+			await dispatchServer({ caps: { planners: 1, runs: 2 } });
+		let box = await machine("rival", "U_rival", "build-box", { bare: true, shared: true });
 		let second = await storage.channels.create({
 			id: crypto.randomUUID(),
 			repositoryId: channel.repositoryId,
@@ -3189,10 +3231,26 @@ describe("choosing a teammate's shared machine for a document", () => {
 		expect(chosen.status).toBe(200);
 		// member may run one Planner at a time on a machine that isn't theirs.
 		expect(await box.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
+		// The second's people are told it waits its turn there, first of member's, not that it starts.
+		expect(await runtime.plannerStarting(second.id)).toEqual({
+			login: "rival",
+			machineId: box.id,
+			waiting: 1,
+		});
+		expect(announced).toContain(second.id);
+		// Its owner sees the one it was asked to start, before it attaches, as member's.
+		let listed = (await listing("rival")).find(value => value.id === box.id);
+		expect(listed?.work).toEqual([{
+			kind: "planner",
+			id: channel.id,
+			login: "member",
+			document: { id: channel.id, title: expect.any(String), url: expect.any(String) },
+		}]);
 		// The first goes back to Default machine, which places it nowhere: the second starts.
 		await choose("member", null);
 		let next = await box.poll([channel.id]);
 		expect(next.planners).toEqual([{ id: second.id, url }]);
+		expect(await runtime.plannerStarting(second.id)).toEqual({ login: "rival", machineId: box.id });
 	});
 
 	it("takes the choice back when its owner stops sharing the machine, and stops its Planner", async () => {
