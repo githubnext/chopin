@@ -296,6 +296,8 @@ Add an optional `publish({ job, artifact, commit })` hook only when saving the f
 
 Background workers never share the Planner's conversation session. Each stage runs its own named `HarnessAgent` with a fresh disposable session and fixed structured output schema: four agents for research (public evidence, private document analysis, private report synthesis, and private answer synthesis), `summaryAgent` for document descriptions, and `researchBriefAgent` for Chat research offers.
 
+Where work runs on its payer's own AI accounts, a worker names its model from their accounts' models (`workerCredential`, `runModel`): the operator's `MODEL` or `HISTORY_MODEL` where those offer it, else their default, else their first. Where their models can't be listed, the job fails with `models-unread` before any session opens and is tried again. The machine's own person's worker names none instead, so their machine runs its default. The artifact records the model that ran.
+
 ### Private worker
 
 Private workers declare an empty tool list (`activeTools: []`), giving them zero access to MCP servers, web search, URL fetch, repository files, shells, or plugins. They can finish only by returning valid structured output.
