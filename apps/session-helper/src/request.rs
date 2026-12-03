@@ -48,7 +48,7 @@ pub enum Response {
 	Attached { ok: bool, compartment: u32 },
 	Joined { ok: bool, sid: String },
 	Swept { ok: bool, removed: Vec<String> },
-	Status { ok: bool, version: &'static str, records: usize, ended: Vec<Ended> },
+	Status { ok: bool, version: &'static str, records: usize, leaving: Vec<Leaving>, ended: Vec<Ended> },
 	Done { ok: bool },
 	Refused { ok: bool, code: &'static str, message: String },
 }
@@ -60,6 +60,14 @@ pub struct Ended {
 	#[serde(rename = "agentUserName")]
 	pub agent: String,
 	pub reason: String,
+}
+
+/// A member of a Planner's group Windows wouldn't take out yet, which the helper keeps trying to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Leaving {
+	pub group: String,
+	#[serde(rename = "agentUserName")]
+	pub agent: String,
 }
 
 impl Response {
