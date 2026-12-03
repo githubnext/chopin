@@ -3,7 +3,7 @@ import { afterEach, expect, test } from "bun:test";
 import * as edit from "../plan/edit";
 import * as Service from "../plan/service";
 import { openPlan } from "../testing/plan";
-import { readOpenCard, StoredCards } from "./inbox-card";
+import { readOpenCard, readSettledCard, StoredCards } from "./inbox-card";
 import * as Questions from "./service";
 
 import type { Plan } from "../plan/service";
@@ -140,4 +140,52 @@ test("lets a restored document go once its time is up", async () => {
 		value: { id: context.id },
 	});
 	expect(loads()).toBe(2);
+});
+
+test("a settled card reads as its document shows it, with who settled it; an open one does not", async () => {
+	let context = await withCards("inbox-past", "inbox-past-2");
+	plans.push(context.plan);
+	let reading = {
+		live: () => context.plan,
+		revision: () => Promise.reject(new Error("an open document is not read from storage")),
+		load: () => Promise.reject(new Error("an open document is not read from storage")),
+		stored: new StoredCards(),
+	};
+	let [answered, cancelled] = context.ids as [string, string];
+	expect(await readSettledCard(reading, context.channel.id, answered)).toBeUndefined();
+
+	let option = context.plan.records.get(answered)!.definition.questions[0]!.options[0]!;
+	await Questions.answerDecision(context.plan, context.server, context.channel.id, {
+		decisionId: answered,
+		revision: 0,
+		resolver: "mona",
+		optionIds: [option.id],
+	});
+	await Questions.withdraw(context.plan, context.server, context.channel.id, cancelled, "ana");
+	await Service.drain(context.plan);
+
+	let past = await readSettledCard(reading, context.channel.id, answered);
+	expect(past).toMatchObject({
+		card: { id: answered, status: "answered", title: "Region", answer: "US East" },
+		value: {
+			id: answered,
+			status: "decided",
+			by: "mona",
+			questions: [{ header: "Region", answer: "US East", choices: [option.id] }],
+		},
+		meta: { status: "decided", resolver: "mona", owner: "mona" },
+	});
+	expect(past!.meta.decidedAt).toBeNumber();
+	expect(await readOpenCard(reading, context.channel.id, answered)).toBeUndefined();
+
+	// Its document no longer holds a cancelled card: it reads from its record, with no status.
+	let withdrawn = await readSettledCard(reading, context.channel.id, cancelled);
+	expect(withdrawn).toMatchObject({
+		card: { id: cancelled, status: "cancelled" },
+		value: { id: cancelled, by: "ana", questions: [{ header: "Region" }] },
+		meta: { resolver: "ana" },
+	});
+	expect(withdrawn!.value).not.toHaveProperty("status");
+	expect(withdrawn!.value.questions[0]).not.toHaveProperty("answer");
+	expect(await readSettledCard(reading, context.channel.id, "missing")).toBeUndefined();
 });

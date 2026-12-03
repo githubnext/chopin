@@ -4435,18 +4435,16 @@ registerNavigationRoutes(router, hostedAuth, { storage });
 const inboxHolds = new InboxHolds();
 /** Stored documents kept restored briefly for the inbox's card reads. */
 const storedCards = new Questions.StoredCards();
+/** How the inbox reads a card: from its document's live room, else from storage. */
+const cardReading: Questions.CardReading = {
+	live: id => Rooms.get(id)?.plan,
+	revision: async id => (await storage.channels.get(id))?.revision,
+	load: id => storage.collaboration.load(id, hostedAuth.clock()),
+	stored: storedCards,
+};
 registerDecisionInboxRoutes(router, hostedAuth, {
-	readCard: (channelId, cardId) =>
-		Questions.readOpenCard(
-			{
-				live: id => Rooms.get(id)?.plan,
-				revision: async id => (await storage.channels.get(id))?.revision,
-				load: id => storage.collaboration.load(id, hostedAuth.clock()),
-				stored: storedCards,
-			},
-			channelId,
-			cardId,
-		),
+	readCard: (channelId, cardId) => Questions.readOpenCard(cardReading, channelId, cardId),
+	readPast: (channelId, cardId) => Questions.readSettledCard(cardReading, channelId, cardId),
 	answer: input =>
 		answerFromInbox({
 			channels: storage.channels,

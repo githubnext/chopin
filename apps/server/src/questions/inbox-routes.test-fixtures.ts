@@ -21,7 +21,7 @@ import type {
 import type { JsonValue } from "../storage/model";
 import type { StorageAdapter } from "../storage/port";
 import type { InboxAnswerInput, InboxAnswerOutcome } from "./inbox-routes";
-import type { InboxCardState } from "./inbox-card";
+import type { InboxCardState, PastCardState } from "./inbox-card";
 
 export const NOW = new Date("2026-08-21T12:00:00.000Z");
 export const ORIGIN = "https://chopin.test";
@@ -168,11 +168,17 @@ export async function setup(storage: StorageAdapter = new MemoryStorage()) {
 	let reads: Array<[string, string]> = [];
 	let answer = saved;
 	let card: InboxCardState | undefined;
+	let past: PastCardState | undefined;
+	let pastReads: Array<[string, string]> = [];
 	let router = new Router();
 	registerDecisionInboxRoutes(router, auth, {
 		readCard: async (channelId, cardId) => {
 			reads.push([channelId, cardId]);
 			return card;
+		},
+		readPast: async (channelId, cardId) => {
+			pastReads.push([channelId, cardId]);
+			return past;
 		},
 		answer: input => {
 			answers.push(input);
@@ -236,6 +242,7 @@ export async function setup(storage: StorageAdapter = new MemoryStorage()) {
 		lease,
 		answers,
 		reads,
+		pastReads,
 		document,
 		project,
 		send,
@@ -245,6 +252,9 @@ export async function setup(storage: StorageAdapter = new MemoryStorage()) {
 		},
 		setCard(next: InboxCardState | undefined) {
 			card = next;
+		},
+		setPast(next: PastCardState | undefined) {
+			past = next;
 		},
 	};
 }
@@ -267,9 +277,11 @@ export async function nulAnswers(context: Awaited<ReturnType<typeof setup>>) {
 		`/api/decisions/history?q=${encodeURIComponent("\0")}`,
 		`/api/decisions/history?q=yes&cursor=${listCursor(1, "a\0b", document)}`,
 		`/api/decisions?cursor=${listCursor(1, "a\0b", document)}`,
+		`/api/decisions/history?cursor=${listCursor(1, "a\0b", document)}`,
 		"/api/decisions/history?q=yes",
 		`/api/decisions/history?q=yes&cursor=${listCursor(1, "ab", document)}`,
 		`/api/decisions?cursor=${listCursor(1, "ab", document)}`,
+		`/api/decisions/history?cursor=${listCursor(1, "ab", document)}`,
 	];
 	let answers: Record<string, number | undefined> = {};
 	for (let path of paths) answers[path] = (await context.send(path))?.status;

@@ -386,4 +386,38 @@ describe("answering from the Decisions inbox", () => {
 			),
 		).toEqual({ ok: false, code: "unknown-decision" });
 	});
+
+	it("never answers a past decision, at whatever revision it names", async () => {
+		let context = await document();
+		let { id, question } = await plannerCard(context);
+		let answer = (cardId: string, revision: number, option: string) =>
+			answerFromInbox(
+				context.deps,
+				context.input(cardId, revision, { [question.id]: { optionIds: [option] } }),
+			);
+		expect(await answer(id, 0, question.options[0]!.id)).toMatchObject({ ok: true });
+		let saved = context.plan.records.get(id);
+		for (let revision of [0, 1, 2, 9]) {
+			expect(await answer(id, revision, question.options[1]!.id)).toEqual({
+				ok: false,
+				code: "already-settled",
+				status: "answered",
+				resolver: "mona",
+			});
+		}
+		expect(context.plan.records.get(id)).toBe(saved);
+
+		let withdrawn = await plannerCard(context);
+		await Questions.withdraw(context.plan, context.server, context.channel.id, withdrawn.id, "ana");
+		let closed = context.plan.records.get(withdrawn.id);
+		expect(
+			await answerFromInbox(
+				context.deps,
+				context.input(withdrawn.id, 0, {
+					[withdrawn.question.id]: { optionIds: [withdrawn.question.options[0]!.id] },
+				}),
+			),
+		).toMatchObject({ ok: false, code: "already-settled", status: "cancelled" });
+		expect(context.plan.records.get(withdrawn.id)).toBe(closed);
+	});
 });
