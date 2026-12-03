@@ -18,7 +18,7 @@ import {
 import { availableParallelism, tmpdir } from "node:os";
 import { once } from "node:events";
 import { type AddressInfo, createServer } from "node:net";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
@@ -49,6 +49,7 @@ import {
 } from "./sandbox";
 import { answerTokens } from "./testing/github-grant";
 import { diskImage, type SpareState } from "./workspace";
+import { guestFolder } from "./guests";
 
 /**
  * Real microVMs, on this machine's KVM: what a guest can reach, write and keep. They run where
@@ -377,6 +378,74 @@ describe.skipIf(!usable)("an agent in its microVM", () => {
 			expect(readdirSync(join(repository, ".git", "hooks")).includes("post-commit")).toBe(false);
 		},
 		120_000,
+	);
+
+	test(
+		"a guest launch reads only its own folder: never another guest launch's, the owner's checkout or the state directory",
+		async () => {
+			// Two guests' launches, each with its own clone, tokens and agent state.
+			let launchOf = (name: string) => {
+				let guest = guestFolder(base, name);
+				mkdirSync(`${guest.slot}.tokens`, { recursive: true, mode: 0o700 });
+				mkdirSync(`${guest.slot}.agent`, { recursive: true, mode: 0o700 });
+				writeFileSync(join(`${guest.slot}.tokens`, "github"), `ghs_${name}_token\n`);
+				spawnSync("git", ["clone", "-q", "--no-checkout", repository, guest.repo]);
+				return guest;
+			};
+			let first = launchOf("guest-a");
+			let second = launchOf("guest-b");
+			let launch = (guest: typeof first, script: string): Launch => ({
+				kind: "build",
+				command: ["bash", "-c", script],
+				cwd: "/work/repo",
+				env: {},
+				stdin: "ignore",
+				guest: true,
+				own: [`${guest.slot}.tokens`, `${guest.slot}.agent`],
+				agentHome: `${guest.slot}.agent`,
+				repository: { source: join(guest.repo, ".git"), path: "/work/repo" },
+			});
+			let seen = (path: string) => `(test -e ${path} && echo seen ${path}) || echo hidden`;
+			try {
+				// The first writes in its own agent state.
+				let kept = await run(launch(first, `echo kept by the first > ${first.slot}.agent/kept`));
+				expect(kept.code).toBe(0);
+				expect(readFileSync(join(`${first.slot}.agent`, "kept"), "utf8")).toBe(
+					"kept by the first\n",
+				);
+				// The second, with the first's folder still on the host, finds none of it.
+				let other = await run(launch(
+					second,
+					[
+						`cat ${second.slot}.tokens/github`,
+						"git log --oneline | wc -l",
+						seen(first.folder),
+						seen(`${first.slot}.tokens/github`),
+						seen(`${first.slot}.agent/kept`),
+						seen(repository),
+						// Where its own folder is shared, the folders above it are there to hold it, and
+						// hold nothing else.
+						`ls -A ${join(base, "guests")}`,
+						`ls -A ${base}`,
+					].join("; "),
+				));
+				expect(other.code).toBe(0);
+				expect(other.out.trim().split("\n")).toEqual([
+					"ghs_guest-b_token",
+					"1",
+					"hidden",
+					"hidden",
+					"hidden",
+					"hidden",
+					basename(second.folder),
+					"guests",
+				]);
+			} finally {
+				rmSync(first.folder, { recursive: true, force: true });
+				rmSync(second.folder, { recursive: true, force: true });
+			}
+		},
+		180_000,
 	);
 
 	test(
@@ -1448,6 +1517,7 @@ async function spareMachine(gate?: LaunchGate) {
 				registered: {},
 				resolve: async () => resolved,
 				serially: (_repository, action) => action(),
+				guest: () => Promise.reject(new Error("No guest launches here.")),
 			},
 			directory: base,
 			output,

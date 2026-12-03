@@ -495,12 +495,27 @@ export class LaunchStore implements SessionStore {
 }
 
 /**
+ * Chopin keeps its repositories' databases, but couldn't give a guest launch a login of its own to
+ * its repository's (`why`): it doesn't start, rather than keep its sessions where no later launch
+ * finds them, or in the machine's own database, which every launch here shares.
+ */
+export class GuestStoreUnavailable extends Error {
+	override name = "GuestStoreUnavailable";
+	constructor(readonly why: string) {
+		super(`Chopin couldn't give this launch a login to its repository's database (${why}).`);
+	}
+}
+
+/**
  * Where a managed launch keeps its Atomic sessions, for `keepSessionsIn` to write into its own
  * Atomic directory, `atomicDirectory`: a login of its own to its repository's database, asked for
  * with its credential, when Chopin keeps those; this machine's own database from a Chopin that
  * keeps none; undefined (its sessions stay on this machine) when there is no store, or Chopin
- * refused one or couldn't be asked, which it says. A launch's own login ends with
- * `stopLaunchStore`.
+ * refused one or couldn't be asked, which it says. A `guest` launch, for someone other than the
+ * machine's owner, never gets the machine's own database, which every launch here would share: its
+ * sessions stay in its own agent state, which goes when it ends, where Chopin keeps no repository
+ * databases, and where it does but couldn't give it a login of its own, it doesn't start
+ * (`GuestStoreUnavailable`). A launch's own login ends with `stopLaunchStore`.
  */
 export async function launchStore(
 	store: AgentStore | undefined,
@@ -515,9 +530,13 @@ export async function launchStore(
 		refusedRetryMs?: number;
 		/** The first wait before a launch's first ask is tried again, doubled each time; for tests. */
 		startRetryMs?: number;
+		/** A launch for someone other than the machine's owner: never the machine's own database. */
+		guest?: boolean;
 	} = {},
 ): Promise<SessionStore | undefined> {
-	if (!store?.chopin) return store;
+	/** What it has where Chopin keeps no repository databases: the machine's, but never a guest's. */
+	let machineOwn = options.guest ? undefined : store;
+	if (!store?.chopin) return machineOwn;
 	let ask = options.ask ?? repositoryStoreLogin;
 	let login: RepositoryStoreLogin | undefined;
 	let why: string | undefined;
@@ -536,7 +555,7 @@ export async function launchStore(
 					...options.signal ? [options.signal] : [],
 				]),
 			);
-			if (!login) return store;
+			if (!login) return machineOwn;
 			// Only on the server this machine's own login names, which its sandbox lets agents reach.
 			if (hostOf(login.url) !== store.host) why = "Chopin named another database server";
 			break;
@@ -573,6 +592,7 @@ export async function launchStore(
 			login,
 		);
 	}
+	if (options.guest) throw new GuestStoreUnavailable(why ?? "Chopin refused");
 	try {
 		forgetAgentStore(atomicDirectory);
 	} catch {}

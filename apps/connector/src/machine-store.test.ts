@@ -25,6 +25,7 @@ import {
 	AgentStore,
 	forgetAgentStore,
 	forgetMachineStore,
+	GuestStoreUnavailable,
 	LaunchStore,
 	launchStore,
 	provideMachineStore,
@@ -715,6 +716,34 @@ describe("a launch's own login to its repository's database on the connector", (
 			end: async () => {},
 		});
 		expect(elsewhere).toBeUndefined();
+	});
+
+	test("never gives a guest launch the machine's own store: its own login, else none, and a login Chopin couldn't give refuses it", async () => {
+		let store = await machineStore();
+		let atomic = join(folder(), "guest.agent", "atomic");
+		// Chopin keeps its repositories' databases: the guest gets a login of its own.
+		let own = await launchStore(store, { run: "a-run" }, atomic, {
+			...repositoryChopin(),
+			guest: true,
+		});
+		expect(own).toBeInstanceOf(LaunchStore);
+		await (own as LaunchStore).stop();
+		// A Chopin with no repository databases: the owner's launch gets the machine's, a guest none.
+		let none = { ask: async () => undefined };
+		expect(await launchStore(store, { run: "a" }, atomic, none)).toBe(store);
+		expect(await launchStore(store, { run: "a" }, atomic, { ...none, guest: true }))
+			.toBeUndefined();
+		expect(await launchStore(undefined, { run: "a" }, atomic, { guest: true })).toBeUndefined();
+		// Chopin keeps them but couldn't give this one its login: never the machine's in its place.
+		let refused = launchStore(store, { planner: "a" }, atomic, {
+			ask: async () => {
+				throw new ConnectorError("machine-store-unavailable", "x", 503, "the database is busy");
+			},
+			startRetryMs: 1,
+			guest: true,
+		});
+		await expect(refused).rejects.toBeInstanceOf(GuestStoreUnavailable);
+		expect(existsSync(join(atomic, "storage-password"))).toBe(false);
 	});
 
 	test("asks Chopin with the machine token and refuses a login whose URL names another role", async () => {

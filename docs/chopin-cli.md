@@ -292,6 +292,16 @@ How sharing behaves for teammates and owners:
 
 Machines started without `--planner-command` appear disabled for Planner selection.
 
+### What a teammate's work gets on your machine
+
+A teammate's Planner, build or investigation on your machine (a guest launch: one whose requester isn't you) runs apart from everything of yours. Chopin marks each one it sends, and `chopin` gives it:
+
+- **Its own clone:** `chopin` clones the repository from GitHub with that launch's own short-lived token into a folder of the launch's own, `guests/<launch>/` in its state folder (readable only by your user), and the launch's microVM reads only that clone. Your `--checkout` folders, their `.git` (your unpushed branches and uncommitted files), and the clones in `repos/` are never used for it.
+- **Its own state:** its tokens and its agent's state are in that folder too. Your `--env` values and your `--sandbox-write` folders never reach it; a built-in agent's own settings (such as `ATOMIC_ACP_HEADLESS=1`) still do.
+- **Its own sessions:** its Atomic sessions go to its own login to its repository's database. It never uses this machine's own database: when Chopin keeps repository databases but can't give it a login, it doesn't start and says to try again in a moment; when Chopin keeps none, its sessions stay in its folder and go with it.
+- **Nothing left behind:** the folder goes when the launch ends, and a teammate's Planner's disk (`guests/planners/<document>.disk`) goes when the Planner stops running on your machine: when Chopin moves it, sharing is turned off, or `chopin` stops. Its unpushed commits go with it; its sessions stay in its repository's database, so it carries on elsewhere. Whatever a `chopin` that stopped abruptly left in `guests/` is removed when `chopin connect` starts, before anything runs. No teammate's run is kept among your finished runs.
+- **Only metadata in your terminal and log:** `chopin` names a teammate's run by its id, never its document's title, and never shows what its agent or Planner printed or said, even with `CHOPIN_DEBUG=1`, nor asks you to approve its agent's requests.
+
 ## Where things live on this machine
 
 `chopin connect` stores all runtime data inside its state folder (`~/.local/state/chopin/connector` by default), never inside your repository checkouts. See [Where chopin keeps its files](chopin-cli-reference.md#where-chopin-keeps-its-files) for the full list.
@@ -301,6 +311,8 @@ Machines started without `--planner-command` appear disabled for Planner selecti
 | `runs/<run id>.json`, `runs/<run id>.agent/` | Job journal and per-run agent state                                                             | After 15 newer runs finish (`--keep-runs <n>`, or `0` to keep all)            |
 | `planners/<owner>/<repo>/<document id>.disk` | Persistent sparse disk holding a Planner's repository clone                                     | When archived/deleted, Planner reset, unused for 30 days, or machine unpaired |
 | `repos/<owner>/<repo>`                       | On-demand clone for a repository with no `--checkout`                                           | Kept across runs                                                              |
+| `guests/<launch>/`                           | A teammate's run or Planner launch: its own clone, tokens and agent state                       | When it ends, or on the next `chopin connect` after a crash                   |
+| `guests/planners/<document id>.disk`         | A teammate's Planner's disk while it runs on this machine                                       | When the Planner stops running here, or on the next `chopin connect`          |
 | `images/`                                    | Built microVM root images for your agents and Planners                                          | Unused images pruned on connector start                                       |
 | `nvx/`                                       | Pinned NVX microVM runtime and active launch records                                            | Older NVX releases pruned automatically                                       |
 | `git/<process>/`                             | Temporary copy of Git settings used by `chopin`'s own Git commands                              | Removed on exit or on next `chopin connect`                                   |
@@ -373,7 +385,7 @@ Jobs run using the AI accounts that the requesting person connected in Chopin (s
 
 - **Stand-in tokens via local relay.** Inside the microVM, provider variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `COPILOT_GITHUB_TOKEN`, `CHATGPT_ACCESS_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`) hold random stand-in tokens pointing at `chopin`'s local loopback relay (`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`), which the microVM reaches through the proxy as `host.chopin.internal`. The relay attaches the real launch credential in host memory and forwards requests to Chopin's AI proxy. A stand-in token copied out of a microVM is useless.
 - **Provider manifest (`CHOPIN_AI_PROVIDERS`).** Chopin also passes a JSON list of all granted providers (`provider`, `baseUrl`, `apiKey`, `keyVariable`, and optional `headers`) so any coding agent can call every connected provider through the relay without hard-coding provider URLs.
-- **Isolated agent state.** Each run gets its own private state folder (`runs/<run>.agent`, setting `ATOMIC_CODING_AGENT_DIR`, `ATOMIC_ACP_DIR`, `COPILOT_HOME`, `CLAUDE_CONFIG_DIR`, and `CODEX_HOME`). For Atomic, `chopin` generates `models.json` pointing at the relay and sets `ATOMIC_MODEL_CATALOG_URL` to Chopin. None of your host config folders (`~/.atomic`, `~/.copilot`, `~/.claude`) are exposed.
+- **Isolated agent state.** Each run gets its own private state folder (`runs/<run>.agent`, or `guests/<launch>/launch.agent` for a [teammate's](#what-a-teammates-work-gets-on-your-machine), setting `ATOMIC_CODING_AGENT_DIR`, `ATOMIC_ACP_DIR`, `COPILOT_HOME`, `CLAUDE_CONFIG_DIR`, and `CODEX_HOME`). For Atomic, `chopin` generates `models.json` pointing at the relay and sets `ATOMIC_MODEL_CATALOG_URL` to Chopin. None of your host config folders (`~/.atomic`, `~/.copilot`, `~/.claude`) are exposed.
 - **Fail-closed when no AI account is connected.** If the requesting user has no Copilot seat or API key configured in Chopin, the job stops immediately with `chopin needs an AI account to run this, so it didn't start. Add one, then start it again.` Your host credentials are never substituted.
 - **Automatic cleanup.** Launch grants end automatically as soon as the job finishes, expires, or the machine is revoked.
 - **Automatic renewal:** Launches renew automatically before each deadline for as long as the run lasts, swapping stand-in tokens transparently inside the relay without changing anything inside the microVM. Replaced launches stay live for a 2-minute grace window while in-flight requests finish. Transient renewal errors retry with backoff (returning `503 launch-renewing` with `Retry-After` if the old launch lapses meanwhile); if a required provider is permanently removed, the run ends only if its current launch expires before the account is reconnected.
@@ -405,7 +417,7 @@ Remote Planner backends receive their per-session AI grants the same way over th
 When your Chopin server provides a PostgreSQL database for machine agent sessions, pairing and `chopin connect` configure it automatically:
 
 1. `chopin` requests a dedicated database login for this machine, saves it under `agent-store/` (with the password stored separately at mode `0600`), and installs `@bastani/atomic-storage-postgres` (`^0.10.28`) once.
-2. Each Planner, spare Planner and run then asks Chopin, with its own credential, for a login of its own to its repository's database, so a later Planner or build of the same repository on any machine can resume its sessions. It receives a copy of the adapter, its `storage-password` file, and a generated `settings.json` naming that login inside its private microVM state folder (your personal `~/.atomic` is never modified). The login is renewed for as long as the launch runs and ended when it stops. A Chopin without repository databases gives every launch this machine's own database instead.
+2. Each Planner, spare Planner and run then asks Chopin, with its own credential, for a login of its own to its repository's database, so a later Planner or build of the same repository on any machine can resume its sessions. It receives a copy of the adapter, its `storage-password` file, and a generated `settings.json` naming that login inside its private microVM state folder (your personal `~/.atomic` is never modified). The login is renewed for as long as the launch runs and ended when it stops. A Chopin without repository databases gives every launch of yours this machine's own database instead; a [teammate's launch](#what-a-teammates-work-gets-on-your-machine) never gets it.
 3. `chopin`'s proxy automatically allows connections to that database host and port.
 
 If database setup fails, `chopin` prints the reason, shows it on the **Machines** page, and continues running with local session storage until a later `chopin connect` succeeds. `chopin unpair` removes the saved password and disables the database login.
@@ -416,6 +428,7 @@ Agents never edit files inside your local host checkouts:
 
 - **Builds, investigations, and prototypes** fast-clone from your checkout's read-only `.git` directory into the microVM's memory (`git clone --shared`), check out the exact commit, and push kept work to GitHub. When the microVM exits, its workspace disappears cleanly.
 - **Planners** keep a persistent 32 GiB sparse disk (`planners/<owner>/<repo>/<document id>.disk`, taking disk space only for what is written) holding their own clone (`CHOPIN_WORKTREE`), while also mounting your checkout read-only (`CHOPIN_CHECKOUT`) so they can inspect uncommitted files.
+- **A teammate's** build, investigation or Planner does the same from a clone of its own, made with its own token in `guests/<launch>/`, which its Planner reads as `CHOPIN_CHECKOUT`, never from your checkout (see [What a teammate's work gets on your machine](#what-a-teammates-work-gets-on-your-machine)).
 
 Key practical implications:
 

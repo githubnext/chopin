@@ -70,6 +70,8 @@ export type AgentOptions = {
 	limitMs?: number;
 	/** What it is, as `chopin status` names it while it waits for room (see `Launch.what`). */
 	what?: string;
+	/** A guest launch, for someone other than the machine's owner (see `Launch.guest`). */
+	guest?: boolean;
 };
 
 /** An agent stopped because its turn ran past its limit (`AgentOptions.limitMs`). */
@@ -136,7 +138,10 @@ function startAgent(
 	cwd: string,
 	env: NodeJS.ProcessEnv | undefined,
 	stderr: ((chunk: string) => void) | undefined,
-	where: Pick<AgentOptions, "sandbox" | "writable" | "own" | "agentHome" | "repository" | "what">,
+	where: Pick<
+		AgentOptions,
+		"sandbox" | "writable" | "own" | "agentHome" | "repository" | "what" | "guest"
+	>,
 ) {
 	// Every coding agent, a run's or its start check's, is sized as a build.
 	let child = spawnIn(where.sandbox, {
@@ -150,6 +155,7 @@ function startAgent(
 		...(where.own ? { own: where.own } : {}),
 		...(where.agentHome ? { agentHome: where.agentHome } : {}),
 		...(where.repository ? { repository: where.repository } : {}),
+		...(where.guest ? { guest: true } : {}),
 	});
 	let kill = (signal: NodeJS.Signals = "SIGTERM") => {
 		try {
@@ -402,6 +408,7 @@ export async function runAgent(options: AgentOptions): Promise<string> {
 			...(options.agentHome ? { agentHome: options.agentHome } : {}),
 			...(options.repository ? { repository: options.repository } : {}),
 			...(options.what ? { what: options.what } : {}),
+			...(options.guest ? { guest: true } : {}),
 		},
 	);
 	let { connection } = agent;

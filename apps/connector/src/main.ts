@@ -9,6 +9,7 @@ import { withoutGitHub } from "./github-token";
 import type { AgentInfo } from "./acp";
 import { ConnectorStopped, redacted, serveWork } from "./connection";
 import { remote, reportOnRequests } from "./mcp";
+import { sweepGuests } from "./guests";
 import { parseArgs } from "./args";
 import {
 	connectorMessage,
@@ -69,7 +70,7 @@ import { GATEWAY, nvxSupport, type SupportHost, unsupportedWords } from "./nvx";
 import { forgetMachineStore, provideMachineStore, storeReport } from "./machine-store";
 import type { MachineStoreOutcome } from "./machine-store";
 import { HOST_NAME, loopbackName, type SandboxSettings, validHostEntry } from "./sandbox-policy";
-import { runsAgentsApart, sandboxLabel } from "@chopin/protocol/connector";
+import { CONNECTOR_GUESTS_HEADER, runsAgentsApart, sandboxLabel } from "@chopin/protocol/connector";
 import {
 	hostSize,
 	keepLimits,
@@ -249,6 +250,11 @@ async function unpairCommand(args: string[]) {
 	let url = await server();
 	let result = await unpair(url, stateDirectory());
 	forgetMachineStore(stateDirectory());
+	// What guest launches left goes too, unless a connector still runs them: each of its launches
+	// removes its own as it ends, which the revocation ends.
+	if (!(await connectors(stateDirectory())).some(item => item.running)) {
+		await sweepGuests(stateDirectory());
+	}
 	// Its Planners' disks go with it; one a running microVM has goes when that connector stops.
 	await sweepPlannerDisks({
 		directory: stateDirectory(),
@@ -495,6 +501,8 @@ export async function connect(args: string[], injected: Injected = {}) {
 	}
 	// A built-in agent's own variables come first, so an --env for one of them wins.
 	let env = saved?.env ?? environment([...builtIn?.env ?? [], ...parsed.lists.get("env") ?? []]);
+	/** What a guest launch's agent gets of `env`: the built-in agent's own variables, no owner's. */
+	let agentEnv = environment(AGENTS.find(item => item.id === agentId)?.env ?? []);
 	let keepRuns = saved ? saved.keepRuns : runsToKeep(parsed.options.get("keep-runs"));
 	// `--no-planner-spare`, or CHOPIN_PLANNER_SPARE=0 in chopin's own environment: no spare Planners.
 	let spareOff = (saved ? saved.plannerSpare === false : parsed.flags.has("no-planner-spare"))
@@ -611,6 +619,9 @@ export async function connect(args: string[], injected: Injected = {}) {
 			checkouts: registered,
 		});
 		sweepGitFolders(directory);
+		// What guest launches of a connector that crashed left goes before anything starts: no later
+		// launch may read it. Before the sandbox opens, which lets go of what it kept of their disks.
+		await sweepGuests(directory);
 		// Its agents' pool: the limits its owner last saved in Chopin, kept for this start until Chopin
 		// answers, held together by one cgroup where the machine can.
 		let host = hostSize();
@@ -792,7 +803,8 @@ export async function connect(args: string[], injected: Injected = {}) {
 	};
 	try {
 		if (runsAgentsApart(report)) runAgentsIn(report);
-		reportOnRequests(() => pool.headers());
+		// Every request says this connector runs guest launches apart (see `guests.ts`).
+		reportOnRequests(() => ({ ...pool.headers(), [CONNECTOR_GUESTS_HEADER]: "1" }));
 		for (;;) {
 			if (lost) {
 				// Checked again until its user can use the hypervisor's device, then it connects again.
@@ -999,6 +1011,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 							interrupt: stop,
 							failures,
 							env,
+							agentEnv,
 							machine,
 							sandbox,
 							...(agentStore ? { agentStore } : {}),
@@ -1255,6 +1268,9 @@ const HELP = [
 	"      asked for.",
 	"      --install-service connects once, then stops and runs service install, so one command",
 	"      sets up the service. --skip-check passes on to it.",
+	"      Work for someone other than this machine's owner (a guest launch) clones its",
+	"      repository with its own token into a folder of its own, which goes when it ends; it gets",
+	"      none of the owner's checkouts, --env, --sandbox-write folders or session database.",
 	"  status [--json]",
 	"      Show this chopin's version, the server, whether this machine is paired and Chopin",
 	"      still accepts it, the connectors running here and the Planners they run, an agent or",

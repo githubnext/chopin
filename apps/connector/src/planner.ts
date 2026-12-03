@@ -38,6 +38,15 @@ import {
 	tokenFolder,
 } from "./workspace";
 import type { Checkouts } from "./checkouts";
+import {
+	endGuestLaunch,
+	forgetGuestPlanner,
+	type GuestFolder,
+	guestFolder,
+	guestPlannerSlot,
+	makeGuestFolder,
+	makeGuestPlannerFolder,
+} from "./guests";
 import { type Sandbox, SandboxRefused, spawnIn } from "./sandbox";
 import { gitSync, repositoryAt } from "./git-host";
 import { guestRepositoryPath } from "./nvx";
@@ -319,7 +328,7 @@ function toldChopin(how: string, line?: string): Pick<PlannerStartFailure, "how"
 	return { how: checkedHow(how) ?? "", reason: startFailureKind(how, line) };
 }
 
-async function servePlanner(options: {
+type ServedPlanner = {
 	url: string;
 	machine: string;
 	document: string;
@@ -348,7 +357,60 @@ async function servePlanner(options: {
 	again?: () => Promise<boolean>;
 	/** Waits out a backoff before starting again, which a person's asking may cut short. */
 	pause?: (ms: number) => Promise<void>;
-}) {
+};
+
+/**
+ * Guest Planners' disks still being removed, by slot: the next guest Planner of the same document
+ * here, as one Chopin asks for again at once, starts once its predecessor's disk is gone.
+ */
+let leaving = new Map<string, Promise<void>>();
+
+/**
+ * Serves one document's Planner on this machine (see `runPlanner`). A guest Planner, for someone
+ * other than the machine's owner, keeps its disk in `<base>/guests/planners` (see `guests.ts`), which
+ * goes once it no longer runs here: Chopin stopped asking this machine for it, the machine left
+ * Chopin, or the connector stops. It starts again on any machine from its sessions in its
+ * repository's database.
+ */
+async function servePlanner(options: ServedPlanner) {
+	let place: GuestPlace = {};
+	try {
+		await runPlanner(options, place);
+	} finally {
+		if (place.launch) await endGuestLaunch(place.launch).catch(() => {});
+		let slot = place.guest;
+		if (slot) {
+			let left = leaveGuestPlanner(slot, options.sandbox, options.output);
+			leaving.set(slot, left);
+			await left;
+			if (leaving.get(slot) === left) leaving.delete(slot);
+		}
+	}
+}
+
+/** Removes a guest Planner's disk, once it no longer runs on this machine, holding it meanwhile. */
+async function leaveGuestPlanner(slot: string, sandbox: Sandbox, output: Output) {
+	let disk = plannerDisk(slot);
+	let release = existsSync(disk) ? await holdDisk(disk).catch(() => undefined) : undefined;
+	try {
+		await forgetGuestPlanner(slot, sandbox.forgetDisk?.bind(sandbox));
+	} catch (error) {
+		output.say(
+			output.style.dim(
+				`… Couldn't remove the disk of a Planner that left this machine (${
+					redacted(error instanceof Error ? error.message : String(error)).split("\n")[0]
+				}); chopin removes it when it starts again.`,
+			),
+		);
+	} finally {
+		await release?.();
+	}
+}
+
+/** What a document's guest Planner has on this machine: its disk's slot, and its launch's folder. */
+type GuestPlace = { guest?: string; launch?: GuestFolder };
+
+async function runPlanner(options: ServedPlanner, place: GuestPlace) {
 	let { output, signal } = options;
 	let healthyMs = options.healthyMs ?? HEALTHY_MS;
 	let values = Object.values(options.env ?? {});
@@ -420,7 +482,25 @@ async function servePlanner(options: {
 		// Reports name the document by its id, which Chopin can check without asking GitHub.
 		let reportedAs = credential.document ?? options.id ?? document;
 		let id = credential.document ?? options.id ?? document;
-		let worktree = await plannerSlot(options.directory, repository, id);
+		/**
+		 * A guest launch, for someone other than the machine's owner: none of the owner's checkouts,
+		 * clones, spares, environment or session database; its tokens, agent state and disk in its own
+		 * folder (see `guests.ts`), and nothing it prints in the machine's log.
+		 */
+		let guest = credential.guest === true;
+		/** A guest launch's own folder: its clone, its tokens and its agent state (see `guests.ts`). */
+		let own: GuestFolder | undefined;
+		if (guest) {
+			place.guest ??= guestPlannerSlot(options.directory, id);
+			// The disk of its predecessor here, which Chopin stopped asking for, is gone first.
+			await leaving.get(place.guest);
+			await makeGuestPlannerFolder(options.directory);
+			own = place.launch = guestFolder(options.directory, `planner-${id}`);
+			await makeGuestFolder(own);
+		}
+		let worktree = guest ? place.guest! : await plannerSlot(options.directory, repository, id);
+		// A guest Planner runs on its people's AI accounts in Chopin, never on the owner's own.
+		let managed = guest || credential.ai === true;
 		// A writer reset this Planner in Chopin since its disk was made: it starts afresh here too.
 		await forgetResetDisk(worktree, credential.reset, { document, repository, output }).catch(
 			() => {},
@@ -437,7 +517,7 @@ async function servePlanner(options: {
 		// A backend whose sessions run on people's AI accounts in Chopin starts only on a spare that
 		// started so too.
 		options.spares?.managed(credential.ai === true);
-		let spare = options.spares && !existsSync(plannerDisk(worktree))
+		let spare = options.spares && !guest && !existsSync(plannerDisk(worktree))
 			? await options.spares.take(repository, credential.ai === true)
 			: undefined;
 		let handled = false;
@@ -499,7 +579,7 @@ async function servePlanner(options: {
 			coming?.();
 		};
 		// Its tokens are kept in a folder of their own, which is all of them a sandbox is shown.
-		let tokenDirectory = tokenFolder(worktree);
+		let tokenDirectory = tokenFolder(own?.slot ?? worktree);
 		if (!handled) await mkdir(tokenDirectory, { recursive: true, mode: 0o700 }).catch(() => {});
 		// Chopin's GitHub token for the document's repository, which the backend needs before it
 		// starts: a refusal stops this Planner with the reason, and the machine never falls back to its
@@ -534,7 +614,9 @@ async function servePlanner(options: {
 			// What needs no GitHub token is made while Chopin mints it: the files the backend reads its
 			// Chopin credentials from, and its own worktree of a checkout the person registered. A clone
 			// waits for the token, which fetching it takes.
-			let resolved = options.checkouts.resolve(repository, () => asked).then(value => value.root);
+			let resolved = (own
+				? options.checkouts.guest(repository, () => asked, own.repo, true)
+				: options.checkouts.resolve(repository, () => asked)).then(value => value.root);
 			// Making its disk takes a microVM too, as short as it is: a slot of its own, meanwhile.
 			let prepared = resolved.then(
 				async () => {
@@ -550,13 +632,18 @@ async function servePlanner(options: {
 			);
 			// A backend on people's AI accounts keeps its sessions where its own Atomic directory says: a
 			// login of its own to its repository's database, renewed with its credential.
-			sessions = credential.ai === true
+			/** Why a guest's login to its repository's database couldn't be had: it doesn't start. */
+			let storeRefused: Error | undefined;
+			sessions = managed
 				? launchStore(
 					options.agentStore,
 					{ planner: credential.token },
-					privateAgentState(agentFolder(worktree)).ATOMIC_CODING_AGENT_DIR,
-					{ output, signal },
-				)
+					privateAgentState(agentFolder(own?.slot ?? worktree)).ATOMIC_CODING_AGENT_DIR,
+					{ output, signal, ...guest ? { guest: true } : {} },
+				).catch((error: unknown) => {
+					storeRefused = error instanceof Error ? error : new Error(String(error));
+					return undefined;
+				})
 				: Promise.resolve(undefined);
 			let files = credentialFiles(options, document, tokenDirectory, credential, sessions);
 			// Not yet read where a failure stops the launch first.
@@ -602,6 +689,15 @@ async function servePlanner(options: {
 					return undefined;
 				})
 				: undefined;
+			// A guest never keeps its sessions in the machine's own database in place of its own login:
+			// it starts again once Chopin can give it one.
+			if (checkout && guest) {
+				await sessions;
+				if (storeRefused) {
+					outcome = { how: storeRefused.message };
+					checkout = undefined;
+				}
+			}
 			if (github && !checkout) await abandon();
 			if (checkout && options.gate) {
 				// Its disk first, which gives its own slot back: a launch never holds one slot while it
@@ -618,8 +714,9 @@ async function servePlanner(options: {
 			}
 			if (checkout) {
 				output.say(`› Planner for ${document} started.`);
-				// Its repository, cloned or registered, keeps a spare for the next new document.
-				options.spares?.served(repository, tokenAsked);
+				// Its repository, cloned or registered, keeps a spare for the next new document; a guest's
+				// is no reason for the machine to keep one.
+				if (!guest) options.spares?.served(repository, tokenAsked);
 				let healthy = setTimeout(() => {
 					void options.failures?.started(document);
 					// Once it stays up, what was told to Chopin about its failing is no longer true.
@@ -639,7 +736,10 @@ async function servePlanner(options: {
 						document,
 						cwd: checkout,
 						signal: AbortSignal.any([signal, lapsed]),
-						managed: credential.ai === true,
+						// A guest gets none of the owner's `--env`, which may hold their keys.
+						...guest ? { env: {} } : {},
+						managed,
+						...own ? { guest: own } : {},
 						booted,
 						// Never the machine's own store in place of one Chopin refused: then none.
 						agentStore: store,
@@ -666,6 +766,15 @@ async function servePlanner(options: {
 		booted();
 		await releaseDisk?.();
 		await github?.stop();
+		// What a guest launch left here was its own: the next one clones again with its own token.
+		if (own) {
+			await endGuestLaunch(own).catch(() => {});
+			place.launch = undefined;
+		}
+		// What a guest's backend printed stays out of the machine's records and log; Chopin hears only
+		// the kind of failure it tells (see `toldChopin`), as of anyone's.
+		if (guest) stderr = undefined;
+		let shown = guest ? undefined : reason;
 		if (signal.aborted) return;
 		// Renamed while it ran: say so by its new address.
 		document = current();
@@ -708,7 +817,7 @@ async function servePlanner(options: {
 		output.say(
 			output.style.dim(
 				`… Planner for ${document} exited (${redacted(how, secrets)})${
-					reason ? `: ${plain(redacted(reason, secrets))}` : ""
+					shown ? `: ${plain(redacted(shown, secrets))}` : ""
 				}; starting it again in ${Math.ceil(wait / 1000)}s.`,
 			),
 		);
@@ -1027,11 +1136,13 @@ export function passMasked(
 	heard?: (text: string) => void,
 	/** Whole lines it returns false for are neither heard nor passed on, as a spare's ready line. */
 	keep: (line: string) => boolean = () => true,
+	/** False: heard, never passed on, as a guest launch's output. */
+	shown = true,
 ): Promise<unknown> {
 	let dropped = `[chopin: dropped a ${name} line longer than ${LONGEST_LINE} characters]`;
 	let pass = (text: string) => {
 		heard?.(text);
-		if (text) process[name].write(redacted(text, secrets()));
+		if (text && shown) process[name].write(redacted(text, secrets()));
 	};
 	let pending = "";
 	let dropping = false;
@@ -1071,9 +1182,11 @@ export function plannerEnvironment(
 	env: Record<string, string> = {},
 	store?: SessionStore,
 	output?: Output,
+	/** Its agents' state, where it isn't `<worktree>.agent`: a guest launch's own (see `guests.ts`). */
+	agent = agentFolder(worktree),
 ): Record<string, string | undefined> {
 	if (!managed) return withoutGitHub({ ...process.env, ...env });
-	let places = privateAgentState(agentFolder(worktree));
+	let places = privateAgentState(agent);
 	if (store) keepSessionsIn(store, places.ATOMIC_CODING_AGENT_DIR, output);
 	else forgetAgentStore(places.ATOMIC_CODING_AGENT_DIR);
 	return {
@@ -1103,6 +1216,11 @@ async function launch(
 		agentStore?: SessionStore;
 		output?: Output;
 		managed?: boolean;
+		/**
+		 * A guest launch's own folder (see `guests.ts`): its tokens and agent state are there, and
+		 * nothing it prints reaches the machine's log.
+		 */
+		guest?: GuestFolder;
 		/** Hears once that its workload started in its microVM, or never will (see `LaunchGate`). */
 		booted?: () => void;
 	},
@@ -1130,6 +1248,7 @@ async function launch(
 						options.env,
 						options.agentStore,
 						options.output,
+						...options.guest ? [agentFolder(options.guest.slot)] : [],
 					),
 				),
 				...githubEnvironment(github, repository),
@@ -1150,7 +1269,9 @@ async function launch(
 				repository,
 				options.managed === true,
 				options.sandbox.work,
+				options.guest?.slot,
 			),
+			...options.guest ? { guest: true } : {},
 		});
 	} catch (error) {
 		options.booted?.();
@@ -1175,14 +1296,23 @@ async function launch(
 	let first: string | undefined;
 	// The last lines it printed, for the one that says why it exited.
 	let tail: string[] = [];
+	// What a guest launch's backend prints is heard, for why it exited, and never passed on.
+	let shown = !options.guest;
 	let drained = Promise.all([
-		passMasked(child.stdout!, "stdout", secrets),
-		passMasked(child.stderr!, "stderr", secrets, text => {
-			let lines = text.split("\n").map(line => line.trim()).filter(Boolean);
-			first ??= lines[0];
-			tail.push(...lines.map(line => line.slice(0, 1000)));
-			if (tail.length > TAIL_LINES) tail.splice(0, tail.length - TAIL_LINES);
-		}),
+		passMasked(child.stdout!, "stdout", secrets, undefined, undefined, shown),
+		passMasked(
+			child.stderr!,
+			"stderr",
+			secrets,
+			text => {
+				let lines = text.split("\n").map(line => line.trim()).filter(Boolean);
+				first ??= lines[0];
+				tail.push(...lines.map(line => line.slice(0, 1000)));
+				if (tail.length > TAIL_LINES) tail.splice(0, tail.length - TAIL_LINES);
+			},
+			undefined,
+			shown,
+		),
 	]);
 	let exited = new Promise<string>(resolve => {
 		child.once("error", error => resolve(error.message));
@@ -1219,6 +1349,11 @@ export function plannerGuest(
 	repository: string,
 	managed: boolean,
 	work: string,
+	/**
+	 * A guest launch's slot in its own folder, where its tokens and agent state are (see
+	 * `guests.ts`) rather than beside its disk; its checkout is its own clone.
+	 */
+	launch?: string,
 ) {
 	let source = repositoryAt(checkout)?.commonDir;
 	if (!source) throw new SandboxRefused(`Not run: ${checkout} is not a git checkout.`);
@@ -1236,8 +1371,8 @@ export function plannerGuest(
 			...head && /^[0-9a-f]{40,64}$/.test(head) ? { commit: head } : {},
 		},
 		disk: plannerDisk(folder),
-		own: [tokenFolder(folder), ...managed ? [agentFolder(folder)] : []],
-		...managed ? { agentHome: agentFolder(folder) } : {},
+		own: [tokenFolder(launch ?? folder), ...managed ? [agentFolder(launch ?? folder)] : []],
+		...managed ? { agentHome: agentFolder(launch ?? folder) } : {},
 	};
 }
 

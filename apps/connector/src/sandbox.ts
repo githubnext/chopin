@@ -107,6 +107,12 @@ export type Launch = {
 	what?: string;
 	/** Which size its microVM boots with: a Planner's, or a build's (see `ResourceLimits`). */
 	kind: AgentKind;
+	/**
+	 * A guest launch, for someone other than the machine's owner (see `guests.ts`): it is given
+	 * nothing the owner shares with their own launches, the folders of `--sandbox-write` among them,
+	 * which every launch of the owner's may write.
+	 */
+	guest?: boolean;
 };
 
 /**
@@ -145,6 +151,12 @@ export type Sandbox = {
 	 * a sparse ext4 image of `DISK_GIB` GiB, made in a microVM; one already there is kept.
 	 */
 	makeDisk?(path: string): Promise<void>;
+	/**
+	 * Lets go of what the sandbox keeps of the disk at `path` beside the file itself, once a guest
+	 * Planner left the machine and its disk was removed (see `endGuestLaunch`); called while the disk
+	 * is held (see `holdDisk`). A sandbox that keeps nothing beside it has none.
+	 */
+	forgetDisk?(path: string): Promise<void>;
 	allow?(entry: string): void;
 	close(): Promise<void>;
 };
@@ -369,7 +381,10 @@ function removeRunFolder(path: string) {
 
 /**
  * Where `nvx` keeps its runs' folders: the temporary directory as Rust finds it (`std::env::temp_dir`),
- * which is `TMPDIR` alone, where Node's would read `TMP` and `TEMP` too.
+ * which is `TMPDIR` alone, where Node's would read `TMP` and `TEMP` too. Every launch's is there, a
+ * guest launch's too (see `guests.ts`): `nvx` makes the VM's control socket in the run's folder, and
+ * a unix socket's path must be shorter than 108 bytes, which a folder deep in the state directory
+ * would pass, so that no microVM could start.
  */
 export function nvxTemporary(env: Record<string, string | undefined> = process.env) {
 	return env.TMPDIR || "/tmp";
@@ -1268,7 +1283,8 @@ export async function createSandbox(options: SandboxOptions): Promise<Sandbox> {
 							base: directory,
 							image,
 							proxyPort: proxy.port,
-							...settings.writable ? { writable: settings.writable } : {},
+							// A guest launch shares no folder with the owner's launches.
+							...settings.writable && !launch.guest ? { writable: settings.writable } : {},
 							...settings.hidden ? { hidden: settings.hidden } : {},
 							files: [{ host: bridge, guest: GUEST_BRIDGE_PATH }],
 							size: admission.size,

@@ -93,6 +93,52 @@ export function noCheckout(repository: string) {
 
 const REPOSITORY = /^[\w.-]+\/[\w.-]+$/;
 
+/** `repository`'s name, refused unless it is `owner/name` of GitHub's characters, neither all dots. */
+function checkedRepository(repository: string) {
+	let [owner = "", name = ""] = repository.split("/");
+	if (!REPOSITORY.test(repository) || /^\.+$/.test(owner) || /^\.+$/.test(name)) {
+		throw new Error(`Chopin named an invalid repository, ${repository}.`);
+	}
+	return repository;
+}
+
+/** Where git reaches `repository` on GitHub: over HTTPS, never SSH (see `gitCredentials`). */
+function githubUrl(repository: string) {
+	let [owner = "", name = ""] = repository.split("/");
+	return `https://github.com/${owner}/${name}.git`;
+}
+
+/**
+ * Runs git `args` for `repository` (a clone or a fetch of it) with the credential configuration
+ * `env` gives, in `cwd`; a failure says what of it failed, without any credential.
+ */
+async function gitFor(
+	repository: string,
+	env: Record<string, string>,
+	args: string[],
+	cwd?: string,
+) {
+	try {
+		await gitAsync(args, {
+			...(cwd ? { cwd } : {}),
+			env: { ...process.env, ...env, GIT_TERMINAL_PROMPT: "0" },
+			timeout: 30 * 60_000,
+			maxBuffer: 16 * 1024 * 1024,
+		});
+	} catch (error) {
+		let stderr = String((error as { stderr?: unknown }).stderr ?? "").trim();
+		let lines = stderr.split("\n");
+		let detail = redacted(
+			lines.find(line => line.startsWith("fatal:")) ?? (lines.at(-1) || (error as Error).message),
+		);
+		detail = sshCause(detail, repository) ?? detail;
+		throw new Error(
+			`Couldn't ${args[0] === "clone" ? "clone" : "fetch"} ${repository} (${detail}).`,
+			{ cause: error },
+		);
+	}
+}
+
 /**
  * Where a machine's work runs: the registered checkout of the work's repository, else a clone of
  * it in `<base>/repos/<owner>/<repo>`, made on demand over HTTPS and fetched again before each
@@ -140,10 +186,7 @@ export function checkouts(options: { directory: string; registered: Registered }
 		): Promise<Resolved> {
 			let key = registeredAs(repository);
 			if (key) return { root: options.registered[key]!, env: {} };
-			let [owner = "", name = ""] = repository.split("/");
-			if (!REPOSITORY.test(repository) || /^\.+$/.test(owner) || /^\.+$/.test(name)) {
-				throw new Error(`Chopin named an invalid repository, ${repository}.`);
-			}
+			checkedRepository(repository);
 			let path = clonePath(options.directory, repository);
 			// A burst of new documents asks at once: one fetch serves them all, each with its own token.
 			let joined = underway.get(path);
@@ -169,28 +212,7 @@ export function checkouts(options: { directory: string; registered: Registered }
 				let github = await token?.();
 				if (!github) throw new Error(noCheckout(repository));
 				let env = gitCredentials(github.file, repository);
-				let run = async (args: string[], cwd?: string) => {
-					try {
-						await gitAsync(args, {
-							...(cwd ? { cwd } : {}),
-							env: { ...process.env, ...env, GIT_TERMINAL_PROMPT: "0" },
-							timeout: 30 * 60_000,
-							maxBuffer: 16 * 1024 * 1024,
-						});
-					} catch (error) {
-						let stderr = String((error as { stderr?: unknown }).stderr ?? "").trim();
-						let lines = stderr.split("\n");
-						let detail = redacted(
-							lines.find(line => line.startsWith("fatal:")) ?? (lines.at(-1)
-								|| (error as Error).message),
-						);
-						detail = sshCause(detail, repository) ?? detail;
-						throw new Error(
-							`Couldn't ${args[0] === "clone" ? "clone" : "fetch"} ${repository} (${detail}).`,
-							{ cause: error },
-						);
-					}
-				};
+				let run = (args: string[], cwd?: string) => gitFor(repository, env, args, cwd);
 				if (existsSync(join(path, ".git"))) {
 					// Runs of this clone's worktrees ran agents that could write its git directory.
 					removePlantedRedirects(path);
@@ -200,13 +222,7 @@ export function checkouts(options: { directory: string; registered: Registered }
 					// Cloned beside where it goes, then moved there, so a clone cut short is never used.
 					let temporary = `${path}.${process.pid}.${Date.now()}.tmp`;
 					try {
-						await run([
-							"clone",
-							"--quiet",
-							"--",
-							`https://github.com/${owner}/${name}.git`,
-							temporary,
-						]);
+						await run(["clone", "--quiet", "--", githubUrl(repository), temporary]);
 						await rm(path, { recursive: true, force: true });
 						await rename(temporary, path);
 					} finally {
@@ -215,6 +231,33 @@ export function checkouts(options: { directory: string; registered: Registered }
 				}
 				return { root: await realpath(path), env };
 			}
+		},
+		/**
+		 * The checkout for a guest launch in `repository` (see `guests.ts`): a clone of its own at
+		 * `path`, made with the launch's own GitHub token, `token`, never a registered checkout or a
+		 * clone in `<base>/repos`, which hold what the machine's owner and other launches fetched.
+		 * Its files are checked out only where its launch reads them (`files`, a Planner's checkout);
+		 * a run's microVM clones from the git directory alone. The launch removes it when it ends.
+		 */
+		async guest(
+			repository: string,
+			token: () => Promise<GitHubToken>,
+			path: string,
+			files = false,
+		): Promise<Resolved> {
+			checkedRepository(repository);
+			let env = gitCredentials((await token()).file, repository);
+			await rm(path, { recursive: true, force: true });
+			await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+			await gitFor(repository, env, [
+				"clone",
+				"--quiet",
+				...files ? [] : ["--no-checkout"],
+				"--",
+				githubUrl(repository),
+				path,
+			]);
+			return { root: await realpath(path), env };
 		},
 	};
 }

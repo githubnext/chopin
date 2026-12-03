@@ -41,6 +41,13 @@ export const AI_UNAVAILABLE = sentence(
 export const AI_REFUSED = sentence(
 	"Chopin couldn't give this run its AI models, so it didn't start.",
 );
+/**
+ * A guest run, for someone other than the machine's owner, that Chopin couldn't give a login of its
+ * own to its repository's session database: it never uses the machine's own, so it didn't start.
+ */
+export const SESSIONS_UNAVAILABLE = sentence(
+	"Chopin couldn't give this run a login to its repository's session database now, so it didn't start. Start it again in a moment.",
+);
 /** A Chopin back from a restart that forgot the run. */
 export const RESTARTED = sentence("Chopin restarted, so it ended this run.");
 /** Chopin ended the run's AI launch before the run was done. */
