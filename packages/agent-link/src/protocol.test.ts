@@ -293,6 +293,7 @@ describe("Agent connection messages", () => {
 			catalogLaunches: AGENT_FEATURES.catalogLaunches,
 			accountIds: AGENT_FEATURES.accountIds,
 			turnHandover: AGENT_FEATURES.turnHandover,
+			turnLaunches: AGENT_FEATURES.turnLaunches,
 			aiLaunchHeader: AI_LAUNCH_HEADER,
 			restartResumeRetryMs: RESTART_RESUME_RETRY_MS,
 		});
@@ -479,6 +480,39 @@ describe("Agent connection messages", () => {
 		let { account: _, ...unnamed } = grant;
 		let plain: ServerMessage = { type: "ai", session: "s", ai: { ...named, providers: [unnamed] } };
 		expect(parseServerMessage(encodeMessage(plain))).toEqual({ ok: true, message: plain });
+	});
+
+	it("names a session grant's person in `payer`, an opaque id of 1 to 64 base64url characters, and reads a grant without one as nobody's", () => {
+		expect(AGENT_FEATURES.turnLaunches).toBe("turn-launches");
+		let grant = {
+			launch: "chopin_launch_x",
+			expiresAt: 1_700_000_000_000,
+			providers: [{
+				provider: "openai",
+				baseUrl: "https://chopin.example/api/v1/ai/openai/v1",
+				placeholder: "chopin_ai_x",
+				keyVariable: "OPENAI_API_KEY",
+			}],
+			withheld: [],
+		};
+		for (let payer of ["a", "Qm9_-hY2Zz1wQ2xx3Ae0Lw", "A".repeat(64)]) {
+			for (
+				let message of [
+					{ type: "start", session: "s", mode: "planner", ai: { ...grant, payer } },
+					{ type: "ai", session: "s", ai: { ...grant, payer } },
+				] as const
+			) {
+				expect(parseServerMessage(encodeMessage(message))).toEqual({ ok: true, message });
+			}
+		}
+		for (let payer of ["", "A".repeat(65), "a+b/c=", "has space", 1, null]) {
+			expect(
+				parseServerMessage(JSON.stringify({ type: "ai", session: "s", ai: { ...grant, payer } })),
+			)
+				.toMatchObject({ ok: false });
+		}
+		let nobody: ServerMessage = { type: "ai", session: "s", ai: { providers: [], withheld: [] } };
+		expect(parseServerMessage(encodeMessage(nobody))).toEqual({ ok: true, message: nobody });
 	});
 
 	it("names the Chat message a turn answers, and a retry of it as `true` or nothing", () => {

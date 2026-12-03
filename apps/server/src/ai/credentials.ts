@@ -502,6 +502,16 @@ function accountId(key: Uint8Array, record: AiCredentialRecord): string {
 	return createHmac("sha256", key).update(identity).digest("base64url").slice(0, ACCOUNT_LENGTH);
 }
 
+/**
+ * The id a launch's grants name its person by (`AiGrants.payer`): an HMAC of the person under `key`,
+ * cut as `accountId` is. The same for them across launches, renewals, links and processes of a
+ * deployment that keeps its key, and nothing of who they are can be read from it.
+ */
+function personId(key: Uint8Array, userId: string): string {
+	return createHmac("sha256", key).update(`person\n${userId}`).digest("base64url")
+		.slice(0, ACCOUNT_LENGTH);
+}
+
 /** A UUID of this deployment's own, derived from its key, which ChatGPT takes as the agent host. */
 function deploymentUuid(key: Uint8Array): string {
 	let bytes = new Uint8Array(hkdfSync("sha256", key, "", "chopin:ai-sign-in-host:v1", 16));
@@ -1339,6 +1349,11 @@ export class AiCredentials {
 		let live = await this.#launchLive(found);
 		if (!this.#writer()) return "restarting";
 		return live && !this.#ending.has(found.launchId) ? "live" : "ended";
+	}
+
+	/** The id a launch's grants name `userId` by, to a client that tells people apart (`personId`). */
+	personId(userId: string): string {
+		return personId(this.#accountKey, userId);
 	}
 
 	/**

@@ -673,9 +673,10 @@ export function attach(
 	document: string,
 	handlers: AgentHandlers,
 	token = MEMBER_TOKEN,
+	options: { turnLaunches?: boolean } = {},
 ): Promise<AgentClient> {
 	// Tests of a drop that ends everything need a client that does not ask to be resumed.
-	return connectAgent({ url, token, document, handlers, resumable: false });
+	return connectAgent({ url, token, document, handlers, resumable: false, ...options });
 }
 
 /**

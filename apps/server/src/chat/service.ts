@@ -46,10 +46,12 @@ import type { NewDocumentRequest, NewDocumentResult } from "../agent/new-documen
 import type { OrchestrateRequest, OrchestrateResult } from "../agent/orchestrate";
 import type { ChildDocuments } from "./children";
 import type { TellChat } from "./thread-notes";
+import type { TurnFallback, TurnModel } from "./model-choice";
 import * as Service from "../plan/service";
 import { instruction, PLANNER_NAME } from "@chopin/protocol/address";
 import { checkMessageAttachments, refusalText } from "@chopin/protocol/attachment";
 import { UNREADABLE_NOTICE } from "@chopin/protocol/model-choice";
+import { fallbackNotice } from "./model-choice";
 
 import { attachmentLimits } from "../attachments/limits";
 import { wireAttachment } from "../attachments/wire";
@@ -933,6 +935,11 @@ export type Chat = {
 	steering?: Steering;
 	/** The fallback notice the transcript last said, so a choice that stays gone is said once. */
 	modelNotice?: string;
+	/**
+	 * The running turn's person's accounts don't offer the document's choice: said once its first
+	 * step names the model that ran (`fallbackNotice`).
+	 */
+	modelFallback?: TurnFallback;
 	/** Whether the composers were last told the choice could not be read, so only a change is sent. */
 	modelUnreadable?: boolean;
 	/** Per-turn owner for revocation and credential rotation fencing. */
@@ -1611,15 +1618,16 @@ export type Room = {
 	openPlannerSession?: typeof import("../harness/session")["openPlannerSession"];
 	/**
 	 * What the document's chosen model and thinking level come to for the next turn, checked against
-	 * what its harness offers now. Absent where nothing can be chosen.
+	 * what its harness offers now, or, where each turn runs on its own person's AI accounts, what
+	 * `payer`'s accounts offer. Absent where nothing can be chosen.
 	 */
-	modelChoice?: () => Promise<import("./model-choice").TurnModel>;
+	modelChoice?: (payer?: Payer) => Promise<import("./model-choice").TurnModel>;
 	/**
 	 * What a Planner session is opened with: the chosen model and thinking level where the harness
-	 * offers them, once it has said what it offers (or waited long enough for that), saying nothing.
-	 * Absent where nothing can be chosen.
+	 * (or `payer`'s accounts, as for `modelChoice`) offers them, once it has said what it offers (or
+	 * waited long enough for that), saying nothing. Absent where nothing can be chosen.
 	 */
-	sessionChoice?: () => Promise<PlannerChoice>;
+	sessionChoice?: (payer?: Payer) => Promise<PlannerChoice>;
 	/**
 	 * The commands the document's Planner offers now, which a command in a message is checked
 	 * against: none where it reports none, and none for a Planner that is not attached.
@@ -1632,9 +1640,10 @@ export type Room = {
 	fileExists?: (path: string, sessionId: string) => Promise<boolean | undefined>;
 	/**
 	 * Whether the model the next turn would run reads images, by the catalog its harness reports
-	 * now. Absent where nothing is known, which reads as no.
+	 * now, or the accounts of `userId` where turns run on their person's own. Absent where nothing is
+	 * known, which reads as no.
 	 */
-	readsImages?: () => Promise<boolean>;
+	readsImages?: (userId?: string) => Promise<boolean>;
 	invokedBy?: string;
 	ownerAvailable?: () => Promise<void>;
 	jobs?: JobService;
@@ -2857,7 +2866,7 @@ async function acceptAttachments(
 		if (message) return { refusal: refusalText(message, { limits }) };
 		if (
 			destination === "planner" && files.some(value => value.kind === "image")
-			&& !await context.readsImages?.()
+			&& !await context.readsImages?.(ws.data.principalId)
 		) return { refusal: refusalText("images-unavailable") };
 		return {
 			attachments: files.map(wireAttachment),
@@ -4346,7 +4355,7 @@ async function repositorySession(
 		let open = context.openPlannerSession
 			?? (await import("../harness/session")).openPlannerSession;
 		// A session made again starts on the document's choice, not its harness's default.
-		let choice = await context.sessionChoice?.().catch((error): undefined => {
+		let choice = await context.sessionChoice?.(chat.payer).catch((error): undefined => {
 			console.error("[chat] could not read the model choice for a new session:", error);
 			return undefined;
 		});
@@ -4388,7 +4397,10 @@ async function repositorySession(
 			// A session refused for whoever caused the turn says why, in their name.
 			let cause = (result.error as { cause?: unknown }).cause;
 			let code = (cause as { code?: unknown } | undefined)?.code;
-			if (cause instanceof Error && (code === "no-ai-account" || code === "no-payer")) throw cause;
+			if (
+				cause instanceof Error
+				&& (code === "no-ai-account" || code === "no-payer" || code === "planner-outdated")
+			) throw cause;
 			throw new Error(`Chopin's session is unavailable (${result.error.kind})`);
 		}
 		opened = result.value;
@@ -4433,7 +4445,7 @@ async function repositorySession(
 async function turnChoice(context: Room): Promise<PlannerChoice> {
 	let { chat, server, room } = context;
 	let unreadable = false;
-	let picked = await context.modelChoice?.().catch((error): { notice: string } => {
+	let picked = await context.modelChoice?.(chat.payer).catch((error): TurnModel => {
 		console.error("[chat] could not read the model choice:", error);
 		unreadable = true;
 		return { notice: UNREADABLE_NOTICE };
@@ -4451,7 +4463,10 @@ async function turnChoice(context: Room): Promise<PlannerChoice> {
 		chat.modelUnreadable = unreadable;
 		broadcast(server, room, { kind: "chat:model-unreadable", ts: 0, unreadable });
 	}
-	let { notice: _, ...choice } = picked ?? {};
+	let { notice: _, fallback, ...choice } = picked ?? {};
+	// Its person's accounts don't offer the document's choice: their default runs, and Chat says
+	// which once the turn's first step names it.
+	chat.modelFallback = fallback;
 	return choice;
 }
 
@@ -4824,7 +4839,7 @@ async function run(
 				if (sent.length) {
 					files = {
 						attachments: sent,
-						readsImages: !!await context.readsImages?.().catch(() => false),
+						readsImages: !!await context.readsImages?.(chat.payer?.userId).catch(() => false),
 					};
 				}
 			}
@@ -5657,9 +5672,16 @@ export function translate(context: Room, part: TextStreamPart<ToolSet>): void {
 			}
 			return;
 		}
-		case "finish-step":
+		case "finish-step": {
 			recordUsage(context, part.usage);
+			let fallback = chat.modelFallback;
+			chat.modelFallback = undefined;
+			let said = fallback && fallbackNotice(fallback, part.response?.modelId);
+			if (said) {
+				say(chat, server, room, { id: ulid(), author: { kind: "system" }, text: said, ts: now() });
+			}
 			return;
+		}
 		case "finish":
 			chat.tooling = undefined;
 			recordUsage(context, part.totalUsage);

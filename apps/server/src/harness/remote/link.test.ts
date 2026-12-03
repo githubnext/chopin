@@ -2800,11 +2800,15 @@ describe("Agent connection AI launches", () => {
 	 * A session on a link the machine's owner (`member`) attached, whose turns `caused.by` says who
 	 * caused, on `made`'s launches; `turn` runs one turn to its end as the client would.
 	 */
-	async function paying(made = launches(), caused: { by: Payer | undefined } = { by: MEMBER }) {
+	async function paying(
+		made = launches(),
+		caused: { by: Payer | undefined } = { by: MEMBER },
+		features = "ai-credentials, turn-launches",
+	) {
 		let { auth, channel } = await linkAuth();
 		let server = linkServer(auth, 2_000, undefined, 2_000, undefined, undefined, { ai: made.ai });
 		cleanups.push(server.stop);
-		let raw = await rawLink(server.url, undefined, "ai-credentials");
+		let raw = await rawLink(server.url, undefined, features);
 		raw.send({ type: "attach", version: 1, document: channel.id });
 		await raw.next("attached");
 		let opening = adapterFor(server, {
@@ -2974,42 +2978,56 @@ describe("Agent connection AI launches", () => {
 		await raw.closed;
 	});
 
-	it("refuses a turn whose model the accounts of the member who caused it don't offer, before it is sent", async () => {
+	it("names each turn's person in the grants a client with turn-launches is handed, and nobody in a grant that is nobody's", async () => {
 		let made = launches();
-		let offered: Array<[string, string]> = [];
-		made.ai.offers = async (userId, model) => {
-			offered.push([userId, model]);
-			return userId === "U_member" || model !== "anthropic/claude-opus";
+		made.ai.person = userId => `person-${userId}`;
+		let caused: { by: Payer | undefined } = { by: MEMBER };
+		let { turn, raw, start } = await paying(made, caused);
+		expect(start.ai).toMatchObject({ launch: "chopin_launch_1", payer: "person-U_member" });
+		caused.by = RIVAL;
+		expect((await turn()).grants).toMatchObject({
+			launch: "chopin_launch_2",
+			payer: "person-U_rival",
+		});
+		// A renewal of the same person's launch names them still.
+		made.changed("U_rival");
+		expect((await raw.next("ai")).ai).toMatchObject({
+			launch: "chopin_launch_3",
+			payer: "person-U_rival",
+		});
+		// A member with no AI account leaves the session with a grant that is nobody's.
+		let launch = made.ai.launch;
+		made.ai.launch = async input => {
+			if (input.userId === "U_cy") throw new AiLaunchRefused("no-ai-account");
+			return launch(input);
 		};
-		let caused: { by: Payer | undefined } = { by: RIVAL };
-		let { turn, raw } = await paying(made, caused);
-		let { refused, order } = await turn("anthropic/claude-opus");
+		caused.by = { userId: "U_cy", handle: "cy" };
+		expect((await turn()).refused).toMatchObject({ code: "no-ai-account" });
+		expect((await raw.next("ai")).ai).toEqual({ providers: [], withheld: [] });
+		raw.send({ type: "detach" });
+		await raw.closed;
+	});
+
+	it("on a client without turn-launches, refuses another member's turn in their name before any launch is prepared, and runs its own person's", async () => {
+		let made = launches();
+		made.ai.person = userId => `person-${userId}`;
+		let caused: { by: Payer | undefined } = { by: MEMBER };
+		let { turn, raw, start, asked } = await paying(made, caused, "ai-credentials");
+		// Its grants name nobody: it would not know the field.
+		expect(start.ai).not.toHaveProperty("payer");
+		caused.by = RIVAL;
+		let { refused, order } = await turn();
 		expect(refused).toMatchObject({
-			code: "no-ai-account",
-			message:
-				"chopin answers on the AI account of whoever asked, and @rival's accounts don't offer "
-				+ "anthropic/claude-opus, so it didn't start. Choose another model, or @rival can connect an "
-				+ "account that offers it in AI accounts.",
+			code: "planner-outdated",
+			message: "@rival, this machine's Planner needs an update to run your turn on your own "
+				+ "account, so it didn't start. Its owner can update it, or you can run it on your own "
+				+ "machine.",
 		});
 		expect(order).toEqual([]);
-		// Nor does a model of a provider their launch doesn't hold, which their list isn't asked of.
-		expect((await turn("openai/gpt-6.1")).refused).toMatchObject({
-			code: "no-ai-account",
-			message: expect.stringContaining("@rival's accounts don't offer openai/gpt-6.1"),
-		});
-		// A model their accounts do offer runs, as the owner's turn on that model does.
-		expect((await turn("anthropic/claude-haiku")).sent).toMatchObject({
-			model: "anthropic/claude-haiku",
-		});
+		expect(asked.map(input => input.userId)).toEqual(["U_member"]);
 		caused.by = MEMBER;
-		expect((await turn("anthropic/claude-opus")).sent).toMatchObject({
-			model: "anthropic/claude-opus",
-		});
-		expect(offered).toEqual([
-			["U_rival", "anthropic/claude-opus"],
-			["U_rival", "anthropic/claude-haiku"],
-			["U_member", "anthropic/claude-opus"],
-		]);
+		expect((await turn()).sent).toMatchObject({ type: "turn" });
+		expect(asked.map(input => input.userId)).toEqual(["U_member"]);
 		raw.send({ type: "detach" });
 		await raw.closed;
 	});

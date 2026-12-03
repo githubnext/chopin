@@ -101,8 +101,8 @@ export type AgentAi = {
 	onStaleCatalog?(listener: (launch: { launchId: string; userId: string }) => void): () => void;
 	/** Hears that a session holds a launch now, or no longer does (see `LinkAi.held`). */
 	held?(launchId: string, holding: boolean): void;
-	/** Whether a person's AI accounts offer a model (see `LinkAi.offers`). */
-	offers?(userId: string, model: string): Promise<boolean | undefined>;
+	/** The opaque id a person's grants name them by (see `LinkAi.person`). */
+	person?(userId: string): string;
 };
 
 export type AgentHooks = {
@@ -390,9 +390,7 @@ export function agentLink(
 						ai.onChanged(person => {
 							if (person === watched) changed();
 						}),
-					...(ai.offers
-						? { offers: (person: string, model: string) => ai.offers!(person, model) }
-						: {}),
+					...(ai.person ? { person: (person: string) => ai.person!(person) } : {}),
 					...(ai.onStaleCatalog
 						? {
 							stale: (refused: (launchId: string) => void) =>
