@@ -118,6 +118,7 @@ import { isPlannerDisconnectedError } from "../harness/remote/link";
 import { TOOL_UNAVAILABLE, turnFailureOf } from "./turn-failure";
 import { retryTarget } from "./retry";
 import { appendEntries, snapshotSeq, takeOut } from "./chronology";
+import { newestPage, pageBefore } from "./pages";
 import { READER_INSTRUCTIONS } from "./reaction-instructions";
 import type { InitiativeSchedule } from "./initiative-schedule";
 
@@ -1296,13 +1297,14 @@ function now(): number {
 	return Math.floor(Date.now() / 1000);
 }
 
-function begin(handle: string, entryOffset: number, quiet = false): Wire.Turn {
+function begin(chat: Chat, handle: string, entryOffset: number, quiet = false): Wire.Turn {
 	let startedAt = Date.now();
 	return {
 		id: ulid(),
 		handle,
 		started: Math.floor(startedAt / 1000),
 		entryOffset,
+		startSeq: snapshotSeq(chat),
 		startedAt,
 		responded: false,
 		...(quiet ? { quiet: true } : {}),
@@ -1522,12 +1524,17 @@ function announce(server: Server<SocketData>, room: string, entry: Wire.Entry): 
 	broadcast(server, room, { kind: "chat:message", ts: 0, entry: publicEntry(entry) });
 }
 
-/** Everything said so far, for somebody who has just arrived. */
+/**
+ * What has been said, for somebody who has just arrived: everything, or the newest page to a browser
+ * that asks for pages (`pages.ts`).
+ */
 export function greet(chat: Chat, ws: Socket): void {
+	let page = ws.data.chatPages ? newestPage(chat.entries) : undefined;
 	tell(ws, {
 		kind: "chat:history",
 		ts: 0,
-		entries: chat.entries.map(publicEntry),
+		entries: (page?.entries ?? chat.entries).map(publicEntry),
+		...(page?.more ? { more: true as const } : {}),
 		seq: snapshotSeq(chat),
 		busy: chat.busy,
 		...(chat.turn ? { turn: chat.turn } : {}),
@@ -1539,6 +1546,22 @@ export function greet(chat: Chat, ws: Socket): void {
 	});
 	// After the history, which ends whatever an earlier connection was told of it.
 	if (chat.modelUnreadable) tell(ws, { kind: "chat:model-unreadable", ts: 0, unreadable: true });
+}
+
+/**
+ * The entries read right before the place a browser has read back to, read and sent in one step,
+ * so the page takes its place among the frames the browser was sent: whatever changed before it is
+ * in it, and whatever changes after it follows it.
+ */
+export function page(chat: Chat, ws: Socket, ask: Request<Wire.PageAsk>): void {
+	let found = pageBefore(chat.entries, ask);
+	reply(ws, ask.rid, {
+		kind: "chat:page",
+		ts: 0,
+		before: ask.before,
+		entries: found.entries.map(publicEntry),
+		...(found.more ? { more: true as const } : {}),
+	});
 }
 
 export type Room = {
@@ -2630,7 +2653,7 @@ export async function invoke(
 		// machine has its prompt, so letting go of a turn whose entry can't be saved tells nobody.
 		let reserve = () => {
 			chat.busy = true;
-			chat.turn = begin(user.login, chat.entries.length + (posted ? 0 : 1));
+			chat.turn = begin(chat, user.login, chat.entries.length + (posted ? 0 : 1));
 		};
 		let unreserve = () => {
 			chat.busy = false;
@@ -3143,7 +3166,7 @@ async function processSend(
 		// The turn holds the Chat from here; people are told it is running once the machine has its
 		// prompt.
 		chat.busy = true;
-		chat.turn = begin(handle, chat.entries.length + 1);
+		chat.turn = begin(chat, handle, chat.entries.length + 1);
 	} else if (!steer) {
 		// No turn can take it now: it waits in line, saved with its place, for a turn of its own.
 		item = {
@@ -3319,7 +3342,7 @@ async function processRetry(
 	let before = chat.entries;
 	takeOut(chat, removed);
 	chat.busy = true;
-	chat.turn = begin(request.author.handle, chat.entries.length);
+	chat.turn = begin(chat, request.author.handle, chat.entries.length);
 	try {
 		await context.persist();
 	} catch {
@@ -3684,7 +3707,7 @@ async function postDraft(
 	};
 	// Held as the Chat's busy turn while the notice saves, so no other turn starts meanwhile.
 	chat.busy = true;
-	chat.turn = begin(handle, chat.entries.length);
+	chat.turn = begin(chat, handle, chat.entries.length);
 	state(chat, server, room);
 	try {
 		await instructionNotice(context, said);
@@ -4749,7 +4772,7 @@ async function run(
 	if (!reserved) {
 		chat.busy = true;
 		// A background job's turn is neither saved nor shown: Chat draws nothing for it.
-		chat.turn = begin(handle, chat.entries.length, !!jobTurn);
+		chat.turn = begin(chat, handle, chat.entries.length, !!jobTurn);
 		chat.acting = thread;
 		chat.actingChannel = about?.threadChannel;
 		(jobTurn ? jobState : state)(chat, server, room);

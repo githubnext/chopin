@@ -111,6 +111,34 @@ describe("threadsReducer", () => {
 		expect(state.threads.m1?.transcript.entries.map(entry => entry.id)).toEqual(["r1"]);
 	});
 
+	test("an open thread's root takes the reactions Chat is told, held in Chat or not", () => {
+		let root = { id: "m1", author: { kind: "member" as const, handle: "ana" }, text: "Hi", ts: 10 };
+		let state = threadsReducer(initialThreadsState, {
+			kind: "open",
+			rootId: "m1",
+			root,
+			nowSeconds: 12,
+		});
+		let heart = [{ emoji: "❤️", handles: ["ben"] }];
+		state = threadsReducer(state, {
+			kind: "root-reactions",
+			id: "m1",
+			reactions: heart,
+			reactionsSeq: 2,
+		});
+		expect(state.threads.m1?.root?.reactions).toEqual(heart);
+		// One told before it, arriving late, changes nothing; another thread's root is not this one.
+		state = threadsReducer(state, {
+			kind: "root-reactions",
+			id: "m1",
+			reactions: [],
+			reactionsSeq: 1,
+		});
+		expect(state.threads.m1?.root?.reactions).toEqual(heart);
+		let same = threadsReducer(state, { kind: "root-reactions", id: "m9", reactions: [] });
+		expect(same).toBe(state);
+	});
+
 	test("a reply's reactions, told in the thread, replace the ones it had", () => {
 		let reply = { id: "r1", author: { kind: "agent" as const }, text: "Yes.", ts: 13 };
 		let state = threadsReducer(initialThreadsState, {

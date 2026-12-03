@@ -1,3 +1,4 @@
+import { withReactions } from "../reactions";
 import { initialTranscript, transcriptReducer } from "../transcript-state";
 
 import type { Chat } from "@chopin/protocol";
@@ -32,6 +33,16 @@ export type ThreadsAction =
 	| { kind: "summary"; summary: Chat.ThreadSummary }
 	| { kind: "opened"; frame: Chat.ThreadOpened }
 	| { kind: "in-thread"; frame: Chat.InThread }
+	/**
+	 * Chat was told a message's reactions: a thread open on it shows them on its root, which Chat may
+	 * not hold (its page not read).
+	 */
+	| {
+		kind: "root-reactions";
+		id: string;
+		reactions: Chat.Reaction[];
+		reactionsSeq?: number;
+	}
 	| { kind: "top-compaction"; frame: Chat.CompactionState };
 
 export const initialThreadsState: ThreadsState = {
@@ -136,6 +147,16 @@ export function threadsReducer(state: ThreadsState, action: ThreadsAction): Thre
 	switch (action.kind) {
 		case "reset":
 			return initialThreadsState;
+		case "root-reactions": {
+			let view = state.threads[action.id];
+			let root = view?.root;
+			if (!view || !root || (action.reactionsSeq ?? 0) < (root.reactionsSeq ?? 0)) return state;
+			let next = {
+				...withReactions([root], root.id, action.reactions)[0]!,
+				...(action.reactionsSeq === undefined ? {} : { reactionsSeq: action.reactionsSeq }),
+			};
+			return { ...state, threads: { ...state.threads, [action.id]: { ...view, root: next } } };
+		}
 		case "open": {
 			let existing = state.threads[action.rootId];
 			let view = existing

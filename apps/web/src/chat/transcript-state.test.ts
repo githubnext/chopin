@@ -310,7 +310,11 @@ describe("a quiet turn: nothing left of it is for people to watch", () => {
 		let shown = progressOf(state, true, false);
 		return {
 			shown,
-			messages: group(state.entries, shown.working, shownWork(completed, shown.settled)).flatMap(
+			messages: group(
+				state.entries,
+				shown.working,
+				shownWork({ ...state, completedWork: completed }, shown.settled),
+			).flatMap(
 				item => item.kind === "messages" ? item.messages : [],
 			),
 		};

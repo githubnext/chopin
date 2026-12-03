@@ -147,6 +147,8 @@ function endpoint(options: WireOptions): string {
 		url.searchParams.set("channel", options.channelId);
 		let actor = activeActor();
 		if (actor) url.searchParams.set("actor", actor.id);
+		// Chat's history in pages: the newest with the document, older ones as the reader asks.
+		url.searchParams.set("chatPages", "1");
 	}
 	let build = runningBuild(globalThis.document);
 	if (build) url.searchParams.set(BUILD_PARAM, build);

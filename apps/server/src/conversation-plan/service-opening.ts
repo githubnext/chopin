@@ -5,7 +5,7 @@ import * as Questions from "../questions/service";
 import { PASSING, tell } from "../wire";
 import { initialState } from "./domain";
 
-import type { Plan as Wire, Request, Session } from "@chopin/protocol";
+import type { Chat as ChatWire, Plan as Wire, Request, Session } from "@chopin/protocol";
 import type { AuthorizationResult, Socket } from "../wire";
 import type { Room } from "../rooms";
 
@@ -319,6 +319,24 @@ export async function greetJoinedPlan(
 				jobs: child ? [] : opened.conversationPlanJobs,
 			});
 		}
+		return true;
+	});
+}
+
+/**
+ * Answer a socket's ask for older Chat entries (`chat:page`) from what is committed, in the
+ * document's queue as its greeting is: a change whose save is under way is in it only once saved.
+ * Resolves false, sending nothing, when the socket or room is gone by then.
+ */
+export function answerPage(
+	opened: Service.Plan,
+	ws: Socket,
+	ask: Request<ChatWire.PageAsk>,
+	current: () => boolean,
+): Promise<boolean> {
+	return Service.exclusive(opened, async () => {
+		if (!current()) return false;
+		Chat.page(opened.chat, ws, ask);
 		return true;
 	});
 }

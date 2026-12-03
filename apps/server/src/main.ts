@@ -71,6 +71,7 @@ import type { ExperimentRuntime } from "./experiments/routes";
 import type { Instruction, ServerInstructionDeps } from "./chat/server-instruction";
 import { fingerprint } from "./experiments/service";
 import * as Chat from "./chat/service";
+import { pageAsk } from "./chat/pages";
 import { answerWake } from "./chat/wake";
 import { plannerAttachment } from "./chat/planner-attachment";
 import * as Initiative from "./chat/initiative";
@@ -90,6 +91,7 @@ import { researchBriefDefinition } from "./jobs/research-brief";
 import {
 	admitFrame,
 	answerOpen,
+	answerPage,
 	answerWhenRestored,
 	FLEETING,
 	greetJoinedPlan,
@@ -1901,8 +1903,9 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 					ws,
 					frame,
 					!!config.conversationPlan,
+					// A cut begun meanwhile reads no history: the process is handing its rooms over.
 					() =>
-						Rooms.get(room.id) === room && room.plan === opened
+						!cutting && Rooms.get(room.id) === room && room.plan === opened
 						&& !room.closing && !deletingChannels.has(room.id)
 						&& !ws.data.closed && ws.data.room === room.id
 						&& room.members.get(ws.data.client) === ws,
@@ -1938,6 +1941,9 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 						.catch(error => console.error("[questions] finding sweep failed:", error));
 				}
 			} catch (err) {
+				// Once the cut has begun nothing is answered: the socket closes with it, and the browser
+				// opens the document again from the next process.
+				if (cutting) return;
 				fail(ws, frame.rid, err instanceof Error ? err.message : "cannot open plan");
 				// Answered with a document that could not then open: it opens again from the start.
 				if (answered && !ws.data.closed) ws.close(1011, "cannot open document");
@@ -2034,6 +2040,48 @@ async function handle(ws: Socket, frame: Incoming, room: Rooms.Room): Promise<vo
 				frame,
 				ws.data.canEdit && !ws.data.channelArchivedAt && !archivingChannels.has(room.id),
 			);
+			return;
+		}
+
+		case "chat:page": {
+			let rid = frame.rid;
+			if (!pageAsk(frame)) return fail(ws, rid, "invalid page request");
+			let opened = await readyPlan(room);
+			// Once the cut has begun nothing is answered: the socket closes with it.
+			if (cutting) return;
+			if (!opened || opened.parentChannelId) {
+				fail(
+					ws,
+					frame.rid,
+					"document is unavailable",
+					!opened && !deletingChannels.has(room.id) ? PASSING : undefined,
+				);
+				return;
+			}
+			// What a reader may no longer read is not sent, as a thread's history is not.
+			let access = await refreshAccess(ws);
+			if (cutting) return;
+			if (access === "unavailable") {
+				fail(ws, frame.rid, "authorization is temporarily unavailable", PASSING);
+				return;
+			}
+			if (access === "denied") {
+				fail(ws, frame.rid, "authorization expired");
+				ws.close(4403, "authorization expired");
+				return;
+			}
+			// Read in the document's queue, as the greeting is, so a change still being saved is in it
+			// only once saved.
+			let answered = await answerPage(
+				opened,
+				ws,
+				frame,
+				() =>
+					!cutting && Rooms.get(room.id) === room && room.plan === opened && !room.closing
+					&& !deletingChannels.has(room.id) && !ws.data.closed && ws.data.room === room.id
+					&& room.members.get(ws.data.client) === ws,
+			);
+			if (!answered && !cutting) fail(ws, frame.rid, "document is unavailable", PASSING);
 			return;
 		}
 
@@ -2376,6 +2424,7 @@ const VIEWER_ALLOWED = new Set([
 	"plan:open",
 	"plan:close",
 	"chat:thread",
+	"chat:page",
 	"job:list",
 	"job:get",
 	"conversation-plan:research-link",
@@ -2753,7 +2802,8 @@ async function route(
 			readOnly: channelId => archivingChannels.has(channelId),
 		});
 		if ("status" in outcome) return refused(outcome);
-		return upgraded(req, self, outcome.data);
+		let pages = url.searchParams.get("chatPages") === "1";
+		return upgraded(req, self, pages ? { ...outcome.data, chatPages: true } : outcome.data);
 	}
 	if (url.pathname === AGENT_PATH) {
 		let outcome = await admitAgent(

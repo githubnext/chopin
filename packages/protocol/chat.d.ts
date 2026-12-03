@@ -25,10 +25,12 @@ export declare namespace Chat {
 		| Request<SetParticipation>
 		| Request<SetModel>
 		| Request<Typing>
-		| Request<Pacing>;
+		| Request<Pacing>
+		| Request<PageAsk>;
 
 	export type Outgoing =
 		| History
+		| Page
 		| Message
 		| Delta
 		| Tool
@@ -384,6 +386,12 @@ export declare namespace Chat {
 		started: number;
 		/** Index of the first transcript entry after this turn began; transient like the turn. */
 		entryOffset: number;
+		/**
+		 * The transcript's sequence (`History.seq`) when the turn began: the turn's entries are those
+		 * with a larger `seq`. A client that holds only the newest entries places the turn by it, since
+		 * it cannot count from the first. Absent on earlier servers, which send every entry.
+		 */
+		startSeq?: number;
 		/** Optional so earlier clients ignore it; milliseconds since the epoch, set by the server. */
 		startedAt?: number;
 		/** True after the Planner has sent non-empty prose. */
@@ -574,9 +582,16 @@ export declare namespace Chat {
 		typists: Typist[];
 	};
 
-	/** Everything said so far, sent on join. */
+	/**
+	 * What has been said, sent on join: everything, or, to a client whose room socket asked for pages
+	 * (`chatPages=1` on its address), the newest entries alone, with `more` when older ones are left
+	 * out. Such a client asks for the older ones with `PageAsk`. A server that predates pages sends
+	 * everything and neither field, whatever the address says.
+	 */
 	export type History = KIND<"chat:history"> & {
 		entries: Entry[];
+		/** The transcript holds entries older than `entries`, which only a `PageAsk` sends. */
+		more?: true;
 		/**
 		 * At least every entry's `seq` in `entries` and smaller than any appended after, and larger
 		 * once an entry is taken out: an entry whose `seq` is at most this and that `entries` lacks
@@ -588,6 +603,35 @@ export declare namespace Chat {
 		busy: boolean;
 		turn?: Turn;
 		participation?: Participation;
+	};
+
+	/**
+	 * Ask for the entries read before the oldest place the client has read back to: `time` and `seq`
+	 * are that place (an entry's `ts` and `seq`), and `before` the id of the entry that was there,
+	 * which only tells it from entries of its second that have no sequence. The place, not the entry,
+	 * is the cursor: the entry may have been taken out, or moved to the end, since. At most `limit`
+	 * entries (the server caps it), and every one back to `until` where that names an older entry, with
+	 * a screenful before it, so a link to an old message is one ask and the message is shown with what
+	 * led to it. Anyone who can read the document may. Answered with `Page`.
+	 */
+	export type PageAsk = KIND<"chat:page"> & {
+		before: string;
+		time: number;
+		seq?: number;
+		limit?: number;
+		until?: string;
+	};
+
+	/**
+	 * The entries read right before the place asked for, in the transcript's order, as the server
+	 * holds them when it answers: nothing between them and that place is left out, so they join what
+	 * the client holds with no gap. An entry of that second with no sequence, whose order against the
+	 * place is unknown, is sent too, and the client keeps one copy. `more` says older ones remain.
+	 */
+	export type Page = KIND<"chat:page"> & {
+		before: string;
+		entries: Entry[];
+		more?: true;
 	};
 
 	/** A new entry, or a finished one replacing its streaming self. */

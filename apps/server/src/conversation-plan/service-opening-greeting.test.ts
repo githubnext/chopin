@@ -14,7 +14,7 @@ import * as Service from "../plan/service";
 import * as Questions from "../questions/service";
 import { openPlan, seedOpenThread, storedQuestion } from "../testing/plan";
 import { initialState } from "./domain";
-import { greetJoinedPlan } from "./service-opening";
+import { answerPage, greetJoinedPlan } from "./service-opening";
 
 import type { Server } from "bun";
 import type {
@@ -272,6 +272,68 @@ describe("greeting a socket that opens a document", () => {
 		}
 	});
 
+	test("serves another socket while a 5,000-message Chat opens, sending the opener its newest page", async () => {
+		let { plan } = await openPlan("# Release\n\nBody.\n");
+		for (let index = 0; index < 5000; index++) {
+			appendEntries(plan.chat, said(`Note ${index}: ${"the rollout plan ".repeat(20)}`));
+		}
+		let sent: string[] = [];
+		let history: { entries: ChatWire.Entry[]; more?: true } | undefined;
+		let greeting = Promise.withResolvers<boolean>();
+		let server = Bun.serve<{ handle: string; principalId: string; chatPages: true }>({
+			port: 0,
+			fetch(request, server) {
+				let data = { handle: "ana", principalId: "U_ana", chatPages: true as const };
+				return server.upgrade(request, { data }) ? undefined : new Response(null, { status: 400 });
+			},
+			websocket: {
+				message(ws, message) {
+					if (message === "ping") {
+						sent.push("other session:ping");
+						return void ws.send(JSON.stringify({ kind: "session:ping" }));
+					}
+					let opener = {
+						data: ws.data,
+						send(value: string, compress?: boolean) {
+							let frame = JSON.parse(value) as Frame;
+							sent.push(`opener ${frame.kind}`);
+							if (frame.kind === "chat:history") history = frame as unknown as typeof history;
+							return ws.send(value, compress);
+						},
+					} as unknown as Socket;
+					greeting.resolve(greetJoinedPlan(plan, opener, OPEN, false, () => true));
+				},
+			},
+		});
+		let sockets: WebSocket[] = [];
+		try {
+			let connect = () =>
+				new Promise<WebSocket>(resolve => {
+					let ws = new WebSocket(`ws://127.0.0.1:${server.port}`);
+					sockets.push(ws);
+					ws.addEventListener("open", () => resolve(ws), { once: true });
+				});
+			let opener = await connect();
+			let other = await connect();
+			let answered = new Promise<void>(resolve => {
+				other.addEventListener("message", () => resolve(), { once: true });
+			});
+			opener.send("open");
+			other.send("ping");
+			await answered;
+			expect(await greeting.promise).toBe(true);
+			expect(sent.indexOf("other session:ping")).toBeLessThan(sent.indexOf("opener chat:history"));
+			// What the opener was sent, and all that was built for it, is the newest page.
+			expect(history!.entries).toHaveLength(200);
+			expect(history!.entries.at(-1)!.text).toStartWith("Note 4999:");
+			expect(history!.more).toBe(true);
+		} finally {
+			for (let ws of sockets) ws.close();
+			server.stop(true);
+			await Service.close(plan);
+		}
+	});
+
 	test("sends nothing after the reply to a socket that left while it was on its way", async () => {
 		let { plan } = await openPlan("# Release\n\nBody.\n");
 		appendEntries(plan.chat, said("Ready to ship."));
@@ -418,6 +480,52 @@ describe("greeting a socket that opens a document", () => {
 			let kinds = heard.map(frame => frame.kind);
 			expect(kinds.indexOf("chat:message")).toBeGreaterThan(kinds.indexOf("plan:open"));
 			expect(kinds.indexOf("chat:message")).toBeLessThan(kinds.indexOf("chat:history"));
+		} finally {
+			await Service.close(plan);
+		}
+	});
+
+	test("a page asked for while a message is saved has it only once it is saved", async () => {
+		let { plan, server, storage } = await openPlan("# Release\n\nBody.\n");
+		appendEntries(plan.chat, said("Ready to ship."));
+		let sender = socket(undefined, "ben");
+		let place = { before: plan.chat.entries[0]!.id, time: Number.MAX_SAFE_INTEGER };
+		let page = async (message: Request<ChatWire.Send>, fails: boolean) => {
+			let reader = socket();
+			if (fails) failNextCommit(storage);
+			// The page is asked for as the message's save reaches storage.
+			let commit = storage.collaboration.commit;
+			let answered: Promise<boolean> | undefined;
+			storage.collaboration.commit = input => {
+				storage.collaboration.commit = commit;
+				answered = answerPage(
+					plan,
+					reader.ws,
+					{ kind: "chat:page", ts: 0, rid: "page", ...place },
+					() => true,
+				);
+				return commit(input);
+			};
+			await Chat.send(chatRoom(plan, server), sender.ws, message);
+			expect(await answered).toBe(true);
+			let reply = reader.frames.find(frame => frame.kind === "chat:page")!;
+			return (reply.entries as ChatWire.Entry[]).map(entry => entry.text);
+		};
+		try {
+			expect(await page(send("This one is not saved."), true)).toEqual(["Ready to ship."]);
+			expect(await page(send("This one is saved."), false))
+				.toEqual(["Ready to ship.", "This one is saved."]);
+			// A socket or room gone meanwhile is sent nothing.
+			let gone = socket();
+			expect(
+				await answerPage(
+					plan,
+					gone.ws,
+					{ kind: "chat:page", ts: 0, rid: "p", ...place },
+					() => false,
+				),
+			).toBe(false);
+			expect(gone.frames).toEqual([]);
 		} finally {
 			await Service.close(plan);
 		}
