@@ -20,7 +20,11 @@ import { useTransitionPresence } from "@chopin/editor/transition-presence";
 import { documentPath, documentsPath } from "@chopin/protocol/document-url";
 
 import * as Api from "./api";
-import { newestDocument, updateDocumentMetadata } from "./document-actions";
+import {
+	newestDocument,
+	onlyDocumentTimeChanged,
+	updateDocumentMetadata,
+} from "./document-actions";
 import { WorkspaceNotice } from "./workspace-notice";
 import { documentRouteIdentity } from "./document-route-swap";
 import type { DocumentAction } from "./document-actions-menu";
@@ -275,8 +279,9 @@ export function NavigationShell(
 		channel: Api.Channel;
 		routeKey: DocumentRouteIdentity;
 	}>();
+	// Set wherever the state is, and ahead of it by the times of saves, which render nothing: a document
+	// read later merges with the newest time the room has told, not the one last shown.
 	let resolvedDocumentRef = useRef(resolvedDocument);
-	resolvedDocumentRef.current = resolvedDocument;
 	let [collapsed, setCollapsed] = useState(() =>
 		safeLocalStorage.getItem(`${SIDEBAR_STORAGE_KEY}:collapsed`) === "true"
 	);
@@ -522,7 +527,9 @@ export function NavigationShell(
 			accepted = updateDocumentMetadata(current.channel, update);
 			let next = accepted === current.channel ? current : { ...current, channel: accepted };
 			resolvedDocumentRef.current = next;
-			setResolvedDocument(next);
+			// A save moves only the time: it is kept for the next merge, here and in the catalogue, and
+			// nothing is drawn again.
+			if (!onlyDocumentTimeChanged(current.channel, accepted)) setResolvedDocument(next);
 			upsertDocument(next.channel);
 			let activeRoute = currentRoute.current;
 			if (

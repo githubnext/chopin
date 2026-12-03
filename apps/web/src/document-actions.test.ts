@@ -5,6 +5,8 @@ import {
 	completeDocumentPage,
 	failDocumentLoad,
 	newestDocument,
+	onlyDocumentTimeChanged,
+	onlyTimeChanged,
 	projectDocuments,
 	removeLoadedDocument,
 	replaceLoadedDocument,
@@ -259,6 +261,50 @@ describe("document actions", () => {
 				descriptionRevision: stale.descriptionRevision,
 			}).R_one?.channels[0],
 		).toBe(current);
+	});
+
+	it("tells a save, which moves only the time, from a change something shows", () => {
+		let current = {
+			...channel("doc-one", "Brief", "R_one"),
+			updatedAt: "2026-08-22T00:00:00.000Z",
+		};
+		let saved = { ...current, updatedAt: "2026-08-22T00:00:05.000Z" };
+		expect(onlyTimeChanged(current, saved)).toBe(true);
+		expect(onlyTimeChanged(current, current)).toBe(true);
+		for (
+			let shown of [
+				{ title: "Renamed" },
+				{ slug: "renamed" },
+				{ archivedAt: "2026-08-22T00:00:06.000Z" },
+				{ fullWidth: true },
+				{ descriptionRevision: 2 },
+				{ description: "Written up" },
+			]
+		) {
+			expect(onlyTimeChanged(current, { ...saved, ...shown })).toBe(false);
+		}
+		// Taking a field away is a change too, and Full width off is the same written or not.
+		let archived = { ...current, archivedAt: "2026-08-22T00:00:06.000Z", fullWidth: true };
+		let restored = { ...saved };
+		delete (restored as { archivedAt?: string }).archivedAt;
+		expect(onlyTimeChanged(archived, restored)).toBe(false);
+		expect(onlyTimeChanged(archived, { ...archived, fullWidth: false })).toBe(false);
+		let described = { ...current, description: "Written up" };
+		expect(onlyTimeChanged(described, { ...saved, description: undefined })).toBe(false);
+		expect(onlyTimeChanged({ ...current, fullWidth: false }, saved)).toBe(true);
+	});
+
+	it("tells a save from a change to a whole document's other fields, its decision counts", () => {
+		let current = {
+			...channel("doc-one", "Brief", "R_one"),
+			updatedAt: "2026-08-22T00:00:00.000Z",
+			revision: 3,
+		};
+		let saved = { ...current, updatedAt: "2026-08-22T00:00:05.000Z" };
+		expect(onlyDocumentTimeChanged(current, saved)).toBe(true);
+		expect(onlyDocumentTimeChanged(current, { ...saved, revision: 4 })).toBe(false);
+		expect(onlyDocumentTimeChanged(current, { ...saved, unansweredDecisions: 2 })).toBe(false);
+		expect(onlyDocumentTimeChanged(current, { ...saved, title: "Renamed" })).toBe(false);
 	});
 
 	it("takes Full width from the newest core metadata, on and off", () => {

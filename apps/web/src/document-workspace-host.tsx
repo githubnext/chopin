@@ -13,7 +13,7 @@ import { confirmDocument, forgetDocumentAt } from "./document-cache";
 import { hide as hideFirstScreen } from "./first-screen";
 import { documentIntent } from "./document-intent";
 import { prepareDocumentLoad } from "./document-loader";
-import { updateDocumentMetadata } from "./document-actions";
+import { onlyTimeChanged, updateDocumentMetadata } from "./document-actions";
 import { documentRouteIdentity } from "./document-route-swap";
 import {
 	initialDocumentWorkspaceState,
@@ -208,8 +208,9 @@ export default function DocumentWorkspaceHost(
 			active = false;
 		};
 	}, [workspaceRetry]);
+	// Ahead of `state` by the times of saves, which render nothing: every change is sent from here, so
+	// a document read later merges with the newest time the room has told, not the one last shown.
 	let stateRef = useRef(state);
-	stateRef.current = state;
 	let send = useCallback((action: DocumentWorkspaceAction) => {
 		let next = transitionDocumentWorkspace(stateRef.current, action);
 		stateRef.current = next;
@@ -476,7 +477,17 @@ export default function DocumentWorkspaceHost(
 		if (current.status === "empty") return;
 		let target = kind === "parent" ? current.loaded.parent : current.loaded.child;
 		if (!target) return;
-		let updatedState = send({ kind, metadata, type: "metadata" });
+		let action = { kind, metadata, type: "metadata" } as const;
+		let channel = updateDocumentMetadata(target.channel, metadata);
+		if (onlyTimeChanged(target.channel, channel)) {
+			// A save, or a copy no newer than the one held: nothing is drawn again, and a newer time is
+			// kept for the next merge.
+			if (channel !== target.channel) {
+				stateRef.current = transitionDocumentWorkspace(current, action);
+			}
+			return;
+		}
+		let updatedState = send(action);
 		if (updatedState.status === "empty") return;
 		let updated = updatedState.loaded;
 		let route = routeRef.current;

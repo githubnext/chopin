@@ -129,7 +129,7 @@ import {
 	documentActivity,
 	QUIET_DOCUMENT,
 } from "./document-activity";
-import { newestDocumentMetadata } from "./document-actions";
+import { newestDocumentMetadata, onlyTimeChanged } from "./document-actions";
 import { DocumentActionsMenu } from "./document-actions-menu";
 import { useDocumentWidth } from "./document-width";
 import { setDocumentFullWidth } from "./api";
@@ -799,8 +799,7 @@ export function RoomWorkspace(
 		&& plannerAttachment.planner.state !== "attached";
 	let plannerDisconnected = plannerDetached && plannerAttachment.planner?.state === "disconnected";
 	// The machine button beside Build plan chooses where work runs; Build plan says when it is offline.
-	let machinesEnabled = profile.implementation && !!effectiveCanEdit
-		&& !(archivedAt ?? metadata.archivedAt);
+	let machinesEnabled = profile.implementation && !!effectiveCanEdit && !metadata.archivedAt;
 	let machineChoice = useMachineChoice(room, machinesEnabled);
 	// What is not well with the Planner, told quietly: presence on the machine button and on chopin,
 	// its story and fix-it steps in the button's menu and in a refused message's How to fix. Which
@@ -860,7 +859,7 @@ export function RoomWorkspace(
 		refreshMachine();
 	}, [plannerAttachment.planner, refreshMachine]);
 	let build = useBuildPlan({
-		canEdit: effectiveCanEdit && !(archivedAt ?? metadata.archivedAt) && shownConnected,
+		canEdit: effectiveCanEdit && !metadata.archivedAt && shownConnected,
 		connected: shownConnected,
 		enabled: profile.implementation,
 		hasContent: hasPlanContent,
@@ -945,25 +944,34 @@ export function RoomWorkspace(
 		let previous = metadataRef.current;
 		let metadata = newestDocumentMetadata(previous, next);
 		metadataRef.current = metadata;
-		setMetadata(metadata);
+		// Every save the document makes moves its time, and the server says so (`session:channel`)
+		// every few keystrokes. Nothing shows the time: the copies of the metadata (this one, the
+		// host's and the sidebar's) only compare it to keep the newest. So a save renders nothing,
+		// here or there, but every copy still hears the time, or an older copy read in between could
+		// win there later.
+		let shown = !onlyTimeChanged(previous, metadata);
 		let currentRepository = repositoryRef.current;
-		if (metadata.slug !== previous.slug) {
-			// A new name names the document before the address changes to it: a page left the moment
-			// it has would otherwise never record it.
-			let named = documentPath(currentRepository.owner, currentRepository.name, metadata.slug);
-			cachedAt.current = named;
-			cache.at(named);
+		if (shown) {
+			setMetadata(metadata);
+			if (metadata.slug !== previous.slug) {
+				// A new name names the document before the address changes to it: a page left the moment
+				// it has would otherwise never record it.
+				let named = documentPath(currentRepository.owner, currentRepository.name, metadata.slug);
+				cachedAt.current = named;
+				cache.at(named);
+			}
+			rememberChannel(
+				userId,
+				{ id: room, title: metadata.title, slug: metadata.slug },
+				currentRepository,
+			);
 		}
-		rememberChannel(
-			userId,
-			{ id: room, title: metadata.title, slug: metadata.slug },
-			currentRepository,
-		);
 		onDocumentChanged(room, metadata);
 		if (latestMetadataChanged.current) {
 			latestMetadataChanged.current(metadata);
 			return;
 		}
+		if (!shown) return;
 		let previousPath = documentPath(
 			currentRepository.owner,
 			currentRepository.name,
@@ -1319,14 +1327,8 @@ export function RoomWorkspace(
 		requestAnimationFrame(() => researchLauncher.reveal());
 	};
 
-	useEffect(() => {
-		let editable = canEdit && !archivedAt;
-		latestCanEdit.current = editable;
-		latestCanManage.current = canManage;
-		setEffectiveCanEdit(editable);
-		setEffectiveCanManage(canManage);
-	}, [archivedAt, canEdit, canManage, room]);
-
+	// The host's copy of the metadata can be older than the room's own, which the socket keeps: the
+	// newer one is shown, and says whether the document is archived. A save moves only the time.
 	useEffect(() => {
 		let next: WorkspaceMetadata = {
 			archivedAt,
@@ -1337,10 +1339,19 @@ export function RoomWorkspace(
 			slug,
 			updatedAt,
 		};
-		next = newestDocumentMetadata(metadataRef.current, next);
+		let previous = metadataRef.current;
+		next = newestDocumentMetadata(previous, next);
 		metadataRef.current = next;
-		setMetadata(next);
+		if (!onlyTimeChanged(previous, next)) setMetadata(next);
 	}, [archivedAt, description, descriptionRevision, fullWidth, label, room, slug, updatedAt]);
+
+	useEffect(() => {
+		let editable = canEdit && !metadataRef.current.archivedAt;
+		latestCanEdit.current = editable;
+		latestCanManage.current = canManage;
+		setEffectiveCanEdit(editable);
+		setEffectiveCanManage(canManage);
+	}, [archivedAt, canEdit, canManage, room]);
 	// The switch moves when pressed; the server's answer, and every reader's, follow its broadcast.
 	let [widthChoice, setWidthChoice] = useState<{ room: string; full: boolean; request: number }>();
 	let widthRequests = useRef(0);
@@ -1490,7 +1501,7 @@ export function RoomWorkspace(
 		updateMetadata,
 	]);
 
-	let workspaceArchivedAt = archivedAt ?? metadata.archivedAt;
+	let workspaceArchivedAt = metadata.archivedAt;
 	let workspaceCanEdit = effectiveCanEdit && !workspaceArchivedAt;
 	// The machine button is drawn in the title bar beside Build plan, and in a phone's top bar
 	// unless an open child has taken that bar over; only a person with a machine choice has one.
@@ -2355,7 +2366,7 @@ export function RoomWorkspace(
 											channelId={room}
 											key={`${room}:${viewedVersion.id}`}
 											onBack={() => setViewedVersion(undefined)}
-											{...(effectiveCanEdit && !archivedAt
+											{...(effectiveCanEdit && !metadata.archivedAt
 												? {
 													onRestored: () => {
 														setViewedVersion(undefined);
