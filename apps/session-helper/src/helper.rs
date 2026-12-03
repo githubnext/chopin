@@ -1,0 +1,477 @@
+//! What the helper does for each request, over what Windows offers (`Platform`) and what it
+//! recorded (`Store`). The decisions are small pure functions (`admit_attach`, `swept`); everything
+//! that touches Windows is behind the two traits, so the order of each operation is tested here.
+
+use crate::request::{chopin_app_id, Request, Response};
+
+/// At most this many sessions of one owner hold a compartment at once.
+pub const RECORDS_PER_OWNER: usize = 64;
+
+/// What Windows recorded, when it made an agent account, under the account of the caller that
+/// asked for it: the app it was made for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Marker {
+	pub registration_id: String,
+	pub sid: Option<String>,
+}
+
+/// A session the helper gave a compartment, kept until it is detached. Written before the
+/// namespace is made, with its id chosen first, so a crash between the two leaves a record whose
+/// namespace may exist, which a detach deletes by id either way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+	pub agent: String,
+	pub owner: String,
+	pub app_id: String,
+	pub proxy_port: u16,
+	pub secret: String,
+	pub namespace: String,
+	pub session: u32,
+	pub compartment: Option<u32>,
+}
+
+/// What the helper needs of Windows.
+pub trait Platform {
+	/// What Windows recorded for `agent` under `owner`'s SID, if anything.
+	fn marker(&self, owner: &str, agent: &str) -> Option<Marker>;
+	/// The ids of the Windows sessions `agent` is signed in to.
+	fn sessions_of(&self, agent: &str) -> Vec<u32>;
+	/// The SID of the user whose process listens on 127.0.0.1:`port` in the host's own compartment.
+	fn listener_owner(&self, port: u16) -> Option<String>;
+	fn new_namespace_id(&self) -> String;
+	/// Makes the network namespace `id`, with no adapter, and answers its compartment.
+	fn create_compartment(&self, id: &str) -> Result<u32, String>;
+	fn delete_compartment(&self, id: &str) -> Result<(), String>;
+	fn set_session_compartment(&self, session: u32, compartment: u32) -> Result<(), String>;
+	/// Listens on 127.0.0.1:`port` in `compartment`; each connection is carried to the owner's proxy
+	/// on 127.0.0.1:`port` in the host's own compartment, opened with the launch's line.
+	fn start_relay(&self, compartment: u32, port: u16, secret: &str, owner: &str) -> Result<(), String>;
+	/// Closes the relay of `compartment` and every connection it carries.
+	fn stop_relay(&self, compartment: u32);
+}
+
+/// What the helper recorded.
+pub trait Store {
+	fn records(&self) -> Vec<Record>;
+	fn save(&self, record: &Record);
+	fn remove(&self, agent: &str);
+}
+
+/// How an attach may go on: a new compartment for `session`, or the one already given, the same
+/// request having been made again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Admitted {
+	New { session: u32 },
+	Same { compartment: u32 },
+}
+
+/// Whether the owner's attach of `agent` may go on, from what was looked up for it. The caller is
+/// the owner recorded at install; the account is one Windows made for this owner, for a Chopin app,
+/// signed in to exactly one session; the proxy port is the owner's; the session isn't another
+/// request's already; and the owner holds fewer than `RECORDS_PER_OWNER`.
+#[allow(clippy::too_many_arguments)]
+pub fn admit_attach(
+	install_owner: &str,
+	caller: &str,
+	app_id: &str,
+	proxy_port_owner: Option<&str>,
+	marker: Option<&Marker>,
+	sessions: &[u32],
+	existing: Option<&Record>,
+	owner_records: usize,
+	request: (&str, u16, &str),
+) -> Result<Admitted, Response> {
+	let (agent, proxy_port, secret) = request;
+	if caller != install_owner {
+		return Err(Response::refused("not-owner", "Only the person this helper was installed for may ask it."));
+	}
+	if !chopin_app_id(app_id) {
+		return Err(Response::refused("not-chopin", "Only Chopin's sessions get a network from this helper."));
+	}
+	match marker {
+		Some(marker) if marker.registration_id == app_id => {}
+		Some(_) => return Err(Response::refused("not-chopin", format!("{agent} wasn't made for this Chopin."))),
+		None => return Err(Response::refused("not-yours", format!("Windows made no account {agent} for you."))),
+	}
+	if let Some(record) = existing {
+		if record.owner == caller
+			&& record.app_id == app_id
+			&& record.proxy_port == proxy_port
+			&& record.secret == secret
+		{
+			if let Some(compartment) = record.compartment {
+				return Ok(Admitted::Same { compartment });
+			}
+		}
+		return Err(Response::refused("attached", format!("{agent}'s session already has a network.")));
+	}
+	let [session] = sessions else {
+		return Err(Response::refused(
+			"no-session",
+			format!("{agent} is signed in to {} Windows sessions; it must be exactly one.", sessions.len()),
+		));
+	};
+	if proxy_port_owner != Some(caller) {
+		return Err(Response::refused(
+			"not-your-port",
+			format!("No process of yours listens on 127.0.0.1:{proxy_port}."),
+		));
+	}
+	if owner_records >= RECORDS_PER_OWNER {
+		return Err(Response::refused("too-many", format!("You hold {RECORDS_PER_OWNER} sessions' networks already.")));
+	}
+	Ok(Admitted::New { session: *session })
+}
+
+/// Whether a record's session is gone: its account no longer recorded by Windows for its owner and
+/// app, or no longer signed in to the session it was given.
+pub fn swept(record: &Record, marker: Option<&Marker>, sessions: &[u32]) -> bool {
+	marker.is_none_or(|m| m.registration_id != record.app_id) || !sessions.contains(&record.session)
+}
+
+pub struct Helper<P: Platform, S: Store> {
+	pub platform: P,
+	pub store: S,
+	/// The SID of the person the helper was installed for.
+	pub owner: String,
+}
+
+impl<P: Platform, S: Store> Helper<P, S> {
+	/// Answers one checked request from `caller`, a SID read from its pipe client's token.
+	pub fn handle(&self, caller: &str, request: Request) -> Response {
+		if caller != self.owner {
+			return Response::refused("not-owner", "Only the person this helper was installed for may ask it.");
+		}
+		match request {
+			Request::Attach { agent, app_id, proxy_port, secret } => {
+				self.attach(caller, &agent, &app_id, proxy_port, &secret)
+			}
+			Request::Detach { agent } => {
+				if let Some(record) = self.store.records().into_iter().find(|r| r.agent == agent && r.owner == caller) {
+					if let Err(error) = self.detach(&record) {
+						return Response::refused("detach-failed", error);
+					}
+				}
+				Response::Done { ok: true }
+			}
+			Request::Sweep => Response::Swept { ok: true, removed: self.sweep(caller) },
+			Request::Status => Response::Status {
+				ok: true,
+				version: env!("CARGO_PKG_VERSION"),
+				records: self.store.records().iter().filter(|r| r.owner == caller).count(),
+			},
+		}
+	}
+
+	fn attach(&self, caller: &str, agent: &str, app_id: &str, proxy_port: u16, secret: &str) -> Response {
+		let records = self.store.records();
+		let existing = records.iter().find(|r| r.agent == agent);
+		let marker = self.platform.marker(caller, agent);
+		let sessions = self.platform.sessions_of(agent);
+		let port_owner = self.platform.listener_owner(proxy_port);
+		let session = match admit_attach(
+			&self.owner,
+			caller,
+			app_id,
+			port_owner.as_deref(),
+			marker.as_ref(),
+			&sessions,
+			existing,
+			records.iter().filter(|r| r.owner == caller).count(),
+			(agent, proxy_port, secret),
+		) {
+			Ok(Admitted::Same { compartment }) => return Response::Attached { ok: true, compartment },
+			Ok(Admitted::New { session }) => session,
+			Err(refused) => return refused,
+		};
+		let mut record = Record {
+			agent: agent.into(),
+			owner: caller.into(),
+			app_id: app_id.into(),
+			proxy_port,
+			secret: secret.into(),
+			namespace: self.platform.new_namespace_id(),
+			session,
+			compartment: None,
+		};
+		self.store.save(&record);
+		let compartment = match self.platform.create_compartment(&record.namespace) {
+			Ok(compartment) => compartment,
+			Err(error) => {
+				let _ = self.platform.delete_compartment(&record.namespace);
+				self.store.remove(agent);
+				return Response::refused("compartment-failed", error);
+			}
+		};
+		record.compartment = Some(compartment);
+		self.store.save(&record);
+		// Undone in the order a detach takes, without mapping back a session never mapped.
+		let undo = |error: String, mapped: bool| {
+			if mapped {
+				let _ = self.platform.set_session_compartment(session, 1);
+			}
+			self.platform.stop_relay(compartment);
+			let _ = self.platform.delete_compartment(&record.namespace);
+			self.store.remove(agent);
+			Response::refused("compartment-failed", error)
+		};
+		if let Err(error) = self.platform.start_relay(compartment, proxy_port, secret, caller) {
+			return undo(error, false);
+		}
+		if let Err(error) = self.platform.set_session_compartment(session, compartment) {
+			return undo(error, true);
+		}
+		Response::Attached { ok: true, compartment }
+	}
+
+	/// Takes the session back to the host's compartment if it is still signed in, closes its relay,
+	/// deletes its namespace, and forgets it. The order is the one Windows needs: a namespace can't be
+	/// deleted while a session maps to it or a socket is open in it.
+	pub fn detach(&self, record: &Record) -> Result<(), String> {
+		if self.platform.sessions_of(&record.agent).contains(&record.session) {
+			self.platform.set_session_compartment(record.session, 1)?;
+		}
+		if let Some(compartment) = record.compartment {
+			self.platform.stop_relay(compartment);
+		}
+		self.platform.delete_compartment(&record.namespace)?;
+		self.store.remove(&record.agent);
+		Ok(())
+	}
+
+	/// Detaches every session of `owner`'s that is gone; answers their accounts.
+	pub fn sweep(&self, owner: &str) -> Vec<String> {
+		let mut removed = Vec::new();
+		for record in self.store.records().into_iter().filter(|r| r.owner == owner) {
+			let marker = self.platform.marker(owner, &record.agent);
+			if swept(&record, marker.as_ref(), &self.platform.sessions_of(&record.agent))
+				&& self.detach(&record).is_ok()
+			{
+				removed.push(record.agent);
+			}
+		}
+		removed
+	}
+
+	/// As the service starts: relays again for every session still running, and every other one
+	/// detached. A session whose compartment was never set is detached too.
+	pub fn recover(&self) {
+		for record in self.store.records() {
+			let marker = self.platform.marker(&record.owner, &record.agent);
+			let live = !swept(&record, marker.as_ref(), &self.platform.sessions_of(&record.agent));
+			match record.compartment {
+				Some(compartment) if live && record.owner == self.owner => {
+					if self.platform.start_relay(compartment, record.proxy_port, &record.secret, &record.owner).is_err()
+					{
+						let _ = self.detach(&record);
+					}
+				}
+				_ => {
+					let _ = self.detach(&record);
+				}
+			}
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::cell::RefCell;
+	use std::collections::BTreeMap;
+
+	const OWNER: &str = "S-1-5-21-1-2-3-1001";
+	const APP: &str = "chopin-0a1b2c3d";
+	const SECRET: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNO_-";
+
+	#[derive(Default)]
+	struct Fake {
+		markers: BTreeMap<String, Marker>,
+		sessions: RefCell<BTreeMap<String, Vec<u32>>>,
+		port_owner: Option<String>,
+		calls: RefCell<Vec<String>>,
+		compartments: RefCell<u32>,
+		mapped: RefCell<BTreeMap<u32, u32>>,
+		fail_relay: bool,
+	}
+
+	impl Platform for &Fake {
+		fn marker(&self, owner: &str, agent: &str) -> Option<Marker> {
+			if owner == OWNER {
+				self.markers.get(agent).cloned()
+			} else {
+				None
+			}
+		}
+		fn sessions_of(&self, agent: &str) -> Vec<u32> {
+			self.sessions.borrow().get(agent).cloned().unwrap_or_default()
+		}
+		fn listener_owner(&self, _port: u16) -> Option<String> {
+			self.port_owner.clone()
+		}
+		fn new_namespace_id(&self) -> String {
+			format!("ns-{}", self.calls.borrow().len())
+		}
+		fn create_compartment(&self, id: &str) -> Result<u32, String> {
+			*self.compartments.borrow_mut() += 1;
+			let c = 1 + *self.compartments.borrow();
+			self.calls.borrow_mut().push(format!("create {id} -> {c}"));
+			Ok(c)
+		}
+		fn delete_compartment(&self, id: &str) -> Result<(), String> {
+			self.calls.borrow_mut().push(format!("delete {id}"));
+			Ok(())
+		}
+		fn set_session_compartment(&self, session: u32, compartment: u32) -> Result<(), String> {
+			self.calls.borrow_mut().push(format!("map {session} -> {compartment}"));
+			self.mapped.borrow_mut().insert(session, compartment);
+			Ok(())
+		}
+		fn start_relay(&self, compartment: u32, port: u16, _secret: &str, owner: &str) -> Result<(), String> {
+			self.calls.borrow_mut().push(format!("relay {compartment} :{port} for {owner}"));
+			if self.fail_relay {
+				Err("port taken".into())
+			} else {
+				Ok(())
+			}
+		}
+		fn stop_relay(&self, compartment: u32) {
+			self.calls.borrow_mut().push(format!("stop relay {compartment}"));
+		}
+	}
+
+	#[derive(Default)]
+	struct Memory(RefCell<BTreeMap<String, Record>>);
+	impl Store for &Memory {
+		fn records(&self) -> Vec<Record> {
+			self.0.borrow().values().cloned().collect()
+		}
+		fn save(&self, record: &Record) {
+			self.0.borrow_mut().insert(record.agent.clone(), record.clone());
+		}
+		fn remove(&self, agent: &str) {
+			self.0.borrow_mut().remove(agent);
+		}
+	}
+
+	fn fake() -> Fake {
+		let fake = Fake { port_owner: Some(OWNER.into()), ..Default::default() };
+		let mut fake = fake;
+		fake.markers.insert("E3-M6".into(), Marker { registration_id: APP.into(), sid: None });
+		fake.markers.insert("Q1-Q1".into(), Marker { registration_id: "other-app".into(), sid: None });
+		fake.sessions.borrow_mut().insert("E3-M6".into(), vec![4]);
+		fake.sessions.borrow_mut().insert("Q1-Q1".into(), vec![5]);
+		fake
+	}
+
+	fn attach(agent: &str) -> Request {
+		Request::Attach { agent: agent.into(), app_id: APP.into(), proxy_port: 53129, secret: SECRET.into() }
+	}
+
+	#[test]
+	fn an_attach_records_first_then_relays_then_maps_the_session_and_again_answers_the_same() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
+		assert_eq!(helper.handle(OWNER, attach("E3-M6")), Response::Attached { ok: true, compartment: 2 });
+		assert_eq!(
+			*fake.calls.borrow(),
+			["create ns-0 -> 2", format!("relay 2 :53129 for {OWNER}").as_str(), "map 4 -> 2"]
+		);
+		assert_eq!(helper.handle(OWNER, attach("E3-M6")), Response::Attached { ok: true, compartment: 2 });
+		assert_eq!(fake.calls.borrow().len(), 3);
+		let other =
+			Request::Attach { agent: "E3-M6".into(), app_id: APP.into(), proxy_port: 53130, secret: SECRET.into() };
+		assert!(matches!(helper.handle(OWNER, other), Response::Refused { code: "attached", .. }));
+	}
+
+	#[test]
+	fn only_the_owner_and_only_its_chopin_sessions_get_a_network() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
+		let refused = |caller: &str, request: Request| match helper.handle(caller, request) {
+			Response::Refused { code, .. } => code,
+			other => panic!("{other:?}"),
+		};
+		assert_eq!(refused("S-1-5-21-1-2-3-1002", attach("E3-M6")), "not-owner");
+		assert_eq!(refused(OWNER, attach("Q1-Q1")), "not-chopin");
+		assert_eq!(refused(OWNER, attach("Z9-Z9")), "not-yours");
+		fake.sessions.borrow_mut().insert("E3-M6".into(), vec![]);
+		assert_eq!(refused(OWNER, attach("E3-M6")), "no-session");
+		fake.sessions.borrow_mut().insert("E3-M6".into(), vec![4, 6]);
+		assert_eq!(refused(OWNER, attach("E3-M6")), "no-session");
+		assert!(fake.calls.borrow().is_empty());
+		assert!(memory.0.borrow().is_empty());
+	}
+
+	#[test]
+	fn the_relay_leads_only_to_a_port_the_owner_listens_on() {
+		let mut fake = fake();
+		fake.port_owner = Some("S-1-5-21-1-2-3-1007".into());
+		let memory = Memory::default();
+		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
+		assert!(matches!(helper.handle(OWNER, attach("E3-M6")), Response::Refused { code: "not-your-port", .. }));
+	}
+
+	#[test]
+	fn a_failed_attach_leaves_nothing() {
+		let mut fake = fake();
+		fake.fail_relay = true;
+		let memory = Memory::default();
+		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
+		assert!(matches!(helper.handle(OWNER, attach("E3-M6")), Response::Refused { code: "compartment-failed", .. }));
+		assert!(memory.0.borrow().is_empty());
+		assert_eq!(fake.calls.borrow().last().map(String::as_str), Some("delete ns-0"));
+		assert!(fake.mapped.borrow().is_empty());
+	}
+
+	#[test]
+	fn a_detach_maps_the_session_back_before_it_closes_the_relay_and_deletes_the_namespace() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
+		helper.handle(OWNER, attach("E3-M6"));
+		fake.calls.borrow_mut().clear();
+		assert_eq!(helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() }), Response::Done { ok: true });
+		assert_eq!(*fake.calls.borrow(), ["map 4 -> 1", "stop relay 2", "delete ns-0"]);
+		assert!(memory.0.borrow().is_empty());
+		// Detaching what isn't there is done already.
+		assert_eq!(helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() }), Response::Done { ok: true });
+	}
+
+	#[test]
+	fn the_sweep_detaches_only_sessions_that_are_gone() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
+		helper.handle(OWNER, attach("E3-M6"));
+		assert_eq!(helper.handle(OWNER, Request::Sweep), Response::Swept { ok: true, removed: vec![] });
+		fake.sessions.borrow_mut().insert("E3-M6".into(), vec![]);
+		assert_eq!(helper.handle(OWNER, Request::Sweep), Response::Swept { ok: true, removed: vec!["E3-M6".into()] });
+		// A session gone means no mapping to undo: only the relay and the namespace.
+		assert!(fake.calls.borrow().ends_with(&["stop relay 2".to_string(), "delete ns-0".to_string()]));
+	}
+
+	#[test]
+	fn on_start_the_helper_relays_again_for_live_sessions_and_detaches_the_rest() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
+		helper.handle(OWNER, attach("E3-M6"));
+		(&memory).save(&Record {
+			agent: "K7-A8".into(),
+			owner: OWNER.into(),
+			app_id: APP.into(),
+			proxy_port: 53129,
+			secret: SECRET.into(),
+			namespace: "ns-crashed".into(),
+			session: 9,
+			compartment: None,
+		});
+		fake.calls.borrow_mut().clear();
+		helper.recover();
+		assert_eq!(*fake.calls.borrow(), ["relay 2 :53129 for S-1-5-21-1-2-3-1001", "delete ns-crashed"]);
+		assert_eq!((&memory).records().len(), 1);
+	}
+}

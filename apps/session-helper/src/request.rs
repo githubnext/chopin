@@ -1,0 +1,201 @@
+//! What the connector asks the helper, as one JSON line, and what the helper answers.
+//!
+//! Every field is checked here, before anything is looked up: a request that names an account,
+//! an app, a port or a secret of any other shape is refused as malformed.
+
+use serde::{Deserialize, Serialize};
+
+/// The longest request line the helper reads.
+pub const REQUEST_LIMIT: usize = 64 * 1024;
+
+/// A request, as parsed and checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Request {
+	/// Give the session of `agent` a network compartment of its own, whose only way out is a relay
+	/// to the owner's proxy on `proxy_port`, which opens each connection with `secret`.
+	Attach { agent: String, app_id: String, proxy_port: u16, secret: String },
+	/// Take the compartment back from the session of `agent`, and delete it.
+	Detach { agent: String },
+	/// Detach every session of the owner's whose account or Windows session is gone.
+	Sweep,
+	/// Whether the helper answers, and how many sessions of the owner's it holds.
+	Status,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Wire {
+	op: String,
+	#[serde(rename = "agentUserName")]
+	agent: Option<String>,
+	#[serde(rename = "appId")]
+	app_id: Option<String>,
+	#[serde(rename = "proxyPort")]
+	proxy_port: Option<u32>,
+	secret: Option<String>,
+}
+
+/// The helper's answer: `ok`, with what was asked for, or a refusal with a code and words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum Response {
+	Attached { ok: bool, compartment: u32 },
+	Swept { ok: bool, removed: Vec<String> },
+	Status { ok: bool, version: &'static str, records: usize },
+	Done { ok: bool },
+	Refused { ok: bool, code: &'static str, message: String },
+}
+
+impl Response {
+	pub fn refused(code: &'static str, message: impl Into<String>) -> Response {
+		Response::Refused { ok: false, code, message: message.into() }
+	}
+}
+
+/// An agent account's name as Windows makes them for isolation sessions: `E3-M6`.
+pub fn agent_name(value: &str) -> bool {
+	let mut parts = value.split('-');
+	let (Some(a), Some(b), None) = (parts.next(), parts.next(), parts.next()) else { return false };
+	let part = |p: &str| (1..=8).contains(&p.len()) && p.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+	part(a) && part(b)
+}
+
+/// A Chopin state directory's app id: `chopin-` and 8 lowercase hex digits.
+pub fn chopin_app_id(value: &str) -> bool {
+	value
+		.strip_prefix("chopin-")
+		.is_some_and(|hex| hex.len() == 8 && hex.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)))
+}
+
+/// A launch's secret: 32 random bytes in unpadded base64url.
+pub fn launch_secret(value: &str) -> bool {
+	value.len() == 43 && value.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+}
+
+/// Parses and checks one request line.
+pub fn parse(line: &str) -> Result<Request, Response> {
+	let malformed = |why: &str| Response::refused("malformed", why.to_string());
+	if line.len() > REQUEST_LIMIT {
+		return Err(malformed("The request is too long."));
+	}
+	let wire: Wire = serde_json::from_str(line).map_err(|_| malformed("The request isn't one the helper reads."))?;
+	let agent = || match &wire.agent {
+		Some(name) if agent_name(name) => Ok(name.clone()),
+		_ => Err(malformed("agentUserName isn't an agent account's name.")),
+	};
+	let none_but = |allowed: &[&str]| {
+		let given = [
+			("agentUserName", wire.agent.is_some()),
+			("appId", wire.app_id.is_some()),
+			("proxyPort", wire.proxy_port.is_some()),
+			("secret", wire.secret.is_some()),
+		];
+		match given.iter().find(|(name, set)| *set && !allowed.contains(name)) {
+			Some((name, _)) => Err(malformed(&format!("{name} doesn't belong in this request."))),
+			None => Ok(()),
+		}
+	};
+	match wire.op.as_str() {
+		"attach" => {
+			let agent = agent()?;
+			let app_id = match &wire.app_id {
+				Some(id) if chopin_app_id(id) => id.clone(),
+				_ => return Err(malformed("appId isn't a Chopin app id.")),
+			};
+			let proxy_port = match wire.proxy_port {
+				Some(port) if (1024..=65535).contains(&port) => port as u16,
+				_ => return Err(malformed("proxyPort isn't a port from 1024 to 65535.")),
+			};
+			let secret = match &wire.secret {
+				Some(secret) if launch_secret(secret) => secret.clone(),
+				_ => return Err(malformed("secret isn't a launch's secret.")),
+			};
+			Ok(Request::Attach { agent, app_id, proxy_port, secret })
+		}
+		"detach" => {
+			none_but(&["agentUserName"])?;
+			Ok(Request::Detach { agent: agent()? })
+		}
+		"sweep" => {
+			none_but(&[])?;
+			Ok(Request::Sweep)
+		}
+		"status" => {
+			none_but(&[])?;
+			Ok(Request::Status)
+		}
+		_ => Err(malformed("op isn't attach, detach, sweep or status.")),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	const SECRET: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNO_-";
+
+	#[test]
+	fn an_attach_is_read_with_every_field_checked() {
+		let line = format!(
+			r#"{{"op":"attach","agentUserName":"E3-M6","appId":"chopin-0a1b2c3d","proxyPort":53129,"secret":"{SECRET}"}}"#
+		);
+		assert_eq!(
+			parse(&line),
+			Ok(Request::Attach {
+				agent: "E3-M6".into(),
+				app_id: "chopin-0a1b2c3d".into(),
+				proxy_port: 53129,
+				secret: SECRET.into()
+			})
+		);
+		for bad in [
+			r#""agentUserName":"e3-m6""#,
+			r#""agentUserName":"E3M6""#,
+			r#""agentUserName":"..\\E3-M6""#,
+			r#""appId":"other-0a1b2c3d""#,
+			r#""appId":"chopin-0A1B2C3D""#,
+			r#""proxyPort":80"#,
+			r#""proxyPort":70000"#,
+			r#""secret":"short""#,
+		] {
+			let key = bad.split(':').next().unwrap();
+			let mut fields = [
+				r#""agentUserName":"E3-M6""#.to_string(),
+				r#""appId":"chopin-0a1b2c3d""#.to_string(),
+				r#""proxyPort":53129"#.to_string(),
+				format!(r#""secret":"{SECRET}""#),
+			];
+			for field in fields.iter_mut() {
+				if field.starts_with(key) {
+					*field = bad.to_string();
+				}
+			}
+			let line = format!(r#"{{"op":"attach",{}}}"#, fields.join(","));
+			assert!(matches!(parse(&line), Err(Response::Refused { code: "malformed", .. })), "{line}");
+		}
+	}
+
+	#[test]
+	fn other_requests_take_only_their_own_fields() {
+		assert_eq!(parse(r#"{"op":"detach","agentUserName":"K7-A8"}"#), Ok(Request::Detach { agent: "K7-A8".into() }));
+		assert_eq!(parse(r#"{"op":"sweep"}"#), Ok(Request::Sweep));
+		assert_eq!(parse(r#"{"op":"status"}"#), Ok(Request::Status));
+		for bad in [
+			r#"{"op":"detach","agentUserName":"K7-A8","proxyPort":2000}"#,
+			r#"{"op":"sweep","agentUserName":"K7-A8"}"#,
+			r#"{"op":"exec","agentUserName":"K7-A8"}"#,
+			r#"{"op":"status","path":"C:\\Windows"}"#,
+			"not json",
+		] {
+			assert!(matches!(parse(bad), Err(Response::Refused { code: "malformed", .. })), "{bad}");
+		}
+		assert!(parse(&"x".repeat(REQUEST_LIMIT + 1)).is_err());
+	}
+
+	#[test]
+	fn answers_are_one_json_object() {
+		let said = |r: Response| serde_json::to_string(&r).unwrap();
+		assert_eq!(said(Response::Attached { ok: true, compartment: 7 }), r#"{"ok":true,"compartment":7}"#);
+		assert_eq!(said(Response::refused("not-yours", "No.")), r#"{"ok":false,"code":"not-yours","message":"No."}"#);
+	}
+}

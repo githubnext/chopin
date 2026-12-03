@@ -2,8 +2,9 @@
 # and nothing queues behind unrelated work. Static checks, three unit shards, the
 # PostgreSQL contract, thirty-two browser shards, eight design shards and the
 # diagram suite, the container, six shards of the sealed conversation-plan suite,
-# the microVM suite and the CLI all start together. Two small gates keep the required check names,
-# `format, lint, types, tests` and `e2e`, over the jobs they summarise.
+# the microVM suite, the CLI and the session helper all start together. Two small
+# gates keep the required check names, `format, lint, types, tests` and `e2e`, over
+# the jobs they summarise.
 name: ci
 
 on:
@@ -594,6 +595,42 @@ jobs:
 
       - name: install.ps1 against a fake release
         run: bun test apps/connector/install/install.test.ts
+
+  # The session helper, a small Rust Windows service Chopin's Windows setup installs: format, lint,
+  # tests, its dependencies' licenses and advisories, and a release build, on Windows with the
+  # pinned toolchain. Its binary is kept for the run, for trying it on a machine.
+  session-helper:
+    name: session helper (Windows)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: apps/session-helper
+    env:
+      RUST_TOOLCHAIN: 1.89.0
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: The pinned Rust toolchain
+        run: |
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal --component clippy,rustfmt
+          rustup default $env:RUST_TOOLCHAIN
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.2
+
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo deny check
+      - run: cargo build --locked --release
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: chopin-session-helper-windows-x64
+          path: apps/session-helper/target/release/chopin-session-helper.exe
+          if-no-files-found: error
+          retention-days: 7
 
   # The conversation-plan suite in its sealed image, beside a fresh PostgreSQL with no network but
   # loopback (scripts/conversation-plan.ts), in six shards placed by
