@@ -125,6 +125,47 @@ test.skipIf(process.platform !== "linux")(
 );
 
 test.skipIf(process.platform !== "linux")(
+	"an orphan whose nvx has exited while OpenVMM, in its group, runs on keeps its room held until the group is gone",
+	async () => {
+		let base = mkdtempSync(join(scratch, "state-"));
+		// Its leader leaves at once, as nvx does when it is killed; a member of its group runs on.
+		let group = spawn("/bin/sh", ["-c", "sleep 60 & sleep 0.5"], {
+			detached: true,
+			stdio: "ignore",
+		});
+		let pid = group.pid!;
+		let start = (await processStart()(pid))!.id;
+		await new Promise(resolve => group.once("exit", resolve));
+		let pool = resourcePool({
+			host: { processors: 8, memoryMib: 65_536, multiVcpu: false },
+			available: () => 64 * 1024 ** 3,
+		});
+		let left = record(base, "left", { pid, start, kind: "planner", memoryMib: 4096 });
+		let stop = holdOrphans(
+			[{ record: left, pid, start, kind: "planner", memoryMib: 4096 }],
+			pool,
+			base,
+			processStart(),
+			20,
+		);
+		try {
+			await Bun.sleep(150);
+			expect(pool.held()).toEqual({ builds: 0, planners: 1, memoryMib: 4096 });
+			expect(existsSync(left)).toBe(true);
+			process.kill(-pid, "SIGKILL");
+			for (let tries = 0; tries < 100 && pool.held().planners; tries++) await Bun.sleep(20);
+			expect(pool.held().planners).toBe(0);
+			expect(existsSync(left)).toBe(false);
+		} finally {
+			stop();
+			try {
+				process.kill(-pid, "SIGKILL");
+			} catch { /* Gone already. */ }
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
 	"a microVM a dead connector left that wasn't ended keeps its room held, as Chopin hears, until it is gone",
 	async () => {
 		let base = mkdtempSync(join(scratch, "state-"));
@@ -138,6 +179,7 @@ test.skipIf(process.platform !== "linux")(
 		let stop = holdOrphans(
 			[{ record: left, pid: orphan.pid, start, kind: "build", memoryMib: 8192 }],
 			pool,
+			base,
 			processStart(),
 			20,
 		);

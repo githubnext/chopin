@@ -435,6 +435,8 @@ const ORPHAN_CHECK_MS = 10_000;
 export function holdOrphans(
 	orphans: Orphan[],
 	pool: Pick<ResourcePool, "hold" | "applied">,
+	/** The state directory whose `nvx` they ran. */
+	base: string,
 	probe: StartProbe = processStart(),
 	everyMs = ORPHAN_CHECK_MS,
 ) {
@@ -451,8 +453,16 @@ export function holdOrphans(
 		let still: typeof held = [];
 		for (let entry of held) {
 			let { orphan } = entry;
-			let there = groupLeft(orphan.pid) && (orphan.start === undefined
-				|| (await probe(orphan.pid).catch(() => undefined))?.id === orphan.start);
+			// Its leader may be gone while OpenVMM, in its group, still runs: that group is still the
+			// orphan's until no process is left in it, unless its number now names another process:
+			// one that started at another time, or, recorded before its start was kept, one that isn't
+			// this state directory's nvx.
+			let probed = await probe(orphan.pid).catch(() => undefined);
+			let reused = probed !== undefined
+				&& (orphan.start === undefined
+					? !runsNvxOf(orphan.pid, base)
+					: probed.id !== orphan.start);
+			let there = groupLeft(orphan.pid) && !reused;
 			if (there) {
 				still.push(entry);
 				continue;
@@ -1344,7 +1354,7 @@ export async function createSandbox(options: SandboxOptions): Promise<Sandbox> {
 	// The state directory keeps what guests may write from the host's other users.
 	chmodSync(directory, statSync(directory).mode & 0o700);
 	// What a connector that died left and couldn't be ended keeps its room until it is gone.
-	let stopHolding = holdOrphans(await endOrphans(directory), options.pool);
+	let stopHolding = holdOrphans(await endOrphans(directory), options.pool, directory);
 	await sweepRunFolders(directory);
 	// Before anything is started that would have to be stopped again were it to fail.
 	let bridge = await guestBridge(directory);
