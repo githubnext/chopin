@@ -13,9 +13,9 @@ import {
 import { executionDiagnostic } from "../jobs/registry";
 
 import type { MCPClientConfig } from "@ai-sdk/mcp";
-import type { JobExecutionCredential } from "../jobs/registry";
+import type { SearchCredential } from "./web-search";
 
-function credential(): Extract<JobExecutionCredential, { kind: "active-planner" }> {
+function credential(): SearchCredential {
 	return {
 		kind: "active-planner",
 		token: "test-token",

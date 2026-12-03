@@ -396,6 +396,57 @@ describe("document summary coordinator", () => {
 		}
 	});
 
+	it("queues a description naming whoever caused its revision, a name a later process reads, and a request naming nobody is the same request", async () => {
+		let current = target();
+		let definition = documentSummaryDefinition({
+			config: { agent: true, model: "summary-model" },
+			current: async () => current,
+			refresh: async () => {},
+			commitCurrent,
+			engine: async () => ({ description: "Plan for testing", model: "summary-model" }),
+		});
+		let value = await serviceContext(definition);
+		try {
+			let coordinator = new DocumentSummaryCoordinator({
+				service: value.service,
+				// The target a later read finds names nobody: only the commit said who caused it.
+				current: async channelId => ({ ...current, channelId }),
+				after: () => () => {},
+			});
+			await coordinator.enqueueNow({ ...current, channelId: value.channelId, cause: "U_bo" });
+			let page = await value.storage.jobs.list(value.channelId, 10);
+			let stored = (await value.storage.jobs.get(value.channelId, page!.jobs[0]!.id))!.job;
+			expect(stored.input).toEqual({
+				revision: 3,
+				sourceHash: current.sourceHash,
+				generatorVersion: 1,
+				output: "description",
+				payerId: "U_bo",
+			});
+			expect(definition.input.parse(stored.input)).toEqual({
+				revision: 3,
+				sourceHash: current.sourceHash,
+				generatorVersion: 1,
+				output: "description",
+			});
+			// Another process, which never heard who caused it, asks again: the same job, still bo's.
+			let again = new DocumentSummaryCoordinator({
+				service: value.service,
+				current: async channelId => ({ ...current, channelId }),
+				after: () => () => {},
+			});
+			await again.ensure(value.channelId);
+			let jobs = (await value.storage.jobs.list(value.channelId, 10))!.jobs;
+			expect(jobs.map(job => job.id)).toEqual([stored.id]);
+			expect((await value.storage.jobs.get(value.channelId, stored.id))!.job.input)
+				.toMatchObject({ payerId: "U_bo" });
+			coordinator.close();
+			again.close();
+		} finally {
+			await value.storage.close();
+		}
+	});
+
 	it("keeps who caused each revision it schedules, whose AI accounts its description is written on", () => {
 		let coordinator = new DocumentSummaryCoordinator({
 			service: {} as never,

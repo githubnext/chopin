@@ -55,7 +55,12 @@ export type JobExecutionCredential =
 	| { readonly kind: "none" }
 	| {
 		readonly kind: "active-planner";
-		readonly token: string;
+		/**
+		 * The GitHub token the work's GitHub calls run on, public web search included (an AI research
+		 * agent of Copilot's): the document Planner owner's, or, where work runs on the accounts of
+		 * whoever caused it, the payer's own sign-in, none while they aren't signed in here.
+		 */
+		readonly token: string | undefined;
 		readonly ownerSessionId: string;
 		readonly ownerGeneration: number;
 		readonly credentialRevision: number;

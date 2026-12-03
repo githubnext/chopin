@@ -105,6 +105,7 @@ export class DocumentSummaryCoordinator {
 			if (this.#suspended.has(target.channelId)) return;
 			let current = await this.#options.current(target.channelId);
 			if (!current) return;
+			let cause = current.cause ?? this.causeOf(current.channelId, current.revision);
 			let result = await this.#options.service.enqueueScheduler({
 				channelId: current.channelId,
 				type: "document-summary",
@@ -116,6 +117,7 @@ export class DocumentSummaryCoordinator {
 					generatorVersion: 1,
 					output: "description",
 				},
+				...(cause ? { payerId: cause } : {}),
 			});
 			if (result.job.state === "completed") await this.#options.completed?.(result.job);
 		});

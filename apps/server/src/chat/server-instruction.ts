@@ -7,6 +7,11 @@ export type Instruction = { handle: string; text: string; said: string; about?: 
 
 export type ServerInstructionDeps = {
 	agent: boolean;
+	/**
+	 * Whether the document's Planner runs each turn on the AI accounts of whoever caused it: a turn
+	 * no person can be named for is then not started at all, as it would only say it ran no model.
+	 */
+	perPerson?: (channelId: string) => boolean;
 	unavailable: (channelId: string) => boolean;
 	/** The channel's existing Planner owner, if one is bound. */
 	owner: (
@@ -34,9 +39,15 @@ export type ServerInstructionDeps = {
 export async function serverInstruction(
 	deps: ServerInstructionDeps,
 	channelId: string,
-	compose: (plan: Service.Plan) => Instruction | undefined,
+	composed: (plan: Service.Plan) => Instruction | undefined,
 ): Promise<boolean> {
 	if (!deps.agent || deps.unavailable(channelId)) return false;
+	let compose = (plan: Service.Plan) => {
+		let instruction = composed(plan);
+		return instruction && (named(instruction.about) || !deps.perPerson?.(channelId))
+			? instruction
+			: undefined;
+	};
 	let opened = Rooms.get(channelId)?.plan;
 	if (opened && !compose(opened)) return false;
 	let binding = await deps.owner(channelId);
@@ -72,4 +83,9 @@ export async function serverInstruction(
 			if (!running) release();
 		}
 	});
+}
+
+/** Whether a turn names the person who caused it, in any of the ways an instruction can. */
+function named(about: Chat.Instruction | undefined): boolean {
+	return !!(about?.payer || about?.payerId || about?.requester || about?.answered);
 }

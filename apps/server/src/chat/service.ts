@@ -1589,8 +1589,16 @@ export type Room = {
 	reactionAuthorize?: (sessionId: string, actor: string) => Promise<boolean>;
 	commitRoomMessage?: (entry: Wire.Entry) => Promise<void>;
 	roomMessagePublished?: () => void;
-	/** Runs only after a new member entry is durably saved and its human turn reserved, or given to the one running. */
-	memberMessagePersisted?: (entry: Wire.Entry, claimantSessionId: string | undefined) => void;
+	/**
+	 * Runs only after a new member entry is durably saved and its human turn reserved, or given to
+	 * the one running. `sender` is the member who sent it, whose AI accounts the work it sets off runs
+	 * on, whoever's context it arrived through.
+	 */
+	memberMessagePersisted?: (
+		entry: Wire.Entry,
+		claimantSessionId: string | undefined,
+		sender: Payer,
+	) => void;
 	/** Called when automatic participation stops holding a message it might reply to. */
 	initiativeSettled?: () => void;
 	/**
@@ -1911,16 +1919,28 @@ export async function send(context: Room, ws: Socket, msg: Request<Wire.Send>): 
 	return context.plannerStarting().catch(() => {}).then(enqueue);
 }
 
+/** The member who sent what came in on `ws`. */
+function sender(ws: Socket): Payer {
+	return { userId: ws.data.principalId, handle: ws.data.handle };
+}
+
 /**
  * Whether a message `userId` sends may be given to the running turn: its harness takes messages
- * mid-run, and, where each turn runs on the AI accounts of whoever caused it, the turn is that
- * person's own. Another person's message then waits in line for a turn of its own, on their own
- * accounts, rather than run on the accounts of whoever caused this one.
+ * mid-run, and the turn is that person's own, unless the document's Planner says outright that its
+ * turns don't run on the accounts of whoever caused them (`perPerson` false). Another person's
+ * message waits in line for a turn of its own, on their own accounts, rather than run on the
+ * accounts of whoever caused this one; a room that says nothing of it (`perPerson` absent) counts
+ * as one whose turns do.
  */
 function canSteer(context: Room, userId: string): boolean {
 	let { chat } = context;
 	return !!chat.steering && !chat.closed && !chat.turnController?.signal.aborted
-		&& !!context.steers?.() && (chat.payer?.userId === userId || !context.perPerson?.());
+		&& !!context.steers?.() && ownTurn(context, userId);
+}
+
+/** Whether the running turn is `userId`'s to be given messages: see `canSteer`. */
+function ownTurn(context: Room, userId: string): boolean {
+	return context.chat.payer?.userId === userId || context.perPerson?.() === false;
 }
 
 /**
@@ -2222,6 +2242,11 @@ type Given = {
 	orchestrated?: { source: string; from: string };
 	/** Whoever waits to hear whether it reached a turn. */
 	waiter?: Waiter;
+	/**
+	 * The running turn the message was checked against as it was sent (`canSteer`): it is given to
+	 * that turn alone, never to one that started while it was saved.
+	 */
+	way?: Steering;
 };
 
 /**
@@ -2237,8 +2262,9 @@ type Given = {
  */
 function give(context: Room, message: Given): Promise<Reached> {
 	let { chat } = context;
-	let way = chat.steering;
-	if (way && !message.orchestrated) chat.answering ??= message.handle;
+	let way = message.way ?? chat.steering;
+	let current = way !== undefined && way === chat.steering && ownTurn(context, message.userId);
+	if (current && !message.orchestrated) chat.answering ??= message.handle;
 	// Until it is known to have reached the turn, or gone into line, nothing that came after it may
 	// start: it may yet need a turn of its own, ahead of them.
 	chat.givingCount = (chat.givingCount ?? 0) + 1;
@@ -2279,7 +2305,11 @@ async function deliver(
 	let session = await way?.ready;
 	// An instruction is not given to a turn that is being stopped, which would never read it.
 	let stopping = message.invoked && !!chat.turnController?.signal.aborted;
-	if (session?.steer && chat.steering === way && !chat.closed && !stopping) {
+	// Only to the turn it was checked against, and only while that turn is still its sender's own.
+	if (
+		session?.steer && chat.steering === way && !chat.closed && !stopping
+		&& ownTurn(context, message.userId)
+	) {
 		let sent = false;
 		try {
 			let references = message.references ?? [];
@@ -2615,6 +2645,8 @@ export async function invoke(
 		// An orchestrated instruction that interrupts is never given to a turn mid-run.
 		let steer = !idle && !interrupt && canSteer(context, user.id) && !lineAhead(chat) && !own
 			&& !chat.lining;
+		// The turn it may be given to, as checked now: a turn that starts while it is saved is not it.
+		let way = steer ? chat.steering : undefined;
 		if (!idle && !steer) {
 			// A stopping process starts no turn and keeps nothing new: its caller asks again, of the
 			// next one.
@@ -2716,6 +2748,7 @@ export async function invoke(
 				invoked: true,
 				...(source ? { orchestrated: source } : {}),
 				...(waiter ? { waiter } : {}),
+				...(way ? { way } : {}),
 			});
 			void given.then(outcome => waiter?.tell(outcome), () => waiter?.tell("unread"));
 			if (settled) void given.finally(settled).catch(() => {});
@@ -2765,7 +2798,10 @@ export async function invoke(
 			}
 		}
 		chat.initiative?.cancel();
-		context.memberMessagePersisted?.(entry, context.claimantSessionId);
+		context.memberMessagePersisted?.(entry, context.claimantSessionId, {
+			userId: user.id,
+			handle: user.login,
+		});
 		return undefined;
 	};
 	let enqueue = () => {
@@ -2988,7 +3024,7 @@ async function processSend(
 		reply(ws, msg.rid, { kind: "chat:send", ts: 0, id: entry.id });
 		announce(server, room, entry);
 		context.roomMessagePublished?.();
-		context.memberMessagePersisted?.(entry, context.claimantSessionId);
+		context.memberMessagePersisted?.(entry, context.claimantSessionId, sender(ws));
 		chat.backscroll = remember(chat.backscroll, {
 			entryId: entry.id,
 			handle,
@@ -3025,7 +3061,7 @@ async function processSend(
 		}
 		reply(ws, msg.rid, { kind: "chat:send", ts: 0, id: entries[0]!.id });
 		for (let entry of entries) announce(server, room, entry);
-		context.memberMessagePersisted?.(entries[0]!, context.claimantSessionId);
+		context.memberMessagePersisted?.(entries[0]!, context.claimantSessionId, sender(ws));
 		return;
 	}
 
@@ -3044,6 +3080,8 @@ async function processSend(
 	// their own order.
 	let own = behindOwn(chat, ws.data.principalId);
 	let steer = canSteer(context, ws.data.principalId) && !lineAhead(chat) && !chat.lining && !own;
+	// The turn it may be given to, as checked now: a turn that starts while it is saved is not it.
+	let way = steer ? chat.steering : undefined;
 	let idle = !occupied(chat) && !own;
 	// A process that is stopping starts no turn and keeps nothing new, and says nothing: the browser
 	// sends the message again, with the same request id, to the next one. A turn still running that
@@ -3126,7 +3164,7 @@ async function processSend(
 			...(focus ? { focus } : {}),
 		};
 		await lineUpSaved(context, entry, item);
-		context.memberMessagePersisted?.(entry, context.claimantSessionId);
+		context.memberMessagePersisted?.(entry, context.claimantSessionId, sender(ws));
 		return;
 	}
 	announce(server, room, entry);
@@ -3148,10 +3186,11 @@ async function processSend(
 			text,
 			...(references?.length ? { references } : {}),
 			...(focus ? { focus } : {}),
+			...(way ? { way } : {}),
 			userId: ws.data.principalId,
 		});
 	}
-	context.memberMessagePersisted?.(entry, context.claimantSessionId);
+	context.memberMessagePersisted?.(entry, context.claimantSessionId, sender(ws));
 }
 
 /**
@@ -3819,6 +3858,23 @@ function turnRequestedAt(chat: Chat): number | undefined {
 	return currentRequester(chat) ? chat.savedRequest?.at : undefined;
 }
 
+/** A root's children as a turn of `chat` edits them: what it writes is its payer's doing. */
+function causedBy(children: ChildDocuments, chat: Chat): ChildDocuments {
+	return {
+		...children,
+		open: (childId, action) =>
+			children.open(childId, child =>
+				action({
+					...child,
+					publish: mutation =>
+						Service.publish(child.plan, child.server, child.id, mutation, {
+							agent: true,
+							...(chat.payer ? { cause: chat.payer.userId } : {}),
+						}),
+				})),
+	};
+}
+
 export function documentRoom(context: Room): DocumentRoom {
 	let { chat, plan, room, server } = context;
 	return {
@@ -3826,13 +3882,18 @@ export function documentRoom(context: Room): DocumentRoom {
 		id: room,
 		plan,
 		server,
-		publish: mutation => Service.publish(plan, server, room, mutation, { agent: true }),
+		// What the turn writes is its payer's doing, whichever Chat (root or thread) it runs in.
+		publish: mutation =>
+			Service.publish(plan, server, room, mutation, {
+				agent: true,
+				...(chat.payer ? { cause: chat.payer.userId } : {}),
+			}),
 		persist: () => Promise.resolve(context.persist()).then(() => {}),
 		exclusive: action => Service.exclusive(plan, action),
 		anchors: () => Service.anchors(plan, server, room),
 		changes: found => Service.changes(plan, server, room, found),
 		jobs: context.jobs,
-		children: context.children,
+		...(context.children ? { children: causedBy(context.children, chat) } : {}),
 		turnSignal: () => chat.turnController?.signal,
 		...(context.threadAsked && { decisionsAsked: context.threadAsked }),
 		...(context.unsentDecisions && { unsentDecisions: context.unsentDecisions }),
@@ -4044,7 +4105,7 @@ export function retainReferences(chat: Chat, references: Wire.Reference[]): void
 export function copiedToChat(context: Room, ws: Socket, entry: Wire.Entry, focus?: string): void {
 	let { chat } = context;
 	context.roomMessagePublished?.();
-	context.memberMessagePersisted?.(entry, context.claimantSessionId);
+	context.memberMessagePersisted?.(entry, context.claimantSessionId, sender(ws));
 	if (entry.author.kind !== "member") return;
 	chat.backscroll = remember(chat.backscroll, {
 		entryId: entry.id,

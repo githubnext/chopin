@@ -84,3 +84,20 @@ test("invoke reserves its human turn before scheduling, and a message given to a
 	expect(saved).toHaveLength(2);
 	expect(h.prompts).toHaveLength(1);
 });
+
+test("work a saved message sets off is its sender's, whoever's context it came through: an MCP caller's instruction included", async () => {
+	let h = harness();
+	let senders: string[] = [];
+	h.context.memberMessagePersisted = (_entry, _claimant, sender) => senders.push(sender.userId);
+	// A Chat opened for an MCP call carries no member of its own.
+	let { person: _none, ...opened } = h.context;
+	await Chat.invoke(opened, { id: "U_bo", login: "bo", avatarUrl: "" }, "@chopin Plan this.");
+	await until(() => h.prompts.length === 1);
+	h.emit("session.idle");
+	await until(() => !h.chat.busy);
+	await Chat.send({ ...h.context, person: { userId: "U_cy", handle: "cy" } }, socket(), {
+		...member("Coworker topic"),
+		to: "room",
+	});
+	expect(senders).toEqual(["U_bo", "U_ana"]);
+});

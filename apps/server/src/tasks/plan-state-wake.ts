@@ -96,7 +96,7 @@ export class StaleReadyWake {
 	/** A committed edit: a person's schedules a check once edits stop. */
 	schedule(target: DocumentTarget): void {
 		if (this.#closed || target.author === undefined) return;
-		this.#by.set(target.channelId, target.author);
+		this.#by.set(target.channelId, target.cause ?? target.author);
 		this.#later(target.channelId, this.#options.debounceMs ?? 30_000);
 	}
 

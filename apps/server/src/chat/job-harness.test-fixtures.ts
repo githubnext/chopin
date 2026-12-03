@@ -47,8 +47,10 @@ export function harness(agent = true, chats: Chat.Chat[], line = queueRows()) {
 		claimantSessionId: "session",
 		repository,
 		persist: async () => {},
-		// This harness's session takes a message while its turn runs.
+		// This harness's session takes a message while its turn runs, anyone's: its turns don't run on
+		// the accounts of whoever caused them.
 		steers: () => true,
+		perPerson: () => false,
 		activeOwner: async () => ({
 			ownerSessionId: "session",
 			ownerGeneration: 1,

@@ -663,6 +663,7 @@ function buildThreadRoom(
 		decide: topContext.decide,
 		auth: topContext.auth,
 		claimantSessionId: topContext.claimantSessionId,
+		...(topContext.person ? { person: topContext.person } : {}),
 		repository: topContext.repository,
 		plannerNotAttached: topContext.plannerNotAttached,
 		aiAccount: topContext.aiAccount,
@@ -670,6 +671,8 @@ function buildThreadRoom(
 		// A reply in a thread is the document's conversation too: alone, it goes to the Planner.
 		people: topContext.people,
 		steers: topContext.steers,
+		// A thread's turn runs on its own payer's accounts, and takes no one else's message mid-run.
+		perPerson: topContext.perPerson,
 		// A thread's waiting message is its sender's request as much as one in Chat is.
 		writes: topContext.writes,
 		activeOwner: topContext.activeOwner,

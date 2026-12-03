@@ -263,6 +263,8 @@ type Persistence = Backend & {
 	editor?: string;
 	/** The person an MCP rewrite is committing for; credited in history but not an editor. */
 	author?: string;
+	/** Who caused the Planner turn whose edit is committing, credited nowhere (`publish`). */
+	cause?: string;
 	/** The committing rewrite is a restore, which history keeps as its own session. */
 	newSession?: boolean;
 };
@@ -1103,7 +1105,7 @@ async function commitHosted(
 		}
 		if (update && sourceChanged && notifyDocumentPersisted && durable.onDocumentPersisted) {
 			try {
-				let cause = durable.editor ?? durable.author ?? turnCause(plan);
+				let cause = durable.editor ?? durable.author ?? durable.cause ?? turnCause(plan);
 				durable.onDocumentPersisted({
 					channelId: durable.channelId,
 					revision: captured.revision,
@@ -2069,7 +2071,8 @@ export async function publish(
 	server: Server<SocketData>,
 	roomId: string,
 	mutation: { update: Uint8Array; source: string },
-	options?: { agent?: boolean },
+	/** `cause`: who caused the Planner turn that wrote it (`DocumentTarget.cause`). */
+	options?: { agent?: boolean; cause?: string },
 ): Promise<void> {
 	if (implementationActive(plan)) throw new Error("implementation is active");
 	if (plan.persistence.documentTitles && plan.document.titleKey === undefined) {
@@ -2083,7 +2086,12 @@ export async function publish(
 	let operationId = `server:${plan.document.epoch}:${
 		createHash("sha256").update(mutation.update).digest("hex")
 	}`;
-	await commitHosted(plan, mutation.update, operationId, capture(plan));
+	plan.persistence.cause = options?.cause;
+	try {
+		await commitHosted(plan, mutation.update, operationId, capture(plan));
+	} finally {
+		plan.persistence.cause = undefined;
+	}
 	try {
 		broadcast(server, roomId, {
 			kind: "plan:update",

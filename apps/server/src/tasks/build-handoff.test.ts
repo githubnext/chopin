@@ -229,3 +229,52 @@ test("a blocked build reaches the document's Planner as one turn, behind the one
 	expect(await handBuildToPlanner(deps, context.plan.id, other)).toBe(false);
 	expect(instructed).toBe(1);
 });
+
+test("where turns run on the accounts of whoever caused them, a turn of Chopin's own that names nobody is not started and says nothing, and one naming its person is", async () => {
+	let context = await openPlan("# Banner plan\n");
+	plans.push(context.plan);
+	let instructed = 0;
+	let instruction: ServerInstructionDeps = {
+		agent: true,
+		perPerson: () => true,
+		unavailable: () => false,
+		owner: async () => ({ repository: REPOSITORY, release: () => {} }),
+		transition: (_id, action) => action(),
+		open: async room => (room.plan = context.plan),
+		conversation: room => {
+			// A turn is running, so a turn that starts waits in line behind it.
+			context.plan.chat.busy = true;
+			return {
+				chat: context.plan.chat,
+				plan: context.plan,
+				room: room.id,
+				server: { publish() {} },
+				config: { agent: true } as Config,
+				claimantSessionId: undefined,
+				repository: REPOSITORY,
+				persist: () => Service.persist(context.plan),
+			} as unknown as Chat.Room;
+		},
+		instruct: (room, { handle, text, said, about }) => {
+			instructed++;
+			return Chat.instruct(room, handle, text, said, about);
+		},
+		evict: room => Rooms.forget(room),
+	};
+	let check = (about: Chat.Instruction) =>
+		serverInstruction(instruction, context.plan.id, () => ({
+			handle: "chopin",
+			text: "Check the plan.",
+			said: "Checking the plan after it changed",
+			about,
+		}));
+	expect(await check({ readiness: true })).toBe(false);
+	expect(instructed).toBe(0);
+	expect(context.plan.chat.entries).toEqual([]);
+	expect(await check({ readiness: true, payerId: "U_ana" })).toBe(true);
+	expect(instructed).toBe(1);
+	expect(context.plan.chat.entries.map(entry => entry.text)).toEqual([
+		"Checking the plan after it changed",
+	]);
+	context.plan.chat.busy = false;
+});

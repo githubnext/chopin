@@ -101,12 +101,18 @@ function description(value: unknown): string {
 function input(value: JsonValue): DocumentSummaryInput {
 	let record = object(value);
 	let output = record.output;
-	fields(
-		record,
-		output === undefined
-			? ["generatorVersion", "revision", "sourceHash"]
-			: ["generatorVersion", "output", "revision", "sourceHash"],
-	);
+	// `payerId`, the job service's own (`EnqueueJob`), names whose AI accounts it runs on.
+	let payer = record.payerId;
+	if (payer !== undefined && (typeof payer !== "string" || !payer || payer.length > 255)) {
+		throw new Error("payer is invalid");
+	}
+	fields(record, [
+		"generatorVersion",
+		...(output === undefined ? [] : ["output"]),
+		...(payer === undefined ? [] : ["payerId"]),
+		"revision",
+		"sourceHash",
+	]);
 	if (record.generatorVersion !== 1) throw new Error("generator version must be 1");
 	if (output !== undefined && output !== "description") {
 		throw new Error("document summary output is invalid");

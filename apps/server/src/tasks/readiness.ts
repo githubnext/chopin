@@ -12,8 +12,8 @@ export type ReadinessOptions = {
 	ask?: ReadinessAsk;
 	/**
 	 * A negative signal asks the Planner to create visible blockers; it never disables Build. `by` is
-	 * whoever made the latest edit judged, whose AI accounts that turn runs on; none when Chopin made
-	 * it, or no edit set the judgement off.
+	 * whoever caused the latest edit judged (`DocumentTarget.cause`), whose AI accounts that turn runs
+	 * on; none when no edit set the judgement off, or nobody caused the one that did.
 	 */
 	review?: (channelId: string, revision: number, by?: string) => Promise<boolean>;
 	/** Called after a document's judgement changes. */
@@ -132,7 +132,8 @@ export class BuildReadiness {
 	/** A committed edit: judge again once edits stop for the debounce window. */
 	schedule(target: DocumentTarget): void {
 		if (this.#closed || this.#options.skip?.(target.channelId)) return;
-		if (target.author) this.#by.set(target.channelId, target.author);
+		// Whoever caused the edit: a person's own, or the person whose turn Chopin made it in.
+		if (target.cause) this.#by.set(target.channelId, target.cause);
 		else this.#by.delete(target.channelId);
 		this.#pending.get(target.channelId)?.();
 		let after = this.#options.after ?? ((delay, action) => {
