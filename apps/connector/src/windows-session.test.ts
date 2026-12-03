@@ -251,6 +251,18 @@ test("a session's program gets each variable once, in Windows' own way, with liv
 			timeout: 0,
 		},
 	});
+	// A whole command line, as a tools build's is, goes in the request, with nothing after it.
+	sessions.exec(session, {
+		command: { commandLine: 'powershell.exe -File "C:\\b\\build.ps1"' },
+		cwd: "C:\\b",
+		env: {},
+		stdin: "ignore",
+	});
+	let line = started[1]!;
+	expect(line.args.slice(1)).toEqual(["--operation", "exec", "--container-id", session.sandboxId]);
+	expect(JSON.parse(readFileSync(line.args[0]!, "utf8")).process.commandLine).toBe(
+		'powershell.exe -File "C:\\b\\build.ps1"',
+	);
 	expect(windowsEnvironment({ SystemRoot: "C:\\Windows", SYSTEMROOT: "D:\\W", "=C:": "x" }))
 		.toEqual([
 			"SYSTEMROOT=D:\\W",
