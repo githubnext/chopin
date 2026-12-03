@@ -56,12 +56,14 @@ pub struct Record {
 	pub job: Option<Job>,
 }
 
-/// A live launch whose job the sweep keeps every process of its account's in.
+/// A launch whose account's processes the sweep looks at: a live one's join its job; an ending one's
+/// (its record deleting) all end, wherever they run, until none is left.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobTarget {
 	pub job: String,
 	pub sid: String,
 	pub session: u32,
+	pub ending: bool,
 }
 
 /// How a namespace's deletion went: done, or under way, its record to be completed via
@@ -142,9 +144,14 @@ pub trait Platform {
 	fn job_memory(&self, _name: &str) -> Option<u64> {
 		None
 	}
-	/// Every process of each launch's account joins its job, or ends where it can't
-	/// (`crate::jobs::sweep`).
+	/// Every process of each launch's account joins its job, or ends where it can't, or, for an ending
+	/// launch, ends (`crate::jobs::sweep`).
 	fn sweep_jobs(&self, _launches: &[JobTarget]) {}
+	/// Whether a process of the account `sid` runs that the helper could end (a protected process
+	/// Windows runs for it can't be, and isn't counted).
+	fn agent_runs(&self, _sid: &str) -> bool {
+		false
+	}
 	/// How many logical processors the machine has.
 	fn host_processors(&self) -> u32 {
 		1
@@ -430,13 +437,22 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				&& record.sid.as_deref().is_some_and(|s| gone.iter().any(|g| g.eq_ignore_ascii_case(s)))
 			{
 				record.endpoints_undone = true;
-				if record.namespace_deleted {
+				if self.finished_locked(&record) {
 					self.store.remove(&record.agent);
 				} else {
 					let _ = self.store.update_if_match(&record.agent, &record.namespace, &record);
 				}
 			}
 		}
+	}
+
+	/// Whether a deleting record has nothing left to undo: its endpoints and namespace, and, for a
+	/// launch that had a job, every process of its account that the helper could end, which the sweep
+	/// ends until none is left (a stop can leave some, and they could start more outside any job).
+	fn finished_locked(&self, record: &Record) -> bool {
+		record.endpoints_undone
+			&& record.namespace_deleted
+			&& !(record.job.is_some() && record.sid.as_deref().is_some_and(|sid| self.platform.agent_runs(sid)))
 	}
 
 	/// Checks whether any other non-deleting record currently owns `session` (fallback when the
@@ -525,7 +541,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			return;
 		};
 		record.namespace_deleted = true;
-		if record.endpoints_undone {
+		if self.finished_locked(&record) {
 			self.store.remove(&record.agent);
 		} else {
 			let _ = self.store.update_if_match(&record.agent, &record.namespace, &record);
@@ -696,7 +712,12 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			self.settle_gone_locked(&gone);
 			// What already runs in the session joins its job now.
 			if let Some(job) = &job {
-				self.platform.sweep_jobs(&[JobTarget { job: job.name.clone(), sid: sid.clone(), session }]);
+				self.platform.sweep_jobs(&[JobTarget {
+					job: job.name.clone(),
+					sid: sid.clone(),
+					session,
+					ending: false,
+				}]);
 			}
 			let launcher = job.as_ref().and_then(|_| self.platform.launcher());
 			Response::Attached { ok: true, compartment, job: job.map(|job| job.name), launcher }
@@ -738,6 +759,10 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		};
 		let members = self.pool_members_locked(app_id);
 		let jobs: Vec<&Job> = members.iter().filter_map(|r| r.job.as_ref()).collect();
+		// Every limit of this pass comes from one reading of what each job uses, all taken before any
+		// limit is set: each limit is min(share, used + its part of the pool's room left), so together
+		// they are at most the used plus the room, max(pool, used), for that one reading. Limits worked
+		// out from readings taken at different moments could together pass the pool.
 		let mut wanted: Vec<(u64, u64)> = jobs
 			.iter()
 			.map(|job| (u64::from(job.share.memory_mib) * MIB, self.platform.job_memory(&job.name).unwrap_or(0)))
@@ -971,7 +996,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				}
 			}
 
-			if reset_err.is_none() && current.endpoints_undone && current.namespace_deleted {
+			if reset_err.is_none() && self.finished_locked(&current) {
 				self.store.remove(&current.agent);
 				return Ok(());
 			}
@@ -1024,18 +1049,31 @@ impl<P: Platform, S: Store> Helper<P, S> {
 	}
 
 	/// Job watcher pass, a quarter second apart: every process of each live launch's account joins its
-	/// launch's job, or ends where it can't (`crate::jobs::sweep`).
+	/// launch's job, or ends where it can't (`crate::jobs::sweep`); every process of an ending launch's
+	/// account ends, and its record, with nothing else left to undo, goes once none is left.
 	pub fn job_tick(&self) {
 		let _guard = self.lock();
-		let targets: Vec<JobTarget> = self
-			.store
-			.records()
-			.into_iter()
-			.filter(|r| r.attached && !r.deleting)
-			.filter_map(|r| Some(JobTarget { job: r.job?.name, sid: r.sid?, session: r.session }))
+		let records = self.store.records();
+		let targets: Vec<JobTarget> = records
+			.iter()
+			.filter(|r| r.attached || r.deleting)
+			.filter_map(|r| {
+				Some(JobTarget {
+					job: r.job.as_ref()?.name.clone(),
+					sid: r.sid.clone()?,
+					session: r.session,
+					ending: r.deleting,
+				})
+			})
 			.collect();
-		if !targets.is_empty() {
-			self.platform.sweep_jobs(&targets);
+		if targets.is_empty() {
+			return;
+		}
+		self.platform.sweep_jobs(&targets);
+		for record in records.iter().filter(|r| r.deleting && r.job.is_some()) {
+			if self.finished_locked(record) {
+				self.store.remove(&record.agent);
+			}
 		}
 	}
 
@@ -1205,6 +1243,8 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		if !errors.is_empty() {
 			return Err(errors.join("; "));
 		}
+		// What their sessions' stops left of their accounts' processes ends, and their records go.
+		self.job_tick();
 		let remaining_records = {
 			let _guard = self.lock();
 			self.store.records()
@@ -1260,6 +1300,8 @@ mod tests {
 		jobs: usize,
 		job_memory: BTreeMap<String, u64>,
 		fail_job: bool,
+		/// The accounts a process of which still runs.
+		running: Vec<String>,
 	}
 
 	#[derive(Default)]
@@ -1407,8 +1449,14 @@ mod tests {
 			self.lock().job_memory.get(name).copied()
 		}
 		fn sweep_jobs(&self, launches: &[JobTarget]) {
-			let said: Vec<String> = launches.iter().map(|l| format!("{} {}@{}", l.job, l.sid, l.session)).collect();
+			let said: Vec<String> = launches
+				.iter()
+				.map(|l| format!("{} {}@{}{}", l.job, l.sid, l.session, if l.ending { " ending" } else { "" }))
+				.collect();
 			self.lock().calls.push(format!("sweep {}", said.join(", ")));
+		}
+		fn agent_runs(&self, sid: &str) -> bool {
+			self.lock().running.iter().any(|s| s == sid)
 		}
 		fn host_processors(&self) -> u32 {
 			16
@@ -1490,6 +1538,9 @@ mod tests {
 		}
 		fn sweep_jobs(&self, launches: &[JobTarget]) {
 			(&**self).sweep_jobs(launches)
+		}
+		fn agent_runs(&self, sid: &str) -> bool {
+			(&**self).agent_runs(sid)
 		}
 		fn host_processors(&self) -> u32 {
 			(&**self).host_processors()
@@ -2382,5 +2433,31 @@ mod tests {
 		fake.lock().calls.clear();
 		Helper::new(&fake, &memory, OWNER.into()).recover();
 		assert!(fake.lock().calls.contains(&"close job1".to_string()));
+	}
+
+	#[test]
+	fn an_ended_launchs_record_stays_and_its_processes_are_ended_until_none_runs() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		helper.handle(OWNER, launch("E3-M6", 4096, 2));
+		// Its session's stop left a process of its account.
+		fake.lock().running.push("S-1-5-21-1-2-3-1006".into());
+		assert_eq!(helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() }), Response::Done { ok: true });
+		assert!((&memory).records()[0].deleting, "its record goes only once nothing of it runs");
+		// Every sweep ends what of its account runs, wherever it runs, its job let go of.
+		fake.lock().calls.clear();
+		helper.job_tick();
+		assert_eq!(fake.lock().calls, ["sweep job1 S-1-5-21-1-2-3-1006@4 ending"]);
+		// A helper that started again keeps it, and goes on ending what runs.
+		Helper::new(&fake, &memory, OWNER.into()).recover();
+		assert_eq!((&memory).records().len(), 1);
+		// Once nothing of it runs, the next sweep removes it.
+		fake.lock().running.clear();
+		helper.job_tick();
+		assert!((&memory).records().is_empty());
+		fake.lock().calls.clear();
+		helper.job_tick();
+		assert!(fake.lock().calls.is_empty());
 	}
 }
