@@ -967,6 +967,28 @@ test("a lock Windows won't let go of at once is let go a moment later", async ()
 	expect(readdirSync(folder)).toEqual([]);
 });
 
+test("a lock whose name Windows refuses for a moment, as one just removed while another read it, is taken once it lets go", async () => {
+	if (process.getuid?.() === 0) return;
+	let base = state();
+	// Another chopin, reaching the state directory by another name.
+	let other = `${base}-link`;
+	symlinkSync(base, other);
+	folders.push(other);
+	let letGo = Promise.withResolvers<void>();
+	let holding = withProvisionLock(other, probe(), () => letGo.promise);
+	await new Promise(resolve => setTimeout(resolve, 50));
+	let waiting = withProvisionLock(base, probe(), async () => "ran");
+	await new Promise(resolve => setTimeout(resolve, 100));
+	letGo.resolve();
+	await holding;
+	// The holder let it go, and its name is refused to everyone a moment.
+	let folder = join(base, "windows");
+	chmodSync(folder, 0o500);
+	setTimeout(() => chmodSync(folder, 0o700), 600);
+	expect(await waiting).toBe("ran");
+	expect(readdirSync(folder)).toEqual([]);
+});
+
 test("a lock that can't be read as it is taken over keeps the guards of those taking it over", async () => {
 	if (process.getuid?.() === 0) return;
 	let base = state();

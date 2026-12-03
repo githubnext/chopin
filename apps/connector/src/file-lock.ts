@@ -34,6 +34,9 @@ const CHECK_MS = 5_000;
 /** How long a holder file whose content doesn't parse may still be being written. */
 const WRITING_MS = 60_000;
 
+/** How many times in a row a lock's name may be refused before the refusal is taken as final. */
+const REFUSALS = 50;
+
 export type LockOptions = {
 	/** Reads when a process started: a holder is told apart from a process given its number later. */
 	probe: StartProbe;
@@ -62,6 +65,15 @@ export function writeWhole(path: string, text: string) {
 	} finally {
 		closeSync(handle);
 	}
+}
+
+/**
+ * Whether `error` is Windows refusing a name for a moment: a file removed while another process
+ * reads it keeps its name until that process lets go (`STATUS_DELETE_PENDING`).
+ */
+function refused(error: unknown) {
+	let code = (error as NodeJS.ErrnoException).code;
+	return code === "EACCES" || code === "EPERM" || code === "EBUSY";
 }
 
 /** What `path` holds: undefined when it's gone, null when it can't be read now. */
@@ -164,6 +176,7 @@ async function takeOver(
 		try {
 			linkSync(holder, guard);
 		} catch (error) {
+			if (refused(error)) return false;
 			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
 			let taker = contents(guard);
 			// Its guards go only once `seen` has.
@@ -202,12 +215,19 @@ async function take(
 	let deadline = Date.now() + (options.waitMs ?? Infinity);
 	let held: { seen: string; at: number } | undefined;
 	let said = false;
+	let refusals = 0;
 	for (let wait = 50;; wait = Math.min(wait * 2, 1000)) {
 		try {
 			linkSync(holder, file);
 			return true;
 		} catch (error) {
+			if (refused(error) && ++refusals <= REFUSALS) {
+				if (once) return false;
+				await Bun.sleep(Math.min(20 * refusals, 200));
+				continue;
+			}
 			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			refusals = 0;
 		}
 		let seen = contents(file);
 		let checked = held !== undefined && held.seen === seen && Date.now() - held.at < CHECK_MS;
@@ -319,8 +339,9 @@ export async function tryLock(file: string, probe: StartProbe) {
 
 /**
  * Removes what chopins that died left of the lock at `file`, other than the lock: guards of locks no
- * longer there, and the files a holder is linked from, once their process is gone (or, when they don't
- * parse, once they are old enough that none is still being written). Called while holding the lock.
+ * longer there, an earlier chopin's one guard (`<file>.takeover`) once its taker is gone, and the
+ * files a holder is linked from, once their process is gone (or, when they don't parse, once they
+ * are old enough that none is still being written). Called while holding the lock.
  */
 export async function clearLeftovers(file: string, probe: StartProbe) {
 	let folder = dirname(file);
@@ -330,7 +351,10 @@ export async function clearLeftovers(file: string, probe: StartProbe) {
 	let name = basename(file);
 	for (let entry of readdirSync(folder)) {
 		let path = join(folder, entry);
-		if (entry.startsWith(`${name}.takeover`) && !entry.startsWith(current)) {
+		if (entry === `${name}.takeover`) {
+			let text = contents(path);
+			if (typeof text === "string" && await abandoned(text, probe)) await remove(path);
+		} else if (entry.startsWith(`${name}.takeover`) && !entry.startsWith(current)) {
 			await remove(path);
 		} else if (entry.startsWith(`${name}-`)) {
 			let text = contents(path);
