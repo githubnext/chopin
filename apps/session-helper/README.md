@@ -1,0 +1,52 @@
+# Chopin session helper
+
+A small Windows service that Chopin's Windows setup installs once, with the owner's consent. On a
+Windows machine, Chopin runs each Planner and build in an isolation session of its own: a fresh
+agent account with its own Windows session and desktop. The helper gives each such session a
+network of its own, which takes administrator rights:
+
+- an HNS host namespace, whose compartment becomes the session's default, so every process the
+  session starts gets its own `127.0.0.1` and no network adapter;
+- a relay on that `127.0.0.1`, at the port of the owner's allow-list proxy, which carries each
+  connection to the proxy in the host's compartment, opened with the launch's secret line, so the
+  proxy serves it only while the launch is live.
+
+Everything else Chopin does on Windows runs unelevated, as the signed-in owner.
+
+## Who may ask it what
+
+- It answers on one named pipe, `\\.\pipe\chopin-session-helper`, which only SYSTEM and the owner
+  recorded at install may open, and only from this machine. Who asks is read from the pipe
+  client's own token, never from the request. An agent account is refused even if it could open
+  the pipe.
+- It has four requests: `attach`, `detach`, `sweep`, `status`. It runs no program and takes no
+  path. It writes nothing but its own state, under `HKLM\SOFTWARE\Chopin\SessionHelper`, which only
+  SYSTEM and Administrators may read.
+- `attach` acts only on an agent account Windows itself recorded as made for the owner, for a
+  Chopin app (`RegistrationId` under the owner's SID in
+  `HKLM\SYSTEM\CurrentControlSet\Services\IsolationSession\Data2\Users`), signed in to exactly one
+  session. Its relay leads only to a port a process of the owner's listens on, checked again for
+  every connection.
+- `detach` and `sweep` act only on the sessions the helper itself recorded for the owner. They
+  never touch another application's network namespaces.
+
+## Threats it is built against
+
+- **An agent in a session** can't reach the pipe (its DACL), the host's compartment (it has no
+  route there), or the proxy except through the relay, which adds the launch's secret itself.
+- **Another local user** can't open the pipe, and can't get a relay pointed at a port they took
+  over, since the owner of the listening process is checked for each connection.
+- **A launch that outlives its connector** keeps a relay only until the helper's sweep. Even with
+  one, a later connector's proxy never issued its secret, so it refuses the connection.
+- **A crash of the helper** leaves sessions with their compartment and no relay, so no way out. On
+  start it relays again for the sessions still running and detaches the rest.
+
+## Building
+
+```powershell
+cargo test
+cargo build --release
+```
+
+CI builds and tests it on Windows with the pinned toolchain, and checks its dependencies with
+`cargo deny`.

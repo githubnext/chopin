@@ -1,0 +1,140 @@
+//! The helper's only door: a named pipe only the owner and SYSTEM may open, on which each
+//! connection is one request line and one answer line. Who asks is read from the pipe client's own
+//! token, never from the request.
+
+use windows::core::HSTRING;
+use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL};
+use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+use windows::Win32::Security::{RevertToSelf, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY};
+use windows::Win32::Storage::FileSystem::{
+	FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
+};
+use windows::Win32::System::Pipes::{
+	ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, ImpersonateNamedPipeClient, PIPE_READMODE_BYTE,
+	PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+};
+use windows::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+
+use super::sid::{identifies, token_has_group, token_user, AGENT_USERS};
+use super::Running;
+use crate::request::{parse, Response, REQUEST_LIMIT};
+
+pub const PIPE: &str = r"\\.\pipe\chopin-session-helper";
+
+/// Read and write, but not make an instance: `FILE_GENERIC_READ | FILE_WRITE_DATA |
+/// FILE_WRITE_ATTRIBUTES`. Making one (`FILE_CREATE_PIPE_INSTANCE`) would let a caller squat the name.
+const CLIENT_RIGHTS: &str = "0x12018B";
+
+/// The person the helper was installed for, by the token of the client at the other end of `pipe`:
+/// one that can be identified, and not an agent account.
+fn caller(pipe: HANDLE) -> Option<String> {
+	unsafe {
+		ImpersonateNamedPipeClient(pipe).ok()?;
+		let mut token = HANDLE::default();
+		let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token);
+		let _ = RevertToSelf();
+		opened.ok()?;
+		let user = (identifies(token) && !token_has_group(token, AGENT_USERS)).then(|| token_user(token)).flatten();
+		let _ = CloseHandle(token);
+		user
+	}
+}
+
+fn read_line(pipe: HANDLE) -> Option<String> {
+	let mut line = Vec::new();
+	let mut buffer = [0u8; 4096];
+	while line.len() <= REQUEST_LIMIT {
+		let mut read = 0u32;
+		if unsafe { ReadFile(pipe, Some(&mut buffer), Some(&mut read), None) }.is_err() || read == 0 {
+			break;
+		}
+		line.extend_from_slice(&buffer[..read as usize]);
+		if let Some(end) = line.iter().position(|&b| b == b'\n') {
+			line.truncate(end);
+			return String::from_utf8(line).ok();
+		}
+	}
+	None
+}
+
+fn answer(pipe: HANDLE, response: &Response) {
+	let mut said = serde_json::to_vec(response).unwrap_or_else(|_| b"{\"ok\":false}".to_vec());
+	said.push(b'\n');
+	let mut written = 0u32;
+	unsafe {
+		let _ = WriteFile(pipe, Some(&said), Some(&mut written), None);
+		let _ = FlushFileBuffers(pipe);
+	}
+}
+
+/// Serves requests one at a time until `stop` says so; the service wakes it to stop by connecting.
+pub fn serve(helper: &Running, stop: &dyn Fn() -> bool) -> Result<(), String> {
+	let sddl = format!("D:P(A;;GA;;;SY)(A;;{CLIENT_RIGHTS};;;{})", helper.owner);
+	let mut descriptor = PSECURITY_DESCRIPTOR::default();
+	unsafe {
+		ConvertStringSecurityDescriptorToSecurityDescriptorW(
+			&HSTRING::from(sddl),
+			SDDL_REVISION_1,
+			&mut descriptor,
+			None,
+		)
+	}
+	.map_err(|e| format!("The helper couldn't make its pipe's access: {e}"))?;
+	let attributes = SECURITY_ATTRIBUTES {
+		nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+		lpSecurityDescriptor: descriptor.0,
+		bInheritHandle: false.into(),
+	};
+	let mut first = true;
+	let result = loop {
+		if stop() {
+			break Ok(());
+		}
+		let mode = if first { PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE } else { PIPE_ACCESS_DUPLEX };
+		let pipe = unsafe {
+			CreateNamedPipeW(
+				&HSTRING::from(PIPE),
+				mode,
+				PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+				1,
+				4096,
+				4096,
+				0,
+				Some(&attributes),
+			)
+		};
+		if pipe.is_invalid() {
+			break Err(format!("The helper couldn't open its pipe {PIPE}: {}", windows::core::Error::from_thread()));
+		}
+		first = false;
+		let connected = unsafe { ConnectNamedPipe(pipe, None) };
+		if connected.is_ok() || connected.as_ref().is_err_and(|e| e.code() == ERROR_PIPE_CONNECTED.to_hresult()) {
+			if !stop() {
+				let response = match caller(pipe) {
+					None => Response::refused("not-owner", "The helper couldn't tell who asked."),
+					Some(who) => match read_line(pipe).map(|line| parse(&line)) {
+						None => Response::refused("malformed", "The request didn't arrive whole."),
+						Some(Err(refused)) => refused,
+						Some(Ok(request)) => helper.handle(&who, request),
+					},
+				};
+				answer(pipe, &response);
+			}
+			unsafe {
+				let _ = DisconnectNamedPipe(pipe);
+			}
+		}
+		unsafe {
+			let _ = CloseHandle(pipe);
+		}
+	};
+	unsafe {
+		let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+	}
+	result
+}
+
+/// Connects to the pipe and goes, which wakes `serve` to see that it should stop.
+pub fn wake() {
+	let _ = std::fs::OpenOptions::new().read(true).write(true).open(PIPE);
+}
