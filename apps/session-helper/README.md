@@ -40,7 +40,13 @@ Everything else Chopin does on Windows runs unelevated, as the signed-in owner.
 - **An agent in a session** can't reach the pipe (its DACL), the host's compartment (it has no
   route there), or the proxy except through the relay, which adds the launch's secret itself.
 - **Another local user** can't open the pipe, and can't get a relay pointed at a port they took
-  over, since the owner of the listening process is checked for each connection.
+  over, since the owner of the listening process is checked for each connection. Nor can they
+  serve the pipe in the helper's place: the helper makes its first instance only if the name is
+  free, and always makes the next instance before it lets one go, so the name never lapses while
+  it runs. While it isn't running, the connector checks a pipe's server (LocalSystem, running the
+  installed helper) before it sends anything.
+- **A member Windows wouldn't take out of a Planner's group** stays recorded as leaving. The
+  helper tries again at every detach, start and sweep, and `status` lists it until it's out.
 - **A launch that outlives its connector** keeps a relay only until the helper's sweep. Even with
   one, a later connector's proxy never issued its secret, so it refuses the connection.
 - **A crash of the helper** leaves sessions with their compartment and no relay, so no way out. On

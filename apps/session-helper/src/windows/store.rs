@@ -204,25 +204,26 @@ impl Store for RegistryStore {
 			.filter(|name| name.starts_with("chopin-"))
 			.filter_map(|name| {
 				let key = format!("{}\\{name}", groups_key());
-				let members = text(&key, "Members").unwrap_or_default();
-				Some(Group {
-					owner: text(&key, "Owner")?,
-					members: members
+				let pairs = |value: &str| -> Vec<(String, String)> {
+					text(&key, value)
+						.unwrap_or_default()
 						.split(';')
 						.filter_map(|pair| pair.split_once('='))
 						.map(|(agent, sid)| (agent.to_string(), sid.to_string()))
-						.collect(),
-					name,
-				})
+						.collect()
+				};
+				Some(Group { owner: text(&key, "Owner")?, members: pairs("Members"), leaving: pairs("Leaving"), name })
 			})
 			.collect()
 	}
 
 	fn save_group(&self, group: &Group) {
-		let members = group.members.iter().map(|(agent, sid)| format!("{agent}={sid}")).collect::<Vec<_>>().join(";");
+		let pairs = |list: &[(String, String)]| {
+			list.iter().map(|(agent, sid)| format!("{agent}={sid}")).collect::<Vec<_>>().join(";")
+		};
 		let _ = write(
 			&format!("{}\\{}", groups_key(), group.name),
-			&[("Owner", group.owner.clone()), ("Members", members)],
+			&[("Owner", group.owner.clone()), ("Members", pairs(&group.members)), ("Leaving", pairs(&group.leaving))],
 		);
 	}
 

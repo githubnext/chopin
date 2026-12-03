@@ -252,8 +252,8 @@ impl Platform for WindowsPlatform {
 		super::groups::add(group, member)
 	}
 
-	fn remove_member(&self, group: &str, member: &str) {
-		super::groups::remove(group, member);
+	fn remove_member(&self, group: &str, member: &str) -> Result<(), String> {
+		super::groups::remove(group, member)
 	}
 
 	fn delete_group(&self, name: &str) -> Result<(), String> {

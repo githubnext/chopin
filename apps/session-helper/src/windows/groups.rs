@@ -80,8 +80,9 @@ pub fn add(group: &str, member: &str) -> Result<(), String> {
 	}
 }
 
-pub fn remove(group: &str, member: &str) {
-	let _ = with_sid(member, |sid| {
+/// Takes `member` out of `group`: done if it isn't a member, or the group is gone.
+pub fn remove(group: &str, member: &str) -> Result<(), String> {
+	let status = with_sid(member, |sid| {
 		let info = LOCALGROUP_MEMBERS_INFO_0 { lgrmi0_sid: sid };
 		unsafe {
 			NetLocalGroupDelMembers(
@@ -92,7 +93,14 @@ pub fn remove(group: &str, member: &str) {
 				1,
 			)
 		}
-	});
+	})
+	.ok_or_else(|| format!("{member} isn't a SID."))?;
+	// NERR_GroupNotFound: the group, and so the membership, is gone.
+	if DONE.contains(&status) || status == 2220 {
+		Ok(())
+	} else {
+		Err(format!("Windows couldn't take {member} out of {group} ({status})."))
+	}
 }
 
 pub fn delete(name: &str) -> Result<(), String> {

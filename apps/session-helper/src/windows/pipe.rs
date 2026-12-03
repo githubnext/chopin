@@ -68,6 +68,9 @@ fn answer(pipe: HANDLE, response: &Response) {
 	}
 }
 
+/// How many instances of the pipe there may be: the one serving and the one waiting.
+const INSTANCES: u32 = 2;
+
 /// Serves requests one at a time until `stop` says so; the service wakes it to stop by connecting.
 pub fn serve(helper: &Running, stop: &dyn Fn() -> bool) -> Result<(), String> {
 	let sddl = format!("D:P(A;;GA;;;SY)(A;;{CLIENT_RIGHTS};;;{})", helper.owner);
@@ -86,18 +89,17 @@ pub fn serve(helper: &Running, stop: &dyn Fn() -> bool) -> Result<(), String> {
 		lpSecurityDescriptor: descriptor.0,
 		bInheritHandle: false.into(),
 	};
-	let mut first = true;
-	let result = loop {
-		if stop() {
-			break Ok(());
-		}
+	// The first instance only if the name is free: a pipe someone else made isn't the helper's. Then
+	// the next instance is always made before one is let go, so the name never lapses while the
+	// helper runs, and no one else can take it.
+	let make = |first: bool| {
 		let mode = if first { PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE } else { PIPE_ACCESS_DUPLEX };
 		let pipe = unsafe {
 			CreateNamedPipeW(
 				&HSTRING::from(PIPE),
 				mode,
 				PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-				1,
+				INSTANCES,
 				4096,
 				4096,
 				0,
@@ -105,30 +107,44 @@ pub fn serve(helper: &Running, stop: &dyn Fn() -> bool) -> Result<(), String> {
 			)
 		};
 		if pipe.is_invalid() {
-			break Err(format!("The helper couldn't open its pipe {PIPE}: {}", windows::core::Error::from_thread()));
-		}
-		first = false;
-		let connected = unsafe { ConnectNamedPipe(pipe, None) };
-		if connected.is_ok() || connected.as_ref().is_err_and(|e| e.code() == ERROR_PIPE_CONNECTED.to_hresult()) {
-			if !stop() {
-				// Windows lets a pipe's server take its client's identity only once it has read from it.
-				let line = read_line(pipe);
-				let response = match (caller(pipe), line.map(|line| parse(&line))) {
-					(None, _) => Response::refused("not-owner", "The helper couldn't tell who asked."),
-					(_, None) => Response::refused("malformed", "The request didn't arrive whole."),
-					(_, Some(Err(refused))) => refused,
-					(Some(who), Some(Ok(request))) => helper.handle(&who, request),
-				};
-				answer(pipe, &response);
-			}
-			unsafe {
-				let _ = DisconnectNamedPipe(pipe);
-			}
-		}
-		unsafe {
-			let _ = CloseHandle(pipe);
+			Err(format!("The helper couldn't open its pipe {PIPE}: {}", windows::core::Error::from_thread()))
+		} else {
+			Ok(pipe)
 		}
 	};
+	let result = (|| {
+		let mut pipe = make(true)?;
+		loop {
+			if stop() {
+				unsafe {
+					let _ = CloseHandle(pipe);
+				}
+				return Ok(());
+			}
+			let connected = unsafe { ConnectNamedPipe(pipe, None) };
+			let next = make(false);
+			if connected.is_ok() || connected.as_ref().is_err_and(|e| e.code() == ERROR_PIPE_CONNECTED.to_hresult()) {
+				if !stop() {
+					// Windows lets a pipe's server take its client's identity only once it has read from it.
+					let line = read_line(pipe);
+					let response = match (caller(pipe), line.map(|line| parse(&line))) {
+						(None, _) => Response::refused("not-owner", "The helper couldn't tell who asked."),
+						(_, None) => Response::refused("malformed", "The request didn't arrive whole."),
+						(_, Some(Err(refused))) => refused,
+						(Some(who), Some(Ok(request))) => helper.handle(&who, request),
+					};
+					answer(pipe, &response);
+				}
+				unsafe {
+					let _ = DisconnectNamedPipe(pipe);
+				}
+			}
+			unsafe {
+				let _ = CloseHandle(pipe);
+			}
+			pipe = next?;
+		}
+	})();
 	unsafe {
 		let _ = LocalFree(Some(HLOCAL(descriptor.0)));
 	}

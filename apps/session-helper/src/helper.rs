@@ -3,7 +3,7 @@
 //! that touches Windows is behind the two traits, so the order of each operation is tested here.
 
 use crate::endpoints::Agent;
-use crate::request::{chopin_app_id, planner_group, Ended, Request, Response};
+use crate::request::{chopin_app_id, planner_group, Ended, Leaving, Request, Response};
 
 /// At most this many sessions of one owner hold a compartment at once.
 pub const RECORDS_PER_OWNER: usize = 64;
@@ -71,7 +71,8 @@ pub trait Platform {
 	/// Makes local group `name`; answers its SID.
 	fn create_group(&self, name: &str) -> Result<String, String>;
 	fn add_member(&self, group: &str, member: &str) -> Result<(), String>;
-	fn remove_member(&self, group: &str, member: &str);
+	/// Takes `member` out of local group `group`; done already if it isn't a member, or the group is gone.
+	fn remove_member(&self, group: &str, member: &str) -> Result<(), String>;
 	fn delete_group(&self, name: &str) -> Result<(), String>;
 	/// Makes the machine's endpoints deny `agents` as `crate::endpoints` says, and no longer deny the
 	/// accounts `gone`; fails if a service's port couldn't be made to.
@@ -95,6 +96,9 @@ pub struct Group {
 	pub owner: String,
 	/// The agent accounts made members, by name, with their SIDs.
 	pub members: Vec<(String, String)>,
+	/// Members whose removal Windows refused, by name and SID: tried again at every detach, start and
+	/// sweep until it is done, and listed by `status` until then.
+	pub leaving: Vec<(String, String)>,
 }
 
 /// What the helper recorded.
@@ -210,9 +214,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				let Some(found) = self.store.groups().into_iter().find(|g| g.name == group && g.owner == caller) else {
 					return Response::Done { ok: true };
 				};
-				for (_, sid) in &found.members {
-					self.platform.remove_member(&found.name, sid);
-				}
+				// Deleting the group takes every member out with it.
 				match self.platform.delete_group(&found.name) {
 					Ok(()) => {
 						self.store.remove_group(&found.name);
@@ -224,10 +226,18 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			Request::Sweep => Response::Swept { ok: true, removed: self.sweep(caller) },
 			Request::Status => {
 				let records: Vec<Record> = self.store.records().into_iter().filter(|r| r.owner == caller).collect();
+				let leaving = self
+					.store
+					.groups()
+					.into_iter()
+					.filter(|g| g.owner == caller)
+					.flat_map(|g| g.leaving.into_iter().map(move |(agent, _)| Leaving { group: g.name.clone(), agent }))
+					.collect();
 				Response::Status {
 					ok: true,
 					version: env!("CARGO_PKG_VERSION"),
 					records: records.len(),
+					leaving,
 					ended: records
 						.into_iter()
 						.filter(|r| !r.deleting)
@@ -328,7 +338,8 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				return Response::refused("not-chopin", format!("{group} exists, and the helper didn't make it."));
 			}
 			None => {
-				let fresh = Group { name: group.into(), owner: caller.into(), members: Vec::new() };
+				let fresh =
+					Group { name: group.into(), owner: caller.into(), members: Vec::new(), leaving: Vec::new() };
 				self.store.save_group(&fresh);
 				if let Err(error) = self.platform.create_group(group) {
 					self.store.remove_group(group);
@@ -352,14 +363,30 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		Response::Joined { ok: true, sid }
 	}
 
-	/// Takes `agent` out of every group the helper made it a member of.
+	/// Takes `agent` out of every group the helper made it a member of. One Windows wouldn't take out
+	/// stays recorded as leaving, for `retry_leaving`.
 	fn leave(&self, agent: &str) {
 		for mut group in self.store.groups().into_iter().filter(|g| g.members.iter().any(|(name, _)| name == agent)) {
-			for (_, sid) in group.members.iter().filter(|(name, _)| name == agent) {
-				self.platform.remove_member(&group.name, sid);
+			let (going, staying): (Vec<_>, Vec<_>) = group.members.into_iter().partition(|(name, _)| name == agent);
+			group.members = staying;
+			for (name, sid) in going {
+				if self.platform.remove_member(&group.name, &sid).is_err() {
+					group.leaving.push((name, sid));
+				}
 			}
-			group.members.retain(|(name, _)| name != agent);
 			self.store.save_group(&group);
+		}
+		self.retry_leaving();
+	}
+
+	/// Tries again to take out of their groups the members Windows wouldn't take out before.
+	fn retry_leaving(&self) {
+		for mut group in self.store.groups().into_iter().filter(|g| !g.leaving.is_empty()) {
+			let before = group.leaving.len();
+			group.leaving.retain(|(_, sid)| self.platform.remove_member(&group.name, sid).is_err());
+			if group.leaving.len() != before {
+				self.store.save_group(&group);
+			}
 		}
 	}
 
@@ -408,6 +435,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 
 	pub fn sweep(&self, owner: &str) -> Vec<String> {
 		let mut removed = Vec::new();
+		self.retry_leaving();
 		for group in self.store.groups().into_iter().filter(|g| g.owner == owner) {
 			for (agent, _) in &group.members {
 				if self.platform.marker(owner, agent).is_none() {
@@ -444,6 +472,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				}
 			}
 		}
+		self.retry_leaving();
 		// A service that restarted while the helper didn't run made its ports again without them.
 		let _ = self.platform.enforce_endpoints(&self.agents(), &[]);
 	}
@@ -472,6 +501,7 @@ mod tests {
 		groups: RefCell<BTreeMap<String, String>>,
 		endpoints: RefCell<Vec<String>>,
 		fail_endpoints: bool,
+		refuse_removal: RefCell<bool>,
 	}
 
 	impl Platform for &Fake {
@@ -530,8 +560,12 @@ mod tests {
 			self.calls.borrow_mut().push(format!("add {member} to {group}"));
 			Ok(())
 		}
-		fn remove_member(&self, group: &str, member: &str) {
+		fn remove_member(&self, group: &str, member: &str) -> Result<(), String> {
 			self.calls.borrow_mut().push(format!("remove {member} from {group}"));
+			if *self.refuse_removal.borrow() {
+				return Err("access denied".into());
+			}
+			Ok(())
 		}
 		fn delete_group(&self, name: &str) -> Result<(), String> {
 			self.groups.borrow_mut().remove(name);
@@ -830,8 +864,33 @@ mod tests {
 				ok: true,
 				version: env!("CARGO_PKG_VERSION"),
 				records: 1,
+				leaving: vec![],
 				ended: vec![Ended { agent: "E3-M6".into(), reason: "The DNS service restarted.".into() }],
 			}
 		);
+	}
+
+	#[test]
+	fn a_member_windows_wouldnt_take_out_is_kept_tried_again_and_listed_until_it_is() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
+		let group = "chopin-0a1b2c3d-00112233445566ff";
+		helper.handle(OWNER, Request::Join { agent: "E3-M6".into(), app_id: APP.into(), group: group.into() });
+		*fake.refuse_removal.borrow_mut() = true;
+		helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() });
+		let leaving = vec![Leaving { group: group.into(), agent: "E3-M6".into() }];
+		let Response::Status { leaving: listed, .. } = helper.handle(OWNER, Request::Status) else { panic!() };
+		assert_eq!(listed, leaving);
+		// The next sweep tries again; once Windows takes it out, it is no longer listed.
+		helper.handle(OWNER, Request::Sweep);
+		let Response::Status { leaving: listed, .. } = helper.handle(OWNER, Request::Status) else { panic!() };
+		assert_eq!(listed, leaving);
+		*fake.refuse_removal.borrow_mut() = false;
+		helper.handle(OWNER, Request::Sweep);
+		let Response::Status { leaving: listed, .. } = helper.handle(OWNER, Request::Status) else { panic!() };
+		assert!(listed.is_empty());
+		let removals = fake.calls.borrow().iter().filter(|c| c.starts_with("remove S-1-5-21-1-2-3-1006")).count();
+		assert_eq!(removals, 4);
 	}
 }
