@@ -48,18 +48,23 @@ export type MachineFix = {
 export type FixPlace = "menu" | "note";
 
 /**
- * Why a machine's Planner keeps stopping, in a sentence, from the line it reported. The line itself
- * is the machine's (a path, a command, an exit code) and is never tidied; it stays in the details.
+ * Why a machine's Planner keeps stopping, in a sentence, from what Chopin was told of it: the kind
+ * of failure and how it ended (`startFailureSaid`), which stays in the details. The line the machine
+ * printed stays in its log, which `chopin status` names.
  */
 export function startWhy(reason: string): string {
 	if (/chopin update/.test(reason)) return "It runs an older chopin that can't say why it stops.";
 	if (/hasn't answered yet/.test(reason)) return "It hasn't answered yet.";
-	if (/No such file or directory|command not found|not found|ENOENT|exit 127/i.test(reason)) {
+	if (reason.startsWith("Its program wasn't found")) {
 		return "A program it needs can't be found on it.";
 	}
-	if (/permission denied|EACCES|EPERM/i.test(reason)) {
+	if (reason.startsWith("It isn't allowed to run its program")) {
 		return "It isn't allowed to run something it needs.";
 	}
+	if (reason.startsWith("A file or folder it needs is missing")) {
+		return "A file or folder it needs is missing on it.";
+	}
+	if (reason.startsWith("Its AI provider")) return "Its AI provider turned it away.";
 	return "It stops each time before it connects.";
 }
 

@@ -3,6 +3,9 @@ import { expect, test } from "bun:test";
 import { PLANNER_HOW_TO_FIX, plannerStatus } from "./chat/planner-status";
 import { ADD_MACHINE_PATH, machineFix, refusedSentence, startWhy } from "./machine-fix";
 import { INTERNAL_IN_STATUS } from "@chopin/protocol/plain-words";
+import { startFailureSaid } from "@chopin/protocol/planner-start";
+
+import type { StartFailureKind } from "@chopin/protocol/planner-start";
 
 import type { MachineFix } from "./machine-fix";
 
@@ -10,7 +13,7 @@ const AT = "2026-11-04T18:29:00.000Z";
 
 function failing(
 	attempts = 3,
-	reason = "exit 127: /usr/bin/env: 'node': No such file or directory",
+	reason = "Its program wasn't found (exit 127). The machine's log has the details",
 ) {
 	return { state: "starting", login: "mona", failure: { attempts, reason, at: AT } } as const;
 }
@@ -38,10 +41,10 @@ test("a machine of the viewer's own that can't start: why in words, then numbere
 			{ text: "Wait a moment.", hint: "It connects again by itself once it's fixed." },
 			{ text: "Or choose another machine below." },
 		],
-		// The machine's own line, word for word, and when it was last tried, for Show details; how
-		// often is never said.
+		// What Chopin was told of it, and when it was last tried, for Show details; how often is
+		// never said. The line it printed stays in its log, which `chopin status` names.
 		details: [
-			"exit 127: /usr/bin/env: 'node': No such file or directory",
+			"Its program wasn't found (exit 127). The machine's log has the details",
 			expect.stringMatching(/^Last tried at .+\.$/),
 		],
 		learnMore: PLANNER_HOW_TO_FIX,
@@ -118,16 +121,13 @@ test("no machine at all is fixed by adding one, from Chopin's own Machines page"
 	expect(fix.steps[1]).toEqual({ text: "Or use another machine for this document.", choose: true });
 });
 
-test("the why is a plain sentence however the machine put it, and unknown causes stay general", () => {
-	expect(startWhy("bash: claude: command not found")).toBe(
-		"A program it needs can't be found on it.",
-	);
-	expect(startWhy("EACCES: permission denied, open '~/.config'")).toBe(
-		"It isn't allowed to run something it needs.",
-	);
-	expect(startWhy("unsafe-checkout: ~/src/score's own git configuration")).toBe(
-		"It stops each time before it connects.",
-	);
+test("the why is a plain sentence for each kind of failure Chopin was told, and unknown causes stay general", () => {
+	let why = (kind: StartFailureKind) => startWhy(startFailureSaid(kind, "exit 1"));
+	expect(why("not-found")).toBe("A program it needs can't be found on it.");
+	expect(why("not-allowed")).toBe("It isn't allowed to run something it needs.");
+	expect(why("missing-path")).toBe("A file or folder it needs is missing on it.");
+	expect(why("auth")).toBe("Its AI provider turned it away.");
+	expect(why("other")).toBe("It stops each time before it connects.");
 });
 
 test("every word of the steps is plain: none of Chopin's own terms, one action per step, commands never in a sentence", () => {

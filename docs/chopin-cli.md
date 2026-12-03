@@ -241,7 +241,7 @@ A machine runs as many builds at once as its **Builds at once** setting on its p
 
 `chopin status` also checks whether the server still accepts your machine, reminds you if saved connect settings differ from the running service, and displays any recent startup failures (with tokens and `--env` values redacted).
 
-When a remote Planner fails to start twice in a row, Chopin also displays a warning badge on the document's machine button (**Can't connect to <machine>**) with the redacted error line and next steps while the connector continues retrying. On older `chopin` releases (before `0.0.23`), update with `chopin update` and restart the service so failure details appear in Chopin.
+When a remote Planner fails to start twice in a row, Chopin also displays a warning badge on the document's machine button (**Can't connect to <machine>**) with next steps while the connector continues retrying. It says only what kind of failure it was and how the backend ended, such as "Its program wasn't found (exit 127)". The line the backend printed can echo a credential, so it stays on the machine: in the connector's terminal and in the log `chopin status` names. On older `chopin` releases (before `0.0.23`), update with `chopin update` and restart the service so failure details appear in Chopin.
 
 ## Run a Planner on this machine
 

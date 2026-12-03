@@ -112,7 +112,7 @@ Attaching requires write (`push` or `admin`) access to the document's repository
 
 ### Without an attached Planner
 
-When no client is attached (including during grace periods or disconnected holds), `@chopin` and MCP `invoke_planner` fail with `planner-not-attached` without queuing messages. If a paired machine is starting the Planner, requests wait up to 30 seconds before returning `"Still connecting to @<login>'s machine. Try again in a moment."` Repeated startup failures report the connector's redacted error reason.
+When no client is attached (including during grace periods or disconnected holds), `@chopin` and MCP `invoke_planner` fail with `planner-not-attached` without queuing messages. If a paired machine is starting the Planner, requests wait up to 30 seconds before returning `"Still connecting to @<login>'s machine. Try again in a moment."` Repeated startup failures report the kind of failure and how the backend ended (an exit code or a signal), never the line it printed, which stays in the machine's log.
 
 ## Server to client
 

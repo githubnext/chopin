@@ -4,6 +4,7 @@ import { serialize } from "@chopin/dialect/serialize";
 import { ulid } from "@chopin/dialect/ulid";
 
 import * as room from "../plan/room";
+import { UNSTARTED } from "./reasons";
 import * as Service from "../plan/service";
 import { calloutDigest, calloutId, calloutIds, placeSpikeCallout } from "./spike-placement";
 import { eligible, renderKey, spikeBrief, spikeCallout, text } from "./spikes";
@@ -73,7 +74,7 @@ export function spikeHost(
 			await service.stop(
 				value.id,
 				live ? "failed" : "interrupted",
-				"The local agent disconnected before it could start.",
+				UNSTARTED,
 			);
 		}
 	};

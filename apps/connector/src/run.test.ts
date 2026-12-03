@@ -27,6 +27,7 @@ import { ConnectorError, remote } from "./mcp";
 import { machineAiLaunch, register } from "./machine";
 import { AI_ACCOUNT_UNCHECKED_RUN, NO_AI_ACCOUNT_RUN } from "@chopin/protocol/ai-credentials";
 import { clockTime } from "@chopin/protocol/provider-wait";
+import { isFixedReason } from "@chopin/protocol/agent-failure";
 import { BOT, STARTER, testGitHubToken } from "./testing/github-grant";
 import { githubRefusal } from "./github-token";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -1416,12 +1417,16 @@ test("a build whose agent's provider asked for a longer wait than it makes tells
 	expect(journal.value).toMatchObject({ outcome: { state: "failed", error: said } });
 });
 
-test("a Chopin that takes no time for a failed build is told when to try again in its words, with the machine's time zone", async () => {
+test("a Chopin that takes no time for a failed build is told when to try again in its words, as a time in UTC", async () => {
+	let before = Date.now();
 	let { id, calls } = await run({}, ["--rate-limited=1200"]);
 	let error = calls.at(-1)![1].error as string;
 	expect(calls.at(-1)).toEqual(["report_implementation_build", { id, state: "failed", error }]);
-	expect(error).toStartWith(`${LIMITED} Try again at `);
-	expect(error).toMatch(/ [A-Z][A-Za-z0-9+:−-]+\.$/);
+	let at = /^(.+) Try again at (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\.$/.exec(error);
+	expect(at?.[1]).toBe(LIMITED);
+	expect(Date.parse(at![2]!)).toBeGreaterThanOrEqual(before + 1_200_000);
+	expect(Date.parse(at![2]!)).toBeLessThanOrEqual(Date.now() + 1_200_000);
+	expect(isFixedReason(error)).toBe(true);
 });
 
 test("a provider's words for a failed turn never reach Chopin, whatever credentials they hold", async () => {
@@ -2401,7 +2406,8 @@ test("a run whose AI launch can't be prepared now, or whose document ended first
 						error: "launch-ended",
 						message: "This run's document or machine ended before it could start.",
 					}, { status: 409 }),
-				"Chopin couldn't give this run its AI models: This run's document or machine ended before it could start.",
+				// Chopin's own words stay on this machine's terminal: it is told only a sentence it writes.
+				"Chopin couldn't give this run its AI models, so it didn't start.",
 			],
 		] as const
 	) {

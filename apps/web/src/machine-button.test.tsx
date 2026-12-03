@@ -197,7 +197,11 @@ test("a Planner with fix-it steps is described by why, in one plain sentence", (
 	let status = plannerStatus({
 		state: "starting",
 		login: "mona",
-		failure: { attempts: 3, reason: "exit 127: node: No such file or directory", at: AT },
+		failure: {
+			attempts: 3,
+			reason: "Its program wasn't found (exit 127). The machine's log has the details",
+			at: AT,
+		},
 	}, "build-box")!;
 	let fix = machineFix(status, { mine: true, choose: true, place: "menu" });
 	let markup = renderToStaticMarkup(createElement(MachineButton, {

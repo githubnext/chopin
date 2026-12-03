@@ -979,7 +979,10 @@ test.skipIf(process.platform === "win32")(
 				expect({ where, token: text.includes(token), secret: text.includes(secret) })
 					.toEqual({ where, token: false, secret: false });
 			}
-			expect(written).toContain("Planner for D_1 exited (exit 127)");
+			// The line it printed is this terminal's, through its masking; Chopin hears only its kind.
+			expect(written).toContain(
+				"Planner for D_1 exited (exit 127): CHOPIN_PLANNER_TOKEN=[redacted] OPAQUE_API_KEY=[redacted]",
+			);
 		} finally {
 			process.stderr.write = stderr;
 			abort.abort();
@@ -1119,7 +1122,7 @@ setInterval(() => {}, 1000);
 `;
 
 test.skipIf(process.platform === "win32")(
-	"a Planner backend that keeps exiting early reports to Chopin why, without credentials or the home directory, and clears it once one stays up",
+	"a Planner backend that keeps exiting early reports to Chopin how it ended and the kind of failure, never the line it printed, and clears it once one stays up",
 	async () => {
 		let reports: Array<{ authorization: string | null; body: any }> = [];
 		let chopin = serve({
@@ -1164,11 +1167,12 @@ test.skipIf(process.platform === "win32")(
 		try {
 			await until(async () => reports.length >= 3, 15_000);
 			let [first, second, cleared] = reports;
+			// Chopin hears only how it ended and the kind of failure its last line tells: the line,
+			// which can echo a credential, stays in this terminal and the log.
 			let failure = (attempts: number) => ({
 				attempts,
 				how: "exit 1",
-				reason:
-					"Stopped attaching: unsafe-checkout: ~/src/score has a credential helper ([redacted])",
+				reason: "other",
 				at: expect.any(Number),
 			});
 			expect(first!.authorization).toBe(`Bearer ${MACHINE}`);

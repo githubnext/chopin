@@ -1,4 +1,4 @@
-import { expect, setSystemTime, test } from "bun:test";
+import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { MICROVMS } from "../testing/microvms";
 import { Machines } from "../auth/machines";
 import { Sessions } from "../auth/session";
@@ -17,6 +17,7 @@ import { LiveSyncCoordinator } from "./live-sync";
 import { serves } from "../experiments/connections";
 import { ARCHIVED, DISCONNECTED, MACHINE_GONE } from "./connector";
 import { testLease } from "../storage/contract-support";
+import { PROVIDER_SECRETS, providerWordsWithSecrets } from "../chat/provider-secrets.test-fixtures";
 import type { GitHub } from "../github/client";
 import type { HostedAuth } from "../auth/routes";
 import type { BuildNotice } from "./build-notices";
@@ -671,6 +672,35 @@ test("a build that failed on its model provider's wait keeps when it can run aga
 		});
 	} finally {
 		await Plan.close(context.plan);
+	}
+});
+
+test("a connector that reports its agent's words, as one before 0.0.63 can, leaves Chopin only their kind, wherever the build's end shows", async () => {
+	for (let [shape, words] of Object.entries(providerWordsWithSecrets())) {
+		let context = await setup();
+		let warn = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			let { connection, built } = await running(context);
+			let ended = await tool(context, connection.token, "report_implementation_build", {
+				id: built.id,
+				state: "failed",
+				error: words,
+			});
+			let said = "Its AI provider refused the sign-in or key it was given.";
+			expect({ shape, ended }).toEqual({
+				shape,
+				ended: { accepted: true, ending: { kind: "failed", error: said } },
+			});
+			let snapshot = await (await context.call(context.path)).json();
+			expect({ shape, error: snapshot.build.error }).toEqual({ shape, error: said });
+			let told = JSON.stringify([snapshot, buildNotices(context.plan), context.plan.builds]);
+			for (let secret of PROVIDER_SECRETS) {
+				expect({ shape, leaked: told.includes(secret) }).toEqual({ shape, leaked: false });
+			}
+		} finally {
+			warn.mockRestore();
+			await Plan.close(context.plan);
+		}
 	}
 });
 

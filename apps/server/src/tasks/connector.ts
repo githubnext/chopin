@@ -1,5 +1,6 @@
 import { z } from "zod";
-import { chopinWords, type ClassifiedReason } from "@chopin/protocol/agent-failure";
+import type { ClassifiedReason } from "@chopin/protocol/agent-failure";
+import { classifyIncoming } from "../incoming-reasons";
 import { APP_TOKEN_PROTOCOL, RESUME_PROTOCOL, serves } from "../experiments/connections";
 import type { Connection, Connections, DurableRun, Grant } from "../experiments/connections";
 import { ExperimentError } from "@chopin/experiment";
@@ -25,23 +26,17 @@ import type { PullRequestState } from "./builds";
 import { implementationLifecycle } from "./lifecycle";
 import { unapprovedContext } from "./open-decisions";
 
-/** Why a build claimed before the server restarted ended: the server forgot it. */
-export const RESTARTED = chopinWords("Chopin restarted, so this build ended.");
-/** A connection ended and its machine has no other: the connector disconnected or was stopped. */
-export const DISCONNECTED = chopinWords("Your local agent disconnected.");
-/** The build's heartbeat stopped while its machine may still be connected. */
-export const UNRESPONSIVE = chopinWords("Your local agent stopped responding.");
-/** A queued build whose machine was disconnected from Chopin before it started. */
-export const MACHINE_GONE = chopinWords(
-	"The machine this build waited for was disconnected from Chopin.",
-);
-/** A queued build whose document was archived before it started. */
-export const ARCHIVED = chopinWords("The document was archived before this build started.");
-/** A queued build on a teammate's shared machine that stopped taking it. */
-export const WITHDRAWN = chopinWords(
-	"The machine stopped taking this build: it is no longer shared, its owner can no longer push to this repository, or another machine was chosen.",
-);
-/** A run credential's build is resumable, but its machine has not come back since the restart. */
+import {
+	ARCHIVED,
+	DISCONNECTED,
+	MACHINE_GONE,
+	REBUILD_UNREPORTED,
+	RESTARTED,
+	UNRESPONSIVE,
+	WITHDRAWN,
+} from "./build-reasons";
+
+export { ARCHIVED, DISCONNECTED, MACHINE_GONE, RESTARTED, UNRESPONSIVE, WITHDRAWN };
 export const RESUMING =
 	"Chopin restarted and is waiting for this machine's connector to come back. Retry in a few seconds.";
 /**
@@ -87,10 +82,12 @@ export function implementationSchemas(
 				state: z.enum(["running", "stopped", "failed"]),
 				session: z.string().min(1).max(128).optional(),
 				/**
-				 * Its connector's words: a failed turn's reason from Chopin's fixed set
-				 * (`failureReason`), never its agent's or provider's words, or the connector's own.
+				 * Kept only where it is exactly a reason Chopin writes: a failed turn's from the fixed
+				 * set, or the connector's own sentence. Anything else, such as an older connector's
+				 * agent's words, is told by its kind (`classifyIncoming`).
 				 */
-				error: z.string().max(2000).transform(chopinWords).optional(),
+				error: z.string().max(2000).transform(text => classifyIncoming(text, { from: "connector" }))
+					.optional(),
 				/** A failed build's: when its agent's model provider's wait ends (see `BuildRequest`). */
 				retryAt: z.number().int().positive().optional(),
 				/** Kept across the connector's retries of one report, so a repeat is recognized. */
@@ -1102,7 +1099,7 @@ export function implementationConnector(
 						// Only report_rebuild lands a rebuild; ending without it leaves the live base alone.
 						report = {
 							state: "failed",
-							error: chopinWords("The agent finished without reporting the rebuild."),
+							error: REBUILD_UNREPORTED,
 							reportKey,
 						};
 					}

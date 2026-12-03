@@ -85,6 +85,10 @@
 			"types": "./provider-wait.ts",
 			"default": "./provider-wait.ts"
 		},
+		"./planner-start": {
+			"types": "./planner-start.ts",
+			"default": "./planner-start.ts"
+		},
 		"./plain-words": {
 			"types": "./plain-words.ts",
 			"default": "./plain-words.ts"

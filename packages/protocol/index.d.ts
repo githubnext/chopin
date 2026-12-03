@@ -191,8 +191,9 @@ export declare namespace Session {
 
 	/**
 	 * Why a machine's Planner backend keeps failing to start, as its connector last said.
-	 * `reason` is the last line the backend wrote to stderr that says why, else how it ended,
-	 * with credentials masked and the home directory as `~`. `attempts` counts the launches
+	 * `reason` is Chopin's words for the kind of failure and how it ended (`startFailureSaid` in
+	 * `@chopin/protocol/planner-start`), never the line the backend printed, which can echo a
+	 * provider's key and stays in the machine's log. `attempts` counts the launches
 	 * in a row that exited before staying up and `at` is when the last one did (ISO 8601).
 	 * The connector is retrying until the Planner attaches, which clears it.
 	 *

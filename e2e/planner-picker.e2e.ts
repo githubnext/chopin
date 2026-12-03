@@ -20,6 +20,7 @@ import {
 	CONNECTOR_VERSION_HEADER,
 } from "../packages/protocol/connector";
 import { CONNECTOR_PROTOCOL } from "../apps/connector/src/version";
+import { startFailureSaid } from "../packages/protocol/planner-start";
 import { chatInput, fillChat } from "./chat-input";
 import {
 	announced,
@@ -1634,9 +1635,11 @@ for (let [shape, options] of SHAPES) {
 	});
 }
 
-/** Why it refused, with no stop at its end: shown as it was reported, not tidied into a sentence. */
+/** What the backend printed as it refused, which stays on the machine. */
 const REASON =
 	"unsafe-checkout: ~/src/score's own git configuration sets a credential helper, which is not run in";
+/** What the document's people are told of it: only its kind and how it ended. */
+const SHOWN = startFailureSaid("other", "exit 1");
 
 /** What a connector reports when its backend refused its checkout for the `attempts`th time in a row. */
 function refused(document: string, attempts: number) {
@@ -1723,8 +1726,8 @@ test("a Planner its machine keeps failing to start is a warning dot on the machi
 		"Wait a moment.It connects again by itself once it's fixed.",
 		"Or choose another machine below.",
 	]);
-	// The machine's own words are folded away; how often it was tried is never said.
-	await expect(steps.getByText(REASON)).toBeHidden();
+	// What Chopin was told is folded away; how often it was tried is never said.
+	await expect(steps.getByText(SHOWN)).toBeHidden();
 	await expect(menu).not.toContainText(/Tried (once|\d)|\d times|attempt|Still trying/i);
 	await expect(steps.getByRole("menuitem", { name: "Learn more" })).toHaveAttribute(
 		"href",
@@ -1743,7 +1746,8 @@ test("a Planner its machine keeps failing to start is a warning dot on the machi
 	await page.keyboard.press("ArrowDown");
 	await expect(steps.getByRole("menuitem", { name: "Show details" })).toBeFocused();
 	await page.keyboard.press("Enter");
-	await expect(steps.getByText(REASON)).toBeVisible();
+	await expect(steps.getByText(SHOWN)).toBeVisible();
+	await expect(menu).not.toContainText(REASON);
 	await expect(steps.locator(".fix-steps-output")).toContainText(/Last tried at [^.]+\.$/);
 	await shoot(page, "planner-failing-menu-details-desktop");
 	await expectAccessible(page, ".machine-menu");
@@ -1848,7 +1852,7 @@ test("on a phone, a Planner its machine keeps failing to start is the button's d
 	);
 	await expectInsideViewport(steps.locator(".fix-steps-command").first());
 	await steps.getByRole("menuitem", { name: "Show details" }).tap();
-	await expect(steps.getByText(REASON)).toBeVisible();
+	await expect(steps.getByText(SHOWN)).toBeVisible();
 	await expect(sheet).toBeVisible();
 	await expectNoHorizontalOverflow(page);
 	await shoot(page, "planner-failing-sheet-phone");
@@ -2800,6 +2804,9 @@ function stopped(document: string, attempts: number, reason: string) {
 
 const REASON_A = "exit 127: /usr/bin/env: 'node': No such file or directory";
 const REASON_B = "EACCES: permission denied, open '~/.config/claude'";
+/** What each machine's people are told of those: their kinds and how the backend ended. */
+const SHOWN_A = startFailureSaid("not-found", "exit 1");
+const SHOWN_B = startFailureSaid("not-allowed", "exit 1");
 
 for (
 	let [from, to] of [
@@ -2938,10 +2945,10 @@ for (
 		if (to.startsWith("can't")) {
 			await steps.getByRole("menuitem", { name: "Show details" }).click();
 			await expect(steps.locator(".fix-steps-output")).toContainText(
-				to === "can't start" ? REASON_A : REASON_B,
+				to === "can't start" ? SHOWN_A : SHOWN_B,
 			);
 			if (to !== "can't start") {
-				await expect(steps.locator(".fix-steps-output")).not.toContainText(REASON_A);
+				await expect(steps.locator(".fix-steps-output")).not.toContainText(SHOWN_A);
 				await expect(steps).toContainText("It isn't allowed to run something it needs.");
 			}
 		} else {

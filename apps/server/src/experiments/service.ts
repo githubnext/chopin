@@ -6,6 +6,7 @@ import {
 	parseResult,
 	requestSchema,
 } from "@chopin/experiment";
+import type { ClassifiedReason } from "@chopin/protocol/agent-failure";
 import type { Investigation, InvestigationState, Spike } from "@chopin/experiment/records";
 import type { RunInput } from "@chopin/experiment";
 import { applySelection, selectionPatchSchema } from "@chopin/experiment/selection";
@@ -216,7 +217,7 @@ export class Experiments {
 	 * A connector's failure report. The claim is checked on the record each write attempt reads, so a
 	 * report delayed past a retry cannot fail the next attempt; the same report again is a no-op.
 	 */
-	failClaim(id: string, connectionId: string, generation: number, error: string) {
+	failClaim(id: string, connectionId: string, generation: number, error: ClassifiedReason) {
 		let progress = error.slice(0, 2000);
 		return this.mutate(id, value => {
 			if (

@@ -23,7 +23,8 @@ export function translateJob(context: Room, part: TextStreamPart<ToolSet>): void
 				|| chat.jobCalls?.has(part.toolCallId)
 			) {
 				console.error(`[chat] boundary failure: inactive job tool ${part.toolName}`);
-				interrupt(chopinWords(`Planner tool boundary failure: ${part.toolName}`));
+				// The tool's name is the model's, so it stays in the log above.
+				interrupt(chopinWords("Planner tool boundary failure."));
 				return;
 			}
 			chat.jobCalls?.set(part.toolCallId, part.toolName);

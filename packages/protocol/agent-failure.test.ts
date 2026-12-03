@@ -1,5 +1,12 @@
 import { expect, test } from "bun:test";
-import { failureReason, turnFailureKind } from "./agent-failure";
+import {
+	failureReason,
+	isConnectorReason,
+	isFixedReason,
+	tryAgainAt,
+	turnFailureKind,
+} from "./agent-failure";
+import { AI_ACCOUNT_UNCHECKED_RUN, NO_AI_ACCOUNT_RUN } from "./ai-credentials";
 
 test("tells a failed turn's kind by its HTTP status before anything it said", () => {
 	let said = "anything at all";
@@ -77,4 +84,79 @@ test("tells a Planner's failed reply in the same set's words, as Chat says them 
 	expect<unknown>(failureReason({}, "terminated", "reply")).toBe(
 		"The model or its provider failed for another reason.",
 	);
+});
+
+test("knows a reason from the fixed set only exactly as it is written, with or without when to try again", () => {
+	let reasons = [
+		failureReason({}, ""),
+		failureReason({ status: 429 }, ""),
+		failureReason({ status: 429, provider: "github-copilot", model: "claude-opus-5.5" }, ""),
+		failureReason({ provider: "openai" }, "rate limit"),
+		failureReason({ status: 401 }, "", "reply"),
+	];
+	for (let reason of reasons) {
+		expect({ reason, known: isFixedReason(reason) }).toEqual({ reason, known: true });
+		let timed = reason + tryAgainAt(Date.UTC(2026, 11, 3, 15, 20));
+		expect({ timed, known: isFixedReason(timed) }).toEqual({ timed, known: true });
+	}
+	// Anything near one is not one: it is told by its kind.
+	for (
+		let near of [
+			"Its AI provider's rate limit was reached (HTTP 429)",
+			"Its AI provider's rate limit was reached (HTTP 429). ",
+			" Its AI provider's rate limit was reached.",
+			"its AI provider's rate limit was reached.",
+			"Its AI provider's rate limit was reached (HTTP 600).",
+			"Its AI provider's rate limit was reached (HTTP 429, sk-proj-abcdefghijklmnop0123).",
+			"Its AI provider's rate limit was reached (HTTP 429, user:secret@host).",
+			"Its AI provider's rate limit was reached (HTTP 429, a b).",
+			"Its AI provider's rate limit was reached. Try again at 3:45 PM EST.",
+			"Its AI provider's rate limit was reached. Try again at 2026-13-45T99:99:99.000Z.",
+			"Its AI provider's rate limit was reached. Try again at 2026-12-03T15:20:00.000Z. sk-a",
+			"Its AI provider's rate limit was reached.\nAuthorization: Basic dXNlcjpteXNlY3JldA==",
+			"Stopped from the connector terminal.",
+		]
+	) {
+		expect({ near, known: isFixedReason(near) }).toEqual({ near, known: false });
+	}
+});
+
+test("knows a connector's own sentences only exactly as it writes them", () => {
+	for (
+		let sentence of [
+			"Stopped from the connector terminal.",
+			"Chopin ended this run (build-inactive).",
+			"Chopin restarted, so it ended this run.",
+			"Chopin ended this run's access to its AI models.",
+			"The local agent finished without submitting an investigation result.",
+			"Its agent ran for 4 hours, so chopin stopped it.",
+			"Its agent ran for 90 minutes, so chopin stopped it.",
+			"Its agent ran for less than a minute, so chopin stopped it.",
+			"Local implementation failed. Inspect the connector terminal.",
+			"Local work failed. Inspect the connector terminal.",
+			NO_AI_ACCOUNT_RUN,
+			AI_ACCOUNT_UNCHECKED_RUN,
+			"Chopin refused this machine a GitHub token for org/repo (run-unknown), so nothing ran.",
+			"The GitHub token for org/repo expired and Chopin couldn't renew it, so this stopped.",
+		]
+	) {
+		expect({ sentence, known: isConnectorReason(sentence) }).toEqual({ sentence, known: true });
+	}
+	for (
+		let near of [
+			"Stopped from the connector terminal",
+			"Stopped from the connector terminal. Its agent said: 401 sk-proj-abcdefghijklmnop0123",
+			"Chopin ended this run (Build Inactive).",
+			"Chopin ended this run (build-inactive): Bearer gho_secret.",
+			"The local agent finished without submitting an investigation result.\n\nThe key is sk-a",
+			"Its agent ran for four hours, so chopin stopped it.",
+			"Local work failed: ENOENT /home/ana/.ssh/id_rsa",
+			"Chopin couldn't give this run its AI models: Bearer gho_secret",
+			"Chopin refused this machine a GitHub token for org/repo (run unknown), so nothing ran.",
+			"Chopin gave this machine no GitHub token for org/repo: its owner can't push there, so "
+			+ "nothing ran. Ask for write access to org/other, or choose another machine.",
+		]
+	) {
+		expect({ near, known: isConnectorReason(near) }).toEqual({ near, known: false });
+	}
 });
