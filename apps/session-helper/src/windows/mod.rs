@@ -32,6 +32,8 @@ pub type Running = Helper<WindowsPlatform, RegistryStore>;
 /// lock and its sessions recovered.
 pub fn running() -> Result<Arc<Running>, String> {
 	let owner = store::owner().ok_or("The helper isn't installed: no owner is recorded.")?;
+	// On only for the moment a launch's job is made.
+	jobs::drop_permanent_privilege();
 	let helper = Arc::new(Helper::new(WindowsPlatform::new(), RegistryStore::new(), owner));
 	let done_helper = helper.clone();
 	helper.platform.on_namespace_deleted(move |agent, namespace| {

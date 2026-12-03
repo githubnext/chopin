@@ -748,11 +748,14 @@ describe("the session helper's jobs for the pool, on Windows", () => {
 		let told: Array<{ appId: string; memoryMib: number; cpus?: number }> = [];
 		let used = 0;
 		let cap = windowsCap("chopin-0a1b2c3d", {
-			async pool(request) {
-				told.push(request);
-				return { memoryUsed: used, launches: 1 };
+			helper: {
+				async pool(request) {
+					told.push(request);
+					return { memoryUsed: used, launches: 1 };
+				},
 			},
-		}, 20);
+			everyMs: 20,
+		});
 		expect(cap.used()).toBeUndefined();
 		cap.set(8 * GIB, 4);
 		await Bun.sleep(0);
@@ -771,11 +774,14 @@ describe("the session helper's jobs for the pool, on Windows", () => {
 		let told: number[] = [];
 		let answer: (() => void) | undefined;
 		let cap = windowsCap("chopin-0a1b2c3d", {
-			pool(request) {
-				told.push(request.memoryMib);
-				return new Promise(resolve => answer = () => resolve({ memoryUsed: 0, launches: 0 }));
+			helper: {
+				pool(request) {
+					told.push(request.memoryMib);
+					return new Promise(resolve => answer = () => resolve({ memoryUsed: 0, launches: 0 }));
+				},
 			},
-		}, 60_000);
+			everyMs: 60_000,
+		});
 		cap.set(8 * GIB);
 		cap.set(6 * GIB);
 		cap.set(4 * GIB);
@@ -786,21 +792,29 @@ describe("the session helper's jobs for the pool, on Windows", () => {
 		expect(told).toEqual([8192, 4096]);
 	});
 
-	test("a helper that refused the limits is said to, the next time they are set", async () => {
+	test("a helper that refused the limits is said to at once, and the next time they are set", async () => {
 		let refusing = true;
+		let heard: unknown[] = [];
 		let cap = windowsCap("chopin-0a1b2c3d", {
-			async pool() {
-				if (refusing) throw new Error("The session helper isn't running.");
-				return { memoryUsed: GIB, launches: 1 };
+			helper: {
+				async pool() {
+					if (refusing) throw new Error("The session helper isn't running.");
+					return { memoryUsed: GIB, launches: 1 };
+				},
 			},
-		}, 60_000);
+			everyMs: 60_000,
+			failed: error => heard.push(error),
+		});
 		cap.set(8 * GIB);
 		await Bun.sleep(0);
 		expect(cap.used()).toBeUndefined();
+		expect(heard.map(String)).toEqual(["Error: The session helper isn't running."]);
 		refusing = false;
 		expect(() => cap.set(8 * GIB)).toThrow("The session helper isn't running.");
 		await Bun.sleep(0);
 		expect(cap.used()).toBe(GIB);
 		expect(() => cap.set(8 * GIB)).not.toThrow();
+		expect(heard).toHaveLength(1);
+		cap.close?.();
 	});
 });

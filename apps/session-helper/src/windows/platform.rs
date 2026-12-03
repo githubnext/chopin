@@ -68,7 +68,7 @@ impl WindowsPlatform {
 			deleting: Arc::default(),
 			on_deleted: Arc::default(),
 			blocking_timeout: None,
-			jobs: Arc::new(Jobs::new()),
+			jobs: Arc::new(Jobs::new(super::jobs::process_limit())),
 		}
 	}
 
@@ -410,7 +410,7 @@ impl Platform for WindowsPlatform {
 		self.jobs.create(job, sid, limits)
 	}
 
-	fn adopt_job(&self, job: &Job, sid: &str, limits: Limits) -> Result<(), String> {
+	fn adopt_job(&self, job: &Job, sid: &str, limits: Limits) -> Result<Limits, String> {
 		self.jobs.adopt(job, sid, limits)
 	}
 
@@ -430,12 +430,16 @@ impl Platform for WindowsPlatform {
 		self.jobs.memory(name)
 	}
 
-	fn sweep_jobs(&self, launches: &[JobTarget]) {
-		self.jobs.sweep(launches)
+	fn processes(&self) -> Option<crate::helper::Processes> {
+		super::jobs::processes()
 	}
 
-	fn agent_runs(&self, sid: &str) -> bool {
-		super::jobs::agent_runs(sid)
+	fn sweep_jobs(&self, launches: &[JobTarget], processes: &[(u32, String)]) {
+		self.jobs.sweep(launches, processes)
+	}
+
+	fn agent_runs(&self, sid: &str, processes: &[(u32, String)]) -> bool {
+		super::jobs::agent_runs(sid, processes)
 	}
 
 	fn host_processors(&self) -> u32 {
