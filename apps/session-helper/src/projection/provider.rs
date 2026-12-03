@@ -1,22 +1,26 @@
 //! The ProjFS provider: callbacks that answer from the checkout, and a watcher that keeps what was
-//! projected fresh. Every path it is asked about is resolved, links followed, and refused unless it
-//! leads inside the checkout.
+//! projected fresh. Every path it is asked about is opened, links followed, and refused unless the
+//! file it opened is inside the checkout; what it answers comes from that same open file, so a link
+//! changed meanwhile can't lead it outside.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::fs::File;
 use std::io::Read;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use windows::core::{GUID, HRESULT, PCWSTR};
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, E_OUTOFMEMORY, S_OK};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, E_OUTOFMEMORY, HANDLE, S_OK};
 use windows::Win32::Storage::FileSystem::{
-	CreateFileW, ReadDirectoryChangesW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED,
-	FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
-	FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
-	FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+	CreateFileW, GetFinalPathNameByHandleW, ReadDirectoryChangesW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED,
+	FILE_ACTION_REMOVED, FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME, FILE_FLAG_BACKUP_SEMANTICS,
+	FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+	FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE,
+	FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::Storage::ProjectedFileSystem::*;
 
@@ -32,6 +36,9 @@ struct Provider {
 	/// The checkout, with every link in its own path followed.
 	source: PathBuf,
 	enums: Mutex<HashMap<u128, Enumeration>>,
+	/// For a checkout path, the projected paths whose content came from it through a link: a change
+	/// to it is one to them too, though Windows reports it for that path only.
+	aliases: Mutex<HashMap<Vec<u16>, HashSet<Vec<u16>>>>,
 	context: OnceLock<usize>,
 }
 
@@ -64,12 +71,46 @@ fn basic(meta: &std::fs::Metadata) -> PRJ_FILE_BASIC_INFO {
 	}
 }
 
-/// The checkout path ProjFS asks about, if it, links followed, is inside the checkout.
-fn resolve(name: PCWSTR) -> Option<PathBuf> {
+/// Where an open file or folder is, every link on its way followed.
+fn final_path(file: &File) -> Option<PathBuf> {
+	let handle = HANDLE(file.as_raw_handle());
+	let mut buffer = vec![0u16; 512];
+	loop {
+		let length = unsafe { GetFinalPathNameByHandleW(handle, &mut buffer, FILE_NAME_NORMALIZED) } as usize;
+		match length {
+			0 => return None,
+			n if n < buffer.len() => return Some(PathBuf::from(OsString::from_wide(&buffer[..n]))),
+			n => buffer.resize(n + 1, 0),
+		}
+	}
+}
+
+/// The checkout's `relative`, opened, if what it opened (links followed) is inside the checkout;
+/// with where that is, relative to the checkout.
+fn open_inside(relative: &Path) -> Option<(File, Vec<u16>)> {
 	let source = &provider().source;
-	let path = under(source, &relative(name))?;
-	let resolved = std::fs::canonicalize(&path).ok()?;
-	inside(source, &resolved).then_some(resolved)
+	let file = std::fs::OpenOptions::new()
+		.read(true)
+		.custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+		.open(under(source, relative)?)
+		.ok()?;
+	let opened = final_path(&file)?;
+	let within = opened.strip_prefix(source).ok()?.as_os_str().encode_wide().collect();
+	inside(source, &opened).then_some((file, within))
+}
+
+/// Notes that `name`'s content comes from `from`, another path of the checkout, when it does.
+fn note_alias(name: &[u16], from: Vec<u16>) {
+	if from != name {
+		provider().aliases.lock().unwrap().entry(from).or_default().insert(name.to_vec());
+	}
+}
+
+fn name_of(name: PCWSTR) -> Vec<u16> {
+	if name.is_null() {
+		return Vec::new();
+	}
+	unsafe { name.as_wide() }.to_vec()
 }
 
 fn not_found() -> HRESULT {
@@ -78,16 +119,21 @@ fn not_found() -> HRESULT {
 
 unsafe extern "system" fn start_enum(data: *const PRJ_CALLBACK_DATA, id: *const GUID) -> HRESULT {
 	let data = &*data;
-	let Some(dir) = resolve(data.FilePathName) else { return not_found() };
+	let asked = relative(data.FilePathName);
+	let Some((folder, _)) = open_inside(&asked) else { return not_found() };
+	let Some(dir) = final_path(&folder) else { return not_found() };
 	let Ok(read) = std::fs::read_dir(&dir) else { return not_found() };
-	let source = &provider().source;
-	// A link is shown as what it leads to, and only if that is inside the checkout.
+	// The folder is inside, so its entries are too, except a link, which is shown as what it leads to
+	// and only if that is inside the checkout.
 	let mut entries: Vec<(Vec<u16>, PRJ_FILE_BASIC_INFO)> = read
 		.filter_map(|e| e.ok())
 		.filter_map(|e| {
-			let resolved = std::fs::canonicalize(e.path()).ok()?;
-			inside(source, &resolved).then_some(())?;
-			Some((wide(&e.file_name()), basic(&std::fs::metadata(&resolved).ok()?)))
+			let meta = if e.file_type().ok()?.is_symlink() {
+				open_inside(&asked.join(e.file_name()))?.0.metadata().ok()?
+			} else {
+				e.metadata().ok()?
+			};
+			Some((wide(&e.file_name()), basic(&meta)))
 		})
 		.collect();
 	entries.sort_by(|a, b| PrjFileNameCompare(PCWSTR(a.0.as_ptr()), PCWSTR(b.0.as_ptr())).cmp(&0));
@@ -151,8 +197,9 @@ fn placeholder(meta: &std::fs::Metadata) -> PRJ_PLACEHOLDER_INFO {
 
 unsafe extern "system" fn get_placeholder(data: *const PRJ_CALLBACK_DATA) -> HRESULT {
 	let data = &*data;
-	let Some(path) = resolve(data.FilePathName) else { return not_found() };
-	let Ok(meta) = std::fs::metadata(&path) else { return not_found() };
+	let Some((file, from)) = open_inside(&relative(data.FilePathName)) else { return not_found() };
+	let Ok(meta) = file.metadata() else { return not_found() };
+	note_alias(&name_of(data.FilePathName), from);
 	let info = placeholder(&meta);
 	match PrjWritePlaceholderInfo(
 		data.NamespaceVirtualizationContext,
@@ -167,8 +214,8 @@ unsafe extern "system" fn get_placeholder(data: *const PRJ_CALLBACK_DATA) -> HRE
 
 unsafe extern "system" fn get_data(data: *const PRJ_CALLBACK_DATA, offset: u64, length: u32) -> HRESULT {
 	let data = &*data;
-	let Some(path) = resolve(data.FilePathName) else { return not_found() };
-	let Ok(mut file) = std::fs::File::open(&path) else { return not_found() };
+	let Some((mut file, from)) = open_inside(&relative(data.FilePathName)) else { return not_found() };
+	note_alias(&name_of(data.FilePathName), from);
 	use std::io::{Seek, SeekFrom};
 	if file.seek(SeekFrom::Start(offset)).is_err() {
 		return not_found();
@@ -207,11 +254,8 @@ fn update_flags() -> PRJ_UPDATE_TYPES {
 fn refresh(context: PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT, relative_name: &[u16]) {
 	let mut name: Vec<u16> = relative_name.to_vec();
 	name.push(0);
-	let rel = PathBuf::from(OsString::from_wide(relative_name));
-	let found = under(&provider().source, &rel)
-		.and_then(|path| std::fs::canonicalize(path).ok())
-		.filter(|resolved| inside(&provider().source, resolved))
-		.and_then(|resolved| std::fs::metadata(resolved).ok());
+	let found =
+		open_inside(&PathBuf::from(OsString::from_wide(relative_name))).and_then(|(file, _)| file.metadata().ok());
 	let mut cause = PRJ_UPDATE_FAILURE_CAUSES(0);
 	unsafe {
 		match found {
@@ -289,12 +333,18 @@ fn watch(root: PathBuf) {
 			return;
 		}
 		if returned == 0 {
+			let started = std::time::Instant::now();
 			let mut projected = Vec::new();
 			on_disk(&root, Path::new(""), &mut projected);
-			for name in projected {
-				refresh(context, &name);
+			for name in &projected {
+				refresh(context, name);
 			}
 			let _ = unsafe { PrjClearNegativePathCache(context, None) };
+			eprintln!(
+				"Windows dropped some of the checkout's changes, so all {} projected paths were checked again ({} ms).",
+				projected.len(),
+				started.elapsed().as_millis()
+			);
 			continue;
 		}
 		let mut offset = 0usize;
@@ -307,6 +357,10 @@ fn watch(root: PathBuf) {
 				}
 				a if a == FILE_ACTION_MODIFIED || a == FILE_ACTION_REMOVED || a == FILE_ACTION_RENAMED_OLD_NAME => {
 					refresh(context, name);
+					let aliases = provider().aliases.lock().unwrap().get(name).cloned().unwrap_or_default();
+					for alias in aliases {
+						refresh(context, &alias);
+					}
 				}
 				_ => {}
 			}
@@ -324,12 +378,13 @@ pub fn serve(checkout: &Path, root: &Path) -> Result<(), String> {
 		std::fs::canonicalize(checkout).map_err(|e| format!("Can't read the checkout {}: {e}", checkout.display()))?;
 	std::fs::create_dir_all(root).map_err(|e| format!("Can't make {}: {e}", root.display()))?;
 	let root_w = wide(root.as_os_str());
-	let instance = GUID::from_u128(
-		std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(1),
-	);
+	let instance = GUID::new().map_err(|e| format!("Can't make an id for the projection: {e}"))?;
 	// A root marked before keeps its instance; marking it again fails, which is fine.
 	let _ = unsafe { PrjMarkDirectoryAsPlaceholder(PCWSTR(root_w.as_ptr()), PCWSTR::null(), None, &instance) };
-	if PROVIDER.set(Provider { source, enums: Mutex::default(), context: OnceLock::new() }).is_err() {
+	if PROVIDER
+		.set(Provider { source, enums: Mutex::default(), aliases: Mutex::default(), context: OnceLock::new() })
+		.is_err()
+	{
 		return Err("The projection started twice.".into());
 	}
 	let callbacks = PRJ_CALLBACKS {
