@@ -181,7 +181,7 @@ describe("a pool machine's attestation", () => {
 		expect(error.check).toBe("principal");
 	});
 
-	it("reads the tenant's keys again at once after a read that failed, and never takes an encryption key", async () => {
+	it("reads the tenant's keys again at once after a read that failed, and takes only keys that verify", async () => {
 		let reads = 0;
 		let failing = true;
 		let keys = new TenantKeys(TENANT, {
@@ -193,6 +193,16 @@ describe("a pool machine's attestation", () => {
 					keys: [
 						{ ...tenantKey.publicKey.export({ format: "jwk" }), kid: "tenant-key", use: "sig" },
 						{ ...strangerKey.publicKey.export({ format: "jwk" }), kid: "enc-key", use: "enc" },
+						{
+							...strangerKey.publicKey.export({ format: "jwk" }),
+							kid: "encrypt-ops",
+							key_ops: ["encrypt"],
+						},
+						{
+							...strangerKey.publicKey.export({ format: "jwk" }),
+							kid: "verify-ops",
+							key_ops: ["verify"],
+						},
 					],
 				});
 			},
@@ -205,15 +215,80 @@ describe("a pool machine's attestation", () => {
 		failing = false;
 		await attestedMachine(CONFIG, keys, token(), NOW);
 		expect(reads).toBe(2);
-		let encryption = await refused(
-			attestedMachine(
-				CONFIG,
-				keys,
-				token({}, { key: strangerKey.privateKey, kid: "enc-key" }),
-				NOW,
-			),
+		for (let kid of ["enc-key", "encrypt-ops"]) {
+			let encryption = await refused(
+				attestedMachine(CONFIG, keys, token({}, { key: strangerKey.privateKey, kid }), NOW),
+			);
+			expect(encryption.check, kid).toBe("unknown key");
+		}
+		await attestedMachine(
+			CONFIG,
+			keys,
+			token({}, { key: strangerKey.privateKey, kid: "verify-ops" }),
+			NOW,
 		);
-		expect(encryption.check).toBe("unknown key");
+	});
+
+	it("reads the tenant's keys again once a day, and takes no key the tenant has since removed", async () => {
+		let reads = 0;
+		let published = [{ ...tenantKey.publicKey.export({ format: "jwk" }), kid: "tenant-key" }];
+		let clock = { now: NOW };
+		let keys = new TenantKeys(TENANT, {
+			clock: () => clock.now,
+			fetch: async () => {
+				reads++;
+				return Response.json({ keys: published });
+			},
+		});
+		await attestedMachine(CONFIG, keys, token(), NOW);
+		published = [{ ...strangerKey.publicKey.export({ format: "jwk" }), kid: "rotated-key" }];
+		clock.now += 24 * 60 * 60_000 - 1;
+		await attestedMachine(CONFIG, keys, token(), NOW);
+		expect(reads).toBe(1);
+		clock.now += 1;
+		let removed = await refused(attestedMachine(CONFIG, keys, token(), NOW));
+		expect(removed.check).toBe("unknown key");
+		expect(reads).toBe(2);
+		await attestedMachine(
+			CONFIG,
+			keys,
+			token({}, { key: strangerKey.privateKey, kid: "rotated-key" }),
+			NOW,
+		);
+		expect(reads).toBe(2);
+	});
+
+	it("keeps the keys it has when the tenant's set holds no signing key, and asks again", async () => {
+		let reads = 0;
+		let served: unknown = {
+			keys: [{ ...tenantKey.publicKey.export({ format: "jwk" }), kid: "tenant-key" }],
+		};
+		let clock = { now: NOW };
+		let keys = new TenantKeys(TENANT, {
+			clock: () => clock.now,
+			fetch: async () => {
+				reads++;
+				return Response.json(served);
+			},
+		});
+		await attestedMachine(CONFIG, keys, token(), NOW);
+		let encryptionOnly = {
+			...strangerKey.publicKey.export({ format: "jwk" }),
+			kid: "enc-key",
+			use: "enc",
+		};
+		for (let set of [{ keys: [] }, { keys: "none" }, {}, { keys: [encryptionOnly] }]) {
+			served = set;
+			clock.now += 60_000;
+			// A set with nothing to sign with is a read that failed: no refusal, and asked again.
+			let error = await attestedMachine(CONFIG, keys, token({}, { kid: "new-key" }), NOW).catch((
+				caught: unknown,
+			) => caught);
+			expect(error, JSON.stringify(set)).toBeInstanceOf(Error);
+			expect(error, JSON.stringify(set)).not.toBeInstanceOf(AttestationRefused);
+			await attestedMachine(CONFIG, keys, token(), NOW);
+		}
+		expect(reads).toBe(5);
 	});
 
 	it("reads the tenant's keys again for a key it hasn't seen, at most once a minute", async () => {
