@@ -2,8 +2,9 @@ import { expect } from "@playwright/test";
 import { plate, scan, test } from "./fixture";
 
 /**
- * The Decisions inbox on its design-audit fixtures: the sidebar's switch and list, and the inbox
- * view stepping with K and J and moving on after a save, all with the production components.
+ * The Decisions inbox on its design-audit fixtures: the sidebar's switch and list, the past
+ * decisions under it, and the inbox view stepping with K and J and moving on after a save, or
+ * showing a past decision to read, all with the production components.
  */
 test.use({ visualReview: false });
 
@@ -55,7 +56,9 @@ test("the list's filter is a field of its own, and ⌘K is left to document sear
 test("the list moves along its rows with the arrow keys, and shows more", async ({ page }) => {
 	let audit = plate(page, "decisions-inbox");
 	// The full list, the one with the card on screen.
-	let list = audit.locator(".decision-rows").filter({ has: page.locator('[aria-current="page"]') });
+	let list = audit.locator(".decision-rows").filter({
+		has: page.locator('[data-decision-row][aria-current="page"]'),
+	});
 	let rows = list.locator("[data-decision-row]");
 	await expect(rows).toHaveCount(12);
 	// Dividers come once each, newest first.
@@ -146,7 +149,7 @@ test(
 	"a search lists past decisions under the open ones, which the arrow keys reach",
 	async ({ page }, info) => {
 		let audit = plate(page, "decisions-inbox");
-		let specimen = audit.locator(".design-audit-inbox-grid").nth(2).locator(".project-sidebar")
+		let specimen = audit.locator(".design-audit-inbox-grid").nth(3).locator(".project-sidebar")
 			.first();
 		await specimen.scrollIntoViewIfNeeded();
 		let open = specimen.locator("[data-decision-row]");
@@ -159,7 +162,7 @@ test(
 		);
 		await expect(past.first()).toHaveAttribute(
 			"href",
-			"/documents/octo-org/chopin/decisions-sidebar?decision=past-density",
+			"/decisions/past/doc-decisions-sidebar/past-density",
 		);
 		await expect(past.nth(2)).toContainText("Discarded");
 
@@ -182,7 +185,78 @@ test(
 			page,
 			info,
 			"decisions-inbox-past",
+			'[data-audit-item="decisions-inbox"] .design-audit-inbox-grid:nth-of-type(4)',
+		);
+	},
+);
+
+test(
+	"past decisions are listed under the open ones with nothing typed, the one on screen current",
+	async ({ page }, info) => {
+		let grid = plate(page, "decisions-inbox").locator(".design-audit-inbox-grid").nth(2);
+		let specimen = grid.locator(".project-sidebar").first();
+		await specimen.scrollIntoViewIfNeeded();
+		await expect(specimen.getByRole("heading", { name: "2 open in 1 project" })).toBeVisible();
+		await expect(specimen.getByRole("heading", { name: "Past decisions" })).toBeVisible();
+		let past = specimen.locator("[data-decision-past]");
+		await expect(past).toHaveCount(4);
+		await expect(past.first()).toHaveAttribute("aria-current", "page");
+		await expect(specimen.locator('[aria-current="page"]')).toHaveCount(1);
+		await expect(past.nth(3)).toContainText("Expired");
+		await expect(specimen.getByRole("button", { name: "Show more past decisions" })).toBeVisible();
+		await expect(grid.getByRole("status").filter({ hasText: "Loading past decisions…" }))
+			.toBeVisible();
+		await expect(grid.getByText("Couldn't load past decisions.")).toBeVisible();
+		await scan(
+			page,
+			info,
+			"decisions-inbox-past-browse",
 			'[data-audit-item="decisions-inbox"] .design-audit-inbox-grid:nth-of-type(3)',
 		);
 	},
 );
+
+test("a past decision shows to read: the answer chosen, who answered, nothing to answer or step to", async ({ page }) => {
+	let audit = plate(page, "decisions-inbox");
+	let answered = audit.getByRole("group", { name: "Past decision, answered" });
+	await answered.scrollIntoViewIfNeeded();
+	await expect(answered.locator(".decisions-inbox-position")).toHaveText("Past decision");
+	let card = answered.locator("[data-past-card]");
+	await expect(card.getByRole("heading", { name: "Sidebar density?" })).toBeVisible();
+	await expect(card.locator(".question-option[data-selected]")).toHaveText(
+		/Compact rows, comfortable section spacing/,
+	);
+	await expect(card.locator(".question-option")).toHaveCount(3);
+	await expect(card).toContainText(/Answered by @olivia/);
+	await expect(answered.getByRole("link", { name: "Open in document" })).toHaveAttribute(
+		"href",
+		"/documents/octo-org/chopin/decisions-sidebar?decision=past-density",
+	);
+	await expect(answered.getByRole("link", { name: "Decisions sidebar" })).toBeVisible();
+	// Nothing answers it, and K and J have nothing to step to.
+	await expect(card.getByRole("radio")).toHaveCount(0);
+	await expect(card.getByRole("checkbox")).toHaveCount(0);
+	await expect(card.getByRole("textbox")).toHaveCount(0);
+	await expect(answered.getByRole("button", { name: /^(Save|Reopen|Discard)/ })).toHaveCount(0);
+	await expect(answered.getByRole("button", { name: /decision$/ })).toHaveCount(0);
+	await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+	await page.keyboard.press("j");
+	await page.keyboard.press("k");
+	await expect(card.locator(".question-option[data-selected]")).toHaveText(
+		/Compact rows, comfortable section spacing/,
+	);
+
+	let two = audit.getByRole("group", { name: "Past decision, two questions" });
+	await expect(two.locator(".question-option[data-selected]")).toHaveText([/Comfortable/, /44px/]);
+	let discarded = audit.getByRole("group", { name: "Past decision, discarded" });
+	await expect(discarded.locator("[data-past-card]")).toContainText("Discarded by @olivia");
+	let expired = audit.getByRole("group", { name: "Past decision, expired" });
+	await expect(expired.locator("[data-past-card]")).toContainText("Nobody answered this question");
+	let cancelled = audit.getByRole("group", { name: "Past decision, cancelled" });
+	await expect(cancelled.locator("[data-past-card]")).toContainText("Machine list density?");
+	await expect(cancelled.locator("[data-past-card]")).toContainText("Cancelled by @olivia");
+	let missing = audit.getByRole("group", { name: "Past decision, not found" });
+	await expect(missing.getByRole("heading", { name: "This decision can't be found" }))
+		.toBeVisible();
+	await expect(missing.getByRole("link", { name: "Open in document" })).toHaveCount(0);
+});

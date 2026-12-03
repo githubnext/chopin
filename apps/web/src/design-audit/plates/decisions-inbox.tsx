@@ -13,13 +13,14 @@ import DecisionInboxPage from "../../decisions/inbox-page";
 import { AuditPlate, StateLabel } from "../frame";
 import {
 	historyFixtureCards,
+	historyFixtureDetail,
 	inboxFixtureCards,
 	inboxFixtureDetail,
 } from "./decisions-inbox-fixtures";
 import { auditChannel, auditProject, AuditSidebarProject } from "./document-fixtures";
 
 import type { ReactNode } from "react";
-import type { DecisionInboxCard } from "@chopin/protocol/decision-inbox";
+import type { DecisionHistoryCard, DecisionInboxCard } from "@chopin/protocol/decision-inbox";
 import type { DecisionInboxHost } from "../../decisions/inbox-context";
 import type { DecisionRoute } from "../../decisions/inbox-path";
 import type { SidebarMode } from "../../decisions/sidebar-mode";
@@ -85,7 +86,7 @@ function SwitchSpecimen(
 	);
 }
 
-/** Past decisions as a search reads them, its first page shown until Show more reads the rest. */
+/** Past decisions as the list reads them, its first page shown until Show more reads the rest. */
 function pastDecisions(
 	status: DecisionHistory["status"],
 	pages: number,
@@ -105,6 +106,7 @@ function Rows(
 	{
 		cards,
 		currentKey,
+		currentPastKey,
 		filter,
 		history,
 		onPages = noop,
@@ -115,6 +117,7 @@ function Rows(
 	}: {
 		cards: readonly DecisionInboxCard[];
 		currentKey?: string;
+		currentPastKey?: string;
 		/** The list's search field above it, holding `query`. */
 		filter?: (query: string) => void;
 		history?: DecisionHistory;
@@ -132,6 +135,7 @@ function Rows(
 				<DecisionRows
 					cards={cards}
 					currentKey={currentKey}
+					currentPastKey={currentPastKey}
 					history={history}
 					now={NOW}
 					onPages={onPages}
@@ -170,6 +174,7 @@ function InboxSpecimen(
 			cards,
 			documentChanged: noop,
 			dropRepositories: noop,
+			reads: 0,
 			reload: noop,
 			saved: card => setCards(current => current.filter(value => cardKey(value) !== cardKey(card))),
 			seen: noop,
@@ -204,6 +209,41 @@ function InboxSpecimen(
 	);
 }
 
+/** A past decision in the inbox, read from its fixture, or one whose read finds nothing. */
+function PastSpecimen(
+	{ card, label, missing = false }: { card: DecisionHistoryCard; label: string; missing?: boolean },
+) {
+	let host = useMemo<DecisionInboxHost>(() => ({
+		inbox: {
+			cards: CARDS,
+			documentChanged: noop,
+			dropRepositories: noop,
+			reads: 0,
+			reload: noop,
+			saved: noop,
+			seen: noop,
+			status: "ready",
+			unseen: () => false,
+		},
+		navigate: noop,
+		routes: {
+			answer: () => Promise.reject(new Error("a past decision is not answered")),
+			detail: async () => undefined,
+			past: async () => missing ? undefined : historyFixtureDetail(card, NOW),
+		},
+	}), [card, missing]);
+	return (
+		<div aria-label={label} className="design-audit-inbox-frame" role="group">
+			<DecisionInboxContext.Provider value={host}>
+				<DecisionInboxPage
+					route={{ channelId: card.channelId, cardId: card.id, past: true }}
+					self="olivia"
+				/>
+			</DecisionInboxContext.Provider>
+		</div>
+	);
+}
+
 export function DecisionsInboxPlate() {
 	let [mode, setMode] = useState<"projects" | "decisions">("decisions");
 	let [pages, setPages] = useState(1);
@@ -213,7 +253,7 @@ export function DecisionsInboxPlate() {
 	let current = CARDS[1]!;
 	return (
 		<AuditPlate
-			description="The sidebar's Projects and Decisions switch, the open decisions newest first under Today, Yesterday and Earlier (unseen, current, several questions, long titles, Show more, search, loading, error and empty), a search's past decisions under the open ones (answered with the answer chosen, discarded, expired, cancelled, searching, too long, failed), and the inbox's main view with the real Decision card."
+			description="The sidebar's Projects and Decisions switch, the open decisions newest first under Today, Yesterday and Earlier (unseen, current, several questions, long titles, Show more, search, loading, error and empty), the past decisions under them with nothing typed and as a search narrows them (answered with the answer chosen, discarded, expired, cancelled, current, loading, searching, too long, failed), and the inbox's main view with the real Decision card, open to answer or past to read."
 			item="decisions-inbox"
 			title="Decisions inbox"
 		>
@@ -268,6 +308,31 @@ export function DecisionsInboxPlate() {
 						<StateLabel>Empty</StateLabel>
 						<Rows cards={[]} />
 					</div>
+				</div>
+			</div>
+			<div className="design-audit-inbox-grid">
+				<div>
+					<StateLabel>Past decisions under the open ones, one on screen</StateLabel>
+					<Rows
+						cards={CARDS.slice(0, 2)}
+						currentPastKey={cardKey(PAST[0]!)}
+						history={pastDecisions("ready", 1, noop)}
+						total={2}
+					/>
+				</div>
+				<div className="design-audit-inbox-stack">
+					<div>
+						<StateLabel>Past decisions loading</StateLabel>
+						<Rows cards={CARDS.slice(0, 1)} history={pastDecisions("loading", 1, noop)} />
+					</div>
+					<div>
+						<StateLabel>Past decisions couldn't load</StateLabel>
+						<Rows cards={CARDS.slice(0, 1)} history={pastDecisions("error", 1, noop)} />
+					</div>
+				</div>
+				<div>
+					<StateLabel>No open decisions, past ones under them</StateLabel>
+					<Rows cards={[]} history={pastDecisions("ready", 1, noop)} />
 				</div>
 			</div>
 			<div className="design-audit-inbox-grid">
@@ -348,6 +413,30 @@ export function DecisionsInboxPlate() {
 				<div>
 					<StateLabel>Inbox, no open decisions</StateLabel>
 					<InboxSpecimen cards={[]} label="Inbox specimen, empty" />
+				</div>
+				<div>
+					<StateLabel>Inbox, a past decision answered</StateLabel>
+					<PastSpecimen card={PAST[0]!} label="Past decision, answered" />
+				</div>
+				<div>
+					<StateLabel>Inbox, a past decision with two questions</StateLabel>
+					<PastSpecimen card={PAST[1]!} label="Past decision, two questions" />
+				</div>
+				<div>
+					<StateLabel>Inbox, a past decision discarded</StateLabel>
+					<PastSpecimen card={PAST[2]!} label="Past decision, discarded" />
+				</div>
+				<div>
+					<StateLabel>Inbox, a past decision expired</StateLabel>
+					<PastSpecimen card={PAST[3]!} label="Past decision, expired" />
+				</div>
+				<div>
+					<StateLabel>Inbox, a past decision cancelled</StateLabel>
+					<PastSpecimen card={PAST[4]!} label="Past decision, cancelled" />
+				</div>
+				<div>
+					<StateLabel>Inbox, a past decision that can't be found</StateLabel>
+					<PastSpecimen card={PAST[5]!} label="Past decision, not found" missing />
 				</div>
 			</div>
 		</AuditPlate>

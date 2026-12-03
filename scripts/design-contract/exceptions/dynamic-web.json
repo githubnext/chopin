@@ -46,7 +46,7 @@
 				1
 			]
 		],
-		"sourceHash": "dea85911301524c3bbcf2217e54b068d5868dede6f3b6bcf968f5ae9feca6076"
+		"sourceHash": "0de6978eac2b72de23d7426439c7b0574e7701e2a7142197b9ec8c3eb7e53c33"
 	},
 	{
 		"file": "apps/web/src/account-menu.tsx",
@@ -186,7 +186,7 @@
 				1
 			]
 		],
-		"sourceHash": "3109ac007b38486da6805096241c409c8e17c6063cfa018a6f1f1cf31ac775db"
+		"sourceHash": "8a8963a7d2028eb97312648ed50976635f3b5374761e5f8685f275d3f2072e38"
 	},
 	{
 		"file": "apps/web/src/navigation-drawer.tsx",

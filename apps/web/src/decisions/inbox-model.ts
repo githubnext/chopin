@@ -261,6 +261,11 @@ export function historyQuery(query: string): string | undefined {
 	return trimmed;
 }
 
+/** What the past decisions ask for: every one, "", with no words typed, else the search as sent. */
+export function historyRequest(query: string): string | undefined {
+	return query.trim() ? historyQuery(query) : "";
+}
+
 /**
  * Past decisions to list under the open ones: each once, in the server's order, leaving out one
  * the open list holds, as a card reopened since the search read it is.

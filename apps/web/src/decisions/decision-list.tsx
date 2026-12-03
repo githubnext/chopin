@@ -1,7 +1,7 @@
 /**
- * The sidebar's Decisions mode: the switch between Projects and Decisions, the list's filter, and
- * the list itself, newest first under Today, Yesterday and Earlier. The Projects sidebar and
- * the phone documents sheet draw the same parts.
+ * The sidebar's Decisions mode: the switch between Projects and Decisions, the list's search, and
+ * the list itself, the open decisions newest first under Today, Yesterday and Earlier and the past
+ * ones under them. The Projects sidebar and the phone documents sheet draw the same parts.
  */
 
 import { useId, useRef } from "react";
@@ -11,7 +11,7 @@ import { CheckIcon, DecisionIcon, DocumentIcon, SearchIcon } from "@chopin/icons
 import { plainInlineText } from "@chopin/question/react";
 
 import { historyAge } from "../document-history";
-import { decisionInDocumentPath, decisionPath } from "./inbox-path";
+import { decisionPath, pastDecisionPath } from "./inbox-path";
 import {
 	cardKey,
 	dayGroups,
@@ -36,14 +36,17 @@ export type DecisionsPlacement = "sidebar" | "sheet";
 export type SidebarDecisions = {
 	/** Every open card, newest first: the switch counts these. */
 	cards: readonly DecisionInboxCard[];
-	/** The card the inbox shows. */
+	/** The open card the inbox shows. */
 	currentKey?: string;
-	/** Settled decisions the search finds, none of them open. */
+	/** The past decision the inbox shows. */
+	currentPastKey?: string;
+	/** Past decisions, every one or those the search finds, none of them open. */
 	history?: DecisionHistory;
 	onPages: (pages: number) => void;
 	onQuery: (query: string) => void;
 	onRetry: () => void;
-	onStep: (card: DecisionInboxCard) => void;
+	/** An arrow key moved to the row that opens this address. */
+	onStep: (path: string) => void;
 	pages: number;
 	query: string;
 	status: DecisionInboxStatus;
@@ -160,7 +163,8 @@ export function SidebarModePanel(
 
 /**
  * The list's own search, a field apart from the documents' search (⌘K), which narrows the open
- * decisions as it is typed and finds past ones too. Escape clears it.
+ * decisions and the past ones as it is typed, and finds past ones the list has not read yet.
+ * Escape clears it.
  */
 export function DecisionFilter(
 	{ onQuery, query }: { onQuery: (query: string) => void; query: string },
@@ -219,16 +223,20 @@ function pastLabel(card: DecisionHistoryCard, title: string): string {
 }
 
 /**
- * Past decisions a search found, under the open ones: each says how it closed, with the answer
- * chosen for an answered one, and opens in its document's Decisions view.
+ * Past decisions under the open ones, newest asked first, a page at a time: every one, or those a
+ * search found. Each says how it closed, with the answer chosen for an answered one, and opens in
+ * the inbox to read.
  */
 function PastRows(
-	{ follow, found, history, now }: {
+	{ current, follow, found, history, now, searching }: {
+		/** The past decision the inbox shows. */
+		current?: string;
 		follow: (channelId: string, path: string) => (event: MouseEvent<HTMLAnchorElement>) => void;
-		/** The past decisions to list: what the search found, narrowed by the query as typed. */
+		/** The past decisions to list, narrowed by the search as typed. */
 		found: readonly DecisionHistoryCard[];
 		history: DecisionHistory;
 		now: Date;
+		searching: boolean;
 	},
 ) {
 	let headingId = useId();
@@ -247,12 +255,12 @@ function PastRows(
 			)}
 			{history.status === "loading" && found.length === 0 && (
 				<p className="decision-rows-status" data-loading="" role="status">
-					Searching past decisions…
+					{searching ? "Searching past decisions…" : "Loading past decisions…"}
 				</p>
 			)}
 			{history.status === "error" && (
 				<div className="decision-rows-status" role="status">
-					<p>Couldn't search past decisions.</p>
+					<p>{searching ? "Couldn't search past decisions." : "Couldn't load past decisions."}</p>
 					<button className="project-sidebar-load-more" onClick={history.onRetry} type="button">
 						Try again
 					</button>
@@ -267,10 +275,11 @@ function PastRows(
 						let key = cardKey(card);
 						let title = plainInlineText(card.title);
 						let answered = card.status === "answered" && card.answer !== undefined;
-						let path = decisionInDocumentPath(card);
+						let path = pastDecisionPath(card);
 						return (
 							<li key={key}>
 								<a
+									aria-current={key === current ? "page" : undefined}
 									aria-label={pastLabel(card, title)}
 									className="decision-row"
 									data-decision-past={key}
@@ -321,14 +330,15 @@ function PastRows(
 }
 
 /**
- * The open decisions, newest first, and while searching the past decisions found under them.
- * Arrow keys move along the rows and show each open one in the inbox, as K and J do there; a row
- * opens its card on its own address, a past one in its document.
+ * The open decisions, newest first, and the past decisions under them, narrowed alike by the
+ * search. Arrow keys move along the rows and show each in the inbox, as K and J step through the
+ * open ones there; a row opens its card on its own address, a past one to read.
  */
 export function DecisionRows(
 	{
 		cards,
 		currentKey,
+		currentPastKey,
 		history,
 		id,
 		now = new Date(),
@@ -346,7 +356,8 @@ export function DecisionRows(
 		/** The rows to show: the list, filtered by the search. */
 		cards: readonly DecisionInboxCard[];
 		currentKey?: string;
-		/** Past decisions the search finds; without it a search narrows the open ones alone. */
+		currentPastKey?: string;
+		/** Past decisions, every one or those the search finds; without it the list is open alone. */
 		history?: DecisionHistory;
 		id?: string;
 		now?: Date;
@@ -357,8 +368,8 @@ export function DecisionRows(
 		onOpen?: (channelId: string, path: string) => void;
 		onPages: (pages: number) => void;
 		onRetry: () => void;
-		/** An arrow key moved to this row. */
-		onStep?: (card: DecisionInboxCard) => void;
+		/** An arrow key moved to the row that opens this address. */
+		onStep?: (path: string) => void;
 		pages: number;
 		placement?: DecisionsPlacement;
 		query: string;
@@ -395,19 +406,18 @@ export function DecisionRows(
 		event.preventDefault();
 		if (!next) return;
 		next.focus();
-		let card = cards.find(value => cardKey(value) === next.dataset.decisionRow);
-		if (card) onStep?.(card);
+		let path = next.getAttribute("href");
+		if (path) onStep?.(path);
 	};
 	let projects = projectCount(cards);
-	let searched = searching ? history : undefined;
-	let past = searched ? filterCards(searched.cards, query) : [];
+	let past = history ? filterCards(history.cards, query) : [];
 	let heading = searching && total > 0
 		? `${cards.length} of ${total} match`
 		: !searching && total > 0
 		? `${total} open in ${projects} ${projects === 1 ? "project" : "projects"}`
 		: undefined;
 	let nothing = searching && cards.length === 0 && past.length === 0
-		&& (searched ? searched.status === "ready" : total > 0);
+		&& (history ? history.status === "ready" : total > 0);
 	return (
 		<div
 			className="decision-rows"
@@ -434,7 +444,7 @@ export function DecisionRows(
 					</button>
 				</div>
 			)}
-			{status === "ready" && total === 0 && !searched && (
+			{status === "ready" && total === 0 && !searching && (
 				<div className="decision-rows-empty">
 					<p className="decision-rows-empty-title">No open decisions</p>
 					<p>Questions waiting on an answer in any of your projects appear here, newest first.</p>
@@ -495,7 +505,16 @@ export function DecisionRows(
 					Show {Math.min(INBOX_ROWS_PAGE, remaining)} more
 				</button>
 			)}
-			{searched && <PastRows follow={follow} found={past} history={searched} now={now} />}
+			{history && (
+				<PastRows
+					current={currentPastKey}
+					follow={follow}
+					found={past}
+					history={history}
+					now={now}
+					searching={searching}
+				/>
+			)}
 		</div>
 	);
 }

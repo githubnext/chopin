@@ -74,7 +74,7 @@ export type HostedRoute =
 	| { page: "repository"; owner: string; repository: string }
 	| { page: "machines" }
 	| { page: "ai-accounts" }
-	| { page: "decisions"; channelId?: string; cardId?: string }
+	| { page: "decisions"; channelId?: string; cardId?: string; past?: true }
 	| { page: "missing" };
 
 export type ChannelSource = Extract<DocumentRouteIdentitySource, { page: "channel" }>;

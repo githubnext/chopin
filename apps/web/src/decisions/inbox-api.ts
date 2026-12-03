@@ -6,6 +6,7 @@
 import { ApiError, response } from "../api";
 
 import type {
+	DecisionHistoryDetail,
 	DecisionHistoryPage,
 	DecisionInboxAnswer,
 	DecisionInboxAnswered,
@@ -48,15 +49,37 @@ export async function inboxCards(
 	return { cards, refused: [...refused], unavailable: [...unavailable] };
 }
 
-/** A page of the settled decisions holding every word of the query, after `cursor` if given. */
+/**
+ * A page of the settled decisions, after `cursor` if given: every one for an empty query, else
+ * those holding every word of it.
+ */
 export function historyPage(
 	query: string,
 	cursor?: string,
 	signal?: AbortSignal,
 ): Promise<DecisionHistoryPage> {
-	let params = new URLSearchParams({ q: query });
+	let params = new URLSearchParams();
+	if (query) params.set("q", query);
 	if (cursor) params.set("cursor", cursor);
-	return response(`/api/decisions/history?${params}`, { signal });
+	let search = params.toString();
+	return response(`/api/decisions/history${search ? `?${search}` : ""}`, { signal });
+}
+
+/** A settled card to read, or undefined once it is open again or not readable. */
+export async function pastDetail(
+	channelId: string,
+	cardId: string,
+	signal?: AbortSignal,
+): Promise<DecisionHistoryDetail | undefined> {
+	try {
+		return await response<DecisionHistoryDetail>(
+			`/api/decisions/history/${encodeURIComponent(channelId)}/${encodeURIComponent(cardId)}`,
+			{ signal },
+		);
+	} catch (error) {
+		if (error instanceof ApiError && error.status === 404) return undefined;
+		throw error;
+	}
 }
 
 /** One document's open cards, read again after the sidebar socket says they changed. */

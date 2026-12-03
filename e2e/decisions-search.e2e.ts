@@ -3,13 +3,18 @@ import { seedChildChannel } from "./database";
 import { content, expect, ready, roomPath, test } from "./room";
 
 import type { Page } from "@playwright/test";
-import type { DecisionHistoryCard, DecisionHistoryPage } from "../packages/protocol/decision-inbox";
+import type {
+	DecisionHistoryCard,
+	DecisionHistoryDetail,
+	DecisionHistoryPage,
+} from "../packages/protocol/decision-inbox";
 
 /**
- * The Decisions list's search in the real navigation: past decisions are asked for once typing
- * settles, listed under the open ones a page at a time, and each opens in its document. The
- * history route itself, its access rule and its pages, are the server's tests; here it answers
- * from fixtures.
+ * The Decisions list's search in the real navigation: past decisions are listed under the open
+ * ones, asked for again once typing settles, a page at a time, and each opens in the inbox to read
+ * and from there in its document; a link to a decision opens it in the document already open. The
+ * history routes themselves, their access rule and their pages, are the server's tests; here they
+ * answer from fixtures.
  */
 function past(room: string, id: string, overrides: Partial<DecisionHistoryCard> = {}) {
 	return {
@@ -31,12 +36,56 @@ function past(room: string, id: string, overrides: Partial<DecisionHistoryCard> 
 	} satisfies DecisionHistoryCard;
 }
 
-test("a search finds past decisions once typing settles, pages them, and opens one in its document", async ({ join, page, room }) => {
+/** A past decision as the inbox reads it to show: settled, by ana. */
+function detail(card: DecisionHistoryCard): DecisionHistoryDetail {
+	return {
+		card,
+		value: {
+			id: card.id,
+			...(card.status === "cancelled" ? {} : { status: "discarded" as const }),
+			by: "ana",
+			questions: [{
+				id: "q",
+				header: card.title,
+				prompt: card.prompt,
+				multiple: false,
+				options: [{ id: "o", label: "Option" }],
+			}],
+		},
+		meta: {
+			status: "discarded",
+			origin: card.origin,
+			resolver: "ana",
+			involved: ["ana"],
+			history: [],
+			optionOrigins: {},
+			refining: false,
+			hasProse: false,
+			proseOrphaned: false,
+		},
+	};
+}
+
+/** Answers each past decision's own read from what the list was given. */
+async function pastReads(page: Page, cards: () => DecisionHistoryCard[]) {
+	await page.route("**/api/decisions/history/*/*", async route => {
+		let [, cardId] = new URL(route.request().url()).pathname.split("/").slice(-2);
+		let found = cards().find(card => card.id === decodeURIComponent(cardId!));
+		await route.fulfill(
+			found ? { json: detail(found) } : { status: 404, json: { error: "decision not found" } },
+		);
+	});
+}
+
+test("past decisions are listed with nothing typed, a search asks again once typing settles and pages them, and one opens to read", async ({ join, page, room }) => {
 	let asked: URLSearchParams[] = [];
-	await page.route("**/api/decisions/history?*", async route => {
+	let shown: DecisionHistoryCard[] = [];
+	await page.route("**/api/decisions/history*", async route => {
 		let params = new URL(route.request().url()).searchParams;
 		asked.push(params);
-		let body: DecisionHistoryPage = params.get("cursor") === "next"
+		let body: DecisionHistoryPage = !params.get("q")
+			? { cards: [past(room, "older", { title: "Older" })], unavailable: [], refused: [] }
+			: params.get("cursor") === "next"
 			? { cards: [past(room, "cadence-2")], unavailable: [], refused: [] }
 			: {
 				cards: [
@@ -47,21 +96,27 @@ test("a search finds past decisions once typing settles, pages them, and opens o
 				unavailable: [],
 				refused: [],
 			};
+		shown.push(...body.cards);
 		await route.fulfill({ json: body });
 	});
+	await pastReads(page, () => shown);
 	page = await join("ana");
 	let sidebar = page.getByRole("complementary", { name: "Projects" });
 	await sidebar.getByRole("tablist", { name: "Show in sidebar" }).getByRole("tab", {
 		name: /^Decisions/,
 	}).click();
+	let rows = sidebar.locator("[data-decision-past]");
+	// With nothing typed, every past decision, under the open ones.
+	await expect(sidebar.getByRole("heading", { name: "Past decisions" })).toBeVisible();
+	await expect(rows).toHaveCount(1);
+	await expect(rows.first()).toContainText("Older");
+	expect(asked.map(params => params.get("q"))).toEqual([null]);
+
 	let search = sidebar.getByRole("searchbox", { name: "Search decisions" });
 	await search.pressSequentially("cadence");
-
-	let rows = sidebar.locator("[data-decision-past]");
-	await expect(sidebar.getByRole("heading", { name: "Past decisions" })).toBeVisible();
 	await expect(rows).toHaveCount(2);
-	// Asked once, for the words as they settled.
-	expect(asked.map(params => params.get("q"))).toEqual(["cadence"]);
+	// Asked once more, for the words as they settled.
+	expect(asked.map(params => params.get("q"))).toEqual([null, "cadence"]);
 	await expect(rows.first()).toHaveAccessibleName(
 		"Release cadence-1. Answered: Answer for cadence-1. score, Release plan",
 	);
@@ -72,14 +127,19 @@ test("a search finds past decisions once typing settles, pages them, and opens o
 	expect(asked.at(-1)?.get("cursor")).toBe("next");
 	await expect(sidebar.getByRole("button", { name: "Show more past decisions" })).toHaveCount(0);
 
-	// Cleared, the list is the open decisions alone again.
+	// Cleared, the list is every past decision again.
 	await search.press("Escape");
-	await expect(rows).toHaveCount(0);
-	await expect(sidebar.getByRole("heading", { name: "Past decisions" })).toHaveCount(0);
+	await expect(rows).toHaveCount(1);
+	await expect(rows.first()).toContainText("Older");
 
 	await search.fill("cadence");
 	await expect(rows).toHaveCount(2);
-	await rows.first().click();
+	await rows.nth(1).click();
+	await expect(page).toHaveURL(new RegExp(`/decisions/past/${room}/names$`));
+	let card = page.locator(`[data-past-card="${room}/names"]`);
+	await expect(card).toContainText("Discarded by @ana");
+	await expect(rows.nth(1)).toHaveAttribute("aria-current", "page");
+	await page.getByRole("link", { name: "Open in document" }).click();
 	await expect(page).toHaveURL(new RegExp(`${roomPath(room)}$`));
 	await expect(page.getByRole("button", { name: "Decisions", exact: true })).toHaveAttribute(
 		"aria-pressed",
@@ -101,8 +161,10 @@ async function searchDecisions(page: Page, query: string) {
 test("an over-long search says how past decisions are searched, and a failed one shows none it found before", async ({ join, page, room }) => {
 	let asked: string[] = [];
 	let fail = false;
-	await page.route("**/api/decisions/history?*", async route => {
-		asked.push(new URL(route.request().url()).searchParams.get("q")!);
+	await page.route("**/api/decisions/history*", async route => {
+		let q = new URL(route.request().url()).searchParams.get("q");
+		if (!q) return route.fulfill({ json: { cards: [], unavailable: [], refused: [] } });
+		asked.push(q);
 		if (fail) return route.fulfill({ status: 503, json: { error: "storage is unavailable" } });
 		await route.fulfill({
 			json: { cards: [past(room, "cadence-1")], unavailable: [], refused: [] },
@@ -135,36 +197,18 @@ test("an over-long search says how past decisions are searched, and a failed one
 });
 
 /**
- * The inbox's open list, empty, and its search finding one past decision, `card` of the room, whose
- * link is `path` as the request is answered. Routed before the page opens, so no open card the
- * list read first holds the card back from the search.
+ * Follows a link to the card in the document already open, as one in Chat or the document's prose
+ * is followed, and checks its card is the one the view shows.
  */
-async function searchFinds(page: Page, room: string, card: string, path: () => string) {
-	await page.route(url => url.pathname === "/api/decisions", async route => {
-		let channelId = new URL(route.request().url()).searchParams.get("channel");
-		await route.fulfill({
-			json: channelId
-				? { channelId, cards: [] }
-				: { cards: [], total: 0, unavailable: [], refused: [] },
-		});
-	});
-	await page.route("**/api/decisions/history?*", async route => {
-		await route.fulfill({
-			json: {
-				cards: [past(room, card, { path: path(), title: "Storage" })],
-				unavailable: [],
-				refused: [],
-			},
-		});
-	});
-}
-
-/** Opens the past decision the search finds, and checks its card is the one the view shows. */
-async function opensFromSearch(page: Page, card: string, path: string) {
-	await searchDecisions(page, "storage");
-	let row = sidebar(page).locator("[data-decision-past]");
-	await expect(row).toHaveCount(1);
-	await row.click();
+async function opensByLink(page: Page, card: string, path: string) {
+	await page.locator(".navigation-shell").evaluate((shell, href) => {
+		let link = document.createElement("a");
+		link.href = href;
+		link.textContent = "Link to the decision";
+		link.dataset.decisionLink = "";
+		shell.append(link);
+	}, `${path}?decision=${card}`);
+	await page.locator("[data-decision-link]").click();
 	let target = page.locator(
 		`[data-document-view="decisions"] [data-plan-sidecar-questionnaire="${card}"]`,
 	);
@@ -172,10 +216,9 @@ async function opensFromSearch(page: Page, card: string, path: string) {
 	await expect(page).toHaveURL(new RegExp(`${path}$`));
 }
 
-test("a past decision opens in the document already open after its address was canonicalized", async ({ baseURL, join, page, room, seed }) => {
+test("a link to a decision opens it in the document already open after its address was canonicalized", async ({ baseURL, join, page, room, seed }) => {
 	let fixture = deckSeed({ before: "Before the decision." }, 1);
 	await seed(fixture.source, fixture.state);
-	await searchFinds(page, room, fixture.ids[0]!, () => roomPath(room));
 	page = await join("ana");
 	// From a page that holds no document, to the document by its id, as the landing page goes to the
 	// last document: it opens at /channels/<id>, which the page then rewrites to its own address.
@@ -189,7 +232,7 @@ test("a past decision opens in the document already open after its address was c
 	}, `/channels/${room}`);
 	await ready(page);
 	await expect(page).toHaveURL(new RegExp(`${roomPath(room)}$`));
-	await opensFromSearch(page, fixture.ids[0]!, roomPath(room));
+	await opensByLink(page, fixture.ids[0]!, roomPath(room));
 });
 
 /** Renames the open document by its title, and answers the address it moves to. */
@@ -208,19 +251,17 @@ async function rename(page: Page, name: string): Promise<string> {
 	return new URL(page.url()).pathname;
 }
 
-test("a past decision opens in the document already open after a rename", async ({ join, page, room, seed }) => {
+test("a link to a decision opens it in the document already open after a rename", async ({ join, page, room, seed }) => {
 	let fixture = deckSeed({ before: "# Original title\n\nBefore the decision." }, 1);
 	await seed(fixture.source, fixture.state);
-	await searchFinds(page, room, fixture.ids[0]!, () => new URL(page.url()).pathname);
 	page = await join("ana");
 	let renamed = await rename(page, `Renamed ${room.slice(0, 8)}`);
-	await opensFromSearch(page, fixture.ids[0]!, renamed);
+	await opensByLink(page, fixture.ids[0]!, renamed);
 });
 
-test("a past decision opens in the document opened at a historical address", async ({ join, page, room, seed }) => {
+test("a link to a decision opens it in the document opened at a historical address", async ({ join, page, room, seed }) => {
 	let fixture = deckSeed({ before: "# Original title\n\nBefore the decision." }, 1);
 	await seed(fixture.source, fixture.state);
-	await searchFinds(page, room, fixture.ids[0]!, () => new URL(page.url()).pathname);
 	page = await join("ana");
 	let original = new URL(page.url()).pathname;
 	let renamed = await rename(page, `Moved ${room.slice(0, 8)}`);
@@ -228,10 +269,10 @@ test("a past decision opens in the document opened at a historical address", asy
 	await page.goto(original);
 	await ready(page);
 	await expect(page).toHaveURL(new RegExp(`${renamed}$`));
-	await opensFromSearch(page, fixture.ids[0]!, renamed);
+	await opensByLink(page, fixture.ids[0]!, renamed);
 });
 
-test("a past decision opens in a document after its child, opened first, is closed", async ({ baseURL, join, page, room, seed }) => {
+test("a link to a decision opens it in a document after its child, opened first, is closed", async ({ baseURL, join, page, room, seed }) => {
 	let fixture = deckSeed({ before: "Before the decision." }, 1);
 	await seed(fixture.source, fixture.state);
 	let child = await seedChildChannel(
@@ -241,30 +282,32 @@ test("a past decision opens in a document after its child, opened first, is clos
 		"Child notes",
 		"Child prose.\n",
 	);
-	await searchFinds(page, room, fixture.ids[0]!, () => roomPath(room));
 	page = await join("ana");
 	await page.goto(child.path);
 	await expect(page).toHaveURL(new RegExp(`${child.path}$`));
-	await page.getByRole("button", { name: `Back to Test ${room.slice(0, 8)}` }).first().click();
+	let back = page.getByRole("button", { name: `Back to Test ${room.slice(0, 8)}` });
+	await back.first().click();
 	await expect(page).toHaveURL(new RegExp(`${roomPath(room)}$`));
-	await opensFromSearch(page, fixture.ids[0]!, roomPath(room));
+	// Once the child has gone: the link is followed in the document, not during its leaving.
+	await expect(back).toHaveCount(0);
+	await opensByLink(page, fixture.ids[0]!, roomPath(room));
 });
 
-test("a cancelled past decision opens its document saying its card is no longer there", async ({ join, page, room }) => {
-	await page.route("**/api/decisions/history?*", async route => {
-		await route.fulfill({
-			json: {
-				cards: [past(room, "withdrawn", { status: "cancelled", answer: undefined })],
-				unavailable: [],
-				refused: [],
-			},
-		});
+test("a cancelled past decision reads who cancelled it, and its document says its card is no longer there", async ({ join, page, room }) => {
+	let withdrawn = past(room, "withdrawn", { status: "cancelled", answer: undefined });
+	await page.route("**/api/decisions/history*", async route => {
+		await route.fulfill({ json: { cards: [withdrawn], unavailable: [], refused: [] } });
 	});
+	await pastReads(page, () => [withdrawn]);
 	page = await join("ana");
 	await searchDecisions(page, "withdrawn");
 	let row = sidebar(page).locator("[data-decision-past]");
 	await expect(row).toContainText("Cancelled");
 	await row.click();
+	let card = page.locator(`[data-past-card="${room}/withdrawn"]`);
+	await expect(card).toContainText("How should we handle withdrawn?");
+	await expect(card).toContainText("Cancelled by @ana");
+	await page.getByRole("link", { name: "Open in document" }).click();
 	await expect(page.locator('[data-document-view="decisions"]').getByRole("alert")).toContainText(
 		"That decision isn't in this document any more",
 	);

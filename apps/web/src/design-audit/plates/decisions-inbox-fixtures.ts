@@ -1,13 +1,14 @@
 /**
  * Dev-only: open decision cards for the design audit's Decisions inbox specimens, in the inbox's
  * wire shapes (`@chopin/protocol/decision-inbox`), with the definition and shared draft each card
- * renders from.
+ * renders from, and past ones with the card each shows settled.
  */
 
 import { create } from "@chopin/question";
 
 import type {
 	DecisionHistoryCard,
+	DecisionHistoryDetail,
 	DecisionInboxCard,
 	DecisionInboxDetail,
 } from "@chopin/protocol/decision-inbox";
@@ -288,6 +289,8 @@ type Past = {
 	document: string;
 	header: string;
 	status: DecisionHistoryCard["status"];
+	/** What was asked, the answer among them for an answered one. */
+	options: string[];
 	answer?: string;
 	minutes: number;
 	questions?: number;
@@ -300,6 +303,11 @@ const PAST: Past[] = [
 		document: "Decisions sidebar",
 		header: "Sidebar density",
 		status: "answered",
+		options: [
+			"Compact rows, comfortable section spacing",
+			"Compact everywhere",
+			"Comfortable everywhere",
+		],
 		answer: "Compact rows, comfortable section spacing",
 		minutes: 60 * 24 * 2,
 	},
@@ -309,6 +317,7 @@ const PAST: Past[] = [
 		document: "Phone documents sheet",
 		header: "Card density on phones",
 		status: "answered",
+		options: ["Compact", "Comfortable"],
 		answer: "Comfortable",
 		minutes: 60 * 24 * 5,
 		questions: 2,
@@ -319,6 +328,7 @@ const PAST: Past[] = [
 		document: "Count tokens",
 		header: "Table density",
 		status: "discarded",
+		options: ["Compact", "Regular"],
 		minutes: 60 * 24 * 9,
 	},
 	{
@@ -327,6 +337,7 @@ const PAST: Past[] = [
 		document: "Chart tokens",
 		header: "Chart label density",
 		status: "expired",
+		options: ["Every other tick", "Every tick"],
 		minutes: 60 * 24 * 12,
 	},
 	{
@@ -335,6 +346,7 @@ const PAST: Past[] = [
 		document: "Machine resources",
 		header: "Machine list density",
 		status: "cancelled",
+		options: ["Compact", "Comfortable"],
 		minutes: 60 * 24 * 20,
 	},
 	{
@@ -343,6 +355,7 @@ const PAST: Past[] = [
 		document: "Account menu",
 		header: "Menu density",
 		status: "answered",
+		options: ["Match the sidebar", "Roomier than the sidebar"],
 		answer: "Match the sidebar",
 		minutes: 60 * 24 * 31,
 	},
@@ -366,4 +379,64 @@ export function historyFixtureCards(now: Date): DecisionHistoryCard[] {
 		askedAt: new Date(now.getTime() - past.minutes * 60_000).toISOString(),
 		origin: "planner",
 	}));
+}
+
+/** A past card's second question, for the one that asked two. */
+const ROW_HEIGHT = {
+	header: "Row height",
+	prompt: "How tall is a row on a phone?",
+	options: ["44px", "52px"],
+	answer: "44px",
+};
+
+const SHOWN_SETTLED = { answered: "decided", discarded: "discarded", expired: "expired" } as const;
+
+/** Everything the inbox shows of one past fixture card: settled by olivia a day after it was asked. */
+export function historyFixtureDetail(card: DecisionHistoryCard, now: Date): DecisionHistoryDetail {
+	let past = PAST.find(value => value.id === card.id) ?? PAST[0]!;
+	let asked = [
+		{ header: past.header, prompt: card.prompt, options: past.options, answer: past.answer },
+		ROW_HEIGHT,
+	].slice(0, card.questions);
+	let at = Math.floor((now.getTime() - (past.minutes - 60 * 24) * 60_000) / 1_000);
+	let answered = card.status === "answered";
+	let status = card.status === "cancelled" ? undefined : SHOWN_SETTLED[card.status];
+	let resolver = card.status === "expired" ? undefined : "olivia";
+	return {
+		card,
+		value: {
+			id: card.id,
+			...(status ? { status } : {}),
+			...(resolver ? { by: resolver, at: new Date(at * 1_000).toISOString() } : {}),
+			questions: asked.map((question, index) => {
+				let chosen = question.answer ? question.options.indexOf(question.answer) : -1;
+				return {
+					id: `q${index}`,
+					header: question.header,
+					prompt: question.prompt,
+					multiple: false,
+					options: question.options.map((label, option) => ({ id: `q${index}o${option}`, label })),
+					...(answered && question.answer
+						? { answer: question.answer, choices: [`q${index}o${chosen}`] }
+						: {}),
+				};
+			}),
+		},
+		meta: {
+			status: card.status === "answered"
+				? "decided"
+				: card.status === "cancelled"
+				? "discarded"
+				: card.status,
+			origin: card.origin,
+			...(answered ? { owner: "olivia", decidedAt: at } : {}),
+			...(resolver ? { resolver } : {}),
+			involved: resolver ? [resolver] : [],
+			history: [],
+			optionOrigins: {},
+			refining: false,
+			hasProse: false,
+			proseOrphaned: false,
+		},
+	};
 }

@@ -49,7 +49,7 @@ import {
 } from "./project-sidebar-chrome";
 import { clearRepositoryCache } from "./repository-cache";
 import { DecisionInboxContext } from "./decisions/inbox-context";
-import { cardKey, decisionPath } from "./decisions/inbox-path";
+import { cardKey } from "./decisions/inbox-path";
 import { readSidebarMode, writeSidebarMode } from "./decisions/sidebar-mode";
 import { NavigationError } from "./navigation-error";
 import { unreached } from "./navigation-failure";
@@ -70,7 +70,6 @@ import type {
 import type { DocumentMetadata } from "./document-actions";
 import type { DocumentRouteIdentity } from "./document-route-swap";
 import type { ShortcutActions } from "./global-shortcuts";
-import type { DecisionInboxCard } from "@chopin/protocol/decision-inbox";
 import type { SidebarDecisions } from "./decisions/decision-list";
 import type { SidebarMode } from "./decisions/sidebar-mode";
 import type { DecisionHistory } from "./decisions/use-decision-history";
@@ -998,7 +997,10 @@ export function NavigationShell(
 	// What the Projects sidebar and the phone documents sheet both read and do.
 	let decisions: SidebarDecisions = {
 		cards: inbox?.cards ?? [],
-		currentKey: route.page === "decisions" && route.channelId && route.cardId
+		currentKey: route.page === "decisions" && !route.past && route.channelId && route.cardId
+			? cardKey({ channelId: route.channelId, id: route.cardId })
+			: undefined,
+		currentPastKey: route.page === "decisions" && route.past && route.channelId && route.cardId
 			? cardKey({ channelId: route.channelId, id: route.cardId })
 			: undefined,
 		history: decisionHistory,
@@ -1010,8 +1012,7 @@ export function NavigationShell(
 		onRetry: () => inbox?.reload(),
 		// Along the list from the inbox, each card takes the one before it in history; from anywhere
 		// else the first step is a page of its own, so Back returns there.
-		onStep: (card: DecisionInboxCard) =>
-			navigate(decisionPath(card), { replace: route.page === "decisions" }),
+		onStep: path => navigate(path, { replace: route.page === "decisions" }),
 		pages: decisionPages,
 		query: decisionQuery,
 		status: inbox?.status ?? "loading",
@@ -1154,7 +1155,7 @@ export function NavigationShell(
 							onHistory={setDecisionHistory}
 							onInbox={setInbox}
 							query={decisionQuery}
-							searching={sidebarMode === "decisions" && catalogueMode === "active"}
+							shown={sidebarMode === "decisions" && catalogueMode === "active"}
 						/>
 					</SidebarFeatureBoundary>
 				)}
