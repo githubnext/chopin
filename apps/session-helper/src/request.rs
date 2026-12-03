@@ -48,9 +48,18 @@ pub enum Response {
 	Attached { ok: bool, compartment: u32 },
 	Joined { ok: bool, sid: String },
 	Swept { ok: bool, removed: Vec<String> },
-	Status { ok: bool, version: &'static str, records: usize },
+	Status { ok: bool, version: &'static str, records: usize, ended: Vec<Ended> },
 	Done { ok: bool },
 	Refused { ok: bool, code: &'static str, message: String },
+}
+
+/// A launch the helper found must end, and why, as `status` lists them: the connector ends it and
+/// says why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Ended {
+	#[serde(rename = "agentUserName")]
+	pub agent: String,
+	pub reason: String,
 }
 
 impl Response {

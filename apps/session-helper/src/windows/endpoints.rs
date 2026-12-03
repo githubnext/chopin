@@ -317,3 +317,55 @@ pub fn enforce_service(service: &str, agents: &[Agent]) -> Result<Vec<String>, S
 	let pid = service_pid(service).ok_or_else(|| format!("{service} isn't running"))?;
 	edit_ports(pid, |_| true, &denied_on(agents, None), &known)
 }
+
+#[repr(C)]
+#[derive(Default)]
+struct ServerSession {
+	session_id: u32,
+	process_id: u32,
+}
+
+/// The process that serves the ALPC port `port` is connected to, if it is a client's port.
+fn server_of(port: HANDLE) -> Option<u32> {
+	windows::core::link!("ntdll.dll" "system" fn NtAlpcQueryInformation(port: HANDLE, class: i32, information: *mut core::ffi::c_void, length: u32, returned: *mut u32) -> windows::Win32::Foundation::NTSTATUS);
+	// AlpcServerSessionInformation: the session and process of the port's server (Windows 10 19H2 on).
+	const ALPC_SERVER_SESSION_INFORMATION: i32 = 12;
+	let mut server = ServerSession::default();
+	let status = unsafe {
+		NtAlpcQueryInformation(
+			port,
+			ALPC_SERVER_SESSION_INFORMATION,
+			(&mut server as *mut ServerSession).cast(),
+			size_of::<ServerSession>() as u32,
+			std::ptr::null_mut(),
+		)
+	};
+	(status.0 >= 0 && server.process_id != 0).then_some(server.process_id)
+}
+
+/// Whether a process of interactive session `session` holds a connection to an ALPC port of
+/// process `server`: one it made to the DNS Client in the moment after its restart, before its
+/// ports denied the session's account again, which stays open for that process's life.
+pub fn connected_to(session: u32, server: u32) -> bool {
+	for (pid, _) in interactive_processes().into_iter().filter(|(_, s)| *s == session) {
+		let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_DUP_HANDLE, false, pid) }) else {
+			continue;
+		};
+		let process = Owned(process);
+		for (value, type_index) in handles(process.0) {
+			if ALPC_TYPE.get().is_some_and(|alpc| *alpc != type_index) {
+				continue;
+			}
+			let Some(handle) = duplicate(process.0, value, None) else { continue };
+			if ALPC_TYPE.get().is_none()
+				&& object_text(handle.0, OBJECT_TYPE_INFORMATION).as_deref() != Some("ALPC Port")
+			{
+				continue;
+			}
+			if server_of(handle.0) == Some(server) {
+				return true;
+			}
+		}
+	}
+	false
+}

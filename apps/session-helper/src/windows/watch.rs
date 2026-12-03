@@ -10,10 +10,28 @@ use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE};
 
-use super::endpoints::{enforce, enforce_service, enforce_ui, interactive_processes, service_pid};
+use super::endpoints::{connected_to, enforce, enforce_service, enforce_ui, interactive_processes, service_pid};
 use super::store::RegistryStore;
 use crate::endpoints::{Agent, DNS_PORT, DNS_SERVICE};
-use crate::helper::{agents_of, Store};
+use crate::helper::{agents_of, Record, Store};
+
+/// Why a launch that reached the DNS Client in the moment after its restart must end.
+pub const DNS_RESTART: &str =
+	"The machine's DNS service restarted while this launch was starting a lookup, which then stayed open to it, so chopin ended the launch.";
+
+/// Notes, for each launch with a process connected to the DNS Client's new process `dns`, that it
+/// must end: such a connection was made before the ports denied it again, and lasts while that
+/// process does. The connector ends it, saying why (see `crate::request::Ended`).
+fn end_connected(agents: &[Agent], dns: u32) {
+	for agent in agents.iter().filter(|agent| connected_to(agent.session, dns)) {
+		if let Some(record) =
+			RegistryStore.records().into_iter().find(|r| !r.deleting && r.sid.as_deref() == Some(agent.sid.as_str()))
+		{
+			RegistryStore.save(&Record { ended: Some(DNS_RESTART.into()), ..record });
+			eprintln!("{}: {DNS_RESTART}", agent.sid);
+		}
+	}
+}
 
 fn attached() -> Vec<Agent> {
 	agents_of(RegistryStore.records())
@@ -78,6 +96,9 @@ fn watch_dns() {
 						"The DNS Client restarted; its ports deny the launches again ({} ms after it ended).",
 						started.elapsed().as_millis()
 					);
+					if let Some(now) = service_pid(DNS_SERVICE) {
+						end_connected(&agents, now);
+					}
 					break;
 				}
 			}
