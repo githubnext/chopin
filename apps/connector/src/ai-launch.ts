@@ -1,5 +1,6 @@
 import { errorCode, NoAiAccount, type RunAiLaunch, UNANSWERED } from "./machine";
 import { renewalDelay, retryDelay } from "./reconnect";
+import { ACCESS_ENDED, NO_AI_ACCOUNT, type Told, withdrawn } from "./told-chopin";
 
 /**
  * The most a run's AI launch is renewed before its deadline: Chopin hands a run a launch for some
@@ -21,14 +22,6 @@ export const AI_REPLACED_MS = 2 * 60_000;
 
 /** Chopin's refusals of a run's launch that no later asking can change: the run itself is over. */
 const FINAL = new Set(["launch-ended", "run-unknown", "credential-invalid"]);
-
-/** Said when Chopin stopped giving a run a provider its agent started with. */
-function withdrawn(providers: string[]) {
-	return `Chopin no longer gives this run ${
-		providers.join(" and ")
-	}, which its agent started with, `
-		+ "so it stopped. Connect the account again, then start it again.";
-}
 
 export type KeptAiLaunch = {
 	/** The launch the run holds now. */
@@ -62,7 +55,7 @@ export function keepAiLaunch(options: {
 	renew: (signal: AbortSignal) => Promise<RunAiLaunch | undefined>;
 	end: (launch: string) => Promise<void>;
 	replaced: (next: RunAiLaunch) => void;
-	lost: (reason: string) => void;
+	lost: (reason: Told) => void;
 	now?: () => number;
 	renewBeforeMs?: number;
 	retryMs?: number;
@@ -113,7 +106,7 @@ export function keepAiLaunch(options: {
 		wait(renewalDelay(left - Math.min(renewBefore, left / 2), floor));
 	};
 	/** Why the run can't go on past the launch it holds, while every renewal since says so. */
-	let doomed: string | undefined;
+	let doomed: Told | undefined;
 	let deadline: ReturnType<typeof setTimeout> | undefined;
 	let again = () => wait(retryDelay(Math.min(retryMs * 2 ** failures++, retryMax)));
 	/**
@@ -121,7 +114,7 @@ export function keepAiLaunch(options: {
 	 * slowly, as the person may connect the account again, and the run ends once the launch it holds
 	 * expires unless a renewal gave everything back by then.
 	 */
-	let loseAtDeadline = (reason: string) => {
+	let loseAtDeadline = (reason: Told) => {
 		doomed = reason;
 		if (!deadline) {
 			deadline = setTimeout(() => {
@@ -144,13 +137,13 @@ export function keepAiLaunch(options: {
 			if (error instanceof NoAiAccount) {
 				// Chopin couldn't finish checking the accounts: that passes, so it is asked again.
 				if (error.unchecked) again();
-				else loseAtDeadline(error.message);
+				else loseAtDeadline(NO_AI_ACCOUNT);
 				return;
 			}
 			let code = errorCode(error);
 			if (code && FINAL.has(code)) {
 				stopped = true;
-				options.lost("Chopin ended this run's access to its AI models.");
+				options.lost(ACCESS_ENDED);
 				return;
 			}
 			again();

@@ -16,6 +16,7 @@ import { type Sandbox, spawnIn } from "./sandbox";
 import { withoutGitHub } from "./github-token";
 import { managedEnvironment } from "./ai-agent";
 import { VERSION } from "./version";
+import { timedOut } from "./told-chopin";
 
 /** How long a stopped agent's process group has to exit before it is killed. */
 const AGENT_STOP = { ...PROCESSES, graceMs: 1000 };
@@ -107,18 +108,6 @@ function agentFailure(error: unknown, now: number): unknown {
 			? { status }
 			: {},
 	});
-}
-
-/** The words for an agent stopped after `ms`, which Chopin shows as they are. */
-export function timedOut(ms: number): string {
-	let minutes = Math.round(ms / 60_000);
-	let hours = minutes / 60;
-	let span = minutes < 1
-		? "less than a minute"
-		: Number.isInteger(hours)
-		? `${hours} ${hours === 1 ? "hour" : "hours"}`
-		: `${minutes} ${minutes === 1 ? "minute" : "minutes"}`;
-	return `Its agent ran for ${span}, so chopin stopped it.`;
 }
 
 /** A coding agent as it names itself in its ACP initialize answer. */

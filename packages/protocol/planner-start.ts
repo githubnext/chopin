@@ -43,7 +43,7 @@ const SIGNALS = new Set([
 
 /** `how` a backend ended, where it is one Chopin shows: `exit <0–255>` or `signal <name>`. */
 export function checkedHow(how: string): string | undefined {
-	let exit = /^exit (\d{1,3})$/.exec(how);
+	let exit = /^exit (0|[1-9]\d{0,2})$/.exec(how);
 	if (exit) return Number(exit[1]) <= 255 ? how : undefined;
 	let signal = /^signal (SIG[A-Z0-9]{2,8})$/.exec(how);
 	return signal && SIGNALS.has(signal[1]!) ? how : undefined;

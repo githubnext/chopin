@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { NO_AI_ACCOUNT_RUN } from "@chopin/protocol/ai-credentials";
 import { keepAiLaunch, type KeptAiLaunch } from "./ai-launch";
 import { ConnectorError } from "./mcp";
 import { NoAiAccount, type RunAiLaunch } from "./machine";
@@ -134,7 +135,8 @@ test("losing an AI account, or a provider the agent started with, ends the run o
 	// The launch held still serves the agent until its deadline.
 	expect(log.lost).toEqual([]);
 	await Bun.sleep(150);
-	expect(log.lost).toEqual(["chopin needs an AI account to run this."]);
+	// In Chopin's own words, whatever the refusal said.
+	expect(log.lost).toEqual([NO_AI_ACCOUNT_RUN]);
 
 	let gone = keeper(async asked => ({
 		...launch(asked, 10_000, ["openai"]),

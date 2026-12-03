@@ -6,12 +6,32 @@ import type { Chat } from "@chopin/protocol";
 import { ConnectorError, remote } from "./mcp";
 import { ConnectorStopped, failureKind, redacted } from "./connection";
 import { errorCode } from "./machine";
-import { backoff, delay, forgottenMessage, RUN_GRACE_MS, runReports } from "./reconnect";
+import { backoff, delay, RUN_GRACE_MS, runReports } from "./reconnect";
+import {
+	ACCESS_ENDED,
+	AI_ACCOUNT_UNCHECKED,
+	AI_REFUSED,
+	AI_UNAVAILABLE,
+	BUILD_FAILED,
+	endedBy,
+	forgottenMessage,
+	githubRefusal,
+	NO_AI_ACCOUNT,
+	NO_RESULT,
+	outOfReach,
+	RESTARTED,
+	STOPPED,
+	STOPPED_IN_CHOPIN,
+	timedOut,
+	type Told,
+	WORK_FAILED,
+} from "./told-chopin";
 import { guestRepositoryPath } from "./nvx";
 import type { RunWorktrees } from "./implementation";
 import {
 	gitCredentials,
 	githubEnvironment,
+	GitHubLapsed,
 	GitHubRefused,
 	type GitHubToken,
 	githubToken,
@@ -24,8 +44,9 @@ import { type AiRelay, type RelayedLaunch, startAiRelay } from "./ai-relay";
 import { keepAiLaunch, type KeptAiLaunch } from "./ai-launch";
 import { agentAiEnvironment, managedEnvironment } from "./ai-agent";
 import { type McpTokenFile, mcpTokenFile } from "./mcp-token";
-import { AgentFailed, AgentTimedOut, runAgent, timedOut } from "./acp";
+import { AgentFailed, AgentTimedOut, runAgent } from "./acp";
 import {
+	type ClassifiedReason,
 	type FailureFacts,
 	type FailureKind,
 	failureReason,
@@ -137,18 +158,6 @@ const AI_END_MS = 10_000;
  * ends its turn, a person stops it, or it can no longer reach Chopin.
  */
 export const INVESTIGATION_LIMIT_MS = 60 * 60 * 1000;
-export const STOPPED = "Stopped from the connector terminal.";
-/** An investigation whose agent finished its turn without submitting its result. */
-export const NO_RESULT = "The local agent finished without submitting an investigation result.";
-/** What Chopin is told of a build that failed on this machine, whose terminal says why. */
-export const BUILD_FAILED = "Local implementation failed. Inspect the connector terminal.";
-/** What Chopin is told of an investigation or prototype that failed on this machine. */
-export const WORK_FAILED = "Local work failed. Inspect the connector terminal.";
-/** Chopin couldn't give the run its AI models for now. */
-export const AI_UNAVAILABLE =
-	"Chopin couldn't give this run its AI models now. Start it again in a moment.";
-/** What Chopin is told of a run it gave no AI models for any other reason, which it knows. */
-export const AI_REFUSED = "Chopin couldn't give this run its AI models, so it didn't start.";
 /** The longest an agent's own words for a failed turn are shown and kept. */
 const AGENT_WORDS_MAX = 500;
 
@@ -172,13 +181,6 @@ const RETRY_SAID_MS = 10_000;
 function refusalMessage(error: unknown): string | undefined {
 	let message = error instanceof Error ? error.message.replace(/^[a-z][a-z0-9-]*:\s*/, "") : "";
 	return message.trim() || undefined;
-}
-
-function minutes(ms: number) {
-	let value = Math.round(ms / 60_000);
-	return value >= 1
-		? `${value} minute${value === 1 ? "" : "s"}`
-		: `${Math.round(ms / 1000)} seconds`;
 }
 
 export async function runWork(
@@ -238,11 +240,11 @@ export async function runWork(
 	let toolKinds = new Map<string, string>();
 	let pendingPermissions = 0;
 	/** Why the connector stopped the agent itself, when Chopin ended the run or stayed out of reach. */
-	let ended: string | undefined;
+	let ended: Told | undefined;
 	/** Chopin forgot this connection, so the connector must stop once the run has reported. */
 	let forgotten = false;
-	/** A person stopped the build in Chopin, which says who: a stop, not a failure. */
-	let stoppedInChopin = false;
+	/** A person stopped the build in Chopin, which says who in its own words: a stop, not a failure. */
+	let stoppedInChopin: string | undefined;
 	/**
 	 * Chopin answered that this rebuild's report landed: it stopped the build, which is done, and its
 	 * agent is only finishing its turn.
@@ -270,7 +272,7 @@ export async function runWork(
 			forgotten = reason === "forgotten";
 			ended ??= forgotten
 				? forgottenMessage()
-				: `Chopin was out of reach for ${minutes(options.graceMs ?? RUN_GRACE_MS)}.`;
+				: outOfReach(options.graceMs ?? RUN_GRACE_MS);
 			abort.abort();
 		},
 	});
@@ -323,13 +325,13 @@ export async function runWork(
 				}
 				let code = errorCode(error);
 				if (code === "build-stopped" && ended === undefined) {
-					stoppedInChopin = true;
-					ended = refusalMessage(error) ?? "Stopped in Chopin.";
+					stoppedInChopin = refusalMessage(error) ?? STOPPED_IN_CHOPIN;
+					ended = STOPPED_IN_CHOPIN;
 				}
 				// A build claimed before Chopin restarted is one it no longer knows.
 				ended ??= code === "server-restarted"
-					? "Chopin restarted, so it ended this run."
-					: `Chopin ended this run (${code ?? "refused"}).`;
+					? RESTARTED
+					: endedBy(code ?? "refused");
 				abort.abort();
 				return;
 			}
@@ -371,7 +373,8 @@ export async function runWork(
 		);
 	// A token that lapsed without a renewal stops the agent, which could no longer push.
 	let lapsed = () => {
-		ended ??= (github?.expired.reason as Error | undefined)?.message;
+		let reason: unknown = github?.expired.reason;
+		if (reason instanceof GitHubLapsed) ended ??= reason.told;
 		abort.abort();
 	};
 	/**
@@ -382,7 +385,7 @@ export async function runWork(
 	 * stops the run with `reason`. Once the run has given up its credentials (`beat` aborts), Chopin
 	 * is asked nothing more.
 	 */
-	let aiEnded = (reason: string) => {
+	let aiEnded = (reason: Told) => {
 		launchEnded ??= (async () => {
 			if (rebuild && !landed && !beat.aborted) {
 				let answer = await reports.attempt(
@@ -391,8 +394,8 @@ export async function runWork(
 					beat,
 				).catch(error => {
 					if (errorCode(error) === "build-stopped" && ended === undefined) {
-						stoppedInChopin = true;
-						ended = refusalMessage(error) ?? "Stopped in Chopin.";
+						stoppedInChopin = refusalMessage(error) ?? STOPPED_IN_CHOPIN;
+						ended = STOPPED_IN_CHOPIN;
 					}
 					return undefined;
 				});
@@ -538,7 +541,7 @@ export async function runWork(
 			relayed = relay.open(
 				launched.launch,
 				launched.providers,
-				() => aiEnded("Chopin ended this run's access to its AI models."),
+				() => aiEnded(ACCESS_ENDED),
 				launched.expiresAt,
 			);
 			let open = relayed;
@@ -781,10 +784,10 @@ export async function runWork(
 		// An agent stopped at its time limit says so wherever the run's end shows: here, in its
 		// journal and in Chopin, never as an unexplained failure.
 		let late = error instanceof AgentTimedOut
-			|| limit !== undefined && error instanceof Error && error.message === timedOut(limit);
-		// Chopin gave no GitHub token, or no AI account to run on, and its reason says what fixes it.
-		let refused = error instanceof GitHubRefused || error instanceof NoAiAccount
-			|| error instanceof AiLaunchFailed;
+			? error.limitMs
+			: limit !== undefined && error instanceof Error && error.message === timedOut(limit)
+			? limit
+			: undefined;
 		// The agent ended its turn in its own words, which say why, and, where its model's provider
 		// asked it to wait longer than it would, when that wait ends.
 		let failedTurn = error instanceof AgentFailed ? error : undefined;
@@ -792,14 +795,16 @@ export async function runWork(
 		// Chopin hears only which kind of failure the agent's was, from a fixed set, with its HTTP
 		// status, provider and model: a provider's words can hold anything, a credential included, so
 		// they stay on this machine, in its terminal and the run's journal.
+		let turnReason = failedTurn
+			&& failureReason({ ...failedTurn.facts, ...given() }, failedTurn.message);
 		let message = stopped
 			? STOPPED
 			: ended
 			? ended
 			: missing
 			? NO_RESULT + (agentMessage.trim() ? `\n\n${agentMessage.trim()}` : "")
-			: failedTurn
-			? failureReason({ ...failedTurn.facts, ...given() }, failedTurn.message)
+			: turnReason
+			? turnReason
 			: error instanceof Error
 			? error.message
 			: "Local work failed";
@@ -819,14 +824,14 @@ export async function runWork(
 			: "";
 		// A person's Stop in Chopin ended the build there already: nothing failed, and nothing is
 		// left to report.
-		let chopinStop = !stopped && stoppedInChopin && ended === message;
+		let chopinStop = stopped ? undefined : stoppedInChopin;
 		outcome = stopped
 			? { state: "stopped" }
-			: chopinStop
-			? { state: "stopped", reason: message }
+			: chopinStop !== undefined
+			? { state: "stopped", reason: chopinStop }
 			: { state: "failed", error: redacted(message + again() + words, secrets()).slice(0, 2000) };
 		if (stopped) output.stopped();
-		else if (chopinStop) output.stopped(message);
+		else if (chopinStop !== undefined) output.stopped(chopinStop);
 		else {
 			output.failed(
 				redacted(message + again() + words, secrets()),
@@ -836,15 +841,26 @@ export async function runWork(
 		void release();
 		// After Ctrl-C, or out of reach for the whole grace period, the failure gets one bounded attempt.
 		let send = stopped || reports.expired() ? reports.final : reports.deliver;
-		if (!chopinStop) {
-			// Chopin is told only sentences it writes itself: any other words, such as an error's or
-			// an agent's, stay on this machine, and Chopin would tell them only by their kind.
-			let told = stopped || ended || late || failedTurn
-				? message
+		if (chopinStop === undefined) {
+			// Chopin is told only sentences it keeps as they are, its fixed set's or `told-chopin.ts`'s:
+			// any other words, such as an error's or an agent's, stay on this machine. Where Chopin gave
+			// no GitHub token or AI account, or couldn't give AI models, its reason says what fixes it.
+			let told: Told | ClassifiedReason = stopped
+				? STOPPED
+				: ended
+				? ended
 				: missing
 				? NO_RESULT
-				: refused
-				? error instanceof AiLaunchFailed && message !== AI_UNAVAILABLE ? AI_REFUSED : message
+				: turnReason
+				? turnReason
+				: late !== undefined
+				? timedOut(late)
+				: error instanceof GitHubRefused
+				? githubRefusal(error.code, error.repository)
+				: error instanceof NoAiAccount
+				? error.unchecked ? AI_ACCOUNT_UNCHECKED : NO_AI_ACCOUNT
+				: error instanceof AiLaunchFailed
+				? error.message === AI_UNAVAILABLE ? AI_UNAVAILABLE : AI_REFUSED
 				: implementation
 				? BUILD_FAILED
 				: WORK_FAILED;

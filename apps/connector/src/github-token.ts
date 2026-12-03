@@ -9,6 +9,7 @@ import {
 	machineGitHubToken,
 } from "./machine";
 import { renewalDelay, retryDelay } from "./reconnect";
+import { githubExpired, githubRefusal, githubWithdrawn, type Told } from "./told-chopin";
 
 /** Chopin hands out a token with at least 30 minutes left; this one is replaced 25 before. */
 export const RENEW_BEFORE_MS = 25 * 60_000;
@@ -31,51 +32,11 @@ export class GitHubRefused extends Error {
 	}
 }
 
-/** What the connector says when Chopin refuses a launch a GitHub token for `repository`. */
-export function githubRefusal(code: string, repository: string) {
-	switch (code) {
-		case "repository-forbidden":
-			return `Chopin gave this machine no GitHub token for ${repository}: its owner can't push `
-				+ `there, so nothing ran. Ask for write access to ${repository}, or choose another machine.`;
-		case "app-cannot-push":
-			return `Chopin's GitHub App can't write to ${repository}; it needs Contents and Pull requests `
-				+ "write, which an admin of the repository must grant. This machine won't use its own GitHub "
-				+ "login, so nothing ran.";
-		case "starter-cannot-push":
-			return `Whoever started this can't push to ${repository}, so Chopin gave it no GitHub token `
-				+ `and nothing ran. Ask for write access to ${repository}, then start it again.`;
-		case "run-unknown":
-			return `Chopin no longer knows this work, so it gave no GitHub token for ${repository} and `
-				+ "nothing ran.";
-		case "no-grant":
-			return `This Chopin has no GitHub App to give this machine a token for ${repository}, so `
-				+ "nothing ran. This machine won't use its own GitHub login.";
-		default:
-			return `Chopin refused this machine a GitHub token for ${repository} (${code}), so nothing ran.`;
-	}
-}
-
-/** Said when a token lapsed because Chopin couldn't renew it, and what used it was stopped. */
-export function githubExpired(repository: string) {
-	return `The GitHub token for ${repository} expired and Chopin couldn't renew it, so this stopped.`;
-}
-
-/** Said when Chopin refused for good to renew a running build's GitHub token, and it was stopped. */
-export function githubWithdrawn(repository: string, code: string) {
-	switch (code) {
-		case "repository-forbidden":
-		case "starter-cannot-push":
-			return `Chopin stopped renewing this build's GitHub token for ${repository}: whoever it is `
-				+ `for can no longer push there, so it stopped. Ask for write access, then build again.`;
-		case "app-cannot-push":
-			return `Chopin stopped renewing this build's GitHub token for ${repository}: Chopin's GitHub `
-				+ "App can no longer write there, so it stopped.";
-		case "revoked":
-			return `This machine was disconnected from Chopin, so the GitHub token for ${repository} `
-				+ "can't be renewed and this build stopped.";
-		default:
-			return `Chopin stopped renewing this build's GitHub token for ${repository} (${code}), so it `
-				+ "stopped.";
+/** Why a token can't be had any more, as the reason `expired` aborts with. */
+export class GitHubLapsed extends Error {
+	constructor(readonly told: Told) {
+		super(told);
+		this.name = "GitHubLapsed";
 	}
 }
 
@@ -92,9 +53,9 @@ export type GitHubToken = {
 	/** The person the work is for, when Chopin names one. */
 	starter?: GitHubAccount;
 	/**
-	 * Aborted once the token can't be had any more: with `githubExpired` when it lapsed without a
-	 * renewal, or, for a token that keeps trying, only when Chopin refused a renewal for good, with
-	 * the refusal's words.
+	 * Aborted once the token can't be had any more, with a `GitHubLapsed`: `githubExpired` when it
+	 * lapsed without a renewal, or, for a token that keeps trying, only when Chopin refused a renewal
+	 * for good, with the refusal's words.
 	 */
 	expired: AbortSignal;
 	/** Every token handed out so far, to mask wherever they might be printed. */
@@ -323,7 +284,7 @@ export async function githubToken(
 			if (final || Date.now() >= expiresAt) {
 				await remove();
 				lapsed.abort(
-					new Error(
+					new GitHubLapsed(
 						options.keepTrying
 							? githubWithdrawn(repository, error instanceof GitHubRefused ? error.code : "revoked")
 							: githubExpired(repository),

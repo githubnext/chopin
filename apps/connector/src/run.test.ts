@@ -19,7 +19,7 @@ import { serveWork } from "./connection";
 import { createOutput } from "./output";
 import { processesIn } from "./processes";
 import { checkouts } from "./checkouts";
-import { runWork, STOPPED } from "./run";
+import { runWork } from "./run";
 import { AgentStore } from "./machine-store";
 import { startAiRelay } from "./ai-relay";
 import { connectors, git, lockWorkspace, startFailures } from "./workspace";
@@ -29,7 +29,7 @@ import { AI_ACCOUNT_UNCHECKED_RUN, NO_AI_ACCOUNT_RUN } from "@chopin/protocol/ai
 import { clockTime } from "@chopin/protocol/provider-wait";
 import { isFixedReason } from "@chopin/protocol/agent-failure";
 import { BOT, STARTER, testGitHubToken } from "./testing/github-grant";
-import { githubRefusal } from "./github-token";
+import { githubRefusal, STOPPED } from "./told-chopin";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
