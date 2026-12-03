@@ -26,7 +26,11 @@ type Client = {
 };
 
 type CreateClient = (config: MCPClientConfig) => Promise<Client>;
-type Credential = Extract<JobExecutionCredential, { kind: "active-planner" }>;
+/** A worker's credential with the GitHub token its searches run on. */
+export type SearchCredential = Extract<JobExecutionCredential, { kind: "active-planner" }> & {
+	readonly token: string;
+};
+type Credential = SearchCredential;
 const WebContext = z.object({ credential: z.custom<Credential>() });
 
 export type WebSearchFailureDiagnostic = {

@@ -175,6 +175,30 @@ describe("hosted plan persistence", () => {
 		await Service.close(plan);
 	});
 
+	it("credits a revision a thread's turn wrote to that turn's payer, while another person's turn runs in Chat", async () => {
+		let context = await hosted();
+		let targets: Service.DocumentTarget[] = [];
+		context.backend.onDocumentPersisted = target => targets.push(target);
+		let plan = await Service.open(context.channel.id, context.backend, context.server);
+		plan.chat.busy = true;
+		plan.chat.payer = { userId: "U_ana", handle: "ana" };
+		let thread = { ...plan.chat, busy: true, payer: { userId: "U_bo", handle: "bo" } };
+		let room = Chat.documentRoom({
+			chat: thread,
+			plan,
+			room: plan.id,
+			server: context.server,
+			persist: () => {},
+		} as unknown as Chat.Room);
+		let outcome = Edit.replace(plan, plan.revision, "# Plan\n\nWritten in bo's thread turn.\n");
+		if (!outcome.ok || !outcome.mutation) throw new Error("the edit failed");
+		await room.publish(outcome.mutation);
+		plan.chat.busy = false;
+		plan.chat.payer = undefined;
+		expect(targets.map(target => [target.author, target.cause])).toEqual([[undefined, "U_bo"]]);
+		await Service.close(plan);
+	});
+
 	it("restores sidecar-only transcript changes", async () => {
 		let context = await hosted();
 		let targets: Service.DocumentTarget[] = [];

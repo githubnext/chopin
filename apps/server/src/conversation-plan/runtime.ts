@@ -4,7 +4,7 @@ import * as Plan from "../plan/service";
 import * as Questions from "../questions/service";
 import { broadcast } from "../wire";
 import { cardEffects, mirrorCard, wakeCardMirror } from "./cards";
-import { createJobContexts } from "./job-context";
+import { AUTHENTICATED, createJobContexts } from "./job-context";
 import { PROMPT_FOR } from "./job-prompts";
 import { createPlannerJobs, interruptPlannerJobs } from "./planner-jobs";
 import { createProcessor, type Dependencies, type Processor } from "./service";
@@ -289,10 +289,13 @@ export function createConversationRuntime(deps: RuntimeDeps) {
 		let opened = context.plan;
 		let processor = processors.get(opened);
 		if (jobs.has(opened)) {
-			contexts.remember(opened, "authenticated-context", context);
-			context.memberMessagePersisted = (entry, claimantSessionId) => {
+			contexts.remember(opened, AUTHENTICATED, context);
+			context.memberMessagePersisted = (entry, claimantSessionId, sender) => {
 				if (!deps.config.agent || entry.author.kind !== "member") return;
-				admissions.set(opened, { id: entry.id, context: { ...context, claimantSessionId } });
+				admissions.set(opened, {
+					id: entry.id,
+					context: { ...context, claimantSessionId, person: sender },
+				});
 				admit(opened);
 			};
 			context.initiativeSettled = () => wake(opened);

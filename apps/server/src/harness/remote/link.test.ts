@@ -2904,6 +2904,38 @@ describe("Agent connection AI launches", () => {
 		await raw.closed;
 	});
 
+	it("leaves a session holding, and hearing of, the person it held when another member's launch can't be prepared now", async () => {
+		let made = launches();
+		let launch = made.ai.launch;
+		let failing = true;
+		made.ai.launch = async input => {
+			if (input.userId === "U_rival" && failing) {
+				made.asked.push(input);
+				throw new Error("storage is busy");
+			}
+			return launch(input);
+		};
+		let caused: { by: Payer | undefined } = { by: MEMBER };
+		let { turn, raw, asked } = await paying(made, caused);
+		caused.by = RIVAL;
+		expect((await turn()).refused?.message).toBe("storage is busy");
+		// The owner's launch is still the session's, renewed as their accounts change; the rival's
+		// accounts changing touches nothing here.
+		made.changed("U_rival");
+		await Bun.sleep(30);
+		expect(asked.map(input => input.userId)).toEqual(["U_member", "U_rival"]);
+		made.changed("U_member");
+		expect((await raw.next("ai")).ai).toMatchObject({ launch: "chopin_launch_3" });
+		expect(asked.map(input => input.userId)).toEqual(["U_member", "U_rival", "U_member"]);
+		// Once it can be prepared, the rival's turn gets a launch of their own.
+		failing = false;
+		let again = await turn();
+		expect(again.order).toEqual(["ai", "turn"]);
+		expect(asked.at(-1)?.userId).toBe("U_rival");
+		raw.send({ type: "detach" });
+		await raw.closed;
+	});
+
 	it("refuses a turn of a member with no AI account in their name, sends it nowhere, and lends them no one else's launch", async () => {
 		let made = launches();
 		let launch = made.ai.launch;

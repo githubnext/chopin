@@ -38,6 +38,12 @@ export type EnqueueJob = {
 	idempotencyKey: string;
 	input: JsonValue;
 	availableAt?: Date;
+	/**
+	 * Who caused the work, whose AI accounts it runs on: kept in its input as `payerId`, so a restart
+	 * still knows, and never part of what makes two requests the same. A repeated request keeps the
+	 * first one's.
+	 */
+	payerId?: string;
 };
 
 export type JobMutation = {
@@ -268,6 +274,10 @@ function detail(value: BackgroundJobDetail): JobDetail {
 			createdAt: new Date(value.artifact.createdAt),
 		},
 	};
+}
+
+function isRecord(value: JsonValue): value is { [key: string]: JsonValue } {
+	return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
 function fingerprint(
@@ -537,7 +547,9 @@ export class JobService {
 				normalized.source,
 				requestedAt,
 			),
-			input: normalized.value,
+			input: request.payerId !== undefined && isRecord(normalized.value)
+				? { ...normalized.value, payerId: request.payerId }
+				: normalized.value,
 			availableAt: requestedAt ?? now,
 			now,
 			lease: this.#lease(),

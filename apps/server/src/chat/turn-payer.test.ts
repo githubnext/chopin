@@ -19,6 +19,7 @@ import { decideReplying } from "../conversation-plan/decisions.test-fixtures";
 import { attach, finishTurn, linkAuth, linkServer } from "../testing/agent-link";
 import { configured } from "../testing/config";
 import * as Chat from "./service";
+import * as Threads from "./threads";
 
 import type { Server } from "bun";
 import type { AgentClient, AgentHandlers } from "@chopin/agent-link/client";
@@ -138,7 +139,8 @@ async function room(options: { steers?: boolean } = {}) {
 	let ran: Array<{ prompt: string; person: string | undefined }> = [];
 	let held = new Set<string>();
 	let release = new Map<string, () => void>();
-	let steered: string[] = [];
+	/** Each message given to a running turn, and whose launch that turn's session held. */
+	let steered: Array<{ prompt: string; person: string | undefined }> = [];
 	let handlers: AgentHandlers = {
 		start(message) {
 			if (message.ai) grants.set(message.session, message.ai);
@@ -151,7 +153,7 @@ async function room(options: { steers?: boolean } = {}) {
 			let launch = grants.get(session)?.launch;
 			ran.push({ prompt, person: launch && made.person.get(launch) });
 			turn.emit({ type: "stream-start", modelId: "scripted" });
-			if (prompt.endsWith("hold on, then plan")) {
+			if (prompt.endsWith("(hold)")) {
 				held.add(prompt);
 				await new Promise<void>(resolve => release.set(prompt, resolve));
 			}
@@ -161,7 +163,14 @@ async function room(options: { steers?: boolean } = {}) {
 			turn.emit({ type: "text-end", id });
 			finishTurn(turn);
 		},
-		...(options.steers ? { steer: message => void steered.push(message.prompt) } : {}),
+		...(options.steers
+			? {
+				steer: message => {
+					let launch = grants.get(message.session)?.launch;
+					steered.push({ prompt: message.prompt, person: launch && made.person.get(launch) });
+				},
+			}
+			: {}),
 	};
 	let client: AgentClient = await attach(server.url, channel.id, handlers);
 	cleanups.push(() => client.detach());
@@ -172,18 +181,35 @@ async function room(options: { steers?: boolean } = {}) {
 			send() {},
 		}) as unknown as Socket;
 	let sockets = { member: socketOf("U_member", "member"), rival: socketOf("U_rival", "rival") };
-	let send = (who: keyof typeof sockets, text: string) =>
-		Chat.send(context, sockets[who], {
+	/** Sends as `who`, to the Planner (or the room), in Chat or in the thread of `thread`. */
+	let send = (
+		who: keyof typeof sockets,
+		text: string,
+		options: { thread?: string; to?: "planner" | "room"; requestId?: string } = {},
+	) => {
+		let frame = {
 			kind: "chat:send",
 			rid: crypto.randomUUID(),
-			requestId: crypto.randomUUID(),
-			to: "planner",
+			requestId: options.requestId ?? crypto.randomUUID(),
+			to: options.to ?? "planner",
 			text,
 			ts: 0,
-		} as never);
+			...(options.thread ? { thread: options.thread } : {}),
+		} as never;
+		return options.thread
+			? Threads.sendMessage(context, sockets[who], frame)
+			: Chat.send(context, sockets[who], frame);
+	};
 	let idle = () => until(() => !context.chat.busy && context.chat.waiting.length === 0);
 	let said = () => context.chat.entries.map(entry => entry.text);
-	return { ...made, context, ran, send, idle, said, held, release, steered };
+	/** Ends the turn held for `(hold)` whose prompt ends with `text`. */
+	let releaseHeld = (text: string) => {
+		let prompt = [...held].find(value => value.endsWith(text));
+		if (!prompt) throw new Error(`no turn holds on ${text}`);
+		held.delete(prompt);
+		release.get(prompt)!();
+	};
+	return { ...made, context, ran, send, idle, said, held, release, releaseHeld, steered };
 }
 
 test("a Planner turn @rival starts on @member's machine runs on @rival's launch, and turns alternating between them each run on their sender's own", async () => {
@@ -207,18 +233,18 @@ test("a Planner turn @rival starts on @member's machine runs on @rival's launch,
 
 test("a message @rival sends while @member's turn runs waits for a turn of its own on @rival's launch, and is not given to @member's turn", async () => {
 	let r = await room({ steers: true });
-	await r.send("member", "@chopin hold on, then plan");
+	await r.send("member", "@chopin plan it (hold)");
 	await until(() => r.held.size === 1);
 	// The member's own message is given to their turn as before.
 	await r.send("member", "@chopin and the budget");
 	await until(() => r.steered.length === 1);
-	expect(r.steered).toEqual(["@member: and the budget"]);
+	expect(r.steered).toEqual([{ prompt: "@member: and the budget", person: "U_member" }]);
 	await r.send("rival", "@chopin and cover the rollback");
 	// It waits in line rather than reach the turn that runs on another person's accounts.
 	expect(r.context.chat.queue.map(item => item.text)).toEqual(["and cover the rollback"]);
 	await Bun.sleep(30);
 	expect(r.steered).toHaveLength(1);
-	r.release.get([...r.held][0]!)!();
+	r.releaseHeld("plan it (hold)");
 	await r.idle();
 	expect(r.ran.map(turn => [turn.person, turn.prompt.includes("rollback")])).toEqual([
 		["U_member", false],
@@ -277,4 +303,76 @@ test("a turn nobody caused runs no model and Chat says so, while one an instruct
 	});
 	await r.idle();
 	expect(r.ran.map(turn => turn.person)).toEqual(["U_rival"]);
+});
+
+test("in a thread, @rival's message while @member's turn there runs waits for a turn of its own on @rival's launch, and is not given to @member's turn", async () => {
+	let r = await room({ steers: true });
+	let root = crypto.randomUUID();
+	await r.send("member", "Thread root", { to: "room", requestId: root });
+	await r.send("member", "@chopin draft the thread (hold)", { thread: root });
+	await until(() => r.held.size === 1);
+	await r.send("rival", "@chopin and cover the rollback", { thread: root });
+	await Bun.sleep(50);
+	expect(r.steered).toEqual([]);
+	r.releaseHeld("draft the thread (hold)");
+	let thread = () => r.context.chat.childChats?.get(root);
+	await until(() => r.ran.length === 2 && !thread()?.busy && !thread()?.waiting.length);
+	expect(r.ran.map(turn => [turn.person, turn.prompt.endsWith("and cover the rollback")])).toEqual([
+		["U_member", false],
+		["U_rival", true],
+	]);
+});
+
+test("a message checked against its sender's own running turn is never given to another person's turn that started while it was saved", async () => {
+	let r = await room({ steers: true });
+	await r.send("member", "@chopin first turn (hold)");
+	await until(() => r.held.size === 1);
+	// A turn @rival set off waits behind it, as a saved answer or a build's handoff would.
+	await Chat.instruct(r.context, "chopin", "Rival's work (hold)", "", {
+		payer: { userId: "U_rival", handle: "rival" },
+	});
+	expect(r.context.chat.waiting).toHaveLength(1);
+	// @member's next message is checked against their own turn, then saved slowly.
+	let saving = Promise.withResolvers<void>();
+	let saved = Promise.withResolvers<void>();
+	let persist = r.context.persist;
+	let gated = true;
+	r.context.persist = async chat => {
+		if (gated) {
+			gated = false;
+			saving.resolve();
+			await saved.promise;
+		}
+		await persist(chat);
+	};
+	let sent = r.send("member", "@chopin and the budget");
+	await saving.promise;
+	// Meanwhile @member's turn ends and @rival's starts.
+	r.releaseHeld("first turn (hold)");
+	await until(() => r.ran.length === 2 && r.context.chat.payer?.userId === "U_rival");
+	saved.resolve();
+	await sent;
+	await Bun.sleep(50);
+	// It reaches no turn of @rival's: it waits for one of its own, on @member's launch.
+	expect(r.steered).toEqual([]);
+	r.releaseHeld("Rival's work (hold)");
+	await until(() => r.ran.length === 3);
+	await r.idle();
+	expect(r.ran.map(turn => turn.person)).toEqual(["U_member", "U_rival", "U_member"]);
+	expect(r.ran[2]!.prompt.endsWith("and the budget")).toBe(true);
+});
+
+test("a thread takes its document's word on whose accounts turns run: where they don't run on each person's, anyone's message there reaches the running turn", async () => {
+	let r = await room({ steers: true });
+	// As a Planner whose turns don't run on the accounts of whoever caused them says.
+	r.context.perPerson = () => false;
+	let root = crypto.randomUUID();
+	await r.send("member", "Thread root", { to: "room", requestId: root });
+	await r.send("member", "@chopin draft the thread (hold)", { thread: root });
+	await until(() => r.held.size === 1);
+	await r.send("rival", "@chopin and cover the rollback", { thread: root });
+	await until(() => r.steered.length === 1);
+	expect(r.steered[0]!.prompt).toBe("@rival: and cover the rollback");
+	r.releaseHeld("draft the thread (hold)");
+	await until(() => !r.context.chat.childChats?.get(root)?.busy);
 });

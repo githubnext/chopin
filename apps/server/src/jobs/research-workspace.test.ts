@@ -10,6 +10,7 @@ import * as workerSession from "./worker-session";
 import { executionDiagnostic, JobExecutionError } from "./registry";
 
 import { WebSearchTimeoutError } from "../harness/web-search";
+import { researchFailureMessage } from "../research/request-view";
 import {
 	observedWebSourceUrls,
 	parseResearchAnswerArtifact,
@@ -573,6 +574,34 @@ describe("research workspace execution", () => {
 			expect(Object.keys(error.diagnostic).length).toBeLessThanOrEqual(20);
 			expect(JSON.stringify(error.diagnostic)).not.toContain("private provider payload");
 			expect(error.message).toBe(`Background job execution failed: ${reason}.`);
+			expect(opening).not.toHaveBeenCalled();
+		} finally {
+			opening.mockRestore();
+			web.mockRestore();
+		}
+	});
+
+	it("searches the web for nobody else when whoever asked isn't signed in, and says so", async () => {
+		let web = spyOn(webSearch, "webSearchTool");
+		let opening = spyOn(workerSession, "openWorkerSession");
+		try {
+			let definition = researchEvidenceDefinition({ config: { agent: true, model: "test-model" } });
+			let asked = execution("research-evidence", {
+				workspaceId: WORKSPACE_ID,
+				turnId: TURN_ID,
+				query: QUERY,
+			});
+			let error = await definition.execute({
+				...asked,
+				credential: { ...asked.credential, token: undefined } as typeof asked.credential,
+			}).then(() => undefined, error => error);
+			expect(error).toBeInstanceOf(JobExecutionError);
+			expect(error.progressReason).toBe("web-search-signed-out");
+			expect(researchFailureMessage(error.progressReason)).toBe(
+				"Public web search runs on the GitHub sign-in of whoever asked, and they aren't signed in "
+					+ "right now. Sign in, then ask again.",
+			);
+			expect(web).not.toHaveBeenCalled();
 			expect(opening).not.toHaveBeenCalled();
 		} finally {
 			opening.mockRestore();

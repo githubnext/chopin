@@ -924,7 +924,8 @@ class RemoteSession {
 			if (step.kind === "keep") return;
 			let person = payer!;
 			if (this.#closed) throw new Error("The remote Planner session is closed.");
-			this.#watch(ai, person.userId);
+			// Until the payer's launch is the session's, the session goes on hearing of the person
+			// whose launch it holds: a launch that fails to come changes nothing it keeps.
 			let launched: { launchId?: string; grants: AiGrants };
 			try {
 				launched = await ai.launch(this.planner.channelId, this.id, person.userId);
@@ -975,13 +976,13 @@ class RemoteSession {
 	 * it has no grant, so nothing it holds reaches anyone's account until a turn's payer gets one.
 	 */
 	#letGo(ai: LinkAi, end: readonly string[], withheld: AiGrants["withheld"]): void {
-		if (!this.#launchId && !end.length) return;
-		this.#port.send({ type: "ai", session: this.id, ai: { providers: [], withheld } });
-		this.#person = undefined;
-		this.#adopt(ai, { grants: { providers: [], withheld } }, end);
 		this.#unwatch?.();
 		this.#unwatch = undefined;
 		this.#watching = undefined;
+		this.#person = undefined;
+		if (!this.#launchId && !end.length) return;
+		this.#port.send({ type: "ai", session: this.id, ai: { providers: [], withheld } });
+		this.#adopt(ai, { grants: { providers: [], withheld } }, end);
 	}
 
 	/** Says in the log whose AI accounts the session's models run on now; never a credential. */

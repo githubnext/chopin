@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 
 import type * as Chat from "../chat/service";
 import type { Job } from "./jobs";
-import { createJobContexts } from "./job-context";
+import { AUTHENTICATED, createJobContexts } from "./job-context";
 import { initialState } from "./domain";
 import { applyEvent } from "./events";
 import { effectsFor } from "./effects";
@@ -334,4 +334,21 @@ test("a why-only job with no captured Planner claimant has no draft to run", () 
 	let saver = context("saver");
 	contexts.remember(opened, "why:C:1", saver);
 	expect(contexts.claim(opened, why)).toEqual({ context: saver, claimantSessionId: "saver" });
+});
+
+test("a job runs on the accounts of whoever's message set it off; a heading whose message is gone, on the latest sender's, never on whoever last opened the Chat", () => {
+	let contexts = createJobContexts();
+	let opened = plan();
+	let said = (sessionId: string, userId: string) =>
+		({ claimantSessionId: sessionId, person: { userId, handle: userId.slice(2) } }) as Chat.Room;
+	opened.conversationPlanJobs = [job("m1")];
+	contexts.remember(opened, "m1", said("ana-session", "U_ana"));
+	contexts.remember(opened, "m2", said("bo-session", "U_bo"));
+	// Cy only opened the document, typed or reacted: their socket bound the Chat, and said nothing.
+	contexts.remember(opened, AUTHENTICATED, said("cy-session", "U_cy"));
+	expect(contexts.payer(opened, job("m1"))?.userId).toBe("U_ana");
+	let heading = { ...job("gone"), kind: "heading" as const, target: "document" };
+	expect(contexts.payer(opened, heading)?.userId).toBe("U_bo");
+	// Nobody but a title's own message names whoever pays for a card.
+	expect(contexts.payer(opened, job("gone"))).toBeUndefined();
 });

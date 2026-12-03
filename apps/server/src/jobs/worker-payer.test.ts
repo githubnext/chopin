@@ -1,7 +1,9 @@
 import { describe, expect, it } from "bun:test";
 
 import { MemoryStorage } from "../storage/memory/adapter";
-import { jobPayer } from "./worker-payer";
+import { jobPayer, workerCredential } from "./worker-payer";
+
+import type { AuthenticatedSession } from "../auth/session";
 
 const NOW = new Date("2026-12-01T12:00:00.000Z");
 
@@ -35,64 +37,102 @@ async function storage() {
 }
 
 describe("whose AI accounts a background job runs on", () => {
-	it("writes a description on the accounts of whoever caused the revision it describes", async () => {
+	it("runs a job that names whoever caused it on their accounts, whoever edited the document", async () => {
 		let { store, record, job } = await storage();
 		await record(1, 1, "U_ana");
-		let payer = await jobPayer(job("document-summary", { revision: 2 }), {
-			storage: store,
-			causeOf: (_doc, revision) => revision === 2 ? "U_bo" : undefined,
-			askerOf: () => undefined,
-		});
-		expect(payer).toEqual({ userId: "U_bo", handle: "bo" });
+		expect(await jobPayer(job("document-summary", { revision: 1, payerId: "U_bo" }), store))
+			.toEqual({ userId: "U_bo", handle: "bo" });
+		expect(
+			await jobPayer(
+				job("version-summary", { generatorVersion: 1, versions: [], payerId: "U_cy" }),
+				store,
+			),
+		)
+			.toEqual({ userId: "U_cy", handle: "cy" });
 	});
 
-	it("after a restart, writes it on the accounts of the latest person who edited the document by then", async () => {
+	it("writes a description that names nobody on the accounts of the latest person who edited the document by its revision", async () => {
 		let { store, record, job } = await storage();
 		await record(1, 1, "U_ana");
 		await record(2, 2, "U_cy");
 		await record(3, 3);
 		await record(4, 4, "U_bo");
-		let unheard = { causeOf: () => undefined, askerOf: () => undefined };
-		expect(await jobPayer(job("document-summary", { revision: 3 }), { storage: store, ...unheard }))
+		expect(await jobPayer(job("document-summary", { revision: 3 }), store))
 			.toEqual({ userId: "U_cy", handle: "cy" });
 	});
 
 	it("names nobody for a description of a document no person ever edited", async () => {
 		let { store, record, job } = await storage();
 		await record(1, 1);
-		let unheard = { causeOf: () => undefined, askerOf: () => undefined };
-		expect(await jobPayer(job("document-summary", { revision: 1 }), { storage: store, ...unheard }))
-			.toBeUndefined();
+		expect(await jobPayer(job("document-summary", { revision: 1 }), store)).toBeUndefined();
 	});
 
-	it("writes History's summaries on the accounts of whoever opened History, or after a restart of the newest person summarised", async () => {
+	it("writes History's summaries that name nobody on the accounts of the newest person summarised", async () => {
 		let { store, record, job } = await storage();
 		let first = await record(1, 1, "U_ana");
 		let second = await record(2, 5, "U_cy");
 		let chopins = await record(3, 9);
 		let versions = [first!, second!, chopins!].map(({ id, sourceHash }) => ({ id, sourceHash }));
-		let asked = await jobPayer(job("version-summary", { generatorVersion: 1, versions }), {
-			storage: store,
-			causeOf: () => undefined,
-			askerOf: id => id === "job-1" ? "U_bo" : undefined,
-		});
-		expect(asked).toEqual({ userId: "U_bo", handle: "bo" });
-		let restarted = await jobPayer(job("version-summary", { generatorVersion: 1, versions }), {
-			storage: store,
-			causeOf: () => undefined,
-			askerOf: () => undefined,
-		});
-		expect(restarted).toEqual({ userId: "U_cy", handle: "cy" });
+		expect(await jobPayer(job("version-summary", { generatorVersion: 1, versions }), store))
+			.toEqual({ userId: "U_cy", handle: "cy" });
 	});
 
 	it("names nobody for work of a kind nobody asks for", async () => {
 		let { store, job } = await storage();
-		expect(
-			await jobPayer(job("research-brief", { offerId: "offer" }), {
-				storage: store,
-				causeOf: () => "U_ana",
-				askerOf: () => "U_ana",
-			}),
-		).toBeUndefined();
+		expect(await jobPayer(job("research-brief", { offerId: "offer" }), store)).toBeUndefined();
+	});
+});
+
+describe("whose GitHub sign-in a worker's GitHub calls run on", () => {
+	let binding = {
+		token: "ghu_owner",
+		ownerSessionId: "owner-session",
+		ownerGeneration: 1,
+		credentialRevision: 1,
+		expiresAt: new Date(NOW.getTime() + 60_000),
+		signal: new AbortController().signal,
+		revalidate: async () => true,
+	};
+	function sessions(signedIn: Record<string, string>) {
+		let live = new Set(Object.keys(signedIn).map(userId => `session-${userId}`));
+		return {
+			live,
+			sessions: {
+				forUser: async (userId: string) =>
+					signedIn[userId]
+						? ({
+							session: { id: `session-${userId}` },
+							access: { token: signedIn[userId] },
+						}) as unknown as AuthenticatedSession
+						: undefined,
+				isLive: (id: string) => live.has(id),
+			},
+		};
+	}
+	let bo = { userId: "U_bo", handle: "bo" };
+
+	it("runs them on the payer's own sign-in where work runs on whoever caused it, and stops once they sign out", async () => {
+		let { live, sessions: signed } = sessions({ U_bo: "ghu_bo" });
+		let credential = await workerCredential(binding, bo, true, signed);
+		expect(credential.token).toBe("ghu_bo");
+		expect(await credential.authorize()).toBe(true);
+		live.clear();
+		expect(await credential.authorize()).toBe(false);
+	});
+
+	it("gives a payer who isn't signed in no token, never the Planner owner's", async () => {
+		let credential = await workerCredential(binding, bo, true, sessions({}).sessions);
+		expect(credential.token).toBeUndefined();
+		expect(credential.payer).toEqual(bo);
+	});
+
+	it("runs them on the Planner owner's where work doesn't run on whoever caused it", async () => {
+		let credential = await workerCredential(
+			binding,
+			bo,
+			false,
+			sessions({ U_bo: "ghu_bo" }).sessions,
+		);
+		expect(credential.token).toBe("ghu_owner");
 	});
 });

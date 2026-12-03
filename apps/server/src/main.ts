@@ -118,8 +118,9 @@ import { JobExecutionError, JobRegistry } from "./jobs/registry";
 import * as JobBrowser from "./jobs/browser";
 import { DocumentDescriptionProjector } from "./jobs/document-description";
 import { documentSummaryDefinition } from "./jobs/document-summary";
-import { versionSummaryDefinition, versionSummaryKey } from "./jobs/version-summary";
-import { jobPayer } from "./jobs/worker-payer";
+import { versionSummaryDefinition } from "./jobs/version-summary";
+import { HistorySummaries } from "./jobs/history-summaries";
+import { jobPayer, workerCredential } from "./jobs/worker-payer";
 import { JobRunner } from "./jobs/runner";
 import { researchAnswerDefinition, researchEvidenceDefinition } from "./jobs/research-workspace";
 import { JobService } from "./jobs/service";
@@ -750,6 +751,7 @@ function ownerAvailable(channelId: string): Promise<void> {
 function serverInstructionDeps(): ServerInstructionDeps {
 	return {
 		agent: !!config.agent,
+		perPerson: id => plannerRunsPerPerson(config.harness, id),
 		unavailable: id => deletingChannels.has(id),
 		owner: async id => await ownerBindings?.resolve(id),
 		transition: withDocumentTransition,
@@ -1039,7 +1041,7 @@ function conversation(
 		...(room.parentChannelId
 			? {
 				rootChannelId: room.parentChannelId,
-				root: rootChat(room, room.parentChannelId, claimantSessionId, repository),
+				root: rootChat(room, room.parentChannelId, claimantSessionId, repository, person),
 			}
 			: {
 				children: createChildDocuments({
@@ -1474,6 +1476,7 @@ async function openRootChat(
 	rootId: string,
 	claimantSessionId: string | undefined,
 	repository: Chat.Room["repository"],
+	person: Payer | undefined,
 	alsoHold?: string,
 ): Promise<{ context: Chat.Room; release: () => void }> {
 	if (deletingChannels.has(rootId) || archivingChannels.has(rootId)) {
@@ -1489,7 +1492,11 @@ async function openRootChat(
 	};
 	try {
 		await plan(holds[0]!.room, server);
-		return { context: conversation(holds[0]!.room, claimantSessionId, repository), release };
+		// The person whose action this is: work it sets off runs on their AI accounts.
+		return {
+			context: conversation(holds[0]!.room, claimantSessionId, repository, person),
+			release,
+		};
 	} catch (err) {
 		release();
 		throw err;
@@ -1509,13 +1516,14 @@ function rootChat(
 	rootId: string,
 	claimantSessionId: string | undefined,
 	repository: Chat.Room["repository"],
+	person: Payer | undefined,
 ): Chat.RootChat {
 	return createRootChat({
 		rootId,
 		childId: child.id,
 		repositoryId: repository.id,
 		channels: storage.channels,
-		open: () => openRootChat(rootId, claimantSessionId, repository, child.id),
+		open: () => openRootChat(rootId, claimantSessionId, repository, person, child.id),
 		live: () => Rooms.get(rootId)?.plan?.chat,
 	});
 }
@@ -3113,7 +3121,11 @@ function plannerDocuments(): NewDocumentDeps {
 				channels: storage.channels,
 				deleting: id => deletingChannels.has(id) || archivingChannels.has(id),
 				transition: withDocumentTransition,
-				open: rootId => openRootChat(rootId, input.session?.session.id, input.repository),
+				open: rootId =>
+					openRootChat(rootId, input.session?.session.id, input.repository, {
+						userId: input.user.id,
+						handle: input.user.login,
+					}),
 				plannerAccount: rootId => plannerAttachments?.holding(rootId)?.userId,
 				systemTurns,
 			}, input),
@@ -4120,6 +4132,15 @@ let jobService = new JobService({
 	},
 	publish: announceJobsChanged,
 });
+// Where each person's work runs on their own AI accounts, History's summaries are written on the
+// accounts of whoever opened History and asked first; one with none is told so.
+let historySummaries = new HistorySummaries({
+	jobs: jobService,
+	perPerson: channelId => !!aiCredentials && plannerRunsPerPerson(config.harness, channelId),
+	unpaid: async userId =>
+		!!aiCredentials && (await aiAccountRefusal(aiCredentials, userId))?.code === "no-ai-account",
+	wake: () => jobRunner?.wake(),
+});
 if (config.agent && config.backgroundJobs) researchBriefJobs = jobService;
 if (config.backgroundJobs) {
 	descriptionProjector = new DocumentDescriptionProjector({
@@ -4213,12 +4234,17 @@ jobRunner = new JobRunner({
 		let binding = await ownerBindings!.resolve(job.channelId);
 		if (!binding) return undefined;
 		let payer = await workerPayer(job);
+		let perPerson = plannerRunsPerPerson(config.harness, job.channelId);
 		// Where work runs on the accounts of whoever caused it, work nobody can be named for waits,
 		// leaving what it would have written as it was, rather than run on someone else's.
-		if (!payer && plannerRunsPerPerson(config.harness, job.channelId)) {
+		if (!payer && perPerson) {
 			binding.release();
 			if (!unpaidJobs.has(job.id)) {
 				unpaidJobs.add(job.id);
+				for (let oldest of unpaidJobs) {
+					if (unpaidJobs.size <= 1_000) break;
+					unpaidJobs.delete(oldest);
+				}
 				console.info(
 					`chopin: ${job.type} job ${job.id} of document ${job.channelId} waits: nobody whose `
 						+ "AI accounts it would run on can be named, so what it writes stays as it was",
@@ -4227,17 +4253,7 @@ jobRunner = new JobRunner({
 			return undefined;
 		}
 		return {
-			credential: {
-				kind: "active-planner",
-				token: binding.token,
-				ownerSessionId: binding.ownerSessionId,
-				ownerGeneration: binding.ownerGeneration,
-				credentialRevision: binding.credentialRevision,
-				expiresAt: new Date(binding.expiresAt),
-				signal: binding.signal,
-				authorize: binding.revalidate,
-				...(payer ? { payer } : {}),
-			},
+			credential: await workerCredential(binding, payer, perPerson, hostedAuth.sessions),
 			ownerKey: binding.ownerSessionId,
 			binding: {
 				kind: "active-planner",
@@ -4300,7 +4316,10 @@ implementations = registerImplementationRoutes(router, hostedAuth, {
 	draftBuild: async ({ channel, repository, user, session, planRevision }) => {
 		let openedChat: { context: Chat.Room; release: () => void };
 		try {
-			openedChat = await openRootChat(channel.id, session?.session.id, repository);
+			openedChat = await openRootChat(channel.id, session?.session.id, repository, {
+				userId: user.id,
+				handle: user.login,
+			});
 		} catch {
 			return { kind: "planner-unavailable", message: "The document is unavailable." };
 		}
@@ -4354,7 +4373,11 @@ registerMcpRoutes(router, hostedAuth, {
 			channels: storage.channels,
 			deleting: id => deletingChannels.has(id) || archivingChannels.has(id),
 			transition: withDocumentTransition,
-			open: rootId => openRootChat(rootId, input.session?.session.id, input.repository),
+			open: rootId =>
+				openRootChat(rootId, input.session?.session.id, input.repository, {
+					userId: input.user.id,
+					handle: input.user.login,
+				}),
 			plannerAccount: rootId => plannerAttachments?.holding(rootId)?.userId,
 			systemTurns,
 		}, input),
@@ -4429,31 +4452,7 @@ registerChannelRoutes(router, hostedAuth, {
 	onChannelRestored: restoreChannel,
 	onVersionRestore: restoreDocumentVersion,
 	onVersionSummaries: config.backgroundJobs && config.agent
-		? async (channelId, versions, by) => {
-			// Where each person's work runs on their own AI accounts, the summaries are written on the
-			// accounts of whoever opened History and asked first; one with none is told so.
-			if (plannerRunsPerPerson(config.harness, channelId) && aiCredentials) {
-				let refusal = await aiAccountRefusal(aiCredentials, by.userId);
-				if (refusal?.code === "no-ai-account") return "no-ai-account";
-			}
-			let { job, repeated } = await jobService.enqueueScheduler({
-				channelId,
-				type: "version-summary",
-				targetKey: "history",
-				idempotencyKey: versionSummaryKey(versions),
-				input: { generatorVersion: 1, versions },
-			});
-			if (!repeated) {
-				historyAskers.set(job.id, by.userId);
-				for (let oldest of historyAskers.keys()) {
-					if (historyAskers.size <= 1_000) break;
-					historyAskers.delete(oldest);
-				}
-			}
-			jobRunner?.wake();
-			// A finished job with the same key will not run again, so its missing rows stay plain.
-			return job.state === "pending" || job.state === "running" ? "pending" : "unavailable";
-		}
+		? (channelId, versions, by) => historySummaries.ask(channelId, versions, by)
 		: undefined,
 	references: hostedAuth.github instanceof GitHubClient
 		? new GitHubReferences(hostedAuth.github)
@@ -4553,15 +4552,8 @@ function catalogLaunchLine(
 
 /** Whose AI accounts a background job's worker runs on under the remote harness (`jobPayer`). */
 function workerPayer(job: { id: string; channelId: string; type: string; input: JsonValue }) {
-	return jobPayer(job, {
-		storage,
-		causeOf: (channelId, revision) => summaryCoordinator?.causeOf(channelId, revision),
-		askerOf: id => historyAskers.get(id),
-	});
+	return jobPayer(job, storage);
 }
-
-/** Who opened History and asked first for each summaries job of this process, by its id. */
-let historyAskers = new Map<string, string>();
 
 /** The jobs whose work nobody could be named for, said once each in the log. */
 let unpaidJobs = new Set<string>();

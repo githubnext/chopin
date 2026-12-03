@@ -5,7 +5,7 @@ import { NAMES_AS_WRITTEN } from "../agent/identity";
 import { WEB_SEARCH_MAX_CALLS, WebSearchTimeoutError, webSearchTool } from "../harness/web-search";
 import { JobExecutionError } from "./registry";
 import { openWorkerSession, workerModel, type WorkerSession } from "./worker-session";
-import type { WebSearchFailureDiagnostic } from "../harness/web-search";
+import type { SearchCredential, WebSearchFailureDiagnostic } from "../harness/web-search";
 import type { researchAgent } from "../harness/agents";
 import type { Config } from "../config";
 import type { JsonValue } from "../storage/model";
@@ -917,6 +917,7 @@ async function stage(
 		}
 	};
 	let web: Awaited<ReturnType<typeof webSearchTool>> | undefined;
+	let searching: SearchCredential | undefined;
 	let worker: WorkerSession<Awaited<ReturnType<typeof researchAgent.createSession>>> | undefined;
 	try {
 		await authorize();
@@ -931,9 +932,14 @@ async function stage(
 			? researchReportAgent
 			: researchAnswerAgent;
 		if (publicWeb) {
+			// Copilot's web search is an AI research agent: it runs on the GitHub sign-in of whoever
+			// the work is for, never on another person's in their place.
+			let token = credential.token;
+			if (!token) throw publicStageError("web-search-signed-out", metrics);
+			searching = { ...credential, token };
 			diagnose("connecting-web");
 			await execution.progress("web-setup", "started");
-			let loading = webSearchTool(credential, {
+			let loading = webSearchTool(searching, {
 				budget: { deadline: execution.deadline },
 				onRefused: () => {
 					metrics.webRefused++;
@@ -997,7 +1003,9 @@ async function stage(
 					model: config.model,
 					// A stage whose words a person reads (a report, an answer) names people as Chat does.
 					instructions: publicWeb ? instructions : `${instructions} ${NAMES_AS_WRITTEN}`,
-					...(web?.ok ? { webSearch: web.value.tool, webContext: { credential } } : {}),
+					...(web?.ok && searching
+						? { webSearch: web.value.tool, webContext: { credential: searching } }
+						: {}),
 				},
 			}),
 			aborted,

@@ -22,6 +22,9 @@ type Plan = Work & {
 	persistence: Pick<OpenPlan["persistence"], "committedSidecar">;
 };
 
+/** The key a Chat's latest bind is remembered under, which no message caused. */
+export const AUTHENTICATED = "authenticated-context";
+
 export function createJobContexts() {
 	let byPlan = new WeakMap<Plan, Map<string, Chat.Room>>();
 	let accepting = new WeakMap<Plan, Map<string, number>>();
@@ -76,6 +79,9 @@ export function createJobContexts() {
 		);
 		if (latest) needed.add(latest[0]);
 		if (owner) needed.add(owner[0]);
+		// A heading whose own message is gone is the latest sender's to pay for (`payer`).
+		let said = entries.filter(([key]) => key !== AUTHENTICATED).at(-1);
+		if (said) needed.add(said[0]);
 		for (let id of byMessage.keys()) {
 			if (!needed.has(id)) byMessage.delete(id);
 		}
@@ -152,8 +158,10 @@ export function createJobContexts() {
 		payer(plan: Plan, job: Job): Payer | undefined {
 			prune(plan);
 			let byMessage = byPlan.get(plan);
-			let triggered = byMessage?.get(job.trigger)
-				?? (job.kind === "heading" ? [...(byMessage?.values() ?? [])].at(-1) : undefined);
+			// A heading titles what was said: the latest message's sender, never whoever's socket last
+			// bound the Chat (`authenticated-context`), who may only have typed or reacted.
+			let said = [...(byMessage ?? [])].filter(([key]) => key !== AUTHENTICATED).at(-1)?.[1];
+			let triggered = byMessage?.get(job.trigger) ?? (job.kind === "heading" ? said : undefined);
 			return triggered?.person;
 		},
 		claim(

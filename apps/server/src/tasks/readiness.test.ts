@@ -118,6 +118,30 @@ describe("BuildReadiness", () => {
 		expect(changes).toEqual([false]);
 	});
 
+	test("asks for a review on the accounts of whoever caused the edit, a revision Chopin wrote in their turn included", async () => {
+		let clock = timers();
+		let reviewed: Array<string | undefined> = [];
+		let revision = 1;
+		let readiness = new BuildReadiness({
+			current: async () => target("tiny", revision),
+			ask: jev(0),
+			after: clock.after,
+			review: async (_id, _revision, by) => {
+				reviewed.push(by);
+				return false;
+			},
+		});
+		readiness.schedule({ ...target("tiny", 1), author: "U_ana", cause: "U_ana" });
+		clock.fire();
+		await Bun.sleep(0);
+		// Chopin wrote the next revision in bo's turn: it is bo's, though no person authored it.
+		revision = 2;
+		readiness.schedule({ ...target("tiny, again", 2), cause: "U_bo" });
+		clock.fire();
+		await Bun.sleep(0);
+		expect(reviewed).toEqual(["U_ana", "U_bo"]);
+	});
+
 	test("reads trigger a judgement and keep the last one until the next arrives", async () => {
 		let clock = timers();
 		let noul = 0.9;

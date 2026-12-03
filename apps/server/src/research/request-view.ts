@@ -16,6 +16,9 @@ export function researchFailureMessage(reason: string | undefined): string {
 			+ "The server log has the details.",
 		"web-search-not-offered":
 			"GitHub did not offer public web search to this sign-in. The server log has the details.",
+		"web-search-signed-out":
+			"Public web search runs on the GitHub sign-in of whoever asked, and they aren't signed in "
+			+ "right now. Sign in, then ask again.",
 		"web-search-failed": "Public web search did not complete successfully.",
 		"web-search-not-invoked": "The research model did not perform a web search.",
 		"public-session-failed": "The public research model could not complete its session.",
