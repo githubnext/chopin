@@ -1,5 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
 	chmod,
 	mkdir,
@@ -29,6 +30,7 @@ import {
 	layerGlibcCheck,
 	pruneImages,
 } from "./images";
+import type { StartProbe } from "./workspace";
 
 let scratch = await mkdtemp(join(tmpdir(), "chopin-images-"));
 afterAll(() => rm(scratch, { recursive: true, force: true }));
@@ -390,6 +392,52 @@ describe("one build of an image at a time", () => {
 			let made = JSON.parse(await readFile(image.get("agent")!.layer.path, "utf8"));
 			expect(made.uuid).toBe(record.uuid);
 		}
+	});
+
+	test("a chopin that died taking over a dead chopin's lock doesn't stop the next, and those taking it over at once build once", async () => {
+		let base = await state();
+		let key = imageKey(AGENT, LAYER, USER);
+		let images = join(base, "images");
+		await mkdir(images, { recursive: true });
+		// A dead chopin's lock, and the guard of a chopin that died taking it over, named for that lock.
+		let left = JSON.stringify({ pid: spawnSync("true").pid, nonce: "left" });
+		await writeFile(join(images, `${key}.lock`), left);
+		let guard = `${key}.lock.takeover-${
+			createHash("sha256").update(left).digest("hex").slice(0, 16)
+		}-1`;
+		await writeFile(join(images, guard), JSON.stringify({ pid: spawnSync("true").pid }));
+		let slow: StartProbe = async pid => {
+			await Bun.sleep(Math.random() * 30);
+			return pid === process.pid ? { id: "now", at: 0 } : undefined;
+		};
+		let { builder, builds } = fakeBuilder({ "npm install -g agent": ["agent"] });
+		let recipes = new Map([["agent", AGENT]]);
+		await Promise.all(
+			[1, 2, 3].map(() => ensureImages(recipes, { ...options(base, builder), probe: slow })),
+		);
+		expect(builds).toHaveLength(1);
+		expect((await readdir(images)).filter(name => name.includes(".lock"))).toEqual([]);
+	});
+
+	test("pruning leaves alone a key a live chopin is taking over the lock of", async () => {
+		let base = await state();
+		let images = join(base, "images");
+		await mkdir(images, { recursive: true });
+		let left = JSON.stringify({ pid: spawnSync("true").pid, nonce: "left" });
+		await writeFile(join(images, "e5.lock"), left);
+		await writeFile(
+			join(images, "e5.lock.takeover-0123456789abcdef-1"),
+			JSON.stringify({ pid: process.pid }),
+		);
+		await pruneImages(
+			base,
+			[],
+			async pid => pid === process.pid ? { id: "now", at: 0 } : undefined,
+		);
+		expect((await readdir(images)).sort()).toEqual([
+			"e5.lock",
+			"e5.lock.takeover-0123456789abcdef-1",
+		]);
 	});
 
 	test.skipIf(process.platform === "win32")(
