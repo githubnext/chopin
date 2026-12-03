@@ -1,6 +1,9 @@
 //! What the helper does for each request, over what Windows offers (`Platform`) and what it
 //! recorded (`Store`). The decisions are small pure functions (`admit_attach`, `swept`); everything
-//! that touches Windows is behind the two traits, so the order of each operation is tested here.
+//! that touches Windows is behind the two traits, and one lock guards every store mutation and
+//! endpoint DACL edit together so watchers, detaches, and background deletions never race.
+
+use std::sync::Mutex;
 
 use crate::endpoints::Agent;
 use crate::request::{chopin_app_id, planner_group, Ended, Leaving, Request, Response};
@@ -16,9 +19,9 @@ pub struct Marker {
 	pub sid: Option<String>,
 }
 
-/// A session the helper gave a compartment, kept until it is detached. Written before the
-/// namespace is made, with its id chosen first, so a crash between the two leaves a record whose
-/// namespace may exist, which a detach deletes by id either way.
+/// A session the helper gave a compartment, kept until every per-launch change is undone. Written
+/// before the namespace is made, with its id chosen first, so a crash at any step leaves a record
+/// that recovery or sweep undoes cleanly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
 	pub agent: String,
@@ -33,13 +36,22 @@ pub struct Record {
 	pub compartment: Option<u32>,
 	/// Why the launch must end, once the helper found it must (see `Ended`).
 	pub ended: Option<String>,
-	/// Detached, its namespace being deleted: Windows deletes one only once every connection made in
-	/// it has left TIME_WAIT, which can take minutes, so the record stays until the deletion is done.
+	/// True only after `attach` finished setting the compartment, relay, session mapping, and
+	/// endpoint denies. A crash before this leaves `attached = false` so `recover` detaches it
+	/// instead of treating a half-attached session as live.
+	pub attached: bool,
+	/// Detached (or rolling back a failed attach): kept until both `endpoints_undone` and
+	/// `namespace_deleted` are true.
 	pub deleting: bool,
+	/// True when this launch has no endpoint deny ACEs left to remove (either never applied, no SID,
+	/// or a full `enforce_endpoints` including its SID in `gone` succeeded).
+	pub endpoints_undone: bool,
+	/// True once Windows confirmed the HNS namespace is deleted (or not found).
+	pub namespace_deleted: bool,
 }
 
-/// How a namespace's deletion went: done, or under way, its record to be forgotten by the platform
-/// once it is.
+/// How a namespace's deletion went: done, or under way, its record to be completed via
+/// `Helper::complete_namespace_delete` once it finishes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Deleted {
 	Now,
@@ -50,21 +62,23 @@ pub enum Deleted {
 pub trait Platform {
 	/// What Windows recorded for `agent` under `owner`'s SID, if anything.
 	fn marker(&self, owner: &str, agent: &str) -> Option<Marker>;
-	/// The ids of the Windows sessions `agent` is signed in to.
-	fn sessions_of(&self, agent: &str) -> Vec<u32>;
+	/// The ids of the Windows sessions `agent` (bound to `sid` when known) is signed in to.
+	fn sessions_of(&self, agent: &str, sid: Option<&str>) -> Vec<u32>;
 	/// The SID of the user whose process listens on 127.0.0.1:`port` in the host's own compartment.
 	fn listener_owner(&self, port: u16) -> Option<String>;
 	fn new_namespace_id(&self) -> String;
 	/// Makes the network namespace `id`, with no adapter, and answers its compartment.
 	fn create_compartment(&self, id: &str) -> Result<u32, String>;
 	/// Deletes `record`'s namespace: at once, or, while Windows holds it, in the background,
-	/// forgetting `record` once it is gone. A deletion already under way is not started again.
+	/// calling `Helper::complete_namespace_delete` once it is gone. A deletion already under way is
+	/// not started again.
 	fn delete_compartment(&self, record: &Record) -> Result<Deleted, String>;
 	fn set_session_compartment(&self, session: u32, compartment: u32) -> Result<(), String>;
 	/// Listens on 127.0.0.1:`port` in `compartment`; each connection is carried to the owner's proxy
 	/// on 127.0.0.1:`port` in the host's own compartment, opened with the launch's line.
 	fn start_relay(&self, compartment: u32, port: u16, secret: &str, owner: &str) -> Result<(), String>;
-	/// Closes the relay of `compartment` and every connection it carries.
+	/// Closes the relay of `compartment` and every connection it carries, waiting until all sockets
+	/// are dropped.
 	fn stop_relay(&self, compartment: u32);
 	/// The SID of local group `name`, if there is one.
 	fn group_sid(&self, name: &str) -> Option<String>;
@@ -74,19 +88,46 @@ pub trait Platform {
 	/// Takes `member` out of local group `group`; done already if it isn't a member, or the group is gone.
 	fn remove_member(&self, group: &str, member: &str) -> Result<(), String>;
 	fn delete_group(&self, name: &str) -> Result<(), String>;
-	/// Makes the machine's endpoints deny `agents` as `crate::endpoints` says, and no longer deny the
-	/// accounts `gone`; fails if a service's port couldn't be made to.
+	/// Makes every endpoint deny `agents` as `crate::endpoints` says, and no longer deny the
+	/// accounts `gone`. Processes every endpoint independently without aborting on the first error,
+	/// and returns `Err` if any required endpoint failed.
 	fn enforce_endpoints(&self, agents: &[Agent], gone: &[String]) -> Result<(), String>;
+	/// Makes the UI ports of `processes` (newly started interactive-session processes) deny `agents`
+	/// and no longer deny `gone`.
+	fn enforce_ui(&self, _agents: &[Agent], _gone: &[String], _processes: &[(u32, u32)]) {}
+	/// Makes service `service`'s ports deny `agents` and no longer deny `gone`; answers the names of
+	/// the ports that were successfully enforced.
+	fn enforce_service(&self, _service: &str, _agents: &[Agent], _gone: &[String]) -> Result<Vec<String>, String> {
+		Ok(Vec::new())
+	}
 }
 
-/// The launches of `records` attached now (their network set, not being detached), whose accounts
-/// the machine's endpoints deny.
-pub fn agents_of(records: Vec<Record>) -> Vec<Agent> {
+/// The live launches of `records` (fully attached, not deleting, with a compartment and SID), whose
+/// accounts the machine's endpoints deny.
+pub fn agents_of(records: &[Record]) -> Vec<Agent> {
 	records
-		.into_iter()
-		.filter(|r| !r.deleting && r.compartment.is_some())
-		.filter_map(|r| Some(Agent { sid: r.sid?, session: r.session }))
+		.iter()
+		.filter(|r| !r.deleting && r.attached && r.compartment.is_some())
+		.filter_map(|r| Some(Agent { sid: r.sid.clone()?, session: r.session }))
 		.collect()
+}
+
+/// The SIDs of deleting records whose endpoint deny ACEs have not yet been confirmed removed,
+/// excluding any SID currently live.
+pub fn pending_gone(records: &[Record], live: &[Agent]) -> Vec<String> {
+	let mut gone = Vec::new();
+	for record in records {
+		if record.deleting && !record.endpoints_undone {
+			if let Some(sid) = &record.sid {
+				if !live.iter().any(|a| a.sid.eq_ignore_ascii_case(sid))
+					&& !gone.iter().any(|g: &String| g.eq_ignore_ascii_case(sid))
+				{
+					gone.push(sid.clone());
+				}
+			}
+		}
+	}
+	gone
 }
 
 /// A Planner's group the helper made, and for whom; and the accounts it made members of it.
@@ -104,25 +145,30 @@ pub struct Group {
 /// What the helper recorded.
 pub trait Store {
 	fn records(&self) -> Vec<Record>;
-	fn save(&self, record: &Record);
+	/// Creates a new record in storage.
+	fn create(&self, record: &Record) -> Result<(), String>;
+	/// Updates an existing record only if it still exists and its `namespace` matches (never creates
+	/// or resurrects a deleted record). Returns `Ok(true)` if updated, `Ok(false)` if missing or
+	/// mismatched.
+	fn update_if_match(&self, agent: &str, namespace: &str, record: &Record) -> Result<bool, String>;
 	fn remove(&self, agent: &str);
 	fn groups(&self) -> Vec<Group>;
-	fn save_group(&self, group: &Group);
+	fn save_group(&self, group: &Group) -> Result<(), String>;
 	fn remove_group(&self, name: &str);
 }
 
-/// How an attach may go on: a new compartment for `session`, or the one already given, the same
-/// request having been made again.
+/// How an attach may go on: a new compartment for `session` and `sid`, or the one already given,
+/// the same request having been made again while the record is live.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Admitted {
-	New { session: u32 },
+	New { session: u32, sid: String },
 	Same { compartment: u32 },
 }
 
 /// Whether the owner's attach of `agent` may go on, from what was looked up for it. The caller is
 /// the owner recorded at install; the account is one Windows made for this owner, for a Chopin app,
-/// signed in to exactly one session; the proxy port is the owner's; the session isn't another
-/// request's already; and the owner holds fewer than `RECORDS_PER_OWNER`.
+/// with a known SID, signed in to exactly one session; the proxy port is the owner's; a deleting or
+/// mismatched existing record is refused; and the owner holds fewer than `RECORDS_PER_OWNER`.
 #[allow(clippy::too_many_arguments)]
 pub fn admit_attach(
 	install_owner: &str,
@@ -142,16 +188,22 @@ pub fn admit_attach(
 	if !chopin_app_id(app_id) {
 		return Err(Response::refused("not-chopin", "Only Chopin's sessions get a network from this helper."));
 	}
-	match marker {
-		Some(marker) if marker.registration_id == app_id => {}
+	let sid = match marker {
+		Some(marker) if marker.registration_id == app_id => match marker.sid.as_deref().filter(|s| !s.is_empty()) {
+			Some(sid) => sid.to_string(),
+			None => return Err(Response::refused("not-yours", format!("Windows recorded no SID for {agent}."))),
+		},
 		Some(_) => return Err(Response::refused("not-chopin", format!("{agent} wasn't made for this Chopin."))),
 		None => return Err(Response::refused("not-yours", format!("Windows made no account {agent} for you."))),
-	}
+	};
 	if let Some(record) = existing {
-		if record.owner == caller
+		if !record.deleting
+			&& record.attached
+			&& record.owner == caller
 			&& record.app_id == app_id
 			&& record.proxy_port == proxy_port
 			&& record.secret == secret
+			&& record.sid.as_deref() == Some(sid.as_str())
 		{
 			if let Some(compartment) = record.compartment {
 				return Ok(Admitted::Same { compartment });
@@ -174,13 +226,26 @@ pub fn admit_attach(
 	if owner_records >= RECORDS_PER_OWNER {
 		return Err(Response::refused("too-many", format!("You hold {RECORDS_PER_OWNER} sessions' networks already.")));
 	}
-	Ok(Admitted::New { session: *session })
+	Ok(Admitted::New { session: *session, sid })
 }
 
-/// Whether a record's session is gone: its account no longer recorded by Windows for its owner and
-/// app, or no longer signed in to the session it was given.
+/// Whether a record's session is gone: deleting, never finished attaching, its account no longer
+/// recorded by Windows for its owner and app, or no longer signed in to the session it was given.
 pub fn swept(record: &Record, marker: Option<&Marker>, sessions: &[u32]) -> bool {
-	record.deleting || marker.is_none_or(|m| m.registration_id != record.app_id) || !sessions.contains(&record.session)
+	record.deleting
+		|| !record.attached
+		|| marker.is_none_or(|m| m.registration_id != record.app_id)
+		|| !sessions.contains(&record.session)
+}
+
+/// Snapshot of a live launch passed from `enforce_service_for_restart` to `connected_to` outside
+/// the state lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveTarget {
+	pub agent: String,
+	pub namespace: String,
+	pub sid: String,
+	pub session: u32,
 }
 
 pub struct Helper<P: Platform, S: Store> {
@@ -188,9 +253,20 @@ pub struct Helper<P: Platform, S: Store> {
 	pub store: S,
 	/// The SID of the person the helper was installed for.
 	pub owner: String,
+	/// Guards all store record/group mutations and endpoint DACL edits together so watchers,
+	/// detaches, attaches, and async namespace completions never observe stale state.
+	lock: Mutex<()>,
 }
 
 impl<P: Platform, S: Store> Helper<P, S> {
+	pub fn new(platform: P, store: S, owner: String) -> Self {
+		Self { platform, store, owner, lock: Mutex::new(()) }
+	}
+
+	fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+		self.lock.lock().unwrap_or_else(|e| e.into_inner())
+	}
+
 	/// Answers one checked request from `caller`, a SID read from its pipe client's token.
 	pub fn handle(&self, caller: &str, request: Request) -> Response {
 		if caller != self.owner {
@@ -201,8 +277,17 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				self.attach(caller, &agent, &app_id, proxy_port, &secret)
 			}
 			Request::Detach { agent } => {
-				self.leave(|name, _| name == agent);
-				if let Some(record) = self.store.records().into_iter().find(|r| r.agent == agent && r.owner == caller) {
+				let record = {
+					let _guard = self.lock();
+					let found = self.store.records().into_iter().find(|r| r.agent == agent && r.owner == caller);
+					if found.is_none() {
+						// A Planner launch may join a group before sign-in and detach without ever
+						// attaching a record.
+						self.leave_locked(|name, _| name == agent);
+					}
+					found
+				};
+				if let Some(record) = record {
 					if let Err(error) = self.detach(&record) {
 						return Response::refused("detach-failed", error);
 					}
@@ -211,6 +296,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			}
 			Request::Join { agent, app_id, group } => self.join(caller, &agent, &app_id, &group),
 			Request::Drop { group } => {
+				let _guard = self.lock();
 				let Some(found) = self.store.groups().into_iter().find(|g| g.name == group && g.owner == caller) else {
 					return Response::Done { ok: true };
 				};
@@ -225,6 +311,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			}
 			Request::Sweep => Response::Swept { ok: true, removed: self.sweep(caller) },
 			Request::Status => {
+				let _guard = self.lock();
 				let records: Vec<Record> = self.store.records().into_iter().filter(|r| r.owner == caller).collect();
 				let leaving = self
 					.store
@@ -240,7 +327,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 					leaving,
 					ended: records
 						.into_iter()
-						.filter(|r| !r.deleting)
+						.filter(|r| !r.deleting && r.attached)
 						.filter_map(|r| Some(Ended { agent: r.agent, reason: r.ended? }))
 						.collect(),
 				}
@@ -248,71 +335,209 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		}
 	}
 
+	/// Marks every deleting record whose SID was in `gone` as `endpoints_undone = true`, removing it
+	/// immediately if its namespace was already deleted. Caller must hold `self.lock`.
+	fn settle_gone_locked(&self, gone: &[String]) {
+		if gone.is_empty() {
+			return;
+		}
+		for mut record in self.store.records() {
+			if record.deleting
+				&& !record.endpoints_undone
+				&& record.sid.as_deref().is_some_and(|s| gone.iter().any(|g| g.eq_ignore_ascii_case(s)))
+			{
+				record.endpoints_undone = true;
+				if record.namespace_deleted {
+					self.store.remove(&record.agent);
+				} else {
+					let _ = self.store.update_if_match(&record.agent, &record.namespace, &record);
+				}
+			}
+		}
+	}
+
+	/// Checks whether any other non-deleting record currently owns `session` (R4). Caller must hold
+	/// `self.lock`.
+	fn session_reused_locked(&self, agent: &str, session: u32) -> bool {
+		self.store.records().iter().any(|other| !other.deleting && other.agent != agent && other.session == session)
+	}
+
+	/// Deletes `record`'s namespace outside `self.lock`, then settles `namespace_deleted` under
+	/// `self.lock` if deletion finished immediately.
+	fn delete_and_complete(&self, record: &Record) -> Result<(), String> {
+		match self.platform.delete_compartment(record)? {
+			Deleted::Now => self.complete_namespace_delete(&record.agent, &record.namespace),
+			Deleted::Later => {}
+		}
+		Ok(())
+	}
+
+	/// Called once Windows finishes deleting `namespace` (synchronously or from the background
+	/// deletion thread). Sets `namespace_deleted = true` and removes the record iff `endpoints_undone`
+	/// is also true, under `self.lock`.
+	pub fn complete_namespace_delete(&self, agent: &str, namespace: &str) {
+		let _guard = self.lock();
+		let Some(mut record) =
+			self.store.records().into_iter().find(|r| r.agent == agent && r.namespace == namespace && r.deleting)
+		else {
+			return;
+		};
+		record.namespace_deleted = true;
+		if record.endpoints_undone {
+			self.store.remove(&record.agent);
+		} else {
+			let _ = self.store.update_if_match(&record.agent, &record.namespace, &record);
+		}
+	}
+
 	fn attach(&self, caller: &str, agent: &str, app_id: &str, proxy_port: u16, secret: &str) -> Response {
-		let records = self.store.records();
-		let existing = records.iter().find(|r| r.agent == agent);
-		let marker = self.platform.marker(caller, agent);
-		let sessions = self.platform.sessions_of(agent);
-		let port_owner = self.platform.listener_owner(proxy_port);
-		let session = match admit_attach(
-			&self.owner,
-			caller,
-			app_id,
-			port_owner.as_deref(),
-			marker.as_ref(),
-			&sessions,
-			existing,
-			records.iter().filter(|r| r.owner == caller).count(),
-			(agent, proxy_port, secret),
-		) {
-			Ok(Admitted::Same { compartment }) => return Response::Attached { ok: true, compartment },
-			Ok(Admitted::New { session }) => session,
-			Err(refused) => return refused,
-		};
-		let mut record = Record {
-			agent: agent.into(),
-			owner: caller.into(),
-			app_id: app_id.into(),
-			proxy_port,
-			secret: secret.into(),
-			namespace: self.platform.new_namespace_id(),
-			session,
-			sid: marker.as_ref().and_then(|m| m.sid.clone()),
-			compartment: None,
-			ended: None,
-			deleting: false,
-		};
-		self.store.save(&record);
-		let compartment = match self.platform.create_compartment(&record.namespace) {
-			Ok(compartment) => compartment,
-			Err(error) => {
-				let _ = self.forget(&record);
+		let rollback_ns: Option<(Record, &'static str, String)>;
+		{
+			let _guard = self.lock();
+			let records = self.store.records();
+			let existing = records.iter().find(|r| r.agent == agent);
+			let marker = self.platform.marker(caller, agent);
+			let sessions = self.platform.sessions_of(agent, marker.as_ref().and_then(|m| m.sid.as_deref()));
+			let port_owner = self.platform.listener_owner(proxy_port);
+			let (session, sid) = match admit_attach(
+				&self.owner,
+				caller,
+				app_id,
+				port_owner.as_deref(),
+				marker.as_ref(),
+				&sessions,
+				existing,
+				records.iter().filter(|r| r.owner == caller).count(),
+				(agent, proxy_port, secret),
+			) {
+				Ok(Admitted::Same { compartment }) => return Response::Attached { ok: true, compartment },
+				Ok(Admitted::New { session, sid }) => (session, sid),
+				Err(refused) => return refused,
+			};
+
+			let mut record = Record {
+				agent: agent.into(),
+				owner: caller.into(),
+				app_id: app_id.into(),
+				proxy_port,
+				secret: secret.into(),
+				namespace: self.platform.new_namespace_id(),
+				session,
+				sid: Some(sid.clone()),
+				compartment: None,
+				ended: None,
+				attached: false,
+				deleting: false,
+				endpoints_undone: true,
+				namespace_deleted: false,
+			};
+			if let Err(error) = self.store.create(&record) {
 				return Response::refused("compartment-failed", error);
 			}
-		};
-		record.compartment = Some(compartment);
-		self.store.save(&record);
-		// Undone in the order a detach takes, without mapping back a session never mapped.
-		let undo = |code: &'static str, error: String, mapped: bool| {
-			if mapped {
-				let _ = self.platform.set_session_compartment(session, 1);
+
+			let compartment = match self.platform.create_compartment(&record.namespace) {
+				Ok(compartment) => compartment,
+				Err(error) => {
+					record.deleting = true;
+					let _ = self.store.update_if_match(&record.agent, &record.namespace, &record);
+					rollback_ns = Some((record, "compartment-failed", error));
+					// Drop lock before calling delete_compartment below.
+					return self.finish_attach_rollback(rollback_ns, _guard);
+				}
+			};
+			record.compartment = Some(compartment);
+			if let Err(error) = self.store.update_if_match(&record.agent, &record.namespace, &record) {
+				record.deleting = true;
+				let _ = self.store.update_if_match(&record.agent, &record.namespace, &record);
+				return self.finish_attach_rollback(Some((record, "compartment-failed", error)), _guard);
 			}
-			self.platform.stop_relay(compartment);
-			let _ = self.forget(&record);
-			Response::refused(code, error)
+
+			if let Err(error) = self.platform.start_relay(compartment, proxy_port, secret, caller) {
+				record.deleting = true;
+				let _ = self.store.update_if_match(&record.agent, &record.namespace, &record);
+				return self.finish_attach_rollback(Some((record, "compartment-failed", error)), _guard);
+			}
+
+			if let Err(error) = self.platform.set_session_compartment(session, compartment) {
+				if !self.session_reused_locked(&record.agent, session) {
+					let _ = self.platform.set_session_compartment(session, 1);
+				}
+				self.platform.stop_relay(compartment);
+				record.deleting = true;
+				let _ = self.store.update_if_match(&record.agent, &record.namespace, &record);
+				return self.finish_attach_rollback(Some((record, "compartment-failed", error)), _guard);
+			}
+
+			// Mark endpoints_undone = false before editing any DACL so even a crash inside
+			// `enforce_endpoints` knows partial deny ACEs may need removal on recovery.
+			record.endpoints_undone = false;
+			if let Err(error) = self.store.update_if_match(&record.agent, &record.namespace, &record) {
+				if !self.session_reused_locked(&record.agent, session) {
+					let _ = self.platform.set_session_compartment(session, 1);
+				}
+				self.platform.stop_relay(compartment);
+				record.deleting = true;
+				record.endpoints_undone = true;
+				let _ = self.store.update_if_match(&record.agent, &record.namespace, &record);
+				return self.finish_attach_rollback(Some((record, "compartment-failed", error)), _guard);
+			}
+
+			let records = self.store.records();
+			let mut live = agents_of(&records);
+			live.push(Agent { sid: sid.clone(), session });
+			let gone = pending_gone(&records, &live);
+			if let Err(error) = self.platform.enforce_endpoints(&live, &gone) {
+				// Undo session mapping, relay, and any partial deny ACEs added before the failure.
+				if !self.session_reused_locked(&record.agent, session) {
+					let _ = self.platform.set_session_compartment(session, 1);
+				}
+				self.platform.stop_relay(compartment);
+				record.deleting = true;
+				record.attached = false;
+				record.endpoints_undone = false;
+				let _ = self.store.update_if_match(&record.agent, &record.namespace, &record);
+				let records = self.store.records();
+				let live = agents_of(&records);
+				let undo_gone = pending_gone(&records, &live);
+				if self.platform.enforce_endpoints(&live, &undo_gone).is_ok() {
+					self.settle_gone_locked(&undo_gone);
+				}
+				return self.finish_attach_rollback(Some((record, "endpoints-failed", error)), _guard);
+			}
+
+			record.attached = true;
+			if let Err(error) = self.store.update_if_match(&record.agent, &record.namespace, &record) {
+				if !self.session_reused_locked(&record.agent, session) {
+					let _ = self.platform.set_session_compartment(session, 1);
+				}
+				self.platform.stop_relay(compartment);
+				record.deleting = true;
+				record.attached = false;
+				let _ = self.store.update_if_match(&record.agent, &record.namespace, &record);
+				let records = self.store.records();
+				let live = agents_of(&records);
+				let undo_gone = pending_gone(&records, &live);
+				if self.platform.enforce_endpoints(&live, &undo_gone).is_ok() {
+					self.settle_gone_locked(&undo_gone);
+				}
+				return self.finish_attach_rollback(Some((record, "compartment-failed", error)), _guard);
+			}
+			self.settle_gone_locked(&gone);
+			Response::Attached { ok: true, compartment }
+		}
+	}
+
+	fn finish_attach_rollback(
+		&self,
+		rollback: Option<(Record, &'static str, String)>,
+		guard: std::sync::MutexGuard<'_, ()>,
+	) -> Response {
+		drop(guard);
+		let Some((record, code, error)) = rollback else {
+			return Response::refused("compartment-failed", "Attach failed.");
 		};
-		if let Err(error) = self.platform.start_relay(compartment, proxy_port, secret, caller) {
-			return undo("compartment-failed", error, false);
-		}
-		if let Err(error) = self.platform.set_session_compartment(session, compartment) {
-			return undo("compartment-failed", error, true);
-		}
-		// The services that would act for it beyond its compartment, and every other session's UI,
-		// deny its account before anything of the launch runs.
-		if let Err(error) = self.platform.enforce_endpoints(&self.agents(), &[]) {
-			return undo("endpoints-failed", error, true);
-		}
-		Response::Attached { ok: true, compartment }
+		let _ = self.delete_and_complete(&record);
+		Response::refused(code, error)
 	}
 
 	/// Makes the account a member of its Planner's group, which must be one the helper made for this
@@ -321,13 +546,14 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		if !planner_group(group, app_id) {
 			return Response::refused("not-chopin", "That isn't one of this Chopin's Planner groups.");
 		}
+		let _guard = self.lock();
 		let Some(marker) = self.platform.marker(caller, agent).filter(|m| m.registration_id == app_id) else {
 			return Response::refused(
 				"not-yours",
 				format!("Windows made no account {agent} for this Chopin of yours."),
 			);
 		};
-		let Some(member) = marker.sid else {
+		let Some(member) = marker.sid.filter(|s| !s.is_empty()) else {
 			return Response::refused("not-yours", format!("Windows recorded no SID for {agent}."));
 		};
 		let known = self.store.groups().into_iter().find(|g| g.name == group);
@@ -340,7 +566,9 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			None => {
 				let fresh =
 					Group { name: group.into(), owner: caller.into(), members: Vec::new(), leaving: Vec::new() };
-				self.store.save_group(&fresh);
+				if let Err(error) = self.store.save_group(&fresh) {
+					return Response::refused("group-failed", error);
+				}
 				if let Err(error) = self.platform.create_group(group) {
 					self.store.remove_group(group);
 					return Response::refused("group-failed", error);
@@ -366,13 +594,15 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			recorded.leaving.retain(|(_, sid)| *sid != member);
 			let was_leaving = recorded.leaving.len() != pending;
 			recorded.members.push((agent.into(), member.clone()));
-			self.store.save_group(&recorded);
+			if let Err(error) = self.store.save_group(&recorded) {
+				return Response::refused("group-failed", error);
+			}
 			if let Err(error) = self.platform.add_member(group, &member) {
 				recorded.members.retain(|(_, sid)| *sid != member);
 				if was_leaving {
 					recorded.leaving.push((agent.into(), member));
 				}
-				self.store.save_group(&recorded);
+				let _ = self.store.save_group(&recorded);
 				return Response::refused("group-failed", error);
 			}
 		}
@@ -380,9 +610,9 @@ impl<P: Platform, S: Store> Helper<P, S> {
 	}
 
 	/// Takes the members `gone` picks, by name and SID, out of every group the helper made them
-	/// members of. One Windows wouldn't take out stays recorded as leaving, for `retry_leaving`.
-	fn leave(&self, gone: impl Fn(&str, &str) -> bool) {
-		self.retry_leaving();
+	/// members of. One Windows wouldn't take out stays recorded as leaving, for `retry_leaving_locked`.
+	fn leave_locked(&self, gone: impl Fn(&str, &str) -> bool) {
+		self.retry_leaving_locked();
 		for mut group in self.store.groups().into_iter().filter(|g| g.members.iter().any(|(name, sid)| gone(name, sid)))
 		{
 			let (going, staying): (Vec<_>, Vec<_>) = group.members.into_iter().partition(|(name, sid)| gone(name, sid));
@@ -392,96 +622,218 @@ impl<P: Platform, S: Store> Helper<P, S> {
 					group.leaving.push((name, sid));
 				}
 			}
-			self.store.save_group(&group);
+			let _ = self.store.save_group(&group);
 		}
 	}
 
 	/// Tries again to take out of their groups the members Windows wouldn't take out before.
-	fn retry_leaving(&self) {
+	fn retry_leaving_locked(&self) {
 		for mut group in self.store.groups().into_iter().filter(|g| !g.leaving.is_empty()) {
 			let before = group.leaving.len();
 			group.leaving.retain(|(_, sid)| self.platform.remove_member(&group.name, sid).is_err());
 			if group.leaving.len() != before {
-				self.store.save_group(&group);
+				let _ = self.store.save_group(&group);
 			}
 		}
 	}
 
-	/// Takes the session back to the host's compartment if it is still signed in, closes its relay,
-	/// and deletes its namespace, forgetting it once that is done. The order is the one Windows needs:
-	/// a namespace can't be deleted while a session maps to it or a socket is open in it.
+	/// Persists `deleting = true, attached = false` first (so a crash never resurrects an unmapped
+	/// launch as live), removes the account's SID from any Planner group, resets the session
+	/// compartment unless reused by another non-deleting record, stops its relay, removes its
+	/// endpoint deny ACEs, and deletes its namespace. Never drops the record until both endpoint undo
+	/// and namespace deletion succeeded.
 	pub fn detach(&self, record: &Record) -> Result<(), String> {
-		self.leave(|name, _| name == record.agent);
-		// The mapping outlives the session, and Windows won't delete the namespace while it stands, so
-		// it is undone even for a session that has ended; but never under another session the helper
-		// gave a network since, which a reused session id would be.
-		let reused =
-			self.store.records().iter().any(|other| other.agent != record.agent && other.session == record.session);
-		if !reused {
-			let undone = self.platform.set_session_compartment(record.session, 1);
-			if undone.is_err() && self.platform.sessions_of(&record.agent).contains(&record.session) {
-				return undone;
+		let (snap, need_ns, reset_err, endpoint_err) = {
+			let _guard = self.lock();
+			let Some(mut current) =
+				self.store.records().into_iter().find(|r| r.agent == record.agent && r.namespace == record.namespace)
+			else {
+				return Ok(());
+			};
+			match &current.sid {
+				Some(sid) => self.leave_locked(|_, member| member == sid),
+				None => self.leave_locked(|name, _| name == current.agent),
+			}
+			// Mark deleting & not attached BEFORE touching the session mapping so a crash between
+			// resetting the mapping and saving can never let `recover` or `Same` treat it as live.
+			if !current.deleting || current.attached {
+				current.deleting = true;
+				current.attached = false;
+				if current.sid.is_none() {
+					current.endpoints_undone = true;
+				}
+				self.store.update_if_match(&current.agent, &current.namespace, &current)?;
+			}
+
+			let mut reset_err: Option<String> = None;
+			if !current.namespace_deleted {
+				// The mapping outlives the session, and Windows won't delete the namespace while it
+				// stands, so it is undone even for a session that has ended; but never under another
+				// non-deleting session the helper gave a network since.
+				let reused = self.session_reused_locked(&current.agent, current.session);
+				if !reused {
+					if let Err(err) = self.platform.set_session_compartment(current.session, 1) {
+						if self.platform.sessions_of(&current.agent, current.sid.as_deref()).contains(&current.session)
+						{
+							reset_err = Some(err);
+						}
+					}
+				}
+				if let Some(compartment) = current.compartment {
+					self.platform.stop_relay(compartment);
+				}
+			}
+
+			let mut endpoint_err: Option<String> = None;
+			if !current.endpoints_undone {
+				let records = self.store.records();
+				let live = agents_of(&records);
+				let gone = pending_gone(&records, &live);
+				match self.platform.enforce_endpoints(&live, &gone) {
+					Ok(()) => {
+						self.settle_gone_locked(&gone);
+						current.endpoints_undone = true;
+					}
+					Err(err) => endpoint_err = Some(err),
+				}
+			}
+
+			if reset_err.is_none() && current.endpoints_undone && current.namespace_deleted {
+				self.store.remove(&current.agent);
+				return Ok(());
+			}
+			let need_ns = reset_err.is_none() && !current.namespace_deleted;
+			(current, need_ns, reset_err, endpoint_err)
+		};
+
+		let mut ns_err: Option<String> = None;
+		if need_ns {
+			if let Err(err) = self.delete_and_complete(&snap) {
+				ns_err = Some(err);
 			}
 		}
-		if let Some(compartment) = record.compartment {
-			self.platform.stop_relay(compartment);
-		}
-		self.forget(record)
-	}
 
-	/// Deletes `record`'s namespace and forgets the record, now or once the deletion is done; the
-	/// machine's endpoints no longer deny its account.
-	fn forget(&self, record: &Record) -> Result<(), String> {
-		let deleting = Record { deleting: true, ..record.clone() };
-		self.store.save(&deleting);
-		if let Some(sid) = &record.sid {
-			let _ = self.platform.enforce_endpoints(&self.agents(), std::slice::from_ref(sid));
-		}
-		match self.platform.delete_compartment(&deleting)? {
-			Deleted::Now => self.store.remove(&record.agent),
-			Deleted::Later => {}
+		if let Some(err) = reset_err.or(endpoint_err).or(ns_err) {
+			return Err(err);
 		}
 		Ok(())
 	}
 
-	/// Detaches every session of `owner`'s that is gone; answers their accounts.
-	/// The launches attached now, whose accounts the machine's endpoints deny.
-	pub fn agents(&self) -> Vec<Agent> {
-		agents_of(self.store.records())
+	/// Periodic watcher pass: re-reads state under `self.lock`, enforces all endpoints for live and
+	/// pending-undo launches, and settles any completed endpoint undos.
+	pub fn watch_tick(&self) {
+		let _guard = self.lock();
+		let records = self.store.records();
+		let live = agents_of(&records);
+		let gone = pending_gone(&records, &live);
+		if live.is_empty() && gone.is_empty() {
+			return;
+		}
+		if self.platform.enforce_endpoints(&live, &gone).is_ok() {
+			self.settle_gone_locked(&gone);
+		}
 	}
 
+	/// Fast UI watcher pass for newly started interactive-session processes, synchronized under
+	/// `self.lock`.
+	pub fn watch_ui_tick(&self, processes: &[(u32, u32)]) {
+		if processes.is_empty() {
+			return;
+		}
+		let _guard = self.lock();
+		let records = self.store.records();
+		let live = agents_of(&records);
+		let gone = pending_gone(&records, &live);
+		if live.is_empty() && gone.is_empty() {
+			return;
+		}
+		self.platform.enforce_ui(&live, &gone, processes);
+	}
+
+	/// Service-restart watcher pass: re-reads state under `self.lock`, enforces `service`'s ports
+	/// for live and pending-undo launches, and returns the enforced port names plus the live launches
+	/// to inspect for connections made during the restart window.
+	pub fn enforce_service_for_restart(&self, service: &str) -> Result<(Vec<String>, Vec<LiveTarget>), String> {
+		let _guard = self.lock();
+		let records = self.store.records();
+		let live = agents_of(&records);
+		let gone = pending_gone(&records, &live);
+		let targets: Vec<LiveTarget> = records
+			.iter()
+			.filter(|r| !r.deleting && r.attached && r.compartment.is_some())
+			.filter_map(|r| {
+				Some(LiveTarget {
+					agent: r.agent.clone(),
+					namespace: r.namespace.clone(),
+					sid: r.sid.clone()?,
+					session: r.session,
+				})
+			})
+			.collect();
+		if live.is_empty() && gone.is_empty() {
+			return Ok((Vec::new(), Vec::new()));
+		}
+		let ports = self.platform.enforce_service(service, &live, &gone)?;
+		Ok((ports, targets))
+	}
+
+	/// Records `reason` on a still-live launch under `self.lock`, never resurrecting a deleted record
+	/// and never overwriting a deleting or newer launch.
+	pub fn mark_ended(&self, agent: &str, namespace: &str, sid: &str, reason: &str) -> bool {
+		let _guard = self.lock();
+		let Some(mut record) = self.store.records().into_iter().find(|r| {
+			r.agent == agent && r.namespace == namespace && !r.deleting && r.attached && r.sid.as_deref() == Some(sid)
+		}) else {
+			return false;
+		};
+		if record.ended.is_some() {
+			return false;
+		}
+		record.ended = Some(reason.into());
+		self.store.update_if_match(&record.agent, &record.namespace, &record).unwrap_or(false)
+	}
+
+	/// Detaches every session of `owner`'s that is gone (or pending undo); answers their accounts.
 	pub fn sweep(&self, owner: &str) -> Vec<String> {
-		let mut removed = Vec::new();
-		self.retry_leaving();
-		for group in self.store.groups().into_iter().filter(|g| g.owner == owner) {
-			for (agent, sid) in &group.members {
-				// Gone, or its name now another account's: Windows may give a deleted account's name to a
-				// new one.
-				let now = self.platform.marker(owner, agent).and_then(|marker| marker.sid);
-				if now.as_ref() != Some(sid) {
-					self.leave(|name, member| name == agent && member == sid);
+		let records = {
+			let _guard = self.lock();
+			self.retry_leaving_locked();
+			for group in self.store.groups().into_iter().filter(|g| g.owner == owner) {
+				for (agent, sid) in &group.members {
+					// Gone, or its name now another account's: Windows may give a deleted account's name
+					// to a new one.
+					let now = self.platform.marker(owner, agent).and_then(|marker| marker.sid);
+					if now.as_ref() != Some(sid) {
+						self.leave_locked(|name, member| name == agent && member == sid);
+					}
 				}
 			}
-		}
-		for record in self.store.records().into_iter().filter(|r| r.owner == owner) {
+			self.store.records().into_iter().filter(|r| r.owner == owner).collect::<Vec<_>>()
+		};
+		let mut removed = Vec::new();
+		for record in records {
 			let marker = self.platform.marker(owner, &record.agent);
-			if swept(&record, marker.as_ref(), &self.platform.sessions_of(&record.agent))
-				&& self.detach(&record).is_ok()
-			{
+			let sessions = self.platform.sessions_of(&record.agent, record.sid.as_deref());
+			if swept(&record, marker.as_ref(), &sessions) && self.detach(&record).is_ok() {
 				removed.push(record.agent);
 			}
 		}
 		removed
 	}
 
-	/// As the service starts: relays again for every session still running, and every other one
-	/// detached. A session whose compartment was never set is detached too.
+	/// As the service starts: relays again for every live attached session, and detaches every other
+	/// one (including mid-attach crash records and pending deleting records).
 	pub fn recover(&self) {
-		for record in self.store.records() {
+		let records = {
+			let _guard = self.lock();
+			self.store.records()
+		};
+		for record in records {
 			let marker = self.platform.marker(&record.owner, &record.agent);
-			let live = !swept(&record, marker.as_ref(), &self.platform.sessions_of(&record.agent));
+			let sessions = self.platform.sessions_of(&record.agent, record.sid.as_deref());
+			let live = !swept(&record, marker.as_ref(), &sessions);
 			match record.compartment {
-				Some(compartment) if live && record.owner == self.owner => {
+				Some(compartment) if live && record.owner == self.owner && record.sid.is_some() => {
 					if self.platform.start_relay(compartment, record.proxy_port, &record.secret, &record.owner).is_err()
 					{
 						let _ = self.detach(&record);
@@ -492,148 +844,279 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				}
 			}
 		}
-		self.retry_leaving();
+		let _guard = self.lock();
+		self.retry_leaving_locked();
 		// A service that restarted while the helper didn't run made its ports again without them.
-		let _ = self.platform.enforce_endpoints(&self.agents(), &[]);
+		let records = self.store.records();
+		let live = agents_of(&records);
+		let gone = pending_gone(&records, &live);
+		if (!live.is_empty() || !gone.is_empty()) && self.platform.enforce_endpoints(&live, &gone).is_ok() {
+			self.settle_gone_locked(&gone);
+		}
 	}
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use std::cell::RefCell;
 	use std::collections::BTreeMap;
+	use std::sync::{Arc, Mutex as StdMutex};
 
 	const OWNER: &str = "S-1-5-21-1-2-3-1001";
 	const APP: &str = "chopin-0a1b2c3d";
 	const SECRET: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNO_-";
+	const GROUP: &str = "chopin-0a1b2c3d-00112233445566ff";
 
 	#[derive(Default)]
-	struct Fake {
-		markers: RefCell<BTreeMap<String, Marker>>,
-		sessions: RefCell<BTreeMap<String, Vec<u32>>>,
+	struct FakeState {
+		markers: BTreeMap<String, Marker>,
+		sessions: BTreeMap<String, Vec<u32>>,
 		port_owner: Option<String>,
-		calls: RefCell<Vec<String>>,
-		compartments: RefCell<u32>,
-		mapped: RefCell<BTreeMap<u32, u32>>,
+		calls: Vec<String>,
+		compartments: u32,
+		mapped: BTreeMap<u32, u32>,
 		fail_relay: bool,
+		fail_reset_mapping: bool,
 		slow_delete: bool,
-		groups: RefCell<BTreeMap<String, String>>,
-		endpoints: RefCell<Vec<String>>,
+		groups: BTreeMap<String, String>,
+		endpoints: Vec<String>,
 		fail_endpoints: bool,
-		refuse_removal: RefCell<bool>,
+		fail_endpoints_once: bool,
+		refuse_removal: bool,
+	}
+
+	#[derive(Default)]
+	struct Fake(StdMutex<FakeState>);
+
+	impl Fake {
+		fn lock(&self) -> std::sync::MutexGuard<'_, FakeState> {
+			self.0.lock().unwrap()
+		}
 	}
 
 	impl Platform for &Fake {
 		fn marker(&self, owner: &str, agent: &str) -> Option<Marker> {
 			if owner == OWNER {
-				self.markers.borrow().get(agent).cloned()
+				self.lock().markers.get(agent).cloned()
 			} else {
 				None
 			}
 		}
-		fn sessions_of(&self, agent: &str) -> Vec<u32> {
-			self.sessions.borrow().get(agent).cloned().unwrap_or_default()
+		fn sessions_of(&self, agent: &str, _sid: Option<&str>) -> Vec<u32> {
+			self.lock().sessions.get(agent).cloned().unwrap_or_default()
 		}
 		fn listener_owner(&self, _port: u16) -> Option<String> {
-			self.port_owner.clone()
+			self.lock().port_owner.clone()
 		}
 		fn new_namespace_id(&self) -> String {
-			format!("ns-{}", self.calls.borrow().len())
+			format!("ns-{}", self.lock().calls.len())
 		}
 		fn create_compartment(&self, id: &str) -> Result<u32, String> {
-			*self.compartments.borrow_mut() += 1;
-			let c = 1 + *self.compartments.borrow();
-			self.calls.borrow_mut().push(format!("create {id} -> {c}"));
+			let mut s = self.lock();
+			s.compartments += 1;
+			let c = 1 + s.compartments;
+			s.calls.push(format!("create {id} -> {c}"));
 			Ok(c)
 		}
 		fn delete_compartment(&self, record: &Record) -> Result<Deleted, String> {
-			self.calls.borrow_mut().push(format!("delete {}", record.namespace));
-			Ok(if self.slow_delete { Deleted::Later } else { Deleted::Now })
+			let mut s = self.lock();
+			s.calls.push(format!("delete {}", record.namespace));
+			Ok(if s.slow_delete { Deleted::Later } else { Deleted::Now })
 		}
 		fn set_session_compartment(&self, session: u32, compartment: u32) -> Result<(), String> {
-			self.calls.borrow_mut().push(format!("map {session} -> {compartment}"));
-			self.mapped.borrow_mut().insert(session, compartment);
+			let mut s = self.lock();
+			s.calls.push(format!("map {session} -> {compartment}"));
+			if compartment == 1 && s.fail_reset_mapping {
+				return Err("session busy".into());
+			}
+			s.mapped.insert(session, compartment);
 			Ok(())
 		}
 		fn start_relay(&self, compartment: u32, port: u16, _secret: &str, owner: &str) -> Result<(), String> {
-			self.calls.borrow_mut().push(format!("relay {compartment} :{port} for {owner}"));
-			if self.fail_relay {
+			let mut s = self.lock();
+			s.calls.push(format!("relay {compartment} :{port} for {owner}"));
+			if s.fail_relay {
 				Err("port taken".into())
 			} else {
 				Ok(())
 			}
 		}
 		fn stop_relay(&self, compartment: u32) {
-			self.calls.borrow_mut().push(format!("stop relay {compartment}"));
+			self.lock().calls.push(format!("stop relay {compartment}"));
 		}
 		fn group_sid(&self, name: &str) -> Option<String> {
-			self.groups.borrow().get(name).cloned()
+			self.lock().groups.get(name).cloned()
 		}
 		fn create_group(&self, name: &str) -> Result<String, String> {
-			let sid = format!("S-1-5-21-1-2-3-{}", 2000 + self.groups.borrow().len());
-			self.groups.borrow_mut().insert(name.into(), sid.clone());
-			self.calls.borrow_mut().push(format!("create group {name}"));
+			let mut s = self.lock();
+			let sid = format!("S-1-5-21-1-2-3-{}", 2000 + s.groups.len());
+			s.groups.insert(name.into(), sid.clone());
+			s.calls.push(format!("create group {name}"));
 			Ok(sid)
 		}
 		fn add_member(&self, group: &str, member: &str) -> Result<(), String> {
-			self.calls.borrow_mut().push(format!("add {member} to {group}"));
+			self.lock().calls.push(format!("add {member} to {group}"));
 			Ok(())
 		}
 		fn remove_member(&self, group: &str, member: &str) -> Result<(), String> {
-			self.calls.borrow_mut().push(format!("remove {member} from {group}"));
-			if *self.refuse_removal.borrow() {
+			let mut s = self.lock();
+			s.calls.push(format!("remove {member} from {group}"));
+			if s.refuse_removal {
 				return Err("access denied".into());
 			}
 			Ok(())
 		}
 		fn delete_group(&self, name: &str) -> Result<(), String> {
-			self.groups.borrow_mut().remove(name);
-			self.calls.borrow_mut().push(format!("delete group {name}"));
+			let mut s = self.lock();
+			s.groups.remove(name);
+			s.calls.push(format!("delete group {name}"));
 			Ok(())
 		}
 		fn enforce_endpoints(&self, agents: &[Agent], gone: &[String]) -> Result<(), String> {
+			let mut s = self.lock();
 			let agents: Vec<String> = agents.iter().map(|a| format!("{}@{}", a.sid, a.session)).collect();
-			self.endpoints.borrow_mut().push(format!("deny [{}] gone [{}]", agents.join(" "), gone.join(" ")));
-			if self.fail_endpoints {
+			s.endpoints.push(format!("deny [{}] gone [{}]", agents.join(" "), gone.join(" ")));
+			if s.fail_endpoints_once {
+				s.fail_endpoints_once = false;
+				return Err("Spooler: transient error".into());
+			}
+			if s.fail_endpoints {
 				Err("Dnscache: access denied".into())
 			} else {
 				Ok(())
 			}
 		}
+		fn enforce_service(&self, service: &str, agents: &[Agent], gone: &[String]) -> Result<Vec<String>, String> {
+			let mut s = self.lock();
+			let agents: Vec<String> = agents.iter().map(|a| format!("{}@{}", a.sid, a.session)).collect();
+			s.endpoints.push(format!("svc {service} deny [{}] gone [{}]", agents.join(" "), gone.join(" ")));
+			Ok(vec![crate::endpoints::DNS_PORT.into()])
+		}
+	}
+
+	impl Platform for Arc<Fake> {
+		fn marker(&self, owner: &str, agent: &str) -> Option<Marker> {
+			(&**self).marker(owner, agent)
+		}
+		fn sessions_of(&self, agent: &str, sid: Option<&str>) -> Vec<u32> {
+			(&**self).sessions_of(agent, sid)
+		}
+		fn listener_owner(&self, port: u16) -> Option<String> {
+			(&**self).listener_owner(port)
+		}
+		fn new_namespace_id(&self) -> String {
+			(&**self).new_namespace_id()
+		}
+		fn create_compartment(&self, id: &str) -> Result<u32, String> {
+			(&**self).create_compartment(id)
+		}
+		fn delete_compartment(&self, record: &Record) -> Result<Deleted, String> {
+			(&**self).delete_compartment(record)
+		}
+		fn set_session_compartment(&self, session: u32, compartment: u32) -> Result<(), String> {
+			(&**self).set_session_compartment(session, compartment)
+		}
+		fn start_relay(&self, compartment: u32, port: u16, secret: &str, owner: &str) -> Result<(), String> {
+			(&**self).start_relay(compartment, port, secret, owner)
+		}
+		fn stop_relay(&self, compartment: u32) {
+			(&**self).stop_relay(compartment)
+		}
+		fn group_sid(&self, name: &str) -> Option<String> {
+			(&**self).group_sid(name)
+		}
+		fn create_group(&self, name: &str) -> Result<String, String> {
+			(&**self).create_group(name)
+		}
+		fn add_member(&self, group: &str, member: &str) -> Result<(), String> {
+			(&**self).add_member(group, member)
+		}
+		fn remove_member(&self, group: &str, member: &str) -> Result<(), String> {
+			(&**self).remove_member(group, member)
+		}
+		fn delete_group(&self, name: &str) -> Result<(), String> {
+			(&**self).delete_group(name)
+		}
+		fn enforce_endpoints(&self, agents: &[Agent], gone: &[String]) -> Result<(), String> {
+			(&**self).enforce_endpoints(agents, gone)
+		}
+		fn enforce_service(&self, service: &str, agents: &[Agent], gone: &[String]) -> Result<Vec<String>, String> {
+			(&**self).enforce_service(service, agents, gone)
+		}
 	}
 
 	#[derive(Default)]
-	struct Memory(RefCell<BTreeMap<String, Record>>, RefCell<BTreeMap<String, Group>>);
+	struct Memory(StdMutex<(BTreeMap<String, Record>, BTreeMap<String, Group>)>);
+
 	impl Store for &Memory {
 		fn records(&self) -> Vec<Record> {
-			self.0.borrow().values().cloned().collect()
+			self.0.lock().unwrap().0.values().cloned().collect()
 		}
-		fn save(&self, record: &Record) {
-			self.0.borrow_mut().insert(record.agent.clone(), record.clone());
+		fn create(&self, record: &Record) -> Result<(), String> {
+			self.0.lock().unwrap().0.insert(record.agent.clone(), record.clone());
+			Ok(())
+		}
+		fn update_if_match(&self, agent: &str, namespace: &str, record: &Record) -> Result<bool, String> {
+			let mut guard = self.0.lock().unwrap();
+			let Some(existing) = guard.0.get(agent) else { return Ok(false) };
+			if existing.namespace != namespace {
+				return Ok(false);
+			}
+			guard.0.insert(agent.into(), record.clone());
+			Ok(true)
 		}
 		fn remove(&self, agent: &str) {
-			self.0.borrow_mut().remove(agent);
+			self.0.lock().unwrap().0.remove(agent);
 		}
 		fn groups(&self) -> Vec<Group> {
-			self.1.borrow().values().cloned().collect()
+			self.0.lock().unwrap().1.values().cloned().collect()
 		}
-		fn save_group(&self, group: &Group) {
-			self.1.borrow_mut().insert(group.name.clone(), group.clone());
+		fn save_group(&self, group: &Group) -> Result<(), String> {
+			self.0.lock().unwrap().1.insert(group.name.clone(), group.clone());
+			Ok(())
 		}
 		fn remove_group(&self, name: &str) {
-			self.1.borrow_mut().remove(name);
+			self.0.lock().unwrap().1.remove(name);
+		}
+	}
+
+	impl Store for Arc<Memory> {
+		fn records(&self) -> Vec<Record> {
+			(&**self).records()
+		}
+		fn create(&self, record: &Record) -> Result<(), String> {
+			(&**self).create(record)
+		}
+		fn update_if_match(&self, agent: &str, namespace: &str, record: &Record) -> Result<bool, String> {
+			(&**self).update_if_match(agent, namespace, record)
+		}
+		fn remove(&self, agent: &str) {
+			(&**self).remove(agent)
+		}
+		fn groups(&self) -> Vec<Group> {
+			(&**self).groups()
+		}
+		fn save_group(&self, group: &Group) -> Result<(), String> {
+			(&**self).save_group(group)
+		}
+		fn remove_group(&self, name: &str) {
+			(&**self).remove_group(name)
 		}
 	}
 
 	fn fake() -> Fake {
-		let fake = Fake { port_owner: Some(OWNER.into()), ..Default::default() };
-		fake.markers
-			.borrow_mut()
-			.insert("E3-M6".into(), Marker { registration_id: APP.into(), sid: Some("S-1-5-21-1-2-3-1006".into()) });
-		fake.markers.borrow_mut().insert("Q1-Q1".into(), Marker { registration_id: "other-app".into(), sid: None });
-		fake.sessions.borrow_mut().insert("E3-M6".into(), vec![4]);
-		fake.sessions.borrow_mut().insert("Q1-Q1".into(), vec![5]);
+		let fake = Fake::default();
+		{
+			let mut s = fake.lock();
+			s.port_owner = Some(OWNER.into());
+			s.markers.insert(
+				"E3-M6".into(),
+				Marker { registration_id: APP.into(), sid: Some("S-1-5-21-1-2-3-1006".into()) },
+			);
+			s.markers.insert("Q1-Q1".into(), Marker { registration_id: "other-app".into(), sid: None });
+			s.sessions.insert("E3-M6".into(), vec![4]);
+			s.sessions.insert("Q1-Q1".into(), vec![5]);
+		}
 		fake
 	}
 
@@ -645,14 +1128,14 @@ mod tests {
 	fn an_attach_records_first_then_relays_then_maps_the_session_and_again_answers_the_same() {
 		let fake = fake();
 		let memory = Memory::default();
-		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
+		let helper = Helper::new(&fake, &memory, OWNER.into());
 		assert_eq!(helper.handle(OWNER, attach("E3-M6")), Response::Attached { ok: true, compartment: 2 });
 		assert_eq!(
-			*fake.calls.borrow(),
+			fake.lock().calls,
 			["create ns-0 -> 2", format!("relay 2 :53129 for {OWNER}").as_str(), "map 4 -> 2"]
 		);
 		assert_eq!(helper.handle(OWNER, attach("E3-M6")), Response::Attached { ok: true, compartment: 2 });
-		assert_eq!(fake.calls.borrow().len(), 3);
+		assert_eq!(fake.lock().calls.len(), 3);
 		let other =
 			Request::Attach { agent: "E3-M6".into(), app_id: APP.into(), proxy_port: 53130, secret: SECRET.into() };
 		assert!(matches!(helper.handle(OWNER, other), Response::Refused { code: "attached", .. }));
@@ -662,7 +1145,7 @@ mod tests {
 	fn only_the_owner_and_only_its_chopin_sessions_get_a_network() {
 		let fake = fake();
 		let memory = Memory::default();
-		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
+		let helper = Helper::new(&fake, &memory, OWNER.into());
 		let refused = |caller: &str, request: Request| match helper.handle(caller, request) {
 			Response::Refused { code, .. } => code,
 			other => panic!("{other:?}"),
@@ -670,45 +1153,68 @@ mod tests {
 		assert_eq!(refused("S-1-5-21-1-2-3-1002", attach("E3-M6")), "not-owner");
 		assert_eq!(refused(OWNER, attach("Q1-Q1")), "not-chopin");
 		assert_eq!(refused(OWNER, attach("Z9-Z9")), "not-yours");
-		fake.sessions.borrow_mut().insert("E3-M6".into(), vec![]);
+		fake.lock().sessions.insert("E3-M6".into(), vec![]);
 		assert_eq!(refused(OWNER, attach("E3-M6")), "no-session");
-		fake.sessions.borrow_mut().insert("E3-M6".into(), vec![4, 6]);
+		fake.lock().sessions.insert("E3-M6".into(), vec![4, 6]);
 		assert_eq!(refused(OWNER, attach("E3-M6")), "no-session");
-		assert!(fake.calls.borrow().is_empty());
-		assert!(memory.0.borrow().is_empty());
+		assert!(fake.lock().calls.is_empty());
+		assert!((&memory).records().is_empty());
+	}
+
+	#[test]
+	fn attach_fails_closed_when_marker_sid_is_missing() {
+		let fake = fake();
+		fake.lock().markers.insert("E3-M6".into(), Marker { registration_id: APP.into(), sid: None });
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		assert!(matches!(helper.handle(OWNER, attach("E3-M6")), Response::Refused { code: "not-yours", .. }));
+		assert!(fake.lock().calls.is_empty());
+		assert!((&memory).records().is_empty());
+	}
+
+	#[test]
+	fn admit_attach_never_treats_a_deleting_record_as_live() {
+		let fake = fake();
+		fake.lock().slow_delete = true;
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		assert_eq!(helper.handle(OWNER, attach("E3-M6")), Response::Attached { ok: true, compartment: 2 });
+		assert_eq!(helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() }), Response::Done { ok: true });
+		// Record is still present with deleting=true while HNS namespace deletes in TIME_WAIT.
+		assert!(matches!(helper.handle(OWNER, attach("E3-M6")), Response::Refused { code: "attached", .. }));
 	}
 
 	#[test]
 	fn the_relay_leads_only_to_a_port_the_owner_listens_on() {
-		let mut fake = fake();
-		fake.port_owner = Some("S-1-5-21-1-2-3-1007".into());
+		let fake = fake();
+		fake.lock().port_owner = Some("S-1-5-21-1-2-3-1007".into());
 		let memory = Memory::default();
-		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
+		let helper = Helper::new(&fake, &memory, OWNER.into());
 		assert!(matches!(helper.handle(OWNER, attach("E3-M6")), Response::Refused { code: "not-your-port", .. }));
 	}
 
 	#[test]
 	fn a_failed_attach_leaves_nothing() {
-		let mut fake = fake();
-		fake.fail_relay = true;
+		let fake = fake();
+		fake.lock().fail_relay = true;
 		let memory = Memory::default();
-		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
+		let helper = Helper::new(&fake, &memory, OWNER.into());
 		assert!(matches!(helper.handle(OWNER, attach("E3-M6")), Response::Refused { code: "compartment-failed", .. }));
-		assert!(memory.0.borrow().is_empty());
-		assert_eq!(fake.calls.borrow().last().map(String::as_str), Some("delete ns-0"));
-		assert!(fake.mapped.borrow().is_empty());
+		assert!((&memory).records().is_empty());
+		assert_eq!(fake.lock().calls.last().map(String::as_str), Some("delete ns-0"));
+		assert!(fake.lock().mapped.is_empty());
 	}
 
 	#[test]
 	fn a_detach_maps_the_session_back_before_it_closes_the_relay_and_deletes_the_namespace() {
 		let fake = fake();
 		let memory = Memory::default();
-		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
+		let helper = Helper::new(&fake, &memory, OWNER.into());
 		helper.handle(OWNER, attach("E3-M6"));
-		fake.calls.borrow_mut().clear();
+		fake.lock().calls.clear();
 		assert_eq!(helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() }), Response::Done { ok: true });
-		assert_eq!(*fake.calls.borrow(), ["map 4 -> 1", "stop relay 2", "delete ns-0"]);
-		assert!(memory.0.borrow().is_empty());
+		assert_eq!(fake.lock().calls, ["map 4 -> 1", "stop relay 2", "delete ns-0"]);
+		assert!((&memory).records().is_empty());
 		// Detaching what isn't there is done already.
 		assert_eq!(helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() }), Response::Done { ok: true });
 	}
@@ -717,14 +1223,12 @@ mod tests {
 	fn the_sweep_detaches_only_sessions_that_are_gone() {
 		let fake = fake();
 		let memory = Memory::default();
-		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
+		let helper = Helper::new(&fake, &memory, OWNER.into());
 		helper.handle(OWNER, attach("E3-M6"));
 		assert_eq!(helper.handle(OWNER, Request::Sweep), Response::Swept { ok: true, removed: vec![] });
-		fake.sessions.borrow_mut().insert("E3-M6".into(), vec![]);
+		fake.lock().sessions.insert("E3-M6".into(), vec![]);
 		assert_eq!(helper.handle(OWNER, Request::Sweep), Response::Swept { ok: true, removed: vec!["E3-M6".into()] });
-		// A session gone still has its mapping undone, which Windows keeps and which would hold the
-		// namespace.
-		assert!(fake.calls.borrow().ends_with(&[
+		assert!(fake.lock().calls.ends_with(&[
 			"map 4 -> 1".to_string(),
 			"stop relay 2".to_string(),
 			"delete ns-0".to_string()
@@ -735,102 +1239,250 @@ mod tests {
 	fn on_start_the_helper_relays_again_for_live_sessions_and_detaches_the_rest() {
 		let fake = fake();
 		let memory = Memory::default();
-		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
+		let helper = Helper::new(&fake, &memory, OWNER.into());
 		helper.handle(OWNER, attach("E3-M6"));
-		(&memory).save(&Record {
-			agent: "K7-A8".into(),
-			owner: OWNER.into(),
-			app_id: APP.into(),
-			proxy_port: 53129,
-			secret: SECRET.into(),
-			namespace: "ns-crashed".into(),
-			session: 9,
-			sid: None,
-			compartment: None,
-			ended: None,
-			deleting: false,
-		});
-		fake.calls.borrow_mut().clear();
+		// A mid-attach crash record (attached = false) must be detached, never resumed as live.
+		(&memory)
+			.create(&Record {
+				agent: "K7-A8".into(),
+				owner: OWNER.into(),
+				app_id: APP.into(),
+				proxy_port: 53129,
+				secret: SECRET.into(),
+				namespace: "ns-crashed".into(),
+				session: 9,
+				sid: None,
+				compartment: None,
+				ended: None,
+				attached: false,
+				deleting: false,
+				endpoints_undone: true,
+				namespace_deleted: false,
+			})
+			.unwrap();
+		fake.lock().calls.clear();
 		helper.recover();
-		assert_eq!(*fake.calls.borrow(), ["relay 2 :53129 for S-1-5-21-1-2-3-1001", "map 9 -> 1", "delete ns-crashed"]);
+		assert_eq!(fake.lock().calls, ["relay 2 :53129 for S-1-5-21-1-2-3-1001", "map 9 -> 1", "delete ns-crashed"]);
 		assert_eq!((&memory).records().len(), 1);
 	}
 
 	#[test]
 	fn a_namespace_windows_still_holds_is_deleted_in_the_background_and_its_record_kept_until_then() {
-		let mut fake = fake();
-		fake.slow_delete = true;
+		let fake = fake();
+		fake.lock().slow_delete = true;
 		let memory = Memory::default();
-		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
+		let helper = Helper::new(&fake, &memory, OWNER.into());
 		helper.handle(OWNER, attach("E3-M6"));
 		assert_eq!(helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() }), Response::Done { ok: true });
 		let kept = (&memory).records();
 		assert_eq!(kept.len(), 1);
 		assert!(kept[0].deleting);
-		// Swept again, as after a restart, its deletion is asked for again, and nothing else is done.
-		fake.calls.borrow_mut().clear();
+		assert!(kept[0].endpoints_undone);
+		assert!(!kept[0].namespace_deleted);
+		// Swept again, as after a restart, its deletion is asked for again.
+		fake.lock().calls.clear();
 		helper.recover();
-		assert_eq!(*fake.calls.borrow(), ["map 4 -> 1", "stop relay 2", "delete ns-0"]);
+		assert_eq!(fake.lock().calls, ["map 4 -> 1", "stop relay 2", "delete ns-0"]);
+		// Once background HcnDeleteNamespace finishes, complete_namespace_delete removes the record.
+		helper.complete_namespace_delete("E3-M6", "ns-0");
+		assert!((&memory).records().is_empty());
+	}
+
+	#[test]
+	fn forget_keeps_record_until_both_endpoint_undo_and_namespace_delete_succeed() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		helper.handle(OWNER, attach("E3-M6"));
+
+		// Endpoints fail during detach while namespace deletes immediately: record must stay pending.
+		fake.lock().fail_endpoints = true;
+		assert!(matches!(
+			helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() }),
+			Response::Refused { code: "detach-failed", .. }
+		));
+		let kept = (&memory).records();
+		assert_eq!(kept.len(), 1);
+		assert!(kept[0].deleting);
+		assert!(!kept[0].endpoints_undone);
+		assert!(kept[0].namespace_deleted);
+
+		// Once endpoints recover, sweep retries endpoint undo and removes the record without
+		// re-deleting the already-deleted namespace.
+		fake.lock().fail_endpoints = false;
+		fake.lock().calls.clear();
+		fake.lock().endpoints.clear();
+		assert_eq!(helper.handle(OWNER, Request::Sweep), Response::Swept { ok: true, removed: vec!["E3-M6".into()] });
+		assert!((&memory).records().is_empty());
+		assert_eq!(fake.lock().endpoints, ["deny [] gone [S-1-5-21-1-2-3-1006]"]);
+		assert!(fake.lock().calls.is_empty());
+	}
+
+	#[test]
+	fn async_namespace_completion_keeps_record_when_endpoints_are_still_pending_and_watch_tick_finishes_it() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		helper.handle(OWNER, attach("E3-M6"));
+
+		fake.lock().slow_delete = true;
+		fake.lock().fail_endpoints = true;
+		assert!(matches!(
+			helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() }),
+			Response::Refused { code: "detach-failed", .. }
+		));
+		// Background deletion finishes first while endpoint undo still hasn't succeeded.
+		helper.complete_namespace_delete("E3-M6", "ns-0");
+		let kept = (&memory).records();
+		assert_eq!(kept.len(), 1);
+		assert!(kept[0].namespace_deleted && !kept[0].endpoints_undone);
+
+		// Periodic watcher tick succeeds on endpoints and removes the now-fully-undone record.
+		fake.lock().fail_endpoints = false;
+		helper.watch_tick();
+		assert!((&memory).records().is_empty());
 	}
 
 	#[test]
 	fn a_session_id_windows_reused_for_a_later_launch_keeps_that_launchs_network() {
 		let fake = fake();
-		fake.markers.borrow_mut().insert("K7-A8".into(), Marker { registration_id: APP.into(), sid: None });
+		fake.lock()
+			.markers
+			.insert("K7-A8".into(), Marker { registration_id: APP.into(), sid: Some("S-1-5-21-1-2-3-1008".into()) });
 		let memory = Memory::default();
-		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
+		let helper = Helper::new(&fake, &memory, OWNER.into());
 		helper.handle(OWNER, attach("E3-M6"));
 		// E3-M6's session ended without a detach; Windows gave its id, 4, to K7-A8, attached since.
-		fake.sessions.borrow_mut().insert("E3-M6".into(), vec![]);
-		fake.sessions.borrow_mut().insert("K7-A8".into(), vec![4]);
+		fake.lock().sessions.insert("E3-M6".into(), vec![]);
+		fake.lock().sessions.insert("K7-A8".into(), vec![4]);
 		let mut later = (&memory).records()[0].clone();
 		later.agent = "K7-A8".into();
 		later.namespace = "ns-later".into();
+		later.sid = Some("S-1-5-21-1-2-3-1008".into());
 		later.compartment = Some(9);
-		(&memory).save(&later);
-		fake.calls.borrow_mut().clear();
+		(&memory).create(&later).unwrap();
+		fake.lock().calls.clear();
 		assert_eq!(helper.handle(OWNER, Request::Sweep), Response::Swept { ok: true, removed: vec!["E3-M6".into()] });
-		assert_eq!(*fake.calls.borrow(), ["stop relay 2", "delete ns-0"]);
+		assert_eq!(fake.lock().calls, ["stop relay 2", "delete ns-0"]);
 	}
 
-	const GROUP: &str = "chopin-0a1b2c3d-00112233445566ff";
+	#[test]
+	fn session_id_reuse_ignores_deleting_records() {
+		let fake = fake();
+		fake.lock()
+			.markers
+			.insert("K7-A8".into(), Marker { registration_id: APP.into(), sid: Some("S-1-5-21-1-2-3-1008".into()) });
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		// Launch 1 on session 4 detaches into TIME_WAIT (deleting = true).
+		fake.lock().slow_delete = true;
+		helper.handle(OWNER, attach("E3-M6"));
+		helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() });
+		assert!((&memory).records()[0].deleting);
+
+		// Launch 2 starts on reused session 4, attaches, and detaches synchronously.
+		fake.lock().slow_delete = false;
+		fake.lock().sessions.insert("E3-M6".into(), vec![]);
+		fake.lock().sessions.insert("K7-A8".into(), vec![4]);
+		assert_eq!(helper.handle(OWNER, attach("K7-A8")), Response::Attached { ok: true, compartment: 3 });
+		fake.lock().calls.clear();
+		assert_eq!(helper.handle(OWNER, Request::Detach { agent: "K7-A8".into() }), Response::Done { ok: true });
+		// Launch 1's deleting record must NOT suppress resetting session 4 back to compartment 1.
+		assert_eq!(fake.lock().calls, ["map 4 -> 1", "stop relay 3", "delete ns-6"]);
+	}
+
+	#[test]
+	fn detach_persists_deleting_before_resetting_session_compartment_so_failed_reset_never_leaves_live() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		helper.handle(OWNER, attach("E3-M6"));
+		fake.lock().fail_reset_mapping = true;
+		assert!(matches!(
+			helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() }),
+			Response::Refused { code: "detach-failed", .. }
+		));
+		let kept = (&memory).records();
+		assert_eq!(kept.len(), 1);
+		assert!(kept[0].deleting && !kept[0].attached && !kept[0].namespace_deleted);
+		// Re-attaching must be refused, and recovery/sweep finishes deleting once reset succeeds.
+		assert!(matches!(helper.handle(OWNER, attach("E3-M6")), Response::Refused { code: "attached", .. }));
+		fake.lock().fail_reset_mapping = false;
+		assert_eq!(helper.handle(OWNER, Request::Sweep), Response::Swept { ok: true, removed: vec!["E3-M6".into()] });
+		assert!((&memory).records().is_empty());
+	}
+
+	#[test]
+	fn end_connected_never_resurrects_a_detached_record() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		helper.handle(OWNER, attach("E3-M6"));
+		let (_, targets) = helper.enforce_service_for_restart(crate::endpoints::DNS_SERVICE).unwrap();
+		assert_eq!(targets.len(), 1);
+		// Launch detaches while connected_to was inspecting handles outside the lock.
+		assert_eq!(helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() }), Response::Done { ok: true });
+		assert!((&memory).records().is_empty());
+		// Late mark_ended must return false and never recreate the deleted record.
+		assert!(!helper.mark_ended(&targets[0].agent, &targets[0].namespace, &targets[0].sid, "DNS restarted"));
+		assert!((&memory).records().is_empty());
+	}
 
 	#[test]
 	fn a_planners_launch_joins_its_group_before_sign_in_and_leaves_it_at_detach() {
 		let fake = fake();
 		let memory = Memory::default();
-		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
+		let helper = Helper::new(&fake, &memory, OWNER.into());
 		let join = |agent: &str| Request::Join { agent: agent.into(), app_id: APP.into(), group: GROUP.into() };
 		assert_eq!(
 			helper.handle(OWNER, join("E3-M6")),
 			Response::Joined { ok: true, sid: "S-1-5-21-1-2-3-2000".into() }
 		);
-		assert_eq!(
-			*fake.calls.borrow(),
-			[format!("create group {GROUP}"), format!("add S-1-5-21-1-2-3-1006 to {GROUP}")]
-		);
+		assert_eq!(fake.lock().calls, [format!("create group {GROUP}"), format!("add S-1-5-21-1-2-3-1006 to {GROUP}")]);
 		// The same join again changes nothing.
 		helper.handle(OWNER, join("E3-M6"));
-		assert_eq!(fake.calls.borrow().len(), 2);
+		assert_eq!(fake.lock().calls.len(), 2);
 		helper.handle(OWNER, attach("E3-M6"));
-		fake.calls.borrow_mut().clear();
+		fake.lock().calls.clear();
 		helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() });
-		assert_eq!(fake.calls.borrow()[0], format!("remove S-1-5-21-1-2-3-1006 from {GROUP}"));
+		assert_eq!(fake.lock().calls[0], format!("remove S-1-5-21-1-2-3-1006 from {GROUP}"));
 		assert!((&memory).groups()[0].members.is_empty());
 		assert_eq!(helper.handle(OWNER, Request::Drop { group: GROUP.into() }), Response::Done { ok: true });
-		assert!(fake.calls.borrow().ends_with(&[format!("delete group {GROUP}")]));
+		assert!(fake.lock().calls.ends_with(&[format!("delete group {GROUP}")]));
+	}
+
+	#[test]
+	fn detaching_stale_record_matches_group_member_by_sid_not_reused_name() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		let join = |agent: &str| Request::Join { agent: agent.into(), app_id: APP.into(), group: GROUP.into() };
+		// Launch 1 (E3-M6, SID 1006) joins and attaches, then dies without detaching.
+		helper.handle(OWNER, join("E3-M6"));
+		helper.handle(OWNER, attach("E3-M6"));
+		// Windows reuses E3-M6 for Launch 2 (SID 1009), which joins the Planner group.
+		fake.lock()
+			.markers
+			.insert("E3-M6".into(), Marker { registration_id: APP.into(), sid: Some("S-1-5-21-1-2-3-1009".into()) });
+		fake.lock().sessions.insert("E3-M6".into(), vec![]);
+		helper.handle(OWNER, join("E3-M6"));
+		// Sweeping Launch 1's stale record detaches SID 1006 without stripping Launch 2 (SID 1009).
+		fake.lock().calls.clear();
+		assert_eq!(helper.handle(OWNER, Request::Sweep), Response::Swept { ok: true, removed: vec!["E3-M6".into()] });
+		assert!(!fake.lock().calls.iter().any(|c| c.contains("remove S-1-5-21-1-2-3-1009")));
+		assert_eq!((&memory).groups()[0].members, [("E3-M6".to_string(), "S-1-5-21-1-2-3-1009".to_string())]);
 	}
 
 	#[test]
 	fn only_groups_the_helper_made_for_the_owner_are_joined_or_dropped() {
 		let fake = fake();
-		fake.groups.borrow_mut().insert(GROUP.into(), "S-1-5-21-9-9-9-500".into());
+		fake.lock().groups.insert(GROUP.into(), "S-1-5-21-9-9-9-500".into());
 		let memory = Memory::default();
-		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
+		let helper = Helper::new(&fake, &memory, OWNER.into());
 		let join = Request::Join { agent: "E3-M6".into(), app_id: APP.into(), group: GROUP.into() };
 		assert!(matches!(helper.handle(OWNER, join), Response::Refused { code: "not-chopin", .. }));
 		assert_eq!(helper.handle(OWNER, Request::Drop { group: GROUP.into() }), Response::Done { ok: true });
-		assert!(fake.calls.borrow().is_empty());
+		assert!(fake.lock().calls.is_empty());
 		let stranger = Request::Join {
 			agent: "Z9-Z9".into(),
 			app_id: APP.into(),
@@ -843,21 +1495,23 @@ mod tests {
 	fn the_machines_endpoints_deny_an_attached_account_until_it_is_detached() {
 		let fake = fake();
 		let memory = Memory::default();
-		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
+		let helper = Helper::new(&fake, &memory, OWNER.into());
 		helper.handle(OWNER, attach("E3-M6"));
-		assert_eq!(*fake.endpoints.borrow(), ["deny [S-1-5-21-1-2-3-1006@4] gone []"]);
+		assert_eq!(fake.lock().endpoints, ["deny [S-1-5-21-1-2-3-1006@4] gone []"]);
 		helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() });
-		assert_eq!(fake.endpoints.borrow()[1], "deny [] gone [S-1-5-21-1-2-3-1006]");
+		assert_eq!(fake.lock().endpoints[1], "deny [] gone [S-1-5-21-1-2-3-1006]");
 	}
 
 	#[test]
 	fn an_attach_whose_endpoints_cant_be_closed_is_refused_and_undone() {
-		let fake = Fake { fail_endpoints: true, ..fake() };
+		// Transient failure on attach; undo succeeds and removes the record cleanly.
+		let fake1 = fake();
+		fake1.lock().fail_endpoints_once = true;
 		let memory = Memory::default();
-		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
+		let helper = Helper::new(&fake1, &memory, OWNER.into());
 		assert!(matches!(helper.handle(OWNER, attach("E3-M6")), Response::Refused { code: "endpoints-failed", .. }));
 		assert_eq!(
-			*fake.calls.borrow(),
+			fake1.lock().calls,
 			[
 				"create ns-0 -> 2",
 				format!("relay 2 :53129 for {OWNER}").as_str(),
@@ -868,16 +1522,34 @@ mod tests {
 			]
 		);
 		assert!((&memory).records().is_empty());
+
+		// Persistent failure on both attach and undo keeps the record pending until sweep retries.
+		let fake2 = fake();
+		fake2.lock().fail_endpoints = true;
+		let memory2 = Memory::default();
+		let helper2 = Helper::new(&fake2, &memory2, OWNER.into());
+		assert!(matches!(helper2.handle(OWNER, attach("E3-M6")), Response::Refused { code: "endpoints-failed", .. }));
+		let kept = (&memory2).records();
+		assert_eq!(kept.len(), 1);
+		assert!(kept[0].deleting && !kept[0].endpoints_undone && kept[0].namespace_deleted);
+		fake2.lock().fail_endpoints = false;
+		assert_eq!(helper2.handle(OWNER, Request::Sweep), Response::Swept { ok: true, removed: vec!["E3-M6".into()] });
+		assert!((&memory2).records().is_empty());
 	}
 
 	#[test]
 	fn status_lists_the_launches_the_helper_found_must_end_and_why() {
 		let fake = fake();
 		let memory = Memory::default();
-		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
+		let helper = Helper::new(&fake, &memory, OWNER.into());
 		helper.handle(OWNER, attach("E3-M6"));
 		let record = (&memory).records().pop().unwrap();
-		(&memory).save(&Record { ended: Some("The DNS service restarted.".into()), ..record });
+		assert!(helper.mark_ended(
+			&record.agent,
+			&record.namespace,
+			record.sid.as_deref().unwrap(),
+			"The DNS service restarted."
+		));
 		assert_eq!(
 			helper.handle(OWNER, Request::Status),
 			Response::Status {
@@ -894,23 +1566,22 @@ mod tests {
 	fn a_member_windows_wouldnt_take_out_is_kept_tried_again_and_listed_until_it_is() {
 		let fake = fake();
 		let memory = Memory::default();
-		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
-		let group = "chopin-0a1b2c3d-00112233445566ff";
-		helper.handle(OWNER, Request::Join { agent: "E3-M6".into(), app_id: APP.into(), group: group.into() });
-		*fake.refuse_removal.borrow_mut() = true;
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		helper.handle(OWNER, Request::Join { agent: "E3-M6".into(), app_id: APP.into(), group: GROUP.into() });
+		fake.lock().refuse_removal = true;
 		helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() });
-		let leaving = vec![Leaving { group: group.into(), agent: "E3-M6".into() }];
+		let leaving = vec![Leaving { group: GROUP.into(), agent: "E3-M6".into() }];
 		let Response::Status { leaving: listed, .. } = helper.handle(OWNER, Request::Status) else { panic!() };
 		assert_eq!(listed, leaving);
 		// The next sweep tries again; once Windows takes it out, it is no longer listed.
 		helper.handle(OWNER, Request::Sweep);
 		let Response::Status { leaving: listed, .. } = helper.handle(OWNER, Request::Status) else { panic!() };
 		assert_eq!(listed, leaving);
-		*fake.refuse_removal.borrow_mut() = false;
+		fake.lock().refuse_removal = false;
 		helper.handle(OWNER, Request::Sweep);
 		let Response::Status { leaving: listed, .. } = helper.handle(OWNER, Request::Status) else { panic!() };
 		assert!(listed.is_empty());
-		let removals = fake.calls.borrow().iter().filter(|c| c.starts_with("remove S-1-5-21-1-2-3-1006")).count();
+		let removals = fake.lock().calls.iter().filter(|c| c.starts_with("remove S-1-5-21-1-2-3-1006")).count();
 		assert_eq!(removals, 3);
 	}
 
@@ -918,19 +1589,18 @@ mod tests {
 	fn a_member_joining_again_isnt_taken_out_by_its_earlier_refused_removal() {
 		let fake = fake();
 		let memory = Memory::default();
-		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
-		let group = "chopin-0a1b2c3d-00112233445566ff";
+		let helper = Helper::new(&fake, &memory, OWNER.into());
 		let join =
-			|| helper.handle(OWNER, Request::Join { agent: "E3-M6".into(), app_id: APP.into(), group: group.into() });
+			|| helper.handle(OWNER, Request::Join { agent: "E3-M6".into(), app_id: APP.into(), group: GROUP.into() });
 		join();
-		*fake.refuse_removal.borrow_mut() = true;
+		fake.lock().refuse_removal = true;
 		helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() });
-		*fake.refuse_removal.borrow_mut() = false;
+		fake.lock().refuse_removal = false;
 		join();
 		helper.handle(OWNER, Request::Sweep);
 		let Response::Status { leaving, .. } = helper.handle(OWNER, Request::Status) else { panic!() };
 		assert!(leaving.is_empty());
-		let removals = fake.calls.borrow().iter().filter(|c| c.starts_with("remove S-1-5-21-1-2-3-1006")).count();
+		let removals = fake.lock().calls.iter().filter(|c| c.starts_with("remove S-1-5-21-1-2-3-1006")).count();
 		assert_eq!(removals, 1);
 	}
 
@@ -938,23 +1608,22 @@ mod tests {
 	fn a_new_account_given_a_deleted_ones_name_joins_and_the_old_one_is_taken_out() {
 		let fake = fake();
 		let memory = Memory::default();
-		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
-		let group = "chopin-0a1b2c3d-00112233445566ff";
+		let helper = Helper::new(&fake, &memory, OWNER.into());
 		let join =
-			|| helper.handle(OWNER, Request::Join { agent: "E3-M6".into(), app_id: APP.into(), group: group.into() });
+			|| helper.handle(OWNER, Request::Join { agent: "E3-M6".into(), app_id: APP.into(), group: GROUP.into() });
 		join();
 		// Its account is deleted with no detach, and Windows gives the name to a new account.
-		fake.markers
-			.borrow_mut()
+		fake.lock()
+			.markers
 			.insert("E3-M6".into(), Marker { registration_id: APP.into(), sid: Some("S-1-5-21-1-2-3-1009".into()) });
 		join();
-		let calls = fake.calls.borrow().clone();
-		assert!(calls.iter().any(|c| c == &format!("add S-1-5-21-1-2-3-1009 to {group}")), "{calls:?}");
-		assert!(calls.iter().any(|c| c == &format!("remove S-1-5-21-1-2-3-1006 from {group}")), "{calls:?}");
+		let calls = fake.lock().calls.clone();
+		assert!(calls.iter().any(|c| c == &format!("add S-1-5-21-1-2-3-1009 to {GROUP}")), "{calls:?}");
+		assert!(calls.iter().any(|c| c == &format!("remove S-1-5-21-1-2-3-1006 from {GROUP}")), "{calls:?}");
 		// The new account stays a member through a sweep, since Windows records its SID for the name.
 		helper.handle(OWNER, Request::Sweep);
-		assert!(!fake.calls.borrow().iter().any(|c| c.starts_with("remove S-1-5-21-1-2-3-1009")));
-		let found = memory.1.borrow()[group].clone();
+		assert!(!fake.lock().calls.iter().any(|c| c.starts_with("remove S-1-5-21-1-2-3-1009")));
+		let found = (&memory).groups().into_iter().find(|g| g.name == GROUP).unwrap();
 		assert_eq!(found.members, [("E3-M6".to_string(), "S-1-5-21-1-2-3-1009".to_string())]);
 	}
 
@@ -962,15 +1631,50 @@ mod tests {
 	fn a_sweep_takes_out_a_member_whose_name_windows_now_records_for_another_account() {
 		let fake = fake();
 		let memory = Memory::default();
-		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
-		let group = "chopin-0a1b2c3d-00112233445566ff";
-		helper.handle(OWNER, Request::Join { agent: "E3-M6".into(), app_id: APP.into(), group: group.into() });
-		fake.markers
-			.borrow_mut()
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		helper.handle(OWNER, Request::Join { agent: "E3-M6".into(), app_id: APP.into(), group: GROUP.into() });
+		fake.lock()
+			.markers
 			.insert("E3-M6".into(), Marker { registration_id: APP.into(), sid: Some("S-1-5-21-1-2-3-1009".into()) });
 		helper.handle(OWNER, Request::Sweep);
-		assert!(fake.calls.borrow().iter().any(|c| c == &format!("remove S-1-5-21-1-2-3-1006 from {group}")));
-		let found = memory.1.borrow()[group].clone();
+		assert!(fake.lock().calls.iter().any(|c| c == &format!("remove S-1-5-21-1-2-3-1006 from {GROUP}")));
+		let found = (&memory).groups().into_iter().find(|g| g.name == GROUP).unwrap();
 		assert!(found.members.is_empty() && found.leaving.is_empty());
+	}
+
+	#[test]
+	fn concurrent_watcher_and_detach_never_readd_detached_deny_or_resurrect_record() {
+		let fake = Arc::new(fake());
+		let memory = Arc::new(Memory::default());
+		let helper = Arc::new(Helper::new(fake.clone(), memory.clone(), OWNER.into()));
+
+		for round in 0..40 {
+			assert_eq!(helper.handle(OWNER, attach("E3-M6")), Response::Attached { ok: true, compartment: 2 + round });
+			let h_watch = helper.clone();
+			let h_detach = helper.clone();
+			let t1 = std::thread::spawn(move || {
+				for _ in 0..10 {
+					h_watch.watch_tick();
+				}
+			});
+			let t2 = std::thread::spawn(move || {
+				assert_eq!(
+					h_detach.handle(OWNER, Request::Detach { agent: "E3-M6".into() }),
+					Response::Done { ok: true }
+				);
+			});
+			t1.join().unwrap();
+			t2.join().unwrap();
+			// After detach, no record may exist and the final enforce call for this round cannot
+			// have re-added E3-M6 after its removal.
+			assert!(memory.records().is_empty());
+			let endpoints = fake.lock().endpoints.clone();
+			let last_gone = endpoints.iter().rposition(|e| e.contains("gone [S-1-5-21-1-2-3-1006]")).unwrap();
+			assert!(
+				endpoints[last_gone + 1..].iter().all(|e| !e.contains("deny [S-1-5-21-1-2-3-1006")),
+				"stale watcher re-added deny ACE after detach: {endpoints:?}"
+			);
+			fake.lock().endpoints.clear();
+		}
 	}
 }

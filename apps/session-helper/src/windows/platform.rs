@@ -1,69 +1,81 @@
 //! What the helper does to Windows, for `Helper`.
 
-use std::sync::mpsc;
+use std::collections::HashSet;
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use windows::core::{GUID, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{LocalFree, ERROR_SUCCESS, HLOCAL};
+use windows::Win32::Foundation::{
+	CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_PRIVILEGE_NOT_HELD, ERROR_SUCCESS, HANDLE,
+};
 use windows::Win32::NetworkManagement::IpHelper::{
 	GetExtendedTcpTable, SetSessionCompartmentId, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE_LISTEN,
 	TCP_TABLE_OWNER_PID_LISTENER,
 };
 use windows::Win32::NetworkManagement::Ndis::NET_IF_COMPARTMENT_ID;
 use windows::Win32::Networking::WinSock::AF_INET;
-use windows::Win32::System::Com::CoCreateGuid;
+use windows::Win32::System::Com::{CoCreateGuid, CoTaskMemFree};
 use windows::Win32::System::HostComputeNetwork::{
 	HcnCloseNamespace, HcnCreateNamespace, HcnDeleteNamespace, HcnQueryNamespaceProperties,
 };
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 use windows::Win32::System::RemoteDesktop::{
-	WTSEnumerateSessionsW, WTSFreeMemory, WTSQuerySessionInformationW, WTSUserName, WTS_CURRENT_SERVER_HANDLE,
-	WTS_SESSION_INFOW,
+	WTSDomainName, WTSEnumerateSessionsW, WTSFreeMemory, WTSQuerySessionInformationW, WTSQueryUserToken, WTSUserName,
+	WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW,
 };
 
 use super::relay::Relays;
-use super::sid::process_user;
-use super::store::RegistryStore;
-use crate::helper::{Deleted, Marker, Platform, Record, Store};
+use super::sid::{process_user, token_user};
+use super::store::read_registry_text;
+use crate::helper::{Deleted, Marker, Platform, Record};
 
 /// Where Windows records, under the caller's SID, the agent accounts it made and for which app.
 const AGENT_USERS: &str = "SYSTEM\\CurrentControlSet\\Services\\IsolationSession\\Data2\\Users";
 
-/// How long a detach waits for a namespace's deletion before leaving it to the background: Windows
-/// blocks it until every connection made in the namespace has left TIME_WAIT, minutes at most.
+/// How long a normal detach waits for a namespace's deletion before leaving it to the background:
+/// Windows blocks it until every connection made in the namespace has left TIME_WAIT, minutes at most.
 const DELETE_WAIT_MS: u64 = 2_000;
+
+/// Cap dynamically grown TCP table buffers at 16 MiB.
+const MAX_TCP_TABLE_BYTES: usize = 16 * 1024 * 1024;
+
+type NamespaceDoneHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 pub struct WindowsPlatform {
 	relays: Relays,
 	/// Namespaces being deleted in the background.
-	deleting: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+	deleting: Arc<Mutex<HashSet<String>>>,
+	/// Callback invoked when a background `HcnDeleteNamespace` finishes after timeout.
+	on_deleted: Arc<OnceLock<NamespaceDoneHook>>,
+	/// When true (used by `uninstall`), `delete_compartment` blocks until `HcnDeleteNamespace`
+	/// finishes instead of abandoning background threads on process exit.
+	blocking_delete: bool,
 }
 
 impl WindowsPlatform {
 	pub fn new() -> WindowsPlatform {
-		WindowsPlatform { relays: Relays::default(), deleting: Default::default() }
+		WindowsPlatform {
+			relays: Relays::default(),
+			deleting: Arc::default(),
+			on_deleted: Arc::default(),
+			blocking_delete: false,
+		}
 	}
-}
 
-fn registry_text(key: &str, value: &str) -> Option<String> {
-	let mut buffer = vec![0u16; 512];
-	let mut size = (buffer.len() * 2) as u32;
-	let status = unsafe {
-		RegGetValueW(
-			HKEY_LOCAL_MACHINE,
-			&HSTRING::from(key),
-			&HSTRING::from(value),
-			RRF_RT_REG_SZ,
-			None,
-			Some(buffer.as_mut_ptr().cast()),
-			Some(&mut size),
-		)
-	};
-	if status != ERROR_SUCCESS {
-		return None;
+	/// Variant used during `uninstall()`: waits synchronously for namespace deletions to finish
+	/// instead of returning `Deleted::Later` and losing them on process exit.
+	pub fn new_blocking() -> WindowsPlatform {
+		WindowsPlatform { blocking_delete: true, ..Self::new() }
 	}
-	let length = (size as usize / 2).saturating_sub(1);
-	Some(String::from_utf16_lossy(&buffer[..length.min(buffer.len())]))
+
+	/// Registers the callback called once an asynchronous background `HcnDeleteNamespace` completes.
+	pub fn on_namespace_deleted(&self, hook: impl Fn(&str, &str) + Send + Sync + 'static) {
+		let _ = self.on_deleted.set(Arc::new(hook));
+	}
+
+	pub fn stop_all_relays(&self) {
+		self.relays.stop_all();
+	}
 }
 
 fn guid(text: &str) -> Result<GUID, String> {
@@ -74,51 +86,122 @@ fn guid(text: &str) -> Result<GUID, String> {
 fn hcn_error(error: windows::core::Error, record: PWSTR) -> String {
 	let said = unsafe { record.to_string().unwrap_or_default() };
 	if !record.is_null() {
-		unsafe {
-			let _ = LocalFree(Some(HLOCAL(record.0.cast())));
-		}
+		// Per Microsoft's HCN API specification, ErrorRecord is allocated via COM task allocator.
+		unsafe { CoTaskMemFree(Some(record.0.cast())) };
 	}
 	format!("{error} {said}").trim().to_string()
 }
 
-/// The user whose process listens on 127.0.0.1:`port` in the host's own compartment.
+fn is_namespace_not_found(error: &str) -> bool {
+	error.contains("0x803B0011") || error.to_lowercase().contains("not found")
+}
+
+/// The user whose process listens on 127.0.0.1:`port` in the host's own compartment. Dynamically
+/// sizes the TCP table buffer and verifies EVERY listener on `127.0.0.1:<port>` belongs to the
+/// same user (rejecting `SO_REUSEADDR` listeners bound by another local user).
 pub fn listener_user(port: u16) -> Option<String> {
 	let mut size = 0u32;
 	unsafe {
 		let _ = GetExtendedTcpTable(None, &mut size, false, AF_INET.0 as u32, TCP_TABLE_OWNER_PID_LISTENER, 0);
-		let mut buffer = vec![0u8; size as usize + 1024];
-		size = buffer.len() as u32;
-		if GetExtendedTcpTable(
-			Some(buffer.as_mut_ptr().cast()),
-			&mut size,
-			false,
-			AF_INET.0 as u32,
-			TCP_TABLE_OWNER_PID_LISTENER,
-			0,
-		) != 0
-		{
+	}
+	let mut buffer = vec![0u8; (size as usize).saturating_add(4096).max(4096)];
+	loop {
+		let mut cap = buffer.len() as u32;
+		let rc = unsafe {
+			GetExtendedTcpTable(
+				Some(buffer.as_mut_ptr().cast()),
+				&mut cap,
+				false,
+				AF_INET.0 as u32,
+				TCP_TABLE_OWNER_PID_LISTENER,
+				0,
+			)
+		};
+		if rc == ERROR_INSUFFICIENT_BUFFER.0 {
+			let next = (cap as usize).saturating_add(4096).max(buffer.len() * 2);
+			if next > MAX_TCP_TABLE_BYTES {
+				return None;
+			}
+			buffer.resize(next, 0);
+			continue;
+		}
+		if rc != 0 {
 			return None;
 		}
-		let table = &*(buffer.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
-		let rows: &[MIB_TCPROW_OWNER_PID] =
-			std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
-		let loopback = u32::from_ne_bytes([127, 0, 0, 1]);
-		let row = rows.iter().find(|row| {
-			row.dwState == MIB_TCP_STATE_LISTEN.0 as u32
-				&& u16::from_be(row.dwLocalPort as u16) == port
-				&& row.dwLocalAddr == loopback
-		})?;
-		process_user(row.dwOwningPid)
+		break;
 	}
+	let table = unsafe { &*(buffer.as_ptr() as *const MIB_TCPTABLE_OWNER_PID) };
+	let rows: &[MIB_TCPROW_OWNER_PID] =
+		unsafe { std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize) };
+	let loopback = u32::from_ne_bytes([127, 0, 0, 1]);
+	let mut owner: Option<String> = None;
+	for row in rows.iter().filter(|row| {
+		row.dwState == MIB_TCP_STATE_LISTEN.0 as u32
+			&& u16::from_be(row.dwLocalPort as u16) == port
+			&& row.dwLocalAddr == loopback
+	}) {
+		let row_owner = process_user(row.dwOwningPid)?;
+		match &owner {
+			Some(existing) if !existing.eq_ignore_ascii_case(&row_owner) => return None,
+			Some(_) => {}
+			None => owner = Some(row_owner),
+		}
+	}
+	owner
+}
+
+fn wts_string(session: u32, class: windows::Win32::System::RemoteDesktop::WTS_INFO_CLASS) -> Option<String> {
+	let mut text = PWSTR::null();
+	let mut bytes = 0u32;
+	unsafe {
+		WTSQuerySessionInformationW(Some(WTS_CURRENT_SERVER_HANDLE), session, class, &mut text, &mut bytes).ok()?;
+		let value = text.to_string().ok();
+		WTSFreeMemory(text.0.cast());
+		value
+	}
+}
+
+fn session_matches(session: u32, agent: &str, expected_sid: Option<&str>) -> bool {
+	if let Some(expected) = expected_sid {
+		let mut token = HANDLE::default();
+		match unsafe { WTSQueryUserToken(session, &mut token) } {
+			Ok(()) => {
+				let user = token_user(token);
+				unsafe {
+					let _ = CloseHandle(token);
+				}
+				return user.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(expected));
+			}
+			Err(ref e) if e.code() == ERROR_PRIVILEGE_NOT_HELD.to_hresult() => {
+				// Running elevated (e.g. `uninstall` or tests) without LocalSystem's SeTcbPrivilege:
+				// resolve `domain\user` to a SID so domain accounts with the same short name never collide.
+				let Some(user) = wts_string(session, WTSUserName).filter(|u| !u.is_empty()) else { return false };
+				let domain = wts_string(session, WTSDomainName).unwrap_or_default();
+				let qualified = if domain.is_empty() { user } else { format!("{domain}\\{user}") };
+				return super::groups::sid_of(&qualified).as_deref().is_some_and(|s| s.eq_ignore_ascii_case(expected));
+			}
+			Err(_) => return false,
+		}
+	}
+	// Legacy fallback when no SID was recorded: require local computer domain + matching username.
+	let Some(user) = wts_string(session, WTSUserName) else { return false };
+	if !user.eq_ignore_ascii_case(agent) {
+		return false;
+	}
+	let domain = wts_string(session, WTSDomainName).unwrap_or_default();
+	let computer = std::env::var("COMPUTERNAME").unwrap_or_default();
+	domain.is_empty() || computer.is_empty() || domain.eq_ignore_ascii_case(&computer)
 }
 
 impl Platform for WindowsPlatform {
 	fn marker(&self, owner: &str, agent: &str) -> Option<Marker> {
 		let key = format!("{AGENT_USERS}\\{owner}\\AgentUsers\\{agent}");
-		Some(Marker { registration_id: registry_text(&key, "RegistrationId")?, sid: registry_text(&key, "SID") })
+		let registration_id = read_registry_text(HKEY_LOCAL_MACHINE, &key, "RegistrationId").ok()??;
+		let sid = read_registry_text(HKEY_LOCAL_MACHINE, &key, "SID").ok().flatten();
+		Some(Marker { registration_id, sid })
 	}
 
-	fn sessions_of(&self, agent: &str) -> Vec<u32> {
+	fn sessions_of(&self, agent: &str, sid: Option<&str>) -> Vec<u32> {
 		let mut found = Vec::new();
 		unsafe {
 			let mut info: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
@@ -127,21 +210,8 @@ impl Platform for WindowsPlatform {
 				return found;
 			}
 			for session in std::slice::from_raw_parts(info, count as usize) {
-				let mut name = PWSTR::null();
-				let mut bytes = 0u32;
-				if WTSQuerySessionInformationW(
-					Some(WTS_CURRENT_SERVER_HANDLE),
-					session.SessionId,
-					WTSUserName,
-					&mut name,
-					&mut bytes,
-				)
-				.is_ok()
-				{
-					if name.to_string().is_ok_and(|user| user.eq_ignore_ascii_case(agent)) {
-						found.push(session.SessionId);
-					}
-					WTSFreeMemory(name.0.cast());
+				if session_matches(session.SessionId, agent, sid) {
+					found.push(session.SessionId);
 				}
 			}
 			WTSFreeMemory(info.cast());
@@ -171,7 +241,9 @@ impl Platform for WindowsPlatform {
 			let _ = HcnCloseNamespace(namespace);
 			queried.map_err(|e| hcn_error(e, record))?;
 			let text = properties.to_string().unwrap_or_default();
-			let _ = LocalFree(Some(HLOCAL(properties.0.cast())));
+			if !properties.is_null() {
+				CoTaskMemFree(Some(properties.0.cast()));
+			}
 			let value: serde_json::Value =
 				serde_json::from_str(&text).map_err(|_| format!("Windows said of the namespace: {text}"))?;
 			value["CompartmentId"]
@@ -183,42 +255,67 @@ impl Platform for WindowsPlatform {
 
 	fn delete_compartment(&self, record: &Record) -> Result<Deleted, String> {
 		let id = guid(&record.namespace)?;
+		if self.blocking_delete {
+			let mut said = PWSTR::null();
+			let result = unsafe { HcnDeleteNamespace(&id, Some(&mut said)) }.map_err(|e| hcn_error(e, said));
+			return match result {
+				Ok(()) => Ok(Deleted::Now),
+				Err(ref e) if is_namespace_not_found(e) => Ok(Deleted::Now),
+				Err(e) => Err(e),
+			};
+		}
 		{
-			let Ok(mut deleting) = self.deleting.lock() else { return Err("The helper's lock is broken.".into()) };
+			let mut deleting = self.deleting.lock().unwrap_or_else(|e| e.into_inner());
 			if !deleting.insert(record.namespace.clone()) {
 				return Ok(Deleted::Later);
 			}
 		}
+		// Race-free handoff between the synchronous waiter and the worker thread: whichever side
+		// takes `Some(tx)` owns the completion.
 		let (done, waited) = mpsc::channel();
-		let late = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-		let (record, deleting, gave_up) = (record.clone(), self.deleting.clone(), late.clone());
-		std::thread::spawn(move || {
+		let waiter = Arc::new(Mutex::new(Some(done)));
+		let (record_bg, deleting_bg, waiter_bg, hook_bg) =
+			(record.clone(), self.deleting.clone(), waiter.clone(), self.on_deleted.clone());
+		let spawned = std::thread::Builder::new().name("hcn-delete".into()).spawn(move || {
 			let mut said = PWSTR::null();
 			let result = unsafe { HcnDeleteNamespace(&id, Some(&mut said)) }.map_err(|e| hcn_error(e, said));
-			// A namespace already gone is as good as deleted.
-			let deleted = result
-				.as_ref()
-				.map_or_else(|e| e.contains("0x803B0011") || e.to_lowercase().contains("not found"), |()| true);
-			if let Ok(mut deleting) = deleting.lock() {
-				deleting.remove(&record.namespace);
+			let deleted = result.as_ref().map_or_else(|e| is_namespace_not_found(e), |()| true);
+			deleting_bg.lock().unwrap_or_else(|e| e.into_inner()).remove(&record_bg.namespace);
+			let sync_tx = waiter_bg.lock().unwrap_or_else(|e| e.into_inner()).take();
+			if let Some(tx) = sync_tx {
+				if tx.send(result).is_ok() {
+					return;
+				}
 			}
-			let still_waited = done.send(result).is_ok() && !gave_up.load(std::sync::atomic::Ordering::SeqCst);
-			if deleted && !still_waited {
-				let current = RegistryStore.records().into_iter().find(|r| r.agent == record.agent);
-				if current.is_some_and(|r| r.namespace == record.namespace) {
-					RegistryStore.remove(&record.agent);
+			// Caller timed out (or dropped rx): complete asynchronously under `Helper::lock`.
+			if deleted {
+				if let Some(hook) = hook_bg.get() {
+					hook(&record_bg.agent, &record_bg.namespace);
 				}
 			}
 		});
+		if let Err(err) = spawned {
+			self.deleting.lock().unwrap_or_else(|e| e.into_inner()).remove(&record.namespace);
+			return Err(format!("Couldn't start namespace deletion thread: {err}"));
+		}
+		let finish = |res: Result<(), String>| match res {
+			Ok(()) => Ok(Deleted::Now),
+			Err(ref e) if is_namespace_not_found(e) => Ok(Deleted::Now),
+			Err(e) => Err(e),
+		};
 		match waited.recv_timeout(Duration::from_millis(DELETE_WAIT_MS)) {
-			Ok(Ok(())) => Ok(Deleted::Now),
-			Ok(Err(error)) if error.contains("0x803B0011") || error.to_lowercase().contains("not found") => {
-				Ok(Deleted::Now)
-			}
-			Ok(Err(error)) => Err(error),
+			Ok(res) => finish(res),
 			Err(_) => {
-				late.store(true, std::sync::atomic::Ordering::SeqCst);
-				Ok(Deleted::Later)
+				let claimed = waiter.lock().unwrap_or_else(|e| e.into_inner()).take();
+				if claimed.is_none() {
+					// Worker already claimed `Some(tx)` and is delivering the synchronous result.
+					match waited.recv() {
+						Ok(res) => finish(res),
+						Err(_) => Ok(Deleted::Later),
+					}
+				} else {
+					Ok(Deleted::Later)
+				}
 			}
 		}
 	}
@@ -263,6 +360,19 @@ impl Platform for WindowsPlatform {
 	fn enforce_endpoints(&self, agents: &[crate::endpoints::Agent], gone: &[String]) -> Result<(), String> {
 		super::endpoints::enforce(agents, gone)
 	}
+
+	fn enforce_ui(&self, agents: &[crate::endpoints::Agent], gone: &[String], processes: &[(u32, u32)]) {
+		super::endpoints::enforce_ui(agents, gone, processes);
+	}
+
+	fn enforce_service(
+		&self,
+		service: &str,
+		agents: &[crate::endpoints::Agent],
+		gone: &[String],
+	) -> Result<Vec<String>, String> {
+		super::endpoints::enforce_service(service, agents, gone)
+	}
 }
 
 /// 128 random bits from the standard library's per-process random keys, if CoCreateGuid fails.
@@ -270,4 +380,28 @@ fn random_u128() -> u128 {
 	use std::hash::{BuildHasher, RandomState};
 	let half = || RandomState::new().hash_one(std::time::SystemTime::now()) as u128;
 	(half() << 64) | half()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::net::{SocketAddr, TcpListener};
+	use windows::Win32::System::Threading::GetCurrentProcessId;
+
+	#[test]
+	fn listener_user_identifies_owner_of_loopback_listener() {
+		let expected = process_user(unsafe { GetCurrentProcessId() }).unwrap();
+		let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+		let port = listener.local_addr().unwrap().port();
+		assert_eq!(listener_user(port).as_deref(), Some(expected.as_str()));
+		drop(listener);
+		assert_eq!(listener_user(port), None);
+	}
+
+	#[test]
+	fn sessions_of_rejects_mismatched_sid() {
+		let platform = WindowsPlatform::new();
+		let user = std::env::var("USERNAME").unwrap_or_else(|_| "nobody".into());
+		assert!(platform.sessions_of(&user, Some("S-1-5-21-9-9-9-999999")).is_empty());
+	}
 }

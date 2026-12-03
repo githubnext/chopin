@@ -10,6 +10,13 @@ mod sid;
 mod store;
 mod watch;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::System::Threading::CreateEventW;
+
 use crate::helper::Helper;
 use platform::WindowsPlatform;
 use store::RegistryStore;
@@ -20,10 +27,15 @@ pub const STATE_KEY: &str = "SOFTWARE\\Chopin\\SessionHelper";
 
 pub type Running = Helper<WindowsPlatform, RegistryStore>;
 
-/// The helper of the owner recorded at install, with its sessions recovered.
-pub fn running() -> Result<Running, String> {
+/// The helper of the owner recorded at install, with async namespace deletion wired to its state
+/// lock and its sessions recovered.
+pub fn running() -> Result<Arc<Running>, String> {
 	let owner = store::owner().ok_or("The helper isn't installed: no owner is recorded.")?;
-	let helper = Helper { platform: WindowsPlatform::new(), store: RegistryStore, owner };
+	let helper = Arc::new(Helper::new(WindowsPlatform::new(), RegistryStore::new(), owner));
+	let done_helper = helper.clone();
+	helper.platform.on_namespace_deleted(move |agent, namespace| {
+		done_helper.complete_namespace_delete(agent, namespace);
+	});
 	helper.recover();
 	Ok(helper)
 }
@@ -36,10 +48,21 @@ pub fn main(args: Vec<String>) -> i32 {
 		["uninstall"] => service::uninstall(),
 		["service"] => service::run(),
 		["console"] => {
-			endpoints::enable_debug_privilege();
+			if let Err(err) = endpoints::enable_debug_privilege() {
+				eprintln!("Warning: couldn't enable SeDebugPrivilege: {err}");
+			}
 			running().and_then(|helper| {
-				watch::start();
-				pipe::serve(&helper, &|| false)
+				let stop_flag = Arc::new(AtomicBool::new(false));
+				let stop_event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+					.map_err(|e| format!("Couldn't make console stop event: {e}"))?;
+				watch::start(helper.clone(), stop_flag.clone());
+				let served = pipe::serve(&helper, stop_event, false, || {});
+				stop_flag.store(true, Ordering::SeqCst);
+				helper.platform.stop_all_relays();
+				unsafe {
+					let _ = CloseHandle(stop_event);
+				}
+				served
 			})
 		}
 		_ => Err("Usage: chopin-session-helper install <owner SID> | uninstall".into()),

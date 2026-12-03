@@ -91,16 +91,22 @@ pub fn chopin_app_id(value: &str) -> bool {
 		.is_some_and(|hex| hex.len() == 8 && hex.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)))
 }
 
-/// A Planner's group, of the Chopin of `app_id`: `chopin-<app id's 8 hex>-<16 hex>`.
-pub fn planner_group(group: &str, app_id: &str) -> bool {
-	let Some(app) = app_id.strip_prefix("chopin-") else { return false };
+/// A Planner's group, of any Chopin app id: `chopin-<8 lowercase hex>-<16 lowercase hex>`.
+pub fn any_planner_group(group: &str) -> bool {
 	let hex = |text: &str, length: usize| {
 		text.len() == length && text.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 	};
 	match group.strip_prefix("chopin-").and_then(|rest| rest.split_once('-')) {
-		Some((owner, planner)) => owner == app && hex(owner, 8) && hex(planner, 16),
+		Some((owner, planner)) => hex(owner, 8) && hex(planner, 16),
 		None => false,
 	}
+}
+
+/// A Planner's group, of the Chopin of `app_id`: `chopin-<app id's 8 hex>-<16 hex>`.
+pub fn planner_group(group: &str, app_id: &str) -> bool {
+	let Some(app) = app_id.strip_prefix("chopin-") else { return false };
+	any_planner_group(group)
+		&& group.strip_prefix("chopin-").and_then(|r| r.split_once('-')).is_some_and(|(o, _)| o == app)
 }
 
 /// A launch's secret: 32 random bytes in unpadded base64url.
@@ -167,9 +173,7 @@ pub fn parse(line: &str) -> Result<Request, Response> {
 		"drop" => {
 			none_but(&["group"])?;
 			match &wire.group {
-				Some(group) if group.starts_with("chopin-") && group.len() <= 64 => {
-					Ok(Request::Drop { group: group.clone() })
-				}
+				Some(group) if any_planner_group(group) => Ok(Request::Drop { group: group.clone() }),
 				_ => Err(malformed("group isn't a Planner group.")),
 			}
 		}
@@ -271,7 +275,15 @@ mod tests {
 			assert!(matches!(parse(&line), Err(Response::Refused { code: "malformed", .. })), "{bad}");
 		}
 		assert_eq!(parse(&format!(r#"{{"op":"drop","group":"{group}"}}"#)), Ok(Request::Drop { group: group.into() }));
-		assert!(parse(r#"{"op":"drop","group":"Users"}"#).is_err());
+		for bad in ["Users", "chopin-short", "chopin-0a1b2c3d-short", "chopin-0A1B2C3D-00112233445566ff"] {
+			assert!(
+				matches!(
+					parse(&format!(r#"{{"op":"drop","group":"{bad}"}}"#)),
+					Err(Response::Refused { code: "malformed", .. })
+				),
+				"{bad}"
+			);
+		}
 	}
 
 	#[test]
