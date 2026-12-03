@@ -199,6 +199,8 @@ Keep secrets in your platform's secret manager or a `0600` environment file outs
 | `CHOPIN_BUILD_RESUME_MS`          | `600000`            | Time in ms a running build waits for its machine: after startup, to resume an interrupted build, and past a build's last heartbeat before it ends as disconnected or stopped responding (1000 to 3600000).    |
 | `POOL_RUNS_PER_USER`              | unset (no cap)      | Builds and investigations one person may run at once on a machine that isn't theirs, such as a teammate's shared machine (1 to 100). The machine's owner has no cap on their own machine.                     |
 | `POOL_PLANNERS_PER_USER`          | unset (no cap)      | Planners one person may run at once on a machine that isn't theirs (1 to 100). Another of theirs placed there waits until one of theirs leaves it.                                                            |
+| `CHOPIN_OPERATORS`                | unset               | Comma-separated GitHub logins of the people who manage the [pool](#pool-machines). Unset: there is no pool.                                                                                                   |
+| `POOL_DEFAULT_NEEDS`              | `os:linux`          | Capability labels a pool launch needs of a kind its document names none of, separated by commas.                                                                                                              |
 
 [Automatic participation](conversation-initiative.md) is active whenever the Planner is enabled (solo replies bypass the classifier; group turn-taking uses the decisions model). Document writes from the Planner and MCP are validated strictly against the Markdown/component dialect with no extra server-side visual gate.
 
@@ -398,6 +400,18 @@ A machine's owner configures resource limits in **Settings** on the machine's pa
 Changes save via `POST /api/connector/machines/<id>/resources` (owner only; teammates see settings read-only) and apply to newly started agents without interrupting running ones. When the connector cannot enforce the shared pool cap (for example, running in a terminal instead of the systemd service with `Delegate=yes`), the page displays the reason and offers `chopin service install`.
 
 Connectors report host capacity and active limits on every request (`chopin-connector-host-processors`, `chopin-connector-host-memory-mib`, `chopin-connector-resources`, `chopin-connector-agent-sizes`, `chopin-connector-builds`), and Chopin returns saved overrides in `wait_for_work`. See [Machine resources](nvx-sandbox.md#machine-resources) for cgroup enforcement and admission details.
+
+### Pool machines
+
+A pool is machines the server owns, for people with no machine of their own (see [The pool](chopin-cli.md#the-pool)). Set `CHOPIN_OPERATORS` to the GitHub logins of the people who manage it; each must have signed in to Chopin once. An operator authenticates with their browser sign-in, or with `Authorization: Bearer` and their own GitHub token (as `gh auth token` gives), which a deploy script can use.
+
+- **Pair a machine:** `POST /api/pool/pairing-keys` with `{ "label": "<name>", "ttlMinutes": 15 }` answers a one-time key, `chopin_pk_…`, kept by Chopin only as its digest. It pairs one pool machine with that name, within its life (15 minutes by default, an hour at most), once; minting another for the name replaces one not used yet, and pairing a name a live pool machine already has replaces that machine. Give it to the machine's `chopin connect --pool` in `CHOPIN_POOL_KEY`, never on its command line. Reconnects use the machine token pairing gave it.
+- **What a pool machine has:** its connector says, on every request, which capability labels it has (`chopin-connector-capabilities`: `os:linux` or `os:windows` and `arch:x64` itself, plus each `--capability`), and Chopin sends it only work whose document needs nothing it lacks.
+- **Status:** `GET /api/pool/machines` lists each pool machine: connected or not, its `chopin` release and sandbox, whether it is draining, its capabilities, what runs and waits there, and its resources, never whom for. Besides an operator, a status token reads it: `POST /api/pool/status-tokens` with `{ "name": "<what for>" }` answers `chopin_ps_…`, which reads this and nothing else, until `DELETE /api/pool/status-tokens/<id>`.
+- **Caps:** `PUT /api/pool/caps/<user id>` with `{ "planners": 1, "runs": 2 }` sets one person's, in place of `POOL_PLANNERS_PER_USER` and `POOL_RUNS_PER_USER`.
+- **Updates and removal:** `chopin service drain --wait` on a pool machine takes no new work there and waits for what runs; a busy Planner stays until it's idle. `POST /api/pool/machines/<id>/revoke` ends a pool machine: its work goes back in the pool's line or stops saying why, and its token is refused from then on.
+
+A pool machine holds no GitHub authorization or database login of its own: each launch on it gets its requester's (see [Teammates' work on a shared machine](github-app-identity.md#teammates-work-on-a-shared-machine)).
 
 ### Agent sessions database for machines
 
