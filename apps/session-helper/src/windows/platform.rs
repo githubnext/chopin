@@ -9,8 +9,8 @@ use windows::Win32::Foundation::{
 	CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_PRIVILEGE_NOT_HELD, ERROR_SUCCESS, HANDLE,
 };
 use windows::Win32::NetworkManagement::IpHelper::{
-	GetExtendedTcpTable, SetSessionCompartmentId, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE_LISTEN,
-	TCP_TABLE_OWNER_PID_LISTENER,
+	GetExtendedTcpTable, GetSessionCompartmentId, SetSessionCompartmentId, MIB_TCPROW_OWNER_PID,
+	MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE_LISTEN, TCP_TABLE_OWNER_PID_LISTENER,
 };
 use windows::Win32::NetworkManagement::Ndis::NET_IF_COMPARTMENT_ID;
 use windows::Win32::Networking::WinSock::AF_INET;
@@ -36,6 +36,10 @@ const AGENT_USERS: &str = "SYSTEM\\CurrentControlSet\\Services\\IsolationSession
 /// Windows blocks it until every connection made in the namespace has left TIME_WAIT, minutes at most.
 const DELETE_WAIT_MS: u64 = 2_000;
 
+/// Maximum time `uninstall` waits for `HcnDeleteNamespace` before failing and keeping the record
+/// for retry instead of hanging indefinitely.
+pub const UNINSTALL_DELETE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Cap dynamically grown TCP table buffers at 16 MiB.
 const MAX_TCP_TABLE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -47,9 +51,10 @@ pub struct WindowsPlatform {
 	deleting: Arc<Mutex<HashSet<String>>>,
 	/// Callback invoked when a background `HcnDeleteNamespace` finishes after timeout.
 	on_deleted: Arc<OnceLock<NamespaceDoneHook>>,
-	/// When true (used by `uninstall`), `delete_compartment` blocks until `HcnDeleteNamespace`
-	/// finishes instead of abandoning background threads on process exit.
-	blocking_delete: bool,
+	/// When `Some(timeout)` (used by `uninstall`), `delete_compartment` waits up to `timeout` and
+	/// returns `Err` on timeout (keeping the record for retry) instead of returning `Deleted::Later`
+	/// or blocking forever.
+	blocking_timeout: Option<Duration>,
 }
 
 impl WindowsPlatform {
@@ -58,14 +63,14 @@ impl WindowsPlatform {
 			relays: Relays::default(),
 			deleting: Arc::default(),
 			on_deleted: Arc::default(),
-			blocking_delete: false,
+			blocking_timeout: None,
 		}
 	}
 
-	/// Variant used during `uninstall()`: waits synchronously for namespace deletions to finish
-	/// instead of returning `Deleted::Later` and losing them on process exit.
-	pub fn new_blocking() -> WindowsPlatform {
-		WindowsPlatform { blocking_delete: true, ..Self::new() }
+	/// Variant used during `uninstall()`: waits up to `timeout` for each namespace deletion,
+	/// returning `Err` on timeout so the record is kept for retry rather than hanging forever.
+	pub fn new_bounded(timeout: Duration) -> WindowsPlatform {
+		WindowsPlatform { blocking_timeout: Some(timeout), ..Self::new() }
 	}
 
 	/// Registers the callback called once an asynchronous background `HcnDeleteNamespace` completes.
@@ -255,13 +260,25 @@ impl Platform for WindowsPlatform {
 
 	fn delete_compartment(&self, record: &Record) -> Result<Deleted, String> {
 		let id = guid(&record.namespace)?;
-		if self.blocking_delete {
-			let mut said = PWSTR::null();
-			let result = unsafe { HcnDeleteNamespace(&id, Some(&mut said)) }.map_err(|e| hcn_error(e, said));
-			return match result {
-				Ok(()) => Ok(Deleted::Now),
-				Err(ref e) if is_namespace_not_found(e) => Ok(Deleted::Now),
-				Err(e) => Err(e),
+		if let Some(timeout) = self.blocking_timeout {
+			let (done, waited) = mpsc::channel();
+			std::thread::Builder::new()
+				.name("hcn-delete-uninstall".into())
+				.spawn(move || {
+					let mut said = PWSTR::null();
+					let result = unsafe { HcnDeleteNamespace(&id, Some(&mut said)) }.map_err(|e| hcn_error(e, said));
+					let _ = done.send(result);
+				})
+				.map_err(|e| format!("Couldn't start namespace deletion thread: {e}"))?;
+			return match waited.recv_timeout(timeout) {
+				Ok(Ok(())) => Ok(Deleted::Now),
+				Ok(Err(ref e)) if is_namespace_not_found(e) => Ok(Deleted::Now),
+				Ok(Err(e)) => Err(e),
+				Err(_) => Err(format!(
+					"Timed out after {} s waiting for Windows to delete network namespace {} (still held open or in TIME_WAIT).",
+					timeout.as_secs(),
+					record.namespace
+				)),
 			};
 		}
 		{
@@ -327,6 +344,11 @@ impl Platform for WindowsPlatform {
 		} else {
 			Err(format!("Windows couldn't set session {session}'s network ({}).", status.0))
 		}
+	}
+
+	fn session_compartment(&self, session: u32) -> Option<u32> {
+		let id = unsafe { GetSessionCompartmentId(session) };
+		(id.0 != 0).then_some(id.0)
 	}
 
 	fn start_relay(&self, compartment: u32, port: u16, secret: &str, owner: &str) -> Result<(), String> {
@@ -403,5 +425,17 @@ mod tests {
 		let platform = WindowsPlatform::new();
 		let user = std::env::var("USERNAME").unwrap_or_else(|_| "nobody".into());
 		assert!(platform.sessions_of(&user, Some("S-1-5-21-9-9-9-999999")).is_empty());
+	}
+
+	#[test]
+	fn session_compartment_reads_host_compartment_for_current_session() {
+		use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+		use windows::Win32::System::Threading::GetCurrentProcessId;
+		let mut session = 0u32;
+		unsafe {
+			ProcessIdToSessionId(GetCurrentProcessId(), &mut session).unwrap();
+		}
+		let platform = WindowsPlatform::new();
+		assert_eq!(platform.session_compartment(session), Some(1));
 	}
 }

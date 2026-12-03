@@ -41,6 +41,8 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 const POLL_WAIT_MS: i32 = 50;
 const BUF_CAP: usize = 16 * 1024;
+/// Bound accepts handled per poll tick so a flood of rejected connects cannot starve active streams.
+const MAX_ACCEPTS_PER_TICK: usize = 32;
 
 #[derive(Debug, Clone, Copy)]
 struct Limits {
@@ -264,6 +266,7 @@ fn write_from(stream: &mut TcpStream, buf: &mut Buf) -> Result<usize, ()> {
 	}
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_loop<F>(
 	compartment: Option<u32>,
 	listen_port: u16,
@@ -272,6 +275,7 @@ fn start_loop<F>(
 	owner_ok: F,
 	limits: Limits,
 	total_conns: Arc<AtomicUsize>,
+	poll_count: Option<Arc<AtomicUsize>>,
 ) -> Result<(u16, Relay), String>
 where
 	F: Fn(u16) -> bool + Send + 'static,
@@ -310,7 +314,16 @@ where
 					return;
 				}
 			};
-			run_loop(listener, target_port, line.as_bytes(), &owner_ok, &stop, limits, &total_conns);
+			run_loop(
+				listener,
+				target_port,
+				line.as_bytes(),
+				&owner_ok,
+				&stop,
+				limits,
+				&total_conns,
+				poll_count.as_deref(),
+			);
 		})
 		.map_err(|e| format!("The relay couldn't start its thread: {e}"))?;
 
@@ -328,6 +341,7 @@ where
 	Ok((bound_port, Relay { stopped, thread: Some(thread) }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_loop<F>(
 	listener: TcpListener,
 	target_port: u16,
@@ -336,29 +350,28 @@ fn run_loop<F>(
 	stop: &AtomicBool,
 	limits: Limits,
 	total_conns: &Arc<AtomicUsize>,
+	poll_count: Option<&AtomicUsize>,
 ) where
 	F: Fn(u16) -> bool,
 {
 	let mut conns: Vec<Conn> = Vec::new();
 	let mut fds: Vec<WSAPOLLFD> = Vec::new();
 	let mut entries: Vec<(usize, bool)> = Vec::new();
+	let zero = WSAPOLL_EVENT_FLAGS(0);
 
 	while !stop.load(Ordering::Acquire) {
 		fds.clear();
 		entries.clear();
 
-		let accept_index =
-			if conns.len() < limits.max_per_relay && total_conns.load(Ordering::Acquire) < limits.max_total {
-				let idx = fds.len();
-				fds.push(WSAPOLLFD {
-					fd: SOCKET(listener.as_raw_socket() as usize),
-					events: POLLRDNORM,
-					revents: WSAPOLL_EVENT_FLAGS(0),
-				});
-				Some(idx)
-			} else {
-				None
-			};
+		let accept_index = if conns.len() < limits.max_per_relay
+			&& total_conns.load(Ordering::Acquire) < limits.max_total
+		{
+			let idx = fds.len();
+			fds.push(WSAPOLLFD { fd: SOCKET(listener.as_raw_socket() as usize), events: POLLRDNORM, revents: zero });
+			Some(idx)
+		} else {
+			None
+		};
 
 		for (idx, conn) in conns.iter().enumerate() {
 			match &conn.state {
@@ -366,41 +379,51 @@ fn run_loop<F>(
 					fds.push(WSAPOLLFD {
 						fd: SOCKET(conn.outer.as_raw_socket() as usize),
 						events: POLLWRNORM,
-						revents: WSAPOLL_EVENT_FLAGS(0),
+						revents: zero,
 					});
 					entries.push((idx, false));
 				}
 				State::Open { i2o, o2i, inner_eof, outer_eof, .. } => {
-					let mut in_ev = WSAPOLL_EVENT_FLAGS(0);
+					let mut in_ev = zero;
 					if !*inner_eof && i2o.free_space() > 0 {
 						in_ev |= POLLRDNORM;
 					}
 					if !o2i.is_empty() {
 						in_ev |= POLLWRNORM;
 					}
-					let mut out_ev = WSAPOLL_EVENT_FLAGS(0);
+					let mut out_ev = zero;
 					if !*outer_eof && o2i.free_space() > 0 {
 						out_ev |= POLLRDNORM;
 					}
 					if !i2o.is_empty() {
 						out_ev |= POLLWRNORM;
 					}
-					fds.push(WSAPOLLFD {
-						fd: SOCKET(conn.inner.as_raw_socket() as usize),
-						events: in_ev,
-						revents: WSAPOLL_EVENT_FLAGS(0),
-					});
-					entries.push((idx, true));
-					fds.push(WSAPOLLFD {
-						fd: SOCKET(conn.outer.as_raw_socket() as usize),
-						events: out_ev,
-						revents: WSAPOLL_EVENT_FLAGS(0),
-					});
-					entries.push((idx, false));
+					// Only poll sockets we actually want events on: WSAPoll always reports POLLHUP
+					// after a peer FIN even when `events == 0`, which would busy-spin on half-close
+					// or full-buffer backpressure.
+					if in_ev != zero {
+						fds.push(WSAPOLLFD {
+							fd: SOCKET(conn.inner.as_raw_socket() as usize),
+							events: in_ev,
+							revents: zero,
+						});
+						entries.push((idx, true));
+					}
+					if out_ev != zero {
+						fds.push(WSAPOLLFD {
+							fd: SOCKET(conn.outer.as_raw_socket() as usize),
+							events: out_ev,
+							revents: zero,
+						});
+						entries.push((idx, false));
+					}
 				}
 			}
 		}
 
+		if let Some(counter) = poll_count {
+			counter.fetch_add(1, Ordering::Relaxed);
+		}
 		if fds.is_empty() {
 			std::thread::sleep(Duration::from_millis(POLL_WAIT_MS as u64));
 		} else {
@@ -418,8 +441,7 @@ fn run_loop<F>(
 		let now = Instant::now();
 
 		// Process ready connection events before accepting new ones.
-		let mut revents_by_conn: Vec<(WSAPOLL_EVENT_FLAGS, WSAPOLL_EVENT_FLAGS)> =
-			vec![(WSAPOLL_EVENT_FLAGS(0), WSAPOLL_EVENT_FLAGS(0)); conns.len()];
+		let mut revents_by_conn: Vec<(WSAPOLL_EVENT_FLAGS, WSAPOLL_EVENT_FLAGS)> = vec![(zero, zero); conns.len()];
 		let offset = usize::from(accept_index.is_some());
 		for (slot_i, &(conn_idx, is_inner)) in entries.iter().enumerate() {
 			let rev = fds[offset + slot_i].revents;
@@ -443,13 +465,18 @@ fn run_loop<F>(
 			}
 		}
 
-		// Accept new connections up to the per-relay and global limits.
+		// Accept new connections up to the per-relay, global, and per-tick limits.
 		if let Some(idx) = accept_index {
-			if (fds[idx].revents & POLLRDNORM) != WSAPOLL_EVENT_FLAGS(0) {
-				while conns.len() < limits.max_per_relay && !stop.load(Ordering::Acquire) {
+			if (fds[idx].revents & POLLRDNORM) != zero {
+				let mut accepted_this_tick = 0usize;
+				while conns.len() < limits.max_per_relay
+					&& accepted_this_tick < MAX_ACCEPTS_PER_TICK
+					&& !stop.load(Ordering::Acquire)
+				{
 					let Some(slot) = Slot::try_acquire(total_conns, limits.max_total) else { break };
 					match listener.accept() {
 						Ok((inner, _)) => {
+							accepted_this_tick += 1;
 							if inner.set_nonblocking(true).is_err() {
 								continue;
 							}
@@ -585,6 +612,7 @@ impl Relays {
 			move |p| super::platform::listener_user(p).as_deref() == Some(owner.as_str()),
 			Limits::default(),
 			self.total_conns.clone(),
+			None,
 		)?;
 		self.running.lock().map_err(|_| "The relays' lock is broken.")?.insert(compartment, relay);
 		Ok(())
@@ -644,6 +672,7 @@ mod tests {
 			|_| true,
 			Limits::default(),
 			total.clone(),
+			None,
 		)
 		.unwrap();
 
@@ -689,7 +718,8 @@ mod tests {
 		};
 		let total = Arc::new(AtomicUsize::new(0));
 		let (relay_port, relay) =
-			start_loop(None, 0, upstream_port, format!("{LAUNCH_LINE}cap\n"), |_| true, limits, total.clone()).unwrap();
+			start_loop(None, 0, upstream_port, format!("{LAUNCH_LINE}cap\n"), |_| true, limits, total.clone(), None)
+				.unwrap();
 
 		// Open 4 idle connections; only 2 may be active at once.
 		let clients: Vec<TcpStream> =
@@ -722,6 +752,7 @@ mod tests {
 			|_| false,
 			Limits::default(),
 			total.clone(),
+			None,
 		)
 		.unwrap();
 
@@ -747,7 +778,8 @@ mod tests {
 		};
 		let total = Arc::new(AtomicUsize::new(0));
 		let (relay_port, relay) =
-			start_loop(None, 0, dead_port, format!("{LAUNCH_LINE}secret\n"), |_| true, limits, total.clone()).unwrap();
+			start_loop(None, 0, dead_port, format!("{LAUNCH_LINE}secret\n"), |_| true, limits, total.clone(), None)
+				.unwrap();
 
 		let mut client = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], relay_port))).unwrap();
 		client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -756,5 +788,100 @@ mod tests {
 		std::thread::sleep(Duration::from_millis(100));
 		assert_eq!(total.load(Ordering::SeqCst), 0);
 		stop_relay(relay);
+	}
+
+	#[test]
+	fn relay_half_close_with_delayed_upstream_reply_does_not_busy_spin() {
+		let upstream = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+		let upstream_port = upstream.local_addr().unwrap().port();
+		let server = std::thread::spawn(move || {
+			let (mut conn, _) = upstream.accept().unwrap();
+			let mut req = String::new();
+			conn.read_to_string(&mut req).unwrap();
+			assert_eq!(req, format!("{LAUNCH_LINE}half\nping"));
+			// Hold the connection open after client FIN before sending the response.
+			std::thread::sleep(Duration::from_millis(300));
+			conn.write_all(b"slow-pong").unwrap();
+		});
+
+		let total = Arc::new(AtomicUsize::new(0));
+		let polls = Arc::new(AtomicUsize::new(0));
+		let (relay_port, relay) = start_loop(
+			None,
+			0,
+			upstream_port,
+			format!("{LAUNCH_LINE}half\n"),
+			|_| true,
+			Limits::default(),
+			total.clone(),
+			Some(polls.clone()),
+		)
+		.unwrap();
+
+		let mut client = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], relay_port))).unwrap();
+		client.write_all(b"ping").unwrap();
+		client.shutdown(Shutdown::Write).unwrap();
+		let mut reply = String::new();
+		client.read_to_string(&mut reply).unwrap();
+		assert_eq!(reply, "slow-pong");
+		drop(client);
+
+		server.join().unwrap();
+		stop_relay(relay);
+		let count = polls.load(Ordering::Relaxed);
+		// At 50 ms WSAPoll wait over 300 ms, a non-spinning loop does ~10-20 polls; a POLLHUP spin
+		// does tens of thousands.
+		assert!(count < 100, "relay busy-spun on half-close: {count} polls");
+		assert_eq!(total.load(Ordering::SeqCst), 0);
+	}
+
+	#[test]
+	fn relay_backpressure_over_16kib_with_upstream_fin_does_not_busy_spin() {
+		let upstream = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+		let upstream_port = upstream.local_addr().unwrap().port();
+		// 64 KiB (> 4x BUF_CAP) followed immediately by FIN while client isn't reading yet.
+		let payload: Vec<u8> = (0..64 * 1024).map(|i| ((i * 19 + 7) & 0xff) as u8).collect();
+		let expected = payload.clone();
+		let server = std::thread::spawn(move || {
+			let (mut conn, _) = upstream.accept().unwrap();
+			// Read the launch line before replying.
+			let mut head = [0u8; 64];
+			let _ = conn.read(&mut head).unwrap();
+			conn.write_all(&payload).unwrap();
+			let _ = conn.shutdown(Shutdown::Write);
+		});
+
+		let total = Arc::new(AtomicUsize::new(0));
+		let polls = Arc::new(AtomicUsize::new(0));
+		let (relay_port, relay) = start_loop(
+			None,
+			0,
+			upstream_port,
+			format!("{LAUNCH_LINE}bp\n"),
+			|_| true,
+			Limits::default(),
+			total.clone(),
+			Some(polls.clone()),
+		)
+		.unwrap();
+
+		let mut client = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], relay_port))).unwrap();
+		client.write_all(b"go").unwrap();
+		// Pause before draining so o2i fills while upstream has already sent FIN.
+		std::thread::sleep(Duration::from_millis(250));
+		let count_while_stalled = polls.load(Ordering::Relaxed);
+		client.shutdown(Shutdown::Write).unwrap();
+		let mut got = Vec::new();
+		client.read_to_end(&mut got).unwrap();
+		assert_eq!(got, expected);
+		drop(client);
+
+		server.join().unwrap();
+		stop_relay(relay);
+		assert!(
+			count_while_stalled < 100,
+			"relay busy-spun under >16 KiB backpressure + FIN: {count_while_stalled} polls"
+		);
+		assert_eq!(total.load(Ordering::SeqCst), 0);
 	}
 }

@@ -495,8 +495,9 @@ fn delete_projected(context: PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT, name: &[u16],
 		Err(ref err) if is_retryable(err) => {
 			p.track.lock().unwrap_or_else(|e| e.into_inner()).mark_pending(name);
 		}
-		Err(_) => {
-			p.track.lock().unwrap_or_else(|e| e.into_inner()).mark_pending(name);
+		Err(err) => {
+			eprintln!("Couldn't delete projected path {} (non-retryable): {err}", String::from_utf16_lossy(name));
+			p.track.lock().unwrap_or_else(|e| e.into_inner()).clear_pending(name);
 		}
 	}
 }
@@ -615,7 +616,7 @@ fn is_overflow(err: &windows::core::Error) -> bool {
 
 fn arm_watch(
 	dir: HANDLE,
-	buffer: &mut [u8],
+	buffer: &mut [u32],
 	overlapped: &mut OVERLAPPED,
 	io_event: HANDLE,
 ) -> Result<bool, windows::core::Error> {
@@ -627,7 +628,7 @@ fn arm_watch(
 		ReadDirectoryChangesW(
 			dir,
 			buffer.as_mut_ptr().cast(),
-			buffer.len() as u32,
+			std::mem::size_of_val(buffer) as u32,
 			true,
 			FILE_NOTIFY_CHANGE_FILE_NAME
 				| FILE_NOTIFY_CHANGE_DIR_NAME
@@ -682,7 +683,8 @@ fn watch(context_raw: usize, stop_event_raw: usize, ready: mpsc::Sender<Result<(
 			return;
 		}
 	};
-	let mut buffer = vec![0u8; 64 * 1024];
+	// ReadDirectoryChangesW requires a DWORD-aligned buffer.
+	let mut buffer = vec![0u32; 16 * 1024];
 	let mut overlapped = OVERLAPPED::default();
 	let mut armed = match arm_watch(dir.0, &mut buffer, &mut overlapped, io_event.0) {
 		Ok(overflowed) => {
@@ -761,12 +763,13 @@ fn watch(context_raw: usize, stop_event_raw: usize, ready: mpsc::Sender<Result<(
 			rescan_overflow(context);
 			continue;
 		}
+		let bytes = buffer.as_ptr().cast::<u8>();
 		let mut offset = 0usize;
 		loop {
 			if offset + size_of::<FILE_NOTIFY_INFORMATION>() > returned as usize {
 				break;
 			}
-			let info = unsafe { &*(buffer.as_ptr().add(offset) as *const FILE_NOTIFY_INFORMATION) };
+			let info = unsafe { &*(bytes.add(offset) as *const FILE_NOTIFY_INFORMATION) };
 			let name_len = info.FileNameLength as usize / 2;
 			let name = unsafe { std::slice::from_raw_parts(info.FileName.as_ptr(), name_len) };
 			if info.Action == FILE_ACTION_ADDED || info.Action == FILE_ACTION_RENAMED_NEW_NAME {
