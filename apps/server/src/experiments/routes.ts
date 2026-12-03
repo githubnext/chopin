@@ -26,6 +26,7 @@ import {
 	BUILDS_MAX,
 	CONNECTOR_AGENT_HEADER,
 	CONNECTOR_AGENT_VERSION_HEADER,
+	CONNECTOR_CAPABILITIES_HEADER,
 	CONNECTOR_DRAINING_HEADER,
 	CONNECTOR_GUESTS_HEADER,
 	CONNECTOR_HOST_HEADER,
@@ -40,6 +41,7 @@ import {
 	limitRanges,
 	limitsFit,
 	MIB_PER_GIB,
+	parseCapabilities,
 	parseResourcesReport,
 	parseSandboxReport,
 	runsAgentsApart,
@@ -83,6 +85,7 @@ import {
 import { under } from "./fair-share";
 import type { Caps } from "./fair-share";
 import { launchRepository, withRepositoryReader } from "./launch-reader";
+import { checkedNeeds, lacking } from "./needs";
 import { launchGitHubToken, machineGitHubToken } from "./machine-github";
 import type { Admitted, GitHubIdentity, LaunchRun, PlannerHolder } from "./machine-github";
 import { issuedTokens } from "./issued-tokens";
@@ -112,7 +115,8 @@ import { ARCHIVED, implementationSchemas } from "../tasks/connector";
 import type { ImplementationConnector } from "../tasks/connector";
 import { connectorSchemas } from "./mcp-schema";
 import type { Lease } from "../storage/model";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { GitHubError } from "../github/client";
 import { imagePath } from "../images/format";
 import { MACHINES_PATH } from "../http/machines-path";
 import { MAX_IMAGE_REQUEST_BYTES, prepareImage } from "../mcp/image";
@@ -175,6 +179,14 @@ export type MachineWork = {
 	waiting?: number;
 };
 
+/** What a one-time pool pairing key and a pool status token start with. */
+export const POOL_KEY_PREFIX = "chopin_pk_";
+export const POOL_STATUS_PREFIX = "chopin_ps_";
+
+function sha256(value: string): Uint8Array {
+	return new Uint8Array(createHash("sha256").update(value).digest());
+}
+
 /** Whom an investigation runs for: whoever pressed Run, else whoever asked for it. */
 export function requesterOf(value: Pick<Investigation, "input" | "requester">) {
 	return value.input?.authorizer ?? value.requester;
@@ -230,6 +242,7 @@ function aboutMachine(request: Request): About {
 	});
 	let sandbox = parseSandboxReport(header);
 	let resources = parseResourcesReport(header);
+	let capabilities = parseCapabilities(header(CONNECTOR_CAPABILITIES_HEADER));
 	let storeProblem = plainText(header(CONNECTOR_STORE_PROBLEM_HEADER) ?? "")
 		.slice(0, MACHINE_STORE_REASON_LIMIT);
 	return {
@@ -240,6 +253,7 @@ function aboutMachine(request: Request): About {
 		plannerCommand: header(CONNECTOR_PLANNER_COMMAND_HEADER) === "1",
 		...(header(CONNECTOR_GUESTS_HEADER) === "1" ? { guests: true } : {}),
 		...(header(CONNECTOR_DRAINING_HEADER) === "1" ? { draining: true } : {}),
+		...(capabilities ? { capabilities } : {}),
 		...(agent.success ? { agent: agent.data } : {}),
 		...(sandbox ? { sandbox } : {}),
 		...(storeProblem ? { storeProblem } : {}),
@@ -624,6 +638,19 @@ function described(live: Connection[], machine?: Pick<StoredMachine, "vmProblem"
 export function registerExperimentRoutes(router: Router, auth: HostedAuth, options: Options) {
 	let connections = new Connections(undefined, auth.config.encryptionKey);
 	if (options.caps) connections.caps = options.caps;
+	/**
+	 * The caps operators set for people on the pool, by person, in place of the server's; read from
+	 * storage as the server starts, and kept as an operator sets them.
+	 */
+	let poolCaps = new Map<string, Caps>();
+	void auth.storage.pool.caps().then(
+		rows => {
+			for (let { userId, planners, runs } of rows) {
+				if (!poolCaps.has(userId)) poolCaps.set(userId, { planners, runs });
+			}
+		},
+		error => console.error("chopin: could not read the pool's caps -", error),
+	);
 	/** What every refusal, the Machines page and `chopin update` name: never a release too old. */
 	let recommended = releaseToInstall(options.connectorVersion);
 	/**
@@ -780,14 +807,21 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/**
 	 * Whether a connection may take `person`'s work on a document now: one of their own machines,
 	 * or the teammate's shared machine they chose, or made their favorite where they chose none,
-	 * while its owner still shares it and can push and its connector takes guest launches.
+	 * while its owner still shares it and can push, its connector takes guest launches, and it has
+	 * every capability the document needs.
 	 */
 	async function mayTake(connection: Connection, person: string, documentId: string) {
 		if (connection.owner === person) return true;
 		return !!connection.shared && takesGuests(connection)
 			&& (connections.chosen(documentId, person) ?? connections.favorite(person))
 				=== connection.machineId
+			&& await covers(connection, documentId)
 			&& await sharedReaches(connection.machineId, documentId);
+	}
+	/** Whether a connection's machine has every capability a document needs. */
+	async function covers(connection: Connection, documentId: string) {
+		let channel = await auth.storage.channels.get(documentId);
+		return !!channel && !lacking(connection.about?.capabilities, channel.needs ?? []).length;
 	}
 	/**
 	 * The live connections that may take the work `owner` asks for on a document: their own, and the
@@ -1827,8 +1861,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 							&& code !== "machine-unavailable" && code !== "machine-choice-unavailable"
 						? 401
 						: code.includes("forbidden") || code === "pairing-key-invalid"
+								|| code === "pool-key-invalid" || code === "operator-required"
 						? 403
-						: code === "not-found"
+						: code === "not-found" || code === "pool-disabled"
 						? 404
 						: code === "pairing-key-rate-limited"
 						? 429
@@ -2038,6 +2073,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// says nothing, and the Machines page asks to update it rather than offer limits it ignores.
 		if (!sameResources(about.resources, machine.resourceReport)) {
 			await auth.storage.machines.reportResources(machine.id, about.resources);
+		}
+		// Kept with the machine, so a launch it could take is told so while it is away.
+		if ((about.capabilities ?? []).join(",") !== (machine.capabilities ?? []).join(",")) {
+			await auth.storage.machines.reportCapabilities(machine.id, about.capabilities);
 		}
 		let protocol = protocolOf(request);
 		let anyRepository = protocol >= ANY_REPOSITORY_PROTOCOL;
@@ -3251,6 +3290,152 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 		return shown;
 	}
+	/**
+	 * The operator a request comes from: a browser sign-in, or `Authorization: Bearer` with their own
+	 * GitHub user token (as from `gh auth token`), whose user is one of CHOPIN_OPERATORS' logins as
+	 * the users who signed in here hold them. `pool-disabled` without any operators.
+	 */
+	async function operator(request: Request): Promise<{ id: string; login: string }> {
+		let logins = auth.config.operators;
+		if (!logins?.size) fail("pool-disabled");
+		let session = await auth.sessions.authenticate(request);
+		let who: { id: string; login: string } | undefined = session?.user;
+		if (!who) {
+			let token = bearer(request);
+			if (!token || token.startsWith("chopin_")) fail("authentication-required");
+			try {
+				who = await auth.admission.user(token);
+			} catch (error) {
+				if (error instanceof AdmissionDenied) fail("operator-required");
+				if (error instanceof GitHubError && error.status === 401) fail("authentication-required");
+				throw error;
+			}
+		}
+		let operators = await auth.storage.users.byLogins([...logins]);
+		if (!operators.some(user => user.id === who.id)) fail("operator-required");
+		return { id: who.id, login: who.login };
+	}
+	/** A pool status token's or an operator's request: either may read the pool's status. */
+	async function poolReader(request: Request) {
+		let token = bearer(request);
+		if (token.startsWith(POOL_STATUS_PREFIX)) {
+			if (!auth.config.operators?.size) fail("pool-disabled");
+			if (!await auth.storage.pool.statusToken(sha256(token))) fail("authentication-required");
+			return;
+		}
+		await operator(request);
+	}
+	/**
+	 * An operator mints a one-time key that pairs one pool machine named `label`, within `ttlMinutes`
+	 * (15 by default, 60 at most). Minting another for the label replaces one not spent yet.
+	 */
+	route("POST", "/api/pool/pairing-keys", async request => {
+		let who = await operator(request);
+		let { label, ttlMinutes } = z.object({
+			label: machineLabel,
+			ttlMinutes: z.number().int().min(1).max(60).optional(),
+		}).strict().parse(await body(request));
+		let key = `${POOL_KEY_PREFIX}${randomBytes(32).toString("base64url")}`;
+		let now = auth.clock();
+		let expiresAt = new Date(now.getTime() + (ttlMinutes ?? 15) * 60_000);
+		await auth.storage.pool.mintPairingKey(options.lease(), {
+			id: crypto.randomUUID(),
+			digest: sha256(key),
+			label,
+			createdBy: who.id,
+			createdAt: now,
+			expiresAt,
+		});
+		console.info(`chopin: ${who.login} minted a pairing key for pool machine ${label}`);
+		return json({ key, label, expiresAt: expiresAt.toISOString() }, 201);
+	});
+	/** An operator mints a token that reads the pool's status and nothing else. */
+	route("POST", "/api/pool/status-tokens", async request => {
+		let who = await operator(request);
+		let { name } = z.object({ name: z.string().trim().min(1).max(100) }).strict().parse(
+			await body(request),
+		);
+		let token = `${POOL_STATUS_PREFIX}${randomBytes(32).toString("base64url")}`;
+		let id = crypto.randomUUID();
+		await auth.storage.pool.createStatusToken({
+			id,
+			digest: sha256(token),
+			name,
+			createdBy: who.id,
+			createdAt: auth.clock(),
+		});
+		return json({ token, id }, 201);
+	});
+	route("DELETE", "/api/pool/status-tokens/:id", async (request, params) => {
+		await operator(request);
+		if (!await auth.storage.pool.revokeStatusToken(params.id, auth.clock())) fail("not-found");
+		return json({ revoked: true });
+	});
+	/**
+	 * The pool's machines and what each runs, for an operator or a pool status token: never whom it
+	 * runs for.
+	 */
+	route("GET", "/api/pool/machines", async request => {
+		await poolReader(request);
+		let machines = await auth.storage.machines.pool();
+		return json(
+			await Promise.all(machines.map(async machine => {
+				let live = connections.machine(machine.id);
+				let newest = connections.newest(machine.id);
+				let work = await workOn(machine.id);
+				return {
+					id: machine.id,
+					label: machine.label,
+					connected: live.length > 0,
+					protocol: newest?.protocol ?? null,
+					version: live.find(value => value.version)?.version ?? null,
+					sandbox: newest?.about?.sandbox
+						? {
+							engine: newest.about.sandbox.engine,
+							...("hypervisor" in newest.about.sandbox && newest.about.sandbox.hypervisor
+								? { hypervisor: newest.about.sandbox.hypervisor }
+								: {}),
+						}
+						: null,
+					draining: !!newest?.about?.draining,
+					capabilities: machine.capabilities ?? [],
+					running: {
+						planners: work.filter(item => item.kind === "planner").length,
+						runs: work.filter(item => item.kind !== "planner" && item.waiting === undefined).length,
+					},
+					queued: work.filter(item => item.waiting !== undefined).length,
+					resources: resourcesShown(machine),
+				};
+			})),
+		);
+	});
+	/** An operator revokes a pool machine: its connection ends and its token is refused from then on. */
+	route("POST", "/api/pool/machines/:id/revoke", async (request, params) => {
+		await operator(request);
+		z.object({}).strict().parse(await body(request));
+		let machine = await auth.storage.machines.get(params.id);
+		if (!machine || machine.owner.kind !== "pool") fail("not-found");
+		let revoked = await auth.machines.revokePool(machine.id).catch((error: unknown) => {
+			if (error instanceof MachineCutoffError) return error;
+			throw error;
+		});
+		if (!revoked) fail("not-found");
+		await disconnectMachine(machine.id);
+		if (revoked instanceof MachineCutoffError) return cutoffIncomplete(revoked, "revoke it again");
+		return json({ revoked: true });
+	});
+	/** An operator sets how many Planners and runs one person may have at once on the pool. */
+	route("PUT", "/api/pool/caps/:userId", async (request, params) => {
+		await operator(request);
+		let caps = z.object({
+			planners: z.number().int().min(0).max(100),
+			runs: z.number().int().min(0).max(100),
+		}).strict().parse(await body(request));
+		if (!await auth.storage.users.get(params.userId)) fail("not-found");
+		await auth.storage.pool.setCaps({ userId: params.userId, ...caps });
+		poolCaps.set(params.userId, caps);
+		return json(caps);
+	});
 	/** The owner renames a machine: the name shown in Chopin and by `chopin status`. */
 	route("POST", "/api/connector/machines/:id/label", async (request, params) => {
 		let session = await auth.sessions.authenticate(request);
@@ -3491,6 +3676,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		};
 		return {
 			choice: chosen ?? null,
+			/** What a machine must have to take a teammate's or pool launch of the document. */
+			needs: channel.needs ?? [],
 			/** The caller's favorite machine, theirs or a teammate's, which Automatic prefers where it serves the repository. */
 			favorite: favorite ?? null,
 			planner: plannerState(userId, channel, serving),
@@ -3636,6 +3823,25 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		options.chosen?.(channel.id, userId);
 		options.plannerStatus?.(channel.id);
 		return json(await machineChoice(userId, channel, true));
+	});
+	/**
+	 * A writer sets the capability labels a document needs of a machine that takes a teammate's or
+	 * pool launch of it, such as os:windows or tool:verus; an empty list needs none.
+	 */
+	route("PUT", "/api/documents/:id/needs", async (request, params) => {
+		let { channel } = await access(await auth.sessions.authenticate(request), params.id, true);
+		let { needs } = z.object({ needs: z.array(z.string().max(100)).max(64) }).strict().parse(
+			await body(request),
+		);
+		let saved = await auth.storage.channels.setNeeds({
+			id: channel.id,
+			needs: checkedNeeds(needs),
+		});
+		if (saved.changed) {
+			connections.wake(channel.repositoryId);
+			options.plannerStatus?.(channel.id);
+		}
+		return json({ needs: saved.channel.needs ?? [] });
 	});
 	route("GET", "/api/documents/:id/experiments", async (request, params) => {
 		await access(await auth.sessions.authenticate(request), params.id, false);

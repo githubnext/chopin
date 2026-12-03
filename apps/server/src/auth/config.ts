@@ -16,6 +16,11 @@ export type AuthConfig = {
 	encryptionKey: Uint8Array;
 	allowedUsers?: ReadonlySet<string>;
 	allowedOrganizations?: ReadonlySet<string>;
+	/**
+	 * CHOPIN_OPERATORS: the GitHub logins, lowercase, of the people who manage the pool: pair its
+	 * machines, read its status, revoke them and set caps. None: nobody manages a pool.
+	 */
+	operators?: ReadonlySet<string>;
 	local?: { installation: string; credentialsDir: string; port: number };
 	demoPersonas?: true;
 	/** GITHUB_APP_ID and its private key; without them no installation token is minted. */
@@ -197,5 +202,6 @@ export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0
 			process.env.GITHUB_ALLOWED_ORGANIZATIONS,
 			GITHUB_ORGANIZATION_LOGIN,
 		),
+		operators: allowed("CHOPIN_OPERATORS", process.env.CHOPIN_OPERATORS, GITHUB_USER_LOGIN),
 	};
 }

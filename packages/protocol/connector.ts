@@ -52,6 +52,18 @@ export const CAPABILITY_LABEL = /^[a-z0-9][a-z0-9._-]{0,31}:[a-z0-9][a-z0-9._-]{
 export const MACHINE_CAPABILITIES_MAX = 64;
 export const DOCUMENT_NEEDS_MAX = 16;
 
+/**
+ * The labels a connector says its machine has, in order and once each, none past
+ * `MACHINE_CAPABILITIES_MAX`, leaving out anything that isn't one; undefined when it says nothing.
+ */
+export function parseCapabilities(header: string | undefined): string[] | undefined {
+	if (header === undefined) return undefined;
+	let labels = header.split(",").map(value => value.trim()).filter(value =>
+		CAPABILITY_LABEL.test(value)
+	);
+	return [...new Set(labels)].slice(0, MACHINE_CAPABILITIES_MAX);
+}
+
 /** A document whose Planner Chopin asks a connector to run, by id and by URL. */
 export type PlannerAssignment = { id: string; url: string };
 /**

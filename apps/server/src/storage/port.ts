@@ -24,6 +24,7 @@ import type {
 	ChannelArchiveResult,
 	ChannelDecisionCount,
 	ChannelDelete,
+	ChannelNeedsInput,
 	ChannelPage,
 	ChannelRecord,
 	ChannelScanCursor,
@@ -198,6 +199,11 @@ export interface MachineStore {
 	 * none forget it. A revoked machine keeps what it had.
 	 */
 	reportResources(id: string, report?: ResourcesReport): Promise<void>;
+	/**
+	 * Record the capability labels a live machine's connector reports, or with none forget them. A
+	 * revoked machine keeps what it had.
+	 */
+	reportCapabilities(id: string, capabilities?: string[]): Promise<void>;
 	/** Add a repository the machine connected a checkout of, unless it already serves it. */
 	serve(id: string, repository: MachineRepository): Promise<void>;
 	/** The owner shares one of their machines with teammates, or stops; false when it isn't theirs. */
@@ -412,6 +418,8 @@ export interface ChannelStore {
 	rename(channel: RenameChannel): Promise<RenameResult>;
 	/** Sets Full width. Refused for an archived document, as a rename is. */
 	setFullWidth(input: ChannelWidthInput): Promise<RenameResult>;
+	/** Replace the capability labels a document needs; an archived one is refused. */
+	setNeeds(input: ChannelNeedsInput): Promise<RenameResult>;
 	/**
 	 * Records that a writer reset the document's Planner at `now`, or a moment after the last reset,
 	 * so each reset reads as a new one. A machine removes its Planner's disk made before it.

@@ -52,6 +52,7 @@ import type {
 	ChannelCursor,
 	ChannelDecisionCount,
 	ChannelDelete,
+	ChannelNeedsInput,
 	ChannelPage,
 	ChannelRecord,
 	ChannelScanCursor,
@@ -126,6 +127,7 @@ type ChannelRow = {
 	updatedAt: Timestamp;
 	archivedAt: Timestamp | null;
 	fullWidth: boolean;
+	needs: string[] | null;
 	description: string | null;
 	descriptionRevision: Integer;
 	descriptionPlanRevision: Integer | null;
@@ -272,6 +274,7 @@ function channel(row: ChannelRow): ChannelRecord {
 	let {
 		archivedAt,
 		fullWidth,
+		needs,
 		parentChannelId,
 		createdFrom,
 		description,
@@ -327,6 +330,7 @@ function channel(row: ChannelRow): ChannelRecord {
 		...(archivedAt === null ? {} : { archivedAt: date(archivedAt, "channel archive time") }),
 		...(projected ? { description: projected } : {}),
 		...(fullWidth ? { fullWidth: true as const } : {}),
+		...(needs?.length ? { needs: [...needs] } : {}),
 		unansweredDecisions: integer(unansweredDecisions, "channel unanswered decisions"),
 	};
 }
@@ -430,6 +434,7 @@ const CHANNEL_COLUMNS = `
 	channels.updated_at AS "updatedAt",
 	channels.archived_at AS "archivedAt",
 	channels.full_width AS "fullWidth",
+	channels.needs,
 	channels.generated_description AS description,
 	channels.generated_description_revision AS "descriptionRevision",
 	channels.generated_description_plan_revision AS "descriptionPlanRevision",
@@ -458,6 +463,7 @@ const CHANNEL_RETURNING = `
 	updated_at AS "updatedAt",
 	archived_at AS "archivedAt",
 	full_width AS "fullWidth",
+	needs,
 	generated_description AS description,
 	generated_description_revision AS "descriptionRevision",
 	generated_description_plan_revision AS "descriptionPlanRevision",
@@ -928,6 +934,7 @@ export class PostgresStorage implements StorageAdapter {
 			}),
 		rename: input => this.#renameChannel(input),
 		setFullWidth: input => this.#setChannelWidth(input),
+		setNeeds: input => this.#setChannelNeeds(input),
 		markPlannerReset: (id, now) => this.#markPlannerReset(id, now),
 		plannerReset: id => this.#plannerReset(id),
 		archive: input =>
@@ -1216,6 +1223,31 @@ export class PostgresStorage implements StorageAdapter {
 					RETURNING ${transaction.unsafe(CHANNEL_RETURNING)}
 				`;
 				if (!saved) throw corrupt("setting a channel's width returned no record");
+				return { channel: channel({ ...saved, slug: existing.slug }), changed: true };
+			}));
+	}
+
+	#setChannelNeeds(input: ChannelNeedsInput): Promise<RenameResult> {
+		return this.#run("set channel needs", () =>
+			this.#sql.begin(async transaction => {
+				let [current] = await transaction<ChannelRow[]>`
+					SELECT ${transaction.unsafe(CHANNEL_COLUMNS)}
+					FROM channels
+					WHERE id = ${input.id}
+					FOR UPDATE
+				`;
+				if (!current) throw missing(`channel ${input.id} does not exist`);
+				let existing = channel(current);
+				if (existing.archivedAt) throw conflict(`channel ${input.id} is archived`);
+				if ((existing.needs ?? []).join(",") === input.needs.join(",")) {
+					return { channel: existing, changed: false };
+				}
+				let [saved] = await transaction<ChannelRow[]>`
+					UPDATE channels SET needs = ${input.needs}::text[]
+					WHERE id = ${input.id}
+					RETURNING ${transaction.unsafe(CHANNEL_RETURNING)}
+				`;
+				if (!saved) throw corrupt("setting a channel's needs returned no record");
 				return { channel: channel({ ...saved, slug: existing.slug }), changed: true };
 			}));
 	}

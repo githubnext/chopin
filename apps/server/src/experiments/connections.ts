@@ -64,6 +64,8 @@ export type About = {
 	guests?: boolean;
 	/** It is draining: it finishes what runs and takes nothing new. */
 	draining?: boolean;
+	/** The capability labels it has, such as `os:linux` and `tool:verus`, as its connector said. */
+	capabilities?: string[];
 	agent?: { name: string; version?: string };
 	/** Whether the connector runs each agent in an NVX microVM, and if not, why. */
 	sandbox?: SandboxReport;
