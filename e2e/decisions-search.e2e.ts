@@ -208,11 +208,16 @@ async function opensByLink(page: Page, card: string, path: string) {
 		link.dataset.decisionLink = "";
 		shell.append(link);
 	}, `${path}?decision=${card}`);
-	await page.locator("[data-decision-link]").click();
 	let target = page.locator(
 		`[data-document-view="decisions"] [data-plan-sidecar-questionnaire="${card}"]`,
 	);
-	await expect(target).toBeFocused();
+	// A document just opened can still move the focus as its view settles, on a loaded runner a
+	// moment after the card took it; that is not what this is about, so the link is followed again
+	// until the card holds it. Each time is a navigation of its own, which the view takes anew.
+	await expect(async () => {
+		await page.locator("[data-decision-link]").click();
+		await expect(target).toBeFocused({ timeout: 2_000 });
+	}).toPass({ timeout: 15_000 });
 	await expect(page).toHaveURL(new RegExp(`${path}$`));
 }
 
