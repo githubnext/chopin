@@ -16,14 +16,14 @@ import { splittable, StreamedBlocks } from "./streamed-blocks";
 let ids = (html: string) => html.replace(/_R_[0-9A-Za-z]*_/g, "_R_");
 
 /** A message as Chat draws it with one parse of its whole text, as it always did. */
-function whole(source: string): string {
-	return ids(renderToStaticMarkup(createElement(MessageMarkdownText, { source, streaming: true })));
+function whole(source: string, streaming = true): string {
+	return ids(renderToStaticMarkup(createElement(MessageMarkdownText, { source, streaming })));
 }
 
-/** The same message as it streams: the parts cut before, and a parse of the rest. */
-function streamed(source: string, blocks: StreamedBlocks): string {
+/** The same message as it streams, or after it streamed: the parts cut before, and the rest. */
+function streamed(source: string, blocks: StreamedBlocks, streaming = true): string {
 	return ids(renderToStaticMarkup(
-		createElement(MessageMarkdownText, { source, streamed: blocks, streaming: true }),
+		createElement(MessageMarkdownText, { source, streamed: blocks, streaming }),
 	));
 }
 
@@ -382,6 +382,79 @@ describe("StreamedBlocks", () => {
 		let replaced = "Uno.\n\nDos.";
 		expect(streamed(replaced, blocks)).toBe(whole(replaced));
 		expect(blocks.parts(replaced).join("")).toBe(replaced);
+	});
+
+	test("a text that does not go on from the last one is parsed whole", () => {
+		let cases = [
+			// Cut after the list; cut short where `2.` now goes on with it.
+			["1. a\n\nb\n\nmore", "1. a\n\n2."],
+			// The finished copy says something else after the part already cut.
+			["Intro.\n\n# Head\n\nBody", "Intro.\n\n- item\n- two"],
+			// Cut short inside the part being written.
+			["One.\n\nTwo.\n\nThree and four", "One.\n\nTwo.\n\nThr"],
+			// Cut short, or written on, right where a part was cut.
+			["One.\n\nTwo.\nThree more", "One."],
+			["One.\n\nTwo.\nThree more", "One. More words on the same paragraph."],
+			["One.\n\nTwo\nThree more", "One.\n==="],
+			["One.\n\nTwo\nThree more", "One.\n> 1)"],
+			["- a\n\nTwo\nThree more", "- a\n- b"],
+			["a | b\n\nTwo\nThree more", "a | b\n-- | --\n1 | 2"],
+			["1. a\n\nTwo\nThree more", "1. a\n\n   continuation"],
+		];
+		for (let [first, then] of cases) {
+			for (let streaming of [true, false]) {
+				let blocks = new StreamedBlocks();
+				for (let end = 1; end <= first!.length; end++) streamed(first!.slice(0, end), blocks);
+				expect(streamed(then!, blocks, streaming), JSON.stringify(then)).toBe(
+					whole(then!, streaming),
+				);
+			}
+		}
+	});
+
+	test(
+		"over random streams cut short, rewritten, finished and edited, every text draws as one parse of it",
+		() => {
+			for (let seed = 1; seed <= 60; seed++) {
+				let next = random(seed);
+				let target = reply(next, 6 + Math.floor(next() * 6));
+				let blocks = new StreamedBlocks();
+				let text = "";
+				let streaming = true;
+				for (let step = 0; step < 120; step++) {
+					let roll = next();
+					if (roll < 0.7 && text.length < target.length) {
+						text = target.slice(0, text.length + 1 + Math.floor(next() * 8));
+					} else if (roll < 0.8) {
+						text = text.slice(0, Math.floor(next() * text.length));
+					} else if (roll < 0.9 && text.length) {
+						let at = Math.floor(next() * text.length);
+						text = text.slice(0, at) + pick(next, ["x", "\n", "- ", "#", "2. ", "`"])
+							+ text.slice(at + 1);
+					} else {
+						streaming = !streaming;
+					}
+					expect(streamed(text, blocks, streaming), JSON.stringify(text)).toBe(
+						whole(text, streaming),
+					);
+				}
+			}
+		},
+		120_000,
+	);
+
+	test("a definition or a picture that arrives after parts were cut draws the whole text as one", () => {
+		let next = random(11);
+		check(
+			"Use [the bounds].\n\n- one\n- two\n\nMore.\n\n[the bounds]: https://example.com/b",
+			next,
+			3,
+		);
+		check(
+			"First.\n\nSecond.\n\n![a](https://example.com/a.png)\n\n![b](https://example.com/b.png)",
+			next,
+			3,
+		);
 	});
 
 	test("a definition or a picture anywhere draws the whole text as one", () => {

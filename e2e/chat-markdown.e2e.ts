@@ -675,3 +675,41 @@ test("a long reply that streams parses only the block being written, and draws a
 	await expect(copy).toHaveAttribute("data-status", "complete");
 	expect(await drawn(live)).toBe(await drawn(copy));
 });
+
+test("a streamed message whose finished copy says something else draws that copy as one parse would", async ({ join, page, seed }) => {
+	await seed("# Rewritten\n", { transcript: [] });
+	let send = await scripted(page);
+	await join("ana");
+	let text = "Step 1. First paragraph.\n\n- one\n- two\n\nThird";
+	let entry = { id: "live", author: { kind: "agent" }, ts: 1_700_000_100 };
+	let live = chatOf(page).locator("[data-chat-markdown]").filter({ hasText: "Step 1." });
+	await expect.poll(async () => {
+		send({ kind: "chat:message", ts: 0, entry: { ...entry, text, streaming: true } });
+		return await live.count();
+	}).toBe(1);
+	// More text, so the finished paragraph and list are cut off from the rest.
+	for (let piece of [" para", "graph"]) {
+		send({ kind: "chat:delta", ts: 0, id: "live", text: piece, at: text.length });
+		text += piece;
+		await expect(live).toContainText(text.slice(-12));
+	}
+	// The finished copy goes on in the first paragraph instead, right where it was cut.
+	let finished = "Step 1. First paragraph. It goes on.\n- one";
+	send({ kind: "chat:message", ts: 0, entry: { ...entry, text: finished } });
+	await expect(live).toHaveAttribute("data-status", "complete");
+	await expect(live.getByRole("listitem")).toHaveText(["one"]);
+	await expect(live.locator("p")).toHaveText(["Step 1. First paragraph. It goes on."]);
+	send({
+		kind: "chat:message",
+		ts: 0,
+		entry: {
+			...entry,
+			id: "copy",
+			ts: 1_700_000_200,
+			text: finished.replace("Step 1.", "Copy 1."),
+		},
+	});
+	let copy = chatOf(page).locator("[data-chat-markdown]").filter({ hasText: "Copy 1." });
+	await expect(copy).toHaveAttribute("data-status", "complete");
+	expect(await drawn(live)).toBe(await drawn(copy));
+});
