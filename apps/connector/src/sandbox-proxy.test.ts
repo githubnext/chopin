@@ -1,7 +1,14 @@
 import { afterAll, expect, test } from "bun:test";
 import { connect, createServer } from "node:net";
 import { allowedEntry, allowedHosts } from "./sandbox-policy";
-import { privateAddress, type Proxy, proxyRoute, startProxy } from "./sandbox-proxy";
+import {
+	LAUNCH_LINE,
+	launchSecrets,
+	privateAddress,
+	type Proxy,
+	proxyRoute,
+	startProxy,
+} from "./sandbox-proxy";
 
 let servers: Array<{ close(): unknown }> = [];
 let proxies: Proxy[] = [];
@@ -357,4 +364,60 @@ test("a database on this machine's ::1 is reached there by the host's name, not 
 	expect(proxyRoute([allowedEntry("[::1]:5432")!], "[::1]", 5432)).toEqual({
 		refused: "own loopback",
 	});
+});
+
+test("a proxy that serves launches tunnels only connections that open with a live launch's secret", async () => {
+	let port = listener("echo");
+	let launches = launchSecrets();
+	let proxy = await startProxy({ hosts: [`127.0.0.1:${port}`], launches });
+	proxies.push(proxy);
+	let secret = launches.issue();
+	let connect =
+		`CONNECT host.chopin.internal:${port} HTTP/1.1\r\nhost: host.chopin.internal:${port}\r\n\r\n`;
+	let tunnelled = await ask(proxy, `${LAUNCH_LINE}${secret}\n${connect}`, "hello");
+	expect(tunnelled).toContain("HTTP/1.1 200 Connection Established");
+	expect(tunnelled).toContain("echo:hello");
+	// The line may come in pieces, and a plain request follows it as well as a CONNECT does.
+	let plain = await ask(
+		proxy,
+		`${LAUNCH_LINE}${secret}\r\nGET http://host.chopin.internal:${port}/ HTTP/1.1\r\nhost: x\r\n\r\n`,
+	);
+	expect(plain).toContain("HTTP/1.1 200 OK");
+	// Without the line, with another launch's secret, or with one that ended: closed, and nothing
+	// said, not even what was wrong.
+	expect(await ask(proxy, connect)).toBe("");
+	expect(await ask(proxy, `${LAUNCH_LINE}${launches.issue()}x\n${connect}`)).toBe("");
+	launches.end(secret);
+	expect(await ask(proxy, `${LAUNCH_LINE}${secret}\n${connect}`)).toBe("");
+	// A line that never ends is not waited for.
+	expect(await ask(proxy, `${LAUNCH_LINE}${"a".repeat(200)}`)).toBe("");
+});
+
+test("a launch left running by a connector that died is refused by the next connector's proxy", async () => {
+	let port = listener("echo");
+	let connect =
+		`CONNECT host.chopin.internal:${port} HTTP/1.1\r\nhost: host.chopin.internal:${port}\r\n\r\n`;
+	let before = launchSecrets();
+	let first = await startProxy({ hosts: [`127.0.0.1:${port}`], launches: before });
+	let secret = before.issue();
+	expect(await ask(first, `${LAUNCH_LINE}${secret}\n${connect}`, "hi")).toContain("echo:hi");
+	await first.close();
+	// The connector starts again: a new proxy, which issued nothing yet. The old launch's relay still
+	// opens its connections with the old secret.
+	let after = await startProxy({ hosts: [`127.0.0.1:${port}`], launches: launchSecrets() });
+	proxies.push(after);
+	expect(await ask(after, `${LAUNCH_LINE}${secret}\n${connect}`, "hi")).toBe("");
+});
+
+test("a launch's secret is unguessable and live until it ends", () => {
+	let launches = launchSecrets();
+	let one = launches.issue();
+	let two = launches.issue();
+	expect(one).not.toBe(two);
+	expect(one).toMatch(/^[A-Za-z0-9_-]{43}$/);
+	expect(launches.live(one) && launches.live(two)).toBe(true);
+	launches.end(one);
+	expect(launches.live(one)).toBe(false);
+	expect(launches.live(two)).toBe(true);
+	expect(launches.live("")).toBe(false);
 });

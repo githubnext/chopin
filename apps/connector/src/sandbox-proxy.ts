@@ -1,3 +1,4 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { connect, createServer, isIP, type Server, type Socket } from "node:net";
 import { GATEWAY, GUEST_NO_PROXY } from "./nvx";
@@ -21,6 +22,14 @@ export type Proxy = {
 export type ProxyOptions = {
 	/** The hosts a run may reach; see `allowedHosts`. */
 	hosts: readonly string[];
+	/**
+	 * The launches it serves, where a launch can outlive the connector that started it: each
+	 * connection must then open with its launch's line (see `LaunchSecrets`) before anything else is
+	 * read of it, and one without a live launch's is closed unanswered. A launch left running by a
+	 * connector that died is so refused by a later connector's proxy, whatever port that one listens
+	 * on.
+	 */
+	launches?: LaunchSecrets;
 	/** Hears each connection it refuses, once per host and port, with why. */
 	refused?: (host: string, port: number, why: string) => void;
 	/** Resolves a name; for tests. */
@@ -29,6 +38,47 @@ export type ProxyOptions = {
 
 const HEAD_LIMIT = 16 * 1024;
 const HEAD_END = Buffer.from("\r\n\r\n");
+
+/** What a connection of a launch opens with, before its request: `chopin-launch <secret>\n`. */
+export const LAUNCH_LINE = "chopin-launch ";
+const LAUNCH_LINE_LIMIT = 128;
+
+/**
+ * The secrets of the launches a proxy serves now. Each is made when its launch starts and dropped
+ * when it ends; only connections that open with a live one are served. The line is written by what
+ * carries a launch's connections to the proxy (on Windows, the session helper's relay out of the
+ * launch's network compartment), never by the programs in the launch, which use a plain proxy URL.
+ */
+export type LaunchSecrets = {
+	/** A new launch's secret: what its connections open with is `${LAUNCH_LINE}${secret}\n`. */
+	issue(): string;
+	/** The launch has ended: connections that open with its secret are refused from now on. */
+	end(secret: string): void;
+	/** Whether `secret` is a live launch's. */
+	live(secret: string): boolean;
+};
+
+export function launchSecrets(): LaunchSecrets {
+	let live = new Set<string>();
+	return {
+		issue() {
+			let secret = randomBytes(32).toString("base64url");
+			live.add(secret);
+			return secret;
+		},
+		end: secret => void live.delete(secret),
+		live(secret) {
+			let given = Buffer.from(secret);
+			let found = false;
+			// Every live secret is compared in full, so how long the answer takes says nothing of them.
+			for (let known of live) {
+				let expected = Buffer.from(known);
+				if (expected.length === given.length && timingSafeEqual(expected, given)) found = true;
+			}
+			return found;
+		},
+	};
+}
 
 /**
  * Whether an address is one a built-in name must not lead to: this machine, its networks,
@@ -155,8 +205,24 @@ export async function startProxy(options: ProxyOptions): Promise<Proxy> {
 		client.once("close", () => sockets.delete(client));
 		client.on("error", () => client.destroy());
 		let buffered = Buffer.alloc(0);
+		let admitted = !options.launches;
 		let onData = async (chunk: Buffer) => {
 			buffered = Buffer.concat([buffered, chunk]);
+			if (!admitted) {
+				let newline = buffered.indexOf(0x0a);
+				if (newline < 0) {
+					if (buffered.length > LAUNCH_LINE_LIMIT) client.destroy();
+					return;
+				}
+				let line = buffered.subarray(0, newline).toString("latin1").replace(/\r$/, "");
+				if (
+					!line.startsWith(LAUNCH_LINE) || !options.launches!.live(line.slice(LAUNCH_LINE.length))
+				) {
+					return void client.destroy();
+				}
+				admitted = true;
+				buffered = buffered.subarray(newline + 1);
+			}
 			let end = buffered.indexOf(HEAD_END);
 			if (end < 0) {
 				if (buffered.length > HEAD_LIMIT) client.destroy();
