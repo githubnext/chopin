@@ -360,6 +360,7 @@ async function setup(
 		clientId: "test",
 		clientSecret: "test",
 		encryptionKey: new Uint8Array(32).fill(4),
+		operators: new Set(["test"]),
 	};
 	let sessions = new Sessions(context.storage, true, () => context.now);
 	await context.storage.users.put({
@@ -4442,6 +4443,53 @@ test("a pool machine that is lost hands back the build it hadn't claimed, and en
 	}
 });
 
+test("a drained pool machine takes nothing new, and is retired only once it holds nothing", async () => {
+	let context = await setup({ github: { commits: new Set() }, app: readerApp });
+	try {
+		await context.storage.users.put({
+			id: "U_test",
+			login: "test",
+			avatarUrl: "",
+			now: context.now,
+		});
+		let pool = await poolMachine(context, "pool-1");
+		let built = await (await context.call(context.path, review)).json();
+		expect((await tool(context, pool.token, "wait_for_work")).id).toBe(built.id);
+		await tool(context, pool.token, "claim_implementation_build", { id: built.id });
+		let manage = (method: "POST" | "DELETE", path: string) =>
+			context.router.handle(
+				new Request(`https://chopin.test${path}`, {
+					method,
+					headers: { cookie: context.cookie.split(";")[0]!, origin: "https://chopin.test" },
+					...(method === "POST" ? { body: "{}" } : {}),
+				}),
+			);
+		// Retiring it while it isn't draining, or runs a build, is refused.
+		let early = await manage("POST", `/api/pool/machines/${pool.id}/retire`);
+		expect(early!.status).toBe(409);
+		expect((await manage("POST", `/api/pool/machines/${pool.id}/drain`))!.status).toBe(204);
+		let busy = await manage("POST", `/api/pool/machines/${pool.id}/retire`);
+		expect(busy!.status).toBe(409);
+		expect(await busy!.json()).toMatchObject({ error: "machine-busy", running: { runs: 1 } });
+		let demand = await (await context.call("/api/pool/demand")).json();
+		expect(demand.machines).toEqual([
+			expect.objectContaining({ id: pool.id, draining: true, running: { planners: 0, runs: 1 } }),
+		]);
+		// The build ends: the drained machine holds nothing and is retired, its token refused.
+		await tool(context, pool.token, "report_implementation_build", {
+			id: built.id,
+			state: "failed",
+			error: "Stopped in Chopin.",
+		});
+		expect((await manage("POST", `/api/pool/machines/${pool.id}/retire`))!.status).toBe(204);
+		expect(await context.storage.machines.pool()).toEqual([]);
+		// Again, as a scaler that lost the answer asks: retired already.
+		expect((await manage("POST", `/api/pool/machines/${pool.id}/retire`))!.status).toBe(204);
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
 test("a build no pool machine could take is refused up front, naming what none has", async () => {
 	let context = await setup({ github: { commits: new Set() }, app: readerApp });
 	try {
@@ -4453,9 +4501,27 @@ test("a build no pool machine could take is refused up front, naming what none h
 			error: "no-capable-machine",
 			message: noCapableMessage(["tool:verus", "os:linux"], ["tool:verus"]),
 		});
-		// A machine that has it, even while it is away, lets the build wait for it.
-		await poolMachine(context, "pool-verus", "tool:verus");
+		// A machine that has it, even while it is away, lets the build wait for it; the scaler's
+		// demand says what it waits for, and why.
+		let { machine } = await context.auth.machines.pairPool("pool-verus");
+		await context.storage.machines.reportCapabilities(machine.id, ["os:linux", "tool:verus"]);
 		expect((await (await context.call(context.path, review)).json()).state).toBe("queued");
+		await context.storage.users.put({
+			id: "U_test",
+			login: "test",
+			avatarUrl: "",
+			now: context.now,
+		});
+		let demand = await (await context.call("/api/pool/demand")).json();
+		expect(demand).toMatchObject({
+			queued: 1,
+			unplaceable: [{
+				needs: ["os:linux", "tool:verus"],
+				kind: "run",
+				count: 1,
+				reason: "no-capable-connected",
+			}],
+		});
 	} finally {
 		await Plan.close(context.plan);
 	}

@@ -2496,6 +2496,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}) ?? [];
 		// Opened and given its builds back under the machine's admission, before any request can take
 		// one of its slots.
+		// The server's draining mark outlives a restart: a connection of a marked machine drains.
+		if (machine.drainingAt && !connections.drained(machine.id)) connections.drain(machine.id, true);
 		let { connection, token } = await connections.admitting(machine.id, async () => {
 			let opened = connections.open(
 				{
@@ -3826,6 +3828,214 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (revoked instanceof MachineCutoffError) return cutoffIncomplete(revoked, "revoke it again");
 		return json({ revoked: true });
 	});
+	/**
+	 * Who may drain, undrain and retire pool machines, and read the pool's demand: an operator, or
+	 * the scaler with its own token.
+	 */
+	async function poolManager(request: Request) {
+		return operator(request);
+	}
+	/**
+	 * What a pool machine holds now: the launches the pool admitted to it, the builds holding or
+	 * waiting for its slots, the Planners it was told to run, and the investigations bound to it.
+	 */
+	async function poolHeld(machineId: string) {
+		let live = new Set(connections.machine(machineId).map(value => value.id));
+		let investigations =
+			(await service.store.active()).filter(item =>
+				!!item.connectionId && live.has(item.connectionId)
+				&& ["queued", "running", "publishing"].includes(item.state)
+			).length;
+		let admitted = poolQueue.admittedTo(machineId);
+		return {
+			planners: Math.max(
+				admitted.filter(item => item.kind === "planner").length,
+				dispatched.get(machineId)?.size ?? 0,
+			),
+			runs: Math.max(
+				admitted.filter(item => item.kind === "run").length,
+				connections.machineDocuments(machineId).length + investigations,
+			),
+		};
+	}
+	/**
+	 * Since when each pool machine has held nothing, by machine: none while it holds something. A
+	 * machine first seen idle counts from then.
+	 */
+	let poolIdleSince = new Map<string, number>();
+	/** How long a pool machine has held nothing, in milliseconds; null while it holds something. */
+	function idleFor(machineId: string, held: { planners: number; runs: number }, now: number) {
+		if (held.planners || held.runs) {
+			poolIdleSince.delete(machineId);
+			return null;
+		}
+		let since = poolIdleSince.get(machineId) ?? now;
+		poolIdleSince.set(machineId, since);
+		return now - since;
+	}
+	/**
+	 * The scaler, or an operator, marks a pool machine draining: nothing new is placed there,
+	 * running launches finish, and its idle Planners move off. The mark outlives a restart.
+	 */
+	route("POST", "/api/pool/machines/:id/drain", async (request, params) => {
+		await poolManager(request);
+		if (!await auth.storage.machines.drain(params.id, auth.clock())) fail("not-found");
+		await connections.admitting(params.id, async () => connections.drain(params.id, true));
+		await poolDrained(params.id);
+		connections.wakePool();
+		return new Response(null, { status: 204 });
+	});
+	/**
+	 * A pool machine started draining: what the pool admitted there and it hasn't started goes back
+	 * in the pool's line at its place, for another machine; what it runs finishes there.
+	 */
+	async function poolDrained(machineId: string) {
+		await connections.locked("pool", async () => {
+			for (let item of poolQueue.admittedTo(machineId)) {
+				if (item.kind === "planner") continue;
+				let requeued = false;
+				if (await service.store.get(item.id)) {
+					await service.mutate(item.id, value => {
+						if (value.state !== "queued" || value.connectionId === POOL_CHOICE) return;
+						value.connectionId = POOL_CHOICE;
+						requeued = true;
+					});
+				} else {
+					requeued = await options.implementations?.()?.lostPool(
+						item.documentId,
+						item.id,
+						machineId,
+						true,
+					) === "requeued";
+				}
+				if (requeued) poolQueue.requeue(item.id);
+			}
+		});
+	}
+	/** The mark goes, as when demand returns before the machine is retired. */
+	route("DELETE", "/api/pool/machines/:id/drain", async (request, params) => {
+		await poolManager(request);
+		if (!await auth.storage.machines.drain(params.id)) fail("not-found");
+		await connections.admitting(params.id, async () => connections.drain(params.id, false));
+		connections.wakePool();
+		return new Response(null, { status: 204 });
+	});
+	/**
+	 * Retire a pool machine the scaler drained: only while it is draining and holds nothing, checked
+	 * under the pool's lock and then the machine's, so no admission is under way; it is revoked, as
+	 * an operator's revocation does. Otherwise `machine-busy`, saying what it runs. An unknown or
+	 * retired machine answers as retired, so the scaler may ask again.
+	 */
+	route("POST", "/api/pool/machines/:id/retire", async (request, params) => {
+		await poolManager(request);
+		let machine = await auth.storage.machines.get(params.id);
+		if (!machine || machine.revokedAt || machine.owner.kind !== "pool") {
+			return new Response(null, { status: 204 });
+		}
+		let busy = await connections.locked("pool", async () => {
+			// What ended lets go of the machine first.
+			await settlePool();
+			return connections.admitting(params.id, async () => {
+				let draining = connections.drained(params.id)
+					|| connections.machine(params.id).some(value => value.about?.draining);
+				let running = await poolHeld(params.id);
+				if (!draining || running.planners || running.runs) return { draining, running };
+				let revoked = await auth.machines.revokePool(params.id).catch((error: unknown) => {
+					if (error instanceof MachineCutoffError) return true;
+					throw error;
+				});
+				return revoked ? undefined : { draining, running };
+			});
+		});
+		if (busy) {
+			return json({
+				error: "machine-busy",
+				message: busy.draining
+					? "This pool machine still runs work; retire it once it holds nothing."
+					: "Drain this pool machine before retiring it.",
+				running: busy.running,
+			}, 409);
+		}
+		await disconnectMachine(params.id);
+		console.info(`chopin: pool machine ${params.id} retired`);
+		return new Response(null, { status: 204 });
+	});
+	/**
+	 * What the pool needs, for its scaler: each pool machine's state, room and what it holds, and
+	 * the launches waiting that no connected machine can take now, grouped by what they need, with
+	 * why. Never whom anything runs for.
+	 */
+	route("GET", "/api/pool/demand", async request => {
+		let token = bearer(request);
+		if (token.startsWith(POOL_STATUS_PREFIX)) await poolReader(request);
+		else await poolManager(request);
+		await connections.locked("pool", () => settlePool());
+		let now = auth.clock().getTime();
+		let machines = await auth.storage.machines.pool();
+		let shown = await Promise.all(machines.map(async machine => {
+			let newest = connections.newest(machine.id);
+			let connected = connections.machine(machine.id).length > 0;
+			let draining = connections.drained(machine.id) || !!machine.drainingAt
+				|| !!newest?.about?.draining;
+			let applied = newest?.about?.resources?.applied;
+			let held = (applied as HeldResources | undefined)?.held;
+			let admitted = poolQueue.admittedTo(machine.id);
+			let runs = admitted.filter(item => item.kind === "run").length;
+			let used = admitted.reduce(
+				(sum, item) =>
+					sum + ((item.kind === "planner" ? applied?.sizes?.planner : applied?.sizes?.build)
+						?.memoryMib ?? applied?.agentMemoryMib ?? 0)
+					+ AGENT_MEMORY_RESERVE_MIB,
+				0,
+			);
+			let running = await poolHeld(machine.id);
+			return {
+				id: machine.id,
+				label: machine.label,
+				connected,
+				draining,
+				capabilities: machine.capabilities ?? [],
+				room: {
+					builds: connected && !draining
+						? Math.max(0, connections.capacity(machine.id) - runs - (held?.builds ?? 0))
+						: 0,
+					plannerMemoryMib: connected && !draining && applied
+						? Math.max(0, applied.memoryMib - used - (held?.memoryMib ?? 0))
+						: 0,
+				},
+				running,
+				idleMs: idleFor(machine.id, running, now),
+			};
+		}));
+		let groups = new Map<string, {
+			needs: string[];
+			kind: PoolItem["kind"];
+			count: number;
+			oldestWaitMs: number;
+			reason: "no-room" | "no-capable-connected";
+		}>();
+		for (let item of poolQueue.waiting()) {
+			let capable = shown.filter(machine =>
+				machine.connected && !machine.draining && !lacking(machine.capabilities, item.needs).length
+			);
+			if (capable.some(machine => poolRoom(machine.id, item, poolQueue.admittedTo(machine.id)))) {
+				continue;
+			}
+			let needs = item.needs.toSorted();
+			let reason = capable.length ? "no-room" as const : "no-capable-connected" as const;
+			let key = `${item.kind}\n${needs.join(",")}\n${reason}`;
+			let group = groups.get(key) ?? { needs, kind: item.kind, count: 0, oldestWaitMs: 0, reason };
+			group.count++;
+			group.oldestWaitMs = Math.max(group.oldestWaitMs, now - item.at);
+			groups.set(key, group);
+		}
+		return json({
+			at: now,
+			machines: shown,
+			unplaceable: [...groups.values()],
+			queued: poolQueue.waiting().length,
+		});
+	});
 	/** An operator sets how many Planners and runs one person may have at once on the pool. */
 	route("PUT", "/api/pool/caps/:userId", async (request, params) => {
 		await operator(request);
@@ -4506,13 +4716,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * the machine takes nothing new, and what it was given but hasn't claimed goes back in line.
 	 */
 	async function reportedDraining(connection: Connection, request: Request) {
-		let draining = request.headers.get(CONNECTOR_DRAINING_HEADER) === "1";
+		let draining = request.headers.get(CONNECTOR_DRAINING_HEADER) === "1"
+			|| connections.drained(connection.machineId);
 		if (draining === !!connection.about?.draining) return;
 		await connections.admitting(connection.machineId, async () => {
 			let { draining: _was, ...about } = connection.about ?? {};
 			connection.about = draining ? { ...about, draining: true } : about;
 			connections.resized(connection.id);
 		});
+		// A pool machine that starts draining hands back to the pool what it hasn't started.
+		if (draining && isPool(connection)) await poolDrained(connection.machineId);
 	}
 	async function disconnect(connection: Connection) {
 		connections.revoke(connection.id);

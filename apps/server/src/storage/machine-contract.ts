@@ -581,6 +581,12 @@ export function machineContract(name: string, factory: StorageFactory) {
 				expect(await storage.machines.revokePool(await testLease(storage), own.id, now)).toBe(
 					false,
 				);
+				// The server's draining mark is a pool machine's alone, and kept until lifted.
+				expect(await storage.machines.drain(own.id, now)).toBe(false);
+				expect(await storage.machines.drain(pool.id, now)).toBe(true);
+				expect((await storage.machines.get(pool.id))?.drainingAt).toEqual(now);
+				expect(await storage.machines.drain(pool.id)).toBe(true);
+				expect((await storage.machines.get(pool.id))?.drainingAt).toBeUndefined();
 				expect(await storage.machines.revokePool(await testLease(storage), pool.id, now)).toBe(
 					true,
 				);

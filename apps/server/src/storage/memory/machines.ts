@@ -125,6 +125,13 @@ export class MemoryMachineStore implements MachineStore {
 		if (report) found.resourceReport = structuredClone(report);
 		else delete found.resourceReport;
 	}
+	async drain(id: string, at?: Date) {
+		let found = this.#machines.get(id);
+		if (!found || found.revokedAt || found.owner.kind !== "pool") return false;
+		if (at) found.drainingAt = new Date(at);
+		else delete found.drainingAt;
+		return true;
+	}
 	async reportCapabilities(id: string, capabilities?: string[]) {
 		let found = this.#machines.get(id);
 		if (!found || found.revokedAt) return;
