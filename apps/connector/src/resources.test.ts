@@ -11,6 +11,7 @@ import {
 	resourcePool,
 	resourcesWords,
 	savedLimits,
+	windowsCap,
 } from "./resources";
 import type { UncappedReason } from "@chopin/protocol/connector";
 
@@ -739,5 +740,67 @@ describe("one cgroup for the pool, on Linux", () => {
 			}]);
 			expect(each.writes).toEqual([]);
 		}
+	});
+});
+
+describe("the session helper's jobs for the pool, on Windows", () => {
+	test("the helper is told the limits, and again while chopin runs, and says what the launches use", async () => {
+		let told: Array<{ appId: string; memoryMib: number; cpus?: number }> = [];
+		let used = 0;
+		let cap = windowsCap("chopin-0a1b2c3d", {
+			async pool(request) {
+				told.push(request);
+				return { memoryUsed: used, launches: 1 };
+			},
+		}, 20);
+		expect(cap.used()).toBeUndefined();
+		cap.set(8 * GIB, 4);
+		await Bun.sleep(0);
+		expect(told).toEqual([{ appId: "chopin-0a1b2c3d", memoryMib: 8192, cpus: 4 }]);
+		expect(cap.used()).toBe(0);
+		// Every processor is no CPU limit; and a helper that started again is told again.
+		used = 3 * GIB;
+		cap.set(16 * GIB);
+		await Bun.sleep(50);
+		expect(told.at(-1)).toEqual({ appId: "chopin-0a1b2c3d", memoryMib: 16_384 });
+		expect(told.length).toBeGreaterThan(2);
+		expect(cap.used()).toBe(3 * GIB);
+	});
+
+	test("limits set while the helper is still being told the last ones reach it after them, the newest last", async () => {
+		let told: number[] = [];
+		let answer: (() => void) | undefined;
+		let cap = windowsCap("chopin-0a1b2c3d", {
+			pool(request) {
+				told.push(request.memoryMib);
+				return new Promise(resolve => answer = () => resolve({ memoryUsed: 0, launches: 0 }));
+			},
+		}, 60_000);
+		cap.set(8 * GIB);
+		cap.set(6 * GIB);
+		cap.set(4 * GIB);
+		await Bun.sleep(0);
+		expect(told).toEqual([8192]);
+		answer!();
+		await Bun.sleep(0);
+		expect(told).toEqual([8192, 4096]);
+	});
+
+	test("a helper that refused the limits is said to, the next time they are set", async () => {
+		let refusing = true;
+		let cap = windowsCap("chopin-0a1b2c3d", {
+			async pool() {
+				if (refusing) throw new Error("The session helper isn't running.");
+				return { memoryUsed: GIB, launches: 1 };
+			},
+		}, 60_000);
+		cap.set(8 * GIB);
+		await Bun.sleep(0);
+		expect(cap.used()).toBeUndefined();
+		refusing = false;
+		expect(() => cap.set(8 * GIB)).toThrow("The session helper isn't running.");
+		await Bun.sleep(0);
+		expect(cap.used()).toBe(GIB);
+		expect(() => cap.set(8 * GIB)).not.toThrow();
 	});
 });

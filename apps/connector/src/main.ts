@@ -1,3 +1,4 @@
+import { appIdFor } from "./windows-session";
 import { windowsCommand, windowsSetupReport } from "./windows-setup";
 import { appendFileSync, statSync } from "node:fs";
 import { hostname } from "node:os";
@@ -620,9 +621,10 @@ export async function connect(args: string[], injected: Injected = {}) {
 		});
 		sweepGitFolders(directory);
 		// Its agents' pool: the limits its owner last saved in Chopin, kept for this start until Chopin
-		// answers, held together by one cgroup where the machine can.
+		// answers, held together by one cgroup where the machine can, or on Windows by the session
+		// helper's jobs.
 		let host = hostSize();
-		let cap = machineCap(service);
+		let cap = machineCap(service, appIdFor(directory));
 		if ("reason" in cap) uncapped = cap.detail;
 		let waiting = waitingLaunches(directory, directory);
 		pool = resourcePool({

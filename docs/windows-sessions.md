@@ -45,6 +45,42 @@ launch goes through.
   compartment of its own. The only way out of it is `chopin`'s allow-list proxy, reached through a
   relay that adds a secret only that launch has. The launch's `localhost` is its own, so a server it
   starts doesn't clash with the person's or another launch's.
+- **Its share of the machine, the same as on Linux.** The pool sizes and lets in each launch as it
+  does on Linux (see [Machine resources](nvx-sandbox.md#machine-resources)), and holds it to that
+  share with a Windows job object. As the session helper gives the launch's session its network, it
+  makes the launch's job. The job's memory limit is the launch's memory, and a hard cap on CPU holds
+  it to its processors' share of the machine: 2 of 16 processors is 12.5% of the machine's time,
+  however many threads the launch runs. A program that asks for more memory than the job has left
+  gets an out-of-memory error, and the rest of the launch runs on.
+  - **Every process of the session is in the job.** `chopin` starts each of the launch's programs
+    through the helper's own program, `chopin-session-helper launch`, which joins the job before it
+    starts the program. So the program, and everything it starts, is in the job from its first
+    instruction. No process can leave the job: Windows refuses a breakaway, and a job a program
+    makes of its own nests inside the launch's, still held to the launch's limits.
+  - **Programs started any other way are swept in.** Every 250 ms the helper puts each process of
+    the launch's account that isn't in the job into it. That catches a program Windows started for
+    the account outside the launch's programs, through COM or WMI. One that can't join, because it
+    runs in another session or in a job outside the launch's, is ended: it would run outside the
+    launch's share.
+  - **What is outside it.** A program started some way other than `chopin`'s launcher runs outside
+    the job for up to 250 ms, until the next sweep. Protected processes Windows itself runs for the
+    account, such as Defender's session helper, can't be opened by the helper and stay outside.
+  - **Only the launch may join its own job.** The job is SYSTEM's. The launch's account may only
+    join it and read it, never change its limits or its access, nor end it. No other launch's
+    account can open it.
+  - **The pool's limits together.** A job holds the processes of one Windows session only, and each
+    launch has a session of its own, so no one job can hold the pool the way one cgroup does on
+    Linux. Instead the helper holds each Chopin's launches to the machine's limits together through
+    their own jobs, every second:
+    - each launch's memory limit is at most its share, and is lowered, never below what it uses
+      now, so that the limits together never pass the memory limit;
+    - where the machine's owner set fewer CPUs than it has, the launches' CPU caps are scaled down
+      alike whenever their shares together pass that number.
+
+    The pool reads what the launches use from their jobs, as it reads its cgroup's
+    `memory.current` on Linux.
+  - **A helper that restarts ends nothing.** A job outlives the helper while its processes run. A
+    helper that starts again holds the same job again, by its name, and ends no process of it.
 - **No back doors through the machine's services or desktops.** The helper also closes, to the
   launch's account alone, the services that would act for it beyond its network: the DNS Client,
   WinHTTP's auto-proxy service and the print spooler. It closes every other session's desktop too:
@@ -162,7 +198,8 @@ Windows has this setting from Windows 11 24H2 on. On an older Windows, `chopin` 
 A launch ends in the order Windows needs:
 
 1. Its session stops. A session that never started runs nothing, so it isn't stopped.
-2. The helper takes back its network and its group memberships.
+2. The helper takes back its network and its group memberships, and lets go of its job, which goes
+   once anything left of the session does.
 3. Windows deletes its account.
 4. Its view of the person's checkout stops, and its folder goes.
 

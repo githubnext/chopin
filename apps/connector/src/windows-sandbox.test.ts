@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
 import { PassThrough } from "node:stream";
 import type { Downloader } from "./images";
+import type { AgentSize } from "@chopin/protocol/connector";
 import type { ResourcePool } from "./resources";
 import type { Launch, Sandbox } from "./sandbox";
 import type { SessionHelper } from "./windows-helper";
@@ -145,14 +146,26 @@ function fakeSessions(
 	} as unknown as WindowsSessions;
 }
 
+const LAUNCHER = "C:\\Program Files\\Chopin\\chopin-session-helper.exe";
+
 function fakeHelper(log: Log, ended = new Map<string, string>()): SessionHelper {
 	return {
 		async ended() {
 			return ended;
 		},
 		async attach(request) {
-			log.push(`attach ${request.agentUserName}`);
-			return 2;
+			if (request.memoryMib === undefined) {
+				log.push(`attach ${request.agentUserName}`);
+				return { compartment: 2 };
+			}
+			log.push(`attach ${request.agentUserName} at ${request.memoryMib} MiB ${request.cpus} CPUs`);
+			return {
+				compartment: 2,
+				job: { name: `Global\\chopin-launch-${request.agentUserName}`, launcher: LAUNCHER },
+			};
+		},
+		async pool() {
+			return { memoryUsed: 0, launches: 0 };
 		},
 		async join(request) {
 			log.push(`join ${request.agentUserName} ${request.group}`);
@@ -195,6 +208,8 @@ async function sandboxFor(
 		base?: string;
 		/** Folders whose next lend fails, as one cut short would. */
 		lendFails?: Set<string>;
+		/** The size the pool lets each launch in with, as the real one does; none, as a stand-in. */
+		size?: AgentSize;
 	} = {},
 ) {
 	let base = options.base ?? mkdtempSync(join(tmpdir(), "chopin-windows-sandbox-"));
@@ -212,7 +227,15 @@ async function sandboxFor(
 		directory,
 		server: "https://chopin.example",
 		recipes: new Map(),
-		pool: { admit: async () => ({ booted() {}, ended() {} }) } as unknown as ResourcePool,
+		pool: {
+			admit: async () => ({
+				...options.size ? { size: options.size } : {},
+				booted() {
+					log.push("booted");
+				},
+				ended() {},
+			}),
+		} as unknown as ResourcePool,
 		wxcExec: "wxc-exec.exe",
 		download: (() => {}) as unknown as Downloader,
 		helper: fakeHelper(log, options.ended),
@@ -578,6 +601,26 @@ test("a launch's program runs by the name its tools' PATH has, never the host's 
 		stdin: "ignore",
 	});
 	expect(log).toContain("run atomic acp");
+});
+
+test("each program of a launch let in with a share joins the launch's job as it starts, by the launcher", async () => {
+	let log: Log = [];
+	let { sandbox, base } = await sandboxFor(log, { size: { processors: 2, memoryMib: 4096 } });
+	let launch = plannerLaunch(base, join(base, "Users", "ada", "shop"));
+	await sandbox.makeDisk!(launch.disk!);
+	await ran(sandbox, launch);
+	expect(log).toContain("attach A1-B1 at 4096 MiB 2 CPUs");
+	let inJob = `run ${LAUNCHER} launch Global\\chopin-launch-A1-B1 --`;
+	// Its repository's preparing, and its program: never a program of its outside the job.
+	expect(log.filter(line => line.startsWith("run "))).toEqual([
+		expect.stringMatching(/^run .* -- node\.exe .*prepare\.cjs$/),
+		`${inJob} atomic acp`,
+	]);
+	expect(log.filter(line => line.startsWith("run ")).every(line => line.startsWith(inJob))).toBe(
+		true,
+	);
+	// What it uses is in the pool's count from when its program starts.
+	expect(log.indexOf("booted")).toBeGreaterThan(log.indexOf(`${inJob} atomic acp`));
 });
 
 test("a launch whose session Windows won't stop keeps its network, account and folder for the sweep", async () => {

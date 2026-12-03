@@ -7,6 +7,7 @@
 
 mod endpoints;
 mod helper;
+mod jobs;
 mod request;
 #[cfg(windows)]
 mod windows;

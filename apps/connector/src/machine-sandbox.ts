@@ -24,7 +24,7 @@ import {
 	WINDOWS_UNSUPPORTED_LEAD,
 } from "./sandbox";
 import type { SandboxSettings } from "./sandbox-policy";
-import { sessionHelper } from "./windows-helper";
+import { HELPER_VERSION, helperTooOld, sessionHelper } from "./windows-helper";
 import { ensureMxc, MXC_RELEASE, probeMxc } from "./windows-mxc";
 import { createWindowsSandbox } from "./windows-sandbox";
 
@@ -303,11 +303,18 @@ async function openWindowsSandbox(
 			"Update to Windows 11 26H2, build 26300.9550 or later, then run `chopin windows setup` from your own shell; Windows asks an administrator to approve it.",
 		);
 	}
+	let version: string;
 	try {
-		await sessionHelper().status();
+		version = await sessionHelper().status();
 	} catch (error) {
 		// What the helper said already says what to do.
 		throw unsupported(error instanceof Error ? error.message : String(error));
+	}
+	if (helperTooOld(version)) {
+		throw unsupported(
+			`Chopin's session helper here is version ${version}, older than this chopin needs (${HELPER_VERSION}) to hold each agent to its share of the machine.`,
+			"Run `chopin windows setup` from your own shell to update it; Windows asks an administrator to approve it.",
+		);
 	}
 	let pool = options.pool ?? resourcePool({
 		host: hostSize(),

@@ -16,6 +16,7 @@ use windows::Win32::System::Registry::{
 
 use super::STATE_KEY;
 use crate::helper::{Group, Record, Store};
+use crate::jobs::{is_job_name, Job, Share};
 use crate::request::agent_name;
 
 struct OwnedKey(HKEY);
@@ -207,6 +208,11 @@ fn record_values(record: &Record) -> Vec<(&'static str, String)> {
 	if let Some(reason) = &record.ended {
 		values.push(("Ended", reason.clone()));
 	}
+	if let Some(job) = &record.job {
+		values.push(("Job", job.name.clone()));
+		values.push(("JobMemoryMib", job.share.memory_mib.to_string()));
+		values.push(("JobCpus", job.share.cpus.to_string()));
+	}
 	values
 }
 
@@ -278,6 +284,12 @@ impl Store for RegistryStore {
 					_ => sid.is_none(),
 				};
 				let namespace_deleted = text("NamespaceDeleted").is_some_and(|v| v == "1");
+				let job = match (text("Job"), number("JobMemoryMib"), number("JobCpus")) {
+					(Some(name), Some(memory_mib), Some(cpus)) if is_job_name(&name) => {
+						Some(Job { name, share: Share { memory_mib, cpus } })
+					}
+					_ => None,
+				};
 				Some(Record {
 					owner: text("Owner")?,
 					app_id: text("AppId")?,
@@ -292,6 +304,7 @@ impl Store for RegistryStore {
 					deleting,
 					endpoints_undone,
 					namespace_deleted,
+					job,
 					agent,
 				})
 			})
@@ -462,6 +475,7 @@ mod tests {
 			deleting: false,
 			endpoints_undone: true,
 			namespace_deleted: false,
+			job: None,
 		};
 		store.create(&record).unwrap();
 		// Mismatched namespace must not update.
