@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { NEAR_MARGIN, watchNear, watchPlaced } from "./near-viewport";
+import { NEAR_MARGIN, watchNear, watchNearness, watchPlaced } from "./near-viewport";
 
 /** A browser's observer, told by the test what is in view. */
 function fakeObserver() {
@@ -111,4 +111,97 @@ test("where the browser cannot say what is in view, a block's place is near", ()
 	let told: boolean[] = [];
 	watchPlaced(target, scroller, near => told.push(near), undefined);
 	expect(told).toEqual([true]);
+});
+
+/** A browser's observer that remembers whom it watches, told by the test what is in view. */
+function fakeWatcher() {
+	let made: {
+		callback: (entries: { isIntersecting: boolean; target: Element }[]) => void;
+		options: { root: Element | null; rootMargin: string };
+		observed: Set<unknown>;
+		disconnected: number;
+	}[] = [];
+	class Fake {
+		state: (typeof made)[number];
+		constructor(
+			callback: (entries: { isIntersecting: boolean; target: Element }[]) => void,
+			options: { root: Element | null; rootMargin: string },
+		) {
+			this.state = { callback, options, observed: new Set(), disconnected: 0 };
+			made.push(this.state);
+		}
+		observe(target: unknown) {
+			this.state.observed.add(target);
+		}
+		unobserve(target: unknown) {
+			this.state.observed.delete(target);
+		}
+		disconnect() {
+			this.state.disconnected++;
+		}
+	}
+	return { made, Fake };
+}
+
+test("many blocks are near until the browser says otherwise, and follow each report", () => {
+	let { made, Fake } = fakeWatcher();
+	let first = {} as Element;
+	let second = {} as Element;
+	let changes = 0;
+	let nearness = watchNearness(scroller, () => changes++, Fake);
+	// One observer for all of them, a screen out of the scroller's view either way.
+	expect(made).toHaveLength(1);
+	expect(made[0]!.options).toEqual({ root: scroller, rootMargin: NEAR_MARGIN });
+	nearness.watch(first);
+	nearness.watch(second);
+	// Nothing waits on the browser: both are drawn until it first says where they are.
+	expect([nearness.near(first), nearness.near(second)]).toEqual([true, true]);
+	made[0]!.callback([
+		{ isIntersecting: true, target: first },
+		{ isIntersecting: false, target: second },
+	]);
+	expect([nearness.near(first), nearness.near(second)]).toEqual([true, false]);
+	expect(changes).toBe(1);
+	// A report that moves nothing is not a change.
+	made[0]!.callback([{ isIntersecting: true, target: first }]);
+	expect(changes).toBe(1);
+	made[0]!.callback([{ isIntersecting: true, target: second }]);
+	expect(nearness.near(second)).toBe(true);
+	expect(changes).toBe(2);
+	nearness.unwatch(first);
+	expect(nearness.near(first)).toBe(false);
+	expect(made[0]!.observed.has(first)).toBe(false);
+	// A report about an element no longer watched is ignored.
+	made[0]!.callback([{ isIntersecting: false, target: first }]);
+	expect(changes).toBe(2);
+	nearness.stop();
+	expect(nearness.near(second)).toBe(false);
+	expect(made[0]!.disconnected).toBe(1);
+});
+
+test("watching a far block again keeps it far; watching it anew after letting it go starts near", () => {
+	let { made, Fake } = fakeWatcher();
+	let block = {} as Element;
+	let nearness = watchNearness(scroller, () => {}, Fake);
+	nearness.watch(block);
+	made[0]!.callback([{ isIntersecting: false, target: block }]);
+	expect(nearness.near(block)).toBe(false);
+	// The browser reports an element once when it is first observed, not again: a second watch must
+	// not count it near, or nothing would ever say it is far.
+	nearness.watch(block);
+	expect(nearness.near(block)).toBe(false);
+	nearness.unwatch(block);
+	nearness.watch(block);
+	expect(nearness.near(block)).toBe(true);
+	expect(made[0]!.observed.has(block)).toBe(true);
+});
+
+test("without an observer, every watched block stays near", () => {
+	let block = {} as Element;
+	let nearness = watchNearness(scroller, () => {}, undefined);
+	expect(nearness.near(block)).toBe(false);
+	nearness.watch(block);
+	expect(nearness.near(block)).toBe(true);
+	nearness.unwatch(block);
+	expect(nearness.near(block)).toBe(false);
 });

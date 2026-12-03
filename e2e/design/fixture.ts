@@ -33,7 +33,9 @@ export let test = base.extend<DesignOptions>({
 			await expect(page.locator('[data-audit-item="diagram"] .plan-diagram svg')).toBeVisible();
 			await expect(page.locator('[data-audit-item="diagram"] [data-plan-error]')).toBeVisible();
 			await expect(page.locator('[data-audit-item="formula"] .katex')).toHaveCount(2);
-			// Code is coloured in place once the highlighter loads; only a patch draws a preview.
+			// Code is coloured in place once the highlighter loads, and on the audit's plates only once
+			// the plate is in view, so bring the code plate there too; only a patch draws a preview.
+			await plate(page, "code").scrollIntoViewIfNeeded();
 			await expect.poll(() =>
 				plate(page, "code").evaluate(element =>
 					[...CSS.highlights].some(([name, highlight]) =>

@@ -60,6 +60,21 @@ function transcript(): Chat.Entry[] {
 	}));
 }
 
+/**
+ * Wait for the code's colours. A grammar's arrival paints every block in one go, and only the blocks
+ * within a screen of the reader have their colours registered (`e2e/code-paint-near.e2e.ts`), so the
+ * first block's colours mean that every block is painted.
+ */
+async function painted(page: Page): Promise<void> {
+	await expect.poll(() =>
+		page.evaluate(() =>
+			[...CSS.highlights.get("plan-code-keyword") ?? []].some(range =>
+				range.toString() === "export"
+			)
+		)
+	).toBe(true);
+}
+
 /** Two frames, so that anything the last event scheduled for the next frame has happened. */
 function settle(page: Page) {
 	return page.evaluate(() =>
@@ -163,13 +178,7 @@ test("a grammar's arrival walks the document once, however many blocks wait for 
 		});
 	});
 	await held[0]!.continue();
-	await expect.poll(() =>
-		page.evaluate(() =>
-			[...CSS.highlights.get("plan-code-keyword") ?? []].filter(range =>
-				range.toString() === "export"
-			).length
-		)
-	).toBe(40);
+	await painted(page);
 	await settle(page);
 	expect(await page.evaluate(() => (window as unknown as { walks: number }).walks)).toBe(1);
 });
@@ -204,13 +213,7 @@ function codeReads(page: Page): Promise<number> {
 test("typing in a long document's prose reads none of its code blocks", async ({ join, page, seed }) => {
 	await seed(document(), { transcript: transcript() });
 	await join("ana");
-	await expect.poll(() =>
-		page.evaluate(() =>
-			[...CSS.highlights.get("plan-code-keyword") ?? []].filter(range =>
-				range.toString() === "export"
-			).length
-		)
-	).toBe(40);
+	await painted(page);
 	await countCodeReads(page);
 	await content(page).getByText("Each team signs off before the next one begins.").nth(20).click();
 	await page.keyboard.press("End");
