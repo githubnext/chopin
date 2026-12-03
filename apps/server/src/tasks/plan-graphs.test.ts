@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 
 import * as graphPlans from "./plan-graphs";
 import {
@@ -999,7 +1000,10 @@ describe("living-document builds", () => {
 	it("never takes a first build live from a failure, which needs a person's Retry", async () => {
 		for (
 			let report of [
-				{ state: "failed" as const, error: "Workspace disconnected or agent stopped responding." },
+				{
+					state: "failed" as const,
+					error: chopinWords("Workspace disconnected or agent stopped responding."),
+				},
 				{ state: "failed" as const },
 			]
 		) {

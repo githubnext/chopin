@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 
 import { QuestionnaireCard, writingEntries, writingProse } from "./questionnaire";
 import { DECIDED, META } from "./questionnaire-metadata.test-fixtures";
@@ -122,7 +123,9 @@ test("a failed write-up says why beside its Retry", () => {
 			writeup: {
 				status: "failed",
 				job: "decision-followup:w:decided:w:1",
-				reason: "Writing it failed twice: the document changed while it was being written.",
+				reason: chopinWords(
+					"Writing it failed twice: the document changed while it was being written.",
+				),
 			},
 		},
 		presentation: "list",

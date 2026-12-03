@@ -1,3 +1,4 @@
+import type { ClassifiedReason } from "./agent-failure";
 import type { Chat } from "./chat";
 import type { Frame, Request } from "./index";
 
@@ -40,7 +41,7 @@ export declare namespace ConversationPlan {
 		trigger: string;
 		status: "pending" | "running" | "done" | "failed" | "skipped";
 		attempts: number;
-		reason?: string;
+		reason?: ClassifiedReason;
 		/** Short JSON summary of the tool result. */
 		output?: string;
 		/** ISO 8601 time of the last status change. */

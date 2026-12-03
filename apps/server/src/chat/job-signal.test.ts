@@ -12,7 +12,10 @@ test("the coordinator signal cancels only its queued job and retains human work"
 	let queued = Chat.job(h.context, JOB, "prompt", "session", signal.signal);
 	h.chat.waiting.push({ id: "human", handle: "ana", text: "Human later" });
 	signal.abort();
-	expect(await queued).toEqual({ status: "failed", reason: "The Planner job was cancelled." });
+	expect<unknown>(await queued).toEqual({
+		status: "failed",
+		reason: "The Planner job was cancelled.",
+	});
 	expect(h.chat.waiting.map(item => item.id)).toEqual(["human"]);
 	expect(h.prompts).toEqual([]);
 });
@@ -24,7 +27,10 @@ test("the coordinator signal fences active own-tool scope before settling the tu
 	await until(() => h.prompts.length === 1);
 	signal.abort();
 	expect(h.chat.job).toBeUndefined();
-	expect(await running).toEqual({ status: "failed", reason: "The Planner job was cancelled." });
+	expect<unknown>(await running).toEqual({
+		status: "failed",
+		reason: "The Planner job was cancelled.",
+	});
 	expect(h.chat.entries).toEqual([]);
 	expect(h.chat.busy).toBe(false);
 });
@@ -48,7 +54,10 @@ test("the coordinator signal settles a shifted job before a held handoff commit 
 	await entered.promise;
 	expect(h.chat.waiting).toEqual([]);
 	signal.abort();
-	expect(await running).toEqual({ status: "failed", reason: "The Planner job was cancelled." });
+	expect<unknown>(await running).toEqual({
+		status: "failed",
+		reason: "The Planner job was cancelled.",
+	});
 	release.resolve();
 	await until(() => !h.chat.busy);
 	expect(h.prompts).toHaveLength(1);

@@ -1,3 +1,4 @@
+import type { ClassifiedReason } from "./agent-failure";
 import type { ConversationPlan, Frame, Request } from "./index";
 
 type KIND<K extends string> = Frame & { kind: K };
@@ -377,7 +378,7 @@ export declare namespace Chat {
 	 */
 	export type TurnFailure = {
 		kind: "error" | "refused" | "tool" | "timed-out" | "unreachable" | "dropped";
-		detail?: string;
+		detail?: ClassifiedReason;
 		request?: string;
 		focus?: string;
 		code?: "no-ai-account";

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 import { createPlannerJobs } from "./planner-jobs";
 import { AT, harness, interrupt } from "./planner-jobs.test-fixtures";
 
@@ -17,7 +18,7 @@ describe("createPlannerJobs", () => {
 				})
 			);
 			aborted = signal.aborted;
-			return { status: "skipped", reason: "stopped" };
+			return { status: "skipped", reason: chopinWords("stopped") };
 		});
 		await h.service.enqueue({ kind: "refine", target: "W1", trigger: "m1" });
 		await entered.promise;
@@ -39,7 +40,7 @@ describe("createPlannerJobs", () => {
 			await new Promise<void>(resolve =>
 				signal?.addEventListener("abort", () => resolve(), { once: true })
 			);
-			return { status: "failed", reason: "stopped" };
+			return { status: "failed", reason: chopinWords("stopped") };
 		});
 		await h.service.enqueue({ kind: "refine", target: "W1", trigger: "m1" });
 		await entered.promise;
@@ -49,7 +50,7 @@ describe("createPlannerJobs", () => {
 		expect(h.service.jobs().map(job => job.status)).toEqual(["running", "pending"]);
 		expect(await interrupt(h)).toBe(true);
 		expect(h.commits.at(-1)?.jobs).toMatchObject([
-			{ status: "failed", reason: "interrupted" },
+			{ status: "failed", reason: chopinWords("interrupted") },
 			{ status: "pending" },
 		]);
 		expect(h.published.at(-1)).toEqual([
@@ -84,7 +85,7 @@ describe("createPlannerJobs", () => {
 			await new Promise<void>(resolve =>
 				signal?.addEventListener("abort", () => resolve(), { once: true })
 			);
-			return { status: "failed", reason: "stopped" };
+			return { status: "failed", reason: chopinWords("stopped") };
 		});
 		h.plan.records.set("W1", {
 			id: "W1",
@@ -121,7 +122,7 @@ describe("createPlannerJobs", () => {
 		});
 		restarted.wake();
 		await restarted.idle();
-		expect(h.service.jobs().map(job => [job.status, job.reason])).toEqual([
+		expect<unknown>(h.service.jobs().map(job => [job.status, job.reason])).toEqual([
 			["failed", "interrupted"],
 			["done", undefined],
 		]);

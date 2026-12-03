@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { activityText } from "@chopin/protocol/activity";
+import { chopinWords, type ClassifiedReason } from "@chopin/protocol/agent-failure";
 import { changedBlocks } from "./changes";
 import { approveGraph, validate } from "./graphs";
 import { unapprovedContext } from "./open-decisions";
@@ -56,7 +57,8 @@ let buildSchema = z.object({
 	expiresAt: z.number().int().nonnegative(),
 	state: z.enum(["queued", "starting", "running", "stopped", "failed"]),
 	session: z.string().min(1).max(128).optional(),
-	error: z.string().max(2000).optional(),
+	/** Saved as a `ClassifiedReason`: Chopin's own words, or its connector's from the fixed set. */
+	error: z.string().max(2000).transform(chopinWords).optional(),
 	retryAt: z.number().int().positive().optional(),
 	stoppedAtRevision: z.number().int().nonnegative().optional(),
 	/** The login of the person who pressed Stop in Chopin. */
@@ -667,7 +669,7 @@ export function reportBuild(
 	report: {
 		state: "starting" | "running" | "stopped" | "failed";
 		session?: string;
-		error?: string;
+		error?: ClassifiedReason;
 		/** A failed build's: when its agent's model provider's wait ends. */
 		retryAt?: number;
 		expiresAt?: number;

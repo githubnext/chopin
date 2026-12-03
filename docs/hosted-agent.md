@@ -289,7 +289,7 @@ When the provider asks for a longer wait (a `429` or `503` with `Retry-After`), 
 
 **Retry** stays off until then, in Chat and in a thread, and the server refuses `chat:retry` until then too.
 
-A reply that fails in any other way is told the same way. The provider's own words can echo a key or other credentials, so Chat never shows or keeps them. The banner, the transcript's line and the stored entry carry only a reason from the same fixed set builds use (see [Implementation lifecycle](implementation-lifecycle.md#when-a-model-provider-asks-to-wait)). Under `HARNESS=atomic`, the reason also gives the provider's HTTP status and the Planner's own provider and model. The words stay in the server's own log, with the credentials it recognizes masked.
+A reply that fails in any other way is told the same way. The provider's own words can echo a key or other credentials, so Chat never shows or keeps them. The banner, the transcript's line and the stored entry carry only a reason from the same fixed set builds use, and so do a background job's failure and the Decision card that shows it ("Couldn't write this up. …") (see [Implementation lifecycle](implementation-lifecycle.md#when-a-model-provider-asks-to-wait)). Under `HARNESS=atomic`, the reason also gives the provider's HTTP status and the Planner's own provider and model. The words stay in the server's own log, with the credentials it recognizes masked.
 
 A Planner on a person's machine (`HARNESS=remote`) can't say when a wait ends. Its client sends Chopin only the words of a failure. So its banner gives a reason from those words, with no status, model or reset time, and **Retry** is offered at once. If the provider's wait hasn't ended, that Retry fails again the same way.
 

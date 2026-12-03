@@ -4,15 +4,21 @@ import { access, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout } from "node:timers/promises";
 
+import { chopinWords } from "@chopin/protocol/agent-failure";
+
+import type { ClassifiedReason } from "@chopin/protocol/agent-failure";
 import type { Job } from "./jobs";
 
 export type Call = { tool: string; args: Record<string, unknown> };
 export const MAX_SCRIPT_BYTES = 64 * 1024;
 const MAX_CALLS = 16;
 
-export function reason(value: unknown): string {
-	return (value instanceof Error ? value.message : String(value)).trim().slice(0, 500)
-		|| "Scripted Planner job failed.";
+/** Why a scripted job failed: its script's or Chopin's tools' words, which a test reads back. */
+export function reason(value: unknown): ClassifiedReason {
+	return chopinWords(
+		(value instanceof Error ? value.message : String(value)).trim().slice(0, 500)
+			|| "Scripted Planner job failed.",
+	);
 }
 
 export function substitute(value: unknown, revision: number, target: string, depth = 0): unknown {

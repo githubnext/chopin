@@ -1,4 +1,5 @@
 import { installJobCleanup } from "./job.test-fixtures";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 import { expect, test } from "bun:test";
 import * as Chat from "./service";
 import { refusal, runJobTool } from "../agent/job-scope";
@@ -10,8 +11,8 @@ test("resetting an interrupted session fails its active job without a transcript
 	let state = harness();
 	let running = Chat.job(state.context, JOB, "prompt", "session");
 	await until(() => state.prompts.length === 1);
-	await Chat.resetAgent(state.chat, "session", 1, "Planner credentials were revoked.");
-	expect(await running).toEqual({
+	await Chat.resetAgent(state.chat, "session", 1, chopinWords("Planner credentials were revoked."));
+	expect<unknown>(await running).toEqual({
 		status: "failed",
 		reason: "Planner credentials were revoked.",
 	});
@@ -37,7 +38,7 @@ test("two failed own-tool calls end the turn after one possible re-read", async 
 	let outcome = await running;
 	expect(outcome.status).toBe("failed");
 	if (outcome.status === "done") throw new Error("two tool failures completed the job");
-	expect(outcome.reason).toBe(
+	expect<unknown>(outcome.reason).toBe(
 		"The Planner's refine_decision failed twice: the document changed while it was being written.",
 	);
 	expect(state.aborts()).toBe(1);
@@ -63,7 +64,7 @@ test("a bounded source-shape tool failure is reported without echoing its argume
 	state.emit("session.idle");
 
 	let outcome = await running;
-	expect(outcome).toEqual({ status: "failed", reason: "source-shape" });
+	expect<unknown>(outcome).toEqual({ status: "failed", reason: "source-shape" });
 	if (outcome.status === "done") throw new Error("a malformed source completed the job");
 	expect(outcome.reason).not.toContain("private malformed quote");
 	expect(outcome.reason).not.toContain("arguments");

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 
 import * as Jobs from "./jobs";
 import { AT, card } from "./jobs.test-fixtures";
@@ -46,12 +47,12 @@ describe("Planner job queue", () => {
 		expect(() =>
 			Jobs.settle(running, "refine:W1:m1", {
 				status: "failed",
-				reason: "x".repeat(501),
+				reason: chopinWords("x".repeat(501)),
 			}, AT)
 		).toThrow("invalid Planner job");
 		let failed = Jobs.settle(running, "refine:W1:m1", {
 			status: "failed",
-			reason: "temporarily unavailable",
+			reason: chopinWords("temporarily unavailable"),
 		}, AT);
 		expect(() => Jobs.retry(failed, "refine:W1:m1", "yesterday"))
 			.toThrow("invalid Planner job");
@@ -63,7 +64,7 @@ describe("Planner job queue", () => {
 		let failed = Jobs.settle(
 			Jobs.start(Jobs.enqueue([], card("m1"), AT), "refine:W1:m1", AT),
 			"refine:W1:m1",
-			{ status: "failed", reason: "Planner unavailable" },
+			{ status: "failed", reason: chopinWords("Planner unavailable") },
 			AT,
 		);
 		let jobs = Jobs.enqueue(failed, card("m2", "suggest"), AT);

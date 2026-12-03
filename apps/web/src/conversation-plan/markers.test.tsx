@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
@@ -74,7 +75,7 @@ function job(
 		trigger,
 		status,
 		attempts: 1,
-		reason: "The card could not be refined.",
+		reason: chopinWords("The card could not be refined."),
 		output: "Updated title: Auth strategy.",
 		at: "2026-09-25T10:00:00.000Z",
 	};
@@ -148,7 +149,7 @@ test("a failed generation-keyed prose job remains inspectable from the card's op
 		id: "prose:card-1:decided:card-1:2",
 		kind: "prose",
 		trigger: "decided:card-1:2",
-		reason: "The writer failed.",
+		reason: chopinWords("The writer failed."),
 	};
 	let html = markup(current, [prose]);
 	expect(html).toContain('aria-label="Analysis for message: applied"');

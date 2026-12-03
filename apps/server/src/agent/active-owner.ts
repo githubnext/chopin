@@ -1,3 +1,4 @@
+import { ChopinTurnError } from "../harness/turn-errors";
 import type { HostedAuth } from "../auth/routes";
 import type { HostedRepository } from "./repository";
 
@@ -215,6 +216,6 @@ export class ActiveOwnerBindings {
 		if (state.timer) clearTimeout(state.timer);
 		state.timer = undefined;
 		this.#states.delete(state);
-		if (!state.controller.signal.aborted) state.controller.abort(new Error(reason));
+		if (!state.controller.signal.aborted) state.controller.abort(new ChopinTurnError(reason));
 	}
 }

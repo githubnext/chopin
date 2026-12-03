@@ -26,6 +26,8 @@ import { fitImage, headerRefusal, inspectImages, STORE_REFUSAL, toolRowOutput } 
 import type { ToolImage } from "./images";
 
 import { ulid } from "@chopin/dialect";
+import { chopinWords, type ClassifiedReason } from "@chopin/protocol/agent-failure";
+import { ChopinTurnError } from "../harness/turn-errors";
 
 import { PLANNER_TOOL_NAMES } from "../harness/tool-names";
 import type {
@@ -87,7 +89,14 @@ import {
 import type { ChatQueueRow, Lease } from "../storage/model";
 import type { ChatQueueStore } from "../storage/port";
 import { ChatCommandError, ChatMentionError, ChatReferenceError } from "./references";
-import { createJobQueue, finishJob, jobReason, type JobTurn, safeProjection } from "./job-queue";
+import {
+	createJobQueue,
+	DOCUMENT_CLOSED,
+	finishJob,
+	type JobTurn,
+	safeProjection,
+	SAVE_FAILED,
+} from "./job-queue";
 import { translateJob } from "./job-translate";
 import { argsText, outputText, textOutput } from "./activity";
 import { toolErrorSchema } from "@chopin/agent-link";
@@ -115,7 +124,15 @@ import { actor, alone, contributed } from "./initiative";
 import { checkPlannerReply, publishPlannerReplies } from "./reply-policy";
 import { withSessionContext } from "./session-context";
 import { isPlannerDisconnectedError } from "../harness/remote/link";
-import { failureText, loggedFailure, TOOL_UNAVAILABLE, turnFailureOf } from "./turn-failure";
+import {
+	failureEntry,
+	type FailureLine,
+	failureText,
+	loggedFailure,
+	reasonOf,
+	TOOL_UNAVAILABLE,
+	turnFailureOf,
+} from "./turn-failure";
 import { retryTarget } from "./retry";
 import { appendEntries, snapshotSeq, takeOut } from "./chronology";
 import { newestPage, pageBefore } from "./pages";
@@ -436,7 +453,7 @@ function occupied(chat: Chat): boolean {
  * message whose reply it cuts off waits in line again for the next process to pick up once
  * (`requeueCut`), where that is safe.
  */
-export function interrupt(chat: Chat, notice: string): void {
+export function interrupt(chat: Chat, notice: ClassifiedReason): void {
 	if (!chat.busy || !chat.turnController || chat.turnController.signal.aborted) return;
 	chat.interruption = notice;
 	chat.restartCut = true;
@@ -551,7 +568,7 @@ export async function handTurnOver(
 	context: Pick<Room, "chat" | "server" | "room" | "persist">,
 	keep: () => Promise<boolean>,
 	withinMs: number,
-	notice: string,
+	notice: ClassifiedReason,
 ): Promise<boolean> {
 	let { chat } = context;
 	let waiting = chat.adopting;
@@ -583,26 +600,29 @@ async function endHandedTurn(
 	context: Pick<Room, "chat" | "server" | "room" | "persist">,
 	session: Pick<PlannerSession, "abandonHandOver">,
 	handed: HandedChat,
-	notice: string,
+	notice: ClassifiedReason,
 ): Promise<void> {
 	let { chat, server, room } = context;
 	session.abandonHandOver?.();
 	if (chat.closed) return;
 	settle(chat, server, room, "a restart interrupted the turn");
 	let request = handed.request;
-	say(chat, server, room, {
-		id: ulid(),
-		author: { kind: "system" },
-		text: notice,
-		turnFailure: turnFailureOf({
-			error: new Error(notice),
-			interruption: notice,
-			suspended: false,
-			...(request ? { request: request.entryId } : {}),
-			...(request?.focus ? { focus: request.focus.channelId } : {}),
-		}),
-		ts: now(),
-	});
+	say(
+		chat,
+		server,
+		room,
+		failureEntry(
+			notice,
+			turnFailureOf({
+				error: new ChopinTurnError(notice),
+				interruption: notice,
+				suspended: false,
+				...(request ? { request: request.entryId } : {}),
+				...(request?.focus ? { focus: request.focus.channelId } : {}),
+			}),
+			now(),
+		),
+	);
 	await context.persist();
 }
 
@@ -691,19 +711,22 @@ async function endAdopting(context: Room, adopting: Adopting, why: HandedTurnEnd
 	chat.tooling = undefined;
 	let notice = handedEnd(why, handed.login);
 	let request = half.request;
-	say(chat, server, room, {
-		id: ulid(),
-		author: { kind: "system" },
-		text: notice,
-		turnFailure: turnFailureOf({
-			error: new Error(notice),
-			interruption: notice,
-			suspended: false,
-			...(request ? { request: request.entryId } : {}),
-			...(request?.focus ? { focus: request.focus.channelId } : {}),
-		}),
-		ts: now(),
-	});
+	say(
+		chat,
+		server,
+		room,
+		failureEntry(
+			notice,
+			turnFailureOf({
+				error: new ChopinTurnError(notice),
+				interruption: notice,
+				suspended: false,
+				...(request ? { request: request.entryId } : {}),
+				...(request?.focus ? { focus: request.focus.channelId } : {}),
+			}),
+			now(),
+		),
+	);
 	try {
 		await context.persist();
 	} catch (err) {
@@ -1025,8 +1048,8 @@ export type Chat = {
 	toolEntries?: Map<string, string>;
 	/** Owner identity for the running turn only. */
 	owner?: { sessionId: string; generation: number; revision: number };
-	/** User-facing reason an in-flight turn was interrupted. */
-	interruption?: string;
+	/** User-facing reason an in-flight turn was interrupted, in Chopin's words. */
+	interruption?: ClassifiedReason;
 	/**
 	 * Who or what stopped the running turn, as the lines of the calls it cut off say it: "@ana stopped
 	 * the turn", "a restart interrupted the turn". Set as the turn is stopped, gone with the turn.
@@ -1130,18 +1153,23 @@ export function create(): Chat {
 }
 
 /** What a person reads when a restart ends a reply that was running, and what Chat records. */
-export const RESTART_INTERRUPTED =
-	"A restart interrupted this reply, and it was not run again. Ask again if you still want it.";
+export const RESTART_INTERRUPTED = chopinWords(
+	"A restart interrupted this reply, and it was not run again. Ask again if you still want it.",
+);
 
 /** What Chat says of a handed-over turn nobody took back, by why, naming the machine's owner. */
-function handedEnd(why: HandedTurnEnd | undefined, login: string): string {
+function handedEnd(why: HandedTurnEnd | undefined, login: string): ClassifiedReason {
 	if (why === "deadline") {
-		return `Chopin restarted during this reply and @${login}'s machine didn't reconnect, so it `
-			+ "stopped here. Ask again if you still want it.";
+		return chopinWords(
+			`Chopin restarted during this reply and @${login}'s machine didn't reconnect, so it `
+				+ "stopped here. Ask again if you still want it.",
+		);
 	}
 	if (why === "unnamed") {
-		return `Chopin restarted during this reply and @${login}'s machine came back without it, so `
-			+ "it stopped here. Ask again if you still want it.";
+		return chopinWords(
+			`Chopin restarted during this reply and @${login}'s machine came back without it, so `
+				+ "it stopped here. Ask again if you still want it.",
+		);
 	}
 	return RESTART_INTERRUPTED;
 }
@@ -1275,19 +1303,20 @@ export function restore(
 	} else if (cut) {
 		let text = handed ? handedEnd(handed.why, handed.login) : RESTART_INTERRUPTED;
 		let request = half?.request;
-		appendEntries(chat, {
-			id: ulid(),
-			author: { kind: "system" },
-			text,
-			turnFailure: turnFailureOf({
-				error: new Error(text),
-				interruption: text,
-				suspended: false,
-				...(request ? { request: request.entryId } : {}),
-				...(request?.focus ? { focus: request.focus.channelId } : {}),
-			}),
-			ts: now(),
-		});
+		appendEntries(
+			chat,
+			failureEntry(
+				text,
+				turnFailureOf({
+					error: new ChopinTurnError(text),
+					interruption: text,
+					suspended: false,
+					...(request ? { request: request.entryId } : {}),
+					...(request?.focus ? { focus: request.focus.channelId } : {}),
+				}),
+				now(),
+			),
+		);
 	}
 	if (handed && !adopting) forgetHandedTurn(handed);
 	return chat;
@@ -1509,11 +1538,17 @@ function responded(chat: Chat, server: Server<SocketData>, room: string, text: s
 	state(chat, server, room);
 }
 
+/** Any line but a failed turn's. */
+type Line = Wire.Entry & { turnFailure?: undefined };
+
+/** What Chat announces: a failed turn's line only as `failureEntry` makes it. */
+type Announced = Line | FailureLine;
+
 function say(
 	chat: Chat,
 	server: Server<SocketData>,
 	room: string,
-	entry: Wire.Entry,
+	entry: Announced,
 ): Wire.Entry {
 	appendEntries(chat, entry);
 	announce(server, room, entry);
@@ -2010,7 +2045,10 @@ function ownTurn(context: Room, userId: string): boolean {
 const MAX_PREEMPTIONS = 3;
 
 /** What a job that gave way to a person's turn reports: it goes back to wait, unchanged. */
-const PREEMPTED: JobOutcome = { status: "preempted", reason: "A person asked the Planner." };
+const PREEMPTED: JobOutcome = {
+	status: "preempted",
+	reason: chopinWords("A person asked the Planner."),
+};
 
 /**
  * Whether what holds the Chat is a background job, running or being handed the Chat, which a
@@ -4562,7 +4600,7 @@ function claimant(context: Room): string | undefined {
 	return context.plannerNotAttached ? undefined : context.claimantSessionId;
 }
 
-class PlannerOwnerUnavailableError extends Error {}
+class PlannerOwnerUnavailableError extends ChopinTurnError {}
 
 /**
  * The channel's Planner owner, claimed for the claimant when it has none.
@@ -4739,7 +4777,7 @@ async function run(
 		return;
 	}
 	if (chat.closed) {
-		if (jobTurn) finishJob(jobTurn, { status: "failed", reason: "The document closed." });
+		if (jobTurn) finishJob(jobTurn, { status: "failed", reason: DOCUMENT_CLOSED });
 		member?.delivered?.("closed");
 		adopted?.handed.abandon();
 		adopted?.done.resolve();
@@ -5049,15 +5087,19 @@ async function run(
 				},
 			});
 		}
-		if (jobTurn && chat.closed) throw new Error("The document closed.");
-		if (chat.interruption) throw new Error(chat.interruption);
-		if (jobTurn && turnController.signal.aborted) throw new Error("The Planner turn was stopped.");
+		if (jobTurn && chat.closed) throw new ChopinTurnError(DOCUMENT_CLOSED);
+		if (chat.interruption) throw new ChopinTurnError(chat.interruption);
+		if (jobTurn && turnController.signal.aborted) {
+			throw new ChopinTurnError("The Planner turn was stopped.");
+		}
 		if (jobTurn) {
 			outcome = chat.jobOutput === undefined
 				? {
 					status: "failed",
-					reason: chat.jobFailureCode
-						?? `The Planner ended without calling ${JOB_TOOLS[jobTurn.job.kind]}.`,
+					reason: chopinWords(
+						chat.jobFailureCode
+							?? `The Planner ended without calling ${JOB_TOOLS[jobTurn.job.kind]}.`,
+					),
 				}
 				: { status: "done", output: chat.jobOutput };
 		}
@@ -5084,7 +5126,7 @@ async function run(
 			outcome = chat.restartCut && startsHeld && !chat.closed
 				? PREEMPTED
 				: chat.closed
-				? { status: "failed", reason: "The document closed." }
+				? { status: "failed", reason: DOCUMENT_CLOSED }
 				: {
 					status: sendStarted || chat.interruption
 						? "failed"
@@ -5092,7 +5134,7 @@ async function run(
 								&& err instanceof PlannerOwnerUnavailableError
 						? "deferred"
 						: "skipped",
-					reason: jobReason(err),
+					reason: reasonOf(err),
 				};
 		} else if (
 			// A server going down says nothing of what its closing links ended, only of what it cut off.
@@ -5118,22 +5160,21 @@ async function run(
 				let { request: _request, ...waits } = failure;
 				failure = waits;
 			}
-			say(chat, server, room, {
-				id: notice,
-				author: { kind: "system" },
-				text: requeued
-					? `A restart interrupted this reply, so @${handle}'s message waits to be answered again.`
-					: dropped
-					? "The machine's connection dropped during this reply. Its open questions are kept; "
-						+ "ask again once it has reconnected."
-					: failure.kind === "tool"
-					? TOOL_UNAVAILABLE
-					: err instanceof Error
-					? failureText(failure, err, chat.interruption)
-					: "The agent could not be reached.",
-				turnFailure: failure,
-				ts: now(),
-			});
+			let text = requeued
+				? chopinWords(
+					`A restart interrupted this reply, so @${handle}'s message waits to be answered again.`,
+				)
+				: dropped
+				? chopinWords(
+					"The machine's connection dropped during this reply. Its open questions are kept; "
+						+ "ask again once it has reconnected.",
+				)
+				: failure.kind === "tool"
+				? TOOL_UNAVAILABLE
+				: err instanceof Error
+				? failureText(failure, err, chat.interruption)
+				: chopinWords("The agent could not be reached.");
+			say(chat, server, room, failureEntry(text, failure, now(), notice));
 		}
 		chat.interruption = undefined;
 		chat.restartCut = undefined;
@@ -5183,13 +5224,16 @@ async function run(
 				turnController.abort();
 				if (!stopped && !chat.closed) {
 					try {
-						say(chat, server, room, {
-							id: ulid(),
-							author: { kind: "system" },
-							text: `${PLANNER_NAME}'s session could not close cleanly. Try again.`,
-							turnFailure: turnFailureOf({ error: err, suspended: false, ...began }),
-							ts: now(),
-						});
+						say(
+							chat,
+							server,
+							room,
+							failureEntry(
+								chopinWords(`${PLANNER_NAME}'s session could not close cleanly. Try again.`),
+								turnFailureOf({ error: err, suspended: false, ...began }),
+								now(),
+							),
+						);
 					} catch (noticeError) {
 						console.error("[chat] could not announce a failed turn:", noticeError);
 					}
@@ -5256,11 +5300,11 @@ async function run(
 			console.error("[chat] could not save a finished turn:", err);
 		}
 		if (jobTurn) {
-			if (chat.closed) outcome = { status: "failed", reason: "The document closed." };
+			if (chat.closed) outcome = { status: "failed", reason: DOCUMENT_CLOSED };
 			else if (persistenceError) {
-				outcome = { status: "failed", reason: jobReason(persistenceError) };
+				outcome = { status: "failed", reason: SAVE_FAILED };
 			} else if (chat.interruption) {
-				outcome = { status: "failed", reason: jobReason(chat.interruption) };
+				outcome = { status: "failed", reason: chat.interruption };
 			}
 			if (jobTurn.preempted && !chat.closed && !persistenceError) {
 				// What its own tool wrote before it gave way is its result; with none, it runs again.
@@ -5321,7 +5365,10 @@ async function run(
 	// One of Chopin's own turns that ran to its end lets orchestrated instructions stop the next.
 	if (chopins && !turnController.signal.aborted) chat.interruptions = undefined;
 	if (jobTurn) {
-		finishJob(jobTurn, outcome ?? { status: "failed", reason: "The Planner turn ended." });
+		finishJob(
+			jobTurn,
+			outcome ?? { status: "failed", reason: chopinWords("The Planner turn ended.") },
+		);
 	}
 
 	// Before the drain, so what it records is in place before the next turn reads anything.
@@ -5631,13 +5678,13 @@ async function startNext(
 		} catch (err) {
 			if (chat.handoffJob === next.job) chat.handoffJob = undefined;
 			console.error("[chat] could not save a waiting turn:", err);
-			if (next.job) finishJob(next.job, { status: "failed", reason: jobReason(err) });
+			if (next.job) finishJob(next.job, { status: "failed", reason: SAVE_FAILED });
 			stopAfterPersistenceFailure(chat, server, room);
 			return;
 		}
 		if (chat.handoffJob === next.job) chat.handoffJob = undefined;
 		if (chat.closed) {
-			if (next.job) finishJob(next.job, { status: "failed", reason: "The document closed." });
+			if (next.job) finishJob(next.job, { status: "failed", reason: DOCUMENT_CLOSED });
 			return;
 		}
 		if (next.job?.settled) {
@@ -5696,7 +5743,7 @@ function startRun(
 	jobTurn?: JobTurn,
 ): void {
 	if (context.chat.closed) {
-		if (jobTurn) finishJob(jobTurn, { status: "failed", reason: "The document closed." });
+		if (jobTurn) finishJob(jobTurn, { status: "failed", reason: DOCUMENT_CLOSED });
 		member?.delivered?.("closed");
 		return;
 	}
@@ -5857,7 +5904,7 @@ export function translate(context: Room, part: TextStreamPart<ToolSet>): void {
 					ts: now(),
 					streaming: true,
 					...answeringReaction(chat),
-				} as Wire.Entry);
+				} as Line);
 			} else {
 				let at = entry.text.length;
 				entry.text += part.text;
@@ -5975,7 +6022,7 @@ export function translate(context: Room, part: TextStreamPart<ToolSet>): void {
 			return;
 		}
 		case "tool-approval-request":
-			chat.interruption = "Chopin's tool approval was denied.";
+			chat.interruption = chopinWords("Chopin's tool approval was denied.");
 			chat.turnController?.abort();
 			return;
 		case "error": {
@@ -5988,13 +6035,16 @@ export function translate(context: Room, part: TextStreamPart<ToolSet>): void {
 				request: chat.activeRequest?.entryId,
 				focus: chat.focus?.channelId,
 			});
-			say(chat, server, room, {
-				id: ulid(),
-				author: { kind: "system" },
-				text: failure.kind === "tool" ? TOOL_UNAVAILABLE : failureText(failure, reported),
-				turnFailure: failure,
-				ts: now(),
-			});
+			say(
+				chat,
+				server,
+				room,
+				failureEntry(
+					failure.kind === "tool" ? TOOL_UNAVAILABLE : failureText(failure, reported),
+					failure,
+					now(),
+				),
+			);
 			return;
 		}
 	}
@@ -6086,7 +6136,7 @@ function permitted(context: Room, name: string): boolean {
 	let { chat } = context;
 	if (!chat.reader && (chat.agent?.activeTools ?? PLANNER_TOOL_NAMES).includes(name)) return true;
 	console.error(`[chat] boundary failure: inactive tool ${name}`);
-	chat.interruption = `Chopin's tool boundary failure: ${name}`;
+	chat.interruption = chopinWords(`Chopin's tool boundary failure: ${name}`);
 	chat.turnController?.abort();
 	return false;
 }
@@ -6217,16 +6267,17 @@ function attach(
 	if (entry && !entry.tools?.some(tool => tool.id === activity.id)) chat.tooling = entry.id;
 
 	if (!entry) {
-		entry = {
+		let line = {
 			id: ulid(),
 			author: { kind: "agent" },
 			text: "",
 			ts: now(),
 			tools: [],
 			...answeringReaction(chat),
-		} as Wire.Entry;
+		} as Line;
+		entry = line;
 		chat.tooling = entry.id;
-		say(chat, server, room, entry);
+		say(chat, server, room, line);
 	}
 
 	entry.tools ??= [];
@@ -6370,7 +6421,7 @@ export async function resetAgent(
 	chat: Chat,
 	sessionId?: string,
 	revision?: number,
-	reason?: string,
+	reason?: ClassifiedReason,
 ): Promise<void> {
 	let binding = chat.owner ?? chat.openingOwner;
 	let matches = !!binding
@@ -6425,12 +6476,12 @@ export async function close(chat: Chat): Promise<void> {
 	chat.savedRequest = undefined;
 	chat.focus = undefined;
 	for (let waiting of chat.waiting) {
-		if (waiting.job) finishJob(waiting.job, { status: "failed", reason: "The document closed." });
+		if (waiting.job) finishJob(waiting.job, { status: "failed", reason: DOCUMENT_CLOSED });
 		// Whoever is waiting on a dropped turn, such as a child's comment, hears it will not run.
 		else if (waiting.ended) void report(waiting, { status: "skipped" });
 	}
 	if (chat.handoffJob) {
-		finishJob(chat.handoffJob, { status: "failed", reason: "The document closed." });
+		finishJob(chat.handoffJob, { status: "failed", reason: DOCUMENT_CLOSED });
 		chat.handoffJob = undefined;
 	}
 	chat.waiting = [];

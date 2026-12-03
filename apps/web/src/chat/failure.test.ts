@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 
 import { INTERNAL_IN_STATUS } from "@chopin/protocol/plain-words";
 
@@ -48,11 +49,12 @@ test("each kind of failed reply says what happened in a machine's plain words", 
 });
 
 test("a model or harness error keeps the words it reported, exactly", () => {
-	expect(failureView({ kind: "error", detail: "429 Too Many Requests: slow down" })).toMatchObject({
-		title: "Couldn't finish the reply.",
-		detail: "429 Too Many Requests: slow down",
-		retry: true,
-	});
+	expect(failureView({ kind: "error", detail: chopinWords("429 Too Many Requests: slow down") }))
+		.toMatchObject({
+			title: "Couldn't finish the reply.",
+			detail: "429 Too Many Requests: slow down",
+			retry: true,
+		});
 	expect(failureView({ kind: "error" })?.detail).toBeUndefined();
 });
 
@@ -61,7 +63,7 @@ test("a reply its model's provider asked to wait on says when to try again on th
 	let retryAt = Date.UTC(2026, 11, 3, 15, 45);
 	let failure: Chat.TurnFailure = {
 		kind: "error",
-		detail: "Provider rate limit reached (HTTP 429).",
+		detail: chopinWords("Provider rate limit reached (HTTP 429)."),
 		retryAt,
 		request: "ask",
 	};
@@ -248,7 +250,11 @@ test("a Retry refused for want of an AI account keeps the failed reply and its R
 	let banner = failureBanner(
 		[
 			member("ask", "mona", { to: "planner" }),
-			failed("notice", { kind: "error", detail: "The provider went away.", request: "ask" }),
+			failed("notice", {
+				kind: "error",
+				detail: chopinWords("The provider went away."),
+				request: "ask",
+			}),
 		],
 		undefined,
 		"mona",
@@ -267,7 +273,9 @@ test("a Retry refused for want of an AI account keeps the failed reply and its R
 });
 
 test("a reply chopin could not start for want of an AI account points the one who asked, and only them, to AI accounts", () => {
-	let words = "chopin needs an AI account to answer, so it didn't start. Add one, then try again.";
+	let words = chopinWords(
+		"chopin needs an AI account to answer, so it didn't start. Add one, then try again.",
+	);
 	let entries = [
 		ASK,
 		failed("f1", { kind: "error", detail: words, code: "no-ai-account", request: "ask" }),
@@ -284,7 +292,7 @@ test("a reply chopin could not start for want of an AI account points the one wh
 	// Any other failed reply offers no such link.
 	expect(
 		failureBanner(
-			[ASK, failed("f2", { kind: "error", detail: "boom", request: "ask" })],
+			[ASK, failed("f2", { kind: "error", detail: chopinWords("boom"), request: "ask" })],
 			undefined,
 			"mona",
 		),

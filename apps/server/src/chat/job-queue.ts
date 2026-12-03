@@ -1,4 +1,6 @@
 import { ulid } from "@chopin/dialect";
+import { chopinWords } from "@chopin/protocol/agent-failure";
+import type { ClassifiedReason } from "@chopin/protocol/agent-failure";
 import type { Chat as Wire, ConversationPlan } from "@chopin/protocol";
 import type { Server } from "bun";
 import type { SocketData } from "../wire";
@@ -6,6 +8,12 @@ import type { JobOutcome } from "../conversation-plan/jobs";
 import type { Announcer } from "./notices";
 import type { Payer } from "../ai/payer";
 import type { Chat, Room, Waiting } from "./service";
+
+/** Why a job that was waiting or running ends when its document closes. */
+export const DOCUMENT_CLOSED = chopinWords("The document closed.");
+
+/** Why a job ends when its turn could not be saved. */
+export const SAVE_FAILED = chopinWords("The Planner turn could not be saved.");
 
 export type JobTurn = {
 	job: ConversationPlan.Job;
@@ -22,11 +30,6 @@ export type JobTurn = {
 	 */
 	payer?: Payer;
 };
-
-export function jobReason(error: unknown): string {
-	let message = error instanceof Error ? error.message : String(error);
-	return message.trim().slice(0, 500) || "The Planner could not be reached.";
-}
 
 export function finishJob(turn: JobTurn, outcome: JobOutcome): void {
 	if (turn.settled) return;
@@ -67,7 +70,7 @@ export function createJobQueue({ state, announce, startRun, shut, lineAhead, MAX
 		jobTurn?: JobTurn,
 	) => void;
 }) {
-	function cancelQueuedJobs(context: Announcer, reason: string): number {
+	function cancelQueuedJobs(context: Announcer, reason: ClassifiedReason): number {
 		let { chat } = context;
 		let retained: Waiting[] = [];
 		let cancelled = 0;
@@ -77,11 +80,11 @@ export function createJobQueue({ state, announce, startRun, shut, lineAhead, MAX
 				continue;
 			}
 			cancelled++;
-			finishJob(waiting.job, { status: "failed", reason: jobReason(reason) });
+			finishJob(waiting.job, { status: "failed", reason });
 		}
 		if (chat.handoffJob && !chat.handoffJob.settled) {
 			cancelled++;
-			finishJob(chat.handoffJob, { status: "failed", reason: jobReason(reason) });
+			finishJob(chat.handoffJob, { status: "failed", reason });
 		}
 		if (cancelled > 0) chat.waiting = retained;
 		return cancelled;
@@ -105,7 +108,7 @@ export function createJobQueue({ state, announce, startRun, shut, lineAhead, MAX
 			if (item.job) {
 				finishJob(item.job, {
 					status: "failed",
-					reason: "The Planner turn could not be saved.",
+					reason: SAVE_FAILED,
 				});
 			}
 		}
@@ -122,10 +125,18 @@ export function createJobQueue({ state, announce, startRun, shut, lineAhead, MAX
 	): Promise<JobOutcome> {
 		let { chat, config } = context;
 		if (!config.agent) {
-			return Promise.resolve({ status: "skipped", reason: "The Planner is off (AGENT=off)." });
+			return Promise.resolve({
+				status: "skipped",
+				reason: chopinWords("The Planner is off (AGENT=off)."),
+			});
 		}
-		if (chat.closed) return Promise.resolve({ status: "failed", reason: "The document closed." });
-		let cancelled: JobOutcome = { status: "failed", reason: "The Planner job was cancelled." };
+		if (chat.closed) {
+			return Promise.resolve({ status: "failed", reason: DOCUMENT_CLOSED });
+		}
+		let cancelled = {
+			status: "failed" as const,
+			reason: chopinWords("The Planner job was cancelled."),
+		};
 		if (signal?.aborted) return Promise.resolve(cancelled);
 		let { promise, resolve } = Promise.withResolvers<JobOutcome>();
 		let turn: JobTurn = {
@@ -140,7 +151,7 @@ export function createJobQueue({ state, announce, startRun, shut, lineAhead, MAX
 		function cancel() {
 			if (turn.settled) return;
 			if (chat.job === value) {
-				chat.interruption = "The Planner job was cancelled.";
+				chat.interruption = cancelled.reason;
 				chat.job = undefined;
 				chat.jobOutput = undefined;
 				chat.turnController?.abort();
@@ -158,7 +169,7 @@ export function createJobQueue({ state, announce, startRun, shut, lineAhead, MAX
 			if (chat.waiting.length >= MAX_QUEUE) {
 				finishJob(turn, {
 					status: value.kind === "decision-followup" ? "deferred" : "skipped",
-					reason: "The Planner queue is full.",
+					reason: chopinWords("The Planner queue is full."),
 				});
 				return promise;
 			}

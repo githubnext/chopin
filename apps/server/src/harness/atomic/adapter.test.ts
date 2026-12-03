@@ -360,6 +360,8 @@ test("a reply its provider failed is told by Atomic's status, the Planner's own 
 			retryAfterMs: 70_000,
 			diagnostics: [
 				{ type: "tool_failure", details: { status: 500 } },
+				// A status no HTTP answer has never hides the one that follows.
+				{ type: "provider_response_failure", details: { status: 0 } },
 				{ type: "provider_response_failure", details: { status: 429 } },
 			],
 		},

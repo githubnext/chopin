@@ -67,7 +67,7 @@ test("an inactive scripted write aborts the current stream and prevents a headin
 		HEADING,
 	]);
 	try {
-		expect(await h.run()).toEqual({
+		expect<unknown>(await h.run()).toEqual({
 			status: "failed",
 			reason: "Planner tool boundary failure: edit_plan",
 		});

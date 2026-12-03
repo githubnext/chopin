@@ -169,6 +169,7 @@ import { registerNavigationRoutes } from "./navigation/routes";
 import { answerFromInbox, InboxHolds } from "./questions/inbox-answer";
 import { registerDecisionInboxRoutes } from "./questions/inbox-routes";
 import { AI_PROXY_PATH } from "@chopin/protocol/ai-credentials";
+import { chopinWords, type ClassifiedReason } from "@chopin/protocol/agent-failure";
 import { AiCredentials, launchSteps } from "./ai/credentials";
 import { aiAccountRefusal } from "./ai/account-check";
 import { accountModels } from "./ai/account-models";
@@ -3149,7 +3150,7 @@ async function resetOpenAgents(
 	filter: (room: Rooms.Room) => boolean,
 	sessionId?: string,
 	revision?: number,
-	reason?: string,
+	reason?: ClassifiedReason,
 ): Promise<void> {
 	await Promise.all(
 		Rooms.all().filter(filter).map(room =>
@@ -3466,7 +3467,12 @@ async function archiveChannelLocked(channelId: string, now: Date) {
 					{ chat: active.chat, plan: active, server, room: channelId, auth: hostedAuth },
 					"archived",
 				);
-				await Chat.resetAgent(active.chat, undefined, undefined, "This document was archived.");
+				await Chat.resetAgent(
+					active.chat,
+					undefined,
+					undefined,
+					chopinWords("This document was archived."),
+				);
 				await stopped;
 				await conversationRuntime.interrupt(active);
 				await Service.drain(active);
@@ -3611,7 +3617,7 @@ async function stopForDeletion(channelId: string): Promise<void> {
 				active.chat,
 				undefined,
 				undefined,
-				"Stopped because this document is being deleted.",
+				chopinWords("Stopped because this document is being deleted."),
 			);
 			await stopped;
 			await conversationRuntime.interrupt(active);
@@ -4056,7 +4062,9 @@ async function credentialsWillRotate(sessionId: string, revision: number): Promi
 			() => true,
 			sessionId,
 			revision,
-			`GitHub credentials refreshed, so ${PLANNER_NAME}'s session was restarted. Ask it to continue.`,
+			chopinWords(
+				`GitHub credentials refreshed, so ${PLANNER_NAME}'s session was restarted. Ask it to continue.`,
+			),
 		),
 		jobs,
 	]);

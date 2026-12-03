@@ -4,6 +4,7 @@
  * failed, or it finished and opened its pull requests.
  */
 
+import { chopinWords, type ClassifiedReason } from "@chopin/protocol/agent-failure";
 import { historyFor, progressFor } from "./lifecycle";
 
 import type { BuildRequest } from "@chopin/protocol/implementation";
@@ -16,7 +17,7 @@ export type BuildEnding =
 	/** The agent blocked a task and ended its turn; `task` is its title when it is known. */
 	| { kind: "blocked"; task?: string; reason: string }
 	/** `retryAt`: when the wait its agent's model provider asked for ends, where it asked for one. */
-	| { kind: "failed"; error: string; retryAt?: number }
+	| { kind: "failed"; error: ClassifiedReason; retryAt?: number }
 	| { kind: "finished"; pullRequests: string[]; tasks: number }
 	/** The agent or a reviewer returned the run for changes. */
 	| { kind: "returned"; reason: string }
@@ -78,7 +79,7 @@ export function buildEnding(state: LifecycleState, build: BuildRequest): BuildEn
 	if (build.state === "failed") {
 		return {
 			kind: "failed",
-			error: build.error ?? "The build failed.",
+			error: build.error ?? chopinWords("The build failed."),
 			...(build.retryAt !== undefined ? { retryAt: build.retryAt } : {}),
 		};
 	}

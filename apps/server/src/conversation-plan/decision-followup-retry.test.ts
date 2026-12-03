@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 import { fixture } from "../questions/decision-followup.test-fixtures";
 import { member } from "../questions/text-response.test-fixtures";
 import { createConversationRuntime } from "./runtime";
@@ -25,7 +26,7 @@ test("a failed scoped follow-up can be retried with conversation analysis disabl
 			...job,
 			status: "failed",
 			attempts: 1,
-			reason: "The target is orphaned.",
+			reason: chopinWords("The target is orphaned."),
 		}];
 		let actor = member();
 		actor.ws.data.canEdit = true;

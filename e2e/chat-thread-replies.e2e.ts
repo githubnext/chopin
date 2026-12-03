@@ -310,10 +310,15 @@ for (let forks of [true, false]) {
 			await thread(mona).getByLabel("Also send to Chat").check();
 			await say(thread(mona), "@chopin FAIL once please");
 			let threadFailure = thread(mona).locator('[data-slot="error-state"]');
-			await expect(threadFailure).toContainText("The provider went away.");
+			// The machine's words for the failure are told by their kind, never as written.
+			await expect(threadFailure).toContainText(
+				"The model or its provider failed for another reason.",
+			);
 			await expect(message(main(bo), "Half an answer")).toBeVisible();
 			let mainFailure = bo.locator('.chat-composer [data-slot="error-state"]').first();
-			await expect(mainFailure).toContainText("The provider went away.");
+			await expect(mainFailure).toContainText(
+				"The model or its provider failed for another reason.",
+			);
 			await expect(mainFailure.getByRole("button", { name: "Retry" })).toHaveCount(0);
 			await shoot(mona, `${mode}-thread-failed`);
 			await shoot(bo, `${mode}-chat-failed`);

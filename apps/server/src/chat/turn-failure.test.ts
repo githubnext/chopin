@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 
+import { chopinWords } from "@chopin/protocol/agent-failure";
 import { ToolBoundaryError as AtomicToolBoundaryError } from "../harness/atomic/adapter";
 import { ProviderFailure } from "../harness/turn-errors";
 import { PlannerDisconnectedError, ToolBoundaryError } from "../harness/remote/link";
@@ -10,7 +11,7 @@ import { PROVIDER_SECRETS, providerWordsWithSecrets } from "./provider-secrets.t
 const BASE = { suspended: false, request: "req-1", focus: "child-1" };
 
 test("a model or harness failure is told by its kind in Chopin's words, never its own, with the turn it ended", () => {
-	expect(turnFailureOf({ ...BASE, error: new Error("429 Too Many Requests") })).toEqual({
+	expect<unknown>(turnFailureOf({ ...BASE, error: new Error("429 Too Many Requests") })).toEqual({
 		kind: "error",
 		detail: "The AI provider's rate limit was reached.",
 		request: "req-1",
@@ -24,7 +25,7 @@ test("a provider's wait longer than a turn makes says when it ends, with the sta
 		{ status: 429, provider: "limited", model: "model", retryAt: 1_796_311_366_853 },
 	);
 	let failure = turnFailureOf({ ...BASE, error });
-	expect(failure).toEqual({
+	expect<unknown>(failure).toEqual({
 		kind: "error",
 		detail: "The AI provider's rate limit was reached (HTTP 429, limited/model).",
 		retryAt: 1_796_311_366_853,
@@ -65,14 +66,14 @@ test("a failed turn's own line is Chopin's words where nothing else says why, an
 	);
 	let timedOut = turnFailureOf({ ...BASE, error: timeout });
 	expect(timedOut).toEqual({ kind: "timed-out", request: "req-1", focus: "child-1" });
-	expect(failureText(timedOut, timeout)).toBe("The reply took too long.");
+	expect<unknown>(failureText(timedOut, timeout)).toBe("The reply took too long.");
 	let unchecked = new ReplyFailedError();
-	expect(failureText(turnFailureOf({ ...BASE, error: unchecked }), unchecked)).toBe(
+	expect<unknown>(failureText(turnFailureOf({ ...BASE, error: unchecked }), unchecked)).toBe(
 		unchecked.message,
 	);
-	let interruption = "Chopin's tool approval was denied.";
+	let interruption = chopinWords("Chopin's tool approval was denied.");
 	let refused = turnFailureOf({ ...BASE, error: new Error("aborted"), interruption });
-	expect(failureText(refused, new Error("aborted"), interruption)).toBe(interruption);
+	expect<unknown>(failureText(refused, new Error("aborted"), interruption)).toBe(interruption);
 	let logged = loggedFailure(timeout);
 	expect(logged).toContain("Request timed out");
 	expect(logged).not.toContain("gho_secretvalue");
@@ -131,7 +132,7 @@ test("a reply the check could not verify says nothing in the server's words", ()
 });
 
 test("a turn nobody typed has no request or focus to retry", () => {
-	expect(turnFailureOf({ suspended: false, error: new Error("boom") })).toEqual({
+	expect<unknown>(turnFailureOf({ suspended: false, error: new Error("boom") })).toEqual({
 		kind: "error",
 		detail: "The model or its provider failed for another reason.",
 	});

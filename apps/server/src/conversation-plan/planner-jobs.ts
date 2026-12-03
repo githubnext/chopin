@@ -1,17 +1,12 @@
 /** Runs one document's durable Planner jobs in order. */
 
+import { chopinWords } from "@chopin/protocol/agent-failure";
+import { loggedFailure, reasonOf } from "../chat/turn-failure";
 import * as Jobs from "./jobs";
 import { type JobIntent, MAX_EFFECTS } from "./effects";
 import type { Job, JobOutcome } from "./jobs";
 import type { PlannerJobDeps } from "./planner-job-types";
-import {
-	canonicalIntent,
-	currentProse,
-	initialThread,
-	line,
-	outcome,
-	reason,
-} from "./planner-job-support";
+import { canonicalIntent, currentProse, initialThread, line, outcome } from "./planner-job-support";
 
 export { interruptPlannerJobs } from "./planner-job-interruption";
 export { line } from "./planner-job-support";
@@ -111,7 +106,10 @@ export function createPlannerJobs(deps: PlannerJobDeps) {
 		if (job.threadId) {
 			let thread = initialThread(plan, job);
 			if (!thread) {
-				return { status: "skipped", reason: "The conversation decision is no longer open." };
+				return {
+					status: "skipped",
+					reason: chopinWords("The conversation decision is no longer open."),
+				};
 			}
 			let record = plan.records.get(job.target);
 			if (record && thread.questionnaireId === job.target && record.threadId === thread.id) {
@@ -123,25 +121,31 @@ export function createPlannerJobs(deps: PlannerJobDeps) {
 		} else if (job.kind === "refine" || job.kind === "suggest") {
 			let status = plan.records.get(job.target)?.status;
 			if (status !== "open" && status !== "reopened") {
-				return { status: "skipped", reason: "The decision card is no longer open." };
+				return { status: "skipped", reason: chopinWords("The decision card is no longer open.") };
 			}
 		}
 		if ((job.kind === "prose" || job.kind === "decision-followup")) {
 			if (!currentProse(plan, job)) {
-				return { status: "skipped", reason: "The saved decision has changed." };
+				return { status: "skipped", reason: chopinWords("The saved decision has changed.") };
 			}
 		}
 		try {
 			let prompt = deps.prompt(job);
 			if (prompt === undefined) {
-				return { status: "failed", reason: `no prompt for ${job.kind} jobs` };
+				return { status: "failed", reason: chopinWords(`no prompt for ${job.kind} jobs`) };
 			}
 			let result = outcome(await deps.runner(job, prompt, controller.signal));
 			if (result.status === "deferred" && job.kind !== "decision-followup") {
-				return { status: "failed", reason: "Only decision follow-ups may defer for availability." };
+				return {
+					status: "failed",
+					reason: chopinWords("Only decision follow-ups may defer for availability."),
+				};
 			}
 			if (job.threadId && !initialThread(plan, job)) {
-				return { status: "skipped", reason: "The conversation decision is no longer open." };
+				return {
+					status: "skipped",
+					reason: chopinWords("The conversation decision is no longer open."),
+				};
 			}
 			if (job.threadId && result.status === "skipped") {
 				return { status: "failed", reason: result.reason };
@@ -149,17 +153,22 @@ export function createPlannerJobs(deps: PlannerJobDeps) {
 			if (job.threadId && result.status === "done" && !plan.records.has(job.target)) {
 				return {
 					status: "failed",
-					reason: "The Planner did not create the decision card. Retry to prepare it.",
+					reason: chopinWords("The Planner did not create the decision card. Retry to prepare it."),
 				};
 			}
 			return (job.kind === "prose" || job.kind === "decision-followup") && !currentProse(plan, job)
-				? { status: "skipped", reason: "The saved decision has changed." }
+				? { status: "skipped", reason: chopinWords("The saved decision has changed.") }
 				: result;
 		} catch (error) {
 			if (job.threadId && !initialThread(plan, job)) {
-				return { status: "skipped", reason: "The conversation decision is no longer open." };
+				return {
+					status: "skipped",
+					reason: chopinWords("The conversation decision is no longer open."),
+				};
 			}
-			return { status: "failed", reason: reason(error, "The Planner could not be reached.") };
+			// The words of what threw go to the server's log; the job says only their kind.
+			console.error("[conversation-plan] a Planner job failed:", loggedFailure(error));
+			return { status: "failed", reason: reasonOf(error) };
 		}
 	}
 
@@ -185,7 +194,10 @@ export function createPlannerJobs(deps: PlannerJobDeps) {
 						(running.kind === "prose" || running.kind === "decision-followup")
 						&& !currentProse(plan, running)
 					) {
-						finalResult = { status: "skipped", reason: "The saved decision has changed." };
+						finalResult = {
+							status: "skipped",
+							reason: chopinWords("The saved decision has changed."),
+						};
 						activity = undefined;
 					}
 					return Jobs.settle(jobs, running.id, finalResult, now());

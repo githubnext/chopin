@@ -6,6 +6,26 @@
  * failure it was, its HTTP status, and the provider and model, as Sentry sends no request bodies by default.
  */
 
+declare const CLASSIFIED: unique symbol;
+
+/**
+ * A failure's reason as Chopin stores, broadcasts and shows it: a kind from the fixed set below
+ * (`failureReason`), or Chopin's own words (`chopinWords`), never a model's, provider's or agent's.
+ * Every field that carries a failure's reason to people takes this type, so raw words can't reach
+ * one without one of those two.
+ */
+export type ClassifiedReason = string & { readonly [CLASSIFIED]: true };
+
+/**
+ * `text` as a failure's reason, for words Chopin itself wrote: its own refusals, notices and
+ * interruptions, a connector's report (Chopin's own words, its reason from `failureReason`), and
+ * what was stored as one. Never a model's, provider's or agent's words; those go through
+ * `failureReason`.
+ */
+export function chopinWords(text: string): ClassifiedReason {
+	return text as ClassifiedReason;
+}
+
 /** The kinds of failure Chopin is told about. */
 export type FailureKind =
 	| "rate-limited"
@@ -106,7 +126,7 @@ export function failureReason(
 	facts: FailureFacts,
 	text: string,
 	of: "run" | "reply" = "run",
-): string {
+): ClassifiedReason {
 	let provider = facts.provider && NAME.test(facts.provider) ? facts.provider : undefined;
 	let model = facts.model && NAME.test(facts.model) ? facts.model : undefined;
 	let named = provider && model
@@ -117,5 +137,7 @@ export function failureReason(
 		named,
 	].filter(Boolean);
 	let said = of === "run" ? RUN : REPLY;
-	return `${said[turnFailureKind(facts, text)]}${detail.length ? ` (${detail.join(", ")})` : ""}.`;
+	return chopinWords(
+		`${said[turnFailureKind(facts, text)]}${detail.length ? ` (${detail.join(", ")})` : ""}.`,
+	);
 }

@@ -10,6 +10,7 @@ import type { Plan } from "../plan/service";
 import type { Record as CardRecord } from "../questions/records";
 import { followupIntent } from "../questions/decision-followup";
 import { PLANNER_NAME } from "@chopin/protocol/address";
+import { chopinWords, type ClassifiedReason } from "@chopin/protocol/agent-failure";
 
 export function proseIntent(record: CardRecord): JobIntent | undefined {
 	if (
@@ -53,7 +54,7 @@ export function settleIntent(record: CardRecord): JobIntent | undefined {
 export function writeup(
 	plan: Pick<Plan, "conversationPlanJobs" | "conversationPlanPendingEffects">,
 	record: CardRecord,
-): { status: "writing" | "failed"; job: string; reason?: string } | undefined {
+): { status: "writing" | "failed"; job: string; reason?: ClassifiedReason } | undefined {
 	let intent = proseIntent(record) ?? followupIntent(record);
 	if (!intent) return;
 	if (
@@ -77,11 +78,11 @@ export function writeup(
 }
 
 /** A failed write-up's reason as its card says it: in plain words, naming no tool. */
-function failedBecause(reason: string): string {
+function failedBecause(reason: ClassifiedReason): ClassifiedReason {
 	let twice = /^The Planner's \w+ failed twice(?:: (.+?))?\.$/.exec(reason);
-	if (twice) return `Writing it failed twice${twice[1] ? `: ${twice[1]}` : ""}.`;
+	if (twice) return chopinWords(`Writing it failed twice${twice[1] ? `: ${twice[1]}` : ""}.`);
 	if (/^The Planner ended without calling \w+\.$/.test(reason)) {
-		return `${PLANNER_NAME} finished without writing it.`;
+		return chopinWords(`${PLANNER_NAME} finished without writing it.`);
 	}
 	return reason;
 }

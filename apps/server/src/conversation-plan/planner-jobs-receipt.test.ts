@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 import type { JobOutcome } from "./jobs";
 import { harness } from "./planner-jobs.test-fixtures";
 
@@ -87,7 +88,7 @@ describe("createPlannerJobs", () => {
 
 	test("a durable skip wakes the effects outbox to reclaim terminal capacity", async () => {
 		let observed: string[] = [];
-		let h = harness(async () => ({ status: "skipped", reason: "AGENT=off" }), {
+		let h = harness(async () => ({ status: "skipped", reason: chopinWords("AGENT=off") }), {
 			onCapacityAvailable: () => {
 				observed.push(h.commits.at(-1)?.jobs[0]?.status ?? "missing");
 			},
@@ -97,13 +98,16 @@ describe("createPlannerJobs", () => {
 		expect(observed).toEqual(["skipped"]);
 	});
 
-	test("thrown runner errors become bounded, retryable failure reasons", async () => {
+	test("thrown runner errors become retryable failures that say only their kind, never their words", async () => {
 		let h = harness(async () => {
 			throw new Error("x".repeat(1000));
 		});
 		await h.service.enqueue({ kind: "refine", target: "W1", trigger: "m1" });
 		await h.service.idle();
-		expect(h.service.jobs()[0]).toMatchObject({ status: "failed", attempts: 1 });
-		expect(h.service.jobs()[0]?.reason).toHaveLength(500);
+		expect<unknown>(h.service.jobs()[0]).toMatchObject({
+			status: "failed",
+			attempts: 1,
+			reason: "The model or its provider failed for another reason.",
+		});
 	});
 });

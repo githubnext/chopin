@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 import { openPlan } from "../testing/plan";
 import * as Plan from "../plan/service";
 import { applyPlanState, implementationGraphs } from "./plan-graphs";
@@ -376,7 +377,7 @@ test("failed pickup requires an explicit idempotent retry of the reviewed build"
 		await pickBuild(plan, input.user, input.connectionId);
 		await reportBuild(plan, input.user, input.connectionId, first.id, {
 			state: "failed",
-			error: "Agent could not start",
+			error: chopinWords("Agent could not start"),
 		});
 		expect(Plan.implementationActive(plan)).toBe(false);
 		expect((await queueBuild(plan, input)).id).toBe(first.id);

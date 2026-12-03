@@ -1,4 +1,5 @@
 import { Machines } from "../auth/machines";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 import { describe, expect, it } from "bun:test";
 
 import { Sessions } from "../auth/session";
@@ -146,14 +147,14 @@ describe("hosted Copilot ownership", () => {
 		};
 		chat.referenceCache.set("reference", {} as never);
 
-		await resetAgent(chat, "session", 3, "rotated");
+		await resetAgent(chat, "session", 3, chopinWords("rotated"));
 		expect(controller.signal.aborted).toBe(false);
 		expect(chat.activeRequest).toBeDefined();
 		expect(chat.referenceCache.size).toBe(1);
 
-		await resetAgent(chat, "session", 4, "rotated");
+		await resetAgent(chat, "session", 4, chopinWords("rotated"));
 		expect(controller.signal.aborted).toBe(true);
-		expect(chat.interruption).toBe("rotated");
+		expect<unknown>(chat.interruption).toBe("rotated");
 		expect(chat.lifecycle).toBe(1);
 		expect(chat.activeRequest).toBeUndefined();
 		expect(chat.referenceCache.size).toBe(0);
@@ -173,7 +174,7 @@ describe("hosted Copilot ownership", () => {
 		};
 		chat.openingOwner = { sessionId: "session", generation: 1, revision: 2 };
 
-		await resetAgent(chat, "session", 2, "rotated");
+		await resetAgent(chat, "session", 2, chopinWords("rotated"));
 		expect(chat.interruption).toBeUndefined();
 		expect(chat.lifecycle).toBe(1);
 		expect(chat.activeRequest).toBeUndefined();
@@ -231,14 +232,14 @@ describe("hosted Copilot ownership", () => {
 		chat.childChats = new Map([["thread-1", child]]);
 
 		// Credential rotation skips the rebindable root turn, but still resets its non-rebindable child chat.
-		await resetAgent(chat, "session", 4, "rotated");
+		await resetAgent(chat, "session", 4, chopinWords("rotated"));
 		expect(controller.signal.aborted).toBe(false);
 		expect(chat.interruption).toBeUndefined();
 		expect(chat.lifecycle).toBe(0);
 		expect(chat.activeRequest).toBeDefined();
 		expect(chat.referenceCache.size).toBe(1);
 		expect(childController.signal.aborted).toBe(true);
-		expect(child.interruption).toBe("rotated");
+		expect<unknown>(child.interruption).toBe("rotated");
 		expect(child.lifecycle).toBe(1);
 
 		// Idle retained rebindable session is also skipped on credential rotation.
@@ -255,7 +256,7 @@ describe("hosted Copilot ownership", () => {
 			ended: () => {},
 			release: async () => {},
 		};
-		await resetAgent(retainedChat, "session", 4, "rotated");
+		await resetAgent(retainedChat, "session", 4, chopinWords("rotated"));
 		expect(retainedChat.lifecycle).toBe(0);
 
 		// Background jobs never skip credential rotation.
@@ -265,14 +266,14 @@ describe("hosted Copilot ownership", () => {
 		jobChat.busy = true;
 		jobChat.job = { kind: "heading", target: "heading" } as never;
 		jobChat.agent = chat.agent;
-		await resetAgent(jobChat, "session", 4, "rotated");
+		await resetAgent(jobChat, "session", 4, chopinWords("rotated"));
 		expect(jobController.signal.aborted).toBe(true);
 		expect(jobChat.lifecycle).toBe(1);
 
 		// Full session revocation (revision === undefined) still aborts a rebindable session.
-		await resetAgent(chat, "session", undefined, "signed out");
+		await resetAgent(chat, "session", undefined, chopinWords("signed out"));
 		expect(controller.signal.aborted).toBe(true);
-		expect(chat.interruption).toBe("signed out");
+		expect<unknown>(chat.interruption).toBe("signed out");
 		expect(chat.lifecycle).toBe(1);
 		expect(chat.activeRequest).toBeUndefined();
 	});

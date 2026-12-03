@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 
 import { buildNotices, pullRequestLink } from "./build-notices";
 import { transition } from "./lifecycle";
@@ -144,7 +145,11 @@ test("a finished build says how many tasks and links its pull requests; a stoppe
 		},
 	});
 
-	let failed = { ...build, state: "failed" as const, error: "The agent did not start." };
+	let failed = {
+		...build,
+		state: "failed" as const,
+		error: chopinWords("The agent did not start."),
+	};
 	expect(buildNotices({ graph, lifecycle: { history: [] }, builds: [failed], live: undefined }))
 		.toEqual([{
 			id: "build-end:build-1",
@@ -162,7 +167,7 @@ test("a finished build says how many tasks and links its pull requests; a stoppe
 	let limited = {
 		...build,
 		state: "failed" as const,
-		error: "Its AI provider's rate limit was reached (HTTP 429).",
+		error: chopinWords("Its AI provider's rate limit was reached (HTTP 429)."),
 		retryAt,
 	};
 	expect(buildNotices({ graph, lifecycle: { history: [] }, builds: [limited], live: undefined }))
@@ -208,7 +213,7 @@ test("a build that stopped before it finished hands its Planner the whole story,
 	});
 
 	// A failed build hands over its whole error; one a person stopped hands over nothing.
-	let failed = { ...build, state: "failed" as const, error: LONG };
+	let failed = { ...build, state: "failed" as const, error: chopinWords(LONG) };
 	let returned = step(started(), {
 		kind: "request_revision",
 		reason: LONG,
@@ -216,11 +221,11 @@ test("a build that stopped before it finished hands its Planner the whole story,
 	});
 	expect(buildNotices({ ...returned, builds: [failed], live: undefined }).at(-1)?.handoff)
 		.toEqual({ buildId: "build-1", kind: "failed", reason: LONG, pullRequests: [PR] });
-	let stopped = { ...failed, stoppedBy: "ana", error: "Stopped in Chopin by @ana." };
+	let stopped = { ...failed, stoppedBy: "ana", error: chopinWords("Stopped in Chopin by @ana.") };
 	expect(buildNotices({ ...returned, builds: [stopped], live: undefined }).at(-1)?.handoff)
 		.toBeUndefined();
 	// Nor does a Ctrl-C at the machine's terminal, a person's stop too.
-	let terminal = { ...failed, error: "Stopped from the connector terminal." };
+	let terminal = { ...failed, error: chopinWords("Stopped from the connector terminal.") };
 	expect(buildNotices({ ...returned, builds: [terminal], live: undefined }).at(-1)?.handoff)
 		.toBeUndefined();
 	// A build that failed while its run still held the tasks hands over what it had opened.
@@ -262,7 +267,11 @@ test("a build whose agent ended with tasks left, or returned it for changes, han
 		reason: "Stopped from the connector terminal.",
 		idempotencyKey: "r",
 	});
-	let cut = { ...build, state: "failed" as const, error: "Stopped from the connector terminal." };
+	let cut = {
+		...build,
+		state: "failed" as const,
+		error: chopinWords("Stopped from the connector terminal."),
+	};
 	expect(buildNotices({ ...terminal, builds: [cut], live: undefined }).at(-1)).toEqual({
 		id: "build-end:build-1",
 		text: "Build stopped: Stopped from the connector terminal.",
@@ -277,7 +286,7 @@ test("a build whose agent ended with tasks left, or returned it for changes, han
 		...ended,
 		state: "failed" as const,
 		stoppedBy: "ana",
-		error: "Stopped in Chopin by @ana.",
+		error: chopinWords("Stopped in Chopin by @ana."),
 	};
 	expect(buildNotices({ ...stopped, builds: [pressed], live: undefined }).at(-1)).toEqual({
 		id: "build-end:build-1",
@@ -291,7 +300,7 @@ test("a rebuild that failed hands its Planner the error; one that landed hands o
 		id: "rebuild-1",
 		kind: "rebuild",
 		state: "failed",
-		error: "Your local agent disconnected.",
+		error: chopinWords("Your local agent disconnected."),
 	};
 	let state = {
 		graph,

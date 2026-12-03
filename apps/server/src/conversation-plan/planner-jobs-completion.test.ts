@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { chopinWords } from "@chopin/protocol/agent-failure";
 import type { JobOutcome } from "./jobs";
 import { harness } from "./planner-jobs.test-fixtures";
 
@@ -7,7 +8,7 @@ describe("createPlannerJobs", () => {
 		let attempts = 0;
 		let h = harness(async () =>
 			++attempts === 1
-				? { status: "failed", reason: "Copilot unavailable" }
+				? { status: "failed", reason: chopinWords("Copilot unavailable") }
 				: { status: "done", output: "{}" }
 		);
 		await h.service.enqueue({ kind: "refine", target: "W1", trigger: "m1" });
@@ -15,7 +16,7 @@ describe("createPlannerJobs", () => {
 		expect(h.service.jobs()[0]).toMatchObject({
 			status: "failed",
 			attempts: 1,
-			reason: "Copilot unavailable",
+			reason: chopinWords("Copilot unavailable"),
 		});
 		expect(await h.service.retry("refine:W1:m1")).toBe(true);
 		await h.service.idle();
@@ -54,7 +55,7 @@ describe("createPlannerJobs", () => {
 		await h.service.idle();
 		expect(h.service.jobs()[0]).toMatchObject({
 			status: "failed",
-			reason: "Invalid Planner job output.",
+			reason: chopinWords("Invalid Planner job output."),
 		});
 		expect(h.lines).toEqual([]);
 	});
