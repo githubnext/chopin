@@ -75,9 +75,11 @@ async function dispatchServer(
 	 * `planners: false` is a server that runs no Planner on machines, as with AGENT=off; `ai` one that
 	 * hands Planner sessions launches on people's AI accounts.
 	 */
-	{ planners: runsPlanners = true, ai = false, sharedSetup, app, caps }: {
+	{ planners: runsPlanners = true, ai = false, sharedSetup, app, caps, graceMs = 300 }: {
 		planners?: boolean;
 		ai?: boolean;
+		/** How long a Planner that detached cleanly keeps its hold (PLANNER_ATTACH_GRACE_MS). */
+		graceMs?: number;
 		/** False: links that take no AI launches don't share their machine's setup, as a deployment's. */
 		sharedSetup?: false;
 		/** The GitHub App launches' tokens are minted with. */
@@ -123,7 +125,7 @@ async function dispatchServer(
 			auth,
 			2_000,
 			undefined,
-			300,
+			graceMs,
 			undefined,
 			planners,
 			sharedSetup === false ? { sharedSetup } : {},
@@ -1922,6 +1924,61 @@ describe("a teammate's machine shared with teammates", () => {
 		await signOut("member");
 		expect(await link.next("refused")).toMatchObject({ code: expect.any(String) });
 		expect(sessions.isLive(login!)).toBe(false);
+		expect(server.attachments.holder(channel.id)).toBeUndefined();
+	});
+
+	it("ends a Planner's copy on a machine Chopin takes it from: its link, credential and tokens", async () => {
+		let { app, revoked } = teamApp();
+		let { machine, share, visit, channel, send, server, runtime } = await dispatchServer({ app });
+		let box = await machine("rival", "U_rival", "build-box");
+		await share("rival", box.id);
+		await visit();
+		expect(await box.poll([])).toMatchObject({ kind: "planners" });
+		let credential = await box.credential();
+		let link = await rawLink(server.url, credential);
+		link.send({ type: "attach", version: AGENT_VERSION, document: channel.id });
+		await link.next("attached");
+		let token = (await (await send("/api/connector/github-token", {
+			bearer: box.token,
+			headers: CONNECTOR,
+			body: { repository: "octo-org/score", purpose: "planner", document: channel.id },
+		})).json()).token as string;
+		await runtime.endLaunchCopy(box.id, {
+			kind: "planner",
+			id: `planner:${channel.id}`,
+			documentId: channel.id,
+		});
+		expect(await link.next("refused")).toMatchObject({ code: "access-revoked" });
+		expect(server.attachments.holder(channel.id)).toBeUndefined();
+		expect(await upgrade(server.url, credential)).toBe(401);
+		for (let deadline = Date.now() + 2_000; !revoked.includes(token);) {
+			expect(Date.now()).toBeLessThan(deadline);
+			await Bun.sleep(20);
+		}
+	});
+
+	it("ends a Planner's hold on a machine Chopin takes it from, though it detached and its grace runs on", async () => {
+		let { machine, share, visit, channel, server, runtime } = await dispatchServer({
+			graceMs: 60_000,
+		});
+		let box = await machine("rival", "U_rival", "build-box");
+		await share("rival", box.id);
+		await visit();
+		expect(await box.poll([])).toMatchObject({ kind: "planners" });
+		let link = await box.backend();
+		await link.next("attached");
+		link.send({ type: "detach" });
+		for (let deadline = Date.now() + 2_000; server.attachments.holding(channel.id)?.attached;) {
+			expect(Date.now()).toBeLessThan(deadline);
+			await Bun.sleep(20);
+		}
+		// Held through its grace, which would keep the next machine waiting a minute.
+		expect(server.attachments.holder(channel.id)).toBe("member");
+		await runtime.endLaunchCopy(box.id, {
+			kind: "planner",
+			id: `planner:${channel.id}`,
+			documentId: channel.id,
+		});
 		expect(server.attachments.holder(channel.id)).toBeUndefined();
 	});
 

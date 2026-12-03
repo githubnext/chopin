@@ -1403,6 +1403,21 @@ export class AiCredentials {
 		return ended;
 	}
 
+	/**
+	 * Ends every launch `owner` holds (`run:<id>`) that was handed out on `machineId`, as a run taken
+	 * from that machine does before it may start anywhere again: the same run's launch on the machine
+	 * it went to since is left alone. Rejects when storage can't end one now, which this process
+	 * admits nothing more for meanwhile. Returns how many it ended.
+	 */
+	async endOwnedBy(owner: string, machineId: string): Promise<number> {
+		let owned = await this.#storage.aiPlaceholders.owned(this.#clock());
+		let ending = owned.filter(launch => launch.owner === owner && launch.machineId === machineId);
+		let ended = await Promise.allSettled(ending.map(launch => this.end(launch.launchId)));
+		let refused = ended.find(result => result.status === "rejected");
+		if (refused) throw refused.reason;
+		return ending.length;
+	}
+
 	/** Ends every launch on a machine, as revoking it does. */
 	async machineEnded(machineId: string): Promise<void> {
 		await this.#storage.aiPlaceholders.deleteForMachine(this.#lease(), machineId);

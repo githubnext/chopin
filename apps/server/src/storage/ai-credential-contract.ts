@@ -287,7 +287,7 @@ export function aiCredentialContract(name: string, factory: StorageFactory) {
 		test("finds a launch by its credential's digest, and lists each owned launch once, until they end or expire", async () => {
 			let storage = await openedStorage(factory);
 			try {
-				let { placeholder, launchDigest, channelId, lease } = await launched(storage);
+				let { placeholder, launchDigest, channelId, machineId, lease } = await launched(storage);
 				let first = placeholder({ owner: "run:run-1" });
 				let second = placeholder({ owner: "run:run-1", provider: "anthropic" });
 				let session = placeholder({
@@ -311,15 +311,15 @@ export function aiCredentialContract(name: string, factory: StorageFactory) {
 				expect(await storage.aiPlaceholders.findLaunch(launchDigest, later(900))).toBeUndefined();
 				let owned = await storage.aiPlaceholders.owned(AT);
 				expect(owned.sort((left, right) => left.owner!.localeCompare(right.owner!))).toEqual([
-					{ launchId: first.launchId, owner: "run:run-1", channelId },
-					{ launchId: session.launchId, owner: "session:session-1" },
+					{ launchId: first.launchId, owner: "run:run-1", channelId, machineId },
+					{ launchId: session.launchId, owner: "session:session-1", machineId },
 				]);
 				expect(await storage.aiPlaceholders.owned(later(900))).toEqual([]);
 
 				await storage.aiPlaceholders.deleteLaunch(lease, first.launchId);
 				expect(await storage.aiPlaceholders.findLaunch(launchDigest, AT)).toBeUndefined();
 				expect(await storage.aiPlaceholders.owned(AT)).toEqual([
-					{ launchId: session.launchId, owner: "session:session-1" },
+					{ launchId: session.launchId, owner: "session:session-1", machineId },
 				]);
 			} finally {
 				await storage.close();

@@ -411,6 +411,21 @@ export class PlannerAttachments {
 	}
 
 	/**
+	 * Chopin took the document's Planner from paired machine `machineId`, to run it elsewhere or
+	 * not at all: whatever hold that machine has of it ends now, an attached link refused with
+	 * `message`, and one in its grace period, parked or rebuilt released too, so it never keeps the
+	 * next host waiting.
+	 */
+	endMachine(channelId: string, machineId: string, message: string): Promise<void> {
+		return this.#serialized(channelId, async () => {
+			let hold = this.#holds.get(channelId);
+			if (!hold || hold.machineId !== machineId) return;
+			this.#invalidate(hold, { ok: false, code: "access-revoked", message });
+			await this.#release(hold);
+		});
+	}
+
+	/**
 	 * Whether the document's Planner is attached, disconnected with its work kept, held through a
 	 * grace period, or free, and by whom.
 	 */

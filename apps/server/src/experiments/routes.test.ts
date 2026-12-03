@@ -3025,6 +3025,46 @@ test("a machine Chopin revokes by itself has every GitHub token it was handed re
 	expect(await revokedSoon(revoked, handed)).toEqual([...handed].sort());
 });
 
+test("a run taken from its machine ends its copy there: its GitHub token, AI launch and database login", async () => {
+	let { app, revoked } = fakeApp();
+	let ended: string[] = [];
+	let slots: unknown[] = [];
+	let refuse = false;
+	let { alice, documentId, request, tool, pair, runtime } = await setup(undefined, {
+		app,
+		ai: () =>
+			({
+				endOwnedBy: async (owner: string, machineId: string) =>
+					void ended.push(`${owner} ${machineId}`),
+			}) as never,
+		repositoryStores: {
+			endSlot: async (machineId: string, slot: unknown) => {
+				if (refuse) throw new Error("the database server is out of reach");
+				slots.push([machineId, slot]);
+			},
+		} as never,
+	});
+	let connection = await pair(alice.cookie);
+	let id = crypto.randomUUID();
+	await request(`/api/documents/${documentId}/experiments`, { id, brief: "Measure" }, alice.cookie);
+	await request(`/api/documents/${documentId}/experiments/${id}/run`, {}, alice.cookie);
+	text(await tool(connection.token, "claim_experiment", { id }));
+	let token = (await (await request(
+		"/api/connector/github-token",
+		{ repository: "org/repo", purpose: "run", run: id },
+		undefined,
+		connection.machineToken,
+	)).json()).token as string;
+	await runtime.endLaunchCopy(connection.machine, { kind: "run", id, documentId });
+	expect(await revokedSoon(revoked, [token])).toEqual([token]);
+	expect(ended).toEqual([`run:${id} ${connection.machine}`]);
+	expect(slots).toEqual([[connection.machine, { kind: "run", documentId, runId: id }]]);
+	// What storage can't end now fails the step, so its caller admits the run nowhere yet.
+	refuse = true;
+	await expect(runtime.endLaunchCopy(connection.machine, { kind: "run", id, documentId }))
+		.rejects.toThrow("out of reach");
+});
+
 test("a build's GitHub tokens are revoked at GitHub once it ends, and kept while it runs", async () => {
 	let { app, revoked } = fakeApp();
 	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();

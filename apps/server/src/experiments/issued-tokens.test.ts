@@ -35,6 +35,15 @@ test("a run's end revokes at GitHub every token issued for it, and nothing else"
 	expect(revoked).toHaveLength(2);
 });
 
+test("a run taken from a machine has the tokens issued to it there revoked, and none it got on another since", async () => {
+	let { tokens, revoked } = registry();
+	tokens.add({ token: "ghs_old", expiresAt: hour(), machineId: "M_1", run: "A" });
+	tokens.add({ token: "ghs_new", expiresAt: hour(), machineId: "M_2", run: "A" });
+	tokens.endedOn("A", "M_1");
+	await Bun.sleep(10);
+	expect(revoked).toEqual(["ghs_old"]);
+});
+
 test("a revoked machine's tokens are all revoked, its Planner's too", async () => {
 	let { tokens, revoked } = registry();
 	tokens.add({ token: "ghs_run", expiresAt: hour(), machineId: "M_1", run: "A" });
