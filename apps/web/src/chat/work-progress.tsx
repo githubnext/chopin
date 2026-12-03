@@ -2,16 +2,10 @@ import { useSyncExternalStore } from "react";
 import { DecisionIcon } from "@chopin/icons";
 
 import { AgentHandoff } from "@/components/assistant-ui/elements/agent-handoff";
-import {
-	summarize,
-	toolGlyph,
-	waitingCards,
-	waitingPrompts,
-	waitingText,
-	workPhase,
-} from "./model";
+import { summarize, toolGlyph, waitingCards, waitingPrompts, waitingText } from "./model";
 import { AppAttachment, SpeakerTag } from "./speaker";
 import { plannerResearchHandoff, toolSpeaker, toolState } from "./speakers";
+import { useRunningDrawn } from "./steady-work";
 import { TOOL_ICONS, WorkSummary } from "./work-summary";
 import {
 	Trace,
@@ -28,6 +22,7 @@ import {
 import { cardStatus } from "@chopin/dialect";
 import type { Questionnaire } from "@chopin/dialect";
 import type { Chat } from "@chopin/protocol";
+import type { WorkPhase } from "./model";
 import type { TranscriptDecisions } from "./transcript";
 import type { QuestionnaireStore } from "@chopin/editor";
 
@@ -49,21 +44,23 @@ function ToolCall(
 ) {
 	let hasDetails = tool.args !== undefined || tool.result !== undefined || tool.error !== undefined;
 	let { detail, status, toolStatus } = toolState(tool, { active, disconnected });
+	// A quick call is drawn straight as what it came to, so a burst of them never flashes a scribble.
+	let running = useRunningDrawn(status === "Running");
 	let glyph = toolGlyph(tool.name);
 	let Icon = TOOL_ICONS[glyph];
 	// A tool speaks in its line as an app does in its row: its name, then the tag that says it is one.
 	let line = (
 		<TraceLine
-			status={status === "Running"
+			status={running
 				? "running"
 				: status === "Failed"
 				? "error"
-				: tool.status === "running"
+				: tool.status === "running" && status !== "Running"
 				? "pending"
 				: undefined}
 		>
 			<TraceIcon>
-				{status === "Running" && glyph !== "ask" ? <TraceScribble /> : <Icon size={16} />}
+				{running && glyph !== "ask" ? <TraceScribble /> : <Icon size={16} />}
 			</TraceIcon>
 			<TraceTitle wrap>{toolSpeaker(tool).name}</TraceTitle>
 			<SpeakerTag kind="tool" />
@@ -109,13 +106,18 @@ function ToolCall(
 	);
 }
 
+/**
+ * `phase` is what the active turn's row says, as `useSteadyWork` settled it: the row draws it and
+ * its scribble, or the decision it waits on, and works none of it out from `tools` itself. Its
+ * words fade in only when they were said just now (`fresh`), not when the row is drawn again.
+ */
 export function WorkProgress(
-	{ active, decisions, disconnected = false, responseSeen, streaming, tools }: {
+	{ active, decisions, disconnected = false, fresh = false, phase, tools }: {
 		active: boolean;
 		decisions?: TranscriptDecisions;
 		disconnected?: boolean;
-		responseSeen: boolean;
-		streaming: boolean;
+		fresh?: boolean;
+		phase?: WorkPhase;
 		tools: Chat.Activity[];
 	},
 ) {
@@ -124,7 +126,7 @@ export function WorkProgress(
 		decisions?.questions.snapshot ?? emptyQuestions,
 		decisions?.questions.snapshot ?? emptyQuestions,
 	);
-	let prompts = active ? waitingPrompts(tools) : undefined;
+	let prompts = active && phase === "Waiting for an answer" ? waitingPrompts(tools) : undefined;
 	let waiting = prompts === undefined ? undefined : waitingCards(
 		prompts,
 		values.map(({ id, value }) => ({
@@ -135,7 +137,6 @@ export function WorkProgress(
 	);
 	let first = waiting?.ids[0];
 	let summary = summarize(tools, active || disconnected);
-	let phase = workPhase(tools, streaming, active, responseSeen);
 	let handoff = plannerResearchHandoff(tools);
 	if (!active && !disconnected && !tools.length) return null;
 
@@ -155,7 +156,7 @@ export function WorkProgress(
 							<TraceScribble />
 						</TraceIcon>
 					)}
-				<TraceTitle enter key={headline}>{headline}</TraceTitle>
+				<TraceTitle enter={!active || fresh} key={headline}>{headline}</TraceTitle>
 				{count && <TraceDescription>{count}</TraceDescription>}
 			</TraceLine>
 		)
