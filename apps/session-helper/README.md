@@ -49,7 +49,9 @@ SYSTEM. The connector starts one, as the person, for each launch that reads the 
 with Windows' Projected File System, the counterpart of the read-only share a Linux launch reads
 the checkout through:
 
-- the launch reads the checkout live: an edit, a new file or a deletion shows on its next read;
+- the launch reads the checkout live: an edit, a new file, a deletion, a file replaced by a rename
+  over it (an editor's atomic save), or a folder renamed or removed shows on its next read, even an
+  edit that keeps a file's size and last write time;
 - the launch can't write there, because its account may only read that folder;
 - the checkout's own access never changes;
 - it shows only what resolves inside the checkout: a link that leads elsewhere isn't shown, and
@@ -68,6 +70,11 @@ on.
 cargo test
 cargo build --release
 ```
+
+The projection's tests (`tests/projection.rs`) project folders on the machine they run on, so they
+need the Projected File System feature on there too:
+`Enable-WindowsOptionalFeature -Online -FeatureName Client-ProjFS -NoRestart`, as an
+administrator.
 
 CI builds and tests it on Windows with the pinned toolchain, and checks its dependencies with
 `cargo deny`.

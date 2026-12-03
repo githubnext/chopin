@@ -3,7 +3,7 @@
 //! file it opened is inside the checkout; what it answers comes from that same open file, so a link
 //! changed meanwhile can't lead it outside.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::Read;
@@ -16,9 +16,10 @@ use std::sync::{Mutex, OnceLock};
 use windows::core::{GUID, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, E_OUTOFMEMORY, HANDLE, S_OK};
 use windows::Win32::Storage::FileSystem::{
-	CreateFileW, GetFinalPathNameByHandleW, ReadDirectoryChangesW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED,
-	FILE_ACTION_REMOVED, FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME, FILE_FLAG_BACKUP_SEMANTICS,
-	FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+	CreateFileW, FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+	ReadDirectoryChangesW, BY_HANDLE_FILE_INFORMATION, FILE_ACTION_ADDED, FILE_ACTION_RENAMED_NEW_NAME,
+	FILE_ATTRIBUTE_DIRECTORY, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED,
+	FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
 	FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE,
 	FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
@@ -36,9 +37,12 @@ struct Provider {
 	/// The checkout, with every link in its own path followed.
 	source: PathBuf,
 	enums: Mutex<HashMap<u128, Enumeration>>,
-	/// For a checkout path, the projected paths whose content came from it through a link: a change
-	/// to it is one to them too, though Windows reports it for that path only.
-	aliases: Mutex<HashMap<Vec<u16>, HashSet<Vec<u16>>>>,
+	/// Every path given a placeholder, by its name folded: what a change to a folder, or a rescan,
+	/// brings in line with the checkout.
+	known: Mutex<BTreeMap<String, Vec<u16>>>,
+	/// For a checkout path (folded), the projected paths whose content came from it through a link: a
+	/// change to it is one to them too, though Windows reports it for that path only.
+	aliases: Mutex<BTreeMap<String, HashSet<Vec<u16>>>>,
 	context: OnceLock<usize>,
 }
 
@@ -99,10 +103,17 @@ fn open_inside(relative: &Path) -> Option<(File, Vec<u16>)> {
 	inside(source, &opened).then_some((file, within))
 }
 
-/// Notes that `name`'s content comes from `from`, another path of the checkout, when it does.
-fn note_alias(name: &[u16], from: Vec<u16>) {
-	if from != name {
-		provider().aliases.lock().unwrap().entry(from).or_default().insert(name.to_vec());
+/// A path as Windows compares names: without case.
+fn fold(name: &[u16]) -> String {
+	String::from_utf16_lossy(name).to_lowercase()
+}
+
+/// Notes that `name` is projected, with its content from `from` in the checkout, which a link may
+/// make another path.
+fn note(name: &[u16], from: &[u16]) {
+	provider().known.lock().unwrap().insert(fold(name), name.to_vec());
+	if fold(from) != fold(name) {
+		provider().aliases.lock().unwrap().entry(fold(from)).or_default().insert(name.to_vec());
 	}
 }
 
@@ -185,22 +196,51 @@ unsafe extern "system" fn get_enum(
 	S_OK
 }
 
-/// A placeholder names its content by the source's last write and size, so an update with other
-/// content is one ProjFS acts on (it compares this id, not the file's times).
-fn placeholder(meta: &std::fs::Metadata) -> PRJ_PLACEHOLDER_INFO {
+/// The placeholder of an open file. It names its content by which file it is (its volume and
+/// index), when its data and its attributes last changed, and its size, since ProjFS refreshes a
+/// placeholder only when that id differs, never by its times: a file replaced by another, or edited
+/// keeping its size and last write time, is still refreshed.
+fn placeholder(file: &File) -> Option<PRJ_PLACEHOLDER_INFO> {
+	let handle = HANDLE(file.as_raw_handle());
+	let mut times = FILE_BASIC_INFO::default();
+	let mut which = BY_HANDLE_FILE_INFORMATION::default();
+	unsafe {
+		GetFileInformationByHandleEx(
+			handle,
+			FileBasicInfo,
+			(&mut times as *mut FILE_BASIC_INFO).cast(),
+			size_of::<FILE_BASIC_INFO>() as u32,
+		)
+		.ok()?;
+		GetFileInformationByHandle(handle, &mut which).ok()?;
+	}
+	let directory = times.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+	let size = if directory { 0 } else { (u64::from(which.nFileSizeHigh) << 32) | u64::from(which.nFileSizeLow) };
+	let index = (u64::from(which.nFileIndexHigh) << 32) | u64::from(which.nFileIndexLow);
 	let mut info: PRJ_PLACEHOLDER_INFO = unsafe { std::mem::zeroed() };
-	info.FileBasicInfo = basic(meta);
-	info.VersionInfo.ContentID[..8].copy_from_slice(&meta.last_write_time().to_le_bytes());
-	info.VersionInfo.ContentID[8..16].copy_from_slice(&meta.len().to_le_bytes());
-	info
+	info.FileBasicInfo = PRJ_FILE_BASIC_INFO {
+		IsDirectory: directory,
+		FileSize: size as i64,
+		CreationTime: times.CreationTime,
+		LastAccessTime: times.LastAccessTime,
+		LastWriteTime: times.LastWriteTime,
+		ChangeTime: times.ChangeTime,
+		FileAttributes: times.FileAttributes,
+	};
+	let id = &mut info.VersionInfo.ContentID;
+	id[..8].copy_from_slice(&times.LastWriteTime.to_le_bytes());
+	id[8..16].copy_from_slice(&times.ChangeTime.to_le_bytes());
+	id[16..24].copy_from_slice(&size.to_le_bytes());
+	id[24..28].copy_from_slice(&which.dwVolumeSerialNumber.to_le_bytes());
+	id[28..36].copy_from_slice(&index.to_le_bytes());
+	Some(info)
 }
 
 unsafe extern "system" fn get_placeholder(data: *const PRJ_CALLBACK_DATA) -> HRESULT {
 	let data = &*data;
 	let Some((file, from)) = open_inside(&relative(data.FilePathName)) else { return not_found() };
-	let Ok(meta) = file.metadata() else { return not_found() };
-	note_alias(&name_of(data.FilePathName), from);
-	let info = placeholder(&meta);
+	let Some(info) = placeholder(&file) else { return not_found() };
+	note(&name_of(data.FilePathName), &from);
 	match PrjWritePlaceholderInfo(
 		data.NamespaceVirtualizationContext,
 		data.FilePathName,
@@ -215,7 +255,7 @@ unsafe extern "system" fn get_placeholder(data: *const PRJ_CALLBACK_DATA) -> HRE
 unsafe extern "system" fn get_data(data: *const PRJ_CALLBACK_DATA, offset: u64, length: u32) -> HRESULT {
 	let data = &*data;
 	let Some((mut file, from)) = open_inside(&relative(data.FilePathName)) else { return not_found() };
-	note_alias(&name_of(data.FilePathName), from);
+	note(&name_of(data.FilePathName), &from);
 	use std::io::{Seek, SeekFrom};
 	if file.seek(SeekFrom::Start(offset)).is_err() {
 		return not_found();
@@ -251,19 +291,17 @@ fn update_flags() -> PRJ_UPDATE_TYPES {
 }
 
 /// Brings one projected path in line with the checkout: updated if it changed, gone if it went.
-fn refresh(context: PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT, relative_name: &[u16]) {
-	let mut name: Vec<u16> = relative_name.to_vec();
-	name.push(0);
-	let found =
-		open_inside(&PathBuf::from(OsString::from_wide(relative_name))).and_then(|(file, _)| file.metadata().ok());
+fn refresh(context: PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT, name: &[u16]) {
+	let mut terminated: Vec<u16> = name.to_vec();
+	terminated.push(0);
+	let found = open_inside(&PathBuf::from(OsString::from_wide(name))).and_then(|(file, _)| placeholder(&file));
 	let mut cause = PRJ_UPDATE_FAILURE_CAUSES(0);
 	unsafe {
 		match found {
-			Some(meta) if !meta.is_dir() => {
-				let info = placeholder(&meta);
+			Some(info) if !info.FileBasicInfo.IsDirectory => {
 				let _ = PrjUpdateFileIfNeeded(
 					context,
-					PCWSTR(name.as_ptr()),
+					PCWSTR(terminated.as_ptr()),
 					&info,
 					size_of::<PRJ_PLACEHOLDER_INFO>() as u32,
 					Some(update_flags()),
@@ -272,29 +310,61 @@ fn refresh(context: PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT, relative_name: &[u16])
 			}
 			Some(_) => {}
 			None => {
-				let _ = PrjDeleteFile(context, PCWSTR(name.as_ptr()), Some(update_flags()), Some(&mut cause));
+				if PrjDeleteFile(context, PCWSTR(terminated.as_ptr()), Some(update_flags()), Some(&mut cause)).is_ok() {
+					provider().known.lock().unwrap().remove(&fold(name));
+				}
 			}
 		}
 	}
 }
 
-/// Every file of `root` that is on disk (projected so far), relative to it: what a full rescan
-/// checks against the checkout. The provider's own reads of its root aren't projected.
-fn on_disk(root: &Path, under_root: &Path, found: &mut Vec<Vec<u16>>) {
-	let Ok(entries) = std::fs::read_dir(root.join(under_root)) else { return };
-	for entry in entries.flatten() {
-		let rel = under_root.join(entry.file_name());
-		if entry.file_type().is_ok_and(|t| t.is_dir()) {
-			on_disk(root, &rel, found);
-		}
-		found.push(rel.as_os_str().encode_wide().collect());
+/// The values of `map` whose keys are `key` or under it, deepest first.
+fn under_key<T: Clone>(map: &BTreeMap<String, T>, key: &str) -> Vec<T> {
+	let folder = format!("{key}\\");
+	let mut found: Vec<T> =
+		map.range(folder.clone()..).take_while(|(k, _)| k.starts_with(&folder)).map(|(_, v)| v.clone()).collect();
+	// A folder's key starts each of its children's, so it sorts before them: reversed, it comes after.
+	found.reverse();
+	found.extend(map.get(key).cloned());
+	found
+}
+
+/// Brings `name` in line with the checkout, with everything projected under it, deepest first so a
+/// folder that went goes after what it held, and everything projected through a link to any of
+/// them. A file replaced by a rename over it, or a folder renamed or removed, is one Windows reports
+/// for that name alone.
+fn refresh_tree(context: PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT, name: &[u16]) {
+	let key = fold(name);
+	let mut paths = under_key(&provider().known.lock().unwrap(), &key);
+	if paths.last().is_none_or(|last| fold(last) != key) {
+		paths.push(name.to_vec());
+	}
+	for linked in under_key(&provider().aliases.lock().unwrap(), &key) {
+		paths.extend(linked);
+	}
+	for path in paths {
+		refresh(context, &path);
 	}
 }
 
-/// Keeps what was projected fresh: a changed file is turned back into a placeholder, so the next
-/// read asks again; a removed one goes; a new one is found by the next enumeration. When Windows
-/// drops changes (its buffer overflowed), everything projected so far is checked again.
-fn watch(root: PathBuf) {
+/// Brings everything projected so far in line with the checkout, deepest first.
+fn refresh_all(context: PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT) -> usize {
+	let mut paths: Vec<Vec<u16>> = provider().known.lock().unwrap().values().rev().cloned().collect();
+	for linked in provider().aliases.lock().unwrap().values() {
+		paths.extend(linked.iter().cloned());
+	}
+	for path in &paths {
+		refresh(context, path);
+	}
+	paths.len()
+}
+
+/// Keeps what was projected fresh: for each name Windows reports changed in the checkout, however it
+/// changed, what was projected of it, under it and through links to it is brought in line (a changed
+/// file is a placeholder again, so the next read asks again; one that went goes), and a new name is
+/// found by the next enumeration. When Windows drops changes (its buffer overflowed), everything
+/// projected so far is checked again.
+fn watch() {
 	let Some(context) = provider().context.get().map(|c| PRJ_NAMESPACE_VIRTUALIZATION_CONTEXT(*c as _)) else { return };
 	let source = provider().source.clone();
 	let Ok(dir) = (unsafe {
@@ -322,6 +392,7 @@ fn watch(root: PathBuf) {
 				true,
 				FILE_NOTIFY_CHANGE_FILE_NAME
 					| FILE_NOTIFY_CHANGE_DIR_NAME
+					| FILE_NOTIFY_CHANGE_ATTRIBUTES
 					| FILE_NOTIFY_CHANGE_LAST_WRITE
 					| FILE_NOTIFY_CHANGE_SIZE,
 				Some(&mut returned),
@@ -334,15 +405,10 @@ fn watch(root: PathBuf) {
 		}
 		if returned == 0 {
 			let started = std::time::Instant::now();
-			let mut projected = Vec::new();
-			on_disk(&root, Path::new(""), &mut projected);
-			for name in &projected {
-				refresh(context, name);
-			}
 			let _ = unsafe { PrjClearNegativePathCache(context, None) };
+			let checked = refresh_all(context);
 			eprintln!(
-				"Windows dropped some of the checkout's changes, so all {} projected paths were checked again ({} ms).",
-				projected.len(),
+				"Windows dropped some of the checkout's changes, so all {checked} projected paths were checked again ({} ms).",
 				started.elapsed().as_millis()
 			);
 			continue;
@@ -351,19 +417,10 @@ fn watch(root: PathBuf) {
 		loop {
 			let info = unsafe { &*(buffer.as_ptr().add(offset) as *const FILE_NOTIFY_INFORMATION) };
 			let name = unsafe { std::slice::from_raw_parts(info.FileName.as_ptr(), info.FileNameLength as usize / 2) };
-			match info.Action {
-				a if a == FILE_ACTION_ADDED || a == FILE_ACTION_RENAMED_NEW_NAME => {
-					let _ = unsafe { PrjClearNegativePathCache(context, None) };
-				}
-				a if a == FILE_ACTION_MODIFIED || a == FILE_ACTION_REMOVED || a == FILE_ACTION_RENAMED_OLD_NAME => {
-					refresh(context, name);
-					let aliases = provider().aliases.lock().unwrap().get(name).cloned().unwrap_or_default();
-					for alias in aliases {
-						refresh(context, &alias);
-					}
-				}
-				_ => {}
+			if info.Action == FILE_ACTION_ADDED || info.Action == FILE_ACTION_RENAMED_NEW_NAME {
+				let _ = unsafe { PrjClearNegativePathCache(context, None) };
 			}
+			refresh_tree(context, name);
 			if info.NextEntryOffset == 0 {
 				break;
 			}
@@ -382,7 +439,13 @@ pub fn serve(checkout: &Path, root: &Path) -> Result<(), String> {
 	// A root marked before keeps its instance; marking it again fails, which is fine.
 	let _ = unsafe { PrjMarkDirectoryAsPlaceholder(PCWSTR(root_w.as_ptr()), PCWSTR::null(), None, &instance) };
 	if PROVIDER
-		.set(Provider { source, enums: Mutex::default(), aliases: Mutex::default(), context: OnceLock::new() })
+		.set(Provider {
+			source,
+			enums: Mutex::default(),
+			known: Mutex::default(),
+			aliases: Mutex::default(),
+			context: OnceLock::new(),
+		})
 		.is_err()
 	{
 		return Err("The projection started twice.".into());
@@ -402,8 +465,7 @@ pub fn serve(checkout: &Path, root: &Path) -> Result<(), String> {
 	})?;
 	let _ = provider().context.set(context.0 as usize);
 	println!("projecting");
-	let watched = root.to_path_buf();
-	std::thread::spawn(move || watch(watched));
+	std::thread::spawn(watch);
 	let mut rest = Vec::new();
 	let _ = std::io::stdin().read_to_end(&mut rest);
 	unsafe { PrjStopVirtualizing(context) };
