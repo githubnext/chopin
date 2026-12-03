@@ -43,22 +43,27 @@ Everything else Chopin does on Windows runs unelevated, as the signed-in owner.
   endpoint deny ACEs and its HNS namespace have been undone cleanly.
 - `install <owner SID>` refuses to install from any executable or ancestor directory writable by
   non-administrators up to the volume root (it expects an admin-only path such as
-  `C:\Program Files\Chopin`), configures SCM restart recovery for both crashes and non-zero exits,
-  and updates and restarts an existing installation. `uninstall` sends an admin-only stop-if-idle
-  service control that checks under the helper's state lock for any live session — refusing without
-  stopping if any launch is still signed in, or latching stopping (refusing new attaches and joins
-  until the process exits) and waiting for `SERVICE_STOPPED` (with watcher threads joined) if idle —
-  then enables `SeDebugPrivilege`, undoes every remaining recorded session, endpoint deny ACE, and
-  HNS namespace with a bounded deletion timeout, deletes all recorded `chopin-*` local groups, and
+  `C:\Program Files\Chopin`), locks down the service object with a protected DACL granting control
+  and stop rights (including `SERVICE_USER_DEFINED_CONTROL` / control 128) only to SYSTEM and
+  Administrators while keeping read-only status/config queries for unprivileged users, configures
+  SCM restart recovery for both crashes and non-zero exits, and updates and restarts an existing
+  installation. `uninstall` sends the admin-only stop-if-idle service control (control 128) that
+  checks under the helper's state lock for any live session — refusing without stopping if any
+  launch is still signed in, or latching stopping (refusing new attaches and joins until the process
+  exits) and waiting for a clean `SERVICE_STOPPED` exit (with watcher threads joined) if idle — then
+  enables `SeDebugPrivilege`, undoes every remaining recorded session, endpoint deny ACE, and HNS
+  namespace with a bounded deletion timeout, deletes all recorded `chopin-*` local groups, and
   deletes the service and registry state only once every undo succeeds (restarting the service for
   retry if any undo times out).
 
 ## Threats it is built against
 
 - **An agent in a session** can't reach the pipe (its DACL), the host's compartment (it has no
-  route there), or the proxy except through the relay, which adds the launch's secret itself. Opening
-  many idle connections hits the relay's per-launch and process-wide connection caps and idle
-  timeout without spawning per-connection threads or exhausting handles.
+  route there), or the proxy except through the relay, which adds the launch's secret itself. Nor
+  can it stop or send user-defined controls to the service (the service object's protected DACL
+  grants control rights only to SYSTEM and Administrators, protecting service availability against
+  unprivileged DoS). Opening many idle connections hits the relay's per-launch and process-wide
+  connection caps and idle timeout without spawning per-connection threads or exhausting handles.
 - **Another local user** can't open the pipe, can't hijack the binary (the install path must be
   admin-only), and can't get a relay pointed at a port they took over (even via `SO_REUSEADDR`),
   since every listener on the proxy port is verified to belong to the owner on each connection. Nor
