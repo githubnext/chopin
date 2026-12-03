@@ -2941,7 +2941,7 @@ describe("choosing a teammate's shared machine for a document", () => {
 
 	it("runs no teammate's work on a shared machine whose chopin can't run it apart from its owner's, or that drains", async () => {
 		let dispatch = await dispatchServer();
-		let { machine, choose, send, channel, runtime } = dispatch;
+		let { machine, choose, send, channel, runtime, listing } = dispatch;
 		let run = async () => {
 			let id = crypto.randomUUID();
 			await send(`/api/documents/${channel.id}/experiments`, {
@@ -2955,11 +2955,13 @@ describe("choosing a teammate's shared machine for a document", () => {
 			return { id, started };
 		};
 		// Its chopin is from before guest launches: it would hand the teammate the owner's checkout.
-		let older = await machine("guest", "U_guest", "build-box", {
+		let older = await machine("rival", "U_rival", "build-box", {
 			bare: true,
 			shared: true,
 			headers: { [CONNECTOR_GUESTS_HEADER]: "0" },
 		});
+		// Its owner is told teammates' work won't run there until they update it.
+		expect((await listing("rival")).find(value => value.id === older.id)?.guestsUpdate).toBe(true);
 		let picked = await choose("member", older.id);
 		expect(picked.choice).toBe(older.id);
 		expect(picked.planner).toEqual({ state: "none", login: null, machine: null });

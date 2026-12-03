@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import {
 	finishingWords,
 	groupMachines,
+	GUESTS_UPDATE,
 	MachineDetail,
 	machineMatches,
 	machineState,
@@ -86,6 +87,16 @@ test("machines group by kind, Local then Cloud, leaving out an empty group", () 
 		.toEqual([["local", ["a", "c"]], ["cloud", ["b"]]]);
 	expect(groupMachines([box]).map(group => group.kind)).toEqual(["cloud"]);
 	expect(groupMachines([])).toEqual([]);
+});
+
+test("a shared machine whose chopin can't run teammates' work apart tells its owner to update it", () => {
+	let older = { ...base, connected: true, version: "0.1.5", shared: true, guestsUpdate: true };
+	let page = detail("m1", [older], []);
+	expect(page.replaceAll("&#x27;", "'")).toContain(GUESTS_UPDATE);
+	expect(actions(page)).toContain("Copy update command");
+	// A current one says nothing of it.
+	expect(detail("m1", [{ ...older, guestsUpdate: false }], []).replaceAll("&#x27;", "'"))
+		.not.toContain(GUESTS_UPDATE);
 });
 
 test("a machine that stopped being shared says how many teammate documents it is finishing", () => {

@@ -2840,6 +2840,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					],
 					autoRun: machine.autoRun,
 					shared: !!machine.shared,
+					// Shared, but its chopin is from before guest launches: teammates' work won't run
+					// there until its owner updates it.
+					...(machine.shared && connections.machine(machine.id).length
+							&& !connections.machine(machine.id).some(value => value.about?.guests)
+						? { guestsUpdate: true }
+						: {}),
 					// Teammates' documents it still runs the Planner of until their work finishes.
 					finishing: finishing.get(machine.id)?.documents.size ?? 0,
 					createdAt: machine.createdAt.getTime(),
