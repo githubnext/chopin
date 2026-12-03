@@ -15,6 +15,8 @@ import { notAttachedMessage } from "../harness/remote/attachments";
 import { deterministicChannelId, isChannelId } from "../channels/id";
 import { documentSlug } from "../channels/slug";
 import { claimsMcpToken } from "../experiments/mcp-token";
+import { checkedNeeds } from "../experiments/needs";
+import { ExperimentError } from "@chopin/experiment";
 import { GitHubError } from "../github/client";
 import * as Plan from "../plan/service";
 import * as Questions from "../questions/service";
@@ -65,6 +67,7 @@ import type {
 	McpOptions,
 	RecordPlanSourceInput,
 	RenameDocumentInput,
+	SetDocumentNeedsInput,
 	SetPlanStateInput,
 } from "../mcp";
 import type { CreateDocumentInput } from "./create";
@@ -128,6 +131,8 @@ export type HostedCallbacks = {
 	isChannelDeleting?: (channelId: string) => boolean;
 	serializeDocument?: <T>(channelId: string, action: () => Promise<T>) => Promise<T>;
 	onChannelRenamed?: (channel: ChannelRecord) => void;
+	/** `set_document_needs` changed what a document needs of a machine. */
+	onNeedsChanged?: (channel: ChannelRecord) => void;
 	/** `create_document` created a document. */
 	onChannelCreated?: (channel: ChannelRecord) => void;
 	onDocumentPersisted?: (target: Plan.DocumentTarget) => void;
@@ -1545,6 +1550,24 @@ export function hosted(
 								}
 								return { kind: "recorded" as const, source };
 							}));
+					},
+				},
+				documentNeeds: {
+					// A Planner's launch token reaches only its own document (`locateDocument`).
+					async set(caller: HostedCaller, input: SetDocumentNeedsInput) {
+						let needs;
+						try {
+							needs = checkedNeeds(input.needs);
+						} catch (error) {
+							if (!(error instanceof ExperimentError)) throw error;
+							return { kind: "invalid-needs" as const, message: error.message };
+						}
+						let access = await writableChannel(caller, input.id);
+						if (access.kind !== "allowed") return access;
+						if (access.channel.archivedAt) return { kind: "archived" as const };
+						let saved = await auth.storage.channels.setNeeds({ id: access.channel.id, needs });
+						if (saved.changed) callbacks.onNeedsChanged?.(saved.channel);
+						return { kind: "set" as const, needs: saved.channel.needs ?? [] };
 					},
 				},
 				planStates: {

@@ -202,16 +202,17 @@ async function setupBuildFixture(options: {
 	let mcp = handler(
 		hosted(auth, { lease: () => opened.lease }, {
 			startBuild: input => starter.startPlanBuild(input),
-			// A launch's MCP token: the Planner's own agent, for alice's machine.
+			// A launch's MCP token: the Planner's own agent, for alice's machine, or one of another
+			// document's launches, which reaches none of this one.
 			launchCaller: async token =>
-				token === "chopin_mcp_planner"
+				token === "chopin_mcp_planner" || token === "chopin_mcp_elsewhere"
 					? {
 						oauthToken: "alice",
 						user: await github.user("alice"),
 						launch: {
 							repository: (owner, name) => github.repository("alice", owner, name),
 							hasCommit: async () => true,
-							allows: () => true,
+							allows: () => token === "chopin_mcp_planner",
 						},
 					}
 					: undefined,
@@ -797,5 +798,29 @@ describe("MCP build_plan and shared build starter", () => {
 		let pullOnly = await ctx.call({ id: ctx.channel.id });
 		expect(pullOnly.result?.isError).toBe(true);
 		expect(pullOnly.result?.structuredContent).toMatchObject({ code: "repository-forbidden" });
+	});
+});
+
+describe("MCP set_document_needs", () => {
+	it("sets what a document needs of a machine, for a member or its own Planner, and refuses others", async () => {
+		let { tool, channel, storage } = await setupBuildFixture();
+		let set = (needs: unknown, token?: string) =>
+			tool("set_document_needs", { id: channel.id, needs }, token);
+		expect((await set(["tool:verus", "os:windows", "tool:verus"])).result?.structuredContent)
+			.toEqual({ needs: ["tool:verus", "os:windows"] });
+		expect((await storage.channels.get(channel.id))?.needs).toEqual(["tool:verus", "os:windows"]);
+		// Its own Planner's launch token, which reaches only its own document.
+		expect((await set([], "chopin_mcp_planner")).result?.structuredContent).toEqual({ needs: [] });
+		expect((await set(["os:linux"], "chopin_mcp_elsewhere")).result).toMatchObject({
+			isError: true,
+			structuredContent: { code: "document-unavailable" },
+		});
+		expect((await storage.channels.get(channel.id))?.needs ?? []).toEqual([]);
+		// Only capability labels.
+		expect((await set(["Verus"])).result).toMatchObject({
+			isError: true,
+			structuredContent: { code: "invalid-needs", message: expect.stringContaining("os:windows") },
+		});
+		expect((await set("os:linux")).error?.code).toBe(-32602);
 	});
 });
