@@ -283,6 +283,56 @@ const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "
 const FILETIME_EPOCH_MS = 11644473600000n;
 
 /**
+ * Reads a Windows process's creation FILETIME UTC ticks: fast `Get-Process` first, falling back to
+ * `NtQuerySystemInformation(SystemProcessInformation)` when a standard user cannot open an
+ * elevated or SYSTEM process that reused a dead lock's PID. Holds no double quote so `-Command`
+ * passes through `powershell.exe`'s command line unchanged.
+ */
+const WINDOWS_PROCESS_START_CS = Buffer.from(
+	`using System;
+using System.Runtime.InteropServices;
+public static class ChopinProcStart {
+	[DllImport("ntdll.dll")]
+	static extern int NtQuerySystemInformation(int infoClass, IntPtr buf, int len, out int retLen);
+	public static string CreateTime(int targetPid) {
+		if (IntPtr.Size != 8) return "";
+		int size = 256 * 1024;
+		for (int attempt = 0; attempt < 8; attempt++) {
+			IntPtr buf = Marshal.AllocHGlobal(size);
+			try {
+				int retLen;
+				int status = NtQuerySystemInformation(5, buf, size, out retLen);
+				if (status == unchecked((int)0xC0000004)) {
+					size = Math.Max(retLen + 65536, size * 2);
+					continue;
+				}
+				if (status != 0) return "";
+				long offset = 0;
+				while (true) {
+					IntPtr cur = new IntPtr(buf.ToInt64() + offset);
+					int next = Marshal.ReadInt32(cur, 0);
+					long pid = Marshal.ReadIntPtr(cur, 80).ToInt64();
+					if (pid == targetPid) {
+						long createTime = Marshal.ReadInt64(cur, 32);
+						return createTime > 0 ? createTime.ToString() : "";
+					}
+					if (next == 0) break;
+					offset += next;
+				}
+				return "";
+			} finally { Marshal.FreeHGlobal(buf); }
+		}
+		return "";
+	}
+}`,
+	"utf8",
+).toString("base64");
+
+function windowsProcessStartScript(pid: number) {
+	return `try { (Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToFileTimeUtc() } catch { try { Add-Type -TypeDefinition ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${WINDOWS_PROCESS_START_CS}'))) -ErrorAction Stop; $t = [ChopinProcStart]::CreateTime(${pid}); if ($t) { $t } elseif ([IntPtr]::Size -ne 8) { $c = Get-CimInstance Win32_Process -Filter ('ProcessId=' + ${pid}) -ErrorAction Stop; if ($c.CreationDate) { $c.CreationDate.ToFileTimeUtc() } } } catch {} }`;
+}
+
+/**
  * How this machine reads a process's start: on Linux field 22 of /proc/<pid>/stat, in clock
  * ticks since boot; on macOS `ps -o lstart=` in the C locale and UTC, so the service and a
  * terminal read it the same; on Windows the process's creation time. Commands go through `run`.
@@ -332,14 +382,15 @@ export function processStart(
 	}
 	if (platform === "win32") {
 		return async pid => {
-			let root = process.env.SystemRoot ?? "C:\\Windows";
+			if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
+			let root = process.env.SystemRoot || process.env.SYSTEMROOT || "C:\\Windows";
 			let shown = await run(
 				win32.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
 				[
 					"-NoProfile",
 					"-NonInteractive",
 					"-Command",
-					`try { (Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToFileTimeUtc() } catch {}`,
+					windowsProcessStartScript(pid),
 				],
 			);
 			let id = shown.code === 0 ? shown.stdout.trim() : "";
