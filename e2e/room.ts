@@ -61,6 +61,18 @@ export async function authenticate(
 	return callback.headers.get("location")!;
 }
 
+/**
+ * Let go of every route set on a context and its pages before they close. A handler still waiting on
+ * the network then, for a chunk the page asked for as the test ended (the dialogs the sidebar warms
+ * 1.5 s after it mounts, through a test's route of every script), had its fetch cut off by the close
+ * and failed outside any test, which failed the run. Playwright drops those errors once the routes
+ * are let go of this way; what each test checked is untouched.
+ */
+async function letGo(context: BrowserContext): Promise<void> {
+	await Promise.all(context.pages().map(page => page.unrouteAll({ behavior: "ignoreErrors" })));
+	await context.unrouteAll({ behavior: "ignoreErrors" });
+}
+
 /** Open a room in a context that needs setup before navigation. */
 export async function openIsolatedRoom(
 	browser: Browser,
@@ -77,7 +89,14 @@ export async function openIsolatedRoom(
 		await authenticate(page, handle, baseURL);
 		await page.goto(testChannelPath(room));
 		await ready(page);
-		return { close: () => context.close(), context, page };
+		return {
+			close: async () => {
+				await letGo(context);
+				await context.close();
+			},
+			context,
+			page,
+		};
 	} catch (error) {
 		await context.close();
 		throw error;
@@ -100,6 +119,11 @@ type Fixtures = {
 };
 
 export const test = base.extend<Fixtures>({
+	context: async ({ context }, use) => {
+		await use(context);
+		await letGo(context);
+	},
+
 	room: async ({ baseURL }, use) => {
 		let id = crypto.randomUUID();
 		await createChannel(port(baseURL!), id);
@@ -124,7 +148,10 @@ export const test = base.extend<Fixtures>({
 			return target;
 		});
 		await Promise.all(
-			browser.contexts().filter(item => item !== context).map(item => item.close()),
+			browser.contexts().filter(item => item !== context).map(async item => {
+				await letGo(item);
+				await item.close();
+			}),
 		);
 		await context.clearCookies();
 	},
