@@ -293,9 +293,14 @@ export function windowsSessions(options: SessionsOptions) {
 				{ stdio: [launch.stdin, "pipe", "pipe"], windowsHide: true },
 			);
 		},
-		/** Stops every process of the session, then deletes its account; then its record. */
-		async end(session: Session) {
+		/**
+		 * Stops every process of the session, runs `stopped` (what must go before the account does,
+		 * such as the session's network, which Windows won't delete while a process of the session
+		 * holds it), then deletes its account; then its record.
+		 */
+		async end(session: Session, stopped?: () => Promise<void>) {
 			await step(session, "stop");
+			await stopped?.();
 			await step(session, "deprovision");
 			rmSync(controlFolder(state, session.id), { recursive: true, force: true });
 			rmSync(join(sessionsFolder(state), `${session.id}.json`), { force: true });
