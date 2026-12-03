@@ -1,5 +1,5 @@
 import { SQL } from "bun";
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -188,21 +188,34 @@ if (!database) {
 		}
 	};
 
-	afterAll(async () => {
+	// A DROP DATABASE waits for a checkpoint. The file's ninety-odd databases, dropped one after
+	// another as it ended, waited for one each, past the hook's five seconds on a slow CI disk. Each
+	// test's databases are dropped as it ends instead, all at once, so they share a checkpoint or two.
+	afterEach(async () => {
+		let made = repositories.splice(0);
 		for (let { login } of await server.repositoryLogins().catch(() => [])) {
-			if (repositories.some(name => login.startsWith(`${name}_`))) {
+			if (made.some(name => login.startsWith(`${name}_`))) {
 				await server.dropLogin(login).catch(() => {});
 			}
 		}
-		for (let name of repositories) {
-			await sql.unsafe(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`).catch(() => {});
-			await sql.unsafe(`DROP ROLE IF EXISTS "${name}"`).catch(() => {});
+		let names = [...made, ...roles.splice(0)];
+		if (!names.length) return;
+		let cleanup = new SQL({ url: database!, max: names.length });
+		try {
+			await Promise.all(
+				names.map(name =>
+					cleanup.unsafe(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`).catch(() => {})
+				),
+			);
+			for (let name of names) {
+				await cleanup.unsafe(`DROP ROLE IF EXISTS "${name}"`).catch(() => {});
+			}
+		} finally {
+			await cleanup.close();
 		}
-		for (let role of roles) {
-			await server.drop(role).catch(() => {});
-			await sql.unsafe(`DROP DATABASE IF EXISTS "${role}" WITH (FORCE)`).catch(() => {});
-			await sql.unsafe(`DROP ROLE IF EXISTS "${role}"`).catch(() => {});
-		}
+	});
+
+	afterAll(async () => {
 		let [own] = await sql<{ name: string }[]>`SELECT current_database() AS name`;
 		for (let name of ["postgres", "template1", own!.name]) {
 			await sql.unsafe(`GRANT CONNECT ON DATABASE "${name}" TO PUBLIC`).catch(() => {});
