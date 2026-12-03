@@ -1,6 +1,8 @@
 /**
  * Chat draws live frames once per animation frame: streamed text and tool reports that arrive
- * between two paints are drawn together, in the order they came.
+ * between two paints wait for the next one, and are then drawn together, in the order they came.
+ * The page's clock is stopped while they arrive, so no animation frame or timer runs however long
+ * they take to come, and then moved on by one frame.
  */
 
 import { expect, test } from "./room";
@@ -20,13 +22,23 @@ async function scripted(page: Page) {
 }
 
 /**
- * Counts the commits React makes, through the hook the DevTools use, and the animation frames the
- * page runs, while `during` runs.
+ * Counts what the page's sockets have received, and the commits React makes, through the hook the
+ * DevTools use. A frame counted as received has been handed to Chat: its listeners run in the same
+ * task.
  */
-async function countCommits(page: Page) {
+async function counters(page: Page) {
 	await page.addInitScript(() => {
+		let received = 0;
 		let commits = 0;
+		Object.defineProperty(window, "__received", { get: () => received });
 		Object.defineProperty(window, "__commits", { get: () => commits });
+		let Native = window.WebSocket;
+		window.WebSocket = class extends Native {
+			constructor(...args: ConstructorParameters<typeof WebSocket>) {
+				super(...args);
+				this.addEventListener("message", () => received++);
+			}
+		};
 		Object.defineProperty(window, "__REACT_DEVTOOLS_GLOBAL_HOOK__", {
 			value: {
 				supportsFiber: true,
@@ -39,37 +51,9 @@ async function countCommits(page: Page) {
 			},
 		});
 	});
-	return async (during: () => Promise<void>) => {
-		await page.evaluate(() => {
-			let state = window as unknown as { __frames: number; __counting: boolean; __start: number };
-			state.__frames = 0;
-			state.__counting = true;
-			state.__start = (window as unknown as { __commits: number }).__commits;
-			let tick = () => {
-				if (!state.__counting) return;
-				state.__frames++;
-				requestAnimationFrame(tick);
-			};
-			requestAnimationFrame(tick);
-		});
-		await during();
-		return await page.evaluate(() =>
-			new Promise<{ commits: number; frames: number }>(resolve => {
-				// Two frames more, for the commit the last batch makes.
-				requestAnimationFrame(() =>
-					requestAnimationFrame(() => {
-						let state = window as unknown as {
-							__frames: number;
-							__counting: boolean;
-							__start: number;
-							__commits: number;
-						};
-						state.__counting = false;
-						resolve({ commits: state.__commits - state.__start, frames: state.__frames });
-					})
-				);
-			})
-		);
+	return {
+		received: () => page.evaluate(() => (window as unknown as { __received: number }).__received),
+		commits: () => page.evaluate(() => (window as unknown as { __commits: number }).__commits),
 	};
 }
 
@@ -77,51 +61,57 @@ function chatOf(page: Page) {
 	return page.getByRole("complementary", { name: "Chat", exact: true });
 }
 
-test("streamed tokens that arrive faster than the screen paints are drawn once a frame, in the order sent", async ({ join, page, seed }) => {
+test("streamed tokens and tool reports wait for the next frame, then are drawn together in the order sent", async ({ join, page, seed }) => {
 	await seed("# Live\n", { transcript: [] });
-	let counted = await countCommits(page);
+	await page.clock.install();
+	// After the scripted socket, so the count wraps the socket Chat is given.
 	let send = await scripted(page);
+	let count = await counters(page);
 	await join("ana");
 	let entry = { id: "live", author: { kind: "agent" }, text: "Start", ts: 1_700_000_100 };
-	let live = chatOf(page).locator("[data-chat-markdown]").filter({ hasText: "Start" });
+	let row = chatOf(page).locator("[data-chat-message-id='live']");
+	let live = row.locator("[data-chat-markdown]");
 	await expect.poll(async () => {
 		send({ kind: "chat:message", ts: 0, entry: { ...entry, streaming: true } });
 		return await live.count();
 	}).toBe(1);
+	await expect(live).toHaveText("Start");
 
-	// Sixty tokens a few milliseconds apart, as a fast model sends them. Without `at`, as an older
-	// server sends them, each is added to the end, so the text says whether they kept their order.
+	// Time stops between two paints. Sixty tokens arrive. Without `at`, as an older server sends
+	// them, each is added to the end, so the text says whether they kept their order.
+	await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1_000));
+	let before = await count.received();
 	let tokens = Array.from({ length: 60 }, (_, index) => ` t${index + 1}`);
-	let streamed = await counted(async () => {
-		for (let text of tokens) {
-			send({ kind: "chat:delta", ts: 0, id: "live", text });
-			await page.waitForTimeout(2);
-		}
-		await expect(live).toHaveText(`Start${tokens.join("")}`);
-	});
-	// A frame draws its tokens in one update: the row, then its deferred Markdown.
-	expect(streamed.commits, `commits in ${streamed.frames} frames`).toBeLessThanOrEqual(
-		2 * streamed.frames + 2,
-	);
+	for (let text of tokens) send({ kind: "chat:delta", ts: 0, id: "live", text });
+	await expect.poll(count.received).toBe(before + tokens.length);
+	await expect(live).toHaveText("Start");
+	let commits = await count.commits();
+	// The next frame draws them all at once.
+	await page.clock.runFor(20);
+	await expect(live).toHaveText(`Start${tokens.join("")}`);
+	expect(await count.commits() - commits, "commits for sixty tokens").toBeGreaterThan(0);
 
-	// A tool call's reports go the same way, and the finished message is drawn with all of them.
-	let reported = await counted(async () => {
-		for (let order = 0; order < 30; order++) {
-			let activity = { id: `call-${order}`, name: "grep", status: "running", order, rev: 1 };
-			send({ kind: "chat:tool", ts: 0, entry: "live", activity });
-			await page.waitForTimeout(2);
-			send({
-				kind: "chat:tool",
-				ts: 0,
-				entry: "live",
-				activity: { ...activity, status: "done", result: "ok", took: 3, rev: 2 },
-			});
-			await page.waitForTimeout(2);
-		}
-		send({ kind: "chat:message", ts: 0, entry: { ...entry, text: `Start${tokens.join("")}` } });
-		await expect(live).toHaveAttribute("data-status", "complete");
-	});
-	expect(reported.commits, `commits in ${reported.frames} frames`).toBeLessThanOrEqual(
-		2 * reported.frames + 2,
-	);
+	// Thirty tool calls run and finish, and wait the same way; then the message finishes.
+	before = await count.received();
+	for (let order = 0; order < 30; order++) {
+		let activity = { id: `call-${order}`, name: "grep", status: "running", order, rev: 1 };
+		send({ kind: "chat:tool", ts: 0, entry: "live", activity });
+		send({
+			kind: "chat:tool",
+			ts: 0,
+			entry: "live",
+			activity: { ...activity, status: "done", result: "ok", took: 3, rev: 2 },
+		});
+	}
+	await expect.poll(count.received).toBe(before + 60);
+	await expect(row.locator(".chat-work")).toHaveCount(0);
+	await page.clock.runFor(20);
+	send({ kind: "chat:message", ts: 0, entry: { ...entry, text: `Start${tokens.join("")}` } });
+	await expect(live).toHaveAttribute("data-status", "complete");
+	await page.clock.resume();
+	let work = row.locator(".chat-work");
+	await work.getByRole("button").first().click();
+	let calls = work.getByRole("listitem");
+	await expect(calls).toHaveCount(30);
+	await expect(work.locator("[data-tool-status='done']")).toHaveCount(30);
 });

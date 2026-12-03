@@ -144,7 +144,7 @@ import { ResizeHandle } from "../resizable-pane";
 import { WorkspaceThreadContext } from "../workspace";
 import { THREAD_MIN } from "./threads/split-layout";
 import { initialThreadsState, threadsReducer } from "./threads/thread-model";
-import { FrameBatch } from "./frame-batch";
+import { LiveFrames } from "./live-frames";
 import { Transcript } from "./transcript";
 import { queuedActions } from "./queued-actions";
 
@@ -159,7 +159,6 @@ import {
 } from "./transcript-state";
 import type { QueuedActions, TranscriptDecisions } from "./transcript";
 import type { TranscriptAction } from "./transcript-state";
-import type { ThreadsAction } from "./threads/thread-model";
 import type { CardLink } from "../conversation-plan/links";
 import type { ExcerptCorrectionAction } from "../conversation-plan/analysis-overview";
 import type { ChatDestination } from "../conversation-plan/source";
@@ -360,20 +359,12 @@ export function Chat(
 	let [transcript, applyTranscript] = useReducer(transcriptReducer, initialTranscript);
 	let { entries, turn } = transcript;
 	let [threadsState, applyThreads] = useReducer(threadsReducer, initialThreadsState);
-	// Streamed text and tool reports wait for the next animation frame (`FrameBatch`). Everything
-	// else given to the transcript or the threads applies what waits first, so each takes its frames
-	// in the order they arrived: a history after the deltas before it, a turn's end, an error or a
-	// Stop at once. An ask's reply (a thread opened) applies in its own microtask, before the socket's
-	// next frame, so it keeps its place too.
-	let [frames] = useState(() => new FrameBatch());
-	let dispatchTranscript = useCallback(
-		(action: TranscriptAction) => frames.now(() => applyTranscript(action)),
-		[frames],
+	// Streamed text and tool reports wait for the next animation frame; anything else applied to the
+	// transcript or the threads applies what waits first (`LiveFrames`).
+	let [frames] = useState(
+		() => new LiveFrames({ transcript: applyTranscript, threads: applyThreads }),
 	);
-	let dispatchThreads = useCallback(
-		(action: ThreadsAction) => frames.now(() => applyThreads(action)),
-		[frames],
-	);
+	let { transcript: dispatchTranscript, threads: dispatchThreads } = frames;
 	let workspaceThread = useContext(WorkspaceThreadContext);
 	let entriesRef = useRef(entries);
 	entriesRef.current = entries;
@@ -824,11 +815,6 @@ export function Chat(
 		let loaded = false;
 		let seen = new Set<string>();
 		let responded: TranscriptAction = { kind: "responded" };
-		// Streamed text and a tool call's report wait for the next frame; a failed call is an error,
-		// shown at once.
-		let batched = (frame: Wire.InThreadFrame) =>
-			frame.kind === "chat:delta"
-			|| frame.kind === "chat:tool" && frame.activity.status !== "failed";
 
 		// Streaming arrives as deltas against an entry already in the list, so
 		// the reducer here has to be additive rather than replacing.
@@ -895,26 +881,8 @@ export function Chat(
 						: {}),
 				});
 			}),
-			wire.on<Wire.Delta>("chat:delta", frame => {
-				frames.later(() => {
-					applyTranscript({
-						kind: "delta",
-						id: frame.id,
-						text: frame.text,
-						...(frame.at === undefined ? {} : { at: frame.at }),
-					});
-					if (frame.text.trim()) applyTranscript(responded);
-				});
-			}),
-			wire.on<Wire.Tool>("chat:tool", frame => {
-				let action: TranscriptAction = {
-					kind: "tool",
-					entryId: frame.entry,
-					activity: frame.activity,
-				};
-				if (batched(frame)) frames.later(() => applyTranscript(action));
-				else dispatchTranscript(action);
-			}),
+			wire.on<Wire.Delta>("chat:delta", frame => frames.delta(frame)),
+			wire.on<Wire.Tool>("chat:tool", frame => frames.tool(frame)),
 			wire.on<Wire.State>("chat:state", frame => {
 				let working = frame.busy && !frame.turn?.quiet;
 				if (
@@ -966,8 +934,7 @@ export function Chat(
 						working: reportedWorking.current,
 					});
 				}
-				if (batched(frame.frame)) frames.later(() => applyThreads({ kind: "in-thread", frame }));
-				else dispatchThreads({ kind: "in-thread", frame });
+				frames.inThread(frame);
 			}),
 			wire.on<Wire.CompactionState>("chat:compaction", frame => {
 				dispatchThreads({ kind: "top-compaction", frame });
@@ -1353,12 +1320,11 @@ export function Chat(
 
 	// Stop pressed during a blip is sent once it is over, or never.
 	let heldControl = useRef<"chat:abort">(undefined);
-	let control = (kind: "chat:abort") => {
-		// What arrived before Stop is drawn at once.
-		frames.flush();
-		if (wire?.connected) wire.send(kind);
-		else heldControl.current = kind;
-	};
+	let control = (kind: "chat:abort") =>
+		frames.stop(() => {
+			if (wire?.connected) wire.send(kind);
+			else heldControl.current = kind;
+		});
 	useEffect(() => {
 		if (connectionNotice !== "none") heldControl.current = undefined;
 		else if (connected && heldControl.current && wire?.connected) {
@@ -1585,6 +1551,8 @@ export function Chat(
 							value,
 						})}
 					onClose={closeThread}
+					onStop={() =>
+						frames.stop(() => wire?.send("chat:abort", { thread: openThreadView.rootId }))}
 					people={people}
 					readonly={readonly}
 					root={entries.find(entry => entry.id === openThreadView.rootId)}
