@@ -173,3 +173,73 @@ test("a grammar's arrival walks the document once, however many blocks wait for 
 	await settle(page);
 	expect(await page.evaluate(() => (window as unknown as { walks: number }).walks)).toBe(1);
 });
+
+/** Count each code block read, from now on: a walk of the document reads every one. */
+async function countCodeReads(page: Page): Promise<void> {
+	await page.evaluate(() => {
+		let root = window.document.querySelector(".plan-content") as
+			& HTMLElement
+			& { __lexicalEditor: { getEditorState(): { _nodeMap: Map<string, { __type: string }> } } };
+		let code = [...root.__lexicalEditor.getEditorState()._nodeMap.values()]
+			.find(node => node.__type === "plan-code")!;
+		let owner: object = code;
+		while (!Object.hasOwn(owner, "getLanguage")) owner = Object.getPrototypeOf(owner);
+		let language = (owner as { getLanguage: (...args: unknown[]) => unknown }).getLanguage;
+		let counted = window as unknown as { reads: number };
+		counted.reads = 0;
+		Object.defineProperty(owner, "getLanguage", {
+			configurable: true,
+			value(this: unknown, ...args: unknown[]) {
+				counted.reads++;
+				return language.apply(this, args);
+			},
+		});
+	});
+}
+
+function codeReads(page: Page): Promise<number> {
+	return page.evaluate(() => (window as unknown as { reads: number }).reads);
+}
+
+test("typing in a long document's prose reads none of its code blocks", async ({ join, page, seed }) => {
+	await seed(document(), { transcript: transcript() });
+	await join("ana");
+	await expect.poll(() =>
+		page.evaluate(() =>
+			[...CSS.highlights.get("plan-code-keyword") ?? []].filter(range =>
+				range.toString() === "export"
+			).length
+		)
+	).toBe(40);
+	await countCodeReads(page);
+	await content(page).getByText("Each team signs off before the next one begins.").nth(20).click();
+	await page.keyboard.press("End");
+	await page.keyboard.type(" Typed.");
+	await settle(page);
+	// A walk of the document reads all forty.
+	expect(await codeReads(page)).toBe(0);
+});
+
+test("a highlighter that cannot load does not walk the document on every keystroke", async ({ join, page, seed }) => {
+	// The highlighter's own chunk fails to load, as it would on a dropped connection.
+	await page.route(/\/assets\/[^/]+\.js$/, async route => {
+		let response = await route.fetch();
+		let body = await response.text();
+		if (/ as createCSSVariablesTheme\b/.test(body)) await route.abort();
+		else await route.fulfill({ response, body });
+	});
+	await seed(document(), { transcript: transcript() });
+	await join("ana");
+	await expect(content(page).getByRole("heading", { name: "Section 39" })).toBeAttached();
+	await settle(page);
+	await countCodeReads(page);
+	await content(page).getByText("Each team signs off before the next one begins.").nth(20).click();
+	await page.keyboard.press("End");
+	for (let letter of "typed") {
+		await page.keyboard.type(letter);
+		await settle(page);
+	}
+	// At most one walk (forty reads) asks for it again, a second after it failed; not one a keystroke.
+	expect(await codeReads(page)).toBeLessThan(2 * 40);
+	expect(await page.evaluate(() => CSS.highlights.get("plan-code-keyword")?.size ?? 0)).toBe(0);
+});

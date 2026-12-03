@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { createHeadlessEditor } from "@lexical/headless";
-import { $createParagraphNode, $createTextNode, $getRoot, $isElementNode } from "lexical";
+import { $createParagraphNode, $createTextNode, $getRoot, $isElementNode, RootNode } from "lexical";
 
 import { $createCodeBlockNode, registry } from "@chopin/dialect";
 
@@ -56,4 +56,58 @@ test("an earlier state set back whole, as a history would, does not", () => {
 	expect(created.getEditorState().read(() => $getRoot().getTextContent())).toContain(
 		"const a = 1;",
 	);
+});
+
+test("the same state committed again against an empty one, with nothing marked, does not", () => {
+	let { editor: created } = editor();
+	let commits: UpdateListenerPayload[] = [];
+	created.registerUpdateListener(update => {
+		commits.push(update);
+	});
+	created.update(() => {
+		$getRoot().append($createParagraphNode().append($createTextNode("After.")));
+	}, { discrete: true });
+	let [ordinary] = commits;
+	expect(trustsMarks(ordinary!)).toBe(true);
+	// As `setRootElement` commits: the pending state again, against an empty one, with no marks.
+	let empty = createHeadlessEditor({ nodes: registry().nodes }).getEditorState();
+	expect(trustsMarks({
+		dirtyElements: new Map(),
+		dirtyLeaves: new Set(),
+		editorState: ordinary!.editorState,
+		prevEditorState: empty,
+	})).toBe(false);
+	expect(trustsMarks(ordinary!)).toBe(true);
+});
+
+test("a state set back whole, whose removed blocks nothing marked, does not", () => {
+	let created = createHeadlessEditor({
+		nodes: registry().nodes,
+		onError: error => {
+			throw error;
+		},
+	});
+	// As a transform that rewrites the first block does (the document title's), once.
+	let rewrite = false;
+	created.registerNodeTransform(RootNode, root => {
+		if (!rewrite) return;
+		rewrite = false;
+		root.getFirstChild()?.getWritable();
+	});
+	created.update(() => {
+		$getRoot().append($createParagraphNode().append($createTextNode("Title")));
+	}, { discrete: true });
+	let earlier = created.getEditorState();
+	created.update(() => {
+		$getRoot().append($createCodeBlockNode("ts", "const removed = 1;"));
+	}, { discrete: true });
+	let answers: boolean[] = [];
+	created.registerUpdateListener(update => {
+		answers.push(trustsMarks(update));
+	});
+	rewrite = true;
+	created.setEditorState(earlier);
+	expect(rewrite).toBe(false);
+	expect(created.getEditorState().read(() => $getRoot().getTextContent())).not.toContain("removed");
+	expect(answers).toEqual([false]);
 });

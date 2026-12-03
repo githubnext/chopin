@@ -11,7 +11,10 @@
  * block or per update: an update looks only at the code blocks Lexical marked dirty, the blocks
  * whose element it drew again without marking them (a remounted editable draws every block again),
  * and the few it could not paint yet. An update whose marks do not cover what it changed
- * (`setEditorState`), and the first update after a grammar failed to load, walk the document again.
+ * (`setEditorState`, `setRootElement`) walks the document again, and so does the first update after
+ * a grammar that failed to load is due to be asked for again: a second after its first failure, four
+ * after its second, and never after its third, so one that cannot load does not walk the document on
+ * every keystroke.
  */
 
 import { useEffect } from "react";
@@ -32,10 +35,14 @@ import type { Coloured } from "./code-tokens";
 /** The roles' highlights are named for them: `::highlight(plan-code-keyword)`. */
 const PREFIX = "plan-code-";
 
+/** A grammar that failed to load is asked for again this long after, four times longer each time. */
+const RETRY_MS = 1000;
+/** How many times a grammar is asked for in all. */
+const LOADS = 3;
+
 type Painted = {
 	/** The block's own element: Lexical draws a new one without marking the block dirty. */
 	block: HTMLElement;
-	element: HTMLElement;
 	source: string;
 	language: string;
 	held?: Coloured;
@@ -85,8 +92,10 @@ export function CodePaintPlugin() {
 		// Languages this editor asked the highlighter for and has not heard back about: each grammar
 		// is asked for once, and its arrival repaints once, however many blocks wait for it.
 		let waiting = new Set<string>();
-		// A grammar failed to load: the blocks that waited for it are asked for again at the next update.
-		let retry = false;
+		// Grammars that failed to load, how often and when each may be asked for again; the blocks that
+		// waited for one are looked at again at the first update after that.
+		let failed = new Map<string, { count: number; at: number }>();
+		let retryAt = Infinity;
 		let roles = new Set<string>();
 		let live = true;
 
@@ -141,7 +150,6 @@ export function CodePaintPlugin() {
 				let coloured = colour(tokenize, block.source, held);
 				painted.set(block.key, {
 					block: outer,
-					element,
 					source: block.source,
 					language: block.language,
 					held: coloured.held,
@@ -156,26 +164,40 @@ export function CodePaintPlugin() {
 
 		let everything = () => {
 			if (!live) return;
+			// This walk asks again for every grammar that is due; the next walk waits for the rest.
+			let now = Date.now();
+			if (now >= retryAt) {
+				retryAt = Infinity;
+				for (let { at, count } of failed.values()) {
+					if (count < LOADS && at > now) retryAt = Math.min(retryAt, at);
+				}
+			}
 			let blocks = named(editor);
 			let seen = new Set(blocks.map(block => block.key));
 			paint(blocks, [...painted.keys(), ...unready].filter(key => !seen.has(key)));
 		};
 
 		let ask = (language: string) => {
-			if (waiting.has(language)) return;
+			let failure = failed.get(language);
+			if (waiting.has(language) || failure && (failure.count >= LOADS || Date.now() < failure.at)) {
+				return;
+			}
 			waiting.add(language);
 			void loadTokenizer(language).then(found => {
 				waiting.delete(language);
+				failed.delete(language);
 				if (found) everything();
 			}, () => {
 				waiting.delete(language);
-				retry = true;
+				let count = (failed.get(language)?.count ?? 0) + 1;
+				let at = Date.now() + RETRY_MS * 4 ** (count - 1);
+				failed.set(language, { count, at });
+				if (count < LOADS) retryAt = Math.min(retryAt, at);
 			});
 		};
 
 		let changed = (update: UpdateListenerPayload) => {
-			if (retry || !trustsMarks(update)) {
-				retry = false;
+			if (Date.now() >= retryAt || !trustsMarks(update)) {
 				everything();
 				return;
 			}

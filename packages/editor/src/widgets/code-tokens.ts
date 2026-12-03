@@ -155,6 +155,10 @@ export function loadTokenizer(language: string): Promise<Tokenize | undefined> {
 		});
 		diffs.registerCustomTheme(THEME, () => Promise.resolve(theme));
 		return diffs;
+	}).catch((error: unknown) => {
+		// Asked for again by the next block that wants a grammar, not failed for the page's life.
+		core = undefined;
+		throw error;
 	});
 	pending = core.then(async diffs => {
 		let name = await grammar(language, diffs.resolveLanguage);
