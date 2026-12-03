@@ -100,6 +100,7 @@ $r = [ordered]@{ done = @(); said = @(); failed = $null; error = $null; left = @
 $all = @($in.steps)
 $step = 'check'
 $res = $null
+$tmp = $null
 $modules = [IO.Path]::Combine($sys, 'WindowsPowerShell\v1.0\Modules')
 $fsutil = [IO.Path]::Combine($sys, 'fsutil.exe')
 $icacls = [IO.Path]::Combine($sys, 'icacls.exe')
@@ -372,7 +373,7 @@ try {
 	Did 'lock'
 	$step = 'folder'
 	$record = [IO.Path]::Combine($dir, 'ntlm-before.json'); $wrote = [IO.Path]::Combine($dir, 'ntlm-wrote.json')
-	$tmp = [IO.Path]::Combine($dir, 'temp')
+	$temp = [IO.Path]::Combine($dir, 'temp')
 	$oldHelper = $false
 	# What an earlier run or a broken install left: links, what anyone else owns, and anything chopin didn't make go; what is kept takes the folder's access.
 	foreach ($c in @(Microsoft.PowerShell.Management\Get-ChildItem -LiteralPath $dir -Force)) {
@@ -382,12 +383,22 @@ try {
 			foreach ($f in @(Microsoft.PowerShell.Management\Get-ChildItem -LiteralPath $p -Force)) { if ((Link $f.FullName) -or -not (Mine $f.FullName) -or $f.PSIsContainer -or $f.LastWriteTimeUtc -lt [DateTime]::UtcNow.AddHours(-1)) { Gone $f.FullName } }
 			continue
 		}
+		if ($c.PSIsContainer -and $c.Name -ceq 'temp') {
+			# Earlier runs' temporary folders. One a program of theirs still holds open goes next time:
+			# it is SYSTEM's and the Administrators' alone either way.
+			foreach ($f in @(Microsoft.PowerShell.Management\Get-ChildItem -LiteralPath $p -Force)) {
+				if ((Link $f.FullName) -or -not (Mine $f.FullName)) { Gone $f.FullName } else { try { Gone $f.FullName } catch {} }
+			}
+			Seal $p ''; continue
+		}
 		if ($c.Name -ceq 'setup.lock' -and -not $c.PSIsContainer) { continue }
 		if (-not $c.PSIsContainer -and ($names + @('ntlm-before.json', 'ntlm-wrote.json')) -ccontains $c.Name -and (Links $p) -eq 1) { Reset $p; continue }
 		if (-not $c.PSIsContainer -and $c.Name -clike '*.exe.*.old') { try { [IO.File]::Delete($p) } catch { if ($c.Name -clike 'chopin-session-helper.exe.*') { $oldHelper = $true } }; continue }
 		Gone $p
 	}
-	# The temporary folder of this run and the programs it starts: theirs alone, and empty.
+	# The temporary folder of this run and the programs it starts: theirs alone, and new.
+	if (-not (Exists $temp)) { [void][IO.Directory]::CreateDirectory($temp, (Private '')) }
+	$tmp = [IO.Path]::Combine($temp, $in.nonce)
 	[void][IO.Directory]::CreateDirectory($tmp, (Private ''))
 	$env:TEMP = $tmp; $env:TMP = $tmp
 	Did 'folder'
@@ -402,6 +413,7 @@ try {
 	$r.failed = $step; $r.error = $_.Exception.Message
 	$i = [Array]::IndexOf($all, $step); if ($i -ge 0) { $r.left = @($all[$i..($all.Count - 1)]) }
 }
+if ($tmp) { try { Gone $tmp } catch {} }
 # Only the person who asked reads it, and deletes it once read. Before there is a folder for it to
 # be in, the exit code says which step stopped: 5, checking what was asked; 6, making the folder chopin's.
 if (-not $res) { if ($r.failed -ceq 'check') { exit 5 }; exit 6 }

@@ -255,7 +255,10 @@ test.skipIf(!run)(
 			[0, 1].map(() => started({ action: "setup", from: PROGRAMS!, programs: programs() })),
 		);
 		for (let one of both) {
-			expect(one.result.failed).toBeNull();
+			expect({ failed: one.result.failed, error: one.result.error }).toEqual({
+				failed: null,
+				error: null,
+			});
 			expect(one.code).toBe(0);
 		}
 		// A run that holds the lock and then dies, as a crash or a kill would end it.
@@ -281,6 +284,40 @@ test.skipIf(!run)(
 		let { code, result } = await waiting;
 		expect(result.failed).toBeNull();
 		expect(code).toBe(0);
+	},
+	600_000,
+);
+
+test.skipIf(!run)(
+	"a file a program of an earlier run still holds in its temporary folder stops no run, and goes once let go",
+	async () => {
+		let held = join(DIR, "temp", "0".repeat(32));
+		mkdirSync(held, { recursive: true });
+		writeFileSync(join(held, "scratch.txt"), "x");
+		let holder = Bun.spawn([
+			windowsPowerShell(),
+			"-NoProfile",
+			"-NonInteractive",
+			"-Command",
+			`$s = [IO.File]::Open('${
+				join(held, "scratch.txt")
+			}', 'Open', 'ReadWrite', 'None'); 'held'; Start-Sleep 600`,
+		], { stdout: "pipe", stderr: "ignore" });
+		try {
+			expect(new TextDecoder().decode((await holder.stdout.getReader().read()).value)).toContain(
+				"held",
+			);
+			let { result } = elevated({ action: "setup", from: PROGRAMS!, programs: programs() });
+			expect({ failed: result.failed, error: result.error }).toEqual({ failed: null, error: null });
+			expect(existsSync(held)).toBe(true);
+		} finally {
+			holder.kill();
+			await holder.exited;
+		}
+		elevated({ action: "setup", from: PROGRAMS!, programs: programs() });
+		expect(existsSync(held)).toBe(false);
+		// Each run's own goes when it ends.
+		expect(readdirSync(join(DIR, "temp"))).toEqual([]);
 	},
 	600_000,
 );
@@ -348,12 +385,8 @@ test.skipIf(!run)(
 		// A read-only file elsewhere, also named in Program Files\Chopin.
 		let elsewhere = join(work, "elsewhere.txt");
 		writeFileSync(elsewhere, "keep");
-		powershell(`(Get-Item -LiteralPath '${elsewhere}').IsReadOnly = $true`);
-		powershell(
-			`New-Item -ItemType HardLink -Path '${
-				join(DIR, "linked.txt")
-			}' -Target '${elsewhere}' | Out-Null`,
-		);
+		powershell(`[IO.FileInfo]::new('${elsewhere}').IsReadOnly = $true`);
+		execFileSync("fsutil.exe", ["hardlink", "create", join(DIR, "linked.txt"), elsewhere]);
 		// A folder in it, and then the folder itself, shut to all but LOCAL SERVICE, which owns them:
 		// what a person given the folder by a broken install could do.
 		mkdirSync(join(DIR, "shut"));
@@ -376,12 +409,18 @@ test.skipIf(!run)(
 		let acl = access(DIR);
 		expect(acl).toContain("NT AUTHORITY\\SYSTEM:(OI)(CI)(F)");
 		expect(acl).toContain("BUILTIN\\Administrators:(OI)(CI)(F)");
-		expect(powershell(`(Get-Acl -LiteralPath '${DIR}').Owner`)).toBe("BUILTIN\\Administrators");
+		expect(
+			powershell(
+				`[IO.Directory]::GetAccessControl('${DIR}').GetOwner([Security.Principal.NTAccount]).Value`,
+			),
+		).toBe(
+			"BUILTIN\\Administrators",
+		);
 		expect(existsSync(join(DIR, "shut"))).toBe(false);
 		expect(existsSync(join(DIR, "linked.txt"))).toBe(false);
 		expect(readFileSync(elsewhere, "utf8")).toBe("keep");
-		expect(powershell(`(Get-Item -LiteralPath '${elsewhere}').IsReadOnly`)).toBe("True");
-		powershell(`(Get-Item -LiteralPath '${elsewhere}').IsReadOnly = $false`);
+		expect(powershell(`[IO.FileInfo]::new('${elsewhere}').IsReadOnly`)).toBe("True");
+		powershell(`[IO.FileInfo]::new('${elsewhere}').IsReadOnly = $false`);
 	},
 	600_000,
 );
