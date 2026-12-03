@@ -2844,13 +2844,18 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		: undefined;
 	// However a machine ends (its owner or the machine itself disconnects it, Chopin revokes it as
 	// its owner is no longer admitted, or its authorization is gone), its tokens are revoked at once
-	// and every build of it ends, as one whose connection a blip had already ended would not.
+	// and every build of it ends, as one whose connection a blip had already ended would not. A pool
+	// machine's builds are the pool's: `disconnectMachine`, which every way of ending one calls next,
+	// hands them back to its line, or ends them as lost, first.
 	auth.machines.onEnded(machineId => {
 		appTokens?.machineRevoked(machineId);
-		void connections.admitting(
-			machineId,
-			async () => await options.implementations?.()?.revoked(machineId),
-		).catch(error =>
+		void (async () => {
+			if ((await auth.storage.machines.get(machineId))?.owner.kind === "pool") return;
+			await connections.admitting(
+				machineId,
+				async () => await options.implementations?.()?.revoked(machineId),
+			);
+		})().catch(error =>
 			console.error(`chopin: could not end the builds of machine ${machineId} -`, error)
 		);
 	});
@@ -4733,10 +4738,17 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return json(publicInvestigation(stopped));
 	});
 
-	/** End a revoked machine's live connections, as a connector disconnecting does. */
+	/**
+	 * End a revoked machine's live connections, as a connector disconnecting does. A pool machine's
+	 * launches first go back in the pool's line, or end saying the machine was lost
+	 * (`poolMachineLost`), before what is left of it ends.
+	 */
 	async function disconnectMachine(machineId: string, code?: string) {
 		let live = connections.machine(machineId);
 		connections.revokeMachine(machineId, code);
+		if ((await auth.storage.machines.get(machineId))?.owner.kind === "pool") {
+			await poolMachineLost(machineId);
+		}
 		await stopPlanners(
 			machineId,
 			label =>
