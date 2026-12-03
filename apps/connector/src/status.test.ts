@@ -727,3 +727,31 @@ test("status says where agents run, and for a machine that can't run them why an
 	expect(silent).not.toHaveProperty("sandbox");
 	expect(formatStatus(silent).join("\n")).not.toContain("Agents:");
 });
+
+test("status says, on Windows, what chopin windows setup did", async () => {
+	let { directory, host } = await machine();
+	let report = await collectStatus({
+		directory,
+		server: "https://x",
+		source: "config",
+		host,
+		windows: async () => ({
+			helper: { running: true, version: "0.1.0" },
+			projection: true,
+			projectedFileSystem: false,
+			smbNtlm: { state: "blocked", exceptions: ["nas.example.com"], changedByChopin: true },
+		}),
+	});
+	let text = formatStatus(report).join("\n");
+	expect(text).toContain("Session helper: running (0.1.0)");
+	expect(text).toContain("Checkout projection: installed");
+	expect(text).toContain(
+		"Projected File System: off, so a Planner can't read your checkout. Run `chopin windows setup`.",
+	);
+	expect(text).toContain(
+		"NTLM sign-ins to file shares: refused, except to nas.example.com; chopin windows setup --block-ntlm did this, and `chopin windows allow-ntlm` puts back what was there before",
+	);
+	// Nothing of it anywhere but Windows.
+	let elsewhere = await collectStatus({ directory, server: "https://x", source: "config", host });
+	expect(formatStatus(elsewhere).join("\n")).not.toContain("Session helper");
+});

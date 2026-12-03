@@ -94,6 +94,7 @@ test("the longest request still fits Windows' command line, and one that wouldn'
 test("each action names its steps in order, so a failure can say what is left", () => {
 	expect(elevatedSteps({ action: "setup", blockNtlm: true })).toEqual([
 		"check",
+		"lock",
 		"folder",
 		"stage",
 		"programs",
@@ -101,9 +102,10 @@ test("each action names its steps in order, so a failure can say what is left", 
 		"projfs",
 		"ntlm",
 	]);
-	expect(elevatedSteps({ action: "allow-ntlm" })).toEqual(["check", "folder", "ntlm"]);
+	expect(elevatedSteps({ action: "allow-ntlm" })).toEqual(["check", "lock", "folder", "ntlm"]);
 	expect(elevatedSteps({ action: "uninstall" })).toEqual([
 		"check",
+		"lock",
 		"folder",
 		"stage",
 		"helper",
@@ -114,12 +116,15 @@ test("each action names its steps in order, so a failure can say what is left", 
 test("the setup script never runs what a value says: no Invoke-Expression, no command strings", () => {
 	let code = SETUP_SCRIPT.split("\n").filter(line => !line.trim().startsWith("#")).join("\n");
 	expect(code).not.toMatch(/Invoke-Expression|\biex\b|-Command|ScriptBlock|Add-Type|cmd\.exe|%/i);
-	// Programs it runs are System32's or ones it checked in Program Files\Chopin.
-	for (
-		let line of SETUP_SCRIPT.split("\n").filter(line =>
-			/Native \(/.test(line) || /Native \$/.test(line)
-		)
-	) {
-		expect(line).toMatch(/Native \((Join-Path \$sys|Join-Path \$stage)|Native \$(icacls|helper)/);
+	// Programs it runs are System32's, by their full paths, or ones it checked in Program Files\Chopin.
+	let runs = [...SETUP_SCRIPT.matchAll(/Native (\S+)/g)].map(match => match[1]);
+	expect(runs.length).toBeGreaterThan(0);
+	for (let program of runs) {
+		expect(program).toMatch(
+			/^(\$(fsutil|icacls|takeown|helper|exe)|\(\[IO\.Path\]::Combine\(\$stage,)$/,
+		);
+	}
+	for (let program of ["fsutil", "icacls", "takeown"]) {
+		expect(SETUP_SCRIPT).toContain(`$${program} = [IO.Path]::Combine($sys, '${program}.exe')`);
 	}
 });

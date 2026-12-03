@@ -1,5 +1,11 @@
 import { expect, test } from "bun:test";
-import { parseWindowsCommand, saidWords, WINDOWS_USAGE, windowsSetupWords } from "./windows-setup";
+import {
+	parseWindowsCommand,
+	saidWords,
+	WINDOWS_USAGE,
+	windowsCommand,
+	windowsSetupWords,
+} from "./windows-setup";
 
 test("status says what the Windows setup did, and what to run where it didn't", () => {
 	expect(windowsSetupWords({
@@ -129,3 +135,12 @@ test("what the elevated step did is said in words, and a refusal is one", () => 
 		"This Windows has no NTLM setting for file shares to change, so nothing changed.",
 	);
 });
+
+test.skipIf(process.platform === "win32")(
+	"chopin windows refuses to run anywhere but Windows",
+	async () => {
+		for (let args of [["setup"], ["allow-ntlm"], ["smb-exception", "list"]]) {
+			await expect(windowsCommand(args)).rejects.toThrow("chopin windows runs on Windows only.");
+		}
+	},
+);

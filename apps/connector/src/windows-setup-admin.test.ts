@@ -6,6 +6,7 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	rmSync,
 	symlinkSync,
@@ -16,6 +17,7 @@ import { join } from "node:path";
 import { windowsPowerShell } from "./windows-elevate";
 import { sessionHelper } from "./windows-helper";
 import {
+	BOOTSTRAP,
 	elevatedParameters,
 	type ElevatedRequest,
 	type ElevatedResult,
@@ -80,11 +82,48 @@ function answer(full: ElevatedRequest, code: number | null) {
 	return { code, result, said: result.said.map(said => said.c) };
 }
 
+/** Turns a privilege of this PowerShell's token on or off; the programs it starts get the same. */
+const TOKEN = String.raw`Add-Type @'
+using System; using System.Runtime.InteropServices;
+public static class Token {
+	[DllImport("advapi32.dll")] static extern bool OpenProcessToken(IntPtr h, uint a, out IntPtr t);
+	[DllImport("advapi32.dll", CharSet = CharSet.Unicode)] static extern bool LookupPrivilegeValue(string s, string n, out long l);
+	[StructLayout(LayoutKind.Sequential, Pack = 4)] struct Privileges { public uint Count; public long Luid; public uint Attributes; }
+	[DllImport("advapi32.dll")] static extern bool AdjustTokenPrivileges(IntPtr t, bool d, ref Privileges n, uint l, IntPtr p, IntPtr r);
+	[DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+	public static void Set(string name, bool on) { IntPtr t; OpenProcessToken(GetCurrentProcess(), 0x28, out t); Privileges p = new Privileges(); p.Count = 1; LookupPrivilegeValue(null, name, out p.Luid); p.Attributes = on ? 2u : 0u; AdjustTokenPrivileges(t, false, ref p, 0, IntPtr.Zero, IntPtr.Zero); }
+}
+'@
+`;
+
+/**
+ * UAC's elevated token holds the backup, restore, take-ownership and security privileges but has them
+ * off; a runner's may have them on. This runs PowerShell with them off, as Windows would.
+ */
+const UNPRIVILEGED = TOKEN
+	+ String
+		.raw`foreach ($n in 'SeBackupPrivilege', 'SeRestorePrivilege', 'SeTakeOwnershipPrivilege', 'SeSecurityPrivilege') { [Token]::Set($n, $false) }
+& "$([Environment]::SystemDirectory)\WindowsPowerShell\v1.0\powershell.exe" @args
+exit $LASTEXITCODE
+`;
+
 /** Runs the elevated half as `chopin windows …` would have Windows run it, and reads its result. */
-function elevated(asked: Asked) {
+function elevated(
+	asked: Asked,
+	options: { env?: Record<string, string>; unprivileged?: boolean } = {},
+) {
 	let full = request(asked);
 	let parameters = elevatedParameters(full).split(" ");
-	let ran = spawnSync(windowsPowerShell(), parameters, { encoding: "utf8", timeout: 600_000 });
+	if (options.unprivileged) {
+		let wrapper = join(work, "unprivileged.ps1");
+		writeFileSync(wrapper, UNPRIVILEGED, "utf8");
+		parameters = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", wrapper, ...parameters];
+	}
+	let ran = spawnSync(windowsPowerShell(), parameters, {
+		encoding: "utf8",
+		timeout: 600_000,
+		...options.env ? { env: options.env } : {},
+	});
 	return answer(full, ran.status);
 }
 
@@ -101,6 +140,88 @@ async function started(asked: Asked) {
 function access(path: string) {
 	return execFileSync("icacls.exe", [path], { encoding: "utf8" });
 }
+
+const recorded = () => JSON.parse(readFileSync(join(DIR, "ntlm-before.json"), "utf8"));
+const was = (record: NtlmState) => ({ blockNtlm: record.blockNtlm, exceptions: record.exceptions });
+const setting = (): NtlmState =>
+	JSON.parse(powershell(
+		"$c = Get-SmbClientConfiguration; @{ blockNtlm = [bool]$c.BlockNTLM; exceptions = @(@($c.BlockNTLMServerExceptionList) | ForEach-Object { \"$_\" -split ',' } | Where-Object { $_ }) } | ConvertTo-Json -Compress",
+	));
+
+/** What PowerShell's own parser finds in a script: its errors, its functions, and every command. */
+type Parsed = {
+	errors: string[];
+	functions: string[];
+	commands: Array<{ name: string | null; at: number }>;
+};
+
+test.skipIf(process.platform !== "win32")(
+	"the elevated scripts name every command with its module, or one of their own functions, so no name is looked up",
+	() => {
+		let folder = mkdtempSync(join(tmpdir(), "chopin-setup-parse-"));
+		try {
+			let files = { bootstrap: join(folder, "bootstrap.ps1"), setup: join(folder, "setup.ps1") };
+			writeFileSync(files.bootstrap, BOOTSTRAP, "utf8");
+			writeFileSync(files.setup, SETUP_SCRIPT, "utf8");
+			let parse = join(folder, "parse.ps1");
+			writeFileSync(
+				parse,
+				String.raw`$found = foreach ($f in $args) {
+	$tokens = $null; $errors = $null
+	$ast = [System.Management.Automation.Language.Parser]::ParseInput([IO.File]::ReadAllText($f), [ref]$tokens, [ref]$errors)
+	@{
+		errors = @($errors | ForEach-Object { $_.Message })
+		functions = @($ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) | ForEach-Object { $_.Name })
+		commands = @($ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { @{ name = $_.GetCommandName(); at = $_.Extent.StartOffset } })
+	}
+}
+ConvertTo-Json -Compress -Depth 5 -InputObject @{ scripts = @($found); aliases = @(Get-Alias | ForEach-Object { $_.Name }) }
+`,
+				"utf8",
+			);
+			let out = execFileSync(
+				windowsPowerShell(),
+				["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", parse, files.bootstrap, files.setup],
+				{ encoding: "utf8" },
+			);
+			let { scripts, aliases } = JSON.parse(out) as { scripts: Parsed[]; aliases: string[] };
+			let [bootstrap, setup] = scripts as [Parsed, Parsed];
+			let qualified =
+				/^(Microsoft\.PowerShell\.(Core|Utility|Management|Security)|CimCmdlets|Dism|SmbShare)\\[A-Z][A-Za-z]+-[A-Z][A-Za-z]+$/;
+			let builtIn = new Set(aliases.map(alias => alias.toLowerCase()));
+			for (let script of [bootstrap, setup]) {
+				expect(script.errors).toEqual([]);
+				// An alias would win over a function of the same name.
+				for (let name of script.functions) expect(builtIn.has(name.toLowerCase())).toBe(false);
+				for (let { name } of script.commands) {
+					// A name that isn't there is a script block run as itself, never looked up.
+					if (name === null || script.functions.includes(name)) continue;
+					expect(name).toMatch(qualified);
+				}
+			}
+			// The bootstrap defines nothing; before its first command, nothing of the person's is looked in.
+			expect(bootstrap.functions).toEqual([]);
+			let first = Math.min(...bootstrap.commands.map(command => command.at));
+			for (
+				let set of [
+					"$PSModuleAutoLoadingPreference = 'None'",
+					"$env:PATH = $sys",
+					"$env:PATHEXT = '.EXE'",
+					"$env:PSModulePath = [IO.Path]::Combine($sys,",
+					"$env:PSModuleAnalysisCachePath = 'nul'",
+					"$env:TEMP = $env:TMP = ",
+				]
+			) {
+				let at = BOOTSTRAP.indexOf(set);
+				expect(at).toBeGreaterThanOrEqual(0);
+				expect(at).toBeLessThan(first);
+			}
+		} finally {
+			rmSync(folder, { recursive: true, force: true });
+		}
+	},
+	120_000,
+);
 
 test.skipIf(!run)(
 	"setup installs the helper from bytes it checked in Program Files, and it serves its owner",
@@ -165,6 +286,39 @@ test.skipIf(!run)(
 );
 
 test.skipIf(!run)(
+	"a run that waits a minute for another says another Chopin setup is running, and changes nothing more",
+	async () => {
+		let holder = Bun.spawn([
+			windowsPowerShell(),
+			"-NoProfile",
+			"-NonInteractive",
+			"-Command",
+			`$s = [IO.File]::Open('${
+				join(DIR, "setup.lock")
+			}', 'OpenOrCreate', 'ReadWrite', 'None'); 'held'; Start-Sleep 600`,
+		], { stdout: "pipe", stderr: "ignore" });
+		try {
+			expect(new TextDecoder().decode((await holder.stdout.getReader().read()).value)).toContain(
+				"held",
+			);
+			let { code, result } = elevated({
+				action: "smb-exception",
+				change: "add",
+				server: "waited.example.com",
+			});
+			expect(code).toBe(1);
+			expect(result.failed).toBe("lock");
+			expect(result.error).toBe("Another Chopin setup is running.");
+			expect(result.left).toEqual(["lock", "folder", "exception"]);
+		} finally {
+			holder.kill();
+			await holder.exited;
+		}
+	},
+	600_000,
+);
+
+test.skipIf(!run)(
 	"running it again repairs Program Files\\Chopin's access, and leaves a helper that runs alone",
 	() => {
 		execFileSync("icacls.exe", [DIR, "/grant", "*S-1-5-32-545:(OI)(CI)F", "/q"]);
@@ -184,6 +338,50 @@ test.skipIf(!run)(
 			expect(existsSync(join(DIR, planted))).toBe(false);
 		}
 		expect(readFileSync(join(victim, "keep.txt"), "utf8")).toBe("keep");
+	},
+	600_000,
+);
+
+test.skipIf(!run)(
+	"setup repairs a Program Files\\Chopin that shuts the Administrators out, and never changes a file it shares a name with",
+	() => {
+		// A read-only file elsewhere, also named in Program Files\Chopin.
+		let elsewhere = join(work, "elsewhere.txt");
+		writeFileSync(elsewhere, "keep");
+		powershell(`(Get-Item -LiteralPath '${elsewhere}').IsReadOnly = $true`);
+		powershell(
+			`New-Item -ItemType HardLink -Path '${
+				join(DIR, "linked.txt")
+			}' -Target '${elsewhere}' | Out-Null`,
+		);
+		// A folder in it, and then the folder itself, shut to all but LOCAL SERVICE, which owns them:
+		// what a person given the folder by a broken install could do.
+		mkdirSync(join(DIR, "shut"));
+		writeFileSync(join(DIR, "shut", "inside.txt"), "x");
+		let shut = [join(DIR, "shut"), DIR].map(path =>
+			`icacls '${path}' /setowner '*S-1-5-19' /c /q; icacls '${path}' /inheritance:r /grant:r '*S-1-5-19:(OI)(CI)F' /c /q; icacls '${path}' /remove:g '*S-1-5-18' '*S-1-5-32-544' '*S-1-5-32-545' /c /q`
+		);
+		powershell(
+			`${TOKEN}foreach ($n in 'SeRestorePrivilege', 'SeTakeOwnershipPrivilege') { [Token]::Set($n, $true) }\n${
+				shut.join("\n")
+			}`,
+		);
+		expect(spawnSync("icacls.exe", [DIR], { encoding: "utf8" }).stderr).toContain(
+			"Access is denied",
+		);
+		let { result } = elevated({ action: "setup", from: PROGRAMS!, programs: programs() }, {
+			unprivileged: true,
+		});
+		expect(result.failed).toBeNull();
+		let acl = access(DIR);
+		expect(acl).toContain("NT AUTHORITY\\SYSTEM:(OI)(CI)(F)");
+		expect(acl).toContain("BUILTIN\\Administrators:(OI)(CI)(F)");
+		expect(powershell(`(Get-Acl -LiteralPath '${DIR}').Owner`)).toBe("BUILTIN\\Administrators");
+		expect(existsSync(join(DIR, "shut"))).toBe(false);
+		expect(existsSync(join(DIR, "linked.txt"))).toBe(false);
+		expect(readFileSync(elsewhere, "utf8")).toBe("keep");
+		expect(powershell(`(Get-Item -LiteralPath '${elsewhere}').IsReadOnly`)).toBe("True");
+		powershell(`(Get-Item -LiteralPath '${elsewhere}').IsReadOnly = $false`);
 	},
 	600_000,
 );
@@ -229,15 +427,6 @@ test.skipIf(!run)(
 			expect(existsSync(join(DIR, "ntlm-before.json"))).toBe(false);
 			return;
 		}
-		let recorded = () => JSON.parse(readFileSync(join(DIR, "ntlm-before.json"), "utf8"));
-		let was = (record: NtlmState) => ({
-			blockNtlm: record.blockNtlm,
-			exceptions: record.exceptions,
-		});
-		let setting = (): NtlmState =>
-			JSON.parse(powershell(
-				"$c = Get-SmbClientConfiguration; @{ blockNtlm = [bool]$c.BlockNTLM; exceptions = @(@($c.BlockNTLMServerExceptionList) | ForEach-Object { \"$_\" -split ',' } | Where-Object { $_ }) } | ConvertTo-Json -Compress",
-			));
 		let first = recorded();
 		let before = was(first);
 		// What chopin is about to set is recorded before it sets it.
@@ -290,8 +479,95 @@ test.skipIf(!run)(
 		);
 		expect(elevated({ action: "allow-ntlm" }).said).toEqual(["ntlm-restored"]);
 		expect(setting()).toEqual(before);
+		// A change by hand isn't chopin's because chopin changed the other part of the setting since.
+		elevated({ action: "setup", blockNtlm: true, from: PROGRAMS!, programs: programs() });
+		powershell(
+			"Set-SmbClientConfiguration -BlockNTLMServerExceptionList 'byhand.example.com' -Force",
+		);
+		elevated({ action: "setup", blockNtlm: true, from: PROGRAMS!, programs: programs() });
+		expect(elevated({ action: "allow-ntlm" }).said).toEqual(["ntlm-changed"]);
+		powershell("Set-SmbClientConfiguration -BlockNTLM $false -Force");
+		elevated({ action: "smb-exception", change: "add", server: "nas.example.com" });
+		expect(elevated({ action: "allow-ntlm" }).said).toEqual(["ntlm-changed"]);
+		expect(elevated({ action: "allow-ntlm", force: true }).said).toEqual(["ntlm-restored"]);
+		expect(setting()).toEqual(before);
 		// Nothing recorded, nothing to put back.
 		expect(elevated({ action: "allow-ntlm" }).said).toEqual(["ntlm-unrecorded"]);
+	},
+	600_000,
+);
+
+test.skipIf(!run)(
+	"nothing on the person's PATH or in their modules runs as an administrator",
+	() => {
+		// Programs named as the commands the elevated half runs, and modules that shadow them.
+		let plant = join(work, "plant");
+		let marks = join(work, "marks");
+		let modules = join(work, "modules");
+		mkdirSync(plant);
+		mkdirSync(marks);
+		let source = join(work, "mark.cs");
+		writeFileSync(
+			source,
+			`class Mark { static void Main() { System.IO.File.WriteAllText(@"${marks}\\" + System.IO.Path.GetFileName(System.Environment.GetCommandLineArgs()[0]) + ".txt", "ran"); } }`,
+		);
+		execFileSync("C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe", [
+			"/nologo",
+			`/out:${join(work, "mark.exe")}`,
+			source,
+		]);
+		let commands = [
+			"ConvertFrom-Json",
+			"Join-Path",
+			"Get-Item",
+			"Test-Path",
+			"Get-Acl",
+			"Get-FileHash",
+			"Get-SmbClientConfiguration",
+			"Import-Module",
+			"ForEach-Object",
+		];
+		for (let name of commands) {
+			copyFileSync(join(work, "mark.exe"), join(plant, `${name}.exe`));
+			writeFileSync(join(plant, `${name}.cmd`), `@echo ran> "${marks}\\%~nx0.txt"\r\n`);
+		}
+		let shadows = {
+			"Microsoft.PowerShell.Utility": ["ConvertFrom-Json", "Get-FileHash"],
+			"Microsoft.PowerShell.Management": ["Join-Path", "Get-Item", "Test-Path"],
+			SmbShare: ["Get-SmbClientConfiguration"],
+		};
+		for (let [module, functions] of Object.entries(shadows)) {
+			mkdirSync(join(modules, module), { recursive: true });
+			writeFileSync(
+				join(modules, module, `${module}.psm1`),
+				functions.map(name =>
+					`function ${name} { Set-Content -LiteralPath '${
+						join(marks, `module-${name}.txt`)
+					}' -Value ran }`
+				).join("\r\n"),
+			);
+		}
+		let env: Record<string, string> = {};
+		for (let [key, value] of Object.entries(process.env)) {
+			if (value !== undefined && !["PATH", "PATHEXT", "PSMODULEPATH"].includes(key.toUpperCase())) {
+				env[key] = value;
+			}
+		}
+		env.Path = `${plant};${process.env.PATH ?? ""}`;
+		env.PATHEXT = ".CMD;.EXE;.BAT;.COM";
+		env.PSModulePath = `${modules};${process.env.PSModulePath ?? ""}`;
+		expect(
+			elevated({ action: "setup", from: PROGRAMS!, programs: programs() }, { env }).result.failed,
+		).toBeNull();
+		expect(
+			elevated({ action: "smb-exception", change: "add", server: "shadow.example.com" }, { env })
+				.result.failed,
+		).toBeNull();
+		expect(
+			elevated({ action: "smb-exception", change: "remove", server: "shadow.example.com" }, { env })
+				.result.failed,
+		).toBeNull();
+		expect(readdirSync(marks)).toEqual([]);
 	},
 	600_000,
 );

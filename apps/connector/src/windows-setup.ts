@@ -290,6 +290,7 @@ async function given(withPrograms: boolean, devPrograms?: string): Promise<Given
 /** What each step of the elevated script is, in the person's words. */
 const STEPS: Record<string, string> = {
 	check: "checking what it was asked",
+	lock: "making sure no other Chopin setup runs at the same time",
 	folder: "making C:\\Program Files\\Chopin chopin's own",
 	stage: "checking the programs this chopin carries",
 	programs: "putting the programs in place",
@@ -419,6 +420,19 @@ async function elevate(
 		);
 		return 1;
 	}
+	// Before C:\Program Files\Chopin is chopin's, the elevated step has nowhere to say why it stopped.
+	if (ran.code === 5) {
+		console.error(
+			"Windows' PowerShell refused what chopin asked of it, so nothing was changed. Install chopin again from its release, then run the same command again.",
+		);
+		return 1;
+	}
+	if (ran.code === 6) {
+		console.error(
+			"chopin couldn't make C:\\Program Files\\Chopin its own: it, or Program Files, is a link, or something there stopped it. Have an administrator look at that folder, then run the same command again.",
+		);
+		return 1;
+	}
 	// Written by the elevated step alone, for this person alone, who deletes it once read.
 	let file = join(info.programFiles, "Chopin", "setup", `${full.nonce}.json`);
 	let result: ElevatedResult | undefined;
@@ -458,11 +472,14 @@ export async function windowsCommand(args: string[]): Promise<void> {
 	let info = await machineInfo();
 	if (command.action === "smb-exception-list") {
 		let smb = info.smb;
+		if (smb.state === "unreadable") {
+			console.error(`The NTLM setting for file shares couldn't be read (${smb.error}).`);
+			process.exitCode = 1;
+			return;
+		}
 		console.log(
 			smb.state === "unsupported"
 				? "This Windows has no NTLM setting for file shares."
-				: smb.state === "unreadable"
-				? `The NTLM setting for file shares couldn't be read (${smb.error}).`
 				: smb.exceptions.length
 				? smb.exceptions.join("\n")
 				: "No servers are excepted.",

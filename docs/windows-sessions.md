@@ -79,7 +79,8 @@ whoever runs it. Windows asks an administrator to approve it. If no one approves
 Your `chopin` carries both programs, so nothing is downloaded.
 
 Once approved, the setup runs Windows' own PowerShell, which it finds where Windows says System32
-is. It does these steps, in order:
+is. Before it runs any command, it stops looking at your PATH, your PowerShell modules and your
+temporary folder, so nothing of yours runs as an administrator. It does these steps, in order:
 
 1. It makes `C:\Program Files\Chopin` chopin's own: owned by the Administrators, and writable only
    by SYSTEM and the Administrators. It removes links, anything another account owns, and anything
