@@ -2077,6 +2077,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			documentId => documentId !== yielded.documentId,
 			yielded.documentId,
 		);
+		await endLaunchCopy(machineId, yielded);
 		return true;
 	}
 	/** Bind an item the pool admitted to a pool machine's connection; false when it no longer waits. */
@@ -2144,6 +2145,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function poolMachineLost(machineId: string) {
 		await connections.locked("pool", async () => {
 			for (let item of poolQueue.machineLost(machineId)) {
+				// The copy it left there, should it run on unheard, holds only dead credentials before
+				// it may start anywhere again (G5).
+				await endLaunchCopy(machineId, item);
 				if (item.kind === "planner") {
 					// Its placement goes, and the hold of its link there with it, so the machine that
 					// takes it next can attach; it waits again in the pool's line, at its place.
