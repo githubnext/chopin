@@ -17,6 +17,8 @@
 import { createHash, createHmac, hkdfSync, timingSafeEqual } from "node:crypto";
 
 import { fail } from "./service";
+import { machineUser } from "../storage/model";
+import type { MachineOwner } from "../storage/model";
 
 const CONTEXT = "chopin:mcp-token:v1";
 const PREFIX = "chopin_mcp_";
@@ -134,7 +136,7 @@ export type McpTokenSources = {
  */
 export async function mintMcpToken(
 	sources: McpTokenSources,
-	machine: { id: string; userId: string },
+	machine: { id: string; owner: MachineOwner },
 	from: { planner: string } | { run: string },
 ): Promise<{ token: string; expiresAt: number }> {
 	let now = sources.now();
@@ -145,12 +147,17 @@ export async function mintMcpToken(
 			fail("credential-invalid", "That Planner credential isn't one Chopin gave this machine.");
 		}
 		let expiresAt = issued.expiresAt.getTime();
+		// A pool machine has no owner: its Planners are always someone's.
+		let userId = issued.requester ?? machineUser(machine);
+		if (userId === undefined) {
+			fail("credential-invalid", "That Planner credential isn't one Chopin gave this machine.");
+		}
 		let token = sources.tokens.mint({
 			kind: "planner",
 			machineId: machine.id,
 			documentId: issued.channelId,
 			credential: Buffer.from(digest).toString("base64url"),
-			userId: issued.requester ?? machine.userId,
+			userId,
 			expiresAt,
 		});
 		return { token, expiresAt };

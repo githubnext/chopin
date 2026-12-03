@@ -23,6 +23,7 @@ import { MachineError } from "../../auth/machines";
 import { documentUrl } from "../../channels/document-url";
 import { GitHubError, GitHubTokenError } from "../../github/client";
 import { locateDocument } from "../../mcp/hosted";
+import { machineUser } from "../../storage/model";
 
 import type { HostedAuth } from "../../auth/routes";
 import type { Repository } from "../../github/client";
@@ -42,6 +43,22 @@ export type MachinePlannerAuth =
  * owner, or by `requester` for a teammate's Planner there.
  */
 export type MachineGrant = { machine: StoredMachine; channelId: string; requester?: string };
+
+/**
+ * The owner a machine's own Planner is held by. A pool machine has none: its Planners are always
+ * someone's, held by their requester, so one without is refused for good.
+ */
+function ownerOf(machine: StoredMachine): string {
+	let owner = machineUser(machine);
+	if (owner === undefined) {
+		throw new GitHubTokenError(
+			"A pool machine's Planner runs only for whom it was placed.",
+			401,
+			true,
+		);
+	}
+	return owner;
+}
 
 /** Who a machine's Planner is held by: its owner, or a teammate's Planner's requester. */
 type Holder = Pick<MachineGrant, "machine" | "requester">;
@@ -238,7 +255,7 @@ export class MachinePlanners {
 	 * own GitHub token, or a teammate's own sign-in.
 	 */
 	locate(holder: Holder, document: string) {
-		let userId = holder.requester ?? holder.machine.userId;
+		let userId = holder.requester ?? ownerOf(holder.machine);
 		return this.#use(holder, async token => {
 			let user = await this.#auth.storage.users.get(userId);
 			return locateDocument(this.#auth, {
@@ -283,7 +300,7 @@ export class MachinePlanners {
 	async #delegate({ machine, requester }: Holder): Promise<string> {
 		let id = requester !== undefined
 			? await this.#auth.sessions.delegate(requester, rejected => this.#signIn(requester, rejected))
-			: await this.#auth.sessions.delegate(machine.userId, async rejected => {
+			: await this.#auth.sessions.delegate(ownerOf(machine), async rejected => {
 				try {
 					return await this.#auth.machines.access(
 						await this.#auth.machines.current(machine.id),

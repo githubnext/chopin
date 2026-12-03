@@ -11,6 +11,7 @@ import { MemoryDecisionAnswerStore } from "./decision-answers";
 import { MemoryDecisionInboxStore } from "./decision-inbox";
 import { MemoryDocumentVersionStore } from "./versions";
 import { MemoryMachineStore } from "./machines";
+import { MemoryPoolStore } from "./pool";
 import { MemoryDeferredTurnStore } from "./deferred-turns";
 import { MemoryMcpInvocationStore } from "./mcp-invocations";
 import { MemoryMcpSessionStore } from "./mcp-sessions";
@@ -92,6 +93,7 @@ import type {
 	PlannerCredentialStore,
 	PlannerLinkHoldStore,
 	PlannerModelChoiceStore,
+	PoolStore,
 	RepositoryLoginStore,
 	ResearchWorkspaceStore,
 	SessionStore,
@@ -262,6 +264,11 @@ export class MemoryStorage implements StorageAdapter {
 		() => this.#aiCutoffs.cut(),
 	);
 	readonly machines: MachineStore = this.#machines;
+	readonly pool: PoolStore = new MemoryPoolStore(
+		id => this.#users.has(id),
+		id => this.#machines.has(id),
+		held => this.#assertLease(held),
+	);
 	readonly #plannerHolds = new MemoryPlannerLinkHoldStore({
 		channelExists: id => this.#channels.has(id),
 		userExists: id => this.#users.has(id),

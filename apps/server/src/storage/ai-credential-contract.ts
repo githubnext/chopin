@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 
 import { contractId as id, openedStorage, userAndChannel } from "./contract-support";
 import { StorageError } from "./errors";
+import { machineUser } from "./model";
 import { machine, owner } from "./machine-contract";
 
 import type { StorageFactory } from "./contract-support";
@@ -40,7 +41,7 @@ async function launched(storage: StorageAdapter) {
 		userId,
 		channelId,
 		machineId: input.id,
-		machineOwner: input.userId,
+		machineOwner: machineUser(input)!,
 		launchId,
 		launchDigest,
 		lease,

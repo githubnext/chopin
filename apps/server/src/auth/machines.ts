@@ -4,6 +4,7 @@ import { GitHubError, GitHubTokenError } from "../github/client";
 import { decrypted, encrypted, imported } from "./session";
 
 import type { GitHubTokenGrant } from "../github/client";
+import { machineUser } from "../storage/model";
 import type { Lease, MachineCredentials, MachineRepository, StoredMachine } from "../storage/model";
 import type { StorageAdapter } from "../storage/port";
 
@@ -112,7 +113,7 @@ export class Machines {
 		let now = this.#clock();
 		let machine: StoredMachine = {
 			id: crypto.randomUUID(),
-			userId: input.userId,
+			owner: { kind: "user", userId: input.userId },
 			label: input.label,
 			repositories: input.repositories,
 			autoRun: input.autoRun,
@@ -128,6 +129,27 @@ export class Machines {
 		}
 		await this.#storage.machines.create(machine);
 		if (grant) this.#grants.set(machine.id, grant);
+		return { machine, token };
+	}
+
+	/**
+	 * Pair a pool machine, which an operator's one-time key let pair: the server owns it, so it has
+	 * no owner, no repositories of its own, no automatic work and no GitHub authorization.
+	 */
+	async pairPool(label: string): Promise<{ machine: StoredMachine; token: string }> {
+		let token = TOKEN_PREFIX + randomBytes(32).toString("base64url");
+		let now = this.#clock();
+		let machine: StoredMachine = {
+			id: crypto.randomUUID(),
+			owner: { kind: "pool" },
+			label,
+			repositories: [],
+			autoRun: false,
+			tokenHash: digest(token),
+			createdAt: now,
+			lastSeenAt: now,
+		};
+		await this.#storage.machines.create(machine);
 		return { machine, token };
 	}
 
@@ -178,13 +200,39 @@ export class Machines {
 
 	async revoke(id: string, userId: string): Promise<boolean> {
 		let lease = (this.#options.lease ?? noLease)();
-		let revoked = await this.#storage.machines.revoke(lease, id, userId, this.#clock());
+		return this.#revoked(
+			id,
+			await this.#storage.machines.revoke(lease, id, userId, this.#clock()),
+			found => machineUser(found) === userId,
+		);
+	}
+
+	/** An operator revokes a pool machine, as its owner revokes their own. */
+	async revokePool(id: string): Promise<boolean> {
+		let lease = (this.#options.lease ?? noLease)();
+		return this.#revoked(
+			id,
+			await this.#storage.machines.revokePool(lease, id, this.#clock()),
+			found => found.owner.kind === "pool",
+		);
+	}
+
+	/**
+	 * After a revocation: one that just happened ends the machine here; one that already had, of a
+	 * machine `whose` it was, reads as done; either way its cutoff runs (again), and a failed
+	 * cutoff says so.
+	 */
+	async #revoked(
+		id: string,
+		revoked: boolean,
+		whose: (found: StoredMachine) => boolean,
+	): Promise<boolean> {
 		if (revoked) {
 			this.#forget(id);
 			this.#end(id);
 		} else {
 			let found = await this.#storage.machines.get(id);
-			if (!found || found.userId !== userId || !found.revokedAt) return false;
+			if (!found || !whose(found) || !found.revokedAt) return false;
 		}
 		try {
 			await this.#options.revoked?.(id);
@@ -255,9 +303,12 @@ export class Machines {
 	}
 
 	async #admitted(machine: StoredMachine, grant: Grant): Promise<void> {
+		let userId = machineUser(machine);
+		// A pool machine holds no GitHub authorization, so nothing reaches here for one.
+		if (userId === undefined) throw new MachineError("machine-reauthorize");
 		if (!this.#options.authorize) return;
-		if (await this.#options.authorize(machine.userId, grant.accessToken)) return;
-		await this.revoke(machine.id, machine.userId).catch((error: unknown) => {
+		if (await this.#options.authorize(userId, grant.accessToken)) return;
+		await this.revoke(machine.id, userId).catch((error: unknown) => {
 			if (!(error instanceof MachineCutoffError)) throw error;
 		});
 		throw new MachineError("machine-revoked");
@@ -420,7 +471,7 @@ export class Machines {
 			origin,
 			this.#options.clientId,
 			machine.id,
-			machine.userId,
+			machineUser(machine) ?? null,
 			Buffer.from(machine.tokenHash).toString("base64url"),
 			revision,
 		]);

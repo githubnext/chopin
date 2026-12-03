@@ -18,6 +18,7 @@ import { checkoutOf, serves } from "../experiments/connections";
 import { ExperimentError } from "@chopin/experiment";
 import { ARCHIVED, DISCONNECTED, MACHINE_GONE } from "./connector";
 import { testLease } from "../storage/contract-support";
+import { machineUser } from "../storage/model";
 import { PROVIDER_SECRETS, providerWordsWithSecrets } from "../chat/provider-secrets.test-fixtures";
 import type { GitHub } from "../github/client";
 import type { HostedAuth } from "../auth/routes";
@@ -2595,7 +2596,7 @@ test("a machine disconnected from Chopin ends its running build at once, even on
 			} else {
 				// As when its owner is no longer admitted: Chopin revokes it without a request of theirs.
 				let machine = await context.storage.machines.get(connection.machine);
-				await context.auth.machines.revoke(connection.machine, machine!.userId);
+				await context.auth.machines.revoke(connection.machine, machineUser(machine!)!);
 			}
 			for (let i = 0; i < 50 && context.plan.builds.at(-1)!.state === "running"; i++) {
 				await Bun.sleep(5);

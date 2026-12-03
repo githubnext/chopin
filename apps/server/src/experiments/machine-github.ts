@@ -14,6 +14,7 @@ import type { Machines } from "../auth/machines";
 import type { IssuedTokens } from "./issued-tokens";
 import type { AppPermissions, GitHubAccount, GitHubApp } from "../github/app";
 import type { GitHub } from "../github/client";
+import { machineUser } from "../storage/model";
 import type { StoredMachine } from "../storage/model";
 
 /** A token closer than this to expiring is refreshed before it is handed out. */
@@ -250,11 +251,16 @@ export async function launchGitHubToken(
 					+ "write).",
 		);
 	}
-	let starterId = run?.starter ?? (holder?.kind === "guest" ? holder.requester : machine.userId);
+	// A pool machine has no owner: its check asks nothing of anyone but the App, and every launch on
+	// it is someone's guest launch.
+	let machineOwner = machineUser(machine);
+	if (machineOwner === undefined && request.purpose === "check") return { ok: true };
+	let starterId = run?.starter ?? (holder?.kind === "guest" ? holder.requester : machineOwner);
+	if (starterId === undefined) fail("invalid-request");
 	// A guest launch: one whose requester isn't the machine's owner. Nothing of the owner's goes to
 	// it, and it goes to a machine only where its owner could push too: the owner controls the
 	// host, so it never holds a repository they can't reach.
-	let guest = starterId !== machine.userId;
+	let guest = starterId !== machineOwner;
 	let starter = await deps.user(starterId);
 	if (!starter) {
 		fail("starter-cannot-push", `Chopin doesn't know who started this in ${repository}.`);
@@ -285,10 +291,10 @@ export async function launchGitHubToken(
 				+ `${repository}. They can sign in to Chopin again, then try again.`,
 		);
 	}
-	if (guest) {
+	if (guest && machineOwner !== undefined) {
 		// The machine's owner, asked with their own grant, and fresh: never an answer GitHub gave a
 		// while ago.
-		let ownerLogin = (await deps.user(machine.userId))?.login ?? "The machine's owner";
+		let ownerLogin = (await deps.user(machineOwner))?.login ?? "The machine's owner";
 		let read = deps.github.repository?.bind(deps.github);
 		if (!read) fail("app-cannot-push", `Chopin can't check ${repository}.`);
 		let found = await deps.machines.use(machine, token => read(token, owner, name)).catch(
@@ -307,7 +313,7 @@ export async function launchGitHubToken(
 					+ "else's work there.",
 			);
 		}
-	} else if (!run) {
+	} else if (!run && machineOwner !== undefined) {
 		// The machine's owner, asked with their own grant as the machine's other GitHub calls are.
 		let installedRepository = deps.github.installedRepository?.bind(deps.github);
 		if (!installedRepository) fail("app-cannot-push", `Chopin can't check ${repository}.`);

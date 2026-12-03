@@ -35,6 +35,7 @@ import { MachineError } from "../../auth/machines";
 import { locateDocument } from "../../mcp/hosted";
 import { forbiddenMessage } from "./attachments";
 import { AgentLink } from "./link";
+import { machineUser } from "../../storage/model";
 import { MachinePlanners } from "./machine-planners";
 
 import type { CapabilityCatalog } from "@chopin/agent-link";
@@ -224,7 +225,9 @@ export async function admitAgent(
 			let grant = await planners?.redeem(token);
 			if (!grant) return refusal(401, "unauthorized");
 			// A teammate's Planner on the machine is its requester's, never the machine owner's.
-			let userId = grant.requester ?? grant.machine.userId;
+			let userId = grant.requester ?? machineUser(grant.machine);
+			// A pool machine's Planner is always its requester's.
+			if (userId === undefined) return refusal(401, "unauthorized");
 			let user = await auth.storage.users.get(userId);
 			return {
 				agentLink: true,

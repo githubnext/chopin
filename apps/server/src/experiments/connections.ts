@@ -4,6 +4,8 @@ import type { ResourcesReport, SandboxReport } from "@chopin/protocol/connector"
 import { admit, DEFAULT_CAPS, fairOrder, Turns, under } from "./fair-share";
 import type { Caps, Turn } from "./fair-share";
 import { fail, fingerprint } from "./service";
+import { machineUser } from "../storage/model";
+import type { MachineOwner } from "../storage/model";
 
 /** What a connector says about itself when it asks to pair; a checkout is optional. */
 export type PairingInput = Partial<Omit<Source, "repositoryId">> & { label: string };
@@ -152,6 +154,24 @@ export function serves(connection: Connection, repositoryId: string) {
  */
 export function takesGuests(connection: Connection) {
 	return !!connection.about?.guests && !connection.about.draining;
+}
+
+/**
+ * The owner a pool machine's connections carry. It is no person's user id, so every launch on a
+ * pool machine is a guest launch.
+ */
+export const POOL_OWNER = "chopin:pool";
+/** What a pool machine's connections are called where a person's login would be. */
+export const POOL_LOGIN = "Chopin pool";
+
+/** The owner a machine's connections carry: its owner's user id, or `POOL_OWNER`. */
+export function connectionOwner(machine: { owner: MachineOwner }) {
+	return machineUser(machine) ?? POOL_OWNER;
+}
+
+/** Whether a connection is a pool machine's. */
+export function isPool(connection: Pick<Connection, "owner">) {
+	return connection.owner === POOL_OWNER;
 }
 
 /** The checkout a connection said it has of a repository, if any. */

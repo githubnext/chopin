@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 
 import { contractId as id, openedStorage, testLease, userAndChannel } from "./contract-support";
 import { StorageError } from "./errors";
+import { machineUser } from "./model";
 
 import type { StorageFactory } from "./contract-support";
 import type { CreateMachine } from "./model";
@@ -29,7 +30,7 @@ export function machine(userId: string, overrides: Partial<CreateMachine> = {}):
 	let now = new Date("2026-01-02T03:04:05.000Z");
 	return {
 		id: id("machine"),
-		userId,
+		owner: { kind: "user", userId },
 		label: "laptop",
 		repositories: [{
 			repositoryId: id("repository"),
@@ -536,15 +537,124 @@ export function machineContract(name: string, factory: StorageFactory) {
 				await storage.machines.revoke(await testLease(storage), revoked.id, userId, now);
 				// The database may hold other tests' machines; this owner's are the ones to read.
 				let ids = async () =>
-					(await storage.machines.shared()).filter(value => value.userId === userId)
+					(await storage.machines.shared()).filter(value => machineUser(value) === userId)
 						.map(value => value.id);
 				expect(await ids()).toEqual([shared.id]);
 				expect((await storage.machines.shared()).find(value => value.id === shared.id))
-					.toMatchObject({ userId, shared: true });
+					.toMatchObject({ owner: { kind: "user", userId }, shared: true });
 				await storage.machines.share(plain.id, userId, true);
 				expect((await ids()).sort()).toEqual([shared.id, plain.id].sort());
 				await storage.machines.share(shared.id, userId, false);
 				expect(await ids()).toEqual([plain.id]);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("keeps a pool machine nobody owns: only an operator's revocation ends it", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let userId = await owner(storage);
+				let pool = machine(userId, {
+					owner: { kind: "pool" },
+					repositories: [],
+					autoRun: false,
+					credentials: undefined,
+				});
+				delete pool.credentials;
+				let own = machine(userId);
+				for (let input of [pool, own]) await storage.machines.create(input);
+				expect(await storage.machines.get(pool.id)).toMatchObject({ owner: { kind: "pool" } });
+				expect((await storage.machines.get(pool.id))?.credentials).toBeUndefined();
+				// The database may hold other tests' pool machines.
+				expect((await storage.machines.pool()).map(value => value.id)).toContain(pool.id);
+				expect((await storage.machines.pool()).map(value => value.id)).not.toContain(own.id);
+				expect((await storage.machines.list(userId)).map(value => value.id)).toEqual([own.id]);
+				// Nobody's own changes reach it, and their revocation doesn't either.
+				let now = new Date("2026-01-05T03:04:05.000Z");
+				expect(await storage.machines.rename(pool.id, userId, "renamed")).toBe(false);
+				expect(await storage.machines.share(pool.id, userId, true)).toBe(false);
+				expect(await storage.machines.revoke(await testLease(storage), pool.id, userId, now))
+					.toBe(false);
+				// Nor does the pool's revocation reach a person's machine.
+				expect(await storage.machines.revokePool(await testLease(storage), own.id, now)).toBe(
+					false,
+				);
+				expect(await storage.machines.revokePool(await testLease(storage), pool.id, now)).toBe(
+					true,
+				);
+				expect(await storage.machines.revokePool(await testLease(storage), pool.id, now)).toBe(
+					false,
+				);
+				expect((await storage.machines.get(pool.id))?.revokedAt).toEqual(now);
+				expect((await storage.machines.pool()).map(value => value.id)).not.toContain(pool.id);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("spends a pool pairing key once, for its label, before it expires; a newer one replaces it", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let operator = await owner(storage);
+				let lease = await testLease(storage);
+				let label = id("pool-vm");
+				let at = new Date("2026-01-05T03:00:00.000Z");
+				let later = new Date("2026-01-05T03:20:00.000Z");
+				let key = (seed: number) => ({
+					id: id("key"),
+					digest: bytes(32, seed),
+					label,
+					createdBy: operator,
+					createdAt: at,
+					expiresAt: new Date("2026-01-05T03:15:00.000Z"),
+				});
+				let first = key(7);
+				await storage.pool.mintPairingKey(lease, first);
+				expect(await storage.pool.spendPairingKey(lease, first.digest, "another-label", at))
+					.toBeUndefined();
+				expect(await storage.pool.spendPairingKey(lease, first.digest, label, later))
+					.toBeUndefined();
+				// A newer key for the label replaces the one not spent yet.
+				let second = key(8);
+				await storage.pool.mintPairingKey(lease, second);
+				expect(await storage.pool.spendPairingKey(lease, first.digest, label, at)).toBeUndefined();
+				expect(await storage.pool.spendPairingKey(lease, second.digest, label, at)).toBe(second.id);
+				expect(await storage.pool.spendPairingKey(lease, second.digest, label, at)).toBeUndefined();
+				let paired = machine(operator, {
+					owner: { kind: "pool" },
+					repositories: [],
+					autoRun: false,
+				});
+				delete paired.credentials;
+				await storage.machines.create(paired);
+				await storage.pool.pairedWith(second.id, paired.id);
+			} finally {
+				await storage.close();
+			}
+		});
+
+		it("keeps pool status tokens until revoked, and each person's pool caps", async () => {
+			let storage = await openedStorage(factory);
+			try {
+				let operator = await owner(storage);
+				let at = new Date("2026-01-05T03:00:00.000Z");
+				let token = {
+					id: id("status"),
+					digest: bytes(32, 9),
+					name: "deploy",
+					createdBy: operator,
+					createdAt: at,
+				};
+				await storage.pool.createStatusToken(token);
+				expect(await storage.pool.statusToken(token.digest)).toMatchObject({ id: token.id });
+				expect(await storage.pool.revokeStatusToken(token.id, at)).toBe(true);
+				expect(await storage.pool.revokeStatusToken(token.id, at)).toBe(false);
+				expect(await storage.pool.statusToken(token.digest)).toBeUndefined();
+				await storage.pool.setCaps({ userId: operator, planners: 2, runs: 3 });
+				await storage.pool.setCaps({ userId: operator, planners: 1, runs: 4 });
+				expect((await storage.pool.caps()).filter(value => value.userId === operator))
+					.toEqual([{ userId: operator, planners: 1, runs: 4 }]);
 			} finally {
 				await storage.close();
 			}
