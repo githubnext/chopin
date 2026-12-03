@@ -244,9 +244,24 @@ export function group(
 			continue;
 		}
 
-		append(result, { ...row, author: row.author });
+		let message: Message = { ...row, author: row.author };
+		if (shows(message)) append(result, message);
 	}
 	return result;
+}
+
+/**
+ * Whether a message has anything for its row to draw. A turn files each tool call made after its
+ * words on an entry of its own, which has nothing left once the turn's calls are drawn on its first
+ * row, and a block of words can arrive empty or as whitespace. Such an entry is left out here, at
+ * presentation, so the turn offsets that count the server's entries stay true: drawn, it was a row
+ * of no height whose toolbar and time took the pointer in the gap between its neighbours.
+ */
+function shows(message: Message): boolean {
+	return message.author.kind !== "agent" || !!message.text.trim() || !!message.working
+		|| !!message.workDisconnected || !!message.tools?.length || !!message.images?.length
+		|| !!message.refusedImages?.length
+		|| !!message.attachments?.length || !!message.reactions?.length;
 }
 
 function append(result: Group[], message: Message): void {

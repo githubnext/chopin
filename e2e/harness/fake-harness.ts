@@ -13,7 +13,7 @@ import type {
 import { HEADING_TOOL_NAMES } from "../../apps/server/src/harness/tool-names";
 import { sessionContextOf } from "../../apps/server/src/chat/session-context";
 import { nameDocument } from "./fake-heading";
-import { READER_REPLY } from "./fixtures";
+import { READER_REPLY, TEXT_BLOCKS } from "./fixtures";
 import type { scopeSnapshot } from "../../apps/server/src/questions/decision-followup";
 
 type FakeHarnessSettings = {
@@ -82,6 +82,11 @@ const RETRY_CONTEXT_PROMPT = /RETRY-CONTEXT-(\d) (\S+)/;
 const RETRY_PARTIAL = "Partial draft before the failure.";
 const RETRY_ERROR = "503 Service Unavailable";
 const retryAttempts = new Map<string, number>();
+/**
+ * Reads the plan before each of `TEXT_BLOCKS`' blocks and writes it, then reads it once more and
+ * thinks, as a turn between its steps does, until it is stopped.
+ */
+const BLOCKS_PROMPT = /TEXT-BLOCKS-(ONE|MANY)/;
 const THREAD_ECHO_PROMPT = "THREAD-ECHO";
 const USAGE_REPORT_PROMPT = "USAGE-REPORT";
 const USAGE_WARN_PROMPT = "USAGE-WARN";
@@ -792,6 +797,28 @@ export function createFakeHarness(
 								}
 								finish();
 								settled.resolve();
+							} catch (err) {
+								turn.emit({ type: "error", error: err });
+								settled.reject(err);
+							} finally {
+								turn.abortSignal?.removeEventListener("abort", onAbort);
+							}
+						})();
+					} else if (BLOCKS_PROMPT.test(requested)) {
+						void (async () => {
+							let blocks =
+								TEXT_BLOCKS[BLOCKS_PROMPT.exec(requested)![1] as keyof typeof TEXT_BLOCKS];
+							try {
+								for (let block of blocks) {
+									await callTool("read_plan");
+									if (turn.abortSignal?.aborted) return;
+									let id = crypto.randomUUID();
+									turn.emit({ type: "text-start", id });
+									turn.emit({ type: "text-delta", id, delta: block });
+									turn.emit({ type: "text-end", id });
+								}
+								await callTool("read_plan");
+								await settled.promise;
 							} catch (err) {
 								turn.emit({ type: "error", error: err });
 								settled.reject(err);

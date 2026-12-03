@@ -45,6 +45,37 @@ function reference(): Chat.Reference {
 	};
 }
 
+/** A read of the plan, done or still running. */
+function read(id: string, status: Chat.Activity["status"] = "done"): Chat.Activity[] {
+	return [{ id, name: "read_plan", status }];
+}
+
+/**
+ * A turn as the server files it: each tool call made after words on an entry of its own, and its
+ * blocks of words between them, an empty block and a block of whitespace among them.
+ */
+function blocksTurn(ending: Chat.Entry[] = []): Chat.Entry[] {
+	return [
+		entry("prompt", { kind: "member", handle: "ana" }, "@chopin probe it"),
+		{ ...entry("first-read", { kind: "agent" }, ""), tools: read("read-1") },
+		entry("probe", { kind: "agent" }, "Probe the associated-future-type design."),
+		{ ...entry("second-read", { kind: "agent" }, ""), tools: read("read-2") },
+		entry("empty-block", { kind: "agent" }, ""),
+		{ ...entry("third-read", { kind: "agent" }, ""), tools: read("read-3") },
+		entry("blank-block", { kind: "agent" }, " \n\n"),
+		{ ...entry("fourth-read", { kind: "agent" }, ""), tools: read("read-4") },
+		entry("final", { kind: "agent" }, "Now the final mutation run with the robust check."),
+		...ending,
+	];
+}
+
+/** The messages each group draws a row for, by id. */
+function rowIds(groups: ReturnType<typeof group>): string[][] {
+	return groups.map(item =>
+		item.kind === "messages" ? item.messages.map(message => message.id) : []
+	);
+}
+
 describe("transcript groups", () => {
 	it("adds one temporary Planner message while a turn has no response", () => {
 		expect(group([], working())).toEqual([{
@@ -320,6 +351,91 @@ describe("transcript groups", () => {
 		);
 		expect(messages.find(item => item.id === "prose")?.tools).toMatchObject([{ id: "read" }]);
 		expect(messages.find(item => item.id === "tool-entry")?.tools).toBeUndefined();
+	});
+
+	describe("a turn's words between its tool steps", () => {
+		it("draws a row only for the work and each block with words while the turn works", () => {
+			let entries = blocksTurn([
+				{ ...entry("last-read", { kind: "agent" }, ""), tools: read("read-5", "running") },
+			]);
+			let groups = group(entries, working());
+
+			expect(rowIds(groups)).toEqual([["prompt"], ["first-read", "probe", "final"]]);
+			let work = groups[1]?.kind === "messages" ? groups[1].messages[0] : undefined;
+			expect(work?.working).toBe(true);
+			expect(work?.tools?.map(tool => tool.id)).toEqual([
+				"read-1",
+				"read-2",
+				"read-3",
+				"read-4",
+				"read-5",
+			]);
+		});
+
+		it("draws no row under one block of words for the step after it", () => {
+			let entries = [
+				...blocksTurn().slice(0, 3),
+				{ ...entry("last-read", { kind: "agent" }, ""), tools: read("read-5") },
+			];
+
+			expect(rowIds(group(entries, working()))).toEqual([["prompt"], ["first-read", "probe"]]);
+		});
+
+		it("draws the same rows once the turn has ended", () => {
+			let entries = blocksTurn([
+				{ ...entry("last-read", { kind: "agent" }, ""), tools: read("read-5") },
+			]);
+			let completed = [{
+				turnId: "turn-1",
+				entryOffset: 1,
+				endOffset: entries.length,
+				anchorId: "first-read",
+			}];
+
+			expect(rowIds(group(entries, undefined, completed))).toEqual([
+				["prompt"],
+				["first-read", "probe", "final"],
+			]);
+			expect(rowIds(group(entries, undefined, [], completed[0]))).toEqual([
+				["prompt"],
+				["first-read", "probe", "final"],
+			]);
+		});
+
+		it("draws no row for a block of no words outside a turn, and keeps the rows around it one group", () => {
+			let groups = group([
+				entry("m1", { kind: "member", handle: "ana" }),
+				entry("blank", { kind: "agent" }, "\n"),
+				entry("m2", { kind: "member", handle: "ana" }),
+			]);
+
+			expect(rowIds(groups)).toEqual([["m1", "m2"]]);
+		});
+
+		it("keeps a row of no words that shows images, files or reactions", () => {
+			let image: Chat.Image = { src: "/images/cap.png", width: 640, height: 480 };
+			let attachment: Chat.Attachment = {
+				id: "file",
+				name: "notes.txt",
+				kind: "file",
+				mimeType: "text/plain",
+				size: 12,
+			};
+			let groups = group([
+				{ ...entry("pictured", { kind: "agent" }, ""), images: [image] },
+				{
+					...entry("refused", { kind: "agent" }, " "),
+					refusedImages: [{ before: 0, reason: "Image couldn't be shown: it was too large." }],
+				},
+				{ ...entry("filed", { kind: "agent" }, ""), attachments: [attachment] },
+				{
+					...entry("reacted", { kind: "agent" }, ""),
+					reactions: [{ emoji: "✅", handles: ["ana"] }],
+				},
+			]);
+
+			expect(rowIds(groups)).toEqual([["pictured", "refused", "filed", "reacted"]]);
+		});
 	});
 
 	it("keeps one inspectable work anchor while its connection is offline", () => {
