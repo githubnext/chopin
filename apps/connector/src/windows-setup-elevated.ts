@@ -124,7 +124,8 @@ function Gone($p) {
 function Say($c, $more) { $o = @{ c = $c }; if ($more) { $o += $more }; $script:r.said += $o }
 function Did($s) { $script:r.done += $s }
 function Smb { $c = Get-SmbClientConfiguration; if ($c.PSObject.Properties.Name -notcontains 'BlockNTLM') { return $null }; $c }
-function List($c) { @(@($c.BlockNTLMServerExceptionList) | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+# The servers excepted are a set, of names Windows matches whatever their case: sorted, once each.
+function List($c) { @(@($c.BlockNTLMServerExceptionList) | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Sort-Object -Unique) }
 function Servers($l) { foreach ($s in $l) { if ("$s" -cnotmatch $server) { throw "The servers excepted include $s, which isn't a server's name or address, so nothing changed." } } }
 # MoveFileEx, declared in memory: Add-Type would compile it through a temporary folder the person can write.
 $emit = [AppDomain]::CurrentDomain.DefineDynamicAssembly((New-Object Reflection.AssemblyName 'ChopinSetup'), 'Run').DefineDynamicModule('ChopinSetup').DefineType('Kernel32', 'Public, Class')
@@ -141,7 +142,7 @@ function Wrote { Save $wrote (Now (Smb)) }
 function Recorded {
 	$b = $null; try { $b = [IO.File]::ReadAllText($record) | ConvertFrom-Json } catch {}
 	if (-not $b -or $b.blockNtlm -isnot [bool]) { return $null }
-	$l = @($b.exceptions | Where-Object { $_ }); Servers $l
+	$l = @($b.exceptions | Where-Object { $_ } | Sort-Object -Unique); Servers $l
 	@{ blockNtlm = $b.blockNtlm; exceptions = $l; intent = $b.intent }
 }
 # What chopin last wrote: ntlm-wrote.json, or before it wrote anything, the setting it found.
@@ -168,7 +169,7 @@ function Intend($c, $next) {
 # Each part of the setting is what chopin last wrote, or what it was about to write.
 function Ours($n, $last, $intent) {
 	# The same servers, in any order or case.
-	$same = { param($a, $b) (@(@($a) | Sort-Object) -join ',') -eq (@(@($b) | Sort-Object) -join ',') }
+	$same = { param($a, $b) (@(@($a) | Sort-Object -Unique) -join ',') -eq (@(@($b) | Sort-Object -Unique) -join ',') }
 	($n.blockNtlm -eq $last.blockNtlm -or ($intent -and $n.blockNtlm -eq $intent.blockNtlm)) -and ((& $same $n.exceptions $last.exceptions) -or ($intent -and (& $same $n.exceptions $intent.exceptions)))
 }
 function Stage {
@@ -254,6 +255,7 @@ function Exception {
 	$name = "$($in.server)"
 	$l = @($l | Where-Object { $_ -ne $name })
 	if ($in.change -ceq 'add') { $l += $name }
+	$l = @($l | Sort-Object -Unique)
 	Intend $c @{ blockNtlm = [bool]$c.BlockNTLM; exceptions = @($l) }
 	if ($l.Count) { Set-SmbClientConfiguration -BlockNTLMServerExceptionList ($l -join ',') -Force } else { Reset-SmbClientConfiguration -BlockNTLMServerExceptionList -Force }
 	Wrote

@@ -273,6 +273,23 @@ test.skipIf(!run)(
 		expect(elevated({ action: "allow-ntlm" }).said).toEqual(["ntlm-restored"]);
 		expect(setting()).toEqual(before);
 		expect(existsSync(join(DIR, "ntlm-before.json"))).toBe(false);
+		// The servers excepted are a set: written back in a stable order, and the same servers in
+		// another order and case are still what chopin set.
+		elevated({ action: "setup", blockNtlm: true, from: PROGRAMS!, programs: programs() });
+		elevated({ action: "smb-exception", change: "add", server: "nas.example.com" });
+		elevated({ action: "smb-exception", change: "add", server: "Alpha.example.com" });
+		expect(setting().exceptions.filter(server => /^(alpha|nas)\.example\.com$/i.test(server)))
+			.toEqual([
+				"Alpha.example.com",
+				"nas.example.com",
+			]);
+		powershell(
+			`Set-SmbClientConfiguration -BlockNTLMServerExceptionList '${
+				["NAS.EXAMPLE.COM", "alpha.example.com", ...before.exceptions].join(",")
+			}' -Force`,
+		);
+		expect(elevated({ action: "allow-ntlm" }).said).toEqual(["ntlm-restored"]);
+		expect(setting()).toEqual(before);
 		// Nothing recorded, nothing to put back.
 		expect(elevated({ action: "allow-ntlm" }).said).toEqual(["ntlm-unrecorded"]);
 	},
