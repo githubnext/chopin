@@ -174,6 +174,15 @@ flowchart LR
 	SL --> CM[Canonical MDX]
 ```
 
+A browser that opens a document is answered with the document first (`plan:open`: its Yjs state,
+anchors and limits). The server then lets its event loop turn once, so what other rooms sent
+meanwhile is served, and only then reads and sends the rest in one step: questions, comments, the
+Chat history and the conversation state. The document's queue is not held across that turn, so a
+change someone makes during it is saved, or refused and undone, before the rest is read, and what
+the room was told about it reaches the browser between the reply and the rest. Building a long
+Chat's history takes a while; the document does not wait for it, and other rooms wait only while
+that one frame is built and sent.
+
 ## Human edit flow
 
 1. Typing updates Lexical in the browser, producing a Yjs update held locally until acknowledged.
