@@ -37,6 +37,8 @@ export type Machine = {
 	shared: boolean;
 	/** Teammates' documents it still runs the Planner of after sharing stopped, until their work finishes. */
 	finishing?: number;
+	/** Shared, but its chopin is too old to run teammates' work apart from its owner's. */
+	guestsUpdate?: boolean;
 	/** The CPUs and memory its agents may use; null until its connector says how big it is. */
 	resources?: MachineResources | null;
 };

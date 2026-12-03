@@ -198,6 +198,9 @@ function Dash({ label }: { label: string }) {
 	);
 }
 
+/** What an owner is told of a shared machine whose chopin can't run teammates' work apart yet. */
+export const GUESTS_UPDATE = "Teammates' work won't run here until you update chopin.";
+
 /** What sharing a machine with teammates does, as the switch's tooltip and the phone row say. */
 export const SHARE_DETAIL =
 	"Teammates see this machine in their list and can choose it for a document or make it their "
@@ -217,11 +220,15 @@ function ShareSwitch(
 	let finishingId = useId();
 	let shared = isTeammate(machine) || machine.shared;
 	let finishing = !isTeammate(machine) && !machine.shared && finishingWords(machine);
+	// Its owner is told why teammates' work doesn't run there yet.
+	let note = finishing || (!isTeammate(machine) && machine.shared && machine.guestsUpdate
+		? GUESTS_UPDATE
+		: undefined);
 	return (
 		<span className="machines-stack">
 			<button
 				aria-checked={shared}
-				aria-describedby={finishing ? finishingId : undefined}
+				aria-describedby={note ? finishingId : undefined}
 				aria-label={`Share ${machine.label} with teammates`}
 				className="machines-switch"
 				data-tooltip={shared ? "Shared with teammates" : "Share with teammates"}
@@ -232,7 +239,7 @@ function ShareSwitch(
 			>
 				<span aria-hidden="true" className="machines-switch-thumb" />
 			</button>
-			{finishing && <span className="machines-secondary" id={finishingId}>{finishing}</span>}
+			{note && <span className="machines-secondary" id={finishingId}>{note}</span>}
 		</span>
 	);
 }
@@ -251,7 +258,7 @@ type CopyItem = { label: string; command: string };
 
 function copiesFor(machine: Machine, recommended: string | null): CopyItem[] {
 	return [
-		...(updateAvailable(machine.version, recommended)
+		...(updateAvailable(machine.version, recommended) || machine.guestsUpdate
 			? [{ label: "Copy update command", command: UPDATE_COMMAND }]
 			: []),
 		...(machine.reauthorize
@@ -691,6 +698,8 @@ export function MachineDetail(
 								<span className="machines-secondary">
 									{!own.shared && finishingWords(own)
 										? `${finishingWords(own)}. Each stops when its current work finishes.`
+										: own.shared && own.guestsUpdate
+										? GUESTS_UPDATE
 										: SHARE_DETAIL}
 								</span>
 							</span>
