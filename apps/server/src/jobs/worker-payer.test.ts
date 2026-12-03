@@ -172,6 +172,21 @@ describe("the model a worker runs, from its payer's own accounts", () => {
 		expect((await workerCredential(binding, bo, true, sessions)).model).toBeUndefined();
 	});
 
+	it("goes as it is under the Copilot SDK where their Copilot's list can't be read for a moment, as a Chat turn's does", async () => {
+		let blip = await workerCredential(binding, bo, true, sessions, {
+			own: undefined,
+			copilot: true,
+		});
+		expect(blip.model!(opus.id)).toBe(opus.id);
+		expect(blip.model!("")).toBe("");
+		// Where it is read, it names one their Copilot offers.
+		let read = await workerCredential(binding, bo, true, sessions, {
+			own: { models: [sol], default: { model: sol.id } },
+			copilot: true,
+		});
+		expect(read.model!(opus.id)).toBe(sol.id);
+	});
+
 	it("is, for the machine's own person, the operator's only where their catalog offers it, else their default, and none where it can't be read", async () => {
 		let named = async (own: Wire.ModelCatalog | undefined) =>
 			(await workerCredential(binding, bo, true, sessions, { own, linkOwn: true })).model!;
