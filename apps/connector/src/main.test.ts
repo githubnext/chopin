@@ -7,6 +7,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import {
+	CONNECTOR_GUESTS_HEADER,
 	CONNECTOR_PROTOCOL_HEADER,
 	CONNECTOR_UPDATE_REQUIRED,
 	CONNECTOR_VERSION_HEADER,
@@ -65,6 +66,8 @@ async function connect(
 	let requests: Array<[string, string | null, string | null]> = [];
 	/** What each registration and pairing sent. */
 	let bodies: Array<[string, unknown]> = [];
+	/** Whether each registration said the connector runs guest launches apart. */
+	let guests: Array<string | null> = [];
 	let interrupted = false;
 	let chopin = Bun.serve({
 		hostname: "127.0.0.1",
@@ -86,6 +89,9 @@ async function connect(
 			}
 			if (path === "/api/connector/pairings" || path === "/api/connector/connections") {
 				bodies.push([path, await request.clone().json()]);
+			}
+			if (path === "/api/connector/connections") {
+				guests.push(request.headers.get(CONNECTOR_GUESTS_HEADER));
 			}
 			if (path === "/api/connector/pairings") {
 				return Response.json({ id: "pairing", secret: "secret", url: "http://x", code: "AB" });
@@ -149,6 +155,7 @@ async function connect(
 			stderr: await new Response(connector.stderr).text(),
 			requests,
 			bodies,
+			guests,
 			directory,
 			url,
 		};
@@ -248,6 +255,8 @@ test("connect outside any checkout connects the machine with no checkout of its 
 	let started = await connect("nothing", ["--", "agent"]);
 	expect(started.code, started.stderr).toBe(0);
 	expect(started.stdout).toContain("It clones each repository the first time work needs it.");
+	// Its microVMs run a teammate's work apart from everything of its owner's, which it says.
+	expect(started.guests).toEqual(["1"]);
 	// Pairing names no repository; the connection names no checkout.
 	expect(started.bodies.map(([path, body]) => [path, Object.keys(body as object).sort()])).toEqual([
 		["/api/connector/pairings", ["label"]],
@@ -943,7 +952,7 @@ test("a connect whose agent fails its start check lets go of its microVMs and th
 	}
 });
 
-test("a connect removes what guest launches of a connector that crashed left before it opens its microVMs or takes any work", async () => {
+test("a connect removes what guest launches of a connector that crashed left, once its sandbox has ended what that one left running, before it takes any work", async () => {
 	let root = await realpath(await checkout());
 	let directory = await mkdtemp(join(scratch, "state-"));
 	// What a connector killed mid-launch left: a guest run's folder, with its token, and a guest
@@ -957,7 +966,9 @@ test("a connect removes what guest launches of a connector that crashed left bef
 	process.env.CHOPIN_CONNECTOR_STATE_DIR = directory;
 	process.env.CHOPIN_URL = "http://127.0.0.1:9";
 	let leftAsItOpened: boolean | undefined;
+	let forgotten: string[] = [];
 	try {
+		// It fails its agent's start check, before it pairs or asks Chopin anything.
 		await runCli(
 			["connect", root, "--install-service", "--install", "true", "--", "no-such-agent"],
 			{
@@ -966,11 +977,17 @@ test("a connect removes what guest launches of a connector that crashed left bef
 				recipes: hostRecipes,
 				openSandbox: async options => {
 					leftAsItOpened = existsSync(join(directory, "guests"));
-					return hostSandbox({ work: join(options.directory, "work") });
+					return hostSandbox({
+						work: join(options.directory, "work"),
+						forgetDisk: async disk => void forgotten.push(disk),
+					});
 				},
 			},
 		);
-		expect(leftAsItOpened).toBe(false);
+		// Its sandbox ends what the dead connector left running first, which may hold the folders.
+		expect(leftAsItOpened).toBe(true);
+		expect(existsSync(join(directory, "guests"))).toBe(false);
+		expect(forgotten).toEqual([join(directory, "guests", "planners", "D_1.disk")]);
 	} finally {
 		process.exitCode = 0;
 		for (

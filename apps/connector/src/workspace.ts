@@ -824,7 +824,8 @@ export async function prepareWorkspace(
 	probe: StartProbe = processStart(),
 	/** Credential configuration for git, through the environment, to fetch the run's commit. */
 	env: Record<string, string> = {},
-	journal?: string,
+	/** A guest launch's: its journal's place, and git with none of the person's configuration. */
+	guest?: { journal: string },
 ) {
 	// A `commondir` made in the checkout's git directory by an agent of an earlier release would
 	// send git to configuration it wrote. The connector's git doesn't look at it, but nothing else
@@ -843,7 +844,7 @@ export async function prepareWorkspace(
 		throw new Error("Repository differs from the authorized run.");
 	}
 	let attempt = runAttempt(input.id, generation);
-	let journalPath = journal ?? join(directory, "runs", `${attempt}.json`);
+	let journalPath = guest?.journal ?? join(directory, "runs", `${attempt}.json`);
 	await mkdir(dirname(journalPath), { recursive: true, mode: 0o700 });
 	let file;
 	try {
@@ -875,6 +876,7 @@ export async function prepareWorkspace(
 			cwd: root,
 			timeout: 120_000,
 			env: { ...process.env, ...env, GIT_TERMINAL_PROMPT: "0" },
+			...guest ? { alone: true } : {},
 		}).catch(error => {
 			let lines = String((error as { stderr?: unknown }).stderr ?? "").trim().split("\n");
 			let detail = redacted(

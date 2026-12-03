@@ -334,6 +334,37 @@ test("the connector's git reads of the person's own configuration only what a fe
 	expect(await ask("http.proxy")).toBe("http://proxy.example:3128");
 });
 
+test("a guest launch's git reads none of the person's or the system's configuration: not their credentials, URL rewrites or filters", async () => {
+	let made = repository("guest");
+	let env = person(
+		made.root,
+		"[http]\n\textraHeader = Authorization: Bearer the-owner-s-token\n"
+			+ '[url "https://owner:ghp_owner0123456789@github.com/"]\n\tinsteadOf = https://github.com/\n'
+			+ '[filter "lfs"]\n\tsmudge = git-lfs smudge -- %f\n\trequired = true\n'
+			+ "[core]\n\tautocrlf = true\n",
+	);
+	let ask = async (alone: boolean) =>
+		String(
+			(await gitAsync(["config", "--list"], {
+				cwd: made.repo,
+				env,
+				...alone ? { alone: true } : {},
+			}).catch(() => ({ stdout: "" }))).stdout,
+		).toLowerCase();
+	// The owner's own launches read them, as their fetch and checkout need.
+	let owner = await ask(false);
+	expect(owner).toContain("http.extraheader");
+	expect(owner).toContain("insteadof");
+	expect(owner).toContain("filter.lfs.smudge");
+	let guest = await ask(true);
+	for (let setting of ["extraheader", "insteadof", "the-owner-s-token", "filter.lfs", "autocrlf"]) {
+		expect({ setting, read: guest.includes(setting) }).toEqual({ setting, read: false });
+	}
+	// What is reset for every command of the connector's still is.
+	expect(guest).toContain("core.hookspath=/dev/null");
+	expect(hostGitEnvironment(env, undefined, [], true).GIT_CONFIG_NOSYSTEM).toBe("1");
+});
+
 test("the copy of the person's configuration is in the state directory, in a folder of this process's that the next connector removes only once the process is gone", () => {
 	let base = join(scratch, "state");
 	let previous = process.env.CHOPIN_HOME;

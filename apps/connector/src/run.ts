@@ -515,7 +515,7 @@ export async function runWork(
 				implementation ? undefined : claim.generation,
 				undefined,
 				credentials,
-				guest?.journal,
+				guest ? { journal: guest.journal } : undefined,
 			);
 		// Runs that go side by side in one repository fetch their commits into it one at a time; a
 		// guest launch's clone is its own.
@@ -940,7 +940,8 @@ export async function runWork(
 		await release();
 		if (prepared) await endWorkspace(prepared, outcome).catch(() => {});
 		// Its tokens were revoked and its microVM is gone: what it left on the host goes too.
-		if (guest) await endGuestLaunch(guest);
+		// One Windows still holds open goes at the next start's sweep.
+		if (guest) await endGuestLaunch(guest).catch(() => {});
 		await heartbeat;
 		// Its question to Chopin, if its launch ended meanwhile, is over before the run's reports.
 		await launchEnded;

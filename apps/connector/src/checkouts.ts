@@ -110,17 +110,20 @@ function githubUrl(repository: string) {
 
 /**
  * Runs git `args` for `repository` (a clone or a fetch of it) with the credential configuration
- * `env` gives, in `cwd`; a failure says what of it failed, without any credential.
+ * `env` gives, in `cwd`; a failure says what of it failed, without any credential. A guest launch's
+ * runs `alone`, with none of the person's or the system's git configuration and no filter.
  */
 async function gitFor(
 	repository: string,
 	env: Record<string, string>,
 	args: string[],
 	cwd?: string,
+	alone = false,
 ) {
 	try {
 		await gitAsync(args, {
 			...(cwd ? { cwd } : {}),
+			...alone ? { alone: true, noFilters: true } : {},
 			env: { ...process.env, ...env, GIT_TERMINAL_PROMPT: "0" },
 			timeout: 30 * 60_000,
 			maxBuffer: 16 * 1024 * 1024,
@@ -249,14 +252,22 @@ export function checkouts(options: { directory: string; registered: Registered }
 			let env = gitCredentials((await token()).file, repository);
 			await rm(path, { recursive: true, force: true });
 			await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-			await gitFor(repository, env, [
-				"clone",
-				"--quiet",
-				...files ? [] : ["--no-checkout"],
-				"--",
-				githubUrl(repository),
-				path,
-			]);
+			// None of the machine owner's git configuration, which could name their credentials or a
+			// filter of theirs to run: only the launch's own token, through the environment.
+			await gitFor(
+				repository,
+				env,
+				[
+					"clone",
+					"--quiet",
+					...files ? [] : ["--no-checkout"],
+					"--",
+					githubUrl(repository),
+					path,
+				],
+				undefined,
+				true,
+			);
 			return { root: await realpath(path), env };
 		},
 	};
