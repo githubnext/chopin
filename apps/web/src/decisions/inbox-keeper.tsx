@@ -24,8 +24,8 @@ export default function DecisionInboxKeeper(
 ) {
 	let inbox = useDecisionInbox(true);
 	useEffect(() => onInbox(inbox), [inbox, onInbox]);
-	// Each change the open list reads is read here too: an answered card moves on to past ones.
-	let found = useDecisionHistory(query, shown, inbox.reads);
+	// A card that leaves the open list is read again here: an answered one moves on to past ones.
+	let found = useDecisionHistory(query, shown, inbox.reads, inbox.dropped);
 	// A decision reopened since the search read it is in the open list, not among past ones.
 	let history = useMemo(() => ({ ...found, cards: pastCards(found.cards, inbox.cards) }), [
 		found,

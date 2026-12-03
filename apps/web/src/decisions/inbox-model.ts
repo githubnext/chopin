@@ -167,6 +167,15 @@ export function withoutCard(state: InboxState, key: string, savedAt?: number): I
 	return { ...state, documents };
 }
 
+/**
+ * A card the list held is no longer in it: answered, closed or out of reach, so the past
+ * decisions may have changed. Cards that only arrive, or change in place, are not.
+ */
+export function cardsLeft(before: InboxState, after: InboxState): boolean {
+	let held = new Set(inboxCards(after).map(cardKey));
+	return inboxCards(before).some(card => !held.has(cardKey(card)));
+}
+
 /** Repositories the person can no longer read leave with every card of theirs. */
 export function withoutRepositories(
 	state: InboxState,

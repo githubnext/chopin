@@ -12,6 +12,7 @@ import {
 	applyDocumentRead,
 	applyWholeRead,
 	cardKey,
+	cardsLeft,
 	EMPTY_INBOX,
 	inboxCards,
 	sendRead,
@@ -29,10 +30,12 @@ export type DecisionInbox = {
 	cards: readonly DecisionInboxCard[];
 	status: DecisionInboxStatus;
 	/**
-	 * Rises each time a read of the list, or of a document, is taken in: a card that left the list
-	 * may be among the past decisions now.
+	 * Rises each time a card leaves the list, answered, closed or out of reach: it may be among the
+	 * past decisions now. A read that changes nothing, or only adds cards, leaves it.
 	 */
 	reads: number;
+	/** The repositories GitHub last refused the person, whose past decisions leave too. */
+	dropped: ReadonlySet<string>;
 	/** Read the whole list again. */
 	reload: () => void;
 	/** The socket says a document's cards changed: read that document again. */
@@ -69,12 +72,15 @@ export function useDecisionInbox(enabled: boolean): DecisionInbox {
 	let [status, setStatus] = useState<DecisionInboxStatus>("loading");
 	let [shown, setShown] = useState<ReadonlySet<string>>(() => new Set());
 	let [reads, setReads] = useState(0);
+	let [dropped, setDropped] = useState<ReadonlySet<string>>(() => new Set());
 	let current = useRef(state);
 	let commit = useCallback((update: (state: InboxState) => InboxState) => {
-		let next = update(current.current);
-		if (next === current.current) return;
+		let before = current.current;
+		let next = update(before);
+		if (next === before) return;
 		current.current = next;
 		setState(next);
+		if (cardsLeft(before, next)) setReads(value => value + 1);
 	}, []);
 
 	let whole = useRef<{ running: boolean; again: boolean; at: number }>({
@@ -107,7 +113,6 @@ export function useDecisionInbox(enabled: boolean): DecisionInbox {
 			({ cards, refused, unavailable }) => {
 				if (!live.current) return;
 				commit(state => applyWholeRead(state, cards, request.sent, unavailable));
-				setReads(value => value + 1);
 				read.at = Date.now();
 				setStatus("ready");
 				// GitHub's answer can pass, either way: both are asked about again.
@@ -145,7 +150,6 @@ export function useDecisionInbox(enabled: boolean): DecisionInbox {
 				commit(state =>
 					applyDocumentRead(state, channelId, request.sent, result.channelRevision, result.cards)
 				);
-				setReads(value => value + 1);
 			},
 			() => {
 				// Its cards stay as they were until a read succeeds.
@@ -184,6 +188,7 @@ export function useDecisionInbox(enabled: boolean): DecisionInbox {
 	}, [commit, readDocument]);
 	let dropRepositories = useCallback((repositoryIds: string[]) => {
 		commit(state => withoutRepositories(state, repositoryIds));
+		setDropped(new Set(repositoryIds));
 	}, [commit]);
 
 	let outbox = useRef(new Map<string, DecisionInboxCard>());
@@ -233,6 +238,7 @@ export function useDecisionInbox(enabled: boolean): DecisionInbox {
 	return useMemo(() => ({
 		cards,
 		documentChanged,
+		dropped,
 		dropRepositories,
 		reads,
 		reload,
@@ -240,5 +246,16 @@ export function useDecisionInbox(enabled: boolean): DecisionInbox {
 		seen,
 		status,
 		unseen,
-	}), [cards, documentChanged, dropRepositories, reads, reload, saved, seen, status, unseen]);
+	}), [
+		cards,
+		documentChanged,
+		dropped,
+		dropRepositories,
+		reads,
+		reload,
+		saved,
+		seen,
+		status,
+		unseen,
+	]);
 }

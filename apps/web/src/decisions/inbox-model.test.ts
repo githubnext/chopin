@@ -4,6 +4,7 @@ import {
 	applyDocumentRead,
 	applyWholeRead,
 	cardKey,
+	cardsLeft,
 	compareCards,
 	dayGroup,
 	dayGroups,
@@ -250,6 +251,29 @@ describe("search", () => {
 				expect(new Set(keys).size).toBe(keys.length);
 			}
 		}
+	});
+});
+
+describe("past decisions read again", () => {
+	test("only when a card leaves the open list, not for a read that changes nothing or adds", () => {
+		let first = sendRead(EMPTY_INBOX);
+		let open = applyWholeRead(first.state, [card("a"), card("b")], first.sent);
+		expect(cardsLeft(EMPTY_INBOX, open)).toBe(false);
+		// The same list read again, as when the window comes back into use.
+		let again = sendRead(open);
+		let same = applyWholeRead(again.state, [card("a"), card("b")], again.sent);
+		expect(cardsLeft(open, same)).toBe(false);
+		// A card asked, or one changed in place, as when someone starts an answer in its document.
+		let read = sendRead(same, "doc-a");
+		let asked = applyDocumentRead(read.state, "doc-a", read.sent, 2, [
+			card("a", { draft: true }),
+			card("b"),
+			card("c"),
+		]);
+		expect(cardsLeft(same, asked)).toBe(false);
+		// One answered here or elsewhere, or out of reach.
+		expect(cardsLeft(asked, withoutCard(asked, "doc-a/b", 3))).toBe(true);
+		expect(cardsLeft(asked, withoutRepositories(asked, ["R_pet"]))).toBe(true);
 	});
 });
 

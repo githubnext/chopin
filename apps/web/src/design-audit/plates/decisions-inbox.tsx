@@ -39,6 +39,8 @@ const PROJECT_DOCUMENTS = [
 
 function noop() {}
 
+const NONE_DROPPED: ReadonlySet<string> = new Set();
+
 function Sidebar({ children }: { children: ReactNode }) {
 	return (
 		<div className="project-sidebar design-audit-inbox-sidebar" data-tooltip-edge="">
@@ -174,6 +176,7 @@ function InboxSpecimen(
 			cards,
 			documentChanged: noop,
 			dropRepositories: noop,
+			dropped: NONE_DROPPED,
 			reads: 0,
 			reload: noop,
 			saved: card => setCards(current => current.filter(value => cardKey(value) !== cardKey(card))),
@@ -218,6 +221,7 @@ function PastSpecimen(
 			cards: CARDS,
 			documentChanged: noop,
 			dropRepositories: noop,
+			dropped: NONE_DROPPED,
 			reads: 0,
 			reload: noop,
 			saved: noop,
@@ -239,6 +243,60 @@ function PastSpecimen(
 					route={{ channelId: card.channelId, cardId: card.id, past: true }}
 					self="olivia"
 				/>
+			</DecisionInboxContext.Provider>
+		</div>
+	);
+}
+
+/**
+ * A past decision opened again since its row was read: its own read finds nothing, the list reads
+ * its document again and finds it open, and the inbox goes to its open address.
+ */
+function ReopenedSpecimen({ card, label }: { card: DecisionHistoryCard; label: string }) {
+	let [cards, setCards] = useState<readonly DecisionInboxCard[]>(CARDS);
+	let [route, setRoute] = useState<DecisionRoute>({
+		channelId: card.channelId,
+		cardId: card.id,
+		past: true,
+	});
+	let reopened: DecisionInboxCard = {
+		...CARDS[0]!,
+		id: card.id,
+		channelId: card.channelId,
+		documentTitle: card.documentTitle,
+		path: card.path,
+		title: card.title,
+		status: "reopened",
+	};
+	let host = useMemo<DecisionInboxHost>(() => ({
+		inbox: {
+			cards,
+			documentChanged: channelId => {
+				if (channelId === card.channelId) setCards(current => [...current, reopened]);
+			},
+			dropped: NONE_DROPPED,
+			dropRepositories: noop,
+			reads: 0,
+			reload: noop,
+			saved: noop,
+			seen: noop,
+			status: "ready",
+			unseen: () => false,
+		},
+		navigate: destination => setRoute(parseDecisionPath(destination) ?? {}),
+		routes: {
+			answer: () => Promise.reject(new Error("not answered here")),
+			detail: async () => ({
+				...inboxFixtureDetail(CARDS[0]!),
+				card: { ...reopened, revision: 3 },
+			}),
+			past: async () => undefined,
+		},
+	}), [cards, card]);
+	return (
+		<div aria-label={label} className="design-audit-inbox-frame" role="group">
+			<DecisionInboxContext.Provider value={host}>
+				<DecisionInboxPage route={route} self="olivia" />
 			</DecisionInboxContext.Provider>
 		</div>
 	);
@@ -315,7 +373,7 @@ export function DecisionsInboxPlate() {
 					<StateLabel>Past decisions under the open ones, one on screen</StateLabel>
 					<Rows
 						cards={CARDS.slice(0, 2)}
-						currentPastKey={cardKey(PAST[0]!)}
+						currentPastKey={cardKey(PAST[2]!)}
 						history={pastDecisions("ready", 1, noop)}
 						total={2}
 					/>
@@ -437,6 +495,10 @@ export function DecisionsInboxPlate() {
 				<div>
 					<StateLabel>Inbox, a past decision that can't be found</StateLabel>
 					<PastSpecimen card={PAST[5]!} label="Past decision, not found" missing />
+				</div>
+				<div>
+					<StateLabel>Inbox, a past decision opened again since</StateLabel>
+					<ReopenedSpecimen card={PAST[0]!} label="Past decision, opened again" />
 				</div>
 			</div>
 		</AuditPlate>

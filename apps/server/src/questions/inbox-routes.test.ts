@@ -274,6 +274,47 @@ describe("decisions inbox routes", () => {
 		expect(refused.refused).toEqual(["R_read", "R_denied"]);
 	});
 
+	it("ends past decisions on their last page, whether or not it is full", async () => {
+		for (let count of [24, 25, 26, 50]) {
+			let context = await setup();
+			await context.project("R_push", "push");
+			context.github.repositories.set("octo-org/push", repository("R_push", "push"));
+			await context.document({
+				repositoryId: "R_push",
+				name: "push",
+				title: "Many",
+				cards: Array.from({ length: count }, (_, index) => ({
+					id: `card-${String(index).padStart(2, "0")}`,
+					askedAt: 1_000 + index,
+					status: "answered",
+					answer: "Yes",
+				})),
+			});
+			for (let q of ["", "?q=yes"]) {
+				let sizes: number[] = [];
+				let cursor: string | undefined;
+				do {
+					let separator = q ? "&" : "?";
+					let response = await context.send(
+						`/api/decisions/history${q}${
+							cursor ? `${separator}cursor=${encodeURIComponent(cursor)}` : ""
+						}`,
+					);
+					expect(response?.status).toBe(200);
+					let found = await response!.json() as DecisionHistoryPage;
+					sizes.push(found.cards.length);
+					cursor = found.next;
+				} while (cursor && sizes.length < 5);
+				// No page follows the last, so nothing offers to show more past it.
+				expect({ count, q, sizes }).toEqual({
+					count,
+					q,
+					sizes: count === 24 ? [24] : count === 25 ? [25] : count === 26 ? [25, 1] : [25, 25],
+				});
+			}
+		}
+	});
+
 	it("pages a search with a cursor, and refuses a search it cannot run", async () => {
 		let context = await setup();
 		await context.project("R_push", "push");
@@ -316,6 +357,8 @@ describe("decisions inbox routes", () => {
 				"/api/decisions/history?q=yes&q=no",
 				"/api/decisions/history?q=yes&cursor=nope!",
 				"/api/decisions/history?cursor=nope!",
+				`/api/decisions/history?cursor=${first.next}&cursor=${first.next}`,
+				`/api/decisions?cursor=${first.next}&cursor=${first.next}`,
 			]
 		) {
 			expect({ path, status: (await context.send(path))?.status }).toEqual({ path, status: 400 });

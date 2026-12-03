@@ -147,7 +147,8 @@
 }
 
 /* On the current row's darker shade the quiet line steps up an ink, so it still reads at AA. */
-.decision-row[aria-current="page"] :is(.decision-row-place, .decision-row-age) {
+.decision-row[aria-current="page"]
+	:is(.decision-row-place, .decision-row-age, .decision-row-outcome) {
 	color: var(--color-text-secondary);
 }
 

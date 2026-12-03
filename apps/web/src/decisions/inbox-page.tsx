@@ -665,6 +665,9 @@ function PastDecision(
 			detail => {
 				if (controller.signal.aborted) return;
 				setFound(detail ? { key, status: "ready", detail } : { key, status: "missing" });
+				// Not settled any more, perhaps: its document's open cards are read again, and one
+				// opened again goes to its open address.
+				if (!detail) host?.inbox?.documentChanged(channelId);
 			},
 			() => {
 				if (!controller.signal.aborted) setFound({ key, status: "error" });

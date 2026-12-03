@@ -293,6 +293,12 @@ function single(url: URL, name: string): string | null | false {
 	return values[0] ?? null;
 }
 
+/** The `cursor` asked for: none, the one given, or false for a malformed or repeated one. */
+function cursorParam(url: URL): DecisionInboxCursor | undefined | false {
+	let value = single(url, "cursor");
+	return value === false ? false : decodedCursor(value || null);
+}
+
 /** Each question's answer: option ids, or written text, as `answerDecision` takes them. */
 function answers(value: unknown): DecisionInboxAnswer["answers"] | undefined {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
@@ -367,7 +373,7 @@ export function registerDecisionInboxRoutes(
 			let session = await auth.sessions.authenticate(request);
 			if (!session) return json({ error: "authentication required" }, 401);
 			let channelId = single(url, "channel");
-			let cursor = decodedCursor(single(url, "cursor") || null);
+			let cursor = cursorParam(url);
 			if (channelId === false || cursor === false || channelId !== null && cursor !== undefined) {
 				return json({ error: "invalid decisions request" }, 400);
 			}
@@ -427,19 +433,23 @@ export function registerDecisionInboxRoutes(
 			// No query lists every settled decision; one with no words, or too many, is refused.
 			let query = single(url, "q");
 			let words = query === null ? [] : query === false ? undefined : searchWords(query);
-			let cursor = decodedCursor(single(url, "cursor") || null);
+			let cursor = cursorParam(url);
 			if (!words || cursor === false) return json({ error: "invalid decisions search" }, 400);
 			// The same projects, checked against GitHub the same way, as the open list reads.
 			let found = await readable(auth, session);
+			// One row past the page says whether another follows, so the last page has no `next`.
 			let rows = await storage.decisionInbox.history({
 				repositoryIds: found.readable.map(item => item.repository.id),
 				words,
-				limit: DECISION_HISTORY_PAGE,
+				limit: DECISION_HISTORY_PAGE + 1,
 				...(cursor ? { after: cursor } : {}),
 			});
-			let next = nextCursor(rows, DECISION_HISTORY_PAGE);
+			let shown = rows.slice(0, DECISION_HISTORY_PAGE);
+			let next = rows.length > DECISION_HISTORY_PAGE
+				? nextCursor(shown, DECISION_HISTORY_PAGE)
+				: undefined;
 			let page: DecisionHistoryPage = {
-				cards: rows.map(historyWire),
+				cards: shown.map(historyWire),
 				...(next ? { next } : {}),
 				unavailable: found.unavailable,
 				refused: found.refused,
