@@ -29,6 +29,11 @@ export interface CodingAgent {
 	image: string[];
 	/** Shell commands that install the agent into its microVM image when `npm install -g` alone is not enough. */
 	imageInstall?: string[];
+	/**
+	 * Windows PowerShell commands that install the agent into a Windows machine's tools directory when
+	 * `npm install -g` alone is not enough there.
+	 */
+	imageInstallWindows?: string[];
 	/** Extra executables beyond `acp[0]` that must be present in the built image. */
 	imagePrograms?: string[];
 	/** The ACP command `chopin connect --agent <id>` starts. */
@@ -109,6 +114,7 @@ export const AGENTS: readonly CodingAgent[] = [
 			'ln -sfn ../atomic/current/atomic "$npm_config_prefix/bin/atomic"',
 			"npm install -g @bastani/atomic-acp@0.0.25",
 		],
+		imageInstallWindows: ["npm install -g '@bastani/atomic@0.10.27' '@bastani/atomic-acp@0.0.25'"],
 		imagePrograms: ["atomic"],
 		acp: ["atomic-acp"],
 		// atomic-acp passes the arguments after its own -- to every Atomic it starts.
