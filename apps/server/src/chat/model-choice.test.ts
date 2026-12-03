@@ -9,7 +9,6 @@ import { broadcast, tell } from "../wire";
 import { authenticatedMemory } from "./job-authenticated-memory.test-fixtures";
 import {
 	chooseModel,
-	fallbackNotice,
 	modelState,
 	publishModelState,
 	sessionModel,
@@ -1405,13 +1404,12 @@ describe("where each turn runs on the AI accounts of whoever caused it", () => {
 			model: "acme/small",
 			notice: "high reasoning is no longer available for this model, so chopin used its default.",
 		});
-		let fellBack = await turnModel(deps, opened.channel.id, bo);
-		expect(fellBack.model).toBeUndefined();
-		expect(fellBack.thinkingLevel).toBeUndefined();
-		expect(fellBack.notice).toBeUndefined();
-		expect(fallbackNotice(fellBack.fallback!, "other/medium")).toBe(
-			"This turn runs Medium, the default of @bo's AI accounts: they don't offer Small.",
-		);
+		// Theirs lacks it: the client is told their own default outright, never left to pick one from
+		// the machine's list.
+		expect(await turnModel(deps, opened.channel.id, bo)).toEqual({
+			model: "other/medium",
+			notice: "This turn runs Medium, the default of @bo's AI accounts: they don't offer Small.",
+		});
 		// A list that can't be told now: the choice goes as it is, and their provider decides.
 		expect(await turnModel(deps, opened.channel.id, cy)).toEqual({
 			model: "acme/small",
@@ -1425,11 +1423,21 @@ describe("where each turn runs on the AI accounts of whoever caused it", () => {
 			userId: "U_test",
 			updatedAt: new Date(),
 		});
-		let level = await turnModel(deps, opened.channel.id, bo);
-		expect(level).toMatchObject({ model: "acme/large" });
-		expect(level.thinkingLevel).toBeUndefined();
-		expect(fallbackNotice(level.fallback!, "acme/large")).toBe(
-			"This turn runs Large at its own reasoning level: @bo's AI accounts don't offer high reasoning for it.",
-		);
+		expect(await turnModel(deps, opened.channel.id, bo)).toEqual({
+			model: "acme/large",
+			notice: "This turn runs Large at its own reasoning level: @bo's AI accounts don't offer "
+				+ "high reasoning for it.",
+		});
+		// Nothing chosen: their default, named outright; a list with no default, its first model.
+		await opened.storage.plannerModelChoices.put(opened.lease, {
+			channelId: opened.channel.id,
+			userId: "U_test",
+			updatedAt: new Date(),
+		});
+		expect(await turnModel(deps, opened.channel.id, bo)).toEqual({ model: "other/medium" });
+		deps.accounts = async () => ({ models: own.models });
+		expect(await turnModel(deps, opened.channel.id, bo)).toEqual({ model: "other/medium" });
+		deps.accounts = async () => ({ models: [...own.models].reverse() });
+		expect(await turnModel(deps, opened.channel.id, bo)).toEqual({ model: "acme/large" });
 	});
 });

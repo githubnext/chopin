@@ -177,6 +177,7 @@ export async function answerFromInbox(
 				decisionId: input.cardId,
 				revision: input.revision,
 				resolver: input.resolver,
+				by: input.userId,
 				answers: input.answers,
 			},
 			{

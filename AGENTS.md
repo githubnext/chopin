@@ -308,10 +308,15 @@ durable.
   a new catalog launch (`onStaleCatalog`, once per launch); a launch that runs models reaches
   the person's accounts as they are when each request is sent. A session's launch is its turn's
   person's only for a client offering `turn-launches` (`#ownOnly` in `link.ts` refuses anyone
-  else's turn on an older one), whose grants then name the person in `payer` (`personId`, an HMAC
+  else's turn on an older one, and `#ownSetup` on one without `ai-credentials` wherever Chopin hands
+  out launches; `plannerRunsPerPerson` is `AgentLink.perPerson`), whose grants then name the person in `payer` (`personId`, an HMAC
   like `accountId`), and whose `/mcp` calls name the session's launch in `x-chopin-launch`
   (`sessionLaunch`, `mcpCaller`); a Planner's call no live session launch names is made as nobody
-  (`HostedCaller.launch.unpaid`).
+  (`HostedCaller.launch.unpaid`). A revision's `DocumentTarget.cause` is only ever what
+  its commit states (its editor or author, `publish`/`publishStaged`'s `cause`, a Planner turn's
+  room fixed as the turn starts with `DocumentRoom.turn`), never guessed from a turn running
+  meanwhile; one nobody states is null, and its description job names `payerId: null`, which runs
+  on nobody's accounts.
   An end or a session's close is in force in the
   process the moment it is asked, before storage deletes the rows (`#ending`), while a
   session launch replaced by renewal stays live for a two-minute grace period

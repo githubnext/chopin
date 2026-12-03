@@ -180,24 +180,12 @@ export type DocumentTarget = {
 	newSession?: boolean;
 	/**
 	 * Who caused this revision, whose AI accounts the work it sets off runs on: its `author`, or,
-	 * for a change Chopin wrote, the person who caused the Planner turn that wrote it. In memory only.
+	 * for a change Chopin wrote, the person who caused the Planner turn that wrote it. Null for one
+	 * nobody caused (an edit made as nobody, or in a turn nobody caused), which sets off no work on
+	 * anyone's accounts; absent where a commit said nothing of it. In memory only.
 	 */
-	cause?: string;
+	cause?: string | null;
 };
-
-/**
- * Who caused the Planner turn running in a document now, its Chat's or a thread's: whose change a
- * revision Chopin writes meanwhile is.
- */
-function turnCause(plan: Plan): string | undefined {
-	let chat = plan.chat;
-	if (!chat) return undefined;
-	if (chat.busy && chat.payer) return chat.payer.userId;
-	for (let thread of chat.childChats?.values() ?? []) {
-		if (thread.busy && thread.payer) return thread.payer.userId;
-	}
-	return undefined;
-}
 
 /** Durable MCP context for a document created through the hosted surface. */
 export type CreationMetadata = {
@@ -264,8 +252,8 @@ type Persistence = Backend & {
 	/** The person an MCP rewrite is committing for; credited in history but not an editor. */
 	author?: string;
 	/**
-	 * Who caused the Planner turn whose edit is committing, credited nowhere (`publish`); null when
-	 * nobody did, not even a turn running meanwhile (`turnCause`).
+	 * Who caused the change committing, credited nowhere (`publish`, `publishStaged`): the person
+	 * whose Planner turn or own action made it. Null, or absent, when nobody did.
 	 */
 	cause?: string | null;
 	/** The committing rewrite is a restore, which history keeps as its own session. */
@@ -1108,8 +1096,8 @@ async function commitHosted(
 		}
 		if (update && sourceChanged && notifyDocumentPersisted && durable.onDocumentPersisted) {
 			try {
-				let cause = durable.editor ?? durable.author
-					?? (durable.cause === null ? undefined : durable.cause ?? turnCause(plan));
+				// A change nobody says was theirs is nobody's: never guessed from a turn running meanwhile.
+				let cause = durable.editor ?? durable.author ?? durable.cause ?? null;
 				durable.onDocumentPersisted({
 					channelId: durable.channelId,
 					revision: captured.revision,
@@ -1120,7 +1108,7 @@ async function commitHosted(
 						? { author: durable.editor ?? durable.author }
 						: {}),
 					...(durable.newSession ? { newSession: true } : {}),
-					...(cause ? { cause } : {}),
+					cause,
 				});
 			} catch (err) {
 				console.warn(`[plan] could not schedule derived work for ${durable.channelId}:`, err);
@@ -2120,14 +2108,17 @@ export class ImplementationActiveError extends Error {
 	}
 }
 
-/** Commit a staged document and sidecar before bringing the live room forward. */
+/**
+ * Commit a staged document and sidecar before bringing the live room forward. `cause`, as for
+ * `publish`: who caused the Planner turn that wrote it, null for a turn nobody caused.
+ */
 export async function publishStaged(
 	plan: Plan,
 	server: Server<SocketData>,
 	roomId: string,
 	candidate: Plan,
 	mutation?: room.Mutation,
-	options?: { notifyDocumentPersisted?: boolean; agent?: boolean },
+	options?: { notifyDocumentPersisted?: boolean; agent?: boolean; cause?: string | null },
 ): Promise<void> {
 	if (implementationActive(plan)) throw new ImplementationActiveError();
 	if (
@@ -2162,15 +2153,20 @@ export async function publishStaged(
 			createHash("sha256").update(mutation.update).digest("hex")
 		}`
 		: `state:${crypto.randomUUID()}`;
-	await commitHosted(
-		plan,
-		mutation?.update,
-		operationId,
-		capture(candidate),
-		false,
-		[],
-		options?.notifyDocumentPersisted !== false,
-	);
+	plan.persistence.cause = options?.cause;
+	try {
+		await commitHosted(
+			plan,
+			mutation?.update,
+			operationId,
+			capture(candidate),
+			false,
+			[],
+			options?.notifyDocumentPersisted !== false,
+		);
+	} finally {
+		plan.persistence.cause = undefined;
+	}
 	if (mutation) {
 		Y.applyUpdate(plan.document.doc, mutation.update);
 		await room.settle();
@@ -2211,7 +2207,7 @@ export async function rewrite(
 	record: ((source: string, revision: number) => McpUpdateRecord) | undefined,
 	/**
 	 * The person whose MCP client sent the rewrite, so history can credit them; null for one made as
-	 * nobody (a Planner's call in no live turn), which nobody caused, a turn running meanwhile included.
+	 * nobody (a Planner's call in no live turn), which nobody caused.
 	 */
 	author?: string | null,
 ): Promise<edit.Result> {

@@ -11,8 +11,9 @@ const HISTORY_READ = 50;
 /**
  * Whose AI accounts a background job's worker runs on under the remote harness: whoever caused the
  * work. A job asked for on someone's behalf names them in its input (`EnqueueJob.payerId`): a
- * document's description, whoever caused the revision it describes; History's summaries, whoever
- * opened History and asked for them first. A research turn's evidence and answer: whoever asked the
+ * document's description, whoever caused the revision it describes, or nobody (null) for a revision
+ * nobody caused, which runs on nobody's; History's summaries, whoever opened History and asked for
+ * them first. A research turn's evidence and answer: whoever asked the
  * turn. A job that names nobody, as one queued before jobs named their payer: a description, the
  * latest person whose edits History shows at or before its revision; summaries, the newest person
  * whose sessions they summarise. Undefined when nobody can be named.
@@ -22,7 +23,13 @@ export async function jobPayer(
 	storage: Pick<StorageAdapter, "research" | "versions" | "users">,
 ): Promise<Payer | undefined> {
 	let input = (job.input ?? {}) as { payerId?: unknown };
-	let userId = typeof input.payerId === "string" ? input.payerId : await caused(job, storage);
+	// Named in the job (null: nobody caused it, and nobody is guessed for it), else guessed for a
+	// job queued before jobs named their payer.
+	let userId = typeof input.payerId === "string"
+		? input.payerId
+		: input.payerId === null
+		? undefined
+		: await caused(job, storage);
 	let user = userId ? await storage.users.get(userId) : undefined;
 	return user ? { userId: user.id, handle: user.login } : undefined;
 }

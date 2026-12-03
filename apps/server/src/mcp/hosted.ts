@@ -616,6 +616,7 @@ export function hosted(
 										decisionId: payload.decisionId,
 										revision: payload.revision,
 										resolver: user.login,
+										by: user.id,
 										...(payload.optionIds !== undefined ? { optionIds: payload.optionIds } : {}),
 										...(payload.text !== undefined ? { text: payload.text } : {}),
 										...(payload.answers !== undefined ? { answers: payload.answers } : {}),

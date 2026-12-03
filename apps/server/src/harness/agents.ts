@@ -122,17 +122,19 @@ export function createPlannerAgent(
 		prepareCall: ({ options, ...rest }) => {
 			let turnTools: ToolSet = { ...rest.tools, ...options.githubTools };
 			if (noting) turnTools[THREAD_NOTE_TOOL_NAME] = threadNoteTool(options.tellChat);
+			// What this turn's tools write is its person's, however late they commit.
+			let room = options.room.turn?.() ?? options.room;
 			return {
 				...rest,
 				model: options.model,
 				instructions: options.instructions,
 				tools: reaction ? {} : reporting(
-					scopedJobTools(turnTools, options.room),
-					options.room,
+					scopedJobTools(turnTools, room),
+					room,
 					options.toolSignal,
 				),
 				toolsContext: Object.fromEntries(names.map(name => [name, {
-					room: options.room,
+					room,
 					repository: options.repository,
 					owner: options.owner,
 				}])),

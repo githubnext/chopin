@@ -45,6 +45,8 @@ export type AnswerDecisionInput = {
 	decisionId: string;
 	revision: number;
 	resolver: string;
+	/** The answering person's id, whose change the answer's revision is (`DocumentTarget.cause`). */
+	by?: string;
 	optionIds?: string[];
 	text?: string;
 	answers?: { [questionId: string]: DecisionAnswerValue };
@@ -206,7 +208,9 @@ async function settleClaimed(
 	resolver: string,
 	claim: Store.Claim,
 	claimedAnswers: Question.Answer[],
-	onCommitted?: (intent: NonNullable<ReturnType<typeof settleIntent>>) => void,
+	onCommitted: ((intent: NonNullable<ReturnType<typeof settleIntent>>) => void) | undefined,
+	/** The answering person's id, whose change its revision is; null where nobody is named. */
+	cause: string | null,
 ): Promise<SettleAttempt> {
 	let invalid: string | undefined;
 	let failure: unknown;
@@ -314,25 +318,32 @@ async function settleClaimed(
 					closed: new Map(plan.questions.closed),
 				};
 				let complete = Store.stage(stagedQuestions, claim);
-				await Service.publishStaged(plan, server, roomId, {
-					...plan,
-					document: stagedDocument,
-					questions: stagedQuestions,
-					records,
-					conversationPlanPendingEffects: effects,
-					pendingCardActions: pending(
-						plan,
-						record,
-						{
-							kind: "decided",
-							id: cardId,
-							actor: resolver,
-							optionIds,
-						},
-						at,
-						claimedAnswers.map(Question.summarize).join("; "),
-					),
-				}, mutation);
+				await Service.publishStaged(
+					plan,
+					server,
+					roomId,
+					{
+						...plan,
+						document: stagedDocument,
+						questions: stagedQuestions,
+						records,
+						conversationPlanPendingEffects: effects,
+						pendingCardActions: pending(
+							plan,
+							record,
+							{
+								kind: "decided",
+								id: cardId,
+								actor: resolver,
+								optionIds,
+							},
+							at,
+							claimedAnswers.map(Question.summarize).join("; "),
+						),
+					},
+					mutation,
+					{ cause },
+				);
 				finish = complete;
 				if (intent) {
 					try {
@@ -471,6 +482,7 @@ export async function answerDecision(
 		claim,
 		derived.answers,
 		callbacks?.onCommitted,
+		input.by ?? null,
 	);
 	if (!settled.ok) {
 		Store.rollback(plan.questions, claim);
@@ -545,6 +557,7 @@ export async function submit(
 		claimed.claim,
 		claimed.answers,
 		onCommitted,
+		ws.data.principalId,
 	);
 	if (!settled.ok) {
 		Store.rollback(plan.questions, claimed.claim);

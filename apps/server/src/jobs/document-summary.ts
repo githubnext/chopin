@@ -103,9 +103,10 @@ function input(value: JsonValue): DocumentSummaryInput {
 	let output = record.output;
 	// `payerId`, the job service's own (`EnqueueJob`), names whose AI accounts it runs on.
 	let payer = record.payerId;
-	if (payer !== undefined && (typeof payer !== "string" || !payer || payer.length > 255)) {
-		throw new Error("payer is invalid");
-	}
+	if (
+		payer !== undefined && payer !== null
+		&& (typeof payer !== "string" || !payer || payer.length > 255)
+	) throw new Error("payer is invalid");
 	fields(record, [
 		"generatorVersion",
 		...(output === undefined ? [] : ["output"]),

@@ -7,6 +7,7 @@
 import {
 	catalogModel,
 	levelLabel,
+	modelLevels,
 	modelReadsImages,
 	refusedChoice,
 	resolveChoice,
@@ -112,17 +113,8 @@ export const OWN_MODELS_UNAVAILABLE =
 export const PLANNER_OUTDATED =
 	"The machine needs an update to switch AI accounts, so this choice wasn't saved.";
 
-/**
- * What a turn runs, and the words for a choice it could not honour. `fallback` is set where the
- * document's choice is left out because the AI accounts of the person the turn runs on don't offer
- * it: Chat says so once the model that ran is known (`fallbackNotice`).
- */
-export type TurnModel = {
-	model?: string;
-	thinkingLevel?: string;
-	notice?: string;
-	fallback?: TurnFallback;
-};
+/** What a turn runs, and the words for a choice it could not honour. */
+export type TurnModel = { model?: string; thinkingLevel?: string; notice?: string };
 
 /** A choice a turn's person's accounts don't offer: who they are, what was left out, their list. */
 export type TurnFallback = {
@@ -136,14 +128,10 @@ export type TurnFallback = {
 const TURN_LIST_WAIT_MS = 2_000;
 
 /**
- * What Chat says once a turn whose person's accounts don't offer the document's choice has run:
- * which model ran, as its client named it (`ran`), and why. Undefined where the client named none.
+ * What Chat says of a turn whose person's accounts don't offer the document's choice: the model it
+ * runs in its place (`ran`), the one Chopin names to the client, and why.
  */
-export function fallbackNotice(
-	fallback: TurnFallback,
-	ran: string | undefined,
-): string | undefined {
-	if (!ran) return undefined;
+export function fallbackNotice(fallback: TurnFallback, ran: string): string {
 	let { handle, unavailable, catalog, modelName } = fallback;
 	let named = (id: string) => catalogModel(catalog, id)?.name || id;
 	if (unavailable.model !== undefined) {
@@ -327,8 +315,8 @@ async function resolveStored(deps: ModelChoiceDeps, channelId: string, payer?: P
 	let { catalog, own } = await catalogFor(deps, channelId, payer?.userId, TURN_LIST_WAIT_MS);
 	if (own) {
 		// Their own list, which can't be told now: the choice goes as it is, and their provider
-		// decides. Where it is told, what it lacks is left out, and their own default runs.
-		let resolved = catalog ? resolveChoice(catalog, saved.choice) : { ...saved.choice };
+		// decides. Where it is told, the model runs is always one it names (`ownChoice`).
+		let resolved = catalog ? ownChoice(catalog, saved.choice) : { ...saved.choice };
 		return { catalog, saved, resolved, own };
 	}
 	if (saved.choice && deps.known?.(channelId) === false) {
@@ -340,6 +328,29 @@ async function resolveStored(deps: ModelChoiceDeps, channelId: string, payer?: P
 		deps.fellBack?.(channelId);
 	}
 	return { catalog, saved, resolved, own };
+}
+
+/**
+ * What a turn of a person runs on their own list (`catalog`), which the client is told outright,
+ * never left to pick from a list of someone else's: the chosen model where their list offers it,
+ * else their list's default, else its first model; the chosen level where the model that runs offers
+ * it, unless it was chosen for a model their list doesn't offer (the rule a build's model follows).
+ * `unavailable` says what was left out.
+ */
+function ownChoice(
+	catalog: Wire.ModelCatalog,
+	choice: Wire.ModelChoice | undefined,
+): { model?: string; thinkingLevel?: string; unavailable?: Wire.ModelChoice } {
+	let resolved = resolveChoice(catalog, choice);
+	let model = resolved.model ?? catalog.default?.model ?? catalog.models[0]?.id;
+	let level = choice?.thinkingLevel;
+	let carried = level !== undefined && resolved.unavailable?.model === undefined
+		&& modelLevels(catalog, model).includes(level);
+	return {
+		...(model !== undefined ? { model } : {}),
+		...(carried ? { thinkingLevel: level } : {}),
+		...(resolved.unavailable ? { unavailable: resolved.unavailable } : {}),
+	};
 }
 
 /**
@@ -356,21 +367,20 @@ export async function turnModel(
 ): Promise<TurnModel> {
 	let { catalog, saved, resolved, own } = await resolveStored(deps, channelId, payer);
 	let unavailable = "unavailable" in resolved ? resolved.unavailable : undefined;
+	let notice = !unavailable
+		? undefined
+		: own && catalog && payer && resolved.model !== undefined
+		? fallbackNotice({
+			handle: payer.handle,
+			unavailable,
+			catalog,
+			...(saved.modelName ? { modelName: saved.modelName } : {}),
+		}, resolved.model)
+		: unavailableNotice(catalog, unavailable, saved.modelName);
 	return {
 		...(resolved.model !== undefined ? { model: resolved.model } : {}),
 		...(resolved.thinkingLevel !== undefined ? { thinkingLevel: resolved.thinkingLevel } : {}),
-		...(unavailable && own && catalog && payer
-			? {
-				fallback: {
-					handle: payer.handle,
-					unavailable,
-					catalog,
-					...(saved.modelName ? { modelName: saved.modelName } : {}),
-				},
-			}
-			: unavailable
-			? { notice: unavailableNotice(catalog, unavailable, saved.modelName) }
-			: {}),
+		...(notice ? { notice } : {}),
 	};
 }
 

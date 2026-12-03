@@ -4,6 +4,7 @@ import { DocumentDescriptionProjector } from "./document-description";
 import { documentSummaryDefinition, StaleDocumentSummaryError } from "./document-summary";
 import { JobRegistry } from "./registry";
 import { JobService } from "./service";
+import { jobPayer } from "./worker-payer";
 import { DocumentSummaryCoordinator } from "./summary-coordinator";
 import { sourceHash } from "../plan/service";
 import { MemoryStorage } from "../storage/memory/adapter";
@@ -442,6 +443,46 @@ describe("document summary coordinator", () => {
 				.toMatchObject({ payerId: "U_bo" });
 			coordinator.close();
 			again.close();
+		} finally {
+			await value.storage.close();
+		}
+	});
+
+	it("queues a description of a revision nobody caused naming nobody, so nobody who edited before pays for it", async () => {
+		let current = target();
+		let definition = documentSummaryDefinition({
+			config: { agent: true, model: "summary-model" },
+			current: async () => current,
+			refresh: async () => {},
+			commitCurrent,
+			engine: async () => ({ description: "Plan for testing", model: "summary-model" }),
+		});
+		let value = await serviceContext(definition);
+		try {
+			// Someone edited it before, as History shows.
+			await value.storage.users.put({ id: "U_ana", login: "ana", avatarUrl: "", now: new Date() });
+			await value.storage.versions.record({
+				channelId: value.channelId,
+				authorId: "U_ana",
+				revision: 2,
+				source: "# Plan\n",
+				sourceHash: "sha256:" + "a".repeat(64),
+				now: new Date(),
+				idleMs: 1,
+			});
+			let coordinator = new DocumentSummaryCoordinator({
+				service: value.service,
+				current: async channelId => ({ ...current, channelId }),
+				after: () => () => {},
+			});
+			// Then an edit made as nobody (or in a turn nobody caused) committed revision 3.
+			await coordinator.enqueueNow({ ...current, channelId: value.channelId, cause: null });
+			let page = await value.storage.jobs.list(value.channelId, 10);
+			let stored = (await value.storage.jobs.get(value.channelId, page!.jobs[0]!.id))!.job;
+			expect(stored.input).toMatchObject({ revision: 3, payerId: null });
+			expect(definition.input.parse(stored.input)).toMatchObject({ revision: 3 });
+			expect(await jobPayer(stored, value.storage)).toBeUndefined();
+			coordinator.close();
 		} finally {
 			await value.storage.close();
 		}

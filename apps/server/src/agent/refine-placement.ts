@@ -36,6 +36,7 @@ export async function placeCard(
 		beforePublish();
 		await Service.publishStaged(plan, context.server, context.room, candidate, mutation, {
 			agent: true,
+			cause: context.cause?.() ?? null,
 		});
 		context.anchors();
 		return true;

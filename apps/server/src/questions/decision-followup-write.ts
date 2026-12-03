@@ -130,6 +130,7 @@ export async function writeScope(
 			active();
 			await Service.publishStaged(plan, context.server, context.id, candidate, outcome.mutation, {
 				agent: true,
+				cause: context.cause?.() ?? null,
 			});
 			try {
 				context.anchors();

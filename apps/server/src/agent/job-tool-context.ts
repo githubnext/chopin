@@ -1,7 +1,7 @@
 import type { DocumentRoom } from "./tools";
 
 export type Context =
-	& Pick<DocumentRoom, "plan" | "server" | "exclusive" | "anchors" | "changes">
+	& Pick<DocumentRoom, "plan" | "server" | "exclusive" | "anchors" | "changes" | "cause">
 	& {
 		room: string;
 	};
@@ -14,5 +14,6 @@ export function jobToolContext(room: DocumentRoom): Context {
 		exclusive: room.exclusive,
 		anchors: room.anchors,
 		changes: room.changes,
+		...(room.cause ? { cause: room.cause } : {}),
 	};
 }

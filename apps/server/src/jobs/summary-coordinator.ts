@@ -26,8 +26,11 @@ export class DocumentSummaryCoordinator {
 	#chains = new Map<string, Promise<void>>();
 	#inflight = new Set<Promise<void>>();
 	#suspended = new Set<string>();
-	/** Who caused each revision scheduled, by document and revision: its description is theirs. */
-	#causes = new Map<string, string>();
+	/**
+	 * Who caused each revision scheduled, by document and revision, nobody (null) included: its
+	 * description is theirs.
+	 */
+	#causes = new Map<string, string | null>();
 	#closed = false;
 
 	constructor(options: SummaryCoordinatorOptions) {
@@ -40,14 +43,15 @@ export class DocumentSummaryCoordinator {
 
 	/**
 	 * Who caused revision `revision` of a document, as a commit this process scheduled said: whose
-	 * AI accounts its description is written on. Undefined for one this process never heard of.
+	 * AI accounts its description is written on, null for nobody. Undefined for one this process
+	 * never heard of.
 	 */
-	causeOf(channelId: string, revision: number): string | undefined {
+	causeOf(channelId: string, revision: number): string | null | undefined {
 		return this.#causes.get(`${channelId}\n${revision}`);
 	}
 
 	#remember(target: DocumentTarget): void {
-		if (!target.cause) return;
+		if (target.cause === undefined) return;
 		let key = `${target.channelId}\n${target.revision}`;
 		this.#causes.delete(key);
 		this.#causes.set(key, target.cause);
@@ -105,7 +109,9 @@ export class DocumentSummaryCoordinator {
 			if (this.#suspended.has(target.channelId)) return;
 			let current = await this.#options.current(target.channelId);
 			if (!current) return;
-			let cause = current.cause ?? this.causeOf(current.channelId, current.revision);
+			let cause = current.cause !== undefined
+				? current.cause
+				: this.causeOf(current.channelId, current.revision);
 			let result = await this.#options.service.enqueueScheduler({
 				channelId: current.channelId,
 				type: "document-summary",
@@ -117,7 +123,8 @@ export class DocumentSummaryCoordinator {
 					generatorVersion: 1,
 					output: "description",
 				},
-				...(cause ? { payerId: cause } : {}),
+				// Nobody (null) is said too, so no one is guessed for a revision nobody caused.
+				...(cause !== undefined ? { payerId: cause } : {}),
 			});
 			if (result.job.state === "completed") await this.#options.completed?.(result.job);
 		});

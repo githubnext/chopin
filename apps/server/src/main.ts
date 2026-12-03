@@ -1661,7 +1661,7 @@ const modelChoices: ModelChoiceDeps = {
 	// Where each turn runs on its own person's AI accounts, the machine's list is its person's.
 	holder: channelId => {
 		let link = config.harness === "remote" ? attachedLink(channelId) : undefined;
-		return link?.launchesAi ? link.account : undefined;
+		return link?.perPerson ? link.account : undefined;
 	},
 	storage,
 	lease: () => {
@@ -3231,6 +3231,7 @@ function createdDocuments(): OrchestrateDeps {
 								decisionId: input.decisionId,
 								revision: input.revision,
 								resolver: input.user.login,
+								by: input.user.id,
 								...(input.optionIds !== undefined ? { optionIds: input.optionIds } : {}),
 								...(input.text !== undefined ? { text: input.text } : {}),
 								...(input.answers !== undefined ? { answers: input.answers } : {}),

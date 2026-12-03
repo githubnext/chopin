@@ -267,6 +267,7 @@ async function applyBlocks(
 					publish: mutation =>
 						publishStaged(target.plan, target.server, target.id, candidate, mutation, {
 							agent: true,
+							...(target.cause ? { cause: target.cause() } : {}),
 						}),
 				},
 				args,
@@ -404,6 +405,7 @@ export async function applyAnchors(
 			Comments.rebase(candidate);
 			await publishStaged(target.plan, target.server, target.id, candidate, mutation, {
 				agent: true,
+				...(target.cause ? { cause: target.cause() } : {}),
 			});
 			target.anchors();
 			return {
