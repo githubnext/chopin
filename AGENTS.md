@@ -687,11 +687,15 @@ message's sender may, while its failure is the latest Planner turn and asking ag
 server takes the failed attempt out of the transcript (the failure notice and every agent entry
 the attempt wrote, `retryTarget` in `apps/server/src/chat/retry.ts`), saves that, tells the room
 with `chat:removed`, and runs the message's turn as it began: the agent reads the message once and
-nothing of the attempt. An Atomic session branches back to its leaf before the attempt; a remote
-client that offered `retry-turn` is told `message` and `retry` to drop the attempt from what it
-keeps ([Retrying a failed turn](docs/agent-connection.md#retrying-a-failed-turn)). A Retry the
-server refuses keeps the failure banner and its Retry, with the refusal's words in it, and a link
-to AI accounts for `no-ai-account` (`refusedRetryView` in `apps/web/src/chat/failure.ts`).
+nothing of the attempt, and is given again first what the room said and what threads told it that
+the attempt took (`givenBackscroll`, the notes' `given`), since the rewind takes those back too.
+A turn whose prompt never reached its model (on a remote Planner, before its client sent a frame
+of it) gives them back for the next turn instead. An Atomic session branches back to its leaf
+before the attempt; a remote client that offered `retry-turn` is told `message` and `retry` to drop
+the attempt from what it keeps
+([Retrying a failed turn](docs/agent-connection.md#retrying-a-failed-turn)). A Retry the server
+refuses keeps the failure banner and its Retry, with the refusal's words in it, and a link to AI
+accounts for `no-ai-account` (`refusedRetryView` in `apps/web/src/chat/failure.ts`).
 
 `instruction()` strips the mention before model input. Recent room messages that
 did not address the Planner still enter a bounded backscroll for the next turn.

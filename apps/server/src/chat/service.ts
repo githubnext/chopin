@@ -974,8 +974,8 @@ export type Chat = {
 	 */
 	payer?: Payer;
 	/**
-	 * Hears that the running turn's prompt went to the machine that runs its model, as its `turn` is
-	 * sent (`PlannerChannel.sent`), where its session sends it later than it is asked to.
+	 * Hears that the machine that runs the running turn's model has its prompt (`PlannerChannel.sent`),
+	 * where its session has it later than it is asked to.
 	 */
 	sent?: () => void;
 	/** The document whose orchestration sent the instruction the running turn was started for. */
@@ -1035,6 +1035,11 @@ export type Chat = {
 	 * than losing it.
 	 */
 	backscroll: Said[];
+	/**
+	 * What the room said that the last turn of a message took (`entryId`), for a Retry of it, which
+	 * runs it again as it began, to be given again first. Not persisted, as the backscroll isn't.
+	 */
+	givenBackscroll?: { entryId: string; said: Said[] };
 	/** The document's live task draft: the one whose turn is running. */
 	draft?: TaskDraft;
 	/** Compaction markers recorded for this Chat or thread session. */
@@ -4232,7 +4237,15 @@ export function consumeBootstrapBackscroll(chat: Chat): void {
 	let entries = chat.bootstrapEntries;
 	chat.bootstrapEntries = undefined;
 	if (!entries?.size) return;
-	chat.backscroll = chat.backscroll.filter(said => !said.entryId || !entries.has(said.entryId));
+	let unread = (said: Said) => !said.entryId || !entries.has(said.entryId);
+	chat.backscroll = chat.backscroll.filter(unread);
+	// What a Retry would be given again, the fresh session's transcript already gives it.
+	if (chat.givenBackscroll) {
+		chat.givenBackscroll = {
+			...chat.givenBackscroll,
+			said: chat.givenBackscroll.said.filter(unread),
+		};
+	}
 }
 
 /** Readiness is a scheduling hint; the turn and live tools still revalidate ownership. */
@@ -4867,10 +4880,15 @@ async function run(
 			let opening = command !== undefined;
 			// Drained rather than copied: what the agent has been told once should
 			// not arrive again on the next turn.
-			let backscroll = opening ? [] : chat.backscroll;
+			// A Retry is given again first what the attempt it takes back was given.
+			let replayed = member?.retry && chat.givenBackscroll?.entryId === member.entryId
+				? chat.givenBackscroll.said
+				: [];
+			let backscroll = opening ? [] : [...replayed, ...chat.backscroll];
 			if (!opening) {
 				chat.backscroll = [];
 				drained = backscroll;
+				chat.givenBackscroll = member ? { entryId: member.entryId, said: backscroll } : undefined;
 			}
 			let promptReferences = [
 				...backscroll.flatMap(said => said.references ?? []),
@@ -4984,7 +5002,11 @@ async function run(
 	} catch (err) {
 		// A turn whose prompt never went out read nothing the room said, nor what threads told it:
 		// the next one does.
-		if (!delivered && drained.length) chat.backscroll = [...drained, ...chat.backscroll];
+		if (!delivered && drained.length) {
+			chat.backscroll = [...drained, ...chat.backscroll];
+			// Back where the next turn takes it, and not given again by a Retry as well.
+			chat.givenBackscroll = undefined;
+		}
 		if (!delivered && noted) {
 			void context.sessionForks?.returnNotes?.().catch(error =>
 				console.error("[chat] could not give back an unsent turn's thread notes:", error)
