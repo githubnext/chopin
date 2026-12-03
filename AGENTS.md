@@ -177,6 +177,7 @@ Runtime workspace packages do not depend on an application. E2E and skill contra
 
 - Chat and threads order by `ts`, then server `seq` (`appendEntries` in `apps/server/src/chat/chronology.ts`). `transcriptSeq` and `last_seq` advance monotonically and save in storage so clock-skewed restarts never reuse sequences. Thread entries mirrored into Chat stamp once across both, `chat:history` carries `seq` without minting one, and `takeOut` advances past Retry removals.
 - The browser (`transcript-state.ts`) places entries by `(ts, seq)` and merges additive fields (`text`, images, `reactionsSeq`, whole tool calls by fixed `order` and growing `rev`). It buffers out-of-order `chat:delta`, tool, and reaction frames, ignores stale histories, drops entries absent from a covering history, and tracks Retry removals so any replay order converges (`transcript-replay.test.ts`). Local-only items join by time after same-second server entries in `group()` without shifting server turn offsets.
+- Chat applies `chat:delta` and `chat:tool` frames, in Chat and in threads, once per animation frame (`chat/frame-batch.ts`). A hidden tab, which runs no frames, applies them on a timer, and at most 256 wait. Everything else applied to the transcript or the threads (a history, a message, a turn's end, a failed tool call, a thread snapshot, Stop) first applies what waits, so each takes its frames in the order they arrived.
 
 ### Retries, child focus, and turn execution
 
