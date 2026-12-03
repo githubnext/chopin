@@ -207,6 +207,86 @@ pub fn install_path_safe(sddl: &str) -> Result<(), String> {
 	check_path_sddl(sddl, false)
 }
 
+/// Protected DACL applied to the `ChopinSessionHelper` service object at install (both create and
+/// upgrade): only SYSTEM (`SY`) and Administrators (`BA`) get full/control rights including
+/// `SERVICE_USER_DEFINED_CONTROL` (`CR`, needed for control 128), stop (`WP`), and reconfiguration
+/// (`DC`); Authenticated Users (`AU`), Interactive (`IU`), and Service (`SU`) keep only read/status
+/// rights (`CCLCSWLORC` = query config/status, enumerate dependents, interrogate, read control) so
+/// the unprivileged connector can verify the service without being able to stop or control it.
+pub const SERVICE_DACL: &str =
+	"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;CCLCSWLORC;;;AU)(A;;CCLCSWLORC;;;IU)(A;;CCLCSWLORC;;;SU)";
+
+/// Read-only service access mask allowed for non-administrators:
+/// `SERVICE_QUERY_CONFIG (0x1) | SERVICE_QUERY_STATUS (0x4) | SERVICE_ENUMERATE_DEPENDENTS (0x8)
+/// | SERVICE_INTERROGATE (0x80) | READ_CONTROL (0x20000)`.
+const SERVICE_READ_ONLY_MASK: u32 = 0x0002_008D;
+
+fn service_rights_read_only(rights: &str) -> bool {
+	if let Some(hex) = rights.strip_prefix("0x").or_else(|| rights.strip_prefix("0X")) {
+		return u32::from_str_radix(hex, 16).is_ok_and(|mask| (mask & !SERVICE_READ_ONLY_MASK) == 0);
+	}
+	if (rights.len() & 1) != 0 {
+		return false;
+	}
+	let mut i = 0;
+	while i + 2 <= rights.len() {
+		match &rights[i..i + 2] {
+			// CC=QUERY_CONFIG, LC=QUERY_STATUS, SW=ENUM_DEPENDENTS, LO=INTERROGATE, RC=READ_CONTROL.
+			// Explicitly excludes CR (USER_DEFINED_CONTROL), RP (START), WP (STOP), DT (PAUSE),
+			// DC (CHANGE_CONFIG), SD/WD/WO, GA/GW/GX.
+			"CC" | "LC" | "SW" | "LO" | "RC" => {}
+			_ => return false,
+		}
+		i += 2;
+	}
+	true
+}
+
+/// Validates that a service DACL SDDL is protected (`D:P`), grants non-administrators no control,
+/// stop, start, or configuration rights (especially no `CR`/`GA`/`GX`/`WP`/`DC`), and preserves
+/// read/status query access (`CC` + `LC`) for the unprivileged connector.
+pub fn service_dacl_safe(sddl: &str) -> Result<(), String> {
+	let body = sddl.strip_prefix("D:").ok_or_else(|| "Service SDDL has no DACL.".to_string())?;
+	let first = body.find('(').unwrap_or(body.len());
+	let (flags, list) = body.split_at(first);
+	if flags.contains("NO_ACCESS_CONTROL") {
+		return Err("Service DACL is null.".into());
+	}
+	if !flags.contains('P') {
+		return Err("Service DACL must be protected (D:P).".into());
+	}
+	let all = aces(list).ok_or_else(|| "Service DACL couldn't be parsed.".to_string())?;
+	let mut au_can_query = false;
+	let mut iu_can_query = false;
+	for ace in all {
+		let inner = &ace[1..ace.len() - 1];
+		let parts: Vec<&str> = inner.split(';').collect();
+		if parts.len() < 6 {
+			return Err(format!("malformed ACE {ace}"));
+		}
+		let (ace_type, rights, trustee) = (parts[0], parts[2], parts[5]);
+		if !matches!(ace_type, "A" | "XA" | "OA") {
+			continue;
+		}
+		if !is_admin_trustee(trustee) {
+			if !service_rights_read_only(rights) {
+				return Err(format!("grants privileged service rights ({rights}) to non-administrator {trustee}"));
+			}
+			let can_query = rights.contains("CC") && rights.contains("LC");
+			if trustee.eq_ignore_ascii_case("AU") && can_query {
+				au_can_query = true;
+			}
+			if trustee.eq_ignore_ascii_case("IU") && can_query {
+				iu_can_query = true;
+			}
+		}
+	}
+	if !au_can_query || !iu_can_query {
+		return Err("Service DACL must allow AU and IU to query config/status (CC+LC).".into());
+	}
+	Ok(())
+}
+
 /// Checks an SDDL string for a volume root (such as `C:\`): requires an admin owner and refuses
 /// delete/write/DAC/owner rights for non-administrators, while allowing Windows' default
 /// `FILE_ADD_SUBDIRECTORY` (`LC` = 0x4) create-folder right for Authenticated Users.
@@ -337,5 +417,22 @@ mod tests {
 		assert!(install_volume_root_safe("O:BAG:SYD:(A;;FA;;;SY)(A;;SD;;;AU)").is_err());
 		assert!(install_volume_root_safe("O:BAG:SYD:(A;;FA;;;SY)(A;;RP;;;AU)").is_err());
 		assert!(install_volume_root_safe("O:BAG:SYD:(A;;FA;;;SY)(A;;0x40;;;AU)").is_err());
+	}
+
+	#[test]
+	fn service_dacl_restricts_user_defined_control_to_system_and_administrators() {
+		assert_eq!(service_dacl_safe(SERVICE_DACL), Ok(()));
+
+		// Windows' default CreateServiceW DACL grants CR (SERVICE_USER_DEFINED_CONTROL) to IU/SU
+		// and is not protected: must be rejected.
+		let default_win_dacl =
+			"D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)";
+		assert!(service_dacl_safe(default_win_dacl).is_err());
+
+		// Every privileged right granted to a non-admin trustee must be rejected.
+		for bad in ["CR", "GA", "GX", "GW", "WP", "RP", "DT", "DC", "SD", "WD", "WO", "0x0100", "0x0020"] {
+			let sddl = format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;CCLCSWLORC;;;AU)(A;;CCLCSWLO{bad}RC;;;IU)");
+			assert!(service_dacl_safe(&sddl).is_err(), "should reject non-admin right {bad}");
+		}
 	}
 }

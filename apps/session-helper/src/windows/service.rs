@@ -8,15 +8,17 @@ use std::time::{Duration, Instant};
 
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-	CloseHandle, ERROR_BUSY, ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_ALREADY_RUNNING,
+	CloseHandle, LocalFree, ERROR_BUSY, ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_ALREADY_RUNNING,
 	ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_MARKED_FOR_DELETE,
-	ERROR_SERVICE_NOT_ACTIVE, HANDLE, NO_ERROR,
+	ERROR_SERVICE_NOT_ACTIVE, HANDLE, HLOCAL, NO_ERROR,
 };
+use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
 use windows::Win32::System::Services::{
 	ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
-	OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, RegisterServiceCtrlHandlerExW, SetServiceStatus,
-	StartServiceCtrlDispatcherW, StartServiceW, SC_ACTION, SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_ALL_ACCESS,
-	SC_STATUS_PROCESS_INFO, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
+	OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, RegisterServiceCtrlHandlerExW, SetServiceObjectSecurity,
+	SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW, SC_ACTION, SC_ACTION_RESTART, SC_HANDLE,
+	SC_MANAGER_ALL_ACCESS, SC_STATUS_PROCESS_INFO, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
 	SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONTROL_INTERROGATE,
 	SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_FAILURE_ACTIONS_FLAG,
 	SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STATUS_PROCESS,
@@ -31,7 +33,7 @@ use super::{
 	platform::{WindowsPlatform, UNINSTALL_DELETE_TIMEOUT},
 	running, store, watch, Running, SERVICE,
 };
-use crate::endpoints::{install_path_safe, install_volume_root_safe};
+use crate::endpoints::{install_path_safe, install_volume_root_safe, service_dacl_safe, SERVICE_DACL};
 use crate::helper::Helper;
 
 /// Admin-only SCM user-defined control code (`128..=255`): atomically checks under `Helper::lock`
@@ -178,11 +180,22 @@ fn query_status(service: SC_HANDLE) -> Result<SERVICE_STATUS_PROCESS, String> {
 	Ok(status)
 }
 
-fn wait_for_stopped(service: SC_HANDLE, proc_handle: Option<OwnedHandle>, timeout: Duration) -> Result<(), String> {
+fn wait_for_stopped(
+	service: SC_HANDLE,
+	proc_handle: Option<OwnedHandle>,
+	timeout: Duration,
+	require_clean_exit: bool,
+) -> Result<(), String> {
 	let deadline = Instant::now() + timeout;
 	loop {
 		let cur = query_status(service)?;
 		if cur.dwCurrentState == SERVICE_STOPPED {
+			if require_clean_exit && (cur.dwWin32ExitCode != 0 || cur.dwServiceSpecificExitCode != 0) {
+				return Err(format!(
+					"{SERVICE} exited unexpectedly while stopping (win32={}, specific={}); SCM may restart it.",
+					cur.dwWin32ExitCode, cur.dwServiceSpecificExitCode
+				));
+			}
 			break;
 		}
 		if Instant::now() >= deadline {
@@ -197,6 +210,28 @@ fn wait_for_stopped(service: SC_HANDLE, proc_handle: Option<OwnedHandle>, timeou
 		}
 	}
 	Ok(())
+}
+
+/// Applies the protected `SERVICE_DACL` to `service` so only SYSTEM and Administrators hold
+/// `SERVICE_USER_DEFINED_CONTROL` (control 128), stop, start, or configuration rights, while
+/// unprivileged users keep query/status rights (`CCLCSWLORC`) needed by the connector.
+fn set_service_dacl(service: SC_HANDLE) -> Result<(), String> {
+	service_dacl_safe(SERVICE_DACL)?;
+	let mut descriptor = PSECURITY_DESCRIPTOR::default();
+	unsafe {
+		ConvertStringSecurityDescriptorToSecurityDescriptorW(
+			&HSTRING::from(SERVICE_DACL),
+			SDDL_REVISION_1,
+			&mut descriptor,
+			None,
+		)
+	}
+	.map_err(|e| format!("Couldn't build the helper service's DACL: {e}"))?;
+	let res = unsafe { SetServiceObjectSecurity(service, DACL_SECURITY_INFORMATION, descriptor) };
+	unsafe {
+		let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+	}
+	res.map_err(|e| format!("Couldn't set the helper service's DACL: {e}"))
 }
 
 /// Stops `service` unconditionally and waits until SCM reports `SERVICE_STOPPED` and the service
@@ -215,7 +250,7 @@ fn stop_and_wait(service: SC_HANDLE, timeout: Duration) -> Result<(), String> {
 			return Err(format!("Couldn't stop the helper service: {err}"));
 		}
 	}
-	wait_for_stopped(service, proc_handle, timeout)
+	wait_for_stopped(service, proc_handle, timeout, false)
 }
 
 fn start_and_wait(service: SC_HANDLE, timeout: Duration) -> Result<(), String> {
@@ -336,6 +371,10 @@ pub fn install(owner: &str) -> Result<(), String> {
 			Err(e) => return Err(format!("The helper's service couldn't be opened: {e}")),
 		};
 
+		// Restrict the service object DACL on both fresh install and upgrade so non-administrators
+		// cannot invoke control 128 (`SERVICE_USER_DEFINED_CONTROL`) or reconfigure/stop the service.
+		set_service_dacl(service.0)?;
+
 		let mut actions = [
 			SC_ACTION { Type: SC_ACTION_RESTART, Delay: 1_000 },
 			SC_ACTION { Type: SC_ACTION_RESTART, Delay: 5_000 },
@@ -433,7 +472,7 @@ pub fn uninstall() -> Result<(), String> {
 							"The helper service refused to stop because a launch was active or an older helper version is running. Stop all running launches and try again.".into(),
 						);
 					}
-					wait_for_stopped(svc.0, proc_handle, Duration::from_secs(30))?;
+					wait_for_stopped(svc.0, proc_handle, Duration::from_secs(30), true)?;
 				}
 				Err(err) if err.code() == ERROR_BUSY.to_hresult() => {
 					return Err(live_sessions_error(&helper.live_sessions()));
@@ -467,6 +506,15 @@ pub fn uninstall() -> Result<(), String> {
 	}
 
 	if let Some(svc) = service {
+		// Re-confirm the service is still stopped (not restarted by SCM after an unexpected crash)
+		// before deleting it and clearing persisted state.
+		let cur = query_status(svc.0)?;
+		if cur.dwCurrentState != SERVICE_STOPPED {
+			return Err(format!(
+				"{SERVICE} restarted while uninstall was finishing (state {}); re-run uninstall.",
+				cur.dwCurrentState.0
+			));
+		}
 		if let Err(err) = unsafe { DeleteService(svc.0) } {
 			if err.code() != ERROR_SERVICE_MARKED_FOR_DELETE.to_hresult() {
 				return Err(format!("The helper's service couldn't be deleted: {err}"));
