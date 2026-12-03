@@ -43,6 +43,17 @@ pub fn deny_ace(sid: &str) -> String {
 	format!("(D;;0x1f0001;;;{sid})")
 }
 
+/// Result of computing the desired DACL edit for a port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaclEdit {
+	/// The DACL already has the exact required deny ACEs first and none of the removed agents' ACEs.
+	Unchanged,
+	/// The DACL must be rewritten to this SDDL string.
+	Changed(String),
+	/// The DACL could not be safely parsed or edited (e.g. null DACL `NO_ACCESS_CONTROL` or malformed).
+	Unreadable(&'static str),
+}
+
 /// The ACEs of an SDDL ACL, `(...)` each, nested parentheses (a conditional ACE's) kept whole.
 fn aces(list: &str) -> Option<Vec<&str>> {
 	let mut found = Vec::new();
@@ -71,23 +82,27 @@ fn aces(list: &str) -> Option<Vec<&str>> {
 
 /// `dacl`, a DACL as SDDL (`D:` and its flags, then its ACEs), with exactly the helper's deny ACEs
 /// for `deny` first: theirs for any other agent of `agents` (attached, or gone now) taken out, and
-/// every other ACE kept as it was, in order. None when it already is so, or isn't a DACL the helper
-/// can read.
-pub fn with_denies(dacl: &str, deny: &[String], agents: &[String]) -> Option<String> {
-	let body = dacl.strip_prefix("D:")?;
+/// every other ACE kept as it was, in order. Distinguishes already-compliant DACLs (`Unchanged`)
+/// from unreadable/null DACLs (`Unreadable`) so callers fail closed on unreadable endpoints.
+pub fn with_denies(dacl: &str, deny: &[String], agents: &[String]) -> DaclEdit {
+	let Some(body) = dacl.strip_prefix("D:") else {
+		return DaclEdit::Unreadable("security descriptor has no DACL");
+	};
 	let first = body.find('(').unwrap_or(body.len());
 	let (flags, list) = body.split_at(first);
 	// A null DACL lets everyone in, and has no ACL to put an ACE in.
 	if flags.contains("NO_ACCESS_CONTROL") {
-		return None;
+		return DaclEdit::Unreadable("DACL is NO_ACCESS_CONTROL (null DACL)");
 	}
+	let Some(all) = aces(list) else {
+		return DaclEdit::Unreadable("malformed ACE list in DACL");
+	};
 	let ours = |ace: &str| {
 		let inner = &ace[1..ace.len() - 1];
 		inner
 			.strip_prefix("D;;0x1f0001;;;")
 			.is_some_and(|sid| agents.iter().chain(deny).any(|known| known.eq_ignore_ascii_case(sid)))
 	};
-	let all = aces(list)?;
 	let kept: Vec<&str> = all.iter().copied().filter(|ace| !ours(ace)).collect();
 	let wanted: Vec<String> = deny.iter().map(|sid| deny_ace(sid)).collect();
 	let now: Vec<&str> = all.iter().copied().filter(|ace| ours(ace)).collect();
@@ -95,9 +110,95 @@ pub fn with_denies(dacl: &str, deny: &[String], agents: &[String]) -> Option<Str
 		&& now.iter().zip(&wanted).all(|(a, b)| a.eq_ignore_ascii_case(b))
 		&& all.starts_with(&now)
 	{
-		return None;
+		return DaclEdit::Unchanged;
 	}
-	Some(format!("D:{flags}{}{}", wanted.concat(), kept.concat()))
+	DaclEdit::Changed(format!("D:{flags}{}{}", wanted.concat(), kept.concat()))
+}
+
+/// TrustedInstaller SID on Windows.
+const TRUSTED_INSTALLER_SID: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+
+/// File/directory access bits that permit modifying, deleting, replacing, or re-ACLing an object:
+/// FILE_WRITE_DATA (0x2) | FILE_APPEND_DATA (0x4) | FILE_WRITE_EA (0x10) | FILE_DELETE_CHILD (0x40)
+/// | FILE_WRITE_ATTRIBUTES (0x100) | DELETE (0x10000) | WRITE_DAC (0x40000) | WRITE_OWNER (0x80000)
+/// | GENERIC_ALL (0x10000000) | GENERIC_WRITE (0x40000000).
+const FILE_MODIFY_MASK: u32 = 0x500D_0156;
+
+fn is_admin_trustee(trustee: &str) -> bool {
+	trustee.eq_ignore_ascii_case("SY")
+		|| trustee.eq_ignore_ascii_case("BA")
+		|| trustee.eq_ignore_ascii_case("S-1-5-18")
+		|| trustee.eq_ignore_ascii_case("S-1-5-32-544")
+		|| trustee.eq_ignore_ascii_case(TRUSTED_INSTALLER_SID)
+}
+
+fn sddl_rights_allow_modify(rights: &str) -> bool {
+	if let Some(hex) = rights.strip_prefix("0x").or_else(|| rights.strip_prefix("0X")) {
+		return u32::from_str_radix(hex, 16).map_or(true, |mask| (mask & FILE_MODIFY_MASK) != 0);
+	}
+	// Two-letter SDDL access-right tokens; anything granting write, delete, DAC/owner, or all rights
+	// lets a non-administrator replace the service binary.
+	if (rights.len() & 1) != 0 {
+		return true;
+	}
+	let mut i = 0;
+	while i + 2 <= rights.len() {
+		let token = &rights[i..i + 2];
+		match token {
+			// Read-only / execute-only / traverse tokens: safe for non-admins.
+			"FR" | "FX" | "GR" | "GX" | "RC" | "RP" | "LC" | "LO" => {}
+			// Anything else (FA, FW, GA, GW, SD, WD, WO, WP, CC, DC, SW, KA, etc.) can modify.
+			_ => return true,
+		}
+		i += 2;
+	}
+	false
+}
+
+/// Checks an SDDL string (`O:...D:...`) for an executable or its parent directory to verify that
+/// only SYSTEM, Administrators, or TrustedInstaller own or can modify it. Installing a LocalSystem
+/// service from a user-writable location enables local privilege escalation.
+pub fn install_path_safe(sddl: &str) -> Result<(), String> {
+	// Extract owner (`O:<sid>`) up to the next section (`G:`, `D:`, `S:`).
+	let owner = sddl
+		.strip_prefix("O:")
+		.map(|rest| {
+			let end = ["G:", "D:", "S:"].iter().filter_map(|tag| rest.find(tag)).min().unwrap_or(rest.len());
+			&rest[..end]
+		})
+		.ok_or_else(|| "Security descriptor has no owner.".to_string())?;
+	if !is_admin_trustee(owner) {
+		return Err(format!("owned by non-administrator {owner}"));
+	}
+	let dacl_start = sddl.find("D:").ok_or_else(|| "Security descriptor has no DACL.".to_string())?;
+	let after_d = &sddl[dacl_start + 2..];
+	let dacl_end = after_d.find("S:").unwrap_or(after_d.len());
+	let body = &after_d[..dacl_end];
+	let first = body.find('(').unwrap_or(body.len());
+	let (flags, list) = body.split_at(first);
+	if flags.contains("NO_ACCESS_CONTROL") {
+		return Err("has a null DACL (writable by everyone)".into());
+	}
+	let all = aces(list).ok_or_else(|| "DACL couldn't be parsed.".to_string())?;
+	for ace in all {
+		let inner = &ace[1..ace.len() - 1];
+		let parts: Vec<&str> = inner.split(';').collect();
+		if parts.len() < 6 {
+			return Err(format!("malformed ACE {ace}"));
+		}
+		let (ace_type, ace_flags, rights, trustee) = (parts[0], parts[1], parts[2], parts[5]);
+		// Only Allow ACEs that actually apply to this object (not Inherit-Only `IO`) grant access.
+		if !matches!(ace_type, "A" | "XA" | "OA") {
+			continue;
+		}
+		if ace_flags.contains("IO") {
+			continue;
+		}
+		if !is_admin_trustee(trustee) && sddl_rights_allow_modify(rights) {
+			return Err(format!("grants write or modify access ({rights}) to non-administrator {trustee}"));
+		}
+	}
+	Ok(())
 }
 
 #[cfg(test)]
@@ -111,21 +212,23 @@ mod tests {
 	fn a_port_gets_the_agents_deny_ace_first_and_keeps_the_rest() {
 		let dacl = "D:(A;;0x1f0001;;;WD)(A;;0x1f0001;;;SY)";
 		assert_eq!(
-			with_denies(dacl, &[A.into()], &[A.into()]).as_deref(),
-			Some("D:(D;;0x1f0001;;;S-1-5-21-1-2-3-1001)(A;;0x1f0001;;;WD)(A;;0x1f0001;;;SY)")
+			with_denies(dacl, &[A.into()], &[A.into()]),
+			DaclEdit::Changed("D:(D;;0x1f0001;;;S-1-5-21-1-2-3-1001)(A;;0x1f0001;;;WD)(A;;0x1f0001;;;SY)".into())
 		);
 		// Its flags stay, and a conditional ACE's parentheses with them.
 		let flagged = "D:P(A;;0x1f0001;;;WD)(XA;;0x1;;;WD;(@User.x == 1))";
 		assert_eq!(
-			with_denies(flagged, &[A.into()], &[]).as_deref(),
-			Some("D:P(D;;0x1f0001;;;S-1-5-21-1-2-3-1001)(A;;0x1f0001;;;WD)(XA;;0x1;;;WD;(@User.x == 1))")
+			with_denies(flagged, &[A.into()], &[]),
+			DaclEdit::Changed(
+				"D:P(D;;0x1f0001;;;S-1-5-21-1-2-3-1001)(A;;0x1f0001;;;WD)(XA;;0x1;;;WD;(@User.x == 1))".into()
+			)
 		);
 	}
 
 	#[test]
 	fn a_port_already_as_wanted_is_left_alone() {
 		let dacl = "D:(D;;0x1f0001;;;S-1-5-21-1-2-3-1001)(A;;0x1f0001;;;WD)";
-		assert_eq!(with_denies(dacl, &[A.into()], &[A.into(), B.into()]), None);
+		assert_eq!(with_denies(dacl, &[A.into()], &[A.into(), B.into()]), DaclEdit::Unchanged);
 	}
 
 	#[test]
@@ -133,8 +236,10 @@ mod tests {
 		// Another product's deny ACE for some account, and one with other rights, stay.
 		let dacl = "D:(D;;0x1f0001;;;S-1-5-21-1-2-3-1002)(D;;0x1f0001;;;S-1-5-21-9-9-9-500)(D;;0x1;;;S-1-5-21-1-2-3-1002)(A;;0x1f0001;;;WD)";
 		assert_eq!(
-			with_denies(dacl, &[], &[B.into()]).as_deref(),
-			Some("D:(D;;0x1f0001;;;S-1-5-21-9-9-9-500)(D;;0x1;;;S-1-5-21-1-2-3-1002)(A;;0x1f0001;;;WD)")
+			with_denies(dacl, &[], &[B.into()]),
+			DaclEdit::Changed(
+				"D:(D;;0x1f0001;;;S-1-5-21-9-9-9-500)(D;;0x1;;;S-1-5-21-1-2-3-1002)(A;;0x1f0001;;;WD)".into()
+			)
 		);
 	}
 
@@ -142,17 +247,17 @@ mod tests {
 	fn a_deny_ace_moved_from_first_place_is_put_back() {
 		let dacl = "D:(A;;0x1f0001;;;WD)(D;;0x1f0001;;;S-1-5-21-1-2-3-1001)";
 		assert_eq!(
-			with_denies(dacl, &[A.into()], &[]).as_deref(),
-			Some("D:(D;;0x1f0001;;;S-1-5-21-1-2-3-1001)(A;;0x1f0001;;;WD)")
+			with_denies(dacl, &[A.into()], &[]),
+			DaclEdit::Changed("D:(D;;0x1f0001;;;S-1-5-21-1-2-3-1001)(A;;0x1f0001;;;WD)".into())
 		);
 	}
 
 	#[test]
-	fn what_isnt_a_dacl_the_helper_reads_is_left_alone() {
-		assert_eq!(with_denies("O:SYG:SY", &[A.into()], &[]), None);
-		assert_eq!(with_denies("D:(A;;0x1;;;WD", &[A.into()], &[]), None);
-		assert_eq!(with_denies("D:(A;;0x1;;;WD)junk", &[A.into()], &[]), None);
-		assert_eq!(with_denies("D:NO_ACCESS_CONTROL", &[A.into()], &[]), None);
+	fn what_isnt_a_dacl_the_helper_reads_is_reported_unreadable() {
+		assert!(matches!(with_denies("O:SYG:SY", &[A.into()], &[]), DaclEdit::Unreadable(_)));
+		assert!(matches!(with_denies("D:(A;;0x1;;;WD", &[A.into()], &[]), DaclEdit::Unreadable(_)));
+		assert!(matches!(with_denies("D:(A;;0x1;;;WD)junk", &[A.into()], &[]), DaclEdit::Unreadable(_)));
+		assert!(matches!(with_denies("D:NO_ACCESS_CONTROL", &[A.into()], &[]), DaclEdit::Unreadable(_)));
 	}
 
 	#[test]
@@ -165,5 +270,35 @@ mod tests {
 		assert!(ui_port("\\BaseNamedObjects\\msctf.serverDefault1"));
 		assert!(ui_port("\\Sessions\\1\\BaseNamedObjects\\[CoreUI]-PID(1234)-TID(5678) 1a2b"));
 		assert!(!ui_port("\\RPC Control\\LRPC-1a2b3c"));
+	}
+
+	#[test]
+	fn install_path_check_accepts_program_files_and_refuses_user_writable_paths() {
+		// Exact Windows 11 SDDLs for C:\Program Files\Chopin and its exe.
+		let dir_sddl = concat!(
+			"O:BAG:S-1-5-21-2759721941-2096544666-1513421812-513",
+			"D:AI(A;ID;FA;;;S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)",
+			"(A;CIIOID;GA;;;S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464)",
+			"(A;ID;FA;;;SY)(A;OICIIOID;GA;;;SY)(A;ID;FA;;;BA)(A;OICIIOID;GA;;;BA)",
+			"(A;ID;0x1200a9;;;BU)(A;OICIIOID;GXGR;;;BU)(A;OICIIOID;GA;;;CO)",
+			"(A;ID;0x1200a9;;;AC)(A;OICIIOID;GXGR;;;AC)",
+			"(A;ID;0x1200a9;;;S-1-15-2-2)(A;OICIIOID;GXGR;;;S-1-15-2-2)"
+		);
+		let exe_sddl = concat!(
+			"O:BAG:S-1-5-21-2759721941-2096544666-1513421812-513",
+			"D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;0x1200a9;;;BU)",
+			"(A;ID;0x1200a9;;;AC)(A;ID;0x1200a9;;;S-1-15-2-2)"
+		);
+		assert_eq!(install_path_safe(dir_sddl), Ok(()));
+		assert_eq!(install_path_safe(exe_sddl), Ok(()));
+
+		// User-owned path.
+		assert!(install_path_safe("O:S-1-5-21-1-2-3-1001G:DUD:P(A;;FA;;;SY)(A;;FA;;;BA)").is_err());
+		// Authenticated Users with Modify (0x1301bf).
+		assert!(install_path_safe("O:BAG:SYD:AI(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1301bf;;;AU)").is_err());
+		// Builtin Users with generic write.
+		assert!(install_path_safe("O:BAG:SYD:AI(A;;FA;;;SY)(A;;FA;;;BA)(A;;GW;;;BU)").is_err());
+		// Null DACL.
+		assert!(install_path_safe("O:BAG:SYD:NO_ACCESS_CONTROL").is_err());
 	}
 }

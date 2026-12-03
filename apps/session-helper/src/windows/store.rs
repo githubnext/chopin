@@ -1,85 +1,172 @@
 //! The helper's own state, under `HKLM\SOFTWARE\Chopin\SessionHelper`, which only SYSTEM and
-//! Administrators may change: the owner recorded at install, and a key per session it holds.
+//! Administrators may change: the owner recorded at install, a key per session it holds, and a key
+//! per Planner group it made.
+//!
+//! All registry string reads resize dynamically on `ERROR_MORE_DATA` so arbitrarily large group
+//! membership lists are never truncated or lost, and record updates open existing keys with
+//! `RegOpenKeyExW` so a concurrent update can never resurrect a deleted record.
 
-use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::core::{HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
-	RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
-	HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_READ, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+	RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
+	RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_READ, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+	RRF_RT_REG_SZ,
 };
 
 use super::STATE_KEY;
 use crate::helper::{Group, Record, Store};
 use crate::request::agent_name;
 
-fn records_key() -> String {
-	format!("{STATE_KEY}\\Records")
-}
-
-fn groups_key() -> String {
-	format!("{STATE_KEY}\\Groups")
-}
-
-/// The names of the subkeys of `key`.
-fn subkeys(key: &str) -> Vec<String> {
-	let mut names = Vec::new();
-	unsafe {
-		let mut handle = HKEY::default();
-		if RegOpenKeyExW(HKEY_LOCAL_MACHINE, &HSTRING::from(key), None, KEY_READ, &mut handle) != ERROR_SUCCESS {
-			return names;
+struct OwnedKey(HKEY);
+impl Drop for OwnedKey {
+	fn drop(&mut self) {
+		unsafe {
+			let _ = RegCloseKey(self.0);
 		}
-		for index in 0.. {
-			let mut name = [0u16; 128];
-			let mut length = name.len() as u32;
-			if RegEnumKeyExW(
-				handle,
-				index,
-				Some(windows::core::PWSTR(name.as_mut_ptr())),
-				&mut length,
+	}
+}
+
+/// Reads a `REG_SZ` value of arbitrary length, growing the buffer on `ERROR_MORE_DATA` so no value
+/// is ever silently truncated. Returns `Ok(None)` when the key or value does not exist.
+pub fn read_registry_text(root: HKEY, key: &str, value: &str) -> Result<Option<String>, String> {
+	let key_w = HSTRING::from(key);
+	let val_w = HSTRING::from(value);
+	let mut size = 0u32;
+	let status = unsafe { RegGetValueW(root, &key_w, &val_w, RRF_RT_REG_SZ, None, None, Some(&mut size)) };
+	if status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND {
+		return Ok(None);
+	}
+	if status != ERROR_SUCCESS {
+		return Err(format!("The helper couldn't read {key}\\{value} ({}).", status.0));
+	}
+	loop {
+		let units = (size as usize).div_ceil(2).max(1);
+		let mut buffer = vec![0u16; units];
+		let mut out_size = (buffer.len() * 2) as u32;
+		let status = unsafe {
+			RegGetValueW(
+				root,
+				&key_w,
+				&val_w,
+				RRF_RT_REG_SZ,
 				None,
-				None,
-				None,
-				None,
-			) != ERROR_SUCCESS
-			{
-				break;
+				Some(buffer.as_mut_ptr().cast()),
+				Some(&mut out_size),
+			)
+		};
+		match status {
+			ERROR_SUCCESS => {
+				let mut len = (out_size as usize) / 2;
+				while len > 0 && buffer[len - 1] == 0 {
+					len -= 1;
+				}
+				return Ok(Some(String::from_utf16_lossy(&buffer[..len])));
 			}
-			names.push(String::from_utf16_lossy(&name[..length as usize]));
+			ERROR_MORE_DATA => {
+				size = out_size.max((buffer.len() * 4) as u32);
+			}
+			ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => return Ok(None),
+			other => return Err(format!("The helper couldn't read {key}\\{value} ({}).", other.0)),
 		}
-		let _ = RegCloseKey(handle);
+	}
+}
+
+fn read_handle_text(handle: HKEY, value: &str) -> Result<Option<String>, String> {
+	let val_w = HSTRING::from(value);
+	let mut size = 0u32;
+	let status = unsafe { RegGetValueW(handle, None, &val_w, RRF_RT_REG_SZ, None, None, Some(&mut size)) };
+	if status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND {
+		return Ok(None);
+	}
+	if status != ERROR_SUCCESS {
+		return Err(format!("The helper couldn't read value {value} ({}).", status.0));
+	}
+	loop {
+		let units = (size as usize).div_ceil(2).max(1);
+		let mut buffer = vec![0u16; units];
+		let mut out_size = (buffer.len() * 2) as u32;
+		let status = unsafe {
+			RegGetValueW(
+				handle,
+				None,
+				&val_w,
+				RRF_RT_REG_SZ,
+				None,
+				Some(buffer.as_mut_ptr().cast()),
+				Some(&mut out_size),
+			)
+		};
+		match status {
+			ERROR_SUCCESS => {
+				let mut len = (out_size as usize) / 2;
+				while len > 0 && buffer[len - 1] == 0 {
+					len -= 1;
+				}
+				return Ok(Some(String::from_utf16_lossy(&buffer[..len])));
+			}
+			ERROR_MORE_DATA => {
+				size = out_size.max((buffer.len() * 4) as u32);
+			}
+			ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => return Ok(None),
+			other => return Err(format!("The helper couldn't read value {value} ({}).", other.0)),
+		}
+	}
+}
+
+/// The names of the subkeys of `key` under `root`.
+fn subkeys(root: HKEY, key: &str) -> Vec<String> {
+	let mut names = Vec::new();
+	let mut handle = HKEY::default();
+	if unsafe { RegOpenKeyExW(root, &HSTRING::from(key), None, KEY_READ, &mut handle) } != ERROR_SUCCESS {
+		return names;
+	}
+	let handle = OwnedKey(handle);
+	// Windows registry key names are at most 255 UTF-16 code units; start at 260 and grow if needed.
+	let mut buf = vec![0u16; 260];
+	let mut index = 0u32;
+	loop {
+		let mut length = buf.len() as u32;
+		let status = unsafe {
+			RegEnumKeyExW(handle.0, index, Some(PWSTR(buf.as_mut_ptr())), &mut length, None, None, None, None)
+		};
+		if status == ERROR_MORE_DATA {
+			buf.resize(buf.len() * 2, 0);
+			continue;
+		}
+		if status != ERROR_SUCCESS {
+			break;
+		}
+		names.push(String::from_utf16_lossy(&buf[..length as usize]));
+		index += 1;
 	}
 	names
 }
 
-fn delete_key(key: &str) {
+fn delete_key(root: HKEY, key: &str) {
 	unsafe {
-		let _ = RegDeleteTreeW(HKEY_LOCAL_MACHINE, &HSTRING::from(key));
-		let _ = windows::Win32::System::Registry::RegDeleteKeyW(HKEY_LOCAL_MACHINE, &HSTRING::from(key));
+		let _ = RegDeleteTreeW(root, &HSTRING::from(key));
+		let _ = RegDeleteKeyW(root, &HSTRING::from(key));
 	}
 }
 
-fn text(key: &str, value: &str) -> Option<String> {
-	let mut buffer = vec![0u16; 1024];
-	let mut size = (buffer.len() * 2) as u32;
-	let status = unsafe {
-		RegGetValueW(
-			HKEY_LOCAL_MACHINE,
-			&HSTRING::from(key),
-			&HSTRING::from(value),
-			RRF_RT_REG_SZ,
-			None,
-			Some(buffer.as_mut_ptr().cast()),
-			Some(&mut size),
-		)
-	};
-	(status == ERROR_SUCCESS).then(|| String::from_utf16_lossy(&buffer[..(size as usize / 2).saturating_sub(1)]))
+fn set_values(handle: HKEY, values: &[(&str, String)]) -> Result<(), String> {
+	for (name, value) in values {
+		let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+		let bytes = unsafe { std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2) };
+		let status = unsafe { RegSetValueExW(handle, &HSTRING::from(*name), None, REG_SZ, Some(bytes)) };
+		if status != ERROR_SUCCESS {
+			return Err(format!("The helper couldn't write value {name} ({}).", status.0));
+		}
+	}
+	Ok(())
 }
 
-fn write(key: &str, values: &[(&str, String)]) -> Result<(), String> {
+fn create_and_write(root: HKEY, key: &str, values: &[(&str, String)]) -> Result<(), String> {
 	let mut handle = HKEY::default();
-	unsafe {
-		let status = RegCreateKeyExW(
-			HKEY_LOCAL_MACHINE,
+	let status = unsafe {
+		RegCreateKeyExW(
+			root,
 			&HSTRING::from(key),
 			None,
 			PCWSTR::null(),
@@ -88,160 +175,194 @@ fn write(key: &str, values: &[(&str, String)]) -> Result<(), String> {
 			None,
 			&mut handle,
 			None,
-		);
-		if status != ERROR_SUCCESS {
-			return Err(format!("The helper couldn't write its state ({}).", status.0));
-		}
-		for (name, value) in values {
-			let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
-			let bytes = std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2);
-			let _ = RegSetValueExW(handle, &HSTRING::from(*name), None, REG_SZ, Some(bytes));
-		}
-		let _ = RegCloseKey(handle);
+		)
+	};
+	if status != ERROR_SUCCESS {
+		return Err(format!("The helper couldn't write its state ({}).", status.0));
 	}
-	Ok(())
+	let handle = OwnedKey(handle);
+	set_values(handle.0, values)
+}
+
+fn record_values(record: &Record) -> Vec<(&'static str, String)> {
+	let flag = |b: bool| if b { "1".to_string() } else { "0".to_string() };
+	let mut values = vec![
+		("Owner", record.owner.clone()),
+		("AppId", record.app_id.clone()),
+		("ProxyPort", record.proxy_port.to_string()),
+		("Secret", record.secret.clone()),
+		("Namespace", record.namespace.clone()),
+		("Session", record.session.to_string()),
+		("Attached", flag(record.attached)),
+		("Deleting", flag(record.deleting)),
+		("EndpointsUndone", flag(record.endpoints_undone)),
+		("NamespaceDeleted", flag(record.namespace_deleted)),
+	];
+	if let Some(compartment) = record.compartment {
+		values.push(("Compartment", compartment.to_string()));
+	}
+	if let Some(sid) = &record.sid {
+		values.push(("Sid", sid.clone()));
+	}
+	if let Some(reason) = &record.ended {
+		values.push(("Ended", reason.clone()));
+	}
+	values
 }
 
 /// The SID of the person the helper was installed for.
 pub fn owner() -> Option<String> {
-	text(STATE_KEY, "Owner").filter(|sid| sid.starts_with("S-1-5-21-"))
+	read_registry_text(HKEY_LOCAL_MACHINE, STATE_KEY, "Owner").ok().flatten().filter(|sid| sid.starts_with("S-1-5-21-"))
 }
 
 pub fn set_owner(sid: &str) -> Result<(), String> {
-	write(STATE_KEY, &[("Owner", sid.to_string())])
+	create_and_write(HKEY_LOCAL_MACHINE, STATE_KEY, &[("Owner", sid.to_string())])
 }
 
 pub fn forget_all() {
-	unsafe {
-		let _ = RegDeleteTreeW(HKEY_LOCAL_MACHINE, &HSTRING::from(STATE_KEY));
-		let _ = windows::Win32::System::Registry::RegDeleteKeyW(HKEY_LOCAL_MACHINE, &HSTRING::from(STATE_KEY));
+	delete_key(HKEY_LOCAL_MACHINE, STATE_KEY);
+}
+
+#[derive(Clone)]
+pub struct RegistryStore {
+	root: HKEY,
+	base: String,
+}
+
+// HKEY is a Windows predefined or open registry key constant (`HKEY_LOCAL_MACHINE` / `HKEY_CURRENT_USER`).
+unsafe impl Send for RegistryStore {}
+unsafe impl Sync for RegistryStore {}
+
+impl RegistryStore {
+	pub fn new() -> Self {
+		Self { root: HKEY_LOCAL_MACHINE, base: STATE_KEY.into() }
+	}
+
+	#[cfg(test)]
+	pub fn at(root: HKEY, base: String) -> Self {
+		Self { root, base }
+	}
+
+	fn records_key(&self) -> String {
+		format!("{}\\Records", self.base)
+	}
+
+	fn groups_key(&self) -> String {
+		format!("{}\\Groups", self.base)
 	}
 }
 
-pub struct RegistryStore;
-
 impl Store for RegistryStore {
 	fn records(&self) -> Vec<Record> {
-		let mut names = Vec::new();
-		unsafe {
-			let mut handle = HKEY::default();
-			if RegOpenKeyExW(HKEY_LOCAL_MACHINE, &HSTRING::from(records_key()), None, KEY_READ, &mut handle)
-				!= ERROR_SUCCESS
-			{
-				return Vec::new();
-			}
-			for index in 0.. {
-				let mut name = [0u16; 64];
-				let mut length = name.len() as u32;
-				if RegEnumKeyExW(
-					handle,
-					index,
-					Some(windows::core::PWSTR(name.as_mut_ptr())),
-					&mut length,
-					None,
-					None,
-					None,
-					None,
-				) != ERROR_SUCCESS
-				{
-					break;
-				}
-				names.push(String::from_utf16_lossy(&name[..length as usize]));
-			}
-			let _ = RegCloseKey(handle);
-		}
-		names
+		subkeys(self.root, &self.records_key())
 			.into_iter()
 			.filter(|name| agent_name(name))
 			.filter_map(|agent| {
-				let key = format!("{}\\{agent}", records_key());
-				let number = |value: &str| text(&key, value).and_then(|v| v.parse::<u32>().ok());
+				let key = format!("{}\\{agent}", self.records_key());
+				let text = |value: &str| read_registry_text(self.root, &key, value).ok().flatten();
+				let number = |value: &str| text(value).and_then(|v| v.parse::<u32>().ok());
+				let compartment = number("Compartment");
+				let sid = text("Sid");
+				let deleting = text("Deleting").is_some_and(|v| v == "1");
+				let attached = match text("Attached").as_deref() {
+					Some("1") => true,
+					Some("0") => false,
+					// Legacy records written before `Attached` existed are live iff not deleting
+					// and compartment was recorded.
+					_ => !deleting && compartment.is_some(),
+				};
+				let endpoints_undone = match text("EndpointsUndone").as_deref() {
+					Some("1") => true,
+					Some("0") => false,
+					// Fail closed for legacy records: assume endpoint undo is needed when SID exists.
+					_ => sid.is_none(),
+				};
+				let namespace_deleted = text("NamespaceDeleted").is_some_and(|v| v == "1");
 				Some(Record {
-					owner: text(&key, "Owner")?,
-					app_id: text(&key, "AppId")?,
+					owner: text("Owner")?,
+					app_id: text("AppId")?,
 					proxy_port: u16::try_from(number("ProxyPort")?).ok()?,
-					secret: text(&key, "Secret")?,
-					namespace: text(&key, "Namespace")?,
+					secret: text("Secret")?,
+					namespace: text("Namespace")?,
 					session: number("Session")?,
-					sid: text(&key, "Sid"),
-					ended: text(&key, "Ended"),
-					compartment: number("Compartment"),
-					deleting: text(&key, "Deleting").is_some_and(|v| v == "1"),
+					sid,
+					ended: text("Ended"),
+					compartment,
+					attached,
+					deleting,
+					endpoints_undone,
+					namespace_deleted,
 					agent,
 				})
 			})
 			.collect()
 	}
 
-	fn save(&self, record: &Record) {
-		let key = format!("{}\\{}", records_key(), record.agent);
-		let mut values = vec![
-			("Owner", record.owner.clone()),
-			("AppId", record.app_id.clone()),
-			("ProxyPort", record.proxy_port.to_string()),
-			("Secret", record.secret.clone()),
-			("Namespace", record.namespace.clone()),
-			("Session", record.session.to_string()),
-		];
-		if let Some(compartment) = record.compartment {
-			values.push(("Compartment", compartment.to_string()));
-		}
-		if let Some(sid) = &record.sid {
-			values.push(("Sid", sid.clone()));
-		}
-		if let Some(reason) = &record.ended {
-			values.push(("Ended", reason.clone()));
-		}
-		if record.deleting {
-			values.push(("Deleting", "1".to_string()));
-		}
-		let _ = write(&key, &values);
+	fn create(&self, record: &Record) -> Result<(), String> {
+		let key = format!("{}\\{}", self.records_key(), record.agent);
+		create_and_write(self.root, &key, &record_values(record))
 	}
 
-	fn groups(&self) -> Vec<Group> {
-		subkeys(&groups_key())
-			.into_iter()
-			.filter(|name| name.starts_with("chopin-"))
-			.filter_map(|name| {
-				let key = format!("{}\\{name}", groups_key());
-				let pairs = |value: &str| -> Vec<(String, String)> {
-					text(&key, value)
-						.unwrap_or_default()
-						.split(';')
-						.filter_map(|pair| pair.split_once('='))
-						.map(|(agent, sid)| (agent.to_string(), sid.to_string()))
-						.collect()
-				};
-				Some(Group { owner: text(&key, "Owner")?, members: pairs("Members"), leaving: pairs("Leaving"), name })
-			})
-			.collect()
-	}
-
-	fn save_group(&self, group: &Group) {
-		let pairs = |list: &[(String, String)]| {
-			list.iter().map(|(agent, sid)| format!("{agent}={sid}")).collect::<Vec<_>>().join(";")
-		};
-		let _ = write(
-			&format!("{}\\{}", groups_key(), group.name),
-			&[("Owner", group.owner.clone()), ("Members", pairs(&group.members)), ("Leaving", pairs(&group.leaving))],
-		);
-	}
-
-	fn remove_group(&self, name: &str) {
-		if name.starts_with("chopin-") {
-			delete_key(&format!("{}\\{name}", groups_key()));
+	fn update_if_match(&self, agent: &str, namespace: &str, record: &Record) -> Result<bool, String> {
+		let key = format!("{}\\{agent}", self.records_key());
+		let mut handle = HKEY::default();
+		let status =
+			unsafe { RegOpenKeyExW(self.root, &HSTRING::from(&key), None, KEY_READ | KEY_SET_VALUE, &mut handle) };
+		if status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND {
+			return Ok(false);
 		}
+		if status != ERROR_SUCCESS {
+			return Err(format!("The helper couldn't open {key} to update it ({}).", status.0));
+		}
+		let handle = OwnedKey(handle);
+		if read_handle_text(handle.0, "Namespace")?.as_deref() != Some(namespace) {
+			return Ok(false);
+		}
+		set_values(handle.0, &record_values(record))?;
+		Ok(true)
 	}
 
 	fn remove(&self, agent: &str) {
 		if agent_name(agent) {
-			unsafe {
-				let _ = RegDeleteTreeW(HKEY_LOCAL_MACHINE, &HSTRING::from(format!("{}\\{agent}", records_key())));
-				let _ = windows::Win32::System::Registry::RegDeleteKeyW(
-					HKEY_LOCAL_MACHINE,
-					&HSTRING::from(format!("{}\\{agent}", records_key())),
-				);
-			}
+			delete_key(self.root, &format!("{}\\{agent}", self.records_key()));
+		}
+	}
+
+	fn groups(&self) -> Vec<Group> {
+		subkeys(self.root, &self.groups_key())
+			.into_iter()
+			.filter(|name| name.starts_with("chopin-"))
+			.filter_map(|name| {
+				let key = format!("{}\\{name}", self.groups_key());
+				let owner = read_registry_text(self.root, &key, "Owner").ok()??;
+				let pairs = |value: &str| -> Option<Vec<(String, String)>> {
+					let raw = read_registry_text(self.root, &key, value).ok()?.unwrap_or_default();
+					Some(
+						raw.split(';')
+							.filter_map(|pair| pair.split_once('='))
+							.map(|(agent, sid)| (agent.to_string(), sid.to_string()))
+							.collect(),
+					)
+				};
+				Some(Group { owner, members: pairs("Members")?, leaving: pairs("Leaving")?, name })
+			})
+			.collect()
+	}
+
+	fn save_group(&self, group: &Group) -> Result<(), String> {
+		let pairs = |list: &[(String, String)]| {
+			list.iter().map(|(agent, sid)| format!("{agent}={sid}")).collect::<Vec<_>>().join(";")
+		};
+		create_and_write(
+			self.root,
+			&format!("{}\\{}", self.groups_key(), group.name),
+			&[("Owner", group.owner.clone()), ("Members", pairs(&group.members)), ("Leaving", pairs(&group.leaving))],
+		)
+	}
+
+	fn remove_group(&self, name: &str) {
+		if name.starts_with("chopin-") {
+			delete_key(self.root, &format!("{}\\{name}", self.groups_key()));
 		}
 	}
 }
@@ -261,6 +382,7 @@ pub fn protect() -> Result<(), String> {
 		{
 			return Err("The helper couldn't open its state to protect it.".into());
 		}
+		let handle = OwnedKey(handle);
 		let mut descriptor = PSECURITY_DESCRIPTOR::default();
 		let made = ConvertStringSecurityDescriptorToSecurityDescriptorW(
 			&HSTRING::from("D:P(A;OICI;KA;;;SY)(A;OICI;KA;;;BA)"),
@@ -269,15 +391,100 @@ pub fn protect() -> Result<(), String> {
 			None,
 		);
 		let status = if made.is_ok() {
-			RegSetKeySecurity(handle, DACL_SECURITY_INFORMATION, descriptor)
+			RegSetKeySecurity(handle.0, DACL_SECURITY_INFORMATION, descriptor)
 		} else {
 			windows::Win32::Foundation::ERROR_INVALID_PARAMETER
 		};
 		let _ = windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(descriptor.0)));
-		let _ = RegCloseKey(handle);
 		if status != ERROR_SUCCESS {
 			return Err(format!("The helper couldn't protect its state ({}).", status.0));
 		}
 	}
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+
+	struct TestKey(String);
+	impl Drop for TestKey {
+		fn drop(&mut self) {
+			delete_key(HKEY_CURRENT_USER, &self.0);
+		}
+	}
+
+	fn test_store(name: &str) -> (TestKey, RegistryStore) {
+		let path = format!("Software\\ChopinSessionHelperTest\\{name}-{}", std::process::id());
+		delete_key(HKEY_CURRENT_USER, &path);
+		(TestKey(path.clone()), RegistryStore::at(HKEY_CURRENT_USER, path))
+	}
+
+	#[test]
+	fn registry_reads_large_group_member_and_leaving_lists_without_truncation() {
+		let (_guard, store) = test_store("large-group");
+		// 100 members + 100 leaving (~5,500 UTF-16 chars each, far exceeding 1024).
+		let members: Vec<(String, String)> = (0..100)
+			.map(|i| (format!("A{i:02}-B{i:02}"), format!("S-1-5-21-1234567890-1234567890-1234567890-{}", 1000 + i)))
+			.collect();
+		let leaving: Vec<(String, String)> = (0..100)
+			.map(|i| (format!("C{i:02}-D{i:02}"), format!("S-1-5-21-1234567890-1234567890-1234567890-{}", 2000 + i)))
+			.collect();
+		let group = Group {
+			name: "chopin-0a1b2c3d-00112233445566ff".into(),
+			owner: "S-1-5-21-1-2-3-1001".into(),
+			members: members.clone(),
+			leaving: leaving.clone(),
+		};
+		store.save_group(&group).unwrap();
+		let loaded = store.groups();
+		assert_eq!(loaded.len(), 1);
+		assert_eq!(loaded[0].members, members);
+		assert_eq!(loaded[0].leaving, leaving);
+	}
+
+	#[test]
+	fn registry_update_if_match_never_resurrects_removed_record_and_roundtrips_flags() {
+		let (_guard, store) = test_store("no-resurrect");
+		let mut record = Record {
+			agent: "E3-M6".into(),
+			owner: "S-1-5-21-1-2-3-1001".into(),
+			app_id: "chopin-0a1b2c3d".into(),
+			proxy_port: 53129,
+			secret: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNO_-".into(),
+			namespace: "ns-alpha".into(),
+			session: 4,
+			sid: Some("S-1-5-21-1-2-3-1006".into()),
+			compartment: Some(2),
+			ended: None,
+			attached: false,
+			deleting: false,
+			endpoints_undone: true,
+			namespace_deleted: false,
+		};
+		store.create(&record).unwrap();
+		// Mismatched namespace must not update.
+		assert!(!store.update_if_match("E3-M6", "ns-other", &record).unwrap());
+
+		// Flag transitions both true->false and false->true must persist cleanly.
+		record.attached = true;
+		record.endpoints_undone = false;
+		assert!(store.update_if_match("E3-M6", "ns-alpha", &record).unwrap());
+		let loaded = store.records();
+		assert_eq!(loaded, vec![record.clone()]);
+
+		record.attached = false;
+		record.deleting = true;
+		record.namespace_deleted = true;
+		record.ended = Some("DNS restarted".into());
+		assert!(store.update_if_match("E3-M6", "ns-alpha", &record).unwrap());
+		assert_eq!(store.records(), vec![record.clone()]);
+
+		// After removal, update_if_match must return false and NEVER recreate the key.
+		store.remove("E3-M6");
+		assert!(store.records().is_empty());
+		assert!(!store.update_if_match("E3-M6", "ns-alpha", &record).unwrap());
+		assert!(store.records().is_empty());
+	}
 }

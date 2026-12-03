@@ -1,18 +1,28 @@
 //! The only way out of a session's compartment: a listener on its own 127.0.0.1, at the owner's
 //! proxy port, that carries each connection to the owner's proxy in the host's compartment, opened
 //! with the launch's line so the proxy serves it only while the launch is live.
+//!
+//! Each compartment runs one non-blocking `WSAPoll` event loop on a single thread, with bounded
+//! per-relay and global connection caps, connect and idle timeouts, and synchronous teardown so no
+//! socket handle outlives `stop()`.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::os::windows::io::{AsRawSocket, FromRawSocket};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::NetworkManagement::IpHelper::SetCurrentThreadCompartmentId;
 use windows::Win32::NetworkManagement::Ndis::NET_IF_COMPARTMENT_ID;
+use windows::Win32::Networking::WinSock::{
+	connect, getsockopt, socket, WSAGetLastError, WSAPoll, AF_INET, IN_ADDR, IN_ADDR_0, IPPROTO_TCP, POLLERR, POLLHUP,
+	POLLNVAL, POLLRDNORM, POLLWRNORM, SOCKADDR, SOCKADDR_IN, SOCKET, SOCKET_ERROR, SOCK_STREAM, SOL_SOCKET, SO_ERROR,
+	WSAEINPROGRESS, WSAEWOULDBLOCK, WSAPOLLFD, WSAPOLL_EVENT_FLAGS,
+};
 
 /// What a launch's connection opens with, before its request (the proxy's `LAUNCH_LINE`).
 pub const LAUNCH_LINE: &str = "chopin-launch ";
@@ -20,18 +30,52 @@ pub const LAUNCH_LINE: &str = "chopin-launch ";
 /// The host's own compartment.
 const HOST_COMPARTMENT: u32 = 1;
 
-/// The sockets of a relay's connections, by connection, held so a stop can close them all. Every one
-/// must be closed, its handle dropped, before Windows will delete the compartment it was made in.
-type Held = Arc<Mutex<HashMap<u64, Vec<TcpStream>>>>;
+/// Maximum simultaneous connections carried for one launch's relay.
+pub const MAX_CONNS_PER_RELAY: usize = 128;
+/// Maximum simultaneous connections carried across all relays in the helper process.
+pub const MAX_CONNS_TOTAL: usize = 512;
+/// Maximum time allowed to connect to the host proxy before dropping the connection.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum idle time with no read or write activity in either direction before closing.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+const POLL_WAIT_MS: i32 = 50;
+const BUF_CAP: usize = 16 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+	max_per_relay: usize,
+	max_total: usize,
+	connect_timeout: Duration,
+	idle_timeout: Duration,
+}
+
+impl Default for Limits {
+	fn default() -> Self {
+		Self {
+			max_per_relay: MAX_CONNS_PER_RELAY,
+			max_total: MAX_CONNS_TOTAL,
+			connect_timeout: CONNECT_TIMEOUT,
+			idle_timeout: IDLE_TIMEOUT,
+		}
+	}
+}
 
 struct Relay {
 	stopped: Arc<AtomicBool>,
-	connections: Held,
+	thread: Option<JoinHandle<()>>,
 }
 
 #[derive(Default)]
 pub struct Relays {
 	running: Mutex<HashMap<u32, Relay>>,
+	total_conns: Arc<AtomicUsize>,
+}
+
+impl Drop for Relays {
+	fn drop(&mut self) {
+		self.stop_all();
+	}
 }
 
 fn in_compartment(compartment: u32) -> Result<(), String> {
@@ -43,112 +87,674 @@ fn in_compartment(compartment: u32) -> Result<(), String> {
 	}
 }
 
-impl Relays {
-	pub fn start(&self, compartment: u32, port: u16, secret: &str, owner: &str) -> Result<(), String> {
-		self.stop(compartment);
-		let stopped = Arc::new(AtomicBool::new(false));
-		let connections: Held = Arc::default();
-		let (bound, listening) = mpsc::channel();
-		let line = format!("{LAUNCH_LINE}{secret}\n");
-		let owner = owner.to_string();
-		let (stop, held) = (stopped.clone(), connections.clone());
-		std::thread::spawn(move || {
-			// A socket keeps the compartment of the thread that made it.
-			let listener = in_compartment(compartment).and_then(|()| {
-				TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
+/// Counts one active connection against the process-wide cap and releases it on drop.
+struct Slot(Arc<AtomicUsize>);
+
+impl Slot {
+	fn try_acquire(counter: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+		let mut current = counter.load(Ordering::Acquire);
+		loop {
+			if current >= max {
+				return None;
+			}
+			match counter.compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Acquire) {
+				Ok(_) => return Some(Self(counter.clone())),
+				Err(actual) => current = actual,
+			}
+		}
+	}
+}
+
+impl Drop for Slot {
+	fn drop(&mut self) {
+		self.0.fetch_sub(1, Ordering::AcqRel);
+	}
+}
+
+struct Buf {
+	data: Vec<u8>,
+	pos: usize,
+}
+
+impl Buf {
+	fn new() -> Self {
+		Self { data: Vec::new(), pos: 0 }
+	}
+
+	fn from_bytes(bytes: &[u8]) -> Self {
+		Self { data: bytes.to_vec(), pos: 0 }
+	}
+
+	fn pending(&self) -> &[u8] {
+		&self.data[self.pos..]
+	}
+
+	fn is_empty(&self) -> bool {
+		self.pos >= self.data.len()
+	}
+
+	fn free_space(&self) -> usize {
+		BUF_CAP.saturating_sub(self.data.len() - self.pos)
+	}
+
+	fn consume(&mut self, n: usize) {
+		self.pos += n;
+		if self.pos >= self.data.len() {
+			self.data.clear();
+			self.pos = 0;
+		}
+	}
+
+	fn compact_if_needed(&mut self) {
+		if self.pos > 0 && self.data.len() >= BUF_CAP {
+			self.data.drain(..self.pos);
+			self.pos = 0;
+		}
+	}
+
+	fn push_slice(&mut self, bytes: &[u8]) {
+		self.compact_if_needed();
+		self.data.extend_from_slice(bytes);
+	}
+}
+
+enum State {
+	Connecting {
+		started: Instant,
+	},
+	Open {
+		i2o: Buf,
+		o2i: Buf,
+		inner_eof: bool,
+		outer_eof: bool,
+		inner_shutdown_w: bool,
+		outer_shutdown_w: bool,
+		last_activity: Instant,
+	},
+}
+
+struct Conn {
+	inner: TcpStream,
+	outer: TcpStream,
+	state: State,
+	_slot: Slot,
+}
+
+impl Conn {
+	fn shutdown_both(&self) {
+		let _ = self.inner.shutdown(Shutdown::Both);
+		let _ = self.outer.shutdown(Shutdown::Both);
+	}
+}
+
+/// Starts a non-blocking TCP connection to `127.0.0.1:<port>` in the current thread's compartment.
+fn connect_nonblocking(port: u16) -> std::io::Result<TcpStream> {
+	let raw = unsafe { socket(AF_INET.0 as i32, SOCK_STREAM, IPPROTO_TCP.0) }
+		.map_err(|_| std::io::Error::from_raw_os_error(unsafe { WSAGetLastError().0 }))?;
+	// Wrap immediately so any subsequent error closes the socket cleanly.
+	let stream = unsafe { TcpStream::from_raw_socket(raw.0 as u64) };
+	stream.set_nonblocking(true)?;
+	let addr = SOCKADDR_IN {
+		sin_family: AF_INET,
+		sin_port: port.to_be(),
+		sin_addr: IN_ADDR { S_un: IN_ADDR_0 { S_addr: u32::from_ne_bytes([127, 0, 0, 1]) } },
+		sin_zero: [0; 8],
+	};
+	let rc = unsafe {
+		connect(
+			SOCKET(stream.as_raw_socket() as usize),
+			(&addr as *const SOCKADDR_IN).cast::<SOCKADDR>(),
+			size_of::<SOCKADDR_IN>() as i32,
+		)
+	};
+	if rc == SOCKET_ERROR {
+		let err = unsafe { WSAGetLastError() };
+		if err != WSAEWOULDBLOCK && err != WSAEINPROGRESS {
+			return Err(std::io::Error::from_raw_os_error(err.0));
+		}
+	}
+	Ok(stream)
+}
+
+fn socket_error(stream: &TcpStream) -> Option<i32> {
+	let mut err: i32 = 0;
+	let mut len = size_of::<i32>() as i32;
+	let rc = unsafe {
+		getsockopt(
+			SOCKET(stream.as_raw_socket() as usize),
+			SOL_SOCKET,
+			SO_ERROR,
+			windows::core::PSTR((&mut err as *mut i32).cast::<u8>()),
+			&mut len,
+		)
+	};
+	(rc == 0).then_some(err)
+}
+
+fn read_into(stream: &mut TcpStream, buf: &mut Buf) -> Result<Option<usize>, ()> {
+	let room = buf.free_space();
+	if room == 0 {
+		return Ok(Some(0));
+	}
+	let mut tmp = [0u8; 4096];
+	let limit = room.min(tmp.len());
+	match stream.read(&mut tmp[..limit]) {
+		Ok(0) => Ok(None),
+		Ok(n) => {
+			buf.push_slice(&tmp[..n]);
+			Ok(Some(n))
+		}
+		Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(Some(0)),
+		Err(_) => Err(()),
+	}
+}
+
+fn write_from(stream: &mut TcpStream, buf: &mut Buf) -> Result<usize, ()> {
+	if buf.is_empty() {
+		return Ok(0);
+	}
+	match stream.write(buf.pending()) {
+		Ok(0) => Err(()),
+		Ok(n) => {
+			buf.consume(n);
+			Ok(n)
+		}
+		Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(0),
+		Err(_) => Err(()),
+	}
+}
+
+fn start_loop<F>(
+	compartment: Option<u32>,
+	listen_port: u16,
+	target_port: u16,
+	line: String,
+	owner_ok: F,
+	limits: Limits,
+	total_conns: Arc<AtomicUsize>,
+) -> Result<(u16, Relay), String>
+where
+	F: Fn(u16) -> bool + Send + 'static,
+{
+	let stopped = Arc::new(AtomicBool::new(false));
+	let stop = stopped.clone();
+	let (bound_tx, bound_rx) = mpsc::channel();
+	let thread = std::thread::Builder::new()
+		.name(format!("relay-{}", compartment.unwrap_or(0)))
+		.spawn(move || {
+			let setup = (|| -> Result<TcpListener, String> {
+				if let Some(c) = compartment {
+					in_compartment(c)?;
+				}
+				let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], listen_port)))
 					.and_then(|l| l.set_nonblocking(true).map(|()| l))
-					.map_err(|e| format!("The relay couldn't listen on 127.0.0.1:{port} in the session's network: {e}"))
-			});
-			let listener = match listener {
+					.map_err(|e| {
+						format!("The relay couldn't listen on 127.0.0.1:{listen_port} in the session's network: {e}")
+					})?;
+				if compartment.is_some() {
+					// Keep the thread in the host compartment so every `outer` socket created on it
+					// connects to the host's allow-list proxy, while `listener` and every accepted
+					// `inner` socket remain in the session's compartment.
+					in_compartment(HOST_COMPARTMENT)?;
+				}
+				Ok(listener)
+			})();
+			let listener = match setup {
 				Ok(listener) => {
-					let _ = bound.send(Ok(()));
+					let port = listener.local_addr().map(|a| a.port()).unwrap_or(listen_port);
+					let _ = bound_tx.send(Ok(port));
 					listener
 				}
 				Err(error) => {
-					let _ = bound.send(Err(error));
+					let _ = bound_tx.send(Err(error));
 					return;
 				}
 			};
-			let mut next = 0u64;
-			while !stop.load(Ordering::SeqCst) {
-				match listener.accept() {
-					Ok((inner, _)) => {
-						next += 1;
-						let (line, owner, held, id) = (line.clone(), owner.clone(), held.clone(), next);
-						std::thread::spawn(move || {
-							carry(inner, port, &line, &owner, &held, id);
-							if let Ok(mut held) = held.lock() {
-								held.remove(&id);
-							}
-						});
+			run_loop(listener, target_port, line.as_bytes(), &owner_ok, &stop, limits, &total_conns);
+		})
+		.map_err(|e| format!("The relay couldn't start its thread: {e}"))?;
+
+	let bound_port = match bound_rx.recv() {
+		Ok(Ok(port)) => port,
+		Ok(Err(error)) => {
+			let _ = thread.join();
+			return Err(error);
+		}
+		Err(_) => {
+			let _ = thread.join();
+			return Err("The relay stopped as it started.".to_string());
+		}
+	};
+	Ok((bound_port, Relay { stopped, thread: Some(thread) }))
+}
+
+fn run_loop<F>(
+	listener: TcpListener,
+	target_port: u16,
+	launch_line: &[u8],
+	owner_ok: &F,
+	stop: &AtomicBool,
+	limits: Limits,
+	total_conns: &Arc<AtomicUsize>,
+) where
+	F: Fn(u16) -> bool,
+{
+	let mut conns: Vec<Conn> = Vec::new();
+	let mut fds: Vec<WSAPOLLFD> = Vec::new();
+	let mut entries: Vec<(usize, bool)> = Vec::new();
+
+	while !stop.load(Ordering::Acquire) {
+		fds.clear();
+		entries.clear();
+
+		let accept_index =
+			if conns.len() < limits.max_per_relay && total_conns.load(Ordering::Acquire) < limits.max_total {
+				let idx = fds.len();
+				fds.push(WSAPOLLFD {
+					fd: SOCKET(listener.as_raw_socket() as usize),
+					events: POLLRDNORM,
+					revents: WSAPOLL_EVENT_FLAGS(0),
+				});
+				Some(idx)
+			} else {
+				None
+			};
+
+		for (idx, conn) in conns.iter().enumerate() {
+			match &conn.state {
+				State::Connecting { .. } => {
+					fds.push(WSAPOLLFD {
+						fd: SOCKET(conn.outer.as_raw_socket() as usize),
+						events: POLLWRNORM,
+						revents: WSAPOLL_EVENT_FLAGS(0),
+					});
+					entries.push((idx, false));
+				}
+				State::Open { i2o, o2i, inner_eof, outer_eof, .. } => {
+					let mut in_ev = WSAPOLL_EVENT_FLAGS(0);
+					if !*inner_eof && i2o.free_space() > 0 {
+						in_ev |= POLLRDNORM;
 					}
-					Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-						std::thread::sleep(Duration::from_millis(20))
+					if !o2i.is_empty() {
+						in_ev |= POLLWRNORM;
 					}
-					Err(_) => std::thread::sleep(Duration::from_millis(20)),
+					let mut out_ev = WSAPOLL_EVENT_FLAGS(0);
+					if !*outer_eof && o2i.free_space() > 0 {
+						out_ev |= POLLRDNORM;
+					}
+					if !i2o.is_empty() {
+						out_ev |= POLLWRNORM;
+					}
+					fds.push(WSAPOLLFD {
+						fd: SOCKET(conn.inner.as_raw_socket() as usize),
+						events: in_ev,
+						revents: WSAPOLL_EVENT_FLAGS(0),
+					});
+					entries.push((idx, true));
+					fds.push(WSAPOLLFD {
+						fd: SOCKET(conn.outer.as_raw_socket() as usize),
+						events: out_ev,
+						revents: WSAPOLL_EVENT_FLAGS(0),
+					});
+					entries.push((idx, false));
 				}
 			}
-		});
-		listening.recv().map_err(|_| "The relay stopped as it started.".to_string())??;
-		self.running
-			.lock()
-			.map_err(|_| "The relays' lock is broken.")?
-			.insert(compartment, Relay { stopped, connections });
+		}
+
+		if fds.is_empty() {
+			std::thread::sleep(Duration::from_millis(POLL_WAIT_MS as u64));
+		} else {
+			let rc = unsafe { WSAPoll(fds.as_mut_ptr(), fds.len() as u32, POLL_WAIT_MS) };
+			if rc == SOCKET_ERROR {
+				std::thread::sleep(Duration::from_millis(10));
+				continue;
+			}
+		}
+
+		if stop.load(Ordering::Acquire) {
+			break;
+		}
+
+		let now = Instant::now();
+
+		// Process ready connection events before accepting new ones.
+		let mut revents_by_conn: Vec<(WSAPOLL_EVENT_FLAGS, WSAPOLL_EVENT_FLAGS)> =
+			vec![(WSAPOLL_EVENT_FLAGS(0), WSAPOLL_EVENT_FLAGS(0)); conns.len()];
+		let offset = usize::from(accept_index.is_some());
+		for (slot_i, &(conn_idx, is_inner)) in entries.iter().enumerate() {
+			let rev = fds[offset + slot_i].revents;
+			if is_inner {
+				revents_by_conn[conn_idx].0 = rev;
+			} else {
+				revents_by_conn[conn_idx].1 = rev;
+			}
+		}
+
+		let mut conn_i = 0;
+		while conn_i < conns.len() {
+			let (in_rev, out_rev) = revents_by_conn[conn_i];
+			let keep = step_conn(&mut conns[conn_i], in_rev, out_rev, launch_line, now, limits);
+			if keep {
+				conn_i += 1;
+			} else {
+				conns[conn_i].shutdown_both();
+				conns.swap_remove(conn_i);
+				revents_by_conn.swap_remove(conn_i);
+			}
+		}
+
+		// Accept new connections up to the per-relay and global limits.
+		if let Some(idx) = accept_index {
+			if (fds[idx].revents & POLLRDNORM) != WSAPOLL_EVENT_FLAGS(0) {
+				while conns.len() < limits.max_per_relay && !stop.load(Ordering::Acquire) {
+					let Some(slot) = Slot::try_acquire(total_conns, limits.max_total) else { break };
+					match listener.accept() {
+						Ok((inner, _)) => {
+							if inner.set_nonblocking(true).is_err() {
+								continue;
+							}
+							// Re-verify the host proxy listener belongs to the owner on every connection.
+							if !owner_ok(target_port) {
+								let _ = inner.shutdown(Shutdown::Both);
+								continue;
+							}
+							match connect_nonblocking(target_port) {
+								Ok(outer) => conns.push(Conn {
+									inner,
+									outer,
+									state: State::Connecting { started: Instant::now() },
+									_slot: slot,
+								}),
+								Err(_) => {
+									let _ = inner.shutdown(Shutdown::Both);
+								}
+							}
+						}
+						Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+						Err(_) => break,
+					}
+				}
+			}
+		}
+	}
+
+	for conn in &conns {
+		conn.shutdown_both();
+	}
+	conns.clear();
+	drop(listener);
+}
+
+fn step_conn(
+	conn: &mut Conn,
+	in_rev: WSAPOLL_EVENT_FLAGS,
+	out_rev: WSAPOLL_EVENT_FLAGS,
+	launch_line: &[u8],
+	now: Instant,
+	limits: Limits,
+) -> bool {
+	let zero = WSAPOLL_EVENT_FLAGS(0);
+	let err_mask = POLLERR | POLLNVAL;
+	match &mut conn.state {
+		State::Connecting { started } => {
+			if (out_rev & (err_mask | POLLHUP)) != zero {
+				return false;
+			}
+			if (out_rev & POLLWRNORM) != zero {
+				if socket_error(&conn.outer) != Some(0) {
+					return false;
+				}
+				conn.state = State::Open {
+					i2o: Buf::from_bytes(launch_line),
+					o2i: Buf::new(),
+					inner_eof: false,
+					outer_eof: false,
+					inner_shutdown_w: false,
+					outer_shutdown_w: false,
+					last_activity: now,
+				};
+				return true;
+			}
+			now.duration_since(*started) < limits.connect_timeout
+		}
+		State::Open { i2o, o2i, inner_eof, outer_eof, inner_shutdown_w, outer_shutdown_w, last_activity } => {
+			if (in_rev & err_mask) != zero || (out_rev & err_mask) != zero {
+				return false;
+			}
+			let mut active = false;
+
+			if !*inner_eof && (in_rev & (POLLRDNORM | POLLHUP)) != zero {
+				match read_into(&mut conn.inner, i2o) {
+					Ok(Some(n)) => active |= n > 0,
+					Ok(None) => *inner_eof = true,
+					Err(()) => return false,
+				}
+			}
+
+			if !i2o.is_empty() && (out_rev & POLLWRNORM) != zero {
+				match write_from(&mut conn.outer, i2o) {
+					Ok(n) => active |= n > 0,
+					Err(()) => return false,
+				}
+			}
+			if *inner_eof && i2o.is_empty() && !*outer_shutdown_w {
+				let _ = conn.outer.shutdown(Shutdown::Write);
+				*outer_shutdown_w = true;
+			}
+
+			if !*outer_eof && (out_rev & (POLLRDNORM | POLLHUP)) != zero {
+				match read_into(&mut conn.outer, o2i) {
+					Ok(Some(n)) => active |= n > 0,
+					Ok(None) => *outer_eof = true,
+					Err(()) => return false,
+				}
+			}
+
+			if !o2i.is_empty() && (in_rev & POLLWRNORM) != zero {
+				match write_from(&mut conn.inner, o2i) {
+					Ok(n) => active |= n > 0,
+					Err(()) => return false,
+				}
+			}
+			if *outer_eof && o2i.is_empty() && !*inner_shutdown_w {
+				let _ = conn.inner.shutdown(Shutdown::Write);
+				*inner_shutdown_w = true;
+			}
+
+			if active {
+				*last_activity = now;
+			}
+			if *inner_eof && i2o.is_empty() && *outer_eof && o2i.is_empty() {
+				return false;
+			}
+			now.duration_since(*last_activity) < limits.idle_timeout
+		}
+	}
+}
+
+impl Relays {
+	pub fn start(&self, compartment: u32, port: u16, secret: &str, owner: &str) -> Result<(), String> {
+		self.stop(compartment);
+		let line = format!("{LAUNCH_LINE}{secret}\n");
+		let owner = owner.to_string();
+		let (_, relay) = start_loop(
+			Some(compartment),
+			port,
+			port,
+			line,
+			move |p| super::platform::listener_user(p).as_deref() == Some(owner.as_str()),
+			Limits::default(),
+			self.total_conns.clone(),
+		)?;
+		self.running.lock().map_err(|_| "The relays' lock is broken.")?.insert(compartment, relay);
 		Ok(())
 	}
 
 	pub fn stop(&self, compartment: u32) {
-		let Ok(mut running) = self.running.lock() else { return };
-		if let Some(relay) = running.remove(&compartment) {
+		let relay = self.running.lock().ok().and_then(|mut running| running.remove(&compartment));
+		if let Some(mut relay) = relay {
 			relay.stopped.store(true, Ordering::SeqCst);
-			if let Ok(mut connections) = relay.connections.lock() {
-				for stream in connections.values().flatten() {
-					let _ = stream.shutdown(Shutdown::Both);
-				}
-				connections.clear();
+			if let Some(thread) = relay.thread.take() {
+				let _ = thread.join();
 			}
-			// The accept loop sees the flag within its next poll, and drops the listener.
-			std::thread::sleep(Duration::from_millis(60));
+		}
+	}
+
+	pub fn stop_all(&self) {
+		let all: Vec<Relay> =
+			self.running.lock().map(|mut running| running.drain().map(|(_, r)| r).collect()).unwrap_or_default();
+		for mut relay in all {
+			relay.stopped.store(true, Ordering::SeqCst);
+			if let Some(thread) = relay.thread.take() {
+				let _ = thread.join();
+			}
 		}
 	}
 }
 
-/// One connection out of the session: to the owner's proxy, which must still be the owner's.
-fn carry(inner: TcpStream, port: u16, line: &str, owner: &str, held: &Mutex<HashMap<u64, Vec<TcpStream>>>, id: u64) {
-	let _ = inner.set_nonblocking(false);
-	if in_compartment(HOST_COMPARTMENT).is_err() {
-		return;
-	}
-	// The proxy may have died and its port been taken by another user's process since the attach.
-	if super::platform::listener_user(port).as_deref() != Some(owner) {
-		return;
-	}
-	let Ok(mut outer) = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))) else { return };
-	if outer.write_all(line.as_bytes()).is_err() {
-		return;
-	}
-	let (Ok(inner_copy), Ok(outer_copy)) = (inner.try_clone(), outer.try_clone()) else { return };
-	if let Ok(mut held) = held.lock() {
-		if let (Ok(a), Ok(b)) = (inner.try_clone(), outer.try_clone()) {
-			held.insert(id, vec![a, b]);
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn stop_relay(mut relay: Relay) {
+		relay.stopped.store(true, Ordering::SeqCst);
+		if let Some(thread) = relay.thread.take() {
+			thread.join().unwrap();
 		}
 	}
-	let up = std::thread::spawn(move || pipe(inner_copy, outer_copy));
-	pipe(outer, inner);
-	let _ = up.join();
-}
 
-fn pipe(mut from: TcpStream, mut to: TcpStream) {
-	let mut buffer = [0u8; 16 * 1024];
-	loop {
-		match from.read(&mut buffer) {
-			Ok(0) | Err(_) => break,
-			Ok(n) => {
-				if to.write_all(&buffer[..n]).is_err() {
-					break;
+	#[test]
+	fn relay_forwards_launch_line_and_bidirectional_payload_and_stops_cleanly() {
+		let upstream = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+		let upstream_port = upstream.local_addr().unwrap().port();
+		let server = std::thread::spawn(move || {
+			let (mut conn, _) = upstream.accept().unwrap();
+			let mut got = String::new();
+			conn.read_to_string(&mut got).unwrap();
+			assert_eq!(got, format!("{LAUNCH_LINE}test-secret\nhello proxy"));
+			conn.write_all(b"hello launch").unwrap();
+		});
+
+		let total = Arc::new(AtomicUsize::new(0));
+		let (relay_port, relay) = start_loop(
+			None,
+			0,
+			upstream_port,
+			format!("{LAUNCH_LINE}test-secret\n"),
+			|_| true,
+			Limits::default(),
+			total.clone(),
+		)
+		.unwrap();
+
+		let mut client = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], relay_port))).unwrap();
+		client.write_all(b"hello proxy").unwrap();
+		client.shutdown(Shutdown::Write).unwrap();
+		let mut reply = String::new();
+		client.read_to_string(&mut reply).unwrap();
+		assert_eq!(reply, "hello launch");
+		drop(client);
+
+		server.join().unwrap();
+		stop_relay(relay);
+		assert_eq!(total.load(Ordering::SeqCst), 0);
+	}
+
+	#[test]
+	fn relay_enforces_concurrency_cap_and_idle_timeout_without_panicking() {
+		let upstream = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+		let upstream_port = upstream.local_addr().unwrap().port();
+		let accepted = Arc::new(AtomicUsize::new(0));
+		let accepted_bg = accepted.clone();
+		let done = Arc::new(AtomicBool::new(false));
+		let done_bg = done.clone();
+		upstream.set_nonblocking(true).unwrap();
+		let server = std::thread::spawn(move || {
+			let mut held = Vec::new();
+			while !done_bg.load(Ordering::Relaxed) {
+				if let Ok((stream, _)) = upstream.accept() {
+					accepted_bg.fetch_add(1, Ordering::SeqCst);
+					held.push(stream);
+				} else {
+					std::thread::sleep(Duration::from_millis(10));
 				}
 			}
-		}
+		});
+
+		let limits = Limits {
+			max_per_relay: 2,
+			max_total: 2,
+			connect_timeout: Duration::from_secs(2),
+			idle_timeout: Duration::from_millis(250),
+		};
+		let total = Arc::new(AtomicUsize::new(0));
+		let (relay_port, relay) =
+			start_loop(None, 0, upstream_port, format!("{LAUNCH_LINE}cap\n"), |_| true, limits, total.clone()).unwrap();
+
+		// Open 4 idle connections; only 2 may be active at once.
+		let clients: Vec<TcpStream> =
+			(0..4).map(|_| TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], relay_port))).unwrap()).collect();
+		std::thread::sleep(Duration::from_millis(120));
+		assert!(total.load(Ordering::SeqCst) <= 2);
+		assert!(accepted.load(Ordering::SeqCst) <= 2);
+
+		// Wait for idle timeout to reap the first batch, allowing queued connections to proceed and
+		// also be reaped without exhausting threads or handles.
+		std::thread::sleep(Duration::from_millis(700));
+		assert_eq!(total.load(Ordering::SeqCst), 0);
+		drop(clients);
+
+		stop_relay(relay);
+		done.store(true, Ordering::Relaxed);
+		server.join().unwrap();
 	}
-	let _ = to.shutdown(Shutdown::Write);
+
+	#[test]
+	fn relay_refuses_connection_when_owner_check_fails() {
+		let upstream = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+		let upstream_port = upstream.local_addr().unwrap().port();
+		let total = Arc::new(AtomicUsize::new(0));
+		let (relay_port, relay) = start_loop(
+			None,
+			0,
+			upstream_port,
+			format!("{LAUNCH_LINE}secret\n"),
+			|_| false,
+			Limits::default(),
+			total.clone(),
+		)
+		.unwrap();
+
+		let mut client = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], relay_port))).unwrap();
+		client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+		let mut buf = [0u8; 16];
+		// Relay closes immediately without forwarding.
+		assert!(matches!(client.read(&mut buf), Ok(0) | Err(_)));
+		stop_relay(relay);
+		assert_eq!(total.load(Ordering::SeqCst), 0);
+	}
+
+	#[test]
+	fn relay_drops_connection_cleanly_when_upstream_port_is_closed() {
+		let unused = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+		let dead_port = unused.local_addr().unwrap().port();
+		drop(unused);
+		let limits = Limits {
+			max_per_relay: 4,
+			max_total: 4,
+			connect_timeout: Duration::from_millis(300),
+			idle_timeout: Duration::from_secs(2),
+		};
+		let total = Arc::new(AtomicUsize::new(0));
+		let (relay_port, relay) =
+			start_loop(None, 0, dead_port, format!("{LAUNCH_LINE}secret\n"), |_| true, limits, total.clone()).unwrap();
+
+		let mut client = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], relay_port))).unwrap();
+		client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+		let mut buf = [0u8; 16];
+		assert!(matches!(client.read(&mut buf), Ok(0) | Err(_)));
+		std::thread::sleep(Duration::from_millis(100));
+		assert_eq!(total.load(Ordering::SeqCst), 0);
+		stop_relay(relay);
+	}
 }
