@@ -51,7 +51,9 @@ unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
 	};
 	let _ = HANDLE.set(handle.0 as usize);
 	report(SERVICE_START_PENDING, 0);
+	super::endpoints::enable_debug_privilege();
 	let served = running().and_then(|helper| {
+		super::watch::start();
 		report(SERVICE_RUNNING, 0);
 		pipe::serve(&helper, &|| STOPPING.load(Ordering::SeqCst))
 	});

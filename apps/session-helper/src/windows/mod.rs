@@ -1,5 +1,6 @@
 //! The helper on Windows: its service, its pipe, and what it does to Windows.
 
+mod endpoints;
 mod groups;
 mod pipe;
 mod platform;
@@ -7,6 +8,7 @@ mod relay;
 mod service;
 mod sid;
 mod store;
+mod watch;
 
 use crate::helper::Helper;
 use platform::WindowsPlatform;
@@ -33,7 +35,13 @@ pub fn main(args: Vec<String>) -> i32 {
 		["install", owner] => service::install(owner),
 		["uninstall"] => service::uninstall(),
 		["service"] => service::run(),
-		["console"] => running().and_then(|helper| pipe::serve(&helper, &|| false)),
+		["console"] => {
+			endpoints::enable_debug_privilege();
+			running().and_then(|helper| {
+				watch::start();
+				pipe::serve(&helper, &|| false)
+			})
+		}
 		_ => Err("Usage: chopin-session-helper install <owner SID> | uninstall".into()),
 	};
 	match result {

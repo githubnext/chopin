@@ -9,7 +9,12 @@ network of its own, which takes administrator rights:
   session starts gets its own `127.0.0.1` and no network adapter;
 - a relay on that `127.0.0.1`, at the port of the owner's allow-list proxy, which carries each
   connection to the proxy in the host's compartment, opened with the launch's secret line, so the
-  proxy serves it only while the launch is live.
+  proxy serves it only while the launch is live;
+- a deny ACE for the session's agent account, first in the DACL of each named ALPC port of the
+  services that would otherwise act for it beyond its compartment (the DNS Client, WinHTTP's
+  auto-proxy service, the print spooler) and of each other interactive session's UI (its text
+  input, desktop composition and shell), so it can neither resolve names nor reach the owner's
+  desktop. The ACEs go at detach.
 
 Everything else Chopin does on Windows runs unelevated, as the signed-in owner.
 
@@ -19,8 +24,8 @@ Everything else Chopin does on Windows runs unelevated, as the signed-in owner.
   recorded at install may open, and only from this machine. Who asks is read from the pipe
   client's own token, never from the request. An agent account is refused even if it could open
   the pipe.
-- It has four requests: `attach`, `detach`, `sweep`, `status`. It runs no program and takes no
-  path. It writes nothing but its own state, under `HKLM\SOFTWARE\Chopin\SessionHelper`, which only
+- It has six requests: `attach`, `detach`, `join` and `drop` (a Planner's group), `sweep`,
+  `status`. It runs no program and takes no path. It writes nothing but its own state, under `HKLM\SOFTWARE\Chopin\SessionHelper`, which only
   SYSTEM and Administrators may read.
 - `attach` acts only on an agent account Windows itself recorded as made for the owner, for a
   Chopin app (`RegistrationId` under the owner's SID in
@@ -39,7 +44,13 @@ Everything else Chopin does on Windows runs unelevated, as the signed-in owner.
 - **A launch that outlives its connector** keeps a relay only until the helper's sweep. Even with
   one, a later connector's proxy never issued its secret, so it refuses the connection.
 - **A crash of the helper** leaves sessions with their compartment and no relay, so no way out. On
-  start it relays again for the sessions still running and detaches the rest.
+  start it relays again for the sessions still running, detaches the rest, and makes the
+  endpoints deny the running ones again.
+- **A service that restarts** makes its ports anew, without the ACEs. The helper watches the DNS
+  Client's process, and the moment it is running again (a 1 ms timer while it waits) denies the
+  launches again: measured, a launch's lookups were still refused right after a restart. Every
+  endpoint is checked again each second, and a process that starts in an interactive session
+  within a quarter second, for the UI ports a session makes as it goes.
 
 ## The checkout projection
 

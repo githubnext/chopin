@@ -2,6 +2,7 @@
 //! recorded (`Store`). The decisions are small pure functions (`admit_attach`, `swept`); everything
 //! that touches Windows is behind the two traits, so the order of each operation is tested here.
 
+use crate::endpoints::Agent;
 use crate::request::{chopin_app_id, planner_group, Request, Response};
 
 /// At most this many sessions of one owner hold a compartment at once.
@@ -27,6 +28,8 @@ pub struct Record {
 	pub secret: String,
 	pub namespace: String,
 	pub session: u32,
+	/// The agent account's SID, which the machine's endpoints deny (see `crate::endpoints`).
+	pub sid: Option<String>,
 	pub compartment: Option<u32>,
 	/// Detached, its namespace being deleted: Windows deletes one only once every connection made in
 	/// it has left TIME_WAIT, which can take minutes, so the record stays until the deletion is done.
@@ -68,6 +71,19 @@ pub trait Platform {
 	fn add_member(&self, group: &str, member: &str) -> Result<(), String>;
 	fn remove_member(&self, group: &str, member: &str);
 	fn delete_group(&self, name: &str) -> Result<(), String>;
+	/// Makes the machine's endpoints deny `agents` as `crate::endpoints` says, and no longer deny the
+	/// accounts `gone`; fails if a service's port couldn't be made to.
+	fn enforce_endpoints(&self, agents: &[Agent], gone: &[String]) -> Result<(), String>;
+}
+
+/// The launches of `records` attached now (their network set, not being detached), whose accounts
+/// the machine's endpoints deny.
+pub fn agents_of(records: Vec<Record>) -> Vec<Agent> {
+	records
+		.into_iter()
+		.filter(|r| !r.deleting && r.compartment.is_some())
+		.filter_map(|r| Some(Agent { sid: r.sid?, session: r.session }))
+		.collect()
 }
 
 /// A Planner's group the helper made, and for whom; and the accounts it made members of it.
@@ -241,6 +257,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			secret: secret.into(),
 			namespace: self.platform.new_namespace_id(),
 			session,
+			sid: marker.as_ref().and_then(|m| m.sid.clone()),
 			compartment: None,
 			deleting: false,
 		};
@@ -255,19 +272,24 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		record.compartment = Some(compartment);
 		self.store.save(&record);
 		// Undone in the order a detach takes, without mapping back a session never mapped.
-		let undo = |error: String, mapped: bool| {
+		let undo = |code: &'static str, error: String, mapped: bool| {
 			if mapped {
 				let _ = self.platform.set_session_compartment(session, 1);
 			}
 			self.platform.stop_relay(compartment);
 			let _ = self.forget(&record);
-			Response::refused("compartment-failed", error)
+			Response::refused(code, error)
 		};
 		if let Err(error) = self.platform.start_relay(compartment, proxy_port, secret, caller) {
-			return undo(error, false);
+			return undo("compartment-failed", error, false);
 		}
 		if let Err(error) = self.platform.set_session_compartment(session, compartment) {
-			return undo(error, true);
+			return undo("compartment-failed", error, true);
+		}
+		// The services that would act for it beyond its compartment, and every other session's UI,
+		// deny its account before anything of the launch runs.
+		if let Err(error) = self.platform.enforce_endpoints(&self.agents(), &[]) {
+			return undo("endpoints-failed", error, true);
 		}
 		Response::Attached { ok: true, compartment }
 	}
@@ -352,10 +374,14 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		self.forget(record)
 	}
 
-	/// Deletes `record`'s namespace and forgets the record, now or once the deletion is done.
+	/// Deletes `record`'s namespace and forgets the record, now or once the deletion is done; the
+	/// machine's endpoints no longer deny its account.
 	fn forget(&self, record: &Record) -> Result<(), String> {
 		let deleting = Record { deleting: true, ..record.clone() };
 		self.store.save(&deleting);
+		if let Some(sid) = &record.sid {
+			let _ = self.platform.enforce_endpoints(&self.agents(), std::slice::from_ref(sid));
+		}
 		match self.platform.delete_compartment(&deleting)? {
 			Deleted::Now => self.store.remove(&record.agent),
 			Deleted::Later => {}
@@ -364,6 +390,11 @@ impl<P: Platform, S: Store> Helper<P, S> {
 	}
 
 	/// Detaches every session of `owner`'s that is gone; answers their accounts.
+	/// The launches attached now, whose accounts the machine's endpoints deny.
+	pub fn agents(&self) -> Vec<Agent> {
+		agents_of(self.store.records())
+	}
+
 	pub fn sweep(&self, owner: &str) -> Vec<String> {
 		let mut removed = Vec::new();
 		for group in self.store.groups().into_iter().filter(|g| g.owner == owner) {
@@ -402,6 +433,8 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				}
 			}
 		}
+		// A service that restarted while the helper didn't run made its ports again without them.
+		let _ = self.platform.enforce_endpoints(&self.agents(), &[]);
 	}
 }
 
@@ -426,6 +459,8 @@ mod tests {
 		fail_relay: bool,
 		slow_delete: bool,
 		groups: RefCell<BTreeMap<String, String>>,
+		endpoints: RefCell<Vec<String>>,
+		fail_endpoints: bool,
 	}
 
 	impl Platform for &Fake {
@@ -491,6 +526,15 @@ mod tests {
 			self.groups.borrow_mut().remove(name);
 			self.calls.borrow_mut().push(format!("delete group {name}"));
 			Ok(())
+		}
+		fn enforce_endpoints(&self, agents: &[Agent], gone: &[String]) -> Result<(), String> {
+			let agents: Vec<String> = agents.iter().map(|a| format!("{}@{}", a.sid, a.session)).collect();
+			self.endpoints.borrow_mut().push(format!("deny [{}] gone [{}]", agents.join(" "), gone.join(" ")));
+			if self.fail_endpoints {
+				Err("Dnscache: access denied".into())
+			} else {
+				Ok(())
+			}
 		}
 	}
 
@@ -636,6 +680,7 @@ mod tests {
 			secret: SECRET.into(),
 			namespace: "ns-crashed".into(),
 			session: 9,
+			sid: None,
 			compartment: None,
 			deleting: false,
 		});
@@ -726,5 +771,36 @@ mod tests {
 			group: "chopin-0a1b2c3d-aaaaaaaaaaaaaaaa".into(),
 		};
 		assert!(matches!(helper.handle(OWNER, stranger), Response::Refused { code: "not-yours", .. }));
+	}
+
+	#[test]
+	fn the_machines_endpoints_deny_an_attached_account_until_it_is_detached() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
+		helper.handle(OWNER, attach("E3-M6"));
+		assert_eq!(*fake.endpoints.borrow(), ["deny [S-1-5-21-1-2-3-1006@4] gone []"]);
+		helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() });
+		assert_eq!(fake.endpoints.borrow()[1], "deny [] gone [S-1-5-21-1-2-3-1006]");
+	}
+
+	#[test]
+	fn an_attach_whose_endpoints_cant_be_closed_is_refused_and_undone() {
+		let fake = Fake { fail_endpoints: true, ..fake() };
+		let memory = Memory::default();
+		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
+		assert!(matches!(helper.handle(OWNER, attach("E3-M6")), Response::Refused { code: "endpoints-failed", .. }));
+		assert_eq!(
+			*fake.calls.borrow(),
+			[
+				"create ns-0 -> 2",
+				format!("relay 2 :53129 for {OWNER}").as_str(),
+				"map 4 -> 2",
+				"map 4 -> 1",
+				"stop relay 2",
+				"delete ns-0"
+			]
+		);
+		assert!((&memory).records().is_empty());
 	}
 }
