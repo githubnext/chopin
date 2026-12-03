@@ -16,6 +16,7 @@ import {
 	connectors,
 	endWorkspace,
 	git,
+	holds,
 	lockWorkspace,
 	prepareWorkspace,
 	processStart,
@@ -244,6 +245,24 @@ test("on macOS and Windows a process's start time is read through the runner", a
 	expect(await processStart("win32", run)(4242)).toEqual({ id: filetime, at });
 	expect(calls.at(-1)).toContain("powershell.exe -NoProfile -NonInteractive -Command ");
 	expect(calls.at(-1)).toContain("Get-Process -Id 4242");
+	expect(calls.at(-1)).toContain("ChopinProcStart");
+	expect(calls.at(-1)).not.toContain('"');
+	// Falls back to SYSTEMROOT when SystemRoot is unset.
+	let prevSystemRoot = process.env.SystemRoot;
+	let prevUpperRoot = process.env.SYSTEMROOT;
+	try {
+		delete process.env.SystemRoot;
+		process.env.SYSTEMROOT = "D:\\WinUpper";
+		await processStart("win32", run)(4242);
+		expect(calls.at(-1)).toStartWith(
+			"D:\\WinUpper\\System32\\WindowsPowerShell\\v1.0\\powershell.exe ",
+		);
+	} finally {
+		if (prevSystemRoot === undefined) delete process.env.SystemRoot;
+		else process.env.SystemRoot = prevSystemRoot;
+		if (prevUpperRoot === undefined) delete process.env.SYSTEMROOT;
+		else process.env.SYSTEMROOT = prevUpperRoot;
+	}
 	// No answer, as for a process that is gone, is no start time.
 	answer = "";
 	expect(await processStart("darwin", run)(4242)).toBeUndefined();
@@ -397,3 +416,15 @@ test("a run's agent that starts clears failures from before it began, never one 
 		await rm(directory, { recursive: true, force: true });
 	}
 });
+
+test.if(process.platform === "win32")(
+	"on Windows, processStart reads SYSTEM processes so PID reuse never wedges a stale lock",
+	async () => {
+		let probe = processStart("win32");
+		let systemStart = await probe(4);
+		expect(systemStart).toBeDefined();
+		expect(systemStart!.id).toMatch(/^\d+$/);
+		expect(await holds({ pid: 4, processStart: "1", started: 1 }, probe)).toBe(false);
+		expect(await holds({ pid: 4, processStart: systemStart!.id, started: 1 }, probe)).toBe(true);
+	},
+);

@@ -8,17 +8,18 @@ import {
 	mkdtempSync,
 	readdirSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { holdLock, tryLock } from "./file-lock";
+import { clearLeftovers, holdLock, tryLock } from "./file-lock";
 
 let folders: string[] = [];
 let children: ChildProcess[] = [];
 afterEach(() => {
 	for (let child of children.splice(0)) child.kill();
-	for (let folder of folders.splice(0)) {
+	for (let folder of folders.splice(0).toReversed()) {
 		chmodSync(folder, 0o700);
 		rmSync(folder, { recursive: true, force: true });
 	}
@@ -97,5 +98,40 @@ test("a lock another caller of this process holds, or waits for, isn't tried", a
 	let release = await tryLock(lock, probe);
 	expect(existsSync(lock)).toBe(true);
 	await release!();
+	expect(readdirSync(here)).toEqual([]);
+});
+
+test.skipIf(noPermissions)(
+	"a lock whose name Windows refuses for a moment, as one just removed while another read it, is taken once it lets go",
+	async () => {
+		let here = folder();
+		// Another chopin, reaching the folder by another name.
+		let there = `${here}-there`;
+		symlinkSync(here, there);
+		folders.push(there);
+		let letGo = Promise.withResolvers<void>();
+		let holding = holdLock(join(there, "x.lock"), { probe }, () => letGo.promise);
+		await Bun.sleep(50);
+		let waiting = holdLock(join(here, "x.lock"), { probe }, async () => "ran");
+		await Bun.sleep(100);
+		letGo.resolve();
+		await holding;
+		// The holder let it go, and its name is refused to everyone a moment.
+		chmodSync(here, 0o500);
+		setTimeout(() => chmodSync(here, 0o700), 600);
+		expect(await waiting).toBe("ran");
+		expect(readdirSync(here)).toEqual([]);
+	},
+);
+
+test("an earlier chopin's guard goes only once the chopin taking the lock over with it is gone", async () => {
+	let here = folder();
+	let lock = join(here, "x.lock");
+	let guard = `${lock}.takeover`;
+	writeFileSync(guard, JSON.stringify({ pid: running() }));
+	await holdLock(lock, { probe }, () => clearLeftovers(lock, probe));
+	expect(readdirSync(here)).toEqual(["x.lock.takeover"]);
+	writeFileSync(guard, JSON.stringify({ pid: spawnSync(process.execPath, ["-e", ""]).pid }));
+	await holdLock(lock, { probe }, () => clearLeftovers(lock, probe));
 	expect(readdirSync(here)).toEqual([]);
 });
