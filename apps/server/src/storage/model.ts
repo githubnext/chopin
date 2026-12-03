@@ -1348,6 +1348,11 @@ export type PlannerCredential = {
 	machineId: string;
 	channelId: string;
 	expiresAt: Date;
+	/**
+	 * The person a teammate's Planner on the machine runs for, whose request placed it there; none for
+	 * the machine's owner's own Planner.
+	 */
+	requester?: string;
 };
 
 /**

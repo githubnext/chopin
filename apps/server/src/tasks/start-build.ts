@@ -133,7 +133,12 @@ export type BuildStarterDeps = {
 	refuseOffline?: (owner: string, documentId: string) => Promise<never>;
 	takers?: (owner: string, repositoryId: string, documentId: string) => Promise<Connection[]>;
 	machineChoices?: () => Promise<void>;
-	sourceFor?: (connection: Connection, documentId: string, plan?: PlanSource) => Promise<Source>;
+	sourceFor?: (
+		connection: Connection,
+		documentId: string,
+		plan?: PlanSource,
+		requester?: string,
+	) => Promise<Source>;
 	draftBuild?: DraftBuildStarter;
 	/** Says in the document's Chat why a one-click Build its draft led to didn't start. */
 	refusedNotice?: (channelId: string, text: string) => Promise<void>;
@@ -297,8 +302,8 @@ export function createBuildStarter(deps: BuildStarterDeps): BuildStarter {
 		);
 		let source: Source | undefined;
 		try {
-			if (deps.sourceFor) source = await deps.sourceFor(connection, id, planSource);
-			else {
+			if (deps.sourceFor) source = await deps.sourceFor(connection, id, planSource, userId);
+			else if (connection.owner === userId) {
 				source = checkoutOf(connection, repositoryId);
 				if (source && planSource) {
 					source = { ...source, commit: planSource.commit, branch: planSource.branch };

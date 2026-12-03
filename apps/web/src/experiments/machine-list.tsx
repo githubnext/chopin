@@ -204,10 +204,11 @@ export const GUESTS_UPDATE = "Teammates' work won't run here until you update ch
 /** What sharing a machine with teammates does, as the switch's tooltip and the phone row say. */
 export const SHARE_DETAIL =
 	"Teammates see this machine in their list and can choose it for a document or make it their "
-	+ "default. That document's replies, builds and runs then happen here, as you, with your GitHub "
-	+ "account, in repositories you can push to; replies also happen here on Default machine when "
-	+ "its creator has no machine of their own. Rebuilds and prototypes Chopin starts by itself "
-	+ "stay yours. Turned off, a teammate's reply or build finishes the work it is on first.";
+	+ "default. That document's replies, builds and runs then happen here, apart from your work, as "
+	+ "the teammate who asked, with their own GitHub sign-in and AI accounts, never yours, in "
+	+ "repositories you can push to too; replies also happen here on Default machine when its "
+	+ "creator has no machine of their own. Rebuilds and prototypes Chopin starts by itself stay "
+	+ "yours. Turned off, a teammate's reply or build finishes the work it is on first.";
 
 /**
  * Whether teammates' documents may plan on a machine: a switch, named for the machine, that

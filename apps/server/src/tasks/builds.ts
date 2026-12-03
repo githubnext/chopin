@@ -500,10 +500,13 @@ export async function queueRebuild(
 			machineId: connection.machineId,
 			...(connection.about?.service ? { machineService: true } : {}),
 			repositoryId: live.repositoryId,
-			// A machine without a checkout of the repository rebuilds from the first build's.
+			// A machine without a checkout of the repository rebuilds from the first build's, and so
+			// does a teammate's rebuild there, which never starts from its owner's own checkout.
 			checkout: newer
 				? { repository: original.checkout.repository, branch: newer.branch, commit: newer.commit }
-				: checkoutFor(connection, live.repositoryId, original.checkout),
+				: connection.owner === owner
+				? checkoutFor(connection, live.repositoryId, original.checkout)
+				: structuredClone(original.checkout),
 			...(newer ? { planSource: newer } : {}),
 			planRevision: plan.revision,
 			baseRevision: live.baseRevision,

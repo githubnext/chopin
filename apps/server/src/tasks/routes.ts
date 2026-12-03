@@ -58,7 +58,23 @@ type Options = {
 	 * there is one, checked on GitHub (else `plan-source-unavailable`). Without it, only a checkout
 	 * the connection said it has, at the plan source's commit when there is one.
 	 */
-	sourceFor?: (connection: Connection, documentId: string, plan?: PlanSource) => Promise<Source>;
+	sourceFor?: (
+		connection: Connection,
+		documentId: string,
+		plan?: PlanSource,
+		requester?: string,
+	) => Promise<Source>;
+	/**
+	 * One GitHub read for a launch on a machine: with the machine's own grant for its owner's, with
+	 * the App's reader for a teammate's, never the owner's grant. Without it, the machine's own grant.
+	 */
+	launchRead?: <T>(
+		machineId: string,
+		requester: string,
+		owner: string,
+		name: string,
+		operation: (token: string) => Promise<T>,
+	) => Promise<T | undefined>;
 	/** Starts a Planner task-drafting turn when programmatic `build_plan` needs a current graph. */
 	draftBuild?: DraftBuildStarter;
 	/** Says in the document's Chat why a one-click Build its draft led to didn't start. */
@@ -114,13 +130,15 @@ async function body<T>(request: Request, schema: z.ZodType<T>): Promise<T> {
 }
 
 /**
- * The state on GitHub of each of `urls` in the build's repository, read with the access of the
- * machine that runs the build. A pull request whose state can't be read is left out: unknown.
+ * The state on GitHub of each of `urls` in the build's repository, read as the build may: with the
+ * access of the machine that runs it for its owner's, never the owner's for a teammate's
+ * (`launchRead`). A pull request whose state can't be read is left out: unknown.
  */
 async function pullRequestStates(
 	auth: HostedAuth,
 	build: BuildRequest,
 	urls: readonly string[],
+	launchRead?: Options["launchRead"],
 ): Promise<ReadonlyMap<string, PullRequestState>> {
 	let states = new Map<string, PullRequestState>();
 	let github = auth.github as Partial<GitHubReferenceSource>;
@@ -132,11 +150,11 @@ async function pullRequestStates(
 		let number = Number(url.toLowerCase().startsWith(prefix) ? url.slice(prefix.length) : NaN);
 		if (!owner || !name || !Number.isSafeInteger(number) || number <= 0) return;
 		try {
-			let found = await auth.machines.use(
-				machine!,
-				token => github.pullRequest!(token, owner!, name!, number),
-			);
-			if ("state" in found) states.set(url, found.state);
+			let read = (token: string) => github.pullRequest!(token, owner!, name!, number);
+			let found = launchRead
+				? await launchRead(machine!.id, build.user, owner!, name!, read)
+				: await auth.machines.use(machine!, read);
+			if (found && "state" in found) states.set(url, found.state);
 		} catch {
 			// Unknown: the agent checks the pull request itself before it pushes.
 		}
@@ -177,7 +195,7 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 					).href
 				);
 			},
-			pullRequestStates: (build, urls) => pullRequestStates(auth, build, urls),
+			pullRequestStates: (build, urls) => pullRequestStates(auth, build, urls, options.launchRead),
 			archived: async id => !!(await auth.storage.channels.get(id))?.archivedAt,
 			modelChoice: async id => {
 				let stored = await auth.storage.plannerModelChoices.get(id);

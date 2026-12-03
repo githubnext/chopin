@@ -290,6 +290,7 @@ export class MemoryStorage implements StorageAdapter {
 	readonly #plannerCredentials = new MemoryPlannerCredentialStore({
 		machineExists: id => this.#machines.has(id),
 		channelExists: id => this.#channels.has(id),
+		userExists: id => this.#users.has(id),
 	});
 	readonly plannerCredentials: PlannerCredentialStore = this.#plannerCredentials;
 	readonly machineDatabases: MachineDatabaseStore = new MemoryMachineDatabaseStore({

@@ -21,6 +21,7 @@ import {
 	LINK_CLOSE,
 } from "@chopin/agent-link";
 
+import { GUEST_PLANNER_OUTDATED } from "../../ai/payer";
 import { AdmissionDenied } from "../../auth/admission";
 import { ownOrigin } from "../../auth/config";
 import { documentUrl } from "../../channels/document-url";
@@ -222,12 +223,14 @@ export async function admitAgent(
 		if (MachinePlanners.claims(token)) {
 			let grant = await planners?.redeem(token);
 			if (!grant) return refusal(401, "unauthorized");
-			let user = await auth.storage.users.get(grant.machine.userId);
+			// A teammate's Planner on the machine is its requester's, never the machine owner's.
+			let userId = grant.requester ?? grant.machine.userId;
+			let user = await auth.storage.users.get(userId);
 			return {
 				agentLink: true,
 				caller: {
 					oauthToken: "",
-					user: { id: grant.machine.userId, login: user?.login ?? "", avatarUrl: "" },
+					user: { id: userId, login: user?.login ?? "", avatarUrl: "" },
 				},
 				machine: { ...grant, planners: planners! },
 				...requestedFeatures(request),
@@ -270,8 +273,8 @@ export function agentLink(
 	// without asking GitHub for the repository again (see `MachinePlanners.granted`).
 	let locate = async (document: string) =>
 		machine
-			? await machine.planners.granted(machine.machine, machine.channelId, document)
-				?? await machine.planners.locate(machine.machine, document)
+			? await machine.planners.granted(machine, document)
+				?? await machine.planners.locate(machine, document)
 			: await locateDocument(auth, caller, document);
 	async function attach(message: { document: string }): Promise<AttachOutcome> {
 		let located = await locate(message.document);
@@ -305,7 +308,17 @@ export function agentLink(
 			return { ok: false, code: "repository-forbidden", message: forbiddenMessage(fullName) };
 		}
 		let url = new URL(await documentUrl(channel, auth.storage.channels), auth.config.origin).href;
-		let login = machine ? await machine.planners.login(machine.machine) : undefined;
+		// A teammate's Planner runs every turn on that turn's own person's AI accounts, so a client
+		// that would run them on its machine's own setup, or one person's launch, never holds it
+		// (but on a test's link built to share its setup, `perPerson` false).
+		if (machine?.requester !== undefined && link.perPerson && !link.turnLaunches) {
+			return {
+				ok: false,
+				code: "unsupported-version",
+				message: GUEST_PLANNER_OUTDATED,
+			};
+		}
+		let login = machine ? await machine.planners.login(machine) : undefined;
 		let granted = await hooks.attachments.attach({
 			channelId: channel.id,
 			repository: { id: repository.id, owner: repository.owner, name: repository.name },
@@ -347,7 +360,7 @@ export function agentLink(
 	async function revalidate(): Promise<boolean> {
 		if (!channelId) return false;
 		try {
-			if (machine) await machine.planners.current(machine.machine);
+			if (machine) await machine.planners.current(machine);
 			else await auth.admission.user(caller.oauthToken);
 			let located = await locate(channelId);
 			return typeof located === "object" && located.channel.id === channelId

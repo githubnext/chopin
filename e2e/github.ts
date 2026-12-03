@@ -530,6 +530,15 @@ async function asTheApp(url: URL, authorization: string, init?: RequestInit) {
 	}
 	if (!/^Bearer ghs_e2e_app_\d+$/.test(authorization)) return undefined;
 	if (url.pathname === "/installation/token") return new Response(null, { status: 204 });
+	// What a read-only token reads for a teammate's launch: the repository, and its commits.
+	let repository = /^\/repos\/octo-org\/([\w.-]+)$/.exec(url.pathname)?.[1];
+	if (repository) {
+		let found = repositories.find(value =>
+			value.owner.login === "octo-org" && value.name === repository
+		);
+		return found ? json(found) : json({ message: "Not Found" }, { status: 404 });
+	}
+	if (url.pathname === "/repos/octo-org/score/commits/main") return json({ sha: "b".repeat(40) });
 	let user = /^\/users\/([^/]+)$/.exec(url.pathname)?.[1];
 	if (user) {
 		let login = decodeURIComponent(user);
@@ -548,7 +557,10 @@ async function asTheApp(url: URL, authorization: string, init?: RequestInit) {
 		let login = decodeURIComponent(permission[2]!);
 		let push = !login.startsWith(SCORE_READER) && !login.startsWith(SCORE_OUTSIDER)
 			&& login !== "readonly";
-		return json({ permission: push ? "write" : "read", user: { login, permissions: { push } } });
+		return json({
+			permission: push ? "write" : "read",
+			user: { login, node_id: `U_${login}`, permissions: { pull: true, push, admin: false } },
+		});
 	}
 	return json({ message: "Not Found" }, { status: 404 });
 }

@@ -7,10 +7,21 @@ type CredentialRow = {
 	machineId: string;
 	channelId: string;
 	expiresAt: Date | string;
+	requester: string | null;
 };
 
 const COLUMNS = `digest, machine_id AS "machineId", channel_id AS "channelId",
-	expires_at AS "expiresAt"`;
+	expires_at AS "expiresAt", requester_id AS "requester"`;
+
+function credential(row: CredentialRow): PlannerCredential {
+	return {
+		digest: new Uint8Array(row.digest),
+		machineId: row.machineId,
+		channelId: row.channelId,
+		expiresAt: new Date(row.expiresAt),
+		...(row.requester === null ? {} : { requester: row.requester }),
+	};
+}
 
 export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 	constructor(
@@ -20,10 +31,10 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 	put(credential: PlannerCredential) {
 		return this.run("save a Planner credential", async () => {
 			await this.sql`
-				INSERT INTO planner_credentials (digest, machine_id, channel_id, expires_at)
+				INSERT INTO planner_credentials (digest, machine_id, channel_id, expires_at, requester_id)
 				VALUES (
 					${credential.digest}, ${credential.machineId}, ${credential.channelId},
-					${credential.expiresAt}
+					${credential.expiresAt}, ${credential.requester ?? null}
 				)
 			`;
 		});
@@ -34,12 +45,16 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 				SELECT ${this.sql.unsafe(COLUMNS)} FROM planner_credentials
 				WHERE digest = ${digest} AND expires_at > ${now}
 			`;
-			return row && {
-				digest: new Uint8Array(row.digest),
-				machineId: row.machineId,
-				channelId: row.channelId,
-				expiresAt: new Date(row.expiresAt),
-			};
+			return row && credential(row);
+		});
+	}
+	forDocument(machineId: string, channelId: string, now: Date) {
+		return this.run("read a document's Planner credentials", async () => {
+			let rows = await this.sql<CredentialRow[]>`
+				SELECT ${this.sql.unsafe(COLUMNS)} FROM planner_credentials
+				WHERE machine_id = ${machineId} AND channel_id = ${channelId} AND expires_at > ${now}
+			`;
+			return rows.map(credential);
 		});
 	}
 	delete(digest: Uint8Array) {

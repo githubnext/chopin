@@ -14,7 +14,8 @@ import { queueRebuild, requestBuild } from "./builds";
 import { announceImplementation, implementationStatus } from "./notifications";
 import { buildNotices } from "./build-notices";
 import { LiveSyncCoordinator } from "./live-sync";
-import { serves } from "../experiments/connections";
+import { checkoutOf, serves } from "../experiments/connections";
+import { ExperimentError } from "@chopin/experiment";
 import { ARCHIVED, DISCONNECTED, MACHINE_GONE } from "./connector";
 import { testLease } from "../storage/contract-support";
 import { PROVIDER_SECRETS, providerWordsWithSecrets } from "../chat/provider-secrets.test-fixtures";
@@ -24,6 +25,8 @@ import type { BuildNotice } from "./build-notices";
 import type { PlanState } from "./plan-state";
 
 let checkout = { repository: "owner/repository", branch: "main", commit: "a".repeat(40) };
+/** The head of the repository's default branch on GitHub, where it differs from any checkout. */
+const GITHUB_HEAD = "f".repeat(40);
 
 /** A stored decision nobody has answered yet, or one somebody reopened. */
 function decision(id: string, status: "open" | "reopened" = "open") {
@@ -408,7 +411,20 @@ async function setup(
 			takers: current.takers,
 			mayTake: current.mayTake,
 			machineChoices: current.machineChoices,
-			...(options.github ? { sourceFor: current.sourceFor } : {}),
+			sourceFor: options.github ? current.sourceFor : async (
+				connection,
+				documentId,
+				plan,
+				requester = connection.owner,
+			) => {
+				// No GitHub here: the owner's work starts from their machine's checkout, and a teammate's
+				// from a commit standing in for the default branch's head, never the owner's checkout.
+				let channel = await context.storage.channels.get(documentId);
+				let source = channel && checkoutOf(connection, channel.repositoryId);
+				if (!source) throw new ExperimentError("no-workspace", "no-workspace");
+				if (plan) return { ...source, commit: plan.commit, branch: plan.branch };
+				return requester === connection.owner ? source : { ...source, commit: GITHUB_HEAD };
+			},
 			busy: async connectionId =>
 				(await current.service.store.active()).some(item =>
 					item.connectionId === connectionId && ["running", "publishing"].includes(item.state)
@@ -4314,13 +4330,15 @@ test("Build goes to the teammate's shared machine the person chose, and runs the
 	try {
 		let { mine, theirs } = await shared(context, true);
 		let built = await (await context.call(context.path, review)).json();
-		// The person asked; the machine is its owner's.
+		// The person asked; the machine is its owner's. It starts from GitHub, never the owner's
+		// checkout on it.
 		expect(built).toMatchObject({
 			user: "U_test",
 			machineOwner: "U_other",
 			connectionId: theirs.connection.id,
 			machineId: theirs.machine,
 			state: "queued",
+			checkout: { commit: GITHUB_HEAD },
 		});
 		expect(context.experiments.connections.heldBy(theirs.connection.id)).toEqual([context.plan.id]);
 		expect(context.experiments.connections.heldBy(mine!.connection.id)).toEqual([]);

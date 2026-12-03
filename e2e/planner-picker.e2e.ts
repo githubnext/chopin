@@ -41,6 +41,7 @@ import {
 } from "./planner-status";
 import { createChannel, registerTestDatabase, seedChannel } from "./database";
 import { authenticate, content, expect, ready, roomPath, test } from "./room";
+import { GITHUB_APP_ENV } from "./github-app";
 import { e2eDatabaseName, e2ePort } from "./ports";
 import { RELEASE } from "./release";
 import { HOST, ROOT } from "./servers";
@@ -94,6 +95,8 @@ const ENV = {
 	GITHUB_APP_SLUG: "chopin-e2e",
 	GITHUB_APP_CLIENT_ID: "e2e",
 	GITHUB_APP_CLIENT_SECRET: "e2e",
+	// A teammate's work reads GitHub with the App, never with the machine owner's grant.
+	...GITHUB_APP_ENV,
 	GITHUB_ALLOWED_USERS: "",
 	GITHUB_ALLOWED_ORGANIZATIONS: "githubnext",
 	SESSION_ENCRYPTION_KEY: process.env.SESSION_ENCRYPTION_KEY!,
@@ -1900,7 +1903,8 @@ test("a teammate's document with no machine of its own gets its Planner on a mac
 		kind: "planners",
 		planners: [{ id: room, url: expect.stringContaining(ORIGIN) }],
 	});
-	let link = await studio.backend(room);
+	// A backend that runs each turn on its own person's AI accounts, as one serving teammates must.
+	let link = await studio.backend(room, { ai() {}, turn() {} });
 	await expect(status).toHaveCount(0);
 	await shoot(page, "teammate-planner-attached", page.locator(".chat-composer"));
 

@@ -190,6 +190,8 @@ describe("an App installation token for a launch on a machine", () => {
 				calls.push(`canPush ${token} ${owner}/${name} ${login}`);
 				return pushers.has(login);
 			},
+			repositoryFor: async () => undefined,
+			memberOf: async () => undefined,
 		};
 	}
 
@@ -208,6 +210,8 @@ describe("an App installation token for a launch on a machine", () => {
 				github: {
 					installedRepository: async () =>
 						installed(options.push ?? true, { contents: true, pullRequests: true }),
+					repository: async () =>
+						installed(options.push ?? true, { contents: true, pullRequests: true }).repository,
 				},
 				...(github ? { app: github } : {}),
 				slug: "chopin-test",
@@ -375,6 +379,185 @@ describe("an App installation token for a launch on a machine", () => {
 		expect(github.calls.some(call => call.startsWith("token"))).toBe(false);
 	});
 
+	it("goes to a teammate's run only where the machine's owner can push too, asked first and fresh", async () => {
+		let github = app();
+		let { value } = deps(github, { run: { kind: "build", starter: "alice" }, push: false });
+		// Never what the installations list of the owner's token held a while ago.
+		value.github.installedRepository = async () => {
+			throw new Error("a cached listing");
+		};
+		let error = await refused(launchGitHubToken(
+			value,
+			{ ...MACHINE, userId: "bob" },
+			{ repository: "octo-org/score", purpose: "run", run: "run-1" },
+		));
+		expect(error.code).toBe("repository-forbidden");
+		expect(error.message).toBe(
+			"bob, whose machine this is, can't push to octo-org/score, so it runs no one else's work "
+				+ "there.",
+		);
+		expect(github.calls.some(call => call.startsWith("token"))).toBe(false);
+		// The owner's own run there is asked of them as its starter, with the App.
+		let own = await launchGitHubToken(
+			deps(app(), { run: { kind: "build", starter: "alice" }, push: false }).value,
+			{ ...MACHINE, userId: "alice" },
+			{ repository: "octo-org/score", purpose: "run", run: "run-1" },
+		);
+		expect(own).toMatchObject({ token: "ghs_1", starter: { login: "alice" } });
+	});
+
+	it("goes to a teammate's Planner for its requester, asked with the App, and where the owner can push", async () => {
+		let github = app();
+		let kept: IssuedToken[] = [];
+		let asked: string[] = [];
+		let guest = {
+			...deps(github).value,
+			planner: async (machineId: string, document: string) => {
+				asked.push(`${machineId} ${document}`);
+				return { kind: "guest" as const, requester: "alice" };
+			},
+			issued: { add: (item: IssuedToken) => void kept.push(item), revoke: () => {} },
+		};
+		let grant = await launchGitHubToken(guest, { ...MACHINE, userId: "bob" }, {
+			repository: "octo-org/score",
+			purpose: "planner",
+			document: "D_1",
+		});
+		// Asked before the token is minted, and again once it is.
+		expect(asked).toEqual(["M_1 D_1", "M_1 D_1"]);
+		expect(grant).toMatchObject({ starter: { login: "alice" } });
+		expect(github.calls).toContain("canPush ghs_1 octo-org/score alice");
+		expect(kept).toMatchObject([{ planner: "D_1", requester: "alice" }]);
+		// The requester can't push: no token, whatever the owner can do.
+		let error = await refused(launchGitHubToken(
+			{ ...guest, app: app(undefined, new Set()) },
+			{ ...MACHINE, userId: "bob" },
+			{ repository: "octo-org/score", purpose: "planner", document: "D_1" },
+		));
+		expect(error).toMatchObject({
+			code: "starter-cannot-push",
+			message: "alice can't push to octo-org/score, so their Planner there gets no token.",
+		});
+		// The owner can't push: none either, asked before one is minted.
+		let owners = app();
+		error = await refused(launchGitHubToken(
+			{ ...guest, app: owners, ...deps(owners, { push: false }).value, planner: guest.planner },
+			{ ...MACHINE, userId: "bob" },
+			{ repository: "octo-org/score", purpose: "planner", document: "D_1" },
+		));
+		expect(error.code).toBe("repository-forbidden");
+		expect(owners.calls.some(call => call.startsWith("token"))).toBe(false);
+	});
+
+	it("is refused to a requester Chopin no longer admits, before one is minted", async () => {
+		for (
+			let [purpose, machine] of [
+				["run", MACHINE],
+				["planner", { ...MACHINE, userId: "bob" }],
+			] as const
+		) {
+			let github = app();
+			let error = await refused(launchGitHubToken(
+				{
+					...deps(github, { run: { kind: "build", starter: "alice" } }).value,
+					planner: async () => ({ kind: "guest" as const, requester: "alice" }),
+					admitted: async user => user.login === "alice" ? "removed" as const : "admitted" as const,
+				},
+				machine,
+				{
+					repository: "octo-org/score",
+					purpose,
+					...(purpose === "run" ? { run: "run-1" } : { document: "D_1" }),
+				},
+			));
+			expect(error, purpose).toMatchObject({
+				code: "starter-cannot-push",
+				message:
+					"alice is no longer admitted to this Chopin, so nothing of theirs gets a token for "
+					+ "octo-org/score.",
+			});
+			expect(github.calls.some(call => call.startsWith("token")), purpose).toBe(false);
+		}
+	});
+
+	it("is asked for a Planner only with its document, and only for that document's repository", async () => {
+		let github = app();
+		let asked: string[] = [];
+		let value = {
+			...deps(github).value,
+			user: async () => ({ id: "U_bob", login: "bob" }),
+			planner: async (_machineId: string, document: string, repository: string) => {
+				asked.push(`${document} ${repository}`);
+				return { kind: "owner" as const };
+			},
+		};
+		let error = await refused(launchGitHubToken(value, MACHINE, {
+			repository: "octo-org/score",
+			purpose: "planner",
+		}));
+		expect(error.code).toBe("invalid-request");
+		await launchGitHubToken(value, MACHINE, {
+			repository: "octo-org/score",
+			purpose: "planner",
+			document: "D_1",
+		});
+		expect(asked[0]).toBe("D_1 octo-org/score");
+	});
+
+	it("is given back, and refused, when its Planner moved to someone else while it was minted", async () => {
+		let github = app();
+		let revoked: string[] = [];
+		let holders = [
+			{ kind: "guest" as const, requester: "alice" },
+			{ kind: "owner" as const },
+		];
+		let error = await refused(launchGitHubToken(
+			{
+				...deps(github).value,
+				planner: async () => holders.shift() ?? { kind: "none" as const },
+				issued: { add: () => {}, revoke: token => void revoked.push(token) },
+			},
+			{ ...MACHINE, userId: "bob" },
+			{ repository: "octo-org/score", purpose: "planner", document: "D_1" },
+		));
+		expect(error.code).toBe("run-unknown");
+		expect(revoked).toEqual(["ghs_1"]);
+	});
+
+	it("is refused to a requester whose admission Chopin can't confirm, saying to sign in again", async () => {
+		let github = app();
+		let error = await refused(launchGitHubToken(
+			{
+				...deps(github, { run: { kind: "build", starter: "alice" } }).value,
+				admitted: async () => "unconfirmed" as const,
+			},
+			MACHINE,
+			{ repository: "octo-org/score", purpose: "run", run: "run-1" },
+		));
+		expect(error).toMatchObject({
+			code: "starter-cannot-push",
+			message:
+				"Chopin can't confirm alice is still admitted, so nothing of theirs gets a token for "
+				+ "octo-org/score. They can sign in to Chopin again, then try again.",
+		});
+		expect(github.calls.some(call => call.startsWith("token"))).toBe(false);
+	});
+
+	it("goes to no one for a Planner Chopin no longer runs on the machine, never to its owner instead", async () => {
+		let github = app();
+		let error = await refused(launchGitHubToken(
+			{ ...deps(github).value, planner: async () => ({ kind: "none" as const }) },
+			{ ...MACHINE, userId: "bob" },
+			{ repository: "octo-org/score", purpose: "planner", document: "D_1" },
+		));
+		expect(error).toMatchObject({
+			code: "run-unknown",
+			message: "Chopin no longer runs this document's Planner on this machine, so it gets no token "
+				+ "for octo-org/score.",
+		});
+		expect(github.calls).toEqual([]);
+	});
+
 	it("is refused, and the token it minted given back, when who started the run can't push", async () => {
 		let github = app(undefined, new Set());
 		let error = await refused(launchGitHubToken(
@@ -484,6 +667,25 @@ describe("an App installation token for a launch on a machine", () => {
 			document: "D_1",
 		}]);
 		expect(revoked).toEqual(["ghs_1"]);
+	});
+
+	it("is kept under its Planner's document, so the Planner leaving the machine revokes it", async () => {
+		let kept: IssuedToken[] = [];
+		await launchGitHubToken(
+			{
+				...deps(app()).value,
+				user: async () => ({ id: "U_bob", login: "bob" }),
+				issued: { add: item => void kept.push(item), revoke: () => {} },
+			},
+			MACHINE,
+			{ repository: "octo-org/score", purpose: "planner", document: "D_1" },
+		);
+		expect(kept).toEqual([{
+			token: "ghs_1",
+			expiresAt: NOW.getTime() + 3_600_000,
+			machineId: "M_1",
+			planner: "D_1",
+		}]);
 	});
 
 	it("goes to no one, and is revoked at once, when its machine is disconnected while it is minted", async () => {

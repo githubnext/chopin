@@ -91,6 +91,8 @@ async function setup(
 		repositoryStores?: RepositoryStores;
 		/** The chopin release this server recommends; `0.1.3` unless said. */
 		connectorVersion?: string | undefined;
+		/** Whom this Chopin admits: GitHub logins and organizations; everyone unless said. */
+		allowed?: { users?: string[]; organizations?: string[] };
 	} = {},
 ) {
 	let storage = shared?.storage ?? new MemoryStorage();
@@ -166,12 +168,15 @@ async function setup(
 		branchHead: async (_token: string, _owner: string, name: string) =>
 			(/^[a-f]/.test(name) ? name[0]! : "c").repeat(40),
 	} as unknown as GitHub;
+	let { allowed, ...rest } = extra;
 	let config = {
 		origin,
 		appSlug: "test",
 		clientId: "test",
 		clientSecret: "secret",
 		encryptionKey: new Uint8Array(32).fill(3),
+		...(allowed?.users ? { allowedUsers: new Set(allowed.users) } : {}),
+		...(allowed?.organizations ? { allowedOrganizations: new Set(allowed.organizations) } : {}),
 	};
 	let refresh = { refuse: false, count: 0 };
 	let clock = { offset: 0 };
@@ -219,7 +224,7 @@ async function setup(
 		context: async () => ({ source: "# Context", revision: 0 }),
 		canMutate: async id => !lock.locked && !lock.documents.has(id),
 		connectorVersion: "0.1.3",
-		...extra,
+		...rest,
 	});
 	async function request(
 		path: string,
@@ -2784,8 +2789,11 @@ test("stopping the waits wakes every connector that waits for work, and none wai
 	expect(Date.now() - started).toBeLessThan(100);
 });
 
-/** A GitHub App installed on org/repo that can push, whose bot is `test[bot]`, and who may push. */
-function fakeApp(pushers = new Set(["alice"])) {
+/**
+ * A GitHub App installed on org/repo that can push, whose bot is `test[bot]`, who may push, and who
+ * may read it as GitHub tells the App (`readers`, those who may push unless said).
+ */
+function fakeApp(pushers = new Set(["alice"]), readers = pushers) {
 	let minted: Record<string, string>[] = [];
 	let revoked: string[] = [];
 	let app: GitHubApp = {
@@ -2807,6 +2815,21 @@ function fakeApp(pushers = new Set(["alice"])) {
 				? { login, id: 900, nodeId: "BOT" }
 				: { login, id: login === "alice" ? 11 : 12, nodeId: login },
 		canPush: async (_token, _owner, _name, login) => pushers.has(login),
+		memberOf: async () => undefined,
+		repositoryFor: async (_token, owner, name, person) => ({
+			id: name,
+			owner,
+			name,
+			fullName: `${owner}/${name}`,
+			private: true,
+			url: `https://github.test/${owner}/${name}`,
+			defaultBranch: "main",
+			permissions: {
+				pull: readers.has(person.login),
+				push: pushers.has(person.login),
+				admin: false,
+			},
+		}),
 	};
 	return { app, minted, revoked };
 }
@@ -2882,6 +2905,53 @@ test("a build's token goes only to the build's machine, for whoever asked for it
 	});
 });
 
+test("a teammate's run gets no token once Chopin can't vouch for its starter, signed out", async () => {
+	let members = new Map<string, boolean>();
+	let { app } = fakeApp(new Set(["bob"]));
+	app.memberOf = async (_organization, login) => members.get(login);
+	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
+	let { alice, bob, request, pair, sessions } = await setup(undefined, {
+		app,
+		// bob was taken off the list of people; an organization still admits its members.
+		allowed: { users: ["alice"], organizations: ["org"] },
+		implementations: () =>
+			({
+				build: async (document: string, id: string) => builds.get(`${document} ${id}`),
+				going: async () => [],
+				place: async () => {},
+				connected: async () => {},
+			}) as unknown as ImplementationConnector,
+	});
+	let connection = await pair(alice.cookie);
+	builds.set("D bob-build", {
+		repository: "org/repo",
+		starter: "bob",
+		machineId: connection.machine,
+	});
+	let token = () =>
+		request(
+			"/api/connector/github-token",
+			{ repository: "org/repo", purpose: "run", run: "bob-build", document: "D" },
+			undefined,
+			connection.machineToken,
+		).then(response => response.json());
+	// His live sign-in here vouches for him, as every sign-in is rechecked.
+	expect(await token()).toMatchObject({ starter: { login: "bob" } });
+	await sessions.end(bob.id);
+	// Signed out, where the App can't read the organization's members: he is asked to sign in again.
+	expect(await token()).toMatchObject({
+		error: "starter-cannot-push",
+		message: expect.stringContaining("sign in to Chopin again"),
+	});
+	members.set("bob", false);
+	expect(await token()).toMatchObject({
+		error: "starter-cannot-push",
+		message: expect.stringContaining("is no longer admitted"),
+	});
+	members.set("bob", true);
+	expect(await token()).toMatchObject({ starter: { login: "bob" } });
+});
+
 /** Whether GitHub was asked to revoke each of `tokens`, waiting a little for it. */
 async function revokedSoon(revoked: string[], tokens: string[]) {
 	for (let i = 0; i < 50 && !tokens.every(value => revoked.includes(value)); i++) {
@@ -2937,6 +3007,13 @@ test("a machine Chopin revokes by itself has every GitHub token it was handed re
 	await request(`/api/documents/${documentId}/experiments`, { id, brief: "Measure" }, alice.cookie);
 	await request(`/api/documents/${documentId}/experiments/${id}/run`, {}, alice.cookie);
 	text(await tool(connection.token, "claim_experiment", { id }));
+	// Its Planner of the document runs there, holding the credential Chopin gave it.
+	await storage.plannerCredentials.put({
+		digest: credentialDigest(`chopin_p_${"c".repeat(43)}`),
+		machineId: connection.machine,
+		channelId: documentId,
+		expiresAt: new Date(Date.now() + 900_000),
+	});
 	let handed = [
 		await token({ purpose: "run", run: id }),
 		await token({ purpose: "planner", document: documentId }),
@@ -2996,6 +3073,100 @@ test("an older connector still gets its owner's token, marked legacy; without th
 		error: "no-grant",
 		message: "This Chopin has no GitHub App key, so it gives no machine a token for org/repo.",
 	});
+});
+
+test("a teammate's run or Planner reads its repository as its requester may, never with the machine owner's grant", async () => {
+	let readers = new Set(["bob"]);
+	let { app } = fakeApp(new Set(["bob"]), readers);
+	let { alice, bob, documentId, request, tool, pair, runtime, auth, storage } = await setup(
+		undefined,
+		{ app },
+	);
+	let connection = await pair(alice.cookie);
+	let shared = await request(
+		`/api/connector/machines/${connection.machine}/shared`,
+		{ shared: true },
+		alice.cookie,
+	);
+	expect(shared.status).toBe(200);
+	let chosen = await request(
+		`/api/documents/${documentId}/machine`,
+		{ machine: connection.machine },
+		bob.cookie,
+	);
+	expect(chosen.status).toBe(200);
+	let id = crypto.randomUUID();
+	await request(`/api/documents/${documentId}/experiments`, { id, brief: "Measure" }, bob.cookie);
+	expect(
+		(await request(`/api/documents/${documentId}/experiments/${id}/run`, {}, bob.cookie)).status,
+	)
+		.toBe(200);
+	let claim = text(await tool(connection.token, "claim_experiment", { id }));
+	// It starts from GitHub's default branch, never from alice's own checkout on her machine.
+	expect(claim.input.source).toEqual({
+		repositoryId: "repo",
+		repository: "org/repo",
+		commit: "c".repeat(40),
+		branch: "main",
+	});
+	let lease = await testLease(auth.storage);
+	let adapter = hosted(auth as never, { lease: () => lease }, { launchCaller: runtime.mcpCaller });
+	let run = await (await request(
+		"/api/connector/mcp-token",
+		{ run: claim.runToken },
+		undefined,
+		connection.machineToken,
+	)).json();
+	let caller = async () =>
+		(await adapter.caller(
+			new Request("https://chopin.test/mcp", {
+				headers: { authorization: `Bearer ${run.token}` },
+			}),
+		))!;
+	expect((await caller()).user).toMatchObject({ id: "bob" });
+	let reaches = async () =>
+		typeof await locateDocument(auth as never, await caller(), documentId) === "object";
+	expect(await reaches()).toBe(true);
+	// bob's Planner on alice's machine, whose credential names him, reads it as he may too.
+	let credential = "chopin_p_" + "b".repeat(43);
+	await storage.plannerCredentials.put({
+		digest: credentialDigest(credential),
+		machineId: connection.machine,
+		channelId: documentId,
+		expiresAt: new Date(Date.now() + 900_000),
+		requester: "bob",
+	});
+	let planner = await (await request(
+		"/api/connector/mcp-token",
+		{ planner: credential },
+		undefined,
+		connection.machineToken,
+	)).json();
+	let plannerReaches = async () =>
+		typeof await locateDocument(
+			auth as never,
+			(await adapter.caller(
+				new Request("https://chopin.test/mcp", {
+					headers: { authorization: `Bearer ${planner.token}` },
+				}),
+			))!,
+			documentId,
+		) === "object";
+	expect(await plannerReaches()).toBe(true);
+	// GitHub no longer lets bob read it. alice, whose machine it is, still could: the launches are bob's.
+	readers.delete("bob");
+	expect(await reaches()).toBe(false);
+	expect(await plannerReaches()).toBe(false);
+});
+
+test("what Chopin reads on GitHub for a teammate's launch it reads with the App, never with the owner's grant", async () => {
+	let { app } = fakeApp(new Set(["bob"]));
+	let { alice, pair, runtime } = await setup(undefined, { app });
+	let connection = await pair(alice.cookie);
+	let read = (requester: string) =>
+		runtime.launchRead(connection.machine, requester, "org", "repo", async token => token);
+	expect(await read("bob")).toMatch(/^ghs_/);
+	expect(await read("alice")).toMatch(/^ghu_machine_/);
 });
 
 test("a launch's MCP token reaches Chopin's tools only for its own documents, while it lasts", async () => {

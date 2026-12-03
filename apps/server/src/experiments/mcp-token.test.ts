@@ -63,6 +63,21 @@ describe("a launch's MCP token", () => {
 		expect(Buffer.from(minted.token.slice(54), "base64url").toString()).not.toContain("live");
 	});
 
+	it("acts as a teammate's Planner's requester, never the machine's owner", async () => {
+		let { value } = sources();
+		let guest = sources({
+			plannerCredential: async digest => {
+				let issued = await value.plannerCredential(digest);
+				return issued && { ...issued, requester: "U_bob" };
+			},
+		}).value;
+		let minted = await mintMcpToken(guest, MACHINE, { planner: "chopin_p_live" });
+		expect(await liveMcpLaunch(guest, minted.token)).toMatchObject({
+			kind: "planner",
+			userId: "U_bob",
+		});
+	});
+
 	it("is minted from a run credential and acts as who started the run, for an hour", async () => {
 		let { value } = sources();
 		let minted = await mintMcpToken(value, MACHINE, { run: "run-credential" });

@@ -7,6 +7,7 @@
  * requests.
  */
 
+import { GitHubError } from "../github/client";
 import { fail } from "./service";
 
 import type { Machines } from "../auth/machines";
@@ -20,7 +21,7 @@ export const GITHUB_TOKEN_FRESH_MS = 30 * 60_000;
 
 export type MachineGitHub = {
 	machines: Pick<Machines, "access" | "use" | "current">;
-	github: Pick<GitHub, "installedRepository">;
+	github: Pick<GitHub, "installedRepository"> & Partial<Pick<GitHub, "repository">>;
 	clock?: () => Date;
 };
 
@@ -107,8 +108,29 @@ export type LaunchGitHub = MachineGitHub & {
 	remember?: (userId: string, identity: GitHubIdentity) => void;
 	/** Keeps every token minted, to revoke at GitHub once what it is for is over. */
 	issued?: Pick<IssuedTokens, "add" | "revoke">;
+	/**
+	 * Who a document's Planner on a machine runs for now, as Chopin placed it there; refuses a
+	 * document that isn't in `repository`.
+	 */
+	planner?: (machineId: string, documentId: string, repository: string) => Promise<PlannerHolder>;
+	/** Whether Chopin still admits a person a launch is for; without it, everyone it knows. */
+	admitted?: (user: { id: string; login: string }) => Promise<Admitted>;
 	log?: (line: string) => void;
 };
+
+/**
+ * Who a document's Planner on a machine runs for: the machine's owner, a teammate whose request
+ * placed it there (a guest launch), or nobody, where Chopin doesn't run it there now.
+ */
+export type PlannerHolder = { kind: "owner" } | { kind: "guest"; requester: string } | {
+	kind: "none";
+};
+
+/**
+ * Whether Chopin still admits a person: yes, no (they were removed), or it can't confirm it now
+ * without their sign-in.
+ */
+export type Admitted = "admitted" | "removed" | "unconfirmed";
 
 const RUN_WRITE: AppPermissions = { contents: "write", pull_requests: "write", metadata: "read" };
 /** A prototype never pushes: its token only fetches the commit it starts from. */
@@ -200,6 +222,20 @@ export async function launchGitHubToken(
 			|| (run.machineId !== undefined && run.machineId !== machine.id)
 		) fail("run-unknown", `Chopin has no run ${request.run} of this machine in ${repository}.`);
 	}
+	// A Planner's token is for whoever Chopin runs it for on this machine now, and for nobody once
+	// it no longer runs there, as when a renewal races its withdrawal: never its owner in their place.
+	function notPlaced(): never {
+		fail(
+			"run-unknown",
+			`Chopin no longer runs this document's Planner on this machine, so it gets no token for `
+				+ `${repository}.`,
+		);
+	}
+	if (request.purpose === "planner" && deps.planner && !request.document) fail("invalid-request");
+	let holder = request.purpose === "planner" && request.document && deps.planner
+		? await deps.planner(machine.id, request.document, repository)
+		: undefined;
+	if (holder?.kind === "none") notPlaced();
 	let wanted = run?.kind === "spike" ? RUN_READ : RUN_WRITE;
 	let installation = await app.installation(owner, name);
 	if (!installation || installation.suspended) {
@@ -214,7 +250,11 @@ export async function launchGitHubToken(
 					+ "write).",
 		);
 	}
-	let starterId = run?.starter ?? machine.userId;
+	let starterId = run?.starter ?? (holder?.kind === "guest" ? holder.requester : machine.userId);
+	// A guest launch: one whose requester isn't the machine's owner. Nothing of the owner's goes to
+	// it, and it goes to a machine only where its owner could push too: the owner controls the
+	// host, so it never holds a repository they can't reach.
+	let guest = starterId !== machine.userId;
 	let starter = await deps.user(starterId);
 	if (!starter) {
 		fail("starter-cannot-push", `Chopin doesn't know who started this in ${repository}.`);
@@ -225,10 +265,49 @@ export async function launchGitHubToken(
 			"starter-cannot-push",
 			run
 				? `${login} can't push to ${repository}, so their run there gets no token.`
+				: guest
+				? `${login} can't push to ${repository}, so their Planner there gets no token.`
 				: `${login} can't push to ${repository}, so this machine gets no token for it.`,
 		);
 	}
-	if (!run) {
+	let admitted = (run || guest) && deps.admitted ? await deps.admitted(starter) : "admitted";
+	if (admitted === "removed") {
+		fail(
+			"starter-cannot-push",
+			`${login} is no longer admitted to this Chopin, so nothing of theirs gets a token for `
+				+ `${repository}.`,
+		);
+	}
+	if (admitted === "unconfirmed") {
+		fail(
+			"starter-cannot-push",
+			`Chopin can't confirm ${login} is still admitted, so nothing of theirs gets a token for `
+				+ `${repository}. They can sign in to Chopin again, then try again.`,
+		);
+	}
+	if (guest) {
+		// The machine's owner, asked with their own grant, and fresh: never an answer GitHub gave a
+		// while ago.
+		let ownerLogin = (await deps.user(machine.userId))?.login ?? "The machine's owner";
+		let read = deps.github.repository?.bind(deps.github);
+		if (!read) fail("app-cannot-push", `Chopin can't check ${repository}.`);
+		let found = await deps.machines.use(machine, token => read(token, owner, name)).catch(
+			(error: unknown) => {
+				if (error instanceof GitHubError && (error.status === 403 || error.status === 404)) {
+					return undefined;
+				}
+				throw error;
+			},
+		);
+		if (!found) fail("repository-forbidden", `${ownerLogin} can't see ${repository}.`);
+		if (!found.permissions.push && !found.permissions.admin) {
+			fail(
+				"repository-forbidden",
+				`${ownerLogin}, whose machine this is, can't push to ${repository}, so it runs no one `
+					+ "else's work there.",
+			);
+		}
+	} else if (!run) {
 		// The machine's owner, asked with their own grant as the machine's other GitHub calls are.
 		let installedRepository = deps.github.installedRepository?.bind(deps.github);
 		if (!installedRepository) fail("app-cannot-push", `Chopin can't check ${repository}.`);
@@ -236,7 +315,7 @@ export async function launchGitHubToken(
 			machine,
 			token => installedRepository(token, owner, name),
 		);
-		if (!installed) fail("repository-forbidden", `${starter.login} can't see ${repository}.`);
+		if (!installed) fail("repository-forbidden", `${login} can't see ${repository}.`);
 		if (!installed.repository.permissions.push && !installed.repository.permissions.admin) {
 			cannotPush();
 		}
@@ -254,9 +333,14 @@ export async function launchGitHubToken(
 		machineId: machine.id,
 		...(run ? { run: request.run! } : {}),
 		...(run && request.document ? { document: request.document } : {}),
+		...(!run && request.document ? { planner: request.document } : {}),
+		...(!run && guest ? { requester: starterId } : {}),
 	});
 	try {
-		if (run && !await app.canPush(minted.token, owner, name, starter.login)) cannotPush();
+		// Who a launch is for, unless it is the owner's own Planner, is asked with the App.
+		if ((run || guest) && !await app.canPush(minted.token, owner, name, starter.login)) {
+			cannotPush();
+		}
 		let account = await app.account(minted.token, starter.login);
 		// A login can change hands; the stored GitHub node ID is who started it.
 		if (!account || account.nodeId !== starter.id) cannotPush();
@@ -264,9 +348,16 @@ export async function launchGitHubToken(
 		if (!actor) {
 			fail("app-cannot-push", `Chopin can't find its GitHub App's bot for ${repository}.`);
 		}
-		// A run that ended, or a machine disconnected from Chopin, while its token was minted gets none.
+		// A run that ended, or a machine disconnected from Chopin, while its token was minted gets none;
+		// nor does a Planner Chopin withdrew from the machine meanwhile, or placed there for another.
 		if (run && !await deps.run(request.run!, request.document)) {
 			fail("run-unknown", `Chopin has no run ${request.run} of this machine in ${repository}.`);
+		}
+		if (holder) {
+			let now = await deps.planner!(machine.id, request.document!, repository);
+			if (now.kind !== holder.kind || (now.kind === "guest" && now.requester !== starterId)) {
+				notPlaced();
+			}
 		}
 		await deps.machines.current(machine.id);
 		(deps.log ?? console.info)(

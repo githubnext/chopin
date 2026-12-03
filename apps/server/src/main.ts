@@ -390,6 +390,8 @@ let ownerBindings: ActiveOwnerBindings | undefined;
 /** The GitHub App, asked whether a waiting message's sender may still edit when no login of theirs is here. */
 let githubApp: GitHubAppClient | undefined;
 let plannerAttachments: PlannerAttachments | undefined;
+/** Planner credentials and logins for paired machines' Planners, under the remote harness. */
+let machinePlanners: MachinePlanners | undefined;
 /** Each document's recent automatic follow-ups through `invoke_planner`, for their hourly limit. */
 let systemTurns = new SystemTurns();
 /** Browser sockets by login, so a login that ends closes them before another broadcast. */
@@ -4051,6 +4053,7 @@ async function sessionRevoked(sessionId: string): Promise<void> {
 		resetOpenAgents(() => true, sessionId),
 		jobs,
 		plannerAttachments?.sessionRevoked(sessionId),
+		machinePlanners?.signInEnded(sessionId),
 	]);
 }
 
@@ -4106,7 +4109,7 @@ let hostedAuth = registerAuthRoutes(router, {
 	},
 });
 // A paired machine's Planner backend attaches with a credential from the connector routes.
-let machinePlanners = config.agent && config.harness === "remote"
+machinePlanners = config.agent && config.harness === "remote"
 	? new MachinePlanners(hostedAuth)
 	: undefined;
 experiments = registerExperimentRoutes(router, hostedAuth, {
@@ -4477,6 +4480,7 @@ implementations = registerImplementationRoutes(router, hostedAuth, {
 	identity: experiments.identity,
 	machineChoices: experiments.machineChoices,
 	sourceFor: experiments.sourceFor,
+	launchRead: experiments.launchRead,
 	busy: async connectionId =>
 		(await experiments!.service.store.active()).some(item =>
 			item.connectionId === connectionId && ["running", "publishing"].includes(item.state)

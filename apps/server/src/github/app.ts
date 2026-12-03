@@ -9,6 +9,7 @@ import { sign } from "node:crypto";
 import { GitHubError } from "./client";
 
 import type { AppCredentials } from "../auth/config";
+import type { Repository } from "./client";
 
 /** GitHub's permission names and levels, as its installation endpoints use them. */
 export type AppPermissions = Record<string, "read" | "write">;
@@ -44,6 +45,23 @@ export interface GitHubApp {
 	account(token: string, login: string): Promise<GitHubAccount | undefined>;
 	/** Whether `login` may push to `owner/name` (write, maintain or admin), read with `token`. */
 	canPush(token: string, owner: string, name: string, login: string): Promise<boolean>;
+	/**
+	 * `owner/name` read with `token`, with the role in it of the person whose GitHub login and node
+	 * ID `person` names: none of theirs where they aren't a collaborator or the login now names
+	 * someone else. Undefined when `token` can't see the repository.
+	 */
+	repositoryFor(
+		token: string,
+		owner: string,
+		name: string,
+		person: { login: string; nodeId: string },
+	): Promise<Repository | undefined>;
+	/**
+	 * Whether `login` is an active member or owner of `organization`, asked with a token of the App's
+	 * installation there that only reads its members, given back at once. Undefined where the App
+	 * isn't installed on it or may not read its members.
+	 */
+	memberOf(organization: string, login: string): Promise<boolean | undefined>;
 }
 
 type Fetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -239,6 +257,82 @@ export class GitHubAppClient implements GitHubApp {
 		let permissions = record(record(item?.user)?.permissions);
 		if (permissions) return permissions.push === true || permissions.admin === true;
 		return item?.permission === "admin" || item?.permission === "write";
+	}
+
+	async repositoryFor(
+		token: string,
+		owner: string,
+		name: string,
+		person: { login: string; nodeId: string },
+	): Promise<Repository | undefined> {
+		let path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
+		let found = await this.#request(path, token, { missing: true });
+		if (!found) return undefined;
+		let item = record(await found.json().catch(() => undefined));
+		let account = record(item?.owner);
+		if (
+			!item || !account || typeof item.node_id !== "string" || typeof account.login !== "string"
+			|| typeof item.name !== "string" || typeof item.full_name !== "string"
+			|| typeof item.private !== "boolean" || typeof item.html_url !== "string"
+			|| typeof item.default_branch !== "string"
+		) throw new GitHubError("GitHub returned an invalid repository");
+		let role = await this.#request(
+			`${path}/collaborators/${encodeURIComponent(person.login)}/permission`,
+			token,
+			{ missing: true },
+		);
+		let answer = role ? record(await role.json().catch(() => undefined)) : undefined;
+		let user = record(answer?.user);
+		let theirs = user?.node_id === person.nodeId;
+		let levels = record(user?.permissions);
+		let level = answer?.permission;
+		let admin = theirs && (levels ? levels.admin === true : level === "admin");
+		let push = theirs && (levels ? levels.push === true : level === "admin" || level === "write");
+		let pull = theirs && (levels ? levels.pull === true : level !== undefined && level !== "none");
+		return {
+			id: item.node_id,
+			owner: account.login,
+			...(typeof account.avatar_url === "string" ? { ownerAvatarUrl: account.avatar_url } : {}),
+			name: item.name,
+			fullName: item.full_name,
+			private: item.private,
+			url: item.html_url,
+			defaultBranch: item.default_branch,
+			permissions: { pull: pull || push || admin, push: push || admin, admin },
+		};
+	}
+
+	async memberOf(organization: string, login: string): Promise<boolean | undefined> {
+		let org = encodeURIComponent(organization);
+		let found = await this.#request(`/orgs/${org}/installation`, this.jwt(), { missing: true });
+		let installation = found ? record(await found.json().catch(() => undefined)) : undefined;
+		let members = levels(installation?.permissions).members;
+		if (
+			!installation || !Number.isSafeInteger(installation.id)
+			|| (installation.suspended_at !== null && installation.suspended_at !== undefined)
+			|| (members !== "read" && members !== "write")
+		) return undefined;
+		let minted = await this.#request(
+			`/app/installations/${installation.id as number}/access_tokens`,
+			this.jwt(),
+			{ body: { permissions: { members: "read" } } },
+		);
+		let token = record(await minted!.json().catch(() => undefined))?.token;
+		if (typeof token !== "string" || !token) {
+			throw new GitHubError("GitHub returned an invalid installation token");
+		}
+		try {
+			let answer = await this.#request(
+				`/orgs/${org}/memberships/${encodeURIComponent(login)}`,
+				token,
+				{ missing: true },
+			);
+			let membership = answer ? record(await answer.json().catch(() => undefined)) : undefined;
+			return membership?.state === "active"
+				&& (membership.role === "admin" || membership.role === "member");
+		} finally {
+			await this.revoke(token).catch(() => {});
+		}
 	}
 
 	/** A GitHub API call; with `missing`, a 404 is no answer rather than an error. */

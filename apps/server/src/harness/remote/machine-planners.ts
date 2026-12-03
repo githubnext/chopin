@@ -8,6 +8,12 @@
  * machine's own, so no browser sign-in is needed and signing out of one does
  * not release it. Revoking the machine, or GitHub refusing its authorization,
  * ends that login, which closes its links at once.
+ *
+ * A teammate's Planner on the machine (a guest launch: its credential names
+ * the person whose request placed it there) is held by that person instead,
+ * through a delegated login whose GitHub token is their own live sign-in here.
+ * Nothing of the machine's owner reaches it: not their grant, nor their name.
+ * Their signing out, or losing admission, ends that login.
  */
 
 import { createHash, randomBytes } from "node:crypto";
@@ -15,7 +21,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { ownOrigin } from "../../auth/config";
 import { MachineError } from "../../auth/machines";
 import { documentUrl } from "../../channels/document-url";
-import { GitHubTokenError } from "../../github/client";
+import { GitHubError, GitHubTokenError } from "../../github/client";
 import { locateDocument } from "../../mcp/hosted";
 
 import type { HostedAuth } from "../../auth/routes";
@@ -31,8 +37,14 @@ export type MachinePlannerAuth =
 	& Pick<HostedAuth, "config" | "machines" | "sessions" | "storage" | "github">
 	& { clock?: () => Date };
 
-/** What a redeemed credential lets a link do: be `machine`'s Planner for one document. */
-export type MachineGrant = { machine: StoredMachine; channelId: string };
+/**
+ * What a redeemed credential lets a link do: be `machine`'s Planner for one document, held by its
+ * owner, or by `requester` for a teammate's Planner there.
+ */
+export type MachineGrant = { machine: StoredMachine; channelId: string; requester?: string };
+
+/** Who a machine's Planner is held by: its owner, or a teammate's Planner's requester. */
+type Holder = Pick<MachineGrant, "machine" | "requester">;
 
 function digest(token: string): Uint8Array {
 	return new Uint8Array(createHash("sha256").update(token).digest());
@@ -40,7 +52,10 @@ function digest(token: string): Uint8Array {
 
 export class MachinePlanners {
 	#auth: MachinePlannerAuth;
-	/** The login each machine's links attach through now, while it is created or once it is. */
+	/**
+	 * The login each machine's links attach through now, while it is created or once it is: its
+	 * owner's under the machine's id, and each teammate's whose Planner it runs under `#key`.
+	 */
 	#logins = new Map<string, Promise<string>>();
 	/** Every login created for each machine that may still be live, all ended with the machine. */
 	#delegated = new Map<string, Set<string>>();
@@ -62,6 +77,7 @@ export class MachinePlanners {
 	async issue(
 		machine: StoredMachine,
 		channelId: string,
+		requester?: string,
 	): Promise<{ token: string; expiresAt: number }> {
 		let now = this.#now();
 		await this.#auth.storage.plannerCredentials.deleteExpired(new Date(now));
@@ -72,6 +88,7 @@ export class MachinePlanners {
 			machineId: machine.id,
 			channelId,
 			expiresAt: new Date(expiresAt),
+			...(requester === undefined ? {} : { requester }),
 		});
 		return { token, expiresAt };
 	}
@@ -98,32 +115,97 @@ export class MachinePlanners {
 			? await this.#auth.storage.plannerCredentials.find(digest(token), new Date(this.#now()))
 			: undefined;
 		if (!issued) return undefined;
-		let machine = await this.current({ id: issued.machineId } as StoredMachine);
-		return { machine, channelId: issued.channelId };
+		let requester = issued.requester === undefined ? {} : { requester: issued.requester };
+		let machine = await this.current({
+			machine: { id: issued.machineId } as StoredMachine,
+			...requester,
+		});
+		return { machine, channelId: issued.channelId, ...requester };
 	}
 
 	/**
-	 * The machine as stored now, once it is still paired and authorized and its owner still passes
-	 * admission with the machine's own token; otherwise throws `MachineError`.
+	 * The machine as stored now, once it is still paired and authorized and whoever holds its
+	 * Planner still may: its owner, who still passes admission with the machine's own token, or a
+	 * teammate's Planner's requester, who still has a live sign-in here (which is rechecked for
+	 * admission as every sign-in is). Otherwise throws `MachineError`, or a terminal
+	 * `GitHubTokenError` (401) when the requester has no sign-in.
 	 */
-	async current(machine: StoredMachine): Promise<StoredMachine> {
-		let stored = await this.#auth.machines.current(machine.id);
+	async current(holder: Holder): Promise<StoredMachine> {
+		let stored = await this.#auth.machines.current(holder.machine.id);
+		// The owner still passing admission keeps the machine paired, whoever's Planner it runs: the
+		// owner's own grant asks for the owner alone, never for the teammate.
 		await this.#auth.machines.access(stored);
+		if (holder.requester !== undefined) await this.#signIn(holder.requester);
 		return stored;
+	}
+
+	/**
+	 * A sign-in ended (signed out, expired, or no longer admitted): each teammate's Planner held
+	 * through a login delegated from a requester's sign-in ends with their last one, and its links
+	 * close at once, rather than hold their token until it would be renewed.
+	 */
+	async signInEnded(sessionId: string): Promise<void> {
+		if ([...this.#delegated.values()].some(ids => ids.has(sessionId))) return;
+		let requesters = new Set<string>();
+		for (let key of this.#logins.keys()) {
+			let at = key.indexOf("\u0000");
+			if (at >= 0) requesters.add(key.slice(at + 1));
+		}
+		for (let requester of requesters) {
+			if (await this.#auth.sessions.forUser(requester)) continue;
+			for (let [key, login] of this.#logins) {
+				if (!key.endsWith(`\u0000${requester}`)) continue;
+				this.#logins.delete(key);
+				let id = await login.catch(() => undefined);
+				if (id) await this.#end(key.slice(0, key.indexOf("\u0000")), id);
+			}
+		}
+	}
+
+	/**
+	 * The GitHub token of `userId`'s own live sign-in here, renewed through that sign-in when it is
+	 * `rejected`; a terminal refusal when they have none, which ends what rests on it.
+	 */
+	async #signIn(userId: string, rejected?: string): Promise<{ token: string; expiresAt: Date }> {
+		let live = await this.#auth.sessions.forUser(userId);
+		if (!live) {
+			let user = await this.#auth.storage.users.get(userId);
+			throw new GitHubTokenError(signedOut(user?.login ?? userId), 401, true);
+		}
+		if (live.access.token !== rejected) return live.access;
+		let renewed = await this.#auth.sessions.use(live, async token => {
+			if (token === rejected) throw new GitHubError("GitHub refused the sign-in's token", 401);
+			return token;
+		});
+		return { token: renewed.value, expiresAt: renewed.authenticated.access.expiresAt };
+	}
+
+	/**
+	 * One idempotent GitHub read as whoever holds the machine's Planner: with the machine's own
+	 * token for its owner, with a teammate's own live sign-in for theirs.
+	 */
+	async #use<T>(holder: Holder, operation: (token: string) => Promise<T>): Promise<T> {
+		if (holder.requester === undefined) return this.#auth.machines.use(holder.machine, operation);
+		let live = await this.#auth.sessions.forUser(holder.requester);
+		if (!live) {
+			let user = await this.#auth.storage.users.get(holder.requester);
+			throw new GitHubTokenError(signedOut(user?.login ?? holder.requester), 401, true);
+		}
+		return (await this.#auth.sessions.use(live, operation)).value;
 	}
 
 	/**
 	 * The document of a credential's grant, `channelId`, when `locator` names it by its id or its
 	 * address now, read without asking GitHub for the repository again: its access comes from the
-	 * machine token's installations, which are held a while (`repositoryAccess`), and must be the
-	 * stored repository's, readable. Undefined when `locator` names it no other way it could be told
+	 * installations of the token of whoever holds the Planner, which are held a while
+	 * (`repositoryAccess`), and must be the stored repository's, readable. Undefined when `locator` names it no other way it could be told
 	 * without GitHub, so the caller locates it as before; "forbidden" when the machine can't read it.
 	 */
 	async granted(
-		machine: StoredMachine,
-		channelId: string,
+		grant: MachineGrant,
 		locator: string,
 	): Promise<{ channel: ChannelRecord; repository: Repository } | "forbidden" | undefined> {
+		let { channelId } = grant;
 		let channel = await this.#auth.storage.channels.get(channelId);
 		if (!channel) return undefined;
 		if (locator !== channel.id) {
@@ -140,8 +222,8 @@ export class MachinePlanners {
 			);
 			if (asked.pathname.toLowerCase() !== address.pathname.toLowerCase()) return undefined;
 		}
-		let repository = await this.#auth.machines.use(
-			machine,
+		let repository = await this.#use(
+			grant,
 			token =>
 				this.#auth.github.repositoryAccess(token, channel.repositoryOwner, channel.repositoryName),
 		);
@@ -151,52 +233,67 @@ export class MachinePlanners {
 		return { channel, repository };
 	}
 
-	/** The document a locator names, read with the machine's own GitHub token. */
-	locate(machine: StoredMachine, document: string) {
-		return this.#auth.machines.use(machine, async token => {
-			let user = await this.#auth.storage.users.get(machine.userId);
+	/**
+	 * The document a locator names, read as whoever holds the machine's Planner: with the machine's
+	 * own GitHub token, or a teammate's own sign-in.
+	 */
+	locate(holder: Holder, document: string) {
+		let userId = holder.requester ?? holder.machine.userId;
+		return this.#use(holder, async token => {
+			let user = await this.#auth.storage.users.get(userId);
 			return locateDocument(this.#auth, {
 				oauthToken: token,
-				user: { id: machine.userId, login: user?.login ?? machine.userId, avatarUrl: "" },
+				user: { id: userId, login: user?.login ?? userId, avatarUrl: "" },
 			}, document);
 		});
 	}
 
 	/**
 	 * The login `machine`'s Planner owns documents through, or undefined when machines hold no
-	 * GitHub credentials of their own (AUTH_MODE=local) and must borrow a browser sign-in.
+	 * GitHub credentials of their own (AUTH_MODE=local) and must borrow a browser sign-in: its
+	 * owner's, or, for a teammate's Planner there, its requester's own.
 	 */
-	async login(machine: StoredMachine): Promise<string | undefined> {
+	async login(holder: Holder): Promise<string | undefined> {
 		if (!this.#auth.machines.durable) return undefined;
-		for (let existing; (existing = this.#logins.get(machine.id));) {
+		let { machine } = holder;
+		let key = this.#key(holder);
+		for (let existing; (existing = this.#logins.get(key));) {
 			let id = await existing.catch(() => undefined);
 			// Another call replaced it while this one waited: share that one, never create a second.
-			if (this.#logins.get(machine.id) !== existing) continue;
+			if (this.#logins.get(key) !== existing) continue;
 			if (id && this.#auth.sessions.isLive(id)) return id;
-			this.#logins.delete(machine.id);
+			this.#logins.delete(key);
 			if (id) void this.#end(machine.id, id);
 			break;
 		}
-		let created = this.#delegate(machine);
-		this.#logins.set(machine.id, created);
+		let created = this.#delegate(holder);
+		this.#logins.set(key, created);
 		void created.catch(() => {
-			if (this.#logins.get(machine.id) === created) this.#logins.delete(machine.id);
+			if (this.#logins.get(key) === created) this.#logins.delete(key);
 		});
 		return created;
 	}
 
-	async #delegate(machine: StoredMachine): Promise<string> {
-		let id = await this.#auth.sessions.delegate(machine.userId, async rejected => {
-			try {
-				return await this.#auth.machines.access(
-					await this.#auth.machines.current(machine.id),
-					rejected,
-				);
-			} catch (error) {
-				if (error instanceof MachineError) throw new GitHubTokenError(error.code, 401, true);
-				throw error;
-			}
-		});
+	#key(holder: Holder): string {
+		return holder.requester === undefined
+			? holder.machine.id
+			: `${holder.machine.id}\u0000${holder.requester}`;
+	}
+
+	async #delegate({ machine, requester }: Holder): Promise<string> {
+		let id = requester !== undefined
+			? await this.#auth.sessions.delegate(requester, rejected => this.#signIn(requester, rejected))
+			: await this.#auth.sessions.delegate(machine.userId, async rejected => {
+				try {
+					return await this.#auth.machines.access(
+						await this.#auth.machines.current(machine.id),
+						rejected,
+					);
+				} catch (error) {
+					if (error instanceof MachineError) throw new GitHubTokenError(error.code, 401, true);
+					throw error;
+				}
+			});
 		let delegated = this.#delegated.get(machine.id) ?? new Set();
 		this.#delegated.set(machine.id, delegated.add(id));
 		return id;
@@ -204,14 +301,16 @@ export class MachinePlanners {
 
 	/** A revoked or unauthorized machine's credentials and every login it holds end now. */
 	async #ended(machineId: string): Promise<void> {
-		let current = this.#logins.get(machineId);
-		this.#logins.delete(machineId);
+		let current = [...this.#logins].filter(([key]) =>
+			key === machineId || key.startsWith(`${machineId}\u0000`)
+		);
+		for (let [key] of current) this.#logins.delete(key);
 		try {
 			await this.#auth.storage.plannerCredentials.deleteForMachine(machineId);
 		} catch (error) {
 			console.error("[agent] withdrawing an ended machine's Planner credentials failed:", error);
 		}
-		await current?.catch(() => undefined);
+		await Promise.all(current.map(([, login]) => login.catch(() => undefined)));
 		let delegated = this.#delegated.get(machineId) ?? new Set<string>();
 		this.#delegated.delete(machineId);
 		await Promise.all([...delegated].map(id => this.#end(machineId, id)));
@@ -225,4 +324,9 @@ export class MachinePlanners {
 			console.error("[agent] ending a machine's Planner login failed:", error);
 		}
 	}
+}
+
+/** Why a teammate's Planner can't be held now: its requester has no live sign-in here. */
+export function signedOut(login: string): string {
+	return `@${login} isn't signed in to Chopin now, so their Planner can't run on this machine.`;
 }

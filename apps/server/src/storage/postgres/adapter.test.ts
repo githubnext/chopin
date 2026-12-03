@@ -1731,6 +1731,7 @@ if (url) {
 				"060_repository_logins",
 				"061_decision_history",
 				"062_chat_entries",
+				"063_planner_credential_requester",
 			]);
 			expect([
 				...await sql<{ table: string | null }[]>`SELECT to_regclass('channel_slugs') AS table`,
