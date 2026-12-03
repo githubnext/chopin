@@ -2,7 +2,7 @@
 //! recorded (`Store`). The decisions are small pure functions (`admit_attach`, `swept`); everything
 //! that touches Windows is behind the two traits, so the order of each operation is tested here.
 
-use crate::request::{chopin_app_id, Request, Response};
+use crate::request::{chopin_app_id, planner_group, Request, Response};
 
 /// At most this many sessions of one owner hold a compartment at once.
 pub const RECORDS_PER_OWNER: usize = 64;
@@ -61,6 +61,22 @@ pub trait Platform {
 	fn start_relay(&self, compartment: u32, port: u16, secret: &str, owner: &str) -> Result<(), String>;
 	/// Closes the relay of `compartment` and every connection it carries.
 	fn stop_relay(&self, compartment: u32);
+	/// The SID of local group `name`, if there is one.
+	fn group_sid(&self, name: &str) -> Option<String>;
+	/// Makes local group `name`; answers its SID.
+	fn create_group(&self, name: &str) -> Result<String, String>;
+	fn add_member(&self, group: &str, member: &str) -> Result<(), String>;
+	fn remove_member(&self, group: &str, member: &str);
+	fn delete_group(&self, name: &str) -> Result<(), String>;
+}
+
+/// A Planner's group the helper made, and for whom; and the accounts it made members of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Group {
+	pub name: String,
+	pub owner: String,
+	/// The agent accounts made members, by name, with their SIDs.
+	pub members: Vec<(String, String)>,
 }
 
 /// What the helper recorded.
@@ -68,6 +84,9 @@ pub trait Store {
 	fn records(&self) -> Vec<Record>;
 	fn save(&self, record: &Record);
 	fn remove(&self, agent: &str);
+	fn groups(&self) -> Vec<Group>;
+	fn save_group(&self, group: &Group);
+	fn remove_group(&self, name: &str);
 }
 
 /// How an attach may go on: a new compartment for `session`, or the one already given, the same
@@ -160,12 +179,29 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				self.attach(caller, &agent, &app_id, proxy_port, &secret)
 			}
 			Request::Detach { agent } => {
+				self.leave(&agent);
 				if let Some(record) = self.store.records().into_iter().find(|r| r.agent == agent && r.owner == caller) {
 					if let Err(error) = self.detach(&record) {
 						return Response::refused("detach-failed", error);
 					}
 				}
 				Response::Done { ok: true }
+			}
+			Request::Join { agent, app_id, group } => self.join(caller, &agent, &app_id, &group),
+			Request::Drop { group } => {
+				let Some(found) = self.store.groups().into_iter().find(|g| g.name == group && g.owner == caller) else {
+					return Response::Done { ok: true };
+				};
+				for (_, sid) in &found.members {
+					self.platform.remove_member(&found.name, sid);
+				}
+				match self.platform.delete_group(&found.name) {
+					Ok(()) => {
+						self.store.remove_group(&found.name);
+						Response::Done { ok: true }
+					}
+					Err(error) => Response::refused("drop-failed", error),
+				}
 			}
 			Request::Sweep => Response::Swept { ok: true, removed: self.sweep(caller) },
 			Request::Status => Response::Status {
@@ -236,10 +272,69 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		Response::Attached { ok: true, compartment }
 	}
 
+	/// Makes the account a member of its Planner's group, which must be one the helper made for this
+	/// owner, or not exist yet. Membership enters a token only at sign-in, so it comes before start.
+	fn join(&self, caller: &str, agent: &str, app_id: &str, group: &str) -> Response {
+		if !planner_group(group, app_id) {
+			return Response::refused("not-chopin", "That isn't one of this Chopin's Planner groups.");
+		}
+		let Some(marker) = self.platform.marker(caller, agent).filter(|m| m.registration_id == app_id) else {
+			return Response::refused(
+				"not-yours",
+				format!("Windows made no account {agent} for this Chopin of yours."),
+			);
+		};
+		let Some(member) = marker.sid else {
+			return Response::refused("not-yours", format!("Windows recorded no SID for {agent}."));
+		};
+		let known = self.store.groups().into_iter().find(|g| g.name == group);
+		let mut recorded = match known {
+			Some(found) if found.owner == caller => found,
+			Some(_) => return Response::refused("not-yours", format!("{group} is another person's.")),
+			None if self.platform.group_sid(group).is_some() => {
+				return Response::refused("not-chopin", format!("{group} exists, and the helper didn't make it."));
+			}
+			None => {
+				let fresh = Group { name: group.into(), owner: caller.into(), members: Vec::new() };
+				self.store.save_group(&fresh);
+				if let Err(error) = self.platform.create_group(group) {
+					self.store.remove_group(group);
+					return Response::refused("group-failed", error);
+				}
+				fresh
+			}
+		};
+		let Some(sid) = self.platform.group_sid(group) else {
+			return Response::refused("group-failed", format!("{group} has no SID."));
+		};
+		if !recorded.members.iter().any(|(name, _)| name == agent) {
+			recorded.members.push((agent.into(), member.clone()));
+			self.store.save_group(&recorded);
+			if let Err(error) = self.platform.add_member(group, &member) {
+				recorded.members.retain(|(name, _)| name != agent);
+				self.store.save_group(&recorded);
+				return Response::refused("group-failed", error);
+			}
+		}
+		Response::Joined { ok: true, sid }
+	}
+
+	/// Takes `agent` out of every group the helper made it a member of.
+	fn leave(&self, agent: &str) {
+		for mut group in self.store.groups().into_iter().filter(|g| g.members.iter().any(|(name, _)| name == agent)) {
+			for (_, sid) in group.members.iter().filter(|(name, _)| name == agent) {
+				self.platform.remove_member(&group.name, sid);
+			}
+			group.members.retain(|(name, _)| name != agent);
+			self.store.save_group(&group);
+		}
+	}
+
 	/// Takes the session back to the host's compartment if it is still signed in, closes its relay,
 	/// and deletes its namespace, forgetting it once that is done. The order is the one Windows needs:
 	/// a namespace can't be deleted while a session maps to it or a socket is open in it.
 	pub fn detach(&self, record: &Record) -> Result<(), String> {
+		self.leave(&record.agent);
 		// The mapping outlives the session, and Windows won't delete the namespace while it stands, so
 		// it is undone even for a session that has ended; but never under another session the helper
 		// gave a network since, which a reused session id would be.
@@ -271,6 +366,13 @@ impl<P: Platform, S: Store> Helper<P, S> {
 	/// Detaches every session of `owner`'s that is gone; answers their accounts.
 	pub fn sweep(&self, owner: &str) -> Vec<String> {
 		let mut removed = Vec::new();
+		for group in self.store.groups().into_iter().filter(|g| g.owner == owner) {
+			for (agent, _) in &group.members {
+				if self.platform.marker(owner, agent).is_none() {
+					self.leave(agent);
+				}
+			}
+		}
 		for record in self.store.records().into_iter().filter(|r| r.owner == owner) {
 			let marker = self.platform.marker(owner, &record.agent);
 			if swept(&record, marker.as_ref(), &self.platform.sessions_of(&record.agent))
@@ -323,6 +425,7 @@ mod tests {
 		mapped: RefCell<BTreeMap<u32, u32>>,
 		fail_relay: bool,
 		slow_delete: bool,
+		groups: RefCell<BTreeMap<String, String>>,
 	}
 
 	impl Platform for &Fake {
@@ -368,10 +471,31 @@ mod tests {
 		fn stop_relay(&self, compartment: u32) {
 			self.calls.borrow_mut().push(format!("stop relay {compartment}"));
 		}
+		fn group_sid(&self, name: &str) -> Option<String> {
+			self.groups.borrow().get(name).cloned()
+		}
+		fn create_group(&self, name: &str) -> Result<String, String> {
+			let sid = format!("S-1-5-21-1-2-3-{}", 2000 + self.groups.borrow().len());
+			self.groups.borrow_mut().insert(name.into(), sid.clone());
+			self.calls.borrow_mut().push(format!("create group {name}"));
+			Ok(sid)
+		}
+		fn add_member(&self, group: &str, member: &str) -> Result<(), String> {
+			self.calls.borrow_mut().push(format!("add {member} to {group}"));
+			Ok(())
+		}
+		fn remove_member(&self, group: &str, member: &str) {
+			self.calls.borrow_mut().push(format!("remove {member} from {group}"));
+		}
+		fn delete_group(&self, name: &str) -> Result<(), String> {
+			self.groups.borrow_mut().remove(name);
+			self.calls.borrow_mut().push(format!("delete group {name}"));
+			Ok(())
+		}
 	}
 
 	#[derive(Default)]
-	struct Memory(RefCell<BTreeMap<String, Record>>);
+	struct Memory(RefCell<BTreeMap<String, Record>>, RefCell<BTreeMap<String, Group>>);
 	impl Store for &Memory {
 		fn records(&self) -> Vec<Record> {
 			self.0.borrow().values().cloned().collect()
@@ -382,12 +506,22 @@ mod tests {
 		fn remove(&self, agent: &str) {
 			self.0.borrow_mut().remove(agent);
 		}
+		fn groups(&self) -> Vec<Group> {
+			self.1.borrow().values().cloned().collect()
+		}
+		fn save_group(&self, group: &Group) {
+			self.1.borrow_mut().insert(group.name.clone(), group.clone());
+		}
+		fn remove_group(&self, name: &str) {
+			self.1.borrow_mut().remove(name);
+		}
 	}
 
 	fn fake() -> Fake {
 		let fake = Fake { port_owner: Some(OWNER.into()), ..Default::default() };
 		let mut fake = fake;
-		fake.markers.insert("E3-M6".into(), Marker { registration_id: APP.into(), sid: None });
+		fake.markers
+			.insert("E3-M6".into(), Marker { registration_id: APP.into(), sid: Some("S-1-5-21-1-2-3-1006".into()) });
 		fake.markers.insert("Q1-Q1".into(), Marker { registration_id: "other-app".into(), sid: None });
 		fake.sessions.borrow_mut().insert("E3-M6".into(), vec![4]);
 		fake.sessions.borrow_mut().insert("Q1-Q1".into(), vec![5]);
@@ -546,5 +680,51 @@ mod tests {
 		fake.calls.borrow_mut().clear();
 		assert_eq!(helper.handle(OWNER, Request::Sweep), Response::Swept { ok: true, removed: vec!["E3-M6".into()] });
 		assert_eq!(*fake.calls.borrow(), ["stop relay 2", "delete ns-0"]);
+	}
+
+	const GROUP: &str = "chopin-0a1b2c3d-00112233445566ff";
+
+	#[test]
+	fn a_planners_launch_joins_its_group_before_sign_in_and_leaves_it_at_detach() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
+		let join = |agent: &str| Request::Join { agent: agent.into(), app_id: APP.into(), group: GROUP.into() };
+		assert_eq!(
+			helper.handle(OWNER, join("E3-M6")),
+			Response::Joined { ok: true, sid: "S-1-5-21-1-2-3-2000".into() }
+		);
+		assert_eq!(
+			*fake.calls.borrow(),
+			[format!("create group {GROUP}"), format!("add S-1-5-21-1-2-3-1006 to {GROUP}")]
+		);
+		// The same join again changes nothing.
+		helper.handle(OWNER, join("E3-M6"));
+		assert_eq!(fake.calls.borrow().len(), 2);
+		helper.handle(OWNER, attach("E3-M6"));
+		fake.calls.borrow_mut().clear();
+		helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() });
+		assert_eq!(fake.calls.borrow()[0], format!("remove S-1-5-21-1-2-3-1006 from {GROUP}"));
+		assert!((&memory).groups()[0].members.is_empty());
+		assert_eq!(helper.handle(OWNER, Request::Drop { group: GROUP.into() }), Response::Done { ok: true });
+		assert!(fake.calls.borrow().ends_with(&[format!("delete group {GROUP}")]));
+	}
+
+	#[test]
+	fn only_groups_the_helper_made_for_the_owner_are_joined_or_dropped() {
+		let fake = fake();
+		fake.groups.borrow_mut().insert(GROUP.into(), "S-1-5-21-9-9-9-500".into());
+		let memory = Memory::default();
+		let helper = Helper { platform: &fake, store: &memory, owner: OWNER.into() };
+		let join = Request::Join { agent: "E3-M6".into(), app_id: APP.into(), group: GROUP.into() };
+		assert!(matches!(helper.handle(OWNER, join), Response::Refused { code: "not-chopin", .. }));
+		assert_eq!(helper.handle(OWNER, Request::Drop { group: GROUP.into() }), Response::Done { ok: true });
+		assert!(fake.calls.borrow().is_empty());
+		let stranger = Request::Join {
+			agent: "Z9-Z9".into(),
+			app_id: APP.into(),
+			group: "chopin-0a1b2c3d-aaaaaaaaaaaaaaaa".into(),
+		};
+		assert!(matches!(helper.handle(OWNER, stranger), Response::Refused { code: "not-yours", .. }));
 	}
 }

@@ -1,5 +1,6 @@
 //! The helper on Windows: its service, its pipe, and what it does to Windows.
 
+mod groups;
 mod pipe;
 mod platform;
 mod relay;

@@ -9,11 +9,53 @@ use windows::Win32::System::Registry::{
 };
 
 use super::STATE_KEY;
-use crate::helper::{Record, Store};
+use crate::helper::{Group, Record, Store};
 use crate::request::agent_name;
 
 fn records_key() -> String {
 	format!("{STATE_KEY}\\Records")
+}
+
+fn groups_key() -> String {
+	format!("{STATE_KEY}\\Groups")
+}
+
+/// The names of the subkeys of `key`.
+fn subkeys(key: &str) -> Vec<String> {
+	let mut names = Vec::new();
+	unsafe {
+		let mut handle = HKEY::default();
+		if RegOpenKeyExW(HKEY_LOCAL_MACHINE, &HSTRING::from(key), None, KEY_READ, &mut handle) != ERROR_SUCCESS {
+			return names;
+		}
+		for index in 0.. {
+			let mut name = [0u16; 128];
+			let mut length = name.len() as u32;
+			if RegEnumKeyExW(
+				handle,
+				index,
+				Some(windows::core::PWSTR(name.as_mut_ptr())),
+				&mut length,
+				None,
+				None,
+				None,
+				None,
+			) != ERROR_SUCCESS
+			{
+				break;
+			}
+			names.push(String::from_utf16_lossy(&name[..length as usize]));
+		}
+		let _ = RegCloseKey(handle);
+	}
+	names
+}
+
+fn delete_key(key: &str) {
+	unsafe {
+		let _ = RegDeleteTreeW(HKEY_LOCAL_MACHINE, &HSTRING::from(key));
+		let _ = windows::Win32::System::Registry::RegDeleteKeyW(HKEY_LOCAL_MACHINE, &HSTRING::from(key));
+	}
 }
 
 fn text(key: &str, value: &str) -> Option<String> {
@@ -146,6 +188,40 @@ impl Store for RegistryStore {
 			values.push(("Deleting", "1".to_string()));
 		}
 		let _ = write(&key, &values);
+	}
+
+	fn groups(&self) -> Vec<Group> {
+		subkeys(&groups_key())
+			.into_iter()
+			.filter(|name| name.starts_with("chopin-"))
+			.filter_map(|name| {
+				let key = format!("{}\\{name}", groups_key());
+				let members = text(&key, "Members").unwrap_or_default();
+				Some(Group {
+					owner: text(&key, "Owner")?,
+					members: members
+						.split(';')
+						.filter_map(|pair| pair.split_once('='))
+						.map(|(agent, sid)| (agent.to_string(), sid.to_string()))
+						.collect(),
+					name,
+				})
+			})
+			.collect()
+	}
+
+	fn save_group(&self, group: &Group) {
+		let members = group.members.iter().map(|(agent, sid)| format!("{agent}={sid}")).collect::<Vec<_>>().join(";");
+		let _ = write(
+			&format!("{}\\{}", groups_key(), group.name),
+			&[("Owner", group.owner.clone()), ("Members", members)],
+		);
+	}
+
+	fn remove_group(&self, name: &str) {
+		if name.starts_with("chopin-") {
+			delete_key(&format!("{}\\{name}", groups_key()));
+		}
 	}
 
 	fn remove(&self, agent: &str) {
