@@ -338,7 +338,6 @@ export class LaunchStore implements SessionStore {
 	#timer: ReturnType<typeof setTimeout> | undefined;
 	#current: Promise<void> | undefined;
 	#stopped = false;
-	#asking = new AbortController();
 
 	constructor(
 		readonly options: {
@@ -391,13 +390,14 @@ export class LaunchStore implements SessionStore {
 		await this.#single();
 	}
 
-	/** Stops asking, and ends the login at Chopin, best-effort: else it lapses at its deadline. */
+	/**
+	 * Stops asking, and ends the login at Chopin, best-effort: else it lapses at its deadline. An ask
+	 * on its way, which nothing waits for, ends the login it brings back once it is answered.
+	 */
 	async stop(): Promise<void> {
 		if (this.#stopped) return;
 		this.#stopped = true;
 		clearTimeout(this.#timer);
-		this.#asking.abort();
-		await this.#current;
 		await this.options.end(
 			this.options.url,
 			this.options.machine,
@@ -446,9 +446,21 @@ export class LaunchStore implements SessionStore {
 				this.options.url,
 				this.options.machine,
 				sent,
-				AbortSignal.any([this.#asking.signal, AbortSignal.timeout(STORE_REQUEST_MS)]),
+				AbortSignal.timeout(STORE_REQUEST_MS),
 			);
-			if (this.#stopped) return;
+			// An answer once the launch has stopped holds a login Chopin made or renewed meanwhile: it
+			// ends too.
+			if (this.#stopped) {
+				if (next) {
+					await this.options.end(
+						this.options.url,
+						this.options.machine,
+						next.login,
+						AbortSignal.timeout(STORE_REQUEST_MS),
+					).catch(() => {});
+				}
+				return;
+			}
 			if (!next || next.login !== this.#login.login || hostOf(next.url) !== this.host) {
 				// Never another login under a running Atomic: this one lasts until its deadline, and the
 				// one Chopin made instead ends now.

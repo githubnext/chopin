@@ -19,6 +19,11 @@ export const AI_RETRY_MAX_MS = 5 * 60_000;
  * their way, and the relay sends everything after the swap with the new one.
  */
 export const AI_REPLACED_MS = 2 * 60_000;
+/**
+ * How long the end of a run's AI launch may take before it is left to its deadline, and how long a
+ * renewal on its way as the run stops is still waited for, to end the launch it brings back.
+ */
+export const AI_END_MS = 10_000;
 
 /** Chopin's refusals of a run's launch that no later asking can change: the run itself is over. */
 const FINAL = new Set(["launch-ended", "run-unknown", "credential-invalid"]);
@@ -28,7 +33,10 @@ export type KeptAiLaunch = {
 	current(): RunAiLaunch;
 	/** Every launch credential and stand-in handed out so far, to mask wherever one is printed. */
 	secrets(): string[];
-	/** Stops renewing, then ends every launch still held. Nothing is renewed after it. */
+	/**
+	 * Stops renewing, then ends every launch still held, and one a renewal on its way brings back
+	 * within `AI_END_MS` after, which nothing waits for. Nothing is renewed after it.
+	 */
 	stop(): Promise<void>;
 };
 
@@ -74,6 +82,10 @@ export function keepAiLaunch(options: {
 	let spawned = options.first.providers.map(grant => grant.provider);
 	let seen = [held.launch, ...held.providers.map(grant => grant.placeholder)];
 	let stopped = false;
+	/**
+	 * Aborted `AI_END_MS` after `stop`: a renewal on its way when the run ends may already have had
+	 * Chopin hand out a launch, so its answer is waited for that long and the launch in it ended.
+	 */
 	let asking = new AbortController();
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let renewing: Promise<void> | undefined;
@@ -193,8 +205,9 @@ export function keepAiLaunch(options: {
 			stopped = true;
 			clearTimeout(timer);
 			clearTimeout(deadline);
-			asking.abort();
-			await renewing;
+			// A renewal answered from now on ends its launch rather than holding it, and one answered
+			// before is held already; nothing here waits for it.
+			setTimeout(() => asking.abort(), AI_END_MS).unref?.();
 			for (let [launch, at] of retiring) {
 				clearTimeout(at);
 				void end(launch);

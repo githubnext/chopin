@@ -62,7 +62,8 @@ export type GitHubToken = {
 	secrets(): string[];
 	/**
 	 * Stops renewing and deletes the file and gh's configuration. With `revoke`, every token handed
-	 * out that hasn't expired, and one a renewal on its way brings back after, is revoked meanwhile.
+	 * out that hasn't expired, and one a renewal on its way brings back within `REVOKE_MS` after,
+	 * which nothing waits for, is revoked meanwhile.
 	 */
 	stop(): Promise<void>;
 };
@@ -152,7 +153,10 @@ export async function githubToken(
 		...(options.run ? { run: options.run } : {}),
 		...(options.document ? { document: options.document } : {}),
 	};
-	/** Aborted by `stop`, so a renewal on its way when the run ends mints nothing anyone keeps. */
+	/**
+	 * Aborted `REVOKE_MS` after `stop`: a renewal on its way when the run ends may already have had
+	 * Chopin mint a token, so its answer is waited for that long and the token in it revoked.
+	 */
 	let asking = new AbortController();
 	let ask = async () => {
 		try {
@@ -214,7 +218,6 @@ export async function githubToken(
 		}, Math.min(Math.max(expiresAt - Date.now(), 0), 2 ** 31 - 1));
 		expiry.unref?.();
 	};
-	let renewing: Promise<void> | undefined;
 	let stopped = false;
 	let failures = 0;
 	let retryMs = options.retryMs ?? RETRY_MS;
@@ -249,7 +252,7 @@ export async function githubToken(
 		let wait = delay
 			?? renewalDelay(left - Math.min(options.renewBeforeMs ?? RENEW_BEFORE_MS, left / 2), floor);
 		timer = setTimeout(
-			() => renewing = renew(expiresAt),
+			() => void renew(expiresAt),
 			Math.min(Math.max(wait, 0), 2 ** 31 - 1),
 		);
 		timer.unref?.();
@@ -308,9 +311,9 @@ export async function githubToken(
 			stopped = true;
 			clearTimeout(timer);
 			clearTimeout(expiry);
-			asking.abort();
-			// A renewal still writing the file finishes before it goes.
-			await renewing;
+			// A renewal answered from now on revokes its token rather than writing it, and one that
+			// already wrote it has its write queued before the removal; nothing here waits for it.
+			setTimeout(() => asking.abort(), REVOKE_MS).unref?.();
 			await remove();
 			for (let { token, expiresAt } of handed) {
 				if (Date.now() < expiresAt) void revoking(token, expiresAt);

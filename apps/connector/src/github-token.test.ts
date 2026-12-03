@@ -13,6 +13,7 @@ import {
 } from "./github-token";
 import { githubExpired, githubRefusal, githubWithdrawn } from "./told-chopin";
 import { BOT, STARTER } from "./testing/github-grant";
+import { ended } from "./testing/ended";
 
 const MACHINE = `chopin_m_${"M".repeat(43)}`;
 
@@ -468,47 +469,97 @@ test("a renewal that lands as the token expires is never taken away by that expi
 	}
 });
 
-test("a build's tokens still valid when it ends are revoked at GitHub, tried again until GitHub answers, without holding up its end", async () => {
-	let first = `ghs_${"M".repeat(36)}`;
-	let second = `ghs_${"N".repeat(36)}`;
-	let server = chopin([issued(first, Date.now() + 1200), issued(second)]);
-	let folder = await mkdtemp(join(tmpdir(), "chopin-github-revoke-"));
-	let revoked: string[] = [];
-	let attempts = 0;
-	try {
-		let github = await githubToken({
-			url: server.url,
-			machine: MACHINE,
-			repository: "org/repo",
-			purpose: "run",
-			run: "run-1",
-			folder,
-			renewBeforeMs: 1000,
-			keepTrying: true,
-			retryMs: 20,
-			revoke: async token => {
-				// GitHub is out of reach at first, and slow to say so.
-				if (++attempts <= 2) {
-					await Bun.sleep(50);
-					throw new Error("fetch failed");
-				}
-				revoked.push(token);
-			},
-		});
-		let current = () => readFile(github.file, "utf8").then(text => text.trim(), () => "");
-		for (let i = 0; i < 100 && await current() !== second; i++) await Bun.sleep(10);
-		expect(await current()).toBe(second);
-		// Nothing is revoked while the build runs: the token a renewal replaced lapses on its own.
-		expect(attempts).toBe(0);
-		await github.stop();
-		expect(revoked).toEqual([]);
-		for (let i = 0; i < 100 && revoked.length < 2; i++) await Bun.sleep(10);
-		expect(revoked.sort()).toEqual([first, second].sort());
-	} finally {
-		server.stop();
-		await rm(folder, { recursive: true, force: true });
-	}
-});
+test(
+	"a build's tokens still valid when it ends are revoked at GitHub, tried again until GitHub answers, without holding up its end",
+	async () => {
+		let first = `ghs_${"M".repeat(36)}`;
+		let second = `ghs_${"N".repeat(36)}`;
+		let server = chopin([issued(first, Date.now() + 1200), issued(second)]);
+		let folder = await mkdtemp(join(tmpdir(), "chopin-github-revoke-"));
+		let revocation = ended("GitHub tokens weren't revoked");
+		let attempts = 0;
+		try {
+			let github = await githubToken({
+				url: server.url,
+				machine: MACHINE,
+				repository: "org/repo",
+				purpose: "run",
+				run: "run-1",
+				folder,
+				renewBeforeMs: 1000,
+				keepTrying: true,
+				retryMs: 20,
+				revoke: async token => {
+					// GitHub is out of reach at first, and slow to say so.
+					if (++attempts <= 2) {
+						await Bun.sleep(50);
+						throw new Error("fetch failed");
+					}
+					revocation.add(token);
+				},
+			});
+			let current = () => readFile(github.file, "utf8").then(text => text.trim(), () => "");
+			for (let i = 0; i < 100 && await current() !== second; i++) await Bun.sleep(10);
+			expect(await current()).toBe(second);
+			// Nothing is revoked while the build runs: the token a renewal replaced lapses on its own.
+			expect(attempts).toBe(0);
+			await github.stop();
+			expect(revocation.values).toEqual([]);
+			await revocation.of([first, second]);
+			expect(revocation.values.sort()).toEqual([first, second].sort());
+		} finally {
+			server.stop();
+			await rm(folder, { recursive: true, force: true });
+		}
+	},
+	30_000,
+);
+
+test(
+	"a renewal on its way when a build ends is revoked once Chopin answers it, and the end doesn't wait for it",
+	async () => {
+		let first = `ghs_${"P".repeat(36)}`;
+		let second = `ghs_${"Q".repeat(36)}`;
+		let asked = Promise.withResolvers<void>();
+		let answer = Promise.withResolvers<void>();
+		// Chopin mints the renewal's token at once, and is slow to send it.
+		let server = chopin([issued(first, Date.now() + 1000), async () => {
+			asked.resolve();
+			await answer.promise;
+			return issued(second)();
+		}]);
+		let folder = await mkdtemp(join(tmpdir(), "chopin-github-renewing-"));
+		let revocation = ended("GitHub tokens weren't revoked");
+		try {
+			let github = await githubToken({
+				url: server.url,
+				machine: MACHINE,
+				repository: "org/repo",
+				purpose: "run",
+				run: "run-1",
+				folder,
+				renewBeforeMs: 1000,
+				keepTrying: true,
+				retryMs: 20,
+				revoke: async token => revocation.add(token),
+			});
+			await asked.promise;
+			let ended = await Promise.race([
+				github.stop().then(() => "stopped"),
+				Bun.sleep(2000).then(() => "waiting"),
+			]);
+			expect(ended).toBe("stopped");
+			await revocation.of([first]);
+			answer.resolve();
+			await revocation.of([second]);
+		} finally {
+			answer.resolve();
+			server.stop();
+			await rm(folder, { recursive: true, force: true });
+		}
+	},
+	30_000,
+);
 
 test("a build's token whose renewal can't be written is still taken away the moment it expires", async () => {
 	let expires = Date.now() + 1000;
