@@ -56,6 +56,13 @@ export function allowedResource(id: string): boolean {
 	return RESOURCE_GROUP.test(id) || SCALE_SET.test(id);
 }
 
+/** The virtual machine `id` names, lower-cased, with its name; undefined if it names none. */
+export function virtualMachine(id: string): { resourceId: string; name: string } | undefined {
+	let resourceId = id.toLowerCase();
+	let name = VIRTUAL_MACHINE.exec(resourceId)?.[1];
+	return name ? { resourceId, name } : undefined;
+}
+
 type Fetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 /**
@@ -190,9 +197,9 @@ export async function attestedMachine(
 		invalid("principal");
 	}
 	let named = typeof claims!.xms_az_rid === "string" ? claims!.xms_az_rid : claims!.xms_mirid;
-	let resourceId = typeof named === "string" ? named.toLowerCase() : "";
-	let name = VIRTUAL_MACHINE.exec(resourceId)?.[1];
-	if (!name) throw new AttestationRefused("attestation-not-a-vm", "not a virtual machine");
+	let vm = typeof named === "string" ? virtualMachine(named) : undefined;
+	if (!vm) throw new AttestationRefused("attestation-not-a-vm", "not a virtual machine");
+	let { resourceId, name } = vm;
 	let allowed = config.resources.some(entry => {
 		if (RESOURCE_GROUP.test(entry)) {
 			return resourceId.startsWith(`${entry}/providers/microsoft.compute/virtualmachines/`);
