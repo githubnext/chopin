@@ -382,7 +382,7 @@ describe("one build of an image at a time", () => {
 			let { builder, builds } = fakeBuilder({ "npm install -g agent": ["agent"] });
 			await ensureImages(new Map([["agent", AGENT]]), options(base, builder));
 			expect(builds).toHaveLength(1);
-			let names = await readdir(join(base, "images"));
+			let names = (await readdir(join(base, "images"))).filter(name => name !== "leases");
 			expect(names).toHaveLength(2);
 			expect(names).toContain(`${key}.json`);
 			expect(names.find(name => name.endsWith(".erofs"))).toStartWith(`${key}.`);
@@ -556,6 +556,12 @@ describe("one build of an image at a time", () => {
 				{ held: true },
 			);
 			let recipes = new Map([["agent", AGENT]]);
+			// Another chopin, from before chopins said which images they use.
+			let store = await imageStore(recipes, { ...options(await alias(base), builder), probe: now });
+			let leases = join(base, "images", "leases");
+			for (let name of await readdir(leases).catch(() => [])) {
+				if (name.endsWith(".json")) await rm(join(leases, name));
+			}
 			// Pruning finds the dead chopin's lock and stops there a moment.
 			let pruning = pruneImages(base, [], async pid => {
 				if (pid === other) {
@@ -565,8 +571,8 @@ describe("one build of an image at a time", () => {
 				return now(pid);
 			});
 			await looked.promise;
-			// Meanwhile another chopin takes it over and builds.
-			let first = ensureImages(recipes, { ...options(await alias(base), builder), probe: now });
+			// Meanwhile the other chopin takes it over and builds.
+			let first = store.ready();
 			await started;
 			carryOn.resolve();
 			await pruning;
@@ -588,7 +594,12 @@ describe("one build of an image at a time", () => {
 		await writeFile(join(images, guardOf("e5", left)), JSON.stringify({ pid: running() }));
 		await writeFile(join(images, "e5.json"), "{}");
 		await pruneImages(base, []);
-		expect((await readdir(images)).sort()).toEqual(["e5.json", "e5.lock", guardOf("e5", left)]);
+		expect((await readdir(images)).sort()).toEqual([
+			"e5.json",
+			"e5.lock",
+			guardOf("e5", left),
+			"leases",
+		]);
 	});
 
 	test("pruning keeps the file of a chopin waiting for a key's lock, however long it waited", async () => {
@@ -601,7 +612,60 @@ describe("one build of an image at a time", () => {
 		await utimes(join(images, waiting), long, long);
 		await writeFile(join(images, "f6.json"), "{}");
 		await pruneImages(base, []);
-		expect(await readdir(images)).toEqual([waiting]);
+		expect((await readdir(images)).sort()).toEqual([waiting, "leases"]);
+	});
+
+	test("a chopin leases the images it uses as it opens them, and pruning keeps what a live chopin leases", async () => {
+		let base = await state();
+		let images = join(base, "images");
+		let { builder } = fakeBuilder({
+			"npm install -g agent": ["agent"],
+			"npm install -g other": ["other"],
+		});
+		// Two chopins on one state directory, each running an agent of its own.
+		let mine = await imageStore(new Map([["agent", AGENT]]), options(base, builder));
+		await mine.ready();
+		let other: ImageRecipe = {
+			name: "other",
+			install: ["npm install -g other"],
+			programs: ["other"],
+		};
+		let theirs = await imageStore(
+			new Map([["other", other]]),
+			options(await alias(base), builder),
+		);
+		await theirs.ready();
+		let leased = await readdir(join(images, "leases"));
+		expect(leased.filter(name => name.endsWith(".json"))).toHaveLength(2);
+		let before = (await readdir(images)).filter(name => !name.startsWith("leases")).sort();
+		await pruneImages(base, mine.keys());
+		expect((await readdir(images)).filter(name => !name.startsWith("leases")).sort()).toEqual(
+			before,
+		);
+	});
+
+	test("pruning keeps what a chopin still running leases, and forgets the leases of those gone", async () => {
+		let base = await state();
+		let images = join(base, "images");
+		await mkdir(join(images, "leases"), { recursive: true });
+		for (let name of ["g7.erofs", "g7.json", "h8.erofs", "h8.json"]) {
+			await writeFile(join(images, name), "{}");
+		}
+		let live = `${running()}-aaaa.json`;
+		let gone = `${exited()}-bbbb.json`;
+		await writeFile(
+			join(images, "leases", live),
+			JSON.stringify({ pid: Number.parseInt(live), keys: ["g7"] }),
+		);
+		await writeFile(
+			join(images, "leases", gone),
+			JSON.stringify({ pid: Number.parseInt(gone), keys: ["h8"] }),
+		);
+		await pruneImages(base, []);
+		expect((await readdir(images)).sort()).toEqual(["g7.erofs", "g7.json", "leases"]);
+		expect((await readdir(join(images, "leases"))).filter(name => name.endsWith(".json"))).toEqual([
+			live,
+		]);
 	});
 
 	test.skipIf(process.platform === "win32")(
@@ -627,7 +691,7 @@ describe("one build of an image at a time", () => {
 			await writeFile(join(images, "d4.lock"), JSON.stringify({ pid: exited() }));
 			await pruneImages(base, ["a1"]);
 			expect((await readdir(images)).sort()).toEqual(
-				["a1.erofs", "a1.json", "b2.building-1234", "b2.lock", "cache"],
+				["a1.erofs", "a1.json", "b2.building-1234", "b2.lock", "cache", "leases"],
 			);
 		},
 	);
