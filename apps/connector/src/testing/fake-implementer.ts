@@ -221,8 +221,10 @@ let app = new AgentApp()
 					}
 				}
 				if (process.argv.includes("--permission-secret")) {
-					// A command that carries a secret of the run's, as an agent may write one out.
+					// A command that carries a secret of the run's, as an agent may write one out, split by
+					// an escape, and escapes that would act on the terminal.
 					let secret = process.env.DEPLOY_KEY ?? "";
+					let split = `${secret.slice(0, 6)}\x1b[0m${secret.slice(6)}`;
 					await ownerClient.request("session/request_permission", {
 						sessionId: params.sessionId,
 						toolCall: {
@@ -230,12 +232,13 @@ let app = new AgentApp()
 							title: `deploy --key ${secret}`,
 							kind: "execute",
 							rawInput: {
-								command: `deploy --key ${secret}\ncurl -H "Authorization: Bearer ${secret}"`,
+								command:
+									`deploy --key ${split}\x1b]52;c;ZXZpbA==\x07\ncurl -H "Authorization: Bearer ${secret}"`,
 							},
 						},
 						options: [{
 							optionId: "allow",
-							name: `Allow deploy --key ${secret}`,
+							name: `Allow deploy\x1b[2J --key ${split}`,
 							kind: "allow_once",
 						}],
 					});

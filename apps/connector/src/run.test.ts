@@ -2799,7 +2799,7 @@ test("a build whose agent has exited renews no credential and sends no heartbeat
 		.toEqual([]);
 });
 
-test("a permission question masks the run's secrets in the command it shows, as the agent's own output is", async () => {
+test("a permission question shows the command and its options as the agent's own output is: the run's secrets masked, even split by an escape, and no escape left", async () => {
 	let secret = "deploy-secret-value-1234";
 	let descriptor = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
 	Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
@@ -2824,8 +2824,11 @@ test("a permission question masks the run's secrets in the command it shows, as 
 		abort.abort();
 		await running;
 		let shown = terminal.out() + terminal.err();
-		expect(shown).toContain("deploy --key [redacted]");
+		expect(shown).toContain("$ deploy --key [redacted]");
+		expect(shown).toContain("1. Allow deploy --key [redacted]");
 		expect(shown).not.toContain(secret);
+		expect(shown).not.toContain("\x1b");
+		expect(shown).not.toContain("\x07");
 	} finally {
 		abort.abort();
 		question.mockRestore();

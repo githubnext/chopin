@@ -716,8 +716,8 @@ export function plannerSpares(options: {
 			await removeSlot(slotPath);
 			await releaseDisk();
 			dim(
-				`… Couldn't start a spare Planner for ${entry.repository} (${
-					error instanceof Error ? error.message : String(error)
+				`… Couldn't start a spare Planner for ${shownText(entry.repository)} (${
+					errorLine(error)
 				}).`,
 			);
 			later(entry, lane, backoff(lane.attempt++));
@@ -774,7 +774,11 @@ export function plannerSpares(options: {
 					lane.spare = undefined;
 					lane.ready = false;
 					if (stopped) return;
-					dim(`… The spare Planner for ${entry.repository} exited (${how}); starting another.`);
+					dim(
+						`… The spare Planner for ${shownText(entry.repository)} exited (${
+							shownText(how)
+						}); starting another.`,
+					);
 					background("let go of a spare Planner", track(spare.discard()));
 					later(entry, lane, backoff(lane.attempt++));
 				}),
