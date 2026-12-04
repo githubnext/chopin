@@ -13,7 +13,7 @@ Run `chopin connect` in a terminal to try a machine out, or install the backgrou
 | `chopin connect`   | Runs in the foreground and stops when you close the terminal or SSH session.                                                                                         | Trying a machine out        |
 | Background service | Runs in the background and restarts after reboots. Closing SSH does not stop it. On Linux it keeps running after logout; on Windows it runs while you are signed in. | Pool machines and their VMs |
 
-`chopin service install` copies settings from your last `chopin connect`. Passing `--install-service` to `chopin connect` connects once and installs the service automatically. See [Keep it running](#keep-it-running) for OS details.
+Passing `--install-service` to `chopin connect` connects once and installs the service with those settings. See [Keep it running](#keep-it-running) for OS details.
 
 ## Add a machine
 
@@ -60,7 +60,7 @@ CHOPIN_URL=https://your-chopin-instance.example CHOPIN_POOL_KEY=chopin_pk_… \
 
 Once connected, `chopin` saves `CHOPIN_URL` so later commands reuse it automatically (defaulting to `https://chopin.githubnext.com` if unset). The key pairs the machine once and is never saved; later connects use the machine token it was given (see [Run a pool machine](#run-a-pool-machine)).
 
-Pairing lasts until the machine is [disconnected](#disconnect) and survives server restarts and deploys. Running builds also survive server restarts because the connector keeps the agent running and reattaches its heartbeat when Chopin returns (see [Trouble connecting](local-experiments.md#trouble-connecting)).
+Pairing lasts until an operator revokes or retires the machine (see [Update](#update)) and survives server restarts and deploys. Running builds also survive server restarts because the connector keeps the agent running and reattaches its heartbeat when Chopin returns (see [Trouble connecting](local-experiments.md#trouble-connecting)).
 
 Once connected, you see:
 
@@ -125,33 +125,19 @@ Changes inside `--install-from` trigger an automatic rebuild. Keep the folder on
 
 ## Keep it running
 
-`chopin service install` runs your connection in the background and restarts it after reboots, using a saved copy of your last `chopin connect` settings.
-
-Fastest one-command setup:
+`chopin connect --install-service` connects once, then runs that connection in the background and restarts it after reboots, using a saved copy of its settings:
 
 ```sh
-chopin connect --install-service --agent copilot
+chopin connect --install-service --capability size:8 --agent atomic
 ```
 
-Or install in two steps:
-
-1. Run `chopin connect`, wait for `✓ Connected.`, then press `Ctrl-C`.
-2. Run `chopin service install`.
-
-Before installing the service, `chopin` builds any missing tools and runs a 10-second startup check against the agent inside its isolated session (pass `--skip-check` if a custom agent requires a terminal).
-
-To change service settings later, run `chopin connect` with the new options (which saves them without starting a second connection), then re-run `chopin service install`:
-
-```sh
-chopin connect --capability size:8 --agent atomic
-chopin service install
-```
+Before installing the service, `chopin` builds any missing tools and runs a 30-second startup check against the agent inside its isolated session. A pool machine connects once, as it first boots; to change what its service runs, make its image again.
 
 OS service behavior:
 
 - **Linux:** Installs a delegated `systemd` user service and enables user lingering so it runs after logout. Never run `chopin` with `sudo`; if lingering requires an admin, `chopin` prints the `sudo loginctl enable-linger` command.
 - **Windows:** Installs a Task Scheduler task that runs while you are signed in (required for Windows isolation sessions; see [The Windows task runs in your sign-in](chopin-cli-reference.md#the-windows-task-runs-in-your-sign-in)).
-- **macOS:** Cannot run Chopin jobs (`chopin service uninstall` can still remove an older LaunchAgent).
+- **macOS:** Cannot run Chopin jobs.
 
 ## Check on it
 
@@ -239,19 +225,19 @@ Every machine `chopin` runs is a pool machine, owned by your Chopin server rathe
 CHOPIN_POOL_KEY=chopin_pk_… chopin connect --capability size:8 --agent atomic --install-service
 ```
 
-`--pool`, which every connect and pair is, is still accepted and changes nothing.
+`--pool`, which every connect is, is still accepted and changes nothing.
 
-- **Pairing key:** `chopin` reads `CHOPIN_POOL_KEY` only from the environment (never command-line flags), sends it once with the machine's label (hostname or `--name`), and never saves it. Reconnects use the saved machine token. `chopin pair` pairs without connecting.
+- **Pairing key:** `chopin` reads `CHOPIN_POOL_KEY` only from the environment (never command-line flags), sends it once with the machine's label (hostname or `--name`), and never saves it. Reconnects use the saved machine token.
 - **Azure VM identity (`--attest`):** On an Azure VM with a user-assigned managed identity, `--attest <audience>` pairs using that identity's token for the server's configured audience, Azure Resource Manager's (fetched directly from the VM's instance metadata service without a proxy, sent once, and never stored). `--attest-client-id <client ID>` names the identity, for a VM with more than one. Chopin names the machine after the VM. Only that initial connect pairs it: a pool machine Chopin revoked or retired stops and stays stopped (including the service) and never re-pairs itself; a VM's first boot or an operator's key pairs it. Pass either `--attest` or `CHOPIN_POOL_KEY`, never both.
 - **Every launch is a guest launch:** Every launch runs isolated (see [What a launch gets on a pool machine](#what-a-launch-gets-on-a-pool-machine)), regardless of Chopin's response: private folder, clone made with its own token, and nothing kept afterward.
 - **Nothing of anyone's own:** a machine takes no checkout and shares no folder of its own with launches, and has no session database login of its own (each launch uses its own login to its repository's database). Operator `--env` values apply to every launch, so never store secrets in `--env`.
 - **Its size:** a pool machine names the pool size it was made for with exactly one `--capability size:<cores>` (such as `size:8`), and refuses to start without one, before it asks Chopin anything.
-- **On Linux, MXC sandboxes:** a Linux pool machine runs each launch in an MXC sandbox of its own, and needs no hardware virtualization. It runs on x86_64 only. Its image needs bubblewrap, slirp4netns, uidmap and two AppArmor profiles; a machine that finds them missing starts nothing, and `chopin pair` pairs nothing (see [Agents in Linux MXC sandboxes](sessions/linux.md)).
+- **On Linux, MXC sandboxes:** a Linux pool machine runs each launch in an MXC sandbox of its own, and needs no hardware virtualization. It runs on x86_64 only. Its image needs bubblewrap, slirp4netns, uidmap and two AppArmor profiles; a machine that finds them missing starts nothing and pairs nothing (see [Agents in Linux MXC sandboxes](sessions/linux.md)).
 - **Images:** `chopin connect --prepare <settings>` stages a pool machine's image: MXC, the start check, the agents' tools and the settings, with nothing paired. Its boot, `chopin connect --attest <audience> --name <name> --install-service --capability size:<cores>`, runs on them with the size it was made for added, and installs nothing (see [Preparing a pool machine's image](sessions/linux.md#preparing-a-pool-machines-image), and [on Windows](sessions/windows.md#pool-machines)).
 - **Capabilities:** Pass repeatable `--capability <label>` flags (such as `--capability tool:verus`) to advertise what the machine provides. `chopin` adds its OS and architecture (`os:linux`, `arch:x64`) automatically and sends all capabilities on every request. Chopin places a document's work only on machines that cover its needs.
 - **Updates:** A pool machine's `chopin` never updates itself: a machine of a new image takes its place (see [Update](#update)).
 
-`chopin status` displays `A pool machine` under its connector, and `chopin status --json` includes `pool`, `draining`, and `capabilities`.
+`chopin status` displays `A pool machine` under its connector, and `chopin status --json` includes `pool` and `capabilities`.
 
 ## Where things live on this machine
 
@@ -273,7 +259,7 @@ Windows keeps its launch, Planner, and tools folders under `C:\ProgramData\chopi
 `chopin` always isolates every coding agent and Planner:
 
 - **Linux:** Runs each launch in its own [MXC sandbox](sessions/linux.md). A mistaken or malicious prompt can touch only what that sandbox was given; the machine's home folder, `chopin`'s state, and other launches' folders are absent from it.
-- **Windows:** Runs each launch in its own [Windows isolation session](sessions/windows.md) with its own temporary account, desktop, and network compartment. `chopin` seals its launch, Planner, and tools folders under `C:\ProgramData\chopin-<id>`, while Windows' default profile ACL protects your user profile and `chopin`'s state folder (while under `%USERPROFILE%`). Other folders follow standard Windows ACLs, so keep checkouts and any custom `--base-dir` or `CHOPIN_HOME` inside `%USERPROFILE%` (see [Known limits](sessions/windows.md#known-limits)).
+- **Windows:** Runs each launch in its own [Windows isolation session](sessions/windows.md) with its own temporary account, desktop, and network compartment. `chopin` seals its launch, Planner, and tools folders under `C:\ProgramData\chopin-<id>`, while Windows' default profile ACL protects your user profile and `chopin`'s state folder (while under `%USERPROFILE%`). Other folders follow standard Windows ACLs, so keep any custom `CHOPIN_HOME` inside `%USERPROFILE%` (see [Known limits](sessions/windows.md#known-limits)).
 
 See [Isolated agent sessions](sessions/README.md) for a side-by-side Linux-vs-Windows comparison.
 
@@ -303,7 +289,7 @@ On first connect, `chopin` installs the pinned MXC and builds each agent's read-
 
 General upload/paste sites (`storage.googleapis.com`, Azure Blob, Amazon S3, gists, paste sites) are blocked by default to reduce data-exfiltration risk. When the proxy blocks a host, `chopin` logs which host was blocked and how to allow it.
 
-Add custom hosts when connecting (then re-run `chopin service install` if using the service):
+Add custom hosts when connecting, or when preparing a pool machine's image:
 
 ```sh
 chopin connect --capability size:8 --agent atomic \
@@ -378,7 +364,7 @@ Planner storage is removed when Chopin moves the idle Planner to another machine
 ### What each system needs
 
 - **Linux (x86_64):** An image with `bubblewrap`, `slirp4netns`, `uidmap`, and MXC's two AppArmor profiles, installed as root. No hardware virtualization is needed. See [What a pool machine's image needs](sessions/linux.md#what-a-pool-machines-image-needs).
-- **Windows (x64 or Arm64):** Windows 11 26H2 (build 26300.9550) or later. An administrator runs `chopin windows setup --for <local user>` once, from an elevated shell or as `SYSTEM`, for the non-admin local user `chopin` runs as, to install the session helper and enable the Host Networking Service (where Windows lacks it) and the Projected File System. When Windows must restart to finish, setup says so and exits `3010`; restart, then run it again. Add `--block-ntlm` to prevent launches from writing to NTLM file shares (`chopin windows allow-ntlm` restores the setting). Re-run setup to repair; run `chopin windows uninstall` to remove. See [Agents in Windows sessions](sessions/windows.md).
+- **Windows (x64 or Arm64):** Windows 11 26H2 (build 26300.9550) or later. An administrator runs `chopin windows setup --for <local user>` once, from an elevated shell or as `SYSTEM`, for the non-admin local user `chopin` runs as, to install the session helper, enable the Host Networking Service (where Windows lacks it) and the Projected File System, and block NTLM sign-ins to file shares, so launches can't write to them. When Windows must restart to finish, setup says so and exits `3010`; restart, then run it again. Re-run setup to repair. See [Agents in Windows sessions](sessions/windows.md).
 - **macOS and Linux on Arm:** Can install `chopin`, but cannot pair or connect to run Chopin's work.
 
 ### Things to know
@@ -419,52 +405,28 @@ If Chopin refuses a token, the job never starts and prints why (see [Refusals](g
 
 A pool machine's `chopin` never updates itself. To update the pool, make its image again with the new `chopin` release: machines of the new image take the old ones' places. When Chopin needs a newer `chopin` than a machine runs, it refuses that machine's connection and says which release to make the image with.
 
-Before a machine is retired, drain it so it doesn't cut short active work. Draining lets running builds, investigations, and Planners finish while starting nothing new; Chopin places new work elsewhere and moves idle Planners off the machine:
-
-```sh
-chopin service drain --wait 3600
-```
-
-`--wait` exits `0` once nothing runs, or `75` if the timeout (in seconds; omitted waits indefinitely) expires while draining continues. Draining lasts until the service restarts (such as via `chopin service restart`). `chopin status` shows `Draining since …` along with active work.
-
-## Disconnect
-
-```sh
-chopin unpair
-```
-
-Revokes the machine in Chopin and deletes its local token. Any running `chopin connect` stops immediately. Run `chopin service uninstall` as well to remove the background service.
+Before a machine is retired, Chopin drains it, so it doesn't cut short active work: running builds, investigations, and Planners finish while it places new work elsewhere and moves idle Planners off the machine. An operator drains and retires pool machines in Chopin (see [Pool machines](self-hosting.md#pool-machines)); a retired machine's `chopin` stops, and its VM goes.
 
 ## Commands
 
-| Command                                                     | What it does                                                                                                                                                                                                   |
-| ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `chopin connect --capability size:<cores> --agent <id>`     | Connect this machine to the pool with a built-in agent (`copilot` or `atomic`), pairing first with `CHOPIN_POOL_KEY` if needed.                                                                                |
-| `chopin connect … -- <command>`                             | Connect using a custom ACP agent command instead of `--agent`.                                                                                                                                                 |
-| `chopin connect … --name <label>`                           | Name the machine during first-time pairing.                                                                                                                                                                    |
-| `chopin connect … --attest <audience>`                      | Pair an Azure VM by its managed identity rather than a pool pairing key.                                                                                                                                       |
-| `chopin connect … --install-service`                        | Connect once, then install and start the background service with those settings.                                                                                                                               |
-| `chopin connect … --planner-command <command>`              | Let Chopin start the Planners of its documents on this machine.                                                                                                                                                |
-| `chopin connect … --install <command>`                      | Install command for a custom agent in its [sandbox](#sandbox) tools (repeatable).                                                                                                                              |
-| `chopin connect … --planner-install <command>`              | Install command for a custom Planner in its sandbox tools (repeatable).                                                                                                                                        |
-| `chopin connect … --install-from <dir>`                     | Local folder given read-only at `/install-from` during tools builds.                                                                                                                                           |
-| `chopin connect … --sandbox-host <host>`                    | Allow an extra host or `host:port` through the allow-list proxy (repeatable).                                                                                                                                  |
-| `chopin connect … --capability <label>`                     | Advertise a capability a document may need, such as `tool:verus` (repeatable).                                                                                                                                 |
-| `chopin connect … --prepare`                                | Stage a pool machine's image with the settings given, pairing nothing.                                                                                                                                         |
-| `chopin pair [--label <name>] [--attest <audience>]`        | Pair this machine into the pool using `CHOPIN_POOL_KEY` or its Azure VM identity, without connecting.                                                                                                          |
-| `chopin service drain [--wait [<seconds>]]`                 | Finish active work and accept nothing new until the service restarts (such as before retiring the machine).                                                                                                    |
-| `chopin status [--json]`                                    | Show server, pairing, connector, service, sandbox, and log path.                                                                                                                                               |
-| `chopin service install [--allow-downgrade] [--skip-check]` | Install or update the background service using your last `chopin connect` settings.                                                                                                                            |
-| `chopin service status`                                     | Print `running`, `stopped`, `restart-pending`, or `not-installed`.                                                                                                                                             |
-| `chopin service restart`                                    | Restart the background service with its current settings.                                                                                                                                                      |
-| `chopin service uninstall`                                  | Remove the background service (keeps pairing and saved settings).                                                                                                                                              |
-| `chopin unpair`                                             | Revoke this machine in Chopin and delete its saved token.                                                                                                                                                      |
-| `chopin windows setup --for <local user> [--block-ntlm]`    | Windows: install the session helper, checkout projection, `Containers-HNS` and `Client-ProjFS` for the non-admin local user `chopin` runs as, from an elevated shell (exits `3010` when Windows must restart). |
-| `chopin windows allow-ntlm [--force]`                       | Windows: restore the pre-Chopin NTLM file-share setting.                                                                                                                                                       |
-| `chopin windows smb-exception add\|remove <server> \| list` | Windows: manage file-share servers exempted from NTLM blocking.                                                                                                                                                |
-| `chopin windows uninstall`                                  | Windows: remove the session helper and checkout projection.                                                                                                                                                    |
+| Command                                                 | What it does                                                                                                                                                                                                                                            |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `chopin connect --capability size:<cores> --agent <id>` | Connect this machine to the pool with a built-in agent (`copilot` or `atomic`), pairing first with `CHOPIN_POOL_KEY` if needed.                                                                                                                         |
+| `chopin connect … -- <command>`                         | Connect using a custom ACP agent command instead of `--agent`.                                                                                                                                                                                          |
+| `chopin connect … --name <label>`                       | Name the machine during first-time pairing.                                                                                                                                                                                                             |
+| `chopin connect … --attest <audience>`                  | Pair an Azure VM by its managed identity rather than a pool pairing key.                                                                                                                                                                                |
+| `chopin connect … --install-service`                    | Connect once, then install and start the background service with those settings.                                                                                                                                                                        |
+| `chopin connect … --planner-command <command>`          | Let Chopin start the Planners of its documents on this machine.                                                                                                                                                                                         |
+| `chopin connect … --install <command>`                  | Install command for a custom agent in its [sandbox](#sandbox) tools (repeatable).                                                                                                                                                                       |
+| `chopin connect … --planner-install <command>`          | Install command for a custom Planner in its sandbox tools (repeatable).                                                                                                                                                                                 |
+| `chopin connect … --install-from <dir>`                 | Local folder given read-only at `/install-from` during tools builds.                                                                                                                                                                                    |
+| `chopin connect … --sandbox-host <host>`                | Allow an extra host or `host:port` through the allow-list proxy (repeatable).                                                                                                                                                                           |
+| `chopin connect … --capability <label>`                 | Advertise a capability a document may need, such as `tool:verus` (repeatable).                                                                                                                                                                          |
+| `chopin connect … --prepare`                            | Stage a pool machine's image with the settings given, pairing nothing.                                                                                                                                                                                  |
+| `chopin status [--json]`                                | Show server, pairing, connector, service, sandbox, and log path.                                                                                                                                                                                        |
+| `chopin windows setup --for <local user>`               | Windows: install the session helper, checkout projection, `Containers-HNS` and `Client-ProjFS` for the non-admin local user `chopin` runs as, and refuse NTLM sign-ins to file shares, from an elevated shell (exits `3010` when Windows must restart). |
 
-Every command accepts `--base-dir <dir>` (or `CHOPIN_HOME`) to choose a custom state folder (on Windows, keep it inside `%USERPROFILE%` so Windows' default profile ACL protects the machine token). Symlinks in the path resolve automatically.
+`CHOPIN_HOME` chooses a custom state folder (on Windows, keep it inside `%USERPROFILE%` so Windows' default profile ACL protects the machine token). Symlinks in the path resolve automatically.
 
 ## Troubleshooting
 
@@ -472,31 +434,30 @@ Start with `chopin status` and read the **Log** file it prints. For browser-side
 
 Quick reference by error message:
 
-| Message starts with                                           | What to do                                                                                                                                                                      |
-| ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `curl or wget is required`                                    | Install `curl` (for example `sudo apt install curl`), then rerun the command.                                                                                                   |
-| `could not download`                                          | Check your internet connection and proxy settings (`HTTPS_PROXY`), then retry.                                                                                                  |
-| `… isn't writable by you`                                     | Fix ownership (`sudo chown -R "$(id -un)" "$HOME/.local"`), then retry.                                                                                                         |
-| `… is not on your PATH`                                       | Add the printed `PATH` line to your shell profile.                                                                                                                              |
-| `… can't run Chopin's work`                                   | Read the reason it prints. A Linux pool machine runs on x86_64 with MXC; a Windows one on Windows 11 26H2 or later. macOS can't be one of Chopin's machines.                    |
-| `chopin runs … of its own and doesn't know how to install it` | Add `--install '<install command>'` (or `--planner-install` for a Planner command), then retry.                                                                                 |
-| `Can't reach Chopin at …`                                     | Check `CHOPIN_URL`, network connectivity, and any proxy, then retry.                                                                                                            |
-| `… pool pairing key in CHOPIN_POOL_KEY, which isn't set`      | Have an operator of this Chopin make a pool pairing key for this machine's label, then rerun with it in `CHOPIN_POOL_KEY`, or pair an Azure VM by its identity with `--attest`. |
-| `Chopin refused the pool pairing key`                         | The key was used, expired, or made for another label. Have an operator make a new one for this machine's label.                                                                 |
-| `… speaks connector protocol …`                               | Install the chopin release the message names on the pool machine's image, then make the image again.                                                                            |
-| `… didn't answer ACP initialize`                              | The agent failed to start inside its isolated session. Check its `--install` commands and printed error line, then retry.                                                       |
-| `Couldn't build …`                                            | The tools install command failed. Fix your `--install`, `--planner-install`, or `--install-from` folder and retry.                                                              |
-| `… has no …`                                                  | Your install command did not put the expected binary on `PATH` inside the runtime. Fix `--install` or `--planner-install` and retry.                                            |
-| `This machine is already paired with …`                       | `--name` names a machine only as it pairs; it keeps the name it paired with.                                                                                                    |
-| `This machine is no longer paired with Chopin`                | Run `chopin pair` with a new pool pairing key, then connect again.                                                                                                              |
-| `The service has to keep running after you log out`           | Have an admin run `sudo loginctl enable-linger "$(id -un)"`, then retry.                                                                                                        |
+| Message starts with                                           | What to do                                                                                                                                                                       |
+| ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `curl or wget is required`                                    | Install `curl` (for example `sudo apt install curl`), then rerun the command.                                                                                                    |
+| `could not download`                                          | Check your internet connection and proxy settings (`HTTPS_PROXY`), then retry.                                                                                                   |
+| `… isn't writable by you`                                     | Fix ownership (`sudo chown -R "$(id -un)" "$HOME/.local"`), then retry.                                                                                                          |
+| `… is not on your PATH`                                       | Add the printed `PATH` line to your shell profile.                                                                                                                               |
+| `… can't run Chopin's work`                                   | Read the reason it prints. A Linux pool machine runs on x86_64 with MXC; a Windows one on Windows 11 26H2 or later. macOS can't be one of Chopin's machines.                     |
+| `chopin runs … of its own and doesn't know how to install it` | Add `--install '<install command>'` (or `--planner-install` for a Planner command), then retry.                                                                                  |
+| `Can't reach Chopin at …`                                     | Check `CHOPIN_URL`, network connectivity, and any proxy, then retry.                                                                                                             |
+| `… pool pairing key in CHOPIN_POOL_KEY, which isn't set`      | Have an operator of this Chopin make a pool pairing key for this machine's label, then rerun with it in `CHOPIN_POOL_KEY`, or pair an Azure VM by its identity with `--attest`.  |
+| `Chopin refused the pool pairing key`                         | The key was used, expired, or made for another label. Have an operator make a new one for this machine's label.                                                                  |
+| `… speaks connector protocol …`                               | Install the chopin release the message names on the pool machine's image, then make the image again.                                                                             |
+| `… didn't answer ACP initialize`                              | The agent failed to start inside its isolated session. Check its `--install` commands and printed error line, then retry.                                                        |
+| `Couldn't build …`                                            | The tools install command failed. Fix your `--install`, `--planner-install`, or `--install-from` folder and retry.                                                               |
+| `… has no …`                                                  | Your install command did not put the expected binary on `PATH` inside the runtime. Fix `--install` or `--planner-install` and retry.                                             |
+| `This machine is already paired with …`                       | `--name` names a machine only as it pairs; it keeps the name it paired with.                                                                                                     |
+| `Chopin no longer accepts this machine`                       | It was revoked or retired, and stays stopped. A new VM from the pool's image takes its place, or an operator's new pool pairing key, in `CHOPIN_POOL_KEY`, pairs this one again. |
+| `The service has to keep running after you log out`           | Have an admin run `sudo loginctl enable-linger "$(id -un)"`, then retry.                                                                                                         |
 
 Other common messages:
 
-- **"CHOPIN_URL is …, but chopin connect saved …":** Run `chopin connect` with the new `CHOPIN_URL`, then run `chopin service install`.
-- **"Run chopin connect once first, then chopin service install.":** Run `chopin connect`, wait for `✓ Connected.`, press `Ctrl-C`, then run `chopin service install`.
-- **"This machine is not paired with …":** Pair it again with a new pool pairing key (`chopin pair`), then reconnect.
-- **"… didn't answer ACP initialize when started as the service would start it.":** Fix the agent startup error printed in the message, or pass `--skip-check` if your custom agent needs a terminal.
+- **"Run chopin connect --install-service, which installs the service once it has connected.":** The service has no saved settings to run; run `chopin connect --install-service` with the settings it should run.
+- **"The chopin service is running on this machine, on the settings it was installed with":** A pool machine is connected once, as it first boots; its service runs on, and a later `chopin connect` changes nothing.
+- **"… didn't answer ACP initialize when started as the service would start it.":** Fix the agent startup error printed in the message, then run `chopin connect --install-service` again.
 - **"chopin can't reach your systemd user manager.":** Run `chopin` inside a real login session for that user, not through `su` or `sudo -u`.
 - **"… is already locked by a running connector.":** Only one connector runs per state folder. Stop the other process, or if `chopin status` shows nothing running, delete the `.lock` file named in the error.
 

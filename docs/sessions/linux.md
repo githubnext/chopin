@@ -75,7 +75,7 @@ profile mxc-unpriv-bwrap flags=(attach_disconnected,mediate_deleted) {
 
 ## The start check
 
-As it starts, before it pairs or connects, a pool connector (and `chopin pair --pool`) asks `lxc-exec --available-backends` whether bubblewrap can hold a launch to the proxy, then starts one sandbox that tries `unshare -Ur`. It fails closed, starting nothing and saying what the image must add, if:
+As it starts, before it pairs or connects, a pool connector asks `lxc-exec --available-backends` whether bubblewrap can hold a launch to the proxy, then starts one sandbox that tries `unshare -Ur`. It fails closed, starting nothing and saying what the image must add, if:
 
 - bubblewrap can't hold a launch to the proxy;
 - a launch could make a user namespace of its own;
@@ -89,9 +89,7 @@ The connector names its state directory, and every folder it gives a launch, by 
 
 `chopin connect --pool --prepare` runs at image build, with the settings a pool connect takes (`--capability`, `--env`, `--agent`, `--install`, `--install-from` and the sandbox flags) and `CHOPIN_URL`. It installs MXC, runs the start check, builds every agent's tools and saves the settings. It records which `chopin`, which MXC program and what `--install-from` held. It pairs nothing, installs no service and asks the server nothing, and running it again changes nothing.
 
-At boot, `chopin connect --pool --attest <audience> --name <name> --install-service --capability size:<cores>` runs on the saved settings. It takes no settings of its own but `--capability`, which adds the pool size the machine was made for (one image serves every size), and it installs nothing. It refuses to start, before pairing, when it is given settings, when it isn't the `chopin` that prepared the image, when MXC or a tool is missing, or when `--install-from`'s folder changed. The service it installs (`connect --service`) and a later `chopin service install` check the same, and build nothing either.
-
-On a pool machine, `chopin service install` refuses while a `chopin` connector runs: its check would open sandboxes in the state directory where that connector's launches are. Drain and uninstall the service first (`chopin service drain --wait`, then `chopin service uninstall`), or end the foreground `chopin connect`.
+At boot, `chopin connect --pool --attest <audience> --name <name> --install-service --capability size:<cores>` runs on the saved settings. It takes no settings of its own but `--capability`, which adds the pool size the machine was made for (one image serves every size), and it installs nothing. It refuses to start, before pairing, when it is given settings, when it isn't the `chopin` that prepared the image, when MXC or a tool is missing, or when `--install-from`'s folder changed. The service it installs (`connect --service`) checks the same, and builds nothing either.
 
 ## What an MXC sandbox can't separate
 
