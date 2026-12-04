@@ -6,15 +6,18 @@ import { spareRunner } from "./runner-machine";
 
 import type { RunnerState } from "./runner-machine";
 
-describe("whether a machine holds a launch's credentials", () => {
-	let pool = (over: Partial<{ revoked: boolean; spent: boolean; leaseKey: string }> = {}) => ({
+/** A pool machine as `runnerHoldsOf` reads it: unrevoked, unspent and unleased, but where `over` says. */
+function pool(over: Partial<{ revoked: boolean; spent: boolean; leaseKey: string }> = {}) {
+	return {
 		pool: true,
 		revoked: false,
 		spent: false,
 		leaseKey: undefined as string | undefined,
 		...over,
-	});
+	};
+}
 
+describe("whether a machine holds a launch's credentials", () => {
 	it("is no for a machine Chopin doesn't know", () => {
 		expect(runnerHoldsOf(undefined, "d1", "u1")).toBe(false);
 	});
@@ -50,28 +53,49 @@ describe("whether a machine holds a launch's credentials", () => {
 	});
 });
 
-describe("whether a pool VM's runner state holds a launch", () => {
+/**
+ * The proofs of these two decisions are over each one's pure mirror; these tables tie the mirror to
+ * the code: on every case of the finite domain, each gives exactly what the proved theorem says.
+ */
+describe("the credential gate's decisions, case by case as proved", () => {
 	let key = runnerKey("d1", "u1");
-	let runner = (over: Partial<RunnerState>): RunnerState => ({
-		...spareRunner(true),
-		lease: { key, document: "d1", userId: "u1", at: 0 },
-		...over,
-	});
 
-	it("is yes on its document's runner while it is open or closing", () => {
-		expect(holds(runner({ vm: "open" }), key)).toBe(true);
-		expect(holds(runner({ vm: "closing", closeWhy: "idle" }), key)).toBe(true);
-	});
-
-	it("is no for a spare, a spent runner, or one gone, however it went", () => {
-		expect(holds(spareRunner(true), key)).toBe(false);
-		expect(holds(runner({ vm: "spent" }), key)).toBe(false);
-		for (let gone of ["lost", "revoked", "away"] as const) {
-			expect(holds(runner({ vm: "closing", closeWhy: "gone", gone }), key)).toBe(false);
+	it("holds a launch on a pool VM leased under its key, open or closing, and not gone", () => {
+		let cases = 0;
+		for (let vm of ["spare", "open", "closing", "spent"] as const) {
+			for (let gone of [undefined, "lost", "revoked", "away"] as const) {
+				for (let lease of [undefined, key, runnerKey("d2", "u1")]) {
+					let state: RunnerState = {
+						...spareRunner(true),
+						vm,
+						...gone ? { gone } : {},
+						...lease ? { lease: { key: lease, document: "d", userId: "u1", at: 0 } } : {},
+					};
+					let proved = lease === key && (vm === "open" || vm === "closing") && gone === undefined;
+					expect(holds(state, key)).toBe(proved);
+					cases++;
+				}
+			}
 		}
+		expect(cases).toBe(48);
 	});
 
-	it("is no on another document's runner", () => {
-		expect(holds(runner({ vm: "open" }), runnerKey("d2", "u1"))).toBe(false);
+	it("leaves a person's machine to its own checks, and holds on a pool one exactly while unrevoked, unspent and leased under the key", () => {
+		expect(runnerHoldsOf(undefined, "d1", "u1")).toBe(false);
+		let cases = 1;
+		for (let pool of [false, true]) {
+			for (let revoked of [false, true]) {
+				for (let spent of [false, true]) {
+					for (let leaseKey of [undefined, key, runnerKey("d2", "u1")]) {
+						for (let user of ["u1", "u2"]) {
+							let proved = !pool || (!revoked && !spent && leaseKey === key);
+							expect(runnerHoldsOf({ pool, revoked, spent, leaseKey }, "d1", user)).toBe(proved);
+							cases++;
+						}
+					}
+				}
+			}
+		}
+		expect(cases).toBe(49);
 	});
 });
