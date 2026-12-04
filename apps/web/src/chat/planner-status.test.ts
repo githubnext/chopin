@@ -105,8 +105,11 @@ test("keeps the reason exactly as the machine reported it: no trimming, no stop 
 });
 
 test("says when an offline machine was last seen, as a contact's last seen is said", () => {
-	let seen = new Date(Date.now() - 60_000).toISOString();
-	expect(plannerStatus({ state: "disconnected", login: "mona" }, "Build box", seen)).toEqual({
+	// Noon on the viewer's own clock: a minute before is the same day in any time zone, whenever the
+	// test runs.
+	let now = new Date(2026, 11, 3, 12, 0).getTime();
+	let seen = new Date(now - 60_000).toISOString();
+	expect(plannerStatus({ state: "disconnected", login: "mona" }, "Build box", seen, now)).toEqual({
 		kind: "disconnected",
 		text: `Build box is offline. Last seen ${clockTime(seen)}.`,
 		where: "Build box",
@@ -114,8 +117,8 @@ test("says when an offline machine was last seen, as a contact's last seen is sa
 		seen: clockTime(seen),
 	});
 	// Another day is said with its date, so a machine away since last week is not read as this morning.
-	let before = new Date(Date.now() - 3 * 86_400_000).toISOString();
-	let text = plannerStatus({ state: "disconnected", login: "mona" }, "Build box", before);
+	let before = new Date(now - 3 * 86_400_000).toISOString();
+	let text = plannerStatus({ state: "disconnected", login: "mona" }, "Build box", before, now);
 	expect(text).toMatchObject({
 		kind: "disconnected",
 		text: expect.stringMatching(/^Build box is offline\. Last seen .+\d.*\.$/),
@@ -123,6 +126,17 @@ test("says when an offline machine was last seen, as a contact's last seen is sa
 	expect((text as { text: string }).text).not.toBe(
 		`Build box is offline. Last seen ${clockTime(before)}.`,
 	);
+	// So is yesterday, though it was only a minute before midnight.
+	let late = new Date(2026, 11, 2, 23, 59).toISOString();
+	let justAfter = new Date(2026, 11, 3, 0, 0, 30).getTime();
+	let yesterday = plannerStatus(
+		{ state: "disconnected", login: "mona" },
+		"Build box",
+		late,
+		justAfter,
+	);
+	expect(yesterday).toMatchObject({ kind: "disconnected", seen: expect.stringMatching(/\d.*\d/) });
+	expect((yesterday as { seen: string }).seen).not.toBe(clockTime(late));
 	// Without a time, the work is still said to be kept.
 	expect(plannerStatus({ state: "disconnected", login: "mona" }, "Build box")).toEqual({
 		kind: "disconnected",

@@ -40,10 +40,10 @@ export function clockTime(iso: string): string {
 	return new Date(iso).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 }
 
-/** When a machine was last seen: the time of day today, with its date on any other day. */
-function seenAt(iso: string): string {
+/** When a machine was last seen: the time of day on `now`'s day, with its date on any other. */
+function seenAt(iso: string, now: number): string {
 	let at = new Date(iso);
-	return at.toDateString() === new Date().toDateString()
+	return at.toDateString() === new Date(now).toDateString()
 		? clockTime(iso)
 		: at.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 }
@@ -70,6 +70,7 @@ export function plannerStatus(
 	planner: Session.PlannerAttachment | undefined,
 	machine?: string | null,
 	lastSeen?: string,
+	now = Date.now(),
 ): PlannerStatus | undefined {
 	if (!planner || planner.state === "attached") return undefined;
 	if (planner.state === "none") return { kind: "none", text: NO_MACHINE };
@@ -82,7 +83,7 @@ export function plannerStatus(
 		};
 	}
 	if (planner.state === "disconnected") {
-		let seen = lastSeen ? seenAt(lastSeen) : undefined;
+		let seen = lastSeen ? seenAt(lastSeen, now) : undefined;
 		return {
 			kind: "disconnected",
 			text: `${where} is offline. ${seen ? `Last seen ${seen}.` : "Your work is kept."}`,
