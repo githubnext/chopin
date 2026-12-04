@@ -4419,14 +4419,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return now - since;
 	}
 	/**
-	 * The documents whose work waits for a new runner, in the order the line admits them (their
-	 * oldest item first): none open for them (no live runner, or a closing one), and their Planner on
+	 * The documents whose work waits for a new runner, in the order the line admits them (by their
+	 * item admission takes first, `PoolQueue.admissionOrder`): none open for them (no live runner, or a closing one), and their Planner on
 	 * no person's machine. Each with that item, its OS, and what a spare needs to take it: the
 	 * document's needs, its OS (the pool's default where it names none) and the pool's size for it.
 	 */
 	function runnerWaits() {
 		let found = new Map<string, { item: PoolItem; os: RunnerOs; needs: string[] }>();
-		for (let item of poolQueue.waiting()) {
+		for (let item of poolQueue.admissionOrder()) {
 			if (found.has(item.documentId)) continue;
 			let open = liveRunner(runnerKey(item.documentId, item.userId));
 			if (open && !closing(open) || plannerOnPersonal(item.documentId)) continue;
@@ -5007,6 +5007,24 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return phase === "waiting"
 			? { os, phase, position: runnerPosition(phase, place) }
 			: { os, phase };
+	}
+	/**
+	 * Whether a document's attached Planner is on a runner that closes, which starts nothing new
+	 * there, Planner turns included: a turn asked now waits for the document's next runner. The
+	 * runner is settled at once, so a Planner idle with its turn saved stops there now.
+	 */
+	async function runnerTurnHeld(documentId: string): Promise<boolean> {
+		await readPoolRunners();
+		let machineId = options.attachments?.()?.holding(documentId)?.machineId;
+		let runner = machineId === undefined ? undefined : poolRunners.get(machineId);
+		if (
+			machineId === undefined || !runner?.lease || runner.spent
+			|| runner.lease.document !== documentId || !closing(machineId)
+		) return false;
+		void connections.locked("pool", () => settlePool()).catch(error =>
+			console.error("chopin: could not settle a closing runner -", error)
+		);
+		return true;
 	}
 	/**
 	 * What every document waiting for a runner, or with one, may now be told of it: their places in
@@ -6098,6 +6116,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		mutationAllowed,
 		leasedRunner,
 		runnerStatus,
+		runnerTurnHeld,
 		/** A build of a document ended: the GitHub tokens of each of its runs that is over are revoked. */
 		buildEnded: (documentId: string) => void appTokens?.check(documentId),
 		route,

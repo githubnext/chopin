@@ -372,4 +372,31 @@ describe("fair share with capabilities", () => {
 			}
 		});
 	}
+
+	test("tells the order admission takes what waits in, in turn by person, as one machine after another takes it", () => {
+		let { queue } = pool({ a: { runs: 8, planners: 8 } });
+		// Ann asked twice before Bob asked once: Bob goes second, ahead of Ann's second, which, asked
+		// before either Planner, goes before them.
+		queue.enqueue(run("ann", 1));
+		queue.enqueue(run("ann", 2));
+		queue.enqueue(run("bob", 3));
+		queue.enqueue(planner("cat", 4));
+		queue.enqueue(planner("ann", 5));
+		let told = queue.admissionOrder().map(item => item.id);
+		expect(told).toEqual(["ann-1", "bob-3", "ann-2", "planner:doc-cat-4", "planner:doc-ann-5"]);
+		// What it said is what admission does, one item at a time.
+		let admitted = [];
+		for (let item = queue.admit("a"); item; item = queue.admit("a")) admitted.push(item.id);
+		expect(admitted).toEqual(told);
+		expect(queue.admissionOrder()).toEqual([]);
+	});
+
+	test("tells what a cap holds back after everything else, in the order it would go", () => {
+		let { queue } = pool({ a: { runs: 8, planners: 8 } }, { runs: 1 });
+		queue.enqueue(run("ann", 1));
+		queue.admit("a");
+		queue.enqueue(run("ann", 2));
+		queue.enqueue(run("bob", 3));
+		expect(queue.admissionOrder().map(item => item.id)).toEqual(["bob-3", "ann-2"]);
+	});
 });
