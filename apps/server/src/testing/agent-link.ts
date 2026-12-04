@@ -48,6 +48,13 @@ function machineAccount(token: string) {
 	return Object.values(ACCOUNTS).find(value => token.startsWith(`${value.login}-machine-`));
 }
 
+/** The account a browser login's token is, renewed or not. */
+function loginAccount(token: string) {
+	return Object.values(ACCOUNTS).find(value =>
+		token === loginToken(value.login) || token.startsWith(`${loginToken(value.login)}-`)
+	);
+}
+
 /** octo-org/score, or another repository of the same accounts' by its own node ID. */
 function scoreRepository(owner: string, name: string, push: boolean): Repository {
 	return {
@@ -142,13 +149,13 @@ export async function linkAuth(
 		},
 		github: {
 			async repository(token: string, owner: string, name: string): Promise<Repository> {
-				let account = ACCOUNTS[token] ?? machineAccount(token);
+				let account = ACCOUNTS[token] ?? loginAccount(token) ?? machineAccount(token);
 				if (!account) throw new GitHubError("Not Found", 404);
 				return scoreRepository(owner, name, account.push);
 			},
 			/** The App is installed on octo-org/score and may write contents and pull requests. */
 			async installedRepository(token: string, owner: string, name: string) {
-				let account = machineAccount(token);
+				let account = loginAccount(token) ?? machineAccount(token);
 				return account
 					? {
 						repository: scoreRepository(owner, name, account.push),
@@ -157,10 +164,7 @@ export async function linkAuth(
 					: undefined;
 			},
 			async repositoryAccess(token: string, owner: string, name: string) {
-				let account =
-					Object.values(ACCOUNTS).find(value =>
-						token === loginToken(value.login) || token.startsWith(`${loginToken(value.login)}-`)
-					) ?? machineAccount(token);
+				let account = loginAccount(token) ?? machineAccount(token);
 				return account ? scoreRepository(owner, name, account.push) : undefined;
 			},
 			/** The head of octo-org/score's default branch, which a machine with no checkout clones. */

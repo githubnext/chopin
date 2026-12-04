@@ -10,7 +10,7 @@ import { CONNECTOR_PROTOCOLS, registerExperimentRoutes } from "../../experiments
 import { Router } from "../../http/router";
 import {
 	attach,
-	GUEST_TOKEN,
+	LINK_PERSISTENCE,
 	linkAuth,
 	linkServer,
 	machineToken,
@@ -41,8 +41,10 @@ afterEach(async () => {
  * agent connection, and the machines' own GitHub tokens, which GitHub knows as their account's. With
  * `local`, as under AUTH_MODE=local, there is no machine key, so machines keep no GitHub tokens.
  */
-async function machineServer(options: { revalidateEveryMs?: number; local?: boolean } = {}) {
-	let linked = await linkAuth();
+async function machineServer(
+	options: { revalidateEveryMs?: number; local?: boolean; persistent?: boolean } = {},
+) {
+	let linked = await linkAuth(undefined, options.persistent ? { persistent: true } : {});
 	let { auth, storage, sessions } = linked;
 	let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
 	let machines = new Machines(storage, () => new Date(), {
@@ -233,38 +235,34 @@ describe("a paired machine's Planner", () => {
 			.toMatchObject({ status: 404, body: { error: "not-found" } });
 	});
 
-	it("attaches with no browser sign-in, and its repository tools use the machine's token", async () => {
-		let { pair, credential, channel, server, owner, auth, logins, storage } = await machineServer();
-		// The guest can push but has never signed in to Chopin in a browser.
+	it("rests on its owner's own sign-in: one who never signed in gets no Planner on their machine", async () => {
+		let { pair, credential, channel, server } = await machineServer();
+		// The guest can push but has never signed in to Chopin in a browser: no machine of theirs lends
+		// them a GitHub token of its own.
 		let guest = await pair("guest", "U_guest");
 		let { body } = await credential(guest.token, channel.id);
-		let client = await attach(server.url, channel.id, scriptedPlanner().handlers, body.token);
-		cleanups.push(() => client.detach());
-		expect(client.document).toMatchObject({ id: channel.id, repository: "octo-org/score" });
-		expect(server.attachments.attached(channel.id)).toBe(true);
-		expect(server.attachments.holder(channel.id)).toBe("guest");
-		let held = await owner(channel.id);
-		expect(held?.ownerSessionId).toBeDefined();
-		expect([...logins.values()]).not.toContain(held!.ownerSessionId);
-		let binding = await new ActiveOwnerBindings(auth as never).resolve(channel.id);
-		expect(binding?.token).toBe(machineToken("guest"));
-		binding?.release();
-		// The machine's login is not a browser sign-in: the guest's own bearer still needs one.
-		let other = await storage.channels.create({
-			id: crypto.randomUUID(),
-			repositoryId: "R_score",
-			repositoryOwner: "octo-org",
-			repositoryName: "score",
-			title: "Other document",
-			createdBy: "U_member",
-			now: new Date(),
-		});
-		let raw = await rawLink(server.url, GUEST_TOKEN);
-		raw.send({ type: "attach", version: AGENT_VERSION, document: other.id });
-		expect(await raw.next("refused")).toMatchObject({ code: "sign-in-required" });
+		await expect(rawLink(server.url, body.token)).rejects.toThrow("raw link failed");
+		expect(server.attachments.attached(channel.id)).toBe(false);
 	});
 
-	it("stays attached when its owner signs out of the browser", async () => {
+	it("is held through a login delegated from its owner's sign-in, and its repository tools use their token", async () => {
+		let { pair, credential, channel, server, owner, auth, logins } = await machineServer();
+		let member = await pair("member", "U_member");
+		let { body } = await credential(member.token, channel.id);
+		let client = await attach(server.url, channel.id, scriptedPlanner().handlers, body.token);
+		cleanups.push(() => client.detach());
+		expect(server.attachments.holder(channel.id)).toBe("member");
+		let held = await owner(channel.id);
+		expect(held?.ownerSessionId).toBeDefined();
+		// A login of its own, delegated from hers, never her browser's own.
+		expect([...logins.values()]).not.toContain(held!.ownerSessionId);
+		let binding = await new ActiveOwnerBindings(auth as never).resolve(channel.id);
+		expect(binding?.token).not.toBe(machineToken("member"));
+		expect(binding?.token).toMatch(/^member-browser-login/);
+		binding?.release();
+	});
+
+	it("ends when its owner signs out of the browser", async () => {
 		let { pair, credential, channel, server, signOut, logins } = await machineServer({
 			revalidateEveryMs: 20,
 		});
@@ -274,9 +272,10 @@ describe("a paired machine's Planner", () => {
 		raw.send({ type: "attach", version: AGENT_VERSION, document: channel.id });
 		await raw.next("attached");
 		expect(await signOut("member")).toBe(logins.get("member"));
-		await Bun.sleep(200);
-		expect(raw.messages.filter(message => message.type === "refused")).toEqual([]);
-		expect(server.attachments.attached(channel.id)).toBe(true);
+		for (let tries = 0; server.attachments.attached(channel.id) && tries < 100; tries++) {
+			await Bun.sleep(20);
+		}
+		expect(server.attachments.attached(channel.id)).toBe(false);
 		raw.socket.close();
 	});
 
@@ -448,10 +447,10 @@ describe("a paired machine's Planner", () => {
 		expect(next.attachments.holder(channel.id)).toBe("member");
 	});
 
-	it("is shown as attached through its window by the process that takes over a cut, and its backend takes it back with its credential and no browser", async () => {
-		let { pair, credential, channel, machines, storage, auth, sessions: browserSessions } =
-			await machineServer();
-		let member = await pair("guest", "U_guest");
+	it("is shown as attached through its window by the process that takes over a cut, and its backend takes it back with its credential once its owner's sign-in is back", async () => {
+		let { pair, credential, channel, machines, storage, auth, cookies, sessions: browserSessions } =
+			await machineServer({ persistent: true });
+		let member = await pair("member", "U_member");
 		let { body } = await credential(member.token, channel.id);
 		let planners = (sessions: Sessions) =>
 			new MachinePlanners({
@@ -523,16 +522,17 @@ describe("a paired machine's Planner", () => {
 		for (let link of first.links) link.restart(10_000);
 		await storage.leases.release(leaseA);
 		let [row] = await storage.plannerHolds.list();
-		expect(row).toMatchObject({ machine: "guest-laptop", login: "guest" });
+		expect(row).toMatchObject({ machine: "member-laptop", login: "member" });
 		// A machine's delegated login lasts one process, so the row names the machine and no login.
 		expect(row!.ownerSessionId).toBeUndefined();
 
-		// The next process: nothing in memory, and the machine's login ended by the startup reset.
+		// The next process: nothing in memory, the machine's login ended by the startup reset, and its
+		// owner's browser sign-in kept, as a deployment keeps it.
 		let leaseB = (await storage.leases.acquire("chopin:writer", "second", 60_000))!;
 		await storage.sessions.reset(new Date(), leaseB, 60_000);
 		expect((await storage.channels.readAgent(channel.id, new Date()))?.agent?.ownerSessionId)
 			.toBeUndefined();
-		let sessions = new Sessions(storage, false);
+		let sessions = new Sessions(storage, false, undefined, { persistence: LINK_PERSISTENCE });
 		let restartedPlanners = planners(sessions);
 		let attachments = new PlannerAttachments({ ...auth, sessions } as never, 2_000, {
 			machineMay: holdsMachineMay(auth.storage),
@@ -542,7 +542,7 @@ describe("a paired machine's Planner", () => {
 			},
 		});
 		await attachments.restore(await storage.plannerHolds.list());
-		expect(attachments.status(channel.id)).toEqual({ state: "attached", login: "guest" });
+		expect(attachments.status(channel.id)).toEqual({ state: "attached", login: "member" });
 		expect(attachments.attached(channel.id)).toBe(false);
 		let second = linkServer(
 			{ ...auth, sessions } as never,
@@ -557,6 +557,11 @@ describe("a paired machine's Planner", () => {
 		);
 		cleanups.push(second.stop);
 
+		// Its owner's browser reconnects to the new process, as it does after a deploy: their Planner
+		// rests on their sign-in.
+		await sessions.authenticate(
+			new Request(auth.config.origin, { headers: { cookie: cookies.get("member")! } }),
+		);
 		// Its backend reconnects with the credential it was issued, which the connector need not renew.
 		let backend = await rawLink(second.url, body.token, "resumable-sessions, restart-notice");
 		backend.send({ type: "attach", version: AGENT_VERSION, document: channel.id });
@@ -649,7 +654,7 @@ describe("a paired machine's Planner", () => {
 		expect(await process().redeem(expired)).toBeUndefined();
 	});
 
-	it("releases every document when a machine whose login expired, then reattached at once, is revoked", async () => {
+	it("releases every document its machine holds, reattached at once through one login, when the machine is revoked", async () => {
 		let {
 			pair,
 			credential,
@@ -659,7 +664,6 @@ describe("a paired machine's Planner", () => {
 			planners,
 			storage,
 			sessions,
-			clock,
 			owner,
 			auth,
 		} = await machineServer();
@@ -704,10 +708,6 @@ describe("a paired machine's Planner", () => {
 				.toEqual([true, true]);
 			return links;
 		}
-		await reattach();
-		// The machine's login reaches its 30-day expiry while the machine stays paired.
-		clock.skewMs = 31 * 24 * 60 * 60_000;
-		await sessions.cleanupExpired();
 		let links = await reattach();
 		let logins = [
 			(await owner(channel.id))?.ownerSessionId,
