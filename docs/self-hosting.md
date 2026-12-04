@@ -37,7 +37,7 @@ Instance admission does not grant repository access:
 | `HARNESS`     | Where the Planner runs                                           | Trust boundary                                                                                                          |
 | ------------- | ---------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
 | `copilot-sdk` | Inside the Chopin server via `@github/copilot-sdk` (default)     | Isolated: read-only GitHub/repo tools and document edits; no shell or host filesystem                                   |
-| `atomic`      | Inside the Chopin server via Atomic `0.10.29` headless SDK       | **No OS sandbox:** reads host files and loads extensions/MCP servers as the server user (`bash`/`edit`/`write` blocked) |
+| `atomic`      | Inside the Chopin server via Atomic `0.10.30` headless SDK       | **No OS sandbox:** reads host files and loads extensions/MCP servers as the server user (`bash`/`edit`/`write` blocked) |
 | `remote`      | External client or paired machine connected over `/api/v1/agent` | Client runs models and local tools; Chopin keeps documents, Decisions, and AI proxy keys                                |
 
 ### `copilot-sdk` (default)
@@ -50,7 +50,7 @@ The Copilot CLI child process gets a clean minimal environment without server to
 
 ### `atomic`
 
-`HARNESS=atomic` embeds Atomic `0.10.29` in the server process via `createAgentSession()` without spawning the `atomic` CLI or using RPC mode.
+`HARNESS=atomic` embeds Atomic `0.10.30` in the server process via `createAgentSession()` without spawning the `atomic` CLI or using RPC mode.
 
 > [!WARNING]
 > **Choosing `HARNESS=atomic` runs every Planner session as the server process's user with no OS sandbox, on hosted servers as well as local ones.** Direct writing tools (`bash`, `edit`, `write`, `kill`, `subagent`, `todo`, `intercom`) are blocked on Planner turns, even through `codemode` or project settings. However, local file reads, operator extensions (`HARNESS_EXTENSIONS`, `ATOMIC_CODING_AGENT_DIR`), operator MCP servers, and verified checkout `.atomic/settings.json` packages (`projectTrusted: true`) execute with the server user's authority. Background summary and research workers stay isolated. Use `copilot-sdk` for repository-only isolation.
@@ -393,7 +393,7 @@ Paired machines isolate every agent and Planner: on Linux inside an NVX microVM,
 
 - **Supported hosts:** x86_64 Linux (KVM or MSHV) or Windows 11 26H2 or later. macOS and Linux on Arm cannot run Chopin work.
 - **Protocol 8 enforcement:** Servers accept work only from protocol 8 connectors declaring isolated execution (`nvx` or `windows`), rejecting older connectors with `connector-update-required` (telling users to run `chopin update`). Unsupported machine problems appear on **Machines** (`machines.vm_problem`, migration 051).
-- **First-connect downloads:** Linux machines download NVX (~275 MB, SHA-256 verified), Node.js, and pinned Ubuntu packages, then build the agent EROFS image (`atomic@0.10.29` + `@bastani/atomic-acp@0.0.28` for `--agent atomic`, or `@github/copilot@1.0.114` for `--agent copilot`). Windows machines install MXC and build a read-only tools directory for the agent.
+- **First-connect downloads:** Linux machines download NVX (~275 MB, SHA-256 verified), Node.js, and pinned Ubuntu packages, then build the agent EROFS image (`atomic@0.10.30` + `@bastani/atomic-acp@0.0.29` for `--agent atomic`, or `@github/copilot@1.0.114` for `--agent copilot`). Windows machines install MXC and build a read-only tools directory for the agent.
 - **Internal hosts:** Pass `--sandbox-host <host>` to `chopin connect` to let isolated agents reach internal registries or Git mirrors (then rerun `chopin service install` for services).
 
 ### Machine resources

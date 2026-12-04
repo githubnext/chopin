@@ -163,7 +163,7 @@ Pick a built-in coding agent with `--agent`:
 | Agent                                                                                               | In its microVMs                                | Connect with      | Tested with Chopin |
 | --------------------------------------------------------------------------------------------------- | ---------------------------------------------- | ----------------- | ------------------ |
 | [GitHub Copilot CLI](https://docs.github.com/en/copilot/reference/copilot-cli-reference/acp-server) | `@github/copilot@1.0.114`                      | `--agent copilot` | Yes                |
-| [Atomic](https://github.com/bastani-inc/atomic-acp)                                                 | `atomic@0.10.29`, `@bastani/atomic-acp@0.0.28` | `--agent atomic`  | Yes                |
+| [Atomic](https://github.com/bastani-inc/atomic-acp)                                                 | `atomic@0.10.30`, `@bastani/atomic-acp@0.0.29` | `--agent atomic`  | Yes                |
 
 For any other agent that speaks the Agent Client Protocol (ACP), pass its command after `--`, such as `chopin connect -- my-agent --acp`. If you also use Atomic directly on your own machine, install it with Atomic's standalone installer (`curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | sh`, or `install.ps1` on Windows) and update it with `atomic update`.
 

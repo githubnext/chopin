@@ -7,7 +7,7 @@ Chopin runs the Planner through `@ai-sdk/harness` using one of three configured 
 | `HARNESS`     | Where the Planner runs                                           | Isolation and access                                                                                                                                |
 | ------------- | ---------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `copilot-sdk` | Inside the Chopin server via `@github/copilot-sdk` (default)     | Read-only GitHub/repo tools + Chopin doc tools; no shell, checkout, or host filesystem access                                                       |
-| `atomic`      | Inside the Chopin server via Atomic `0.10.29` headless SDK       | **Server-user host access:** reads host files and loads operator extensions/MCP servers as the server user (`bash`/`edit`/`write` blocked on turns) |
+| `atomic`      | Inside the Chopin server via Atomic `0.10.30` headless SDK       | **Server-user host access:** reads host files and loads operator extensions/MCP servers as the server user (`bash`/`edit`/`write` blocked on turns) |
 | `remote`      | External client or paired machine connected over `/api/v1/agent` | Client runs the model and local tools; Chopin keeps docs, Decisions, and AI proxy keys                                                              |
 
 > [!WARNING]
@@ -84,7 +84,7 @@ Even under `HARNESS=atomic`, background summary and research workers always run 
 
 ## Full Atomic Planner
 
-Under `HARNESS=atomic`, every Planner session runs Atomic `0.10.29` in-process **as the server process's user** (not sandboxed). Both `HARNESS_AUTH=auto` (loopback only) and `ai-gateway` are supported (see [Self-hosting](self-hosting.md#choose-and-trust-a-harness)).
+Under `HARNESS=atomic`, every Planner session runs Atomic `0.10.30` in-process **as the server process's user** (not sandboxed). Both `HARNESS_AUTH=auto` (loopback only) and `ai-gateway` are supported (see [Self-hosting](self-hosting.md#choose-and-trust-a-harness)).
 
 - **Tools:** Allows Chopin's host tools plus `read`, `find`, `search`, Atomic web tools, `ask_user_question`, `codemode`, `tell_chat_planner` (in Chat threads), and any read-only tools listed under `chopin.plannerTools` in the operator's Atomic `settings.json`. Blocks `bash`, `edit`, `write`, `kill`, `subagent`, `todo`, and `intercom` (even via `codemode` or project settings).
 - **Resource and package loading:** The operator's Atomic directory (`ATOMIC_CODING_AGENT_DIR` or `~/.atomic/agent`), `HARNESS_EXTENSIONS`, and any verified checkout's `.atomic/settings.json` (loaded with `projectTrusted: true`) supply extensions, skills, prompt templates, and packages that run as the server process's user. Background summary and research workers stay isolated and never load them.
