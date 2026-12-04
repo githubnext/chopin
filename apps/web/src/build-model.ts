@@ -1,3 +1,4 @@
+import { AGENT_TIMED_OUT } from "@chopin/protocol/agent-failure";
 import { noAiAccountRun } from "@chopin/protocol/ai-credentials";
 import { POOL_CHOICE } from "@chopin/protocol/connector";
 import { clockTime } from "@chopin/protocol/provider-wait";
@@ -126,9 +127,6 @@ function quote(raw: string): string {
  * disconnecting, its agent going quiet while the machine stayed connected, or Chopin restarting.
  * Other failures keep the phase's own words.
  */
-/** How a connector says it stopped an agent that ran past its time limit; see the connector's `timedOut`. */
-const AGENT_TIMED_OUT = /^Its agent ran for (.{1,40}), so chopin stopped it\.$/;
-
 /**
  * What a built document's card says besides its pull requests: rebuilds' commits since, pull
  * requests a person closed or merged, and an agent that was stopped after its last task. A build

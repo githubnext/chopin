@@ -6,7 +6,7 @@
  */
 
 import { AI_ACCOUNT_UNCHECKED_RUN, NO_AI_ACCOUNT_RUN } from "@chopin/protocol/ai-credentials";
-import { NO_ROOM_RUN } from "@chopin/protocol/agent-failure";
+import { agentTimedOut, NO_ROOM_RUN } from "@chopin/protocol/agent-failure";
 
 declare const TOLD: unique symbol;
 
@@ -78,14 +78,7 @@ export function outOfReach(ms: number): Told {
 
 /** The words for an agent stopped after `ms`, which Chopin shows as they are. */
 export function timedOut(ms: number): Told {
-	let minutes = Math.round(ms / 60_000);
-	let hours = minutes / 60;
-	let span = minutes < 1
-		? "less than a minute"
-		: Number.isInteger(hours)
-		? `${hours} ${hours === 1 ? "hour" : "hours"}`
-		: `${minutes} ${minutes === 1 ? "minute" : "minutes"}`;
-	return sentence(`Its agent ran for ${span}, so chopin stopped it.`);
+	return sentence(agentTimedOut(ms));
 }
 
 /** The message for a connection Chopin forgot: connecting again registers it anew. */

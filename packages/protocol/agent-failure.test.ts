@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
 import {
+	AGENT_TIMED_OUT,
+	agentTimedOut,
 	failureReason,
 	isConnectorReason,
 	isFixedReason,
@@ -239,4 +241,20 @@ test("a connector's own words for a launch with no room are a room refusal, as a
 	).toBe(true);
 	expect(ROOM_REFUSAL.test(NO_ROOM_RUN)).toBe(false);
 	expect(isConnectorReason(NO_ROOM_RUN)).toBe(true);
+});
+
+test("a run's words for an agent chopin stopped at its time limit are ones Chopin keeps, and the web reads how long it ran from them", () => {
+	for (
+		let [ms, span] of [
+			[20_000, "less than a minute"],
+			[60_000, "1 minute"],
+			[90 * 60_000, "90 minutes"],
+			[60 * 60_000, "1 hour"],
+			[4 * 60 * 60_000, "4 hours"],
+		] as const
+	) {
+		let said = agentTimedOut(ms);
+		expect(isConnectorReason(said)).toBe(true);
+		expect(AGENT_TIMED_OUT.exec(said)?.[1]).toBe(span);
+	}
 });
