@@ -1311,21 +1311,25 @@ test("a paired machine connects again after a server restart without pairing", a
 });
 
 test(
-	"a waiting connector registers again with its machine token after a server restart and runs the next work",
+	"a waiting pool machine registers again with its machine token after a server restart and runs the next work",
 	async () => {
-		// The routes' long poll asks the implementation connector first; this server has no builds.
+		// The routes' long poll asks the implementation connector first; this server has no builds. The
+		// pool takes someone's run only from what the App read for them.
 		let builds = {
 			implementations: noBuilds,
+			app: fakeApp().app,
 		};
 		let first = await setup(undefined, builds);
-		let paired = await first.pair(first.alice.cookie);
+		let paired = await first.auth.machines.pairPool("pool-linux-1");
 		let scratch = await mkdtemp(join(tmpdir(), "chopin-restart-"));
-		let root = join(scratch, "repo");
+		// Where its launches clone org/repo from, as tests reach no GitHub.
+		let repositories = join(scratch, "repositories");
+		let root = join(repositories, "org", "repo");
 		let git = (...args: string[]) => {
 			let result = Bun.spawnSync(["git", "-C", root, ...args]);
 			if (result.exitCode) throw new Error(result.stderr.toString());
 		};
-		await mkdir(root);
+		await mkdir(root, { recursive: true });
 		git("init");
 		git("config", "user.name", "Fixture");
 		git("config", "user.email", "fixture@example.test");
@@ -1348,23 +1352,35 @@ test(
 			});
 		let server = serve();
 		let url = `http://127.0.0.1:${server.port}`;
-		// The machine was paired once and its token stored, as `chopin pair` leaves it.
+		// The pool machine was paired once and its token stored, as its pool key leaves it.
 		let home = join(scratch, "home");
 		await mkdir(home);
 		await writeFile(
 			join(home, "machine.json"),
-			JSON.stringify({ servers: { [url]: { token: paired.machineToken, label: "Laptop" } } }),
+			JSON.stringify({
+				servers: { [url]: { token: paired.token, label: "pool-linux-1", pool: true } },
+			}),
 		);
 		let connector = Bun.spawn([
 			process.execPath,
 			"--no-env-file",
 			join(import.meta.dir, "../../../connector/src/testing/chopin-on-host.ts"),
 			"connect",
-			root,
+			"--pool",
+			"--name",
+			"pool-linux-1",
+			"--capability",
+			"size:8",
 			"--",
 			"false",
 		], {
-			env: { ...process.env, CHOPIN_URL: url, CHOPIN_HOME: home, NO_COLOR: "1" },
+			env: {
+				...process.env,
+				CHOPIN_URL: url,
+				CHOPIN_HOME: home,
+				CHOPIN_TEST_REPOSITORIES: repositories,
+				NO_COLOR: "1",
+			},
 			stdout: "pipe",
 			stderr: "pipe",
 		});
@@ -1385,6 +1401,8 @@ test(
 		try {
 			await until(() => output.includes("Connected."), "the connector to connect");
 			await until(() => paths.at(-1) === "/connector/mcp", "the long poll");
+			let before = first.runtime.connections.machine(paired.machine.id).map(value => value.id);
+			expect(before).toHaveLength(1);
 			// A new process: new routes, connections and credential cache over the same storage, on the
 			// same address. Stopping the old one drops the connector's long poll.
 			let restarted = await setup({ storage: first.storage, lease: first.lease }, builds);
@@ -1416,7 +1434,8 @@ test(
 			// Claimed and reported through the connection registered after the restart.
 			let claimed = await runtime.service.store.get(id);
 			expect(claimed).toMatchObject({ state: "failed", generation: 1 });
-			expect(claimed?.connectionId).not.toBe(paired.connection.id);
+			expect(claimed?.connectionId).toBeDefined();
+			expect(before).not.toContain(claimed?.connectionId);
 			expect(paths).toContain("/api/connector/connections");
 			expect(paths.filter(path => path.startsWith("/api/connector/pairings"))).toEqual([]);
 			expect(output).not.toContain("?pairing=");

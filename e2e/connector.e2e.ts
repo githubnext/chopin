@@ -1,213 +1,82 @@
-import { execFileSync, spawn } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { hostname, tmpdir } from "node:os";
+/**
+ * The connector on a pool machine: an operator pairs it with a one-time key, and the work of a person
+ * with no machine reaches it through the pool's line, on a pool of the worker's own (see `pool.ts`).
+ */
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { authenticate, content, expect, test } from "./room";
-import { ROOT } from "./servers";
-import { testChannelPath } from "./database";
-import { fixtureCheckout } from "./fixture-checkout";
 
-/** A connection serves every document in its repository, so each pairing test is its own person. */
+import { content, expect } from "./room";
+import { connectAi, poolMachine, poolTest as test } from "./pool";
+import { ROOT } from "./servers";
+
+const AGENT = ["bun", join(ROOT, "apps/connector/src/testing/fake-agent.ts")];
+
+/** Each test's own person, with no machine of their own. */
 function person() {
 	return `ana-${crypto.randomUUID().slice(0, 8)}`;
 }
 
-{
-	test("the connector executes an ACP turn and publishes through its run's MCP bridge", async ({ baseURL, join: enter, room, seed }) => {
-		await seed("# Local investigation\n\nInspect startup evidence.\n");
-		let root = await mkdtemp(join(tmpdir(), "chopin-connector-e2e-"));
-		let state = await mkdtemp(join(tmpdir(), "chopin-connector-state-"));
-		// At the head GitHub names, which the investigation, placed by the line, starts from.
-		await fixtureCheckout(root);
-		// The agent starts on the host here (see `chopin-on-host.ts`), and starts the run's bridge as
-		// its microVM would, from the connector's source.
-		let connector = spawn("bun", [
-			join(ROOT, "apps/connector/src/testing/chopin-on-host.ts"),
-			"connect",
-			".",
-			"--",
-			"bun",
-			join(ROOT, "apps/connector/src/testing/fake-agent.ts"),
-		], {
-			cwd: root,
-			env: { ...process.env, CHOPIN_URL: baseURL, CHOPIN_CONNECTOR_STATE_DIR: state },
-			stdio: ["ignore", "pipe", "pipe"],
-		});
-		let output = "";
-		let pairing = new Promise<string>((resolve, reject) => {
-			let timeout = setTimeout(
-				() => reject(new Error(`Connector did not offer pairing: ${output}`)),
-				15_000,
-			);
-			let read = (chunk: Buffer) => {
-				output += String(chunk);
-				let match = output.match(/http:\/\/[^\s]+\/machines\?pairing=[\w-]+/);
-				if (match) {
-					clearTimeout(timeout);
-					resolve(match[0]);
-				}
-			};
-			// Pairing instructions are on stdout; failures and agent output on stderr.
-			connector.stdout.on("data", read);
-			connector.stderr.on("data", read);
-			connector.once("error", reject);
-			connector.once("exit", code => {
-				clearTimeout(timeout);
-				reject(new Error(`Connector exited ${code}: ${output}`));
-			});
-		});
-		try {
-			let page = await enter(person());
-			await page.goto(await pairing);
-			let printed = () => output.match(/Check the page shows:\s+([A-Z2-9]{4}-[A-Z2-9]{4})/)?.[1];
-			await expect.poll(printed).toBeTruthy();
-			let code = printed();
-			await expect(page.getByText(code!, { exact: true })).toBeVisible();
-			await page.getByRole("button", { name: "Add machine", exact: true }).click();
-			await expect(page.getByRole("status").filter({ hasText: "Connected" }))
-				.toHaveText("Connected");
-			await page.goto(testChannelPath(room));
-			await content(page).click();
-			await page.keyboard.press("ControlOrMeta+End");
-			await page.keyboard.press("Enter");
-			await page.keyboard.type("/investigate");
-			await page.getByRole("listbox", { name: "Insert block" })
-				.getByRole("option", { name: "Investigate", exact: true })
-				.click();
-			await page.getByRole("textbox", { name: "Investigation brief", exact: true }).fill(
-				"Produce the captured startup fixture",
-			);
-			await page.getByRole("button", { name: "Propose investigation", exact: true }).click();
-			await page.getByRole("article", { name: "Investigation", exact: true })
-				.getByRole("button", { name: "Run", exact: true })
-				.click();
-			// The published result opens as a child document; repeated runs number its title.
-			await expect(page.getByRole("button", { name: /^Open Startup comparison/ }))
-				.toBeVisible({ timeout: 30_000 });
-			expect(output).toContain("› Investigating Produce the captured startup fixture");
-		} finally {
-			connector.kill("SIGINT");
-			await new Promise<void>(resolve => {
-				if (connector.exitCode !== null) return resolve();
-				let timer = setTimeout(() => {
-					connector.kill("SIGKILL");
-					resolve();
-				}, 5000);
-				connector.once("exit", () => {
-					clearTimeout(timer);
-					resolve();
-				});
-			});
-			await rm(root, { recursive: true, force: true });
-			await rm(state, { recursive: true, force: true });
-			expect(connector.exitCode, output).toBe(0);
-		}
-	});
-}
-
-/** Start `connect` for a checkout and collect its output until it exits. */
-function start(baseURL: string, root: string, state: string) {
-	let child = spawn("bun", [
-		join(ROOT, "apps/connector/src/testing/chopin-on-host.ts"),
-		"connect",
-		root,
-		"--",
-		"bun",
-		join(ROOT, "apps/connector/src/testing/fake-agent.ts"),
-	], {
-		cwd: ROOT,
-		env: { ...process.env, CHOPIN_URL: baseURL, CHOPIN_CONNECTOR_STATE_DIR: state },
-		stdio: ["ignore", "pipe", "pipe"],
-	});
-	let output = "";
-	child.stdout.on("data", chunk => output += String(chunk));
-	child.stderr.on("data", chunk => output += String(chunk));
-	let exited = new Promise<number | null>(resolve => child.once("exit", code => resolve(code)));
-	return { child, output: () => output, exited };
-}
-
-test("a paired machine reconnects without pairing, until it is disconnected in the browser", async ({ baseURL, join: enter }) => {
-	let root = await mkdtemp(join(tmpdir(), "chopin-machine-e2e-"));
-	let state = await mkdtemp(join(tmpdir(), "chopin-machine-state-"));
-	let git = (...args: string[]) => execFileSync("git", ["-C", root, ...args], { stdio: "pipe" });
-	git("init");
-	git("config", "user.name", "Fixture");
-	git("config", "user.email", "fixture@example.test");
-	git("remote", "add", "origin", "https://github.com/octo-org/score.git");
-	await writeFile(join(root, "sample.txt"), "sample");
-	git("add", ".");
-	git("commit", "-m", "fixture");
-	let first = start(baseURL!, root, state);
-	let second: ReturnType<typeof start> | undefined;
+test("a pool machine executes an ACP turn and publishes through its run's MCP bridge", async ({ baseURL, join: enter, pool, seed }) => {
+	await seed("# Local investigation\n\nInspect startup evidence.\n");
+	// The agent starts on the host here (see `chopin-on-host.ts`), and starts the run's bridge as its
+	// sandbox would, from the connector's source.
+	let machine = await poolMachine(pool, { agent: AGENT });
 	try {
-		await expect.poll(() => first.output().match(/http:\/\/[^\s]+\/machines\?pairing=[\w-]+/))
-			.toBeTruthy();
-		let handle = person();
-		let page = await enter(handle);
-		// A link at the page's former address, as connectors printed before /machines, still opens
-		// the approval, at /machines. Connect goes through the machine's own GitHub authorization and
-		// back.
-		let link = first.output().match(/http:\/\/[^\s]+\/machines\?pairing=[\w-]+/)![0];
-		await page.goto(link.replace("/machines?", "/connect?"));
-		await expect(page).toHaveURL(link);
-		await expect(
-			page.getByRole("checkbox", {
-				name: "Let Chopin build and prototype automatically on this machine",
-				exact: true,
-			}),
-		).not.toBeChecked();
-		// Whose work it runs isn't asked: every machine takes work from the one line.
-		await expect(page.getByRole("checkbox", { name: /teammates/i })).toHaveCount(0);
-		await page.getByRole("button", { name: "Add machine", exact: true }).click();
-		await expect(page.getByRole("status").filter({ hasText: "Connected" }))
-			.toHaveText("Connected");
-		await expect.poll(first.output).toContain("✓ Connected.");
-		first.child.kill("SIGINT");
-		expect(await first.exited, first.output()).toBe(0);
+		let page = await enter(person());
+		await connectAi(page, baseURL!);
+		await content(page).click();
+		await page.keyboard.press("ControlOrMeta+End");
+		await page.keyboard.press("Enter");
+		await page.keyboard.type("/investigate");
+		await page.getByRole("listbox", { name: "Insert block" })
+			.getByRole("option", { name: "Investigate", exact: true })
+			.click();
+		await page.getByRole("textbox", { name: "Investigation brief", exact: true }).fill(
+			"Produce the captured startup fixture",
+		);
+		await page.getByRole("button", { name: "Propose investigation", exact: true }).click();
+		await page.getByRole("article", { name: "Investigation", exact: true })
+			.getByRole("button", { name: "Run", exact: true })
+			.click();
+		// The published result opens as a child document; repeated runs number its title.
+		await expect(page.getByRole("button", { name: /^Open Startup comparison/ }))
+			.toBeVisible({ timeout: 30_000 });
+		// The pool machine's log names the run, never its brief: whose work it is stays off the host.
+		expect(machine.output()).toMatch(/› Investigating [\da-f-]{36}\n/);
+		expect(machine.output()).not.toContain("Produce the captured startup fixture");
+		await machine.revoke();
+	} finally {
+		await machine.remove();
+	}
+});
 
-		// Signing out of the browser does not end the machine; it reconnects without pairing.
-		await page.request.post("/auth/logout", { headers: { origin: new URL(baseURL!).origin } });
-		second = start(baseURL!, root, state);
-		await expect.poll(second.output, { timeout: 15_000 }).toContain("✓ Connected.");
-		expect(second.output()).not.toContain("?pairing=");
+test("a pool machine reconnects without its key, until the operator revokes it", async ({ baseURL, pool }) => {
+	let machine = await poolMachine(pool, { agent: AGENT });
+	try {
+		await machine.stop();
+		// Its key paired it once: it reconnects on the token it kept, and pairs with nothing.
+		await machine.start();
+		expect(machine.output()).not.toContain("?pairing=");
+		let id = await machine.machineId();
+		let listed = async () =>
+			(await (await pool.operator.request.get(`${baseURL!}/api/pool/machines`)).json() as Array<
+				{ id: string; connected: boolean; sandbox: { engine: string } | null }
+			>).find(value => value.id === id);
+		await expect.poll(async () => (await listed())?.connected).toBe(true);
+		expect((await listed())?.sandbox?.engine).toBe("mxc");
 
-		await authenticate(page, handle, baseURL!);
-		await page.goto("/machines");
-		await expect(page.getByRole("heading", { name: "Your machines", exact: true })).toHaveCount(1);
-		let machines = page.getByRole("table", { name: "Your machines" });
-		let listed = machines.getByRole("link", { name: hostname(), exact: true });
-		await expect(listed).toBeVisible();
-		await expect(machines).toContainText("Connected");
-		// Disconnecting is on the machine's page, which its row opens, and asks first, naming the
-		// machine; cancelling keeps it connected.
-		await listed.click();
-		let disconnect = page.getByRole("button", { name: "Disconnect machine…", exact: true });
-		let confirm = page.getByRole("dialog", { name: `Disconnect ${hostname()}?`, exact: true });
-		await disconnect.click();
-		await expect(confirm).toContainText(`The connector on ${hostname()} stops`);
-		await confirm.getByRole("button", { name: "Cancel", exact: true }).click();
-		await expect(confirm).toHaveCount(0);
-		await expect(page.locator(".machines-facts")).toContainText("Connected");
-		expect(second.child.exitCode).toBeNull();
-		await disconnect.click();
-		await confirm.getByRole("button", { name: "Disconnect machine", exact: true }).click();
-		await expect(page).toHaveURL(/\/machines$/);
-		await expect(machines.getByText(hostname(), { exact: true })).toHaveCount(0);
-		await expect(page.getByRole("region", { name: "Add your first machine", exact: true }))
-			.toBeVisible();
-		expect(await second.exited, second.output()).toBe(1);
-		expect(second.output()).toContain("no longer paired");
-		// The refused token is forgotten, so the next connect pairs again.
-		expect(JSON.parse(await readFile(join(state, "machine.json"), "utf8"))).toEqual({
+		// The operator revokes it: its connector stops, saying so, and forgets the refused token.
+		await machine.revoke();
+		expect(await machine.exited()).toBe(1);
+		expect(machine.output()).toContain("no longer paired");
+		expect(JSON.parse(await readFile(join(machine.state, "machine.json"), "utf8"))).toEqual({
 			servers: {},
 		});
-		for (let secret of second.output().match(/chopin_m_[\w-]+/g) ?? []) {
+		expect(await listed()).toBeUndefined();
+		for (let secret of machine.output().match(/chopin_m_[\w-]+/g) ?? []) {
 			throw new Error(`The connector printed its machine token: ${secret.slice(0, 12)}…`);
 		}
 	} finally {
-		first.child.kill("SIGKILL");
-		second?.child.kill("SIGKILL");
-		await rm(root, { recursive: true, force: true });
-		await rm(state, { recursive: true, force: true });
+		await machine.remove();
 	}
 });

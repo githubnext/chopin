@@ -3,13 +3,13 @@
  * Build plan held while the plan is a draft, the Build view's card, and the confirm dialog. The
  * plan's mark is seeded with the document, as the server keeps it.
  */
-import { execFileSync, spawn } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 
+import { FIXTURE_HEAD } from "./fixture-checkout";
 import { planAt } from "./plan-source";
-import { content, expect, roomPath, test } from "./room";
+import { connectAi, poolMachine, poolTest } from "./pool";
+import { content, expect, test } from "./room";
 import { ROOT } from "./servers";
 
 import type { Page } from "@playwright/test";
@@ -113,84 +113,6 @@ async function shoot(page: Page, name: string): Promise<void> {
 	await page.screenshot({ path: `${SHOTS}/page-${name}.png` });
 }
 
-/**
- * A machine paired through the page, whose coding agent takes a build and works on it until it is
- * stopped. A connection serves every document in its repository, so each test pairs its own person.
- */
-async function machine(baseURL: string) {
-	let root = await mkdtemp(join(tmpdir(), "chopin-plan-state-checkout-"));
-	let state = await mkdtemp(join(tmpdir(), "chopin-plan-state-connector-"));
-	let git = (...args: string[]) => execFileSync("git", ["-C", root, ...args], { stdio: "pipe" });
-	git("init", "-b", "main");
-	git("config", "user.name", "Fixture");
-	git("config", "user.email", "fixture@example.test");
-	git("remote", "add", "origin", "https://github.com/octo-org/score.git");
-	await writeFile(join(root, "sample.txt"), "committed source");
-	git("add", ".");
-	git("commit", "-m", "fixture");
-	let head = String(git("rev-parse", "HEAD")).trim();
-	let child = spawn("bun", [
-		join(ROOT, "apps/connector/src/testing/chopin-on-host.ts"),
-		"connect",
-		root,
-		"--",
-		"bun",
-		join(ROOT, "apps/connector/src/testing/fake-implementer.ts"),
-		"--hang",
-	], {
-		cwd: ROOT,
-		env: { ...process.env, CHOPIN_URL: baseURL, CHOPIN_CONNECTOR_STATE_DIR: state },
-		stdio: ["ignore", "pipe", "pipe"],
-	});
-	let output = "";
-	let pairing = new Promise<string>((resolve, reject) => {
-		let timer = setTimeout(() => reject(new Error(`Pairing timed out: ${output}`)), 15_000);
-		let read = (chunk: Buffer) => {
-			output += String(chunk);
-			let match = output.match(/http:\/\/[^\s]+\/machines\?pairing=[\w-]+/);
-			if (match) {
-				clearTimeout(timer);
-				resolve(match[0]);
-			}
-		};
-		child.stdout.on("data", read);
-		child.stderr.on("data", read);
-		child.once("error", reject);
-		child.once("exit", code => {
-			clearTimeout(timer);
-			reject(new Error(`Connector exited ${code}: ${output}`));
-		});
-	});
-	return {
-		/** The checkout's own commit, which GitHub has too. */
-		head,
-		/** Pair it as the person `page` is signed in as. */
-		async pair(page: Page) {
-			await page.goto(await pairing);
-			await page.getByRole("button", { name: "Add machine", exact: true }).click();
-			await expect(page.getByRole("status").filter({ hasText: "Connected" })).toHaveText(
-				"Connected",
-			);
-		},
-		async close() {
-			child.kill("SIGINT");
-			await new Promise<void>(resolve => {
-				if (child.exitCode !== null) return resolve();
-				let timer = setTimeout(() => {
-					child.kill("SIGKILL");
-					resolve();
-				}, 5000);
-				child.once("exit", () => {
-					clearTimeout(timer);
-					resolve();
-				});
-			});
-			await rm(root, { recursive: true, force: true });
-			await rm(state, { recursive: true, force: true });
-		},
-	};
-}
-
 async function openBuild(page: Page): Promise<void> {
 	await page.getByRole("group", { name: "Document view", exact: true })
 		.getByRole("button", { name: "Build", exact: true })
@@ -286,62 +208,69 @@ test("a member's Convert to draft holds the plan until a member marks it ready o
 	await shoot(page, "held-light");
 });
 
-test("while a build runs, Convert to draft is greyed out and says why, and comes back once it ends", async ({ seed, join: enter, room, baseURL }) => {
-	test.setTimeout(60_000);
-	await seed(SOURCE, seeded(READY));
-	let local = await machine(baseURL!);
-	try {
-		let login = `ana-${crypto.randomUUID().slice(0, 8)}`;
-		let page = await enter(login, DESKTOP);
-		await local.pair(page);
-		await page.goto(roomPath(room));
-		await planAt(baseURL!, login, room, local.head);
-		await page.getByRole("button", { name: "Build plan", exact: true }).click();
-		let snapshot = async () =>
-			(await page.request.get(`/api/channels/${room}/implementation`)).json();
-		await expect.poll(async () => (await snapshot()).build?.state, { timeout: 25_000 })
-			.toBe("running");
-		await openBuild(page);
-		let view = page.getByRole("region", { name: "Build", exact: true });
-		let card = page.getByRole("region", { name: "Plan state" });
-		let convert = card.getByRole("button", { name: "Convert to draft…" });
-		let why = "A build is running. Stop it first to convert the plan to a draft.";
-		await expect(convert).toBeVisible();
-		await expect(convert).toHaveAttribute("aria-disabled", "true");
-		await expect(convert).toHaveAccessibleDescription(why);
-		expect(Number(await convert.evaluate(element => getComputedStyle(element).opacity)))
-			.toBeLessThan(0.5);
-		await convert.hover();
-		let tooltip = page.locator("[data-icon-tooltip]");
-		await expect(tooltip).toBeVisible();
-		await expect(tooltip).toHaveText(why);
-		if (SHOTS) {
-			await mkdir(SHOTS, { recursive: true });
-			await page.screenshot({ path: `${SHOTS}/page-building-draft-disabled-light.png` });
-		}
-		// Pressing it asks nothing, and the server refuses the draft on its own too.
-		await convert.click({ force: true });
-		await expect(page.getByRole("dialog")).toHaveCount(0);
-		let refused = await page.request.post(`/api/channels/${room}/plan-state`, {
-			data: { state: "draft", revision: REVISION },
-			headers: { origin: new URL(baseURL!).origin },
+// The build runs on a pool machine (see `pool.ts`).
+poolTest(
+	"while a build runs, Convert to draft is greyed out and says why, and comes back once it ends",
+	async ({ pool, seed, join: enter, room, baseURL }) => {
+		test.setTimeout(60_000);
+		await seed(SOURCE, seeded(READY));
+		// Its coding agent takes the build and works on it until it is stopped.
+		let local = await poolMachine(pool, {
+			agent: ["bun", join(ROOT, "apps/connector/src/testing/fake-implementer.ts"), "--hang"],
 		});
-		expect(refused.status()).toBe(409);
-		expect((await refused.json()).error).toBe("building");
-		expect((await snapshot()).planState).toMatchObject({ state: "ready", seq: 3 });
+		try {
+			let login = `ana-${crypto.randomUUID().slice(0, 8)}`;
+			let page = await enter(login, DESKTOP);
+			await connectAi(page, baseURL!);
+			await planAt(baseURL!, login, room, FIXTURE_HEAD);
+			await page.getByRole("button", { name: "Build plan", exact: true }).click();
+			let snapshot = async () =>
+				(await page.request.get(`/api/channels/${room}/implementation`)).json();
+			await expect.poll(async () => (await snapshot()).build?.state, { timeout: 25_000 })
+				.toBe("running");
+			await openBuild(page);
+			let view = page.getByRole("region", { name: "Build", exact: true });
+			let card = page.getByRole("region", { name: "Plan state" });
+			let convert = card.getByRole("button", { name: "Convert to draft…" });
+			let why = "A build is running. Stop it first to convert the plan to a draft.";
+			await expect(convert).toBeVisible();
+			await expect(convert).toHaveAttribute("aria-disabled", "true");
+			await expect(convert).toHaveAccessibleDescription(why);
+			expect(Number(await convert.evaluate(element => getComputedStyle(element).opacity)))
+				.toBeLessThan(0.5);
+			await convert.hover();
+			let tooltip = page.locator("[data-icon-tooltip]");
+			await expect(tooltip).toBeVisible();
+			await expect(tooltip).toHaveText(why);
+			if (SHOTS) {
+				await mkdir(SHOTS, { recursive: true });
+				await page.screenshot({ path: `${SHOTS}/page-building-draft-disabled-light.png` });
+			}
+			// Pressing it asks nothing, and the server refuses the draft on its own too.
+			await convert.click({ force: true });
+			await expect(page.getByRole("dialog")).toHaveCount(0);
+			let refused = await page.request.post(`/api/channels/${room}/plan-state`, {
+				data: { state: "draft", revision: REVISION },
+				headers: { origin: new URL(baseURL!).origin },
+			});
+			expect(refused.status()).toBe(409);
+			expect((await refused.json()).error).toBe("building");
+			expect((await snapshot()).planState).toMatchObject({ state: "ready", seq: 3 });
 
-		await view.getByRole("button", { name: "Stop build", exact: true }).click();
-		await expect(view.getByText(`Stopped by @${login}`, { exact: true })).toBeVisible();
-		await expect(convert).not.toHaveAttribute("aria-disabled", "true");
-		await convert.click();
-		let dialog = page.getByRole("dialog", { name: "Convert the plan to a draft?" });
-		await dialog.getByRole("button", { name: "Convert to draft", exact: true }).click();
-		await expect(dialog).toBeHidden();
-		await expect(card).toContainText(`Converted to draft by @${login} at revision 14`);
-	} finally {
-		await local.close();
-	}
-});
+			await view.getByRole("button", { name: "Stop build", exact: true }).click();
+			await expect(view.getByText(`Stopped by @${login}`, { exact: true })).toBeVisible();
+			await expect(convert).not.toHaveAttribute("aria-disabled", "true");
+			await convert.click();
+			let dialog = page.getByRole("dialog", { name: "Convert the plan to a draft?" });
+			await dialog.getByRole("button", { name: "Convert to draft", exact: true }).click();
+			await expect(dialog).toBeHidden();
+			await expect(card).toContainText(`Converted to draft by @${login} at revision 14`);
+			await local.revoke();
+		} finally {
+			await local.remove();
+		}
+	},
+);
 
 test("a fan-out document lists each document's plan state beside its build", async ({ seed, join: enter }) => {
 	await seed([
