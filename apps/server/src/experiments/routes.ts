@@ -2881,11 +2881,23 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				}),
 		})
 		: undefined;
-	// What a machine's replaced token opened here ends now; elsewhere, as it is next used.
+	// What a machine's replaced token opened here ends now; elsewhere, as it is next used. Its
+	// database password, kept beside the token, may have been read with it: it is replaced too, and
+	// the machine's next ask for its login gets the new one.
 	auth.machines.onReplaced(machine => {
 		for (let connection of connections.machine(machine.id)) {
 			if (!sameToken(machine, connection.tokenHash)) connections.revoke(connection.id);
 		}
+		let stores = options.machineStores;
+		if (!stores || machine.owner.kind !== "user") return;
+		void (async () => {
+			if (await auth.storage.machineDatabases.get(machine.id)) await stores.rotate(machine);
+		})().catch((error: unknown) =>
+			console.error(
+				`chopin: could not replace the database password of machine ${machine.id} -`,
+				error instanceof Error ? error.message : "unknown error",
+			)
+		);
 	});
 	// However a machine ends (its owner or the machine itself disconnects it, Chopin revokes it as
 	// its owner is no longer admitted, or its authorization is gone), its tokens are revoked at once

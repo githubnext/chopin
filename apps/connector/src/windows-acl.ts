@@ -1,5 +1,5 @@
 import { dlopen, FFIType, ptr, read } from "bun:ffi";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
 	closeSync,
 	fsyncSync,
@@ -10,7 +10,7 @@ import {
 	writeSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, parse, resolve } from "node:path";
 
 /**
  * Folders the connector keeps on Windows, made and checked without following links: a folder is
@@ -51,6 +51,10 @@ function open() {
 		},
 		GetFileInformationByHandle: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
 		GetFileAttributesW: { args: [FFIType.ptr], returns: FFIType.u32 },
+		SetFileInformationByHandle: {
+			args: [FFIType.ptr, FFIType.i32, FFIType.ptr, FFIType.u32],
+			returns: FFIType.i32,
+		},
 		GetLastError: { args: [], returns: FFIType.u32 },
 		GetCurrentProcess: { args: [], returns: FFIType.ptr },
 		CloseHandle: { args: [FFIType.ptr], returns: FFIType.i32 },
@@ -577,37 +581,64 @@ export function checkStatePath(path: string) {
  * keeps its own entries (what chopin lends there). Answers how far others could reach it, or what
  * it holds, before (`Reach`), and tells `before` so before it changes it.
  */
-export function protectStateFolder(path: string, before?: (reach: Reach) => void): Reach {
-	let k = api();
+export function protectStateFolder(
+	path: string,
+	before?: (reach: Reach, id: string) => void,
+): Reach {
 	try {
 		mkdirSync(path, { recursive: true });
 	} catch { /* Opened below, which says what is wrong. */ }
-	let sddl = `D:P(A;OICI;FA;;;${currentUserSid()})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`;
-	return withDescriptor(sddl, descriptor => {
+	// READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES.
+	return asOwnFolder(path, 0x20000 | 0x40000 | 0x80, handle => {
+		let reached = othersReach(handle, path);
+		before?.(reached, identity(handle, path));
+		makeStateOwn(handle, path);
+		return reached;
+	});
+}
+
+/** The access of chopin's state folder: its user's, SYSTEM's and the Administrators', protected. */
+function stateSddl() {
+	return `D:P(A;OICI;FA;;;${currentUserSid()})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`;
+}
+
+/**
+ * Gives the folder `handle` opens the state folder's access (`stateSddl`): SE_FILE_OBJECT,
+ * DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, which Windows carries to what is
+ * inside.
+ */
+function makeStateOwn(handle: number, path: string) {
+	let k = api();
+	let sddl = stateSddl();
+	withDescriptor(sddl, descriptor => {
 		let present = new Int32Array(1);
 		let acl = new BigUint64Array(1);
 		let defaulted = new Int32Array(1);
 		if (!k.GetSecurityDescriptorDacl(descriptor as never, ptr(present), ptr(acl), ptr(defaulted))) {
 			throw new Error(`Couldn't make the access ${sddl} (${k.GetLastError()}).`);
 		}
-		// READ_CONTROL | WRITE_DAC; SE_FILE_OBJECT, DACL_SECURITY_INFORMATION |
-		// PROTECTED_DACL_SECURITY_INFORMATION, carried to what is inside.
-		return asOwnFolder(path, 0x20000 | 0x40000, handle => {
-			let reached = othersReach(handle, path);
-			before?.(reached);
-			let error = k.SetSecurityInfo(
-				handle as never,
-				1,
-				0x4 | 0x80000000,
-				null,
-				null,
-				Number(acl[0]) as never,
-				null,
-			);
-			if (error) throw new Error(`Couldn't make ${path} yours alone (Windows error ${error}).`);
-			return reached;
-		});
+		let error = k.SetSecurityInfo(
+			handle as never,
+			1,
+			0x4 | 0x80000000,
+			null,
+			null,
+			Number(acl[0]) as never,
+			null,
+		);
+		if (error) throw new Error(`Couldn't make ${path} yours alone (Windows error ${error}).`);
 	});
+}
+
+/** The identity of what `handle` opens on its volume: its volume's serial and its file index. */
+function identity(handle: number, path: string) {
+	let k = api();
+	// BY_HANDLE_FILE_INFORMATION: its volume's serial eighth, its file index twelfth and thirteenth.
+	let info = new Uint32Array(13);
+	if (!k.GetFileInformationByHandle(handle as never, ptr(info))) {
+		throw new Error(`Couldn't read what ${path} is (Windows error ${k.GetLastError()}).`);
+	}
+	return `${info[7]}:${info[11]}:${info[12]}`;
 }
 
 /** What is at a path in chopin's state folder (`stateEntry`). */
@@ -660,25 +691,35 @@ export function stateEntry(path: string): StateEntry | undefined {
 }
 
 /**
- * What chopin found of each state folder before it protected it (`Reach`), kept until it acted on
- * it, so a chopin that stopped in between acts on it at its next start: in a folder of its own in
- * the profile, which only its user, SYSTEM and the Administrators may change.
+ * What chopin found of a state folder before it protected it: how far others could reach it; and,
+ * where they could change it, the identity of the folder it found (`old`, see `folderId`), the name
+ * it moves that folder aside to (`aside`), where chopin never reads it, and the identity of the new
+ * folder it made in its place (`fresh`), once it did.
+ */
+export type Verdict = { reach: Reach; old?: string; aside?: string; fresh?: string };
+
+/**
+ * What chopin found of each state folder (`Verdict`), kept until it acted on it, so a chopin that
+ * stopped in between acts on it at its next start: in a folder of its own in the profile, which
+ * only its user, SYSTEM and the Administrators may change. Old folders moved aside go there too,
+ * when they are on its volume.
  */
 export const stateVerdicts = {
-	recall(path: string): Reach {
+	recall(path: string): Verdict {
 		let kept: string;
 		try {
 			kept = readFileSync(verdictFile(path), "utf8");
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return "none";
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return { reach: "none" };
 			throw error;
 		}
-		return kept === "read" ? "read" : "write";
+		let parsed = JSON.parse(kept) as Verdict;
+		return parsed.reach === "read" ? { reach: "read" } : { ...parsed, reach: "write" };
 	},
-	remember(path: string, reach: Reach) {
+	remember(path: string, verdict: Verdict) {
 		let file = openSync(verdictFile(path), "w", 0o600);
 		try {
-			writeSync(file, reach);
+			writeSync(file, JSON.stringify(verdict));
 			fsyncSync(file);
 		} finally {
 			closeSync(file);
@@ -687,6 +728,20 @@ export const stateVerdicts = {
 	forget(path: string) {
 		rmSync(verdictFile(path), { force: true });
 	},
+	/**
+	 * A new name, with a random part, for the old state folder `path` to be moved aside to: in the
+	 * profile's private folder where that is on its volume, else beside it.
+	 */
+	aside(path: string) {
+		let name = `untrusted-${randomBytes(8).toString("hex")}`;
+		let profile = verdictFile(path);
+		return parse(resolve(path)).root.toLowerCase() === parse(profile).root.toLowerCase()
+			? `${profile}.${name}`
+			: `${resolve(path)}.${name}`;
+	},
+	id: folderId,
+	move: moveStateAside,
+	fresh: makeFreshStateFolder,
 };
 
 function verdictFile(path: string) {
@@ -698,4 +753,104 @@ function verdictFile(path: string) {
 	mkdirSync(dirname(folder), { recursive: true });
 	makePrivateFolder(folder, true);
 	return join(folder, createHash("sha256").update(resolve(path).toLowerCase()).digest("hex"));
+}
+
+/**
+ * Makes chopin's state folder `path` where it isn't there yet, reachable by its user, SYSTEM and the
+ * Administrators alone from the call that makes it, so a new one never has the access of where it
+ * is, even for a moment. One there already is left as it is.
+ */
+export function makeStateFolder(path: string) {
+	// INVALID_FILE_ATTRIBUTES: not there yet.
+	if (api().GetFileAttributesW(ptr(wide(path))) !== 0xffffffff) return;
+	makeFreshStateFolder(path);
+}
+
+/**
+ * Makes a new state folder at `path`, with its access (`stateSddl`) from the call that makes it,
+ * and answers its identity; none where anything is there already, which it never takes for one.
+ */
+export function makeFreshStateFolder(path: string): string | undefined {
+	let k = api();
+	return withDescriptor(stateSddl(), descriptor => {
+		// SECURITY_ATTRIBUTES: its length, the descriptor's address, and no inheritable handle.
+		let attributes = Buffer.alloc(24);
+		attributes.writeUInt32LE(24, 0);
+		attributes.writeBigUInt64LE(BigInt(descriptor), 8);
+		if (k.CreateDirectoryW(ptr(wide(path)), ptr(attributes))) return folderId(path);
+		let error = k.GetLastError();
+		// ERROR_ALREADY_EXISTS.
+		if (error === 183) return undefined;
+		throw new Error(`Couldn't make ${path} (Windows error ${error}).`);
+	});
+}
+
+/**
+ * The identity of what is at `path` on its volume (`identity`), read through a handle to it, never
+ * what a link there leads to; none where nothing is.
+ */
+export function folderId(path: string): string | undefined {
+	let k = api();
+	// FILE_READ_ATTRIBUTES; FILE_SHARE_READ | WRITE | DELETE, OPEN_EXISTING,
+	// FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT.
+	let handle = k.CreateFileW(ptr(wide(path)), 0x80, 0x7, null, 3, 0x02000000 | 0x00200000, null);
+	if (!valid(handle)) {
+		let error = k.GetLastError();
+		if (error === 2 || error === 3) return undefined;
+		throw new Error(`Couldn't open ${path} (Windows error ${error}).`);
+	}
+	try {
+		return identity(handle as number, path);
+	} finally {
+		k.CloseHandle(handle);
+	}
+}
+
+/**
+ * Moves the state folder `path` aside, to `to` on its volume, never what a link there leads to:
+ * refused unless chopin's user, SYSTEM or the Administrators own it, and given the state folder's
+ * access, which Windows carries to what is inside, before it moves, so it lands where it goes
+ * reachable by them alone, whatever was done to `path` meanwhile. Windows carries an access only
+ * through a handle that can't delete, so the move goes through a second one, made only while it
+ * opens that very folder. Answers the identity of the folder it moved.
+ */
+export function moveStateAside(path: string, to: string): string {
+	let k = api();
+	// READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES.
+	return asOwnFolder(path, 0x20000 | 0x40000 | 0x80, handle => {
+		let id = identity(handle, path);
+		makeStateOwn(handle, path);
+		// DELETE | FILE_READ_ATTRIBUTES; FILE_SHARE_READ | WRITE | DELETE, OPEN_EXISTING,
+		// FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT.
+		let mover = k.CreateFileW(
+			ptr(wide(path)),
+			0x10000 | 0x80,
+			0x7,
+			null,
+			3,
+			0x02000000 | 0x00200000,
+			null,
+		);
+		if (!valid(mover)) {
+			throw new Error(`Couldn't open ${path} to move it (Windows error ${k.GetLastError()}).`);
+		}
+		try {
+			if (identity(mover as number, path) !== id) {
+				throw new Error(`${path} changed while chopin moved it aside, so it moved nothing.`);
+			}
+			// FILE_RENAME_INFO: its flags (not replacing), its root folder (none), the new name's
+			// length in bytes, then the new name, in NT form.
+			let name = Buffer.from(`\\??\\${resolve(to)}`, "utf16le");
+			let info = Buffer.alloc(Math.ceil((20 + name.length + 2) / 8) * 8);
+			info.writeUInt32LE(name.length, 16);
+			name.copy(info, 20);
+			// FileRenameInfo.
+			if (!k.SetFileInformationByHandle(mover, 3, ptr(info), info.length)) {
+				throw new Error(`Couldn't move ${path} to ${to} (Windows error ${k.GetLastError()}).`);
+			}
+		} finally {
+			k.CloseHandle(mover);
+		}
+		return id;
+	});
 }
