@@ -204,9 +204,10 @@ export type LinkOptions = {
 	revalidate?(): Promise<boolean>;
 	/**
 	 * Why the document's Planner takes no new turn on this link now, though it stays attached (its
-	 * pool runner closes); nothing when it may. Asked before every turn starts.
+	 * pool runner closes); nothing when it may. Asked before every turn starts, and answered once
+	 * what it is decided from is known.
 	 */
-	turnHeld?(): string | undefined;
+	turnHeld?(): Promise<string | undefined>;
 	/** Records the attached link and returns how to forget it. */
 	register?(channelId: string, link: AgentLink): () => void;
 	timeoutMs?: number;
@@ -411,7 +412,7 @@ type Port = {
 	/** Throws, closing the link, when the caller can no longer read the document. */
 	revalidate(): Promise<void>;
 	/** Why no new turn starts on the link now (`LinkOptions.turnHeld`); nothing when one may. */
-	turnHeld(): string | undefined;
+	turnHeld(): Promise<string | undefined>;
 	timeoutMs: number;
 	/** How long the client has to answer `start` or `fork`: longer for one that restores files. */
 	startTimeoutMs: number;
@@ -1652,8 +1653,9 @@ class RemoteSession {
 		await this.#port.revalidate();
 		this.#ready();
 		// Every turn passes here, whoever started it: one held now never starts on this link.
-		let held = this.#port.turnHeld();
+		let held = await this.#port.turnHeld();
 		if (held) throw new Error(held);
+		this.#ready();
 		// Each turn runs on the AI accounts of whoever caused it, never on those of the turn before.
 		let payer = this.planner.payer?.();
 		await this.#payFor(payer);
@@ -1986,7 +1988,7 @@ export class AgentLink {
 				return found !== undefined && this.#keeps(found);
 			},
 			revalidate: () => this.#recheck(),
-			turnHeld: () => options.turnHeld?.(),
+			turnHeld: async () => await options.turnHeld?.(),
 			timeoutMs: options.timeoutMs ?? OPERATION_TIMEOUT_MS,
 			startTimeoutMs: options.features?.includes(AGENT_FEATURES.portableIdle)
 				? options.restoreTimeoutMs ?? RESTORE_TIMEOUT_MS

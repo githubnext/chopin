@@ -152,26 +152,9 @@ export class PoolQueue {
 	admit(machineId: string): PoolItem | undefined {
 		if (!this.machines.live(machineId)) return undefined;
 		let here = this.admittedTo(machineId);
-		let candidates = (["planner", "run"] as const).flatMap(kind => {
-			let seen = new Set<string>();
-			let found = this.#order(kind).find(item => {
-				// An item this machine may never take, such as one whose document runs on another, or
-				// that needs another OS, holds no place here.
-				if (!this.machines.takes(machineId, item)) return false;
-				// Each person's oldest item this machine may take only: their newer ones wait behind it.
-				if (seen.has(item.userId)) return false;
-				seen.add(item.userId);
-				let cap = kind === "planner"
-					? this.caps(item.userId).planners
-					: this.caps(item.userId).runs;
-				return under(cap, this.running(item.userId, kind))
-					&& this.machines.room(machineId, item, here) && !this.#elsewhere(item, machineId);
-			});
-			return found ? [found] : [];
-		});
-		let next = candidates.reduce<PoolItem | undefined>(
-			(first, item) => !first || item.at < first.at ? item : first,
-			undefined,
+		let next = this.#next(
+			kind => this.#eligible(this.#order(kind), item => this.machines.takes(machineId, item)),
+			item => this.machines.room(machineId, item, here) && !this.#elsewhere(item, machineId),
 		);
 		if (!next) return undefined;
 		this.#waiting = this.#waiting.filter(value => value !== next);
@@ -196,20 +179,11 @@ export class PoolQueue {
 		elsewhere: readonly string[] = [],
 	): PoolItem | undefined {
 		let here = this.admittedTo(machineId);
-		let next = (["planner", "run"] as const)
-			.flatMap(kind => {
-				let seen = new Set<string>();
-				return this.#order(kind).filter(item => {
-					if (seen.has(item.userId)) return false;
-					seen.add(item.userId);
-					let cap = kind === "planner"
-						? this.caps(item.userId).planners
-						: this.caps(item.userId).runs;
-					return under(cap, this.running(item.userId, kind)) && this.machines.takes(machineId, item)
-						&& !this.#elsewhere(item, machineId);
-				});
-			})
-			.toSorted((a, b) => a.at - b.at)[0];
+		// What admission would take here next, were there room: as `admit` chooses, room aside.
+		let next = this.#next(
+			kind => this.#eligible(this.#order(kind), item => this.machines.takes(machineId, item)),
+			item => !this.#elsewhere(item, machineId),
+		);
 		if (!next || this.machines.room(machineId, next, here)) return undefined;
 		let taken = elsewhere.some(other =>
 			other !== machineId && this.machines.live(other) && this.machines.takes(other, next)
@@ -260,26 +234,16 @@ export class PoolQueue {
 		let more = new Map<string, number>();
 		let order: PoolItem[] = [];
 		for (;;) {
-			let candidates = (["planner", "run"] as const).flatMap(kind => {
-				let turns = this.#turns[kind];
-				let found = fairOrder(
-					waiting.filter(item => item.kind === kind),
-					user => served[kind].get(user) ?? turns.last(user),
-					item => item.userId,
-				).find(item => {
-					let cap = kind === "planner"
-						? this.caps(item.userId).planners
-						: this.caps(item.userId).runs;
-					return under(
-						cap,
-						this.running(item.userId, kind) + (more.get(`${kind}\n${item.userId}`) ?? 0),
-					);
-				});
-				return found ? [found] : [];
-			});
-			let next = candidates.reduce<PoolItem | undefined>(
-				(first, item) => !first || item.at < first.at ? item : first,
-				undefined,
+			let next = this.#next(kind =>
+				this.#eligible(
+					fairOrder(
+						waiting.filter(item => item.kind === kind),
+						user => served[kind].get(user) ?? this.#turns[kind].last(user),
+						item => item.userId,
+					),
+					() => true,
+					user => more.get(`${kind}\n${user}`) ?? 0,
+				)
 			);
 			if (!next) break;
 			order.push(next);
@@ -324,6 +288,48 @@ export class PoolQueue {
 			return true;
 		});
 		return [...free, ...fair.filter(item => !free.includes(item))];
+	}
+
+	/**
+	 * Of `ordered` (one kind's items in the order admission takes them), the ones a machine may
+	 * consider now, still in that order: each person's oldest item it may take at all (`takes`), as
+	 * their newer ones wait behind it, while that person runs fewer of the kind than their cap (with
+	 * `more` of theirs counted as running). What `admit`, `yieldFor` and `admissionOrder` all choose
+	 * from.
+	 */
+	#eligible(
+		ordered: readonly PoolItem[],
+		takes: (item: PoolItem) => boolean,
+		more: (userId: string) => number = () => 0,
+	): PoolItem[] {
+		let seen = new Set<string>();
+		return ordered.filter(item => {
+			// An item the machine may never take, such as one whose document runs on another, or that
+			// needs another OS, holds no person's place there.
+			if (!takes(item)) return false;
+			if (seen.has(item.userId)) return false;
+			seen.add(item.userId);
+			let cap = item.kind === "planner"
+				? this.caps(item.userId).planners
+				: this.caps(item.userId).runs;
+			return under(cap, this.running(item.userId, item.kind) + more(item.userId));
+		});
+	}
+
+	/**
+	 * What admission takes next of the items each kind may consider (`#eligible`): of each kind the
+	 * first that `fits`, and of those the one asked for first.
+	 */
+	#next(
+		eligible: (kind: PoolItem["kind"]) => PoolItem[],
+		fits: (item: PoolItem) => boolean = () => true,
+	): PoolItem | undefined {
+		return (["planner", "run"] as const)
+			.flatMap(kind => eligible(kind).find(fits) ?? [])
+			.reduce<PoolItem | undefined>(
+				(first, item) => !first || item.at < first.at ? item : first,
+				undefined,
+			);
 	}
 
 	/** A Planner whose disk is on another live machine with room for it waits for that machine. */

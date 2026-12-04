@@ -118,7 +118,7 @@ export type AgentHooks = {
 	 * Why a document's attached Planner takes no new turn now (its pool runner closes); nothing when
 	 * it may (`LinkOptions.turnHeld`).
 	 */
-	turnHeld?: (channelId: string) => string | undefined;
+	turnHeld?: (channelId: string) => Promise<string | undefined>;
 	/** Observes attached links. */
 	register?: LinkOptions["register"];
 	/**
@@ -401,7 +401,7 @@ export function agentLink(
 	link = new AgentLink(socket, {
 		attach,
 		revalidate,
-		turnHeld: () => channelId === undefined ? undefined : hooks.turnHeld?.(channelId),
+		turnHeld: async () => channelId === undefined ? undefined : await hooks.turnHeld?.(channelId),
 		...(ai
 			? {
 				ai: {

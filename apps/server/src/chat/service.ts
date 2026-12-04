@@ -1640,8 +1640,11 @@ export type Room = {
 	 * document, before an `@chopin` message or `invoke_planner` is checked for one.
 	 */
 	plannerStarting?: (by?: string) => Promise<void>;
-	/** The Planner changed what its document needs of a machine (`set_document_needs`). */
-	needsChanged?: (channel: ChannelRecord) => void;
+	/**
+	 * The Planner changed what its document needs of a machine (`set_document_needs`): resolves
+	 * once its runner has heard it.
+	 */
+	needsChanged?: (channel: ChannelRecord) => Promise<void>;
 	/**
 	 * Whether a message sent while a turn runs can reach it: the document's harness takes input
 	 * mid-run. Absent, or false, a message sent while a turn runs waits in line for a turn of its own.
@@ -4036,7 +4039,7 @@ function causedRoom(context: Room, cause: () => string | null): DocumentRoom {
 					id: room,
 					needs: checkedNeeds(needs),
 				});
-				if (saved.changed) context.needsChanged?.(saved.channel);
+				if (saved.changed) await context.needsChanged?.(saved.channel);
 				return saved.channel.needs ?? [];
 			},
 			uploadImage: async ({ alt, bytes, mimeType }) => {

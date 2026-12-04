@@ -7,6 +7,11 @@
  * A VM gone (lost, revoked, or away past the recovery time) stays its document's until every copy
  * taken from it has ended, so the document leases nothing else meanwhile. Ending a Planner's copy
  * always comes before spending, and spending only follows a copy ended ok.
+ *
+ * What a runner owes that can fail (ending a copy, revoking its credentials, spending it in storage)
+ * stays in its state (`pending`) until its caller says it is done (`effect-done`), as a controller
+ * reconciles until its work is done: one that failed is still owed, and is carried out again. A
+ * runner is spent only once storage says so.
  */
 
 /** How long a runner stays with nothing of its document to do before it is released. */
@@ -42,9 +47,11 @@ export type RunnerState = {
 	turnAsked: boolean;
 	turnEndedAt?: number;
 	idleSince?: number;
-	/** Copies of launches taken from this VM whose credentials haven't ended yet. */
+	/** What it owes, in order, until each is done (`effect-done`). */
+	pending: PendingEffect[];
+	/** Copies of launches taken from this VM whose credentials haven't ended yet (from `pending`). */
 	copies: number;
-	/** The Planner's copy is being ended. */
+	/** The Planner's copy is being ended (from `pending`). */
 	stopping: boolean;
 	/** Builds and investigations of its document claimed or running here. */
 	runs: number;
@@ -90,7 +97,10 @@ export type RunnerEvent =
 	| { type: "os-changed"; covered: boolean }
 	| { type: "drained" }
 	| { type: "tick" }
-	| { type: "copy-ended"; ok: boolean; launch: "planner" | "run" }
+	/** Its caller carried out what it owed first of that kind, ok or not: one not ok is still owed. */
+	| { type: "effect-done"; effect: PendingEffect["type"]; ok: boolean }
+	/** Its Planner left it another way (moved, or yielded): whoever moved it ends its copy here. */
+	| { type: "planner-left" }
 	| { type: "gone"; why: Gone }
 	| { type: "drain-requested" }
 	| { type: "undrain-requested"; currentSize: boolean };
@@ -126,15 +136,26 @@ export const VM_CREDENTIALS = [
 	"app-token",
 ] as const;
 
+/**
+ * What a runner owes until its caller says it is done (`effect-done`): its Planner's copy ended, a
+ * run's copy ended (one each), its credentials revoked, and then its spend written to storage.
+ */
+export type PendingEffect =
+	| { type: "end-planner-copy"; withdraw: typeof PLANNER_COPY }
+	| { type: "end-run-copy"; withdraw: typeof RUN_COPY }
+	| { type: "revoke-credentials"; withdraw: typeof VM_CREDENTIALS }
+	| { type: "persist-spend" };
+
+/**
+ * What a step asks of its caller, in order: what it owes from now on (also kept in `pending`, from
+ * where it is carried out), and what is carried out at once.
+ */
 export type RunnerEffect =
+	| PendingEffect
 	| { type: "persist-lease" }
 	| { type: "hold-turn" }
-	| { type: "end-planner-copy"; withdraw: typeof PLANNER_COPY }
-	| { type: "end-run-copy"; count: number; withdraw: typeof RUN_COPY }
 	| { type: "notice"; notice: "unsaved-dropped" }
 	| { type: "requeue-or-report" }
-	| { type: "revoke-credentials"; withdraw: typeof VM_CREDENTIALS }
-	| { type: "persist-spend" }
 	| { type: "released" }
 	| { type: "announce" }
 	| { type: "answer"; status: 204 | 409; error?: "machine-leased" };
@@ -148,6 +169,7 @@ export function spareRunner(connected = false): RunnerState {
 		planner: "none",
 		saved: true,
 		turnAsked: false,
+		pending: [],
 		copies: 0,
 		stopping: false,
 		runs: 0,
@@ -201,6 +223,28 @@ export function admits(state: RunnerState): boolean {
 	return state.vm === "open" && !state.draining && !state.gone;
 }
 
+/** Whether a VM's spend is owed: it is spent once storage says so, and adopts nothing meanwhile. */
+export function spending(state: RunnerState): boolean {
+	return state.pending.some(effect => effect.type === "persist-spend");
+}
+
+/**
+ * Whether a live runner starts nothing new now, a turn included: it closes or is gone, or it is
+ * open and its life is up, or it no longer has what its document needs (`covered` false), whether
+ * or not an event has told it yet. From what it is, the time, and its document's needs alone.
+ */
+export function closingAt(state: RunnerState, now: number, covered: boolean): boolean {
+	if (!live(state)) return false;
+	if (state.vm === "closing" || state.gone) return true;
+	return state.vm === "open"
+		&& (!covered || !!state.lease && now - state.lease.at >= POOL_RUNNER_MAX_LIFE_MS);
+}
+
+/** Whether an owed effect ends a copy of a launch taken from the VM. */
+function endsCopy(effect: PendingEffect): boolean {
+	return effect.type === "end-planner-copy" || effect.type === "end-run-copy";
+}
+
 /** How long a closing runner's Planner has to save its last turn, by why it closes. */
 function saveBound(why: CloseWhy | undefined): number {
 	return why === "os-switch" ? POOL_RUNNER_SWITCH_SAVE_MS : POOL_RUNNER_MAXLIFE_SAVE_MS;
@@ -217,32 +261,40 @@ export function step(
 	event: RunnerEvent,
 	now: number,
 ): { state: RunnerState; effects: RunnerEffect[] } {
-	let state: RunnerState = { ...from, ...(from.lease ? { lease: { ...from.lease } } : {}) };
+	let state: RunnerState = {
+		...from,
+		...(from.lease ? { lease: { ...from.lease } } : {}),
+		pending: [...from.pending],
+	};
 	let effects: RunnerEffect[] = [];
+	/** Owe an effect until its caller says it is done. */
+	let owe = (effect: PendingEffect) => {
+		state.pending.push(effect);
+		effects.push(effect);
+	};
+	let stopping = () => state.pending.some(effect => effect.type === "end-planner-copy");
 	/** End the Planner's copy here: it stops, and what it hadn't saved may go with it. */
 	let stop = (dropped: boolean) => {
-		if (state.planner === "none" || state.stopping) return;
-		state.stopping = true;
-		state.copies++;
-		effects.push({ type: "end-planner-copy", withdraw: PLANNER_COPY });
+		if (state.planner === "none" || stopping()) return;
+		owe({ type: "end-planner-copy", withdraw: PLANNER_COPY });
 		if (dropped) effects.push({ type: "notice", notice: "unsaved-dropped" });
+	};
+	/** Its credentials revoked, then its spend written: owed once nothing holds anything live here. */
+	let oweSpend = () => {
+		owe({ type: "revoke-credentials", withdraw: VM_CREDENTIALS });
+		owe({ type: "persist-spend" });
 	};
 	/** Spent, once nothing of its document holds anything live here. */
 	let spend = () => {
-		if (state.vm === "spent" || !state.lease) return;
+		if (state.vm === "spent" || !state.lease || spending(state)) return;
 		// Read back after a restart: what still runs there may not be adopted yet, unless it is gone.
 		if (
 			!state.gone && state.loadedAt !== undefined && now - state.loadedAt < POOL_RUNNER_RECOVERY_MS
 		) return;
 		if (state.vm !== "closing" && !state.gone) return;
-		if (state.planner !== "none" || state.stopping || state.copies > 0) return;
+		if (state.planner !== "none" || state.pending.some(endsCopy)) return;
 		if (state.runs > 0 && !state.gone) return;
-		state.vm = "spent";
-		effects.push(
-			{ type: "revoke-credentials", withdraw: VM_CREDENTIALS },
-			{ type: "persist-spend" },
-			{ type: "announce" },
-		);
+		oweSpend();
 	};
 	/** It closes: nothing new starts here, and its Planner stops once it may. */
 	let close = (why: CloseWhy) => {
@@ -291,7 +343,7 @@ export function step(
 			effects.push({ type: "announce" });
 			break;
 		case "adopt":
-			if (state.vm === "spent" || state.gone || !state.lease) break;
+			if (state.vm === "spent" || spending(state) || state.gone || !state.lease) break;
 			if (event.kind === "planner") {
 				if (state.planner !== "none") break;
 				state.planner = "starting";
@@ -413,22 +465,31 @@ export function step(
 			spend();
 			break;
 		}
-		case "copy-ended":
-			if (!event.ok) {
-				// Never spent on a failed end: it is ended again later.
-				if (event.launch === "planner" && state.stopping) {
-					effects.push({ type: "end-planner-copy", withdraw: PLANNER_COPY });
-				}
-				break;
-			}
-			if (state.copies > 0) state.copies--;
-			if (event.launch === "planner") {
+		case "effect-done": {
+			// One not done stays owed, and is carried out again; its spend only after its revocation.
+			let at = state.pending.findIndex(effect => effect.type === event.effect);
+			if (!event.ok || at < 0) break;
+			if (event.effect === "persist-spend" && state.pending.slice(0, at).length) break;
+			state.pending.splice(at, 1);
+			if (event.effect === "end-planner-copy") {
 				state.planner = "none";
-				state.stopping = false;
 				state.saved = true;
 				delete state.idleSince;
 				delete state.restoredAt;
 			}
+			if (event.effect === "persist-spend") {
+				state.vm = "spent";
+				effects.push({ type: "announce" });
+			}
+			spend();
+			break;
+		}
+		case "planner-left":
+			if (state.planner === "none" || stopping()) break;
+			state.planner = "none";
+			state.saved = true;
+			delete state.idleSince;
+			delete state.restoredAt;
 			spend();
 			break;
 		case "gone":
@@ -436,12 +497,8 @@ export function step(
 			if (!state.lease) {
 				// A spare that goes serves nobody: it is spent.
 				state.gone = event.why;
-				state.vm = "spent";
-				effects.push(
-					{ type: "revoke-credentials", withdraw: VM_CREDENTIALS },
-					{ type: "persist-spend" },
-					{ type: "announce" },
-				);
+				oweSpend();
+				effects.push({ type: "announce" });
 				break;
 			}
 			state.gone = event.why;
@@ -450,16 +507,8 @@ export function step(
 			state.queued = false;
 			delete state.quietSince;
 			effects.push({ type: "requeue-or-report" });
-			if (state.planner !== "none" && !state.stopping) {
-				state.stopping = true;
-				state.copies++;
-				effects.push({ type: "end-planner-copy", withdraw: PLANNER_COPY });
-			}
-			if (state.runs > 0) {
-				state.copies += state.runs;
-				effects.push({ type: "end-run-copy", count: state.runs, withdraw: RUN_COPY });
-				state.runs = 0;
-			}
+			stop(false);
+			for (; state.runs > 0; state.runs--) owe({ type: "end-run-copy", withdraw: RUN_COPY });
 			effects.push({ type: "announce" });
 			spend();
 			break;
@@ -477,5 +526,7 @@ export function step(
 	}
 	if (quiet(state)) state.quietSince ??= now;
 	else delete state.quietSince;
+	state.stopping = stopping();
+	state.copies = state.pending.filter(endsCopy).length;
 	return { state, effects };
 }

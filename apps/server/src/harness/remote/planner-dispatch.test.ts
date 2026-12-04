@@ -154,7 +154,8 @@ async function dispatchServer(
 			{
 				...sharedSetup === false ? { sharedSetup } : {},
 				// As main.ts wires it: a Planner on a pool runner that closes takes no new turn.
-				turnHeld: channelId => runtime?.runnerTurnHeldNow(channelId) ? RUNNER_HELD : undefined,
+				turnHeld: async channelId =>
+					await runtime?.runnerTurnHeld(channelId) ? RUNNER_HELD : undefined,
 			},
 		);
 		cleanups.push(server.stop);

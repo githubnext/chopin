@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+	closingAt,
 	live,
 	POOL_RUNNER_MAX_LIFE_MS,
 	POOL_RUNNER_MAXLIFE_SAVE_MS,
@@ -26,6 +27,17 @@ function run(events: Array<[number, RunnerEvent]>, from: RunnerState = spareRunn
 		effects.push(...next.effects.map(effect => effect.type));
 	}
 	return { state, effects };
+}
+
+/** Its spend carried out: its credentials revoked, then the spend written to storage. */
+function spendDone(state: RunnerState, now = 0) {
+	let revoked = step(state, { type: "effect-done", effect: "revoke-credentials", ok: true }, now);
+	return step(revoked.state, { type: "effect-done", effect: "persist-spend", ok: true }, now);
+}
+
+/** The types of what a runner owes, in order. */
+function owed(state: RunnerState) {
+	return state.pending.map(effect => effect.type);
 }
 
 /** A runner leased for a Planner that attached at 0 and ran one turn, ended at 10 and not yet saved. */
@@ -61,17 +73,52 @@ describe("a pool runner", () => {
 		expect(released.effects).toContain("released");
 		expect(released.effects).not.toContain("persist-spend");
 		expect(step(released.state, { type: "admit", kind: "run" }, 0).state.runs).toBe(0);
-		// A failed end spends nothing; it is ended again.
-		let failed = step(released.state, { type: "copy-ended", ok: false, launch: "planner" }, 0);
-		expect(failed.effects.map(effect => effect.type)).toEqual(["end-planner-copy"]);
+		// A failed end spends nothing; it is still owed, and carried out again.
+		let failed = step(released.state, {
+			type: "effect-done",
+			effect: "end-planner-copy",
+			ok: false,
+		}, 0);
+		expect(owed(failed.state)).toEqual(["end-planner-copy"]);
 		expect(failed.state.vm).toBe("closing");
-		let ended = step(failed.state, { type: "copy-ended", ok: true, launch: "planner" }, 0);
-		expect(ended.state.vm).toBe("spent");
+		let ended = step(
+			failed.state,
+			{ type: "effect-done", effect: "end-planner-copy", ok: true },
+			0,
+		);
 		expect(ended.effects.map(effect => effect.type)).toEqual([
 			"revoke-credentials",
 			"persist-spend",
-			"announce",
 		]);
+		expect(owed(ended.state)).toEqual(["revoke-credentials", "persist-spend"]);
+		expect(ended.state.vm).toBe("closing");
+		let spent = spendDone(ended.state);
+		expect(spent.state).toMatchObject({ vm: "spent", pending: [] });
+		expect(spent.effects.map(effect => effect.type)).toEqual(["announce"]);
+	});
+
+	test("is spent only once storage says so: a spend that fails leaves it its document's, still owed (H3)", () => {
+		let closing = run([
+			[0, { ...LEASE, kind: "run" }],
+			[1, { type: "os-changed", covered: false }],
+			[2, { type: "run-ended" }],
+		]).state;
+		expect(owed(closing)).toEqual(["revoke-credentials", "persist-spend"]);
+		// Its spend comes only after its credentials are revoked.
+		let early = step(closing, { type: "effect-done", effect: "persist-spend", ok: true }, 3).state;
+		expect(early.vm).toBe("closing");
+		let revoked = step(closing, { type: "effect-done", effect: "revoke-credentials", ok: true }, 3)
+			.state;
+		let failed =
+			step(revoked, { type: "effect-done", effect: "persist-spend", ok: false }, 4).state;
+		expect(failed).toMatchObject({ vm: "closing", pending: [{ type: "persist-spend" }] });
+		expect(live(failed)).toBe(true);
+		// Nothing found there since is adopted while its spend is owed.
+		expect(step(failed, { type: "adopt", kind: "run" }, 5).state.runs).toBe(0);
+		expect(step(failed, { type: "tick" }, 6).state.pending).toHaveLength(1);
+		let spent = step(failed, { type: "effect-done", effect: "persist-spend", ok: true }, 7).state;
+		expect(spent.vm).toBe("spent");
+		expect(live(spent)).toBe(false);
 	});
 
 	test("counts a Planner that has run no turn as saved: an OS switch stops it at once (C2)", () => {
@@ -79,10 +126,10 @@ describe("a pool runner", () => {
 			[0, { ...LEASE, kind: "planner" }],
 			[0, { type: "planner-attached", saved: true }],
 			[1, { type: "os-changed", covered: false }],
-			[1, { type: "copy-ended", ok: true, launch: "planner" }],
+			[1, { type: "effect-done", effect: "end-planner-copy", ok: true }],
 		]);
 		expect(effects).toContain("end-planner-copy");
-		expect(state.vm).toBe("spent");
+		expect(spendDone(state).state.vm).toBe("spent");
 	});
 
 	test("stops a closing runner's Planner that never saves after the bound for why it closes, saying what was dropped", () => {
@@ -132,7 +179,7 @@ describe("a pool runner", () => {
 		expect(closing.state.vm).toBe("closing");
 		expect(closing.effects).not.toContain("persist-spend");
 		let ended = step(closing.state, { type: "run-ended" }, 3);
-		expect(ended.state.vm).toBe("spent");
+		expect(owed(ended.state)).toEqual(["revoke-credentials", "persist-spend"]);
 	});
 
 	test("lost, revoked or away, stays its document's until every copy taken from it has ended, then is spent (C3)", () => {
@@ -153,18 +200,69 @@ describe("a pool runner", () => {
 			expect(gone.effects, why).toContain("requeue-or-report");
 			expect(gone.effects, why).not.toContain("persist-spend");
 			expect(live(gone.state), why).toBe(true);
-			let failed = step(gone.state, { type: "copy-ended", ok: false, launch: "planner" }, 3);
+			expect(owed(gone.state), why).toEqual(["end-planner-copy", "end-run-copy"]);
+			let failed = step(
+				gone.state,
+				{ type: "effect-done", effect: "end-planner-copy", ok: false },
+				3,
+			);
 			expect(live(failed.state), why).toBe(true);
-			let planner = step(failed.state, { type: "copy-ended", ok: true, launch: "planner" }, 4);
+			let planner = step(failed.state, {
+				type: "effect-done",
+				effect: "end-planner-copy",
+				ok: true,
+			}, 4);
 			expect(live(planner.state), why).toBe(true);
-			let both = step(planner.state, { type: "copy-ended", ok: true, launch: "run" }, 5);
-			expect(both.state.vm, why).toBe("spent");
+			let both = step(planner.state, { type: "effect-done", effect: "end-run-copy", ok: true }, 5);
 			expect(both.effects.map(effect => effect.type), why).toEqual([
 				"revoke-credentials",
 				"persist-spend",
-				"announce",
 			]);
+			expect(spendDone(both.state).state.vm, why).toBe("spent");
 		}
+	});
+
+	test("still owes a Planner's end that failed before it went: going doesn't drop it, and it is spent only after (C1)", () => {
+		let closing = run([
+			[0, { ...LEASE, kind: "planner" }],
+			[0, { type: "planner-attached", saved: true }],
+			[1, { type: "os-changed", covered: false }],
+			[2, { type: "effect-done", effect: "end-planner-copy", ok: false }],
+		]).state;
+		expect(closing).toMatchObject({ vm: "closing", stopping: true, copies: 1 });
+		let gone = step(closing, { type: "gone", why: "lost" }, 3).state;
+		expect(owed(gone)).toEqual(["end-planner-copy"]);
+		expect(step(gone, { type: "tick" }, 24 * 60 * 60_000).state.vm).toBe("closing");
+		let ended = step(gone, { type: "effect-done", effect: "end-planner-copy", ok: true }, 4).state;
+		expect(owed(ended)).toEqual(["revoke-credentials", "persist-spend"]);
+		expect(spendDone(ended).state.vm).toBe("spent");
+	});
+
+	test("goes as a spare: it serves nobody, and is spent once storage says so", () => {
+		let gone = step(spareRunner(true), { type: "gone", why: "revoked" }, 1).state;
+		expect(gone).toMatchObject({ vm: "spare", gone: "revoked" });
+		expect(owed(gone)).toEqual(["revoke-credentials", "persist-spend"]);
+		expect(spendDone(gone).state.vm).toBe("spent");
+	});
+
+	test("lets a Planner that left another way go without an end of its own, and is spent after", () => {
+		let closing = run([
+			[0, { ...LEASE, kind: "planner" }],
+			[0, { type: "planner-attached", saved: false }],
+			[1, { type: "os-changed", covered: false }],
+		]).state;
+		let left = step(closing, { type: "planner-left" }, 2).state;
+		expect(left).toMatchObject({ planner: "none", stopping: false, copies: 0 });
+		expect(owed(left)).toEqual(["revoke-credentials", "persist-spend"]);
+	});
+
+	test("closes, as a turn's check sees it, at its life's end or once its document's needs aren't covered, before any event says so", () => {
+		let open = run([[0, { ...LEASE, kind: "run" }]]).state;
+		expect(closingAt(open, POOL_RUNNER_MAX_LIFE_MS - 1, true)).toBe(false);
+		expect(closingAt(open, POOL_RUNNER_MAX_LIFE_MS, true)).toBe(true);
+		expect(closingAt(open, 1, false)).toBe(true);
+		expect(closingAt(step(open, { type: "gone", why: "lost" }, 1).state, 2, true)).toBe(true);
+		expect(closingAt(spareRunner(true), POOL_RUNNER_MAX_LIFE_MS, false)).toBe(false);
 	});
 
 	test("answers a drain with machine-leased while it is a document's, and drains a spare or a spent VM (i)", () => {
@@ -191,7 +289,11 @@ describe("a pool runner", () => {
 		expect(early.effects).toEqual([]);
 		let late = step(restored, { type: "tick" }, 100 + POOL_RUNNER_RECOVERY_MS);
 		expect(late.effects.map(effect => effect.type)).toEqual(["end-planner-copy"]);
-		let ended = step(late.state, { type: "copy-ended", ok: true, launch: "planner" }, 200_000);
+		let ended = step(
+			late.state,
+			{ type: "effect-done", effect: "end-planner-copy", ok: true },
+			200_000,
+		);
 		expect(ended.state).toMatchObject({ vm: "open", planner: "none" });
 		expect(step(ended.state, { type: "admit", kind: "planner" }, 200_001).state.planner)
 			.toBe("starting");
@@ -213,12 +315,15 @@ describe("a pool runner", () => {
 		expect(closing.vm).toBe("closing");
 		let adopted = step(closing, { type: "adopt", kind: "run" }, 2).state;
 		expect(adopted.runs).toBe(1);
-		// Its Planner, read back, is ended again; the build still runs: nothing is spent.
-		let ended = step(adopted, { type: "copy-ended", ok: true, launch: "planner" }, 3);
+		// Its Planner, read back and not attached again by its deadline, is ended again; the build
+		// still runs: nothing is spent.
+		let late = step(adopted, { type: "tick" }, POOL_RUNNER_RECOVERY_MS);
+		expect(owed(late.state)).toEqual(["end-planner-copy"]);
+		let ended = step(late.state, { type: "effect-done", effect: "end-planner-copy", ok: true }, 3);
 		expect(ended.state.vm).toBe("closing");
 		expect(ended.effects.map(effect => effect.type)).not.toContain("persist-spend");
 		let done = step(ended.state, { type: "run-ended" }, POOL_RUNNER_RECOVERY_MS);
-		expect(done.state.vm).toBe("spent");
+		expect(owed(done.state)).toEqual(["revoke-credentials", "persist-spend"]);
 	});
 
 	test("takes a Planner that attaches again with its last turn unsaved as unsaved: a close drops its files saying so (R2)", () => {
@@ -260,13 +365,14 @@ describe("a pool runner", () => {
 			connected: true,
 		}, 0);
 		let closing = step(restored, { type: "os-changed", covered: false }, 1).state;
-		let ended = step(closing, { type: "copy-ended", ok: true, launch: "planner" }, 2);
+		let back = step(closing, { type: "planner-attached", saved: true, turn: "idle" }, 2).state;
+		let ended = step(back, { type: "effect-done", effect: "end-planner-copy", ok: true }, 2);
 		expect(ended.state.vm).toBe("closing");
 		expect(ended.effects.map(effect => effect.type)).not.toContain("persist-spend");
 		let early = step(ended.state, { type: "tick" }, POOL_RUNNER_RECOVERY_MS - 1);
-		expect(early.state.vm).toBe("closing");
+		expect(owed(early.state)).toEqual([]);
 		let late = step(ended.state, { type: "tick" }, POOL_RUNNER_RECOVERY_MS);
-		expect(late.state.vm).toBe("spent");
+		expect(owed(late.state)).toEqual(["revoke-credentials", "persist-spend"]);
 	});
 
 	test("stops a Planner that attaches again idle and saved to a runner closing after a restart, and spends the runner (R4)", () => {
@@ -279,8 +385,8 @@ describe("a pool runner", () => {
 		let closing = step(restored, { type: "os-changed", covered: false }, 1).state;
 		let back = step(closing, { type: "planner-attached", saved: true, turn: "idle" }, 2);
 		expect(back.effects.map(effect => effect.type)).toContain("end-planner-copy");
-		let ended = step(back.state, { type: "copy-ended", ok: true, launch: "planner" }, 3);
-		let spent = step(ended.state, { type: "tick" }, POOL_RUNNER_RECOVERY_MS);
-		expect(spent.state.vm).toBe("spent");
+		let ended = step(back.state, { type: "effect-done", effect: "end-planner-copy", ok: true }, 3);
+		let late = step(ended.state, { type: "tick" }, POOL_RUNNER_RECOVERY_MS);
+		expect(spendDone(late.state).state.vm).toBe("spent");
 	});
 });
