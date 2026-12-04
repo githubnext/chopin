@@ -614,14 +614,21 @@ async function post(
 	let value = await jsonObject(response);
 	if (!response.ok) {
 		let code = typeof value.error === "string" ? value.error : `http-${response.status}`;
-		throw new ConnectorError(
-			code,
-			MESSAGES[code] ?? `Chopin refused the request (${code}).`,
-			response.status,
-			typeof value.message === "string" ? value.message : undefined,
-		);
+		let said = typeof value.message === "string" ? value.message : undefined;
+		throw new ConnectorError(code, refusedWords(code, said), response.status, said);
 	}
 	return value;
+}
+
+/**
+ * What the person is told of a refusal with `code`: chopin's own words for it; else what Chopin
+ * said of it (`said`), its first line, masked, as a refusal chopin has no words for yet names what
+ * to fix there; else that Chopin refused it, naming its code.
+ */
+function refusedWords(code: string, said: string | undefined) {
+	let line = said?.split("\n")[0]?.trim();
+	return MESSAGES[code]
+		?? (line ? redacted(line).slice(0, 500) : `Chopin refused the request (${code}).`);
 }
 
 /**
@@ -1369,11 +1376,8 @@ async function takes(url: string, token: string, signal: AbortSignal) {
 	let value = await jsonObject(response);
 	let code = typeof value.error === "string" ? value.error : `http-${response.status}`;
 	if (code === "machine-revoked") return false;
-	throw new ConnectorError(
-		code,
-		MESSAGES[code] ?? `Chopin refused the request (${code}).`,
-		response.status,
-	);
+	let said = typeof value.message === "string" ? value.message : undefined;
+	throw new ConnectorError(code, refusedWords(code, said), response.status, said);
 }
 
 /**
