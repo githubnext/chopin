@@ -297,8 +297,11 @@ export async function createMxcSandbox(options: MxcSandboxOptions): Promise<Sand
 				hosts,
 				size: { memoryMib: 0, processors: 1 },
 			});
-			// Its scratch is on disk in its own folder, never in the sandbox's /tmp, which is memory.
-			spec.environment.TMPDIR = join(work, ".tmp");
+			// Its scratch is on disk in its own folder, never in the sandbox's /tmp, which is memory, and
+			// named through the sandbox's own short link to it: a socket made in TMPDIR, as Chrome makes
+			// its singleton's, has a path that can't be 108 bytes long, which one under the state
+			// directory's launches can be.
+			spec.environment.TMPDIR = join(GUEST_WORK, ".tmp");
 			spec.command = inWork(spec.command, work);
 			let request = mxcRequest(spec, proxy.url, [
 				...reads,
