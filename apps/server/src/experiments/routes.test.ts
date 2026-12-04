@@ -2255,7 +2255,7 @@ test("a revoke whose machine token was replaced after it was read revokes nothin
 	let found = await auth.machines.revoker(paired.machineToken);
 	expect(found?.id).toBe(paired.machine);
 	expect((await request("/api/connector/machine", undefined, undefined, token)).status).toBe(200);
-	expect(await auth.machines.revoke(found!.id, machineUser(found!)!, paired.machineToken)).toBe(false);
+	expect(await auth.machines.revoke(found!.id, "alice", paired.machineToken)).toBe(false);
 	expect((await request("/api/connector/machine", undefined, undefined, token)).status).toBe(200);
 	expect(
 		(await request("/api/connector/machine/revoke", {}, undefined, paired.machineToken)).status,

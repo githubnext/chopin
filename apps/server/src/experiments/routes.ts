@@ -2553,7 +2553,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 		// Kept with the machine, so a launch it could take is told so while it is away.
 		if ((about.capabilities ?? []).join(",") !== (machine.capabilities ?? []).join(",")) {
-			await auth.storage.machines.reportCapabilities(machine.id, about.capabilities);
+			await auth.storage.machines.reportCapabilities(
+				machine.id,
+				about.capabilities,
+				machine.tokenHash,
+			);
 		}
 		let protocol = protocolOf(request);
 		let anyRepository = protocol >= ANY_REPOSITORY_PROTOCOL;

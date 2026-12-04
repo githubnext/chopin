@@ -185,9 +185,9 @@ export class MemoryMachineStore implements MachineStore {
 		else delete found.drainingAt;
 		return true;
 	}
-	async reportCapabilities(id: string, capabilities?: string[]) {
+	async reportCapabilities(id: string, capabilities?: string[], tokenHash?: Uint8Array) {
 		let found = this.#machines.get(id);
-		if (!found || found.revokedAt) return;
+		if (!found || !this.holds(id, tokenHash)) return;
 		if (capabilities) found.capabilities = [...capabilities];
 		else delete found.capabilities;
 	}

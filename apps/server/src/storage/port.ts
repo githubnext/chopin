@@ -253,7 +253,7 @@ export interface MachineStore {
 	 * Record the capability labels a live machine's connector reports, or with none forget them. A
 	 * revoked machine keeps what it had.
 	 */
-	reportCapabilities(id: string, capabilities?: string[]): Promise<void>;
+	reportCapabilities(id: string, capabilities?: string[], tokenHash?: Uint8Array): Promise<void>;
 	/**
 	 * Mark a live pool machine draining from `at`, or with none lift the mark; false for anything
 	 * else.
