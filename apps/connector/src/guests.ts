@@ -117,7 +117,10 @@ export async function sweepGuests(
 
 /**
  * Whether this machine's sandbox runs guest launches apart, so its connector says so to Chopin
- * (`CONNECTOR_GUESTS_HEADER`) and Chopin may place them here: NVX microVMs, for now.
+ * (`CONNECTOR_GUESTS_HEADER`) and Chopin may place them here: NVX microVMs. Never a Windows
+ * session: its account reaches whatever the machine lets every signed-in account reach, the owner's
+ * folders such as C:\src among them (`WINDOWS_GUESTS`), so no teammate's Planner, build or
+ * investigation runs on a Windows machine.
  */
 export function runsGuestLaunches(report: SandboxReport) {
 	return report.engine === "nvx";

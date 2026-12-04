@@ -19,6 +19,7 @@ import {
 	connectorMessage,
 	forget,
 	forgettablePlanners,
+	keepStatePrivate,
 	machineGitHubCheck,
 	machineToken,
 	pair,
@@ -744,6 +745,8 @@ export async function connect(args: string[], injected: Injected = {}) {
 	let release: (() => Promise<void>) | undefined;
 	try {
 		requireSupport(injected.support);
+		// Its state folder, which holds this machine's token, is its user's alone before anything runs.
+		await keepStatePrivate(directory);
 		// One connector runs for a base dir: it is the machine, serving every repository. It holds the
 		// base dir before it opens the microVMs, whose images it builds and prunes there.
 		release = await lockWorkspace(directory, directory, {

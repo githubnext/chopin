@@ -226,8 +226,16 @@ export function windowsSetupWords(
 				}`,
 			]
 			: [],
+		`Teammates' launches: ${WINDOWS_GUESTS}`,
 	];
 }
+
+/**
+ * Why a Windows machine takes no teammate's launch (`runsGuestLaunches`), as `chopin status` says it:
+ * a launch's account reaches what the machine lets every signed-in account reach.
+ */
+export const WINDOWS_GUESTS =
+	"not taken here. On Windows, a launch's account can read and write the folders this machine lets every signed-in account reach (C:\\ gives every account Modify on each folder made at its top), so a teammate's launch could reach yours. Teammates' work runs on their own machines, or on a Linux one; your own launches here run as before.";
 
 /**
  * A local account's name, as `--for` takes one: `<name>`, `.\<name>` or `<computer>\<name>`, the

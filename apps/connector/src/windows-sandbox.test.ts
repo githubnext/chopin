@@ -568,10 +568,16 @@ test("chopin's folders are made with its access before anything in them is made,
 		stdin: "ignore",
 	});
 	// A launch's own folder is made, never found; what it may change in it is lent folder by folder,
-	// so it can never put a link where a folder the connector uses was.
+	// so it can never put a link where a folder the connector uses was. Of the folder itself it may
+	// only see its attributes, as git and a program finding the real path of where it runs need.
 	let folder = join(launches, "0000000000000001");
 	expect(log).toContain(`own ${folder}`);
-	expect(log.some(line => line.startsWith(`lend ${folder} `))).toBe(false);
+	expect(log.filter(line => line.startsWith(`lend ${folder} `))).toEqual([
+		`lend ${folder} S-1-5-21-1-2-3-1001 see`,
+	]);
+	expect(log.indexOf(`lend ${folder} S-1-5-21-1-2-3-1001 see`)).toBeLessThan(
+		log.indexOf("start A1-B1"),
+	);
 	for (let name of ["tmp", "homes", "work"]) {
 		expect(log).toContain(`lend ${join(folder, name)} S-1-5-21-1-2-3-1001 change`);
 	}

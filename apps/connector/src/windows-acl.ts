@@ -1,4 +1,5 @@
 import { dlopen, FFIType, ptr, read } from "bun:ffi";
+import { mkdirSync } from "node:fs";
 
 /**
  * Folders the connector keeps on Windows, made and checked without following links: a folder is
@@ -69,6 +70,18 @@ function open() {
 			returns: FFIType.i32,
 		},
 		GetAce: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr], returns: FFIType.i32 },
+		SetSecurityInfo: {
+			args: [
+				FFIType.ptr,
+				FFIType.i32,
+				FFIType.u32,
+				FFIType.ptr,
+				FFIType.ptr,
+				FFIType.ptr,
+				FFIType.ptr,
+			],
+			returns: FFIType.u32,
+		},
 		DeleteAce: { args: [FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
 		EqualSid: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
 		ConvertStringSidToSidW: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
@@ -326,7 +339,10 @@ export function takeSid(path: string, sid: string) {
 		asOwnFolder(path, 0x20000 | 0x40000, handle => {
 			let size = new Uint32Array(1);
 			k.GetKernelObjectSecurity(handle as never, 0x4, null, 0, ptr(size));
-			let descriptor = new Uint8Array(size[0]!);
+			if (!size[0]) {
+				throw new Error(`Couldn't read ${path}'s access (Windows error ${k.GetLastError()}).`);
+			}
+			let descriptor = new Uint8Array(size[0]);
 			if (
 				!k.GetKernelObjectSecurity(handle as never, 0x4, ptr(descriptor), size[0]!, ptr(size))
 			) {
@@ -342,21 +358,63 @@ export function takeSid(path: string, sid: string) {
 			let list = Number(acl[0]);
 			let removed = 0;
 			// ACL: its revision, a byte, its size, then how many entries it holds.
+			// Each entry looked at and taken out of this copy, and only a whole edit set: one Windows won't
+			// read or delete leaves the folder's access as it was.
+			let failed = (what: string) =>
+				new Error(`Couldn't ${what} ${path}'s access (Windows error ${k.GetLastError()}).`);
 			for (let index = read.u16(list as never, 4) - 1; index >= 0; index--) {
 				let entry = new BigUint64Array(1);
-				if (!k.GetAce(list as never, index, ptr(entry))) continue;
+				if (!k.GetAce(list as never, index, ptr(entry))) throw failed("read");
 				let ace = Number(entry[0]);
 				// ACCESS_ALLOWED_ACE or ACCESS_DENIED_ACE, not inherited: its header, its mask, its SID.
 				let type = read.u8(ace as never, 0);
 				let inherited = read.u8(ace as never, 1) & 0x10;
 				if ((type !== 0 && type !== 1) || inherited) continue;
-				if (
-					k.EqualSid((ace + 8) as never, at as never) && k.DeleteAce(list as never, index)
-				) removed++;
+				if (!k.EqualSid((ace + 8) as never, at as never)) continue;
+				if (!k.DeleteAce(list as never, index)) throw failed("change");
+				removed++;
 			}
 			if (removed && !k.SetKernelObjectSecurity(handle as never, 0x4, ptr(descriptor))) {
 				throw new Error(`Couldn't change ${path}'s access (Windows error ${k.GetLastError()}).`);
 			}
 			return removed;
 		}));
+}
+
+/**
+ * Makes `path`, chopin's state folder, which holds this machine's token, reachable by its user,
+ * SYSTEM and the Administrators alone, and what is in it with it: its access protected, so nothing
+ * of where it is reaches it (outside the profile, C:\'s every signed-in user's Modify, every launch's
+ * account among them). Made where it isn't there yet. Set through a handle to the folder itself,
+ * never what a link in its place leads to; Windows carries the change to what is inside, which
+ * keeps its own entries (what chopin lends there).
+ */
+export function protectStateFolder(path: string) {
+	let k = api();
+	try {
+		mkdirSync(path, { recursive: true });
+	} catch { /* Opened below, which says what is wrong. */ }
+	let sddl = `D:P(A;OICI;FA;;;${currentUserSid()})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`;
+	withDescriptor(sddl, descriptor => {
+		let present = new Int32Array(1);
+		let acl = new BigUint64Array(1);
+		let defaulted = new Int32Array(1);
+		if (!k.GetSecurityDescriptorDacl(descriptor as never, ptr(present), ptr(acl), ptr(defaulted))) {
+			throw new Error(`Couldn't make the access ${sddl} (${k.GetLastError()}).`);
+		}
+		// READ_CONTROL | WRITE_DAC; SE_FILE_OBJECT, DACL_SECURITY_INFORMATION |
+		// PROTECTED_DACL_SECURITY_INFORMATION, carried to what is inside.
+		asOwnFolder(path, 0x20000 | 0x40000, handle => {
+			let error = k.SetSecurityInfo(
+				handle as never,
+				1,
+				0x4 | 0x80000000,
+				null,
+				null,
+				Number(acl[0]) as never,
+				null,
+			);
+			if (error) throw new Error(`Couldn't make ${path} yours alone (Windows error ${error}).`);
+		});
+	});
 }

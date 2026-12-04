@@ -80,9 +80,10 @@ export type FolderAccess = {
 	own(folder: string, there?: boolean): Promise<void>;
 	/**
 	 * Lets `sid`, an account or a group, read (`"read"`) or change (`"change"`) `folder` and everything
-	 * in it. Refuses a `folder` that is a link, or isn't the connector's.
+	 * in it, or only see `folder` itself (`"see"`: its own attributes, nothing in it). Refuses a
+	 * `folder` that is a link, or isn't the connector's.
 	 */
-	lend(folder: string, sid: string, mode: "read" | "change"): Promise<void>;
+	lend(folder: string, sid: string, mode: "read" | "change" | "see"): Promise<void>;
 	/** Takes back everything `lend` gave `sid` on `folder`, refusing as `lend` does. */
 	take(folder: string, sid: string): Promise<void>;
 };
@@ -112,7 +113,7 @@ export function icaclsFolders(systemRoot = process.env.SystemRoot || "C:\\Window
 			await run(icacls, [
 				folder,
 				"/grant",
-				`*${sid}:(OI)(CI)${mode === "read" ? "RX" : "M"}`,
+				mode === "see" ? `*${sid}:(RA)` : `*${sid}:(OI)(CI)${mode === "read" ? "RX" : "M"}`,
 				...mode === "change" ? ["*S-1-3-4:(OI)(CI)M"] : [],
 				"/q",
 			]);
@@ -951,10 +952,14 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 							held.folder = join(launches, session.id);
 							await folders.own(held.folder);
 							// Each lent folder is noted as it is lent, so a failure takes back exactly what was given.
-							let lend = async (path: string, mode: "read" | "change") => {
+							let lend = async (path: string, mode: "read" | "change" | "see") => {
 								await folders.lend(path, session.agentUserSid, mode);
 								held.lent.push(path);
 							};
+							// Its programs may see where they are: the folder's own attributes, not what is in
+							// it, without which git can't start a repository in its work folder, and a program
+							// can't find the real path of where it runs.
+							await lend(held.folder, "see");
 							for (let name of ["tmp", "homes", "reads"]) mkdirSync(join(held.folder, name));
 							await lend(join(held.folder, "tmp"), "change");
 							// Lent while empty, so what is seeded in it takes the access as it is made.

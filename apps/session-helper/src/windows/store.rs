@@ -9,9 +9,9 @@
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
-	RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
-	RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_READ, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
-	RRF_RT_REG_SZ,
+	RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteKeyW, RegDeleteTreeW, RegEnumKeyExW, RegGetValueW,
+	RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_READ, KEY_SET_VALUE,
+	REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
 };
 
 use super::STATE_KEY;
@@ -400,13 +400,20 @@ impl Store for RegistryStore {
 
 	fn save_pool(&self, app_id: &str, pool: Pool) -> Result<(), String> {
 		let key = format!("{}\\{app_id}", self.pools_key());
-		// Written whole: a pool's processors left out are the machine's, not those of one told before.
-		delete_key(self.root, &key);
+		// Changed in place, never gone for a moment: a pool's processors left out are the machine's, so
+		// those of one told before go.
 		let mut values = vec![("MemoryMib", pool.memory_mib.to_string())];
 		if let Some(cpus) = pool.cpus {
 			values.push(("Cpus", cpus.to_string()));
 		}
-		create_and_write(self.root, &key, &values)
+		create_and_write(self.root, &key, &values)?;
+		if pool.cpus.is_none() {
+			let status = unsafe { RegDeleteKeyValueW(self.root, &HSTRING::from(&key), &HSTRING::from("Cpus")) };
+			if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
+				return Err(format!("The helper couldn't write {key} ({}).", status.0));
+			}
+		}
+		Ok(())
 	}
 }
 
@@ -530,5 +537,19 @@ mod tests {
 		assert!(store.records().is_empty());
 		assert!(!store.update_if_match("E3-M6", "ns-alpha", &record).unwrap());
 		assert!(store.records().is_empty());
+	}
+
+	#[test]
+	fn a_pool_is_kept_and_changed_in_place_its_processors_gone_when_it_names_none() {
+		let (_guard, store) = test_store("pools");
+		let app = "chopin-0a1b2c3d";
+		store.save_pool(app, Pool { memory_mib: 6144, cpus: Some(4) }).unwrap();
+		assert_eq!(store.pools(), [(app.to_string(), Pool { memory_mib: 6144, cpus: Some(4) })]);
+		store.save_pool(app, Pool { memory_mib: 8192, cpus: None }).unwrap();
+		assert_eq!(store.pools(), [(app.to_string(), Pool { memory_mib: 8192, cpus: None })]);
+		// Only a Chopin's app id is read back as a pool.
+		create_and_write(HKEY_CURRENT_USER, &format!("{}\\Pools\\other", store.base), &[("MemoryMib", "1".into())])
+			.unwrap();
+		assert_eq!(store.pools().len(), 1);
 	}
 }
