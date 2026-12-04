@@ -180,7 +180,9 @@ test("a diagram is shown with its source hidden by default", async ({ join, seed
 	await seed("```mermaid\ngraph TD;\nA-->B;\n```\n");
 	let page = await join("ana");
 
-	await expect(content(page).locator("[data-plan-preview] svg")).toBeVisible();
+	// The diagram's own drawing, not the icon of a control beside it, such as Fit diagram to width.
+	await expect(content(page).locator("[data-plan-preview] svg[aria-roledescription]"))
+		.toBeVisible();
 	await expect(content(page).locator("[data-plan-source]")).toBeHidden();
 	await expect(content(page).getByRole("button", { name: "Show source" })).toBeVisible();
 });
