@@ -167,6 +167,14 @@ export class PoolQueue {
 	}
 
 	/**
+	 * Whether `machineId` would consider `item` were it first in line, as `admit` and `yieldFor` do
+	 * (`#eligible`): the machine may take it, and its person runs fewer of its kind than their cap.
+	 */
+	considers(machineId: string, item: PoolItem): boolean {
+		return this.#eligible([item], value => this.machines.takes(machineId, value)).length > 0;
+	}
+
+	/**
 	 * Of `idle`, items admitted to `machineId` that may give their room, the one whose leaving lets
 	 * what admission would take next there fit: the oldest of each person's oldest items, in turn,
 	 * of a person under their cap, that the machine has every capability for and lacks only room.

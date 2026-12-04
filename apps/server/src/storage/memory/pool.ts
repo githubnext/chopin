@@ -84,6 +84,9 @@ export class MemoryPoolStore implements PoolStore {
 		found.revokedAt = new Date(now);
 		return true;
 	}
+	async scaled() {
+		return [...this.#scalerTokens.values()].some(value => !value.revokedAt);
+	}
 	async scalerToken(digest: Uint8Array) {
 		let found = [...this.#scalerTokens.values()].find(value =>
 			!value.revokedAt && hex(value.digest) === hex(digest)

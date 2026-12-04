@@ -816,8 +816,10 @@ export function machineContract(name: string, factory: StorageFactory) {
 					createdBy: operator,
 					createdAt: at,
 				};
+				expect(await storage.pool.scaled()).toBe(false);
 				await storage.pool.createScalerToken(token);
 				expect(await storage.pool.scalerToken(token.digest)).toMatchObject({ id: token.id });
+				expect(await storage.pool.scaled()).toBe(true);
 				// Another with the same digest is refused.
 				let twin = await storage.pool.createScalerToken({ ...token, id: id("scaler") })
 					.catch(caught => caught);
@@ -827,6 +829,7 @@ export function machineContract(name: string, factory: StorageFactory) {
 				expect(await storage.pool.revokeScalerToken(token.id, at)).toBe(true);
 				expect(await storage.pool.revokeScalerToken(token.id, at)).toBe(false);
 				expect(await storage.pool.scalerToken(token.digest)).toBeUndefined();
+				expect(await storage.pool.scaled()).toBe(false);
 			} finally {
 				await storage.close();
 			}

@@ -2285,17 +2285,22 @@ describe("the pool", () => {
 			.toEqual([]);
 	});
 
-	it("after a restart, ends the copy of a Planner its machine kept but nobody uses before another machine starts it", async () => {
+	it("after a restart, keeps a Planner where its document's runner says it runs it, before anyone asks for it again, and ends its copy there before another machine starts it", async () => {
 		let { first, second, visit, channel, url, restart, storage, skew } = await pooled();
 		await visit();
 		expect(await first.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
 		await first.credential();
-		// After a restart the machine that ran it connects again and keeps it, though nobody has the
-		// document open yet: it is let go.
+		// After a restart the runner connects again and says it runs the document's Planner, though
+		// nobody has the document open yet: storage's lease says it is that document's runner, so it
+		// keeps it rather than being told to stop it.
 		await restart();
 		await first.reconnect();
-		expect(await first.poll([channel.id], 300)).toMatchObject({ kind: "planners", planners: [] });
-		// Asked for again: its old copy has ended, and only then may another machine start it.
+		expect(await first.poll([channel.id], 300)).toEqual({ waiting: true });
+		// Once that runner is lost, its copy there ends, and only then may another machine start it.
+		await first.disconnect();
+		await second.reconnect();
+		await visit();
+		expect(await second.poll([], 300)).toMatchObject({ planners: [{ id: channel.id, url }] });
 		expect(
 			await storage.plannerCredentials.forDocument(
 				first.id,
@@ -2304,10 +2309,6 @@ describe("the pool", () => {
 			),
 		)
 			.toEqual([]);
-		await first.disconnect();
-		await second.reconnect();
-		await visit();
-		expect(await second.poll([], 300)).toMatchObject({ planners: [{ id: channel.id, url }] });
 	});
 
 	it("after a restart, never drains a document's runner that may come back; once it is lost, it is spent, drained and retired", async () => {
@@ -3087,7 +3088,7 @@ describe("the pool", () => {
 		]));
 	});
 
-	it("tells a document whose runner was lost that it waits for another", async () => {
+	it("tells a document whose runner was lost that it waits for another, and that the pool has none of its OS left", async () => {
 		let { machine, visit, channel, url, runtime } = await dispatchServer({
 			app: teamApp().app,
 			operators: ["member"],
@@ -3109,6 +3110,7 @@ describe("the pool", () => {
 			os: "linux",
 			phase: "waiting",
 			position: 1,
+			reason: "no-machine-for-os",
 		});
 		expect(await runtime.leasedRunner(first.id)).toBeUndefined();
 	});

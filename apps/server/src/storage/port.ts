@@ -308,6 +308,8 @@ export interface PoolStore {
 	revokeScalerToken(id: string, now: Date): Promise<boolean>;
 	/** The live scaler token with this digest. */
 	scalerToken(digest: Uint8Array): Promise<PoolScalerToken | undefined>;
+	/** Whether any scaler token is live: something scales this deployment's pool. */
+	scaled(): Promise<boolean>;
 	/** Every person's caps an operator set. */
 	caps(): Promise<PoolCaps[]>;
 	/** Set one person's caps, replacing what was set. */
