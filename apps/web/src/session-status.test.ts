@@ -211,7 +211,7 @@ test("a session placed again says why while it waits for its next machine, unles
 test("a stalled start or paused starts outrank where placement stands", () => {
 	let stalled = {
 		...POOL,
-		failure: { attempts: 2, reason: "x", at: AT, code: "start-stalled" as const },
+		failure: { attempts: 2, reason: "", at: AT, code: "start-stalled" as const },
 	};
 	expect(
 		plannerSessionState({
@@ -225,20 +225,17 @@ test("a stalled start or paused starts outrank where placement stands", () => {
 		failure: {
 			...stalled.failure,
 			reason:
-				"It didn't start on 2 pool machines in a row: its AI provider refused the sign-in or key it was given",
+				"It didn't start on 2 machines in a row: its AI provider refused the sign-in or key it was given",
 		},
 	};
+	// The server's words for why, as they are: nothing is read out of them.
 	expect(plannerSessionState({ planner: said })).toEqual({
 		kind: "failed-after-retries",
-		why: "its AI provider refused the sign-in or key it was given",
+		reason:
+			"It didn't start on 2 machines in a row: its AI provider refused the sign-in or key it was given",
 	});
-	expect(
-		sessionStatus({
-			kind: "failed-after-retries",
-			why: "its AI provider refused the sign-in or key it was given",
-		})?.next,
-	).toBe(
-		"It didn't start on 2 machines in a row. Its AI provider refused the sign-in or key it was given.",
+	expect(sessionStatus(plannerSessionState({ planner: said }))?.next).toBe(
+		"It didn't start on 2 machines in a row: its AI provider refused the sign-in or key it was given.",
 	);
 	let paused = {
 		...POOL,

@@ -399,7 +399,7 @@ describe("a runner decides on what is so now, and every request of it is its own
 			env.advance(POOL_RUNNER_MAXLIFE_SAVE_MS);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.notices.map(([, text]) => text)).toEqual([
-				"This Planner's pool machine closed before it saved; files it hadn't saved there were dropped.",
+				"This session's machine closed before it saved. Files it hadn't saved there were dropped.",
 			]);
 		} finally {
 			await env.cleanup();
@@ -591,7 +591,7 @@ describe("what a restart and a connector's drain leave a runner (round 3 delta)"
 			env.advance(POOL_RUNNER_SWITCH_SAVE_MS + 1_000);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.notices.map(([, text]) => text)).toEqual([
-				"This Planner's pool machine closed before it saved; files it hadn't saved there were dropped.",
+				"This session's machine closed before it saved. Files it hadn't saved there were dropped.",
 			]);
 		} finally {
 			await env.cleanup();
@@ -611,7 +611,7 @@ describe("what a restart and a connector's drain leave a runner (round 3 delta)"
 			env.advance(POOL_RUNNER_SWITCH_SAVE_MS + 1_000);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.notices.map(([, text]) => text)).toEqual([
-				"Chopin restarted and couldn't confirm this Planner's files were saved; anything unsaved there was dropped.",
+				"Chopin restarted and couldn't confirm this session's files were saved. Anything unsaved there was dropped.",
 			]);
 		} finally {
 			await env.cleanup();
@@ -686,7 +686,7 @@ describe("what a restart and a connector's drain leave a runner (round 3 delta)"
 			env.advance(POOL_RUNNER_SWITCH_SAVE_MS + 1_000);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.notices.map(([, text]) => text)).toEqual([
-				"Chopin restarted and couldn't confirm this Planner's files were saved; anything unsaved there was dropped.",
+				"Chopin restarted and couldn't confirm this session's files were saved. Anything unsaved there was dropped.",
 			]);
 		} finally {
 			await env.cleanup();
@@ -1106,7 +1106,7 @@ describe("a runner that closes between a turn's check and its send (F5)", () => 
 			env.advance(POOL_RUNNER_MAXLIFE_SAVE_MS + 1_000);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.notices.map(([, text]) => text)).toEqual([
-				"This Planner's pool machine closed before it saved; files it hadn't saved there were dropped.",
+				"This session's machine closed before it saved. Files it hadn't saved there were dropped.",
 			]);
 		} finally {
 			await env.cleanup();
@@ -1216,7 +1216,7 @@ describe("a background job's files on a runner", () => {
 			env.advance(POOL_RUNNER_SWITCH_SAVE_MS + 1_000);
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.notices.map(([, text]) => text)).toEqual([
-				"This Planner's pool machine closed before it saved; files it hadn't saved there were dropped.",
+				"This session's machine closed before it saved. Files it hadn't saved there were dropped.",
 			]);
 		} finally {
 			await env.cleanup();
@@ -1492,7 +1492,7 @@ describe("a Planner that never starts on its runner", () => {
 				closeWhy: "start-deadline",
 			});
 			expect(env.notices.map(([, text]) => text)).toEqual([
-				"This Planner didn't start on its pool machine within 10 minutes, so it moved to a new machine.",
+				"This session didn't connect to its machine within 10 minutes, so it moved to another one.",
 			]);
 			let m2 = await env.connectPool("pool-2");
 			await env.runtime.plannerUsed(doc, false, "U_member");
@@ -1510,7 +1510,7 @@ describe("a Planner that never starts on its runner", () => {
 				pool: true,
 				failure: {
 					attempts: 2,
-					reason: "It didn't start on 2 pool machines in a row",
+					reason: "It didn't start on 2 machines in a row",
 					code: "start-stalled",
 				},
 			});
@@ -1579,7 +1579,7 @@ describe("a Planner whose backend fails to start on its runner", () => {
 				closeWhy: "start-deadline",
 			});
 			expect(env.notices.map(([, text]) => text)).toEqual([
-				"This Planner stopped before it started on its pool machine, so it moved to a new machine. "
+				"This session stopped before it connected to its machine, so it moved to another one. "
 				+ "It stopped before it connected (exit 1). The machine's log has the details.",
 			]);
 			let m2 = await env.connectPool("pool-2");
@@ -1680,7 +1680,7 @@ describe("why a session starts again, or waits, as a code", () => {
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.runtime.runnerState(m1.id).closeWhy).toBe("start-deadline");
 			expect(env.notices.at(-1)?.[1]).toBe(
-				"This Planner stopped before it started on its pool machine, so it moved to a new machine. "
+				"This session stopped before it connected to its machine, so it moved to another one. "
 					+ "Its machine's sandbox couldn't start it (exit 1). The machine's log has the details.",
 			);
 		} finally {
@@ -1962,7 +1962,7 @@ describe("a document's Planner's start, as one record", () => {
 				await startFailed(env, m2, doc);
 				await env.req("GET", "/api/pool/demand", { login: "member" });
 				expect(env.notices.at(-1)?.[1]).toStartWith(
-					"This Planner stopped before it started on its pool machine, so it moved",
+					"This session stopped before it connected to its machine, so it moved",
 				);
 				expect((await env.runtime.plannerStarting(doc))?.failure?.code).not.toBe("start-stalled");
 			} finally {
@@ -1995,8 +1995,8 @@ describe("a Planner whose start fails for its person's sake, their AI account", 
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.runtime.runnerState(m1.id).closeWhy).toBe("start-deadline");
 			expect(env.notices.map(([, text]) => text)).toEqual([
-				"This Planner didn't start on its pool machine within 10 minutes, so it moved to a new "
-				+ "machine. Its AI provider's rate limit was reached (exit 1). The machine's log has the "
+				"This session didn't connect to its machine within 10 minutes, so it moved to another "
+				+ "one. Its AI provider's rate limit was reached (exit 1). The machine's log has the "
 				+ "details.",
 			]);
 		} finally {
@@ -2023,7 +2023,7 @@ describe("a Planner whose start fails for its person's sake, their AI account", 
 				}
 				expect((await env.runtime.plannerStarting(doc))?.failure).toMatchObject({
 					code: "start-stalled",
-					reason: "It didn't start on 2 pool machines in a row: its AI provider refused the "
+					reason: "It didn't start on 2 machines in a row: its AI provider refused the "
 						+ "sign-in or key it was given (exit 1). The machine's log has the details",
 				});
 			}
@@ -2078,7 +2078,7 @@ describe("the pool's start breaker", () => {
 				pool: true,
 				failure: {
 					reason:
-						"Sessions haven't been starting on the pool's machines, so the pool waits a few minutes before it tries again",
+						"Several sessions in a row failed to start, so Chopin paused new starts and tries again by itself in a few minutes",
 					code: "pool-start-paused",
 				},
 			});
@@ -2271,7 +2271,7 @@ describe("the pool's start breaker", () => {
 			await startFailed(env, machine, doc);
 		}
 		expect((await env.runtime.plannerStarting(doc))?.failure?.reason).toBe(
-			"It didn't start on 2 pool machines in a row: it stopped before it connected (exit 1). "
+			"It didn't start on 2 machines in a row: it stopped before it connected (exit 1). "
 				+ "The machine's log has the details",
 		);
 	}

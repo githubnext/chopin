@@ -22,7 +22,7 @@ export type SessionState =
 	| { kind: "waiting"; position: number }
 	| { kind: "no-machine"; os: Os }
 	| { kind: "no-machine-of-size"; os: Os }
-	| { kind: "failed-after-retries"; why?: string }
+	| { kind: "failed-after-retries"; reason?: string }
 	| { kind: "breaker-open" }
 	| { kind: "reconnecting" }
 	| { kind: "no-capable"; missing: string }
@@ -130,9 +130,7 @@ export function sessionStatus(state: SessionState): SessionStatus | undefined {
 				tone: "danger",
 				glyph: "warning",
 				text: "This session couldn't start",
-				next: state.why
-					? `It didn't start on 2 machines in a row. ${sentence(state.why)}`
-					: "It didn't start on 2 machines in a row.",
+				next: state.reason ? sentence(state.reason) : "It didn't start on 2 machines in a row.",
 				action: "retry",
 			};
 		case "breaker-open":
@@ -242,30 +240,14 @@ function sentence(text: string): string {
 	return /[.!?]$/.test(raised) ? raised : `${raised}.`;
 }
 
-/**
- * Why a stalled session last didn't start, where the server said: the clause after the colon in
- * its reason (`It didn't start on 2 … in a row: <why>`).
- */
-function stalledWhy(reason: string | undefined): string | undefined {
-	let why = reason?.match(/ in a row: (.+)$/)?.[1];
-	return why || undefined;
-}
-
 function lowerFirst(text: string): string {
 	return text.charAt(0).toLowerCase() + text.slice(1);
 }
 
-/** Why a Planner is placed again, which the reason-codes change adds to `starting`. */
-type Again = "start-moved" | "start-failed" | "machine-lost";
-/** Why a runner waits, with the reasons the reason-codes change adds to `Session.Runner`. */
-type RunnerReason = "no-machine-for-os" | "no-machine-of-size" | "pool-start-paused";
-
 /** What the room says of the document's Planner and its runner, as the session's state is read from. */
 export type SessionFacts = {
-	planner?: (Session.PlannerAttachment & { again?: Again }) | undefined;
-	runner?:
-		| (Pick<Session.Runner, "os" | "phase" | "position"> & { reason?: RunnerReason })
-		| undefined;
+	planner?: Session.PlannerAttachment | undefined;
+	runner?: Pick<Session.Runner, "os" | "phase" | "position" | "reason"> | undefined;
 };
 
 /**
@@ -281,8 +263,9 @@ export function plannerSessionState({ planner, runner }: SessionFacts): SessionS
 	let code = planner.failure?.code;
 	// A stalled session waits for someone to ask for it, whatever the pool's starts do meanwhile.
 	if (code === "start-stalled") {
-		let why = stalledWhy(planner.failure?.reason);
-		return why ? { kind: "failed-after-retries", why } : { kind: "failed-after-retries" };
+		// The server's own words for why, which say why it last didn't start where its machine said.
+		let reason = planner.failure?.reason;
+		return reason ? { kind: "failed-after-retries", reason } : { kind: "failed-after-retries" };
 	}
 	if (code === "pool-start-paused" || runner?.reason === "pool-start-paused") {
 		return { kind: "breaker-open" };

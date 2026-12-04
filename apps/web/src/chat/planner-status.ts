@@ -1,4 +1,5 @@
 import type { Session } from "@chopin/protocol";
+import type { StartCode } from "@chopin/protocol/reasons";
 
 import { ordinal } from "./delivery";
 
@@ -24,6 +25,8 @@ export type PlannerStatus =
 	| {
 		kind: "cant-start";
 		title: string;
+		/** Why its start failed, as a code (`START_REASONS`), where the server says. */
+		code?: StartCode;
 		reason: string;
 		detail: string;
 		attempts: number;
@@ -117,6 +120,7 @@ export function plannerStatus(
 		where,
 		login: planner.login,
 		title: "This session can't start",
+		...(failure.code ? { code: failure.code } : {}),
 		// Chopin's words for the kind of failure and how it ended (`startFailureSaid`): the line the
 		// machine printed stays in its log, which `chopin status` names, as it can echo a key.
 		reason: failure.reason,

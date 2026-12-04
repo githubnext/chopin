@@ -11,6 +11,12 @@ import { renderToStaticMarkup as render } from "react-dom/server";
 
 import { buildLook, draftRefusalCopy } from "./build-model";
 import { SESSION_NOT_RUNNING, sessionReason } from "./session-status";
+import { REFUSALS } from "@chopin/protocol/reasons";
+
+import type { RefusalCode } from "@chopin/protocol/reasons";
+
+/** Every reason a session refuses a request for. */
+const REFUSAL_CODES = Object.keys(REFUSALS) as RefusalCode[];
 import { BuildPlanButton } from "./build-plan-button";
 import { RunnerPool } from "./experiments/runner-pool";
 import { ChatComposer } from "./chat/composer";
@@ -439,29 +445,18 @@ test("every reason Build plan waits and every refusal Build shows is plain, mach
 	expectPlain("Build plan's reasons", reasons);
 
 	let refusals = [
-		[
-			"@mona's machine is offline, so this message wasn't sent. Send it again when it's back.",
-			undefined,
-		],
-		[
-			"Still connecting to @mona's machine, so this message wasn't sent. Send it again in a moment.",
-			"planner-not-attached",
-		],
-		["anything", "planner-not-attached"],
-		[
-			"No machine for this session yet, so this message wasn't sent. Ask whoever runs this Chopin server to add runners.",
-			"planner-not-attached",
-		],
-		["accepted comments awaiting plan changes", undefined],
-		["implementation is already active", undefined],
-		["the queue is full", undefined],
-		["the reply queue is full", undefined],
-		["Planner is not running", undefined],
-		["chopin is not running", undefined],
-		["write access is needed", undefined],
-		["this cannot be built", undefined],
+		...REFUSAL_CODES.map(reason => ["anything", "planner-not-attached", reason] as const),
+		["anything", "planner-not-attached", undefined],
+		["accepted comments awaiting plan changes", undefined, undefined],
+		["implementation is already active", undefined, undefined],
+		["the queue is full", undefined, undefined],
+		["the reply queue is full", undefined, undefined],
+		["Planner is not running", undefined, undefined],
+		["chopin is not running", undefined, undefined],
+		["write access is needed", undefined, undefined],
+		["this cannot be built", undefined, undefined],
 	] as const;
-	let shown = refusals.map(([message, code]) => draftRefusalCopy(message, code));
+	let shown = refusals.map(([message, code, reason]) => draftRefusalCopy(message, code, reason));
 	expect(shown.filter(Boolean)).toHaveLength(refusals.length);
 	expect(shown).toContain("This session's machine is offline. Build again once it's back.");
 	expect(shown).toContain(`${SESSION_NOT_RUNNING}. Build again once it's running.`);

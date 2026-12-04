@@ -6,6 +6,7 @@ import type { InvestigationChild, InvestigationState } from "@chopin/experiment/
 import { AI_ACCOUNTS_PATH, noAiAccountRun } from "@chopin/protocol/ai-credentials";
 import { navigateTo } from "../chat/navigate";
 import { NO_MACHINE } from "../build-model";
+import { runEnded } from "../run-ended";
 import { SessionStatusView } from "../session-status-view";
 import type { SessionStatus } from "../session-status";
 
@@ -176,7 +177,7 @@ export function InvestigationReference(
 			onStop={canEdit && stoppable
 				? () => void act(() => store.action(id, "cancel", {}))
 				: undefined}
-			progress={current?.progress}
+			progress={state === "failed" ? runEndedProgress(current?.progress) : current?.progress}
 			ready={child && {
 				title: child.title,
 				summary: child.summary,
@@ -187,4 +188,15 @@ export function InvestigationReference(
 			{child && item && <ItemDecisions store={store} item={item} canEdit={canEdit && !locked} />}
 		</InvestigationCard>
 	);
+}
+
+/**
+ * What a failed investigation's card says of why it ended: in a session's words where Chopin knows
+ * why, with that Retry runs it again, and otherwise as its run said.
+ */
+function runEndedProgress(progress: string | undefined): string | undefined {
+	let ended = runEnded(progress);
+	return ended
+		? `${ended.charAt(0).toUpperCase()}${ended.slice(1)}. Retry to run it again.`
+		: progress;
 }

@@ -59,7 +59,7 @@ export type SessionStripEvent =
 	| { kind: "answered"; id: number; answer: SessionAsked }
 	/** Retry `id`'s `chat:wake` failed before it was answered. */
 	| { kind: "retry-failed"; id: number }
-	/** A message was refused because no machine holds the Planner. */
+	/** A message was refused because no machine will start the session (`no-machine`). */
 	| { kind: "refused" }
 	/** The grace of the state waiting to be drawn has passed. */
 	| { kind: "lasted" }
@@ -130,9 +130,9 @@ export function sessionStripStep(strip: SessionStrip, event: SessionStripEvent):
 			return rest;
 		}
 		case "refused":
-			return strip.unheld
-				? settle({ ...strip, asked: { asked: false, why: "no-machine" } })
-				: strip;
+			// Kept whatever the room says now, as an answer is: its word that no machine holds the
+			// Planner may come after the refusal, and its next word that one does clears it.
+			return settle({ ...strip, asked: { asked: false, why: "no-machine" } });
 		case "lasted":
 			return strip.pending === undefined ? strip : settle({ ...strip, lasted: strip.pending });
 		case "document":

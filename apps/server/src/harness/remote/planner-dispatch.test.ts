@@ -734,8 +734,8 @@ describe("a Planner backend that keeps failing to start", () => {
 			await laptop.report(failing(channel.id, 2, "bash: atomic-acp: command not found"));
 			expect(notices.at(-1)).toEqual([
 				channel.id,
-				"This Planner stopped before it started on its pool machine, so it moved to a new "
-				+ "machine. Its program wasn't found (exit 1). The machine's log has the details.",
+				"This session stopped before it connected to its machine, so it moved to another "
+				+ "one. Its program wasn't found (exit 1). The machine's log has the details.",
 			]);
 		} finally {
 			warn.mockRestore();
@@ -874,7 +874,7 @@ describe("a Planner backend that keeps failing to start", () => {
 		expect(
 			startingRefusal({
 				attempts: 2,
-				reason: "It didn't start on 2 pool machines in a row",
+				reason: "It didn't start on 2 machines in a row",
 				at: "2026-11-04T02:00:00.000Z",
 				code: "start-stalled",
 			}),
@@ -887,7 +887,7 @@ describe("a Planner backend that keeps failing to start", () => {
 		expect(
 			startingRefusal({
 				attempts: 3,
-				reason: "Sessions haven't been starting on the pool's machines",
+				reason: "Several sessions in a row failed to start",
 				at: "2026-11-04T02:00:00.000Z",
 				code: "pool-start-paused",
 			}),
@@ -1079,7 +1079,10 @@ describe("a document's Planner on the machine the line placed it on", () => {
 		expect(await laptop.poll([], 300)).toEqual({
 			kind: "planners",
 			planners: [],
-			stopped: { [channel.id]: "Chopin moved this document's Planner off laptop." },
+			stopped: {
+				[channel.id]:
+					"Chopin moved this session off its machine. Its next reply starts on another one.",
+			},
 			yielded: [channel.id],
 		});
 		// Told once.
@@ -1723,7 +1726,10 @@ describe("a pool machine running a person's Planner", () => {
 		expect(await box.poll([channel.id])).toEqual({
 			kind: "planners",
 			planners: [],
-			stopped: { [channel.id]: "Chopin moved this document's Planner off build-box." },
+			stopped: {
+				[channel.id]:
+					"Chopin moved this session off its machine. Its next reply starts on another one.",
+			},
 			yielded: [channel.id],
 		});
 		expect(await link.next("refused")).toMatchObject({ code: "access-revoked" });
@@ -2585,7 +2591,7 @@ describe("the pool", () => {
 		expect(await pool.poll([channel.id], 300)).toMatchObject({ yielded: [channel.id] });
 		expect(notices).toEqual([[
 			channel.id,
-			"This Planner's machine was released after 4 hours idle; files it hadn't saved there were dropped.",
+			"This session let its machine go after 4 hours idle. Files it hadn't saved there were dropped.",
 		]]);
 		let fresh = await machine("pool-2", spare);
 		await runtime.plannerUsed(channel.id, false, "U_member", true);
@@ -3004,7 +3010,7 @@ describe("the pool", () => {
 				? []
 				: [[
 					channel.id,
-					"The last turn's file changes were on a machine that stopped before they were saved; its messages are kept.",
+					"This session's machine stopped before the last reply's file changes were saved. Its conversation is kept.",
 				]];
 			expect(notices, String(saved)).toEqual(told);
 			// The machine it then went to stops too before it attached: that is told once already.
@@ -3039,7 +3045,7 @@ describe("the pool", () => {
 					? []
 					: [[
 						channel.id,
-						"The last turn's file changes were on a machine that stopped before they were saved; its messages are kept.",
+						"This session's machine stopped before the last reply's file changes were saved. Its conversation is kept.",
 					]],
 			);
 		}

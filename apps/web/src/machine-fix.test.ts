@@ -3,10 +3,8 @@ import { expect, test } from "bun:test";
 import { PLANNER_HOW_TO_FIX, plannerStatus } from "./chat/planner-status";
 import { ADD_TO_POOL, machineFix, refusedSentence, startWhy } from "./machine-fix";
 import { INTERNAL_IN_STATUS } from "@chopin/protocol/plain-words";
-import { startFailureSaid } from "@chopin/protocol/planner-start";
 
-import type { StartFailureKind } from "@chopin/protocol/planner-start";
-
+import type { StartCode } from "@chopin/protocol/reasons";
 import type { MachineFix } from "./machine-fix";
 
 const AT = "2026-11-04T18:29:00.000Z";
@@ -17,12 +15,13 @@ const POOL_MACHINES =
 function failing(
 	attempts = 3,
 	reason = "Its program wasn't found (exit 127). The machine's log has the details",
+	code: StartCode = "not-found",
 ) {
 	return {
 		state: "starting",
 		login: "Chopin pool",
 		pool: true,
-		failure: { attempts, reason, at: AT },
+		failure: { attempts, reason, at: AT, code },
 	} as const;
 }
 
@@ -52,7 +51,7 @@ test("a Planner the pool can't start: why in words, then sending again, and who 
 		],
 		learnMore: PLANNER_HOW_TO_FIX,
 	});
-	let silent = machineFix(plannerStatus(failing(0, "It hasn't answered yet")))!;
+	let silent = machineFix(plannerStatus(failing(0, "It hasn't answered yet", "not-answering")))!;
 	expect(silent.why).toBe("It hasn't answered yet.");
 	expect(silent.details![1]).toMatch(/^Waiting since [^.]+\.$/);
 });
@@ -79,13 +78,25 @@ test("no machine at all is fixed by whoever runs the server adding one to its po
 	expect(fix.learnMore).toBe(POOL_MACHINES);
 });
 
-test("the why is a plain sentence for each kind of failure Chopin was told, and unknown causes stay general", () => {
-	let why = (kind: StartFailureKind) => startWhy(startFailureSaid(kind, "exit 1"));
-	expect(why("not-found")).toBe("A program it needs can't be found on it.");
-	expect(why("not-allowed")).toBe("It isn't allowed to run something it needs.");
-	expect(why("missing-path")).toBe("A file or folder it needs is missing on it.");
-	expect(why("auth")).toBe("Its AI provider turned it away.");
-	expect(why("other")).toBe("This session stops each time before it connects.");
+test("the why is a plain sentence for each kind of failure Chopin was told, read by its code, and unknown causes stay general", () => {
+	expect(startWhy("not-found")).toBe("A program it needs can't be found on it.");
+	expect(startWhy("not-allowed")).toBe("It isn't allowed to run something it needs.");
+	expect(startWhy("missing-path")).toBe("A file or folder it needs is missing on it.");
+	expect(startWhy("auth")).toBe("Its AI provider turned it away.");
+	expect(startWhy("other")).toBe("This session stops each time before it connects.");
+	expect(startWhy(undefined)).toBe("This session stops each time before it connects.");
+	// The words the machine reported change nothing: only the code is read.
+	let failing = {
+		state: "starting",
+		login: "pool",
+		failure: {
+			attempts: 3,
+			reason: "Anything at all",
+			at: "2026-12-04T18:29:00.000Z",
+			code: "auth",
+		},
+	} as const;
+	expect(machineFix(plannerStatus(failing))?.why).toBe("Its AI provider turned it away.");
 });
 
 test("every word of the steps is plain: none of Chopin's own terms, one action per step, no command to run", () => {

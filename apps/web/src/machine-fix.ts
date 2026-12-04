@@ -10,6 +10,7 @@
  */
 
 import { PLANNER_HOW_TO_FIX } from "./chat/planner-status";
+import type { StartCode } from "@chopin/protocol/reasons";
 import type { PlannerStatus } from "./chat/planner-status";
 
 const POOL_MACHINES =
@@ -41,26 +42,29 @@ export type MachineFix = {
 };
 
 /**
- * Why a machine's Planner keeps stopping, in a sentence, from what Chopin was told of it: the kind
- * of failure and how it ended (`startFailureSaid`), which stays in the details. The line the machine
- * printed stays in its log, which `chopin status` names.
+ * Why a session keeps stopping before it connects, in a sentence, by why its start failed
+ * (`START_REASONS` in `@chopin/protocol/reasons`): never by the words, which stay in the details.
+ * The line the machine printed stays in its log.
  */
-export function startWhy(reason: string): string {
-	if (/which can't say why/.test(reason)) {
-		return "Its machine runs an older chopin that can't say why it stops.";
-	}
-	if (/hasn't answered yet/.test(reason)) return "It hasn't answered yet.";
-	if (reason.startsWith("Its program wasn't found")) {
-		return "A program it needs can't be found on it.";
-	}
-	if (reason.startsWith("It isn't allowed to run its program")) {
-		return "It isn't allowed to run something it needs.";
-	}
-	if (reason.startsWith("A file or folder it needs is missing")) {
-		return "A file or folder it needs is missing on it.";
-	}
-	if (reason.startsWith("Its AI provider")) return "Its AI provider turned it away.";
-	return "This session stops each time before it connects.";
+const START_WHY: Record<StartCode, string> = {
+	"not-found": "A program it needs can't be found on it.",
+	"not-allowed": "It isn't allowed to run something it needs.",
+	"missing-path": "A file or folder it needs is missing on it.",
+	auth: "Its AI provider turned it away.",
+	"rate-limited": "Its AI provider's rate limit was reached.",
+	quota: "Its AI provider's quota or usage limit was reached.",
+	sandbox: "Its machine's sandbox couldn't start it.",
+	other: "This session stops each time before it connects.",
+	"stopped-silently": "This session stops each time before it connects.",
+	"not-connected-yet": "It started but hasn't connected yet.",
+	"not-answering": "It hasn't answered yet.",
+	"image-outdated": "Its machine runs an older chopin that can't say why it stops.",
+	"start-stalled": "It didn't start on 2 machines in a row.",
+	"pool-start-paused": "Several sessions in a row failed to start, so Chopin paused new starts.",
+};
+
+export function startWhy(code: StartCode | undefined): string {
+	return code ? START_WHY[code] : START_WHY.other;
 }
 
 /**
@@ -73,7 +77,7 @@ export function machineFix(status: PlannerStatus | undefined): MachineFix | unde
 		return {
 			kind: "cant-start",
 			title: status.title,
-			why: startWhy(status.reason),
+			why: startWhy(status.code),
 			steps: [
 				{
 					text: "Send the message again.",

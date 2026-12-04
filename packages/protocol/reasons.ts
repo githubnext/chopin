@@ -150,11 +150,11 @@ export const START_REASONS = {
 		+ image,
 	/** It didn't start on 2 pool machines in a row, and why it last didn't, where its machine said. */
 	"start-stalled": (why?: string) =>
-		`It didn't start on 2 pool machines in a row${why ? `: ${lowered(why)}` : ""}`,
+		`It didn't start on 2 machines in a row${why ? `: ${lowered(why)}` : ""}`,
 	/** The pool's start breaker holds every Planner back. */
 	"pool-start-paused": () =>
-		"Sessions haven't been starting on the pool's machines, so the pool waits a few minutes before "
-		+ "it tries again",
+		"Several sessions in a row failed to start, so Chopin paused new starts and tries again by "
+		+ "itself in a few minutes",
 } satisfies Record<string, (...values: never[]) => string>;
 
 export type StartCode = keyof typeof START_REASONS;
@@ -182,50 +182,50 @@ export type AgainReason = (typeof AGAIN_REASONS)[number];
 /** `text`, then `why`, as a sentence of its own, where there is one. */
 const withWhy = (text: string, why: string | undefined) => (why ? `${text} ${why}.` : text);
 
-/** What a document's Chat is told of its Planner's machine. */
+/**
+ * What a document's Chat is told of its session's machine: what happened, then what it means for
+ * the person or what happens next.
+ */
 export const NOTICES = {
 	/** Its machine was needed for other work after hours idle, with files it hadn't saved. */
 	"idle-reclaimed-unsaved": () =>
-		"This Planner's machine was needed for other work after 4 hours idle; files it hadn't saved "
-		+ "there were dropped.",
+		"This session gave its machine to other work after 4 hours idle. Files it hadn't saved there "
+		+ "were dropped.",
 	/** Its runner was released after hours idle, with files it hadn't saved. */
 	"idle-released-unsaved": () =>
-		"This Planner's machine was released after 4 hours idle; files it hadn't saved there were "
-		+ "dropped.",
+		"This session let its machine go after 4 hours idle. Files it hadn't saved there were dropped.",
 	/** Its runner closed (its life was up, its OS changed, it drained) before it saved. */
 	"closed-unsaved": () =>
-		"This Planner's pool machine closed before it saved; files it hadn't saved there were dropped.",
+		"This session's machine closed before it saved. Files it hadn't saved there were dropped.",
 	/** After a restart, Chopin couldn't tell whether its files were saved. */
 	"restart-unconfirmed": () =>
-		"Chopin restarted and couldn't confirm this Planner's files were saved; anything unsaved there "
+		"Chopin restarted and couldn't confirm this session's files were saved. Anything unsaved there "
 		+ "was dropped.",
 	/** It didn't start on its runner in time, and why, where its machine said. */
 	"start-moved": (why?: string) =>
 		withWhy(
-			"This Planner didn't start on its pool machine within 10 minutes, so it moved to a new "
-				+ "machine.",
+			"This session didn't connect to its machine within 10 minutes, so it moved to another one.",
 			why,
 		),
 	/** Its backend stopped before it started there, and why, where its machine said. */
 	"start-failed": (why?: string) =>
 		withWhy(
-			"This Planner stopped before it started on its pool machine, so it moved to a new machine.",
+			"This session stopped before it connected to its machine, so it moved to another one.",
 			why,
 		),
 	/** It didn't start on 2 pool machines in a row, and why it last didn't, where its machine said. */
 	"start-stalled": (why?: string) =>
-		`${
-			withWhy("This Planner didn't start on 2 pool machines in a row.", why)
-		} Send it a message to `
-		+ "try again.",
+		`${withWhy("This session didn't start on 2 machines in a row.", why)} Send a message, or `
+		+ "press Retry, to try again.",
 	/** Its machine stopped before saving a turn. */
 	"machine-lost-unsaved": () =>
-		"The last turn's file changes were on a machine that stopped before they were saved; its "
-		+ "messages are kept.",
+		"This session's machine stopped before the last reply's file changes were saved. Its "
+		+ "conversation is kept.",
 	/** Its machine stopped, and another takes it. */
-	"machine-lost": () => "The machine running this document's Planner stopped; another takes it.",
-	/** Chopin moved it off the machine called `label`. */
-	"moved-off": (label: string) => `Chopin moved this document's Planner off ${label}.`,
+	"machine-lost": () => "This session's machine stopped. Another one is picking it up.",
+	/** Chopin moved it off the machine it ran on. */
+	"moved-off": () =>
+		"Chopin moved this session off its machine. Its next reply starts on another one.",
 } satisfies Record<string, (...values: never[]) => string>;
 
 export type NoticeCode = keyof typeof NOTICES;

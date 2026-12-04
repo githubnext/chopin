@@ -295,24 +295,8 @@ describe("the words", () => {
 		expect(refusalText("planner-not-attached", "anything")).toBe(
 			"No machine is free to reply yet.",
 		);
-		// A machine that is only away says so, and what to do: the message was not kept.
-		expect(
-			refusalText(
-				"planner-not-attached",
-				"@mona's machine is offline, so this message wasn't sent. Send it again when it's back.",
-			),
-		).toBe(
-			"@mona's machine is offline, so this message wasn't sent. Send it again when it's back.",
-		);
-		expect(
-			refusalText(
-				"planner-not-attached",
-				"Still connecting to @mona's machine, so this message wasn't sent. Send it again in a moment.",
-			),
-		).toBe(
-			"Still connecting to @mona's machine, so this message wasn't sent. Send it again in a moment.",
-		);
-		// Every refusal the server writes now says why, that it wasn't sent, and what to do.
+		// A refusal with its reason is the server's words, which say why, that it wasn't sent, and
+		// what to do: shown as they are, whatever they say. Without a reason it is told plainly.
 		for (
 			let [code, values] of [
 				["no-machine", []],
@@ -327,11 +311,17 @@ describe("the words", () => {
 			] as const
 		) {
 			let message = refusalWords(code, ...(values as []));
-			expect({ code, shown: refusalText("planner-not-attached", message) }).toEqual({
+			expect({ code, shown: refusalText("planner-not-attached", message, code) }).toEqual({
 				code,
 				shown: message,
 			});
 		}
+		expect(
+			refusalText(
+				"planner-not-attached",
+				"No machine for this session yet, so this message wasn't sent. Ask whoever runs this Chopin server to add runners.",
+			),
+		).toBe("No machine is free to reply yet.");
 		expect(
 			refusalText(
 				"planner-busy",
