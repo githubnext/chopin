@@ -93,8 +93,22 @@ fn guid(text: &str) -> Result<GUID, String> {
 	u128::from_str_radix(&hex, 16).map(GUID::from_u128).map_err(|_| format!("{text} isn't a namespace id."))
 }
 
+/// The text of a string Windows handed back, none for a null one, which `PWSTR::to_string` would
+/// read through, and fault.
+///
+/// # Safety
+/// `text` is null, or a string Windows wrote that ends in a null character.
+unsafe fn handed(text: PWSTR) -> String {
+	if text.is_null() {
+		String::new()
+	} else {
+		unsafe { text.to_string().unwrap_or_default() }
+	}
+}
+
+/// `error`, with what HCN said of it in `record`: an HCN call may fail and say nothing.
 fn hcn_error(error: windows::core::Error, record: PWSTR) -> String {
-	let said = unsafe { record.to_string().unwrap_or_default() };
+	let said = unsafe { handed(record) };
 	if !record.is_null() {
 		// Per Microsoft's HCN API specification, ErrorRecord is allocated via COM task allocator.
 		unsafe { CoTaskMemFree(Some(record.0.cast())) };
@@ -250,7 +264,7 @@ impl Platform for WindowsPlatform {
 			let queried = HcnQueryNamespaceProperties(namespace, PCWSTR::null(), &mut properties, Some(&mut record));
 			let _ = HcnCloseNamespace(namespace);
 			queried.map_err(|e| hcn_error(e, record))?;
-			let text = properties.to_string().unwrap_or_default();
+			let text = handed(properties);
 			if !properties.is_null() {
 				CoTaskMemFree(Some(properties.0.cast()));
 			}
@@ -477,6 +491,14 @@ mod tests {
 		assert_eq!(listener_user(port).as_deref(), Some(expected.as_str()));
 		drop(listener);
 		assert_eq!(listener_user(port), None);
+	}
+
+	#[test]
+	fn an_hcn_failure_with_no_error_record_is_said_not_read() {
+		let error = windows::core::Error::from_hresult(windows::core::HRESULT(0x803B_0011_u32 as i32));
+		let said = hcn_error(error, PWSTR::null());
+		assert!(said.contains("0x803B0011"), "{said}");
+		assert_eq!(unsafe { handed(PWSTR::null()) }, "");
 	}
 
 	#[test]
