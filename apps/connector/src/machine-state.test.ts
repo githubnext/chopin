@@ -253,7 +253,7 @@ test("a state folder that is a link is refused before anything is made or read t
 test("a token to be replaced is replaced before use, kept beside the new one until Chopin took it", async () => {
 	let home = await scratch();
 	let server = chopin();
-	await keep(home, { [server.url]: { token: OLD, label: "box", rotate: true } });
+	await keep(home, { [server.url]: { token: OLD, label: "box", pool: true, rotate: true } });
 	let token = await use(server.url, home);
 	expect(token).toMatch(/^chopin_m_N+1$/);
 	expect(server.token).toBe(token!);
@@ -261,7 +261,7 @@ test("a token to be replaced is replaced before use, kept beside the new one unt
 		["/api/connector/machine/token", OLD],
 		["/api/connector/machine", token!],
 	]);
-	expect(await saved(home)).toEqual({ [server.url]: { token, label: "box" } });
+	expect(await saved(home)).toEqual({ [server.url]: { token, label: "box", pool: true } });
 });
 
 test("a new token Chopin never took gives way to the old one, which is replaced again", async () => {

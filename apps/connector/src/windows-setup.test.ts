@@ -83,7 +83,10 @@ test("a pool machine's status says whether chopin's sign-in is an auto-logon one
 		"Sign-in: Windows signs no one in by itself when it starts, so after a restart this pool machine runs nothing until someone signs in as VM1\\pool. Turn on auto-logon for VM1\\pool (see docs/windows-sessions.md).",
 	);
 	// A machine of a person's own says nothing of it: they sign in themselves.
-	expect(windowsSetupWords({ ...report, signIn: manual })).toHaveLength(4);
+	expect(
+		windowsSetupWords({ ...report, signIn: manual }).filter(line => line.startsWith("Sign-in")),
+	)
+		.toEqual([]);
 });
 
 test("chopin windows takes each command whole, and refuses an argument it doesn't take or one left hanging", () => {
