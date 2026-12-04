@@ -215,6 +215,12 @@ export const AUDIT_INVENTORY: readonly AuditGroup[] = [
 				states: ["building", "queued"],
 			},
 			{
+				id: "build-status",
+				label: "Build status",
+				source: "apps/web/src/build-view.tsx",
+				states: ["few-tasks", "many-tasks", "very-many-tasks"],
+			},
+			{
 				id: "plan-state",
 				label: "Plan state",
 				source: "apps/web/src/plan-state.tsx",
