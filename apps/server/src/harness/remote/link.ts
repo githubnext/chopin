@@ -189,6 +189,8 @@ function refusedFor(payer: Payer, error: unknown): unknown {
 export type LinkOptions = {
 	/** How long to wait before starting again a session held on another machine; tests shorten it. */
 	sessionHeldRetryMs?: number;
+	/** How long a `portable-idle` client has to answer a start (`RESTORE_TIMEOUT_MS`); tests shorten it. */
+	restoreTimeoutMs?: number;
 	/**
 	 * Lets a client that takes no AI launches serve every person's turns on its machine's own model
 	 * setup, as it did before turns ran on each person's accounts: what a test of a server that hands
@@ -281,6 +283,25 @@ class SessionHeldError extends Error {}
 
 /** How long the server waits before starting a session the client said was still held elsewhere. */
 export const SESSION_HELD_RETRY_MS = 30_000;
+
+/**
+ * How long a client that offers `portable-idle` has to answer `start` or `fork`: it restores the
+ * Planner's saved files into its worktree first, which can take longer than any other answer.
+ */
+export const RESTORE_TIMEOUT_MS = 30_000;
+
+/**
+ * A `portable-idle` client didn't answer a start in time, restoring the Planner's saved files: no
+ * fault of the machine's, and the next turn starts it again.
+ */
+export class PlannerRestoringError extends ChopinTurnError {
+	override name = "PlannerRestoringError";
+	readonly code = "planner-restoring" as const;
+}
+
+/** What a turn says when the machine couldn't restore the Planner's saved files in time. */
+export const PLANNER_RESTORING =
+	"The machine couldn't restore this Planner's saved files in time. Chopin tries again with the next message.";
 
 /**
  * How many times a session held elsewhere is started again: 90 seconds in all, long enough for
@@ -385,6 +406,8 @@ type Port = {
 	/** Throws, closing the link, when the caller can no longer read the document. */
 	revalidate(): Promise<void>;
 	timeoutMs: number;
+	/** How long the client has to answer `start` or `fork`: longer for one that restores files. */
+	startTimeoutMs: number;
 	/** The features the client asked for that this server supports; absent when it asked for none. */
 	features?: readonly string[];
 	/** The sessions' AI launches, when the client offered `ai-credentials`. */
@@ -649,11 +672,20 @@ class RemoteSession {
 			this.#releaseAi();
 			throw new Error("The agent connection is closed.");
 		}
-		await within(
-			this.#started.promise,
-			this.#port.timeoutMs,
-			"The machine did not start the session.",
-		);
+		try {
+			await within(
+				this.#started.promise,
+				this.#port.startTimeoutMs,
+				"The machine did not start the session.",
+			);
+		} catch (error) {
+			// One that restores the Planner's saved files first says so, in Chopin's words.
+			if (
+				error instanceof Unanswered
+				&& this.#port.features?.includes(AGENT_FEATURES.portableIdle)
+			) throw new PlannerRestoringError(PLANNER_RESTORING);
+			throw error;
+		}
 		if (forkFrom) this.planner.forkedNatively = true;
 		return this.#session();
 	}
@@ -1934,6 +1966,9 @@ export class AgentLink {
 			},
 			revalidate: () => this.#recheck(),
 			timeoutMs: options.timeoutMs ?? OPERATION_TIMEOUT_MS,
+			startTimeoutMs: options.features?.includes(AGENT_FEATURES.portableIdle)
+				? options.restoreTimeoutMs ?? RESTORE_TIMEOUT_MS
+				: options.timeoutMs ?? OPERATION_TIMEOUT_MS,
 			...(options.features ? { features: options.features } : {}),
 			...(options.ai && options.features?.includes(AGENT_FEATURES.aiCredentials)
 				? { ai: options.ai }

@@ -261,6 +261,7 @@ export function linkServer(
 		ai?: AgentAi;
 		aiRetryMs?: number;
 		sessionHeldRetryMs?: number;
+		restoreTimeoutMs?: number;
 		/** False: a server without `ai` whose links still don't share their setup, as a deployment's. */
 		sharedSetup?: false;
 	} = {},
@@ -301,6 +302,9 @@ export function linkServer(
 					...(holds.sessionHeldRetryMs === undefined
 						? {}
 						: { sessionHeldRetryMs: holds.sessionHeldRetryMs }),
+					...(holds.restoreTimeoutMs === undefined
+						? {}
+						: { restoreTimeoutMs: holds.restoreTimeoutMs }),
 					register(_channelId, link) {
 						links.push(link);
 						return () => {

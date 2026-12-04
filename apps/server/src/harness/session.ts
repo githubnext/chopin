@@ -204,6 +204,14 @@ export type PlannerSessionDependencies = {
 	timeoutMs?: number;
 };
 
+/**
+ * The longest a remote Planner session takes to open, past which Chopin gives up on it. Its link
+ * bounds each answer of its own: a start the client restores files for (`RESTORE_TIMEOUT_MS`),
+ * then each start again of a session held elsewhere (three, `SESSION_HELD_RETRY_MS` apart), and a
+ * fork that falls back to a start, with room for the checks between.
+ */
+const REMOTE_OPEN_TIMEOUT_MS = 4 * 60_000;
+
 export async function openPlannerSession(
 	owner: ActiveOwnerBinding,
 	channel: PlannerChannel,
@@ -429,7 +437,7 @@ export async function openPlannerSession(
 		let deadline = new Promise<never>((_, reject) => {
 			timeout = setTimeout(
 				() => reject(new Error("Planner session timed out")),
-				deps.timeoutMs ?? 30_000,
+				deps.timeoutMs ?? (channel.harness === "remote" ? REMOTE_OPEN_TIMEOUT_MS : 30_000),
 			);
 		});
 		try {
