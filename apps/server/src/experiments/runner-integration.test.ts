@@ -6,6 +6,7 @@ import {
 	CONNECTOR_GUESTS_HEADER,
 	CONNECTOR_PLANNER_COMMAND_HEADER,
 } from "@chopin/protocol/connector";
+import { maskedTokens } from "@chopin/protocol/secret-text";
 import { wakePlanner } from "../chat/wake";
 import { poolServer } from "../testing/pool-runners";
 import { PoolQueue } from "./pool-queue";
@@ -1426,6 +1427,79 @@ describe("a runner's Planner record when storage fails", () => {
 			expect((await env.storage.machines.get(m1.id))?.plannerSaved).toBeUndefined();
 			expect(await env.runtime.runnerSaving(env.channel.id, m1.id)).toEqual({ lastTurn: { turn } });
 		} finally {
+			await env.cleanup();
+		}
+	});
+});
+
+describe("what the server's log says of a runner", () => {
+	/** What the log says of runners: each line, as said. */
+	let runnerLines = (said: { mock: { calls: unknown[][] } }) =>
+		said.mock.calls.map(call => String(call[0])).filter(line =>
+			line.startsWith("chopin: pool runner ")
+		);
+	/** A line names the machine, the document and why, and spans: nothing else, no token. */
+	let plain = (lines: string[]) => {
+		for (let line of lines) {
+			expect(line).toMatch(
+				/^chopin: pool runner (?:closed machine=[\w-]+ document=[\w-]+ reason=[a-z-]+ leased=\d+s attached=(?:\d+s|never)|notice machine=[\w-]+ document=[\w-]+ notice=[a-z-]+(?: reason=[a-z-]+)?)$/,
+			);
+			expect(maskedTokens(line)).toBe(line);
+		}
+	};
+
+	it("says once why a runner closed, how long after its lease and its Planner's attach", async () => {
+		let env = await poolServer();
+		let said = spyOn(console, "info").mockImplementation(() => {});
+		try {
+			let doc = env.channel.id;
+			let m1 = await env.connectPool("pool-1");
+			await env.runtime.plannerUsed(doc, false, "U_member");
+			expect((await m1.poll([])).planners).toHaveLength(1);
+			env.advance(60_000);
+			let link = await m1.backend(AGENT_FEATURES.portableIdle);
+			await link.next("attached");
+			await m1.poll([doc]);
+			env.advance(POOL_RUNNER_RELEASE_MS + 1_000);
+			await m1.poll([doc]).catch(() => {});
+			for (let i = 0; i < 3; i++) {
+				env.advance(15_000);
+				await env.req("GET", "/api/pool/demand", { login: "member" });
+			}
+			let lines = runnerLines(said);
+			expect(lines).toEqual([
+				`chopin: pool runner closed machine=${m1.id} document=${doc} reason=idle leased=${
+					Math.round((60_000 + POOL_RUNNER_RELEASE_MS + 1_000) / 1_000)
+				}s attached=${Math.round((POOL_RUNNER_RELEASE_MS + 1_000) / 1_000)}s`,
+			]);
+			plain(lines);
+		} finally {
+			said.mockRestore();
+			await env.cleanup();
+		}
+	});
+
+	it("says a Planner that never attached missed its start: the close, and what its people were told", async () => {
+		let env = await poolServer();
+		let said = spyOn(console, "info").mockImplementation(() => {});
+		try {
+			let doc = env.channel.id;
+			let m1 = await env.connectPool("pool-1");
+			await env.runtime.plannerUsed(doc, false, "U_member");
+			expect((await m1.poll([])).planners).toHaveLength(1);
+			env.advance(POOL_RUNNER_START_DEADLINE_MS);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			let lines = runnerLines(said);
+			expect(lines).toEqual([
+				`chopin: pool runner notice machine=${m1.id} document=${doc} notice=start-deadline`,
+				`chopin: pool runner closed machine=${m1.id} document=${doc} reason=start-deadline leased=${
+					POOL_RUNNER_START_DEADLINE_MS / 1_000
+				}s attached=never`,
+			]);
+			plain(lines);
+		} finally {
+			said.mockRestore();
 			await env.cleanup();
 		}
 	});

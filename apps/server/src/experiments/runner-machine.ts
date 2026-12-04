@@ -73,6 +73,8 @@ export type RunnerState = {
 	/** A launch of its document has started here. */
 	started: boolean;
 	quietSince?: number;
+	/** When its Planner last attached here, which the server's log of its close says. */
+	attachedAt?: number;
 	/**
 	 * Its document went unused (`unused`): once nothing of it is left to do here, it is released at
 	 * its next tick, without waiting out the release time. Its document used again clears it.
@@ -273,6 +275,11 @@ export type RunnerEffect =
 	/** The Planner its connector reports is adopted there, as its lease says the runner is its. */
 	| { type: "adopt-reported"; lease: RunnerLease }
 	| { type: "released"; document?: string }
+	/**
+	 * It closed, once in its life, for `why`: what the server's log says of it, with how long ago
+	 * it was leased and its Planner last attached there (none if it never did).
+	 */
+	| { type: "closed"; why: CloseWhy; document: string; leasedMs: number; attachedMs?: number }
 	| { type: "announce"; document?: string }
 	| { type: "answer"; status: 204 | 409; error?: "machine-leased" | "machine-not-drained" };
 
@@ -678,6 +685,7 @@ export function step(
 			// (g) refuses new turns, never one under way.
 			state.planner = event.turn === "running" ? "running-turn" : "idle";
 			state.saved = event.turn === "running" ? false : event.saved;
+			state.attachedAt = now;
 			if (state.saved) delete state.savedUnknown;
 			// One that attaches idle and saved to a runner that closes, or is gone, stops now.
 			if ((state.vm === "closing" || state.gone) && state.planner === "idle" && state.saved) {
@@ -887,6 +895,15 @@ export function step(
 	else delete state.quietSince;
 	state.stopping = stopping();
 	state.copies = state.pending.filter(endsCopy).length;
+	if (from.vm === "open" && state.vm === "closing" && state.lease && state.closeWhy) {
+		effects.push({
+			type: "closed",
+			why: state.closeWhy,
+			document: state.lease.document,
+			leasedMs: now - state.lease.at,
+			...state.attachedAt === undefined ? {} : { attachedMs: now - state.attachedAt },
+		});
+	}
 	// What its caller needs to carry an effect out, so it reads nothing of the state itself.
 	let lease = state.lease ?? from.lease;
 	for (let effect of effects) {

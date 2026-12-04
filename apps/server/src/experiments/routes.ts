@@ -923,6 +923,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			covered: await runnerCovers(machineId, documentId),
 		};
 	}
+	/** A span for the server's log, in whole seconds. */
+	let seconds = (ms: number) => `${Math.round(ms / 1_000)}s`;
 	/**
 	 * Commit what a runner becomes on an event, and carry out what it asks at once: its lease written
 	 * first, before anything is offered (false where it can't be, and nothing changes); the launches
@@ -978,6 +980,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				}
 				case "notice":
 					if (!effect.document) break;
+					console.info(
+						`chopin: pool runner notice machine=${machineId} document=${effect.document} `
+							+ `notice=${effect.notice}${effect.why ? ` reason=${effect.why}` : ""}`,
+					);
 					if (effect.notice === "start-deadline" || effect.notice === "start-failed") {
 						runnerStartMissed(effect.document, machineId, effect.notice);
 					} else {
@@ -1001,6 +1007,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					// nobody uses has its Planner placed as soon as someone opens it, whichever of the
 					// release and its going unused came first.
 					if (effect.document && inUse.has(effect.document)) runnerReleased.add(effect.document);
+					break;
+				case "closed":
+					console.info(
+						`chopin: pool runner closed machine=${machineId} document=${effect.document} `
+							+ `reason=${effect.why} leased=${seconds(effect.leasedMs)} attached=${
+								effect.attachedMs === undefined ? "never" : seconds(effect.attachedMs)
+							}`,
+					);
 					break;
 				case "announce":
 					if (effect.document) options.runnerChanged?.(effect.document);
