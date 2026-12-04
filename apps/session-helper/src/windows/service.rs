@@ -1,5 +1,5 @@
-//! The helper as a Windows service: installed and removed by Chopin's setup, run by the service
-//! manager as LocalSystem, started again by it if it stops unexpectedly.
+//! The helper as a Windows service: installed by Chopin's setup, run by the service manager as
+//! LocalSystem, started again by it if it stops unexpectedly.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,17 +8,16 @@ use std::time::{Duration, Instant};
 
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-	CloseHandle, LocalFree, ERROR_BUSY, ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_ALREADY_RUNNING,
-	ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_MARKED_FOR_DELETE,
+	CloseHandle, LocalFree, ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST,
 	ERROR_SERVICE_NOT_ACTIVE, HANDLE, HLOCAL, NO_ERROR,
 };
 use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
 use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
 use windows::Win32::System::Services::{
-	ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
-	OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, RegisterServiceCtrlHandlerExW, SetServiceObjectSecurity,
-	SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW, SC_ACTION, SC_ACTION_RESTART, SC_HANDLE,
-	SC_MANAGER_ALL_ACCESS, SC_STATUS_PROCESS_INFO, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
+	ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, OpenSCManagerW,
+	OpenServiceW, QueryServiceStatusEx, RegisterServiceCtrlHandlerExW, SetServiceObjectSecurity, SetServiceStatus,
+	StartServiceCtrlDispatcherW, StartServiceW, SC_ACTION, SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_ALL_ACCESS,
+	SC_STATUS_PROCESS_INFO, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
 	SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONTROL_INTERROGATE,
 	SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_FAILURE_ACTIONS_FLAG,
 	SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STATUS_PROCESS,
@@ -28,26 +27,14 @@ use windows::Win32::System::Threading::{
 	CreateEventW, OpenProcess, SetEvent, WaitForSingleObject, PROCESS_SYNCHRONIZE,
 };
 
-use super::{
-	endpoints, pipe,
-	platform::{WindowsPlatform, UNINSTALL_DELETE_TIMEOUT},
-	running, store, watch, Running, SERVICE,
-};
+use super::{endpoints, pipe, running, store, watch, SERVICE};
 use crate::endpoints::{install_path_safe, install_volume_root_safe, service_dacl_safe, SERVICE_DACL};
-use crate::helper::Helper;
-
-/// Admin-only SCM user-defined control code (`128..=255`): atomically checks under `Helper::lock`
-/// whether any recorded launch has a live session; refuses with `ERROR_BUSY` if any is live, or
-/// stops accepting new attaches/joins and stops the service if idle.
-const SERVICE_CONTROL_STOP_IF_IDLE: u32 = 128;
 
 static STOPPING: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 /// Manual-reset Windows event signaled by `control()` on stop.
 static STOP_EVENT: OnceLock<usize> = OnceLock::new();
 /// The service's status handle, as an address: the manager's handle is only ever used from here.
 static STATUS_HANDLE: OnceLock<usize> = OnceLock::new();
-/// Active `Helper` instance owned by `service_main`, used by `SERVICE_CONTROL_STOP_IF_IDLE`.
-static ACTIVE_HELPER: OnceLock<Arc<Running>> = OnceLock::new();
 
 struct ScHandle(SC_HANDLE);
 impl Drop for ScHandle {
@@ -103,18 +90,6 @@ unsafe extern "system" fn control(code: u32, _: u32, _: *mut core::ffi::c_void, 
 			NO_ERROR.0
 		}
 		SERVICE_CONTROL_INTERROGATE => NO_ERROR.0,
-		SERVICE_CONTROL_STOP_IF_IDLE => {
-			let Some(helper) = ACTIVE_HELPER.get() else {
-				return ERROR_SERVICE_CANNOT_ACCEPT_CTRL.0;
-			};
-			match helper.try_stop_if_idle() {
-				Ok(()) => {
-					trigger_stop();
-					NO_ERROR.0
-				}
-				Err(_) => ERROR_BUSY.0,
-			}
-		}
 		_ => ERROR_CALL_NOT_IMPLEMENTED.0,
 	}
 }
@@ -143,9 +118,8 @@ unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
 		eprintln!("Warning: {err}");
 	}
 	let served = running().and_then(|helper| {
-		let _ = ACTIVE_HELPER.set(helper.clone());
 		let watchers = watch::start(helper.clone(), stopping.clone());
-		// Report `SERVICE_RUNNING` only after ACTIVE_HELPER is set and the first pipe instance exists.
+		// Report `SERVICE_RUNNING` only once the first pipe instance exists.
 		let res = pipe::serve(&helper, stop_event.0, true, || report(SERVICE_RUNNING, 0));
 		stopping.store(true, Ordering::SeqCst);
 		watchers.join();
@@ -184,22 +158,11 @@ fn query_status(service: SC_HANDLE) -> Result<SERVICE_STATUS_PROCESS, String> {
 	Ok(status)
 }
 
-fn wait_for_stopped(
-	service: SC_HANDLE,
-	proc_handle: Option<OwnedHandle>,
-	timeout: Duration,
-	require_clean_exit: bool,
-) -> Result<(), String> {
+fn wait_for_stopped(service: SC_HANDLE, proc_handle: Option<OwnedHandle>, timeout: Duration) -> Result<(), String> {
 	let deadline = Instant::now() + timeout;
 	loop {
 		let cur = query_status(service)?;
 		if cur.dwCurrentState == SERVICE_STOPPED {
-			if require_clean_exit && (cur.dwWin32ExitCode != 0 || cur.dwServiceSpecificExitCode != 0) {
-				return Err(format!(
-					"{SERVICE} exited unexpectedly while stopping (win32={}, specific={}); SCM may restart it.",
-					cur.dwWin32ExitCode, cur.dwServiceSpecificExitCode
-				));
-			}
 			break;
 		}
 		if Instant::now() >= deadline {
@@ -217,7 +180,7 @@ fn wait_for_stopped(
 }
 
 /// Applies the protected `SERVICE_DACL` to `service` so only SYSTEM and Administrators hold
-/// `SERVICE_USER_DEFINED_CONTROL` (control 128), stop, start, or configuration rights, while
+/// `SERVICE_USER_DEFINED_CONTROL`, stop, start, or configuration rights, while
 /// unprivileged users keep query/status rights (`CCLCSWLORC`) needed by the connector.
 fn set_service_dacl(service: SC_HANDLE) -> Result<(), String> {
 	service_dacl_safe(SERVICE_DACL)?;
@@ -254,7 +217,7 @@ fn stop_and_wait(service: SC_HANDLE, timeout: Duration) -> Result<(), String> {
 			return Err(format!("Couldn't stop the helper service: {err}"));
 		}
 	}
-	wait_for_stopped(service, proc_handle, timeout, false)
+	wait_for_stopped(service, proc_handle, timeout)
 }
 
 fn start_and_wait(service: SC_HANDLE, timeout: Duration) -> Result<(), String> {
@@ -379,7 +342,7 @@ pub fn install(owner: &str) -> Result<(), String> {
 		};
 
 		// Restrict the service object DACL on both fresh install and upgrade so non-administrators
-		// cannot invoke control 128 (`SERVICE_USER_DEFINED_CONTROL`) or reconfigure/stop the service.
+		// cannot send it a user-defined control (`SERVICE_USER_DEFINED_CONTROL`) or reconfigure/stop it.
 		set_service_dacl(service.0)?;
 
 		let mut actions = [
@@ -407,128 +370,6 @@ pub fn install(owner: &str) -> Result<(), String> {
 
 		start_and_wait(service.0, Duration::from_secs(15))?;
 	}
-	Ok(())
-}
-
-fn live_sessions_error(live: &[String]) -> String {
-	if live.is_empty() {
-		"Cannot uninstall while Chopin launches are still running. Stop all running launches and try again.".into()
-	} else {
-		format!(
-			"Cannot uninstall while Chopin launches are still running ({}). Stop all running launches and try again.",
-			live.join(", ")
-		)
-	}
-}
-
-/// Asks the running service atomically (`SERVICE_CONTROL_STOP_IF_IDLE`, checked under `Helper::lock`)
-/// to stop only if no recorded launch has a live session. Once stopped, enables `SeDebugPrivilege`,
-/// undoes every remaining recorded launch with a bounded namespace deletion timeout, deletes all
-/// recorded `chopin-*` SAM local groups, and deletes the service and registry state only once every
-/// undo succeeds. If any undo fails after stopping, restarts the service so pending cleanup continues.
-pub fn uninstall() -> Result<(), String> {
-	endpoints::enable_debug_privilege()
-		.map_err(|e| format!("Uninstalling the helper requires SeDebugPrivilege to undo endpoint denies: {e}"))?;
-
-	let registry = store::RegistryStore::new();
-	let helper = Helper::new(
-		WindowsPlatform::new_bounded(UNINSTALL_DELETE_TIMEOUT),
-		registry,
-		store::owner().unwrap_or_default(),
-	);
-
-	let manager = ScHandle(
-		unsafe { OpenSCManagerW(None, None, SC_MANAGER_ALL_ACCESS) }
-			.map_err(|e| format!("Removing the helper needs administrator rights: {e}"))?,
-	);
-	let service = match unsafe { OpenServiceW(manager.0, &HSTRING::from(SERVICE), SERVICE_ALL_ACCESS) } {
-		Ok(handle) => Some(ScHandle(handle)),
-		Err(e) if e.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => None,
-		Err(e) => return Err(format!("The helper's service couldn't be opened: {e}")),
-	};
-
-	if let Some(ref svc) = service {
-		let status = query_status(svc.0)?;
-		if status.dwCurrentState == SERVICE_STOPPED {
-			let live = helper.live_sessions();
-			if !live.is_empty() {
-				let _ = start_and_wait(svc.0, Duration::from_secs(15));
-				return Err(live_sessions_error(&live));
-			}
-		} else {
-			let proc_handle = (status.dwProcessId != 0)
-				.then(|| unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, status.dwProcessId) }.ok().map(OwnedHandle))
-				.flatten();
-			let mut ctrl = SERVICE_STATUS::default();
-			match unsafe { ControlService(svc.0, SERVICE_CONTROL_STOP_IF_IDLE, &mut ctrl) } {
-				Ok(()) => {
-					// Windows SCM does not always propagate custom HandlerEx error codes back
-					// through ControlService; inspect whether the handler actually entered
-					// SERVICE_STOP_PENDING before waiting for SERVICE_STOPPED.
-					let mut state = ctrl.dwCurrentState;
-					if state == SERVICE_RUNNING {
-						std::thread::sleep(Duration::from_millis(100));
-						state = query_status(svc.0)?.dwCurrentState;
-					}
-					if state == SERVICE_RUNNING {
-						let live = helper.live_sessions();
-						if !live.is_empty() {
-							return Err(live_sessions_error(&live));
-						}
-						return Err(
-							"The helper service refused to stop because a launch was active or an older helper version is running. Stop all running launches and try again.".into(),
-						);
-					}
-					wait_for_stopped(svc.0, proc_handle, Duration::from_secs(30), true)?;
-				}
-				Err(err) if err.code() == ERROR_BUSY.to_hresult() => {
-					return Err(live_sessions_error(&helper.live_sessions()));
-				}
-				Err(err) if err.code() == ERROR_SERVICE_NOT_ACTIVE.to_hresult() => {
-					let live = helper.live_sessions();
-					if !live.is_empty() {
-						let _ = start_and_wait(svc.0, Duration::from_secs(15));
-						return Err(live_sessions_error(&live));
-					}
-				}
-				Err(err) => {
-					return Err(format!("Couldn't ask the helper service to stop if idle: {err}"));
-				}
-			}
-		}
-	} else {
-		let live = helper.live_sessions();
-		if !live.is_empty() {
-			return Err(live_sessions_error(&live));
-		}
-	}
-
-	if let Err(err) = helper.uninstall_cleanup() {
-		if let Some(ref svc) = service {
-			let _ = start_and_wait(svc.0, Duration::from_secs(15));
-		}
-		return Err(format!(
-			"Uninstall couldn't finish undoing all recorded state yet ({err}). Re-run uninstall to finish cleanup."
-		));
-	}
-
-	if let Some(svc) = service {
-		// Re-confirm the service is still stopped (not restarted by SCM after an unexpected crash)
-		// before deleting it and clearing persisted state.
-		let cur = query_status(svc.0)?;
-		if cur.dwCurrentState != SERVICE_STOPPED {
-			return Err(format!(
-				"{SERVICE} restarted while uninstall was finishing (state {}); re-run uninstall.",
-				cur.dwCurrentState.0
-			));
-		}
-		if let Err(err) = unsafe { DeleteService(svc.0) } {
-			if err.code() != ERROR_SERVICE_MARKED_FOR_DELETE.to_hresult() {
-				return Err(format!("The helper's service couldn't be deleted: {err}"));
-			}
-		}
-	}
-	store::forget_all();
 	Ok(())
 }
 

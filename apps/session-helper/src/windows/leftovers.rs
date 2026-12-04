@@ -4,8 +4,7 @@
 //! - Prevented: every agent account Windows makes for a launch is in BUILTIN\Agent Users, which is
 //!   refused the batch and service logons (`deny_logons`), so no scheduled task with stored or S4U
 //!   credentials, and no service, runs as one. A task that runs only while its account is signed in
-//!   uses the launch's own session: its programs are the launch's, which its job holds or ends. The
-//!   refusal stays when the helper is uninstalled: taking it back would only weaken the machine.
+//!   uses the launch's own session: its programs are the launch's, which its job holds or ends.
 //! - Swept: once a launch has ended, every scheduled task its account owns or runs as, and every
 //!   task folder it owns that is empty then, every WMI event subscription it created (filters,
 //!   consumers and their bindings), every service that runs as it, and every firewall rule it owns,

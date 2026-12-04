@@ -225,10 +225,6 @@ pub fn set_owner(sid: &str) -> Result<(), String> {
 	create_and_write(HKEY_LOCAL_MACHINE, STATE_KEY, &[("Owner", sid.to_string())])
 }
 
-pub fn forget_all() {
-	delete_key(HKEY_LOCAL_MACHINE, STATE_KEY);
-}
-
 #[derive(Clone)]
 pub struct RegistryStore {
 	root: HKEY,

@@ -44,14 +44,13 @@ pub fn running() -> Result<Arc<Running>, String> {
 	Ok(helper)
 }
 
-/// `install <owner SID>` and `uninstall`, run elevated by Chopin's setup; `service`, run by the
+/// `install <owner SID>`, run elevated by Chopin's setup; `service`, run by the
 /// service manager; `console`, the same as the service in a terminal, for tests.
 pub fn main(args: Vec<String>) -> i32 {
 	let result = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
 		// What a launch's programs are started by, as the launch's account.
 		["launch", job] => return jobs::launch(job),
 		["install", owner] => service::install(owner),
-		["uninstall"] => service::uninstall(),
 		// What setup asks before it is done: whether Windows gives a launch a network of its own here.
 		["probe"] => crate::helper::probe_network(&platform::WindowsPlatform::new()),
 		["service"] => service::run(),
@@ -74,7 +73,7 @@ pub fn main(args: Vec<String>) -> i32 {
 				served
 			})
 		}
-		_ => Err("Usage: chopin-session-helper install <owner SID> | uninstall | probe".into()),
+		_ => Err("Usage: chopin-session-helper install <owner SID> | probe".into()),
 	};
 	match result {
 		Ok(()) => 0,

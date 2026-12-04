@@ -38,10 +38,6 @@ const AGENT_USERS: &str = "SYSTEM\\CurrentControlSet\\Services\\IsolationSession
 /// Windows blocks it until every connection made in the namespace has left TIME_WAIT, minutes at most.
 const DELETE_WAIT_MS: u64 = 2_000;
 
-/// Maximum time `uninstall` waits for `HcnDeleteNamespace` before failing and keeping the record
-/// for retry instead of hanging indefinitely.
-pub const UNINSTALL_DELETE_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// Cap dynamically grown TCP table buffers at 16 MiB.
 const MAX_TCP_TABLE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -53,10 +49,6 @@ pub struct WindowsPlatform {
 	deleting: Arc<Mutex<HashSet<String>>>,
 	/// Callback invoked when a background `HcnDeleteNamespace` finishes after timeout.
 	on_deleted: Arc<OnceLock<NamespaceDoneHook>>,
-	/// When `Some(timeout)` (used by `uninstall`), `delete_compartment` waits up to `timeout` and
-	/// returns `Err` on timeout (keeping the record for retry) instead of returning `Deleted::Later`
-	/// or blocking forever.
-	blocking_timeout: Option<Duration>,
 	/// The launches' jobs the helper holds.
 	jobs: Arc<Jobs>,
 }
@@ -67,15 +59,8 @@ impl WindowsPlatform {
 			relays: Relays::default(),
 			deleting: Arc::default(),
 			on_deleted: Arc::default(),
-			blocking_timeout: None,
 			jobs: Arc::new(Jobs::new(super::jobs::process_limit())),
 		}
-	}
-
-	/// Variant used during `uninstall()`: waits up to `timeout` for each namespace deletion,
-	/// returning `Err` on timeout so the record is kept for retry rather than hanging forever.
-	pub fn new_bounded(timeout: Duration) -> WindowsPlatform {
-		WindowsPlatform { blocking_timeout: Some(timeout), ..Self::new() }
 	}
 
 	/// Registers the callback called once an asynchronous background `HcnDeleteNamespace` completes.
@@ -261,7 +246,7 @@ fn session_matches(session: u32, agent: &str, expected_sid: Option<&str>) -> boo
 				return user.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(expected));
 			}
 			Err(ref e) if e.code() == ERROR_PRIVILEGE_NOT_HELD.to_hresult() => {
-				// Running elevated (e.g. `uninstall` or tests) without LocalSystem's SeTcbPrivilege:
+				// Running elevated (as in tests) without LocalSystem's SeTcbPrivilege:
 				// resolve `domain\user` to a SID so domain accounts with the same short name never collide.
 				let Some(user) = wts_string(session, WTSUserName).filter(|u| !u.is_empty()) else { return false };
 				let domain = wts_string(session, WTSDomainName).unwrap_or_default();
@@ -330,27 +315,6 @@ impl Platform for WindowsPlatform {
 
 	fn delete_compartment(&self, record: &Record) -> Result<Deleted, String> {
 		let id = guid(&record.namespace)?;
-		if let Some(timeout) = self.blocking_timeout {
-			let (done, waited) = mpsc::channel();
-			std::thread::Builder::new()
-				.name("hcn-delete-uninstall".into())
-				.spawn(move || {
-					let mut said = PWSTR::null();
-					let result = unsafe { HcnDeleteNamespace(&id, Some(&mut said)) }.map_err(|e| hcn_error(e, said));
-					let _ = done.send(result);
-				})
-				.map_err(|e| format!("Couldn't start namespace deletion thread: {e}"))?;
-			return match waited.recv_timeout(timeout) {
-				Ok(Ok(())) => Ok(Deleted::Now),
-				Ok(Err(ref e)) if is_namespace_not_found(e) => Ok(Deleted::Now),
-				Ok(Err(e)) => Err(e),
-				Err(_) => Err(format!(
-					"Timed out after {} s waiting for Windows to delete network namespace {} (still held open or in TIME_WAIT).",
-					timeout.as_secs(),
-					record.namespace
-				)),
-			};
-		}
 		{
 			let mut deleting = self.deleting.lock().unwrap_or_else(|e| e.into_inner());
 			if !deleting.insert(record.namespace.clone()) {
