@@ -121,8 +121,8 @@ export function icaclsFolders(systemRoot = process.env.SystemRoot || "C:\\Window
 		},
 		async take(folder, sid) {
 			checkOwnFolder(folder);
-			// A group deleted since it was lent the folder, as an uninstall deletes every group the helper
-			// made, is one icacls can't name: its entries are taken out of the folder by its SID.
+			// A group deleted since it was lent the folder, as the helper's `drop` deletes a Planner's
+			// group, is one icacls can't name: its entries are taken out of the folder by its SID.
 			if (!sidKnown(sid)) {
 				takeSid(folder, sid);
 				return;

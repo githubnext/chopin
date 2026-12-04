@@ -209,7 +209,7 @@ pub fn install_path_safe(sddl: &str) -> Result<(), String> {
 
 /// Protected DACL applied to the `ChopinSessionHelper` service object at install (both create and
 /// upgrade): only SYSTEM (`SY`) and Administrators (`BA`) get full/control rights including
-/// `SERVICE_USER_DEFINED_CONTROL` (`CR`, needed for control 128), stop (`WP`), and reconfiguration
+/// `SERVICE_USER_DEFINED_CONTROL` (`CR`), stop (`WP`), and reconfiguration
 /// (`DC`); Authenticated Users (`AU`), Interactive (`IU`), and Service (`SU`) keep only read/status
 /// rights (`CCLCSWLORC` = query config/status, enumerate dependents, interrogate, read control) so
 /// the unprivileged connector can verify the service without being able to stop or control it.

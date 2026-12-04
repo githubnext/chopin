@@ -110,7 +110,7 @@ test.skipIf(!windows || !administrator())(
 			expect(sid).toMatch(/^S-1-5-21-/);
 			await icaclsFolders().lend(folder, sid, "change");
 			expect(access(folder)).toContain(`${name}:(OI)(CI)(M)`);
-			// Deleted outside chopin, as removing the session helper deletes every group it made.
+			// Deleted outside chopin, as the session helper's `drop` deletes a Planner's group.
 			execFileSync("net.exe", ["localgroup", name, "/delete"]);
 			expect(access(folder)).toContain(`${sid}:(OI)(CI)(M)`);
 			await icaclsFolders().take(folder, sid);

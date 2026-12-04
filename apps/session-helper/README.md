@@ -21,15 +21,14 @@ The helper accepts requests only over one local named pipe: `\\.\pipe\chopin-ses
 - **`attach`:** Acts only on an agent account that Windows recorded for the installed owner under a Chopin app (`RegistrationId` and `SID` in `HKLM\SYSTEM\CurrentControlSet\Services\IsolationSession\Data2\Users`), signed in to exactly one session matching the token **SID** (Security Identifier). It refuses if the account's SID is missing, if a prior record is still deleting, or if any required endpoint block fails (rolling back all partial steps). The relay forwards only to a port where every listener belongs to the owner, rechecked on every connection.
 - **`detach` and `sweep`:** Act only on sessions the helper itself recorded for the owner, never touching another application's network namespaces. A record is kept until both its endpoint deny entries and its HNS namespace are cleanly removed.
 
-### Install and uninstall
+### Install
+
+The helper is installed once, as a pool machine's image is made, and goes with the VM; it has no uninstall.
 
 - **`install <owner SID>`:**
   - Refuses to install if the binary or any ancestor directory up to the volume root is writable by non-administrators (expects an admin-only path such as `C:\Program Files\Chopin`).
-  - Protects the service object with a DACL granting control and stop rights (including user-defined control `128`) only to `SYSTEM` and Administrators, while allowing unprivileged users to read status and config.
+  - Protects the service object with a DACL granting control and stop rights (including user-defined controls) only to `SYSTEM` and Administrators, while allowing unprivileged users to read status and config.
   - Configures Service Control Manager (**SCM**) restart recovery for crashes and non-zero exits, and updates and restarts any existing install.
-- **`uninstall`:**
-  - Sends admin-only control `128` (stop-if-idle). Under the helper's state lock, if any launch session is still signed in, the service refuses without stopping. If idle, it blocks new `attach` and `join` requests, joins watcher threads, and exits cleanly (`SERVICE_STOPPED`).
-  - Enables `SeDebugPrivilege`, undoes all remaining recorded sessions, endpoint deny entries, and HNS namespaces within a bounded timeout, deletes all recorded `chopin-*` local groups, and deletes the service and registry state only after every cleanup succeeds. If any cleanup times out, it restarts the service so a retry can finish it.
 
 ## Threats it defends against
 

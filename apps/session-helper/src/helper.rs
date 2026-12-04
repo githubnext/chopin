@@ -4,7 +4,6 @@
 //! endpoint DACL edit together so watchers, detaches, and background deletions never race.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use crate::endpoints::Agent;
@@ -365,11 +364,8 @@ pub struct Helper<P: Platform, S: Store> {
 	/// The SID of the person the helper was installed for.
 	pub owner: String,
 	/// Guards all store record/group mutations and endpoint DACL edits together so watchers,
-	/// detaches, attaches, stop-if-idle checks, and async namespace completions never race.
+	/// detaches, attaches, and async namespace completions never race.
 	lock: Mutex<()>,
-	/// Set atomically under `lock` by `try_stop_if_idle` once zero live sessions exist so no new
-	/// attach or join can start while the service stops for uninstall.
-	stopping: AtomicBool,
 	/// Each Chopin's limits for its launches together, by app id, as its connector last said (it says
 	/// them again every few seconds, so a helper that started again soon knows them again).
 	pools: Mutex<BTreeMap<String, Pool>>,
@@ -383,7 +379,6 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			platform,
 			owner,
 			lock: Mutex::new(()),
-			stopping: AtomicBool::new(false),
 			pools: Mutex::new(store.pools().into_iter().collect()),
 			applied: Mutex::new(BTreeMap::new()),
 			store,
@@ -459,15 +454,10 @@ impl<P: Platform, S: Store> Helper<P, S> {
 				}
 			}
 			Request::Sweep => Response::Swept { ok: true, removed: self.sweep(caller) },
-			Request::Probe => {
-				if self.stopping.load(Ordering::Acquire) {
-					return Response::refused("stopping", "The helper service is stopping.");
-				}
-				match probe_network(&self.platform) {
-					Ok(()) => Response::Done { ok: true },
-					Err(error) => Response::refused("network-unavailable", error),
-				}
-			}
+			Request::Probe => match probe_network(&self.platform) {
+				Ok(()) => Response::Done { ok: true },
+				Err(error) => Response::refused("network-unavailable", error),
+			},
 			Request::Status => {
 				let _guard = self.lock();
 				let records: Vec<Record> = self.store.records().into_iter().filter(|r| r.owner == caller).collect();
@@ -576,28 +566,6 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		live
 	}
 
-	fn live_sessions_locked(&self) -> Vec<String> {
-		self.store
-			.records()
-			.into_iter()
-			.filter(|r| self.platform.sessions_of(&r.agent, r.sid.as_deref()).contains(&r.session))
-			.map(|r| r.agent)
-			.collect()
-	}
-
-	/// Atomically checks under `self.lock` whether any recorded launch still has a signed-in session.
-	/// If none is live, marks the helper as stopping (refusing any subsequent `attach` or `join`) and
-	/// returns `Ok(())`; otherwise leaves the helper running and returns `Err(live_agents)`.
-	pub fn try_stop_if_idle(&self) -> Result<(), Vec<String>> {
-		let _guard = self.lock();
-		let live = self.live_sessions_locked();
-		if !live.is_empty() {
-			return Err(live);
-		}
-		self.stopping.store(true, Ordering::SeqCst);
-		Ok(())
-	}
-
 	/// Removes what each ended launch's account left that would outlive it
 	/// (`Platform::remove_leftovers`), once no record names the account: nothing of it runs, or is
 	/// policed, any more. Its SID stays kept until that is done, through a helper that starts again.
@@ -624,12 +592,6 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			}
 		}
 		refused
-	}
-
-	/// Returns the agent names of all recorded launches whose Windows session is still signed in.
-	pub fn live_sessions(&self) -> Vec<String> {
-		let _guard = self.lock();
-		self.live_sessions_locked()
 	}
 
 	/// Deletes `record`'s namespace outside `self.lock`, then settles `namespace_deleted` under
@@ -672,9 +634,6 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		let rollback_ns: Option<(Record, &'static str, String)>;
 		{
 			let _guard = self.lock();
-			if self.stopping.load(Ordering::Acquire) {
-				return Response::refused("stopping", "The helper service is stopping.");
-			}
 			let records = self.store.records();
 			let existing = records.iter().find(|r| r.agent == agent);
 			let marker = self.platform.marker(caller, agent);
@@ -950,9 +909,6 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			return Response::refused("not-chopin", "That isn't one of this Chopin's Planner groups.");
 		}
 		let _guard = self.lock();
-		if self.stopping.load(Ordering::Acquire) {
-			return Response::refused("stopping", "The helper service is stopping.");
-		}
 		let Some(marker) = self.platform.marker(caller, agent).filter(|m| m.registration_id == app_id) else {
 			return Response::refused(
 				"not-yours",
@@ -1353,72 +1309,6 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		if (!live.is_empty() || !gone.is_empty()) && self.platform.enforce_endpoints(&live, &gone).is_ok() {
 			self.settle_gone_locked(&gone);
 		}
-	}
-
-	/// Undoes every recorded launch across the entire store (regardless of owner) and deletes all
-	/// recorded Planner groups only once every record has been undone and removed. Refuses if any
-	/// recorded launch still has a live session, and leaves remaining records/groups intact on error
-	/// for retry.
-	pub fn uninstall_cleanup(&self) -> Result<(), String> {
-		let live = self.live_sessions();
-		if !live.is_empty() {
-			return Err(format!(
-				"Chopin launches are still running ({}). Stop all running launches before uninstalling.",
-				live.join(", ")
-			));
-		}
-		let records = {
-			let _guard = self.lock();
-			self.store.records()
-		};
-		let mut errors = Vec::new();
-		for record in records {
-			if let Err(err) = self.detach(&record) {
-				errors.push(format!("record {}: {err}", record.agent));
-			}
-		}
-		if !errors.is_empty() {
-			return Err(errors.join("; "));
-		}
-		// What their sessions' stops left of their accounts' processes ends, and their records go, once
-		// Windows has ended them: a few passes.
-		for _ in 0..20 {
-			self.job_tick();
-			let ending = {
-				let _guard = self.lock();
-				self.store.records().iter().any(|r| r.deleting && r.job.is_some())
-			};
-			if !ending {
-				break;
-			}
-			std::thread::sleep(std::time::Duration::from_millis(250));
-		}
-		let remaining_records = {
-			let _guard = self.lock();
-			self.store.records()
-		};
-		if !remaining_records.is_empty() {
-			return Err(format!("{} recorded launch(es) still pending undo", remaining_records.len()));
-		}
-		// What their accounts left goes before the helper forgets them, or it isn't uninstalled.
-		let refused = self.leftovers_tick();
-		if !refused.is_empty() {
-			return Err(refused.join("; "));
-		}
-		let groups = {
-			let _guard = self.lock();
-			self.store.groups()
-		};
-		for group in groups {
-			match self.platform.delete_group(&group.name) {
-				Ok(()) => self.store.remove_group(&group.name),
-				Err(err) => errors.push(format!("group {}: {err}", group.name)),
-			}
-		}
-		if !errors.is_empty() {
-			return Err(errors.join("; "));
-		}
-		Ok(())
 	}
 }
 
@@ -2006,22 +1896,6 @@ mod tests {
 	}
 
 	#[test]
-	fn an_uninstall_removes_what_launches_left_first_and_refuses_while_windows_wont() {
-		let fake = fake();
-		let memory = Memory::default();
-		let helper = Helper::new(&fake, &memory, OWNER.into());
-		assert!(matches!(helper.handle(OWNER, attach("E3-M6")), Response::Attached { .. }));
-		// Its session has ended.
-		fake.lock().sessions.insert("E3-M6".into(), vec![]);
-		fake.lock().refuse_leftovers = Some("Task Scheduler isn't running.".into());
-		assert_eq!(helper.uninstall_cleanup(), Err("Task Scheduler isn't running.".into()));
-		assert_eq!((&memory).leftovers().len(), 1);
-		fake.lock().refuse_leftovers = None;
-		assert_eq!(helper.uninstall_cleanup(), Ok(()));
-		assert!((&memory).leftovers().is_empty());
-	}
-
-	#[test]
 	fn only_the_owner_and_only_its_chopin_sessions_get_a_network() {
 		let fake = fake();
 		let memory = Memory::default();
@@ -2335,72 +2209,6 @@ mod tests {
 		assert_eq!(helper.handle(OWNER, Request::Detach { agent: "K7-A8".into() }), Response::Done { ok: true });
 		assert_eq!(fake.lock().calls, ["map 4 -> 1", "stop relay 3", "delete ns-3"]);
 		assert_eq!(fake.lock().mapped.get(&4), Some(&1));
-	}
-
-	#[test]
-	fn stop_if_idle_refuses_live_sessions_and_blocks_new_attaches_once_accepted() {
-		let fake = fake();
-		let memory = Memory::default();
-		let helper = Helper::new(&fake, &memory, OWNER.into());
-		helper.handle(OWNER, attach("E3-M6"));
-
-		// Refuses while E3-M6 is signed in.
-		assert_eq!(helper.try_stop_if_idle(), Err(vec!["E3-M6".to_string()]));
-		// Normal requests keep working after a refusal.
-		assert_eq!(
-			helper.handle(OWNER, attach("E3-M6")),
-			Response::Attached { ok: true, compartment: 2, job: None, launcher: None }
-		);
-
-		// Even a deleting record whose session is still signed in (e.g. failed reset) blocks stop-if-idle.
-		fake.lock().fail_reset_mapping = true;
-		let _ = helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() });
-		assert_eq!(helper.try_stop_if_idle(), Err(vec!["E3-M6".to_string()]));
-
-		// Once E3-M6 signs out, stop-if-idle succeeds and blocks all future attaches and joins.
-		fake.lock().sessions.insert("E3-M6".into(), vec![]);
-		assert_eq!(helper.try_stop_if_idle(), Ok(()));
-		fake.lock()
-			.markers
-			.insert("K7-A8".into(), Marker { registration_id: APP.into(), sid: Some("S-1-5-21-1-2-3-1008".into()) });
-		fake.lock().sessions.insert("K7-A8".into(), vec![5]);
-		assert!(matches!(helper.handle(OWNER, attach("K7-A8")), Response::Refused { code: "stopping", .. }));
-		assert!(matches!(
-			helper.handle(OWNER, Request::Join { agent: "K7-A8".into(), app_id: APP.into(), group: GROUP.into() }),
-			Response::Refused { code: "stopping", .. }
-		));
-	}
-
-	#[test]
-	fn uninstall_cleanup_refuses_live_sessions_retains_state_on_timeout_and_cleans_orphans_and_groups() {
-		let fake = fake();
-		let memory = Memory::default();
-		let helper = Helper::new(&fake, &memory, OWNER.into());
-		helper.handle(OWNER, Request::Join { agent: "E3-M6".into(), app_id: APP.into(), group: GROUP.into() });
-		helper.handle(OWNER, attach("E3-M6"));
-
-		// Live session: refused without touching compartment, endpoints, or Planner group.
-		fake.lock().calls.clear();
-		assert!(helper.uninstall_cleanup().is_err());
-		assert!(fake.lock().calls.is_empty());
-		assert_eq!((&memory).records().len(), 1);
-		assert_eq!((&memory).groups().len(), 1);
-
-		// Session signs out (orphan); bounded namespace delete times out -> keeps record & group for retry.
-		fake.lock().sessions.insert("E3-M6".into(), vec![]);
-		fake.lock().fail_delete = true;
-		assert!(helper.uninstall_cleanup().is_err());
-		let kept = (&memory).records();
-		assert_eq!(kept.len(), 1);
-		assert!(kept[0].deleting && !kept[0].namespace_deleted);
-		assert_eq!((&memory).groups().len(), 1);
-
-		// Retry once namespace deletion succeeds -> removes record and deletes SAM local group.
-		fake.lock().fail_delete = false;
-		assert_eq!(helper.uninstall_cleanup(), Ok(()));
-		assert!((&memory).records().is_empty());
-		assert!((&memory).groups().is_empty());
-		assert!(fake.lock().calls.iter().any(|c| c == &format!("delete group {GROUP}")));
 	}
 
 	#[test]
