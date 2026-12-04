@@ -392,6 +392,7 @@ const STEPS: Record<string, string> = {
 	stage: "checking the programs this chopin carries",
 	programs: "putting the programs in place",
 	helper: "the session helper",
+	hns: "turning on the Host Networking Service (the Windows feature Containers-HNS)",
 	network: "checking that Windows makes each launch a network of its own",
 	projfs: "turning on the Projected File System",
 	ntlm: "the NTLM setting for file shares",
@@ -406,27 +407,42 @@ function ntlmWords(state: NtlmState) {
 }
 
 /**
- * What the elevated script said it did, in the person's words, and whether that was a refusal
- * (nothing done, which the exit code says).
+ * What the elevated script said it did, in the person's words, whether that was a refusal (nothing
+ * done, which the exit code says), and whether it works only once Windows restarts.
  */
 export function saidWords(
 	said: ElevatedResult["said"][number],
 	action: ElevatedRequest["action"],
 	/** Whom the helper serves: the person who asked, or the user `--for` named. */
 	who = "you",
-): { line: string; refused?: boolean } {
+): { line: string; refused?: boolean; restart?: boolean } {
 	switch (said.c) {
 		case "helper-installed":
 			return { line: `Installed and started the session helper, for ${who}.` };
 		case "helper-running":
 			return { line: `The session helper was already installed and running, for ${who}.` };
+		case "hns":
+			return {
+				line:
+					`Turned on the Windows feature Containers-HNS, which gives each launch a network of its own${
+						said.restart ? "; it works after Windows restarts" : ""
+					}.`,
+				...said.restart ? { restart: true } : {},
+			};
 		case "network":
 			return { line: "Windows makes each launch a network of its own here." };
+		case "network-restart":
+			return {
+				line:
+					"Whether Windows makes each launch a network of its own is checked once Windows restarts.",
+				restart: true,
+			};
 		case "projfs":
 			return {
 				line: `Turned on the Projected File System${
 					said.restart ? "; it works after Windows restarts" : ""
 				}.`,
+				...said.restart ? { restart: true } : {},
 			};
 		case "ntlm-unsupported":
 			return {
@@ -536,6 +552,68 @@ async function forAccount(user: string) {
 export const DECLINED_EXIT = 2;
 
 /**
+ * `ERROR_SUCCESS_REBOOT_REQUIRED`'s exit, as Windows' own installers end: done, and what it turned
+ * on works once Windows restarts, which setup never does itself.
+ */
+export const RESTART_EXIT = 3010;
+
+/** The `chopin windows setup` command as it was given, for the person to run again. */
+export function setupCommand(command: Extract<WindowsCommand, { action: "setup" }>) {
+	let quoted = (word: string) => /\s/.test(word) ? `"${word}"` : word;
+	return [
+		"chopin windows setup",
+		...command.forUser === undefined ? [] : [`--for ${quoted(command.forUser)}`],
+		...command.blockNtlm ? ["--block-ntlm"] : [],
+		...command.devPrograms === undefined ? [] : [`--dev-programs ${quoted(command.devPrograms)}`],
+	].join(" ");
+}
+
+/**
+ * What the elevated step's result says, line by line in the person's words (`error` for standard
+ * error), and the exit code it ends with: 1 when it was refused or stopped, `RESTART_EXIT` when what
+ * it turned on needs Windows to restart, after which `again`, the command as it was given, runs
+ * again; else 0.
+ */
+export function elevatedOutcome(
+	result: ElevatedResult,
+	action: ElevatedRequest["action"],
+	who?: string,
+	again = "chopin windows setup",
+): { lines: Array<{ text: string; error?: true }>; code: number } {
+	let lines: Array<{ text: string; error?: true }> = [];
+	let refused = false;
+	let restart = false;
+	for (let said of result.said) {
+		let words = saidWords(said, action, who);
+		if (words.restart) restart = true;
+		if (words.refused) {
+			refused = true;
+			lines.push({ text: words.line, error: true });
+		} else lines.push({ text: words.line });
+	}
+	if (!result.failed) {
+		if (refused) return { lines, code: 1 };
+		if (!restart) return { lines, code: 0 };
+		lines.push({ text: `Restart Windows to finish setting up, then run \`${again}\` again.` });
+		return { lines, code: RESTART_EXIT };
+	}
+	lines.push({
+		text: `It stopped at ${STEPS[result.failed] ?? result.failed}: ${result.error}`,
+		error: true,
+	});
+	let done = result.done.filter(step => step !== "check").map(step => STEPS[step] ?? step);
+	let left = result.left.map(step => STEPS[step] ?? step);
+	if (done.length) lines.push({ text: `Done: ${done.join("; ")}.`, error: true });
+	if (left.length) {
+		lines.push({
+			text: `Not done: ${left.join("; ")}. Running the same command again finishes it.`,
+			error: true,
+		});
+	}
+	return { lines, code: 1 };
+}
+
+/**
  * Asks Windows to run the elevated step for `request` (see `windows-setup-elevated.ts`), which the
  * person allows or not, and says what it did; a chopin elevated already runs it itself, with no
  * prompt. The session helper serves `owner`: the person who asked, unless `--for` named another.
@@ -545,6 +623,8 @@ async function elevate(
 	request: Omit<ElevatedRequest, "nonce" | "steps" | "system32" | "owner">,
 	info: MachineInfo,
 	owner: { sid: string; name?: string } = { sid: info.sid },
+	/** The command as it was given, which a restart asks to run again. */
+	again?: string,
 ): Promise<number> {
 	let system32 = systemDirectory();
 	let full: ElevatedRequest = {
@@ -597,23 +677,12 @@ async function elevate(
 		);
 		return 1;
 	}
-	let refused = false;
-	for (let said of result.said) {
-		let words = saidWords(said, request.action, owner.name);
-		if (words.refused) {
-			refused = true;
-			console.error(words.line);
-		} else console.log(words.line);
+	let outcome = elevatedOutcome(result, request.action, owner.name, again);
+	for (let line of outcome.lines) {
+		if (line.error) console.error(line.text);
+		else console.log(line.text);
 	}
-	if (!result.failed) return refused ? 1 : 0;
-	console.error(`It stopped at ${STEPS[result.failed] ?? result.failed}: ${result.error}`);
-	let done = result.done.filter(step => step !== "check").map(step => STEPS[step] ?? step);
-	let left = result.left.map(step => STEPS[step] ?? step);
-	if (done.length) console.error(`Done: ${done.join("; ")}.`);
-	if (left.length) {
-		console.error(`Not done: ${left.join("; ")}. Running the same command again finishes it.`);
-	}
-	return 1;
+	return outcome.code;
 }
 
 /** `chopin windows …`: the one-time setup, its undoing, and the file-share exceptions. */
@@ -680,6 +749,7 @@ export async function windowsCommand(args: string[]): Promise<void> {
 				: { ...base, action: "smb-exception", change: command.change, server: command.server },
 			info,
 			owner,
+			command.action === "setup" ? setupCommand(command) : undefined,
 		);
 	} finally {
 		files.done();
