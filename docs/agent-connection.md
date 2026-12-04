@@ -453,9 +453,28 @@ The connector mints a 15-minute `chopin_p_` token via `POST /api/connector/plann
 1. Read `CHOPIN_URL`, `CHOPIN_DOCUMENT`, and `CHOPIN_PLANNER_TOKEN` (never log tokens) and work inside `CHOPIN_WORKTREE`.
 2. When `CHOPIN_AI=chopin`, advertise `ai-credentials` and route model calls through the session's `ai` grants with `x-chopin-launch`.
 3. Connect to `/api/v1/agent` (`chopin.agent.v1`) and `attach` to `CHOPIN_DOCUMENT`.
-4. Negotiate `resumable-sessions` (recommended), re-read `CHOPIN_PLANNER_TOKEN_FILE` before reconnecting or after `401`, retry `503` / `retry: true`, and exit cleanly on `detach`, final `refused`, deleted token file, or `SIGTERM` (5-second grace before force kill).
+4. Negotiate `resumable-sessions` (recommended), re-read `CHOPIN_PLANNER_TOKEN_FILE` before reconnecting or after `401`, retry `503` / `retry: true`, and exit cleanly on `detach`, final `refused`, or deleted token file. On a final `refused`, close your sessions before exiting: Chopin ends the link that way when it [moves the Planner to another machine](#when-a-planner-moves-to-another-machine).
+5. Keep nothing you need only in memory or on the disk when the machine stops you. The machine's stop gives a backend no signal to act on: on Linux it ends the microVM at once, and on Windows it ends the backend's session after 5 seconds.
 
 The connector supervises crashed backends with exponential backoff (1 s to 5 min, resetting after 1 min uptime).
+
+### When a Planner moves to another machine
+
+Chopin can move an idle Planner (no running turn, no open question) to another machine, where its next turn runs. The move works like this:
+
+1. **On the old machine:** Chopin ends the Planner's link with a final `refused` and stops asking the machine to run it. The backend gets up to 30 seconds (`YIELD_CLOSE_MS`) to close its sessions and exit by itself. Then the machine stops it and removes its disk, its tokens and its agents' state, whether it is the machine owner's Planner or a teammate's.
+2. **Until it's gone:** the machine's Planner poll names the document as `leaving`. It stops once nothing of the launch is left there. A document Chopin places on the same machine again meanwhile starts once its last launch has gone.
+3. **On the new machine:** the Planner starts on a fresh disk and goes on from its Atomic sessions in its repository's database. Those sessions include the [worktree snapshot](https://docs.bastani.ai/worktree-snapshots) Atomic saves at the end of each turn that changes files: uncommitted edits, untracked files, and commits not yet pushed.
+
+A Planner's clone takes GitHub's branches as its source last fetched them, never the person's local branches. That way, a commit that exists only on the machine is in the snapshot.
+
+**What a move doesn't carry.** Anything outside the session and its snapshot stays behind and is gone with the disk:
+
+- **Git state beyond the working tree:** stashes, the reflog, what was staged rather than just changed, and local branches other than the checked-out one, with any commits only they have.
+- **Files the snapshot leaves out:** git-ignored files (build output, dependencies and caches, which `.atomic/blueprint.yaml` can rebuild), files over 5 MiB, secrets on Atomic's deny list (`.env*`, keys and the like), untracked nested repositories, and work in submodules. Commit and push submodule work before a Planner goes idle.
+- **Anything outside the working tree:** `/tmp`, subagents' artifact folders, and the state of agents other than Atomic (Copilot's, Claude's and Codex's own sessions).
+- **What the backend keeps in memory,** such as earlier sessions it could fork a thread from. Chopin starts such a thread with the transcript instead.
+- **Branches GitHub no longer has:** a branch force-pushed away on GitHub that the person's checkout still had when the Planner's clone was made counts as pushed. Its commits aren't in the snapshot, and Atomic restores the closest state it can reach and says so.
 
 ### Plan sources
 

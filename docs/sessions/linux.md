@@ -143,7 +143,8 @@ On first `chopin connect`, `chopin` downloads NVX (~275 MB) and builds your agen
 ### Normal teardown
 
 - **Process groups:** Each `nvx` launch runs in its own process group (including OpenVMM), recorded in `<base>/nvx/launches/<id>/launch.json`.
-- **Orderly stop:** Launches end when work finishes, the document is archived or reassigned, the machine is revoked or unpaired, or `chopin` stops. Stopping closes `stdin`, waits for the grace period (5 seconds for Planners), and kills the process group.
+- **Orderly stop:** Launches end when work finishes, the document is archived or reassigned, the machine is revoked or unpaired, or `chopin` stops. Stopping sends `SIGTERM` to the process group, which ends `nvx` and OpenVMM, and with them the microVM, at once. The workload inside gets no signal and no grace. Anything left in the group after 5 seconds is killed. A spare Planner, which reads `stdin`, first has its `stdin` closed and gets 1 second to exit by itself.
+- **A Planner that moves:** When Chopin moves an idle Planner to another machine, it ends the Planner's link first. The backend gets up to 30 seconds (`YIELD_CLOSE_MS`) to close its sessions and exit by itself before it is stopped. Its disk then goes, whoever's it is (see [When a Planner moves to another machine](../agent-connection.md#when-a-planner-moves-to-another-machine), which lists what a move doesn't carry).
 - **Temporary folders:** `nvx sandbox run` creates a temporary run folder (`nvx-sandbox-run-<id>` under `$TMPDIR` or `/tmp`) for OpenVMM logs and reports. `chopin` parses `--microvm-report` from `nvx`'s startup line and deletes that folder on exit. Connector scratch files (`<base>/git/<pid>/`, `<base>/nvx/check`) stay inside `<base>`.
 
 ### Crash recovery
