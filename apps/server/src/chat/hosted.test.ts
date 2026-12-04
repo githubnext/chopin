@@ -33,6 +33,9 @@ class GitHubAccess implements GitHub {
 	async organizationMembership() {
 		return undefined;
 	}
+	async teamMembership() {
+		return undefined;
+	}
 	async installations(): Promise<InstallationPage> {
 		return { installations: [], nextPage: undefined };
 	}

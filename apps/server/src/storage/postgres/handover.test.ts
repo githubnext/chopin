@@ -38,6 +38,7 @@ function spawn(port: number, extra: Record<string, string> = {}): Server {
 			GITHUB_APP_CLIENT_SECRET: "client-secret",
 			GITHUB_ALLOWED_USERS: "",
 			GITHUB_ALLOWED_ORGANIZATIONS: "",
+			GITHUB_ALLOWED_TEAMS: "",
 			PORT: String(port),
 			SESSION_ENCRYPTION_KEY: "22".repeat(32),
 			SERVER_HOST: "127.0.0.1",

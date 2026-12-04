@@ -26,7 +26,7 @@ export class AdmissionDenied extends Error {
 	}
 }
 
-/** Resolve provider identity and the instance-wide user/organization policy. */
+/** Resolve provider identity and the instance-wide user, organization and team policy. */
 export class Admission {
 	readonly #config: AuthConfig;
 	readonly #github: GitHub;
@@ -40,7 +40,8 @@ export class Admission {
 	}
 
 	get restricted(): boolean {
-		return !!this.#config.allowedUsers?.size || !!this.#config.allowedOrganizations?.size;
+		return !!this.#config.allowedUsers?.size || !!this.#config.allowedOrganizations?.size
+			|| !!this.#config.allowedTeams?.length;
 	}
 
 	async user(token: string): Promise<GitHubUser> {
@@ -97,14 +98,28 @@ export class Admission {
 			return { kind: "allowed", user };
 		}
 
-		let unavailable = false;
-		for (let organization of this.#config.allowedOrganizations ?? []) {
-			try {
+		// Only an active membership admits. A lookup that fails admits nobody, and stops no later
+		// organization or team from admitting.
+		let members = [
+			...[...this.#config.allowedOrganizations ?? []].map(organization => async () => {
 				let membership = await this.#github.organizationMembership(token, organization);
-				if (
-					membership?.state === "active"
-					&& (membership.role === "admin" || membership.role === "member")
-				) return { kind: "allowed", user };
+				return membership?.state === "active"
+					&& (membership.role === "admin" || membership.role === "member");
+			}),
+			...(this.#config.allowedTeams ?? []).map(team => async () => {
+				let membership = await this.#github.teamMembership(
+					token,
+					team.organization,
+					team.slug,
+					user.login,
+				);
+				return membership?.state === "active";
+			}),
+		];
+		let unavailable = false;
+		for (let member of members) {
+			try {
+				if (await member()) return { kind: "allowed", user };
 			} catch (err) {
 				if (err instanceof GitHubError && err.status === 401) throw err;
 				if (err instanceof GitHubError) unavailable = true;

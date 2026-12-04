@@ -20,6 +20,7 @@ import {
 	resourcesHeaders,
 } from "@chopin/protocol/connector";
 import { Admission } from "../auth/admission";
+import type { AllowedTeam } from "../auth/config";
 import { Machines } from "../auth/machines";
 import { Sessions } from "../auth/session";
 import { GitHubTokenError } from "../github/client";
@@ -92,8 +93,8 @@ async function setup(
 		repositoryStores?: RepositoryStores;
 		/** The chopin release this server recommends; `0.1.3` unless said. */
 		connectorVersion?: string | undefined;
-		/** Whom this Chopin admits: GitHub logins and organizations; everyone unless said. */
-		allowed?: { users?: string[]; organizations?: string[] };
+		/** Whom this Chopin admits: GitHub logins, organizations and teams; everyone unless said. */
+		allowed?: { users?: string[]; organizations?: string[]; teams?: AllowedTeam[] };
 		/** The GitHub logins of the pool's operators (CHOPIN_OPERATORS); none unless said. */
 		operators?: string[];
 	} = {},
@@ -180,6 +181,7 @@ async function setup(
 		encryptionKey: new Uint8Array(32).fill(3),
 		...(allowed?.users ? { allowedUsers: new Set(allowed.users) } : {}),
 		...(allowed?.organizations ? { allowedOrganizations: new Set(allowed.organizations) } : {}),
+		...(allowed?.teams ? { allowedTeams: allowed.teams } : {}),
 		...(operators ? { operators: new Set(operators) } : {}),
 	};
 	let refresh = { refuse: false, count: 0 };
@@ -3083,6 +3085,55 @@ test("a teammate's run gets no token once Chopin can't vouch for its starter, si
 	});
 	members.set("bob", true);
 	expect(await token()).toMatchObject({ starter: { login: "bob" } });
+});
+
+test("a signed-out teammate's run gets a token only while an allowed team still has them", async () => {
+	let members = new Map<string, boolean>();
+	let asked: Array<[string, string, string | undefined]> = [];
+	let { app } = fakeApp(new Set(["bob"]));
+	app.memberOf = async (organization, login, team) => {
+		asked.push([organization, login, team]);
+		return members.get(login);
+	};
+	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
+	let { alice, bob, request, pair, sessions } = await setup(undefined, {
+		app,
+		allowed: { users: ["alice"], teams: [{ organization: "org", slug: "core" }] },
+		implementations: () =>
+			({
+				build: async (document: string, id: string) => builds.get(`${document} ${id}`),
+				going: async () => [],
+				place: async () => {},
+				connected: async () => {},
+			}) as unknown as ImplementationConnector,
+	});
+	let connection = await pair(alice.cookie);
+	builds.set("D bob-build", {
+		repository: "org/repo",
+		starter: "bob",
+		machineId: connection.machine,
+	});
+	let token = () =>
+		request(
+			"/api/connector/github-token",
+			{ repository: "org/repo", purpose: "run", run: "bob-build", document: "D" },
+			undefined,
+			connection.machineToken,
+		).then(response => response.json());
+	await sessions.end(bob.id);
+	// Where the App can't read the team's organization's members, he is asked to sign in again.
+	expect(await token()).toMatchObject({
+		error: "starter-cannot-push",
+		message: expect.stringContaining("sign in to Chopin again"),
+	});
+	members.set("bob", false);
+	expect(await token()).toMatchObject({
+		error: "starter-cannot-push",
+		message: expect.stringContaining("is no longer admitted"),
+	});
+	members.set("bob", true);
+	expect(await token()).toMatchObject({ starter: { login: "bob" } });
+	expect(asked).toContainEqual(["org", "bob", "core"]);
 });
 
 /** Whether GitHub was asked to revoke each of `tokens`, waiting a little for it. */

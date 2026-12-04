@@ -3325,17 +3325,22 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/**
 	 * Whether Chopin still admits the person a launch is for. A sign-in of theirs here is rechecked
-	 * as every sign-in is. Without one, a list of people says it, and an allowed organization through
-	 * the App where it may read the organization's members; where neither can, Chopin can't confirm
-	 * it, and they are asked to sign in again.
+	 * as every sign-in is. Without one, a list of people says it, and an allowed organization or team
+	 * through the App where it may read the organization's members; where neither can, Chopin can't
+	 * confirm it, and they are asked to sign in again.
 	 */
 	async function stillAdmitted(user: { id: string; login: string }): Promise<Admitted> {
 		if (!auth.admission.restricted) return "admitted";
 		if (auth.config.allowedUsers?.has(user.login.toLowerCase())) return "admitted";
 		if (await auth.sessions.forUser(user.id)) return "admitted";
+		let groups: Array<{ organization: string; slug?: string }> = [
+			...[...auth.config.allowedOrganizations ?? []].map(organization => ({ organization })),
+			...auth.config.allowedTeams ?? [],
+		];
 		let unconfirmed = false;
-		for (let organization of auth.config.allowedOrganizations ?? []) {
-			let member = await options.app?.memberOf(organization, user.login).catch(() => undefined);
+		for (let { organization, slug } of groups) {
+			let member = await options.app?.memberOf(organization, user.login, slug)
+				.catch(() => undefined);
 			if (member) return "admitted";
 			if (member === undefined) unconfirmed = true;
 		}

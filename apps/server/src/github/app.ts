@@ -57,11 +57,12 @@ export interface GitHubApp {
 		person: { login: string; nodeId: string },
 	): Promise<Repository | undefined>;
 	/**
-	 * Whether `login` is an active member or owner of `organization`, asked with a token of the App's
-	 * installation there that only reads its members, given back at once. Undefined where the App
-	 * isn't installed on it or may not read its members.
+	 * Whether `login` is an active member or owner of `organization`, or with `team`, an active
+	 * member of that team there (its child teams' members included, as GitHub counts them), asked
+	 * with a token of the App's installation there that only reads its members, given back at once.
+	 * Undefined where the App isn't installed on it or may not read its members.
 	 */
-	memberOf(organization: string, login: string): Promise<boolean | undefined>;
+	memberOf(organization: string, login: string, team?: string): Promise<boolean | undefined>;
 }
 
 type Fetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -302,7 +303,11 @@ export class GitHubAppClient implements GitHubApp {
 		};
 	}
 
-	async memberOf(organization: string, login: string): Promise<boolean | undefined> {
+	async memberOf(
+		organization: string,
+		login: string,
+		team?: string,
+	): Promise<boolean | undefined> {
 		let org = encodeURIComponent(organization);
 		let found = await this.#request(`/orgs/${org}/installation`, this.jwt(), { missing: true });
 		let installation = found ? record(await found.json().catch(() => undefined)) : undefined;
@@ -322,14 +327,16 @@ export class GitHubAppClient implements GitHubApp {
 			throw new GitHubError("GitHub returned an invalid installation token");
 		}
 		try {
-			let answer = await this.#request(
-				`/orgs/${org}/memberships/${encodeURIComponent(login)}`,
-				token,
-				{ missing: true },
-			);
+			let who = encodeURIComponent(login);
+			let path = team === undefined
+				? `/orgs/${org}/memberships/${who}`
+				: `/orgs/${org}/teams/${encodeURIComponent(team)}/memberships/${who}`;
+			let answer = await this.#request(path, token, { missing: true });
 			let membership = answer ? record(await answer.json().catch(() => undefined)) : undefined;
 			return membership?.state === "active"
-				&& (membership.role === "admin" || membership.role === "member");
+				&& (team === undefined
+					? membership.role === "admin" || membership.role === "member"
+					: membership.role === "member" || membership.role === "maintainer");
 		} finally {
 			await this.revoke(token).catch(() => {});
 		}

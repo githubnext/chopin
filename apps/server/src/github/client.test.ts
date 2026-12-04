@@ -384,6 +384,55 @@ describe("the GitHub client", () => {
 			.rejects.toThrow("invalid organization membership");
 	});
 
+	it("reads a person's team membership with their own token", async () => {
+		let requested: Array<{ path: string; authorization: string | null }> = [];
+		let answers: Record<string, Response> = {
+			"/orgs/octo-org/teams/core/memberships/OctoCat": Response.json({
+				url: "https://api.test/teams/1/memberships/OctoCat",
+				role: "maintainer",
+				state: "active",
+			}),
+			"/orgs/octo-org/teams/invited/memberships/OctoCat": Response.json({
+				role: "member",
+				state: "pending",
+			}),
+			"/orgs/octo-org/teams/elsewhere/memberships/OctoCat": Response.json(
+				{ message: "Not Found" },
+				{ status: 404 },
+			),
+			"/orgs/octo-org/teams/hidden/memberships/OctoCat": Response.json(
+				{ message: "Resource not accessible by integration" },
+				{ status: 403 },
+			),
+			"/orgs/octo-org/teams/odd/memberships/OctoCat": Response.json({
+				role: "member",
+				state: "invited",
+			}),
+		};
+		let client = new GitHubClient({
+			fetch: async (input, init) => {
+				let url = new URL(String(input));
+				requested.push({
+					path: url.pathname,
+					authorization: new Headers(init?.headers).get("authorization"),
+				});
+				return answers[url.pathname]!;
+			},
+			endpoints: { api: "https://api.test" },
+		});
+		let ask = (team: string) => client.teamMembership("ghu_person", "octo-org", team, "OctoCat");
+
+		expect(await ask("core")).toEqual({ state: "active", role: "maintainer" });
+		expect(await ask("invited")).toEqual({ state: "pending", role: "member" });
+		expect(await ask("elsewhere")).toBeUndefined();
+		await expect(ask("hidden")).rejects.toMatchObject({ status: 403 });
+		await expect(ask("odd")).rejects.toThrow("invalid team membership");
+		expect(requested[0]).toEqual({
+			path: "/orgs/octo-org/teams/core/memberships/OctoCat",
+			authorization: "Bearer ghu_person",
+		});
+	});
+
 	it("grants channel access only through an active installation repository listing", async () => {
 		let requests = 0;
 		let now = 0;

@@ -6,6 +6,9 @@ import type { KeyObject } from "node:crypto";
 /** The GitHub App's own identity, with which it mints installation tokens for paired machines. */
 export type AppCredentials = { id: string; privateKey: KeyObject };
 
+/** A team GITHUB_ALLOWED_TEAMS names as `org/team-slug`, both in lowercase. */
+export type AllowedTeam = { organization: string; slug: string };
+
 export type AuthConfig = {
 	origin: string;
 	/** Origins the deployment was served from before APP_ORIGIN (PREVIOUS_ORIGINS). */
@@ -16,6 +19,7 @@ export type AuthConfig = {
 	encryptionKey: Uint8Array;
 	allowedUsers?: ReadonlySet<string>;
 	allowedOrganizations?: ReadonlySet<string>;
+	allowedTeams?: readonly AllowedTeam[];
 	/**
 	 * CHOPIN_OPERATORS: the GitHub logins, lowercase, of the people who manage the pool: pair its
 	 * machines, read its status, revoke them and set caps. None: nobody manages a pool.
@@ -29,6 +33,8 @@ export type AuthConfig = {
 
 const GITHUB_USER_LOGIN = /^[a-z0-9](?:[a-z0-9_-]{0,37}[a-z0-9_])?$/i;
 const GITHUB_ORGANIZATION_LOGIN = /^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,38}$/i;
+/** GitHub makes a team's slug from its name: lowercase letters, digits, `-` and `_`. */
+const GITHUB_TEAM_SLUG = /^[a-z0-9_-]+$/;
 
 function origin(raw: string | undefined, name = "APP_ORIGIN"): string {
 	if (!raw) throw new Error(`${name} is required`);
@@ -137,6 +143,23 @@ function allowed(
 	return new Set(values);
 }
 
+function teams(raw: string | undefined): readonly AllowedTeam[] | undefined {
+	if (!raw?.trim()) return undefined;
+	let found = new Map<string, AllowedTeam>();
+	for (let value of raw.split(",").map(value => value.trim().toLowerCase())) {
+		let [organization = "", slug = "", ...rest] = value.split("/");
+		if (
+			rest.length || !GITHUB_ORGANIZATION_LOGIN.test(organization) || !GITHUB_TEAM_SLUG.test(slug)
+		) {
+			throw new Error(
+				"GITHUB_ALLOWED_TEAMS must be a comma-separated list of org/team-slug entries",
+			);
+		}
+		found.set(value, { organization, slug });
+	}
+	return [...found.values()];
+}
+
 export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0.1"): AuthConfig {
 	let appSlug = process.env.GITHUB_APP_SLUG;
 	let clientId = process.env.GITHUB_APP_CLIENT_ID;
@@ -202,6 +225,7 @@ export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0
 			process.env.GITHUB_ALLOWED_ORGANIZATIONS,
 			GITHUB_ORGANIZATION_LOGIN,
 		),
+		allowedTeams: teams(process.env.GITHUB_ALLOWED_TEAMS),
 		operators: allowed("CHOPIN_OPERATORS", process.env.CHOPIN_OPERATORS, GITHUB_USER_LOGIN),
 	};
 }

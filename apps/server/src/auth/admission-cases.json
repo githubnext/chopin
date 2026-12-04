@@ -1,0 +1,419 @@
+{
+	"about": "Who Chopin's GitHub sign-in admits. Every service that admits whom Chopin admits runs these same cases, byte for byte, so they admit the same people. users, organizations and teams are GITHUB_ALLOWED_USERS, GITHUB_ALLOWED_ORGANIZATIONS and GITHUB_ALLOWED_TEAMS as written. GET /user answers 200 with login. github maps each other GET path to GitHub's answer: status, and body sent as JSON, or as it is when a string; a path not listed answers 404. expect is allowed, denied, unavailable (GitHub couldn't say and nothing admitted) or unauthenticated (GitHub refused the token).",
+	"cases": [
+		{
+			"name": "a listed login is admitted whatever its case, without asking any organization or team",
+			"users": "octocat,hubot",
+			"organizations": "octo-org,other-org",
+			"teams": "octo-org/core,octo-org/ops",
+			"login": "OctoCat",
+			"github": {
+				"/user/memberships/orgs/octo-org": { "status": 502 },
+				"/user/memberships/orgs/other-org": { "status": 502 },
+				"/orgs/octo-org/teams/core/memberships/OctoCat": { "status": 502 },
+				"/orgs/octo-org/teams/ops/memberships/OctoCat": { "status": 502 }
+			},
+			"expect": "allowed"
+		},
+		{
+			"name": "an active member of a listed organization is admitted",
+			"users": "octocat,hubot",
+			"organizations": "octo-org,other-org",
+			"teams": "octo-org/core,octo-org/ops",
+			"login": "Dave",
+			"github": {
+				"/user/memberships/orgs/octo-org": {
+					"status": 200,
+					"body": { "state": "active", "role": "member" }
+				}
+			},
+			"expect": "allowed"
+		},
+		{
+			"name": "an active admin of the second listed organization is admitted",
+			"users": "octocat,hubot",
+			"organizations": "octo-org,other-org",
+			"teams": "octo-org/core,octo-org/ops",
+			"login": "Dave",
+			"github": {
+				"/user/memberships/orgs/other-org": {
+					"status": 200,
+					"body": { "state": "active", "role": "admin" }
+				}
+			},
+			"expect": "allowed"
+		},
+		{
+			"name": "an active billing manager of a listed organization is not admitted",
+			"users": "octocat,hubot",
+			"organizations": "octo-org,other-org",
+			"teams": "octo-org/core,octo-org/ops",
+			"login": "Dave",
+			"github": {
+				"/user/memberships/orgs/octo-org": {
+					"status": 200,
+					"body": { "state": "active", "role": "billing_manager" }
+				}
+			},
+			"expect": "denied"
+		},
+		{
+			"name": "a pending member of a listed organization is not admitted",
+			"users": "octocat,hubot",
+			"organizations": "octo-org,other-org",
+			"teams": "octo-org/core,octo-org/ops",
+			"login": "Dave",
+			"github": {
+				"/user/memberships/orgs/octo-org": {
+					"status": 200,
+					"body": { "state": "pending", "role": "member" }
+				}
+			},
+			"expect": "denied"
+		},
+		{
+			"name": "someone in no listed organization or team is denied",
+			"users": "octocat,hubot",
+			"organizations": "octo-org,other-org",
+			"teams": "octo-org/core,octo-org/ops",
+			"login": "Dave",
+			"github": {},
+			"expect": "denied"
+		},
+		{
+			"name": "an active member of a listed team is admitted",
+			"users": "octocat,hubot",
+			"organizations": "octo-org,other-org",
+			"teams": "octo-org/core,octo-org/ops",
+			"login": "Dave",
+			"github": {
+				"/orgs/octo-org/teams/core/memberships/Dave": {
+					"status": 200,
+					"body": { "state": "active", "role": "member" }
+				}
+			},
+			"expect": "allowed"
+		},
+		{
+			"name": "an active maintainer of the second listed team is admitted",
+			"users": "octocat,hubot",
+			"organizations": "octo-org,other-org",
+			"teams": "octo-org/core,octo-org/ops",
+			"login": "Dave",
+			"github": {
+				"/orgs/octo-org/teams/ops/memberships/Dave": {
+					"status": 200,
+					"body": { "state": "active", "role": "maintainer" }
+				}
+			},
+			"expect": "allowed"
+		},
+		{
+			"name": "a pending member of a listed team is not admitted",
+			"users": "octocat,hubot",
+			"organizations": "octo-org,other-org",
+			"teams": "octo-org/core,octo-org/ops",
+			"login": "Dave",
+			"github": {
+				"/orgs/octo-org/teams/core/memberships/Dave": {
+					"status": 200,
+					"body": { "state": "pending", "role": "member" }
+				}
+			},
+			"expect": "denied"
+		},
+		{
+			"name": "pending everywhere is not admitted",
+			"users": "octocat,hubot",
+			"organizations": "octo-org,other-org",
+			"teams": "octo-org/core,octo-org/ops",
+			"login": "Dave",
+			"github": {
+				"/user/memberships/orgs/octo-org": {
+					"status": 200,
+					"body": { "state": "pending", "role": "admin" }
+				},
+				"/user/memberships/orgs/other-org": {
+					"status": 200,
+					"body": { "state": "pending", "role": "member" }
+				},
+				"/orgs/octo-org/teams/core/memberships/Dave": {
+					"status": 200,
+					"body": { "state": "pending", "role": "maintainer" }
+				},
+				"/orgs/octo-org/teams/ops/memberships/Dave": {
+					"status": 200,
+					"body": { "state": "pending", "role": "member" }
+				}
+			},
+			"expect": "denied"
+		},
+		{
+			"name": "an organization that refuses the lookup (403) doesn't keep out an active team member",
+			"users": "octocat,hubot",
+			"organizations": "octo-org,other-org",
+			"teams": "octo-org/core,octo-org/ops",
+			"login": "Dave",
+			"github": {
+				"/user/memberships/orgs/octo-org": {
+					"status": 403,
+					"body": { "message": "Resource not accessible by integration" }
+				},
+				"/orgs/octo-org/teams/core/memberships/Dave": {
+					"status": 200,
+					"body": { "state": "active", "role": "member" }
+				}
+			},
+			"expect": "allowed"
+		},
+		{
+			"name": "a team that fails (502) doesn't keep out an active organization member",
+			"users": "octocat,hubot",
+			"organizations": "octo-org,other-org",
+			"teams": "octo-org/core,octo-org/ops",
+			"login": "Dave",
+			"github": {
+				"/user/memberships/orgs/other-org": {
+					"status": 200,
+					"body": { "state": "active", "role": "member" }
+				},
+				"/orgs/octo-org/teams/core/memberships/Dave": { "status": 502 }
+			},
+			"expect": "allowed"
+		},
+		{
+			"name": "a team that refuses the lookup (403) doesn't keep out an active member of the next team",
+			"users": "octocat,hubot",
+			"organizations": "octo-org,other-org",
+			"teams": "octo-org/core,octo-org/ops",
+			"login": "Dave",
+			"github": {
+				"/orgs/octo-org/teams/core/memberships/Dave": { "status": 403 },
+				"/orgs/octo-org/teams/ops/memberships/Dave": {
+					"status": 200,
+					"body": { "state": "active", "role": "member" }
+				}
+			},
+			"expect": "allowed"
+		},
+		{
+			"name": "every organization says no and a team refuses the lookup (403): unavailable, not denied",
+			"users": "octocat,hubot",
+			"organizations": "octo-org,other-org",
+			"teams": "octo-org/core,octo-org/ops",
+			"login": "Dave",
+			"github": {
+				"/orgs/octo-org/teams/core/memberships/Dave": { "status": 403 }
+			},
+			"expect": "unavailable"
+		},
+		{
+			"name": "a pending team membership and another team that fails (502): unavailable",
+			"users": "octocat,hubot",
+			"organizations": "octo-org,other-org",
+			"teams": "octo-org/core,octo-org/ops",
+			"login": "Dave",
+			"github": {
+				"/orgs/octo-org/teams/core/memberships/Dave": {
+					"status": 200,
+					"body": { "state": "pending", "role": "member" }
+				},
+				"/orgs/octo-org/teams/ops/memberships/Dave": { "status": 502 }
+			},
+			"expect": "unavailable"
+		},
+		{
+			"name": "an organization that is rate-limited (429) with nothing else admitting: unavailable",
+			"users": "octocat,hubot",
+			"organizations": "octo-org,other-org",
+			"teams": "octo-org/core,octo-org/ops",
+			"login": "Dave",
+			"github": {
+				"/user/memberships/orgs/octo-org": {
+					"status": 429,
+					"body": { "message": "API rate limit exceeded" }
+				}
+			},
+			"expect": "unavailable"
+		},
+		{
+			"name": "an organization that fails (500) with nothing else admitting: unavailable",
+			"users": "octocat,hubot",
+			"organizations": "octo-org,other-org",
+			"teams": "octo-org/core,octo-org/ops",
+			"login": "Dave",
+			"github": {
+				"/user/memberships/orgs/other-org": { "status": 500 }
+			},
+			"expect": "unavailable"
+		},
+		{
+			"name": "a team membership in a state GitHub doesn't define: unavailable, never admitted",
+			"users": "octocat,hubot",
+			"organizations": "octo-org,other-org",
+			"teams": "octo-org/core,octo-org/ops",
+			"login": "Dave",
+			"github": {
+				"/orgs/octo-org/teams/core/memberships/Dave": {
+					"status": 200,
+					"body": { "state": "weird", "role": "member" }
+				}
+			},
+			"expect": "unavailable"
+		},
+		{
+			"name": "an active organization membership in a role GitHub doesn't define: unavailable, never admitted",
+			"users": "octocat,hubot",
+			"organizations": "octo-org,other-org",
+			"teams": "octo-org/core,octo-org/ops",
+			"login": "Dave",
+			"github": {
+				"/user/memberships/orgs/octo-org": {
+					"status": 200,
+					"body": { "state": "active", "role": "owner" }
+				}
+			},
+			"expect": "unavailable"
+		},
+		{
+			"name": "an organization's 200 whose body isn't JSON: unavailable, never admitted",
+			"users": "octocat,hubot",
+			"organizations": "octo-org,other-org",
+			"teams": "octo-org/core,octo-org/ops",
+			"login": "Dave",
+			"github": {
+				"/user/memberships/orgs/octo-org": { "status": 200, "body": "<html>active</html>" }
+			},
+			"expect": "unavailable"
+		},
+		{
+			"name": "a team's 200 whose body isn't JSON: unavailable, never admitted",
+			"users": "octocat,hubot",
+			"organizations": "octo-org,other-org",
+			"teams": "octo-org/core,octo-org/ops",
+			"login": "Dave",
+			"github": {
+				"/orgs/octo-org/teams/ops/memberships/Dave": {
+					"status": 200,
+					"body": "{\"state\":\"active\""
+				}
+			},
+			"expect": "unavailable"
+		},
+		{
+			"name": "GitHub refusing the token (401) on an organization lookup: unauthenticated, not denied",
+			"users": "octocat,hubot",
+			"organizations": "octo-org,other-org",
+			"teams": "octo-org/core,octo-org/ops",
+			"login": "Dave",
+			"github": {
+				"/user/memberships/orgs/octo-org": {
+					"status": 401,
+					"body": { "message": "Bad credentials" }
+				}
+			},
+			"expect": "unauthenticated"
+		},
+		{
+			"name": "GitHub refusing the token (401) on a team lookup: unauthenticated, not denied",
+			"users": "octocat,hubot",
+			"organizations": "octo-org,other-org",
+			"teams": "octo-org/core,octo-org/ops",
+			"login": "Dave",
+			"github": {
+				"/orgs/octo-org/teams/core/memberships/Dave": {
+					"status": 401,
+					"body": { "message": "Bad credentials" }
+				}
+			},
+			"expect": "unauthenticated"
+		},
+		{
+			"name": "teams only: an active member of a listed team is admitted",
+			"users": "",
+			"organizations": "",
+			"teams": "octo-org/core",
+			"login": "Dave",
+			"github": {
+				"/orgs/octo-org/teams/core/memberships/Dave": {
+					"status": 200,
+					"body": { "state": "active", "role": "member" }
+				}
+			},
+			"expect": "allowed"
+		},
+		{
+			"name": "teams only: an active member of an organization that isn't listed is denied",
+			"users": "",
+			"organizations": "",
+			"teams": "octo-org/core",
+			"login": "Dave",
+			"github": {
+				"/user/memberships/orgs/octo-org": {
+					"status": 200,
+					"body": { "state": "active", "role": "admin" }
+				},
+				"/orgs/octo-org/teams/ops/memberships/Dave": {
+					"status": 200,
+					"body": { "state": "active", "role": "maintainer" }
+				}
+			},
+			"expect": "denied"
+		},
+		{
+			"name": "a mixed-case team entry is asked about in lowercase",
+			"users": "",
+			"organizations": "",
+			"teams": " Octo-Org/Core ",
+			"login": "Dave",
+			"github": {
+				"/orgs/octo-org/teams/core/memberships/Dave": {
+					"status": 200,
+					"body": { "state": "active", "role": "member" }
+				}
+			},
+			"expect": "allowed"
+		},
+		{
+			"name": "a mixed-case organization entry is asked about in lowercase",
+			"users": "",
+			"organizations": "Octo-Org",
+			"teams": "",
+			"login": "Dave",
+			"github": {
+				"/user/memberships/orgs/octo-org": {
+					"status": 200,
+					"body": { "state": "active", "role": "member" }
+				}
+			},
+			"expect": "allowed"
+		},
+		{
+			"name": "users only: anyone not listed is denied, whatever their organizations and teams",
+			"users": "octocat",
+			"organizations": "",
+			"teams": "",
+			"login": "Dave",
+			"github": {
+				"/user/memberships/orgs/octo-org": {
+					"status": 200,
+					"body": { "state": "active", "role": "member" }
+				},
+				"/orgs/octo-org/teams/core/memberships/Dave": {
+					"status": 200,
+					"body": { "state": "active", "role": "member" }
+				}
+			},
+			"expect": "denied"
+		},
+		{
+			"name": "nothing configured admits every GitHub account",
+			"users": "",
+			"organizations": "",
+			"teams": "",
+			"login": "Dave",
+			"github": {},
+			"expect": "allowed"
+		}
+	]
+}

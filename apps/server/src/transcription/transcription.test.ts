@@ -195,6 +195,9 @@ class FakeGitHub implements GitHub {
 	async organizationMembership() {
 		return undefined;
 	}
+	async teamMembership() {
+		return undefined;
+	}
 	async installations() {
 		return { installations: [], nextPage: undefined };
 	}
