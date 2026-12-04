@@ -15,6 +15,7 @@ import {
 	POOL_RUNNER_SWITCH_SAVE_MS,
 } from "./runner-machine";
 import { runnerKey } from "./runner-key";
+import { CREDENTIAL_PURPOSES } from "./machine-may";
 
 /**
  * Traces of the PoolRunner TLA+ model run through the real server: routes, polls, fake pool and
@@ -142,6 +143,40 @@ describe("PoolRunner traces through the real server (integration, with faults)",
 			expect((await m2.poll([])).planners?.map((p: { id: string }) => p.id)).toEqual([
 				env.channel.id,
 			]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("D2. a runner whose spend is owed is handed nothing, of any kind, while its spend's storage write is retried (TSpent: no credential from the step that owes the spend)", async () => {
+		let failSpend = true;
+		let env = await poolServer({ failSpend: () => failSpend });
+		try {
+			let m1 = await env.connectPool("pool-1");
+			await env.runtime.plannerUsed(env.channel.id, false, "U_member");
+			expect((await m1.poll([])).planners).toHaveLength(1);
+			let l1 = await m1.backend(AGENT_FEATURES.portableIdle);
+			await l1.next("attached");
+			await m1.poll([env.channel.id]);
+			let may = () =>
+				Promise.all(
+					CREDENTIAL_PURPOSES.map(purpose =>
+						env.runtime.machineMay(m1.id, purpose, env.channel.id, "U_member")
+					),
+				);
+			expect(await may()).toEqual(CREDENTIAL_PURPOSES.map(() => true));
+			// Released: its credentials are revoked, and its spend's write fails, so the spend stays
+			// owed. It is still closing, yet nothing is handed to it, nor honoured, meanwhile.
+			env.advance(POOL_RUNNER_RELEASE_MS + 1_000);
+			await m1.poll([env.channel.id]).catch(() => {});
+			let state = env.runtime.runnerState(m1.id);
+			expect(state.vm).toBe("closing");
+			expect(state.pending.map(effect => effect.type)).toEqual(["persist-spend"]);
+			expect(await may()).toEqual(CREDENTIAL_PURPOSES.map(() => false));
+			failSpend = false;
+			await m1.poll([env.channel.id]).catch(() => {});
+			expect(env.runtime.runnerState(m1.id).vm).toBe("spent");
+			expect(await may()).toEqual(CREDENTIAL_PURPOSES.map(() => false));
 		} finally {
 			await env.cleanup();
 		}
