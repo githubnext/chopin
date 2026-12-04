@@ -235,6 +235,24 @@ test("a refresh refused because another instance rotated first uses that instanc
 	expect(spent).toEqual(new Set(["ghr_machine_1"]));
 });
 
+test("a refresh refused while another instance rotates tells of no refusal", async () => {
+	let { storage, create, paired, advance, refusals } = await setup();
+	let refused = create(async () => {
+		throw new GitHubTokenError("GitHub rejected the token refresh", 401, true);
+	});
+	let other = create();
+	let reauthorize = storage.machines.reauthorize.bind(storage.machines);
+	// The other instance rotates after this one found nothing newer, before it marks the machine.
+	storage.machines.reauthorize = async (...args) => {
+		await other.use(await other.authenticate(paired.token), async token => token);
+		return reauthorize(...args);
+	};
+	advance(28_800_000);
+	expect(await refused.use(await refused.authenticate(paired.token), async token => token))
+		.toBe("ghu_machine_2");
+	expect(refusals).toEqual([]);
+});
+
 test("a machine paired before the deployment moved keeps working and is re-encrypted under the new origin", async () => {
 	let { storage, create, paired, refreshed } = await setup();
 	let logged: unknown[][] = [];
