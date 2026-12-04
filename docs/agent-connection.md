@@ -184,6 +184,8 @@ A Planner that has been idle (no turn running, no question open) for 5 minutes g
 
 A Planner whose client doesn't offer the feature can't say whether its turns are saved. It gives its room only after 4 hours idle (`NONPORTABLE_YIELD_MS`), and only to work that no other connected machine can take now (otherwise the scaler adds one). What it hadn't saved there is dropped with its slot, and its document's Chat says: "This Planner's machine was needed for other work after 4 hours idle; files it hadn't saved there were dropped."
 
+What the machine does as the Planner leaves, and what a move carries and doesn't, is in [When a Planner moves to another machine](#when-a-planner-moves-to-another-machine).
+
 If a machine stops abruptly after a turn its client said wasn't saved, Chopin says in the document's Chat: "The last turn's file changes were on a machine that stopped before they were saved; its messages are kept."
 
 ### Capability catalog
@@ -481,7 +483,7 @@ The connector supervises crashed backends with exponential backoff (1 s to 5 min
 
 ### When a Planner moves to another machine
 
-Chopin can move an idle Planner (no running turn, no open question) to another machine, where its next turn runs. The move works like this:
+Chopin can move an idle Planner (no running turn, no open question) to another machine, where its next turn runs, when its client says its last turn is saved ([Moving an idle Planner](#moving-an-idle-planner)). The move works like this:
 
 1. **On the old machine:** Chopin ends the Planner's link with a final `refused` and stops asking the machine to run it. The backend gets up to 30 seconds (`YIELD_CLOSE_MS`) to close its sessions and exit by itself. Then the machine stops it and removes its disk, its tokens and its agents' state, whether it is the machine owner's Planner or a teammate's.
 2. **Until it's gone:** the machine's Planner poll names the document as `leaving`. It stops once nothing of the launch is left there. A document Chopin places on the same machine again meanwhile starts once its last launch has gone.
