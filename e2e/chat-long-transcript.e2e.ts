@@ -121,7 +121,17 @@ function documentKept(page: Page) {
 				request.addEventListener("error", () => resolve(false));
 				request.addEventListener("success", () => {
 					let db = request.result;
+					// Not kept yet while the page is still making its store.
+					if (!db.objectStoreNames.contains("states")) {
+						db.close();
+						resolve(false);
+						return;
+					}
 					let all = db.transaction("states").objectStore("states").count();
+					all.addEventListener("error", () => {
+						db.close();
+						resolve(false);
+					});
 					all.addEventListener("success", () => {
 						db.close();
 						resolve(all.result > 0);
