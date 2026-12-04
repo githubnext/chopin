@@ -404,7 +404,7 @@ chopin connect --agent atomic \
   --sandbox-write ~/.npm
 ```
 
-Host entries accept `host`, `*.host` (subdomains only), or `host:port` (defaulting to ports 80 and 443). Built-in public domains cannot resolve to private or loopback IPs, while your Chopin origin and `--sandbox-host` entries may target private corporate networks. No entry, yours included, reaches a cloud's metadata or host service: link-local addresses (`169.254.0.0/16`, `fe80::/10`), `fd00:ec2::/32`, and Azure's `168.63.129.16`, which hand out the machine's own identity.
+Host entries accept `host`, `*.host` (subdomains only), or `host:port` (defaulting to ports 80 and 443). Built-in public domains reach public unicast addresses only, while your Chopin origin and `--sandbox-host` entries may target private corporate networks. No entry, yours included, reaches a cloud's metadata or host service: link-local addresses (`169.254.0.0/16`, `fe80::/10`), `fd00:ec2::/32`, and Azure's `168.63.129.16`, which hand out the machine's own identity. The proxy reads every address with `ipaddr.js`, an IPv4 address mapped into IPv6 in any form as the IPv4 address it is, and checks both the addresses a name resolves to and the address each connection actually reaches.
 
 **Your loopback vs. the session's loopback:** A launch's `localhost` and `127.0.0.1` are private to that session (test servers and WebDrivers answer without hitting the proxy). The proxy refuses all loopback literals, and `--sandbox-host` rejects them. To let launches reach a service on your machine's loopback, allow it as `--sandbox-host host.chopin.internal:<port>` (see [The guest's loopback and the host's](sessions/linux.md#the-guests-loopback-and-the-hosts)).
 

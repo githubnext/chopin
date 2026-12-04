@@ -309,19 +309,36 @@ test("Chopin's own origin and the hosts the owner added are reached on a private
 
 test("a cloud's metadata or host service is never reached, named directly, through a name that resolves there, or as an owner's own host", async () => {
 	let port = listener("metadata");
+	// Each, and an IPv4 one mapped into IPv6 in every form it can be written: Node and the proxy
+	// connect to the IPv4 address whichever it is.
 	let metadata = [
 		"169.254.169.254",
 		"169.254.0.1",
 		"fd00:ec2::254",
+		"FD00:0EC2:0000::0254",
 		"fe80::a9fe:a9fe",
+		"fe80::1%eth0",
 		"168.63.129.16",
 		"::ffff:169.254.169.254",
+		"::ffff:a9fe:a9fe",
+		"::ffff:a83f:8110",
+		"0:0:0:0:0:ffff:a9fe:a9fe",
+		"0:0:0:0:0:ffff:169.254.169.254",
 	];
 	for (let address of metadata) expect(metadataAddress(address), address).toBe(true);
-	for (let address of ["140.82.112.3", "10.1.2.3", "fd00::1", "168.63.129.17"]) {
+	for (
+		let address of [
+			"140.82.112.3",
+			"10.1.2.3",
+			"fd00::1",
+			"168.63.129.17",
+			"fe8::1",
+			"::ffff:8c52:7003",
+		]
+	) {
 		expect(metadataAddress(address), address).toBe(false);
 	}
-	for (let address of metadata) {
+	for (let address of metadata.filter(address => !address.includes("%"))) {
 		// The owner listed the address itself, a name that resolves there, and a built-in name does.
 		let owner = address.includes(":") ? `[${address}]:${port}` : `${address}:${port}`;
 		let proxy = await startProxy({
@@ -343,6 +360,11 @@ test("a cloud's metadata or host service is never reached, named directly, throu
 			let tunnel = await ask(proxy, `CONNECT ${target} HTTP/1.1\r\nhost: ${target}\r\n\r\n`, "hi");
 			expect(tunnel, `${address} as ${target}`).toMatch(/^HTTP\/1\.1 4\d\d /);
 			expect(tunnel, `${address} as ${target}`).not.toContain("metadata:hi");
+			// A listed target the proxy reads (all but a mapped address written with dots, which a
+			// CONNECT line can't carry) is refused for where it leads.
+			if (!target.startsWith("metadata.google.internal") && !/:.*\./.test(target)) {
+				expect(tunnel, `${address} as ${target}`).toContain("resolves to a cloud metadata address");
+			}
 			let page = await ask(
 				proxy,
 				`GET http://${target}/metadata/identity/oauth2/token HTTP/1.1\r\nhost: ${target}\r\nmetadata: true\r\n\r\n`,
@@ -367,9 +389,22 @@ test("an address of this machine or its networks is private; a public one is not
 			"fe80::1",
 			"fd00::1",
 			"::ffff:127.0.0.1",
+			"::ffff:7f00:1",
+			"::ffff:a00:1",
+			"0:0:0:0:0:ffff:c0a8:101",
+			"FE80::1",
+			"fe80::1%eth0",
+			// Anything but a public unicast address: IPv4 embedded in IPv6 by NAT64 or 6to4, the
+			// documentation and broadcast ranges, Azure's host service, and what is no address.
+			"64:ff9b::a9fe:a9fe",
+			"2002:a9fe:a9fe::1",
+			"192.0.2.1",
+			"255.255.255.255",
+			"168.63.129.16",
+			"not-an-address",
 		]
 	) {
-		expect(privateAddress(address)).toBe(true);
+		expect(privateAddress(address), address).toBe(true);
 	}
 	for (let address of ["140.82.112.3", "172.32.0.1", "8.8.8.8", "2606:4700::1111"]) {
 		expect(privateAddress(address)).toBe(false);
