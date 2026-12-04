@@ -7,6 +7,7 @@ import { hostSize, resourcePool } from "./resources";
 import type { Launch, Sandbox } from "./sandbox";
 import { protectStateFolder } from "./windows-acl";
 import { ensureMxc, probeMxc } from "./windows-mxc";
+import { fetchTo } from "./download";
 import { createWindowsSandbox } from "./windows-sandbox";
 import { windowsChopinRoot, windowsTar } from "./windows-tools";
 
@@ -62,12 +63,6 @@ function sessionOf(pid: number) {
 		windowsHide: true,
 	}).trim();
 	return Number(line.split('","')[3]);
-}
-
-async function download(url: string, path: string) {
-	let response = await fetch(url, { redirect: "follow" });
-	if (!response.ok) throw new Error(`${url}: ${response.status}`);
-	await Bun.write(path, response);
 }
 
 /**
@@ -221,7 +216,7 @@ beforeAll(async () => {
 		mkdirSync(tokens, { recursive: true });
 		writeFileSync(join(tokens, "github"), `ghs_${side}`);
 	}
-	let wxcExec = await ensureMxc(base, process.arch as "x64" | "arm64", download, windowsTar());
+	let wxcExec = await ensureMxc(base, process.arch as "x64" | "arm64", fetchTo, windowsTar());
 	let probe = await probeMxc(wxcExec);
 	if (!probe.isolationSessions) {
 		throw new Error(
@@ -238,7 +233,7 @@ beforeAll(async () => {
 		}]]),
 		pool: resourcePool({ host: hostSize(), saved: {} }),
 		wxcExec,
-		download,
+		download: fetchTo,
 	});
 	// Both at once, so each looks while the other runs.
 	let outcomes = await Promise.all(

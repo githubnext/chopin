@@ -37,7 +37,6 @@ import { plannerSpares } from "./planner-spare";
 import { type LaunchGate, launchGate } from "./launch-gate";
 import {
 	createSandbox,
-	fetchTo,
 	guestUser,
 	type Launch,
 	makeDisk,
@@ -51,6 +50,7 @@ import {
 import { answerTokens } from "./testing/github-grant";
 import { diskImage, type SpareState } from "./workspace";
 import { guestFolder } from "./guests";
+import { fetchTo } from "./download";
 
 /**
  * Real microVMs, on this machine's KVM: what a guest can reach, write and keep. They run where
@@ -157,7 +157,7 @@ const SETUP_VM_MS = { build: 6 * 60_000, other: 2 * 60_000 };
 /**
  * What setting the suite up waits on, said on stderr as it goes: each download that fails or takes
  * a while, each microVM as it starts and ends, and every minute what is still going and for how
- * long. A download has its own deadlines (`DOWNLOAD_LIMITS`), a microVM `SETUP_VM_MS`, and setup
+ * long. A download has its own deadlines (`DOWNLOAD_LIMITS` in download.ts), a microVM `SETUP_VM_MS`, and setup
  * as a whole `SETUP_MS`, so a hang fails fast and names its step rather than running out the
  * hook's time with nothing said.
  */
