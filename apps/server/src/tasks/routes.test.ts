@@ -706,23 +706,33 @@ test("a build whose agent never started may say what it last printed, which goes
 			).toBe(true);
 		}
 		let error = "Local work failed. Inspect the connector terminal.";
-		let ended = await tool(context, connection.token, "report_implementation_build", {
+		let report = {
 			id: built.id,
 			state: "failed",
 			error,
 			lines,
-		});
+			idempotencyKey: crypto.randomUUID(),
+		};
+		let ended = await tool(context, connection.token, "report_implementation_build", report);
 		expect(ended).toEqual({ accepted: true, ending: { kind: "failed", error } });
+		// The same report again, after a lost answer, logs nothing more.
+		expect(await tool(context, connection.token, "report_implementation_build", report)).toEqual(
+			ended,
+		);
 		let snapshot = await (await context.call(context.path)).json();
 		expect(snapshot.build).toMatchObject({ state: "failed", error });
 		let shown = JSON.stringify([snapshot, buildNotices(context.plan)]);
 		expect(shown).not.toContain("bwrap");
 		expect(shown).not.toContain("refused");
-		let logged = warned.mock.calls.map(call => call.join(" ")).join("\n");
-		expect(logged).toContain(`build ${built.id} of document ${context.plan.id}`);
-		expect(logged).toContain("launcher: bwrap: Can't find source path /work/agent: No such file");
-		expect(logged).toContain("backend: token [redacted] was refused");
-		expect(logged).not.toContain("ghp_");
+		let logged = warned.mock.calls.map(call => call.join(" "))
+			.filter(said => said.includes("what it last printed"));
+		expect(logged).toHaveLength(1);
+		expect(logged[0]).toContain(`build ${built.id} of document ${context.plan.id}`);
+		expect(logged[0]).toContain(
+			"launcher: bwrap: Can't find source path /work/agent: No such file",
+		);
+		expect(logged[0]).toContain("backend: token [redacted] was refused");
+		expect(logged[0]).not.toContain("ghp_");
 	} finally {
 		warned.mockRestore();
 		await Plan.close(context.plan);

@@ -217,10 +217,13 @@ export class Experiments {
 	/**
 	 * A connector's failure report. The claim is checked on the record each write attempt reads, so a
 	 * report delayed past a retry cannot fail the next attempt; the same report again is a no-op.
+	 * `failed` says whether this report is what failed it, as the write that landed read it.
 	 */
-	failClaim(id: string, connectionId: string, generation: number, error: ClassifiedReason) {
+	async failClaim(id: string, connectionId: string, generation: number, error: ClassifiedReason) {
 		let progress = error.slice(0, 2000);
-		return this.mutate(id, value => {
+		let failed = false;
+		let value = await this.mutate(id, value => {
+			failed = false;
 			if (
 				value.state === "failed" && value.connectionId === connectionId
 				&& value.generation === generation && value.progress === progress
@@ -230,7 +233,9 @@ export class Experiments {
 			value.progress = progress;
 			value.expiresAt = 0;
 			delete value.candidate;
+			failed = true;
 		});
+		return { value, failed };
 	}
 	/** Return settled, unfinished work to its card under the same identity; Run starts it again. */
 	retry(id: string) {

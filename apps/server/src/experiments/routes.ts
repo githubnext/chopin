@@ -6004,20 +6004,25 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					value = await service.complete(id, connection.id, generation);
 					appTokens?.ended(id);
 				} else if (name === "fail_experiment") {
-					logLaunchLines(
-						`investigation ${id} of document ${current.documentId} on machine ${connection.machineId}`,
-						launchLines.optional().parse(args.lines),
-					);
+					let lines = launchLines.optional().parse(args.lines);
 					// Checked inside the write, so a report retried after a lost answer lands once and a
 					// report delayed past a retry is refused rather than failing the next attempt.
 					// Kept only where it is exactly a reason Chopin writes; an older connector's agent's
 					// words are told by their kind (`classifyIncoming`).
-					value = await service.failClaim(
+					let ended = await service.failClaim(
 						id,
 						connection.id,
 						generation,
 						classifyIncoming(z.string().max(2000).parse(args.error), { from: "connector" }),
 					);
+					value = ended.value;
+					// Logged once, by the report that failed it: never by one refused or repeated.
+					if (ended.failed) {
+						logLaunchLines(
+							`investigation ${id} of document ${current.documentId} on machine ${connection.machineId}`,
+							lines,
+						);
+					}
 					appTokens?.ended(id);
 				} else {
 					service.assertClaim(current, connection.id, generation);

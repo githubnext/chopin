@@ -1266,10 +1266,6 @@ export function implementationConnector(
 						lines?: LaunchLine[];
 						idempotencyKey?: string;
 					};
-					logLaunchLines(
-						`build ${build.id} of document ${plan.id} on machine ${connection.machineId}`,
-						lines,
-					);
 					let report: typeof sent & { reportKey?: string } = { ...sent, reportKey };
 					if (build.kind === "rebuild" && report.state === "stopped") {
 						// Only report_rebuild lands a rebuild; ending without it leaves the live base alone.
@@ -1314,6 +1310,12 @@ export function implementationConnector(
 						return { accepted: true };
 					}
 					await reportBuild(plan, connection.owner, connection.id, build.id, report);
+					// Once, as the build ends with the report: a repeat of it returned above, and a build
+					// put back in line didn't fail.
+					logLaunchLines(
+						`build ${build.id} of document ${plan.id} on machine ${connection.machineId}`,
+						lines,
+					);
 					// Its slot goes to the next build waiting on the machine now, not at the next poll.
 					if (report.state !== "running") connections.release(plan.id, connection.machineId);
 					// The machine's terminal and journal say how the build ended, as Chopin does.
