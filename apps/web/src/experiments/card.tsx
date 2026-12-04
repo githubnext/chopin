@@ -6,6 +6,8 @@ import type { InvestigationChild, InvestigationState } from "@chopin/experiment/
 import { AI_ACCOUNTS_PATH, noAiAccountRun } from "@chopin/protocol/ai-credentials";
 import { navigateTo } from "../chat/navigate";
 import { NO_MACHINE } from "../build-model";
+import { SessionStatusView } from "../session-status-view";
+import type { SessionStatus } from "../session-status";
 
 const ACTIVE: ReadonlySet<InvestigationState> = new Set(["queued", "running", "publishing"]);
 const SETTLED: ReadonlySet<InvestigationState> = new Set(["failed", "cancelled", "interrupted"]);
@@ -16,9 +18,9 @@ const REFUSALS: Record<string, string> = {
 	"document-locked": "This document is locked while it builds.",
 	"repository-forbidden": "You need push access to this repository.",
 	"invalid-state": "This investigation has already started or ended.",
-	"connection-forbidden": "That machine can’t run this investigation.",
-	"connection-unavailable": "The machine running it disconnected. Retry to run it on another.",
-	"workspace-busy": "The machine is busy. Try again when it finishes.",
+	"connection-forbidden": "No machine can run this investigation.",
+	"connection-unavailable": "Its session’s machine disconnected. Retry to run it on another.",
+	"workspace-busy": "Its machine is busy. Try again once it’s free.",
 	"child-document": "Investigations start only in a top-level document.",
 	"no-workspace": `${NO_MACHINE}.`,
 };
@@ -43,8 +45,10 @@ export function removableInvestigation(store: ExperimentStore, id: string): bool
 
 /** The inline card for one investigation, placed in the document by its id. */
 export function InvestigationReference(
-	{ store, id, userId, canEdit, locked, onRemove, onOpen, onApply }: {
+	{ store, id, userId, canEdit, locked, onRemove, onOpen, onApply, placement }: {
 		store: ExperimentStore;
+		/** Where the document's session stands while this waits for a machine, as Chat's strip says it. */
+		placement?: SessionStatus;
 		id: string;
 		userId: string;
 		canEdit: boolean;
@@ -103,6 +107,9 @@ export function InvestigationReference(
 			id={id}
 			notice={
 				<>
+					{state === "queued" && placement && (
+						<SessionStatusView density="line" status={placement} />
+					)}
 					{current?.buildBlocker && (
 						<p className="m-0 text-sm text-text-secondary">
 							<strong>Required before building:</strong> {current.buildBlocker}

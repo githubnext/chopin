@@ -1,0 +1,224 @@
+import type { Session } from "@chopin/protocol";
+
+/**
+ * Where a session runs, as a person sees it: one closed union of every state a person can see of
+ * its placement and start, with one status for each.
+ *
+ * A session is chopin at work for a document: its Planner, or a build or investigation of it. It
+ * runs on a machine of the server's pool, which Chopin starts and stops. `running`, `idle` and
+ * `away` say nothing: the session runs, nothing has asked for it, or its machine dropped for a
+ * moment and comes back by itself. Every other state says what happened and what comes next.
+ */
+export type SessionState =
+	| { kind: "running" }
+	| { kind: "idle" }
+	| { kind: "away" }
+	| { kind: "starting"; stopped?: string }
+	| { kind: "moved"; why: "start-moved" | "start-failed" }
+	| { kind: "resumed" }
+	| { kind: "machine-coming"; os: Os }
+	| { kind: "waiting"; position: number }
+	| { kind: "no-machine"; os: Os }
+	| { kind: "no-machine-of-size"; os: Os }
+	| { kind: "failed-after-retries" }
+	| { kind: "breaker-open" }
+	| { kind: "reconnecting" }
+	| { kind: "no-capable"; missing: string };
+
+export type Os = "linux" | "windows";
+
+/** How a status is drawn: neutral while things take their course, warning or danger when not. */
+export type SessionTone = "neutral" | "warning" | "danger";
+
+/** The glyph a status leads with, one meaning each. */
+export type SessionGlyph = "clock" | "connecting" | "server" | "moved" | "resumed" | "warning";
+
+/**
+ * One state's status: its tone and glyph, the one fact (`text`), what comes next or what to do
+ * (`next`), and at most one action. `passing` marks something that happened, which goes once the
+ * session moves on.
+ */
+export type SessionStatus = {
+	tone: SessionTone;
+	glyph: SessionGlyph;
+	text: string;
+	next: string;
+	action?: "retry" | "runners";
+	passing?: true;
+};
+
+const OS_NAME: Record<Os, string> = { linux: "Linux", windows: "Windows" };
+
+/** 1st, 2nd, 3rd, 4th, 11th, 21st. */
+export function ordinal(n: number): string {
+	let tens = n % 100;
+	if (tens >= 11 && tens <= 13) return `${n}th`;
+	return `${n}${["th", "st", "nd", "rd"][n % 10] ?? "th"}`;
+}
+
+/**
+ * The status of `state`, or nothing where there is nothing to say. Exhaustive: a state without a
+ * status is a type error here, and `session-status.test.ts` runs every one.
+ */
+export function sessionStatus(state: SessionState): SessionStatus | undefined {
+	switch (state.kind) {
+		case "running":
+		case "idle":
+		case "away":
+			return undefined;
+		case "starting":
+			return {
+				tone: "neutral",
+				glyph: "connecting",
+				text: "Starting on a machine",
+				next: state.stopped
+					? `It stopped before it connected: ${lowerFirst(state.stopped)}. Chopin is trying again.`
+					: "It takes messages once it's running.",
+			};
+		case "moved":
+			return {
+				tone: "neutral",
+				glyph: "moved",
+				text: "Starting on another machine",
+				next: state.why === "start-moved"
+					? "The last one didn't connect within 10 minutes."
+					: "It stopped on the last one before it connected.",
+				passing: true,
+			};
+		case "resumed":
+			return {
+				tone: "neutral",
+				glyph: "resumed",
+				text: "Starting on another machine",
+				next: "Its last machine stopped. The messages are kept.",
+				passing: true,
+			};
+		case "machine-coming":
+			return {
+				tone: "neutral",
+				glyph: "server",
+				text: `Every ${OS_NAME[state.os]} machine is busy`,
+				next: "Another one is starting for it.",
+			};
+		case "waiting":
+			return {
+				tone: "neutral",
+				glyph: "clock",
+				text: `Waiting for a machine, ${ordinal(state.position)} in line`,
+				next: "It starts as soon as one is free.",
+			};
+		case "no-machine":
+			return {
+				tone: "warning",
+				glyph: "server",
+				text: `This server has no ${OS_NAME[state.os]} machines yet`,
+				next: `Ask whoever runs this Chopin server to add ${OS_NAME[state.os]} runners.`,
+				action: "runners",
+			};
+		case "no-machine-of-size":
+			return {
+				tone: "neutral",
+				glyph: "server",
+				text: `${OS_NAME[state.os]} machines are changing size`,
+				next: "It starts once a machine of the new size is ready.",
+			};
+		case "failed-after-retries":
+			return {
+				tone: "danger",
+				glyph: "warning",
+				text: "This session couldn't start",
+				next: "It didn't start on 2 machines in a row.",
+				action: "retry",
+			};
+		case "breaker-open":
+			return {
+				tone: "warning",
+				glyph: "warning",
+				text: "No session can start right now",
+				next:
+					"Several in a row failed to start, so Chopin paused new starts. It tries again by itself.",
+			};
+		case "reconnecting":
+			return {
+				tone: "neutral",
+				glyph: "connecting",
+				text: "Reconnecting to its machine",
+				next: "Send your message again in a moment.",
+			};
+		case "no-capable":
+			return {
+				tone: "warning",
+				glyph: "server",
+				text: `No machine here can run ${state.missing}`,
+				next:
+					`Remove ${state.missing} from this document's needs, or ask an operator for a runner that has it.`,
+				action: "runners",
+			};
+	}
+}
+
+function lowerFirst(text: string): string {
+	return text.charAt(0).toLowerCase() + text.slice(1);
+}
+
+type Again = "start-moved" | "start-failed" | "machine-lost";
+type RunnerReason = "no-machine-for-os" | "no-machine-of-size" | "pool-start-paused";
+type FailureCode = "start-stalled" | "pool-start-paused";
+
+/** What the room says of the document's Planner and its runner, as the session's state is read from. */
+export type SessionFacts = {
+	planner?:
+		| (Session.PlannerAttachment & {
+			again?: Again;
+			failure?: Session.PlannerStartFailure & { code?: FailureCode | string };
+		})
+		| undefined;
+	runner?:
+		| (Pick<Session.Runner, "os" | "phase" | "position"> & { reason?: RunnerReason })
+		| undefined;
+};
+
+/**
+ * The state of a document's Planner session from the room's word of it and of its runner. The
+ * runner says where placement stands (in line, a machine coming, none of its OS or size, or new
+ * starts paused); the Planner says how its start went.
+ */
+export function plannerSessionState({ planner, runner }: SessionFacts): SessionState {
+	if (!planner || planner.state === "none") return { kind: "idle" };
+	if (planner.state === "attached") return { kind: "running" };
+	if (planner.state === "disconnected") return { kind: "away" };
+	if (planner.state === "held") return { kind: "reconnecting" };
+	let code = planner.failure?.code;
+	if (code === "pool-start-paused" || runner?.reason === "pool-start-paused") {
+		return { kind: "breaker-open" };
+	}
+	if (code === "start-stalled") return { kind: "failed-after-retries" };
+	let placing = placementState(runner);
+	if (placing) return placing;
+	if (planner.waiting !== undefined) return { kind: "waiting", position: planner.waiting };
+	if (planner.again === "machine-lost") return { kind: "resumed" };
+	if (planner.again) return { kind: "moved", why: planner.again };
+	return planner.failure
+		? { kind: "starting", stopped: planner.failure.reason }
+		: { kind: "starting" };
+}
+
+/**
+ * Where a build's or investigation's session stands from its runner alone: in line, a machine
+ * coming, or none of its OS or size. Nothing to say once it runs.
+ */
+export function placementState(runner: SessionFacts["runner"]): SessionState | undefined {
+	if (!runner?.phase) return undefined;
+	if (runner.phase === "waiting") {
+		if (runner.reason === "no-machine-for-os") return { kind: "no-machine", os: runner.os };
+		if (runner.reason === "no-machine-of-size") {
+			return { kind: "no-machine-of-size", os: runner.os };
+		}
+		if (runner.reason === "pool-start-paused") return { kind: "breaker-open" };
+		return runner.position === undefined
+			? { kind: "starting" }
+			: { kind: "waiting", position: runner.position };
+	}
+	if (runner.phase === "starting") return { kind: "machine-coming", os: runner.os };
+	return undefined;
+}

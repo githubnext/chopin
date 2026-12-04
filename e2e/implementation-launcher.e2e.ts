@@ -382,7 +382,7 @@ test("Build on a server with no pool says who can add machines to its pool", asy
 	await page.getByRole("button", { name: "Build plan", exact: true }).click();
 	let capsule = page.getByRole("button", { name: /^Build stopped/ });
 	await expect(capsule).toHaveAccessibleDescription(
-		"No machine can take this. Ask whoever runs this Chopin server to add machines to its pool.",
+		"No machine can run this. Ask whoever runs this Chopin server to add runners.",
 	);
 	// Nothing to run on a machine of the person's own: no command, and no way to connect one.
 	await expect(page.getByRole("button", { name: /Connect agent|Agent offline/ })).toHaveCount(0);
@@ -444,7 +444,7 @@ test(
 		await plan.click();
 		// The press went ahead; with no machine to take it, it stops there, not at the decision.
 		await expect(page.getByRole("button", { name: /^Build stopped/ })).toHaveAccessibleDescription(
-			"No machine can take this. Ask whoever runs this Chopin server to add machines to its pool.",
+			"No machine can run this. Ask whoever runs this Chopin server to add runners.",
 		);
 		await expect(
 			page.getByRole("group", { name: "Document view" })
@@ -509,7 +509,7 @@ test("a build whose agent was stopped at its time limit after every task reads a
 	let view = buildView(page);
 	await expect(view.getByText("Built", { exact: true })).toBeVisible();
 	await expect(
-		view.getByText("Every task finished, then its agent ran for 4 hours and chopin stopped it", {
+		view.getByText("Every task finished, then its session ran for 4 hours and Chopin stopped it", {
 			exact: true,
 		}),
 	).toBeVisible();

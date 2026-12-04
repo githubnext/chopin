@@ -116,7 +116,7 @@ test("the leak check flags every banned term in any form, and none of the plain 
 		"Build box stepped away. Your work is kept until 10:31 AM.",
 		"No machine is connected.",
 		"Connect a machine to get a reply.",
-		"Reconnect the machine to build.",
+		"This session's machine is offline. Build again once it's back.",
 		"The shelled output was upheld",
 		"Chopin",
 	];
@@ -271,18 +271,18 @@ test("a failed reply says what happened in plain words, in the banner and as it 
 test("the words for the states the user named are exactly theirs, with plain apostrophes", () => {
 	let say = (planner: Session.PlannerAttachment) =>
 		plannerSentence(plannerStatus(planner, "Build box")!);
-	expect(say({ state: "starting", login: "mona" })).toBe("Connecting to Build box");
+	expect(say({ state: "starting", login: "mona" })).toBe("Starting on a machine");
 	expect(
 		say({ state: "starting", login: "mona", failure: { attempts: 3, reason: "x", at: AT } }),
-	).toBe("Can't connect to Build box.");
+	).toBe("This session can't start.");
 	expect(say({ state: "disconnected", login: "mona" })).toBe(
-		"Build box is offline. Your work is kept.",
+		"This session's machine is offline. Your work is kept.",
 	);
 	expect(plannerSentence(plannerStatus({ state: "disconnected", login: "mona" }, "Build box", AT)!))
-		.toMatch(/^Build box is offline\. Last seen .+\.$/);
-	expect(say({ state: "none" })).toBe("No machine is connected.");
+		.toMatch(/^This session's machine is offline, last seen .+\.$/);
+	expect(say({ state: "none" })).toBe("No machine is running this session yet.");
 	expect(say({ state: "held", login: "mona", until: AT })).toMatch(
-		/^Build box stepped away\. Your work is kept until \d{1,2}:\d{2}/,
+		/^This session's machine stepped away\. Your work is kept until \d{1,2}:\d{2}/,
 	);
 	for (let status of statuses()) expect(plannerSentence(status)).not.toContain("\u2019");
 });
@@ -424,7 +424,7 @@ test("every reason Build plan waits and every refusal Build shows is plain, mach
 	}
 	// The two reasons that used to name the Planner are among them, so this is not vacuous.
 	expect(reasons).toContain(CONNECT_MACHINE_TO_BUILD);
-	expect(reasons).toContain("Reconnect the machine to build");
+	expect(reasons).toContain("This session's machine is offline. Build again once it's back");
 	expectPlain("Build plan's reasons", reasons);
 
 	let refusals = [
@@ -452,7 +452,7 @@ test("every reason Build plan waits and every refusal Build shows is plain, mach
 	] as const;
 	let shown = refusals.map(([message, code]) => draftRefusalCopy(message, code));
 	expect(shown.filter(Boolean)).toHaveLength(refusals.length);
-	expect(shown).toContain("Reconnect the machine to build.");
+	expect(shown).toContain("This session's machine is offline. Build again once it's back.");
 	expect(shown).toContain(`${CONNECT_MACHINE_TO_BUILD}.`);
 	expectPlain("Build's refusals", shown.filter(Boolean) as string[]);
 });
@@ -470,9 +470,11 @@ test("Build plan says why it waits plainly, in the inert button's tooltip and de
 	let connect = plan(CONNECT_MACHINE_TO_BUILD);
 	expect(connect).toContain('aria-label="Build plan"');
 	expect(decode(connect)).toContain(`data-tooltip="${CONNECT_MACHINE_TO_BUILD}"`);
-	let reconnect = plan("Reconnect the machine to build");
+	let reconnect = plan("This session's machine is offline. Build again once it's back");
 	expect(reconnect).toContain('aria-label="Build plan"');
-	expect(decode(reconnect)).toContain('data-tooltip="Reconnect the machine to build"');
+	expect(decode(reconnect)).toContain(
+		`data-tooltip="This session's machine is offline. Build again once it's back"`,
+	);
 	expectPlain("Build plan's tooltip", words(reconnect));
 });
 

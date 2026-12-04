@@ -204,7 +204,9 @@ test("nothing of the document's remote Planner is drawn in Chat, a screen reader
 		let detaching = await trace(composer, height, async () => {
 			await client!.detach();
 			await expect(announced(page)).toHaveText(
-				new RegExp(`^@${HANDLE}'s machine stepped away\\. Your work is kept until \\d{1,2}:\\d{2}`),
+				new RegExp(
+					`^This session's machine stepped away\\. Your work is kept until \\d{1,2}:\\d{2}`,
+				),
 			);
 		});
 		expect(inBetween(detaching)).toEqual([]);
@@ -220,7 +222,7 @@ test("nothing of the document's remote Planner is drawn in Chat, a screen reader
 		let said = await heard(page);
 		expect(said).toHaveLength(3);
 		expect(said[0]).toBe(NONE);
-		expect(said[1]).toMatch(/^@mona's machine stepped away\. Your work is kept until /);
+		expect(said[1]).toMatch(/^This session's machine stepped away\. Your work is kept until /);
 		expect(said[2]).toBe(NONE);
 		await expect(status).toHaveCount(0);
 		expect(await surface.boundingBox()).toMatchObject({
@@ -640,7 +642,7 @@ test("a Planner whose connection drops is shown as disconnected for longer than 
 		expect(held).toBeDefined();
 
 		// Disconnected, not stopped: the page says so, and the Decision is as it was.
-		let away = `@${HANDLE}'s machine is offline. Your work is kept.`;
+		let away = "This session's machine is offline. Your work is kept.";
 		await expectTold(page, away);
 		// The machine's state is not told in Chat.
 		await expect(chatPane(page).getByText(/The machine (disconnected|reconnected)/)).toHaveCount(0);
@@ -686,7 +688,7 @@ test("a Planner whose connection drops is shown as disconnected for longer than 
 			resume: held!,
 		});
 		// A screen reader is told the machine is back; nothing is drawn of it.
-		await expect(announced(page)).toContainText("The machine is back.");
+		await expect(announced(page)).toContainText("This session's machine is back.");
 		await expect(planner).toHaveCount(0);
 		// Nothing confirms it in Chat.
 		await expect(chatPane(page).getByText(/The machine (disconnected|reconnected)/)).toHaveCount(0);

@@ -1,0 +1,16 @@
+/* Each state as the composer draws it: its strip over a field standing in for the composer's own. */
+.session-status-plate {
+	display: grid;
+	gap: calc(var(--spacing) * 4);
+	max-width: 30rem;
+}
+.session-status-plate-field {
+	position: relative;
+	padding: calc(var(--spacing) * 3);
+	border-radius: var(--radius-lg);
+	background: var(--color-page);
+	box-shadow: var(--shadow-resting);
+	outline: var(--edge-width) solid var(--color-edge);
+	color: var(--color-text-tertiary);
+	font-size: var(--text-sm);
+}

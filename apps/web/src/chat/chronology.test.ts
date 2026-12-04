@@ -110,7 +110,7 @@ describe("what only this browser shows", () => {
 	});
 
 	it("keeps a notice right under the message it answers, and drops one whose message is gone", () => {
-		let notice = said("unanswered-m", system, "03:40", "No machine is connected to reply.");
+		let notice = said("unanswered-m", system, "03:40", "No machine is free to reply yet.");
 		let entries = [said("m", alex, "03:10"), said("later", chopin, "03:20")];
 		expect(rows(entries, localRows([], { m: notice }))).toEqual([
 			"m",

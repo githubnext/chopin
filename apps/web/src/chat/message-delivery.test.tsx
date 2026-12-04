@@ -104,12 +104,12 @@ test("while the page's connection banner shows, a message's Couldn't send gives 
 		payload: { requestId: crypto.randomUUID(), text: "@chopin outline it", to: "planner" },
 		handle: "ana",
 		ts: 1_700_000_000,
-		failure: "No machine is connected to reply.",
+		failure: "No machine is free to reply yet.",
 	}]) as LocalEntry[];
 	let offline = render([failed!], true);
 	expect(offline).not.toContain("data-chat-failed");
 	expect(offline).not.toContain("Couldn&#x27;t send.");
-	expect(offline).not.toContain("No machine is connected to reply.");
+	expect(offline).not.toContain("No machine is free to reply yet.");
 	expect(offline).toContain("outline it");
 	expect(menuOf(failed!, "ana", true)).toEqual({
 		delete: false,

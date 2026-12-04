@@ -16,6 +16,7 @@ import { NavigationPlate } from "./plates/navigation";
 import { ResolvedCommentsPlate } from "./plates/resolved-comments";
 import { RunningBuildPlate } from "./plates/running-build";
 import { BuildStatusPlate } from "./plates/build-status";
+import { SessionStatusPlate } from "./plates/session-status";
 
 /** Each plate owns a `plates/<name>.tsx` and `.css` pair; surfaces.css imports the styles. */
 export function Surfaces() {
@@ -28,6 +29,7 @@ export function Surfaces() {
 			<AiAccountsPlate />
 			<ConversationPlate />
 			<RunningBuildPlate />
+			<SessionStatusPlate />
 			<BuildStatusPlate />
 			<PlanStatePlate />
 			<IdentityPlate />

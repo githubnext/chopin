@@ -202,7 +202,7 @@ test("the Planner's connection is told in a machine's words when the socket is u
 	expect(step(INITIAL_MEMORY, { planner: away }).view).toMatchObject({
 		phase: "dropped",
 		layer: "planner",
-		text: "Build box is offline. Your work is kept.",
+		text: "This session's machine is offline. Your work is kept.",
 	});
 	let held = plannerStatus({ state: "held", login: "mona", until: AT }, "Build box");
 	expect(step(INITIAL_MEMORY, { planner: held }).view).toMatchObject({
@@ -216,7 +216,7 @@ test("a machine being connected to reconnects", () => {
 	expect(step(INITIAL_MEMORY, { planner: starting }).view).toMatchObject({
 		phase: "reconnecting",
 		layer: "planner",
-		text: "Connecting to Build box",
+		text: "Starting on a machine",
 	});
 });
 
@@ -231,7 +231,7 @@ test("a machine that cannot be connected to is dropped, and is said in one sente
 		phase: "dropped",
 		layer: "planner",
 		plannerKind: "cant-start",
-		text: "Can't connect to Build box.",
+		text: "This session can't start.",
 	});
 	// Its why and its steps are chopin's note's How to fix (`machine-fix.ts`), never a bar.
 	expect(offlineBar(view)).toBeUndefined();
@@ -243,7 +243,7 @@ test("no machine at all is dropped, with nothing to retry from here", () => {
 	expect(view).toMatchObject({
 		phase: "dropped",
 		layer: "planner",
-		text: "No machine is connected.",
+		text: "No machine is running this session yet.",
 	});
 	expect("action" in view).toBe(false);
 	expect(offlineBar(view)).toBeUndefined();
@@ -368,7 +368,7 @@ test("a Planner state that carried on through a loss is not said again, and a di
 		planner: plannerStatus({ state: "disconnected", login: "mona" }, "Build box"),
 	}).view;
 	let said = connectionSpeech(NOTHING_SPOKEN, away)!;
-	expect(said.said).toBe("Build box is offline. Your work is kept.");
+	expect(said.said).toBe("This session's machine is offline. Your work is kept.");
 	let lost = connectionSpeech(said.spoken, step(INITIAL_MEMORY, { socket: "lost" }).view)!;
 	let back = connectionSpeech(lost.spoken, run({ socket: "lost" }, {}).view)!;
 	// The loss is over and the same machine is still away: nothing more to say about it.
@@ -376,7 +376,7 @@ test("a Planner state that carried on through a loss is not said again, and a di
 	let starting = step(INITIAL_MEMORY, {
 		planner: plannerStatus({ state: "starting", login: "mona" }, "Build box"),
 	}).view;
-	expect(connectionSpeech(back.spoken, starting)?.said).toBe("Connecting to Build box");
+	expect(connectionSpeech(back.spoken, starting)?.said).toBe("Starting on a machine");
 });
 
 test("a withheld Planner status clears the live region without saying the same state twice", () => {
@@ -392,7 +392,7 @@ test("a withheld Planner status clears the live region without saying the same s
 	let starting = step(INITIAL_MEMORY, {
 		planner: plannerStatus({ state: "starting", login: "mona" }, "Build box"),
 	}).view;
-	expect(connectionSpeech(gap.spoken, starting)?.said).toBe("Connecting to Build box");
+	expect(connectionSpeech(gap.spoken, starting)?.said).toBe("Starting on a machine");
 	// Gone for good, it is said again when it comes back.
 	let gone = connectionSpeech(gap.spoken, { phase: "online" })!;
 	expect(gone.spoken).toBe(NOTHING_SPOKEN);
@@ -471,11 +471,11 @@ test("distinct dropped Planner states are each spoken once, including a return t
 		[FAILING(2), "Build box"],
 	]);
 	expect(result.heard).toEqual([
-		"No machine is connected.",
-		expect.stringMatching(/^@mona's machine stepped away\. Your work is kept until /),
-		"No machine is connected.",
-		"Build box is offline. Your work is kept.",
-		"Can't connect to Build box.",
+		"No machine is running this session yet.",
+		expect.stringMatching(/^This session's machine stepped away\. Your work is kept until /),
+		"No machine is running this session yet.",
+		"This session's machine is offline. Your work is kept.",
+		"This session can't start.",
 	]);
 });
 
@@ -489,14 +489,14 @@ test("a state is not said again when it is entered again after only a gap in whi
 			[FAILING(3), null],
 			[FAILING(4), "Build box"],
 		]).heard,
-	).toEqual(["Can't connect to Build box."]);
+	).toEqual(["This session can't start."]);
 	expect(told([[STARTING, "Box B"], [STARTING, null], [STARTING, "Box B"]]).heard).toEqual([
-		"Connecting to Box B",
+		"Starting on a machine",
 	]);
 	// A different state is said once it is named, however long the gap before it was.
 	expect(told([[STARTING, "Box B"], [AWAY, null], [AWAY, null], [AWAY, "Box C"]]).heard).toEqual([
-		"Connecting to Box B",
-		"Box C is offline. Your work is kept.",
+		"Starting on a machine",
+		"This session's machine is offline. Your work is kept.",
 	]);
 	// A first state is not said at all until a machine is named for it.
 	expect(told([[STARTING, null], [STARTING, null]])).toEqual({ heard: [], text: "" });
@@ -504,14 +504,14 @@ test("a state is not said again when it is entered again after only a gap in whi
 
 test("a Planner state that carried on through a loss is not said again, a different one is said once, and a healthy return forgets it", () => {
 	expect(told([[AWAY, "Box B"], [AWAY, "Box B", true], [AWAY, "Box B"]]).heard).toEqual([
-		"Box B is offline. Your work is kept.",
+		"This session's machine is offline. Your work is kept.",
 		"Connecting\u2026 Your changes are kept.",
 		"Back online. Your changes are synced",
 	]);
 	// Another machine's name for the same state is still the state carrying on.
 	let carried = told([[AWAY, "Box B"], [AWAY, "Box C", true], [AWAY, "Box C"]]).heard;
 	expect(carried.filter(words => words.includes("is offline"))).toEqual([
-		"Box B is offline. Your work is kept.",
+		"This session's machine is offline. Your work is kept.",
 	]);
 	// Healthy again by the time the connection returns: nothing more is said of it, and it is said
 	// again if it recurs.
@@ -523,20 +523,20 @@ test("a Planner state that carried on through a loss is not said again, a differ
 		[AWAY, "Box B"],
 	]);
 	expect(recurring.heard.filter(words => words.includes("is offline"))).toEqual([
-		"Box B is offline. Your work is kept.",
-		"Box B is offline. Your work is kept.",
+		"This session's machine is offline. Your work is kept.",
+		"This session's machine is offline. Your work is kept.",
 	]);
 });
 
 test("a state is said again when it is entered again after the Planner was healthy or gone", () => {
 	expect(told([[STARTING, "Box B"], [HEALTHY, null], [STARTING, null], [STARTING, "Box B"]]))
 		.toEqual({
-			heard: ["Connecting to Box B", "Connecting to Box B"],
-			text: "Connecting to Box B",
+			heard: ["Starting on a machine", "Starting on a machine"],
+			text: "Starting on a machine",
 		});
 	expect(told([[STARTING, "Box B"], [undefined, null], [STARTING, "Box B"]]).heard).toEqual([
-		"Connecting to Box B",
-		"Connecting to Box B",
+		"Starting on a machine",
+		"Starting on a machine",
 	]);
 });
 
@@ -552,7 +552,7 @@ test("a machine that returns after its drop was shown says so, and that the repl
 		expect(view).toEqual({
 			phase: "resumed",
 			layer: "planner",
-			text: "The machine is back. The reply kept going.",
+			text: "This session's machine is back. The reply kept going.",
 			caught: "2 new messages",
 		});
 	}
@@ -567,7 +567,7 @@ test("a reply that is gone when the machine returns is said to have ended, never
 		expect(view).toEqual({
 			phase: "resumed",
 			layer: "planner",
-			text: "The machine is back. The reply ended while it was away.",
+			text: "This session's machine is back. The reply ended while it was away.",
 			caught: "1 new message",
 		});
 	}
@@ -581,7 +581,7 @@ test("no reply running when the machine dropped means nothing is claimed about o
 	expect(view).toEqual({
 		phase: "resumed",
 		layer: "planner",
-		text: "The machine is back.",
+		text: "This session's machine is back.",
 		caught: "Nothing new while it was away.",
 	});
 });
@@ -607,7 +607,7 @@ test("a machine that is starting or failing to start after a drop was shown keep
 	);
 	expect(view).toMatchObject({
 		phase: "resumed",
-		text: "The machine is back. The reply kept going.",
+		text: "This session's machine is back. The reply kept going.",
 	});
 });
 
@@ -632,7 +632,7 @@ test("a return is told only once the transcript on screen is this socket's own, 
 	let arrived = step(waiting.memory, { plannerAttached: true, turn: "t1", messages: 12 });
 	expect(arrived.view).toMatchObject({
 		phase: "resumed",
-		text: "The machine is back. The reply kept going.",
+		text: "This session's machine is back. The reply kept going.",
 		caught: "Nothing new while it was away.",
 	});
 });
@@ -683,7 +683,7 @@ test("the machine's return is spoken once, and spoken again after a later drop",
 	let said = connectionSpeech(NOTHING_SPOKEN, away.view)!;
 	let back = step(away.memory, { plannerAttached: true });
 	let returned = connectionSpeech(said.spoken, back.view)!;
-	expect(returned.said).toBe("The machine is back. Nothing new while it was away.");
+	expect(returned.said).toBe("This session's machine is back. Nothing new while it was away.");
 	expect(connectionSpeech(returned.spoken, back.view)).toBeUndefined();
 	expect(connectionSpeech(returned.spoken, { phase: "online" })).toEqual({
 		spoken: NOTHING_SPOKEN,
@@ -691,7 +691,7 @@ test("the machine's return is spoken once, and spoken again after a later drop",
 	});
 	// Dropped again, it is a new drop and is said.
 	expect(connectionSpeech(returned.spoken, away.view)?.said).toBe(
-		"Build box is offline. Your work is kept.",
+		"This session's machine is offline. Your work is kept.",
 	);
 });
 
@@ -715,13 +715,13 @@ test("a machine being connected to says only that, whichever launch it waits on"
 	expect(view).toEqual({
 		phase: "reconnecting",
 		layer: "planner",
-		text: "Connecting to Build box",
+		text: "Starting on a machine",
 		plannerKind: "starting",
 	});
 	// Said once, as a state: one launch more is not a new thing to hear.
 	let again = plannerStatus({ state: "starting", login: "mona", attempt: 3 }, "Build box");
 	let first = connectionSpeech(NOTHING_SPOKEN, view)!;
-	expect(first.said).toBe("Connecting to Build box");
+	expect(first.said).toBe("Starting on a machine");
 	expect(connectionSpeech(first.spoken, step(INITIAL_MEMORY, { planner: again }).view))
 		.toBeUndefined();
 });
@@ -743,7 +743,7 @@ test("connecting to a machine the person moved it to is said once, though connec
 	let toA = plannerStatus({ state: "starting", login: "mona" }, "Box A");
 	let toB = plannerStatus({ state: "starting", login: "mona" }, "Box B");
 	let first = connectionSpeech(NOTHING_SPOKEN, step(INITIAL_MEMORY, { planner: toA }).view)!;
-	expect(first.said).toBe("Connecting to Box A");
+	expect(first.said).toBe("Starting on a machine");
 	// Without a move the same kind of state is not news, whatever machine it names.
 	expect(connectionSpeech(first.spoken, step(INITIAL_MEMORY, { planner: toB }).view))
 		.toBeUndefined();
@@ -751,7 +751,7 @@ test("connecting to a machine the person moved it to is said once, though connec
 		first.spoken,
 		step(INITIAL_MEMORY, { planner: toB, plannerMove: 1 }).view,
 	)!;
-	expect(moved.said).toBe("Connecting to Box B");
+	expect(moved.said).toBe("Starting on a machine");
 	// And only once for that move.
 	expect(
 		connectionSpeech(moved.spoken, step(INITIAL_MEMORY, { planner: toB, plannerMove: 1 }).view),

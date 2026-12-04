@@ -36,7 +36,7 @@ const TITLE: Record<Exclude<Chat.TurnFailure["kind"], "dropped">, string> = {
 	refused: "The reply stopped: it needed something it isn't allowed to use.",
 	tool: "The reply stopped: a tool it needed isn't available.",
 	"timed-out": "The reply took too long.",
-	unreachable: "Couldn't reach the agent to reply.",
+	unreachable: "Couldn't reach this session's machine to reply.",
 };
 
 /** Whether sending the same turn again can help: not for one that was refused, which would be again. */

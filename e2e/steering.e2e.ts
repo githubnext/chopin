@@ -25,7 +25,7 @@ const PORT = e2ePort("steering");
 const ORIGIN = `http://${HOST}:${PORT}`;
 const DATABASE = e2eDatabaseName("chopin_steering");
 const HANDLE = "mona";
-const NO_MACHINE = "No machine is connected, so this message wasn't sent.";
+const NO_MACHINE = "No machine for this session yet, so this message wasn't sent.";
 
 function databaseUrls() {
 	let cluster = new URL(
@@ -415,7 +415,9 @@ test("a message to a machine that is away is refused with the draft kept, nothin
 	// the draft so nothing is lost.
 	await say(page, "outline the plan");
 	let refusal = chat(page).locator("[data-quiet-note]");
-	await expect(refusal).toContainText("No machine is connected, so this message wasn't sent.");
+	await expect(refusal).toContainText(
+		"No machine for this session yet, so this message wasn't sent.",
+	);
 	await expect(refusal.getByRole("button", { name: "How to fix" })).toBeVisible();
 	await expectChatValue(input, "@chopin outline the plan");
 	await expect(message(page, "outline the plan")).toHaveCount(0);
@@ -560,7 +562,9 @@ test("alone, a message without the mention is Chopin's: refused while no machine
 	await fillChat(input, "outline the plan");
 	await input.press("Enter");
 	let refusal = chat(page).locator("[data-quiet-note]");
-	await expect(refusal).toContainText("No machine is connected, so this message wasn't sent.");
+	await expect(refusal).toContainText(
+		"No machine for this session yet, so this message wasn't sent.",
+	);
 	await expectChatValue(input, "outline the plan");
 	await expect(sent("outline the plan")).toHaveCount(0);
 

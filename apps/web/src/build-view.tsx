@@ -46,6 +46,7 @@ import {
 import { inlineText } from "./chat/inline-text";
 import { InlineMarkdown, MessageMarkdown } from "./chat/markdown";
 import { MachineGlyph } from "./machine-glyph";
+import { SessionStatusView } from "./session-status-view";
 import { PlanStateCard } from "./plan-state";
 import { planStateLook } from "./plan-state-model";
 import "./build-source.css";
@@ -54,6 +55,7 @@ import type { CSSProperties, ReactNode } from "react";
 import type { BuildPlan } from "./build-plan-button";
 import type { TaskState } from "./build-model";
 import type { PlanState } from "./plan-state-model";
+import type { SessionStatus } from "./session-status";
 import type { BuildMachine, BuildRequest } from "@chopin/protocol/implementation";
 
 /** What the status card says: a title and count, one line under it, and per-task progress. */
@@ -64,6 +66,8 @@ export type BuildCardLook = {
 	detail?: ReactNode;
 	/** What the coding agent says it is doing now, in place of `detail`. */
 	activity?: string;
+	/** Where the build's session stands while it waits for a machine, in place of `detail`. */
+	placement?: SessionStatus;
 	segments?: TaskState[];
 };
 
@@ -78,19 +82,25 @@ export function BuildStatusCard(
 				<span className="build-card-title">{card.title}</span>
 				{card.count && <span className="build-card-count">{card.count}</span>}
 			</p>
-			{(card.activity ?? card.detail) && (
-				<p className="build-card-detail">
-					{card.activity
-						? (
-							<span aria-live="polite" className="build-card-ticker" key={card.activity}>
-								{card.activity}
-							</span>
-						)
-						: typeof card.detail === "string"
-						? <span className="build-card-ticker" key={card.detail}>{card.detail}</span>
-						: card.detail}
-				</p>
-			)}
+			{card.placement && !card.activity
+				? (
+					<div className="build-card-detail" data-build-card-placement="">
+						<SessionStatusView density="line" status={card.placement} />
+					</div>
+				)
+				: (card.activity ?? card.detail) && (
+					<p className="build-card-detail">
+						{card.activity
+							? (
+								<span aria-live="polite" className="build-card-ticker" key={card.activity}>
+									{card.activity}
+								</span>
+							)
+							: typeof card.detail === "string"
+							? <span className="build-card-ticker" key={card.detail}>{card.detail}</span>
+							: card.detail}
+					</p>
+				)}
 			{card.segments && card.segments.length > 0 && (
 				<div
 					aria-hidden="true"
@@ -158,11 +168,14 @@ export function BuildView(
 		onPlanAction,
 		onPlanExplain,
 		onShowDocument,
+		placement,
 		room,
 		userId,
 	}: {
 		active: boolean;
 		build: BuildPlan;
+		/** Where the document's session stands while a build waits for a machine. */
+		placement?: SessionStatus;
 		canEdit: boolean;
 		/** Accepted comments the document has not yet taken in. */
 		comments: number;
@@ -339,6 +352,7 @@ export function BuildView(
 			let queued = activeBuild?.state === "queued";
 			return {
 				...base,
+				...(queued && placement ? { placement } : {}),
 				title: stopping ? "Stopping" : queued ? "Queued" : "Building",
 				glyph: queued
 					? <CardSpinner />

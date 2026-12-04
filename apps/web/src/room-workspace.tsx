@@ -72,6 +72,8 @@ import {
 } from "./machine-placement";
 import { plannerPresence, plannerStatus, plannerWithheld } from "./chat/planner-status";
 import { machineFix } from "./machine-fix";
+import { placementState, plannerSessionState, sessionStatus } from "./session-status";
+import { useSettledSessionStatus } from "./use-session-status";
 import {
 	ConnectionAnnouncement,
 	NO_TRANSCRIPT,
@@ -825,6 +827,19 @@ export function RoomWorkspace(
 		plannerAttachment.placeholder,
 		plannerWithheldNow,
 	);
+	// Where the document's session runs, as the strip on Chat's composer says it. A placeholder the
+	// room sends after a restart says nothing, as the Planner's own status does.
+	let roomRunner = runner.wire === wire ? runner.runner : undefined;
+	let sessionShown = useSettledSessionStatus(
+		plannerAttachment.placeholder
+			? { kind: "idle" }
+			: plannerSessionState({ planner: attachment, runner: roomRunner }),
+	);
+	// A build's or investigation's session waits on the same runner: where it stands, in the same words.
+	let placement = useMemo(() => {
+		let state = placementState(roomRunner);
+		return state && sessionStatus(state);
+	}, [roomRunner]);
 	// Read where it runs again when the Planner moves to another machine.
 	let refreshMachine = machinePlacement.refresh;
 	useEffect(() => {
@@ -1699,6 +1714,7 @@ export function RoomWorkspace(
 			<InvestigationReference
 				store={experiments}
 				id={id}
+				placement={placement}
 				userId={userId}
 				canEdit={investigationsEditable}
 				locked={implementation.locked}
@@ -1723,6 +1739,7 @@ export function RoomWorkspace(
 		implementation.locked,
 		onResearchChildOpen,
 		room,
+		placement,
 	]);
 	let experimentResources = useMemo<ExperimentResources>(() => ({
 		subscribe: experiments.subscribe,
@@ -2188,6 +2205,7 @@ export function RoomWorkspace(
 								// the offline bar at its top, so a second one in hidden Chat would be a second bar.
 								banner={chatShowsBanner ? banner : undefined}
 								machine={{ presence, fix: noteFix }}
+								session={agent ? sessionShown : undefined}
 								plannerPlace={plannerPlace}
 								runner={runner.wire === wire && runner.runner
 									? { os: runner.runner.os, onChooseOs: chooseOs }
@@ -2208,6 +2226,7 @@ export function RoomWorkspace(
 									? "You have read-only access to this document."
 									: undefined}
 								build={runningBuild}
+								placement={placement}
 								onShowBuild={() => selectDestination("build")}
 								onResearch={researchEnabled ? startResearch : undefined}
 								onShowResearch={showResearchDraft}
@@ -2395,6 +2414,7 @@ export function RoomWorkspace(
 							<BuildView
 								active={workspacePresentation.documentVisible && view === "build"}
 								build={build}
+								placement={placement}
 								canEdit={!!workspaceCanEdit && shownConnected}
 								comments={acceptedComments}
 								onPlanAction={planChange.request}

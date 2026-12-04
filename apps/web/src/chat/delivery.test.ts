@@ -292,7 +292,7 @@ describe("the words", () => {
 		);
 		expect(refusalText(undefined, "x".repeat(300))).toHaveLength(120);
 		expect(refusalText("planner-not-attached", "anything")).toBe(
-			"No machine is connected to reply.",
+			"No machine is free to reply yet.",
 		);
 		// A machine that is only away says so, and what to do: the message was not kept.
 		expect(

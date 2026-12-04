@@ -36,9 +36,9 @@ const BACK_ONLINE = "Back online.";
 const KEPT_GOING = "Back. The reply kept going.";
 const FINISHED_AWAY = "Back. The reply finished while you were away.";
 const IN_SYNC = "Your changes are synced";
-const MACHINE_BACK = "The machine is back.";
-const MACHINE_KEPT_GOING = "The machine is back. The reply kept going.";
-const MACHINE_REPLY_ENDED = "The machine is back. The reply ended while it was away.";
+const MACHINE_BACK = "This session's machine is back.";
+const MACHINE_KEPT_GOING = "This session's machine is back. The reply kept going.";
+const MACHINE_REPLY_ENDED = "This session's machine is back. The reply ended while it was away.";
 const NOTHING_NEW = "Nothing new while it was away.";
 
 /** How long the resumed words stay before the banner goes. */

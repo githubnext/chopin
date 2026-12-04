@@ -16,7 +16,7 @@ const POOL_MACHINES =
 	"https://github.com/githubnext/chopin/blob/main/docs/self-hosting.md#pool-machines";
 
 /** What a person does where the server's pool has no machine for them. */
-export const ADD_TO_POOL = "Ask whoever runs this Chopin server to add machines to its pool.";
+export const ADD_TO_POOL = "Ask whoever runs this Chopin server to add runners.";
 
 export type FixStep = {
 	/** The one action, in a sentence; it ends with a colon where a command follows. */
@@ -47,7 +47,7 @@ export type MachineFix = {
  */
 export function startWhy(reason: string): string {
 	if (/which can't say why/.test(reason)) {
-		return "It runs an older chopin that can't say why it stops.";
+		return "Its machine runs an older chopin that can't say why it stops.";
 	}
 	if (/hasn't answered yet/.test(reason)) return "It hasn't answered yet.";
 	if (reason.startsWith("Its program wasn't found")) {
@@ -60,7 +60,7 @@ export function startWhy(reason: string): string {
 		return "A file or folder it needs is missing on it.";
 	}
 	if (reason.startsWith("Its AI provider")) return "Its AI provider turned it away.";
-	return "It stops each time before it connects.";
+	return "This session stops each time before it connects.";
 }
 
 /**
@@ -77,7 +77,7 @@ export function machineFix(status: PlannerStatus | undefined): MachineFix | unde
 			steps: [
 				{
 					text: "Send the message again.",
-					hint: "Chopin starts it on a fresh machine of the pool.",
+					hint: "Chopin starts this session on another machine.",
 				},
 				{
 					text: "If it keeps stopping, tell whoever runs this Chopin server what the details say.",
@@ -90,13 +90,13 @@ export function machineFix(status: PlannerStatus | undefined): MachineFix | unde
 	if (status.kind === "disconnected") {
 		return {
 			kind: "offline",
-			title: `${status.where} is offline`,
+			title: "This session's machine is offline",
 			why: status.seen
 				? `It was last seen at ${status.seen}. Your work is kept.`
 				: "Your work is kept until it's back.",
 			steps: [{
 				text: "Send the message again in a moment.",
-				hint: "Chopin moves the work to another machine of the pool.",
+				hint: "Chopin moves this session to another machine.",
 			}],
 			learnMore: POOL_MACHINES,
 		};
@@ -104,8 +104,8 @@ export function machineFix(status: PlannerStatus | undefined): MachineFix | unde
 	if (status.kind === "none") {
 		return {
 			kind: "none",
-			title: "No machine is connected",
-			why: "Replies come from a machine of this Chopin server's pool.",
+			title: "No machine for this session yet",
+			why: "Sessions run on this Chopin server's runners.",
 			steps: [{ text: ADD_TO_POOL }],
 			learnMore: POOL_MACHINES,
 		};

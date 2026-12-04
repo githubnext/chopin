@@ -352,8 +352,8 @@ function watchSockets() {
 }
 
 const PLANNER_HELD =
-	/^@mona's machine stepped away\. Your work is kept until \d{1,2}:\d{2}[^.]*\.$/;
-const PLANNER_OFFLINE = "@mona's machine is offline. Your work is kept.";
+	/^This session's machine stepped away\. Your work is kept until \d{1,2}:\d{2}[^.]*\.$/;
+const PLANNER_OFFLINE = "This session's machine is offline. Your work is kept.";
 
 test("a machine whose link dropped under a reply with no work to keep is held for a while: a screen reader is told it stepped away, nothing is drawn of it, the failed reply says so with Retry, and Retry asks again as it was once the machine is back", async ({ page }) => {
 	test.setTimeout(150_000);
