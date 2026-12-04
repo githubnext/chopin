@@ -179,11 +179,6 @@ type Options = {
 	context: (id: string) => Promise<{ source: string; revision: number } | undefined>;
 	changed: (id: string) => void;
 	canMutate?: (id: string) => Promise<boolean>;
-	/**
-	 * One of an owner's paired machines connected for a repository, or for every repository they
-	 * can push to (undefined).
-	 */
-	connected?: (repositoryId: string | undefined, owner: string) => void;
 	place?: (
 		documentId: string,
 		experiment: string,
@@ -3529,9 +3524,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			console.error(`chopin: could not move the queued builds of machine ${machine.id} -`, error);
 		}
 		connections.wakeConnection(connection);
-		if (owner !== undefined) {
-			options.connected?.(anyRepository ? undefined : checkouts[0]!.repositoryId, owner);
-		}
 		// What waits in the line may go to it now.
 		void plannersMoved(machine.id).catch(error =>
 			console.error("chopin: could not ask a connected machine for Planners -", error)
@@ -6126,10 +6118,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 		if (!connections.get(found.connection.id)) fail("connection-unavailable");
 		await auth.machines.seen(machine);
-		let stale = !connections.fresh(found.connection);
 		connections.touch(found.connection);
-		// Work held back from a silent connection can go to it again now it is heard from.
-		if (stale) options.connected?.(single?.repositoryId, found.connection.owner);
 		return { ...found, caller, machine, wakes };
 	}
 	/**

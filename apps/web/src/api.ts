@@ -9,7 +9,6 @@ export type User = {
 export type Session = {
 	user: User | null;
 	agent: boolean;
-	liveBuild?: boolean;
 	/** CHOPIN_SETUP_AGENTS: setups the Machines page offers first, told only when signed in. */
 	setupAgents?: SetupAgent[];
 	installUrl?: string;

@@ -33,7 +33,6 @@ type Dependencies = {
 	github?: GitHub;
 	clock?: Clock;
 	agent?: boolean;
-	liveBuild?: boolean;
 	/** CHOPIN_SETUP_AGENTS, told only to a signed-in person. */
 	setupAgents?: SetupAgent[];
 	device?: DeviceAuthorization;
@@ -476,7 +475,6 @@ export function registerAuthRoutes(
 			let reply = authenticated
 				? json({
 					agent: dependencies.agent ?? true,
-					...(dependencies.liveBuild ? { liveBuild: true } : {}),
 					...(local ? { auth: "local" } : {}),
 					...(config.demoPersonas ? { demo: { actors: demoRoster(config).list() } } : {}),
 					...(dependencies.setupAgents?.length ? { setupAgents: dependencies.setupAgents } : {}),
@@ -491,7 +489,6 @@ export function registerAuthRoutes(
 				: json({
 					user: null,
 					agent: dependencies.agent ?? true,
-					...(dependencies.liveBuild ? { liveBuild: true } : {}),
 					...(local ? { auth: "local" } : {}),
 				});
 			if (restoredCookie) reply.headers.append("set-cookie", restoredCookie);

@@ -151,17 +151,10 @@ import { buildState, orchestrate } from "./agent/orchestrate";
 import type { NewDocumentDeps } from "./agent/new-documents";
 import type { OrchestrateDeps, PlannerState } from "./agent/orchestrate";
 import type { BuildRequest } from "@chopin/protocol/implementation";
-import { liveClassifier } from "./tasks/live-gate";
-import { LiveSyncCoordinator } from "./tasks/live-sync";
-import { heuristicJudge, jevJudge, SpikeScout } from "./experiments/spike-scout";
-import { spikeHost } from "./experiments/spike-host";
-import { spikeSettler, startSettle } from "./experiments/spike-settle";
-import { resolveInstruction } from "./experiments/spikes";
+import { startSettle } from "./experiments/settle-turn";
 import { openDecisions } from "./conversation-plan/decisions";
 import { locksEditing, requestBuild } from "./tasks/builds";
-import { pendingLinks, relinkInstruction } from "./tasks/relink";
 import { handBuildToPlanner } from "./tasks/build-handoff";
-import { BuildReadiness } from "./tasks/readiness";
 import { StaleReadyWake } from "./tasks/plan-state-wake";
 import { announceImplementation } from "./tasks/notifications";
 import { createdPlanState, planStateNotice, storedPlanState } from "./tasks/plan-state";
@@ -452,8 +445,6 @@ const repositoryPeople = new RepositoryPeople({
 	},
 });
 let summaryCoordinator: DocumentSummaryCoordinator | undefined;
-let liveSync: LiveSyncCoordinator | undefined;
-let buildReadiness: BuildReadiness | undefined;
 let planStateWake: StaleReadyWake | undefined;
 let readinessReviews = new ReadinessReviews({
 	list: id => experiments!.service.store.list(id),
@@ -476,7 +467,6 @@ let readinessReviews = new ReadinessReviews({
 			},
 		),
 });
-let spikeScout: SpikeScout | undefined;
 let descriptionProjector: DocumentDescriptionProjector | undefined;
 let researchBriefJobs: JobService | undefined;
 let documentLocks = new Map<string, Promise<void>>();
@@ -570,14 +560,9 @@ function documentBackend(): Service.Backend {
 		onDocumentPersisted: target => {
 			void documentHistory.record(target);
 			summaryCoordinator?.schedule(target);
-			liveSync?.schedule(target);
-			buildReadiness?.schedule(target);
 			planStateWake?.schedule(target);
-			spikeScout?.schedule(target);
 		},
-		liveBuild: !!config.liveBuild,
 		onBuildStopped: id => {
-			liveSync?.stopped(id);
 			experiments?.buildEnded(id);
 		},
 		onBuildNotice: (id, notice) => {
@@ -596,8 +581,6 @@ function documentBackend(): Service.Backend {
 			withDocumentLock,
 			opened: id => Rooms.get(id)?.plan,
 			wake: opened => conversationRuntime.wake(opened),
-			relink: config.liveBuild ? relinkDecisions : undefined,
-			refreshSpikes: id => spikeScout?.refresh(id),
 			onError: (message, err) => console.error(message, err),
 		}),
 	};
@@ -623,63 +606,6 @@ function buildHandoffDeps() {
 		start: serverInstruction,
 	};
 }
-
-/**
- * Re-attempt decision links a first build's lock refused, under the existing Planner owner.
- * Never claims ownership: without an owner the cards stay pending until the next Planner turn.
- */
-async function relinkDecisions(channelId: string): Promise<void> {
-	// Under the remote harness only an attached Planner can take the turn.
-	if (plannerAttachments && !await plannerAttachments.confirmed(channelId)) return;
-	await serverInstruction(channelId, current => {
-		let pending = pendingLinks(current);
-		if (pending.length === 0) return;
-		// It follows the build that ended, on the AI accounts of whoever started it.
-		let starter = current.builds.at(-1)?.user;
-		return {
-			handle: PLANNER_NAME,
-			text: relinkInstruction(pending),
-			said: "Linking decisions to the document after the build",
-			...(starter ? { about: { payerId: starter } } : {}),
-		};
-	});
-}
-
-/**
- * A spike's result landed: have the Planner settle the passage it answered. Runs only under the
- * existing Planner owner, and under the remote harness only while a Planner is attached; it never
- * claims ownership, since nobody asked for this turn. A build that has since locked the document
- * skips it. Until Chat accepts the turn, `spike.settle` stays set, and an owner appearing or a
- * Planner attaching retries it. A child document's settle is dropped. Under `HARNESS=atomic` the
- * turn is a full Atomic session reading the callout, whose text is collaborators' data.
- */
-const spikeSettlement = spikeSettler({
-	get: id => experiments!.service.store.get(id),
-	list: id => experiments!.service.store.list(id),
-	mutate: (id, action) => experiments!.service.mutate(id, action),
-	start: (channelId, value) =>
-		startSettle(
-			{
-				instruction: serverInstructionDeps(),
-				channel: id => storage.channels.get(id),
-				attached: plannerAttachments
-					? id => plannerAttachments!.confirmed(id)
-					: undefined,
-			},
-			channelId,
-			current => {
-				if (Service.implementationActive(current)) return;
-				let { text, said } = resolveInstruction(value);
-				// It settles what the editor's own spike found, on their AI accounts.
-				return {
-					handle: value.spike!.login,
-					text,
-					said,
-					about: { payer: { userId: value.requester, handle: value.spike!.login } },
-				};
-			},
-		),
-});
 
 /**
  * Hand saved answers to decisions the Planner left open to the Planner, as one turn it acts on
@@ -755,25 +681,14 @@ function plannerQuestions(plan: Service.Plan, server: Server<SocketData>): Rejoi
 	};
 }
 
-function settlePendingSpikes(channelId: string): void {
-	if (!config.agent || !config.liveSpikes || !experiments) return;
-	void spikeSettlement.pending(channelId).catch(err =>
-		console.error("chopin: could not settle a prototyped passage -", err)
-	);
-}
-
-/** Wake owner-bound work: background jobs and spike settlements that waited for an owner. */
+/** Wake owner-bound work: background jobs and answers that waited for an owner. */
 function ownerAvailable(channelId: string): Promise<void> {
 	let opened = Rooms.get(channelId)?.plan;
 	if (opened) conversationRuntime.wake(opened);
-	settlePendingSpikes(channelId);
 	void decisionAnswers.pending(channelId).catch(err =>
 		console.error("chopin: could not hand saved decisions to the Planner -", err)
 	);
 	void reviewCompletedInvestigations(channelId);
-	void currentDocumentTarget(channelId).then(target => {
-		if (target) buildReadiness?.schedule(target);
-	});
 	planStateWake?.check(channelId);
 	return jobRunner?.ownerAvailable(channelId) ?? Promise.resolve();
 }
@@ -915,10 +830,6 @@ async function plan(
 			if (summaryCoordinator) void summaryCoordinator.ensure(room.id).catch(() => {});
 			if (Inject.enabled(opened)) Inject.ask(opened, server, room.id);
 			if (Marks.enabled(opened)) await Marks.mark(opened);
-			// A lock that released while the room was closed left spike callouts deferred.
-			// Retrying only when unlocked keeps the retry's own room open from looping.
-			if (spikeScout && !Service.implementationActive(opened)) void spikeScout.refresh(room.id);
-			settlePendingSpikes(room.id);
 			// Work that ended while the document was closed, or whose commit failed, settles now.
 			if (!opened.parentChannelId) {
 				void Explore.sweep(opened, server, room.id, exploreDeps)
@@ -1595,7 +1506,6 @@ async function closeRoom(room: Rooms.Room, force = false): Promise<void> {
 		}
 		if (force || room.members.size === 0) {
 			Rooms.forget(room);
-			buildReadiness?.forget(room.id);
 		}
 	});
 	room.closing = closing;
@@ -3174,10 +3084,7 @@ function drain(graceful: boolean): Promise<void> {
 				await attempt(() => documentHistory.flush());
 				// What storage keeps of Copilot's answers lands before the lease is released.
 				if (aiCredentials) await attempt(() => aiCredentials!.flush());
-				liveSync?.close();
-				buildReadiness?.close();
 				planStateWake?.close();
-				spikeScout?.close();
 				// Answers still collecting stay stored; the next process delivers them.
 				decisionAnswers.close();
 				let stoppingJobs = jobRunner?.shutdown();
@@ -3286,12 +3193,10 @@ async function resetOpenAgents(
 	);
 }
 
-/** What follows a document's stored revision: its history, summary, live build and readiness. */
+/** What follows a document's stored revision: its history, summary and plan state. */
 function documentPersisted(target: Service.DocumentTarget): void {
 	void documentHistory.record(target);
 	if (summaryCoordinator) void summaryCoordinator.enqueueNow(target).catch(() => {});
-	liveSync?.schedule(target);
-	buildReadiness?.schedule(target);
 	planStateWake?.schedule(target);
 }
 
@@ -3640,7 +3545,6 @@ async function archiveChannelLocked(channelId: string, now: Date) {
 function archiveChannel(channelId: string, now: Date) {
 	return withDocumentTransition(channelId, () => archiveChannelLocked(channelId, now)).finally(
 		() => {
-			buildReadiness?.forget(channelId);
 			planStateWake?.forget(channelId);
 		},
 	);
@@ -3800,7 +3704,6 @@ function announceDeleted(deleted: ChannelRecord[], by: Deleter): void {
 			ws.close(4404, "document deleted");
 		}
 		if (room) Rooms.forget(room);
-		buildReadiness?.forget(channel.id);
 		planStateWake?.forget(channel.id);
 		summaryCoordinator?.resume(channel.id);
 		jobRunner?.unblockChannel(channel.id);
@@ -4215,7 +4118,6 @@ let hostedAuth = registerAuthRoutes(router, {
 	storage,
 	...(githubApp ? { app: githubApp } : {}),
 	agent: config.agent,
-	liveBuild: !!config.liveBuild,
 	setupAgents: config.setupAgents,
 	onSessionRevoked: sessionRevoked,
 	// GitHub refused a person's authorization through their machine: as when it refuses a sign-in.
@@ -4268,10 +4170,6 @@ experiments = registerExperimentRoutes(router, hostedAuth, {
 		return writerLease.held;
 	},
 	context: currentDocumentTarget,
-	connected: (repositoryId, owner) => {
-		liveSync?.connected(repositoryId, owner);
-		spikeScout?.connected(repositoryId, owner);
-	},
 	place: (id, experiment, view, decision, remove) =>
 		withDocumentTransition(id, async () => {
 			await Rooms.get(id)?.closing;
@@ -4293,12 +4191,9 @@ experiments = registerExperimentRoutes(router, hostedAuth, {
 		if (server && !cutting) {
 			broadcast(server, documentId, { kind: "experiment:changed", ts: 0, documentId });
 		}
-		void spikeScout?.refresh(documentId);
 		void reviewCompletedInvestigations(documentId);
 		void spikesChanged(documentId)
 			.catch(err => console.error("chopin: could not settle spike findings -", err));
-		void liveSync?.blockersChanged(documentId)
-			.catch(err => console.error("chopin: investigation build scheduling failed -", err));
 	},
 	async canMutate(id) {
 		let active = Rooms.get(id)?.plan;
@@ -4363,9 +4258,6 @@ if (config.agent && config.harness === "remote") {
 			);
 			void resumeLine(channelId).catch(err =>
 				console.error("chopin: could not start waiting messages after a Planner attached -", err)
-			);
-			void relinkDecisions(channelId).catch(err =>
-				console.error("chopin: could not re-link decisions after a Planner attached -", err)
 			);
 		}
 	});
@@ -4461,13 +4353,6 @@ referenceService = new ReferenceService({
 	research: researchService,
 	id: ulid,
 });
-// Existing visible decisions and active work do not need another readiness turn.
-function pastReadiness(channelId: string): boolean {
-	let held = Rooms.get(channelId)?.plan;
-	return !!held && (Service.implementationActive(held) || !!held.chat?.busy
-		|| [...held.records.values()].some(record => record.status === "open"));
-}
-
 async function reviewCompletedInvestigations(channelId: string): Promise<void> {
 	if (!config.agent || !experiments || draining) return;
 	try {
@@ -4493,15 +4378,6 @@ planStateWake = new StaleReadyWake({
 	},
 	error: err => console.error("chopin: could not ask a Planner to check its plan -", err),
 });
-if (config.liveBuild) {
-	buildReadiness = new BuildReadiness({
-		current: currentDocumentTarget,
-		skip: pastReadiness,
-		review: (id, _revision, by) => readinessReviews.review(id, by),
-		ask: decide,
-		error: err => console.error("chopin: build readiness failed -", err),
-	});
-}
 if (config.agent && config.backgroundJobs) {
 	summaryCoordinator = new DocumentSummaryCoordinator({
 		service: jobService,
@@ -4609,9 +4485,6 @@ jobRunner = new JobRunner({
 	fatal: err => console.error("chopin: background job runner failed -", err),
 });
 implementations = registerImplementationRoutes(router, hostedAuth, {
-	assess: buildReadiness && ((id, revision) => {
-		buildReadiness!.ready(id, revision);
-	}),
 	resumeMs: config.buildResumeMs,
 	connections: experiments.connections,
 	takers: experiments.takers,
@@ -4717,38 +4590,6 @@ registerMcpRoutes(router, hostedAuth, {
 	serializeDocument: (channelId, action) =>
 		withDocumentTransition(channelId, () => withDocumentLock(channelId, action)),
 });
-if (config.liveBuild) {
-	let runtime = experiments;
-	liveSync = new LiveSyncCoordinator({
-		withPlan: withImplementationPlan,
-		connections: runtime.connections,
-		classifier: liveClassifier(decide),
-		queued: (id, build) => implementations?.track(id, build.machineId),
-		error: err => console.error("chopin: living-document rebuild failed -", err),
-	});
-}
-if (config.liveSpikes) {
-	spikeScout = new SpikeScout({
-		host: spikeHost({
-			service: experiments.service,
-			connections: experiments.connections,
-			sourceFor: experiments.sourceFor,
-			withPlan: withImplementationPlan,
-			landed: (channelId, value) => {
-				void spikeSettlement.settle(channelId, value.id).catch(err =>
-					console.error("chopin: could not settle a prototyped passage -", err)
-				);
-			},
-		}),
-		// Without a decisions model nothing is spiked unless the operator opts into the regex judge.
-		judge: decide
-			? jevJudge(request => decide(request))
-			: config.liveSpikesRegexJudge
-			? heuristicJudge
-			: undefined,
-		error: err => console.error("chopin: living-document spike failed -", err),
-	});
-}
 registerChannelRoutes(router, hostedAuth, {
 	onAgentReset: channelOwnerReset,
 	onChannelArchived: archiveChannel,
@@ -5219,10 +5060,7 @@ try {
 	await cleaningSessions;
 	await stoppingLease;
 	summaryCoordinator?.close();
-	liveSync?.close();
-	buildReadiness?.close();
 	planStateWake?.close();
-	spikeScout?.close();
 	let stoppingJobs = jobRunner.shutdown();
 	ownerBindings.revokeAll();
 	await stoppingJobs.catch(() => {});

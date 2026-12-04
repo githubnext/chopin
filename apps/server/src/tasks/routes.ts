@@ -35,8 +35,6 @@ type Options = {
 	connections: Connections;
 	/** Whether an investigation is executing on a connection, in any document. */
 	busy?: (connectionId: string) => Promise<boolean>;
-	/** Opening the snapshot may schedule Planner help; it never contributes a hidden veto. */
-	assess?: (id: string, planRevision: number) => void;
 	/** CHOPIN_BUILD_RESUME_MS: how long after a restart a build's machine may come back to it. */
 	resumeMs?: number;
 	/**
@@ -285,7 +283,6 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 			let current = await options.withPlan(id, plan =>
 				exclusive(plan, async () => {
 					let ready = await planningReadiness(plan, plan.revision);
-					if (!channel.archivedAt) options.assess?.(id, plan.revision);
 					let planState = planStateView(
 						plan.planState,
 						plan.revision,

@@ -13,7 +13,6 @@ import { registerImplementationRoutes } from "./routes";
 import { queueRebuild, requestBuild } from "./builds";
 import { announceImplementation, implementationStatus } from "./notifications";
 import { buildNotices } from "./build-notices";
-import { LiveSyncCoordinator } from "./live-sync";
 import { checkoutOf, serves } from "../experiments/connections";
 import { ExperimentError } from "@chopin/experiment";
 import { ARCHIVED, DISCONNECTED } from "./connector";
@@ -58,24 +57,6 @@ function decision(id: string, status: "open" | "reopened" = "open") {
 		editors: [],
 	} as never;
 }
-
-test("opening an archived document cannot start a new readiness review", async () => {
-	let assessments = 0;
-	let context = await setup({ assess: () => assessments++ });
-	try {
-		await context.call(context.path);
-		expect(assessments).toBe(1);
-		await context.storage.channels.archive({
-			id: context.plan.id,
-			now: context.now,
-			lease: await testLease(context.storage),
-		});
-		await context.call(context.path);
-		expect(assessments).toBe(1);
-	} finally {
-		await Plan.close(context.plan);
-	}
-});
 
 test("Build names required investigations and refuses to queue until they are resolved", async () => {
 	let context = await setup();
@@ -302,7 +283,6 @@ async function prepare(plan: Plan.Plan) {
 
 async function setup(
 	options: {
-		assess?: (id: string, revision: number) => void;
 		/** While set, reading the stored machine choices fails, as a locked table does. */
 		unreadable?: { locked: boolean };
 		/** How long after a restart a build's machine may come back and carry it on. */
@@ -409,7 +389,6 @@ async function setup(
 		});
 		experiments = current;
 		implementations = registerImplementationRoutes(router, auth, {
-			assess: options.assess,
 			...(options.resumeMs === undefined ? {} : { resumeMs: options.resumeMs }),
 			...(options.planStateMarked ? { planStateMarked: options.planStateMarked } : {}),
 			...(options.planStateChecking ? { planStateChecking: options.planStateChecking } : {}),
@@ -575,7 +554,6 @@ async function tool(
 
 test("the build owner can stop from the browser without losing reported pull requests", async () => {
 	let context = await setup();
-	context.plan.persistence.liveBuild = true;
 	let connection = await paired(context);
 	let built = await (await context.call(context.path, {
 		planRevision: 0,
@@ -3309,10 +3287,9 @@ function edit(plan: Plan.Plan, text: string) {
 	}));
 }
 
-/** Deliver a live build of the document's first revision. */
+/** Deliver a verified build of the document's first revision: the document is built from then. */
 async function deliveredLive(autoRun = false) {
 	let context = await setup();
-	context.plan.persistence.liveBuild = true;
 	let stopped: string[] = [];
 	context.plan.persistence.onBuildStopped = id => stopped.push(id);
 	let connection = await paired(context, undefined, autoRun);
@@ -3322,8 +3299,7 @@ async function deliveredLive(autoRun = false) {
 		graphRevision: 1,
 	})).json();
 	let claim = await tool(context, connection.token, "claim_implementation_build", { id: built.id });
-	// The connector gives a living document's first build a prompt that ends at complete_task.
-	expect(claim.live).toBe(true);
+	expect(claim.live).toBe(false);
 	await tool(context, connection.token, "report_implementation_build", {
 		id: built.id,
 		state: "running",
@@ -3334,6 +3310,14 @@ async function deliveredLive(autoRun = false) {
 			["start_task", { taskId: "first", idempotencyKey: "start" }],
 			["report_pr", { taskId: "first", idempotencyKey: "pr", url: pullRequest, state: "open" }],
 			["complete_task", { taskId: "first", idempotencyKey: "done", summary: "Launched" }],
+			["report_verification", {
+				idempotencyKey: "verified",
+				passed: true,
+				summary: "Reviewed.",
+				reviewerMethod: "Ran the suite.",
+				evidence: [{ taskId: "first", evidence: ["Suite passed."] }],
+				tasksNeedingWork: [],
+			}],
 		] as const
 	) expect((await tool(context, claim.runToken, name, args)).isError).toBeUndefined();
 	await tool(context, connection.token, "report_implementation_build", {
@@ -3371,33 +3355,6 @@ async function rebuilding(autoRun = false) {
 	).toBeUndefined();
 	return { context, connection, built, claim, rebuild, builtSource, target, stopped };
 }
-
-test("Stop cancels an automatic rebuild deferred by edits until a new edit arrives", async () => {
-	let { context, rebuild } = await rebuilding(true);
-	let plan = context.plan;
-	let coordinator = new LiveSyncCoordinator({
-		withPlan: async (_id, action) => action(plan),
-		connections: context.experiments.connections,
-	});
-	plan.persistence.onBuildStopped = id => coordinator.stopped(id);
-	try {
-		expect((await edit(plan, "An edit while the rebuild runs.")).ok).toBe(true);
-		await coordinator.check(plan.id);
-		expect((await context.call(`${context.path}/stop`, { id: rebuild.build.id })).status).toBe(200);
-		await coordinator.check(plan.id);
-		expect(plan.builds).toHaveLength(2);
-		expect(plan.builds.at(-1)!.state).toBe("failed");
-		await coordinator.check(plan.id);
-		expect(plan.builds).toHaveLength(2);
-		expect((await edit(plan, "A new edit after Stop.")).ok).toBe(true);
-		await coordinator.check(plan.id);
-		expect(plan.builds).toHaveLength(3);
-		expect(plan.builds.at(-1)!.state).toBe("queued");
-	} finally {
-		coordinator.close();
-		await Plan.close(plan);
-	}
-});
 
 test("a running rebuild leaves editing open and reads its sealed delta", async () => {
 	let { context, rebuild, builtSource, target } = await rebuilding();
@@ -3555,7 +3512,7 @@ test("report_rebuild appends a completed version, records commits and advances t
 		closed = true;
 		let restored = await Plan.open(
 			plan.id,
-			{ ...context.backend, liveBuild: true },
+			context.backend,
 			context.server,
 		);
 		expect(restored.live).toEqual(live);
@@ -3590,7 +3547,7 @@ test("a rebuild that needed no code change still leaves a trace", async () => {
 		closed = true;
 		let restored = await Plan.open(
 			context.plan.id,
-			{ ...context.backend, liveBuild: true },
+			context.backend,
 			context.server,
 		);
 		expect(restored.live).toEqual(live);
@@ -4325,7 +4282,6 @@ test("a manually rebuilt document reopens with its rebuild and commits intact", 
 
 test("a first build queued but not yet claimed still lists its tasks", async () => {
 	let context = await setup();
-	context.plan.persistence.liveBuild = true;
 	try {
 		await paired(context);
 		let queued = await context.call(context.path, {

@@ -149,8 +149,6 @@ export type Backend = {
 	fatal: (error: unknown) => void;
 	onDocumentPersisted?: (target: DocumentTarget) => void;
 	onChannelRenamed?: (channel: ChannelRecord) => void;
-	/** Keep a finished build's source so later edits can rebuild onto its pull requests. */
-	liveBuild?: boolean;
 	/** A build reached a terminal state after its stop was persisted. */
 	onBuildStopped?: (channelId: string) => void;
 	/** A document's editing lock was released and announced. */

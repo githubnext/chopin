@@ -85,7 +85,6 @@ import {
 	useSettledPlannerStatus,
 } from "./chat/planner-settle";
 import { machines as machineStore, summarizeMachines, useLiveMachines } from "./machine-summary";
-import { useLiveBuild } from "./live-build";
 import { BuildView } from "./build-view";
 import { PlanStateHeader, usePlanStateChange } from "./plan-state";
 import { planStateLook } from "./plan-state-model";
@@ -683,7 +682,6 @@ export function RoomWorkspace(
 	let [showImplementation, setShowImplementation] = useState(false);
 	/** Which end of the capsule-to-Build-tab link is hovered, so the other lights up. */
 	let [buildHover, setBuildHover] = useState<"capsule" | "tab">();
-	let liveBuild = useLiveBuild();
 	useEffect(() => {
 		setImplementation({ revision: -1, locked: false, hasGraph: false });
 		let update = (value: Plan.ImplementationStatus) => {
@@ -836,7 +834,6 @@ export function RoomWorkspace(
 		connected: shownConnected,
 		enabled: profile.implementation,
 		hasContent: hasPlanContent,
-		live: liveBuild,
 		planner: agent,
 		plannerDetached,
 		plannerDisconnected,

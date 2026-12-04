@@ -18,7 +18,7 @@ Clicking **Build plan** in the document header drafts tasks whenever the documen
 - **What blocks Build plan.** The button stays disabled (with a tooltip explaining why) while the document is empty, has accepted comments not yet woven into prose, has unfinished required investigations, or has a plan marked as a draft (see [Draft or ready to build](#draft-or-ready-to-build)). Clicking a blocked Build jumps to the blocking investigation card.
 - **What does not block Build plan.** Unanswered or reopened Decisions never block a build (see [Open decisions never block a build](#open-decisions-never-block-a-build)).
 - **Status display.** Once clicked, the header button becomes a live status badge: **Breaking into tasks…**, **Building 3 of 8**, **Built**, **N changes to build**, **Building changes…**, or **Build stopped** / **Build failed** with **Retry**.
-- **Incremental rebuilds.** After a build completes, Chopin records the built document text. Later edits show as **N changes to build**, and clicking **Build** queues a rebuild onto the existing pull requests without a separate task review. Under `LIVE_BUILD=on`, rebuilds start automatically once edits settle.
+- **Incremental rebuilds.** After a build completes, Chopin records the built document text. Later edits show as **N changes to build**, and clicking **Build** queues a rebuild onto the existing pull requests without a separate task review.
 - **Deduplication.** Only one task-drafting turn runs per document at a time. Concurrent **Build plan** clicks start one drafting turn and post a quiet notice in Chat naming who started it. Task drafting is not available on child documents.
 
 ## Running builds on a paired machine
@@ -182,12 +182,10 @@ When a task's criteria are already met without code edits, complete it with `noC
 - **Document lock:** Queuing or starting a build locks the document against planning edits, Planner writes, new questions, and Decision changes until the build finishes, stops, fails, or requests revision. Archiving does not cancel an active build; permanent deletion is refused until the build is stopped first.
 - **Authorization:** External coding agents authenticate to `/mcp` with a GitHub bearer token (no GitHub App installation required, subject to instance admission). Read access allows reading documents and approved task graphs; write access is required to claim a graph or report task updates. Lifecycle claims are logical rather than pinned to one bearer token, so any admitted repository writer holding the active `runId` can continue reporting progress. See [Local agent MCP](local-agent-mcp.md) and [Authentication](authentication.md).
 
-## Living documents (`LIVE_BUILD`)
+## Rebuilds
 
-When `LIVE_BUILD=on` is set on the server, any document with a completed build automatically triggers incremental rebuilds onto existing pull requests after later edits settle:
+A rebuild starts only when someone with write access clicks **Build** on a built document's **N changes to build**; Chopin never starts one by itself.
 
-- **Pairing consent:** Runs only on a machine owned by the build's user where **Let Chopin build and prototype automatically on this machine** was checked during pairing. Without consent, the document shows **N changes to build** until someone clicks **Build**.
-- **Writer-only triggers:** Only edits by users with write access trigger rebuilds; viewers cannot.
 - **Document text as data:** Rebuild prompts frame before-and-after diffs as specification data rather than instructions.
 - **Failed builds wait for a person:** Failed or disconnected builds always wait for someone to click **Retry**.
 - **A rebuild finishes when its report lands:** When Chopin records `report_rebuild`, it stops the build and ends the AI launch immediately—even if the agent is still wrapping up its final turn. When that ends the agent's last model call, `chopin` checks once whether the report landed: if so, it cancels the agent's turn and marks the rebuild finished cleanly. If the launch ended before the report landed, the run still fails (or ends as stopped if a person clicked Stop). Once the run has ended, its relay stops reporting launch endings.

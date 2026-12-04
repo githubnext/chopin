@@ -86,9 +86,6 @@ export function reportImplementationLifecycle(
 ): Promise<LifecycleResult> {
 	return exclusive(plan, async () => {
 		if (!plan.graph) return { kind: "refused", reason: "inactive" };
-		let build = plan.persistence.liveBuild && !plan.live
-			? plan.builds.find(item => item.id === plan.execution?.id)
-			: undefined;
 		let result = transition(
 			{
 				graph: plan.graph,
@@ -96,7 +93,6 @@ export function reportImplementationLifecycle(
 				lifecycle: plan.lifecycle,
 			},
 			input,
-			!!build,
 		);
 		if (result.kind !== "accepted") return result;
 		let previous = {
@@ -109,9 +105,9 @@ export function reportImplementationLifecycle(
 		plan.execution = result.state.execution;
 		plan.lifecycle = result.state.lifecycle;
 		let archived = result.state.lifecycle.history.at(-1);
-		// Without LIVE_BUILD a browser build that delivered still records its built source, so the
-		// document can count later edits and a person can build them onto the same pull requests.
-		let manual = !plan.persistence.liveBuild && !plan.live && !result.state.execution
+		// A build that delivered records its built source, so the document can count later edits and
+		// a person can build them onto the same pull requests.
+		let manual = !plan.live && !result.state.execution
 				&& archived?.run.id === previous.execution?.id
 			? plan.builds.find(item => item.id === archived?.run.id && item.kind !== "rebuild")
 			: undefined;
@@ -134,24 +130,6 @@ export function reportImplementationLifecycle(
 					],
 				};
 			}
-		}
-		if (build && !result.state.execution && archived?.run.id === build.id && archived.live) {
-			let delivered = historyFor(result.state.graph, result.state.lifecycle).at(-1)!;
-			plan.live = {
-				buildId: build.id,
-				user: build.user,
-				repositoryId: build.repositoryId,
-				checkout: structuredClone(build.checkout),
-				baseRevision: plan.revision,
-				baseSource: source(plan),
-				pullRequests: [
-					...new Set(
-						delivered.progress.tasks.flatMap(task =>
-							task.state === "completed" && task.pullRequest ? [task.pullRequest.url] : []
-						),
-					),
-				],
-			};
 		}
 		try {
 			await persistExclusive(plan, true);

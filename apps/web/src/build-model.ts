@@ -746,15 +746,13 @@ export type BuildLook =
 	| { kind: "agent"; tip: string; retry: boolean }
 	| { kind: "built"; pullRequests: number; noChange?: number; tip: string }
 	/** `blocked` is why Build is inert, like Build plan's reason. */
-	| { kind: "stale"; changes: number; live: boolean; tip: string; build: boolean; blocked?: string }
+	| { kind: "stale"; changes: number; tip: string; build: boolean; blocked?: string }
 	| { kind: "rebuilding"; tip: string }
 	| { kind: "failed"; tip: string; retry: boolean; blocked?: string };
 
 export type BuildContext = {
 	state: FirstBuild;
 	userId?: string;
-	/** LIVE_BUILD: edits build themselves once editing settles. */
-	live: boolean;
 	canEdit: boolean;
 	connected: boolean;
 	planner: boolean;
@@ -883,24 +881,14 @@ export function buildLook(snapshot: Snapshot | undefined, context: BuildContext)
 				blocked,
 			};
 		}
-		let build = !context.live && act;
+		let build = act;
 		let changes = Math.max(snapshot.live!.changes ?? 1, 1);
-		let tip = context.live
-			? sync.reason === "waiting"
-				? who
-					? `Waiting for ${who}’s agent`
-					: who === ""
-					? "Waiting for the agent that built it"
-					: "Waiting for your agent"
-				: who
-				? `Builds on ${who}’s agent when editing settles`
-				: "Builds when editing settles"
-			: who
+		let tip = who
 			? `Edits since ${who} built it${build ? ". Building them runs on your agent." : ""}`
 			: who === ""
 			? "Edits since someone else’s build"
 			: "Edits since the last build";
-		return { kind: "stale", changes, live: context.live, tip: blocked ?? tip, build, blocked };
+		return { kind: "stale", changes, tip: blocked ?? tip, build, blocked };
 	}
 	if (!snapshot) {
 		return step.view === "idle" ? { kind: "plan", blocked: "Chopin isn’t connected" } : {
