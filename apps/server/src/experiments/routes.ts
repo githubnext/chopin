@@ -923,8 +923,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			covered: await runnerCovers(machineId, documentId),
 		};
 	}
-	/** A span for the server's log, in whole seconds. */
-	let seconds = (ms: number) => `${Math.round(ms / 1_000)}s`;
+	/** A span for the server's log, in whole seconds, none below 0 where the clock stepped back. */
+	let seconds = (ms: number) => `${Math.max(0, Math.round(ms / 1_000))}s`;
 	/**
 	 * Commit what a runner becomes on an event, and carry out what it asks at once: its lease written
 	 * first, before anything is offered (false where it can't be, and nothing changes); the launches
