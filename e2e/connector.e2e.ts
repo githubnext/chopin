@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { authenticate, content, expect, test } from "./room";
 import { ROOT } from "./servers";
 import { testChannelPath } from "./database";
+import { fixtureCheckout } from "./fixture-checkout";
 
 /** A connection serves every document in its repository, so each pairing test is its own person. */
 function person() {
@@ -16,14 +17,8 @@ function person() {
 		await seed("# Local investigation\n\nInspect startup evidence.\n");
 		let root = await mkdtemp(join(tmpdir(), "chopin-connector-e2e-"));
 		let state = await mkdtemp(join(tmpdir(), "chopin-connector-state-"));
-		let git = (...args: string[]) => execFileSync("git", ["-C", root, ...args], { stdio: "pipe" });
-		git("init");
-		git("config", "user.name", "Fixture");
-		git("config", "user.email", "fixture@example.test");
-		git("remote", "add", "origin", "https://github.com/octo-org/score.git");
-		await writeFile(join(root, "sample.txt"), "sample");
-		git("add", ".");
-		git("commit", "-m", "fixture");
+		// At the head GitHub names, which the investigation, placed by the line, starts from.
+		await fixtureCheckout(root);
 		// The agent starts on the host here (see `chopin-on-host.ts`), and starts the run's bridge as
 		// its microVM would, from the connector's source.
 		let connector = spawn("bun", [
@@ -161,12 +156,8 @@ test("a paired machine reconnects without pairing, until it is disconnected in t
 				exact: true,
 			}),
 		).not.toBeChecked();
-		await expect(
-			page.getByRole("checkbox", {
-				name: "Let teammates run their work on this machine",
-				exact: true,
-			}),
-		).not.toBeChecked();
+		// Whose work it runs isn't asked: every machine takes work from the one line.
+		await expect(page.getByRole("checkbox", { name: /teammates/i })).toHaveCount(0);
 		await page.getByRole("button", { name: "Add machine", exact: true }).click();
 		await expect(page.getByRole("status").filter({ hasText: "Connected" }))
 			.toHaveText("Connected");

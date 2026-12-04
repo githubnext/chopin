@@ -6,6 +6,8 @@ import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { FIXTURE_HEAD } from "./fixture-checkout";
+
 let issuedCodes = new Map<string, string>();
 let nextCode = 0;
 let network = globalThis.fetch;
@@ -442,8 +444,9 @@ let fake = async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof f
 				`"repositories-${handle}-102-${url.searchParams.get("page") ?? "1"}"`,
 			);
 		}
-		// The head a machine with no checkout of octo-org/score clones.
-		if (url.pathname === "/repos/octo-org/score/commits/main") return json({ sha: "b".repeat(40) });
+		// The head a machine with no checkout of octo-org/score clones, which a test's fixture checkout
+		// has (`fixtureCheckout`).
+		if (url.pathname === "/repos/octo-org/score/commits/main") return json({ sha: FIXTURE_HEAD });
 		// A commit a Planner pushed for its plan's files: GitHub has every one but the zero SHA.
 		let commit = /^\/repos\/octo-org\/score\/commits\/([0-9a-f]{40})$/.exec(url.pathname)?.[1];
 		if (commit) {
@@ -538,7 +541,7 @@ async function asTheApp(url: URL, authorization: string, init?: RequestInit) {
 		);
 		return found ? json(found) : json({ message: "Not Found" }, { status: 404 });
 	}
-	if (url.pathname === "/repos/octo-org/score/commits/main") return json({ sha: "b".repeat(40) });
+	if (url.pathname === "/repos/octo-org/score/commits/main") return json({ sha: FIXTURE_HEAD });
 	// A commit a Planner pushed for its plan's files, which a build starts from: GitHub has every
 	// one but the zero SHA, as a person's token reads them above.
 	let commit = /^\/repos\/octo-org\/score\/commits\/([0-9a-f]{40})$/.exec(url.pathname)?.[1];
