@@ -15,6 +15,7 @@ export function plannerAttachment(
 			attempt?: number;
 			failure?: Session.PlannerStartFailure;
 			waiting?: number;
+			pool?: true;
 		}
 		| undefined,
 ): Session.PlannerAttachment {
@@ -26,5 +27,6 @@ export function plannerAttachment(
 		...(starting.attempt === undefined ? {} : { attempt: starting.attempt }),
 		...(starting.failure ? { failure: starting.failure } : {}),
 		...(starting.waiting === undefined ? {} : { waiting: starting.waiting }),
+		...(starting.pool ? { pool: true as const } : {}),
 	};
 }

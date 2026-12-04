@@ -1528,6 +1528,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			attempt?: number;
 			failure?: Session.PlannerStartFailure;
 			waiting?: number;
+			/** The machine is one of the pool's. */
+			pool?: true;
 		} | undefined
 	> {
 		if (!options.planners || !auth.machines.durable) return undefined;
@@ -1551,6 +1553,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			return {
 				login: live.login,
 				machineId,
+				...(isPool(live) ? { pool: true as const } : {}),
 				...(ended ? { attempt: ended + 1 } : {}),
 				...(told
 					? {

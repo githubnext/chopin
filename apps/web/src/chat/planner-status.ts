@@ -14,13 +14,15 @@ export const PLANNER_HOW_TO_FIX =
  *
  * Plain words, with none of Chopin's own terms (no Planner, attach, hold or Decisions, and no
  * mention of Chopin) and a machine, not a Planner, as the subject: `starting` is connecting to it,
- * or waiting its turn there, with its place, while a cap on one person's holds it back,
+ * or waiting its turn in the line, with its place,
  * `cant-start` is not being able to, with why as the machine reported it (or, from one that cannot
  * say, what Chopin saw of it) and when it was last tried, never how often (`attempt` and
  * `attempts` are for the rules, not the words);
  * `disconnected` and `held` say the work is kept; `none` says a machine is needed. Only the GitHub
  * login is ever named, never someone else's machine, so another person's machine is "@mona's
- * machine"; the viewer's own machine is named plainly (`where`). `status-copy.test.tsx` keeps it so.
+ * machine", a pool machine is "the pool", and one waiting in the line every machine takes from
+ * names none; the viewer's own machine is named plainly (`where`). `status-copy.test.tsx` keeps it
+ * so.
  */
 export type PlannerStatus =
 	| { kind: "starting"; text: string }
@@ -78,7 +80,8 @@ export function plannerStatus(
 	if (!planner || planner.state === "attached") return undefined;
 	if (planner.state === "none") return { kind: "none", text: NO_MACHINE };
 	if (plannerWithheld(planner, machine)) return undefined;
-	let where = machine ?? `@${planner.login}'s machine`;
+	let where = machine
+		?? (planner.state === "starting" && planner.pool ? "the pool" : `@${planner.login}'s machine`);
 	if (planner.state === "held") {
 		return {
 			kind: "held",
@@ -95,8 +98,9 @@ export function plannerStatus(
 			...(seen ? { seen } : {}),
 		};
 	}
+	// Any machine with room may take it: none is named.
 	if (planner.waiting !== undefined) {
-		return { kind: "starting", text: `Waiting for ${where}, ${ordinal(planner.waiting)} in line` };
+		return { kind: "starting", text: `Waiting for a machine, ${ordinal(planner.waiting)} in line` };
 	}
 	let failure = planner.failure;
 	if (!failure) {

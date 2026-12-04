@@ -61,11 +61,14 @@ test("names whose machine it is when it is not the viewer's, never the machine i
 	});
 });
 
-test("says a Planner waits its turn on a machine, with its place, rather than connecting", () => {
-	expect(plannerStatus({ state: "starting", login: "mona", waiting: 2 })).toEqual({
-		kind: "starting",
-		text: "Waiting for @mona's machine, 2nd in line",
-	});
+test("says a Planner waits its turn in the line, with its place, naming no machine, rather than connecting", () => {
+	expect(plannerStatus({ state: "starting", login: "Chopin pool", machine: "pool", waiting: 2 }))
+		.toEqual({ kind: "starting", text: "Waiting for a machine, 2nd in line" });
+});
+
+test("names a pool machine as the pool, never as someone's", () => {
+	expect(plannerStatus({ state: "starting", login: "Chopin pool", machine: "M_1", pool: true }))
+		.toEqual({ kind: "starting", text: "Connecting to the pool" });
 });
 
 test("says why a Planner that keeps failing cannot start, and what has been tried", () => {
