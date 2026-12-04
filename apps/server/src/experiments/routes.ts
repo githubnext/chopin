@@ -6,6 +6,7 @@ import type { HostedAuth } from "../auth/routes";
 import { AdmissionDenied } from "../auth/admission";
 import { ownOrigin } from "../auth/config";
 import { MachineCutoffError, MachineError, sameToken } from "../auth/machines";
+import type { StartBreaker, StartBreakerChange, StartBreakerEvent } from "./start-breaker";
 import { machineUser } from "../storage/model";
 import type { ChannelRecord, StoredMachine } from "../storage/model";
 import type { AuthenticatedSession } from "../auth/session";
@@ -87,6 +88,13 @@ import {
 import { checkedNeeds, lacking, poolNeeds, withOs } from "./needs";
 import { isRunnerCores } from "@chopin/protocol/pool-size";
 import { madeAt, poolLabels, poolLimits, sizeLabel } from "./pool-labels";
+import {
+	CLOSED as CLOSED_BREAKER,
+	leasable as breakerLeasable,
+	POOL_START_BREAKER_MISSES,
+	step as stepBreaker,
+	view as breakerView,
+} from "./start-breaker";
 import type { RunnerOs } from "@chopin/protocol/pool-size";
 import { runnerKey } from "./runner-key";
 import { machineMayOf } from "./machine-may";
@@ -941,7 +949,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				}
 				case "notice":
 					if (!effect.document) break;
-					if (effect.notice === "start-deadline") runnerStartMissed(effect.document);
+					if (effect.notice === "start-deadline") runnerStartMissed(effect.document, machineId);
 					else {
 						options.plannerNotice?.(
 							effect.document,
@@ -954,8 +962,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					}
 					break;
 				case "planner-started":
-					// It started: its misses so far are forgiven.
+					// It started: its misses so far are forgiven, and Planners start on the pool.
 					if (effect.document) startsMissed.delete(effect.document);
+					plannerStartedOnPool();
 					break;
 				case "released":
 					if (effect.document) runnerReleased.add(effect.document);
@@ -1145,7 +1154,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * told it moved to a new machine; after `POOL_START_MISSES` in a row, it takes no new machine
 	 * until someone asks for it again, and its status says why, as a crash loop backs off.
 	 */
-	function runnerStartMissed(documentId: string) {
+	function runnerStartMissed(documentId: string, machineId: string) {
+		startBreakerMissed(documentId, machineId);
 		let missed = (startsMissed.get(documentId) ?? 0) + 1;
 		startsMissed.set(documentId, missed);
 		if (missed < POOL_START_MISSES) {
@@ -1158,6 +1168,49 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	}
 	/** Documents whose Planner missed its start deadline too often in a row, since when (`runnerStartMissed`). */
 	let startStalledAt = new Map<string, number>();
+	/** What the server log says as the pool's start breaker changes. */
+	const BREAKER_WORDS: Record<StartBreakerChange, string> = {
+		opened:
+			`opened: ${POOL_START_BREAKER_MISSES} Planners in a row didn't start, each on a runner of `
+			+ "its own; no Planner takes a runner until it tries one again",
+		reopened: "stays open: its try failed too, so it waits twice as long before the next",
+		"half-open": "is half-open: one Planner may try a runner",
+		closed: "closed: Planners take runners again",
+	};
+	/** The pool's start breaker (`start-breaker.ts`): the routes feed it and read it. */
+	let startBreaker: StartBreaker = CLOSED_BREAKER;
+	/** Steps the start breaker, telling what changed. */
+	function breakerStep(event: StartBreakerEvent) {
+		let { state, change } = stepBreaker(startBreaker, event, auth.clock().getTime());
+		startBreaker = state;
+		if (!change) return;
+		console.warn(`chopin: the pool's start breaker ${BREAKER_WORDS[change]}`);
+		startBreakerChanged();
+	}
+	/** The breaker as it stands now: an open one whose wait is up is half-open. */
+	function startBreakerNow() {
+		breakerStep({ type: "probe-due" });
+		return startBreaker;
+	}
+	/** Whether a document's Planner may take a runner now (`leasable`). */
+	function plannerLeasable(documentId: string) {
+		return breakerLeasable(startBreakerNow(), documentId);
+	}
+	/** A Planner didn't start on its runner: the breaker counts it. */
+	function startBreakerMissed(documentId: string, machineId: string) {
+		breakerStep({ type: "miss", document: documentId, machine: machineId });
+	}
+	/** A Planner attached on the pool: Planners start there, and the breaker closes. */
+	function plannerStartedOnPool() {
+		breakerStep({ type: "attach" });
+	}
+	/** Every document whose Planner waits hears where it stands now, and the line looks again. */
+	function startBreakerChanged() {
+		for (let item of poolQueue.waiting()) {
+			if (item.kind === "planner") options.plannerStatus?.(item.documentId);
+		}
+		connections.wakePool();
+	}
 	/**
 	 * The Planners a runner is stopping there (`endRunnerPlanner`), by line item, with the runner:
 	 * its machine isn't asked to run one again while its copy there ends.
@@ -1212,6 +1265,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let state = runnerOf(machineId);
 		let key = runnerKey(item.documentId, item.userId);
 		if (!spare(state)) return admits(state) && runnerOfKey(state, key);
+		// While the pool's start breaker is open, a Planner takes no fresh runner.
+		if (item.kind === "planner" && !plannerLeasable(item.documentId)) return false;
 		return !liveRunner(key)
 			&& madeAt(connection.about?.capabilities, osOf(item.needs), poolCores[osOf(item.needs)]);
 	}
@@ -1232,7 +1287,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			userId: item.userId,
 			kind: item.kind,
 		});
-		return leased !== false && runnerOfKey(runnerOf(machineId), key);
+		let took = leased !== false && runnerOfKey(runnerOf(machineId), key);
+		// A half-open breaker's one try: the first Planner to take a runner once it is.
+		if (took && item.kind === "planner") breakerStep({ type: "try", document: item.documentId });
+		return took;
 	}
 	/**
 	 * Every Planner, build and investigation people ask for, in one line every machine takes from
@@ -1671,6 +1729,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/** Why its status says it can't start, then. */
 	const RUNNER_START_STALLED_REASON =
 		"It didn't start on 2 pool machines in a row, within 10 minutes each";
+	/** Why a Planner the pool's start breaker holds back takes no machine now. */
+	const POOL_START_BREAKER_REASON =
+		"Sessions haven't been starting on the pool's machines, so the pool waits a few minutes before it tries again";
 	/** What a document's people are told when its Planner's machine stopped before saving a turn. */
 	const PLANNER_LOST_UNSAVED =
 		"The last turn's file changes were on a machine that stopped before they were saved; its messages are kept.";
@@ -2021,8 +2082,22 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				},
 			};
 		}
-		// Waiting in the line for a machine with room: its place there.
+		// Waiting in the line for a machine with room: its place there, or, while the pool's start
+		// breaker holds it back, why it takes none.
 		let position = poolQueue.position(plannerItem(documentId));
+		let breaker = startBreakerNow();
+		if (position !== undefined && breaker.phase !== "closed" && !plannerLeasable(documentId)) {
+			return {
+				login: POOL_LOGIN,
+				machineId: POOL_CHOICE,
+				pool: true,
+				failure: {
+					attempts: POOL_START_BREAKER_MISSES,
+					reason: POOL_START_BREAKER_REASON,
+					at: new Date(breaker.openedAt).toISOString(),
+				},
+			};
+		}
 		if (position !== undefined) {
 			return { login: POOL_LOGIN, machineId: POOL_CHOICE, waiting: position };
 		}
@@ -3240,6 +3315,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			// The time is the server's own: a connector's clock is its own.
 			known.set(machine.id, { attempts: failure.attempts, reason, at: now });
 			startFailures.set(documentId, known);
+			// On its pool runner, a start that failed is one that missed: the runner closes now, as
+			// its start deadline would, rather than holding a VM until then.
+			if (runnerDocument(runnerOf(machine.id)) === documentId) {
+				await connections.locked("pool", () => runnerEvent(machine.id, { type: "start-failed" }));
+			}
 		}
 		options.plannerStatus?.(documentId);
 		return json({ recorded: true });
@@ -3933,6 +4013,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						waiting,
 						made: poolMade(pool, os),
 					})),
+				// Whether the pool starts Planners now, or waits to try again (`startBreaker`).
+				startBreaker: breakerView(startBreakerNow()),
 			},
 		});
 	});
@@ -4220,6 +4302,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let found = new Map<string, { item: PoolItem; os: RunnerOs; needs: string[] }>();
 		for (let item of poolQueue.admissionOrder()) {
 			if (found.has(item.documentId)) continue;
+			// A Planner the start breaker holds back asks for no VM.
+			if (item.kind === "planner" && !plannerLeasable(item.documentId)) continue;
 			let open = liveRunner(runnerKey(item.documentId, item.userId));
 			if (open && !closing(open)) continue;
 			let os = osOf(item.needs);
@@ -4551,6 +4635,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			queued: poolQueue.waiting().length,
 			sizes: { ...poolCores },
 			counts: poolCounts(machines),
+			startBreaker: breakerView(startBreakerNow()),
 		});
 	});
 	/** The size new pool VMs of each OS are made at, in cores. */
@@ -4580,6 +4665,15 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// Spares of another size are no VMs coming for what waits.
 		await runnersMoved();
 		return json({ ...poolCores });
+	});
+	/**
+	 * An operator closes the pool's start breaker, as after fixing what kept Planners from starting:
+	 * Planners take runners again at once.
+	 */
+	route("POST", "/api/pool/start-breaker/reset", async request => {
+		await operator(request);
+		await connections.locked("pool", async () => breakerStep({ type: "reset" }));
+		return json({ startBreaker: breakerView(startBreaker) });
 	});
 	/** An operator sets how many Planners and runs one person may have at once on the pool. */
 	route("PUT", "/api/pool/caps/:userId", async (request, params) => {

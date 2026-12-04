@@ -9,6 +9,7 @@ import {
 import { poolServer } from "../testing/pool-runners";
 import { PoolQueue } from "./pool-queue";
 import { POOL_RUNNER_MAX_LIFE_MS, POOL_RUNNER_RELEASE_MS } from "./routes";
+import { POOL_START_BREAKER_BACKOFF_MS } from "./start-breaker";
 import {
 	POOL_RUNNER_MAXLIFE_SAVE_MS,
 	POOL_RUNNER_RECOVERY_MS,
@@ -1475,6 +1476,193 @@ describe("a Planner that never starts on its runner", () => {
 			expect((await m3.poll([])).planners?.map((planner: { id: string }) => planner.id)).toEqual([
 				doc,
 			]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+});
+
+/** A document of the test's own, in the same repository as its channel. */
+async function document(env: Awaited<ReturnType<typeof poolServer>>, title: string) {
+	let id = crypto.randomUUID();
+	await env.storage.channels.create({
+		id,
+		repositoryId: env.channel.repositoryId,
+		repositoryOwner: env.channel.repositoryOwner,
+		repositoryName: env.channel.repositoryName,
+		title,
+		createdBy: "U_member",
+		now: new Date(env.now()),
+	});
+	return id;
+}
+
+/** The pool machine's connector says the Planner backend for `doc` exited before it attached. */
+function startFailed(
+	env: Awaited<ReturnType<typeof poolServer>>,
+	machine: { token: string },
+	doc: string,
+) {
+	return env.req("POST", "/api/connector/planner/failure", {
+		token: machine.token,
+		body: { document: doc, failure: { attempts: 1, how: "exit 1", reason: "other", at: 1 } },
+	});
+}
+
+describe("a Planner whose backend fails to start on its runner", () => {
+	it("closes the runner at once, as its start deadline would, and a spare's next poll takes its document", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			let m1 = await env.connectPool("pool-1");
+			await env.runtime.plannerUsed(doc, false, "U_member");
+			expect((await m1.poll([])).planners?.map((planner: { id: string }) => planner.id)).toEqual([
+				doc,
+			]);
+			expect((await startFailed(env, m1, doc)).status).toBe(200);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({
+				vm: "spent",
+				closeWhy: "start-deadline",
+			});
+			expect(env.notices.map(([, text]) => text)).toEqual([
+				"This Planner didn't start on its pool machine within 10 minutes, so it moved to a new machine.",
+			]);
+			let m2 = await env.connectPool("pool-2");
+			await env.runtime.plannerUsed(doc, false, "U_member");
+			expect((await m2.poll([])).planners?.map((planner: { id: string }) => planner.id)).toEqual([
+				doc,
+			]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+});
+
+describe("the pool's start breaker", () => {
+	/** The breaker as the pool's demand tells it. */
+	async function breaker(env: Awaited<ReturnType<typeof poolServer>>) {
+		return (await (await env.req("GET", "/api/pool/demand", { login: "member" })).json())
+			.startBreaker;
+	}
+
+	/**
+	 * Three documents' Planners fail to start, each on a runner of its own, with none attaching
+	 * between, as each spare takes the one first in line: the breaker opens. Until then, it stays
+	 * closed.
+	 */
+	async function opened() {
+		let env = await poolServer();
+		let docs = [env.channel.id, await document(env, "Two"), await document(env, "Three")];
+		for (let doc of docs) await env.runtime.plannerUsed(doc, false, "U_member");
+		let failed = new Set<string>();
+		for (let index = 1; failed.size < docs.length; index++) {
+			expect(await breaker(env)).toEqual({ state: "closed" });
+			let machine = await env.connectPool(`pool-${index}`);
+			let [doc] = (await machine.poll([])).planners!.map((planner: { id: string }) => planner.id);
+			await startFailed(env, machine, doc!);
+			failed.add(doc!);
+		}
+		expect(await breaker(env)).toMatchObject({ state: "open" });
+		return { env, docs };
+	}
+
+	it("opens once three Planners in a row fail to start on three runners, and then no Planner takes a runner or asks for a VM, and each says why", async () => {
+		let { env } = await opened();
+		try {
+			let later = await document(env, "Four");
+			let spare = await env.connectPool("pool-4");
+			await env.runtime.plannerUsed(later, false, "U_member");
+			expect(await spare.poll([])).toEqual({ waiting: true });
+			let demand = await (await env.req("GET", "/api/pool/demand", { login: "member" })).json();
+			expect(demand.startBreaker).toMatchObject({ state: "open" });
+			// A Planner held back asks the scaler for no VM.
+			expect(demand.unplaceable).toEqual([]);
+			expect(await env.runtime.plannerStarting(later)).toMatchObject({
+				pool: true,
+				failure: {
+					reason:
+						"Sessions haven't been starting on the pool's machines, so the pool waits a few minutes before it tries again",
+				},
+			});
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("counts only failures in a row: a Planner that starts anywhere between starts the count again", async () => {
+		let env = await poolServer();
+		try {
+			let one = env.channel.id;
+			await env.runtime.plannerUsed(one, false, "U_member");
+			let first = await env.connectPool("pool-1");
+			expect((await first.poll([])).planners?.map((planner: { id: string }) => planner.id))
+				.toEqual([one]);
+			await startFailed(env, first, one);
+			// It starts on its next runner.
+			let second = await env.connectPool("pool-2");
+			await env.runtime.plannerUsed(one, false, "U_member");
+			expect((await second.poll([])).planners?.map((planner: { id: string }) => planner.id))
+				.toEqual([one]);
+			let link = await second.backend(undefined, one);
+			await link.next("attached");
+			// Two more fail, for two other documents: two in a row, not three.
+			let docs = [await document(env, "Two"), await document(env, "Three")];
+			for (let doc of docs) await env.runtime.plannerUsed(doc, false, "U_member");
+			for (let index = 3; index <= 4; index++) {
+				let machine = await env.connectPool(`pool-${index}`);
+				let [doc] = (await machine.poll([])).planners!.map((planner: { id: string }) => planner.id);
+				await startFailed(env, machine, doc!);
+			}
+			expect(await breaker(env)).toEqual({ state: "closed" });
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("tries one Planner once its wait is up, and closes when it starts, so the rest take runners again", async () => {
+		let { env } = await opened();
+		try {
+			let [four, five] = [await document(env, "Four"), await document(env, "Five")];
+			let first = await env.connectPool("pool-4");
+			let second = await env.connectPool("pool-5");
+			await env.runtime.plannerUsed(four, false, "U_member");
+			await env.runtime.plannerUsed(five, false, "U_member");
+			env.advance(POOL_START_BREAKER_BACKOFF_MS);
+			// Half-open: one try, and only one.
+			let tried = (await first.poll([])).planners?.map((planner: { id: string }) => planner.id);
+			expect(tried).toHaveLength(1);
+			expect(await second.poll([])).toEqual({ waiting: true });
+			expect(await breaker(env)).toMatchObject({ state: "half-open", probing: true });
+			// The try starts: the breaker closes, and the next in line takes a runner.
+			let link = await first.backend(undefined, tried![0]);
+			await link.next("attached");
+			expect(await breaker(env)).toEqual({ state: "closed" });
+			let next = (await second.poll([])).planners?.map((planner: { id: string }) => planner.id);
+			expect(next).toHaveLength(1);
+			expect(next).not.toEqual(tried);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("waits twice as long when its try fails too, and an operator can close it at once", async () => {
+		let { env } = await opened();
+		try {
+			let four = await document(env, "Four");
+			let first = await env.connectPool("pool-4");
+			await env.runtime.plannerUsed(four, false, "U_member");
+			env.advance(POOL_START_BREAKER_BACKOFF_MS);
+			let [tried] = (await first.poll([])).planners!.map((planner: { id: string }) => planner.id);
+			await startFailed(env, first, tried!);
+			let state = await breaker(env);
+			expect(state).toMatchObject({ state: "open" });
+			expect(Date.parse(state.retryAt) - env.now()).toBe(2 * POOL_START_BREAKER_BACKOFF_MS);
+			let reset = await env.req("POST", "/api/pool/start-breaker/reset", { login: "member" });
+			expect(reset.status).toBe(200);
+			expect(await reset.json()).toEqual({ startBreaker: { state: "closed" } });
+			let second = await env.connectPool("pool-5");
+			expect((await second.poll([])).planners).toHaveLength(1);
 		} finally {
 			await env.cleanup();
 		}

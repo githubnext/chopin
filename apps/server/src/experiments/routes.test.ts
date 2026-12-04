@@ -1022,6 +1022,8 @@ test("an operator sets each OS's runner size from its ladder; everyone reads the
 			{ os: "linux", runners: 0, spares: 0, waiting: 0, made: [] },
 			{ os: "windows", runners: 0, spares: 0, waiting: 0, made: [] },
 		],
+		// Planners start on the pool: its start breaker is closed.
+		startBreaker: { state: "closed" },
 	});
 	expect((await listed(context.bob.cookie)).operator).toBeUndefined();
 	// A VM made at 8 cores before the size was set to 2 keeps its size until the next deploy.
