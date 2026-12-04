@@ -183,9 +183,14 @@ export class PoolQueue {
 	 * Of `idle`, items admitted to `machineId` that may give their room, the one whose leaving lets
 	 * what admission would take next there fit: the oldest of each person's oldest items, in turn,
 	 * of a person under their cap, that the machine has every capability for and lacks only room.
-	 * None while what comes next fits already, or nothing waiting could start there.
+	 * None while what comes next fits already, or nothing waiting could start there, or one of
+	 * `elsewhere`'s machines could take it now.
 	 */
-	yieldFor(machineId: string, idle: readonly PoolItem[]): PoolItem | undefined {
+	yieldFor(
+		machineId: string,
+		idle: readonly PoolItem[],
+		elsewhere: readonly string[] = [],
+	): PoolItem | undefined {
 		let here = this.admittedTo(machineId);
 		let next = (["planner", "run"] as const)
 			.flatMap(kind => {
@@ -202,6 +207,11 @@ export class PoolQueue {
 			})
 			.toSorted((a, b) => a.at - b.at)[0];
 		if (!next || this.machines.room(machineId, next, here)) return undefined;
+		let taken = elsewhere.some(other =>
+			other !== machineId && this.machines.live(other) && this.machines.takes(other, next)
+			&& this.machines.room(other, next, this.admittedTo(other))
+		);
+		if (taken) return undefined;
 		return idle.find(item =>
 			this.machines.room(machineId, next, here.filter(value => value.id !== item.id))
 		);

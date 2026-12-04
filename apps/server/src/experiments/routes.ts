@@ -410,6 +410,12 @@ export const PLANNER_IDLE_MS = 30 * 60_000;
  */
 export const POOL_PLANNER_YIELD_MS = 5 * 60_000;
 /**
+ * How long a Planner whose client can't say whether its turns are saved (no `portable-idle`) must
+ * have been idle before it gives its room to work no machine can take, dropping what it hadn't
+ * saved on the machine.
+ */
+export const NONPORTABLE_YIELD_MS = 4 * 60 * 60_000;
+/**
  * How long after a start a pool machine that held a Planner has to connect again to keep it,
  * before its copy there is ended and the Planner may start on another.
  */
@@ -1200,6 +1206,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return !channel.archivedAt && !channel.parentChannelId
 			&& (inUse.has(channel.id) || !!options.attachments?.()?.keeping(channel.id));
 	}
+	/** What a document's people are told when its Planner gave its machine up after hours idle. */
+	const PLANNER_DROPPED =
+		"This Planner's machine was needed for other work after 4 hours idle; files it hadn't saved there were dropped.";
 	/** What a document's people are told when its Planner's machine stopped before saving a turn. */
 	const PLANNER_LOST_UNSAVED =
 		"The last turn's file changes were on a machine that stopped before they were saved; its messages are kept.";
@@ -1820,26 +1829,37 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function yieldIdlePlanner(connection: Connection) {
 		let machineId = connection.machineId;
 		let now = auth.clock().getTime();
-		let here = poolQueue.admittedTo(machineId);
-		// Only one whose client said its last turn is saved where another machine resumes it
-		// (`portable-idle`), or one that began to yield already: any other would lose what it left on
-		// this machine.
-		let idle = here.filter(item =>
-			item.kind === "planner" && now - (poolIdle.get(item.id) ?? now) >= POOL_PLANNER_YIELD_MS
-			&& (yielding.has(item.id) || !!options.attachments?.()?.portable(item.documentId))
+		let attachments = options.attachments?.();
+		let planners = poolQueue.admittedTo(machineId).filter(item => item.kind === "planner");
+		let idleFor = (item: PoolItem) => now - (poolIdle.get(item.id) ?? now);
+		// One whose client said its last turn is saved where another machine resumes it
+		// (`portable-idle`), or one that began to yield already. Only for what admission would take
+		// next here: never for someone their cap holds back.
+		let idle = planners.filter(item =>
+			idleFor(item) >= POOL_PLANNER_YIELD_MS
+			&& (yielding.has(item.id) || !!attachments?.portable(item.documentId))
 		);
-		if (!idle.length) return false;
-		// Only for what admission would take next here: never for someone their cap holds back.
-		let yielded = poolQueue.yieldFor(machineId, idle);
+		let yielded = idle.length ? poolQueue.yieldFor(machineId, idle) : undefined;
+		let dropped = yielded ? yielding.get(yielded.id) === "dropped" : false;
+		if (!yielded) {
+			// One whose client can't say whether its turns are saved gives its room, losing what it
+			// hadn't saved here, only after hours idle, and only to work no other machine can take now:
+			// otherwise the scaler adds a machine.
+			let stale = planners.filter(item =>
+				idleFor(item) >= NONPORTABLE_YIELD_MS && !attachments?.offersPortable(item.documentId)
+			);
+			let others = connections.all().map(value => value.machineId);
+			yielded = stale.length ? poolQueue.yieldFor(machineId, stale, others) : undefined;
+			dropped = true;
+		}
 		if (!yielded) return false;
 		// Idle still: a turn or a question that started since it was last seen idle keeps it.
-		let attached = options.attachments?.();
-		if (attached?.busy(yielded.documentId) || attached?.waiting(yielded.documentId)) {
+		if (attachments?.busy(yielded.documentId) || attachments?.waiting(yielded.documentId)) {
 			poolIdle.delete(yielded.id);
 			return false;
 		}
 		// Its link closes first, then its copy ends, which a later poll tries again should storage fail.
-		yielding.add(yielded.id);
+		yielding.set(yielded.id, dropped ? "dropped" : "saved");
 		await stopPlanners(
 			machineId,
 			label =>
@@ -1859,6 +1879,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		poolQueue.release(yielded.id);
 		poolIdle.delete(yielded.id);
 		yielding.delete(yielded.id);
+		if (dropped) options.plannerNotice?.(yielded.documentId, PLANNER_DROPPED);
 		if (defaults.get(yielded.documentId) === machineId) defaults.delete(yielded.documentId);
 		// Its connector hears it yielded, so it removes what the Planner kept there.
 		let told = yieldedOn.get(machineId) ?? new Set<string>();
@@ -1872,8 +1893,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * connector's Planner poll is told so in `yielded`. Forgotten with a restart.
 	 */
 	let yieldedOn = new Map<string, Set<string>>();
-	/** Planners whose yield began (their link closed) and whose copy hasn't ended yet, by line item. */
-	let yielding = new Set<string>();
+	/**
+	 * Planners whose yield began (their link closed) and whose copy hasn't ended yet, by line item,
+	 * and whether what they hadn't saved is dropped with it.
+	 */
+	let yielding = new Map<string, "saved" | "dropped">();
 	/** Bind an item the line admitted to a machine's connection; false when it no longer waits. */
 	async function bindPool(item: PoolItem, connection: Connection): Promise<boolean> {
 		if (item.kind === "planner") {
