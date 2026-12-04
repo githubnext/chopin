@@ -1621,7 +1621,8 @@ async function plannerStarting(channelId: string, by?: string): Promise<void> {
 	// A Planner a cut closed is shown as attached through its window and is on its way back.
 	if (!plannerAttachments || plannerAttachments.attached(channelId) || !experiments) return;
 	if (plannerAttachments.status(channelId).state === "attached") return;
-	await experiments.plannerUsed(channelId, false, by);
+	// A turn: a Planner whose runner was released idle takes a fresh one.
+	await experiments.plannerUsed(channelId, false, by, true);
 	let starting = await experiments.plannerStarting(channelId);
 	// One that waits its turn on the machine isn't started by asking, so nothing waits for it.
 	if (starting && starting.waiting === undefined) {
@@ -1774,8 +1775,38 @@ const keptModels = lastModels({
 /** Each document's latest status announcement, so an earlier one that resolves later is dropped. */
 let plannerAnnouncements = new Map<string, number>();
 
+/** Each document's latest runner announcement, so an earlier one that resolves later is dropped. */
+let runnerAnnouncements = new Map<string, number>();
+/** What each open document's room was last told of its runner: the same is not said again. */
+let runnersSaid = new Map<string, string>();
+
+/** Tell everyone in the document the OS its runner runs and how far that runner has come. */
+function announceRunner(channelId: string): void {
+	if (!experiments || !Rooms.get(channelId)) {
+		runnersSaid.delete(channelId);
+		return;
+	}
+	let turn = (runnerAnnouncements.get(channelId) ?? 0) + 1;
+	runnerAnnouncements.set(channelId, turn);
+	void experiments.runnerStatus(channelId).then(runner => {
+		if (runnerAnnouncements.get(channelId) !== turn) return;
+		runnerAnnouncements.delete(channelId);
+		let said = JSON.stringify(runner ?? null);
+		if (runnersSaid.get(channelId) === said) return;
+		runnersSaid.set(channelId, said);
+		if (runner && server && !cutting) {
+			broadcast(server, channelId, { kind: "session:runner", ts: 0, ...runner });
+		}
+	}, err => {
+		if (runnerAnnouncements.get(channelId) === turn) runnerAnnouncements.delete(channelId);
+		console.error("chopin: could not announce a document's runner -", err);
+	});
+}
+
 /** Tell everyone in the document who holds its Planner now, or whose machine is starting it. */
 function announcePlanner(channelId: string): void {
+	// Its Planner attaching is its runner's first launch started, or not.
+	announceRunner(channelId);
 	if (!plannerAttachments || !Rooms.get(channelId)) return;
 	let turn = (plannerAnnouncements.get(channelId) ?? 0) + 1;
 	plannerAnnouncements.set(channelId, turn);
@@ -2760,6 +2791,9 @@ function openRoomSocket(ws: Socket): void {
 			}
 		})().catch(err => console.error("chopin: could not start a document's Planner -", err));
 	}
+	void experiments?.runnerStatus(room.id).then(runner => {
+		if (runner && !ws.data.closed) tell(ws, { kind: "session:runner", ts: 0, ...runner });
+	}, err => console.error("chopin: could not tell a document's runner -", err));
 	relay(ws, { kind: "session:presence", ts: 0, members: Rooms.members(room) });
 	announceAlone(room);
 	scheduleAuthorization(ws);
@@ -4147,6 +4181,7 @@ experiments = registerExperimentRoutes(router, hostedAuth, {
 	attachments: () => plannerAttachments,
 	documentOpen: id => Rooms.all().some(room => room.id === id || room.parentChannelId === id),
 	plannerStatus: announcePlanner,
+	runnerChanged: announceRunner,
 	plannerNotice: (id, text) =>
 		void announceBuildNotice(id, { id: `planner-lost:${id}:${crypto.randomUUID()}`, text }).catch(
 			error =>

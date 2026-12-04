@@ -36,3 +36,13 @@ export function lacking(capabilities: readonly string[] | undefined, needs: read
 	let has = new Set(capabilities ?? []);
 	return needs.filter(value => !has.has(value));
 }
+
+/**
+ * A document's needs with its OS set to `os`: Windows asks for `os:windows`; Linux, the pool's
+ * default, asks for no OS, so a person's own machine of any OS still takes it. Every other label
+ * is kept.
+ */
+export function withOs(needs: readonly string[], os: "linux" | "windows"): string[] {
+	let others = needs.filter(value => !value.startsWith("os:"));
+	return os === "windows" ? [...others, "os:windows"] : others;
+}

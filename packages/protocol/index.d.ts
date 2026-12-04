@@ -49,6 +49,7 @@ export declare namespace Session {
 		| Channel
 		| Deleted
 		| Planner
+		| Runner
 		| Restarting
 		| Failure
 		| Ping;
@@ -223,6 +224,20 @@ export declare namespace Session {
 	 * Other harnesses never send it.
 	 */
 	export type Planner = KIND<"session:planner"> & { planner: PlannerAttachment };
+
+	/**
+	 * Where a server runs a pool, the OS the document's runner runs (`os`), and how far the runner its
+	 * next launch will use has come (`phase`): `waiting` for a VM, at `position` (from 1) among the
+	 * documents waiting for one of its OS; `starting`, a VM coming for it; `connecting`, its first
+	 * launch there being prepared; `ready`, a launch of it started there. No `phase` while the
+	 * document has no work on the pool and no runner. Sent once after `Hello` and to the whole room on
+	 * every change; a server without a pool never sends it.
+	 */
+	export type Runner = KIND<"session:runner"> & {
+		os: "linux" | "windows";
+		phase?: "waiting" | "starting" | "connecting" | "ready";
+		position?: number;
+	};
 
 	/**
 	 * The server is about to close this socket with 1012 because it is restarting, and a new process

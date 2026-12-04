@@ -112,6 +112,8 @@ async function setup(
 		/** How pool machines pair with their Azure VM's attestation; not at all unless said. */
 		attestation?: PoolAttestationConfig;
 		tenantKeys?: JWTVerifyGetKey;
+		/** Told when a document's runner's OS or phase may have changed. */
+		runnerChanged?: (documentId: string) => void;
 	} = {},
 ) {
 	let storage = shared?.storage ?? new MemoryStorage();
@@ -795,6 +797,77 @@ test("an operator revokes a pool machine and sets a person's caps; its token is 
 	});
 	expect(caps.status).toBe(200);
 	expect(await context.storage.pool.caps()).toEqual([{ userId: "bob", planners: 2, runs: 3 }]);
+});
+
+test("an operator sets each OS's runner size from its ladder; everyone reads them and the counts", async () => {
+	let context = await setup(undefined, { operators: ["alice"] });
+	let sizes = (body: unknown, cookie = context.alice.cookie) =>
+		send(context, "PUT", "/api/pool/sizes", { body, cookie });
+	let set = await sizes({ windows: 16 });
+	expect(set.status).toBe(200);
+	expect(await set.json()).toEqual({ linux: 8, windows: 16 });
+	expect(await (await sizes({ linux: 2 })).json()).toEqual({ linux: 2, windows: 16 });
+	expect((await context.storage.pool.sizes()).windows.cores).toBe(16);
+	// Only each OS's ladder: Linux 2 to 32, Windows 4 to 32; and only an operator.
+	for (let body of [{ windows: 2 }, { linux: 12 }, { linux: 64 }, { windows: "8" }, { macos: 8 }]) {
+		expect(await (await sizes(body)).json()).toEqual({ error: "invalid-request" });
+	}
+	expect((await sizes({ linux: 8 }, context.bob.cookie)).status).toBe(403);
+	expect(await context.storage.pool.sizes()).toMatchObject({
+		linux: { cores: 2 },
+		windows: { cores: 16 },
+	});
+	// The Machines page: the sizes, who may change them, and what runs now per OS.
+	await context.auth.machines.pairPool("pool-linux-1");
+	let listed = async (cookie: string) =>
+		(await (await send(context, "GET", "/api/connector/machines", { cookie })).json()).pool;
+	expect(await listed(context.alice.cookie)).toEqual({
+		sizes: { linux: 2, windows: 16 },
+		operator: true,
+		counts: [
+			{ os: "linux", runners: 0, spares: 0, waiting: 0 },
+			{ os: "windows", runners: 0, spares: 0, waiting: 0 },
+		],
+	});
+	expect((await listed(context.bob.cookie)).operator).toBeUndefined();
+	// The scaler reads them with the demand.
+	let minted = await send(context, "POST", "/api/pool/scaler-tokens", {
+		body: { name: "scaler" },
+		cookie: context.alice.cookie,
+	});
+	let { token } = await minted.json();
+	let demand = await (await send(context, "GET", "/api/pool/demand", { token })).json();
+	expect(demand.sizes).toEqual({ linux: 2, windows: 16 });
+	// A scaler token sets nothing.
+	expect(
+		(await send(context, "PUT", "/api/pool/sizes", { body: { linux: 8 }, token })).status,
+	).toBe(401);
+});
+
+test("the composer's OS menu sets only a document's OS, keeping its other needs, and the room hears it", async () => {
+	let told: string[] = [];
+	let context = await setup(undefined, {
+		operators: ["alice"],
+		runnerChanged: id => told.push(id),
+	});
+	let path = `/api/documents/${context.documentId}/needs`;
+	let set = async (body: unknown) =>
+		(await send(context, "PUT", path, { body, cookie: context.alice.cookie })).json();
+	expect(await context.runtime.runnerStatus(context.documentId)).toEqual({ os: "linux" });
+	expect(await set({ needs: ["tool:verus"] })).toEqual({ needs: ["tool:verus"] });
+	expect(await set({ os: "windows" })).toEqual({ needs: ["tool:verus", "os:windows"] });
+	expect(await context.runtime.runnerStatus(context.documentId)).toEqual({ os: "windows" });
+	// Linux, the pool's default, asks for no OS, so a person's own machine of any OS still takes it.
+	expect(await set({ os: "linux" })).toEqual({ needs: ["tool:verus"] });
+	expect(await context.runtime.runnerStatus(context.documentId)).toEqual({ os: "linux" });
+	expect(told).toEqual(Array(3).fill(context.documentId));
+	// Unchanged, nothing is said.
+	await set({ os: "linux" });
+	expect(told).toHaveLength(3);
+	expect(await set({ os: "macos" })).toEqual({ error: "invalid-request" });
+	// A server without a pool says nothing of runners.
+	let solo = await setup();
+	expect(await solo.runtime.runnerStatus(solo.documentId)).toBeUndefined();
 });
 
 test("work runs on the clicker's own connection; scoped claims publish", async () => {

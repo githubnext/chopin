@@ -89,6 +89,10 @@
 			"types": "./planner-start.ts",
 			"default": "./planner-start.ts"
 		},
+		"./pool-size": {
+			"types": "./pool-size.ts",
+			"default": "./pool-size.ts"
+		},
 		"./plain-words": {
 			"types": "./plain-words.ts",
 			"default": "./plain-words.ts"
