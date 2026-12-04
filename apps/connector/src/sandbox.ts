@@ -21,7 +21,7 @@ import {
 	truncateSync,
 	writeFileSync,
 } from "node:fs";
-import { readdir, readFile, rm } from "node:fs/promises";
+import { open, readdir, readFile, rm } from "node:fs/promises";
 import { arch, userInfo } from "node:os";
 import { basename, join, posix } from "node:path";
 import { PassThrough, type Readable, Writable } from "node:stream";
@@ -69,7 +69,7 @@ import { allowedEntry, allowedHosts, HOST_NAME, type SandboxSettings } from "./s
 import type { Admission, PoolJoin, ResourcePool } from "./resources";
 import { type Proxy, startProxy } from "./sandbox-proxy";
 import { diskImage, processStart, type StartProbe } from "./workspace";
-import { background, every, removeQuietlySync } from "./background";
+import { background, every, later, removeQuietlySync } from "./background";
 
 export { SandboxRefused } from "./nvx";
 
@@ -1341,22 +1341,73 @@ export function checkFolder(base: string) {
 }
 
 /**
- * Fetches `url` into `path`. A failure says the URL, whether its server answered with an error or
- * never answered: an image's build says it as it stops.
+ * How long a download waits for its server to answer (redirects included), and then for each next
+ * part of its file: a mirror that takes the request and sends nothing, or stops partway, is given up
+ * on, so the next source is tried rather than waited on for good.
  */
-export async function fetchTo(url: string, path: string) {
-	let response: Response;
-	try {
-		response = await fetch(url, { redirect: "follow" });
-	} catch (error) {
-		throw new Error(
-			`Couldn't download ${url} (${error instanceof Error ? error.message : String(error)}).`,
+export const DOWNLOAD_LIMITS = { answerMs: 30_000, idleMs: 30_000 };
+
+/**
+ * Fetches `url` into `path`. A failure says the URL, and whether its server answered with an
+ * error, couldn't be reached, didn't answer in time or stopped sending: an image's build says it
+ * as it stops. Nothing of a download that failed is left at `path`.
+ */
+export async function fetchTo(url: string, path: string, limits = DOWNLOAD_LIMITS) {
+	let abort = new AbortController();
+	let late: string | undefined;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let deadline = (ms: number, why: string) => {
+		clearTimeout(timer);
+		timer = later("give up on a download", ms, () => {
+			late = why;
+			abort.abort();
+		});
+	};
+	let failed = (error: unknown) =>
+		new Error(
+			`Couldn't download ${url} (${
+				late ?? (error instanceof Error ? error.message : String(error))
+			}).`,
 		);
+	deadline(limits.answerMs, `no answer within ${limits.answerMs / 1000} s`);
+	try {
+		let response: Response;
+		try {
+			response = await fetch(url, { redirect: "follow", signal: abort.signal });
+		} catch (error) {
+			throw failed(error);
+		}
+		if (!response.ok || !response.body) {
+			await response.body?.cancel().catch(() => {});
+			throw new Error(`Couldn't download ${url} (${response.status}).`);
+		}
+		let file = await open(path, "w");
+		let bytes = 0;
+		let waiting = () =>
+			deadline(
+				limits.idleMs,
+				`nothing came for ${limits.idleMs / 1000} s ${
+					bytes ? `after its first ${bytes} bytes` : "after it answered"
+				}`,
+			);
+		try {
+			waiting();
+			for await (let part of response.body) {
+				await file.write(part);
+				bytes += part.byteLength;
+				waiting();
+			}
+		} catch (error) {
+			throw failed(error);
+		} finally {
+			await file.close();
+		}
+	} catch (error) {
+		await rm(path, { force: true });
+		throw error;
+	} finally {
+		clearTimeout(timer);
 	}
-	if (!response.ok || !response.body) {
-		throw new Error(`Couldn't download ${url} (${response.status}).`);
-	}
-	await Bun.write(path, response);
 }
 
 /**

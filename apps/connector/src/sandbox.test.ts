@@ -624,6 +624,61 @@ test("a download its server never answers says which URL it couldn't download, a
 	expect(existsSync(join(scratch, "unanswered.deb"))).toBe(false);
 });
 
+test("a download whose server takes its request and never answers gives up at its deadline, saying so", async () => {
+	let asked = Promise.withResolvers<void>();
+	let server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch: () => {
+			asked.resolve();
+			return new Promise<Response>(() => {});
+		},
+	});
+	let url = `http://127.0.0.1:${server.port}/pool/main/g/git/git_1_amd64.deb`;
+	let path = join(scratch, "silent.deb");
+	try {
+		let failed = await fetchTo(url, path, { answerMs: 200, idleMs: 60_000 }).then(
+			() => "downloaded",
+			(error: Error) => error.message,
+		);
+		await asked.promise;
+		expect(failed).toBe(`Couldn't download ${url} (no answer within 0.2 s).`);
+		expect(existsSync(path)).toBe(false);
+	} finally {
+		await server.stop(true);
+	}
+});
+
+test("a download whose answer stops coming partway gives up once nothing comes for its deadline, and leaves nothing of it", async () => {
+	let server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		// The start of the file, then nothing more, the connection left open.
+		fetch: () =>
+			new Response(
+				new ReadableStream({
+					start(controller) {
+						controller.enqueue(new TextEncoder().encode("the first part"));
+					},
+				}),
+			),
+	});
+	let url = `http://127.0.0.1:${server.port}/pool/main/g/git/git_1_amd64.deb`;
+	let path = join(scratch, "stalled.deb");
+	try {
+		let failed = await fetchTo(url, path, { answerMs: 60_000, idleMs: 200 }).then(
+			() => "downloaded",
+			(error: Error) => error.message,
+		);
+		expect(failed).toBe(
+			`Couldn't download ${url} (nothing came for 0.2 s after its first 14 bytes).`,
+		);
+		expect(existsSync(path)).toBe(false);
+	} finally {
+		await server.stop(true);
+	}
+});
+
 test("nvx's folder is read from the OpenVMM command line it prints", () => {
 	expect(
 		runFolderOf(
