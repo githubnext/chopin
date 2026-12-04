@@ -30,6 +30,7 @@ import {
 	sweepRunFolders,
 } from "./sandbox";
 import { diskImage, processStart } from "./workspace";
+import { busyRemoving } from "./testing/busy-files";
 
 let scratch = mkdtempSync(join(tmpdir(), "chopin-orphans-"));
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
@@ -199,6 +200,48 @@ test.skipIf(process.platform !== "linux")(
 			expect(existsSync(left)).toBe(false);
 		} finally {
 			stop();
+			await orphan.stop().catch(() => {});
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux")(
+	"a microVM a dead connector left whose record can't be removed once it is gone gives its room back, says so, and is looked at no more",
+	async () => {
+		let base = mkdtempSync(join(scratch, "state-"));
+		let orphan = detached();
+		let pool = resourcePool({
+			host: { processors: 8, memoryMib: 65_536, multiVcpu: false },
+			available: () => 64 * 1024 ** 3,
+		});
+		let start = (await processStart()(orphan.pid))!.id;
+		let left = record(base, "left", { pid: orphan.pid, start, kind: "build", memoryMib: 8192 });
+		let busy = busyRemoving(left);
+		let looked = 0;
+		let probe = processStart();
+		let stop = holdOrphans(
+			[{ record: left, pid: orphan.pid, start, kind: "build", memoryMib: 8192 }],
+			pool,
+			base,
+			pid => {
+				looked++;
+				return probe(pid);
+			},
+			20,
+		);
+		try {
+			await orphan.stop();
+			for (let tries = 0; tries < 100 && pool.held().builds; tries++) await Bun.sleep(20);
+			expect(pool.held()).toEqual({ builds: 0, planners: 0, memoryMib: 0 });
+			expect(busy.said).toContain(
+				`chopin couldn't remove ${left} (EBUSY: resource busy or locked, rm '${left}'), and left it.`,
+			);
+			let after = looked;
+			await Bun.sleep(100);
+			expect(looked).toBe(after);
+		} finally {
+			stop();
+			busy.restore();
 			await orphan.stop().catch(() => {});
 		}
 	},
@@ -518,6 +561,33 @@ describe.skipIf(process.platform === "win32")("starting a launch's microVM", () 
 		expect(vm.starts()).toBe(0);
 		expect(vm.launches()).toEqual([]);
 	}, 20_000);
+
+	test(
+		"a launch whose folder can't be removed as it ends still ends as its workload did, and says so",
+		async () => {
+			let vm = machine(["run"]);
+			let launches = join(vm.base, "nvx", "launches");
+			let busy = busyRemoving(launches);
+			try {
+				let child = startVm(SPEC, SETUP, vm.base, "pipe", { start: vm.start });
+				child.stdin!.write("hello\n");
+				child.stdin!.end();
+				let result = await ended(child);
+				expect({ code: result.code, out: result.out }).toEqual({
+					code: 0,
+					out: "the workload read: hello\n",
+				});
+				let [left] = vm.launches();
+				let folder = join(launches, left!);
+				expect(busy.said).toContain(
+					`chopin couldn't remove ${folder} (EBUSY: resource busy or locked, rm '${folder}'), and left it.`,
+				);
+			} finally {
+				busy.restore();
+			}
+		},
+		20_000,
+	);
 
 	test("a launch ended by force leaves nothing of nvx's in the temporary directory", async () => {
 		let vm = machine(["hang"]);

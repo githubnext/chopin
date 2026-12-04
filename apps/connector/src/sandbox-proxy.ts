@@ -10,6 +10,7 @@ import {
 	matchingEntries,
 	ownerEntry,
 } from "./sandbox-policy";
+import { background, later } from "./background";
 
 /** The proxy a sandbox's only way out goes through. */
 export type Proxy = {
@@ -241,9 +242,11 @@ export async function startProxy(options: ProxyOptions): Promise<Proxy> {
 			client.off("data", onData);
 			client.destroy();
 		};
-		let waiting = launches && setTimeout(drop, options.headTimeout ?? HEAD_TIMEOUT);
+		let waiting = launches
+			&& later("drop a launch's silent request", options.headTimeout ?? HEAD_TIMEOUT, drop);
 		client.once("close", () => clearTimeout(waiting));
-		let onData = async (chunk: Buffer) => {
+		let onData = (chunk: Buffer) => background("relay a launch's request", relay(chunk));
+		let relay = async (chunk: Buffer) => {
 			buffered = Buffer.concat([buffered, chunk]);
 			if (launches && secret === undefined) {
 				let newline = buffered.subarray(0, LAUNCH_LINE_LIMIT).indexOf(0x0a);
@@ -276,7 +279,10 @@ export async function startProxy(options: ProxyOptions): Promise<Proxy> {
 			let forward: Buffer | undefined;
 			if (method === "CONNECT") {
 				let match = target.match(/^(\[[0-9a-f:]+\]|[^:]+):(\d{1,5})$/i);
-				if (!match) return void client.end("HTTP/1.1 400 Bad Request\r\nconnection: close\r\n\r\n");
+				if (!match) {
+					client.end("HTTP/1.1 400 Bad Request\r\nconnection: close\r\n\r\n");
+					return;
+				}
 				host = match[1]!;
 				port = Number(match[2]);
 			} else {
@@ -284,11 +290,13 @@ export async function startProxy(options: ProxyOptions): Promise<Proxy> {
 				try {
 					url = new URL(target);
 				} catch {
-					return void client.end("HTTP/1.1 400 Bad Request\r\nconnection: close\r\n\r\n");
+					client.end("HTTP/1.1 400 Bad Request\r\nconnection: close\r\n\r\n");
+					return;
 				}
 				// A WebSocket's ws:// URL is the same request as an http:// one; wss:// needs CONNECT.
 				if (url.protocol !== "http:" && url.protocol !== "ws:") {
-					return void client.end("HTTP/1.1 400 Bad Request\r\nconnection: close\r\n\r\n");
+					client.end("HTTP/1.1 400 Bad Request\r\nconnection: close\r\n\r\n");
+					return;
 				}
 				host = url.hostname;
 				port = Number(url.port || 80);
@@ -315,7 +323,8 @@ export async function startProxy(options: ProxyOptions): Promise<Proxy> {
 			// The client may have gone, or its launch ended, while its destination was connected.
 			if (client.destroyed || launches && !launches.hold(secret!, upstream)) {
 				upstream.destroy();
-				return void client.destroy();
+				client.destroy();
+				return;
 			}
 			sockets.add(upstream);
 			upstream.once("close", () => sockets.delete(upstream));

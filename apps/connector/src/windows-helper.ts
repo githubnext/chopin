@@ -1,6 +1,7 @@
 import { connect as connectPipe, type Socket } from "node:net";
 import { dirname, join } from "node:path";
 import { askPipe, PipeFailed } from "./windows-pipe";
+import { later } from "./background";
 
 /**
  * The session helper, a Windows service Chopin's setup installs once with the owner's consent,
@@ -205,7 +206,7 @@ function askSocket(
 					Date.now() < deadline
 					&& ["ENOENT", "EBUSY", "EPIPE", "ECONNRESET"].includes(error.code ?? "")
 				) {
-					setTimeout(attempt, 100);
+					later("ask the session helper again", 100, attempt);
 					return;
 				}
 				settled = true;

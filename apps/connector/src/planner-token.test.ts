@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { plannerTokenFile } from "./planner-token";
+import { busyRemoving } from "./testing/busy-files";
 
 const MINUTE = 60_000;
 let cleanups: Array<() => unknown> = [];
@@ -284,4 +285,45 @@ test("an owner's Planner's credential renewed as a guest's stops it too, and a g
 	cleanups.push(() => refused?.stop());
 	await until(() => refused!.ended.aborted);
 	expect(await Bun.file(refusing.file).exists()).toBe(false);
+});
+
+test("a Planner's credential file that can't be removed as Chopin refuses it, or hands it to another, is said and left, and its backend still stops", async () => {
+	let guest = await chopin(() =>
+		Response.json({
+			token: token(9),
+			expiresAt: Date.now() + 15 * MINUTE,
+			document: { id: "D_1", repository: "octo-org/score" },
+			guest: true,
+		})
+	);
+	let refusing = await chopin(() => Response.json({ error: "run-unknown" }, { status: 409 }));
+	let busy = busyRemoving(guest.file, refusing.file);
+	cleanups.push(() => busy.restore());
+	let owner = await plannerTokenFile({
+		url: guest.url,
+		machine: "machine-token",
+		document: "D_1",
+		file: guest.file,
+		first: { token: token(0), expiresAt: Date.now() + 15 * MINUTE },
+		renewBeforeMs: 15 * MINUTE - 20,
+		floorMs: 0,
+	});
+	let refused = await plannerTokenFile({
+		url: refusing.url,
+		machine: "machine-token",
+		document: "D_1",
+		file: refusing.file,
+		first: { token: token(0), expiresAt: Date.now() + 15 * MINUTE, guest: true },
+		renewBeforeMs: 15 * MINUTE - 20,
+		floorMs: 0,
+	});
+	await until(() => owner!.ended.aborted && refused!.ended.aborted);
+	for (let file of [guest.file, refusing.file]) {
+		expect(busy.said).toContain(
+			`chopin couldn't remove ${file} (EBUSY: resource busy or locked, rm '${file}'), and left it.`,
+		);
+	}
+	busy.restore();
+	await owner!.stop();
+	await refused!.stop();
 });

@@ -69,6 +69,7 @@ import { allowedEntry, allowedHosts, HOST_NAME, type SandboxSettings } from "./s
 import type { Admission, PoolJoin, ResourcePool } from "./resources";
 import { type Proxy, startProxy } from "./sandbox-proxy";
 import { diskImage, processStart, type StartProbe } from "./workspace";
+import { background, every, removeQuietlySync } from "./background";
 
 export { SandboxRefused } from "./nvx";
 
@@ -400,7 +401,7 @@ export async function endOrphans(
 			} catch { /* Gone already. */ }
 			for (let until = Date.now() + endedWithinMs; groupLeft(pid as number);) {
 				if (Date.now() >= until) break;
-				await new Promise(resolve => setTimeout(resolve, 50));
+				await Bun.sleep(50);
 			}
 			if (groupLeft(pid as number)) {
 				left.push({
@@ -447,9 +448,17 @@ export function holdOrphans(
 		return { orphan, release: pool.hold(kind, memoryMib) };
 	});
 	let looking = false;
-	let timer = setInterval(async () => {
+	let timer = every("check on microVMs a connector left", everyMs, async () => {
 		if (looking) return;
 		looking = true;
+		try {
+			await settleOrphans();
+		} finally {
+			looking = false;
+		}
+		if (!held.length) clearInterval(timer);
+	});
+	let settleOrphans = async () => {
 		let still: typeof held = [];
 		for (let entry of held) {
 			let { orphan } = entry;
@@ -469,12 +478,10 @@ export function holdOrphans(
 			}
 			entry.release();
 			if (orphan.run && RUN_FOLDER.test(basename(orphan.run))) removeRunFolder(orphan.run);
-			rmSync(orphan.record, { recursive: true, force: true });
+			removeQuietlySync(orphan.record, true);
 		}
 		held = still;
-		looking = false;
-		if (!held.length) clearInterval(timer);
-	}, everyMs);
+	};
 	timer.unref?.();
 	return () => clearInterval(timer);
 }
@@ -503,7 +510,10 @@ function removeRunFolder(path: string) {
 	try {
 		rmSync(path, { recursive: true, force: true });
 	} catch {
-		void rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {});
+		background(
+			"remove a run's folder",
+			rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {}),
+		);
 	}
 }
 
@@ -794,7 +804,7 @@ export function startVm(
 			input?.destroy();
 		}
 		release(attempt);
-		rmSync(folder, { recursive: true, force: true });
+		removeQuietlySync(folder, true);
 		launch.stdout.end();
 		launch.stderr.end();
 		launch.emit("close", attempt.code, attempt.signal);
@@ -834,9 +844,12 @@ export function startVm(
 			// What identifies it and this process, so a later connector ends only this process.
 			let probe = processStart();
 			ownStart ??= probe(process.pid).then(found => found?.id, () => undefined);
-			void Promise.all([probe(pid).catch(() => undefined), ownStart]).then(([found, owner]) => {
-				if (found) save(attempt, { start: found.id, ...owner ? { ownerStart: owner } : {} });
-			}).catch(() => {});
+			background(
+				"record a microVM's start",
+				Promise.all([probe(pid).catch(() => undefined), ownStart]).then(([found, owner]) => {
+					if (found) save(attempt, { start: found.id, ...owner ? { ownerStart: owner } : {} });
+				}).catch(() => {}),
+			);
 		}
 		child.stdin?.on("error", error => {
 			if (attempt === current && attempt.started) input?.destroy(error);
@@ -892,7 +905,7 @@ export function startVm(
 			let again = !attempt.started && !stopped && code !== null && code !== 0
 				&& starts < VM_STARTS && attempt.tail.includes(IO_URING_FAILURE);
 			if (!again) {
-				void settle(attempt);
+				background("end a microVM's launch", settle(attempt));
 				return;
 			}
 			release(attempt);
@@ -905,13 +918,13 @@ export function startVm(
 				begin(START_AGAIN_MS[starts - 1] ?? 0);
 			} catch (error) {
 				launch.emit("error", error);
-				void settle(attempt, true);
+				background("end a microVM's launch", settle(attempt, true));
 			}
 		});
 		child.once("error", error => {
 			if (attempt !== current || settled) return;
 			launch.emit("error", error);
-			void settle(attempt, true);
+			background("end a microVM's launch", settle(attempt, true));
 		});
 	};
 	try {
@@ -1030,7 +1043,7 @@ export function awaitingStart(
 			launch.emit("exit", code, signal);
 		});
 		started.once("close", (code, signal) => {
-			void flushed.then(() => launch.emit("close", code, signal));
+			background("close a launch", flushed.then(() => launch.emit("close", code, signal)));
 		});
 		started.once("error", error => launch.emit("error", error));
 		started.once("workload", () => launch.emit("workload"));
@@ -1044,7 +1057,17 @@ function until<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
 	return new Promise((resolve, reject) => {
 		let abort = () => reject(signal.reason);
 		signal.addEventListener("abort", abort, { once: true });
-		promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+		let done = () => signal.removeEventListener("abort", abort);
+		background(
+			"hand on an answer",
+			promise.then(value => {
+				done();
+				resolve(value);
+			}, error => {
+				done();
+				reject(error);
+			}),
+		);
 	});
 }
 

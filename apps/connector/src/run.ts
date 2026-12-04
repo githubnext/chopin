@@ -82,6 +82,7 @@ import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { RunOutcome } from "./workspace";
 import { implementationPrompt, liveImplementationPrompt, rebuildPrompt } from "./implementation";
+import { background } from "./background";
 
 type Options = {
 	/** Called with the agent's name and version once it has answered ACP initialize. */
@@ -645,7 +646,9 @@ export async function runWork(
 						choice: claim.modelChoice,
 						said: (text: string) => output.model(redacted(text, secrets())),
 						masked: (text: string) => redacted(text, secrets()),
-						chosen: (model: string) => void (ranChoice = model),
+						chosen: (model: string) => {
+							ranChoice = model;
+						},
 					},
 				}
 				: {}),
@@ -683,18 +686,22 @@ export async function runWork(
 					: {}),
 			},
 			onStart: failure =>
-				void (failure
-					? options.failures?.failed(
-						// A guest launch's agent's own words stay out of the machine's records.
-						{
-							kind: "agent",
-							...guest ? { how: failure.how } : failure,
-							run: input.id,
-							at: Date.now(),
-						},
-						secrets(),
-					)
-					: options.failures?.ran(starting)),
+				background(
+					"record how a run's agent started",
+					() =>
+						failure
+							? options.failures?.failed(
+								// A guest launch's agent's own words stay out of the machine's records.
+								{
+									kind: "agent",
+									...guest ? { how: failure.how } : failure,
+									run: input.id,
+									at: Date.now(),
+								},
+								secrets(),
+							)
+							: options.failures?.ran(starting),
+				),
 			prompt: rebuild
 				? rebuildPrompt(worktrees)
 				: implementation
@@ -818,7 +825,7 @@ export async function runWork(
 				? new AgentFailed(`Its agent ended its turn: ${stop}.`, { kind })
 				: new Error(`Agent stopped: ${stop}`);
 		}
-		void release();
+		background("let go of what a run held", release());
 		let answer = await reports.deliver(
 			implementation ? "report_implementation_build" : "complete_experiment",
 			{
@@ -925,7 +932,7 @@ export async function runWork(
 				agentTail.map(line => redacted(line, secrets())),
 			);
 		}
-		void release();
+		background("let go of what a run held", release());
 		// After Ctrl-C, or out of reach for the whole grace period, the failure gets one bounded attempt.
 		let send = stopped || reports.expired() ? reports.final : reports.deliver;
 		if (chopinStop === undefined) {

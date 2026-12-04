@@ -33,6 +33,7 @@ import {
 import { clearLeftovers, holdLock, takeLock, tryLock, writeWhole } from "./file-lock";
 import { HOST_NAME } from "./sandbox-policy";
 import { holds, processStart, type StartProbe } from "./workspace";
+import { background } from "./background";
 
 /** The Node.js every image runs its agent on: the 24 line, pinned by version and SHA-256. */
 export const NODE_RELEASE = {
@@ -597,9 +598,9 @@ export async function imageStore(
 		let flight = flights.get(key);
 		if (!flight) {
 			let group = groups.get(key)!;
-			flight = ensureImage(key, group.recipes, group.inputs, options).finally(() =>
-				flights.delete(key)
-			);
+			flight = ensureImage(key, group.recipes, group.inputs, options);
+			let done = () => flights.delete(key);
+			background("forget an image build", flight.then(done, done));
 			flights.set(key, flight);
 		}
 		return flight;

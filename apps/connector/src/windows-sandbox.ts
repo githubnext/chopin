@@ -56,6 +56,7 @@ import {
 	windowsToolsStore,
 } from "./windows-tools";
 import type { Downloader } from "./images";
+import { background, every, later } from "./background";
 
 /**
  * The folder every Windows launch's repositories are named under (`Sandbox.work`), which each
@@ -266,7 +267,7 @@ export function projectedCheckouts(
 				if (child.exitCode === null && child.signalCode === null) {
 					let exited = new Promise(resolve => child.once("exit", resolve));
 					child.stdin.end();
-					let late = setTimeout(() => child.kill(), 10_000);
+					let late = later("kill the session helper's client", 10_000, () => child.kill());
 					await exited;
 					clearTimeout(late);
 				}
@@ -647,27 +648,36 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 	let trying: Promise<void> | undefined;
 	let retry = () =>
 		trying ??= (async () => {
-			for (let held of holding) {
-				if (!await endSession(held).then(() => true, () => false)) continue;
-				holding.delete(held);
-				ended(held);
+			try {
+				await retryOnce();
+			} finally {
+				trying = undefined;
 			}
-			if (!orphans.size) return;
-			await sweep().catch(() => {});
-			let left = recordedSessionIds(directory);
-			if (!left) return;
-			for (let [id, unhold] of orphans) {
-				if (left.has(id)) continue;
-				orphans.delete(id);
-				try {
-					rmSync(join(launches, id), { recursive: true, force: true });
-				} catch { /* A file in it is still open; a later sweep removes it. */ }
-				unhold();
-			}
-		})().finally(() => trying = undefined);
-	let retrying = setInterval(() => {
-		if (holding.size || orphans.size) void retry();
-	}, options.retryEndMs ?? UNENDED_RETRY_MS);
+		})();
+	let retryOnce = async () => {
+		for (let held of holding) {
+			if (!await endSession(held).then(() => true, () => false)) continue;
+			holding.delete(held);
+			ended(held);
+		}
+		if (!orphans.size) return;
+		await sweep().catch(() => {});
+		let left = recordedSessionIds(directory);
+		if (!left) return;
+		for (let [id, unhold] of orphans) {
+			if (left.has(id)) continue;
+			orphans.delete(id);
+			try {
+				rmSync(join(launches, id), { recursive: true, force: true });
+			} catch { /* A file in it is still open; a later sweep removes it. */ }
+			unhold();
+		}
+	};
+	let retrying = every(
+		"end the sessions Windows didn't",
+		options.retryEndMs ?? UNENDED_RETRY_MS,
+		() => holding.size || orphans.size ? retry() : undefined,
+	);
 	retrying.unref?.();
 	/**
 	 * Makes `launch`'s account a member of its Planner's group, the group given the Planner's folder
@@ -842,12 +852,12 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 	 * while any runs.
 	 */
 	let running = new Map<string, (reason: string) => void>();
-	let watching = setInterval(() => {
+	let watching = every("ask which launches must end", ENDED_EVERY_MS, () => {
 		if (!running.size) return;
-		void helper.ended().then(ended => {
+		return helper.ended().then(ended => {
 			for (let [agent, reason] of ended) running.get(agent)?.(reason);
 		}, () => {});
-	}, ENDED_EVERY_MS);
+	});
 	watching.unref?.();
 	/**
 	 * Starts `launch` in its prepared session: its program, with live stdio, until it ends. What it
@@ -877,7 +887,11 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 				child.stdin?.end();
 				if (child.exitCode === null) {
 					await new Promise(resolve => {
-						let timer = setTimeout(resolve, graceMs);
+						let timer = later(
+							"stop waiting for a launch to end",
+							graceMs,
+							() => resolve(undefined),
+						);
 						child.once("exit", () => {
 							clearTimeout(timer);
 							resolve(undefined);
@@ -892,7 +906,7 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 		let agent = held.session.agentUserName;
 		running.set(agent, reason => {
 			if (!errors.writableEnded) errors.write(`${reason}\n`);
-			void stop(0);
+			background("end a launch's session", stop(0));
 		});
 		let launched = Object.assign(new EventEmitter(), {
 			stdin: child.stdin,
@@ -908,7 +922,7 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 				return child.signalCode;
 			},
 			kill(signal?: NodeJS.Signals | number) {
-				void stop(signal === "SIGKILL" ? 0 : 10_000);
+				background("end a launch's session", stop(signal === "SIGKILL" ? 0 : 10_000));
 				return true;
 			},
 			stopMicrovm: stop,
@@ -921,7 +935,13 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 		child.once("exit", (code, signal) => launched.emit("exit", code, signal));
 		child.once("close", (code, signal) => {
 			running.delete(agent);
-			void stop(0).finally(() => launched.emit("close", code, signal));
+			background("end a launch's session", async () => {
+				try {
+					await stop(0);
+				} finally {
+					launched.emit("close", code, signal);
+				}
+			});
 		});
 		return launched as unknown as Spawned;
 	};
@@ -1011,12 +1031,12 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 						try {
 							return begin(launch, made, ready, admission);
 						} catch (error) {
-							void release(ready, launch.what ?? "an agent");
+							background("let go of a launch's session", release(ready, launch.what ?? "an agent"));
 							throw error;
 						}
 					},
 					cancel: () => {
-						void release(ready, launch.what ?? "an agent");
+						background("let go of a launch's session", release(ready, launch.what ?? "an agent"));
 					},
 				};
 			});

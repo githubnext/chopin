@@ -21,6 +21,7 @@ import {
 	transient,
 } from "./reconnect";
 import { forgottenMessage } from "./told-chopin";
+import { background, later } from "./background";
 
 type Api = Awaited<ReturnType<typeof remote>>;
 /** The calls a run makes; they go to whichever connection is current. */
@@ -173,7 +174,17 @@ function abandoned<T>(promise: Promise<T>, signal?: AbortSignal) {
 		let give = () => reject(signal.reason);
 		if (signal.aborted) give();
 		signal.addEventListener("abort", give, { once: true });
-		promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", give));
+		let done = () => signal.removeEventListener("abort", give);
+		background(
+			"hand on an answer",
+			promise.then(value => {
+				done();
+				resolve(value);
+			}, error => {
+				done();
+				reject(error);
+			}),
+		);
 	});
 }
 
@@ -272,7 +283,7 @@ export async function serveWork(options: {
 	let start = (api: Link, kind: WorkKind, claim: unknown) => {
 		let run: Promise<void> = options.run(api, kind, claim).catch(error => {
 			failed ??= { error };
-		}).finally(() => {
+		}).then(() => {
 			running.delete(run);
 			wake();
 		});
@@ -334,26 +345,30 @@ export async function serveWork(options: {
 	let unanswered: { offer?: Offer } = {};
 	let drop = (api: Api) => {
 		if (current === api) current = undefined;
-		void api.close().catch(() => {});
+		background("close a connection to Chopin", api.close().catch(() => {}));
 	};
 	// An attempt that gets no answer, as when the network drops and TCP waits on its handshake,
 	// fails after the time limit, so the backoff advances instead of waiting out the outage. A
 	// connection that opens after its attempt gave up is closed unused.
 	let open = async (outer?: AbortSignal) => {
 		let timeout = new AbortController();
-		let timer = setTimeout(
+		let timer = later(
+			"give up connecting",
+			connectTimeoutMs,
 			() =>
 				timeout.abort(
 					new DOMException(`no answer within ${connectTimeoutMs / 1000}s`, "TimeoutError"),
 				),
-			connectTimeoutMs,
 		);
 		let attempt = outer ? AbortSignal.any([outer, timeout.signal]) : timeout.signal;
 		// Registering brings the limits saved too, which an older poll's answer can't take back.
 		let request = ask();
 		try {
 			let opening = options.connect(attempt);
-			opening.then(late => attempt.aborted && void late.close().catch(() => {}), () => {});
+			background(
+				"close a connection opened too late",
+				opening.then(late => attempt.aborted ? late.close().catch(() => {}) : undefined, () => {}),
+			);
 			let opened = await abandoned(opening, attempt);
 			applied = Math.max(applied, request);
 			return opened;
@@ -368,12 +383,17 @@ export async function serveWork(options: {
 	let link: Link = {
 		async call(name, args, callSignal) {
 			let api = current ?? await abandoned(
-				connecting ??= open().then(value => {
-					if (running.size) output.runReconnected();
-					current = value;
-					wake();
-					return value;
-				}).finally(() => connecting = undefined),
+				connecting ??= (async () => {
+					try {
+						let value = await open();
+						if (running.size) output.runReconnected();
+						current = value;
+						wake();
+						return value;
+					} finally {
+						connecting = undefined;
+					}
+				})(),
 				callSignal,
 			);
 			try {
@@ -412,7 +432,9 @@ export async function serveWork(options: {
 				ask,
 				heard,
 				unanswered,
-				answered: () => void (answered = true),
+				answered: () => {
+					answered = true;
+				},
 				classify,
 				sleep,
 			});

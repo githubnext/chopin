@@ -1,6 +1,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { background } from "./background";
 
 /**
  * Serve run-scoped MCP tools to a local ACP agent over loopback streamable HTTP. Some agents (Copilot
@@ -30,7 +31,7 @@ export function serveLocalBridge(open: () => Promise<Server>) {
 			try {
 				return await transport.handleRequest(request);
 			} finally {
-				void server.close();
+				background("close the MCP bridge's server", server.close());
 			}
 		},
 	});

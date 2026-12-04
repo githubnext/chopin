@@ -63,6 +63,7 @@ import {
 	type SessionStore,
 	stopLaunchStore,
 } from "./machine-store";
+import { background, later } from "./background";
 
 /** How long a stopped Planner backend has to exit before it is killed. */
 const STOP_GRACE_MS = 5000;
@@ -257,18 +258,25 @@ export function dispatchedPlanners(options: {
 			if (backend.exited) backend.exited(false);
 			else if (backend.hurry) backend.stop.abort();
 			else {
-				late = setTimeout(() => backend.stop.abort(), options.yieldCloseMs ?? YIELD_CLOSE_MS);
+				late = later(
+					"stop a Planner that yielded",
+					options.yieldCloseMs ?? YIELD_CLOSE_MS,
+					() => backend.stop.abort(),
+				);
 				late.unref?.();
 			}
 		} else backend.stop.abort();
 		if (!backend.own) {
 			departing.set(id, backend);
-			void backend.served.catch(() => {}).then(() => {
-				clearTimeout(late);
-				if (departing.get(id) === backend) departing.delete(id);
-				changed();
-				if (!options.signal.aborted) options.withdrawn?.(id);
-			});
+			background(
+				"let go of a Planner that left",
+				backend.served.catch(() => {}).then(() => {
+					clearTimeout(late);
+					if (departing.get(id) === backend) departing.delete(id);
+					changed();
+					if (!options.signal.aborted) options.withdrawn?.(id);
+				}),
+			);
 		}
 		if (!backend.own && !options.signal.aborted) {
 			options.output.say(
@@ -281,8 +289,10 @@ export function dispatchedPlanners(options: {
 		}
 	};
 	let record = () =>
-		void options.chosen?.record(
-			[...running.values()].filter(backend => !backend.own).map(named),
+		background(
+			"record the Planners this machine runs",
+			() =>
+				options.chosen?.record([...running.values()].filter(backend => !backend.own).map(named)),
 		);
 	return {
 		running: () => [...running].filter(([, backend]) => !backend.exited).map(([id]) => id),
@@ -373,7 +383,10 @@ export function dispatchedPlanners(options: {
 				if (!mine) {
 					let served = backend.served;
 					serving.add(served);
-					void served.catch(() => {}).finally(() => serving.delete(served));
+					background(
+						"forget a Planner served",
+						served.catch(() => {}).then(() => serving.delete(served)),
+					);
 				}
 				running.set(id, backend);
 			}
@@ -532,16 +545,19 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 	// Best effort: a person reading the document, not the Planner, is who this is for.
 	let report = (document: string, failure: PlannerStartFailure | undefined) => {
 		if (unsupported || signal.aborted) return;
-		void reportPlannerFailure(
-			options.url,
-			options.machine,
-			document,
-			failure,
-			AbortSignal.any([signal, AbortSignal.timeout(REPORT_MS)]),
-		).catch(error => {
-			// A server from before the report does not know the route, and never will.
-			if (error instanceof ConnectorError && error.status === 404) unsupported = true;
-		});
+		background(
+			"tell Chopin how a Planner started",
+			reportPlannerFailure(
+				options.url,
+				options.machine,
+				document,
+				failure,
+				AbortSignal.any([signal, AbortSignal.timeout(REPORT_MS)]),
+			).catch(error => {
+				// A server from before the report does not know the route, and never will.
+				if (error instanceof ConnectorError && error.status === 404) unsupported = true;
+			}),
+		);
 	};
 	for (let attempt = 0; !signal.aborted;) {
 		// From now until it boots, or takes a spare, no spare boots beside it (see
@@ -648,13 +664,14 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 				spare,
 				() => {
 					output.say(`› Planner for ${document} started.`);
-					return setTimeout(() => {
-						void options.failures?.started(document);
+					return later("record a Planner that stayed up", healthyMs, () => {
+						let recorded = options.failures?.started(document);
 						if (reported) {
 							reported = false;
 							report(reportedAs, undefined);
 						}
-					}, healthyMs);
+						return recorded;
+					});
 				},
 			);
 			// The spare's slot became the document's once it was handed over, however it went.
@@ -838,14 +855,15 @@ async function runPlanner(options: ServedPlanner, place: PlannerPlace) {
 				// Its repository, cloned or registered, keeps a spare for the next new document; a guest's
 				// is no reason for the machine to keep one.
 				if (!guest) options.spares?.served(repository, tokenAsked);
-				let healthy = setTimeout(() => {
-					void options.failures?.started(shown);
+				let healthy = later("record a Planner that stayed up", healthyMs, () => {
+					let recorded = options.failures?.started(shown);
 					// Once it stays up, what was told to Chopin about its failing is no longer true.
 					if (reported) {
 						reported = false;
 						report(reportedAs, undefined);
 					}
-				}, healthyMs);
+					return recorded;
+				});
 				({ mcp, tokens } = await files);
 				await prepared;
 				// A token that lapsed without a renewal stops the backend, which starts again with a new one.
@@ -1025,7 +1043,7 @@ async function onSpare(
 		let held = await files.catch(() => undefined);
 		await held?.tokens?.stop();
 		await held?.mcp.stop();
-		void asked.then(github => github.stop(), () => {});
+		background("stop a spare's GitHub token", asked.then(github => github.stop(), () => {}));
 		await spare.discard();
 		return {
 			kind: "fallback",
@@ -1129,7 +1147,7 @@ async function onSpare(
 	done.abort();
 	await identified;
 	clearTimeout(healthy);
-	await Promise.race([drained, new Promise(resolve => setTimeout(resolve, 500))]);
+	await Promise.race([drained, Bun.sleep(500)]);
 	// Its backend is gone, however it went and on every platform: nothing is renewed for it now.
 	if (refused) {
 		await stopLaunchStore(store);
@@ -1419,7 +1437,7 @@ async function launch(
 		clearTimeout(late);
 		options.booted?.();
 	};
-	let late = setTimeout(booted, BOOT_SLOT_MS);
+	let late = later("let the next Planner boot", BOOT_SLOT_MS, booted);
 	late.unref?.();
 	child.once("workload", booted);
 	// Read as each line is passed on, so a GitHub token renewed meanwhile is masked too.
@@ -1468,7 +1486,7 @@ async function launch(
 	// Windows its process id may already belong to another process, so nothing more is stopped.
 	if (how === undefined || process.platform !== "win32") await stopBackend(child);
 	how ??= await exited;
-	await Promise.race([drained, new Promise(resolve => setTimeout(resolve, 500))]);
+	await Promise.race([drained, Bun.sleep(500)]);
 	let reason = startFailureReason(tail);
 	return { how, ...(first ? { stderr: first } : {}), ...(reason ? { reason } : {}) };
 }
@@ -1619,10 +1637,10 @@ export async function forgetPlannerDocument(options: {
 	};
 	let stopped = new Promise<undefined>(resolve => {
 		stop = () => resolve(undefined);
-		timer = setTimeout(() => {
+		timer = later("give up on a Planner's command", timeoutMs, () => {
 			timedOut = true;
 			stop();
-		}, timeoutMs);
+		});
 		timer.unref?.();
 		if (options.signal?.aborted) onAbort();
 		else options.signal?.addEventListener("abort", onAbort, { once: true });
@@ -1632,7 +1650,7 @@ export async function forgetPlannerDocument(options: {
 	options.signal?.removeEventListener("abort", onAbort);
 	if (outcome === undefined || process.platform !== "win32") await stopBackend(child);
 	outcome ??= await exited;
-	await Promise.race([drained, new Promise(resolve => setTimeout(resolve, 500))]);
+	await Promise.race([drained, Bun.sleep(500)]);
 	if (outcome.ok && !timedOut && !aborted) return;
 	let detail = timedOut
 		? `timed out after ${Math.round(timeoutMs / 1_000)}s`
@@ -1711,7 +1729,7 @@ export async function stopBackend(
 	let group = () => child.pid ?? pid;
 	let gone = async (ms: number) => {
 		for (let deadline = Date.now() + ms; Date.now() < deadline;) {
-			await new Promise(resolve => setTimeout(resolve, 50));
+			await Bun.sleep(50);
 			if (!signalGroup(group(), 0)) return true;
 		}
 		return false;

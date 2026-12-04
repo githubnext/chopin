@@ -25,6 +25,7 @@ import {
 	NODE_RELEASE,
 } from "./images";
 import { processStart, type StartProbe } from "./workspace";
+import { background } from "./background";
 
 /** The Node.js every Windows tools directory runs its agent on: the Linux images' version, for Windows. */
 export const NODE_WINDOWS_RELEASE = {
@@ -581,7 +582,7 @@ async function writeRecord(
 				return;
 			} catch (error) {
 				if (!isRetryableWindowsFsError(error) || attempt >= 10) throw error;
-				await new Promise(resolve => setTimeout(resolve, Math.min(10 * 2 ** attempt, 250)));
+				await Bun.sleep(Math.min(10 * 2 ** attempt, 250));
 			}
 		}
 	} catch (error) {
@@ -698,9 +699,9 @@ export async function windowsToolsStore(
 		let flight = flights.get(key);
 		if (!flight) {
 			let group = groups.get(key)!;
-			flight = ensureTools(key, group.recipes, group.inputs, options).finally(() =>
-				flights.delete(key)
-			);
+			flight = ensureTools(key, group.recipes, group.inputs, options);
+			let done = () => flights.delete(key);
+			background("forget a tools build", flight.then(done, done));
 			flights.set(key, flight);
 		}
 		return flight;

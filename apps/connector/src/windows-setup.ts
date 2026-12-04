@@ -152,10 +152,7 @@ export async function windowsSetupReport(): Promise<WindowsSetupReport> {
 				detail: error instanceof Error ? error.message : String(error),
 			}),
 		),
-		machineInfo().catch((error): undefined => {
-			void error;
-			return undefined;
-		}),
+		machineInfo().catch((): undefined => undefined),
 	]);
 	if (!info) {
 		return {

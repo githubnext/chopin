@@ -1,6 +1,7 @@
 import { rename, rm, writeFile } from "node:fs/promises";
 import { classifyConnectorError, plannerCredential } from "./machine";
 import { transient } from "./reconnect";
+import { later, removeQuietly } from "./background";
 
 /** A Planner credential opens links for 15 minutes; this one is replaced 5 before that ends. */
 export const RENEW_PLANNER_BEFORE_MS = 5 * 60_000;
@@ -83,7 +84,11 @@ export async function plannerTokenFile(options: {
 				- (options.renewBeforeMs ?? RENEW_PLANNER_BEFORE_MS),
 			floor,
 		);
-		timer = setTimeout(() => renewing = renew(expiresAt), Math.min(Math.max(wait, 0), 2 ** 31 - 1));
+		timer = later(
+			"renew a Planner's credential",
+			Math.min(Math.max(wait, 0), 2 ** 31 - 1),
+			() => renewing = renew(expiresAt),
+		);
 		timer.unref?.();
 	};
 	let renew = async (expiresAt: number) => {
@@ -97,7 +102,7 @@ export async function plannerTokenFile(options: {
 			if (stopped) return;
 			if ((next.guest === true) !== guest) {
 				stopped = true;
-				await rm(file, { force: true });
+				await removeQuietly(file);
 				ending.abort(
 					new Error(
 						guest
@@ -119,7 +124,7 @@ export async function plannerTokenFile(options: {
 				schedule(expiresAt, options.retryMs ?? RETRY_MS);
 			} else {
 				stopped = true;
-				await rm(file, { force: true });
+				await removeQuietly(file);
 				if (guest) {
 					ending.abort(new Error("Chopin no longer runs this Planner here, so it stopped."));
 				}
@@ -138,7 +143,7 @@ export async function plannerTokenFile(options: {
 			asking.abort();
 			// A renewal still writing the file finishes before it goes.
 			await renewing;
-			await rm(file, { force: true });
+			await removeQuietly(file);
 		},
 	};
 }

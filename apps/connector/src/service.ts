@@ -10,6 +10,7 @@ import { VERSION } from "./version";
 import { windowsArgument } from "./windows-argument";
 import { connectors, processStart } from "./workspace";
 import { programAt } from "./nvx";
+import { every } from "./background";
 export { programAt };
 
 /**
@@ -1291,13 +1292,13 @@ export async function restartAfterUpdate(host: ServiceHost, directory: string, e
  */
 export function onStopRequest(directory: string, stop: () => void, intervalMs = 1000) {
 	let file = stopFile(directory);
-	let timer = setInterval(async () => {
+	let timer = every("check for a stop request", intervalMs, async () => {
 		let pid = await Bun.file(file).text().catch(() => "");
 		if (pid.trim() === String(process.pid)) {
 			clearInterval(timer);
 			stop();
 		}
-	}, intervalMs);
+	});
 	timer.unref?.();
 	return () => clearInterval(timer);
 }

@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mcpTokenFile } from "./mcp-token";
+import { busyRemoving } from "./testing/busy-files";
 
 /** A Chopin whose mcp-token route answers the nth request with `answer(n)`. */
 function chopin(answer: (n: number) => Response) {
@@ -137,6 +138,66 @@ test("a run's token for Chopin's tools that arrives already expired, as when clo
 		await tokens.stop();
 	} finally {
 		server.stop();
+		await rm(folder, { recursive: true, force: true });
+	}
+});
+
+test("a run's token file that can't be removed, as it expires or once the run is over, is said and left, and renewing goes on", async () => {
+	let expiring = chopin(n =>
+		n === 1
+			? minted(n, 250)
+			: n === 2
+			? new Response("unavailable", { status: 503 })
+			: minted(n)
+	);
+	let over = chopin(n =>
+		n === 1
+			? minted(n, 100)
+			: Response.json({ error: "run-unknown", message: "over" }, { status: 409 })
+	);
+	let folder = await mkdtemp(join(tmpdir(), "chopin-mcp-busy-"));
+	let file = join(folder, "mcp");
+	let ended = join(folder, "ended");
+	let busy = busyRemoving(file, ended);
+	try {
+		let tokens = await mcpTokenFile({
+			url: expiring.url,
+			machine: "machine",
+			file,
+			credential: { run: "run" },
+			scheduled: true,
+			renewBeforeMs: 200,
+			retryMs: 400,
+		});
+		let stopped = await mcpTokenFile({
+			url: over.url,
+			machine: "machine",
+			file: ended,
+			credential: { run: "run" },
+			scheduled: true,
+			renewBeforeMs: 80,
+			refusedRetryMs: 30,
+		});
+		// Its expiry can't take it away: said, and the next renewal writes its successor.
+		await waitFor(async () => (await readFile(file, "utf8")).trim() === "chopin_mcp_3");
+		expect((await readFile(file, "utf8")).trim()).toBe("chopin_mcp_3");
+		expect(busy.said).toContain(
+			`chopin couldn't remove ${file} (EBUSY: resource busy or locked, rm '${file}'), and left it.`,
+		);
+		// The run is over: its token stays where it couldn't be removed, said, and nothing is asked again.
+		await waitFor(() => busy.said.some(line => line.includes(ended)));
+		await Bun.sleep(100);
+		expect(over.asked()).toBe(2);
+		expect(busy.said).toContain(
+			`chopin couldn't remove ${ended} (EBUSY: resource busy or locked, rm '${ended}'), and left it.`,
+		);
+		busy.restore();
+		await tokens.stop();
+		await stopped.stop();
+	} finally {
+		busy.restore();
+		expiring.stop();
+		over.stop();
 		await rm(folder, { recursive: true, force: true });
 	}
 });

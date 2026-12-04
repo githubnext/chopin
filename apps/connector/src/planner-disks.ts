@@ -12,6 +12,7 @@ import {
 	readPlannerReset,
 	tokenFolder,
 } from "./workspace";
+import { removeQuietly } from "./background";
 
 /** How long a Planner's disk is kept after its Planner last ran, when Chopin says nothing of it. */
 export const PLANNER_DISK_DAYS = 30;
@@ -102,7 +103,7 @@ export async function holdDisk(disk: string, waitMs = 10_000): Promise<() => Pro
 			return;
 		}
 		held.delete(path);
-		await rm(path, { force: true });
+		await removeQuietly(path);
 	};
 }
 

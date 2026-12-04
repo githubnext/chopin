@@ -5,6 +5,7 @@ import {
 	type AiProvider,
 	type AiProviderGrant,
 } from "@chopin/protocol/ai-credentials";
+import { background } from "./background";
 
 /**
  * The headers a hop sets for itself, which the relay neither forwards nor passes back. A body the
@@ -246,9 +247,14 @@ export function startAiRelay(options: { fetch?: typeof fetch; reachedAs?: string
 			let code = held.told ? undefined : await endRefusal(answer);
 			if (code) {
 				let replaced = () => held.launch !== used.launch;
-				let asking = replaced() ? undefined : held.asking.get(used.launch)
-					?? over(used, code).finally(() => held.asking.delete(used.launch));
-				if (asking) held.asking.set(used.launch, asking);
+				let asking = replaced() ? undefined : held.asking.get(used.launch);
+				if (!asking && !replaced()) {
+					let asked = over(used, code);
+					let done = () => held.asking.delete(used.launch);
+					background("forget an ended launch's question", asked.then(done, done));
+					asking = asked;
+					held.asking.set(used.launch, asking);
+				}
 				let gone = !!await asking;
 				// A launch a renewal replaced since the request was sent may well have ended: the agent
 				// tries again with the one that replaced it. A launch that only reached its deadline, by
