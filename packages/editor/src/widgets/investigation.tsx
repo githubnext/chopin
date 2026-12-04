@@ -13,7 +13,7 @@ import type { InvestigationState } from "@chopin/experiment/records";
 
 const WORDS: Record<InvestigationState, string> = {
 	requested: "Ready to run",
-	queued: "Waiting for your local agent",
+	queued: "Waiting for a machine",
 	running: "Running",
 	publishing: "Writing up",
 	completed: "Investigation",
@@ -29,13 +29,13 @@ export type InvestigationCardProps = {
 	id?: string;
 	brief: string;
 	state: InvestigationState;
-	/** The local agent's latest progress line. */
+	/** The machine's latest progress line. */
 	progress?: string;
 	/** The user's latest action result. */
 	error?: string;
 	busy?: boolean;
 	canEdit?: boolean;
-	/** Quiet guidance shown under the brief, such as how to start a local agent. */
+	/** Quiet guidance shown under the brief. */
 	notice?: ReactNode;
 	onRun?: () => void;
 	onStop?: () => void;

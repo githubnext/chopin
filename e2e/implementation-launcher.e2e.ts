@@ -1,6 +1,6 @@
 import { chopinWords } from "../packages/protocol/agent-failure";
 import { content, expect, roomPath, test } from "./room";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -376,75 +376,20 @@ test("a #task link opens Build on that task, and rows toggle from the keyboard",
 		.toBe(0);
 });
 
-test(
-	"Build without a running local agent says how to start one",
-	async ({ seed, join: enter }) => {
-		await seed("# Offline build\n\nNo local agent is connected.\n", { graph: preparedGraph() });
-		let page = await enter(person());
-		await page.getByRole("button", { name: "Build plan", exact: true }).click();
-		let capsule = page.getByRole("button", { name: "Agent offline", exact: true });
-		await expect(capsule).toHaveAccessibleDescription(
-			"Your local agent isn’t connected. Open Build for the command that starts it.",
-		);
-		await expect(page.getByRole("button", { name: /^Build stopped/ })).toHaveCount(0);
-		await expect(page.getByRole("button", { name: "Connect agent", exact: true })).toBeVisible();
-		await page.getByRole("button", { name: "Connect agent", exact: true }).click();
-		let popup = page.getByRole("dialog", { name: "Connect agent", exact: true });
-		await expect(popup.getByRole("button", { name: "Copy command", exact: true })).toBeEnabled();
-		let screenshot = test.info().outputPath("agent-connection-header.png");
-		await page.screenshot({ path: screenshot });
-		await test.info().attach("agent-connection-header", {
-			path: screenshot,
-			contentType: "image/png",
-		});
-		await page.keyboard.press("Escape");
-		await capsule.click();
-		let view = buildView(page);
-		let note = view.getByText(
-			"Your local agent isn’t connected. Run this in a terminal, then press Retry again.",
-			{ exact: true },
-		);
-		await expect(note).toBeVisible();
-		await expect(view.locator("code")).toContainText(
-			"/connector.js -o ~/.chopin/connector.js && CHOPIN_URL=",
-		);
-		await view.getByRole("button", { name: "Copy", exact: true }).click();
-		await expect(view.getByRole("button", { name: /^(Copied|Select to copy)$/ })).toBeVisible();
-		await expect(view.getByRole("link", { name: "Trouble connecting?", exact: true }))
-			.toHaveAttribute("href", /docs\/local-experiments\.md#trouble-connecting$/);
-		await expect(view.getByRole("alert")).toHaveCount(0);
-	},
-);
-
-test("the agent-offline notice folds to its glyph before the document's title gives way", async ({ seed, join: enter }) => {
-	await seed(
-		"# A rather long document title for the header row\n\nNo local agent is connected.\n",
-		{
-			graph: preparedGraph(),
-		},
-	);
-	let page = await enter(person(), { viewport: { width: 1100, height: 800 } });
+test("Build on a server with no pool says who can add machines to its pool", async ({ seed, join: enter }) => {
+	await seed("# Offline build\n\nThis server runs no pool.\n", { graph: preparedGraph() });
+	let page = await enter(person());
 	await page.getByRole("button", { name: "Build plan", exact: true }).click();
-	let notice = page.getByRole("button", { name: "Agent offline", exact: true });
-	await expect(notice).toBeVisible();
-	let shots = process.env.CHOPIN_SHOTS;
-	// A title bar about 600px wide beside Chat, a narrower one, then a narrow window's header.
-	for (let width of [1100, 900, 600, 320]) {
-		await page.setViewportSize({ width, height: 800 });
-		let bar = page.locator(width >= 700 ? ".document-title-bar" : ".room-header");
-		let title = bar.locator(".title-control").first();
-		await expect(notice).toBeVisible();
-		await expect(notice).toBeInViewport({ ratio: 1 });
-		// The title keeps room for ten or so characters; the notice gave way first.
-		await expect.poll(() => title.evaluate(item => item.getBoundingClientRect().width))
-			.toBeGreaterThanOrEqual(80);
-		let [barBox, noticeBox] = [(await bar.boundingBox())!, (await notice.boundingBox())!];
-		expect(noticeBox.x + noticeBox.width).toBeLessThanOrEqual(barBox.x + barBox.width);
-		if (shots) await bar.screenshot({ path: `${shots}/agent-offline-header-${width}.png` });
-	}
-	// Folded, the glyph still opens Build, which says how to connect the agent.
-	await notice.click();
-	await expect(buildView(page).getByText(/Your local agent isn’t connected/)).toBeVisible();
+	let capsule = page.getByRole("button", { name: /^Build stopped/ });
+	await expect(capsule).toHaveAccessibleDescription(
+		"No machine can take this. Ask whoever runs this Chopin server to add machines to its pool.",
+	);
+	// Nothing to run on a machine of the person's own: no command, and no way to connect one.
+	await expect(page.getByRole("button", { name: /Connect agent|Agent offline/ })).toHaveCount(0);
+	await capsule.click();
+	let view = buildView(page);
+	await expect(view.getByText(/Ask whoever runs this Chopin server/)).toBeVisible();
+	await expect(view.locator("code")).toHaveCount(0);
 });
 
 test(
@@ -497,8 +442,10 @@ test(
 		let shots = process.env.CHOPIN_SHOTS;
 		if (shots) await page.screenshot({ path: `${shots}/build-plan-with-open-decision.png` });
 		await plan.click();
-		// The press went ahead; with no local agent connected it stops there, not at the decision.
-		await expect(page.getByRole("button", { name: "Agent offline", exact: true })).toBeVisible();
+		// The press went ahead; with no machine to take it, it stops there, not at the decision.
+		await expect(page.getByRole("button", { name: /^Build stopped/ })).toHaveAccessibleDescription(
+			"No machine can take this. Ask whoever runs this Chopin server to add machines to its pool.",
+		);
 		await expect(
 			page.getByRole("group", { name: "Document view" })
 				.getByRole("button", { name: "Build", exact: true }),
@@ -641,133 +588,64 @@ test("on a phone, tapping Build or an inert Build plan says why, briefly", async
 	}
 });
 
-/**
- * `chopin connect` of a person's own checkout, paired through the page: a pressed rebuild runs on its
- * person's own machine until rebuilds go to the document's pool runner too.
- */
-async function connector(baseURL: string, command: string[], env: Record<string, string> = {}) {
-	let root = await mkdtemp(join(tmpdir(), "chopin-implementation-checkout-"));
-	let state = await mkdtemp(join(tmpdir(), "chopin-implementation-state-"));
-	let git = (...args: string[]) => execFileSync("git", ["-C", root, ...args], { stdio: "pipe" });
-	git("init", "-b", "main");
-	git("config", "user.name", "Fixture");
-	git("config", "user.email", "fixture@example.test");
-	git("remote", "add", "origin", "https://github.com/octo-org/score.git");
-	await writeFile(join(root, "sample.txt"), "committed source");
-	git("add", ".");
-	git("commit", "-m", "fixture");
-	await writeFile(join(root, "sample.txt"), "uncommitted local edit");
-	let child = spawn("bun", [
-		join(ROOT, "apps/connector/src/testing/chopin-on-host.ts"),
-		"connect",
-		root,
-		"--",
-		...command,
-	], {
-		cwd: ROOT,
-		env: { ...process.env, CHOPIN_URL: baseURL, CHOPIN_CONNECTOR_STATE_DIR: state, ...env },
-		stdio: ["ignore", "pipe", "pipe"],
-	});
-	let output = "";
-	let pairing = new Promise<string>((resolve, reject) => {
-		let timer = setTimeout(() => reject(new Error(`Pairing timed out: ${output}`)), 15_000);
-		let read = (chunk: Buffer) => {
-			output += String(chunk);
-			let match = output.match(/http:\/\/[^\s]+\/machines\?pairing=[\w-]+/);
-			if (match) {
-				clearTimeout(timer);
-				resolve(match[0]);
-			}
-		};
-		// Pairing instructions are on stdout; failures and agent output on stderr.
-		child.stdout.on("data", read);
-		child.stderr.on("data", read);
-		child.once("error", reject);
-		child.once("exit", code => {
-			clearTimeout(timer);
-			reject(new Error(`Connector exited ${code}: ${output}`));
+poolTest(
+	"edits after a build read as changes to build, and Build sends them to the agent",
+	async ({ pool, seed, join: enter, room, baseURL }) => {
+		test.setTimeout(60_000);
+		await seed("# Built tracer\n\nValidate the local agent connection.\n", {
+			graph: preparedGraph(),
 		});
-	});
-	return {
-		pairing,
-		git,
-		state,
-		/** The checkout's own commit, which GitHub has too. */
-		head: String(git("rev-parse", "HEAD")).trim(),
-		output: () => output,
-		localEdit: () => readFile(join(root, "sample.txt"), "utf8"),
-		close: async () => {
-			child.kill("SIGINT");
-			await new Promise<void>(resolve => {
-				if (child.exitCode !== null) return resolve();
-				let timer = setTimeout(() => {
-					child.kill("SIGKILL");
-					resolve();
-				}, 5000);
-				child.once("exit", () => {
-					clearTimeout(timer);
-					resolve();
-				});
-			});
-			await rm(root, { recursive: true, force: true });
-			await rm(state, { recursive: true, force: true });
-		},
-	};
-}
+		let local = await poolMachine(pool, {
+			agent: [
+				"bun",
+				join(ROOT, "apps/connector/src/testing/fake-implementer.ts"),
+				"--complete",
+				"--http",
+			],
+		});
+		try {
+			let handle = person();
+			let page = await enter(handle);
+			await connectAi(page, baseURL!);
+			await planAt(baseURL!, handle, room, FIXTURE_HEAD);
+			await page.getByRole("button", { name: "Build plan", exact: true }).click();
+			let built = page.getByRole("button", { name: "Built", exact: true });
+			await expect(built).toBeVisible({ timeout: 30_000 });
+			await expectClearOfPeople(built);
+			// Beside a built document's capsule there is no Build; only the tab has that name.
+			await expect(page.getByRole("button", { name: "Build", exact: true })).toHaveCount(1);
 
-test("edits after a build read as changes to build, and Build sends them to the agent", async ({ seed, join: enter, room, baseURL }) => {
-	test.setTimeout(60_000);
-	await seed("# Built tracer\n\nValidate the local agent connection.\n", {
-		graph: preparedGraph(),
-	});
-	let local = await connector(baseURL!, [
-		"bun",
-		join(ROOT, "apps/connector/src/testing/fake-implementer.ts"),
-		"--complete",
-		"--http",
-	]);
-	try {
-		let handle = person();
-		let page = await enter(handle);
-		await page.goto(await local.pairing);
-		await page.getByRole("button", { name: "Add machine", exact: true }).click();
-		await expect(page.getByRole("status").filter({ hasText: "Connected" })).toHaveText("Connected");
-		await page.goto(testChannelPath(room));
-		await planAt(baseURL!, handle, room, local.head);
-		await page.getByRole("button", { name: "Build plan", exact: true }).click();
-		let built = page.getByRole("button", { name: "Built", exact: true });
-		await expect(built).toBeVisible({ timeout: 30_000 });
-		await expectClearOfPeople(built);
-		// Beside a built document's capsule there is no Build; only the tab has that name.
-		await expect(page.getByRole("button", { name: "Build", exact: true })).toHaveCount(1);
-
-		await content(page).getByText("Validate the local agent connection.").click();
-		await page.keyboard.press("End");
-		await page.keyboard.type(" Then report back.");
-		let stale = page.getByRole("button", { name: "1 change ready", exact: true });
-		await expect(stale).toBeVisible();
-		await expect(stale).toHaveAccessibleDescription("Edits since the last build");
-		await expectClearOfPeople(capsuleBuild(page));
-		let tab = page.getByRole("group", { name: "Document view" })
-			.getByRole("button", { name: "Build", exact: true });
-		await expect(tab).toBeEnabled();
-		// The capsule's own Build, not the tab, sends the changes.
-		await capsuleBuild(page).click();
-		await expect.poll(async () => {
-			let snapshot = await (await page.request.get(`/api/channels/${room}/implementation`)).json();
-			return snapshot.live?.rebuild?.kind;
-		}).toBe("rebuild");
-		// The fixture lands the rebuild, so it reaches Built, never Build failed.
-		await expect(built).toBeVisible({ timeout: 30_000 });
-		await expect(page.getByRole("button", { name: "Build failed", exact: true })).toHaveCount(0);
-		await expect.poll(async () => {
-			let snapshot = await (await page.request.get(`/api/channels/${room}/implementation`)).json();
-			return [snapshot.live?.rebuild?.state, snapshot.live?.commits?.length];
-		}).toEqual(["stopped", 1]);
-	} finally {
-		await local.close();
-	}
-});
+			await content(page).getByText("Validate the local agent connection.").click();
+			await page.keyboard.press("End");
+			await page.keyboard.type(" Then report back.");
+			let stale = page.getByRole("button", { name: "1 change ready", exact: true });
+			await expect(stale).toBeVisible();
+			await expect(stale).toHaveAccessibleDescription("Edits since the last build");
+			await expectClearOfPeople(capsuleBuild(page));
+			let tab = page.getByRole("group", { name: "Document view" })
+				.getByRole("button", { name: "Build", exact: true });
+			await expect(tab).toBeEnabled();
+			// The capsule's own Build, not the tab, sends the changes.
+			await capsuleBuild(page).click();
+			await expect.poll(async () => {
+				let snapshot = await (await page.request.get(`/api/channels/${room}/implementation`))
+					.json();
+				return snapshot.live?.rebuild?.kind;
+			}).toBe("rebuild");
+			// The fixture lands the rebuild, so it reaches Built, never Build failed.
+			await expect(built).toBeVisible({ timeout: 30_000 });
+			await expect(page.getByRole("button", { name: "Build failed", exact: true })).toHaveCount(0);
+			await expect.poll(async () => {
+				let snapshot = await (await page.request.get(`/api/channels/${room}/implementation`))
+					.json();
+				return [snapshot.live?.rebuild?.state, snapshot.live?.commits?.length];
+			}).toEqual(["stopped", 1]);
+			await local.revoke();
+		} finally {
+			await local.remove();
+		}
+	},
+);
 
 // From here, builds run on pool machines, each worker's own (see `pool.ts`).
 for (let width of [1280, 390]) {
@@ -841,7 +719,6 @@ for (let width of [1280, 390]) {
 				await expect(chat.getByText(new RegExp(`^Build stopped by @?${login}\\.$`)))
 					.toBeVisible();
 			}
-			expect(snapshot.localAgent).toBe(true);
 			await local.revoke();
 		} finally {
 			await local.remove();

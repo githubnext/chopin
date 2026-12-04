@@ -11,7 +11,6 @@ import { renderToStaticMarkup as render } from "react-dom/server";
 
 import { buildLook, CONNECT_MACHINE_TO_BUILD, draftRefusalCopy } from "./build-model";
 import { BuildPlanButton } from "./build-plan-button";
-import { SETUP } from "./build-connection-popover";
 import { RunnerPool } from "./experiments/runner-pool";
 import { ChatComposer } from "./chat/composer";
 import {
@@ -203,20 +202,18 @@ test("the machine's state is never drawn in Chat; its fix-it steps and quiet not
 			// Nothing is drawn by the offline bar or the composer.
 			expect(render(createElement(ConnectionBannerView, { onRetry: () => {}, view }))).toBe("");
 		}
-		for (let mine of [true, false]) {
-			let fix = machineFix(status, { mine });
-			if (!fix) continue;
-			expectPlain(
-				`steps ${status.kind} ${mine}`,
-				words(render(createElement(FixSteps, { fix })))
-					// The machine's own words are its own, shown as reported.
-					.filter(text => !fix.details?.join("\n").includes(text)),
-			);
-			expectPlain(
-				`note ${status.kind} ${mine}`,
-				words(render(createElement(QuietNote, { fix, text: "Message not sent." }))),
-			);
-		}
+		let fix = machineFix(status);
+		if (!fix) continue;
+		expectPlain(
+			`steps ${status.kind}`,
+			words(render(createElement(FixSteps, { fix })))
+				// The machine's own words are its own, shown as reported.
+				.filter(text => !fix.details?.join("\n").includes(text)),
+		);
+		expectPlain(
+			`note ${status.kind}`,
+			words(render(createElement(QuietNote, { fix, text: "Message not sent." }))),
+		);
 	}
 });
 
@@ -382,9 +379,7 @@ test("what a message's analysis, its evidence and a failed background job say is
 	expectPlainWords("the background jobs", [...words(jobs), JOB_RETRY_FAILED]);
 });
 
-test("the setup Build plan offers and the Machines page speak of machines and runners, not of Planners", () => {
-	expectPlain("the setup", Object.values(SETUP));
-	expect(SETUP.label).toBe("Connect a machine");
+test("the Machines page speaks of machines and runners, not of Planners", () => {
 	let pool = render(createElement(RunnerPool, {
 		onSaved: () => {},
 		pool: {
@@ -400,7 +395,6 @@ test("the setup Build plan offers and the Machines page speak of machines and ru
 const DRAFTING = {
 	revision: 1,
 	planRevision: 4,
-	localAgent: false,
 	blockers: [],
 	buildReady: true,
 	lifecycle: { execution: { state: "idle" }, history: [] },
@@ -443,7 +437,10 @@ test("every reason Build plan waits and every refusal Build shows is plain, mach
 			"planner-not-attached",
 		],
 		["anything", "planner-not-attached"],
-		["Connect a machine to get a reply. Choose one with the machine button.", undefined],
+		[
+			"Connect a machine to get a reply. Ask whoever runs this Chopin server to add machines to its pool.",
+			undefined,
+		],
 		["accepted comments awaiting plan changes", undefined],
 		["implementation is already active", undefined],
 		["the queue is full", undefined],
@@ -460,22 +457,19 @@ test("every reason Build plan waits and every refusal Build shows is plain, mach
 	expectPlain("Build's refusals", shown.filter(Boolean) as string[]);
 });
 
-test("Build plan says it plainly and still opens how to connect a machine for that one reason", () => {
+test("Build plan says why it waits plainly, in the inert button's tooltip and description", () => {
 	let plan = (blocked: string) =>
 		render(
 			createElement(BuildPlanButton, {
 				build: { look: { kind: "plan", blocked }, press: () => {} } as never,
 				canEdit: true,
-				documentURL: "http://localhost:8787/githubnext/chopin/cache-plan",
 				onHover: () => {},
 				onOpen: () => {},
 			}),
 		);
-	// Needing a machine offers to connect one, in place of a button that cannot be pressed.
 	let connect = plan(CONNECT_MACHINE_TO_BUILD);
-	expect(connect).toContain("Connect a machine");
-	expect(connect).not.toContain('aria-label="Build plan"');
-	// Any other reason leaves the inert button with the reason in its tooltip and description.
+	expect(connect).toContain('aria-label="Build plan"');
+	expect(decode(connect)).toContain(`data-tooltip="${CONNECT_MACHINE_TO_BUILD}"`);
 	let reconnect = plan("Reconnect the machine to build");
 	expect(reconnect).toContain('aria-label="Build plan"');
 	expect(decode(reconnect)).toContain('data-tooltip="Reconnect the machine to build"');

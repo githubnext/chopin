@@ -52,11 +52,9 @@ function build(view: PlanStateView): BuildPlan {
 	return {
 		look: { kind: "plan", ...(blocked ? { blocked } : {}) },
 		tabReady: false,
-		needsAgent: false,
 		busy: false,
 		press: noop,
 		rebuild: noop,
-		rebuildNeedsAgent: false,
 		rebuilding: false,
 		reload: noop,
 	};

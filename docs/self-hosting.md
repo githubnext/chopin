@@ -392,20 +392,20 @@ Credentials re-encrypt under `APP_ORIGIN` on first use. Once machines have recon
 Paired machines isolate every agent and Planner: on Linux inside an NVX microVM, and on Windows in its own Windows isolation session. See [Isolated agent sessions](sessions/README.md), [Agents in Linux microVMs](sessions/linux.md), [Agents in Windows sessions](sessions/windows.md), and [Sandbox](chopin-cli.md#sandbox).
 
 - **Supported hosts:** x86_64 Linux (KVM or MSHV) or Windows 11 26H2 or later. macOS and Linux on Arm cannot run Chopin work.
-- **Protocol 8 enforcement:** Servers accept work only from protocol 8 connectors declaring isolated execution (`nvx` or `windows`), rejecting older connectors with `connector-update-required` (telling users to run `chopin update`). Unsupported machine problems appear on **Machines** (`machines.vm_problem`, migration 051).
+- **Protocol 8 enforcement:** Servers accept work only from protocol 8 connectors declaring isolated execution (`nvx` or `windows`), rejecting older connectors with `connector-update-required` (telling users to run `chopin update`). Unsupported machine problems are recorded with the machine (`machines.vm_problem`, migration 051).
 - **First-connect downloads:** Linux machines download NVX (~275 MB, SHA-256 verified), Node.js, and pinned Ubuntu packages, then build the agent EROFS image (`atomic@0.10.30` + `@bastani/atomic-acp@0.0.29` for `--agent atomic`, or `@github/copilot@1.0.114` for `--agent copilot`). Windows machines install MXC and build a read-only tools directory for the agent.
 - **Internal hosts:** Pass `--sandbox-host <host>` to `chopin connect` to let isolated agents reach internal registries or Git mirrors (then rerun `chopin service install` for services).
 
 ### Machine resources
 
-A machine's owner configures its resource limits:
+A machine's owner saves its resource limits with `POST /api/connector/machines/<id>/resources` (owner only):
 
 - **CPU limit:** `1` up to all host logical processors (default all).
 - **Memory limit:** `2 GiB` up to total host RAM in whole GiB (defaults to host RAM minus a GKE-style OS reserve, minimum 2 GiB).
 - **Each Planner** and **Each build:** **Auto** (up to 8 vCPUs and 16 GiB RAM, bounded by memory limit minus 1 GiB overhead) or fixed sizes: Small (1 vCPU / 2 GiB), Medium (2 / 4), Large (4 / 8), X-Large (8 / 16), or 2X-Large (8 / 32).
 - **Builds at once:** **Auto** (fits as many builds as both limits allow side by side, minimum 1) or manual `1`–`16`. Excess builds wait in Chopin's single line and start in turn by person across eligible machines.
 
-Settings save via `POST /api/connector/machines/<id>/resources` (owner only) and apply to newly started agents without interrupting running ones. When the connector cannot enforce a shared pool cap (such as a foreground terminal run instead of Linux's delegated `systemd` service), `chopin service install` gives it one.
+They apply to newly started agents without interrupting running ones.
 
 Connectors report host capacity and active limits on every request (`chopin-connector-host-processors`, `chopin-connector-host-memory-mib`, `chopin-connector-resources`, `chopin-connector-agent-sizes`, `chopin-connector-builds`), and Chopin returns saved overrides in `wait_for_work` (for a pool machine, the limits of its size; see [Pool machines](#pool-machines)). See [Linux CPU and memory share](sessions/linux.md#its-cpu-and-memory-share) and [Windows CPU and memory share](sessions/windows.md#its-cpu-and-memory-share) for enforcement details.
 

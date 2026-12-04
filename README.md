@@ -167,7 +167,7 @@ Pick a built-in coding agent with `--agent`:
 
 For any other agent that speaks the Agent Client Protocol (ACP), pass its command after `--`, such as `chopin connect -- my-agent --acp`. If you also use Atomic directly on your own machine, install it with Atomic's standalone installer (`curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | sh`, or `install.ps1` on Windows) and update it with `atomic update`.
 
-The **Machines** page (`/machines`) on your Chopin server shows its pool of shared Linux and Windows machines. To pair a machine of your own, run the install-and-connect command from its terminal: local computers pair through a browser link; remote servers pair over SSH with a single-use key. See [Add a machine](docs/chopin-cli.md#add-a-machine) and [Use your own machine with Chopin](docs/chopin-cli.md) for Windows setup, background services, and the full CLI guide.
+Chopin runs every document's work on its server's pool, which the **Machines** page (`/machines`) shows. An operator adds machines to it; see [Run a pool machine](docs/chopin-cli.md#run-a-pool-machine) and [Use your own machine with Chopin](docs/chopin-cli.md) for Windows setup, background services, and the full CLI guide.
 
 ## Current boundaries
 

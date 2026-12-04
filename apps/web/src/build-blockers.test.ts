@@ -6,7 +6,6 @@ import type { ImplementationSnapshot } from "@chopin/protocol/implementation";
 let snapshot: ImplementationSnapshot = {
 	revision: 1,
 	planRevision: 1,
-	localAgent: true,
 	buildReady: false,
 	blockers: ["required investigations"],
 	lifecycle: { execution: { state: "idle" }, history: [] },

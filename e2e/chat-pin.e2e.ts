@@ -154,7 +154,7 @@ test("a render of the room that touches no message does not parse any message's 
 			},
 		});
 	});
-	// The person's machines, asked for again whenever the window regains focus, answer something
+	// The server's pool, asked for again whenever the window regains focus, answers something
 	// different each time: the room renders for it and for nothing in Chat.
 	let online = true;
 	let answered = 0;
@@ -162,27 +162,10 @@ test("a render of the room that touches no message does not parse any message's 
 		answered++;
 		await route.fulfill({
 			json: {
-				machines: [{
-					id: "M_box",
-					label: "build-box",
-					teammate: false,
-					favorite: false,
-					repositories: ["octo-org/score"],
-					autoRun: false,
-					shared: false,
-					finishing: 0,
-					createdAt: 1_000,
-					lastSeenAt: 2_000,
-					connected: online,
-					version: null,
-					hostname: null,
-					platform: null,
-					agent: null,
-					sandbox: null,
-					service: false,
-					planner: false,
-					reauthorize: false,
-				}],
+				pool: {
+					sizes: { linux: 8, windows: 8 },
+					counts: [{ os: "linux", runners: 0, spares: online ? 1 : 0, waiting: 0 }],
+				},
 			},
 		});
 	});

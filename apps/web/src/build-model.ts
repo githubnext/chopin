@@ -488,10 +488,14 @@ export function startedBy(snapshot: Snapshot | undefined, userId: string): strin
 }
 
 /**
- * Why Build plan waits when no machine can draft the tasks, in words that speak of a machine as
- * the machine button does. The first one also opens how to connect one, so the button keys on it.
+ * Why Build plan waits when no machine can draft the tasks, in words that speak of a machine. The
+ * first one also opens how to connect one, so the button keys on it.
  */
 export const CONNECT_MACHINE_TO_BUILD = "Connect a machine to this document to build";
+
+/** Why work found no machine to take it: the server's pool has none that could. */
+export const NO_MACHINE =
+	"No machine can take this. Ask whoever runs this Chopin server to add machines to its pool";
 const RECONNECT_MACHINE_TO_BUILD = "Reconnect the machine to build";
 
 /**
@@ -542,7 +546,7 @@ export function buildRefusalCopy(message: string): string {
 	if (isPlanStateBlocker(message)) return message;
 	let draft = draftRefusalCopy(message);
 	if (draft) return draft.replace(/\.$/, "");
-	if (/^no-workspace$/.test(message)) return "Start your local agent, then retry";
+	if (/^no-workspace$/.test(message)) return NO_MACHINE;
 	let offline = /^(.+ is offline)\. /.exec(message);
 	if (offline) return offline[1]!;
 	if (message.startsWith("Can't read your machine choice")) return message.replace(/\.$/, "");
@@ -578,7 +582,7 @@ export function hasBuilt(snapshot: Snapshot): boolean {
 /**
  * The header's one-click first build: draft the tasks, then start them, with
  * no review in between. `failed` keeps the button so a person can try again;
- * `agent` says the last start found no local agent to run it.
+ * `noMachine` says the last start found no machine to take it.
  */
 export type FirstBuild =
 	| { stage: "idle" }
@@ -588,7 +592,7 @@ export type FirstBuild =
 	| { stage: "waiting" }
 	| { stage: "starting" }
 	| { stage: "started" }
-	| { stage: "failed"; agent?: boolean; message?: string };
+	| { stage: "failed"; noMachine?: boolean; message?: string };
 
 export type FirstBuildEvent =
 	| { type: "press" }
@@ -605,7 +609,7 @@ export type FirstBuildEvent =
 	| { type: "draft-refused"; message?: string }
 	| { type: "start" }
 	| { type: "started" }
-	| { type: "start-refused"; agent: boolean; message?: string }
+	| { type: "start-refused"; noMachine: boolean; message?: string }
 	| { type: "reset" };
 
 export function advanceFirstBuild(state: FirstBuild, event: FirstBuildEvent): FirstBuild {
@@ -648,7 +652,7 @@ export function advanceFirstBuild(state: FirstBuild, event: FirstBuildEvent): Fi
 			return state.stage === "starting" ? { stage: "started" } : state;
 		case "start-refused":
 			return state.stage === "starting"
-				? { stage: "failed", agent: event.agent, message: event.message }
+				? { stage: "failed", noMachine: event.noMachine, message: event.message }
 				: state;
 		case "reset":
 			return { stage: "idle" };
@@ -719,8 +723,6 @@ export type BuildLook =
 	| { kind: "tasks"; tip: string }
 	| { kind: "building"; done: number; total: number; tip?: string }
 	| { kind: "stopped"; tip: string; retry: boolean }
-	/** The last press found no local agent, so nothing ran; Build shows how to start one. */
-	| { kind: "agent"; tip: string; retry: boolean }
 	| { kind: "built"; pullRequests: number; noChange?: number; tip: string }
 	/** `blocked` is why Build is inert, like Build plan's reason. */
 	| { kind: "stale"; changes: number; tip: string; build: boolean; blocked?: string }
@@ -918,12 +920,8 @@ export function buildLook(snapshot: Snapshot | undefined, context: BuildContext)
 	if (context.state.stage === "failed" && isPlanStateBlocker(context.state.message)) {
 		return { kind: "plan", blocked: planBlocker(snapshot, context) };
 	}
-	if (context.state.stage === "failed" && context.state.agent) {
-		return {
-			kind: "agent",
-			tip: "Your local agent isn’t connected. Open Build for the command that starts it.",
-			retry,
-		};
+	if (context.state.stage === "failed" && context.state.noMachine) {
+		return { kind: "stopped", tip: `${NO_MACHINE}.`, retry };
 	}
 	if (context.state.stage === "failed") {
 		return {
@@ -965,8 +963,6 @@ export function buildLabel(look: BuildLook): string {
 			return `Building ${look.done} of ${look.total}`;
 		case "stopped":
 			return "Build stopped";
-		case "agent":
-			return "Agent offline";
 		case "built":
 			return "Built";
 		case "stale":
@@ -978,14 +974,6 @@ export function buildLabel(look: BuildLook): string {
 		case "failed":
 			return "Build failed";
 	}
-}
-
-/**
- * The capsule's Retry, when it has one. A build that still holds its tasks has none, only
- * Return to planning, so nothing should tell a person to press Retry.
- */
-export function retryAction(look: BuildLook): "Retry" | undefined {
-	return (look.kind === "stopped" || look.kind === "agent") && look.retry ? "Retry" : undefined;
 }
 
 /** Build opens once there is a build, or a press under way, to show. */

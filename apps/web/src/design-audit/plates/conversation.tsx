@@ -220,7 +220,7 @@ let NOTES: { label: string; node: ReactNode }[] = [
 		label: "chopin couldn't take it: only visible to you, How to fix",
 		node: (
 			<QuietNote
-				fix={machineFix(plannerStatus(FAILING), { mine: false })}
+				fix={machineFix(plannerStatus(FAILING))}
 				text="Can't connect to @mona's machine: exit 1. Try again once that is fixed."
 				ts={1_787_913_720}
 			/>

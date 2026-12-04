@@ -5,7 +5,7 @@ import { GB_PER_CORE, RUNNER_CORES } from "@chopin/protocol/pool-size";
 import type { RunnerOs } from "@chopin/protocol/pool-size";
 import { TerminalAlert } from "../terminal-alert";
 
-import type { PoolCount, PoolGroup } from "../machine-summary";
+import type { PoolCount, PoolGroup } from "../pool-summary";
 
 /** A runner size as the Machines page says it: its vCPUs and its memory. */
 export function sizeWords(cores: number): { cpus: string; memory: string } {

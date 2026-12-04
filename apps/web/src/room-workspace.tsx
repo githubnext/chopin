@@ -84,7 +84,7 @@ import {
 	plannerWordHeard,
 	useSettledPlannerStatus,
 } from "./chat/planner-settle";
-import { machines as machineStore, summarizeMachines, useLiveMachines } from "./machine-summary";
+import { pool as livePool, useLivePool } from "./pool-summary";
 import { BuildView } from "./build-view";
 import { PlanStateHeader, usePlanStateChange } from "./plan-state";
 import { planStateLook } from "./plan-state-model";
@@ -793,8 +793,11 @@ export function RoomWorkspace(
 	// Where the document's work runs, which names the machine in the Planner's status; nobody chooses it.
 	let machinesEnabled = profile.implementation && !!effectiveCanEdit && !metadata.archivedAt;
 	let machinePlacement = useMachinePlacement(room, machinesEnabled);
+	// Whether the server runs a pool at all, which a spike needs.
+	useLivePool();
 	// What is not well with the Planner, told quietly: presence on chopin, its story and fix-it steps
-	// in a refused message's How to fix. Which machine it is on is said only once the person's machines are in, and read after the socket's
+	// in a refused message's How to fix. Which
+	// machine it is on is said only once the person's machines are in, and read after the socket's
 	// last word: null says nothing until then.
 	let attachment = plannerAttachment.wire === wire ? plannerAttachment.planner : undefined;
 	// A list read before the socket's last word describes the Planner as it was.
@@ -822,8 +825,6 @@ export function RoomWorkspace(
 		plannerAttachment.placeholder,
 		plannerWithheldNow,
 	);
-	// The person's machines stay current while the document is open: a prototype needs one online.
-	useLiveMachines(true);
 	// Read where it runs again when the Planner moves to another machine.
 	let refreshMachine = machinePlacement.refresh;
 	useEffect(() => {
@@ -1516,10 +1517,7 @@ export function RoomWorkspace(
 		plannerHeld: plannerWithheldNow,
 		reconnect: () => wire?.reconnect(),
 	});
-	// Only the viewer's own machine is told to run something; another's owner is asked to.
-	let ownMachine = !!attachment && "login" in attachment
-		&& attachment.login.toLowerCase() === handle.toLowerCase();
-	let noteFix = machineFix(plannerNote, { mine: ownMachine });
+	let noteFix = machineFix(plannerNote);
 	// Where the Planner is, for the composer's model pill to wait for its models or say why it can't:
 	// read from the room's word alone, so it holds before the machine is named, and says nothing
 	// before the room's first word.
@@ -1670,10 +1668,10 @@ export function RoomWorkspace(
 				await experiments.action("", "", { id, brief });
 				await experiments.action(id, "run", {});
 			},
-			spikeUnavailable: () =>
-				summarizeMachines(machineStore.snapshot().machines ?? []).connected > 0
-					? undefined
-					: "No paired machine is online",
+			spikeUnavailable: () => {
+				let live = livePool.snapshot();
+				return live.loaded && !live.pool ? "This Chopin server has no pool" : undefined;
+			},
 			people,
 			openPage: async questionnaireId => {
 				let { presentation, wire } = exploreState.current;
@@ -1690,7 +1688,7 @@ export function RoomWorkspace(
 				latestSelectDestination.current("plan");
 				presentation.onChildOpen?.(reply.childId);
 			},
-			subscribe: listener => machineStore.watch(listener),
+			subscribe: listener => livePool.watch(listener),
 		};
 	}, [experiments, profile.research, research, workspaceCanEdit]);
 	let investigations = useMemo<InvestigationResources>(() => ({
@@ -2128,8 +2126,6 @@ export function RoomWorkspace(
 				blockers={namedBuildBlockers}
 				onBlockerSelect={showNamedBuildBlocker}
 				build={build}
-				documentURL={new URL(documentPath(repository.owner, repository.name, slug), location.origin)
-					.href}
 				canEdit={!!workspaceCanEdit && shownConnected}
 				compact={mode !== "split"}
 				hot={buildHover === "tab"}

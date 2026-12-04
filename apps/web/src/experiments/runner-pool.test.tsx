@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { RunnerPool, sizeNote, sizeWords } from "./runner-pool";
 
-import type { PoolGroup } from "../machine-summary";
+import type { PoolGroup } from "../pool-summary";
 
 const counts: PoolGroup["counts"] = [
 	{ os: "linux", runners: 14, spares: 2, waiting: 0 },

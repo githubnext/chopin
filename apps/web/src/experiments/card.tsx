@@ -2,10 +2,10 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { InvestigationCard, SidecarCard } from "@chopin/editor";
 import type { ExperimentStore } from "./store";
 import { ItemDecisions } from "./evidence";
-import { LocalAgentNote } from "../local-agent-note";
 import type { InvestigationChild, InvestigationState } from "@chopin/experiment/records";
 import { AI_ACCOUNTS_PATH, noAiAccountRun } from "@chopin/protocol/ai-credentials";
 import { navigateTo } from "../chat/navigate";
+import { NO_MACHINE } from "../build-model";
 
 const ACTIVE: ReadonlySet<InvestigationState> = new Set(["queued", "running", "publishing"]);
 const SETTLED: ReadonlySet<InvestigationState> = new Set(["failed", "cancelled", "interrupted"]);
@@ -16,10 +16,11 @@ const REFUSALS: Record<string, string> = {
 	"document-locked": "This document is locked while it builds.",
 	"repository-forbidden": "You need push access to this repository.",
 	"invalid-state": "This investigation has already started or ended.",
-	"connection-forbidden": "That local agent isn’t yours to use.",
-	"connection-unavailable": "That local agent disconnected. Start it again, then retry.",
-	"workspace-busy": "Your local agent is busy. Try again when it finishes.",
+	"connection-forbidden": "That machine can’t run this investigation.",
+	"connection-unavailable": "The machine running it disconnected. Retry to run it on another.",
+	"workspace-busy": "The machine is busy. Try again when it finishes.",
 	"child-document": "Investigations start only in a top-level document.",
+	"no-workspace": `${NO_MACHINE}.`,
 };
 
 /** The freshest state this browser knows, from the list or a loaded record. */
@@ -55,7 +56,6 @@ export function InvestigationReference(
 	},
 ) {
 	useSyncExternalStore(store.subscribe, store.snapshot, store.snapshot);
-	let [needsAgent, setNeedsAgent] = useState(false);
 	let [busy, setBusy] = useState(false);
 	let [error, setError] = useState("");
 	let summary = store.items.find(item => item.id === id);
@@ -70,13 +70,11 @@ export function InvestigationReference(
 	async function act(action: () => Promise<unknown>) {
 		setBusy(true);
 		setError("");
-		setNeedsAgent(false);
 		try {
 			await action();
 		} catch (error) {
 			let message = String((error as Error).message);
-			if (message === "no-workspace") setNeedsAgent(true);
-			else setError(REFUSALS[message] ?? message);
+			setError(REFUSALS[message] ?? message);
 		} finally {
 			setBusy(false);
 		}
@@ -144,7 +142,7 @@ export function InvestigationReference(
 							</a>
 						</div>
 					)}
-					{needsAgent ? <AgentHint /> : orphaned && (
+					{orphaned && (
 						<p className="m-0 text-sm text-text-secondary">
 							Its published document is no longer available.
 						</p>
@@ -182,8 +180,4 @@ export function InvestigationReference(
 			{child && item && <ItemDecisions store={store} item={item} canEdit={canEdit && !locked} />}
 		</InvestigationCard>
 	);
-}
-
-function AgentHint() {
-	return <LocalAgentNote action="Run" />;
 }

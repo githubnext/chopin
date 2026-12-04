@@ -26,8 +26,8 @@ let DocumentRouteSwap = lazy(() => {
 	void import("./room-workspace").catch(() => {});
 	return import("./document-route-view");
 });
-// /machines, the person's machines and the pairing confirmation, loads only when visited.
-let MachinesPage = lazy(() => import("./experiments/pairing"));
+// /machines, the server's pool, loads only when visited.
+let MachinesPage = lazy(() => import("./experiments/machines-page"));
 let AiAccountsPage = lazy(() => import("./ai-accounts/page"));
 // The Decisions inbox, which loads the Decision card with it.
 let DecisionInboxPage = lazy(() => import("./decisions/inbox-page"));

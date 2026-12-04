@@ -49,7 +49,7 @@ Card and access rules:
 
 ## Trouble connecting
 
-**How pairing works.** On first run, `chopin connect` prints a pairing URL and an 8-character code. Opening that link, verifying the code, and clicking **Add machine** grants the machine a long-lived token. One connector process per state folder serves every repository you can push to. Connections expire after 90 seconds of silence, so a running connector renews continuously. After a server restart or deploy, the connector automatically re-registers with its saved machine token without pairing again.
+**How pairing works.** A pool machine pairs once with the single-use key an operator mints for it, which grants the machine a long-lived token. One connector process per state folder serves every repository you can push to. Connections expire after 90 seconds of silence, so a running connector renews continuously. After a server restart or deploy, the connector automatically re-registers with its saved machine token without pairing again.
 
 **Builds surviving server restarts.** Builds started with connector protocol 6 or newer (`chopin` 0.0.16+) survive server restarts and deploys. Chopin waits up to 10 minutes (`CHOPIN_BUILD_RESUME_MS`) for your machine to reconnect, and once reconnected gives it a minute to pick up its build's heartbeat. Builds started by older connectors stop with **Build stopped - Chopin restarted**.
 

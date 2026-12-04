@@ -25,11 +25,11 @@ import {
 	linkParts,
 	liveTaskGroups,
 	liveTaskState,
+	NO_MACHINE,
 	planSourceLine,
 	planStateBlocker,
 	pullRequestCommits,
 	pullRequestNumber,
-	retryAction,
 	shortUrl,
 	startedBy,
 	startingHint,
@@ -70,7 +70,6 @@ function snapshot(change: Partial<ImplementationSnapshot> = {}): ImplementationS
 				}],
 			},
 		},
-		localAgent: false,
 		blockers: [],
 		buildReady: true,
 		lifecycle: { execution: { state: "idle" }, history: [] },
@@ -461,7 +460,7 @@ describe("first build", () => {
 	});
 
 	it("maps refused starts and rebuilds to plain copy", () => {
-		expect(buildRefusalCopy("no-workspace")).toBe("Start your local agent, then retry");
+		expect(buildRefusalCopy("no-workspace")).toBe(NO_MACHINE);
 		expect(buildRefusalCopy("reviewed graph has changed")).toBe("The tasks changed. Try again");
 		expect(buildRefusalCopy("plan-source-unavailable"))
 			.toBe("The plan’s commit isn’t on GitHub. Ask chopin to push it again");
@@ -512,9 +511,9 @@ describe("first build", () => {
 		});
 
 		let starting = advanceFirstBuild(sent, { type: "start" });
-		let noAgent = advanceFirstBuild(starting, { type: "start-refused", agent: true });
-		expect(noAgent).toEqual({ stage: "failed", agent: true, message: undefined });
-		expect(firstBuildStep(snapshot(), noAgent)).toEqual({ view: "idle" });
+		let noMachine = advanceFirstBuild(starting, { type: "start-refused", noMachine: true });
+		expect(noMachine).toEqual({ stage: "failed", noMachine: true, message: undefined });
+		expect(firstBuildStep(snapshot(), noMachine)).toEqual({ view: "idle" });
 	});
 
 	it("waits through a blocker the draft raised, then redrafts and starts", () => {
@@ -992,24 +991,21 @@ describe("build status", () => {
 		expect(buildLabel(failed)).toBe("Build stopped");
 		expect(look(snapshot({ build: build("failed") }), { canEdit: false }))
 			.toMatchObject({ retry: false });
-		// Nothing ran, so a press that found no local agent never reads as stopped.
-		let noAgent = look(snapshot(), { state: { stage: "failed", agent: true } });
-		expect(noAgent).toEqual({
-			kind: "agent",
-			tip: "Your local agent isn’t connected. Open Build for the command that starts it.",
+		// A press that found no machine to take it says who can add one, and offers Retry.
+		let noMachine = look(snapshot(), { state: { stage: "failed", noMachine: true } });
+		expect(noMachine).toEqual({
+			kind: "stopped",
+			tip:
+				"No machine can take this. Ask whoever runs this Chopin server to add machines to its pool.",
 			retry: true,
 		});
-		expect(buildLabel(noAgent)).toBe("Agent offline");
-		expect(buildTabReady(snapshot(), noAgent)).toBe(true);
-		expect(retryAction(noAgent)).toBe("Retry");
-		expect(retryAction(failed)).toBe("Retry");
+		expect(buildTabReady(snapshot(), noMachine)).toBe(true);
 		// A Ctrl-C'd build still holds its tasks: only Return to planning, so no Retry to name.
 		let held = look(snapshot({
 			build: { ...build("stopped"), error: chopinWords("Stopped from the connector terminal.") },
 			lifecycle: { execution: { state: "active" }, history: [] },
 		}));
 		expect(held).toMatchObject({ kind: "stopped", retry: false });
-		expect(retryAction(held)).toBeUndefined();
 		let refused = look(snapshot(), { state: { stage: "failed", message: "Answer first." } });
 		expect(refused).toMatchObject({ kind: "stopped", tip: "Answer first." });
 	});
@@ -1030,7 +1026,6 @@ describe("build status", () => {
 			tip: `Provider rate limit reached (HTTP 429). Try again at ${clockTime(retryAt, now)}.`,
 			retry: false,
 		});
-		expect(retryAction(waiting)).toBeUndefined();
 		expect(look(limited, { now: retryAt })).toMatchObject({ kind: "stopped", retry: true });
 		// A living document's rebuild holds its Retry the same way.
 		let rebuilt = live({

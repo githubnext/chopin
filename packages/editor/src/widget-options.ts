@@ -76,7 +76,7 @@ export type GitHubReferenceStore = {
 export type ExploreResources = {
 	/** Start web research from `brief`; resolves with the request's id. */
 	research(brief: string, requestId: string): Promise<string>;
-	/** Build a spike on the viewer's paired machine; `id` becomes the investigation's id. */
+	/** Build a spike on the server's pool; `id` becomes the investigation's id. */
 	spike(brief: string, id: string): Promise<void>;
 	/** Why a spike cannot run now, or undefined when it can. */
 	spikeUnavailable(): string | undefined;

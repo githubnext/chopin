@@ -1,9 +1,8 @@
 import { expect, test } from "bun:test";
 
-import { afterRead, plannerLastSeen, plannerMachineName, presence } from "./machine-placement";
+import { afterRead, plannerLastSeen, plannerMachineName } from "./machine-placement";
 
 import type { MachinePlacement, OwnMachine } from "./machine-placement";
-import type { Machine } from "./machine-summary";
 
 const NOW = Date.UTC(2026, 9, 14, 12);
 
@@ -86,14 +85,6 @@ test("gives the time the person's machine a Planner dropped from was last seen, 
 	expect(plannerLastSeen(dropped([away]))).toBe(new Date(NOW - 3_600_000).toISOString());
 	expect(plannerLastSeen(dropped([machine()]))).toBeUndefined();
 	expect(plannerLastSeen(undefined)).toBeUndefined();
-});
-
-test("the placement is read again only when one of the person's machines changes state", () => {
-	let list = (connected: boolean) =>
-		[{ id: "M_box", connected, reauthorize: false }] as unknown as Machine[];
-	expect(presence(list(true))).toBe(presence(list(true)));
-	expect(presence(list(true))).not.toBe(presence(list(false)));
-	expect(presence(undefined)).toBeUndefined();
 });
 
 test("a read that repeats the held placement changes nothing the page draws, unless a socket word came between", () => {
