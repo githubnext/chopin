@@ -91,6 +91,7 @@ import { madeAt, poolLabels, poolLimits, sizeLabel } from "./pool-labels";
 import {
 	CLOSED as CLOSED_BREAKER,
 	leasable as breakerLeasable,
+	POOL_START_BREAKER_DOCUMENTS,
 	POOL_START_BREAKER_MISSES,
 	step as stepBreaker,
 	view as breakerView,
@@ -1187,9 +1188,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	let startStalledAt = new Map<string, number>();
 	/** What the server log says as the pool's start breaker changes. */
 	const BREAKER_WORDS: Record<StartBreakerChange, string> = {
-		opened:
-			`opened: ${POOL_START_BREAKER_MISSES} Planners in a row didn't start, each on a runner of `
-			+ "its own; no Planner takes a runner until it tries one again",
+		opened: `opened: Planners didn't start on ${POOL_START_BREAKER_MISSES} runners in a row, for `
+			+ `${POOL_START_BREAKER_DOCUMENTS} documents or more; no Planner takes a runner until it `
+			+ "tries one again",
 		reopened: "stays open: its try failed too, so it waits twice as long before the next",
 		rearmed:
 			"stays open: its try ended without starting or failing, so it waits again before the next",

@@ -4,6 +4,7 @@ import {
 	CLOSED,
 	leasable,
 	POOL_START_BREAKER_BACKOFF_MS,
+	POOL_START_BREAKER_DOCUMENTS,
 	POOL_START_BREAKER_MAX_BACKOFF_MS,
 	POOL_START_BREAKER_MISSES,
 	POOL_START_BREAKER_TRY_MS,
@@ -32,11 +33,12 @@ const miss = (document: string, machine: string): StartBreakerEvent => ({
 });
 
 describe("the pool's start breaker", () => {
-	test("opens on the third Planner in a row that fails, each for a document of its own on a runner of its own", () => {
+	test("opens on the third runner in a row a Planner fails to start on, once two documents have failed", () => {
 		let two = after([[0, miss("a", "m1")], [1, miss("b", "m2")]]);
 		expect(two.state.phase).toBe("closed");
 		expect(leasable(two.state, "c")).toBe(true);
-		let three = after([[2, miss("c", "m3")]], two.state);
+		// Two people's Planners are enough: the third runner may be either's.
+		let three = after([[2, miss("a", "m3")]], two.state);
 		expect(three.changes).toEqual(["opened"]);
 		expect(three.state).toEqual({
 			phase: "open",
@@ -47,15 +49,15 @@ describe("the pool's start breaker", () => {
 		expect(leasable(three.state, "d")).toBe(false);
 	});
 
-	test("counts one document missing on several runners once, and one runner once", () => {
-		let state = after([
-			[0, miss("a", "m1")],
-			[1, miss("a", "m2")],
-			[2, miss("a", "m3")],
-			[3, miss("b", "m4")],
-		]).state;
-		expect(state.phase).toBe("closed");
-		expect(after([[4, miss("c", "m5")]], state).changes).toEqual(["opened"]);
+	test("never opens for one document alone, however many runners it fails on, nor for documents on fewer runners", () => {
+		let alone = after(Array.from({ length: 20 }, (_, index) => [index, miss("a", `m${index}`)]));
+		expect(alone.changes).toEqual([]);
+		expect(alone.state.phase).toBe("closed");
+		// A second document's miss opens it then: it fails on the pool too.
+		expect(after([[20, miss("b", "m20")]], alone.state).changes).toEqual(["opened"]);
+		let shared = after([[0, miss("a", "m1")], [1, miss("b", "m1")], [2, miss("c", "m2")]]);
+		expect(shared.state.phase).toBe("closed");
+		expect(after([[3, miss("a", "m3")]], shared.state).changes).toEqual(["opened"]);
 	});
 
 	test("starts the count again once a Planner attaches anywhere", () => {
@@ -157,6 +159,9 @@ describe("the pool's start breaker", () => {
 			documents: ["a"],
 			machines: ["m0", "m1", "m2"],
 		});
+		// And no more documents than open it, on one runner.
+		let one = after(["a", "b", "c", "d"].map((document, index) => [index, miss(document, "m0")]));
+		expect(one.state).toEqual({ phase: "closed", documents: ["a", "b"], machines: ["m0"] });
 	});
 
 	test("never stays wedged, and lets at most one Planner try at once, over any run of events", () => {
@@ -187,7 +192,7 @@ describe("the pool's start breaker", () => {
 			let event = events[[0, 0, 0, 2, 2, 3, 3, 4, 1, 5][random(10)]!]!;
 			state = step(state, event, now).state;
 			if (state.phase === "closed") {
-				expect(state.documents.length).toBeLessThanOrEqual(POOL_START_BREAKER_MISSES);
+				expect(state.documents.length).toBeLessThanOrEqual(POOL_START_BREAKER_DOCUMENTS);
 				expect(state.machines.length).toBeLessThanOrEqual(POOL_START_BREAKER_MISSES);
 				continue;
 			}
