@@ -20,6 +20,7 @@ import {
 } from "../testing/agent-link";
 import { connectAgent } from "@chopin/agent-link/client";
 import * as Chat from "./service";
+import { holdsMachineMay } from "../testing/machine-may";
 
 import type { Server } from "bun";
 import type { AgentHandlers, TurnContext } from "@chopin/agent-link/client";
@@ -66,6 +67,7 @@ async function startProcess(
 		? { ...linked.auth, sessions: options.sessions }
 		: linked.auth) as typeof linked.auth;
 	let attachments = new PlannerAttachments(auth, 60_000, {
+		machineMay: holdsMachineMay(auth.storage),
 		store: {
 			put: hold =>
 				options.failHoldWrites?.()

@@ -44,6 +44,7 @@ import { answerTurns, plannerToActOn } from "../questions/answer-turns";
 import * as Questions from "../questions/service";
 import * as Store from "../questions/store";
 import { member } from "../questions/text-response.test-fixtures";
+import { holdsMachineMay, storedMachineMay } from "../testing/machine-may";
 
 import type { Server } from "bun";
 import type { Chat as Wire } from "@chopin/protocol";
@@ -249,7 +250,9 @@ test("a message sent in the hand-over window before the machine resumes is refus
 	let member = await attach(server.url, channel.id, scriptedPlanner().handlers);
 	cleanups.push(() => member.detach());
 	let rows = server.attachments.freeze(GRACE_MS);
-	let next = new PlannerAttachments(context.auth as never, GRACE_MS);
+	let next = new PlannerAttachments(context.auth as never, GRACE_MS, {
+		machineMay: holdsMachineMay(context.auth.storage),
+	});
 	cleanups.push(() => next.close());
 	await next.restore(rows.map(row => ({ ...row, fencing: 1 })));
 	context.plannerNotAttached = async () =>
@@ -2877,6 +2880,7 @@ test("keeps host tools working through a delegated machine-token rotation before
 		machines,
 		sessions,
 		storage,
+		machineMay: storedMachineMay(storage.machines),
 		github: auth.github,
 		config: auth.config,
 		clock: () => new Date(),

@@ -26,6 +26,7 @@ import {
 	MANAGED_ROLE_MARK,
 	PostgresMachineStoreServer,
 } from "./server";
+import { storedMachineMay } from "../testing/machine-may";
 
 import type { AddressInfo } from "node:net";
 import type { StorageOpenContext } from "@bastani/atomic/storage";
@@ -684,6 +685,7 @@ if (!database) {
 			let ended = new Set<string>();
 			let stores = new RepositoryStores({
 				storage,
+				machineMay: storedMachineMay(storage.machines),
 				server,
 				key: new Uint8Array(32).fill(9),
 				clock: () => new Date(Date.now() + shift),

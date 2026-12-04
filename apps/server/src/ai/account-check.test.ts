@@ -9,6 +9,7 @@ import { testLease } from "../storage/contract-support";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { AI_ACCOUNT_UNCHECKED, aiAccountRefusal, NO_AI_ACCOUNT } from "./account-check";
 import { AiCredentials } from "./credentials";
+import { storedMachineMay } from "../testing/machine-may";
 
 let errors: ReturnType<typeof spyOn<typeof console, "error">>;
 beforeEach(() => {
@@ -28,6 +29,7 @@ async function accounts() {
 	};
 	let credentials = new AiCredentials({
 		storage,
+		machineMay: storedMachineMay(storage.machines),
 		key: new Uint8Array(32).fill(5),
 		origin: "https://chopin.test",
 		clock: () => now,

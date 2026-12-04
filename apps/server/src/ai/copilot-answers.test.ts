@@ -4,6 +4,7 @@ import { testLease } from "../storage/contract-support";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { CopilotTokenRefused, CopilotUnavailable } from "./copilot";
 import { AiCredentials } from "./credentials";
+import { storedMachineMay } from "../testing/machine-may";
 
 import type { CopilotToken } from "./copilot";
 
@@ -44,6 +45,7 @@ async function world() {
 	let start = () =>
 		new AiCredentials({
 			storage,
+			machineMay: storedMachineMay(storage.machines),
 			key: new Uint8Array(32).fill(5),
 			origin: "https://chopin.test",
 			clock: () => now,

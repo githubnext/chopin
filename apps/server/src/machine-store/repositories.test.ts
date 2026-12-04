@@ -12,6 +12,7 @@ import {
 	SPARE_LOGINS,
 	STALE_LOGIN_MS,
 } from "./repositories";
+import { storedMachineMay } from "../testing/machine-may";
 
 import type { RepositoryLoginSlot, StoredMachine, StoredRepositoryLogin } from "../storage/model";
 
@@ -33,6 +34,7 @@ async function setup() {
 	let unknown = new Set<string>();
 	let stores = new RepositoryStores({
 		storage,
+		machineMay: storedMachineMay(storage.machines),
 		server,
 		key: KEY,
 		clock: () => now,
@@ -170,6 +172,7 @@ describe("repository database logins", () => {
 		advance(REPOSITORY_LOGIN_MS.planner + MINUTE);
 		let restarted = new RepositoryStores({
 			storage,
+			machineMay: storedMachineMay(storage.machines),
 			server,
 			key: KEY,
 			clock: now,
@@ -313,6 +316,7 @@ describe("repository database logins", () => {
 		let held = await stores.open(planner);
 		let other = new RepositoryStores({
 			storage,
+			machineMay: storedMachineMay(storage.machines),
 			server,
 			key: KEY,
 			clock: now,
@@ -349,6 +353,7 @@ describe("repository database logins", () => {
 		// role again on the server.
 		let other = new RepositoryStores({
 			storage,
+			machineMay: storedMachineMay(storage.machines),
 			server,
 			key: KEY,
 			clock: now,
@@ -379,6 +384,7 @@ describe("repository database logins", () => {
 		// Another Chopin process, as around a restart.
 		let other = new RepositoryStores({
 			storage,
+			machineMay: storedMachineMay(storage.machines),
 			server,
 			key: KEY,
 			clock: now,
@@ -530,6 +536,7 @@ describe("repository database logins", () => {
 		let document = launch(laptop.id, "repo-a", { kind: "planner" as const, documentId: "doc-1" });
 		let other = new RepositoryStores({
 			storage,
+			machineMay: storedMachineMay(storage.machines),
 			server,
 			key: KEY,
 			clock: now,

@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { Sessions } from "../auth/session";
 import { PlannerAttachments } from "../harness/remote/attachments";
 import { contractId as id, openedStorage } from "./contract-support";
+import { holdsMachineMay } from "../testing/machine-may";
 
 import type { AttachmentAuth } from "../harness/remote/attachments";
 import type { AgentLink } from "../harness/remote/link";
@@ -78,7 +79,9 @@ export function plannerAttachmentContract(name: string, factory: StorageFactory)
 		test("an attachment owns the document, refuses another login, and survives its own reattach", async () => {
 			let storage = await openedStorage(factory);
 			let f = await attachable(storage);
-			let attachments = new PlannerAttachments(f.auth, 60_000);
+			let attachments = new PlannerAttachments(f.auth, 60_000, {
+				machineMay: holdsMachineMay(f.auth.storage),
+			});
 			try {
 				let granted = await attachments.attach(f.request(f.member), link());
 				expect(granted.ok).toBe(true);
@@ -112,7 +115,9 @@ export function plannerAttachmentContract(name: string, factory: StorageFactory)
 		test("the grace period's end clears only the ownership the attachment still holds", async () => {
 			let storage = await openedStorage(factory);
 			let f = await attachable(storage);
-			let attachments = new PlannerAttachments(f.auth, 30);
+			let attachments = new PlannerAttachments(f.auth, 30, {
+				machineMay: holdsMachineMay(f.auth.storage),
+			});
 			try {
 				let first = await attachments.attach(f.request(f.member), link());
 				let generation = (await f.owner())!.generation;
@@ -147,7 +152,9 @@ export function plannerAttachmentContract(name: string, factory: StorageFactory)
 		test("startup clears an attachment's ownership and a new process starts unattached", async () => {
 			let storage = await openedStorage(factory);
 			let f = await attachable(storage);
-			let attachments = new PlannerAttachments(f.auth, 60_000);
+			let attachments = new PlannerAttachments(f.auth, 60_000, {
+				machineMay: holdsMachineMay(f.auth.storage),
+			});
 			try {
 				await attachments.attach(f.request(f.member), link());
 				let generation = (await f.owner())!.generation;
@@ -156,7 +163,9 @@ export function plannerAttachmentContract(name: string, factory: StorageFactory)
 				expect(await f.owner()).toMatchObject({ ownerSessionId: undefined, generation });
 
 				let sessions = new Sessions(storage, false);
-				let restarted = new PlannerAttachments({ ...f.auth, sessions }, 60_000);
+				let restarted = new PlannerAttachments({ ...f.auth, sessions }, 60_000, {
+					machineMay: holdsMachineMay(f.auth.storage),
+				});
 				try {
 					expect(restarted.attached(f.channelId)).toBe(false);
 					expect(await restarted.attach(f.request(f.member), link())).toMatchObject({
@@ -179,7 +188,9 @@ export function plannerAttachmentContract(name: string, factory: StorageFactory)
 		test("an owner sign-in storage already sees expired releases the attachment as sign-in-required", async () => {
 			let storage = await openedStorage(factory);
 			let f = await attachable(storage);
-			let attachments = new PlannerAttachments(f.auth, 60_000);
+			let attachments = new PlannerAttachments(f.auth, 60_000, {
+				machineMay: holdsMachineMay(f.auth.storage),
+			});
 			try {
 				let attached = revocable();
 				expect((await attachments.attach(f.request(f.member), attached.link)).ok).toBe(true);
@@ -219,7 +230,9 @@ export function plannerAttachmentContract(name: string, factory: StorageFactory)
 					return snapshot;
 				},
 			};
-			let attachments = new PlannerAttachments({ ...f.auth, storage: { channels } }, 60_000);
+			let attachments = new PlannerAttachments({ ...f.auth, storage: { channels } }, 60_000, {
+				machineMay: holdsMachineMay({}),
+			});
 			try {
 				let first = await attachments.attach(f.request(f.member), link());
 				if (first.ok) first.detach();

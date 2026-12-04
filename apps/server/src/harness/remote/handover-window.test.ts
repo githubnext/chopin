@@ -15,6 +15,7 @@ import {
 import { createHumanInput, rejoinInput } from "../atomic/human-input";
 import { createRemoteAdapter } from "./adapter";
 import { PlannerAttachments } from "./attachments";
+import { holdsMachineMay } from "../../testing/machine-may";
 
 import type { DocumentRoom } from "../../agent/tools";
 import type { Lease, PlannerHeldSession, PlannerLinkHold } from "../../storage/model";
@@ -125,7 +126,7 @@ async function deploy(
 			beforeTakeover?: number;
 			frozen?: (rows: PlannerLinkHold[]) => Promise<void>;
 		} = {},
-		takeover: { failWrites?: boolean; options?: PlannerAttachmentOptions } = {},
+		takeover: { failWrites?: boolean; options?: Partial<PlannerAttachmentOptions> } = {},
 	) {
 		first.attachments.shutdown();
 		let rows = first.attachments.freeze(windowMs);
@@ -142,6 +143,7 @@ async function deploy(
 		let sessions = new Sessions(storage, false, auth.clock, { persistence: LINK_PERSISTENCE });
 		let secondAuth = { ...auth, sessions } as typeof auth;
 		let attachments = new PlannerAttachments(secondAuth, 60_000, {
+			machineMay: holdsMachineMay(secondAuth.storage),
 			store: {
 				put: hold =>
 					takeover.failWrites
@@ -248,7 +250,9 @@ async function returns(
  * it rebuilds what storage still holds, and serves nothing until a test starts it.
  */
 async function afterCrash(d: Awaited<ReturnType<typeof deploy>>) {
-	let attachments = new PlannerAttachments({ ...d.auth }, 60_000, {});
+	let attachments = new PlannerAttachments({ ...d.auth }, 60_000, {
+		machineMay: holdsMachineMay(d.auth.storage),
+	});
 	cleanups.push(() => attachments.close());
 	await attachments.restore(await d.storage.plannerHolds.list());
 	return attachments;

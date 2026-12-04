@@ -13,6 +13,7 @@ import { aiProxy } from "./proxy";
 import { githubSignIn, registerAiRoutes } from "./routes";
 import { AiUsage } from "./usage";
 import { sentRequestsContract } from "./usage-contract";
+import { storedMachineMay } from "../testing/machine-may";
 
 import type { AiProviderGrant } from "@chopin/protocol/ai-credentials";
 import type { AiUsageSummary } from "@chopin/protocol/ai-usage";
@@ -129,6 +130,7 @@ async function setup(
 	let held = lease;
 	let credentials = new AiCredentials({
 		storage,
+		machineMay: storedMachineMay(storage.machines),
 		key: config.encryptionKey,
 		origin: ORIGIN,
 		clock,

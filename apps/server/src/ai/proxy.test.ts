@@ -19,6 +19,7 @@ import { CATALOG_OWNER } from "./launches";
 import { AiCredentialError, AiCredentials, launchSteps } from "./credentials";
 import { aiProxy, aiTransport } from "./proxy";
 import { githubSignIn, registerAiRoutes } from "./routes";
+import { storedMachineMay } from "../testing/machine-may";
 
 import type {
 	AiCredentialList,
@@ -196,6 +197,7 @@ async function setup() {
 	});
 	let credentials = new RunnerCredentials({
 		storage,
+		machineMay: storedMachineMay(storage.machines),
 		key: config.encryptionKey,
 		origin: ORIGIN,
 		clock,
@@ -1040,6 +1042,7 @@ describe("GitHub Copilot access through a GitHub sign-in", () => {
 		let restarted = () =>
 			new RunnerCredentials({
 				storage: world.storage,
+				machineMay: storedMachineMay(world.storage.machines),
 				key: new Uint8Array(32).fill(5),
 				origin: ORIGIN,
 				clock: world.now,
@@ -1478,6 +1481,7 @@ describe("the AI credential proxy", () => {
 		expect(await status()).toBe(200);
 		let successor = new AiCredentials({
 			storage: world.storage,
+			machineMay: storedMachineMay(world.storage.machines),
 			key: new Uint8Array(32).fill(9),
 			origin: ORIGIN,
 			clock: world.now,
@@ -1889,6 +1893,7 @@ describe("keys Chopin knows won't work", () => {
 		let deployment = (fill: number) =>
 			new RunnerCredentials({
 				storage: world.storage,
+				machineMay: storedMachineMay(world.storage.machines),
 				key: new Uint8Array(32).fill(fill),
 				origin: ORIGIN,
 				clock: world.now,
@@ -2362,6 +2367,7 @@ describe("which providers a launch is given while they change", () => {
 		};
 		let credentials = new RunnerCredentials({
 			storage: world.storage,
+			machineMay: storedMachineMay(world.storage.machines),
 			key: new Uint8Array(32).fill(5),
 			origin: ORIGIN,
 			clock: world.now,
@@ -2628,6 +2634,7 @@ describe("a Copilot answer another check gets while a launch is prepared", () =>
 				: undefined;
 		let credentials = new RunnerCredentials({
 			storage: world.storage,
+			machineMay: storedMachineMay(world.storage.machines),
 			key: new Uint8Array(32).fill(5),
 			origin: ORIGIN,
 			clock: world.now,
@@ -2861,6 +2868,7 @@ describe("GitHub Copilot through the proxy", () => {
 		let sent: string[] = [];
 		let credentials = new RunnerCredentials({
 			storage: world.storage,
+			machineMay: storedMachineMay(world.storage.machines),
 			key: new Uint8Array(32).fill(5),
 			origin: ORIGIN,
 			clock: world.now,
@@ -3011,6 +3019,7 @@ describe("Copilot tokens that expire", () => {
 		let sent: string[] = [];
 		let credentials = new RunnerCredentials({
 			storage: world.storage,
+			machineMay: storedMachineMay(world.storage.machines),
 			key: new Uint8Array(32).fill(5),
 			origin: ORIGIN,
 			clock: world.now,
@@ -3978,6 +3987,7 @@ describe("a request pending while its server hands the database over", () => {
 		lease.hold(held);
 		let former = new RunnerCredentials({
 			storage: seenByAnotherProcess(world.storage),
+			machineMay: storedMachineMay(world.storage.machines),
 			key: new Uint8Array(32).fill(5),
 			origin: ORIGIN,
 			clock: world.now,
@@ -4107,6 +4117,7 @@ describe("cutoffs on either side of a hand-over", () => {
 			lease.hold(held);
 			let credentials = new RunnerCredentials({
 				storage,
+				machineMay: storedMachineMay(storage.machines),
 				key: new Uint8Array(32).fill(5),
 				origin: ORIGIN,
 				clock: world.now,

@@ -10,6 +10,7 @@ import { testLease } from "../storage/contract-support";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { AiCredentials } from "./credentials";
 import { handOut } from "./launches";
+import { storedMachineMay } from "../testing/machine-may";
 
 import type { AiProvider } from "@chopin/protocol/ai-credentials";
 import type { AiCredentialsOptions } from "./credentials";
@@ -46,6 +47,7 @@ async function world() {
 	let upstream = provider();
 	let options = (key = DEPLOYMENT_KEY): AiCredentialsOptions => ({
 		storage,
+		machineMay: storedMachineMay(storage.machines),
 		lease: () => lease,
 		key,
 		origin: "https://chopin.test",

@@ -12,6 +12,7 @@ import { MemoryStorage } from "../storage/memory/adapter";
 import { AiCredentials } from "./credentials";
 import { aiProxy, claudeSignInBody } from "./proxy";
 import { githubSignIn, registerAiRoutes } from "./routes";
+import { storedMachineMay } from "../testing/machine-may";
 
 import type {
 	AiCredentialSummary,
@@ -157,6 +158,7 @@ async function setup() {
 	let keyChecks = fake(() => Response.json({ data: [] }));
 	let credentialOptions: ConstructorParameters<typeof AiCredentials>[0] = {
 		storage,
+		machineMay: storedMachineMay(storage.machines),
 		key: config.encryptionKey,
 		origin: ORIGIN,
 		clock,

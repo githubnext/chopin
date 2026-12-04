@@ -52,6 +52,7 @@ import { MachinePlanners } from "../harness/remote/machine-planners";
 import { launchIssuers, registerIssuers } from "../machine-issuers";
 import { repositoryStoreName } from "../machine-store/names";
 import { RepositoryStores } from "../machine-store/repositories";
+import { storedMachineMay } from "../testing/machine-may";
 
 function text(value: { result: { content: Array<{ text: string }> } }) {
 	return JSON.parse(value.result.content[0].text);
@@ -2366,6 +2367,7 @@ test("everything a machine's replaced token was handed ends with it, issuer by i
 		machines: auth.machines,
 		sessions,
 		storage,
+		machineMay: storedMachineMay(storage.machines),
 		github: auth.github,
 		config,
 		clock: () => new Date(Date.now() + clock.offset),
@@ -2557,6 +2559,7 @@ test("every connector route writes or hands back what a machine's token asks for
 		machines: auth.machines,
 		sessions,
 		storage,
+		machineMay: storedMachineMay(storage.machines),
 		github: auth.github,
 		config,
 	});
@@ -5166,6 +5169,7 @@ async function repositoryStoreSetup() {
 	let server = new FakeMachineStoreServer();
 	let repositoryStores = new RepositoryStores({
 		storage,
+		machineMay: storedMachineMay(storage.machines),
 		server,
 		key: new Uint8Array(32).fill(6),
 		clock: () => new Date(),

@@ -10,9 +10,11 @@ export type HeldMachine = {
 };
 
 /**
- * Whether a machine may hold credentials for `userId`'s launch of `documentId` now: none for an
- * unknown machine; a person's machine as its own checks decide; a pool machine only while it is
- * leased as that launch's runner (`runnerKey`), and never once it is spent, revoked or unleased.
+ * Storage's side of whether a machine may hold credentials for `userId`'s launch of `documentId`:
+ * none for an unknown machine; a person's machine as its own checks decide; a pool machine only
+ * while storage has it leased as that launch's runner (`runnerKey`), and not spent, revoked or
+ * unleased. Storage hears of a spend last, after its credentials are revoked, so this is never the
+ * whole decision for a pool machine: the runner state machine's `holds` is asked too.
  */
 export function runnerHoldsOf(
 	machine: HeldMachine | undefined,

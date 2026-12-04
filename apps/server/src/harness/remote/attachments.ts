@@ -25,7 +25,6 @@ import { GitHubError } from "../../github/client";
 import { forgetHandedTurn, HandedTurn, handedTurn, registerHandedTurn } from "./handed-turns";
 import { AgentLink, type RejoinHost } from "./link";
 import { attachLink } from "./registry";
-import { storedMachineMay } from "../../experiments/machine-may";
 
 import type { Session } from "@chopin/protocol";
 import type { Admission } from "../../auth/admission";
@@ -117,9 +116,8 @@ export type PlannerAttachmentOptions = {
 	/**
 	 * The one gate every credential a machine is handed, and every use of a live one, passes
 	 * (`MachineMay`): a hold rebuilt on a machine that may no longer hold its Planner is stale.
-	 * Without it, storage alone decides (`storedMachineMay`).
 	 */
-	machineMay?: MachineMay;
+	machineMay: MachineMay;
 };
 
 /** What a document's members are told about its Planner: only the holder's login and state. */
@@ -263,7 +261,7 @@ export class PlannerAttachments {
 	 * (`AgentLink.unsaved`), until a link attaches for it again. Forgotten with a restart.
 	 */
 	#unsaved = new Set<string>();
-	constructor(auth: AttachmentAuth, graceMs: number, options: PlannerAttachmentOptions = {}) {
+	constructor(auth: AttachmentAuth, graceMs: number, options: PlannerAttachmentOptions) {
 		this.#auth = auth;
 		this.#graceMs = graceMs;
 		this.#options = options;
@@ -659,17 +657,17 @@ export class PlannerAttachments {
 		let now = this.#auth.clock();
 		for (let row of rows) {
 			let channel = await this.#auth.storage.channels.get(row.channelId);
-			let machines = this.#auth.storage.machines;
-			let may = machines && (this.#options.machineMay ?? storedMachineMay(machines));
-			let machine = row.machineId !== undefined && machines
-				? await machines.get(row.machineId)
-				: undefined;
 			let agent = row.ownerSessionId !== undefined
 				? (await this.#auth.storage.channels.readAgent(row.channelId, now))?.agent
 				: undefined;
 			let stale = !channel || channel.archivedAt
-				|| (row.machineId !== undefined && may
-					&& (!machine || !await may(machine, "planner-link", row.channelId, row.userId)))
+				|| (row.machineId !== undefined
+					&& !await this.#options.machineMay(
+						row.machineId,
+						"planner-link",
+						row.channelId,
+						row.userId,
+					))
 				|| (row.ownerSessionId !== undefined
 					&& (agent?.ownerSessionId !== row.ownerSessionId || agent.generation !== row.generation));
 			let hold: Hold = {

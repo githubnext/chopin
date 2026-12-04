@@ -4,6 +4,7 @@ import { Sessions } from "../../auth/session";
 import { PlannerAttachments } from "../../harness/remote/attachments";
 import { contractId } from "../contract-support";
 import { PostgresStorage } from "./adapter";
+import { holdsMachineMay } from "../../testing/machine-may";
 
 import type { PlannerAttachment, PlannerAttachmentOptions } from "../../harness/remote/attachments";
 
@@ -90,6 +91,7 @@ if (url) {
 					} as never,
 					60_000,
 					{
+						machineMay: holdsMachineMay(second),
 						missed: (id, cause) => {
 							if (id === channelId) missed.push(cause);
 						},
@@ -199,6 +201,7 @@ if (url) {
 						clock: () => new Date(),
 					} as never,
 					60_000,
+					{ machineMay: holdsMachineMay(second) },
 				);
 				try {
 					await attachments.restore(await second.plannerHolds.list());
@@ -268,7 +271,7 @@ if (url) {
 							clock: () => new Date(),
 						} as never,
 						60_000,
-						store ? { store } : {},
+						{ machineMay: holdsMachineMay(second), ...store ? { store } : {} },
 					);
 				let rebuilt = attach({
 					put: hold => second.plannerHolds.put(leaseB, hold),

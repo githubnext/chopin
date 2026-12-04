@@ -16,6 +16,7 @@ import { MachinePlanners } from "../harness/remote/machine-planners";
 import { CONNECTOR_PROTOCOLS, registerExperimentRoutes } from "../experiments/routes";
 import { MICROVMS } from "./microvms";
 import { testLease } from "../storage/contract-support";
+import { storedMachineMay } from "./machine-may";
 import type { GitHubApp } from "../github/app";
 import type { PlannerTurnId, TurnStart } from "../harness/remote/link";
 
@@ -118,6 +119,7 @@ export async function poolServer(opts: {
 			machines,
 			sessions,
 			storage,
+			machineMay: storedMachineMay(storage.machines),
 			github: auth.github,
 			config: auth.config,
 		});

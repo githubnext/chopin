@@ -7,6 +7,7 @@ import { unavailable } from "../storage/errors";
 import { AiCredentials } from "./credentials";
 import { aiProxy } from "./proxy";
 import { AiUsage } from "./usage";
+import { storedMachineMay } from "../testing/machine-may";
 
 import type { AiModelUsage, AiUsageSummary } from "@chopin/protocol/ai-usage";
 import type { StorageFactory } from "../storage/contract-support";
@@ -34,6 +35,7 @@ async function launched(factory: StorageFactory) {
 	let held = lease;
 	let credentials = new AiCredentials({
 		storage,
+		machineMay: storedMachineMay(storage.machines),
 		key: new Uint8Array(32).fill(5),
 		origin: "https://chopin.test",
 		clock: now,

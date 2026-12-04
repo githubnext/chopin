@@ -27,6 +27,7 @@ import * as Store from "../../questions/store";
 import { agentLink } from "./endpoint";
 import { MachinePlanners } from "./machine-planners";
 import { PlannerAttachments } from "./attachments";
+import { holdsMachineMay, storedMachineMay } from "../../testing/machine-may";
 
 import type { RemotePlanner } from "./registry";
 
@@ -56,6 +57,7 @@ async function machineServer(options: { revalidateEveryMs?: number; local?: bool
 		machines,
 		sessions,
 		storage,
+		machineMay: storedMachineMay(storage.machines),
 		github: auth.github,
 		config: auth.config,
 		clock: () => new Date(Date.now() + time.offsetMs),
@@ -429,6 +431,7 @@ describe("a paired machine's Planner", () => {
 			machines,
 			sessions,
 			storage,
+			machineMay: storedMachineMay(storage.machines),
 			github: auth.github,
 			config: auth.config,
 		});
@@ -455,6 +458,7 @@ describe("a paired machine's Planner", () => {
 				machines,
 				sessions,
 				storage,
+				machineMay: storedMachineMay(storage.machines),
 				github: auth.github,
 				config: auth.config,
 			});
@@ -531,6 +535,7 @@ describe("a paired machine's Planner", () => {
 		let sessions = new Sessions(storage, false);
 		let restartedPlanners = planners(sessions);
 		let attachments = new PlannerAttachments({ ...auth, sessions } as never, 2_000, {
+			machineMay: holdsMachineMay(auth.storage),
 			store: {
 				put: hold => storage.plannerHolds.put(leaseB, hold),
 				delete: async id => void await storage.plannerHolds.delete(leaseB, id),
@@ -612,6 +617,7 @@ describe("a paired machine's Planner", () => {
 				machines,
 				sessions,
 				storage,
+				machineMay: storedMachineMay(storage.machines),
 				github: auth.github,
 				config: auth.config,
 				clock: () => new Date(Date.now() + time.offsetMs),
