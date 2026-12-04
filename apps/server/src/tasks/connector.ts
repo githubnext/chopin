@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { ClassifiedReason } from "@chopin/protocol/agent-failure";
 import { classifyIncoming } from "../incoming-reasons";
-import { APP_TOKEN_PROTOCOL, RESUME_PROTOCOL, serves } from "../experiments/connections";
+import { APP_TOKEN_PROTOCOL, isPool, RESUME_PROTOCOL, serves } from "../experiments/connections";
 import { POOL_CHOICE } from "@chopin/protocol/connector";
 import type { Connection, Connections, DurableRun, Grant } from "../experiments/connections";
 import { ExperimentError } from "@chopin/experiment";
@@ -209,11 +209,10 @@ export function implementationConnector(
 		retries?: number;
 		resumeMs?: number;
 		/**
-		 * Whether a connection may take `person`'s work on a document now: their own machine, a pool
-		 * machine, or someone else's whose owner can push and that runs guest launches. Without it,
-		 * only their own.
+		 * Whether a connection may take work on a document now: a pool machine that takes new work
+		 * and has what the document needs. Without it, any pool machine.
 		 */
-		mayTake?: (connection: Connection, person: string, documentId: string) => Promise<boolean>;
+		mayTake?: (connection: Connection, documentId: string) => Promise<boolean>;
 		/** The GitHub login of a person, for the agent to credit in the pull requests it opens. */
 		login?: (userId: string) => Promise<string | undefined>;
 		/** Their GitHub name and noreply email, once a launch token was issued for them. */
@@ -260,8 +259,7 @@ export function implementationConnector(
 		};
 	} = {},
 ) {
-	let mayTake = options.mayTake
-		?? (async (connection: Connection, person: string) => connection.owner === person);
+	let mayTake = options.mayTake ?? (async (connection: Connection) => isPool(connection));
 	/** When this process started; a build it never connected may still resume until the window ends. */
 	let started = Date.now();
 	let resumeMs = options.resumeMs ?? RESUME_MS;
@@ -447,7 +445,7 @@ export function implementationConnector(
 			let newest = build.machineId ? connections.newest(build.machineId) : undefined;
 			if (newest?.id === from) return;
 			let target = newest && newest.owner === runner(build) && serves(newest, build.repositoryId)
-					&& (build.machineOwner === undefined || await mayTake(newest, build.user, id))
+					&& (build.machineOwner === undefined || await mayTake(newest, id))
 				? newest
 				: undefined;
 			if (target) {
@@ -522,7 +520,7 @@ export function implementationConnector(
 			// another, never withdrawn, and ends only when no machine could take it now.
 			if (connected && build.state === "queued" && build.kind !== "rebuild") {
 				let held = connections.get(build.connectionId)!;
-				if (!await mayTake(held, build.user, id)) {
+				if (!await mayTake(held, id)) {
 					let refused = options.pool ? await options.pool.handBack(build, id) : WITHDRAWN;
 					connections.release(id, build.machineId);
 					bound.delete(id);
@@ -665,9 +663,9 @@ export function implementationConnector(
 					build.state !== "queued" || build.connectionId !== connection.id
 					|| runner(build) !== connection.owner
 				) continue;
-				// A teammate's machine is offered the build only while it may still take it.
+				// A pool machine is offered the build only while it may still take it.
 				if (
-					build.machineOwner !== undefined && !await mayTake(connection, build.user, documentId)
+					build.machineOwner !== undefined && !await mayTake(connection, documentId)
 				) {
 					continue;
 				}
@@ -1203,8 +1201,8 @@ export function implementationConnector(
 						await withdraw(plan, build);
 						fail("invalid-state", ARCHIVED);
 					}
-					// A teammate's machine claims only while it may still take the requester's work.
-					if (build.machineOwner !== undefined && !await mayTake(connection, build.user, plan.id)) {
+					// A pool machine claims only while it may still take the requester's work.
+					if (build.machineOwner !== undefined && !await mayTake(connection, plan.id)) {
 						refuse("build-forbidden", build);
 					}
 					// A prototype or investigation on the machine, even on its earlier connection, runs alone.

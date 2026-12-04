@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { Admission } from "../auth/admission";
 import { Machines } from "../auth/machines";
 import { Sessions } from "../auth/session";
-import { Connections } from "../experiments/connections";
+import { Connections, POOL_OWNER } from "../experiments/connections";
 import { GitHubError } from "../github/client";
 import { handler } from "../mcp";
 import * as edit from "../plan/edit";
@@ -15,10 +15,12 @@ import { implementationGraphs } from "../tasks/plan-graphs";
 import { createBuildStarter } from "../tasks/start-build";
 import { openPlan } from "../testing/plan";
 import { hosted } from "./hosted";
+import { POOL_CHOICE } from "@chopin/protocol/connector";
 import { INDEX_HEADING } from "../agent/orchestrate-index";
 import { reading } from "../document-reading.test-fixtures";
 
 import type { HostedAuth } from "../auth/routes";
+import type { Connection } from "../experiments/connections";
 import type {
 	GitHub,
 	GitHubTokenGrant,
@@ -167,22 +169,18 @@ describe("MCP orchestrate tool end-to-end", () => {
 		};
 
 		let connections = new Connections();
-		connections.open(
-			{
-				id: "M_alice",
-				owner: "U_alice",
-				login: "alice",
-				autoRun: false,
-				protocol: 8,
-			},
-			"Alice laptop",
-			[{
-				repositoryId: source.repositoryId,
-				repository: `${source.repositoryOwner}/${source.repositoryName}`,
-				branch: "main",
-				commit: HEAD,
-			}],
-		);
+		/** The pool's line, as `takers` gives it: builds wait there for a pool machine. */
+		let pool: Connection = {
+			id: POOL_CHOICE,
+			owner: POOL_OWNER,
+			login: "Chopin pool",
+			machineId: POOL_CHOICE,
+			label: "Chopin pool",
+			checkouts: [],
+			anyRepository: true,
+			expiresAt: Number.MAX_SAFE_INTEGER,
+			about: { guests: true },
+		};
 
 		let openDocPlan = async <T>(
 			id: string,
@@ -219,6 +217,14 @@ describe("MCP orchestrate tool end-to-end", () => {
 			withPlan: openDocPlan,
 			connections,
 			connector,
+			takers: async () => [pool],
+			// The App reads the repository's head.
+			sourceFor: async () => ({
+				repositoryId: source.repositoryId,
+				repository: `${source.repositoryOwner}/${source.repositoryName}`,
+				branch: "main",
+				commit: HEAD,
+			}),
 		});
 
 		let invocations: PlannerInvocation[] = [];

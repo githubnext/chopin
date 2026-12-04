@@ -18,6 +18,7 @@ import { SQL } from "bun";
 
 import { connectAgent } from "../packages/agent-link/src/client";
 import {
+	CONNECTOR_CAPABILITIES_HEADER,
 	CONNECTOR_PLANNER_COMMAND_HEADER,
 	CONNECTOR_PLATFORM_HEADER,
 	CONNECTOR_PROTOCOL_HEADER,
@@ -42,7 +43,8 @@ import { startHoldingProxy } from "./holding-proxy";
 import { expectPlannerAttached, strip } from "./planner-status";
 import { RELEASE } from "./release";
 import { authenticate, content, expect, ready, roomPath, status, test } from "./room";
-import { connectAi } from "./pool";
+import { GITHUB_APP_ENV } from "./github-app";
+import { connectAi, operatorPage, POOL_OPERATOR } from "./pool";
 import { e2eDatabaseName, e2ePort } from "./ports";
 import { HOST, ROOT } from "./servers";
 
@@ -179,7 +181,7 @@ async function migrate(database: string): Promise<void> {
 }
 
 /** Starts one slot's server; the fake GitHub and model answer for the real ones, as in every server here. */
-function slotServer(slot: Slot, database: string): Running {
+function slotServer(slot: Slot, database: string, extra: Record<string, string> = {}): Running {
 	let child = spawn(process.execPath, [
 		"--preload",
 		"./e2e/github.ts",
@@ -191,7 +193,13 @@ function slotServer(slot: Slot, database: string): Running {
 	], {
 		cwd: ROOT,
 		detached: true,
-		env: { ...process.env, ...ENV, PORT: String(SLOT_PORTS[slot]), DATABASE_URL: database },
+		env: {
+			...process.env,
+			...ENV,
+			PORT: String(SLOT_PORTS[slot]),
+			DATABASE_URL: database,
+			...extra,
+		},
 		stdio: ["ignore", "pipe", "pipe"],
 	});
 	let log = { text: "" };
@@ -430,7 +438,6 @@ async function watch(page: Page): Promise<void> {
 			// chopin's row to this person alone, for a message it could not take.
 			let note = document.querySelector("[data-quiet-note] .quiet-note-text")?.textContent?.trim();
 			if (note) say(`chopin note ${note}`);
-			if (document.querySelector("[data-agent-offline]")) say("build says the agent is offline");
 		}, 25);
 	});
 }
@@ -567,15 +574,17 @@ const sending = (page: Page) => chat(page).locator("[data-chat-delivery]");
 async function overlap(
 	page: Page,
 	source = "# Hand-over\n\nSteady text.\n\nA second paragraph.\n\nWords follow:\n",
+	/** More of both servers' environment, such as a pool's. */
+	extra: Record<string, string> = {},
 ) {
 	let database = await freshDatabase();
 	await migrate(database);
-	let a = slotServer("a", database);
+	let a = slotServer("a", database, extra);
 	await until("server A to be ready", async () => {
 		if (a.child.exitCode !== null) throw new Error(`A exited: ${a.log.text.slice(-800)}`);
 		return await ready_("a");
 	});
-	let b = slotServer("b", database);
+	let b = slotServer("b", database, extra);
 	await until("server B to wait in standby", async () => {
 		if (b.child.exitCode !== null) throw new Error(`B exited: ${b.log.text.slice(-800)}`);
 		return (await live("b")) === "standby";
@@ -593,7 +602,7 @@ async function overlap(
 	return { database, room, page, a, b } satisfies World;
 }
 
-/** The document is the signed-in person's own, so its Planner runs on their machine. */
+/** The document is the signed-in person's own, so its Planner runs for them. */
 async function createdBy(database: string, room: string, handle: string): Promise<void> {
 	let sql = new SQL(database);
 	try {
@@ -616,16 +625,17 @@ type Machine = {
 	disconnect(): Promise<unknown>;
 };
 
-/** Pair a machine with a Planner command for the person signed in on `page`, and connect it. */
+/**
+ * A pool machine with a Planner command, paired with a key the pool's operator mints for it, and
+ * connected as a pool VM's connector does.
+ */
 async function pair(page: Page, label: string): Promise<Machine> {
-	let back = page.url();
-	await page.goto(`${ORIGIN}/auth/github/connector?key`);
-	await expect(page).toHaveURL(/\/machines\?server$/);
-	let minted = await (await page.request.post(`${ORIGIN}/api/connector/pairing-keys`, {
-		data: {},
+	let operator = await operatorPage(page.context().browser()!, ORIGIN);
+	let minted = await (await operator.request.post(`${ORIGIN}/api/pool/pairing-keys`, {
+		data: { label },
 		headers: { origin: ORIGIN },
 	})).json() as { key: string };
-	let checkout = { repository: "octo-org/score", commit: "a".repeat(40), label };
+	await operator.context().close();
 	let post = (path: string, body: unknown, extra: Record<string, string> = {}) =>
 		fetch(new URL(path, ORIGIN), {
 			method: "POST",
@@ -633,18 +643,17 @@ async function pair(page: Page, label: string): Promise<Machine> {
 				"content-type": "application/json",
 				[CONNECTOR_PROTOCOL_HEADER]: String(CONNECTOR_PROTOCOL),
 				...MICROVMS,
+				[CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8",
 				[CONNECTOR_VERSION_HEADER]: RELEASE,
 				...extra,
 			},
 			body: JSON.stringify(body),
 		});
-	let paired = await (await post("/api/connector/pairings", {
-		...checkout,
-		key: minted.key,
-	})).json() as { token: string };
+	let paired = await (await post("/api/connector/pairings", { pool: true, key: minted.key, label }))
+		.json() as { token: string };
 	let token = "";
 	let open = async () => {
-		let opened = await post("/api/connector/connections", checkout, {
+		let opened = await post("/api/connector/connections", { label, checkouts: [] }, {
 			[CONNECTOR_PLATFORM_HEADER]: "linux x64",
 			[CONNECTOR_PLANNER_COMMAND_HEADER]: "1",
 			authorization: `Bearer ${paired.token}`,
@@ -653,7 +662,6 @@ async function pair(page: Page, label: string): Promise<Machine> {
 		token = ((await opened.json()) as { token: string }).token;
 	};
 	await open();
-	await page.goto(back);
 	return {
 		post,
 		credential: async document => {
@@ -706,8 +714,9 @@ async function backend(
 		resumeAfter?: Promise<unknown>;
 		steers?: boolean;
 		/**
-		 * Whether it runs each turn on its person's own AI launch (it offers `ai-credentials`), and
-		 * reports the models it offers (`CATALOG`) as it attaches and again once it has resumed.
+		 * Whether it runs each turn on its own person's AI launch, as a pool machine's Planner must
+		 * (it offers `ai-credentials` and `turn-launches`), and reports the models it offers
+		 * (`CATALOG`) as it attaches and again once it has resumed.
 		 */
 		launches?: boolean;
 	} = {},
@@ -1036,9 +1045,9 @@ async function mcp(body: unknown, session?: string): Promise<Response> {
 const modelPill = (page: Page) => page.locator(".composer-model-pill");
 
 /**
- * A document of the signed-in person, whose Planner runs on their paired machine and is attached,
- * each turn on their own AI account: one they connected, whose models their composer lists while
- * what the Planner offers isn't known.
+ * A document of the signed-in person, whose Planner runs on a pool machine and is attached, each
+ * turn on their own AI account: one they connected, whose models their composer lists while what
+ * the Planner offers isn't known.
  */
 async function arrange(
 	page: Page,
@@ -1050,10 +1059,14 @@ async function arrange(
 		steers?: boolean;
 	} = {},
 ) {
-	let world = await overlap(page, options.source);
+	let world = await overlap(page, options.source, {
+		...GITHUB_APP_ENV,
+		CHOPIN_OPERATORS: POOL_OPERATOR,
+	});
 	let { room } = world;
 	await options.seed?.(room);
 	await authenticate(page, HANDLE, ORIGIN);
+	// A pool machine runs each turn on its person's own AI accounts.
 	await connectAi(page, ORIGIN);
 	await page.goto(`${ORIGIN}${roomPath(room)}`);
 	await ready(page);
@@ -1061,12 +1074,11 @@ async function arrange(
 	let machine = await pair(page, MACHINE);
 	await page.reload();
 	await ready(page);
-	// The line places the Planner on the first machine that may take it as that machine polls: the
-	// person's own.
+	// The line places the Planner on the pool machine as it polls.
 	expect((await machine.poll([])).planners).toEqual([
 		{ id: room, url: expect.stringContaining(ORIGIN) },
 	]);
-	// While the machine is connected to, Chat draws nothing.
+	// Chat draws nothing while the machine is connected to.
 	await expect(strip(page)).toHaveCount(0);
 	let planner = await backend(await machine.credential(room), room, {
 		resumeAfter: options.resumeAfter,

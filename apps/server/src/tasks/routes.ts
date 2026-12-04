@@ -42,8 +42,8 @@ type Options = {
 	 * take it. Without it, their own live connections.
 	 */
 	takers?: (owner: string, repositoryId: string, documentId: string) => Promise<Connection[]>;
-	/** Whether a connection may take `person`'s work on a document now, as `takers` decides. */
-	mayTake?: (connection: Connection, person: string, documentId: string) => Promise<boolean>;
+	/** Whether a connection may take work on a document now, as `takers` decides. */
+	mayTake?: (connection: Connection, documentId: string) => Promise<boolean>;
 	/** The GitHub name and noreply email of a person a launch token was issued for, when known. */
 	identity?: (userId: string) => { name: string; email: string } | undefined;
 	/**
@@ -217,8 +217,6 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 		withPlan: options.withPlan,
 		connections: options.connections,
 		connector,
-		busy: options.busy,
-		machineLabel: async id => (await auth.storage.machines.get(id))?.label,
 		takers: options.takers,
 		sourceFor: options.sourceFor,
 		draftBuild: options.draftBuild,
@@ -288,11 +286,7 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 						plan.revision,
 						!!options.planStateChecking?.(id, plan.revision),
 					);
-					let live = liveSnapshot(
-						plan,
-						options.connections.list(channel.repositoryId),
-						session.user.id,
-					);
+					let live = liveSnapshot(plan, session.user.id);
 					let snapshot: ImplementationSnapshot = {
 						revision: plan.persistence.revision,
 						planRevision: plan.revision,
@@ -353,9 +347,6 @@ export function registerImplementationRoutes(router: Router, auth: HostedAuth, o
 				buildMachines[build.id] = {
 					label: machine.label,
 					...(pool ? { pool: true as const } : {}),
-					...(build.machineOwner !== undefined && !pool
-						? { owner: (await auth.storage.users.get(build.machineOwner))?.login }
-						: {}),
 					service: build.machineService === true,
 					// Only the starter learns whether their own machine is online.
 					...(build.user === session.user.id

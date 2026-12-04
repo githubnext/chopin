@@ -22,8 +22,6 @@ import { endedReason } from "./build-ending";
 import { drain, exclusive, persistExclusive, source } from "../plan/service";
 import { broadcast } from "../wire";
 import type { Plan } from "../plan/service";
-import { checkoutOf, serves } from "../experiments/connections";
-import type { Connection } from "../experiments/connections";
 import type { Lifecycle, LifecycleState, ProgressEvent } from "./lifecycle";
 import type { Graph, Run } from "./graphs";
 import type {
@@ -363,29 +361,6 @@ export async function queueBuild(plan: Plan, input: BuildInput): Promise<BuildRe
 	}
 }
 
-export type RebuildConnections = {
-	get: (id: string) => Connection | undefined;
-	list: (repositoryId: string, owner?: string) => Connection[];
-	/**
-	 * Give a connection the document's build, asked for by `user`: it holds a slot on its machine or
-	 * waits for one. A rebuild is new, never one that `existed`.
-	 */
-	take: (
-		connectionId: string,
-		documentId: string,
-		at: number,
-		existed: false,
-		user: string,
-	) => unknown;
-	/** Whether a connection's machine has a slot for another build. */
-	room: (connectionId: string) => boolean;
-	holding: (connectionId: string, documentId: string) => boolean;
-	/** The live connection a machine's connector polls on now. */
-	newest?: (machineId: string) => Connection | undefined;
-	/** Whether the connection takes `person`'s rebuild now: theirs, and not draining. */
-	allows?: (connection: Connection, person: string) => boolean;
-};
-
 export type RebuildResult =
 	| { kind: "queued"; build: BuildRequest }
 	| { kind: "busy" }
@@ -407,45 +382,22 @@ export function stoppedForRevision(plan: Plan, revision = plan.revision): boolea
 }
 
 /**
- * Queue a rebuild of a built document's edits onto its pull requests.
- *
- * Under LIVE_BUILD the live build's user keeps ownership; its original connection is preferred,
- * and another of the same user's connections for this repository stands in once that one has gone.
- * A person who presses Build instead (`by`) builds the edits on their own connection; a rebuild,
- * pushed onto the pull requests its builder's connection opened, never leaves its owner's
- * machines. Automatic work takes only a machine with a slot free; a pressed rebuild prefers one, and
- * otherwise waits for a slot on the first machine that may take it.
+ * Queue a rebuild of a built document's edits onto its pull requests, as a person who presses
+ * Build asks (`by`, else the live build's user): it waits in the pool's line, as a build does, and
+ * starts from the first build's checkout, or from the plan's files the Planner pushed since. Nothing
+ * Chopin starts by itself runs on the pool: an `automatic` one is never queued.
  */
-/** The checkout a connection says it has of a repository, else `fallback`. */
-function checkoutFor(
-	connection: Connection,
-	repositoryId: string,
-	fallback: BuildRequest["checkout"],
-): BuildRequest["checkout"] {
-	let source = checkoutOf(connection, repositoryId);
-	if (!source) return structuredClone(fallback);
-	return {
-		repository: source.repository,
-		commit: source.commit,
-		...(source.branch ? { branch: source.branch } : {}),
-	};
-}
-
 export async function queueRebuild(
 	plan: Plan,
-	connections: RebuildConnections,
 	options: {
-		/** An automatic rebuild runs only on a connection whose owner opted in when pairing it. */
 		automatic?: boolean;
-		/** Who pressed Build; a pressed rebuild runs on the agent of the machine they chose. */
 		by?: string;
 	} = {},
 ): Promise<RebuildResult> {
 	await drain(plan);
 	return exclusive(plan, async () => {
 		let live = plan.live;
-		if (!live) return { kind: "unavailable" };
-		if (options.automatic && stoppedForRevision(plan)) return { kind: "unavailable" };
+		if (!live || options.automatic) return { kind: "unavailable" };
 		if (buildActive(plan)) return { kind: "busy" };
 		if (source(plan) === live.baseSource) return { kind: "unchanged" };
 		{
@@ -454,28 +406,7 @@ export async function queueRebuild(
 		}
 		let owner = options.by ?? live.user;
 		let original = plan.builds.find(build => build.id === live.buildId);
-		// A rebuild runs only on its person's own machines, as anything Chopin starts by itself must.
-		let usable = (connection: Connection | undefined): connection is Connection =>
-			!!connection && connection.owner === owner
-			&& (connections.allows?.(connection, owner) ?? true)
-			&& serves(connection, live.repositoryId)
-			&& (!options.automatic || connection.autoRun === true);
-		let free = (connection: Connection) =>
-			connections.room(connection.id) || connections.holding(connection.id, plan.id);
-		// The connection each machine's connector polls on now, which is the one that claims work.
-		let current = (connection: Connection | undefined) => {
-			let newest = connection && connections.newest?.(connection.machineId);
-			return newest && serves(newest, live.repositoryId) ? newest : connection;
-		};
-		// The machine the first build ran on first, whichever of its connections is live now.
-		let first = original?.machineId && connections.newest?.(original.machineId);
-		let order = [
-			original && connections.get(original.connectionId),
-			first && serves(first, live.repositoryId) ? first : undefined,
-			...connections.list(live.repositoryId, owner),
-		].map(current).filter(usable);
-		let connection = order.find(free) ?? (options.automatic ? undefined : order[0]);
-		if (!original || !connection) return { kind: "unavailable" };
+		if (!original) return { kind: "unavailable" };
 		// The history keeps at most 100 builds. Rebuilds that already ended give way, oldest first, so
 		// a long-lived document never stops rebuilding; the first build and active ones stay.
 		let history = plan.builds;
@@ -502,17 +433,11 @@ export async function queueRebuild(
 			id: crypto.randomUUID(),
 			kind: "rebuild",
 			user: owner,
-			...(connection.owner !== owner ? { machineOwner: connection.owner } : {}),
-			connectionId: connection.id,
-			machineId: connection.machineId,
-			...(connection.about?.service ? { machineService: true } : {}),
+			machineOwner: POOL_OWNER,
+			connectionId: POOL_CHOICE,
 			repositoryId: live.repositoryId,
-			// A machine without a checkout of the repository rebuilds from the first build's, and so
-			// does a teammate's rebuild there, which never starts from its owner's own checkout.
 			checkout: newer
 				? { repository: original.checkout.repository, branch: newer.branch, commit: newer.commit }
-				: connection.owner === owner
-				? checkoutFor(connection, live.repositoryId, original.checkout)
 				: structuredClone(original.checkout),
 			...(newer ? { planSource: newer } : {}),
 			planRevision: plan.revision,
@@ -536,7 +461,6 @@ export async function queueRebuild(
 			Object.assign(plan, previous);
 			throw error;
 		}
-		connections.take(connection.id, plan.id, Date.parse(build.createdAt), false, owner);
 		announceImplementation(plan);
 		return { kind: "queued", build: structuredClone(build) };
 	});
@@ -1266,8 +1190,7 @@ function changeCount(plan: Plan, base: string, current: string): number {
 /** What the browser needs to show whether a living document matches its pull requests. */
 export function liveSnapshot(
 	plan: Plan,
-	connections: Connection[],
-	/** Only the builder sees their checkout, connection and whether their agent is online. */
+	/** Only the builder sees their checkout and connection. */
 	viewer: string,
 ): LiveSnapshot | undefined {
 	let live = plan.live;
@@ -1305,14 +1228,7 @@ export function liveSnapshot(
 		...(rebuild ? { rebuild } : {}),
 		outOfSync: current !== baseSource,
 		changes: current === baseSource ? 0 : changeCount(plan, baseSource, current),
-		...(builder
-			? {
-				checkout: structuredClone(checkout),
-				builderConnected: connections.some(connection =>
-					connection.owner === live.user && serves(connection, live.repositoryId)
-				),
-			}
-			: {}),
+		...(builder ? { checkout: structuredClone(checkout) } : {}),
 	};
 }
 

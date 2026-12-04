@@ -32,13 +32,7 @@ import {
 } from "../../experiments/routes";
 import { runnerKey } from "../../experiments/runner-key";
 import { Router } from "../../http/router";
-import {
-	linkAuth,
-	linkServer,
-	machineToken,
-	rawLink,
-	upgradeRequest,
-} from "../../testing/agent-link";
+import { linkAuth, linkServer, rawLink, upgradeRequest } from "../../testing/agent-link";
 import { createHumanInput } from "../atomic/human-input";
 import { hostInputRoom } from "../../testing/decisions";
 import {
@@ -82,13 +76,13 @@ afterEach(async () => {
 	for (let cleanup of cleanups.splice(0).toReversed()) await cleanup();
 });
 
-/**
- * A HARNESS=remote server whose accounts pair machines that connect checkouts of octo-org/score,
- * choose them for the linked document, and run its Planner on them over the agent connection.
- */
 /** What a turn on a closing runner is refused with, in these tests. */
 const RUNNER_HELD = "This document's runner closes; its next turn starts on a fresh one.";
 
+/**
+ * A HARNESS=remote server whose pool machines run a linked document's Planner over the agent
+ * connection.
+ */
 async function dispatchServer(
 	/**
 	 * `planners: false` is a server that runs no Planner on machines, as with AGENT=off; `ai` one that
@@ -243,8 +237,8 @@ async function dispatchServer(
 	start();
 	/** Builds a test put in the line, by id, as the sweep reads them. */
 	let builds = new Map<string, { state: "queued"; connectionId: string }>();
-	// As main.ts wires them: a login that ends releases what it holds, and a teammate's Planner held
-	// through a login delegated from a requester's sign-in ends with their last one.
+	// As main.ts wires them: a login that ends releases what it holds, and a Planner held through a
+	// login delegated from a requester's sign-in ends with their last one.
 	linked.revocations.add(id => server.attachments.sessionRevoked(id));
 	linked.revocations.add(id => planners.signInEnded(id));
 	/** The server process ends and another starts: every machine connects again, as its connector does. */
@@ -277,46 +271,29 @@ async function dispatchServer(
 		);
 		return response!;
 	}
-	/** Pair a machine for `login` and connect its checkout, as `chopin connect` does. */
+	/**
+	 * A pool machine an operator paired, owned by nobody, connected as a pool VM's connector does:
+	 * with no checkout, saying its OS and size.
+	 */
 	async function machine(
-		login: string,
-		userId: string,
 		label: string,
 		connector: {
 			plannerCommand?: boolean;
-			/** Connect with no checkout, as a connector does where it clones what it needs. */
-			bare?: boolean;
 			/** The chopin release it says it runs. */
 			version?: string;
 			/** What else it says on every request, such as its host's size. */
 			headers?: Record<string, string>;
-			/** A pool machine an operator paired, which `login` and `userId` don't own. */
-			pool?: boolean;
 		} = {},
 	) {
-		let { machine, token } = connector.pool
-			? await machines.pairPool(label)
-			: await machines.pair({
-				userId,
-				label,
-				repositories: [],
-				autoRun: false,
-				grant: {
-					accessToken: machineToken(login),
-					accessExpiresIn: 28_800,
-					refreshToken: `${login}-${label}-refresh`,
-					refreshExpiresIn: 15_897_600,
-				},
-			});
+		let { machine, token } = await machines.pairPool(label);
 		/** `chopin connect` on the machine: a connection of its own, as after a restart. */
 		async function connect() {
 			let opened = await send("/api/connector/connections", {
 				bearer: token,
-				body: connector.bare
-					? { label: "score", checkouts: [] }
-					: { repository: "octo-org/score", commit: "a".repeat(40), label: "score" },
+				body: { label: "score", checkouts: [] },
 				headers: {
 					...CONNECTOR,
+					[CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8",
 					[CONNECTOR_VERSION_HEADER]: connector.version ?? "dev",
 					...(connector.plannerCommand ?? true ? { [CONNECTOR_PLANNER_COMMAND_HEADER]: "1" } : {}),
 					...connector.headers,
@@ -425,11 +402,6 @@ async function dispatchServer(
 	/** Where the document's work runs, as `login` reads it: read-only. */
 	let choice = async (login: string) =>
 		(await send(`/api/documents/${channel.id}/machine`, { login })).json();
-	/** `GET /api/connector/machines` as a signed-in person: their own machines. */
-	let listing = async (login: string) =>
-		(await (await send("/api/connector/machines", { login })).json()).machines as Array<
-			Record<string, unknown>
-		>;
 	/** Someone opens the document in Chopin; closing it starts its idle time. */
 	let visit = async (id = channel.id) => {
 		open.add(id);
@@ -463,7 +435,6 @@ async function dispatchServer(
 		send,
 		machine,
 		choice,
-		listing,
 		visit,
 		url,
 	};
@@ -524,8 +495,11 @@ function failing(document: string, attempts: number, reason = "unsafe-checkout: 
 describe("a Planner whose sessions run on people's AI accounts in Chopin", () => {
 	it("is said so to its machine, in each Planner credential and in the versions a connector reads first, only where Chopin hands them launches", async () => {
 		for (let ai of [true, false]) {
-			let { machine, send, channel } = await dispatchServer({ ai });
-			let laptop = await machine("member", "U_member", "laptop");
+			let { machine, send, channel, visit } = await dispatchServer({ ai });
+			let laptop = await machine("laptop");
+			// Someone uses the document, and the pool machine leases itself to it as it polls.
+			await visit();
+			await laptop.poll([]);
 			let issued = await send("/api/connector/planner", {
 				bearer: laptop.token,
 				headers: CONNECTOR,
@@ -542,20 +516,22 @@ describe("a Planner whose sessions run on people's AI accounts in Chopin", () =>
 describe("a Planner backend that keeps failing to start", () => {
 	it("is told to the document's people from the second launch in a row, and goes once the Planner attaches", async () => {
 		let { machine, visit, runtime, channel, server } = await dispatchServer();
-		let laptop = await machine("member", "U_member", "laptop");
+		let laptop = await machine("laptop");
 		await visit();
 		await laptop.poll([]);
 		expect(await runtime.plannerStarting(channel.id)).toEqual({
-			login: "member",
+			login: "Chopin pool",
 			machineId: laptop.id,
+			pool: true,
 		});
 
 		// One launch that exited is a transient failure: the document still just says starting, and
 		// counts the launch it waits on, the second.
 		expect((await laptop.report(failing(channel.id, 1))).status).toBe(200);
 		expect(await runtime.plannerStarting(channel.id)).toEqual({
-			login: "member",
+			login: "Chopin pool",
 			machineId: laptop.id,
+			pool: true,
 			attempt: 2,
 		});
 
@@ -566,8 +542,9 @@ describe("a Planner backend that keeps failing to start", () => {
 		expect(await (await laptop.report(failing(channel.id, 2, printed))).json())
 			.toEqual({ recorded: true });
 		expect(await runtime.plannerStarting(channel.id)).toEqual({
-			login: "member",
+			login: "Chopin pool",
 			machineId: laptop.id,
+			pool: true,
 			attempt: 3,
 			failure: {
 				attempts: 2,
@@ -588,15 +565,16 @@ describe("a Planner backend that keeps failing to start", () => {
 			await Bun.sleep(50);
 		}
 		expect(await runtime.plannerStarting(channel.id)).toEqual({
-			login: "member",
+			login: "Chopin pool",
 			machineId: laptop.id,
+			pool: true,
 		});
 	});
 
 	it("goes when the connector says its backend stays up, or the machine stops being asked for the document", async () => {
 		let { machine, visit, runtime, channel } = await dispatchServer();
 		let headers: Record<string, string> = {};
-		let laptop = await machine("member", "U_member", "laptop", { headers });
+		let laptop = await machine("laptop", { headers });
 		await visit();
 		await laptop.poll([]);
 		await laptop.report(failing(channel.id, 3));
@@ -608,26 +586,27 @@ describe("a Planner backend that keeps failing to start", () => {
 
 		// A failure of the laptop does not follow the document to the desk, once the laptop drains.
 		await laptop.report(failing(channel.id, 2));
-		let desk = await machine("member", "U_member", "desk");
+		let desk = await machine("desk");
 		headers[CONNECTOR_DRAINING_HEADER] = "1";
 		expect(await laptop.poll([channel.id])).toMatchObject({ planners: [] });
 		await desk.poll([]);
 		expect(await runtime.plannerStarting(channel.id)).toEqual({
-			login: "member",
+			login: "Chopin pool",
 			machineId: desk.id,
+			pool: true,
 		});
 	});
 
 	it("is taken only from a machine Chopin asked to run the document's Planner, for its people to read", async () => {
 		let { machine, visit, runtime, channel, send } = await dispatchServer();
-		let laptop = await machine("member", "U_member", "laptop");
-		let desk = await machine("member", "U_member", "desk");
-		let rival = await machine("rival", "U_rival", "rival-box");
+		let laptop = await machine("laptop");
+		let desk = await machine("desk");
+		let box = await machine("build-box");
 		await visit();
 		await laptop.poll([]);
 
-		// Not asked: the line placed it on the laptop, so neither the desk nor rival's machine may.
-		for (let other of [desk, rival]) {
+		// Not asked: the line placed it on the laptop, so no other machine may.
+		for (let other of [desk, box]) {
 			let answer = await other.report(failing(channel.id, 4, "not for you"));
 			expect(answer.status).toBe(200);
 			expect(await answer.json()).toEqual({ recorded: false });
@@ -648,19 +627,21 @@ describe("a Planner backend that keeps failing to start", () => {
 		let { machine, visit, runtime, channel } = await dispatchServer();
 		// chopin 0.0.22 asks for a credential before each launch of its backend, as every release does,
 		// and has no way to report that the backend exited before it attached.
-		let laptop = await machine("member", "U_member", "laptop", { version: "0.0.22" });
+		let laptop = await machine("laptop", { version: "0.0.22" });
 		await visit();
 		await laptop.poll([]);
 		await laptop.credential();
 		expect(await runtime.plannerStarting(channel.id)).toEqual({
-			login: "member",
+			login: "Chopin pool",
 			machineId: laptop.id,
+			pool: true,
 		});
 		// The second credential means the first launch is over, and it never attached.
 		await laptop.credential();
 		expect(await runtime.plannerStarting(channel.id)).toEqual({
-			login: "member",
+			login: "Chopin pool",
 			machineId: laptop.id,
+			pool: true,
 			attempt: 2,
 		});
 		// The third: two launches in a row exited, as a connector that could say so would have told.
@@ -673,14 +654,13 @@ describe("a Planner backend that keeps failing to start", () => {
 		);
 		expect(Date.parse(starting.failure!.at)).toBeGreaterThan(0);
 		// The people of the document are told it as they are told a connector's own report.
-		expect(startingMessage(starting.login, starting.failure)).toStartWith(
-			"Can't connect to @member's machine: It started and stopped again before it connected.",
-		);
+		expect(startingMessage(starting.login, starting.failure, undefined, starting.pool))
+			.toStartWith("Can't start on the pool: It started and stopped again before it connected.");
 	});
 
 	it("never tells the document's people a line the backend printed, only its kind, whatever it echoes", async () => {
 		let { machine, visit, runtime, channel } = await dispatchServer();
-		let laptop = await machine("member", "U_member", "laptop");
+		let laptop = await machine("laptop");
 		await visit();
 		await laptop.poll([]);
 		let warn = spyOn(console, "warn").mockImplementation(() => {});
@@ -710,7 +690,7 @@ describe("a Planner backend that keeps failing to start", () => {
 
 	it("is told from the machine's own launches without asking a current connector to update", async () => {
 		let { machine, visit, runtime, channel } = await dispatchServer();
-		let laptop = await machine("member", "U_member", "laptop", { version: "0.0.26" });
+		let laptop = await machine("laptop", { version: "0.0.26" });
 		await visit();
 		await laptop.poll([]);
 		for (let launch = 0; launch < 3; launch++) await laptop.credential();
@@ -730,7 +710,7 @@ describe("a Planner backend that keeps failing to start", () => {
 
 	it("goes once the Planner attaches, and a launch that attached is not counted against the next", async () => {
 		let { machine, visit, runtime, channel, server } = await dispatchServer();
-		let laptop = await machine("member", "U_member", "laptop", { version: "0.0.22" });
+		let laptop = await machine("laptop", { version: "0.0.22" });
 		await visit();
 		await laptop.poll([]);
 		await laptop.credential();
@@ -747,19 +727,21 @@ describe("a Planner backend that keeps failing to start", () => {
 			await Bun.sleep(50);
 		}
 		expect(await runtime.plannerStarting(channel.id)).toEqual({
-			login: "member",
+			login: "Chopin pool",
 			machineId: laptop.id,
+			pool: true,
 		});
 	});
 
 	it("says a machine that was asked and has not answered is not answering, once it has had its time", async () => {
 		let { machine, visit, runtime, channel, skew, announced } = await dispatchServer();
-		let old = await machine("member", "U_member", "old-box", { version: "0.0.22" });
+		let old = await machine("old-box", { version: "0.0.22" });
 		await visit();
 		await old.poll([]);
 		expect(await runtime.plannerStarting(channel.id)).toEqual({
-			login: "member",
+			login: "Chopin pool",
 			machineId: old.id,
+			pool: true,
 		});
 		// Within its time, it is only connecting, and a sweep says nothing new.
 		skew.ms += PLANNER_PATIENCE_MS - 1_000;
@@ -792,20 +774,21 @@ describe("a Planner backend that keeps failing to start", () => {
 	it("does not run its patience out for a machine that is not the one asked, or for one that attached", async () => {
 		let { machine, visit, runtime, channel, skew } = await dispatchServer();
 		let headers: Record<string, string> = {};
-		let laptop = await machine("member", "U_member", "laptop", { headers });
+		let laptop = await machine("laptop", { headers });
 		await visit();
 		await laptop.poll([]);
 		await runtime.plannerStarting(channel.id);
 		skew.ms += PLANNER_PATIENCE_MS + 1_000;
 		expect((await runtime.plannerStarting(channel.id))?.failure?.attempts).toBe(0);
 		// The laptop drains, so the document moves to the desk: it has not waited at all yet.
-		let desk = await machine("member", "U_member", "desk");
+		let desk = await machine("desk");
 		headers[CONNECTOR_DRAINING_HEADER] = "1";
 		await laptop.poll([channel.id]);
 		await desk.poll([]);
 		expect(await runtime.plannerStarting(channel.id)).toEqual({
-			login: "member",
+			login: "Chopin pool",
 			machineId: desk.id,
+			pool: true,
 		});
 	});
 
@@ -902,7 +885,7 @@ describe("a Planner backend that keeps failing to start", () => {
 
 	it("keeps what is told short and plain", async () => {
 		let { machine, visit, runtime, channel } = await dispatchServer();
-		let laptop = await machine("member", "U_member", "laptop");
+		let laptop = await machine("laptop");
 		await visit();
 		await laptop.poll([]);
 		await laptop.report(failing(channel.id, 2, `\u001b[31m${"x".repeat(1_500)}\u0007\r\nend`));
@@ -942,8 +925,8 @@ describe("a document's Planner on the machine the line placed it on", () => {
 	it("tells that machine to run it, and stops it there once the machine drains, for another", async () => {
 		let { machine, visit, choice, channel, server, url } = await dispatchServer();
 		let headers: Record<string, string> = {};
-		let laptop = await machine("member", "U_member", "laptop", { headers });
-		let desk = await machine("member", "U_member", "desk");
+		let laptop = await machine("laptop", { headers });
+		let desk = await machine("desk");
 		// Nobody uses the document: no machine runs its Planner.
 		expect(await laptop.poll([])).toEqual({ waiting: true });
 
@@ -952,8 +935,9 @@ describe("a document's Planner on the machine the line placed it on", () => {
 			kind: "planners",
 			planners: [{ id: channel.id, url }],
 		});
+		let onPool = { machine: null, label: "Chopin pool", pool: true };
 		expect((await choice("member")).planner)
-			.toEqual({ state: "starting", login: null, machine: laptop.id });
+			.toEqual({ state: "starting", login: "Chopin pool", ...onPool });
 		// Nothing changed for a connector already running it, or for the machine it isn't on.
 		expect(await laptop.poll([channel.id])).toEqual({ waiting: true });
 		expect(await desk.poll([])).toEqual({ waiting: true });
@@ -961,7 +945,7 @@ describe("a document's Planner on the machine the line placed it on", () => {
 		let first = await laptop.backend();
 		await first.next("attached");
 		expect((await choice("member")).planner)
-			.toEqual({ state: "attached", login: "member", machine: laptop.id });
+			.toEqual({ state: "attached", login: "member", ...onPool });
 
 		// The laptop drains: its idle Planner stops there, and the desk takes it from the line.
 		headers[CONNECTOR_DRAINING_HEADER] = "1";
@@ -976,7 +960,7 @@ describe("a document's Planner on the machine the line placed it on", () => {
 
 	it("tells a machine running a deleted document's Planner who deleted it, and then to forget its disk", async () => {
 		let { machine, visit, channel, server, storage, runtime, send, url } = await dispatchServer();
-		let laptop = await machine("member", "U_member", "laptop");
+		let laptop = await machine("laptop");
 		await visit();
 		expect(await laptop.poll([])).toEqual({
 			kind: "planners",
@@ -1014,7 +998,7 @@ describe("a document's Planner on the machine the line placed it on", () => {
 
 	it("tells the machine a renamed document's current address, once", async () => {
 		let { machine, visit, channel, storage } = await dispatchServer();
-		let laptop = await machine("member", "U_member", "laptop");
+		let laptop = await machine("laptop");
 		await visit();
 		let told = await laptop.poll([]);
 		expect(told.planners[0].url).toEndWith(`/${channel.slug}`);
@@ -1039,8 +1023,8 @@ describe("a document's Planner on the machine the line placed it on", () => {
 		let dispatch = await dispatchServer();
 		let { machine, visit, channel, url } = dispatch;
 		let headers: Record<string, string> = {};
-		let laptop = await machine("member", "U_member", "laptop", { headers });
-		let desk = await machine("member", "U_member", "desk");
+		let laptop = await machine("laptop", { headers });
+		let desk = await machine("desk");
 		await visit();
 		expect(await laptop.poll([])).toEqual({
 			kind: "planners",
@@ -1057,6 +1041,7 @@ describe("a document's Planner on the machine the line placed it on", () => {
 			kind: "planners",
 			planners: [],
 			stopped: { [channel.id]: "Chopin moved this document's Planner off laptop." },
+			yielded: [channel.id],
 		});
 		// Told once.
 		expect(await laptop.poll([], 50)).toEqual({ waiting: true });
@@ -1065,7 +1050,7 @@ describe("a document's Planner on the machine the line placed it on", () => {
 	it("keeps why a machine's Planner stopped for its new token when its old one was replaced as a poll answered", async () => {
 		let dispatch = await dispatchServer();
 		let { machine, visit, channel, storage, runtime, send, url } = dispatch;
-		let laptop = await machine("member", "U_member", "laptop");
+		let laptop = await machine("laptop");
 		await visit();
 		expect(await laptop.poll([])).toEqual({
 			kind: "planners",
@@ -1097,8 +1082,12 @@ describe("a document's Planner on the machine the line placed it on", () => {
 		// The connector registers again with the token it has now, and is told then.
 		let opened = await send("/api/connector/connections", {
 			bearer: issued.token,
-			body: { repository: "octo-org/score", commit: "a".repeat(40), label: "score" },
-			headers: { ...CONNECTOR, [CONNECTOR_PLANNER_COMMAND_HEADER]: "1" },
+			body: { label: "score", checkouts: [] },
+			headers: {
+				...CONNECTOR,
+				[CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8",
+				[CONNECTOR_PLANNER_COMMAND_HEADER]: "1",
+			},
 		});
 		expect(opened.status).toBe(200);
 		let response = await send("/connector/mcp", {
@@ -1111,7 +1100,11 @@ describe("a document's Planner on the machine the line placed it on", () => {
 				params: { name: "wait_for_work", arguments: { planners: [channel.id] } },
 			},
 		}, AbortSignal.timeout(300));
-		expect(JSON.parse((await response.json()).result.content[0].text)).toEqual({
+		// The limits of its size, which every answer to a pool machine carries, are set aside.
+		let { resources: _resources, ...answered } = JSON.parse(
+			(await response.json()).result.content[0].text,
+		);
+		expect(answered).toEqual({
 			kind: "planners",
 			planners: [],
 			stopped: {
@@ -1120,43 +1113,9 @@ describe("a document's Planner on the machine the line placed it on", () => {
 		});
 	});
 
-	it("never takes over a Planner another account holds", async () => {
-		let { machine, visit, choice, channel, server, url } = await dispatchServer();
-		let laptop = await machine("member", "U_member", "laptop");
-		let rivals = await machine("rival", "U_rival", "rival-box");
-		let held = await rivals.backend();
-		await held.next("attached");
-
-		await visit();
-		// Named by the machine it runs on, as anyone else's is.
-		expect((await choice("member")).planner).toEqual({
-			state: "held",
-			login: "rival",
-			machine: null,
-			label: "rival-box",
-			owner: "rival",
-		});
-		expect(await laptop.poll([])).toEqual({ waiting: true });
-		expect(server.attachments.holder(channel.id)).toBe("rival");
-
-		// Once the rival lets go and its grace period ends, the member's machine is asked.
-		held.send({ type: "detach" });
-		let answer;
-		for (let deadline = Date.now() + 4_000; Date.now() < deadline;) {
-			// Each change wakes the poll, which waits again while the rival still holds it.
-			answer = await laptop.poll([], 1_000);
-			if (answer.kind) break;
-		}
-		expect(answer).toEqual({
-			kind: "planners",
-			planners: [{ id: channel.id, url }],
-		});
-		expect((await choice("member")).planner.state).toBe("starting");
-	});
-
 	it("withdraws a machine's credential once it is no longer asked, so it never attaches later", async () => {
 		let { machine, visit, open, runtime, channel, server, url, skew } = await dispatchServer();
-		let laptop = await machine("member", "U_member", "laptop");
+		let laptop = await machine("laptop");
 		await visit();
 		expect(await laptop.poll([])).toEqual({
 			kind: "planners",
@@ -1173,8 +1132,8 @@ describe("a document's Planner on the machine the line placed it on", () => {
 		expect(server.attachments.attached(channel.id)).toBe(false);
 	});
 
-	it("asks one machine for the Planners of documents in several repositories", async () => {
-		let { machine, visit, channel, send, storage, url } = await dispatchServer();
+	it("asks a machine for the Planner of a document in any repository, and says which in its credential", async () => {
+		let { machine, visit, send, storage, url } = await dispatchServer();
 		let notes = await storage.channels.create({
 			id: crypto.randomUUID(),
 			repositoryId: "R_notes",
@@ -1184,15 +1143,9 @@ describe("a document's Planner on the machine the line placed it on", () => {
 			createdBy: "U_member",
 			now: new Date(),
 		});
-		// Connected with a checkout of octo-org/score only.
-		let laptop = await machine("member", "U_member", "laptop", { bare: true });
-		await visit();
+		let laptop = await machine("laptop");
 		await visit(notes.id);
-		let asked = await laptop.poll([]);
-		expect(asked.kind).toBe("planners");
-		expect(asked.planners.map((item: { id: string }) => item.id).sort())
-			.toEqual([channel.id, notes.id].sort());
-		expect(asked.planners).toContainEqual({ id: notes.id, url });
+		expect(await laptop.poll([])).toEqual({ kind: "planners", planners: [{ id: notes.id, url }] });
 		// Its credential says which repository's checkout the Planner runs in.
 		let issued = await send("/api/connector/planner", {
 			bearer: laptop.token,
@@ -1208,15 +1161,17 @@ describe("a document's Planner on the machine the line placed it on", () => {
 
 	it("never asks a machine without a Planner command", async () => {
 		let { machine, visit, choice } = await dispatchServer();
-		let plain = await machine("member", "U_member", "plain", { plannerCommand: false });
+		let plain = await machine("plain", { plannerCommand: false });
 		await visit();
 		expect(await plain.poll([])).toEqual({ waiting: true });
 		expect((await choice("member")).planner.state).not.toBe("starting");
 	});
 
 	it("says in each Planner credential when a writer last reset the Planner, so its disk from before goes", async () => {
-		let { machine, send, channel, storage } = await dispatchServer();
-		let laptop = await machine("member", "U_member", "laptop");
+		let { machine, send, channel, storage, visit } = await dispatchServer();
+		let laptop = await machine("laptop");
+		await visit();
+		await laptop.poll([]);
 		let asked = async () =>
 			(await send("/api/connector/planner", {
 				bearer: laptop.token,
@@ -1232,7 +1187,9 @@ describe("a document's Planner on the machine the line placed it on", () => {
 	it("issues no Planner credential to a connector that would run its backend outside a microVM", async () => {
 		let dispatch = await dispatchServer();
 		let { send, channel } = dispatch;
-		let laptop = await dispatch.machine("member", "U_member", "laptop");
+		let laptop = await dispatch.machine("laptop");
+		await dispatch.visit();
+		await laptop.poll([]);
 		let issue = spyOn(dispatch.planners, "issue");
 		let ask = (headers: Record<string, string>) =>
 			send("/api/connector/planner", {
@@ -1277,9 +1234,9 @@ describe("a document's Planner on the machine the line placed it on", () => {
 		expect(issue).toHaveBeenCalledTimes(2);
 	});
 
-	it("stops the Planner when its machine disconnects or is revoked, and gives it no credential once its owner can't push", async () => {
-		let { machine, visit, channel, server, send, auth } = await dispatchServer();
-		let laptop = await machine("member", "U_member", "laptop");
+	it("stops the Planner when its machine disconnects or an operator revokes it", async () => {
+		let { machine, visit, channel, server, send } = await dispatchServer({ operators: ["member"] });
+		let laptop = await machine("laptop");
 		await visit();
 		expect((await laptop.poll([])).planners).toHaveLength(1);
 		let link = await laptop.backend();
@@ -1288,42 +1245,24 @@ describe("a document's Planner on the machine the line placed it on", () => {
 		expect(await link.next("refused")).toMatchObject({ code: "access-revoked" });
 		expect(server.attachments.attached(channel.id)).toBe(false);
 
-		let desk = await machine("member", "U_member", "desk");
+		let desk = await machine("desk");
 		expect((await desk.poll([])).planners).toHaveLength(1);
 		link = await desk.backend();
 		await link.next("attached");
-		let revoked = await send(`/api/connector/machines/${desk.id}/revoke`, {
+		let revoked = await send(`/api/pool/machines/${desk.id}/revoke`, {
 			login: "member",
 			body: {},
 		});
 		expect(revoked.status).toBe(200);
 		expect(await link.next("refused")).toMatchObject({ code: "access-revoked" });
-
-		let tower = await machine("member", "U_member", "tower");
-		expect((await tower.poll([])).planners).toHaveLength(1);
-		let access = auth.github.repositoryAccess;
-		auth.github.repositoryAccess = async (token, owner, name) => {
-			let repository = await access(token, owner, name);
-			return repository && token.includes("-machine-")
-				? { ...repository, permissions: { ...repository.permissions, push: false } }
-				: repository;
-		};
-		// Its backend's next credential, which it asks for before it attaches or as one runs out.
-		let renewed = await send("/api/connector/planner", {
-			bearer: tower.token,
-			headers: CONNECTOR,
-			body: { document: channel.id },
-		});
-		expect(renewed.status).toBe(403);
-		expect(await renewed.json()).toEqual({ error: "repository-forbidden" });
 	});
 });
 
 describe("a document's Planner, placed by the line", () => {
 	it("runs on the first machine that takes it from the line, once someone uses the document", async () => {
 		let { machine, visit, choice, channel, runtime, url } = await dispatchServer();
-		let laptop = await machine("member", "U_member", "laptop");
-		let desk = await machine("member", "U_member", "desk");
+		let laptop = await machine("laptop");
+		let desk = await machine("desk");
 		// Nobody has opened it yet, so no machine runs its Planner.
 		expect(await desk.poll([])).toEqual({ waiting: true });
 		expect(await runtime.plannerStarting(channel.id)).toBeUndefined();
@@ -1331,24 +1270,26 @@ describe("a document's Planner, placed by the line", () => {
 		await visit();
 		expect(await desk.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
 		expect(await laptop.poll([])).toEqual({ waiting: true });
+		let onPool = { machine: null, label: "Chopin pool", pool: true };
 		expect((await choice("member")).planner)
-			.toEqual({ state: "starting", login: null, machine: desk.id });
+			.toEqual({ state: "starting", login: "Chopin pool", ...onPool });
 		expect(await runtime.plannerStarting(channel.id)).toEqual({
-			login: "member",
+			login: "Chopin pool",
 			machineId: desk.id,
+			pool: true,
 		});
 
 		let link = await desk.backend();
 		await link.next("attached");
 		expect((await choice("member")).planner)
-			.toEqual({ state: "attached", login: "member", machine: desk.id });
+			.toEqual({ state: "attached", login: "member", ...onPool });
 		expect(await runtime.plannerStarting(channel.id)).toBeUndefined();
 	});
 
 	it("after a restart, starts a Planner nowhere else until the machine that ran it keeps it or its copy has ended", async () => {
 		let { machine, visit, channel, url, restart, skew, storage } = await dispatchServer();
-		let laptop = await machine("member", "U_member", "laptop");
-		let desk = await machine("member", "U_member", "desk");
+		let laptop = await machine("laptop");
+		let desk = await machine("desk");
 		await visit();
 		expect(await laptop.poll([])).toEqual({
 			kind: "planners",
@@ -1385,34 +1326,10 @@ describe("a document's Planner, placed by the line", () => {
 		).toEqual([]);
 	});
 
-	it("keeps naming the machine whose backend holds the Planner, and listing it connected, while a new process has yet to hear from its connector", async () => {
-		let dispatch = await dispatchServer();
-		let { machine, visit, choice, channel, url, listing } = dispatch;
-		let desk = await machine("member", "U_member", "desk");
-		await visit();
-		expect(await desk.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
-		let first = await desk.backend();
-		await first.next("attached");
-
-		// A deploy: every connection is forgotten, and the connector has not asked again.
-		await dispatch.restart();
-		expect((await choice("member")).machines[0]).toMatchObject({ id: desk.id, connected: false });
-
-		// Its backend, with the credential it was given, is back first: the machine is running.
-		let second = await desk.backend();
-		await second.next("attached");
-		let after = await choice("member");
-		expect(after.planner).toEqual({ state: "attached", login: "member", machine: desk.id });
-		expect(after.machines[0]).toMatchObject({ id: desk.id, connected: true });
-		expect((await listing("member")).find(value => value.id === desk.id)).toMatchObject({
-			connected: true,
-		});
-	});
-
 	it("runs nowhere while no machine can run Planners", async () => {
 		let { machine, visit, choice, channel, runtime } = await dispatchServer();
-		let plain = await machine("member", "U_member", "plain", { plannerCommand: false });
-		let rivals = await machine("rival", "U_rival", "rival-box", { plannerCommand: false });
+		let plain = await machine("plain", { plannerCommand: false });
+		let rivals = await machine("rival-box", { plannerCommand: false });
 		await visit();
 		expect(await plain.poll([])).toEqual({ waiting: true });
 		expect(await rivals.poll([])).toEqual({ waiting: true });
@@ -1422,7 +1339,7 @@ describe("a document's Planner, placed by the line", () => {
 
 	it("keeps the Planner on its machine when another comes online, and moves it when that machine disconnects", async () => {
 		let { machine, visit, choice, channel, server, url } = await dispatchServer();
-		let laptop = await machine("member", "U_member", "laptop");
+		let laptop = await machine("laptop");
 		await visit();
 		expect(await laptop.poll([])).toEqual({
 			kind: "planners",
@@ -1432,8 +1349,8 @@ describe("a document's Planner, placed by the line", () => {
 		await first.next("attached");
 
 		// Other machines connect: the Planner stays where it is.
-		let desk = await machine("member", "U_member", "desk");
-		let tower = await machine("member", "U_member", "tower");
+		let desk = await machine("desk");
+		let tower = await machine("tower");
 		expect(await desk.poll([])).toEqual({ waiting: true });
 		expect(await tower.poll([])).toEqual({ waiting: true });
 		expect(await laptop.poll([channel.id])).toEqual({ waiting: true });
@@ -1450,46 +1367,20 @@ describe("a document's Planner, placed by the line", () => {
 		let second = await desk.backend();
 		await second.next("attached");
 		expect((await choice("member")).planner)
-			.toEqual({ state: "attached", login: "member", machine: desk.id });
+			.toEqual({
+				state: "attached",
+				login: "member",
+				machine: null,
+				label: "Chopin pool",
+				pool: true,
+			});
 	});
 
-	it("stops the Planner once nobody has used the document for a while", async () => {
-		let { machine, visit, channel, runtime, open, skew, url } = await dispatchServer();
-		let laptop = await machine("member", "U_member", "laptop");
-		await visit();
-		expect(await laptop.poll([])).toEqual({
-			kind: "planners",
-			planners: [{ id: channel.id, url }],
-		});
-		let link = await laptop.backend();
-		await link.next("attached");
-
-		// Open, it keeps its Planner however long it stays open.
-		skew.ms = PLANNER_IDLE_MS * 2;
-		await runtime.sweep();
-		expect(await laptop.poll([channel.id])).toEqual({ waiting: true });
-
-		// Closed, it keeps it a while longer, then the Planner stops.
-		open.delete(channel.id);
-		await runtime.sweep();
-		skew.ms += PLANNER_IDLE_MS - 1_000;
-		await runtime.sweep();
-		expect(await laptop.poll([channel.id])).toEqual({ waiting: true });
-		skew.ms += 2_000;
-		await runtime.sweep();
-		expect(await link.next("refused")).toMatchObject({ code: "access-revoked" });
-		expect(await laptop.poll([channel.id])).toEqual({
-			kind: "planners",
-			planners: [],
-			stopped: { [channel.id]: expect.stringContaining("Nobody has used this document") },
-		});
-	});
-
-	/** A Default machine Planner, attached and running a session, on a document nobody has open. */
+	/** A Planner on a pool machine, attached and running a session, on a document nobody has open. */
 	async function unwatched(resumable = false) {
 		let dispatch = await dispatchServer();
 		let { machine, visit, channel, server, runtime, open } = dispatch;
-		let laptop = await machine("member", "U_member", "laptop");
+		let laptop = await machine("laptop");
 		await visit();
 		await laptop.poll([]);
 		let link = await laptop.backend(resumable ? "resumable-sessions" : undefined);
@@ -1559,129 +1450,10 @@ describe("a document's Planner, placed by the line", () => {
 		expect(await link.next("refused")).toMatchObject({ code: "access-revoked" });
 	});
 
-	it("keeps a Planner whose machine went quiet, with its work, however long it stays away, and offers its document to no other machine", async () => {
-		let { link, room, laptop, idle, machine, channel, runtime, server, url, choice } =
-			await unwatched(true);
-		link.send({
-			type: "input-request",
-			request: "ship",
-			session: "planner-session",
-			input: { method: "confirm", title: "Ship?", message: "Now." },
-		});
-		await room.cards(1);
-		let desk = await machine("member", "U_member", "desk");
-		// The machine sleeps: its backend's link and its connector's connection both end.
-		link.socket.close();
-		await link.closed;
-		await laptop.disconnect();
-		await Bun.sleep(100);
-		expect(server.attachments.status(channel.id)).toEqual({
-			state: "disconnected",
-			login: "member",
-		});
-		// What the document's machine menu reads says the same, not that a Planner is starting.
-		expect((await choice("member")).planner)
-			.toEqual({ state: "disconnected", login: "member", machine: laptop.id });
-		// Hours past the idle period, with nobody viewing: nothing stops it, and no other machine
-		// of its owner is asked to take the document over.
-		for (let ms of [PLANNER_IDLE_MS + 60_000, PLANNER_IDLE_MS * 4, PLANNER_IDLE_MS * 40]) {
-			await runtime.sweep();
-			expect(await idle(ms)).toBe(false);
-			expect(await desk.poll([])).toEqual({ waiting: true });
-			expect(server.attachments.status(channel.id)).toEqual({
-				state: "disconnected",
-				login: "member",
-			});
-		}
-		// It wakes: its connector is asked for the document again, and its backend resumes.
-		await laptop.reconnect();
-		expect(await laptop.poll([])).toEqual({
-			kind: "planners",
-			planners: [{ id: channel.id, url }],
-		});
-		let back = await laptop.backend("resumable-sessions");
-		await back.next("attached");
-		back.send({ type: "resume", sessions: [{ session: "planner-session", requests: ["ship"] }] });
-		expect(await back.next("resumed")).toEqual({
-			type: "resumed",
-			sessions: [{ session: "planner-session", requests: ["ship"] }],
-		});
-	});
-
-	it("gives a quiet teammate's machine back its held Planner only while its owner can still push", async () => {
-		let dispatch = await dispatchServer();
-		let { machine, visit, channel, server, auth, skew } = dispatch;
-		let box = await machine("rival", "U_rival", "build-box");
-		await visit();
-		await box.poll([]);
-		let link = await box.backend("resumable-sessions");
-		await link.next("attached");
-		let room = await hostInputRoom();
-		cleanups.push(room.close);
-		let started = link.next("start").then(start => {
-			link.send({ type: "started", session: start.session });
-		});
-		let session = await server.links.at(-1)!.startSession("planner-session", {
-			channelId: channel.id,
-			isolated: false,
-			humanInput: report => createHumanInput(room.room, report),
-		});
-		cleanups.push(() => session.doDestroy?.());
-		await started;
-		link.send({
-			type: "input-request",
-			request: "ship",
-			session: "planner-session",
-			input: { method: "confirm", title: "Ship?", message: "Now." },
-		});
-		await room.cards(1);
-		// The machine goes quiet with member's work kept for it there.
-		link.socket.close();
-		await link.closed;
-		await box.disconnect();
-		await Bun.sleep(100);
-		expect(server.attachments.status(channel.id)).toMatchObject({ state: "disconnected" });
-		// Meanwhile its owner can no longer push to the repository, as GitHub says when next asked.
-		let github = auth.github;
-		let asked = github.repositoryAccess;
-		github.repositoryAccess = async (token, owner, name) =>
-			token.startsWith("rival-machine") ? undefined : asked(token, owner, name);
-		skew.ms += 11 * 60_000;
-		await box.reconnect();
-		expect(await box.poll([])).not.toMatchObject({ planners: [{ id: channel.id }] });
-		// Its copy there ends, and the next machine takes the Planner from the line.
-		let laptop = await machine("member", "U_member", "laptop");
-		expect(await laptop.poll([], 1_000)).toMatchObject({ planners: [{ id: channel.id }] });
-	});
-
-	it("does not stop an actively replying Planner when its machine's connector disconnects", async () => {
-		let { link, laptop, session, channel, server } = await unwatched(true);
-		let turn = session.doPromptTurn({
-			prompt: "outline the plan",
-			skills: [],
-			tools: [],
-			emit: () => {},
-		});
-		let { turn: id } = await link.next("turn");
-		await turn;
-		expect(server.attachments.waiting(channel.id)).toBe(false);
-		expect(server.attachments.busy(channel.id)).toBe(true);
-		expect(server.attachments.keeping(channel.id)).toBe(true);
-
-		// The connector drops while the Planner is actively replying with no open question yet.
-		await laptop.disconnect();
-		await Bun.sleep(100);
-		expect(server.attachments.attached(channel.id)).toBe(true);
-		expect(link.messages.some(message => message.type === "refused")).toBe(false);
-
-		link.send({ type: "turn-end", session: "planner-session", turn: id, status: "finished" });
-		await Bun.sleep(50);
-	});
-
 	it("includes a machine's restored/parked holds in plannerDocuments after a server restart even when inUse is empty", async () => {
 		let dispatch = await dispatchServer();
 		let { machine, visit, channel, url, restart } = dispatch;
-		let laptop = await machine("member", "U_member", "laptop");
+		let laptop = await machine("laptop");
 		await visit();
 		await laptop.poll([]);
 		let link = await laptop.backend("resumable-sessions");
@@ -1725,46 +1497,10 @@ describe("a document's Planner, placed by the line", () => {
 	});
 });
 
-describe("a teammate's machine, which runs anyone's work from the line", () => {
-	it("runs the Planner of a document whose creator has no machine, for its creator, never as its owner", async () => {
-		let { machine, visit, choice, channel, runtime, server, url } = await dispatchServer();
-		// The creator's own machine can't run Planners, so it doesn't count as theirs here.
-		let plain = await machine("member", "U_member", "plain", { plannerCommand: false });
-		let box = await machine("rival", "U_rival", "build-box");
-		await visit();
-		expect(await box.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
-		expect((await choice("member")).planner)
-			.toEqual({
-				state: "starting",
-				login: "rival",
-				machine: null,
-				label: "build-box",
-				owner: "rival",
-			});
-		expect(await runtime.plannerStarting(channel.id)).toEqual({
-			login: "rival",
-			machineId: box.id,
-		});
-
-		expect(await plain.poll([])).toEqual({ waiting: true });
-
-		let link = await box.backend();
-		await link.next("attached");
-		// A teammate's Planner on the machine is its requester's: the creator holds it, not rival.
-		expect(server.attachments.holder(channel.id)).toBe("member");
-		expect((await choice("member")).planner)
-			.toEqual({
-				state: "attached",
-				login: "member",
-				machine: null,
-				label: "build-box",
-				owner: "rival",
-			});
-	});
-
-	it("starts a teammate's Planner only while its requester is signed in to Chopin, as a guest launch", async () => {
+describe("a pool machine running a person's Planner", () => {
+	it("starts a Planner only while its requester is signed in to Chopin, as a guest launch", async () => {
 		let { machine, visit, channel, send, signOut } = await dispatchServer();
-		let box = await machine("rival", "U_rival", "build-box");
+		let box = await machine("build-box");
 		await visit();
 		expect(await box.poll([])).toMatchObject({ kind: "planners" });
 		let ask = () =>
@@ -1773,9 +1509,9 @@ describe("a teammate's machine, which runs anyone's work from the line", () => {
 				headers: CONNECTOR,
 				body: { document: channel.id },
 			});
-		// The connector runs it apart from everything of rival's.
+		// The connector runs it apart from everything else on the machine.
 		expect(await (await ask()).json()).toMatchObject({ guest: true });
-		// Without member's own sign-in there is nothing to hold it with, and rival's is never used.
+		// Without member's own sign-in there is nothing to hold it with.
 		await signOut("member");
 		let refused = await ask();
 		expect(refused.status).toBe(409);
@@ -1785,11 +1521,11 @@ describe("a teammate's machine, which runs anyone's work from the line", () => {
 		});
 	});
 
-	it("gives a teammate's Planner tokens for its requester while it runs there, and none once it is withdrawn", async () => {
+	it("gives a Planner tokens for its requester while it runs there, and none once it is withdrawn", async () => {
 		let { app, minted, revoked } = teamApp();
 		let { machine, visit, channel, send } = await dispatchServer({ app });
 		let headers: Record<string, string> = {};
-		let box = await machine("rival", "U_rival", "build-box", { headers });
+		let box = await machine("build-box", { headers });
 		await visit();
 		expect(await box.poll([])).toMatchObject({ kind: "planners" });
 		await box.credential();
@@ -1804,13 +1540,13 @@ describe("a teammate's machine, which runs anyone's work from the line", () => {
 			starter: { login: "member" },
 		});
 		// build-box drains: it no longer runs the idle Planner. A renewal racing its stop gets no
-		// token, and none of rival's in member's place.
+		// token.
 		headers[CONNECTOR_DRAINING_HEADER] = "1";
 		expect(await box.poll([channel.id])).toMatchObject({ planners: [] });
 		let renewed = await token();
 		expect(renewed.status).toBe(409);
 		expect(await renewed.json()).toMatchObject({ error: "run-unknown" });
-		// Nor does its connector get a credential for it as rival's own Planner meanwhile.
+		// Nor does its connector get a credential for it meanwhile.
 		let credential = await send("/api/connector/planner", {
 			bearer: box.token,
 			headers: CONNECTOR,
@@ -1825,64 +1561,10 @@ describe("a teammate's machine, which runs anyone's work from the line", () => {
 		}
 	});
 
-	it("withdraws a teammate's Planner at once when a token renewal finds its machine's owner can no longer push", async () => {
-		let { app } = teamApp();
-		let { machine, visit, channel, send, auth } = await dispatchServer({ app });
-		let box = await machine("rival", "U_rival", "build-box");
-		await visit();
-		expect(await box.poll([])).toMatchObject({ kind: "planners", planners: [{ id: channel.id }] });
-		await box.credential();
-		let token = () =>
-			send("/api/connector/github-token", {
-				bearer: box.token,
-				headers: CONNECTOR,
-				body: { repository: "octo-org/score", purpose: "planner", document: channel.id },
-			});
-		expect((await token()).status).toBe(200);
-		// rival loses push access; GitHub says so to the renewal, well within the time a pass is held.
-		let github = auth.github;
-		let asked = github.repository!.bind(github);
-		github.repository = async (token, owner, name) => {
-			let found = await asked(token, owner, name);
-			return token.startsWith("rival-machine") && found
-				? { ...found, permissions: { ...found.permissions, push: false } }
-				: found;
-		};
-		expect(await (await token()).json()).toMatchObject({ error: "repository-forbidden" });
-		// The machine's next poll no longer runs it.
-		expect(await box.poll([channel.id], 300)).toMatchObject({ kind: "planners", planners: [] });
-	});
-
-	it("withdraws a teammate's Planner at once when a credential renewal finds its machine's owner can no longer push", async () => {
-		let { app } = teamApp();
-		let { machine, visit, channel, send, auth } = await dispatchServer({ app });
-		let box = await machine("rival", "U_rival", "build-box");
-		await visit();
-		expect(await box.poll([])).toMatchObject({ kind: "planners", planners: [{ id: channel.id }] });
-		await box.credential();
-		// rival loses push access; GitHub says so to the renewal, well within the time a pass is held.
-		let github = auth.github;
-		let asked = github.repositoryAccess.bind(github);
-		github.repositoryAccess = async (token, owner, name) => {
-			let found = await asked(token, owner, name);
-			return token.startsWith("rival-machine") && found
-				? { ...found, permissions: { ...found.permissions, push: false } }
-				: found;
-		};
-		let renewed = await send("/api/connector/planner", {
-			bearer: box.token,
-			headers: CONNECTOR,
-			body: { document: channel.id },
-		});
-		expect(await renewed.json()).toMatchObject({ error: "repository-forbidden" });
-		// The machine's next poll no longer runs it.
-		expect(await box.poll([channel.id], 300)).toMatchObject({ kind: "planners", planners: [] });
-	});
-
-	it("gives no credential for a teammate's Planner withdrawn before its connector asked for one, rival's least of all", async () => {
+	it("gives no credential for a Planner withdrawn before its connector asked for one", async () => {
 		let { machine, visit, channel, send } = await dispatchServer();
 		let headers: Record<string, string> = {};
-		let box = await machine("rival", "U_rival", "build-box", { headers });
+		let box = await machine("build-box", { headers });
 		await visit();
 		expect(await box.poll([])).toMatchObject({ kind: "planners" });
 		// build-box drains before the connector's first credential request lands.
@@ -1897,9 +1579,9 @@ describe("a teammate's machine, which runs anyone's work from the line", () => {
 		expect(await asked.json()).toMatchObject({ error: "run-unknown" });
 	});
 
-	it("ends a teammate's Planner with its requester's last sign-in, rather than hold their token", async () => {
+	it("ends a Planner with its requester's last sign-in, rather than hold their token", async () => {
 		let { machine, visit, channel, server, signOut, storage, sessions } = await dispatchServer();
-		let box = await machine("rival", "U_rival", "build-box");
+		let box = await machine("build-box");
 		await visit();
 		expect(await box.poll([])).toMatchObject({ kind: "planners" });
 		let link = await box.backend();
@@ -1917,7 +1599,7 @@ describe("a teammate's machine, which runs anyone's work from the line", () => {
 	it("ends a Planner's copy on a machine Chopin takes it from: its link, credential and tokens", async () => {
 		let { app, revoked } = teamApp();
 		let { machine, visit, channel, send, server, runtime } = await dispatchServer({ app });
-		let box = await machine("rival", "U_rival", "build-box");
+		let box = await machine("build-box");
 		await visit();
 		expect(await box.poll([])).toMatchObject({ kind: "planners" });
 		let credential = await box.credential();
@@ -1947,7 +1629,7 @@ describe("a teammate's machine, which runs anyone's work from the line", () => {
 		let { machine, visit, channel, server, runtime } = await dispatchServer({
 			graceMs: 60_000,
 		});
-		let box = await machine("rival", "U_rival", "build-box");
+		let box = await machine("build-box");
 		await visit();
 		expect(await box.poll([])).toMatchObject({ kind: "planners" });
 		let link = await box.backend();
@@ -1967,12 +1649,12 @@ describe("a teammate's machine, which runs anyone's work from the line", () => {
 		expect(server.attachments.holder(channel.id)).toBeUndefined();
 	});
 
-	it("never lets a teammate's Planner run on its machine's own AI setup", async () => {
+	it("never lets a Planner run on its machine's own AI setup", async () => {
 		let { machine, visit, server, channel } = await dispatchServer({ sharedSetup: false });
-		let box = await machine("rival", "U_rival", "build-box");
+		let box = await machine("build-box");
 		await visit();
 		expect(await box.poll([])).toMatchObject({ kind: "planners" });
-		// A client that takes no launches would run every turn on rival's models or keys.
+		// A client that takes no launches would run every turn on the machine's own models or keys.
 		let link = await box.backend();
 		expect(await link.next("refused")).toMatchObject({
 			code: "unsupported-version",
@@ -1981,10 +1663,10 @@ describe("a teammate's machine, which runs anyone's work from the line", () => {
 		expect(server.attachments.holder(channel.id)).toBeUndefined();
 	});
 
-	it("finds a teammate's machine that connects after the document was opened", async () => {
+	it("finds a machine that connects after the document was opened", async () => {
 		let { machine, visit, channel, url } = await dispatchServer();
 		await visit();
-		let box = await machine("rival", "U_rival", "build-box");
+		let box = await machine("build-box");
 		expect(await box.poll([], 1_000)).toEqual({
 			kind: "planners",
 			planners: [{ id: channel.id, url }],
@@ -1994,7 +1676,7 @@ describe("a teammate's machine, which runs anyone's work from the line", () => {
 	it("stops an idle Planner when its machine drains, and tells the machine why", async () => {
 		let { machine, visit, channel, url } = await dispatchServer();
 		let headers: Record<string, string> = {};
-		let box = await machine("rival", "U_rival", "build-box", { headers });
+		let box = await machine("build-box", { headers });
 		await visit();
 		expect(await box.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
 		let link = await box.backend();
@@ -2005,40 +1687,19 @@ describe("a teammate's machine, which runs anyone's work from the line", () => {
 			kind: "planners",
 			planners: [],
 			stopped: { [channel.id]: "Chopin moved this document's Planner off build-box." },
+			yielded: [channel.id],
 		});
 		expect(await link.next("refused")).toMatchObject({ code: "access-revoked" });
 	});
 
-	it("keeps an attached Planner on the teammate's machine when the creator's own comes online", async () => {
-		let { machine, visit, channel, server, url } = await dispatchServer();
-		let box = await machine("rival", "U_rival", "build-box");
-		await visit();
-		expect(await box.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
-		let link = await box.backend();
-		await link.next("attached");
-		let laptop = await machine("member", "U_member", "laptop");
-		expect(await laptop.poll([])).toEqual({ waiting: true });
-		expect(await box.poll([channel.id])).toEqual({ waiting: true });
-		expect(server.attachments.holding(channel.id)?.machineId).toBe(box.id);
-	});
-
-	it("passes over a teammate's machine whose owner can't push to the repository", async () => {
-		let { machine, visit, choice } = await dispatchServer();
-		// A machine connects for any repository, whatever its owner can push to.
-		let box = await machine("viewer", "U_viewer", "viewer-box");
-		await visit();
-		expect(await box.poll([])).toEqual({ waiting: true });
-		expect((await choice("member")).planner.state).not.toBe("starting");
-	});
-
 	/**
-	 * rival's build-box runs the member's document's Planner, attached with a live session.
+	 * The pool machine build-box runs the member's document's Planner, attached with a live session.
 	 * `headers`: what build-box's connector says on every request, which a test may change.
 	 */
-	async function attachedOnTeammates(headers: Record<string, string> = {}) {
+	async function attachedOnPool(headers: Record<string, string> = {}) {
 		let dispatch = await dispatchServer();
 		let { machine, visit, channel, server } = dispatch;
-		let box = await machine("rival", "U_rival", "build-box", { headers });
+		let box = await machine("build-box", { headers });
 		await visit();
 		await box.poll([]);
 		let link = await box.backend();
@@ -2065,59 +1726,9 @@ describe("a teammate's machine, which runs anyone's work from the line", () => {
 		return { ...dispatch, box, link, room, session, afterSweep, stillRuns };
 	}
 
-	it("keeps a teammate's Planner through an open question when its machine drains, then stops it", async () => {
-		let headers: Record<string, string> = {};
-		let { link, room, afterSweep, stillRuns, choice, channel } = await attachedOnTeammates(headers);
-		link.send({
-			type: "input-request",
-			request: "ship",
-			session: "planner-session",
-			input: { method: "confirm", title: "Ship?", message: "Now." },
-		});
-		let [card] = await room.cards(1);
-		headers[CONNECTOR_DRAINING_HEADER] = "1";
-		expect(await stillRuns()).toBe(true);
-		expect((await choice("member")).planner)
-			.toEqual({
-				state: "attached",
-				login: "member",
-				machine: null,
-				label: "build-box",
-				owner: "rival",
-			});
-
-		await room.answer(card!.id, [0]);
-		expect(await link.next("input-result")).toMatchObject({ status: "answered", value: true });
-		expect(await afterSweep()).toEqual({
-			kind: "planners",
-			planners: [],
-			stopped: { [channel.id]: "Chopin moved this document's Planner off build-box." },
-		});
-		expect(await link.next("refused")).toMatchObject({ code: "access-revoked" });
-	});
-
-	it("keeps a teammate's Planner through its reply when its machine drains, then stops it", async () => {
-		let headers: Record<string, string> = {};
-		let { link, session, stillRuns } = await attachedOnTeammates(headers);
-		let turn = session.doPromptTurn({
-			prompt: "outline the plan",
-			skills: [],
-			tools: [],
-			emit: () => {},
-		});
-		let { turn: id } = await link.next("turn");
-		await turn;
-		// Its connector starts draining, which it says on every request from now on.
-		headers[CONNECTOR_DRAINING_HEADER] = "1";
-		expect(await stillRuns()).toBe(true);
-		link.send({ type: "turn-end", session: "planner-session", turn: id, status: "finished" });
-		await Bun.sleep(50);
-		expect(await stillRuns()).toBe(false);
-	});
-
 	it("keeps it through an open question when its machine stops draining meanwhile, and stops nothing later", async () => {
 		let headers: Record<string, string> = {};
-		let { link, room, stillRuns } = await attachedOnTeammates(headers);
+		let { link, room, stillRuns } = await attachedOnPool(headers);
 		link.send({
 			type: "input-request",
 			request: "ship",
@@ -2272,14 +1883,10 @@ describe("the pool", () => {
 			...more,
 		});
 		let headers = { [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8" };
-		let first = await dispatch.machine("operator", "U_operator", "pool-1", {
-			bare: true,
-			pool: true,
+		let first = await dispatch.machine("pool-1", {
 			headers,
 		});
-		let second = await dispatch.machine("operator", "U_operator", "pool-2", {
-			bare: true,
-			pool: true,
+		let second = await dispatch.machine("pool-2", {
 			headers,
 		});
 		return { ...dispatch, first, second };
@@ -2496,11 +2103,9 @@ describe("the pool", () => {
 			operators: ["member"],
 		});
 		let spare = (capabilities: string) => ({
-			bare: true,
-			pool: true,
 			headers: { [CONNECTOR_CAPABILITIES_HEADER]: capabilities },
 		} as const);
-		let pool = await machine("operator", "U_operator", "pool-1", spare("os:linux,arch:x64,size:8"));
+		let pool = await machine("pool-1", spare("os:linux,arch:x64,size:8"));
 		await visit();
 		expect(await pool.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
 		let { planner, github } = asks(send, channel.id);
@@ -2508,12 +2113,7 @@ describe("the pool", () => {
 		expect((await github(pool)).status).toBe(200);
 		// Its document now needs what this runner lacks: it closes, and its Planner stops there.
 		await storage.channels.setNeeds({ id: channel.id, needs: ["tool:verus"] });
-		let verus = await machine(
-			"operator",
-			"U_operator",
-			"pool-verus",
-			spare("os:linux,arch:x64,size:8,tool:verus"),
-		);
+		let verus = await machine("pool-verus", spare("os:linux,arch:x64,size:8,tool:verus"));
 		await visit();
 		expect(JSON.stringify(await pool.poll([channel.id], 300))).not.toContain(`"planners":[{`);
 		// Before the document has another runner, its stopped copy gets nothing, and can't attach again.
@@ -2752,12 +2352,10 @@ describe("the pool", () => {
 			},
 		});
 		let spare = {
-			bare: true,
-			pool: true,
 			headers: { [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8" },
 		} as const;
-		let pool = await machine("operator", "U_operator", "pool-1", spare);
-		let other = await machine("operator", "U_operator", "pool-2", spare);
+		let pool = await machine("pool-1", spare);
+		let other = await machine("pool-2", spare);
 		await visit();
 		expect(await pool.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
 		// Its Planner ran a turn, and what the turn left is saved.
@@ -2805,8 +2403,6 @@ describe("the pool", () => {
 		});
 		// Each with room for one Planner.
 		let sized = {
-			bare: true,
-			pool: true,
 			headers: {
 				[CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8",
 				...resourcesHeaders({
@@ -2821,7 +2417,7 @@ describe("the pool", () => {
 				}),
 			},
 		} as const;
-		let first = await machine("operator", "U_operator", "pool-1", sized);
+		let first = await machine("pool-1", sized);
 		let notes = await storage.channels.create({
 			id: crypto.randomUUID(),
 			repositoryId: channel.repositoryId,
@@ -2842,7 +2438,7 @@ describe("the pool", () => {
 		// That machine is lost; its copy ends once storage answers, and the Planner waits again.
 		reachable = true;
 		await first.disconnect();
-		let second = await machine("operator", "U_operator", "pool-2", sized);
+		let second = await machine("pool-2", sized);
 		expect(await second.poll([])).toMatchObject({ planners: [{ id: channel.id, url }] });
 		// There, its last turn isn't saved: idle however long, it keeps its room.
 		await ranOneTurn(server, second, channel.id, false);
@@ -2852,99 +2448,11 @@ describe("the pool", () => {
 		expect((await runtime.plannerStarting(notes.id))?.waiting).toBe(1);
 	});
 
-	it("moves an idle, saved Planner off someone's own machine too, to make room for what waits", async () => {
-		let { machine, visit, channel, storage, url, skew, server } = await dispatchServer();
-		// member's laptop, with room for one Planner.
-		let laptop = await machine("member", "U_member", "laptop", {
-			headers: resourcesHeaders({
-				host: { processors: 16, memoryMib: 32_768, multiVcpu: true },
-				applied: {
-					cpus: 8,
-					memoryMib: 20_480,
-					capped: true,
-					agentProcessors: 4,
-					agentMemoryMib: 16_384,
-				},
-			}),
-		});
-		let notes = await storage.channels.create({
-			id: crypto.randomUUID(),
-			repositoryId: channel.repositoryId,
-			repositoryOwner: channel.repositoryOwner,
-			repositoryName: channel.repositoryName,
-			title: "Notes document",
-			createdBy: "U_member",
-			now: new Date(),
-		});
-		await visit();
-		expect(await laptop.poll([])).toEqual({
-			kind: "planners",
-			planners: [{ id: channel.id, url }],
-		});
-		// Saved once its background work stopped: its later word for the turn is the one that counts.
-		let link = await ranOneTurn(server, laptop, channel.id, true, true);
-		await visit(notes.id);
-		expect(await laptop.poll([channel.id], 50)).toEqual({ waiting: true });
-		skew.ms += POOL_PLANNER_YIELD_MS + 1_000;
-		// Its link closes first; the connector then hears it yielded, and runs the one that waited.
-		expect(await laptop.poll([channel.id], 300)).toMatchObject({
-			planners: [{ id: notes.id, url }],
-			yielded: [channel.id],
-		});
-		expect(await link.next("refused")).toMatchObject({ code: "access-revoked" });
-		// Told once; and its poll, naming what it still removes of the one that yielded, is taken.
-		expect(await laptop.poll([notes.id], 50, [channel.id])).toEqual({ waiting: true });
-	});
-
-	it("tells a machine an idle Planner yielded on its next poll when it gave up on the one that would have, even when its list matches", async () => {
-		let dispatch = await dispatchServer();
-		let { machine, visit, channel, storage, url, skew, server } = dispatch;
-		let laptop = await machine("member", "U_member", "laptop", {
-			headers: resourcesHeaders({
-				host: { processors: 16, memoryMib: 32_768, multiVcpu: true },
-				applied: {
-					cpus: 8,
-					memoryMib: 20_480,
-					capped: true,
-					agentProcessors: 4,
-					agentMemoryMib: 16_384,
-				},
-			}),
-		});
-		let notes = await storage.channels.create({
-			id: crypto.randomUUID(),
-			repositoryId: channel.repositoryId,
-			repositoryOwner: channel.repositoryOwner,
-			repositoryName: channel.repositoryName,
-			title: "Notes document",
-			createdBy: "U_member",
-			now: new Date(),
-		});
-		await visit();
-		expect(await laptop.poll([])).toMatchObject({ planners: [{ id: channel.id, url }] });
-		await ranOneTurn(server, laptop, channel.id, true);
-		await visit(notes.id);
-		await laptop.poll([channel.id], 50);
-		skew.ms += POOL_PLANNER_YIELD_MS + 1_000;
-		givesUpNextPoll(dispatch.machines);
-		await laptop.poll([channel.id], 20);
-		// Its next poll already names what Chopin lists, and is still told.
-		expect(await laptop.poll([notes.id], 300)).toEqual({
-			kind: "planners",
-			planners: [{ id: notes.id, url }],
-			stopped: { [channel.id]: expect.stringContaining("let someone else's work run") },
-			yielded: [channel.id],
-		});
-		expect(await laptop.poll([notes.id], 50)).toEqual({ waiting: true });
-	});
-
 	it("never moves an idle Planner whose last turn isn't saved, whose worktree a background job left unsaved since, whose next turn was cut short, or whose client can't say, to make room", async () => {
 		for (let how of ["unsaved", "unsaved since", "cut short", "unsaid"] as const) {
 			let dispatch = await dispatchServer({ app: teamApp().app, operators: ["member"] });
 			let { machine, visit, channel, storage, url, skew, runtime, server } = dispatch;
-			let pool = await machine("operator", "U_operator", "pool-1", {
-				bare: true,
-				pool: true,
+			let pool = await machine("pool-1", {
 				headers: {
 					[CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8",
 					...resourcesHeaders({
@@ -3003,11 +2511,9 @@ describe("the pool", () => {
 		let dispatch = await dispatchServer({ app: teamApp().app, operators: ["member"] });
 		let { machine, visit, channel, url, skew, open, notices, runtime } = dispatch;
 		let spare = {
-			bare: true,
-			pool: true,
 			headers: { [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8" },
 		} as const;
-		let pool = await machine("operator", "U_operator", "pool-1", spare);
+		let pool = await machine("pool-1", spare);
 		// Someone keeps the document open, so its Planner stays wanted however long it is idle.
 		open.add(channel.id);
 		await visit();
@@ -3044,7 +2550,7 @@ describe("the pool", () => {
 			channel.id,
 			"This Planner's machine was released after 4 hours idle; files it hadn't saved there were dropped.",
 		]]);
-		let fresh = await machine("operator", "U_operator", "pool-2", spare);
+		let fresh = await machine("pool-2", spare);
 		await runtime.plannerUsed(channel.id, false, "U_member", true);
 		expect(await fresh.poll([], 300)).toEqual({
 			kind: "planners",
@@ -3065,22 +2571,15 @@ describe("the pool", () => {
 			},
 		});
 		let spare = (capabilities: string) => ({
-			bare: true,
-			pool: true,
 			headers: { [CONNECTOR_CAPABILITIES_HEADER]: capabilities },
 		} as const);
-		let pool = await machine("operator", "U_operator", "pool-1", spare("os:linux,arch:x64,size:8"));
+		let pool = await machine("pool-1", spare("os:linux,arch:x64,size:8"));
 		await visit();
 		expect(await pool.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
 		// Its document now needs what this runner lacks: it closes. Its Planner, not running a turn, stops
 		// there, but its copy can't be ended yet, so the runner isn't spent and nothing leases another.
 		await storage.channels.setNeeds({ id: channel.id, needs: ["tool:verus"] });
-		let verus = await machine(
-			"operator",
-			"U_operator",
-			"pool-verus",
-			spare("os:linux,arch:x64,size:8,tool:verus"),
-		);
+		let verus = await machine("pool-verus", spare("os:linux,arch:x64,size:8,tool:verus"));
 		await visit();
 		expect(JSON.stringify(await pool.poll([channel.id], 50))).not.toContain(`"planners":[{`);
 		expect(await verus.poll([], 50)).toEqual({ waiting: true });
@@ -3114,36 +2613,6 @@ describe("the pool", () => {
 		await first.poll([], 50);
 		expect((await manage(first, "drain")).status).toBe(204);
 		expect((await manage(first, "retire")).status).toBe(204);
-	});
-
-	it("leases no runner to a document whose Planner lives on a person's own machine, before people's own machines go", async () => {
-		let { machine, visit, channel, url, runtime, builds } = await dispatchServer({
-			app: teamApp().app,
-			operators: ["member"],
-		});
-		let laptop = await machine("member", "U_member", "laptop");
-		await visit();
-		expect(await laptop.poll([])).toEqual({
-			kind: "planners",
-			planners: [{ id: channel.id, url }],
-		});
-		let spare = await machine("operator", "U_operator", "pool-1", {
-			bare: true,
-			pool: true,
-			headers: { [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8" },
-		});
-		// A build of the document waits in the line: the spare takes nothing of it, and stays a spare.
-		let build = {
-			id: crypto.randomUUID(),
-			user: "U_member",
-			repositoryId: channel.repositoryId,
-			createdAt: new Date().toISOString(),
-		};
-		builds.set(build.id, { state: "queued", connectionId: POOL_CHOICE });
-		await runtime.pool.waiting(build as never, channel.id);
-		expect(await spare.poll([], 50)).toEqual({ waiting: true });
-		expect(await runtime.leasedRunner(spare.id)).toBeUndefined();
-		expect((await runtime.runnerStatus(channel.id))?.phase).toBeUndefined();
 	});
 
 	it("closes a runner past its life: its Planner stops as soon as its turn is saved, with no idle wait, and the document takes a fresh spare", async () => {
@@ -3203,12 +2672,10 @@ describe("the pool", () => {
 			operators: ["member"],
 		});
 		let spare = {
-			bare: true,
-			pool: true,
 			headers: { [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8" },
 		} as const;
 		let { machine, visit, channel, storage, url, skew, server, runtime } = dispatch;
-		let busy = await machine("operator", "U_operator", "pool-busy", spare);
+		let busy = await machine("pool-busy", spare);
 		let document = (title: string) =>
 			storage.channels.create({
 				id: crypto.randomUUID(),
@@ -3248,7 +2715,7 @@ describe("the pool", () => {
 		expect(await runtime.runnerStatus(later.id)).toMatchObject({ phase: "waiting", position: 2 });
 		// Another spare connects: coming for it too, so it stays starting before the spare leases
 		// itself to it, and the one behind it is starting as well.
-		let fresh = await machine("operator", "U_operator", "pool-fresh", spare);
+		let fresh = await machine("pool-fresh", spare);
 		expect(await runtime.runnerStatus(channel.id)).toEqual({ os: "linux", phase: "starting" });
 		expect((await runtime.runnerStatus(later.id))?.phase).toBe("starting");
 		// It leases itself to the first in line; the one behind it moves up.
@@ -3277,11 +2744,9 @@ describe("the pool", () => {
 		let dispatch = await dispatchServer({ app: teamApp().app, operators: ["member"] });
 		let { machine, channel, storage, url, runtime, open } = dispatch;
 		let spare = {
-			bare: true,
-			pool: true,
 			headers: { [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8" },
 		} as const;
-		let busy = await machine("operator", "U_operator", "pool-busy", spare);
+		let busy = await machine("pool-busy", spare);
 		let document = (title: string, createdBy: string) =>
 			storage.channels.create({
 				id: crypto.randomUUID(),
@@ -3315,7 +2780,7 @@ describe("the pool", () => {
 			3,
 		]);
 		// The one told it is first is the one a spare takes.
-		let fresh = await machine("operator", "U_operator", "pool-fresh", spare);
+		let fresh = await machine("pool-fresh", spare);
 		expect(await fresh.poll([])).toEqual({ kind: "planners", planners: [{ id: rivals.id, url }] });
 		expect([await place(first.id), await place(second.id)]).toEqual([1, 2]);
 	});
@@ -3359,15 +2824,13 @@ describe("the pool", () => {
 			},
 		});
 		let spare = {
-			bare: true,
-			pool: true,
 			headers: { [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8" },
 		} as const;
-		let first = await machine("operator", "U_operator", "pool-1", spare);
+		let first = await machine("pool-1", spare);
 		await visit();
 		expect(await first.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
 		await first.credential();
-		let second = await machine("operator", "U_operator", "pool-2", spare);
+		let second = await machine("pool-2", spare);
 		await first.disconnect();
 		for (let tries = 0; tries < 50 && !runtime.runnerState(first.id).gone; tries++) {
 			await Bun.sleep(10);
@@ -3401,44 +2864,10 @@ describe("the pool", () => {
 		expect(announced).toContain(channel.id);
 	});
 
-	it("after a restart, leases no runner to a document whose Planner a person's machine held before it, until that copy is settled (H6)", async () => {
-		let dispatch = await dispatchServer({ app: teamApp().app, operators: ["member"] });
-		let { machine, visit, channel, url, restart, builds, runtime } = dispatch;
-		let laptop = await machine("member", "U_member", "laptop");
-		await visit();
-		expect(await laptop.poll([])).toEqual({
-			kind: "planners",
-			planners: [{ id: channel.id, url }],
-		});
-		await laptop.credential();
-		await restart();
-		// After the restart, before the laptop comes back: a build of the document waits, and a spare
-		// polls first.
-		let spare = await dispatch.machine("operator", "U_operator", "pool-1", {
-			bare: true,
-			pool: true,
-			headers: { [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8" },
-		});
-		let build = {
-			id: crypto.randomUUID(),
-			user: "U_member",
-			repositoryId: channel.repositoryId,
-			createdAt: new Date().toISOString(),
-		};
-		builds.set(build.id, { state: "queued", connectionId: POOL_CHOICE });
-		await dispatch.runtime.pool.waiting(build as never, channel.id);
-		await visit();
-		expect(await spare.poll([], 50)).toEqual({ waiting: true });
-		expect(await dispatch.runtime.leasedRunner(spare.id)).toBeUndefined();
-		void runtime;
-	});
-
 	it("counts in the demand a document per spare it will lease, refuses a VM that reports no size, and shows one kept from before under none", async () => {
 		let dispatch = await dispatchServer({ app: teamApp().app, operators: ["member"] });
 		let { machine, channel, storage, runtime, open, send, machines } = dispatch;
-		await machine("operator", "U_operator", "pool-1", {
-			bare: true,
-			pool: true,
+		await machine("pool-1", {
 			headers: { [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8" },
 		});
 		// A VM that reports no size connects to nothing: it is refused, saying what it lacks.
@@ -3485,9 +2914,7 @@ describe("the pool", () => {
 			app: teamApp().app,
 			operators: ["member"],
 		});
-		let first = await machine("operator", "U_operator", "pool-1", {
-			bare: true,
-			pool: true,
+		let first = await machine("pool-1", {
 			headers: { [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8" },
 		});
 		await visit();
@@ -3552,11 +2979,11 @@ describe("the pool", () => {
 		}
 	});
 
-	it("tells a document's people when someone's own machine running its Planner stopped before its last turn's files were saved", async () => {
+	it("tells a document's people when the pool machine running its Planner stopped before its last turn's files were saved", async () => {
 		for (let saved of [false, true]) {
 			let { machine, visit, channel, url, server, notices } = await dispatchServer();
-			let laptop = await machine("member", "U_member", "laptop");
-			let desk = await machine("member", "U_member", "desk");
+			let laptop = await machine("laptop");
+			let desk = await machine("desk");
 			await visit();
 			expect(await laptop.poll([])).toEqual({
 				kind: "planners",
@@ -3629,7 +3056,7 @@ describe("the pool", () => {
 	});
 });
 
-describe("a teammate's machine, taking builds and investigations from the line", () => {
+describe("a pool machine taking investigations from the line", () => {
 	/** Start an investigation of the document as `login`, which waits in the line for a machine. */
 	async function investigate(
 		send: (path: string, options: never) => Promise<Response>,
@@ -3648,14 +3075,14 @@ describe("a teammate's machine, taking builds and investigations from the line",
 		return { id, started };
 	}
 
-	it("offers a teammate's investigation as a guest launch, and nothing once its machine drains", async () => {
+	it("offers an investigation as a guest launch, and nothing once its machine drains", async () => {
 		let { machine, send, channel } = await dispatchServer({ app: teamApp().app });
 		let headers: Record<string, string> = {};
-		let box = await machine("guest", "U_guest", "build-box", { bare: true, headers });
+		let box = await machine("build-box", { headers });
 		let first = await investigate(send as never, channel.id, "member");
 		expect(first.started.status).toBe(200);
 		expect(await box.call("wait_for_work")).toMatchObject({ id: first.id, kind: "experiment" });
-		// member's, not the machine owner's: its connector runs it apart from the owner's.
+		// member's: its connector runs it apart from everything else on the machine.
 		expect(await box.call("claim_experiment", { id: first.id })).toMatchObject({ guest: true });
 		let cancelled = await send(`/api/documents/${channel.id}/experiments/${first.id}/cancel`, {
 			login: "member",
@@ -3676,7 +3103,7 @@ describe("a teammate's machine, taking builds and investigations from the line",
 
 	it("offers investigations in turn by person: whoever was served longest ago goes first", async () => {
 		let { machine, send, channel } = await dispatchServer({ app: teamApp().app });
-		let box = await machine("guest", "U_guest", "build-box", { bare: true });
+		let box = await machine("build-box");
 		let first = await investigate(send as never, channel.id, "member");
 		expect(await box.call("wait_for_work")).toMatchObject({ id: first.id, kind: "experiment" });
 		expect(await box.call("claim_experiment", { id: first.id })).toMatchObject({ guest: true });
@@ -3696,55 +3123,6 @@ describe("a teammate's machine, taking builds and investigations from the line",
 		expect(await box.call("wait_for_work")).toMatchObject({ id: again.id, kind: "experiment" });
 	});
 
-	it("starts nothing on a machine that drains: the work waits in the line", async () => {
-		let { machine, send, channel, runtime } = await dispatchServer();
-		let laptop = await machine("member", "U_member", "laptop", {
-			headers: { [CONNECTOR_DRAINING_HEADER]: "1" },
-		});
-		let { id, started } = await investigate(send as never, channel.id, "member");
-		expect(started.status).toBe(200);
-		expect(await runtime.service.store.get(id)).toMatchObject({
-			state: "queued",
-			connectionId: POOL_CHOICE,
-		});
-		expect(await laptop.call("wait_for_work")).toMatchObject({ waiting: true });
-	});
-
-	it("runs no teammate's work on a machine whose chopin can't run it apart from its owner's", async () => {
-		let { machine, send, channel, runtime, listing, visit } = await dispatchServer({
-			app: teamApp().app,
-		});
-		// Its chopin is from before guest launches: it would hand the teammate the owner's checkout.
-		let older = await machine("rival", "U_rival", "build-box", {
-			bare: true,
-			headers: { [CONNECTOR_GUESTS_HEADER]: "0" },
-		});
-		// Its owner is told teammates' work won't run there until they update it.
-		expect((await listing("rival")).find(value => value.id === older.id)?.guestsUpdate).toBe(true);
-		await visit();
-		expect(await older.poll([])).toEqual({ waiting: true });
-		// With no other machine to take it, an investigation is refused up front.
-		let { id, started } = await investigate(send as never, channel.id, "member");
-		expect(started.status).toBe(409);
-		expect(await started.json()).toMatchObject({ error: "no-workspace" });
-		expect(await older.call("wait_for_work")).toMatchObject({ waiting: true });
-		expect((await runtime.service.store.get(id))?.connectionId).toBeUndefined();
-	});
-
-	it("runs no one else's work on a Windows machine, whatever its connector says", async () => {
-		let { machine, send, channel, runtime, visit } = await dispatchServer({ app: teamApp().app });
-		let box = await machine("rival", "U_rival", "win-box", {
-			bare: true,
-			headers: { ...WINDOWS_SESSIONS, [CONNECTOR_GUESTS_HEADER]: "1" },
-		});
-		await visit();
-		expect(await box.poll([])).toEqual({ waiting: true });
-		let { id, started } = await investigate(send as never, channel.id, "member");
-		expect(started.status).toBe(409);
-		expect(await started.json()).toMatchObject({ error: "no-workspace" });
-		expect((await runtime.service.store.get(id))?.connectionId).toBeUndefined();
-	});
-
 	it("runs a Windows document's Planner and investigations on a Windows pool machine whose connector runs them apart", async () => {
 		let { machine, send, visit, storage, channel, url, runtime } = await dispatchServer({
 			app: teamApp().app,
@@ -3755,14 +3133,8 @@ describe("a teammate's machine, taking builds and investigations from the line",
 			[CONNECTOR_GUESTS_HEADER]: "1",
 			[CONNECTOR_CAPABILITIES_HEADER]: "os:windows,arch:x64,size:8",
 		};
-		// A person's own Windows machine takes none of it, whatever its connector says.
-		let box = await machine("rival", "U_rival", "win-box", { bare: true, headers });
 		await visit();
-		expect(await box.poll([])).toEqual({ waiting: true });
-		// A Windows pool machine, which holds no one's folders, does.
-		let pool = await machine("operator", "U_operator", "win-pool-1", {
-			bare: true,
-			pool: true,
+		let pool = await machine("win-pool-1", {
 			headers,
 		});
 		expect(await pool.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
@@ -3770,14 +3142,13 @@ describe("a teammate's machine, taking builds and investigations from the line",
 		let { id, started } = await investigate(send as never, channel.id, "member");
 		expect(started.status).toBe(200);
 		expect(await pool.call("wait_for_work")).toMatchObject({ id, kind: "experiment" });
-		expect(await box.call("wait_for_work")).toMatchObject({ waiting: true });
 	});
 
-	it("hands back what the line gave someone's machine that it hadn't started when it drains or disconnects", async () => {
+	it("hands back what the line gave a machine that it hadn't started when it drains or disconnects", async () => {
 		for (let how of ["drains", "disconnects"] as const) {
-			let { machine, send, channel, runtime } = await dispatchServer();
+			let { machine, send, channel, runtime } = await dispatchServer({ app: teamApp().app });
 			let headers: Record<string, string> = {};
-			let laptop = await machine("member", "U_member", "laptop", { headers });
+			let laptop = await machine("laptop", { headers });
 			let { id, started } = await investigate(send as never, channel.id, "member");
 			expect(started.status).toBe(200);
 			expect(await runtime.service.store.get(id)).toMatchObject({
@@ -3793,76 +3164,16 @@ describe("a teammate's machine, taking builds and investigations from the line",
 				state: "queued",
 				connectionId: POOL_CHOICE,
 			});
-			let desk = await machine("member", "U_member", "desk");
+			let desk = await machine("desk");
 			expect(await desk.call("wait_for_work"), how).toMatchObject({ id, kind: "experiment" });
 		}
-	});
-
-	it("runs one of a person's Planners at a time on others' machines where the server caps them, and the next once that one leaves", async () => {
-		let { machine, visit, storage, channel, url, runtime, announced, listing } =
-			await dispatchServer({ caps: { planners: 1, runs: 2 } });
-		let box = await machine("rival", "U_rival", "build-box", { bare: true });
-		let second = await storage.channels.create({
-			id: crypto.randomUUID(),
-			repositoryId: channel.repositoryId,
-			repositoryOwner: channel.repositoryOwner,
-			repositoryName: channel.repositoryName,
-			title: "Second document",
-			createdBy: "U_member",
-			now: new Date(),
-		});
-		await visit();
-		expect(await box.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
-		announced.length = 0;
-		await visit(second.id);
-		// member may run one Planner at a time: the second waits in the line, first of member's.
-		expect(await box.poll([channel.id])).toEqual({ waiting: true });
-		expect(await runtime.plannerStarting(second.id)).toMatchObject({ waiting: 1 });
-		expect(announced).toContain(second.id);
-		// Its owner sees the one it was asked to start, before it attaches, as member's.
-		let listed = (await listing("rival")).find(value => value.id === box.id);
-		expect(listed?.work).toEqual([{
-			kind: "planner",
-			id: channel.id,
-			login: "member",
-			document: { id: channel.id, title: expect.any(String), url: expect.any(String) },
-		}]);
-		// The first document is archived, so its Planner leaves: the second starts.
-		await storage.channels.archive({
-			id: channel.id,
-			now: new Date(),
-			lease: await testLease(storage),
-		});
-		let next = await box.poll([channel.id]);
-		expect(next.planners).toEqual([{ id: second.id, url }]);
-		expect(await runtime.plannerStarting(second.id)).toEqual({ login: "rival", machineId: box.id });
-	});
-
-	it("offers its Planner no more, and stops asking it, once its owner can no longer push", async () => {
-		let { auth, visit, machine, skew, channel, runtime } = await dispatchServer();
-		let box = await machine("guest", "U_guest", "build-box", { bare: true });
-		await visit();
-		expect(await box.poll([])).toMatchObject({ kind: "planners" });
-		expect(await runtime.plannerStarting(channel.id)).toEqual({
-			login: "guest",
-			machineId: box.id,
-		});
-		// GitHub now refuses its owner's token, which Chopin finds out when it next asks.
-		let github = auth.github;
-		let asked = github.repositoryAccess;
-		github.repositoryAccess = async (token, owner, name) =>
-			token.startsWith("guest-machine") ? undefined : asked(token, owner, name);
-		skew.ms = 11 * 60_000;
-		// Its connector, still running the Planner, is told to stop.
-		expect(await box.poll([channel.id])).toMatchObject({ kind: "planners", planners: [] });
-		expect((await runtime.plannerStarting(channel.id))?.machineId).not.toBe(box.id);
 	});
 });
 
 describe("a person asking for a Planner that is not there", () => {
 	it("asks the machines again even though the document was already in use, which opening it again does not", async () => {
 		let { machine, runtime, channel, visit } = await dispatchServer();
-		let laptop = await machine("member", "U_member", "laptop");
+		let laptop = await machine("laptop");
 		await visit();
 		expect((await laptop.poll([])).kind).toBe("planners");
 		// How long a poll that has nothing new to hear waits, once `act` has happened to it.
@@ -3880,10 +3191,10 @@ describe("a person asking for a Planner that is not there", () => {
 
 	it("tells the machine that will start it, once, in its next Planner poll, and tells a machine nobody asked nothing", async () => {
 		let { machine, runtime, channel, visit, url } = await dispatchServer();
-		let laptop = await machine("member", "U_member", "laptop");
+		let laptop = await machine("laptop");
 		await visit();
 		expect((await laptop.poll([])).kind).toBe("planners");
-		let desk = await machine("member", "U_member", "desk");
+		let desk = await machine("desk");
 		// Opening it again is not asking: the poll hears nothing.
 		let polling = laptop.poll([channel.id], 600);
 		await Bun.sleep(100);
@@ -3914,10 +3225,9 @@ describe("a person asking for a Planner that is not there", () => {
 });
 
 describe("a burst of documents a Planner turn makes", () => {
-	it("every document create_document makes with an instruction in one turn is asked of a machine at once, and each one's backend attaches", async () => {
+	it("every document create_document makes with an instruction in one turn leases a pool machine at once, and each one's backend attaches", async () => {
 		let dispatch = await dispatchServer();
 		let { machine, storage, runtime, channel: source } = dispatch;
-		let desk = await machine("member", "U_member", "desk", { bare: true });
 		let session = {
 			session: { id: "session-U_member", userId: "U_member" },
 			user: { id: "U_member", login: "member", avatarUrl: "" },
@@ -3988,13 +3298,20 @@ describe("a burst of documents a Planner turn makes", () => {
 			return result.document.id;
 		});
 		expect(new Set(ids).size).toBe(burst);
-		// Chopin asks the creator's machine for all of them in one answer.
-		let asked = await desk.poll([]);
-		expect(asked.kind).toBe("planners");
-		expect((asked.planners as Array<{ id: string }>).map(planner => planner.id).sort())
-			.toEqual([...ids].sort());
+		// Each document leases a pool machine of its own as the spares poll.
+		let spares = [];
+		let placed: string[] = [];
+		for (let index = 0; index < burst; index++) {
+			let spare = await machine(`pool-${index + 1}`);
+			let asked = await spare.poll([]);
+			expect(asked.kind).toBe("planners");
+			expect(asked.planners).toHaveLength(1);
+			spares.push(spare);
+			placed.push(asked.planners[0].id);
+		}
+		expect(placed.toSorted()).toEqual(ids.toSorted());
 		// Each one's backend attaches, all at once, and none is left starting.
-		let links = await Promise.all(ids.map(id => desk.backend(undefined, id)));
+		let links = await Promise.all(spares.map((spare, at) => spare.backend(undefined, placed[at])));
 		await Promise.all(links.map(link => link.next("attached")));
 		for (let id of ids) expect(await runtime.plannerStarting(id)).toBeUndefined();
 	});

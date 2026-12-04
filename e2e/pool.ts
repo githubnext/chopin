@@ -15,6 +15,13 @@ import { join } from "node:path";
 
 import { SQL } from "bun";
 
+import { MICROVMS } from "../apps/server/src/testing/microvms";
+import { CONNECTOR_PROTOCOL } from "../apps/connector/src/version";
+import {
+	CONNECTOR_CAPABILITIES_HEADER,
+	CONNECTOR_PROTOCOL_HEADER,
+} from "../packages/protocol/connector";
+
 import { registerTestDatabase } from "./database";
 import { fixtureCheckout } from "./fixture-checkout";
 import { GITHUB_APP_ENV } from "./github-app";
@@ -351,5 +358,65 @@ export async function poolMachine(
 		},
 		/** Its connector stopped, and its folders removed. */
 		remove,
+	};
+}
+
+/** What a pool machine's connector sends with each request: its launches apart, its OS and size. */
+const POOL_CONNECTOR = {
+	[CONNECTOR_PROTOCOL_HEADER]: String(CONNECTOR_PROTOCOL),
+	...MICROVMS,
+	[CONNECTOR_CAPABILITIES_HEADER]: `os:linux,arch:x64,size:${POOL_CORES}`,
+};
+
+/**
+ * A pool machine paired and connected over HTTP alone, for a test that plays its connector's part
+ * itself: `tool` makes one of its connector's MCP calls, its result read, and `revoke` ends it, as
+ * the operator does.
+ */
+export async function poolConnection({ origin, operator }: Pool) {
+	let label = `pool-${crypto.randomUUID().slice(0, 8)}`;
+	let { key } = await changed(operator, origin, "POST", "/api/pool/pairing-keys", { label });
+	let machine = await (await fetch(`${origin}/api/connector/pairings`, {
+		method: "POST",
+		headers: { "content-type": "application/json", ...POOL_CONNECTOR },
+		body: JSON.stringify({ pool: true, key, label }),
+	})).json() as { token: string };
+	let paired = await (await fetch(`${origin}/api/connector/connections`, {
+		method: "POST",
+		headers: {
+			"content-type": "application/json",
+			authorization: `Bearer ${machine.token}`,
+			...POOL_CONNECTOR,
+		},
+		body: JSON.stringify({ label, checkouts: [] }),
+	})).json() as { token: string };
+	return {
+		async tool(name: string, args: unknown, token = paired.token) {
+			let response = await fetch(`${origin}/connector/mcp`, {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					authorization: `Bearer ${token}`,
+					...POOL_CONNECTOR,
+				},
+				body: JSON.stringify({
+					jsonrpc: "2.0",
+					id: 1,
+					method: "tools/call",
+					params: { name, arguments: args },
+				}),
+			});
+			let body = await response.json();
+			expect(body.result?.isError, JSON.stringify(body)).not.toBe(true);
+			return JSON.parse(body.result.content[0].text);
+		},
+		async revoke() {
+			let listed = await (await operator.request.get(`${origin}/api/pool/machines`))
+				.json() as Array<
+					{ id: string; label: string }
+				>;
+			let id = listed.find(value => value.label === label)!.id;
+			await changed(operator, origin, "POST", `/api/pool/machines/${id}/revoke`, {});
+		},
 	};
 }

@@ -14,6 +14,7 @@ import { SQL } from "bun";
 import { connectAgent } from "../packages/agent-link/src/client";
 import { CONNECTOR_PROTOCOL } from "../apps/connector/src/version";
 import {
+	CONNECTOR_CAPABILITIES_HEADER,
 	CONNECTOR_PLANNER_COMMAND_HEADER,
 	CONNECTOR_PLATFORM_HEADER,
 	CONNECTOR_PROTOCOL_HEADER,
@@ -29,6 +30,8 @@ import {
 	seedChildChannel,
 	seedLinkedChildChannel,
 } from "./database";
+import { GITHUB_APP_ENV } from "./github-app";
+import { operatorPage, POOL_OPERATOR } from "./pool";
 import { e2eDatabaseName, e2ePort } from "./ports";
 import { RELEASE } from "./release";
 import { authenticate, expect, ready, roomPath, test } from "./room";
@@ -88,7 +91,7 @@ let serverDatabase = "";
 // One disposable database and application port, so the tests take turns.
 test.describe.configure({ mode: "default" });
 
-async function remoteServer(): Promise<string> {
+async function remoteServer(extra: Record<string, string> = {}): Promise<string> {
 	let database = await freshDatabase();
 	serverDatabase = database;
 	let migrated = Bun.spawn(["bun", "apps/server/src/storage/migrate.ts"], {
@@ -123,6 +126,7 @@ async function remoteServer(): Promise<string> {
 			CONVERSATION_PLAN: "off",
 			DEV_QUESTIONS: "",
 			DEV_COMMENTS: "",
+			...extra,
 		},
 		stdio: ["ignore", "ignore", "pipe"],
 	});
@@ -623,20 +627,18 @@ async function createdBy(room: string, handle: string) {
 }
 
 /**
- * Pair a machine for the person signed in on `page` and connect a checkout of octo-org/score as
- * `chopin connect --planner-command` does. Its poll is the connector's own: the Planners it runs,
- * answered with the ones it should run once they differ, or `{ waiting: true }` once Chopin has
- * waited as long as it does for a change.
+ * A pool machine an operator pairs, connected as a pool VM's connector does with
+ * `--planner-command`. Its poll is the connector's own: the Planners it runs, answered with the
+ * ones it should run once they differ, or `{ waiting: true }` once Chopin has waited as long as it
+ * does for a change.
  */
-async function pairedMachine(page: Page, label: string) {
-	let back = page.url();
-	await page.goto(`${ORIGIN}/auth/github/connector?key`);
-	await expect(page).toHaveURL(/\/machines\?server$/);
-	let minted = await (await page.request.post(`${ORIGIN}/api/connector/pairing-keys`, {
-		data: {},
+async function poolMachine(browser: Browser, label: string) {
+	let operator = await operatorPage(browser, ORIGIN);
+	let minted = await (await operator.request.post(`${ORIGIN}/api/pool/pairing-keys`, {
+		data: { label },
 		headers: { origin: ORIGIN },
 	})).json() as { key: string };
-	let checkout = { repository: "octo-org/score", commit: "a".repeat(40), label };
+	await operator.context().close();
 	let post = (path: string, body: unknown, extra: Record<string, string> = {}) =>
 		fetch(new URL(path, ORIGIN), {
 			method: "POST",
@@ -644,21 +646,21 @@ async function pairedMachine(page: Page, label: string) {
 				"content-type": "application/json",
 				[CONNECTOR_PROTOCOL_HEADER]: String(CONNECTOR_PROTOCOL),
 				...MICROVMS,
+				[CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8",
 				[CONNECTOR_VERSION_HEADER]: RELEASE,
 				...extra,
 			},
 			body: JSON.stringify(body),
 		});
-	let paired = await (await post("/api/connector/pairings", { ...checkout, key: minted.key }))
+	let paired = await (await post("/api/connector/pairings", { pool: true, key: minted.key, label }))
 		.json() as { token: string };
-	let opened = await post("/api/connector/connections", checkout, {
+	let opened = await post("/api/connector/connections", { label, checkouts: [] }, {
 		[CONNECTOR_PLATFORM_HEADER]: "linux x64",
 		[CONNECTOR_PLANNER_COMMAND_HEADER]: "1",
 		authorization: `Bearer ${paired.token}`,
 	});
 	expect(opened.status, await opened.clone().text()).toBe(200);
 	let { token } = await opened.json() as { token: string };
-	await page.goto(back);
 	return {
 		poll: async (planners: string[]) => {
 			let answer = await (await post("/connector/mcp", {
@@ -669,7 +671,9 @@ async function pairedMachine(page: Page, label: string) {
 			}, { authorization: `Bearer ${token}` })).json() as {
 				result: { content: Array<{ text: string }> };
 			};
-			return JSON.parse(answer.result.content[0]!.text) as unknown;
+			// The limits of its size, which every answer to a pool machine carries, are set aside.
+			let { resources: _resources, ...answered } = JSON.parse(answer.result.content[0]!.text);
+			return answered as unknown;
 		},
 		disconnect: () =>
 			post("/connector/mcp", {
@@ -681,14 +685,15 @@ async function pairedMachine(page: Page, label: string) {
 	};
 }
 
-test("asking a machine to start the Planner reaches the paired machine that serves the document, which is waiting on its Planner poll, and is answered asked", async ({ page }) => {
+test("asking a machine to start the Planner reaches the pool machine that serves the document, which is waiting on its Planner poll, and is answered asked", async ({ browser, page }) => {
 	test.setTimeout(120_000);
-	let room = await remoteServer();
+	// This server runs a pool, its machines' work read from GitHub with the App.
+	let room = await remoteServer({ ...GITHUB_APP_ENV, CHOPIN_OPERATORS: POOL_OPERATOR });
 	await authenticate(page, HANDLE, ORIGIN);
 	await createdBy(room, HANDLE);
 	await page.goto(`${ORIGIN}${roomPath(room)}`);
 	await ready(page);
-	let studio = await pairedMachine(page, "studio");
+	let studio = await poolMachine(browser, "studio");
 
 	// The machine is asked to run the document's Planner, and so runs it as far as it is told.
 	expect(await studio.poll([])).toEqual({

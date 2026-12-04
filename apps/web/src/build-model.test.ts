@@ -33,7 +33,6 @@ import {
 	shortUrl,
 	startedBy,
 	startingHint,
-	syncHint,
 	syncStatus,
 	taskRowName,
 	taskStartsOpen,
@@ -585,7 +584,6 @@ function live(change: Partial<LiveSnapshot> = {}): ImplementationSnapshot {
 			commits: [],
 			tasks: [],
 			outOfSync: false,
-			builderConnected: true,
 			...change,
 		},
 	});
@@ -659,14 +657,8 @@ describe("living document sync", () => {
 	it("explains why it is out of sync", () => {
 		let pending = live({ outOfSync: true, rebuild: rebuild("stopped") });
 		expect(syncStatus(pending)).toEqual({ kind: "out-of-sync", reason: "pending", outstanding: 0 });
-		expect(syncHint(syncStatus(pending), pending, "me")).toBe("Changes will build shortly");
-		let waiting = { ...live({ outOfSync: true, builderConnected: false }), builtBy: "jev" };
-		expect(syncStatus(waiting)).toEqual({ kind: "out-of-sync", reason: "waiting", outstanding: 0 });
-		expect(syncHint(syncStatus(waiting), waiting, "me")).toBe("Waiting for @jev’s agent");
-		expect(syncHint(syncStatus(waiting), waiting, "u")).toBe("Waiting for your agent");
 		let failed = live({ outOfSync: true, rebuild: rebuild("failed") });
 		expect(syncStatus(failed)).toEqual({ kind: "out-of-sync", reason: "failed", outstanding: 0 });
-		expect(syncHint(syncStatus(failed), failed, "me")).toBe("The last rebuild failed");
 	});
 
 	it("needs attention while a blocked task waits for an edit, even in sync", () => {
@@ -676,14 +668,12 @@ describe("living document sync", () => {
 		];
 		let stuck = live({ outstandingTasks });
 		expect(syncStatus(stuck)).toEqual({ kind: "needs-attention", outstanding: 2 });
-		expect(syncHint(syncStatus(stuck), stuck, "me"))
+		expect(attentionHint(stuck))
 			.toBe(
 				"“Store graphs” is blocked: Which database? (and 1 other). Edit the document to retry them.",
 			);
 		let edited = live({ outstandingTasks, outOfSync: true });
 		expect(syncStatus(edited)).toEqual({ kind: "out-of-sync", reason: "pending", outstanding: 2 });
-		expect(syncHint(syncStatus(edited), edited, "me"))
-			.toBe("Changes will build shortly. 2 blocked tasks will retry too");
 		// Syncing beats needing attention.
 		expect(syncStatus(live({ outstandingTasks, rebuild: rebuild("running") })))
 			.toEqual({ kind: "building" });
@@ -827,7 +817,6 @@ describe("living document sync", () => {
 
 	it("does not call a failed rebuild out of sync once later edits match", () => {
 		expect(syncStatus(live({ rebuild: rebuild("failed") }))).toEqual({ kind: "in-sync" });
-		expect(syncHint({ kind: "in-sync" }, live(), "me")).toBeUndefined();
 	});
 });
 
