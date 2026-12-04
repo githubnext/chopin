@@ -310,6 +310,11 @@ export class PlannerAttachments {
 		return hold?.link ? hold.link.busy : hold?.parked !== undefined;
 	}
 
+	/** Whether a turn is starting on the client attached to the document (`AgentLink.turnStarting`). */
+	starting(channelId: string): boolean {
+		return !!this.#holds.get(channelId)?.link?.turnStarting;
+	}
+
 	/**
 	 * Whether the document's Planner may move to another machine and lose nothing: its attached
 	 * client said the turn it ended last was saved, and it is idle (`AgentLink.portable`).

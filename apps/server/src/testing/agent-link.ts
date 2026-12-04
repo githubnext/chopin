@@ -260,7 +260,8 @@ export function linkServer(
 		catalogChanged?: AgentHooks["catalogChanged"];
 		turnHeld?: AgentHooks["turnHeld"];
 		flushed?: AgentHooks["flushed"];
-		lastTurn?: AgentHooks["lastTurn"];
+		jobFlushed?: AgentHooks["jobFlushed"];
+		saving?: AgentHooks["saving"];
 		ai?: AgentAi;
 		aiRetryMs?: number;
 		sessionHeldRetryMs?: number;
@@ -296,7 +297,8 @@ export function linkServer(
 					catalogChanged: holds.catalogChanged,
 					...(holds.turnHeld ? { turnHeld: holds.turnHeld } : {}),
 					...(holds.flushed ? { flushed: holds.flushed } : {}),
-					...(holds.lastTurn ? { lastTurn: holds.lastTurn } : {}),
+					...(holds.jobFlushed ? { jobFlushed: holds.jobFlushed } : {}),
+					...(holds.saving ? { saving: holds.saving } : {}),
 					// A server that hands out no launches: its links share their machine's setup, as before
 					// turns ran on each person's accounts, which no deployment does.
 					...(holds.ai

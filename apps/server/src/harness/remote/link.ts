@@ -88,6 +88,33 @@ export type LinkSocket = {
 	close(code: number, reason: string): void;
 };
 
+declare const plannerTurnBrand: unique symbol;
+/**
+ * The id of a turn of a document's Planner itself, never of a background job's: only such a turn
+ * begins, and is said saved or not, as the Planner's (`plannerTurnOf`).
+ */
+export type PlannerTurnId = string & { readonly [plannerTurnBrand]: true };
+
+/** A turn about to start: one of the Planner's own, by its id, or a background job's, in its session. */
+export type TurnStart =
+	| { kind: "planner"; turn: PlannerTurnId }
+	| { kind: "job"; session: string; turn: string };
+
+/**
+ * What the server recorded of what a document's Planner ran where it runs now (its pool runner's):
+ * the Planner turn begun last and whether its client said it is saved, and the background jobs
+ * whose files aren't known saved, by session, each with its turn begun last.
+ */
+export type PlannerSaving = {
+	lastTurn?: { turn: PlannerTurnId; flushed?: boolean };
+	jobs?: Record<string, string>;
+};
+
+/** Turn `id` as the Planner's own, for a session that isn't a background job's; none for one that is. */
+function plannerTurnOf(isolated: boolean | undefined, id: string): PlannerTurnId | undefined {
+	return isolated ? undefined : id as PlannerTurnId;
+}
+
 export type AttachOutcome =
 	| {
 		ok: true;
@@ -108,12 +135,11 @@ export type AttachOutcome =
 		 */
 		takeover?: (names: ClientMessageOf<"resume">["sessions"] | undefined) => Promise<AttachOutcome>;
 		/**
-		 * The Planner turn begun last for the document where it runs now, as the server recorded it
-		 * (its pool runner's), and whether its client said it is saved: this link takes it as the turn
-		 * it ran last, so what the client says of that turn here, after a restart or a reconnect, is
-		 * heard.
+		 * What the server recorded of what the document's Planner ran where it runs now: this link
+		 * takes it as what it ran, so what the client says of it here, after a restart or a
+		 * reconnect, is heard.
 		 */
-		lastTurn?: { turn: string; flushed?: boolean };
+		saving?: PlannerSaving;
 	}
 	| { ok: false; code: RefusalCode; message: string };
 
@@ -211,12 +237,18 @@ export type LinkOptions = {
 	revalidate?(): Promise<boolean>;
 	/**
 	 * Why the document's Planner takes no new turn on this link now, though it stays attached (its
-	 * pool runner closes); nothing when it may. Asked before every turn starts, with the id the turn
-	 * will have, and answered once what it is decided from is known.
+	 * pool runner closes); nothing when it may. Asked before every turn starts, with what it is: one of
+	 * the Planner's own, with the id it will have, or a background job's; and answered once what it is
+	 * decided from is known. Where it may, its runner counts it as running from then.
 	 */
-	turnHeld?(turn: string): Promise<string | undefined>;
+	turnHeld?(start: TurnStart): Promise<string | undefined>;
 	/** Its client said whether the Planner turn `turn`, the one it ran last, is saved (`flushed`). */
-	flushed?(turn: string, flushed: boolean): void;
+	flushed?(turn: PlannerTurnId, flushed: boolean): void;
+	/**
+	 * Its client said whether the files a background job's turn `turn`, the one its session `session`
+	 * ran last, left are saved (`flushed`).
+	 */
+	jobFlushed?(session: string, turn: string, flushed: boolean): void;
 	/** Records the attached link and returns how to forget it. */
 	register?(channelId: string, link: AgentLink): () => void;
 	timeoutMs?: number;
@@ -420,8 +452,8 @@ type Port = {
 	kept(session: string): boolean;
 	/** Throws, closing the link, when the caller can no longer read the document. */
 	revalidate(): Promise<void>;
-	/** Why turn `turn` doesn't start on the link now (`LinkOptions.turnHeld`); nothing when it may. */
-	turnHeld(turn: string): Promise<string | undefined>;
+	/** Why a turn doesn't start on the link now (`LinkOptions.turnHeld`); nothing when it may. */
+	turnHeld(start: TurnStart): Promise<string | undefined>;
 	timeoutMs: number;
 	/** How long the client has to answer `start` or `fork`: longer for one that restores files. */
 	startTimeoutMs: number;
@@ -598,6 +630,8 @@ class RemoteSession {
 	/** Whether the client has acknowledged `start`: only a started session can be resumed. */
 	#acknowledged = false;
 	#current: Turn | undefined;
+	/** A turn is starting: let by its check (`turnHeld`), and not yet sent nor failed. */
+	#starting = false;
 	#closed = false;
 	/** The session's AI launch: the one the client holds, ended when the session is. */
 	#launchId: string | undefined;
@@ -654,6 +688,11 @@ class RemoteSession {
 	/** Whether a turn is under way: the Planner is replying. */
 	get replying(): boolean {
 		return this.#current !== undefined;
+	}
+
+	/** Whether a turn is starting: asked whether it may (`turnHeld`), and not yet sent nor failed. */
+	get starting(): boolean {
+		return this.#starting;
 	}
 
 	/** The id of the turn under way, if one is. */
@@ -1661,78 +1700,91 @@ class RemoteSession {
 		let { prompt, attachments } = promptParts(options.prompt, takesAttachments);
 		await this.#port.revalidate();
 		this.#ready();
-		// Every turn passes here, whoever started it: one held now never starts on this link.
+		// Every turn passes here, whoever started it: one held now never starts on this link. A
+		// Planner's own turn is named by its id; a background job's is none of the Planner's turns.
 		let id = crypto.randomUUID();
-		let held = await this.#port.turnHeld(id);
-		if (held) throw new Error(held);
-		this.#ready();
-		// Each turn runs on the AI accounts of whoever caused it, never on those of the turn before.
-		let payer = this.planner.payer?.();
-		await this.#payFor(payer);
-		this.#ready();
-		// A client that did not ask for option previews is not offered the tool that makes their images.
-		let previews = this.#port.features?.includes(AGENT_FEATURES.decisionOptionPreviews);
-		let offered = options.tools.filter(tool => tool.name !== "upload_plan_image" || previews);
-		let hostNames = offered.map(tool => tool.name);
-		let hostTools = this.planner.hostTools;
-		this.planner.hostTools = undefined;
-		let answers = this.#port.features?.includes(AGENT_FEATURES.retryTurn)
-			? this.planner.turnMessage
-			: undefined;
-		this.planner.turnMessage = undefined;
-		// The level is only ever one the client's own catalog listed for the model.
-		let thinkingLevel = this.#port.features?.includes(AGENT_FEATURES.capabilityCatalog)
-			? options.thinkingLevel
-			: undefined;
-		let turn: Turn = {
-			id,
-			emit: options.emit,
-			hostNames: new Set(hostNames),
-			own: new Set(),
-			ownCalls: new Set(),
-			hostIds: new Set(),
-			hostCalls: new Map(),
-			inputs: new Map(),
-			stopped: false,
-			withdrawn: false,
-			ended: false,
-			settle: Promise.withResolvers<void>(),
-			...(hostTools ? { hostTools } : {}),
-			listeners: [],
-			cursor: 0,
-			applied: 0,
-			decided: [],
-			reads: new Map(),
-		};
-		let sent = this.#port.send({
-			type: "turn",
-			session: this.id,
-			turn: turn.id,
-			prompt,
-			...(attachments.length ? { attachments } : {}),
-			...(options.instructions === undefined ? {} : { instructions: options.instructions }),
-			...(options.model ? { model: options.model } : {}),
-			...(thinkingLevel ? { thinkingLevel } : {}),
-			...(answers
-				? { message: answers.id, ...(answers.retry ? { retry: true as const } : {}) }
-				: {}),
-			tools: offered.map(tool => ({
-				name: tool.name,
-				...(tool.description === undefined ? {} : { description: tool.description }),
-				...(tool.inputSchema === undefined
-					? {}
-					: { inputSchema: tool.inputSchema as Record<string, never> }),
-			})),
-			...(options.responseFormat
-				? { responseFormat: options.responseFormat as ServerMessageOf<"turn">["responseFormat"] }
-				: {}),
-		});
-		if (!sent) throw new Error("The agent connection could not carry this turn.");
-		this.planner.onRemoteTurn?.({ session: this.id, turn: turn.id });
-		this.planner.activeTools = hostNames;
-		this.#current = turn;
-		this.#listen(turn, options.abortSignal);
-		return this.#control(turn);
+		let plannerTurn = plannerTurnOf(this.planner.isolated, id);
+		// From its check until it is sent, or fails to be, the turn is starting: where its runner counted
+		// it as running once its check let it, that holds meanwhile (`AgentLink.turnStarting`).
+		this.#starting = true;
+		try {
+			let held = await this.#port.turnHeld(
+				plannerTurn
+					? { kind: "planner", turn: plannerTurn }
+					: { kind: "job", session: this.id, turn: id },
+			);
+			if (held) throw new Error(held);
+			this.#ready();
+			// Each turn runs on the AI accounts of whoever caused it, never on those of the turn before.
+			let payer = this.planner.payer?.();
+			await this.#payFor(payer);
+			this.#ready();
+			// A client that did not ask for option previews is not offered the tool that makes their images.
+			let previews = this.#port.features?.includes(AGENT_FEATURES.decisionOptionPreviews);
+			let offered = options.tools.filter(tool => tool.name !== "upload_plan_image" || previews);
+			let hostNames = offered.map(tool => tool.name);
+			let hostTools = this.planner.hostTools;
+			this.planner.hostTools = undefined;
+			let answers = this.#port.features?.includes(AGENT_FEATURES.retryTurn)
+				? this.planner.turnMessage
+				: undefined;
+			this.planner.turnMessage = undefined;
+			// The level is only ever one the client's own catalog listed for the model.
+			let thinkingLevel = this.#port.features?.includes(AGENT_FEATURES.capabilityCatalog)
+				? options.thinkingLevel
+				: undefined;
+			let turn: Turn = {
+				id,
+				emit: options.emit,
+				hostNames: new Set(hostNames),
+				own: new Set(),
+				ownCalls: new Set(),
+				hostIds: new Set(),
+				hostCalls: new Map(),
+				inputs: new Map(),
+				stopped: false,
+				withdrawn: false,
+				ended: false,
+				settle: Promise.withResolvers<void>(),
+				...(hostTools ? { hostTools } : {}),
+				listeners: [],
+				cursor: 0,
+				applied: 0,
+				decided: [],
+				reads: new Map(),
+			};
+			let sent = this.#port.send({
+				type: "turn",
+				session: this.id,
+				turn: turn.id,
+				prompt,
+				...(attachments.length ? { attachments } : {}),
+				...(options.instructions === undefined ? {} : { instructions: options.instructions }),
+				...(options.model ? { model: options.model } : {}),
+				...(thinkingLevel ? { thinkingLevel } : {}),
+				...(answers
+					? { message: answers.id, ...(answers.retry ? { retry: true as const } : {}) }
+					: {}),
+				tools: offered.map(tool => ({
+					name: tool.name,
+					...(tool.description === undefined ? {} : { description: tool.description }),
+					...(tool.inputSchema === undefined
+						? {}
+						: { inputSchema: tool.inputSchema as Record<string, never> }),
+				})),
+				...(options.responseFormat
+					? { responseFormat: options.responseFormat as ServerMessageOf<"turn">["responseFormat"] }
+					: {}),
+			});
+			if (!sent) throw new Error("The agent connection could not carry this turn.");
+			this.planner.onRemoteTurn?.({ session: this.id, turn: turn.id });
+			this.planner.activeTools = hostNames;
+			this.#current = turn;
+			this.#listen(turn, options.abortSignal);
+			return this.#control(turn);
+		} finally {
+			this.#starting = false;
+		}
 	}
 
 	#ready(): void {
@@ -1888,15 +1940,17 @@ export class AgentLink {
 	 * The Planner turn sent last on this link, unsaved from then until, with `portable-idle`, the
 	 * client says it is saved (`flushed`): one aborted, destroyed or cut off before it ended stays
 	 * unsaved. A background job's isolated session never counts: it moves nothing of the Planner's.
-	 * Until it sends one, the turn the server recorded as begun last (`AttachOutcome.lastTurn`, its
+	 * Until it sends one, the turn the server recorded as begun last (`AttachOutcome.saving`, its
 	 * session not known), or one it took back as it resumed.
 	 */
-	#lastTurn: { session?: string; turn: string; flushed?: boolean } | undefined;
+	#lastTurn: { session?: string; turn: PlannerTurnId; flushed?: boolean } | undefined;
 	/**
-	 * Background jobs' sessions started on this link, the latest 64: what the client says of saving
-	 * one's turn may only make the Planner's latest turn count as unsaved, never as saved.
+	 * Background jobs' sessions whose files aren't known saved, each with its turn sent last: from
+	 * that turn's start until the job's own word on it says they are saved (`flushed: true`). Nothing
+	 * else makes them saved, not the Planner's word on its own turn. Until then the Planner isn't
+	 * saved either. With those the server recorded (`AttachOutcome.saving`), and those taken back.
 	 */
-	#jobSessions = new Set<string>();
+	#jobsUnsaved = new Map<string, string>();
 	/** Sessions held elsewhere that are waited on to be started again (`startSession`). */
 	#heldWaits = 0;
 	/**
@@ -1964,8 +2018,12 @@ export class AgentLink {
 		this.#port = {
 			send: message => {
 				// A Planner turn is unsaved from when it is sent.
-				if (message.type === "turn" && !this.#sessions.get(message.session)?.planner.isolated) {
-					this.#lastTurn = { session: message.session, turn: message.turn };
+				// A background job's files are unsaved from when its turn is sent.
+				if (message.type === "turn") {
+					let isolated = this.#sessions.get(message.session)?.planner.isolated;
+					let turn = plannerTurnOf(isolated, message.turn);
+					if (turn) this.#lastTurn = { session: message.session, turn };
+					else this.#jobsUnsaved.set(message.session, message.turn);
 				}
 				return this.#send(message);
 			},
@@ -2000,7 +2058,7 @@ export class AgentLink {
 				return found !== undefined && this.#keeps(found);
 			},
 			revalidate: () => this.#recheck(),
-			turnHeld: async turn => await options.turnHeld?.(turn),
+			turnHeld: async start => await options.turnHeld?.(start),
 			timeoutMs: options.timeoutMs ?? OPERATION_TIMEOUT_MS,
 			startTimeoutMs: options.features?.includes(AGENT_FEATURES.portableIdle)
 				? options.restoreTimeoutMs ?? RESTORE_TIMEOUT_MS
@@ -2369,29 +2427,33 @@ export class AgentLink {
 
 	/**
 	 * Whether the document's Planner may move to another machine and lose nothing: its client offers
-	 * `portable-idle`, it is idle (no turn running, no question open), and the Planner turn sent last
-	 * on this link was saved (`flushed: true`). A link that has run no turn yet says no: what an
-	 * earlier link of the client ran is unknown.
+	 * `portable-idle`, it is idle (no turn running, no question open), the Planner turn it ran last
+	 * was saved (`flushed: true`), and no background job's files are unsaved. A link that has run no
+	 * turn yet says no: what an earlier link of the client ran is unknown.
 	 */
 	get portable(): boolean {
 		if (!this.offersPortable || this.busy) return false;
-		return this.#lastTurn?.flushed === true;
-	}
-
-	/** Whether a Planner turn has run on this link: one that has run none has nothing to save. */
-	get ranTurn(): boolean {
-		return this.#lastTurn !== undefined;
+		return this.#lastTurn?.flushed === true && this.#jobsUnsaved.size === 0;
 	}
 
 	/**
-	 * Whether the client said, or would have, that the Planner turn sent last on this link left file
-	 * changes only on its machine: it offers `portable-idle` and that turn wasn't `flushed: true`.
-	 * Unknown, and so false, for a client without the feature or a link that ran no turn.
+	 * Whether a Planner turn, or a background job's, has run on this link: one that has run none has
+	 * nothing to save.
+	 */
+	get ranTurn(): boolean {
+		return this.#lastTurn !== undefined || this.#jobsUnsaved.size > 0;
+	}
+
+	/**
+	 * Whether the client said, or would have, that file changes are only on its machine: it offers
+	 * `portable-idle`, and the Planner turn it ran last wasn't `flushed: true`, or a background job's
+	 * files aren't known saved. Unknown, and so false, for a client without the feature or a link that
+	 * ran no turn.
 	 */
 	get unsaved(): boolean {
 		if (!this.#options.features?.includes(AGENT_FEATURES.portableIdle)) return false;
 		let last = this.#lastTurn;
-		return !!last && last.flushed !== true;
+		return !!last && last.flushed !== true || this.#jobsUnsaved.size > 0;
 	}
 
 	/** Whether the client waits on the document's members: a question it asked is still open. */
@@ -2411,6 +2473,13 @@ export class AgentLink {
 		return false;
 	}
 
+	/** Whether a turn is starting on the link: let by its check, and not yet sent nor failed. */
+	get turnStarting(): boolean {
+		if (this.#state === "closed" || this.#state === "suspended") return false;
+		for (let session of this.#sessions.values()) if (session.starting) return true;
+		return false;
+	}
+
 	/** Opens a Planner session on the client; throws when it cannot. */
 	async startSession(sessionId: string, planner: RemotePlanner): Promise<HarnessV1Session> {
 		if (this.#state !== "attached") throw new Error("The agent connection is not attached.");
@@ -2422,13 +2491,6 @@ export class AgentLink {
 			throw new Error("The remote Planner session is already open.");
 		}
 		await this.#recheck();
-		if (planner.isolated) {
-			this.#jobSessions.add(sessionId);
-			for (let old of this.#jobSessions) {
-				if (this.#jobSessions.size <= 64) break;
-				this.#jobSessions.delete(old);
-			}
-		}
 		let attempt = async () => {
 			let session = new RemoteSession(sessionId, planner, this.#port);
 			this.#sessions.set(sessionId, session);
@@ -2788,8 +2850,11 @@ export class AgentLink {
 				if (!opened[at] || !this.#sessions.has(session.id) || turn.state !== "waiting") return;
 				session.adopt(turn);
 				turns.push({ session: session.id, turn: turn.held.id, after: turn.held.after });
-				// The Planner turn it takes back is the one it ran last, unsaved until its client says.
-				if (!session.planner.isolated) this.#lastTurn = { session: session.id, turn: turn.held.id };
+				// The Planner turn it takes back is the one it ran last, unsaved until its client says; a
+				// job's leaves its files unsaved until the job says.
+				let taken = plannerTurnOf(session.planner.isolated, turn.held.id);
+				if (taken) this.#lastTurn = { session: session.id, turn: taken };
+				else this.#jobsUnsaved.set(session.id, turn.held.id);
 			});
 		}
 		this.#send({
@@ -3156,7 +3221,10 @@ export class AgentLink {
 		if (!outcome.ok) return this.#refuse(outcome.code, outcome.message);
 		this.#channelId = outcome.document.id;
 		this.#state = "attached";
-		if (outcome.lastTurn) this.#lastTurn = { ...outcome.lastTurn };
+		if (outcome.saving?.lastTurn) this.#lastTurn = { ...outcome.saving.lastTurn };
+		for (let [session, turn] of Object.entries(outcome.saving?.jobs ?? {})) {
+			this.#jobsUnsaved.set(session, turn);
+		}
 		let features = this.#options.features;
 		// A client that runs each turn on its own person's launch is told which person is its own.
 		let ai = this.#options.ai;
@@ -3300,21 +3368,21 @@ export class AgentLink {
 			case "flushed": {
 				// From a client that didn't offer the feature it says nothing, and the link goes on.
 				if (!this.#options.features?.includes(AGENT_FEATURES.portableIdle)) return;
-				// Only of the Planner turn it ran last (sent, taken back, or recorded so where it runs),
-				// the later word replacing the earlier; one of an older turn says nothing of it.
+				// Only of the Planner turn it ran last (sent, taken back, or recorded so where it runs), or
+				// of the turn a background job's session ran last, the later word replacing the earlier;
+				// one of an older turn says nothing of it.
 				let last = this.#lastTurn;
 				if (
 					last?.turn === message.turn
 					&& (last.session === undefined || last.session === message.session)
 				) {
 					this.#lastTurn = { ...last, session: message.session, flushed: message.flushed };
-				} else if (
-					// A background job's says what it left in the worktree: unsaved, so is the Planner's.
-					last?.flushed && !message.flushed && this.#jobSessions.has(message.session)
-				) {
-					this.#lastTurn = { ...last, flushed: false };
+					this.#options.flushed?.(last.turn, message.flushed);
+				} else if (this.#jobsUnsaved.get(message.session) === message.turn) {
+					// Only a job's own word makes its files saved.
+					if (message.flushed) this.#jobsUnsaved.delete(message.session);
+					this.#options.jobFlushed?.(message.session, message.turn, message.flushed);
 				} else return;
-				this.#options.flushed?.(this.#lastTurn.turn, this.#lastTurn.flushed === true);
 				if (!message.flushed) {
 					console.info(
 						`[agent] ${this.#channelId} kept ${message.omitted?.length ?? 0} things of its last `

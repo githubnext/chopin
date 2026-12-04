@@ -17,6 +17,7 @@ import { CONNECTOR_PROTOCOLS, registerExperimentRoutes } from "../experiments/ro
 import { MICROVMS } from "./microvms";
 import { testLease } from "../storage/contract-support";
 import type { GitHubApp } from "../github/app";
+import type { PlannerTurnId, TurnStart } from "../harness/remote/link";
 
 function fakeApp(): GitHubApp {
 	let n = 0;
@@ -123,10 +124,12 @@ export async function poolServer(opts: {
 		server = linkServer(auth, 300, undefined, 300, undefined, planners, {
 			// As main.ts wires them: a turn held on a runner that closes, and whether a turn is saved,
 			// stored with its runner.
-			turnHeld: async (id: string, turn: string) => await runtime.runnerTurnStart(id, turn),
-			flushed: (id: string, turn: string, flushed: boolean) =>
+			turnHeld: async (id: string, start: TurnStart) => await runtime.runnerTurnStart(id, start),
+			flushed: (id: string, turn: PlannerTurnId, flushed: boolean) =>
 				void runtime.runnerFlushed(id, turn, flushed),
-			lastTurn: (id: string, machineId: string) => runtime.runnerLastTurn(id, machineId),
+			jobFlushed: (id: string, session: string, turn: string, flushed: boolean) =>
+				void runtime.runnerJobFlushed(id, session, turn, flushed),
+			saving: (id: string, machineId: string) => runtime.runnerSaving(id, machineId),
 			// As the server's own: a hold is written at a hand-over and rebuilt by the next process.
 			options: {
 				store: {

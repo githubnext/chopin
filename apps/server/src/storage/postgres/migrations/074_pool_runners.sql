@@ -11,9 +11,13 @@ ALTER TABLE machines ADD COLUMN spent_at timestamptz;
 -- isn't known, as from when a turn starts until its client says. `planner_turn` numbers its turns:
 -- what its client says of a turn is written only while that turn is still the last one begun.
 -- `planner_turn_id` is that turn's id, as its link sent it (none for a Planner just placed), so the
--- client's next link, after a restart, hears what it says of that turn.
+-- client's next link, after a restart, hears what it says of that turn. `planner_jobs` names the
+-- background jobs whose files aren't known saved, each session with its turn begun last, from that
+-- turn's start until the job itself says they are: until then the Planner isn't saved, whatever its
+-- own turns say.
 ALTER TABLE machines ADD COLUMN planner_saved boolean;
 ALTER TABLE machines ADD COLUMN planner_turn integer;
 ALTER TABLE machines ADD COLUMN planner_turn_id text;
+ALTER TABLE machines ADD COLUMN planner_jobs jsonb;
 CREATE UNIQUE INDEX machines_live_runner ON machines (runner_key)
 	WHERE runner_key IS NOT NULL AND spent_at IS NULL AND revoked_at IS NULL;

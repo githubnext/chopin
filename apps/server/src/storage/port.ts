@@ -74,6 +74,7 @@ import type {
 	PlannerCredential,
 	PlannerLinkHold,
 	PlannerModelChoice,
+	PlannerRecord,
 	PoolCaps,
 	PoolOs,
 	PoolPairingKey,
@@ -276,16 +277,11 @@ export interface MachineStore {
 	/** Spend a pool machine at `now`: true only for the call that spent it. Spent is final. */
 	spend(id: string, now: Date): Promise<boolean>;
 	/**
-	 * A pool machine's Planner begins turn `turn`, whose id is `turnId` (or is placed: none): its
-	 * saved state is `saved` (none: not known), of that turn.
+	 * Writes what storage keeps of a pool machine's Planner (`record`), only while the number of the
+	 * turn begun there last is still `ifTurn` (none: no turn recorded yet), so a write decided from an
+	 * older record, however late it lands, changes nothing. True only where it was written.
 	 */
-	plannerTurn(id: string, turn: number, saved: boolean | undefined, turnId?: string): Promise<void>;
-	/**
-	 * Its client says turn `turn` is saved or not: recorded only while `turn` is still the last one
-	 * begun there, so a word of an older turn, however late it arrives, changes nothing. True only
-	 * where it was recorded.
-	 */
-	plannerSaved(id: string, turn: number, saved: boolean): Promise<boolean>;
+	plannerRecord(id: string, record: PlannerRecord, ifTurn: number | undefined): Promise<boolean>;
 	/** Add a repository the machine connected a checkout of, unless it already serves it. */
 	serve(id: string, repository: MachineRepository, tokenHash?: Uint8Array): Promise<void>;
 }

@@ -64,6 +64,7 @@ import { documentsPath } from "@chopin/protocol/document-url";
 import { documentUrl } from "../channels/document-url";
 import { isChannelId } from "../channels/id";
 import type { PlannerAttachments } from "../harness/remote/attachments";
+import type { PlannerTurnId, TurnStart } from "../harness/remote/link";
 import { attachedLink } from "../harness/remote/registry";
 import {
 	PLANNER_CREDENTIAL_KEPT_MS,
@@ -497,6 +498,22 @@ export const PLANNER_PATIENCE_MS = 2 * 60_000;
 const START_REASON_CHARS = 300;
 
 /** What a machine's connector last said about its Planner backend failing to start. */
+/**
+ * What storage has of a pool runner's Planner: the number of the turn begun (or Planner placed)
+ * there last, that turn's id (none for one placed), whether its client said it is saved (none: not
+ * known), and the background jobs whose files aren't known saved.
+ */
+type PlannerTurnRecord = {
+	n: number;
+	turn?: PlannerTurnId;
+	saved?: boolean;
+	/**
+	 * Its background jobs whose files aren't known saved, by session, each with its turn begun last:
+	 * from that turn's start until the job's own word on it says they are saved. Until then the
+	 * Planner isn't saved, whatever its own turns say.
+	 */
+	jobs: Record<string, string>;
+};
 type StartFailure = { attempts: number; reason: string; at: number };
 
 /**
@@ -751,8 +768,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				if (machine.plannerTurn !== undefined) {
 					plannerTurns.set(machine.id, {
 						n: machine.plannerTurn,
-						...(machine.plannerTurnId === undefined ? {} : { turn: machine.plannerTurnId }),
+						// Storage keeps only what a Planner session's turn wrote there.
+						...(machine.plannerTurnId === undefined
+							? {}
+							: { turn: machine.plannerTurnId as PlannerTurnId }),
 						...(machine.plannerSaved === undefined ? {} : { saved: machine.plannerSaved }),
+						jobs: machine.plannerJobs ?? {},
 					});
 				}
 				read.set(
@@ -822,6 +843,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		"lease",
 		"tick",
 		"turn-asked",
+		"turn-begin",
 		"drain-requested",
 		"undrain-requested",
 		"retire-requested",
@@ -845,6 +867,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				here: false,
 				attached: false,
 				turnRunning: false,
+				turnStarting: false,
 				waiting: false,
 				ranTurn: false,
 				portable: false,
@@ -870,6 +893,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			here,
 			attached: here && !!holder?.attached,
 			turnRunning: here && !!attachments?.busy(documentId),
+			turnStarting: here && !!attachments?.starting(documentId),
 			waiting: here && !!attachments?.waiting(documentId),
 			ranTurn: !!attachments?.ranTurn(documentId),
 			portable: !!attachments?.portable(documentId),
@@ -953,8 +977,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					if (effect.document) options.runnerChanged?.(effect.document);
 					break;
 				case "persist-placed":
-					// Best effort: where storage can't say saved, a restart takes it as not known.
-					await beginPlannerTurn(machineId, true).catch(error =>
+					// A Planner just placed has nothing unsaved, of its own or its jobs'. Best effort: where
+					// storage can't say so, a restart takes it as not known.
+					await plannerRecord(
+						machineId,
+						from => ({ n: (from?.n ?? 0) + 1, saved: true, jobs: {} }),
+					).catch(error =>
 						console.error("chopin: could not record a pool runner's Planner placed -", error)
 					);
 					break;
@@ -5432,11 +5460,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function runnerTurnHeld(documentId: string): Promise<boolean> {
 		await readPoolRunners();
 		let machineId = options.attachments?.()?.holding(documentId)?.machineId;
-		if (machineId === undefined) return false;
-		let state = runnerOf(machineId);
-		if (runnerDocument(state) !== documentId) return false;
+		if (machineId === undefined || runnerDocument(runnerOf(machineId)) !== documentId) return false;
 		let covered = await runnerCovers(machineId, documentId);
-		if (!closingAt(state, auth.clock().getTime(), covered)) return false;
+		// On the runner as it is once that is known.
+		let state = runnerOf(machineId);
+		if (
+			runnerDocument(state) !== documentId || !closingAt(state, auth.clock().getTime(), covered)
+		) return false;
 		// Its runner hears what its Planner did since the last settle before it closes, so a turn under
 		// way, or one not saved, is kept to its save bound; then the turn asked.
 		void connections.locked("pool", async () => {
@@ -5454,101 +5484,158 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return runnerDocument(runnerOf(machineId)) === documentId ? machineId : undefined;
 	}
 	/**
-	 * Before a turn starts on a document's attached Planner: `held` where its runner starts nothing
-	 * new (`runnerTurnHeld`); else, on a runner, whether its last turn is saved is first stored as not
-	 * known, so a restart in the middle of the turn, or before its client says it saved, never reads a
-	 * saved state from before it: `unrecorded`, and the turn doesn't start, where storage can't.
+	 * Before a turn starts on a document's attached Planner, on its runner: one step of the runner,
+	 * under the line's lock, decides it (`turn-begin`). `held` where the runner starts nothing new now;
+	 * else the runner counts it as running from then, so a close that comes before it is sent keeps
+	 * it to its end. Its start is then stored, after every change of the record asked before, so a
+	 * restart in the middle of it, or before its client says it saved, never reads a saved state from
+	 * before it: `unrecorded`, and the turn doesn't start, where storage can't. A turn of the
+	 * Planner's own begins its next turn; a background job's only makes its files unsaved.
 	 */
 	async function runnerTurnStart(
 		documentId: string,
-		turn: string,
+		start: TurnStart,
 	): Promise<"held" | "unrecorded" | undefined> {
-		if (await runnerTurnHeld(documentId)) return "held";
-		let machineId = attachedRunner(documentId);
-		if (machineId === undefined) return undefined;
-		try {
-			await beginPlannerTurn(machineId, undefined, turn);
-		} catch (error) {
-			console.error("chopin: could not record a pool runner's Planner turn starting -", error);
-			return "unrecorded";
-		}
-		return undefined;
+		await readPoolRunners();
+		let begun = await connections.locked("pool", async () => {
+			let machineId = attachedRunner(documentId);
+			if (machineId === undefined) return undefined;
+			return { machineId, effects: await runnerEvent(machineId, { type: "turn-begin" }) };
+		});
+		if (!begun) return undefined;
+		if (!begun.effects) return "unrecorded";
+		if (begun.effects.some(effect => effect.type === "hold-turn")) return "held";
+		let { machineId } = begun;
+		let recorded = await plannerRecord(
+			machineId,
+			start.kind === "planner"
+				? from => ({ n: (from?.n ?? 0) + 1, turn: start.turn, jobs: from?.jobs ?? {} })
+				// A job's files are unsaved from its start: the Planner is, until the job says they are saved.
+				: from => ({
+					...from ?? { n: 0 },
+					saved: undefined,
+					jobs: { ...from?.jobs, [start.session]: start.turn },
+				}),
+		).catch(error => {
+			console.error("chopin: could not record a pool runner's turn starting -", error);
+			return false;
+		});
+		return recorded ? undefined : "unrecorded";
 	}
 	/**
 	 * A document's attached Planner's client said whether its last turn, `turn`, is saved
-	 * (`flushed`): on its runner, kept only while `turn` is the turn begun last there, by its id, so a
-	 * word of an older turn changes nothing, whenever it comes. Storage keeps it, read back after a
-	 * restart, by that turn's number: one whose write lands after a later turn began changes nothing
-	 * either. Its runner hears it once stored; one not stored stays not known.
+	 * (`flushed`): on its runner, kept only while `turn` is the turn begun last there, by its id,
+	 * after every change of its record asked before, so a word of an older turn changes nothing,
+	 * whenever it comes. While a background job's files aren't known saved, it never makes the
+	 * Planner saved. Its runner hears it once stored; one not stored stays not known.
 	 */
-	async function runnerFlushed(documentId: string, turn: string, flushed: boolean) {
-		let machineId = runnerStates ? attachedRunner(documentId) : undefined;
-		let last = machineId === undefined ? undefined : plannerTurns.get(machineId);
-		if (machineId === undefined || last === undefined) return;
-		if (last.turn !== turn) {
-			console.info(
-				`chopin: pool machine ${machineId}'s word of an older Planner turn was not kept`,
-			);
-			return;
-		}
-		last.saved = flushed;
-		let { n } = last;
-		let recorded = await plannerWrite(
-			machineId,
-			() => auth.storage.machines.plannerSaved(machineId, n, flushed),
-		).catch(error => {
-			console.error("chopin: could not record whether a pool runner's Planner saved -", error);
-			return false;
+	async function runnerFlushed(documentId: string, turn: PlannerTurnId, flushed: boolean) {
+		await plannerSaid(documentId, from => {
+			if (from?.turn !== turn) return undefined;
+			if (flushed && Object.keys(from.jobs).length) return from;
+			return { ...from, saved: flushed };
 		});
-		if (!recorded) return;
-		// A closing runner whose Planner waited only on this to stop stops now, not at its next tick.
-		if (flushed) {
+	}
+	/**
+	 * A background job's client said whether its files, as its turn `turn` in `session` left them,
+	 * are saved (`flushed`): only its own word on the turn it began last there makes them so.
+	 */
+	async function runnerJobFlushed(
+		documentId: string,
+		session: string,
+		turn: string,
+		flushed: boolean,
+	) {
+		await plannerSaid(documentId, from => {
+			if (from?.jobs[session] !== turn) return undefined;
+			if (!flushed) return from;
+			let { [session]: _saved, ...jobs } = from.jobs;
+			return { ...from, jobs };
+		});
+	}
+	/**
+	 * What a client said of its files, on the document's runner, as `change` makes the runner's
+	 * Planner record of it (none: of nothing that runs there now). Its runner hears it once stored,
+	 * so a closing runner whose Planner waited only on this to stop stops now, not at its next tick.
+	 */
+	async function plannerSaid(
+		documentId: string,
+		change: (from: PlannerTurnRecord | undefined) => PlannerTurnRecord | undefined,
+	) {
+		let machineId = runnerStates ? attachedRunner(documentId) : undefined;
+		if (machineId === undefined) return;
+		let recorded = await plannerRecord(machineId, change).catch(error => {
+			console.error("chopin: could not record whether a pool runner's Planner saved -", error);
+			return undefined;
+		});
+		if (recorded === false) {
+			console.info(`chopin: pool machine ${machineId}'s word of an older turn was not kept`);
+		}
+		if (recorded) {
 			await connections.locked("pool", () => runnerEvent(machineId, { type: "tick" })).catch(
 				error => console.error("chopin: could not tell a pool runner its Planner saved -", error),
 			);
 		}
 	}
 	/**
-	 * What a link attaching from `machineId` for a document's Planner takes as the turn it ran last
-	 * (`AttachOutcome.lastTurn`): on the document's runner, the turn begun last there and whether its
-	 * client said it is saved, so what it says of that turn on this link, after a restart or a
-	 * reconnect, is heard. None where it runs no turn of the document's runner.
+	 * What a link attaching from `machineId` for a document's Planner takes as what it ran there
+	 * (`AttachOutcome.saving`): on the document's runner, the turn begun last there and whether its
+	 * client said it is saved, and the background jobs whose files aren't known saved, as storage
+	 * has them, so what it says of them on this link, after a restart or a reconnect, is heard. None
+	 * where it runs nothing of the document's runner.
 	 */
-	async function runnerLastTurn(documentId: string, machineId: string) {
+	async function runnerSaving(documentId: string, machineId: string) {
 		await readPoolRunners();
 		if (!isPoolMachine(machineId) || runnerDocument(runnerOf(machineId)) !== documentId) {
 			return undefined;
 		}
 		let last = plannerTurns.get(machineId);
-		if (last?.turn === undefined) return undefined;
-		return { turn: last.turn, ...(last.saved === undefined ? {} : { flushed: last.saved }) };
+		if (!last) return undefined;
+		return {
+			...(last.turn === undefined
+				? {}
+				: {
+					lastTurn: {
+						turn: last.turn,
+						...(last.saved === undefined ? {} : { flushed: last.saved }),
+					},
+				}),
+			...(Object.keys(last.jobs).length ? { jobs: { ...last.jobs } } : {}),
+		};
 	}
 	/**
-	 * What each pool runner recorded last of its Planner's turns, as it asked storage to keep it: the
-	 * number of the turn begun (or Planner placed) there last, that turn's id (none for one placed),
-	 * and whether its client said it is saved (none: not known).
+	 * What storage has of each pool runner's Planner (`PlannerTurnRecord`). Read back with the runners
+	 * (`readPoolRunners`); changed only by `plannerRecord`, once storage has the change.
 	 */
-	let plannerTurns = new Map<string, { n: number; turn?: string; saved?: boolean }>();
-	/**
-	 * A runner's Planner begins turn `turn` (or is placed: none), saved as `saved` so far: it is
-	 * numbered next, and stored in order with what else is written of it.
-	 */
-	function beginPlannerTurn(machineId: string, saved: boolean | undefined, turn?: string) {
-		let n = (plannerTurns.get(machineId)?.n ?? 0) + 1;
-		plannerTurns.set(machineId, {
-			n,
-			...(turn === undefined ? {} : { turn }),
-			...(saved === undefined ? {} : { saved }),
-		});
-		return plannerWrite(
-			machineId,
-			() => auth.storage.machines.plannerTurn(machineId, n, saved, turn),
-		);
-	}
-	/** Each pool runner's Planner state writes, one after another, in the order they were asked. */
+	let plannerTurns = new Map<string, PlannerTurnRecord>();
+	/** Each pool runner's Planner record's changes, one after another, in the order they were asked. */
 	let plannerWrites = new Map<string, Promise<unknown>>();
-	function plannerWrite<T>(machineId: string, write: () => Promise<T>): Promise<T> {
-		let done = (plannerWrites.get(machineId) ?? Promise.resolve()).then(write, write);
+	/**
+	 * Changes a runner's Planner record, after every change of it asked before: `change` decides, from
+	 * the record as storage has it then, what it becomes (none, or the record itself: nothing). It is
+	 * written whole, only while storage's turn number is still the one it was decided from, and the
+	 * record here changes only once storage took it. True where it changed; false where `change`
+	 * decided nothing or storage refused it; throws what storage throws, the record unchanged.
+	 */
+	function plannerRecord(
+		machineId: string,
+		change: (from: PlannerTurnRecord | undefined) => PlannerTurnRecord | undefined,
+	): Promise<boolean> {
+		let done = (plannerWrites.get(machineId) ?? Promise.resolve()).then(async () => {
+			let from = plannerTurns.get(machineId);
+			let to = change(from);
+			if (!to) return false;
+			if (to === from) return true;
+			let written = await auth.storage.machines.plannerRecord(machineId, {
+				plannerTurn: to.n,
+				...(to.turn === undefined ? {} : { plannerTurnId: to.turn }),
+				...(to.saved === undefined ? {} : { plannerSaved: to.saved }),
+				...(Object.keys(to.jobs).length ? { plannerJobs: to.jobs } : {}),
+			}, from?.n);
+			if (!written) return false;
+			plannerTurns.set(machineId, to);
+			return true;
+		});
 		plannerWrites.set(machineId, done.catch(() => {}));
 		return done;
 	}
@@ -6665,7 +6752,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		runnerTurnHeld,
 		runnerTurnStart,
 		runnerFlushed,
-		runnerLastTurn,
+		runnerJobFlushed,
+		runnerSaving,
 		runnerState,
 		/** Storage's runners read, as before anything is admitted: `runnerState` holds them after. */
 		runnersRead: () => readPoolRunners(),

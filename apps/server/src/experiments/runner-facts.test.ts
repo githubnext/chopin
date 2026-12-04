@@ -2,7 +2,12 @@ import { expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 
-import { runnerFactSiteName, runnerFactSites, runnerReadSites } from "../testing/runner-fact-sites";
+import {
+	mirrorWriteSites,
+	runnerFactSiteName,
+	runnerFactSites,
+	runnerReadSites,
+} from "../testing/runner-fact-sites";
 import type { RunnerReadSite } from "../testing/runner-fact-sites";
 import type { RunnerState } from "./runner-machine";
 
@@ -238,5 +243,42 @@ test("the scan finds a runner's state read off its predicates, and an effect car
 		["d()", "field", "runners().get(id)?.pending"],
 		["f()", "effect", "auth.storage.machines.spend"],
 		["f()", "effect", "movePoolPlanner"],
+	]);
+});
+
+/**
+ * What the server keeps of each runner's Planner's turns is a copy of what storage has: it changes
+ * where storage is read back (`readPoolRunners`), or in its one writer (`plannerRecord`) once that
+ * awaited storage, never before.
+ */
+test("the server's copy of a runner's Planner record changes only after storage took the change, or where it is read back", () => {
+	let routes = sources(ROOT).filter(({ file }) => file === "experiments/routes.ts");
+	let sites = mirrorWriteSites(routes, new Set(["plannerTurns"]));
+	let early = sites.filter(site =>
+		!(site.scope === "readPoolRunners()" || site.scope === "plannerRecord()" && site.afterAwait)
+	).map(site => `${site.file}:${site.line}: ${site.written} (in ${site.scope})`);
+	expect(early).toEqual([]);
+	// The scan still sees both places.
+	expect(new Set(sites.map(site => site.scope))).toEqual(
+		new Set(["readPoolRunners()", "plannerRecord()"]),
+	);
+});
+
+test("the scan finds a copy changed before its write, and one changed through what it read", () => {
+	let sites = mirrorWriteSites([{
+		file: "probe.ts",
+		text: `
+			let kept = new Map();
+			async function before(id) { kept.set(id, 1); await write(); }
+			async function through(id) { let last = kept.get(id); last.saved = true; await write(); }
+			async function after(id) { await write(); kept.set(id, 2); }
+			function later(id) { return write().then(async () => { await write(); kept.delete(id); }); }
+		`,
+	}], new Set(["kept"]));
+	expect(sites.map(({ scope, afterAwait }) => [scope, afterAwait])).toEqual([
+		["before()", false],
+		["through()", false],
+		["after()", true],
+		["later()", true],
 	]);
 });
