@@ -314,6 +314,139 @@ test("connect --pool refuses a checkout or --sandbox-write, and pairs with nothi
 	}
 });
 
+test("connect --pool --prepare stages a pool machine's image with the settings given, and pairs nothing, installs no service and asks Chopin nothing", async () => {
+	let prepared = await connect("nothing", [
+		"--pool",
+		"--prepare",
+		"--capability",
+		"size:8",
+		"--env",
+		"PDD_KIT_IMAGE=1",
+		"--",
+		"agent",
+	]);
+	expect(prepared.code, prepared.stderr).toBe(0);
+	expect(prepared.stdout).toContain("✓ Prepared this pool machine for its image");
+	expect(prepared.requests).toEqual([]);
+	let saved = JSON.parse(await readFile(join(prepared.directory, "config.json"), "utf8")).connect;
+	expect(saved).toMatchObject({
+		server: prepared.url,
+		pool: true,
+		capabilities: ["size:8"],
+		env: { PDD_KIT_IMAGE: "1" },
+		prepared: { version: VERSION, tools: [] },
+	});
+	expect(existsSync(join(prepared.directory, "machine.json"))).toBe(false);
+	// Staged again, as an image's build may: the same, and still nothing asked.
+	let again = await connect(
+		"nothing",
+		["--pool", "--prepare", "--capability", "size:8", "--env", "PDD_KIT_IMAGE=1", "--", "agent"],
+		prepared.directory,
+	);
+	expect(again.code, again.stderr).toBe(0);
+	expect(again.requests).toEqual([]);
+	// It pairs nothing and installs no service, and stages only a pool machine's image.
+	for (
+		let refused of [["--install-service"], ["--attest", "api://chopin-pool"], ["--name", "pool-1"]]
+	) {
+		let said = await connect("nothing", [
+			"--pool",
+			"--prepare",
+			"--capability",
+			"size:8",
+			...refused,
+			"--",
+			"agent",
+		]);
+		expect(said.code).toBe(2);
+		expect(said.stderr).toContain(
+			`--prepare pairs nothing and installs no service, so it takes no ${refused[0]}`,
+		);
+		expect(said.requests).toEqual([]);
+	}
+	let unpooled = await connect("nothing", ["--prepare", "--", "agent"]);
+	expect(unpooled.stderr).toContain("--prepare stages a pool machine's image; add --pool.");
+});
+
+test("a prepared image's machine boots on the settings saved, takes none of its own, and starts nothing when another chopin or install folder is there", async () => {
+	let key = `chopin_pk_${"K".repeat(43)}`;
+	let prepare =
+		(version: string, installFrom?: string) => async (directory: string, url: string) => {
+			await writeFile(
+				join(directory, "config.json"),
+				JSON.stringify({
+					connect: {
+						server: url,
+						command: ["agent"],
+						planners: [],
+						plannerCommand: [],
+						pool: true,
+						capabilities: ["size:8"],
+						env: { PDD_KIT_IMAGE: "1" },
+						...installFrom ? { installFrom } : {},
+						prepared: {
+							version,
+							mxc: { version: "1.1.0", sha256: "" },
+							tools: [],
+							...installFrom ? { installFrom: "not-what-it-holds" } : {},
+						},
+					},
+				}),
+			);
+		};
+	let booted = await connect(
+		"nothing",
+		["--pool"],
+		undefined,
+		{ CHOPIN_POOL_KEY: key },
+		prepare(VERSION),
+	);
+	expect(booted.code, booted.stderr).toBe(0);
+	expect(booted.stdout).toContain("✓ Connected.");
+	expect(booted.about[0]?.[CONNECTOR_CAPABILITIES_HEADER]).toBe(
+		`os:${process.platform === "win32" ? "windows" : "linux"},arch:${process.arch},size:8`,
+	);
+	let saved = JSON.parse(await readFile(join(booted.directory, "config.json"), "utf8")).connect;
+	expect(saved).toMatchObject({ env: { PDD_KIT_IMAGE: "1" }, prepared: { version: VERSION } });
+	// Settings of its own are refused: the image is where they come from.
+	let given = await connect(
+		"nothing",
+		["--pool", "--env", "OTHER=1", "--", "agent"],
+		undefined,
+		{ CHOPIN_POOL_KEY: key },
+		prepare(VERSION),
+	);
+	expect(given.code).toBe(2);
+	expect(given.stderr).toContain(
+		"This pool machine was prepared for its image and runs on the settings saved then, so it takes no --env or an agent command or checkout.",
+	);
+	// Another chopin, or a folder its tools were built from that changed since: nothing starts.
+	let older = await connect(
+		"nothing",
+		["--pool"],
+		undefined,
+		{ CHOPIN_POOL_KEY: key },
+		prepare("0.0.1"),
+	);
+	expect(older.code).toBe(1);
+	expect(older.stderr).toContain(
+		`prepared by chopin 0.0.1, and this is chopin ${VERSION}, so nothing started`,
+	);
+	let folder = await mkdtemp(join(scratch, "install-from-"));
+	let changed = await connect(
+		"nothing",
+		["--pool"],
+		undefined,
+		{ CHOPIN_POOL_KEY: key },
+		prepare(VERSION, folder),
+	);
+	expect(changed.code).toBe(1);
+	expect(changed.stderr).toContain(
+		`${folder} isn't what it was when this pool machine's image was prepared`,
+	);
+	for (let refused of [given, older, changed]) expect(refused.requests).toEqual([]);
+});
+
 test("a refused host is told with how to allow it, the host's loopback as its port there, and a microVM's own loopback with where it is reached instead", () => {
 	let listed = refusalWords("registry.corp.example", 443, "not listed");
 	expect(listed).toStartWith(

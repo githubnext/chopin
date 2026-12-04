@@ -47,7 +47,7 @@ import { launchGate } from "./launch-gate";
 import { PLANNER_DISK_SWEEP_MS, sweepPlannerDisks } from "./planner-disks";
 import { delay } from "./reconnect";
 import { runWork } from "./run";
-import { type ConnectSettings, readConfig, updateConfig } from "./config";
+import { type ConnectSettings, type PreparedPool, readConfig, updateConfig } from "./config";
 import {
 	CONNECT_FIRST,
 	installService,
@@ -67,6 +67,8 @@ import { collectStatus, formatStatus, type ServerSource } from "./status";
 import { removeReplaced, update } from "./update";
 import { checkouts as machineCheckouts, registerCheckouts } from "./checkouts";
 import { VERSION } from "./version";
+import { MXC_RELEASE } from "./windows-mxc";
+import { installInputs } from "./images";
 import {
 	checkFolder,
 	machineReport,
@@ -244,7 +246,7 @@ async function pairCommand(args: string[], injected: Injected = {}) {
 	let attest = attestedAs(joinsPool, parsed.options.get("attest"));
 	let clientId = attestingIdentity(attest, parsed.options.get("attest-client-id"));
 	// A machine that can't run agents in microVMs is never paired: it could run no work.
-	let support = requireSupport(injected.support);
+	let support = requireSupport(injected.support, { pool: joinsPool });
 	let pool = joinsPool && !attest ? poolKey() : undefined;
 	let key = joinsPool ? undefined : pairingKey(parsed.options.get("key"));
 	let output = createOutput();
@@ -520,9 +522,86 @@ export function refusalWords(host: string, port: number, why: string) {
 		+ `--sandbox-host ${allowed}, then service install again if it runs as a service.`;
 }
 
+/** The settings a connect may be given, which a prepared image's boot is given none of. */
+const SETTINGS_LISTS = [
+	"planner",
+	"env",
+	"checkout",
+	"sandbox-host",
+	"sandbox-write",
+	"sandbox-hide",
+	"install",
+	"planner-install",
+	"capability",
+];
+const SETTINGS_OPTIONS = ["planner-command", "keep-runs", "agent", "install-from"];
+
+/**
+ * `--prepare` stages a pool machine's image: it needs `--pool`, and takes nothing that pairs, names
+ * the machine or installs a service, which its boot does.
+ */
+function refusePrepareWith(parsed: ReturnType<typeof parseArgs>) {
+	if (!parsed.flags.has("pool")) {
+		throw new UsageError("--prepare stages a pool machine's image; add --pool.");
+	}
+	let refused = [
+		...["install-service", "service", "skip-check"].filter(flag => parsed.flags.has(flag)),
+		...["key", "name", "attest", "attest-client-id"].filter(option => parsed.options.has(option)),
+	];
+	if (refused.length) {
+		throw new UsageError(
+			`--prepare pairs nothing and installs no service, so it takes no ${
+				refused.map(name => `--${name}`).join(" or ")
+			}.`,
+		);
+	}
+}
+
+/** A prepared image's boot runs on what `--prepare` saved, and is given no settings of its own. */
+function refusePreparedWith(parsed: ReturnType<typeof parseArgs>) {
+	let given = [
+		...SETTINGS_LISTS.filter(name => parsed.lists.has(name)).map(name => `--${name}`),
+		...SETTINGS_OPTIONS.filter(name => parsed.options.has(name)).map(name => `--${name}`),
+		...parsed.flags.has("no-planner-spare") ? ["--no-planner-spare"] : [],
+		...parsed.positional.length || parsed.rest ? ["an agent command or checkout"] : [],
+	];
+	if (given.length) {
+		throw new UsageError(
+			`This pool machine was prepared for its image and runs on the settings saved then, so it takes no ${
+				given.join(" or ")
+			}. Make the image again with ${SELF} connect --pool --prepare to change them.`,
+		);
+	}
+}
+
+/**
+ * Refuses to start a prepared image's machine whose staged files aren't the ones `--prepare`
+ * recorded: another chopin, or a different `--install-from` folder. Nothing is paired.
+ */
+async function checkPrepared(record: PreparedPool, installFrom: string | undefined) {
+	let again = `Make the image again with ${SELF} connect --pool --prepare.`;
+	if (record.version !== VERSION) {
+		throw new Error(
+			`This pool machine's image was prepared by chopin ${record.version}, and this is chopin ${VERSION}, so nothing started. ${again}`,
+		);
+	}
+	if (record.installFrom !== undefined) {
+		let now = installFrom === undefined
+			? undefined
+			: await installInputs(installFrom).catch(() => undefined);
+		if (now !== record.installFrom) {
+			throw new Error(
+				`${
+					installFrom ?? "The --install-from folder"
+				} isn't what it was when this pool machine's image was prepared, so nothing started. ${again}`,
+			);
+		}
+	}
+}
+
 export async function connect(args: string[], injected: Injected = {}) {
 	let parsed = parseArgs(args, {
-		flags: ["service", "install-service", "skip-check", "no-planner-spare", "pool"],
+		flags: ["service", "install-service", "skip-check", "no-planner-spare", "pool", "prepare"],
 		options: [
 			"planner-command",
 			"key",
@@ -547,7 +626,24 @@ export async function connect(args: string[], injected: Injected = {}) {
 	});
 	let service = parsed.flags.has("service");
 	let directory = stateDirectory();
-	let saved = service ? (await readConfig(directory)).service?.settings : undefined;
+	let config = await readConfig(directory);
+	let saved = service ? config.service?.settings : undefined;
+	/**
+	 * `--prepare`, as a pool machine's image is made: everything connect would fetch or build is
+	 * staged, with the settings given, and nothing is paired or installed (see `preparedRecord`).
+	 */
+	let preparing = parsed.flags.has("prepare");
+	if (preparing) refusePrepareWith(parsed);
+	/**
+	 * The settings a prepared image's boot runs on (`connect --pool --attest … --install-service`, given
+	 * no settings of its own): what `--prepare` saved. A boot given settings is refused, so the image
+	 * stays the one place they come from.
+	 */
+	let prepared = !service && !preparing && parsed.flags.has("pool") && config.connect?.prepared
+		? config.connect
+		: undefined;
+	if (prepared) refusePreparedWith(parsed);
+	let given = saved ?? prepared;
 	if (
 		service
 		&& (parsed.positional.length || parsed.rest || parsed.lists.size
@@ -583,7 +679,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 		}
 	}
 	/** `--capability`: what this machine has that a launch may need, besides its OS and architecture. */
-	let capabilities = saved?.capabilities ?? checkCapabilities(parsed.lists.get("capability") ?? []);
+	let capabilities = given?.capabilities ?? checkCapabilities(parsed.lists.get("capability") ?? []);
 	// Read once and cleared from the environment, so neither the agent nor the service sees it.
 	let key = poolMachine ? undefined : pairingKey(parsed.options.get("key"));
 	/** `--attest`: the audience its VM's attested identity pairs it into the pool for, kept for status. */
@@ -607,9 +703,9 @@ export async function connect(args: string[], injected: Injected = {}) {
 	/** Set once connected under --install-service, which then stops to install. */
 	let install = false;
 	/** `--agent <id>`: a built-in agent, whose command takes what follows `--` as extra arguments. */
-	let agentId = saved ? saved.agent : parsed.options.get("agent");
-	let builtIn = !saved && agentId !== undefined ? builtInAgent(agentId) : undefined;
-	let command = saved?.command
+	let agentId = given ? given.agent : parsed.options.get("agent");
+	let builtIn = !given && agentId !== undefined ? builtInAgent(agentId) : undefined;
+	let command = given?.command
 		?? (builtIn ? acpCommand(builtIn, parsed.rest ?? []) : parsed.rest)
 		?? JSON.parse(process.env.CHOPIN_ACP_COMMAND ?? "[]");
 	if (
@@ -618,9 +714,9 @@ export async function connect(args: string[], injected: Injected = {}) {
 	) {
 		throw new Error(USAGE);
 	}
-	let plannerDocuments = saved?.planners ?? parsed.lists.get("planner") ?? [];
+	let plannerDocuments = given?.planners ?? parsed.lists.get("planner") ?? [];
 	let plannerLine = parsed.options.get("planner-command");
-	let plannerCommand = saved?.plannerCommand ?? (plannerLine === undefined
+	let plannerCommand = given?.plannerCommand ?? (plannerLine === undefined
 		? JSON.parse(process.env.CHOPIN_PLANNER_COMMAND ?? "[]")
 		: commandWords(plannerLine));
 	// A Planner command alone lets Chopin ask this machine to run the Planner of a document its
@@ -633,24 +729,26 @@ export async function connect(args: string[], injected: Injected = {}) {
 		throw new Error(`--planner <document URL> needs --planner-command <command>.\n\n${USAGE}`);
 	}
 	// A built-in agent's own variables come first, so an --env for one of them wins.
-	let env = saved?.env ?? environment([...builtIn?.env ?? [], ...parsed.lists.get("env") ?? []]);
+	let env = given?.env ?? environment([...builtIn?.env ?? [], ...parsed.lists.get("env") ?? []]);
 	/** What a guest launch's agent gets of `env`: the built-in agent's own variables, no owner's. */
 	let agentEnv = environment(AGENTS.find(item => item.id === agentId)?.env ?? []);
-	let keepRuns = saved ? saved.keepRuns : runsToKeep(parsed.options.get("keep-runs"));
+	let keepRuns = given ? given.keepRuns : runsToKeep(parsed.options.get("keep-runs"));
 	// `--no-planner-spare`, or CHOPIN_PLANNER_SPARE=0 in chopin's own environment: no spare Planners.
 	// A pool machine keeps none: a spare boots for a repository before anyone's launch asks.
-	let spareOff = (saved ? saved.plannerSpare === false : parsed.flags.has("no-planner-spare"))
+	let spareOff = (given ? given.plannerSpare === false : parsed.flags.has("no-planner-spare"))
 		|| process.env.CHOPIN_PLANNER_SPARE === "0";
-	let sandboxSettings: SandboxSettings = saved
-		? sandboxSaved(saved.sandbox)
+	let sandboxSettings: SandboxSettings = given
+		? sandboxSaved(given.sandbox)
 		: sandboxChoice(
 			parsed.lists.get("sandbox-host") ?? [],
 			parsed.lists.get("sandbox-write") ?? [],
 			parsed.lists.get("sandbox-hide") ?? [],
 		);
-	let agentInstall = saved?.install ?? parsed.lists.get("install");
-	let plannerInstall = saved?.plannerInstall ?? parsed.lists.get("planner-install");
-	let installFrom = saved ? saved.installFrom : installFolder(parsed.options.get("install-from"));
+	let agentInstall = given?.install ?? parsed.lists.get("install");
+	let plannerInstall = given?.plannerInstall ?? parsed.lists.get("planner-install");
+	let installFrom = given ? given.installFrom : installFolder(parsed.options.get("install-from"));
+	// What a prepared image staged is what this chopin finds, or nothing is paired.
+	if (prepared?.prepared) await checkPrepared(prepared.prepared, installFrom);
 	if (installFrom !== undefined && !agentInstall?.length && !plannerInstall?.length) {
 		throw new Error(
 			"--install-from names a folder for the commands of --install and --planner-install to read, "
@@ -667,11 +765,11 @@ export async function connect(args: string[], injected: Injected = {}) {
 		...(installFrom === undefined ? {} : { installFrom }),
 	});
 	if (service && process.platform === "win32") appendOutput(logPath("win32", directory));
-	let url = saved?.server ?? await server();
+	let url = given?.server ?? await server();
 	// The checkouts its work in their repositories runs from: `--checkout` and any positional path,
 	// each a GitHub checkout. Work in any other repository runs in a clone made on demand.
-	let registered = saved
-		? saved.checkouts ?? (saved.checkout ? await registerCheckouts([saved.checkout]) : {})
+	let registered = given
+		? given.checkouts ?? (given.checkout ? await registerCheckouts([given.checkout]) : {})
 		: await registerCheckouts(
 			[...parsed.positional, ...parsed.lists.get("checkout") ?? []].map(path => resolve(path)),
 		);
@@ -703,6 +801,8 @@ export async function connect(args: string[], injected: Injected = {}) {
 			? await savedCommand(plannerCommand, process.cwd())
 			: plannerCommand,
 	};
+	/** What `--prepare` staged, kept with the settings it was staged for. */
+	let preparedRecord = prepared?.prepared;
 	let save = () =>
 		updateConfig(directory, value => {
 			value.connect = {
@@ -722,6 +822,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 				...(poolMachine ? { pool: true as const } : {}),
 				...(capabilities.length ? { capabilities } : {}),
 				...(attest === undefined ? {} : { attest }),
+				...(preparedRecord ? { prepared: preparedRecord } : {}),
 			};
 		});
 	if (!service && (await connectors(directory)).some(item => item.service && item.running)) {
@@ -762,7 +863,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 	let closeCap: (() => void) | undefined;
 	let release: (() => Promise<void>) | undefined;
 	try {
-		requireSupport(injected.support);
+		requireSupport(injected.support, { pool: poolMachine });
 		// One connector runs for a base dir: it is the machine, serving every repository. It holds the
 		// base dir before it opens the microVMs, whose images it builds and prunes there.
 		release = await lockWorkspace(directory, directory, {
@@ -808,6 +909,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 			recipes,
 			output,
 			...(poolMachine ? { poolMachine: true } : {}),
+			...(prepared ? { prepared: true } : {}),
 			...(injected.support ? { host: injected.support } : {}),
 			unsupported(problem) {
 				if (lost) return;
@@ -849,6 +951,26 @@ export async function connect(args: string[], injected: Injected = {}) {
 			}
 		}
 		throw error;
+	}
+	if (preparing) {
+		// Staged: the settings, with what was staged for them, and nothing paired or installed.
+		preparedRecord = {
+			version: VERSION,
+			mxc: sandbox.staged?.mxc ?? { version: MXC_RELEASE.version, sha256: "" },
+			tools: sandbox.staged?.tools ?? [],
+			...installFrom === undefined ? {} : { installFrom: await installInputs(installFrom) },
+		};
+		try {
+			await save();
+		} finally {
+			await sandbox.close();
+			closeCap?.();
+			await release?.();
+		}
+		output.say(
+			`✓ Prepared this pool machine for its image: MXC ${preparedRecord.mxc.version}, its agents' tools and its settings for ${url}. Nothing was paired. At boot, ${SELF} connect --pool --attest <audience> --name <name> --install-service pairs it and runs these settings.`,
+		);
+		return;
 	}
 	/**
 	 * Keep the agent's name and version, as it answered ACP initialize, for the next connection to
@@ -1388,7 +1510,7 @@ async function installCommand(options: {
 		);
 	}
 	// A service on a machine that can't run its microVMs would run nothing, --skip-check or not.
-	requireSupport(options.support);
+	requireSupport(options.support, { pool: saved.pool === true });
 	// Every image the saved settings need is built before the service is installed, so the service
 	// starts at once and the first document's Planner with it; --skip-check leaves out only the
 	// agent's start, in a microVM of its image, as the service will start it. It holds no base dir,
@@ -1572,7 +1694,14 @@ const HELP = [
 	"      sets up the service. --skip-check passes on to it.",
 	"      --pool connects a pool machine, paired as pair --pool does: every launch on it is a",
 	"      guest launch, and it takes no --checkout or --sandbox-write and keeps no spare",
-	"      Planners. Its --env values reach every launch, so never put a secret there.",
+	"      Planners. Its --env values reach every launch, so never put a secret there. On Linux",
+	"      each launch runs in an MXC sandbox of its own. It needs exactly one --capability",
+	"      size:<cores>, the pool size it was made for.",
+	"      --pool --prepare stages a pool machine's image: it installs MXC, checks that this",
+	"      machine runs each launch apart, builds the agents' tools and saves the settings given,",
+	"      and pairs nothing, installs no service and needs no server. At boot, connect --pool",
+	"      --attest <audience> --name <name> --install-service, given no settings of its own, runs",
+	"      on them, and refuses to start when what was staged has changed.",
 	"      --capability <label> (repeatable) says what this machine has that a document may need,",
 	"      such as tool:verus; chopin adds its OS and architecture (os:linux, arch:x64) itself.",
 	"      Work for someone other than this machine's owner (a guest launch) clones its",

@@ -1136,7 +1136,8 @@ export async function plannerDisks(directory: string, options: { spares?: boolea
 			let parent = join(base, owner, name);
 			let slots = await assignedSlots(parent);
 			for (let entry of await entries(parent)) {
-				let disk = entry.isFile() && entry.name.endsWith(".disk");
+				// A microVM's disk is a file; an MXC sandbox's Planner folder, a folder of the same name.
+				let disk = (entry.isFile() || entry.isDirectory()) && entry.name.endsWith(".disk");
 				if (!disk && (!entry.isDirectory() || isTokenFolder(entry.name))) continue;
 				let slot = disk ? entry.name.slice(0, -".disk".length) : entry.name;
 				// A spare's slot that never got a document is listed only when asked, by its own name.

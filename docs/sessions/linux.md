@@ -1,8 +1,100 @@
 # Agents in Linux microVMs
 
-On Linux, `chopin` runs every Planner, build, investigation, prototype, health check, and image build inside its own **microVM**. Each microVM is a lightweight x86_64 Linux virtual machine run by [NVX](https://github.com/microsoft/nvx) and OpenVMM over hardware virtualization (`KVM` or `MSHV`). A microVM sees only the folders mounted into it and reaches the network only through `chopin`'s allow-list proxy.
+On a person's Linux machine, `chopin` runs every Planner, build, investigation, prototype, health check, and image build inside its own **microVM**. Each microVM is a lightweight x86_64 Linux virtual machine run by [NVX](https://github.com/microsoft/nvx) and OpenVMM over hardware virtualization (`KVM` or `MSHV`). A microVM sees only the folders mounted into it and reaches the network only through `chopin`'s allow-list proxy.
 
-There is no process-sandbox or unsandboxed fallback. For a Linux-vs-Windows comparison, see [Isolated agent sessions](README.md). For Windows machines, see [Agents in Windows sessions](windows.md). For everyday CLI setup, see [Use your own machine with Chopin](../chopin-cli.md).
+A Linux **pool machine** runs each launch in an MXC sandbox of its own instead (see [On a pool machine: MXC sandboxes](#on-a-pool-machine-mxc-sandboxes)). There is no unsandboxed fallback. For a Linux-vs-Windows comparison, see [Isolated agent sessions](README.md). For Windows machines, see [Agents in Windows sessions](windows.md). For everyday CLI setup, see [Use your own machine with Chopin](../chopin-cli.md).
+
+## On a pool machine: MXC sandboxes
+
+A Linux pool machine (`chopin connect --pool`) needs no hardware virtualization. It runs each launch in an **MXC sandbox** of its own: Microsoft eXecution Container's `lxc-exec` (from the pinned `@microsoft/mxc-sdk` 1.1.0, its SHA-256 checked) runs the launch under bubblewrap, with its own mount, process, IPC, hostname and network namespaces. The rest of this page describes microVMs; this section is what differs.
+
+### What an MXC launch gets
+
+- **Files, default-deny:** the sandbox has the machine's program folders read-only (`/usr`'s `bin`, `sbin`, `lib`, `lib64`, `libexec` and `share`, and `/etc`), `/usr/include` and `/usr/local` read-only, its own `/dev`, `/proc` and an empty `/tmp`, and the agents' tools read-only (below). Beyond that it sees only its own folders: its token folder (read-only), its agent state, and a working folder of its own for its repositories and scratch (`TMPDIR`). Everything else is absent from it, including the home folder, `chopin`'s state directory with the machine token, and every other launch's folders, tokens and processes.
+- **Its working folder:** a run's is `<base>/mxc/launches/<id>` and goes when it ends. A Planner's is a folder of its document's (`<slot>.disk`), in place of a microVM's disk: it lasts between the Planner's launches on that machine, and goes when the Planner leaves it. Repositories are cloned in it inside the sandbox, as a microVM clones in its guest.
+- **Network:** its own network namespace, where `lxc-exec`'s supervisor installs firewall rules that drop everything but its relay to `chopin`'s allow-list proxy (`HTTPS_PROXY`). There is no DNS, no IPv6 and no route to the machine's loopback. The proxy refuses cloud metadata addresses (`169.254.169.254`, the WireServer `168.63.129.16`) in every form, including IPv4-mapped IPv6 and an allowed name that resolves to one.
+- **No capabilities of its own:** what runs in the sandbox can't make a user namespace with capabilities (see the profiles below).
+- **Processes:** it ends with `chopin`, which ends bubblewrap and everything in the sandbox. A stop ends the sandbox at once: the workload gets no signal and no grace, as in a microVM. Each launch joins the machine's `agents` cgroup, under the same limits as microVMs.
+- **Its programs:** each agent's install commands (its built-in recipe, or `--install`) run once on the machine, as `chopin`'s user, into a folder of their own, `<base>/mxc/tools/<key>`, with the pinned Node.js and npm installing there and `--install-from`'s folder read-only at `/install-from`. A launch finds them first on its `PATH` and only reads them.
+
+### What a pool machine's image needs
+
+Ubuntu 24.04 restricts unprivileged user namespaces (`kernel.apparmor_restrict_unprivileged_userns=1`), which bubblewrap and `lxc-exec`'s network supervisor need. The image installs, as root:
+
+1. **Packages:** `apt-get install -y bubblewrap slirp4netns uidmap` (`iptables` and util-linux are there already).
+2. **Two AppArmor profiles,** then `apparmor_parser -r` on each. `mxc-lxc-exec` gives user namespaces to `lxc-exec` and the network supervisor it starts. `mxc-bwrap` follows Ubuntu's own `bwrap-userns-restrict`: bubblewrap keeps its capabilities to set the sandbox up, and everything it starts is confined to `mxc-unpriv-bwrap`, which denies every capability. That way a nested `unshare -Ur` in a launch fails, and no launch gets the kernel's namespaced interfaces.
+
+`/etc/apparmor.d/mxc-lxc-exec`:
+
+```text
+abi <abi/4.0>,
+include <tunables/global>
+profile mxc-lxc-exec /home/pool/.local/state/chopin/connector/mxc/1.1.0/bin/x64/lxc-exec flags=(unconfined) {
+  userns,
+}
+```
+
+The profile attaches by path: name where `chopin` installs `lxc-exec`, `<base>/mxc/<version>/bin/<arch>/lxc-exec` (here for a connector user `pool` with the default `<base>`). A start check that finds the profile missing names that path.
+
+`/etc/apparmor.d/mxc-bwrap`:
+
+```text
+abi <abi/4.0>,
+include <tunables/global>
+profile mxc-bwrap /usr/bin/bwrap flags=(attach_disconnected,mediate_deleted) {
+  allow capability,
+  allow file rwlkm /{**,},
+  allow network,
+  allow unix,
+  allow ptrace,
+  allow signal,
+  allow mqueue,
+  allow io_uring,
+  allow userns,
+  allow mount,
+  allow umount,
+  allow pivot_root,
+  allow dbus,
+  allow pix /** -> &mxc-bwrap//&mxc-unpriv-bwrap,
+}
+profile mxc-unpriv-bwrap flags=(attach_disconnected,mediate_deleted) {
+  allow file rwlkm /{**,},
+  allow network,
+  allow unix,
+  allow ptrace,
+  allow signal,
+  allow mqueue,
+  allow io_uring,
+  allow userns,
+  allow mount,
+  allow umount,
+  allow pivot_root,
+  allow dbus,
+  allow pix /** -> &mxc-unpriv-bwrap,
+  audit deny capability,
+}
+```
+
+### The start check
+
+As it starts, before it pairs or connects, a pool connector asks `lxc-exec --available-backends` whether bubblewrap can hold a launch to the proxy, then starts one sandbox that tries `unshare -Ur`. If bubblewrap can't hold a launch to the proxy, or a launch could make a user namespace of its own, it fails closed: it starts nothing and says what the image must add. It reports the machine as `chopin-connector-sandbox: mxc` only once both checks pass.
+
+### Preparing a pool machine's image
+
+`chopin connect --pool --prepare` runs at image build, with the settings a pool connect takes (`--capability size:<cores>`, `--env`, `--agent`, `--install`, `--install-from` and the sandbox flags) and `CHOPIN_URL`. It installs MXC, runs the start check, builds every agent's tools and saves the settings. It records which `chopin`, which MXC program and what `--install-from` held. It pairs nothing, installs no service and asks the server nothing, and running it again changes nothing.
+
+At boot, `chopin connect --pool --attest <audience> --name <name> --install-service` runs with no settings of its own on the saved ones. It installs nothing. It refuses to start, before pairing, when it is given settings, when it isn't the `chopin` that prepared the image, when MXC or a tool is missing, or when `--install-from`'s folder changed.
+
+### What an MXC sandbox can't separate
+
+MXC on Linux shares the machine's kernel. Chopin keeps the exposure narrow:
+
+- each launch has its own folders, deleted after use;
+- a pool machine serves one document at a time;
+- credentials exist only while that document's launches run;
+- spent machines are deleted.
+
+Even so, a kernel escape from one launch would reach the live credentials of that document's other launches running on the machine at that moment, and the machine's own secrets. Those launches are the same repository's writers: their per-launch App tokens are for that one repository, but each one's AI token is that person's own. A person's own machine keeps running each launch in a microVM with its own kernel.
 
 ## What a launch gets
 
@@ -126,7 +218,7 @@ A machine's agents share one resource pool configured on its **Machines** page (
   ```
 
   If you joined `kvm` after your login or `systemd` user session started, `chopin` detects it via `id -G`. It tells you to log out and back in, or reboot for the service. It never recommends `systemctl restart user@$(id -u)`, which kills all user sessions.
-- **Server enforcement (protocol 8):** Chopin servers issue work, credentials, tokens, AI launches, and database logins only to protocol 8 connectors reporting `chopin-connector-sandbox: nvx` or `windows`. Older connectors receive `connector-update-required` recommending `chopin update` (at least `0.0.32`), while still allowing pairing and update checks.
+- **Server enforcement (protocol 8):** Chopin servers issue work, credentials, tokens, AI launches, and database logins only to protocol 8 connectors reporting `chopin-connector-sandbox: nvx`, `mxc` (a Linux pool machine) or `windows`. Older connectors receive `connector-update-required` recommending `chopin update` (at least `0.0.32`), while still allowing pairing and update checks.
 - **Capability reporting and runtime loss:** If a paired machine cannot run microVMs, `chopin connect` reports why to `POST /api/connector/capability` (`machines.vm_problem`, migration 051), shown on **Machines** until cleared. If `/dev/kvm` or `/dev/mshv` access drops while connected (for instance after a desktop `logind` session change), OpenVMM logs `Permission denied`. `chopin` then reports the error, stops Planners, disconnects once active runs finish, and polls every 30 seconds until access returns before reconnecting.
 
 ## One-time setup
@@ -242,7 +334,7 @@ A **guest launch** is any Planner, build, or investigation whose requester is no
 
 ### Pool machines
 
-A server-owned Linux pool machine pairs with `chopin connect --pool` (using `CHOPIN_POOL_KEY` or Azure managed identity `--attest <audience>`) and advertises capabilities with `--capability <label>` (see [Run a pool machine](../chopin-cli.md#run-a-pool-machine) and [Pool machines](../self-hosting.md#pool-machines)). Every launch runs in guest mode regardless of Chopin's response: `--checkout` and `--sandbox-write` are refused, no spare Planners or machine session database are kept, operator `--env` applies to every launch, and `chopin service drain --wait` drains active work before updates or retirement.
+A server-owned Linux pool machine pairs with `chopin connect --pool` (using `CHOPIN_POOL_KEY` or Azure managed identity `--attest <audience>`), names the pool size it was made for with exactly one `--capability size:<cores>`, advertises other capabilities with `--capability <label>`, and runs each launch in an MXC sandbox (see [On a pool machine: MXC sandboxes](#on-a-pool-machine-mxc-sandboxes)) (see [Run a pool machine](../chopin-cli.md#run-a-pool-machine) and [Pool machines](../self-hosting.md#pool-machines)). Every launch runs in guest mode regardless of Chopin's response: `--checkout` and `--sandbox-write` are refused, no spare Planners or machine session database are kept, operator `--env` applies to every launch, and `chopin service drain --wait` drains active work before updates or retirement.
 
 ### Spare Planners and bursts
 
