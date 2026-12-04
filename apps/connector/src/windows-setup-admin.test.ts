@@ -233,6 +233,8 @@ test.skipIf(!run)(
 		});
 		expect(result.failed).toBeNull();
 		expect(code).toBe(0);
+		// Windows here has the Host Networking Service already: setup turns nothing on for it, and asks
+		// for no restart.
 		expect(said).toEqual(["helper-installed", "network", "projfs"]);
 		expect(await sessionHelper().status()).toBeString();
 		let acl = access(DIR);
@@ -715,7 +717,7 @@ test.skipIf(!run)(
 		let { code, result } = elevated({ action: "setup", from, programs: before });
 		expect(code).toBe(1);
 		expect(result.failed).toBe("stage");
-		expect(result.left).toEqual(["stage", "programs", "helper", "network", "projfs"]);
+		expect(result.left).toEqual(["stage", "programs", "helper", "hns", "network", "projfs"]);
 		expect(
 			createHash("sha256").update(readFileSync(join(DIR, "chopin-session-helper.exe"))).digest(
 				"hex",

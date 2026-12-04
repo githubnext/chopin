@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
 import {
+	elevatedOutcome,
 	parseWindowsCommand,
 	saidWords,
+	setupCommand,
 	WINDOWS_GUESTS,
 	WINDOWS_POOL_GUESTS,
 	WINDOWS_USAGE,
@@ -168,6 +170,107 @@ test("chopin windows takes each command whole, and refuses an argument it doesn'
 			"isn't a server's name or address",
 		);
 	}
+});
+
+test("setup that turned on Containers-HNS asks for a restart, says to run it again, and ends with Windows' restart-required code", () => {
+	let outcome = elevatedOutcome(
+		{
+			done: ["check", "lock", "folder", "stage", "programs", "helper", "hns", "network", "projfs"],
+			said: [{ c: "helper-installed" }, { c: "hns", restart: true }, { c: "network-restart" }, {
+				c: "projfs",
+				restart: false,
+			}],
+			failed: null,
+			error: null,
+			left: [],
+		},
+		"setup",
+		"chopin",
+	);
+	expect(outcome).toEqual({
+		code: 3010,
+		lines: [
+			{ text: "Installed and started the session helper, for chopin." },
+			{
+				text:
+					"Turned on the Windows feature Containers-HNS, which gives each launch a network of its own; it works after Windows restarts.",
+			},
+			{
+				text:
+					"Whether Windows makes each launch a network of its own is checked once Windows restarts.",
+			},
+			{ text: "Turned on the Projected File System." },
+			{ text: "Restart Windows to finish setting up, then run `chopin windows setup` again." },
+		],
+	});
+	// Run again, it is the command as it was given, so it runs where it ran, for whom it ran.
+	let given = parseWindowsCommand(["setup", "--for", "chopin", "--block-ntlm"]);
+	if (given.action !== "setup") throw new Error("not setup");
+	expect(setupCommand(given)).toBe("chopin windows setup --for chopin --block-ntlm");
+	expect(
+		elevatedOutcome(
+			{ done: [], said: [{ c: "hns", restart: true }], failed: null, error: null, left: [] },
+			"setup",
+			"chopin",
+			setupCommand(given),
+		).lines.at(-1),
+	).toEqual({
+		text:
+			"Restart Windows to finish setting up, then run `chopin windows setup --for chopin --block-ntlm` again.",
+	});
+	// The Projected File System's restart is asked for the same way.
+	expect(
+		elevatedOutcome({
+			done: ["check", "helper", "hns", "network", "projfs"],
+			said: [{ c: "helper-running" }, { c: "network" }, { c: "projfs", restart: true }],
+			failed: null,
+			error: null,
+			left: [],
+		}, "setup").code,
+	).toBe(3010);
+	// Where Windows has the Host Networking Service already, nothing is turned on and nothing restarts.
+	expect(elevatedOutcome({
+		done: ["check", "helper", "hns", "network", "projfs"],
+		said: [{ c: "helper-running" }, { c: "network" }, { c: "projfs", restart: false }],
+		failed: null,
+		error: null,
+		left: [],
+	}, "setup")).toEqual({
+		code: 0,
+		lines: [
+			{ text: "The session helper was already installed and running, for you." },
+			{ text: "Windows makes each launch a network of its own here." },
+			{ text: "Turned on the Projected File System." },
+		],
+	});
+	// A run that stopped asks for no restart: it says what is left, and fails.
+	expect(elevatedOutcome({
+		done: ["check", "lock", "folder", "stage", "programs", "helper"],
+		said: [{ c: "helper-installed" }],
+		failed: "hns",
+		error: "Feature name Containers-HNS is unknown.",
+		left: ["hns", "network", "projfs"],
+	}, "setup")).toEqual({
+		code: 1,
+		lines: [
+			{ text: "Installed and started the session helper, for you." },
+			{
+				text:
+					"It stopped at turning on the Host Networking Service (the Windows feature Containers-HNS): Feature name Containers-HNS is unknown.",
+				error: true,
+			},
+			{
+				text:
+					"Done: making sure no other Chopin setup runs at the same time; making C:\\Program Files\\Chopin chopin's own; checking the programs this chopin carries; putting the programs in place; the session helper.",
+				error: true,
+			},
+			{
+				text:
+					"Not done: turning on the Host Networking Service (the Windows feature Containers-HNS); checking that Windows makes each launch a network of its own; turning on the Projected File System. Running the same command again finishes it.",
+				error: true,
+			},
+		],
+	});
 });
 
 test("what the elevated step did is said in words, and a refusal is one", () => {

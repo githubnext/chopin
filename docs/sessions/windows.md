@@ -79,13 +79,13 @@ A Windows machine uses the same **Machines** page resource settings as Linux (`a
 
 ## What the machine needs
 
-| Requirement                    | Details                                                                                       |
-| ------------------------------ | --------------------------------------------------------------------------------------------- |
-| Windows version                | Windows 11 26H2, build 26300.9550 or later, on x64 or Arm64                                   |
-| Interactive sign-in            | `chopin` running in an interactive sign-in (`chopin service install` starts it at sign-in)    |
-| Headless machines (auto-logon) | A dedicated non-admin local user signed in automatically at boot (see below)                  |
-| One-time admin setup           | Session helper, checkout projection, and `Client-ProjFS` installed via `chopin windows setup` |
-| MXC runtime                    | Downloaded automatically on first start (`@microsoft/mxc-sdk`, SHA-256 verified)              |
+| Requirement                    | Details                                                                                                        |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------- |
+| Windows version                | Windows 11 26H2, build 26300.9550 or later, on x64 or Arm64                                                    |
+| Interactive sign-in            | `chopin` running in an interactive sign-in (`chopin service install` starts it at sign-in)                     |
+| Headless machines (auto-logon) | A dedicated non-admin local user signed in automatically at boot (see below)                                   |
+| One-time admin setup           | Session helper, checkout projection, `Containers-HNS` and `Client-ProjFS` installed via `chopin windows setup` |
+| MXC runtime                    | Downloaded automatically on first start (`@microsoft/mxc-sdk`, SHA-256 verified)                               |
 
 When connecting, `chopin` probes Windows (`wxc-exec --probe`) for isolation-session support. If unavailable, `chopin` runs nothing and prints the reason and fix. Run `chopin status` to check setup status.
 
@@ -103,14 +103,16 @@ chopin windows setup
 
 Do not start from an elevated shell: the session helper binds to whoever runs it. Windows prompts an administrator to approve elevation; if no one approves, nothing changes. Your `chopin` binary bundles both programs, so setup downloads nothing.
 
-Once approved, setup runs Windows's own PowerShell from `System32`. Before running any command, it stops using your `PATH`, PowerShell modules, and temporary folder so nothing of yours runs as an administrator. It performs four steps in order:
+Once approved, setup runs Windows's own PowerShell from `System32`. Before running any command, it stops using your `PATH`, PowerShell modules, and temporary folder so nothing of yours runs as an administrator. It performs these steps in order:
 
 1. **Secures `C:\Program Files\Chopin`:** Sets ownership to Administrators, allows writes only by `SYSTEM` and Administrators, and removes symlinks, foreign-owned entries, and unknown files. Re-running setup repairs a damaged install.
 2. **Copies and verifies both programs:** Copies both programs into a private subfolder there, checks each SHA-256 against `chopin`'s bundled checksum, and moves them into place. Setup never runs files from a folder you can write to.
 3. **Installs and starts the session helper:** Configures the service for your account, or leaves it running if it already serves you with these binaries.
-4. **Enables the Projected File System (`Client-ProjFS`).**
+4. **Turns on the Host Networking Service where Windows has none:** HNS gives each launch its network. Where its service is missing, setup turns on the Windows feature `Containers-HNS`, which works once Windows restarts.
+5. **Checks that Windows makes each launch a network of its own:** The helper makes one and deletes it again. Right after setup turned `Containers-HNS` on, this check waits for the restart.
+6. **Enables the Projected File System (`Client-ProjFS`).**
 
-If a step fails, setup reports what finished and what remains; run `chopin windows setup` again to complete it. Only one setup runs at a time. Run `chopin windows uninstall` to remove both programs (this leaves `Client-ProjFS` enabled).
+Setup never restarts Windows itself. When something it turned on works only after a restart, it says "Restart Windows to finish setting up, then run `chopin windows setup` again", repeating the command as it was given (with `--for` and `--block-ntlm`), and exits `3010`, Windows' code for "done, restart required". The run after the restart checks the network. If a step fails, setup reports what finished and what remains; run `chopin windows setup` again to complete it. Only one setup runs at a time. Run `chopin windows uninstall` to remove both programs (this leaves `Client-ProjFS` enabled).
 
 **Unattended machine setup (`--for`):** On a machine no person uses, an administrator runs setup from an elevated shell or as `SYSTEM` with no prompt:
 
@@ -118,7 +120,7 @@ If a step fails, setup reports what finished and what remains; run `chopin windo
 chopin windows setup --for <user> [--block-ntlm]
 ```
 
-This runs the same four steps so the session helper serves `<user>` instead of the caller. `<user>` must be a local non-admin account on this computer (`<name>`, `.\<name>`, or `<computer>\<name>`). `chopin` refuses domain accounts, Microsoft accounts, unknown accounts, and Administrators members before changing anything. It takes no password; auto-logon setup is handled by machine provisioning. It exits `0` when done, or `1` naming the failing step and what remains. Run the same command again to finish.
+This runs the same steps so the session helper serves `<user>` instead of the caller. `<user>` must be a local non-admin account on this computer (`<name>`, `.\<name>`, or `<computer>\<name>`). `chopin` refuses domain accounts, Microsoft accounts, unknown accounts, and Administrators members before changing anything. It takes no password; auto-logon setup is handled by machine provisioning. It exits `0` when done, `3010` when Windows must restart to finish (restart, then run it again), or `1` naming the failing step and what remains. Run the same command again to finish.
 
 **Elevation hardening:** Once Chopin's elevated PowerShell script starts, it sets `PATH` to `System32`, `PATHEXT` to `.EXE`, and `PSModulePath` to `System32`'s modules. It points `TEMP` and `TMP` to a folder readable only by `SYSTEM` and Administrators. It also disables the PowerShell module analysis cache and module autoloading. (See [Known limits](#known-limits) regarding UAC self-elevation.)
 

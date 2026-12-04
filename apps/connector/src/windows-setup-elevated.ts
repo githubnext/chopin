@@ -82,6 +82,7 @@ export function elevatedSteps(request: Pick<ElevatedRequest, "action" | "blockNt
 				"stage",
 				"programs",
 				"helper",
+				"hns",
 				"network",
 				"projfs",
 				...request.blockNtlm ? ["ntlm"] : [],
@@ -351,15 +352,27 @@ function Install {
 		Say 'helper-installed'
 	} else { Say 'helper-running' }
 	Did 'helper'
+	$script:step = 'hns'
+	# The Host Networking Service gives each launch its network. Where Windows has none, its feature
+	# is turned on, which works once Windows restarts: setup never restarts it.
+	$restart = $false
+	if (-not (Microsoft.PowerShell.Management\Get-Service -Name hns -ErrorAction SilentlyContinue)) {
+		$feature = Dism\Enable-WindowsOptionalFeature -Online -FeatureName Containers-HNS -All -NoRestart -WarningAction SilentlyContinue
+		$restart = [bool]$feature.RestartNeeded
+		Say 'hns' @{ restart = $restart }
+	}
+	Did 'hns'
 	$script:step = 'network'
-	# Whether Windows gives a launch a network of its own here: the helper chopin checked makes one and deletes it again.
-	$want = ($programs | Microsoft.PowerShell.Core\Where-Object { $_.name -ceq 'chopin-session-helper.exe' }).sha256
-	$guard = [IO.File]::Open($helper, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-	try {
-		if ((Links $helper) -ne 1 -or (Hash $helper) -cne $want) { throw 'The session helper in place is not the one chopin checked.' }
-		try { [void](Native $helper 'probe') } catch { throw ($_.Exception.Message -replace '^chopin-session-helper\.exe probe failed \(\d+\): ', '') }
-	} finally { $guard.Dispose() }
-	Say 'network'
+	if ($restart) { Say 'network-restart' } else {
+		# Whether Windows gives a launch a network of its own here: the helper chopin checked makes one and deletes it again.
+		$want = ($programs | Microsoft.PowerShell.Core\Where-Object { $_.name -ceq 'chopin-session-helper.exe' }).sha256
+		$guard = [IO.File]::Open($helper, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+		try {
+			if ((Links $helper) -ne 1 -or (Hash $helper) -cne $want) { throw 'The session helper in place is not the one chopin checked.' }
+			try { [void](Native $helper 'probe') } catch { throw ($_.Exception.Message -replace '^chopin-session-helper\.exe probe failed \(\d+\): ', '') }
+		} finally { $guard.Dispose() }
+		Say 'network'
+	}
 	Did 'network'
 	$script:step = 'projfs'
 	$f = Dism\Enable-WindowsOptionalFeature -Online -FeatureName Client-ProjFS -NoRestart -WarningAction SilentlyContinue
