@@ -145,10 +145,17 @@ export function serves(connection: Connection, repositoryId: string) {
 
 /**
  * Whether a connection may take a guest launch, one whose requester isn't its machine's owner: its
- * connector said it runs one apart from everything of the owner's, and it isn't draining.
+ * connector said it runs one apart from everything of the owner's (P3), it isn't draining, and it
+ * isn't a Windows machine, which takes none yet whatever its connector says (P2).
  */
 export function takesGuests(connection: Connection) {
-	return !!connection.about?.guests && !connection.about.draining;
+	return !!connection.about?.guests && !connection.about.draining && !windows(connection);
+}
+
+/** Whether a connection's machine runs Windows, as its sandbox or capabilities say. */
+export function windows(connection: Pick<Connection, "about">) {
+	return connection.about?.sandbox?.engine === "windows"
+		|| !!connection.about?.capabilities?.includes("os:windows");
 }
 
 /**
