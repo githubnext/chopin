@@ -5,6 +5,7 @@ import {
 	CONNECTOR_DRAINING_HEADER,
 	CONNECTOR_GUESTS_HEADER,
 	CONNECTOR_PLANNER_COMMAND_HEADER,
+	POOL_CHOICE,
 } from "@chopin/protocol/connector";
 import { maskedTokens } from "@chopin/protocol/secret-text";
 import { NOTICES } from "@chopin/protocol/reasons";
@@ -2071,6 +2072,124 @@ describe("an unused document's Planner with files it hasn't saved", () => {
 	);
 });
 
+describe("a boot's one-shot connection, as `chopin connect --install-service` makes it", () => {
+	it("a Planner placed on it before it ever polled, as a build asking every machine to take from the line places one, is taken up by its service's connection", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			await env.runtime.plannerUsed(doc, true, "U_member");
+			// The one-shot connection registers and never polls; a build started meanwhile asks every
+			// machine to take what it can now, and the waiting Planner is placed there.
+			let fresh = await env.connectPool("pool-fresh");
+			await env.runtime.pool.admitNow();
+			expect(env.runtime.runnerState(fresh.id)).toMatchObject({ vm: "open", planner: "starting" });
+			await fresh.disconnect();
+			expect(env.runtime.runnerState(fresh.id)).toMatchObject({ vm: "open", connected: false });
+			// Its service connects and polls: the Planner is there, on a VM never spent.
+			env.advance(5_000);
+			await fresh.reconnect();
+			expect((await fresh.poll([])).planners?.map((planner: { id: string }) => planner.id))
+				.toEqual([doc]);
+			expect(env.runtime.runnerState(fresh.id)).toMatchObject({ vm: "open", planner: "starting" });
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("an older connector's, which polls and takes a build before it leaves: its service's connection takes the runner up, and the build is offered there again", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			env.builds.set("b1", { state: "queued", connectionId: POOL_CHOICE });
+			await env.runtime.pool.asked({
+				id: "b1",
+				user: "U_member",
+				repositoryId: env.channel.repositoryId,
+				createdAt: new Date(env.now()).toISOString(),
+			} as never, doc);
+			let fresh = await env.connectPool("pool-fresh");
+			await fresh.pollWork();
+			let first = env.builds.get("b1")!.connectionId;
+			expect(first).not.toBe(POOL_CHOICE);
+			await fresh.disconnect();
+			expect(env.runtime.runnerState(fresh.id)).toMatchObject({
+				vm: "open",
+				runs: 1,
+				connected: false,
+			});
+			let other = await env.connectPool("pool-other");
+			await other.pollWork();
+			expect(env.runtime.runnerState(other.id).vm).toBe("spare");
+			env.advance(5_000);
+			await fresh.reconnect();
+			await fresh.pollWork();
+			let again = env.builds.get("b1")!.connectionId;
+			expect([again === POOL_CHOICE, again === first]).toEqual([false, false]);
+			// The runner counts it once, as what of its document is there says at its next tick.
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(fresh.id)).toMatchObject({ vm: "open", runs: 1 });
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("an older connector's, which polls and takes a waiting Planner before it leaves: its service's connection takes the runner up, and no other VM is given the Planner", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			await env.runtime.plannerUsed(doc, true, "U_member");
+			let fresh = await env.connectPool("pool-fresh");
+			expect((await fresh.poll([])).planners?.map((planner: { id: string }) => planner.id))
+				.toEqual([doc]);
+			await fresh.disconnect();
+			expect(env.runtime.runnerState(fresh.id)).toMatchObject({
+				vm: "open",
+				planner: "starting",
+				connected: false,
+			});
+			let other = await env.connectPool("pool-other");
+			expect((await other.poll([])).planners ?? []).toEqual([]);
+			// Its service connects a few seconds later and takes the runner up.
+			env.advance(5_000);
+			await fresh.reconnect();
+			expect((await fresh.poll([])).planners?.map((planner: { id: string }) => planner.id))
+				.toEqual([doc]);
+			let link = await fresh.backend(AGENT_FEATURES.portableIdle);
+			await link.next("attached");
+			await fresh.poll([doc]);
+			expect(env.runtime.runnerState(fresh.id)).toMatchObject({ vm: "open", planner: "idle" });
+			expect(env.notices).toEqual([]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("an older connector's that never comes back: past the recovery time, its Planner goes to another VM with no miss counted", async () => {
+		let env = await poolServer();
+		try {
+			let doc = env.channel.id;
+			await env.runtime.plannerUsed(doc, true, "U_member");
+			let fresh = await env.connectPool("pool-fresh");
+			expect((await fresh.poll([])).planners).toHaveLength(1);
+			await fresh.disconnect();
+			// The start deadline doesn't count a miss while the machine is away.
+			env.advance(POOL_RUNNER_RECOVERY_MS - 1_000);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(fresh.id).vm).toBe("open");
+			env.advance(2_000);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(fresh.id)).toMatchObject({ closeWhy: "gone", gone: "away" });
+			let other = await env.connectPool("pool-other");
+			await env.runtime.plannerUsed(doc, false, "U_member");
+			expect((await other.poll([])).planners?.map((planner: { id: string }) => planner.id))
+				.toEqual([doc]);
+			expect((await env.runtime.plannerStarting(doc))?.failure).toBeUndefined();
+		} finally {
+			await env.cleanup();
+		}
+	});
+});
+
 describe("a Planner that stalled, while the pool's start breaker is open", () => {
 	it("says only that it stalled, never that the pool holds it back, once its last runner goes", async () => {
 		let failWithdrawn = false;
@@ -2421,10 +2540,17 @@ describe("the pool's start breaker", () => {
 			[
 				"its runner is lost",
 				async (
-					_env: Awaited<ReturnType<typeof poolServer>>,
+					env: Awaited<ReturnType<typeof poolServer>>,
 					spare: { disconnect(): Promise<void> },
-				) => await spare.disconnect(),
+				) => {
+					await spare.disconnect();
+					// Its Planner never attached there: its machine is waited for, and the try is still its.
+					expect(await breaker(env)).toMatchObject({ state: "half-open", probing: true });
+					env.advance(POOL_RUNNER_RECOVERY_MS + 1_000);
+					await env.req("GET", "/api/pool/demand", { login: "member" });
+				},
 			],
+
 			[
 				"its document moves to another OS",
 				async (env: Awaited<ReturnType<typeof poolServer>>, _spare: unknown, doc: string) =>

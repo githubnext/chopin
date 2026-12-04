@@ -413,6 +413,16 @@ export function launched(state: RunnerState): boolean {
 }
 
 /**
+ * Whether a VM whose machine's last connection ended may be waited for: an open runner this process
+ * leased (not one read back after a restart, which ran before it) where no launch of its document
+ * has started yet, so nothing there can have changed. It is away until its machine connects again,
+ * or gone past the recovery time.
+ */
+export function awaitable(state: RunnerState): boolean {
+	return state.vm === "open" && !state.started && !state.gone && state.loadedAt === undefined;
+}
+
+/**
  * Whether a runner read back after a restart, still live, may have a Planner its connector says it
  * runs adopted there: one it hasn't heard from since.
  */
@@ -767,8 +777,12 @@ export function step(
 			}
 			if (lifeUp()) break;
 			// A Planner dispatched here that hasn't attached by its deadline: the runner closes, so its
-			// copy ends and its document takes a fresh VM, saying so.
-			if (startingHere() && now - state.startingSince! >= POOL_RUNNER_START_DEADLINE_MS) {
+			// copy ends and its document takes a fresh VM, saying so. Not while the machine is away: a
+			// miss counts against its document and the pool, and it may only be changing connections.
+			if (
+				startingHere() && state.connected
+				&& now - state.startingSince! >= POOL_RUNNER_START_DEADLINE_MS
+			) {
 				startMissed("start-deadline");
 				break;
 			}

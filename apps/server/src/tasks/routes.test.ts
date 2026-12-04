@@ -20,6 +20,7 @@ import { ARCHIVED } from "./connector";
 import { testLease } from "../storage/contract-support";
 import { POOL_OWNER } from "../experiments/connections";
 import { noCapableMessage, POOL_RUNNER_RELEASE_MS } from "../experiments/routes";
+import { POOL_RUNNER_RECOVERY_MS } from "../experiments/runner-machine";
 import { MACHINE_LOST, NO_CAPABLE } from "./build-reasons";
 import { CONNECTOR_CAPABILITIES_HEADER, POOL_CHOICE } from "@chopin/protocol/connector";
 import type { RepositoryStores } from "../machine-store/repositories";
@@ -483,6 +484,16 @@ async function paired(context: Awaited<ReturnType<typeof setup>>, label = "pool-
 		{ [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8" },
 	)).json();
 	return { ...opened, id: machine.id, machineToken: token };
+}
+/**
+ * A pool machine that left with nothing of its document started is waited for, as it may only be
+ * changing connections (a boot's one-shot connection hands over to its service's): it stays away
+ * past `POOL_RUNNER_RECOVERY_MS`, and the pool's next read finds it gone.
+ */
+async function stayedAway(context: Awaited<ReturnType<typeof setup>>) {
+	await context.call("/api/pool/demand");
+	context.now.setTime(context.now.getTime() + POOL_RUNNER_RECOVERY_MS + 1_000);
+	await context.call("/api/pool/demand");
 }
 /** The pool machine registers again with its machine token, as the connector does after a drop. */
 async function reconnect(
@@ -1502,6 +1513,13 @@ test("a queued build whose machine disconnects goes back in the line, and anothe
 	expect(built.connectionId).toBe(connection.connection.id);
 	await tool(context, connection.token, "disconnect_workspace");
 	await context.implementations.sweep();
+	// It hadn't started it, so the machine is waited for: the build stays its own.
+	expect(context.plan.builds[0]).toMatchObject({
+		state: "queued",
+		connectionId: connection.connection.id,
+	});
+	await stayedAway(context);
+	await context.implementations.sweep();
 	expect(context.plan.builds[0]).toMatchObject({ state: "queued", connectionId: POOL_CHOICE });
 	// The pool machine that left is spent; a fresh one takes the build.
 	let fresh = await paired(context, "pool-2");
@@ -1522,6 +1540,12 @@ test("a queued build whose machine stays away waits in the line for one, and is 
 		graphRevision: 1,
 	});
 	await tool(context, connection.token, "disconnect_workspace");
+	// Waited for while it may only be changing connections, then found gone.
+	expect(context.plan.builds[0]).toMatchObject({
+		state: "queued",
+		connectionId: connection.connection.id,
+	});
+	await stayedAway(context);
 	await context.implementations.sweep();
 	await context.implementations.sweep();
 	expect(context.plan.builds).toHaveLength(1);
@@ -3689,8 +3713,12 @@ test("a pool machine whose connector disconnects hands back what it hadn't start
 			id,
 			kind: "experiment",
 		});
+		let given = (await context.experiments.service.store.get(id))?.connectionId;
 		await tool(context, first.token, "disconnect_workspace");
-		// Never "Workspace disconnected.": it waits in the pool's line again.
+		// It hadn't started it, so the machine is waited for while it may only be changing
+		// connections; found gone, never "Workspace disconnected.": it waits in the pool's line again.
+		expect((await context.experiments.service.store.get(id))?.connectionId).toBe(given);
+		await stayedAway(context);
 		expect(await context.experiments.service.store.get(id)).toMatchObject({
 			state: "queued",
 			connectionId: POOL_CHOICE,
@@ -3706,6 +3734,9 @@ test("a pool machine whose connector disconnects hands back what it hadn't start
 		expect((await tool(context, second.token, "wait_for_work")).id).toBe(built.id);
 		await tool(context, second.token, "claim_implementation_build", { id: built.id });
 		await tool(context, second.token, "disconnect_workspace");
+		// Claimed but not yet running, it is waited for too: past the recovery time, lost.
+		expect(context.plan.builds.at(-1)).toMatchObject({ id: built.id, state: "starting" });
+		await stayedAway(context);
 		expect(await settled(context, build => build.state === "failed")).toMatchObject({
 			id: built.id,
 			error: MACHINE_LOST,
@@ -3998,6 +4029,10 @@ test("a pool machine an operator revokes whose build's copy can't be ended yet k
 			kind: "experiment",
 		});
 		context.experiments.connections.revoke(lost.connectionId);
+		// It hadn't started it, so it is waited for first, as it may only be changing connections.
+		await Bun.sleep(20);
+		expect(ends).toBe(0);
+		await stayedAway(context);
 		for (let tries = 0; tries < 100 && !ends; tries++) await Bun.sleep(10);
 		// It stays its document's runner while that copy holds anything live: never drained nor
 		// retired, and nothing of its document leases another meanwhile.
@@ -4076,16 +4111,21 @@ test("a pool machine that is lost hands back the build it hadn't claimed, and en
 		let first = await poolMachine(context, "pool-1");
 		let built = await (await context.call(context.path, review)).json();
 		expect((await tool(context, first.token, "wait_for_work")).id).toBe(built.id);
-		// Lost before its connector claimed it: it goes back in the pool's line, for any machine.
+		// Lost before its connector claimed it: waited for, as it may only be changing connections,
+		// then back in the pool's line, for any machine.
 		context.experiments.connections.revoke(first.connectionId);
+		await Bun.sleep(20);
+		expect(context.plan.builds.at(-1)!.connectionId).toBe(first.connectionId);
+		await stayedAway(context);
 		let back = await settled(context, build => build.connectionId === POOL_CHOICE);
 		expect(back).toMatchObject({ id: built.id, state: "queued", connectionId: POOL_CHOICE });
 		expect(back.machineId).toBeUndefined();
 		let second = await poolMachine(context, "pool-2");
 		expect((await tool(context, second.token, "wait_for_work")).id).toBe(built.id);
 		await tool(context, second.token, "claim_implementation_build", { id: built.id });
-		// Lost while running it: it ends saying so, never silently.
+		// Lost once it claimed it: waited for too, then it ends saying so, never silently.
 		context.experiments.connections.revoke(second.connectionId);
+		await stayedAway(context);
 		let ended = await settled(context, build => build.state === "failed");
 		expect(ended).toMatchObject({ id: built.id, state: "failed", error: MACHINE_LOST });
 	} finally {
@@ -4159,6 +4199,10 @@ test("a lost pool machine's build goes back in line only once its copy there is 
 		let built = await (await context.call(context.path, review)).json();
 		expect((await tool(context, first.token, "wait_for_work")).id).toBe(built.id);
 		context.experiments.connections.revoke(first.connectionId);
+		// Waited for first, as it may only be changing connections: nothing of it is ended yet.
+		await Bun.sleep(20);
+		expect(ends).toBe(0);
+		await stayedAway(context);
 		for (let tries = 0; tries < 100 && !ends; tries++) await Bun.sleep(10);
 		let queued = async () => (await (await context.call("/api/pool/demand")).json()).queued;
 		// Asked again before an admission, and still out of reach: it waits for no machine.
