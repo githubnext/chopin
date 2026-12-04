@@ -14,7 +14,7 @@ import { join, win32 } from "node:path";
 import { PassThrough } from "node:stream";
 import type { Downloader } from "./images";
 import type { AgentSize } from "@chopin/protocol/connector";
-import type { ResourcePool } from "./resources";
+import { type ResourcePool, resourcePool } from "./resources";
 import type { Launch, Sandbox } from "./sandbox";
 import type { SessionHelper } from "./windows-helper";
 import { createWindowsSandbox, relocate } from "./windows-sandbox";
@@ -226,8 +226,8 @@ async function sandboxFor(
 		agentUsers?: () => Promise<AgentUser[]>;
 		/** How often a session Windows didn't end is tried again; a minute unless said. */
 		retryEndMs?: number;
-		/** How many launches the pool turns away first, as one with no room in time would. */
-		turnedAway?: number;
+		/** The machine's pool, a real one; a stand-in that logs unless said. */
+		pool?: ResourcePool;
 	} = {},
 ) {
 	let base = options.base ?? mkdtempSync(join(tmpdir(), "chopin-windows-sandbox-"));
@@ -245,13 +245,9 @@ async function sandboxFor(
 		directory,
 		server: "https://chopin.example",
 		recipes: new Map(),
-		pool: {
+		pool: options.pool ?? {
 			admit: async ({ kind, what }: { kind: string; what?: string }) => {
 				log.push(`admit ${kind} ${what}`);
-				if (options.turnedAway) {
-					options.turnedAway--;
-					throw new Error("Not run: for 10 minutes this machine had no room for another agent.");
-				}
 				return {
 					...options.size ? { size: options.size } : {},
 					booted() {
@@ -262,6 +258,17 @@ async function sandboxFor(
 					},
 				};
 			},
+			hold(kind: string, memoryMib: number) {
+				log.push(`hold ${kind} ${memoryMib} MiB`);
+				return () => log.push(`release ${kind} ${memoryMib} MiB`);
+			},
+			applied: () => ({
+				agentMemoryMib: 2048,
+				sizes: {
+					planner: { processors: 2, memoryMib: 8192 },
+					build: { processors: 2, memoryMib: 4096 },
+				},
+			}),
 		} as unknown as ResourcePool,
 		wxcExec: "wxc-exec.exe",
 		download: (() => {}) as unknown as Downloader,
@@ -711,25 +718,31 @@ test("a launch whose session Windows won't end still lets go of the rest, and sa
 	expect(existsSync(join(launches, "0000000000000001"))).toBe(true);
 });
 
-test("a launch whose session Windows won't end keeps its share of the pool until a later try ends it", async () => {
+test("a launch whose session Windows won't end holds its room until a later try ends it", async () => {
 	let log: Log = [];
 	let ends: Parameters<typeof sandboxFor>[1] = {
 		failStop: "Windows couldn't stop the agent's session: 0x8007054F",
 		retryEndMs: 20,
+		size: { processors: 2, memoryMib: 6144 },
 	};
 	let { sandbox, base, launches } = await sandboxFor(log, ends);
 	await ran(sandbox, plannerLaunch(base, join(base, "shop")));
-	// It may still run, so what it takes of the machine is still counted.
-	await Bun.sleep(100);
-	expect(log).not.toContain("share of the Planner of Shop ended");
-	expect(log.filter(line => line === "stop A1-B1").length).toBeGreaterThan(1);
-	// Once Windows ends it, its share, network, account and folder go.
-	delete ends.failStop;
+	// Its launch ended for Chopin, but it may still run: what it takes of the machine is held.
 	await Bun.sleep(100);
 	let at = (line: string) => log.indexOf(line);
+	expect(at("share of the Planner of Shop ended")).toBeGreaterThan(-1);
+	// Held before its share goes, so nothing waiting is let into it in between.
+	expect(at("hold planner 6144 MiB")).toBeGreaterThan(-1);
+	expect(at("hold planner 6144 MiB")).toBeLessThan(at("share of the Planner of Shop ended"));
+	expect(log).not.toContain("release planner 6144 MiB");
+	expect(log.filter(line => line === "stop A1-B1").length).toBeGreaterThan(1);
+	// Once Windows ends it, its room, network, account and folder go.
+	delete ends.failStop;
+	await Bun.sleep(100);
 	expect(at("deprovision A1-B1")).toBeGreaterThan(-1);
 	expect(at("detach A1-B1")).toBeLessThan(at("deprovision A1-B1"));
-	expect(at("share of the Planner of Shop ended")).toBeGreaterThan(at("deprovision A1-B1"));
+	expect(at("release planner 6144 MiB")).toBeGreaterThan(at("deprovision A1-B1"));
+	expect(log.filter(line => line === "release planner 6144 MiB")).toHaveLength(1);
 	expect(log.filter(line => line === "share of the Planner of Shop ended")).toHaveLength(1);
 	expect(existsSync(join(launches, "0000000000000001"))).toBe(false);
 	// And it isn't tried again.
@@ -738,7 +751,49 @@ test("a launch whose session Windows won't end keeps its share of the pool until
 	expect(log.filter(line => line === "stop A1-B1")).toHaveLength(stops);
 });
 
-test("a launch whose program Windows won't start, and whose session it won't end, keeps its share too", async () => {
+test("a launch waiting for room isn't let into the room of a session Windows didn't end", async () => {
+	const GIB = 1024 ** 3;
+	// What the pool's agents use, as its cap measures it: the unended session's, while it runs.
+	let used = 0;
+	let pool = resourcePool({
+		host: { processors: 8, memoryMib: 64 * 1024, multiVcpu: true },
+		saved: { memoryMib: 8192, planner: { processors: 2, memoryMib: 6144 } },
+		available: () => 60 * GIB,
+		cap: { set() {}, used: () => used, cpu: false },
+	});
+	let log: Log = [];
+	let ends: Parameters<typeof sandboxFor>[1] = {
+		failStop: "Windows couldn't stop the agent's session: 0x8007054F",
+		retryEndMs: 20,
+		running: true,
+		pool,
+	};
+	let { sandbox, base } = await sandboxFor(log, ends);
+	let first = sandbox.spawn(plannerLaunch(base, join(base, "shop")));
+	await new Promise(resolve => first.once("workload", resolve));
+	used = 7.5 * GIB;
+	// Another launch waits for room beside it.
+	let second: string | undefined;
+	void pool.admit({ kind: "build", what: "the build of Shop" }).then(admission => {
+		second = "let in";
+		admission.ended();
+	});
+	await Bun.sleep(20);
+	expect(pool.waiting()).toBe(1);
+	// The first is stopped, and Windows won't end its session, which still uses what it did.
+	first.kill("SIGKILL");
+	await Bun.sleep(50);
+	expect(pool.held().planners).toBe(1);
+	expect(second).toBeUndefined();
+	// Once Windows ends it, its room goes, and the other is let in.
+	delete ends.failStop;
+	used = 0;
+	await Bun.sleep(150);
+	expect(pool.held().planners).toBe(0);
+	expect(second).toBe("let in");
+});
+
+test("a launch whose program Windows won't start, and whose session it won't end, holds its room too", async () => {
 	let log: Log = [];
 	let ends: Parameters<typeof sandboxFor>[1] = {
 		execThrows: "wxc-exec couldn't start",
@@ -756,13 +811,15 @@ test("a launch whose program Windows won't start, and whose session it won't end
 	});
 	await new Promise(resolve => spawned.once("close", resolve));
 	await Bun.sleep(100);
-	expect(log).not.toContain("share of the build of Shop ended");
+	// Without a size of its own, at its kind's size the pool says.
+	expect(log).toContain("hold build 4096 MiB");
+	expect(log).not.toContain("release build 4096 MiB");
 	delete ends.failStop;
 	await Bun.sleep(100);
-	expect(log).toContain("share of the build of Shop ended");
+	expect(log).toContain("release build 4096 MiB");
 });
 
-test("a session a dead chopin left that the start's sweep can't end holds its share of the pool until a later sweep ends it", async () => {
+test("a session a dead chopin left that the start's sweep can't end holds its room until a later sweep ends it", async () => {
 	let log: Log = [];
 	let { base, directory } = await sandboxFor(log);
 	await Promise.all(sandboxes.splice(0).map(sandbox => sandbox.close()));
@@ -785,8 +842,6 @@ test("a session a dead chopin left that the start's sweep can't end holds its sh
 	let options: Parameters<typeof sandboxFor>[1] = {
 		base,
 		retryEndMs: 20,
-		// The pool has no room for it in time at first: it waits again rather than go uncounted.
-		turnedAway: 1,
 		agentUsers: async () => [
 			{ name: "C3-C9", sid: "S-1-5-21-1-2-3-1047", registrationId: appIdFor(directory) },
 		],
@@ -798,13 +853,14 @@ test("a session a dead chopin left that the start's sweep can't end holds its sh
 	};
 	log.length = 0;
 	await sandboxFor(log, options);
+	// Held as the sandbox opens, before anything is let in.
+	expect(log).toContain("hold planner 8192 MiB");
 	await Bun.sleep(100);
-	expect(log.filter(line => line === "admit planner a session Windows didn't end")).toHaveLength(2);
-	expect(log).not.toContain("share of a session Windows didn't end ended");
+	expect(log).not.toContain("release planner 8192 MiB");
 	// Windows ends it at a later try.
 	deprovision = 0;
 	await Bun.sleep(100);
-	expect(log).toContain("share of a session Windows didn't end ended");
+	expect(log).toContain("release planner 8192 MiB");
 	expect(existsSync(join(directory, "windows", "sessions", "00000000000000dd.json"))).toBe(false);
 });
 

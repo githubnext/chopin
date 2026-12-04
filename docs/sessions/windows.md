@@ -145,7 +145,7 @@ A launch tears down in four steps so Windows releases every resource cleanly:
 3. Ask Windows to delete its temporary agent account.
 4. Stop the checkout projection and delete the launch folder.
 
-If Windows fails to stop a session, `chopin` says so. Because processes may still run, the session keeps its network, service blocks, and account. If Windows stops the session but fails to delete it, `chopin` says so too. In both cases `chopin` releases everything else, but the session keeps its folder and its share of the machine's agent pool so nothing new is admitted on top of still-running processes. `chopin` retries ending the session every minute and releases its folder and pool share once Windows ends it; if `chopin` stops first, the next startup sweep ends it.
+If Windows fails to stop a session, `chopin` says so. Because processes may still run, the session keeps its network, service blocks, and account. If Windows stops the session but fails to delete it, `chopin` says so too. In both cases `chopin` releases everything else, but the session keeps its folder, and its room in the machine's agent pool stays held at the size its launch was admitted with. The launch has ended for Chopin, so `chopin` reports the room as held (`chopin-connector-held`), and neither Chopin nor `chopin` admits anything on top of still-running processes. `chopin` retries ending the session every minute and releases its folder and its room once Windows ends it; if `chopin` stops first, the next startup sweep ends it.
 
 ### Crash recovery
 
@@ -155,7 +155,7 @@ Windows isolation sessions outlive a dead `chopin` process: the agent account an
 2. Asks the session helper to release their networks and group memberships.
 3. Deletes launch folders whose sessions are gone. Folders owned by another live `chopin` sharing `<base>`, or by a session Windows refused to end, stay untouched.
 4. Removes folders and local groups for Planners whose disks are gone.
-5. Reserves pool room (at its launch kind's size) for any session Windows could not end before admitting new work, retrying every minute until Windows ends the session and releases its share and folder.
+5. Holds pool room (at its launch kind's size, reported to Chopin as held) for any session Windows could not end before admitting new work, retrying every minute until Windows ends the session, then releases the room and the folder.
 6. After ending orphaned sessions (so none holds files open), `chopin connect` removes leftover guest folders in `<base>\guests` before accepting work. For each guest Planner disk found, its Planner folder and local group delete too (`Sandbox.forgetDisk`). Files still held open by a session Windows refused to end remain until the next start.
 
 Two Windows identity rules govern leftover permissions after a crash:

@@ -37,7 +37,6 @@ import {
 	orphanedSessions,
 	recordedSessionIds,
 	type Session,
-	type SessionRecord,
 	sweepSessions,
 	type WindowsSessions,
 	windowsSessions,
@@ -328,11 +327,15 @@ type Held = {
 	attached: boolean;
 	/** The job that holds its session to its share, which each of its programs joins as it starts. */
 	job?: Attached["job"];
-	/**
-	 * Its share of the machine's pool, which goes once its session has ended: a session Windows
-	 * didn't end may still run, and keeps it until a later try ends it.
-	 */
+	/** Its share of the machine's pool, which goes once its session has ended. */
 	admission?: Admission;
+	/** What kind of launch it is, which sizes its room. */
+	kind?: AgentKind;
+	/**
+	 * Lets go of its room, held in place of its share once its launch ended for Chopin while Windows
+	 * didn't end its session, which may still run (see `holdRoom`); until a later try ends it.
+	 */
+	unhold?: () => void;
 };
 
 /** The environment variable the launcher is given a launch's program in (the helper's `LAUNCH_ENV`). */
@@ -468,31 +471,25 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 		} catch { /* A file in it is still open; a later sweep removes it. */ }
 	}
 	/**
-	 * The sessions dead chopins left that the sweep couldn't end, by id, each holding its share of the
-	 * machine's pool at its kind's size until a later sweep ends it: it may still run, and nothing
-	 * started beside it may take more than the machine has.
+	 * The room a session takes that may still run outside the pool's launches, held at its kind's
+	 * size (see `ResourcePool.hold`): Chopin hears it is held and admits nothing into it, and the pool
+	 * counts it as taken. Answers what lets it go.
 	 */
-	let orphans = new Map<string, Admission>();
-	/** Those the pool had no room for yet, each waiting until it does, or a sweep ends its session. */
-	let unadmitted = new Map<string, AbortController>();
+	let holdRoom = (kind: AgentKind, memoryMib?: number) =>
+		options.pool.hold(
+			kind,
+			memoryMib ?? options.pool.applied().sizes?.[kind].memoryMib
+				?? options.pool.applied().agentMemoryMib,
+		);
 	/**
-	 * Lets `record`'s session into the pool, first in line: at once, before anything else is, where
-	 * there is room. One the pool turns away, as when it has no room in time, waits again, so it is
-	 * never left uncounted while it may run.
+	 * The sessions dead chopins left that the sweep couldn't end, by id, each holding its room until a
+	 * later sweep ends it, before anything is let in: it may still run, and nothing started beside it
+	 * may take more than the machine has.
 	 */
-	let holdOrphan = (record: SessionRecord) => {
-		let waiting = new AbortController();
-		unadmitted.set(record.id, waiting);
-		options.pool.admit({ kind: record.kind ?? "build", what: UNENDED, signal: waiting.signal })
-			.then(admission => {
-				unadmitted.delete(record.id);
-				admission.booted();
-				orphans.set(record.id, admission);
-			}, () => {
-				if (!waiting.signal.aborted) holdOrphan(record);
-			});
-	};
-	for (let record of await orphanedSessions(directory, options.probe)) holdOrphan(record);
+	let orphans = new Map<string, () => void>();
+	for (let record of await orphanedSessions(directory, options.probe)) {
+		orphans.set(record.id, holdRoom(record.kind ?? "build"));
+	}
 	// A Planner whose disk is gone is forgotten, under its disk's hold (see `holdDisk`), which a chopin
 	// starting it afresh has from before it forgets the old one until its new launch ends: one held
 	// is left for the next start. One whose record can't be read is left too, as it can't be held.
@@ -570,6 +567,7 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 			homes: {},
 			attached: false,
 			...admission ? { admission } : {},
+			...kind ? { kind } : {},
 		};
 		try {
 			await lend(session, held);
@@ -599,7 +597,7 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 			await helper.detach(held.session.agentUserName);
 			held.attached = false;
 		});
-	/** Its folder and its share of the pool, once its session has ended. */
+	/** Its folder and its room, once its session has ended. */
 	let ended = (held: Held) => {
 		if (held.folder) {
 			try {
@@ -607,6 +605,7 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 			} catch { /* A file in it is still open; a later sweep removes it. */ }
 		}
 		held.admission?.ended();
+		held.unhold?.();
 	};
 	/**
 	 * The launches whose sessions Windows didn't end, each tried again every `UNENDED_RETRY_MS`; what
@@ -629,8 +628,16 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 		for (let folder of held.lent) {
 			await folders.take(folder, held.session.agentUserSid).catch(() => {});
 		}
-		if (done) ended(held);
-		else holding.add(held);
+		if (done) return ended(held);
+		holding.add(held);
+		// Its launch has ended for Chopin, but its session may still run: its room is held instead,
+		// before its share goes, so no launch waiting for room is let into it in between.
+		if (held.admission && held.kind) {
+			let { admission, kind } = held;
+			delete held.admission;
+			held.unhold = holdRoom(kind, admission.size?.memoryMib);
+			admission.ended();
+		}
 	};
 	/**
 	 * Tries again to end what Windows didn't: each launch's session it didn't end, and the sessions
@@ -644,26 +651,21 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 				holding.delete(held);
 				ended(held);
 			}
-			if (!orphans.size && !unadmitted.size) return;
+			if (!orphans.size) return;
 			await sweep().catch(() => {});
 			let left = recordedSessionIds(directory);
 			if (!left) return;
-			for (let [id, waiting] of unadmitted) {
-				if (left.has(id)) continue;
-				unadmitted.delete(id);
-				waiting.abort();
-			}
-			for (let [id, admission] of orphans) {
+			for (let [id, unhold] of orphans) {
 				if (left.has(id)) continue;
 				orphans.delete(id);
 				try {
 					rmSync(join(launches, id), { recursive: true, force: true });
 				} catch { /* A file in it is still open; a later sweep removes it. */ }
-				admission.ended();
+				unhold();
 			}
 		})().finally(() => trying = undefined);
 	let retrying = setInterval(() => {
-		if (holding.size || orphans.size || unadmitted.size) void retry();
+		if (holding.size || orphans.size) void retry();
 	}, options.retryEndMs ?? UNENDED_RETRY_MS);
 	retrying.unref?.();
 	/**
@@ -827,7 +829,8 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 		await tools.ready();
 	} catch (error) {
 		clearInterval(retrying);
-		for (let waiting of unadmitted.values()) waiting.abort();
+		for (let unhold of orphans.values()) unhold();
+		orphans.clear();
 		await proxy.close();
 		await aiRelay.close();
 		throw error;
@@ -1050,7 +1053,6 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 		close: async () => {
 			clearInterval(watching);
 			clearInterval(retrying);
-			for (let waiting of unadmitted.values()) waiting.abort();
 			await proxy.close();
 			await aiRelay.close();
 		},
@@ -1069,9 +1071,6 @@ function sourceFolder(held: Pick<Held, "folder">) {
 
 /** How often chopin tries again to end a session Windows didn't. */
 export const UNENDED_RETRY_MS = 60_000;
-
-/** What a session a dead chopin left, which Windows didn't end, is called in the machine's pool. */
-const UNENDED = "a session Windows didn't end";
 
 /** How often a running launch's helper is asked whether it found a launch must end. */
 export const ENDED_EVERY_MS = 2_000;
