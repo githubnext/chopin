@@ -2716,14 +2716,19 @@ describe("the pool", () => {
 			await link.closed;
 			await first.disconnect();
 			await second.poll([], 300);
-			expect(notices, String(saved)).toEqual(
-				saved
-					? []
-					: [[
-						channel.id,
-						"The last turn's file changes were on a machine that stopped before they were saved; its messages are kept.",
-					]],
-			);
+			let told: Array<[string, string]> = saved
+				? []
+				: [[
+					channel.id,
+					"The last turn's file changes were on a machine that stopped before they were saved; its messages are kept.",
+				]];
+			expect(notices, String(saved)).toEqual(told);
+			// The machine it then went to stops too before it attached: that is told once already.
+			await second.disconnect();
+			await visit();
+			await first.reconnect();
+			await first.poll([], 300);
+			expect(notices, String(saved)).toEqual(told);
 		}
 	});
 
