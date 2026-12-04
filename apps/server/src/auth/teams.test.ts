@@ -145,6 +145,77 @@ describe("allowed teams", () => {
 		expect(await start([CORE, OPS]).ids(CORE)).toEqual(SQUAT);
 	});
 
+	it("binds each listed entry when Chopin starts, before anyone signs in", async () => {
+		let { storage, state, start } = await world();
+		await start([CORE, OPS]).sync();
+		expect((await storage.allowedTeams.list()).map(team => team.entry)).toEqual([
+			"octo-org/core",
+			"octo-org/ops",
+		]);
+		expect(state.asked).toBe(2);
+	});
+
+	it("forgets at startup the team of an entry taken out, even when no entry is left, so a replaced team is bound when it is put back", async () => {
+		let { storage, state, start } = await world();
+		await start([CORE]).sync();
+		await start([]).sync();
+		expect(await storage.allowedTeams.list()).toEqual([]);
+
+		state.named = SQUAT;
+		let teams = start([CORE]);
+		await teams.sync();
+		expect(await teams.ids(CORE)).toEqual(SQUAT);
+	});
+
+	it("tries again at its next read to forget what it couldn't", async () => {
+		let { storage, start, logged } = await world();
+		await start([CORE]).sync();
+		let forget = storage.allowedTeams.forget.bind(storage.allowedTeams);
+		storage.allowedTeams.forget = async () => {
+			throw new Error("storage is unavailable");
+		};
+		let teams = start([]);
+		await teams.sync();
+		expect(await storage.allowedTeams.list()).toHaveLength(1);
+		expect(logged("warn").map(entry => entry.message)).toEqual([
+			"chopin: couldn't forget the team bound to octo-org/core -",
+		]);
+		storage.allowedTeams.forget = forget;
+		await teams.sync();
+		expect(await storage.allowedTeams.list()).toEqual([]);
+	});
+
+	it("warns when a bound team's slug can't be checked, and keeps its team meanwhile", async () => {
+		let { state, start, logged } = await world();
+		let teams = start();
+		await teams.sync();
+		state.named = new GitHubError("GitHub API is unavailable");
+		state.now += TEAM_RECHECK_MS;
+		expect(await teams.ids(CORE)).toEqual(BOUND);
+		expect(logged("warn").map(entry => entry.message)).toEqual([
+			"chopin: couldn't check which team octo-org/core in GITHUB_ALLOWED_TEAMS names now; it "
+			+ "admits the members of team 2001 of organization 1001, which it was bound to, until it can -",
+		]);
+	});
+
+	it("says loudly at every check that a listed slug naming no team is unbound, and binds the team first made with it", async () => {
+		let { state, start, logged } = await world();
+		let teams = start();
+		state.named = null;
+		await teams.sync();
+		state.now += TEAM_RECHECK_MS;
+		expect(await teams.ids(CORE)).toBeUndefined();
+		expect(logged("error").map(entry => entry.message)).toEqual(
+			Array(2).fill(
+				"chopin: octo-org/core in GITHUB_ALLOWED_TEAMS names no team, so it admits nobody, and a "
+					+ "team made with that slug later would be bound to it. Check the slug in the team's URL.",
+			),
+		);
+		state.named = SQUAT;
+		state.now += TEAM_RECHECK_MS;
+		expect(await teams.ids(CORE)).toEqual(SQUAT);
+	});
+
 	it("knows no entry it wasn't given", async () => {
 		let { state, start } = await world();
 		expect(await start([CORE]).ids(OPS)).toBeUndefined();
