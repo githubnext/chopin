@@ -1,5 +1,5 @@
 /**
- * Checks the coding agents the Machines page offers against npm as it is today, each in a fresh
+ * Checks the coding agents the setup guide offers against npm as it is today, each in a fresh
  * `node` container with no host mounts or credentials: the exact install command, that its
  * programs are on PATH and run, that its sign-in command exists, and that its ACP command answers
  * `initialize` (which needs no sign-in). With --below it also installs each at one Node major

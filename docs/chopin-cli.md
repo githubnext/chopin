@@ -17,7 +17,7 @@ Run `chopin connect` in a terminal to try a machine out, or install the backgrou
 
 ## Add a machine
 
-Chopin runs every Planner, build, and investigation on its server's pool (see [The pool](#the-pool)), so its **Machines** page shows the pool and offers no way to pair a machine of your own. An operator adds machines to the pool (see [Run a pool machine](#run-a-pool-machine)).
+Chopin runs every Planner, build, and investigation on its server's pool (see [The pool](#the-pool)), so its **Runners** page (`/runners`) shows the pool's runners and offers no way to pair a machine of your own. An operator adds machines to the pool (see [Run a pool machine](#run-a-pool-machine)).
 
 **Supported machines:** **Linux on x86_64**, or **Windows 11 26H2 or later** (x64 or Arm64). You do not need to install or sign in to a coding agent on the host, because `chopin` isolates every agent, Planner, and build:
 
@@ -155,7 +155,7 @@ OS service behavior:
 
 ## Check on it
 
-The **Machines** page shows the server's pool to everyone: a **Linux** | **Windows** switch over one card for that OS, with the size each new runner is made at (vCPUs and memory, on a slider an operator moves; one **Save** keeps both OSes' changes), and how many runners are **Running** a launch, how many are **Idle** and ready for the next, and how many launches are **Queued** for one. Where the connected VMs were made at another size than new ones get, the card says so under its figures until the next pool deploy. A server with no pool says so, and who can add machines to one.
+The **Runners** page (`/runners`, which `/machines`, its former address, still opens) shows the server's runners to everyone: a **Linux** | **Windows** switch over one card for that OS, with the size each new runner is made at (vCPUs and memory, on a slider an operator moves; one **Save** keeps both OSes' changes), and how many runners are **Running** a launch, how many are **Idle** and ready for the next, and how many launches are **Queued** for one. Where the connected VMs were made at another size than new ones get, the card says so under its figures until the next pool deploy. A server with no pool says it has no runners yet, and who can add some.
 
 On the machine itself, run:
 
