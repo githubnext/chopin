@@ -194,7 +194,6 @@ function launchOf(side: string, other: string): Launch {
 		},
 		stdin: "ignore",
 		own: [tokens],
-		guest: true,
 	};
 }
 

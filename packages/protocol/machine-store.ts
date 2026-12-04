@@ -28,6 +28,17 @@ export type MachineStoreStatus =
 
 export const MACHINE_STORE_REASON_LIMIT = 300;
 
+/**
+ * Whether `value` names a database server as Chopin names one for a pool machine's launches
+ * (`MachineStoreService.serverOnly`): PostgreSQL, with no login, password or database of its own.
+ */
+export function storeServerUrl(value: unknown): value is string {
+	if (typeof value !== "string" || !URL.canParse(value)) return false;
+	let url = new URL(value);
+	return (url.protocol === "postgresql:" || url.protocol === "postgres:") && !url.password
+		&& !url.searchParams.has("password");
+}
+
 export function passwordlessStoreUrl(value: unknown): value is string {
 	if (typeof value !== "string" || !URL.canParse(value)) return false;
 	let url = new URL(value);

@@ -17,37 +17,29 @@ export type InstalledService = ServiceProgram & {
 export type ConnectSettings = {
 	/** The Chopin origin connect connected to: CHOPIN_URL, or the default. */
 	server: string;
-	/**
-	 * The checkouts `--checkout` registered, by GitHub repository (`owner/name`) to their absolute
-	 * root. Work in any other repository its owner can push to runs in a clone made on demand.
-	 */
-	checkouts?: Record<string, string>;
-	/** The one checkout an older chopin connected, which this one registers. */
-	checkout?: string;
 	/** The built-in agent `--agent` named, whose command and variables `command` and `env` hold. */
 	agent?: string;
 	/** The agent's ACP command, as `connect` takes it after `--`. */
 	command: string[];
-	/** Documents whose Planner backend connect runs, and the backend's command words. */
-	planners: string[];
+	/** The Planner backend's command words, which the Planners Chopin asks for run. */
 	plannerCommand: string[];
-	/** `--env` variables for the agent and the Planner backend. Stored here, so not for secrets. */
+	/**
+	 * `--env` variables for every launch's agent and Planner backend. Stored here, so not for
+	 * secrets.
+	 */
 	env?: Record<string, string>;
-	/** `--keep-runs`: how many finished runs' worktrees to keep, 0 for all; absent keeps 15. */
-	keepRuns?: number;
-	/** `--sandbox-host`, `--sandbox-write` and `--sandbox-hide`. */
+	/** `--sandbox-host`. */
 	sandbox?: SandboxSettings;
-	/** `--install`: the commands that install the agent in its microVMs' image, when it isn't built in. */
+	/** `--install`: the commands that install the agent's tools for its launches, when it isn't built in. */
 	install?: string[];
 	/** `--planner-install`: the commands that install the Planner command in its image. */
 	plannerInstall?: string[];
 	/** `--install-from`: the folder, by absolute path, those install commands read in the build. */
 	installFrom?: string;
-	/** `--no-planner-spare`: false, and no spare Planners start; absent runs them. */
-	plannerSpare?: false;
 	/**
-	 * `--pool`: a pool machine, which the server owns and shares with every person it admits. Every
-	 * launch on it is a guest launch (see `guests.ts`).
+	 * A pool machine, which the server owns and shares with every person it admits, as every
+	 * machine is: every launch on it is a guest launch (see `guests.ts`). Kept for the settings an
+	 * earlier chopin reads.
 	 */
 	pool?: true;
 	/** `--capability`: what the machine has that a launch may need, beside its OS and architecture. */

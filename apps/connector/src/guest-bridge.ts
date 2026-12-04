@@ -4,9 +4,9 @@ import { remote } from "./mcp";
 import { background } from "./background";
 
 /**
- * A run's MCP bridge as its microVM runs it, under the image's Node: Chopin's tools for the run,
- * through the guest's proxy, and `upload_image_file` for an image in the run's repository, which
- * is in the guest. Bundled for Node into `chopin-guest-bridge.mjs` (see `guestBridge`).
+ * A run's MCP bridge as its sandbox runs it, under Node: Chopin's tools for the run, through the
+ * sandbox's proxy, and `upload_image_file` for an image in the run's repository, which is in the
+ * sandbox. Bundled for Node into `chopin-guest-bridge.mjs` (see `guestBridge`).
  */
 let api = await remote(
 	new URL(process.env.CHOPIN_BRIDGE_ORIGIN!).origin,

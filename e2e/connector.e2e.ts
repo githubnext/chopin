@@ -68,7 +68,9 @@ test("a pool machine reconnects without its key, until the operator revokes it",
 		// The operator revokes it: its connector stops, saying so, and forgets the refused token.
 		await machine.revoke();
 		expect(await machine.exited()).toBe(1);
-		expect(machine.output()).toContain("no longer paired");
+		expect(machine.output()).toContain(
+			"Chopin no longer accepts this machine, so it stays stopped.",
+		);
 		expect(JSON.parse(await readFile(join(machine.state, "machine.json"), "utf8"))).toEqual({
 			servers: {},
 		});

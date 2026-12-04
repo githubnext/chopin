@@ -11,7 +11,7 @@ import {
 	validHostEntry,
 } from "./sandbox-policy";
 
-/** The loopback, in every form a URL's host may write it, which in a microVM is its own. */
+/** The loopback, in every form a URL's host may write it, which in a sandbox is its own. */
 const LOOPBACKS = [
 	"localhost",
 	"LocalHost.",
@@ -187,7 +187,7 @@ test("a host the owner adds is a name, a *. name or a name with a port, and noth
 	) {
 		expect(validHostEntry(good)).toBe(true);
 	}
-	// The loopback in a microVM is its own: the host's is host.chopin.internal.
+	// The loopback in a sandbox is its own: the host's is host.chopin.internal.
 	for (let loopback of LOOPBACKS.filter(host => !/[[\]:%]/.test(host))) {
 		for (let entry of [loopback, `${loopback}:5432`]) {
 			expect(validHostEntry(entry), entry).toBe(false);
@@ -250,7 +250,7 @@ test("a host the connector allows as it runs may also be an IPv6 address in brac
 	}
 });
 
-test("a database the connector allows on this machine's loopback keeps the address it names, which a microVM reaches only by the host's name", () => {
+test("a database the connector allows on this machine's loopback keeps the address it names, which a sandbox reaches only by the host's name", () => {
 	expect(allowedEntry("[::1]:5432")).toBe("[::1]:5432");
 	expect(allowedEntry("[0:0::1]:5432")).toBe("[::1]:5432");
 	expect(allowedEntry("2130706433:5432")).toBe("127.0.0.1:5432");

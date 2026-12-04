@@ -53,8 +53,7 @@ export const OWNER_AGENT_VARIABLES = new Set([
  * given, by name: where the system, the person's account and their tools are, its locale, its
  * certificates and its proxy, none of which reaches a model. Everything else the connector was
  * started with is left out, whatever it is called: a provider's key, an agent's configuration, a
- * token of another service. `LC_` variables are kept by their prefix. Only Linux's names: every
- * agent runs in a Linux microVM, whatever the host (see `vmSpec`).
+ * token of another service. `LC_` variables are kept by their prefix.
  */
 const PERMITTED = new Set([
 	// The system and the person's account.
@@ -170,7 +169,7 @@ export function privateAgentState(home: string): Record<string, string> {
 
 /**
  * Makes `path` a directory of the connector's own where a guest may have left something else: a
- * folder shared writable with a microVM is the guest's, and a link it makes there is a real link on
+ * folder shared writable with a sandbox is the launch's, and a link it makes there is a real link on
  * the host, which the connector's writes would follow out of it. Whatever is there that is not a
  * directory goes (removing a link removes the link, never what it names), and the directory is made.
  */
@@ -265,7 +264,7 @@ export function atomicModels(
  * key (Copilot's). An agent that reads no provider's own variables reaches each provider with its
  * pair alone; see `docs/chopin-cli.md`.
  */
-export const AI_PROVIDERS_VARIABLE = "CHOPIN_AI_PROVIDERS";
+const AI_PROVIDERS_VARIABLE = "CHOPIN_AI_PROVIDERS";
 
 /**
  * How long an unattended run's Atomic agent waits on a provider that asked it to (`Retry-After`):

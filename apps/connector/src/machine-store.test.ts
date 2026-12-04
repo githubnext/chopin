@@ -24,19 +24,16 @@ import {
 import {
 	AgentStore,
 	forgetAgentStore,
-	forgetMachineStore,
 	GuestStoreUnavailable,
 	LaunchStore,
 	launchStore,
 	provideMachineStore,
-	savedMachineStore,
-	saveMachineStore,
 	storageSettings,
 	STORE_ADAPTER_SPEC,
 	storeAdapter,
 	storeFolder,
 	storeReport,
-	UNUSABLE_SAVED_STORE,
+	UNUSABLE_STORE_URL,
 } from "./machine-store";
 import { ConnectorError } from "./mcp";
 import { plannerEnvironment } from "./planner";
@@ -46,11 +43,17 @@ import { ended } from "./testing/ended";
 import type { AdapterInstaller } from "./machine-store";
 import type { RepositoryStoreLogin } from "@chopin/protocol/machine-store";
 
+/** A launch's login to its repository's database, as Chopin gives one. */
 const LOGIN = {
 	url:
-		"postgresql://m_0b5e6f0e7a7b4c1d9e1f2a3b4c5d6e7f@db.example.com:5432/m_0b5e6f0e7a7b4c1d9e1f2a3b4c5d6e7f?sslmode=verify-full",
+		"postgresql://r_0b5e6f0e7a7b4c1d9e1f2a3b4c5d6e7f_0123456789abcdef@db.example.com:5432/r_0b5e6f0e7a7b4c1d9e1f2a3b4c5d6e7f?sslmode=verify-full",
 	password: "fake-password-for-tests-only-0123456789",
+	login: "r_0b5e6f0e7a7b4c1d9e1f2a3b4c5d6e7f_0123456789abcdef",
+	expiresAt: Date.now() + 3_600_000,
 };
+
+/** The database server Chopin names for this machine's launches, which keeps no login of its own. */
+const SERVER = { url: "postgresql://db.example.com:5432/?sslmode=verify-full" };
 
 let folders: string[] = [];
 function folder() {
@@ -84,60 +87,51 @@ const fakeInstall: AdapterInstaller = async root => {
 	writeFileSync(join(root, "node_modules", "pg", "package.json"), "{}");
 };
 
-function answering(login: typeof LOGIN | undefined) {
-	return async () => login;
+function answering(server: typeof SERVER | undefined) {
+	return async () => server;
 }
 
-describe("a machine's database login on the connector", () => {
-	test("saves the login readable only by its owner, the password apart from the URL", () => {
-		let directory = folder();
-		saveMachineStore(directory, LOGIN);
-		let store = storeFolder(directory);
-		if (process.platform !== "win32") {
-			expect(mode(store)).toBe(0o700);
-			expect(mode(join(store, "password"))).toBe(0o600);
-			expect(mode(join(store, "settings.json"))).toBe(0o600);
-		}
-		expect(readFileSync(join(store, "password"), "utf8")).toBe(LOGIN.password);
-		let settings = readFileSync(join(store, "settings.json"), "utf8");
-		expect(settings).not.toContain(LOGIN.password);
-		expect(JSON.parse(settings)).toEqual({
-			storage: {
-				adapter: MACHINE_STORE_ADAPTER,
-				options: { url: LOGIN.url, maxConnections: 4 },
-				secrets: { password: { file: join(store, "password") } },
-			},
-		});
-		expect(savedMachineStore(directory)).toEqual(LOGIN);
-		forgetMachineStore(directory);
-		expect(savedMachineStore(directory)).toBeUndefined();
+/** The machine's store, on the database server `url` names. */
+async function machineStore(url = SERVER.url) {
+	return new AgentStore(url, await storeAdapter(folder(), fakeInstall), {
+		url: "https://chopin.example",
+		machine: "chopin_m_token",
 	});
+}
 
+/** A launch's store, its login `login` (its URL `url`), which Chopin gives it. */
+async function launchOf(url = LOGIN.url) {
+	let login = new URL(url).username;
+	let store = await launchStore(await machineStore(url), { run: "a-run" }, folder(), {
+		ask: async () => ({ ...LOGIN, url, login }),
+		end: async () => {},
+	});
+	if (!(store instanceof LaunchStore)) throw new Error("No launch store");
+	stores.push(store);
+	return store;
+}
+let stores: LaunchStore[] = [];
+afterEach(async () => {
+	for (let store of stores.splice(0)) await store.stop();
+});
+
+describe("the database for agent sessions on the connector", () => {
 	test("refuses settings whose URL holds a password, in words that never repeat it", () => {
-		let secret = "postgresql://m_x:leaked-secret@db.example.com/m_x";
-		expect(() => storageSettings(secret, "/tmp/password")).toThrow(UNUSABLE_SAVED_STORE);
-		let directory = folder();
-		mkdirSync(storeFolder(directory), { recursive: true });
 		for (
 			let url of [
-				secret,
+				"postgresql://m_x:leaked-secret@db.example.com/m_x",
 				"postgresql://m_x@db.example.com/m_x?password=leaked-secret",
 				"https://db.example.com/m_x",
 			]
 		) {
-			writeFileSync(
-				join(storeFolder(directory), "settings.json"),
-				JSON.stringify({ storage: { options: { url } } }),
-			);
-			writeFileSync(join(storeFolder(directory), "password"), "x");
 			let error = (() => {
 				try {
-					savedMachineStore(directory);
+					storageSettings(url, "/tmp/password");
 				} catch (error) {
 					return error as Error;
 				}
 			})();
-			expect(error?.message).toBe(UNUSABLE_SAVED_STORE);
+			expect(error?.message).toBe(UNUSABLE_STORE_URL);
 			expect(error?.message).not.toContain("leaked");
 		}
 	});
@@ -186,9 +180,7 @@ describe("a machine's database login on the connector", () => {
 	});
 
 	test("writes each agent's Atomic settings to read the database, keeping what was there", async () => {
-		let directory = folder();
-		let adapter = await storeAdapter(directory, fakeInstall);
-		let store = new AgentStore(LOGIN, adapter);
+		let store = await launchOf();
 		expect(store.host).toBe("db.example.com:5432");
 		let atomic = join(folder(), "worktree.agent", "atomic");
 		mkdirSync(atomic, { recursive: true });
@@ -222,52 +214,43 @@ describe("a machine's database login on the connector", () => {
 	});
 
 	test("gives a Planner on Chopin's AI accounts the same settings in its own agent state", async () => {
-		let directory = folder();
-		let store = new AgentStore(LOGIN, await storeAdapter(directory, fakeInstall));
+		let store = await launchOf();
 		let worktree = join(folder(), "planner");
-		let env = plannerEnvironment(true, worktree, {}, store);
+		let env = plannerEnvironment(worktree, {}, store);
 		let atomic = env.ATOMIC_CODING_AGENT_DIR!;
 		expect(atomic).toBe(join(`${worktree}.agent`, "atomic"));
 		expect(JSON.parse(readFileSync(join(atomic, "settings.json"), "utf8")).storage.options.url)
 			.toBe(LOGIN.url);
 		expect(Object.values(env).join("\n")).not.toContain(LOGIN.password);
-		let unmanaged = join(folder(), "own");
-		plannerEnvironment(false, unmanaged, {}, store);
-		expect(existsSync(`${unmanaged}.agent`)).toBe(false);
 	});
 
-	test("names a database on this machine's loopback as an agent's microVM reaches it, with the TLS its URL meant here", async () => {
-		let adapter = await storeAdapter(folder(), fakeInstall);
-		let written = (url: string) => {
-			let store = new AgentStore({ ...LOGIN, url }, adapter);
-			let env = plannerEnvironment(true, join(folder(), "planner"), {}, store);
+	test("names a database on this machine's loopback as an agent's sandbox reaches it, with the TLS its URL meant here", async () => {
+		let written = async (url: string) => {
+			let store = await launchOf(url);
+			let env = plannerEnvironment(join(folder(), "planner"), {}, store);
 			return JSON.parse(readFileSync(join(env.ATOMIC_CODING_AGENT_DIR!, "settings.json"), "utf8"))
 				.storage.options.url;
 		};
 		// No sslmode: the adapter reached a loopback database without TLS, and still does by its new name.
-		expect(written("postgresql://m_1@127.0.0.1:5432/m_1")).toBe(
+		expect(await written("postgresql://m_1@127.0.0.1:5432/m_1")).toBe(
 			"postgresql://m_1@host.chopin.internal:5432/m_1?sslmode=disable",
 		);
-		expect(written("postgresql://m_1@localhost/m_1")).toBe(
+		expect(await written("postgresql://m_1@localhost/m_1")).toBe(
 			"postgresql://m_1@host.chopin.internal/m_1?sslmode=disable",
 		);
-		expect(written("postgresql://m_1@[::1]:8872/m_1?sslmode=require")).toBe(
+		expect(await written("postgresql://m_1@[::1]:8872/m_1?sslmode=require")).toBe(
 			"postgresql://m_1@host.chopin.internal:8872/m_1?sslmode=require",
 		);
-		expect(written("postgresql://m_1@127.0.0.1:5432/m_1?sslmode=verify-full")).toBe(
+		expect(await written("postgresql://m_1@127.0.0.1:5432/m_1?sslmode=verify-full")).toBe(
 			"postgresql://m_1@host.chopin.internal:5432/m_1?sslmode=verify-full",
 		);
-		expect(written(LOGIN.url)).toBe(LOGIN.url);
-		// The machine's own copy of its login keeps the URL it was given.
-		let directory = folder();
-		saveMachineStore(directory, { ...LOGIN, url: "postgresql://m_1@127.0.0.1:5432/m_1" });
-		expect(savedMachineStore(directory)?.url).toBe("postgresql://m_1@127.0.0.1:5432/m_1");
+		expect(await written(LOGIN.url)).toBe(LOGIN.url);
 	});
 
 	test.skipIf(process.platform === "win32")(
-		"writes a Planner's settings through no link its microVM left in its agent state, and reads none",
+		"writes a Planner's settings through no link its sandbox left in its agent state, and reads none",
 		async () => {
-			let store = new AgentStore(LOGIN, await storeAdapter(folder(), fakeInstall));
+			let store = await launchOf();
 			let outside = folder();
 			let victim = join(outside, "victim.json");
 			writeFileSync(victim, JSON.stringify({ token: "the person's own" }));
@@ -277,7 +260,7 @@ describe("a machine's database login on the connector", () => {
 			// Its guest left the temporary file as a link out, and a settings.json of its own.
 			symlinkSync(victim, join(atomic, `settings.json.${process.pid}.tmp`));
 			writeFileSync(join(atomic, "settings.json"), JSON.stringify({ planted: "$(touch x)" }));
-			plannerEnvironment(true, slot, {}, store);
+			plannerEnvironment(slot, {}, store);
 			expect(JSON.parse(readFileSync(victim, "utf8"))).toEqual({ token: "the person's own" });
 			expect(lstatSync(join(atomic, "storage-password")).isFile()).toBe(true);
 			expect(readFileSync(join(atomic, "storage-password"), "utf8")).toBe(LOGIN.password);
@@ -287,21 +270,21 @@ describe("a machine's database login on the connector", () => {
 			rmSync(atomic, { recursive: true });
 			let theirs = folder();
 			symlinkSync(theirs, atomic);
-			plannerEnvironment(true, slot, {}, store);
+			plannerEnvironment(slot, {}, store);
 			expect(readdirSync(theirs)).toEqual([]);
 			expect(lstatSync(atomic).isDirectory()).toBe(true);
 			rmSync(join(atomic, "settings.json"));
 			symlinkSync(victim, join(atomic, "settings.json"));
-			plannerEnvironment(true, slot, {}, store);
+			plannerEnvironment(slot, {}, store);
 			expect(readFileSync(join(atomic, "settings.json"), "utf8")).not.toContain("the person's own");
 			expect(JSON.parse(readFileSync(victim, "utf8"))).toEqual({ token: "the person's own" });
 		},
 	);
 
 	test("takes a Planner's generated database settings away once it has no store, keeping the rest", async () => {
-		let store = new AgentStore(LOGIN, await storeAdapter(folder(), fakeInstall));
+		let store = await launchOf();
 		let worktree = join(folder(), "planner");
-		let atomic = plannerEnvironment(true, worktree, {}, store).ATOMIC_CODING_AGENT_DIR!;
+		let atomic = plannerEnvironment(worktree, {}, store).ATOMIC_CODING_AGENT_DIR!;
 		let path = join(atomic, "settings.json");
 		writeFileSync(
 			path,
@@ -311,7 +294,7 @@ describe("a machine's database login on the connector", () => {
 				packages: ["npm:x", `npm:${MACHINE_STORE_ADAPTER}`],
 			}),
 		);
-		expect(plannerEnvironment(true, worktree, {}).ATOMIC_CODING_AGENT_DIR).toBe(atomic);
+		expect(plannerEnvironment(worktree, {}).ATOMIC_CODING_AGENT_DIR).toBe(atomic);
 		expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ theme: "dark", packages: ["npm:x"] });
 		expect(existsSync(join(atomic, "storage-password"))).toBe(false);
 
@@ -325,22 +308,29 @@ describe("a machine's database login on the connector", () => {
 		expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ storage: ownStorage });
 	});
 
-	test("sets the machine up from Chopin's answer when it pairs or connects", async () => {
+	test("sets the machine up from Chopin's answer when it pairs or connects: the database server alone, where no login of the machine's is ever kept or given to a launch", async () => {
 		let directory = folder();
 		let ready = await provideMachineStore({
 			url: "https://chopin.example",
 			token: "chopin_m_token",
 			directory,
 			install: fakeInstall,
-			ask: answering(LOGIN),
+			ask: answering(SERVER),
 		});
-		expect(ready.state).toBe("ready");
+		if (ready.state !== "ready") throw new Error(`Not ready: ${JSON.stringify(ready)}`);
+		expect(ready.store.host).toBe("db.example.com:5432");
 		expect(storeReport(ready)).toEqual({
 			failed: false,
 			line:
-				"Agents here keep their sessions in this machine's own database at db.example.com:5432.",
+				"Agents here keep their sessions in their repository's database at db.example.com:5432.",
 		});
-		expect(savedMachineStore(directory)).toEqual(LOGIN);
+		// The adapter alone is kept here.
+		expect(readdirSync(storeFolder(directory))).toEqual(["npm"]);
+		let atomic = join(folder(), "launch.agent", "atomic");
+		// A launch whose repository's login Chopin doesn't give keeps its sessions in its own folder.
+		expect(await launchStore(ready.store, { run: "a" }, atomic, { ask: async () => undefined }))
+			.toBeUndefined();
+		expect(existsSync(join(atomic, "storage-password"))).toBe(false);
 		let off = await provideMachineStore({
 			url: "https://chopin.example",
 			token: "chopin_m_token",
@@ -350,36 +340,6 @@ describe("a machine's database login on the connector", () => {
 		});
 		expect(off).toEqual({ state: "off" });
 		expect(storeReport(off)).toBeUndefined();
-		expect(savedMachineStore(directory)).toBeUndefined();
-	});
-
-	test("a pool machine's answer is the database server alone: no login of its own is saved or ever given to a launch", async () => {
-		let directory = folder();
-		// A login an earlier pairing left goes.
-		saveMachineStore(directory, LOGIN);
-		let ready = await provideMachineStore({
-			url: "https://chopin.example",
-			token: "chopin_m_token",
-			directory,
-			install: fakeInstall,
-			ask: async () => ({ url: LOGIN.url, repositoriesOnly: true as const }),
-		});
-		if (ready.state !== "ready") throw new Error(`Not ready: ${JSON.stringify(ready)}`);
-		expect(ready.store.repositoriesOnly).toBe(true);
-		expect(ready.store.host).toBe("db.example.com:5432");
-		expect(ready.store.secrets()).toEqual([]);
-		expect(savedMachineStore(directory)).toBeUndefined();
-		expect(storeReport(ready)).toEqual({
-			failed: false,
-			line:
-				"Agents here keep their sessions in their repository's database at db.example.com:5432.",
-		});
-		let atomic = join(folder(), "launch.agent", "atomic");
-		// A launch whose repository's login Chopin doesn't give gets no machine login in its place.
-		expect(await launchStore(ready.store, { run: "a" }, atomic, { ask: async () => undefined }))
-			.toBeUndefined();
-		expect(() => ready.store.write(atomic)).toThrow("no database login of its own");
-		expect(existsSync(join(atomic, "storage-password"))).toBe(false);
 	});
 
 	test("says plainly why it couldn't, and never fails the pairing", async () => {
@@ -403,9 +363,9 @@ describe("a machine's database login on the connector", () => {
 			reason: "a machine could still connect to the database template1",
 		});
 		expect(storeReport(refused)?.line).toBe(
-			"Chopin couldn't set up this machine's database for agent sessions: a machine could still "
+			"Chopin couldn't set up the database for agent sessions here: a machine could still "
 				+ "connect to the database template1. Pairing still worked. Agents here keep their "
-				+ "sessions on this machine until a later connect sets it up.",
+				+ "sessions in their own folders until a later connect sets it up.",
 		);
 		let unreachable = () =>
 			provideMachineStore({
@@ -417,11 +377,10 @@ describe("a machine's database login on the connector", () => {
 					throw new TypeError("fetch failed");
 				},
 			});
-		expect((await unreachable()).state).toBe("failed");
-		saveMachineStore(directory, LOGIN);
-		let saved = await unreachable();
-		expect(saved.state).toBe("ready");
-		expect(saved.state === "ready" && saved.saved).toBe(true);
+		expect(await unreachable()).toEqual({
+			state: "failed",
+			reason: "Chopin couldn't be asked (fetch failed)",
+		});
 		let noAdapter = await provideMachineStore({
 			url: "https://chopin.example",
 			token: "chopin_m_token",
@@ -429,7 +388,7 @@ describe("a machine's database login on the connector", () => {
 			install: async () => {
 				throw new Error("npm install failed: E404");
 			},
-			ask: answering(LOGIN),
+			ask: answering(SERVER),
 		});
 		expect(noAdapter).toEqual({
 			state: "failed",
@@ -437,7 +396,7 @@ describe("a machine's database login on the connector", () => {
 		});
 	});
 
-	test("asks Chopin with the machine token and refuses an answer with a password in its URL", async () => {
+	test("asks Chopin with the machine token, keeps no password it is given, and refuses an answer with a password in its URL", async () => {
 		let answers: Array<{ status: number; body: unknown }> = [];
 		let seen: Array<{ path: string; authorization: string | null }> = [];
 		let server = Bun.serve({
@@ -454,12 +413,17 @@ describe("a machine's database login on the connector", () => {
 		});
 		try {
 			let url = `http://127.0.0.1:${server.port}`;
-			answers.push({ status: 200, body: LOGIN });
-			expect(await machineStoreLogin(url, "chopin_m_token")).toEqual(LOGIN);
-			expect(seen).toEqual([{
-				path: "/api/connector/machine-store",
-				authorization: "Bearer chopin_m_token",
-			}]);
+			answers.push({ status: 200, body: { ...SERVER, repositoriesOnly: true } });
+			expect(await machineStoreLogin(url, "chopin_m_token")).toEqual(SERVER);
+			// An older Chopin's login of the machine's own: its password is never kept.
+			answers.push({ status: 200, body: { ...SERVER, password: "p" } });
+			expect(await machineStoreLogin(url, "chopin_m_token")).toEqual(SERVER);
+			expect(seen).toEqual(
+				Array(2).fill({
+					path: "/api/connector/machine-store",
+					authorization: "Bearer chopin_m_token",
+				}),
+			);
 			answers.push({ status: 404, body: { error: "not-found" } });
 			expect(await machineStoreLogin(url, "chopin_m_token")).toBeUndefined();
 			answers.push({
@@ -493,12 +457,8 @@ function repositoryChopin(options: { lifetimeMs?: number } = {}) {
 		asked.push(credential);
 		let failure = failing.shift();
 		if (failure) throw failure;
-		let key = "run" in credential
-			? credential.run
-			: "spare" in credential
-			? credential.spare
-			: credential.login ?? credential.planner.split(":")[0]!;
-		let database = "spare" in credential || key.startsWith("b") ? REPOSITORY_B : REPOSITORY_A;
+		let key = "run" in credential ? credential.run : credential.planner.split(":")[0]!;
+		let database = key.startsWith("b") ? REPOSITORY_B : REPOSITORY_A;
 		let kept = logins.get(key) ?? {
 			login: `${database}_${String(logins.size).padStart(16, "0")}`,
 			password: `password-of-${key}-0123456789`,
@@ -525,12 +485,6 @@ function repositoryChopin(options: { lifetimeMs?: number } = {}) {
 }
 
 describe("a launch's own login to its repository's database on the connector", () => {
-	let machineStore = async () =>
-		new AgentStore(LOGIN, await storeAdapter(folder(), fakeInstall), {
-			url: "https://chopin.example",
-			machine: "chopin_m_token",
-		});
-
 	test("gives each launch on one machine its own repository's login, in its own Atomic directory", async () => {
 		let chopin = repositoryChopin();
 		let store = await machineStore();
@@ -613,54 +567,15 @@ describe("a launch's own login to its repository's database on the connector", (
 		expect(store).toBeInstanceOf(LaunchStore);
 		expect(chopin.asked).toHaveLength(3);
 		await (store as LaunchStore).stop();
-		// Refused for good: no more asks, and its sessions stay on the machine.
+		// Refused for good: no more asks, and it doesn't start.
 		chopin.failing.push(new ConnectorError("credential-invalid", "x", 409));
-		expect(
-			await launchStore(await machineStore(), { planner: "a-planner" }, atomic, {
+		await expect(
+			launchStore(await machineStore(), { planner: "a-planner" }, atomic, {
 				...chopin,
 				startRetryMs: 10,
 			}),
-		).toBeUndefined();
+		).rejects.toBeInstanceOf(GuestStoreUnavailable);
 		expect(chopin.asked).toHaveLength(4);
-	});
-
-	test("keeps handing a spare's login to its document until Chopin has taken it, whatever credential comes meanwhile", async () => {
-		let spareLogin = `${REPOSITORY_A}_00000000000000aa`;
-		let asked: RepositoryStoreCredential[] = [];
-		let failing: Error[] = [];
-		let held = (expiresIn: number) => ({
-			url: `postgresql://${spareLogin}@db.example.com:5432/${REPOSITORY_A}`,
-			password: "spare-password-0123456789",
-			login: spareLogin,
-			expiresAt: Date.now() + expiresIn,
-			validMs: expiresIn,
-		});
-		let ask = async (_url: string, _token: string, credential: RepositoryStoreCredential) => {
-			asked.push(credential);
-			let failure = failing.shift();
-			if (failure) throw failure;
-			// Only the hand-over, or a planner credential once handed over, gets the spare's login.
-			return held(1_800_000);
-		};
-		let atomic = join(folder(), "spare.agent", "atomic");
-		let store = (await launchStore(
-			await machineStore(),
-			{ spare: "spare-0123456789ab", repository: "octo/a" },
-			atomic,
-			{ ask, end: async () => {}, retryMs: 20 },
-		)) as LaunchStore;
-		// The hand-over fails for now; the Planner's credential is renewed before it is tried again.
-		failing.push(new TypeError("fetch failed"));
-		await store.renew({ planner: "p-1", login: spareLogin });
-		await store.renew({ planner: "p-2" });
-		await store.renew({ planner: "p-3" });
-		expect(asked).toEqual([
-			{ spare: "spare-0123456789ab", repository: "octo/a" },
-			{ planner: "p-1", login: spareLogin },
-			{ planner: "p-2", login: spareLogin },
-			{ planner: "p-3" },
-		]);
-		await store.stop();
 	});
 
 	test("ends a login Chopin made in place of the one a running launch holds", async () => {
@@ -718,32 +633,25 @@ describe("a launch's own login to its repository's database on the connector", (
 		30_000,
 	);
 
-	test("keeps the machine's own store from a Chopin with no repository databases, and none when refused", async () => {
+	test("a launch gets its own login, else keeps its sessions in its own folder from a Chopin with no repository databases, and doesn't start where Chopin couldn't give it one or named another server", async () => {
 		let store = await machineStore();
-		let atomic = join(folder(), "doc.agent", "atomic");
-		expect(await launchStore(store, { planner: "a" }, atomic, { ask: async () => undefined })).toBe(
-			store,
-		);
-		expect(await launchStore(undefined, { planner: "a" }, atomic)).toBeUndefined();
-		store.write(atomic);
-		let said: string[] = [];
-		let output = { say: (line: string) => said.push(line), style: { dim: (text: string) => text } };
-		let refused = await launchStore(store, { planner: "a" }, atomic, {
+		let atomic = join(folder(), "launch.agent", "atomic");
+		let own = await launchStore(store, { run: "a-run" }, atomic, repositoryChopin());
+		expect(own).toBeInstanceOf(LaunchStore);
+		await (own as LaunchStore).stop();
+		// A Chopin with no repository databases, or a machine with no store: none.
+		expect(await launchStore(store, { run: "a" }, atomic, { ask: async () => undefined }))
+			.toBeUndefined();
+		expect(await launchStore(undefined, { run: "a" }, atomic)).toBeUndefined();
+		// Chopin keeps them but couldn't give this one its login: it doesn't start.
+		let refused = launchStore(store, { planner: "a" }, atomic, {
 			ask: async () => {
-				throw new ConnectorError(
-					"machine-store-unavailable",
-					"x",
-					503,
-					"the existing database r_x wasn't made by Chopin",
-				);
+				throw new ConnectorError("machine-store-unavailable", "x", 503, "the database is busy");
 			},
-			output: output as never,
-			startRetryMs: 10,
+			startRetryMs: 1,
 		});
-		expect(refused).toBeUndefined();
-		expect(existsSync(join(atomic, "storage-password"))).toBe(false);
-		expect(said.join("\n")).toContain("wasn't made by Chopin");
-		let elsewhere = await launchStore(store, { planner: "a" }, atomic, {
+		await expect(refused).rejects.toBeInstanceOf(GuestStoreUnavailable);
+		let elsewhere = launchStore(store, { planner: "a" }, atomic, {
 			ask: async () => ({
 				url: `postgresql://${REPOSITORY_A}_0000000000000000@other.example.com:5432/${REPOSITORY_A}`,
 				password: "p",
@@ -752,34 +660,7 @@ describe("a launch's own login to its repository's database on the connector", (
 			}),
 			end: async () => {},
 		});
-		expect(elsewhere).toBeUndefined();
-	});
-
-	test("never gives a guest launch the machine's own store: its own login, else none, and a login Chopin couldn't give refuses it", async () => {
-		let store = await machineStore();
-		let atomic = join(folder(), "guest.agent", "atomic");
-		// Chopin keeps its repositories' databases: the guest gets a login of its own.
-		let own = await launchStore(store, { run: "a-run" }, atomic, {
-			...repositoryChopin(),
-			guest: true,
-		});
-		expect(own).toBeInstanceOf(LaunchStore);
-		await (own as LaunchStore).stop();
-		// A Chopin with no repository databases: the owner's launch gets the machine's, a guest none.
-		let none = { ask: async () => undefined };
-		expect(await launchStore(store, { run: "a" }, atomic, none)).toBe(store);
-		expect(await launchStore(store, { run: "a" }, atomic, { ...none, guest: true }))
-			.toBeUndefined();
-		expect(await launchStore(undefined, { run: "a" }, atomic, { guest: true })).toBeUndefined();
-		// Chopin keeps them but couldn't give this one its login: never the machine's in its place.
-		let refused = launchStore(store, { planner: "a" }, atomic, {
-			ask: async () => {
-				throw new ConnectorError("machine-store-unavailable", "x", 503, "the database is busy");
-			},
-			startRetryMs: 1,
-			guest: true,
-		});
-		await expect(refused).rejects.toBeInstanceOf(GuestStoreUnavailable);
+		await expect(elsewhere).rejects.toBeInstanceOf(GuestStoreUnavailable);
 		expect(existsSync(join(atomic, "storage-password"))).toBe(false);
 	});
 

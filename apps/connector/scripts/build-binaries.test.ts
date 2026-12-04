@@ -5,7 +5,7 @@ import { basename, join } from "node:path";
 import { EMBEDDED_BRIDGE } from "../src/bridge";
 import { bridgeBundle, windowsProgramHashes, windowsPrograms } from "./build-binaries";
 
-test("each binary carries the MCP bridge its microVMs run, bundled for Node with nothing of Bun", async () => {
+test("each binary carries the MCP bridge its launches run, bundled for Node with nothing of Bun", async () => {
 	let scratch = await mkdtemp(join(tmpdir(), "chopin-bridge-bundle-"));
 	try {
 		let path = await bridgeBundle(scratch);

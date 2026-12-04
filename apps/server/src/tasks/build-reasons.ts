@@ -1,5 +1,10 @@
-import { chopinWords } from "@chopin/protocol/agent-failure";
-import { exactly } from "../incoming-reasons";
+import {
+	chopinWords,
+	type ClassifiedReason,
+	NO_ROOM_RUN,
+	ROOM_REFUSAL,
+} from "@chopin/protocol/agent-failure";
+import { classifyIncoming, exactly } from "../incoming-reasons";
 
 /** Why a build claimed before the server restarted ended: the server forgot it. */
 export const RESTARTED = chopinWords("Chopin restarted, so this build ended.");
@@ -20,15 +25,19 @@ export const NO_CAPABLE = chopinWords(
 	"No machine has what this document needs now. Change what it needs, or connect a machine that has it.",
 );
 /**
- * A build its machine claimed but had no room to start, as its connector said (`ROOM_REFUSAL`),
- * in Chopin's words: what the machine runs, which may be someone else's, is never repeated.
+ * A build its machine claimed but had no room to start, as its connector says (`NO_ROOM_RUN`), or
+ * as one that told Chopin its own words did (`ROOM_REFUSAL`): what the machine runs, which may be
+ * someone else's, is never repeated.
  */
-export const NO_ROOM = chopinWords(
-	"Not run: its machine had no room for its agent in time. Build again once it has room.",
-);
-/** The connector's words for a launch its machine's pool had no room for in time. */
-export const ROOM_REFUSAL =
-	/^Not run: for [1-9]\d{0,4} minutes? this machine had no room for another agent's microVM: /;
+export const NO_ROOM = chopinWords(NO_ROOM_RUN);
+
+/**
+ * How a build failed, as its connector reported it, as Chopin keeps it: a refusal for room as
+ * `NO_ROOM`, else only where it is exactly a reason Chopin writes (`classifyIncoming`).
+ */
+export function connectorError(text: string): ClassifiedReason {
+	return ROOM_REFUSAL.test(text) ? NO_ROOM : classifyIncoming(text, { from: "connector" });
+}
 /** A queued build whose document was archived before it started. */
 export const ARCHIVED = chopinWords("The document was archived before this build started.");
 /**

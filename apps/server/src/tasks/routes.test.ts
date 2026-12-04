@@ -1,5 +1,7 @@
 import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { MICROVMS } from "../testing/microvms";
+import { roomRefusal } from "@chopin/protocol/agent-failure";
+import { NO_ROOM as CONNECTOR_NO_ROOM } from "../../../connector/src/told-chopin";
 import { Machines } from "../auth/machines";
 import { Sessions } from "../auth/session";
 import { Admission } from "../auth/admission";
@@ -3757,6 +3759,37 @@ test("a build its pool or teammate's machine had no room to start goes back in l
 		expect((await tool(context, pool.token, "wait_for_work")).id).toBe(built.id);
 	} finally {
 		await Plan.close(context.plan);
+	}
+});
+
+test("a pool build its machine had no room to start goes back in line at its place, whether its connector tells it in Chopin's sentence or its own words", async () => {
+	for (
+		let error of [
+			CONNECTOR_NO_ROOM,
+			roomRefusal(10, "2 agents (the build 1a2b3c4d) use 30 GiB of its 30 GiB memory limit"),
+		]
+	) {
+		let context = await setup({ github: { commits: new Set() }, app: readerApp });
+		try {
+			let pool = await poolMachine(context, "pool-1");
+			let built = await (await context.call(context.path, review)).json();
+			expect((await tool(context, pool.token, "wait_for_work")).id).toBe(built.id);
+			await tool(context, pool.token, "claim_implementation_build", { id: built.id });
+			expect(
+				await tool(context, pool.token, "report_implementation_build", {
+					id: built.id,
+					state: "failed",
+					error,
+				}),
+			).toEqual({ accepted: true });
+			expect(context.plan.builds.at(-1)).toMatchObject({
+				id: built.id,
+				state: "queued",
+				connectionId: POOL_CHOICE,
+			});
+		} finally {
+			await Plan.close(context.plan);
+		}
 	}
 });
 

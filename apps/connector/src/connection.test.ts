@@ -7,7 +7,7 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ConnectorStopped, failureCause, failureKind, serveWork } from "./connection";
-import { SELF } from "./machine";
+import { PAIR_AGAIN } from "./machine";
 import { ConnectorError, refusalCode, remote, reportOnRequests } from "./mcp";
 import { createOutput } from "./output";
 import { redacted } from "./terminal-text";
@@ -123,12 +123,12 @@ test("revocation, an upgrade and lost access stop at once with a message for the
 	let refusals: Array<[Tool, string]> = [
 		[() => {
 			throw new Error("machine-revoked: revoked");
-		}, `This machine is no longer paired with Chopin. Run \`${SELF} pair\`, then connect again.`],
+		}, `Chopin no longer accepts this machine, so it stays stopped. ${PAIR_AGAIN}`],
 		[
 			() => {
 				throw new Error("machine-reauthorize: rejected");
 			},
-			`GitHub no longer accepts this machine's authorization. Run \`${SELF} pair\` to authorize it`,
+			`GitHub no longer accepts this machine's authorization, so it stays stopped. ${PAIR_AGAIN}`,
 		],
 		[() => {
 			throw new Error("connector-update-required: protocol 1 is too old");
@@ -167,7 +167,7 @@ test("a refused HTTP call for a revoked machine stops without retrying", async (
 		output,
 		sleep: () => Promise.reject(new Error("retried")),
 		run: async () => {},
-	})).rejects.toThrow(`Run \`${SELF} pair\`, then connect again.`);
+	})).rejects.toThrow(`Chopin no longer accepts this machine, so it stays stopped. ${PAIR_AGAIN}`);
 });
 
 test("Ctrl-C while backing off exits at once", async () => {
@@ -844,7 +844,7 @@ test("a claim names the document only when Chopin's offer did, and never for an 
 	expect(chopin.calls.filter(([name]) => name === "claim_experiment")).toHaveLength(1);
 });
 
-test("an investigation or prototype runs alone, whatever the machine's builds at once", async () => {
+test("an investigation runs alone, whatever the machine's builds at once", async () => {
 	let chopin = scripted();
 	let work = runs();
 	let abort = new AbortController();

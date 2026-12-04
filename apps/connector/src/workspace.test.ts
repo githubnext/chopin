@@ -14,13 +14,11 @@ import { join } from "node:path";
 import { existsSync, writeFileSync as writeFileSyncNow } from "node:fs";
 import {
 	connectors,
-	endWorkspace,
 	git,
 	holds,
 	lockWorkspace,
 	prepareWorkspace,
 	processStart,
-	pruneRuns,
 	startFailures,
 	stateDirectory,
 	workspace,
@@ -88,7 +86,7 @@ test("isolates exact source and allows an authorized retry without executing an 
 			source: { repositoryId: "r", repository: info.repository, commit: info.commit },
 		};
 		let prepared = await prepareWorkspace(root, state, input);
-		// No worktree is made on the host: the run's microVM clones the checkout's git directory.
+		// No worktree is made on the host: the run's sandbox clones the checkout's git directory.
 		expect(prepared.source).toBe(await realpath(join(root, ".git")));
 		expect(prepared.commit).toBe(info.commit);
 		expect(existsSync(prepared.path)).toBe(false);
@@ -290,8 +288,10 @@ test("lists the connectors running for a state directory, and those whose proces
 	let state = await mkdtemp(join(tmpdir(), "chopin-state-"));
 	try {
 		expect(await connectors(join(state, "missing"))).toEqual([]);
-		let planners = ["https://chopin.example/d/one"];
-		let release = await lockWorkspace("/fixture/served", state, { service: true, planners });
+		let release = await lockWorkspace("/fixture/served", state, {
+			service: true,
+			plannerCommand: true,
+		});
 		let child = Bun.spawn(["true"]);
 		await child.exited;
 		await writeFile(
@@ -302,92 +302,21 @@ test("lists the connectors running for a state directory, and those whose proces
 		await writeFile(join(state, "machine.json.lock"), JSON.stringify({ pid: process.pid }));
 		await writeFile(join(state, `${"b".repeat(64)}.lock`), "");
 		let listed = await connectors(state);
-		expect(listed.sort((a, b) => (a.root ?? "").localeCompare(b.root ?? ""))).toEqual([
-			{ pid: child.pid, root: "/fixture/crashed", running: false, service: false },
+		expect(listed.sort((a, b) => Number(a.running) - Number(b.running))).toEqual([
+			{ pid: child.pid, running: false, service: false },
 			{
 				pid: process.pid,
-				root: "/fixture/served",
 				running: true,
 				service: true,
-				planners,
+				plannerCommand: true,
 				version: VERSION,
 				protocol: CONNECTOR_PROTOCOL,
 				started: expect.any(Number),
+				pool: true,
 			},
 		]);
 		await release();
 	} finally {
-		await rm(state, { recursive: true, force: true });
-	}
-});
-
-test("retention keeps the most recent finished runs, never one running or queued, nor a Planner's folder, and removes an earlier release's worktrees", async () => {
-	let root = await mkdtemp(join(tmpdir(), "chopin-keep-root-"));
-	let state = await mkdtemp(join(tmpdir(), "chopin-keep-state-"));
-	try {
-		git(root, "init");
-		git(root, "config", "user.name", "Fixture");
-		git(root, "config", "user.email", "fixture@example.test");
-		git(root, "remote", "add", "origin", "https://github.com/octo-org/score.git");
-		await writeFile(join(root, "file.txt"), "base");
-		git(root, "add", ".");
-		git(root, "commit", "-m", "base");
-		let commit = git(root, "rev-parse", "HEAD");
-		let source = { repositoryId: "R_1", repository: "octo-org/score", commit };
-		let prepare = (id: string) => prepareWorkspace(root, state, { id, source });
-		let runs = join(state, "runs");
-
-		// A run of an earlier release, which worked in a worktree on the host, and a connector that
-		// crashed mid-run left unfinished.
-		let crashed = await prepare("crashed");
-		git(root, "worktree", "add", "--detach", crashed.path, commit);
-		let gone = Bun.spawn(["true"]);
-		await gone.exited;
-		let journal = JSON.parse(await readFile(crashed.journalPath, "utf8"));
-		await writeFile(crashed.journalPath, JSON.stringify({ ...journal, pid: gone.pid }));
-		// Its GitHub token, in its folder of tokens, which a run that ended would have deleted.
-		await mkdir(join(runs, "crashed.tokens"));
-		await writeFile(join(runs, "crashed.tokens", "github"), "ghu_left\n", { mode: 0o600 });
-		// This connector's run in progress, then one it accepted but has yet to start.
-		await prepare("running");
-		await writeFile(
-			join(runs, "queued.json"),
-			JSON.stringify({
-				id: "queued",
-				state: "accepted",
-				pid: process.pid,
-				processStart: (await processStart()(process.pid))!.id,
-			}),
-		);
-		for (let id of ["a", "b", "c", "d"]) {
-			await endWorkspace(await prepare(id));
-			await mkdir(join(runs, `${id}.tokens`));
-			await Bun.sleep(5);
-		}
-		let planner = join(state, "planners", "octo-org", "score", "D_1");
-		await mkdir(planner, { recursive: true });
-		await writeFile(`${planner}.disk`, "the Planner's disk");
-
-		// 0 keeps every run.
-		expect(await pruneRuns(state, 0)).toEqual([]);
-		expect((await pruneRuns(state, 2)).sort()).toEqual(["a", "b", "crashed"]);
-		expect((await readdir(runs)).sort()).toEqual([
-			"c.json",
-			"c.tokens",
-			"d.json",
-			"d.tokens",
-			"queued.json",
-			"running.json",
-		]);
-		// The earlier release's worktree is gone, and git no longer lists it.
-		let listed = git(root, "worktree", "list", "--porcelain").split("\n")
-			.filter(line => line.startsWith("worktree "));
-		expect(listed).toHaveLength(1);
-		expect(existsSync(`${planner}.disk`)).toBe(true);
-		// The oldest kept goes next; the run in progress never does.
-		expect(await pruneRuns(state, 1)).toEqual(["c"]);
-	} finally {
-		await rm(root, { recursive: true, force: true });
 		await rm(state, { recursive: true, force: true });
 	}
 });

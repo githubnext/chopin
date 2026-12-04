@@ -139,7 +139,7 @@ describe("an agent's size", () => {
 		expect(build()).toEqual({ processors: 1, memoryMib: 1024 });
 		pool.update({ build: { processors: 8, memoryMib: 32_768 } });
 		expect(build()).toEqual({ processors: 8, memoryMib: 32_768 });
-		// An NVX that boots one vCPU boots every agent with one, whatever was saved.
+		// A host whose sandboxes take one processor each starts every agent with one, whatever was saved.
 		let single = resourcePool({
 			host: HOST,
 			saved: { planner: { processors: 4, memoryMib: 8192 } },
@@ -164,13 +164,13 @@ describe("an agent's size", () => {
 			{ processors: 8, memoryMib: 32_768 },
 			{ processors: 8, memoryMib: 7168 },
 		]);
-		// memory.max still holds the first beside its microVM's cost, as before sizes.
+		// memory.max still holds the first beside what running it costs, as before sizes.
 		expect(last()).toEqual([40, undefined]);
 		first.ended();
 		expect(last()).toEqual([8, undefined]);
 	});
 
-	test("where its NVX boots more than one, an agent gets the most vCPUs of 1, 2, 4 and 8 the CPU limit allows", () => {
+	test("where its sandboxes take more than one, an agent gets the most processors of 1, 2, 4 and 8 the CPU limit allows", () => {
 		let pool = resourcePool({
 			host: { ...HOST, multiVcpu: true },
 			available: () => 64 * GIB,
@@ -295,13 +295,13 @@ describe("letting launches into the pool", () => {
 		pool.admitNow("planner", "the Planner of https://chopin.example/d/1")!.booted();
 		pool.admitNow("build", "the build run-1")!.booted();
 		used = 7.5;
-		let waiting = pool.admit({ kind: "build", what: "the spike run-2" });
-		expect(heard).toEqual([["the spike run-2"]]);
+		let waiting = pool.admit({ kind: "build", what: "the investigation run-2" });
+		expect(heard).toEqual([["the investigation run-2"]]);
 		expect(pool.memory().waiting).toBe(1);
 		await expect(waiting).rejects.toThrow(
-			"Not run: for 1 minute this machine had no room for another agent's microVM: 2 agents (the Planner of https://chopin.example/d/1, the build run-1) use 7.5 GiB of its 8 GiB memory limit. Raise the limit on its page in Chopin, or stop one of its agents.",
+			"Not run: for 1 minute this machine had no room for another agent: 2 agents (the Planner of https://chopin.example/d/1, the build run-1) use 7.5 GiB of its 8 GiB memory limit. Raise the limit on its page in Chopin, or stop one of its agents.",
 		);
-		expect(heard).toEqual([["the spike run-2"], []]);
+		expect(heard).toEqual([["the investigation run-2"], []]);
 		expect(pool.waiting()).toBe(0);
 	});
 
@@ -342,7 +342,7 @@ describe("letting launches into the pool", () => {
 		await expect(pool.admit({ kind: "planner", what: "the Planner of https://chopin.example/d/2" }))
 			.rejects
 			.toThrow(
-				"Not run: for 1 minute this machine had no room for another agent's microVM: it has only 0.5 GiB of memory available, with none of chopin's agents running in its 58 GiB memory limit. Free some of its memory.",
+				"Not run: for 1 minute this machine had no room for another agent: it has only 0.5 GiB of memory available, with none of chopin's agents running in its 58 GiB memory limit. Free some of its memory.",
 			);
 	});
 

@@ -6,10 +6,9 @@ import { plannerDisk, segment } from "./workspace";
 import { removePlannerSlot } from "./planner-disks";
 
 /**
- * Where guest launches keep what they leave on the host, `<base>/guests`. A guest launch is one
- * whose requester isn't the machine's owner: a teammate's on a Shared machine, or anyone's on a
- * pool machine, which the server owns. Nothing of one is shared with another launch, nor read from
- * the owner: each has a folder here of its own, removed when it ends, and the connector removes
+ * Where launches keep what they leave on the host, `<base>/guests`. Every launch on a pool machine,
+ * which the server owns, is a guest launch: nothing of one is shared with another launch, each has
+ * a folder here of its own, removed when it ends, and the connector removes
  * every one left at its start, as a connector that crashed or was killed leaves them (see
  * `sweepGuests`).
  */
@@ -19,14 +18,10 @@ export const GUESTS = "guests";
  * What one guest launch keeps on the host, all in one private folder (0700) of its own,
  * `<base>/guests/<launch>`:
  * - `repo`: its repository, cloned with its own GitHub token (see `Checkouts.guest`), whose git
- *   directory its microVM clones from, read-only;
+ *   directory its sandbox clones from, read-only;
  * - `slot`: the name its token folder (`<slot>.tokens`) and agent state (`<slot>.agent`) are made
  *   from (see `tokenFolder` and `agentFolder`);
  * - `journal`: a run's journal (see `prepareWorkspace`).
- *
- * Its microVM's `nvx` keeps OpenVMM's log and report where every launch's does, in a folder of its
- * own in the temporary directory, which no microVM is given (see `sweepRunFolders`): a folder here
- * would make the path of the VM's control socket in it longer than a unix socket's may be.
  */
 export type GuestFolder = {
 	folder: string;
@@ -66,7 +61,7 @@ export async function endGuestLaunch(guest: GuestFolder) {
 /**
  * Where a guest Planner of `document` keeps its disk while it runs on this machine:
  * `<base>/guests/planners/<document>`, named as a Planner's slot is (`<slot>.disk`, its `.image`
- * record, `<slot>.server` and `<slot>.reset`; see `plannerDisk`). Its tokens and agent state are its
+ * record and `<slot>.reset`; see `plannerDisk`). Its tokens and agent state are its
  * launches' own (see `guestFolder`).
  */
 export function guestPlannerSlot(directory: string, document: string) {
@@ -117,16 +112,10 @@ export async function sweepGuests(
 
 /**
  * Whether this machine's sandbox runs guest launches apart, so its connector says so to Chopin
- * (`CONNECTOR_GUESTS_HEADER`) and Chopin may place them here.
- *
- * A pool machine (`pool`) serves one document's launches, each in a sandbox of its own (an MXC
- * sandbox, a Windows session or an NVX microVM), on a machine that holds nothing of any person's.
- * A person's machine runs a teammate's launch only in an NVX microVM. Never in a Windows session
- * there: its account reaches whatever the machine lets every signed-in account reach, the owner's
- * folders such as C:\src among them (`WINDOWS_GUESTS`).
+ * (`CONNECTOR_GUESTS_HEADER`) and Chopin may place them here: a pool machine serves one document's
+ * launches, each in a sandbox of its own (an MXC sandbox or a Windows session), on a machine that
+ * holds nothing of any person's.
  */
-export function runsGuestLaunches(report: SandboxReport, options: { pool: boolean }) {
-	return options.pool
-		? report.engine === "mxc" || report.engine === "windows" || report.engine === "nvx"
-		: report.engine === "nvx";
+export function runsGuestLaunches(report: SandboxReport) {
+	return report.engine === "mxc" || report.engine === "windows";
 }

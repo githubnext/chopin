@@ -16,14 +16,14 @@ import { PassThrough } from "node:stream";
 import { startAiRelay } from "./ai-relay";
 import { guestBridge } from "./bridge";
 import type { ImageRecipe } from "./images";
-import { guestProgram, programAt, SandboxRefused } from "./nvx";
+import { guestProgram, programAt, SandboxRefused } from "./launch-spec";
 import { holdDisk } from "./planner-disks";
 import type { AgentKind } from "@chopin/protocol/connector";
 import type { Admission, ResourcePool } from "./resources";
 import { awaitingStart, type Launch, type Sandbox, type Spawned } from "./sandbox";
 import { allowedEntry, allowedHosts, HOST_NAME, type SandboxSettings } from "./sandbox-policy";
 import { launchSecrets, startProxy } from "./sandbox-proxy";
-import { hostLoopbackInGuest } from "./nvx";
+import { hostLoopbackInGuest } from "./launch-spec";
 import { checkOwnFolder, makePrivateFolder, sidKnown, takeSid } from "./windows-acl";
 import { WINDOWS_PREPARE } from "./windows-prepare";
 import {
@@ -348,7 +348,7 @@ type Held = {
 };
 
 /** The environment variable the launcher is given a launch's program in (the helper's `LAUNCH_ENV`). */
-export const LAUNCH_ENV = "CHOPIN_LAUNCH";
+const LAUNCH_ENV = "CHOPIN_LAUNCH";
 
 /**
  * `command`, with `env`, as it runs in a launch's session: through the launcher, which joins it to
@@ -933,7 +933,7 @@ export async function createWindowsSandbox(options: WindowsSandboxOptions): Prom
 				background("end a launch's session", stop(signal === "SIGKILL" ? 0 : 10_000));
 				return true;
 			},
-			stopMicrovm: stop,
+			stopSession: stop,
 		});
 		child.once("spawn", () => {
 			admission.booted();

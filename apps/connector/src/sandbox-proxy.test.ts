@@ -78,8 +78,8 @@ test("a CONNECT to a listed host and port is tunnelled, and nothing else is", as
 		refused: (host, number) => refused.push(`${host}:${number}`),
 	});
 	proxies.push(proxy);
-	// A microVM names the host's loopback by the host's name in it, or its gateway's address.
-	for (let host of ["host.chopin.internal", "10.0.0.1"]) {
+	// A sandbox names the host's loopback by the host's name in it.
+	for (let host of ["host.chopin.internal"]) {
 		let tunnelled = await ask(
 			proxy,
 			`CONNECT ${host}:${port} HTTP/1.1\r\nhost: ${host}:${port}\r\n\r\n`,
@@ -103,7 +103,7 @@ test("a CONNECT to a listed host and port is tunnelled, and nothing else is", as
 	expect(refused).toEqual(["example.org:443", `host.chopin.internal:${port + 1}`]);
 });
 
-test("a request for a microVM's own loopback is refused, whatever the list allows on the host's", async () => {
+test("a request for a sandbox's own loopback is refused, whatever the list allows on the host's", async () => {
 	let port = listener("reached");
 	let forms = [
 		"127.0.0.1",
@@ -135,7 +135,7 @@ test("a request for a microVM's own loopback is refused, whatever the list allow
 		);
 		expect(tunnel, host).toContain("403 Forbidden");
 		expect(tunnel, host).toContain(
-			`${host}:${port} is the microVM's own loopback, which it reaches without this proxy (NO_PROXY=localhost,127.0.0.1,::1,[::1])`,
+			`${host}:${port} is the sandbox's own loopback, which it reaches without this proxy (NO_PROXY=localhost,127.0.0.1,::1,[::1])`,
 		);
 		expect(tunnel, host).not.toContain("reached:");
 		let page = await ask(
@@ -424,7 +424,7 @@ test("a host added once the proxy runs, as the machine's database is, is tunnell
 	expect(after).toContain("database:startup");
 });
 
-test("the host's loopback is reached by the host's name or the gateway, on a port a loopback entry allows, and the gateway is an owner's network host when the owner listed it", () => {
+test("the host's loopback is reached by the host's name, on a port a loopback entry allows, and 10.0.0.1 only as a host of the operator's network when listed", () => {
 	let hosts = [
 		"host.chopin.internal:5432",
 		"127.0.0.1:43123",
@@ -439,10 +439,10 @@ test("the host's loopback is reached by the host's name or the gateway, on a por
 		target: "127.0.0.1",
 		entries: ["127.0.0.1:43123"],
 	});
-	expect(proxyRoute(hosts, "10.0.0.1", 8787)).toEqual({ target: "::1", entries: ["[::1]:8787"] });
+	expect(proxyRoute(hosts, "10.0.0.1", 8787)).toEqual({ refused: "not listed" });
 	expect(proxyRoute(hosts, "host.chopin.internal", 5433)).toEqual({ refused: "not listed" });
 	expect(proxyRoute(hosts, "2130706433", 43123)).toEqual({ refused: "own loopback" });
-	// An owner who lists 10.0.0.1 means a host of their own network by it.
+	// An operator who lists 10.0.0.1 means a host of their own network by it.
 	let lan = [...hosts, "10.0.0.1:8787"];
 	expect(proxyRoute(lan, "10.0.0.1", 8787)).toEqual({
 		target: "10.0.0.1",

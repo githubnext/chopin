@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { unsupportedWords } from "./nvx";
+import { unsupportedWords } from "./launch-spec";
 import { machineReport, MachineUnsupported, requireSupport } from "./sandbox";
 import { ensureMxc, installedWxcExec, installMxc, mxcDirectory } from "./windows-mxc";
 

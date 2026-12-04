@@ -199,6 +199,30 @@ export function isFixedReason(text: string): boolean {
 	return status ? status[1] === undefined || isName(status[1]) : isName(detail);
 }
 
+/**
+ * What a run tells Chopin it ended with when its machine's pool had no room for its agent in time,
+ * which Chopin keeps: a build goes back to its place in the line (the server's `NO_ROOM`).
+ */
+export const NO_ROOM_RUN =
+	"Not run: its machine had no room for its agent in time. Build again once it has room.";
+
+/**
+ * The connector's own words, in its terminal, for a launch its machine's pool had no room for in
+ * time: the `minutes` it waited, and `why`, which names what the machine runs, so never Chopin's.
+ */
+export function roomRefusal(minutes: number, why: string): string {
+	return `Not run: for ${minutes} minute${
+		minutes === 1 ? "" : "s"
+	} this machine had no room for another agent: ${why}.`;
+}
+
+/**
+ * A room refusal as `roomRefusal` words it, or as a connector that told Chopin those words did
+ * ("another agent's microVM"): Chopin takes it as `NO_ROOM_RUN`, never keeping its words.
+ */
+export const ROOM_REFUSAL =
+	/^Not run: for [1-9]\d{0,4} minutes? this machine had no room for another agent(?:'s microVM)?: /;
+
 /** A repository as a connector names it, `owner/name`, as a slot its parts are checked in. */
 const REPOSITORY = String.raw`([\w.-]{1,100}/[\w.-]{1,100})`;
 /** A code Chopin answered with, as a slot. */
@@ -228,6 +252,7 @@ const CONNECTOR = [
 	"Chopin couldn't give this run a login to its repository's session database now, so it didn't start. Start it again in a moment.",
 	NO_AI_ACCOUNT_RUN,
 	AI_ACCOUNT_UNCHECKED_RUN,
+	NO_ROOM_RUN,
 ].map(literal).concat([
 	String.raw`Chopin ended this run \(${CODE}\)\.`,
 	String.raw`Chopin was out of reach for (?:[1-9]\d{0,4} minutes?|\d{1,2} seconds)\.`,

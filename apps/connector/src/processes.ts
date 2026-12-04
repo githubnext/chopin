@@ -42,24 +42,3 @@ export async function processesIn(directory: string): Promise<number[]> {
 		return pid && (tty === "?" || tty === "??") ? [Number(pid)] : [];
 	});
 }
-
-/** Stop everything still running in a finished run's worktree: SIGTERM, then SIGKILL survivors. */
-export async function stopProcessesIn(directory: string, graceMs = 1000): Promise<number[]> {
-	let pids = await processesIn(directory);
-	let signal = (pid: number, name: NodeJS.Signals) => {
-		try {
-			process.kill(pid, name);
-			return true;
-		} catch {
-			return false;
-		}
-	};
-	let alive = pids.filter(pid => signal(pid, "SIGTERM"));
-	let deadline = Date.now() + graceMs;
-	while (alive.length && Date.now() < deadline) {
-		await Bun.sleep(50);
-		alive = alive.filter(pid => signal(pid, 0 as unknown as NodeJS.Signals));
-	}
-	for (let pid of alive) signal(pid, "SIGKILL");
-	return pids;
-}

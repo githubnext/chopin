@@ -449,7 +449,7 @@ test(
 	30_000,
 );
 
-test("a token stopped twice, as a prototype's run stops it, revokes each token once", async () => {
+test("a token stopped twice revokes each token once", async () => {
 	let token = `ghs_${"S".repeat(36)}`;
 	let server = chopin([issued(token)]);
 	let folder = await mkdtemp(join(tmpdir(), "chopin-github-twice-"));

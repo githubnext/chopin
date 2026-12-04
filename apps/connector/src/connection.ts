@@ -180,7 +180,7 @@ function abandoned<T>(promise: Promise<T>, signal?: AbortSignal) {
  * Wait for work and run it, reconnecting after a transient failure: once at once when a working
  * connection drops, then with capped full-jitter backoff. The ladder starts over once a
  * connection has stayed up for a minute. Builds run side by side, as many at once as `builds`
- * says, read again before each claim; an investigation or prototype runs alone. Runs go on while
+ * says, read again before each claim; an investigation runs alone. Runs go on while
  * the connection is made again. It returns when `signal` aborts, after its runs have ended and it
  * told the server it is leaving, and throws `ConnectorStopped` when retrying cannot help, once its
  * runs have ended.
@@ -495,7 +495,7 @@ export type Planners = {
 	/** The documents whose Planners it runs because Chopin asked, by id. */
 	running(): string[];
 	/**
-	 * The documents Chopin withdrew as they yield whose launch here hasn't gone yet: its microVM, its
+	 * The documents Chopin withdrew as they yield whose launch here hasn't gone yet: its sandbox, its
 	 * credentials and repository login, or its slot. Only a Chopin that sends `yielded` takes them.
 	 */
 	leaving?(): string[];
@@ -691,7 +691,7 @@ type Offer = { id: string; kind: WorkKind; documentId?: string };
  * The long poll for work: one `wait_for_work` out whether the machine is full or not, so every
  * answer brings the limits saved now, and a raise is heard and reported on the next request, but
  * for the waits below, when none is; each run is started without waiting for it to end. It returns only when `signal` aborts. A build is claimed only while
- * there is room for it, and an investigation or prototype only while nothing runs; work offered
+ * there is room for it, and an investigation only while nothing runs; work offered
  * that can't be claimed, or whose claim Chopin refused as about that work, is left for Chopin to
  * offer again after a second, twice as long each time in a row up to 30 seconds, or at once when a
  * run ends. A claim whose answer was lost may have landed, so it is sent again, the same, before

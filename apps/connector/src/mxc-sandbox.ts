@@ -16,7 +16,7 @@ import {
 	programAt,
 	type VmSpec,
 	vmSpec,
-} from "./nvx";
+} from "./launch-spec";
 import type { Admission, ResourcePool } from "./resources";
 import {
 	awaitingStart,
@@ -56,7 +56,7 @@ export type MxcRequest = {
 };
 
 /**
- * `spec`, a launch's microVM spec (see `vmSpec`), as lxc-exec runs it in a bubblewrap sandbox: each
+ * `spec`, a launch's spec (see `vmSpec`), as lxc-exec runs it in a bubblewrap sandbox: each
  * share at the same path, read-only or writable as the spec says; `reads`, more host folders it
  * only reads (its programs); its only way out `proxy`, which lxc-exec relays from the sandbox's own
  * network; its command as one shell line. The spec's proxy variables are left to lxc-exec, which
@@ -100,7 +100,7 @@ export function mxcRequest(spec: VmSpec, proxy: string, reads: readonly string[]
 /**
  * Where a launch's command starts: with `GUEST_WORK`, where callers name its repositories, a link in
  * the sandbox's own root to `work`, its host folder for them, so every path a launch is told of (in
- * its environment, its command and its prompts) means the same in its sandbox as in a microVM.
+ * its environment, its command and its prompts) means the same in its sandbox.
  */
 export function inWork(command: string[], work: string): string[] {
 	return [
@@ -241,7 +241,7 @@ export type MxcSandboxOptions = {
  * its own mount, process and network namespaces), given only its own folders, what it reads, the
  * machine's programs read-only, and the allow-list proxy as its only way out, through lxc-exec's
  * relay. Its repositories and scratch are a folder of its own: a Planner's folder, which lasts
- * between its launches (in place of a microVM's disk), or one made for the launch and removed at its
+ * between its launches while it runs here (its disk), or one made for the launch and removed at its
  * end.
  */
 export async function createMxcSandbox(options: MxcSandboxOptions): Promise<Sandbox> {
@@ -290,12 +290,8 @@ export async function createMxcSandbox(options: MxcSandboxOptions): Promise<Sand
 			delete launch.disk;
 			let spec = vmSpec(launch, {
 				base: directory,
-				image: { layer: { path: "", uuid: "" }, user: "", path, environment: {} },
-				proxyPort: proxy.port,
-				...settings.writable && !launch.guest ? { writable: settings.writable } : {},
-				...settings.hidden ? { hidden: settings.hidden } : {},
+				image: { path, environment: {} },
 				hosts,
-				size: { memoryMib: 0, processors: 1 },
 			});
 			// Its scratch is on disk in its own folder, never in the sandbox's /tmp, which is memory, and
 			// named through the sandbox's own short link to it: a socket made in TMPDIR, as Chrome makes
@@ -352,7 +348,7 @@ export async function createMxcSandbox(options: MxcSandboxOptions): Promise<Sand
 		staged: { mxc: options.mxc, tools: options.tools.keys },
 		bridge: { command: "node", args: [bridge] },
 		work: GUEST_WORK,
-		// A Planner's folder in place of a microVM's disk.
+		// A Planner's disk is a folder of its own.
 		makeDisk: async disk => {
 			await mkdir(disk, { recursive: true, mode: 0o700 });
 		},

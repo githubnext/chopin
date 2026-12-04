@@ -63,7 +63,7 @@ test("refuses non-images and images over 1 MiB with a smaller-screenshot hint", 
 	await expect(imageFileArguments(root, "large.png")).rejects.toThrow("1280x800");
 });
 
-test("the spike bridge serves upload_image_file by forwarding the file's bytes", async () => {
+test("the run's bridge serves upload_image_file by forwarding the file's bytes", async () => {
 	await writeFile(join(root, "shot.png"), PNG);
 	let invoked: Array<{ name: string; args: Record<string, unknown> }> = [];
 	let api = {

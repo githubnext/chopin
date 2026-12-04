@@ -1,21 +1,12 @@
 import { spawn } from "node:child_process";
 import { mkdirSync, realpathSync } from "node:fs";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { fetchTo } from "./download";
-import { builtInRecipe, imageName, type ImageRecipe, incompleteCommand } from "./images";
-import {
-	guestProgram,
-	installNvx,
-	NVX_RELEASE,
-	nvxSupport,
-	programAt,
-	type SupportHost,
-} from "./nvx";
+import { builtInRecipe, type ImageRecipe, incompleteCommand } from "./images";
+import { guestProgram, programAt, type SupportHost } from "./launch-spec";
 import type { Output } from "./output";
 import { hostSize, type ResourcePool, resourcePool, savedLimits } from "./resources";
 import {
-	createSandbox,
-	installedArtifacts,
 	MachineUnsupported,
 	MXC_POOL_LEAD,
 	type Sandbox,
@@ -46,14 +37,14 @@ import { windowsSignIn } from "./windows-setup";
 import { poolSignInWords, signInRefusal, type WindowsSignIn } from "./windows-signin";
 import { shownText } from "./terminal-text";
 
-/** A command chopin can't make an image of: nothing starts, and the words say what to add. */
+/** A command chopin can't make tools for: nothing starts, and the words say what to add. */
 export class NoRecipe extends Error {
 	override name = "NoRecipe";
 }
 
 /**
- * The recipe of the image `command`'s program runs from: a built-in agent's, or the commands the
- * owner gave (`--install`, `--planner-install`), which read the folder `from` (`--install-from`).
+ * The recipe of the tools `command`'s program runs from: a built-in agent's, or the commands the
+ * operator gave (`--install`, `--planner-install`), which read the folder `from` (`--install-from`).
  * One with neither is refused, naming the option.
  */
 export function recipeFor(
@@ -63,7 +54,7 @@ export function recipeFor(
 	from?: string,
 ): [string, ImageRecipe] {
 	let program = guestProgram(command[programAt(command)] ?? "", process.platform);
-	// Each is one line of the image's build, which stops at the first that fails.
+	// Each is one line of the tools' build, which stops at the first that fails.
 	for (let line of install ?? []) {
 		let why = incompleteCommand(line);
 		if (why) {
@@ -79,15 +70,15 @@ export function recipeFor(
 	}
 	let recipe = builtInRecipe(program, process.platform);
 	if (recipe) return [program, recipe];
-	let where = process.platform === "win32" ? "a Windows session" : "a microVM";
+	let where = process.platform === "win32" ? "a Windows session" : "an MXC sandbox";
 	throw new NoRecipe(
 		`chopin runs ${program} in ${where} of its own and doesn't know how to install it there. Add ${option} '<the command that installs it>', such as ${option} 'npm install -g ${program}', then run this command again.`,
 	);
 }
 
 /**
- * The images a machine's agents run from, by program: the agent's, and the Planner command's when
- * it has one. Refuses a command chopin can't make an image of before anything is paired.
+ * The tools a machine's agents run from, by program: the agent's, and the Planner command's when it
+ * has one. Refuses a command chopin can't make tools for before anything is paired.
  */
 export function machineRecipes(options: {
 	command: string[];
@@ -111,8 +102,8 @@ export function machineRecipes(options: {
 			"--planner-install",
 			options.installFrom,
 		);
-		// A launch finds its image by its program, so a Planner command that starts the agent's
-		// program runs from the one image the agent does.
+		// A launch finds its tools by its program, so a Planner command that starts the agent's
+		// program runs from the same tools the agent does.
 		recipes.set(program, {
 			...recipe,
 			runs: program === agent ? ["agent", "planner"] : ["planner"],
@@ -122,34 +113,28 @@ export function machineRecipes(options: {
 }
 
 /**
- * What `chopin connect` says as it builds an image, which takes a minute or two once: whose it is,
- * and for the Planner's, that it is built now so the first document's Planner starts at once.
+ * What `chopin connect` says as it builds a Windows tools directory, which takes a minute or two
+ * once: whose it is, and for the Planner's, that it is built now so the first document's Planner
+ * starts at once.
  */
-export function buildingWords(
-	recipes: ImageRecipe[],
-	platform: NodeJS.Platform = process.platform,
-): string {
+export function buildingWords(recipes: ImageRecipe[]): string {
 	let agents = [
 		...new Set(
 			recipes.filter(item => !item.runs || item.runs.includes("agent")).map(item => item.name),
 		),
 	];
 	let planner = recipes.find(item => item.runs?.includes("planner"))?.name;
-	let windows = platform === "win32";
-	let made = builtName(recipes, platform);
-	let its = windows ? "its Windows sessions" : "its microVMs";
-	let their = windows ? "their Windows sessions" : "their microVMs";
-	if (!planner) return `Building ${made} for ${its} (a minute or two, once).`;
+	let made = builtName(recipes);
+	if (!planner) return `Building ${made} for its Windows sessions (a minute or two, once).`;
 	let why = "(a minute or two, once, so the first document's Planner starts at once)";
 	return agents.length
-		? `Building one ${windows ? "tools directory" : "image"} for ${agents.join(" and ")} and the `
-			+ `Planner (${planner}), whose installs are the same, for ${their} ${why}.`
-		: `Building the Planner's ${windows ? "tools" : "image"} (${planner}) for ${its} ${why}.`;
+		? `Building one tools directory for ${agents.join(" and ")} and the Planner (${planner}), `
+			+ `whose installs are the same, for their Windows sessions ${why}.`
+		: `Building the Planner's tools (${planner}) for its Windows sessions ${why}.`;
 }
 
-/** What is built for `recipes`: an image for microVMs, or on Windows a tools directory, for Windows sessions. */
-function builtName(recipes: ImageRecipe[], platform: NodeJS.Platform) {
-	if (platform !== "win32") return imageName(recipes);
+/** What is built for `recipes` on Windows: a tools directory, for Windows sessions. */
+function builtName(recipes: ImageRecipe[]) {
 	let names = [...new Set(recipes.map(item => item.name))];
 	return names.length === 1
 		? `${names[0]}'s tools`
@@ -183,34 +168,30 @@ function unpack(archive: string, into: string) {
 }
 
 /**
- * The machine's microVMs, ready to start agents: NVX checked and installed, and every image a
- * launch here needs built, the agent's and the Planner command's, one for both where their installs
- * are the same. It says each build as it starts. A machine that can't run NVX throws
- * `MachineUnsupported` before anything is downloaded; a build that fails throws its own words.
+ * The machine's sandboxes, ready to start agents: on Linux MXC sandboxes (see `openMxcSandbox`), on
+ * Windows Windows sessions (see `openWindowsSandbox`), with the tools every launch here needs built,
+ * the agent's and the Planner command's. A machine that can't run them throws `MachineUnsupported`
+ * saying why; a build that fails throws its own words.
  */
 export async function openMachineSandbox(options: {
 	directory: string;
 	server: string;
 	settings?: SandboxSettings;
-	/** The images to build, by program (see `machineRecipes`). */
+	/** The tools to build, by program (see `machineRecipes`). */
 	recipes: Map<string, ImageRecipe>;
 	output: Output;
 	refused?: (host: string, port: number, why: string) => void;
-	/** Hears that this machine can't run microVMs any more, and why (see `VmOptions`). */
-	unsupported?: (problem: Unsupported) => void;
 	host?: SupportHost;
-	/** False to keep the images no recipe here names (see `SandboxOptions.prune`). */
+	/**
+	 * False for a check beside the running connector (`service install`), which leaves its launches'
+	 * folders as they are (see `MxcSandboxOptions.prune`).
+	 */
 	prune?: boolean;
 	/**
 	 * The machine's resources (see `resourcePool`); without them, the limits Chopin last said were
 	 * saved, held together by nothing, as a check beside the running connector has them.
 	 */
 	pool?: ResourcePool;
-	/**
-	 * Whether this is a pool machine, which the server owns and no person signs in to: on Windows it
-	 * says when its sign-in isn't one Windows makes by itself at boot, of a local user.
-	 */
-	poolMachine?: boolean;
 	/** What Windows says of the sign-in chopin runs in; asked of Windows unless a test says. */
 	signIn?: () => Promise<WindowsSignIn>;
 	/**
@@ -222,66 +203,7 @@ export async function openMachineSandbox(options: {
 	if ((options.host ?? systemSupportHost()).platform === "win32") {
 		return openWindowsSandbox(options);
 	}
-	if (options.poolMachine) return openMxcSandbox(options);
-	let support = nvxSupport(options.host ?? systemSupportHost());
-	if (!support.supported) throw new MachineUnsupported(support);
-	let { output, recipes } = options;
-	let artifacts = installedArtifacts(options.directory);
-	if (!artifacts) {
-		output.say(
-			output.style.dim(
-				`… Installing NVX ${NVX_RELEASE.version}, the microVMs agents run in (about 275 MB, once).`,
-			),
-		);
-		let shown = 0;
-		artifacts = await installNvx(
-			options.directory,
-			support.package,
-			fetchTo,
-			unpack,
-			bytes => {
-				let megabytes = Math.floor(bytes / 1024 / 1024 / 50) * 50;
-				if (megabytes > shown) {
-					shown = megabytes;
-					output.say(output.style.dim(`  ${megabytes} MB`));
-				}
-			},
-		);
-	}
-	let pool = options.pool ?? resourcePool({
-		host: hostSize(),
-		saved: await savedLimits(options.directory, options.server),
-	});
-	return createSandbox({
-		directory: options.directory,
-		server: options.server,
-		pool,
-		...options.settings ? { settings: options.settings } : {},
-		setup: { artifacts, hypervisor: support.hypervisor },
-		recipes,
-		building: recipes => output.say(output.style.dim(`… ${buildingWords(recipes)}`)),
-		waiting: recipes =>
-			output.say(
-				output.style.dim(
-					`… Waiting for another chopin on this machine to finish building ${imageName(recipes)}.`,
-				),
-			),
-		...options.refused ? { refused: options.refused } : {},
-		...options.unsupported ? { unsupported: options.unsupported } : {},
-		...options.host ? { host: options.host } : {},
-		...options.prune === false ? { prune: false } : {},
-		retrying: detail => output.say(output.style.dim(`… ${detail}`)),
-		refreshing: (disk, why) =>
-			output.say(
-				output.style.dim(
-					why === undefined
-						? `… Clearing an earlier agent image's files from the Planner disk ${basename(disk)}.`
-						: `… Couldn't clear an earlier agent image's files from the Planner disk ${
-							basename(disk)
-						} (${why}); its next start tries again.`,
-				),
-			),
-	});
+	return openMxcSandbox(options);
 }
 
 /** Why a machine whose session helper can't give a launch a network of its own can't run work. */
@@ -456,7 +378,7 @@ async function openWindowsSandbox(
 	let signIn = await (options.signIn ?? windowsSignIn)().catch(() => undefined);
 	let refusal = signIn && signInRefusal(signIn);
 	if (refusal) throw unsupported(refusal.reason, refusal.fix, refusal.lead);
-	if (signIn && options.poolMachine) {
+	if (signIn) {
 		for (let line of poolSignInWords(signIn)) output.error(line);
 	}
 	// A prepared image's MXC is the one `--prepare` installed, the pinned one, or nothing starts.
@@ -496,13 +418,11 @@ async function openWindowsSandbox(
 		mxc: { version: MXC_RELEASE.version, sha256: MXC_RELEASE.wxcExec[arch] },
 		...options.prepared ? { prepared: true } : {},
 		download: fetchTo,
-		building: recipes => output.say(output.style.dim(`… ${buildingWords(recipes, "win32")}`)),
+		building: recipes => output.say(output.style.dim(`… ${buildingWords(recipes)}`)),
 		waiting: recipes =>
 			output.say(
 				output.style.dim(
-					`… Waiting for another chopin on this machine to finish building ${
-						builtName(recipes, "win32")
-					}.`,
+					`… Waiting for another chopin on this machine to finish building ${builtName(recipes)}.`,
 				),
 			),
 		...options.refused ? { refused: options.refused } : {},

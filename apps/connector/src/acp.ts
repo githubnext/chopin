@@ -11,10 +11,8 @@ import { retryAtAfter } from "@chopin/protocol/provider-wait";
 import type { FailureFacts } from "@chopin/protocol/agent-failure";
 import { buildLevel, buildModel, modelWords } from "./build-model";
 import { PROCESSES, stopBackend } from "./planner";
-import type { GuestRepository } from "./nvx";
-import { type Sandbox, spawnIn } from "./sandbox";
-import { withoutGitHub } from "./github-token";
-import { managedEnvironment } from "./ai-agent";
+import type { GuestRepository } from "./launch-spec";
+import { type NoRoom, type Sandbox, spawnIn } from "./sandbox";
 import { VERSION } from "./version";
 import { timedOut } from "./told-chopin";
 import { background, later } from "./background";
@@ -54,15 +52,14 @@ export type AgentOptions = {
 		/** Hears the chosen model once the session runs it, Chopin's choice and not the agent's own. */
 		chosen?: (model: string) => void;
 	};
-	/** Where the agent starts: a microVM of its own. */
+	/** Where the agent starts: a sandbox of its own. */
 	sandbox: Sandbox;
 	/** What it may write beside its worktree, and its own files in the connector's state directory. */
 	writable?: string[];
 	own?: string[];
 	/**
-	 * The agent's own state directory, for a run handed AI grants: nothing of the owner's agent setup
-	 * reaches it, in its environment or on disk (see `Launch.agentHome`). Its environment is then
-	 * only what `managedEnvironment` permits of the connector's own, and `env`.
+	 * The agent's own state directory, for a run handed AI grants: nothing of the machine's agent
+	 * setup reaches it, in its environment or on disk (see `Launch.agentHome`).
 	 */
 	agentHome?: string;
 	/** The repository its guest clones and works in (see `Launch.repository`). */
@@ -71,8 +68,6 @@ export type AgentOptions = {
 	limitMs?: number;
 	/** What it is, as `chopin status` names it while it waits for room (see `Launch.what`). */
 	what?: string;
-	/** A guest launch, for someone other than the machine's owner (see `Launch.guest`). */
-	guest?: boolean;
 };
 
 /** An agent stopped because its turn ran past its limit (`AgentOptions.limitMs`). */
@@ -141,7 +136,7 @@ function startAgent(
 	stderr: ((chunk: string) => void) | undefined,
 	where: Pick<
 		AgentOptions,
-		"sandbox" | "writable" | "own" | "agentHome" | "repository" | "what" | "guest"
+		"sandbox" | "writable" | "own" | "agentHome" | "repository" | "what"
 	>,
 ) {
 	// Every coding agent, a run's or its start check's, is sized as a build.
@@ -156,16 +151,15 @@ function startAgent(
 		...(where.own ? { own: where.own } : {}),
 		...(where.agentHome ? { agentHome: where.agentHome } : {}),
 		...(where.repository ? { repository: where.repository } : {}),
-		...(where.guest ? { guest: true } : {}),
 	});
 	let kill = (signal: NodeJS.Signals = "SIGTERM") => {
 		try {
 			if (process.platform !== "win32" && child.pid) process.kill(-child.pid, signal);
 			// A launch in a Windows session ends with its session.
-			else if (child.stopMicrovm) {
+			else if (child.stopSession) {
 				background(
 					"stop an agent's session",
-					child.stopMicrovm(signal === "SIGKILL" ? 0 : AGENT_STOP.graceMs),
+					child.stopSession(signal === "SIGKILL" ? 0 : AGENT_STOP.graceMs),
 				);
 			} else child.kill(signal);
 		} catch { /* Process may have already exited. */ }
@@ -175,6 +169,9 @@ function startAgent(
 		if (head.length < 4096) head += String(chunk);
 		stderr?.(String(chunk));
 	});
+	/** Set once the machine's pool had no room for it in time, so it never started. */
+	let noRoom: NoRoom | undefined;
+	child.once("no-room", (error: NoRoom) => noRoom = error);
 	let ended: string | undefined;
 	let exited = new Promise(resolve => {
 		child.once("error", error => resolve(ended ??= error.message));
@@ -194,7 +191,7 @@ function startAgent(
 	));
 	child.once("error", error => connection.close(error));
 	child.once("exit", () => connection.close(new Error("ACP agent exited.")));
-	// Its microVM may wait for room in the machine's pool first, which no start deadline counts.
+	// Its sandbox may wait for room in the machine's pool first, which no start deadline counts.
 	let booted = new Promise<void>(resolve => {
 		child.once("workload", () => resolve());
 		child.once("exit", () => resolve());
@@ -202,8 +199,10 @@ function startAgent(
 	});
 	return {
 		connection,
-		/** Resolves once its microVM has booted and starts the agent, or it ended first. */
+		/** Resolves once its sandbox has started the agent, or it ended first. */
 		booted,
+		/** Why it never started, where the machine's pool had no room for it in time. */
+		noRoom: () => noRoom,
 		kill,
 		async failure(error: unknown): Promise<AgentFailure> {
 			// Its exit, and the rest of its stderr, may come just after the failure they caused. A
@@ -401,18 +400,8 @@ export async function runAgent(options: AgentOptions): Promise<string> {
 		app,
 		options.command,
 		options.cwd,
-		// Nothing of the machine's GitHub setup reaches a run's agent; its own comes in `env`. One
-		// with a state directory of its own, which runs on Chopin's AI accounts, gets only what is
-		// permitted of the connector's environment, and so nothing of the owner's agent setup either.
-		// A guest launch's starts from none of it: the machine's paths and names are its owner's.
-		{
-			...(options.guest
-				? {}
-				: options.agentHome
-				? managedEnvironment(process.env)
-				: withoutGitHub(process.env)),
-			...options.env,
-		},
+		// A run's agent starts from nothing of the connector's environment: all of it comes in `env`.
+		{ ...options.env },
 		options.stderr,
 		{
 			sandbox: options.sandbox,
@@ -421,7 +410,6 @@ export async function runAgent(options: AgentOptions): Promise<string> {
 			...(options.agentHome ? { agentHome: options.agentHome } : {}),
 			...(options.repository ? { repository: options.repository } : {}),
 			...(options.what ? { what: options.what } : {}),
-			...(options.guest ? { guest: true } : {}),
 		},
 	);
 	let { connection } = agent;
@@ -500,7 +488,8 @@ export async function runAgent(options: AgentOptions): Promise<string> {
 		if (!sessionId && !options.signal.aborted && options.onStart) {
 			options.onStart(await agent.failure(error));
 		}
-		throw agentFailure(error, Date.now());
+		// A pool with no room for it in time is said so, not as an agent's failure.
+		throw agent.noRoom() ?? agentFailure(error, Date.now());
 	} finally {
 		finished = true;
 		options.signal.removeEventListener("abort", cancel);

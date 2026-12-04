@@ -6,10 +6,8 @@ import { join, win32 } from "node:path";
 import { type ConnectSettings, readConfig, updateConfig } from "./config";
 import {
 	installService,
-	launchdPlist,
 	onStopRequest,
 	type Outcome,
-	restartAfterUpdate,
 	restartService,
 	scheduledTaskScript,
 	type ServiceHost,
@@ -22,7 +20,7 @@ import {
 
 /**
  * Installing, inspecting and removing the service with a scripted service manager: every
- * systemctl, loginctl, launchctl and PowerShell call goes to a runner that records it.
+ * systemctl, loginctl and PowerShell call goes to a runner that records it.
  */
 let scratch = await mkdtemp(join(tmpdir(), "chopin-service-"));
 afterAll(() => rm(scratch, { recursive: true, force: true }));
@@ -54,7 +52,6 @@ async function machine(
 		platform,
 		home,
 		user: "ada",
-		uid: 501,
 		lingerDirectory: join(home, "linger"),
 		env: { PATH: `${bin}:/usr/bin:/bin` },
 		async run(command, args) {
@@ -67,10 +64,10 @@ async function machine(
 	let program = { executable: "/opt/chopin/bin/chopin", directory };
 	let settings: ConnectSettings = {
 		server: SERVER,
-		checkout: join(home, "checkout"),
 		command: [join(bin, "agent"), "--acp"],
-		planners: [],
 		plannerCommand: [],
+		pool: true,
+		capabilities: ["size:8"],
 	};
 	await connected(directory, settings);
 	return { home, directory, bin, calls, host, program, settings };
@@ -138,15 +135,15 @@ test("install again replaces the service's settings with the last connect", asyn
 	await installService(host, program);
 	let other = {
 		...settings,
-		checkout: join(directory, "other"),
+		capabilities: ["size:16"],
 		command: [join(bin, "agent"), "--other"],
 		env: { API_MODE: "s3cret-value" },
 	};
 	await connected(directory, other);
-	expect((await readConfig(directory)).service?.settings?.checkout).toBe(settings.checkout);
+	expect((await readConfig(directory)).service?.settings?.capabilities).toEqual(["size:8"]);
 	await installService(host, program);
 	expect((await readConfig(directory)).service?.settings).toMatchObject({
-		checkout: other.checkout,
+		capabilities: ["size:16"],
 		command: [expect.stringMatching(/agent$/), "--other"],
 		env: { API_MODE: "s3cret-value" },
 	});
@@ -155,7 +152,7 @@ test("install again replaces the service's settings with the last connect", asyn
 });
 
 test.skipIf(process.platform === "win32")(
-	"install starts the agent once as the service will, in a microVM, and refuses one that can't start",
+	"install starts the agent once as the service will, in its sandbox, and refuses one that can't start",
 	async () => {
 		let { home, directory, calls, host, program, settings } = await machine("linux", systemd);
 		let env = { SOME_FLAG: "from connect" };
@@ -307,27 +304,6 @@ test("status says loginctl couldn't be asked, and what systemd-logind's linger r
 	expect(unrecorded.notes.join(" ")).not.toContain("Linger is off");
 });
 
-test("on macOS, install writes the LaunchAgent and bootstraps it into the login session", async () => {
-	let { home, bin, calls, host, program } = await machine(
-		"darwin",
-		line =>
-			line.startsWith("launchctl print")
-				? { code: 113, stderr: "Could not find service" }
-				: undefined,
-	);
-	let installed = await installService(host, program);
-	let plist = join(home, "Library", "LaunchAgents", "com.github.chopin.plist");
-	expect(installed.definition).toBe(plist);
-	expect(await readFile(plist, "utf8")).toBe(
-		launchdPlist(program, home, `${await realpath(bin)}:/usr/bin:/bin`),
-	);
-	expect(calls).toEqual([
-		"launchctl print gui/501/com.github.chopin",
-		"launchctl enable gui/501/com.github.chopin",
-		`launchctl bootstrap gui/501 ${plist}`,
-	]);
-});
-
 /** Finds a program by its full path, or by name in C:\\Tools when the PATH holds it. */
 function windowsWhich(name: string, path: string) {
 	if (win32.isAbsolute(name)) return name;
@@ -391,7 +367,7 @@ test("service status reads each manager's answer, and a connector older than the
 		pid: 4242,
 		notes: [],
 	});
-	// After `chopin update`, the service's connector still runs the version it started with.
+	// After a newer chopin replaced it, the service's connector still runs the version it started with.
 	await updateConfig(linux.directory, value => {
 		value.service = { ...linux.program, version: "0.0.2", installedAt: 1 };
 	});
@@ -400,7 +376,7 @@ test("service status reads each manager's answer, and a connector older than the
 		lock,
 		JSON.stringify({
 			pid: process.pid,
-			root: linux.settings.checkout,
+			root: linux.directory,
 			version: "0.0.2",
 			service: true,
 		}),
@@ -408,18 +384,6 @@ test("service status reads each manager's answer, and a connector older than the
 	let pending = await serviceStatus(linux.host, linux.directory);
 	expect(pending).toMatchObject({ state: "restart-pending", running: "0.0.2", installed: "0.0.3" });
 	expect(pending.notes.join(" ")).toContain("chopin service restart");
-
-	let mac = await machine("darwin", line =>
-		line.startsWith("launchctl print")
-			? {
-				stdout: "gui/501/com.github.chopin = {\n\tstate = not running\n\tlast exit code = 1\n}\n",
-			}
-			: undefined);
-	await mkdir(join(mac.home, "Library", "LaunchAgents"), { recursive: true });
-	await writeFile(join(mac.home, "Library", "LaunchAgents", "com.github.chopin.plist"), "<plist/>");
-	let stopped = await serviceStatus(mac.host, mac.directory);
-	expect(stopped.state).toBe("stopped");
-	expect(stopped.notes.join(" ")).toContain("last exited with 1");
 
 	let task = await windows(() => JSON.stringify({ state: "Ready", lastResult: 2147942402 }));
 	let ready = await serviceStatus(task.host, task.directory);
@@ -436,12 +400,11 @@ test("service status reads each manager's answer, and a connector older than the
 	expect((await serviceStatus(missing.host, missing.directory)).state).toBe("not-installed");
 });
 
-test("uninstall stops and removes the service and leaves the pairing, config and runs", async () => {
+test("uninstall stops and removes the service and leaves the pairing and config", async () => {
 	let { home, directory, calls, host, program, settings } = await machine("linux", systemd);
 	await installService(host, program);
 	let machineFile = join(directory, "machine.json");
 	await writeFile(machineFile, '{"servers":{}}\n');
-	await mkdir(join(directory, "runs", "run-1"), { recursive: true });
 	calls.length = 0;
 	let removed = await uninstallService(host, directory);
 	expect(removed.removed).toBe(true);
@@ -451,8 +414,7 @@ test("uninstall stops and removes the service and leaves the pairing, config and
 	]);
 	expect(existsSync(unitPath(home))).toBe(false);
 	expect(existsSync(machineFile)).toBe(true);
-	expect(existsSync(join(directory, "runs", "run-1"))).toBe(true);
-	expect((await readConfig(directory)).connect).toMatchObject({ checkout: settings.checkout });
+	expect((await readConfig(directory)).connect).toMatchObject({ command: settings.command });
 	expect((await uninstallService(host, directory)).removed).toBe(false);
 });
 
@@ -542,18 +504,6 @@ test("restart asks each manager to restart, and refuses when nothing is installe
 	linux.calls.length = 0;
 	await restartService(linux.host, linux.directory);
 	expect(linux.calls).toEqual(["systemctl --user restart chopin.service"]);
-
-	let mac = await machine("darwin");
-	await installService(mac.host, mac.program);
-	mac.calls.length = 0;
-	await restartService(mac.host, mac.directory);
-	expect(mac.calls).toEqual([
-		"launchctl print gui/501/com.github.chopin",
-		"launchctl bootout gui/501/com.github.chopin",
-		`launchctl bootstrap gui/501 ${
-			join(mac.home, "Library", "LaunchAgents", "com.github.chopin.plist")
-		}`,
-	]);
 });
 
 test("on Windows, restart asks the service's connector to stop before Task Scheduler ends it", async () => {
@@ -594,105 +544,6 @@ test("install refuses to replace a service a newer chopin installed, unless allo
 	expect((await readConfig(directory)).service).toMatchObject({ version: "0.0.3" });
 	await installService(host, program, { version: "0.0.2", allowDowngrade: true });
 	expect((await readConfig(directory)).service).toMatchObject({ version: "0.0.2" });
-});
-
-test("after an update, a running service on the updated chopin restarts, and nothing else does", async () => {
-	let active = "active";
-	let failRestart = false;
-	let { directory, calls, host, program } = await machine("linux", line => {
-		if (line.startsWith("systemctl --user show chopin.service")) {
-			return { stdout: `ActiveState=${active}\nUnitFileState=enabled\n` };
-		}
-		if (line === "systemctl --user restart chopin.service" && failRestart) {
-			return { code: 1, stderr: "Failed to restart chopin.service" };
-		}
-		return systemd(line);
-	});
-	expect(await restartAfterUpdate(host, directory, program.executable)).toBeUndefined();
-	await installService(host, program);
-	calls.length = 0;
-	expect(await restartAfterUpdate(host, directory, "/elsewhere/chopin")).toContain(
-		"runs a different chopin",
-	);
-	expect(calls).toEqual([]);
-	expect(await restartAfterUpdate(host, directory, program.executable)).toBe(
-		"Restarted the chopin service, so it runs the new chopin.",
-	);
-	expect(calls).toContain("systemctl --user restart chopin.service");
-	// A stopped service stays stopped, and a failed restart doesn't undo the update.
-	calls.length = 0;
-	active = "inactive";
-	expect(await restartAfterUpdate(host, directory, program.executable)).toBeUndefined();
-	expect(calls).not.toContain("systemctl --user restart chopin.service");
-	active = "active";
-	failRestart = true;
-	expect(await restartAfterUpdate(host, directory, program.executable)).toContain(
-		"Run chopin service restart",
-	);
-});
-
-test("after an update, only a service whose definition runs this chopin and base dir restarts", async () => {
-	for (let platform of ["linux", "darwin", "win32"] as const) {
-		let task: { execute: string; arguments: string } | undefined;
-		let setup = await machine(platform, line => {
-			if (line.startsWith("systemctl --user show chopin.service")) {
-				return { stdout: "ActiveState=active\nUnitFileState=enabled\n" };
-			}
-			if (line.startsWith("launchctl print")) {
-				return { stdout: "gui/501/com.github.chopin = {\n\tstate = running\n}\n" };
-			}
-			if (line.includes("Get-ScheduledTaskInfo")) return { stdout: '{"state":"Running"}' };
-			if (line.includes(".Actions")) return { stdout: task ? JSON.stringify(task) : "" };
-			return systemd(line);
-		});
-		let { host, home, calls } = setup;
-		let windows = platform === "win32";
-		let settings = windows
-			? { ...setup.settings, command: ["C:\\Tools\\agent.exe", "--acp"] }
-			: setup.settings;
-		if (windows) {
-			host.env = { Path: "C:\\Tools;C:\\Git\\cmd", SystemRoot: "C:\\Windows" };
-			host.which = windowsWhich;
-		}
-		let a = {
-			...setup.program,
-			executable: windows ? "C:\\chopin-a\\chopin.exe" : "/opt/chopin-a/chopin",
-			directory: join(home, "a"),
-		};
-		let b = {
-			...a,
-			executable: windows ? "C:\\chopin-b\\chopin.exe" : "/opt/chopin-b/chopin",
-			directory: join(home, "b"),
-		};
-		// One service per user: installing from B replaces the one installed from A, whose
-		// config.json still names A's chopin.
-		for (let { directory } of [a, b]) await connected(directory, settings);
-		await installService(host, a);
-		await installService(host, b);
-		if (windows) {
-			let action = taskAction(b, "C:\\Tools;C:\\Git\\cmd", "C:\\Windows\\System32\\cmd.exe");
-			task = { execute: action.execute, arguments: action.argument };
-		}
-		expect((await readConfig(a.directory)).service?.executable).toBe(a.executable);
-		for (
-			let [executable, directory] of [
-				[a.executable, a.directory],
-				[a.executable, b.directory],
-				[b.executable, a.directory],
-			] as const
-		) {
-			calls.length = 0;
-			let said = await restartAfterUpdate(host, directory, executable);
-			expect(said).toContain("runs a different chopin");
-			expect(said).toContain(b.executable);
-			expect(calls.join("\n")).not.toMatch(/restart chopin|bootout|Stop-Sch|Start-Sch/);
-		}
-		calls.length = 0;
-		expect(await restartAfterUpdate(host, b.directory, b.executable)).toBe(
-			"Restarted the chopin service, so it runs the new chopin.",
-		);
-		expect(calls.join("\n")).toMatch(/restart chopin|bootout|Start-Sch/);
-	}
 });
 
 test("a service connector stops when a stop request names its own process", async () => {

@@ -8,135 +8,23 @@ import { githubPaths } from "./github-token";
 import {
 	type AgentImage,
 	hostLoopbackInGuest,
-	LAUNCHER,
-	nvxArguments,
-	type NvxArtifacts,
-	nvxSupport,
-	OPEN_LAUNCHER,
 	PREPARE,
 	SandboxRefused,
-	STARTED_LINE,
-	type SupportHost,
 	type VmContext,
 	type VmLaunch,
-	type VmSpec,
 	vmSpec,
 	within,
-} from "./nvx";
+} from "./launch-spec";
 import { WINDOWS_PREPARE } from "./windows-prepare";
-
-function host(values: Partial<SupportHost> & { devices?: Record<string, boolean> }): SupportHost {
-	let devices = values.devices ?? {};
-	return {
-		platform: values.platform ?? "linux",
-		arch: values.arch ?? "x64",
-		...values.uid === undefined ? {} : { uid: values.uid },
-		exists: path => path in devices,
-		readWrite: path => devices[path] === true,
-	};
-}
-
-describe("which machines can run NVX", () => {
-	test("Linux on x86_64 with read and write access to /dev/kvm runs it on KVM", () => {
-		expect(nvxSupport(host({ devices: { "/dev/kvm": true } }))).toEqual({
-			supported: true,
-			hypervisor: "kvm",
-			package: "linux-kvm",
-		});
-	});
-
-	test("one under the Microsoft Hypervisor runs it on MSHV", () => {
-		expect(nvxSupport(host({ devices: { "/dev/mshv": true } }))).toEqual({
-			supported: true,
-			hypervisor: "mshv",
-			package: "linux-mshv",
-		});
-	});
-
-	test("Windows never runs it: a Windows machine runs each agent in a Windows session of its own", () => {
-		expect(nvxSupport(host({ platform: "win32" }))).toEqual({
-			supported: false,
-			reason: "NVX doesn't run on win32.",
-		});
-	});
-
-	test("chopin running as root is refused, as a microVM's agent can't run as root", () => {
-		expect(nvxSupport(host({ uid: 0, devices: { "/dev/kvm": true } }))).toEqual({
-			supported: false,
-			reason: "chopin runs as root here, and a microVM's agent can't run as root.",
-			fix: "Run chopin as your own user",
-		});
-	});
-
-	/** What an administrator can do instead, for either: grant the user /dev/kvm with a udev rule. */
-	const RULE = 'Or have an administrator add a udev rule, such as KERNEL=="kvm", GROUP="kvm", '
-		+ 'MODE="0660", RUN+="/usr/bin/setfacl -m u:<user>:rw /dev/kvm" (logind may drop that ACL)';
-
-	test("a user who can't use /dev/kvm is told to join the kvm group, or to have it granted", () => {
-		expect(nvxSupport(host({ devices: { "/dev/kvm": false } }))).toEqual({
-			supported: false,
-			reason: "Your user can't read and write /dev/kvm.",
-			fix: "sudo usermod -aG kvm $USER, then log out and back in (for the chopin service, restart "
-				+ `the machine). ${RULE}`,
-		});
-	});
-
-	test("a user who joined the kvm group after chopin's login began is told to log in again, or for the service to restart the machine", () => {
-		expect(nvxSupport({
-			...host({ devices: { "/dev/kvm": false } }),
-			joinedLater: path => path === "/dev/kvm",
-		})).toEqual({
-			supported: false,
-			reason: "Your user is in the kvm group, but chopin runs in a login that began before you "
-				+ "joined it, so it can't read and write /dev/kvm yet.",
-			fix: `Log out and back in (for the chopin service, restart the machine). ${RULE}`,
-		});
-	});
-
-	test("no fix restarts the user's systemd manager, which would end every one of their sessions and services", () => {
-		for (let joinedLater of [() => false, () => true]) {
-			let support = nvxSupport({ ...host({ devices: { "/dev/kvm": false } }), joinedLater });
-			expect(support.supported === false && support.fix).not.toContain("systemctl");
-		}
-	});
-
-	test("a machine without virtualization, a Mac and an Arm machine have nothing to fix", () => {
-		for (
-			let machine of [
-				host({}),
-				host({ platform: "darwin", arch: "arm64" }),
-				host({ arch: "arm64", devices: { "/dev/kvm": true } }),
-				host({ platform: "win32", arch: "arm64" }),
-			]
-		) {
-			let support = nvxSupport(machine);
-			expect(support.supported).toBe(false);
-			expect(support.supported === false && support.fix).toBeFalsy();
-		}
-	});
-});
 
 const BASE = "/home/mona/.local/state/chopin/connector";
 const IMAGE: AgentImage = {
-	layer: { path: `${BASE}/images/abc.erofs`, uuid: "11111111-2222-4333-8444-555555555555" },
-	user: "1000:1000",
-	path: ["/opt/chopin/agent/bin"],
-	environment: { GIT_EXEC_PATH: "/opt/chopin/agent/sys/usr/lib/git-core" },
+	path: [`${BASE}/mxc/tools/k1/bin`],
+	environment: { TOOLS_SETTING: "1" },
 };
-const CONTEXT: VmContext = {
-	base: BASE,
-	image: IMAGE,
-	proxyPort: 41234,
-	real: path => path,
-	size: { memoryMib: 16384, processors: 1 },
-};
-const ARTIFACTS: NvxArtifacts = {
-	root: "/nvx",
-	nvx: "/nvx/bin/nvx",
-	layer: { path: "/nvx/guest/ubuntu-distro.erofs", uuid: "ce928f69-cb15-9708-60a3-39cd51c643d5" },
-};
+const CONTEXT: VmContext = { base: BASE, image: IMAGE, real: path => path };
 
-describe("what a launch's microVM is given", () => {
+describe("what a launch's sandbox is given", () => {
 	let run = `${BASE}/runs/run-1`;
 	let launch: VmLaunch = {
 		command: ["/home/mona/.local/bin/copilot", "--acp"],
@@ -168,7 +56,6 @@ describe("what a launch's microVM is given", () => {
 			expect(share.host.startsWith(BASE)).toBe(true);
 		}
 		expect(spec.shares.find(share => share.host.startsWith("/home/mona/src"))?.mode).toBe("ro");
-		expect(spec.shares.some(share => share.writable?.length)).toBe(false);
 	});
 
 	test("the guest clones the repository before the agent starts, with alternates it only reads", () => {
@@ -187,7 +74,7 @@ describe("what a launch's microVM is given", () => {
 		expect(spec.cwd).toBe("/");
 	});
 
-	test("a Planner reads the person's checkout, uncommitted files and all, and works in its own clone on its disk", () => {
+	test("a Planner reads its own checkout, files and all, and works in its own clone in its folder", () => {
 		let checkout = "/home/mona/src/app";
 		let folder = `${BASE}/planners/mona/app/doc-1`;
 		let spec = vmSpec({
@@ -199,45 +86,14 @@ describe("what a launch's microVM is given", () => {
 			repository: { source: `${checkout}/.git`, path: "/work/app", dissociate: true },
 			disk: `${folder}.disk`,
 		}, CONTEXT);
-		expect(() => spec).not.toThrow();
-		expect(spec.disk).toBe(`${folder}.disk`);
 		expect(spec.environment.CHOPIN_GUEST_DISSOCIATE).toBe("1");
 		expect(spec.shares.map(share => [share.host, share.mode])).toEqual([
 			[`${folder}.tokens`, "ro"],
 			[checkout, "ro"],
 		]);
-		let words = nvxArguments(spec, ARTIFACTS, "kvm", "/env.json");
-		expect(words).toContain("--upper=scratch");
-		expect(words).toContain(`--scratch=${folder}.disk`);
-		expect(words).not.toContain("--upper=ram");
 	});
 
-	test("what the owner adds is shared too, and what they hide is denied inside the share holding it", () => {
-		let spec = vmSpec({
-			...launch,
-			cwd: "/home/mona/src/app",
-			reads: ["/home/mona/src/app"],
-			repository: undefined,
-		}, {
-			...CONTEXT,
-			writable: ["/home/mona/.npm"],
-			hidden: ["/home/mona/src/app/.env", "/home/mona/.ssh"],
-		});
-		expect(spec.shares.find(share => share.host === "/home/mona/.npm")).toEqual({
-			host: "/home/mona/.npm",
-			guest: "/home/mona/.npm",
-			mode: "rw",
-		});
-		expect(spec.shares.find(share => share.host === "/home/mona/src/app")?.denied).toEqual([
-			"/home/mona/src/app/.env",
-		]);
-		expect(spec.shares.some(share => share.host === "/home/mona/.ssh")).toBe(false);
-		let words = nvxArguments(spec, ARTIFACTS, "kvm", "/env.json");
-		let at = words.indexOf("--mount=/home/mona/src/app,/home/mona/src/app,ro");
-		expect(words[at + 1]).toBe("--mount-deny=.env");
-	});
-
-	test("a guest writes nothing outside chopin's state directory but what the owner adds", () => {
+	test("a guest writes nothing outside chopin's state directory", () => {
 		expect(() => vmSpec({ ...launch, writable: ["/home/mona/src/app"] }, CONTEXT)).toThrow(
 			SandboxRefused,
 		);
@@ -246,44 +102,14 @@ describe("what a launch's microVM is given", () => {
 		);
 	});
 
-	test("a folder the owner lets agents write never makes what a launch only reads writable", () => {
-		let code = "/home/mona/src";
-		let checkout = `${code}/app`;
-		// A run whose clone's source is inside it, and a Planner whose checkout it is or holds.
-		for (
-			let [writable, given] of [
-				[[code], launch],
-				[[checkout], {
-					...launch,
-					reads: [checkout],
-					repository: { source: `${checkout}/.git`, path: "/work/app", dissociate: true },
-				}],
-				[[`${checkout}/.git`], launch],
-			] as Array<[string[], VmLaunch]>
-		) {
-			expect(() => vmSpec(given, { ...CONTEXT, writable })).toThrow(
-				/would be shared writable and holds .*, which a microVM may only read/,
-			);
-		}
-	});
-
-	test("a folder the owner lets agents write is never inside chopin's state directory", () => {
-		for (let inside of [`${BASE}/nvx`, `${BASE}/images`, `${BASE}/runs`]) {
-			expect(() => vmSpec(launch, { ...CONTEXT, writable: [inside] })).toThrow(
-				/can't name .*, which is inside chopin's state directory/,
-			);
-		}
-	});
-
 	test("no share a guest writes holds anything it may only read", () => {
-		let shapes: Array<[VmLaunch, readonly string[]]> = [
-			[launch, []],
-			[launch, ["/home/mona/.npm"]],
-			[{ ...launch, reads: ["/home/mona/src/app"] }, ["/home/mona/.cache"]],
-			[{ ...launch, repository: undefined, cwd: `${run}.agent` }, ["/home/mona/scratch"]],
+		let shapes: VmLaunch[] = [
+			launch,
+			{ ...launch, reads: ["/home/mona/src/app"] },
+			{ ...launch, repository: undefined, cwd: `${run}.agent` },
 		];
-		for (let [given, writable] of shapes) {
-			let spec = vmSpec(given, { ...CONTEXT, writable });
+		for (let given of shapes) {
+			let spec = vmSpec(given, CONTEXT);
 			let readOnly = [
 				...given.reads ?? [],
 				...given.repository ? [given.repository.source] : [],
@@ -305,7 +131,7 @@ describe("what a launch's microVM is given", () => {
 		).shares.map(share => `${share.host} ${share.mode}`);
 		expect(nested).toContain("/home/mona/src/app ro");
 		expect(nested.some(share => share.startsWith("/home/mona/src/app/"))).toBe(false);
-		expect(() => vmSpec({ ...launch, reads: ["/home/mona"] }, CONTEXT)).toThrow(/state directory/);
+		expect(() => vmSpec({ ...launch, reads: ["/home/mona"] }, CONTEXT)).toThrow(/holds/);
 	});
 
 	test("a checkout where the guest clones repositories, or keeps its agent, is refused", () => {
@@ -319,52 +145,6 @@ describe("what a launch's microVM is given", () => {
 		expect(() => vmSpec({ ...launch, reads: ["/run/user/1000/repo"] }, CONTEXT)).toThrow(
 			/its own files/,
 		);
-	});
-
-	test("the guest's only way out is the proxy, at its gateway", () => {
-		let spec = vmSpec(launch, CONTEXT);
-		let words = nvxArguments(spec, ARTIFACTS, "kvm", "/env.json");
-		expect(words.filter(word => /^--(net|network|host-loopback)/.test(word))).toEqual([
-			"--net=10.0.0.2/24",
-			"--network-profile=portable",
-			"--network-egress=deny",
-			"--host-loopback=deny",
-			"--network-proxy=10.0.0.1:41234",
-		]);
-		for (let name of ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy"]) {
-			expect(spec.environment[name]).toBe("http://10.0.0.1:41234");
-		}
-		expect(spec.environment.NODE_USE_ENV_PROXY).toBe("1");
-	});
-
-	test("every guest it builds is denied egress and the host's loopback, whatever it boots or runs on, so none reaches the cloud's metadata service but through the proxy", () => {
-		let built = vmSpec(launch, CONTEXT);
-		let { image: _, ...unimaged } = built;
-		let variants: VmSpec[] = [
-			built,
-			unimaged,
-			vmSpec(launch, { ...CONTEXT, size: { memoryMib: 8192, processors: 4 } }),
-			{ ...built, disk: `${BASE}/scratch/run.img` },
-		];
-		for (let spec of variants) {
-			for (let hypervisor of ["kvm", "mshv"] as const) {
-				let words = nvxArguments(spec, ARTIFACTS, hypervisor, "/env.json");
-				let network = words.filter(word =>
-					/^--(network-egress|network-ingress|host-loopback|network-proxy)/.test(word)
-				);
-				expect(network, hypervisor).toEqual([
-					"--network-egress=deny",
-					"--host-loopback=deny",
-					`--network-proxy=10.0.0.1:${spec.proxyPort}`,
-				]);
-			}
-		}
-	});
-
-	test("the guest reaches its own loopback without the proxy, which is on the host's", () => {
-		let spec = vmSpec(launch, CONTEXT);
-		expect(spec.environment.NO_PROXY).toBe("localhost,127.0.0.1,::1,[::1]");
-		expect(spec.environment.no_proxy).toBe("localhost,127.0.0.1,::1,[::1]");
 	});
 
 	test("a URL on the host's loopback its proxy allows is named as the guest reaches it, and no other", () => {
@@ -430,91 +210,23 @@ describe("what a launch's microVM is given", () => {
 		}
 	});
 
-	test("a guest boots with the memory and vCPUs it was sized with, and NVX is asked for more than one vCPU only", () => {
-		let sized = vmSpec(launch, { ...CONTEXT, size: { memoryMib: 8192, processors: 4 } });
-		let words = nvxArguments(sized, ARTIFACTS, "kvm", "/env.json");
-		expect(words).toContain("--memory-mib=8192");
-		expect(words).toContain("--processors=4");
-		let one = nvxArguments(vmSpec(launch, CONTEXT), ARTIFACTS, "kvm", "/env.json");
-		expect(one).toContain("--memory-mib=16384");
-		expect(one.some(word => word.startsWith("--processors"))).toBe(false);
-	});
-
-	test("a proxy setting of the launch's own can't send the guest elsewhere", () => {
+	test("a proxy setting of the launch's own never reaches its sandbox, whose way out is its own", () => {
 		let spec = vmSpec({
 			...launch,
 			env: { HTTPS_PROXY: "http://evil.example:8080", NO_PROXY: "*", no_proxy: "*" },
 		}, CONTEXT);
-		expect(spec.environment.HTTPS_PROXY).toBe("http://10.0.0.1:41234");
-		expect(spec.environment.NO_PROXY).toBe("localhost,127.0.0.1,::1,[::1]");
-		expect(spec.environment.no_proxy).toBe("localhost,127.0.0.1,::1,[::1]");
+		for (let name of ["HTTPS_PROXY", "NO_PROXY", "no_proxy"]) {
+			expect(spec.environment[name]).toBeUndefined();
+		}
 	});
 
-	test("the environment goes in its file and never on the command line", () => {
-		let secret = "chopin-planner-token-canary";
-		let spec = vmSpec({ ...launch, env: { CHOPIN_PLANNER_TOKEN: secret } }, CONTEXT);
-		expect(spec.environment.CHOPIN_PLANNER_TOKEN).toBe(secret);
-		let words = nvxArguments(spec, ARTIFACTS, "kvm", "/private/env.json");
-		expect(words.join(" ")).not.toContain(secret);
-		expect(words).toContain("--environment-file=/private/env.json");
-	});
-
-	test("the agent boots its image's layer as the connector's own user, its programs first on PATH", () => {
+	test("the agent finds its tools' programs first on PATH", () => {
 		let spec = vmSpec({ ...launch, repository: undefined, cwd: `${run}.agent` }, CONTEXT);
 		expect(spec.command).toEqual(["copilot", "--acp"]);
-		expect(spec.environment.PATH?.split(":")[0]).toBe("/opt/chopin/agent/bin");
-		expect(spec.environment.GIT_EXEC_PATH).toBe("/opt/chopin/agent/sys/usr/lib/git-core");
+		expect(spec.environment.PATH?.split(":")[0]).toBe(`${BASE}/mxc/tools/k1/bin`);
+		expect(spec.environment.TOOLS_SETTING).toBe("1");
 		expect(spec.environment.HOME).toBe(`${run}.agent`);
-		let words = nvxArguments(spec, ARTIFACTS, "kvm", "/env.json");
-		expect(words).toContain(`--layer=distro,${IMAGE.layer.path},${IMAGE.layer.uuid}`);
-		expect(words).toContain("--workload-user=1000:1000");
-		expect(words.slice(words.indexOf("--entrypoint=/bin/sh"))).toEqual([
-			"--entrypoint=/bin/sh",
-			"--arg=-c",
-			`--arg=${LAUNCHER}`,
-			"--arg=chopin-launch",
-			"--arg=copilot",
-			"--arg=--acp",
-			"--timeout=31536000",
-			"--exec-timeout-ms=0",
-		]);
 	});
-
-	test("an image's build boots the release's layer as its own nobody, on a disk of its own", () => {
-		let words = nvxArguments(
-			{
-				shares: [{ host: `${BASE}/images/x/out`, guest: "/out", mode: "rw" }],
-				proxyPort: 41234,
-				environment: {},
-				command: ["/bin/sh", "/in/build.sh"],
-				cwd: "/tmp",
-				memoryMib: 4096,
-				disk: `${BASE}/images/x/root.disk`,
-				processors: 1,
-				hostname: "chopin-image",
-			},
-			ARTIFACTS,
-			"kvm",
-			"/env.json",
-		);
-		expect(words).toContain(`--layer=distro,${ARTIFACTS.layer.path},${ARTIFACTS.layer.uuid}`);
-		expect(words.filter(word => word.startsWith("--upper") || word.startsWith("--scratch")))
-			.toEqual(["--upper=scratch", `--scratch=${BASE}/images/x/root.disk`]);
-		expect(words.some(word => word.startsWith("--workload-user"))).toBe(false);
-		expect(words).toContain(`--arg=${OPEN_LAUNCHER}`);
-	});
-
-	test.skipIf(process.platform === "win32")(
-		"the guest says its workload starts before anything of the workload's own",
-		() => {
-			for (let launcher of [LAUNCHER, OPEN_LAUNCHER]) {
-				let { stdout } = spawnSync("/bin/sh", ["-c", launcher, "chopin-launch", "echo", "hi"], {
-					encoding: "utf8",
-				});
-				expect(stdout).toBe(`${STARTED_LINE}\nhi\n`);
-			}
-		},
-	);
 
 	test("git in the guest takes the shares, which the connector's user owns", () => {
 		let spec = vmSpec({
@@ -540,7 +252,6 @@ describe.skipIf(process.platform === "win32")("a base dir reached through a link
 	let disk = join(scratch, "disk", "home", ".local");
 	let home = join(scratch, "home", "mona");
 	mkdirSync(join(disk, "state", "chopin", "connector"), { recursive: true });
-	mkdirSync(join(disk, "share", "pnpm"), { recursive: true });
 	mkdirSync(home, { recursive: true });
 	symlinkSync(disk, join(home, ".local"));
 	let linked = join(home, ".local");
@@ -562,22 +273,14 @@ describe.skipIf(process.platform === "win32")("a base dir reached through a link
 				...githubPaths(join(tokens, "github"), join(tokens, "gh"), "octo-org/app"),
 				CHOPIN_PLANNER_TOKEN_FILE: join(tokens, "planner"),
 				CHOPIN_MCP_TOKEN_FILE: join(tokens, "mcp"),
-				PNPM_HOME: join(linked, "share", "pnpm"),
 			},
 			own: [tokens, agent],
 			agentHome: agent,
 			repository: { source, path: "/work/app", dissociate: true },
-		}, {
-			base,
-			image: IMAGE,
-			proxyPort: 41234,
-			writable: [join(linked, "share", "pnpm")],
-			size: { memoryMib: 16384, processors: 1 },
-		});
+		}, { base, image: IMAGE });
 		let at = join(real, "planners", "octo-org", "app", "doc-1");
 		expect(spec.shares.map(share => [share.host, share.guest, share.mode])).toEqual([
 			[`${at}.agent`, `${at}.agent`, "rw"],
-			[join(disk, "share", "pnpm"), join(disk, "share", "pnpm"), "rw"],
 			[`${at}.tokens`, `${at}.tokens`, "ro"],
 			[source, source, "ro"],
 		]);
@@ -593,7 +296,6 @@ describe.skipIf(process.platform === "win32")("a base dir reached through a link
 			GH_CONFIG_DIR: `${at}.tokens/gh`,
 			CHOPIN_PLANNER_TOKEN_FILE: `${at}.tokens/planner`,
 			CHOPIN_MCP_TOKEN_FILE: `${at}.tokens/mcp`,
-			PNPM_HOME: join(disk, "share", "pnpm"),
 			CHOPIN_GUEST_SOURCE: source,
 		});
 		expect(spec.command.slice(3)).toEqual([
@@ -608,16 +310,11 @@ describe.skipIf(process.platform === "win32")("a base dir reached through a link
 	});
 
 	test("a working directory named through the link is where the guest has it", () => {
-		let check = join(base, "nvx", "check");
+		let check = join(base, "check");
 		mkdirSync(check, { recursive: true });
-		let spec = vmSpec({ command: ["atomic-acp"], cwd: check, env: {} }, {
-			base,
-			image: IMAGE,
-			proxyPort: 41234,
-			size: { memoryMib: 16384, processors: 1 },
-		});
-		expect(spec.shares.map(share => share.host)).toEqual([join(real, "nvx", "check")]);
-		expect(spec.cwd).toBe(join(real, "nvx", "check"));
+		let spec = vmSpec({ command: ["atomic-acp"], cwd: check, env: {} }, { base, image: IMAGE });
+		expect(spec.shares.map(share => share.host)).toEqual([join(real, "check")]);
+		expect(spec.cwd).toBe(join(real, "check"));
 	});
 });
 

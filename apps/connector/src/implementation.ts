@@ -77,16 +77,16 @@ export async function relay(
 }
 
 /**
- * Where a run's agent works: its own repository, which its microVM cloned as it started, and where
- * it may add worktrees. Everything in the microVM is gone when the run ends.
+ * Where a run's agent works: its own repository, which its sandbox cloned as it started, and where
+ * it may add worktrees. Everything in the sandbox is gone when the run ends.
  */
 export type RunWorktrees = { root: string; extras: string };
 
 function worktreeLines({ root, extras }: RunWorktrees) {
 	return [
-		`Your repository is ${root}, a clone of its own in this machine's microVM.`,
+		`Your repository is ${root}, a clone of its own in this machine's sandbox.`,
 		`For extra worktrees, as for concurrent PRs, add them with \`git worktree add\` inside ${extras}.`,
-		"Everything in the microVM, uncommitted changes included, is gone when this run ends, so push"
+		"Everything in the sandbox, uncommitted changes included, is gone when this run ends, so push"
 		+ " what you keep.",
 	];
 }
@@ -137,29 +137,6 @@ export function implementationPrompt(worktrees: RunWorktrees) {
 		"If a new human decision is needed, block the affected task with its question and stop that work.",
 		"If scope or dependencies must change, request_revision and stop.",
 		"Verify each task's acceptance criteria and graph-wide integration. Never invent verification evidence.",
-		"If your agent cannot delegate to sub-agents, report a task blocker explaining that limitation and stop.",
-	].join("\n");
-}
-
-/** A living document's first build: its run ends at the last complete_task, with no verification. */
-export function liveImplementationPrompt(worktrees: RunWorktrees) {
-	return [
-		"Read the human-approved graph and document with read_implementation from Chopin's MCP server.",
-		"You are the orchestrator. You MUST use sub-agents for independent dependency-ready tasks.",
-		"Give each sub-agent explicit file ownership and tell it other agents are working in the repository.",
-		...worktreeLines(worktrees),
-		"Integrate prerequisite changes before dependent work.",
-		"Own all MCP reporting: start_task, block_task, report_pr and complete_task.",
-		"The connector already claimed this exact graph. Never claim another run or change the approved plan.",
-		"Open small reviewable draft pull requests (`gh pr create --draft`), linking the document URL",
-		"and its #task-ID anchors. Never merge PRs.",
-		...openDecisionLines("read_implementation"),
-		...requestedByLines("read_implementation"),
-		"If a task needs no code change, open no pull request: call complete_task with noChange, giving",
-		"the reason and Markdown evidence of what you checked. Its dependents build on the same base.",
-		"If a new human decision is needed, block the affected task with its question and stop that work.",
-		"Verify each task's acceptance criteria before completing it. Never invent verification evidence.",
-		"This is a living document: the run ends at the last complete_task. Stop there.",
 		"If your agent cannot delegate to sub-agents, report a task blocker explaining that limitation and stop.",
 	].join("\n");
 }

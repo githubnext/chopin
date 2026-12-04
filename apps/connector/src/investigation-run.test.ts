@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConnectorError } from "./mcp";
 import { createOutput } from "./output";
-import { checkouts } from "./checkouts";
+import { localCheckouts } from "./testing/local-checkouts";
+import { RUN_AI } from "./testing/run-ai";
 import { runWork } from "./run";
 import { testGitHubToken } from "./testing/github-grant";
 import { git, prepareWorkspace } from "./workspace";
@@ -61,7 +62,7 @@ test("an authorized retry starts despite an older receipt and reports why its ag
 			},
 			{
 				sandbox: HOST_SANDBOX,
-				checkouts: checkouts({ directory, registered: { "org/repo": root } }),
+				checkouts: localCheckouts({ "org/repo": root }),
 				directory,
 				command: [
 					process.execPath,
@@ -72,15 +73,20 @@ test("an authorized retry starts despite an older receipt and reports why its ag
 				signal: new AbortController().signal,
 				output,
 				github: request => testGitHubToken(request.folder),
+				ai: RUN_AI,
 			},
 		);
 		let reported = calls.find(([name]) => name === "fail_experiment")?.[1];
 		expect(reported).toMatchObject({ id, generation: 2 });
-		// The agent's own words stay on this machine: Chopin keeps only sentences it writes.
+		// The agent's own words stay out of Chopin, this terminal and the machine's log: only
+		// sentences Chopin's people read.
 		expect(reported?.error).toBe(
 			"The local agent finished without submitting an investigation result.",
 		);
-		expect(terminal).toContain("The Chopin MCP tools are unavailable in this session.");
+		expect(terminal).toContain(
+			"The local agent finished without submitting an investigation result.",
+		);
+		expect(terminal).not.toContain("The Chopin MCP tools are unavailable in this session.");
 		expect(terminal).not.toContain("missing-result: missing-result");
 	} finally {
 		await rm(root, { recursive: true, force: true });
@@ -134,7 +140,7 @@ test("an investigation that fails on this machine tells Chopin a sentence of its
 			},
 			{
 				sandbox: HOST_SANDBOX,
-				checkouts: checkouts({ directory, registered: { "org/repo": root } }),
+				checkouts: localCheckouts({ "org/repo": root }),
 				directory,
 				command: [
 					process.execPath,
@@ -145,6 +151,7 @@ test("an investigation that fails on this machine tells Chopin a sentence of its
 				signal: new AbortController().signal,
 				output,
 				github: request => testGitHubToken(request.folder),
+				ai: RUN_AI,
 			},
 		);
 		let reported = calls.find(([name]) => name === "fail_experiment")?.[1];
@@ -205,7 +212,7 @@ test("an investigation whose agent runs past its limit says so in Chopin and the
 			},
 			{
 				sandbox: HOST_SANDBOX,
-				checkouts: checkouts({ directory, registered: { "org/repo": root } }),
+				checkouts: localCheckouts({ "org/repo": root }),
 				directory,
 				command: [
 					process.execPath,
@@ -216,6 +223,7 @@ test("an investigation whose agent runs past its limit says so in Chopin and the
 				signal: new AbortController().signal,
 				output,
 				github: request => testGitHubToken(request.folder),
+				ai: RUN_AI,
 				investigationLimitMs: 300,
 			},
 		);

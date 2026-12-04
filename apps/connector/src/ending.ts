@@ -14,11 +14,3 @@ export function endingOf(answer: unknown): BuildEnding | undefined {
 	if (!ending || typeof ending !== "object" || typeof ending.kind !== "string") return;
 	return ending;
 }
-
-/** A blocked build's reason, naming its task when Chopin did. */
-export function blockedText(ending: { task?: string; reason: string }): string {
-	return `${ending.task ? `“${ending.task}” is blocked: ` : ""}${ending.reason}`.replace(
-		/[.\s]+$/,
-		"",
-	);
-}

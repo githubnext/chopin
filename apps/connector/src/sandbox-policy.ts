@@ -1,13 +1,9 @@
 import { isIP, isIPv6 } from "node:net";
 
-/** What the owner chose for the sandbox, saved with the rest of `chopin connect`'s settings. */
+/** What the operator chose for the sandbox, saved with the rest of `chopin connect`'s settings. */
 export type SandboxSettings = {
 	/** Hosts agents may reach beyond the built-in list (`host`, `*.host` or `host:port`). */
 	hosts?: string[];
-	/** Directories agents may write beyond their worktree and own state, shared with each microVM. */
-	writable?: string[];
-	/** Files and folders inside what a microVM is given that no agent may read or write. */
-	hidden?: string[];
 };
 
 /**
@@ -143,8 +139,6 @@ export const HOST_GROUPS = {
 	nix: ["cache.nixos.org", "channels.nixos.org"],
 } as const satisfies Record<string, readonly string[]>;
 
-export type HostGroup = keyof typeof HOST_GROUPS;
-
 /** The built-in hosts, every group's together. */
 export const BUILT_IN_HOST_LIST: readonly string[] = [
 	...new Set(Object.values(HOST_GROUPS).flat()),
@@ -205,7 +199,7 @@ export function matchingEntries(
 }
 
 /**
- * The name a microVM reaches the host's own loopback by, as a container reaches its host by
+ * The name a sandbox reaches the host's own loopback by, as a container reaches its host by
  * `host.docker.internal`: its image's `/etc/hosts` gives it the gateway's address, and the proxy
  * takes it to the host's loopback on a port a loopback entry of its list allows (see `loopbackEntry`),
  * and refuses every other.
@@ -231,8 +225,8 @@ export function hostAddress(host: string): string | undefined {
 /**
  * Whether `host`, written in any form `hostAddress` reads, is the loopback of the machine it is said
  * on: `localhost` or a name under it, an address of 127.0.0.0/8 or `::1`, one of them mapped into
- * IPv6, or the unspecified address (`0.0.0.0`, `::`), which connects there too. In a microVM, that
- * is the guest's own.
+ * IPv6, or the unspecified address (`0.0.0.0`, `::`), which connects there too. In a sandbox, that
+ * is its own.
  */
 export function loopbackName(host: string) {
 	let address = hostAddress(host);
@@ -273,11 +267,6 @@ export function loopbackTarget(entry: string) {
 	return host === undefined || host === HOST_NAME ? "127.0.0.1" : host;
 }
 
-/** The host an entry names, without its port or an IPv6 address's brackets. */
-export function entryHost(entry: string) {
-	return parseEntry(entry)?.host;
-}
-
 /** The first entry of `hosts` that allows a connection to `host` on `port`, if one does. */
 export function matchingEntry(
 	hosts: readonly string[],
@@ -288,8 +277,8 @@ export function matchingEntry(
 }
 
 /**
- * An entry the owner may add: `host`, `*.host` or `host:port`, with no scheme or path, and naming no
- * loopback in any form (see `loopbackName`), which in a microVM is its own: the host's loopback is
+ * An entry the operator may add: `host`, `*.host` or `host:port`, with no scheme or path, and naming
+ * no loopback in any form (see `loopbackName`), which in a sandbox is its own: the host's loopback is
  * {@link HOST_NAME}, as `host.chopin.internal:<port>`.
  */
 export function validHostEntry(entry: string) {
@@ -329,6 +318,3 @@ export function allowedEntry(entry: string): string | undefined {
 	}
 	return validAllowedEntry(entry) ? entry : undefined;
 }
-
-/** Where the connector keeps the clones it made, in its state directory. */
-export const CLONES = "repos";

@@ -3,11 +3,11 @@ import { open, readFile, rm } from "node:fs/promises";
 import { later } from "./background";
 
 /**
- * Every download chopin makes from the internet goes through here: Node and the pinned Ubuntu
- * packages an image is built from, NVX and MXC as they are installed, and chopin's own releases as
- * it updates. Each is bounded: a server that takes the request and never answers, or stops partway
- * through the file, is given up on, saying which, rather than waited on for good. Nothing else in
- * chopin's source calls `fetch` but its requests to Chopin's and GitHub's APIs (download.test.ts).
+ * Every download chopin makes from the internet goes through here: the pinned Node.js and git its
+ * agents' tools are built from, and MXC as it is installed. Each is bounded: a server that takes the
+ * request and never answers, or stops partway through the file, is given up on, saying which,
+ * rather than waited on for good. Nothing else in chopin's source calls `fetch` but its requests to
+ * Chopin's and GitHub's APIs (download.test.ts).
  */
 
 /**
@@ -22,10 +22,6 @@ export type DownloadOptions = {
 	limits?: { answerMs: number; idleMs: number };
 	/** Hears how many bytes have come so far. */
 	progress?: (bytes: number) => void;
-	/** Request headers, as chopin's own update says its version in its user agent. */
-	headers?: Record<string, string>;
-	/** Follows a redirect only to an https: URL, and at most 10 of them, as an update does. */
-	httpsOnly?: boolean;
 };
 
 /** Fetches a URL into a file: `fetchTo`, or a test's stand-in. */
@@ -40,27 +36,6 @@ function seconds(ms: number) {
 
 function words(error: unknown) {
 	return error instanceof Error ? error.message : String(error);
-}
-
-/** The answer to `url`, following redirects (only to https, where `httpsOnly` says so). */
-async function answer(url: string, options: DownloadOptions, signal: AbortSignal) {
-	let init = { signal, ...options.headers ? { headers: options.headers } : {} };
-	if (!options.httpsOnly) return await fetch(url, { ...init, redirect: "follow" });
-	let current = url;
-	for (let hop = 0; hop < 10; hop++) {
-		let response = await fetch(current, { ...init, redirect: "manual" });
-		let location = response.headers.get("location");
-		if (response.status < 300 || response.status >= 400 || !location) return response;
-		await response.body?.cancel().catch(() => {});
-		let next = new URL(location, current).href;
-		if (!next.startsWith("https://")) {
-			throw new DownloadFailed(
-				`${url} was redirected to ${next}, which is not HTTPS. Refusing to use it.`,
-			);
-		}
-		current = next;
-	}
-	throw new DownloadFailed(`${url} redirected too many times.`);
 }
 
 /**
@@ -92,7 +67,7 @@ async function bounded<T>(
 		deadline(limits.answerMs, `no answer within ${seconds(limits.answerMs)}`);
 		let response: Response;
 		try {
-			response = await answer(url, options, abort.signal);
+			response = await fetch(url, { signal: abort.signal, redirect: "follow" });
 		} catch (error) {
 			throw failed(error);
 		}
@@ -148,18 +123,6 @@ export async function fetchTo(url: string, path: string, options: DownloadOption
 		await rm(path, { force: true });
 		throw error;
 	}
-}
-
-/** `url`'s whole answer, bounded the same way: what is read rather than kept, as a release list. */
-export async function fetchBytes(
-	url: string,
-	options: DownloadOptions = {},
-): Promise<Uint8Array<ArrayBuffer>> {
-	return await bounded(url, options, async parts => {
-		let kept: Uint8Array[] = [];
-		for await (let part of parts) kept.push(part);
-		return new Uint8Array(Buffer.concat(kept));
-	});
 }
 
 /** How many times a pinned file's sources are tried, and how much longer it waits before each. */

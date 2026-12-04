@@ -21,7 +21,6 @@ export function recordingHost(
 		platform: options.platform ?? "linux",
 		home,
 		user: "ada",
-		uid: 501,
 		lingerDirectory: join(home, "linger"),
 		env: options.env ?? { PATH: "/usr/bin:/bin" },
 		async run(command, args) {

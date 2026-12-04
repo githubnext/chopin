@@ -5,7 +5,7 @@ import { mkdir, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { holdLock } from "./file-lock";
 import { downloadChecked, type Downloader } from "./download";
-import type { Unpacker } from "./nvx";
+import type { Unpacker } from "./launch-spec";
 import { processStart, type StartProbe } from "./workspace";
 
 /**

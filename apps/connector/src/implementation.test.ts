@@ -1,12 +1,11 @@
 import { expect, test } from "bun:test";
 
-import { implementationPrompt, liveImplementationPrompt, rebuildPrompt } from "./implementation";
+import { implementationPrompt, rebuildPrompt } from "./implementation";
 
 let worktrees = { root: "/work/run", extras: "/work/run-worktrees" };
 
 test.each([
 	["a build", implementationPrompt, "read_implementation"],
-	["a living document's first build", liveImplementationPrompt, "read_implementation"],
 	["a rebuild", rebuildPrompt, "read_rebuild"],
 ])("%s builds on best judgment while decisions are open and lists them in pull requests", (
 	_name,
@@ -22,7 +21,6 @@ test.each([
 
 test.each([
 	["a build", implementationPrompt, "read_implementation"],
-	["a living document's first build", liveImplementationPrompt, "read_implementation"],
 	["a rebuild", rebuildPrompt, "read_rebuild"],
 ])("%s asked for by a teammate says so in every pull request it opens", (_name, prompt, read) => {
 	let text = prompt(worktrees);
@@ -34,12 +32,11 @@ test.each([
 
 test.each([
 	["a build", implementationPrompt],
-	["a living document's first build", liveImplementationPrompt],
 	["a rebuild", rebuildPrompt],
-])("%s is told its repository is its microVM's own, and to push what it keeps", (_name, prompt) => {
+])("%s is told its repository is its sandbox's own, and to push what it keeps", (_name, prompt) => {
 	let text = prompt(worktrees);
 	expect(text).toContain(
-		"Your repository is /work/run, a clone of its own in this machine's microVM.",
+		"Your repository is /work/run, a clone of its own in this machine's sandbox.",
 	);
 	expect(text).toContain("add them with `git worktree add` inside /work/run-worktrees");
 	expect(text).toContain("gone when this run ends, so push what you keep");

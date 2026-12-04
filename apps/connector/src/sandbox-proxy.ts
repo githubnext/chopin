@@ -2,7 +2,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { connect, createServer, isIP, type Server, type Socket } from "node:net";
 import ipaddr from "ipaddr.js";
-import { GATEWAY, GUEST_NO_PROXY } from "./nvx";
+import { GUEST_NO_PROXY } from "./launch-spec";
 import {
 	HOST_NAME,
 	loopbackEntry,
@@ -15,7 +15,7 @@ import { background, later } from "./background";
 
 /** The proxy a sandbox's only way out goes through. */
 export type Proxy = {
-	/** The proxy's loopback URL on the host, which a microVM reaches at its gateway. */
+	/** The proxy's loopback URL on the host, which a sandbox's own network relays to. */
 	url: string;
 	port: number;
 	close(): Promise<void>;
@@ -131,7 +131,7 @@ const AWS_METADATA = ipaddr.parseCIDR("fd00:ec2::/32");
  * identity and settings: a link-local address (169.254.0.0/16, fe80::/10, where Azure's, AWS's and
  * Google's instance metadata services are), AWS's IPv6 one (fd00:ec2::/32), or Azure's host service,
  * WireServer (168.63.129.16), in any form `parsedAddress` reads. What is no address counts as one. A
- * microVM never reaches one, whoever listed it.
+ * sandbox never reaches one, whoever listed it.
  */
 export function metadataAddress(address: string): boolean {
 	let parsed = parsedAddress(address);
@@ -163,12 +163,11 @@ function forbiddenDestination(remote: string | undefined, entries: readonly stri
 }
 
 /**
- * Where the proxy takes a request for `host` on `port`, by `hosts`: refused, for the microVM's own
+ * Where the proxy takes a request for `host` on `port`, by `hosts`: refused, for the sandbox's own
  * loopback in any form (see `loopbackName`), which is never the host's, or for a destination no
  * entry allows; else the name or address it connects to, and the entries that allow it. The host's
- * loopback is reached as `HOST_NAME`, or as the gateway's address unless the owner listed a host of
- * their network by it, on a port a loopback entry allows there, and only so; any other name is the
- * one the request gave.
+ * loopback is reached as `HOST_NAME`, on a port a loopback entry allows there, and only so; any
+ * other name is the one the request gave.
  */
 export function proxyRoute(
 	hosts: readonly string[],
@@ -178,7 +177,7 @@ export function proxyRoute(
 	let name = host.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
 	if (loopbackName(host) || loopbackName(name)) return { refused: "own loopback" };
 	let entries = matchingEntries(hosts, host, port);
-	if (name === HOST_NAME || name === GATEWAY && !entries.length) {
+	if (name === HOST_NAME) {
 		let entry = loopbackEntry(hosts, port);
 		return entry ? { target: loopbackTarget(entry), entries: [entry] } : { refused: "not listed" };
 	}
@@ -196,10 +195,10 @@ async function resolveAll(host: string) {
  * private address; Chopin's own origin and the hosts the owner added are not, as they may be on a
  * private network (see `ownerEntry`).
  *
- * Its clients are microVMs, whose loopback is their own: a request for `localhost`, `127.0.0.1`, `::1`
- * or any other form of them is refused, never taken to the host's. The host's loopback is reached
- * as `HOST_NAME` (or the gateway's address), on a port a loopback entry of `hosts` allows there, and
- * on no other (see `proxyRoute`).
+ * Its clients are sandboxes, whose loopback is their own: a request for `localhost`, `127.0.0.1`,
+ * `::1` or any other form of them is refused, never taken to the host's. The host's loopback is
+ * reached as `HOST_NAME`, on a port a loopback entry of `hosts` allows there, and on no other (see
+ * `proxyRoute`).
  */
 export async function startProxy(options: ProxyOptions): Promise<Proxy> {
 	let resolve = options.resolve ?? resolveAll;
@@ -233,7 +232,7 @@ export async function startProxy(options: ProxyOptions): Promise<Proxy> {
 					host,
 					port,
 					route.refused,
-					`is the microVM's own loopback, which it reaches without this proxy (NO_PROXY=${GUEST_NO_PROXY}), and never this machine's`,
+					`is the sandbox's own loopback, which it reaches without this proxy (NO_PROXY=${GUEST_NO_PROXY}), and never this machine's`,
 				);
 			} else refuse(client, host, port, route.refused);
 			return undefined;
