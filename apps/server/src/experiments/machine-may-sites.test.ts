@@ -1,0 +1,231 @@
+import { expect, test } from "bun:test";
+import { readdirSync, readFileSync } from "node:fs";
+import { join, relative } from "node:path";
+
+import { machineSites, unexcused } from "../testing/machine-may-sites";
+import { CREDENTIAL_PURPOSES } from "./machine-may";
+
+import type { CredentialPurpose } from "./machine-may";
+
+const ROOT = join(import.meta.dir, "..");
+
+/**
+ * Each credential a machine is handed or honoured with, by the calls that mint or verify it, as
+ * `receiver.method` (the last name of each).
+ */
+const CREDENTIAL_CALLS: Record<CredentialPurpose, readonly string[]> = {
+	"planner-credential": ["plannerCredentials.put", "plannerCredentials.find"],
+	"planner-link": ["planners.redeem", "planners.current"],
+	"github-token": ["app.token"],
+	"mcp-token": ["tokens.mint", "tokens.read"],
+	"ai-launch": ["aiPlaceholders.put", "aiPlaceholders.find", "aiPlaceholders.findLaunch"],
+	"repository-login": ["server.ensureLogin"],
+};
+
+/** Where a read or a call needn't pass `machineMay`, each with why. */
+const EXCUSED = new Map([
+	[
+		"ai/routes.ts, githubSignIn(): machine.revokedAt",
+		"the person's own GitHub token from their own machine's authorization, which Chopin uses itself "
+		+ "and never hands to a machine; a pool machine has no owner, so none",
+	],
+	[
+		"ai/credentials.ts, AiCredentials.endHeld(): this.#storage.aiPlaceholders.findLaunch",
+		"ends a launch, which hands nothing out",
+	],
+	[
+		"auth/machines.ts, Machines.issueToken(): found.revokedAt",
+		"the machine's own token, which says who is asking, not what it may hold",
+	],
+	[
+		"auth/machines.ts, Machines.#promote(): machine.revokedAt",
+		"the machine's own token, which says who is asking, not what it may hold",
+	],
+	[
+		"auth/machines.ts, Machines.#live(): machine.revokedAt",
+		"the machine's own token, which says who is asking, not what it may hold",
+	],
+	[
+		"auth/machines.ts, Machines.#revoked(): found.revokedAt",
+		"tells a revocation that took place, which hands nothing out",
+	],
+	[
+		"auth/machines.ts, Machines.#store(): stored.revokedAt",
+		"keeps a person's machine's own GitHub authorization, which a pool machine never has",
+	],
+	[
+		"chat/sender-access.ts, senderWrites(): app.token",
+		"a read Chopin makes itself, of whether a message's sender may still write; it reaches no machine",
+	],
+	[
+		"experiments/launch-reader.ts, repositoryReader(): app.token",
+		"a read Chopin makes itself, of the repository a launch is in; it reaches no machine",
+	],
+	[
+		"experiments/routes.ts, readPoolRunners(): machine.spentAt",
+		"reads the pool's runners from storage, which hands nothing out",
+	],
+	[
+		"experiments/routes.ts, leasedRunner(): machine.revokedAt",
+		"what a pool machine is leased as, which hands nothing out",
+	],
+	[
+		"experiments/routes.ts, leasedRunner(): machine.spentAt",
+		"what a pool machine is leased as, which hands nothing out",
+	],
+	[
+		"experiments/routes.ts, pairedMachine(): machine.revokedAt",
+		"finds the Planners an earlier process left, so their copies end before they move; a revoked "
+		+ "machine's credentials ended with it",
+	],
+	[
+		"experiments/routes.ts, pooled(): older.revokedAt",
+		"pairs a pool machine anew in place of an older one of its name, which hands nothing out",
+	],
+	[
+		"experiments/routes.ts, plannerCredential(): auth.storage.plannerCredentials.find",
+		"the stored credential an MCP token or a repository login is asked with; each of those passes "
+		+ "machineMay itself",
+	],
+	[
+		'experiments/routes.ts, route("POST", "/api/connector/machine/revoke"): machine.revokedAt',
+		"answers a machine revoking itself, which hands nothing out",
+	],
+	[
+		"experiments/routes.ts, poolCounts(): machine.spentAt",
+		"counts the pool's machines for the operator, which hands nothing out",
+	],
+	[
+		'experiments/routes.ts, route("POST", "/api/pool/machines/:id/retire"): machine.revokedAt',
+		"retires a pool machine for the scaler, which hands nothing out",
+	],
+	[
+		'experiments/routes.ts, route("GET", "/api/pool/demand"): machine.spentAt',
+		"tells the scaler what the pool needs, which hands nothing out",
+	],
+	[
+		"experiments/routes.ts, runnerStatus(): machine.spentAt",
+		"says how far a document's runner is, which hands nothing out",
+	],
+	[
+		"harness/remote/endpoint.ts, admitAgent(): planners?.redeem",
+		"MachinePlanners.redeem passes machineMay itself, through current (the scan finds its "
+		+ "plannerCredentials.find gated)",
+	],
+	[
+		"harness/remote/endpoint.ts, revalidate(): machine.planners.current",
+		"MachinePlanners.current passes machineMay itself (the scan finds redeem gated through it)",
+	],
+	[
+		"machine-store/service.ts, MachineStores.#paired(): machine.revokedAt",
+		"the machine's own database, which only a person's machine has: the connector routes answer a "
+		+ "pool machine the server alone",
+	],
+	[
+		"main.ts, plannerAiReady(): machine.revokedAt",
+		"asks GitHub ahead about a person's machine's owner, which hands nothing out; a pool machine "
+		+ "has no owner",
+	],
+]);
+
+/**
+ * The server's own TypeScript: not its tests, nor what they stand in with (`testing/`), nor
+ * storage, which keeps a machine's fields and decides nothing about what it holds, nor the gate.
+ */
+function serverSources(folder = ROOT): Array<{ file: string; text: string }> {
+	return readdirSync(folder, { withFileTypes: true }).flatMap(entry => {
+		let path = join(folder, entry.name);
+		if (entry.isDirectory()) {
+			return folder === ROOT && ["testing", "storage"].includes(entry.name)
+				? []
+				: serverSources(path);
+		}
+		let file = relative(ROOT, path);
+		return file.endsWith(".ts") && !/\.test(-fixtures)?\.ts$/.test(file)
+				&& file !== "experiments/machine-may.ts"
+			? [{ file, text: readFileSync(path, "utf8") }]
+			: [];
+	});
+}
+
+const CALLS = new Map(
+	Object.entries(CREDENTIAL_CALLS).flatMap(([purpose, calls]) =>
+		calls.map(call => [call, purpose] as const)
+	),
+);
+
+test("names the calls of every purpose machineMay is asked for", () => {
+	expect(Object.keys(CREDENTIAL_CALLS).sort()).toEqual([...CREDENTIAL_PURPOSES].sort());
+	for (let calls of Object.values(CREDENTIAL_CALLS)) expect(calls.length).toBeGreaterThan(0);
+});
+
+test("every read of a machine's revocation or spending, and every call minting or verifying a credential it holds, passes machineMay, but where an exception says why", () => {
+	let sites = machineSites(serverSources(), CALLS);
+	// Each purpose's calls are found somewhere, so a renamed store can't leave the scan blind.
+	expect(new Set(sites.map(site => site.what))).toEqual(
+		new Set([...CREDENTIAL_PURPOSES, "revokedAt", "spentAt"]),
+	);
+	let found = unexcused(sites, EXCUSED);
+	expect(found.unexcused).toEqual([]);
+	expect(found.unused).toEqual([]);
+	expect(found.ambiguous).toEqual([]);
+});
+
+test("a site passes machineMay through its own function, or one of the same file that calls it, and an exception names it by file, function and words", () => {
+	let calls = new Map([["tokens.mint", "mcp-token"]]);
+	let check = (text: string, exceptions = new Map<string, string>()) =>
+		unexcused(machineSites([{ file: "a.ts", text }], calls), exceptions);
+	let clean = { unexcused: [], unused: [], ambiguous: [] };
+	expect(check(`
+		async function mint(sources) {
+			if (!await sources.machineMay("M", "mcp-token", "D")) throw new Error();
+			return sources.tokens.mint({});
+		}
+		class Store {
+			#machineMay = async () => true;
+			async issue() { await this.#allowed(); return this.tokens.mint({}); }
+			async #allowed() { return await this.#machineMay("M", "mcp-token", "D"); }
+		}
+		let gate = async () => machineMay("M", "mcp-token", "D");
+		let read = async (machine) => { await gate(); return [machine].map(m => m.revokedAt); };
+	`)).toEqual(clean);
+	expect(check(`
+		async function mint(sources) { return sources.tokens.mint({}); }
+		let ended = (machine) => !!machine?.spentAt;
+		route("POST", "/api/x", async request => { let { revokedAt } = request.machine; });
+		function later() { return machineMay("M", "mcp-token", "D"); }
+		function nested(machine) { let inner = () => machineMay("M"); return machine.revokedAt; }
+	`)).toEqual({
+		unexcused: [
+			"a.ts:2: sources.tokens.mint (mcp-token, in mint())",
+			"a.ts:3: machine?.spentAt (spentAt, in ended())",
+			'a.ts:4: revokedAt (revokedAt, in route("POST", "/api/x"))',
+			"a.ts:6: machine.revokedAt (revokedAt, in nested())",
+		],
+		unused: [],
+		ambiguous: [],
+	});
+	let excused = new Map([
+		["a.ts, mint(): sources.tokens.mint", "excused"],
+		["a.ts, mint(): machine.revokedAt", "names nothing"],
+		["a.ts, both(): m.spentAt", "names two"],
+	]);
+	expect(check(
+		`
+		async function mint(sources) { return sources.tokens.mint({}); }
+		function both(m) { return m.spentAt || m.spentAt; }
+		function fine(m) { machineMay(m); return m.revokedAt; }
+	`,
+		new Map([...excused, ["a.ts, fine(): m.revokedAt", "needs none"]]),
+	)).toEqual({
+		unexcused: ["a.ts:3: m.spentAt (spentAt, in both())", "a.ts:3: m.spentAt (spentAt, in both())"],
+		unused: ["a.ts, mint(): machine.revokedAt", "a.ts, fine(): m.revokedAt"],
+		ambiguous: ["a.ts, both(): m.spentAt (lines 3, 3)"],
+	});
+	// Moved to another function, it is no longer excused.
+	expect(check("function moved(sources) { return sources.tokens.mint({}); }", excused).unexcused)
+		.toEqual(["a.ts:1: sources.tokens.mint (mcp-token, in moved())"]);
+	// Writing the field is no read of it.
+	expect(check("function write(m) { m.revokedAt = new Date(); return { spentAt: 1 }; }"))
+		.toEqual(clean);
+});

@@ -4,8 +4,10 @@ import { decrypted, encrypted, imported } from "../auth/session";
 import { newStorePassword, repositoryLoginName, repositoryStoreName } from "./names";
 import { MachineStoreRefusal } from "./server";
 import { StorageError } from "../storage/errors";
+import { storedMachineMay } from "../experiments/machine-may";
 
 import type { RepositoryStoreLogin } from "@chopin/protocol/machine-store";
+import type { MachineMay } from "../experiments/machine-may";
 import type { RepositoryLoginSlot, StoredRepositoryLogin } from "../storage/model";
 import type { StorageAdapter } from "../storage/port";
 import type { MachineStoreServer } from "./server";
@@ -66,7 +68,19 @@ type Options = {
 	 * is starting answers, keeps it.
 	 */
 	live(record: StoredRepositoryLogin): Promise<boolean | undefined>;
+	/**
+	 * The one gate every credential a machine is handed, and every use of a live one, passes
+	 * (`MachineMay`): a login lasts only while its machine is not revoked, and one on a pool machine
+	 * only while the machine is its document's runner. Without it, storage alone decides
+	 * (`storedMachineMay`).
+	 */
+	machineMay?: MachineMay;
 };
+
+/** The document a slot's launch is of; none for a spare, which serves no document yet. */
+function slotDocument(slot: RepositoryLoginSlot): string | undefined {
+	return slot.kind === "spare" ? undefined : slot.documentId;
+}
 
 export function slotKey(machineId: string, slot: RepositoryLoginSlot): string {
 	if (slot.kind === "run") return `run:${slot.runId}`;
@@ -94,9 +108,11 @@ export class RepositoryStores {
 	readonly #queues = new Map<string, Promise<unknown>>();
 	readonly #provisioned = new Set<string>();
 	readonly #started: number;
+	readonly #machineMay: MachineMay;
 
 	constructor(options: Options) {
 		this.#options = options;
+		this.#machineMay = options.machineMay ?? storedMachineMay(options.storage.machines);
 		this.#started = options.clock().getTime();
 		this.#key = imported(new Uint8Array(hkdfSync("sha256", options.key, "", CONTEXT, 32)));
 	}
@@ -269,7 +285,10 @@ export class RepositoryStores {
 		if (record.state === "dropping") return true;
 		let machine = await this.#options.storage.machines.get(record.machineId);
 		// One that must be authorized again holds no launch's login meanwhile, as no other credential.
-		if (!machine || machine.revokedAt || machine.reauthorizeAt) return true;
+		if (!machine || machine.reauthorizeAt) return true;
+		if (!await this.#machineMay(machine, "repository-login", slotDocument(record.slot))) {
+			return true;
+		}
 		if (record.expiresAt.getTime() + STALE_LOGIN_MS <= now) return true;
 		return await this.#options.live(record) === false;
 	}
@@ -397,6 +416,9 @@ export class RepositoryStores {
 	}
 
 	async #login(record: StoredRepositoryLogin): Promise<RepositoryStoreLogin> {
+		if (!await this.#machineMay(record.machineId, "repository-login", slotDocument(record.slot))) {
+			throw new MachineStoreRefusal("Chopin no longer runs this launch on this machine");
+		}
 		let password = await this.#password(record);
 		let server = this.#options.server;
 		try {

@@ -7,6 +7,7 @@ import { MachineError } from "../auth/machines";
 
 import type { InstalledRepository } from "../github/client";
 import type { StoredMachine } from "../storage/model";
+import type { CredentialPurpose } from "./machine-may";
 
 const MACHINE = { id: "M_1", owner: { kind: "user", userId: "U_1" } } as StoredMachine;
 const NOW = new Date("2026-10-14T12:00:00Z");
@@ -223,6 +224,7 @@ describe("an App installation token for a launch on a machine", () => {
 					PEOPLE[id] ? { id: PEOPLE[id].nodeId, login: PEOPLE[id].login } : undefined,
 				log: (line: string) => logged.push(line),
 				clock: () => NOW,
+				machineMay: async () => true,
 			},
 		};
 	}
@@ -469,8 +471,13 @@ describe("an App installation token for a launch on a machine", () => {
 					}
 					: undefined,
 			planner: async () => ({ kind: "guest" as const, requester: "alice" }),
-			runner: async (machineId: string, documentId: string, userId: string) => {
-				asked.push(`${machineId} ${documentId} ${userId}`);
+			machineMay: async (
+				machine: string | StoredMachine,
+				purpose: CredentialPurpose,
+				documentId?: string,
+				requester?: string,
+			) => {
+				asked.push(`${machine} ${purpose} ${documentId} ${requester}`);
 				return runner.document === documentId;
 			},
 		};
@@ -491,7 +498,11 @@ describe("an App installation token for a launch on a machine", () => {
 		expect(error.code).toBe("run-unknown");
 		runner.document = undefined;
 		expect((await refused(launchGitHubToken(pooled, pool, planner))).code).toBe("run-unknown");
-		expect(asked).toEqual(["M_1 D_1 alice", "M_1 D_2 alice", "M_1 D_1 alice"]);
+		expect(asked).toEqual([
+			"M_1 github-token D_1 alice",
+			"M_1 github-token D_2 alice",
+			"M_1 github-token D_1 alice",
+		]);
 		// Refused before any token is minted.
 		expect(github.calls.filter(call => call.startsWith("token"))).toHaveLength(1);
 	});

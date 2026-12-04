@@ -48,13 +48,22 @@ import {
 	startingMessage,
 } from "./attachments";
 import { MachinePlanners } from "./machine-planners";
+import { RepositoryStores } from "../../machine-store/repositories";
+import { FakeMachineStoreServer } from "../../machine-store/fake-server.test-fixtures";
+import { AiCredentials } from "../../ai/credentials";
+import { CATALOG_OWNER } from "../../ai/launches";
+import { aiProxy } from "../../ai/proxy";
+import { CREDENTIAL_PURPOSES } from "../../experiments/machine-may";
+import { AI_LAUNCH_HEADER, AI_PROXY_PATH } from "@chopin/protocol/ai-credentials";
 import { GUEST_PLANNER_OUTDATED } from "../../ai/payer";
 import { createDocument } from "../../mcp/hosted";
 import { createNewDocument } from "../../agent/new-documents";
 
 import type { Caps } from "../../experiments/fair-share";
 import type { GitHubApp } from "../../github/app";
-import type { RepositoryStores } from "../../machine-store/repositories";
+import type { MachineStoreServer } from "../../machine-store/server";
+import type { AiLaunchGrants } from "../../ai/credentials";
+import type { CredentialPurpose } from "../../experiments/machine-may";
 import type { RemotePlanner } from "./registry";
 import type { AgentLink } from "./link";
 import type { AuthenticatedSession } from "../../auth/session";
@@ -93,6 +102,9 @@ async function dispatchServer(
 		graceMs = 300,
 		operators,
 		repositoryStores,
+		storesServer,
+		revalidateMs,
+		encryptionKey,
 	}: {
 		planners?: boolean;
 		ai?: boolean;
@@ -108,6 +120,12 @@ async function dispatchServer(
 		operators?: string[];
 		/** Launches' logins to their repositories' databases, as a fake ends them. */
 		repositoryStores?: Pick<RepositoryStores, "withdrawn" | "endSlot">;
+		/** The database server launches' logins are made on, by Chopin's own `RepositoryStores`. */
+		storesServer?: MachineStoreServer;
+		/** How often an attached link is checked again (`linkServer`'s `revalidateEveryMs`). */
+		revalidateMs?: number;
+		/** SESSION_ENCRYPTION_KEY, which signs launches' MCP tokens. */
+		encryptionKey?: Uint8Array;
 	} = {},
 ) {
 	let linked = await linkAuth();
@@ -123,6 +141,7 @@ async function dispatchServer(
 	let clock = () => new Date(Date.now() + skew.ms);
 	let machines!: Machines;
 	let planners!: MachinePlanners;
+	let stores: RepositoryStores | undefined;
 	let server!: ReturnType<typeof linkServer>;
 	let router!: Router;
 	let runtime!: ReturnType<typeof registerExperimentRoutes>;
@@ -144,13 +163,23 @@ async function dispatchServer(
 			storage,
 			github: auth.github,
 			config: auth.config,
-			// As main.ts wires it: a pool machine's Planner attaches only while it is the runner.
-			runner: (machineId, documentId, userId) => runtime.runnerHolds(machineId, documentId, userId),
+			// As main.ts wires it: every credential a machine is handed passes the routes' one gate.
+			machineMay: (machine, purpose, documentId, requester) =>
+				runtime.machineMay(machine, purpose, documentId, requester),
+		});
+		stores = storesServer && new RepositoryStores({
+			storage,
+			server: storesServer,
+			key: new Uint8Array(32).fill(5),
+			clock: () => new Date(),
+			live: async () => undefined,
+			machineMay: (machine, purpose, documentId, requester) =>
+				runtime.machineMay(machine, purpose, documentId, requester),
 		});
 		server = linkServer(
 			auth,
 			2_000,
-			undefined,
+			revalidateMs,
 			graceMs,
 			undefined,
 			planners,
@@ -170,7 +199,11 @@ async function dispatchServer(
 				clock,
 				machines,
 				pairings: {},
-				...operators ? { config: { ...auth.config, operators: new Set(operators) } } : {},
+				config: {
+					...auth.config,
+					...operators ? { operators: new Set(operators) } : {},
+					...encryptionKey ? { encryptionKey } : {},
+				},
 			} as never,
 			{
 				lease: () => lease,
@@ -181,6 +214,7 @@ async function dispatchServer(
 				...app ? { app } : {},
 				...caps ? { caps } : {},
 				...repositoryStores ? { repositoryStores: repositoryStores as RepositoryStores } : {},
+				...stores ? { repositoryStores: stores } : {},
 				attachments: () => server.attachments,
 				documentOpen: id => open.has(id),
 				plannerStatus: id => announced.push(id),
@@ -408,6 +442,9 @@ async function dispatchServer(
 		},
 		get runtime() {
 			return runtime;
+		},
+		get repositoryStores() {
+			return stores;
 		},
 		restart,
 		open,
@@ -2199,11 +2236,12 @@ async function ranOneTurn(
 
 describe("the pool", () => {
 	/** Two pool machines, connected, and a document whose creator, member, has no machine. */
-	async function pooled(caps?: Caps) {
+	async function pooled(caps?: Caps, more: Parameters<typeof dispatchServer>[0] = {}) {
 		let dispatch = await dispatchServer({
 			app: teamApp().app,
 			operators: ["member"],
 			...caps ? { caps } : {},
+			...more,
 		});
 		let headers = { [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8" };
 		let first = await dispatch.machine("operator", "U_operator", "pool-1", {
@@ -2267,6 +2305,156 @@ describe("the pool", () => {
 		expect((await refused.json()).error).toBe("run-unknown");
 		expect((await github(first)).status).toBe(409);
 		await expect(rawLink(server.url, credential)).rejects.toThrow("raw link failed");
+	});
+
+	it("refuses or stops every credential of a spent runner's launch, of each kind machineMay is asked for", async () => {
+		let databases = new FakeMachineStoreServer();
+		let world = await pooled(undefined, {
+			storesServer: databases,
+			revalidateMs: 30,
+			encryptionKey: new Uint8Array(32).fill(3),
+		});
+		let { first, visit, channel, url, storage, send, server, runtime, auth } = world;
+		await visit();
+		expect(await first.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
+		let { planner, github } = asks(send, channel.id);
+		let ask = (path: string, body: unknown) =>
+			send(path, { bearer: first.token, headers: CONNECTOR, body });
+		// Everything the runner's Planner is handed, each working as it is handed.
+		let credential = await first.credential();
+		let link = await rawLink(server.url, credential);
+		cleanups.push(() => link.socket.close());
+		link.send({ type: "attach", version: AGENT_VERSION, document: channel.id });
+		await link.next("attached");
+		expect((await github(first)).status).toBe(200);
+		let mcp = await ask("/api/connector/mcp-token", { planner: credential });
+		expect(mcp.status).toBe(200);
+		let mcpToken = (await mcp.json()).token as string;
+		expect(await runtime.mcpCaller(mcpToken)).toBeDefined();
+		let opened = await ask("/api/connector/repository-store", { planner: credential });
+		expect(opened.status).toBe(200);
+		let role = (await opened.json()).login as string;
+		expect(databases.logins.has(role)).toBe(true);
+		let lease = await testLease(storage);
+		let ai = new AiCredentials({
+			storage,
+			lease: () => lease,
+			key: new Uint8Array(32).fill(9),
+			origin: auth.config.origin,
+			githubToken: async () => undefined,
+			copilotToken: async () => undefined,
+			// The provider takes the key as it is checked.
+			fetch: (async () => Response.json({ data: [] })) as unknown as typeof fetch,
+			machineMay: (machine, purpose, documentId, requester) =>
+				world.runtime.machineMay(machine, purpose, documentId, requester),
+		});
+		await ai.connect("U_member", "openai", {
+			kind: "api-key",
+			secret: "sk-member-openai-key-0123456789",
+		});
+		let tokenHash = (await storage.machines.get(first.id))!.tokenHash;
+		let launch = (owner: string) =>
+			ai.launch({
+				userId: "U_member",
+				machineId: first.id,
+				machineTokenHash: tokenHash,
+				channelId: channel.id,
+				owner,
+				expiresAt: new Date(Date.now() + 3_600_000),
+			});
+		let sent: string[] = [];
+		let proxy = aiProxy({
+			credentials: ai,
+			upstreams: { openai: "https://openai.test" },
+			transport: (target, _init) => {
+				sent.push(String(target));
+				return { sent: Promise.resolve(Response.json({ ok: true })), at: Date.now() };
+			},
+		});
+		let call = (launched: AiLaunchGrants) => {
+			let path = `${auth.config.origin}${AI_PROXY_PATH}/openai/v1/chat/completions`;
+			return proxy(
+				new Request(path, {
+					method: "POST",
+					headers: {
+						authorization: `Bearer ${launched.grants[0]!.placeholder}`,
+						[AI_LAUNCH_HEADER]: launched.launchToken,
+						"content-type": "application/json",
+					},
+					body: JSON.stringify({ model: "m", messages: [] }),
+				}),
+				new URL(path),
+			);
+		};
+		let session = await launch("session:s1");
+		expect(session.grants).toHaveLength(1);
+		expect((await call(session))?.status).toBe(200);
+		expect((await launch(`${CATALOG_OWNER}L1`)).grants).toHaveLength(1);
+		let refused = async (response: Response) => {
+			expect(response.status).toBe(409);
+			expect((await response.json()).error).toBe("run-unknown");
+		};
+		// Each kind of credential machineMay is asked for, and each way it is handed out or used: a
+		// kind without its rows here doesn't compile.
+		let after: Record<CredentialPurpose, Record<string, () => Promise<void>>> = {
+			"planner-credential": {
+				"a Planner credential": async () => refused(await planner(first)),
+			},
+			"planner-link": {
+				"its link attaching again": async () => {
+					await expect(rawLink(server.url, credential)).rejects.toThrow("raw link failed");
+				},
+				"its attached link, checked again": async () => {
+					for (let tries = 0; server.attachments.attached(channel.id) && tries < 50; tries++) {
+						await Bun.sleep(20);
+					}
+					expect(server.attachments.attached(channel.id)).toBe(false);
+				},
+			},
+			"github-token": {
+				"a GitHub App token": async () => refused(await github(first)),
+			},
+			"mcp-token": {
+				"an MCP token": async () =>
+					refused(await ask("/api/connector/mcp-token", { planner: credential })),
+				"its MCP token's calls": async () =>
+					expect(await runtime.mcpCaller(mcpToken)).toBeUndefined(),
+			},
+			"ai-launch": {
+				"an AI launch": async () => expect((await launch("session:s2")).grants).toEqual([]),
+				"its AI launch's calls": async () => {
+					let calls = sent.length;
+					expect((await call(session))?.status).not.toBe(200);
+					expect(sent).toHaveLength(calls);
+				},
+				"its Planner's model catalog": async () =>
+					expect((await launch(`${CATALOG_OWNER}L2`)).grants).toEqual([]),
+			},
+			"repository-login": {
+				"its repository login, renewed": async () => {
+					let renewed = await ask("/api/connector/repository-store", { planner: credential });
+					await refused(renewed);
+				},
+				"its repository login, at the sweep": async () => {
+					await world.repositoryStores!.sweep();
+					expect(databases.logins.has(role)).toBe(false);
+				},
+			},
+		};
+		expect(Object.keys(after).sort()).toEqual([...CREDENTIAL_PURPOSES].sort());
+		// Spent, with nothing ended yet: each is refused, or stops, at its next use.
+		expect(await storage.machines.spend(first.id, new Date())).toBe(true);
+		for (let [purpose, ways] of Object.entries(after)) {
+			for (let [way, check] of Object.entries(ways)) {
+				try {
+					await check();
+				} catch (error) {
+					throw new Error(`${purpose}: ${way} went on once its machine was spent`, {
+						cause: error,
+					});
+				}
+			}
+		}
 	});
 
 	it("refuses a closing runner's stopped Planner copy everything, before its document's next runner is leased", async () => {

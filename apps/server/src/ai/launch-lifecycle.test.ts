@@ -10,6 +10,7 @@ import { AI_LAUNCH_HEADER, AI_PROXY_PATH } from "@chopin/protocol/ai-credentials
 import { testLease } from "../storage/contract-support";
 import { machine } from "../storage/machine-contract";
 import { MemoryStorage } from "../storage/memory/adapter";
+import { runnerKey } from "../experiments/runner-key";
 import { AiCredentials } from "./credentials";
 import { endLaunch } from "./launches";
 import { aiProxy } from "./proxy";
@@ -246,6 +247,42 @@ test("a machine revoked while a launch is prepared on it gives the launch nothin
 	let launched = await launching;
 	expect(launched.grants).toEqual([]);
 	expect(launched.ended).toBe(true);
+});
+
+test("a pool machine's launch is given AI accounts only while the machine is its document's runner, and is cut off once it is spent", async () => {
+	let { storage, credentials, channel, lease, upstream } = await world();
+	await credentials.connect("U_mona", "openai", { kind: "api-key", secret: OPENAI_KEY });
+	let pool = machine("U_mona", { owner: { kind: "pool" }, repositories: [], autoRun: false });
+	delete pool.credentials;
+	await storage.machines.create(pool);
+	let launch = (channelId?: string) =>
+		credentials.launch({
+			userId: "U_mona",
+			machineId: pool.id,
+			...channelId ? { channelId } : {},
+			expiresAt: new Date(Date.now() + 60 * 60_000),
+		});
+	// A spare, and a launch that names no document: nothing.
+	expect((await launch(channel.id)).grants).toEqual([]);
+	expect(
+		await storage.machines.lease(lease, pool.id, {
+			key: runnerKey(channel.id, "U_mona"),
+			document: channel.id,
+			userId: "U_mona",
+		}, new Date()),
+	).toBe(true);
+	expect((await launch()).grants).toEqual([]);
+	// The document's runner: its launch is given its person's accounts, and they answer.
+	let launched = await launch(channel.id);
+	expect(launched.grants.map(grant => grant.provider)).toEqual(["openai"]);
+	let proxy = aiProxy({ credentials, upstreams: { openai: upstream.url } });
+	expect((await ask(proxy, launched, "openai")).status).toBe(200);
+	let sent = upstream.state.sent;
+	// Spent: nothing new, and what it was given no longer reaches the provider.
+	expect(await storage.machines.spend(pool.id, new Date())).toBe(true);
+	expect((await launch(channel.id)).grants).toEqual([]);
+	expect((await ask(proxy, launched, "openai")).status).not.toBe(200);
+	expect(upstream.state.sent).toBe(sent);
 });
 
 /**

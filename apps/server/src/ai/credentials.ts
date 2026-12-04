@@ -16,6 +16,7 @@ import {
 	CopilotUnavailable,
 } from "./copilot";
 import { catalogOnly } from "./launches";
+import { storedMachineMay } from "../experiments/machine-may";
 import { AI_UPSTREAMS } from "./proxy";
 import {
 	beginSignIn,
@@ -42,6 +43,7 @@ import type {
 	Lease,
 } from "../storage/model";
 import type { CopilotModelList, CopilotToken, CopilotTokenCheck } from "./copilot";
+import type { MachineMay } from "../experiments/machine-may";
 import type { PendingSignIn, SignInEndpoints, SubscriptionTokens } from "./subscriptions";
 import type { StorageAdapter } from "../storage/port";
 
@@ -361,6 +363,13 @@ export type AiLaunch = {
 
 export type AiCredentialsOptions = {
 	storage: StorageAdapter;
+	/**
+	 * The one gate every credential a machine is handed, and every use of a live one, passes
+	 * (`MachineMay`): a launch on a pool machine is given AI accounts, and its proxy calls answered,
+	 * only while the machine is its document's runner. Without it, storage alone decides
+	 * (`storedMachineMay`).
+	 */
+	machineMay?: MachineMay;
 	/** The deployment's SESSION_ENCRYPTION_KEY, from which this store's own key is derived. */
 	key: Uint8Array;
 	/** Chopin's origin, where each provider's base URL points. */
@@ -595,6 +604,8 @@ export class AiCredentials {
 	/** Whose credentials each Copilot account answers for, to tell them when its answer changes. */
 	readonly #accountUsers = new Map<string, Set<string>>();
 	readonly #ownerLive: NonNullable<AiCredentialsOptions["ownerLive"]>;
+	/** The one gate a launch's machine passes as it is given AI accounts and on each call. */
+	readonly #machineMay: MachineMay;
 	/**
 	 * The launches this process ended, or is ending: none is admitted from the moment its end is
 	 * asked, before storage has it, and one whose end storage refused stays here and is ended again.
@@ -647,6 +658,7 @@ export class AiCredentials {
 		this.#writer = options.writer ?? (() => true);
 		this.#lease = options.lease;
 		this.#ownerLive = options.ownerLive ?? (() => true);
+		this.#machineMay = options.machineMay ?? storedMachineMay(options.storage.machines);
 	}
 
 	/** The time by the clock deadlines are kept on, which the proxy's transport reads by default. */
@@ -1110,11 +1122,12 @@ export class AiCredentials {
 	}
 
 	/**
-	 * Whether a launch can still be given what it was prepared with: its machine is not revoked, its
-	 * document is open in the archive generation the launch began in, so a document archived
-	 * meanwhile, and restored or not, cancels it, and every grant it stored is still there, so one
-	 * whose grants went with the machine's (a machine that must be paired again, not revoked) is
-	 * never handed out without them.
+	 * Whether a launch can still be given what it was prepared with: its machine still may hold it
+	 * (`machineMay`: not revoked, and a pool machine still its document's runner) under the token it
+	 * was asked with, its document is open in the archive generation the launch began in, so a
+	 * document archived meanwhile, and restored or not, cancels it, and every grant it stored is
+	 * still there, so one whose grants went with the machine's (a machine that must be paired again,
+	 * not revoked) is never handed out without them.
 	 */
 	async #prepared(
 		input: AiLaunch,
@@ -1129,7 +1142,8 @@ export class AiCredentials {
 		]);
 		if (
 			input.machineId
-			&& (!machine || machine.revokedAt || !sameToken(machine, input.machineTokenHash))
+			&& (!machine || !sameToken(machine, input.machineTokenHash)
+				|| !await this.#machineMay(machine, "ai-launch", input.channelId, input.userId))
 		) return false;
 		if (stored.some(row => !row)) return false;
 		return open === generation;
@@ -1781,8 +1795,9 @@ export class AiCredentials {
 	}
 
 	/**
-	 * Whether a launch is live: its machine not revoked, its document not archived, and what it is
-	 * for (its run or session) not ended.
+	 * Whether a launch is live: its machine still may hold it (`machineMay`: not revoked, and a pool
+	 * machine still its document's runner) under the token it was asked with, its document not
+	 * archived, and what it is for (its run or session) not ended.
 	 */
 	async #launchLive(placeholder: AiPlaceholder): Promise<boolean> {
 		let [machine, channel, owned] = await Promise.all([
@@ -1792,7 +1807,8 @@ export class AiCredentials {
 		]);
 		if (
 			placeholder.machineId
-			&& (!machine || machine.revokedAt || !sameToken(machine, placeholder.machineTokenHash))
+			&& (!machine || !sameToken(machine, placeholder.machineTokenHash)
+				|| !await this.#machineMay(machine, "ai-launch", placeholder.channelId, placeholder.userId))
 		) return false;
 		if (placeholder.channelId && (!channel || channel.archivedAt)) return false;
 		return owned;

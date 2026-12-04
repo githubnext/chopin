@@ -24,8 +24,10 @@ import { documentUrl } from "../../channels/document-url";
 import { GitHubError, GitHubTokenError } from "../../github/client";
 import { locateDocument } from "../../mcp/hosted";
 import { machineUser } from "../../storage/model";
+import { storedMachineMay } from "../../experiments/machine-may";
 
 import type { HostedAuth } from "../../auth/routes";
+import type { MachineMay } from "../../experiments/machine-may";
 import type { Repository } from "../../github/client";
 import type { ChannelRecord, StoredMachine } from "../../storage/model";
 
@@ -45,10 +47,11 @@ export type MachinePlannerAuth =
 	& {
 		clock?: () => Date;
 		/**
-		 * Whether a machine may hold `userId`'s Planner of `documentId` now: a pool machine only while
-		 * it is leased as that document's runner, never once it is spent. Without it, every machine may.
+		 * The one gate every credential a machine is handed, and every use of a live one, passes
+		 * (`MachineMay`): a pool machine holds a Planner only while it is that document's runner, and
+		 * never once it is spent. Without it, storage alone decides (`storedMachineMay`).
 		 */
-		runner?: (machineId: string, documentId: string, userId: string) => Promise<boolean>;
+		machineMay?: MachineMay;
 	};
 
 /**
@@ -82,6 +85,8 @@ function digest(token: string): Uint8Array {
 
 export class MachinePlanners {
 	#auth: MachinePlannerAuth;
+	/** The one gate a machine passes for its Planner's credential and on every use of its link. */
+	#machineMay: MachineMay;
 	/**
 	 * The login each machine's links attach through now, while it is created or once it is: its
 	 * owner's under the machine's id, and each teammate's whose Planner it runs under `#key`.
@@ -92,6 +97,7 @@ export class MachinePlanners {
 
 	constructor(auth: MachinePlannerAuth) {
 		this.#auth = auth;
+		this.#machineMay = auth.machineMay ?? storedMachineMay(auth.storage.machines);
 		auth.machines.issuer({
 			name: "Planner credentials and logins",
 			ended: machineId =>
@@ -112,16 +118,20 @@ export class MachinePlanners {
 	}
 
 	/**
-	 * A credential for `machine` to attach as `channelId`'s Planner. Only its digest is kept, in
-	 * storage and written before the credential is handed out, so a process that starts after a
-	 * restart accepts it while it lasts, and only while the machine token `machine` was read with is
-	 * still its token.
+	 * A credential for `machine` to attach as `channelId`'s Planner, while the machine may hold it
+	 * (`machineMay`). Only its digest is kept, in storage and written before the credential is handed
+	 * out, so a process that starts after a restart accepts it while it lasts, and only while the
+	 * machine token `machine` was read with is still its token.
 	 */
 	async issue(
 		machine: StoredMachine,
 		channelId: string,
 		requester?: string,
 	): Promise<{ token: string; expiresAt: number }> {
+		let holder = requester ?? machineUser(machine);
+		if (!await this.#machineMay(machine, "planner-credential", channelId, holder)) {
+			throw new MachineError("machine-revoked");
+		}
 		let now = this.#now();
 		await this.#auth.storage.plannerCredentials.deleteExpired(
 			new Date(now - PLANNER_CREDENTIAL_KEPT_MS),
@@ -168,14 +178,9 @@ export class MachinePlanners {
 				id: issued.machineId,
 				...issued.machineTokenHash ? { tokenHash: issued.machineTokenHash } : {},
 			} as StoredMachine,
+			channelId: issued.channelId,
 			...requester,
 		});
-		// A copy Chopin stopped, on a machine no longer that document's runner, never attaches again.
-		let userId = issued.requester ?? machineUser(machine);
-		let runs = this.#auth.runner;
-		if (runs && (userId === undefined || !await runs(machine.id, issued.channelId, userId))) {
-			return undefined;
-		}
 		return { machine, channelId: issued.channelId, ...requester };
 	}
 
@@ -185,12 +190,17 @@ export class MachinePlanners {
 	 * its Planner still may: its owner, who still passes admission with the machine's own token, or
 	 * a teammate's Planner's requester, who still has a live sign-in here (which is rechecked for
 	 * admission as every sign-in is). A pool machine has no owner and no token of its own: only a
-	 * requester's Planner runs there. Otherwise throws `MachineError`, or a terminal
-	 * `GitHubTokenError` (401) when the requester has no sign-in.
+	 * requester's Planner runs there, and only while the machine is that document's runner (one a
+	 * copy was stopped on, or that is spent, never attaches or revalidates again). Otherwise throws
+	 * `MachineError`, or a terminal `GitHubTokenError` (401) when the requester has no sign-in.
 	 */
-	async current(holder: Holder): Promise<StoredMachine> {
+	async current(holder: MachineGrant): Promise<StoredMachine> {
 		let stored = await this.#auth.machines.current(holder.machine.id);
 		if (!sameToken(stored, holder.machine.tokenHash)) throw new MachineError("machine-revoked");
+		let requester = holder.requester ?? machineUser(stored);
+		if (!await this.#machineMay(stored, "planner-link", holder.channelId, requester)) {
+			throw new MachineError("machine-revoked");
+		}
 		if (machineUser(stored) === undefined) {
 			if (holder.requester === undefined) throw new MachineError("machine-revoked");
 		} else {
