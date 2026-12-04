@@ -1597,6 +1597,42 @@ describe("a Planner that stalled for missing its start twice", () => {
 	});
 });
 
+describe("a Planner whose runner was released idle", () => {
+	it("takes no runner nobody asked for when that runner goes before its copy there ends, until a turn asks", async () => {
+		let failWithdrawn = false;
+		let env = await poolServer({ failWithdrawn: () => failWithdrawn });
+		try {
+			let doc = env.channel.id;
+			let m1 = await env.connectPool("pool-1");
+			await env.runtime.plannerUsed(doc, false, "U_member");
+			expect((await m1.poll([])).planners).toHaveLength(1);
+			let link = await m1.backend(AGENT_FEATURES.portableIdle);
+			await link.next("attached");
+			await m1.poll([doc]);
+			// Idle past its release, its runner closes; ending its copy there fails for now.
+			failWithdrawn = true;
+			env.advance(POOL_RUNNER_RELEASE_MS + 1_000);
+			await m1.poll([doc]).catch(() => {});
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "closing", closeWhy: "idle" });
+			// That runner goes before its copy ends; once the copy does, the Planner isn't put back in
+			// line: its runner was released, and it waits for a turn to ask.
+			await m1.disconnect();
+			await Bun.sleep(20);
+			failWithdrawn = false;
+			env.advance(60_000);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			let spare = await env.connectPool("pool-2");
+			expect(await spare.poll([])).toEqual({ waiting: true });
+			// A turn asks: it takes a runner.
+			await env.runtime.plannerUsed(doc, true, "U_member");
+			expect((await spare.poll([])).planners?.map((planner: { id: string }) => planner.id))
+				.toEqual([doc]);
+		} finally {
+			await env.cleanup();
+		}
+	});
+});
+
 describe("a Planner that stalled, while the pool's start breaker is open", () => {
 	it("says only that it stalled, never that the pool holds it back, once its last runner goes", async () => {
 		let failWithdrawn = false;
