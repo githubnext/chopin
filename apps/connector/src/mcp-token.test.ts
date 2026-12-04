@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mcpTokenFile } from "./mcp-token";
 import { busyRemoving } from "./testing/busy-files";
+import { removals } from "./testing/removals";
 
 /** A Chopin whose mcp-token route answers the nth request with `answer(n)`. */
 function chopin(answer: (n: number) => Response) {
@@ -28,15 +29,23 @@ async function waitFor(check: () => boolean | Promise<boolean>) {
 	for (let i = 0; i < 300 && !await check(); i++) await Bun.sleep(10);
 }
 
+/** What `file` holds, or nothing once it is gone. */
+let holding = (file: string) => readFile(file, "utf8").then(text => text.trim(), () => "");
+
 test("a run's token Chopin refuses for now is asked for again, and its tools come back with the next one", async () => {
-	// The first token is due for renewal halfway through its second; the one after it lasts.
+	// The first token is due for renewal halfway through its second, its life starting as Chopin
+	// hands it out; the one after it lasts.
+	let expiresAt = 0;
 	let server = chopin(n =>
 		n === 2
 			? Response.json({ error: "forbidden", message: "not now" }, { status: 403 })
-			: minted(n, n === 1 ? 1000 : 3_600_000)
+			: n === 1
+			? Response.json({ token: "chopin_mcp_1", expiresAt: expiresAt = Date.now() + 1000 })
+			: minted(n)
 	);
 	let folder = await mkdtemp(join(tmpdir(), "chopin-mcp-refused-"));
 	let file = join(folder, "mcp");
+	let removed = removals(file);
 	try {
 		let tokens = await mcpTokenFile({
 			url: server.url,
@@ -47,16 +56,15 @@ test("a run's token Chopin refuses for now is asked for again, and its tools com
 			renewBeforeMs: 600,
 			refusedRetryMs: 100,
 		});
-		await waitFor(() => server.asked() >= 2);
-		// The token held still works until it expires, so the tools keep working meanwhile.
-		expect((await readFile(file, "utf8")).trim()).toBe("chopin_mcp_1");
-		await waitFor(() => server.asked() >= 3);
-		await waitFor(async () =>
-			existsSync(file) && (await readFile(file, "utf8")).trim() === "chopin_mcp_3"
-		);
-		expect((await readFile(file, "utf8")).trim()).toBe("chopin_mcp_3");
+		await waitFor(async () => await holding(file) === "chopin_mcp_3");
+		expect(await holding(file)).toBe("chopin_mcp_3");
+		expect(server.asked()).toBe(3);
+		// The token held still worked until it expired, so the tools kept working meanwhile.
+		expect(removed.before(expiresAt)).toEqual([]);
+		removed.restore();
 		await tokens.stop();
 	} finally {
+		removed.restore();
 		server.stop();
 		await rm(folder, { recursive: true, force: true });
 	}
@@ -80,10 +88,10 @@ test("a run's token Chopin refuses because the run is over is never asked for ag
 			renewBeforeMs: 80,
 			refusedRetryMs: 30,
 		});
-		await waitFor(() => server.asked() >= 2);
+		await waitFor(() => server.asked() >= 2 && !existsSync(file));
+		expect(existsSync(file)).toBe(false);
 		await Bun.sleep(200);
 		expect(server.asked()).toBe(2);
-		expect(existsSync(file)).toBe(false);
 		await tokens.stop();
 	} finally {
 		server.stop();
@@ -92,9 +100,16 @@ test("a run's token Chopin refuses because the run is over is never asked for ag
 });
 
 test("a run's token for Chopin's tools is taken away the moment it expires without a renewal, however long until the next try", async () => {
-	let server = chopin(n => n === 1 ? minted(n, 250) : new Response("unavailable", { status: 503 }));
+	// Its life starts as Chopin hands it out.
+	let expiresAt = 0;
+	let server = chopin(n =>
+		n === 1
+			? Response.json({ token: "chopin_mcp_1", expiresAt: expiresAt = Date.now() + 250 })
+			: new Response("unavailable", { status: 503 })
+	);
 	let folder = await mkdtemp(join(tmpdir(), "chopin-mcp-expiry-"));
 	let file = join(folder, "mcp");
+	let removed = removals(file);
 	try {
 		let tokens = await mcpTokenFile({
 			url: server.url,
@@ -105,13 +120,17 @@ test("a run's token for Chopin's tools is taken away the moment it expires witho
 			renewBeforeMs: 200,
 			retryMs: 5_000,
 		});
-		await waitFor(() => server.asked() >= 2);
-		expect(existsSync(file)).toBe(true);
-		await Bun.sleep(250);
+		await waitFor(() => !existsSync(file));
 		// Expired, with the next try seconds away: nothing reaches Chopin's tools with it meanwhile.
 		expect(existsSync(file)).toBe(false);
+		expect(server.asked()).toBeLessThanOrEqual(2);
+		// Its renewal failed, and it stayed until it expired.
+		expect(removed.asked.map(({ path }) => path)).toContain(file);
+		expect(removed.before(expiresAt)).toEqual([]);
+		removed.restore();
 		await tokens.stop();
 	} finally {
+		removed.restore();
 		server.stop();
 		await rm(folder, { recursive: true, force: true });
 	}
