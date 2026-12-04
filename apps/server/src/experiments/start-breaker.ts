@@ -1,3 +1,5 @@
+import { POOL_RUNNER_START_DEADLINE_MS } from "./runner-machine";
+
 /**
  * The pool's start breaker, as one pure state machine: `step(state, event, now)`. A failure every VM
  * shares (one image, one bad setting) can't be fixed by a fresh VM, only made more of, so once
@@ -14,6 +16,11 @@ export const POOL_START_BREAKER_MISSES = 3;
 export const POOL_START_BREAKER_BACKOFF_MS = 5 * 60_000;
 /** The longest it waits between tries, the wait doubling after each try that fails too. */
 export const POOL_START_BREAKER_MAX_BACKOFF_MS = 60 * 60_000;
+/**
+ * How long a try may take before it is given up: past its runner's own start deadline, by when a
+ * try that neither attached nor missed has ended some other way.
+ */
+export const POOL_START_BREAKER_TRY_MS = POOL_RUNNER_START_DEADLINE_MS + 60_000;
 
 export type StartBreaker =
 	| {
@@ -32,6 +39,8 @@ export type StartBreaker =
 		backoffMs: number;
 		/** The document whose Planner is the half-open breaker's one try, once one took a runner. */
 		probe?: string;
+		/** When that try took its runner. */
+		probeAt?: number;
 	};
 
 export type StartBreakerEvent =
@@ -39,15 +48,34 @@ export type StartBreakerEvent =
 	| { type: "miss"; document: string; machine: string }
 	/** A Planner attached on the pool. */
 	| { type: "attach" }
-	/** The clock, read: an open breaker whose wait is up turns half-open. */
+	/**
+	 * The clock, read: an open breaker whose wait is up turns half-open, and a try that has taken
+	 * longer than `POOL_START_BREAKER_TRY_MS` is given up (`probe-ended`).
+	 */
 	| { type: "probe-due" }
 	/** A Planner took a runner while the breaker is half-open: it is the breaker's one try. */
 	| { type: "try"; document: string }
+	/**
+	 * A document's Planner left its runner without attaching or missing (its runner was lost, its
+	 * document closed or moved to another OS): if it was the try, the try is given up and the
+	 * breaker waits again, as long as last time, before the next.
+	 */
+	| { type: "probe-ended"; document: string }
 	/** An operator closes it. */
 	| { type: "reset" };
 
-/** What a step did that the routes tell: the breaker opened (again), or closed. */
-export type StartBreakerChange = "opened" | "reopened" | "closed" | "half-open";
+/**
+ * What a step did that the routes tell: the breaker opened, opened again as its try failed
+ * (`reopened`) or was given up (`rearmed`), closed, turned half-open (one Planner may try), or
+ * took its try (the rest stay held back).
+ */
+export type StartBreakerChange =
+	| "opened"
+	| "reopened"
+	| "rearmed"
+	| "closed"
+	| "half-open"
+	| "trying";
 
 export const CLOSED: StartBreaker = { phase: "closed", documents: [], machines: [] };
 
@@ -63,11 +91,19 @@ export function step(
 				? { state }
 				: { state: CLOSED, ...(state.phase === "closed" ? {} : { change: "closed" as const }) };
 		case "probe-due":
+			if (state.phase === "half-open" && state.probe !== undefined) {
+				return now - state.probeAt! >= POOL_START_BREAKER_TRY_MS
+					? { state: rearmed(state, now), change: "rearmed" }
+					: { state };
+			}
 			if (state.phase !== "open" || now < state.retryAt) return { state };
 			return { state: { ...state, phase: "half-open" }, change: "half-open" };
 		case "try":
 			if (state.phase !== "half-open" || state.probe !== undefined) return { state };
-			return { state: { ...state, probe: event.document } };
+			return { state: { ...state, probe: event.document, probeAt: now }, change: "trying" };
+		case "probe-ended":
+			if (state.phase !== "half-open" || state.probe !== event.document) return { state };
+			return { state: rearmed(state, now), change: "rearmed" };
 		case "miss": {
 			if (state.phase !== "closed") {
 				// Only the try failing counts while it is open: it opens again, waiting twice as long.
@@ -78,8 +114,10 @@ export function step(
 					change: "reopened",
 				};
 			}
-			let documents = [...new Set([...state.documents, event.document])];
-			let machines = [...new Set([...state.machines, event.machine])];
+			// Each held only up to the count that opens it, so one document failing on runner after
+			// runner adds nothing more.
+			let documents = counted(state.documents, event.document);
+			let machines = counted(state.machines, event.machine);
 			if (
 				documents.length < POOL_START_BREAKER_MISSES || machines.length < POOL_START_BREAKER_MISSES
 			) {
@@ -96,6 +134,26 @@ export function step(
 			};
 		}
 	}
+}
+
+/** `values` with `value`, if it isn't among them yet and they are fewer than open the breaker. */
+function counted(values: readonly string[], value: string): readonly string[] {
+	return values.includes(value) || values.length >= POOL_START_BREAKER_MISSES
+		? values
+		: [...values, value];
+}
+
+/**
+ * A breaker whose try was given up, neither started nor failed: open again, waiting as long as last
+ * time, which nothing it learned doubles.
+ */
+function rearmed(state: StartBreaker & { phase: "open" | "half-open" }, now: number): StartBreaker {
+	return {
+		phase: "open",
+		openedAt: state.openedAt,
+		retryAt: now + state.backoffMs,
+		backoffMs: state.backoffMs,
+	};
 }
 
 /**
