@@ -40,7 +40,7 @@ bun run e2e:ui              # Playwright UI mode
 bun run e2e:browsers        # install Chromium once
 bun run design:behavior     # Playwright design behavior and contrast suite
 bun run diagrams:test       # Playwright diagram gallery suite
-bun run types               # TypeScript checks across packages, E2E and scripts
+bun run types               # TypeScript checks of every tracked TypeScript file (packages, E2E, scripts, evals, skills)
 bun run ci                  # dprint, oxlint, token, storage, design-contract, design-record, and Impeccable checks
 bun run fix                 # format and apply safe lint fixes
 bun run build               # build the web client (@chopin/web) and connector (@chopin/connector)

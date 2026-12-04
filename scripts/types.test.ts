@@ -8,18 +8,19 @@ import { ROOT_PROJECTS, TSGO } from "./types";
 
 const ROOT = join(import.meta.dir, "..");
 
-/** The workspaces whose own `types` script checks their tsconfig.json, by folder. */
-function workspaceProjects(): string[] {
+/** Each workspace with a TypeScript project, and the command its own `types` script runs. */
+function workspaces(): Array<{ folder: string; types?: string }> {
 	let manifest = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
-	let found: string[] = [];
+	let found: Array<{ folder: string; types?: string }> = [];
 	for (let pattern of manifest.workspaces.packages as string[]) {
 		for (let path of new Glob(`${pattern}/package.json`).scanSync({ cwd: ROOT })) {
 			let folder = path.slice(0, -"/package.json".length);
+			if (!existsSync(join(ROOT, folder, "tsconfig.json"))) continue;
 			let scripts = JSON.parse(readFileSync(join(ROOT, path), "utf8")).scripts ?? {};
-			if (scripts.types && existsSync(join(ROOT, folder, "tsconfig.json"))) found.push(folder);
+			found.push({ folder, types: scripts.types });
 		}
 	}
-	return found.toSorted();
+	return found.toSorted((a, b) => a.folder.localeCompare(b.folder));
 }
 
 /** The files the checker reads for `project`, from the repository's root. */
@@ -29,13 +30,23 @@ function filesOf(project: string): string[] {
 	return listed.stdout.toString().split("\n").filter(Boolean).map(path => relative(ROOT, path));
 }
 
-test("every TypeScript file the repository tracks is in a project `bun run types` checks", () => {
-	let projects = [...workspaceProjects(), ...ROOT_PROJECTS];
-	// The workspaces are found, so a change to how they're listed can't leave this blind.
-	expect(projects).toContain("apps/server");
-	let checked = new Set(projects.flatMap(filesOf));
-	let tracked = Bun.spawnSync(["git", "ls-files", "*.ts", "*.tsx"], { cwd: ROOT }).stdout.toString()
-		.split("\n").filter(Boolean);
-	expect(tracked.length).toBeGreaterThan(1_000);
-	expect(tracked.filter(path => !checked.has(path))).toEqual([]);
-}, 120_000);
+test(
+	"every TypeScript file the repository tracks, declarations included, is in a project `bun run types` checks",
+	() => {
+		let found = workspaces();
+		// Each workspace's own `types` script checks its project, which `bun run types` runs.
+		for (let { folder, types } of found) expect(types, folder).toContain("tsgo");
+		let projects = [...found.map(({ folder }) => folder), ...ROOT_PROJECTS];
+		// The workspaces are found, so a change to how they're listed can't leave this blind.
+		expect(projects).toContain("apps/server");
+		let checked = new Set(projects.flatMap(filesOf));
+		let tracked = Bun.spawnSync(["git", "ls-files", "*.ts", "*.tsx", "*.mts", "*.cts"], {
+			cwd: ROOT,
+		})
+			.stdout.toString()
+			.split("\n").filter(Boolean);
+		expect(tracked.length).toBeGreaterThan(1_000);
+		expect(tracked.filter(path => !checked.has(path))).toEqual([]);
+	},
+	120_000,
+);
