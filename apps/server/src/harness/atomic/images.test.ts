@@ -1,10 +1,10 @@
+import { stubSandboxSession } from "../contract";
 import { afterAll, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HarnessAgent } from "@ai-sdk/harness/agent";
-import { createJustBashNetworkSandboxSession } from "@ai-sdk/sandbox-just-bash";
 import { ulid } from "@chopin/dialect";
 
 import { createAtomicAdapter } from "./adapter";
@@ -53,7 +53,7 @@ async function drawn(pictures: Array<{ name: string; bytes: Uint8Array }>, image
 			},
 		},
 	});
-	let sandbox = await createJustBashNetworkSandboxSession();
+	let sandbox = stubSandboxSession();
 	let release: (() => void) | undefined;
 	try {
 		await mkdir(cwd, { recursive: true });

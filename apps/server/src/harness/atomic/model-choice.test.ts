@@ -1,4 +1,4 @@
-import { createJustBashNetworkSandboxSession } from "@ai-sdk/sandbox-just-bash";
+import { stubSandboxSession } from "../contract";
 import { afterAll, describe, expect, it } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -218,7 +218,7 @@ describe("a chosen model and thinking level reach the Atomic session", () => {
 		let previous = process.env.ATOMIC_CODING_AGENT_DIR;
 		process.env.ATOMIC_CODING_AGENT_DIR = agentDir;
 		let harness = adapter();
-		let sandbox = await createJustBashNetworkSandboxSession();
+		let sandbox = stubSandboxSession();
 		let sessionId = crypto.randomUUID();
 		let planner: FullPlanner = {
 			cwd: root,
