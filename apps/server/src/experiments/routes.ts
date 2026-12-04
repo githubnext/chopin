@@ -510,6 +510,18 @@ const START_REASON_CHARS = 300;
 
 /** What a machine's connector last said about its Planner backend failing to start. */
 /**
+ * Whether a runner's Planner is saved as storage has it, for a restart to read it back: its own last
+ * turn's saved state, but while a background job's files aren't known saved, not saved (not known,
+ * unless its own turn is known not saved).
+ */
+function plannerSavedOf(machine: { plannerSaved?: boolean; plannerJobs?: Record<string, string> }) {
+	if (machine.plannerSaved === undefined) return {};
+	if (machine.plannerJobs && Object.keys(machine.plannerJobs).length && machine.plannerSaved) {
+		return {};
+	}
+	return { plannerSaved: machine.plannerSaved };
+}
+/**
  * What storage has of a pool runner's Planner: the number of the turn begun (or Planner placed)
  * there last, that turn's id (none for one placed), whether its client said it is saved (none: not
  * known), and the background jobs whose files aren't known saved.
@@ -517,6 +529,7 @@ const START_REASON_CHARS = 300;
 type PlannerTurnRecord = {
 	n: number;
 	turn?: PlannerTurnId;
+	/** What its client said of the Planner's own last turn; the Planner is saved only with no `jobs`. */
 	saved?: boolean;
 	/**
 	 * Its background jobs whose files aren't known saved, by session, each with its turn begun last:
@@ -803,7 +816,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						spent: !!machine.spentAt,
 						draining: !!machine.drainingAt,
 						connected: connections.machine(machine.id).length > 0,
-						...(machine.plannerSaved === undefined ? {} : { plannerSaved: machine.plannerSaved }),
+						...plannerSavedOf(machine),
 					}, auth.clock().getTime()),
 				);
 			}
@@ -5647,7 +5660,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				// A job's files are unsaved from its start: the Planner is, until the job says they are saved.
 				: from => ({
 					...from ?? { n: 0 },
-					saved: undefined,
 					jobs: { ...from?.jobs, [start.session]: start.turn },
 				}),
 		).catch(error => {
@@ -5660,19 +5672,20 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * A document's attached Planner's client said whether its last turn, `turn`, is saved
 	 * (`flushed`): on its runner, kept only while `turn` is the turn begun last there, by its id,
 	 * after every change of its record asked before, so a word of an older turn changes nothing,
-	 * whenever it comes. While a background job's files aren't known saved, it never makes the
-	 * Planner saved. Its runner hears it once stored; one not stored stays not known.
+	 * whenever it comes. It is kept while a background job's files aren't known saved, though the
+	 * Planner isn't saved till they are. Its runner hears it once stored; one not stored stays not
+	 * known.
 	 */
 	async function runnerFlushed(documentId: string, turn: PlannerTurnId, flushed: boolean) {
-		await plannerSaid(documentId, from => {
-			if (from?.turn !== turn) return undefined;
-			if (flushed && Object.keys(from.jobs).length) return from;
-			return { ...from, saved: flushed };
-		});
+		await plannerSaid(
+			documentId,
+			from => from?.turn === turn ? { ...from, saved: flushed } : undefined,
+		);
 	}
 	/**
 	 * A background job's client said whether its files, as its turn `turn` in `session` left them,
-	 * are saved (`flushed`): only its own word on the turn it began last there makes them so.
+	 * are saved (`flushed`): only its own word on the turn it began last there makes them so. Once
+	 * the last of them is, the Planner is saved where its own last turn is.
 	 */
 	async function runnerJobFlushed(
 		documentId: string,

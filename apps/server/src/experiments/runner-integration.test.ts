@@ -1199,11 +1199,10 @@ describe("a background job's files on a runner", () => {
 				plannerTurnId: own,
 			});
 			let clean = await jobTurn(true);
-			// The job's start made the Planner not known saved; its own word made its files saved.
+			// The Planner's own word stays as stored; the job's own word made its files saved.
 			let stored = await env.storage.machines.get(m1.id);
-			expect(stored).toMatchObject({ plannerTurnId: own });
+			expect(stored).toMatchObject({ plannerTurnId: own, plannerSaved: true });
 			expect(stored?.plannerJobs).toBeUndefined();
-			expect(stored?.plannerSaved).toBeUndefined();
 			expect(env.server.attachments.portable(env.channel.id)).toBe(true);
 			expect(env.runtime.runnerState(m1.id)).toMatchObject({ planner: "idle", saved: true });
 			// A word of an older turn of the job says nothing.
@@ -1212,6 +1211,7 @@ describe("a background job's files on a runner", () => {
 			await Bun.sleep(20);
 			expect(await env.storage.machines.get(m1.id)).toMatchObject({
 				plannerTurnId: own,
+				plannerSaved: true,
 				plannerJobs: { "job-1": dirty },
 			});
 			expect(env.server.attachments.portable(env.channel.id)).toBe(false);
@@ -1249,15 +1249,20 @@ describe("a background job's files on a runner", () => {
 			let job = await jobTurn(false);
 			flushed("s1", own, true);
 			await Bun.sleep(20);
+			// Its own word is kept; the Planner isn't saved while the job's files aren't.
 			expect(await env.storage.machines.get(m1.id)).toMatchObject({
+				plannerSaved: true,
 				plannerJobs: { "job-1": job },
 			});
-			expect((await env.storage.machines.get(m1.id))?.plannerSaved).toBeUndefined();
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.runtime.runnerState(m1.id)).toMatchObject({ planner: "idle", saved: false });
 			await close();
 			expect(env.runtime.runnerState(m1.id)).toMatchObject({ vm: "closing", planner: "idle" });
 			expect(env.notices).toEqual([]);
+			// Nor is it read back saved after a restart.
+			await env.restart("crash");
+			await env.runtime.runnersRead();
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ saved: false, savedUnknown: true });
 		} finally {
 			await env.cleanup();
 		}
@@ -1316,6 +1321,46 @@ describe("a background job's files on a runner", () => {
 			await env.req("GET", "/api/pool/demand", { login: "member" });
 			expect(env.server.attachments.portable(env.channel.id)).toBe(true);
 			expect(env.runtime.runnerState(m1.id).saved).toBe(true);
+			// Stored so: a restart reads it back saved.
+			let stored = await env.storage.machines.get(m1.id);
+			expect(stored).toMatchObject({ plannerTurnId: turn, plannerSaved: true });
+			expect(stored?.plannerJobs).toBeUndefined();
+			await env.restart("crash");
+			await env.runtime.runnersRead();
+			expect(env.runtime.runnerState(m1.id).saved).toBe(true);
+			expect(env.runtime.runnerState(m1.id).savedUnknown).toBeUndefined();
+		} finally {
+			await env.cleanup();
+		}
+	});
+
+	it("a clean job after a saved Planner turn is read back saved after a crash: its runner is released at the usual 10 minutes idle", async () => {
+		let { env, m1, own, jobTurn } = await plannerWithJob(true);
+		try {
+			await jobTurn(true);
+			expect(await env.storage.machines.get(m1.id)).toMatchObject({
+				plannerTurnId: own,
+				plannerSaved: true,
+			});
+			await env.restart("crash");
+			await env.runtime.runnersRead();
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({ saved: true });
+			expect(env.runtime.runnerState(m1.id).savedUnknown).toBeUndefined();
+			await m1.reconnect();
+			await m1.poll([env.channel.id]);
+			let next = await m1.backend(AGENT_FEATURES.portableIdle);
+			await next.next("attached");
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.server.attachments.portable(env.channel.id)).toBe(true);
+			expect(env.runtime.runnerState(m1.id)).toMatchObject({
+				vm: "open",
+				planner: "idle",
+				saved: true,
+			});
+			env.advance(POOL_RUNNER_RELEASE_MS + 1_000);
+			await env.req("GET", "/api/pool/demand", { login: "member" });
+			expect(env.runtime.runnerState(m1.id).vm).not.toBe("open");
+			expect(env.notices).toEqual([]);
 		} finally {
 			await env.cleanup();
 		}
