@@ -406,6 +406,12 @@ mod tests {
 			Ok(())
 		}
 		fn remove_group(&self, _: &str) {}
+		fn pools(&self) -> Vec<(String, crate::jobs::Pool)> {
+			vec![]
+		}
+		fn save_pool(&self, _: &str, _: crate::jobs::Pool) -> Result<(), String> {
+			Ok(())
+		}
 	}
 
 	fn current_user_sid() -> String {

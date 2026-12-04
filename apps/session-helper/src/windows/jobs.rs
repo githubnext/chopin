@@ -37,7 +37,7 @@ windows::core::link!("ntdll.dll" "system" fn NtMakeTemporaryObject(handle: HANDL
 
 use super::sid::{sid_string, token_user};
 use super::STATE_KEY;
-use crate::helper::JobTarget;
+use crate::helper::{JobTarget, Processes};
 use crate::jobs::{is_job_name, launch_words, resolve, sweep, Job, Limits, Sweep, FULL_RATE, LAUNCH_ENV};
 
 /// `JOB_OBJECT_ASSIGN_PROCESS`, `JOB_OBJECT_QUERY` and `READ_CONTROL`: all a launch's account may do
@@ -283,15 +283,28 @@ impl Jobs {
 			unsafe {
 				let _ = LocalFree(Some(HLOCAL(descriptor.0)));
 			}
-			let status = status?;
-			off?;
-			status
+			status?
+				.ok()
+				.map_err(|e| {
+					if e.code() == STATUS_OBJECT_NAME_COLLISION.to_hresult() {
+						format!("A job named {} was there before the helper made it.", job.name)
+					} else {
+						error("make a launch's job", e)
+					}
+				})
+				.map(|()| Owned(made))
+				.and_then(|handle| match off {
+					// Made, with the privilege left on: let go of again, its name with it.
+					Err(err) => {
+						unsafe {
+							let _ = NtMakeTemporaryObject(handle.0);
+						}
+						Err(err)
+					}
+					Ok(()) => Ok(handle),
+				})
 		};
-		if status == STATUS_OBJECT_NAME_COLLISION {
-			return Err(format!("A job named {} was there before the helper made it.", job.name));
-		}
-		status.ok().map_err(|e| error("make a launch's job", e))?;
-		let handle = Owned(made);
+		let handle = status?;
 		if let Err(err) = hold(handle.0, limits, self.processes) {
 			unsafe {
 				let _ = NtMakeTemporaryObject(handle.0);
@@ -452,18 +465,26 @@ fn end(process: HANDLE, pid: u32, launch: &JobTarget) {
 	}
 }
 
-/// Whether a process of the account `sid` in `listed` runs still that the helper could end.
+/// Whether a process of the account `sid` that `listed` lists may run still: any listed, but one
+/// Windows protects (the helper can't end it) that runs still as the account. One that has ended since
+/// it was listed counts: it may have started another first, which only a later list holds; and so does
+/// one whose id another process has by now.
 pub fn agent_runs(sid: &str, listed: &[(u32, String)]) -> bool {
-	listed.iter().filter(|(_, user)| user.eq_ignore_ascii_case(sid)).any(|&(pid, _)| {
-		let Ok(process) = (unsafe {
-			OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid)
-		}) else {
-			return false;
-		};
-		let process = Owned(process);
-		identity(process.0).is_some_and(|(user, _)| user.eq_ignore_ascii_case(sid))
-			&& unsafe { WaitForSingleObject(process.0, 0) } != WAIT_OBJECT_0
-	})
+	listed.iter().filter(|(_, user)| user.eq_ignore_ascii_case(sid)).any(|&(pid, _)| !protected(pid, sid))
+}
+
+/// Whether process `pid` is one of the account `sid` that runs still and that the helper can't end.
+fn protected(pid: u32, sid: &str) -> bool {
+	if unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) }.map(|process| drop(Owned(process))).is_ok() {
+		return false;
+	}
+	let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, pid) })
+	else {
+		return false;
+	};
+	let process = Owned(process);
+	identity(process.0).is_some_and(|(user, _)| user.eq_ignore_ascii_case(sid))
+		&& unsafe { WaitForSingleObject(process.0, 0) } != WAIT_OBJECT_0
 }
 
 /// The user and the Windows session of the process `process`.
@@ -487,10 +508,13 @@ fn identity(process: HANDLE) -> Option<(String, u32)> {
 	}
 }
 
-/// Every process of the machine with a user, by its id and its user's SID; `None` where Windows
-/// won't list them, which decides nothing (`Helper::job_tick`).
-pub fn processes() -> Option<Vec<(u32, String)>> {
-	let mut found = Vec::new();
+/// Every process of the machine, by its id and its user's SID, from one look Windows takes; `None`
+/// where Windows won't list them, which decides nothing (`Helper::job_tick`). Windows reads each
+/// process's user after it lists it: one that ends meanwhile is listed without it (measured: under a
+/// churn of short-lived programs, a few in every thousand looks), and the list isn't whole then. Only
+/// the idle process (id 0) has no user at all.
+pub fn processes() -> Option<Processes> {
+	let mut found = Processes { listed: Vec::new(), whole: true };
 	unsafe {
 		let mut list: *mut WTS_PROCESS_INFOW = std::ptr::null_mut();
 		let mut count = 0u32;
@@ -499,11 +523,10 @@ pub fn processes() -> Option<Vec<(u32, String)>> {
 			return (count == 0).then_some(found);
 		}
 		for process in std::slice::from_raw_parts(list, count as usize) {
-			if process.pUserSid.is_invalid() {
-				continue;
-			}
-			if let Some(sid) = sid_string(process.pUserSid) {
-				found.push((process.ProcessId, sid));
+			match (!process.pUserSid.is_invalid()).then(|| sid_string(process.pUserSid)).flatten() {
+				Some(sid) => found.listed.push((process.ProcessId, sid)),
+				None if process.ProcessId != 0 => found.whole = false,
+				None => {}
 			}
 		}
 		WTSFreeMemory(list.cast());
@@ -599,6 +622,7 @@ mod tests {
 		super::super::endpoints::enable_debug_privilege().unwrap();
 		let winlogon = processes()
 			.unwrap()
+			.listed
 			.into_iter()
 			.filter(|(_, sid)| sid == SYSTEM)
 			.find_map(|(pid, _)| {
@@ -709,7 +733,7 @@ mod tests {
 		said[at..].split(' ').next().unwrap().parse().unwrap()
 	}
 
-	const HOG: &str = "$held = New-Object Collections.ArrayList; $mb = 0\ntry { while ($true) { [void]$held.Add([byte[]]::new(16MB)); $mb += 16 } } catch { \"hog stopped at $mb MiB: $($_.Exception.InnerException.GetType().Name)\" }\n$held.Clear(); 'still running'\n";
+	const HOG: &str = "$held = New-Object Collections.ArrayList; $mb = 0\ntry { while ($true) { [void]$held.Add([byte[]]::new(16MB)); $mb += 16 } } catch { $e = $_.Exception; while ($e.InnerException) { $e = $e.InnerException }; \"hog stopped at $mb MiB: $($e.GetType().Name)\" }\n$held.Clear(); 'still running'\n";
 
 	#[test]
 	fn a_launchs_programs_are_held_to_its_memory_and_cpu_and_none_leaves_its_job() {
@@ -1151,14 +1175,21 @@ $burn | Stop-Process -Force
 	}
 
 	#[test]
-	fn an_account_runs_while_a_process_of_it_the_helper_could_end_does() {
+	fn an_account_may_run_while_a_listed_process_of_it_does_or_ended_since_it_was_listed() {
 		if !admin() {
 			return;
 		}
 		super::super::endpoints::enable_debug_privilege().unwrap();
-		assert!(agent_runs(&me(), &processes().unwrap()));
+		let me = me();
+		assert!(agent_runs(&me, &processes().unwrap().listed));
 		let account = Account::new("chopin-job-c");
-		assert!(!agent_runs(&account.sid, &processes().unwrap()));
+		assert!(!agent_runs(&account.sid, &processes().unwrap().listed));
+		// Listed, then ended before the look: it may have started another first, so it counts.
+		let pid = wmi_process();
+		let listed = [(pid, me.clone())];
+		stop(pid);
+		assert!(ended(pid));
+		assert!(agent_runs(&me, &listed));
 	}
 
 	#[test]

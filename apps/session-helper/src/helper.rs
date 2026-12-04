@@ -56,8 +56,14 @@ pub struct Record {
 	pub job: Option<Job>,
 }
 
-/// The machine's processes, at one moment: each one's id and its user's SID.
-pub type Processes = Vec<(u32, String)>;
+/// The machine's processes, at one moment: each one's id and its user's SID; and whether every
+/// process listed was read whole. Windows lists a process that ends while it is listed without its
+/// user, and that one may have been any account's.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Processes {
+	pub listed: Vec<(u32, String)>,
+	pub whole: bool,
+}
 
 /// A launch whose account's processes the sweep looks at: a live one's join its job; an ending one's
 /// (its record deleting) all end, wherever they run, until none is left.
@@ -151,13 +157,15 @@ pub trait Platform {
 	}
 	/// The machine's processes now, or `None` where Windows wouldn't list them.
 	fn processes(&self) -> Option<Processes> {
-		Some(Vec::new())
+		Some(Processes { listed: Vec::new(), whole: true })
 	}
 	/// Every process of each launch's account in `processes` joins its job, or ends where it can't,
 	/// or, for an ending launch, ends (`crate::jobs::sweep`).
 	fn sweep_jobs(&self, _launches: &[JobTarget], _processes: &[(u32, String)]) {}
-	/// Whether a process of the account `sid` in `processes` still runs that the helper could end (a
-	/// protected process Windows runs for it can't be, and isn't counted).
+	/// Whether a process of the account `sid` that `processes` lists may run still: any listed but a
+	/// protected one Windows runs for the account, which the helper can't end, while it runs. One that
+	/// has ended since it was listed counts: it may have started another first, which only a later list
+	/// holds.
 	fn agent_runs(&self, _sid: &str, _processes: &[(u32, String)]) -> bool {
 		false
 	}
@@ -224,6 +232,10 @@ pub trait Store {
 	fn groups(&self) -> Vec<Group>;
 	fn save_group(&self, group: &Group) -> Result<(), String>;
 	fn remove_group(&self, name: &str);
+	/// Each Chopin's limits for its launches together, by app id, as its connector last said.
+	fn pools(&self) -> Vec<(String, Pool)>;
+	/// Keeps `pool` as the limits of the Chopin of `app_id`, for a helper that starts again.
+	fn save_pool(&self, app_id: &str, pool: Pool) -> Result<(), String>;
 }
 
 /// How an attach may go on: a new compartment for `session` and `sid`, or the one already given,
@@ -339,12 +351,12 @@ impl<P: Platform, S: Store> Helper<P, S> {
 	pub fn new(platform: P, store: S, owner: String) -> Self {
 		Self {
 			platform,
-			store,
 			owner,
 			lock: Mutex::new(()),
 			stopping: AtomicBool::new(false),
-			pools: Mutex::new(BTreeMap::new()),
+			pools: Mutex::new(store.pools().into_iter().collect()),
 			applied: Mutex::new(BTreeMap::new()),
+			store,
 		}
 	}
 
@@ -363,6 +375,14 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			}
 			Request::Pool { app_id, pool } => {
 				let _guard = self.lock();
+				// Kept, so a helper that starts again holds a launch attached before it is told it again to
+				// the pool, as every other.
+				let known = self.pools.lock().unwrap_or_else(|e| e.into_inner()).get(&app_id).copied();
+				if known != Some(pool) {
+					if let Err(error) = self.store.save_pool(&app_id, pool) {
+						return Response::refused("pool-failed", error);
+					}
+				}
 				self.pools.lock().unwrap_or_else(|e| e.into_inner()).insert(app_id.clone(), pool);
 				if let Err(error) = self.pool_apply_locked(&app_id, None) {
 					return Response::refused("pool-failed", error);
@@ -759,9 +779,10 @@ impl<P: Platform, S: Store> Helper<P, S> {
 	/// Sets each job of the Chopin of `app_id` to the limits its pool gives it now, `joining` (a job
 	/// for the account of the given SID, about to be made) among them, using nothing yet: every limit
 	/// that falls first, then the new job made, then those that rise, so that together they never
-	/// pass the pool on the way. A pool the helper wasn't told yet (it started again since) changes
-	/// no job: each keeps the limits it has, and one joining is made at its share. Caller must hold
-	/// `self.lock`.
+	/// pass the pool on the way: where a limit can't be lowered, no job is made and none rises, and the
+	/// next pass tries again. A Chopin the helper was never told the pool of changes no job: each keeps
+	/// the limits it has, and one joining is made at its share. The helper keeps every pool it is told,
+	/// so one that starts again knows them. Caller must hold `self.lock`.
 	fn pool_apply_locked(&self, app_id: &str, joining: Option<(&Job, &str)>) -> Result<(), String> {
 		let Some(pool) = self.pools.lock().unwrap_or_else(|e| e.into_inner()).get(app_id).copied() else {
 			if let Some((job, sid)) = joining {
@@ -806,6 +827,10 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		let mut errors = Vec::new();
 		for (step, limits) in [lowered(&old, &new[..jobs.len()]), new[..jobs.len()].to_vec()].iter().enumerate() {
 			if step == 1 {
+				// A limit still above where it was to fall: the others would pass the pool beside it.
+				if !errors.is_empty() {
+					return Err(errors.join("; "));
+				}
 				if let Some((job, sid)) = joining {
 					self.platform.create_job(job, sid, new[jobs.len()])?;
 					applied.insert(job.name.clone(), new[jobs.len()]);
@@ -1069,14 +1094,14 @@ impl<P: Platform, S: Store> Helper<P, S> {
 	/// launch's job, or ends where it can't (`crate::jobs::sweep`); every process of an ending launch's
 	/// account ends, and its record, with nothing else left to undo, goes once none is left.
 	///
-	/// The machine's processes are listed once a pass, and the sweep works through them, both outside
-	/// `self.lock`, which holds only the moments the records are read and one is removed: requests on
-	/// the pipe, and the watchers that deny the endpoints again, never wait on a sweep. A pass where
-	/// Windows won't list them decides nothing, and the next one looks again. A launch the sweep is told
-	/// of as live but detached meanwhile has its processes put in a job the helper holds no more, or
-	/// none (`Platform::sweep_jobs`), and the next pass ends them.
+	/// A pass reads the records first, and lists the machine's processes after: an ending launch is
+	/// judged only from a list taken once it was ending, so nothing its stop left, nor started since, is
+	/// missed. With no launch to look after, it lists nothing. The list is taken, and the sweep works
+	/// through it, outside `self.lock`, which holds only the moments the records are read and one is
+	/// removed: requests on the pipe, and the watchers that deny the endpoints again, never wait on a
+	/// sweep. A pass whose list Windows refuses decides nothing; one whose list holds a process without
+	/// its user (it ended as it was listed) forgets no launch; the next pass looks again.
 	pub fn job_tick(&self) {
-		let Some(processes) = self.platform.processes() else { return };
 		let targets: Vec<JobTarget> = {
 			let _guard = self.lock();
 			self.store
@@ -1096,15 +1121,16 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		if targets.is_empty() {
 			return;
 		}
-		// The ending launches of whose accounts nothing ran when the list was taken, decided before the
-		// sweep ends anything: one whose process the sweep ends now may have started another since, which
-		// only the next pass's list holds.
+		let Some(processes) = self.platform.processes() else { return };
+		// The ending launches nothing of whose accounts may run, decided before the sweep ends anything:
+		// a process listed that ended since, by the sweep or of itself, may have started another first,
+		// which only the next pass's list holds.
 		let idle: Vec<String> = targets
 			.iter()
-			.filter(|t| t.ending && !self.platform.agent_runs(&t.sid, &processes))
+			.filter(|t| t.ending && processes.whole && !self.platform.agent_runs(&t.sid, &processes.listed))
 			.map(|t| t.sid.clone())
 			.collect();
-		self.platform.sweep_jobs(&targets, &processes);
+		self.platform.sweep_jobs(&targets, &processes.listed);
 		let _guard = self.lock();
 		for record in self.store.records().iter().filter(|r| r.deleting && r.job.is_some()) {
 			if self.finished_locked(record, Some(&idle)) {
@@ -1350,8 +1376,8 @@ mod tests {
 		jobs: usize,
 		job_memory: BTreeMap<String, u64>,
 		fail_job: bool,
-		/// The accounts a process of which still runs.
-		running: Vec<String>,
+		/// The processes that run, by id and account.
+		running: Vec<(u32, String)>,
 		/// Windows won't list the machine's processes.
 		unlisted: bool,
 		/// The limits jobs that outlived a helper hold, by name.
@@ -1360,6 +1386,16 @@ mod tests {
 		gate: Option<Arc<std::sync::Barrier>>,
 		/// A sweep of an ending launch ends what of its account runs, as Windows' does.
 		ends: bool,
+		/// Once listed, the process of the first id ends of itself, having started the second.
+		forks: Option<(u32, (u32, String))>,
+		/// What happens once the list is taken, before anything else of the pass.
+		on_list: Option<Box<dyn FnOnce() + Send>>,
+		/// The processes the helper can't end.
+		protected: Vec<u32>,
+		/// The list holds a process without its user.
+		torn: bool,
+		/// Windows refuses to change a job's limits.
+		refuse_hold: bool,
 	}
 
 	#[derive(Default)]
@@ -1503,15 +1539,34 @@ mod tests {
 			self.lock().calls.push(format!("release {name}"));
 		}
 		fn set_job_limits(&self, name: &str, limits: Limits) -> Result<(), String> {
-			self.lock().calls.push(format!("hold {name} to {} MiB {}", limits.memory / MIB, limits.rate));
+			let mut s = self.lock();
+			if s.refuse_hold {
+				return Err(format!("Windows wouldn't set {name}'s limits."));
+			}
+			s.calls.push(format!("hold {name} to {} MiB {}", limits.memory / MIB, limits.rate));
 			Ok(())
 		}
 		fn job_memory(&self, name: &str) -> Option<u64> {
 			self.lock().job_memory.get(name).copied()
 		}
 		fn processes(&self) -> Option<Processes> {
-			let s = self.lock();
-			(!s.unlisted).then(|| s.running.iter().map(|sid| (0, sid.clone())).collect())
+			let mut s = self.lock();
+			if s.unlisted {
+				return None;
+			}
+			let listed = s.running.clone();
+			let whole = !s.torn;
+			// What ends of itself once it was listed, having started what the list doesn't hold.
+			if let Some((ended, started)) = s.forks.take() {
+				s.running.retain(|(pid, _)| *pid != ended);
+				s.running.push(started);
+			}
+			let hook = s.on_list.take();
+			drop(s);
+			if let Some(hook) = hook {
+				hook();
+			}
+			Some(Processes { listed, whole })
 		}
 		fn sweep_jobs(&self, launches: &[JobTarget], _processes: &[(u32, String)]) {
 			let gate = self.lock().gate.clone();
@@ -1526,14 +1581,17 @@ mod tests {
 			{
 				let mut s = self.lock();
 				if s.ends {
-					s.running.retain(|sid| !launches.iter().any(|l| l.ending && l.sid == *sid));
+					s.running.retain(|(_, sid)| !launches.iter().any(|l| l.ending && l.sid == *sid));
 				}
 			}
 			self.lock().calls.push(format!("sweep {}", said.join(", ")));
 		}
 		fn agent_runs(&self, sid: &str, processes: &[(u32, String)]) -> bool {
-			// Listed, and running still when it is looked at, as Windows tells.
-			processes.iter().any(|(_, s)| s == sid) && self.lock().running.iter().any(|s| s == sid)
+			// Any listed, but a protected one running still.
+			let s = self.lock();
+			processes.iter().any(|(pid, p)| {
+				p == sid && !(s.protected.contains(pid) && s.running.iter().any(|(running, _)| running == pid))
+			})
 		}
 		fn host_processors(&self) -> u32 {
 			16
@@ -1633,8 +1691,11 @@ mod tests {
 		}
 	}
 
+	/// The records, the groups and the pools a store keeps.
+	type Kept = (BTreeMap<String, Record>, BTreeMap<String, Group>, BTreeMap<String, Pool>);
+
 	#[derive(Default)]
-	struct Memory(StdMutex<(BTreeMap<String, Record>, BTreeMap<String, Group>)>);
+	struct Memory(StdMutex<Kept>);
 
 	impl Store for &Memory {
 		fn records(&self) -> Vec<Record> {
@@ -1666,6 +1727,13 @@ mod tests {
 		fn remove_group(&self, name: &str) {
 			self.0.lock().unwrap().1.remove(name);
 		}
+		fn pools(&self) -> Vec<(String, Pool)> {
+			self.0.lock().unwrap().2.iter().map(|(app, pool)| (app.clone(), *pool)).collect()
+		}
+		fn save_pool(&self, app_id: &str, pool: Pool) -> Result<(), String> {
+			self.0.lock().unwrap().2.insert(app_id.into(), pool);
+			Ok(())
+		}
 	}
 
 	impl Store for Arc<Memory> {
@@ -1689,6 +1757,12 @@ mod tests {
 		}
 		fn remove_group(&self, name: &str) {
 			(&**self).remove_group(name)
+		}
+		fn pools(&self) -> Vec<(String, Pool)> {
+			(&**self).pools()
+		}
+		fn save_pool(&self, app_id: &str, pool: Pool) -> Result<(), String> {
+			(&**self).save_pool(app_id, pool)
 		}
 	}
 
@@ -2529,7 +2603,7 @@ mod tests {
 		let helper = Helper::new(&fake, &memory, OWNER.into());
 		helper.handle(OWNER, launch("E3-M6", 4096, 2));
 		// Its session's stop left a process of its account.
-		fake.lock().running.push("S-1-5-21-1-2-3-1006".into());
+		fake.lock().running.push((7, "S-1-5-21-1-2-3-1006".into()));
 		assert_eq!(helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() }), Response::Done { ok: true });
 		assert!((&memory).records()[0].deleting, "its record goes only once nothing of it runs");
 		// Every sweep ends what of its account runs, wherever it runs, its job let go of.
@@ -2664,7 +2738,7 @@ mod tests {
 		let memory = Memory::default();
 		let helper = Helper::new(&fake, &memory, OWNER.into());
 		helper.handle(OWNER, launch("E3-M6", 4096, 2));
-		fake.lock().running.push("S-1-5-21-1-2-3-1006".into());
+		fake.lock().running.push((7, "S-1-5-21-1-2-3-1006".into()));
 		fake.lock().ends = true;
 		helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() });
 		// This pass ends what ran, which may have started more since the list was taken: kept.
@@ -2676,5 +2750,116 @@ mod tests {
 		helper.job_tick();
 		assert!((&memory).records().is_empty());
 		assert!(fake.lock().calls.contains(&"release job1".to_string()));
+	}
+
+	const AGENT: &str = "S-1-5-21-1-2-3-1006";
+
+	#[test]
+	fn a_launchs_process_that_ends_of_itself_after_the_list_having_started_another_keeps_it() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		helper.handle(OWNER, launch("E3-M6", 4096, 2));
+		fake.lock().running.push((7, AGENT.into()));
+		helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() });
+		// Listed, it starts another, and ends before the pass looks again: the double fork.
+		fake.lock().forks = Some((7, (8, AGENT.into())));
+		helper.job_tick();
+		assert_eq!((&memory).records().len(), 1, "what it started may run, and only a later list holds it");
+		// The next list holds that one: the sweep ends it, and the pass after forgets the launch.
+		fake.lock().ends = true;
+		helper.job_tick();
+		assert_eq!((&memory).records().len(), 1);
+		helper.job_tick();
+		assert!((&memory).records().is_empty());
+	}
+
+	#[test]
+	fn a_launch_detached_after_a_pass_listed_the_processes_is_judged_by_a_later_list() {
+		let fake = Arc::new(fake());
+		let memory = Arc::new(Memory::default());
+		let helper = Helper::new(fake.clone(), memory.clone(), OWNER.into());
+		helper.handle(OWNER, launch("E3-M6", 4096, 2));
+		// Once the pass has read its records: the account starts a process, and the launch is detached,
+		// its stop leaving that process.
+		let (on_fake, on_memory) = (fake.clone(), memory.clone());
+		fake.lock().on_list = Some(Box::new(move || {
+			on_fake.lock().running.push((9, AGENT.into()));
+			let mut record = on_memory.records().remove(0);
+			record.deleting = true;
+			record.attached = false;
+			on_memory.update_if_match(&record.agent, &record.namespace, &record).unwrap();
+		}));
+		helper.job_tick();
+		helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() });
+		assert_eq!(memory.records().len(), 1, "a list taken before it was ending doesn't judge it");
+		helper.job_tick();
+		assert_eq!(memory.records().len(), 1, "the list after holds what its stop left");
+	}
+
+	#[test]
+	fn a_list_that_holds_a_process_without_its_user_forgets_no_launch() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		helper.handle(OWNER, launch("E3-M6", 4096, 2));
+		helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() });
+		// A process ended as Windows listed it, without its user, which may have been the launch's.
+		fake.lock().torn = true;
+		helper.job_tick();
+		assert_eq!((&memory).records().len(), 1);
+		fake.lock().torn = false;
+		helper.job_tick();
+		assert!((&memory).records().is_empty());
+	}
+
+	#[test]
+	fn a_protected_process_windows_runs_for_the_account_doesnt_keep_its_launch() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		helper.handle(OWNER, launch("E3-M6", 4096, 2));
+		fake.lock().running.push((3, AGENT.into()));
+		fake.lock().protected.push(3);
+		helper.handle(OWNER, Request::Detach { agent: "E3-M6".into() });
+		helper.job_tick();
+		assert!((&memory).records().is_empty());
+	}
+
+	#[test]
+	fn a_helper_that_started_again_holds_a_launch_attached_before_it_is_told_the_pool_to_it() {
+		let fake = fake();
+		another(&fake);
+		let memory = Memory::default();
+		let first = Helper::new(&fake, &memory, OWNER.into());
+		first.handle(OWNER, Request::Pool { app_id: APP.into(), pool: Pool { memory_mib: 6144, cpus: None } });
+		first.handle(OWNER, launch("E3-M6", 4096, 2));
+		fake.lock().job_memory.insert("job1".into(), 1024 * MIB);
+		// Started again, and a launch attaches before the connector says the pool again.
+		let again = Helper::new(&fake, &memory, OWNER.into());
+		again.recover();
+		fake.lock().calls.clear();
+		again.handle(OWNER, launch("K7-A8", 4096, 2));
+		// Of 6 GiB, 1 used: 5 left, 2.5 to each. The first falls before the second is made.
+		let calls = fake.lock().calls.clone();
+		assert_eq!(calls[0], "hold job1 to 3584 MiB 1250", "{calls:?}");
+		assert_eq!(calls[1], "make job2 for S-1-5-21-1-2-3-1007 at 2560 MiB 1250", "{calls:?}");
+	}
+
+	#[test]
+	fn a_limit_that_cant_be_lowered_makes_no_job_and_raises_none() {
+		let fake = fake();
+		another(&fake);
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		helper.handle(OWNER, Request::Pool { app_id: APP.into(), pool: Pool { memory_mib: 6144, cpus: None } });
+		helper.handle(OWNER, launch("E3-M6", 4096, 2));
+		fake.lock().job_memory.insert("job1".into(), 1024 * MIB);
+		fake.lock().refuse_hold = true;
+		fake.lock().calls.clear();
+		assert!(matches!(helper.handle(OWNER, launch("K7-A8", 4096, 2)), Response::Refused { code: "job-failed", .. }));
+		let calls = fake.lock().calls.clone();
+		assert!(!calls.iter().any(|c| c.starts_with("make")), "{calls:?}");
+		assert!(!calls.iter().any(|c| c.starts_with("hold job1 to 4096")), "{calls:?}");
 	}
 }
