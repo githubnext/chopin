@@ -392,6 +392,7 @@ const STEPS: Record<string, string> = {
 	stage: "checking the programs this chopin carries",
 	programs: "putting the programs in place",
 	helper: "the session helper",
+	network: "checking that Windows makes each launch a network of its own",
 	projfs: "turning on the Projected File System",
 	ntlm: "the NTLM setting for file shares",
 	exception: "the file-share servers NTLM sign-ins are allowed to",
@@ -419,6 +420,8 @@ export function saidWords(
 			return { line: `Installed and started the session helper, for ${who}.` };
 		case "helper-running":
 			return { line: `The session helper was already installed and running, for ${who}.` };
+		case "network":
+			return { line: "Windows makes each launch a network of its own here." };
 		case "projfs":
 			return {
 				line: `Turned on the Projected File System${

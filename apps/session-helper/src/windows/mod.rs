@@ -51,6 +51,8 @@ pub fn main(args: Vec<String>) -> i32 {
 		["launch", job] => return jobs::launch(job),
 		["install", owner] => service::install(owner),
 		["uninstall"] => service::uninstall(),
+		// What setup asks before it is done: whether Windows gives a launch a network of its own here.
+		["probe"] => crate::helper::probe_network(&platform::WindowsPlatform::new()),
 		["service"] => service::run(),
 		["console"] => {
 			if let Err(err) = endpoints::enable_debug_privilege() {
@@ -71,7 +73,7 @@ pub fn main(args: Vec<String>) -> i32 {
 				served
 			})
 		}
-		_ => Err("Usage: chopin-session-helper install <owner SID> | uninstall".into()),
+		_ => Err("Usage: chopin-session-helper install <owner SID> | uninstall | probe".into()),
 	};
 	match result {
 		Ok(()) => 0,

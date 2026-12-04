@@ -29,10 +29,11 @@ const HELPER_FIX =
 	"Run `chopin windows setup` from your own shell; Windows asks an administrator to approve it.";
 
 /**
- * The least version of the helper this chopin works with: the first that holds each launch's session
- * to its share of the machine (`attach` with a share, and `pool`).
+ * The least version of the helper this chopin works with: the first that says whether Windows gives
+ * a launch a network of its own here (`probe`), after the first that held each launch's session to
+ * its share of the machine (`attach` with a share, and `pool`).
  */
-export const HELPER_VERSION = "0.2.0";
+export const HELPER_VERSION = "0.3.0";
 
 /** A version's numbers, major first, or undefined if it isn't one. */
 function versionParts(text: string) {
@@ -120,6 +121,11 @@ export type SessionHelper = {
 	sweep(): Promise<string[]>;
 	/** The helper's version, or a `HelperRefused` saying why it can't be reached. */
 	status(): Promise<string>;
+	/**
+	 * Whether Windows gives a launch a network of its own here: the helper makes one and deletes it
+	 * again. A `HelperRefused` says which step Windows refused, in its words.
+	 */
+	probe(): Promise<void>;
 	/**
 	 * The owner's launches the helper found must end, by agent account, with why: one that reached
 	 * the DNS Client in the moment after its restart, before it denied the launch again.
@@ -277,6 +283,9 @@ export function sessionHelper(
 		},
 		async status() {
 			return (await ask({ op: "status" })).version ?? "unknown";
+		},
+		async probe() {
+			await ask({ op: "probe" });
 		},
 		async ended() {
 			let { ended } = await ask({ op: "status" });

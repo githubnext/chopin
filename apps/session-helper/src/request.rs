@@ -31,6 +31,8 @@ pub enum Request {
 	/// Hold the launches of the Chopin of `app_id` to `pool` together, from now on; and say what
 	/// they use.
 	Pool { app_id: String, pool: Pool },
+	/// Whether Windows gives a launch a network of its own here: one made and deleted again.
+	Probe,
 }
 
 #[derive(Deserialize)]
@@ -251,12 +253,16 @@ pub fn parse(line: &str) -> Result<Request, Response> {
 			none_but(&[])?;
 			Ok(Request::Status)
 		}
+		"probe" => {
+			none_but(&[])?;
+			Ok(Request::Probe)
+		}
 		"pool" => {
 			none_but(&["appId", "memoryMib", "cpus"])?;
 			let cpus = if wire.cpus.is_some() { Some(cpus()?) } else { None };
 			Ok(Request::Pool { app_id: app_id()?, pool: Pool { memory_mib: memory()?, cpus } })
 		}
-		_ => Err(malformed("op isn't attach, detach, join, drop, sweep, status or pool.")),
+		_ => Err(malformed("op isn't attach, detach, join, drop, sweep, status, pool or probe.")),
 	}
 }
 
@@ -306,6 +312,15 @@ mod tests {
 			let line = format!(r#"{{"op":"attach",{}}}"#, fields.join(","));
 			assert!(matches!(parse(&line), Err(Response::Refused { code: "malformed", .. })), "{line}");
 		}
+	}
+
+	#[test]
+	fn a_probe_names_nothing() {
+		assert_eq!(parse(r#"{"op":"probe"}"#), Ok(Request::Probe));
+		assert!(matches!(
+			parse(r#"{"op":"probe","appId":"chopin-0a1b2c3d"}"#),
+			Err(Response::Refused { code: "malformed", .. })
+		));
 	}
 
 	#[test]
