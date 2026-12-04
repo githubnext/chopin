@@ -48,7 +48,7 @@ test("the button names the machine the line placed the Planner on: the person's 
 	});
 	expect(machineButtonLabel(pooled)).toBe("Runs on the pool");
 	let waiting = placement({ planner: { state: "waiting", login: null, machine: null, place: 1 } });
-	expect(machineButtonLabel(waiting)).toBe("Waiting for a machine");
+	expect(machineButtonLabel(waiting)).toBe("Runs on: no machine yet");
 	expect(machineButtonLabel(placement({ planner: { state: "none", login: null, machine: null } })))
 		.toBe("Runs on: no machine");
 	expect(machineButtonLabel(undefined)).toBe("Runs on: no machine");
@@ -102,6 +102,20 @@ test("names the person's own machine a Planner starts on from the socket's word 
 	});
 	expect(plannerMachineName(theirs, { state: "starting", login: "rival" }, "mona", true, true))
 		.toBeUndefined();
+	// While it describes another account's Planner than the word, on whoever's machine, nothing is
+	// said, even of a machine of the person's own the word names.
+	expect(plannerMachineName(theirs, { state: "disconnected", login: "bob" }, "mona", true, true))
+		.toBeNull();
+	expect(
+		plannerMachineName(
+			{ ...theirs, machines: [machine({ id: "M_laptop", label: "laptop" })] },
+			{ state: "starting", login: "mona", machine: "M_laptop" },
+			"mona",
+			true,
+			true,
+		),
+	)
+		.toBeNull();
 	// Loading says nothing yet; attached needs no name.
 	expect(plannerMachineName(undefined, { state: "starting", login: "mona" }, "mona", true, true))
 		.toBeNull();
