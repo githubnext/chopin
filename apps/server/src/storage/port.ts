@@ -62,12 +62,14 @@ import type {
 	LinkResearchTurnJobResult,
 	MachineCredentials,
 	MachineRepository,
+	MachineTokens,
 	MachineVmProblem,
 	McpInvocation,
 	McpInvocationResult,
 	McpInvocationScope,
 	McpSession,
 	PauseBackgroundJob,
+	PendingMachineToken,
 	PlannerCatalog,
 	PlannerCredential,
 	PlannerLinkHold,
@@ -168,7 +170,10 @@ export interface MachineStore {
 	 */
 	fenceResource(resourceId: string, now: Date): Promise<{ machineId?: string }>;
 	get(id: string): Promise<StoredMachine | undefined>;
-	/** Revoked machines are returned too, so callers can tell revocation apart. */
+	/**
+	 * The machine whose token, or pending token, has this hash. Revoked machines are returned too, so
+	 * callers can tell revocation apart.
+	 */
 	byToken(tokenHash: Uint8Array): Promise<StoredMachine | undefined>;
 	/** An owner's unrevoked machines, most recently paired first. */
 	list(userId: string): Promise<StoredMachine[]>;
@@ -179,6 +184,23 @@ export interface MachineStore {
 	rotate(id: string, expectedRevision: number, credentials: MachineCredentials): Promise<boolean>;
 	/** Drop credentials GitHub refused at `expectedRevision`; the owner must pair again. */
 	reauthorize(id: string, expectedRevision: number, now: Date): Promise<boolean>;
+	/**
+	 * Issue `pending` to replace the live machine's token, in place of any pending before it, while
+	 * its token and pending token are still `expected`'s: true only for the one of concurrent calls
+	 * that did.
+	 */
+	issueToken(id: string, expected: MachineTokens, pending: PendingMachineToken): Promise<boolean>;
+	/**
+	 * The live machine's pending token becomes its token, the one it replaces stops naming it, and
+	 * `credentials`, its grant encrypted for the new token at the next revision, its credentials, in
+	 * one write, while its tokens and credential revision are still `expected`'s: true only for the
+	 * one of concurrent calls that did. A machine without credentials is given none.
+	 */
+	replaceToken(
+		id: string,
+		expected: MachineTokens & { pendingHash: Uint8Array; revision?: number },
+		credentials?: MachineCredentials,
+	): Promise<boolean>;
 	/**
 	 * True only for the call that revoked the owner's live machine. Revoking ends its launches' AI
 	 * authority, which only the writer lease's holder counts, so it is written under `lease`, checked

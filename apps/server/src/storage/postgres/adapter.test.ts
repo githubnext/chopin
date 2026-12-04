@@ -1738,6 +1738,7 @@ if (url) {
 				"067_pool_choices",
 				"068_pool_attestation_scaler",
 				"069_pool_draining",
+				"070_machine_token_rotation",
 				"071_one_pool",
 				"072_allowed_teams",
 				"073_github_refusals",

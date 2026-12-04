@@ -12,6 +12,12 @@ import { mkdirSync } from "node:fs";
 /** SYSTEM and the Administrators, who may own what the connector keeps besides its own user. */
 const TRUSTED = ["S-1-5-18", "S-1-5-32-544"];
 
+/**
+ * CREATOR OWNER and OWNER RIGHTS, which an access may name besides those: they stand for whoever
+ * owns what is in the folder, which only those three may make.
+ */
+const OWNERS = ["S-1-3-0", "S-1-3-4"];
+
 /** `FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE`: what Modify grants. */
 const MODIFY = "0x1301bf";
 
@@ -382,12 +388,59 @@ export function takeSid(path: string, sid: string) {
 }
 
 /**
+ * Whether the access of what `handle` opens lets anyone in but chopin's user, SYSTEM and the
+ * Administrators, into it or into what it holds: an entry letting another in, inherited or not, or
+ * none at all. An entry of a kind this doesn't read counts as letting another in.
+ */
+function reachedByOthers(handle: number, path: string) {
+	let k = api();
+	let acl = new BigUint64Array(1);
+	let descriptor = new BigUint64Array(1);
+	// SE_FILE_OBJECT, DACL_SECURITY_INFORMATION.
+	let error = k.GetSecurityInfo(
+		handle as never,
+		1,
+		0x4,
+		null,
+		null,
+		ptr(acl),
+		null,
+		ptr(descriptor),
+	);
+	if (error) throw new Error(`Couldn't read ${path}'s access (Windows error ${error}).`);
+	try {
+		if (!acl[0]) return true;
+		let list = Number(acl[0]);
+		let own = new Set([currentUserSid(), ...TRUSTED, ...OWNERS]);
+		// ACL: its revision, a byte, its size, then how many entries it holds.
+		for (let index = 0; index < read.u16(list as never, 4); index++) {
+			let entry = new BigUint64Array(1);
+			if (!k.GetAce(list as never, index, ptr(entry))) {
+				throw new Error(`Couldn't read ${path}'s access (Windows error ${k.GetLastError()}).`);
+			}
+			let ace = Number(entry[0]);
+			// ACCESS_DENIED_ACE lets no one in; ACCESS_ALLOWED_ACE, its header, its mask, its SID, lets
+			// that SID in.
+			let type = read.u8(ace as never, 0);
+			if (type === 1) continue;
+			if (type !== 0) return true;
+			let sid = sidText(ace + 8);
+			if (!sid || !own.has(sid)) return true;
+		}
+		return false;
+	} finally {
+		k.LocalFree(Number(descriptor[0]) as never);
+	}
+}
+
+/**
  * Makes `path`, chopin's state folder, which holds this machine's token, reachable by its user,
  * SYSTEM and the Administrators alone, and what is in it with it: its access protected, so nothing
  * of where it is reaches it (outside the profile, C:\'s every signed-in user's Modify, every launch's
  * account among them). Made where it isn't there yet. Set through a handle to the folder itself,
  * never what a link in its place leads to; Windows carries the change to what is inside, which
- * keeps its own entries (what chopin lends there).
+ * keeps its own entries (what chopin lends there). Answers whether anyone else could reach it, or
+ * what it holds, before.
  */
 export function protectStateFolder(path: string) {
 	let k = api();
@@ -395,7 +448,7 @@ export function protectStateFolder(path: string) {
 		mkdirSync(path, { recursive: true });
 	} catch { /* Opened below, which says what is wrong. */ }
 	let sddl = `D:P(A;OICI;FA;;;${currentUserSid()})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`;
-	withDescriptor(sddl, descriptor => {
+	return withDescriptor(sddl, descriptor => {
 		let present = new Int32Array(1);
 		let acl = new BigUint64Array(1);
 		let defaulted = new Int32Array(1);
@@ -404,7 +457,8 @@ export function protectStateFolder(path: string) {
 		}
 		// READ_CONTROL | WRITE_DAC; SE_FILE_OBJECT, DACL_SECURITY_INFORMATION |
 		// PROTECTED_DACL_SECURITY_INFORMATION, carried to what is inside.
-		asOwnFolder(path, 0x20000 | 0x40000, handle => {
+		return asOwnFolder(path, 0x20000 | 0x40000, handle => {
+			let reached = reachedByOthers(handle, path);
 			let error = k.SetSecurityInfo(
 				handle as never,
 				1,
@@ -415,6 +469,63 @@ export function protectStateFolder(path: string) {
 				null,
 			);
 			if (error) throw new Error(`Couldn't make ${path} yours alone (Windows error ${error}).`);
+			return reached;
 		});
 	});
+}
+
+/**
+ * What is at `path`, read through a handle to it, never what a link there leads to: whether
+ * chopin's user, SYSTEM or the Administrators own it, how many names it has, and whether it is a
+ * folder. None where nothing is; one whose owner chopin may not read is another's.
+ */
+export function stateEntry(
+	path: string,
+): { owned: boolean; links: number; folder: boolean } | undefined {
+	let k = api();
+	let name = wide(path);
+	// READ_CONTROL | FILE_READ_ATTRIBUTES; FILE_SHARE_READ | WRITE | DELETE, OPEN_EXISTING,
+	// FILE_FLAG_BACKUP_SEMANTICS (a folder too) | FILE_FLAG_OPEN_REPARSE_POINT (the link itself).
+	let handle = k.CreateFileW(
+		ptr(name),
+		0x20000 | 0x80,
+		0x7,
+		null,
+		3,
+		0x02000000 | 0x00200000,
+		null,
+	);
+	if (!valid(handle)) {
+		let error = k.GetLastError();
+		// ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND; ERROR_ACCESS_DENIED.
+		if (error === 2 || error === 3) return undefined;
+		if (error === 5) return { owned: false, links: 1, folder: false };
+		throw new Error(`Couldn't open ${path} (Windows error ${error}).`);
+	}
+	try {
+		// BY_HANDLE_FILE_INFORMATION: its attributes first, how many names it has eleventh.
+		let info = new Uint32Array(13);
+		if (!k.GetFileInformationByHandle(handle, ptr(info))) {
+			throw new Error(`Couldn't read what ${path} is (Windows error ${k.GetLastError()}).`);
+		}
+		let owner = new BigUint64Array(1);
+		let descriptor = new BigUint64Array(1);
+		// SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION.
+		let error = k.GetSecurityInfo(handle, 1, 0x1, ptr(owner), null, null, null, ptr(descriptor));
+		if (error) throw new Error(`Couldn't read who owns ${path} (Windows error ${error}).`);
+		let sid: string | undefined;
+		try {
+			sid = sidText(Number(owner[0]));
+		} finally {
+			k.LocalFree(Number(descriptor[0]) as never);
+		}
+		return {
+			owned: !!sid && [currentUserSid(), ...TRUSTED].includes(sid),
+			links: info[10]!,
+			// FILE_ATTRIBUTE_DIRECTORY.
+			folder: !!(info[0]! & 0x10),
+		};
+	} finally {
+		k.CloseHandle(handle);
+	}
 }

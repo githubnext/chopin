@@ -1,4 +1,6 @@
-import { createHash, hkdfSync, randomBytes } from "node:crypto";
+import { createHash, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
+
+import { MACHINE_TOKEN_ISSUE_MS, MACHINE_TOKEN_PENDING_MS } from "@chopin/protocol/connector";
 
 import { GitHubError, GitHubTokenError } from "../github/client";
 import { decrypted, encrypted, imported } from "./session";
@@ -84,6 +86,13 @@ function digest(token: string): Uint8Array {
 	return new Uint8Array(createHash("sha256").update(token).digest());
 }
 
+function same(a: Uint8Array, b: Uint8Array) {
+	return a.length === b.length && timingSafeEqual(a, b);
+}
+
+/** What `issueToken` answers: the new token, or how long until one may be issued. */
+export type IssuedToken = { token: string } | { retryAfterMs: number };
+
 /**
  * Durable machine credentials: a bearer token stored only as a hash, and the owner's GitHub App
  * user token pair for that machine, encrypted like hosted browser sessions under a separate key.
@@ -162,12 +171,92 @@ export class Machines {
 		return { machine, token };
 	}
 
-	/** The live machine a bearer token names. */
+	/**
+	 * The live machine a bearer token names: its token, or a pending one (`issueToken`), whose first
+	 * use makes it the machine's token, so the one it replaced stops working.
+	 */
 	async authenticate(token: string): Promise<StoredMachine> {
-		let machine = TOKEN.test(token)
-			? await this.#storage.machines.byToken(digest(token))
-			: undefined;
+		if (!TOKEN.test(token)) return this.#live(undefined);
+		let hash = digest(token);
+		let machine = await this.#storage.machines.byToken(hash);
+		if (machine && !same(machine.tokenHash, hash)) machine = await this.#promote(machine, hash);
 		return this.#live(machine);
+	}
+
+	/**
+	 * A new token for `machine`, which replaces its token at its first use (`authenticate`). Until
+	 * then, and for good if it goes unused for MACHINE_TOKEN_PENDING_MS, the token it was to replace
+	 * still works, so a machine that never stored it isn't locked out. One is issued at most every
+	 * MACHINE_TOKEN_ISSUE_MS, replacing any still pending; of concurrent calls, one is issued.
+	 */
+	async issueToken(machine: StoredMachine): Promise<IssuedToken> {
+		let now = this.#clock();
+		let last = Math.max(
+			machine.pendingToken?.issuedAt.getTime() ?? 0,
+			(machine.tokenIssuedAt ?? machine.createdAt).getTime(),
+		);
+		if (now.getTime() < last + MACHINE_TOKEN_ISSUE_MS) {
+			return { retryAfterMs: last + MACHINE_TOKEN_ISSUE_MS - now.getTime() };
+		}
+		let token = TOKEN_PREFIX + randomBytes(32).toString("base64url");
+		let issued = await this.#storage.machines.issueToken(
+			machine.id,
+			{
+				tokenHash: machine.tokenHash,
+				...machine.pendingToken ? { pendingHash: machine.pendingToken.hash } : {},
+			},
+			{ hash: digest(token), issuedAt: now },
+		);
+		return issued ? { token } : { retryAfterMs: MACHINE_TOKEN_ISSUE_MS };
+	}
+
+	/**
+	 * Makes the pending token `hash` the machine's token, its credentials, which are bound to its
+	 * token, encrypted for the new one in the same write. A pending token unused for
+	 * MACHINE_TOKEN_PENDING_MS, or replaced by a newer one, names no machine. Of concurrent calls one
+	 * writes and the others find it written.
+	 */
+	async #promote(found: StoredMachine, hash: Uint8Array): Promise<StoredMachine | undefined> {
+		let machine: StoredMachine | undefined = found;
+		for (let attempt = 0; machine; attempt++) {
+			if (same(machine.tokenHash, hash) || machine.revokedAt) return machine;
+			let pending = machine.pendingToken;
+			if (
+				!pending || !same(pending.hash, hash)
+				|| pending.issuedAt.getTime() + MACHINE_TOKEN_PENDING_MS <= this.#clock().getTime()
+			) return undefined;
+			if (attempt === 5) {
+				throw new Error(`machine ${machine.id} kept changing while its token was replaced`);
+			}
+			if (machine.credentials && !this.#key) throw new MachineError("machine-reauthorize");
+			let grant = machine.credentials ? await this.#grant(machine) : undefined;
+			let promoted: StoredMachine = {
+				...machine,
+				tokenHash: hash,
+				tokenIssuedAt: pending.issuedAt,
+			};
+			delete promoted.pendingToken;
+			let next = grant && { ...grant, revision: grant.revision + 1 };
+			let credentials = next && await this.#encrypt(promoted, next);
+			if (
+				await this.#storage.machines.replaceToken(
+					machine.id,
+					{
+						tokenHash: machine.tokenHash,
+						pendingHash: hash,
+						...grant ? { revision: grant.revision } : {},
+					},
+					credentials,
+				)
+			) {
+				if (next) this.#grants.set(machine.id, next);
+				return { ...promoted, ...credentials ? { credentials } : {} };
+			}
+			// Changed since it was read: its credentials by a refresh, or its tokens by another call.
+			this.#grants.delete(machine.id);
+			machine = await this.#storage.machines.get(machine.id);
+		}
+		return undefined;
 	}
 
 	/** Reload a machine by id, refusing it once revoked or awaiting re-authorization. */
@@ -323,7 +412,19 @@ export class Machines {
 		let cached = this.#grants.get(machine.id);
 		if (cached) return cached;
 		let stored = await this.current(machine.id);
-		if (!stored.credentials || !this.#key) throw new MachineError("machine-reauthorize");
+		let read = await this.#decrypt(stored);
+		if (!read) throw new MachineError("machine-reauthorize");
+		if (read.moved) return this.#move(stored, read.grant);
+		this.#grants.set(machine.id, read.grant);
+		return read.grant;
+	}
+
+	/**
+	 * The grant `stored` holds, and whether it was stored under one of the origins the deployment
+	 * moved from; none where it holds none that can be read.
+	 */
+	async #decrypt(stored: StoredMachine): Promise<{ grant: Grant; moved: boolean } | undefined> {
+		if (!stored.credentials || !this.#key) return undefined;
 		let { revision } = stored.credentials;
 		let value: unknown;
 		let moved = false;
@@ -344,12 +445,12 @@ export class Machines {
 		if (
 			typeof grant?.accessToken !== "string" || typeof grant.refreshToken !== "string"
 			|| typeof grant.accessExpiresAt !== "number" || typeof grant.refreshExpiresAt !== "number"
-		) throw new MachineError("machine-reauthorize");
+		) return undefined;
 		// Nothing kept says when GitHub last took it, so no later than the machine's pairing.
-		let restored = { ...grant, revision, validAt: stored.createdAt.getTime() } as Grant;
-		if (moved) return this.#move(stored, restored);
-		this.#grants.set(machine.id, restored);
-		return restored;
+		return {
+			grant: { ...grant, revision, validAt: stored.createdAt.getTime() } as Grant,
+			moved,
+		};
 	}
 
 	/**
@@ -406,20 +507,39 @@ export class Machines {
 			if (err instanceof GitHubTokenError && err.terminal) return this.#refused(machine, from);
 			throw err;
 		}
-		let next = this.#fromGrant(issued, from.revision + 1);
-		let saved = await this.#storage.machines.rotate(
-			machine.id,
-			from.revision,
-			await this.#encrypt(machine, next),
-		);
+		let next = await this.#store(machine.id, from, this.#fromGrant(issued, from.revision + 1));
 		this.#options.invalidate?.(from.accessToken);
-		if (!saved) {
+		if (!next) {
 			this.#forget(machine.id);
 			await this.current(machine.id);
 			throw new MachineError("machine-reauthorize");
 		}
 		this.#grants.set(machine.id, next);
 		return next;
+	}
+
+	/**
+	 * Stores `next`, the grant GitHub issued for `from`'s refresh token, encrypted for the machine's
+	 * token as it is now, never as a caller read it before the token was replaced. Replacing the token
+	 * stores `from` again for the new one at the next revision, so `next` goes after that; any other
+	 * write since `from` was read stores nothing.
+	 */
+	async #store(id: string, from: Grant, next: Grant): Promise<Grant | undefined> {
+		let revision = from.revision;
+		for (let attempt = 0; attempt < 5; attempt++) {
+			let stored = await this.#storage.machines.get(id);
+			if (!stored?.credentials || stored.revokedAt) return undefined;
+			if (stored.credentials.revision !== revision) {
+				let held = await this.#decrypt(stored);
+				if (held?.grant.refreshToken !== from.refreshToken) return undefined;
+				revision = stored.credentials.revision;
+			}
+			let saved = { ...next, revision: revision + 1 };
+			if (await this.#storage.machines.rotate(id, revision, await this.#encrypt(stored, saved))) {
+				return saved;
+			}
+		}
+		return undefined;
 	}
 
 	/**

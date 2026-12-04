@@ -235,6 +235,9 @@ const MIGRATIONS = [{
 	id: "069_pool_draining",
 	path: join(import.meta.dir, "migrations/069_pool_draining.sql"),
 }, {
+	id: "070_machine_token_rotation",
+	path: join(import.meta.dir, "migrations/070_machine_token_rotation.sql"),
+}, {
 	id: "071_one_pool",
 	path: join(import.meta.dir, "migrations/071_one_pool.sql"),
 }, {

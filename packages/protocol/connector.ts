@@ -148,6 +148,18 @@ export function runsAgentsApart(
 export const SANDBOX_TEXT_LIMIT = 600;
 
 /**
+ * Chopin issues a machine at most one new token (`POST /api/connector/machine/token`) this often,
+ * and refuses another sooner with 429 `token-rate-limited`, after which the connector waits this
+ * long before it asks again.
+ */
+export const MACHINE_TOKEN_ISSUE_MS = 30_000;
+/**
+ * How long a new machine token waits for its first use, which makes it the machine's token; one
+ * unused this long is no token, and the one it was to replace still works.
+ */
+export const MACHINE_TOKEN_PENDING_MS = 10 * 60_000;
+
+/**
  * "Each agent in its own microVM (NVX on KVM)", "Each agent in its own Windows session, with its own
  * desktop and network", or "Can't run agents: <reason>".
  */

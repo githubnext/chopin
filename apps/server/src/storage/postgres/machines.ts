@@ -7,7 +7,9 @@ import type {
 	Lease,
 	MachineCredentials,
 	MachineRepository,
+	MachineTokens,
 	MachineVmProblem,
+	PendingMachineToken,
 	StoredMachine,
 } from "../model";
 import type { MachineStore } from "../port";
@@ -20,6 +22,9 @@ type MachineRow = {
 	repositories: MachineRepository[] | string;
 	autoRun: boolean;
 	tokenHash: Uint8Array;
+	tokenIssuedAt: Date | string | null;
+	pendingTokenHash: Uint8Array | null;
+	pendingTokenIssuedAt: Date | string | null;
 	ciphertext: Uint8Array | null;
 	revision: string | number | null;
 	createdAt: Date | string;
@@ -35,7 +40,9 @@ type MachineRow = {
 };
 
 const COLUMNS = `id, kind, user_id AS "userId", label, repositories, auto_run AS "autoRun",
-	token_hash AS "tokenHash", credential_ciphertext AS ciphertext, credential_revision AS revision,
+	token_hash AS "tokenHash", token_issued_at AS "tokenIssuedAt",
+	pending_token_hash AS "pendingTokenHash", pending_token_issued_at AS "pendingTokenIssuedAt",
+	credential_ciphertext AS ciphertext, credential_revision AS revision,
 	created_at AS "createdAt", last_seen_at AS "lastSeenAt", reauthorize_at AS "reauthorizeAt",
 	revoked_at AS "revokedAt", vm_problem AS "vmProblem", resource_limits AS "resourceLimits",
 	resource_report AS "resourceReport", capabilities, draining_at AS "drainingAt",
@@ -58,6 +65,15 @@ function machine(row: MachineRow): StoredMachine {
 			: row.repositories,
 		autoRun: row.autoRun,
 		tokenHash: new Uint8Array(row.tokenHash),
+		...(row.tokenIssuedAt ? { tokenIssuedAt: new Date(row.tokenIssuedAt) } : {}),
+		...(row.pendingTokenHash && row.pendingTokenIssuedAt
+			? {
+				pendingToken: {
+					hash: new Uint8Array(row.pendingTokenHash),
+					issuedAt: new Date(row.pendingTokenIssuedAt),
+				},
+			}
+			: {}),
 		...(row.ciphertext && row.revision !== null
 			? {
 				credentials: { ciphertext: new Uint8Array(row.ciphertext), revision: Number(row.revision) },
@@ -138,7 +154,8 @@ export class PostgresMachineStore implements MachineStore {
 	byToken(tokenHash: Uint8Array) {
 		return this.run("read machine", async () => {
 			let [row] = await this.sql<MachineRow[]>`
-				SELECT ${this.sql.unsafe(COLUMNS)} FROM machines WHERE token_hash = ${tokenHash}
+				SELECT ${this.sql.unsafe(COLUMNS)} FROM machines
+				WHERE token_hash = ${tokenHash} OR pending_token_hash = ${tokenHash}
 			`;
 			return row && machine(row);
 		});
@@ -191,6 +208,42 @@ export class PostgresMachineStore implements MachineStore {
 				UPDATE machines
 				SET credential_ciphertext = NULL, credential_revision = NULL, reauthorize_at = ${now}
 				WHERE id = ${id} AND revoked_at IS NULL AND credential_revision = ${expectedRevision}
+				RETURNING id
+			`;
+			return updated.length > 0;
+		});
+	}
+	issueToken(id: string, expected: MachineTokens, pending: PendingMachineToken) {
+		return this.run("issue machine token", async () => {
+			let updated = await this.sql<{ id: string }[]>`
+				UPDATE machines
+				SET pending_token_hash = ${pending.hash}, pending_token_issued_at = ${pending.issuedAt}
+				WHERE id = ${id} AND revoked_at IS NULL AND token_hash = ${expected.tokenHash}
+					AND pending_token_hash IS NOT DISTINCT FROM ${expected.pendingHash ?? null}::bytea
+				RETURNING id
+			`;
+			return updated.length > 0;
+		});
+	}
+	replaceToken(
+		id: string,
+		expected: MachineTokens & { pendingHash: Uint8Array; revision?: number },
+		credentials?: MachineCredentials,
+	) {
+		return this.run("replace machine token", async () => {
+			if (
+				(credentials === undefined) !== (expected.revision === undefined)
+				|| credentials && credentials.revision !== expected.revision! + 1
+			) throw conflict("invalid credential revision");
+			let updated = await this.sql<{ id: string }[]>`
+				UPDATE machines
+				SET token_hash = pending_token_hash, token_issued_at = pending_token_issued_at,
+					pending_token_hash = NULL, pending_token_issued_at = NULL,
+					credential_ciphertext = ${credentials?.ciphertext ?? null},
+					credential_revision = ${credentials?.revision ?? null}
+				WHERE id = ${id} AND revoked_at IS NULL AND token_hash = ${expected.tokenHash}
+					AND pending_token_hash = ${expected.pendingHash}
+					AND credential_revision IS NOT DISTINCT FROM ${expected.revision ?? null}::bigint
 				RETURNING id
 			`;
 			return updated.length > 0;
