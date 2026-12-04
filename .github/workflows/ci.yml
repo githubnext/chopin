@@ -576,8 +576,21 @@ jobs:
           - name: strace
             run: command -v strace || (sudo apt-get update -q && sudo apt-get install -y -q strace)
 
+      # What the images are made from: Node and the pinned Ubuntu packages, each named by its
+      # SHA-256 and checked against it as it is used. Kept between runs, so a run fetches only what a
+      # pin changed, and Ubuntu's archive, Launchpad and the snapshot service failing or stalling
+      # (as the archive drops a superseded version) doesn't fail the job.
+      - name: The images' downloads
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/chopin-nvx-downloads
+          key: nvx-downloads-${{ hashFiles('apps/connector/src/guest-packages.ts', 'apps/connector/src/images.ts') }}
+          restore-keys: nvx-downloads-
+
       - name: Agents in microVMs
-        run: bun test --timeout 600000 apps/connector/src/nvx-vm.test.ts
+        run: |
+          CHOPIN_NVX_TEST_DOWNLOADS="$HOME/.cache/chopin-nvx-downloads" \
+            bun test --timeout 600000 apps/connector/src/nvx-vm.test.ts
         env:
           GIT_CONFIG_GLOBAL: /dev/null
           CHOPIN_NVX_REQUIRED: "1"

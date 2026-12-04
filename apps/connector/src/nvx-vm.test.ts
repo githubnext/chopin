@@ -43,6 +43,7 @@ import {
 	makeDisk,
 	runVm,
 	type Sandbox,
+	type Spawned,
 	startNvx,
 	type StartOptions,
 	type Unsupported,
@@ -145,6 +146,100 @@ function start(program: string, words: string[], launch: StartOptions) {
 	);
 }
 
+/**
+ * How long setting the suite up may take, under the hook's own 10 minutes, so that setup which
+ * runs out of time fails naming what it was still waiting on; and how long each microVM it starts
+ * may run: an image's build, and a disk made or an image checked.
+ */
+const SETUP_MS = 9 * 60_000;
+const SETUP_VM_MS = { build: 6 * 60_000, other: 2 * 60_000 };
+
+/**
+ * What setting the suite up waits on, said on stderr as it goes: each download that fails or takes
+ * a while, each microVM as it starts and ends, and every minute what is still going and for how
+ * long. A download has its own deadlines (`DOWNLOAD_LIMITS`), a microVM `SETUP_VM_MS`, and setup
+ * as a whole `SETUP_MS`, so a hang fails fast and names its step rather than running out the
+ * hook's time with nothing said.
+ */
+let settingUp = {
+	started: performance.now(),
+	over: false,
+	going: new Map<object, { what: string; since: number }>(),
+	vms: new Set<Spawned>(),
+	/** The image being built, whose microVMs these are. */
+	image: "",
+};
+
+function since(start: number) {
+	return `${((performance.now() - start) / 1000).toFixed(1)} s`;
+}
+
+function howLong(ms: number) {
+	return ms < 60_000 ? `${ms / 1000} s` : `${ms / 60_000} min`;
+}
+
+function setupSays(line: string) {
+	console.error(`[microVM test setup, ${since(settingUp.started)}] ${line}`);
+}
+
+function stillGoing() {
+	let steps = [...settingUp.going.values()].map(step => `${step.what} (for ${since(step.since)})`);
+	return steps.length ? steps.join("; ") : "nothing";
+}
+
+/** A download of setup's, which says how long it took, where that was long, and how it failed. */
+async function setupDownload(url: string, path: string) {
+	let step = {};
+	let started = performance.now();
+	settingUp.going.set(step, { what: `the download of ${url}`, since: started });
+	try {
+		await fetchTo(url, path);
+		if (performance.now() - started > 10_000) setupSays(`downloaded ${url} in ${since(started)}`);
+	} catch (error) {
+		setupSays(`after ${since(started)}: ${error instanceof Error ? error.message : error}`);
+		throw error;
+	} finally {
+		settingUp.going.delete(step);
+	}
+}
+
+/**
+ * A microVM setup started (`words` are nvx's), said as it starts and ends, and ended once it runs
+ * past its deadline: the build or check that started it then fails with the last of its output.
+ * Once setup is over, the tests' own microVMs are left to them.
+ */
+function setupVm(child: Spawned, words: string[]) {
+	if (settingUp.over) return child;
+	let command = words
+		.slice(words.indexOf("--arg=chopin-launch") + 1)
+		.filter(word => word.startsWith("--arg="))
+		.map(word => word.slice("--arg=".length))
+		.join(" ")
+		.slice(0, 80);
+	let limit = command.includes("/in/build.sh") ? SETUP_VM_MS.build : SETUP_VM_MS.other;
+	let step = {};
+	let started = performance.now();
+	let what = `the microVM running \`${command}\`${
+		settingUp.image ? ` for ${settingUp.image}'s image` : ""
+	}`;
+	settingUp.going.set(step, { what, since: started });
+	settingUp.vms.add(child);
+	setupSays(`started ${what}`);
+	let deadline = setTimeout(() => {
+		setupSays(`${what} ran past ${howLong(limit)}: ended it`);
+		try {
+			process.kill(-child.pid!, "SIGKILL");
+		} catch { /* Gone already. */ }
+	}, limit);
+	child.once("exit", (code, signal) => {
+		clearTimeout(deadline);
+		settingUp.going.delete(step);
+		settingUp.vms.delete(child);
+		setupSays(`${what} ended (${signal ?? `exit ${code}`}) after ${since(started)}`);
+	});
+	return child;
+}
+
 function git(cwd: string, ...args: string[]) {
 	let result = spawnSync("git", [
 		"-c",
@@ -174,7 +269,58 @@ function run(launch: Launch): Promise<{ code: number | null; out: string; err: s
 
 beforeAll(async () => {
 	if (!usable) return;
+	settingUp.started = performance.now();
+	let heartbeat = setInterval(() => setupSays(`still going: ${stillGoing()}`), 60_000);
+	try {
+		await setUp();
+	} finally {
+		clearInterval(heartbeat);
+		settingUp.over = true;
+	}
+	setupSays("done");
+}, 600_000);
+
+/**
+ * The repository, Chopin and the sandbox with every image built, within `SETUP_MS`: past it, setup
+ * fails saying what was still going, and ends the microVMs it started.
+ */
+async function setUp() {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let late = new Promise<never>((_, reject) => {
+		timer = setTimeout(() => {
+			let going = stillGoing();
+			for (let child of settingUp.vms) {
+				try {
+					process.kill(-child.pid!, "SIGKILL");
+				} catch { /* Gone already. */ }
+			}
+			reject(
+				new Error(
+					`Setting the microVM tests up took over ${howLong(SETUP_MS)}. Still going: ${going}.`,
+				),
+			);
+		}, SETUP_MS);
+	});
+	try {
+		await Promise.race([prepare(), late]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+async function prepare() {
 	mkdirSync(base, { recursive: true, mode: 0o700 });
+	// What images are made from, kept between runs where CHOPIN_NVX_TEST_DOWNLOADS names a folder,
+	// as CI's cache does: each file is named by its SHA-256 and checked against it as it is used, so
+	// one kept is as good as one fetched, and a mirror that fails then is never asked.
+	let downloads = process.env.CHOPIN_NVX_TEST_DOWNLOADS;
+	let cache = join(base, "images", "cache");
+	if (downloads && !existsSync(cache)) {
+		mkdirSync(downloads, { recursive: true });
+		mkdirSync(join(base, "images"), { recursive: true, mode: 0o700 });
+		symlinkSync(downloads, cache);
+		setupSays(`${readdirSync(downloads).length} downloads kept from earlier runs`);
+	}
 	mkdirSync(repository);
 	git(repository, "init", "-q", "-b", "main");
 	writeFileSync(join(repository, "README.md"), "the repository\n");
@@ -231,8 +377,10 @@ beforeAll(async () => {
 		].join("\n"),
 		{ mode: 0o700 },
 	);
+	// Rust's servers are reached from the build's guest: a download that stalls (under 1 KB/s for
+	// 30 s) or fails is tried again, a little later each time, rather than holding the build.
 	let rustInstall = (component: string, sha256: string) =>
-		`curl -fsSL -o /tmp/${component}.tar.gz https://static.rust-lang.org/dist/2026-11-27/${component}-1.100.1-x86_64-unknown-linux-gnu.tar.gz && echo "${sha256}  /tmp/${component}.tar.gz" | sha256sum -c - && mkdir /tmp/${component} && tar -xzf /tmp/${component}.tar.gz -C /tmp/${component} --strip-components=1 && bash /tmp/${component}/install.sh --prefix="$npm_config_prefix/rust" --disable-ldconfig`;
+		`curl -fsSL --connect-timeout 30 --speed-limit 1024 --speed-time 30 --retry 3 --retry-all-errors -o /tmp/${component}.tar.gz https://static.rust-lang.org/dist/2026-11-27/${component}-1.100.1-x86_64-unknown-linux-gnu.tar.gz && echo "${sha256}  /tmp/${component}.tar.gz" | sha256sum -c - && mkdir /tmp/${component} && tar -xzf /tmp/${component}.tar.gz -C /tmp/${component} --strip-components=1 && bash /tmp/${component}/install.sh --prefix="$npm_config_prefix/rust" --disable-ldconfig`;
 	sandbox = await createSandbox({
 		directory: base,
 		server: `http://127.0.0.1:${chopin.port}`,
@@ -281,11 +429,16 @@ beforeAll(async () => {
 				},
 			],
 		]),
-		start,
+		start: (program, words, launch) => setupVm(start(program, words, launch), words),
+		download: setupDownload,
+		building: recipes => {
+			settingUp.image = recipes.map(recipe => recipe.name).join(" and ");
+			setupSays(`building ${settingUp.image}'s image`);
+		},
 		retrying: detail => retried.push(detail),
 		unsupported: problem => unsupported.push(problem),
 	});
-}, 600_000);
+}
 
 afterAll(async () => {
 	await sandbox?.close();
