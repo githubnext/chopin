@@ -1832,6 +1832,68 @@ describe("a Planner that stalled, while the pool's start breaker is open", () =>
 	});
 });
 
+describe("a document's Planner's start, as one record", () => {
+	for (
+		let ending of [
+			"it attaches",
+			"nobody uses it for a while",
+			"an operator resets the breaker",
+		] as const
+	) {
+		it(`ends whole when ${ending}: it no longer says why it started again, and its misses start over`, async () => {
+			let env = await poolServer();
+			let said = spyOn(console, "info").mockImplementation(() => {});
+			try {
+				let doc = env.channel.id;
+				let m1 = await env.connectPool("pool-1");
+				await env.runtime.plannerUsed(doc, false, "U_member");
+				expect((await m1.poll([])).planners?.map((planner: { id: string }) => planner.id))
+					.toEqual([doc]);
+				await startFailed(env, m1, doc);
+				await env.req("GET", "/api/pool/demand", { login: "member" });
+				await env.runtime.plannerUsed(doc, false, "U_member");
+				expect(await env.runtime.plannerStarting(doc)).toMatchObject({ again: "start-failed" });
+				let m2 = await env.connectPool("pool-2");
+				if (ending === "it attaches") {
+					expect((await m2.poll([])).planners?.map((planner: { id: string }) => planner.id))
+						.toEqual([doc]);
+					let link = await m2.backend(undefined, doc);
+					await link.next("attached");
+					await env.req("GET", "/api/pool/demand", { login: "member" });
+					link.send({ type: "detach" });
+					for (let deadline = Date.now() + 4_000; env.server.attachments.holding(doc);) {
+						if (Date.now() > deadline) throw new Error("the Planner was never released");
+						await Bun.sleep(50);
+					}
+				} else if (ending === "nobody uses it for a while") {
+					env.advance(PLANNER_IDLE_MS);
+					await env.runtime.sweep();
+				} else {
+					expect(
+						(await env.req("POST", "/api/pool/start-breaker/reset", { login: "member" })).status,
+					).toBe(200);
+				}
+				await env.runtime.plannerUsed(doc, false, "U_member");
+				expect((await env.runtime.plannerStarting(doc))?.again).toBeUndefined();
+				// It misses once more: a first miss again, so it moves rather than stalls.
+				if (ending !== "it attaches") {
+					expect((await m2.poll([])).planners?.map((planner: { id: string }) => planner.id))
+						.toEqual([doc]);
+				}
+				await startFailed(env, m2, doc);
+				await env.req("GET", "/api/pool/demand", { login: "member" });
+				expect(env.notices.at(-1)?.[1]).toStartWith(
+					"This Planner stopped before it started on its pool machine, so it moved",
+				);
+				expect((await env.runtime.plannerStarting(doc))?.failure?.code).not.toBe("start-stalled");
+			} finally {
+				said.mockRestore();
+				await env.cleanup();
+			}
+		});
+	}
+});
+
 describe("a Planner whose start fails for its person's sake, their AI account", () => {
 	it("keeps its runner, which no other machine would fix it on, and says why from the second exit", async () => {
 		let env = await poolServer();
@@ -2151,9 +2213,6 @@ describe("the pool's start breaker", () => {
 			let link = await host.backend(undefined, starts);
 			await link.next("attached");
 			await stalled(env, waiting, 4);
-			// Nobody has either open since.
-			env.advance(PLANNER_IDLE_MS);
-			await env.runtime.sweep();
 			// A message waits in Waiting's line for its Planner.
 			await env.storage.chatQueue.put(env.lease as never, {
 				channelId: waiting,
@@ -2170,11 +2229,9 @@ describe("the pool's start breaker", () => {
 			// Asked for again at once: a spare takes it, with nothing sent again.
 			expect((await spare.poll([])).planners?.map((planner: { id: string }) => planner.id))
 				.toEqual([waiting]);
-			// The other, with nothing waiting, isn't asked for: no longer stalled, it is placed again
-			// once its people use it.
-			expect(await env.runtime.runnerStatus(quiet)).toEqual({ os: "linux" });
-			expect(await env.runtime.plannerStarting(quiet)).toBeUndefined();
-			await env.runtime.plannerUsed(quiet, false, "U_member");
+			// The other, with nothing waiting but still in use, is no longer stalled: it takes the next
+			// runner as any document in use does.
+			expect((await env.runtime.plannerStarting(quiet))?.failure).toBeUndefined();
 			let next = await env.connectPool("pool-7");
 			expect((await next.poll([])).planners?.map((planner: { id: string }) => planner.id))
 				.toEqual([quiet]);

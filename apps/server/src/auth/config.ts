@@ -1,3 +1,4 @@
+import { GITHUB_LOGIN } from "@chopin/protocol/github-login";
 import { createHash, createPrivateKey } from "node:crypto";
 import { readFileSync } from "node:fs";
 
@@ -40,7 +41,7 @@ export type AuthConfig = {
 	app?: AppCredentials;
 };
 
-const GITHUB_USER_LOGIN = /^[a-z0-9](?:[a-z0-9_-]{0,37}[a-z0-9_])?$/i;
+const GITHUB_USER_LOGIN = new RegExp(`^${GITHUB_LOGIN}$`, "i");
 const GITHUB_ORGANIZATION_LOGIN = /^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,38}$/i;
 /** GitHub makes a team's slug from its name: lowercase letters, digits, `-` and `_`. */
 const GITHUB_TEAM_SLUG = /^[a-z0-9_-]+$/i;

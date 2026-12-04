@@ -53,6 +53,18 @@ function* nodes(node: Node): Generator<Node> {
 	}
 }
 
+/** The string `node` is, where it is only literal strings joined by `+`. */
+function folded(node: Node): string | undefined {
+	if (node.type === "StringLiteral") return node.value as string;
+	if (node.type === "TemplateLiteral" && !(node.expressions as Node[]).length) {
+		return ((node.quasis as Node[])[0]!.value as { cooked: string }).cooked;
+	}
+	if (node.type !== "BinaryExpression" || node.operator !== "+") return undefined;
+	let left = folded(node.left as Node);
+	let right = folded(node.right as Node);
+	return left === undefined || right === undefined ? undefined : left + right;
+}
+
 /** The codes `node` can be, as a literal or a conditional's branches name them. */
 function literals(node: Node): string[] {
 	if (node.type === "StringLiteral") return [node.value as string];
@@ -74,7 +86,7 @@ const name = (node: unknown) =>
 type Site = { file: string; line: number; kind: string; code: string; known: boolean };
 
 /** Every place the server names a reason's code, and whether its table or enum has it. */
-function sites() {
+function scan() {
 	let found: Site[] = [];
 	let unexplained: string[] = [];
 	let strings: Array<{ file: string; line: number; text: string }> = [];
@@ -101,6 +113,11 @@ function sites() {
 		let site = (node: Node, kind: string, code: string, known: readonly string[]) =>
 			found.push({ file, line: at(node), kind, code, known: known.includes(code) });
 		for (let node of nodes(ast.program as Node)) {
+			// A string written in parts joined by `+` is one string as it is said.
+			if (node.type === "BinaryExpression" && node.operator === "+") {
+				let joined = folded(node);
+				if (joined !== undefined) strings.push({ file, line: at(node), text: joined });
+			}
 			if (node.type === "StringLiteral") {
 				strings.push({ file, line: at(node), text: node.value as string });
 			}
@@ -124,18 +141,14 @@ function sites() {
 					if (!args[4]) unexplained.push(`${file}:${at(node)}`);
 					site(node, "planner-not-attached", "with a reason", args[4] ? ["with a reason"] : []);
 				}
-				let member = node.callee as Node;
-				if (
-					member.type === "MemberExpression" && name(member.object) === "startingAgain"
-					&& name(member.property) === "set" && args[1]
-				) {
-					for (let code of literals(args[1])) site(node, "again", code, AGAIN_REASONS);
-				}
 			}
 			if (node.type === "MemberExpression" && TABLES[reasons(node.object) ?? ""]) {
 				let table = reasons(node.object)!;
 				let codes = node.computed ? literals(node.property as Node) : [name(node.property)!];
 				for (let code of codes) site(node, table, code, TABLES[table]!);
+			}
+			if (node.type === "VariableDeclarator" && name(node.id) === "again" && node.init) {
+				for (let code of literals(node.init as Node)) site(node, "again", code, AGAIN_REASONS);
 			}
 			if (node.type === "ObjectExpression") {
 				let properties = new Map(
@@ -146,6 +159,12 @@ function sites() {
 				if (properties.has("attempts") && properties.has("reason") && properties.has("code")) {
 					for (let code of literals(properties.get("code")!)) {
 						site(node, "start", code, TABLES.START_REASONS!);
+					}
+				}
+				// Why a Planner starts again, as its start's record keeps it.
+				if (properties.has("again")) {
+					for (let code of literals(properties.get("again")!)) {
+						site(node, "again", code, AGAIN_REASONS);
 					}
 				}
 				// A runner's reason, beside its phase.
@@ -160,61 +179,87 @@ function sites() {
 	return { found, unexplained, strings };
 }
 
-describe("where the server names a reason", () => {
-	let { found, unexplained, strings } = sites();
+/** The scan, once, whichever test asks first: it reads the whole server, so each test has a minute. */
+let scanned: ReturnType<typeof scan> | undefined;
+const sites = () => (scanned ??= scan());
+const SCAN_MS = 60_000;
 
-	test("every code it sends is one its table or enum has, read from the source's syntax tree", () => {
-		expect(found.filter(site => !site.known)).toEqual([]);
-		// Each kind of site is found, so a scan that found nothing can't pass.
-		let kinds = new Map<string, number>();
-		for (let site of found) kinds.set(site.kind, (kinds.get(site.kind) ?? 0) + 1);
-		expect(Object.fromEntries(kinds)).toMatchObject({
-			refusal: expect.any(Number),
-			NOTICES: expect.any(Number),
-			START_REASONS: expect.any(Number),
-			RUN_REASONS: expect.any(Number),
-			"planner-not-attached": expect.any(Number),
-			start: expect.any(Number),
-			runner: expect.any(Number),
-			again: expect.any(Number),
-		});
-		expect(kinds.get("refusal")).toBeGreaterThanOrEqual(10);
-		expect(kinds.get("NOTICES")).toBeGreaterThanOrEqual(8);
-	});
+describe("where the server names a reason", () => {
+	test(
+		"every code it sends is one its table or enum has, read from the source's syntax tree",
+		() => {
+			let { found } = sites();
+			expect(found.filter(site => !site.known)).toEqual([]);
+			// Each kind of site is found, so a scan that found nothing can't pass.
+			let kinds = new Map<string, number>();
+			for (let site of found) kinds.set(site.kind, (kinds.get(site.kind) ?? 0) + 1);
+			expect(Object.fromEntries(kinds)).toMatchObject({
+				refusal: expect.any(Number),
+				NOTICES: expect.any(Number),
+				START_REASONS: expect.any(Number),
+				RUN_REASONS: expect.any(Number),
+				"planner-not-attached": expect.any(Number),
+				start: expect.any(Number),
+				runner: expect.any(Number),
+				again: expect.any(Number),
+			});
+			expect(kinds.get("refusal")).toBeGreaterThanOrEqual(10);
+			expect(kinds.get("NOTICES")).toBeGreaterThanOrEqual(8);
+		},
+		SCAN_MS,
+	);
 
 	test("every refusal of a message to the Planner says why, as a code", () => {
+		let { found, unexplained } = sites();
 		expect(unexplained).toEqual([]);
 		expect(found.filter(site => site.kind === "planner-not-attached").length)
 			.toBeGreaterThanOrEqual(2);
-	});
+	}, SCAN_MS);
 
-	test("writes no reason's words anywhere but the reasons, so a change of words is one change", () => {
-		let words = Object.entries(TABLES).flatMap(([table, codes]) =>
-			codes.flatMap(code => {
-				let row = (
-					{ REFUSALS, NOTICES, START_REASONS, RUN_REASONS } as Record<
-						string,
-						Record<string, unknown>
-					>
-				)[table]![code] as (...values: unknown[]) => unknown;
-				// Each fixed part of its words, as written: around any value it takes. A refusal's one
-				// thing to do ("Send it again in a moment.") is any refusal's, so only its why is its own.
-				let said = row("\u0000", "\u0000", "\u0000");
-				let text = typeof said === "string" ? said : (said as { why: string }).why;
-				return text.split("\u0000").map(part => part.trim()).filter(part => part.length >= 24)
-					.map(part => ({ table, code, part }));
-			})
-		);
-		let copied = strings.flatMap(({ file, line, text }) =>
-			text.length < 24
-				? []
-				: words.filter(({ table, part }) =>
-					(part.includes(text) || text.includes(part))
+	test(
+		"writes no reason's words anywhere but the reasons, so a change of words is one change",
+		() => {
+			// Each table entry's own words, as written: whole where it takes no value, else each part
+			// around the values it takes, whatever their length. A refusal's one thing to do ("Send it
+			// again in a moment.") is any refusal's, so of a refusal only its why is its own.
+			let words = Object.entries(TABLES).flatMap(([table, codes]) =>
+				codes.flatMap(code => {
+					let row = (
+						{ REFUSALS, NOTICES, START_REASONS, RUN_REASONS } as Record<
+							string,
+							Record<string, unknown>
+						>
+					)[table]![code] as (...values: unknown[]) => unknown;
+					let text = (said: unknown) =>
+						typeof said === "string" ? said : (said as { why: string }).why;
+					// With a value for each it takes, and with none, as a row whose values are optional
+					// says it.
+					let bare = (() => {
+						try {
+							return text(row());
+						} catch {
+							return "undefined";
+						}
+					})();
+					return [
+						...text(row("\u0000", "\u0000", "\u0000")).split("\u0000"),
+						...bare.includes("undefined") ? [] : [bare],
+					].map(part => part.trim()).filter(part => /[A-Za-z]/.test(part))
+						.map(part => ({ table, code, part }));
+				})
+			);
+			let copied = sites().strings.flatMap(({ file, line, text }) =>
+				words.filter(({ table, part }) =>
+					text.includes(part)
 					// A turn that fails for its AI provider says so as a start does, in the turn failure's
 					// own words (`agent-failure.ts`), which aren't a reason of where a session runs.
 					&& !(table === "START_REASONS" && file === "packages/protocol/agent-failure.ts")
-				).map(({ table, code }) => `${relative(".", file)}:${line} ${table}.${code}: ${text}`)
-		);
-		expect(copied).toEqual([]);
-	});
+				).map(({ table, code, part }) =>
+					`${relative(".", file)}:${line} ${table}.${code} "${part}": ${text}`
+				)
+			);
+			expect(copied).toEqual([]);
+		},
+		SCAN_MS,
+	);
 });

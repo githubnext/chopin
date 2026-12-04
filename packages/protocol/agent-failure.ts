@@ -216,7 +216,9 @@ export function agentTimedOut(ms: number): string {
 }
 
 /** `agentTimedOut`'s sentence, how long its agent ran as its first group. */
-export const AGENT_TIMED_OUT = /^Its agent ran for (.{1,40}), so chopin stopped it\.$/;
+export const AGENT_TIMED_OUT = new RegExp(
+	`^${literal(RUN_REASONS["agent-timed-out"]("\u0000")).replace("\u0000", "(.{1,40})")}$`,
+);
 
 /**
  * What a run tells Chopin it ended with when its machine's pool had no room for its agent in time,
@@ -257,7 +259,7 @@ const PROVIDERS = `(?:${AI_PROVIDERS.join("|")})(?: and (?:${AI_PROVIDERS.join("
  */
 const CONNECTOR = [
 	"Stopped from the connector terminal.",
-	"Stopped in Chopin.",
+	RUN_REASONS["stopped-in-chopin"](),
 	"Chopin restarted, so it ended this run.",
 	"Chopin ended this run's access to its AI models.",
 	"Chopin no longer recognizes this connection (it may have restarted). Run `chopin connect` again.",
@@ -274,8 +276,10 @@ const CONNECTOR = [
 ].map(literal).concat([
 	String.raw`Chopin ended this run \(${CODE}\)\.`,
 	String.raw`Chopin was out of reach for (?:[1-9]\d{0,4} minutes?|\d{1,2} seconds)\.`,
-	String
-		.raw`Its agent ran for (?:less than a minute|[1-9]\d{0,4} (?:hours?|minutes?)), so chopin stopped it\.`,
+	literal(RUN_REASONS["agent-timed-out"]("\u0000")).replace(
+		"\u0000",
+		String.raw`(?:less than a minute|[1-9]\d{0,4} (?:hours?|minutes?))`,
+	),
 	String
 		.raw`Chopin no longer gives this run ${PROVIDERS}, which its agent started with, so it stopped\. Connect the account again, then start it again\.`,
 	String

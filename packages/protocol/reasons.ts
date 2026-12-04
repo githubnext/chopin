@@ -6,6 +6,8 @@
  * reason stored by a past release is read back to its code by `reasonOf`.
  */
 
+import { GITHUB_LOGIN } from "./github-login";
+
 /**
  * Why a message to a session's Planner was refused (`Session.Failure.reason`, beside
  * `planner-not-attached`). A refused message is never kept, so each says why (`why`), then that it
@@ -319,7 +321,7 @@ export const LEGACY: ReadonlyArray<readonly [RegExp, RunCode]> = [
 		/^The machine stopped taking this build: it is no longer shared, its owner can no longer push to this repository, or another machine was chosen\.$/,
 		"withdrawn",
 	],
-	[/^Stopped in Chopin(?: by @[A-Za-z0-9-]{1,39})?\.$/, "stopped-in-chopin"],
+	[new RegExp(`^Stopped in Chopin(?: by @${GITHUB_LOGIN})?\\.$`), "stopped-in-chopin"],
 	[/^The agent finished without reporting the rebuild\.$/, "rebuild-unreported"],
 	[
 		/^This machine's owner can no longer push to (?:this repository|[\w.-]{1,100}\/[\w.-]{1,100})\.$/,

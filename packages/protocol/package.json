@@ -105,6 +105,10 @@
 			"types": "./terminal-safe.ts",
 			"default": "./terminal-safe.ts"
 		},
+		"./github-login": {
+			"types": "./github-login.ts",
+			"default": "./github-login.ts"
+		},
 		"./pool-size": {
 			"types": "./pool-size.ts",
 			"default": "./pool-size.ts"

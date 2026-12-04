@@ -4,6 +4,7 @@
  * job's failure may hold a model's or provider's words (`classifyIncoming`).
  */
 
+import { GITHUB_LOGIN } from "@chopin/protocol/github-login";
 import { PLANNER_NAME } from "@chopin/protocol/address";
 import {
 	aiAccountUncheckedFor,
@@ -24,7 +25,7 @@ function literal(text: string): string {
 }
 
 /** What a person's GitHub login can be. */
-const HANDLE = "[A-Za-z0-9-]{1,39}";
+const HANDLE = GITHUB_LOGIN;
 
 /** Patterns for what `said` writes for any person, by their login. */
 function forAnyone(...said: Array<(handle: string) => string>): RegExp[] {

@@ -121,6 +121,7 @@ describe("the reasons people are given", () => {
 			],
 			["Stopped in Chopin.", "stopped-in-chopin"],
 			["Stopped in Chopin by @mona.", "stopped-in-chopin"],
+			["Stopped in Chopin by @alice_corp.", "stopped-in-chopin"],
 			["The agent finished without reporting the rebuild.", "rebuild-unreported"],
 			["This machine's owner can no longer push to this repository.", "owner-cannot-push"],
 			["This machine's owner can no longer push to octo-org/score.", "owner-cannot-push"],
