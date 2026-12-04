@@ -411,7 +411,6 @@ describe("synchronized product document titles", () => {
 		expect((await c.storage.channels.get(plan.id))?.revision).toBe(0);
 		await expect(Service.rename(plan, "Blocked")).rejects.toThrow("implementation is active");
 		let activation: Promise<void> | undefined;
-		plan.persistence.liveBuild = false;
 		plan.persistence.onEditingUnlocked = () => {
 			activation = Service.exclusive(plan, () => Service.activateTitles(plan));
 		};

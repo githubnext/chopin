@@ -1174,8 +1174,7 @@ export function implementationConnector(
 					let modelChoice = options.modelChoice && (await options.modelChoice(plan.id) ?? {});
 					let claimed = (picked: BuildRequest) => ({
 						build: picked,
-						// A first build of a living document ends at its last complete_task.
-						live: picked.kind !== "rebuild" && !!plan.persistence.liveBuild && !plan.live,
+						live: false,
 						documentId: plan.id,
 						source: { ...picked.checkout, repositoryId: picked.repositoryId },
 						runToken: connections.runToken(

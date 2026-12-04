@@ -1,27 +1,20 @@
 import { expect, test } from "bun:test";
 
 import * as Rooms from "../rooms";
-import { spikeSettler, startSettle } from "./spike-settle";
+import { startSettle } from "./settle-turn";
 
 import type { ServerInstructionDeps } from "../chat/server-instruction";
 import type * as Chat from "../chat/service";
 import type * as Service from "../plan/service";
 import type { Socket } from "../wire";
-import type { Investigation } from "@chopin/experiment/records";
 
 const REPOSITORY = { id: "R_1", owner: "acme", name: "app", defaultBranch: "main" };
 
-/** The settle path exactly as main.ts wires it, over real Rooms and fake Planner plumbing. */
+/** A settling turn as main.ts starts one, over real Rooms and fake Planner plumbing. */
 function harness(
 	options: { agent?: boolean; owner?: boolean; child?: boolean; attached?: boolean } = {},
 ) {
 	let channelId = crypto.randomUUID();
-	let record = {
-		id: crypto.randomUUID(),
-		documentId: channelId,
-		requester: "U_requester",
-		spike: { login: "maggie", settle: true },
-	} as unknown as Investigation;
 	let opened: Rooms.Room[] = [];
 	let turns: { sessionId: string | undefined; repository: unknown; handle: string }[] = [];
 	let deps: ServerInstructionDeps = {
@@ -47,31 +40,22 @@ function harness(
 		},
 		evict: () => {},
 	};
-	let settler = spikeSettler({
-		get: async () => record,
-		list: async () => [record],
-		mutate: async (_id, action) => action(record),
-		start: (id, value) =>
-			startSettle(
-				{
-					instruction: deps,
-					channel: async () => options.child ? { parentChannelId: "parent" } : {},
-					attached: options.attached === undefined ? undefined : async () => attachment.attached,
-				},
-				id,
-				() => ({
-					handle: value.spike!.login,
-					text: "Settle the passage",
-					said: "Settling",
-				}),
-			),
-	});
 	let attachment = { attached: options.attached ?? false };
+	let settle = () =>
+		startSettle(
+			{
+				instruction: deps,
+				channel: async () => options.child ? { parentChannelId: "parent" } : {},
+				attached: options.attached === undefined ? undefined : async () => attachment.attached,
+			},
+			channelId,
+			() => ({ handle: "maggie", text: "Review the evidence", said: "Reviewing" }),
+		);
 	let cleanup = () => {
 		let room = Rooms.get(channelId);
 		if (room) Rooms.forget(room);
 	};
-	return { channelId, record, opened, turns, settler, cleanup, attachment, deps };
+	return { channelId, opened, turns, settle, cleanup, attachment, deps };
 }
 
 function socket(
@@ -96,7 +80,7 @@ function socket(
 	} as unknown as Socket;
 }
 
-test("no socket ever claims the Planner for a settle: the requester's, a viewer's, a closed one or another person's", async () => {
+test("no socket ever claims the Planner for a settling turn: the requester's, a viewer's, a closed one or another person's", async () => {
 	for (
 		let state of [
 			{ principalId: "U_requester" },
@@ -109,80 +93,72 @@ test("no socket ever claims the Planner for a settle: the requester's, a viewer'
 		try {
 			let room = Rooms.join(socket(context.channelId, state.principalId, state));
 			room.plan = {} as Service.Plan;
-			await context.settler.settle(context.channelId, context.record.id);
+			expect(await context.settle()).toBe(false);
 			expect(context.turns).toEqual([]);
-			expect(context.record.spike?.settle).toBe(true);
 		} finally {
 			context.cleanup();
 		}
 	}
 });
 
-test("an existing owner settles it in a reopened room", async () => {
+test("an existing owner takes it in a reopened room", async () => {
 	let context = harness({ owner: true });
 	try {
 		expect(Rooms.get(context.channelId)).toBeUndefined();
-		await context.settler.pending(context.channelId);
+		expect(await context.settle()).toBe(true);
 		expect(context.opened.map(room => room.id)).toEqual([context.channelId]);
 		expect(context.turns).toEqual([
 			{ sessionId: undefined, repository: REPOSITORY, handle: "maggie" },
 		]);
-		expect(context.record.spike?.settle).toBeUndefined();
 	} finally {
 		context.cleanup();
 	}
 });
 
-test("without an owner, nothing is claimed and the settle stays pending", async () => {
+test("without an owner, nothing is claimed and the turn stays pending", async () => {
 	let context = harness();
 	try {
 		// Someone else's socket never claims for the requester.
 		Rooms.join(socket(context.channelId, "U_other")).plan = {} as Service.Plan;
-		await context.settler.settle(context.channelId, context.record.id);
+		expect(await context.settle()).toBe(false);
 		expect(context.turns).toEqual([]);
 		expect(context.opened).toEqual([]);
-		expect(context.record.spike?.settle).toBe(true);
 	} finally {
 		context.cleanup();
 	}
 });
 
-test("with the agent off, no turn starts and the settle stays pending", async () => {
+test("with the agent off, no turn starts and it stays pending", async () => {
 	let context = harness({ agent: false, owner: true });
 	try {
-		await context.settler.pending(context.channelId);
+		expect(await context.settle()).toBe(false);
 		expect(context.turns).toEqual([]);
-		expect(context.record.spike?.settle).toBe(true);
 	} finally {
 		context.cleanup();
 	}
 });
 
-test("under the remote harness a settle waits for an attached Planner, and attaching wakes it", async () => {
+test("under the remote harness it waits for an attached Planner", async () => {
 	let context = harness({ owner: true, attached: false });
 	try {
-		await context.settler.pending(context.channelId);
+		expect(await context.settle()).toBe(false);
 		expect(context.turns).toEqual([]);
 		expect(context.opened).toEqual([]);
-		expect(context.record.spike?.settle).toBe(true);
-		// What main.ts does when the attachment changes to attached.
 		context.attachment.attached = true;
-		await context.settler.pending(context.channelId);
+		expect(await context.settle()).toBe(true);
 		expect(context.turns).toEqual([
 			{ sessionId: undefined, repository: REPOSITORY, handle: "maggie" },
 		]);
-		expect(context.record.spike?.settle).toBeUndefined();
 	} finally {
 		context.cleanup();
 	}
 });
 
-test("a child document's settle is dropped rather than retried forever", async () => {
+test("a child document's turn is dropped rather than retried forever", async () => {
 	let context = harness({ owner: true, child: true });
 	try {
-		await context.settler.pending(context.channelId);
+		expect(await context.settle()).toBe("drop");
 		expect(context.turns).toEqual([]);
-		expect(context.record.spike?.settle).toBeUndefined();
 	} finally {
 		context.cleanup();
 	}

@@ -1,4 +1,4 @@
-import { ClockIcon, LoaderIcon, ProgressRingIcon, WarningIcon } from "@chopin/icons";
+import { LoaderIcon, ProgressRingIcon, WarningIcon } from "@chopin/icons";
 import { PLANNER_NAME } from "@chopin/editor/people";
 import {
 	lazy,
@@ -88,7 +88,6 @@ export function useBuildPlan(
 		connected,
 		enabled,
 		hasContent,
-		live,
 		planner,
 		plannerDetached,
 		plannerDisconnected,
@@ -101,7 +100,6 @@ export function useBuildPlan(
 		/** A parent document; a child is never built. */
 		enabled: boolean;
 		hasContent: boolean;
-		live: boolean;
 		planner: boolean;
 		/** `session:planner` reports no Planner client attached (remote harness only). */
 		plannerDetached?: boolean;
@@ -229,7 +227,6 @@ export function useBuildPlan(
 		? buildLook(snapshot, {
 			state,
 			userId,
-			live,
 			canEdit,
 			connected,
 			planner,
@@ -302,9 +299,7 @@ export function BuildGlyph(
 		: look.kind === "built"
 		? <span className="build-glyph-dot" data-tone="success" />
 		: look.kind === "stale"
-		? look.live
-			? <ClockIcon aria-hidden="true" className="build-glyph-quiet" />
-			: <span className="build-glyph-dot" data-tone="warning" />
+		? <span className="build-glyph-dot" data-tone="warning" />
 		: look.kind === "stopped" || look.kind === "failed" || look.kind === "agent"
 		? <WarningIcon aria-hidden="true" className="build-glyph-warning" />
 		: undefined;

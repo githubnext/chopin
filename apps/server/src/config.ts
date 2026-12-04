@@ -102,8 +102,6 @@ export type Config = {
 	decisionsTimeoutMs?: number;
 	/** The chopin release `chopin update` installs from this server, and a refusal names. */
 	connectorVersion?: string;
-	/** Keep a finished build's document as the source for later rebuilds. */
-	liveBuild?: boolean;
 	/**
 	 * CHOPIN_BUILD_RESUME_MS: how long after it starts the server waits for a machine to come back
 	 * and carry on with a build it was running before the restart. Ten minutes by default.
@@ -123,13 +121,6 @@ export type Config = {
 	poolDefaultNeeds: string[];
 	/** CHOPIN_SETUP_AGENTS: setups the Machines page offers before the built-in agents. */
 	setupAgents: SetupAgent[];
-	/** Let the editor's local agent prototype uncertain passages before the first build. */
-	liveSpikes?: boolean;
-	/**
-	 * LIVE_SPIKES_REGEX_JUDGE=on: without a decisions model, judge passages by explicit
-	 * uncertainty words. Off by default, so a deployment without one starts no spikes.
-	 */
-	liveSpikesRegexJudge?: boolean;
 	/**
 	 * Origin of a running Vite, when developing.
 	 *
@@ -404,9 +395,6 @@ export function load(): Config {
 		15_000,
 		60_000,
 	);
-	let liveBuild = process.env.LIVE_BUILD === "on";
-	let liveSpikes = process.env.LIVE_SPIKES === "on";
-	let liveSpikesRegexJudge = liveSpikes && process.env.LIVE_SPIKES_REGEX_JUDGE === "on";
 	let decisionsModel = process.env.DECISIONS_MODEL
 		|| (process.env.JEV_API_KEY || process.env.TYPESAFE_API_KEY
 			? "typesafe/jev-latest"
@@ -489,7 +477,6 @@ export function load(): Config {
 		decisionsModel,
 		decisionsTimeoutMs,
 		connectorVersion: connectorVersion(),
-		liveBuild,
 		buildResumeMs: milliseconds("CHOPIN_BUILD_RESUME_MS", 600_000, 3_600_000),
 		caps: {
 			...counted("POOL_PLANNERS_PER_USER", "planners"),
@@ -497,8 +484,6 @@ export function load(): Config {
 		},
 		poolDefaultNeeds: labels("POOL_DEFAULT_NEEDS", POOL_DEFAULT_NEEDS),
 		setupAgents: setupAgents(process.env.CHOPIN_SETUP_AGENTS),
-		liveSpikes,
-		liveSpikesRegexJudge,
 		devClient: process.env.DEV_CLIENT || undefined,
 		clientDir: process.env.CLIENT_DIR || undefined,
 		handover: handover(),
@@ -544,8 +529,6 @@ export function describe(config: Config): string {
 		config.conversationPlan
 			? `conversation plan: ${config.decisionsModel}`
 			: "conversation plan: off",
-		config.liveBuild ? "live build: on" : "live build: off",
-		config.liveSpikes ? "live spikes: on" : "live spikes: off",
 		admission,
 		`storage: ${config.storage.driver}`,
 		config.machineStore

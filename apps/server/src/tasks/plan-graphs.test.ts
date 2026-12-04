@@ -1,5 +1,4 @@
 import { describe, expect, it } from "bun:test";
-import { chopinWords } from "@chopin/protocol/agent-failure";
 
 import * as graphPlans from "./plan-graphs";
 import {
@@ -7,7 +6,7 @@ import {
 	implementationGraphs,
 	reportImplementationLifecycle,
 } from "./plan-graphs";
-import { liveSnapshot, readRebuild, reportBuild, reportRebuild, restoreLive } from "./builds";
+import { restoreLive } from "./builds";
 import { historyFor } from "./lifecycle";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { claimStored, close, implementationActive, open, source } from "../plan/service";
@@ -804,15 +803,11 @@ describe("the plan graph adapter", () => {
 	});
 });
 
-describe("living-document builds", () => {
+describe("a built document's source", () => {
 	const buildId = "6f1c2a8e-3b4d-4e5f-8a9b-0c1d2e3f4a5b";
 
-	async function builtPlan(
-		liveBuild: boolean,
-		ending: "complete" | "block" | "unreported" = "complete",
-	) {
+	async function builtPlan(ending: "complete" | "block" | "unreported" = "complete") {
 		let context = await hosted();
-		context.backend.liveBuild = liveBuild;
 		let plan = await open(context.channel.id, context.backend, context.server);
 		expect(
 			(await implementationGraphs().revise(plan, {
@@ -873,281 +868,8 @@ describe("living-document builds", () => {
 		return { context, plan };
 	}
 
-	it("snapshots the built source when the last task completes", async () => {
-		let { context, plan } = await builtPlan(true);
-		expect(plan.execution).toBeUndefined();
-		expect(plan.live).toEqual({
-			buildId,
-			user: "octocat",
-			repositoryId: "R_score",
-			checkout: { repository: "octo-org/score", branch: "main", commit: "a".repeat(40) },
-			baseRevision: plan.revision,
-			baseSource: source(plan),
-			pullRequests: ["https://github.com/octo-org/score/pull/49"],
-		});
-		plan.builds = [{ ...plan.builds[0]!, state: "stopped" }];
-		expect(implementationActive(plan)).toBe(false);
-		let live = plan.live;
-		await close(plan);
-
-		let restored = await open(context.channel.id, context.backend, context.server);
-		expect(restored.live).toEqual(live);
-		expect(restored.execution).toBeUndefined();
-		expect(
-			await reportImplementationLifecycle(restored, {
-				kind: "report_pr",
-				runId: buildId,
-				taskId: "model",
-				url: "https://github.com/octo-org/score/pull/49",
-				state: "merged",
-				idempotencyKey: "merged",
-			}),
-		).toMatchObject({ kind: "accepted" });
-		await close(restored);
-	});
-
-	it("goes live from a first build that stops with a blocked task", async () => {
-		let { context, plan } = await builtPlan(true, "block");
-		expect(plan.live).toBeUndefined();
-		await reportBuild(plan, "octocat", "connection-1", buildId, { state: "stopped" });
-		expect(plan.execution).toBeUndefined();
-		expect(plan.live).toEqual({
-			buildId,
-			user: "octocat",
-			repositoryId: "R_score",
-			checkout: { repository: "octo-org/score", branch: "main", commit: "a".repeat(40) },
-			baseRevision: plan.revision,
-			baseSource: source(plan),
-			pullRequests: ["https://github.com/octo-org/score/pull/49"],
-			outstanding: ["model"],
-		});
-		expect(plan.lifecycle.history.at(-1)).toMatchObject({ run: { id: buildId }, live: true });
-		expect(implementationActive(plan)).toBe(false);
-		await close(plan);
-
-		let restored = await open(context.channel.id, context.backend, context.server);
-		expect(restored.live?.outstanding).toEqual(["model"]);
-		// In sync, yet the blocked task still needs an edit to retry it.
-		expect(liveSnapshot(restored, [], restored.live!.user)).toMatchObject({
-			outOfSync: false,
-			outstandingTasks: [{
-				id: "model",
-				title: "Model graphs",
-				state: "blocked",
-				blocker: "Which storage engine should the graph use?",
-			}],
-		});
-		let rebuildId = crypto.randomUUID();
-		restored.builds = [...restored.builds, {
-			...restored.builds[0]!,
-			id: rebuildId,
-			kind: "rebuild",
-			baseRevision: restored.revision,
-			targetRevision: restored.revision,
-			state: "running",
-		}];
-		restored.live = {
-			...restored.live!,
-			target: { buildId: rebuildId, revision: restored.revision, source: source(restored) },
-		};
-		expect((await readRebuild(restored, rebuildId))?.outstanding).toEqual([{
-			id: "model",
-			title: "Model graphs",
-			goal: "Persist implementation work.",
-			acceptance: ["The graph is durable.", "The plan remains MDX only."],
-			state: "blocked",
-			blocker: "Which storage engine should the graph use?",
-			pullRequest: "https://github.com/octo-org/score/pull/49",
-		}]);
-		let task = {
-			title: "Finish graph storage",
-			goal: "Persist implementation work.",
-			pullRequest: "https://github.com/octo-org/score/pull/50",
-		};
-		expect(
-			await reportRebuild(restored, rebuildId, {
-				summary: "Finished.",
-				commits: [],
-				tasks: [task],
-			}),
-		).toEqual({ kind: "refused", reason: "pull-request" });
-		expect(
-			await reportRebuild(restored, rebuildId, {
-				summary: "Finished the blocked graph storage task.",
-				commits: [{
-					pullRequest: "https://github.com/octo-org/score/pull/49",
-					sha: "c".repeat(40),
-					message: "Store graphs in PostgreSQL",
-				}],
-				tasks: [],
-				outstanding: [{ taskId: "model", outcome: "done" }],
-			}),
-		).toEqual({ kind: "accepted" });
-		expect(restored.live?.outstanding).toBeUndefined();
-		expect(liveSnapshot(restored, [], restored.live!.user)?.outstandingTasks).toBeUndefined();
-		// The first build's own task is done, so the Build view shows it completed.
-		expect(liveSnapshot(restored, [], restored.live!.user)?.noChange).toBeUndefined();
-		let first = historyFor(restored.graph!, restored.lifecycle)[0]!;
-		expect(first.outcome.kind).toBe("implemented");
-		expect(first.progress.tasks[0]).toMatchObject({
-			id: "model",
-			state: "completed",
-			pullRequest: { url: "https://github.com/octo-org/score/pull/49" },
-		});
-		await close(restored);
-	});
-
-	it("never takes a first build live from a failure, which needs a person's Retry", async () => {
-		for (
-			let report of [
-				{
-					state: "failed" as const,
-					error: chopinWords("Workspace disconnected or agent stopped responding."),
-				},
-				{ state: "failed" as const },
-			]
-		) {
-			let { plan } = await builtPlan(true, "block");
-			await reportBuild(plan, "octocat", "connection-1", buildId, report);
-			expect(plan.live).toBeUndefined();
-			expect(plan.builds.at(-1)?.state).toBe("failed");
-			await close(plan);
-		}
-	});
-
-	it("lets an outstanding task without a pull request open one during a rebuild", async () => {
-		let { plan } = await builtPlan(true, "block");
-		await reportBuild(plan, "octocat", "connection-1", buildId, { state: "stopped" });
-		expect(plan.live?.outstanding).toEqual(["model"]);
-		// As if the blocked task had never reported its pull request.
-		let archived = plan.lifecycle.history.at(-1)!;
-		archived.events = archived.events.filter(event => event.kind !== "report_pr");
-		let rebuildId = crypto.randomUUID();
-		plan.builds = [...plan.builds, {
-			...plan.builds[0]!,
-			id: rebuildId,
-			kind: "rebuild",
-			baseRevision: plan.revision,
-			targetRevision: plan.revision,
-			state: "running",
-		}];
-		plan.live = {
-			...plan.live!,
-			target: { buildId: rebuildId, revision: plan.revision, source: source(plan) },
-		};
-		let task = { title: "Finish graph storage", goal: "Persist implementation work." };
-		let report = (urls: string[]) =>
-			reportRebuild(plan, rebuildId, {
-				summary: "Opened the missing pull request.",
-				commits: [],
-				tasks: urls.map(url => ({ ...task, pullRequest: url })),
-			});
-		expect(
-			await report([
-				"https://github.com/octo-org/score/pull/50",
-				"https://github.com/octo-org/score/pull/51",
-			]),
-		).toEqual({ kind: "refused", reason: "pull-request" });
-		expect(await report(["https://github.com/other/score/pull/50"]))
-			.toEqual({ kind: "refused", reason: "pull-request" });
-		expect(await report(["https://github.com/octo-org/score/pull/50"]))
-			.toEqual({ kind: "accepted" });
-		expect(plan.live?.pullRequests).toEqual([
-			"https://github.com/octo-org/score/pull/49",
-			"https://github.com/octo-org/score/pull/50",
-		]);
-		await close(plan);
-	});
-
-	it("goes live with no pull request when a first build stops on a blocker", async () => {
-		let { plan } = await builtPlan(true, "unreported");
-		await reportBuild(plan, "octocat", "connection-1", buildId, { state: "stopped" });
-		expect(plan.execution).toBeUndefined();
-		expect(plan.live).toMatchObject({ pullRequests: [], outstanding: ["model"] });
-		expect(liveSnapshot(plan, [], plan.live!.user)?.outstandingTasks).toEqual([{
-			id: "model",
-			title: "Model graphs",
-			state: "blocked",
-			blocker: "Which storage engine should the graph use?",
-		}]);
-		await close(plan);
-	});
-
-	it("finishes an outstanding task whose recorded pull request already merged", async () => {
-		let { plan } = await builtPlan(true, "block");
-		await reportBuild(plan, "octocat", "connection-1", buildId, { state: "stopped" });
-		let archived = plan.lifecycle.history.at(-1)!;
-		archived.events = archived.events.map(event =>
-			event.kind === "report_pr" ? { ...event, state: "merged" as const } : event
-		);
-		let rebuildId = crypto.randomUUID();
-		plan.builds = [...plan.builds, {
-			...plan.builds[0]!,
-			id: rebuildId,
-			kind: "rebuild",
-			baseRevision: plan.revision,
-			targetRevision: plan.revision,
-			state: "running",
-		}];
-		plan.live = {
-			...plan.live!,
-			target: { buildId: rebuildId, revision: plan.revision, source: source(plan) },
-		};
-		expect(
-			await reportRebuild(plan, rebuildId, {
-				summary: "The merged pull request already finished graph storage.",
-				commits: [],
-				tasks: [],
-				outstanding: [{ taskId: "model", outcome: "done" }],
-			}),
-		).toEqual({ kind: "accepted" });
-		expect(plan.live?.outstanding).toBeUndefined();
-		// The landed rebuild is dated from when it landed, not from when it was asked for.
-		expect(plan.builds.at(-1)).toMatchObject({ state: "stopped", finishedAt: expect.any(String) });
-		expect(historyFor(plan.graph!, plan.lifecycle)[0]!.progress.tasks[0]).toMatchObject({
-			id: "model",
-			state: "completed",
-			pullRequest: { url: "https://github.com/octo-org/score/pull/49", state: "merged" },
-		});
-		await close(plan);
-	});
-
-	it("keeps a still-blocked outstanding task outstanding with its new blocker", async () => {
-		let { plan } = await builtPlan(true, "block");
-		await reportBuild(plan, "octocat", "connection-1", buildId, { state: "stopped" });
-		let rebuildId = crypto.randomUUID();
-		plan.builds = [...plan.builds, {
-			...plan.builds[0]!,
-			id: rebuildId,
-			kind: "rebuild",
-			baseRevision: plan.revision,
-			targetRevision: plan.revision,
-			state: "running",
-		}];
-		plan.live = {
-			...plan.live!,
-			target: { buildId: rebuildId, revision: plan.revision, source: source(plan) },
-		};
-		expect(
-			await reportRebuild(plan, rebuildId, {
-				summary: "Still waiting on storage.",
-				commits: [],
-				tasks: [],
-				outstanding: [{ taskId: "model", outcome: "blocked", blocker: "Pick Postgres or SQLite." }],
-			}),
-		).toEqual({ kind: "accepted" });
-		expect(plan.live?.outstanding).toEqual(["model"]);
-		expect(liveSnapshot(plan, [], plan.live!.user)?.outstandingTasks).toEqual([{
-			id: "model",
-			title: "Model graphs",
-			state: "blocked",
-			blocker: "Pick Postgres or SQLite.",
-		}]);
-		await close(plan);
-	});
-
 	it("records a manual build's source once verified, and restores it only for a delivered run", async () => {
-		let { context, plan } = await builtPlan(false);
+		let { context, plan } = await builtPlan();
 		expect(plan.live).toBeUndefined();
 		expect(
 			await reportImplementationLifecycle(plan, {
@@ -1170,7 +892,7 @@ describe("living-document builds", () => {
 		await close(reopened);
 
 		// A manual run returned for changes never restores as built.
-		let returned = await builtPlan(false, "block");
+		let returned = await builtPlan("block");
 		expect(
 			await reportImplementationLifecycle(returned.plan, {
 				kind: "request_revision",
@@ -1191,8 +913,8 @@ describe("living-document builds", () => {
 		await close(returned.plan);
 	});
 
-	it("keeps the verified lifecycle when live builds are off", async () => {
-		let { plan } = await builtPlan(false);
+	it("keeps the lifecycle until a build is verified", async () => {
+		let { plan } = await builtPlan();
 		expect(plan.live).toBeUndefined();
 		expect(plan.execution?.id).toBe(buildId);
 		expect(implementationActive(plan)).toBe(true);
@@ -1200,7 +922,19 @@ describe("living-document builds", () => {
 	});
 
 	it("rejects a sidecar whose live record names another build", async () => {
-		let { context, plan } = await builtPlan(true);
+		let { context, plan } = await builtPlan();
+		expect(
+			await reportImplementationLifecycle(plan, {
+				kind: "report_verification",
+				runId: buildId,
+				passed: true,
+				summary: "Reviewed.",
+				reviewerMethod: "Ran the suite.",
+				evidence: [{ taskId: "model", evidence: ["Suite passed."] }],
+				tasksNeedingWork: [],
+				idempotencyKey: "verified",
+			}),
+		).toMatchObject({ kind: "accepted" });
 		await close(plan);
 		let stored = await context.storage.collaboration.load(context.channel.id, now);
 		if (!stored?.snapshot || !stored.sidecar || typeof stored.sidecar !== "object") {

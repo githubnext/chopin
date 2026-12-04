@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { serialize } from "@chopin/dialect/serialize";
 import { ulid } from "@chopin/dialect/ulid";
 import { chopinWords } from "@chopin/protocol/agent-failure";
 
@@ -7,7 +6,6 @@ import { aiAccountUncheckedFor, NO_PAYER, noAiAccountFor, signedOutFor } from ".
 import { RESTART_INTERRUPTED } from "../chat/service";
 import { PROVIDER_SECRETS, providerWordsWithSecrets } from "../chat/provider-secrets.test-fixtures";
 import { restoredInvestigation } from "../experiments/reasons";
-import { spikeCallout } from "../experiments/spikes";
 import { DISCONNECTED, WITHDRAWN } from "../tasks/build-reasons";
 import { restoreBuilds } from "../tasks/builds";
 import { openPlan } from "../testing/plan";
@@ -162,16 +160,18 @@ function failedSpike(progress: string): Investigation {
 	};
 }
 
-test("a saved investigation or prototype that failed in a provider's words is told by its kind, its callout too", () => {
+test("a saved investigation or prototype that failed in a provider's words is told by its kind", () => {
 	for (let [shape, words] of Object.entries(providerWordsWithSecrets())) {
 		let restored = restoredInvestigation(failedSpike(words.slice(0, 2000)));
 		expect({ shape, progress: restored.progress }).toEqual({
 			shape,
 			progress: "Its AI provider refused the sign-in or key it was given.",
 		});
-		let callout = serialize({ type: "root", children: [spikeCallout(restored)] });
 		for (let secret of PROVIDER_SECRETS) {
-			expect({ shape, leaked: callout.includes(secret) }).toEqual({ shape, leaked: false });
+			expect({ shape, leaked: restored.progress.includes(secret) }).toEqual({
+				shape,
+				leaked: false,
+			});
 		}
 	}
 	let unstarted = failedSpike("The local agent disconnected before it could start.");

@@ -428,7 +428,6 @@ describe("first build", () => {
 	it("keeps Build plan inert while no machine is connected to draft its tasks", () => {
 		let context = {
 			state: idle,
-			live: false,
 			canEdit: true,
 			connected: true,
 			planner: true,
@@ -446,7 +445,6 @@ describe("first build", () => {
 	it("says a disconnected machine must reconnect to draft tasks, not that none is connected", () => {
 		let context = {
 			state: idle,
-			live: false,
 			canEdit: true,
 			connected: true,
 			planner: true,
@@ -888,7 +886,6 @@ describe("build status", () => {
 	let context = {
 		state: { stage: "idle" } as const,
 		userId: "u",
-		live: false,
 		canEdit: true,
 		connected: true,
 		planner: true,
@@ -1087,24 +1084,15 @@ describe("build status", () => {
 		expect(look(returned, { now: retryAt })).toEqual({ kind: "plan", blocked: undefined });
 	});
 
-	it("counts changes to build since the last build, and waits for edits to settle when live", () => {
+	it("counts changes to build since the last build", () => {
 		let stale = live({ outOfSync: true, changes: 3, rebuild: rebuild("stopped") });
 		let manual = look(stale);
-		expect(manual).toMatchObject({ kind: "stale", changes: 3, live: false, build: true });
+		expect(manual).toMatchObject({ kind: "stale", changes: 3, build: true });
 		expect(buildLabel(manual)).toBe("3 changes ready");
 		expect(manual).toMatchObject({ tip: "Edits since the last build" });
 		expect(buildLabel(look(live({ outOfSync: true, changes: 1 })))).toBe("1 change ready");
 		expect(look(stale, { canEdit: false })).toMatchObject({ build: false });
-		// Under LIVE_BUILD the edits build themselves, so there is nothing to press.
-		expect(look(stale, { live: true })).toMatchObject({
-			kind: "stale",
-			live: true,
-			tip: "Builds when editing settles",
-			build: false,
-		});
 		let theirs = { ...stale, builtBy: "maggie" };
-		expect(look(theirs, { userId: "other", live: true }))
-			.toMatchObject({ tip: "Builds on @maggie’s agent when editing settles" });
 		expect(look(theirs, { userId: "other" })).toMatchObject({
 			tip: "Edits since @maggie built it. Building them runs on your agent.",
 			build: true,
@@ -1126,19 +1114,6 @@ describe("build status", () => {
 			retry: true,
 			blocked: "Update the document for accepted comments first",
 		});
-	});
-
-	it("names live rebuild blockers even without a manual Build action", () => {
-		let blocked = live({ outOfSync: true, changes: 2 });
-		blocked.blockers = ["required investigations"];
-		blocked.buildInvestigations = [{ id: "evidence", brief: "Measure startup", reason: "Choose" }];
-		let result = look(blocked, { live: true });
-		expect(result).toMatchObject({
-			kind: "stale",
-			build: false,
-			tip: "Waiting on 1 investigation",
-		});
-		expect(buildLabel(result)).toBe("Waiting to build");
 	});
 
 	it("says building runs on your agent only to someone who can build", () => {
@@ -1246,7 +1221,6 @@ describe("an agent stopped at its time limit", () => {
 			buildLook(ended, {
 				state: { stage: "idle" },
 				userId: "u",
-				live: false,
 				canEdit: true,
 				connected: true,
 				planner: true,
@@ -1356,7 +1330,6 @@ describe("the plan's draft or ready state", () => {
 	let context = {
 		state: { stage: "idle" } as const,
 		userId: "u",
-		live: false,
 		canEdit: true,
 		connected: true,
 		planner: true,

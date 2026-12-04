@@ -415,7 +415,6 @@ test("every reason Build plan waits and every refusal Build shows is plain, mach
 					for (let plannerDisconnected of [undefined, true]) {
 						let look = buildLook(DRAFTING, {
 							state: { stage: "idle" },
-							live: false,
 							canEdit: true,
 							connected,
 							planner,

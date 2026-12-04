@@ -163,12 +163,10 @@ test("the production build-release callback activates titles and resumes naming 
 		h.plan.persistence.documentTitles = true;
 		// A generated name, so the title is still the job's to draft.
 		h.plan.persistence.committedTitle = "quiet-river";
-		h.plan.persistence.liveBuild = false;
 		h.plan.persistence.onEditingUnlocked = createEditingUnlocked({
 			withDocumentLock: async (_id, action) => action(),
 			opened: id => id === h.plan.id ? h.plan : undefined,
 			wake: h.runtime.wake,
-			refreshSpikes: () => undefined,
 			onError: (_message, error) => h.errors.push(error),
 		});
 		h.onStart(async () => {

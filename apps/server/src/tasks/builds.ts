@@ -13,7 +13,6 @@ import {
 	claimEligibility,
 	historyFor,
 	implementationLifecycle,
-	progressFor,
 	resumeLiveRun,
 	transition,
 } from "./lifecycle";
@@ -813,9 +812,8 @@ export function reportBuild(
 			live: plan.live,
 		};
 		plan.builds = [...previous.builds.slice(0, -1), next];
-		// Only the agent's own stop goes live. A failure (a sweep, an expiry, a lost connection or the
-		// agent's error) may have cut a task short mid-change, so it waits for a person's Retry.
-		if (current.state !== next.state && next.state === "stopped") liveFromStopped(plan, next);
+		// A failure (a sweep, an expiry, a lost connection or the agent's error) may have cut a task
+		// short mid-change, so it waits for a person's Retry.
 		if (plan.graph && plan.execution?.id === next.id) {
 			let released = releaseEndedRun({
 				graph: plan.graph,
@@ -841,60 +839,6 @@ export function reportBuild(
 			plan.persistence.onBuildStopped?.(plan.id);
 		}
 	});
-}
-
-/**
- * A first live build that stops short of its last task still goes live from what it delivered, so
- * later edits resume its outstanding tasks through a rebuild. It needs at least one pull request.
- */
-function liveFromStopped(plan: Plan, build: BuildRequest): void {
-	let run = plan.execution;
-	if (
-		!plan.persistence.liveBuild || plan.live || build.kind === "rebuild" || !plan.graph
-		|| run?.id !== build.id
-	) return;
-	let progress = progressFor(plan.graph, plan.lifecycle, run);
-	if (!progress) return;
-	let pullRequests = [
-		...new Set(
-			progress.tasks.flatMap(task =>
-				task.state !== "queued" && task.pullRequest ? [task.pullRequest.url] : []
-			),
-		),
-	];
-	let outstanding = progress.tasks.flatMap(task => task.state === "completed" ? [] : [task.id]);
-	// With no pull request yet, only a blocker makes it live, so an edit that answers it retries.
-	if (
-		outstanding.length === 0
-		|| pullRequests.length === 0 && !progress.tasks.some(task => task.state === "blocked")
-	) return;
-	let result = transition({
-		graph: plan.graph,
-		execution: run,
-		lifecycle: plan.lifecycle,
-	}, {
-		kind: "request_revision",
-		runId: run.id,
-		reason: "The build stopped with outstanding tasks. Later edits resume them.",
-		idempotencyKey: `${run.id}:live-stop`,
-	});
-	if (result.kind !== "accepted") return;
-	let archived = result.state.lifecycle.history.at(-1);
-	if (archived?.run.id !== run.id) return;
-	archived.live = true;
-	plan.graph = result.state.graph;
-	plan.execution = result.state.execution;
-	plan.lifecycle = result.state.lifecycle;
-	plan.live = {
-		buildId: build.id,
-		user: build.user,
-		repositoryId: build.repositoryId,
-		checkout: structuredClone(build.checkout),
-		baseRevision: plan.revision,
-		baseSource: source(plan),
-		pullRequests,
-		outstanding,
-	};
 }
 
 /**
@@ -1034,7 +978,7 @@ export let rebuildReportSchema = z.object({
 }).strict();
 export type RebuildReport = z.infer<typeof rebuildReportSchema>;
 
-/** Completed tasks of every live run, in delivery order. */
+/** Completed tasks of the build a document is built from and its rebuilds, in delivery order. */
 function liveTasks(plan: Plan) {
 	if (!plan.graph) return [];
 	let graph = plan.graph;
@@ -1042,7 +986,8 @@ function liveTasks(plan: Plan) {
 	return plan.lifecycle.history.flatMap((archived, index) => {
 		let version = graph.versions.find(item => item.number === archived.run.graphVersion);
 		let progress = projected[index]?.progress.tasks ?? [];
-		if (!archived.live || !version) return [];
+		// The delivered build the document is built from, and each rebuild since.
+		if (!archived.live && archived.run.id !== plan.live?.buildId || !version) return [];
 		return progress.flatMap(item => {
 			let task = version.definition.tasks.find(task => task.id === item.id);
 			return item.state === "completed" && task
@@ -1203,8 +1148,7 @@ export function reportRebuild(
 			latest.state = "superseded";
 			// A rebuild's tasks are approved and completed by the coding agent's report alone, with no
 			// separate graph review. The approval is the person's: pressing Build (or Retry) on a built
-			// document without LIVE_BUILD, or, under LIVE_BUILD, the press of Build plan that made the
-			// document live and so asked for its later edits to build when editing settles.
+			// document.
 			// The version describes the sealed target it built, not edits made while it ran.
 			graph.versions.push({
 				number,

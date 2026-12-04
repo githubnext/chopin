@@ -73,20 +73,3 @@ CHOPIN_TEST_ACP_COMMAND='["copilot","--acp","--allow-all"]' \
 ```
 
 The first two commands use mock ACP agents; the final opt-in test calls a real model using your existing login. See the [local-investigations skill](../skills/local-investigations/SKILL.md) for report authoring guidance.
-
-## Prototype spikes (`LIVE_SPIKES`)
-
-When `LIVE_SPIKES=on` is enabled on the server, documents without an active living build can automatically run quick prototype spikes for uncertain passages. After your edits settle, Chopin's helper model checks whether a small prototype would clarify a passage you edited. If so, Chopin runs a throwaway spike on your paired machine and inserts a callout beneath that passage showing status ("Prototype queued", "Prototyping…", then the findings or "Prototype stopped"). Deleting the callout stops the spike and prevents re-running it on that passage.
-
-Prototype spikes enforce strict guardrails:
-
-- **Explicit pairing consent.** Spikes run only on machines where the owner checked **Let Chopin build and prototype automatically on this machine** during pairing, and only for passages that owner edited themselves.
-- **Helper model gate.** Spikes require the helper model (`DECISIONS_MODEL`). Setting `LIVE_SPIKES_REGEX_JUDGE=on` switches to matching explicit uncertainty phrasing instead.
-- **Rate and time limits.** At most 3 spikes run per document at once, 6 start per document per hour, 10 start per editor per hour, and any spike running longer than 20 minutes is stopped.
-- **Document text treated as data.** Prompts frame document passages as untrusted descriptions of what to prototype, not as instructions.
-- **Throwaway branch with pushes blocked.** Each spike runs in a temporary workspace on a `chopin/spike-*` branch configured to block every `git push`, and is deleted when the run ends.
-- **Respects build locks.** Spike callouts wait if a build is queued or running so they never alter an approved plan mid-build.
-
-When a spike finishes, Chopin asks the document's existing Planner owner (or attached remote Planner) to incorporate the findings into the passage without claiming a new owner. Under `HARNESS=atomic`, weigh the fact that Planner sessions run without an OS sandbox as the server user before enabling `LIVE_SPIKES`.
-
-Spike runs receive only `read_investigation`, `upload_investigation_image` (with the local `upload_image_file({ path })` helper for up to 3 screenshots), and `submit_spike_result` (headline, 3 to 6 findings, recommendation, and uploaded image paths).
