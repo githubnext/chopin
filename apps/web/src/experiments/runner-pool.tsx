@@ -12,6 +12,24 @@ export function sizeWords(cores: number): { cpus: string; memory: string } {
 	return { cpus: `${cores} vCPU`, memory: `${cores * GB_PER_CORE} GB RAM` };
 }
 
+/**
+ * What an OS's connected VMs were made at, where that isn't the size set for new ones: a size set
+ * reaches only the VMs the next pool deploy makes, so those keep theirs until then. Nothing where
+ * they all agree.
+ */
+export function sizeNote(
+	cores: number,
+	made: readonly { cores: number; machines: number }[] = [],
+): string | undefined {
+	let other = made.filter(value => value.cores !== cores);
+	if (!other.length) return;
+	let vms = other.map(value =>
+		`${value.machines} ${value.machines === 1 ? "VM" : "VMs"} at ${value.cores} vCPU`
+	);
+	let listed = vms.length > 1 ? `${vms.slice(0, -1).join(", ")} and ${vms.at(-1)}` : vms[0];
+	return `${listed}; new VMs are ${cores} vCPU after the next pool deploy`;
+}
+
 const SYSTEMS = {
 	linux: { name: "Linux", Icon: LinuxIcon },
 	windows: { name: "Windows", Icon: WindowsIcon },
@@ -34,10 +52,12 @@ async function saveSizes(sizes: Partial<Record<RunnerOs, number>>) {
  * idle, ready for the next, and how many launches are queued for one.
  */
 function RunnerCard(
-	{ id, os, cores, count, operator, disabled, onChange }: {
+	{ id, os, cores, saved, count, operator, disabled, onChange }: {
 		id: string;
 		os: RunnerOs;
 		cores: number;
+		/** The size saved for new VMs, which the next pool deploy makes them at. */
+		saved: number;
 		count: PoolCount | undefined;
 		operator: boolean;
 		disabled: boolean;
@@ -48,6 +68,7 @@ function RunnerCard(
 	let { name } = SYSTEMS[os];
 	let stops = RUNNER_CORES[os];
 	let index = Math.max(0, stops.indexOf(cores));
+	let note = sizeNote(saved, count?.made);
 	return (
 		<section aria-label={`${name} runners`} className="runner-size-card" data-os={os} id={id}>
 			<div className="runner-size-top">
@@ -61,6 +82,7 @@ function RunnerCard(
 					</span>
 				</span>
 			</div>
+			{note && <p className="runner-size-note">{note}</p>}
 			<div className="runner-size-scale">
 				<Slider
 					aria-labelledby={labelId}
@@ -180,6 +202,7 @@ export function RunnerPool({ pool, onSaved }: { pool: PoolGroup; onSaved: () => 
 					setChosen(current => ({ ...current, [os]: { from: pool.sizes[os], to: cores } }))}
 				operator={!!pool.operator}
 				os={os}
+				saved={pool.sizes[os]}
 			/>
 			{pool.operator && (
 				<div className="runner-size-foot">
