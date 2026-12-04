@@ -1299,45 +1299,127 @@ describe("Agent connection protocol", () => {
 	it("starts a session still held on another machine again after each wait, until its marker would have cleared, rather than fail it", async () => {
 		let { auth, channel } = await linkAuth();
 		let server = linkServer(auth, 300, undefined, undefined, undefined, undefined, {
-			sessionHeldRetryMs: 50,
+			sessionHeldRetryMs: 100,
 		});
 		cleanups.push(server.stop);
-		let script = scriptedPlanner();
-		let starts = 0;
-		// How many starts the session is still open where it ran before.
-		let heldFor = 3;
-		let client = await attach(server.url, channel.id, {
-			...script.handlers,
-			async start() {
-				if (++starts <= heldFor) {
-					throw Object.assign(new Error("The Planner's session is still open on another machine"), {
-						code: "session-held",
-					});
-				}
-			},
-		});
-		cleanups.push(() => client.detach());
+		let raw = await rawLink(server.url, undefined, AGENT_FEATURES.portableIdle);
+		raw.send({ type: "attach", version: 1, document: channel.id });
+		await raw.next("attached");
 		let harness = adapterFor(server, { channelId: channel.id, isolated: false });
-		let session = await harness.doStart({
-			sessionId: "moved",
+		let start = (sessionId: string) =>
+			harness.doStart({ sessionId, sandboxSession, sessionWorkDir: "/tmp" });
+		let held = (asked: { session: string }) => ({
+			type: "start-failed",
+			session: asked.session,
+			message: "The Planner's session is still open on another machine",
+			code: "session-held",
+		});
+		// Held for three starts, then started; busy while it waits, so its room is never given away.
+		let busy: boolean[] = [];
+		let answering = (async () => {
+			for (let tries = 0; tries < 3; tries++) {
+				raw.send(held(await raw.next("start")));
+				await Bun.sleep(30);
+				busy.push(server.links.at(-1)!.busy);
+			}
+			raw.send({ type: "started", session: (await raw.next("start")).session });
+		})();
+		let session = await start("moved");
+		cleanups.push(() => session.doDestroy());
+		await answering;
+		expect(busy).toEqual([true, true, true]);
+		expect(server.links.at(-1)!.busy).toBe(false);
+		// Held still after the last wait: then it fails, saying so.
+		let stuck = (async () => {
+			for (let tries = 0; tries < 4; tries++) raw.send(held(await raw.next("start")));
+		})();
+		let refused = await start("stuck").then(() => undefined, (error: Error) => error.message);
+		await stuck;
+		expect(refused).toBe(
+			"The machine refused the session: The Planner's session is still open on another machine",
+		);
+	});
+
+	it("falls back from a fork held elsewhere to a start, and stops waiting once the link closes", async () => {
+		let { auth, channel } = await linkAuth();
+		let server = linkServer(auth, 300, undefined, undefined, undefined, undefined, {
+			sessionHeldRetryMs: 2_000,
+		});
+		cleanups.push(server.stop);
+		let raw = await rawLink(
+			server.url,
+			undefined,
+			`${AGENT_FEATURES.portableIdle}, ${AGENT_FEATURES.sessionForks}`,
+		);
+		raw.send({ type: "attach", version: 1, document: channel.id });
+		await raw.next("attached");
+		let forked = adapterFor(server, {
+			channelId: channel.id,
+			isolated: false,
+			forkFrom: { session: "parent" },
+		});
+		// Held first; then its parent is gone, so it starts afresh.
+		let answering = (async () => {
+			let fork = await raw.next("fork");
+			raw.send({
+				type: "start-failed",
+				session: fork.session,
+				message: "still open elsewhere",
+				code: "session-held",
+			});
+			fork = await raw.next("fork");
+			raw.send({ type: "start-failed", session: fork.session, message: "no such parent" });
+			raw.send({ type: "started", session: (await raw.next("start")).session });
+		})();
+		let session = await forked.doStart({
+			sessionId: "child",
 			sandboxSession,
 			sessionWorkDir: "/tmp",
 		});
 		cleanups.push(() => session.doDestroy());
-		expect(starts).toBe(4);
-		// Held still after the last wait: then it fails, saying so.
-		starts = 0;
-		heldFor = Infinity;
-		let refused = await harness.doStart({
-			sessionId: "stuck",
-			sandboxSession,
-			sessionWorkDir: "/tmp",
-		})
+		await answering;
+		// Held, then the link closes: the wait ends at once, not after its whole time.
+		let plain = adapterFor(server, { channelId: channel.id, isolated: false });
+		let opening = plain.doStart({ sessionId: "gone", sandboxSession, sessionWorkDir: "/tmp" })
 			.then(() => undefined, (error: Error) => error.message);
-		expect(refused).toBe(
-			"The machine refused the session: The Planner's session is still open on another machine",
-		);
-		expect(starts).toBe(4);
+		raw.send({
+			type: "start-failed",
+			session: (await raw.next("start")).session,
+			message: "still open elsewhere",
+			code: "session-held",
+		});
+		let closedAt = Date.now();
+		raw.socket.close();
+		expect(await opening).toBe("The agent connection is closed.");
+		expect(Date.now() - closedAt).toBeLessThan(1_000);
+	});
+
+	it("takes a session held elsewhere only from a client that said whether its turns are saved", async () => {
+		let { auth, channel } = await linkAuth();
+		let server = linkServer(auth, 300, undefined, undefined, undefined, undefined, {
+			sessionHeldRetryMs: 50,
+		});
+		cleanups.push(server.stop);
+		let raw = await rawLink(server.url);
+		raw.send({ type: "attach", version: 1, document: channel.id });
+		await raw.next("attached");
+		let harness = adapterFor(server, { channelId: channel.id, isolated: false });
+		let opening = harness.doStart({ sessionId: "plain", sandboxSession, sessionWorkDir: "/tmp" })
+			.then(() => undefined, (error: Error) => error.message);
+		raw.send({
+			type: "start-failed",
+			session: (await raw.next("start")).session,
+			message: "still open elsewhere",
+			code: "session-held",
+		});
+		// Refused at once, as any refusal: never started again.
+		expect(await opening).toBe("The machine refused the session: still open elsewhere");
+		await Bun.sleep(150);
+		let next = harness.doStart({ sessionId: "next", sandboxSession, sessionWorkDir: "/tmp" });
+		let asked = await raw.next("start");
+		expect(asked.session).toBe("next");
+		raw.send({ type: "started", session: asked.session });
+		cleanups.push(async () => (await next).doDestroy());
 	});
 
 	it("rechecks the caller's access before every session and detaches one that lost it", async () => {

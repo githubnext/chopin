@@ -40,6 +40,7 @@ export const WIRE = {
 	accountIds: "account-ids",
 	turnHandover: "turn-handover",
 	turnLaunches: "turn-launches",
+	portableIdle: "portable-idle",
 	/** The header a runner sends the launch's own credential in, to Chopin's credential proxy. */
 	aiLaunchHeader: "x-chopin-launch",
 	/** How often a client retries a `resume` refused with `retry`, after a `restarting` notice. */
@@ -589,8 +590,10 @@ function note(text: string): string {
 }
 
 /** Whether a handler refused a session because it is still open on another machine. */
-function held(error: unknown): boolean {
-	return (error as { code?: unknown } | undefined)?.code === "session-held";
+/** Whether a refused start says the session is held elsewhere: only to a server that takes it. */
+function held(error: unknown, features: readonly string[]): boolean {
+	return features.includes(WIRE.portableIdle)
+		&& (error as { code?: unknown } | undefined)?.code === "session-held";
 }
 
 function reason(error: unknown): string {
@@ -798,7 +801,7 @@ export function connectAgent(options: AgentOptions): Promise<AgentClient> {
 						type: "start-failed",
 						session: message.session,
 						message: reason(error),
-						...(held(error) ? { code: "session-held" as const } : {}),
+						...(held(error, features) ? { code: "session-held" as const } : {}),
 					});
 				}
 				return;
@@ -815,7 +818,7 @@ export function connectAgent(options: AgentOptions): Promise<AgentClient> {
 						type: "start-failed",
 						session: message.session,
 						message: reason(error),
-						...(held(error) ? { code: "session-held" as const } : {}),
+						...(held(error, features) ? { code: "session-held" as const } : {}),
 					});
 				}
 				return;

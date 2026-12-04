@@ -398,6 +398,21 @@ describe("Agent connection client", () => {
 		expect(server.received.some(message => message.type === "input-request")).toBe(false);
 	});
 
+	it("says a session is held elsewhere only to a server that took portable-idle", async () => {
+		for (let features of [[], ["portable-idle"]]) {
+			let server = fakeServer({ features });
+			await connect(server, {
+				start() {
+					throw Object.assign(new Error("still open elsewhere"), { code: "session-held" });
+				},
+				turn() {},
+			});
+			server.send({ type: "start", session: "s", mode: "planner" });
+			let failed = await server.next("start-failed");
+			expect(failed.code, features.join()).toBe(features.length ? "session-held" : undefined);
+		}
+	});
+
 	it("cuts generated error text to the wire limit instead of breaking the link", async () => {
 		let server = fakeServer();
 		let long = "x".repeat(MAX_LINK_NOTE_LENGTH * 3);

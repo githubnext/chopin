@@ -700,8 +700,11 @@ class RemoteSession {
 				this.renewAi();
 			}
 		} else {
+			// Held elsewhere is a word only a `portable-idle` client says.
+			let held = message.code === "session-held"
+				&& !!this.#port.features?.includes(AGENT_FEATURES.portableIdle);
 			this.#started.reject(
-				message.code === "session-held"
+				held
 					? new SessionHeldError(message.message)
 					: new Error(`The machine refused the session: ${message.message}`),
 			);
@@ -1870,6 +1873,8 @@ export class AgentLink {
 	 * one's turn may only make the Planner's latest turn count as unsaved, never as saved.
 	 */
 	#jobSessions = new Set<string>();
+	/** Sessions held elsewhere that are waited on to be started again (`startSession`). */
+	#heldWaits = 0;
 	/**
 	 * Answers that arrived while the link was suspended, for the client to receive when it
 	 * resumes. Each keeps its session until it is delivered or can never be.
@@ -2371,7 +2376,7 @@ export class AgentLink {
 	 */
 	get busy(): boolean {
 		if (this.#state === "closed" || this.#state === "suspended") return false;
-		if (this.#inputs.size > 0) return true;
+		if (this.#inputs.size > 0 || this.#heldWaits > 0) return true;
 		for (let session of this.#sessions.values()) if (session.replying) return true;
 		return false;
 	}
@@ -2394,49 +2399,65 @@ export class AgentLink {
 				this.#jobSessions.delete(old);
 			}
 		}
-		let session = new RemoteSession(sessionId, planner, this.#port);
-		this.#sessions.set(sessionId, session);
-		try {
-			return await session.start();
-		} catch (error) {
-			await session.close(true);
-			// Held on another machine still: again after each wait, until its marker would have cleared.
-			if (error instanceof SessionHeldError && this.#state === "attached") {
-				let held = error;
-				for (let tries = 0; tries < SESSION_HELD_RETRIES; tries++) {
-					await Bun.sleep(this.#options.sessionHeldRetryMs ?? SESSION_HELD_RETRY_MS);
+		let attempt = async () => {
+			let session = new RemoteSession(sessionId, planner, this.#port);
+			this.#sessions.set(sessionId, session);
+			try {
+				return { session: await session.start() };
+			} catch (error) {
+				await session.close(true);
+				return { error };
+			}
+		};
+		let tried = await attempt();
+		// Held on another machine still: again after each wait, until its marker would have cleared.
+		// The Planner counts as busy meanwhile, so nothing takes its machine's room for an idle one.
+		if (tried.error instanceof SessionHeldError) {
+			this.#heldWaits++;
+			try {
+				for (
+					let tries = 0;
+					tried.error instanceof SessionHeldError && tries < SESSION_HELD_RETRIES;
+					tries++
+				) {
+					await this.#pause(this.#options.sessionHeldRetryMs ?? SESSION_HELD_RETRY_MS);
+					if (this.#stopping) throw new Error("Chopin is restarting.");
+					if (this.#state !== "attached") throw new Error("The agent connection is closed.");
 					await this.#recheck();
-					let again = new RemoteSession(sessionId, planner, this.#port);
-					this.#sessions.set(sessionId, again);
-					try {
-						return await again.start();
-					} catch (retryError) {
-						await again.close(true);
-						if (!(retryError instanceof SessionHeldError)) throw retryError;
-						held = retryError;
-					}
+					tried = await attempt();
 				}
-				throw new Error(`The machine refused the session: ${held.message}`);
+			} finally {
+				this.#heldWaits--;
 			}
-			// When a client refuses `fork` (e.g. parent session evicted), fall back to `start`.
-			if (
-				planner.forkFrom
-				&& this.#state === "attached"
-				&& error instanceof Error
-				&& error.message.startsWith("The machine refused the session:")
-			) {
-				planner.forkFrom = undefined;
-				planner.forkedNatively = false;
-				let fallback = new RemoteSession(sessionId, planner, this.#port);
-				this.#sessions.set(sessionId, fallback);
-				try {
-					return await fallback.start();
-				} catch (retryError) {
-					await fallback.close(true);
-					throw retryError;
-				}
+			if (tried.error instanceof SessionHeldError) {
+				throw new Error(`The machine refused the session: ${tried.error.message}`);
 			}
-			throw error;
+		}
+		if (tried.session) return tried.session;
+		let error = tried.error;
+		// When a client refuses `fork` (e.g. parent session evicted), fall back to `start`.
+		if (
+			planner.forkFrom
+			&& this.#state === "attached"
+			&& error instanceof Error
+			&& error.message.startsWith("The machine refused the session:")
+		) {
+			planner.forkFrom = undefined;
+			planner.forkedNatively = false;
+			let fallback = await attempt();
+			if (fallback.session) return fallback.session;
+			throw fallback.error;
+		}
+		throw error;
+	}
+
+	/** Waits `ms`, or less once the link is no longer attached or the server is going down. */
+	async #pause(ms: number): Promise<void> {
+		for (
+			let until = Date.now() + ms;
+			Date.now() < until && this.#state === "attached" && !this.#stopping;
+		) {
+			await Bun.sleep(Math.min(250, until - Date.now()));
 		}
 	}
 
