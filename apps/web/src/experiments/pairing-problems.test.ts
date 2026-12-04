@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { keyProblem, listProblem, pairingProblem } from "./pairing-problems";
+import { listProblem, pairingProblem } from "./pairing-problems";
 
 const PAIRING_CODES = [
 	"pairing-expired",
@@ -48,29 +48,11 @@ test("no pairing failure shows the server's code", () => {
 	}
 });
 
-test("a machine list that fails to load says Chopin keeps trying, in plain words", () => {
+test("a pool that fails to load says Chopin keeps trying, in plain words", () => {
 	for (let code of ["authentication-required", "unavailable", "Failed to fetch", "odd"]) {
 		let problem = listProblem(code);
 		expect(problem.body).not.toContain(code);
 	}
-	expect(listProblem("unavailable").title).toBe("Couldn't load your machines");
-	expect(listProblem("authentication-required").title).toBe("Sign in to see your machines");
-});
-
-test("a pairing key that can't be made says why and what to do, never the code", () => {
-	expect(keyProblem("pairing-key-rate-limited")).toEqual({
-		title: "Too many keys at once",
-		body: "You made several keys in the last few minutes. Wait a few minutes, then try again.",
-		retry: true,
-	});
-	expect(keyProblem("authentication-required")).toEqual({
-		title: "Sign in to add a machine",
-		body: "Your Chopin session has ended. Reload the page to sign in again.",
-		retry: false,
-	});
-	expect(keyProblem("unavailable")).toEqual({
-		title: "Couldn't make a key",
-		body: "Chopin didn't answer. Check your connection, then try again.",
-		retry: true,
-	});
+	expect(listProblem("unavailable").title).toBe("Couldn't load the pool");
+	expect(listProblem("authentication-required").title).toBe("Sign in to see the pool");
 });

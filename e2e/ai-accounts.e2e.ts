@@ -78,7 +78,7 @@ test("AI accounts sits in the sidebar directly under Machines and opens its page
 	await expect(entry).toBeVisible();
 	expect(
 		await entry.evaluate(element =>
-			element.previousElementSibling?.getAttribute("aria-label")?.startsWith("Machines")
+			element.previousElementSibling?.textContent?.trim() === "Machines"
 		),
 	).toBe(true);
 	await expect(entry).not.toHaveAttribute("aria-current", "page");

@@ -28,12 +28,14 @@ async function saveSizes(sizes: Partial<Record<RunnerOs, number>>) {
 }
 
 /**
- * One OS's runners: the size each is made at in vCPUs and memory, a slider over the sizes it may be
- * made at (an operator's to move; everyone else reads it), and how many are active, ready as
- * spares, and how many documents wait for one now.
+ * One OS's runners: the size each is made at, its vCPUs and memory large at the row's end, the
+ * shared slider over the sizes it may be made at with a stop drawn at each and the sizes under them
+ * (an operator's to move; everyone else reads it), then how many of them run a launch, how many
+ * idle, ready for the next, and how many launches are queued for one.
  */
 function RunnerCard(
-	{ os, cores, count, operator, disabled, onChange }: {
+	{ id, os, cores, count, operator, disabled, onChange }: {
+		id: string;
 		os: RunnerOs;
 		cores: number;
 		count: PoolCount | undefined;
@@ -42,65 +44,77 @@ function RunnerCard(
 		onChange: (cores: number) => void;
 	},
 ) {
-	let headingId = useId();
+	let labelId = useId();
 	let { name } = SYSTEMS[os];
 	let stops = RUNNER_CORES[os];
+	let index = Math.max(0, stops.indexOf(cores));
 	return (
-		<div className="runner-card" data-os={os}>
-			<div className="runner-card-head">
-				<h3 className="runner-card-title" id={headingId}>Each {name} runner</h3>
-				<p className="runner-card-readout">
+		<section aria-label={`${name} runners`} className="runner-size-card" data-os={os} id={id}>
+			<div className="runner-size-top">
+				<span className="runner-size-label" id={labelId}>Each {name} runner</span>
+				<span className="runner-size-readout">
 					<span>
-						<strong>{cores}</strong> vCPU
+						<span className="runner-size-number">{cores}</span> vCPU
 					</span>
 					<span>
-						<strong>{cores * GB_PER_CORE}</strong> GB RAM
+						<span className="runner-size-number">{cores * GB_PER_CORE}</span> GB RAM
 					</span>
-				</p>
+				</span>
 			</div>
-			<div className="runner-card-size">
+			<div className="runner-size-scale">
 				<Slider
-					aria-labelledby={headingId}
+					aria-labelledby={labelId}
 					disabled={!operator || disabled}
 					max={stops.length - 1}
 					min={0}
 					onValueChange={value => onChange(stops[value] ?? cores)}
 					step={1}
-					value={Math.max(0, stops.indexOf(cores))}
+					value={index}
 					valueText={value => {
 						let size = sizeWords(stops[value] ?? cores);
 						return `${size.cpus}, ${size.memory}`;
 					}}
 				/>
-				<ol aria-hidden="true" className="runner-card-stops">
-					{stops.map(stop => <li data-chosen={stop === cores || undefined} key={stop}>{stop}</li>)}
-				</ol>
+				<span aria-hidden="true" className="runner-size-stops">
+					{stops.map((stop, at) => (
+						<span className="runner-size-stop" data-on={at <= index || undefined} key={stop} />
+					))}
+				</span>
+				<span aria-hidden="true" className="runner-size-ticks">
+					{stops.map((stop, at) => (
+						<span className="runner-size-tick" data-chosen={at === index || undefined} key={stop}>
+							{stop}
+						</span>
+					))}
+				</span>
 			</div>
-			<dl className="runner-card-counts">
+			<dl className="runner-size-counts">
 				<div>
-					<dt>Active</dt>
+					<dt>Running</dt>
 					<dd>{count?.runners ?? 0}</dd>
 				</div>
 				<div>
-					<dt>Ready spares</dt>
+					<dt>Idle</dt>
 					<dd>{count?.spares ?? 0}</dd>
 				</div>
 				<div>
-					<dt>Waiting</dt>
+					<dt>Queued</dt>
 					<dd>{count?.waiting ?? 0}</dd>
 				</div>
 			</dl>
-		</div>
+		</section>
 	);
 }
 
 /**
- * The server's pool on the Machines page: Linux or Windows, chosen as the document's view is, then
- * that OS's runners in one card. An operator moves either size and saves both at once with one
- * Save; an OS with a size not saved yet is marked.
+ * The server's pool on the Machines page: a size for each system's runners, one system at a time
+ * as GitHub's runner setup asks for the platform first, chosen on a segmented control, then that
+ * system's runners in one card. An operator moves either size and saves both at once with one
+ * Save under the card; a system with a size not saved yet is marked.
  */
 export function RunnerPool({ pool, onSaved }: { pool: PoolGroup; onSaved: () => void }) {
 	let headingId = useId();
+	let cardId = useId();
 	let [os, setOs] = useState<RunnerOs>("linux");
 	// Each size moved here, with the size it was moved from: it stays shown, saving included, until
 	// the page reads a size other than that one back, the saved one or another operator's, so the
@@ -132,7 +146,7 @@ export function RunnerPool({ pool, onSaved }: { pool: PoolGroup; onSaved: () => 
 		}
 	};
 	return (
-		<section aria-labelledby={headingId} className="runner-pool">
+		<section aria-labelledby={headingId} className="runner-size">
 			<h2 className="sr-only" id={headingId}>Runners</h2>
 			<div aria-label="Runner OS" className="runner-os-switch" role="group">
 				{(["linux", "windows"] as const).map(value => {
@@ -140,20 +154,18 @@ export function RunnerPool({ pool, onSaved }: { pool: PoolGroup; onSaved: () => 
 					let unsaved = changed.includes(value);
 					return (
 						<button
+							aria-controls={cardId}
 							aria-label={unsaved ? `${name}, not saved` : name}
 							aria-pressed={os === value}
-							className={`btn btn-md gap-1.5 transition-[background-color,box-shadow,color] ${
-								os === value
-									? "bg-ground font-medium text-gray-800"
-									: "text-text-tertiary hover:bg-hover"
-							}`}
+							className="btn btn-sm runner-os-option"
+							data-chosen={os === value || undefined}
 							key={value}
 							onClick={() => setOs(value)}
 							type="button"
 						>
 							<Icon size={16} />
 							{name}
-							{unsaved && <span aria-hidden="true" className="runner-os-unsaved" />}
+							{unsaved && <span aria-hidden="true" className="runner-os-edited" />}
 						</button>
 					);
 				})}
@@ -162,6 +174,7 @@ export function RunnerPool({ pool, onSaved }: { pool: PoolGroup; onSaved: () => 
 				cores={shown[os]}
 				count={pool.counts.find(value => value.os === os)}
 				disabled={busy}
+				id={cardId}
 				key={os}
 				onChange={cores =>
 					setChosen(current => ({ ...current, [os]: { from: pool.sizes[os], to: cores } }))}
@@ -169,7 +182,7 @@ export function RunnerPool({ pool, onSaved }: { pool: PoolGroup; onSaved: () => 
 				os={os}
 			/>
 			{pool.operator && (
-				<div className="runner-pool-actions">
+				<div className="runner-size-foot">
 					<button
 						className="btn btn-md btn-primary"
 						disabled={busy || !changed.length}

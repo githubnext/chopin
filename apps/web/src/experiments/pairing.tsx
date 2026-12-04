@@ -1,19 +1,12 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { safeSessionStorage } from "@chopin/editor/browser-storage";
-import { useTransitionPresence } from "@chopin/editor/transition-presence";
-import { ArrowLeftIcon, CheckIcon, MachineIcon, RestartIcon } from "@chopin/icons";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { CheckIcon, MachineIcon, RestartIcon } from "@chopin/icons";
 import { InlineNotice } from "@chopin/visuals/inline-notice";
-import { motionImmediately } from "../motion-input";
-import { AddServerPage } from "./add-server";
+import { machines as liveMachines, useLiveMachines } from "../machine-summary";
 import { experimentRequest } from "./api";
-import { AddComputerDialog, AddMachineMenu } from "./machine-setup";
-import { MachineDetail, YourMachines } from "./machine-list";
-import { goTo, useArrivedMachine, useMachines, useOwner } from "./machines";
-import { pairingProblem } from "./pairing-problems";
-import { SETUP_GUIDE } from "./setup-commands";
+import { listProblem, pairingProblem } from "./pairing-problems";
+import { RunnerPool } from "./runner-pool";
 
 import type { ReactNode } from "react";
-import type { MachineKind } from "./machine-setup";
 
 import "./machines.css";
 
@@ -28,16 +21,17 @@ type Pairing = {
 	connected?: string;
 };
 
+/** Where the Machines page's Learn more goes: how the pool runs every document's work. */
+const POOL_GUIDE = "https://github.com/githubnext/chopin/blob/main/docs/chopin-cli.md#the-pool";
+
 /**
- * The frame every /machines view shares inside the navigation: the page title and its action, on
- * the ground, scrolling on its own. `lead` sits above the title, as Back does.
+ * The frame every /machines view shares inside the navigation: the page title and a line under
+ * it, on the ground, scrolling on its own.
  */
 function MachinesFrame(
-	{ action, children, description, lead, title }: {
-		action?: ReactNode;
+	{ children, description, title }: {
 		children: ReactNode;
 		description?: ReactNode;
-		lead?: ReactNode;
 		title: string;
 	},
 ) {
@@ -51,7 +45,6 @@ function MachinesFrame(
 		<div className="machines-page" data-hosted="">
 			<main className="machines-main">
 				<div className="machines-heading">
-					{lead}
 					<div className="machines-title">
 						<div className="min-w-0">
 							<h1 className="text-xl font-semibold" ref={heading} tabIndex={-1}>{title}</h1>
@@ -61,7 +54,6 @@ function MachinesFrame(
 								</p>
 							)}
 						</div>
-						{action}
 					</div>
 				</div>
 				{children}
@@ -70,165 +62,50 @@ function MachinesFrame(
 	);
 }
 
-/** The page for adding a server with a key, as /machines?server, so it shares /machines's route. */
-const SERVER_PATH = "/machines?server";
-
 /**
- * The person's machines, under Add machine: Local opens a dialog with the command to run,
- * Cloud goes to its own page. Neither waits for the machine: it appears in the table, which
- * asks again every few seconds. With no machine yet, the page is only the banner offering the same
- * menu.
+ * /machines: the server's pool, which everyone reads and an operator sizes, asked for again every
+ * few seconds while the page is in view. On a server with no pool, who can add machines to one.
  */
-function MachinesHome({ onServer }: { onServer: () => void }) {
-	let machines = useMachines();
-	let list = machines.machines;
-	let arrived = useArrivedMachine(list);
-	let bannerId = useId();
-	let owner = useOwner();
-	// /machines?add, as a document's machine button's Add machine opens it, starts with the dialog.
-	let [adding, setAdding] = useState(() => new URLSearchParams(location.search).has("add"));
-	useEffect(() => {
-		if (new URLSearchParams(location.search).has("add")) {
-			history.replaceState(null, "", "/machines");
-		}
-	}, []);
-	let dialog = useTransitionPresence(adding ? true : undefined, 150, motionImmediately());
-	let [announcement, setAnnouncement] = useState("");
-	let announced = useRef<string>(undefined);
-	// Other machines that turn up while the page is open are announced as they arrive.
-	useEffect(() => {
-		if (!arrived || announced.current === arrived.id) return;
-		announced.current = arrived.id;
-		setAnnouncement(`${arrived.label} ${arrived.connected ? "connected" : "added"}`);
-	}, [arrived]);
-	let choose = (kind: MachineKind) => kind === "computer" ? setAdding(true) : onServer();
+function MachinesPage() {
+	let { machines, pool, error } = useLiveMachines(true);
+	let retry = useCallback(() => void liveMachines.load(), []);
+	let problem = error ? listProblem(error) : undefined;
+	let loaded = !!machines || !!pool;
 	return (
 		<MachinesFrame
-			action={<AddMachineMenu onChoose={choose} />}
 			description={
 				<>
-					Your documents plan and build on these machines, with your own coding agent. Use a local
-					machine you work on, or a cloud machine that stays on.{" "}
-					<a className="machines-link" href={SETUP_GUIDE} rel="noreferrer" target="_blank">
+					Your documents plan and build on shared Linux and Windows machines that Chopin starts for
+					you. Operators set their size.{" "}
+					<a className="machines-link" href={POOL_GUIDE} rel="noreferrer" target="_blank">
 						Learn more
 					</a>
 				</>
 			}
 			title="Machines"
 		>
-			<p className="sr-only" role="status">{announcement}</p>
-			{list?.length === 0 && (
-				<section aria-labelledby={bannerId} className="machines-banner">
-					<h2 className="text-base font-semibold" id={bannerId}>Add your first machine</h2>
-					<p className="machines-banner-copy">
-						Chopin plans and builds on your machines. Add the computer you’re on, or a cloud
-						machine.
-					</p>
-					<div>
-						<AddMachineMenu onChoose={choose} />
-					</div>
-				</section>
-			)}
-			<YourMachines machines={machines} owner={owner} />
-			{dialog.phase !== "closed" && (
-				<AddComputerDialog
-					motion={dialog}
-					onDismiss={() => setAdding(false)}
+			{problem && (
+				<InlineNotice
+					actions={problem.retry && (
+						<button className="btn btn-xs btn-outline" onClick={retry} type="button">
+							<RestartIcon aria-hidden="true" />
+							Retry
+						</button>
+					)}
+					message={problem.body}
+					title={problem.title}
 				/>
 			)}
+			{pool
+				? <RunnerPool onSaved={retry} pool={pool} />
+				: loaded && !error && (
+					<p className="m-0 text-sm text-text-secondary">
+						This Chopin server has no pool yet. Ask whoever runs it to add machines to its pool.
+					</p>
+				)}
+			{!loaded && !error && <p className="sr-only" role="status">Loading the pool…</p>}
 		</MachinesFrame>
 	);
-}
-
-/**
- * /machines, or /machines?server for adding a server, read from the address as the navigation shell
- * renders the route again on every move between them. Its links go either way; Cloud, a
- * menu item rather than a link, moves through history the way Back does, which the shell follows.
- */
-function MachinesPage() {
-	let search = new URLSearchParams(location.search);
-	let machine = search.get("machine");
-	if (machine) return <MachinePage id={machine} />;
-	if (search.has("server")) {
-		return (
-			<MachinesFrame
-				description="Choose its settings, then copy the install script to the server."
-				lead={
-					<a className="machines-back" href="/machines">
-						<ArrowLeftIcon aria-hidden="true" size={16} />
-						Machines
-					</a>
-				}
-				title="Add a cloud machine"
-			>
-				<AddServerPage />
-			</MachinesFrame>
-		);
-	}
-	return (
-		<MachinesHome
-			onServer={() => goTo(SERVER_PATH)}
-		/>
-	);
-}
-
-/**
- * One machine, as its row in the list opens it. Back returns to the list where it was: through
- * history when the phone list is the page before, so its scroll is kept. Its state shows once, in
- * the Status row.
- */
-function MachinePage({ id }: { id: string }) {
-	let machines = useMachines();
-	let owner = useOwner();
-	let machine = machines.machines?.find(value => value.id === id);
-	return (
-		<MachinesFrame
-			lead={
-				<button
-					className="machines-back"
-					onClick={() => {
-						if (safeSessionStorage.getItem("chopin:machines:scroll") !== null) history.back();
-						else goTo("/machines");
-					}}
-					type="button"
-				>
-					<ArrowLeftIcon aria-hidden="true" size={16} />
-					Machines
-				</button>
-			}
-			title={machine?.label ?? "Machine"}
-		>
-			<MachineDetail id={id} machines={machines} owner={owner} />
-		</MachinesFrame>
-	);
-}
-
-/** How soon, and how many times, the list is asked again while the just-paired machine connects. */
-const FOLLOW_MS = 500;
-const FOLLOW_TRIES = 10;
-
-/**
- * After pairing, the person's machines, the new one among them. The machine connects a moment
- * after Add, so the list is asked again right away until it shows that, rather than a poll
- * later.
- */
-function ConnectedMachines({ label }: { label: string }) {
-	let machines = useMachines();
-	let retry = machines.retry;
-	let tries = useRef(0);
-	// Newest first, so the first of that name is the one just paired.
-	let machine = machines.machines?.find(value => value.label === label);
-	let waiting = !!machines.machines && !machine?.connected;
-	useEffect(() => {
-		if (!waiting || tries.current >= FOLLOW_TRIES) return;
-		let timer = window.setTimeout(() => {
-			tries.current++;
-			retry();
-		}, FOLLOW_MS);
-		return () => window.clearTimeout(timer);
-	}, [waiting, machines.machines, retry]);
-	let owner = useOwner();
-	return <YourMachines owner={owner} machines={machines} />;
 }
 
 /** The pairing card's shape while the pairing is on its way. */
@@ -260,7 +137,7 @@ export default function PairingPage() {
 	let helpId = useId();
 	useEffect(() => {
 		let abort = new AbortController();
-		// Without a pairing, /machines lists the person's machines.
+		// Without a pairing, /machines shows the pool.
 		if (!id) return;
 		setLoadError("");
 		experimentRequest<Pairing>(
@@ -333,7 +210,7 @@ export default function PairingPage() {
 									Try again
 								</button>
 							)}
-							<a className="btn btn-xs btn-outline" href="/machines">Go to your machines</a>
+							<a className="btn btn-xs btn-outline" href="/machines">Go to Machines</a>
 						</>
 					)}
 					message={problem.body}
@@ -411,7 +288,6 @@ export default function PairingPage() {
 						)}
 				</div>
 			)}
-			{url && label && <ConnectedMachines label={label} />}
 		</MachinesFrame>
 	);
 }

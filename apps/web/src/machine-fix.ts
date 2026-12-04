@@ -1,7 +1,7 @@
 /**
  * The machine fix-it steps, as plain decisions: what to do when the document's machine can't be
- * connected to, is offline, or there is none. One model for every place that draws them, the
- * machine button's menu and the "How to fix" of a refused `@chopin` (`fix-steps.tsx`).
+ * connected to, is offline, or there is none, as the "How to fix" of a refused `@chopin` draws them
+ * (`fix-steps.tsx`).
  *
  * A short title, one plain sentence of why, then numbered steps of one action each, a command
  * standing alone in its own block so it can be copied whole. What the machine reported, word for
@@ -15,10 +15,11 @@ import type { PlannerStatus } from "./chat/planner-status";
 
 const DOCS = "https://github.com/githubnext/chopin/blob/main/docs/chopin-cli.md";
 const KEEP_RUNNING = `${DOCS}#keep-it-running`;
-const ADD_A_MACHINE = `${DOCS}#add-a-machine`;
+const POOL_MACHINES =
+	"https://github.com/githubnext/chopin/blob/main/docs/self-hosting.md#pool-machines";
 
-/** Where the Machines page's Add machine flow starts: Add your computer, opened at once. */
-export const ADD_MACHINE_PATH = "/machines?add";
+/** What a person does where no machine is connected: machines come from the server's pool. */
+export const ADD_TO_POOL = "Ask whoever runs this Chopin server to add machines to its pool.";
 
 export type FixStep = {
 	/** The one action, in a sentence; it ends with a colon where a command follows. */
@@ -124,13 +125,8 @@ export function machineFix(
 			kind: "none",
 			title: "No machine is connected",
 			why: "Replies come from a machine connected to this document.",
-			steps: [
-				{
-					text: "Add your computer or a cloud machine.",
-					link: { label: "Add machine", href: ADD_MACHINE_PATH },
-				},
-			],
-			learnMore: ADD_A_MACHINE,
+			steps: [{ text: ADD_TO_POOL }],
+			learnMore: POOL_MACHINES,
 		};
 	}
 	return undefined;

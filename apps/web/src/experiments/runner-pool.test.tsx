@@ -29,11 +29,16 @@ test("an operator sets each OS's runner size on its own card and saves both with
 	);
 	// Linux shown first: its card, a slider over its sizes, its counts, and one Save.
 	expect(operator).toMatch(/<button[^>]*aria-pressed="true"[^>]*>.*?Linux<\/button>/);
+	expect(operator).toMatch(/<section aria-label="Linux runners"[^>]*>/);
 	expect(operator.match(/<input[^>]*type="range"/g)?.length).toBe(1);
 	expect(operator).toMatch(/<input[^>]*max="4"[^>]*min="0"[^>]*type="range" value="2"/);
 	expect(words(operator)).toContain(
-		"Linux Windows Each Linux runner 8 vCPU 32 GB RAM 2 4 8 16 32 Active 14 Ready spares 2 Waiting 0 Save",
+		"Linux Windows Each Linux runner 8 vCPU 32 GB RAM 2 4 8 16 32 Running 14 Idle 2 Queued 0 Save",
 	);
+	// The chosen size is the one tick drawn in primary ink, and every stop up to it is on.
+	expect(operator.match(/class="runner-size-tick" data-chosen="true"/g)?.length).toBe(1);
+	expect(operator).toMatch(/data-chosen="true">8<\/span>/);
+	expect(operator.match(/class="runner-size-stop" data-on="true"/g)?.length).toBe(3);
 	// Nothing to save until a size moves.
 	expect(operator).toMatch(/<button[^>]*disabled=""[^>]*>Save<\/button>/);
 	let member = renderToStaticMarkup(
