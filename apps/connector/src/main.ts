@@ -980,7 +980,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 			await release?.();
 		}
 		output.say(
-			`✓ Prepared this pool machine for its image: MXC ${preparedRecord.mxc.version}, its agents' tools and its settings for ${url}. Nothing was paired. At boot, ${SELF} connect --pool --attest <audience> --name <name> --install-service pairs it and runs these settings.`,
+			`✓ Prepared this pool machine for its image: MXC ${preparedRecord.mxc.version}, its agents' tools and its settings for ${url}. Nothing was paired. At boot, ${SELF} connect --pool --attest <audience> --name <name> --install-service --capability size:<cores> pairs it and runs these settings.`,
 		);
 		return;
 	}
