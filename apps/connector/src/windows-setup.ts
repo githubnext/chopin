@@ -218,6 +218,7 @@ export function windowsSetupWords(
 				: "off, so a Planner can't read your checkout. Run `chopin windows setup`."
 		}`,
 		`NTLM sign-ins to file shares: ${ntlm}`,
+		`Teammates' launches: ${WINDOWS_GUESTS}`,
 		...machine.pool && report.signIn
 			? [
 				`Sign-in: ${
@@ -226,7 +227,6 @@ export function windowsSetupWords(
 				}`,
 			]
 			: [],
-		`Teammates' launches: ${WINDOWS_GUESTS}`,
 	];
 }
 
