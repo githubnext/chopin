@@ -372,6 +372,53 @@ test("a pool pairing key pairs the machine into the server's pool at once, which
 	expect(await pairedAsPool(home, url)).toBe(false);
 });
 
+test("a refusal chopin has no words of its own for says what Chopin said of it, its first line and masked, else names its code", async () => {
+	let home = await scratch("chopin-home-");
+	let answer: Response | undefined;
+	let server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch: () => answer!.clone(),
+	});
+	cleanup.push(() => server.stop(true));
+	let url = `http://127.0.0.1:${server.port}`;
+	let sink = { write: () => true };
+	let refused = (response: Response) => {
+		answer = response;
+		return pair({
+			url,
+			label: "pool-1",
+			directory: home,
+			output: createOutput(sink, sink, {}),
+			signal: new AbortController().signal,
+			pool: `chopin_pk_${"K".repeat(43)}`,
+		}).then(() => undefined, (error: Error) => error.message);
+	};
+	let token = `ghs_${"S".repeat(36)}`;
+	expect(
+		await refused(Response.json({
+			error: "pool-labels-invalid",
+			message:
+				`size:3 isn't a size a Linux pool machine is made at: 2, 4, 8, 16, 32.\nnot this ${token}`,
+		}, { status: 422 })),
+	).toBe("size:3 isn't a size a Linux pool machine is made at: 2, 4, 8, 16, 32.");
+	expect(
+		await refused(
+			Response.json({ error: "pool-labels-invalid", message: `not ${token}` }, { status: 422 }),
+		),
+	)
+		.not.toContain(token);
+	// Without its words, its code.
+	expect(await refused(Response.json({ error: "pool-labels-invalid" }, { status: 422 }))).toBe(
+		"Chopin refused the request (pool-labels-invalid).",
+	);
+	// A refusal chopin has words for keeps them.
+	expect(
+		await refused(Response.json({ error: "pool-key-invalid", message: "theirs" }, { status: 403 })),
+	)
+		.toStartWith("Chopin refused the pool pairing key");
+});
+
 test("the test harness pairs and connects as a pool machine, saying it runs guest launches apart in MXC sandboxes, as a Linux pool machine does", async () => {
 	let home = await scratch("chopin-home-");
 	let chopin = fakeChopin();
