@@ -15,7 +15,7 @@ import {
 	step,
 } from "./runner-machine";
 
-import type { RunnerEffect, RunnerEvent, RunnerState } from "./runner-machine";
+import type { CloseWhy, RunnerEffect, RunnerEvent, RunnerState } from "./runner-machine";
 
 const LEASE = { type: "lease", key: "document:d", document: "d", userId: "u" } as const;
 
@@ -93,6 +93,55 @@ describe("a pool runner", () => {
 		expect(building.state.vm).toBe("open");
 		expect(run([[5, { type: "run-ended" }], [6, { type: "tick" }]], building.state).state.vm)
 			.toBe("closing");
+	});
+
+	test("says it closed once, on every way it closes: why, and how long ago it was leased and its Planner attached", () => {
+		let planner: Array<[number, RunnerEvent]> = [
+			[0, { ...LEASE, kind: "planner" }],
+			[60_000, { type: "planner-attached", saved: true }],
+		];
+		let build: Array<[number, RunnerEvent]> = [[0, { ...LEASE, kind: "run" }]];
+		// Every way a runner closes, as its type says, so a new one needs its own here.
+		let ways: Record<CloseWhy, Array<[number, RunnerEvent]>> = {
+			idle: [...planner, [61_000, { type: "tick" }], [
+				61_000 + POOL_RUNNER_RELEASE_MS,
+				{ type: "tick" },
+			]],
+			"max-life": [...build, [POOL_RUNNER_MAX_LIFE_MS, { type: "tick" }]],
+			"os-switch": [...planner, [120_000, { type: "os-changed", covered: false }]],
+			drain: [...planner, [120_000, { type: "drained" }]],
+			gone: [...planner, [120_000, { type: "gone", why: "lost" }]],
+			"start-deadline": [[0, { ...LEASE, kind: "planner" }], [
+				POOL_RUNNER_START_DEADLINE_MS,
+				{ type: "tick" },
+			]],
+		};
+		/** What comes after a close, none of which is a second one. */
+		let after: Array<[number, RunnerEvent]> = [
+			[POOL_RUNNER_MAX_LIFE_MS + 1, { type: "tick" }],
+			[POOL_RUNNER_MAX_LIFE_MS + 2, { type: "drained" }],
+			[POOL_RUNNER_MAX_LIFE_MS + 3, { type: "os-changed", covered: false }],
+			[POOL_RUNNER_MAX_LIFE_MS + 4, { type: "gone", why: "revoked" }],
+			[POOL_RUNNER_MAX_LIFE_MS + 5, { type: "tick" }],
+		];
+		for (let [why, events] of Object.entries(ways)) {
+			let closed: RunnerEffect[] = [];
+			let state = spareRunner(true);
+			for (let [now, event] of [...events, ...after]) {
+				let next = step(state, event, now);
+				state = next.state;
+				closed.push(...next.effects.filter(effect => effect.type === "closed"));
+			}
+			let at = events.at(-1)![0];
+			let attached = events.some(([, event]) => event.type === "planner-attached");
+			expect(closed, why).toEqual([{
+				type: "closed",
+				why: why as CloseWhy,
+				document: "d",
+				leasedMs: at,
+				...attached ? { attachedMs: at - 60_000 } : {},
+			}]);
+		}
 	});
 
 	test("is leased in storage before anything is offered, and is its document's until spent", () => {
@@ -203,7 +252,13 @@ describe("a pool runner", () => {
 		expect(held.state.vm).toBe("open");
 		let { state, effects } = run([...turned(), [10 + POOL_RUNNER_UNSAVED_MS, { type: "tick" }]]);
 		expect(state).toMatchObject({ vm: "closing", closeWhy: "idle" });
-		expect(effects.slice(-4)).toEqual(["announce", "end-planner-copy", "notice", "released"]);
+		expect(effects.slice(-5)).toEqual([
+			"announce",
+			"end-planner-copy",
+			"notice",
+			"released",
+			"closed",
+		]);
 	});
 
 	test("starts no turn while it closes, and holds one asked: its Planner stops once saved (g, C1)", () => {
@@ -649,6 +704,7 @@ describe("a pool runner", () => {
 			"announce",
 			"end-planner-copy",
 			"notice",
+			"closed",
 		]);
 		expect(missed.effects).toContainEqual({
 			type: "notice",

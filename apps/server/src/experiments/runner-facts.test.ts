@@ -147,6 +147,7 @@ const STATE_FIELDS: Record<keyof RunnerState, true> = {
 	started: true,
 	quietSince: true,
 	unused: true,
+	attachedAt: true,
 	restoredAt: true,
 	loadedAt: true,
 	savedUnknown: true,
