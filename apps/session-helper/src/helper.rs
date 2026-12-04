@@ -98,9 +98,10 @@ pub trait Platform {
 	/// calling `Helper::complete_namespace_delete` once it is gone. A deletion already under way is
 	/// not started again.
 	fn delete_compartment(&self, record: &Record) -> Result<Deleted, String>;
-	/// Removes what the account `sid`, a launch's that has ended, left that would outlive it:
-	/// scheduled tasks, WMI event subscriptions, services and firewall rules of its own.
-	fn remove_leftovers(&self, _sid: &str) -> Result<(), String> {
+	/// Removes what the account `sid`, named `agent`, a launch's that has ended, left that would
+	/// outlive it: scheduled tasks, WMI event subscriptions, services and firewall rules of its own.
+	/// Its account may be gone already: where Windows kept only its name, that name is matched.
+	fn remove_leftovers(&self, _sid: &str, _agent: &str) -> Result<(), String> {
 		Ok(())
 	}
 	/// Deletes the namespace `id`, which nothing runs in, before it answers: gone already is done.
@@ -259,10 +260,11 @@ pub trait Store {
 	fn pools(&self) -> Vec<(String, Pool)>;
 	/// Keeps `pool` as the limits of the Chopin of `app_id`, for a helper that starts again.
 	fn save_pool(&self, app_id: &str, pool: Pool) -> Result<(), String>;
-	/// The launch accounts, by SID, whose leftovers aren't removed yet (`Helper::leftovers_tick`).
-	fn leftovers(&self) -> Vec<String>;
-	/// Keeps `sid` among `leftovers`, for a helper that starts again too.
-	fn keep_leftovers(&self, sid: &str) -> Result<(), String>;
+	/// The launch accounts, by SID with their names, whose leftovers aren't removed yet
+	/// (`Helper::leftovers_tick`).
+	fn leftovers(&self) -> Vec<(String, String)>;
+	/// Keeps `sid`, the account named `agent`, among `leftovers`, for a helper that starts again too.
+	fn keep_leftovers(&self, sid: &str, agent: &str) -> Result<(), String>;
 	fn forget_leftovers(&self, sid: &str);
 }
 
@@ -599,26 +601,29 @@ impl<P: Platform, S: Store> Helper<P, S> {
 	/// Removes what each ended launch's account left that would outlive it
 	/// (`Platform::remove_leftovers`), once no record names the account: nothing of it runs, or is
 	/// policed, any more. Its SID stays kept until that is done, through a helper that starts again.
-	pub fn leftovers_tick(&self) {
+	/// Answers why Windows wouldn't, for each it wouldn't.
+	pub fn leftovers_tick(&self) -> Vec<String> {
 		let named = |records: &[Record], sid: &str| {
 			records.iter().any(|r| r.sid.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(sid)))
 		};
-		let ended: Vec<String> = {
+		let ended: Vec<(String, String)> = {
 			let _guard = self.lock();
 			let records = self.store.records();
-			self.store.leftovers().into_iter().filter(|sid| !named(&records, sid)).collect()
+			self.store.leftovers().into_iter().filter(|(sid, _)| !named(&records, sid)).collect()
 		};
-		for sid in ended {
-			match self.platform.remove_leftovers(&sid) {
+		let mut refused = Vec::new();
+		for (sid, agent) in ended {
+			match self.platform.remove_leftovers(&sid, &agent) {
 				Ok(()) => {
 					let _guard = self.lock();
 					if !named(&self.store.records(), &sid) {
 						self.store.forget_leftovers(&sid);
 					}
 				}
-				Err(error) => eprintln!("{error}"),
+				Err(error) => refused.push(error),
 			}
 		}
+		refused
 	}
 
 	/// Returns the agent names of all recorded launches whose Windows session is still signed in.
@@ -715,7 +720,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 			};
 			// Kept before the record that names it, so a helper that dies at any point after still
 			// removes what the launch's account leaves, once it has ended.
-			if let Err(error) = self.store.keep_leftovers(&sid) {
+			if let Err(error) = self.store.keep_leftovers(&sid, agent) {
 				return Response::refused("compartment-failed", error);
 			}
 			if let Err(error) = self.store.create(&record) {
@@ -1395,6 +1400,11 @@ impl<P: Platform, S: Store> Helper<P, S> {
 		if !remaining_records.is_empty() {
 			return Err(format!("{} recorded launch(es) still pending undo", remaining_records.len()));
 		}
+		// What their accounts left goes before the helper forgets them, or it isn't uninstalled.
+		let refused = self.leftovers_tick();
+		if !refused.is_empty() {
+			return Err(refused.join("; "));
+		}
 		let groups = {
 			let _guard = self.lock();
 			self.store.groups()
@@ -1415,7 +1425,7 @@ impl<P: Platform, S: Store> Helper<P, S> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use std::collections::{BTreeMap, BTreeSet};
+	use std::collections::BTreeMap;
 	use std::sync::{Arc, Mutex as StdMutex};
 
 	const OWNER: &str = "S-1-5-21-1-2-3-1001";
@@ -1516,9 +1526,9 @@ mod tests {
 			}
 			Ok(if s.slow_delete { Deleted::Later } else { Deleted::Now })
 		}
-		fn remove_leftovers(&self, sid: &str) -> Result<(), String> {
+		fn remove_leftovers(&self, sid: &str, agent: &str) -> Result<(), String> {
 			let mut s = self.lock();
-			s.calls.push(format!("leftovers of {sid}"));
+			s.calls.push(format!("leftovers of {sid} ({agent})"));
 			match s.refuse_leftovers.clone() {
 				Some(error) => Err(error),
 				None => Ok(()),
@@ -1716,8 +1726,8 @@ mod tests {
 		fn delete_namespace(&self, id: &str) -> Result<(), String> {
 			(&**self).delete_namespace(id)
 		}
-		fn remove_leftovers(&self, sid: &str) -> Result<(), String> {
-			(&**self).remove_leftovers(sid)
+		fn remove_leftovers(&self, sid: &str, agent: &str) -> Result<(), String> {
+			(&**self).remove_leftovers(sid, agent)
 		}
 		fn set_session_compartment(&self, session: u32, compartment: u32) -> Result<(), String> {
 			(&**self).set_session_compartment(session, compartment)
@@ -1790,8 +1800,8 @@ mod tests {
 		}
 	}
 
-	/// The records, the groups, the pools and the leftovers' SIDs a store keeps.
-	type Kept = (BTreeMap<String, Record>, BTreeMap<String, Group>, BTreeMap<String, Pool>, BTreeSet<String>);
+	/// The records, the groups, the pools and the leftovers' accounts a store keeps.
+	type Kept = (BTreeMap<String, Record>, BTreeMap<String, Group>, BTreeMap<String, Pool>, BTreeMap<String, String>);
 
 	#[derive(Default)]
 	struct Memory(StdMutex<Kept>);
@@ -1833,11 +1843,11 @@ mod tests {
 			self.0.lock().unwrap().2.insert(app_id.into(), pool);
 			Ok(())
 		}
-		fn leftovers(&self) -> Vec<String> {
-			self.0.lock().unwrap().3.iter().cloned().collect()
+		fn leftovers(&self) -> Vec<(String, String)> {
+			self.0.lock().unwrap().3.iter().map(|(sid, agent)| (sid.clone(), agent.clone())).collect()
 		}
-		fn keep_leftovers(&self, sid: &str) -> Result<(), String> {
-			self.0.lock().unwrap().3.insert(sid.into());
+		fn keep_leftovers(&self, sid: &str, agent: &str) -> Result<(), String> {
+			self.0.lock().unwrap().3.insert(sid.into(), agent.into());
 			Ok(())
 		}
 		fn forget_leftovers(&self, sid: &str) {
@@ -1873,11 +1883,11 @@ mod tests {
 		fn save_pool(&self, app_id: &str, pool: Pool) -> Result<(), String> {
 			(&**self).save_pool(app_id, pool)
 		}
-		fn leftovers(&self) -> Vec<String> {
+		fn leftovers(&self) -> Vec<(String, String)> {
 			(&**self).leftovers()
 		}
-		fn keep_leftovers(&self, sid: &str) -> Result<(), String> {
-			(&**self).keep_leftovers(sid)
+		fn keep_leftovers(&self, sid: &str, agent: &str) -> Result<(), String> {
+			(&**self).keep_leftovers(sid, agent)
 		}
 		fn forget_leftovers(&self, sid: &str) {
 			(&**self).forget_leftovers(sid)
@@ -1977,7 +1987,7 @@ mod tests {
 		let sid = "S-1-5-21-1-2-3-1006";
 		assert!(matches!(helper.handle(OWNER, attach("E3-M6")), Response::Attached { .. }));
 		// Kept before its record, so a helper that dies after still sweeps it.
-		assert_eq!((&memory).leftovers(), [sid]);
+		assert_eq!((&memory).leftovers(), [(sid.to_string(), "E3-M6".to_string())]);
 		let swept = |fake: &Fake| fake.lock().calls.iter().filter(|c| c.starts_with("leftovers of")).count();
 		// While its launch is recorded, nothing of its account is touched.
 		helper.leftovers_tick();
@@ -1987,12 +1997,28 @@ mod tests {
 		// A sweep Windows refused is tried again later.
 		fake.lock().refuse_leftovers = Some("Task Scheduler isn't running.".into());
 		helper.leftovers_tick();
-		assert_eq!((&memory).leftovers(), [sid]);
+		assert_eq!((&memory).leftovers(), [(sid.to_string(), "E3-M6".to_string())]);
 		fake.lock().refuse_leftovers = None;
 		helper.leftovers_tick();
 		assert!((&memory).leftovers().is_empty());
 		assert_eq!(swept(&fake), 2);
-		assert!(fake.lock().calls.contains(&format!("leftovers of {sid}")));
+		assert!(fake.lock().calls.contains(&format!("leftovers of {sid} (E3-M6)")));
+	}
+
+	#[test]
+	fn an_uninstall_removes_what_launches_left_first_and_refuses_while_windows_wont() {
+		let fake = fake();
+		let memory = Memory::default();
+		let helper = Helper::new(&fake, &memory, OWNER.into());
+		assert!(matches!(helper.handle(OWNER, attach("E3-M6")), Response::Attached { .. }));
+		// Its session has ended.
+		fake.lock().sessions.insert("E3-M6".into(), vec![]);
+		fake.lock().refuse_leftovers = Some("Task Scheduler isn't running.".into());
+		assert_eq!(helper.uninstall_cleanup(), Err("Task Scheduler isn't running.".into()));
+		assert_eq!((&memory).leftovers().len(), 1);
+		fake.lock().refuse_leftovers = None;
+		assert_eq!(helper.uninstall_cleanup(), Ok(()));
+		assert!((&memory).leftovers().is_empty());
 	}
 
 	#[test]

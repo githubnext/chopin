@@ -420,15 +420,23 @@ impl Store for RegistryStore {
 		Ok(())
 	}
 
-	fn leftovers(&self) -> Vec<String> {
-		subkeys(self.root, &self.leftovers_key()).into_iter().filter(|sid| launch_sid(sid)).collect()
+	fn leftovers(&self) -> Vec<(String, String)> {
+		subkeys(self.root, &self.leftovers_key())
+			.into_iter()
+			.filter(|sid| launch_sid(sid))
+			.filter_map(|sid| {
+				let key = format!("{}\\{sid}", self.leftovers_key());
+				let agent = read_registry_text(self.root, &key, "Agent").ok().flatten().filter(|a| agent_name(a))?;
+				Some((sid, agent))
+			})
+			.collect()
 	}
 
-	fn keep_leftovers(&self, sid: &str) -> Result<(), String> {
-		if !launch_sid(sid) {
-			return Err(format!("{sid} isn't an account's SID."));
+	fn keep_leftovers(&self, sid: &str, agent: &str) -> Result<(), String> {
+		if !launch_sid(sid) || !agent_name(agent) {
+			return Err(format!("{agent} ({sid}) isn't a launch's account."));
 		}
-		create_and_write(self.root, &format!("{}\\{sid}", self.leftovers_key()), &[("Kept", "1".into())])
+		create_and_write(self.root, &format!("{}\\{sid}", self.leftovers_key()), &[("Agent", agent.into())])
 	}
 
 	fn forget_leftovers(&self, sid: &str) {
