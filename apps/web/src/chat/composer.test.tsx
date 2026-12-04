@@ -493,3 +493,23 @@ test("a message of only files is sent by the round button, which stops Chopin on
 	expect(withFile).toContain('aria-label="Send message"');
 	expect(withFile).not.toContain('aria-label="Stop generating"');
 });
+
+test("where the server runs a pool, the OS chip sits in the bottom row before the model pill, naming the runner's OS", () => {
+	let os = { os: "windows" as const, disabled: false, onChoose: () => {} };
+	let markup = render({
+		os,
+		model: { pending: true, name: "Claude Opus 4.5", level: "high" } as never,
+	});
+	let row = markup.slice(markup.indexOf('class="composer-row"'));
+	let left = row.slice(0, row.indexOf('class="composer-actions"'));
+	let chip = left.match(/<button[^>]*class="[^"]*composer-os-chip[^"]*"[^>]*>.*?<\/button>/)![0];
+	expect(chip).toContain('aria-label="Runs on Windows"');
+	expect(chip).toContain(">Windows<");
+	expect(chip).not.toContain("disabled");
+	expect(left.indexOf("composer-os-chip")).toBeLessThan(left.indexOf("composer-model-pill"));
+	expect(render({ os: { ...os, os: "linux" } })).toContain('aria-label="Runs on Linux"');
+	expect(render({ os: { ...os, disabled: true } }).match(/<button[^>]*composer-os-chip[^>]*>/)![0])
+		.toContain('disabled=""');
+	// No pool, no chip.
+	expect(render()).not.toContain("composer-os-chip");
+});

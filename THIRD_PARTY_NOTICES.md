@@ -188,3 +188,13 @@ name.
   Anthropic. CC0 covers Simple Icons' SVG data, not the marks. Chopin uses each only to identify
   the provider a row connects, in monochrome, never as its own branding or to imply endorsement,
   following [OpenAI's brand guidelines](https://openai.com/brand/).
+
+## Simple Icons: Linux's penguin
+
+`LinuxIcon` in `packages/icons/src/brand.tsx`, drawn beside Linux in the Chat composer's runner OS
+menu and on the Machines page, takes its path data unchanged from
+[Simple Icons](https://github.com/simple-icons/simple-icons) (`icons/linux.svg`,
+`simple-icons@16.38.0`, commit `32e030086fdc605196391aab28519b14dc4295b4`), whose SVG data is
+released under CC0-1.0: one path on its 24 by 24 grid, in `currentColor`. Tux was first drawn by
+Larry Ewing with The GIMP. Linux is a trademark of Linus Torvalds; Chopin uses the penguin only to
+name the OS a runner runs. `WindowsIcon` beside it is Chopin's own four squares.

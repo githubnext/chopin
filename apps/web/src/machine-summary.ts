@@ -67,14 +67,25 @@ export type MachineResources = {
 export type MachineSummary = { total: number; connected: number };
 
 /**
- * The server's pool, which every admitted person's work may run on, as the Machines page lists it:
- * how many machines it has and how many are connected, and what of theirs runs or waits there.
+ * What the pool runs and has waiting now on one OS: its runners (each serving one document), the
+ * spares ready to take the next document, and the documents waiting for a runner.
+ */
+export type PoolCount = {
+	os: "linux" | "windows";
+	runners: number;
+	spares: number;
+	waiting: number;
+};
+
+/**
+ * The server's pool, as the Machines page shows it: the size each OS's runners are made at, whether
+ * the person may change them (an operator), and what runs and waits there now per OS.
  */
 export type PoolGroup = {
-	label: string;
-	machines: number;
-	connected: number;
-	work: MachineWork[];
+	/** The cores each OS's new runners are made at. */
+	sizes: { linux: number; windows: number };
+	operator?: true;
+	counts: PoolCount[];
 };
 
 /** What the Machines page lists: the person's own machines, and the pool if there is one. */

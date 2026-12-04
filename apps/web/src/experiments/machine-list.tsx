@@ -27,11 +27,12 @@ import { ordinal } from "../chat/delivery";
 import { newestFirst, updateAvailable } from "../machine-summary";
 import { motionImmediately } from "../motion-input";
 import { MachineSettings } from "./machine-settings";
+import { RunnerPool } from "./runner-pool";
 import { DisconnectMachineDialog, goTo, MachinesLoading, MachinesProblem } from "./machines";
 import { pairCommand, UPDATE_COMMAND } from "./setup-commands";
 
 import type { MouseEvent, ReactNode } from "react";
-import type { Machine, MachineWork, PoolGroup } from "../machine-summary";
+import type { Machine, MachineWork } from "../machine-summary";
 
 /** A row of the list: one of the person's own machines. */
 type Listed = Machine;
@@ -188,27 +189,6 @@ function Dash({ label }: { label: string }) {
 
 /** What an owner is told of a machine whose chopin is too old to take the team's work. */
 export const GUESTS_UPDATE = "Your chopin is too old to take the team's work; update chopin.";
-
-/**
- * The server's pool, which every admitted person may use: how many of its machines are connected,
- * and what of the person's runs or waits there, with each one's place in the pool's line.
- */
-export function PoolSection({ pool }: { pool: PoolGroup }) {
-	let headingId = useId();
-	return (
-		<section aria-labelledby={headingId} className="machines-pool">
-			<h2 className="machines-pool-title" id={headingId}>{pool.label}</h2>
-			<p className="machines-secondary">{poolWords(pool)}</p>
-			{pool.work.length > 0 && <WorkList work={pool.work} />}
-		</section>
-	);
-}
-
-/** What the pool is, in a sentence: how many of its machines are connected, and when it runs yours. */
-export function poolWords(pool: Pick<PoolGroup, "machines" | "connected">): string {
-	return `${pool.connected} of ${pool.machines} machine${pool.machines === 1 ? "" : "s"} `
-		+ "connected. They take work from the line, as every machine does.";
-}
 
 /**
  * What runs on one of the person's machines: each launch's document, then what it is and for whom.
@@ -511,7 +491,7 @@ export function YourMachines(
 			? <MachinesProblem code={machines.error} onRetry={machines.retry} />
 			: <MachinesLoading />;
 	}
-	let pool = machines.pool && <PoolSection pool={machines.pool} />;
+	let pool = machines.pool && <RunnerPool onSaved={machines.retry} pool={machines.pool} />;
 	if (!all.length) {
 		return machines.error
 			? <MachinesProblem code={machines.error} onRetry={machines.retry} />

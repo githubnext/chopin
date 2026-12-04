@@ -1,4 +1,4 @@
-export { AnthropicIcon, GitHubIcon, OpenAIIcon } from "./brand";
+export { AnthropicIcon, GitHubIcon, LinuxIcon, OpenAIIcon, WindowsIcon } from "./brand";
 export {
 	BallIcon,
 	BotIcon,
