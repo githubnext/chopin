@@ -969,7 +969,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let able = [...pool, ...own, ...others];
 		if (!able.length) return [];
 		if (able.some(value => !lacking(value.capabilities, value.needs).length)) return [poolPlace];
-		let needs = needsOnPool(channel.needs);
+		// The pool's default OS is named only where the pool could take it.
+		let needs = pool.length ? needsOnPool(channel.needs) : channel.needs ?? [];
 		let missing = needs.filter(need => !able.some(value => value.capabilities?.includes(need)));
 		fail("no-capable-machine", noCapableMessage(needs, missing.length ? missing : needs));
 	}
@@ -1188,9 +1189,14 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let known = reach.get(reachKey(machineId, channel.repositoryId));
 		return !!known && !known.ok && known.until > auth.clock().getTime();
 	}
-	/** Whether a document's Planner is wanted on some machine: someone uses it, and it's a top one. */
+	/**
+	 * Whether a document's Planner is wanted on some machine: it's a top one, and someone uses it, or
+	 * it holds work only an explicit end may take away (a reply, a question, or work kept for its
+	 * machine), as after a restart, before anyone has opened it.
+	 */
 	function wantsPoolPlanner(channel: ChannelRecord) {
-		return !channel.archivedAt && !channel.parentChannelId && inUse.has(channel.id);
+		return !channel.archivedAt && !channel.parentChannelId
+			&& (inUse.has(channel.id) || !!options.attachments?.()?.keeping(channel.id));
 	}
 	/** Why an investigation ended when the machine running it was lost. */
 	const POOL_INVESTIGATION_LOST =
@@ -1891,7 +1897,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (item.kind === "planner") {
 				let channel = await auth.storage.channels.get(item.documentId);
 				let machineId = poolQueue.machineOf(item.id);
-				if (!channel || !wantsPoolPlanner(channel)) {
+				if ((!channel || !wantsPoolPlanner(channel)) && machineId !== undefined) {
+					// Its copy where it was admitted ends before it may be admitted anywhere again, as
+					// one adopted after a restart may still hold live credentials there (G5).
+					poolIdleSince.delete(machineId);
+					movePoolPlanner(item, machineId);
+					if (await endPoolCopy(machineId, item, "move")) options.plannerStatus?.(item.documentId);
+				} else if (!channel || !wantsPoolPlanner(channel)) {
 					release(item);
 					poolIdle.delete(item.id);
 				} else if (
@@ -1964,34 +1976,36 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	function recoverPool() {
 		poolRecovery ??= (async () => {
 			let now = auth.clock();
-			let pool = (await auth.storage.machines.pool()).map(machine => machine.id);
 			// Expired ones too, while what their launch was given may still last.
 			let credentials = await auth.storage.plannerCredentials.live(
 				new Date(now.getTime() - PLANNER_CREDENTIAL_KEPT_MS),
 			);
+			// Each machine still paired: a revoked one's credentials ended with it, and it never comes
+			// back to keep a Planner.
+			let paired = new Map<string, StoredMachine | undefined>();
+			let pairedMachine = async (machineId: string) => {
+				if (!paired.has(machineId)) {
+					let machine = await auth.storage.machines.get(machineId);
+					paired.set(machineId, machine && !machine.revokedAt ? machine : undefined);
+				}
+				return paired.get(machineId);
+			};
 			// Whom each one ran for: its requester, else, on someone's own machine, its owner.
-			let owners = new Map<string, string | undefined>();
 			let found: Array<{ machineId: string; documentId: string; requester: string }> = [];
 			for (let value of credentials) {
 				// Only one an earlier process issued: what this one gave out it knows the place of.
 				if (value.expiresAt.getTime() - PLANNER_CREDENTIAL_MS >= started) continue;
-				if (!owners.has(value.machineId)) {
-					let machine = await auth.storage.machines.get(value.machineId);
-					owners.set(
-						value.machineId,
-						machine && !machine.revokedAt ? machineUser(machine) : undefined,
-					);
-				}
-				let requester = value.requester ?? owners.get(value.machineId);
+				let machine = await pairedMachine(value.machineId);
+				if (!machine) continue;
+				let requester = value.requester ?? machineUser(machine);
 				if (requester === undefined) continue;
 				found.push({ machineId: value.machineId, documentId: value.channelId, requester });
 			}
-			// And a pool machine's holds, restored or kept for it.
-			for (let machineId of pool) {
-				for (let documentId of options.attachments?.()?.parkedForMachine(machineId) ?? []) {
-					let holder = options.attachments?.()?.holding(documentId);
-					if (holder) found.push({ machineId, documentId, requester: holder.userId });
-				}
+			// And every machine's holds, restored or kept for it.
+			for (let { machineId, documentId } of options.attachments?.()?.parkedOnMachines() ?? []) {
+				if (!await pairedMachine(machineId)) continue;
+				let holder = options.attachments?.()?.holding(documentId);
+				if (holder) found.push({ machineId, documentId, requester: holder.userId });
 			}
 			for (let { machineId, documentId, requester } of found) {
 				let id = plannerItem(documentId);
@@ -2588,9 +2602,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// A pool machine reads GitHub as nobody: it reaches only a document the pool placed on it,
 		// whose requester's own access is checked below.
 		let pooled = machineUser(machine) === undefined;
+		let documentId = id;
 		let channel = pooled
 			? await placedDocument(id)
-			: (await documentAccess(await machineCaller(machine), id, true)).channel;
+			: (await documentAccess(await machineCaller(machine), id, true).catch(
+				async (error: unknown) => {
+					// Its owner can no longer push there, so no one else's work of it runs here either (G7).
+					if (error instanceof ExperimentError && error.code === "repository-forbidden") {
+						let gone = await auth.storage.channels.get(documentId);
+						if (gone) ownerLostPush(machine.id, gone.repositoryId);
+					}
+					throw error;
+				},
+			)).channel;
 		// A teammate's Planner here (a guest launch) runs as the person whose request placed it, who
 		// must be able to write the document too, asked with their own live sign-in, never the
 		// owner's; the owner's own access above keeps the machine to repositories they can push to.
@@ -2768,7 +2792,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	auth.machines.onEnded(machineId => {
 		appTokens?.machineRevoked(machineId);
 		void (async () => {
+			// A pool machine's launches go back in the line once their copy there ends
+			// (`disconnectMachine`); someone's machine hands back what the line gave it that it hadn't
+			// started, and only then ends the rest.
 			if ((await auth.storage.machines.get(machineId))?.owner.kind === "pool") return;
+			await poolDrained(machineId);
 			await connections.admitting(
 				machineId,
 				async () => await options.implementations?.()?.revoked(machineId),
@@ -4202,22 +4230,28 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function plannerState(userId: string, channel: ChannelRecord, own: Array<{ id: string }>) {
 		if (!options.planners || !auth.machines.durable) return null;
 		let mine = (id: string | undefined) => !!id && own.some(value => value.id === id);
+		/** The machine as the person sees it: theirs by id, else by its label, or as the pool. */
+		let host = async (machineId: string | undefined) => {
+			if (!machineId) return { machine: null };
+			if (mine(machineId)) return { machine: machineId };
+			let machine = await auth.storage.machines.get(machineId);
+			if (!machine) return { machine: null };
+			return machine.owner.kind === "pool"
+				? { machine: null, label: POOL_LOGIN, pool: true as const }
+				: { machine: null, label: machine.label };
+		};
 		let holder = options.attachments?.()?.holding(channel.id);
 		if (holder && holder.userId !== userId) {
-			return { state: "held" as const, login: holder.login, machine: null };
+			return { state: "held" as const, login: holder.login, ...await host(holder.machineId) };
 		}
 		if (holder?.attached) {
-			return {
-				state: "attached" as const,
-				login: holder.login,
-				machine: mine(holder.machineId) ? holder.machineId! : null,
-			};
+			return { state: "attached" as const, login: holder.login, ...await host(holder.machineId) };
 		}
 		if (holder?.disconnected) {
 			return {
 				state: "disconnected" as const,
 				login: holder.login,
-				machine: mine(holder.machineId) ? holder.machineId! : null,
+				...await host(holder.machineId),
 			};
 		}
 		let starting = await plannerStarting(channel.id);
@@ -4230,15 +4264,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			};
 		}
 		if (starting) {
-			let machine = await auth.storage.machines.get(starting.machineId);
 			return {
 				state: "starting" as const,
 				login: mine(starting.machineId) ? null : starting.login,
-				machine: mine(starting.machineId) ? starting.machineId : null,
-				...(!mine(starting.machineId) && machine
-					? { label: machine.owner.kind === "pool" ? POOL_LOGIN : machine.label }
-					: {}),
-				...(machine?.owner.kind === "pool" ? { pool: true as const } : {}),
+				...await host(starting.machineId),
 			};
 		}
 		return { state: "none" as const, login: null, machine: null };
@@ -4371,7 +4400,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				userId: session.user.id,
 				documentId: params.id,
 				repositoryId: channel.repositoryId,
-				at: Date.now(),
+				at: auth.clock().getTime(),
 				needs: channel.needs ?? [],
 				alone: true,
 			});

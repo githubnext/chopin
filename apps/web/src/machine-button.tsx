@@ -126,7 +126,7 @@ export function placementSentence(state: MachinePlacement | undefined): string {
 	let planner = state?.planner;
 	let own = plannerHost(state);
 	if (own) return `Replies come from your ${own.label}.`;
-	if (planner?.pool) return `Replies come from the pool's ${planner.label ?? "machine"}.`;
+	if (planner?.pool) return "Replies come from the pool.";
 	if (planner?.label) {
 		return `Replies come from ${
 			planner.login ? `@${planner.login}'s` : "a teammate's"

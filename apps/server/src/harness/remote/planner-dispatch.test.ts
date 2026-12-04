@@ -950,10 +950,12 @@ describe("a document's Planner on the machine the line placed it on", () => {
 		await held.next("attached");
 
 		await visit();
+		// Named by the machine it runs on, as anyone else's is.
 		expect((await choice("member")).planner).toEqual({
 			state: "held",
 			login: "rival",
 			machine: null,
+			label: "rival-box",
 		});
 		expect(await laptop.poll([])).toEqual({ waiting: true });
 		expect(server.attachments.holder(channel.id)).toBe("rival");
@@ -1566,7 +1568,7 @@ describe("a teammate's machine, which runs anyone's work from the line", () => {
 		// A teammate's Planner on the machine is its requester's: the creator holds it, not rival.
 		expect(server.attachments.holder(channel.id)).toBe("member");
 		expect((await choice("member")).planner)
-			.toEqual({ state: "attached", login: "member", machine: null });
+			.toEqual({ state: "attached", login: "member", machine: null, label: "build-box" });
 	});
 
 	it("starts a teammate's Planner only while its requester is signed in to Chopin, as a guest launch", async () => {
@@ -1656,6 +1658,32 @@ describe("a teammate's machine, which runs anyone's work from the line", () => {
 				: found;
 		};
 		expect(await (await token()).json()).toMatchObject({ error: "repository-forbidden" });
+		// The machine's next poll no longer runs it.
+		expect(await box.poll([channel.id], 300)).toMatchObject({ kind: "planners", planners: [] });
+	});
+
+	it("withdraws a teammate's Planner at once when a credential renewal finds its machine's owner can no longer push", async () => {
+		let { app } = teamApp();
+		let { machine, visit, channel, send, auth } = await dispatchServer({ app });
+		let box = await machine("rival", "U_rival", "build-box");
+		await visit();
+		expect(await box.poll([])).toMatchObject({ kind: "planners", planners: [{ id: channel.id }] });
+		await box.credential();
+		// rival loses push access; GitHub says so to the renewal, well within the time a pass is held.
+		let github = auth.github;
+		let asked = github.repositoryAccess.bind(github);
+		github.repositoryAccess = async (token, owner, name) => {
+			let found = await asked(token, owner, name);
+			return token.startsWith("rival-machine") && found
+				? { ...found, permissions: { ...found.permissions, push: false } }
+				: found;
+		};
+		let renewed = await send("/api/connector/planner", {
+			bearer: box.token,
+			headers: CONNECTOR,
+			body: { document: channel.id },
+		});
+		expect(await renewed.json()).toMatchObject({ error: "repository-forbidden" });
 		// The machine's next poll no longer runs it.
 		expect(await box.poll([channel.id], 300)).toMatchObject({ kind: "planners", planners: [] });
 	});
@@ -1859,7 +1887,7 @@ describe("a teammate's machine, which runs anyone's work from the line", () => {
 		headers[CONNECTOR_DRAINING_HEADER] = "1";
 		expect(await stillRuns()).toBe(true);
 		expect((await choice("member")).planner)
-			.toEqual({ state: "attached", login: "member", machine: null });
+			.toEqual({ state: "attached", login: "member", machine: null, label: "build-box" });
 
 		await room.answer(card!.id, [0]);
 		expect(await link.next("input-result")).toMatchObject({ status: "answered", value: true });
@@ -1947,7 +1975,7 @@ describe("the pool", () => {
 	});
 
 	it("runs the Planner for whoever asked for it first, never as the document's creator", async () => {
-		let { first, open, runtime, channel, url, server } = await pooled();
+		let { first, open, runtime, channel, url, server, choice } = await pooled();
 		// rival edits member's document, and opens it first.
 		open.add(channel.id);
 		await runtime.plannerUsed(channel.id, false, "U_rival");
@@ -1956,6 +1984,14 @@ describe("the pool", () => {
 		let link = await first.backend();
 		await link.next("attached");
 		expect(server.attachments.holder(channel.id)).toBe("rival");
+		// Attached, it is still said to run on the pool, to whoever reads it.
+		let onPool = { machine: null, label: "Chopin pool", pool: true };
+		expect((await choice("rival")).planner).toEqual({
+			state: "attached",
+			login: "rival",
+			...onPool,
+		});
+		expect((await choice("member")).planner).toEqual({ state: "held", login: "rival", ...onPool });
 	});
 
 	it("after a restart, starts a pool machine's Planner nowhere else until that machine keeps it or its copy has ended", async () => {
@@ -1992,6 +2028,31 @@ describe("the pool", () => {
 			),
 		)
 			.toEqual([]);
+	});
+
+	it("after a restart, ends the copy of a Planner its machine kept but nobody uses before another machine starts it", async () => {
+		let { first, second, visit, channel, url, restart, storage, skew } = await pooled();
+		await visit();
+		expect(await first.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
+		await first.credential();
+		// After a restart the machine that ran it connects again and keeps it, though nobody has the
+		// document open yet: it is let go.
+		await restart();
+		await first.reconnect();
+		expect(await first.poll([channel.id], 300)).toMatchObject({ kind: "planners", planners: [] });
+		// Asked for again: its old copy has ended, and only then may another machine start it.
+		expect(
+			await storage.plannerCredentials.forDocument(
+				first.id,
+				channel.id,
+				new Date(Date.now() + skew.ms),
+			),
+		)
+			.toEqual([]);
+		await first.disconnect();
+		await second.reconnect();
+		await visit();
+		expect(await second.poll([], 300)).toMatchObject({ planners: [{ id: channel.id, url }] });
 	});
 
 	it("after a restart, keeps a drained pool machine that ran a Planner from retiring until it is known to hold none", async () => {

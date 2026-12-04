@@ -42,6 +42,11 @@ test("the button names the machine the line placed the Planner on: the person's 
 		planner: { state: "starting", login: "rival", machine: null, label: "rack" },
 	});
 	expect(machineButtonLabel(theirs)).toBe("Runs on rack");
+	// Held by someone else on the pool, attached: still named.
+	let pooled = placement({
+		planner: { state: "held", login: "rival", machine: null, label: "Chopin pool", pool: true },
+	});
+	expect(machineButtonLabel(pooled)).toBe("Runs on the pool");
 	let waiting = placement({ planner: { state: "waiting", login: null, machine: null, place: 1 } });
 	expect(machineButtonLabel(waiting)).toBe("Waiting for a machine");
 	expect(machineButtonLabel(placement({ planner: { state: "none", login: null, machine: null } })))

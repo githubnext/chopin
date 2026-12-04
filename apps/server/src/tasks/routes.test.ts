@@ -1482,6 +1482,24 @@ test("a queued build whose machine disconnects goes back in the line, and its ma
 	await Plan.close(context.plan);
 });
 
+test("a queued build whose machine Chopin ends on its own goes back in the line, never ended with it", async () => {
+	let context = await setup();
+	let connection = await paired(context);
+	let built = await (await context.call(context.path, {
+		planRevision: 0,
+		graphVersion: 1,
+		graphRevision: 1,
+	})).json();
+	expect(built.connectionId).toBe(connection.connection.id);
+	// Its pairing ends without the revoke route, as when GitHub stops accepting its authorization.
+	expect(await context.auth.machines.revoke(connection.machine, "U_test")).toBe(true);
+	for (let tries = 0; tries < 50 && context.plan.builds[0]?.connectionId !== POOL_CHOICE; tries++) {
+		await Bun.sleep(10);
+	}
+	expect(context.plan.builds[0]).toMatchObject({ state: "queued", connectionId: POOL_CHOICE });
+	await Plan.close(context.plan);
+});
+
 test("a queued build whose machine stays away waits in the line for one, and is never replayed", async () => {
 	let context = await setup({ resumeMs: 0 });
 	let connection = await paired(context);
@@ -4999,6 +5017,22 @@ test("a drained pool machine takes nothing new, and is retired only once it hold
 		await context.storage.machines.drain(away.id, context.now);
 		expect((await manage("POST", `/api/pool/machines/${away.id}/retire`))!.status).toBe(204);
 		expect(await context.storage.machines.pool()).toEqual([]);
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
+test("a build none of the person's machines could take, with no pool, names only what the document needs", async () => {
+	let context = await setup({ github: { commits: new Set() }, app: readerApp });
+	try {
+		await paired(context);
+		await context.storage.channels.setNeeds({ id: context.plan.id, needs: ["tool:verus"] });
+		let refused = await context.call(context.path, review);
+		expect(refused.status).toBe(409);
+		expect(await refused.json()).toEqual({
+			error: "no-capable-machine",
+			message: noCapableMessage(["tool:verus"], ["tool:verus"]),
+		});
 	} finally {
 		await Plan.close(context.plan);
 	}

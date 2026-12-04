@@ -389,13 +389,19 @@ export class PlannerAttachments {
 	 * reconnecting connector keeps running their backends even when `inUse` has not seen them yet.
 	 */
 	parkedForMachine(machineId: string): string[] {
-		let documents: string[] = [];
+		return this.parkedOnMachines().filter(value => value.machineId === machineId)
+			.map(value => value.documentId);
+	}
+
+	/** Every document whose Planner hold is parked or restored for a paired machine, and that machine. */
+	parkedOnMachines(): Array<{ machineId: string; documentId: string }> {
+		let found: Array<{ machineId: string; documentId: string }> = [];
 		for (let hold of this.#holds.values()) {
-			if (hold.machineId === machineId && (hold.parked || hold.restored)) {
-				documents.push(hold.channelId);
+			if (hold.machineId !== undefined && (hold.parked || hold.restored)) {
+				found.push({ machineId: hold.machineId, documentId: hold.channelId });
 			}
 		}
-		return documents;
+		return found;
 	}
 
 	/**

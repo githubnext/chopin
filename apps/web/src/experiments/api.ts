@@ -20,10 +20,10 @@ export async function experimentRequest<T>(
 	});
 	let result = await response.json();
 	if (!response.ok) {
-		// The machine the person chose is offline or no longer takes their work, or their choice
-		// cannot be read: the server's sentence says which. Work never moves to another machine.
-		let sentence = result.error === "machine-offline" || result.error === "machine-unavailable"
-			|| result.error === "machine-choice-unavailable"
+		// No machine has what the document needs, the plan's commit isn't on GitHub, or the machines
+		// can't be read: the server's sentence says which.
+		let sentence = result.error === "no-capable-machine"
+			|| result.error === "plan-source-unavailable"
 			|| result.error === "machine-store-unavailable";
 		throw new ExperimentRequestError(
 			(sentence && result.message) || result.error || "Investigation request failed",
