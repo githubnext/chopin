@@ -540,9 +540,8 @@ test("pairing replaces a lock left by a connector that died or hung", async () =
 	];
 	for (let held of stale) {
 		await writeFile(lock, JSON.stringify(held), { mode: 0o600 });
-		let started = Date.now();
+		// A lock it took for live would hold pairing until it gave up, refused.
 		expect(await quietPair(chopin.url, "box", home)).toBe(MACHINE_TOKEN);
-		expect(Date.now() - started).toBeLessThan(5_000);
 		expect(await Bun.file(lock).exists()).toBe(false);
 	}
 });

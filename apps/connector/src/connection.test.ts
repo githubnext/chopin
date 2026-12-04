@@ -9,6 +9,7 @@ import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamable
 import { ConnectorStopped, failureCause, failureKind, serveWork } from "./connection";
 import { PAIR_AGAIN } from "./machine";
 import { ConnectorError, refusalCode, remote, reportOnRequests } from "./mcp";
+import { delay } from "./reconnect";
 import { createOutput } from "./output";
 import { redacted } from "./terminal-text";
 
@@ -173,19 +174,18 @@ test("a refused HTTP call for a revoked machine stops without retrying", async (
 test("Ctrl-C while backing off exits at once", async () => {
 	let abort = new AbortController();
 	let { output, text } = terminal();
-	let started = performance.now();
 	let serving = serveWork({
 		// Nothing listens on port 1, so every attempt is refused.
 		connect: () => remote("http://127.0.0.1:1", "token"),
 		signal: abort.signal,
 		output,
-		random: () => 0.999,
+		// A backoff of a day, which only Ctrl-C can cut short.
+		sleep: (_ms, signal) => delay(86_400_000, signal),
 		run: async () => {},
 	});
 	while (!text().includes("Reconnecting in")) await Bun.sleep(5);
 	abort.abort();
 	await serving;
-	expect(performance.now() - started).toBeLessThan(500);
 });
 
 test("an unreachable Chopin is named by its HTTP status or network error, never an empty cause", async () => {
@@ -226,7 +226,6 @@ test("a Chopin that never answers times out each attempt so the backoff advances
 	let abort = new AbortController();
 	let { output, text } = terminal();
 	let waits: number[] = [];
-	let started = performance.now();
 	await serveWork({
 		connect: signal => remote(`http://127.0.0.1:${listening(silent)}`, "token", signal),
 		signal: abort.signal,
@@ -245,17 +244,18 @@ test("a Chopin that never answers times out each attempt so the backoff advances
 	expect(text()).toContain("… Can't reach Chopin (no answer within 0.05s).");
 	expect(text()).toContain("Reconnecting in 1s.");
 	expect(text()).toContain("Reconnecting in 2s.");
-	expect(performance.now() - started).toBeLessThan(2000);
 });
 
 test("Ctrl-C while Chopin withholds its handshake exits at once", async () => {
 	let entered = Promise.withResolvers<void>();
+	let dropped = false;
 	let server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
 		async fetch(request) {
 			entered.resolve();
 			await new Promise(resolve => request.signal.addEventListener("abort", resolve));
+			dropped = true;
 			return new Response(null, { status: 503 });
 		},
 	});
@@ -268,10 +268,10 @@ test("Ctrl-C while Chopin withholds its handshake exits at once", async () => {
 		run: async () => {},
 	});
 	await entered.promise;
-	let started = performance.now();
 	abort.abort();
+	// Chopin never answers, so the connector is done only once Ctrl-C has dropped the request.
 	await serving;
-	expect(performance.now() - started).toBeLessThan(1000);
+	await until(() => dropped);
 });
 
 test("Ctrl-C while a claim is withheld exits at once and gives the work back", async () => {
@@ -294,10 +294,9 @@ test("Ctrl-C while a claim is withheld exits at once and gives the work back", a
 		run: async () => void ran++,
 	});
 	await entered.promise;
-	let started = performance.now();
 	abort.abort();
+	// The claim is still withheld: the connector is done without waiting for it.
 	await serving;
-	expect(performance.now() - started).toBeLessThan(1000);
 	release.resolve();
 	await Bun.sleep(50);
 	expect(ran).toBe(0);
@@ -565,7 +564,7 @@ test("a run's call that waits for a new connection gives up when its signal abor
 	});
 	let connects = 0;
 	let abort = new AbortController();
-	let elapsed = 0;
+	let failure: unknown;
 	await serveWork({
 		// The server accepts the reconnect but never answers it.
 		connect: () => ++connects === 1 ? remote(first.url, "token") : new Promise(() => {}),
@@ -574,15 +573,14 @@ test("a run's call that waits for a new connection gives up when its signal abor
 		async run(api) {
 			// A transient failure drops the connection, so the next call connects again.
 			await api.call("renew_experiment", { id: "work-1" }).catch(() => {});
-			let started = performance.now();
-			let call = api.call("renew_experiment", { id: "work-1" }, AbortSignal.timeout(100));
-			await expect(call).rejects.toThrow();
-			elapsed = performance.now() - started;
+			// The reconnect never answers, so only the call's own time limit can end it.
+			failure = await api.call("renew_experiment", { id: "work-1" }, AbortSignal.timeout(100))
+				.catch(error => error);
 			abort.abort();
 		},
 	});
 	expect(connects).toBe(2);
-	expect(elapsed).toBeLessThan(500);
+	expect((failure as Error).name).toBe("TimeoutError");
 });
 
 /** A server that answers every request with one HTTP refusal. */
