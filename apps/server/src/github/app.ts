@@ -9,7 +9,7 @@ import { sign } from "node:crypto";
 import { GitHubError } from "./client";
 
 import type { AppCredentials } from "../auth/config";
-import type { Repository } from "./client";
+import type { GitHubTeamIds, Repository } from "./client";
 
 /** GitHub's permission names and levels, as its installation endpoints use them. */
 export type AppPermissions = Record<string, "read" | "write">;
@@ -60,9 +60,20 @@ export interface GitHubApp {
 	 * Whether `login` is an active member or owner of `organization`, or with `team`, an active
 	 * member of that team there (its child teams' members included, as GitHub counts them), asked
 	 * with a token of the App's installation there that only reads its members, given back at once.
-	 * Undefined where the App isn't installed on it or may not read its members.
+	 * Undefined where the App isn't installed on it or may not read its members, or GitHub's answer
+	 * isn't a membership.
 	 */
-	memberOf(organization: string, login: string, team?: string): Promise<boolean | undefined>;
+	memberOf(
+		organization: string,
+		login: string,
+		team?: GitHubTeamIds,
+	): Promise<boolean | undefined>;
+	/**
+	 * GitHub's ids for the team `slug` in `organization`, asked as `memberOf` asks: null where the
+	 * organization has no team by that slug, undefined where the App can't ask. Optional for Apps
+	 * that never bind a team.
+	 */
+	team?(organization: string, slug: string): Promise<GitHubTeamIds | null | undefined>;
 }
 
 type Fetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -85,6 +96,10 @@ function record(value: unknown): Record<string, unknown> | undefined {
 	return value && typeof value === "object" && !Array.isArray(value)
 		? value as Record<string, unknown>
 		: undefined;
+}
+
+function isId(value: unknown): value is number {
+	return Number.isSafeInteger(value) && (value as number) > 0;
 }
 
 function levels(value: unknown): Record<string, string> {
@@ -306,8 +321,53 @@ export class GitHubAppClient implements GitHubApp {
 	async memberOf(
 		organization: string,
 		login: string,
-		team?: string,
+		team?: GitHubTeamIds,
 	): Promise<boolean | undefined> {
+		let who = encodeURIComponent(login);
+		return this.#asMembersReader(organization, async token => {
+			let answer = await this.#request(
+				team === undefined
+					? `/orgs/${encodeURIComponent(organization)}/memberships/${who}`
+					: `/organizations/${team.organizationId}/team/${team.teamId}/memberships/${who}`,
+				token,
+				{ missing: true },
+			);
+			if (!answer) return false;
+			let membership = record(await answer.json().catch(() => undefined));
+			let roles = team === undefined
+				? ["admin", "member", "billing_manager"]
+				: ["member", "maintainer"];
+			if (
+				(membership?.state !== "active" && membership?.state !== "pending")
+				|| !roles.includes(membership.role as string)
+			) return undefined;
+			return membership.state === "active" && membership.role !== "billing_manager";
+		});
+	}
+
+	async team(organization: string, slug: string): Promise<GitHubTeamIds | null | undefined> {
+		return this.#asMembersReader(organization, async token => {
+			let path = `/orgs/${encodeURIComponent(organization)}/teams/${encodeURIComponent(slug)}`;
+			let answer = await this.#request(path, token, { missing: true });
+			if (!answer) return null;
+			let team = record(await answer.json().catch(() => undefined));
+			let teamId = team?.id;
+			let organizationId = record(team?.organization)?.id ?? team?.organization_id;
+			if (!isId(teamId) || !isId(organizationId)) {
+				throw new GitHubError("GitHub returned an invalid team");
+			}
+			return { organizationId, teamId };
+		});
+	}
+
+	/**
+	 * `ask` with a token of the App's installation on `organization` that only reads its members,
+	 * given back at once; undefined where the App isn't installed there or may not read its members.
+	 */
+	async #asMembersReader<T>(
+		organization: string,
+		ask: (token: string) => Promise<T>,
+	): Promise<T | undefined> {
 		let org = encodeURIComponent(organization);
 		let found = await this.#request(`/orgs/${org}/installation`, this.jwt(), { missing: true });
 		let installation = found ? record(await found.json().catch(() => undefined)) : undefined;
@@ -327,16 +387,7 @@ export class GitHubAppClient implements GitHubApp {
 			throw new GitHubError("GitHub returned an invalid installation token");
 		}
 		try {
-			let who = encodeURIComponent(login);
-			let path = team === undefined
-				? `/orgs/${org}/memberships/${who}`
-				: `/orgs/${org}/teams/${encodeURIComponent(team)}/memberships/${who}`;
-			let answer = await this.#request(path, token, { missing: true });
-			let membership = answer ? record(await answer.json().catch(() => undefined)) : undefined;
-			return membership?.state === "active"
-				&& (team === undefined
-					? membership.role === "admin" || membership.role === "member"
-					: membership.role === "member" || membership.role === "maintainer");
+			return await ask(token);
 		} finally {
 			await this.revoke(token).catch(() => {});
 		}

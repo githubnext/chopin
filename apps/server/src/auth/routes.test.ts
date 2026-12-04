@@ -8,11 +8,13 @@ import { registerExperimentRoutes } from "../experiments/routes";
 import { registerAuthRoutes } from "./routes";
 
 import type { AuthConfig } from "./config";
+import type { GitHubApp } from "../github/app";
 import type {
 	GitHub,
 	GitHubCondition,
 	GitHubConditional,
 	GitHubOrganizationMembership,
+	GitHubTeamIds,
 	GitHubTeamMembership,
 	GitHubTokenGrant,
 	GitHubUser,
@@ -27,6 +29,17 @@ function pair(cookie: string): string {
 
 function cookies(response: Response): string[] {
 	return (response.headers as Headers & { getSetCookie(): string[] }).getSetCookie();
+}
+
+/** An App that says `octo-org/core` is team 2001 of organization 1001, and the lease to bind it. */
+async function teamReader(storage: MemoryStorage) {
+	let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+	return {
+		app: {
+			team: async () => ({ organizationId: 1001, teamId: 2001 }),
+		} as Partial<GitHubApp> as GitHubApp,
+		lease: () => lease,
+	};
 }
 
 class FakeGitHub implements GitHub {
@@ -68,8 +81,8 @@ class FakeGitHub implements GitHub {
 		return this.membership;
 	}
 
-	async teamMembership(_token: string, organization: string, slug: string, login: string) {
-		this.teamCalls.push(`${organization}/${slug}/${login}`);
+	async teamMembership(_token: string, team: GitHubTeamIds, login: string) {
+		this.teamCalls.push(`${team.organizationId}/${team.teamId}/${login}`);
 		if (this.teamFailure) throw this.teamFailure;
 		return this.team;
 	}
@@ -859,6 +872,7 @@ describe("hosted authentication routes", () => {
 			config: { ...CONFIG, allowedTeams: [{ organization: "octo-org", slug: "core" }] },
 			storage,
 			github,
+			...await teamReader(storage),
 			clock: () => now,
 			onSessionRevoked: async id => {
 				revoked.push(id);
@@ -867,7 +881,7 @@ describe("hosted authentication routes", () => {
 
 		let signedIn = await callback(router);
 		expect(signedIn.status).toBe(303);
-		expect(github.teamCalls).toEqual(["octo-org/core/octocat"]);
+		expect(github.teamCalls).toEqual(["1001/2001/octocat"]);
 		expect(github.membershipCalls).toEqual([]);
 		let sessionCookie = pair(
 			cookies(signedIn).find(value => value.startsWith("__Host-chopin_session="))!,
@@ -894,13 +908,14 @@ describe("hosted authentication routes", () => {
 		let storage = new MemoryStorage();
 		let router = new Router();
 		let config = { ...CONFIG, allowedTeams: [{ organization: "octo-org", slug: "core" }] };
-		registerAuthRoutes(router, { config, storage, github });
+		let reader = await teamReader(storage);
+		registerAuthRoutes(router, { config, storage, github, ...reader });
 		expect((await callback(router)).status).toBe(403);
 
 		let failing = new FakeGitHub();
 		failing.teamFailure = new GitHubError("GitHub API rejected the request", 403);
 		let unavailableRouter = new Router();
-		registerAuthRoutes(unavailableRouter, { config, storage, github: failing });
+		registerAuthRoutes(unavailableRouter, { config, storage, github: failing, ...reader });
 		expect((await callback(unavailableRouter)).status).toBe(503);
 		expect(await storage.users.get("U_octocat")).toBeUndefined();
 	});

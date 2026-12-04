@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { GitHubError } from "../github/client";
 
 import type { AuthConfig } from "./config";
+import type { AllowedTeams } from "./teams";
 import type { GitHub, GitHubUser } from "../github/client";
 
 type Decision = { kind: "allowed"; user: GitHubUser } | { kind: "denied" };
@@ -31,12 +32,19 @@ export class Admission {
 	readonly #config: AuthConfig;
 	readonly #github: GitHub;
 	readonly #clock: () => number;
+	readonly #teams: AllowedTeams | undefined;
 	readonly #cache = new Map<string, CachedDecision>();
 
-	constructor(config: AuthConfig, github: GitHub, clock: () => number = Date.now) {
+	constructor(
+		config: AuthConfig,
+		github: GitHub,
+		clock: () => number = Date.now,
+		teams?: AllowedTeams,
+	) {
 		this.#config = config;
 		this.#github = github;
 		this.#clock = clock;
+		this.#teams = teams;
 	}
 
 	get restricted(): boolean {
@@ -107,13 +115,14 @@ export class Admission {
 					&& (membership.role === "admin" || membership.role === "member");
 			}),
 			...(this.#config.allowedTeams ?? []).map(team => async () => {
-				let membership = await this.#github.teamMembership(
-					token,
-					team.organization,
-					team.slug,
-					user.login,
-				);
-				return membership?.state === "active";
+				if (!this.#teams) {
+					throw new GitHubError("GitHub team membership is temporarily unavailable", 503);
+				}
+				let ids = await this.#teams.ids(team);
+				if (!ids) return false;
+				let membership = await this.#github.teamMembership(token, ids, user.login);
+				return membership?.state === "active"
+					&& (membership.role === "member" || membership.role === "maintainer");
 			}),
 		];
 		let unavailable = false;

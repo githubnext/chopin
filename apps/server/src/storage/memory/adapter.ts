@@ -20,6 +20,7 @@ import { MemoryMachineDatabaseStore } from "./machine-databases";
 import { MemoryRepositoryLoginStore } from "./repository-logins";
 import { MemoryAiCredentialStore, MemoryAiPlaceholderStore } from "./ai-credentials";
 import { MemoryAiUsageStore } from "./ai-usage";
+import { MemoryAllowedTeamStore } from "./allowed-teams";
 import { MemoryCopilotAnswerStore } from "./copilot-answers";
 import { AiCutoffs } from "../ai-cutoffs";
 import { MemoryChatThreadStore } from "./chat-threads";
@@ -72,6 +73,7 @@ import type {
 	AiCredentialStore,
 	AiPlaceholderStore,
 	AiUsageStore,
+	AllowedTeamStore,
 	BackgroundJobStore,
 	ChannelStore,
 	ChatAttachmentStore,
@@ -326,6 +328,9 @@ export class MemoryStorage implements StorageAdapter {
 	});
 	readonly aiPlaceholders: AiPlaceholderStore = this.#aiPlaceholders;
 	readonly copilotAnswers: CopilotAnswerStore = new MemoryCopilotAnswerStore({
+		assertLease: held => this.#assertLease(held),
+	});
+	readonly allowedTeams: AllowedTeamStore = new MemoryAllowedTeamStore({
 		assertLease: held => this.#assertLease(held),
 	});
 	readonly aiUsage: AiUsageStore = new MemoryAiUsageStore({

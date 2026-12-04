@@ -229,11 +229,15 @@ describe("the GitHub App acting as itself", () => {
 			}],
 			"GET /orgs/octo-org/memberships/alice": [200, { state: "active", role: "member" }],
 			"GET /orgs/octo-org/memberships/bob": [200, { state: "pending", role: "member" }],
-			"GET /orgs/octo-org/teams/core/memberships/alice": [200, {
+			"GET /orgs/octo-org/memberships/carol": [200, { state: "active", role: "billing_manager" }],
+			"GET /organizations/1001/team/2001/memberships/alice": [200, {
 				state: "active",
 				role: "maintainer",
 			}],
-			"GET /orgs/octo-org/teams/core/memberships/bob": [200, { state: "pending", role: "member" }],
+			"GET /organizations/1001/team/2001/memberships/bob": [200, {
+				state: "pending",
+				role: "member",
+			}],
 			"DELETE /installation/token": [204],
 			"GET /orgs/no-members/installation": [200, {
 				id: 89,
@@ -241,21 +245,76 @@ describe("the GitHub App acting as itself", () => {
 				permissions: { contents: "read" },
 			}],
 		});
+		let core = { organizationId: 1001, teamId: 2001 };
 		expect(await client.memberOf("octo-org", "alice")).toBe(true);
 		expect(await client.memberOf("octo-org", "bob")).toBe(false);
+		expect(await client.memberOf("octo-org", "carol")).toBe(false);
 		expect(await client.memberOf("octo-org", "eve")).toBe(false);
-		expect(await client.memberOf("octo-org", "alice", "core")).toBe(true);
-		expect(await client.memberOf("octo-org", "bob", "core")).toBe(false);
-		expect(await client.memberOf("octo-org", "eve", "core")).toBe(false);
+		expect(await client.memberOf("octo-org", "alice", core)).toBe(true);
+		expect(await client.memberOf("octo-org", "bob", core)).toBe(false);
+		expect(await client.memberOf("octo-org", "eve", core)).toBe(false);
 		// Not installed there, or not let read its members: it can't say.
 		expect(await client.memberOf("elsewhere", "alice")).toBeUndefined();
 		expect(await client.memberOf("no-members", "alice")).toBeUndefined();
-		expect(await client.memberOf("no-members", "alice", "core")).toBeUndefined();
+		expect(await client.memberOf("no-members", "alice", core)).toBeUndefined();
 		let mint = calls.find(call => call.path === "/app/installations/88/access_tokens");
 		expect(mint?.body).toEqual({ permissions: { members: "read" } });
 		expect(calls.filter(call => call.method === "DELETE").map(call => call.bearer)).toEqual(
-			Array(6).fill("ghs_members"),
+			Array(7).fill("ghs_members"),
 		);
+	});
+
+	it("can't say whether someone is a member where GitHub's answer isn't a membership", async () => {
+		let { client } = github({
+			"GET /orgs/octo-org/installation": [200, {
+				id: 88,
+				suspended_at: null,
+				permissions: { members: "read" },
+			}],
+			"POST /app/installations/88/access_tokens": [201, { token: "ghs_members" }],
+			"DELETE /installation/token": [204],
+			"GET /orgs/octo-org/memberships/alice": [200, "<html>active</html>"],
+			"GET /orgs/octo-org/memberships/bob": [200, { state: "active", role: "owner" }],
+			"GET /organizations/1001/team/2001/memberships/alice": [200, {
+				state: "weird",
+				role: "member",
+			}],
+			"GET /organizations/1001/team/2001/memberships/bob": [200, {
+				state: "active",
+				role: "admin",
+			}],
+		});
+		let core = { organizationId: 1001, teamId: 2001 };
+		expect(await client.memberOf("octo-org", "alice")).toBeUndefined();
+		expect(await client.memberOf("octo-org", "bob")).toBeUndefined();
+		expect(await client.memberOf("octo-org", "alice", core)).toBeUndefined();
+		expect(await client.memberOf("octo-org", "bob", core)).toBeUndefined();
+	});
+
+	it("reads GitHub's ids for a team its slug names, with a token that only reads members", async () => {
+		let { client, calls } = github({
+			"GET /orgs/octo-org/installation": [200, {
+				id: 88,
+				suspended_at: null,
+				permissions: { members: "read" },
+			}],
+			"POST /app/installations/88/access_tokens": [201, { token: "ghs_members" }],
+			"DELETE /installation/token": [204],
+			"GET /orgs/octo-org/teams/core": [200, {
+				id: 2001,
+				slug: "core",
+				organization: { id: 1001, login: "octo-org" },
+			}],
+			"GET /orgs/octo-org/teams/odd": [200, { id: "2001", organization: { id: 1001 } }],
+		});
+		expect(await client.team("octo-org", "core")).toEqual({ organizationId: 1001, teamId: 2001 });
+		expect(await client.team("octo-org", "gone")).toBeNull();
+		await expect(client.team("octo-org", "odd")).rejects.toThrow("invalid team");
+		expect(await client.team("elsewhere", "core")).toBeUndefined();
+		expect(calls.find(call => call.path === "/orgs/octo-org/teams/core")?.bearer).toBe(
+			"ghs_members",
+		);
+		expect(calls.filter(call => call.method === "DELETE")).toHaveLength(3);
 	});
 
 	it("gives a token back, and throws what GitHub won't answer", async () => {

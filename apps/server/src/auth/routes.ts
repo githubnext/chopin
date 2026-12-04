@@ -8,10 +8,12 @@ import { Machines } from "./machines";
 import { DeviceAuthorization } from "./device";
 import { LocalAuth } from "./local";
 import { LocalCredentials } from "./local-store";
+import { AllowedTeams } from "./teams";
 import { MACHINES_PATH } from "../http/machines-path";
 
 import type { SetupAgent } from "@chopin/protocol/agents";
 import type { AuthConfig } from "./config";
+import type { GitHubApp } from "../github/app";
 import type { GitHub, GitHubConditional, GitHubTokenGrant } from "../github/client";
 import type { Router } from "../http/router";
 import type { Lease } from "../storage/model";
@@ -38,8 +40,13 @@ type Dependencies = {
 	delay?: (ms: number, signal: AbortSignal) => Promise<void>;
 	onSessionRevoked?: (sessionId: string) => Promise<void>;
 	onCredentialsWillRotate?: (sessionId: string, revision: number) => Promise<void>;
-	/** The writer lease this process holds, which revoking a machine is written under. */
+	/**
+	 * The writer lease this process holds, which revoking a machine and binding an allowed team are
+	 * written under.
+	 */
 	lease?: () => Lease;
+	/** The GitHub App acting as itself, which reads the teams GITHUB_ALLOWED_TEAMS names. */
+	app?: GitHubApp;
 	onMachineRevoked?: (machineId: string) => Promise<void>;
 	/** A person signed in in this process: work that waited for their sign-in can go on. */
 	onSignedIn?: (userId: string) => void;
@@ -50,6 +57,8 @@ export type HostedAuth = {
 	storage: StorageAdapter;
 	github: GitHub;
 	admission: Admission;
+	/** The team each GITHUB_ALLOWED_TEAMS entry admits the members of. */
+	teams?: AllowedTeams;
 	sessions: Sessions;
 	machines: Machines;
 	/**
@@ -182,7 +191,13 @@ export function registerAuthRoutes(
 	let config = dependencies.config;
 	let storage = dependencies.storage;
 	let github = dependencies.github ?? new GitHubClient();
-	let admission = new Admission(config, github, () => clock().getTime());
+	let teams = new AllowedTeams(config.allowedTeams ?? [], {
+		app: dependencies.app,
+		store: storage.allowedTeams,
+		...(dependencies.lease ? { lease: dependencies.lease } : {}),
+		clock: () => clock().getTime(),
+	});
+	let admission = new Admission(config, github, () => clock().getTime(), teams);
 	let secure = new URL(config.origin).protocol === "https:";
 	let local: LocalAuth | undefined;
 	let sessions = new Sessions(storage, secure, clock, {
@@ -265,6 +280,7 @@ export function registerAuthRoutes(
 		storage,
 		github,
 		admission,
+		teams,
 		sessions,
 		machines,
 		pairings: {},

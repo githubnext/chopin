@@ -20,13 +20,14 @@ import {
 	resourcesHeaders,
 } from "@chopin/protocol/connector";
 import { Admission } from "../auth/admission";
+import { AllowedTeams } from "../auth/teams";
 import type { AllowedTeam } from "../auth/config";
 import { Machines } from "../auth/machines";
 import { Sessions } from "../auth/session";
 import { GitHubTokenError } from "../github/client";
 import { attachLink } from "../harness/remote/registry";
 import type { AgentLink } from "../harness/remote/link";
-import type { GitHub } from "../github/client";
+import type { GitHub, GitHubTeamIds } from "../github/client";
 import { Router } from "../http/router";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { CONNECTOR_PROTOCOLS, registerExperimentRoutes } from "./routes";
@@ -216,6 +217,11 @@ async function setup(
 		github,
 		config,
 		admission: new Admission(config, github),
+		teams: new AllowedTeams(config.allowedTeams ?? [], {
+			app: extra.app,
+			store: storage.allowedTeams,
+			lease: () => lease,
+		}),
 		clock: () => new Date(Date.now() + clock.offset),
 		machines,
 		pairings: {} as {
@@ -3089,12 +3095,13 @@ test("a teammate's run gets no token once Chopin can't vouch for its starter, si
 
 test("a signed-out teammate's run gets a token only while an allowed team still has them", async () => {
 	let members = new Map<string, boolean>();
-	let asked: Array<[string, string, string | undefined]> = [];
+	let asked: Array<[string, string, GitHubTeamIds | undefined]> = [];
 	let { app } = fakeApp(new Set(["bob"]));
 	app.memberOf = async (organization, login, team) => {
 		asked.push([organization, login, team]);
 		return members.get(login);
 	};
+	app.team = async () => ({ organizationId: 1001, teamId: 2001 });
 	let builds = new Map<string, { repository: string; starter: string; machineId?: string }>();
 	let { alice, bob, request, pair, sessions } = await setup(undefined, {
 		app,
@@ -3133,7 +3140,7 @@ test("a signed-out teammate's run gets a token only while an allowed team still 
 	});
 	members.set("bob", true);
 	expect(await token()).toMatchObject({ starter: { login: "bob" } });
-	expect(asked).toContainEqual(["org", "bob", "core"]);
+	expect(asked).toContainEqual(["org", "bob", { organizationId: 1001, teamId: 2001 }]);
 });
 
 /** Whether GitHub was asked to revoke each of `tokens`, waiting a little for it. */

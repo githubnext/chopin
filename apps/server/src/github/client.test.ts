@@ -384,30 +384,23 @@ describe("the GitHub client", () => {
 			.rejects.toThrow("invalid organization membership");
 	});
 
-	it("reads a person's team membership with their own token", async () => {
+	it("reads a person's team membership by the team's ids, with their own token", async () => {
 		let requested: Array<{ path: string; authorization: string | null }> = [];
-		let answers: Record<string, Response> = {
-			"/orgs/octo-org/teams/core/memberships/OctoCat": Response.json({
-				url: "https://api.test/teams/1/memberships/OctoCat",
-				role: "maintainer",
-				state: "active",
-			}),
-			"/orgs/octo-org/teams/invited/memberships/OctoCat": Response.json({
-				role: "member",
-				state: "pending",
-			}),
-			"/orgs/octo-org/teams/elsewhere/memberships/OctoCat": Response.json(
-				{ message: "Not Found" },
-				{ status: 404 },
-			),
-			"/orgs/octo-org/teams/hidden/memberships/OctoCat": Response.json(
-				{ message: "Resource not accessible by integration" },
-				{ status: 403 },
-			),
-			"/orgs/octo-org/teams/odd/memberships/OctoCat": Response.json({
-				role: "member",
-				state: "invited",
-			}),
+		let answers: Record<string, () => Response> = {
+			"/organizations/1001/team/2001/memberships/OctoCat": () =>
+				Response.json({
+					url: "https://api.test/organizations/1001/team/2001/memberships/OctoCat",
+					role: "maintainer",
+					state: "active",
+				}),
+			"/organizations/1001/team/2002/memberships/OctoCat": () =>
+				Response.json({ role: "member", state: "pending" }),
+			"/organizations/1001/team/2003/memberships/OctoCat": () =>
+				Response.json({ message: "Not Found" }, { status: 404 }),
+			"/organizations/1001/team/2004/memberships/OctoCat": () =>
+				Response.json({ message: "Resource not accessible by integration" }, { status: 403 }),
+			"/organizations/1001/team/2005/memberships/OctoCat": () =>
+				Response.json({ role: "member", state: "invited" }),
 		};
 		let client = new GitHubClient({
 			fetch: async (input, init) => {
@@ -416,19 +409,20 @@ describe("the GitHub client", () => {
 					path: url.pathname,
 					authorization: new Headers(init?.headers).get("authorization"),
 				});
-				return answers[url.pathname]!;
+				return answers[url.pathname]!();
 			},
 			endpoints: { api: "https://api.test" },
 		});
-		let ask = (team: string) => client.teamMembership("ghu_person", "octo-org", team, "OctoCat");
+		let ask = (teamId: number) =>
+			client.teamMembership("ghu_person", { organizationId: 1001, teamId }, "OctoCat");
 
-		expect(await ask("core")).toEqual({ state: "active", role: "maintainer" });
-		expect(await ask("invited")).toEqual({ state: "pending", role: "member" });
-		expect(await ask("elsewhere")).toBeUndefined();
-		await expect(ask("hidden")).rejects.toMatchObject({ status: 403 });
-		await expect(ask("odd")).rejects.toThrow("invalid team membership");
+		expect(await ask(2001)).toEqual({ state: "active", role: "maintainer" });
+		expect(await ask(2002)).toEqual({ state: "pending", role: "member" });
+		expect(await ask(2003)).toBeUndefined();
+		await expect(ask(2004)).rejects.toMatchObject({ status: 403 });
+		await expect(ask(2005)).rejects.toThrow("invalid team membership");
 		expect(requested[0]).toEqual({
-			path: "/orgs/octo-org/teams/core/memberships/OctoCat",
+			path: "/organizations/1001/team/2001/memberships/OctoCat",
 			authorization: "Bearer ghu_person",
 		});
 	});

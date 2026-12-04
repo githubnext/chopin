@@ -1,9 +1,18 @@
 import { describe, expect, it } from "bun:test";
+import { generateKeyPairSync } from "node:crypto";
 import { delimiter } from "node:path";
 
 import { attachmentLimits } from "./attachments/limits";
 import { describe as description } from "./config";
 import { configured, LOCAL, REQUIRED } from "./testing/config";
+
+/** The GitHub App's ID and a private key of its, which allowed teams need. */
+const APP = {
+	GITHUB_APP_ID: "4242",
+	GITHUB_APP_PRIVATE_KEY: generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey
+		.export({ type: "pkcs8", format: "pem" })
+		.toString(),
+};
 
 describe("configuration", () => {
 	it("loads the mandatory GitHub and PostgreSQL services without printing secrets", () => {
@@ -358,7 +367,8 @@ describe("configuration", () => {
 
 	it("loads allowed teams as lowercase org/team-slug pairs, once each", () => {
 		let config = configured({
-			GITHUB_ALLOWED_TEAMS: " Octo-Org/Core_Team , octo-org/core_team,other/ops ",
+			...APP,
+			GITHUB_ALLOWED_TEAMS: " Octo-Org/Core_Team , octo-org/core_team,\tother/ops ",
 		});
 		expect(config.auth.allowedTeams).toEqual([
 			{ organization: "octo-org", slug: "core_team" },
@@ -382,12 +392,33 @@ describe("configuration", () => {
 				"octo_org/core",
 				"octo-org/../core",
 				"octo-org/ent:core",
+				"octo-org/\u212Aore",
+				"\u00A0octo-org/core",
 			]
 		) {
-			expect(() => configured({ GITHUB_ALLOWED_TEAMS: value })).toThrow(
+			expect(() => configured({ ...APP, GITHUB_ALLOWED_TEAMS: value })).toThrow(
 				"GITHUB_ALLOWED_TEAMS must be a comma-separated list of org/team-slug entries",
 			);
 		}
+	});
+
+	it("refuses to start on allowed teams without the GitHub App's ID and key, which name them", () => {
+		expect(() => configured({ GITHUB_ALLOWED_TEAMS: "octo-org/core" })).toThrow(
+			"GITHUB_ALLOWED_TEAMS needs GITHUB_APP_ID and the App's private key",
+		);
+	});
+
+	it("takes no other character for an ASCII one in a user or organization list", () => {
+		// `toLowerCase` folds the Kelvin sign into `k`; a non-breaking space isn't a space here.
+		for (let value of ["\u212Aatie", "octocat\u00A0"]) {
+			expect(() => configured({ GITHUB_ALLOWED_USERS: value })).toThrow("GITHUB_ALLOWED_USERS");
+			expect(() => configured({ GITHUB_ALLOWED_ORGANIZATIONS: value })).toThrow(
+				"GITHUB_ALLOWED_ORGANIZATIONS",
+			);
+		}
+		expect([...configured({ GITHUB_ALLOWED_USERS: "\tKatie " }).auth.allowedUsers!]).toEqual([
+			"katie",
+		]);
 	});
 
 	it("keeps blank admission lists unrestricted and rejects malformed entries", () => {
