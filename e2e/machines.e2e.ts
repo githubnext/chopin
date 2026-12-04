@@ -64,10 +64,9 @@ function person() {
 }
 
 /**
- * Sign in as someone who shares machines, in a repository of their own: a machine shared with
- * teammates is listed to everyone who can push to a repository its owner can, so one shared in
- * octo-org/score would show up, for as long as it lasts, in other tests' machine lists and menus
- * on this server, whatever order and beside whichever tests these run.
+ * Sign in as someone working in a repository of their own, so the machines they pair never take
+ * work other tests on this server ask for in octo-org/score, whatever order and beside whichever
+ * tests these run.
  */
 async function sharer(page: Page, baseURL: string) {
 	let suffix = crypto.randomUUID().slice(0, 8);
@@ -298,11 +297,8 @@ test("server or VM: a generated script with its single-use key, which pairs only
 	await expect(automatic).toHaveAttribute("aria-checked", "false");
 	await automatic.click();
 	await expect(automatic).toHaveAttribute("aria-checked", "true");
-	// Running teammates' work is off until asked for, and the key carries it to the machine.
-	let teammates = page.getByRole("switch", { name: "Run teammates' work", exact: true });
-	await expect(teammates).toHaveAttribute("aria-checked", "false");
-	await teammates.click();
-	await expect(teammates).toHaveAttribute("aria-checked", "true");
+	// Whose work it runs isn't asked: every machine takes work from the one line.
+	await expect(page.getByRole("switch", { name: /teammates/i })).toHaveCount(0);
 	await shot(page, "add-server-settings");
 	// The machine's name is optional; the field says the hostname stands in without one.
 	let name = page.getByRole("textbox", { name: "Machine name", exact: true });
@@ -461,9 +457,7 @@ test("the machines table: search, Tailscale's columns, rows that open their mach
 	let { login, repository } = await sharer(page, baseURL!);
 	await threeMachines(page, repository);
 	let table = page.getByRole("table", { name: "Your machines" });
-	// A row's name starts with its favorite star's.
-	let row = (name: string) =>
-		table.getByRole("row", { name: new RegExp(`^(Favorite |Remove )?${name}`) });
+	let row = (name: string) => table.getByRole("row", { name: new RegExp(`^${name}`) });
 	await expect(page.getByText("3 machines", { exact: true })).toBeVisible();
 	await expect(table.getByRole("columnheader")).toHaveText([
 		"Machine",
@@ -471,10 +465,9 @@ test("the machines table: search, Tailscale's columns, rows that open their mach
 		"Host",
 		"Version",
 		"Agent",
-		"Shared",
 		"Last seen",
 	]);
-	// A machine is its name, star and badges: no owner or repository under the name. Its owner is
+	// A machine is its name and badges: no owner or repository under the name. Its owner is
 	// their GitHub login in a column of its own.
 	let cells = (name: string) => row(name).getByRole("cell");
 	await expect(cells("build-box").nth(0)).toHaveText(/^\s*build-box\s*$/);
@@ -502,25 +495,9 @@ test("the machines table: search, Tailscale's columns, rows that open their mach
 		await expect(row(name)).not.toContainText("microVM");
 	}
 
-	// Sharing is off until its owner turns it on, from the row's switch, and stays on once saved.
-	let sharing = row("studio").getByRole("switch", { name: "Share studio with teammates" });
-	await expect(sharing).toHaveAttribute("aria-checked", "false");
-	await sharing.click();
-	await expect(sharing).toHaveAttribute("aria-checked", "true");
-	// The switch is the row's own: it shares the machine rather than opening it.
-	await expect(page).toHaveURL(/\/machines$/);
-	await expect.poll(async () =>
-		(await page.evaluate(async () =>
-			(await (await fetch("/api/connector/machines")).json()).machines
-		))
-			.find((machine: { label: string }) => machine.label === "studio")?.shared
-	).toBe(true);
-	await page.reload();
-	await expect(row("studio").getByRole("switch", { name: "Share studio with teammates" }))
-		.toHaveAttribute("aria-checked", "true");
-	await shot(page, "machines-table-shared");
-	await expect(row("build-box").getByRole("switch", { name: "Share build-box with teammates" }))
-		.toHaveAttribute("aria-checked", "false");
+	// Nothing in the table shares a machine or picks one: every machine takes work from one line.
+	await expect(table.getByRole("switch")).toHaveCount(0);
+	await expect(table.locator(".favorite-star")).toHaveCount(0);
 
 	// Search narrows the table, by name, owner, host, version or agent alike; never by repository.
 	let search = page.getByRole("searchbox", { name: "Search machines" });
@@ -579,15 +556,9 @@ test("the machines table: search, Tailscale's columns, rows that open their mach
 	await expect(row("Build box")).toContainText("build-box.internal");
 
 	// The keyboard stops once on a row, at its name, and Enter opens it.
-	await row("Build box").getByRole("button", { name: "Favorite Build box" }).focus();
-	await page.keyboard.press("Tab");
-	await expect(row("Build box").getByRole("link", { name: "Build box", exact: true }))
-		.toBeFocused();
+	await row("Build box").getByRole("link", { name: "Build box", exact: true }).focus();
 	await page.mouse.move(0, 0);
 	await shot(page, "machines-table-row-focus");
-	await page.keyboard.press("Tab");
-	await expect(row("Build box").getByRole("switch")).toBeFocused();
-	await page.keyboard.press("Shift+Tab");
 	await page.keyboard.press("Enter");
 	await expect(page).toHaveURL(/\/machines\?machine=/);
 	await expect(page.getByRole("heading", { level: 1 })).toHaveText("Build box");
@@ -628,9 +599,8 @@ test("on a phone, machines are rows that open their own view, where they rename"
 	await expect(page.getByRole("main")).not.toContainText("Address");
 	// Its owner, and no repository: a machine serves every repository its owner can push to.
 	await expect(page.locator(".machines-facts")).toContainText(`Owner${login}`);
-	await expect(page.locator(".machines-facts")).toContainText(
-		"SandboxEach agent in its own microVM (NVX on KVM)",
-	);
+	// Where agents run is no one's to choose, so the page says nothing of it while all is well.
+	await expect(page.locator(".machines-facts")).not.toContainText("Sandbox");
 	await expect(page.locator(".machines-facts")).not.toContainText("Repositor");
 	await expect(page.getByRole("main")).not.toContainText("octo-org");
 	await shot(page, "phone-machine-detail");
@@ -930,109 +900,11 @@ test("on a phone, a machine that can't run work says why in its own view", async
 	let rows = page.getByRole("region", { name: /^@mia-/ });
 	await expect(rows.getByRole("img", { name: "Can't run work" })).toHaveCount(1);
 	await rows.locator(".machines-row").filter({ hasText: "old-mac" }).click();
+	// Its status says why, with the fix.
 	await expect(page.locator(".machines-facts")).toContainText(
-		"SandboxCan't run agents: macOS has no hypervisor NVX can use.",
+		"StatusCan't run workmacOS has no hypervisor NVX can use.",
 	);
 	await expect(page.getByRole("main")).toContainText("Can't run work");
-});
-
-test("a favorite machine: its star in the table and on the machine's page, one at a time", async ({ join: enter }) => {
-	let page = await enter(person());
-	await threeMachines(page);
-	let table = page.getByRole("table", { name: "Your machines" });
-	let row = (name: string) =>
-		table.getByRole("row", { name: new RegExp(`^(Favorite |Remove )?${name}`) });
-	let star = row("studio").getByRole("button", { name: "Favorite studio" });
-	await expect(star).toHaveAttribute("aria-pressed", "false");
-	// The outline waits for the row's hover or focus.
-	expect(await star.evaluate(item => getComputedStyle(item).opacity)).toBe("0");
-	await row("studio").hover();
-	expect(await star.evaluate(item => getComputedStyle(item).opacity)).toBe("1");
-	await star.click();
-	await expect(row("studio").getByRole("button", { name: "Remove studio as favorite" }))
-		.toHaveAttribute("aria-pressed", "true");
-	// The star is the row's own: it doesn't open the machine.
-	await expect(page).toHaveURL(/\/machines$/);
-	// The machine's page sets another, and only one is ever the favorite.
-	await row("build-box").getByRole("link", { name: "build-box", exact: true }).click();
-	await page.getByRole("button", { name: "Set as favorite" }).click();
-	await expect(page.getByRole("button", { name: "Remove favorite" }))
-		.toHaveAttribute("aria-pressed", "true");
-	await page.getByRole("button", { name: "Machines", exact: true }).click();
-	await expect(row("build-box").getByRole("button", { name: "Remove build-box as favorite" }))
-		.toHaveAttribute("aria-pressed", "true");
-	await expect(row("studio").getByRole("button", { name: "Favorite studio" }))
-		.toHaveAttribute("aria-pressed", "false");
-	await expect(table.locator(".favorite-star[aria-pressed=true]")).toHaveCount(1);
-	await page.reload();
-	await expect(row("build-box").getByRole("button", { name: "Remove build-box as favorite" }))
-		.toBeAttached();
-	await row("studio").hover();
-	await shot(page, "machines-table-favorite");
-});
-
-test("the sidebar's Machines menu sets the default machine and leads to the page", async ({ join: enter }) => {
-	let page = await enter(person());
-	await threeMachines(page);
-	let sidebar = page.getByRole("complementary", { name: "Projects" });
-	let entry = sidebar.getByRole("button", { name: /^Machines/ });
-	await entry.click();
-	let menu = page.getByRole("menu");
-	let option = (name: string) => menu.getByRole("menuitemradio", { name: new RegExp(`^${name}`) });
-	// Nothing is the default yet: any available machine runs the work.
-	await expect(option("Any connected")).toHaveAttribute("aria-checked", "true");
-	await expect(option("studio")).toHaveAttribute("aria-checked", "false");
-	await option("studio").click();
-	await expect(menu).toBeHidden();
-	// The page's star agrees: the menu set the favorite, which Automatic prefers.
-	let table = page.getByRole("table", { name: "Your machines" });
-	await expect(table.getByRole("button", { name: "Remove studio as favorite" }))
-		.toHaveAttribute("aria-pressed", "true");
-	await entry.click();
-	await expect(option("studio")).toHaveAttribute("aria-checked", "true");
-	await option("Any connected").click();
-	await expect(table.locator(".favorite-star[aria-pressed=true]")).toHaveCount(0);
-	// Manage machines is the way to the full page.
-	await page.goto("/");
-	await entry.click();
-	await menu.getByRole("menuitem", { name: "Manage machines" }).click();
-	await expect(page).toHaveURL(/\/machines$/);
-});
-
-test("on a phone, a machine's row has its star, and its view sets the favorite", async ({ join: enter }) => {
-	let page = await enter(person(), PHONE);
-	await threeMachines(page);
-	let rows = page.getByRole("region", { name: /^@mia-/ });
-	let star = rows.getByRole("button", { name: "Favorite studio" });
-	await expect(star).toBeVisible();
-	// A 44px target.
-	let box = (await star.boundingBox())!;
-	let reach = await page.evaluate(
-		([x, y]) => !!document.elementFromPoint(x!, y!)?.closest(".favorite-star"),
-		[
-			box.x + box.width / 2,
-			box.y + box.height / 2 + 21,
-		],
-	);
-	expect(reach).toBe(true);
-	await star.tap();
-	await expect(rows.getByRole("button", { name: "Remove studio as favorite" }))
-		.toHaveAttribute("aria-pressed", "true");
-	await expect(page).toHaveURL(/\/machines$/);
-	await shot(page, "phone-machines-favorite");
-	await rows.locator(".machines-row").filter({ hasText: "build-box" }).click();
-	await expect(page).toHaveURL(/\/machines\?machine=/);
-	let set = page.getByRole("button", { name: "Set as favorite" });
-	await expect(set).toHaveAttribute("aria-pressed", "false");
-	await set.click();
-	await expect(page.getByRole("button", { name: "Remove favorite" })).toHaveAttribute(
-		"aria-pressed",
-		"true",
-	);
-	await shot(page, "phone-machine-detail-favorite");
-	await page.getByRole("button", { name: "Machines", exact: true }).click();
-	await expect(rows.getByRole("button", { name: "Remove build-box as favorite" })).toBeVisible();
-	await expect(rows.getByRole("button", { name: "Favorite studio" })).toBeVisible();
 });
 
 test("a narrow window without touch lists machines as a phone does, not as a table", async ({ join: enter }) => {
