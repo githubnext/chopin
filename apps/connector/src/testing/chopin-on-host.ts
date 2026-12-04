@@ -1,3 +1,4 @@
+import { CONNECTOR_GUESTS_HEADER } from "@chopin/protocol/connector";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -12,9 +13,24 @@ import { hostRecipes, hostSandbox, SUPPORTED_HOST } from "./host-sandbox";
  * around agents. `CHOPIN_TEST_KVM=denied` makes it a Linux machine whose user can't open
  * `/dev/kvm`, for tests of a machine that can't run microVMs. `CHOPIN_TEST_KVM_LOST=<file>` makes
  * it one whose user loses `/dev/kvm` while the file is there, as when logind takes back a login's
- * access: each launch then fails as its microVM would, and says so. Never built into a `chopin`,
+ * access: each launch then fails as its microVM would, and says so. It takes only its owner's work:
+ * it never says it runs guest launches apart, so the one line every machine takes from gives it no
+ * one else's, and a test's machine takes no other test's. `CHOPIN_TEST_GUESTS=1` makes it say so,
+ * as its NVX stand-in would, for tests of someone else's work on it. Never built into a `chopin`,
  * which reads the machine itself and starts agents only in NVX.
  */
+if (process.env.CHOPIN_TEST_GUESTS !== "1") {
+	let send = globalThis.fetch;
+	globalThis.fetch = Object.assign(
+		(input: string | URL | Request, init?: RequestInit) => {
+			if (!init?.headers) return send(input, init);
+			let headers = new Headers(init.headers);
+			headers.delete(CONNECTOR_GUESTS_HEADER);
+			return send(input, { ...init, headers });
+		},
+		{ preconnect: send.preconnect },
+	);
+}
 let denied = process.env.CHOPIN_TEST_KVM === "denied";
 let lostFile = process.env.CHOPIN_TEST_KVM_LOST;
 let lost = () => !!lostFile && existsSync(lostFile);
