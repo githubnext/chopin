@@ -270,7 +270,7 @@ function writePatch(file: string, reasons: string[], entries: Map<string, Entry>
 		).join("");
 		let patch = `--- a/${file}\n+++ b/${file}\n${text}`;
 		let parsed = parsePatch(patch);
-		if (parsed.error) throw new Error(`${file}: ${parsed.error}`);
+		if (!parsed.hunks) throw new Error(`${file}: ${parsed.error}`);
 		let problems = patchProblems(pristine, working, parsed.hunks);
 		if (problems.length) throw new Error(`${file}: ${problems.join("; ")}`);
 		write(`${file}.patch`, patch);

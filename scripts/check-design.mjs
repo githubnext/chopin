@@ -17,6 +17,12 @@ let targets = [
 	"../../packages/icons/src",
 ];
 
+/**
+ * Runs Impeccable's scan over the web sources, through `run` (a test's stand-in for `spawnSync`).
+ *
+ * @param {string} root
+ * @param {(command: string, args: string[], options: import("node:child_process").SpawnSyncOptionsWithStringEncoding) => { status: number | null; stdout: string; stderr?: string; error?: Error }} [run]
+ */
 export function scanDesign(root, run = spawnSync) {
 	return run(
 		join(root, "node_modules/.bin/impeccable"),

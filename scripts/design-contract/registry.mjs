@@ -232,6 +232,7 @@ function installedTailwind(root) {
  * record and so are accepted as third-party source; `errors` says everything else.
  */
 export function verifyRecordedSources(root) {
+	/** @type {{ files: Set<string>; errors: string[]; entries: unknown[] }} */
 	let result = { files: new Set(), errors: [], entries: [] };
 	let manifest = join(root, RECORDED_MANIFEST);
 	let present = listed(root, RECORDED_DIRECTORY).filter(file => file !== RECORDED_MANIFEST);
