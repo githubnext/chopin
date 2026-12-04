@@ -47,6 +47,8 @@ import type { AiCredentials, AiLaunch, AiLaunchGrants, SessionLaunch } from "../
 import { AI_ACCOUNT_UNCHECKED_RUN, NO_AI_ACCOUNT_RUN } from "@chopin/protocol/ai-credentials";
 import { MachineStores } from "../machine-store/service";
 import { FakeMachineStoreServer } from "../machine-store/fake-server.test-fixtures";
+import { MachinePlanners } from "../harness/remote/machine-planners";
+import { launchIssuers, registerIssuers } from "../machine-issuers";
 import { repositoryStoreName } from "../machine-store/names";
 import { RepositoryStores } from "../machine-store/repositories";
 
@@ -2271,6 +2273,305 @@ test("a revoke whose machine token was replaced after it was read revokes nothin
 	)
 		.toBe(401);
 	expect((await request("/api/connector/machine", undefined, undefined, token)).status).toBe(200);
+});
+
+test("everything a machine's replaced token was handed ends with it, issuer by issuer", async () => {
+	let storage = new MemoryStorage();
+	let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+	let server = new FakeMachineStoreServer();
+	let machineStores = new MachineStores({
+		storage,
+		server,
+		key: new Uint8Array(32).fill(5),
+		clock: () => new Date(),
+	});
+	let { app, revoked } = fakeApp();
+	let context = await setup({ storage, lease }, { app, machineStores });
+	let { alice, documentId, request, tool, pair, clock, auth, sessions, config } = context;
+	let planners = new MachinePlanners({
+		machines: auth.machines,
+		sessions,
+		storage,
+		github: auth.github,
+		config,
+		clock: () => new Date(Date.now() + clock.offset),
+	});
+	let launches: string[] = [];
+	registerIssuers(
+		auth.machines,
+		launchIssuers({
+			machineEnded: async id => void launches.push(`AI launches ended ${id}`),
+			machineTokenReplaced: async id => void launches.push(`AI launches replaced ${id}`),
+		}, { machineEnded: async id => void launches.push(`database logins ended ${id}`) }),
+	);
+	let stolen = await pair(alice.cookie);
+	let machine = await auth.machines.authenticate(stolen.machineToken);
+	let id = crypto.randomUUID();
+	await request(`/api/documents/${documentId}/experiments`, { id, brief: "Measure" }, alice.cookie);
+	await request(`/api/documents/${documentId}/experiments/${id}/run`, {}, alice.cookie);
+	text(await tool(stolen.token, "claim_experiment", { id }));
+	let ask = (token: string) => request("/api/connector/machine-store", {}, undefined, token);
+	let issued: Record<string, () => Promise<() => Promise<void>>> = {
+		connections: async () => async () => {
+			let ping = await request(
+				"/connector/mcp",
+				{ jsonrpc: "2.0", id: 1, method: "ping" },
+				undefined,
+				stolen.token,
+			);
+			expect((await ping.json()).error).toBe("connection-unavailable");
+		},
+		"GitHub App tokens": async () => {
+			let token = (await (await request(
+				"/api/connector/github-token",
+				{ repository: "org/repo", purpose: "run", run: id },
+				undefined,
+				stolen.machineToken,
+			)).json()).token as string;
+			return async () => expect(await revokedSoon(revoked, [token])).toEqual([token]);
+		},
+		"machine database login": async () => {
+			let before = await (await ask(stolen.machineToken)).json();
+			return async () => {
+				let role = new URL(before.url).username;
+				expect(await server.accepts(role, before.password)).toBe(false);
+			};
+		},
+		"Planner credentials and logins": async () => {
+			let credential = await planners.issue(machine, documentId);
+			return async () => {
+				await Bun.sleep(10);
+				expect(
+					await storage.plannerCredentials.find(
+						new Uint8Array(new Bun.CryptoHasher("sha256").update(credential.token).digest()),
+						new Date(),
+					),
+				)
+					.toBeUndefined();
+			};
+		},
+		"AI launches": async () => async () =>
+			expect(launches).toContain(`AI launches replaced ${stolen.machine}`),
+		"launches' database logins": async () => async () =>
+			expect(launches).toContain(`database logins ended ${stolen.machine}`),
+	};
+	expect(auth.machines.issuers().sort()).toEqual(Object.keys(issued).sort());
+	let checks = [];
+	for (let issue of Object.values(issued)) checks.push(await issue());
+	clock.offset = 30_000;
+	let { token } = await (await request(
+		"/api/connector/machine/token",
+		{},
+		undefined,
+		stolen.machineToken,
+	)).json();
+	expect((await request("/api/connector/machine", undefined, undefined, token)).status).toBe(200);
+	await Bun.sleep(20);
+	for (let check of checks) await check();
+});
+
+/**
+ * Every POST route under /api/connector, as the route table has them, and what checks the token a
+ * machine asked with in the very write each makes for it: a probe of a request whose machine's token
+ * is replaced right after it was authenticated, or why none writes anything a token asks for.
+ */
+const CONNECTOR_WRITES = {
+	"/api/connector/pairings": "no machine token: a pairing has none yet",
+	"/api/connector/pairing-keys": "no machine token: a browser mints the key",
+	"/api/connector/pairings/:id/approve": "no machine token: a browser approves",
+	"/api/connector/pairings/:id/claim": "no machine token: a pairing has none yet",
+	"/api/connector/connections": "probe",
+	"/api/connector/agent":
+		"no machine token: the connection's, checked by `connector()` as it is used",
+	"/api/connector/planner": "probe",
+	"/api/connector/planner/kept": "writes nothing: it reads what Chopin keeps",
+	"/api/connector/planner/failure": "probe",
+	"/api/connector/mcp-token": "writes nothing: the token it signs is checked as it is used",
+	"/api/connector/ai-launch": "AiPlaceholderStore.put, which the AI credential contract checks",
+	"/api/connector/ai-launch/end": "only ends a launch",
+	"/api/connector/github-token": "probe",
+	"/api/connector/machine/revoke":
+		"MachineStore.revoke with its token, which the machine contract checks",
+	"/api/connector/machine/token": "probe",
+	"/api/connector/capability": "probe",
+	"/api/connector/machine-store": "probe",
+	"/api/connector/repository-store": "probe",
+	"/api/connector/repository-store/end": "only ends a login",
+	"/api/connector/machines/:id/store/rotate": "no machine token: its owner's browser",
+	"/api/connector/machines/:id/label": "no machine token: its owner's browser",
+	"/api/connector/machines/:id/resources": "no machine token: its owner's browser",
+	"/api/connector/machines/:id/favorite": "no machine token: a person's browser",
+	"/api/connector/machines/:id/shared": "no machine token: its owner's browser",
+	"/api/connector/machines/:id/revoke": "no machine token: its owner's browser",
+} as const;
+
+test("every connector route writes what a machine's token asks for only while it is the machine's token", async () => {
+	let source = await Bun.file(join(import.meta.dir, "routes.ts")).text();
+	let posted = [...source.matchAll(/route\("POST", "(\/api\/connector\/[^"]*)"/g)].map(match =>
+		match[1]
+	);
+	expect(posted.sort()).toEqual(Object.keys(CONNECTOR_WRITES).sort());
+	let storage = new MemoryStorage();
+	let lease = (await storage.leases.acquire("writer", "test", 60_000))!;
+	let machineStores = new MachineStores({
+		storage,
+		server: new FakeMachineStoreServer(),
+		key: new Uint8Array(32).fill(5),
+		clock: () => new Date(),
+	});
+	let { app, revoked } = fakeApp();
+	let ended: string[] = [];
+	let held: { planners?: MachinePlanners } = {};
+	let { alice, documentId, request, tool, pair, auth, sessions, config, clock } = await setup(
+		{ storage, lease },
+		{
+			app,
+			machineStores,
+			repositoryStores: {
+				open: async () => ({ login: "r_login", url: "postgresql://r_login@db/x", password: "p" }),
+				held: async () => undefined,
+				endSlot: async () => {},
+				end: async (_machineId: string, login: string) => void ended.push(login),
+			} as never,
+			planners: new Proxy({}, {
+				get: (_target, key) => {
+					let target = held.planners as unknown as Record<PropertyKey, unknown>;
+					let value = target[key];
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			}),
+		} as never,
+	);
+	held.planners = new MachinePlanners({
+		machines: auth.machines,
+		sessions,
+		storage,
+		github: auth.github,
+		config,
+	});
+	let elsewhere = new Machines(storage, () => new Date(Date.now() + clock.offset), {
+		key: new Uint8Array(32).fill(3),
+		origin: "https://chopin.test",
+		clientId: "test",
+	});
+	let authenticate = auth.machines.authenticate.bind(auth.machines);
+	let racing: string | undefined;
+	auth.machines.authenticate = async (token: string) => {
+		let machine = await authenticate(token);
+		if (token === racing) {
+			racing = undefined;
+			let replacement = "chopin_m_"
+				+ crypto.randomUUID().replaceAll("-", "").padEnd(43, "R").slice(0, 43);
+			await storage.machines.issueToken(machine.id, { tokenHash: machine.tokenHash }, {
+				hash: new Uint8Array(new Bun.CryptoHasher("sha256").update(replacement).digest()),
+				issuedAt: new Date(),
+			});
+			await elsewhere.authenticate(replacement);
+		}
+		return machine;
+	};
+	let raced = async (path: string, body: unknown) => {
+		let paired = await pair(alice.cookie);
+		racing = paired.machineToken;
+		let answer = await request(path, body, undefined, paired.machineToken);
+		return { paired, status: answer.status, body: await answer.json() };
+	};
+	let probes: Record<string, () => Promise<void>> = {
+		"/api/connector/connections": async () => {
+			let { status } = await raced("/api/connector/connections", {
+				repository: "org/repo",
+				commit: "a".repeat(40),
+				label: "Laptop",
+			});
+			expect(status).toBe(401);
+		},
+		"/api/connector/planner": async () => {
+			let { paired, status, body } = await raced("/api/connector/planner", {
+				document: documentId,
+			});
+			expect({ status, body }).toEqual({ status: 401, body: expect.anything() });
+			expect(await storage.plannerCredentials.forDocument(paired.machine, documentId, new Date()))
+				.toEqual([]);
+		},
+		"/api/connector/planner/failure": async () => {
+			let { status } = await raced("/api/connector/planner/failure", { document: documentId });
+			expect(status).toBe(401);
+		},
+		"/api/connector/github-token": async () => {
+			let paired = await pair(alice.cookie);
+			let id = crypto.randomUUID();
+			await request(
+				`/api/documents/${documentId}/experiments`,
+				{ id, brief: "Measure" },
+				alice.cookie,
+			);
+			await request(`/api/documents/${documentId}/experiments/${id}/run`, {}, alice.cookie);
+			text(await tool(paired.token, "claim_experiment", { id }));
+			racing = paired.machineToken;
+			let answer = await request(
+				"/api/connector/github-token",
+				{ repository: "org/repo", purpose: "run", run: id },
+				undefined,
+				paired.machineToken,
+			);
+			expect(answer.status).toBe(401);
+			expect(revoked.length).toBeGreaterThan(0);
+		},
+		"/api/connector/machine/token": async () => {
+			let paired = await pair(alice.cookie);
+			clock.offset += 30_000;
+			racing = paired.machineToken;
+			let answer = await request(
+				"/api/connector/machine/token",
+				{},
+				undefined,
+				paired.machineToken,
+			);
+			expect({ status: answer.status, body: await answer.json() }).toEqual({
+				status: 401,
+				body: { error: "machine-revoked" },
+			});
+		},
+		"/api/connector/capability": async () => {
+			let { paired, status } = await raced("/api/connector/capability", { reason: "No KVM." });
+			expect(status).toBe(200);
+			expect((await storage.machines.get(paired.machine))?.vmProblem).toBeUndefined();
+		},
+		"/api/connector/machine-store": async () => {
+			let paired = await pair(alice.cookie);
+			await request("/api/connector/machine-store", {}, undefined, paired.machineToken);
+			racing = paired.machineToken;
+			await request(
+				"/api/connector/machine-store",
+				{ problem: "No adapter." },
+				undefined,
+				paired.machineToken,
+			);
+			expect((await storage.machineDatabases.get(paired.machine))?.connectorProblem)
+				.toBeUndefined();
+		},
+		"/api/connector/repository-store": async () => {
+			let { status, body } = await raced("/api/connector/repository-store", {
+				spare: "s1",
+				repository: "org/repo",
+			});
+			expect({ status, body }).toEqual({ status: 401, body: expect.anything() });
+			expect(ended).toEqual(["r_login"]);
+		},
+	};
+	let probed = Object.entries(CONNECTOR_WRITES).filter(([, why]) => why === "probe").map(([path]) =>
+		path
+	);
+	expect(Object.keys(probes).sort()).toEqual(probed.sort());
+	for (let [path, probe] of Object.entries(probes)) {
+		try {
+			await probe();
+		} catch (error) {
+			throw new Error(`${path}: ${error instanceof Error ? error.message : String(error)}`, {
+				cause: error,
+			});
+		}
+	}
 });
 
 test("a pending token revokes its machine only while it could still become its token", async () => {

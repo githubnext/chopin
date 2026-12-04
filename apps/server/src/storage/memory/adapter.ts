@@ -308,6 +308,7 @@ export class MemoryStorage implements StorageAdapter {
 	readonly machineDatabases: MachineDatabaseStore = new MemoryMachineDatabaseStore({
 		machineExists: id => this.#machines.has(id),
 		machineRevoked: id => this.#machines.isRevoked(id),
+		machineHolds: (id, tokenHash) => this.#machines.holds(id, tokenHash),
 	});
 	readonly repositoryLogins: RepositoryLoginStore = new MemoryRepositoryLoginStore({
 		machineExists: id => this.#machines.has(id),

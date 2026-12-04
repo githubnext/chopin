@@ -14,7 +14,7 @@ import { remote, reportOnRequests } from "./mcp";
 import { DRAIN_TIMED_OUT, drainFile, onDrainRequest, requestDrain } from "./drain";
 import { runsGuestLaunches, sweepGuests } from "./guests";
 import { checkCapabilities, machineCapabilities } from "./capabilities";
-import { parseArgs } from "./args";
+import { parseArgs, useBaseDir } from "./args";
 import {
 	connectorMessage,
 	forget,
@@ -176,7 +176,7 @@ const RUNS_AGAIN_MS = 30_000;
 async function statusCommand(args: string[], injected: Injected = {}) {
 	let parsed = parseArgs(args, { flags: ["json"] });
 	if (parsed.positional.length || parsed.rest) throw new Error(`Usage: ${SELF} status [--json]`);
-	let directory = await securedState(injected);
+	let directory = stateDirectory();
 	let chosen = await chosenServer();
 	let report = await collectStatus({
 		directory,
@@ -251,7 +251,6 @@ async function pairCommand(args: string[], injected: Injected = {}) {
 	let run = interruptible();
 	try {
 		runAgentsIn(support);
-		await securedState(injected);
 		let url = await server();
 		let token = await pair({
 			url,
@@ -332,10 +331,9 @@ function sayStore(output: ReturnType<typeof createOutput>, outcome: MachineStore
 }
 
 /** `unpair`: revoke this machine's token on the server and delete it here. */
-async function unpairCommand(args: string[], injected: Injected = {}) {
+async function unpairCommand(args: string[]) {
 	let parsed = parseArgs(args);
 	if (parsed.positional.length || parsed.rest) throw new Error(`Usage: ${SELF} unpair`);
-	await securedState(injected);
 	let url = await server();
 	let result = await unpair(url, stateDirectory());
 	forgetMachineStore(stateDirectory());
@@ -547,9 +545,7 @@ export async function connect(args: string[], injected: Injected = {}) {
 		],
 	});
 	let service = parsed.flags.has("service");
-	// Its state folder, which holds this machine's token, is its user's alone, and what it keeps
-	// there checked, before anything there is read: the service's settings, the log, the checkouts.
-	let directory = await securedState(injected);
+	let directory = stateDirectory();
 	let saved = service ? (await readConfig(directory)).service?.settings : undefined;
 	if (
 		service
@@ -1441,7 +1437,7 @@ async function serviceCommand(args: string[], injected: Injected = {}) {
 		return;
 	}
 	if (parsed.positional.length || parsed.rest) throw new Error(SERVICE_USAGE);
-	let directory = await securedState(injected);
+	let directory = stateDirectory();
 	let host = injected.host ?? systemHost();
 	let output = createOutput();
 	let lines = (notes: string[]) => notes.map(note => output.style.dim(`  ${note}`));
@@ -1592,33 +1588,75 @@ const HELP = [
 ].join("\n");
 
 /** Runs the `chopin` command `argv` names; `injected` stands in for this machine in tests. */
+/** One of `chopin`'s commands (`COMMANDS`). */
+type Command = {
+	run: (args: string[], injected: Injected) => Promise<void>;
+	/** Its subcommands, each a word after it. */
+	subcommands?: readonly string[];
+	/**
+	 * Whether it reads or writes anything in the state folder, which is then made private, and what
+	 * it keeps checked (`securedState`), before it runs at all; or, where it doesn't, why.
+	 */
+	state: true | string;
+};
+
+async function updateCommand(args: string[]) {
+	let parsed = parseArgs(args, { flags: ["allow-downgrade", "yes"] });
+	if (parsed.positional.length > 1 || parsed.rest) {
+		throw new Error(`Usage: ${SELF} update [version] [--allow-downgrade] [--yes]`);
+	}
+	await update({
+		version: parsed.positional[0],
+		allowDowngrade: parsed.flags.has("allow-downgrade"),
+		yes: parsed.flags.has("yes"),
+		server: await server(),
+		afterUpdate: target => restartAfterUpdate(systemHost(), stateDirectory(), target),
+	});
+}
+
+/** Every command `chopin` takes, by its name, and what each does with the state folder. */
+export const COMMANDS: Record<string, Command> = {
+	update: { run: updateCommand, state: true },
+	connect: { run: connect, state: true },
+	service: {
+		run: serviceCommand,
+		subcommands: ["install", "status", "restart", "uninstall", "drain"],
+		state: true,
+	},
+	status: { run: statusCommand, state: true },
+	pair: { run: pairCommand, state: true },
+	unpair: { run: unpairCommand, state: true },
+	windows: {
+		run: args => windowsCommand(args),
+		subcommands: ["setup", "uninstall", "allow-ntlm", "smb-exception"],
+		state: "it sets Windows up, elevated, and keeps nothing in the state folder",
+	},
+	version: { run: async () => console.log(`chopin ${VERSION}`), state: "it only prints" },
+	help: { run: async () => console.log(HELP), state: "it only prints" },
+};
+
+const ALIASES: Record<string, string> = {
+	"--version": "version",
+	"-v": "version",
+	"--help": "help",
+	"-h": "help",
+};
+
 export async function runCli(argv: string[], injected: Injected = {}) {
 	let [mode, ...args] = argv;
 	await removeReplaced();
 	try {
-		if (mode === "update") {
-			let parsed = parseArgs(args, { flags: ["allow-downgrade", "yes"] });
-			if (parsed.positional.length > 1 || parsed.rest) {
-				throw new Error(`Usage: ${SELF} update [version] [--allow-downgrade] [--yes]`);
-			}
+		let command = mode === undefined ? undefined : COMMANDS[ALIASES[mode] ?? mode];
+		if (!command || !Object.hasOwn(COMMANDS, ALIASES[mode!] ?? mode!)) {
+			throw new Error(mode ? `Unknown command: ${mode}\n\n${HELP}` : HELP);
+		}
+		// The state folder it names is made private, and what it keeps checked, before the command
+		// reads or writes anything there, whichever command and subcommand it is.
+		if (command.state === true) {
+			useBaseDir(args);
 			await securedState(injected);
-			await update({
-				version: parsed.positional[0],
-				allowDowngrade: parsed.flags.has("allow-downgrade"),
-				yes: parsed.flags.has("yes"),
-				server: await server(),
-				afterUpdate: target => restartAfterUpdate(systemHost(), stateDirectory(), target),
-			});
-		} else if (mode === "connect") await connect(args, injected);
-		else if (mode === "service") await serviceCommand(args, injected);
-		else if (mode === "status") await statusCommand(args, injected);
-		else if (mode === "pair") await pairCommand(args, injected);
-		else if (mode === "unpair") await unpairCommand(args, injected);
-		else if (mode === "windows") await windowsCommand(args);
-		else if (mode === "version" || mode === "--version" || mode === "-v") {
-			console.log(`chopin ${VERSION}`);
-		} else if (mode === "help" || mode === "--help" || mode === "-h") console.log(HELP);
-		else throw new Error(mode ? `Unknown command: ${mode}\n\n${HELP}` : HELP);
+		}
+		await command.run(args, injected);
 	} catch (error) {
 		if (!(error instanceof Error && error.name === "AbortError")) {
 			createOutput().error(

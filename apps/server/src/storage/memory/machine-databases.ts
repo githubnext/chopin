@@ -27,6 +27,8 @@ export class MemoryMachineDatabaseStore implements MachineDatabaseStore {
 		private deps: {
 			machineExists: (id: string) => boolean;
 			machineRevoked: (id: string) => boolean;
+			/** Whether `id` is a live machine whose token is `tokenHash`'s. */
+			machineHolds: (id: string, tokenHash: Uint8Array) => boolean;
 		},
 	) {}
 	async get(machineId: string) {
@@ -61,9 +63,9 @@ export class MemoryMachineDatabaseStore implements MachineDatabaseStore {
 		});
 		return true;
 	}
-	async report(machineId: string, problem: string | undefined) {
+	async report(machineId: string, problem: string | undefined, tokenHash?: Uint8Array) {
 		let existing = this.#records.get(machineId);
-		if (!existing) return false;
+		if (!existing || tokenHash && !this.deps.machineHolds(machineId, tokenHash)) return false;
 		if (problem) existing.connectorProblem = problem;
 		else delete existing.connectorProblem;
 		return true;

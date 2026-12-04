@@ -503,7 +503,7 @@ const REMOVES = 0x10000 | 0x40000 | 0x80000 | 0x10000000;
  * its access that applies to the folder itself lets it. One whose access chopin may not read
  * counts as letting them.
  */
-function othersMay(path: string, rights: number) {
+function othersMay(path: string, rights: number, toFolders = false) {
 	let k = api();
 	let name = wide(path);
 	// READ_CONTROL; FILE_SHARE_READ | WRITE | DELETE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS |
@@ -515,8 +515,10 @@ function othersMay(path: string, rights: number) {
 		return withSecurity(handle as number, path, (owner, acl) => {
 			if (!acl || !owner || !trusted.has(owner)) return true;
 			for (let entry of entries(acl, path)) {
-				// INHERIT_ONLY_ACE applies to what the folder holds, not to it.
-				if (entry.flags & 0x8 || !(entry.mask & rights) || entry.type === 1) continue;
+				// INHERIT_ONLY_ACE applies to what the folder holds, not to it; CONTAINER_INHERIT_ACE
+				// to the folders made in it.
+				if (toFolders ? !(entry.flags & 0x2) : entry.flags & 0x8) continue;
+				if (!(entry.mask & rights) || entry.type === 1) continue;
 				if (entry.type !== 0 || !entry.sid || !trusted.has(entry.sid)) return true;
 			}
 			return false;
@@ -534,7 +536,8 @@ function othersMay(path: string, rights: number) {
  * WRITE_OWNER, owning it), nor delete what that folder's own parent holds (FILE_DELETE_CHILD), up to
  * the volume. A folder under C:\'s top made by a person, as C:\tools, lets every account change it,
  * so it is refused; one at C:\'s top itself, or under the profile, is not. What isn't there yet is
- * checked once it is made.
+ * checked once it is made, and before, by the deepest folder that is there: folders made in it
+ * between it and the state folder, which itself is made private, would have its access for folders.
  */
 export function checkStatePath(path: string) {
 	let k = api();
@@ -550,6 +553,19 @@ export function checkStatePath(path: string) {
 			throw new Error(
 				`${at} is a link, which chopin never follows to keep this machine's token. Give a folder `
 					+ "under your profile with --base-dir or CHOPIN_HOME.",
+			);
+		}
+	}
+	let missing = there.findLastIndex(attributes => attributes === 0xffffffff);
+	let deepest = chain[missing + 1];
+	if (missing >= 0 && deepest) {
+		let taken = othersMay(deepest, 0x40 | REMOVES)
+			|| missing > 0 && othersMay(deepest, 0x40 | REMOVES, true);
+		if (taken) {
+			throw new Error(
+				`Other Windows accounts may rename or replace what chopin would make in ${deepest}, on the way `
+					+ `to ${path}, so chopin won't keep this machine's token there. Give a folder under your `
+					+ "profile with --base-dir or CHOPIN_HOME.",
 			);
 		}
 	}

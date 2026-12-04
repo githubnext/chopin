@@ -9,6 +9,11 @@ export type IssuedToken = {
 	/** When GitHub lets it lapse, in ms. */
 	expiresAt: number;
 	machineId: string;
+	/**
+	 * The hash of the machine token it was asked for with: replacing that token revokes it. None on
+	 * one asked for before machine tokens were replaced.
+	 */
+	tokenHash?: Uint8Array;
 	/** The run it was for; a Planner's names none. */
 	run?: string;
 	/** The document of that run, when it is a build's. */
@@ -44,8 +49,11 @@ export function issuedTokens(options: {
 	revoke: (token: string) => Promise<void>;
 	/** Whether a run is still live, so the tokens issued for it are still needed. */
 	live: (run: string, document: string | undefined) => Promise<boolean>;
-	/** Whether a machine is still paired and authorized, as storage says. */
-	machineLive?: (machineId: string) => Promise<boolean>;
+	/**
+	 * Whether a machine is still paired and authorized, as storage says, and `tokenHash`, the token a
+	 * token was asked for with, still its token.
+	 */
+	machineLive?: (machineId: string, tokenHash: Uint8Array | undefined) => Promise<boolean>;
 	retryMs?: number;
 }) {
 	let held = new Map<string, IssuedToken>();
@@ -71,6 +79,11 @@ export function issuedTokens(options: {
 	let endedOn = (run: string, machineId: string) =>
 		revokeAll(item => item.run === run && item.machineId === machineId);
 	let machineRevoked = (machineId: string) => revokeAll(item => item.machineId === machineId);
+	let tokenReplaced = (machine: { id: string; tokenHash: Uint8Array }) =>
+		revokeAll(item =>
+			item.machineId === machine.id
+			&& !(item.tokenHash && Buffer.from(item.tokenHash).equals(Buffer.from(machine.tokenHash)))
+		);
 	let plannerEnded = (machineId: string, documentId: string) =>
 		revokeAll(item => item.machineId === machineId && item.planner === documentId);
 	let userEnded = (userId: string) => revokeAll(item => item.user === userId);
@@ -101,6 +114,8 @@ export function issuedTokens(options: {
 		endedOn,
 		/** Revokes every token issued to a machine that was revoked, its Planner's too. */
 		machineRevoked,
+		/** Revokes every token a machine asked for with a token other than the one it has now. */
+		tokenReplaced,
 		/** Revokes every token issued to a document's Planner on a machine it has left. */
 		plannerEnded,
 		/**
@@ -111,8 +126,9 @@ export function issuedTokens(options: {
 		/**
 		 * Asks whether each run tokens were issued for, of `document` when it is named, is still live,
 		 * and revokes the tokens of each that is not. Without `document`, also asks whether each
-		 * machine they went to is still paired, and revokes every token of one that is not, should its
-		 * end have gone unheard. A run or machine that can't be asked about now is kept.
+		 * machine they went to is still paired, with the token they were asked for with still its
+		 * token, and revokes those of one that is not, should its end or its token's replacement have
+		 * gone unheard. A run or machine that can't be asked about now is kept.
 		 */
 		async check(document?: string) {
 			prune();
@@ -127,8 +143,17 @@ export function issuedTokens(options: {
 			}
 			let machineLive = options.machineLive;
 			if (document !== undefined || !machineLive) return;
-			for (let machineId of new Set([...held.values()].map(item => item.machineId))) {
-				if (!await machineLive(machineId).catch(() => true)) machineRevoked(machineId);
+			let asked = new Map<string, IssuedToken[]>();
+			for (let item of held.values()) {
+				let key = `${item.machineId}\u0000${
+					item.tokenHash ? Buffer.from(item.tokenHash).toString("hex") : ""
+				}`;
+				asked.set(key, [...asked.get(key) ?? [], item]);
+			}
+			for (let items of asked.values()) {
+				let [first] = items;
+				if (await machineLive(first!.machineId, first!.tokenHash).catch(() => true)) continue;
+				for (let item of items) void revoking(item);
 			}
 		},
 	};

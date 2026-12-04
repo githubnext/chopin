@@ -99,6 +99,34 @@ export function sameToken(machine: StoredMachine, opened: Uint8Array | undefined
 	return opened ? same(machine.tokenHash, opened) : !machine.tokenIssuedAt;
 }
 
+/**
+ * What hands something out under a machine's token: a connection, a credential, a launch's login
+ * or key. All it handed out ends when the machine ends (`ended`: revoked, or to be authorized
+ * again) and when the machine's token is replaced (`replaced`: all handed out under another token
+ * than `machine.tokenHash`, which is the machine's now). Each issuer answers both, so a new one
+ * can't miss either. Each runs in this process; another process's are checked as they are next
+ * used (`sameToken`).
+ */
+export type MachineIssuer = {
+	name: string;
+	ended(machineId: string): unknown;
+	replaced(machine: StoredMachine): unknown;
+};
+
+/** Tells `issuer` of an end or a replacement, and says so where it fails, never failing its caller. */
+function tell(issuer: MachineIssuer, what: string, told: () => unknown) {
+	try {
+		let answer = told();
+		if (answer instanceof Promise) {
+			answer.catch(error =>
+				console.error(`[machines] ${issuer.name} failed to hear a machine ${what}:`, error)
+			);
+		}
+	} catch (error) {
+		console.error(`[machines] ${issuer.name} failed to hear a machine ${what}:`, error);
+	}
+}
+
 /** What `issueToken` answers: the new token, or how long until one may be issued. */
 export type IssuedToken = { token: string } | { retryAfterMs: number };
 
@@ -115,7 +143,7 @@ export class Machines {
 	readonly #refreshes = new Map<string, Promise<Grant>>();
 	readonly #seen = new Map<string, number>();
 	readonly #ended = new Set<(machineId: string) => void>();
-	readonly #replaced = new Set<(machine: StoredMachine) => void>();
+	readonly #issuers = new Set<MachineIssuer>();
 	#migrated = false;
 
 	constructor(storage: StorageAdapter, clock: Clock, options: Options) {
@@ -269,12 +297,8 @@ export class Machines {
 			) {
 				if (next) this.#grants.set(machine.id, next);
 				let replaced = { ...promoted, ...credentials ? { credentials } : {} };
-				for (let listener of this.#replaced) {
-					try {
-						listener(replaced);
-					} catch (error) {
-						console.error("[machines] reporting a replaced machine token failed:", error);
-					}
+				for (let issuer of this.#issuers) {
+					tell(issuer, "replaced", () => issuer.replaced(replaced));
 				}
 				return replaced;
 			}
@@ -399,13 +423,17 @@ export class Machines {
 	}
 
 	/**
-	 * Calls `listener` with a machine once its token was replaced (`authenticate`), so what its
-	 * replaced token opened or was handed here ends at once. Elsewhere it ends as it is next used,
-	 * which is checked against the machine's token as stored (`sameToken`).
+	 * Registers what hands out something under a machine's token (`MachineIssuer`): it hears both
+	 * when the machine ends and when its token is replaced, so nothing it handed out outlives either.
 	 */
-	onReplaced(listener: (machine: StoredMachine) => void): () => void {
-		this.#replaced.add(listener);
-		return () => this.#replaced.delete(listener);
+	issuer(issuer: MachineIssuer): () => void {
+		this.#issuers.add(issuer);
+		return () => this.#issuers.delete(issuer);
+	}
+
+	/** The names of the issuers registered (`issuer`). */
+	issuers(): string[] {
+		return [...this.#issuers].map(issuer => issuer.name);
 	}
 
 	#end(id: string): void {
@@ -416,6 +444,7 @@ export class Machines {
 				console.error("[machines] reporting an ended machine failed:", error);
 			}
 		}
+		for (let issuer of this.#issuers) tell(issuer, "ended", () => issuer.ended(id));
 	}
 
 	/**

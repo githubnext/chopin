@@ -68,14 +68,22 @@ export class MachineStores {
 		}
 	}
 
-	async report(machineId: string, problem: string | undefined): Promise<void> {
+	/**
+	 * Notes what a machine's connector said of its database setup. With `tokenHash`, the token it
+	 * said it with, only while that is still the machine's, checked in the write.
+	 */
+	async report(
+		machineId: string,
+		problem: string | undefined,
+		tokenHash?: Uint8Array,
+	): Promise<void> {
 		let reported = problem?.slice(0, MACHINE_STORE_REASON_LIMIT) || undefined;
 		if (this.#reported.has(machineId) && this.#reported.get(machineId) === reported) return;
 		let storage = this.#options.storage.machineDatabases;
-		let kept = await storage.report(machineId, reported);
-		if (!kept && reported) {
+		let kept = await storage.report(machineId, reported, tokenHash);
+		if (!kept && reported && !await storage.get(machineId)) {
 			await this.#serial(machineId, () => this.#stored(machineId));
-			kept = await storage.report(machineId, reported);
+			kept = await storage.report(machineId, reported, tokenHash);
 		}
 		if (kept) this.#reported.set(machineId, reported);
 	}

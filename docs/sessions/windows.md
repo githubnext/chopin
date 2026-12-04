@@ -200,7 +200,7 @@ Windows launches go through the same `Sandbox.spawn(launch)` seam (`apps/connect
 
 Windows launches enforce the same credential boundary as Linux. Each launch receives only scoped AI stand-in tokens for the local relay, its own Planner/MCP/GitHub tokens, and its session database login (when enabled). The real `x-chopin-launch` stays in connector memory. No machine token, personal GitHub login, raw AI API key, another launch's token, or host user-profile variables enter the session. Avoid storing plaintext tokens inside `.git/config` remote URLs.
 
-A machine token that may have been read is replaced before `chopin` connects (see [Where chopin keeps its files](../chopin-cli-reference.md#where-chopin-keeps-its-files)). The old token stops working at the new one's first use, and so does everything it opened or was given: its connections, its Planners' credentials and links, its AI launches and its MCP tokens.
+A machine token that may have been read is replaced before `chopin` connects (see [Where chopin keeps its files](../chopin-cli-reference.md#where-chopin-keeps-its-files)). The old token stops working at the new one's first use, and so does everything it opened or was given: its connections, its Planners' credentials and links, its AI launches, its MCP tokens, the GitHub tokens and database logins its launches were given, and its own database password.
 
 ### Guest launches
 

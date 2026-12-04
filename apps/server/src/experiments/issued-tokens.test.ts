@@ -198,3 +198,27 @@ test("a check revokes every token of a machine storage says is gone, its Planner
 	await Bun.sleep(10);
 	expect(revoked.sort()).toEqual(["ghs_planner", "ghs_run"]);
 });
+
+test("a machine whose token was replaced has every token it asked for with another revoked, here at once and by a check", async () => {
+	let revoked: string[] = [];
+	let old = new Uint8Array(32).fill(1);
+	let now = new Uint8Array(32).fill(2);
+	let tokens = issuedTokens({
+		revoke: async token => void revoked.push(token),
+		live: async () => true,
+		machineLive: async (_machineId, tokenHash) =>
+			!!tokenHash && Buffer.from(tokenHash).equals(Buffer.from(now)),
+	});
+	tokens.add({ token: "ghs_old", expiresAt: hour(), machineId: "M_1", tokenHash: old, run: "A" });
+	tokens.add({ token: "ghs_before", expiresAt: hour(), machineId: "M_1", run: "A" });
+	tokens.add({ token: "ghs_now", expiresAt: hour(), machineId: "M_1", tokenHash: now, run: "A" });
+	tokens.add({ token: "ghs_other", expiresAt: hour(), machineId: "M_2", tokenHash: old, run: "B" });
+	tokens.tokenReplaced({ id: "M_1", tokenHash: now });
+	await Bun.sleep(10);
+	expect(revoked.sort()).toEqual(["ghs_before", "ghs_old"]);
+	revoked.length = 0;
+	tokens.add({ token: "ghs_late", expiresAt: hour(), machineId: "M_1", tokenHash: old, run: "A" });
+	await tokens.check();
+	await Bun.sleep(10);
+	expect(revoked.sort()).toEqual(["ghs_late", "ghs_other"]);
+});

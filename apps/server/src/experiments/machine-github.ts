@@ -10,6 +10,7 @@
 import { GitHubError } from "../github/client";
 import { fail } from "./service";
 
+import { MachineError, sameToken } from "../auth/machines";
 import type { Machines } from "../auth/machines";
 import type { IssuedTokens } from "./issued-tokens";
 import type { AppPermissions, GitHubAccount, GitHubApp } from "../github/app";
@@ -358,6 +359,7 @@ export async function launchGitHubToken(
 		token: minted.token,
 		expiresAt: minted.expiresAt,
 		machineId: machine.id,
+		tokenHash: machine.tokenHash,
 		...(run ? { run: request.run! } : {}),
 		...(run && request.document ? { document: request.document } : {}),
 		...(!run && request.document ? { planner: request.document } : {}),
@@ -387,7 +389,10 @@ export async function launchGitHubToken(
 				notPlaced();
 			}
 		}
-		await deps.machines.current(machine.id);
+		// Nor does one whose machine's token was replaced meanwhile: the token it asked with is gone.
+		if (!sameToken(await deps.machines.current(machine.id), machine.tokenHash)) {
+			throw new MachineError("machine-revoked");
+		}
 		(deps.log ?? console.info)(
 			`chopin: GitHub App token (${request.purpose}${run ? ` ${run.kind}` : ""}) for machine `
 				+ `${machine.id} in ${repository}`
