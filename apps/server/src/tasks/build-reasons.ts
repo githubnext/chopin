@@ -19,6 +19,16 @@ export const MACHINE_LOST = chopinWords(
 export const NO_CAPABLE = chopinWords(
 	"No pool machine has what this document needs now. Change what it needs, or ask an operator for a machine that has it.",
 );
+/**
+ * A build its machine claimed but had no room to start, as its connector said (`ROOM_REFUSAL`),
+ * in Chopin's words: what the machine runs, which may be someone else's, is never repeated.
+ */
+export const NO_ROOM = chopinWords(
+	"Not run: its machine had no room for its agent in time. Build again once it has room.",
+);
+/** The connector's words for a launch its machine's pool had no room for in time. */
+export const ROOM_REFUSAL =
+	/^Not run: for [1-9]\d{0,4} minutes? this machine had no room for another agent's microVM: /;
 /** A queued build whose document was archived before it started. */
 export const ARCHIVED = chopinWords("The document was archived before this build started.");
 /** A queued build on a teammate's shared machine that stopped taking it. */
@@ -43,6 +53,7 @@ export const BUILD_REASONS: readonly RegExp[] = [
 		MACHINE_GONE,
 		MACHINE_LOST,
 		NO_CAPABLE,
+		NO_ROOM,
 		ARCHIVED,
 		WITHDRAWN,
 		STOPPED_IN_CHOPIN,

@@ -91,6 +91,8 @@ type Options = {
 		waiting(build: BuildRequest, documentId: string): Promise<void>;
 		running(build: BuildRequest, documentId: string): Promise<void>;
 		handBack(build: BuildRequest, documentId: string): Promise<ClassifiedReason | undefined>;
+		endCopy(build: BuildRequest, documentId: string): Promise<boolean>;
+		requeue(buildId: string): void;
 		position(id: string): number | undefined;
 	};
 };

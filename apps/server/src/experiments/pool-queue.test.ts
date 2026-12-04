@@ -116,6 +116,21 @@ describe("PoolQueue", () => {
 		expect(queue.admit("a")?.id).toBe("ann-1");
 	});
 
+	test("an item admitted that no longer waits gives its person's turn back", () => {
+		let { queue } = pool({ a: { runs: 1, planners: 0 } });
+		queue.enqueue(run("bob", 1));
+		expect(queue.admit("a")?.id).toBe("bob-1");
+		queue.release("bob-1");
+		// Ann's turn came, but hers had ended meanwhile: she keeps her turn, ahead of Bob, served.
+		queue.enqueue(run("ann", 2));
+		expect(queue.admit("a")?.id).toBe("ann-2");
+		queue.unadmit("ann-2");
+		queue.enqueue(run("bob", 3));
+		queue.enqueue(run("ann", 4));
+		expect(queue.position("ann-4")).toBe(1);
+		expect(queue.admit("a")?.id).toBe("ann-4");
+	});
+
 	test("an idle Planner gives its room only to what admission would take next there", () => {
 		let { queue } = pool({ a: { runs: 0, planners: 1 }, b: { runs: 0, planners: 1 } }, {
 			planners: 1,

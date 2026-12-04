@@ -423,6 +423,11 @@ export const PLANNER_IDLE_MS = 30 * 60_000;
  */
 export const POOL_PLANNER_YIELD_MS = 5 * 60_000;
 /**
+ * How long after a start a pool machine that held a Planner has to connect again to keep it,
+ * before its copy there is ended and the Planner may start on another.
+ */
+export const POOL_RECOVERY_MS = 2 * 60_000;
+/**
  * How long a check that a shared machine's owner can push to a document's repository holds: a
  * pass for this long, a refusal for a minute, before Default machine asks GitHub again.
  */
@@ -711,7 +716,13 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * agent's memory and the reserve beside it within the machine's memory limit. The connector's
 	 * own admission still decides last.
 	 */
-	function poolRoom(machineId: string, item: PoolItem, admitted: readonly PoolItem[]) {
+	function poolRoom(machineId: string, item: PoolItem, placed: readonly PoolItem[]) {
+		// A copy the pool took from this machine but couldn't end yet still holds its room there.
+		let admitted = [
+			...placed,
+			...[...poolCopies.values()].filter(value => value.machineId === machineId)
+				.map(value => value.item),
+		];
 		let applied = connections.newest(machineId)?.about?.resources?.applied;
 		let held = (applied as HeldResources | undefined)?.held;
 		let runs = admitted.filter(value => value.kind === "run");
@@ -1322,8 +1333,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (machineId && poolRunsPlanner(machineId, channel)) return machineId;
 		let admitted = machineId && poolQueue.admittedTo(machineId).find(value => value.id === id);
 		if (machineId && admitted) movePoolPlanner(admitted, machineId);
-		// Nor while the copy a machine it left holds isn't ended.
-		if (poolCopies.has(id)) return undefined;
+		// Nor while the copy a machine it left holds isn't ended, or while a machine that held it
+		// before a start may still come back (`recoverPool`, which nothing is admitted before).
+		if (poolCopies.has(id) || poolUnclaimed.has(id)) return undefined;
+		if (!poolRecovery) void recoverPool().catch(() => {});
 		// It waits even while no pool machine is connected, so the pool's demand shows it.
 		if (!poolPaired && !connections.pooled().length) return undefined;
 		// It waits for whoever places it now, at the place it had.
@@ -2116,7 +2129,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 						admitted = true;
 						// Busy now: however soon it ends, its idle time counts from then.
 						poolIdleSince.delete(connection.machineId);
-					} else poolQueue.release(item.id);
+					} else poolQueue.unadmit(item.id);
 				}
 			};
 			await admitAll();
@@ -2143,6 +2156,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		// Only for what admission would take next here: never for someone their cap holds back.
 		let yielded = poolQueue.yieldFor(machineId, idle);
 		if (!yielded) return false;
+		// Idle still: a turn or a question that started since it was last seen idle keeps it.
+		let attached = options.attachments?.();
+		if (attached?.busy(yielded.documentId) || attached?.waiting(yielded.documentId)) {
+			poolIdle.delete(yielded.id);
+			return false;
+		}
 		await stopPlanners(
 			machineId,
 			label =>
@@ -2195,6 +2214,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * person's cap or its machine's room.
 	 */
 	async function settlePool() {
+		// What a machine ran before this process started is known, and kept or ended, first.
+		await claimPool();
 		// What ends on a machine counts as its last work: it has been idle since then.
 		let release = (item: PoolItem) => {
 			let machineId = poolQueue.machineOf(item.id);
@@ -2260,6 +2281,78 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * again before each admission.
 	 */
 	let poolCopies = new Map<string, { machineId: string; item: PoolItem; lost: boolean }>();
+	/**
+	 * Planners a pool machine held before this process started, by pool item, whose machine hasn't
+	 * connected since to keep them: each is admitted nowhere meanwhile. Once its machine connects,
+	 * it is adopted there, where it runs; past POOL_RECOVERY_MS its copy there is ended
+	 * (`poolCopies`) before it waits in line again, so no other machine starts it while that copy
+	 * holds live credentials. Found once, from the Planner credentials and holds storage keeps.
+	 */
+	let poolUnclaimed = new Map<string, { machineId: string; item: PoolItem; until: number }>();
+	let poolRecovery: Promise<void> | undefined;
+	function recoverPool() {
+		poolRecovery ??= (async () => {
+			let now = auth.clock();
+			let pool = new Set((await auth.storage.machines.pool()).map(machine => machine.id));
+			if (!pool.size) return;
+			let found = (await auth.storage.plannerCredentials.live(now))
+				.filter(value => pool.has(value.machineId) && value.requester !== undefined)
+				.map(value => ({
+					machineId: value.machineId,
+					documentId: value.channelId,
+					requester: value.requester!,
+				}));
+			for (let machineId of pool) {
+				for (let documentId of options.attachments?.()?.parkedForMachine(machineId) ?? []) {
+					let holder = options.attachments?.()?.holding(documentId);
+					if (holder) found.push({ machineId, documentId, requester: holder.userId });
+				}
+			}
+			for (let { machineId, documentId, requester } of found) {
+				let id = plannerItem(documentId);
+				if (poolUnclaimed.has(id) || poolCopies.has(id)) continue;
+				let channel = await auth.storage.channels.get(documentId);
+				if (!channel) continue;
+				// Asked for again before this was read: it waits for its old copy first.
+				poolQueue.cancel(id);
+				poolUnclaimed.set(id, {
+					machineId,
+					item: {
+						id,
+						kind: "planner",
+						userId: requester,
+						documentId,
+						repositoryId: channel.repositoryId,
+						at: now.getTime(),
+						needs: needsOnPool(channel.needs),
+					},
+					until: now.getTime() + POOL_RECOVERY_MS,
+				});
+			}
+		})().catch(error => {
+			poolRecovery = undefined;
+			throw error;
+		});
+		return poolRecovery;
+	}
+	/**
+	 * The Planners found at start (`poolUnclaimed`): adopted where their machine is connected again,
+	 * or, past their time, sent to have their copy there ended before they wait in line again.
+	 */
+	async function claimPool() {
+		await recoverPool();
+		let now = auth.clock().getTime();
+		for (let [id, { machineId, item, until }] of poolUnclaimed) {
+			if (connections.machine(machineId).some(isPool)) {
+				poolUnclaimed.delete(id);
+				poolQueue.adopt(item, machineId);
+				defaults.set(item.documentId, machineId);
+			} else if (now >= until) {
+				poolUnclaimed.delete(id);
+				poolCopies.set(id, { machineId, item, lost: true });
+			}
+		}
+	}
 	/**
 	 * End the copy a launch the pool took from a machine left there, should it run on unheard, so it
 	 * holds only dead credentials before it may start anywhere again (G5). True once it is ended;
@@ -4032,8 +4125,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	route("POST", "/api/pool/machines/:id/drain", async (request, params) => {
 		await poolManager(request);
-		if (!await auth.storage.machines.drain(params.id, auth.clock())) fail("not-found");
-		await connections.admitting(params.id, async () => connections.drain(params.id, true));
+		let found = await connections.admitting(params.id, async () => {
+			if (!await auth.storage.machines.drain(params.id, auth.clock())) return false;
+			connections.drain(params.id, true);
+			return true;
+		});
+		if (!found) fail("not-found");
 		await poolDrained(params.id);
 		connections.wakePool();
 		return new Response(null, { status: 204 });
@@ -5787,6 +5884,23 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				poolQueue.renew(documentId, item.needs);
 				connections.wakePool();
 				return undefined;
+			},
+			async endCopy(build: BuildRequest, documentId: string) {
+				if (!build.machineId) return false;
+				try {
+					await endLaunchCopy(build.machineId, { kind: "run", id: build.id, documentId });
+					return true;
+				} catch (error) {
+					console.error(
+						"chopin: could not end the copy of a build its machine had no room for -",
+						error,
+					);
+					return false;
+				}
+			},
+			requeue(buildId: string) {
+				poolQueue.requeue(buildId);
+				connections.wakePool();
 			},
 			/** Where a waiting pool launch stands in the pool's line, from 1. */
 			position: (id: string) => poolQueue.position(id),

@@ -91,6 +91,16 @@ export class PoolQueue {
 		this.cancel(id);
 	}
 
+	/**
+	 * An item admitted that turned out not to wait any more, before it started: it leaves, and the
+	 * turn admitting it gave its person is given back.
+	 */
+	unadmit(id: string) {
+		let admitted = this.#admitted.get(id);
+		if (admitted?.turn) this.#turns[admitted.item.kind].undo(admitted.item.userId, admitted.turn);
+		this.cancel(id);
+	}
+
 	/** Where a waiting item stands among the items of its kind, from 1; none once admitted. */
 	position(id: string): number | undefined {
 		let item = this.#waiting.find(value => value.id === id);

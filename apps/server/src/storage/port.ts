@@ -708,6 +708,8 @@ export interface PlannerCredentialStore {
 	find(digest: Uint8Array, now: Date): Promise<PlannerCredential | undefined>;
 	/** One machine's credentials for one document that have not expired at `now`. */
 	forDocument(machineId: string, channelId: string, now: Date): Promise<PlannerCredential[]>;
+	/** Every credential that has not expired at `now`, as a starting server finds them. */
+	live(now: Date): Promise<PlannerCredential[]>;
 	delete(digest: Uint8Array): Promise<boolean>;
 	/** One machine's credentials, for one document or for every document; returns how many. */
 	deleteForMachine(machineId: string, channelId?: string): Promise<number>;

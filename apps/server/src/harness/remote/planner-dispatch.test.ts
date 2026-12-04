@@ -26,6 +26,7 @@ import {
 	PLANNER_IDLE_MS,
 	PLANNER_PATIENCE_MS,
 	POOL_PLANNER_YIELD_MS,
+	POOL_RECOVERY_MS,
 	registerExperimentRoutes,
 	unavailableMessage,
 } from "../../experiments/routes";
@@ -3002,6 +3003,42 @@ describe("the pool", () => {
 		expect(server.attachments.holder(channel.id)).toBe("rival");
 	});
 
+	it("after a restart, starts a pool machine's Planner nowhere else until that machine keeps it or its copy has ended", async () => {
+		let { first, second, visit, channel, url, restart, skew, storage } = await pooled();
+		await visit();
+		expect(await first.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
+		// Its backend holds a live credential there.
+		await first.credential();
+		// The server starts again; the other pool machine connects first.
+		await restart();
+		await second.reconnect();
+		await visit();
+		expect(await second.poll([], 50)).toEqual({ waiting: true });
+		// The machine that ran it comes back: it keeps it.
+		await first.reconnect();
+		expect(await first.poll([], 300)).toEqual({
+			kind: "planners",
+			planners: [{ id: channel.id, url }],
+		});
+		expect(await second.poll([], 50)).toEqual({ waiting: true });
+		// Again, and this time it never comes back: once its time is up, its copy there is ended (its
+		// credential goes) and only then the other machine starts it.
+		await restart();
+		await second.reconnect();
+		await visit();
+		expect(await second.poll([], 50)).toEqual({ waiting: true });
+		skew.ms += POOL_RECOVERY_MS + 1_000;
+		expect(await second.poll([], 300)).toMatchObject({ planners: [{ id: channel.id, url }] });
+		expect(
+			await storage.plannerCredentials.forDocument(
+				first.id,
+				channel.id,
+				new Date(Date.now() + skew.ms),
+			),
+		)
+			.toEqual([]);
+	});
+
 	it("puts a Planner in the pool's line while no pool machine is connected, so its demand shows", async () => {
 		let { first, second, visit, channel, runtime } = await pooled();
 		await first.disconnect();
@@ -3077,6 +3114,60 @@ describe("the pool", () => {
 		// Once it can be, the one that waited takes its room.
 		reachable = true;
 		expect(await pool.poll([channel.id], 300)).toMatchObject({ planners: [{ id: notes.id, url }] });
+	});
+
+	it("counts the room of a Planner that moved off a pool machine until its copy there has ended", async () => {
+		let reachable = false;
+		let { machine, visit, channel, storage, url, runtime } = await dispatchServer({
+			app: teamApp().app,
+			operators: ["member"],
+			repositoryStores: {
+				withdrawn: async () => {
+					if (!reachable) throw new Error("the database server is out of reach");
+				},
+				endSlot: async () => {},
+			},
+		});
+		let sized = {
+			[CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64",
+			...resourcesHeaders({
+				host: { processors: 16, memoryMib: 32_768, multiVcpu: true },
+				applied: {
+					cpus: 8,
+					memoryMib: 20_480,
+					capped: true,
+					agentProcessors: 4,
+					agentMemoryMib: 16_384,
+				},
+			}),
+		};
+		// Room for one Planner.
+		let pool = await machine("operator", "U_operator", "pool-1", {
+			bare: true,
+			pool: true,
+			headers: sized,
+		});
+		await visit();
+		expect(await pool.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
+		// Its document now needs what this machine lacks: it moves off, but its copy there can't be
+		// ended yet, so its room there stays taken.
+		await storage.channels.setNeeds({ id: channel.id, needs: ["tool:verus"] });
+		let notes = await storage.channels.create({
+			id: crypto.randomUUID(),
+			repositoryId: channel.repositoryId,
+			repositoryOwner: channel.repositoryOwner,
+			repositoryName: channel.repositoryName,
+			title: "Notes document",
+			createdBy: "U_member",
+			now: new Date(),
+		});
+		await visit(notes.id);
+		let asked = await pool.poll([channel.id], 50);
+		expect(JSON.stringify(asked)).not.toContain(notes.id);
+		expect((await runtime.plannerStarting(notes.id))?.waiting).toBe(1);
+		// Once its copy has ended, the room is free.
+		reachable = true;
+		expect(await pool.poll([], 300)).toMatchObject({ planners: [{ id: notes.id, url }] });
 	});
 
 	it("moves an idle Planner off a pool machine that drains, so that machine retires", async () => {
