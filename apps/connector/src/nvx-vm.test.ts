@@ -31,7 +31,14 @@ import { artifactsAt, UNSUPPORTED_LEAD } from "./nvx";
 import { AgentStore } from "./machine-store";
 import { machineRecipes, openMachineSandbox } from "./machine-sandbox";
 import { createOutput } from "./output";
-import { cgroupCap, hostSize, type NoCap, type PoolCap, resourcePool } from "./resources";
+import {
+	cgroupCap,
+	hostSize,
+	type NoCap,
+	type PoolCap,
+	resourcePool,
+	systemdDelegates,
+} from "./resources";
 import { plannerEnvironment, servePlanners } from "./planner";
 import { plannerSpares } from "./planner-spare";
 import { type LaunchGate, launchGate } from "./launch-gate";
@@ -101,7 +108,15 @@ function ownUnit() {
 	return own.split("/").filter(Boolean).toReversed().find(name => name !== "connector");
 }
 let unit = usable ? ownUnit() : undefined;
-let cap: PoolCap | NoCap = unit ? cgroupCap({ service: true, unit }) : { reason: "not-service" };
+/** The user manager the test preload hides, which says whether this unit is delegated. */
+let manager = JSON.parse(process.env.CHOPIN_TEST_USER_MANAGER ?? "{}") as NodeJS.ProcessEnv;
+let cap: PoolCap | NoCap = unit
+	? cgroupCap({
+		service: true,
+		unit,
+		delegated: name => systemdDelegates(name, { ...process.env, ...manager }),
+	})
+	: { reason: "not-service" };
 let pool = resourcePool({ host: hostSize(), ...!("reason" in cap) ? { cap } : {} });
 let chopin: ReturnType<typeof Bun.serve>;
 let other: ReturnType<typeof Bun.serve>;
