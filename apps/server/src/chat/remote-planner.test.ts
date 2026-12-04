@@ -193,8 +193,8 @@ test("with no attached Planner, @chopin and invoke_planner are refused with how 
 		saves++;
 		await persist(chat);
 	};
-	let message = "Connect a machine to get a reply. Connect an agent client to "
-		+ `${room.url} over the agent connection from a session in a checkout of octo-org/score.`;
+	let message = "This session has no agent client yet, so this message wasn't sent. Connect an "
+		+ `agent client to ${room.url} over the agent connection, from a checkout of octo-org/score.`;
 
 	expect(await room.send("@chopin draft the plan")).toMatchObject({
 		kind: "session:error",
@@ -317,8 +317,8 @@ test("once the attached Planner's owner sign-in expires, @chopin is refused with
 	expect(await room.send("@chopin draft the plan")).toMatchObject({
 		kind: "session:error",
 		code: "planner-not-attached",
-		message: "Connect a machine to get a reply. Connect an agent client to "
-			+ `${room.url} over the agent connection from a session in a checkout of octo-org/score.`,
+		message: "This session has no agent client yet, so this message wasn't sent. Connect an "
+			+ `agent client to ${room.url} over the agent connection, from a checkout of octo-org/score.`,
 	});
 	expect(context.chat.entries).toEqual([]);
 	expect(context.chat.waiting).toEqual([]);

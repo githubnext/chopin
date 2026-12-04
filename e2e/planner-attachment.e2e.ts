@@ -271,7 +271,7 @@ test("a new comment is sent to Chopin by default only while a Planner is attache
 	let field = card.getByRole("textbox", { name: "Comment" });
 	await field.fill("Can you shorten this?");
 	await card.getByRole("button", { name: "Post comment", exact: true }).click();
-	await expect(card.getByRole("alert")).toContainText("Connect a machine to get a reply.");
+	await expect(card.getByRole("alert")).toContainText("so this message wasn't sent.");
 	await page.keyboard.press("Escape");
 	await expect(card).toHaveCount(0);
 	await expect(page.getByText("Can you shorten this?")).toHaveCount(0);

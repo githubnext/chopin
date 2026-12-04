@@ -72,8 +72,13 @@ import {
 } from "./machine-placement";
 import { plannerPresence, plannerStatus, plannerWithheld } from "./chat/planner-status";
 import { machineFix } from "./machine-fix";
-import { placementState, plannerSessionState, sessionStatus } from "./session-status";
-import { useSettledSessionStatus } from "./use-session-status";
+import {
+	placementState,
+	plannerSessionState,
+	sessionStatus,
+	spokenPlanner,
+} from "./session-status";
+import { useSessionStrip } from "./use-session-status";
 import {
 	ConnectionAnnouncement,
 	NO_TRANSCRIPT,
@@ -166,7 +171,14 @@ import { EvidenceDecisions, ViewDecision } from "./experiments/evidence";
 import { useWorkspaceIds, useWorkspaceLayout, useWorkspaceState, Workspace } from "./workspace";
 import { initialDocumentView, presentWorkspace, workspaceProfile } from "./workspace-model";
 
-import type { ConversationPlan, Plan, Question, Research, Session } from "@chopin/protocol";
+import type {
+	Chat as ChatWire,
+	ConversationPlan,
+	Plan,
+	Question,
+	Research,
+	Session,
+} from "@chopin/protocol";
 import type {
 	DecisionView,
 	DecisionViewState,
@@ -791,7 +803,6 @@ export function RoomWorkspace(
 	// A disconnected Planner is as unable to take a message or draft tasks as a detached one.
 	let plannerDetached = plannerAttachment.wire === wire && !!plannerAttachment.planner
 		&& plannerAttachment.planner.state !== "attached";
-	let plannerDisconnected = plannerDetached && plannerAttachment.planner?.state === "disconnected";
 	// Where the document's work runs, which names the machine in the Planner's status; nobody chooses it.
 	let machinesEnabled = profile.implementation && !!effectiveCanEdit && !metadata.archivedAt;
 	let machinePlacement = useMachinePlacement(room, machinesEnabled);
@@ -827,14 +838,21 @@ export function RoomWorkspace(
 		plannerAttachment.placeholder,
 		plannerWithheldNow,
 	);
-	// Where the document's session runs, as the strip on Chat's composer says it. A placeholder the
-	// room sends after a restart says nothing, as the Planner's own status does.
+	// Where the document's session runs, as the strip on Chat's composer and Build plan say it. A
+	// placeholder the room sends after a restart says nothing, as the Planner's own status does.
 	let roomRunner = runner.wire === wire ? runner.runner : undefined;
-	let sessionShown = useSettledSessionStatus(
-		plannerAttachment.placeholder
+	let wake = useMemo(
+		() => wire ? () => wire.ask<ChatWire.Woke>("chat:wake") : undefined,
+		[wire],
+	);
+	let session = useSessionStrip({
+		state: plannerAttachment.placeholder
 			? { kind: "idle" }
 			: plannerSessionState({ planner: attachment, runner: roomRunner }),
-	);
+		unheld: !!agent && attachment?.state === "none",
+		document: room,
+		...(wake ? { wake } : {}),
+	});
 	// A build's or investigation's session waits on the same runner: where it stands, in the same words.
 	let placement = useMemo(() => {
 		let state = placementState(roomRunner);
@@ -851,8 +869,7 @@ export function RoomWorkspace(
 		enabled: profile.implementation,
 		hasContent: hasPlanContent,
 		planner: agent,
-		plannerDetached,
-		plannerDisconnected,
+		plannerWaits: plannerDetached ? session.reason : undefined,
 		room,
 		userId,
 		wire,
@@ -1523,7 +1540,10 @@ export function RoomWorkspace(
 		// With a pool, a Planner that runs nowhere is one whose runner was released, idle: its next turn
 		// takes another, so there is nothing to tell.
 		planner: profile.chat
-			? plannerForBanner(plannerNote, runner.wire === wire && !!runner.runner)
+			? plannerForBanner(
+				spokenPlanner(plannerNote, session.status),
+				runner.wire === wire && !!runner.runner,
+			)
 			: undefined,
 		// Only the machine's own word on this socket is a return; a status that is withheld or from
 		// another socket is not.
@@ -2205,7 +2225,16 @@ export function RoomWorkspace(
 								// the offline bar at its top, so a second one in hidden Chat would be a second bar.
 								banner={chatShowsBanner ? banner : undefined}
 								machine={{ presence, fix: noteFix }}
-								session={agent ? sessionShown : undefined}
+								session={agent && session.status
+									? {
+										status: session.status,
+										retryDisabled: session.retryDisabled,
+										...(session.retry ? { onRetry: session.retry } : {}),
+										onRefused: session.refused,
+									}
+									: agent
+									? { onRefused: session.refused }
+									: undefined}
 								plannerPlace={plannerPlace}
 								runner={runner.wire === wire && runner.runner
 									? { os: runner.runner.os, onChooseOs: chooseOs }

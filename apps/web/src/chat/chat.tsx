@@ -59,7 +59,6 @@ import type { MachineFix } from "../machine-fix";
 import { silencesFailedSends } from "./connection-phase";
 import { ErrorState } from "./error-state";
 import { SessionStatusView } from "../session-status-view";
-import { stripStatus } from "../session-status";
 import { useNowUntil } from "../now-until";
 import { QuietNote } from "./quiet-note";
 import { navigateTo } from "./navigate";
@@ -182,7 +181,7 @@ import type { ComposerModel } from "./use-model-choice";
 import type { PlannerPlace } from "./model-picker-state";
 import type { Typists } from "./typists";
 import type { RunnerOs } from "./os-chip";
-import type { SessionAsked, SessionStatus } from "../session-status";
+import type { SessionStatus } from "../session-status";
 
 export type ChatProps = {
 	/** The child document open beside this Chat, sent with a Planner message as its focus. */
@@ -263,10 +262,16 @@ export type ChatProps = {
 	 */
 	machine?: { presence?: PlannerPresence; fix?: MachineFix };
 	/**
-	 * Where the document's session runs, when there is something to say: the strip on the composer,
-	 * with Retry for a session that couldn't start, which asks for it again without a message.
+	 * Where the document's session runs: the strip on the composer (`status`, when there is something
+	 * to say), with Retry for a session that couldn't start, which asks for it again without a
+	 * message, and `onRefused`, told of a message refused because no machine holds the Planner.
 	 */
-	session?: SessionStatus;
+	session?: {
+		status?: SessionStatus;
+		retryDisabled?: boolean;
+		onRetry?: () => void;
+		onRefused: () => void;
+	};
 	/**
 	 * Where the document's Planner is, as the room last said, whether or not the machine is named
 	 * yet: `starting` while the machine starts it (and has not said it can't), `attached` once it is
@@ -543,17 +548,8 @@ export function Chat(
 	let [sendError, setSendError] = useState<SendFailure & { code?: string }>();
 	// chopin's ephemeral row: a message to it it could not take, said to this person alone.
 	let [note, setNote] = useState<{ text: string; code: string; ts: number }>();
-	// What asking for the session last answered, while no machine holds its Planner: a Retry's
-	// `chat:wake`, or a message refused because no machine will start it.
-	let [asked, setAsked] = useState<SessionAsked>();
-	useEffect(() => setAsked(undefined), [room]);
-	useEffect(() => {
-		if (plannerPlace !== "none") setAsked(undefined);
-	}, [plannerPlace]);
 	let noteRefusal = (failure: SendFailure & { code?: string }) => {
-		if (failure.code === "planner-not-attached" && plannerPlace === "none") {
-			setAsked({ asked: false, why: "no-machine" });
-		}
+		if (failure.code === "planner-not-attached" && plannerPlace === "none") session?.onRefused();
 		if (!refusedByChopin(failure.code)) return;
 		setNote({ text: failure.text, code: failure.code, ts: Math.floor(Date.now() / 1000) });
 	};
@@ -643,16 +639,7 @@ export function Chat(
 		}
 		: undefined;
 	let retrying = !!failed && retried?.entry === failed.entry && retried.refusal === undefined;
-	// Retry on a session that couldn't start asks for it again (`chat:wake`), sending nothing; the
-	// room's next word of it takes the strip's place, and the button waits for it.
-	let strip = stripStatus(session, plannerPlace === "none", asked);
-	let [waking, setWaking] = useState<SessionStatus>();
-	let wakeSession = wire
-		? () => {
-			setWaking(strip);
-			wire.ask<Wire.Woke>("chat:wake").then(setAsked, () => setWaking(undefined));
-		}
-		: undefined;
+	let strip = session?.status;
 	let failedView = failed
 		&& refusedRetryView(failed, retried?.entry === failed.entry ? retried.refusal : undefined);
 	// Only a banner that says why a send could not go gives a refused message's line its quiet;
@@ -1580,8 +1567,8 @@ export function Chat(
 			<SessionStatusView
 				density="strip"
 				id={bannerId}
-				onRetry={wakeSession}
-				retryDisabled={!composerReady || waking === strip}
+				onRetry={session?.onRetry}
+				retryDisabled={!composerReady || session?.retryDisabled}
 				status={strip}
 			/>
 		)

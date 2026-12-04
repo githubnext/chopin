@@ -1,4 +1,5 @@
 import type { Chat as Wire, Session } from "@chopin/protocol";
+import type { PlannerStatus } from "./chat/planner-status";
 
 /**
  * Where a session runs, as a person sees it: one closed union of every state a person can see of
@@ -21,7 +22,7 @@ export type SessionState =
 	| { kind: "waiting"; position: number }
 	| { kind: "no-machine"; os: Os }
 	| { kind: "no-machine-of-size"; os: Os }
-	| { kind: "failed-after-retries" }
+	| { kind: "failed-after-retries"; why?: string }
 	| { kind: "breaker-open" }
 	| { kind: "reconnecting" }
 	| { kind: "no-capable"; missing: string }
@@ -92,7 +93,7 @@ export function sessionStatus(state: SessionState): SessionStatus | undefined {
 				tone: "neutral",
 				glyph: "resumed",
 				text: "Starting on another machine",
-				next: "Its last machine stopped. The messages are kept.",
+				next: "Its last machine stopped. Its conversation is kept.",
 				passing: true,
 			};
 		case "machine-coming":
@@ -129,7 +130,9 @@ export function sessionStatus(state: SessionState): SessionStatus | undefined {
 				tone: "danger",
 				glyph: "warning",
 				text: "This session couldn't start",
-				next: "It didn't start on 2 machines in a row.",
+				next: state.why
+					? `It didn't start on 2 machines in a row. ${sentence(state.why)}`
+					: "It didn't start on 2 machines in a row.",
 				action: "retry",
 			};
 		case "breaker-open":
@@ -145,7 +148,7 @@ export function sessionStatus(state: SessionState): SessionStatus | undefined {
 				tone: "neutral",
 				glyph: "connecting",
 				text: "Reconnecting to its machine",
-				next: "Send your message again in a moment.",
+				next: "It takes messages again once it reconnects.",
 			};
 		case "no-capable":
 			return {
@@ -192,34 +195,74 @@ export function askedState(answer: SessionAsked): SessionState {
 }
 
 /**
- * The status the strip on Chat's composer draws: the room's word of the session, or, while the room
- * says nothing and no machine holds its Planner (`unheld`), what asking for it last answered.
+ * Where the session stands as the strip on Chat's composer and Build plan say it: the room's word
+ * of it, or, while the room says nothing and no machine holds its Planner (`unheld`), what asking
+ * for it last answered.
  */
-export function stripStatus(
-	room: SessionStatus | undefined,
+export function shownState(
+	room: SessionState,
 	unheld: boolean,
 	asked?: SessionAsked,
-): SessionStatus | undefined {
-	if (room) return room;
-	return unheld && asked ? sessionStatus(askedState(asked)) : undefined;
+): SessionState {
+	if (sessionStatus(room) || !unheld || !asked) return room;
+	return askedState(asked);
+}
+
+/** Why work that needs the session waits while it isn't running, where the strip says nothing. */
+export const SESSION_NOT_RUNNING = "This session isn't running yet";
+
+/**
+ * Why Build plan waits for the session: the strip's own fact for where it stands, so the two never
+ * disagree, or, where the strip says nothing, that it isn't running. Nothing while it runs.
+ */
+export function sessionReason(state: SessionState): string | undefined {
+	if (state.kind === "running") return undefined;
+	if (state.kind === "away") return "This session's machine is offline";
+	return sessionStatus(state)?.text ?? SESSION_NOT_RUNNING;
+}
+
+/**
+ * The Planner's status as the page's one polite live region speaks it: while it starts, or can't, in
+ * the words the strip draws for it (`drawn`), so a screen reader hears what is drawn, once; its
+ * other states in their own words.
+ */
+export function spokenPlanner(
+	status: PlannerStatus | undefined,
+	drawn: SessionStatus | undefined,
+): PlannerStatus | undefined {
+	if (!status || !drawn) return status;
+	if (status.kind === "starting") return { ...status, text: drawn.text };
+	if (status.kind === "cant-start") return { ...status, title: drawn.text };
+	return status;
+}
+
+/** `text` as a sentence: its first letter raised, and a full stop where it has none. */
+function sentence(text: string): string {
+	let raised = text.charAt(0).toUpperCase() + text.slice(1);
+	return /[.!?]$/.test(raised) ? raised : `${raised}.`;
+}
+
+/**
+ * Why a stalled session last didn't start, where the server said: the clause after the colon in
+ * its reason (`It didn't start on 2 … in a row: <why>`).
+ */
+function stalledWhy(reason: string | undefined): string | undefined {
+	let why = reason?.match(/ in a row: (.+)$/)?.[1];
+	return why || undefined;
 }
 
 function lowerFirst(text: string): string {
 	return text.charAt(0).toLowerCase() + text.slice(1);
 }
 
+/** Why a Planner is placed again, which the reason-codes change adds to `starting`. */
 type Again = "start-moved" | "start-failed" | "machine-lost";
+/** Why a runner waits, with the reasons the reason-codes change adds to `Session.Runner`. */
 type RunnerReason = "no-machine-for-os" | "no-machine-of-size" | "pool-start-paused";
-type FailureCode = "start-stalled" | "pool-start-paused";
 
 /** What the room says of the document's Planner and its runner, as the session's state is read from. */
 export type SessionFacts = {
-	planner?:
-		| (Session.PlannerAttachment & {
-			again?: Again;
-			failure?: Session.PlannerStartFailure & { code?: FailureCode | string };
-		})
-		| undefined;
+	planner?: (Session.PlannerAttachment & { again?: Again }) | undefined;
 	runner?:
 		| (Pick<Session.Runner, "os" | "phase" | "position"> & { reason?: RunnerReason })
 		| undefined;
@@ -236,15 +279,26 @@ export function plannerSessionState({ planner, runner }: SessionFacts): SessionS
 	if (planner.state === "disconnected") return { kind: "away" };
 	if (planner.state === "held") return { kind: "reconnecting" };
 	let code = planner.failure?.code;
+	// A stalled session waits for someone to ask for it, whatever the pool's starts do meanwhile.
+	if (code === "start-stalled") {
+		let why = stalledWhy(planner.failure?.reason);
+		return why ? { kind: "failed-after-retries", why } : { kind: "failed-after-retries" };
+	}
 	if (code === "pool-start-paused" || runner?.reason === "pool-start-paused") {
 		return { kind: "breaker-open" };
 	}
-	if (code === "start-stalled") return { kind: "failed-after-retries" };
 	let placing = placementState(runner);
-	if (placing) return placing;
-	if (planner.waiting !== undefined) return { kind: "waiting", position: planner.waiting };
+	// Nothing of its kind to run on is what needs someone; otherwise a move says why it starts again.
+	if (
+		placing && placing.kind !== "waiting" && placing.kind !== "starting"
+		&& placing.kind !== "machine-coming"
+	) {
+		return placing;
+	}
 	if (planner.again === "machine-lost") return { kind: "resumed" };
 	if (planner.again) return { kind: "moved", why: planner.again };
+	if (placing) return placing;
+	if (planner.waiting !== undefined) return { kind: "waiting", position: planner.waiting };
 	return planner.failure
 		? { kind: "starting", stopped: planner.failure.reason }
 		: { kind: "starting" };

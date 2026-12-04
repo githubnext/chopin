@@ -49,14 +49,14 @@ test("the Planner's machine is never in the slot: whatever its state, a refused 
 	}
 });
 
-test("the session's state is the banner only when nothing else is: it yields to a refused send, a failed reply and the offline bar", () => {
+test("the session's state is the banner only when nothing else is: it yields to a refused send, a failed reply and the offline bar, and quiets no other notice", () => {
 	expect(bannerSlot(online, false, false, true, true)).toEqual({
 		lead: "session",
-		quietsNotices: true,
+		quietsNotices: false,
 	});
 	expect(bannerSlot(undefined, false, false, true, true)).toEqual({
 		lead: "session",
-		quietsNotices: true,
+		quietsNotices: false,
 	});
 	expect(bannerSlot(online, true, false, true, true)).toEqual({
 		lead: "send",

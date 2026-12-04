@@ -843,8 +843,13 @@ describe("a Planner backend that keeps failing to start", () => {
 			startingMessage({ attempts: 3, reason: "exit 127", at, code: "pool-start-paused" }),
 		];
 		for (let message of messages) expect(internal.test(message), message).toBe(false);
-		expect(notAttachedMessage("u", "r", true)).toStartWith("Connect a machine to get a reply.");
-		expect(notAttachedMessage("u", "r")).toStartWith("Connect a machine to get a reply.");
+		// Nobody is asked to connect a machine: the pool's people are told who adds one.
+		expect(notAttachedMessage("u", "r", true)).toBe(
+			"No machine for this session yet, so this message wasn't sent. Ask whoever runs this Chopin server to add runners.",
+		);
+		expect(notAttachedMessage("u", "r")).toStartWith(
+			"This session has no agent client yet, so this message wasn't sent.",
+		);
 		// A refused message is not kept, so what it is told says it was not sent and what to do. The
 		// machine is the pool's, never named as someone's.
 		expect(disconnectedMessage()).toBe(

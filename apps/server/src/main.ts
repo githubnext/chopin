@@ -1515,10 +1515,10 @@ async function closeRoom(room: Rooms.Room, force = false): Promise<void> {
 
 /**
  * What a Planner request is told while the document's runner closes (its life is up, or its OS
- * changed): its Planner takes no new turn there, and the next starts on a fresh pool machine.
+ * changed): its Planner takes no new turn there, and the next starts on another pool machine.
  */
 const RUNNER_MOVING =
-	"Still connecting to a fresh pool machine, so this message wasn't sent. Send it again in a moment.";
+	"This session is moving to another machine, so this message wasn't sent. Send it again in a moment.";
 
 /** What a turn is told where Chopin couldn't record its start with its pool runner. */
 const TURN_UNRECORDED =

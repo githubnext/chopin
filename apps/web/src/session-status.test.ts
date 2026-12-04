@@ -5,8 +5,10 @@ import {
 	ordinal,
 	placementState,
 	plannerSessionState,
+	SESSION_NOT_RUNNING,
+	sessionReason,
 	sessionStatus,
-	stripStatus,
+	shownState,
 } from "./session-status";
 
 import type { Chat as Wire } from "@chopin/protocol";
@@ -188,8 +190,29 @@ test("a Planner's state is read from the room's word of it and of its runner", (
 	});
 });
 
+test("a session placed again says why while it waits for its next machine, unless none of its kind is left", () => {
+	let waiting = { os: "linux", phase: "waiting", position: 2 } as const;
+	expect(plannerSessionState({ planner: { ...POOL, again: "start-moved" }, runner: waiting }))
+		.toEqual({ kind: "moved", why: "start-moved" });
+	expect(
+		plannerSessionState({
+			planner: { ...POOL, again: "machine-lost", waiting: 2 },
+			runner: { os: "linux", phase: "starting" },
+		}),
+	).toEqual({ kind: "resumed" });
+	expect(
+		plannerSessionState({
+			planner: { ...POOL, again: "start-moved" },
+			runner: { ...waiting, reason: "no-machine-for-os" },
+		}),
+	).toEqual({ kind: "no-machine", os: "linux" });
+});
+
 test("a stalled start or paused starts outrank where placement stands", () => {
-	let stalled = { ...POOL, failure: { attempts: 2, reason: "x", at: AT, code: "start-stalled" } };
+	let stalled = {
+		...POOL,
+		failure: { attempts: 2, reason: "x", at: AT, code: "start-stalled" as const },
+	};
 	expect(
 		plannerSessionState({
 			planner: stalled,
@@ -197,11 +220,38 @@ test("a stalled start or paused starts outrank where placement stands", () => {
 		}),
 	)
 		.toEqual({ kind: "failed-after-retries" });
+	let said = {
+		...stalled,
+		failure: {
+			...stalled.failure,
+			reason:
+				"It didn't start on 2 pool machines in a row: its AI provider refused the sign-in or key it was given",
+		},
+	};
+	expect(plannerSessionState({ planner: said })).toEqual({
+		kind: "failed-after-retries",
+		why: "its AI provider refused the sign-in or key it was given",
+	});
+	expect(
+		sessionStatus({
+			kind: "failed-after-retries",
+			why: "its AI provider refused the sign-in or key it was given",
+		})?.next,
+	).toBe(
+		"It didn't start on 2 machines in a row. Its AI provider refused the sign-in or key it was given.",
+	);
 	let paused = {
 		...POOL,
-		failure: { attempts: 3, reason: "x", at: AT, code: "pool-start-paused" },
+		failure: { attempts: 3, reason: "x", at: AT, code: "pool-start-paused" as const },
 	};
 	expect(plannerSessionState({ planner: paused })).toEqual({ kind: "breaker-open" });
+	// A stalled session waits for someone to ask, even while new starts are paused.
+	expect(
+		plannerSessionState({
+			planner: stalled,
+			runner: { os: "linux", phase: "waiting", reason: "pool-start-paused" },
+		}),
+	).toEqual({ kind: "failed-after-retries" });
 	expect(
 		plannerSessionState({
 			planner: POOL,
@@ -269,13 +319,21 @@ test("a session no machine will start says so, and who can add one", () => {
 	});
 });
 
-test("the strip draws the room's word, and what asking answered only while the room says nothing and no machine holds the session", () => {
-	let waiting = sessionStatus({ kind: "waiting", position: 2 });
+test("the strip and Build plan draw the room's word, and what asking answered only while the room says nothing and no machine holds the session", () => {
+	let waiting = { kind: "waiting", position: 2 } as const;
 	let noMachine = { asked: false, why: "no-machine" } as const;
-	expect(stripStatus(waiting, true, noMachine)).toBe(waiting);
-	expect(stripStatus(undefined, true, noMachine)).toMatchObject({
-		text: "No machine for this session yet",
-	});
-	expect(stripStatus(undefined, false, noMachine)).toBeUndefined();
-	expect(stripStatus(undefined, true)).toBeUndefined();
+	expect(shownState(waiting, true, noMachine)).toBe(waiting);
+	expect(shownState({ kind: "idle" }, true, noMachine)).toEqual({ kind: "unplaced" });
+	expect(shownState({ kind: "idle" }, false, noMachine)).toEqual({ kind: "idle" });
+	expect(shownState({ kind: "idle" }, true)).toEqual({ kind: "idle" });
+});
+
+test("Build plan waits in the strip's own words, and says the session isn't running where the strip says nothing", () => {
+	for (let state of Object.values(EVERY)) {
+		let status = sessionStatus(state);
+		if (status) expect(sessionReason(state), state.kind).toBe(status.text);
+	}
+	expect(sessionReason({ kind: "running" })).toBeUndefined();
+	expect(sessionReason({ kind: "idle" })).toBe(SESSION_NOT_RUNNING);
+	expect(sessionReason({ kind: "away" })).toBe("This session's machine is offline");
 });

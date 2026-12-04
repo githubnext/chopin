@@ -382,8 +382,12 @@ export function connectionSpeech(
 			said: `${view.text} ${view.caught}`.trim(),
 		};
 	}
+	// The Planner's state is news when its words change, not its numbers: a place in line moving up,
+	// or a time it is kept until, is said once, with the state.
 	let key = view.layer === "planner"
-		? `${view.phase}:${view.layer}:${view.plannerKind}:${view.plannerMove ?? 0}`
+		? `${view.phase}:${view.layer}:${view.plannerKind}:${
+			view.text.replace(/\d+(?:st|nd|rd|th)?/g, "#")
+		}:${view.plannerMove ?? 0}`
 		: `${view.phase}:${view.layer}`;
 	if (view.layer !== "planner") {
 		return key === previous.key ? undefined : { spoken: { ...previous, key }, said: view.text };

@@ -22,7 +22,7 @@ export const MACHINE_LOST = chopinWords(
 );
 /** A build waiting for a machine whose document came to need what no machine has. */
 export const NO_CAPABLE = chopinWords(
-	"No machine has what this document needs now. Change what it needs, or connect a machine that has it.",
+	"No machine has what this document needs. Change what it needs, or ask whoever runs this Chopin server to add a runner that has it.",
 );
 /**
  * A build its machine claimed but had no room to start, as its connector says (`NO_ROOM_RUN`), or
