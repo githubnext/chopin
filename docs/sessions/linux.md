@@ -173,7 +173,7 @@ Each image recipe combines:
 
 - The NVX release's base Ubuntu 26.04 layer.
 - Node.js 24, pinned by version and SHA-256 (`NODE_RELEASE`).
-- Pinned Ubuntu packages (`GUEST_PACKAGES` in `guest-packages.ts`): `git`, `curl`, `libcurl4t64`, `libldap-common`, and TLS libraries, SHA-256 verified (from `archive.ubuntu.com`, falling back to Launchpad and `snapshot.ubuntu.com`).
+- Pinned Ubuntu packages (`GUEST_PACKAGES` in `guest-packages.ts`): `git`, `curl`, `libcurl4t64`, `libldap-common`, and TLS libraries, SHA-256 verified (from `archive.ubuntu.com`, falling back to Launchpad and `snapshot.ubuntu.com`; a version the archive has removed comes first from Launchpad's librarian, `launchpadlibrarian.net`).
 - A pinned C/C++ toolchain (`TOOLCHAIN_PACKAGES`: `gcc`, `g++`, `binutils`, `libc6-dev`, `make`, `pkg-config`; ~270 MB unpacked). It unpacks into the target image root and registers in `dpkg` so agents can build native code (Rust crates, `node-gyp`, Python wheels). See [Known limits](#known-limits) regarding Python and `--install`.
 - Mozilla root certificates extracted from Node into `/opt/chopin/agent/ca-certificates.crt` (`SSL_CERT_FILE`, `GIT_SSL_CAINFO`, `CURL_CA_BUNDLE`).
 - Agent installs:

@@ -16,7 +16,12 @@ import {
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { takeLock } from "./file-lock";
-import { packageSources, TOOLCHAIN_PACKAGES } from "./guest-packages";
+import {
+	BUILD_PACKAGES,
+	GUEST_PACKAGES,
+	packageSources,
+	TOOLCHAIN_PACKAGES,
+} from "./guest-packages";
 import {
 	buildScript,
 	builtInRecipe,
@@ -1137,6 +1142,30 @@ test("a pinned package is fetched from the archive, then Launchpad's copy of the
 		"https://archive.ubuntu.com/ubuntu/pool/main/e/example/libexample-dev_1.2-3ubuntu0.1_amd64.deb",
 		"https://launchpad.net/ubuntu/+archive/primary/+files/libexample-dev_1.2-3ubuntu0.1_amd64.deb",
 		"https://snapshot.ubuntu.com/ubuntu/20260101T000000Z/pool/main/e/example/libexample-dev_1.2-3ubuntu0.1_amd64.deb",
+	]);
+});
+
+test("a pinned package the archive has removed is fetched first from where Launchpad's librarian keeps it", () => {
+	// Neither the archive's 404 nor Launchpad's redirect to its librarian stands in the way.
+	expect(
+		packageSources({
+			name: "libexample1",
+			version: "1.2-3ubuntu0.1",
+			path: "pool/main/e/example/libexample1_1.2-3ubuntu0.1_amd64.deb",
+			sha256: "0".repeat(64),
+			librarian: 812345678,
+		})[0],
+	).toBe("https://launchpadlibrarian.net/812345678/libexample1_1.2-3ubuntu0.1_amd64.deb");
+	// Each pinned version the archive has removed says where the librarian keeps it.
+	let removed = [...GUEST_PACKAGES, ...TOOLCHAIN_PACKAGES, ...BUILD_PACKAGES]
+		.filter(item => item.librarian !== undefined)
+		.map(item => item.path.slice(item.path.lastIndexOf("/") + 1));
+	expect([...new Set(removed)].sort()).toEqual([
+		"git_2.53.0-1ubuntu1.1_amd64.deb",
+		"libc-dev-bin_2.43-2ubuntu2.3_amd64.deb",
+		"libc6-dev_2.43-2ubuntu2.3_amd64.deb",
+		"libexpat1_2.7.4-1ubuntu0.3_amd64.deb",
+		"libnghttp2-14_1.68.0-2ubuntu0.2_amd64.deb",
 	]);
 });
 
