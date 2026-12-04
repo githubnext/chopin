@@ -55,12 +55,12 @@ test("a pool machine's chopin says plainly when it isn't in an auto-logon sign-i
 		poolSignInWords({ account: "VM1\\pool", computer: "vm1", session: 1, autoLogon: "VM1\\Pool" }),
 	).toEqual([]);
 	expect(poolSignInWords({ account: "VM1\\pool", computer: "VM1", session: 1 })).toEqual([
-		"Windows signs no one in by itself when it starts, so after a restart this pool machine runs nothing until someone signs in as VM1\\pool. Turn on auto-logon for VM1\\pool (see docs/windows-sessions.md).",
+		"Windows signs no one in by itself when it starts, so after a restart this pool machine runs nothing until someone signs in as VM1\\pool. Turn on auto-logon for VM1\\pool (see docs/sessions/windows.md).",
 	]);
 	expect(
 		poolSignInWords({ account: "VM1\\pool", computer: "VM1", session: 1, autoLogon: "VM1\\ada" }),
 	).toEqual([
-		"Windows signs VM1\\ada in by itself when it starts, not VM1\\pool, which chopin runs as, so after a restart this pool machine runs nothing until someone signs in as VM1\\pool. Turn on auto-logon for VM1\\pool (see docs/windows-sessions.md).",
+		"Windows signs VM1\\ada in by itself when it starts, not VM1\\pool, which chopin runs as, so after a restart this pool machine runs nothing until someone signs in as VM1\\pool. Turn on auto-logon for VM1\\pool (see docs/sessions/windows.md).",
 	]);
 	// Its password where every account here can read it, each launch's included.
 	expect(
@@ -72,7 +72,7 @@ test("a pool machine's chopin says plainly when it isn't in an auto-logon sign-i
 			plainPassword: true,
 		}),
 	).toEqual([
-		"Windows' Winlogon registry key holds an auto-logon password (DefaultPassword) that every account on this machine can read, each launch's included. Keep it as the LSA secret auto-logon reads instead, as Sysinternals Autologon does, and delete that value (see docs/windows-sessions.md).",
+		"Windows' Winlogon registry key holds an auto-logon password (DefaultPassword) that every account on this machine can read, each launch's included. Keep it as the LSA secret auto-logon reads instead, as Sysinternals Autologon does, and delete that value (see docs/sessions/windows.md).",
 	]);
 	expect(
 		poolSignInWords({ account: "CORP\\ada", computer: "VM1", session: 1, autoLogon: "CORP\\ada" }),

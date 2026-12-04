@@ -233,7 +233,7 @@ Runtime workspace packages do not depend on an application. E2E and skill contra
 
 ## Research requests and child documents
 
-- **Offers vs. requests:** Under `CONVERSATION_PLAN=on`, decision and research classifiers run independently. A research offer keeps its original source and execution identity when moved in Chat; human brief edits are CRDT patches, and Start seals the brief and persists delivery intent before publication (see [Research offers from Chat](docs/conversation-research.md)).
+- **Offers vs. requests:** Under `CONVERSATION_PLAN=on`, decision and research classifiers run independently. A research offer keeps its original source and execution identity when moved in Chat; human brief edits are CRDT patches, and Start seals the brief and persists delivery intent before publication (see [Research offers from Chat](docs/chat.md#research-offers-from-chat)).
 - **`/research` lifecycle:** Starts one parent-scoped durable request from the exact brief as an inline card (not a channel—no URL, sidebar row, Chat, or Decisions). Failure, cancellation, and retry keep request identity; observational reads must never restart terminal work.
 - **Child publication:** Reconciliation validates the report and atomically creates an initialized child channel plus request link (idempotent, commit before ready card or sidebar row). Children have Document and Decisions but no Chat (reached via root Chat + child tools + `focus`). Startup clears legacy child chats unless still cited by decision records (kept and logged, never served). V1 has no child research, Background Work, builds, or grandchildren. Retain `research_workspaces`, turns, messages, and legacy chat refs as staging internals only.
 

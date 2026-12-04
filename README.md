@@ -1,51 +1,77 @@
 # Chopin
 
-Chopin is a GitHub Next research prototype where people and a repository-aware AI agent write technical documents together. Use it for implementation plans, technical specs, RFCs, proposals, or decision records.
+Chopin is a GitHub Next research prototype where teams and an AI **Planner** write technical documents together. Use it for technical specs, implementation plans, RFCs, and decision records linked to a GitHub repository.
 
-People guide the document and own every decision. The built-in agent, called the **Planner**, reads your GitHub repository, proposes document edits, and asks the team when the codebase does not settle a choice. Read the [GitHub Next project post](https://githubnext.com/projects/chopin/) for the background behind the project.
+People own the document and every decision. The Planner reads your repository, proposes document edits, and opens Decision cards when the codebase cannot settle a choice. Read the [GitHub Next project post](https://githubnext.com/projects/chopin/) for the background.
 
 > [!IMPORTANT]
-> Chopin is experimental research software, not a supported GitHub product or a production service. Expect incomplete workflows, operational limits, and breaking changes.
+> Chopin is experimental research software, not a supported GitHub product or production service. Expect incomplete workflows, operational limits, and breaking changes.
 
 > [!TIP]
-> There is no public Chopin server for general use. Run Chopin locally with the steps below, or host your own server by following [Self-hosting](docs/self-hosting.md).
+> There is no public Chopin server. Run Chopin locally with the steps below, or deploy your own server with [Self-hosting](docs/self-hosting.md).
 
 https://github.com/user-attachments/assets/9ebf0901-6255-47c3-adb3-e905e8f6cab4
 
 ## What Chopin does
 
-Each document links to one GitHub repository and brings three views together:
+Each document links to one GitHub repository and combines three views:
 
-- **Document.** People and the Planner edit one shared rich-text document saved as Markdown. You see live cursors, who is in the document, and temporary highlights on recent agent edits.
-- **Chat.** The team talks beside the document, and messages feed the Planner's context and keep untitled documents named. When you are alone in a document, every message goes straight to `@chopin`. In a group conversation, [automatic participation](docs/conversation-initiative.md) waits for a natural opening, while mentioning `@chopin` calls the Planner right away.
-- **Decisions.** Answers to open questions and accepted comments are stored as attributed records separate from the prose. Later edits cannot quietly overwrite what the team agreed on.
+- **Document.** People and the Planner edit one shared rich-text document saved as Markdown. Live cursors show who is editing, and recent Planner edits highlight briefly.
+- **Chat.** The team talks beside the document, and messages inform the Planner. Alone in a document, every message goes straight to `@chopin`. In a group, [Chat](docs/chat.md) waits for a natural pause unless someone mentions `@chopin`.
+- **Decisions.** Answers to open questions and accepted comments save as attributed records separate from the prose. Later edits cannot overwrite what the team decided.
 
 https://github.com/user-attachments/assets/9f429bf0-762d-4d8b-871b-493dbb14c03c
 
-**Research.** Type `/research` in a document to start a background research task from your brief. Chopin shows a live progress card inline in the document. When research finishes, Chopin publishes it as a child document under the current document, with its own Document and Decisions views. Child documents have no Chat of their own; the parent document's Chat and Planner read them directly. Pending, failed, and cancelled research tasks stay out of the sidebar.
+**Research and investigations.** Type `/research` in a document to start background web research from a brief. Chopin publishes finished reports as child documents with their own Document and Decisions views. Type `/investigate` to run a codebase investigation on a fixed Git commit using the hosted runner pool; results publish with interactive tables and charts.
 
 https://github.com/user-attachments/assets/72a85be8-685f-4d60-9937-b3855b46cebe
 
-**Planner and coding agents.** By default (`HARNESS=copilot-sdk`), the Planner uses GitHub Copilot with read-only repository tools and edits only the Chopin document. It cannot push to GitHub, edit local files, or run commands. Two other harnesses are available:
+**Builds from a plan.** Click **Build plan** to have the Planner draft a task graph and start a coding agent on the hosted runner pool. The agent clones the repository in an isolated session, implements the tasks, and opens pull requests crediting you. External coding agents can also connect over MCP (`/mcp`) to read, edit, decide, and build plans.
 
-- **`HARNESS=atomic`:** Runs each Planner session as an unsandboxed Atomic session under the server user. Direct shell and file-writing tools are blocked on Planner turns, while local file reads, extensions, and MCP servers act with the server user's authority. Read [Self-hosting](docs/self-hosting.md#choose-and-trust-a-harness) before enabling it.
-- **`HARNESS=remote`:** Runs Planner turns in an external client or paired machine connected to `/api/v1/agent`. See [Agent connection](docs/agent-connection.md).
+**Planner backends.** By default (`HARNESS=copilot-sdk`), the Planner runs on GitHub Copilot inside the server with read-only repository tools. It edits only the Chopin document and cannot run shell commands or push to GitHub. Two other backends exist:
 
-External coding agents can also connect over MCP (`/mcp`) to create or update documents and implement approved task plans. The document format works for any repository-connected technical writing, while the built-in Planner prompts focus on planning.
+- **`HARNESS=remote`:** Runs the Planner on the hosted runner pool (or an external client over `/api/v1/agent`). See [Hosted runner pool](docs/chopin-cli.md) and [Agent connection](docs/agent-connection.md).
+- **`HARNESS=atomic`:** Runs an unsandboxed Atomic session under the server user. Shell and file-writing tools stay blocked, while local reads, extensions, and MCP servers use the server user's access. Read [Self-hosting](docs/self-hosting.md#choose-and-trust-a-harness) before enabling it.
+
+## Hosted runner pool
+
+On servers configured with a pool, Chopin runs remote Planners, codebase investigations, and builds on server-managed Linux and Windows virtual machines. You do not install a CLI or connect your own computer.
+
+- **One VM per document.** The first launch for a document claims a ready VM from the pool. Every Planner turn, investigation, and build runs there in its own sandbox (MXC on Linux, Windows isolation sessions on Windows). When done, the VM is retired and replaced.
+- **Per-document OS.** Pick **Linux** or **Windows** in the Chat composer to choose which pool runs a document's work.
+- **Operator-managed sizing.** Operators choose each OS's runner size on the **Runners** page (`/runners`), defaulting to 8 vCPU and 32 GB RAM. The page shows **Running**, **Idle**, and **Queued** counts for Linux and Windows.
+- **Your AI accounts.** Connect your AI accounts once on `/ai-accounts`. Chopin proxies model calls so raw API keys never leave the server.
+
+To set up and operate a runner pool, see [Hosted runner pool and `chopin` CLI](docs/chopin-cli.md) and [Isolated agent sessions](docs/sessions/README.md).
+
+## Collaborate with the Planner
+
+Write in Chat normally, or mention `@chopin` for an immediate reply.
+
+| Message                              | What happens                                                                                                     |
+| ------------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
+| `should we cover the export format?` | Saves in Chat for the Planner's context. Replies right away when you are alone, or waits for a pause in a group. |
+| `@chopin`                            | Calls the Planner right away to respond to recent messages.                                                      |
+| `@chopin draft the export section`   | Calls the Planner right away with that request.                                                                  |
+| `@chopin compare #Release plan`      | Reads the linked document at its latest revision, then replies here.                                             |
+
+Type `#` in Chat to link same-repository documents, research children, headings, Decisions, or repository files. Links stay valid after renames. Chat messages also name untitled documents without overwriting titles a person set.
+
+Each Planner turn and background worker runs on the AI account (or GitHub Copilot seat under `copilot-sdk`) of the person who triggered it. See [Chat](docs/chat.md) and [Hosted agent](docs/hosted-agent.md).
 
 ## Run locally
 
 Install these prerequisites first:
 
-- **Bun 1.4.5** (`mise.toml` selects it automatically if you use [mise](https://mise.jdx.dev)).
-- **Docker Engine** with Docker Compose (for the local PostgreSQL database).
+- **Bun 1.4.5** (`mise.toml` selects it automatically with [mise](https://mise.jdx.dev)).
+- **Docker Engine** with Docker Compose (for local PostgreSQL).
 - **A GitHub App** registered for your local instance.
 - **A GitHub account** with push or admin access to a test repository, plus a GitHub Copilot seat for the default Planner.
-- **An `OPENAI_API_KEY` or `JEV_API_KEY`** for the helper model that decides when to reply in Chat (required when `AGENT=on`).
+- **An `OPENAI_API_KEY` or `JEV_API_KEY`** for the Chat turn-taking and decisions helper model (required when `AGENT=on`).
 
 ### 1. Register a GitHub App
 
-Create a GitHub App with these local URLs:
+Create a GitHub App with these URLs:
 
 ```text
 Homepage:  http://127.0.0.1:8787
@@ -71,7 +97,7 @@ Issues:          Read-only
 Metadata:        Read-only (automatic)
 ```
 
-If you restrict sign-in with `GITHUB_ALLOWED_ORGANIZATIONS` or `GITHUB_ALLOWED_TEAMS`, also grant this organization permission, install the App on each organization they name, and have an owner of each accept it (see [Organization admission](docs/authentication.md#organization-admission)):
+To restrict sign-in with `GITHUB_ALLOWED_ORGANIZATIONS` or `GITHUB_ALLOWED_TEAMS`, add this permission and install the App on each organization (see [Organization admission](docs/authentication.md#organization-admission)):
 
 ```text
 Members:         Read-only
@@ -85,13 +111,13 @@ cp .env.example .env
 openssl rand -hex 32
 ```
 
-Open `.env` and fill in:
+Fill in these values in `.env`:
 
 - `GITHUB_APP_SLUG`, `GITHUB_APP_CLIENT_ID`, and `GITHUB_APP_CLIENT_SECRET`
-- `SESSION_ENCRYPTION_KEY` (paste the 64-character hex string from `openssl`)
+- `SESSION_ENCRYPTION_KEY` (the 64-character hex string from `openssl`)
 - `OPENAI_API_KEY` or `JEV_API_KEY`
 
-To run Chopin without the Planner, background jobs, or a helper-model key, set `AGENT=off`. External coding agents can still use `/mcp`.
+To run without the Planner, background jobs, or a helper-model key, set `AGENT=off`. External coding agents can still use `/mcp`.
 
 ### 3. Start PostgreSQL and Chopin
 
@@ -101,9 +127,9 @@ bun run migrate
 bun run dev
 ```
 
-`compose.local.yaml` exposes PostgreSQL on port `5432`, so use it only on a trusted development computer. For a network-facing deployment, follow [Self-hosting](docs/self-hosting.md).
+`compose.local.yaml` exposes PostgreSQL on port `5432`, so use it only on a trusted development machine. For network-facing servers, follow [Self-hosting](docs/self-hosting.md).
 
-If port `5432` is already in use, run PostgreSQL on another loopback port and update `DATABASE_URL` in `.env`:
+If port `5432` is in use, start PostgreSQL on another loopback port and update `DATABASE_URL` in `.env`:
 
 ```bash
 docker run -d --name chopin-db \
@@ -111,126 +137,75 @@ docker run -d --name chopin-db \
   -p 127.0.0.1:5439:5432 postgres:17
 ```
 
-Keep two caveats in mind when using a custom container: `bun run test:postgres` hard-codes `127.0.0.1:5432` in `package.json`, and `bun run db:down` will not remove a container you started by hand.
+Two limits apply to a custom container: `bun run test:postgres` hard-codes `127.0.0.1:5432` in `package.json`, and `bun run db:down` will not remove it.
 
 Press `Ctrl-C` to stop Chopin. Run `bun run db:down` to stop and remove the Compose containers.
 
 ### 4. Sign in and create a document
 
 1. Open [http://127.0.0.1:8787](http://127.0.0.1:8787) and sign in with GitHub.
-2. Install or update the GitHub App on a test repository when prompted.
+2. Install the GitHub App on a test repository when prompted.
 3. Pick that repository, create a document, and start writing.
 
-Open the same document in a second browser profile to test live collaboration. To try collaboration inside one browser, [enable local collaborators](docs/authentication.md#rehearse-with-local-collaborators) to open demo accounts (Lily or Felix) in another tab using your own sign-in.
+Open the document in a second browser profile to test live collaboration. You can also [enable local collaborators](docs/authentication.md#rehearse-with-local-collaborators) to test with demo accounts (Lily and Felix) in one browser.
 
-Public web search for `/research` calls GitHub's Copilot MCP endpoint with your GitHub App token. Self-registered Apps may not be accepted by that endpoint. If a web search fails, the research card and server log explain why, and [Self-hosting troubleshooting](docs/self-hosting.md#troubleshooting) lists what to check.
-
-## Collaborate with the Planner
-
-Write in Chat as a team, or mention `@chopin` when you want the Planner to reply right away.
-
-| Message                              | What happens                                                                                                                                                 |
-| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `should we cover the export format?` | Chopin saves the message in Chat and includes it in the Planner's context. Alone in a document, `@chopin` replies right away; in a group, it waits its turn. |
-| `@chopin`                            | Calls the Planner immediately to respond to recent Chat messages.                                                                                            |
-| `@chopin draft the export section`   | Calls the Planner immediately with that specific request.                                                                                                    |
-| `@chopin compare #Release plan`      | The Planner reads the referenced document at its latest revision, then replies in the current document.                                                      |
-
-Type `#` in Chat to link other documents in the same repository, published research child documents, headings, Decisions, or repository files. Document links stay intact if you rename a document and never change which document the Planner edits. To start research, type `/research` inside the document rather than in Chat.
-
-Chat messages also update blank or auto-generated document titles without overwriting a title a person set. Under `copilot-sdk`, the first eligible writer to trigger a title update, Planner turn, or research task supplies the document's GitHub App token for repository tools until their session ends or the server restarts (there is no manual transfer button). Each Planner turn and background worker runs Copilot on the GitHub token—and Copilot seat—of the person who caused it. See [Hosted agent](docs/hosted-agent.md#ownership) for details.
-
-## Run a pool machine
-
-Chopin runs every document's work on its server's pool, which the **Runners** page (`/runners`) shows. The `chopin` CLI runs a computer or VM as one of those pool machines: an operator mints a one-time pool pairing key for the machine, and it runs the Planners, builds, and investigations of everyone the server admits, each with its requester's own GitHub token and AI accounts.
-
-A pool machine needs **Linux on x86_64**, or **Windows 11 26H2 or later**. You do not need to install or sign in to a coding agent on the host because `chopin` isolates every agent, Planner, and build:
-
-- **Linux:** Runs each launch in an MXC sandbox of its own, with the agent's tools read-only (see [Agents in Linux MXC sandboxes](docs/sessions/linux.md)).
-- **Windows:** Runs each launch in its own Windows isolation session (see [Agents in Windows sessions](docs/sessions/windows.md)).
-
-Install `chopin` and connect from any folder, pointing `CHOPIN_URL` at your server and giving the pool pairing key and the pool size the machine was made for:
-
-```bash
-curl -fsSL https://github.com/githubnext/chopin/releases/latest/download/install.sh | sh
-CHOPIN_URL=https://your-chopin-instance.example CHOPIN_POOL_KEY=chopin_pk_… \
-  chopin connect --capability size:8 --agent copilot --install-service
-```
-
-On the first run, `chopin connect` pairs the machine, saves the server URL, and installs the background service so it keeps running after you log out. Each launch clones its own repository with its own token, and nothing of it is kept after it ends.
-
-Pick a built-in coding agent with `--agent`:
-
-| Agent                                                                                               | In its sandboxes                               | Connect with      | Tested with Chopin |
-| --------------------------------------------------------------------------------------------------- | ---------------------------------------------- | ----------------- | ------------------ |
-| [GitHub Copilot CLI](https://docs.github.com/en/copilot/reference/copilot-cli-reference/acp-server) | `@github/copilot@1.0.114`                      | `--agent copilot` | Yes                |
-| [Atomic](https://github.com/bastani-inc/atomic-acp)                                                 | `atomic@0.10.30`, `@bastani/atomic-acp@0.0.29` | `--agent atomic`  | Yes                |
-
-For any other agent that speaks the Agent Client Protocol (ACP), pass its command after `--`, such as `chopin connect -- my-agent --acp`. See [Run a machine for Chopin's pool](docs/chopin-cli.md) for Windows setup, image builds, background services, and the full CLI guide.
+Public web search for `/research` calls GitHub's Copilot MCP endpoint using your GitHub App token. Self-registered Apps may not be accepted by that endpoint; if search fails, see [Self-hosting troubleshooting](docs/self-hosting.md#troubleshooting).
 
 ## Current boundaries
 
 - **GitHub.com only.** GitHub Enterprise Server is not supported.
-- **Repository reads.** Under `copilot-sdk`, the Planner reads the repository's default branch as it stood when the session started, unless a local investigation supplies a specific commit. Code search stays inside that one repository. The Planner sees local files or uncommitted edits only under `HARNESS=atomic` or a remote Planner on a pool machine.
-- **Authentication and access.** Every browser user signs in with GitHub, must pass any server allowlist, and needs repository access through the GitHub App installation. Public repositories do not make Chopin documents public. Read access lets you view documents; push or admin access lets you create, edit, and call the Planner. External MCP callers must pass the server allowlist and authorize repositories with their own bearer token without needing an App installation. See [Authentication](docs/authentication.md) and [Repository channels](docs/channels.md).
-- **Data sent to model providers.** Document text, Chat messages, and repository excerpts selected by the Planner are sent to the active model provider (GitHub Copilot under `copilot-sdk`, the `HARNESS_AUTH` provider under `HARNESS=atomic`, or the connected client under `HARNESS=remote`). Background jobs send only the data needed for that job. Public web research sends only your submitted brief, though the search worker may refine queries.
-- **Credentials and storage.** Hosted GitHub tokens are stored encrypted in PostgreSQL using `SESSION_ENCRYPTION_KEY`, which stays outside the database. [Local device mode](docs/authentication.md#local-device-flow-sign-in) stores credentials in your OS keychain or a local file you approve. Documents, Chat history, Decisions, research data, background jobs, and sessions live in PostgreSQL. See [Storage](docs/storage.md) and [Hosted agent](docs/hosted-agent.md).
-- **Helper model and optional features.** When `AGENT=on`, Chopin needs a helper model (`OPENAI_API_KEY`, `JEV_API_KEY`, or `DECISIONS_MODEL`) for Chat turn-taking and Planner reply checks. Automatic Decision cards from Chat and [research offers](docs/conversation-research.md) are off by default; set `CONVERSATION_PLAN=on` to enable them (even if `AGENT=off`). See [Self-hosting](docs/self-hosting.md#runtime-configuration).
-- **Single active writer.** Only one Chopin server process can write to a database at a time, so horizontal scaling is not supported. During a deployment, you can overlap an incoming process with the current one using `HANDOVER=wait`. See [Deploys nobody can see](docs/zero-downtime-deploys.md).
+- **Repository reads.** Under `copilot-sdk`, the Planner reads the default branch as it stood when the session started, inside that single repository.
+- **Access and authentication.** Browser users sign in with GitHub, pass any server allowlist, and need repository access through the App installation. Public repositories do not make Chopin documents public. Read access views documents; push or admin access edits and runs the Planner. MCP callers authorize repositories with their own bearer token after passing the server allowlist. See [Authentication](docs/authentication.md).
+- **Data sent to model providers.** Document text, Chat messages, and repository excerpts go to the active provider (`copilot-sdk`, `atomic`, or your connected accounts under `remote`). Background workers receive only the inputs for their task. Public web research sends only your submitted brief.
+- **Credentials and storage.** Documents, Chat, Decisions, research, jobs, and encrypted credentials live in PostgreSQL. `SESSION_ENCRYPTION_KEY` stays outside the database. See [Storage](docs/storage.md).
+- **Helper model and optional features.** When `AGENT=on`, Chopin requires a helper model (`OPENAI_API_KEY`, `JEV_API_KEY`, or `DECISIONS_MODEL`) for Chat pacing and reply checks. Chat-derived Decision cards and research offers are off by default (`CONVERSATION_PLAN=on` enables them).
+- **Single active writer.** One Chopin server process writes to a database at a time. For zero-downtime restarts, overlap two processes with `HANDOVER=wait` (see [Deploys nobody can see](docs/zero-downtime-deploys.md)).
 
 ## Documentation
 
 ### Using Chopin
 
-| Topic                                      | Document                                                     |
-| ------------------------------------------ | ------------------------------------------------------------ |
-| Run a pool machine (`chopin` CLI)          | [Run a machine for Chopin's pool](docs/chopin-cli.md)        |
-| CLI file layout, service, and JSON output  | [chopin CLI reference](docs/chopin-cli-reference.md)         |
-| Capture and settle open decisions          | [Decisions](docs/decisions.md)                               |
-| Automatic participation in Chat            | [Automatic participation](docs/conversation-initiative.md)   |
-| Research offers from Chat                  | [Research offers from Chat](docs/conversation-research.md)   |
-| Run agent investigations of your codebases | [Local investigations](docs/local-experiments.md)            |
-| Connect an external coding agent over MCP  | [Connect a local coding agent](docs/local-agent-mcp.md)      |
-| Turn plans into tracked builds             | [Implementation lifecycle](docs/implementation-lifecycle.md) |
+| Topic                                               | Document                                                   |
+| --------------------------------------------------- | ---------------------------------------------------------- |
+| Chat, Planner pacing, `/research`, and offers       | [Chat](docs/chat.md)                                       |
+| Raise, compare, and settle Decisions                | [Decisions](docs/decisions.md)                             |
+| Run codebase investigations on the pool             | [Codebase investigations](docs/investigations.md)          |
+| Turn approved plans into tracked builds             | [Building from a plan](docs/implementation-lifecycle.md)   |
+| Connect Claude Code, Codex, or Copilot CLI over MCP | [Connect a coding agent over MCP](docs/local-agent-mcp.md) |
 
-### Operating and deploying
+### Operating Chopin
 
-| Topic                                    | Document                                                |
-| ---------------------------------------- | ------------------------------------------------------- |
-| Deploy and operate a Chopin server       | [Self-hosting](docs/self-hosting.md)                    |
-| Overlap restarts with zero downtime      | [Deploys nobody can see](docs/zero-downtime-deploys.md) |
-| Configure GitHub sign-in and access      | [Authentication](docs/authentication.md)                |
-| Pool machines push as the Chopin App bot | [GitHub App identity](docs/github-app-identity.md)      |
+| Topic                                              | Document                                                  |
+| -------------------------------------------------- | --------------------------------------------------------- |
+| Deploy and operate a Chopin server                 | [Self-hosting](docs/self-hosting.md)                      |
+| Configure GitHub sign-in and allowlists            | [Authentication](docs/authentication.md)                  |
+| Let pool runners push as Chopin's GitHub App       | [GitHub App identity](docs/github-app-identity.md)        |
+| Operate the hosted runner pool (`chopin` CLI)      | [Hosted runner pool and `chopin` CLI](docs/chopin-cli.md) |
+| Pool VM isolation (Linux MXC vs. Windows sessions) | [Isolated agent sessions](docs/sessions/README.md)        |
+| Linux pool sandboxes (MXC and AppArmor)            | [Linux pool sandboxes](docs/sessions/linux.md)            |
+| Windows pool sessions (MXC and session helper)     | [Windows pool sessions](docs/sessions/windows.md)         |
+| Overlap restarts with zero downtime                | [Deploys nobody can see](docs/zero-downtime-deploys.md)   |
 
-### Architecture and reference
+### Contributing and architecture
 
-| Topic                                       | Document                                               |
-| ------------------------------------------- | ------------------------------------------------------ |
-| System overview and trust boundaries        | [Architecture](docs/architecture.md)                   |
-| Channel identity, HTTP routes, and inbox    | [Repository channels](docs/channels.md)                |
-| PostgreSQL persistence and migrations       | [Storage and persistence](docs/storage.md)             |
-| Hosted Planner harnesses and AI credentials | [Hosted agent (Planner)](docs/hosted-agent.md)         |
-| Remote Planner WebSocket protocol           | [Agent connection](docs/agent-connection.md)           |
-| Isolated agent sessions (Linux vs. Windows) | [Isolated agent sessions](docs/sessions/README.md)     |
-| Linux MXC sandboxes and resources           | [Linux MXC sandboxes](docs/sessions/linux.md)          |
-| Windows isolation sessions and setup        | [Agents in Windows sessions](docs/sessions/windows.md) |
-| Planned machine runner roadmap              | [Machine runner design](docs/machine-runner-design.md) |
-| Durable background jobs and workers         | [Background jobs and workers](docs/background-jobs.md) |
-
-### Contributing
-
-| Topic                                       | Document                                                    |
-| ------------------------------------------- | ----------------------------------------------------------- |
-| Repository layout, conventions, and testing | [Maintainer guide](AGENTS.md)                               |
-| Design tokens, contrast, and exceptions     | [Working with the design contract](docs/design-contract.md) |
-| Reusing standalone assistant-ui components  | [Adding an assistant-ui element](docs/assistant-ui.md)      |
-| Develop on a remote exe.dev VM              | [exe.dev remote development](docs/exe-dev.md)               |
-| Test authenticated PR previews              | [PR preview testing](docs/preview-testing.md)               |
-| Release the `chopin` CLI                    | [Releasing the chopin CLI](docs/releasing-cli.md)           |
+| Topic                                                | Document                                                    |
+| ---------------------------------------------------- | ----------------------------------------------------------- |
+| Repository map, commands, and engineering rules      | [Maintainer guide](AGENTS.md)                               |
+| System architecture, packages, and trust boundaries  | [Architecture](docs/architecture.md)                        |
+| Channel identity, HTTP routes, and Decisions inbox   | [Repository channels](docs/channels.md)                     |
+| PostgreSQL schema, browser cache, and writer lease   | [Storage and persistence](docs/storage.md)                  |
+| Planner harnesses, AI accounts, and credential proxy | [Hosted agent (Planner)](docs/hosted-agent.md)              |
+| Remote Planner WebSocket wire protocol               | [Agent connection](docs/agent-connection.md)                |
+| Durable background jobs and isolated workers         | [Background jobs and workers](docs/background-jobs.md)      |
+| Design tokens, contrast checks, and exceptions       | [Working with the design contract](docs/design-contract.md) |
+| Copying and patching assistant-ui components         | [Adding an assistant-ui element](docs/assistant-ui.md)      |
+| Develop on a remote exe.dev VM                       | [exe.dev remote development](docs/exe-dev.md)               |
+| Verify authenticated PR previews with Playwright     | [PR preview testing](docs/preview-testing.md)               |
+| Release the `chopin` CLI                             | [Releasing the chopin CLI](docs/releasing-cli.md)           |
 
 ## Development
 
-Follow [Run locally](#run-locally) above to install prerequisites, register a local GitHub App, configure `.env`, and start PostgreSQL. Then use these verification commands:
+Follow [Run locally](#run-locally) to install prerequisites, configure `.env`, and start PostgreSQL. Then verify changes with:
 
 ```bash
 bun test                 # unit and in-memory adapter tests
@@ -242,6 +217,6 @@ bun run build            # build web client and chopin connector
 bun run ci               # formatting, lint, token, and design-contract checks
 ```
 
-Run `bun run e2e:browsers` once to install Chromium. The browser suite builds the web app and starts temporary PostgreSQL databases and Chopin servers automatically. See [AGENTS.md](AGENTS.md) for the full command reference, repository map, testing strategy, and engineering invariants.
+Run `bun run e2e:browsers` once to install Chromium. The E2E suite builds the web app and starts temporary PostgreSQL databases and Chopin servers automatically. See [AGENTS.md](AGENTS.md) for the full contributor guide.
 
 Report security issues through [SECURITY.md](SECURITY.md). Participation follows the [Code of Conduct](CODE_OF_CONDUCT.md), and the source is under the [MIT License](LICENSE.md).

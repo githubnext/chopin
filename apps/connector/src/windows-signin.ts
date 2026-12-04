@@ -65,11 +65,11 @@ const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 export function poolSignInWords(signIn: WindowsSignIn): string[] {
 	let domain = signIn.account.split("\\")[0] ?? "";
 	let restart =
-		`so after a restart this pool machine runs nothing until someone signs in as ${signIn.account}. Turn on auto-logon for ${signIn.account} (see docs/windows-sessions.md).`;
+		`so after a restart this pool machine runs nothing until someone signs in as ${signIn.account}. Turn on auto-logon for ${signIn.account} (see docs/sessions/windows.md).`;
 	return [
 		...signIn.plainPassword
 			? [
-				"Windows' Winlogon registry key holds an auto-logon password (DefaultPassword) that every account on this machine can read, each launch's included. Keep it as the LSA secret auto-logon reads instead, as Sysinternals Autologon does, and delete that value (see docs/windows-sessions.md).",
+				"Windows' Winlogon registry key holds an auto-logon password (DefaultPassword) that every account on this machine can read, each launch's included. Keep it as the LSA secret auto-logon reads instead, as Sysinternals Autologon does, and delete that value (see docs/sessions/windows.md).",
 			]
 			: [],
 		...!same(domain, signIn.computer)

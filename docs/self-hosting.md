@@ -1,104 +1,63 @@
 # Self-hosting
 
-Chopin runs as one Bun application, one PostgreSQL database, one exact public origin, and one GitHub App.
-
-Use this guide to set access rules, pick an AI harness, register the GitHub App, configure environment variables, deploy with Docker or from source, run upgrades, configure machine session stores, and troubleshoot failures.
+Chopin runs as one Bun application, one PostgreSQL 17 database, one public HTTPS origin, and one GitHub App.
 
 ## Support boundaries
 
 - **GitHub.com only:** GitHub Enterprise Server is not supported.
 - **Root origin only:** Serve Chopin at the root of one domain (`https://chopin.example`), never under a subpath. HTTPS is required everywhere except loopback (`127.0.0.1` / `localhost`).
-- **Single port:** The web app, HTTP API, MCP (`/mcp`), and WebSockets (`/ws`, `/api/v1/agent`) share one origin and internal port (`8787`).
-- **Single active writer:** Only one server process may write to a PostgreSQL database at a time (horizontal scaling is not supported). For zero-downtime restarts, overlap two processes with `HANDOVER=wait` (see [Deploys nobody can see](zero-downtime-deploys.md)).
-- **PostgreSQL 17:** Repository and browser tests run against PostgreSQL 17. Migrations are forward-only with no automated schema rollback.
-- **Restart behavior:** Documents, Chat transcripts, Decisions, background jobs, research staging, child documents, and active builds survive restarts. Hosted browser logins restore from cookies. In-process Planner ownership clears at restart, except active remote Planners that reconnect inside their handover window (see [Deploys nobody can see](zero-downtime-deploys.md#a-remote-planner-and-its-machine)).
+- **Single port:** Web UI, HTTP API, MCP (`/mcp`), and WebSockets (`/ws`, `/ws/sidebar`, `/api/v1/agent`) share one origin and internal port (`8787`).
+- **Single active writer:** Only one server process writes to PostgreSQL at a time. Overlap two slots with `HANDOVER=wait` for zero-downtime deploys (see [Deploys nobody can see](zero-downtime-deploys.md)).
+- **PostgreSQL 17:** Migrations are forward-only with checksum verification (`chopin_migrations`).
+- **Restart behavior:** Documents, Chat, Decisions, background jobs, research, child documents, active builds, and hosted logins survive restarts. Remote Planner links reconnect inside `HANDOVER_PLANNER_WINDOW_MS`.
 
 ## Choose the access policy first
 
-Every browser user signs in with GitHub. Always restrict admission on internet-facing deployments and enforce HTTPS across the entire origin.
+Every browser user signs in with GitHub. Always restrict admission on internet-facing deployments.
 
-Three optional environment variables control who can enter your instance:
+Three additive, case-insensitive environment variables control admission (leaving all three empty admits any GitHub user):
 
-- **`GITHUB_ALLOWED_USERS`:** Comma-separated GitHub usernames, checked first.
-- **`GITHUB_ALLOWED_ORGANIZATIONS`:** Comma-separated GitHub organizations whose active members and admins are admitted. Requires the App's **Organization permissions > Members: Read-only** permission, installed and accepted on each organization.
-- **`GITHUB_ALLOWED_TEAMS`:** Comma-separated GitHub teams as `org/team-slug` whose active members are admitted, without the rest of their organization. Requires the same permission on each team's organization, and `GITHUB_APP_ID` with the App's private key; each entry is bound to its team by id (see [Team admission](authentication.md#team-admission)).
+- **`GITHUB_ALLOWED_USERS`:** Comma-separated GitHub logins, checked first.
+- **`GITHUB_ALLOWED_ORGANIZATIONS`:** Comma-separated organizations whose active members are admitted. Requires **Organization permissions > Members: Read-only** accepted on each organization.
+- **`GITHUB_ALLOWED_TEAMS`:** Comma-separated teams as `org/team-slug`. Requires `GITHUB_APP_ID`, the App private key, and **Members: Read-only** on each team's organization; each entry binds to its team by ID (see [Team admission](authentication.md#team-admission)).
 
-Matching is case-insensitive and additive; leaving all three empty lets any GitHub user sign in. See [Instance admission](authentication.md#instance-admission) and [Organization admission](authentication.md#organization-admission) for setup and troubleshooting.
-
-Instance admission does not grant repository access:
-
-- **Browser users** also need the GitHub App installed on the repository and a GitHub role there (`pull` to view; `push` or `admin` to create, edit, or call the Planner).
-- **MCP clients (`/mcp`)** stay enabled even with `AGENT=off`. They pass a GitHub bearer token, must pass instance admission, and check repository permissions directly without needing a GitHub App installation.
+Admission does not grant repository access: browser users still need the App installed on the repository and a GitHub role (`pull` to read, `push`/`admin` to edit); `/mcp` callers authorize repositories directly with their GitHub bearer token (even with `AGENT=off`).
 
 ## Choose and trust a harness
 
-`HARNESS` chooses where each document's Planner AI runs. Unknown names fail startup.
+`HARNESS` selects where the Planner runs. Unknown names fail startup.
 
-| `HARNESS`     | Where the Planner runs                                           | Trust boundary                                                                                                          |
-| ------------- | ---------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `copilot-sdk` | Inside the Chopin server via `@github/copilot-sdk` (default)     | Isolated: read-only GitHub/repo tools and document edits; no shell or host filesystem                                   |
-| `atomic`      | Inside the Chopin server via Atomic `0.10.30` headless SDK       | **No OS sandbox:** reads host files and loads extensions/MCP servers as the server user (`bash`/`edit`/`write` blocked) |
-| `remote`      | External client or paired machine connected over `/api/v1/agent` | Client runs models and local tools; Chopin keeps documents, Decisions, and AI proxy keys                                |
+| `HARNESS`     | Where the Planner runs                                                 | Trust boundary                                                                                                  |
+| ------------- | ---------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `copilot-sdk` | Inside the Chopin server via `@github/copilot-sdk` (default)           | Isolated: read-only GitHub/repo tools and doc edits; no shell or host files                                     |
+| `remote`      | On the hosted runner pool (or an external client over `/api/v1/agent`) | Runs in isolated pool VMs; Chopin keeps docs, Decisions, and AI proxy keys                                      |
+| `atomic`      | Inside the Chopin server via Atomic `0.10.30` headless SDK             | **No OS sandbox:** reads host files and loads extensions/MCP as the server user (`bash`/`edit`/`write` blocked) |
 
 ### `copilot-sdk` (default)
 
-Each turn runs on the GitHub App user token—and Copilot subscription—of the person who caused it (who sent the message or triggered the action), never the document's Planner owner's. See [Whose account each model call runs on](hosted-agent.md#whose-account-each-model-call-runs-on).
-
-`HARNESS_AUTH` accepts `direct` or `ai-gateway` on any host (`auto` is allowed only on loopback `127.0.0.1`), though `copilot-sdk` currently ignores `HARNESS_AUTH` and always uses that person's GitHub token.
-
-The Copilot CLI child process gets a clean minimal environment without server tokens. Behind a corporate proxy, set `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` (upper or lowercase) and any custom CA variables (`NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `SSL_CERT_DIR`) on the Chopin server process so they pass through to the CLI.
-
-### `atomic`
-
-`HARNESS=atomic` embeds Atomic `0.10.30` in the server process via `createAgentSession()` without spawning the `atomic` CLI or using RPC mode.
-
-> [!WARNING]
-> **Choosing `HARNESS=atomic` runs every Planner session as the server process's user with no OS sandbox, on hosted servers as well as local ones.** Direct writing tools (`bash`, `edit`, `write`, `kill`, `subagent`, `todo`, `intercom`) are blocked on Planner turns, even through `codemode` or project settings. However, local file reads, operator extensions (`HARNESS_EXTENSIONS`, `ATOMIC_CODING_AGENT_DIR`), operator MCP servers, and verified checkout `.atomic/settings.json` packages (`projectTrusted: true`) execute with the server user's authority. Background summary and research workers stay isolated. Use `copilot-sdk` for repository-only isolation.
-
-Configuration and caveats for `HARNESS=atomic`:
-
-- **`HARNESS_AUTH` is required:**
-  - `auto` (loopback `127.0.0.1` only): loads your host Atomic login (`$ATOMIC_CODING_AGENT_DIR/auth.json` or `~/.atomic/agent/auth.json`) and environment API keys (`ANTHROPIC_API_KEY`, AWS/GCP credentials). Refused on non-loopback binds so remote users cannot bill your personal login.
-  - `ai-gateway` (any bind): reads `AI_GATEWAY_API_KEY` and allows only `vercel-ai-gateway` models.
-- **`MODEL` is required:** Must be an exact `provider/model` ID from Atomic's catalog (such as `vercel-ai-gateway/anthropic/claude-sonnet-4.6` or `github-copilot/gpt-6-luna`). Invalid IDs fail fast before calling any model.
-- **Sessions and rate limits:** Sessions live only in memory and do not resume across restarts. Provider `429` rate limits share one process-wide cooldown (up to 60 seconds or `Retry-After`) across all Atomic sessions. If a provider asks to wait longer, the turn fails immediately, Chat shows the reason and retry time on each reader's clock, and **Retry** stays disabled until then.
-- **Credentials and budgets:** Under `auto`, in-memory OAuth refreshes can rotate the CLI's stored refresh token (requiring a fresh CLI login later), and `!command` entries in `auth.json` run locally. Atomic does not enforce Copilot's `maxAiCredits` budget; set spend limits at your provider.
-- **Disk and upgrades:** `@bastani/atomic` adds >200 MB of dependencies on Linux x64. Mount a persistent volume at `/var/lib/chopin` (the Docker image's `XDG_STATE_HOME`) to keep per-document Planner folders across restarts. Any leftover `$XDG_STATE_HOME/chopin/atomic/workflows.sqlite` file from older releases is unused and safe to delete. Before upgrading `@bastani/atomic`, run `bun test apps/server/src/harness/atomic.contract.test.ts`.
-
-### The atomic Planner
-
-Under `HARNESS=atomic`, each Planner session runs in one of two working directories:
-
-1. **A verified local checkout:** Passed via MCP [`invoke_planner`](local-agent-mcp.md#hand-an-instruction-to-the-planner)'s `checkout` parameter. Chopin confirms the Git `origin` matches the document's repository (ignoring case and SSH host aliases), keeps the path in memory until restart, and re-verifies it before every turn.
-2. **A private per-document folder:** If no verified checkout is set, Chopin creates `$XDG_STATE_HOME/chopin/planner/<document-id>` (mode `0700`, refusing symlinks), kept across restarts.
-
-Atomic questions (`ask_user_question` and extension dialogs) render as shared Decision cards with no timeout until answered or cancelled (appended at the bottom if unanchored). See [Full Atomic Planner](hosted-agent.md#full-atomic-planner). Other harnesses ignore `invoke_planner`'s `checkout` parameter.
+Each turn runs on the GitHub App token and Copilot seat of the person who caused it (see [Whose account each model call runs on](hosted-agent.md#whose-account-each-model-call-runs-on)). The Copilot CLI child inherits only proxy variables (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`) and custom CA variables (`NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `SSL_CERT_DIR`).
 
 ### The remote Planner
 
-`HARNESS=remote` runs AI execution off the Chopin server. Each document's Planner runs in a client or paired machine connected over WebSocket at `/api/v1/agent` (same origin and port as `/ws` and `/mcp`):
+`HARNESS=remote` runs Planners on the hosted runner pool over `/api/v1/agent` (see [Hosted runner pool](chopin-cli.md) and [Agent connection](agent-connection.md)):
 
-- **Server config:** Needs no `MODEL` (if set, passed as a hint) and refuses `HARNESS_AUTH`, so it binds safely to public interfaces.
-- **Model credentials:** Runs on the AI accounts users connect in Chopin (proxied through Chopin's credential proxy) or on the client's own credentials.
-- **Access:** Clients connect with a GitHub bearer token or a paired machine's short-lived Planner credential and need repository `push` or `admin` access, rechecked before every turn and every 5 minutes.
-- **Drops and liveness:** Clean detaches (or drops with nothing pending) keep ownership for `PLANNER_ATTACH_GRACE_MS` (default 2 minutes). `resumable-sessions` clients with open questions or unacknowledged answers keep them until reconnecting or ending. The server pings every `AGENT_CONNECTION_PING_MS` (15 s) and closes silent links after `AGENT_CONNECTION_TIMEOUT_MS` (2 minutes), capped at `AGENT_CONNECTION_MAX_SILENCE_MS` (15 minutes) even if a proxy drains queued frames.
-- **Workers and unattached docs:** Background summary and research workers run as isolated sessions on the attached client (`BACKGROUND_JOBS=off` disables them and `/research`). When no client is attached, `@chopin` and `invoke_planner` wait up to 30 seconds while a paired machine starts its Planner, then return `planner-not-attached` without queuing.
+- Requires no `MODEL` (if set, passed as a hint) and refuses `HARNESS_AUTH`.
+- Uses the AI accounts users connect on `/ai-accounts` through Chopin's credential proxy.
+- Clean detaches keep ownership for `PLANNER_ATTACH_GRACE_MS` (2 minutes); unexpected drops with open questions hold indefinitely for `resumable-sessions` clients.
+- Server pings every `AGENT_CONNECTION_PING_MS` (15 s), drops silent links after `AGENT_CONNECTION_TIMEOUT_MS` (2 min), and caps total silence at `AGENT_CONNECTION_MAX_SILENCE_MS` (15 min).
 
-See [Remote Planner](hosted-agent.md#remote-planner) and [Agent connection](agent-connection.md).
+### `atomic`
 
-## Prerequisites
+> [!WARNING]
+> **`HARNESS=atomic` runs every Planner session as the server process's user with no OS sandbox.** Direct writing tools (`bash`, `edit`, `write`, `kill`, `subagent`, `todo`, `intercom`) stay blocked, but local file reads, `HARNESS_EXTENSIONS`, `ATOMIC_CODING_AGENT_DIR`, operator MCP servers, and verified checkout `.atomic/settings.json` packages run with the server user's authority. Use `copilot-sdk` or `remote` for isolation.
 
-- Docker (for container deployment) or Bun `1.4.5` (for running from source).
-- A reachable PostgreSQL 17 database with migration privileges.
-- A stable HTTPS domain with TLS termination and WebSocket proxying.
-- Outbound HTTPS to GitHub and your model provider.
-- When `AGENT=on` (default) or `CONVERSATION_PLAN=on`, a server-side classifier key (`OPENAI_API_KEY` or `JEV_API_KEY`) for [Decisions](#decisions).
-- A GitHub App owned by your deployment, and at least one user with repository push or admin access.
-- Active Copilot seats (for `copilot-sdk`) or model credentials (for `atomic`), plus verified access to GitHub's Copilot MCP `web_search` tool if using `/research`.
+- Requires `HARNESS_AUTH=auto` (loopback `127.0.0.1` only; reads host Atomic login and env keys) or `HARNESS_AUTH=ai-gateway` (any bind; uses `AI_GATEWAY_API_KEY`).
+- Requires exact `MODEL` (`provider/model` in Atomic's catalog).
+- Uses a verified `checkout` from MCP [`invoke_planner`](local-agent-mcp.md#hand-an-instruction-to-the-planner) or a private `$XDG_STATE_HOME/chopin/planner/<doc-id>` folder (mount `/var/lib/chopin` in Docker). Sessions do not persist across restarts; provider 429s share one cooldown up to 60 s.
 
 ## Register the GitHub App
 
-Create one GitHub App per deployment using your exact public `APP_ORIGIN`:
+Create one GitHub App per deployment using your exact `APP_ORIGIN`:
 
 ```text
 Homepage URL: <APP_ORIGIN>
@@ -106,14 +65,8 @@ Callback URL: <APP_ORIGIN>/auth/github/callback
 Setup URL:    <APP_ORIGIN>/auth/github/setup
 ```
 
-Configure these App settings:
-
-1. Enable **Expire user authorization tokens**.
-2. Leave **Request user authorization (OAuth) during installation** unchecked.
-3. Disable webhooks.
-4. Make the App installable on **Any account**.
-5. Leave Device Flow disabled unless running [local device-flow sign-in](#local-device-flow-sign-in).
-6. Grant these repository permissions (explained in [Authentication](authentication.md#repository-permissions)):
+1. Enable **Expire user authorization tokens**; disable **OAuth during installation**, **webhooks**, and **Device flow** (unless running `AUTH_MODE=local`).
+2. Allow installation on **Any account** and grant these repository permissions (explained in [Authentication](authentication.md#repository-permissions)):
 
 ```text
 Contents:        Read and write
@@ -126,93 +79,62 @@ Issues:          Read-only
 Metadata:        Read-only (automatic)
 ```
 
-If using `GITHUB_ALLOWED_ORGANIZATIONS` or `GITHUB_ALLOWED_TEAMS`, also grant this organization permission, install the App on each organization they name, and have an owner of each accept it; see [Organization admission](authentication.md#organization-admission):
+If using `GITHUB_ALLOWED_ORGANIZATIONS` or `GITHUB_ALLOWED_TEAMS`, also grant this organization permission and have an owner accept it on each organization (see [Organization admission](authentication.md#organization-admission)):
 
 ```text
 Members:         Read-only
 ```
 
-7. To let paired machines push commits and open draft PRs as the App's bot, configure `GITHUB_APP_ID` and a private key following [GitHub App identity](github-app-identity.md).
+3. For pool runners to push branches and open PRs as `<app>[bot]`, configure `GITHUB_APP_ID` and the private key following [GitHub App identity](github-app-identity.md).
 
 ## Runtime configuration
 
-Store secrets in your platform's secret manager or a mode-`0600` environment file outside Git. Never bake `.env` into Docker images. Generate `SESSION_ENCRYPTION_KEY` with `openssl rand -hex 32`.
+Store secrets in a secret manager or a mode-`0600` env file outside Git. Generate `SESSION_ENCRYPTION_KEY` with `openssl rand -hex 32`.
 
-| Variable                             | Default             | What it controls                                                                                                                                                                                             |
-| ------------------------------------ | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `STORAGE_DRIVER`                     | `postgres`          | Storage backend (`postgres` is the only production value).                                                                                                                                                   |
-| `DATABASE_URL`                       | required            | `postgres://` or `postgresql://` connection string (never logged).                                                                                                                                           |
-| `APP_ORIGIN`                         | required            | Exact public origin with no path or trailing slash (HTTPS required except loopback).                                                                                                                         |
-| `PREVIOUS_ORIGINS`                   | empty               | Comma-separated old origins when migrating domains; keeps logins, paired machines, Origin checks, and old links working (see [Moving to a new origin](#moving-to-a-new-origin)).                             |
-| `GITHUB_APP_SLUG`                    | required            | Lowercase slug from your GitHub App's URL.                                                                                                                                                                   |
-| `GITHUB_APP_CLIENT_ID`               | required            | GitHub App OAuth Client ID (not the numeric App ID).                                                                                                                                                         |
-| `GITHUB_APP_CLIENT_SECRET`           | required (hosted)   | OAuth Client Secret for user token exchange/refresh (unused under `AUTH_MODE=local`).                                                                                                                        |
-| `GITHUB_APP_ID`                      | empty               | Numeric GitHub App ID for paired machines' repository-scoped tokens (requires private key below; see [GitHub App identity](github-app-identity.md)).                                                         |
-| `GITHUB_APP_PRIVATE_KEY_FILE`        | empty               | Path to mode-`0600` `.pem` private key file read at startup.                                                                                                                                                 |
-| `GITHUB_APP_PRIVATE_KEY`             | empty               | Inline PEM text with `\n` line breaks (do not combine with `GITHUB_APP_PRIVATE_KEY_FILE`).                                                                                                                   |
-| `GITHUB_ALLOWED_USERS`               | empty               | Comma-separated allowed GitHub usernames, checked first (see [Instance admission](authentication.md#instance-admission)).                                                                                    |
-| `GITHUB_ALLOWED_ORGANIZATIONS`       | empty               | Comma-separated allowed GitHub organizations; requires **Members: Read-only** accepted on each organization's installation (see [Organization admission](authentication.md#organization-admission)).         |
-| `GITHUB_ALLOWED_TEAMS`               | empty               | Comma-separated allowed GitHub teams as `org/team-slug`; needs `GITHUB_APP_ID` and **Members: Read-only** on each team's organization (see [Team admission](authentication.md#team-admission)).              |
-| `SESSION_ENCRYPTION_KEY`             | required            | Exactly 64 hex characters; encrypts OAuth state and derives database encryption keys for hosted logins, AI keys, and machine stores. Keep constant across releases.                                          |
-| `MACHINE_STORE_URL`                  | empty               | Passwordless `postgresql://` URL for an admin role on PostgreSQL 16+ for each repository's Atomic sessions (see [Agent sessions database for machines](#agent-sessions-database-for-machines)).              |
-| `MACHINE_STORE_PASSWORD_FILE`        | empty               | Path to the machine-store admin password file (do not combine with `MACHINE_STORE_PASSWORD`).                                                                                                                |
-| `MACHINE_STORE_PASSWORD`             | empty               | Machine-store admin password via environment variable.                                                                                                                                                       |
-| `MACHINE_STORE_RETENTION_DAYS`       | never               | Days after a person's machine was revoked before its own database and role are dropped (unset keeps them disabled).                                                                                          |
-| `MACHINE_STORE_OPEN_DATABASES`       | empty               | Comma-separated provider-managed databases left open to all roles that hold no user data (never `postgres`, `template1`, admin DB, machine DBs, or query-capture DBs).                                       |
-| `AUTH_MODE`                          | `hosted`            | `hosted` or `local` (single-machine loopback device-flow login).                                                                                                                                             |
-| `DEMO_PERSONAS`                      | `off`               | Set `on` with `AUTH_MODE=local` on loopback to enable demo collaborators Lily and Felix.                                                                                                                     |
-| `CHOPIN_LOCAL_CREDENTIALS_DIR`       | OS default          | Local mode only: directory for plaintext fallback credentials (must lie outside the repo and cwd).                                                                                                           |
-| `SERVER_HOST`                        | `127.0.0.1`         | Bind address (Docker image sets `0.0.0.0`, which `AUTH_MODE=local` refuses).                                                                                                                                 |
-| `PORT`                               | `8787`              | HTTP and WebSocket listen port (keep `8787` in the provided Docker image unless also updating its healthcheck).                                                                                              |
-| `MODEL`                              | `gpt-6.1-sol`       | Default Planner model (required `provider/model` under `HARNESS=atomic`; optional hint under `HARNESS=remote`; a background worker on a person's own AI accounts uses it only when those accounts offer it). |
-| `HISTORY_MODEL`                      | `MODEL`             | Fast model for one-line History session summaries. On a person's own AI accounts, used only when those accounts offer it; otherwise uses their default.                                                      |
-| `HARNESS`                            | `copilot-sdk`       | Planner runtime: `copilot-sdk`, `atomic`, or `remote`.                                                                                                                                                       |
-| `HARNESS_AUTH`                       | unset               | Harness auth mode (`auto` or `ai-gateway` required for `atomic`; refused for `remote`; `auto` requires loopback).                                                                                            |
-| `HARNESS_EXTENSIONS`                 | unset               | `HARNESS=atomic` only: path-delimited absolute extension/package paths loaded in Planner sessions (not workers).                                                                                             |
-| `PLANNER_ATTACH_GRACE_MS`            | `120000`            | `HARNESS=remote`: ms a detached or empty dropped link keeps ownership (0 to 3600000).                                                                                                                        |
-| `AGENT_CONNECTION_PING_MS`           | `15000`             | `HARNESS=remote`: WebSocket ping interval in ms (1000 to 600000).                                                                                                                                            |
-| `AGENT_CONNECTION_TIMEOUT_MS`        | `120000`            | `HARNESS=remote`: idle/no-pong disconnect timeout in ms (1000 to 600000, > ping interval).                                                                                                                   |
-| `AGENT_CONNECTION_MAX_SILENCE_MS`    | `900000`            | `HARNESS=remote`: absolute silence cap in ms even while output drains (1000 to 3600000, >= timeout).                                                                                                         |
-| `MAX_STORED_IMAGE_BYTES`             | `10485760`          | Max decoded size in bytes for tool-generated images (1 MiB to 256 MiB); larger images resize down before saving.                                                                                             |
-| `HANDOVER`                           | unset               | Set `wait` to boot in standby beside an active writer for zero-downtime deploys (see [Deploys nobody can see](zero-downtime-deploys.md)).                                                                    |
-| `HANDOVER_TURN_WAIT_MS`              | `10000`             | Shutdown grace in ms for active Planner turns to finish (0 to 600000).                                                                                                                                       |
-| `HANDOVER_UNREADY_MS`                | `300`               | Duration in ms that `/api/health/ready` returns `503 draining` before stopping the listener (0 to 60000).                                                                                                    |
-| `HANDOVER_REQUEST_WAIT_MS`           | `1000`              | Grace in ms after stopping the listener for in-flight HTTP calls to finish (0 to 60000).                                                                                                                     |
-| `HANDOVER_PLANNER_WINDOW_MS`         | `10000`             | Reconnect window in ms announced to remote Planners during a restart (0 to 600000).                                                                                                                          |
-| `HANDOVER_HOLD_MS`                   | `20000`             | Max ms a standby server queues non-asset requests before returning `503` (0 to 120000).                                                                                                                      |
-| `CLIENT_DIR`                         | `apps/web/dist`     | Built web frontend folder (required for `/api/health/ready` unless `DEV_CLIENT` is set).                                                                                                                     |
-| `AGENT`                              | `on`                | Set `off` to disable Planner turns and the background-job runner (MCP stays on).                                                                                                                             |
-| `BACKGROUND_JOBS`                    | `on`                | Set `off` to disable background job execution.                                                                                                                                                               |
-| `WEB_RESEARCH`                       | `on`                | Set `off` to disable new public web searches in `/research`.                                                                                                                                                 |
-| `CHAT_ATTACHMENT_MAX_BYTES`          | `1048576`           | Max single Chat file size in bytes (1 to 16 MiB; capped at 1 MiB under `HARNESS=remote`).                                                                                                                    |
-| `CHAT_ATTACHMENT_MAX_COUNT`          | `5`                 | Max files per Chat message (0 to 20; `0` disables Chat uploads).                                                                                                                                             |
-| `CHAT_ATTACHMENT_MAX_TOTAL_BYTES`    | `4194304`           | Max total bytes across all files in one Chat message (up to 64 MiB; capped at 1 MiB under `HARNESS=remote`).                                                                                                 |
-| `TRANSCRIPTION_MODEL`                | `off`               | `off` (browser on-device speech only) or `openai/<model>` (e.g., `openai/gpt-transcribe`) to transcribe dictation server-side using `OPENAI_API_KEY`.                                                        |
-| `TRANSCRIPTION_MAX_BYTES`            | `5242880`           | Max dictation audio upload size in bytes (1 to 25 MiB).                                                                                                                                                      |
-| `RESEARCH_EVIDENCE_TIMEOUT_MS`       | `600000`            | Timeout in ms per public research evidence attempt (2 to 30 minutes).                                                                                                                                        |
-| `COPILOT_CLI_PATH`                   | automatic           | Custom path to the Copilot CLI binary (`copilot-sdk` only).                                                                                                                                                  |
-| `CONVERSATION_PLAN`                  | `off`               | Set `on` to enable conversation-derived Decision cards and Chat research offers (runs independently of `AGENT`).                                                                                             |
-| `DECISIONS_MODEL`                    | auto from key       | Atomic `provider/id` classifier for decisions (defaults to `typesafe/jev-latest` or `openai-decisions/gpt-6-luna` based on which API key is set).                                                            |
-| `DECISIONS_TIMEOUT_MS`               | `30000`             | Per-request classifier timeout in ms (100 to 60000).                                                                                                                                                         |
-| `OPENAI_API_KEY`                     | unset               | Server-only OpenAI key for decisions and optional voice transcription.                                                                                                                                       |
-| `JEV_API_KEY`                        | unset               | Server-only TypeSafe Jev key for decisions.                                                                                                                                                                  |
-| `CONNECTOR_VERSION`                  | bundled CLI version | `chopin` CLI version recommended by `/api/connector/version` and named when a connector is refused (defaults to `apps/connector/package.json`).                                                              |
-| `CHOPIN_BUILD_RESUME_MS`             | `600000`            | Time in ms a running build waits for its machine: after startup to resume, and past its last heartbeat before ending as disconnected (1000 to 3600000).                                                      |
-| `POOL_RUNS_PER_USER`                 | unset (no cap)      | Max concurrent builds and investigations one person may run from the line across the pool (1 to 100). Unset means no cap.                                                                                    |
-| `POOL_PLANNERS_PER_USER`             | unset (no cap)      | Max concurrent Planners one person may run from the line across the pool (1 to 100). Additional Planners wait until one leaves.                                                                              |
-| `CHOPIN_OPERATORS`                   | unset               | Comma-separated GitHub logins of people who manage the [pool](#pool-machines). Unset means no pool.                                                                                                          |
-| `CHOPIN_POOL_ATTESTATION_TENANT`     | unset               | Entra tenant ID whose managed identities' tokens pair Azure VMs as [pool machines](#pool-machines). Set it with the next four, or none of them.                                                              |
-| `CHOPIN_POOL_ATTESTATION_AUDIENCE`   | unset               | Audience pool VMs request from their metadata service: Azure Resource Manager's, `https://management.azure.com/`.                                                                                            |
-| `CHOPIN_POOL_ATTESTATION_RESOURCES`  | unset               | Comma-separated resource-group or Flexible scale set IDs that a pool VM must be in.                                                                                                                          |
-| `CHOPIN_POOL_ATTESTATION_PRINCIPALS` | unset               | Comma-separated object IDs of the user-assigned managed identities allowed to pair.                                                                                                                          |
-| `CHOPIN_POOL_ATTESTATION_IDENTITIES` | unset               | Comma-separated resource IDs of those same identities.                                                                                                                                                       |
-| `POOL_DEFAULT_NEEDS`                 | `os:linux`          | Comma-separated capability labels a pool launch needs when its document names none of that kind.                                                                                                             |
-
-[Automatic participation](conversation-initiative.md) is active whenever the Planner is enabled (solo replies skip the classifier; group turn-taking uses the decisions model). Document writes from the Planner and MCP validate strictly against the Markdown/component dialect with no extra server-side visual gate.
+| Variable                                                                                                      | Default                                              | What it controls                                                                                                         |
+| ------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `STORAGE_DRIVER`                                                                                              | `postgres`                                           | Storage backend (`postgres` only in production).                                                                         |
+| `DATABASE_URL`                                                                                                | required                                             | `postgres://` or `postgresql://` connection string (never logged).                                                       |
+| `APP_ORIGIN`                                                                                                  | required                                             | Exact public origin with no path or trailing slash.                                                                      |
+| `PREVIOUS_ORIGINS`                                                                                            | empty                                                | Comma-separated old origins during domain migration ([Moving to a new origin](#moving-to-a-new-origin)).                 |
+| `GITHUB_APP_SLUG`                                                                                             | required                                             | Lowercase GitHub App URL slug.                                                                                           |
+| `GITHUB_APP_CLIENT_ID`                                                                                        | required                                             | GitHub App OAuth Client ID (not numeric App ID).                                                                         |
+| `GITHUB_APP_CLIENT_SECRET`                                                                                    | required (hosted)                                    | OAuth Client Secret (unused under `AUTH_MODE=local`).                                                                    |
+| `GITHUB_APP_ID`                                                                                               | empty                                                | Numeric App ID for pool runner tokens and team binding ([GitHub App identity](github-app-identity.md)).                  |
+| `GITHUB_APP_PRIVATE_KEY_FILE` / `GITHUB_APP_PRIVATE_KEY`                                                      | empty                                                | Mode-`0600` `.pem` path or inline PEM with `\n` (set at most one).                                                       |
+| `GITHUB_ALLOWED_USERS` / `_ORGANIZATIONS` / `_TEAMS`                                                          | empty                                                | Comma-separated admission lists ([Instance admission](authentication.md#instance-admission)).                            |
+| `SESSION_ENCRYPTION_KEY`                                                                                      | required                                             | 64 hex characters encrypting sessions, AI keys, and store passwords. Keep stable across deploys.                         |
+| `AUTH_MODE`                                                                                                   | `hosted`                                             | `hosted` or `local` (loopback device-flow sign-in).                                                                      |
+| `DEMO_PERSONAS`                                                                                               | `off`                                                | `on` with `AUTH_MODE=local` on loopback enables demo collaborators Lily and Felix.                                       |
+| `CHOPIN_LOCAL_CREDENTIALS_DIR`                                                                                | OS default                                           | Local mode plaintext-fallback credential folder (must lie outside repo/cwd).                                             |
+| `SERVER_HOST` / `PORT`                                                                                        | `127.0.0.1` / `8787`                                 | Bind address (Docker sets `0.0.0.0`) and HTTP/WS port.                                                                   |
+| `CLIENT_DIR` / `DEV_CLIENT`                                                                                   | `apps/web/dist` / unset                              | Built frontend path, or Vite dev origin when developing.                                                                 |
+| `AGENT` / `BACKGROUND_JOBS` / `WEB_RESEARCH`                                                                  | `on` / `on` / `on`                                   | Set `off` to disable Planner+jobs, background jobs, or `/research` web searches.                                         |
+| `HARNESS` / `HARNESS_AUTH` / `HARNESS_EXTENSIONS`                                                             | `copilot-sdk` / unset / unset                        | Planner backend (`copilot-sdk`, `remote`, `atomic`), auth mode, and `atomic` extension paths.                            |
+| `MODEL` / `HISTORY_MODEL`                                                                                     | `gpt-6.1-sol` / `MODEL`                              | Default Planner model and History summary model (required `provider/model` under `atomic`).                              |
+| `AI_GATEWAY_API_KEY`                                                                                          | unset                                                | Required when `HARNESS=atomic` and `HARNESS_AUTH=ai-gateway`.                                                            |
+| `COPILOT_CLI_PATH`                                                                                            | automatic                                            | Custom Copilot CLI path (`copilot-sdk` only).                                                                            |
+| `CONVERSATION_PLAN`                                                                                           | `off`                                                | Set `on` to enable Chat-derived Decision cards and research offers.                                                      |
+| `DECISIONS_MODEL` / `DECISIONS_TIMEOUT_MS`                                                                    | auto from key / `30000`                              | Helper classifier (`provider/id`) and timeout (100–60,000 ms).                                                           |
+| `CONVERSATION_INITIATIVE_MODEL` / `_SILENCE_MS`                                                               | `DECISIONS_MODEL` / `15000`                          | Group Chat turn-taking classifier and quiet wait (1,000–60,000 ms).                                                      |
+| `OPENAI_API_KEY` / `JEV_API_KEY` / `TYPESAFE_API_KEY`                                                         | unset                                                | Server-only API keys for the helper classifier and optional dictation.                                                   |
+| `TRANSCRIPTION_MODEL` / `TRANSCRIPTION_MAX_BYTES`                                                             | `off` / `5242880`                                    | `off` (browser on-device only) or `openai/<model>` (1–25 MiB audio cap).                                                 |
+| `CHAT_ATTACHMENT_MAX_BYTES` / `_COUNT` / `_TOTAL_BYTES`                                                       | `1048576` / `5` / `4194304`                          | Chat file limits (capped at 1 MiB total under `HARNESS=remote`).                                                         |
+| `MAX_STORED_IMAGE_BYTES`                                                                                      | `10485760`                                           | Max decoded tool image size (1–256 MiB); larger images resize down.                                                      |
+| `RESEARCH_EVIDENCE_TIMEOUT_MS`                                                                                | `600000`                                             | Timeout per public research evidence attempt (2–30 min).                                                                 |
+| `PLANNER_ATTACH_GRACE_MS`                                                                                     | `120000`                                             | `remote`: ownership grace after clean detach (0–3,600,000 ms).                                                           |
+| `AGENT_CONNECTION_PING_MS` / `_TIMEOUT_MS` / `_MAX_SILENCE_MS`                                                | `15000` / `120000` / `900000`                        | `remote` WebSocket liveness intervals.                                                                                   |
+| `CONNECTOR_VERSION`                                                                                           | bundled CLI version                                  | Recommended `chopin` version returned by `/api/connector/version`.                                                       |
+| `CHOPIN_BUILD_RESUME_MS`                                                                                      | `600000`                                             | Time a running build waits for its VM to reconnect (1,000–3,600,000 ms).                                                 |
+| `CHOPIN_OPERATORS` / `POOL_DEFAULT_NEEDS`                                                                     | unset / `os:linux`                                   | Pool operators and default capability needs (see [Hosted runner pool](chopin-cli.md#server-configuration-and-pool-api)). |
+| `POOL_PLANNERS_PER_USER` / `POOL_RUNS_PER_USER`                                                               | unset                                                | Optional per-user concurrent pool caps (1–100).                                                                          |
+| `CHOPIN_POOL_ATTESTATION_TENANT` / `_AUDIENCE` / `_RESOURCES` / `_PRINCIPALS` / `_IDENTITIES`                 | unset                                                | Azure VM managed-identity pool pairing config (set all five or none).                                                    |
+| `MACHINE_STORE_URL` / `_PASSWORD_FILE` / `_PASSWORD` / `_RETENTION_DAYS` / `_OPEN_DATABASES`                  | unset                                                | PostgreSQL 16+ server for per-repository Atomic session databases (below).                                               |
+| `HANDOVER` / `HANDOVER_TURN_WAIT_MS` / `_UNREADY_MS` / `_REQUEST_WAIT_MS` / `_PLANNER_WINDOW_MS` / `_HOLD_MS` | unset / `10000` / `300` / `1000` / `10000` / `20000` | Zero-downtime overlapping restart settings ([Deploys nobody can see](zero-downtime-deploys.md)).                         |
 
 ### Decisions
 
-Group turn-taking, reply checks, conversation-derived Decision cards, and research offers all use one classifier configured by `DECISIONS_MODEL`. Startup checks that the model exists in Atomic's registry and its provider key is set:
+Group Chat pacing, reply checks, and `CONVERSATION_PLAN` share one classifier (`DECISIONS_MODEL`):
 
 | `DECISIONS_MODEL`                           | Required env variable(s)                         |
 | ------------------------------------------- | ------------------------------------------------ |
@@ -220,71 +142,23 @@ Group turn-taking, reply checks, conversation-derived Decision cards, and resear
 | `typesafe/jev-latest`                       | `JEV_API_KEY` or `TYPESAFE_API_KEY`              |
 | `cloudflare-workers-ai/@cf/cloudflare/clef` | `CLOUDFLARE_API_KEY` and `CLOUDFLARE_ACCOUNT_ID` |
 
-See Atomic's [classifier models docs](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/docs/models.md#use-classifier-models) for other supported classifiers. Keys come strictly from server environment variables (never saved Atomic logins), while `$ATOMIC_CODING_AGENT_DIR/models.json` can override provider base URLs. `CONVERSATION_INITIATIVE_MODEL` optionally picks a separate classifier for group turn-taking.
+When `DECISIONS_MODEL` is unset, Chopin picks `typesafe/jev-latest` if `JEV_API_KEY`/`TYPESAFE_API_KEY` is set, else `openai-decisions/gpt-6-luna` if `OPENAI_API_KEY` is set. [Automatic participation](chat.md#automatic-participation) runs whenever `AGENT=on`. Document writes validate strictly against the MDX dialect with no server-side visual gate.
 
 ## Deploy the Docker image
 
-The `Dockerfile` builds the web frontend and production server into one container running as unprivileged user `bun`. Pending database migrations run automatically on startup.
-
-```bash
-docker build --tag chopin:local .
-```
-
-To let already-open browser tabs keep loading their old hashed JS/CSS chunks across an upgrade (kept for up to 2 prior builds or 30 days in `apps/web/kept-assets`), pass the running image as `PREVIOUS_IMAGE`:
+The `Dockerfile` builds frontend and server into one container running as user `bun` (UID `1000`) and runs pending migrations on startup. Pass the running image as `PREVIOUS_IMAGE` so open browser tabs keep loading previous JS/CSS chunks across upgrades (kept up to 2 prior builds or 30 days):
 
 ```bash
 docker build --build-arg PREVIOUS_IMAGE="$(docker inspect --format '{{.Image}}' chopin)" --tag chopin:next .
+docker run --detach --name chopin --restart unless-stopped \
+  --env-file /etc/chopin/chopin.env --publish 127.0.0.1:8787:8787 chopin:next
 ```
 
-Write your config to a mode-`0600` file (such as `/etc/chopin/chopin.env`):
+Configure your reverse proxy (Caddy/Nginx) to terminate TLS at `APP_ORIGIN` (root `/`), forward `Host`, `Origin`, `Authorization`, `Sec-WebSocket-Protocol`, and `Sec-WebSocket-Extensions`, proxy WebSockets on `/ws`, `/ws/sidebar`, and `/api/v1/agent`, and preserve Chopin's `x-chopin-refusal: 1` header.
 
-```dotenv
-STORAGE_DRIVER=postgres
-DATABASE_URL=postgresql://<user>:<password>@<database-host>:5432/<database>
-APP_ORIGIN=https://chopin.example
-GITHUB_APP_SLUG=<app-slug>
-GITHUB_APP_CLIENT_ID=<client-id>
-GITHUB_APP_CLIENT_SECRET=<client-secret>
-GITHUB_ALLOWED_USERS=<comma-separated-logins>
-GITHUB_ALLOWED_ORGANIZATIONS=
-GITHUB_ALLOWED_TEAMS=
-SESSION_ENCRYPTION_KEY=<64-hex-character-key>
-AGENT=on
-MODEL=gpt-6.1-sol
-HARNESS=copilot-sdk
-BACKGROUND_JOBS=on
-WEB_RESEARCH=on
-```
+`compose.yaml` and `compose.local.yaml` are for local dev and Coolify, not hardened production stacks.
 
-Start the container behind a reverse proxy on loopback or a private Docker network:
-
-```bash
-docker run --detach \
-  --name chopin \
-  --restart unless-stopped \
-  --env-file /etc/chopin/chopin.env \
-  --publish 127.0.0.1:8787:8787 \
-  chopin:local
-```
-
-### Reverse proxy requirements
-
-Configure your reverse proxy (such as Caddy or Nginx) to:
-
-- Terminate TLS for the exact `APP_ORIGIN` and serve Chopin at `/` (no subpath prefix).
-- Forward original `Host` and `Origin` headers.
-- Support WebSocket upgrades on `/ws`, `/ws/sidebar`, and (for `HARNESS=remote`) `/api/v1/agent`.
-- Preserve `Authorization`, `Sec-WebSocket-Protocol`, and `Sec-WebSocket-Extensions` (enables WebSocket compression, shrinking large document loads ~6x).
-- Pass Chopin response headers unchanged (especially `x-chopin-refusal: 1` so browsers tell Chopin refusals apart from proxy errors).
-- Redirect alternate hostnames to `APP_ORIGIN` (except paths kept during a [domain migration](#moving-to-a-new-origin)).
-
-## Checked-in Compose files
-
-The repository's `compose.yaml` and `compose.local.yaml` are for local development and Coolify, not a hardened production stack. `bun run db:up` and `bun run docker:up` bind ports `5432` and `8787` using `compose.local.yaml`; run them only on a trusted development machine. For Coolify deployments, set `APP_ORIGIN=https://${SERVICE_FQDN_APP}` and supply all secrets as runtime variables (see [PR preview testing](preview-testing.md)).
-
-## Deploy from source
-
-Build the web UI, run database migrations, and start the server in order:
+### Deploy from source
 
 ```bash
 bun install --frozen-lockfile
@@ -293,174 +167,49 @@ bun run migrate
 exec bun apps/server/src/main.ts
 ```
 
-`bun run migrate` validates the full runtime environment, and `bun run start` does not build the frontend or run migrations. Run the server under a supervisor that restarts on **all** exits (including exit code `0`), because some lease-loss shutdowns exit cleanly.
+Run under a supervisor that restarts on all exits (including exit `0`, used on lease-loss shutdowns). For `AUTH_MODE=local` evaluation on loopback (`127.0.0.1`), run from source rather than Docker (see [Local device-flow sign-in](authentication.md#local-device-flow-sign-in)).
 
-## Local device-flow sign-in
+### Health endpoints and smoke test
 
-`AUTH_MODE=local` lets you evaluate Chopin on your own computer without a GitHub App client secret. It requires loopback `SERVER_HOST` (`127.0.0.1`) and `APP_ORIGIN`, so run it from source rather than the Docker image (which binds `0.0.0.0`):
+- `GET /api/health/live`: `200 live` (or `200 standby` with `HANDOVER=wait`). In-memory only.
+- `GET /api/health/ready`: `200 ready` once holding the writer lease with startup complete and built UI present; else `503`. Route traffic only to ready slots.
 
-```bash
-bun install --frozen-lockfile
-bun run build
-AUTH_MODE=local APP_ORIGIN=http://127.0.0.1:8787 GITHUB_APP_SLUG=<app-slug> \
-  GITHUB_APP_CLIENT_ID=<client-id> SESSION_ENCRYPTION_KEY=<64-hex-character-key> \
-  DATABASE_URL=<database-url> bun run migrate
-AUTH_MODE=local APP_ORIGIN=http://127.0.0.1:8787 GITHUB_APP_SLUG=<app-slug> \
-  GITHUB_APP_CLIENT_ID=<client-id> SESSION_ENCRYPTION_KEY=<64-hex-character-key> \
-  DATABASE_URL=<database-url> exec bun apps/server/src/main.ts
-```
-
-Enable **Device Flow** on your GitHub App and keep expiring user tokens enabled. Tokens save to your OS keychain (or a consented local file) and restore across restarts. Logging out deletes the local token without revoking the GitHub App authorization on GitHub. See [Local device-flow sign-in](authentication.md#local-device-flow-sign-in).
-
-## First-start smoke test
-
-Startup validates config, PostgreSQL connectivity, migrations, the writer lease, and harness safety. GitHub App permissions and model access are checked lazily on first use. After deploying:
-
-1. Check the startup log to confirm your admission policy (`restricted` or `unrestricted`).
-2. Sign in with GitHub and confirm redirect back to `APP_ORIGIN`.
-3. Install the GitHub App on a test repository and confirm the repository picker lists it.
-4. Create a document, open it in a second tab, and verify live editing and cursors.
-5. Send an `@chopin` message to verify model connectivity.
-6. Run `/research` with a short prompt to verify GitHub Copilot MCP `web_search` access.
-7. Optionally call `list_documents` from a local coding agent over `/mcp`.
-
-### Health endpoints
-
-Two unauthenticated endpoints return short plain-text status words (`GET` and `HEAD`), reading in-memory state only (zero DB queries):
-
-- **`GET /api/health/live`:** `200 live` when running, or `200 standby` while waiting for the writer lease (`HANDOVER=wait`). Used by Docker's `HEALTHCHECK`.
-- **`GET /api/health/ready`:** `200 ready` once holding the writer lease with startup recovery finished, PostgreSQL verified, and `apps/web/dist/index.html` present; otherwise `503 standby`, `503 starting`, or `503 draining`. Route live traffic only to ready instances.
+After deploy: check startup admission logs, sign in, install the App on a test repo, test two-tab live editing, send `@chopin`, run `/research`, and optionally test `list_documents` over `/mcp`.
 
 ## Operations
 
-### Backups and restore
-
-Back up PostgreSQL consistently with your provider's backup tools and test restores regularly. Always stop Chopin before restoring a backup; startup re-verifies migration checksums, claims a fresh writer lease, and clears old process-local sessions.
-
-### Upgrades
-
-**Simple stop-then-start upgrade:**
-
-1. Back up PostgreSQL and keep the previous Docker image tag.
-2. Stop the running Chopin container.
-3. Start the new container (migrations apply automatically before serving).
-4. Re-run smoke checks if auth or migrations changed.
-
-For zero-downtime upgrades using `HANDOVER=wait` and two container slots behind Caddy, see [Deploys nobody can see](zero-downtime-deploys.md).
-
-During a graceful stop, Chopin closes WebSockets with code `1012` (service restart). Browser tabs stagger reconnection over 1 second, stay silent for 5 seconds while preserving unsent edits, and reload only if a missing JS chunk (`404` under `/assets/`) matches a newer build and the tab has no unsaved edits (building with `PREVIOUS_IMAGE` prevents even that reload). Because migrations are forward-only and checksummed, never edit an applied migration; rolling back across new migrations requires restoring a pre-upgrade backup.
-
-### Moving to a new origin
-
-Because hosted logins encrypt to `APP_ORIGIN`, migrating from `https://old.example.com` to `https://new.example.com` without forcing everyone to sign in again takes three steps:
-
-1. Add `https://new.example.com/auth/github/callback` to your GitHub App beside the old callback, and update the Homepage and Setup URLs to the new origin.
-2. Serve the new domain while keeping the old domain proxying `/mcp`, `/api`, `/connector*`, `/auth/github/callback`, and `/auth/github/setup` to Chopin (redirecting normal browser routes to the new domain).
-3. Restart Chopin with `APP_ORIGIN=https://new.example.com` and `PREVIOUS_ORIGINS=https://old.example.com`.
-
-Logins re-encrypt under `APP_ORIGIN` on first use. Once you retire the old domain, remove `PREVIOUS_ORIGINS` (never keep an uncontrolled domain in `PREVIOUS_ORIGINS`).
-
-### Machines and their sessions
-
-Pool machines isolate every agent and Planner: on Linux in an MXC sandbox of its own, and on Windows in its own Windows isolation session. See [Isolated agent sessions](sessions/README.md), [Agents in Linux MXC sandboxes](sessions/linux.md), [Agents in Windows sessions](sessions/windows.md), and [Sandbox](chopin-cli.md#sandbox).
-
-- **Supported hosts:** x86_64 Linux with MXC's packages and AppArmor profiles, or Windows 11 26H2 or later. macOS and Linux on Arm cannot run Chopin work.
-- **Protocol 8 enforcement:** Servers accept work only from protocol 8 connectors declaring isolated execution (`mxc`, `windows`, or an older connector's `nvx`), rejecting older connectors with `connector-update-required` (naming the release to make the pool machine's image again with). Unsupported machine problems are recorded with the machine (`machines.vm_problem`, migration 051).
-- **First-connect downloads:** Linux machines install the pinned MXC and Node.js and build each agent's read-only tools (`atomic@0.10.30` + `@bastani/atomic-acp@0.0.29` for `--agent atomic`, or `@github/copilot@1.0.114` for `--agent copilot`); a pool image does this at `chopin connect --prepare`. Windows machines install MXC and build a read-only tools directory for the agent.
-- **Internal hosts:** Pass `--sandbox-host <host>` to `chopin connect` (as the image's `--prepare` does) to let isolated agents reach internal registries or Git mirrors.
-
-### Machine resources
-
-Connectors report host capacity and active limits on every request (`chopin-connector-host-processors`, `chopin-connector-host-memory-mib`, `chopin-connector-resources`, `chopin-connector-agent-sizes`, `chopin-connector-builds`), and the pool's list (`GET /api/pool/machines`) shows them. Chopin tells each pool machine the limits of its size in `wait_for_work` (see [Pool machines](#pool-machines)). See [Linux CPU and memory share](sessions/linux.md#its-cpu-and-memory-share) and [Windows CPU and memory share](sessions/windows.md#its-cpu-and-memory-share) for enforcement details.
-
 ### Pool machines
 
-Pool machines are server-owned machines that pull work from the same line as every connected user machine (see [The pool](chopin-cli.md#the-pool)). Set `CHOPIN_OPERATORS` to the GitHub logins of people who manage the pool (each must have signed in to Chopin once). Operators authenticate with their browser sign-in or with `Authorization: Bearer <GitHub token>` (such as from `gh auth token`) for deploy scripts.
+Set `CHOPIN_OPERATORS` (and `CHOPIN_POOL_ATTESTATION_*` for Azure VMs) so server-owned Linux and Windows pool VMs run remote Planners, investigations, and builds. Operators adjust runner sizes (default 8 vCPU / 32 GB RAM) on the **Runners** page (`/runners`). See [Hosted runner pool and `chopin` CLI](chopin-cli.md) for the complete `/api/pool/*` API, runner lifecycle, VM image preparation, and troubleshooting, and [Isolated agent sessions](sessions/README.md) for Linux MXC and Windows isolation setup.
 
-- **Pair a machine:** `POST /api/pool/pairing-keys` with `{ "label": "<name>", "ttlMinutes": 15 }` returns a one-time key (`chopin_pk_…`, stored by Chopin only as its digest) valid for up to 1 hour (default 15 minutes). Minting a new key for the same label replaces an unused one; pairing a live pool label replaces that machine. Pass the key to `chopin connect --pool` in `CHOPIN_POOL_KEY` (never on the command line). Pairing (`POST /api/connector/pairings` with `{ "label": "<name>", "pool": true, "key": "chopin_pk_…" }`) spends the key in one write, so only one of two machines given the same key pairs. An unknown, spent, expired, or other-label key returns `pool-key-invalid` (`403`), and any key returns `pool-disabled` (`404`) while `CHOPIN_OPERATORS` is empty. Reconnects use the issued machine token.
-- **Pair an Azure VM by its managed identity:** Give the pool's VMs a user-assigned managed identity with no Azure role, and set `CHOPIN_POOL_ATTESTATION_TENANT` (the Entra tenant ID), `CHOPIN_POOL_ATTESTATION_AUDIENCE` (`https://management.azure.com/`), `CHOPIN_POOL_ATTESTATION_RESOURCES` (comma-separated resource-group IDs, `/subscriptions/<sub>/resourceGroups/<rg>`, or Flexible scale set IDs), `CHOPIN_POOL_ATTESTATION_PRINCIPALS` (the identities' object IDs) and `CHOPIN_POOL_ATTESTATION_IDENTITIES` (their resource IDs). A VM then pairs without an operator's key: `chopin connect --pool --attest https://management.azure.com/ [--attest-client-id <client ID>]` gets its identity's token from the VM's metadata service and sends it (`POST /api/connector/pairings` with `{ "pool": true, "attestation": "<token>" }`). The audience is Azure Resource Manager's because Azure names the VM (`xms_az_rid`) and the identity (`xms_mirid`) only in tokens for its own resources, never for a custom audience such as an `api://` app registration; HashiCorp Vault's Azure auth uses it for the same reason. An identity with no role can do nothing with such a token in Azure. Chopin verifies the token with `jose`: RS256 with one of the tenant's signing keys, the tenant's v1 issuer (`https://sts.windows.net/<tenant>/`), the audience, and the times (five minutes of skew). Then it checks the version (`1.0`), the tenant, that the token is one of the allowed identities' by both object ID (`oid`) and resource ID (`xms_mirid`), and that it names one virtual machine (`xms_az_rid`) in an allowed resource group or scale set (never a Uniform scale set, whose instances share one ID); it labels the machine with the VM's name. Chopin rereads the tenant's signing keys once a day, and at most once a minute for a key it hasn't seen. While it can't read them, pairing returns `unavailable` (`503`) and the machine tries again. A VM pairs this way only once: another pairing of it, at the same time or after its machine was revoked or retired, returns `attestation-in-use` (`409`), so a retired VM can't come back for work. Pair a reimaged VM with an operator's one-time key, or replace it with a new VM. Other refusals are `attestation-invalid` and `attestation-not-a-vm` (`403`; the server log says which check failed) and `attestation-disabled` (`404`). Give the pool its own resource group: anyone who can create VMs there can pair one.
-- **Scaler tokens:** `POST /api/pool/scaler-tokens` with `{ "name": "<purpose>" }` returns `chopin_sc_…`, stored by Chopin only as its digest. It can read the pool's demand, drain, undrain, and retire pool machines, and fence VMs, and nothing else, until `DELETE /api/pool/scaler-tokens/<id>`.
-- **Fence a VM that never paired:** Before deleting such a VM, the scaler calls `POST /api/pool/attestations/fence` with `{ "resourceId": "<its resource ID>" }` (scaler token or operator). The ID must be the VM's full ID as Azure gives it (`/subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.Compute/virtualMachines/<name>`, any case); anything else returns `invalid-request` and fences nothing. `204` means the VM is fenced and can never pair by attestation, so it can't pair and get work before it's deleted. `409 attestation-in-use` names the live machine that paired as that VM; the scaler retires that machine first. Once that machine is retired or revoked, nothing live has the VM, so a fence returns `204` (the VM still never pairs again). A scaler whose delete of a retired VM failed can fence and delete it on its next run. If a fence and a pairing of one VM race, exactly one wins.
-- **Capabilities:** Each connector sends `chopin-connector-capabilities` (`os:linux` or `os:windows`, `arch:x64`, plus each `--capability`) on every request, and Chopin routes only matching documents there.
-- **Status:** `GET /api/pool/machines` reports each pool machine's connection state, `chopin` version, sandbox, draining status, capabilities, active/waiting counts, and resources (never user identities). Besides operators, a dedicated status token minted via `POST /api/pool/status-tokens` (`{ "name": "<purpose>" }` → `chopin_ps_…`) can read this endpoint and nothing else until `DELETE /api/pool/status-tokens/<id>`.
-- **One VM per document (runners):** A pool machine serves one document in its life. The first launch of a document that the line places on a spare (a connected pool machine that isn't leased, spent or draining) leases it as that document's **runner**, written to storage before the machine is offered anything. From then on, the document's Planner, builds and investigations all run there, whoever starts them, each with its own requester's identity in its own sandbox; nothing of the document runs anywhere else, and the runner takes nothing of any other document. A document has at most one live runner (the database refuses a second). One state machine decides each runner's life (`apps/server/src/experiments/runner-machine.ts`), and every path feeds it events:
-  - **Released:** once, for 10 minutes, nothing of its document has run or waited there and its Planner has been idle with its last turn saved (a Planner that has run no turn counts as saved), or wasn't there; or after 4 hours idle with its last turn not saved, its document told what was dropped. Released, the runner closes, its Planner's copy ends, and only then is it spent. The document's Planner takes a fresh runner on its next turn.
-  - **Closing:** 24 hours after its lease, when its document needs what it hasn't (its OS changed), or when its connector drains. It starts nothing new, Planner turns included: a turn asked of its Planner is refused there, and waits for the next runner. A turn is checked against the clock and the document's needs at the moment it is asked, so a runner past its 24 hours refuses it before any poll has closed it; saving a document's needs returns only after its runner has heard them. That check and the turn's start are one step: a turn it lets through counts as running from then, so a runner that closes before the turn is sent keeps it to its end. Its Planner stops as soon as it is idle with its turn saved, or, with its turn not saved, 10 minutes after its last turn ended on an OS switch and 1 hour on its life or a drain, its document told what was dropped. It is spent once nothing of its document runs there.
-  - **Start deadline:** a Planner sent to a runner that hasn't attached within 10 minutes (five times the 2 minutes a machine's Planner has before its people are told it isn't answering) closes the runner: its copy ends, the runner is spent, and the document takes a fresh VM, its Chat told it moved to a new machine. A Planner whose backend the connector says exited before it attached twice in a row (`POST /api/connector/planner/failure`; one exit alone may be a blip the connector's next try gets past) closes its runner the same way at once, rather than holding the VM for the rest of the 10 minutes, and its Chat is told it stopped before it started. That is only for a failure that is the machine's to fix (its program, its files, what it may run). One that is the person's (their AI provider refused the key, or its quota or rate limit was reached) keeps its runner, since no fresh VM fixes it, and its status says why from the second exit so they can fix their account; only its start deadline closes that runner. Each move says in Chat why the machine last said it failed. After 2 such misses in a row, the document takes no new VM until someone asks its Planner again or an operator resets the start breaker, and its status says why, with that last reason.
-  - **Start breaker:** a failure every VM shares (one image, one bad setting) can't be fixed by a fresh VM, only made more of. Once Planners fail to start on 3 runners in a row, for at least 2 documents, with none attaching anywhere between, the pool's start breaker opens: no Planner takes a runner and none asks the scaler for a VM, and each waiting document's status says the pool can't start sessions right now (its runner status says `waiting` with `reason: "pool-start-paused"` and no position). After 5 minutes it is half-open: one Planner tries a runner, so demand asks for one VM, for the Planner first in line, however many wait. If it attaches, the breaker closes and the rest take runners again; if it fails too, the breaker opens again and waits twice as long, up to an hour. A try that ends neither way (its VM is lost, its document is closed or moves to another OS, or nothing is heard of it within a minute past its start deadline) is given up: the breaker opens again and waits as long as last time. Any Planner attaching on the pool closes it. So does an operator with `POST /api/pool/start-breaker/reset`, the one lever after fixing what kept Planners from starting: it also clears every document's 2-miss stall, asks again at once for each stalled document with messages waiting in its Chat's line (for whoever sent the first, so nobody sends again), and logs the operator's login with what it did. A stalled document with nothing waiting is placed again once someone uses it. Each change tells every waiting document where it stands. One document failing alone never opens it, however often it is asked for: that is its own fault, which its 2-miss stall bounds, and it holds nobody else back. Nor does a miss whose machine last said it was the person's to fix (their AI account), as a breaker counts a server's faults and never its client's: people with bad keys never pause the pool for everyone. Builds and investigations aren't held back.
-  - **Gone:** a runner whose connection ended, that didn't come back within 2 minutes of a restart, or that an operator revoked stays its document's until every copy taken from it (its Planner's, its builds') has ended, then is spent; its document leases nothing else meanwhile. What ran there goes back in line, or is reported, once its copy ends.
-  - **Spent:** in the step that spends it, Chopin revokes whatever of it anyone could still use (its Planner's credential and link, AI launches, App tokens and database login), then writes the spend to the database. A spent machine never takes work again: the scaler drains, retires and replaces it.
-  - **One decider:** every request of a runner (drain, undrain, retire, a connector draining, a turn asked, a restart's adoption) is an event its state machine accepts or refuses, decided on what is so at that moment, and a drain mark it accepts is stored before it is taken as so.
-  - **What a runner owes stays until done:** ending a copy, revoking its credentials, and writing its spend are kept in the runner's state until each succeeds. One that fails (the database is unreachable, say) is retried on every settle, in order, and the runner counts as spent only once the database says so; meanwhile it stays its document's live runner.
-  - After a restart, a live runner is read back open, with a Planner it may still have: one that doesn't attach again within 2 minutes has its copy ended again before the runner takes its document's next turn. Whether its Planner's last turn was saved is stored with the runner: cleared before each turn starts (a turn doesn't start where it can't be), and set as its client says the turn was saved or not, on the link that ran it or on its next one after a restart. Only the turn begun last counts: what its client says of an older turn changes nothing, however late it arrives. A background job's files are stored as unsaved from its turn's start until the job itself says they are saved, and until then its Planner isn't saved either. What the Planner's client says of its own turns is still stored meanwhile, so once the last job says its files are saved, a Planner whose own last turn was saved is stored, and read back after a restart, as saved. Read back saved, it is released at the usual 10 minutes idle; not saved, it keeps its files to its save bound or 4 hours, then drops them saying so; not known (a restart came before its client said), the same, but saying Chopin couldn't confirm its files were saved. A runner whose connector says it runs its document's Planner keeps it, even before anyone asks for it again, since the database says the runner is that document's.
-  - **No machine of its OS:** a document whose OS the pool has no VM of at all (none connected, paired or being made, say Windows while the scaler makes none) waits, never refused and never silently: its runner status says `waiting` with `reason: "no-machine-for-os"`, Chat says `No Windows machines are available in this pool yet`, and demand lists it as unplaceable (`no-capable-connected`). Its OS choice stays, and it runs as soon as a VM of that OS connects. This holds before a pool's first VM too: wherever pool machines pair by attestation, a scaler token is live, or a pool machine has paired, a Planner asked for waits in line while no machine is connected, so a scaler can start the pool from none. A spare counts as coming for a document only where the line would let it take that document's work.
-- **Runner sizes:** One size per OS for new pool VMs, in cores at 4 GB of memory per core: Linux 2, 4, 8, 16 or 32, and Windows 4, 8, 16 or 32. Both start at 8. An operator changes them on the Runners page (`/runners`) or with `PUT /api/pool/sizes` (`{ "linux": 16, "windows": 8 }`, either alone); a value off that OS's ladder returns `invalid-request`, and a scaler token can't set them. A pool VM reports what it is as capability labels: exactly one OS (`os:linux` or `os:windows`) and exactly one `size:<cores>` on that OS's ladder, the size it was made at. Chopin refuses a pool VM's pairing, and every connection of it, without them, with `422 pool-labels-invalid` and words naming what is missing or wrong; a pairing key isn't spent by a refused pairing. A pool VM stored before this check without them shows under `none` in the demand's counts, and nothing is placed on it. A spare takes a document only when it has the document's needs, its OS (`os:linux` unless the document names `os:windows`) and that OS's size; a runner keeps its size until it is spent, so a resize never strands its document's work. VMs already running keep their size, and spares of another size take nothing new. Every runner of a size runs its agents under the same limits, whatever VM it lands on: Chopin tells a pool machine's connector, as it connects and with each `wait_for_work` answer, the limits a host of exactly its size would default to (all of its cores, and its 4 GB per core less what the machine keeps for itself: 8 CPUs and 28 GiB for `size:8`), which the connector holds to its host. A VM of more memory than its size, as an instance mix makes when that size's own is out of capacity, gets no more. A new size reaches only the VMs your next pool deploy makes, so until then each OS's card on the Runners page says how many connected VMs were made at another size (for example, `3 VMs at 16 vCPU; new VMs are 8 vCPU after the next pool deploy`), and says nothing more where they all agree. `GET /api/connector/machines` gives those sizes per OS as `made` (`[{ "cores": 16, "machines": 3 }]`).
-- **Isolation on a runner:** Every launch on a runner has its own per-launch accounts and folders, inside a VM that serves only one document's launches and is deleted after use. On Linux the launches share the VM's kernel, so a kernel escape from one launch would reach the live tokens of the same document's other launches running there at that moment, and the VM's own secrets: their per-launch GitHub App tokens are for that one repository, and their AI tokens are their requesters' own. The exposure is bounded because the VM serves only that one document, credentials exist only while that document's launches run, and spent VMs are deleted.
-- **Caps:** Unset by default—everything that fits starts while room exists, and people take turns when full. Set instance defaults with `POOL_PLANNERS_PER_USER` and `POOL_RUNS_PER_USER` (applying across the pool), or override one user via `PUT /api/pool/caps/<user id>` (`{ "planners": 1, "runs": 2 }`).
-- **Updates and removal:** Drain a pool machine (`POST /api/pool/machines/<id>/drain`, below) to finish active work (busy Planners stay until idle) before it is replaced. `POST /api/pool/machines/<id>/revoke` revokes a pool machine, returning unclaimed work to the line or stopping active runs with an error.
-- **Scaling:** `GET /api/pool/demand` gives an autoscaler each pool machine's state (including `leased`, `closing` and `spent`), the Azure VM it is (`resourceId`, when it paired by attestation), free room (build slots and Planner memory minus connector-held work), active work, idle time, and the documents that need a new runner and that no spare takes now (`unplaceable`, grouped by what a spare needs, with the count of documents, the oldest wait, and `no-room` or `no-capable-connected`; work waiting for room on its document's open runner isn't counted), the runner sizes (`sizes: { linux, windows }`), per OS (`counts`: `linux`, `windows`, and `none` for a pool machine that reports no OS, which is logged as a deploy error) its runners, ready spares, spent VMs, VMs paired but not yet connected, and documents waiting for a runner, and the start breaker (`startBreaker`: `{ state: "closed" }`, or `open` or `half-open` with `openedAt`, `retryAt` and `probing` while its one try runs). A Planner the breaker holds back is in neither `unplaceable` nor `waiting`, so the scaler makes no VM for it. Every 10 minutes, the server logs each document that has waited longer than that for a runner. `POST /api/pool/machines/<id>/drain` marks a spare or a spent machine draining server-side across restarts (`DELETE` lifts it from a spare made at its OS's current size, which then takes work again; any other stays drained), returning unclaimed work to the line and blocking new admissions; a runner is never drained (`409 machine-leased`, decided under the line's lock, so a drain that races a lease loses), and the scaler drains it once it is spent. `POST /api/pool/machines/<id>/retire` revokes a drained machine only once idle under the line lock (`204`, `409 machine-busy`, or `503` while AI launches or database logins are still ending), and never a document's live runner or one whose spend isn't done yet (`409 machine-leased`); delete a VM only after `204`. Operators or scaler tokens may call these endpoints.
+### Repository sessions database (`MACHINE_STORE_URL`)
 
-A pool machine holds no GitHub authorization or database login of its own: every launch receives its requester's (see [Guest launches](github-app-identity.md#guest-launches)). A launch on a pool machine gets those (its Planner credential, GitHub App token, MCP token, database login and AI launch) only while the machine is its document's runner, open or closing: a spare, another document's runner and a spent machine get none, and what a spent machine was given stops working. Asked for its database (`POST /api/connector/machine-store`), it gets only the server address, with no login (`{ "url": "postgresql://<host>:<port>/…", "repositoriesOnly": true }`); each launch asks for its own login to its repository's database.
+Setting `MACHINE_STORE_URL` (passwordless `postgresql://` admin URL on PostgreSQL 16+) plus `MACHINE_STORE_PASSWORD` or `MACHINE_STORE_PASSWORD_FILE` maintains one isolated Atomic database per repository (`r_<digest>`, `NOLOGIN` owner `chopin:repository-store`) so Planners and builds across pool VMs resume earlier repository sessions:
 
-After a Chopin restart, a Planner that a pool machine was running starts nowhere else until that machine reconnects and keeps it, or 2 minutes (`POOL_RECOVERY_MS`) pass and Chopin ends its old Planner credential and repository session-store login. That ensures at most one machine holds a Planner's link or session login after a crash. Because issued GitHub tokens live only in memory, a pre-crash Planner token cannot be revoked after restart, but with no link or session it cannot run a turn, expires within 1 hour, and the connector stops the old Planner on reconnect.
-
-### Agent sessions database for machines
-
-Setting `MACHINE_STORE_URL` (plus `MACHINE_STORE_PASSWORD` or `MACHINE_STORE_PASSWORD_FILE`) gives each repository its own Atomic database on that PostgreSQL server (`@bastani/atomic-storage-postgres`), which each launch logs in to with a login of its own (see below). A pool machine gets no database or login of its own: `POST /api/connector/machine-store` answers only the server's address. Make sure pool machines can reach the `MACHINE_STORE_URL` host with valid TLS.
-
-People's own machines each had a role and database there (`m_<machine-id-without-dashes>`, commented `chopin:machine-store`). Chopin turns each one's login off (`NOLOGIN`, ending its connections) as its machine is revoked, as every person's machine is, at the latest at the next cleanup sweep, and drops the database and role after `MACHINE_STORE_RETENTION_DAYS`. Until then, each sweep checks that no such login that is still on reaches another database, and turns off one that does.
-
-- **Managed PostgreSQL (`MACHINE_STORE_OPEN_DATABASES`):** If your cloud provider leaves system/maintenance databases open to all roles where your admin cannot revoke `PUBLIC`, list them here. Never list databases holding user data or captured SQL statements (`ALTER ROLE` statements carry password verifiers).
-
-#### One database per repository, one login per launch
-
-On the same PostgreSQL server, Chopin also maintains one Atomic database per repository so a later Planner or build on any machine can resume earlier sessions for that repository:
-
-- **Repository database (`r_<digest>`):** Created on first use with an `atomic` schema owned by its `NOLOGIN` role (`chopin:repository-store`). No other role can connect.
-- **Per-launch login (`r_<digest>_<16 hex>`):** Each Planner, build, or investigation requests its own temporary role via `POST /api/connector/repository-store` using its launch credential. It connects only to that repository's database and runs as the repository's `NOLOGIN` role (`ALTER ROLE … SET role`) so Atomic can create and upgrade the `atomic` schema under its own locks.
-- **Shared tables and backups:** Because each launch acts as the repository's role, a launch can alter or drop that repository's Atomic tables (never another repository's or Chopin's own). Recover damaged repository sessions from your PostgreSQL cluster backups or point-in-time recovery.
-- **Keep Atomic versions aligned:** Every launch of a repository shares one `atomic` schema, and Atomic stops an older version from writing to a schema upgraded by a newer one. Keep Atomic at the same version across machines working on the same repository.
-- **Renewal and cleanup:** Logins enforce PostgreSQL `VALID UNTIL` (1 hour for runs, 30 minutes for Planners) and renew while active. They drop immediately on `POST /api/connector/repository-store/end`, Planner removal, or machine revocation; expired or orphaned roles sweep every 5 minutes (with a 10-minute post-restart grace window).
-- **Rolling back past `060_repository_logins`:** Run `DELETE FROM chopin_migrations WHERE id = '060_repository_logins'` and `DROP TABLE repository_logins` first. An earlier release neither renews nor drops launch logins. Once active launches stop, drop each role commented `chopin:repository-login` or `chopin:repository-login:ending` in three steps (`DROP ROLE` alone fails while the role still holds privileges or owned objects):
-  1. `DROP OWNED BY <role>` in each repository database.
-  2. `REVOKE ALL ON DATABASE <repo_db> FROM <role>`.
-  3. `DROP ROLE <role>`.
+- Each launch requests a temporary per-launch role (`r_<digest>_<16 hex>`, `POST /api/connector/repository-store`, `VALID UNTIL` 1 h for runs and 30 min for Planners, renewed while active) that connects only to its repository database (`ALTER ROLE … SET role`).
+- Chopin revokes `PUBLIC` `CONNECT` on other databases and verifies isolation live. List cloud-managed system databases that cannot revoke `PUBLIC` in `MACHINE_STORE_OPEN_DATABASES` (never list user-data or SQL-capture databases).
+- Keep Atomic versions aligned across pool VM images sharing a repository database. Recover damaged repository sessions from PostgreSQL backups.
+- Logins drop on `POST /api/connector/repository-store/end`, Planner end, or VM revocation; expired roles sweep every 5 minutes.
 
 ### Writer lease
 
-PostgreSQL holds one renewable `chopin:writer` lease (30-second TTL, renewed every 10 seconds). Only the lease holder serves traffic. If a process loses the lease, it drains and stops while database fencing blocks stale writes. After a crash, wait up to 30 seconds for the old lease to expire before a replacement server takes over.
+PostgreSQL holds one `chopin:writer` lease (30 s TTL, renewed every 10 s). Stop Chopin before restoring backups. After a crash, wait up to 30 s for lease expiry before takeover.
+
+### Backups and upgrades
+
+Back up PostgreSQL consistently before upgrading, then use stop-then-start or zero-downtime `HANDOVER=wait` ([Deploys nobody can see](zero-downtime-deploys.md)). Migrations are checksummed and forward-only.
+
+### Moving to a new origin
+
+Add the new callback URL to your GitHub App beside the old one, keep the old domain proxying `/mcp`, `/api`, `/connector*`, and `/auth/github/*` (redirecting browser routes), and start Chopin with `APP_ORIGIN=https://new.example` and `PREVIOUS_ORIGINS=https://old.example`. Credentials re-encrypt on first use; remove `PREVIOUS_ORIGINS` once the old domain retires.
 
 ## Troubleshooting
 
-- **OAuth returns an error page:** Confirm `APP_ORIGIN`, the GitHub App callback URL, and the browser URL match verbatim (no trailing slash or hostname mismatch).
-- **No repositories appear:** Confirm the GitHub App is installed on the target repositories, the user has access, and an organization owner approved any updated permissions.
-- **Sign-in says "GitHub organization membership is temporarily unavailable":** Confirm the App has **Organization permissions > Members: Read-only**, is installed on every organization in `GITHUB_ALLOWED_ORGANIZATIONS` and every organization a team in `GITHUB_ALLOWED_TEAMS` belongs to, and has no pending owner approval. Check the startup log's admission counts. See [Organization admission](authentication.md#organization-admission).
-- **Second process refuses to start:** Another process holds `chopin:writer`. Never run two active writers on one database; use `HANDOVER=wait` only for overlapping deploys.
-- **Startup fails with unknown-harness or auth-mode error:** Check `HARNESS` and `HARNESS_AUTH` (`auto` is allowed only on loopback `SERVER_HOST`). See [Choose and trust a harness](#choose-and-trust-a-harness).
-- **UI returns 404 while API works:** `apps/web/dist` was not built (`bun run build`) or `CLIENT_DIR` points to the wrong folder.
-- **A Planner, build or investigation never starts on a machine:** Chat shows only the failure's classified kind (and, for a Planner, how it ended). The connector may also send what the launch last printed, its sandbox launcher's own lines first (such as `bwrap:` or `lxc-exec`'s errors), at most 5 lines of 300 characters each, each one plain line scrubbed of the launch's secrets and of terminal controls. The server refuses any other shape, and writes them to its log alone, scrubbed again by the same scrubber, as `chopin: <the launch, by its ids> failed to start; what it last printed:` followed by each line and whether the launcher or the program said it. They never reach the document, its Chat or its status, as a program's words can echo a provider's refusal with its key.
-- **First Planner or research call fails:** Check the user's Copilot seat (or `HARNESS_AUTH` credentials), `MODEL`, App permissions, repository write access, and server logs.
-- **Public web research fails before searching:** `/research` calls `web_search` on GitHub's Copilot MCP endpoint (`https://api.githubcopilot.com/mcp/`) using the user's GitHub App token (`ghu_`). Check the research card and server log for one of three codes:
-  - `web-search-credential-rejected` (HTTP 401/403 during connect/tools)
-  - `web-search-not-offered` (endpoint connected but omitted `web_search`)
-  - `web-search-unavailable` (network, 5xx, or JSON-RPC failure)
-
-  Server logs print one sanitized line naming the phase (`connect` or `tools`), status, duration, and token prefix (`ghu_` or `gho_`, never the token):
-
-  ```text
-  chopin: web_search unavailable at connect - local:connect:mcp-client:http:401 in 180ms; credential: GitHub App user access token (ghu_); MCPClientError: ...
-  ```
-
-  Verify the user's Copilot plan and organization MCP/web-search policies. If the endpoint keeps rejecting App user tokens, set `WEB_RESEARCH=off` until resolved.
-- **MCP returns 401 or 403:** `401` means an invalid or expired GitHub bearer token; `403` means the user failed instance admission or sent a mismatched `Origin` header. Repository access errors return an MCP tool error with `repository-forbidden` (see [Local agent MCP](local-agent-mcp.md)).
-
-## Related references
-
-- [Authentication](authentication.md)
-- [GitHub App identity](github-app-identity.md)
-- [Hosted agent (Planner)](hosted-agent.md)
-- [Local agent MCP](local-agent-mcp.md)
-- [Storage](storage.md)
-- [Repository channels](channels.md)
-- [Isolated agent sessions](sessions/README.md)
-- [exe.dev development](exe-dev.md)
+- **OAuth error page:** Confirm `APP_ORIGIN`, GitHub App callback URL, and browser URL match verbatim.
+- **No repositories appear:** Confirm the App is installed on the repositories, the user has access, and pending permission updates are accepted.
+- **`503` "GitHub organization membership is temporarily unavailable":** Confirm **Members: Read-only** is saved on the App, installed on every org in `GITHUB_ALLOWED_ORGANIZATIONS` and `GITHUB_ALLOWED_TEAMS`, and accepted by an org owner. See [Organization admission](authentication.md#organization-admission).
+- **Second process refuses to start:** Another process holds `chopin:writer`; use `HANDOVER=wait` only for overlapping deploys.
+- **UI returns 404 while API works:** Run `bun run build` or fix `CLIENT_DIR`.
+- **A Planner, build, or investigation fails to start on a pool machine:** Chat shows only the classified failure kind (and exit status for a Planner). When the connector reports recent `stderr` lines (up to 5 lines of 300 characters each, sandbox launcher lines like `bwrap:` / `lxc-exec` first, scrubbed of secrets and terminal controls), Chopin scrubs them again and writes them only to the server log (`chopin: <launch ids> failed to start; what it last printed:`), never to the document, Chat, or status.
+- **Public `/research` fails before searching:** Check server logs for `web-search-credential-rejected` (401/403), `web-search-not-offered`, or `web-search-unavailable` (logs print token prefix `ghu_`/`gho_` and sanitized error). Verify Copilot plan and org MCP policies, or set `WEB_RESEARCH=off`.
+- **MCP returns 401/403:** `401` = invalid/expired bearer token; `403` = allowlist refusal or mismatched `Origin`. See [Connect a coding agent over MCP](local-agent-mcp.md).

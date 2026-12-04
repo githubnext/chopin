@@ -22,7 +22,7 @@ Write in Chat normally, or mention `@chopin` (or click the sparkle button) to ca
 
 ## Automatic participation
 
-Whenever `AGENT=on`, Chopin joins Chat conversations without requiring `@chopin`. There is no separate switch to turn automatic participation off. In group conversations, the server's helper model (`DECISIONS_MODEL`, selected from `OPENAI_API_KEY` or `JEV_API_KEY` when unset) decides whether Chopin should speak or wait.
+Whenever `AGENT=on`, Chopin joins Chat conversations without requiring `@chopin`. There is no separate switch to turn automatic participation off. In group conversations, the server's helper model (`DECISIONS_MODEL`, selected from `JEV_API_KEY` or `OPENAI_API_KEY` when unset) decides whether Chopin should speak or wait.
 
 ### Alone with Chopin
 

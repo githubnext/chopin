@@ -96,7 +96,7 @@ export const CONNECTOR_CGROUP = "connector";
 /** How long a stopping service may take to report its runs stopped before it is killed. */
 export const STOP_SECONDS = 90;
 
-const DOCUMENTATION = "https://github.com/githubnext/chopin/blob/main/docs/local-experiments.md";
+const DOCUMENTATION = "https://github.com/githubnext/chopin/blob/main/docs/chopin-cli.md";
 const DESCRIPTION = "Chopin connector: runs the work Chopin places on this pool machine";
 
 function paths(platform: NodeJS.Platform) {
@@ -353,7 +353,7 @@ async function lingers(
 }
 
 const LOGON_NOTE = "It runs only while you are logged on to Windows. To start it at boot, "
-	+ 'see "Run chopin as a service" in docs/local-experiments.md.';
+	+ "see docs/sessions/windows.md.";
 
 /**
  * Why this process runs under `bun test`, or was started by one, if it was: the test preload sets
