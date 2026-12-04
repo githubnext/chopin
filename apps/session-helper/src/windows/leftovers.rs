@@ -11,7 +11,7 @@
 //!   its profile, which Windows deletes with the account.
 
 use windows::core::{w, Interface, BSTR, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{LocalFree, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, HLOCAL, S_FALSE};
+use windows::Win32::Foundation::{LocalFree, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, HLOCAL};
 use windows::Win32::NetworkManagement::WindowsFirewall::{INetFwPolicy2, INetFwRule3, NetFwPolicy2};
 use windows::Win32::Security::Authentication::Identity::{
 	LsaAddAccountRights, LsaClose, LsaNtStatusToWinError, LsaOpenPolicy, LsaRemoveAccountRights, LSA_HANDLE,
@@ -426,7 +426,7 @@ fn firewall_rules(sid: &str) -> Result<(), String> {
 			if status.is_err() {
 				return Err(windows::core::Error::from_hresult(status).to_string());
 			}
-			if fetched == 0 || status == S_FALSE && fetched == 0 {
+			if fetched == 0 {
 				break;
 			}
 			let inner = &items[0].Anonymous.Anonymous;
