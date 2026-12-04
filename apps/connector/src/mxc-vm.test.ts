@@ -7,7 +7,7 @@ import { GUEST_WORK } from "./nvx";
 import { createMxcSandbox, mxcLinuxSupport } from "./mxc-sandbox";
 import { resourcePool } from "./resources";
 import type { Launch, Sandbox } from "./sandbox";
-import { ensureMxc } from "./windows-mxc";
+import { ensureMxc, systemLxcExec } from "./windows-mxc";
 
 /**
  * Launches in real MXC sandboxes, on a Linux machine whose image has MXC's packages and AppArmor
@@ -39,7 +39,9 @@ function git(cwd: string, ...args: string[]) {
 beforeAll(async () => {
 	if (!required) return;
 	mkdirSync(base, { recursive: true, mode: 0o700 });
-	lxcExec = await ensureMxc(
+	// Root's, where the image installed it, as a pool connector runs it: the AppArmor profile that lets
+	// lxc-exec make user namespaces attaches only there.
+	lxcExec = systemLxcExec(process.arch as "x64" | "arm64") ?? await ensureMxc(
 		base,
 		process.arch as "x64" | "arm64",
 		download,
@@ -59,7 +61,8 @@ beforeAll(async () => {
 	sandbox = await createMxcSandbox({
 		directory: base,
 		server: "https://chopin.example",
-		pool: resourcePool({ host: { processors: 2, memoryMib: 4096, multiVcpu: true } }),
+		// Room for two launches at once.
+		pool: resourcePool({ host: { processors: 8, memoryMib: 32_768, multiVcpu: true } }),
 		lxcExec,
 		tools: { path: [], reads: [], keys: [] },
 		mxc: { version: "1.1.0", sha256: "" },
@@ -137,6 +140,66 @@ describe.skipIf(!required)("a launch in a real MXC sandbox", () => {
 				"no-other-token",
 				"no-nested",
 			]);
+		},
+		120_000,
+	);
+
+	test(
+		"two at once each see only their own folder, tokens and processes",
+		async () => {
+			let tokens = (name: string) => {
+				let folder = join(base, "guests", name, "launch.tokens");
+				mkdirSync(folder, { recursive: true });
+				writeFileSync(join(folder, "github"), `ghs_${name}`);
+				return folder;
+			};
+			let launches = join(base, "mxc", "launches");
+			let launch = (me: string, other: string): Launch => {
+				let mine = tokens(me);
+				return {
+					command: [
+						"sh",
+						"-c",
+						[
+							// Names this launch in its own command line, for the other to look for.
+							`: proc-marker-${me}`,
+							`echo ${me} > ${GUEST_WORK}/marker`,
+							// Long enough for both to run at once.
+							"sleep 6",
+							`cat ${GUEST_WORK}/marker`,
+							`cat ${join(mine, "github")}; echo`,
+							`cat ${
+								join(base, "guests", other, "launch.tokens", "github")
+							} 2>/dev/null || echo no-other-token`,
+							// Where its folder is, it sees its own and nothing beside it.
+							`[ "$(ls ${launches})" = "$(basename "$(readlink ${GUEST_WORK})")" ] && echo only-own-folder || ls ${launches}`,
+							`ps -eo args | grep -c '[p]roc-marker-${other}' || true`,
+						].join("; "),
+					],
+					cwd: mine,
+					env: {},
+					stdin: "ignore",
+					kind: "build",
+					own: [mine],
+				};
+			};
+			let first = run(launch("launch-a", "launch-b"));
+			let second = run(launch("launch-b", "launch-a"));
+			await Bun.sleep(3_000);
+			expect(readdirSync(launches).filter(name => !name.endsWith(".json"))).toHaveLength(2);
+			let [one, two] = await Promise.all([first, second]);
+			for (let [result, me] of [[one, "launch-a"], [two, "launch-b"]] as const) {
+				expect({ code: result.code, err: result.err }).toEqual({ code: 0, err: "" });
+				expect(result.out.split("\n").filter(Boolean)).toEqual([
+					me,
+					`ghs_${me}`,
+					"no-other-token",
+					"only-own-folder",
+					"0",
+				]);
+			}
+			await Bun.sleep(200);
+			expect(readdirSync(launches).filter(name => !name.endsWith(".json"))).toEqual([]);
 		},
 		120_000,
 	);
