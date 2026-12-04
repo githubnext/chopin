@@ -6,7 +6,7 @@ import type { Outcome, ServiceHost } from "../service";
  * (`runCli`, `connect`) or a service function (`installService` and the rest): the user ada in
  * `home`, a folder of the test's own, and a runner that records each call as one line (`calls`)
  * and answers from `answer`, else with success and no output. systemd's record of who lingers is
- * read in `home` too.
+ * read in `home` too. The real one (`systemHost`) refuses under `bun test`.
  */
 export function recordingHost(
 	home: string,

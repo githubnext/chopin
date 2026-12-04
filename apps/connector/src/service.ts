@@ -402,9 +402,49 @@ async function lingers(
 const LOGON_NOTE = "It runs only while you are logged on to Windows. To start it at boot, "
 	+ 'see "Run chopin as a service" in docs/local-experiments.md.';
 
-/** Runs a program through execFile, so arguments are never split or expanded by a shell. */
-export const runProcess: Runner = (command, args) =>
-	new Promise(resolve => {
+/**
+ * Why this process runs under `bun test`, or was started by it, if it was: `bun test` sets NODE_ENV
+ * to test unless it is set already, and gives each `--parallel` worker BUN_TEST_WORKER_ID, and a
+ * process a test starts with its environment has both.
+ */
+export function underTest(env: Env = process.env) {
+	if (env.NODE_ENV === "test") return "NODE_ENV is test";
+	if (env.BUN_TEST_WORKER_ID !== undefined) return "BUN_TEST_WORKER_ID is set";
+	return undefined;
+}
+
+/** Where a test finds a stand-in for this machine's service manager. */
+export const TEST_HOST = "recordingHost() in apps/connector/src/testing/service-host.ts";
+
+/**
+ * Refuses this machine's own service manager under `bun test`: a test that reached it would
+ * install, restart or remove the service of the machine it runs on.
+ */
+function refuseUnderTest() {
+	let why = underTest();
+	if (!why) return;
+	throw new ServiceError(
+		`chopin doesn't run this machine's service manager under bun test (${why}). A test gives `
+			+ `chopin a stand-in for it, as Injected.host or the host it passes to installService and `
+			+ `the rest: ${TEST_HOST}.`,
+	);
+}
+
+/**
+ * Refuses `host` under `bun test` when it is this machine's own (`systemHost`), before anything is
+ * read, written or run: a LaunchAgent's plist is written before launchctl runs.
+ */
+function refuseRealUnderTest(host: ServiceHost) {
+	if (host.run === runProcess) refuseUnderTest();
+}
+
+/**
+ * Runs a program through execFile, so arguments are never split or expanded by a shell. Under
+ * `bun test` it runs nothing (`refuseUnderTest`).
+ */
+export const runProcess: Runner = async (command, args) => {
+	refuseUnderTest();
+	return await new Promise(resolve => {
 		execFile(command, args, {
 			timeout: (STOP_SECONDS + 60) * 1000,
 			windowsHide: true,
@@ -418,6 +458,7 @@ export const runProcess: Runner = (command, args) =>
 			});
 		});
 	});
+};
 
 export function serviceManager(platform: NodeJS.Platform): ServiceManager {
 	if (platform === "linux") return "systemd";
@@ -649,6 +690,7 @@ export async function installService(
 	program: ServiceProgram,
 	options: { allowDowngrade?: boolean; version?: string; check?: StartCheck } = {},
 ): Promise<Installed> {
+	refuseRealUnderTest(host);
 	let manager = serviceManager(host.platform);
 	let version = options.version ?? VERSION;
 	let config = await readConfig(program.directory);
@@ -915,6 +957,7 @@ async function executableVersion(host: ServiceHost, executable: string) {
  * installed at its path: after `chopin update` it is restart-pending until it restarts.
  */
 export async function serviceStatus(host: ServiceHost, directory: string): Promise<ServiceStatus> {
+	refuseRealUnderTest(host);
 	let manager = serviceManager(host.platform);
 	let definition = definitionPath(host);
 	let log = logPath(host.platform, directory);
@@ -1023,6 +1066,7 @@ function notInstalled(): never {
 
 /** Restart the service, so it runs the definition and chopin installed now. */
 export async function restartService(host: ServiceHost, directory: string) {
+	refuseRealUnderTest(host);
 	let manager = serviceManager(host.platform);
 	let definition = definitionPath(host);
 	if (manager === "systemd") {
@@ -1065,6 +1109,7 @@ export async function restartService(host: ServiceHost, directory: string) {
  * stay where they are.
  */
 export async function uninstallService(host: ServiceHost, directory: string) {
+	refuseRealUnderTest(host);
 	let manager = serviceManager(host.platform);
 	let definition = definitionPath(host);
 	let notes: string[] = [];
@@ -1220,6 +1265,7 @@ function taskActionScript(name: string) {
 async function installedRun(
 	host: ServiceHost,
 ): Promise<InstalledRun | "not-installed" | undefined> {
+	refuseRealUnderTest(host);
 	if (serviceManager(host.platform) === "task-scheduler") {
 		let outcome = await powershell(host, taskActionScript(taskName(host.user)));
 		if (outcome.code !== 0) {
@@ -1310,7 +1356,10 @@ export function onStopRequest(directory: string, stop: () => void, intervalMs = 
 	return unwatch;
 }
 
-/** This machine and user, with the real service manager behind runProcess. */
+/**
+ * This machine and user, with the real service manager behind runProcess, which refuses under
+ * `bun test`, as installing, inspecting and removing the service do when given this host there.
+ */
 export function systemHost(): ServiceHost {
 	return {
 		platform: process.platform,

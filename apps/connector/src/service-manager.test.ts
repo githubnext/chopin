@@ -456,6 +456,76 @@ test("uninstall stops and removes the service and leaves the pairing, config and
 	expect((await uninstallService(host, directory)).removed).toBe(false);
 });
 
+// chopin itself, from source, in a process of its own: a systemctl on its PATH records what it is
+// asked and stands in for systemd, so the real one is never run.
+test.skipIf(process.platform !== "linux")(
+	"this machine's own service manager refuses under bun test, and what bun test starts with its environment, before anything is read, written or run",
+	async () => {
+		let home = await mkdtemp(join(scratch, "home-"));
+		let directory = join(home, "state");
+		let bin = join(home, "bin");
+		await mkdir(bin);
+		let log = join(home, "systemctl.log");
+		await writeFile(join(bin, "systemctl"), `#!/bin/sh\necho "systemctl $*" >> "${log}"\n`, {
+			mode: 0o755,
+		});
+		let unit = unitPath(home);
+		await mkdir(join(unit, ".."), { recursive: true });
+		await writeFile(unit, "[Service]\n");
+		let uninstall = async (env: Record<string, string | undefined>) => {
+			let child = Bun.spawn([
+				process.execPath,
+				"--no-env-file",
+				join(import.meta.dir, "main.ts"),
+				"service",
+				"uninstall",
+				"--base-dir",
+				directory,
+			], {
+				env: {
+					HOME: home,
+					PATH: `${bin}:/usr/bin:/bin`,
+					XDG_CONFIG_HOME: join(home, ".config"),
+					XDG_RUNTIME_DIR: home,
+					...env,
+				},
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			let [stdout, stderr, code] = await Promise.all([
+				new Response(child.stdout).text(),
+				new Response(child.stderr).text(),
+				child.exited,
+			]);
+			let asked = existsSync(log) ? (await readFile(log, "utf8")).trim().split("\n") : [];
+			return { stdout, stderr, code, asked };
+		};
+		for (let env of [{ NODE_ENV: "test" }, { BUN_TEST_WORKER_ID: "2" }]) {
+			let refused = await uninstall(env);
+			expect(refused.code).toBe(1);
+			expect(refused.stderr).toBe(
+				`chopin doesn't run this machine's service manager under bun test (${
+					env.NODE_ENV ? "NODE_ENV is test" : "BUN_TEST_WORKER_ID is set"
+				}). A test gives chopin a stand-in for it, as Injected.host or the host it passes to `
+					+ "installService and the rest: recordingHost() in "
+					+ "apps/connector/src/testing/service-host.ts.\n",
+			);
+			expect(refused.asked).toEqual([]);
+			expect(existsSync(unit)).toBe(true);
+		}
+		// Outside a test the same command reaches the service manager: here, the stand-in.
+		let removed = await uninstall({});
+		expect(removed.stderr).toBe("");
+		expect(removed.code).toBe(0);
+		expect(removed.asked).toEqual([
+			"systemctl --user disable --now chopin.service",
+			"systemctl --user daemon-reload",
+		]);
+		expect(existsSync(unit)).toBe(false);
+	},
+	30_000,
+);
+
 test("restart asks each manager to restart, and refuses when nothing is installed", async () => {
 	let linux = await machine("linux", systemd);
 	await expect(restartService(linux.host, linux.directory)).rejects.toThrow("not installed");
