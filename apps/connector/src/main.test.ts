@@ -9,6 +9,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 import {
 	CONNECTOR_CAPABILITIES_HEADER,
 	CONNECTOR_GUESTS_HEADER,
+	CONNECTOR_PLANNER_COMMAND_HEADER,
 	CONNECTOR_POOL_HEADER,
 	CONNECTOR_PROTOCOL_HEADER,
 	CONNECTOR_UPDATE_REQUIRED,
@@ -1341,15 +1342,20 @@ test("an unknown command is named as the terminal shows it, before the help as i
 });
 
 test(
-	"connect --install-service on a prepared image checks what was staged and opens its sandboxes as the boot does, installing nothing once it changed",
+	"connect --install-service on a prepared image checks what was staged and opens its sandboxes as the boot does, installing nothing once it changed, and asks Chopin for no work before the service does",
 	async () => {
-		// Chopin, as far as a connection that stops once it is serving needs it.
+		/** The tools the boot's connect called, in order. */
+		let tools: string[] = [];
+		/** Whether each connection it registered said it runs Planners. */
+		let runsPlanners: boolean[] = [];
+		// Chopin, as far as a connection that stops once it is connected needs it.
 		let chopin = Bun.serve({
 			hostname: "127.0.0.1",
 			port: 0,
 			async fetch(request) {
 				let path = new URL(request.url).pathname;
 				if (path === "/api/connector/connections") {
+					runsPlanners.push(request.headers.get(CONNECTOR_PLANNER_COMMAND_HEADER) === "1");
 					return Response.json({ token: "connection-token" });
 				}
 				if (path !== "/connector/mcp") return new Response(null, { status: 404 });
@@ -1357,9 +1363,10 @@ test(
 					capabilities: { tools: {} },
 				});
 				server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: [] }));
-				server.setRequestHandler(CallToolRequestSchema, async () => ({
-					content: [{ type: "text", text: "{}" }],
-				}));
+				server.setRequestHandler(CallToolRequestSchema, async request => {
+					tools.push(request.params.name);
+					return { content: [{ type: "text", text: "{}" }] };
+				});
 				let transport = new WebStandardStreamableHTTPServerTransport({
 					sessionIdGenerator: undefined,
 					enableJsonResponse: true,
@@ -1382,7 +1389,8 @@ test(
 						server: url,
 						command: [process.execPath, join(import.meta.dir, "testing", "fake-agent.ts")],
 						install: ["true"],
-						plannerCommand: [],
+						// A pool image's Planner command, whose poll a serving connector asks beside the work's.
+						plannerCommand: [process.execPath, "--version"],
 						pool: true,
 						capabilities: ["tool:verus"],
 						prepared: { version, mxc: { version: "1.1.0", sha256: "" }, tools: [] },
@@ -1456,6 +1464,11 @@ test(
 				`ExecStart="${process.execPath}" "connect" "--service"`,
 			);
 			expect(unit).toContain(`Environment="CHOPIN_HOME=${await realpath(directory)}"\n`);
+			// It proved it pairs and reaches Chopin, and asked for no work or Planner: one it took would
+			// lease this VM's runner for a launch it then left, as the service only starts after it.
+			expect(tools).toEqual(["disconnect_workspace"]);
+			// Nor does it say it runs Planners, so Chopin places none on it meanwhile.
+			expect(runsPlanners).toEqual([false]);
 		} finally {
 			process.stdout.write = stdout;
 			process.stderr.write = stderr;

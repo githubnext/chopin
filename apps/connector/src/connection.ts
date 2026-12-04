@@ -213,6 +213,12 @@ export async function serveWork(options: {
 	limits?: (saved: ResourceLimits) => boolean;
 	/** How many builds may run at once now; one if not said. */
 	builds?: () => number;
+	/**
+	 * Connects, and leaves at once without asking for work or Planners: what proves the machine
+	 * pairs and reaches Chopin before its service takes over (`connect --install-service`). Work it
+	 * took would lease the machine for a launch it then left.
+	 */
+	connectOnly?: boolean;
 }) {
 	let { signal, output } = options;
 	let classify = options.classify ?? classifyConnectorError;
@@ -386,6 +392,11 @@ export async function serveWork(options: {
 			forgottenSince = undefined;
 			connected = true;
 			connectedAt = now();
+			if (options.connectOnly) {
+				await api.call("disconnect_workspace", {}, AbortSignal.timeout(5000)).catch(() => {});
+				drop(api);
+				break;
+			}
 			await serveBoth(link, {
 				...options,
 				start: (kind, claim) => start(link, kind, claim),
