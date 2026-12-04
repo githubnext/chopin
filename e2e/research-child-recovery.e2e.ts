@@ -1,7 +1,11 @@
 import { withDocumentTitle } from "../packages/dialect/src/index";
 import {
 	countChildChannels,
+	createChannel,
+	documentPath,
+	ownProject,
 	readSource,
+	seedChannel,
 	seedChildChannel,
 	seedLinkedChildChannel,
 } from "./database";
@@ -11,7 +15,7 @@ import {
 	seedPendingInlineResearchRequest,
 	updateResearchJobState,
 } from "./research-recovery-database";
-import { content, expect, test } from "./room";
+import { authenticate, content, expect, ready, test } from "./room";
 import { researchReportSource } from "../apps/server/src/research/publication";
 
 import type { Chat, Research } from "../packages/protocol/index";
@@ -408,16 +412,26 @@ test("a submitted /research card stays in the document through reload", async ({
 		.toBeVisible();
 });
 
-test("inline research publishes one ordinary child and opens it", async ({ baseURL, join, page, room, seed }) => {
+test("inline research publishes one ordinary child and opens it", async ({ baseURL, page }) => {
 	test.slow();
-	await seed(withDocumentTitle(PARENT_SOURCE, `Test ${room.slice(0, 8)}`));
+	// The document is in a project of the test's own, so every read of its catalogue counted here
+	// is one this test caused, never one another test's document asked for.
+	let { repository, writer } = ownProject();
 	let databasePort = port(baseURL!);
+	let room = crypto.randomUUID();
+	await createChannel(databasePort, room, repository);
+	await seedChannel(
+		databasePort,
+		room,
+		withDocumentTitle(PARENT_SOURCE, `Test ${room.slice(0, 8)}`),
+	);
+	let catalogue = `/api/repositories/octo-org/${repository.name}/channels`;
 	let research = await scriptResearch(page, room, databasePort, { planner: true });
 	let catalogueReads = 0;
 	let staleCatalogue = Promise.withResolvers<void>();
 	let staleCatalogueStarted = Promise.withResolvers<void>();
 	let heldCatalogue = false;
-	await page.route("**/api/repositories/octo-org/score/channels**", async route => {
+	await page.route(`**${catalogue}**`, async route => {
 		let url = new URL(route.request().url());
 		if (heldCatalogue || url.searchParams.get("includeArchived") === "true") {
 			await route.continue();
@@ -432,10 +446,15 @@ test("inline research publishes one ordinary child and opens it", async ({ baseU
 	page.on("request", request => {
 		if (
 			request.method() === "GET"
-			&& new URL(request.url()).pathname === "/api/repositories/octo-org/score/channels"
+			&& new URL(request.url()).pathname === catalogue
 		) catalogueReads++;
 	});
-	let opening = join("ana");
+	let opening = (async () => {
+		await authenticate(page, writer("ana"), baseURL!);
+		await page.goto(documentPath(repository, room));
+		await ready(page);
+		return page;
+	})();
 	await staleCatalogueStarted.promise;
 	let opened = await opening;
 	let sidebar = opened.getByRole("complementary", { name: "Projects" });

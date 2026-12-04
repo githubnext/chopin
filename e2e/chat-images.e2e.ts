@@ -333,8 +333,9 @@ test("three images of one turn are Slack's grid of tile buttons with accessible 
 	let first = (await tiles.nth(0).boundingBox())!;
 	let second = (await tiles.nth(1).boundingBox())!;
 	let third = (await tiles.nth(2).boundingBox())!;
-	expect(second.y).toBe(first.y);
-	expect(third.x).toBe(second.x);
+	// Laid out in fractions of a pixel, the same edge can read a few thousandths apart.
+	expect(second.y).toBeCloseTo(first.y, 1);
+	expect(third.x).toBeCloseTo(second.x, 1);
 	expect(first.height).toBeCloseTo(second.height + third.height + 4, 0);
 });
 

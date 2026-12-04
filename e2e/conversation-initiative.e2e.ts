@@ -12,7 +12,7 @@ test.afterEach(async () => {
 });
 
 type Seen = { at: number; connection: number; frame: Chat.Outgoing };
-type Sent = { at: number; frame: Chat.Incoming };
+type Sent = { at: number; connection: number; frame: Chat.Incoming };
 
 function pane(page: Page) {
 	return page.getByRole("complementary", { name: "Chat", exact: true });
@@ -33,7 +33,7 @@ async function record(
 		route.onMessage(message => {
 			if (typeof message === "string") {
 				let frame = JSON.parse(message) as Chat.Incoming;
-				if (frame.kind.startsWith("chat:")) sent.push({ at: Date.now(), frame });
+				if (frame.kind.startsWith("chat:")) sent.push({ at: Date.now(), connection, frame });
 				if (frame.kind === "chat:send" && loseFirstRequest) {
 					loseFirstRequest = false;
 					server.close();
@@ -246,7 +246,9 @@ test("losing a send acknowledgement and retrying after reconnect never duplicate
 	expect(frames.starts().length).toBeLessThanOrEqual(1);
 	let count = frames.starts().length;
 	await chatInput(pane(page)).fill("Keep this unsent draft after reconnect.");
-	let typingBefore = frames.composing().length;
+	// What the page says once reloaded comes on a connection of its own: typing the draft may still
+	// be told on the one before it, however late.
+	let before = frames.sent.at(-1)!.connection;
 	await page.reload();
 	await ready(page);
 	await expect.poll(() => frames.histories().length).toBeGreaterThanOrEqual(3);
@@ -255,8 +257,9 @@ test("losing a send acknowledgement and retrying after reconnect never duplicate
 	expect(frames.starts()).toHaveLength(count);
 	expect(frames.histories().at(-1)!.entries.filter(entry => entry.text === text)).toHaveLength(1);
 	expect(
-		frames.composing().slice(typingBefore).filter(item =>
-			(item.frame.kind === "chat:pacing" || item.frame.kind === "chat:typing")
+		frames.composing().filter(item =>
+			item.connection > before
+			&& (item.frame.kind === "chat:pacing" || item.frame.kind === "chat:typing")
 			&& item.frame.active
 		),
 	).toHaveLength(0);
@@ -301,7 +304,9 @@ test("losing a child send acknowledgement then returning to the root and reloadi
 	expect(frames.starts()).toHaveLength(0);
 	let count = frames.starts().length;
 	await chatInput(pane(page)).fill("Keep this unsent draft after reconnect.");
-	let typingBefore = frames.composing().length;
+	// What the page says once reloaded comes on a connection of its own: typing the draft may still
+	// be told on the one before it, however late.
+	let before = frames.sent.at(-1)!.connection;
 	await page.reload();
 	await ready(page);
 	await expect.poll(() => frames.histories().length).toBeGreaterThanOrEqual(4);
@@ -310,8 +315,9 @@ test("losing a child send acknowledgement then returning to the root and reloadi
 	expect(frames.starts()).toHaveLength(count);
 	expect(frames.histories().at(-1)!.entries.filter(entry => entry.text === text)).toHaveLength(1);
 	expect(
-		frames.composing().slice(typingBefore).filter(item =>
-			(item.frame.kind === "chat:pacing" || item.frame.kind === "chat:typing")
+		frames.composing().filter(item =>
+			item.connection > before
+			&& (item.frame.kind === "chat:pacing" || item.frame.kind === "chat:typing")
 			&& item.frame.active
 		),
 	).toHaveLength(0);

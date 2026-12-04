@@ -20,6 +20,31 @@ export function testChannelPath(id: string): string {
 	return `/documents/octo-org/score/${testChannelSlug(id)}`;
 }
 
+/** Where a test channel of `repository` opens. */
+export function documentPath(repository: TestRepository, id: string): string {
+	return `/documents/${repository.owner}/${repository.name}/${testChannelSlug(id)}`;
+}
+
+/**
+ * A project this test has to itself, unlike octo-org/score, which every test shares: a private
+ * repository the fake GitHub shows only to the handles `writer` and `reader` make, beside what
+ * everyone sees (e2e/github.ts).
+ * A test that reads or counts a whole project's documents uses one, so another test, or another run
+ * of the same one, never changes what it counts.
+ */
+export function ownProject(): {
+	repository: TestRepository;
+	writer: (name: string) => string;
+	reader: (name: string) => string;
+} {
+	let key = crypto.randomUUID().slice(0, 8);
+	return {
+		repository: { id: `R_own-${key}`, owner: "octo-org", name: `own-${key}` },
+		writer: name => `own-${key}-${name}`,
+		reader: name => `own-${key}-reader-${name}`,
+	};
+}
+
 let ownDatabases = new Map<number, string>();
 
 /** Points the helpers here at the database of a server a test file starts itself. */
@@ -112,7 +137,13 @@ export async function seedChildChannel(
 	source: string,
 	state: SeedState = {},
 ): Promise<{ id: string; path: string; slug: string }> {
-	await createChannel(port, id);
+	// A child is in its parent's repository.
+	let [repository] = await sql(port, database =>
+		database<TestRepository[]>`
+			SELECT repository_id AS id, repository_owner AS owner, repository_name AS name
+			FROM channels WHERE id = ${parentId}
+		`);
+	await createChannel(port, id, repository);
 	let slug = `child-${id.slice(0, 8)}`;
 	await sql(port, async database => {
 		await database.begin(async transaction => {

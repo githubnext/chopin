@@ -214,7 +214,10 @@ for (let opened of ["action sheet", "documents sheet"] as const) {
 		});
 		await opener.click();
 		await expect(shown).toBeVisible();
-		await shown.evaluate(element =>
+		// Risen, not only drawn: a sheet closed while it still has its starting style falls from where
+		// it already is, so it has no fall to hold and goes at once.
+		await expect(falling).not.toHaveAttribute("data-starting-style");
+		await falling.evaluate(element =>
 			Promise.all(element.getAnimations({ subtree: true }).map(item => item.finished))
 		);
 		await page.keyboard.press("Escape");

@@ -1,4 +1,10 @@
-import { createChannel, createChildChannel, testChannelSlug } from "./database";
+import {
+	createChannel,
+	createChildChannel,
+	documentPath,
+	ownProject,
+	testChannelSlug,
+} from "./database";
 import { authenticate, content, expect, ready, roomPath, test } from "./room";
 import { installPointerMedia } from "./pointer-media";
 
@@ -418,8 +424,6 @@ test("another document's count follows its decisions while the viewer stays else
 	expect(roomChannels(sockets).every(channel => channel === room)).toBe(true);
 });
 
-const ARCHIVE = { id: "R_archive_1", owner: "octo-org", name: "archive-1" };
-
 function countLabel(name: string, unanswered: number): string {
 	if (unanswered === 0) return name;
 	return `${name}, ${unanswered} unanswered decision${unanswered === 1 ? "" : "s"}`;
@@ -456,17 +460,20 @@ async function answerFirstDecision(page: Page) {
 }
 
 test("a project in another repository follows its decisions while the viewer stays elsewhere", async ({ baseURL, join, page: first, room }) => {
+	// The project is this test's own, so its total moves only with what this test does.
+	let project = ownProject();
+	let own = project.repository;
 	let other = crypto.randomUUID();
-	await createChannel(Number(new URL(baseURL!).port), other, ARCHIVE);
+	await createChannel(Number(new URL(baseURL!).port), other, own);
 	let sockets: string[] = [];
 	first.on("websocket", socket => sockets.push(socket.url()));
-	let viewer = await join(`watcher-${room.slice(0, 8)}`);
+	let viewer = await join(project.reader("watcher"));
 	let added = await viewer.request.post("/api/navigation/projects", {
-		data: { owner: ARCHIVE.owner, repository: ARCHIVE.name },
+		data: { owner: own.owner, repository: own.name },
 		headers: { origin: baseURL! },
 	});
 	expect(added.status()).toBe(201);
-	let baseline = await catalogueTotal(viewer, ARCHIVE.name);
+	let baseline = await catalogueTotal(viewer, own.name);
 	await viewer.reload();
 	await ready(viewer);
 	let projects = sidebar(viewer);
@@ -475,24 +482,24 @@ test("a project in another repository follows its decisions while the viewer sta
 	let row = link.locator("..");
 	await expect(link).toHaveAccessibleName(title);
 	await expect(
-		projects.getByRole("button", { name: countLabel(ARCHIVE.name, baseline), exact: true }),
+		projects.getByRole("button", { name: countLabel(own.name, baseline), exact: true }),
 	)
 		.toBeVisible();
 
-	let editor = await join(`document-creator-${crypto.randomUUID()}`);
-	await editor.goto(`/documents/${ARCHIVE.owner}/${ARCHIVE.name}/${testChannelSlug(other)}`);
+	let editor = await join(project.writer("editor"));
+	await editor.goto(documentPath(own, other));
 	await ready(editor);
 	await expect(link).toHaveAccessibleName(`${title}, 2 unanswered decisions`);
 	await expect(count(row)).toHaveText("2");
 	await expect(
-		projects.getByRole("button", { name: countLabel(ARCHIVE.name, baseline + 2), exact: true }),
+		projects.getByRole("button", { name: countLabel(own.name, baseline + 2), exact: true }),
 	).toBeVisible();
 
 	await answerFirstDecision(editor);
 	await expect(link).toHaveAccessibleName(`${title}, 1 unanswered decision`);
 	await expect(count(row)).toHaveText("1");
 	await expect(
-		projects.getByRole("button", { name: countLabel(ARCHIVE.name, baseline + 1), exact: true }),
+		projects.getByRole("button", { name: countLabel(own.name, baseline + 1), exact: true }),
 	).toBeVisible();
 	expect(sidebarSockets(sockets).length).toBeGreaterThan(0);
 	expect(roomChannels(sockets).every(channel => channel === room)).toBe(true);
@@ -540,13 +547,6 @@ test("sidebar counts catch up on decisions answered while the sidebar was discon
 	await expect(count(row)).toHaveText("1");
 });
 
-const CATALOGUE = { id: "R_archive_9", owner: "octo-org", name: "archive-9" };
-const ARCHIVED_CHILD = { id: "R_archive_8", owner: "octo-org", name: "archive-8" };
-
-function documentPath(repository: { owner: string; name: string }, id: string): string {
-	return `/documents/${repository.owner}/${repository.name}/${testChannelSlug(id)}`;
-}
-
 async function openAs(
 	browser: Browser,
 	baseURL: string,
@@ -573,39 +573,42 @@ async function addProject(
 	expect(added.status()).toBe(201);
 }
 
-test("project and document counts follow decisions while no document is open", async ({ baseURL, browser, join, room }) => {
+test("project and document counts follow decisions while no document is open", async ({ baseURL, browser, join }) => {
+	// The project is this test's own, so its total moves only with what this test does.
+	let project = ownProject();
+	let own = project.repository;
 	let other = crypto.randomUUID();
-	await createChannel(Number(new URL(baseURL!).port), other, CATALOGUE);
+	await createChannel(Number(new URL(baseURL!).port), other, own);
 	let editor = await openAs(
 		browser,
 		baseURL!,
-		`document-creator-${crypto.randomUUID()}`,
-		documentPath(CATALOGUE, other),
+		project.writer("editor"),
+		documentPath(own, other),
 	);
 	try {
-		await expect.poll(() => storedCount(editor.page, CATALOGUE.name, other)).toBe(2);
+		await expect.poll(() => storedCount(editor.page, own.name, other)).toBe(2);
 		let sockets: string[] = [];
-		let viewer = await join(`catalogue-viewer-${room.slice(0, 8)}`);
+		let viewer = await join(project.reader("viewer"));
 		viewer.on("websocket", socket => sockets.push(socket.url()));
-		await addProject(viewer, baseURL!, CATALOGUE);
-		await viewer.goto(`/documents/${CATALOGUE.owner}/${CATALOGUE.name}`);
+		await addProject(viewer, baseURL!, own);
+		await viewer.goto(`/documents/${own.owner}/${own.name}`);
 		await expect(viewer.getByRole("heading", { name: "No document open" })).toBeVisible();
-		let baseline = await catalogueTotal(viewer, CATALOGUE.name);
+		let baseline = await catalogueTotal(viewer, own.name);
 		let projects = sidebar(viewer);
 		let title = `Test ${other.slice(0, 8)}`;
 		let link = projects.getByRole("link", { name: new RegExp(`^${title}`) });
 		await expect(link).toHaveAccessibleName(`${title}, 2 unanswered decisions`);
 		await expect(
-			projects.getByRole("button", { name: countLabel(CATALOGUE.name, baseline), exact: true }),
+			projects.getByRole("button", { name: countLabel(own.name, baseline), exact: true }),
 		).toBeVisible();
 
 		await answerFirstDecision(editor.page);
-		await expect.poll(() => storedCount(viewer, CATALOGUE.name, other)).toBe(1);
+		await expect.poll(() => storedCount(viewer, own.name, other)).toBe(1);
 		await expect(link).toHaveAccessibleName(`${title}, 1 unanswered decision`);
 		await expect(count(link.locator(".."))).toHaveText("1");
 		await expect(
 			projects.getByRole("button", {
-				name: countLabel(CATALOGUE.name, baseline - 1),
+				name: countLabel(own.name, baseline - 1),
 				exact: true,
 			}),
 		).toBeVisible();
@@ -752,15 +755,18 @@ test("a document row loaded after the first watch reconciles a decision answered
 	}
 });
 
-test("deleting a parent with its archived child updates the project total for a viewer in it", async ({ baseURL, browser, join, room }) => {
+test("deleting a parent with its archived child updates the project total for a viewer in it", async ({ baseURL, browser, join }) => {
 	let port = Number(new URL(baseURL!).port);
+	// The project is this test's own, so its total moves only with what this test does.
+	let project = ownProject();
+	let own = project.repository;
 	let parent = crypto.randomUUID();
 	let child = crypto.randomUUID();
 	// Its creator deletes it, which takes the child: a child is never deleted on its own.
-	let creator = `document-creator-${crypto.randomUUID()}`;
-	await createChannel(port, parent, ARCHIVED_CHILD, creator);
-	await createChildChannel(port, parent, child, ARCHIVED_CHILD);
-	let parentPath = documentPath(ARCHIVED_CHILD, parent);
+	let creator = project.writer("creator");
+	await createChannel(port, parent, own, creator);
+	await createChildChannel(port, parent, child, own);
+	let parentPath = documentPath(own, parent);
 	let editor = await openAs(browser, baseURL!, creator, parentPath);
 	try {
 		await editor.page.goto(`${parentPath}/children/${testChannelSlug(child)}`);
@@ -768,11 +774,11 @@ test("deleting a parent with its archived child updates the project total for a 
 		for (let editable of [content(editor.page).first(), content(editor.page).last()]) {
 			await expect(editable).toHaveAttribute("contenteditable", "true", { timeout: 20_000 });
 		}
-		await expect.poll(() => storedCount(editor.page, ARCHIVED_CHILD.name, parent)).toBe(2);
-		await expect.poll(() => storedCount(editor.page, ARCHIVED_CHILD.name, child)).toBe(2);
+		await expect.poll(() => storedCount(editor.page, own.name, parent)).toBe(2);
+		await expect.poll(() => storedCount(editor.page, own.name, child)).toBe(2);
 
-		let viewer = await join(`parent-viewer-${room.slice(0, 8)}`);
-		await addProject(viewer, baseURL!, ARCHIVED_CHILD);
+		let viewer = await join(project.reader("viewer"));
+		await addProject(viewer, baseURL!, own);
 		await viewer.goto(parentPath);
 		// A blank parent with open decisions opens on Decisions, so only wait for the room.
 		await expect(viewer.getByRole("button", { name: /^Decisions/, pressed: true }).first())
@@ -780,23 +786,23 @@ test("deleting a parent with its archived child updates the project total for a 
 		await expect(viewer.getByRole("textbox", { name: "editable markdown", includeHidden: true }))
 			.toHaveAttribute("aria-readonly", "true");
 		await expect(viewer).toHaveURL(new RegExp(`${parentPath}$`));
-		let baseline = await catalogueTotal(viewer, ARCHIVED_CHILD.name);
+		let baseline = await catalogueTotal(viewer, own.name);
 		let projects = sidebar(viewer);
 		let disclosure = (total: number) =>
-			projects.getByRole("button", { name: countLabel(ARCHIVED_CHILD.name, total), exact: true });
+			projects.getByRole("button", { name: countLabel(own.name, total), exact: true });
 		await expect(disclosure(baseline)).toBeVisible();
 
 		let headers = { origin: baseURL! };
 		let archived = await editor.page.request.post(`/api/channels/${child}/archive`, { headers });
 		expect(archived.ok()).toBe(true);
-		expect(await catalogueTotal(viewer, ARCHIVED_CHILD.name)).toBe(baseline);
+		expect(await catalogueTotal(viewer, own.name)).toBe(baseline);
 		await expect(disclosure(baseline)).toBeVisible();
 
 		let alone = await editor.page.request.delete(`/api/channels/${child}`, { headers });
 		expect(alone.status()).toBe(409);
 		let deleted = await editor.page.request.delete(`/api/channels/${parent}`, { headers });
 		expect(deleted.status()).toBe(204);
-		await expect.poll(() => catalogueTotal(viewer, ARCHIVED_CHILD.name)).toBe(baseline - 4);
+		await expect.poll(() => catalogueTotal(viewer, own.name)).toBe(baseline - 4);
 		await expect(disclosure(baseline - 4)).toBeVisible();
 	} finally {
 		await editor.context.close();
@@ -805,18 +811,21 @@ test("deleting a parent with its archived child updates the project total for a 
 
 test("documents someone else creates, renames, archives or deletes show in the sidebar without a reload", async ({ baseURL, browser, join, room }) => {
 	let port = Number(new URL(baseURL!).port);
+	// The project is this test's own, so its rows are only this test's.
+	let project = ownProject();
+	let own = project.repository;
 	let existing = crypto.randomUUID();
-	await createChannel(port, existing, ARCHIVED_CHILD);
+	await createChannel(port, existing, own);
 	let creator = await openAs(
 		browser,
 		baseURL!,
-		`document-creator-${crypto.randomUUID()}`,
-		documentPath(ARCHIVED_CHILD, existing),
+		project.writer("creator"),
+		documentPath(own, existing),
 	);
 	try {
-		let viewer = await join(`catalogue-live-${room.slice(0, 8)}`);
-		await addProject(viewer, baseURL!, ARCHIVED_CHILD);
-		await viewer.goto(`/documents/${ARCHIVED_CHILD.owner}/${ARCHIVED_CHILD.name}`);
+		let viewer = await join(project.reader("viewer"));
+		await addProject(viewer, baseURL!, own);
+		await viewer.goto(`/documents/${own.owner}/${own.name}`);
 		await expect(viewer.getByRole("heading", { name: "No document open" })).toBeVisible();
 		let projects = sidebar(viewer);
 		await expect(projects.getByRole("link", { name: new RegExp(`^Test ${existing.slice(0, 8)}`) }))
@@ -830,7 +839,7 @@ test("documents someone else creates, renames, archives or deletes show in the s
 		// Created in another browser: it appears in the viewer's sidebar on its own.
 		let title = `Live ${room.slice(0, 8)}`;
 		let created = await creator.page.request.post(
-			`/api/repositories/${ARCHIVED_CHILD.owner}/${ARCHIVED_CHILD.name}/channels`,
+			`/api/repositories/${own.owner}/${own.name}/channels`,
 			{ headers, data: { title } },
 		);
 		expect(created.status()).toBe(201);
