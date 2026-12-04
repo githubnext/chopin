@@ -8,6 +8,7 @@
 mod endpoints;
 mod helper;
 mod jobs;
+mod namespace;
 mod request;
 #[cfg(windows)]
 mod windows;

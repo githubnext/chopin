@@ -88,6 +88,63 @@ impl WindowsPlatform {
 	}
 }
 
+/// Windows' Host Compute Network service, as `crate::namespace` makes a launch's namespace with it.
+struct Hcs;
+
+/// An open namespace, as `HcnCreateNamespace` hands one back.
+type OpenNamespace = *mut std::ffi::c_void;
+
+impl crate::namespace::Hcn for Hcs {
+	type Namespace = OpenNamespace;
+
+	fn create(&self, id: &str) -> Result<OpenNamespace, String> {
+		let id = guid(id)?;
+		let settings = HSTRING::from(r#"{"SchemaVersion":{"Major":2,"Minor":0},"Type":"Host","ReadyOnCreate":true}"#);
+		let mut namespace = std::ptr::null_mut();
+		let mut record = PWSTR::null();
+		unsafe { HcnCreateNamespace(&id, &settings, &mut namespace, Some(&mut record)) }
+			.map_err(|e| hcn_error(e, record))?;
+		Ok(namespace)
+	}
+
+	fn properties(&self, namespace: &OpenNamespace) -> Result<String, String> {
+		let mut properties = PWSTR::null();
+		let mut record = PWSTR::null();
+		unsafe {
+			HcnQueryNamespaceProperties(*namespace, PCWSTR::null(), &mut properties, Some(&mut record))
+				.map_err(|e| hcn_error(e, record))?;
+			let text = handed(properties);
+			if !properties.is_null() {
+				CoTaskMemFree(Some(properties.0.cast()));
+			}
+			Ok(text)
+		}
+	}
+
+	fn close(&self, namespace: OpenNamespace) {
+		let _ = unsafe { HcnCloseNamespace(namespace) };
+	}
+
+	fn delete(&self, id: &str) -> Result<(), String> {
+		let id = guid(id)?;
+		let (done, waited) = mpsc::channel();
+		std::thread::Builder::new()
+			.name("hcn-delete-probe".into())
+			.spawn(move || {
+				let mut said = PWSTR::null();
+				let result = unsafe { HcnDeleteNamespace(&id, Some(&mut said)) }.map_err(|e| hcn_error(e, said));
+				let _ = done.send(result);
+			})
+			.map_err(|e| format!("Couldn't start namespace deletion thread: {e}"))?;
+		match waited.recv_timeout(PROBE_DELETE_TIMEOUT) {
+			Ok(Ok(())) => Ok(()),
+			Ok(Err(ref e)) if is_namespace_not_found(e) => Ok(()),
+			Ok(Err(e)) => Err(e),
+			Err(_) => Err(format!("it didn't answer within {} s.", PROBE_DELETE_TIMEOUT.as_secs())),
+		}
+	}
+}
+
 /// How long a namespace no launch used, as `probe_network` makes, may take to delete.
 const PROBE_DELETE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -260,47 +317,11 @@ impl Platform for WindowsPlatform {
 	}
 
 	fn create_compartment(&self, id: &str) -> Result<u32, String> {
-		let id = guid(id)?;
-		let settings = HSTRING::from(r#"{"SchemaVersion":{"Major":2,"Minor":0},"Type":"Host","ReadyOnCreate":true}"#);
-		let mut namespace = std::ptr::null_mut();
-		let mut record = PWSTR::null();
-		unsafe {
-			HcnCreateNamespace(&id, &settings, &mut namespace, Some(&mut record)).map_err(|e| hcn_error(e, record))?;
-			let mut properties = PWSTR::null();
-			let mut record = PWSTR::null();
-			let queried = HcnQueryNamespaceProperties(namespace, PCWSTR::null(), &mut properties, Some(&mut record));
-			let _ = HcnCloseNamespace(namespace);
-			queried.map_err(|e| hcn_error(e, record))?;
-			let text = handed(properties);
-			if !properties.is_null() {
-				CoTaskMemFree(Some(properties.0.cast()));
-			}
-			let value: serde_json::Value =
-				serde_json::from_str(&text).map_err(|_| format!("Windows said of the namespace: {text}"))?;
-			value["CompartmentId"]
-				.as_u64()
-				.map(|c| c as u32)
-				.ok_or_else(|| format!("Windows gave the namespace no compartment: {text}"))
-		}
+		crate::namespace::create_compartment(&Hcs, id)
 	}
 
 	fn delete_namespace(&self, id: &str) -> Result<(), String> {
-		let id = guid(id)?;
-		let (done, waited) = mpsc::channel();
-		std::thread::Builder::new()
-			.name("hcn-delete-probe".into())
-			.spawn(move || {
-				let mut said = PWSTR::null();
-				let result = unsafe { HcnDeleteNamespace(&id, Some(&mut said)) }.map_err(|e| hcn_error(e, said));
-				let _ = done.send(result);
-			})
-			.map_err(|e| format!("Couldn't start namespace deletion thread: {e}"))?;
-		match waited.recv_timeout(PROBE_DELETE_TIMEOUT) {
-			Ok(Ok(())) => Ok(()),
-			Ok(Err(ref e)) if is_namespace_not_found(e) => Ok(()),
-			Ok(Err(e)) => Err(e),
-			Err(_) => Err(format!("it didn't answer within {} s.", PROBE_DELETE_TIMEOUT.as_secs())),
-		}
+		crate::namespace::Hcn::delete(&Hcs, id)
 	}
 
 	fn delete_compartment(&self, record: &Record) -> Result<Deleted, String> {
