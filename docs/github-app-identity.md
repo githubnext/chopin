@@ -146,11 +146,8 @@ If Chopin refuses to issue a token, the job or Planner does not start. The machi
 
 ## Without a key
 
-- Connectors on protocol 7 or later receive `no-grant`, so builds, investigations, prototypes, and remote Planners do not start.
-- Older connectors temporarily fall back to the owner's personal GitHub token and log `chopin: legacy GitHub token for machine <machine-id> in octo-org/score: its connector predates App installation tokens`.
+- Every connector receives `no-grant`, so builds, investigations, prototypes, and remote Planners do not start. No machine ever gets a person's own GitHub token instead: a connector that asks for a token without saying what it is for is refused with `invalid-request`.
 - Under `AUTH_MODE=local`, Chopin never issues GitHub tokens to machines, with or without a key.
-
-Configure the App key on your server before users upgrade to newer `chopin` CLI releases.
 
 ## Rotate the key
 

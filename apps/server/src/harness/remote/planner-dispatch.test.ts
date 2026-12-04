@@ -3859,44 +3859,6 @@ describe("a teammate's machine, taking builds and investigations from the line",
 	});
 });
 
-describe("a machine's GitHub token", () => {
-	it("goes only to the owner's machine, for a repository its owner can push to", async () => {
-		let { machine, machines, send } = await dispatchServer();
-		let ask = (bearer: string, repository: string) =>
-			send("/api/connector/github-token", {
-				bearer,
-				headers: CONNECTOR,
-				body: { repository },
-			});
-		let member = await machine("member", "U_member", "box");
-		let issued = await ask(member.token, "octo-org/score");
-		expect(issued.status).toBe(200);
-		let body = await issued.json();
-		// The machine's own access token, never its refresh token: an older connector's, marked so.
-		expect(body).toEqual({
-			token: machineToken("member"),
-			expiresAt: expect.any(Number),
-			legacy: true,
-		});
-		expect(JSON.stringify(body)).not.toContain("refresh");
-		// A viewer can't push, so its machine gets none; neither does a bearer that isn't a machine.
-		let viewer = await machines.pair({
-			userId: "U_viewer",
-			label: "box",
-			repositories: [],
-			autoRun: false,
-			grant: {
-				accessToken: machineToken("viewer"),
-				accessExpiresIn: 28_800,
-				refreshToken: "viewer-refresh",
-				refreshExpiresIn: 15_897_600,
-			},
-		});
-		expect((await ask(viewer.token, "octo-org/score")).status).toBe(403);
-		expect((await ask("chopin_m_unknown", "octo-org/score")).status).toBe(401);
-	});
-});
-
 describe("a person asking for a Planner that is not there", () => {
 	it("asks the machines again even though the document was already in use, which opening it again does not", async () => {
 		let { machine, runtime, channel, visit } = await dispatchServer();

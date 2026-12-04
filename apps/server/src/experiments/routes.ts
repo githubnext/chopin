@@ -130,7 +130,7 @@ import type {
 } from "./runner-machine";
 import { plannerItem, PoolQueue } from "./pool-queue";
 import type { PoolItem } from "./pool-queue";
-import { launchGitHubToken, machineGitHubToken, refuseUnadmitted } from "./machine-github";
+import { launchGitHubToken, refuseUnadmitted } from "./machine-github";
 import type { Admitted, GitHubIdentity, LaunchRun, PlannerHolder } from "./machine-github";
 import { issuedTokens } from "./issued-tokens";
 import { credentialDigest, liveMcpLaunch, liveRun, McpTokens, mintMcpToken } from "./mcp-token";
@@ -4204,12 +4204,11 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		appTokens?.userEnded(userId);
 	}
 	/**
-	 * A GitHub token for a paired machine's Planner or run. A connector that says what it is for
-	 * gets one of the App's installation tokens for the one repository, acting as the App's bot and
-	 * naming who it is for (see `launchGitHubToken`); `check` only says whether it would. One that
-	 * names only the repository is an older release's, and still gets its owner's own token for one
-	 * more release (see `machineGitHubToken`). Under AUTH_MODE=local machines hold no GitHub token,
-	 * so there is none to give.
+	 * A GitHub token for a paired machine's Planner or run: one of the App's installation tokens for
+	 * the one repository, acting as the App's bot and naming who it is for (see
+	 * `launchGitHubToken`); `check` only says whether it would. An ask that doesn't say what it is
+	 * for, as an older connector's, is `invalid-request`: no machine gets anyone's own token. Under
+	 * AUTH_MODE=local machines hold no GitHub token, so there is none to give.
 	 */
 	route("POST", "/api/connector/github-token", async request => {
 		if (!auth.machines.durable) fail("not-found");
@@ -4219,27 +4218,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		let id = z.string().min(1).max(2048);
 		let asked = z.object({
 			repository: z.string().min(3).max(256),
-			purpose: z.enum(["run", "planner", "check"]).optional(),
+			purpose: z.enum(["run", "planner", "check"]),
 			run: id.optional(),
 			document: id.optional(),
 		}).strict().parse(await body(request));
-		if (!asked.purpose) {
-			// An older connector's ask for its owner's own token: a pool machine has no owner.
-			if (asked.run || asked.document || machine.owner.kind === "pool") fail("invalid-request");
-			let issued = await machineRefusal(() =>
-				machineGitHubToken(
-					{ machines: auth.machines, github: auth.github },
-					machine,
-					asked.repository,
-				)
-			);
-			console.warn(
-				`chopin: legacy GitHub token for machine ${machine.id} in ${asked.repository}: its `
-					+ "connector predates App installation tokens",
-			);
-			await auth.machines.seen(machine);
-			return json({ ...issued, legacy: true });
-		}
 		let purpose = asked.purpose;
 		let issued = await machineRefusal(() =>
 			launchGitHubToken(

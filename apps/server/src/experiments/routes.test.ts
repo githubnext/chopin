@@ -2911,9 +2911,6 @@ test("every connector route writes or hands back what a machine's token asks for
 			},
 		},
 		"POST /api/connector/github-token": {
-			"{repository}": async () => {
-				await refused("/api/connector/github-token", { repository: "org/repo" });
-			},
 			"{repository, purpose: run, run}": async () => {
 				let paired = await pair(alice.cookie);
 				let { id } = await claimed(paired);
@@ -4471,16 +4468,14 @@ test("a build's GitHub tokens are revoked at GitHub once it ends, and kept while
 	expect(await revokedSoon(revoked, [token])).toEqual([token]);
 });
 
-test("an older connector still gets its owner's token, marked legacy; without the App's key, no-grant", async () => {
+test("an ask for a GitHub token that doesn't say what it is for gets none; without the App's key, no-grant", async () => {
 	let { alice, request, pair } = await setup();
 	let connection = await pair(alice.cookie);
 	let token = (body: unknown) =>
 		request("/api/connector/github-token", body, undefined, connection.machineToken)
 			.then(response => response.json());
-	expect(await token({ repository: "org/repo" })).toMatchObject({
-		token: expect.stringMatching(/^ghu_machine_/),
-		legacy: true,
-	});
+	// An older connector's ask for its owner's own token: no machine gets anyone's own.
+	expect(await token({ repository: "org/repo" })).toMatchObject({ error: "invalid-request" });
 	expect(await token({ repository: "org/repo", purpose: "planner" })).toEqual({
 		error: "no-grant",
 		message: "This Chopin has no GitHub App key, so it gives no machine a token for org/repo.",
