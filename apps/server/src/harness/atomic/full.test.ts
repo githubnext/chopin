@@ -1,9 +1,9 @@
+import { stubSandboxSession } from "../contract";
 import { afterAll, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HarnessAgent } from "@ai-sdk/harness/agent";
-import { createJustBashNetworkSandboxSession } from "@ai-sdk/sandbox-just-bash";
 import { jsonSchema, tool } from "ai";
 import { SessionManager } from "@bastani/atomic";
 import {
@@ -164,7 +164,7 @@ async function run(
 			},
 		},
 	});
-	let sandbox = await createJustBashNetworkSandboxSession();
+	let sandbox = stubSandboxSession();
 	let release: (() => void) | undefined;
 	try {
 		for (

@@ -7,17 +7,25 @@ import type { HarnessV1, HarnessV1PromptTurnOptions, HarnessV1StartOptions } fro
 
 type SandboxSession = NonNullable<Parameters<HarnessAgent["createSession"]>[0]>["sandboxSession"];
 
+/**
+ * A sandbox that runs nothing, for a harness that never asks it to. A real just-bash sandbox freezes
+ * the intrinsics of the process it runs a command in (Math among them) for good, and a test worker
+ * runs every later file in that process: one that stands in for `Math.random` then throws.
+ */
+export function stubSandboxSession(): NonNullable<SandboxSession> & { destroy(): Promise<void> } {
+	return {
+		defaultWorkingDirectory: "/tmp",
+		async run() {
+			return { exitCode: 0, stdout: "", stderr: "" };
+		},
+		async destroy() {},
+	} as unknown as NonNullable<SandboxSession> & { destroy(): Promise<void> };
+}
+
 export function harnessContract(
 	name: string,
 	createHarness: () => HarnessV1,
-	createSandboxSession: () => SandboxSession | Promise<SandboxSession> = () =>
-		({
-			defaultWorkingDirectory: "/tmp",
-			async run() {
-				return { exitCode: 0, stdout: "", stderr: "" };
-			},
-			async destroy() {},
-		}) as unknown as SandboxSession,
+	createSandboxSession: () => SandboxSession | Promise<SandboxSession> = stubSandboxSession,
 ) {
 	describe(`${name} harness contract`, () => {
 		async function fixture() {

@@ -1,6 +1,5 @@
 import { HarnessCapabilityUnsupportedError } from "@ai-sdk/harness";
 import { HarnessAgent } from "@ai-sdk/harness/agent";
-import { createJustBashNetworkSandboxSession } from "@ai-sdk/sandbox-just-bash";
 import { Output, tool } from "ai";
 import { afterAll, describe, expect, it } from "bun:test";
 import { z } from "zod";
@@ -14,7 +13,7 @@ import {
 	ATOMIC_RESULT_TOOL_NAME,
 	createAtomicAdapter,
 } from "./atomic/adapter";
-import { harnessContract } from "./contract";
+import { harnessContract, stubSandboxSession } from "./contract";
 import { startStubModelServer } from "./atomic/model-stub";
 
 import type { HarnessV1StartOptions, HarnessV1StreamPart } from "@ai-sdk/harness";
@@ -64,7 +63,7 @@ function createStubAtomic(overrides: Partial<AtomicSettings> = {}) {
 	});
 }
 
-harnessContract("atomic", createStubAtomic, createJustBashNetworkSandboxSession);
+harnessContract("atomic", createStubAtomic);
 
 /**
  * Sessions here are never registered as Planner sessions, so each is the
@@ -89,9 +88,7 @@ async function run(prompt: string, options: {
 			? { output: Output.object({ schema: z.object({ answer: z.string() }) }) }
 			: {}),
 	});
-	let session = await agent.createSession({
-		sandboxSession: await createJustBashNetworkSandboxSession(),
-	});
+	let session = await agent.createSession({ sandboxSession: stubSandboxSession() });
 	try {
 		let result = await agent.stream({ session, prompt });
 		let parts: { type: string; toolName?: string; output?: unknown }[] = [];
@@ -169,9 +166,7 @@ describe("atomic worker turns", () => {
 			activeTools: [],
 			output: Output.object({ schema: z.object({ answer: z.string() }) }),
 		});
-		let session = await agent.createSession({
-			sandboxSession: await createJustBashNetworkSandboxSession(),
-		});
+		let session = await agent.createSession({ sandboxSession: stubSandboxSession() });
 		try {
 			expect((await agent.generate({ session, prompt: "output" })).output).toEqual({
 				answer: "yes",

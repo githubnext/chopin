@@ -1,5 +1,6 @@
 # Bun reads this file only from the folder `bun test` runs in: CI runs it here.
 [test]
 # Every test process gets folders of its own for a user's services and chopin's state, and no user
-# service manager (see the file).
-preload = ["./apps/connector/src/testing/test-environment.ts"]
+# service manager (see the file). A file that leaves the process's standard globals changed, for
+# the files after it there, fails (scripts/test-globals.ts).
+preload = ["./apps/connector/src/testing/test-environment.ts", "./scripts/test-globals.ts"]

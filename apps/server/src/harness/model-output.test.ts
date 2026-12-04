@@ -1,5 +1,4 @@
 import { HarnessAgent } from "@ai-sdk/harness/agent";
-import { createJustBashNetworkSandboxSession } from "@ai-sdk/sandbox-just-bash";
 import { tool } from "ai";
 import { afterAll, afterEach, describe, expect, it, spyOn } from "bun:test";
 import { z } from "zod";
@@ -405,7 +404,7 @@ describe("a model run by a real harness reads read_plan as text", () => {
 				permissionMode: "allow-reads",
 			});
 			let session = await agent.createSession({
-				sandboxSession: await createJustBashNetworkSandboxSession(),
+				sandboxSession,
 			});
 			try {
 				let result = await agent.stream({ session, prompt: "read" });
@@ -426,7 +425,7 @@ describe("a model run by a real harness reads read_plan as text", () => {
 				permissionMode: "allow-reads",
 			});
 			let rawSession = await rawAgent.createSession({
-				sandboxSession: await createJustBashNetworkSandboxSession(),
+				sandboxSession,
 			});
 			try {
 				let result = await rawAgent.stream({ session: rawSession, prompt: "read" });
