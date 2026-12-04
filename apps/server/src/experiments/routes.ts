@@ -100,6 +100,7 @@ import { isRunnerCores } from "@chopin/protocol/pool-size";
 import type { RunnerOs } from "@chopin/protocol/pool-size";
 import { runnerKey } from "./runner-key";
 import { machineMayOf } from "./machine-may";
+import { holds } from "./runner-holds";
 import type { CredentialPurpose } from "./machine-may";
 import { runnerPhase, runnerPosition } from "./runner-phase";
 import {
@@ -1064,7 +1065,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				// Not while a copy the line took from the machine isn't ended, nor a build of its document
 				// is there still (`mayRevoke`).
 				if (!mayRevoke(state, copiesOn(machineId), (await poolHeld(machineId)).runs)) return false;
-				return documentId === undefined || await revokeRunner(machineId, documentId);
+				return await revokeRunner(machineId, documentId);
 			case "persist-spend":
 				try {
 					await auth.storage.machines.spend(machineId, auth.clock());
@@ -1077,20 +1078,26 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 	}
 	/**
-	 * Revoke outright what a runner being spent could still hand anyone: its document's Planner
-	 * credential and attached link (with them its hold and its sessions' AI launches), its App tokens
-	 * and its login to the repository's database. Each ends idempotently; false where one can't now.
+	 * Revoke outright what a runner being spent could still hand anyone: everything handed out under
+	 * the machine (`Machines.spent`: its AI launches, its launches' database logins, its Planner
+	 * credentials and the logins its links attach through, its App tokens), and, for a runner of a
+	 * document, its Planner credential, attached link and hold by name, saying why. A spare's spend
+	 * revokes what was handed out under the machine too, though the gate gave it nothing. Each ends
+	 * idempotently; false where one can't now.
 	 */
-	async function revokeRunner(machineId: string, documentId: string) {
-		appTokens?.plannerEnded(machineId, documentId);
+	async function revokeRunner(machineId: string, documentId: string | undefined) {
+		if (documentId !== undefined) appTokens?.plannerEnded(machineId, documentId);
 		let ended = await Promise.allSettled([
-			options.planners?.withdraw(machineId, documentId),
-			options.repositoryStores?.withdrawn(machineId, documentId),
-			options.attachments?.()?.endMachine(
-				documentId,
-				machineId,
-				"This document's pool machine was replaced.",
-			),
+			auth.machines.spent(machineId),
+			...documentId === undefined ? [] : [
+				options.planners?.withdraw(machineId, documentId),
+				options.repositoryStores?.withdrawn(machineId, documentId),
+				options.attachments?.()?.endMachine(
+					documentId,
+					machineId,
+					"This document's pool machine was replaced.",
+				),
+			],
 		]);
 		let refused = ended.find(result => result.status === "rejected");
 		if (refused) {
@@ -2299,7 +2306,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 * The one gate for every credential a machine is handed and every use of a live one (see
 	 * `MachineMay`): never an unknown or revoked machine; a person's machine as its own checks
 	 * decide; a pool machine only for a launch of the document it is leased as the runner of, open
-	 * or closing, and never once it is spent. A pool machine refused is said in the log, by purpose.
+	 * or closing, and never once it is spent or gone, as storage and this process's runner state
+	 * (`holds`) both say. After a restart, a pool machine's ask waits until storage's runners are
+	 * read (`runnersRead`), and is answered then. A pool machine refused is said in the log, by
+	 * purpose.
 	 */
 	async function machineMay(
 		machine: string | StoredMachine,
@@ -2309,6 +2319,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	): Promise<boolean> {
 		let stored = typeof machine === "string" ? await auth.storage.machines.get(machine) : machine;
 		let may = machineMayOf(stored, documentId, requester);
+		if (may && stored?.owner.kind === "pool" && documentId !== undefined) {
+			await readPoolRunners();
+			may = holds(runnerOf(stored.id), runnerKey(documentId, requester ?? ""));
+		}
 		if (!may && stored?.owner.kind === "pool") {
 			console.info(
 				`chopin: pool machine ${stored.id} is not ${documentId ?? "a document"}'s runner, so it `

@@ -62,6 +62,18 @@ const EXCUSED = new Map([
 		"a read Chopin makes itself, of the repository a launch is in; it reaches no machine",
 	],
 	[
+		"experiments/routes.ts, takers(): machine.spentAt",
+		"which pool machines may take a build or investigation, which hands nothing out",
+	],
+	[
+		"experiments/routes.ts, settleRunners(): (await auth.storage.machines.get(machineId))?.revokedAt",
+		"tells a revoked runner's state machine it is gone, which hands nothing out",
+	],
+	[
+		"experiments/routes.ts, spareNow(): machine.spentAt",
+		"whether a pool machine is a spare the line may lease, which hands nothing out",
+	],
+	[
 		"experiments/routes.ts, readPoolRunners(): machine.spentAt",
 		"reads the pool's runners from storage, which hands nothing out",
 	],
@@ -165,10 +177,7 @@ test("every read of a machine's revocation or spending, and every call minting o
 	expect(new Set(sites.map(site => site.what))).toEqual(
 		new Set([...CREDENTIAL_PURPOSES, "revokedAt", "spentAt"]),
 	);
-	let found = unexcused(sites, EXCUSED);
-	expect(found.unexcused).toEqual([]);
-	expect(found.unused).toEqual([]);
-	expect(found.ambiguous).toEqual([]);
+	expect(unexcused(sites, EXCUSED)).toEqual({ unexcused: [], unused: [], ambiguous: [] });
 });
 
 test("a site passes machineMay through its own function, or one of the same file that calls it, and an exception names it by file, function and words", () => {

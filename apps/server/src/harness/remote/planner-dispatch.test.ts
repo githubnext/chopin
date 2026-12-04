@@ -2583,6 +2583,34 @@ describe("the pool", () => {
 			.toEqual([]);
 	});
 
+	it("after a restart, a live runner's credential asked for before its runners are read waits, then is given", async () => {
+		let { first, visit, channel, url, restart, storage, send } = await pooled(undefined, {
+			encryptionKey: new Uint8Array(32).fill(3),
+		});
+		await visit();
+		expect(await first.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
+		let credential = await first.credential();
+		// The server starts again, and storage is slow to say what its pool machines are.
+		let read = Promise.withResolvers<void>();
+		let pool = storage.machines.pool.bind(storage.machines);
+		storage.machines.pool = async () => {
+			await read.promise;
+			return pool();
+		};
+		await restart();
+		let answered = false;
+		let asked = send("/api/connector/mcp-token", {
+			bearer: first.token,
+			headers: CONNECTOR,
+			body: { planner: credential },
+		}).finally(() => answered = true);
+		await Bun.sleep(100);
+		// Neither refused nor given while the runner isn't known yet: it waits.
+		expect(answered).toBe(false);
+		read.resolve();
+		expect((await asked).status).toBe(200);
+	});
+
 	it("after a restart, keeps a Planner where its document's runner says it runs it, before anyone asks for it again, and ends its copy there before another machine starts it", async () => {
 		let { first, second, visit, channel, url, restart, storage, skew } = await pooled();
 		await visit();
