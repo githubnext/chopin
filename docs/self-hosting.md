@@ -197,7 +197,7 @@ Store secrets in your platform's secret manager or a mode-`0600` environment fil
 | `OPENAI_API_KEY`                     | unset               | Server-only OpenAI key for decisions and optional voice transcription.                                                                                                                                       |
 | `JEV_API_KEY`                        | unset               | Server-only TypeSafe Jev key for decisions.                                                                                                                                                                  |
 | `CONNECTOR_VERSION`                  | bundled CLI version | `chopin` CLI version recommended by `/api/connector/version` and installed by `chopin update` (defaults to `apps/connector/package.json`).                                                                   |
-| `CHOPIN_SETUP_AGENTS`                | unset               | JSON array of custom setup entries shown first on the Machines page (see [Setup agents](#setup-agents)).                                                                                                     |
+| `CHOPIN_SETUP_AGENTS`                | unset               | JSON array of custom setup entries for signed-in users (see [Setup agents](#setup-agents)).                                                                                                                  |
 | `CHOPIN_BUILD_RESUME_MS`             | `600000`            | Time in ms a running build waits for its machine: after startup to resume, and past its last heartbeat before ending as disconnected (1000 to 3600000).                                                      |
 | `POOL_RUNS_PER_USER`                 | unset (no cap)      | Max concurrent builds and investigations one person may run from the line on any machine, their own included (1 to 100). Unset means no cap.                                                                 |
 | `POOL_PLANNERS_PER_USER`             | unset (no cap)      | Max concurrent Planners one person may run from the line on any machine, their own included (1 to 100). Additional Planners wait until one leaves.                                                           |
@@ -225,7 +225,7 @@ See Atomic's [classifier models docs](https://github.com/bastani-inc/atomic/blob
 
 ### Setup agents
 
-`CHOPIN_SETUP_AGENTS` adds up to 10 custom entries ahead of the built-in agents in the **Machines** page picker (visible only to signed-in users; invalid JSON fails startup). Because `chopin` runs every agent inside an isolated session (a Linux microVM or Windows isolation session), custom commands using `chopin connect -- <agent>` or `--planner-command` must include `--install` / `--planner-install` commands for the guest image or Windows tools directory.
+`CHOPIN_SETUP_AGENTS` adds up to 10 custom entries ahead of the built-in agents in the setup Chopin sends signed-in users (invalid JSON fails startup); the **Machines** page shows no picker, since it adds no machine of anyone's own. Because `chopin` runs every agent inside an isolated session (a Linux microVM or Windows isolation session), custom commands using `chopin connect -- <agent>` or `--planner-command` must include `--install` / `--planner-install` commands for the guest image or Windows tools directory.
 
 ```json
 [
@@ -398,14 +398,14 @@ Paired machines isolate every agent and Planner: on Linux inside an NVX microVM,
 
 ### Machine resources
 
-A machine's owner configures resource limits under **Settings** on the machine's page (**Machines** > machine row):
+A machine's owner configures its resource limits:
 
 - **CPU limit:** `1` up to all host logical processors (default all).
 - **Memory limit:** `2 GiB` up to total host RAM in whole GiB (defaults to host RAM minus a GKE-style OS reserve, minimum 2 GiB).
 - **Each Planner** and **Each build:** **Auto** (up to 8 vCPUs and 16 GiB RAM, bounded by memory limit minus 1 GiB overhead) or fixed sizes: Small (1 vCPU / 2 GiB), Medium (2 / 4), Large (4 / 8), X-Large (8 / 16), or 2X-Large (8 / 32).
 - **Builds at once:** **Auto** (fits as many builds as both limits allow side by side, minimum 1) or manual `1`–`16`. Excess builds wait in Chopin's single line and start in turn by person across eligible machines.
 
-Settings save via `POST /api/connector/machines/<id>/resources` (owner only) and apply to newly started agents without interrupting running ones. When the connector cannot enforce a shared pool cap (such as a foreground terminal run instead of Linux's delegated `systemd` service), the page explains why and offers `chopin service install`.
+Settings save via `POST /api/connector/machines/<id>/resources` (owner only) and apply to newly started agents without interrupting running ones. When the connector cannot enforce a shared pool cap (such as a foreground terminal run instead of Linux's delegated `systemd` service), `chopin service install` gives it one.
 
 Connectors report host capacity and active limits on every request (`chopin-connector-host-processors`, `chopin-connector-host-memory-mib`, `chopin-connector-resources`, `chopin-connector-agent-sizes`, `chopin-connector-builds`), and Chopin returns saved overrides in `wait_for_work`. See [Linux CPU and memory share](sessions/linux.md#its-cpu-and-memory-share) and [Windows CPU and memory share](sessions/windows.md#its-cpu-and-memory-share) for enforcement details.
 

@@ -196,7 +196,7 @@ Files under `/opt/chopin` use `umask 022` (read-only to the agent), while `/work
 
 ### Its CPU and memory share
 
-A machine's agents share one resource pool configured on its **Machines** page (`apps/connector/src/resources.ts`, persisted in `<base>/resources.json`):
+A machine's agents share one resource pool its owner configures (see [Machine resources](../self-hosting.md#machine-resources); `apps/connector/src/resources.ts`, persisted in `<base>/resources.json`):
 
 - **Pool limits:**
   - **CPU limit:** `1` up to all host logical processors (default all).

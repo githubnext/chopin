@@ -6,7 +6,7 @@ Your machine makes only outbound requests to Chopin. The Chopin server never con
 
 ## Terminal or service?
 
-Run `chopin connect` in your terminal to try it out, or install the background service so your machine stays connected after you close your terminal or SSH session. The **Machines** page sets up the background service by default.
+Run `chopin connect` in your terminal to try it out, or install the background service so your machine stays connected after you close your terminal or SSH session.
 
 | Mode               | How it behaves                                                                                                                                                       | Best for                    |
 | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------- |
@@ -17,12 +17,7 @@ Run `chopin connect` in your terminal to try it out, or install the background s
 
 ## Add a machine
 
-Open **Machines** in Chopin and click **Add machine**. Choose one of two pairing paths:
-
-- **Local:** A computer you sit at, approved through your signed-in browser.
-- **Cloud:** A remote server or VM over SSH, paired with a single-use key without needing a browser on it.
-
-Copy the generated command and run it from any folder on that machine. It installs `chopin` and starts `chopin connect` immediately; if installation fails, it stops and prints why.
+Chopin's **Machines** page shows the server's pool (see [The pool](#the-pool)) and has no way to add a machine of your own. Pair one from its own terminal: run the install command below from any folder on that machine. It installs `chopin` and starts `chopin connect` immediately; if installation fails, it stops and prints why.
 
 **Supported machines:** **Linux on x86_64 with KVM or MSHV**, or **Windows 11 26H2 or later** (x64 or Arm64). You do not need to install or sign in to a coding agent on the host, because `chopin` isolates every agent, Planner, and build:
 
@@ -30,11 +25,11 @@ Copy the generated command and run it from any folder on that machine. It instal
 - **Windows:** Runs each launch in its own [Windows isolation session](sessions/windows.md) with its own temporary account, desktop, and network (requires one-time `chopin windows setup`).
 - **macOS and Linux on Arm:** Can install `chopin`, but cannot run Chopin jobs.
 
-See [Isolated agent sessions](sessions/README.md), [Coding agents](#coding-agents), and [Sandbox](#sandbox). Your server may also display custom [setup agents](self-hosting.md#setup-agents) with their own install steps.
+See [Isolated agent sessions](sessions/README.md), [Coding agents](#coding-agents), and [Sandbox](#sandbox).
 
 ### Local
 
-Pick your operating system and coding agent. On Linux, the generated command looks like this:
+Use your server's URL and your coding agent. On Linux:
 
 ```sh
 curl -fsSL https://github.com/githubnext/chopin/releases/latest/download/install.sh | \
@@ -48,25 +43,20 @@ $env:CHOPIN_URL = 'https://your-chopin-instance.example'
 & ([scriptblock]::Create((irm https://github.com/githubnext/chopin/releases/latest/download/install.ps1))) connect --install-service --agent copilot
 ```
 
-The command prints a pairing link and an 8-character code. Open the link in your browser, confirm the code matches, and click **Add machine**. The machine connects, installs the background service, and appears on **Machines**.
+The command prints a pairing link and an 8-character code. Open the link in your browser, confirm the code matches, and click **Add machine**. The machine connects and installs the background service.
 
 ### Cloud
 
-Choose **Add machine** > **Cloud** to open **Add a cloud machine**:
-
-1. Optionally enter a machine name (otherwise Chopin uses its hostname).
-2. Choose the coding agent and keep **Stay connected** on for the background service.
-3. Leave **Build and prototype automatically** off unless you want Chopin to rebuild what you built when its document changes and prototype passages you write (see [Connect](#connect)).
-4. Click **Generate install script** to get a command carrying a single-use pairing key:
+A remote server or VM over SSH can pair the same way, opening the printed link in a browser elsewhere, or with a single-use pairing key and no browser. While signed in to Chopin, `POST /api/connector/pairing-keys` makes one:
 
 ```sh
 curl -fsSL https://github.com/githubnext/chopin/releases/latest/download/install.sh | \
   CHOPIN_URL=https://your-chopin-instance.example CHOPIN_PAIRING_KEY=chopin_k_… sh -s -- connect --install-service --agent copilot
 ```
 
-Adding a name inserts `--name <name>` after `connect`. Pairing finishes over SSH without a browser. The key travels in an environment variable rather than command-line arguments (on PowerShell, `install.ps1` clears it afterward and avoids saving it to PSReadLine 2.0.4+ history).
+Add `--name <name>` after `connect` to name it. Pairing finishes over SSH without a browser. The key travels in an environment variable rather than command-line arguments (on PowerShell, `install.ps1` clears it afterward and avoids saving it to PSReadLine 2.0.4+ history).
 
-Each pairing key works once, expires after 10 minutes, and belongs only to your account. Clicking **Re-generate install script** invalidates the previous key, and signing out cancels pending keys. You can also pass a key directly:
+Each pairing key works once, expires after 10 minutes, and belongs only to your account. Making a new key invalidates the previous one, and signing out cancels pending keys. You can also pass a key directly:
 
 ```sh
 chopin pair --key chopin_k_…
@@ -147,20 +137,17 @@ On servers running `AUTH_MODE=local`, Chopin issues no GitHub clone tokens, so p
 
 ### Where a document's work runs
 
-Every connected machine and every server-owned pool machine pulls from one line. You do not choose, share, or favorite a machine.
+Every connected machine and every server-owned pool machine pulls from one line. You do not choose, share, or favorite a machine, and the document's header shows none: just its title, Chat and **Build plan**.
 
-Each document's machine button (a cloud or laptop icon with a status dot) is read-only. Open it to see where Chopin placed the document's Planner and what the document needs:
-
-- **Placement:** Shows `"Replies come from your <label>."`, `"Replies come from @<owner>'s <label>."` (naming the machine's owner), `"Replies come from the pool."`, or `"Replies wait for a machine, N ahead."` while queued. It names the host while the Planner starts, runs, is held by someone else, or has dropped there; the button reads **Runs on `<label>`** or **Runs on the pool**.
 - **Chat status:** While waiting in the line, Chat's Planner status shows `"Waiting for a machine, Nth in line"` (naming no machine), or, where the pool has no machine of the document's OS at all, `"No Windows machines are available in this pool yet"` (or Linux). For a pool machine, it shows `"Connecting to the pool"` or `"Can't connect to the pool"`.
-- **Document needs:** Lists any capability labels the document requires (`Needs os:windows, tool:verus`).
-- **Status and fixes:** Shows connection status, failure details, copyable fix steps, and **Add machine**.
+- **Document needs:** The composer's OS chip sets the document's OS; `GET /api/documents/<id>/machine` reads every capability label it needs, with where its Planner runs.
+- **Status and fixes:** When chopin can't take a message, its note says why, with failure details and copyable fix steps under **How to fix**.
 
 Builds waiting in the line show `"Starts when a machine has room (N ahead)"` in the **Build** tab. See [The pool](#the-pool) for how placement and eligibility work.
 
 ### Coding agents
 
-The **Machines** page offers two built-in agents. **Connect with** shows the `--agent` flag, and **Runs** shows what starts inside each session:
+`chopin` offers two built-in agents. **Connect with** shows the `--agent` flag, and **Runs** shows what starts inside each session:
 
 | Agent                                                                                               | In its microVMs                                | Connect with      | Runs                               | Tested with Chopin |
 | --------------------------------------------------------------------------------------------------- | ---------------------------------------------- | ----------------- | ---------------------------------- | ------------------ |
@@ -228,9 +215,7 @@ OS service behavior:
 
 ## Check on it
 
-The **Machines** page lists only your own machines (name, owner, host, `chopin` version, agent, and last-seen status). Where the server runs a pool, the page shows it first: a **Linux** | **Windows** switch over one card for that OS, with the size each new runner is made at (vCPUs and memory, on a slider an operator moves; one **Save** keeps both OSes' changes), and how many runners are active, ready as spares, and how many documents wait for one. Click a machine's row to open its page, rename it, set its CPU, memory, and build limits, see who runs what on it, copy update or re-pair commands, or disconnect it.
-
-A machine's page no longer shows **Sandbox**, **Sessions database**, or **Runs** rows. It still surfaces a sessions-database setup failure and any microVM startup error (with the fix command) under **Status**, whether the machine is connected or not.
+The **Machines** page shows the server's pool to everyone and lists no machine of anyone's own: a **Linux** | **Windows** switch over one card for that OS, with the size each new runner is made at (vCPUs and memory, on a slider an operator moves; one **Save** keeps both OSes' changes), and how many runners are **Running** a launch, how many are **Idle** and ready for the next, and how many launches are **Queued** for one. A server with no pool says so, and who can add machines to one.
 
 On the machine itself, run:
 
@@ -261,7 +246,7 @@ Base dir:   /home/me/.local/state/chopin/connector
 
 `chopin status` also checks whether Chopin still accepts your machine, flags saved `connect` settings not yet applied to the running service, and prints recent startup failures (with tokens and `--env` values redacted).
 
-When a remote Planner fails to start twice in a row, Chopin shows a warning badge on the document's machine button (**Can't connect to `<machine>`**) with fix steps while retrying. Chopin shows only the classified failure kind and how the backend ended (for example, `"Its program wasn't found (exit 127)"`). The raw line the backend printed can echo a credential, so it stays on the machine in the connector's terminal and `chopin.log`. On releases older than `0.0.23`, run `chopin update` and restart the service so failure details appear in Chopin.
+When a remote Planner fails to start twice in a row, Chat says so (**Can't connect to `<machine>`**) with fix steps while retrying. Chopin shows only the classified failure kind and how the backend ended (for example, `"Its program wasn't found (exit 127)"`). The raw line the backend printed can echo a credential, so it stays on the machine in the connector's terminal and `chopin.log`. On releases older than `0.0.23`, run `chopin update` and restart the service so failure details appear in Chopin.
 
 ## Run a Planner on this machine
 
@@ -273,7 +258,7 @@ chopin connect --planner-command "my-planner --flag" --agent copilot
 
 When Chopin places a document's Planner on your machine from the line, it asks your machine to start that Planner over the [agent connection](agent-connection.md). A Planner is placed for whoever opened or asked for it first while it had no host. See [Planner backend commands](agent-connection.md#planner-backend-commands) for the backend contract.
 
-Chopin starts a document's Planner as soon as someone creates or opens the document and stops it after 30 minutes idle (never while replying or holding an open Decision). While starting, the machine button shows **Connecting to `<machine>`** and holds `@chopin` messages until ready. One machine can host Planners across many repositories at once.
+Chopin starts a document's Planner as soon as someone creates or opens the document and stops it after 30 minutes idle (never while replying or holding an open Decision). While starting, Chat says it is connecting and holds `@chopin` messages until ready. One machine can host Planners across many repositories at once.
 
 ### Spare Planners
 
@@ -289,7 +274,7 @@ Planner commands must support spare mode (`CHOPIN_PLANNER_SPARE`); unsupported c
 
 ### Can't connect to a machine
 
-If a document's machine button shows a warning dot and **Can't connect to `<machine>`** (or **Can't connect to the pool** for a pool machine), the Planner command exited repeatedly before attaching. Open the read-only panel to see the summary, **Show details** for the classified failure kind, how the backend ended, and when it was last tried, plus copyable fix steps. The raw `stderr` line stays on the machine—in the connector terminal (foreground) or `chopin.log` (background service)—so credentials never leave the host. Teammates without a machine button see **How to fix** when messaging Chopin, naming only the owner's GitHub username.
+If Chat says **Can't connect to `<machine>`** (or **Can't connect to the pool** for a pool machine), the Planner command exited repeatedly before attaching. **How to fix**, under chopin's note when it can't take a message, shows the summary, **Show details** for the classified failure kind, how the backend ended, and when it was last tried, plus copyable fix steps; a teammate's machine is named only by its owner's GitHub username. The raw `stderr` line stays on the machine—in the connector terminal (foreground) or `chopin.log` (background service)—so credentials never leave the host.
 
 Chopin retries automatically with backoff, so the warning clears once fixed. Run `chopin status` on the machine and check the **Log** file it prints (common causes: missing program, invalid `--env`, or missing checkout).
 
@@ -300,15 +285,14 @@ Every connected machine and every server-owned pool machine forms one pool. All 
 - **One line, in turn:** While machines have room, eligible work starts immediately. When more waits than fits, Chopin serves people in turn: whoever was served longest ago goes next, with each person's own oldest item first (per kind). There are no preferences—a machine's owner waits their turn on their own machine like anyone else, and builds do not prefer a document's Planner host. Optional server caps (`POOL_PLANNERS_PER_USER` and `POOL_RUNS_PER_USER`, unset by default) apply to a person's work from the line on any machine, their own included; cap-held work waits behind everyone else who can start.
 - **What decides where work runs (eligibility and safety only):**
   - **Repository push access:** Someone else's work runs on a user's machine only when that machine's owner can push to the repository (checked with the machine's token and rechecked for active and kept work), or on a server-owned pool machine (see [Pool machines](self-hosting.md#pool-machines)). If a fresh GitHub check on a guest token renewal, run call, build claim, or Planner credential renewal finds the owner can no longer push, Chopin drops the cached check at once and moves the machine's guest work off at its next poll. A teammate's Planner kept for a machine that went quiet returns there only while its owner can still push; otherwise its copy there ends and another eligible machine takes it.
-  - **Current `chopin` and OS isolation:** Someone else's work (a **guest launch**) runs only on connectors that isolate it apart from the owner's files and send `chopin-connector-guests: 1` (`chopin` 0.0.64+ on Linux microVMs). A Windows machine takes nobody else's work, whatever its connector sends (enforced by Chopin's server). An older Linux connector shows `"Your chopin is too old to take the team's work; update chopin."` on **Machines** with `chopin update` to copy.
+  - **Current `chopin` and OS isolation:** Someone else's work (a **guest launch**) runs only on connectors that isolate it apart from the owner's files and send `chopin-connector-guests: 1` (`chopin` 0.0.64+ on Linux microVMs). A Windows machine takes nobody else's work, whatever its connector sends (enforced by Chopin's server). An older Linux connector takes only its owner's work until `chopin update`.
   - **Automatic work stays yours:** Rebuilds and prototype spikes Chopin starts by itself (`LIVE_BUILD`, `LIVE_SPIKES`) run only on the requester's own machines, and only when the owner opted in during pairing.
   - **GitHub App read access and build source:** With the GitHub App configured, a build starts from what is on GitHub—the plan's pushed commit, or else the default branch head, never a local unpushed `HEAD`—so any eligible machine can take it. If the plan's commit is not on GitHub, Chopin refuses the build (`"Push it, or rebuild the plan."`) and never falls back to the branch head. A build or investigation runs on someone else's machine only when the App can read the repository for the requester. Without the App (or when it cannot read the repository), a build starts from the requester's own checkout on their own machines only.
-  - **Document needs:** A document can require capability labels such as `os:windows` or `tool:verus` (set via `PUT /api/documents/<id>/needs` or MCP `set_document_needs` and shown in the document's read-only machine panel). Where the server runs a pool, the Chat composer shows the document's OS beside the model picker: **Linux** or **Windows**. Choosing **Windows** adds `os:windows` to the document's needs and choosing **Linux** removes it, keeping every other label (`PUT /api/documents/<id>/needs` with `{ "os": "windows" }`). Everyone in the document sees the change. A machine must have every label the document needs, and a pool machine requires its default OS (`os:linux`) unless the document names another OS. If no machine has what a document needs, Chopin refuses at once (`no-capable-machine`, naming the pool's default OS only when pool machines exist) rather than queuing; waiting work tracks updated needs immediately.
+  - **Document needs:** A document can require capability labels such as `os:windows` or `tool:verus` (set via `PUT /api/documents/<id>/needs` or MCP `set_document_needs`, and read with `GET /api/documents/<id>/machine`). Where the server runs a pool, the Chat composer shows the document's OS beside the model picker: **Linux** or **Windows**. Choosing **Windows** adds `os:windows` to the document's needs and choosing **Linux** removes it, keeping every other label (`PUT /api/documents/<id>/needs` with `{ "os": "windows" }`). Everyone in the document sees the change. A machine must have every label the document needs, and a pool machine requires its default OS (`os:linux`) unless the document names another OS. If no machine has what a document needs, Chopin refuses at once (`no-capable-machine`, naming the pool's default OS only when pool machines exist) rather than queuing; waiting work tracks updated needs immediately.
   - **Draining and machine limits:** A draining machine takes no new work from anyone (you included); work it took from the line that it had not started returns to the line for another eligible machine, claimed work finishes, and idle Planners move. Each machine enforces its own CPU, memory, and build limits.
   - **One VM per document on the pool:** On the pool, a document's Planner, builds and investigations all run on one VM, its **runner**, leased by its first launch there and never shared with another document. It is released after 10 minutes with nothing of the document to do (its next turn takes a fresh one) and replaced after 24 hours or when the document's OS changes, once what runs there ends. While a document has a runner, nobody's own machine takes its work; while its Planner lives on someone's own machine, it takes no runner. See [Pool machines](self-hosting.md#pool-machines).
 - **One host per Planner:** Each Planner runs on one host at a time, and its old copy's credentials end before it starts elsewhere. After a server restart, a Planner that any machine (yours or a pool machine) was running starts nowhere else until that machine reconnects and keeps it, or until 2 minutes (`POOL_RECOVERY_MS`) pass and Chopin ends its copy there. A Planner holding a reply, an open question, or kept work still counts as in use after a restart even before anyone opens its document.
 - **GitHub identity and AI accounts:** Someone else's Planner, build, or investigation runs with their GitHub App token (crediting them) and each turn's payer's AI accounts, never the machine owner's. A guest Planner attaches through its requester's live Chopin sign-in. A Planner backend that does not accept per-turn AI launches (`ai-credentials` and `turn-launches` in [Agent connection](agent-connection.md#models-through-chopin)) serves only its owner's turns and is refused for guest Planners. See [Guest launches](github-app-identity.md#guest-launches) and [Whose account each model call runs on](hosted-agent.md#whose-account-each-model-call-runs-on).
-- **What runs for whom:** Open your machine on **Machines** to see every active build, investigation, and Planner—who requested it, its document, and its queue position while waiting. A document in a repository you can no longer push to shows only as `"A teammate's document"`.
 - **No room, disconnects, and idle Planners:** A build a machine took but lacked room to start (`NO_ROOM`)—or gave back when its build limit lowered—returns to the line at its place. When any machine disconnects, is revoked, loses GitHub authorization, or is removed, work it took from the line that it had not started returns to the line at its place; a running build stops with `"The machine running this build stopped. Its branch may have commits; press Retry to continue."`, an investigation stops with `"The machine running this stopped. Propose a new attempt to retry."`, and a Planner moves to another eligible machine (resuming from its repository session database). A Planner idle for 5 minutes whose last turn's files are saved gives its room to waiting work and restarts the next time it is used, on any machine. One whose Planner client can't say whether they are saved gives its room only after 4 hours idle, to work no other machine can take, and its document is told that what it hadn't saved was dropped.
 
 ### What a teammate's work gets on your machine
@@ -380,7 +364,7 @@ KERNEL=="kvm", GROUP="kvm", MODE="0660", RUN+="/usr/bin/setfacl -m u:<user>:rw /
 (logind may drop that ACL)
 ```
 
-`chopin status` and **Machines** show the active isolation engine (such as `NVX on KVM` or `Windows sessions`) or the reason and fix if unavailable. If hypervisor access drops while connected on Linux, `chopin` disconnects, reports why, and reconnects automatically once access returns (polling every 30 seconds).
+`chopin status` shows the active isolation engine (such as `NVX on KVM` or `Windows sessions`) or the reason and fix if unavailable. If hypervisor access drops while connected on Linux, `chopin` disconnects, reports why, and reconnects automatically once access returns (polling every 30 seconds).
 
 On first connect, Linux downloads NVX (~275 MB, SHA-256 verified) and builds your EROFS images once (a minute or two; microVMs then boot in under a second). Windows downloads MXC and builds your read-only tools directories once.
 
@@ -463,7 +447,7 @@ When your Chopin server provides a PostgreSQL database for machine agent session
 2. Each Planner, spare Planner, and run asks Chopin (with its own launch credential) for a temporary login to its repository's database so later Planners or builds on any machine can resume earlier sessions. It gets the adapter, its `storage-password` file, and a generated `settings.json` inside its private agent state folder (never modifying `~/.atomic`). The login renews while active and ends on stop. Servers without repository databases use the machine's own database for your launches instead; a [teammate's launch](#what-a-teammates-work-gets-on-your-machine) never gets it.
 3. `chopin`'s proxy allows connections to that database host and port automatically.
 
-If database setup fails, `chopin` prints why, reports it on **Machines**, and continues with local session storage until a later connect succeeds. `chopin unpair` deletes the saved password and disables the database login.
+If database setup fails, `chopin` prints why, reports it to Chopin, and continues with local session storage until a later connect succeeds. `chopin unpair` deletes the saved password and disables the database login.
 
 ### Repositories in its session
 
@@ -490,7 +474,7 @@ Key effects:
 
 - **Package caches:** Launches start without host package caches. Pass `--sandbox-write ~/.npm` (or another cache folder) to share one across runs; never share a folder writable by other local users.
 - **HTTPS Git only:** Git inside launches uses HTTPS with Chopin's short-lived token (SSH cannot leave the session). Local `file://` remotes require `--sandbox-write`.
-- **Machine resources:** Configure **CPU limit**, **Memory limit**, **Each Planner** / **Each build** sizes (**Auto** or Small–2X-Large), and **Builds at once** on the machine's page in Chopin. On Linux, the delegated `systemd` service caps all agents in one cgroup. On Windows, the session helper holds each session to its size with a Windows job object and scales launches' jobs together to hold the pool limits. Launches wait up to 10 minutes if headroom drops below ~1 GiB (warm spares stop first). See [Linux CPU and memory share](sessions/linux.md#its-cpu-and-memory-share) and [Windows CPU and memory share](sessions/windows.md#its-cpu-and-memory-share).
+- **Machine resources:** A machine's owner sets its CPU and memory limits, each agent's size (**Auto** or Small–2X-Large), and how many builds run at once (see [Machine resources](self-hosting.md#machine-resources)). On Linux, the delegated `systemd` service caps all agents in one cgroup. On Windows, the session helper holds each session to its size with a Windows job object and scales launches' jobs together to hold the pool limits. Launches wait up to 10 minutes if headroom drops below ~1 GiB (warm spares stop first). See [Linux CPU and memory share](sessions/linux.md#its-cpu-and-memory-share) and [Windows CPU and memory share](sessions/windows.md#its-cpu-and-memory-share).
 - **Busy Linux hosts:** If OpenVMM hits a transient `failed to set up io-uring` boot error under heavy load, `chopin` retries up to 3 times automatically.
 - **Credentials in `.git/config`:** Because runs read your checkout's `.git` directory, avoid storing plaintext tokens inside Git remote URLs or `.git` credential files.
 - **Proxy-aware tools:** `git`, `npm`, `curl`, and Node's `fetch` honor the proxy automatically; tools ignoring `HTTP_PROXY`/`HTTPS_PROXY` cannot reach the network.
@@ -549,7 +533,7 @@ chopin service drain --wait 3600 && chopin update
 chopin unpair
 ```
 
-Revokes the machine in Chopin and deletes its local token (you can also click **Disconnect machine…** from the machine's **…** menu on `/machines`). Any running `chopin connect` stops immediately. Run `chopin service uninstall` as well to remove the background service.
+Revokes the machine in Chopin and deletes its local token. Any running `chopin connect` stops immediately. Run `chopin service uninstall` as well to remove the background service.
 
 ## Commands
 
@@ -558,7 +542,7 @@ Revokes the machine in Chopin and deletes its local token (you can also click **
 | `chopin connect [--key <key>] --agent <id>`                 | Connect this machine with a built-in agent (`copilot` or `atomic`), pairing first if needed.                                                                                      |
 | `chopin connect … -- <command>`                             | Connect using a custom ACP agent command instead of `--agent`.                                                                                                                    |
 | `chopin connect … --checkout <path>`                        | Use an existing local checkout for its repository instead of cloning on demand (repeatable).                                                                                      |
-| `chopin connect … --name <label>`                           | Name the machine during first-time pairing (rename already-paired machines on **Machines**).                                                                                      |
+| `chopin connect … --name <label>`                           | Name the machine during first-time pairing.                                                                                                                                       |
 | `chopin connect … --install-service`                        | Connect once, then install and start the background service with those settings.                                                                                                  |
 | `chopin connect … --keep-runs <n>`                          | Keep the last `n` finished runs (default `15`; `0` keeps all).                                                                                                                    |
 | `chopin connect … --no-planner-spare`                       | Disable [spare Planners](#spare-planners); start each Planner on demand instead.                                                                                                  |
@@ -604,7 +588,7 @@ Quick reference by error message:
 | `… isn't inside a git checkout`                     | Pass a GitHub clone folder to `--checkout`, or omit `--checkout` to clone on demand.                                                                                 |
 | `… isn't a github.com repository`                   | Check `git remote -v`; Chopin connects only `github.com` repositories.                                                                                               |
 | `Can't reach Chopin at …`                           | Check `CHOPIN_URL`, network connectivity, and any proxy, then retry.                                                                                                 |
-| `Chopin refused the pairing key`                    | Generate a fresh script from **Machines** > **Add machine** > **Cloud** and run it.                                                                                  |
+| `Chopin refused the pairing key`                    | Make a fresh key (see [Cloud](#cloud)) and run the command with it again.                                                                                            |
 | `… pairing key isn't allowed to use this Chopin`    | Ask your Chopin administrator to add your GitHub user or organization to the allowlist, then generate a new script.                                                  |
 | `You can't push to … on GitHub`                     | Ask a repository admin for write access, or drop that `--checkout`.                                                                                                  |
 | `This machine has no checkout of …`                 | Your server does not issue GitHub clone tokens; rerun with `--checkout <path>` pointing to a local clone.                                                            |
