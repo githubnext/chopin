@@ -215,11 +215,16 @@ export function startingMessage(
 		return `This document waits its turn on @${login}'s machine, which runs only so many of one `
 			+ "person's documents at once. It starts there once another of them stops.";
 	}
-	// What was tried is never counted for a person: it connects, or it can't, and why.
+	// What was tried is never counted for a person: it connects, or it can't, and why. The pool is
+	// named as the pool, never as someone's machine.
 	if (failure) {
-		return `Can't connect to @${login}'s machine: ${failure.reason}. Try again once that is fixed.`;
+		return pool
+			? `Can't start on the pool: ${failure.reason}. Send a message to try again.`
+			: `Can't connect to @${login}'s machine: ${failure.reason}. Try again once that is fixed.`;
 	}
-	return `Still connecting to @${login}'s machine. Try again in a moment.`;
+	return pool
+		? "Still connecting to the pool. Try again in a moment."
+		: `Still connecting to @${login}'s machine. Try again in a moment.`;
 }
 
 export function forbiddenMessage(repository: string): string {

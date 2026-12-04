@@ -825,6 +825,24 @@ describe("a Planner backend that keeps failing to start", () => {
 		).toBe(
 			"Can't connect to @mona's machine: It hasn't answered yet. Try again once that is fixed.",
 		);
+		// The pool is named as the pool, never as someone's machine.
+		expect(startingMessage("Chopin pool", undefined, undefined, true)).toBe(
+			"Still connecting to the pool. Try again in a moment.",
+		);
+		expect(
+			startingMessage(
+				"Chopin pool",
+				{
+					attempts: 2,
+					reason: "It didn't start on 2 pool machines in a row, within 10 minutes each",
+					at: "2026-11-04T02:00:00.000Z",
+				},
+				undefined,
+				true,
+			),
+		).toBe(
+			"Can't start on the pool: It didn't start on 2 pool machines in a row, within 10 minutes each. Send a message to try again.",
+		);
 	});
 
 	it("refuses in plain words that name none of Chopin's own terms, only a machine and the person's work", () => {
@@ -844,6 +862,8 @@ describe("a Planner backend that keeps failing to start", () => {
 			startingMessage("mona"),
 			// The reason is the machine's own words, kept as reported, so a neutral one is used here.
 			startingMessage("mona", { attempts: 3, reason: "exit 127", at }),
+			startingMessage("Chopin pool", undefined, undefined, true),
+			startingMessage("Chopin pool", { attempts: 2, reason: "exit 127", at }, undefined, true),
 		];
 		for (let message of messages) expect(internal.test(message), message).toBe(false);
 		expect(notAttachedMessage("u", "r", true)).toStartWith("Connect a machine to get a reply.");

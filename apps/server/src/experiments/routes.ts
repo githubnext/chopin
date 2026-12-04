@@ -1844,9 +1844,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	/** What a document's people are told when its Planner didn't start on its runner in time. */
 	const RUNNER_START_MOVED =
 		"This Planner didn't start on its pool machine within 10 minutes, so it moved to a new machine.";
-	/** What a document's people are told, and its status says, once it didn't start too often. */
+	/** What a document's people are told once it didn't start too often. */
 	const RUNNER_START_STALLED =
 		"This Planner didn't start on 2 pool machines in a row, within 10 minutes each. Send it a message to try again.";
+	/** Why its status says it can't start, then. */
+	const RUNNER_START_STALLED_REASON =
+		"It didn't start on 2 pool machines in a row, within 10 minutes each";
 	/** What a document's people are told when its Planner's machine stopped before saving a turn. */
 	const PLANNER_LOST_UNSAVED =
 		"The last turn's file changes were on a machine that stopped before they were saved; its messages are kept.";
@@ -2265,7 +2268,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				pool: true,
 				failure: {
 					attempts: POOL_START_MISSES,
-					reason: RUNNER_START_STALLED,
+					reason: RUNNER_START_STALLED_REASON,
 					at: new Date(stalledAt).toISOString(),
 				},
 			};
@@ -5428,6 +5431,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			};
 		}
 		let starting = await plannerStarting(channel.id);
+		// One that can't start on the pool says so where it is placed, never that it waits.
+		if (starting?.machineId === POOL_CHOICE && starting.failure) {
+			return {
+				state: "starting" as const,
+				login: null,
+				machine: null,
+				label: POOL_LOGIN,
+				pool: true as const,
+			};
+		}
 		if (starting?.machineId === POOL_CHOICE) {
 			return {
 				state: "waiting" as const,

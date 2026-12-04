@@ -1629,7 +1629,7 @@ async function plannerNotAttached(channelId: string, url: string, repository: st
 			starting.login,
 			starting.failure,
 			starting.waiting,
-			starting.machineId === POOL_CHOICE,
+			!!starting.pool || starting.machineId === POOL_CHOICE,
 		);
 	}
 	return notAttachedMessage(url, repository, !!experiments?.plannerMachines);

@@ -1394,10 +1394,14 @@ describe("a Planner that never starts on its runner", () => {
 				pool: true,
 				failure: {
 					attempts: 2,
-					reason:
-						"This Planner didn't start on 2 pool machines in a row, within 10 minutes each. Send it a message to try again.",
+					reason: "It didn't start on 2 pool machines in a row, within 10 minutes each",
 				},
 			});
+			// Where it is placed says it can't start on the pool, never that it waits for a machine.
+			let placed =
+				await (await env.req("GET", `/api/documents/${doc}/machine`, { login: "member" }))
+					.json();
+			expect(placed.planner).toMatchObject({ state: "starting", pool: true });
 			await env.runtime.plannerUsed(doc, true, "U_member");
 			expect((await m3.poll([])).planners?.map((planner: { id: string }) => planner.id)).toEqual([
 				doc,
