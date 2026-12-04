@@ -981,6 +981,54 @@ test("poked, the polls out are asked again at once, so Chopin hears now what eve
 	await serving;
 });
 
+test("the Planner poll names the withdrawn Planners still leaving, hands on those Chopin withdraws as they yield, and is asked again at once when what it names changes here", async () => {
+	let chopin = scripted();
+	let abort = new AbortController();
+	let leaving: string[] = [];
+	let changes = new AbortController();
+	let assigned: unknown[][] = [];
+	let serving = serveWork({
+		connect: async () => chopin.api,
+		signal: abort.signal,
+		output: terminal().output,
+		run: async () => {},
+		planners: {
+			running: () => [],
+			leaving: () => leaving,
+			changed: () => changes.signal,
+			assign: (...args: unknown[]) => void assigned.push(args),
+		},
+	});
+	let plannerPolls = () =>
+		chopin.calls.filter(([name, args]) => name === "wait_for_work" && !!args.planners)
+			.map(([, args]) => args);
+	await until(() => plannerPolls().length === 1);
+	// Nothing leaving: the poll says nothing of it, as one from before it.
+	expect(plannerPolls()[0]).toEqual({ planners: [] });
+
+	chopin.tell({ kind: "planners", planners: [], stopped: { D_1: "idle" }, yielded: ["D_1", 7] });
+	await until(() => assigned.length === 1);
+	expect(assigned[0]).toEqual([[], { D_1: "idle" }, undefined, ["D_1"]]);
+
+	// Withdrawn, its launch is still going here; once it changes, the poll is asked again at once.
+	await until(() => plannerPolls().length === 2);
+	let changed = () => {
+		let now = changes;
+		changes = new AbortController();
+		now.abort();
+	};
+	leaving = ["D_1"];
+	changed();
+	await until(() => plannerPolls().length === 3);
+	expect(plannerPolls()[2]).toEqual({ planners: [], leaving: ["D_1"] });
+	leaving = [];
+	changed();
+	await until(() => plannerPolls().length === 4);
+	expect(plannerPolls()[3]).toEqual({ planners: [] });
+	abort.abort();
+	await serving;
+});
+
 test("a count the Planner poll brings is left, and the work poll's next answer brings it", async () => {
 	let chopin = scripted();
 	let work = runs();

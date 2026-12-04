@@ -84,7 +84,22 @@ export type PlannerControl = {
 	 * when the list is unchanged; a connector from before it runs the same list and ignores it.
 	 */
 	retry?: string[];
+	/**
+	 * Documents Chopin stops asking for because their Planner yields, by id: it was idle, its last
+	 * turn's snapshot is saved and its Atomic session closed, and it goes on elsewhere from its
+	 * repository's session store. The connector gives a backend still running `YIELD_CLOSE_MS` to
+	 * exit by itself (Chopin has closed its link), then stops it, and removes its slot, an owner's
+	 * Planner's too. Sent in the answer that withdraws them, even when the list is unchanged.
+	 */
+	yielded?: string[];
 };
+/**
+ * A connector's Planner poll: `wait_for_work` naming the documents whose Planners it runs because
+ * Chopin asked, and the ones Chopin withdrew whose launch here hasn't gone yet (`leaving`: its
+ * microVM, credentials, repository login or slot), only when there are any. A document goes from
+ * `leaving` once nothing of its launch is left here, and the poll is asked again then.
+ */
+export type PlannerPoll = { planners: string[]; leaving?: string[] };
 /** The coding agent's name and version from its ACP initialize answer, when it has given one. */
 export const CONNECTOR_AGENT_HEADER = "chopin-connector-agent";
 export const CONNECTOR_AGENT_VERSION_HEADER = "chopin-connector-agent-version";
