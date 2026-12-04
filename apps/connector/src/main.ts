@@ -557,10 +557,16 @@ function refusePrepareWith(parsed: ReturnType<typeof parseArgs>) {
 	}
 }
 
-/** A prepared image's boot runs on what `--prepare` saved, and is given no settings of its own. */
+/**
+ * A prepared image's boot runs on what `--prepare` saved, and is given no settings of its own but
+ * `--capability`: one image serves every pool size, so the size a machine was made for
+ * (`size:<cores>`) comes as it boots.
+ */
 function refusePreparedWith(parsed: ReturnType<typeof parseArgs>) {
 	let given = [
-		...SETTINGS_LISTS.filter(name => parsed.lists.has(name)).map(name => `--${name}`),
+		...SETTINGS_LISTS.filter(name => name !== "capability" && parsed.lists.has(name)).map(name =>
+			`--${name}`
+		),
 		...SETTINGS_OPTIONS.filter(name => parsed.options.has(name)).map(name => `--${name}`),
 		...parsed.flags.has("no-planner-spare") ? ["--no-planner-spare"] : [],
 		...parsed.positional.length || parsed.rest ? ["an agent command or checkout"] : [],
@@ -679,7 +685,12 @@ export async function connect(args: string[], injected: Injected = {}) {
 		}
 	}
 	/** `--capability`: what this machine has that a launch may need, besides its OS and architecture. */
-	let capabilities = given?.capabilities ?? checkCapabilities(parsed.lists.get("capability") ?? []);
+	let capabilities = prepared
+		// A prepared image's labels, and those its boot adds: the size it was made for.
+		? checkCapabilities([
+			...new Set([...prepared.capabilities ?? [], ...parsed.lists.get("capability") ?? []]),
+		])
+		: given?.capabilities ?? checkCapabilities(parsed.lists.get("capability") ?? []);
 	// Read once and cleared from the environment, so neither the agent nor the service sees it.
 	let key = poolMachine ? undefined : pairingKey(parsed.options.get("key"));
 	/** `--attest`: the audience its VM's attested identity pairs it into the pool for, kept for status. */
@@ -783,7 +794,8 @@ export async function connect(args: string[], injected: Injected = {}) {
 		);
 	}
 	// A pool machine names the one size it was made for, whatever ran it: a connect or its service.
-	if (poolMachine) checkPoolSize(capabilities);
+	// An image serves every size: `--prepare` needs none, and its boot gives it.
+	if (poolMachine && !preparing) checkPoolSize(capabilities);
 	// A pool machine keeps no spare Planners: a spare boots for a repository before anyone's launch
 	// asks.
 	if (poolMachine) spareOff = true;
@@ -1701,7 +1713,8 @@ const HELP = [
 	"      machine runs each launch apart, builds the agents' tools and saves the settings given,",
 	"      and pairs nothing, installs no service and needs no server. At boot, connect --pool",
 	"      --attest <audience> --name <name> --install-service, given no settings of its own, runs",
-	"      on them, and refuses to start when what was staged has changed.",
+	"      on them, and refuses to start when what was staged has changed. One image serves every",
+	"      pool size, so the boot gives --capability size:<cores>, added to the image's labels.",
 	"      --capability <label> (repeatable) says what this machine has that a document may need,",
 	"      such as tool:verus; chopin adds its OS and architecture (os:linux, arch:x64) itself.",
 	"      Work for someone other than this machine's owner (a guest launch) clones its",

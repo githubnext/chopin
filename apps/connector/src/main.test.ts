@@ -315,11 +315,12 @@ test("connect --pool refuses a checkout or --sandbox-write, and pairs with nothi
 });
 
 test("connect --pool --prepare stages a pool machine's image with the settings given, and pairs nothing, installs no service and asks Chopin nothing", async () => {
+	// One image serves every pool size: the size comes as it boots.
 	let prepared = await connect("nothing", [
 		"--pool",
 		"--prepare",
 		"--capability",
-		"size:8",
+		"tool:verus",
 		"--env",
 		"PDD_KIT_IMAGE=1",
 		"--",
@@ -332,7 +333,7 @@ test("connect --pool --prepare stages a pool machine's image with the settings g
 	expect(saved).toMatchObject({
 		server: prepared.url,
 		pool: true,
-		capabilities: ["size:8"],
+		capabilities: ["tool:verus"],
 		env: { PDD_KIT_IMAGE: "1" },
 		prepared: { version: VERSION, tools: [] },
 	});
@@ -340,7 +341,16 @@ test("connect --pool --prepare stages a pool machine's image with the settings g
 	// Staged again, as an image's build may: the same, and still nothing asked.
 	let again = await connect(
 		"nothing",
-		["--pool", "--prepare", "--capability", "size:8", "--env", "PDD_KIT_IMAGE=1", "--", "agent"],
+		[
+			"--pool",
+			"--prepare",
+			"--capability",
+			"tool:verus",
+			"--env",
+			"PDD_KIT_IMAGE=1",
+			"--",
+			"agent",
+		],
 		prepared.directory,
 	);
 	expect(again.code, again.stderr).toBe(0);
@@ -381,7 +391,7 @@ test("a prepared image's machine boots on the settings saved, takes none of its 
 						planners: [],
 						plannerCommand: [],
 						pool: true,
-						capabilities: ["size:8"],
+						capabilities: ["tool:verus"],
 						env: { PDD_KIT_IMAGE: "1" },
 						...installFrom ? { installFrom } : {},
 						prepared: {
@@ -394,9 +404,20 @@ test("a prepared image's machine boots on the settings saved, takes none of its 
 				}),
 			);
 		};
-	let booted = await connect(
+	// The size it was made for comes as it boots, added to the image's labels; without one it
+	// doesn't start.
+	let unsized = await connect(
 		"nothing",
 		["--pool"],
+		undefined,
+		{ CHOPIN_POOL_KEY: key },
+		prepare(VERSION),
+	);
+	expect(unsized.code).toBe(1);
+	expect(unsized.stderr).toContain("exactly one --capability size:<cores>");
+	let booted = await connect(
+		"nothing",
+		["--pool", "--capability", "size:8"],
 		undefined,
 		{ CHOPIN_POOL_KEY: key },
 		prepare(VERSION),
@@ -404,10 +425,16 @@ test("a prepared image's machine boots on the settings saved, takes none of its 
 	expect(booted.code, booted.stderr).toBe(0);
 	expect(booted.stdout).toContain("✓ Connected.");
 	expect(booted.about[0]?.[CONNECTOR_CAPABILITIES_HEADER]).toBe(
-		`os:${process.platform === "win32" ? "windows" : "linux"},arch:${process.arch},size:8`,
+		`os:${
+			process.platform === "win32" ? "windows" : "linux"
+		},arch:${process.arch},tool:verus,size:8`,
 	);
 	let saved = JSON.parse(await readFile(join(booted.directory, "config.json"), "utf8")).connect;
-	expect(saved).toMatchObject({ env: { PDD_KIT_IMAGE: "1" }, prepared: { version: VERSION } });
+	expect(saved).toMatchObject({
+		env: { PDD_KIT_IMAGE: "1" },
+		capabilities: ["tool:verus", "size:8"],
+		prepared: { version: VERSION },
+	});
 	// Settings of its own are refused: the image is where they come from.
 	let given = await connect(
 		"nothing",
@@ -423,7 +450,7 @@ test("a prepared image's machine boots on the settings saved, takes none of its 
 	// Another chopin, or a folder its tools were built from that changed since: nothing starts.
 	let older = await connect(
 		"nothing",
-		["--pool"],
+		["--pool", "--capability", "size:8"],
 		undefined,
 		{ CHOPIN_POOL_KEY: key },
 		prepare("0.0.1"),
@@ -435,7 +462,7 @@ test("a prepared image's machine boots on the settings saved, takes none of its 
 	let folder = await mkdtemp(join(scratch, "install-from-"));
 	let changed = await connect(
 		"nothing",
-		["--pool"],
+		["--pool", "--capability", "size:8"],
 		undefined,
 		{ CHOPIN_POOL_KEY: key },
 		prepare(VERSION, folder),
@@ -444,7 +471,7 @@ test("a prepared image's machine boots on the settings saved, takes none of its 
 	expect(changed.stderr).toContain(
 		`${folder} isn't what it was when this pool machine's image was prepared`,
 	);
-	for (let refused of [given, older, changed]) expect(refused.requests).toEqual([]);
+	for (let refused of [unsized, given, older, changed]) expect(refused.requests).toEqual([]);
 });
 
 test("a refused host is told with how to allow it, the host's loopback as its port there, and a microVM's own loopback with where it is reached instead", () => {
