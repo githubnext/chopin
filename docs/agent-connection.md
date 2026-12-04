@@ -112,7 +112,7 @@ Attaching requires write (`push` or `admin`) access to the document's repository
 
 ### Without an attached Planner
 
-When no client is attached (including during grace periods or disconnected holds), `@chopin` and MCP `invoke_planner` fail with `planner-not-attached` without queuing messages. If a paired machine is starting the Planner, requests wait up to 30 seconds before returning `"Still connecting to @<login>'s machine. Try again in a moment."` Repeated startup failures report the kind of failure and how the backend ended (an exit code or a signal), never the line it printed, which stays in the machine's log.
+When no client is attached (including during grace periods or disconnected holds), `@chopin` and MCP `invoke_planner` fail with `planner-not-attached` without queuing messages. If a paired machine is starting the Planner, requests wait up to 30 seconds before returning `"Still connecting to @<login>'s machine. Try again in a moment."` Repeated startup failures report only the classified failure kind and how the backend ended (exit code or signal), never its raw output line, which stays in the machine's log.
 
 ## Server to client
 
@@ -204,7 +204,7 @@ Up to 20 files, capped at **1 MiB** total raw bytes so frames stay within 2 MiB.
 
 ### Retrying a failed turn
 
-With `retry-turn`, human-initiated turns carry `"message": "<entryId>"`, and a Retry adds `"retry": true`. Its `prompt` carries the message as first given along with the room messages the earlier prompt carried first again (then anything said since), except where a fresh session's `instructions` already carry them so the model reads each once. Clients that keep memory across sessions must discard everything added by failed turns for that `message` ID before running the retry so the model reads the message once with zero partial-attempt residue.
+With `retry-turn`, human-initiated turns carry `"message": "<entryId>"`, and a Retry adds `"retry": true`. Its `prompt` repeats the original message along with the room messages that the failed attempt received (followed by newer messages), except where a fresh session's `instructions` already include them so the model reads each once. Clients keeping session memory must discard state added by failed turns for that `message` ID before running the retry.
 
 ### Models through Chopin
 
@@ -244,10 +244,10 @@ A paired machine's Planner serves every member of a document, so one session run
 - **Apply grants before running turns:** Per session, run a `turn` only after applying every earlier `start`, `fork`, and `ai` frame for that session (switching grants, writing provider config, and settling model refreshes). Another session's `ai` never blocks it.
 - **Isolate catalog from session grants:** Route each session's requests only through that session's grants. Only `ai-catalog` grants determine what accounts the client remembers and reports in `capabilities`, so one person's turn never alters the composer's model list.
 - **Track `payer` and stop stale work:** Each session grant names its person in `payer` (1–64 chars of `A–Z a–z 0–9 _ -`, opaque and deployment-stable; omitted on empty grants). `attached` also names the link's own person in `payer`. Work started by a turn that outlives a `payer` change (or empty grant)—such as a lingering tool or sub-agent—must send no further model or `/mcp` requests; a renewal for the same `payer` keeps it going.
-- **Honor explicit `turn.model`:** Any `turn` for someone other than the link's own person names `model` outright (the document's choice if offered by their accounts, else their default or first model, with `thinkingLevel` only when offered for that model). Run that exact model on the session's grants without consulting the link owner's model list; Chat notes which model ran and why when it differs from the document's choice, and if Chopin cannot list their models in time with no document model chosen, no `turn` is sent and Chat asks them to try again. Background workers name their model the same way (`MODEL` or `HISTORY_MODEL` if offered, failing to retry if unreadable; the link owner's worker uses the client's catalog and omits `model` while unknown). Only the link owner's `turn` may omit `model`, running the session default and reporting `provider/id` in `stream-start`.
-- **Identify `/mcp` calls with `x-chopin-launch`:** Include the session's launch in `x-chopin-launch` on every `/mcp` call made during a session's work (and stop once the payer changes). Calls carrying a live session launch act as that launch's person; unnamed calls (such as a separate sub-agent holding only the Planner MCP token) act as nobody—reads succeed, edits credit nobody and trigger no model work, and tools that start a model or build (`build_plan`, `invoke_planner`, `answer_decision`, `orchestrate` `build`/`instruct`/`answer`) return `turn-required`.
+- **Honor explicit `turn.model`:** Any `turn` for someone other than the link owner specifies `model` outright (the document's choice if their accounts offer it, else their default or first model, with `thinkingLevel` only when that model offers it). Run that exact model on the session's grants without consulting the link owner's catalog. Chat notes which model ran when it differs from the document choice; if Chopin cannot read their models in time and no document model is set, no `turn` is sent and Chat asks them to retry. Background workers specify `model` the same way (`MODEL` or `HISTORY_MODEL` if offered, retrying if unreadable; the link owner's worker uses the client catalog and omits `model` when unknown). Only the link owner's `turn` may omit `model`, running the session default and reporting `provider/id` in `stream-start`.
+- **Identify `/mcp` calls with `x-chopin-launch`:** Include the session's launch in `x-chopin-launch` on every `/mcp` call made during a session's work, and stop once the payer changes. Calls with a live session launch act as that launch's person. Unnamed calls (such as a separate sub-agent holding only the Planner MCP token) act as nobody: reads succeed, edits credit nobody and trigger no model work, and tools starting models or builds (`build_plan`, `invoke_planner`, `answer_decision`, `orchestrate` `build`/`instruct`/`answer`) return `turn-required`.
 
-A link without `turn-launches` (whether or not it offers `ai-credentials`) serves only its own person's turns: turns caused by anyone else are refused in their name, saying the machine's Planner needs an update; turns nobody caused run no model; nobody else's message can steer the owner's running turn; and its `/mcp` calls act as the link's owner.
+A link without `turn-launches` (with or without `ai-credentials`) serves only its link owner's turns. Turns caused by anyone else fail naming the owner's Planner as needing an update; unattributed turns run no model; other users cannot steer the owner's turn; and `/mcp` calls act as the link owner.
 
 #### Listing models before a session
 
@@ -420,20 +420,20 @@ chopin connect --planner https://chopin.example/octo-org/score/plan \
 
 ### Environment
 
-Each Planner microVM receives the connector's `--env` values plus:
+Each Planner launch (Linux microVM or Windows isolation session) receives the connector's `--env` values plus:
 
-| Variable                         | Value                                                                             |
-| -------------------------------- | --------------------------------------------------------------------------------- |
-| `CHOPIN_URL`                     | Server origin.                                                                    |
-| `CHOPIN_DOCUMENT`                | Document locator passed via `--planner` or assigned by Chopin.                    |
-| `CHOPIN_PLANNER_TOKEN`           | Initial 15-minute `chopin_p_` credential.                                         |
-| `CHOPIN_PLANNER_TOKEN_FILE`      | Mode `0600` file refreshed 5 minutes before expiry (read before every reconnect). |
-| `CHOPIN_CHECKOUT`                | Read-only host checkout/clone root.                                               |
-| `CHOPIN_WORKTREE`                | Writable persistent clone inside the microVM (`/work/<repo>`).                    |
-| `CHOPIN_GITHUB_TOKEN`            | Initial 1-hour GitHub App token for the repository.                               |
-| `CHOPIN_GITHUB_TOKEN_EXPIRES_AT` | Token expiry (ISO 8601).                                                          |
-| `CHOPIN_GITHUB_TOKEN_FILE`       | Mode `0600` file refreshed 25 minutes before expiry (read before each Git use).   |
-| `CHOPIN_MCP_TOKEN_FILE`          | Mode `0600` scoped `/mcp` token renewed alongside the Planner credential.         |
+| Variable                         | Value                                                                                   |
+| -------------------------------- | --------------------------------------------------------------------------------------- |
+| `CHOPIN_URL`                     | Server origin.                                                                          |
+| `CHOPIN_DOCUMENT`                | Document locator passed via `--planner` or assigned by Chopin.                          |
+| `CHOPIN_PLANNER_TOKEN`           | Initial 15-minute `chopin_p_` credential.                                               |
+| `CHOPIN_PLANNER_TOKEN_FILE`      | Mode `0600` file refreshed 5 minutes before expiry (read before every reconnect).       |
+| `CHOPIN_CHECKOUT`                | Read-only host checkout/clone root (mounted on Linux, projected via ProjFS on Windows). |
+| `CHOPIN_WORKTREE`                | Writable persistent clone inside the isolated session (`/work/<repo>` on Linux).        |
+| `CHOPIN_GITHUB_TOKEN`            | Initial 1-hour GitHub App token for the repository.                                     |
+| `CHOPIN_GITHUB_TOKEN_EXPIRES_AT` | Token expiry (ISO 8601).                                                                |
+| `CHOPIN_GITHUB_TOKEN_FILE`       | Mode `0600` file refreshed 25 minutes before expiry (read before each Git use).         |
+| `CHOPIN_MCP_TOKEN_FILE`          | Mode `0600` scoped `/mcp` token renewed alongside the Planner credential.               |
 
 Work, commit, and push inside `CHOPIN_WORKTREE`; `CHOPIN_CHECKOUT` is strictly read-only.
 
@@ -443,7 +443,10 @@ When a document is archived or deleted (never on reset, 30-day expiry, or unpair
 
 ### Credential
 
-The connector mints a 15-minute `chopin_p_` token via `POST /api/connector/planner` (`Authorization: Bearer <machine token>`, `{ "document": "<id or URL>" }`), stored by SHA-256 digest in `planner_credentials` so restarts accept unexpired tokens immediately. A machine's own Planner connects under its owner's GitHub authorization for the machine. A teammate's Planner on a shared machine (a guest launch, `guest: true` in the answer) connects under the person whose request placed it there, through their own live Chopin sign-in, never the owner's; while they aren't signed in, the credential is refused with `409 requester-sign-in-required`, and once Chopin no longer runs that teammate's Planner on the machine, with `409 run-unknown`. Its link is refused with `unsupported-version` unless the client offers `ai-credentials` and `turn-launches` (see [Teammates' work on a shared machine](github-app-identity.md#teammates-work-on-a-shared-machine)).
+The connector mints a 15-minute `chopin_p_` token via `POST /api/connector/planner` (`Authorization: Bearer <machine token>`, `{ "document": "<id or URL>" }`), stored by SHA-256 digest in `planner_credentials` so restarts accept unexpired tokens immediately.
+
+- A machine's own Planner connects under its owner's GitHub authorization for the machine.
+- A teammate's Planner on a shared machine (a guest launch, carrying `guest: true`) connects under the requester's own live Chopin sign-in, never the owner's. While the requester is signed out, Chopin refuses with `409 requester-sign-in-required`; once Chopin stops running that teammate's Planner on the machine, it refuses with `409 run-unknown`. Its attach is refused with `unsupported-version` unless the client negotiates `ai-credentials` and `turn-launches` (see [Teammates' work on a shared machine](github-app-identity.md#teammates-work-on-a-shared-machine)).
 
 ### What the backend must do
 

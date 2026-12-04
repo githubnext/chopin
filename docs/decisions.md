@@ -40,7 +40,12 @@ Choice options can include a `preview`: a visual Markdown block shown beneath th
 
 ## Collapsing cards in the Decisions tab
 
-Each card in a document's Decisions tab collapses to its questions and the answer chosen for each, as the decision's hover card in the document shows one, or **Unanswered**, **Discarded** or **Expired** for a card with no answer. Press a collapsed card to open it again, or **Collapse decision** in an open card's head to collapse it, whatever became of the card. **Collapse all** and **Expand all**, above the cards, act on every card, and Chopin keeps that choice for you in this browser. Once every open card is collapsed, they are listed rather than stacked. A link to one decision, from the Decisions inbox's search for one, opens it even when the rest stay collapsed. Collapsing is your own view: nobody else's tab changes, and nothing in the document does.
+You can collapse any card in a document's **Decisions** tab to a compact summary showing each question and its chosen answer—or **Unanswered**, **Discarded**, or **Expired** if unresolved.
+
+- Click **Collapse decision** in an open card's header to collapse it, or click a collapsed card to expand it again.
+- Use **Collapse all** and **Expand all** above the list to toggle every card at once; Chopin remembers your choice in that browser. When all open cards are collapsed, they display as a compact list instead of stacked cards.
+- Following a link to a specific decision (such as from Decisions inbox search) expands that card even when others stay collapsed.
+- Collapsing affects only your browser view; collaborators and the document stay unchanged.
 
 ## Collaboration and persistence
 
