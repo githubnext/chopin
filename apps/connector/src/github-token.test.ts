@@ -292,16 +292,22 @@ test("a build's token Chopin refuses to renew for good stops the build, saying w
 
 test("a build's token that can't be removed as it expires, or as Chopin refuses it for good, is said and left, and the build goes on", async () => {
 	let folder = await mkdtemp(join(tmpdir(), "chopin-github-busy-"));
+	// Each token's life starts as Chopin hands it out.
 	let expiring = chopin([
-		issued(`ghs_${"B".repeat(36)}`, Date.now() + 200),
+		() => issued(`ghs_${"B".repeat(36)}`, Date.now() + 200)(),
 		() => new Response("unavailable", { status: 503 }),
 		issued(`ghs_${"N".repeat(36)}`),
 	]);
 	let refused = chopin([
-		issued(`ghs_${"R".repeat(36)}`, Date.now() + 150),
+		() => issued(`ghs_${"R".repeat(36)}`, Date.now() + 150)(),
 		() => Response.json({ error: "repository-forbidden", message: "refused" }, { status: 403 }),
 	]);
-	let busy: ReturnType<typeof busyRemoving> | undefined;
+	// Nothing either launch's files are in can be removed, from before its first token is written.
+	let busy = busyRemoving(join(folder, "expiring"), join(folder, "refused"));
+	let within = async (check: () => boolean | Promise<boolean>) => {
+		for (let i = 0; i < 500 && !await check(); i++) await Bun.sleep(10);
+	};
+	let renewed = `ghs_${"N".repeat(36)}`;
 	try {
 		let github = await githubToken({
 			url: expiring.url,
@@ -324,16 +330,16 @@ test("a build's token that can't be removed as it expires, or as Chopin refuses 
 			renewBeforeMs: 100,
 			keepTrying: true,
 		});
-		busy = busyRemoving(github.file, ended.file, ended.config);
+		let leftOne =
+			`chopin couldn't remove ${github.file} (EBUSY: resource busy or locked, rm '${github.file}'), and left it.`;
 		// Its expiry can't take it away: said, and the next renewal writes its successor.
-		for (let i = 0; i < 300 && expiring.asked.length < 3; i++) await Bun.sleep(10);
-		await Bun.sleep(50);
-		expect(busy.said).toContain(
-			`chopin couldn't remove ${github.file} (EBUSY: resource busy or locked, rm '${github.file}'), and left it.`,
+		await within(async () =>
+			busy.said.includes(leftOne) && (await readFile(github.file, "utf8")).trim() === renewed
 		);
-		expect((await readFile(github.file, "utf8")).trim()).toBe(`ghs_${"N".repeat(36)}`);
+		expect(busy.said).toContain(leftOne);
+		expect((await readFile(github.file, "utf8")).trim()).toBe(renewed);
 		// Refused for good: what used it still hears why, though its files stay.
-		for (let i = 0; i < 300 && !ended.expired.aborted; i++) await Bun.sleep(10);
+		await within(() => ended.expired.aborted);
 		expect((ended.expired.reason as Error).message).toBe(
 			githubWithdrawn("org/repo", "repository-forbidden"),
 		);
@@ -344,7 +350,7 @@ test("a build's token that can't be removed as it expires, or as Chopin refuses 
 		await github.stop();
 		await ended.stop();
 	} finally {
-		busy?.restore();
+		busy.restore();
 		expiring.stop();
 		refused.stop();
 		await rm(folder, { recursive: true, force: true });
