@@ -81,9 +81,9 @@ As it starts, before it pairs or connects, a pool connector asks `lxc-exec --ava
 
 ### Preparing a pool machine's image
 
-`chopin connect --pool --prepare` runs at image build, with the settings a pool connect takes (`--capability size:<cores>`, `--env`, `--agent`, `--install`, `--install-from` and the sandbox flags) and `CHOPIN_URL`. It installs MXC, runs the start check, builds every agent's tools and saves the settings. It records which `chopin`, which MXC program and what `--install-from` held. It pairs nothing, installs no service and asks the server nothing, and running it again changes nothing.
+`chopin connect --pool --prepare` runs at image build, with the settings a pool connect takes (`--capability`, `--env`, `--agent`, `--install`, `--install-from` and the sandbox flags) and `CHOPIN_URL`. It installs MXC, runs the start check, builds every agent's tools and saves the settings. It records which `chopin`, which MXC program and what `--install-from` held. It pairs nothing, installs no service and asks the server nothing, and running it again changes nothing.
 
-At boot, `chopin connect --pool --attest <audience> --name <name> --install-service` runs with no settings of its own on the saved ones. It installs nothing. It refuses to start, before pairing, when it is given settings, when it isn't the `chopin` that prepared the image, when MXC or a tool is missing, or when `--install-from`'s folder changed.
+At boot, `chopin connect --pool --attest <audience> --name <name> --install-service --capability size:<cores>` runs on the saved settings. It takes no settings of its own but `--capability`, which adds the pool size the machine was made for (one image serves every size), and it installs nothing. It refuses to start, before pairing, when it is given settings, when it isn't the `chopin` that prepared the image, when MXC or a tool is missing, or when `--install-from`'s folder changed.
 
 ### What an MXC sandbox can't separate
 
