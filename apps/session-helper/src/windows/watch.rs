@@ -168,7 +168,9 @@ pub fn start(helper: Arc<Running>, stop: Arc<AtomicBool>) -> Watchers {
 	let leftovers_stop = stop.clone();
 	match std::thread::Builder::new().name("leftovers-watch".into()).spawn(move || {
 		while !leftovers_stop.load(Ordering::Acquire) {
-			leftovers_helper.leftovers_tick();
+			for refused in leftovers_helper.leftovers_tick() {
+				eprintln!("{refused}");
+			}
 			for _ in 0..40 {
 				if leftovers_stop.load(Ordering::Acquire) {
 					break;

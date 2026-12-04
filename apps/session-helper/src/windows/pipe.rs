@@ -412,10 +412,10 @@ mod tests {
 		fn save_pool(&self, _: &str, _: crate::jobs::Pool) -> Result<(), String> {
 			Ok(())
 		}
-		fn leftovers(&self) -> Vec<String> {
+		fn leftovers(&self) -> Vec<(String, String)> {
 			Vec::new()
 		}
-		fn keep_leftovers(&self, _: &str) -> Result<(), String> {
+		fn keep_leftovers(&self, _: &str, _: &str) -> Result<(), String> {
 			Ok(())
 		}
 		fn forget_leftovers(&self, _: &str) {}
