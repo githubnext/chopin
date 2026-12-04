@@ -1,6 +1,6 @@
 # Agents in Linux MXC sandboxes
 
-Every Linux machine that runs Chopin's work is a pool machine of the server's (`chopin connect --pool`). On it, `chopin` runs every Planner, build, investigation, prototype and agent check in an **MXC sandbox** of its own: Microsoft eXecution Container's `lxc-exec` (from the pinned `@microsoft/mxc-sdk`, its SHA-256 checked) runs the launch under bubblewrap, with its own mount, process, IPC, hostname and network namespaces. It needs no hardware virtualization. A sandbox sees only the folders given to it and reaches the network only through `chopin`'s allow-list proxy. There is no unsandboxed fallback.
+Every Linux machine that runs Chopin's work is a pool machine of the server's (`chopin connect --pool`). On it, `chopin` runs every Planner, build, investigation and agent check in an **MXC sandbox** of its own: Microsoft eXecution Container's `lxc-exec` (from the pinned `@microsoft/mxc-sdk`, its SHA-256 checked) runs the launch under bubblewrap, with its own mount, process, IPC, hostname and network namespaces. It needs no hardware virtualization. A sandbox sees only the folders given to it and reaches the network only through `chopin`'s allow-list proxy. There is no unsandboxed fallback.
 
 For a Linux-vs-Windows comparison, see [Isolated agent sessions](README.md). For Windows machines, see [Agents in Windows sessions](windows.md). For the CLI, see [Run a pool machine](../chopin-cli.md#run-a-pool-machine).
 

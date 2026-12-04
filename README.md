@@ -189,7 +189,7 @@ For any other agent that speaks the Agent Client Protocol (ACP), pass its comman
 | Capture and settle open decisions          | [Decisions](docs/decisions.md)                               |
 | Automatic participation in Chat            | [Automatic participation](docs/conversation-initiative.md)   |
 | Research offers from Chat                  | [Research offers from Chat](docs/conversation-research.md)   |
-| Run local codebase investigations & spikes | [Local investigations](docs/local-experiments.md)            |
+| Run agent investigations of your codebases | [Local investigations](docs/local-experiments.md)            |
 | Connect an external coding agent over MCP  | [Connect a local coding agent](docs/local-agent-mcp.md)      |
 | Turn plans into tracked builds             | [Implementation lifecycle](docs/implementation-lifecycle.md) |
 

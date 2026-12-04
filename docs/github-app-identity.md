@@ -1,6 +1,6 @@
 # GitHub App identity
 
-Builds, investigations, prototypes, and remote Planners on paired machines connect to GitHub as Chopin's GitHub App (`<slug>[bot]`), never as a person's personal account.
+Builds, investigations, and remote Planners on paired machines connect to GitHub as Chopin's GitHub App (`<slug>[bot]`), never as a person's personal account.
 
 For each job, Chopin checks that the requester has push access to the repository, mints a 1-hour GitHub App installation token limited to that single repository, and revokes it at GitHub as soon as the run ends, its Planner leaves the machine, or its machine is revoked. Pull requests credit the requester. A launch running on someone else's machine or a pool machine gets nothing of the machine owner's (see [Guest launches](#guest-launches)). Because GitHub mints these tokens only for requests signed with the App's private key, Chopin's server needs your App ID and private key.
 
@@ -19,7 +19,7 @@ Every machine token requests only these repository permissions. Your App must de
 
 | Permission      | Access         | How the token uses it                                                                                                                                                                                       |
 | --------------- | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Contents        | Read and write | Required. Fetches code and pushes branches. Prototype tokens request read-only access.                                                                                                                      |
+| Contents        | Read and write | Required. Fetches code and pushes branches.                                                                                                                                                                 |
 | Pull requests   | Read and write | Required. Opens and updates pull requests and requests reviewers.                                                                                                                                           |
 | Metadata        | Read-only      | Granted automatically to every GitHub App. Lets Chopin verify whether a user can push.                                                                                                                      |
 | Workflows       | Read and write | Optional. Lets builds modify `.github/workflows`. Requested only when the installation grants it; without it, GitHub blocks pushes to workflow files.                                                       |
@@ -34,7 +34,6 @@ Permissions granted per job type:
 | Launch                            | Token permissions                                                                                                            | Credited user                                                      |
 | --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
 | A build, rebuild or investigation | Contents and Pull requests write, Metadata read, Workflows write if given, Actions, Checks and Commit statuses read if given | The person who started it                                          |
-| A prototype                       | Contents read, Metadata read                                                                                                 | The person who started it                                          |
 | A Planner running on a machine    | Contents and Pull requests write, Metadata read, Workflows write if given, Actions, Checks and Commit statuses read if given | Whoever first opened or asked for the Planner while it had no host |
 
 Signed-in users in the browser use Checks and Commit statuses as well, and Issues, which machine tokens never request. See [Repository permissions](authentication.md#repository-permissions).
@@ -128,7 +127,7 @@ If Chopin refuses to issue a token, the job or Planner does not start. The machi
 
 ## Without a key
 
-- Every connector receives `no-grant`, so builds, investigations, prototypes, and remote Planners do not start. No machine ever gets a person's own GitHub token instead: a connector that asks for a token without saying what it is for is refused with `invalid-request`.
+- Every connector receives `no-grant`, so builds, investigations, and remote Planners do not start. No machine ever gets a person's own GitHub token instead: a connector that asks for a token without saying what it is for is refused with `invalid-request`.
 - Under `AUTH_MODE=local`, Chopin never issues GitHub tokens to machines, with or without a key.
 
 ## Rotate the key
