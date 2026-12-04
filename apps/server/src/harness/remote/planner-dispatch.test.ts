@@ -54,6 +54,7 @@ import { AiCredentials } from "../../ai/credentials";
 import { CATALOG_OWNER } from "../../ai/launches";
 import { aiProxy } from "../../ai/proxy";
 import { CREDENTIAL_PURPOSES } from "../../experiments/machine-may";
+import { launchIssuers, registerIssuers } from "../../machine-issuers";
 import { AI_LAUNCH_HEADER, AI_PROXY_PATH } from "@chopin/protocol/ai-credentials";
 import { GUEST_PLANNER_OUTDATED } from "../../ai/payer";
 import { createDocument } from "../../mcp/hosted";
@@ -2525,6 +2526,34 @@ describe("the pool", () => {
 		});
 		expect((await planner(first)).status).toBe(409);
 		expect((await github(first)).status).toBe(409);
+	});
+
+	it("revokes everything its machine was handed when a runner is spent, AI launches and database logins included", async () => {
+		let world = await pooled();
+		let { first, visit, channel, url, server, skew } = world;
+		// As main.ts registers them: what hands out AI launches and launches' database logins under a
+		// machine hears it end.
+		let ended: string[] = [];
+		registerIssuers(
+			world.machines,
+			launchIssuers(
+				{
+					machineEnded: async id => void ended.push(`AI launches of ${id}`),
+					machineTokenReplaced: async () => {},
+				},
+				{ machineEnded: async id => void ended.push(`database logins of ${id}`) },
+			),
+		);
+		await visit();
+		expect(await first.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
+		await ranOneTurn(server, first, channel.id, true);
+		await first.poll([channel.id], 50);
+		expect(ended).toEqual([]);
+		// Idle and saved long enough: released, and spent in the same step, which revokes them outright.
+		skew.ms += POOL_RUNNER_RELEASE_MS + 1_000;
+		expect(await first.poll([channel.id], 300)).toMatchObject({ yielded: [channel.id] });
+		expect(world.runtime.runnerState(first.id).vm).toBe("spent");
+		expect(ended).toEqual([`AI launches of ${first.id}`, `database logins of ${first.id}`]);
 	});
 
 	it("runs the Planner for whoever asked for it first, never as the document's creator", async () => {
