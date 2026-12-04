@@ -1,9 +1,14 @@
 import { afterEach, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { checkOwnFolder, currentUserSid, makePrivateFolder } from "./windows-acl";
+import {
+	checkOwnFolder,
+	currentUserSid,
+	makePrivateFolder,
+	protectStateFolder,
+} from "./windows-acl";
 import { icaclsFolders } from "./windows-sandbox";
 
 const windows = process.platform === "win32";
@@ -103,3 +108,41 @@ test.skipIf(!windows || !administrator())(
 		}
 	},
 );
+
+test.skipIf(!windows || !administrator())(
+	"chopin's state folder is its user's alone wherever it is, and what is in it with it, lends kept",
+	async () => {
+		// Outside the profile, at C:\'s top, where every signed-in account gets Modify.
+		let state = join("C:\\", `chopin-state-test-${process.pid}`);
+		made.push(state);
+		mkdirSync(join(state, "lent"), { recursive: true });
+		writeFileSync(join(state, "machine.json"), "{}");
+		expect(access(join(state, "machine.json"))).toMatch(/Authenticated Users/);
+		await icaclsFolders().lend(join(state, "lent"), "S-1-5-32-545", "read");
+		protectStateFolder(state);
+		let folder = access(state);
+		expect(folder).not.toContain("(I)");
+		expect(folder).not.toMatch(/Authenticated Users|BUILTIN\\Users|Everyone/);
+		for (let who of ["NT AUTHORITY\\SYSTEM:(OI)(CI)(F)", "BUILTIN\\Administrators:(OI)(CI)(F)"]) {
+			expect(folder).toContain(who);
+		}
+		// What is in it now inherits that alone, and keeps what chopin lent of it.
+		let token = access(join(state, "machine.json"));
+		expect(token).not.toMatch(/Authenticated Users|BUILTIN\\Users|Everyone/);
+		expect(token).toContain("NT AUTHORITY\\SYSTEM:(I)(F)");
+		expect(access(join(state, "lent"))).toContain("BUILTIN\\Users:(OI)(CI)(RX)");
+		// Never a link in its place.
+		let link = join(base(), "state-link");
+		symlinkSync(state, link, "junction");
+		expect(() => protectStateFolder(link)).toThrow("is a link");
+	},
+);
+
+test.skipIf(!windows)("a launch may see its own folder, and nothing in it by that", async () => {
+	let folder = join(base(), "launch");
+	makePrivateFolder(folder);
+	await icaclsFolders().lend(folder, "S-1-5-32-545", "see");
+	let said = access(folder);
+	expect(said).toContain("BUILTIN\\Users:(RA)");
+	expect(said).not.toMatch(/BUILTIN\\Users:\(OI\)|BUILTIN\\Users:\(CI\)/);
+});

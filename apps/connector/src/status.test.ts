@@ -804,6 +804,7 @@ test("status says, on Windows, what chopin windows setup did", async () => {
 	expect(text).toContain(
 		"NTLM sign-ins to file shares: refused, except to nas.example.com; chopin windows setup --block-ntlm did this, and `chopin windows allow-ntlm` puts back what was there before",
 	);
+	expect(text).toContain("Teammates' launches: not taken here.");
 	// Nothing of it anywhere but Windows.
 	let elsewhere = await collectStatus({ directory, server: "https://x", source: "config", host });
 	expect(formatStatus(elsewhere).join("\n")).not.toContain("Session helper");

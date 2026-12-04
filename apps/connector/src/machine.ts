@@ -37,6 +37,7 @@ import {
 	type RepositoryStoreLogin,
 } from "@chopin/protocol/machine-store";
 import type { Output } from "./output";
+import { protectStateFolder } from "./windows-acl";
 
 /**
  * How people run this connector: the installed `chopin` binary, or the downloaded script, which
@@ -169,12 +170,33 @@ async function stored(directory: string): Promise<Stored> {
 }
 
 /**
+ * Keeps chopin's state folder, which holds the machine token, its user's alone. On Windows the mode
+ * is ignored: the folder gets an access of its own (its user, SYSTEM and the Administrators, nothing
+ * of where it is), so it is private wherever it is, `--base-dir` or `CHOPIN_HOME` outside the
+ * profile included, where every signed-in account, a launch's among them, could read it otherwise.
+ * Throws, saying why, where it can't.
+ */
+export async function keepStatePrivate(directory: string, platform = process.platform) {
+	await mkdir(directory, { recursive: true, mode: 0o700 });
+	if (platform !== "win32") return;
+	try {
+		protectStateFolder(directory);
+	} catch (error) {
+		throw new Error(
+			`chopin keeps this machine's token in ${directory}, and couldn't make that folder yours alone (${
+				error instanceof Error ? error.message : String(error)
+			}). Give a folder of your own with --base-dir or CHOPIN_HOME.`,
+			{ cause: error },
+		);
+	}
+}
+
+/**
  * Written to a private temporary file and renamed, so the token is never readable by others even
- * for a moment. On Windows the mode is ignored; the state directory under the user profile keeps
- * the profile's owner-only ACL.
+ * for a moment, in a state folder kept private (`keepStatePrivate`).
  */
 async function save(directory: string, value: Stored) {
-	await mkdir(directory, { recursive: true, mode: 0o700 });
+	await keepStatePrivate(directory);
 	let path = machineFile(directory);
 	let temporary = `${path}.${process.pid}.tmp`;
 	await writeFile(temporary, JSON.stringify(value, null, "\t") + "\n", { mode: 0o600 });

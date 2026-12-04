@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import {
 	parseWindowsCommand,
 	saidWords,
+	WINDOWS_GUESTS,
 	WINDOWS_USAGE,
 	windowsCommand,
 	windowsSetupWords,
@@ -22,7 +23,11 @@ test("status says what the Windows setup did, and what to run where it didn't", 
 		"Checkout projection: installed",
 		"Projected File System: on",
 		"NTLM sign-ins to file shares: refused, except to nas.example.com, 10.0.0.5; chopin windows setup --block-ntlm did this, and `chopin windows allow-ntlm` puts back what was there before",
+		`Teammates' launches: ${WINDOWS_GUESTS}`,
 	]);
+	// Why, plainly: a teammate's launch could reach the owner's folders.
+	expect(WINDOWS_GUESTS).toStartWith("not taken here.");
+	expect(WINDOWS_GUESTS).toContain("a teammate's launch could reach yours");
 	let missing = windowsSetupWords({
 		helper: { running: false, detail: "Chopin's session helper isn't running." },
 		projection: false,
