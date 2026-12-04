@@ -1259,8 +1259,10 @@ test("a connect another connector's base dir is locked by opens no microVMs, so 
 	let release = await lockWorkspace(directory, directory);
 	let opened = 0;
 	let closed = 0;
+	let { host, calls } = recordingHost(await mkdtemp(join(scratch, "home-")));
 	try {
 		await runCli(["connect", root, "--install", "true", "--", "agent"], {
+			host,
 			support: SUPPORTED_HOST,
 			recipes: hostRecipes,
 			openSandbox: async options => {
@@ -1272,7 +1274,7 @@ test("a connect another connector's base dir is locked by opens no microVMs, so 
 			},
 		});
 		expect(process.exitCode).toBe(1);
-		expect({ opened, closed }).toEqual({ opened: 0, closed: 0 });
+		expect({ opened, closed, calls }).toEqual({ opened: 0, closed: 0, calls: [] });
 	} finally {
 		process.exitCode = 0;
 		await release();
@@ -1471,10 +1473,12 @@ test("a connect whose agent fails its start check lets go of its microVMs and th
 	process.env.CHOPIN_URL = "http://127.0.0.1:9";
 	let opened = 0;
 	let closed = 0;
+	let { host, calls } = recordingHost(await mkdtemp(join(scratch, "home-")));
 	try {
 		await runCli(
 			["connect", root, "--install-service", "--install", "true", "--", "no-such-agent"],
 			{
+				host,
 				executable: process.execPath,
 				support: SUPPORTED_HOST,
 				recipes: hostRecipes,
@@ -1488,7 +1492,7 @@ test("a connect whose agent fails its start check lets go of its microVMs and th
 			},
 		);
 		expect(process.exitCode).toBe(1);
-		expect({ opened, closed }).toEqual({ opened: 1, closed: 1 });
+		expect({ opened, closed, calls }).toEqual({ opened: 1, closed: 1, calls: [] });
 		// Nothing holds the base dir: another connector takes it.
 		await (await lockWorkspace(directory, directory))();
 	} finally {
@@ -1520,11 +1524,13 @@ test("a connect removes what guest launches of a connector that crashed left, on
 	process.env.CHOPIN_URL = "http://127.0.0.1:9";
 	let leftAsItOpened: boolean | undefined;
 	let forgotten: string[] = [];
+	let { host, calls } = recordingHost(await mkdtemp(join(scratch, "home-")));
 	try {
 		// It fails its agent's start check, before it pairs or asks Chopin anything.
 		await runCli(
 			["connect", root, "--install-service", "--install", "true", "--", "no-such-agent"],
 			{
+				host,
 				executable: process.execPath,
 				support: SUPPORTED_HOST,
 				recipes: hostRecipes,
@@ -1541,6 +1547,7 @@ test("a connect removes what guest launches of a connector that crashed left, on
 		expect(leftAsItOpened).toBe(true);
 		expect(existsSync(join(directory, "guests"))).toBe(false);
 		expect(forgotten).toEqual([join(directory, "guests", "planners", "D_1.disk")]);
+		expect(calls).toEqual([]);
 	} finally {
 		process.exitCode = 0;
 		for (
