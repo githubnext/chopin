@@ -412,6 +412,13 @@ mod tests {
 		fn save_pool(&self, _: &str, _: crate::jobs::Pool) -> Result<(), String> {
 			Ok(())
 		}
+		fn leftovers(&self) -> Vec<String> {
+			Vec::new()
+		}
+		fn keep_leftovers(&self, _: &str) -> Result<(), String> {
+			Ok(())
+		}
+		fn forget_leftovers(&self, _: &str) {}
 	}
 
 	fn current_user_sid() -> String {

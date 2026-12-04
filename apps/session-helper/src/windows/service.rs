@@ -138,6 +138,10 @@ unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
 	if let Err(err) = endpoints::enable_debug_privilege() {
 		eprintln!("Warning: couldn't enable SeDebugPrivilege: {err}");
 	}
+	// Each start too: a policy reset since setup still leaves no task or service running as a launch.
+	if let Err(err) = super::leftovers::deny_logons(super::leftovers::AGENT_USERS) {
+		eprintln!("Warning: {err}");
+	}
 	let served = running().and_then(|helper| {
 		let _ = ACTIVE_HELPER.set(helper.clone());
 		let watchers = watch::start(helper.clone(), stopping.clone());
@@ -317,6 +321,9 @@ pub fn install(owner: &str) -> Result<(), String> {
 	verify_install_path(&program)?;
 	store::set_owner(owner)?;
 	store::protect()?;
+	// No agent account Windows makes for a launch logs on as a batch job or a service: nothing it
+	// registers runs as it.
+	super::leftovers::deny_logons(super::leftovers::AGENT_USERS)?;
 
 	let bin_path = HSTRING::from(format!("\"{}\" service", program.display()));
 	let display_name = HSTRING::from("Chopin session helper");

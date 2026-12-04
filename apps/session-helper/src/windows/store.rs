@@ -260,6 +260,10 @@ impl RegistryStore {
 	fn groups_key(&self) -> String {
 		format!("{}\\Groups", self.base)
 	}
+
+	fn leftovers_key(&self) -> String {
+		format!("{}\\Leftovers", self.base)
+	}
 }
 
 impl Store for RegistryStore {
@@ -415,6 +419,29 @@ impl Store for RegistryStore {
 		}
 		Ok(())
 	}
+
+	fn leftovers(&self) -> Vec<String> {
+		subkeys(self.root, &self.leftovers_key()).into_iter().filter(|sid| launch_sid(sid)).collect()
+	}
+
+	fn keep_leftovers(&self, sid: &str) -> Result<(), String> {
+		if !launch_sid(sid) {
+			return Err(format!("{sid} isn't an account's SID."));
+		}
+		create_and_write(self.root, &format!("{}\\{sid}", self.leftovers_key()), &[("Kept", "1".into())])
+	}
+
+	fn forget_leftovers(&self, sid: &str) {
+		if launch_sid(sid) {
+			delete_key(self.root, &format!("{}\\{sid}", self.leftovers_key()));
+		}
+	}
+}
+
+/// Whether `sid` is an account's, as a launch's is: `S-1-5-21-` and its numbers.
+fn launch_sid(sid: &str) -> bool {
+	sid.strip_prefix("S-1-5-21-")
+		.is_some_and(|rest| rest.split('-').all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit())))
 }
 
 /// Lets only SYSTEM and Administrators read or change the helper's state, which holds the secrets
