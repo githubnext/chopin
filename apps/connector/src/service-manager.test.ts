@@ -1,4 +1,4 @@
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, jest, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -620,15 +620,63 @@ test("a service connector stops when a stop request names its own process", asyn
 	let { directory } = await machine();
 	await mkdir(directory, { recursive: true });
 	let stopped = 0;
-	let watch = onStopRequest(directory, () => stopped++, 10);
+	let heard = Promise.withResolvers<void>();
+	let watch = onStopRequest(directory, () => {
+		stopped++;
+		heard.resolve();
+	}, 10);
 	try {
-		await writeFile(stopFile(directory), `${process.pid + 1}\n`);
-		await Bun.sleep(50);
-		expect(stopped).toBe(0);
 		await writeFile(stopFile(directory), `${process.pid}\n`);
-		await Bun.sleep(50);
+		await heard.promise;
 		expect(stopped).toBe(1);
 	} finally {
 		watch();
+	}
+});
+
+/** Lets each held check's read go, and waits until each check has done what its answer says. */
+async function answered(checks: Array<{ letGo: () => void; read: Promise<unknown> }>) {
+	for (let { letGo } of checks) letGo();
+	await Promise.all(checks.map(each => each.read));
+	// What each check does with its answer runs before anything the event loop does next.
+	await new Promise(resolve => setImmediate(resolve));
+}
+
+test("a stop request naming another process stops nothing, and one naming this process stops it once, though a second check starts before the first one's read is back", async () => {
+	let { directory } = await machine();
+	await mkdir(directory, { recursive: true });
+	// Each check's read is held until the test lets it go, as a slow disk holds it.
+	let held: Array<{ letGo: () => void; read: Promise<string> }> = [];
+	let file = Bun.file;
+	let slow = spyOn(Bun, "file").mockImplementation(
+		((...args: Parameters<typeof file>) => ({
+			text: () => {
+				let gate = Promise.withResolvers<void>();
+				let answer = gate.promise.then(() => file(...args).text());
+				held.push({ letGo: gate.resolve, read: answer });
+				return answer;
+			},
+		})) as unknown as typeof file,
+	);
+	let stopped = 0;
+	jest.useFakeTimers();
+	let watch: (() => void) | undefined;
+	try {
+		watch = onStopRequest(directory, () => stopped++, 10);
+		await writeFile(stopFile(directory), `${process.pid + 1}\n`);
+		jest.advanceTimersByTime(10);
+		expect(held).toHaveLength(1);
+		await answered(held.splice(0));
+		expect(stopped).toBe(0);
+		await writeFile(stopFile(directory), `${process.pid}\n`);
+		jest.advanceTimersByTime(10);
+		jest.advanceTimersByTime(10);
+		expect(held).toHaveLength(2);
+		await answered(held.splice(0));
+		expect(stopped).toBe(1);
+	} finally {
+		jest.useRealTimers();
+		slow.mockRestore();
+		watch?.();
 	}
 });

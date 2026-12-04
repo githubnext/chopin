@@ -1,5 +1,6 @@
-import { afterAll, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { afterAll, expect, jest, spyOn, test } from "bun:test";
+import * as fs from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DRAIN_TIMED_OUT, drainFile, onDrainRequest, requestDrain } from "./drain";
@@ -17,14 +18,55 @@ test("a drain asks the connector running for the state directory, which hears it
 	let release = await lockWorkspace(directory, directory);
 	try {
 		let drained = 0;
-		let unwatch = onDrainRequest(directory, () => drained++, 10);
+		let heard = Promise.withResolvers<void>();
+		let unwatch = onDrainRequest(directory, () => {
+			drained++;
+			heard.resolve();
+		}, 10);
 		expect(await requestDrain(directory, { say: line => said.push(line) })).toBe(0);
 		expect((await readFile(drainFile(directory), "utf8")).trim()).toBe(String(process.pid));
-		await Bun.sleep(100);
+		await heard.promise;
 		expect(drained).toBe(1);
 		unwatch();
 	} finally {
 		await release();
+	}
+});
+
+test("a drain request is heard once, though a second check starts before the first one's read is back", async () => {
+	let directory = await mkdtemp(join(scratch, "state-"));
+	await writeFile(drainFile(directory), `${process.pid}\n`);
+	let drained = 0;
+	// Each check's read is held until the test lets it go, as a slow disk holds it.
+	let held: Array<{ letGo: () => void; read: Promise<unknown> }> = [];
+	let read = fs.readFile;
+	let slow = spyOn(fs, "readFile").mockImplementation(
+		((...args: Parameters<typeof read>) => {
+			let gate = Promise.withResolvers<void>();
+			let answer = gate.promise.then(() => read(...args));
+			held.push({ letGo: gate.resolve, read: answer });
+			return answer;
+		}) as typeof read,
+	);
+	jest.useFakeTimers();
+	let unwatch: (() => void) | undefined;
+	try {
+		unwatch = onDrainRequest(directory, () => drained++, 10);
+		jest.advanceTimersByTime(10);
+		jest.advanceTimersByTime(10);
+	} finally {
+		jest.useRealTimers();
+		slow.mockRestore();
+	}
+	try {
+		expect(held).toHaveLength(2);
+		for (let { letGo } of held) letGo();
+		await Promise.all(held.map(each => each.read));
+		// What each check does with its answer runs before anything the event loop does next.
+		await new Promise(resolve => setImmediate(resolve));
+		expect(drained).toBe(1);
+	} finally {
+		unwatch?.();
 	}
 });
 
