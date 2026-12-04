@@ -1,7 +1,7 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { linkSync, lstatSync, mkdirSync, mkdtempSync, renameSync, symlinkSync } from "node:fs";
 import * as fs from "node:fs/promises";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -421,7 +421,8 @@ test("a running chopin stops once another finds others could change its state fo
 	let moved = Promise.withResolvers<string>();
 	let other = await scratch();
 	cleanup.push(watchState(other, why => moved.resolve(why), access(), 5));
-	await rm(other, { recursive: true });
+	await rename(other, `${other}.moved`);
+	cleanup.push(() => rm(`${other}.moved`, { recursive: true, force: true }));
 	await mkdir(other);
 	expect(await moved.promise).toContain("chopin stopped");
 });
