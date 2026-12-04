@@ -424,10 +424,6 @@
 		width: min(20rem, 80%);
 	}
 
-	&[data-width="status"] {
-		width: 6rem;
-	}
-
 	&[data-width="code"] {
 		width: 9rem;
 		height: calc(var(--spacing) * 10);
