@@ -1,8 +1,8 @@
+import { SECRET_TOKEN } from "@chopin/protocol/secret-text";
+
 const LIMIT = 4_000;
 const SECRET_KEY =
 	/token|secret|password|passwd|authorization|api[-_]?key|credential|(?:^|[_-])proxy$/i;
-const SECRET_TEXT =
-	/\b(?:gh[pousr]_|github_pat_|sk-)[A-Za-z0-9_-]{16,}|\bxox[abposr]-[A-Za-z0-9-]{10,}|\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi;
 const ASSIGNMENT_KEY =
 	/(?:(^[\t ]*(?:\d+:[\t ]*)?(?:export[\t ]+)?)|(?<![\w.-]))["']?([\w.-]+)["']?\s*[:=]\s*/gm;
 const QUOTED_VALUE = String.raw`"(?:\\[\s\S]?|[^"\\])*(?:"|$)|'(?:\\[\s\S]?|[^'\\])*(?:'|$)`;
@@ -102,7 +102,7 @@ function assignments(text: string): Range[] {
 
 /** Each prefixed token and Bearer credential. */
 function tokens(text: string): Range[] {
-	return Array.from(text.matchAll(SECRET_TEXT), match => {
+	return Array.from(text.matchAll(SECRET_TOKEN), match => {
 		let start = match.index + (match[1]?.length ?? 0);
 		return { start, end: match.index + match[0].length, text: "[redacted]" };
 	});

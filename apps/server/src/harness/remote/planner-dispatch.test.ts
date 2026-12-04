@@ -571,7 +571,7 @@ describe("a Planner backend that keeps failing to start", () => {
 
 	it("may carry what the backend and its launcher last printed, where Chopin takes it: for the server's log alone, never its people", async () => {
 		let { machine, visit, runtime, channel, send } = await dispatchServer();
-		let laptop = await machine("member", "U_member", "laptop");
+		let laptop = await machine("laptop");
 		await visit();
 		await laptop.poll([]);
 		// Each credential says this Chopin takes them; an older one refuses a failure with lines.
@@ -584,30 +584,37 @@ describe("a Planner backend that keeps failing to start", () => {
 		let warned = spyOn(console, "warn").mockImplementation(() => {});
 		try {
 			let withLines = (lines: unknown) => {
-				let report = failing(channel.id, 2, "other");
+				let report = failing(channel.id, 1, "other");
 				return { ...report, failure: { ...report.failure, lines } };
 			};
-			// Only in their shape and bounds.
-			let refused = await laptop.report(withLines([{ source: "stderr", text: "x" }]));
-			expect({ status: refused.status, body: await refused.json() })
-				.toEqual({ status: 409, body: { error: "invalid-request" } });
+			// Only in their shape and bounds, each one plain line.
+			for (
+				let bad of [
+					[{ source: "stderr", text: "x" }],
+					[{ source: "backend", text: "one\rchopin: FORGED" }],
+				]
+			) {
+				let refused = await laptop.report(withLines(bad));
+				expect({ status: refused.status, body: await refused.json() })
+					.toEqual({ status: 409, body: { error: "invalid-request" } });
+			}
+			// A token the connector should have masked is masked again before the log.
 			let lines = [
 				{ source: "launcher", text: `{"error":{"message":"Configuration parse error at line 3"}}` },
 				{ source: "backend", text: `Authorization: Bearer ${"b".repeat(24)} refused` },
 			];
 			expect(await (await laptop.report(withLines(lines))).json()).toEqual({ recorded: true });
-			let starting = await runtime.plannerStarting(channel.id);
-			expect(starting?.failure?.reason).toBe(
-				"It stopped before it connected (exit 1). The machine's log has the details",
+			expect(JSON.stringify(await runtime.plannerStarting(channel.id))).not.toContain(
+				"Configuration",
 			);
-			expect(JSON.stringify(starting)).not.toContain("Configuration");
-			let logged = warned.mock.calls.map(call => call.join(" ")).join("\n");
-			expect(logged).toContain(`the Planner of document ${channel.id} on machine ${laptop.id}`);
-			expect(logged).toContain(
-				`launcher: {"error":{"message":"Configuration parse error at line 3"}}`,
-			);
-			expect(logged).toContain("backend: Authorization: [redacted]");
-			expect(logged).not.toContain("b".repeat(24));
+			let logged = warned.mock.calls.map(call => call.join(" "))
+				.filter(said => said.includes("what it last printed"));
+			expect(logged).toEqual([
+				`chopin: the Planner of document ${channel.id} on machine ${laptop.id} failed to start; `
+				+ "what it last printed:\n"
+				+ `  launcher: {"error":{"message":"Configuration parse error at line 3"}}\n`
+				+ "  backend: Authorization: Bearer [redacted] refused",
+			]);
 		} finally {
 			warned.mockRestore();
 		}

@@ -1239,15 +1239,18 @@ test("a failure report retried after its answer was lost lands once, and another
 	});
 });
 
-test("an investigation whose agent never started may say what it last printed, which goes to the server's log alone", async () => {
+test("an investigation whose agent never started may say what it last printed, logged once by the report that fails it, and stored nowhere", async () => {
 	let warned = spyOn(console, "warn").mockImplementation(() => {});
 	try {
-		let { alice, documentId, request, tool, pair } = await setup();
-		let connection = await pair(alice.cookie);
+		let { alice, documentId, request, tool, pairPool } = await setup(undefined, {
+			app: fakeApp(new Set(["alice", "bob"])).app,
+		});
+		let connection = await pairPool();
 		let id = crypto.randomUUID();
 		let path = `/api/documents/${documentId}/experiments`;
 		await request(path, { id, brief: "Measure" }, alice.cookie);
 		await request(`${path}/${id}/run`, {}, alice.cookie);
+		expect(text(await tool(connection.token, "wait_for_experiment", {}))).toEqual({ id });
 		let claim = text(await tool(connection.token, "claim_experiment", { id }));
 		// The claim says this Chopin takes them; an older one refuses a report with lines.
 		expect(claim.takesLines).toBe(true);
@@ -1256,18 +1259,31 @@ test("an investigation whose agent never started may say what it last printed, w
 			generation: claim.generation,
 			error: "Local work failed. Inspect the connector terminal.",
 		};
-		// Only in their shape and bounds.
+		// Only in their shape and bounds: no more than 5, each one plain line.
 		let six = Array.from({ length: 6 }, (_, index) => ({ source: "backend", text: `${index}` }));
-		expect(error(await tool(connection.token, "fail_experiment", { ...report, lines: six })))
-			.not.toBe("");
+		let broken = [{ source: "backend", text: "one\nchopin: FORGED" }];
+		for (let lines of [six, broken]) {
+			expect(error(await tool(connection.token, "fail_experiment", { ...report, lines })))
+				.not.toBe("");
+		}
 		let lines = [{ source: "launcher", text: "nsenter: cannot open /proc/7/ns/net: No such file" }];
 		expect(error(await tool(connection.token, "fail_experiment", { ...report, lines }))).toBe("");
+		// The same report again, after a lost answer, and a stale one: neither logs.
+		expect(error(await tool(connection.token, "fail_experiment", { ...report, lines }))).toBe("");
+		let stale = { ...report, error: "Stopped from the connector terminal.", lines };
+		expect(error(await tool(connection.token, "fail_experiment", stale))).toStartWith(
+			"stale-claim",
+		);
 		let stored = await (await request(`${path}/${id}`, undefined, alice.cookie)).json();
 		expect(stored).toMatchObject({ state: "failed", progress: report.error });
 		expect(JSON.stringify(stored)).not.toContain("nsenter");
-		let logged = warned.mock.calls.map(call => call.join(" ")).join("\n");
-		expect(logged).toContain(`investigation ${id} of document ${documentId} on machine `);
-		expect(logged).toContain("launcher: nsenter: cannot open /proc/7/ns/net: No such file");
+		let logged = warned.mock.calls.map(call => call.join(" "))
+			.filter(said => said.includes("what it last printed"));
+		expect(logged).toEqual([
+			`chopin: investigation ${id} of document ${documentId} on machine ${connection.machine} `
+			+ "failed to start; what it last printed:\n"
+			+ "  launcher: nsenter: cannot open /proc/7/ns/net: No such file",
+		]);
 	} finally {
 		warned.mockRestore();
 	}
