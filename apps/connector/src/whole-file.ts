@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
-import { closeSync, fchmodSync, fsyncSync, openSync, renameSync, rmSync, writeSync } from "node:fs";
-import { open, rename, rm } from "node:fs/promises";
+import { closeSync, fchmodSync, fsyncSync, openSync, renameSync, writeSync } from "node:fs";
+import { open, rename } from "node:fs/promises";
+import { removeQuietly, removeQuietlySync } from "./background";
 
 /**
  * Writes `text` to `path` whole, or leaves what was there: into a new file beside it, private to
@@ -19,17 +20,23 @@ export function writeWhole(path: string, text: string) {
 			if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
 			throw error;
 		}
+		// What failed is what is said: closing or removing the file it made after that never is.
 		try {
 			try {
 				fchmodSync(file, 0o600);
 				writeSync(file, text);
 				fsyncSync(file);
-			} finally {
-				closeSync(file);
+			} catch (error) {
+				try {
+					closeSync(file);
+				} catch { /* The write's failure is the one. */ }
+				throw error;
 			}
+			// A close that fails after the write may have lost it.
+			closeSync(file);
 			renameSync(temporary, path);
 		} catch (error) {
-			rmSync(temporary, { force: true });
+			removeQuietlySync(temporary);
 			throw error;
 		}
 		return;
@@ -52,12 +59,14 @@ export async function writeWholeLater(path: string, text: string) {
 				await file.chmod(0o600);
 				await file.writeFile(text);
 				await file.sync();
-			} finally {
-				await file.close();
+			} catch (error) {
+				await file.close().catch(() => {});
+				throw error;
 			}
+			await file.close();
 			await rename(temporary, path);
 		} catch (error) {
-			await rm(temporary, { force: true });
+			await removeQuietly(temporary);
 			throw error;
 		}
 		return;

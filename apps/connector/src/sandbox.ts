@@ -1014,40 +1014,43 @@ export function awaitingStart(
 		if (stopped) return end(null, stopped);
 		end(1, null, `${error instanceof Error ? error.message : String(error)}\n`);
 	};
-	starting(waits.signal).then(starter => {
-		if (stopped) {
-			starter.cancel();
-			return end(null, stopped);
-		}
-		let started: Spawned;
-		try {
-			started = starter.start();
-		} catch (error) {
-			return failed(error);
-		}
-		child = started;
-		// Its close comes once what it printed has passed through.
-		let flushed = Promise.all(
-			[launch.stdout, launch.stderr].map(stream =>
-				new Promise(resolve => stream.once("finish", resolve))
-			),
-		);
-		started.stdout.pipe(launch.stdout);
-		started.stderr.pipe(launch.stderr);
-		for (let chunk of queue) started.stdin?.write(chunk);
-		queue = [];
-		if (ending) started.stdin?.end();
-		started.once("exit", (code, signal) => {
-			launch.exitCode = code;
-			launch.signalCode = signal;
-			launch.emit("exit", code, signal);
-		});
-		started.once("close", (code, signal) => {
-			background("close a launch", flushed.then(() => launch.emit("close", code, signal)));
-		});
-		started.once("error", error => launch.emit("error", error));
-		started.once("workload", () => launch.emit("workload"));
-	}, failed);
+	background(
+		"start a launch that waited for room",
+		starting(waits.signal).then(starter => {
+			if (stopped) {
+				starter.cancel();
+				return end(null, stopped);
+			}
+			let started: Spawned;
+			try {
+				started = starter.start();
+			} catch (error) {
+				return failed(error);
+			}
+			child = started;
+			// Its close comes once what it printed has passed through.
+			let flushed = Promise.all(
+				[launch.stdout, launch.stderr].map(stream =>
+					new Promise(resolve => stream.once("finish", resolve))
+				),
+			);
+			started.stdout.pipe(launch.stdout);
+			started.stderr.pipe(launch.stderr);
+			for (let chunk of queue) started.stdin?.write(chunk);
+			queue = [];
+			if (ending) started.stdin?.end();
+			started.once("exit", (code, signal) => {
+				launch.exitCode = code;
+				launch.signalCode = signal;
+				launch.emit("exit", code, signal);
+			});
+			started.once("close", (code, signal) => {
+				background("close a launch", flushed.then(() => launch.emit("close", code, signal)));
+			});
+			started.once("error", error => launch.emit("error", error));
+			started.once("workload", () => launch.emit("workload"));
+		}, failed),
+	);
 	return launch as unknown as Spawned;
 }
 
