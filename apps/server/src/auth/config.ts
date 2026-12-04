@@ -260,44 +260,56 @@ export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
+/** A user-assigned managed identity's resource ID, lower-cased. */
+const USER_ASSIGNED_IDENTITY =
+	/^\/subscriptions\/[^/]+\/resourcegroups\/[^/]+\/providers\/microsoft\.managedidentity\/userassignedidentities\/[^/]+$/;
+
+/** The comma-separated values of the environment variable `name`, trimmed and lower-cased. */
+function attestationList(name: string) {
+	return process.env[name]?.split(",").map(value => value.trim().toLowerCase()).filter(Boolean)
+		?? [];
+}
+
 /**
- * CHOPIN_POOL_ATTESTATION_TENANT, _AUDIENCE and _RESOURCES, set together or not at all, and
- * optionally _PRINCIPALS.
+ * CHOPIN_POOL_ATTESTATION_TENANT, _AUDIENCE, _RESOURCES, _PRINCIPALS and _IDENTITIES, set together
+ * or not at all: the pool machines' user-assigned identities, by object ID and by resource ID.
  */
 function poolAttestation(): { poolAttestation?: PoolAttestationConfig } {
 	let tenant = process.env.CHOPIN_POOL_ATTESTATION_TENANT?.trim().toLowerCase();
 	let audience = process.env.CHOPIN_POOL_ATTESTATION_AUDIENCE?.trim();
-	let resources = process.env.CHOPIN_POOL_ATTESTATION_RESOURCES?.split(",")
-		.map(value => value.trim().toLowerCase()).filter(Boolean);
-	let principals = process.env.CHOPIN_POOL_ATTESTATION_PRINCIPALS?.split(",")
-		.map(value => value.trim().toLowerCase()).filter(Boolean);
-	if (!tenant && !audience && !resources?.length) {
-		if (principals?.length) {
-			throw new Error("CHOPIN_POOL_ATTESTATION_PRINCIPALS needs CHOPIN_POOL_ATTESTATION_TENANT");
-		}
-		return {};
-	}
-	if (!tenant || !audience || !resources?.length) {
+	let resources = attestationList("CHOPIN_POOL_ATTESTATION_RESOURCES");
+	let principals = attestationList("CHOPIN_POOL_ATTESTATION_PRINCIPALS");
+	let identities = attestationList("CHOPIN_POOL_ATTESTATION_IDENTITIES");
+	let set = [tenant, audience, resources.length, principals.length, identities.length];
+	if (set.every(value => !value)) return {};
+	if (!set.every(Boolean)) {
 		throw new Error(
-			"Set CHOPIN_POOL_ATTESTATION_TENANT, CHOPIN_POOL_ATTESTATION_AUDIENCE and "
-				+ "CHOPIN_POOL_ATTESTATION_RESOURCES together",
+			"Set CHOPIN_POOL_ATTESTATION_TENANT, CHOPIN_POOL_ATTESTATION_AUDIENCE, "
+				+ "CHOPIN_POOL_ATTESTATION_RESOURCES, CHOPIN_POOL_ATTESTATION_PRINCIPALS and "
+				+ "CHOPIN_POOL_ATTESTATION_IDENTITIES together",
 		);
 	}
-	if (!UUID.test(tenant)) throw new Error("CHOPIN_POOL_ATTESTATION_TENANT must be a tenant ID");
+	if (!UUID.test(tenant!)) throw new Error("CHOPIN_POOL_ATTESTATION_TENANT must be a tenant ID");
 	if (!resources.every(allowedResource)) {
 		throw new Error(
 			"CHOPIN_POOL_ATTESTATION_RESOURCES must list resource-group or scale set IDs",
 		);
 	}
-	if (principals?.some(value => !UUID.test(value))) {
+	if (!principals.every(value => UUID.test(value))) {
 		throw new Error("CHOPIN_POOL_ATTESTATION_PRINCIPALS must list object IDs");
+	}
+	if (!identities.every(value => USER_ASSIGNED_IDENTITY.test(value))) {
+		throw new Error(
+			"CHOPIN_POOL_ATTESTATION_IDENTITIES must list user-assigned managed identities' resource IDs",
+		);
 	}
 	return {
 		poolAttestation: {
-			tenant,
-			audience,
+			tenant: tenant!,
+			audience: audience!,
 			resources,
-			...(principals?.length ? { principals: new Set(principals) } : {}),
+			principals: new Set(principals),
+			identities: new Set(identities),
 		},
 	};
 }

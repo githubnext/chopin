@@ -118,12 +118,19 @@ export const IMDS = "http://169.254.169.254";
 /**
  * A token of this Azure VM's managed identity for `audience`, from its instance metadata service
  * (`endpoint`): what the VM pairs into the pool with (`--attest`), which proves to Chopin which VM
- * it is. Asked directly, never through a proxy, held only in memory, and never written or printed.
+ * it is. `clientId` (`--attest-client-id`) names the user-assigned identity, where the VM may have
+ * more than one; without it the service picks the VM's only one. Asked directly, never through a
+ * proxy, held only in memory, and never written or printed.
  */
-export function vmIdentity(audience: string, endpoint = IMDS, timeoutMs = 10_000): Promise<string> {
+export function vmIdentity(
+	audience: string,
+	options: { clientId?: string; endpoint?: string; timeoutMs?: number } = {},
+): Promise<string> {
+	let { clientId, endpoint = IMDS, timeoutMs = 10_000 } = options;
 	let url = new URL("/metadata/identity/oauth2/token", endpoint);
 	url.searchParams.set("api-version", "2018-02-01");
 	url.searchParams.set("resource", audience);
+	if (clientId) url.searchParams.set("client_id", clientId);
 	let failed = (why: string) =>
 		new Error(
 			`--attest couldn't get this VM's identity for ${audience} from its instance metadata service `

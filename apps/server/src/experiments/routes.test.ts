@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { MICROVMS, WINDOWS_SESSIONS } from "../testing/microvms";
-import { generateKeyPairSync, sign } from "node:crypto";
+import { generateKeyPairSync } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -33,7 +33,9 @@ import { Router } from "../http/router";
 import { MemoryStorage } from "../storage/memory/adapter";
 import { CONNECTOR_PROTOCOLS, registerExperimentRoutes } from "./routes";
 import type { GitHubApp } from "../github/app";
-import type { PoolAttestationConfig, TenantKeys } from "./pool-attestation";
+import type { PoolAttestationConfig } from "./pool-attestation";
+import { createLocalJWKSet, SignJWT } from "jose";
+import type { JWTVerifyGetKey } from "jose";
 import { hosted, locateDocument } from "../mcp/hosted";
 import { credentialDigest } from "./mcp-token";
 import { PROVIDER_SECRETS, providerWordsWithSecrets } from "../chat/provider-secrets.test-fixtures";
@@ -107,7 +109,7 @@ async function setup(
 		refusing?: Set<string>;
 		/** How pool machines pair with their Azure VM's attestation; not at all unless said. */
 		attestation?: PoolAttestationConfig;
-		tenantKeys?: Pick<TenantKeys, "key">;
+		tenantKeys?: JWTVerifyGetKey;
 	} = {},
 ) {
 	let storage = shared?.storage ?? new MemoryStorage();
@@ -525,32 +527,39 @@ test("a pool machine pairs once with an operator's key for its label, owned by n
 
 test("a pool machine pairs with its Azure VM's attestation once, ever, even after it was revoked", async () => {
 	let tenant = "11111111-2222-3333-4444-555555555555";
-	let audience = "api://chopin-pool";
+	let audience = "https://management.azure.com/";
 	let rg = "/subscriptions/sub-1/resourcegroups/pool-rg";
 	let signer = generateKeyPairSync("rsa", { modulusLength: 2048 });
-	let attestation = { tenant, audience, resources: [rg] };
-	let tenantKeys = { key: async (kid: string) => kid === "k" ? signer.publicKey : undefined };
+	let oid = "aaaaaaaa-0000-0000-0000-000000000001";
+	let identity = `${rg}/providers/microsoft.managedidentity/userassignedidentities/pool-id`;
+	let attestation = {
+		tenant,
+		audience,
+		resources: [rg],
+		principals: new Set([oid]),
+		identities: new Set([identity]),
+	};
+	let tenantKeys = createLocalJWKSet({
+		keys: [{ ...signer.publicKey.export({ format: "jwk" }), kid: "k", alg: "RS256" }],
+	});
 	let context = await setup(undefined, { operators: ["alice"], attestation, tenantKeys });
 	let now = Math.floor(Date.now() / 1000);
 	let vm = `${rg}/providers/microsoft.compute/virtualmachines/pool-vm-1`;
-	let token = (claims: Record<string, unknown> = {}) => {
-		let encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
-		let signed = `${encode({ alg: "RS256", kid: "k" })}.${
-			encode({
-				iss: `https://sts.windows.net/${tenant}/`,
-				aud: audience,
-				tid: tenant,
-				iat: now - 60,
-				nbf: now - 60,
-				exp: now + 3600,
-				xms_mirid: vm,
-				...claims,
-			})
-		}`;
-		return `${signed}.${
-			sign("RSA-SHA256", Buffer.from(signed), signer.privateKey).toString("base64url")
-		}`;
-	};
+	// A user-assigned identity's token for Azure Resource Manager, as the metadata service gives it.
+	let token = (claims: Record<string, unknown> = {}) =>
+		new SignJWT({
+			ver: "1.0",
+			iss: `https://sts.windows.net/${tenant}/`,
+			aud: audience,
+			tid: tenant,
+			oid,
+			iat: now - 60,
+			nbf: now - 60,
+			exp: now + 3600,
+			xms_mirid: identity,
+			xms_az_rid: vm,
+			...claims,
+		}).setProtectedHeader({ alg: "RS256", kid: "k" }).sign(signer.privateKey);
 	let pair = (attestation: string) =>
 		context.request("/api/connector/pairings", { pool: true, attestation });
 	let scaler = (await (await send(context, "POST", "/api/pool/scaler-tokens", {
@@ -560,7 +569,7 @@ test("a pool machine pairs with its Azure VM's attestation once, ever, even afte
 	let fence = (resourceId: string) =>
 		send(context, "POST", "/api/pool/attestations/fence", { body: { resourceId }, token: scaler });
 	// Two at once: one pairs.
-	let raced = await Promise.all([pair(token()), pair(token())]);
+	let raced = await Promise.all([pair(await token()), pair(await token())]);
 	expect(raced.map(response => response.status).sort()).toEqual([200, 409]);
 	let first = raced.find(response => response.status === 200)!;
 	let machine = await context.auth.machines.authenticate((await first.json()).token);
@@ -583,20 +592,20 @@ test("a pool machine pairs with its Azure VM's attestation once, ever, even afte
 		cookie: context.alice.cookie,
 	});
 	expect(revoked.status).toBe(200);
-	let fresh = await pair(token({ iat: now + 1, nbf: now + 1 }));
+	let fresh = await pair(await token({ iat: now + 1, nbf: now + 1 }));
 	expect(fresh.status).toBe(409);
 	expect(await fresh.json()).toEqual({ error: "attestation-in-use" });
 	// Nothing live has it now, so a scaler that finds the VM still there fences it, and it still
 	// pairs nothing.
 	expect((await fence(vm)).status).toBe(204);
-	expect((await pair(token({ iat: now + 2, nbf: now + 2 }))).status).toBe(409);
+	expect((await pair(await token({ iat: now + 2, nbf: now + 2 }))).status).toBe(409);
 	// Something not a virtual machine, or not signed by the tenant, pairs nothing.
 	let scaleSet = await pair(
-		token({ xms_mirid: `${rg}/providers/microsoft.compute/virtualmachinescalesets/pool` }),
+		await token({ xms_az_rid: `${rg}/providers/microsoft.compute/virtualmachinescalesets/pool` }),
 	);
 	expect(scaleSet.status).toBe(403);
 	expect(await scaleSet.json()).toEqual({ error: "attestation-not-a-vm" });
-	let elsewhere = await pair(token({ aud: "api://elsewhere" }));
+	let elsewhere = await pair(await token({ aud: "api://elsewhere" }));
 	expect(elsewhere.status).toBe(403);
 	// Which check failed stays in the server's log.
 	expect(await elsewhere.json()).toEqual({ error: "attestation-invalid" });
@@ -612,17 +621,20 @@ test("a pool machine pairs with its Azure VM's attestation once, ever, even afte
 	}
 	expect((await fence(unpaired.toUpperCase())).status).toBe(204);
 	expect((await fence(unpaired)).status).toBe(204);
-	let fencedPairing = await pair(token({ xms_mirid: unpaired }));
+	let fencedPairing = await pair(await token({ xms_az_rid: unpaired }));
 	expect(fencedPairing.status).toBe(409);
 	let racing = `${rg}/providers/microsoft.compute/virtualmachines/pool-vm-3`;
-	let [paired, fenced] = await Promise.all([pair(token({ xms_mirid: racing })), fence(racing)]);
+	let [paired, fenced] = await Promise.all([
+		pair(await token({ xms_az_rid: racing })),
+		fence(racing),
+	]);
 	expect([paired.status, fenced.status].sort()).toEqual(
 		paired.status === 200 ? [200, 409] : [204, 409],
 	);
 	// A VM whose machine the scaler retired, and whose deletion then failed, is fenced when the
 	// scaler finds it again, never stuck in use.
 	let retiring = `${rg}/providers/microsoft.compute/virtualmachines/pool-vm-5`;
-	let pairedRetiring = await pair(token({ xms_mirid: retiring }));
+	let pairedRetiring = await pair(await token({ xms_az_rid: retiring }));
 	expect(pairedRetiring.status).toBe(200);
 	let retired = await context.auth.machines.authenticate((await pairedRetiring.json()).token);
 	expect((await fence(retiring)).status).toBe(409);
@@ -634,18 +646,17 @@ test("a pool machine pairs with its Azure VM's attestation once, ever, even afte
 	expect((await manage("drain")).status).toBe(204);
 	expect((await manage("retire")).status).toBe(204);
 	expect((await fence(retiring)).status).toBe(204);
-	let afterRetire = await pair(token({ xms_mirid: retiring, iat: now + 1, nbf: now + 1 }));
+	let afterRetire = await pair(await token({ xms_az_rid: retiring, iat: now + 1, nbf: now + 1 }));
 	expect(afterRetire.status).toBe(409);
 	expect(await afterRetire.json()).toEqual({ error: "attestation-in-use" });
 	// A Flexible scale set's VMs share one user-assigned identity: each pairs as the VM its token
 	// names.
-	let identity = `${rg}/providers/microsoft.managedidentity/userassignedidentities/pool-id`;
 	let members = ["pool-vm-6", "pool-vm-7"].map(name =>
 		`${rg}/providers/microsoft.compute/virtualmachines/${name}`
 	);
 	let pairedMembers = [];
 	for (let member of members) {
-		let answer = await pair(token({ xms_mirid: identity, xms_az_rid: member }));
+		let answer = await pair(await token({ xms_az_rid: member }));
 		expect(answer.status, member).toBe(200);
 		pairedMembers.push(
 			(await context.auth.machines.authenticate((await answer.json()).token)).resourceId,
@@ -656,16 +667,14 @@ test("a pool machine pairs with its Azure VM's attestation once, ever, even afte
 	let unreachable = await setup(undefined, {
 		operators: ["alice"],
 		attestation,
-		tenantKeys: {
-			key: async () => {
-				throw new Error("the tenant's keys answered 503");
-			},
+		tenantKeys: async () => {
+			throw new Error("the tenant's keys answered 503");
 		},
 	});
 	let later = await unreachable.request("/api/connector/pairings", {
 		pool: true,
-		attestation: token({
-			xms_mirid: `${rg}/providers/microsoft.compute/virtualmachines/pool-vm-4`,
+		attestation: await token({
+			xms_az_rid: `${rg}/providers/microsoft.compute/virtualmachines/pool-vm-4`,
 		}),
 	});
 	expect(later.status).toBe(503);
@@ -674,7 +683,7 @@ test("a pool machine pairs with its Azure VM's attestation once, ever, even afte
 	let none = await setup(undefined, { operators: ["alice"] });
 	let disabled = await none.request("/api/connector/pairings", {
 		pool: true,
-		attestation: token(),
+		attestation: await token(),
 	});
 	expect(disabled.status).toBe(404);
 	expect(await disabled.json()).toEqual({ error: "attestation-disabled" });

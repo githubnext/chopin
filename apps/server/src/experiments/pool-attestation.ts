@@ -1,25 +1,33 @@
 /**
- * Pairing a pool machine with what Azure says it is: the access token its managed identity gets
- * from the instance metadata service, for an audience of this server's, signed by the tenant. A
- * machine that presents one is the Azure virtual machine the token names, in a resource group or
- * Flexible scale set the operator allowed, and pairs as a pool machine labelled by its name, with
- * no operator's key. Anything else is refused, saying only which kind of refusal it is.
+ * Pairing a pool machine with what Azure says it is: the access token its user-assigned managed
+ * identity gets from the instance metadata service for Azure Resource Manager, signed by the
+ * tenant. Azure names the virtual machine (`xms_az_rid`) and the identity (`xms_mirid`) only in
+ * tokens for its own resources, never for a custom audience such as an `api://` app registration,
+ * so the audience is Azure Resource Manager's, as HashiCorp Vault's Azure auth takes it. A machine
+ * that presents one is the virtual machine the token names, in a resource group or Flexible scale
+ * set the operator allowed, and pairs as a pool machine labelled by its name, with no operator's
+ * key. Anything else is refused, saying only which kind of refusal it is.
+ *
+ * `jose` verifies the token (RS256, the tenant's keys, the v1 issuer, the audience, the times);
+ * Chopin's own rules are the claims that say which identity and which machine.
  */
 
-import { createPublicKey, verify } from "node:crypto";
+import { createRemoteJWKSet, customFetch, errors, jwtVerify } from "jose";
 
-import type { KeyObject } from "node:crypto";
+import type { JWTVerifyGetKey } from "jose";
 
 /** How Chopin checks a pool machine's attestation (`CHOPIN_POOL_ATTESTATION_*`). */
 export type PoolAttestationConfig = {
 	/** The Entra tenant whose keys sign the tokens. */
 	tenant: string;
-	/** The audience pool machines ask the metadata service for. */
+	/** The audience pool machines ask the metadata service for: Azure Resource Manager's. */
 	audience: string;
 	/** Lower-cased resource-group or Flexible scale set IDs a pool machine must lie in. */
 	resources: readonly string[];
-	/** The managed identities' object IDs a token's `oid` must be one of, when set. */
-	principals?: ReadonlySet<string>;
+	/** The user-assigned identities' object IDs, one of which a token's `oid` must be. */
+	principals: ReadonlySet<string>;
+	/** The same identities' resource IDs, lower-cased, one of which a token's `xms_mirid` must be. */
+	identities: ReadonlySet<string>;
 };
 
 /**
@@ -38,11 +46,8 @@ export class AttestationRefused extends Error {
 
 /** How far the machine's clock and the tenant's may disagree about a token's times, in seconds. */
 const SKEW_S = 5 * 60;
-/** The least time between two reads of the tenant's keys, for a key nobody has seen. */
-const REFRESH_MS = 60_000;
-/** How long the tenant's keys are taken as read: a key it removed is trusted no longer than this. */
-const MAX_AGE_MS = 24 * 60 * 60_000;
-const REQUEST_TIMEOUT_MS = 15_000;
+/** The oldest a token may be, in seconds: a day, and an hour to spare. */
+const MAX_AGE_S = 25 * 60 * 60;
 
 const RESOURCE_GROUP = /^\/subscriptions\/[^/]+\/resourcegroups\/[^/]+$/;
 const SCALE_SET =
@@ -63,140 +68,89 @@ export function virtualMachine(id: string): { resourceId: string; name: string }
 	return name ? { resourceId, name } : undefined;
 }
 
-type Fetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+type Fetch = (url: string, init: RequestInit) => Promise<Response>;
 
 /**
- * The tenant's signing keys, read from its key set and kept for a day: a token signed with a key
- * not among them reads the set again, at most once a minute, however many such tokens come.
+ * The tenant's signing keys, where its v1 OpenID configuration says they are (`jwks_uri`), for
+ * `jwtVerify`: kept for a day, and read again for a key not among them at most once a minute.
+ * A read that fails, or a set `jose` can't read, is no refusal: the machine asks again.
  */
-export class TenantKeys {
-	readonly #url: string;
-	readonly #fetch: Fetch;
-	readonly #clock: () => number;
-	#keys = new Map<string, KeyObject>();
-	#readAt: number | undefined;
-	#reading: Promise<void> | undefined;
-
-	constructor(
-		tenant: string,
-		options: { fetch?: Fetch; clock?: () => number; url?: string } = {},
-	) {
-		this.#url = options.url
-			?? `https://login.microsoftonline.com/${encodeURIComponent(tenant)}/discovery/v2.0/keys`;
-		this.#fetch = options.fetch ?? ((input, init) => fetch(input, init));
-		this.#clock = options.clock ?? Date.now;
-	}
-
-	async key(kid: string): Promise<KeyObject | undefined> {
-		let age = this.#readAt === undefined ? Infinity : this.#clock() - this.#readAt;
-		let known = age < MAX_AGE_MS ? this.#keys.get(kid) : undefined;
-		if (known) return known;
-		if (!this.#reading) {
-			if (age < REFRESH_MS) return undefined;
-			// Only a read that answered counts: one that failed is tried again by the next token.
-			let reading = this.#read().then(() => void (this.#readAt = this.#clock()));
-			this.#reading = reading.finally(() => this.#reading = undefined);
-		}
-		await this.#reading;
-		return this.#keys.get(kid);
-	}
-
-	async #read(): Promise<void> {
-		let response = await this.#fetch(this.#url, {
-			redirect: "error",
-			signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-		});
-		if (!response.ok) throw new Error(`the tenant's keys answered ${response.status}`);
-		let body = await response.json() as { keys?: unknown };
-		let keys = new Map<string, KeyObject>();
-		for (let jwk of Array.isArray(body.keys) ? body.keys : []) {
-			let { kid, kty, use, key_ops: operations } = (jwk ?? {}) as {
-				kid?: unknown;
-				kty?: unknown;
-				use?: unknown;
-				key_ops?: unknown;
-			};
-			// Only signing keys: one the tenant publishes for encryption signs nothing.
-			if (
-				typeof kid !== "string" || kty !== "RSA" || (use !== undefined && use !== "sig")
-				|| (operations !== undefined
-					&& !(Array.isArray(operations) && operations.includes("verify")))
-			) {
-				continue;
-			}
-			try {
-				keys.set(kid, createPublicKey({ key: jwk as JsonWebKey, format: "jwk" }));
-			} catch {
-				// A key Node can't read signs nothing Chopin accepts.
-			}
-		}
-		// A set with nothing to sign with is a read that failed: the keys Chopin has stay.
-		if (!keys.size) throw new Error("the tenant's key set holds no signing key");
-		this.#keys = keys;
-	}
+export function tenantKeys(options: { fetch?: Fetch; url?: string } = {}): JWTVerifyGetKey {
+	return createRemoteJWKSet(
+		new URL(options.url ?? "https://login.microsoftonline.com/common/discovery/keys"),
+		{
+			timeoutDuration: 15_000,
+			cooldownDuration: 60_000,
+			cacheMaxAge: 24 * 60 * 60_000,
+			...(options.fetch ? { [customFetch]: options.fetch } : {}),
+		},
+	);
 }
 
-function part(value: string | undefined): Record<string, unknown> | undefined {
-	if (!value) return undefined;
-	try {
-		let parsed: unknown = JSON.parse(Buffer.from(value, "base64url").toString("utf8"));
-		return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-			? parsed as Record<string, unknown>
-			: undefined;
-	} catch {
-		return undefined;
+/** Which check a refusal of `jose`'s failed, or undefined for a failure that is no refusal. */
+function joseCheck(error: unknown): string | undefined {
+	if (error instanceof errors.JWTClaimValidationFailed) {
+		return error.claim === "iss" ? "issuer" : error.claim === "aud" ? "audience" : "time";
 	}
+	if (error instanceof errors.JWTExpired) return "time";
+	if (error instanceof errors.JWSSignatureVerificationFailed) return "signature";
+	if (error instanceof errors.JOSEAlgNotAllowed || error instanceof errors.JOSENotSupported) {
+		return "algorithm";
+	}
+	if (
+		error instanceof errors.JWKSNoMatchingKey || error instanceof errors.JWKSMultipleMatchingKeys
+	) {
+		return "unknown key";
+	}
+	if (error instanceof errors.JWTInvalid || error instanceof errors.JWSInvalid) {
+		return "not a token";
+	}
+	return undefined;
 }
 
 /**
  * The Azure virtual machine an attestation `token` is for, once every check passes: its resource
- * ID, lower-cased, its name, and when the token was issued (ms). It must be signed (RS256) with
- * one of the tenant's keys, issued by the tenant for Chopin's audience, current within five
- * minutes either way, by one of the allowed identities where they are named, and name a virtual
- * machine in an allowed resource group or Flexible scale set: its own ID (`xms_az_rid`) for a
- * user-assigned identity, whose `xms_mirid` names the identity, else `xms_mirid`. Refuses with
- * `AttestationRefused`.
+ * ID, lower-cased, its name, and when the token was issued (ms). `jose` checks that it is signed
+ * (RS256) with one of the tenant's keys, by the tenant's v1 issuer, for Chopin's audience, and
+ * current within five minutes either way. Then it must be a v1 token of the tenant, of one of the
+ * allowed identities, by its object ID (`oid`) and its resource ID (`xms_mirid`), and name the
+ * virtual machine it came from (`xms_az_rid`) in an allowed resource group or Flexible scale set.
+ * Refuses with `AttestationRefused`; a failure to read the tenant's keys is thrown as it is.
  */
 export async function attestedMachine(
 	config: PoolAttestationConfig,
-	keys: Pick<TenantKeys, "key">,
+	keys: JWTVerifyGetKey,
 	token: string,
 	now = Date.now(),
 ): Promise<{ resourceId: string; name: string; issuedAt: number }> {
 	let invalid = (check: string): never => {
 		throw new AttestationRefused("attestation-invalid", check);
 	};
-	let [encodedHeader, encodedClaims, signature, rest] = token.split(".");
-	let header = part(encodedHeader);
-	let claims = part(encodedClaims);
-	if (!header || !claims || !signature || rest !== undefined) invalid("not a token");
-	if (header!.alg !== "RS256" || typeof header!.kid !== "string") invalid("algorithm");
-	let key = await keys.key(header!.kid as string);
-	if (!key) invalid("unknown key");
-	let signed = verify(
-		"RSA-SHA256",
-		Buffer.from(`${encodedHeader}.${encodedClaims}`),
-		key!,
-		Buffer.from(signature!, "base64url"),
-	);
-	if (!signed) invalid("signature");
-	let { iss, aud, tid, exp, nbf, iat, oid } = claims!;
-	let tenant = config.tenant;
-	if (
-		iss !== `https://sts.windows.net/${tenant}/`
-		&& iss !== `https://login.microsoftonline.com/${tenant}/v2.0`
-	) invalid("issuer");
-	if (aud !== config.audience) invalid("audience");
-	if (tid !== tenant) invalid("tenant");
-	let seconds = now / 1000;
-	if (
-		typeof exp !== "number" || typeof nbf !== "number" || typeof iat !== "number"
-		|| exp <= seconds - SKEW_S || nbf > seconds + SKEW_S || iat > seconds + SKEW_S
-	) invalid("time");
-	if (config.principals && (typeof oid !== "string" || !config.principals.has(oid.toLowerCase()))) {
-		invalid("principal");
+	let claims;
+	try {
+		({ payload: claims } = await jwtVerify(token, keys, {
+			algorithms: ["RS256"],
+			issuer: `https://sts.windows.net/${config.tenant}/`,
+			audience: config.audience,
+			clockTolerance: SKEW_S,
+			// A metadata service token lives a day: this bound is what makes jose refuse one issued
+			// in the future.
+			maxTokenAge: MAX_AGE_S,
+			currentDate: new Date(now),
+			requiredClaims: ["iat", "nbf", "exp"],
+		}));
+	} catch (error) {
+		let check = joseCheck(error);
+		if (check === undefined) throw error;
+		return invalid(check);
 	}
-	let named = typeof claims!.xms_az_rid === "string" ? claims!.xms_az_rid : claims!.xms_mirid;
+	if (claims.ver !== "1.0") invalid("version");
+	if (claims.tid !== config.tenant) invalid("tenant");
+	let { oid, xms_mirid: identity, xms_az_rid: named } = claims;
+	if (typeof oid !== "string" || !config.principals.has(oid.toLowerCase())) invalid("principal");
+	if (typeof identity !== "string" || !config.identities.has(identity.toLowerCase())) {
+		invalid("identity");
+	}
 	let vm = typeof named === "string" ? virtualMachine(named) : undefined;
 	if (!vm) throw new AttestationRefused("attestation-not-a-vm", "not a virtual machine");
 	let { resourceId, name } = vm;
@@ -210,5 +164,5 @@ export async function attestedMachine(
 			&& name.startsWith(`${scaleSet[2]}_`) && name.length > scaleSet[2]!.length + 1;
 	});
 	if (!allowed) invalid("not allowed");
-	return { resourceId, name, issuedAt: (iat as number) * 1000 };
+	return { resourceId, name, issuedAt: (claims.iat as number) * 1000 };
 }

@@ -86,11 +86,12 @@ import {
 	windows,
 } from "./connections";
 import type { Caps } from "./fair-share";
+import type { JWTVerifyGetKey } from "jose";
 import { launchRepository, withRepositoryReader } from "./launch-reader";
 import {
 	AttestationRefused,
 	attestedMachine,
-	TenantKeys,
+	tenantKeys as remoteTenantKeys,
 	virtualMachine,
 } from "./pool-attestation";
 import { checkedNeeds, lacking, poolNeeds } from "./needs";
@@ -162,7 +163,7 @@ type Options = {
 	/** Planner credentials for paired machines; set only under HARNESS=remote with AGENT on. */
 	planners?: MachinePlanners;
 	/** The Entra tenant's signing keys pool machines' attestations are checked with; read from it unless given. */
-	tenantKeys?: Pick<TenantKeys, "key">;
+	tenantKeys?: JWTVerifyGetKey;
 	/** The GitHub App acting as itself, when the server has its key: it mints machines' tokens. */
 	app?: GitHubApp;
 	/** Who holds each document's Planner under HARNESS=remote, which a chosen machine's backend joins. */
@@ -1008,7 +1009,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	 */
 	let guestDispatched = new Set<string>();
 	/** The tenant's keys pool machines' attestations are checked with, read once asked for. */
-	let tenantKeys: Pick<TenantKeys, "key"> | undefined;
+	let tenantKeys: JWTVerifyGetKey | undefined;
 	/** Why each machine stopped running a document's Planner, told to its connector once. */
 	let stopReasons = new Map<string, Map<string, string>>();
 	/**
@@ -2404,7 +2405,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 	async function attested(token: string) {
 		let config = auth.config.poolAttestation;
 		if (!config) fail("attestation-disabled");
-		let keys = tenantKeys ??= options.tenantKeys ?? new TenantKeys(config.tenant);
+		let keys = tenantKeys ??= options.tenantKeys ?? remoteTenantKeys();
 		let vm;
 		try {
 			vm = await attestedMachine(config, keys, token, auth.clock().getTime());

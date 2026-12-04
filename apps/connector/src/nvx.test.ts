@@ -19,6 +19,7 @@ import {
 	type SupportHost,
 	type VmContext,
 	type VmLaunch,
+	type VmSpec,
 	vmSpec,
 	within,
 } from "./nvx";
@@ -334,6 +335,30 @@ describe("what a launch's microVM is given", () => {
 			expect(spec.environment[name]).toBe("http://10.0.0.1:41234");
 		}
 		expect(spec.environment.NODE_USE_ENV_PROXY).toBe("1");
+	});
+
+	test("every guest it builds is denied egress and the host's loopback, whatever it boots or runs on, so none reaches the cloud's metadata service but through the proxy", () => {
+		let built = vmSpec(launch, CONTEXT);
+		let { image: _, ...unimaged } = built;
+		let variants: VmSpec[] = [
+			built,
+			unimaged,
+			vmSpec(launch, { ...CONTEXT, size: { memoryMib: 8192, processors: 4 } }),
+			{ ...built, disk: `${BASE}/scratch/run.img` },
+		];
+		for (let spec of variants) {
+			for (let hypervisor of ["kvm", "mshv"] as const) {
+				let words = nvxArguments(spec, ARTIFACTS, hypervisor, "/env.json");
+				let network = words.filter(word =>
+					/^--(network-egress|network-ingress|host-loopback|network-proxy)/.test(word)
+				);
+				expect(network, hypervisor).toEqual([
+					"--network-egress=deny",
+					"--host-loopback=deny",
+					`--network-proxy=10.0.0.1:${spec.proxyPort}`,
+				]);
+			}
+		}
 	});
 
 	test("the guest reaches its own loopback without the proxy, which is on the host's", () => {

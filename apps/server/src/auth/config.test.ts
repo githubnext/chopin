@@ -123,32 +123,48 @@ describe("pool machines' Azure attestation", () => {
 	const TENANT = "11111111-2222-3333-4444-555555555555";
 	const RG = "/subscriptions/sub-1/resourceGroups/Pool-RG";
 
-	test("is off unless its tenant, audience and resources are all set, and then lower-cases them", () => {
+	const OID = "aaaaaaaa-0000-0000-0000-000000000001";
+	const IDENTITY = `${RG}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/Pool-VM`;
+
+	test("is off unless its tenant, audience, resources, principals and identities are all set, and then lower-cases them", () => {
 		expect(loadAuth(8787, "127.0.0.1").poolAttestation).toBeUndefined();
 		base({
 			CHOPIN_POOL_ATTESTATION_TENANT: TENANT.toUpperCase(),
-			CHOPIN_POOL_ATTESTATION_AUDIENCE: "api://chopin-pool",
+			CHOPIN_POOL_ATTESTATION_AUDIENCE: "https://management.azure.com/",
 			CHOPIN_POOL_ATTESTATION_RESOURCES:
 				`${RG}, ${RG}/providers/Microsoft.Compute/virtualMachineScaleSets/pool`,
+			CHOPIN_POOL_ATTESTATION_PRINCIPALS: OID.toUpperCase(),
+			CHOPIN_POOL_ATTESTATION_IDENTITIES: IDENTITY,
 		});
 		expect(loadAuth(8787, "127.0.0.1").poolAttestation).toEqual({
 			tenant: TENANT,
-			audience: "api://chopin-pool",
+			audience: "https://management.azure.com/",
 			resources: [
 				RG.toLowerCase(),
 				`${RG}/providers/Microsoft.Compute/virtualMachineScaleSets/pool`.toLowerCase(),
 			],
+			principals: new Set([OID]),
+			identities: new Set([IDENTITY.toLowerCase()]),
 		});
 	});
 
 	test("refuses a partial or malformed setting rather than run without it", () => {
-		base({ CHOPIN_POOL_ATTESTATION_TENANT: TENANT });
-		expect(() => loadAuth(8787, "127.0.0.1")).toThrow("together");
 		let full = {
 			CHOPIN_POOL_ATTESTATION_TENANT: TENANT,
-			CHOPIN_POOL_ATTESTATION_AUDIENCE: "api://chopin-pool",
+			CHOPIN_POOL_ATTESTATION_AUDIENCE: "https://management.azure.com/",
 			CHOPIN_POOL_ATTESTATION_RESOURCES: RG,
+			CHOPIN_POOL_ATTESTATION_PRINCIPALS: OID,
+			CHOPIN_POOL_ATTESTATION_IDENTITIES: IDENTITY,
 		};
+		// Any of the five alone, or with one missing: an identity Chopin can't name takes any
+		// identity of the tenant, which every machine in it can get a token of.
+		let unset = Object.fromEntries(Object.keys(full).map(name => [name, ""]));
+		for (let name of Object.keys(full) as Array<keyof typeof full>) {
+			base({ ...unset, [name]: full[name] });
+			expect(() => loadAuth(8787, "127.0.0.1"), name).toThrow("together");
+			base({ ...full, [name]: "" });
+			expect(() => loadAuth(8787, "127.0.0.1"), name).toThrow("together");
+		}
 		base({ ...full, CHOPIN_POOL_ATTESTATION_TENANT: "contoso" });
 		expect(() => loadAuth(8787, "127.0.0.1")).toThrow("tenant ID");
 		base({
@@ -158,5 +174,10 @@ describe("pool machines' Azure attestation", () => {
 		expect(() => loadAuth(8787, "127.0.0.1")).toThrow("resource-group or scale set IDs");
 		base({ ...full, CHOPIN_POOL_ATTESTATION_PRINCIPALS: "someone" });
 		expect(() => loadAuth(8787, "127.0.0.1")).toThrow("object IDs");
+		base({
+			...full,
+			CHOPIN_POOL_ATTESTATION_IDENTITIES: `${RG}/providers/Microsoft.Compute/virtualMachines/a`,
+		});
+		expect(() => loadAuth(8787, "127.0.0.1")).toThrow("user-assigned managed identities");
 	});
 });

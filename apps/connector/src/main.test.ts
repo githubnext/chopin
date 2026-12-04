@@ -276,9 +276,18 @@ test("connect --pool refuses a checkout or --sandbox-write, and pairs with nothi
 	expect(unpooled.stderr).toContain(
 		"--attest pairs a pool machine with its VM's identity; add --pool.",
 	);
+	let unattested = await connect(
+		"pairing",
+		["--pool", "--attest-client-id", "pool-client", "--", "agent"],
+		undefined,
+		{ CHOPIN_POOL_KEY: key },
+	);
+	expect(unattested.stderr).toContain(
+		"--attest-client-id names the identity --attest pairs with; add --attest.",
+	);
 	let capability = await connect("pairing", ["--capability", "os:windows", "--", "agent"]);
 	expect(capability.stderr).toContain("chopin names this machine's OS");
-	for (let refused of [given, writes, none, wrong, attested, unpooled, capability]) {
+	for (let refused of [given, writes, none, wrong, attested, unpooled, unattested, capability]) {
 		expect(refused.requests).toEqual([]);
 	}
 });

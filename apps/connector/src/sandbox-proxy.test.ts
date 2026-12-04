@@ -4,6 +4,7 @@ import { allowedEntry, allowedHosts } from "./sandbox-policy";
 import {
 	LAUNCH_LINE,
 	launchSecrets,
+	metadataAddress,
 	privateAddress,
 	type Proxy,
 	proxyRoute,
@@ -304,6 +305,51 @@ test("Chopin's own origin and the hosts the owner added are reached on a private
 		`CONNECT other.private.example:${port} HTTP/1.1\r\nhost: other.private.example:${port}\r\n\r\n`,
 	);
 	expect(unlisted).toContain("is not on the allow list");
+});
+
+test("a cloud's metadata or host service is never reached, named directly, through a name that resolves there, or as an owner's own host", async () => {
+	let port = listener("metadata");
+	let metadata = [
+		"169.254.169.254",
+		"169.254.0.1",
+		"fd00:ec2::254",
+		"fe80::a9fe:a9fe",
+		"168.63.129.16",
+		"::ffff:169.254.169.254",
+	];
+	for (let address of metadata) expect(metadataAddress(address), address).toBe(true);
+	for (let address of ["140.82.112.3", "10.1.2.3", "fd00::1", "168.63.129.17"]) {
+		expect(metadataAddress(address), address).toBe(false);
+	}
+	for (let address of metadata) {
+		// The owner listed the address itself, a name that resolves there, and a built-in name does.
+		let owner = address.includes(":") ? `[${address}]:${port}` : `${address}:${port}`;
+		let proxy = await startProxy({
+			hosts: allowedHosts("https://chopin.example.com", [
+				owner,
+				`metadata.corp.example:${port}`,
+			]),
+			resolve: async () => [address],
+		});
+		proxies.push(proxy);
+		for (
+			let target of [
+				owner,
+				`metadata.corp.example:${port}`,
+				"api.github.com:443",
+				"metadata.google.internal:80",
+			]
+		) {
+			let tunnel = await ask(proxy, `CONNECT ${target} HTTP/1.1\r\nhost: ${target}\r\n\r\n`, "hi");
+			expect(tunnel, `${address} as ${target}`).toMatch(/^HTTP\/1\.1 4\d\d /);
+			expect(tunnel, `${address} as ${target}`).not.toContain("metadata:hi");
+			let page = await ask(
+				proxy,
+				`GET http://${target}/metadata/identity/oauth2/token HTTP/1.1\r\nhost: ${target}\r\nmetadata: true\r\n\r\n`,
+			);
+			expect(page, `${address} as ${target}`).toMatch(/^HTTP\/1\.1 4\d\d /);
+		}
+	}
 });
 
 test("an address of this machine or its networks is private; a public one is not", () => {
