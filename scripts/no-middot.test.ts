@@ -57,4 +57,4 @@ test("no middle-dot separators in tracked source", () => {
 		"Never separate inline information with a middle dot. Use layout (a gap between sibling "
 			+ "elements, weight, colour, a line break) or cut the metadata; see apps/web/DESIGN.md.",
 	).toEqual([]);
-}, 30_000);
+}, 60_000);

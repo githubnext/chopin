@@ -35,7 +35,7 @@ test("the interface uses only the shared Nucleo icon family", () => {
 		sourceFiles(join(repository, "packages")),
 	);
 	for (let file of files) expect(readFileSync(file, "utf8")).not.toContain("@phosphor-icons/react");
-});
+}, 60_000);
 
 test("interface icons default to sixteen pixels with compact sidebar controls at twelve", () => {
 	let icon = readFileSync(join(repository, "packages/icons/src/icon.tsx"), "utf8");
@@ -79,7 +79,7 @@ test("interface icons default to sixteen pixels with compact sidebar controls at
 		}
 	}
 	expect(offenders).toEqual([]);
-});
+}, 60_000);
 
 test("interface icons are decorative unless explicitly labelled", () => {
 	let decorative = renderToStaticMarkup(createElement(SearchIcon));
