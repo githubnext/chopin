@@ -136,3 +136,17 @@ test("another document starts from nothing", () => {
 	let refused = sessionStripStep(run(room({ kind: "idle" }, true)), { kind: "refused" });
 	expect(sessionStripStep(refused, { kind: "document" })).toEqual(QUIET_STRIP);
 });
+
+test("an answer that found no machine is kept when the room's word that none holds the Planner follows it", () => {
+	let pressed = sessionStripStep(run(room(COULDNT)), { kind: "retry", id: 1 });
+	let answered = sessionStripStep(pressed, {
+		kind: "answered",
+		id: 1,
+		answer: { asked: false, why: "no-machine" },
+	});
+	expect(sessionStripView(sessionStripStep(answered, room({ kind: "idle" }, true))).status?.text)
+		.toBe("No machine for this session yet");
+	// A machine taking it first clears the answer.
+	let taken = sessionStripStep(answered, room({ kind: "starting" }));
+	expect(sessionStripStep(taken, room({ kind: "idle" }, true)).asked).toBeUndefined();
+});

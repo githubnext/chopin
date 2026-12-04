@@ -119,8 +119,10 @@ export function sessionStripStep(strip: SessionStrip, event: SessionStripEvent):
 				: strip;
 		case "answered": {
 			if (event.id !== strip.asking) return strip;
-			let { asked: _asked, asking: _asking, ...rest } = strip;
-			return settle({ ...rest, ...(strip.unheld ? { asked: event.answer } : {}) });
+			// Kept whatever the room says now: its word that no machine holds the Planner may follow the
+			// answer, and the room's next word that one does clears it.
+			let { asking: _asking, ...rest } = strip;
+			return settle({ ...rest, asked: event.answer });
 		}
 		case "retry-failed": {
 			if (event.id !== strip.asking) return strip;
