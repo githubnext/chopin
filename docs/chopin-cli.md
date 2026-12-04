@@ -240,7 +240,7 @@ Chopin retries automatically with backoff, so the warning clears once fixed. Run
 
 ## The pool
 
-Chopin's server-owned pool machines run all work; people's own machines take none. All Planners, builds, and investigations wait in **one line**, and each eligible pool machine pulls work from it automatically. Nobody picks a machine for a document.
+Chopin's server-owned pool machines run all work; people's own machines take none. A machine of a person's own that was paired before is revoked, so it can't connect. All Planners, builds, and investigations wait in **one line**, and each eligible pool machine pulls work from it automatically. Nobody picks a machine for a document.
 
 - **One line, in turn:** While machines have room, eligible work starts immediately. When more waits than fits, Chopin serves people in turn: whoever was served longest ago goes next, with each person's own oldest item first (per kind). There are no preferences beyond a document's runner (below). Optional server caps (`POOL_PLANNERS_PER_USER` and `POOL_RUNS_PER_USER`, unset by default) apply to a person's work from the line across the pool; cap-held work waits behind everyone else who can start.
 - **What decides where work runs (eligibility and safety only):**

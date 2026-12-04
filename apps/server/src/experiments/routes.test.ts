@@ -974,6 +974,23 @@ test("an operator revokes a pool machine and sets a person's caps; its token is 
 	expect(await context.storage.pool.caps()).toEqual([{ userId: "bob", planners: 2, runs: 3 }]);
 });
 
+test("a person's own machine, revoked as every one is now, is refused when it connects, and nothing it says is written", async () => {
+	let context = await setup(undefined, { operators: ["alice"] });
+	let laptop = await context.personal();
+	// As the migration that revoked every person's own machine still paired leaves it.
+	expect(await context.storage.machines.revoke(context.lease, laptop.machine, "alice", new Date()))
+		.toBe(true);
+	let before = await context.storage.machines.get(laptop.machine);
+	let answer = await context.openPool(laptop.machineToken, {
+		[CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8,tool:verus",
+	});
+	expect(answer.status).toBe(401);
+	expect(await answer.json()).toEqual({ error: "machine-revoked" });
+	// Its capabilities, resources and problems are as they were, and no connection of it is open.
+	expect(await context.storage.machines.get(laptop.machine)).toEqual(before);
+	expect(context.runtime.connections.machine(laptop.machine)).toEqual([]);
+});
+
 test("an operator sets each OS's runner size from its ladder; everyone reads them and the counts", async () => {
 	let context = await setup(undefined, { operators: ["alice"] });
 	let sizes = (body: unknown, cookie = context.alice.cookie) =>

@@ -1636,6 +1636,70 @@ if (url) {
 		}
 	});
 
+	it("revokes every person's own machine still paired, dropping its GitHub authorization, and leaves pool machines and earlier revocations as they were", async () => {
+		let sql = new SQL(url, { max: 1 });
+		let schema = `person_machines_${crypto.randomUUID().replaceAll("-", "")}`;
+		try {
+			await sql.unsafe(`CREATE SCHEMA "${schema}"`).simple();
+			await sql.unsafe(`SET search_path TO "${schema}"`).simple();
+			await migrate(sql);
+			// A database from before people's own machines went: one person's machine still paired with
+			// its GitHub authorization, another revoked long ago, and a pool machine.
+			await sql`DELETE FROM chopin_migrations WHERE id = '076_person_machines_revoked'`;
+			await sql`
+				INSERT INTO users (id, login, avatar_url, created_at, updated_at)
+				VALUES ('U_ana', 'ana', '', now(), now())
+			`;
+			let earlier = new Date("2026-01-02T03:04:05Z");
+			let machine = (id: string, kind: "user" | "pool", fill: number) => ({
+				id,
+				user_id: kind === "user" ? "U_ana" : null,
+				kind,
+				label: id,
+				repositories: sql.json([]),
+				auto_run: false,
+				token_hash: new Uint8Array(32).fill(fill),
+				created_at: earlier,
+				last_seen_at: earlier,
+			});
+			await sql`INSERT INTO machines ${
+				sql({
+					...machine("M_laptop", "user", 1),
+					credential_ciphertext: new Uint8Array(40).fill(9),
+					credential_revision: 1,
+				})
+			}`;
+			await sql`INSERT INTO machines ${
+				sql({ ...machine("M_old", "user", 2), revoked_at: earlier })
+			}`;
+			await sql`INSERT INTO machines ${sql(machine("M_pool", "pool", 3))}`;
+
+			await migrate(sql);
+			await verifyMigrations(sql);
+			let rows = await sql<
+				{
+					id: string;
+					revoked: Date | null;
+					credential: Uint8Array | null;
+					revision: string | null;
+				}[]
+			>`
+				SELECT id, revoked_at AS revoked, credential_ciphertext AS credential,
+					credential_revision AS revision
+				FROM machines ORDER BY id
+			`;
+			expect(rows.map(row => ({ ...row, revoked: row.revoked !== null }))).toEqual([
+				{ id: "M_laptop", revoked: true, credential: null, revision: null },
+				{ id: "M_old", revoked: true, credential: null, revision: null },
+				{ id: "M_pool", revoked: false, credential: null, revision: null },
+			]);
+			expect(rows.find(row => row.id === "M_old")!.revoked).toEqual(earlier);
+		} finally {
+			await sql.unsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).simple();
+			await sql.close();
+		}
+	});
+
 	it("upgrades a database that recorded user navigation as migration 002 without rewriting history", async () => {
 		let sql = new SQL(url, { max: 1 });
 		let schema = `legacy_navigation_${crypto.randomUUID().replaceAll("-", "")}`;
@@ -1744,6 +1808,7 @@ if (url) {
 				"073_github_refusals",
 				"074_pool_runners",
 				"075_pool_size",
+				"076_person_machines_revoked",
 			]);
 			expect([
 				...await sql<{ table: string | null }[]>`SELECT to_regclass('channel_slugs') AS table`,
