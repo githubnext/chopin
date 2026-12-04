@@ -787,6 +787,34 @@ describe("a remote Planner whose link a cut closed", () => {
 		await client.closed;
 	});
 
+	it("lets a request wait inside its window for its client to resume, and attached once it has", async () => {
+		let d = await deploy();
+		let next = await d.cut();
+		let waited = next.attachments.resumed(d.channel.id);
+		let settled = false;
+		void waited.then(() => settled = true);
+		await Bun.sleep(50);
+		expect(settled).toBe(false);
+		await next.browserReturns();
+		let client = await rawLink(next.second.url, MEMBER_TOKEN, OFFER);
+		client.send({ type: "attach", version: 1, document: d.channel.id });
+		await client.next("attached");
+		client.send({ type: "resume", sessions: [{ session: d.sessionId, requests: ["ask-1"] }] });
+		await client.next("resumed");
+		expect(await waited).toBe(true);
+		client.send({ type: "detach" });
+		await client.closed;
+	});
+
+	it("lets a request wait no longer than its window, and not attached when the window runs out with no resume", async () => {
+		let d = await deploy();
+		let next = await d.cut(150);
+		let started = Date.now();
+		expect(await next.attachments.resumed(d.channel.id)).toBe(false);
+		expect(Date.now() - started).toBeLessThan(2_000);
+		expect(next.attachments.reconnecting(d.channel.id)).toBe(false);
+	});
+
 	it("keeps no state at the cut for a hold in its grace period, which the deploy did not cause", async () => {
 		let d = await deploy();
 		d.raw.send({ type: "detach" });
