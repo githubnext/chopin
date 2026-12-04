@@ -1834,6 +1834,11 @@ export class AgentLink {
 	 */
 	#lastEnded: { session: string; turn: string; flushed?: boolean } | undefined;
 	/**
+	 * Background jobs' sessions started on this link, the latest 64: what the client says of saving
+	 * one's turn may only make the Planner's latest turn count as unsaved, never as saved.
+	 */
+	#jobSessions = new Set<string>();
+	/**
 	 * Answers that arrived while the link was suspended, for the client to receive when it
 	 * resumes. Each keeps its session until it is delivered or can never be.
 	 */
@@ -2336,6 +2341,13 @@ export class AgentLink {
 			throw new Error("The remote Planner session is already open.");
 		}
 		await this.#recheck();
+		if (planner.isolated) {
+			this.#jobSessions.add(sessionId);
+			for (let old of this.#jobSessions) {
+				if (this.#jobSessions.size <= 64) break;
+				this.#jobSessions.delete(old);
+			}
+		}
 		let session = new RemoteSession(sessionId, planner, this.#port);
 		this.#sessions.set(sessionId, session);
 		try {
@@ -3195,8 +3207,14 @@ export class AgentLink {
 				// Only of the Planner turn that ended last, the later word replacing the earlier; one of
 				// an older turn, or of a background job, says nothing of it.
 				let last = this.#lastEnded;
-				if (last?.session !== message.session || last.turn !== message.turn) return;
-				this.#lastEnded = { ...last, flushed: message.flushed };
+				if (last?.session === message.session && last.turn === message.turn) {
+					this.#lastEnded = { ...last, flushed: message.flushed };
+				} else if (
+					// A background job's says what it left in the worktree: unsaved, so is the Planner's.
+					last?.flushed && !message.flushed && this.#jobSessions.has(message.session)
+				) {
+					this.#lastEnded = { ...last, flushed: false };
+				} else return;
 				if (!message.flushed) {
 					console.info(
 						`[agent] ${this.#channelId} kept ${message.omitted?.length ?? 0} things of its last `
