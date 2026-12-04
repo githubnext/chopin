@@ -1,10 +1,11 @@
 import { afterAll, expect, mock, test } from "bun:test";
 import { HOST_SANDBOX, hostSandbox } from "./testing/host-sandbox";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { answerTokens, BOT, STARTER } from "./testing/github-grant";
 import { githubRefusal } from "./told-chopin";
+import { userHome } from "./home";
 import { existsSync } from "node:fs";
 import { forgettablePlanners, machineFile } from "./machine";
 import { createOutput } from "./output";
@@ -1157,7 +1158,7 @@ test.skipIf(process.platform === "win32")(
 			machine: MACHINE,
 			// Started by its address, as Chopin tells a connector; its reports name it by id.
 			documents: ["https://chopin.example/octo-org/score/plan"],
-			command: [process.execPath, script, join(directory, "launches.log"), homedir()],
+			command: [process.execPath, script, join(directory, "launches.log"), userHome()],
 			checkouts: checkouts({ directory, registered: { "octo-org/score": directory } }),
 			directory,
 			output: createOutput(quiet, quiet, {}),

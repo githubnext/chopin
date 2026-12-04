@@ -11,12 +11,12 @@ import {
 	stat,
 	writeFile,
 } from "node:fs/promises";
-import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep, win32 } from "node:path";
 import type { RunInput } from "@chopin/experiment";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { redacted } from "./connection";
+import { userHome } from "./home";
 import { gitAsync, gitSync, type Repository, repositoryAt } from "./git-host";
 import { removePlantedRedirects } from "./git-directories";
 import { CONNECTOR_PROTOCOL, VERSION } from "./version";
@@ -90,7 +90,7 @@ export async function workspace(path: string) {
 export function stateDirectory() {
 	let given = process.env.CHOPIN_HOME || process.env.CHOPIN_CONNECTOR_STATE_DIR
 		|| join(
-			process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state"),
+			process.env.XDG_STATE_HOME ?? join(userHome(), ".local", "state"),
 			"chopin",
 			"connector",
 		);

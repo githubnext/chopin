@@ -10,9 +10,9 @@
  */
 
 import { chmod, lstat, mkdir } from "node:fs/promises";
-import { homedir } from "node:os";
 import { join } from "node:path";
 
+import { userHome } from "../../home";
 import { verifiedCheckout } from "./checkout";
 
 export type PlannerWorkspace = {
@@ -42,12 +42,12 @@ export async function plannerWorkspace(
 /** The platform's per-user state directory for Chopin. */
 export function stateDirectory(): string {
 	if (process.platform === "win32") {
-		return join(process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local"), "Chopin");
+		return join(process.env.LOCALAPPDATA || join(userHome(), "AppData", "Local"), "Chopin");
 	}
 	if (process.platform === "darwin") {
-		return join(homedir(), "Library", "Application Support", "Chopin");
+		return join(userHome(), "Library", "Application Support", "Chopin");
 	}
-	return join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "chopin");
+	return join(process.env.XDG_STATE_HOME || join(userHome(), ".local", "state"), "chopin");
 }
 
 /**

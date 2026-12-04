@@ -1,8 +1,8 @@
 import { GitHubError } from "../github/client";
 import { createHash } from "node:crypto";
 import { chmod, lstat, mkdir, open, readFile, realpath, rename, rm } from "node:fs/promises";
-import { homedir } from "node:os";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { userHome } from "../home";
 
 import type { GitHubTokenGrant } from "../github/client";
 
@@ -57,7 +57,7 @@ export class LocalCredentials {
 	readonly #pending = new Map<string, Set<Promise<unknown>>>();
 
 	constructor(directory: string, secrets: NativeSecrets = Bun.secrets, timeout = LIMIT_MS) {
-		this.#directory = resolve(directory.replace(/^~(?=\/|$)/, homedir()));
+		this.#directory = resolve(directory.replace(/^~(?=\/|$)/, userHome()));
 		this.#secrets = secrets;
 		this.#timeout = timeout;
 		let cwd = resolve(process.cwd());

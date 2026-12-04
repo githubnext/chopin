@@ -2,6 +2,7 @@ import { createHash, createPrivateKey } from "node:crypto";
 import { readFileSync } from "node:fs";
 
 import { allowedResource } from "../experiments/pool-attestation";
+import { userHome } from "../home";
 
 import type { KeyObject } from "node:crypto";
 import type { PoolAttestationConfig } from "../experiments/pool-attestation";
@@ -234,8 +235,8 @@ export function loadAuth(port = 8787, host = process.env.SERVER_HOST || "127.0.0
 						process.platform === "win32"
 							? `${process.env.APPDATA || process.env.USERPROFILE}/Chopin`
 							: process.platform === "darwin"
-							? `${process.env.HOME}/Library/Application Support/Chopin`
-							: `${process.env.XDG_CONFIG_HOME || `${process.env.HOME}/.config`}/chopin`
+							? `${userHome()}/Library/Application Support/Chopin`
+							: `${process.env.XDG_CONFIG_HOME || `${userHome()}/.config`}/chopin`
 					),
 					port,
 				},
