@@ -53,7 +53,7 @@ import {
 	startingMessage,
 } from "./harness/remote/attachments";
 import type { PlannerAttachment } from "./harness/remote/attachments";
-import { MachinePlanners } from "./harness/remote/machine-planners";
+import { MachinePlanners, PLANNER_CREDENTIAL_KEPT_MS } from "./harness/remote/machine-planners";
 import { attachedLink } from "./harness/remote/registry";
 import { documentUrl } from "./channels/document-url";
 import { ActiveOwnerBindings } from "./agent/active-owner";
@@ -3143,7 +3143,9 @@ function cleanSessions(): void {
 		let now = hostedAuth.clock();
 		await storage.mcpSessions.deleteIdle(new Date(now.getTime() - MCP_SESSION_IDLE_MS));
 		await storage.mcpInvocations.deleteExpired(now);
-		await storage.plannerCredentials.deleteExpired(now);
+		await storage.plannerCredentials.deleteExpired(
+			new Date(now.getTime() - PLANNER_CREDENTIAL_KEPT_MS),
+		);
 		await aiCredentials?.sweep();
 		// Once this process serves, so its holds are rebuilt and its runs recovered: a launch nothing
 		// owns now ends, whichever process handed it out.

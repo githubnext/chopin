@@ -31,6 +31,12 @@ import type { ChannelRecord, StoredMachine } from "../../storage/model";
 
 /** How long a Planner credential can open a link; an open link no longer depends on it. */
 export const PLANNER_CREDENTIAL_MS = 15 * 60_000;
+/**
+ * How long an expired Planner credential's row is kept: as long as anything a launch was given
+ * lasts (its GitHub token's hour), so a starting server still finds a pool Planner whose copy may
+ * hold its repository login or token, and ends that copy before the Planner starts elsewhere.
+ */
+export const PLANNER_CREDENTIAL_KEPT_MS = 60 * 60_000;
 const PREFIX = "chopin_p_";
 const TOKEN = /^chopin_p_[A-Za-z0-9_-]{43}$/;
 
@@ -97,7 +103,9 @@ export class MachinePlanners {
 		requester?: string,
 	): Promise<{ token: string; expiresAt: number }> {
 		let now = this.#now();
-		await this.#auth.storage.plannerCredentials.deleteExpired(new Date(now));
+		await this.#auth.storage.plannerCredentials.deleteExpired(
+			new Date(now - PLANNER_CREDENTIAL_KEPT_MS),
+		);
 		let token = PREFIX + randomBytes(32).toString("base64url");
 		let expiresAt = now + PLANNER_CREDENTIAL_MS;
 		await this.#auth.storage.plannerCredentials.put({

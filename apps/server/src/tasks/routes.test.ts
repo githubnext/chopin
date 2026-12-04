@@ -4589,6 +4589,47 @@ test("a build its pool or teammate's machine had no room to start goes back in l
 	}
 });
 
+test("a pool build its machine had no room to start, whose copy can't be ended yet, waits for that rather than failing", async () => {
+	let reachable = false;
+	let context = await setup({
+		github: { commits: new Set() },
+		app: readerApp,
+		repositoryStores: {
+			endSlot: async () => {
+				if (!reachable) throw new Error("the database server is out of reach");
+			},
+			withdrawn: async () => {},
+		},
+	});
+	try {
+		let pool = await poolMachine(context, "pool-1");
+		let built = await (await context.call(context.path, review)).json();
+		expect((await tool(context, pool.token, "wait_for_work")).id).toBe(built.id);
+		await tool(context, pool.token, "claim_implementation_build", { id: built.id });
+		expect(
+			await tool(context, pool.token, "report_implementation_build", {
+				id: built.id,
+				state: "failed",
+				error: NOT_RUN_FOR_ROOM,
+			}),
+		).toEqual({ accepted: true });
+		// Its copy there can't be ended: it isn't failed, nor anywhere else.
+		expect(context.plan.builds.at(-1)).toMatchObject({ id: built.id, state: "starting" });
+		await context.implementations.sweep();
+		expect(context.plan.builds.at(-1)).toMatchObject({ id: built.id, state: "starting" });
+		// Once it can be, the sweep puts it back in the pool's line at its place.
+		reachable = true;
+		await context.implementations.sweep();
+		expect(context.plan.builds.at(-1)).toMatchObject({
+			id: built.id,
+			state: "queued",
+			connectionId: POOL_CHOICE,
+		});
+	} finally {
+		await Plan.close(context.plan);
+	}
+});
+
 test("a teammate's build its shared machine had no room to start waits there again; the owner's own ends, saying only that", async () => {
 	let context = await setup();
 	try {
