@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, jest, test } from "bun:test";
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
@@ -319,13 +319,19 @@ test("wxc-exec that can't be run says why at once, and one that runs out of time
 		wxcExec: "/nonexistent/wxc-exec.exe",
 		probe: probe(),
 	});
-	let started = Date.now();
-	let failed = await sessions.provision().catch(error => error);
+	// At once: with the clock stopped, no step's deadline or wait before trying again can come, and
+	// it fails all the same.
+	jest.useFakeTimers();
+	let failed;
+	try {
+		failed = await sessions.provision().catch(error => error);
+	} finally {
+		jest.useRealTimers();
+	}
 	expect(failed).toBeInstanceOf(SessionFailed);
 	expect(failed.message).toStartWith(
 		"Windows couldn't create the agent's session: wxc-exec didn't run (ENOENT",
 	);
-	expect(Date.now() - started).toBeLessThan(5_000);
 });
 
 test("a session MXC says is gone counts as ended, in any language, and one Windows merely didn't find doesn't", async () => {
