@@ -978,6 +978,64 @@ describe("a document's Planner on the machine the line placed it on", () => {
 		expect(await laptop.poll([], 50)).toEqual({ waiting: true });
 	});
 
+	it("keeps why a machine's Planner stopped for its new token when its old one was replaced as a poll answered", async () => {
+		let dispatch = await dispatchServer();
+		let { machine, visit, channel, storage, runtime, send, url } = dispatch;
+		let laptop = await machine("member", "U_member", "laptop");
+		await visit();
+		expect(await laptop.poll([])).toEqual({
+			kind: "planners",
+			planners: [{ id: channel.id, url }],
+		});
+		let deleted = await storage.channels.delete({
+			id: channel.id,
+			lease: await testLease(storage),
+		});
+		runtime.documentsDeleted(deleted, "ana");
+		// Another server process, a minute on, replaces the laptop's token as this one's poll goes on.
+		let elsewhere = new Machines(storage, () => new Date(Date.now() + 60_000), {
+			key: new Uint8Array(32).fill(7),
+			origin: dispatch.auth.config.origin,
+			clientId: "client",
+		});
+		let issued = await elsewhere.issueToken(await elsewhere.current(laptop.id));
+		if (!("token" in issued)) throw new Error("no new token");
+		let current = dispatch.machines.current.bind(dispatch.machines);
+		dispatch.machines.current = async (id: string) => {
+			dispatch.machines.current = current;
+			let found = await current(id);
+			await elsewhere.authenticate(issued.token);
+			return found;
+		};
+		expect(await laptop.poll([channel.id])).toEqual({
+			error: "connection-unavailable: connection-unavailable",
+		});
+		// The connector registers again with the token it has now, and is told then.
+		let opened = await send("/api/connector/connections", {
+			bearer: issued.token,
+			body: { repository: "octo-org/score", commit: "a".repeat(40), label: "score" },
+			headers: { ...CONNECTOR, [CONNECTOR_PLANNER_COMMAND_HEADER]: "1" },
+		});
+		expect(opened.status).toBe(200);
+		let response = await send("/connector/mcp", {
+			bearer: (await opened.json()).token,
+			headers: CONNECTOR,
+			body: {
+				jsonrpc: "2.0",
+				id: 1,
+				method: "tools/call",
+				params: { name: "wait_for_work", arguments: { planners: [channel.id] } },
+			},
+		}, AbortSignal.timeout(300));
+		expect(JSON.parse((await response.json()).result.content[0].text)).toEqual({
+			kind: "planners",
+			planners: [],
+			stopped: {
+				[channel.id]: "ana deleted this document, so laptop stopped running its Planner.",
+			},
+		});
+	});
+
 	it("never takes over a Planner another account holds", async () => {
 		let { machine, visit, choice, channel, server, url } = await dispatchServer();
 		let laptop = await machine("member", "U_member", "laptop");
