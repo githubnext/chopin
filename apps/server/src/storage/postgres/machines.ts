@@ -1,11 +1,9 @@
 import type { SQL, TransactionSQL } from "bun";
 import type { ResourceLimits, ResourcesReport } from "@chopin/protocol/connector";
-import { conflict } from "../errors";
 import { machineUser } from "../model";
 import type {
 	CreateMachine,
 	Lease,
-	MachineCredentials,
 	MachineRepository,
 	MachineTokens,
 	MachineVmProblem,
@@ -224,32 +222,6 @@ export class PostgresMachineStore implements MachineStore {
 			`;
 		});
 	}
-	rotate(id: string, expectedRevision: number, credentials: MachineCredentials) {
-		return this.run("rotate machine credentials", async () => {
-			if (credentials.revision !== expectedRevision + 1) {
-				throw conflict("invalid credential revision");
-			}
-			let updated = await this.sql<{ id: string }[]>`
-				UPDATE machines
-				SET credential_ciphertext = ${credentials.ciphertext},
-					credential_revision = ${credentials.revision}
-				WHERE id = ${id} AND revoked_at IS NULL AND credential_revision = ${expectedRevision}
-				RETURNING id
-			`;
-			return updated.length > 0;
-		});
-	}
-	reauthorize(id: string, expectedRevision: number, now: Date) {
-		return this.run("mark machine for re-authorization", async () => {
-			let updated = await this.sql<{ id: string }[]>`
-				UPDATE machines
-				SET credential_ciphertext = NULL, credential_revision = NULL, reauthorize_at = ${now}
-				WHERE id = ${id} AND revoked_at IS NULL AND credential_revision = ${expectedRevision}
-				RETURNING id
-			`;
-			return updated.length > 0;
-		});
-	}
 	issueToken(id: string, expected: MachineTokens, pending: PendingMachineToken) {
 		return this.run("issue machine token", async () => {
 			let updated = await this.sql<{ id: string }[]>`
@@ -264,34 +236,16 @@ export class PostgresMachineStore implements MachineStore {
 	}
 	replaceToken(
 		id: string,
-		expected: MachineTokens & { pendingHash: Uint8Array; issuedAfter: Date; revision?: number },
-		credentials?: MachineCredentials,
+		expected: MachineTokens & { pendingHash: Uint8Array; issuedAfter: Date },
 	) {
 		return this.run("replace machine token", async () => {
-			if (
-				(credentials === undefined) !== (expected.revision === undefined)
-				|| credentials && credentials.revision !== expected.revision! + 1
-			) throw conflict("invalid credential revision");
 			let updated = await this.sql<{ id: string }[]>`
 				UPDATE machines
 				SET token_hash = pending_token_hash, token_issued_at = pending_token_issued_at,
-					pending_token_hash = NULL, pending_token_issued_at = NULL,
-					credential_ciphertext = ${credentials?.ciphertext ?? null},
-					credential_revision = ${credentials?.revision ?? null}
+					pending_token_hash = NULL, pending_token_issued_at = NULL
 				WHERE id = ${id} AND revoked_at IS NULL AND token_hash = ${expected.tokenHash}
 					AND pending_token_hash = ${expected.pendingHash}
 					AND pending_token_issued_at > ${expected.issuedAfter}
-					AND credential_revision IS NOT DISTINCT FROM ${expected.revision ?? null}::bigint
-				RETURNING id
-			`;
-			return updated.length > 0;
-		});
-	}
-	rename(id: string, userId: string, label: string) {
-		return this.run("rename machine", async () => {
-			let updated = await this.sql<{ id: string }[]>`
-				UPDATE machines SET label = ${label}
-				WHERE id = ${id} AND user_id = ${userId} AND revoked_at IS NULL
 				RETURNING id
 			`;
 			return updated.length > 0;
@@ -305,17 +259,6 @@ export class PostgresMachineStore implements MachineStore {
 				tokenHash ? this.sql`AND token_hash = ${tokenHash}` : this.sql``
 			}
 			`;
-		});
-	}
-	limitResources(id: string, userId: string, limits: ResourceLimits) {
-		return this.run("save machine resource limits", async () => {
-			let saved = Object.keys(limits).length ? JSON.stringify(limits) : null;
-			let updated = await this.sql<{ id: string }[]>`
-				UPDATE machines SET resource_limits = ${saved}::text::jsonb
-				WHERE id = ${id} AND user_id = ${userId} AND revoked_at IS NULL
-				RETURNING id
-			`;
-			return updated.length > 0;
 		});
 	}
 	drain(id: string, at?: Date) {
@@ -448,19 +391,5 @@ export class PostgresMachineStore implements MachineStore {
 				`;
 				return updated.length > 0;
 			})).finally(() => this.revoked());
-	}
-	serve(id: string, repository: MachineRepository, tokenHash?: Uint8Array) {
-		return this.run("record a machine's repository", async () => {
-			let entry = JSON.stringify([repository]);
-			await this.sql`
-				UPDATE machines SET repositories = repositories || ${entry}::text::jsonb
-				WHERE id = ${id} AND revoked_at IS NULL ${
-				tokenHash ? this.sql`AND token_hash = ${tokenHash}` : this.sql``
-			}
-					AND NOT repositories @> ${
-				JSON.stringify([{ repositoryId: repository.repositoryId }])
-			}::text::jsonb
-			`;
-		});
 	}
 }

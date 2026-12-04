@@ -122,11 +122,7 @@ describe("socket admission", () => {
 			admission: new Admission(config, github, () => now.getTime()),
 			sessions,
 			clock: () => now,
-			machines: new Machines(storage, () => new Date(), {
-				origin: "https://chopin.test",
-				clientId: "test",
-			}),
-			pairings: {},
+			machines: new Machines(storage, () => new Date(), {}),
 		};
 		let url = new URL(`https://chopin.test/ws?channel=${channel.id}`);
 		let wrongOrigin = await admit(

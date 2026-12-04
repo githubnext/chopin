@@ -11,7 +11,6 @@ import { delimiter, join } from "node:path";
 
 import { loadAuth } from "./auth/config";
 import { machineStoreConfig } from "./machine-store/config";
-import { setupAgents } from "./setup-agents";
 import { CAPABILITY_LABEL } from "@chopin/protocol/connector";
 import { POOL_DEFAULT_NEEDS } from "./experiments/needs";
 import type { Caps } from "./experiments/fair-share";
@@ -22,7 +21,6 @@ import {
 	MIN_STORED_IMAGE_BYTES,
 } from "./images/format";
 
-import type { SetupAgent } from "@chopin/protocol/agents";
 import type { AttachmentLimits } from "@chopin/protocol/attachment";
 import type { AuthConfig } from "./auth/config";
 import type { MachineStoreConfig } from "./machine-store/config";
@@ -119,8 +117,6 @@ export type Config = {
 	 * when its document needs `os:windows`.
 	 */
 	poolDefaultNeeds: string[];
-	/** CHOPIN_SETUP_AGENTS: setups the Machines page offers before the built-in agents. */
-	setupAgents: SetupAgent[];
 	/**
 	 * Origin of a running Vite, when developing.
 	 *
@@ -483,7 +479,6 @@ export function load(): Config {
 			...counted("POOL_RUNS_PER_USER", "runs"),
 		},
 		poolDefaultNeeds: labels("POOL_DEFAULT_NEEDS", POOL_DEFAULT_NEEDS),
-		setupAgents: setupAgents(process.env.CHOPIN_SETUP_AGENTS),
 		devClient: process.env.DEV_CLIENT || undefined,
 		clientDir: process.env.CLIENT_DIR || undefined,
 		handover: handover(),

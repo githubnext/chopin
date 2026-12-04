@@ -117,11 +117,7 @@ export async function rooted(sources: { root: string; child: string }) {
 		sessions,
 		clock: () => new Date(),
 		admission: new Admission(authConfig, github),
-		machines: new Machines(storage, () => new Date(), {
-			origin: "https://chopin.test",
-			clientId: "test",
-		}),
-		pairings: {},
+		machines: new Machines(storage, () => new Date(), {}),
 	};
 	let fields = {
 		repositoryId: repository.id,

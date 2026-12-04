@@ -80,11 +80,7 @@ async function setup(options: { files?: boolean; pull?: boolean } = {}) {
 		admission: new Admission(config, github, () => now.getTime()),
 		sessions,
 		clock: () => now,
-		machines: new Machines(storage, () => new Date(), {
-			origin: "https://chopin.test",
-			clientId: "test",
-		}),
-		pairings: {},
+		machines: new Machines(storage, () => new Date(), {}),
 	};
 	let listed: string[] = [];
 	let router = new Router();
@@ -256,11 +252,7 @@ describe("the people who can read a document", () => {
 			admission: new Admission(config, github, () => now.getTime()),
 			sessions,
 			clock: () => now,
-			machines: new Machines(storage, () => new Date(), {
-				origin: "https://chopin.test",
-				clientId: "test",
-			}),
-			pairings: {},
+			machines: new Machines(storage, () => new Date(), {}),
 		};
 		let router = new Router();
 		registerMentionRoutes(router, auth, {

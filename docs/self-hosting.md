@@ -154,10 +154,10 @@ Store secrets in your platform's secret manager or a mode-`0600` environment fil
 | `GITHUB_ALLOWED_ORGANIZATIONS`       | empty               | Comma-separated allowed GitHub organizations; requires **Members: Read-only** accepted on each organization's installation (see [Organization admission](authentication.md#organization-admission)).         |
 | `GITHUB_ALLOWED_TEAMS`               | empty               | Comma-separated allowed GitHub teams as `org/team-slug`; needs `GITHUB_APP_ID` and **Members: Read-only** on each team's organization (see [Team admission](authentication.md#team-admission)).              |
 | `SESSION_ENCRYPTION_KEY`             | required            | Exactly 64 hex characters; encrypts OAuth state and derives database encryption keys for hosted logins, AI keys, and machine stores. Keep constant across releases.                                          |
-| `MACHINE_STORE_URL`                  | empty               | Passwordless `postgresql://` URL for an admin role on PostgreSQL 16+ for each machine and repository's Atomic sessions (see [Agent sessions database for machines](#agent-sessions-database-for-machines)).  |
+| `MACHINE_STORE_URL`                  | empty               | Passwordless `postgresql://` URL for an admin role on PostgreSQL 16+ for each repository's Atomic sessions (see [Agent sessions database for machines](#agent-sessions-database-for-machines)).              |
 | `MACHINE_STORE_PASSWORD_FILE`        | empty               | Path to the machine-store admin password file (do not combine with `MACHINE_STORE_PASSWORD`).                                                                                                                |
 | `MACHINE_STORE_PASSWORD`             | empty               | Machine-store admin password via environment variable.                                                                                                                                                       |
-| `MACHINE_STORE_RETENTION_DAYS`       | never               | Days after revoking/unpairing a machine before its database and role are dropped (unset keeps them disabled).                                                                                                |
+| `MACHINE_STORE_RETENTION_DAYS`       | never               | Days after a person's machine was revoked before its own database and role are dropped (unset keeps them disabled).                                                                                          |
 | `MACHINE_STORE_OPEN_DATABASES`       | empty               | Comma-separated provider-managed databases left open to all roles that hold no user data (never `postgres`, `template1`, admin DB, machine DBs, or query-capture DBs).                                       |
 | `AUTH_MODE`                          | `hosted`            | `hosted` or `local` (single-machine loopback device-flow login).                                                                                                                                             |
 | `DEMO_PERSONAS`                      | `off`               | Set `on` with `AUTH_MODE=local` on loopback to enable demo collaborators Lily and Felix.                                                                                                                     |
@@ -197,7 +197,6 @@ Store secrets in your platform's secret manager or a mode-`0600` environment fil
 | `OPENAI_API_KEY`                     | unset               | Server-only OpenAI key for decisions and optional voice transcription.                                                                                                                                       |
 | `JEV_API_KEY`                        | unset               | Server-only TypeSafe Jev key for decisions.                                                                                                                                                                  |
 | `CONNECTOR_VERSION`                  | bundled CLI version | `chopin` CLI version recommended by `/api/connector/version` and installed by `chopin update` (defaults to `apps/connector/package.json`).                                                                   |
-| `CHOPIN_SETUP_AGENTS`                | unset               | JSON array of custom setup entries for signed-in users (see [Setup agents](#setup-agents)).                                                                                                                  |
 | `CHOPIN_BUILD_RESUME_MS`             | `600000`            | Time in ms a running build waits for its machine: after startup to resume, and past its last heartbeat before ending as disconnected (1000 to 3600000).                                                      |
 | `POOL_RUNS_PER_USER`                 | unset (no cap)      | Max concurrent builds and investigations one person may run from the line across the pool (1 to 100). Unset means no cap.                                                                                    |
 | `POOL_PLANNERS_PER_USER`             | unset (no cap)      | Max concurrent Planners one person may run from the line across the pool (1 to 100). Additional Planners wait until one leaves.                                                                              |
@@ -222,32 +221,6 @@ Group turn-taking, reply checks, conversation-derived Decision cards, research o
 | `cloudflare-workers-ai/@cf/cloudflare/clef` | `CLOUDFLARE_API_KEY` and `CLOUDFLARE_ACCOUNT_ID` |
 
 See Atomic's [classifier models docs](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/docs/models.md#use-classifier-models) for other supported classifiers. Keys come strictly from server environment variables (never saved Atomic logins), while `$ATOMIC_CODING_AGENT_DIR/models.json` can override provider base URLs. `CONVERSATION_INITIATIVE_MODEL` optionally picks a separate classifier for group turn-taking.
-
-### Setup agents
-
-`CHOPIN_SETUP_AGENTS` adds up to 10 custom entries ahead of the built-in agents in the setup Chopin sends signed-in users (invalid JSON fails startup); the **Machines** page shows no picker, since it adds no machine of anyone's own. Because `chopin` runs every agent inside an isolated session (a Linux microVM or Windows isolation session), custom commands using `chopin connect -- <agent>` or `--planner-command` must include `--install` / `--planner-install` commands for the guest image or Windows tools directory.
-
-```json
-[
-	{
-		"id": "acme",
-		"name": "Acme",
-		"install": ["curl -fsSL https://acme.example/install.sh | sh"],
-		"command": "acme connect --server {origin} --key {key} --name {name}",
-		"keyless": "acme connect --server {origin}",
-		"default": true
-	}
-]
-```
-
-| Field     | Rules                                                                                                  |
-| --------- | ------------------------------------------------------------------------------------------------------ |
-| `id`      | Unique lowercase letters, digits, and dashes (up to 40 chars; cannot collide with built-in agent IDs). |
-| `name`    | Label shown in the picker (up to 60 chars).                                                            |
-| `install` | Up to 20 shell lines shown under **Show install steps** (or `{ linux, macos, windows }` object).       |
-| `command` | Cloud setup template containing `{key}` (supports `{origin}`, `{key}`, `{name}`, or per-OS object).    |
-| `keyless` | Optional Local setup template without `{key}` (omitting it hides the entry from Local setup).          |
-| `default` | Optional `true` on at most one entry to preselect it by default.                                       |
 
 ## Deploy the Docker image
 
@@ -379,13 +352,13 @@ During a graceful stop, Chopin closes WebSockets with code `1012` (service resta
 
 ### Moving to a new origin
 
-Because hosted logins and paired machines encrypt to `APP_ORIGIN`, migrating from `https://old.example.com` to `https://new.example.com` without forcing re-pairing takes three steps:
+Because hosted logins encrypt to `APP_ORIGIN`, migrating from `https://old.example.com` to `https://new.example.com` without forcing everyone to sign in again takes three steps:
 
 1. Add `https://new.example.com/auth/github/callback` to your GitHub App beside the old callback, and update the Homepage and Setup URLs to the new origin.
 2. Serve the new domain while keeping the old domain proxying `/mcp`, `/api`, `/connector*`, `/auth/github/callback`, and `/auth/github/setup` to Chopin (redirecting normal browser routes to the new domain).
 3. Restart Chopin with `APP_ORIGIN=https://new.example.com` and `PREVIOUS_ORIGINS=https://old.example.com`.
 
-Credentials re-encrypt under `APP_ORIGIN` on first use. Once machines have reconnected and you retire the old domain, remove `PREVIOUS_ORIGINS` (never keep an uncontrolled domain in `PREVIOUS_ORIGINS`).
+Logins re-encrypt under `APP_ORIGIN` on first use. Once you retire the old domain, remove `PREVIOUS_ORIGINS` (never keep an uncontrolled domain in `PREVIOUS_ORIGINS`).
 
 ### Machines and their sessions
 
@@ -398,16 +371,7 @@ Paired machines isolate every agent and Planner: on Linux inside an NVX microVM,
 
 ### Machine resources
 
-A machine's owner saves its resource limits with `POST /api/connector/machines/<id>/resources` (owner only):
-
-- **CPU limit:** `1` up to all host logical processors (default all).
-- **Memory limit:** `2 GiB` up to total host RAM in whole GiB (defaults to host RAM minus a GKE-style OS reserve, minimum 2 GiB).
-- **Each Planner** and **Each build:** **Auto** (up to 8 vCPUs and 16 GiB RAM, bounded by memory limit minus 1 GiB overhead) or fixed sizes: Small (1 vCPU / 2 GiB), Medium (2 / 4), Large (4 / 8), X-Large (8 / 16), or 2X-Large (8 / 32).
-- **Builds at once:** **Auto** (fits as many builds as both limits allow side by side, minimum 1) or manual `1`–`16`. Excess builds wait in Chopin's single line and start in turn by person across eligible machines.
-
-They apply to newly started agents without interrupting running ones.
-
-Connectors report host capacity and active limits on every request (`chopin-connector-host-processors`, `chopin-connector-host-memory-mib`, `chopin-connector-resources`, `chopin-connector-agent-sizes`, `chopin-connector-builds`), and Chopin returns saved overrides in `wait_for_work` (for a pool machine, the limits of its size; see [Pool machines](#pool-machines)). See [Linux CPU and memory share](sessions/linux.md#its-cpu-and-memory-share) and [Windows CPU and memory share](sessions/windows.md#its-cpu-and-memory-share) for enforcement details.
+Connectors report host capacity and active limits on every request (`chopin-connector-host-processors`, `chopin-connector-host-memory-mib`, `chopin-connector-resources`, `chopin-connector-agent-sizes`, `chopin-connector-builds`), and the pool's list (`GET /api/pool/machines`) shows them. Chopin tells each pool machine the limits of its size in `wait_for_work` (see [Pool machines](#pool-machines)). See [Linux CPU and memory share](sessions/linux.md#its-cpu-and-memory-share) and [Windows CPU and memory share](sessions/windows.md#its-cpu-and-memory-share) for enforcement details.
 
 ### Pool machines
 
@@ -441,25 +405,21 @@ After a Chopin restart, a Planner that a pool machine was running starts nowhere
 
 ### Agent sessions database for machines
 
-Setting `MACHINE_STORE_URL` (plus `MACHINE_STORE_PASSWORD` or `MACHINE_STORE_PASSWORD_FILE`) gives each paired machine its own isolated PostgreSQL role and database for Atomic sessions (`@bastani/atomic-storage-postgres`). Users do zero extra setup: `chopin pair` and `chopin connect` fetch credentials automatically. If provisioning fails, pairing still succeeds and agents fall back to local session storage until a later connect succeeds.
+Setting `MACHINE_STORE_URL` (plus `MACHINE_STORE_PASSWORD` or `MACHINE_STORE_PASSWORD_FILE`) gives each repository its own Atomic database on that PostgreSQL server (`@bastani/atomic-storage-postgres`), which each launch logs in to with a login of its own (see below). A pool machine gets no database or login of its own: `POST /api/connector/machine-store` answers only the server's address. Make sure pool machines can reach the `MACHINE_STORE_URL` host with valid TLS.
 
-Isolation rules on that PostgreSQL server:
+People's own machines each had a role and database there (`m_<machine-id-without-dashes>`, commented `chopin:machine-store`). Chopin turns each one's login off (`NOLOGIN`, ending its connections) as its machine is revoked, as every person's machine is, at the latest at the next cleanup sweep, and drops the database and role after `MACHINE_STORE_RETENTION_DAYS`. Until then, each sweep checks that no such login that is still on reaches another database, and turns off one that does.
 
-- **Dedicated role and database:** Named `m_<machine-id-without-dashes>`, owned by the admin role, commented `chopin:machine-store`, with an `atomic` schema owned by the machine role and an `extensions` schema containing `pg_trgm` (when supported).
-- **Least privilege:** Each machine role gets only `LOGIN` and `CONNECT` on its own database (no superuser, `CREATEROLE`, `CREATEDB`, role memberships, or access to other databases). Existing roles or databases that do not match this exact template are refused untouched.
-- **Cross-database checks:** Chopin revokes `PUBLIC` `CONNECT` on all other databases, verifies both via `has_database_privilege` and live login-rejection tests against `postgres`, `template1`, the admin DB, and every other DB, and rechecks on every cleanup sweep. If another database ever becomes reachable, Chopin disables the login and names that database on **Machines**.
 - **Managed PostgreSQL (`MACHINE_STORE_OPEN_DATABASES`):** If your cloud provider leaves system/maintenance databases open to all roles where your admin cannot revoke `PUBLIC`, list them here. Never list databases holding user data or captured SQL statements (`ALTER ROLE` statements carry password verifiers).
-- **Secrets and lifecycle:** 32-byte random passwords go to PostgreSQL only as SCRAM-SHA-256 verifiers, store encrypted in `machine_databases` under `SESSION_ENCRYPTION_KEY`, and return only to the machine over HTTPS via `POST /api/connector/machine-store`. Owners rotate passwords via `POST /api/connector/machines/<id>/store/rotate`. Revoking or unpairing disables the role (`NOLOGIN`) and terminates active connections immediately; after `MACHINE_STORE_RETENTION_DAYS`, the database and role drop. Make sure paired machines can reach the `MACHINE_STORE_URL` host with valid TLS.
 
 #### One database per repository, one login per launch
 
 On the same PostgreSQL server, Chopin also maintains one Atomic database per repository so a later Planner or build on any machine can resume earlier sessions for that repository:
 
 - **Repository database (`r_<digest>`):** Created on first use with an `atomic` schema owned by its `NOLOGIN` role (`chopin:repository-store`). No other role can connect.
-- **Per-launch login (`r_<digest>_<16 hex>`):** Each Planner, build, investigation, prototype, or spare requests its own temporary role via `POST /api/connector/repository-store` using its launch credential. It connects only to that repository's database and runs as the repository's `NOLOGIN` role (`ALTER ROLE … SET role`) so Atomic can create and upgrade the `atomic` schema under its own locks.
+- **Per-launch login (`r_<digest>_<16 hex>`):** Each Planner, build, investigation, or prototype requests its own temporary role via `POST /api/connector/repository-store` using its launch credential. It connects only to that repository's database and runs as the repository's `NOLOGIN` role (`ALTER ROLE … SET role`) so Atomic can create and upgrade the `atomic` schema under its own locks.
 - **Shared tables and backups:** Because each launch acts as the repository's role, a launch can alter or drop that repository's Atomic tables (never another repository's or Chopin's own). Recover damaged repository sessions from your PostgreSQL cluster backups or point-in-time recovery.
 - **Keep Atomic versions aligned:** Every launch of a repository shares one `atomic` schema, and Atomic stops an older version from writing to a schema upgraded by a newer one. Keep Atomic at the same version across machines working on the same repository.
-- **Renewal and cleanup:** Logins enforce PostgreSQL `VALID UNTIL` (1 hour for runs, 30 minutes for Planners/spares; up to 8 spare logins per machine) and renew while active. They drop immediately on `POST /api/connector/repository-store/end`, Planner removal, or machine revocation; expired or orphaned roles sweep every 5 minutes (with a 10-minute post-restart grace window).
+- **Renewal and cleanup:** Logins enforce PostgreSQL `VALID UNTIL` (1 hour for runs, 30 minutes for Planners) and renew while active. They drop immediately on `POST /api/connector/repository-store/end`, Planner removal, or machine revocation; expired or orphaned roles sweep every 5 minutes (with a 10-minute post-restart grace window).
 - **Rolling back past `060_repository_logins`:** Run `DELETE FROM chopin_migrations WHERE id = '060_repository_logins'` and `DROP TABLE repository_logins` first. An earlier release neither renews nor drops launch logins. Once active launches stop, drop each role commented `chopin:repository-login` or `chopin:repository-login:ending` in three steps (`DROP ROLE` alone fails while the role still holds privileges or owned objects):
   1. `DROP OWNED BY <role>` in each repository database.
   2. `REVOKE ALL ON DATABASE <repo_db> FROM <role>`.

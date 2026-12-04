@@ -163,8 +163,7 @@ export async function setup(storage: StorageAdapter = new MemoryStorage()) {
 		admission: new Admission(config, github, () => NOW.getTime()),
 		sessions,
 		clock: () => NOW,
-		machines: new Machines(storage, () => NOW, { origin: ORIGIN, clientId: "test" }),
-		pairings: {},
+		machines: new Machines(storage, () => NOW, {}),
 	};
 	let lease = await testLease(storage);
 	let answers: InboxAnswerInput[] = [];

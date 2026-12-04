@@ -27,19 +27,11 @@ export class MemoryMachineDatabaseStore implements MachineDatabaseStore {
 		private deps: {
 			machineExists: (id: string) => boolean;
 			machineRevoked: (id: string) => boolean;
-			/** Whether `id` is a live machine whose token is `tokenHash`'s. */
-			machineHolds: (id: string, tokenHash: Uint8Array) => boolean;
 		},
 	) {}
 	async get(machineId: string) {
 		let found = this.#records.get(machineId);
 		return found && copy(found);
-	}
-	async many(machineIds: readonly string[]) {
-		return machineIds.flatMap(id => {
-			let found = this.#records.get(id);
-			return found ? [copy(found)] : [];
-		});
 	}
 	async claim(record: StoredMachineDatabase) {
 		if (!this.deps.machineExists(record.machineId)) {
@@ -61,13 +53,6 @@ export class MemoryMachineDatabaseStore implements MachineDatabaseStore {
 			...kept,
 			...(existing.connectorProblem ? { connectorProblem: existing.connectorProblem } : {}),
 		});
-		return true;
-	}
-	async report(machineId: string, problem: string | undefined, tokenHash?: Uint8Array) {
-		let existing = this.#records.get(machineId);
-		if (!existing || tokenHash && !this.deps.machineHolds(machineId, tokenHash)) return false;
-		if (problem) existing.connectorProblem = problem;
-		else delete existing.connectorProblem;
 		return true;
 	}
 	async settling(dropBefore?: Date) {

@@ -84,11 +84,7 @@ async function setup(config: Config = { agent: true } as Config) {
 		sessions,
 		clock: () => new Date(),
 		admission: new Admission(authConfig, github),
-		machines: new Machines(storage, () => new Date(), {
-			origin: "https://chopin.test",
-			clientId: "test",
-		}),
-		pairings: {},
+		machines: new Machines(storage, () => new Date(), {}),
 	};
 	let channel = await storage.channels.create({
 		id: crypto.randomUUID(),

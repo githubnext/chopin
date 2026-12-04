@@ -1201,11 +1201,7 @@ test("chat-started tools retain only the current member request provenance", asy
 		admission: new Admission(config, github, () => now.getTime()),
 		sessions,
 		clock: () => now,
-		machines: new Machines(storage, () => new Date(), {
-			origin: "https://chopin.test",
-			clientId: "test",
-		}),
-		pairings: {},
+		machines: new Machines(storage, () => new Date(), {}),
 	};
 	let ownership = await Chat.resolveOwner(auth, repository, channel.id, claimant.id);
 	let activeOwner = () =>

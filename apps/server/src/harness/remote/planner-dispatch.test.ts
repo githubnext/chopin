@@ -147,9 +147,6 @@ async function dispatchServer(
 	function start() {
 		machines = new Machines(storage, () => new Date(), {
 			key: new Uint8Array(32).fill(7),
-			origin: auth.config.origin,
-			clientId: "client",
-			authorize: async (userId, token) => (await auth.admission.user(token)).id === userId,
 			lease: () => lease,
 		});
 		planners = new MachinePlanners({
@@ -193,7 +190,6 @@ async function dispatchServer(
 				...auth,
 				clock,
 				machines,
-				pairings: {},
 				config: {
 					...auth.config,
 					...operators ? { operators: new Set(operators) } : {},
@@ -1023,8 +1019,6 @@ describe("a document's Planner on the machine the line placed it on", () => {
 		// Another server process, a minute on, replaces the laptop's token as this one's poll goes on.
 		let elsewhere = new Machines(storage, () => new Date(Date.now() + 60_000), {
 			key: new Uint8Array(32).fill(7),
-			origin: dispatch.auth.config.origin,
-			clientId: "client",
 		});
 		let issued = await elsewhere.issueToken(await elsewhere.current(laptop.id));
 		if (!("token" in issued)) throw new Error("no new token");

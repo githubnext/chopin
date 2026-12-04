@@ -14,9 +14,9 @@
  * another machine for it, archiving or deleting the document, or any other
  * release of the stored ownership closes the link and frees the document at once.
  *
- * A paired machine's Planner owns through the machine's delegated login
- * instead, whose GitHub token is the machine's own; it ends when the machine
- * is revoked or must be authorized again, never with a browser sign-out.
+ * A pool machine's Planner owns through a login delegated from its
+ * requester's sign-in instead; it ends when the machine is revoked or spent,
+ * and with that sign-in.
  */
 
 import { LINK_CLOSE } from "@chopin/agent-link";
@@ -649,7 +649,7 @@ export class PlannerAttachments {
 		return false;
 	}
 
-	/** A machine was revoked or must be authorized again: the hold a restart rebuilt for it ends. */
+	/** A machine was revoked or spent: the hold a restart rebuilt for it ends. */
 	async machineEnded(machineId: string): Promise<void> {
 		let ended = [...this.#holds.values()].filter(hold =>
 			hold.machineId === machineId && hold.link === undefined
@@ -1437,9 +1437,8 @@ function machineEndedRefusal(machine: string, login: string): AttachRefusal {
 	return {
 		ok: false,
 		code: "access-revoked",
-		message: `The paired machine ${machine} that connected ${login} to this document was `
-			+ `disconnected from Chopin or must be paired again, so the connection was released. `
-			+ "Run `chopin pair` on it, then connect again.",
+		message: `The machine ${machine} that connected ${login} to this document was disconnected `
+			+ "from Chopin, so the connection was released.",
 	};
 }
 

@@ -112,11 +112,7 @@ function setup(overrides: Partial<HostedAuth["config"]> = {}) {
 		admission: new Admission(config, github, () => now.getTime()),
 		sessions: new Sessions(storage, true, () => now),
 		clock: () => now,
-		machines: new Machines(storage, () => new Date(), {
-			origin: "https://chopin.test",
-			clientId: "test",
-		}),
-		pairings: {},
+		machines: new Machines(storage, () => new Date(), {}),
 	};
 	let router = new Router();
 	registerMcpRoutes(router, auth);

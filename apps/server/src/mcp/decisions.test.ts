@@ -144,10 +144,9 @@ async function setupDoc(source = "# Release plan\n\nDeploy the new service.\n") 
 		storage,
 		github,
 		sessions: new Sessions(storage, true, clock),
-		machines: new Machines(storage, clock, { origin: config.origin, clientId: config.clientId }),
+		machines: new Machines(storage, clock, {}),
 		admission: new Admission(config, github, () => clock().getTime()),
 		clock,
-		pairings: {},
 	};
 	// Update stored channel metadata so repository matches FakeGitHub.
 	let channel = (await storage.channels.get(opened.channel.id))!;

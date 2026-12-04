@@ -101,7 +101,6 @@ export async function poolChopin(port: number, name: string) {
 		CONVERSATION_PLAN: "off",
 		DEV_QUESTIONS: "",
 		DEV_COMMENTS: "",
-		CHOPIN_SETUP_AGENTS: "",
 	};
 	let log = { text: "" };
 	let child: Child | undefined;

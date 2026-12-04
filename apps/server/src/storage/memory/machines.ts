@@ -1,12 +1,10 @@
-import type { ResourceLimits, ResourcesReport } from "@chopin/protocol/connector";
+import type { ResourcesReport } from "@chopin/protocol/connector";
 import { conflict, missing } from "../errors";
 
 import { machineUser } from "../model";
 import type {
 	CreateMachine,
 	Lease,
-	MachineCredentials,
-	MachineRepository,
 	MachineTokens,
 	MachineVmProblem,
 	PendingMachineToken,
@@ -103,26 +101,6 @@ export class MemoryMachineStore implements MachineStore {
 	async seen(id: string, now: Date, tokenHash?: Uint8Array) {
 		if (this.holds(id, tokenHash)) this.#machines.get(id)!.lastSeenAt = new Date(now);
 	}
-	async rotate(
-		id: string,
-		expectedRevision: number,
-		credentials: StoredMachine["credentials"] & {},
-	) {
-		if (credentials.revision !== expectedRevision + 1) {
-			throw conflict("invalid credential revision");
-		}
-		let found = this.#machines.get(id);
-		if (!found || found.revokedAt || found.credentials?.revision !== expectedRevision) return false;
-		found.credentials = structuredClone(credentials);
-		return true;
-	}
-	async reauthorize(id: string, expectedRevision: number, now: Date) {
-		let found = this.#machines.get(id);
-		if (!found || found.revokedAt || found.credentials?.revision !== expectedRevision) return false;
-		delete found.credentials;
-		found.reauthorizeAt = new Date(now);
-		return true;
-	}
 	async issueToken(id: string, expected: MachineTokens, pending: PendingMachineToken) {
 		let found = this.#machines.get(id);
 		if (!found || found.revokedAt || !holds(found, expected)) return false;
@@ -134,30 +112,17 @@ export class MemoryMachineStore implements MachineStore {
 	}
 	async replaceToken(
 		id: string,
-		expected: MachineTokens & { pendingHash: Uint8Array; issuedAfter: Date; revision?: number },
-		credentials?: MachineCredentials,
+		expected: MachineTokens & { pendingHash: Uint8Array; issuedAfter: Date },
 	) {
-		if (
-			(credentials === undefined) !== (expected.revision === undefined)
-			|| credentials && credentials.revision !== expected.revision! + 1
-		) throw conflict("invalid credential revision");
 		let found = this.#machines.get(id);
 		if (
 			!found || found.revokedAt || !found.pendingToken || !holds(found, expected)
 			|| found.pendingToken.issuedAt <= expected.issuedAfter
-			|| found.credentials?.revision !== expected.revision
 		) return false;
 		this.#tokens.delete(hex(found.tokenHash));
 		found.tokenHash = new Uint8Array(found.pendingToken.hash);
 		found.tokenIssuedAt = new Date(found.pendingToken.issuedAt);
 		delete found.pendingToken;
-		if (credentials) found.credentials = structuredClone(credentials);
-		return true;
-	}
-	async rename(id: string, userId: string, label: string) {
-		let found = this.#machines.get(id);
-		if (!found || machineUser(found) !== userId || found.revokedAt) return false;
-		found.label = label;
 		return true;
 	}
 	async vmProblem(id: string, problem?: MachineVmProblem, tokenHash?: Uint8Array) {
@@ -165,13 +130,6 @@ export class MemoryMachineStore implements MachineStore {
 		if (!found || !this.holds(id, tokenHash)) return;
 		if (problem) found.vmProblem = { ...problem };
 		else delete found.vmProblem;
-	}
-	async limitResources(id: string, userId: string, limits: ResourceLimits) {
-		let found = this.#machines.get(id);
-		if (!found || machineUser(found) !== userId || found.revokedAt) return false;
-		if (!Object.keys(limits).length) delete found.resourceLimits;
-		else found.resourceLimits = structuredClone(limits);
-		return true;
 	}
 	async reportResources(id: string, report?: ResourcesReport, tokenHash?: Uint8Array) {
 		let found = this.#machines.get(id);
@@ -269,11 +227,5 @@ export class MemoryMachineStore implements MachineStore {
 		found.revokedAt = new Date(now);
 		this.revoked();
 		return true;
-	}
-	async serve(id: string, repository: MachineRepository, tokenHash?: Uint8Array) {
-		let found = this.#machines.get(id);
-		if (!found || !this.holds(id, tokenHash)) return;
-		if (found.repositories.some(value => value.repositoryId === repository.repositoryId)) return;
-		found.repositories.push(structuredClone(repository));
 	}
 }

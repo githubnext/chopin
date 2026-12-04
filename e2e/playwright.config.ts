@@ -5,7 +5,7 @@ import { defineConfig, devices } from "@playwright/test";
 
 import { GITHUB_APP_ENV } from "./github-app";
 import { e2ePort } from "./ports";
-import { FIXTURES, HARNESS, HOST, PLAIN, ROOT, SETUP_AGENTS } from "./servers";
+import { FIXTURES, HARNESS, HOST, PLAIN, ROOT } from "./servers";
 
 /*
  * Refuse a client that is not there, here rather than in a global setup.
@@ -60,7 +60,6 @@ function server(port: number, database: string, extra: Record<string, string>) {
 			// cannot quietly put a questionnaire in every room.
 			DEV_QUESTIONS: "",
 			DEV_COMMENTS: "",
-			CHOPIN_SETUP_AGENTS: "",
 			...extra,
 		},
 		timeout: 240_000,
@@ -257,7 +256,6 @@ export default defineConfig({
 		server(FIXTURES, process.env.E2E_DATABASE_URL_1!, {
 			DEV_QUESTIONS: "1",
 			DEV_COMMENTS: "1",
-			CHOPIN_SETUP_AGENTS: JSON.stringify(SETUP_AGENTS),
 		}),
 		harnessServer(HARNESS, process.env.E2E_DATABASE_URL_2!),
 	],

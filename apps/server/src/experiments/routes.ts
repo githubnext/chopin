@@ -6,7 +6,6 @@ import type { HostedAuth } from "../auth/routes";
 import { AdmissionDenied } from "../auth/admission";
 import { ownOrigin } from "../auth/config";
 import { MachineCutoffError, MachineError, sameToken } from "../auth/machines";
-import type { GitHubTokenGrant } from "../github/client";
 import { machineUser } from "../storage/model";
 import type { ChannelRecord, StoredMachine } from "../storage/model";
 import type { AuthenticatedSession } from "../auth/session";
@@ -16,9 +15,6 @@ import { parse } from "@chopin/dialect";
 import {
 	AGENT_KINDS,
 	AGENT_MEMORY_RESERVE_MIB,
-	AGENT_SIZES,
-	agentSizeFits,
-	BUILDS_MAX,
 	CONNECTOR_AGENT_HEADER,
 	CONNECTOR_AGENT_VERSION_HEADER,
 	CONNECTOR_CAPABILITIES_HEADER,
@@ -30,12 +26,8 @@ import {
 	CONNECTOR_PLATFORM_HEADER,
 	CONNECTOR_PROTOCOL_HEADER,
 	CONNECTOR_SERVICE_HEADER,
-	CONNECTOR_STORE_PROBLEM_HEADER,
 	CONNECTOR_UPDATE_REQUIRED,
 	CONNECTOR_VERSION_HEADER,
-	limitRanges,
-	limitsFit,
-	MIB_PER_GIB,
 	parseCapabilities,
 	parseResourcesReport,
 	parseSandboxReport,
@@ -60,7 +52,6 @@ import {
 	startFailureKind,
 	startFailureSaid,
 } from "@chopin/protocol/planner-start";
-import { documentsPath } from "@chopin/protocol/document-url";
 import { documentUrl } from "../channels/document-url";
 import { isChannelId } from "../channels/id";
 import type { PlannerAttachments } from "../harness/remote/attachments";
@@ -81,7 +72,6 @@ import {
 	NVX_RELEASE,
 	POOL_LOGIN,
 	POOL_OWNER,
-	refusesGuests,
 	serves,
 	takesGuests,
 } from "./connections";
@@ -142,16 +132,11 @@ import type { GitHubApp } from "../github/app";
 import type { About, Connection } from "./connections";
 import type { Source } from "@chopin/experiment";
 import type { BuildRequest, PlanSource } from "@chopin/protocol/implementation";
-import { PairingKeys } from "./pairing-keys";
 import { REPOSITORY_LOGIN } from "../machine-store/names";
 import { MachineStoreRefusal } from "../machine-store/server";
 import { StorageError } from "../storage/errors";
 import type { MachineStores } from "../machine-store/service";
 import type { RepositoryLaunch, RepositoryStores } from "../machine-store/repositories";
-import {
-	MACHINE_STORE_REASON_LIMIT,
-	type MachineStoreStatus,
-} from "@chopin/protocol/machine-store";
 import { Experiments, fail } from "./service";
 import { datasetCsv } from "./export";
 import { investigationSummary } from "./document";
@@ -162,7 +147,6 @@ import type { Lease } from "../storage/model";
 import { createHash, randomBytes } from "node:crypto";
 import { GitHubError } from "../github/client";
 import { imagePath } from "../images/format";
-import { MACHINES_PATH } from "../http/machines-path";
 import { MAX_IMAGE_REQUEST_BYTES, prepareImage } from "../mcp/image";
 import { spikeReport, spikeSubmissionSchema } from "./spikes";
 
@@ -210,19 +194,10 @@ type Options = {
 };
 
 /**
- * One launch on a machine as its owner sees it on the Machines page: what it is and its own id (a
- * build's, an investigation's, or a Planner's document's), whom it runs for (null when Chopin
- * doesn't know), its document, and, while it waits, its place among the machine's waiting builds,
- * or waiting investigations, from 1. A teammate's document is named only while the owner can push
- * to its repository; otherwise `document` is absent.
+ * One launch on a pool machine as the pool's list counts it: what it is, and, while it waits, its
+ * place among the machine's waiting builds, or waiting investigations, from 1.
  */
-export type MachineWork = {
-	kind: "build" | "investigation" | "planner";
-	id: string;
-	login: string | null;
-	document?: { id: string; title: string; url: string };
-	waiting?: number;
-};
+type MachineWork = { kind: "build" | "investigation" | "planner"; waiting?: number };
 
 /**
  * What a connector holds of its own pool that Chopin didn't place there (a session it couldn't end,
@@ -275,8 +250,6 @@ function aboutMachine(request: Request): About {
 	let sandbox = parseSandboxReport(header);
 	let resources = parseResourcesReport(header);
 	let capabilities = parseCapabilities(header(CONNECTOR_CAPABILITIES_HEADER));
-	let storeProblem = plainText(header(CONNECTOR_STORE_PROBLEM_HEADER) ?? "")
-		.slice(0, MACHINE_STORE_REASON_LIMIT);
 	return {
 		...(hostname && /^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$/.test(hostname) ? { hostname } : {}),
 		...(os && arch && !extra && OSES.has(os) && ARCHES.has(arch) ? { platform: { os, arch } } : {}),
@@ -288,7 +261,6 @@ function aboutMachine(request: Request): About {
 		...(capabilities ? { capabilities } : {}),
 		...(agent.success ? { agent: agent.data } : {}),
 		...(sandbox ? { sandbox } : {}),
-		...(storeProblem ? { storeProblem } : {}),
 		...(resources ? { resources } : {}),
 	};
 }
@@ -355,11 +327,11 @@ function resourcesShown(machine: Pick<StoredMachine, "resourceLimits" | "resourc
 }
 
 const label = z.string().trim().min(1).max(100);
-/** A name a person gives a machine: one line of at most 64 characters. */
+/** A name an operator gives a pool machine: one line of at most 64 characters. */
 const machineLabel = z.string().trim().min(1).max(64).regex(/^[^\p{Cc}]+$/u);
 /**
- * `chopin pair` names a checkout only when it runs inside one. With a pairing key it pairs at
- * once, as the key's owner.
+ * A pairing: a pool machine's with an operator's one-time key (`pool`), else a person's machine's,
+ * as `chopin pair` asks, naming a checkout when it runs inside one, which Chopin refuses.
  */
 const pairingSchema = z.object({
 	label,
@@ -681,15 +653,6 @@ function json(value: unknown, status = 200) {
 		status,
 		headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" },
 	});
-}
-
-function machineStore(
-	status: MachineStoreStatus | undefined,
-	live: Connection[],
-): MachineStoreStatus | null {
-	if (!status) return null;
-	let problem = live.at(-1)?.about?.storeProblem;
-	return status.state !== "failed" && problem ? { state: "failed", reason: problem } : status;
 }
 
 /**
@@ -1390,9 +1353,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				+ `${error.reason}). Chopin keeps trying; ${again} to check now.`,
 		}, 503);
 	}
-	let keys = new PairingKeys(() => auth.clock().getTime());
-	auth.pairings.authorized = (userId, sessionId, grant) => keys.authorize(userId, sessionId, grant);
-	auth.pairings.ended = sessionId => keys.ended(sessionId);
 	let changed = (id: string) => {
 		void auth.storage.channels.get(id).then(
 			channel => channel && connections.wake(channel.repositoryId),
@@ -1445,15 +1405,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		) fail("repository-forbidden");
 		if (write && channel.archivedAt) fail("document-archived");
 		return { channel, repository };
-	}
-	/** Push or admin on a repository named by a checkout. */
-	async function repositoryWrite(caller: Caller, fullName: string) {
-		let [owner, name] = fullName.split("/");
-		let repository = await caller.use(token => auth.github.repositoryAccess(token, owner, name));
-		if (!repository || !(repository.permissions.push || repository.permissions.admin)) {
-			fail("repository-forbidden");
-		}
-		return repository;
 	}
 	/**
 	 * Whether a connection may take work on a document now: a pool machine that takes new work (it
@@ -2889,14 +2840,12 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 					code === "authentication-required"
 						|| code.startsWith("machine-") && code !== "machine-leased"
 						? 401
-						: code.includes("forbidden") || code === "pairing-key-invalid"
-								|| code === "pool-key-invalid" || code === "operator-required"
+						: code.includes("forbidden") || code === "pool-key-invalid"
+								|| code === "operator-required"
 								|| code === "attestation-invalid" || code === "attestation-not-a-vm"
 						? 403
 						: code === "not-found" || code === "pool-disabled" || code === "attestation-disabled"
 						? 404
-						: code === "pairing-key-rate-limited"
-						? 429
 						: code === "pool-labels-invalid"
 						? 422
 						: code === "unavailable"
@@ -2926,71 +2875,16 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				await attested(attestedPairingSchema.parse(asked).attestation, capabilities),
 			);
 		}
-		let { key, pool, ...input } = pairingSchema.parse(asked);
-		if (pool) return json(await pooled(key, input.label, capabilities));
-		if (key !== undefined) return json(await keyed(key, input));
-		let created = connections.create(input);
-		return json({ ...created, url: `${auth.config.origin}${MACHINES_PATH}?pairing=${created.id}` });
-	});
-	/**
-	 * A signed-in person mints a single-use key that pairs one machine as them, as approving its
-	 * pairing would. Where machines hold their own GitHub authorization, GitHub authorizes the next
-	 * machine first, in the browser, and the key carries that authorization to the machine. The
-	 * key also carries the person's choice of automatic work, as the pairing card's checkbox does.
-	 */
-	route("POST", "/api/connector/pairing-keys", async request => {
-		let { autoRun } = z.object({ autoRun: z.boolean().optional() }).strict().parse(
-			await body(request),
-		);
-		let session = await auth.sessions.authenticate(request);
-		if (!session) fail("authentication-required");
-		if (auth.machines.durable && !keys.authorized(session.user.id, session.session.id)) {
-			return json({ authorize: "/auth/github/connector?key" });
+		let { key, pool, label } = pairingSchema.parse(asked);
+		// A person's own machine pairs no more: Chopin runs work only on its pool.
+		if (!pool) {
+			fail(
+				"not-found",
+				"Chopin pairs only its pool's machines, with an operator's key or a VM's attestation.",
+			);
 		}
-		return json(keys.mint(session.user.id, session.session.id, autoRun));
+		return json(await pooled(key, label, capabilities));
 	});
-	/**
-	 * Pair a machine with a key: approved at once as the key's owner, with automatic work as they
-	 * chose when minting it (off unless they turned it on), and
-	 * a checkout only one the owner can push to, all as approving in the browser would. The key is
-	 * spent only once those checks pass, or at once if its owner is no longer admitted here.
-	 */
-	async function keyed(key: string, input: z.infer<typeof pairingSchema>) {
-		let { userId, grant } = keys.peek(key);
-		let caller: Caller;
-		if (auth.machines.durable) {
-			if (!grant) fail("pairing-key-invalid");
-			// The allowed users and organizations, as now rather than as when the key was minted.
-			if (!await admitted(userId, grant.accessToken)) {
-				keys.take(key);
-				fail("pairing-account-forbidden");
-			}
-			caller = { userId, use: operation => operation(grant.accessToken) };
-		} else {
-			let session = await auth.sessions.forUser(userId);
-			if (!session) fail("owner-sign-in-required");
-			caller = browser(session);
-		}
-		let repository = input.repository
-			? await repositoryWrite(caller, input.repository)
-			: undefined;
-		let spent = keys.take(key);
-		let { token } = await auth.machines.pair({
-			userId,
-			label: input.label,
-			repositories: repository && input.repository && input.commit
-				? [{
-					repositoryId: repository.id,
-					repository: input.repository,
-					commit: input.commit,
-					...(input.branch ? { branch: input.branch } : {}),
-				}]
-				: [],
-			autoRun: spent.autoRun,
-			...(spent.grant && auth.machines.durable ? { grant: spent.grant } : {}),
-		});
-		return { token };
-	}
 	/**
 	 * Pair a pool machine with an operator's one-time key (`chopin_pk_…`), minted for this label: the
 	 * key is spent in one fenced write, so of two pairings with it one gets through, and the machine
@@ -3075,91 +2969,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		await runnersMoved();
 		return { token: paired.token };
 	}
-	async function admitted(userId: string, token: string) {
-		try {
-			return (await auth.admission.user(token)).id === userId;
-		} catch (error) {
-			if (error instanceof AdmissionDenied) return false;
-			throw error;
-		}
-	}
-	/** Where the pairing page sends the person once the machine is paired. */
-	function landing(input: { repository?: string }) {
-		let [owner, name] = input.repository?.split("/") ?? [];
-		return owner && name ? documentsPath(owner, name) : "/";
-	}
-	route("GET", "/api/connector/pairings/:id", async (request, params) => {
-		let session = await auth.sessions.authenticate(request);
-		if (!session) fail("authentication-required");
-		let pending = connections.pending(params.id);
-		if (pending.input.repository) await repositoryWrite(browser(session), pending.input.repository);
-		return json({
-			input: pending.input,
-			owner: session.user.login,
-			code: pending.code,
-			// Approving hands off to GitHub to authorize the machine, as approve below does.
-			authorize: auth.machines.durable,
-			...(pending.machineId && pending.approval?.owner === session.user.id
-				? { connected: landing(pending.input) }
-				: {}),
-		});
-	});
-	/** Pair a machine for the account that approved it, with that machine's own GitHub grant. */
-	async function complete(id: string, userId: string, grant?: GitHubTokenGrant) {
-		let pending = connections.pending(id);
-		let approval = pending.approval;
-		if (!approval || approval.owner !== userId) fail("pairing-forbidden");
-		if (!pending.machineId) {
-			let { machine, token } = await auth.machines.pair({
-				userId,
-				label: pending.input.label,
-				repositories: approval.repositoryId && pending.input.repository && pending.input.commit
-					? [{
-						repositoryId: approval.repositoryId,
-						repository: pending.input.repository,
-						commit: pending.input.commit,
-						...(pending.input.branch ? { branch: pending.input.branch } : {}),
-					}]
-					: [],
-				autoRun: approval.autoRun,
-				...(grant ? { grant } : {}),
-			});
-			connections.paired(id, machine.id, token);
-		}
-		return `${MACHINES_PATH}?pairing=${id}`;
-	}
-	auth.pairings.complete = complete;
-	route("POST", "/api/connector/pairings/:id/approve", async (request, params) => {
-		// Automatic work is opt-in, as the machine is paired; off unless asked for.
-		let { autoRun } = z.object({ autoRun: z.boolean().optional() }).strict().parse(
-			await body(request),
-		);
-		let session = await auth.sessions.authenticate(request);
-		if (!session) fail("authentication-required");
-		let pending = connections.pending(params.id);
-		let repository = pending.input.repository
-			? await repositoryWrite(browser(session), pending.input.repository)
-			: undefined;
-		connections.approve(params.id, {
-			owner: session.user.id,
-			login: session.user.login,
-			autoRun: autoRun ?? false,
-			...(repository ? { repositoryId: repository.id } : {}),
-		});
-		// GitHub refresh tokens are single-use, so the machine needs its own authorization.
-		if (auth.machines.durable) {
-			return json({ authorize: `/auth/github/connector?pairing=${params.id}` });
-		}
-		await complete(params.id, session.user.id);
-		return json({ url: landing(pending.input) });
-	});
-	route("POST", "/api/connector/pairings/:id/claim", async (request, params) => {
-		compatible(request, auth.config.origin, recommended);
-		let { secret } = z.object({ secret: z.string().min(32).max(100) }).strict().parse(
-			await body(request),
-		);
-		return json(connections.claim(params.id, secret));
-	});
 	/**
 	 * A paired machine connects; the connection's token lives only in memory. No machine reads GitHub
 	 * as itself, so none serves a checkout of its own: protocol 5 leaves out each checkout it names
@@ -3256,17 +3065,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			fail("machine-revoked");
 		}
 		await auth.machines.seen(machine);
-		// A pool machine has no database of its own to note the setup of.
-		if (machine.owner.kind !== "pool") {
-			await options.machineStores?.report(machine.id, about.storeProblem, machine.tokenHash).catch(
-				(error: unknown) => {
-					console.error(
-						`chopin: could not note the database setup of machine ${machine.id} -`,
-						error instanceof Error ? error.message : "unknown error",
-					);
-				},
-			);
-		}
 		// Builds waiting on its machine's earlier connections wait on this one now; the connection
 		// opens whatever happens to them, and the sweep tries again.
 		try {
@@ -3475,18 +3273,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		name: "GitHub App tokens",
 		replaced: machine => appTokens?.tokenReplaced(machine),
 		ended: machineId => appTokens?.machineRevoked(machineId),
-	});
-	// Its database password, kept beside the token, may have been read with it: it is replaced
-	// too, and the machine's next ask for its login gets the new one. A machine revoked has its
-	// login turned off as it is (`Options.revoked`); one to be authorized again keeps it.
-	auth.machines.issuer({
-		name: "machine database login",
-		replaced: async machine => {
-			let stores = options.machineStores;
-			if (!stores || machine.owner.kind !== "user") return;
-			if (await auth.storage.machineDatabases.get(machine.id)) await stores.rotate(machine);
-		},
-		ended: () => {},
 	});
 	auth.machines.onEnded(machineId => {
 		void (async () => {
@@ -3977,21 +3763,19 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		);
 		return json({ reported: true });
 	});
+	/**
+	 * The database server a pool machine's launches log in to, with no login of its own: each launch
+	 * asks for its own (`/api/connector/repository-store`). A person's own machine keeps no database
+	 * here any more.
+	 */
 	route("POST", "/api/connector/machine-store", async request => {
 		let stores = options.machineStores;
 		if (!stores) fail("not-found");
 		compatible(request, auth.config.origin, recommended);
 		let machine = await machineOf(request);
-		let { problem } = z.object({ problem: z.string().max(4_000).optional() }).strict().parse(
-			await body(request),
-		);
-		// A machine that couldn't set up the login it was handed says why, as `chopin pair` does
-		// before any connection would.
-		if (problem !== undefined) {
-			let reported = plainText(problem).slice(0, MACHINE_STORE_REASON_LIMIT);
-			if (!reported) fail("invalid-request");
-			await stores.report(machine.id, reported, machine.tokenHash);
-			return json({ reported: true });
+		z.object({}).strict().parse(await body(request));
+		if (machine.owner.kind !== "pool") {
+			fail("not-found", "Chopin keeps no database of this machine.");
 		}
 		microvmsOnly(request, auth.config.origin, recommended);
 		if (!privateOrigin) {
@@ -4000,9 +3784,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				message: "Chopin is served over plain HTTP, so it sends no database password",
 			}, 503);
 		}
-		// A pool machine has no database of its own: only the server its launches' logins name.
-		if (machine.owner.kind === "pool") return json(stores.serverOnly());
-		return machineStoreAnswer(async () => json(await stores.login(machine)));
+		return json(stores.serverOnly());
 	});
 	/**
 	 * A machine's Planner of a document Chopin no longer asks it to run: its credentials stop
@@ -4117,156 +3899,64 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		);
 		return machineStoreAnswer(async () => json({ ended: await stores.end(machine.id, login) }));
 	});
-	route("POST", "/api/connector/machines/:id/store/rotate", async (request, params) => {
-		let stores = options.machineStores;
-		if (!stores) fail("not-found");
-		let session = await auth.sessions.authenticate(request);
-		if (!session) fail("authentication-required");
-		z.object({}).strict().parse(await body(request));
-		let machine = (await auth.machines.list(session.user.id)).find(value => value.id === params.id);
-		if (!machine) fail("not-found");
-		return machineStoreAnswer(async () => {
-			await stores.rotate(machine);
-			return json({ rotated: true });
-		});
-	});
+	/**
+	 * The server's pool as the Machines page shows it to a signed-in person: nothing more, as no
+	 * person has a machine of their own here.
+	 */
 	route("GET", "/api/connector/machines", async request => {
 		let session = await auth.sessions.authenticate(request);
 		if (!session) fail("authentication-required");
-		let machines = await auth.machines.list(session.user.id);
-		let stores = await options.machineStores?.statuses(machines.map(machine => machine.id));
+		// The server's pool, where operators run one: the size its runners are made at, which only an
+		// operator changes, and what runs and waits there now per OS, with the sizes its connected VMs
+		// were made at.
+		if (!auth.config.operators?.size) return json({});
+		let pool = await auth.storage.machines.pool();
 		return json({
-			// The server's pool, where operators run one: the size its runners are made at, which only
-			// an operator changes, and what runs and waits there now per OS, with the sizes its
-			// connected VMs were made at.
-			...auth.config.operators?.size
-				? await (async () => {
-					let pool = await auth.storage.machines.pool();
-					return {
-						pool: {
-							sizes: await poolSizes(),
-							...await isOperator(session.user.id) ? { operator: true } : {},
-							counts: poolCounts(pool)
-								.filter(count => count.os !== "none")
-								.map(({ os, runners, spares, waiting }) => ({
-									os,
-									runners,
-									spares,
-									waiting,
-									made: poolMade(pool, os),
-								})),
-						},
-					};
-				})()
-				: {},
-			machines: await Promise.all(machines.map(async machine => ({
-				id: machine.id,
-				label: machine.label,
-				// The checkouts it said it has; it serves every repository its owner can push to.
-				repositories: [
-					...new Set([
-						...machine.repositories.map(value => value.repository),
-						...connections.machine(machine.id).flatMap(value =>
-							value.checkouts.map(checkout => checkout.repository)
-						),
-					]),
-				],
-				autoRun: machine.autoRun,
-				// Its chopin is from before guest launches, so it takes none of the team's work
-				// until its owner updates it (a Windows one takes none yet whatever its release).
-				...(tooOld(machine.id) ? { guestsUpdate: true } : {}),
-				createdAt: machine.createdAt.getTime(),
-				lastSeenAt: machine.lastSeenAt.getTime(),
-				connected: connections.machine(machine.id).length > 0 || backed(machine.id),
-				version: connections.machine(machine.id).find(value => value.version)?.version ?? null,
-				...described(connections.machine(machine.id), machine),
-				reauthorize: !!machine.reauthorizeAt,
-				store: machineStore(stores?.get(machine.id), connections.machine(machine.id)),
-				resources: resourcesShown(machine),
-				work: await workOn(machine.id, machineUser(machine)),
-			}))),
+			pool: {
+				sizes: await poolSizes(),
+				...await isOperator(session.user.id) ? { operator: true } : {},
+				counts: poolCounts(pool)
+					.filter(count => count.os !== "none")
+					.map(({ os, runners, spares, waiting }) => ({
+						os,
+						runners,
+						spares,
+						waiting,
+						made: poolMade(pool, os),
+					})),
+			},
 		});
 	});
 	/**
-	 * Whether a connected machine's chopin is too old to take the team's work: none of its live
-	 * connections runs a guest launch apart (P3). A Windows machine takes none yet, whatever its
-	 * release (P2), so it is never told to update for that.
+	 * What runs on a pool machine: the builds holding its slots or waiting for one (with their place
+	 * in line), the investigations bound to it, and the documents whose Planner it runs. Never whom
+	 * for.
 	 */
-	function tooOld(machineId: string) {
-		let live = connections.machine(machineId);
-		return live.length > 0 && !live.some(value => value.about?.guests)
-			&& !live.some(value => refusesGuests(value));
-	}
-	/**
-	 * What runs on one of its owner's machines, and for whom, as only its owner sees it: the builds
-	 * holding its slots or waiting for one (with their place in line), the investigations bound to
-	 * it, and the documents whose Planner it runs, each for whom its credentials say. A teammate's
-	 * document is named only while the owner can push to its repository, as GitHub last said; on a
-	 * pool machine, which no person owns, none is.
-	 */
-	async function workOn(machineId: string, owner?: string): Promise<MachineWork[]> {
-		let found: Array<
-			Omit<MachineWork, "login" | "document"> & { user?: string; documentId: string }
-		> = [];
+	async function workOn(machineId: string): Promise<MachineWork[]> {
+		let found: MachineWork[] = [];
 		let newest = connections.newest(machineId);
 		let line = newest ? connections.queued(newest.id) : [];
 		let builds = await options.implementations?.()?.going(machineId).catch(() => []) ?? [];
 		for (let build of builds) {
 			let place = line.indexOf(build.id);
-			found.push({
-				kind: "build",
-				id: build.build,
-				documentId: build.id,
-				user: build.user,
-				...(place >= 0 ? { waiting: place + 1 } : {}),
-			});
+			found.push({ kind: "build", ...(place >= 0 ? { waiting: place + 1 } : {}) });
 		}
 		let live = new Set(connections.machine(machineId).map(value => value.id));
 		let investigations = (await service.store.active()).filter(item =>
 			!!item.connectionId && live.has(item.connectionId) && !item.spike
 			&& ["queued", "running", "publishing"].includes(item.state)
-		).sort((a, b) => a.createdAt - b.createdAt).map(item => ({
-			id: item.id,
-			documentId: item.documentId,
-			user: requesterOf(item),
-			queued: item.state === "queued",
-		}));
-		let waiting = investigations.filter(item => item.queued);
+		).sort((a, b) => a.createdAt - b.createdAt);
+		let waiting = investigations.filter(item => item.state === "queued");
 		for (let item of investigations) {
 			found.push({
 				kind: "investigation",
-				id: item.id,
-				documentId: item.documentId,
-				user: item.user,
-				...(item.queued ? { waiting: waiting.indexOf(item) + 1 } : {}),
+				...(item.state === "queued" ? { waiting: waiting.indexOf(item) + 1 } : {}),
 			});
 		}
-		for (let documentId of dispatched.get(machineId)?.keys() ?? []) {
-			let channel = await auth.storage.channels.get(documentId);
-			let user = channel && plannerRequester(machineId, channel);
-			found.push({ kind: "planner", id: documentId, documentId, ...(user ? { user } : {}) });
+		for (let _documentId of dispatched.get(machineId)?.keys() ?? []) {
+			found.push({ kind: "planner" });
 		}
-		let shown: MachineWork[] = [];
-		for (let { user, documentId, ...work } of found) {
-			let channel = await auth.storage.channels.get(documentId);
-			if (!channel) continue;
-			let person = user ? await auth.storage.users.get(user) : undefined;
-			let named = owner !== undefined && user === owner;
-			shown.push({
-				...work,
-				login: person?.login ?? null,
-				...named
-					? {
-						document: {
-							id: channel.id,
-							title: channel.title,
-							url: await documentUrl(channel, auth.storage.channels),
-						},
-					}
-					: {},
-			});
-		}
-		return shown;
+		return found;
 	}
 	/**
 	 * The operator a request comes from: a browser sign-in, or `Authorization: Bearer` with their own
@@ -4894,78 +4584,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		poolCaps.set(params.userId, caps);
 		return json(caps);
 	});
-	/** The owner renames a machine: the name shown in Chopin and by `chopin status`. */
-	route("POST", "/api/connector/machines/:id/label", async (request, params) => {
-		let session = await auth.sessions.authenticate(request);
-		if (!session) fail("authentication-required");
-		let { label } = z.object({ label: machineLabel }).strict().parse(await body(request));
-		if (!await auth.machines.rename(params.id, session.user.id, label)) fail("not-found");
-		return json({ label });
-	});
-	/**
-	 * The owner saves the CPU and memory limits their machine's agents run under, as Docker
-	 * Desktop's Resources settings set its VM, the size of each Planner and each build, as
-	 * Codespaces offers machine types, and how many builds it runs at once, or with `{}` goes back
-	 * to the defaults. Each must fit the host its connector last reported, a size by its memory
-	 * whatever the limits beside it, which its connector holds it to; its polls are woken to hand
-	 * them over, and agents started from then on run under them.
-	 */
-	route("POST", "/api/connector/machines/:id/resources", async (request, params) => {
-		let session = await auth.sessions.authenticate(request);
-		if (!session) fail("authentication-required");
-		let size = z.object({ processors: z.number().int(), memoryMib: z.number().int() }).strict();
-		let limits = z.object({
-			cpus: z.number().int().optional(),
-			memoryMib: z.number().int().optional(),
-			planner: size.optional(),
-			build: size.optional(),
-			builds: z.number().int().optional(),
-		}).strict().parse(await body(request));
-		let machine = (await auth.machines.list(session.user.id)).find(value => value.id === params.id);
-		if (!machine) fail("not-found");
-		let host = machine.resourceReport?.host;
-		if (!host) {
-			fail(
-				"resources-unknown",
-				"This machine's connector hasn't said how many processors and how much memory it has. "
-					+ "Run `chopin update` on it, then connect it again.",
-			);
-		}
-		if (!limitsFit(limits, host)) {
-			let range = limitRanges(host);
-			let sizes = [
-				"Auto",
-				...AGENT_SIZES.filter(each => agentSizeFits(each, { memoryMib: range.memoryMib.max }))
-					.map(each => each.name),
-			];
-			fail(
-				"resources-out-of-range",
-				`This machine takes ${range.cpus.min} to ${range.cpus.max} CPUs and `
-					+ `${range.memoryMib.min / MIB_PER_GIB} to ${range.memoryMib.max / MIB_PER_GIB} GiB `
-					+ `of memory, in whole GiB, Planners and builds sized ${
-						sizes.length > 1 ? `${sizes.slice(0, -1).join(", ")} or ${sizes.at(-1)}` : sizes[0]
-					}, and 1 to ${BUILDS_MAX} builds at once.`,
-			);
-		}
-		let saved = savedLimits({ resourceLimits: limits });
-		if (!await auth.storage.machines.limitResources(machine.id, session.user.id, saved)) {
-			fail("not-found");
-		}
-		connections.wakeMachine(machine.id);
-		return json({ resources: resourcesShown({ ...machine, resourceLimits: saved }) });
-	});
-	route("POST", "/api/connector/machines/:id/revoke", async (request, params) => {
-		let session = await auth.sessions.authenticate(request);
-		if (!session) fail("authentication-required");
-		z.object({}).strict().parse(await body(request));
-		let revoked = await revokeMachine(params.id, session.user.id);
-		if (!revoked) fail("not-found");
-		await disconnectMachine(params.id);
-		if (revoked instanceof MachineCutoffError) {
-			return cutoffIncomplete(revoked, "disconnect it again");
-		}
-		return json({ revoked: true });
-	});
 	/** Whether a Planner backend of the machine is attached, or was cut by a deploy and is expected back. */
 	function backed(machineId: string): boolean {
 		return !!options.attachments?.()?.machineBacked(machineId);
@@ -5585,12 +5203,10 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		return (limitsTold.get(connection) ?? "{}") !== JSON.stringify(limitsOf(connection, machine));
 	}
 	/**
-	 * The limits a machine's agents run under: a pool machine's, those of the size its connection
-	 * says it was made at (`poolLimits`), the same on every host it may land on; a person's, those
-	 * they saved, `{}` while none are.
+	 * The limits a pool machine's agents run under: those of the size its connection says it was made
+	 * at (`poolLimits`), the same on every host it may land on. No other machine runs anything.
 	 */
 	function limitsOf(connection: Connection, machine: StoredMachine): ResourceLimits {
-		if (!isPool(connection)) return savedLimits(machine);
 		return poolLimits(connection.about?.capabilities ?? machine.capabilities) ?? {};
 	}
 	/**
@@ -6324,7 +5940,6 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			console.error("chopin: could not stop an unused document's Planner -", error)
 		);
 		// Automatic work (rebuilds, prototypes) resumes once the stored choices can be read.
-		keys.sweep();
 		await service.recover();
 		await readPoolPaired();
 		await readPoolRunners();

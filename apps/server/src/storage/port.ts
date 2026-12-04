@@ -60,8 +60,6 @@ import type {
 	LeasePeek,
 	LinkResearchTurnJob,
 	LinkResearchTurnJobResult,
-	MachineCredentials,
-	MachineRepository,
 	MachineTokens,
 	MachineVmProblem,
 	McpInvocation,
@@ -129,7 +127,7 @@ import type {
 	UserRecord,
 } from "./model";
 import type { ExperimentStore } from "./experiments";
-import type { ResourceLimits, ResourcesReport } from "@chopin/protocol/connector";
+import type { ResourcesReport } from "@chopin/protocol/connector";
 
 export interface UserStore {
 	put(user: PutUser): Promise<UserRecord>;
@@ -189,9 +187,6 @@ export interface MachineStore {
 	 * write, so one that started before the token was replaced never lands after.
 	 */
 	seen(id: string, now: Date, tokenHash?: Uint8Array): Promise<void>;
-	rotate(id: string, expectedRevision: number, credentials: MachineCredentials): Promise<boolean>;
-	/** Drop credentials GitHub refused at `expectedRevision`; the owner must pair again. */
-	reauthorize(id: string, expectedRevision: number, now: Date): Promise<boolean>;
 	/**
 	 * Issue `pending` to replace the live machine's token, in place of any pending before it, while
 	 * its token and pending token are still `expected`'s: true only for the one of concurrent calls
@@ -199,16 +194,13 @@ export interface MachineStore {
 	 */
 	issueToken(id: string, expected: MachineTokens, pending: PendingMachineToken): Promise<boolean>;
 	/**
-	 * The live machine's pending token becomes its token, the one it replaces stops naming it, and
-	 * `credentials`, its grant encrypted for the new token at the next revision, its credentials, in
-	 * one write, while its tokens and credential revision are still `expected`'s and its pending
-	 * token was issued after `expected.issuedAfter`: true only for the one of concurrent calls that
-	 * did. A machine without credentials is given none.
+	 * The live machine's pending token becomes its token, and the one it replaces stops naming it,
+	 * while its tokens are still `expected`'s and its pending token was issued after
+	 * `expected.issuedAfter`: true only for the one of concurrent calls that did.
 	 */
 	replaceToken(
 		id: string,
-		expected: MachineTokens & { pendingHash: Uint8Array; issuedAfter: Date; revision?: number },
-		credentials?: MachineCredentials,
+		expected: MachineTokens & { pendingHash: Uint8Array; issuedAfter: Date },
 	): Promise<boolean>;
 	/**
 	 * True only for the call that revoked the owner's live machine. Revoking ends its launches' AI
@@ -234,19 +226,11 @@ export interface MachineStore {
 		now: Date,
 		token?: { hash: Uint8Array; pendingAfter: Date },
 	): Promise<boolean>;
-	/** Rename the owner's live machine; false for anyone else's, or a revoked one. */
-	rename(id: string, userId: string, label: string): Promise<boolean>;
 	/**
 	 * Record why a live machine can't run agents in microVMs, or with none clear it. A revoked
 	 * machine keeps what it had.
 	 */
 	vmProblem(id: string, problem?: MachineVmProblem, tokenHash?: Uint8Array): Promise<void>;
-	/**
-	 * The owner saves CPU and memory limits for their live machine's agents, replacing what was
-	 * saved; with none saved (`{}`) both go back to their defaults. False for anyone else's machine
-	 * or a revoked one.
-	 */
-	limitResources(id: string, userId: string, limits: ResourceLimits): Promise<boolean>;
 	/**
 	 * Record what a live machine's connector reports of its host and the limits it applies, or with
 	 * none forget it. A revoked machine keeps what it had.
@@ -282,8 +266,6 @@ export interface MachineStore {
 	 * older record, however late it lands, changes nothing. True only where it was written.
 	 */
 	plannerRecord(id: string, record: PlannerRecord, ifTurn: number | undefined): Promise<boolean>;
-	/** Add a repository the machine connected a checkout of, unless it already serves it. */
-	serve(id: string, repository: MachineRepository, tokenHash?: Uint8Array): Promise<void>;
 }
 
 /** What operators keep for the pool: pairing keys, status tokens and per-person caps. */
@@ -727,10 +709,8 @@ export interface ChatThreadStore {
 
 export interface MachineDatabaseStore {
 	get(machineId: string): Promise<StoredMachineDatabase | undefined>;
-	many(machineIds: readonly string[]): Promise<StoredMachineDatabase[]>;
 	claim(record: StoredMachineDatabase): Promise<StoredMachineDatabase>;
 	put(record: StoredMachineDatabase): Promise<boolean>;
-	report(machineId: string, problem: string | undefined, tokenHash?: Uint8Array): Promise<boolean>;
 	settling(dropBefore?: Date): Promise<StoredMachineDatabase[]>;
 	/**
 	 * The logins that may be on, ordered by machine: neither disabled nor dropped, of machines not

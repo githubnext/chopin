@@ -59,16 +59,6 @@ export class PostgresMachineDatabaseStore implements MachineDatabaseStore {
 			return row && record(row);
 		});
 	}
-	many(machineIds: readonly string[]) {
-		return this.run("read machines' database logins", async () => {
-			if (!machineIds.length) return [];
-			let rows = await this.sql<Row[]>`
-				SELECT ${this.sql.unsafe(COLUMNS)} FROM machine_databases d
-				WHERE d.machine_id IN ${this.sql([...machineIds])}
-			`;
-			return rows.map(record);
-		});
-	}
 	claim(input: StoredMachineDatabase) {
 		return this.run("keep a machine's database login", async () => {
 			await this.sql`
@@ -106,23 +96,6 @@ export class PostgresMachineDatabaseStore implements MachineDatabaseStore {
 					disabled_at = ${input.disabledAt ?? null},
 					dropped_at = ${input.droppedAt ?? null}
 				WHERE machine_id = ${input.machineId} AND role_name = ${input.role}
-				RETURNING machine_id AS "machineId"
-			`;
-			return rows.length > 0;
-		});
-	}
-	report(machineId: string, problem: string | undefined, tokenHash?: Uint8Array) {
-		return this.run("note a machine's database setup problem", async () => {
-			let rows = await this.sql<{ machineId: string }[]>`
-				UPDATE machine_databases SET connector_problem = ${problem || null}
-				WHERE machine_id = ${machineId} ${
-				tokenHash
-					? this.sql`AND EXISTS (
-						SELECT 1 FROM machines
-						WHERE id = ${machineId} AND token_hash = ${tokenHash} AND revoked_at IS NULL
-					)`
-					: this.sql``
-			}
 				RETURNING machine_id AS "machineId"
 			`;
 			return rows.length > 0;

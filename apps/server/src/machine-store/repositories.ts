@@ -253,8 +253,7 @@ export class RepositoryStores {
 	async #over(record: StoredRepositoryLogin, now: number) {
 		if (record.state === "dropping") return true;
 		let machine = await this.#options.storage.machines.get(record.machineId);
-		// One that must be authorized again holds no launch's login meanwhile, as no other credential.
-		if (!machine || machine.reauthorizeAt) return true;
+		if (!machine) return true;
 		if (!await this.#machineMay(machine, "repository-login", record.slot.documentId)) {
 			return true;
 		}

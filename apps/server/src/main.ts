@@ -129,7 +129,6 @@ import { abandonable, Requests } from "./handover/requests";
 import { finishTurns } from "./handover/turns";
 import { handedTurn, handedTurnChannels } from "./harness/remote/handed-turns";
 import { Readiness, registerHealthRoutes } from "./http/health";
-import { registerMachinesPath } from "./http/machines-path";
 import { Router } from "./http/router";
 import { applyRequestTimeout, serverIdleTimeoutSeconds } from "./http/timeout";
 import { JobExecutionError, JobRegistry } from "./jobs/registry";
@@ -355,7 +354,6 @@ let machineStores = config.machineStore && machineStoreServer
 	? new MachineStores({
 		storage,
 		server: machineStoreServer,
-		key: config.auth.encryptionKey,
 		clock: () => new Date(),
 		...(config.machineStore.retentionMs === undefined
 			? {}
@@ -4112,10 +4110,7 @@ let hostedAuth = registerAuthRoutes(router, {
 	storage,
 	...(githubApp ? { app: githubApp } : {}),
 	agent: config.agent,
-	setupAgents: config.setupAgents,
 	onSessionRevoked: sessionRevoked,
-	// GitHub refused a person's authorization through their machine: as when it refuses a sign-in.
-	onUserRefused: async userId => experiments?.userEnded(userId),
 	onCredentialsWillRotate: credentialsWillRotate,
 	lease: heldLease,
 	onMachineRevoked: async id => {
@@ -4842,7 +4837,6 @@ registerConnectorScript(router, {
 	bundle: join(import.meta.dir, "../../connector/dist/connector.js"),
 	source: join(import.meta.dir, "../../connector/src/main.ts"),
 });
-registerMachinesPath(router);
 registerHealthRoutes(router, readiness);
 
 try {
