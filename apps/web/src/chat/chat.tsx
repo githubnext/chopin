@@ -254,7 +254,7 @@ export type ChatProps = {
 	banner?: ConnectionBanner;
 	/**
 	 * The document's machine as chopin's presence shows it, with the fix-it steps a refused message's
-	 * How to fix unfolds, and the machine button's choice to open from them.
+	 * How to fix unfolds.
 	 */
 	machine?: { presence?: PlannerPresence; fix?: MachineFix };
 	/**

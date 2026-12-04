@@ -2,8 +2,8 @@
  * Connecting: three petrol dots in an icon's 16px box, stepped from faint to full when still,
  * brightening in turn when motion is allowed. Opacity is the only thing that moves, so the
  * indicator never shifts what is around it, and a still frame is an ellipsis, which reads as under
- * way on its own. A host that is not an icon's box (the machine button's badge) sets the box's
- * size, and may set `--connecting-dot`, the dots' diameter; they stay centred in it.
+ * way on its own. A host that is not an icon's box sets the box's size, and may set
+ * `--connecting-dot`, the dots' diameter; they stay centred in it.
  */
 .connecting-indicator {
 	--connecting-dot: calc(var(--spacing) * 0.875);

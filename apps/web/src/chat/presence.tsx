@@ -10,7 +10,7 @@ export const PlannerPresenceContext = createContext<PlannerPresence | undefined>
 
 /**
  * chopin's avatar in a Chat row, with its presence on the corner as Slack draws an app's. The dot
- * is decoration: the machine button's name and the `@` menu's row say the state in words.
+ * is decoration: the page's live region and the `@` menu's row say the state in words.
  */
 export function AgentAvatar() {
 	let presence = useContext(PlannerPresenceContext);

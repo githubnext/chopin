@@ -4,7 +4,6 @@ import { renderToStaticMarkup as render } from "react-dom/server";
 
 import { ConnectionState } from "./chat/connection-state";
 import { ConnectingIndicator } from "./connecting-indicator";
-import { MachineGlyph } from "./machine-button";
 
 /** Markup with the apostrophe React escapes in text written back, so copy reads as typed. */
 function renderToStaticMarkup(element: Parameters<typeof render>[0]): string {
@@ -43,24 +42,4 @@ test("the offline bar draws the indicator only while it reconnects, beside its w
 	for (let phase of ["online", "resumed"] as const) {
 		expect(renderToStaticMarkup(createElement(ConnectionState, { phase }))).toBe("");
 	}
-});
-
-test("the machine button's badge draws the indicator only while its Planner starts", () => {
-	let machine = { service: false, connected: true, reauthorize: false };
-	let starting = renderToStaticMarkup(
-		createElement(MachineGlyph, { machine, planner: "starting" }),
-	);
-	expect(indicators(starting)).toBe(1);
-	expect(starting).toMatch(
-		/<span class="status-dot machine-glyph-dot" data-planner="starting"><span aria-hidden="true" class="connecting-indicator"/,
-	);
-	// The glyph as a whole stays decoration; the button's name says what is connecting.
-	expect(starting).toMatch(/^<span aria-hidden="true" class="machine-glyph"/);
-	for (let planner of ["failing", "away", "none", undefined] as const) {
-		let markup = renderToStaticMarkup(createElement(MachineGlyph, { machine, planner }));
-		expect(indicators(markup)).toBe(0);
-	}
-	// Away and a warning keep their plain dots.
-	expect(renderToStaticMarkup(createElement(MachineGlyph, { machine, planner: "away" })))
-		.toContain('<span class="status-dot machine-glyph-dot" data-planner="away"></span>');
 });

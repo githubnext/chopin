@@ -63,43 +63,9 @@ export function machineState(machine: Pick<OwnMachine, "connected" | "reauthoriz
 }
 
 /** The person's own machine the document's Planner runs on, starts on, or dropped from. */
-export function plannerHost(state: MachinePlacement | undefined): OwnMachine | undefined {
+function plannerHost(state: MachinePlacement | undefined): OwnMachine | undefined {
 	let id = state?.planner?.machine;
 	return id ? state?.machines.find(machine => machine.id === id) : undefined;
-}
-
-/** The name of the machine the document's Planner runs on: the person's own, someone else's, or the pool. */
-function hostName(state: MachinePlacement | undefined) {
-	if (state?.planner?.pool) return "the pool";
-	return plannerHost(state)?.label ?? state?.planner?.label;
-}
-
-/** The machine button's accessible name and tooltip: where the document's Planner runs. */
-export function machineButtonLabel(state: MachinePlacement | undefined): string {
-	let name = hostName(state);
-	if (name) return `Runs on ${name}`;
-	// Waiting in the line, its place is the Planner's status to say (`plannerStatus`).
-	return state?.planner?.state === "waiting" ? "Runs on: no machine yet" : "Runs on: no machine";
-}
-
-/**
- * Whether a document shows where its work runs, beside Build plan: once the person has added a
- * machine, connected or not, or the document's Planner runs or waits somewhere, as on someone
- * else's machine or the pool; before that the Machines page is the way to add one.
- */
-export function showsPlacement(
-	machines: readonly Pick<Machine, "id">[] | undefined,
-	state?: MachinePlacement,
-): boolean {
-	return !!machines?.length || !!state?.planner && state.planner.state !== "none";
-}
-
-/**
- * The name the Planner's status gives the machine it is starting on, or was running on when it
- * dropped: one of the person's own, as the list names it.
- */
-export function plannerRunsOn(state: MachinePlacement | undefined): string | undefined {
-	return plannerMachine(state)?.label;
 }
 
 /** The person's own machine the list says the Planner is starting on or dropped from. */
@@ -145,7 +111,7 @@ export function plannerMachineName(
 		if (own) return own.label;
 	}
 	if (!current) return null;
-	let name = plannerRunsOn(state);
+	let name = plannerMachine(state)?.label;
 	if (name === undefined) return undefined;
 	return (state.planner?.login ?? viewer).toLowerCase() === planner.login.toLowerCase()
 		? name
@@ -213,8 +179,7 @@ export type Placement = {
 /**
  * Where a document's work runs, read on open, on focus and every 15 seconds while visible, and
  * again as soon as the page's live machine list, asked every few seconds while the document is
- * open, sees one of the person's machines go offline, come back or need pairing again. One
- * instance serves every machine button of the document, so they always agree.
+ * open, sees one of the person's machines go offline, come back or need pairing again.
  */
 export function useMachinePlacement(room: string, enabled: boolean): Placement {
 	let [{ state, read }, setHeld] = useState<Held>({ read: 0 });
@@ -250,7 +215,7 @@ export function useMachinePlacement(room: string, enabled: boolean): Placement {
 			document.removeEventListener("visibilitychange", refresh);
 		};
 	}, [refresh]);
-	// A machine going offline or coming back changes what the buttons show.
+	// A machine going offline or coming back changes where the Planner can run.
 	useEffect(() => {
 		if (!enabled) return;
 		let seen = presence(liveMachines.snapshot().machines);

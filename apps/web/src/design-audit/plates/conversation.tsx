@@ -8,10 +8,9 @@ import { ConnectionBannerView } from "../../chat/connection-banner";
 import { connectionStep, INITIAL_MEMORY } from "../../chat/connection-phase";
 import { ErrorState } from "../../chat/error-state";
 import { failureView } from "../../chat/failure";
-import { plannerGlyph, plannerStatus, PRESENCE_WORDS } from "../../chat/planner-status";
+import { plannerStatus, PRESENCE_WORDS } from "../../chat/planner-status";
 import { ChopinMark } from "@chopin/editor";
 import { QuietNote } from "../../chat/quiet-note";
-import { MachineGlyph, PlannerNote } from "../../machine-button";
 import { machineFix } from "../../machine-fix";
 import { boundedChatError } from "../../chat/references";
 import { mentionCandidates } from "../../chat/mentions";
@@ -45,7 +44,6 @@ let CHAT_ENTRIES: Chat.Entry[] = [
 	},
 ];
 
-const STARTING: Session.PlannerAttachment = { state: "starting", login: "mona" };
 const FAILING: Session.PlannerAttachment = {
 	state: "starting",
 	login: "mona",
@@ -55,10 +53,6 @@ const FAILING: Session.PlannerAttachment = {
 		at: "2026-11-04T18:29:00.000Z",
 	},
 };
-
-function status(planner: Session.PlannerAttachment) {
-	return plannerStatus(planner, "Build box");
-}
 
 let MENTIONS = [
 	HANDLE,
@@ -283,24 +277,6 @@ function FailureSpecimen(
 	);
 }
 
-/**
- * The machine button's dot and the top of its menu, as the state of the document's machine changes
- * them: one sentence, or the fix-it steps where there is something to fix. Each dot comes from the
- * same `plannerGlyph` as the real button: a healthy machine leaves its own green, and no machine
- * connected has no dot at all, never that green.
- */
-let PRESENCE = [
-	{ label: "Connected: the machine's own dot", planner: undefined },
-	{ label: "Connecting to the machine", planner: status(STARTING) },
-	{ label: "Can't connect to the machine", planner: status(FAILING) },
-	{ label: "Machine offline", planner: status({ state: "disconnected", login: "mona" }) },
-	{
-		label: "Machine stepped away",
-		planner: status({ state: "held", login: "mona", until: "2026-11-04T18:31:00.000Z" }),
-	},
-	{ label: "No machine connected: no dot", planner: status({ state: "none" }) },
-] as const;
-
 export function ConversationPlate() {
 	return (
 		<AuditPlate
@@ -384,27 +360,6 @@ export function ConversationPlate() {
 					<StateLabel>Archived</StateLabel>
 					<ComposerSpecimen unavailable="archived" />
 				</div>
-			</div>
-			<div className="design-audit-planner-presence">
-				{PRESENCE.map(({ label, planner }) => (
-					<div key={label}>
-						<StateLabel>{label}</StateLabel>
-						<div className="design-audit-planner-glyph">
-							<MachineGlyph
-								machine={{ service: false, connected: true, reauthorize: false }}
-								planner={plannerGlyph(planner)}
-							/>
-							{planner && (
-								<PlannerNote
-									fix={planner.kind === "none"
-										? undefined
-										: machineFix(planner, { mine: true })}
-									status={planner}
-								/>
-							)}
-						</div>
-					</div>
-				))}
 			</div>
 			<div className="design-audit-planner-presence">
 				{(["active", "connecting", "failing", "away"] as const).map(presence => (

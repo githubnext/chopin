@@ -1,13 +1,6 @@
 import { expect, test } from "bun:test";
 
-import {
-	afterRead,
-	machineButtonLabel,
-	plannerLastSeen,
-	plannerMachineName,
-	presence,
-	showsPlacement,
-} from "./machine-placement";
+import { afterRead, plannerLastSeen, plannerMachineName, presence } from "./machine-placement";
 
 import type { MachinePlacement, OwnMachine } from "./machine-placement";
 import type { Machine } from "./machine-summary";
@@ -34,43 +27,6 @@ function machine(overrides: Partial<OwnMachine> = {}): OwnMachine {
 function placement(overrides: Partial<MachinePlacement> = {}): MachinePlacement {
 	return { machines: [machine()], ...overrides };
 }
-
-test("the button names the machine the line placed the Planner on: the person's own, another's, the pool's", () => {
-	let own = placement({ planner: { state: "starting", login: null, machine: "M_box" } });
-	expect(machineButtonLabel(own)).toBe("Runs on build-box");
-	let theirs = placement({
-		planner: { state: "starting", login: "rival", machine: null, label: "rack" },
-	});
-	expect(machineButtonLabel(theirs)).toBe("Runs on rack");
-	// Held by someone else on the pool, attached: still named.
-	let pooled = placement({
-		planner: { state: "held", login: "rival", machine: null, label: "Chopin pool", pool: true },
-	});
-	expect(machineButtonLabel(pooled)).toBe("Runs on the pool");
-	let waiting = placement({ planner: { state: "waiting", login: null, machine: null, place: 1 } });
-	expect(machineButtonLabel(waiting)).toBe("Runs on: no machine yet");
-	expect(machineButtonLabel(placement({ planner: { state: "none", login: null, machine: null } })))
-		.toBe("Runs on: no machine");
-	expect(machineButtonLabel(undefined)).toBe("Runs on: no machine");
-});
-
-test("where it runs shows once the person has a machine, or the Planner runs or waits somewhere", () => {
-	expect(showsPlacement(undefined)).toBe(false);
-	expect(showsPlacement([])).toBe(false);
-	expect(showsPlacement([{ id: "M_box" }])).toBe(true);
-	let none = placement({ machines: [], planner: { state: "none", login: null, machine: null } });
-	expect(showsPlacement([], none)).toBe(false);
-	let pool = placement({
-		machines: [],
-		planner: { state: "starting", login: null, machine: null, label: "pool-1", pool: true },
-	});
-	expect(showsPlacement([], pool)).toBe(true);
-	let waiting = placement({
-		machines: [],
-		planner: { state: "waiting", login: null, machine: null },
-	});
-	expect(showsPlacement([], waiting)).toBe(true);
-});
 
 test("names the person's own machine a Planner starts on from the socket's word at once, and from the list once it is current", () => {
 	let state = placement({

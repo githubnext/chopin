@@ -140,7 +140,7 @@ test.afterEach(async () => {
 	}
 });
 
-test("with no machine button, nothing of the document's remote Planner is drawn in Chat, a screen reader hears each state once, and nothing is said while it is attached", async ({ browser, page }) => {
+test("nothing of the document's remote Planner is drawn in Chat, a screen reader hears each state once, and nothing is said while it is attached", async ({ browser, page }) => {
 	test.setTimeout(120_000);
 	let database = await freshDatabase();
 	await migrate(database);
@@ -157,13 +157,12 @@ test("with no machine button, nothing of the document's remote Planner is drawn 
 	let status = strip(page);
 	let composer = page.locator(".chat-composer");
 	let surface = page.locator(".chat-composer .composer-surface");
-	// This person has no machine, so no button: the page's one live region says it, once, and
-	// nothing is drawn in Chat, above the composer or anywhere else.
+	// No machine is connected: the page's one live region says it, once, and nothing is drawn in
+	// Chat, above the composer or anywhere else.
 	await expect(announced(page)).toHaveText(NONE);
 	await expectSaidOnce(page, NONE);
 	await expect(status).toHaveCount(0);
 	await expect(allBanners(page)).toHaveCount(0);
-	await expect(page.getByRole("button", { name: /^Runs on/ })).toHaveCount(0);
 	await expect(chatPane(page)).not.toContainText(NONE);
 	let field = await surface.boundingBox();
 	await snap(composer, "planner-none-desktop");
@@ -640,8 +639,7 @@ test("a Planner whose connection drops is shown as disconnected for longer than 
 		let held = await link.resumption;
 		expect(held).toBeDefined();
 
-		// Disconnected, not stopped: the machine button, there now that the Planner has run somewhere,
-		// says so in its name, and the Decision is as it was.
+		// Disconnected, not stopped: the page says so, and the Decision is as it was.
 		let away = `@${HANDLE}'s machine is offline. Your work is kept.`;
 		await expectTold(page, away);
 		// The machine's state is not told in Chat.

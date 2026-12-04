@@ -8,8 +8,8 @@ export const PLANNER_HOW_TO_FIX =
 
 /**
  * What the document says about its remote Planner when it is not simply attached and healthy,
- * which says nothing at all. The machine button, its menu, chopin's presence and the page's live
- * region use the same words (see `connection-phase.ts`), and the fix-it steps start from them
+ * which says nothing at all. chopin's presence and the page's live region use the same words (see
+ * `connection-phase.ts`), and the fix-it steps start from them
  * (`machine-fix.ts`).
  *
  * Plain words, with none of Chopin's own terms (no Planner, attach, hold or Decisions, and no
@@ -135,30 +135,6 @@ export function plannerStatus(
 /** The status as one sentence a name, a tooltip, a strip or a screen reader can carry. */
 export function plannerSentence(status: PlannerStatus): string {
 	return status.kind === "cant-start" ? `${status.title}.` : status.text;
-}
-
-/**
- * What the machine button's status dot becomes: three dots while the Planner starts, a warning
- * where it cannot, and a muted grey while it is away. With no machine connected there is no dot
- * at all, the bare icon of a button that has no machine; the machine's own green is never lent to
- * it. Only a healthy Planner leaves the machine's own dot as it is.
- */
-export type PlannerGlyph = "starting" | "failing" | "away" | "none";
-
-export function plannerGlyph(status: PlannerStatus | undefined): PlannerGlyph | undefined {
-	if (!status) return undefined;
-	return status.kind === "starting"
-		? "starting"
-		: status.kind === "cant-start"
-		? "failing"
-		: status.kind === "none"
-		? "none"
-		: "away";
-}
-
-/** The machine button's accessible name and tooltip, with what is happening to its Planner. */
-export function plannerButtonLabel(label: string, status: PlannerStatus | undefined): string {
-	return status ? `${label}. ${plannerSentence(status)}` : label;
 }
 
 /**

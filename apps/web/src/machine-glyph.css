@@ -1,0 +1,23 @@
+/* A machine's icon, with its state as a dot on the icon's corner (`MachineGlyph`). */
+
+.machine-glyph {
+	position: relative;
+	display: inline-grid;
+	flex: none;
+	place-items: center;
+	color: var(--color-text-secondary);
+}
+
+/*
+ * The status dot as a badge on the icon's corner, ringed in the surface behind it, so a dot that is
+ * hollow can be filled with it.
+ */
+.machine-glyph-dot {
+	position: absolute;
+	right: calc(var(--spacing) * -1);
+	bottom: calc(var(--spacing) * -1);
+	box-sizing: content-box;
+	border-width: calc(var(--spacing) * 0.5);
+	border-style: solid;
+	border-color: var(--color-page);
+}

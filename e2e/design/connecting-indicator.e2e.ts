@@ -5,21 +5,15 @@ import type { Locator, Page } from "@playwright/test";
 
 /**
  * The one connecting indicator, as the conversation plate draws it with the production components:
- * the offline bar reconnecting the room, and the machine button's badge while its Planner starts.
- * Its geometry holds the place of what it replaced and never moves, its colours are Chopin's, and
- * reduced motion holds it still as an ellipsis.
+ * the offline bar reconnecting the room. Its geometry holds the place of what it replaced and never
+ * moves, its colours are Chopin's, and reduced motion holds it still as an ellipsis.
  */
 const banner = (page: Page) =>
 	plate(page, "chat").locator('[data-connection-banner][data-phase="reconnecting"]');
-const badge = (page: Page) =>
-	plate(page, "chat").locator('.machine-glyph-dot[data-planner="starting"]');
 const dots = (within: Locator) => within.locator("[data-connecting]");
 
 function indicators(page: Page): [string, Locator][] {
-	return [
-		["reconnecting bar", dots(banner(page))],
-		["machine button badge", dots(badge(page))],
-	];
+	return [["reconnecting bar", dots(banner(page))]];
 }
 
 type Box = { x: number; y: number; width: number; height: number };
@@ -83,46 +77,8 @@ test("the bar's dots take the 16px box and place of the icon the offline bar has
 	}
 });
 
-test("the machine button's badge is a capsule as tall as the machine's dot, at its corner, holding the three dots", async ({ page }) => {
-	let presence = plate(page, "chat").locator(".design-audit-planner-presence");
-	let healthy = presence.locator('.machine-glyph-dot[data-state="connected"]').first();
-	let healthyGlyph = await box(healthy.locator("xpath=.."));
-	let dot = await box(healthy);
-	let capsule = badge(page);
-	let glyph = await box(capsule.locator("xpath=.."));
-	let drawn = await box(capsule);
-	// 14 by 8, with the 2px ring of the surface around it, as the machine's 8px dot has.
-	expect(drawn.width).toBeCloseTo(18, 2);
-	expect(drawn.height).toBeCloseTo(dot.height, 2);
-	expect(drawn.y + drawn.height - (glyph.y + glyph.height))
-		.toBeCloseTo(dot.y + dot.height - (healthyGlyph.y + healthyGlyph.height), 2);
-	expect(drawn.x + drawn.width - (glyph.x + glyph.width))
-		.toBeCloseTo(dot.x + dot.width - (healthyGlyph.x + healthyGlyph.width) + 2, 2);
-	let border = await capsule.evaluate(node => getComputedStyle(node).borderTopWidth);
-	expect(border).toBe("2px");
-	expect(await capsule.evaluate(node => Number.parseFloat(getComputedStyle(node).borderRadius)))
-		.toBeGreaterThan(1000);
-	// The dots, of 3px, 1.5px apart, sit centred in its 14 by 8 inside the ring.
-	let inside = await box(dots(capsule));
-	expect(inside.width).toBeCloseTo(14, 2);
-	expect(inside.height).toBeCloseTo(8, 2);
-	let lefts: number[] = [];
-	let circles = dots(capsule).locator(".connecting-dot");
-	await expect(circles).toHaveCount(3);
-	for (let [index, circle] of (await circles.evaluateAll(placed)).entries()) {
-		expect(circle.width, `dot ${index}`).toBeCloseTo(3, 1);
-		expect(circle.height, `dot ${index}`).toBeCloseTo(3, 1);
-		expect(circle.y + circle.height / 2, `dot ${index} middle`)
-			.toBeCloseTo(drawn.y + drawn.height / 2, 1);
-		lefts.push(circle.x);
-	}
-	expect(lefts[1]! - lefts[0]!).toBeCloseTo(4.5, 1);
-	expect(lefts[2]! - lefts[1]!).toBeCloseTo(4.5, 1);
-	expect(lefts[0]! - inside.x).toBeCloseTo(inside.x + inside.width - (lefts[2]! + 3), 1);
-});
-
 for (let mode of ["light", "dark"] as const) {
-	test(`the dots are Chopin's petrol on the surface's own colour, in ${mode}`, async ({ page }) => {
+	test(`the dots are Chopin's petrol, in ${mode}`, async ({ page }) => {
 		await drawTheme(page, mode);
 		let brand = await resolve(page, "var(--color-brand)");
 		for (let [label, indicator] of indicators(page)) {
@@ -132,10 +88,6 @@ for (let mode of ["light", "dark"] as const) {
 			expect(fills, label).toHaveLength(3);
 			for (let fill of fills) expect(await resolve(page, fill), label).toBe(brand);
 		}
-		let ring = await badge(page).evaluate(node => getComputedStyle(node).backgroundColor);
-		expect(await resolve(page, ring)).toBe(await resolve(page, "var(--color-page)"));
-		expect(await badge(page).evaluate(node => getComputedStyle(node).borderTopColor))
-			.toBe(ring);
 	});
 }
 
@@ -194,12 +146,11 @@ test.describe("with motion allowed", () => {
 				changes: ["opacity"],
 			}]));
 		}
-		// Every frame of a whole wave lays the banners, their words and the badge out where the first did.
+		// Every frame of a whole wave lays the banners and their words out where the first did.
 		let watched = [
 			banner(page),
 			banner(page).locator(".offline-bar-text"),
 			dots(banner(page)),
-			badge(page),
 		];
 		let handles = await Promise.all(watched.map(target => target.elementHandle()));
 		let frames = await page.evaluate(async elements => {
