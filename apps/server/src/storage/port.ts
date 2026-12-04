@@ -262,7 +262,8 @@ export interface MachineStore {
 	 */
 	drain(id: string, at?: Date): Promise<boolean>;
 	/**
-	 * Lease a live, unleased, unspent pool machine as `runner`'s, from `now`, written under `lease`:
+	 * Lease a live, unleased, unspent pool machine that isn't draining as `runner`'s, from `now`,
+	 * written under `lease`:
 	 * true only for the call that leased it. False for anything else, and while another machine is
 	 * a live (unspent) runner of the same key: a key has one live runner at a time.
 	 */

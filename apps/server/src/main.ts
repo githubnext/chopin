@@ -2921,6 +2921,9 @@ function listen(): Server<SocketData> {
 					openAgentSocket(ws, hostedAuth, {
 						attachments: plannerAttachments,
 						unavailable: channelId => deletingChannels.has(channelId),
+						// On a pool runner that closes, its Planner takes no new turn, whoever asks.
+						turnHeld: channelId =>
+							experiments?.runnerTurnHeldNow(channelId) ? RUNNER_MOVING : undefined,
 						pingEveryMs: config.agentConnectionPingMs,
 						pongTimeoutMs: config.agentConnectionTimeoutMs,
 						maxSilenceMs: config.agentConnectionMaxSilenceMs,

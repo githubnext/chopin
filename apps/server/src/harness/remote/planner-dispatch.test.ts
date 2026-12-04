@@ -75,6 +75,9 @@ afterEach(async () => {
  * A HARNESS=remote server whose accounts pair machines that connect checkouts of octo-org/score,
  * choose them for the linked document, and run its Planner on them over the agent connection.
  */
+/** What a turn on a closing runner is refused with, in these tests. */
+const RUNNER_HELD = "This document's runner closes; its next turn starts on a fresh one.";
+
 async function dispatchServer(
 	/**
 	 * `planners: false` is a server that runs no Planner on machines, as with AGENT=off; `ai` one that
@@ -148,7 +151,11 @@ async function dispatchServer(
 			graceMs,
 			undefined,
 			planners,
-			sharedSetup === false ? { sharedSetup } : {},
+			{
+				...sharedSetup === false ? { sharedSetup } : {},
+				// As main.ts wires it: a Planner on a pool runner that closes takes no new turn.
+				turnHeld: channelId => runtime?.runnerTurnHeldNow(channelId) ? RUNNER_HELD : undefined,
+			},
 		);
 		cleanups.push(server.stop);
 		router = new Router();
@@ -2349,7 +2356,7 @@ describe("the pool", () => {
 
 	it("releases a runner whose Planner is idle with its turn saved only once its copy there has ended, and only then leases its document another", async () => {
 		let reachable = false;
-		let { machine, visit, channel, url, skew, server, runtime } = await dispatchServer({
+		let { machine, visit, channel, url, skew, server, runtime, notices } = await dispatchServer({
 			app: teamApp().app,
 			operators: ["member"],
 			repositoryStores: {
@@ -2379,8 +2386,16 @@ describe("the pool", () => {
 		expect(await other.poll([], 50)).toEqual({ waiting: true });
 		// Once it can be, the runner is spent and its connector hears the Planner left. Open as the
 		// document is, its Planner waits for no runner until its next turn, which leases the other.
+		// Past an idle Planner's room wait, the stop that failed is still a stop, never finished as a
+		// yield: nothing is said of what was dropped, and the runner is spent once it ends.
+		skew.ms += POOL_PLANNER_YIELD_MS;
+		await pool.poll([channel.id], 50);
+		expect(notices).toEqual([]);
+		expect((await runtime.leasedRunner(pool.id))?.document).toBe(channel.id);
 		reachable = true;
 		expect(await pool.poll([channel.id], 300)).toMatchObject({ yielded: [channel.id] });
+		expect(notices).toEqual([]);
+		expect(await runtime.leasedRunner(pool.id)).toBeUndefined();
 		await visit();
 		expect(await other.poll([], 50)).toEqual({ waiting: true });
 		await runtime.plannerUsed(channel.id, false, "U_member", true);
@@ -2592,9 +2607,10 @@ describe("the pool", () => {
 			expect(await pool.poll([channel.id], 300), how).toEqual({ waiting: true });
 			expect((await runtime.plannerStarting(notes.id))?.waiting, how).toBe(1);
 			if (how === "unsaid") continue;
-			// One whose client said it isn't saved stays however long it is idle.
+			// One whose client said it isn't saved keeps its runner, which is its document's alone, until
+			// 4 hours idle: then the runner is released, and what it hadn't saved is dropped.
 			skew.ms += NONPORTABLE_YIELD_MS;
-			expect(await pool.poll([channel.id], 300), how).toEqual({ waiting: true });
+			expect(await pool.poll([channel.id], 300), how).toMatchObject({ yielded: [channel.id] });
 		}
 	});
 
@@ -2611,8 +2627,25 @@ describe("the pool", () => {
 		open.add(channel.id);
 		await visit();
 		expect(await pool.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
-		// Its client offers nothing that says whether its turns are saved.
-		await (await pool.backend(undefined, channel.id)).next("attached");
+		// Its client offers nothing that says whether its turns are saved, and it runs one: a Planner
+		// that has run none has nothing to save.
+		let link = await pool.backend(undefined, channel.id);
+		await link.next("attached");
+		await pool.poll([channel.id], 50);
+		let started = link.next("start").then(start => {
+			link.send({ type: "started", session: start.session });
+		});
+		let session = await dispatch.server.links.at(-1)!.startSession("planner-session", {
+			channelId: channel.id,
+			isolated: false,
+		});
+		cleanups.push(() => session.doDestroy?.());
+		await started;
+		let turn = session.doPromptTurn({ prompt: "outline", skills: [], tools: [], emit: () => {} });
+		await pool.poll([channel.id], 50);
+		let { turn: id } = await link.next("turn");
+		link.send({ type: "turn-end", session: "planner-session", turn: id, status: "finished" });
+		await turn;
 		await pool.poll([channel.id], 50);
 		// Just short of 4 hours idle: it keeps its runner.
 		skew.ms += NONPORTABLE_YIELD_MS - 60_000;
@@ -2687,9 +2720,12 @@ describe("the pool", () => {
 		expect(await leased.json()).toEqual({ error: "machine-leased" });
 		expect((await manage(second, "drain")).status).toBe(204);
 		expect((await manage(second, "retire")).status).toBe(204);
-		// Its Planner never attached, and nothing else of its document came: released after 10 minutes,
-		// the runner is spent, then drained and retired.
+		// Its Planner attaches and runs no turn, and nothing else of its document comes: released after
+		// 10 minutes, the runner is spent, then drained and retired.
+		await (await first.backend(undefined, channel.id)).next("attached");
+		await first.poll([channel.id], 50);
 		skew.ms += POOL_RUNNER_RELEASE_MS + 1_000;
+		await first.poll([channel.id], 300);
 		await first.poll([], 50);
 		expect((await manage(first, "drain")).status).toBe(204);
 		expect((await manage(first, "retire")).status).toBe(204);
@@ -2897,6 +2933,157 @@ describe("the pool", () => {
 		let fresh = await machine("operator", "U_operator", "pool-fresh", spare);
 		expect(await fresh.poll([])).toEqual({ kind: "planners", planners: [{ id: rivals.id, url }] });
 		expect([await place(first.id), await place(second.id)]).toEqual([1, 2]);
+	});
+
+	it("a closing runner's attached Planner starts no turn on its link, whoever asks (C1)", async () => {
+		let { first, visit, channel, url, storage, server, runtime } = await pooled();
+		await visit();
+		expect(await first.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
+		// Its last turn isn't saved, so it doesn't stop at once when its document's needs change.
+		let link = await ranOneTurn(server, first, channel.id, false);
+		await storage.channels.setNeeds({ id: channel.id, needs: ["tool:verus"] });
+		await first.poll([channel.id], 50);
+		expect(runtime.runnerState(first.id)).toMatchObject({ vm: "closing", planner: "idle" });
+		// A turn started on its link itself, as any caller would, is refused there.
+		let started = link.next("start").then(start => {
+			link.send({ type: "started", session: start.session });
+		});
+		let session = await server.links.at(-1)!.startSession("held-session", {
+			channelId: channel.id,
+			isolated: false,
+		});
+		cleanups.push(() => session.doDestroy?.());
+		await started;
+		await expect(
+			Promise.resolve(
+				session.doPromptTurn({ prompt: "go on", skills: [], tools: [], emit: () => {} }),
+			),
+		).rejects.toThrow(RUNNER_HELD);
+	});
+
+	it("keeps a lost runner its document's until its Planner's copy there has ended, and only then leases another (C3)", async () => {
+		let reachable = false;
+		let { machine, visit, channel, url, runtime } = await dispatchServer({
+			app: teamApp().app,
+			operators: ["member"],
+			repositoryStores: {
+				withdrawn: async () => {
+					if (!reachable) throw new Error("the database server is out of reach");
+				},
+				endSlot: async () => {},
+			},
+		});
+		let spare = {
+			bare: true,
+			pool: true,
+			headers: { [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8" },
+		} as const;
+		let first = await machine("operator", "U_operator", "pool-1", spare);
+		await visit();
+		expect(await first.poll([])).toEqual({ kind: "planners", planners: [{ id: channel.id, url }] });
+		await first.credential();
+		let second = await machine("operator", "U_operator", "pool-2", spare);
+		await first.disconnect();
+		for (let tries = 0; tries < 50 && !runtime.runnerState(first.id).gone; tries++) {
+			await Bun.sleep(10);
+		}
+		// Lost, but its Planner's copy can't be ended: still its document's, so nothing else is leased.
+		expect(runtime.runnerState(first.id)).toMatchObject({ gone: "lost", vm: "closing" });
+		await visit();
+		expect(await second.poll([], 50)).toEqual({ waiting: true });
+		expect(await runtime.leasedRunner(second.id)).toBeUndefined();
+		// Once it ends, the runner is spent, and the Planner leases the other.
+		reachable = true;
+		expect(await second.poll([], 300)).toEqual({
+			kind: "planners",
+			planners: [{ id: channel.id, url }],
+		});
+		expect(runtime.runnerState(first.id).vm).toBe("spent");
+	});
+
+	it("wakes the machines and says so when a released document's Planner is asked for again (H5)", async () => {
+		let { first, visit, channel, server, runtime, skew, announced } = await pooled();
+		await visit();
+		await first.poll([]);
+		await ranOneTurn(server, first, channel.id, true);
+		await first.poll([channel.id], 50);
+		skew.ms += POOL_RUNNER_RELEASE_MS + 1_000;
+		expect(await first.poll([channel.id], 300)).toMatchObject({ yielded: [channel.id] });
+		await visit();
+		announced.length = 0;
+		// Open all along, it was in use: a turn asked of it now still wakes and says so.
+		await runtime.plannerUsed(channel.id, false, "U_member", true);
+		expect(announced).toContain(channel.id);
+	});
+
+	it("after a restart, leases no runner to a document whose Planner a person's machine held before it, until that copy is settled (H6)", async () => {
+		let dispatch = await dispatchServer({ app: teamApp().app, operators: ["member"] });
+		let { machine, visit, channel, url, restart, builds, runtime } = dispatch;
+		let laptop = await machine("member", "U_member", "laptop");
+		await visit();
+		expect(await laptop.poll([])).toEqual({
+			kind: "planners",
+			planners: [{ id: channel.id, url }],
+		});
+		await laptop.credential();
+		await restart();
+		// After the restart, before the laptop comes back: a build of the document waits, and a spare
+		// polls first.
+		let spare = await dispatch.machine("operator", "U_operator", "pool-1", {
+			bare: true,
+			pool: true,
+			headers: { [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8" },
+		});
+		let build = {
+			id: crypto.randomUUID(),
+			user: "U_member",
+			repositoryId: channel.repositoryId,
+			createdAt: new Date().toISOString(),
+		};
+		builds.set(build.id, { state: "queued", connectionId: POOL_CHOICE });
+		await dispatch.runtime.pool.waiting(build as never, channel.id);
+		await visit();
+		expect(await spare.poll([], 50)).toEqual({ waiting: true });
+		expect(await dispatch.runtime.leasedRunner(spare.id)).toBeUndefined();
+		void runtime;
+	});
+
+	it("counts in the demand a document per spare it will lease, and a VM that reports no size under none (M7)", async () => {
+		let dispatch = await dispatchServer({ app: teamApp().app, operators: ["member"] });
+		let { machine, channel, storage, runtime, open, send } = dispatch;
+		await machine("operator", "U_operator", "pool-1", {
+			bare: true,
+			pool: true,
+			headers: { [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64,size:8" },
+		});
+		await machine("operator", "U_operator", "pool-sizeless", {
+			bare: true,
+			pool: true,
+			headers: { [CONNECTOR_CAPABILITIES_HEADER]: "os:linux,arch:x64" },
+		});
+		let other = await storage.channels.create({
+			id: crypto.randomUUID(),
+			repositoryId: channel.repositoryId,
+			repositoryOwner: channel.repositoryOwner,
+			repositoryName: channel.repositoryName,
+			title: "Other",
+			createdBy: "U_member",
+			now: new Date(),
+		});
+		for (let id of [channel.id, other.id]) {
+			open.add(id);
+			await runtime.plannerUsed(id, false, "U_member");
+			await runtime.plannerStarting(id);
+		}
+		let demand = await (await send("/api/pool/demand", { login: "member" })).json();
+		// Two documents wait, and one spare will take the first: one is left for the scaler.
+		expect(demand.unplaceable).toEqual([
+			expect.objectContaining({ needs: ["os:linux", "size:8"], count: 1 }),
+		]);
+		expect(demand.counts).toEqual(expect.arrayContaining([
+			expect.objectContaining({ os: "linux", spares: 1, waiting: 2 }),
+			expect.objectContaining({ os: "none", spares: 1 }),
+		]));
 	});
 
 	it("tells a document whose runner was lost that it waits for another", async () => {

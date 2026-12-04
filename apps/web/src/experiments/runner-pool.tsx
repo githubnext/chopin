@@ -102,10 +102,17 @@ function RunnerCard(
 export function RunnerPool({ pool, onSaved }: { pool: PoolGroup; onSaved: () => void }) {
 	let headingId = useId();
 	let [os, setOs] = useState<RunnerOs>("linux");
-	let [chosen, setChosen] = useState<Partial<Record<RunnerOs, number>>>({});
+	// Each size moved here, with the size it was moved from: it stays shown, saving included, until
+	// the page reads a size other than that one back, the saved one or another operator's, so the
+	// slider never jumps back first.
+	let [chosen, setChosen] = useState<Partial<Record<RunnerOs, { from: number; to: number }>>>({});
 	let [busy, setBusy] = useState(false);
 	let [failed, setFailed] = useState<string>();
-	let shown = { ...pool.sizes, ...chosen };
+	let sized = (os: RunnerOs) => {
+		let moved = chosen[os];
+		return moved && moved.from === pool.sizes[os] ? moved.to : pool.sizes[os];
+	};
+	let shown = { linux: sized("linux"), windows: sized("windows") };
 	let changed = (["linux", "windows"] as const).filter(value => shown[value] !== pool.sizes[value]);
 	let save = async () => {
 		if (busy || !changed.length) return;
@@ -113,7 +120,6 @@ export function RunnerPool({ pool, onSaved }: { pool: PoolGroup; onSaved: () => 
 		setFailed(undefined);
 		try {
 			await saveSizes(Object.fromEntries(changed.map(value => [value, shown[value]])));
-			setChosen({});
 			onSaved();
 		} catch (error) {
 			setFailed(
@@ -157,7 +163,8 @@ export function RunnerPool({ pool, onSaved }: { pool: PoolGroup; onSaved: () => 
 				count={pool.counts.find(value => value.os === os)}
 				disabled={busy}
 				key={os}
-				onChange={cores => setChosen(current => ({ ...current, [os]: cores }))}
+				onChange={cores =>
+					setChosen(current => ({ ...current, [os]: { from: pool.sizes[os], to: cores } }))}
 				operator={!!pool.operator}
 				os={os}
 			/>
