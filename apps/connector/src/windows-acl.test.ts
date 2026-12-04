@@ -18,6 +18,7 @@ import {
 	currentUserSid,
 	folderId,
 	makePrivateFolder,
+	makeStateFolder,
 	protectStateFolder,
 	stateEntry,
 	stateVerdicts,
@@ -295,7 +296,7 @@ test.skipIf(!windows)(
 		expect(access(tools)).toMatch(/Authenticated Users:\(I\)\(M\)/);
 		let state = join(tools, "chopin", "state");
 		await expect(secureState(state)).rejects.toThrow(
-			`Other Windows accounts may rename or replace ${tools}, which ${state} is in`,
+			`Other Windows accounts may rename or replace what chopin would make in ${tools}`,
 		);
 		expect(readdirSync(tools)).toEqual([]);
 		expect(() => checkStatePath(join(tools, "state"))).toThrow("may rename or replace");
@@ -361,6 +362,34 @@ test.skipIf(!windows || !administrator())(
 		} finally {
 			stateVerdicts.forget(state);
 		}
+	},
+);
+
+test.skipIf(!windows)(
+	"a state folder chopin makes is private from the call that makes it, so one new at C:\\'s top is chopin's, never moved aside",
+	async () => {
+		let made1 = join("C:\\", `chopin-made-${process.pid}`);
+		made.push(made1);
+		makeStateFolder(made1);
+		let said = access(made1);
+		expect(said).not.toContain("(I)");
+		expect(said).not.toMatch(/Authenticated Users|BUILTIN\\Users|Everyone/);
+		let fresh = join("C:\\", `chopin-fresh-${process.pid}`);
+		made.push(fresh);
+		await secureState(fresh);
+		expect(access(fresh)).not.toMatch(/Authenticated Users|BUILTIN\\Users|Everyone/);
+		expect(stateVerdicts.recall(fresh)).toEqual({ reach: "none" });
+		expect(readdirSync(fresh)).toEqual([]);
+	},
+);
+
+test.skipIf(!windows)(
+	"a state folder chopin would have to make folders for where every account may change them is refused before any is made",
+	async () => {
+		let top = join("C:\\", `chopin-new-${process.pid}`);
+		made.push(top);
+		await expect(secureState(join(top, "a", "b"))).rejects.toThrow("may rename or replace");
+		expect(folderId(top)).toBeUndefined();
 	},
 );
 

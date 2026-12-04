@@ -85,8 +85,19 @@ export class MachinePlanners {
 
 	constructor(auth: MachinePlannerAuth) {
 		this.#auth = auth;
-		auth.machines.onEnded(machineId => void this.#ended(machineId));
-		auth.machines.onReplaced(machine => void this.#replaced(machine));
+		auth.machines.issuer({
+			name: "Planner credentials and logins",
+			ended: machineId =>
+				this.#withdraw(
+					machineId,
+					() => this.#auth.storage.plannerCredentials.deleteForMachine(machineId),
+				),
+			replaced: machine =>
+				this.#withdraw(
+					machine.id,
+					() => this.#auth.storage.plannerCredentials.deleteReplaced(machine.id, machine.tokenHash),
+				),
+		});
 	}
 
 	#now(): number {
@@ -338,42 +349,26 @@ export class MachinePlanners {
 		return id;
 	}
 
-	/** A revoked or unauthorized machine's credentials and every login it holds end now. */
-	async #ended(machineId: string): Promise<void> {
+	/**
+	 * A machine ended (revoked, or to be authorized again), or its token was replaced: the
+	 * credentials it was handed go (`withdraw`: all of them, or those its replaced token was), and
+	 * every login its links attach through ends, closing them, those still being made included; a
+	 * link of a credential it is handed later attaches again.
+	 */
+	async #withdraw(machineId: string, withdraw: () => Promise<unknown>): Promise<void> {
 		let current = [...this.#logins].filter(([key]) =>
 			key === machineId || key.startsWith(`${machineId}\u0000`)
 		);
 		for (let [key] of current) this.#logins.delete(key);
 		try {
-			await this.#auth.storage.plannerCredentials.deleteForMachine(machineId);
+			await withdraw();
 		} catch (error) {
-			console.error("[agent] withdrawing an ended machine's Planner credentials failed:", error);
+			console.error("[agent] withdrawing a machine's Planner credentials failed:", error);
 		}
 		await Promise.all(current.map(([, login]) => login.catch(() => undefined)));
 		let delegated = this.#delegated.get(machineId) ?? new Set<string>();
 		this.#delegated.delete(machineId);
 		await Promise.all([...delegated].map(id => this.#end(machineId, id)));
-	}
-
-	/**
-	 * A machine's token was replaced: the credentials its replaced token was handed go, and the
-	 * logins its links attach through end, closing them; a link of its new token attaches again.
-	 */
-	async #replaced(machine: StoredMachine): Promise<void> {
-		let current = [...this.#logins].filter(([key]) =>
-			key === machine.id || key.startsWith(`${machine.id}\u0000`)
-		);
-		for (let [key] of current) this.#logins.delete(key);
-		try {
-			await this.#auth.storage.plannerCredentials.deleteReplaced(machine.id, machine.tokenHash);
-		} catch (error) {
-			console.error(
-				"[agent] withdrawing a replaced machine token's Planner credentials failed:",
-				error,
-			);
-		}
-		let ids = await Promise.all(current.map(([, login]) => login.catch(() => undefined)));
-		await Promise.all(ids.map(id => id && this.#end(machine.id, id)));
 	}
 
 	async #end(machineId: string, id: string): Promise<void> {

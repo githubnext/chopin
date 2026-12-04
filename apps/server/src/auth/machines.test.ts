@@ -471,3 +471,25 @@ test("a machine revoked while a token is issued to it is refused as revoked", as
 	expect(await machines.revoke(paired.machine.id, "alice")).toBe(true);
 	expect(await failure(machines.issueToken(machine))).toBe("machine-revoked");
 });
+
+test("every issuer hears both a machine's end and its token's replacement", async () => {
+	let { machines, paired, advance } = await setup();
+	let heard: string[] = [];
+	for (let name of ["first", "second"]) {
+		machines.issuer({
+			name,
+			ended: machineId => void heard.push(`${name} ended ${machineId === paired.machine.id}`),
+			replaced: machine => void heard.push(`${name} replaced ${machine.id === paired.machine.id}`),
+		});
+	}
+	expect(machines.issuers()).toEqual(["first", "second"]);
+	advance(30_000);
+	let token = await issued(machines, paired.token);
+	let machine = await machines.authenticate(token);
+	expect(heard).toEqual(["first replaced true", "second replaced true"]);
+	expect(machine.tokenHash).toEqual(
+		new Uint8Array(new Bun.CryptoHasher("sha256").update(token).digest()),
+	);
+	await machines.revoke(paired.machine.id, "alice");
+	expect(heard.slice(2)).toEqual(["first ended true", "second ended true"]);
+});

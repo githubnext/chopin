@@ -2614,10 +2614,18 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			);
 			return opened;
 		});
+		// Its token replaced while it opened, the connection ends: its token's issuers can't have
+		// heard of it.
+		if (
+			!sameToken(await machineRefusal(() => auth.machines.current(machine.id)), machine.tokenHash)
+		) {
+			connections.revoke(connection.id);
+			fail("machine-revoked");
+		}
 		await auth.machines.seen(machine);
 		// A pool machine has no database of its own to note the setup of.
 		if (machine.owner.kind !== "pool") {
-			await options.machineStores?.report(machine.id, about.storeProblem).catch(
+			await options.machineStores?.report(machine.id, about.storeProblem, machine.tokenHash).catch(
 				(error: unknown) => {
 					console.error(
 						`chopin: could not note the database setup of machine ${machine.id} -`,
@@ -2747,7 +2755,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 		await auth.machines.seen(machine);
 		let url = new URL(await documentUrl(channel, auth.storage.channels), auth.config.origin).href;
-		let issued = await planners.issue(machine, channel.id, guest);
+		let issued = await machineRefusal(() => planners.issue(machine, channel.id, guest));
 		let reset = await auth.storage.channels.plannerReset(channel.id);
 		// Each launch of a backend asks for one, from every release. One asked while nothing attached
 		// is a launch Chopin can count whatever the connector can say of it; one asked while the
@@ -2828,6 +2836,9 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 				at: z.number().int().positive(),
 			}).strict().optional(),
 		}).strict().parse(await body(request));
+		let stillHolds = async () =>
+			sameToken(await machineRefusal(() => auth.machines.current(machine.id)), machine.tokenHash);
+		if (!await stillHolds()) fail("machine-revoked");
 		let told = dispatched.get(machine.id);
 		// The connector names the document by id once Chopin issued it a credential; an address
 		// is read with the machine's own token, as that credential is.
@@ -2839,6 +2850,8 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 			if (located && located !== "forbidden") documentId = located.channel.id;
 		}
 		if (!documentId || !told?.has(documentId)) return json({ recorded: false });
+		// Recorded only while the token it was said with is still the machine's, read right before.
+		if (!await stillHolds()) fail("machine-revoked");
 		if (!failure) forgetStartFailure(documentId, machine.id);
 		else {
 			let now = auth.clock().getTime();
@@ -2874,38 +2887,47 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		? issuedTokens({
 			revoke: token => options.app!.revoke(token),
 			live: async (run, document) => !!await launchRun(run, document),
-			machineLive: machineId =>
-				auth.machines.current(machineId).then(() => true, (error: unknown) => {
-					if (error instanceof MachineError) return false;
-					throw error;
-				}),
+			machineLive: (machineId, tokenHash) =>
+				auth.machines.current(machineId).then(
+					machine => sameToken(machine, tokenHash),
+					(error: unknown) => {
+						if (error instanceof MachineError) return false;
+						throw error;
+					},
+				),
 		})
 		: undefined;
-	// What a machine's replaced token opened here ends now; elsewhere, as it is next used. Its
-	// database password, kept beside the token, may have been read with it: it is replaced too, and
-	// the machine's next ask for its login gets the new one.
-	auth.machines.onReplaced(machine => {
-		for (let connection of connections.machine(machine.id)) {
-			if (!sameToken(machine, connection.tokenHash)) connections.revoke(connection.id);
-		}
-		let stores = options.machineStores;
-		if (!stores || machine.owner.kind !== "user") return;
-		void (async () => {
-			if (await auth.storage.machineDatabases.get(machine.id)) await stores.rotate(machine);
-		})().catch((error: unknown) =>
-			console.error(
-				`chopin: could not replace the database password of machine ${machine.id} -`,
-				error instanceof Error ? error.message : "unknown error",
-			)
-		);
+	// What this process handed out under a machine's token ends with the machine, and with its token
+	// when that is replaced (`MachineIssuer`); elsewhere, as it is next used.
+	auth.machines.issuer({
+		name: "connections",
+		replaced: machine => {
+			for (let connection of connections.machine(machine.id)) {
+				if (!sameToken(machine, connection.tokenHash)) connections.revoke(connection.id);
+			}
+		},
+		// Every way of ending a machine disconnects its connections itself (`disconnectMachine`),
+		// interrupting what they run, which this would leave undone.
+		ended: () => {},
 	});
-	// However a machine ends (its owner or the machine itself disconnects it, Chopin revokes it as
-	// its owner is no longer admitted, or its authorization is gone), its tokens are revoked at once
-	// and every build of it ends, as one whose connection a blip had already ended would not. A pool
-	// machine's builds are the pool's: `disconnectMachine`, which every way of ending one calls next,
-	// hands them back to its line, or ends them as lost, first.
+	auth.machines.issuer({
+		name: "GitHub App tokens",
+		replaced: machine => appTokens?.tokenReplaced(machine),
+		ended: machineId => appTokens?.machineRevoked(machineId),
+	});
+	// Its database password, kept beside the token, may have been read with it: it is replaced
+	// too, and the machine's next ask for its login gets the new one. A machine revoked has its
+	// login turned off as it is (`Options.revoked`); one to be authorized again keeps it.
+	auth.machines.issuer({
+		name: "machine database login",
+		replaced: async machine => {
+			let stores = options.machineStores;
+			if (!stores || machine.owner.kind !== "user") return;
+			if (await auth.storage.machineDatabases.get(machine.id)) await stores.rotate(machine);
+		},
+		ended: () => {},
+	});
 	auth.machines.onEnded(machineId => {
-		appTokens?.machineRevoked(machineId);
 		void (async () => {
 			// A pool machine's launches go back in the line once their copy there ends
 			// (`disconnectMachine`); someone's machine hands back what the line gave it that it hadn't
@@ -3461,7 +3483,7 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		if (problem !== undefined) {
 			let reported = plainText(problem).slice(0, MACHINE_STORE_REASON_LIMIT);
 			if (!reported) fail("invalid-request");
-			await stores.report(machine.id, reported);
+			await stores.report(machine.id, reported, machine.tokenHash);
 			return json({ reported: true });
 		}
 		microvmsOnly(request, auth.config.origin, recommended);
@@ -3614,13 +3636,20 @@ export function registerExperimentRoutes(router: Router, auth: HostedAuth, optio
 		}
 		let launch = await repositoryLaunch(stores, machine, asked);
 		await auth.machines.seen(machine);
-		return machineStoreAnswer(async () =>
-			json(
-				"login" in asked && asked.login && launch.slot.kind === "planner"
-					? await stores.bind(asked.login, { ...launch, slot: launch.slot })
-					: await stores.open(launch),
-			)
-		);
+		return machineStoreAnswer(async () => {
+			let opened = "login" in asked && asked.login && launch.slot.kind === "planner"
+				? await stores.bind(asked.login, { ...launch, slot: launch.slot })
+				: await stores.open(launch);
+			// Its machine's token replaced while it was made, the login ends, as that token's
+			// issuers ended the others (`launchIssuers`).
+			if (
+				!sameToken(await machineRefusal(() => auth.machines.current(machine.id)), machine.tokenHash)
+			) {
+				await stores.end(machine.id, opened.login);
+				fail("machine-revoked");
+			}
+			return json(opened);
+		});
 	});
 	/** A launch's machine ends its repository login as the launch ends. */
 	route("POST", "/api/connector/repository-store/end", async request => {

@@ -1,4 +1,5 @@
 import { registerImplementationRoutes } from "./tasks/routes";
+import { launchIssuers, registerIssuers } from "./machine-issuers";
 import { draftInstruction, draftRefusal } from "./tasks/draft";
 import { planningReadiness } from "./tasks/plan-graphs";
 import { READINESS_INSTRUCTION } from "./tasks/readiness-instruction";
@@ -4866,21 +4867,7 @@ plannerAi = {
 	},
 	person: userId => connectedAi.personId(userId),
 };
-// A machine's token replaced: the launches its replaced token was handed end now.
-hostedAuth.machines.onReplaced(machine => {
-	void connectedAi.machineTokenReplaced(machine.id, machine.tokenHash).catch(err =>
-		console.error("chopin: could not end the AI placeholders of a replaced machine token -", err)
-	);
-});
-hostedAuth.machines.onEnded(machineId => {
-	void connectedAi.machineEnded(machineId).catch(err =>
-		console.error("chopin: could not end a machine's AI placeholders -", err)
-	);
-	// Revoked, or to be authorized again: its launches' logins end now, not at their deadlines.
-	void repositoryStores?.machineEnded(machineId).catch(err =>
-		console.error("chopin: could not end a machine's launches' database logins -", err)
-	);
-});
+registerIssuers(hostedAuth.machines, launchIssuers(connectedAi, repositoryStores));
 let recordedAi = new AiUsage({
 	storage,
 	lease: () => writerLease.held,

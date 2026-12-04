@@ -31,24 +31,31 @@ export class PostgresPlannerCredentialStore implements PlannerCredentialStore {
 		private run: <T>(action: string, execute: () => Promise<T>) => Promise<T>,
 	) {}
 	put(credential: PlannerCredential) {
-		return this.run("save a Planner credential", async () => {
-			let tokenHash = credential.machineTokenHash ?? null;
-			let stored = await this.sql<{ digest: Uint8Array }[]>`
-				INSERT INTO planner_credentials (
-					digest, machine_id, channel_id, expires_at, requester_id, machine_token_hash
-				)
-				SELECT
-					${credential.digest}, ${credential.machineId}, ${credential.channelId},
-					${credential.expiresAt}, ${credential.requester ?? null}, ${tokenHash}::bytea
-				WHERE ${tokenHash}::bytea IS NULL OR EXISTS (
-					SELECT 1 FROM machines
-					WHERE id = ${credential.machineId} AND token_hash = ${tokenHash}::bytea
-						AND revoked_at IS NULL
-				)
-				RETURNING digest
-			`;
-			return stored.length > 0;
-		});
+		return this.run("save a Planner credential", () =>
+			this.sql.begin(async transaction => {
+				// Shared, so replacing the machine's token, or revoking it, waits for this to commit,
+				// or commits first and this reads it replaced.
+				if (credential.machineTokenHash) {
+					let [held] = await transaction<{ id: string }[]>`
+						SELECT id FROM machines
+						WHERE id = ${credential.machineId} AND token_hash = ${credential.machineTokenHash}
+							AND revoked_at IS NULL
+						FOR SHARE
+					`;
+					if (!held) return false;
+				}
+				await transaction`
+					INSERT INTO planner_credentials (
+						digest, machine_id, channel_id, expires_at, requester_id, machine_token_hash
+					)
+					VALUES (
+						${credential.digest}, ${credential.machineId}, ${credential.channelId},
+						${credential.expiresAt}, ${credential.requester ?? null},
+						${credential.machineTokenHash ?? null}
+					)
+				`;
+				return true;
+			}));
 	}
 	find(digest: Uint8Array, now: Date) {
 		return this.run("read a Planner credential", async () => {

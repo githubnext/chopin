@@ -15,7 +15,7 @@ import {
 } from "./machine";
 import type { Reach, Verdict } from "./windows-acl";
 import { createOutput } from "./output";
-import { runCli } from "./main";
+import { COMMANDS, runCli } from "./main";
 import { storeAdapter } from "./machine-store";
 import { nvxDirectory } from "./nvx";
 import { installedArtifacts } from "./sandbox";
@@ -516,17 +516,28 @@ test("unpair revokes with the token a new one was to replace, where Chopin never
 	expect(await saved(home)).toEqual({});
 });
 
+test("every command either keeps nothing in the state folder, saying why, or is checked below", () => {
+	for (let [name, command] of Object.entries(COMMANDS)) {
+		if (command.state !== true) expect(command.state, name).toBeString();
+	}
+	expect(Object.keys(COMMANDS).filter(name => COMMANDS[name]!.state === true).sort()).toEqual([
+		"connect",
+		"pair",
+		"service",
+		"status",
+		"unpair",
+		"update",
+	]);
+});
+
 for (
-	let command of [
-		["status"],
-		["pair", "--key", `chopin_k_${"K".repeat(43)}`],
-		["unpair"],
-		["connect", "--service"],
-		["service", "status"],
-		["update"],
-	]
+	let command of Object.entries(COMMANDS)
+		.filter(([, command]) => command.state === true)
+		.flatMap(([name, command]) =>
+			command.subcommands ? command.subcommands.map(sub => [name, sub]) : [[name]]
+		)
 ) {
-	test(`${command[0]}${command[1] === "status" ? " status" : ""} makes the state folder private and checks it before it reads or writes anything there`, async () => {
+	test(`${command.join(" ")} makes the state folder private and checks it before it reads or writes anything there`, async () => {
 		let home = await scratch();
 		let server = chopin();
 		let config = join(home, "config.json");

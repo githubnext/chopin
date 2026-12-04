@@ -61,3 +61,20 @@ export function parseArgs(
 	if (base !== undefined) process.env.CHOPIN_HOME = resolve(base);
 	return parsed;
 }
+
+/**
+ * Applies `--base-dir <dir>` (or `--base-dir=<dir>`) among a command's arguments, before the
+ * command parses them, as `parseArgs` would: so the state folder it names is the one made private
+ * and checked before the command runs at all. Arguments after a bare `--` are a program's own.
+ */
+export function useBaseDir(args: string[]) {
+	for (let index = 0; index < args.length && args[index] !== "--"; index++) {
+		let arg = args[index]!;
+		let value = arg === "--base-dir"
+			? args[index + 1]
+			: arg.startsWith("--base-dir=")
+			? arg.slice("--base-dir=".length)
+			: undefined;
+		if (value) process.env.CHOPIN_HOME = resolve(value);
+	}
+}

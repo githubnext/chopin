@@ -111,11 +111,18 @@ export class PostgresMachineDatabaseStore implements MachineDatabaseStore {
 			return rows.length > 0;
 		});
 	}
-	report(machineId: string, problem: string | undefined) {
+	report(machineId: string, problem: string | undefined, tokenHash?: Uint8Array) {
 		return this.run("note a machine's database setup problem", async () => {
 			let rows = await this.sql<{ machineId: string }[]>`
 				UPDATE machine_databases SET connector_problem = ${problem || null}
-				WHERE machine_id = ${machineId}
+				WHERE machine_id = ${machineId} ${
+				tokenHash
+					? this.sql`AND EXISTS (
+						SELECT 1 FROM machines
+						WHERE id = ${machineId} AND token_hash = ${tokenHash} AND revoked_at IS NULL
+					)`
+					: this.sql``
+			}
 				RETURNING machine_id AS "machineId"
 			`;
 			return rows.length > 0;
